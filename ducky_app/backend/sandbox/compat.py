@@ -1,0 +1,110 @@
+"""What a sandbox answer must say the same from the Python and the Rust backend, and what may
+differ by platform. The parity tests compare ``portable(python) == portable(rust)``: every key
+not in ``PLATFORM_FIELDS`` is compared, so a field only one backend sends (or a changed
+refusal ``code``) fails even when the human text around it differs.
+
+The codes and tool defaults mirror ``native_launcher/crates/backend/src/mcp/catalog.rs``
+(``FAILURE_CODES``, ``SANDBOX_TOOLS``) and the panel's ``SandboxRefusal`` codes in
+``types/panel.ts``; a parity test pins them so a change on one side shows up here.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+# Keys that differ by nature (folders, ids, clocks, sizes) or by platform (wording, the wall
+# a host uses, what holds a cap). Dropped at any depth before comparing.
+PLATFORM_FIELDS = frozenset({
+    "path", "work", "sandbox", "cwd", "session_id", "started", "at", "created_at", "log", "size_mb", "last_used", "pid",
+    "error", "fix", "wall", "enforced_by", "os", "arch", "engine_version", "took",
+})  # fmt: skip
+
+# Never excluded: who owns it, what was done, why it was refused, what was cleaned up.
+COMPARED_FIELDS = frozenset({
+    "ok", "code", "owner", "conv_id", "action", "refused", "cleanup", "cleared", "generation", "revision", "supported",
+})  # fmt: skip
+
+assert not PLATFORM_FIELDS & COMPARED_FIELDS
+
+# Refusal codes both backends may answer: the agent tools' failure codes plus the panel's.
+TOOL_ERRORS = (
+    "unknown_tool", "untrusted_caller", "bad_argument", "mode_read_only", "not_found", "preview_required",
+    "preview_stale", "preview_expired", "over_budget", "below_use", "engine_unavailable", "timeout", "cancelled",
+)  # fmt: skip
+PANEL_ERRORS = (
+    "forbidden", "unsupported", "disconnected", "stale_generation", "not_found", "invalid", "busy", "over_budget", "unknown_version",
+)  # fmt: skip
+PORTABLE_ERRORS = frozenset(TOOL_ERRORS) | frozenset(PANEL_ERRORS)
+
+# Rust ``/__rs/sandbox/<probe>`` endpoints that answer exactly what the named Python function does.
+HOST_PROBES = {
+    "refusal": "backend.sandbox.policy.refusal",
+    "valid_conv": "backend.sandbox.paths.valid_conv",
+    "reject_url": "backend.tools.core.web_lookup.reject_url",
+    "safe_name": "backend.sandbox.fetch.safe_name",
+    "took": "backend.sandbox.service._took",
+    "card": "backend.sandbox.policy.ask_to_run",
+    "card_answer": "backend.sandbox.policy.ask_to_run",
+    "skips_card": "backend.tools.panel.permission_prompt.allows_sandbox",
+}
+
+# A service's revision is compared as a number: the same change bumps it once on both sides.
+SERVICE_REVISION_FIELDS = ("revision", "generation")
+
+# (timeout_s, max_output_chars) per agent tool, as SANDBOX_TOOLS declares them.
+TOOL_DEFAULTS = {
+    "sandbox_run": (600, 20_000),
+    "sandbox_stats": (35, 8_000),
+    "sandbox_limits": (60, 8_000),
+    "sandbox_inventory": (15, 12_000),
+    "sandbox_inspect_service": (15, 12_000),
+    "sandbox_job_status": (15, 12_000),
+    "sandbox_events": (15, 12_000),
+    "sandbox_project_preview": (120, 12_000),
+    "sandbox_container_create": (300, 8_000),
+    "sandbox_service_action": (300, 8_000),
+    "sandbox_job_cancel": (15, 2_000),
+}
+
+# Shared examples. ``error``/``fix`` text and ``wall`` may differ; everything else may not.
+HEALTHY = {
+    "ok": True, "owner": "chat-1", "conv_id": "chat-1", "generation": 3, "path": "C:/x/sandboxes/chat-1", "wall": "mxc",
+    "apps": [{"name": "web", "action": "running", "revision": 2, "pid": 41, "started": "2026-12-13T10:00:00Z"}],
+}  # fmt: skip
+REFUSAL = {"ok": False, "code": "mode_read_only", "error": "Read-only in ask mode.", "fix": "Switch the chat to agent mode."}
+CLEANUP = {"ok": True, "owner": "chat-1", "action": "clear", "cleared": True, "cleanup": ["work", "downloads", "logs"]}
+
+
+def unsupported(capability: str) -> dict[str, Any]:
+    """The one shape either backend answers when this host can't do ``capability``."""
+    return {"ok": False, "code": "unsupported", "supported": False, "capability": capability, "error": "", "fix": ""}
+
+
+def portable(value: Any) -> Any:
+    """``value`` without its platform fields, at any depth."""
+    if isinstance(value, dict):
+        return {key: portable(item) for key, item in value.items() if key not in PLATFORM_FIELDS}
+    if isinstance(value, list):
+        return [portable(item) for item in value]
+    return value
+
+
+def differences(python: Any, rust: Any, at: str = "") -> list[str]:
+    """Where the portable parts differ: ``["apps[0].owner: 'a' != 'b'", "extra: rust only"]``."""
+    python, rust = portable(python), portable(rust)
+    if isinstance(python, dict) and isinstance(rust, dict):
+        out = []
+        for key in sorted(python.keys() | rust.keys()):
+            here = f"{at}.{key}" if at else key
+            if key not in rust:
+                out.append(f"{here}: python only")
+            elif key not in python:
+                out.append(f"{here}: rust only")
+            else:
+                out += differences(python[key], rust[key], here)
+        return out
+    if isinstance(python, list) and isinstance(rust, list):
+        if len(python) != len(rust):
+            return [f"{at}: {len(python)} items != {len(rust)}"]
+        return [d for i, (p, r) in enumerate(zip(python, rust)) for d in differences(p, r, f"{at}[{i}]")]
+    return [] if python == rust else [f"{at}: {python!r} != {rust!r}"]

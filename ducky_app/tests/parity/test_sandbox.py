@@ -185,3 +185,59 @@ def test_fetch_clone_setup_and_mcp_refuse_the_same(rust_store, python) -> None:
         seen.append(replies)
     theirs, ours = seen
     assert ours == theirs, f"\n rust   {ours}\n python {theirs}"
+
+
+def test_a_healthy_answer_matches_across_platforms() -> None:
+    """Folders, pids, clocks, wall and wording may differ; owner, action and revision may not."""
+    import copy
+
+    from backend.sandbox.compat import HEALTHY, differences
+
+    rust = copy.deepcopy(HEALTHY)
+    rust.update(path="/home/x/sandboxes/chat-1", wall="bwrap")
+    rust["apps"][0].update(pid=7, started="2026-12-13T10:00:01Z")
+    assert differences(HEALTHY, rust) == []
+
+
+def test_a_changed_owner_action_or_refusal_code_fails() -> None:
+    import copy
+
+    from backend.sandbox.compat import CLEANUP, HEALTHY, REFUSAL, differences
+
+    foreign = copy.deepcopy(HEALTHY)
+    foreign["apps"][0]["revision"] = 3
+    foreign["owner"] = "chat-2"
+    assert differences(HEALTHY, foreign) == ["apps[0].revision: 2 != 3", "owner: 'chat-1' != 'chat-2'"]
+    other_code = {**REFUSAL, "code": "not_found", "error": "Different words on Linux."}
+    assert differences(REFUSAL, other_code) == ["code: 'mode_read_only' != 'not_found'"]
+    assert differences(REFUSAL, {**REFUSAL, "error": "Other words.", "fix": ""}) == []
+    assert differences(CLEANUP, {**CLEANUP, "cleanup": ["work"]}) == ["cleanup: 3 items != 1"]
+
+
+def test_a_field_one_backend_adds_fails_unless_it_is_platform_specific() -> None:
+    from backend.sandbox.compat import HEALTHY, differences, unsupported
+
+    assert differences(HEALTHY, {**HEALTHY, "extra": 1}) == ["extra: rust only"]
+    assert differences({**HEALTHY, "extra": 1}, HEALTHY) == ["extra: python only"]
+    assert differences(HEALTHY, {**HEALTHY, "enforced_by": "watchdog", "os": "linux"}) == []
+    gone = unsupported("gpu")
+    assert differences(gone, {**gone, "error": "No GPU passthrough on macOS.", "fix": "Use a Linux PC."}) == []
+    assert differences(gone, unsupported("kubernetes")) == ["capability: 'gpu' != 'kubernetes'"]
+    assert differences(gone, {**gone, "code": "engine_unavailable"}) == ["code: 'unsupported' != 'engine_unavailable'"]
+
+
+def test_compared_fields_are_never_excluded_and_codes_match_rust() -> None:
+    import re
+    from pathlib import Path
+
+    from backend.sandbox import compat
+
+    assert not compat.PLATFORM_FIELDS & compat.COMPARED_FIELDS
+    assert set(compat.SERVICE_REVISION_FIELDS) <= compat.COMPARED_FIELDS
+    assert compat.unsupported("x")["code"] in compat.PORTABLE_ERRORS and compat.REFUSAL["code"] in compat.PORTABLE_ERRORS
+    catalog = (Path(__file__).resolve().parents[3] / "native_launcher/crates/backend/src/mcp/catalog.rs").read_text(encoding="utf-8")
+    codes = re.search(r"FAILURE_CODES: &\[&str\] = &\[(.*?)\];", catalog, re.S)
+    assert codes and tuple(re.findall(r'"([a-z_]+)"', codes.group(1))) == compat.TOOL_ERRORS
+    block = catalog.split("pub const SANDBOX_TOOLS", 1)[1].split("\n];", 1)[0]
+    tools = re.findall(r'name: "(sandbox_\w+)".*?timeout_s: (\d+), max_output_chars: ([\d_]+)', block, re.S)
+    assert {n: (int(t), int(c.replace("_", ""))) for n, t, c in tools} == compat.TOOL_DEFAULTS
