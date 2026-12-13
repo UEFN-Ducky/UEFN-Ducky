@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
-use super::level::{level, Level};
+use super::level::{level_for, Level};
 use super::wrapper::{self, Walled};
 use crate::sandbox::vm::guest::BoxReady;
 use crate::sandbox::vm::mounts::git_env;
@@ -67,10 +67,24 @@ pub fn skips_git(owner: &str, level: &Level) -> bool {
     !owner.is_empty() && *level == Level::Vm
 }
 
-/// [`skips_git`] for this machine. Measures the machine on its first sandbox call: blocking.
+/// [`skips_git`] for the sandbox holding `path`, by its own OS choice (`level_for`). Measures the
+/// machine on its first sandbox call: blocking.
 pub fn skips_git_at(path: &Path) -> bool {
     let owner = crate::sandbox::paths::owner_of(path);
-    !owner.is_empty() && skips_git(&owner, level())
+    !owner.is_empty() && skips_git(&owner, &level_for(&owner))
+}
+
+/// Whether `owner`'s git runs in its box (`Ok(true)`) or as the wrapper starts it (`Ok(false)`:
+/// a project folder, native walls, walls off). A sandbox whose level is `Missing` (a Linux box
+/// this PC can't start, or no walls) is refused here: the wrapper reads the PC's level and would
+/// start it on the PC's native walls.
+fn in_box(owner: &str, level: &Level) -> Result<bool, String> {
+    match level {
+        _ if owner.is_empty() => Ok(false),
+        Level::Vm => Ok(true),
+        Level::Missing(why) => Err(why.clone()),
+        _ => Ok(false),
+    }
 }
 
 /// A command with no letters held: the `podman exec` of a VM box.
@@ -102,7 +116,8 @@ fn route(
 /// until the process exits: on Windows it holds the sandbox's drive letters.
 pub fn command(program: impl AsRef<Path>, args: &[String], cwd: &Path, host_paths: &[usize]) -> Result<Walled<std::process::Command>, String> {
     let owner = crate::sandbox::paths::owner_of(cwd);
-    let vm = !owner.is_empty() && *level() == Level::Vm;
+    // The sandbox's own level: a Linux box chosen on a PC with native walls runs in the box.
+    let vm = if owner.is_empty() { false } else { in_box(&owner, &level_for(&owner))? };
     let program = program.as_ref();
     route(vm, || wrapper::command(program, args, cwd), || {
         let sandbox = crate::sandbox::paths::sandbox_dir(&owner, false)?;
@@ -226,6 +241,35 @@ mod tests {
         assert!(got.err().expect("refused").starts_with(NO_LETTER), "the wrapper's refusal reaches the caller unchanged");
         let tokio = tokio_command("git", &words(&["status"]), &std::env::temp_dir(), &[]).unwrap();
         assert!(tokio.letters().is_none());
+    }
+
+    // ---- OS8: each sandbox's own OS choice ----
+
+    #[test]
+    fn git_for_a_sandbox_set_to_linux_never_runs_on_the_pc() {
+        // c1 chose ubuntu on a PC with native walls: level_for("c1") is Vm, or Missing when the
+        // VM can't start. Neither hands git to the PC's wrapper.
+        assert!(skips_git("c1", &Level::Vm));
+        assert_eq!(in_box("c1", &Level::Vm), Ok(true));
+        let fix = "This sandbox is set to run Linux in Ducky's Linux VM, which this PC can't start: install Ducky's Linux VM.";
+        assert_eq!(in_box("c1", &Level::Missing(fix.into())), Err(fix.to_string()), "refused, never the PC's walls");
+        let boxed = route(in_box("c1", &Level::Vm).unwrap(), || panic!("a Linux sandbox never starts the PC's git"), || Ok(words(&["podman", "exec", "ducky-c1", "git", "status"]))).unwrap();
+        assert_eq!(boxed.get_program(), "podman");
+    }
+
+    #[test]
+    fn git_for_a_sandbox_with_no_choice_runs_as_before() {
+        // c2 kept this PC: level_for("c2") is the PC's level, so git goes to the wrapper as before.
+        for pc in [Level::Native("processcontainer"), Level::Off] {
+            assert!(!skips_git("c2", &pc));
+            assert_eq!(in_box("c2", &pc), Ok(false));
+        }
+        // A project folder keeps git on the PC whatever the level.
+        for level in [Level::Vm, Level::Missing("no walls".into()), Level::Native("seatbelt")] {
+            assert_eq!(in_box("", &level), Ok(false));
+            assert!(!skips_git("", &level));
+        }
+        assert!(!skips_git_at(&std::env::temp_dir()));
     }
 
     #[test]
