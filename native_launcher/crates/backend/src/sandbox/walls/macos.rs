@@ -68,7 +68,8 @@ pub fn mac_loopback(walled_reach_each_other: bool) -> Loopback {
 /// One sandbox's macOS rules. `toolchains` is S2.8's `toolchains()` list.
 pub fn mac_rules(sandbox: &Path, home: &Path, toolchains: &[PathBuf], container: &str) -> Policy {
     let mut rw = work_folders(sandbox);
-    rw.push(paths::cargo_target_root());
+    // S3.11: the shared target only for a sandbox holding a checked worktree (build output is code).
+    rw.push(paths::build_folder(sandbox));
     rw.push("/dev/null".into());
     let mut ro = vec![sandbox.join("logs"), paths::tools_root()];
     ro.extend(toolchains.iter().cloned());
@@ -129,7 +130,6 @@ mod tests {
         for sub in ["work", "downloads", "home", "appdata/Local", "appdata/Roaming", "temp"] {
             assert!(p.rw.contains(&sbx.join(sub)), "{sub} not writable");
         }
-        assert!(p.rw.contains(&paths::cargo_target_root()));
         assert!(!p.rw.contains(&sbx.join("logs")));
         for ro in [sbx.join("logs"), paths::tools_root(), "/Users/p/.rustup/toolchains/stable".into()] {
             assert!(p.ro.contains(&ro), "{ro:?} not readable");
@@ -140,6 +140,15 @@ mod tests {
         assert!(p.rw.iter().chain(&p.ro).all(|g| !g.starts_with(home.join(".ssh"))));
         assert!(!p.ro.contains(&home.join(".cargo")));
         assert_eq!(p.check_version(), Ok(()));
+    }
+
+    #[test]
+    fn a_mac_sandbox_without_a_worktree_gets_its_own_build_folder() {
+        let p = rules();
+        let sbx = Path::new("/Users/p/Library/Application Support/UEFN-Ducky/sandboxes/c1");
+        assert!(p.rw.contains(&sbx.join("temp").join("cargo-target")));
+        assert!(!p.rw.contains(&paths::cargo_target_root()));
+        assert!(!p.ro.contains(&paths::cargo_target_root()));
     }
 
     #[test]
