@@ -50,11 +50,34 @@ pub struct CapsFacts {
     pub cgroup_v2: bool,
     /// Linux: the Ducky slice took `MemoryMax`. Ignored elsewhere (the VM holds the total).
     pub slice_took_memory_max: bool,
+    /// `host.cgroupManager` is `cgroupfs`; `None` when the probe couldn't tell.
+    pub cgroupfs: Option<bool>,
+    /// `host.security.rootless`; `None` when the probe couldn't tell.
+    pub rootless: Option<bool>,
+}
+
+impl CapsFacts {
+    /// From `podman info --format json`; fields it lacks stay unknown (and so `Watched`).
+    pub fn from_podman_info(host: Host, podman_info_json: &str, slice_took_memory_max: bool) -> Self {
+        let info: Value = serde_json::from_str(podman_info_json).unwrap_or_default();
+        let h = &info["host"];
+        CapsFacts {
+            host,
+            cgroup_v2: h["cgroupVersion"] == "v2",
+            slice_took_memory_max,
+            cgroupfs: h["cgroupManager"].as_str().map(|m| m == "cgroupfs"),
+            rootless: h["security"]["rootless"].as_bool(),
+        }
+    }
 }
 
 /// The level these facts allow.
 pub fn caps_level(f: CapsFacts) -> CapsLevel {
-    if !f.cgroup_v2 {
+    // S1.10: rootless under cgroupfs, crun refuses any limit (exit 126), so the OS holds nothing.
+    let (Some(cgroupfs), Some(rootless)) = (f.cgroupfs, f.rootless) else {
+        return CapsLevel::Watched;
+    };
+    if !f.cgroup_v2 || (rootless && cgroupfs) {
         return CapsLevel::Watched;
     }
     match f.host {
@@ -71,7 +94,9 @@ pub fn caps_why(level: CapsLevel, host: Host) -> Option<&'static str> {
         return None;
     }
     Some(match host {
-        Host::Windows => "Windows can hold these limits itself after a WSL update.",
+        Host::Windows => {
+            "This PC's Linux VM can't hold a cap per container, so Ducky watches and stops what passes its cap."
+        }
         Host::Linux => "This PC's systemd doesn't let user programs cap memory, so Ducky checks every 15 s instead.",
         Host::Mac => "The Ducky VM can hold these limits itself after a Ducky VM update.",
     })
@@ -110,6 +135,41 @@ pub fn memory_flag(level: CapsLevel, cap_mb: u64) -> Option<String> {
     (level != CapsLevel::Watched).then(|| format!("--memory={cap_mb}m"))
 }
 
+/// `--memory`, `--cpus` and `--pids-limit` for one container; none at `Watched` (crun would
+/// refuse the start). Never read a cap back from `inspect`: it shows numbers that don't hold.
+pub fn limit_flags(level: CapsLevel, memory_mb: u64, cpus: f64, pids: u32) -> Vec<String> {
+    if level == CapsLevel::Watched {
+        return Vec::new();
+    }
+    vec![format!("--memory={memory_mb}m"), format!("--cpus={cpus}"), format!("--pids-limit={pids}")]
+}
+
+/// A checked compose model at `Watched`: takes `mem_limit`, `cpus`, `pids_limit` and
+/// `deploy.resources` out of each service and returns them as `{service: {key: value}}`,
+/// so the watchdog (S8.31) holds those numbers instead.
+pub fn strip_limits(model: &mut Value) -> Value {
+    let mut taken = serde_json::Map::new();
+    let Some(services) = model.get_mut("services").and_then(Value::as_object_mut) else {
+        return Value::Object(taken);
+    };
+    for (name, svc) in services.iter_mut() {
+        let Some(svc) = svc.as_object_mut() else { continue };
+        let mut got = serde_json::Map::new();
+        for key in ["mem_limit", "cpus", "pids_limit"] {
+            if let Some(v) = svc.remove(key) {
+                got.insert(key.into(), v);
+            }
+        }
+        if let Some(res) = svc.get_mut("deploy").and_then(Value::as_object_mut).and_then(|d| d.remove("resources")) {
+            got.insert("deploy.resources".into(), res);
+        }
+        if !got.is_empty() {
+            taken.insert(name.clone(), Value::Object(got));
+        }
+    }
+    Value::Object(taken)
+}
+
 /// What the watchdog must hold at this level: (each container's cap, the total).
 pub fn watchdog_holds(level: CapsLevel) -> (bool, bool) {
     match level {
@@ -145,8 +205,54 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// Facts from a systemd-managed (or rootful) machine.
     fn facts(host: Host, cgroup_v2: bool, slice: bool) -> CapsFacts {
-        CapsFacts { host, cgroup_v2, slice_took_memory_max: slice }
+        CapsFacts { host, cgroup_v2, slice_took_memory_max: slice, cgroupfs: Some(false), rootless: Some(true) }
+    }
+
+    #[test]
+    fn a_rootless_cgroupfs_machine_is_watched() {
+        let info = r#"{"host":{"cgroupVersion":"v2","cgroupManager":"cgroupfs","security":{"rootless":true}}}"#;
+        for host in [Host::Windows, Host::Linux, Host::Mac] {
+            assert_eq!(caps_level(CapsFacts::from_podman_info(host, info, true)), CapsLevel::Watched);
+        }
+        let rootful = info.replace("true", "false");
+        assert_eq!(caps_level(CapsFacts::from_podman_info(Host::Windows, &rootful, false)), CapsLevel::Total);
+        let systemd = info.replace("cgroupfs", "systemd");
+        assert_eq!(caps_level(CapsFacts::from_podman_info(Host::Windows, &systemd, false)), CapsLevel::Total);
+        assert!(caps_why(CapsLevel::Watched, Host::Windows).unwrap().contains("watches and stops"));
+    }
+
+    #[test]
+    fn an_unknown_probe_is_watched() {
+        for info in ["", "not json", r#"{"host":{"cgroupVersion":"v2"}}"#] {
+            assert_eq!(caps_level(CapsFacts::from_podman_info(Host::Windows, info, false)), CapsLevel::Watched);
+        }
+        let f = CapsFacts { rootless: None, ..facts(Host::Linux, true, true) };
+        assert_eq!(caps_level(f), CapsLevel::Watched);
+    }
+
+    #[test]
+    fn no_limit_flag_at_watched() {
+        assert!(limit_flags(CapsLevel::Watched, 512, 1.0, 256).is_empty());
+        assert_eq!(limit_flags(CapsLevel::Each, 512, 0.5, 256), vec!["--memory=512m", "--cpus=0.5", "--pids-limit=256"]);
+    }
+
+    #[test]
+    fn strip_limits_returns_what_it_took() {
+        let mut m = json!({ "services": {
+            "web": { "image": "nginx", "mem_limit": "1g", "cpus": 0.5, "pids_limit": 100 },
+            "api": { "image": "api", "deploy": { "replicas": 1, "resources": { "limits": { "memory": "256m" } } } },
+            "db": { "image": "pg" },
+        }});
+        let taken = strip_limits(&mut m);
+        assert_eq!(taken, json!({
+            "web": { "mem_limit": "1g", "cpus": 0.5, "pids_limit": 100 },
+            "api": { "deploy.resources": { "limits": { "memory": "256m" } } },
+        }));
+        assert_eq!(m["services"]["web"], json!({ "image": "nginx" }));
+        assert_eq!(m["services"]["api"], json!({ "image": "api", "deploy": { "replicas": 1 } }));
+        assert_eq!(m["services"]["db"], json!({ "image": "pg" }));
     }
 
     #[test]
@@ -198,7 +304,7 @@ mod tests {
         assert_eq!(state_fields(CapsLevel::Total, Host::Linux), json!({ "caps": "total" }));
         let w = state_fields(CapsLevel::Watched, Host::Windows);
         assert_eq!(w["caps"], "watched");
-        assert!(w["caps_why"].as_str().unwrap().contains("WSL update"));
+        assert!(w["caps_why"].as_str().unwrap().contains("Linux VM"));
         let l = state_fields(CapsLevel::Each, Host::Linux);
         assert_eq!(l["caps"], "each");
         assert!(l["caps_why"].as_str().unwrap().contains("every 15 s"));

@@ -151,7 +151,13 @@ mod tests {
     #[test]
     fn without_delegation_the_level_is_each() {
         let f = HostFacts { user_controllers: Some("memory pids".into()), ..delegating() };
-        let facts = CapsFacts { host: Host::Linux, cgroup_v2: true, slice_took_memory_max: slice_for(&f).is_some() };
+        let facts = CapsFacts {
+            host: Host::Linux,
+            cgroup_v2: true,
+            slice_took_memory_max: slice_for(&f).is_some(),
+            cgroupfs: Some(false),
+            rootless: Some(true),
+        };
         assert_eq!(caps_level(facts), CapsLevel::Each);
         let facts = CapsFacts { slice_took_memory_max: slice_for(&delegating()).is_some(), ..facts };
         assert_eq!(caps_level(facts), CapsLevel::Total);
