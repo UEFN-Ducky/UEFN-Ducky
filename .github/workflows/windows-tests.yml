@@ -3,10 +3,14 @@
 # the panel's vitest. The summary compares the pass count with today's baseline.
 # suite=walls runs only the sandbox-wall jobs (final test phase), pinned to one commit on main:
 #   gh workflow run windows-tests.yml -f suite=walls -f commit=<40-char sha> [-f wsl=true]
+# The release calls the same jobs:
+#   uses: ./.github/workflows/windows-tests.yml
+#   with: { suite: walls, commit: <sha>, wsl: true }
 name: windows-tests
 
-# Manual only: every job runs from Run workflow; a push or a clock starts nothing (each run
-# costs CI credits). perf-budgets reports, it never fails a run or blocks a merge.
+# Manual or called only: a push, a pull request or a clock starts nothing (each run costs CI
+# credits). perf-budgets reports, it never fails a run or blocks a merge. A call and a
+# dispatch take the same inputs and plan the same cases.
 on:
   workflow_dispatch:
     inputs:
@@ -22,14 +26,32 @@ on:
         default: ""
         type: string
       wsl:
-        description: "walls: also run the WSL 2 fallback and fixture jobs (need a runner with virtualization)"
+        description: "walls: also run the WSL 2 fallback and fixture cases (need a runner with virtualization)"
+        required: false
+        default: false
+        type: boolean
+  workflow_call:
+    inputs:
+      suite:
+        description: "app = pytest, vitest and perf budgets; walls = the sandbox-wall jobs only"
+        required: false
+        default: app
+        type: string
+      commit:
+        description: "walls: the candidate commit on main (full 40-character sha) every walls job tests"
+        required: false
+        default: ""
+        type: string
+      wsl:
+        description: "walls: also run the WSL 2 fallback and fixture cases (need a runner with virtualization)"
         required: false
         default: false
         type: boolean
 
-# A newer run on the same ref and suite replaces the older one.
+# An app run replaces the older app run on the same ref. A walls run is grouped by its own
+# run id (a call's run id is the caller's): a release never cancels or is cancelled by another run.
 concurrency:
-  group: windows-tests-${{ github.ref }}-${{ inputs.suite }}
+  group: windows-tests-${{ github.ref }}-${{ inputs.suite }}-${{ inputs.suite == 'walls' && github.run_id || 'latest' }}
   cancel-in-progress: true
 
 permissions:
@@ -48,8 +70,18 @@ env:
   # (build 17763); Ducky's Linux VM fallback needs WSL 2.0.0 or newer.
   WALLS_MIN_WINDOWS_BUILD: "17763"
   WALLS_MIN_WSL: "2.0.0"
-  # Every case the summary expects a result for (the preflight checks it matches the matrices).
-  WALLS_CASES: "native-x64 refusal-x64 native-arm64 refusal-arm64 vm-fallback-x64 fixtures-x64"
+  # Every walls case. The preflight plans from it (cap "wsl" only with wsl=true) and the summary
+  # expects a result for each planned one. Native cases include the leak set (speed::leak_);
+  # the speed budgets (speed::speed_) stay out: shared runners are too noisy for them.
+  WALLS_MATRIX: >-
+    [
+    {"case": "native-x64", "runner": "windows-2025", "arch": "x64", "cap": "appcontainer", "required": true, "timeout": 60, "target": "walls_live", "filter": "escape report_level tools speed::leak_"},
+    {"case": "refusal-x64", "runner": "windows-2025", "arch": "x64", "cap": "appcontainer", "required": true, "timeout": 60, "target": "walls_live", "filter": "refused_or_vm"},
+    {"case": "native-arm64", "runner": "windows-11-arm", "arch": "arm64", "cap": "appcontainer", "required": false, "timeout": 60, "target": "walls_live", "filter": "escape report_level tools speed::leak_"},
+    {"case": "refusal-arm64", "runner": "windows-11-arm", "arch": "arm64", "cap": "appcontainer", "required": false, "timeout": 60, "target": "walls_live", "filter": "refused_or_vm"},
+    {"case": "vm-fallback-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 90, "target": "walls_live", "filter": "vm refused_or_vm"},
+    {"case": "fixtures-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 90, "target": "desktop_cases", "filter": "project_ data_ images_ soak_"}
+    ]
 
 jobs:
   # tests/perf -m slow, report-only: the numbers of what the memory and DB diet fixed (plugin
@@ -265,9 +297,9 @@ jobs:
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
               fh.write(text)
 
-  # ---- Sandbox walls (suite=walls, final test phase only) ----------------------------------
-  # Pins the candidate commit and checks these definitions before a Windows minute is spent:
-  # runner labels, non-empty test filters, expected cases, commit pinning and cleanup.
+  # ---- Sandbox walls (suite=walls, final test phase or a release call) ----------------------
+  # Pins the candidate commit, checks these definitions and plans the cases before a Windows
+  # minute is spent: runner labels, non-empty filters, the leak set, commit pinning, cleanup.
   walls-preflight:
     name: walls preflight
     if: ${{ inputs.suite == 'walls' }}
@@ -275,6 +307,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       commit: ${{ steps.commit.outputs.commit }}
+      cases: ${{ steps.plan.outputs.cases }}
     steps:
       - uses: actions/checkout@v5
         with: { fetch-depth: 0 }
@@ -287,13 +320,28 @@ jobs:
           git cat-file -e "$COMMIT^{commit}" || { echo "::error::$COMMIT is not a commit in this repo"; exit 1; }
           git merge-base --is-ancestor "$COMMIT" origin/main || { echo "::error::$COMMIT is not on main"; exit 1; }
           echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+      # The only place cases are chosen, from the inputs alone: a call and a dispatch with the
+      # same inputs plan the same cases.
+      - name: Plan cases
+        id: plan
+        shell: python
+        env:
+          WSL: ${{ inputs.wsl }}
+        run: |
+          import json
+          import os
+
+          planned = [c for c in json.loads(os.environ["WALLS_MATRIX"]) if c["cap"] != "wsl" or os.environ["WSL"] == "true"]
+          print("\n".join(c["case"] for c in planned))
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"cases={json.dumps(planned)}\n")
       - uses: actions/setup-python@v5
         with: { python-version: "3.13" }
       - run: python -m pip install pyyaml
       - name: Validate the Windows workflow definitions
         shell: python
         run: |
-          import os
+          import json
           import re
           import sys
           from pathlib import Path
@@ -302,15 +350,16 @@ jobs:
 
           RUNNERS = {"windows-2025": "x64", "windows-11-arm": "arm64"}
           TARGETS = {"walls_live", "desktop_cases"}
-          PIN = "${{ '${{' }} needs.walls-preflight.outputs.commit }}"
-          ALWAYS = "${{ '${{' }} always() }}"
+          OPEN = "${{ '${{' }}"
+          PIN = OPEN + " needs.walls-preflight.outputs.commit }}"
+          ALWAYS = OPEN + " always() }}"
+          APP_IF = OPEN + " inputs.suite != 'walls' }}"
+          SELF = "Validate the Windows workflow definitions"
           errors = []
 
           def need(ok, msg):
               if not ok:
                   errors.append(msg)
-
-          SELF = "Validate the Windows workflow definitions"
 
           def load(name):
               doc = yaml.safe_load((Path(".github/workflows") / name).read_text(encoding="utf-8"))
@@ -326,37 +375,64 @@ jobs:
 
           wf, on, text = load("windows-tests.yml")
           no_private("windows-tests", text)
-          need(set(on) == {"workflow_dispatch"}, "windows-tests: still manual only (no push or schedule)")
-          need(on["workflow_dispatch"]["inputs"]["suite"]["default"] == "app", "windows-tests: a plain run is still the app suite")
+          need(set(on) == {"workflow_dispatch", "workflow_call"}, f"windows-tests: dispatch and call only, no push, pull request or schedule (has {sorted(on)})")
+          need(not (on.get("workflow_call") or {}).get("secrets"), "windows-tests: a call takes no secrets")
           need(wf.get("permissions") == {"contents": "read"}, "windows-tests: permissions stay contents: read")
+          need("github.run_id" in str(wf.get("concurrency", {}).get("group", "")), "windows-tests: a walls run's concurrency group holds the run id")
+          # A call and a dispatch take the same inputs with the same defaults...
+          ins = {k: (on.get(k) or {}).get("inputs", {}) for k in ("workflow_dispatch", "workflow_call")}
+          need(set(ins["workflow_dispatch"]) == set(ins["workflow_call"]) == {"suite", "commit", "wsl"}, "windows-tests: call and dispatch take suite, commit, wsl")
+          for key in ins["workflow_call"]:
+              d, c = ins["workflow_dispatch"].get(key, {}), ins["workflow_call"][key]
+              need(d.get("default") == c.get("default"), f"input {key}: same default for call and dispatch")
+          need(ins["workflow_dispatch"]["suite"]["default"] == "app", "windows-tests: a plain run is still the app suite")
+          # ...and the cases come only from those inputs: the same plan for both.
+          cases = json.loads(wf["env"]["WALLS_MATRIX"])
           jobs = wf["jobs"]
+          walls_text = yaml.safe_dump({n: {**j, "steps": [s for s in j.get("steps", []) if s.get("name") != SELF]}
+                                       for n, j in jobs.items() if n.startswith("walls-")})
+          need("github.event_name" not in walls_text, "walls jobs: never depend on how they were started")
+          plan = next((s for s in jobs.get("walls-preflight", {}).get("steps", []) if s.get("name") == "Plan cases"), {})
+          need(plan.get("env", {}).get("WSL") == OPEN + " inputs.wsl }}", "Plan cases: reads only the wsl input")
+          for wsl in (False, True):
+              planned = [c["case"] for c in cases if c["cap"] != "wsl" or wsl]
+              need(len(planned) == (6 if wsl else 4), f"wsl={wsl}: plans {len(planned)} cases")
+
           seen = set()
+          for case in cases:
+              label = case.get("case", "?")
+              flt = str(case.get("filter") or "").split()
+              need(label not in seen, f"{label}: case named once")
+              seen.add(label)
+              need(case.get("runner") in RUNNERS, f"{label}: runner {case.get('runner')} is one of {sorted(RUNNERS)}")
+              need(RUNNERS.get(case.get("runner")) == case.get("arch"), f"{label}: arch matches its runner")
+              need(label.endswith("-" + str(case.get("arch"))), f"{label}: case name ends with its arch")
+              need(case.get("target") in TARGETS, f"{label}: test target is one of {sorted(TARGETS)}")
+              need(bool(flt), f"{label}: has a non-empty test filter")
+              need(isinstance(case.get("required"), bool), f"{label}: says whether it is required")
+              need(case.get("cap") in ("appcontainer", "wsl"), f"{label}: names the capability it needs")
+              need(case.get("cap") != "wsl" or case.get("required") is False, f"{label}: a WSL case is never required (hosted runners lack WSL 2)")
+              need(isinstance(case.get("timeout"), int) and 0 < case["timeout"] <= 120, f"{label}: has a timeout")
+              need(not any(f.startswith("speed::speed_") or f == "speed" for f in flt), f"{label}: no speed budgets on shared runners")
+              if label.startswith("native-"):
+                  need("speed::leak_" in flt, f"{label}: runs the leak set (speed::leak_)")
+          need("soak_" in str(next((c for c in cases if c["case"] == "fixtures-x64"), {}).get("filter")).split(), "fixtures-x64: keeps soak_")
+
           for name, job in jobs.items():
               cond = str(job.get("if", ""))
               if not name.startswith("walls-"):
-                  need("inputs.suite != 'walls'" in cond, f"{name}: skipped when the walls suite is picked")
+                  need(cond == APP_IF, f"{name}: if is exactly {APP_IF} (a walls call never starts it)")
                   continue
               need("inputs.suite == 'walls'" in cond, f"{name}: runs only when the walls suite is picked")
               need(job.get("timeout-minutes"), f"{name}: has a timeout")
               if name in ("walls-preflight", "walls-summary"):
                   continue
+              strategy = job.get("strategy", {})
               need("walls-preflight" in (job.get("needs") or []), f"{name}: waits for the preflight")
-              need(job.get("runs-on") == "${{ '${{' }} matrix.runner }}", f"{name}: runs on its matrix runner")
-              need(job.get("strategy", {}).get("fail-fast") is False, f"{name}: one case failing never cancels another")
-              cases = job.get("strategy", {}).get("matrix", {}).get("include", [])
-              need(cases, f"{name}: has cases")
-              for case in cases:
-                  label = case.get("case", "?")
-                  need(label not in seen, f"{label}: case named once")
-                  seen.add(label)
-                  need(case.get("runner") in RUNNERS, f"{label}: runner {case.get('runner')} is one of {sorted(RUNNERS)}")
-                  need(RUNNERS.get(case.get("runner")) == case.get("arch"), f"{label}: arch matches its runner")
-                  need(label.endswith("-" + str(case.get("arch"))), f"{label}: case name ends with its arch")
-                  need(case.get("target") in TARGETS, f"{label}: test target is one of {sorted(TARGETS)}")
-                  need(bool(str(case.get("filter") or "").split()), f"{label}: has a non-empty test filter")
-                  need(isinstance(case.get("required"), bool), f"{label}: says whether it is required")
-                  need(case.get("cap") in ("appcontainer", "wsl"), f"{label}: names the capability it needs")
-                  need(case.get("cap") != "wsl" or "inputs.wsl" in cond, f"{label}: a WSL case is off unless wsl is picked")
+              need(strategy.get("matrix", {}).get("include") == OPEN + " fromJSON(needs.walls-preflight.outputs.cases) }}", f"{name}: runs the planned cases")
+              need(job.get("runs-on") == OPEN + " matrix.runner }}", f"{name}: runs on its case's runner")
+              need(strategy.get("fail-fast") is False, f"{name}: one case failing never cancels another")
+              need("runner." not in yaml.safe_dump(job.get("env", {})), f"{name}: job env reads no runner context (GitHub rejects it)")
               steps = job.get("steps", [])
               names = [s.get("name") or s.get("uses", "") for s in steps]
               by = {s.get("name"): s for s in steps if s.get("name")}
@@ -374,8 +450,7 @@ jobs:
               upload = next((s for s in steps if str(s.get("uses", "")).startswith("actions/upload-artifact")), {})
               need(upload.get("if") == ALWAYS, f"{name}: always uploads its result")
               rust = next((s for s in steps if str(s.get("uses", "")).startswith("dtolnay/rust-toolchain")), {})
-              need(rust.get("with", {}).get("toolchain") == "${{ '${{' }} env.RUST_TOOLCHAIN }}", f"{name}: uses the pinned Rust toolchain")
-          need(seen == set(os.environ["WALLS_CASES"].split()), f"WALLS_CASES matches the matrices {sorted(seen)}")
+              need(rust.get("with", {}).get("toolchain") == OPEN + " env.RUST_TOOLCHAIN }}", f"{name}: uses the pinned Rust toolchain")
           summary = jobs.get("walls-summary", {})
           need("always()" in str(summary.get("if", "")), "walls-summary: always reports")
           need(set(summary.get("needs", [])) == {n for n in jobs if n.startswith("walls-") and n != "walls-summary"},
@@ -396,9 +471,9 @@ jobs:
           print("\n".join(f"::error::{e}" for e in errors) or "workflow definitions ok")
           sys.exit(1 if errors else 0)
 
-  # Native walls and refusal, one reported job per case: x64 on Windows Server 2025, arm64 on
-  # the hosted Windows 11 Arm runner. A case the runner can't hold is "unsupported" with the
-  # runner's real limitation (never "passed"); a required case that is unsupported fails.
+  # One reported job per planned case: x64 on Windows Server 2025, arm64 on the hosted Windows
+  # 11 Arm runner, the WSL 2 cases only with wsl=true. A case the runner can't hold is
+  # "unsupported" with the runner's real limitation (never "passed"); a required one fails.
   walls-windows:
     name: walls ${{ matrix.case }}
     needs: [walls-preflight]
@@ -406,14 +481,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { case: native-x64, runner: windows-2025, arch: x64, cap: appcontainer, required: true, target: walls_live, filter: "escape report_level tools" }
-          - { case: refusal-x64, runner: windows-2025, arch: x64, cap: appcontainer, required: true, target: walls_live, filter: "refused_or_vm" }
-          - { case: native-arm64, runner: windows-11-arm, arch: arm64, cap: appcontainer, required: false, target: walls_live, filter: "escape report_level tools" }
-          - { case: refusal-arm64, runner: windows-11-arm, arch: arm64, cap: appcontainer, required: false, target: walls_live, filter: "refused_or_vm" }
+        include: ${{ fromJSON(needs.walls-preflight.outputs.cases) }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
-    env: &walls-env
+    timeout-minutes: ${{ matrix.timeout }}
+    env:
       CASE: ${{ matrix.case }}
       ARCH: ${{ matrix.arch }}
       CAP: ${{ matrix.cap }}
@@ -423,9 +494,7 @@ jobs:
       COMMIT: ${{ needs.walls-preflight.outputs.commit }}
       # S9.21-24 fixture (fixtures/desktop); each run makes and removes its own work root.
       FIXTURES: native_launcher/crates/backend/tests/fixtures/desktop
-      DUCKY_WALLS_WORK: ${{ runner.temp }}/walls-work
-      RESULT_DIR: ${{ runner.temp }}/walls-result
-    steps: &walls-steps
+    steps:
       - uses: actions/checkout@v5
         with:
           ref: ${{ needs.walls-preflight.outputs.commit }}
@@ -440,6 +509,9 @@ jobs:
         id: caps
         shell: pwsh
         run: |
+          $env:DUCKY_WALLS_WORK = "$env:RUNNER_TEMP\walls-work"; $env:RESULT_DIR = "$env:RUNNER_TEMP\walls-result"
+          "DUCKY_WALLS_WORK=$env:DUCKY_WALLS_WORK" >> $env:GITHUB_ENV
+          "RESULT_DIR=$env:RESULT_DIR" >> $env:GITHUB_ENV
           New-Item -ItemType Directory -Force $env:RESULT_DIR, $env:DUCKY_WALLS_WORK | Out-Null
           $os = Get-CimInstance Win32_OperatingSystem
           $cs = Get-CimInstance Win32_ComputerSystem
@@ -481,7 +553,7 @@ jobs:
           key: walls-${{ matrix.arch }}
           cache-on-failure: true
       # Live cases are #[ignore]d on dev PCs; here they run. A filter that matched no test
-      # fails: a missing case never passes.
+      # fails: a missing case (a leak set not on main yet included) never passes.
       - name: Tests
         id: tests
         if: ${{ steps.caps.outputs.supported == 'true' }}
@@ -508,11 +580,12 @@ jobs:
         run: |
           Stop-Process -Name Ducky-Backend, UEFN-Ducky, UEFN-Ducky-Bridge -Force -ErrorAction SilentlyContinue
           if ($env:CAP -eq 'wsl' -and (Get-Command wsl.exe -ErrorAction SilentlyContinue)) { wsl.exe --shutdown }
-          Remove-Item $env:DUCKY_WALLS_WORK -Recurse -Force -ErrorAction SilentlyContinue
+          $work = "$env:RUNNER_TEMP\walls-work"
+          Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
           $maps = 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings'
           $left = @(Get-ChildItem $maps -ErrorAction SilentlyContinue | Where-Object { (Get-ItemProperty $_.PSPath).Moniker -like 'ducky*' })
           $procs = @(Get-Process -Name Ducky-* -ErrorAction SilentlyContinue)
-          $dir = Test-Path $env:DUCKY_WALLS_WORK
+          $dir = Test-Path $work
           if ($left.Count -or $procs.Count -or $dir) {
             "::error::cleanup left $($left.Count) AppContainer profile(s), $($procs.Count) process(es), work folder still there: $dir"
             exit 1
@@ -530,11 +603,13 @@ jobs:
           CLEANUP: ${{ steps.cleanup.outcome }}
           RUNNER_LABEL: ${{ matrix.runner }}
         run: |
+          $dir = "$env:RUNNER_TEMP\walls-result"
+          New-Item -ItemType Directory -Force $dir | Out-Null
           function Ver($cmd) { try { ((& $cmd -V 2>$null) -join ' ').Trim() } catch { '' } }
           $status = if ($env:SUPPORTED -ne 'true') { if ($env:REQUIRED -eq 'true') { 'failed' } else { 'unsupported' } }
                     elseif ($env:TESTS -eq 'success' -and $env:CLEANUP -eq 'success') { 'passed' }
                     elseif ($env:TESTS -eq 'cancelled') { 'cancelled' } else { 'failed' }
-          $caps = if (Test-Path "$env:RESULT_DIR\caps.json") { Get-Content "$env:RESULT_DIR\caps.json" -Raw | ConvertFrom-Json } else { $null }
+          $caps = if (Test-Path "$dir\caps.json") { Get-Content "$dir\caps.json" -Raw | ConvertFrom-Json } else { $null }
           $result = [ordered]@{
             schema = 'ducky.walls.ci/1'
             case = $env:CASE; os = 'windows'; arch = $env:ARCH; runner = $env:RUNNER_LABEL
@@ -545,8 +620,8 @@ jobs:
             host = [ordered]@{ caps = $caps; rustc = (Ver rustc); cargo = (Ver cargo); toolchain = $env:RUST_TOOLCHAIN }
             finished_at = (Get-Date).ToUniversalTime().ToString('o')
           }
-          $result | ConvertTo-Json -Depth 5 | Set-Content "$env:RESULT_DIR\result.json" -Encoding utf8
-          Get-Content "$env:RESULT_DIR\result.json"
+          $result | ConvertTo-Json -Depth 5 | Set-Content "$dir\result.json" -Encoding utf8
+          Get-Content "$dir\result.json"
           if ($status -eq 'failed') { exit 1 }
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
@@ -556,27 +631,13 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-  # Ducky's Linux VM on Windows Server (WSL 2): the vm fallback and the S9.21-24 fixture cases.
-  # Expensive, and a hosted runner usually has no nested virtualization: off unless wsl=true
-  # (the summary then lists them disabled); without virtualization they record the limitation.
-  walls-wsl:
-    name: walls ${{ matrix.case }}
-    needs: [walls-preflight]
-    if: ${{ inputs.suite == 'walls' && inputs.wsl }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { case: vm-fallback-x64, runner: windows-2025, arch: x64, cap: wsl, required: false, target: walls_live, filter: "vm refused_or_vm" }
-          - { case: fixtures-x64, runner: windows-2025, arch: x64, cap: wsl, required: false, target: desktop_cases, filter: "project_ data_ images_ soak_" }
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
-    env: *walls-env
-    steps: *walls-steps
-
+  # The verdict, the same for a call and a dispatch: fails on a failed, missing or cancelled
+  # result, a wrong commit or a dirty cleanup. "unsupported" shows its real limitation and never
+  # counts as passed (a required unsupported case is already "failed"); a WSL case not picked
+  # shows "disabled".
   walls-summary:
     name: walls summary
-    needs: [walls-preflight, walls-windows, walls-wsl]
+    needs: [walls-preflight, walls-windows]
     if: ${{ always() && inputs.suite == 'walls' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -594,24 +655,32 @@ jobs:
           import sys
           from pathlib import Path
 
-          wsl_cases = {"vm-fallback-x64", "fixtures-x64"}
+          wsl = os.environ["WSL"] == "true"
           rows, bad = [], []
-          for case in os.environ["WALLS_CASES"].split():
-              f = Path("results") / f"walls-{case}" / "result.json"
-              if case in wsl_cases and os.environ["WSL"] != "true":
-                  rows.append((case, "disabled", "wsl input off", 0))
+          for case in json.loads(os.environ["WALLS_MATRIX"]):
+              name = case["case"]
+              if case["cap"] == "wsl" and not wsl:
+                  rows.append((name, "disabled", "wsl input off", 0))
                   continue
+              f = Path("results") / f"walls-{name}" / "result.json"
               if not f.is_file():
-                  rows.append((case, "missing", "no result (job skipped or crashed)", 0))
-                  bad.append(case)
+                  rows.append((name, "missing", "no result (job skipped, cancelled or crashed)", 0))
+                  bad.append(name)
                   continue
               r = json.loads(f.read_text(encoding="utf-8-sig"))
-              rows.append((case, r["status"], r.get("limitation") or "", r.get("tests_run", 0)))
-              if r["status"] not in ("passed", "unsupported") or r.get("commit") != os.environ["COMMIT"]:
-                  bad.append(case)
+              why = r.get("limitation") or ""
+              if r.get("commit") != os.environ["COMMIT"]:
+                  why = f"tested {r.get('commit')}, not the candidate"
+              elif r.get("status") != "unsupported" and r.get("cleanup") != "success":
+                  why = f"cleanup {r.get('cleanup')}"
+              rows.append((name, r.get("status"), why, r.get("tests_run", 0)))
+              if (r.get("status") not in ("passed", "unsupported") or r.get("commit") != os.environ["COMMIT"]
+                      or (r.get("status") == "passed" and r.get("cleanup") != "success")):
+                  bad.append(name)
           lines = [f"## Sandbox walls on Windows · `{os.environ['COMMIT'][:12]}`", "",
-                   "| case | status | tests | limitation |", "|---|---|---|---|"]
+                   "| case | status | tests | note |", "|---|---|---|---|"]
           lines += [f"| {c} | {s} | {n} | {l} |" for c, s, l, n in rows]
+          lines += ["", f"**Failed:** {', '.join(bad)}" if bad else "**Verdict:** passed (unsupported cases are not passes; see their notes)"]
           text = "\n".join(lines) + "\n"
           print(text)
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
