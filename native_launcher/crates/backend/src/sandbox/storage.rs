@@ -488,8 +488,9 @@ pub fn apply_cleanup(actor: Actor, preview_id: &str, disk: &dyn Disk, index: &In
 
 // ---------------------------------------------------------------- S7.17 the real disk
 
-/// The image label that carries Ducky's creation token (`resources::Record::token`). An
-/// image without it is "not made by Ducky" and stays.
+/// The image label that carries Ducky's creation token (`resources::Record::token`);
+/// `vm::build` writes it on every image it builds. An image without it is "not made by
+/// Ducky" and stays.
 pub const TOKEN_LABEL: &str = "ducky.token";
 
 /// `podman <argv>` on the engine: its stdout, or why it failed. It must never wake or
@@ -497,8 +498,8 @@ pub const TOKEN_LABEL: &str = "ducky.token";
 pub type Podman = Box<dyn Fn(&[&str]) -> Result<Vec<u8>, String> + Send + Sync>;
 
 /// [`Disk`] over Ducky's Podman. Reads are `image ls`, `image inspect`, `image history`,
-/// `ps`, `volume ls` and `system df`; the only change it can make is `image rm <id>`.
-/// Never a prune, never `--force`.
+/// `ps`, `volume ls` and `system df`; the only change it can make is `image rm` of one
+/// image's exact tags (or its id when it has none). Never a prune, never `--force`.
 pub struct PodmanDisk {
     pub podman: Podman,
     /// The machine's name, as `project_services::inspect_engine`.
@@ -524,6 +525,17 @@ fn text(v: &Value, key: &str, what: &str) -> VmResult<String> {
 fn engine_name(reference: &str) -> &str {
     let name = reference.strip_prefix("localhost/").unwrap_or(reference);
     name.strip_suffix(":latest").unwrap_or(name)
+}
+
+/// The image's tags as `image inspect` shows them (`localhost/ducky-ab12cd34/web:latest`).
+fn repo_tags(doc: &Value) -> Vec<&str> {
+    doc["RepoTags"].as_array().map(|tags| tags.iter().filter_map(Value::as_str).filter(|t| !t.is_empty()).collect()).unwrap_or_default()
+}
+
+/// A `-rollback` tag (`vm::build::rollback_name`) holds the image a rebuild replaced: it
+/// stays until the next rebuild moves that tag on.
+fn rollback_holds(tags: &[&str]) -> Vec<String> {
+    tags.iter().filter(|tag| tag.ends_with("-rollback")).map(|tag| format!("rollback tag {tag}")).collect()
 }
 
 /// Each layer digest (oldest first) with its size from `image history` (newest first,
@@ -608,16 +620,23 @@ impl Disk for PodmanDisk {
                     .and_then(|layers| layers.iter().map(|l| l.as_str().map(String::from)).collect::<Option<Vec<String>>>())
                     .ok_or_else(|| bad(format!("podman image inspect answered no layers for image {id}")))?;
                 let history = self.list(&["image", "history", "--format", "json", id.as_str()])?;
-                let reference = doc["RepoTags"][0].as_str().filter(|r| !r.is_empty()).unwrap_or(shown[id].as_str());
                 let label = |at: &Value| at["Labels"][TOKEN_LABEL].as_str().map(String::from);
+                let token = label(doc).or_else(|| label(&doc["Config"]));
+                let tags = repo_tags(doc);
+                // A built image has the caller's tag and the index's reserved name, which ends
+                // with its token: that one is its name here. Anything else: its first tag.
+                let reserved = token.as_ref().and_then(|t| tags.iter().copied().find(|tag| engine_name(tag).ends_with(&format!("-{t}"))));
+                let reference = reserved.or(tags.first().copied()).unwrap_or(shown[id].as_str());
+                let mut held = users.remove(id).unwrap_or_default();
+                held.extend(rollback_holds(&tags));
                 out.push(Item {
                     id: id.clone(),
                     name: if reference.is_empty() { id.chars().take(12).collect() } else { engine_name(reference).to_string() },
                     piece: Piece::Image,
-                    token: label(doc).or_else(|| label(&doc["Config"])),
+                    token,
                     layers: layer_sizes(digests, &history),
                     bytes: None,
-                    users: users.remove(id).unwrap_or_default(),
+                    users: held,
                     done: true,
                 });
             }
@@ -643,8 +662,14 @@ impl Disk for PodmanDisk {
         Usage { allocation, host, store }
     }
 
-    /// `podman image rm <id>` for one full image id. No name, no flag, no force: an image
-    /// something still uses is refused by Podman and reported as failed.
+    /// Removes one image, named by its full id. Podman refuses `image rm <id>` without
+    /// force once an image has two tags (a built image has the caller's and the reserved
+    /// one), so the image's tags are read again by that id and `image rm` gets exactly
+    /// those names: each is untagged and the last one removes the image. No tags: the id.
+    /// No flag, no force: an image a container still uses is refused by Podman and
+    /// reported as failed.
+    // ponytail: a container started between the read and the last name leaves the image
+    // untagged, not removed; it is then listed by its id and offered again once unused.
     fn remove(&self, item: &Item) -> VmResult<()> {
         if item.piece != Piece::Image {
             return Err(bad(format!("{} is not an image; only images are removed here", item.name)));
@@ -652,7 +677,24 @@ impl Disk for PodmanDisk {
         if item.id.len() < 12 || !item.id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(bad(format!("{:?} is not an image id", item.id)));
         }
-        (self.podman)(&["image", "rm", item.id.as_str()]).map(drop).map_err(bad)
+        let found = self.list(&["image", "inspect", item.id.as_str()])?;
+        let [doc] = found.as_slice() else {
+            return Err(bad(format!("podman image inspect did not answer one image for {}", item.id)));
+        };
+        if text(doc, "Id", "image inspect")? != item.id {
+            return Err(bad(format!("podman answered another image for {}", item.id)));
+        }
+        let tags = repo_tags(doc);
+        if tags.iter().any(|tag| tag.starts_with('-')) {
+            return Err(bad(format!("{} has a tag that reads as a flag", item.name)));
+        }
+        let mut args = vec!["image", "rm"];
+        if tags.is_empty() {
+            args.push(item.id.as_str());
+        } else {
+            args.extend(tags);
+        }
+        (self.podman)(&args).map(drop).map_err(bad)
     }
 }
 
@@ -985,12 +1027,16 @@ mod cleanup_tests {
             format!(r#"[{{"Id":"{IMG_A}","Names":["localhost/{name_a}:latest"],"Size":107}},
                        {{"Id":"{IMG_B}","Names":["docker.io/library/postgres:16"],"Size":109}}]"#)
         });
-        let inspect = format!(
-            r#"[{{"Id":"{IMG_A}","RepoTags":["localhost/{name_a}:latest"],"Labels":{{"ducky.token":"{token_a}"}},
-                  "RootFS":{{"Type":"layers","Layers":["sha256:base","sha256:v1"]}}}},
-                {{"Id":"{IMG_B}","RepoTags":["docker.io/library/postgres:16"],"Labels":null,
-                  "RootFS":{{"Type":"layers","Layers":["sha256:base","sha256:v2"]}}}}]"#
+        // As `vm::build` leaves it: the caller's tag, the reserved name and the token label.
+        let doc_a = format!(
+            r#"{{"Id":"{IMG_A}","RepoTags":["localhost/ducky-chat-a/web:latest","localhost/{name_a}:latest"],"Labels":{{"ducky.token":"{token_a}"}},
+                 "RootFS":{{"Type":"layers","Layers":["sha256:base","sha256:v1"]}}}}"#
         );
+        let doc_b = format!(
+            r#"{{"Id":"{IMG_B}","RepoTags":["docker.io/library/postgres:16"],"Labels":null,
+                 "RootFS":{{"Type":"layers","Layers":["sha256:base","sha256:v2"]}}}}"#
+        );
+        let (inspect, inspect_a) = (format!("[{doc_a},{doc_b}]"), format!("[{doc_a}]"));
         let podman: Podman = Box::new(move |args: &[&str]| {
             let line = args.join(" ");
             seen.lock().unwrap().push(line.clone());
@@ -1003,7 +1049,8 @@ mod cleanup_tests {
                 // Newest first; a step without a layer (ENV, CMD) reports 0 bytes.
                 l if l == format!("image history --format json {IMG_A}") => r#"[{"id":"x","size":7},{"id":"<missing>","size":0},{"id":"<missing>","size":100}]"#.into(),
                 l if l == format!("image history --format json {IMG_B}") => r#"[{"id":"y","size":9},{"id":"<missing>","size":100}]"#.into(),
-                l if l == format!("image rm {IMG_A}") => String::new(),
+                l if l == format!("image inspect {IMG_A}") => inspect_a.clone(),
+                l if l.starts_with("image rm ") => String::new(),
                 other => return Err(format!("unexpected podman call: {other}")),
             };
             Ok(out.into_bytes())
@@ -1020,11 +1067,11 @@ mod cleanup_tests {
 
     #[test]
     fn recorded_podman_output_becomes_items_and_usage() {
-        let (disk, _) = recorded("ducky-image-chat-a-web", "tok-1", None);
+        let (disk, _) = recorded("ducky-image-chat-a-tok-1", "tok-1", None);
         let items = disk.items(INVENTORY_LIMIT).unwrap();
         let a = Item {
             id: IMG_A.into(),
-            name: "ducky-image-chat-a-web".into(),
+            name: "ducky-image-chat-a-tok-1".into(),
             piece: Piece::Image,
             token: Some("tok-1".into()),
             layers: vec![("sha256:base".into(), Some(100)), ("sha256:v1".into(), Some(7))],
@@ -1084,10 +1131,11 @@ mod cleanup_tests {
         assert_eq!(why("ducky-vol-db"), "data volume");
 
         let done = apply_cleanup(Actor::LocalPerson, &p.id, &disk, &ix, &BTreeMap::new()).unwrap();
-        assert_eq!(done.removed, vec![rec.name]);
+        assert_eq!(done.removed, vec![rec.name.clone()]);
         let calls = calls.lock().unwrap();
         let changing: Vec<&String> = calls.iter().filter(|c| c.contains(" rm") || c.contains("prune") || c.contains("--force") || c.contains("-f ")).collect();
-        assert_eq!(changing, vec![&format!("image rm {IMG_A}")], "one exact id, no force, no prune");
+        let both_tags = format!("image rm localhost/ducky-chat-a/web:latest localhost/{}:latest", rec.name);
+        assert_eq!(changing, vec![&both_tags], "that image's exact tags, no force, no prune");
     }
 
     #[test]
@@ -1112,11 +1160,14 @@ mod cleanup_tests {
         let (disk, calls) = recorded("a", "t", None);
         let image = |id: &str| item(id, "x", Piece::Image, &[], None);
         disk.remove(&image(IMG_A)).unwrap();
+        assert!(disk.remove(&image(IMG_B)).is_err(), "an id Podman can't show again is not removed");
+        assert_eq!(rollback_holds(&["localhost/ducky-chat-a/web:latest-rollback", "localhost/x:latest"]), vec!["rollback tag localhost/ducky-chat-a/web:latest-rollback"]);
         for bad in ["", "--all", "-a", "web:latest", "aaaa bbbb"] {
             assert!(disk.remove(&image(bad)).is_err(), "{bad:?}");
         }
         assert!(disk.remove(&item("ducky-vol-db", "ducky-vol-db", Piece::Volume, &[], None)).is_err(), "volumes are never removed here");
-        assert_eq!(*calls.lock().unwrap(), vec![format!("image rm {IMG_A}")]);
+        // Two tags: Podman refuses the id without force, so the tags it has are named.
+        assert_eq!(*calls.lock().unwrap(), vec![format!("image inspect {IMG_A}"), "image rm localhost/ducky-chat-a/web:latest localhost/a:latest".to_string(), format!("image inspect {IMG_B}")]);
     }
 
     #[test]

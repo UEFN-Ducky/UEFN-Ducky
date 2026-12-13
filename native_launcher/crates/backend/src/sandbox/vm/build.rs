@@ -7,17 +7,24 @@
 //! split into stages with each step's cache status (unknown when the builder doesn't say),
 //! redacted, with build-argument values never kept.
 //!
+//! S7.17: every build is recorded in the resources index before it runs and labelled
+//! with the record's token (`storage::TOKEN_LABEL`), so the Storage page can offer the
+//! image once nothing uses it. Pulled and loaded images are never recorded.
+//!
 //! Dockerfile `RUN` steps run in Podman's build containers: Podman walls them, not Ducky's
 //! rules (a listed limit). The context is read outside the walls, which is why
 //! `sandbox::builds` refuses a context holding a link that leaves the sandbox.
 
+use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use super::{CancelReason, Engine, JobSpec, OperationKey, OwnerKey, VmError};
+use super::{CancelReason, Engine, EngineState, JobSpec, OperationKey, OwnerKey, VmError, VmResult};
+use crate::sandbox::resources::{self, Kind, Record, Seen, Store};
+use crate::sandbox::storage::TOKEN_LABEL;
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(1800);
 /// The answer keeps the end of the build's output, where the error is.
@@ -141,6 +148,14 @@ pub fn build_args(image: &str, dockerfile: Option<&str>, context: &str, no_cache
         args.extend(["-f".to_string(), file.to_string()]);
     }
     args.push(context.to_string());
+    args
+}
+
+/// [`build_args`] for a recorded build: the record's token as the image's label and its
+/// reserved name as a second tag, both ahead of the context.
+pub fn recorded_args(mut args: Vec<String>, record: &Record) -> Vec<String> {
+    let context = args.len().saturating_sub(1);
+    args.splice(context..context, ["--label".to_string(), format!("{TOKEN_LABEL}={}", record.token), "-t".into(), record.name.clone()]);
     args
 }
 
@@ -308,8 +323,90 @@ fn promote(engine: &dyn Engine, owner: &OwnerKey, staging: &str, image: &str) ->
     Ok((new, rollback))
 }
 
+// ---------------------------------------------------------------- the record
+
+/// Where builds are recorded: the resources index and the engine its records name.
+pub struct Recording {
+    pub index: PathBuf,
+    /// As `storage::production_disk` and `project_services::inspect_engine`: the machine.
+    pub engine_id: String,
+}
+
+impl Recording {
+    /// This Ducky's index and machine. Runs nothing.
+    pub fn this_ducky() -> Self {
+        Self { index: resources::index_path(), engine_id: super::engine::PodmanDriver::for_this_ducky().machine }
+    }
+}
+
+/// Before the build: an intent in the index for this chat and project. The owner is
+/// resolved here from the backend's own `OwnerKey`, as the panel does (generation 0).
+fn reserve(recording: &Recording, owner: &OwnerKey, tag: &str) -> Result<Record, String> {
+    let project = if owner.sandbox.is_empty() { &owner.chat } else { &owner.sandbox };
+    let record = resources::update(&recording.index, |ix| {
+        let caller = ix.owner(&recording.engine_id, &owner.chat, project, 0)?;
+        ix.reserve(&caller, Kind::Image, tag, &[], &Default::default())
+    })?;
+    // The reserved name becomes a tag; Podman takes lowercase names only.
+    // ponytail: the intent stays in the index (nothing public drops one); chat ids are lowercase UUIDs.
+    if !TAG.is_match(&record.name) {
+        return Err(format!("{} can't be an image tag", record.name));
+    }
+    Ok(record)
+}
+
+/// What Podman says about the image under the reserved name, read before the index is
+/// locked (an engine call never runs under the index's lock).
+struct Reported {
+    engine_id: String,
+    seen: Vec<Seen>,
+}
+
+impl Store for Reported {
+    fn engine_id(&self) -> String {
+        self.engine_id.clone()
+    }
+    fn state(&self) -> EngineState {
+        // It just answered.
+        EngineState::Ready
+    }
+    fn list(&self, _: usize) -> VmResult<Vec<Seen>> {
+        Ok(self.seen.clone())
+    }
+    fn remove(&self, _: &str) -> VmResult<()> {
+        Err(VmError::Unavailable { op: "remove" })
+    }
+}
+
+/// After a promoted build: the record turns Ready only when Podman reports the reserved
+/// name under the new image's id with the record's token as its label.
+fn confirm(engine: &dyn Engine, owner: &OwnerKey, recording: &Recording, record: &Record, id: &str) -> Result<(), String> {
+    let format = format!("{{{{.Id}}}} {{{{index .Labels \"{TOKEN_LABEL}\"}}}}");
+    let out = quick(engine, owner, &["image", "inspect", "--format", &format, &record.name])?;
+    let mut words = out.split_whitespace();
+    let seen = Seen {
+        id: words.next().unwrap_or_default().to_string(),
+        name: record.name.clone(),
+        kind: Kind::Image,
+        token: words.next().map(String::from),
+        labels: Default::default(),
+    };
+    let reported = Reported { engine_id: recording.engine_id.clone(), seen: vec![seen] };
+    resources::update(&recording.index, |ix| ix.confirm(&record.name, id, &reported))
+}
+
 /// Runs the build in the VM, then verifies and promotes it. Never panics on engine errors.
+/// Recorded in this Ducky's resources index (`Recording::this_ducky`).
 pub fn build(engine: &dyn Engine, owner: &OwnerKey, spec: &Spec) -> Run {
+    // A unit test's build never writes this install's index; `build_with` takes a test's own.
+    let recording = (!cfg!(test)).then(Recording::this_ducky);
+    build_with(engine, owner, spec, recording.as_ref())
+}
+
+/// [`build`] with the index passed in. `None`, or an index that can't take the record,
+/// builds the image unrecorded: it works as before and cleanup never offers it (the
+/// output's last line says why).
+pub fn build_with(engine: &dyn Engine, owner: &OwnerKey, spec: &Spec, recording: Option<&Recording>) -> Run {
     let started = Instant::now();
     let mut run = Run::default();
     if !tag_ok(spec.tag) {
@@ -317,7 +414,18 @@ pub fn build(engine: &dyn Engine, owner: &OwnerKey, spec: &Spec) -> Run {
         return run;
     }
     let (image, staging) = (image_name(owner, spec.tag), staging_name(owner, spec.build));
-    let job = JobSpec { program: "podman".into(), args: build_args(&staging, spec.dockerfile, spec.context, spec.no_cache), cwd: None, env: Vec::new(), timeout: spec.timeout };
+    let mut args = build_args(&staging, spec.dockerfile, spec.context, spec.no_cache);
+    let (mut record, mut unrecorded) = (None, None);
+    if let Some(recording) = recording {
+        match reserve(recording, owner, spec.tag) {
+            Ok(reserved) => {
+                args = recorded_args(args, &reserved);
+                record = Some((recording, reserved));
+            }
+            Err(why) => unrecorded = Some(why),
+        }
+    }
+    let job = JobSpec { program: "podman".into(), args, cwd: None, env: Vec::new(), timeout: spec.timeout };
     match engine.run(&spec.op, owner, &job) {
         Err(VmError::Cancelled(_)) => {
             run.cancelled = true;
@@ -333,11 +441,19 @@ pub fn build(engine: &dyn Engine, owner: &OwnerKey, spec: &Spec) -> Run {
                 run.error = Some(format!("The image build failed (exit {}).", out.exit_code));
             } else {
                 match promote(engine, owner, &staging, &image) {
-                    Ok((id, rollback)) => (run.image_id, run.rollback) = (Some(id), rollback),
+                    Ok((id, rollback)) => {
+                        if let Some((recording, reserved)) = &record {
+                            unrecorded = confirm(engine, owner, recording, reserved, &id).err();
+                        }
+                        (run.image_id, run.rollback) = (Some(id), rollback);
+                    }
                     Err(error) => run.error = Some(error),
                 }
             }
         }
+    }
+    if let Some(why) = unrecorded.filter(|_| run.error.is_none()) {
+        run.output = tail(&format!("{}\nNot recorded for storage cleanup: {}", run.output, clean(&why)), OUTPUT_CHARS);
     }
     run.seconds = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
     run
@@ -348,7 +464,8 @@ pub fn cancel(engine: &dyn Engine, op: &OperationKey) -> Result<(), String> {
     engine.cancel(op, CancelReason::ByCaller).map_err(|error| error.to_string())
 }
 
-/// A scripted Podman for tests: tags map to ids; `build` tags its `-t` with a new id.
+/// A scripted Podman for tests: tags map to ids; `build` tags every `-t` with a new id and
+/// keeps its `--label ducky.token=`.
 #[cfg(test)]
 pub mod fake {
     use super::super::{Capacity, Commands, EngineState, Health, Installer, JobResult, Recovery, Services, Storage, VmResult};
@@ -366,6 +483,8 @@ pub mod fake {
         /// Every build gives the same id (a fully cached rebuild).
         pub same_id: bool,
         pub calls: Vec<Vec<String>>,
+        /// Image id -> its `ducky.token` label.
+        pub tokens: HashMap<String, String>,
     }
 
     #[derive(Default)]
@@ -398,14 +517,21 @@ pub mod fake {
                         return Err(VmError::Cancelled(CancelReason::ByCaller));
                     }
                     if s.exit == 0 {
-                        let target = rest[rest.iter().position(|a| *a == "-t").unwrap() + 1].to_string();
                         s.builds += 1;
                         let id = if s.same_id { "sha-same".to_string() } else { format!("sha-{}", s.builds) };
-                        s.tags.insert(target, id);
+                        for pair in rest.windows(2) {
+                            if pair[0] == "-t" {
+                                s.tags.insert(pair[1].to_string(), id.clone());
+                            }
+                            if let Some(token) = pair[1].strip_prefix("ducky.token=").filter(|_| pair[0] == "--label") {
+                                s.tokens.insert(id.clone(), token.to_string());
+                            }
+                        }
                     }
                     answer(s.exit, &s.output.clone())
                 }
-                ["image", "inspect", _, _, name] => match s.tags.get(*name) {
+                ["image", "inspect", _, format, name] => match s.tags.get(*name) {
+                    Some(id) if format.contains("Labels") => answer(0, &format!("{id} {}", s.tokens.get(id).cloned().unwrap_or_default())),
                     Some(id) => answer(0, &id.clone()),
                     None => answer(1, ""),
                 },
@@ -442,6 +568,91 @@ mod tests {
 
     fn owner() -> OwnerKey {
         OwnerKey::new("b2e65e88-ecd9-49b7-9e34-e0d9a5c51312", "b2e65e88-ecd9-49b7-9e34-e0d9a5c51312")
+    }
+
+    /// The build alone, as before recording: these tests are about tags and output.
+    fn build(engine: &dyn Engine, owner: &OwnerKey, spec: &Spec) -> Run {
+        build_with(engine, owner, spec, None)
+    }
+
+    #[allow(clippy::disallowed_methods)] // a test's own temp folder
+    fn recording(name: &str) -> Recording {
+        let dir = std::env::temp_dir().join(format!("ducky-build-record-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Recording { index: dir.join("index.json"), engine_id: "vm-1".into() }
+    }
+
+    fn images(recording: &Recording) -> Vec<Record> {
+        resources::Index::load(&recording.index).unwrap().records.into_iter().filter(|r| r.kind == Kind::Image).collect()
+    }
+
+    #[test]
+    fn a_recorded_build_carries_the_label_and_both_tags() {
+        let podman = Podman::with("STEP 1/1: FROM alpine\n", 0);
+        let at = recording("argv");
+        let run = build_with(&podman, &owner(), &spec("web", 1), Some(&at));
+        assert_eq!(run.error, None);
+        assert!(!run.output.contains("Not recorded"), "{}", run.output);
+        let records = images(&at);
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert_eq!((record.state, record.id.clone(), record.display.as_str()), (resources::State::Ready, run.image_id.clone(), "web"));
+        assert_eq!((record.owner.engine.as_str(), record.owner.chat.as_str()), ("vm-1", owner().chat.as_str()));
+        assert!(record.name.starts_with("ducky-image-b2e65e88-") && record.name.ends_with(&record.token), "{}", record.name);
+
+        let argv = podman.0.lock().unwrap().calls.iter().find(|c| c[0] == "build").cloned().unwrap();
+        let label = format!("{TOKEN_LABEL}={}", record.token);
+        assert_eq!(argv, ["build", "--pull=never", "-t", "ducky-b2e65e88/staging-1", "--label", label.as_str(), "-t", record.name.as_str(), "/sbx/work/app"]);
+        // The caller's tag works as before, next to the reserved name.
+        assert_eq!(podman.id("ducky-b2e65e88/web"), run.image_id);
+        assert_eq!(podman.id(&record.name), run.image_id);
+        assert_eq!(podman.0.lock().unwrap().tokens.get(run.image_id.as_deref().unwrap()), Some(&record.token));
+    }
+
+    #[test]
+    fn a_failed_or_cancelled_build_leaves_no_ready_record() {
+        let at = recording("failed");
+        let failing = Podman::with("STEP 1/1: FROM alpine\nError: no such file\n", 1);
+        assert!(build_with(&failing, &owner(), &spec("web", 1), Some(&at)).error.is_some());
+        let cancelled = Podman::default();
+        cancelled.0.lock().unwrap().cancelled = true;
+        assert!(build_with(&cancelled, &owner(), &spec("web", 2), Some(&at)).cancelled);
+        assert!(build_with(&Podman::default(), &owner(), &spec("Bad Tag", 3), Some(&at)).error.is_some());
+        let records = images(&at);
+        assert_eq!(records.len(), 2, "a bad tag reserves nothing");
+        assert!(records.iter().all(|r| r.state == resources::State::Intent && r.id.is_none()));
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // damages the test's own index file
+    fn each_rebuild_is_its_own_record_and_an_unwritable_index_still_builds() {
+        let podman = Podman::with("STEP 1/1: FROM alpine\n", 0);
+        let at = recording("rebuild");
+        let first = build_with(&podman, &owner(), &spec("web", 1), Some(&at));
+        let second = build_with(&podman, &owner(), &spec("web", 2), Some(&at));
+        let ids: Vec<Option<String>> = images(&at).into_iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![first.image_id.clone(), second.image_id.clone()]);
+        assert_eq!(podman.id("ducky-b2e65e88/web:latest-rollback"), first.image_id, "the replaced image keeps its rollback tag");
+
+        // A damaged index: the build goes on unrecorded and says so.
+        std::fs::write(&at.index, "{nope").unwrap();
+        let third = build_with(&podman, &owner(), &spec("web", 3), Some(&at));
+        assert_eq!(third.error, None);
+        assert!(third.output.contains("Not recorded for storage cleanup"), "{}", third.output);
+        let argv = podman.0.lock().unwrap().calls.iter().rev().find(|c| c[0] == "build").cloned().unwrap();
+        assert_eq!(argv, build_args("ducky-b2e65e88/staging-3", None, "/sbx/work/app", false));
+    }
+
+    #[test]
+    fn a_record_is_not_confirmed_for_an_image_without_its_token() {
+        let podman = Podman::with("STEP 1/1: FROM alpine\n", 0);
+        let at = recording("forged");
+        let record = reserve(&at, &owner(), "web").unwrap();
+        // Something else holds the reserved name, without the label.
+        podman.0.lock().unwrap().tags.insert(record.name.clone(), "sha-other".into());
+        assert!(confirm(&podman, &owner(), &at, &record, "sha-other").is_err());
+        assert_eq!(images(&at)[0].state, resources::State::Intent);
     }
 
     fn spec(tag: &str, build: u64) -> Spec<'_> {
