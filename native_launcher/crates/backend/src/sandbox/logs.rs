@@ -3,12 +3,17 @@
 //! container) and gets only what is new.
 //!
 //! Answer: `{ok, text, next, since, restarted, running}`; a refusal is `{ok: false, error}`.
+//!
+//! [`panel_logs`] is the dashboard's `sandbox_logs(row_id, cursor, limit)`: the row is found
+//! through the chat rows, and the cursor is opaque and bound to the row that issued it.
 
 use std::io::{Read as _, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
+use super::inventory::Inventory;
+use super::rows::container_rows;
 use super::vm::logs::{self as vm_logs, ContainerRow};
 use super::vm::{Engine, OwnerKey};
 use super::{fail, number, paths, programs, text, Fields};
@@ -122,11 +127,106 @@ pub async fn sandbox_logs_with(conv_id: &str, name: &str, kind: &str, service: &
     }
 }
 
-/// `sandbox_logs(conv_id, name, kind, service="", offset=-1, since="")` for a checked chat.
-pub async fn sandbox_logs(conv_id: &str, args: &Fields) -> Value {
+/// `sandbox_logs(conv_id, name, kind, service="", offset=-1, since="")` for a checked chat,
+/// its containers found through `inv`'s chat rows (never the VM: a stopped one stays stopped).
+pub async fn sandbox_logs(inv: &Inventory, conv_id: &str, args: &Fields) -> Value {
     let engine = super::vm::production();
-    // ponytail: no rows until `chat_rows` lands; the container side passes them then.
-    sandbox_logs_with(conv_id, &text(args, "name"), &text(args, "kind"), &text(args, "service"), number(args, "offset", -1.0) as i64, &text(args, "since"), &[], engine.as_deref()).await
+    sandbox_logs_with(conv_id, &text(args, "name"), &text(args, "kind"), &text(args, "service"), number(args, "offset", -1.0) as i64, &text(args, "since"), &container_rows(inv), engine.as_deref()).await
+}
+
+// ── the dashboard's `sandbox_logs(row_id, cursor, limit)` ───────────────────────────────
+
+pub const PANEL_LIMIT_DEFAULT: usize = 500;
+pub const PANEL_LIMIT_MAX: usize = 5000;
+pub const FOREIGN_CURSOR: &str = "This cursor was not issued for this row; ask again without one.";
+
+/// What a panel row id names: `app:<chat>/<name>`, `run:<chat>/<session id>`, else a
+/// container by its inventory id, its container name, `<group>/<service>` or a lone group.
+enum Target {
+    Program { conv_id: String, kind: &'static str, name: String },
+    Container(ContainerRow),
+}
+
+impl Target {
+    fn conv_id(&self) -> &str {
+        match self {
+            Target::Program { conv_id, .. } => conv_id,
+            Target::Container(row) => &row.conv_id,
+        }
+    }
+}
+
+fn target(inv: &Inventory, rows: &[ContainerRow], row_id: &str) -> Option<Target> {
+    for (prefix, kind) in [("app:", "app"), ("run:", "run")] {
+        if let Some(rest) = row_id.strip_prefix(prefix) {
+            let (conv_id, name) = rest.split_once('/')?;
+            return paths::valid_conv(conv_id).ok().filter(|_| !name.is_empty()).map(|conv_id| Target::Program { conv_id, kind, name: name.to_string() });
+        }
+    }
+    let by_id = inv.snapshot("service").and_then(|snap| snap.rows.into_iter().find(|r| r.id == row_id)).map(|r| r.name);
+    let container = by_id.as_deref().unwrap_or(row_id);
+    rows.iter()
+        .find(|r| r.container == container || format!("{}/{}", r.name, r.service) == row_id || (r.service.is_empty() && r.name == row_id))
+        .cloned()
+        .map(Target::Container)
+}
+
+/// The cursor's tag: which row issued it. Opaque to the caller, stable within this backend.
+fn tag(row_id: &str) -> String {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    format!("{:016x}", BuildHasherDefault::<DefaultHasher>::default().hash_one(row_id))
+}
+
+/// The value inside a cursor this row issued (`o<offset>` or `s<since>`); anything else is refused.
+fn cursor_value(row_id: &str, cursor: &str, mark: char) -> Result<Option<String>, ()> {
+    if cursor.is_empty() {
+        return Ok(None);
+    }
+    let value = cursor.strip_prefix(&tag(row_id)).and_then(|rest| rest.strip_prefix('.')).and_then(|rest| rest.strip_prefix(mark)).ok_or(())?;
+    let digits = !value.is_empty() && value.chars().all(|c| c.is_ascii_digit() || (mark == 's' && c == '.'));
+    if digits { Ok(Some(value.to_string())) } else { Err(()) }
+}
+
+/// `sandbox_logs(row_id, cursor='', limit=500)` for the dashboard. No cursor: the end (the
+/// last `limit` lines); a cursor this row issued: only what came after. `caller_conv` (when
+/// the tab is a chat's) refuses another chat's row. Answers `SandboxReply<SandboxPage<
+/// SandboxLogLine>>` plus `restarted` and `running`.
+pub async fn panel_logs(inv: &Inventory, engine: Option<&dyn Engine>, caller_conv: &str, row_id: &str, cursor: &str, limit: usize) -> Value {
+    use super::panel::refusal;
+    let rows = container_rows(inv);
+    let Some(target) = target(inv, &rows, row_id) else {
+        return refusal("not_found", format!("No app, run or container '{row_id}'."), None);
+    };
+    if !caller_conv.is_empty() && target.conv_id() != caller_conv {
+        return refusal("forbidden", "This row belongs to another chat.".into(), Some("Open the Sandbox tab from that chat."));
+    }
+    let mark = if matches!(target, Target::Container(_)) { 's' } else { 'o' };
+    let Ok(value) = cursor_value(row_id, cursor, mark) else {
+        return refusal("invalid", FOREIGN_CURSOR.into(), None);
+    };
+    let out = match &target {
+        Target::Program { conv_id, kind, name } => {
+            let offset = value.as_deref().map_or(-1, |v| v.parse().unwrap_or(-1));
+            sandbox_logs_with(conv_id, name, kind, "", offset, "", &rows, engine).await
+        }
+        Target::Container(row) => sandbox_logs_with(&row.conv_id, &row.name, &row.kind, &row.service, -1, value.as_deref().unwrap_or(""), &rows, engine).await,
+    };
+    if out["ok"] != true {
+        let error = out["error"].as_str().unwrap_or_default().to_string();
+        return refusal(if error == vm_logs::STOPPED { "disconnected" } else { "unknown" }, error, None);
+    }
+    let at = paths::now();
+    let mut lines: Vec<Value> = out["text"].as_str().unwrap_or_default().lines().map(|line| json!({"at": at, "stream": "stdout", "text": line})).collect();
+    if value.is_none() {
+        let limit = if limit == 0 { PANEL_LIMIT_DEFAULT } else { limit.min(PANEL_LIMIT_MAX) };
+        lines.drain(..lines.len().saturating_sub(limit));
+    }
+    let next = if mark == 's' { format!("s{}", out["since"].as_str().unwrap_or_default()) } else { format!("o{}", out["next"]) };
+    json!({
+        // Logs carry no revision of their own.
+        "ok": true, "generation": 0, "items": lines, "next_cursor": format!("{}.{next}", tag(row_id)),
+        "restarted": out["restarted"], "running": out["running"],
+    })
 }
 
 #[cfg(test)]
@@ -243,5 +343,85 @@ mod tests {
         assert!(out["next"].is_u64() && out["since"].is_string() && out["restarted"].is_boolean());
         let missing = sandbox_logs_with("chat-a", "", "app", "", -1, "", &[], None).await;
         assert_eq!(missing["ok"], false);
+    }
+
+    // ── through the chat rows, and the panel's call ──────────────────────────────────────
+
+    const PS: &str = r#"[
+      {"Id":"a1","Names":["shop-web-1"],"Image":"node:22","State":"running","Created":1700000300,
+       "Labels":{"ducky.chat":"chat-a","com.docker.compose.project":"shop","com.docker.compose.service":"web"}},
+      {"Id":"a2","Names":["shop-db-1"],"Image":"postgres:16","State":"running","Created":1700000200,
+       "Labels":{"ducky.chat":"chat-a","com.docker.compose.project":"shop","com.docker.compose.service":"db"}},
+      {"Id":"b1","Names":["api"],"Image":"python:3.12","State":"running","Created":1700000400,"Labels":{"ducky.chat":"chat-b"}}
+    ]"#;
+
+    fn inventory() -> std::sync::Arc<Inventory> {
+        let (inv, probe, _) = crate::sandbox::inventory::tests::setup(crate::sandbox::vm::EngineState::Ready, 0);
+        *probe.rows.lock().unwrap() = crate::sandbox::rows::parse_ps(PS).unwrap();
+        inv.refresh("service");
+        inv
+    }
+
+    #[tokio::test]
+    async fn a_containers_log_is_found_through_the_chats_rows() {
+        let (inv, fake) = (inventory(), FakeEngine::ready());
+        let rows = container_rows(&inv);
+        let out = sandbox_logs_with("chat-a", "shop", "stack", "db", -1, "", &rows, Some(&fake)).await;
+        assert_eq!(out["text"], "logs --tail 500 shop-db-1", "{out}");
+        let lone = sandbox_logs_with("chat-b", "api", "container", "", -1, "", &rows, Some(&fake)).await;
+        assert_eq!(lone["text"], "logs --tail 500 api", "{lone}");
+        let asleep = FakeEngine::sleeping();
+        let out = sandbox_logs_with("chat-a", "shop", "stack", "db", -1, "", &rows, Some(&asleep)).await;
+        assert_eq!(out["error"], vm_logs::STOPPED);
+        assert_eq!(asleep.starts(), 0, "a log read never starts the VM");
+    }
+
+    #[tokio::test]
+    async fn the_panel_call_tails_then_follows_its_cursor() {
+        let (inv, fake) = (inventory(), FakeEngine::ready());
+        let first = panel_logs(&inv, Some(&fake), "", "shop/db", "", 500).await;
+        assert_eq!((first["ok"].clone(), first["generation"].clone()), (json!(true), json!(0)), "{first}");
+        assert_eq!(first["items"][0]["text"], "logs --tail 500 shop-db-1");
+        assert_eq!(first["items"][0]["stream"], "stdout");
+        assert_eq!(first["restarted"], false);
+        let cursor = first["next_cursor"].as_str().unwrap().to_string();
+        let next = panel_logs(&inv, Some(&fake), "chat-a", "shop/db", &cursor, 500).await;
+        let text = next["items"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("logs --tail 500 --since ") && text.ends_with(" shop-db-1"), "{next}");
+        // The inventory id and the container name name the same row.
+        let by_id = panel_logs(&inv, Some(&fake), "", "a2", "", 500).await;
+        assert_eq!(by_id["items"][0]["text"], "logs --tail 500 shop-db-1");
+        // An app's cursor is a byte offset bound to its row.
+        let app = tag("app:chat-a/vite");
+        assert_eq!(cursor_value("app:chat-a/vite", &format!("{app}.o18234"), 'o'), Ok(Some("18234".into())));
+        assert_eq!(cursor_value("app:chat-a/vite", &format!("{app}.o-1"), 'o'), Err(()));
+        assert_eq!(panel_logs(&inv, Some(&fake), "", "nothing", "", 500).await["code"], "not_found");
+    }
+
+    #[tokio::test]
+    async fn a_cursor_from_another_row_is_refused() {
+        let (inv, fake) = (inventory(), FakeEngine::ready());
+        let cursor = panel_logs(&inv, Some(&fake), "", "shop/db", "", 500).await["next_cursor"].as_str().unwrap().to_string();
+        let ran = fake.executions();
+        for (row, cursor) in [("shop/web", cursor.as_str()), ("shop/db", "made-up"), ("shop/db", "")] {
+            let out = panel_logs(&inv, Some(&fake), "", row, cursor, 500).await;
+            if cursor.is_empty() {
+                assert_eq!(out["ok"], true, "no cursor is always fine");
+            } else {
+                assert_eq!((out["ok"].clone(), out["code"].clone(), out["error"].clone()), (json!(false), json!("invalid"), json!(FOREIGN_CURSOR)), "{row} {cursor}");
+            }
+        }
+        assert_eq!(fake.executions(), ran + 1, "a refused cursor reads nothing");
+    }
+
+    #[tokio::test]
+    async fn another_chats_row_id_is_refused() {
+        let (inv, fake) = (inventory(), FakeEngine::ready());
+        for row in ["shop/db", "a1", "app:chat-a/vite", "run:chat-a/s1"] {
+            let out = panel_logs(&inv, Some(&fake), "chat-b", row, "", 500).await;
+            assert_eq!(out["code"], "forbidden", "{row}: {out}");
+        }
+        assert_eq!(fake.executions(), 0);
+        assert_eq!(panel_logs(&inv, Some(&fake), "chat-b", "api", "", 500).await["ok"], true, "its own row is read");
     }
 }
