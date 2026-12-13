@@ -37,9 +37,8 @@ pub mod size;
 pub mod uninstall;
 pub mod upgrade;
 pub mod windows;
-// Not built yet, waiting on what it imports (see WAITING below): stacks needs
-// sandbox::agent_actions / agent_reads (they live under sandbox::tools now), sandbox::volumes
-// and walls::command.
+// Not built yet, waiting on what it imports (see WAITING below): stacks needs sandbox::volumes,
+// which sandbox/mod.rs does not declare yet.
 
 /// Files under `vm/` that stay undeclared until what they import exists.
 #[cfg(test)]
@@ -50,7 +49,7 @@ pub use contracts::*;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -258,6 +257,40 @@ pub trait Client: Send + Sync {
     /// `args` after the client's own first arguments, `env` added to its environment. Ends with
     /// `TimedOut` past `timeout` and `Cancelled` once `cancel` is set, the process killed.
     fn run(&self, args: &[String], env: &[(String, String)], timeout: Duration, cancel: &Cancel) -> VmResult<JobResult>;
+
+    /// `service cluster-start`: this owner's kind cluster. Never a podman step.
+    fn start_cluster(&self, owner: &OwnerKey) -> Value {
+        block_on(|| cluster::MACHINE.start_cluster(owner))
+            .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": format!("the cluster start did not run: {e}")}))
+    }
+
+    /// `service transfer`: an image archive in or out; stops once `cancel` is set.
+    fn transfer(&self, owner: &OwnerKey, args: &[String], cancel: &AtomicBool) -> Result<Value, String> {
+        super::image_archive::run_transfer(owner, args, cancel)
+    }
+}
+
+/// Runs one future to its end on a thread of its own (callers here are blocking).
+fn block_on<F: Future>(make: impl FnOnce() -> F + Send) -> Result<F::Output, String>
+where
+    F::Output: Send,
+{
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+            Ok(rt.block_on(make()))
+        })
+        .join()
+        .unwrap_or_else(|_| Err("it stopped unexpectedly".into()))
+    })
+}
+
+/// A cluster or transfer answer as a job's result: its JSON out, or its own sentence as the failure.
+fn answer_job(answer: Result<Value, String>) -> JobResult {
+    match answer {
+        Ok(value) => JobResult { exit_code: 0, stdout: value.to_string().into_bytes(), stderr: Vec::new() },
+        Err(why) => JobResult { exit_code: 1, stdout: Vec::new(), stderr: why.into_bytes() },
+    }
 }
 
 /// The engine's own podman client (`engine::podman` for its OS and machine), built per run so
@@ -374,13 +407,48 @@ impl Vm {
         self.client.run(&job.args, &job.env, job.timeout, cancel)
     }
 
-    /// One job: `podman` runs as is; `service` runs `project_services::service_jobs` in order,
-    /// stopping at the first failure. Nothing else runs.
+    /// `service transfer <service> …`: the archive path gets what follows the service name. A
+    /// cancel or the job's timeout sets its stop flag.
+    fn transfer_job(&self, owner: &OwnerKey, job: &JobSpec, cancel: &Cancel) -> VmResult<JobResult> {
+        let args = job.args.get(2..).unwrap_or_default();
+        let (stop, done) = (AtomicBool::new(false), AtomicBool::new(false));
+        let deadline = std::time::Instant::now() + job.timeout;
+        let (answer, ended) = std::thread::scope(|s| {
+            let watch = s.spawn(|| loop {
+                if done.load(Ordering::SeqCst) {
+                    return None;
+                }
+                let ended = cancel.reason().map(VmError::Cancelled).or_else(|| (std::time::Instant::now() >= deadline).then_some(VmError::TimedOut { after: job.timeout }));
+                if ended.is_some() {
+                    stop.store(true, Ordering::SeqCst);
+                    return ended;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            });
+            let answer = self.client.transfer(owner, args, &stop);
+            done.store(true, Ordering::SeqCst);
+            (answer, watch.join().ok().flatten())
+        });
+        match ended {
+            Some(ended) => Err(ended),
+            None => Ok(answer_job(answer)),
+        }
+    }
+
+    /// One job: `podman` runs as is; `service cluster-start` starts this owner's cluster and
+    /// `service transfer` moves an image archive (neither is a podman step); any other `service`
+    /// verb runs `project_services::service_jobs` in order, stopping at the first failure.
+    /// Nothing else runs.
     fn job(&self, owner: &OwnerKey, job: &JobSpec, cancel: &Cancel) -> VmResult<JobResult> {
-        let jobs = match job.program.as_str() {
-            "podman" => vec![job.clone()],
-            "service" => super::project_services::service_jobs(job, owner).map_err(|reason| VmError::BadRequest { reason })?,
-            other => return Err(VmError::BadRequest { reason: format!("the VM runs podman and service jobs, not {other:?}") }),
+        let verb = if job.program == "service" { job.args.first().map(String::as_str) } else { None };
+        let jobs = match (job.program.as_str(), verb) {
+            ("podman", _) => vec![job.clone()],
+            ("service", Some("cluster-start" | "transfer")) => {
+                job.validate()?;
+                Vec::new()
+            }
+            ("service", _) => super::project_services::service_jobs(job, owner).map_err(|reason| VmError::BadRequest { reason })?,
+            (other, _) => return Err(VmError::BadRequest { reason: format!("the VM runs podman and service jobs, not {other:?}") }),
         };
         match self.engine.state() {
             EngineState::Stale => return Err(gate(&EngineState::Stale).unwrap_err()),
@@ -389,6 +457,15 @@ impl Vm {
         }
         self.wake_for_job()?;
         let _held = self.engine.hold();
+        match verb {
+            Some("cluster-start") => {
+                let started = self.client.start_cluster(owner);
+                let refused = || started["error"].as_str().map_or_else(|| started.to_string(), String::from);
+                return Ok(answer_job(if started["ok"] == true { Ok(started.clone()) } else { Err(refused()) }));
+            }
+            Some("transfer") => return self.transfer_job(owner, job, cancel),
+            _ => {}
+        }
         let mut last = Err(VmError::BadRequest { reason: "the service job has no steps".into() });
         for step in &jobs {
             if step.program != "podman" {
@@ -1080,6 +1157,8 @@ mod tests {
         fail: Mutex<Option<String>>,
         /// Run until cancelled (or the timeout).
         hang: std::sync::atomic::AtomicBool,
+        clusters: AtomicU32,
+        transfers: Mutex<Vec<Vec<String>>>,
     }
 
     impl Client for FakeClient {
@@ -1097,6 +1176,28 @@ mod tests {
             }
             let failed = self.fail.lock().unwrap().as_deref() == args.first().map(String::as_str);
             Ok(JobResult { exit_code: i32::from(failed), stdout: args.join(" ").into_bytes(), stderr: Vec::new() })
+        }
+
+        fn start_cluster(&self, owner: &OwnerKey) -> Value {
+            self.clusters.fetch_add(1, Ordering::SeqCst);
+            if self.fail.lock().unwrap().as_deref() == Some("cluster-start") {
+                return json!({"ok": false, "refused": true, "error": "2 clusters are already running."});
+            }
+            json!({"ok": true, "cluster": format!("ducky-{}", owner.sandbox), "state": "running"})
+        }
+
+        fn transfer(&self, _owner: &OwnerKey, args: &[String], cancel: &AtomicBool) -> Result<Value, String> {
+            self.transfers.lock().unwrap().push(args.to_vec());
+            if self.hang.load(Ordering::SeqCst) {
+                while !cancel.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                return Err("the transfer stopped".into());
+            }
+            if self.fail.lock().unwrap().as_deref() == Some("transfer") {
+                return Err("That archive is bigger than the disk has room for.".into());
+            }
+            Ok(json!({"ok": true, "image": "ducky-ab12/web"}))
         }
     }
 
@@ -1186,6 +1287,61 @@ mod tests {
         assert_eq!(vm.cancel(&op, CancelReason::ByCaller), Ok(()));
         assert_eq!(running.join().unwrap(), Err(VmError::Cancelled(CancelReason::ByCaller)));
         assert!(matches!(vm.cancel(&OperationKey("never".into()), CancelReason::ByCaller), Err(VmError::NotFound { .. })));
+    }
+
+    fn service_job(args: &[&str]) -> JobSpec {
+        JobSpec { program: "service".into(), ..podman_job(args) }
+    }
+
+    #[test]
+    fn a_cluster_start_job_never_reaches_podman() {
+        let (vm, fake, client) = with_fake_client((true, false));
+        let ran = vm.run(&OperationKey("c1".into()), &owner(), &service_job(&["cluster-start", "dev"])).unwrap();
+        assert_eq!(ran.exit_code, 0);
+        assert_eq!(serde_json::from_slice::<Value>(&ran.stdout).unwrap()["state"], "running");
+        assert_eq!(client.clusters.load(Ordering::SeqCst), 1);
+        assert!(client.calls.lock().unwrap().is_empty(), "no podman step");
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 1, "the engine's start rule still applies");
+
+        // A refusal is the job's failure with its own sentence.
+        *client.fail.lock().unwrap() = Some("cluster-start".into());
+        let refused = vm.run(&OperationKey("c2".into()), &owner(), &service_job(&["cluster-start", "dev"])).unwrap();
+        assert_eq!((refused.exit_code, refused.stderr), (1, b"2 clusters are already running.".to_vec()));
+        assert!(client.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_transfer_job_runs_the_archive_path() {
+        let (vm, _fake, client) = with_fake_client((true, true));
+        let job = service_job(&["transfer", "web", "import", "C:/Users/me/web.tar"]);
+        let ran = vm.run(&OperationKey("t1".into()), &owner(), &job).unwrap();
+        assert_eq!(ran.exit_code, 0);
+        assert_eq!(*client.transfers.lock().unwrap(), [["import", "C:/Users/me/web.tar"]]);
+        assert!(client.calls.lock().unwrap().is_empty(), "no podman step");
+
+        *client.fail.lock().unwrap() = Some("transfer".into());
+        let refused = vm.run(&OperationKey("t2".into()), &owner(), &job).unwrap();
+        assert_eq!((refused.exit_code, refused.stderr), (1, b"That archive is bigger than the disk has room for.".to_vec()));
+
+        // One run per operation.
+        assert_eq!(vm.run(&OperationKey("t1".into()), &owner(), &job).unwrap(), ran);
+        assert_eq!(client.transfers.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn cancel_reaches_a_running_transfer() {
+        let (vm, _fake, client) = with_fake_client((true, true));
+        client.hang.store(true, Ordering::SeqCst);
+        let op = OperationKey("long-transfer".into());
+        let running = {
+            let (vm, op) = (Arc::clone(&vm), op.clone());
+            std::thread::spawn(move || vm.run(&op, &owner(), &service_job(&["transfer", "web", "export", "web", "C:/out.tar"])))
+        };
+        while client.transfers.lock().unwrap().is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(vm.cancel(&op, CancelReason::ByCaller), Ok(()));
+        assert_eq!(running.join().unwrap(), Err(VmError::Cancelled(CancelReason::ByCaller)));
     }
 
     #[test]
