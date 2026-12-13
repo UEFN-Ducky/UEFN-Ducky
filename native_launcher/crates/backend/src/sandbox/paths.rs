@@ -388,14 +388,57 @@ pub fn is_chat_sandbox(path: &Path) -> bool {
     path.join(TOUCH).is_file() || ["work", "home", "logs"].iter().all(|sub| path.join(sub).is_dir())
 }
 
+/// The folders sandboxes live in: the root, and on Windows the old app data root too, whose
+/// sandboxes move only when used again (S1.18h). Ducky's own read: no walls rule grants or
+/// lists the old root because of it.
+fn roots_for(windows_layout: bool) -> Vec<PathBuf> {
+    if windows_layout { vec![root(), legacy_root()] } else { vec![root()] }
+}
+
+/// Every chat sandbox. On Windows the ones still in the old root come too, `"moved": false`;
+/// one whose chat also has a folder in the new root is `"leftover": true` (the new one is the
+/// sandbox, the old one only waits for the prune). Callers may ignore both fields.
 pub fn list_sandboxes() -> Vec<Value> {
-    let Ok(entries) = std::fs::read_dir(root()) else { return Vec::new() };
-    let mut out: Vec<(String, PathBuf)> = entries.flatten().map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.path())).collect();
-    out.sort();
-    out.into_iter()
-        .filter(|(name, path)| path.is_dir() && CONV_ID.is_match(name) && is_chat_sandbox(path))
-        .map(|(name, path)| json!({"conv_id": name, "path": path.to_string_lossy(), "last_used": last_used(&path)}))
-        .collect()
+    list_in(&roots_for(windows_layout()))
+}
+
+fn list_in(roots: &[PathBuf]) -> Vec<Value> {
+    let mut rows = Vec::new();
+    for (at, folder) in roots.iter().enumerate() {
+        let Ok(entries) = std::fs::read_dir(folder) else { continue };
+        let mut found: Vec<(String, PathBuf)> = entries.flatten().map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.path())).collect();
+        found.sort();
+        for (name, path) in found.into_iter().filter(|(name, path)| path.is_dir() && CONV_ID.is_match(name) && is_chat_sandbox(path)) {
+            let mut row = json!({"conv_id": name, "path": path.to_string_lossy(), "last_used": last_used(&path)});
+            if at > 0 {
+                row["moved"] = json!(false);
+                if is_chat_sandbox(&roots[0].join(&name)) {
+                    row["leftover"] = json!(true);
+                }
+            }
+            rows.push(row);
+        }
+    }
+    rows
+}
+
+/// A chat's sandbox where it is now, never moved: the new folder, else (Windows) the old one
+/// not moved yet. For deleting it in place (clear, prune); every use goes through [`sandbox_dir`].
+pub fn sandbox_dir_in_place(conv_id: &str) -> Result<PathBuf, String> {
+    let id = valid_conv(conv_id)?;
+    Ok(if windows_layout() { in_place_in(&root(), &legacy_root(), &id) } else { root().join(id) })
+}
+
+fn in_place_in(new_root: &Path, old_root: &Path, id: &str) -> PathBuf {
+    let (new, old) = (new_root.join(id), old_root.join(id));
+    if new.exists() || !is_chat_sandbox(&old) { new } else { old }
+}
+
+/// The chat's old folder when it has a new one too (Windows): a leftover to delete.
+pub fn leftover_dir(conv_id: &str) -> Option<PathBuf> {
+    let id = valid_conv(conv_id).ok()?;
+    let old = legacy_root().join(&id);
+    (windows_layout() && is_chat_sandbox(&root().join(&id)) && is_chat_sandbox(&old)).then_some(old)
 }
 
 /// Delete a folder tree; the paths that could not go (a program still has them open). A link
@@ -435,16 +478,27 @@ pub fn remove_tree(path: &Path) -> Vec<String> {
     failed
 }
 
-/// Chats whose sandbox is unused for `PRUNE_AFTER_S`, or whose chat was deleted.
+/// Chats whose sandbox is unused for `PRUNE_AFTER_S`, or whose chat was deleted. Leftover old
+/// folders (Windows, the chat has a new one) are deleted here, in place: clearing them by chat
+/// id would take the chat's live sandbox.
 pub fn stale(now_s: f64, chat_exists: Option<&dyn Fn(&str) -> bool>) -> Vec<String> {
-    list_sandboxes()
-        .into_iter()
-        .filter(|row| {
-            let id = row["conv_id"].as_str().unwrap_or_default();
-            chat_exists.is_some_and(|exists| !exists(id)) || now_s - row["last_used"].as_f64().unwrap_or_default() > PRUNE_AFTER_S
-        })
-        .filter_map(|row| row["conv_id"].as_str().map(str::to_string))
-        .collect()
+    stale_in(&roots_for(windows_layout()), now_s, chat_exists)
+}
+
+fn stale_in(roots: &[PathBuf], now_s: f64, chat_exists: Option<&dyn Fn(&str) -> bool>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for row in list_in(roots) {
+        if row["leftover"] == true {
+            remove_tree(Path::new(row["path"].as_str().unwrap_or_default()));
+            continue;
+        }
+        let id = row["conv_id"].as_str().unwrap_or_default().to_string();
+        let unused = now_s - row["last_used"].as_f64().unwrap_or_default() > PRUNE_AFTER_S;
+        if (chat_exists.is_some_and(|exists| !exists(&id)) || unused) && !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
 }
 
 // ── manifest.json ────────────────────────────────────────────────────────────
@@ -820,6 +874,76 @@ pub(super) mod tests {
         let cut = short(&json!({"command": "x".repeat(2000), "list": (0..60).collect::<Vec<_>>()}));
         assert!(cut["command"].as_str().unwrap().chars().count() < 700);
         assert_eq!(cut["list"].as_array().unwrap().len(), 40);
+    }
+
+    // ── sandboxes still in the old root (S1.18h) ──
+
+    /// A chat sandbox folder at `dir`, last used `at`.
+    fn sandbox_at(dir: &Path, at: f64) {
+        for sub in ["work", "home", "logs"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        std::fs::write(dir.join("work").join("big.bin"), vec![0u8; 4096]).unwrap();
+        std::fs::write(dir.join(TOUCH), format!("{}", at as i64)).unwrap();
+    }
+
+    #[test]
+    fn an_unmoved_old_sandbox_is_listed() {
+        let base = temp_base("old-listed");
+        let roots = [base.join("new"), base.join("old")];
+        sandbox_at(&roots[1].join("c7"), now());
+        let rows = list_in(&roots);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["conv_id"], "c7");
+        assert_eq!(rows[0]["moved"], false);
+        assert!(rows[0].get("leftover").is_none());
+        assert_eq!(PathBuf::from(rows[0]["path"].as_str().unwrap()), roots[1].join("c7"));
+        assert!(dir_size(Path::new(rows[0]["path"].as_str().unwrap()), 1000) >= 4096, "its size reads like any other");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pruning_an_old_sandbox_deletes_it_in_place() {
+        let base = temp_base("old-pruned");
+        let roots = [base.join("new"), base.join("old")];
+        sandbox_at(&roots[1].join("c7"), now() - PRUNE_AFTER_S - 60.0);
+        assert_eq!(stale_in(&roots, now(), None), ["c7"]);
+        let here = in_place_in(&roots[0], &roots[1], "c7");
+        assert_eq!(here, roots[1].join("c7"), "cleared where it is");
+        assert!(remove_tree(&here).is_empty());
+        assert!(!roots[1].join("c7").exists());
+        assert!(!roots[0].join("c7").exists(), "nothing is made in the new root");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_new_folder_wins_over_an_old_one() {
+        let base = temp_base("old-leftover");
+        let roots = [base.join("new"), base.join("old")];
+        sandbox_at(&roots[0].join("c7"), now());
+        sandbox_at(&roots[1].join("c7"), now() - PRUNE_AFTER_S - 60.0);
+        let rows = list_in(&roots);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(PathBuf::from(rows[0]["path"].as_str().unwrap()), roots[0].join("c7"));
+        assert!(rows[0].get("moved").is_none());
+        assert_eq!((&rows[1]["moved"], &rows[1]["leftover"]), (&json!(false), &json!(true)));
+        assert_eq!(in_place_in(&roots[0], &roots[1], "c7"), roots[0].join("c7"));
+        // The prune removes the leftover itself and never names the chat: its sandbox is in use.
+        assert!(stale_in(&roots, now(), None).is_empty());
+        assert!(!roots[1].join("c7").exists());
+        assert!(roots[0].join("c7").join("work").is_dir());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn macos_and_linux_list_one_root() {
+        assert_eq!(roots_for(false), [root()]);
+        assert_eq!(roots_for(true).len(), 2);
+        if !cfg!(windows) {
+            assert!(!windows_layout());
+            assert_eq!(sandbox_dir_in_place("c7").unwrap(), root().join("c7"));
+            assert!(leftover_dir("c7").is_none());
+        }
     }
 
     // ── the walled environment on drive letters (S1.18d) ──
