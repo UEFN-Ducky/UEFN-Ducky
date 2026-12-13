@@ -267,6 +267,16 @@ pub fn style(hwnd: Hwnd) -> u32 {
     unsafe { GetWindowLongW(hwnd, GWL_STYLE) as u32 }
 }
 
+pub fn ex_style(hwnd: Hwnd) -> u32 {
+    // SAFETY: a plain query (GWL_EXSTYLE).
+    unsafe { GetWindowLongW(hwnd, -20) as u32 }
+}
+
+pub fn iconic(hwnd: Hwnd) -> bool {
+    // SAFETY: a plain query.
+    unsafe { IsIconic(hwnd) != 0 }
+}
+
 pub fn pid(hwnd: Hwnd) -> u32 {
     let mut pid = 0u32;
     // SAFETY: `pid` outlives the call.

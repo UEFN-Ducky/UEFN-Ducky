@@ -21,7 +21,6 @@ FORWARDED: dict[str, list[Any]] = {
     "window_spotlight_replay": [{"target": "header.settings", "title": "Settings"}],
     "set_sidebar_only_layout": [True],
     "get_sidebar_only_saved_bounds": [],
-    "list_window_views": [],
     "exit_all": [],
 }
 
@@ -191,7 +190,7 @@ def test_window_calls_go_to_the_shell_as_sent(shell, rust_store):
 
 def test_a_shell_refusal_or_no_shell_is_an_error(shell, rust_store):
     shell.refuse = "no window"
-    status, reply = rust_store.call("list_window_views")
+    status, reply = rust_store.call("get_sidebar_only_saved_bounds")
     assert status == 200 and reply == {"ok": False, "error": "no window"}
     shell.server.shutdown()
     shell.server.server_close()
@@ -200,12 +199,29 @@ def test_a_shell_refusal_or_no_shell_is_an_error(shell, rust_store):
     assert _result(rust_store.call("exit_all")) is True
 
 
+def test_window_views_are_rusts_and_list_the_screens_as_python(shell, rust_store):
+    """The native app has no desktop shell: a forwarded list reached nobody and the phone
+    saw no screens or windows (Dec 2026)."""
+    import sys
+
+    from frontend.window_view import list_window_views
+
+    shell.calls.clear()
+    got = _result(rust_store.call("list_window_views"))
+    assert shell.calls == []
+    assert isinstance(got, list)
+    if sys.platform == "win32":
+        screens = [r for r in got if r["kind"] in ("desktop", "monitor")]
+        assert screens == [r for r in list_window_views() if r["kind"] in ("desktop", "monitor")]
+        assert screens[0]["id"] == "desktop"
+
+
 def test_reach_matches_pythons_deny_lists(rust_store):
     from frontend.duckyos_account import OFF_PC_DENY, REMOTE_DENY
 
     status, reaches = rust_store.request("/__rs/api/methods")
     assert status == 200
-    ours = [*FORWARDED, *FOCUS, "claim_tab", "get_tab_owner", "focus_tab", "window_text_focus"]
+    ours = [*FORWARDED, *FOCUS, "claim_tab", "get_tab_owner", "focus_tab", "window_text_focus", "list_window_views"]
     for method in ours:
         assert method not in REMOTE_DENY | OFF_PC_DENY
         assert reaches.get(method) == "anyone", method

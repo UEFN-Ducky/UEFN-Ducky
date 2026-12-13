@@ -13,6 +13,7 @@
 pub mod focus;
 pub mod shell;
 pub mod tabs;
+pub mod views;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -50,6 +51,7 @@ pub fn methods() -> HashMap<&'static str, Method> {
         tabs::get_tab_owner => Anyone,
         tabs::focus_tab => Anyone,
         self::window_text_focus => Anyone,
+        views::list_window_views => Anyone,
         focus::open_focus_window => Window,
         focus::open_focus_window_at_point => Window,
         focus::open_focus_window_group => Window,
@@ -70,7 +72,6 @@ pub fn methods() -> HashMap<&'static str, Method> {
         window_spotlight_replay => Anyone,
         set_sidebar_only_layout => Anyone,
         get_sidebar_only_saved_bounds => Anyone,
-        list_window_views => Anyone,
         exit_all => Anyone,
     };
     own.into_iter().chain(forwarded).collect()
