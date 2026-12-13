@@ -5997,16 +5997,19 @@
   "input": {
    "properties": {
     "pretty": {
+     "default": false,
+     "title": "Pretty",
      "type": "boolean"
     },
     "revision": {
-     "description": "The revision sandbox_project_preview gave for a new service.",
+     "title": "Revision",
      "type": "string"
     }
    },
    "required": [
     "revision"
    ],
+   "title": "sandbox_container_createArguments",
    "type": "object"
   }
  },
@@ -6015,18 +6018,22 @@
   "input": {
    "properties": {
     "name": {
-     "description": "One resource's name; empty for all of them.",
+     "default": "",
+     "title": "Name",
      "type": "string"
     },
     "pretty": {
+     "default": false,
+     "title": "Pretty",
      "type": "boolean"
     },
     "since": {
-     "description": "next_since from the last answer; 0 for the oldest kept.",
-     "minimum": 0,
+     "default": 0,
+     "title": "Since",
      "type": "integer"
     }
    },
+   "title": "sandbox_eventsArguments",
    "type": "object"
   }
  },
@@ -6116,16 +6123,19 @@
   "input": {
    "properties": {
     "name": {
-     "description": "The service's name or id.",
+     "title": "Name",
      "type": "string"
     },
     "pretty": {
+     "default": false,
+     "title": "Pretty",
      "type": "boolean"
     }
    },
    "required": [
     "name"
    ],
+   "title": "sandbox_inspect_serviceArguments",
    "type": "object"
   }
  },
@@ -6134,11 +6144,12 @@
   "input": {
    "properties": {
     "cursor": {
-     "description": "next_cursor from the last page; empty for the first.",
+     "default": "",
+     "title": "Cursor",
      "type": "string"
     },
     "kind": {
-     "description": "What to list (default all).",
+     "default": "all",
      "enum": [
       "all",
       "service",
@@ -6148,12 +6159,16 @@
       "network",
       "cluster"
      ],
+     "title": "Kind",
      "type": "string"
     },
     "pretty": {
+     "default": false,
+     "title": "Pretty",
      "type": "boolean"
     }
    },
+   "title": "sandbox_inventoryArguments",
    "type": "object"
   }
  },
@@ -6162,17 +6177,19 @@
   "input": {
    "properties": {
     "id": {
-     "description": "The job_id an action gave back.",
-     "minimum": 0,
+     "title": "Id",
      "type": "integer"
     },
     "pretty": {
+     "default": false,
+     "title": "Pretty",
      "type": "boolean"
     }
    },
    "required": [
     "id"
    ],
+   "title": "sandbox_job_cancelArguments",
    "type": "object"
   }
  },
@@ -6181,16 +6198,19 @@
   "input": {
    "properties": {
     "id": {
-     "description": "The job id a build, pull or setup gave back.",
+     "title": "Id",
      "type": "string"
     },
     "pretty": {
+     "default": false,
+     "title": "Pretty",
      "type": "boolean"
     }
    },
    "required": [
     "id"
    ],
+   "title": "sandbox_job_statusArguments",
    "type": "object"
   }
  },
@@ -6444,28 +6464,39 @@
   "input": {
    "properties": {
     "files": {
-     "description": "Project-relative files the service is built from.",
-     "items": {
-      "type": "string"
-     },
-     "maxItems": 50,
-     "type": "array"
+     "anyOf": [
+      {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Files"
     },
     "image": {
-     "description": "An image reference (name:tag or name@sha256:...). Give this or files.",
+     "default": "",
+     "title": "Image",
      "type": "string"
     },
     "pretty": {
+     "default": false,
+     "title": "Pretty",
      "type": "boolean"
     },
     "service": {
-     "description": "The service to create or rebuild.",
+     "title": "Service",
      "type": "string"
     }
    },
    "required": [
     "service"
    ],
+   "title": "sandbox_project_previewArguments",
    "type": "object"
   }
  },
@@ -6532,17 +6563,21 @@
       "rebuild",
       "recover"
      ],
+     "title": "Action",
      "type": "string"
     },
     "name": {
-     "description": "The service's name or id.",
+     "title": "Name",
      "type": "string"
     },
     "pretty": {
+     "default": false,
+     "title": "Pretty",
      "type": "boolean"
     },
     "revision": {
-     "description": "Needed for rebuild: the revision sandbox_project_preview gave.",
+     "default": "",
+     "title": "Revision",
      "type": "string"
     }
    },
@@ -6550,6 +6585,7 @@
     "name",
     "action"
    ],
+   "title": "sandbox_service_actionArguments",
    "type": "object"
   }
  },
