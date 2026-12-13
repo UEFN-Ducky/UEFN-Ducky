@@ -634,7 +634,7 @@ impl Walled {
     }
 
     /// `program args…` started the way `walls::command` starts it in this sandbox.
-    fn command(&self, program: &Path, args: &[String], extra: &[(&str, &str)]) -> Command {
+    fn command(&self, program: &Path, args: &[String], extra: &[(&str, &str)]) -> wrapper::Walled<Command> {
         let mut argv = vec![ps(program)];
         argv.extend(args.iter().cloned());
         let wrapped = wrapper::wrapped_for(&helper_exe(), &argv, &self.sb.owner, &self.m.level, |_| Ok(self.policy.clone()))

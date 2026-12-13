@@ -109,6 +109,12 @@ pub struct Lease {
     drives: Option<Arc<Drives>>,
 }
 
+impl std::fmt::Debug for Lease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Lease").field("letter", &self.letter).field("path", &self.path).finish_non_exhaustive()
+    }
+}
+
 impl Lease {
     fn plain(path: &Path) -> Self {
         Self { letter: None, path: path.to_path_buf(), drives: None }

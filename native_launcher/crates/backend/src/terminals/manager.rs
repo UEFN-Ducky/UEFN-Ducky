@@ -878,7 +878,8 @@ impl Manager {
             Ok(session) => session,
             Err(error) => return json!({"ok": false, "error": error}),
         };
-        let bridge = bridged(&session, is_shown(&locked(&self.visible), &session.id)).await;
+        let shown = is_shown(&locked(&self.visible), &session.id); // the lock is let go before the await
+        let bridge = bridged(&session, shown).await;
         locked(&self.sessions).push(Entry { session: Arc::clone(&session), chat: String::new(), reuse_key: None, run_owned: false, run_chat: String::new(), bridge, guard });
         self.let_go_on_exit(&session);
         let (api_weak, sid) = (Arc::downgrade(api), session.id.clone());

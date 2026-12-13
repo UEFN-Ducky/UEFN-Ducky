@@ -100,7 +100,8 @@ async fn git_in(args: &[&str], cwd: &Path, timeout_s: u64, env: Option<&BTreeMap
         let positions = host_paths(args);
         let mut command = blocking(move || git_command::tokio_command("git", &owned, &there, &positions)).await??;
         command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-        return finish(command, args, cwd, timeout_s, true).await;
+        // `command` holds the sandbox's drive letters until git has ended.
+        return finish(&mut command, args, cwd, timeout_s, true).await;
     }
     let found = match env {
         Some(env) => crate::terminals::shells::which_in("git", std::ffi::OsStr::new(env.get("PATH").map_or("", String::as_str))),
@@ -125,12 +126,12 @@ async fn git_in(args: &[&str], cwd: &Path, timeout_s: u64, env: Option<&BTreeMap
         }
     };
     command.current_dir(folder).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-    finish(command, args, cwd, timeout_s, env.is_some()).await
+    finish(&mut command, args, cwd, timeout_s, env.is_some()).await
 }
 
 /// Runs `command` (git `args` for `cwd`): its trimmed output, or what it said when it failed,
 /// with the login hint for a sandbox's git.
-async fn finish(mut command: tokio::process::Command, args: &[&str], cwd: &Path, timeout_s: u64, sandbox: bool) -> Result<String, String> {
+async fn finish(command: &mut tokio::process::Command, args: &[&str], cwd: &Path, timeout_s: u64, sandbox: bool) -> Result<String, String> {
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let first = args.first().copied().unwrap_or("git");

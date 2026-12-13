@@ -331,9 +331,9 @@ pub fn service_jobs(job: &JobSpec, owner: &OwnerKey) -> Result<Vec<JobSpec>, Str
 }
 
 /// `containers::service_steps`' shape: (owner, project, verb, service, image) → podman argument lists.
-type ImageSteps = dyn Fn(&OwnerKey, &str, &str, &str, &str) -> Result<Vec<Vec<String>>, String>;
+type ImageSteps<'a> = dyn Fn(&OwnerKey, &str, &str, &str, &str) -> Result<Vec<Vec<String>>, String> + 'a;
 
-fn jobs_with(job: &JobSpec, owner: &OwnerKey, image_steps: &ImageSteps) -> Result<Vec<JobSpec>, String> {
+fn jobs_with(job: &JobSpec, owner: &OwnerKey, image_steps: &ImageSteps<'_>) -> Result<Vec<JobSpec>, String> {
     use super::vm::build::{build_args, image_name};
     use super::vm::run_image::image_ok;
     use super::vm::stacks::{default_root, project_name};

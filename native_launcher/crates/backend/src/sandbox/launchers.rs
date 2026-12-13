@@ -91,8 +91,8 @@ pub fn check(launcher: Launcher, conv_id: &str) -> Result<Route, Value> {
 /// its `ports` map. Sorted, each once (a port reused by a restarted program counts once).
 pub fn ports_of(row: &Value) -> Vec<u16> {
     let mut ports: Vec<u16> = match row.get("listening").and_then(Value::as_array) {
-        Some(listening) => listening.iter().filter_map(Value::as_u64).collect(),
-        None => row.get("ports").and_then(Value::as_object).map(|map| map.values().filter_map(Value::as_u64).collect()).unwrap_or_default(),
+        Some(listening) => listening.iter().filter_map(Value::as_u64).collect::<Vec<u64>>(),
+        None => row.get("ports").and_then(Value::as_object).map(|map| map.values().filter_map(Value::as_u64).collect::<Vec<u64>>()).unwrap_or_default(),
     }
     .into_iter()
     .filter_map(|port| u16::try_from(port).ok())

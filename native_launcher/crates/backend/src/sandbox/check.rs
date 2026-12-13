@@ -262,10 +262,7 @@ fn production_probe(id: &str, ctx: &Ctx) -> Option<Result<String, Failed>> {
         "files" => Some(files_step(ctx)),
         "local" => Some(local_step(ctx)),
         "limits" => Some(Ok(limits_text())),
-        "engine" => super::vm::production().map(|engine| {
-            use super::vm::Health;
-            engine_step(engine.state())
-        }),
+        "engine" => super::vm::production().map(|engine| engine_step(engine.state())),
         "image" | "cap" | "stack" | "kube" => super::vm::production().and_then(|engine| container_step(id, engine.as_ref(), ctx)),
         "cluster" => super::vm::production().map(|_| cluster_step(ctx)),
         _ => None,
