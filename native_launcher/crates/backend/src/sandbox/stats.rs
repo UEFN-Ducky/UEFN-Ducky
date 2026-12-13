@@ -35,6 +35,8 @@ pub enum Measure {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Target {
     pub name: String,
+    /// `app`, `run`, `terminal`, `container`, `stack` or `cluster`.
+    pub kind: String,
     pub sandbox: String,
     pub measure: Measure,
     /// The row's cap, when it has one.
@@ -76,6 +78,7 @@ impl Source for Live {
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Row {
     pub name: String,
+    pub kind: String,
     pub sandbox: String,
     pub cpu_percent: f64,
     pub memory_mb: u64,
@@ -225,6 +228,7 @@ impl Meter {
             *peak = (*peak).max(memory_mb);
             rows.push(Row {
                 name: t.name.clone(),
+                kind: t.kind.clone(),
                 sandbox: t.sandbox.clone(),
                 cpu_percent: round1(cpu_percent),
                 memory_mb,
@@ -345,7 +349,7 @@ pub(crate) mod tests {
     }
 
     fn app(name: &str, root: i64) -> Target {
-        Target { name: name.into(), sandbox: "s1".into(), measure: Measure::Tree(root), limit_mb: Some(1024) }
+        Target { name: name.into(), kind: "app".into(), sandbox: "s1".into(), measure: Measure::Tree(root), limit_mb: Some(1024) }
     }
 
     #[test]
@@ -370,6 +374,7 @@ pub(crate) mod tests {
         fake.ready.set(true);
         let stack = Target {
             name: "shop".into(),
+            kind: "stack".into(),
             sandbox: "s1".into(),
             measure: Measure::Containers(vec!["shop-web".into(), "shop-db".into()]),
             limit_mb: None,
@@ -433,7 +438,7 @@ pub(crate) mod tests {
     fn no_podman_call_while_the_machine_is_stopped() {
         let (fake, meter, t0) = (Fake::default(), Meter::default(), Instant::now());
         set(&fake, &[p(77, 4, "vmmemWSL", 1945, 0.0)]);
-        let node = Target { name: "kind".into(), sandbox: "s1".into(), measure: Measure::Containers(vec!["kind-node".into()]), limit_mb: None };
+        let node = Target { name: "kind".into(), kind: "cluster".into(), sandbox: "s1".into(), measure: Measure::Containers(vec!["kind-node".into()]), limit_mb: None };
         let budget = Budget { memory_mb: 8192, cpus: 4 };
         let snap = meter.snapshot(&fake, &[node], Some(budget), true, t0);
         assert_eq!(fake.podman_calls.get(), 0);
