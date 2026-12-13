@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -29,12 +29,14 @@ use sha2::{Digest, Sha256};
 use super::super::tools::agent_actions::{self, Previews};
 use super::super::tools::agent_reads::{failed, Caller, Feed};
 use super::super::paths::norm;
+use super::super::runtimes::{Arch, Os as ToolOs, Target};
 use super::super::stack_check;
 use super::super::volumes::{self, VolumeKey, Volumes};
 use super::super::walls;
 use super::apps::{self, VmBox};
 use super::caps::{self, CapsLevel};
 use super::compose::{self, Guest, Invocation, Route};
+use super::engine::{MachineState, Os as EngineOs};
 use super::networks;
 
 pub const TOOLS: [&str; 3] = ["sandbox_stack_up", "sandbox_stack_down", "sandbox_stack_logs"];
@@ -668,6 +670,250 @@ pub fn schemas() -> Value {
             "pretty": {"type": "boolean"},
         }},
     })
+}
+
+// ---------------------------------------------------------------- production
+
+static PRODUCTION: OnceLock<Stacks> = OnceLock::new();
+
+/// The app's one stack store, at [`default_root`] (`project_services` reads its `checked`).
+pub fn production() -> Result<&'static Stacks, String> {
+    production_in(&PRODUCTION, default_root)
+}
+
+/// Opened on first use; an unreadable ledger is answered (not kept), so a fixed file works later.
+fn production_in(cell: &'static OnceLock<Stacks>, root: impl FnOnce() -> PathBuf) -> Result<&'static Stacks, String> {
+    if let Some(stacks) = cell.get() {
+        return Ok(stacks);
+    }
+    let opened = Stacks::open(root())?;
+    Ok(cell.get_or_init(|| opened))
+}
+
+pub const NO_VM: &str = "Ducky's Linux VM hasn't started in this Ducky run, so no stack can be reached. Start a container or stack first.";
+pub const VM_STOPPED: &str = "Ducky's Linux VM is stopped. Start a container or stack to wake it, then try again.";
+pub const VM_NOT_SET_UP: &str = "Ducky's Linux VM isn't set up on this PC. Set it up from the sandbox tab first.";
+pub const NO_BOX: &str = "This sandbox's VM box isn't ready yet; open a terminal in the sandbox once to create it.";
+pub const NO_COMPOSE: &str = "docker-compose isn't downloaded yet: it downloads with the first sandbox_stack_up.";
+
+/// What [`live_runner`] reads about this PC; read only, nothing is started or woken.
+#[derive(Clone, Debug)]
+pub struct Facts {
+    pub os: EngineOs,
+    pub state: MachineState,
+    pub level: walls::level::Level,
+    /// The chat's VM box, when its sandbox runs in the VM (`apps::vm_for`).
+    pub vm_box: Option<VmBox>,
+    /// `compose::compose_root()`.
+    pub compose_root: PathBuf,
+    pub arch: Option<Arch>,
+}
+
+/// Where `config` resolves and the compose binaries it uses.
+#[derive(Clone, Debug)]
+pub struct Picked {
+    pub isolation: Isolation,
+    pub pc_binary: PathBuf,
+    pub linux_binary: PathBuf,
+}
+
+fn downloaded(root: &Path, os: ToolOs, arch: Option<Arch>) -> Result<PathBuf, String> {
+    let spec = arch.and_then(|arch| compose::row(os, arch)).ok_or("No docker-compose build for this PC's CPU.")?;
+    let path = compose::binary_in(root, spec);
+    if path.is_file() { Ok(path) } else { Err(NO_COMPOSE.to_string()) }
+}
+
+/// Which isolation and binaries this PC has now, or a plain sentence saying what is missing.
+#[allow(clippy::disallowed_methods)] // two stats
+pub fn pick(facts: &Facts, guest: impl FnOnce() -> Guest) -> Result<Picked, String> {
+    match &facts.state {
+        MachineState::Ready => {}
+        MachineState::Stopped => return Err(VM_STOPPED.into()),
+        MachineState::NotSetUp => return Err(VM_NOT_SET_UP.into()),
+        MachineState::Cannot { reason, fix } => return Err(format!("{reason} {fix}")),
+    }
+    let linux = downloaded(&facts.compose_root, ToolOs::Linux, facts.arch);
+    if facts.os == EngineOs::MacOs {
+        let linux = linux?;
+        return Ok(Picked { isolation: Isolation::Lima(guest()), pc_binary: linux.clone(), linux_binary: linux });
+    }
+    let pc_os = if facts.os == EngineOs::Windows { ToolOs::Windows } else { ToolOs::Linux };
+    let pc_binary = downloaded(&facts.compose_root, pc_os, facts.arch)?;
+    match &facts.level {
+        walls::level::Level::Native(_) => Ok(Picked { isolation: Isolation::Walls, linux_binary: linux.unwrap_or_else(|_| pc_binary.clone()), pc_binary }),
+        walls::level::Level::Vm => {
+            let vm = facts.vm_box.clone().ok_or(NO_BOX)?;
+            Ok(Picked { isolation: Isolation::Box(vm), pc_binary, linux_binary: linux? })
+        }
+        level => Err(level.why().unwrap_or(walls::level::NO_WALLS_OS).to_string()),
+    }
+}
+
+/// A future run to its end on its own thread and runtime: safe from any blocking caller.
+fn block_on<T: Send + 'static>(future: impl std::future::Future<Output = T> + Send + 'static) -> Result<T, String> {
+    std::thread::spawn(move || tokio::runtime::Builder::new_current_thread().enable_all().build().map(|runtime| runtime.block_on(future)).map_err(|error| error.to_string()))
+        .join()
+        .map_err(|_| "the compose route check stopped unexpectedly".to_string())?
+}
+
+/// The real [`Live`] runner for `chat`'s sandbox. Reads state only: a VM that isn't running,
+/// walls that aren't there or a compose that isn't downloaded answer what to set up.
+/// Blocking: call from `spawn_blocking`.
+pub fn live_runner(chat: &str) -> Result<Live, String> {
+    let sandbox = super::super::paths::sandbox_dir_in_place(chat)?;
+    let engine = super::engine::started().ok_or(NO_VM)?;
+    let (os, machine, paths) = (engine.os(), engine.machine().to_string(), super::engine::Paths::this_ducky());
+    let facts = Facts {
+        os,
+        state: engine.machine_state(),
+        level: walls::level::level().clone(),
+        vm_box: apps::vm_for()(&sandbox),
+        compose_root: compose::compose_root(),
+        arch: Target::current().map(|target| target.arch),
+    };
+    let lima = super::engine::limactl(&paths).program;
+    let guest = Guest::Lima { limactl: lima.clone(), lima_home: paths.lima_home.clone(), instance: machine.clone() };
+    let picked = pick(&facts, || guest)?;
+    let podman = super::engine::podman(os, &paths, &machine);
+    let route = match os {
+        EngineOs::Windows => block_on(async move { compose::route_windows(&podman.program, &podman.env, &machine).await })?,
+        EngineOs::Linux => block_on(async move { compose::route_linux(&podman.program, &podman.env).await })?,
+        EngineOs::MacOs => {
+            let home = paths.lima_home.clone();
+            block_on(async move { compose::route_macos(&lima, &home, &machine).await })?
+        }
+    }?;
+    Ok(Live { route, base_env: std::env::vars().collect(), isolation: picked.isolation, sandbox, pc_binary: picked.pc_binary, linux_binary: picked.linux_binary })
+}
+
+/// `sandbox_clear`'s stacks: [`clear`] with the app's store and `chat`'s live runner. `volumes`
+/// is the caller's one store (`containers::with_live`'s `ctx.volumes`), never a second one.
+pub fn clear_live(chat: &str, volumes: &Volumes, now_s: u64) -> Value {
+    clear_with(chat, production(), || live_runner(chat), volumes, now_s)
+}
+
+fn clear_with<R: Runner>(chat: &str, stacks: Result<&Stacks, String>, runner: impl FnOnce() -> Result<R, String>, volumes: &Volumes, now_s: u64) -> Value {
+    match stacks.and_then(|stacks| runner().map(|runner| (stacks, runner))) {
+        Ok((stacks, runner)) => clear(chat, stacks, volumes, &runner, now_s),
+        Err(error) => json!({"ok": false, "code": "disconnected", "error": error}),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod production_tests {
+    use super::*;
+
+    fn temp(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ducky-stacks-prod-{tag}-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn production_opens_one_store_at_the_default_root() {
+        static CELL: OnceLock<Stacks> = OnceLock::new();
+        let root = temp("one");
+        let first = production_in(&CELL, || root.clone()).unwrap();
+        let second = production_in(&CELL, || panic!("opened twice")).unwrap();
+        assert!(std::ptr::eq(first, second), "one store per process");
+        assert_eq!(first.root, root);
+        // An unreadable ledger is answered, not cached: a fixed file opens later.
+        static BROKEN: OnceLock<Stacks> = OnceLock::new();
+        let bad = temp("bad");
+        std::fs::write(bad.join("stacks.json"), "{not json").unwrap();
+        assert!(production_in(&BROKEN, || bad.clone()).is_err());
+        std::fs::remove_file(bad.join("stacks.json")).unwrap();
+        assert!(production_in(&BROKEN, || bad.clone()).is_ok());
+        // The app's store sits where project_services reads `default_root()/checked`.
+        let source = include_str!("stacks.rs");
+        assert!(source.contains("production_in(&PRODUCTION, default_root)"));
+        assert!(default_root().ends_with(Path::new("vm").join("stacks")));
+    }
+
+    fn facts(os: EngineOs, state: MachineState, level: walls::level::Level, compose_root: &Path) -> Facts {
+        Facts { os, state, level, vm_box: None, compose_root: compose_root.to_path_buf(), arch: Some(Arch::X64) }
+    }
+
+    fn lima() -> Guest {
+        Guest::Lima { limactl: "/t/limactl".into(), lima_home: "/h/.ducky-lima".into(), instance: "ducky-1".into() }
+    }
+
+    fn with_binaries(tag: &str) -> PathBuf {
+        let root = temp(tag);
+        for (os, arch) in [(ToolOs::Windows, Arch::X64), (ToolOs::Linux, Arch::X64)] {
+            let path = compose::binary_in(&root, compose::row(os, arch).unwrap());
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"x").unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn live_runner_without_a_vm_says_what_is_missing() {
+        let native = || walls::level::Level::Native("processcontainer");
+        let ready = with_binaries("ready");
+        let empty = temp("empty");
+        for (state, says) in [(MachineState::Stopped, VM_STOPPED), (MachineState::NotSetUp, VM_NOT_SET_UP)] {
+            assert_eq!(pick(&facts(EngineOs::Windows, state, native(), &ready), lima).unwrap_err(), says);
+        }
+        let cannot = MachineState::Cannot { reason: "Virtualization is off.".into(), fix: "Turn it on in the firmware.".into() };
+        assert_eq!(pick(&facts(EngineOs::Linux, cannot, native(), &ready), lima).unwrap_err(), "Virtualization is off. Turn it on in the firmware.");
+        assert_eq!(pick(&facts(EngineOs::Windows, MachineState::Ready, native(), &empty), lima).unwrap_err(), NO_COMPOSE, "never downloads here");
+        assert_eq!(pick(&facts(EngineOs::Windows, MachineState::Ready, walls::level::Level::Vm, &ready), lima).unwrap_err(), NO_BOX);
+        let missing = walls::level::Level::Missing("Install bubblewrap.".into());
+        assert_eq!(pick(&facts(EngineOs::Linux, MachineState::Ready, missing, &ready), lima).unwrap_err(), "Install bubblewrap.");
+
+        let walls = pick(&facts(EngineOs::Windows, MachineState::Ready, native(), &ready), lima).unwrap();
+        assert!(matches!(walls.isolation, Isolation::Walls));
+        assert!(walls.pc_binary.ends_with("docker-compose.exe"));
+        let mac = pick(&facts(EngineOs::MacOs, MachineState::Ready, native(), &ready), lima).unwrap();
+        assert!(matches!(mac.isolation, Isolation::Lima(_)), "macOS resolves inside Lima");
+        let vm = VmBox { podman: "podman".into(), podman_env: vec![], container: "ducky-c".into(), host_root: "/sb".into(), box_root: "/sandbox".into() };
+        let boxed = pick(&Facts { vm_box: Some(vm), ..facts(EngineOs::Linux, MachineState::Ready, walls::level::Level::Vm, &ready) }, lima).unwrap();
+        assert!(matches!(boxed.isolation, Isolation::Box(_)));
+        assert!(boxed.linux_binary.ends_with("docker-compose"));
+
+        // live_runner reads the started engine only: no engine in this run is the plain answer.
+        let source = include_str!("stacks.rs");
+        let body = &source[source.find("pub fn live_runner(").unwrap()..source.find("pub fn clear_live(").unwrap()];
+        assert!(body.contains("engine::started()") && !body.contains("engine::global()") && !body.contains("ensure_ready") && !body.contains("ensure_compose"));
+    }
+
+    struct Downs(Mutex<Vec<Vec<String>>>);
+    impl Runner for Downs {
+        fn resolve(&self, _file: &Path, _project: &str) -> Result<String, String> {
+            Err("unused".into())
+        }
+        fn compose(&self, args: &[String], _stdin: Option<&[u8]>, _seconds: u64) -> Result<String, String> {
+            self.0.lock().unwrap().push(args.to_vec());
+            Ok(String::new())
+        }
+    }
+
+    #[test]
+    fn clear_live_keeps_named_volumes() {
+        let chat = "chat-1";
+        let volumes = Volumes::in_memory();
+        volumes.declare(chat, "shop", volumes::Kind::Volume, &json!({"data": {}}), 1).unwrap();
+        let stacks = Stacks::open(temp("clear")).unwrap();
+        stacks.record_up(Stack { chat: chat.into(), name: "shop".into(), project: project_name(chat, "shop"), digest: String::new(), file: String::new(), services: vec!["db".into()] }).unwrap();
+
+        // Not connected: answered, nothing touched.
+        let off = clear_with::<Downs>(chat, Ok(&stacks), || Err(NO_VM.into()), &volumes, 5);
+        assert_eq!(off["code"], "disconnected");
+        assert_eq!(off["error"], NO_VM);
+        assert_eq!(volumes.access(chat, "shop", "data").unwrap().state, volumes::State::Attached);
+        assert!(stacks.get(chat, "shop").is_some());
+
+        // Connected: the stack goes down without -v and its volume is retained.
+        let done = clear_with(chat, Ok(&stacks), || Ok(Downs(Mutex::new(Vec::new()))), &volumes, 6);
+        assert_eq!(done["taken_down"], json!(["shop"]), "{done}");
+        assert_eq!(volumes.access(chat, "shop", "data").unwrap().state, volumes::State::Retained);
+        assert!(stacks.get(chat, "shop").is_none());
+        let source = include_str!("stacks.rs");
+        assert!(source.contains("clear_with(chat, production(), || live_runner(chat), volumes, now_s)"));
+    }
 }
 
 #[cfg(test)]
