@@ -1,0 +1,85 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+
+const api = vi.hoisted(() => ({
+  sandbox_status: vi.fn(),
+  walls_enable_wsl: vi.fn(async () => ({ ok: true, restart_needed: true })),
+  walls_allow_apparmor: vi.fn(async () => ({ ok: true })),
+}));
+vi.mock("../hooks/usePanelApi", () => ({ getApi: () => api }));
+vi.mock("../contexts/ConfirmModalContext", () => ({ useConfirmModal: () => ({ confirm: vi.fn(async () => true) }) }));
+
+import { SandboxSection } from "./SandboxSection";
+
+afterEach(() => {
+  cleanup();
+  vi.clearAllMocks();
+});
+
+const WSL_WHY = "This PC needs WSL for sandboxes. Press Turn on WSL (it asks for admin, then a restart).";
+const APPARMOR_WHY = "Ubuntu's AppArmor blocks bubblewrap. Allow Ducky's sandbox rule (it asks for admin).";
+const status = (over: Record<string, unknown>) => ({ ok: true, exists: true, size_mb: 3, programs: [], ...over });
+
+it("shows Walled for native walls", async () => {
+  api.sandbox_status.mockResolvedValue(status({ walls: "native", walls_backend: "mxc" }));
+  render(<SandboxSection convId="c1" />);
+  expect(await screen.findByLabelText("Walled")).toBeTruthy();
+  expect(screen.queryByText("Not walled")).toBeNull();
+});
+
+it("shows Walled · Linux VM", async () => {
+  api.sandbox_status.mockResolvedValue(status({ walls: "vm", walls_backend: "podman" }));
+  render(<SandboxSection convId="c1" />);
+  expect((await screen.findByLabelText("Walled · Linux VM")).textContent).toContain("Walled · Linux VM");
+});
+
+it("shows Walls off when the person turned them off", async () => {
+  api.sandbox_status.mockResolvedValue(status({ walls: "off" }));
+  render(<SandboxSection convId="c1" />);
+  expect(await screen.findByLabelText("Walls off")).toBeTruthy();
+});
+
+it("shows Not walled with the reason", async () => {
+  api.sandbox_status.mockResolvedValue(status({ walls: false, walls_why: "Turn on virtualization in the PC's BIOS, or move to Windows 11." }));
+  render(<SandboxSection convId="c1" />);
+  expect(await screen.findByLabelText("Not walled")).toBeTruthy();
+  expect(screen.getByText("Turn on virtualization in the PC's BIOS, or move to Windows 11.")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Turn on WSL" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Allow Ducky's sandbox rule" })).toBeNull();
+});
+
+it("offers Turn on WSL for the WSL reason and calls it", async () => {
+  api.sandbox_status.mockResolvedValue(status({ walls: false, walls_why: WSL_WHY }));
+  render(<SandboxSection convId="c1" />);
+  fireEvent.click(await screen.findByRole("button", { name: "Turn on WSL" }));
+  await waitFor(() => expect(api.walls_enable_wsl).toHaveBeenCalledTimes(1));
+  // the button calls walls_enable_wsl and shows the restart note, then reads the status again.
+  expect(await screen.findByText("Restart Windows to finish.")).toBeTruthy();
+  await waitFor(() => expect(api.sandbox_status).toHaveBeenCalledTimes(2));
+  expect(api.walls_allow_apparmor).not.toHaveBeenCalled();
+});
+
+it("shows why a declined WSL prompt did nothing", async () => {
+  api.sandbox_status.mockResolvedValue(status({ walls: false, walls_why: WSL_WHY }));
+  api.walls_enable_wsl.mockResolvedValueOnce({ ok: false, error: "Windows didn't get permission." } as never);
+  render(<SandboxSection convId="c1" />);
+  fireEvent.click(await screen.findByRole("button", { name: "Turn on WSL" }));
+  expect(await screen.findByText("Windows didn't get permission.")).toBeTruthy();
+});
+
+it("offers the AppArmor button for its reason", async () => {
+  api.sandbox_status.mockResolvedValue(status({ walls: false, walls_why: APPARMOR_WHY }));
+  render(<SandboxSection convId="c1" />);
+  fireEvent.click(await screen.findByRole("button", { name: "Allow Ducky's sandbox rule" }));
+  await waitFor(() => expect(api.walls_allow_apparmor).toHaveBeenCalledTimes(1));
+  await waitFor(() => expect(api.sandbox_status).toHaveBeenCalledTimes(2));
+  expect(screen.queryByRole("button", { name: "Turn on WSL" })).toBeNull();
+});
+
+it("shows no badge when the backend does not report walls yet", async () => {
+  api.sandbox_status.mockResolvedValue(status({}));
+  render(<SandboxSection convId="c1" />);
+  expect(await screen.findByText("Sandbox")).toBeTruthy();
+  expect(document.querySelector(".sandbox-walls")).toBeNull();
+});

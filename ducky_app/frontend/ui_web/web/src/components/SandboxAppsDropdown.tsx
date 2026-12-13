@@ -5,7 +5,11 @@ import { confirmFromHost } from "../contexts/ConfirmModalContext";
 import { getApi } from "../hooks/usePanelApi";
 import { popOrigin, useDropdownDismiss, useMenuPop } from "./DropdownPanel";
 import { Icons } from "../icons/Icons";
-import type { SandboxApp } from "../types/panel";
+import type { SandboxApp as PanelSandboxApp } from "../types/panel";
+import type { SandboxWallsInfo } from "./SandboxSection";
+
+/** An app plus how its sandbox is walled (S8.4). */
+type SandboxApp = PanelSandboxApp & SandboxWallsInfo;
 
 const MENU_WIDTH = 440;
 const FILTERS = [
@@ -204,7 +208,16 @@ export function SandboxAppsDropdown() {
                 onClick={() => { if (port) { openHere(port); setOpen(false); } }}>
                 <AppIcon app={app} />
                 <span className="sandbox-app-text">
-                  <span className="terminal-header-item-name">{app.name}</span>
+                  <span className="terminal-header-item-name">
+                    {app.name}
+                    {app.walls === "vm" ? (
+                      <span className="sandbox-app-tag" aria-label="Linux VM" title="Walled in Ducky's Linux VM">VM</span>
+                    ) : app.walls === false ? (
+                      <span className="sandbox-app-tag is-warning" aria-label="Not walled" title={app.walls_why || "Not walled"}>
+                        Not walled
+                      </span>
+                    ) : null}
+                  </span>
                   <span className="terminal-header-item-owner">
                     {app.running ? `running${port ? ` · :${port}` : ""}` : "stopped"}
                     {app.chat ? ` · ${app.chat}` : ""}

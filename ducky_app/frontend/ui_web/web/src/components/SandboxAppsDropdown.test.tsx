@@ -136,6 +136,19 @@ it("Select all ticks every shown app and the X clears it", async () => {
   expect(screen.queryByText(/selected$/)).toBeNull();
 });
 
+it("tags a VM app", async () => {
+  api.sandbox_apps.mockResolvedValue({ ok: true, apps: [
+    { ...app({ name: "web" }), walls: "vm" },
+    { ...app({ conv_id: "c2", name: "game" }), walls: false, walls_why: "This PC needs WSL for sandboxes." },
+    { ...app({ conv_id: "c3", name: "site" }), walls: "native" },
+  ] });
+  render(<SandboxAppsDropdown />);
+  fireEvent.click(await screen.findByRole("button", { name: /Apps/ }));
+  expect(screen.getAllByLabelText("Linux VM")).toHaveLength(1);
+  expect(screen.getAllByLabelText("Not walled")).toHaveLength(1);
+  expect(screen.getByLabelText("Not walled").getAttribute("title")).toBe("This PC needs WSL for sandboxes.");
+});
+
 it("shows the app's favicon, then its screenshot when there is none", async () => {
   api.sandbox_apps.mockResolvedValue({ ok: true, apps: [app({ running: true, pid: 1, ports: [8000], picture: "http://x/shot.png" })] });
   render(<SandboxAppsDropdown />);

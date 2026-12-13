@@ -8,11 +8,80 @@ import type { SandboxStatus } from "../types/panel";
 // Refresh while the section is open only; a closed section costs nothing.
 const POLL_MS = 5000;
 
+/** How the chat's sandbox is walled (S8.4): native walls, Ducky's Linux VM, turned off in
+ * settings, or `false` with the reason in `walls_why`. */
+export type SandboxWalls = "native" | "vm" | "off" | false;
+export interface SandboxWallsInfo {
+  walls?: SandboxWalls;
+  walls_backend?: string;
+  walls_why?: string;
+}
+/** The person's own fixes for a 'Not walled' sandbox (S8.5, S5.4); never agent tools. */
+interface WallsFixApi {
+  walls_enable_wsl?(): Promise<{ ok: boolean; restart_needed?: boolean; error?: string }>;
+  walls_allow_apparmor?(): Promise<{ ok: boolean; error?: string }>;
+}
+
+const BADGE: Record<"native" | "vm" | "off" | "none", string> = {
+  native: "Walled",
+  vm: "Walled · Linux VM",
+  off: "Walls off",
+  none: "Not walled",
+};
+
+/** Which fix button a 'Not walled' reason gets: the WSL one (S8.5) or the AppArmor one (S5.4). */
+export function wallsFix(why: string | undefined): "wsl" | "apparmor" | null {
+  const text = why ?? "";
+  if (/apparmor/i.test(text)) return "apparmor";
+  if (/\bWSL\b/.test(text) && !/wsl --update/i.test(text)) return "wsl";
+  return null;
+}
+
+/** One badge for the sandbox's walls, the reason under 'Not walled' and its fix button. */
+function WallsBadge({ status, onFixed }: { status: SandboxWallsInfo; onFixed: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState("");
+  if (status.walls === undefined) return null;
+  const kind = status.walls === false ? "none" : status.walls;
+  const label = BADGE[kind];
+  const fix = kind === "none" ? wallsFix(status.walls_why) : null;
+  const run = async () => {
+    const api = getApi() as WallsFixApi | null | undefined;
+    setBusy(true);
+    setNote("");
+    try {
+      const got = fix === "wsl" ? await api?.walls_enable_wsl?.() : await api?.walls_allow_apparmor?.();
+      if (got && !got.ok) setNote(got.error || "That didn't work.");
+      else if (got && "restart_needed" in got && got.restart_needed) setNote("Restart Windows to finish.");
+    } catch (e) {
+      setNote(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+      onFixed();
+    }
+  };
+  return (
+    <div className={`sandbox-walls sandbox-walls--${kind}`}>
+      <span className="sandbox-walls-badge" aria-label={label}
+        title={status.walls_backend ? `${label} (${status.walls_backend})` : label}>
+        <Icons.Shield /> {label}
+      </span>
+      {kind === "none" && status.walls_why ? <div className="sandbox-walls-why">{status.walls_why}</div> : null}
+      {fix ? (
+        <button type="button" className="settings-btn sandbox-walls-fix" disabled={busy} onClick={() => void run()}>
+          {fix === "wsl" ? "Turn on WSL" : "Allow Ducky's sandbox rule"}
+        </button>
+      ) : null}
+      {note ? <div className="sandbox-walls-note" role="status">{note}</div> : null}
+    </div>
+  );
+}
+
 /** The chat's sandbox: size, running programs (with Stop and their ports), the pictures an
  * agent took as evidence, Open folder and Delete. Hidden until the chat has a sandbox. */
 export function SandboxSection({ convId }: { convId: string }) {
   const { confirm } = useConfirmModal();
-  const [status, setStatus] = useState<SandboxStatus | null>(null);
+  const [status, setStatus] = useState<(SandboxStatus & SandboxWallsInfo) | null>(null);
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState("");
 
@@ -73,6 +142,7 @@ export function SandboxSection({ convId }: { convId: string }) {
           {status.size_mb ?? 0} MB
         </span>
       </button>
+      <WallsBadge status={status} onFixed={() => void refresh()} />
       {open ? (
         <div className="context-usage-panel-accordion-body sandbox-section-body">
           {status.size_warning ? (
