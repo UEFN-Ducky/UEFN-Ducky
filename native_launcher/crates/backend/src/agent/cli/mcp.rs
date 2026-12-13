@@ -233,6 +233,23 @@ mod tests {
         assert_eq!(relay(&object(json!({"DUCKY_CODING_AGENT": "claude_code"})), origin), "ducky.exe", "no run (an IDE's config)");
     }
 
+    /// An agent may run walled: the local secret (S2.5) must reach neither its MCP config
+    /// (`/mcp/<run>` has its own per-run token) nor its environment.
+    #[test]
+    fn a_sandbox_environment_never_holds_it() {
+        let servers = object(json!({"uefn": {"command": "ducky.exe", "args": ["mcp"], "env": {}}}));
+        let claude = object(json!({"DUCKY_CODING_AGENT": "claude_code", "DUCKY_RUN_ID": "r1"}));
+        let payload = config_at(Some("http://127.0.0.1:4399"), servers, "c1", Some(&claude), Map::new(), &Map::new()).to_string();
+        let env = Value::Object(launch_env(Path::new("p.txt"), "c1", "", Some(&claude), &Map::new())).to_string();
+        for text in [&payload, &env] {
+            let low = text.to_lowercase();
+            assert!(!low.contains(crate::api::router::SECRET_HEADER) && !low.contains("local_secret") && !low.contains("ducky-secret."), "{text}");
+            if let Some(secret) = crate::local_secret() {
+                assert!(!text.contains(&secret));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn files_are_new_each_time() {
         let root = std::env::temp_dir().join(format!("ducky-cli-mcp-{}", crate::api::uuid4()));

@@ -18,6 +18,26 @@ _queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=4000)
 _started = False
 _lock = threading.Lock()
 
+# The launcher's local secret (``server::SECRET_HEADER``): Ducky's own local callers send it.
+SECRET_HEADER = "X-Ducky-Local-Secret"
+
+
+def local_secret_headers() -> dict[str, str]:
+    """The secret header from ``<app data>/run/local_secret`` (read each time: a relaunch
+    writes a new one), or nothing before the launcher wrote it. Never put it in a URL or a log."""
+    from frontend.settings import default_app_data_dir
+
+    try:
+        secret = (default_app_data_dir() / "run" / "local_secret").read_text(encoding="utf-8").strip()
+    except OSError:
+        return {}
+    return {SECRET_HEADER: secret} if secret else {}
+
+
+def _event_request(url: str, data: bytes) -> urllib.request.Request:
+    headers = {"Content-Type": "application/json", **local_secret_headers()}
+    return urllib.request.Request(url, data=data, headers=headers, method="POST")
+
 
 def _sender() -> None:
     from frontend.settings import PANEL_LISTENER_PORT
@@ -32,8 +52,7 @@ def _sender() -> None:
             pass
         try:
             data = json.dumps(batch, ensure_ascii=False).encode("utf-8")
-            req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
-            urllib.request.urlopen(req, timeout=2.0).close()
+            urllib.request.urlopen(_event_request(url, data), timeout=2.0).close()
         except Exception:  # noqa: BLE001 — Ducky closed or not listening yet: drop this batch
             pass
 

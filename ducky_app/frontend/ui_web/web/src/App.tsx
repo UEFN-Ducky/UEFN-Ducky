@@ -26,6 +26,7 @@ import { useUeFnLaunching } from "./components/useUeFnLaunching";
 import { initialRemoteView, REMOTE_TRACKPAD_ID } from "./components/remoteTrackpadMath";
 import { RemoteWindowSender } from "./components/RemoteWindowSender";
 import { installDirectPeerOnDesktop } from "./remote/directPeer";
+import { installLocalSecretFetch, loadLocalSecret } from "./remote/remoteSocket";
 import { installLivePeerHostOnDesktop } from "./rtc/peerHost";
 import { isRemote } from "./hooks/usePanelApi";
 import { onApiReady } from "./hooks/onApiReady";
@@ -81,6 +82,11 @@ const remoteView = () => import("./components/RemoteWindowView");
 const RemoteWindowOverlay = lazy(() => remoteView().then((m) => ({ default: m.RemoteWindowOverlay })));
 const RemoteWindowLaunching = lazy(() => remoteView().then((m) => ({ default: m.RemoteWindowLaunching })));
 const RemoteTrackpad = lazy(() => import("./components/RemoteTrackpad").then((m) => ({ default: m.RemoteTrackpad })));
+
+// Ducky's own local server wants the launcher's secret from this PC's page (S2.5): learn
+// it first thing, then every same-origin fetch and local socket carries it.
+installLocalSecretFetch();
+void loadLocalSecret();
 
 const focusId = decodeFocusParam(new URLSearchParams(window.location.search).get("focus") ?? "");
 const NOOP = () => {};

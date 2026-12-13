@@ -518,6 +518,9 @@ fn handle(mut client: TcpStream, routes: &Routes) -> io::Result<()> {
             return respond(&mut client, 401, "text/plain", b"unauthorized", false);
         }
     }
+    if head.path == LOCAL_SECRET_PATH {
+        return give_secret(&mut client, routes, &head, &buf[..end]);
+    }
     client.set_read_timeout(None)?;
     let mut signed_in = false;
     if let Some(auth) = &routes.remote {
@@ -555,7 +558,10 @@ pub fn local_secret() -> &'static str {
         let mut bytes = [0u8; 32];
         getrandom::getrandom(&mut bytes).expect("the OS random source");
         let secret: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        let _ = write_secret(&app_data_dir(), &secret);
+        // A test's server must never replace the running Ducky's file.
+        if !cfg!(test) {
+            let _ = write_secret(&app_data_dir(), &secret);
+        }
         secret
     })
 }
@@ -584,6 +590,29 @@ pub fn carries_secret(raw: &[u8], secret: &str) -> bool {
     let same = |given: &str| given.len() == secret.len() && given.bytes().zip(secret.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
     let offered = |v: &str| v.split(',').filter_map(|p| p.trim().strip_prefix(SECRET_PROTOCOL)).any(same);
     header(raw, SECRET_HEADER).is_some_and(same) || header(raw, "sec-websocket-protocol").is_some_and(offered)
+}
+
+/// `GET /__local_secret`: the secret, as `{"secret"}`, to a page on this PC whose request
+/// already carries it. The desktop window adds the header to its own origin's requests, so
+/// its page learns the value for what it can't send a header on (websockets) without the
+/// value ever being in the page's URL or source. Sent with no CORS header: another site's
+/// page (a sandbox's port) can't read the answer.
+pub const LOCAL_SECRET_PATH: &str = "/__local_secret";
+
+fn give_secret(client: &mut TcpStream, routes: &Routes, head: &Head, raw: &[u8]) -> io::Result<()> {
+    let secret = routes.secret.clone().unwrap_or_else(|| local_secret().to_string());
+    if head.method != "GET" || !head.local || !carries_secret(raw, &secret) {
+        return respond(client, 401, "text/plain", b"unauthorized", false);
+    }
+    respond(client, 200, "application/json", serde_json::json!({"secret": secret}).to_string().as_bytes(), false)
+}
+
+/// The 101 answer's `Sec-WebSocket-Protocol` line for a handshake that offered
+/// [`SECRET_PROTOCOL`] (empty when none): a browser drops a socket whose offered protocol
+/// is not echoed.
+pub fn secret_protocol_echo(raw: &[u8]) -> String {
+    let offered = header(raw, "sec-websocket-protocol").and_then(|v| v.split(',').map(str::trim).find(|p| p.starts_with(SECRET_PROTOCOL)));
+    offered.map(|p| format!("Sec-WebSocket-Protocol: {p}\r\n")).unwrap_or_default()
 }
 
 /// A UI build file this port serves itself: the page must paint before it has any secret.
@@ -991,6 +1020,31 @@ mod tests {
         let out = String::from_utf8(marked(raw, raw.len(), true, false, Some("s3cret"))).unwrap();
         assert!(carries_secret(out.as_bytes(), "s3cret"));
         assert!(!carries_secret(&marked(raw, raw.len(), false, false, None), "s3cret"));
+    }
+
+    /// The whole answer to `GET path` with `extra` headers, as Host 127.0.0.1.
+    fn answer(server: &Server, path: &str, extra: &str) -> String {
+        let mut c = TcpStream::connect(server.addr()).unwrap();
+        write!(c, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{extra}\r\n", server.addr().port()).unwrap();
+        let mut out = String::new();
+        let _ = c.read_to_string(&mut out);
+        out
+    }
+
+    #[test]
+    fn the_page_reads_the_secret_only_with_it_and_no_other_site_may_read_it() {
+        let server = guarded("give");
+        assert!(answer(&server, LOCAL_SECRET_PATH, "").starts_with("HTTP/1.1 401"));
+        let given = answer(&server, LOCAL_SECRET_PATH, "X-Ducky-Local-Secret: s3cret\r\n");
+        assert!(given.starts_with("HTTP/1.1 200") && given.ends_with(r#"{"secret":"s3cret"}"#), "{given}");
+        assert!(!given.to_lowercase().contains("access-control-allow-origin"));
+    }
+
+    #[test]
+    fn a_websocket_offering_the_secret_gets_it_echoed() {
+        let raw = b"GET /ws HTTP/1.1\r\nSec-WebSocket-Protocol: chat, ducky-secret.ab12\r\n\r\n";
+        assert_eq!(secret_protocol_echo(raw), "Sec-WebSocket-Protocol: ducky-secret.ab12\r\n");
+        assert_eq!(secret_protocol_echo(b"GET /ws HTTP/1.1\r\nSec-WebSocket-Protocol: chat\r\n\r\n"), "");
     }
 
     #[test]

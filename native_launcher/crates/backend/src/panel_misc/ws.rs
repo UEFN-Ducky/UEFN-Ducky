@@ -216,7 +216,7 @@ async fn client_loop(socket: tokio::net::TcpStream, shared: Arc<Shared>) {
     let me = socket.peer_addr().ok();
     let (read, mut write) = socket.into_split();
     let mut read = BufReader::new(read);
-    let (mut key, mut head) = (String::new(), 0);
+    let (mut key, mut head, mut protocol) = (String::new(), 0, None);
     loop {
         let mut line = Vec::new();
         match read.read_until(b'\n', &mut line).await {
@@ -230,8 +230,9 @@ async fn client_loop(socket: tokio::net::TcpStream, shared: Arc<Shared>) {
         if let Some((_, value)) = line.split_once(':').filter(|(name, _)| name.trim().eq_ignore_ascii_case("sec-websocket-key")) {
             key = value.trim().to_string();
         }
+        protocol = crate::offered_secret_protocol(&line).or(protocol);
     }
-    if write.write_all(upgrade_response(&key).as_bytes()).await.is_err() {
+    if write.write_all(crate::echo_protocol(upgrade_response(&key), protocol.as_deref()).as_bytes()).await.is_err() {
         return;
     }
     {

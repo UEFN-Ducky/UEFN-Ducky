@@ -334,7 +334,7 @@ async fn serve(listener: &TcpListener, stdin: &tokio::sync::Mutex<ChildStdin>, c
     let Ok((socket, _)) = listener.accept().await else { return false };
     let (read, mut write) = socket.into_split();
     let mut read = BufReader::new(read);
-    let (mut key, mut head) = (String::new(), 0);
+    let (mut key, mut head, mut protocol) = (String::new(), 0, None);
     loop {
         let mut line = Vec::new();
         match read.read_until(b'\n', &mut line).await {
@@ -348,9 +348,10 @@ async fn serve(listener: &TcpListener, stdin: &tokio::sync::Mutex<ChildStdin>, c
         if let Some((_, value)) = line.split_once(':').filter(|(name, _)| name.trim().eq_ignore_ascii_case("sec-websocket-key")) {
             key = value.trim().to_string();
         }
+        protocol = crate::offered_secret_protocol(&line).or(protocol);
     }
     let accept = base64::engine::general_purpose::STANDARD.encode(Sha1::digest(format!("{key}{WS_GUID}")));
-    let answer = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
+    let answer = crate::echo_protocol(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"), protocol.as_deref());
     if write.write_all(answer.as_bytes()).await.is_err() {
         return true;
     }

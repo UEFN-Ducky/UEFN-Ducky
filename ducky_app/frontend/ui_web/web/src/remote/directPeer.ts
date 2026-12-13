@@ -39,6 +39,7 @@ import {
   type StreamOpen,
 } from "./protocol";
 import { onScreenEnded, preferVideoCodecs, tuneSender, watchTrack } from "./remoteCapture";
+import { localSocketProtocols } from "./remoteSocket";
 
 const ICE_GATHER_MS = 2500;
 const LOCAL_WS = /^ws:\/\/(127\.0\.0\.1|localhost):\d+(\/.*)?$/;
@@ -434,7 +435,7 @@ function openStream(s: Session, open: StreamOpen & { id?: string }): { ok: boole
   if (!id.startsWith(STREAM_PREFIX) || !LOCAL_WS.test(url)) return { ok: false, error: "stream not allowed" };
   const ch = s.pc.createDataChannel(id, { ordered: true });
   ch.binaryType = "arraybuffer";
-  const ws = new WebSocket(url);
+  const ws = new WebSocket(url, localSocketProtocols(url));
   ws.binaryType = "arraybuffer";
   s.streams.set(id, ws);
   const pendingToWs: Array<string | ArrayBuffer> = [];

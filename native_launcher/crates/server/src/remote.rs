@@ -26,7 +26,7 @@ pub const COOKIE_IDLE_S: u64 = 12 * 3600;
 /// A one-time login code is good for this long, once.
 pub const LOGIN_TTL_S: f64 = 120.0;
 /// The desktop's own bridges: never reachable from another Host, cookie or not.
-const LOCAL_BRIDGE_PATHS: [&str; 5] = ["/__panel_event", "/__panel_run", "/__panel_open_files", "/__panel_rpc", "/__panel_shared_mcp"];
+const LOCAL_BRIDGE_PATHS: [&str; 6] = ["/__panel_event", "/__panel_run", "/__panel_open_files", "/__panel_rpc", "/__panel_shared_mcp", crate::LOCAL_SECRET_PATH];
 const SECRET_FILE: &str = "remote_cookie_secret";
 
 #[derive(Default)]
@@ -375,6 +375,7 @@ mod tests {
         assert!(auth.request_is_authorized("PC.example.test ", "/__panel_api/get_settings", Some(&signed_in)));
         assert!(!auth.request_is_authorized("pc.example.test", "/__panel_rpc", Some(&signed_in)));
         assert!(!auth.request_is_authorized("pc.example.test", "/__panel_event", Some(&signed_in)));
+        assert!(!auth.request_is_authorized("pc.example.test", "/__local_secret", Some(&signed_in)), "a phone never reads the local secret");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

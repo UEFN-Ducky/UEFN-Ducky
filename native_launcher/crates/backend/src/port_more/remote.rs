@@ -21,14 +21,14 @@ fn server(path: &str) -> String {
 
 /// The server's `{sessions, session_list}`; none when it can't be asked.
 async fn sessions() -> Value {
-    let ask = async { reqwest::Client::new().get(server("/__remote/state")).timeout(Duration::from_secs(3)).send().await?.bytes().await };
+    let ask = async { crate::send_secret(reqwest::Client::new().get(server("/__remote/state"))).timeout(Duration::from_secs(3)).send().await?.bytes().await };
     let body = ask.await.ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
     body.unwrap_or_else(|| json!({"sessions": 0, "session_list": []}))
 }
 
 /// `kick_all_remote`: every session and viewer ended, and open overlays told.
 async fn kick_all(api: &Api) {
-    let post = reqwest::Client::new().post(server("/__remote/sign_out_all")).timeout(Duration::from_secs(3)).send();
+    let post = crate::send_secret(reqwest::Client::new().post(server("/__remote/sign_out_all"))).timeout(Duration::from_secs(3)).send();
     let _ = post.await;
     api.push.publish([json!({"type": "remote_gone"})]);
 }
@@ -70,7 +70,7 @@ pub(super) async fn remote_sign_out_all(api: Arc<Api>, _args: Fields) -> Out {
 /// its `/__window_stream`, which the page's server holds. True when it was sent.
 pub(super) async fn rtc_signal(_api: Arc<Api>, args: Fields) -> Out {
     let body = json!({"session_id": super::text(&args, "session_id"), "payload": args.get("payload").cloned().unwrap_or(Value::Null)});
-    let post = reqwest::Client::new().post(server("/__remote/rtc_signal")).body(body.to_string()).timeout(Duration::from_secs(3)).send();
+    let post = crate::send_secret(reqwest::Client::new().post(server("/__remote/rtc_signal"))).body(body.to_string()).timeout(Duration::from_secs(3)).send();
     let said = async { post.await?.bytes().await };
     let sent = said.await.ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()).is_some_and(|v| v["ok"] == true);
     Ok(json!(sent))

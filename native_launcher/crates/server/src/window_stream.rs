@@ -16,7 +16,7 @@ use base64::Engine;
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
 
-use crate::{header, query_value, remote, respond, Gate};
+use crate::{header, local_secret, query_value, remote, respond, secret_protocol_echo, Gate, SECRET_HEADER};
 
 /// The launcher's input lane (`window_input(view, event)`): set once at start.
 pub type Input = fn(String, Value);
@@ -45,7 +45,8 @@ pub(crate) fn serve(client: &mut TcpStream, raw: &[u8], auth: &remote::Auth, rus
         return respond(client, 400, "text/plain", b"bad request", false);
     }
     let accept = base64::engine::general_purpose::STANDARD.encode(Sha1::digest(format!("{key}258EAFA5-E914-47A3-95CA-C5AB0DC85B11")));
-    client.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").as_bytes())?;
+    let echo = secret_protocol_echo(raw);
+    client.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n{echo}\r\n").as_bytes())?;
     let viewer = auth.add_viewer(client.try_clone()?);
     let hwnd = view.parse::<isize>().unwrap_or(0);
     pin(hwnd, true);
@@ -97,10 +98,15 @@ fn publish(rust: &Gate, session: &str, view: &str, payload: Value) {
     let body = json!({"type": "window_rtc", "session_id": session, "hwnd": view, "payload": payload}).to_string();
     let Ok(mut sock) = TcpStream::connect_timeout(&addr, Duration::from_secs(3)) else { return };
     let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
-    let head = format!("POST /__panel_event HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+    let head = publish_head(body.len(), local_secret());
     if sock.write_all(head.as_bytes()).and_then(|()| sock.write_all(body.as_bytes())).is_ok() {
         let _ = sock.read_to_end(&mut Vec::new());
     }
+}
+
+/// The `/__panel_event` request head: the backend wants the local secret from this PC's callers.
+fn publish_head(len: usize, secret: &str) -> String {
+    format!("POST /__panel_event HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {len}\r\n{SECRET_HEADER}: {secret}\r\nConnection: close\r\n\r\n")
 }
 
 fn session_id() -> String {
@@ -201,5 +207,12 @@ mod tests {
         out.write_all(&masked).unwrap();
         assert_eq!(read_frame(&mut inn).unwrap(), (0x1, b"hi!".to_vec()));
         assert_eq!(frame(0x8A, b"p"), vec![0x8A, 1, b'p']);
+    }
+
+    #[test]
+    fn a_published_event_carries_the_local_secret() {
+        let head = publish_head(12, "ab12");
+        assert!(crate::carries_secret(head.as_bytes(), "ab12"), "{head}");
+        assert!(head.starts_with("POST /__panel_event HTTP/1.1\r\n") && head.ends_with("\r\n\r\n"));
     }
 }
