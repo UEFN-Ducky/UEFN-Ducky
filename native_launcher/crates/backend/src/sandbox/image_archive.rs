@@ -1,0 +1,1061 @@
+//! Offline image import and export (S7.19): move an image between PCs as a file, with no
+//! network. The person picks the file; Ducky copies it into a bounded staging store, checks
+//! it there and only then hands it to the image store.
+//!
+//! Checks before anything is loaded: an OCI layout (`oci-layout` + `index.json`) or a
+//! `docker save` archive (`manifest.json`); every entry a plain file or folder with a safe
+//! relative path, no duplicates, no links or devices; every blob and layer matching its
+//! sha256 (compressed digest and the config's `diff_ids`); the archive and its expanded
+//! size under [`Limits`]; free space on both sides. Nothing is unpacked to host paths and
+//! nothing imported runs.
+//!
+//! An import gets a fresh scoped name (`ducky-<short>/<repo>:<tag>`, `-imported-N` when that
+//! is taken), so an existing tag is never overwritten. On failure or cancel only what this
+//! run made (the staged file, the new name) is removed. The preview says when an image's
+//! platform can't run on this PC. Export takes only this chat's own images, and never one
+//! that came through a private registry grant unless the project allows it.
+//!
+//! [`ImageStore`] is the port to the VM's image store; its owner connects the Podman side.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use flate2::read::GzDecoder;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use super::vm::OwnerKey;
+
+/// Kept free on a disk after a copy lands on it.
+pub const SPACE_MARGIN: u64 = 64 << 20;
+pub const CANCELLED: &str = "Cancelled: nothing was imported or exported.";
+const TRUNCATED: &str = "The archive is cut short: it was not copied completely.";
+const NOT_TAR: &str = "Not an image archive: the file is not a tar archive.";
+/// Chat id characters an image name keeps (matches `vm::build::short`).
+const SHORT: usize = 8;
+const MAX_NAME_PART: usize = 62;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// The archive file itself.
+    pub archive: u64,
+    /// All layers unpacked, counted while streaming (never written out).
+    pub expanded: u64,
+    /// Entries in the archive and in each layer.
+    pub entries: usize,
+    /// One manifest, index or config file.
+    pub json: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { archive: 16 << 30, expanded: 64 << 30, entries: 200_000, json: 4 << 20 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Oci,
+    Docker,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Platform {
+    pub os: String,
+    pub arch: String,
+    pub variant: String,
+}
+
+impl std::fmt::Display for Platform {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.os, self.arch)?;
+        if !self.variant.is_empty() {
+            write!(f, "/{}", self.variant)?;
+        }
+        Ok(())
+    }
+}
+
+/// The platform Ducky's Linux VM runs: Linux on this PC's CPU.
+pub fn host_platform() -> Platform {
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        "x86" => "386",
+        other => other,
+    };
+    Platform { os: "linux".into(), arch: arch.into(), variant: String::new() }
+}
+
+/// Ok when `p` runs in this PC's VM, else the sentence that says why not.
+// ponytail: os and arch only; arm variants (v6/v7) aren't told apart.
+pub fn runs_here(p: &Platform) -> Result<(), String> {
+    let host = host_platform();
+    if p.os == host.os && p.arch == host.arch {
+        Ok(())
+    } else {
+        Err(format!("This image is {p}; this PC runs {host} images, so it can't run here. It can still be kept and exported."))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageInfo {
+    /// Position in the archive: what [`ImageStore::load`] loads.
+    pub index: usize,
+    /// `sha256:<config hex>`: the immutable image id.
+    pub id: String,
+    /// The names the archive carries (shown, never applied).
+    pub tags: Vec<String>,
+    pub platform: Platform,
+    pub layers: usize,
+    pub expanded_bytes: u64,
+    pub runs_here: Result<(), String>,
+}
+
+/// What the person sees before import or after export.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preview {
+    pub format: Format,
+    pub images: Vec<ImageInfo>,
+    /// Transfer size.
+    pub archive_bytes: u64,
+    /// `sha256:<hex>` of the whole file.
+    pub digest: String,
+}
+
+/// The VM's image store, as this module needs it.
+pub trait ImageStore {
+    /// Free bytes where the store keeps images.
+    fn free_bytes(&self) -> u64;
+    fn tag_exists(&self, name: &str) -> bool;
+    /// Load image `which` of the checked archive under `name` only, never the archive's own
+    /// names (e.g. `skopeo copy docker-archive:<path>:@<which> containers-storage:<name>`).
+    /// Returns the loaded image id.
+    fn load(&self, archive: &Path, preview: &Preview, which: usize, name: &str) -> Result<String, String>;
+    /// Remove `name`; its image only when nothing else uses it.
+    fn untag(&self, name: &str);
+    /// Write `name` to `to` as an OCI or Docker archive.
+    fn save(&self, name: &str, to: &Path) -> Result<(), String>;
+}
+
+/// A checked archive in the staging store; the file goes away when this is dropped.
+pub struct Staged {
+    temp: Temp,
+    pub preview: Preview,
+}
+
+impl Staged {
+    pub fn path(&self) -> &Path {
+        &self.temp.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Imported {
+    pub id: String,
+    /// The fresh scoped name it got.
+    pub name: String,
+    pub platform: Platform,
+    pub runs_here: Result<(), String>,
+}
+
+pub struct Export<'a> {
+    pub owner: &'a OwnerKey,
+    pub name: &'a str,
+    /// The file the person chose; must not exist yet.
+    pub dest: &'a Path,
+    /// The image came through a private registry grant.
+    pub private_grant: bool,
+    /// The project allows exporting such images (off by default).
+    pub allow_private: bool,
+}
+
+/// Read and check an archive without changing anything.
+pub fn inspect_archive(path: &Path, limits: &Limits, cancel: &AtomicBool) -> Result<Preview, String> {
+    let bytes = fs::metadata(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?.len();
+    if bytes > limits.archive {
+        return Err(format!("The archive is {}; the most Ducky imports is {}.", size(bytes), size(limits.archive)));
+    }
+    let (archive, digest) = Archive::open(path, limits, cancel)?;
+    let mut check = Check { a: archive, limits, cancel, left: limits.expanded };
+    let has = |n: &str| check.a.members.contains_key(n);
+    let (format, images) = if has("oci-layout") && has("index.json") {
+        (Format::Oci, check.oci()?)
+    } else if has("manifest.json") {
+        (Format::Docker, check.docker()?)
+    } else if has("repositories") {
+        return Err("This is an old Docker archive (format v1), which Ducky can't import. Save it again with a current `docker save` or `podman save`.".into());
+    } else {
+        return Err("Not an image archive: it has neither an OCI index.json nor a Docker manifest.json.".into());
+    };
+    if images.is_empty() {
+        return Err("The archive holds no image.".into());
+    }
+    Ok(Preview { format, images, archive_bytes: bytes, digest: format!("sha256:{digest}") })
+}
+
+/// Copy the chosen file into `staging` (bounded by size and `host_free`) and check it there.
+pub fn stage(src: &Path, staging: &Path, host_free: u64, limits: &Limits, cancel: &AtomicBool) -> Result<Staged, String> {
+    let bytes = fs::metadata(src).map_err(|e| format!("Could not open {}: {e}", src.display()))?.len();
+    if bytes > limits.archive {
+        return Err(format!("The archive is {}; the most Ducky imports is {}.", size(bytes), size(limits.archive)));
+    }
+    space(bytes, host_free, "this PC")?;
+    fs::create_dir_all(staging).map_err(|e| format!("Could not make the staging folder: {e}"))?;
+    let temp = Temp::new(staging, "import");
+    copy(src, &temp.0, bytes, cancel)?;
+    let preview = inspect_archive(&temp.0, limits, cancel)?;
+    Ok(Staged { temp, preview })
+}
+
+/// Load image `which` of a staged archive under a fresh scoped name and check its id.
+pub fn load_staged(store: &dyn ImageStore, owner: &OwnerKey, staged: Staged, which: usize, cancel: &AtomicBool) -> Result<Imported, String> {
+    let image = staged.preview.images.get(which).ok_or("The archive has no such image.")?.clone();
+    cancelled(cancel)?;
+    space(image.expanded_bytes, store.free_bytes(), "Ducky's Linux VM")?;
+    let name = fresh_name(store, owner, &image)?;
+    let undo = |why: String| {
+        store.untag(&name);
+        why
+    };
+    let id = store.load(staged.path(), &staged.preview, which, &name).map_err(|e| undo(format!("Could not import the image: {e}")))?;
+    if id != image.id {
+        return Err(undo(format!("The imported image is {id}, not the {} the archive declared; it was removed.", image.id)));
+    }
+    cancelled(cancel).map_err(undo)?;
+    Ok(Imported { id, name, platform: image.platform, runs_here: image.runs_here })
+}
+
+/// Export one of this chat's own images to `req.dest`, checked before it lands there.
+pub fn save(store: &dyn ImageStore, req: &Export, staging: &Path, host_free: u64, limits: &Limits, cancel: &AtomicBool) -> Result<Preview, String> {
+    let own = format!("ducky-{}/", short(req.owner));
+    let bare = req.name.strip_prefix("localhost/").unwrap_or(req.name);
+    if !bare.starts_with(&own) || !store.tag_exists(req.name) {
+        return Err(format!("Only this chat's own images (built or imported here) can be exported; {} isn't one.", req.name));
+    }
+    if req.private_grant && !req.allow_private {
+        return Err(format!(
+            "{} came from a private registry, so exporting it is off: it could share something that isn't yours to share. Allow private exports for this project to change that.",
+            req.name
+        ));
+    }
+    if req.dest.exists() {
+        return Err(format!("{} already exists; choose a new file name.", req.dest.display()));
+    }
+    fs::create_dir_all(staging).map_err(|e| format!("Could not make the staging folder: {e}"))?;
+    let temp = Temp::new(staging, "export");
+    store.save(req.name, &temp.0).map_err(|e| format!("Could not export {}: {e}", req.name))?;
+    cancelled(cancel)?;
+    let preview = inspect_archive(&temp.0, limits, cancel)?;
+    space(preview.archive_bytes, host_free, "the chosen drive")?;
+    let part = Temp(req.dest.with_extension("partial"));
+    copy(&temp.0, &part.0, preview.archive_bytes, cancel)?;
+    fs::rename(&part.0, req.dest).map_err(|e| format!("Could not write {}: {e}", req.dest.display()))?;
+    Ok(preview)
+}
+
+// ------------------------------------------------------------------ names
+
+fn short(owner: &OwnerKey) -> String {
+    owner.chat.chars().take(SHORT).collect::<String>().to_lowercase()
+}
+
+fn clean(s: &str, keep: impl Fn(char) -> bool) -> String {
+    let out: String = s.chars().map(|c| if keep(c) { c } else { '-' }).collect();
+    out.trim_start_matches(['.', '-']).chars().take(MAX_NAME_PART).collect()
+}
+
+/// `docker.io/library/app:1.0@sha256:…` → (`app`, `1.0`).
+fn split_ref(r: &str) -> (String, String) {
+    let r = r.split('@').next().unwrap_or(r);
+    let last = r.rsplit('/').next().unwrap_or(r);
+    let (repo, tag) = last.split_once(':').unwrap_or((last, "latest"));
+    let repo = clean(&repo.to_lowercase(), |c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c));
+    let tag = clean(tag, |c| c.is_ascii_alphanumeric() || "._-".contains(c));
+    (if repo.is_empty() { "imported".into() } else { repo }, if tag.is_empty() { "latest".into() } else { tag })
+}
+
+/// The first `ducky-<short>/<repo>:<tag>[-imported-N]` that isn't taken.
+fn fresh_name(store: &dyn ImageStore, owner: &OwnerKey, image: &ImageInfo) -> Result<String, String> {
+    let (repo, tag) = match image.tags.first() {
+        Some(t) => split_ref(t),
+        None => ("imported".into(), image.id.trim_start_matches("sha256:").chars().take(12).collect()),
+    };
+    let base = format!("ducky-{}/{repo}", short(owner));
+    for n in 1..=99 {
+        let tag = if n == 1 { tag.clone() } else { format!("{}-imported-{n}", &tag[..tag.len().min(MAX_NAME_PART - 12)]) };
+        let name = format!("{base}:{tag}");
+        if !store.tag_exists(&name) {
+            return Ok(name);
+        }
+    }
+    Err(format!("Every name for {base} is taken; remove an older import first."))
+}
+
+// ------------------------------------------------------------------ files
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// A file this run made; removed on drop unless renamed away first.
+struct Temp(PathBuf);
+
+impl Temp {
+    fn new(dir: &Path, kind: &str) -> Self {
+        Temp(dir.join(format!("{kind}-{}-{}.partial", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed))))
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn size(b: u64) -> String {
+    if b >= 1 << 30 {
+        format!("{:.1} GB", b as f64 / (1u64 << 30) as f64)
+    } else {
+        format!("{:.1} MB", b as f64 / (1u64 << 20) as f64)
+    }
+}
+
+fn space(need: u64, free: u64, place: &str) -> Result<(), String> {
+    if free < need.saturating_add(SPACE_MARGIN) {
+        return Err(format!("Not enough free space on {place}: it needs {} and {} is free.", size(need + SPACE_MARGIN), size(free)));
+    }
+    Ok(())
+}
+
+fn cancelled(cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) { Err(CANCELLED.into()) } else { Ok(()) }
+}
+
+fn io_err(e: io::Error) -> String {
+    let text = e.to_string();
+    if text == CANCELLED || text.starts_with("The image expands") { text } else { format!("Could not read the archive: {text}") }
+}
+
+/// Copy at most `cap` bytes (a source that grows past it is refused), checking `cancel`.
+fn copy(src: &Path, dst: &Path, cap: u64, cancel: &AtomicBool) -> Result<u64, String> {
+    let from = File::open(src).map_err(|e| format!("Could not open {}: {e}", src.display()))?;
+    let mut to = File::create(dst).map_err(|e| format!("Could not write {}: {e}", dst.display()))?;
+    let mut r = Hashing::new(from.take(cap + 1), u64::MAX, cancel);
+    let n = io::copy(&mut r, &mut to).map_err(io_err)?;
+    if n > cap {
+        return Err(format!("{} changed while it was copied.", src.display()));
+    }
+    to.sync_all().map_err(|e| format!("Could not write {}: {e}", dst.display()))?;
+    Ok(n)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Hashes and counts what passes through; errors past `cap` or once `cancel` is set.
+struct Hashing<'c, R> {
+    inner: R,
+    hash: Sha256,
+    n: u64,
+    cap: u64,
+    cancel: &'c AtomicBool,
+}
+
+impl<'c, R: Read> Hashing<'c, R> {
+    fn new(inner: R, cap: u64, cancel: &'c AtomicBool) -> Self {
+        Self { inner, hash: Sha256::new(), n: 0, cap, cancel }
+    }
+    fn hex(&self) -> String {
+        hex(&self.hash.clone().finalize())
+    }
+}
+
+impl<R: Read> Read for Hashing<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::other(CANCELLED));
+        }
+        let k = self.inner.read(buf)?;
+        self.hash.update(&buf[..k]);
+        self.n += k as u64;
+        if self.n > self.cap {
+            return Err(io::Error::other(format!("The image expands past the {} limit.", size(self.cap))));
+        }
+        Ok(k)
+    }
+}
+
+// ------------------------------------------------------------------ tar
+
+struct Entry {
+    name: String,
+    kind: u8,
+    size: u64,
+    offset: u64,
+}
+
+/// Ok(false) on a clean end of input.
+fn read_full(r: &mut dyn Read, buf: &mut [u8]) -> Result<bool, String> {
+    let mut got = 0;
+    while got < buf.len() {
+        match r.read(&mut buf[got..]) {
+            Ok(0) => break,
+            Ok(k) => got += k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(io_err(e)),
+        }
+    }
+    match got {
+        0 => Ok(false),
+        n if n < buf.len() => Err(TRUNCATED.into()),
+        _ => Ok(true),
+    }
+}
+
+fn drain(r: &mut dyn Read, n: u64) -> Result<(), String> {
+    let got = io::copy(&mut (&mut *r).take(n), &mut io::sink()).map_err(io_err)?;
+    if got < n { Err(TRUNCATED.into()) } else { Ok(()) }
+}
+
+fn cstr(b: &[u8]) -> String {
+    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    String::from_utf8_lossy(&b[..end]).into_owned()
+}
+
+fn parse_num(f: &[u8]) -> Result<u64, String> {
+    if f[0] & 0x80 != 0 {
+        let mut n = u64::from(f[0] & 0x7f);
+        for &b in &f[1..] {
+            n = n.checked_mul(256).and_then(|n| n.checked_add(u64::from(b))).ok_or(NOT_TAR)?;
+        }
+        return Ok(n);
+    }
+    let s = cstr(f);
+    let s = s.trim();
+    if s.is_empty() { Ok(0) } else { u64::from_str_radix(s, 8).map_err(|_| NOT_TAR.to_string()) }
+}
+
+/// Stream every entry of a tar (ustar, pax, GNU long names) through `each`.
+fn walk(r: &mut dyn Read, max: usize, each: &mut dyn FnMut(&Entry, &mut dyn Read) -> Result<(), String>) -> Result<(), String> {
+    let (mut pos, mut count) = (0u64, 0usize);
+    let (mut long, mut pax_size): (Option<String>, Option<u64>) = (None, None);
+    let mut h = [0u8; 512];
+    loop {
+        if !read_full(r, &mut h)? || h.iter().all(|&b| b == 0) {
+            return Ok(());
+        }
+        pos += 512;
+        let sum: u64 = h.iter().enumerate().map(|(i, &b)| if (148..156).contains(&i) { 32 } else { u64::from(b) }).sum();
+        if parse_num(&h[148..156])? != sum {
+            return Err(NOT_TAR.into());
+        }
+        let size = match pax_size.take() {
+            Some(s) => s,
+            None => parse_num(&h[124..136])?,
+        };
+        let name = long.take().unwrap_or_else(|| {
+            let name = cstr(&h[..100]);
+            let prefix = if &h[257..262] == b"ustar" { cstr(&h[345..500]) } else { String::new() };
+            if prefix.is_empty() { name } else { format!("{prefix}/{name}") }
+        });
+        let kind = h[156];
+        match kind {
+            b'x' | b'L' => {
+                if size > 1 << 20 {
+                    return Err(NOT_TAR.into());
+                }
+                let mut meta = vec![0; size as usize];
+                if size > 0 && !read_full(r, &mut meta)? {
+                    return Err(TRUNCATED.into());
+                }
+                if kind == b'L' {
+                    long = Some(cstr(&meta));
+                }
+                for line in String::from_utf8_lossy(&meta).lines().filter(|_| kind == b'x') {
+                    match line.split_once(' ').and_then(|(_, kv)| kv.split_once('=')) {
+                        Some(("path", v)) => long = Some(v.to_string()),
+                        Some(("size", v)) => pax_size = Some(v.parse().map_err(|_| NOT_TAR.to_string())?),
+                        _ => {}
+                    }
+                }
+            }
+            b'g' => drain(r, size)?,
+            _ => {
+                count += 1;
+                if count > max {
+                    return Err(format!("The archive has more than {max} entries."));
+                }
+                let mut data = (&mut *r).take(size);
+                each(&Entry { name, kind, size, offset: pos }, &mut data)?;
+                let left = data.limit();
+                drain(r, left)?;
+            }
+        }
+        let padded = size.div_ceil(512) * 512;
+        drain(r, padded - size)?;
+        pos += padded;
+    }
+}
+
+/// A safe relative path, `./` and trailing `/` dropped.
+fn safe_name(name: &str) -> Result<String, String> {
+    let n = name.trim_start_matches("./").trim_end_matches('/');
+    let bad = n.starts_with('/') || n.contains(['\\', '\0', ':']) || n.split('/').any(|c| c == "..");
+    if bad { Err(format!("The archive has an unsafe path ({name}), so it is refused.")) } else { Ok(n.to_string()) }
+}
+
+// ------------------------------------------------------------------ archive
+
+struct Archive {
+    file: File,
+    /// Path → (offset, size) of each file in the archive.
+    members: BTreeMap<String, (u64, u64)>,
+}
+
+impl Archive {
+    /// The member index and the whole file's sha256, in one pass.
+    fn open(path: &Path, limits: &Limits, cancel: &AtomicBool) -> Result<(Self, String), String> {
+        let file = File::open(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
+        let mut members = BTreeMap::new();
+        let digest = {
+        let mut r = Hashing::new(io::BufReader::new(&file), u64::MAX, cancel);
+        walk(&mut r, limits.entries, &mut |e, _| match e.kind {
+            b'0' | 0 | b'7' => {
+                if members.insert(safe_name(&e.name)?, (e.offset, e.size)).is_some() {
+                    return Err(format!("The archive has {} twice, so it is refused.", e.name));
+                }
+                Ok(())
+            }
+            b'5' => safe_name(&e.name).map(drop),
+            _ => Err(format!("The archive holds a link or device ({}); image archives never do, so it is refused.", e.name)),
+        })?;
+        io::copy(&mut r, &mut io::sink()).map_err(io_err)?;
+        r.hex()
+        };
+        Ok((Self { file, members }, digest))
+    }
+
+    fn reader(&self, name: &str) -> Result<io::Take<&File>, String> {
+        let &(at, size) = self.members.get(name).ok_or_else(|| format!("The archive is missing {name}."))?;
+        let mut f = &self.file;
+        f.seek(SeekFrom::Start(at)).map_err(io_err)?;
+        Ok(f.take(size))
+    }
+}
+
+struct Check<'a> {
+    a: Archive,
+    limits: &'a Limits,
+    cancel: &'a AtomicBool,
+    /// Expanded bytes still allowed.
+    left: u64,
+}
+
+fn s(v: &Value) -> &str {
+    v.as_str().unwrap_or("")
+}
+
+fn arr(v: &Value) -> &[Value] {
+    v.as_array().map(Vec::as_slice).unwrap_or(&[])
+}
+
+fn digest_hex(d: &str) -> Result<String, String> {
+    match d.strip_prefix("sha256:") {
+        Some(h) if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) => Ok(h.to_string()),
+        _ => Err(format!("The archive uses a digest Ducky can't check ({d}); only sha256 is supported.")),
+    }
+}
+
+fn damaged(what: &str) -> String {
+    format!("{what} doesn't match its recorded sha256: the archive is damaged or was changed, so nothing was imported.")
+}
+
+/// Platform and `diff_ids` from an image config.
+fn config_info(cfg: &Value) -> Result<(Platform, Vec<String>), String> {
+    let (os, arch) = (s(&cfg["os"]), s(&cfg["architecture"]));
+    if os.is_empty() || arch.is_empty() {
+        return Err("The image config doesn't say its platform (os and architecture).".into());
+    }
+    let diffs = arr(&cfg["rootfs"]["diff_ids"]).iter().map(|d| digest_hex(s(d))).collect::<Result<_, _>>()?;
+    Ok((Platform { os: os.into(), arch: arch.into(), variant: s(&cfg["variant"]).into() }, diffs))
+}
+
+impl Check<'_> {
+    /// A JSON member (size-capped) and its sha256.
+    fn json(&self, name: &str) -> Result<(Value, String), String> {
+        let size = self.a.members.get(name).map_or(0, |m| m.1);
+        if size > self.limits.json {
+            return Err(format!("{name} is {} — too big for an image description.", self::size(size)));
+        }
+        let mut buf = Vec::new();
+        self.a.reader(name)?.read_to_end(&mut buf).map_err(io_err)?;
+        let v = serde_json::from_slice(&buf).map_err(|e| format!("{name} in the archive is not valid JSON: {e}"))?;
+        Ok((v, hex(&Sha256::digest(&buf))))
+    }
+
+    /// An OCI descriptor's JSON blob, checked against its digest and size.
+    fn blob(&self, desc: &Value) -> Result<Value, String> {
+        let want = digest_hex(s(&desc["digest"]))?;
+        let path = format!("blobs/sha256/{want}");
+        let have = self.a.members.get(&path).ok_or_else(|| format!("The archive is missing {path}."))?.1;
+        if desc["size"].as_u64().is_some_and(|n| n != have) {
+            return Err(damaged(&path));
+        }
+        let (v, got) = self.json(&path)?;
+        if got != want {
+            return Err(damaged(&path));
+        }
+        Ok(v)
+    }
+
+    /// Stream one layer: its blob hash, its unpacked hash against `diff`, safe entry paths
+    /// and the expanded size. Nothing is written anywhere.
+    fn layer(&mut self, path: &str, want_blob: Option<&str>, media: &str, diff: &str) -> Result<(), String> {
+        if media.contains("nondistributable") || media.contains("foreign") {
+            return Err(format!("A layer of this image ({media}) may not be redistributed, so it can't be imported or exported."));
+        }
+        let mut head = [0u8; 4];
+        let n = self.a.reader(path)?.read(&mut head).map_err(io_err)?;
+        if media.contains("zstd") || head[..n] == [0x28, 0xb5, 0x2f, 0xfd] {
+            return Err("This archive's layers are zstd-compressed, which Ducky can't import yet. Save it with gzip or uncompressed layers.".into());
+        }
+        let gz = head[..n].starts_with(&[0x1f, 0x8b]);
+        let (max, cancel) = (self.limits.entries, self.cancel);
+        let mut each = |e: &Entry, _: &mut dyn Read| {
+            if e.name.split('/').any(|c| c == "..") {
+                return Err(format!("A layer has an unsafe path ({}), so the image is refused.", e.name));
+            }
+            Ok(())
+        };
+        let mut outer = Hashing::new(io::BufReader::new(self.a.reader(path)?), u64::MAX, cancel);
+        let (unpacked, used) = if gz {
+            let mut inner = Hashing::new(GzDecoder::new(&mut outer), self.left, cancel);
+            walk(&mut inner, max, &mut each)?;
+            io::copy(&mut inner, &mut io::sink()).map_err(io_err)?;
+            (inner.hex(), inner.n)
+        } else {
+            let mut inner = Hashing::new(&mut outer, self.left, cancel);
+            walk(&mut inner, max, &mut each)?;
+            io::copy(&mut inner, &mut io::sink()).map_err(io_err)?;
+            (inner.hex(), inner.n)
+        };
+        io::copy(&mut outer, &mut io::sink()).map_err(io_err)?;
+        if want_blob.is_some_and(|w| w != outer.hex()) || unpacked != diff {
+            return Err(damaged(&format!("Layer {path}")));
+        }
+        self.left -= used;
+        Ok(())
+    }
+
+    fn image(&self, index: usize, id: String, tags: Vec<String>, platform: Platform, layers: usize, start: u64) -> ImageInfo {
+        let runs_here = runs_here(&platform);
+        ImageInfo { index, id, tags, platform, layers, expanded_bytes: start - self.left, runs_here }
+    }
+
+    fn docker(&mut self) -> Result<Vec<ImageInfo>, String> {
+        let (manifest, _) = self.json("manifest.json")?;
+        let list = manifest.as_array().ok_or("manifest.json is not a list of images.")?;
+        let mut images = Vec::new();
+        for (i, entry) in list.iter().enumerate() {
+            let cfg_path = safe_name(s(&entry["Config"]))?;
+            let stem = cfg_path.rsplit('/').next().unwrap_or("").trim_end_matches(".json");
+            let want = digest_hex(&format!("sha256:{stem}"))?;
+            let (cfg, got) = self.json(&cfg_path)?;
+            if got != want {
+                return Err(damaged(&cfg_path));
+            }
+            let (platform, diffs) = config_info(&cfg)?;
+            let layers = arr(&entry["Layers"]);
+            if layers.len() != diffs.len() {
+                return Err(damaged("The layer list"));
+            }
+            let start = self.left;
+            for (layer, diff) in layers.iter().zip(&diffs) {
+                let path = safe_name(s(layer))?;
+                let blob = path.strip_prefix("blobs/sha256/").map(str::to_string);
+                self.layer(&path, blob.as_deref(), "", diff)?;
+            }
+            let tags = arr(&entry["RepoTags"]).iter().map(|t| s(t).to_string()).collect();
+            images.push(self.image(i, format!("sha256:{want}"), tags, platform, layers.len(), start));
+        }
+        Ok(images)
+    }
+
+    fn oci(&mut self) -> Result<Vec<ImageInfo>, String> {
+        let (layout, _) = self.json("oci-layout")?;
+        if layout["imageLayoutVersion"] != "1.0.0" {
+            return Err(format!("This OCI layout version ({}) isn't supported; Ducky reads 1.0.0.", layout["imageLayoutVersion"]));
+        }
+        let (index, _) = self.json("index.json")?;
+        let is_index = |d: &Value| s(&d["mediaType"]).contains("image.index") || s(&d["mediaType"]).contains("manifest.list");
+        let mut found: Vec<(Value, Vec<String>)> = Vec::new();
+        for d in arr(&index["manifests"]) {
+            let ann = &d["annotations"];
+            let tag = match (s(&ann["io.containerd.image.name"]), s(&ann["org.opencontainers.image.ref.name"])) {
+                ("", "") => None,
+                ("", r) if !r.contains([':', '/']) => Some(format!("imported:{r}")),
+                ("", r) | (r, _) => Some(r.to_string()),
+            };
+            let tags: Vec<String> = tag.into_iter().collect();
+            if is_index(d) {
+                // A multi-platform index saved for one platform: only the manifests it holds.
+                for c in arr(&self.blob(d)?["manifests"]) {
+                    if self.a.members.contains_key(&format!("blobs/sha256/{}", digest_hex(s(&c["digest"]))?)) {
+                        found.push((c.clone(), tags.clone()));
+                    }
+                }
+            } else {
+                found.push((d.clone(), tags));
+            }
+        }
+        let mut images = Vec::new();
+        for (i, (desc, tags)) in found.into_iter().enumerate() {
+            let manifest = self.blob(&desc)?;
+            let (platform, diffs) = config_info(&self.blob(&manifest["config"])?)?;
+            let id = format!("sha256:{}", digest_hex(s(&manifest["config"]["digest"]))?);
+            let layers = arr(&manifest["layers"]);
+            if layers.len() != diffs.len() {
+                return Err(damaged("The layer list"));
+            }
+            let start = self.left;
+            for (layer, diff) in layers.iter().zip(&diffs) {
+                let want = digest_hex(s(&layer["digest"]))?;
+                let path = format!("blobs/sha256/{want}");
+                let have = self.a.members.get(&path).ok_or_else(|| format!("The archive is missing {path}."))?.1;
+                if layer["size"].as_u64().is_some_and(|n| n != have) {
+                    return Err(damaged(&path));
+                }
+                self.layer(&path, Some(&want), s(&layer["mediaType"]), diff)?;
+            }
+            images.push(self.image(i, id, tags, platform, layers.len(), start));
+        }
+        Ok(images)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::GzEncoder;
+    use serde_json::json;
+    use std::cell::RefCell;
+    use std::io::Write;
+
+    fn owner() -> OwnerKey {
+        OwnerKey::new("b2e65e88-ecd9", "box")
+    }
+
+    fn sha(b: &[u8]) -> String {
+        hex(&Sha256::digest(b))
+    }
+
+    fn entry(out: &mut Vec<u8>, name: &str, data: &[u8], kind: u8) {
+        let mut h = [0u8; 512];
+        h[..name.len()].copy_from_slice(name.as_bytes());
+        h[100..107].copy_from_slice(b"0000644");
+        h[124..135].copy_from_slice(format!("{:011o}", data.len()).as_bytes());
+        h[136..147].copy_from_slice(b"00000000000");
+        h[156] = kind;
+        h[257..263].copy_from_slice(b"ustar\0");
+        h[263..265].copy_from_slice(b"00");
+        h[148..156].fill(b' ');
+        let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+        h[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+        out.extend(h);
+        out.extend(data);
+        out.resize(out.len().div_ceil(512) * 512, 0);
+    }
+
+    fn tar(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (name, data) in files {
+            entry(&mut out, name, data, b'0');
+        }
+        out.resize(out.len() + 1024, 0);
+        out
+    }
+
+    fn gz(b: &[u8]) -> Vec<u8> {
+        let mut e = GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        e.write_all(b).unwrap();
+        e.finish().unwrap()
+    }
+
+    /// A multistage build's result: a tool built in the first stage, the app in the second.
+    fn layers() -> Vec<Vec<u8>> {
+        vec![tar(&[("usr/bin/tool", b"built in the builder stage")]), tar(&[("app/run.sh", b"#!/bin/sh\necho hi\n")])]
+    }
+
+    fn config(arch: &str, layers: &[Vec<u8>]) -> Vec<u8> {
+        let diffs: Vec<String> = layers.iter().map(|l| format!("sha256:{}", sha(l))).collect();
+        serde_json::to_vec(&json!({"architecture": arch, "os": "linux", "rootfs": {"type": "layers", "diff_ids": diffs}})).unwrap()
+    }
+
+    fn foreign() -> &'static str {
+        if host_platform().arch == "arm64" { "amd64" } else { "arm64" }
+    }
+
+    /// `docker save` layout. `stored` replaces the layers written (for a bad hash).
+    fn docker(arch: &str, tag: &str, stored: Option<Vec<Vec<u8>>>) -> (Vec<u8>, String) {
+        let ls = layers();
+        let cfg = config(arch, &ls);
+        let ch = sha(&cfg);
+        let stored = stored.unwrap_or_else(|| ls.clone());
+        let manifest = serde_json::to_vec(&json!([{"Config": format!("{ch}.json"), "RepoTags": [tag], "Layers": ["l0/layer.tar", "l1/layer.tar"]}])).unwrap();
+        let cfg_name = format!("{ch}.json");
+        (tar(&[("manifest.json", &manifest), (&cfg_name, &cfg), ("l0/layer.tar", &stored[0]), ("l1/layer.tar", &stored[1])]), format!("sha256:{ch}"))
+    }
+
+    /// OCI layout with gzip layers.
+    fn oci(arch: &str, tag: &str, media: &str, tamper: bool) -> (Vec<u8>, String) {
+        let ls = layers();
+        let cfg = config(arch, &ls);
+        let blobs: Vec<Vec<u8>> = ls.iter().map(|l| gz(l)).collect();
+        let descs: Vec<Value> = blobs.iter().map(|b| json!({"mediaType": media, "digest": format!("sha256:{}", sha(b)), "size": b.len()})).collect();
+        let manifest = serde_json::to_vec(&json!({
+            "schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": format!("sha256:{}", sha(&cfg)), "size": cfg.len()},
+            "layers": descs,
+        }))
+        .unwrap();
+        let index = serde_json::to_vec(&json!({"schemaVersion": 2, "manifests": [{
+            "mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": format!("sha256:{}", sha(&manifest)),
+            "size": manifest.len(), "annotations": {"io.containerd.image.name": tag}}]}))
+        .unwrap();
+        let mut stored = blobs.clone();
+        if tamper {
+            stored[1] = gz(&tar(&[("app/run.sh", b"#!/bin/sh\nrm -rf /\n")]));
+        }
+        let names: Vec<String> = [&cfg, &manifest, &blobs[0], &blobs[1]].iter().map(|b| format!("blobs/sha256/{}", sha(b))).collect();
+        let a = tar(&[
+            ("oci-layout", br#"{"imageLayoutVersion":"1.0.0"}"#),
+            ("index.json", &index),
+            (&names[0], &cfg),
+            (&names[1], &manifest),
+            (&names[2], &stored[0]),
+            (&names[3], &stored[1]),
+        ]);
+        (a, format!("sha256:{}", sha(&cfg)))
+    }
+
+    #[derive(Default)]
+    struct Store {
+        free: u64,
+        tags: RefCell<BTreeMap<String, (String, Vec<u8>)>>,
+    }
+
+    impl Store {
+        fn new() -> Self {
+            Self { free: 1 << 40, tags: RefCell::default() }
+        }
+    }
+
+    impl ImageStore for Store {
+        fn free_bytes(&self) -> u64 {
+            self.free
+        }
+        fn tag_exists(&self, name: &str) -> bool {
+            self.tags.borrow().contains_key(name)
+        }
+        fn load(&self, archive: &Path, preview: &Preview, which: usize, name: &str) -> Result<String, String> {
+            let id = preview.images[which].id.clone();
+            self.tags.borrow_mut().insert(name.into(), (id.clone(), fs::read(archive).unwrap()));
+            Ok(id)
+        }
+        fn untag(&self, name: &str) {
+            self.tags.borrow_mut().remove(name);
+        }
+        fn save(&self, name: &str, to: &Path) -> Result<(), String> {
+            fs::write(to, &self.tags.borrow()[name].1).map_err(|e| e.to_string())
+        }
+    }
+
+    struct Dir(PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fn dir(tag: &str) -> Dir {
+        let d = std::env::temp_dir().join(format!("ducky-image-archive-{}-{tag}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        fs::create_dir_all(&d).unwrap();
+        Dir(d)
+    }
+    fn file(d: &Dir, name: &str, bytes: &[u8]) -> PathBuf {
+        let p = d.0.join(name);
+        fs::write(&p, bytes).unwrap();
+        p
+    }
+    fn empty(p: &Path) -> bool {
+        fs::read_dir(p).map_or(true, |mut d| d.next().is_none())
+    }
+
+    const BIG: u64 = 1 << 40;
+    fn go() -> AtomicBool {
+        AtomicBool::new(false)
+    }
+
+    fn import(store: &Store, archive: &Path, staging: &Path) -> Result<Imported, String> {
+        let staged = stage(archive, staging, BIG, &Limits::default(), &go())?;
+        load_staged(store, &owner(), staged, 0, &go())
+    }
+
+    #[test]
+    fn a_multistage_image_round_trips_without_network() {
+        let host = host_platform().arch;
+        for (bytes, id) in [docker(&host, "docker.io/library/app:1.0", None), oci(&host, "ghcr.io/me/app:1.0", "application/vnd.oci.image.layer.v1.tar+gzip", false)] {
+            let d = dir("trip");
+            let staging = d.0.join("staging");
+            let src = file(&d, "in.tar", &bytes);
+            let preview = inspect_archive(&src, &Limits::default(), &go()).unwrap();
+            assert_eq!(preview.images[0].layers, 2);
+            assert_eq!(preview.archive_bytes, bytes.len() as u64);
+            assert_eq!(preview.digest, format!("sha256:{}", sha(&bytes)));
+
+            let a = Store::new();
+            let got = import(&a, &src, &staging).unwrap();
+            assert_eq!((got.id.as_str(), got.name.as_str()), (id.as_str(), "ducky-b2e65e88/app:1.0"));
+            assert_eq!(got.runs_here, Ok(()));
+            assert!(empty(&staging), "the staged copy is gone");
+
+            let out = d.0.join("out.tar");
+            let req = Export { owner: &owner(), name: &got.name, dest: &out, private_grant: false, allow_private: false };
+            let exported = save(&a, &req, &staging, BIG, &Limits::default(), &go()).unwrap();
+            assert_eq!(exported.images[0].id, id);
+
+            let b = Store::new();
+            assert_eq!(import(&b, &out, &staging).unwrap().id, id, "same identity on the other PC");
+        }
+    }
+
+    #[test]
+    fn a_foreign_platform_is_shown_and_not_runnable() {
+        let d = dir("foreign");
+        let src = file(&d, "in.tar", &docker(foreign(), "app:1", None).0);
+        let preview = inspect_archive(&src, &Limits::default(), &go()).unwrap();
+        assert_eq!(preview.images[0].platform.arch, foreign());
+        let why = preview.images[0].runs_here.clone().unwrap_err();
+        assert!(why.contains(&format!("linux/{}", foreign())) && why.contains("can't run here"), "{why}");
+        let got = import(&Store::new(), &src, &d.0.join("s")).unwrap();
+        assert!(got.runs_here.is_err(), "kept, but Run stays off");
+    }
+
+    #[test]
+    fn a_taken_tag_gets_a_fresh_name_and_keeps_the_old_one() {
+        let d = dir("tag");
+        let store = Store::new();
+        store.tags.borrow_mut().insert("ducky-b2e65e88/app:1".into(), ("sha256:old".into(), Vec::new()));
+        let src = file(&d, "in.tar", &docker(&host_platform().arch, "app:1", None).0);
+        let got = import(&store, &src, &d.0.join("s")).unwrap();
+        assert_eq!(got.name, "ducky-b2e65e88/app:1-imported-2");
+        assert_eq!(store.tags.borrow()["ducky-b2e65e88/app:1"].0, "sha256:old");
+    }
+
+    #[test]
+    fn unsupported_formats_are_named() {
+        let d = dir("format");
+        let cases = [
+            (tar(&[("hello.txt", b"hi")]), "neither an OCI index.json nor a Docker manifest.json"),
+            (tar(&[("repositories", b"{}")]), "format v1"),
+            (b"not a tar at all, just text that is long enough to fill a header block".repeat(10), "not a tar archive"),
+            (oci(&host_platform().arch, "a:1", "application/vnd.oci.image.layer.v1.tar+zstd", false).0, "zstd"),
+            (oci(&host_platform().arch, "a:1", "application/vnd.oci.image.layer.nondistributable.v1.tar+gzip", false).0, "redistributed"),
+        ];
+        for (bytes, want) in cases {
+            let err = inspect_archive(&file(&d, "x.tar", &bytes), &Limits::default(), &go()).unwrap_err();
+            assert!(err.contains(want), "{want}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_bad_hash_is_refused_and_nothing_is_kept() {
+        let d = dir("hash");
+        let staging = d.0.join("s");
+        let mut bad = layers();
+        bad[1] = tar(&[("app/run.sh", b"#!/bin/sh\nrm -rf /\n")]);
+        let store = Store::new();
+        for bytes in [docker(&host_platform().arch, "app:1", Some(bad)).0, oci(&host_platform().arch, "app:1", "application/vnd.oci.image.layer.v1.tar+gzip", true).0] {
+            let err = import(&store, &file(&d, "in.tar", &bytes), &staging).err().unwrap();
+            assert!(err.contains("doesn't match its recorded sha256"), "{err}");
+        }
+        assert!(store.tags.borrow().is_empty() && empty(&staging));
+    }
+
+    #[test]
+    fn unsafe_paths_and_links_are_refused() {
+        let d = dir("paths");
+        let mut link = Vec::new();
+        entry(&mut link, "manifest.json", b"", b'2');
+        link.resize(link.len() + 1024, 0);
+        for (bytes, want) in [(tar(&[("../evil", b"x")]), "unsafe path"), (link, "link or device")] {
+            let err = inspect_archive(&file(&d, "x.tar", &bytes), &Limits::default(), &go()).unwrap_err();
+            assert!(err.contains(want), "{err}");
+        }
+    }
+
+    #[test]
+    fn low_disk_and_size_limits_stop_before_anything_is_kept() {
+        let d = dir("disk");
+        let staging = d.0.join("s");
+        let src = file(&d, "in.tar", &docker(&host_platform().arch, "app:1", None).0);
+        let err = stage(&src, &staging, 1 << 20, &Limits::default(), &go()).err().unwrap();
+        assert!(err.contains("Not enough free space on this PC"), "{err}");
+
+        let full = Store { free: 1 << 20, ..Store::new() };
+        let staged = stage(&src, &staging, BIG, &Limits::default(), &go()).unwrap();
+        let err = load_staged(&full, &owner(), staged, 0, &go()).unwrap_err();
+        assert!(err.contains("Ducky's Linux VM"), "{err}");
+        assert!(full.tags.borrow().is_empty() && empty(&staging));
+
+        let tiny = Limits { expanded: 1000, ..Limits::default() };
+        let err = inspect_archive(&src, &tiny, &go()).unwrap_err();
+        assert!(err.contains("expands past"), "{err}");
+        let small = Limits { archive: 100, ..Limits::default() };
+        assert!(stage(&src, &staging, BIG, &small, &go()).err().unwrap().contains("the most Ducky imports"));
+    }
+
+    #[test]
+    fn cancel_removes_only_what_this_run_made() {
+        let d = dir("cancel");
+        let staging = d.0.join("s");
+        let src = file(&d, "in.tar", &docker(&host_platform().arch, "app:1", None).0);
+        let stop = AtomicBool::new(true);
+        assert_eq!(stage(&src, &staging, BIG, &Limits::default(), &stop).err().unwrap(), CANCELLED);
+        assert!(empty(&staging) && src.exists());
+
+        let store = Store::new();
+        store.tags.borrow_mut().insert("ducky-b2e65e88/other:1".into(), ("sha256:old".into(), Vec::new()));
+        let staged = stage(&src, &staging, BIG, &Limits::default(), &go()).unwrap();
+        assert_eq!(load_staged(&store, &owner(), staged, 0, &stop).unwrap_err(), CANCELLED);
+        assert_eq!(store.tags.borrow().keys().collect::<Vec<_>>(), ["ducky-b2e65e88/other:1"]);
+        assert!(empty(&staging));
+    }
+
+    #[test]
+    fn export_takes_only_own_images_and_no_private_grant_by_default() {
+        let d = dir("export");
+        let store = Store::new();
+        let got = import(&store, &file(&d, "in.tar", &docker(&host_platform().arch, "app:1", None).0), &d.0.join("s")).unwrap();
+        store.tags.borrow_mut().insert("docker.io/library/alpine:3".into(), ("sha256:a".into(), Vec::new()));
+        let out = d.0.join("out.tar");
+        let run = |name: &str, private_grant: bool, allow_private: bool| {
+            save(&store, &Export { owner: &owner(), name, dest: &out, private_grant, allow_private }, &d.0.join("s"), BIG, &Limits::default(), &go())
+        };
+        assert!(run("docker.io/library/alpine:3", false, false).unwrap_err().contains("own images"));
+        assert!(run("ducky-other000/app:1", false, false).unwrap_err().contains("own images"));
+        assert!(run(&got.name, true, false).unwrap_err().contains("private registry"));
+        assert!(!out.exists());
+        run(&got.name, true, true).unwrap();
+        assert!(run(&got.name, false, false).unwrap_err().contains("already exists"), "never overwrites the chosen file");
+    }
+
+    #[test]
+    fn names_are_scoped_and_clean() {
+        assert_eq!(split_ref("docker.io/library/App_X:1.0@sha256:ab"), ("app_x".into(), "1.0".into()));
+        assert_eq!(split_ref("localhost:5000/x"), ("x".into(), "latest".into()));
+        assert_eq!(split_ref("../..:"), ("imported".into(), "latest".into()));
+    }
+}
