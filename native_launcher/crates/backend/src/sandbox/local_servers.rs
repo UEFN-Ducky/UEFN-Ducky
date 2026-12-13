@@ -120,9 +120,10 @@ fn forget_at(path: &Path, conv_id: &str) -> Result<(), String> {
 
 // ---- naming the fix when a walled tool fails on closed loopback (S3.13b) ----------------------
 
-/// The answer's `hint` when a tool failed because the sandbox's loopback is closed.
-pub const NEEDS_LOCAL_PORTS: &str =
-    "This tool needs local ports, which are closed inside the sandbox walls. Only you can allow them: Allow local servers for this sandbox in the Sandbox tab (weaker walls).";
+/// The answer's `hint` when a tool failed because the sandbox's loopback is closed. The safe
+/// fix first (S1.17: libcurl ≥ 8.21 works with loopback closed and opens nothing), the Allow
+/// (weaker walls) only after it.
+pub const NEEDS_LOCAL_PORTS: &str = "This tool's network library (libcurl before 8.21) needs local ports, which are closed inside the sandbox walls. Update the tool (cargo 1.100.1 or newer; a Git whose libcurl is 8.21 or newer; Windows' own curl.exe works). If you can't, only you can allow local servers for this sandbox in the Sandbox tab (weaker walls).";
 
 /// What tools print when closed loopback stops them (S1.17): libcurl before 8.21 resolves
 /// names on a thread it reaches over a local socket pair. Each is the tool's own wording, never
@@ -242,8 +243,15 @@ mod tests {
         assert_eq!(hint_for(true, CLOSED, false, "curl: (6) getaddrinfo() thread failed to start"), Some(NEEDS_LOCAL_PORTS));
         let git = "fatal: unable to access 'https://github.com/a/b.git/': getaddrinfo() thread failed to start";
         assert_eq!(hint_for(true, CLOSED, false, git), Some(NEEDS_LOCAL_PORTS));
-        assert!(NEEDS_LOCAL_PORTS.contains("Only you can allow them"));
+        assert!(NEEDS_LOCAL_PORTS.contains("only you can allow local servers for this sandbox"));
         assert!(env_fixes().is_empty(), "S1.17 found no setting that fixes a tool");
+    }
+
+    #[test]
+    fn the_hint_names_the_update_before_the_allow() {
+        let (update, allow) = (NEEDS_LOCAL_PORTS.find("Update").unwrap(), NEEDS_LOCAL_PORTS.find("allow").unwrap());
+        assert!(update < allow, "{NEEDS_LOCAL_PORTS}");
+        assert!(NEEDS_LOCAL_PORTS.contains("cargo 1.100.1 or newer") && NEEDS_LOCAL_PORTS.contains("libcurl before 8.21"));
     }
 
     #[test]
