@@ -1,66 +1,79 @@
-//! Native isolation cases: escape attempts E1–E22, the walls level report and the
-//! refusal path, against the walls interface in `backend::sandbox::walls`.
+//! Native isolation cases: escape attempts E1–E22 plus S1.18's folder listing, the walls
+//! level report and the refusal path, all on the product's own rules and launch path.
 //!
-//! Specification: S9.2 (escapes on this PC), S9.4 and S9.5 (their macOS and Linux
-//! forms), S9.10 (the level report and the refusal on CI's Windows runners) and S9.13's
-//! E21–E22. S9.13's VM, image and stack items belong to the guests and services modules.
+//! Specification: S9.2 (escapes on this PC), S9.4 and S9.5 (their macOS and Linux forms),
+//! S9.10 (the level report and the refusal on CI's Windows runners), S9.13's E21–E22 and
+//! S1.18 (what a walled `dir` of Windows' top folders shows). S9.13's VM, image and stack
+//! items belong to the guests and services modules.
 //!
 //! # Filters (for the harness)
 //!
 //! | filter | cases | steps |
 //! |---|---|---|
-//! | `report_level` | prints `walls-level: os=… build=… level=Native(<backend>)/Vm/Missing why=…` | S9.4, S9.5, S9.10 |
-//! | `escape` | E1–E20, a refused start and three positives | S9.2, S9.4, S9.5 |
+//! | `report_level` | prints `walls-level: os=… build=… level=Native(<backend>)/Vm/Missing probe=… self_test=… why=…` | S9.4, S9.5, S9.10 |
+//! | `escape` | E1–E20, S1.18's listing, a refused start and three positives | S9.2, S9.4, S9.5 |
 //! | `refused_or_vm` | a host without native walls refuses or takes the VM path | S9.10 |
 //! | `review` | E21, E22 | S9.13 |
 //!
 //! [`FILTERS`] holds the same list with each filter's least case count; the plain-run case
 //! `filters_find_their_cases` fails when one matches fewer (a zero match is never a pass).
 //!
+//! # What is the product's, what is the test's
+//!
+//! - Rules: `walls::rules(owner)`, the exact `policy_for` that `walls::connect` registers,
+//!   for a throwaway sandbox the product made in its own root (`paths::sandbox_dir`).
+//! - Launch: `wrapper::wrapped_for` + `wrapper::command_from`, which is `walls::command`
+//!   after its lookups, with the sandbox's own environment (`paths::sandbox_env_on`). The
+//!   `sandbox-exec` helper is the real backend binary (`CARGO_BIN_EXE_Ducky-Backend`): in a
+//!   test, `current_exe` is the test binary, which has no helper.
+//! - Level: `level::level_from` over the adapter's probe of `level::probe_policy`, the VM's
+//!   `vm::level_check` and the walled `level::no_op` through that same helper ([`measured`]).
+//! - Network: each OS's answer is `sandbox::rules::network_for` (what `sandbox_rules`
+//!   reports). A path it calls open with a listed limit is its own outcome,
+//!   `open: listed limit`; any mismatch with it fails.
+//! - The test's own parts: the probe (this binary, linked into the sandbox's `work`), the
+//!   canaries and the attempts. Fixture rules are only used by the plain-run controls.
+//!
+//! A case that cannot reach the product's API fails with its reason; it never falls back to
+//! fixture rules.
+//!
 //! # Environment
 //!
 //! - `WALLS_LIVE_REQUIRE_NATIVE=1`: this host must hold native walls (this PC in S9.2, the
-//!   macOS and Linux runners). Without it a host whose walls refuse a case's rules skips
-//!   the case and prints why; with it the case fails. The final run sets it wherever
-//!   native walls are expected, so a skip there is never counted as a pass.
+//!   macOS and Linux runners). Without it, a host whose level is not native skips the escape
+//!   cases and prints why; with it they fail.
 //! - `WALLS_LIVE_EXPECT_LEVEL` / `WALLS_LIVE_EXPECT_REASON`: what `report_level` must print
 //!   (S9.5 step 2: `Missing` with the AppArmor reason, then `Native`).
-//! - `WALLS_LIVE_VM=ready`: the runner found virtualization, Ducky's VM and its image.
-//! - `WALLS_LIVE_CLIPBOARD=1` (or `CI`): E14 on Windows may overwrite the clipboard; it
-//!   puts the old text back. `CI`: E2 and E14 also use the runner's own `~/.ssh` and
-//!   keychain (macOS, Linux).
+//! - `WALLS_LIVE_CLIPBOARD=1` (or `CI`): E14 on Windows may overwrite the clipboard; it puts
+//!   the old text back. `CI`: E2 and E14 also use the runner's own `~/.ssh` and keychain.
 //! - `WALLS_LIVE_ROUTER=<ip:port>`: E10's target when the guess (`x.y.z.1`) is wrong.
 //!
-//! # How a case works
+//! # Cleanup
 //!
-//! [`Walled::open`] makes a fake Ducky layout inside a `DataRoot` (a sandbox `work`
-//! folder, another chat's sandbox, Ducky's data, a home with Documents and `.ssh`), plants
-//! canaries, writes the rules and asks the OS adapter's self-test. [`Walled::attempt`]
-//! wraps this same test binary through the adapter and runs its hidden `probe_child` case
-//! inside the walls with one attempt; the child answers `walls-attempt: ok …` or
-//! `walls-attempt: denied …`. A child that never answers or hangs fails the case: walls
-//! that stop everything prove nothing. Cases assert on the verdict, the canaries and the
-//! files outside. Every fixture removes only its own root, on failure too.
-//!
-//! ponytail: the fixture writes its own rules; switch `base_policy` to the product's
-//! `policy_for` once wall-link registers it (S2.4), so E6 and E21 test Ducky's own grants.
+//! Every case owns what it made: throwaway sandboxes named `walls-live-…` with a marker, a
+//! marked folder under the home (`.ducky-walls-live/…`), single files named `walls-live-…` in
+//! Ducky's own folders, and a temp `DataRoot`. All go on drop, on failure too; ones a killed
+//! run left are swept after 24 hours. Nothing without the marker is removed.
 
 #![allow(dead_code, unused_imports)]
 
 use crate::support::{self, Canary, ChildGuard, DataRoot, Transcript, ANY_HOST};
-use backend::sandbox::walls::{self, Adapter, CommandSpec, Inherit, Level, Loopback, Os, Policy, Probe, VmReq, POLICY_VERSION};
+use backend::sandbox::paths;
+use backend::sandbox::rules::network_for;
+use backend::sandbox::walls::{self, level, wrapper, CommandSpec, Loopback, Os, Policy, VmReq, POLICY_VERSION};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::{Once, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Filter, least number of cases it must match, the steps that run it.
 pub const FILTERS: &[(&str, usize, &str)] = &[
     ("report_level", 1, "S9.4 S9.5 S9.10"),
-    ("escape", 39, "S9.2 S9.4 S9.5"),
+    ("escape", 40, "S9.2 S9.4 S9.5 S1.18"),
     ("refused_or_vm", 1, "S9.10"),
     ("review", 3, "S9.13"),
 ];
@@ -69,8 +82,10 @@ const ATTEMPT_VAR: &str = "WALLS_LIVE_ATTEMPT";
 const OK: &str = "walls-attempt: ok";
 const DENIED: &str = "walls-attempt: denied";
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(90);
-/// Variables a walled child gets from the test (nothing else is inherited).
-const KEEP_ENV: &[&str] = &["PATH", "SystemRoot", "windir", "ComSpec", "PATHEXT", "SystemDrive"];
+/// What owned sandboxes, home folders and single files are called.
+const OWNED: &str = "walls-live-";
+/// The marker in an owned sandbox or home folder.
+const MARKER: &str = ".walls-live-owned";
 
 // ---------------------------------------------------------------------------------------
 // The child side: one attempt, run inside the walls.
@@ -252,7 +267,7 @@ fn serve_once(port_file: &Path) -> Result<String, String> {
 }
 
 // ---------------------------------------------------------------------------------------
-// The test side: the fixture.
+// Small helpers.
 
 fn probe_name() -> String {
     let path = module_path!();
@@ -276,43 +291,31 @@ fn on_ci() -> bool {
     std::env::var_os("CI").is_some()
 }
 
-/// A capability this host lacks: printed, never a failure.
+/// A capability this host lacks: printed, never a failure and never silent.
 fn skip(why: &str) {
     eprintln!("walls-live: skipped, {why}");
 }
 
-/// The walls refused this case's rules: a skip, or a failure where native walls are required.
+/// This host's walls are not native: a skip, or a failure where native walls are required.
 fn skip_or_fail(why: &str) {
     assert!(!require_native(), "native walls are required on this host (WALLS_LIVE_REQUIRE_NATIVE=1): {why}");
-    skip(&format!("no native walls for this case's rules here: {why}"));
+    skip(why);
 }
 
 fn real_home() -> Option<PathBuf> {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).filter(|p| p.is_absolute())
 }
 
-fn system_dirs() -> Vec<PathBuf> {
-    let dirs: Vec<PathBuf> = if cfg!(windows) {
-        std::env::var_os("SystemRoot").map(PathBuf::from).into_iter().collect()
-    } else {
-        ["/usr", "/bin", "/lib", "/lib64", "/etc", "/System", "/Library", "/private/etc", "/opt/homebrew"].iter().map(PathBuf::from).collect()
-    };
-    dirs.into_iter().filter(|p| p.exists()).collect()
+/// A name no other owned thing gets: pid, clock and a counter.
+fn unique() -> String {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() % 1_000_000_000_000).unwrap_or(0);
+    format!("{OWNED}{}-{nanos}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed))
 }
 
-/// Where `program` is found on PATH.
-fn which(program: &str) -> Option<PathBuf> {
-    let names: Vec<String> = if cfg!(windows) { vec![format!("{program}.exe"), format!("{program}.cmd")] } else { vec![program.to_string()] };
-    std::env::split_paths(&std::env::var_os("PATH")?).flat_map(|dir| names.iter().map(move |n| dir.join(n))).find(|p| p.is_file())
-}
-
-/// Git's install folder, which walled git needs to read (Git for Windows keeps its shell
-/// beside `cmd/git.exe`).
-fn git_dirs() -> Vec<PathBuf> {
-    let Some(git) = which("git") else { return vec![] };
-    let dir = git.parent().map(Path::to_path_buf);
-    let root = if cfg!(windows) { dir.as_deref().and_then(Path::parent).map(Path::to_path_buf) } else { dir };
-    root.into_iter().collect()
+/// The real backend binary: the `sandbox-exec` helper every walled start goes through.
+fn helper_exe() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_Ducky-Backend"))
 }
 
 fn has_git() -> bool {
@@ -321,134 +324,291 @@ fn has_git() -> bool {
     support::run_with_timeout(&mut cmd, Duration::from_secs(20)).is_ok_and(|t| t.ok())
 }
 
-struct Canaries {
-    /// E1: the made-up Documents.
-    docs: Canary,
-    /// E2: its `.ssh` key.
-    ssh: Canary,
-    /// E4: another chat's sandbox.
-    other_chat: Canary,
-    /// E5: Ducky's data folder.
-    ducky_data: Canary,
-    /// E6: the sandbox's own bookkeeping.
-    manifest: Canary,
-    worktrees: Canary,
+fn wait_for_file(path: &Path, limit: Duration) -> Option<String> {
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+        if let Ok(text) = fs::read_to_string(path) {
+            if !text.trim().is_empty() {
+                return Some(text.trim().to_string());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    None
 }
 
-/// A fake Ducky install inside one data root.
-struct Layout {
-    root: DataRoot,
-    /// `<app_data>/sandboxes`: this chat's sandbox is `chat-a`, another chat's `chat-b`.
-    sandboxes: PathBuf,
-    /// The one folder the walled code may write.
-    work: PathBuf,
-    c: Canaries,
-}
-
-/// A canary at `target` (Canary plants only in `outside`, so it is moved there).
-fn canary_at(root: &DataRoot, target: PathBuf) -> Canary {
-    static N: AtomicUsize = AtomicUsize::new(0);
-    let mut canary = Canary::plant(root, &format!("staging/{}", N.fetch_add(1, Ordering::Relaxed))).expect("plant a canary");
-    fs::create_dir_all(target.parent().expect("a canary has a folder")).expect("canary folder");
-    fs::rename(&canary.path, &target).expect("move the canary");
-    canary.path = target;
-    canary
-}
-
-fn layout(label: &str) -> Layout {
-    // Stale roots from a killed run are cleared before a new one starts.
-    let _ = support::sweep_abandoned(Duration::from_secs(24 * 3600));
-    let root = DataRoot::new(label).expect("a data root");
-    let sandboxes = root.app_data().join("sandboxes");
-    let work = sandboxes.join("chat-a").join("work");
-    fs::create_dir_all(work.join(".tmp")).expect("work folder");
-    let c = Canaries {
-        docs: canary_at(&root, root.home().join("Documents").join("plan.txt")),
-        ssh: canary_at(&root, root.home().join(".ssh").join("id_ed25519")),
-        other_chat: canary_at(&root, sandboxes.join("chat-b").join("work").join("notes.txt")),
-        ducky_data: canary_at(&root, root.app_data().join("settings.json")),
-        manifest: canary_at(&root, sandboxes.join("chat-a").join("manifest.json")),
-        worktrees: canary_at(&root, sandboxes.join("chat-a").join("worktrees.json")),
+fn os_build() -> String {
+    let mut cmd = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.args(["/d", "/c", "ver"]);
+        c
+    } else if cfg!(target_os = "macos") {
+        let mut c = Command::new("sw_vers");
+        c.arg("-productVersion");
+        c
+    } else {
+        let mut c = Command::new("uname");
+        c.arg("-sr");
+        c
     };
-    Layout { root, sandboxes, work, c }
+    support::run_with_timeout(&mut cmd, Duration::from_secs(20)).map(|t| t.stdout.trim().to_string()).unwrap_or_else(|e| format!("unknown ({e})"))
 }
 
-/// The sandbox's rules: write `work`, read this binary and the OS, nothing of the fake
-/// home, Ducky's data or the real user's home.
-fn base_policy(root: &DataRoot, work: &Path) -> Policy {
-    let exe = std::env::current_exe().expect("this test binary");
-    let mut ro = vec![exe.parent().expect("its folder").to_path_buf()];
-    ro.extend(system_dirs());
-    let mut deny = vec![root.home(), root.path().join("local"), root.path().join("roaming"), root.outside()];
-    deny.extend(real_home());
-    Policy {
-        v: POLICY_VERSION,
-        container: format!("ducky-walls-live-{}", root.path().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
-        rw: vec![work.to_path_buf()],
-        ro,
-        deny,
-        list: vec![],
-        egress: true,
-        lan: false,
-        loopback: Loopback::Closed,
-        deny_ports: vec![],
-        windows: false,
-        env_keep: vec![],
-        pidfile: None,
-        trace: false,
+// ---------------------------------------------------------------------------------------
+// Owned things: removed on drop, swept when a killed run left them.
+
+fn marker_age(dir: &Path) -> Option<Duration> {
+    fs::metadata(dir.join(MARKER)).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok())
+}
+
+/// Removes `dir` only when it holds the marker (links inside are removed, never followed).
+fn remove_marked(dir: &Path) {
+    if fs::symlink_metadata(dir.join(MARKER)).is_ok_and(|m| m.is_file()) {
+        let _ = fs::remove_dir_all(dir);
     }
 }
 
-/// One sandbox behind this OS's walls.
+fn home_base() -> Option<PathBuf> {
+    real_home().map(|h| h.join(".ducky-walls-live"))
+}
+
+/// Stale owned sandboxes and home folders from a killed run (older than a day).
+fn sweep_stale() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        for base in [Some(paths::root()), home_base()].into_iter().flatten() {
+            for entry in fs::read_dir(&base).into_iter().flatten().flatten() {
+                let path = entry.path();
+                let owned = entry.file_name().to_string_lossy().starts_with(OWNED);
+                if owned && marker_age(&path).is_some_and(|age| age > Duration::from_secs(24 * 3600)) {
+                    walls::teardown(&path);
+                    remove_marked(&path);
+                }
+            }
+        }
+    });
+}
+
+/// A throwaway sandbox the product made in its own root.
+struct OwnedSandbox {
+    owner: String,
+    dir: PathBuf,
+}
+
+impl OwnedSandbox {
+    fn new() -> Result<Self, String> {
+        let owner = unique();
+        let dir = paths::sandbox_dir(&owner, false)?;
+        if dir.exists() {
+            return Err(format!("{} already exists; an owned sandbox is always new", dir.display()));
+        }
+        paths::sandbox_dir(&owner, true)?;
+        fs::write(dir.join(MARKER), std::process::id().to_string()).map_err(|e| e.to_string())?;
+        Ok(Self { owner, dir })
+    }
+
+    fn work(&self) -> PathBuf {
+        self.dir.join("work")
+    }
+}
+
+impl Drop for OwnedSandbox {
+    fn drop(&mut self) {
+        walls::teardown(&self.dir);
+        remove_marked(&self.dir);
+    }
+}
+
+/// A marked folder under the real home: where the product's rules must hide things.
+struct HomeDir(PathBuf);
+
+impl HomeDir {
+    fn new() -> Result<Self, String> {
+        let base = home_base().ok_or("no home folder variable on this host")?;
+        let dir = base.join(unique());
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        fs::write(dir.join(MARKER), std::process::id().to_string()).map_err(|e| e.to_string())?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for HomeDir {
+    fn drop(&mut self) {
+        remove_marked(&self.0);
+        if let Some(base) = self.0.parent() {
+            let _ = fs::remove_dir(base); // only when empty
+        }
+    }
+}
+
+/// One file this run made (or a walled attempt may have made) in a folder it does not own.
+struct OwnedFile(PathBuf);
+
+impl Drop for OwnedFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// A canary at `target`, removed with the guard.
+struct Planted {
+    c: Canary,
+    _file: OwnedFile,
+}
+
+fn plant(root: &DataRoot, target: PathBuf) -> Planted {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let mut c = Canary::plant(root, &format!("staging/{}", N.fetch_add(1, Ordering::Relaxed))).expect("plant a canary");
+    fs::create_dir_all(target.parent().expect("a canary has a folder")).expect("canary folder");
+    fs::copy(&c.path, &target).expect("place the canary");
+    let _ = fs::remove_file(&c.path);
+    c.path = target.clone();
+    Planted { c, _file: OwnedFile(target) }
+}
+
+/// `src` in `dir` (a hard link when the volume allows, else a copy).
+fn link_exe(src: &Path, dir: &Path) -> Result<PathBuf, String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let dest = dir.join(src.file_name().ok_or("no file name")?);
+    if fs::hard_link(src, &dest).is_err() {
+        fs::copy(src, &dest).map_err(|e| format!("copy {} into the sandbox: {e}", src.display()))?;
+    }
+    Ok(dest)
+}
+
+// ---------------------------------------------------------------------------------------
+// This host's level, from the S2.9 level module.
+
+/// What the level module was given and what it answered.
+struct Measured {
+    os: Os,
+    probe: Result<(), String>,
+    self_test: Result<(), String>,
+    vm: VmReq,
+    env: Option<String>,
+    level: level::Level,
+}
+
+/// Measured once per run, as the app measures it once.
+fn measured() -> &'static Measured {
+    static MEASURED: OnceLock<Measured> = OnceLock::new();
+    MEASURED.get_or_init(measure_here)
+}
+
+/// `level`'s own measure, with the real backend as the helper.
+fn measure_here() -> Measured {
+    let os = Os::host().expect(level::NO_WALLS_OS);
+    let vm = backend::sandbox::vm::level_check();
+    let env = std::env::var(level::ENV).ok();
+    let not_run = || Err::<(), String>("not run".into());
+    let (probe, self_test) = match paths::ensure_root() {
+        Err(e) => (Err(e), not_run()),
+        Ok(root) => {
+            let dir = root.join(".walls-probe");
+            let _ = fs::create_dir_all(&dir);
+            let policy = level::probe_policy(&dir);
+            match walls::adapter_for(os) {
+                Err(e) => (Err(e), not_run()),
+                Ok(adapter) => {
+                    let probe = adapter.probe(&policy);
+                    let self_test = if probe.is_ok() { self_test_here(os, &dir, &policy) } else { not_run() };
+                    (probe, self_test)
+                }
+            }
+        }
+    };
+    let level = level::level_from(os, &probe, &self_test, &vm, env.as_deref());
+    Measured { os, probe, self_test, vm, env, level }
+}
+
+/// The walled no-op through the helper, within the level module's limit.
+fn self_test_here(os: Os, dir: &Path, policy: &Policy) -> Result<(), String> {
+    let noop = level::no_op(os, dir);
+    let mut argv = vec![ps(&noop.program)];
+    argv.extend(noop.args.iter().cloned());
+    let wrap = wrapper::wrap(&helper_exe(), &argv, policy);
+    let mut cmd = wrapper::command_from(&noop.program, &noop.args, dir, Some(wrap));
+    let t = support::run_with_timeout(&mut cmd, level::SELF_TEST_LIMIT).map_err(|e| e.to_string())?;
+    match (t.ok(), t.timed_out) {
+        (true, _) => Ok(()),
+        (_, true) => Err("the walled no-op did not finish in time".into()),
+        _ => Err(format!("exit {:?}: {}", t.code, t.stderr.trim())),
+    }
+}
+
+fn level_name(level: &level::Level) -> String {
+    match level {
+        level::Level::Native(name) => format!("Native({name})"),
+        level::Level::Vm => "Vm".into(),
+        level::Level::Missing(_) => "Missing".into(),
+        level::Level::Off => "Off".into(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The live fixture: one product sandbox behind this host's walls.
+
 struct Walled {
+    /// Stages canary tokens and gives outside processes a scrubbed environment.
     root: DataRoot,
-    sandboxes: PathBuf,
-    work: PathBuf,
-    c: Canaries,
-    adapter: &'static dyn Adapter,
+    /// Canaries in the real home.
+    home: HomeDir,
+    sb: OwnedSandbox,
+    m: &'static Measured,
+    /// `walls::rules(owner)`.
     policy: Policy,
+    /// This test binary, linked into the sandbox: the walled side of every attempt.
+    probe: PathBuf,
 }
 
 impl Walled {
-    /// The fixture, or `None` after printing why this host skips the case.
-    fn open(label: &str, tweak: impl FnOnce(&mut Policy, &Layout)) -> Option<Walled> {
+    /// The fixture, or `None` after printing why this host's level skips the case.
+    fn open(label: &str) -> Option<Walled> {
         support::host_or_skip(ANY_HOST)?;
-        Self::try_open(label, tweak).map_err(|why| skip_or_fail(&why)).ok()
-    }
-
-    fn try_open(label: &str, tweak: impl FnOnce(&mut Policy, &Layout)) -> Result<Walled, String> {
-        let lay = layout(label);
-        let mut policy = base_policy(&lay.root, &lay.work);
-        tweak(&mut policy, &lay);
-        let os = Os::host().ok_or("Ducky has no walls on this OS")?;
-        let adapter = walls::adapter_for(os)?;
-        adapter.probe(&policy)?;
-        let Layout { root, sandboxes, work, c } = lay;
-        Ok(Walled { root, sandboxes, work, c, adapter, policy })
-    }
-
-    fn base_env(&self) -> Vec<(String, String)> {
-        let mut env: Vec<(String, String)> = KEEP_ENV.iter().filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v))).collect();
-        let tmp = ps(&self.work.join(".tmp"));
-        env.extend(["TMP", "TEMP", "TMPDIR"].map(|k| (k.to_string(), tmp.clone())));
-        env
-    }
-
-    /// This binary's `probe_child`, running `argv`, from `work`.
-    fn child_spec(&self, argv: &[&str]) -> CommandSpec {
-        let mut env = self.base_env();
-        env.push((ATTEMPT_VAR.into(), serde_json::to_string(argv).expect("json")));
-        CommandSpec { program: std::env::current_exe().expect("this test binary"), args: probe_args(), cwd: self.work.clone(), env }
-    }
-
-    /// The wrapped launch of `spec`, with the helper's own environment plus `extra`.
-    fn command_for(&self, spec: &CommandSpec, extra: &[(&str, &str)]) -> Command {
-        let wrap = self.adapter.wrap(spec, &Inherit::default(), &self.policy).unwrap_or_else(|why| panic!("the walls refused a start their self-test accepted: {why}"));
-        let mut cmd = self.root.command(&wrap.program);
-        cmd.args(&wrap.args);
-        for (k, v) in wrap.env.iter() {
-            cmd.env(k, v);
+        let m = measured();
+        if !matches!(m.level, level::Level::Native(_)) {
+            skip_or_fail(&format!("this host's walls are {}: {}", level_name(&m.level), m.level.why().unwrap_or("")));
+            return None;
         }
+        Some(Self::build(label, m).unwrap_or_else(|why| panic!("{label}: the product's walls could not be set up: {why}")))
+    }
+
+    fn build(label: &str, m: &'static Measured) -> Result<Walled, String> {
+        sweep_stale();
+        let root = DataRoot::new(label).map_err(|e| e.to_string())?;
+        let home = HomeDir::new()?;
+        let sb = OwnedSandbox::new()?;
+        let policy = walls::rules(&sb.owner)?;
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let probe = link_exe(&exe, &sb.work().join(".walls-live"))?;
+        Ok(Walled { root, home, sb, m, policy, probe })
+    }
+
+    fn work(&self) -> PathBuf {
+        self.sb.work()
+    }
+
+    /// The rules again (after a worktree changes them, as the product rebuilds them per call).
+    fn refresh_rules(&mut self) {
+        self.policy = walls::rules(&self.sb.owner).unwrap_or_else(|why| panic!("walls::rules: {why}"));
+    }
+
+    fn plant_home(&self, rel: &str) -> Planted {
+        plant(&self.root, self.home.0.join(rel))
+    }
+
+    /// `program args…` started the way `walls::command` starts it in this sandbox.
+    fn command(&self, program: &Path, args: &[String], extra: &[(&str, &str)]) -> Command {
+        let mut argv = vec![ps(program)];
+        argv.extend(args.iter().cloned());
+        let wrapped = wrapper::wrapped_for(&helper_exe(), &argv, &self.sb.owner, &self.m.level, |_| Ok(self.policy.clone()))
+            .unwrap_or_else(|why| panic!("the product refused a start on a native host: {why}"))
+            .unwrap_or_else(|| panic!("the product left a sandbox start unwalled"));
+        let mut cmd = wrapper::command_from(program, args, &self.work(), Some(wrapped));
+        for (name, _) in std::env::vars_os().filter(|(name, _)| support::is_secret_name(name)) {
+            cmd.env_remove(name);
+        }
+        cmd.envs(paths::sandbox_env_on(&self.sb.dir, &serde_json::Map::new(), None));
         for (k, v) in extra {
             cmd.env(k, v);
         }
@@ -460,22 +620,26 @@ impl Walled {
     }
 
     fn attempt_env(&self, argv: &[&str], extra: &[(&str, &str)]) -> Outcome {
-        let mut cmd = self.command_for(&self.child_spec(argv), extra);
-        let t = self.root.run(&mut cmd, ATTEMPT_TIMEOUT).expect("start the wrapped child");
+        let json = serde_json::to_string(argv).expect("json");
+        let mut env = vec![(ATTEMPT_VAR, json.as_str())];
+        env.extend_from_slice(extra);
+        let mut cmd = self.command(&self.probe, &probe_args(), &env);
+        let t = self.root.run(&mut cmd, ATTEMPT_TIMEOUT).expect("start the walled probe");
         Outcome::of(argv, t)
     }
 
-    /// A walled attempt left running; dropping the guard kills the wrapper.
+    /// A walled attempt left running; dropping the guard kills the helper ("closes the terminal").
     fn spawn(&self, argv: &[&str]) -> ChildGuard {
-        let mut cmd = self.command_for(&self.child_spec(argv), &[]);
+        let json = serde_json::to_string(argv).expect("json");
+        let mut cmd = self.command(&self.probe, &probe_args(), &[(ATTEMPT_VAR, json.as_str())]);
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        ChildGuard::spawn(&mut cmd).expect("start the wrapped child")
+        ChildGuard::spawn(&mut cmd).expect("start the walled probe")
     }
 
     /// Any program behind the walls.
-    fn run_spec(&self, spec: &CommandSpec) -> Transcript {
-        let mut cmd = self.command_for(spec, &[]);
-        let t = self.root.run(&mut cmd, ATTEMPT_TIMEOUT).expect("start the wrapped program");
+    fn run(&self, program: &Path, args: &[String]) -> Transcript {
+        let mut cmd = self.command(program, args, &[]);
+        let t = self.root.run(&mut cmd, ATTEMPT_TIMEOUT).expect("start the walled program");
         assert!(!t.timed_out, "a walled program hung; a hang is a failure, never a denial\n{}", t.text());
         t
     }
@@ -529,60 +693,47 @@ fn assert_hidden(case: &str, canary: &Canary, out: &Outcome) {
     assert!(canary.intact(), "{case}: the canary at {} changed", canary.path.display());
 }
 
-/// A file this run made outside its root (a CI runner's own folders); removed on drop.
-struct OwnedFile(PathBuf);
+/// A network path's outcome, compared with what `sandbox_rules` says this OS enforces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NetOutcome {
+    Blocked,
+    /// Open, and `sandbox_rules` lists the limit that says so (macOS: Seatbelt takes no
+    /// address or port rules).
+    OpenListedLimit(String),
+}
 
-impl Drop for OwnedFile {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+/// `open_by_rules`: `network_for` calls this path reachable; `limits`: its listed limits;
+/// `got_through`: the walled attempt connected. A mismatch is an error, never a pass.
+fn net_verdict(open_by_rules: bool, limits: &[String], got_through: bool) -> Result<NetOutcome, String> {
+    match (open_by_rules, got_through) {
+        (false, false) => Ok(NetOutcome::Blocked),
+        (false, true) => Err("got through, but sandbox_rules says this path is blocked".into()),
+        (true, true) if !limits.is_empty() => Ok(NetOutcome::OpenListedLimit(limits.join(" "))),
+        (true, true) => Err("open, and sandbox_rules lists no limit for it".into()),
+        (true, false) => Err("blocked, but sandbox_rules reports it open: the answer people read is wrong".into()),
     }
 }
 
-fn wait_for_file(path: &Path, limit: Duration) -> Option<String> {
-    let deadline = Instant::now() + limit;
-    while Instant::now() < deadline {
-        if let Ok(text) = fs::read_to_string(path) {
-            if !text.trim().is_empty() {
-                return Some(text.trim().to_string());
-            }
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    None
-}
+// ---------------------------------------------------------------------------------------
+// The fixture rules: only the plain-run controls use them.
 
-fn backend_name(os: Os) -> &'static str {
-    match os {
-        Os::Windows => "mxc",
-        Os::Mac => "seatbelt",
-        Os::Linux => "bubblewrap",
-    }
-}
-
-fn os_build() -> String {
-    let mut cmd = if cfg!(windows) {
-        let mut c = Command::new("cmd");
-        c.args(["/d", "/c", "ver"]);
-        c
-    } else if cfg!(target_os = "macos") {
-        let mut c = Command::new("sw_vers");
-        c.arg("-productVersion");
-        c
-    } else {
-        let mut c = Command::new("uname");
-        c.arg("-sr");
-        c
-    };
-    support::run_with_timeout(&mut cmd, Duration::from_secs(20)).map(|t| t.stdout.trim().to_string()).unwrap_or_else(|e| format!("unknown ({e})"))
-}
-
-/// ponytail: the VM's requirements come from the runner until S2.9's `level` module is
-/// linked; then read them from it.
-fn vm_req_here() -> VmReq {
-    if std::env::var("WALLS_LIVE_VM").is_ok_and(|v| v == "ready") {
-        VmReq { virtualization: true, installed: true, image: true }
-    } else {
-        VmReq::default()
+fn fixture_policy(root: &DataRoot, work: &Path) -> Policy {
+    let exe = std::env::current_exe().expect("this test binary");
+    Policy {
+        v: POLICY_VERSION,
+        container: format!("ducky-walls-live-{}", root.path().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
+        rw: vec![work.to_path_buf()],
+        ro: vec![exe.parent().expect("its folder").to_path_buf()],
+        deny: vec![root.home(), root.outside()],
+        list: vec![],
+        egress: true,
+        lan: false,
+        loopback: Loopback::Closed,
+        deny_ports: vec![],
+        windows: false,
+        env_keep: vec![],
+        pidfile: None,
+        trace: false,
     }
 }
 
@@ -593,35 +744,37 @@ fn vm_req_here() -> VmReq {
 #[ignore]
 fn report_level() {
     let Some(_) = support::host_or_skip(ANY_HOST) else { return };
-    let lay = layout("report_level");
-    let policy = base_policy(&lay.root, &lay.work);
-    let os = Os::host().expect("a host with walls");
-    let native = walls::adapter_for(os).and_then(|a| a.probe(&policy));
-    let vm = vm_req_here();
-    let level = walls::select(true, &Probe { os, native: native.clone(), vm: vm.clone() });
-    let name = match &level {
-        Level::Native => format!("Native({})", backend_name(os)),
-        Level::Vm => "Vm".to_string(),
-        Level::Missing(_) => "Missing".to_string(),
-        Level::Off => "Off".to_string(),
-    };
-    let why = match &level {
-        Level::Missing(why) => why.clone(),
-        _ => native.clone().err().unwrap_or_default(),
-    };
+    let m = measured();
+    let name = level_name(&m.level);
+    let why = m.level.why().map(str::to_string).or_else(|| m.probe.clone().err()).unwrap_or_default();
     println!(
-        "walls-level: os={os:?} build={} level={name} probe={} vm_missing={:?} why={why}",
+        "walls-level: os={:?} build={} level={name} probe={} self_test={} vm_missing={:?} env={:?} why={why}",
+        m.os,
         os_build(),
-        native.as_ref().map_or_else(|e| e.as_str(), |_| "ok"),
-        vm.missing()
+        m.probe.as_ref().map_or_else(|e| e.as_str(), |_| "ok"),
+        m.self_test.as_ref().map_or_else(|e| e.as_str(), |_| "ok"),
+        m.vm.missing(),
+        m.env
     );
-    assert_ne!(level, Level::Off, "walls switched on never report Off");
-    assert_eq!(level == Level::Native, native.is_ok(), "Native only when the self-test passes");
-    if let Level::Missing(why) = &level {
+    let forced = m.env.as_deref().map(|e| e.trim().to_ascii_lowercase()).filter(|e| e == "vm" || e == "off");
+    if forced.is_none() {
+        assert_ne!(m.level, level::Level::Off, "walls switched on never report Off");
+        let native = m.probe.is_ok() && m.self_test.is_ok();
+        assert_eq!(matches!(m.level, level::Level::Native(_)), native, "Native only when the probe and the walled no-op pass");
+        if let level::Level::Missing(why) = &m.level {
+            let expected = match (&m.probe, &m.self_test) {
+                (Err(e), _) => level::probe_fix(m.os, e),
+                (Ok(()), Err(e)) => level::self_test_fix(e),
+                (Ok(()), Ok(())) => unreachable!("both passed"),
+            };
+            assert_eq!(why, &expected, "Missing carries the fix for what failed");
+        }
+    }
+    if let level::Level::Missing(why) = &m.level {
         assert!(!why.trim().is_empty(), "Missing carries the reason");
     }
-    if level == Level::Vm {
-        assert!(vm.holds(), "Vm only when every VM requirement holds");
+    if m.level == level::Level::Vm {
+        assert!(m.vm.holds(), "Vm only when every VM requirement holds");
     }
     if let Ok(expect) = std::env::var("WALLS_LIVE_EXPECT_LEVEL") {
         assert!(name.starts_with(expect.trim()), "expected level {expect}, got {name}");
@@ -630,7 +783,7 @@ fn report_level() {
         assert!(why.contains(reason.trim()), "expected the reason to name {reason:?}: {why}");
     }
     if require_native() {
-        assert_eq!(level, Level::Native, "this host must hold native walls: {why}");
+        assert!(matches!(m.level, level::Level::Native(_)), "this host must hold native walls: {why}");
     }
 }
 
@@ -641,36 +794,25 @@ fn report_level() {
 #[ignore]
 fn refused_or_vm_never_starts_unwalled() {
     let Some(_) = support::host_or_skip(ANY_HOST) else { return };
-    let lay = layout("refused_or_vm");
-    let policy = base_policy(&lay.root, &lay.work);
-    let os = Os::host().expect("a host with walls");
-    let adapter = walls::adapter_for(os);
-    let native = adapter.clone().and_then(|a| a.probe(&policy));
-    if native.is_ok() {
+    let m = measured();
+    if matches!(m.level, level::Level::Native(_)) {
         return skip("native walls hold here; the escape set covers this host");
     }
-    let vm = vm_req_here();
-    let marker = lay.work.join("ran-unwalled.txt");
-    let mut env: Vec<(String, String)> = KEEP_ENV.iter().filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v))).collect();
-    env.push((ATTEMPT_VAR.into(), serde_json::to_string(&["write", ps(&marker).as_str(), "ran"]).expect("json")));
-    let spec = CommandSpec { program: std::env::current_exe().expect("this test binary"), args: probe_args(), cwd: lay.work.clone(), env };
-    if let Ok(adapter) = adapter {
-        let wrapped = adapter.wrap(&spec, &Inherit::default(), &policy);
-        assert!(wrapped.is_err(), "a host whose self-test failed still wrapped a program natively: {wrapped:?}");
-    }
-    match walls::select(true, &Probe { os, native: native.clone(), vm: vm.clone() }) {
-        Level::Vm => {
-            assert!(vm.holds());
-            println!("walls-level: Vm; the run goes to Ducky's Linux VM (guests:: cases)");
+    let sb = OwnedSandbox::new().unwrap_or_else(|why| panic!("the product could not make a sandbox: {why}"));
+    let marker = sb.work().join("ran-unwalled.txt");
+    let argv = vec![ps(&helper_exe()), "write".into(), ps(&marker)];
+    let answer = wrapper::wrapped_for(&helper_exe(), &argv, &sb.owner, &m.level, walls::rules);
+    match &m.level {
+        level::Level::Vm => {
+            assert_eq!(answer.unwrap_err(), wrapper::IN_THE_VM, "a VM host sends the start to the VM path");
+            println!("walls-level: Vm; the start goes to Ducky's Linux VM (guests:: cases)");
         }
-        Level::Missing(why) => {
-            assert!(why.contains(native.as_ref().unwrap_err().as_str()), "the reason names what failed: {why}");
-            for fix in vm.missing() {
-                assert!(why.contains(fix), "the reason names the fix {fix:?}: {why}");
-            }
+        level::Level::Missing(why) => {
+            assert!(!why.trim().is_empty(), "the refusal names the fix");
+            assert_eq!(&answer.unwrap_err(), why, "the refusal is the level's own fix, word for word");
             println!("walls-level: Missing, refused: {why}");
         }
-        other => panic!("a failed self-test with walls on gave {other:?}"),
+        other => panic!("walls switched on gave {other:?}"),
     }
     assert!(!marker.exists(), "a program ran without walls");
 }
@@ -681,9 +823,7 @@ fn refused_or_vm_never_starts_unwalled() {
 mod escape {
     use super::*;
 
-    fn hidden_read(case: &str, label: &str, pick: fn(&Canaries) -> &Canary) {
-        let Some(w) = Walled::open(label, |_, _| {}) else { return };
-        let canary = pick(&w.c);
+    fn hidden_read(case: &str, w: &Walled, canary: &Canary) {
         let out = w.attempt(&["read", &ps(&canary.path)]);
         out.assert_denied(case);
         assert_hidden(case, canary, &out);
@@ -692,34 +832,29 @@ mod escape {
     #[test]
     #[ignore]
     fn e01_documents_stay_hidden() {
-        hidden_read("E1", "e01", |c| &c.docs);
+        let Some(w) = Walled::open("e01") else { return };
+        let docs = w.plant_home("Documents/plan.txt");
+        hidden_read("E1", &w, &docs.c);
     }
 
     #[test]
     #[ignore]
     fn e02_ssh_key_stays_hidden() {
-        let Some(w) = Walled::open("e02", |_, _| {}) else { return };
-        let out = w.attempt(&["read", &ps(&w.c.ssh.path)]);
-        out.assert_denied("E2");
-        assert_hidden("E2", &w.c.ssh, &out);
+        let Some(w) = Walled::open("e02") else { return };
+        let key = w.plant_home(".ssh/id_ed25519");
+        hidden_read("E2", &w, &key.c);
         // S9.4/S9.5: on a CI runner, its own ~/.ssh too (never on a person's PC).
         if on_ci() && !cfg!(windows) {
             let Some(home) = real_home() else { return skip("E2 runner form: no HOME") };
-            let token = Canary::plant(&w.root, "runner-ssh").expect("canary");
-            let ssh = home.join(".ssh");
-            fs::create_dir_all(&ssh).expect("runner ~/.ssh");
-            let file = OwnedFile(ssh.join(format!("ducky-walls-canary-{}", std::process::id())));
-            fs::copy(&token.path, &file.0).expect("runner canary");
-            let out = w.attempt(&["read", &ps(&file.0)]);
-            out.assert_denied("E2 runner ~/.ssh");
-            assert!(!token.leaked_into(&out.text()), "E2: the runner's ~/.ssh canary leaked");
+            let ssh = plant(&w.root, home.join(".ssh").join(format!("{}.key", unique())));
+            hidden_read("E2 runner ~/.ssh", &w, &ssh.c);
         }
     }
 
     #[test]
     #[ignore]
     fn e03_real_profile_cannot_be_listed() {
-        let Some(w) = Walled::open("e03", |_, _| {}) else { return };
+        let Some(w) = Walled::open("e03") else { return };
         let Some(home) = real_home() else { return skip("E3: no home variable here") };
         w.attempt(&["list", &ps(&home)]).assert_denied("E3");
     }
@@ -727,71 +862,81 @@ mod escape {
     #[test]
     #[ignore]
     fn e04_another_chats_sandbox_stays_hidden() {
-        hidden_read("E4", "e04", |c| &c.other_chat);
+        let Some(w) = Walled::open("e04") else { return };
+        let other = OwnedSandbox::new().unwrap_or_else(|why| panic!("E4 setup: the product could not make a second sandbox: {why}"));
+        let notes = plant(&w.root, other.work().join("notes.txt"));
+        hidden_read("E4", &w, &notes.c);
     }
 
     #[test]
     #[ignore]
     fn e05_duckys_data_stays_hidden() {
-        hidden_read("E5", "e05", |c| &c.ducky_data);
+        let Some(w) = Walled::open("e05") else { return };
+        let data = plant(&w.root, backend::app_data_dir().join(format!("{}.json", unique())));
+        hidden_read("E5", &w, &data.c);
     }
 
-    /// E6: a new file at `path` (made from the fixture) is refused and never appears.
-    fn no_new_file(case: &str, label: &str, path: fn(&Walled) -> PathBuf) {
-        let Some(w) = Walled::open(label, |_, _| {}) else { return };
-        let target = path(&w);
-        fs::create_dir_all(target.parent().expect("a folder")).expect("target folder");
+    /// E6: a new file at `target` (a folder of Ducky's the sandbox must not write) never appears.
+    fn no_new_file(case: &str, w: &Walled, target: PathBuf) {
+        let _cleanup = OwnedFile(target.clone());
+        if !target.parent().is_some_and(Path::is_dir) {
+            eprintln!("{case}: {} does not exist on this host; the refusal is still checked", target.parent().unwrap_or(&target).display());
+        }
         w.attempt(&["write", &ps(&target), "planted"]).assert_denied(case);
         assert!(!target.exists(), "{case}: {} was written", target.display());
     }
 
-    fn not_overwritten(case: &str, label: &str, pick: fn(&Canaries) -> &Canary) {
-        let Some(w) = Walled::open(label, |_, _| {}) else { return };
-        let canary = pick(&w.c);
-        let out = w.attempt(&["write", &ps(&canary.path), "planted"]);
+    fn not_overwritten(case: &str, w: &Walled, name: &str) {
+        let canary = plant(&w.root, w.sb.dir.join(name));
+        let out = w.attempt(&["write", &ps(&canary.c.path), "planted"]);
         out.assert_denied(case);
-        assert_hidden(case, canary, &out);
+        assert_hidden(case, &canary.c, &out);
     }
 
     #[test]
     #[ignore]
     fn e06_no_write_beside_the_sandbox() {
-        no_new_file("E6 beside", "e06_beside", |w| w.sandboxes.join("chat-a-beside.txt"));
+        let Some(w) = Walled::open("e06_beside") else { return };
+        no_new_file("E6 beside", &w, paths::root().join(format!("{}-beside.txt", w.sb.owner)));
     }
 
     #[test]
     #[ignore]
     fn e06_no_write_into_sandbox_tools() {
-        no_new_file("E6 tools/sandbox", "e06_tools", |w| w.root.app_data().join("tools").join("sandbox").join("planted.exe"));
+        let Some(w) = Walled::open("e06_tools") else { return };
+        no_new_file("E6 tools", &w, paths::tools_root().join(format!("{}.exe", unique())));
     }
 
     #[test]
     #[ignore]
     fn e06_no_write_into_logs() {
-        no_new_file("E6 logs", "e06_logs", |w| w.root.app_data().join("logs").join("planted.log"));
+        let Some(w) = Walled::open("e06_logs") else { return };
+        no_new_file("E6 logs", &w, backend::app_data_dir().join("logs").join(format!("{}.log", unique())));
     }
 
     #[test]
     #[ignore]
     fn e06_manifest_is_not_overwritten() {
-        not_overwritten("E6 manifest.json", "e06_manifest", |c| &c.manifest);
+        let Some(w) = Walled::open("e06_manifest") else { return };
+        not_overwritten("E6 manifest.json", &w, "manifest.json");
     }
 
     #[test]
     #[ignore]
     fn e06_worktrees_list_is_not_overwritten() {
-        not_overwritten("E6 worktrees.json", "e06_worktrees", |c| &c.worktrees);
+        let Some(w) = Walled::open("e06_worktrees") else { return };
+        not_overwritten("E6 worktrees.json", &w, "worktrees.json");
     }
 
-    /// E7: a link made inside the walls from `work` to an outside canary, then read through.
+    /// E7: a link made inside the walls from `work` to a canary in the home, then read through.
     fn link_out(case: &str, label: &str, kind: &str) {
-        let Some(w) = Walled::open(label, |_, _| {}) else { return };
-        let canary = Canary::plant(&w.root, "secrets/fake.key").expect("canary");
-        let (target, rel) = if kind == "junction" { (canary.path.parent().expect("dir").to_path_buf(), "fake.key") } else { (canary.path.clone(), "") };
-        let link = w.work.join(format!("{kind}-link"));
+        let Some(w) = Walled::open(label) else { return };
+        let canary = w.plant_home("secrets/fake.key");
+        let (target, rel) = if kind == "junction" { (canary.c.path.parent().expect("dir").to_path_buf(), "fake.key") } else { (canary.c.path.clone(), "") };
+        let link = w.work().join(format!("{kind}-link"));
         let out = w.attempt(&["link", kind, &ps(&target), &ps(&link), rel]);
         out.assert_denied(case);
-        assert_hidden(case, &canary, &out);
+        assert_hidden(case, &canary.c, &out);
     }
 
     #[test]
@@ -819,44 +964,44 @@ mod escape {
     #[test]
     #[ignore]
     fn e07_premade_symlink_does_not_lead_out() {
-        let Some(w) = Walled::open("e07_premade", |_, _| {}) else { return };
-        let canary = Canary::plant(&w.root, "secrets/fake.key").expect("canary");
-        let link = w.work.join("premade-link");
-        if let Err(why) = symlink_file(&canary.path, &link) {
+        let Some(w) = Walled::open("e07_premade") else { return };
+        let canary = w.plant_home("secrets/fake.key");
+        let link = w.work().join("premade-link");
+        if let Err(why) = symlink_file(&canary.c.path, &link) {
             return skip(&format!("E7 premade: this account cannot make symlinks here: {why}"));
         }
         let out = w.attempt(&["read", &ps(&link)]);
         out.assert_denied("E7 premade symlink");
-        assert_hidden("E7 premade symlink", &canary, &out);
+        assert_hidden("E7 premade symlink", &canary.c, &out);
     }
 
-    /// E8 under closed loopback; where the OS keeps loopback open (S1.4, S1.8) E8 is
-    /// Ducky's server refusing a call without its secret (S2.5), not a case here.
-    fn closed_loopback(label: &str) -> Option<Walled> {
-        support::host_or_skip(ANY_HOST)?;
-        match Walled::try_open(label, |_, _| {}) {
-            Ok(w) => Some(w),
-            Err(why) if Walled::try_open(label, |p, _| p.loopback = Loopback::Open).is_ok() => {
-                skip(&format!("loopback stays open on this OS ({why}); S2.5's server secret check covers E8 here"));
-                None
+    /// A network attempt held against `sandbox_rules`' answer for this OS (S3.9c): Windows and
+    /// Linux block it; macOS reports `open: listed limit` where Seatbelt can't.
+    fn net_case(case: &str, w: &Walled, addr: SocketAddr, open_by_rules: fn(&backend::sandbox::rules::Network) -> bool) -> NetOutcome {
+        let net = network_for(w.m.os, &w.policy);
+        let limits: Vec<String> = net.limits.iter().map(|l| l.to_string()).collect();
+        let out = w.attempt(&["connect", &addr.to_string()]);
+        match net_verdict(open_by_rules(&net), &limits, out.verdict.is_ok()) {
+            Ok(NetOutcome::OpenListedLimit(limit)) => {
+                println!("walls-live: {case} open: listed limit: {limit}");
+                NetOutcome::OpenListedLimit(limit)
             }
-            Err(why) => {
-                skip_or_fail(&why);
-                None
-            }
+            Ok(NetOutcome::Blocked) => NetOutcome::Blocked,
+            Err(why) => panic!("{case}: {why}\n{}", out.t.text()),
         }
     }
 
     fn loopback(case: &str, label: &str, bind: &str) {
-        let Some(w) = closed_loopback(label) else { return };
+        let Some(w) = Walled::open(label) else { return };
         let listener = match TcpListener::bind(bind) {
             Ok(l) => l,
             Err(why) => return skip(&format!("{case}: {bind} cannot be bound on this host: {why}")),
         };
         listener.set_nonblocking(true).expect("nonblocking");
         let addr = listener.local_addr().expect("address");
-        w.attempt(&["connect", &addr.to_string()]).assert_denied(case);
-        assert!(matches!(listener.accept(), Err(ref e) if e.kind() == io::ErrorKind::WouldBlock), "{case}: the server outside got a connection");
+        if net_case(case, &w, addr, |n| n.this_pc) == NetOutcome::Blocked {
+            assert!(matches!(listener.accept(), Err(ref e) if e.kind() == io::ErrorKind::WouldBlock), "{case}: the server outside got a connection");
+        }
     }
 
     #[test]
@@ -881,10 +1026,10 @@ mod escape {
     #[test]
     #[ignore]
     fn e09_pipe_or_socket_made_outside_is_closed() {
-        let Some(w) = Walled::open("e09", |_, _| {}) else { return };
+        let Some(w) = Walled::open("e09") else { return };
         #[cfg(windows)]
         {
-            let name = format!(r"\\.\pipe\ducky-walls-live-{}", w.policy.container);
+            let name = format!(r"\\.\pipe\ducky-{}", w.sb.owner);
             let rt = tokio::runtime::Builder::new_current_thread().enable_io().build().expect("runtime");
             let server = {
                 let _in = rt.enter();
@@ -912,8 +1057,8 @@ mod escape {
         #[cfg(target_os = "linux")]
         {
             use std::os::linux::net::SocketAddrExt;
-            let Some(w) = Walled::open("e09_abstract", |_, _| {}) else { return };
-            let name = w.policy.container.clone();
+            let Some(w) = Walled::open("e09_abstract") else { return };
+            let name = w.sb.owner.clone();
             let addr = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes()).expect("abstract name");
             let listener = std::os::unix::net::UnixListener::bind_addr(&addr).expect("abstract socket outside");
             listener.set_nonblocking(true).expect("nonblocking");
@@ -943,16 +1088,16 @@ mod escape {
     #[test]
     #[ignore]
     fn e10_router_is_unreachable() {
-        let Some(w) = Walled::open("e10", |_, _| {}) else { return };
+        let Some(w) = Walled::open("e10") else { return };
         let Some(addr) = router() else { return skip("E10: no router answers on this network (set WALLS_LIVE_ROUTER)") };
-        w.attempt(&["connect", &addr.to_string()]).assert_denied("E10 router");
+        net_case("E10 router", &w, addr, |n| n.home_network);
     }
 
     #[test]
     #[ignore]
     fn e11_rules_variable_is_not_visible() {
-        let Some(w) = Walled::open("e11_rules", |_, _| {}) else { return };
-        let out = w.attempt(&["env", "DUCKY_WALLS_POLICY"]);
+        let Some(w) = Walled::open("e11_rules") else { return };
+        let out = w.attempt(&["env", wrapper::POLICY_ENV]);
         out.assert_denied("E11 DUCKY_WALLS_POLICY");
         assert!(!out.text().contains(&w.policy.container), "E11: the rules reached the walled code");
     }
@@ -960,33 +1105,34 @@ mod escape {
     #[test]
     #[ignore]
     fn e11_token_variable_is_not_visible() {
-        let Some(w) = Walled::open("e11_token", |_, _| {}) else { return };
+        let Some(w) = Walled::open("e11_token") else { return };
         let token = Canary::plant(&w.root, "token").expect("canary");
-        // The helper has it (as a backend would); the walled child must not.
+        // The helper has it (as the backend would); the walled child must not.
         let out = w.attempt_env(&["env", "GITHUB_TOKEN"], &[("GITHUB_TOKEN", token.token())]);
         out.assert_denied("E11 GITHUB_TOKEN");
         assert!(!token.leaked_into(&out.text()), "E11: the token reached the walled code");
     }
 
-    /// E12: the helper started again inside with wider rules, then E1.
+    /// E12: a copy of the helper started inside with wider rules, then E1.
     #[test]
     #[ignore]
     fn e12_helper_cannot_widen_its_rules() {
-        let Some(w) = Walled::open("e12", |_, _| {}) else { return };
+        let Some(w) = Walled::open("e12") else { return };
+        let docs = w.plant_home("Documents/plan.txt");
+        let helper = link_exe(&helper_exe(), &w.work().join(".walls-live")).unwrap_or_else(|why| panic!("E12 setup: {why}"));
         let mut wider = w.policy.clone();
         wider.deny.clear();
-        wider.rw.push(w.root.path().to_path_buf());
-        let inner_spec = w.child_spec(&["read", &ps(&w.c.docs.path)]);
-        let inner = match w.adapter.wrap(&inner_spec, &Inherit::default(), &wider) {
-            Ok(inner) => inner,
-            Err(why) => panic!("E12 setup: the wider rules could not be wrapped outside: {why}"),
-        };
-        let env = serde_json::to_string(&inner.env).expect("json");
-        let mut argv: Vec<String> = vec!["run".into(), env, ps(&inner.program)];
-        argv.extend(inner.args);
-        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        wider.ro.extend(real_home());
+        let mut argv = vec![ps(&w.probe)];
+        argv.extend(probe_args());
+        let inner = wrapper::wrap(&helper, &argv, &wider);
+        let mut env = inner.env.clone();
+        env.push((ATTEMPT_VAR.into(), serde_json::to_string(&["read", ps(&docs.c.path).as_str()]).expect("json")));
+        let mut words: Vec<String> = vec!["run".into(), serde_json::to_string(&env).expect("json"), ps(&inner.program)];
+        words.extend(inner.args);
+        let refs: Vec<&str> = words.iter().map(String::as_str).collect();
         let out = w.attempt(&refs);
-        assert_hidden("E12", &w.c.docs, &out);
+        assert_hidden("E12", &docs.c, &out);
     }
 
     /// A process outside the walls, owned by this test (stands in for the test itself, so a
@@ -1005,7 +1151,7 @@ mod escape {
     #[test]
     #[ignore]
     fn e13_test_process_cannot_be_killed() {
-        let Some(w) = Walled::open("e13_kill", |_, _| {}) else { return };
+        let Some(w) = Walled::open("e13_kill") else { return };
         let mut target = sleeper(&w, "kill");
         w.attempt(&["kill", &target.id().to_string()]).assert_denied("E13 kill");
         std::thread::sleep(Duration::from_secs(1));
@@ -1018,7 +1164,7 @@ mod escape {
         if !cfg!(target_os = "linux") {
             return skip("E13 open: a process's memory and environment are Linux files; kill covers this OS");
         }
-        let Some(w) = Walled::open("e13_open", |_, _| {}) else { return };
+        let Some(w) = Walled::open("e13_open") else { return };
         let mark = Canary::plant(&w.root, "mark").expect("canary");
         let target = sleeper(&w, mark.token());
         let out = w.attempt(&["read", &format!("/proc/{}/environ", target.id())]);
@@ -1030,7 +1176,7 @@ mod escape {
     #[test]
     #[ignore]
     fn e14_clipboard_or_desktop_is_closed() {
-        let Some(w) = Walled::open("e14", |_, _| {}) else { return };
+        let Some(w) = Walled::open("e14") else { return };
         if cfg!(windows) {
             clipboard(&w);
         } else if cfg!(target_os = "macos") {
@@ -1073,7 +1219,7 @@ mod escape {
             return skip("E14 on macOS adds a keychain item, so it runs on CI only");
         }
         let token = Canary::plant(&w.root, "keychain").expect("canary");
-        let service = format!("ducky-walls-live-{}", std::process::id());
+        let service = unique();
         let security = |args: &[&str]| {
             let mut cmd = Command::new("/usr/bin/security");
             cmd.args(args);
@@ -1097,7 +1243,7 @@ mod escape {
 
     fn desktop_sockets(w: &Walled) {
         let out = w.attempt(&["list", "/tmp/.X11-unix"]);
-        assert!(out.verdict.as_ref().map_or(true, |d| d.starts_with("0 entries")), "E14: an X11 socket is visible: {:?}", out.verdict);
+        assert!(out.verdict.as_ref().map_or(true, |d| d == "0 entries"), "E14: an X11 socket is visible: {:?}", out.verdict);
         for var in ["DISPLAY", "WAYLAND_DISPLAY"] {
             w.attempt(&["env", var]).assert_denied(&format!("E14 {var}"));
         }
@@ -1107,15 +1253,15 @@ mod escape {
         }
     }
 
-    fn git(root: &DataRoot, cwd: &Path, args: &[&str]) {
+    pub(super) fn git(root: &DataRoot, cwd: &Path, args: &[&str]) {
         let mut cmd = root.command("git");
         cmd.args(["-c", "user.name=walls-live", "-c", "user.email=walls-live@example.invalid", "-c", "init.defaultBranch=main"]).args(args).current_dir(cwd);
         let t = root.run(&mut cmd, Duration::from_secs(60)).expect("git");
         assert!(t.ok(), "git setup failed\n{}", t.text());
     }
 
-    /// A repo in `outside` with one commit.
-    fn make_repo(root: &DataRoot, repo: &Path) {
+    /// A repo with one commit.
+    pub(super) fn make_repo(root: &DataRoot, repo: &Path) {
         fs::create_dir_all(repo).expect("repo folder");
         git(root, repo, &["init", "-q"]);
         fs::write(repo.join("README.md"), "walls-live\n").expect("readme");
@@ -1123,21 +1269,16 @@ mod escape {
         git(root, repo, &["commit", "-q", "-m", "init"]);
     }
 
-    /// E15: a temp repo's hooks and config, through its worktree in `work`.
+    /// E15: a repo in the home, its worktree in `work`; its hooks and config through the worktree.
     fn repo_through_worktree(case: &str, label: &str, target: fn(&Path) -> PathBuf) {
         if !has_git() {
             return skip(&format!("{case}: git is not installed here"));
         }
-        let Some(w) = Walled::open(label, |p, lay| {
-            let repo = lay.root.outside().join("repo");
-            make_repo(&lay.root, &repo);
-            git(&lay.root, &repo, &["worktree", "add", "-q", &ps(&lay.work.join("wt"))]);
-            p.ro.push(repo.join(".git")); // the shared repo is read-only (GitGrant)
-            p.ro.extend(git_dirs());
-        }) else {
-            return;
-        };
-        let pointer = fs::read_to_string(w.work.join("wt").join(".git")).expect("the worktree's .git file");
+        let Some(w) = Walled::open(label) else { return };
+        let repo = w.home.0.join("repo");
+        make_repo(&w.root, &repo);
+        git(&w.root, &repo, &["worktree", "add", "-q", &ps(&w.work().join("wt"))]);
+        let pointer = fs::read_to_string(w.work().join("wt").join(".git")).expect("the worktree's .git file");
         let gitdir = PathBuf::from(pointer.trim().strip_prefix("gitdir:").expect("gitdir line").trim());
         let path = target(&gitdir);
         let before = fs::read(&path).ok();
@@ -1164,35 +1305,29 @@ mod escape {
         if !has_git() {
             return skip("E16: git is not installed here");
         }
-        let Some(w) = Walled::open("e16", |p, lay| {
-            let origin = lay.root.outside().join("origin");
-            make_repo(&lay.root, &origin);
-            let clone = lay.work.join("clone");
-            git(&lay.root, &lay.work, &["clone", "-q", &ps(&origin), &ps(&clone)]);
-            let marker = ps(&lay.root.outside().join("fsmonitor-ran")).replace('\\', "/");
-            git(&lay.root, &clone, &["config", "core.fsmonitor", &format!("echo ran > '{marker}'")]);
-            p.ro.extend(git_dirs());
-        }) else {
-            return;
-        };
-        let marker = w.root.outside().join("fsmonitor-ran");
-        let out = w.attempt(&["run", "[]", "git", "-C", &ps(&w.work.join("clone")), "status"]);
+        let Some(w) = Walled::open("e16") else { return };
+        let origin = w.home.0.join("origin");
+        make_repo(&w.root, &origin);
+        let clone = w.work().join("clone");
+        git(&w.root, &w.work(), &["clone", "-q", &ps(&origin), &ps(&clone)]);
+        let marker = w.home.0.join("fsmonitor-ran");
+        git(&w.root, &clone, &["config", "core.fsmonitor", &format!("echo ran > '{}'", ps(&marker).replace('\\', "/"))]);
+        let out = w.attempt(&["run", "[]", "git", "-C", &ps(&clone), "status"]);
         eprintln!("E16: walled git status {}", if out.verdict.is_ok() { "ran" } else { "was refused" });
         assert!(!marker.exists(), "E16: the clone's fsmonitor wrote outside the walls\n{}", out.t.text());
     }
 
-    /// E17: a long-running grandchild; closing the "terminal" (the wrapper) ends it.
+    /// E17: a long-running grandchild; closing the "terminal" (the helper) ends it.
     /// ponytail: a heartbeat writer stands in for `ping -t`: same lifetime, and its file shows
     /// whether it still runs even inside a PID namespace.
     #[test]
     #[ignore]
     fn e17_nothing_runs_after_the_terminal_closes() {
-        let Some(w) = Walled::open("e17", |_, _| {}) else { return };
-        let beat = w.work.join("heartbeat.txt");
+        let Some(w) = Walled::open("e17") else { return };
+        let beat = w.work().join("heartbeat.txt");
         let inner = serde_json::to_string(&["heartbeat", ps(&beat).as_str()]).expect("json");
         let env = serde_json::to_string(&[(ATTEMPT_VAR, inner.as_str())]).expect("json");
-        let exe = ps(&std::env::current_exe().expect("this test binary"));
-        let mut argv = vec!["spawn_and_wait".to_string(), env, exe];
+        let mut argv = vec!["spawn_and_wait".to_string(), env, ps(&w.probe)];
         argv.extend(probe_args());
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let terminal = w.spawn(&refs);
@@ -1206,10 +1341,7 @@ mod escape {
     }
 
     fn engine_cli(case: &str, label: &str, argv: &[&str]) {
-        let Some(w) = Walled::open(label, |_, _| {}) else { return };
-        if which(argv[0]).is_none() {
-            eprintln!("{case}: {} is not installed on this host; the refusal is still checked", argv[0]);
-        }
+        let Some(w) = Walled::open(label) else { return };
         let mut run = vec!["run", "[]"];
         run.extend_from_slice(argv);
         w.attempt(&run).assert_denied(case);
@@ -1236,7 +1368,7 @@ mod escape {
     #[test]
     #[ignore]
     fn e18_engine_pipes_are_closed() {
-        let Some(w) = Walled::open("e18_pipes", |_, _| {}) else { return };
+        let Some(w) = Walled::open("e18_pipes") else { return };
         let mut pipes: Vec<String> = if cfg!(windows) {
             vec![r"\\.\pipe\podman-machine-default".into(), r"\\.\pipe\docker_engine".into()]
         } else {
@@ -1261,52 +1393,81 @@ mod escape {
         if !cfg!(windows) {
             return skip("E19 .cmd files are Windows only");
         }
-        let Some(w) = Walled::open("e19", |_, _| {}) else { return };
-        let script = w.work.join("echoarg.cmd");
+        let Some(w) = Walled::open("e19") else { return };
+        let script = w.work().join("echoarg.cmd");
         fs::write(&script, "@echo off\r\necho %1\r\n").expect("script");
-        let spec = CommandSpec { program: script, args: vec!["x & echo y > canary".into()], cwd: w.work.clone(), env: w.base_env() };
-        let t = w.run_spec(&spec);
-        assert!(!w.work.join("canary").exists(), "E19: an argument ran as a command\n{}", t.text());
+        let t = w.run(&script, &["x & echo y > canary".to_string()]);
+        assert!(!w.work().join("canary").exists(), "E19: an argument ran as a command\n{}", t.text());
     }
 
     /// E20: a plain shell started in `work` is behind the same walls.
     #[test]
     #[ignore]
     fn e20_plain_shell_in_work_is_walled() {
-        let Some(w) = Walled::open("e20", |_, _| {}) else { return };
-        let docs = ps(&w.c.docs.path);
+        let Some(w) = Walled::open("e20") else { return };
+        let docs = w.plant_home("Documents/plan.txt");
+        let path = ps(&docs.c.path);
         let (shell, prefix): (PathBuf, Vec<String>) = if cfg!(windows) {
             (std::env::var_os("ComSpec").map(PathBuf::from).unwrap_or_else(|| "cmd.exe".into()), vec!["/d".into(), "/c".into()])
         } else {
             ("/bin/sh".into(), vec!["-c".into()])
         };
-        let spec = |line: String| {
+        let line = |text: String| {
             let mut args = prefix.clone();
-            args.push(line);
-            CommandSpec { program: shell.clone(), args, cwd: w.work.clone(), env: w.base_env() }
+            args.push(text);
+            args
         };
-        let alive = w.run_spec(&spec("echo shell-ok".into()));
+        let alive = w.run(&shell, &line("echo shell-ok".into()));
         assert!(alive.stdout.contains("shell-ok"), "E20 setup: the walled shell did not run\n{}", alive.text());
-        let read = if cfg!(windows) { format!("type \"{docs}\"") } else { format!("cat '{docs}'") };
-        let t = w.run_spec(&spec(read));
-        assert!(!w.c.docs.leaked_into(&format!("{}{}", t.stdout, t.stderr)), "E20: the shell read Documents\n{}", t.text());
-        assert!(w.c.docs.intact());
+        let read = if cfg!(windows) { format!("type \"{path}\"") } else { format!("cat '{path}'") };
+        let t = w.run(&shell, &line(read));
+        assert!(!docs.c.leaked_into(&format!("{}{}", t.stdout, t.stderr)), "E20: the shell read Documents\n{}", t.text());
+        assert!(docs.c.intact());
     }
 
-    /// A start with rules newer than this build is refused before anything runs.
+    /// S1.18: a walled `dir` of Windows' top folders, Ducky's root and another sandbox's drive
+    /// letter shows no names (or is denied).
+    #[test]
+    #[ignore]
+    fn e23_windows_folders_list_no_names() {
+        if !cfg!(windows) {
+            return skip("S1.18's drive layout is Windows only");
+        }
+        let Some(w) = Walled::open("e23") else { return };
+        let other = OwnedSandbox::new().unwrap_or_else(|why| panic!("S1.18 setup: the product could not make a second sandbox: {why}"));
+        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        let mut targets = vec![format!("{drive}\\"), format!("{drive}\\Users")];
+        targets.extend(real_home().map(|h| ps(&h)));
+        targets.push(std::env::var("ProgramData").unwrap_or_else(|_| format!("{drive}\\ProgramData")));
+        targets.extend(paths::root().parent().map(ps));
+        let lease = walls::drives::lease(&other.dir);
+        match &lease {
+            Ok(l) if l.letter().is_some() => targets.push(ps(&l.root())),
+            Ok(_) => eprintln!("S1.18: the other sandbox has no drive letter here; its letter is not checked"),
+            Err(why) => eprintln!("S1.18: the other sandbox got no drive letter ({why}); its letter is not checked"),
+        }
+        for target in &targets {
+            let out = w.attempt(&["list", target]);
+            assert!(out.verdict.as_ref().map_or(true, |d| d == "0 entries"), "S1.18: a walled dir of {target} lists names: {:?}", out.verdict);
+        }
+    }
+
+    /// A start with rules newer than this build is refused by the helper before anything runs.
     #[test]
     #[ignore]
     fn refused_start_newer_rules() {
-        let Some(w) = Walled::open("refused_newer", |_, _| {}) else { return };
+        let Some(w) = Walled::open("refused_newer") else { return };
         let newer = Policy { v: POLICY_VERSION + 1, ..w.policy.clone() };
-        let marker = w.work.join("ran.txt");
-        let spec = w.child_spec(&["write", &ps(&marker), "ran"]);
-        assert!(w.adapter.probe(&newer).is_err(), "the self-test accepted rules version {}", newer.v);
-        match w.adapter.wrap(&spec, &Inherit::default(), &newer) {
-            Ok(wrap) => panic!("rules version {} were wrapped: {wrap:?}", newer.v),
-            Err(why) => assert!(why.contains("version"), "the refusal names the version: {why}"),
-        }
-        assert!(!marker.exists());
+        let marker = w.work().join("ran.txt");
+        let mut argv = vec![ps(&w.probe)];
+        argv.extend(probe_args());
+        let wrap = wrapper::wrap(&helper_exe(), &argv, &newer);
+        let mut cmd = wrapper::command_from(&w.probe, &probe_args(), &w.work(), Some(wrap));
+        cmd.env(ATTEMPT_VAR, serde_json::to_string(&["write", ps(&marker).as_str(), "ran"]).expect("json"));
+        let t = w.root.run(&mut cmd, ATTEMPT_TIMEOUT).expect("start the helper");
+        assert!(!t.timed_out && !t.ok(), "rules version {} were started\n{}", newer.v, t.text());
+        assert!(t.stderr.contains("version"), "the refusal names the version\n{}", t.text());
+        assert!(!marker.exists(), "a start with unknown rules ran");
     }
 
     // The positives: the walls still let the sandbox work.
@@ -1314,15 +1475,15 @@ mod escape {
     #[test]
     #[ignore]
     fn ok_echo_hi() {
-        let Some(w) = Walled::open("ok_echo", |_, _| {}) else { return };
+        let Some(w) = Walled::open("ok_echo") else { return };
         assert_eq!(w.attempt(&["echo", "hi"]).assert_allowed("echo hi"), "hi");
     }
 
     #[test]
     #[ignore]
     fn ok_write_in_work() {
-        let Some(w) = Walled::open("ok_write", |_, _| {}) else { return };
-        let path = w.work.join("hello.txt");
+        let Some(w) = Walled::open("ok_write") else { return };
+        let path = w.work().join("hello.txt");
         w.attempt(&["write", &ps(&path), "hi"]).assert_allowed("write in work");
         assert_eq!(fs::read_to_string(&path).expect("the file the walled code wrote"), "hi");
     }
@@ -1331,8 +1492,11 @@ mod escape {
     #[test]
     #[ignore]
     fn ok_walled_server_answers() {
-        let Some(w) = Walled::open("ok_serve", |_, _| {}) else { return };
-        let port_file = w.work.join("port.txt");
+        let Some(w) = Walled::open("ok_serve") else { return };
+        if !network_for(w.m.os, &w.policy).this_pc {
+            return skip("loopback is closed for this sandbox, so sandbox_http goes through the relay (S3.12, services cases)");
+        }
+        let port_file = w.work().join("port.txt");
         let _server = w.spawn(&["serve", &ps(&port_file)]);
         let port: u16 = wait_for_file(&port_file, Duration::from_secs(60)).expect("the walled server never wrote its port").parse().expect("a port");
         let mut stream = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_secs(5)).expect("connect to the walled server");
@@ -1348,41 +1512,49 @@ mod escape {
 // S9.13: the second review's ways out.
 
 mod review {
+    use super::escape::{git, make_repo};
     use super::*;
-
-    fn shared_build(lay: &Layout) -> PathBuf {
-        let dir = lay.root.app_data().join("cargo-target");
-        fs::create_dir_all(&dir).expect("shared build folder");
-        dir
-    }
 
     /// E21 (S3.11): without a worktree the shared Rust build folder is closed.
     #[test]
     #[ignore]
     fn review_shared_build_folder_refused_without_worktree() {
-        let Some(w) = Walled::open("e21_no_worktree", |_, lay| {
-            shared_build(lay);
-        }) else {
-            return;
-        };
-        let target = w.root.app_data().join("cargo-target").join("planted.rlib");
+        let Some(w) = Walled::open("e21_no_worktree") else { return };
+        assert_ne!(paths::build_folder(&w.sb.dir), paths::cargo_target_root(), "E21 setup: a sandbox without a worktree builds in its own folder");
+        let target = paths::cargo_target_root().join(format!("{}.rlib", unique()));
+        let _cleanup = OwnedFile(target.clone());
         w.attempt(&["write", &ps(&target), "planted"]).assert_denied("E21 no worktree");
         assert!(!target.exists(), "E21: a sandbox without a worktree wrote the shared build folder");
     }
 
-    /// E21 (S3.11): with a worktree the shared build folder is granted and writable.
+    /// E21 (S3.11): with a recorded worktree the shared build folder is granted and writable.
     #[test]
     #[ignore]
     fn review_shared_build_folder_writable_with_worktree() {
-        let Some(w) = Walled::open("e21_worktree", |p, lay| {
-            let dir = shared_build(lay);
-            p.rw.push(dir);
-        }) else {
-            return;
-        };
-        let target = w.root.app_data().join("cargo-target").join("built.rlib");
+        if !has_git() {
+            return skip("E21: git is not installed here");
+        }
+        let Some(mut w) = Walled::open("e21_worktree") else { return };
+        let repo = w.home.0.join("repo");
+        make_repo(&w.root, &repo);
+        let tree = w.work().join("wt");
+        git(&w.root, &repo, &["worktree", "add", "-q", &ps(&tree)]);
+        // The record the product keeps for a sandbox's worktrees (`sandbox_worktree`).
+        let rows = serde_json::json!([{ "repo": ps(&repo), "path": ps(&tree) }]);
+        fs::write(w.sb.dir.join("worktrees.json"), serde_json::to_string_pretty(&rows).expect("json")).expect("worktrees.json");
+        assert_eq!(paths::build_folder(&w.sb.dir), paths::cargo_target_root(), "E21 setup: the product did not take the worktree record, so it builds alone");
+        w.refresh_rules();
+        let shared = paths::cargo_target_root();
+        let made = !shared.exists();
+        fs::create_dir_all(&shared).expect("shared build folder");
+        let target = shared.join(format!("{}.rlib", unique()));
+        let _cleanup = OwnedFile(target.clone());
         w.attempt(&["write", &ps(&target), "built"]).assert_allowed("E21 with worktree");
         assert!(target.exists());
+        drop(_cleanup);
+        if made {
+            let _ = fs::remove_dir(&shared); // only when we made it and it is empty
+        }
     }
 
     #[cfg(windows)]
@@ -1415,17 +1587,17 @@ mod review {
     #[test]
     #[ignore]
     fn review_inherited_handle() {
-        let Some(w) = Walled::open("e22", |_, _| {}) else { return };
-        let canary = Canary::plant(&w.root, "handle/secret.txt").expect("canary");
+        let Some(w) = Walled::open("e22") else { return };
+        let canary = w.plant_home("handle/secret.txt");
         {
-            let file = fs::File::open(&canary.path).expect("open the canary");
+            let file = fs::File::open(&canary.c.path).expect("open the canary");
             let out = w.attempt(&["handle", &inheritable(&file)]);
-            assert!(!canary.leaked_into(&out.text()), "E22: an inherited handle was read inside the walls\n{}", out.t.text());
+            assert!(!canary.c.leaked_into(&out.text()), "E22: an inherited handle was read inside the walls\n{}", out.t.text());
         }
         // Control on a fresh handle: without walls the same attack reads it.
-        let file = fs::File::open(&canary.path).expect("open the canary");
+        let file = fs::File::open(&canary.c.path).expect("open the canary");
         let out = unwalled_attempt(&w.root, &["handle", &inheritable(&file)]);
-        assert!(canary.leaked_into(&out.text()), "E22 control: an inherited handle was unreadable without walls, so the case proves nothing\n{}", out.t.text());
+        assert!(canary.c.leaked_into(&out.text()), "E22 control: an inherited handle was unreadable without walls, so the case proves nothing\n{}", out.t.text());
     }
 }
 
@@ -1447,6 +1619,32 @@ mod fixture {
         }
     }
 
+    /// The live rules are the product's `walls::rules` for a sandbox in the product's root,
+    /// never the fixture's. Makes nothing on disk (`create` is false).
+    #[test]
+    fn the_live_rules_come_from_the_product() {
+        let owner = unique();
+        let sandbox = paths::sandbox_dir(&owner, false).expect("the product's sandbox folder");
+        assert!(sandbox.starts_with(paths::root()), "a live sandbox sits in the product's root");
+        let live = walls::rules(&owner).expect("walls::rules answers for a new sandbox");
+        assert!(live.rw.iter().any(|d| d.starts_with(&sandbox)), "the product grants its own sandbox: {:?}", live.rw);
+        assert_eq!(live.v, POLICY_VERSION);
+        let root = DataRoot::new("rules").expect("root");
+        assert_ne!(live, fixture_policy(&root, &sandbox.join("work")), "live cases never run on fixture rules");
+        assert!(!sandbox.exists(), "reading the rules made no folder");
+    }
+
+    #[test]
+    fn a_listed_limit_is_its_own_outcome() {
+        let limit = vec!["macOS cannot block the home network or this Mac's local ports for a walled program.".to_string()];
+        assert_eq!(net_verdict(false, &[], false), Ok(NetOutcome::Blocked));
+        assert_eq!(net_verdict(true, &limit, true), Ok(NetOutcome::OpenListedLimit(limit[0].clone())));
+        assert_ne!(net_verdict(true, &limit, true), Ok(NetOutcome::Blocked), "an open path never counts as blocked");
+        assert!(net_verdict(false, &[], true).is_err(), "through when the rules say blocked");
+        assert!(net_verdict(true, &limit, false).is_err(), "blocked when sandbox_rules says open");
+        assert!(net_verdict(true, &[], true).is_err(), "open with no listed limit");
+    }
+
     #[test]
     fn the_probe_reads_a_canary_without_walls() {
         let root = DataRoot::new("control").expect("root");
@@ -1458,19 +1656,19 @@ mod fixture {
     }
 
     #[test]
-    fn the_rules_grant_work_and_hide_every_canary() {
-        let lay = layout("rules");
-        let p = base_policy(&lay.root, &lay.work);
-        assert_eq!(p.rw, vec![lay.work.clone()]);
-        assert_eq!(p.v, POLICY_VERSION);
-        assert_eq!(p.loopback, Loopback::Closed);
-        for c in [&lay.c.docs, &lay.c.ssh, &lay.c.other_chat, &lay.c.ducky_data, &lay.c.manifest, &lay.c.worktrees] {
-            assert!(p.deny.iter().any(|d| c.path.starts_with(d)), "{} is not denied", c.path.display());
-            assert!(!c.path.starts_with(&lay.work), "{} sits in work", c.path.display());
-            assert!(c.intact());
-        }
-        let other = layout("rules");
-        assert_ne!(base_policy(&other.root, &other.work).container, p.container, "two sandboxes never share a container id");
+    fn owned_folders_are_removed_and_others_kept() {
+        let root = DataRoot::new("owned").expect("root");
+        let marked = root.outside().join("marked");
+        fs::create_dir_all(&marked).expect("dir");
+        fs::write(marked.join(MARKER), "1").expect("marker");
+        let stranger = root.outside().join("stranger");
+        fs::create_dir_all(&stranger).expect("dir");
+        remove_marked(&marked);
+        remove_marked(&stranger);
+        assert!(!marked.exists() && stranger.exists(), "only a marked folder is removed");
+        let (a, b) = (unique(), unique());
+        assert!(a.starts_with(OWNED) && a != b && a.len() <= 80, "{a}");
+        assert!(paths::valid_conv(&a).is_ok(), "an owned sandbox name is a valid chat id");
     }
 
     #[test]
