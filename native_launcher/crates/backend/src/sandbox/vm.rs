@@ -707,8 +707,14 @@ fn quiet_podman(engine: Option<&dyn Engine>, args: &[String]) -> Result<Vec<u8>,
 /// `resource_control::Sources.podman`: `podman <args>` in the VM. Blocks; a sleeping or
 /// absent machine answers a sentence and stays asleep.
 pub fn podman_quiet(args: &[String]) -> Result<(), String> {
+    podman_quiet_output(args).map(drop)
+}
+
+/// [`podman_quiet`] that answers podman's stdout (`podman top` for the process list).
+/// Same rule: only a ready machine runs it; nothing wakes or starts.
+pub fn podman_quiet_output(args: &[String]) -> Result<Vec<u8>, String> {
     let engine = production();
-    quiet_podman(engine.as_deref(), args).map(drop)
+    quiet_podman(engine.as_deref(), args)
 }
 
 /// [`cgroup_caps`] through `engine`.
@@ -1372,6 +1378,21 @@ mod tests {
         // A new boot decides again; until then it is watched.
         vm.ensure().unwrap();
         assert_eq!(vm.caps_level(), CapsLevel::Watched);
+    }
+
+    #[test]
+    fn quiet_output_returns_stdout_and_never_wakes() {
+        let top: Vec<String> = ["top", "ducky-c1-web", "pid", "comm"].map(String::from).to_vec();
+        let (vm, _fake, _client) = with_fake_client((true, true));
+        let engine: &dyn Engine = &vm;
+        assert_eq!(quiet_podman(Some(engine), &top), Ok(b"top ducky-c1-web pid comm".to_vec()), "the fake echoes its args as stdout");
+
+        let (vm, fake, client) = with_fake_client((true, false));
+        let engine: &dyn Engine = &vm;
+        assert!(quiet_podman(Some(engine), &top).is_err_and(|why| why.contains("asleep")));
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 0);
+        assert!(client.calls.lock().unwrap().is_empty());
+        assert_eq!(vm.state(), EngineState::Sleeping);
     }
 
     #[test]
