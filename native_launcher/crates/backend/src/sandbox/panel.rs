@@ -205,6 +205,13 @@ pub const SERVED: &[&str] = &[
     "sandbox_rows",
     "sandbox_logs",
     "sandbox_shell",
+    "sandbox_service_action",
+    "sandbox_build_start",
+    "sandbox_image_transfer",
+    "sandbox_kube_action",
+    "sandbox_inspect",
+    "sandbox_files",
+    "sandbox_copy_out",
     "sandbox_set_budget",
     "sandbox_check",
     "sandbox_check_result",
@@ -309,7 +316,7 @@ fn limit(args: &Fields, default: usize) -> usize {
 /// Serves [`SERVED`]; the rest of the catalog answers [`unsupported`]. Only reached by a
 /// local caller ([`call_in`] refuses a remote one first).
 fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
-    use crate::sandbox::{check, inventory, overview, rows, settings, wsl};
+    use crate::sandbox::{check, inventory, overview, rows, wsl};
     Box::pin(async move {
         match name {
             "sandbox_overview" => inventory::shared().map_or_else(no_engine, |inv| ok(overview::overview(&inv))),
@@ -326,10 +333,23 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
                 answer
             }
             "sandbox_shell" => shell_answer(&api, inventory::shared(), &arg(&args, "row_id")).await,
-            "sandbox_set_budget" => match settings::set_budget(&api, args.get("patch").unwrap_or(&Value::Null)).await {
-                Ok(out) => ok(out),
-                Err(error) => refusal("invalid", error, None),
+            "sandbox_set_budget" => budget_answer(&api, args.get("patch").unwrap_or(&Value::Null)).await,
+            "sandbox_service_action" | "sandbox_build_start" | "sandbox_image_transfer" | "sandbox_kube_action" => match service_change(name, &args) {
+                // The one checked path: no change starts around `submit`'s checks.
+                Ok(change) => {
+                    use crate::sandbox::project_services::{checks, operations, submit};
+                    tokio::task::spawn_blocking(move || submit_answer(submit(operations(), checks(), change)))
+                        .await
+                        .unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
+                }
+                Err(refused) => refused,
             },
+            "sandbox_inspect" | "sandbox_files" | "sandbox_copy_out" => {
+                let inv = inventory::shared();
+                tokio::task::spawn_blocking(move || inspect_answer(name, &args, inv.as_deref()))
+                    .await
+                    .unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
+            }
             "sandbox_check" => ok(check::sandbox_check(&Value::Object(args))),
             "sandbox_check_result" => ok(check::sandbox_check_result(&Value::Object(args))),
             "sandbox_rules" => {
@@ -424,6 +444,118 @@ async fn shell_answer(api: &Arc<Api>, inv: Option<Arc<Inventory>>, row_id: &str)
         Ok(conv) => manager.sandbox_shell(api, &conv, "", "").await,
         Err(_) if inv.is_none() => unsupported("sandbox_shell"),
         Err(_) => refusal("not_found", format!("No sandbox or container row '{row_id}'."), None),
+    }
+}
+
+// ── service changes, Inspect and the budget ─────────────────────────────────────
+
+/// `sandbox_set_budget(patch)`: saves, then sizes boxes made from now on by the saved
+/// containers row (`vm::apply_containers_budget` otherwise runs only at start-up).
+async fn budget_answer(api: &Api, patch: &Value) -> Value {
+    use crate::sandbox::{settings, vm};
+    let out = match settings::set_budget(api, patch).await {
+        Ok(out) => out,
+        Err(error) => return refusal("unknown", error, None),
+    };
+    if let Some(error) = out.get("error").and_then(Value::as_str) {
+        return refusal("invalid", error.to_string(), None);
+    }
+    match settings::load(api).await {
+        Ok(saved) => vm::apply_containers_budget(saved.containers),
+        Err(error) => return refusal("unknown", format!("Saved, but the box size was not updated: {error}"), None),
+    }
+    ok(out)
+}
+
+/// A text field of the call, or of the object the page nests it in (`request`, `req`, `args`).
+fn pick(args: &Fields, key: &str) -> String {
+    let top = arg(args, key);
+    if !top.is_empty() {
+        return top;
+    }
+    ["request", "req", "args"].iter().filter_map(|nest| args.get(*nest).and_then(Value::as_object)).map(|inner| arg(inner, key)).find(|v| !v.is_empty()).unwrap_or_default()
+}
+
+/// The page's service, build, transfer or cluster click as one [`Change`] for
+/// `project_services::submit`: `request` = the call's id, `owner` = the asking chat, `seen` =
+/// the generation the page previewed. A click with no verb answers `unsupported`.
+///
+/// [`Change`]: crate::sandbox::project_services::Change
+fn service_change(name: &str, args: &Fields) -> Result<crate::sandbox::project_services::Change, Value> {
+    use crate::sandbox::project_services::{Change, Input, Verb};
+    use crate::sandbox::vm::{Generation, OwnerKey};
+    let action = pick(args, "action");
+    let (verb, resource) = match (name, action.as_str()) {
+        ("sandbox_service_action", "start") => (Verb::Up, pick(args, "service")),
+        ("sandbox_service_action", "stop") => (Verb::Down, pick(args, "service")),
+        ("sandbox_service_action", "rebuild") => (Verb::Build, pick(args, "service")),
+        ("sandbox_service_action", "update") => (Verb::Update, pick(args, "service")),
+        ("sandbox_build_start", _) => (Verb::Build, pick(args, "service")),
+        ("sandbox_image_transfer", _) => (Verb::Transfer, pick(args, "name")),
+        ("sandbox_kube_action", "start") => (Verb::ClusterStart, pick(args, "name")),
+        _ => return Err(refusal("unsupported", format!("'{action}' from {name} is not available in this Ducky yet; nothing ran."), None)),
+    };
+    let chat = [pick(args, "chat_id"), pick(args, "conv_id")].into_iter().find(|c| !c.is_empty()).unwrap_or_default();
+    if chat.is_empty() {
+        return Err(refusal("invalid", format!("{name} needs the chat whose service it changes (chat_id)."), None));
+    }
+    let project = Some(pick(args, "project")).filter(|p| !p.is_empty()).unwrap_or_else(|| chat.clone());
+    // ponytail: no request id from the page = a fresh one, so a resend is a second job; the
+    // page sends `request_id` to make retries land on the first.
+    let request = Some(pick(args, "request_id")).filter(|r| !r.is_empty()).unwrap_or_else(crate::api::uuid4);
+    let seen = args.get("generation").and_then(Value::as_u64).unwrap_or(0);
+    Ok(Change {
+        request,
+        owner: OwnerKey::new(chat, project),
+        resource,
+        seen: Generation(seen),
+        verb,
+        args: Vec::new(),
+        input: Input::None,
+        grant: None,
+        last_good: None,
+        temps: Vec::new(),
+    })
+}
+
+/// `submit`'s answer for the page: a stale preview is `stale_generation` ("preview again").
+fn submit_answer(result: Result<Value, String>) -> Value {
+    match result {
+        Ok(out) => ok(out),
+        Err(error) if error.ends_with("preview again") => refusal("stale_generation", error, Some("Preview again.")),
+        Err(error) => refusal("invalid", error, None),
+    }
+}
+
+/// The Inspect pane (`sandbox_inspect`, `sandbox_files`, `sandbox_copy_out`) on the shared
+/// engine. The owner is the asking chat (`chat_id`), else the row's own chat.
+fn inspect_answer(name: &str, args: &Fields, inv: Option<&Inventory>) -> Value {
+    use crate::sandbox::{inspect, paths, project_services, resources};
+    let row_id = arg(args, "row_id");
+    let chat = Some(arg(args, "chat_id")).filter(|c| !c.is_empty()).or_else(|| inv.and_then(|inv| find_row(inv, &row_id)).map(|row| row.owner_chat)).unwrap_or_default();
+    if chat.is_empty() {
+        return refusal("not_found", format!("No container row '{row_id}'."), None);
+    }
+    let project = Some(arg(args, "project")).filter(|p| !p.is_empty()).unwrap_or_else(|| chat.clone());
+    let engine = project_services::inspect_engine();
+    let index = match resources::Index::load(&resources::index_path()) {
+        Ok(index) => index,
+        Err(error) => return refusal("unknown", error, None),
+    };
+    let caller = match index.owner(&engine.engine_id, &chat, &project, 0) {
+        Ok(caller) => caller,
+        Err(error) => return refusal("forbidden", error, None),
+    };
+    let work_dir = match paths::sandbox_dir(&chat, false) {
+        Ok(dir) => dir.join("work"),
+        Err(error) => return refusal("invalid", error, None),
+    };
+    let ctx = inspect::Ctx { index: &index, caller: &caller, engine: &engine, work_dir: &work_dir };
+    let ticket = inspect::SELECTIONS.select(&inspect::selection_key(&caller));
+    match name {
+        "sandbox_inspect" => inspect::summary(&ctx, &row_id),
+        "sandbox_files" => inspect::list_dir(&ctx, &row_id, &arg(args, "path"), &arg(args, "cursor"), &ticket),
+        _ => inspect::copy_out(&ctx, &row_id, &arg(args, "path"), args.get("dry_run").and_then(Value::as_bool).unwrap_or(false), &ticket),
     }
 }
 
@@ -771,6 +903,81 @@ mod tests {
         let out = logs_answer(None, &fields(&[("row_id", json!("svc-1"))])).await;
         assert_eq!(out["code"], "unsupported", "{out}");
         assert_eq!(out["unavailable"], true);
+    }
+
+    /// An engine that answers nothing; [`Operations`] only needs one to exist.
+    ///
+    /// [`Operations`]: crate::sandbox::operations::Operations
+    struct Idle;
+    impl crate::sandbox::vm::Commands for Idle {}
+    impl crate::sandbox::vm::Health for Idle {
+        fn state(&self) -> crate::sandbox::vm::EngineState {
+            crate::sandbox::vm::EngineState::Ready
+        }
+    }
+    impl crate::sandbox::vm::Storage for Idle {}
+    impl crate::sandbox::vm::Capacity for Idle {}
+    impl crate::sandbox::vm::Services for Idle {}
+    impl crate::sandbox::vm::Recovery for Idle {}
+    impl crate::sandbox::vm::Installer for Idle {}
+
+    /// The service is at generation 2 now.
+    struct MovedOn;
+    impl crate::sandbox::project_services::Checks for MovedOn {
+        fn generation(&self, _owner: &crate::sandbox::vm::OwnerKey, _resource: &str) -> Result<crate::sandbox::vm::Generation, String> {
+            Ok(crate::sandbox::vm::Generation(2))
+        }
+        fn grant(&self, _owner: &crate::sandbox::vm::OwnerKey, _grant: &str) -> bool {
+            false
+        }
+        fn cluster(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_update_goes_through_the_checked_path() {
+        use crate::sandbox::operations::{MemJournal, Operations};
+        use crate::sandbox::project_services::{submit, Verb};
+        let ops = Operations::open(Arc::new(Idle), Arc::new(MemJournal::default()), 1);
+        // 'Update web' from a page that previewed generation 1.
+        let args = fields(&[("service", json!("web")), ("action", json!("update")), ("chat_id", json!("chat-a")), ("generation", json!(1)), ("request_id", json!("r1"))]);
+        let change = service_change("sandbox_service_action", &args).expect("a change");
+        assert_eq!(change.verb, Verb::Update);
+        assert_eq!((change.owner.chat.as_str(), change.resource.as_str(), change.seen.0), ("chat-a", "web", 1));
+        let out = submit_answer(submit(&ops, &MovedOn, change));
+        assert_eq!(out["code"], "stale_generation", "{out}");
+        assert!(out["error"].as_str().unwrap_or_default().ends_with("preview again"), "{out}");
+        assert!(ops.list("chat-a").is_empty(), "a stale preview queued a job");
+        // A click with no verb and a click with no chat never reach submit.
+        assert_eq!(service_change("sandbox_service_action", &fields(&[("service", json!("web")), ("action", json!("rollback")), ("chat_id", json!("chat-a"))])).unwrap_err()["code"], "unsupported");
+        assert_eq!(service_change("sandbox_build_start", &fields(&[("request", json!({"service": "web"}))])).unwrap_err()["code"], "invalid");
+    }
+
+    /// The body of the top-level `fn <name>` (or `async fn`) in this file.
+    fn body_of(name: &str) -> &'static str {
+        let source = include_str!("panel.rs");
+        let start = source.find(&format!("\nfn {name}(")).or_else(|| source.find(&format!("\nasync fn {name}("))).unwrap_or_else(|| panic!("fn {name}"));
+        let rest = &source[start..];
+        &rest[..rest.find("\n}\n").expect("end of fn")]
+    }
+
+    #[test]
+    fn a_saved_budget_reaches_the_vm() {
+        let body = body_of("budget_answer");
+        let saved = body.find("settings::set_budget(").expect("saves");
+        let applied = body.find("vm::apply_containers_budget(saved.containers)").expect("applies the saved containers row");
+        assert!(saved < applied, "applied before it was saved");
+        assert!(body_of("builtin").contains("budget_answer("), "sandbox_set_budget goes through budget_answer");
+    }
+
+    #[test]
+    fn inspect_uses_the_shared_engine() {
+        assert!(body_of("inspect_answer").contains("project_services::inspect_engine()"));
+        assert!(body_of("builtin").contains("submit(operations(), checks(), change)"), "service changes take the checked path");
+        for name in ["sandbox_inspect", "sandbox_files", "sandbox_copy_out", "sandbox_service_action", "sandbox_kube_action"] {
+            assert!(SERVED.contains(&name), "{name}");
+        }
     }
 
     #[test]
