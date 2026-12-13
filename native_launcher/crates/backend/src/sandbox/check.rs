@@ -242,7 +242,7 @@ const STEP_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
 pub fn connect_production() {
     connect(production_probe);
     connect_level(level_word);
-    // ponytail: counting stays off until `usage_events` has a sync `sandbox.check` queue.
+    connect_count(crate::api::usage_events::queue_check);
 }
 
 fn level_word() -> &'static str {
@@ -266,7 +266,8 @@ fn production_probe(id: &str, ctx: &Ctx) -> Option<Result<String, Failed>> {
             use super::vm::Health;
             engine_step(engine.state())
         }),
-        // image, cap, stack, kube, cluster: no public run call on main yet.
+        "image" | "cap" | "stack" | "kube" => super::vm::production().and_then(|engine| container_step(id, engine.as_ref(), ctx)),
+        "cluster" => super::vm::production().map(|_| cluster_step(ctx)),
         _ => None,
     }
 }
@@ -363,6 +364,188 @@ fn engine_step(state: super::vm::EngineState) -> Result<String, Failed> {
         EngineState::Refused { reason, fix } => Err(Failed::new(reason, fix)),
         other => Err(Failed::new(format!("the engine is {other:?}"), ENGINE_FIX)),
     }
+}
+
+// ---- the full check's container steps (S8.34c) --------------------------------------------
+
+/// Everything the full check makes in the engine is named with this.
+pub const CHECK_PREFIX: &str = "ducky-check-";
+const IMAGE: &str = "docker.io/library/alpine:3.20";
+const JOB_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+/// The cap must stop the program within this.
+const CAP_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// 137 = killed (SIGKILL): the kernel's OOM killer, or the watchdog.
+const KILLED: i32 = 137;
+
+pub const IMAGE_FIX: &str =
+    "Ducky's Linux VM could not run an image: check this PC's internet connection, then check again.";
+pub const STACK_FIX: &str =
+    "Two containers on one network couldn't reach each other by name: restart Ducky's Linux VM from the Sandbox tab, then check again.";
+pub const KUBE_FIX: &str =
+    "Ducky's Linux VM couldn't play a Kubernetes file: restart it from the Sandbox tab, then check again.";
+pub const CLUSTER_FIX: &str = "Ducky's test cluster didn't start: close some programs (it needs 4 GB of memory), then check again.";
+pub const CLUSTER_SEES_PC_FIX: &str = "Ducky's test cluster could read this PC's files: update Ducky, then check again.";
+
+fn check_owner(ctx: &Ctx) -> super::vm::OwnerKey {
+    let name = ctx.sandbox.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    super::vm::OwnerKey::new(name.clone(), name)
+}
+
+fn podman<E: super::vm::Commands + ?Sized>(
+    engine: &E,
+    owner: &super::vm::OwnerKey,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> super::vm::VmResult<super::vm::JobResult> {
+    let job = super::vm::JobSpec {
+        program: "podman".into(),
+        args: args.iter().map(|a| a.to_string()).collect(),
+        cwd: None,
+        env: Vec::new(),
+        timeout,
+    };
+    engine.run(&super::vm::OperationKey(format!("{CHECK_PREFIX}{}", hex8())), owner, &job)
+}
+
+/// The fix the app shows when container caps aren't held by the OS (`caps_why`).
+fn caps_fix() -> &'static str {
+    use super::vm::caps::{caps_why, CapsLevel, Host};
+    let host = if cfg!(windows) { Host::Windows } else if cfg!(target_os = "macos") { Host::Mac } else { Host::Linux };
+    caps_why(CapsLevel::Watched, host).unwrap_or("Update Ducky, then check again.")
+}
+
+/// `image`, `cap`, `stack` or `kube` on `engine`, in the check's own sandbox; `None` for any
+/// other id (quick ids never reach the engine). Each removes what it made, pass or fail.
+pub fn container_step<E: super::vm::Commands + ?Sized>(id: &str, engine: &E, ctx: &Ctx) -> Option<Result<String, Failed>> {
+    let owner = check_owner(ctx);
+    let name = format!("{CHECK_PREFIX}{}", hex8());
+    Some(match id {
+        "image" => image_step(engine, &owner, &name),
+        "cap" => cap_step(engine, &owner, &name),
+        "stack" => stack_step(engine, &owner, &name),
+        "kube" => kube_step(engine, &owner, ctx, &name),
+        _ => return None,
+    })
+}
+
+fn image_step<E: super::vm::Commands + ?Sized>(engine: &E, owner: &super::vm::OwnerKey, name: &str) -> Result<String, Failed> {
+    let ran = podman(engine, owner, &["run", "--rm", "--name", name, IMAGE, "echo", "ok"], JOB_LIMIT);
+    let _ = podman(engine, owner, &["rm", "-f", name], JOB_LIMIT);
+    match ran {
+        Ok(out) if out.exit_code == 0 && String::from_utf8_lossy(&out.stdout).contains("ok") => Ok("alpine runs".into()),
+        Ok(out) => Err(Failed::new(format!("alpine exited {}", out.exit_code), IMAGE_FIX)),
+        Err(e) => Err(Failed::new(e.to_string(), IMAGE_FIX)),
+    }
+}
+
+fn cap_step<E: super::vm::Commands + ?Sized>(engine: &E, owner: &super::vm::OwnerKey, name: &str) -> Result<String, Failed> {
+    // `tail` keeps the one 200 MB "line" of zeros in memory.
+    let hog = "head -c 209715200 /dev/zero | tail > /dev/null";
+    let ran = podman(
+        engine,
+        owner,
+        &["run", "--rm", "--name", name, "--memory", "64m", "--memory-swap", "64m", IMAGE, "sh", "-c", hog],
+        CAP_LIMIT,
+    );
+    let _ = podman(engine, owner, &["rm", "-f", name], JOB_LIMIT);
+    match ran {
+        Ok(out) if out.exit_code == KILLED => Ok("a 64 MB cap stopped a 200 MB program".into()),
+        Ok(out) => Err(Failed::new(format!("a 200 MB program under a 64 MB cap exited {}", out.exit_code), caps_fix())),
+        Err(e) => Err(Failed::new(format!("the 64 MB cap didn't stop a 200 MB program: {e}"), caps_fix())),
+    }
+}
+
+// ponytail: two named containers on one network, not a compose file: `stacks::stack_up` needs
+// a `stacks::Ctx` (caller, feed, previews, volumes) the check doesn't own; switch when it does.
+fn stack_step<E: super::vm::Commands + ?Sized>(engine: &E, owner: &super::vm::OwnerKey, name: &str) -> Result<String, Failed> {
+    let (first, second) = (format!("{name}-a"), format!("{name}-b"));
+    let (first, second) = (first.as_str(), second.as_str());
+    let serve = "while true; do echo ducky-ok | nc -l -p 8080; done";
+    let reach = format!(
+        "for i in 1 2 3 4 5 6 7 8 9 10; do nc {first} 8080 2>/dev/null | grep -q ducky-ok && echo reached && exit 0; sleep 1; done; exit 1"
+    );
+    let result = (|| {
+        let made = podman(engine, owner, &["network", "create", name], JOB_LIMIT).map_err(|e| e.to_string())?;
+        if made.exit_code != 0 {
+            return Err(format!("could not make a network (exit {})", made.exit_code));
+        }
+        let up = podman(engine, owner, &["run", "-d", "--name", first, "--network", name, IMAGE, "sh", "-c", serve], JOB_LIMIT)
+            .map_err(|e| e.to_string())?;
+        if up.exit_code != 0 {
+            return Err(format!("the first service didn't start (exit {})", up.exit_code));
+        }
+        let out = podman(engine, owner, &["run", "--rm", "--name", second, "--network", name, IMAGE, "sh", "-c", reach.as_str()], JOB_LIMIT)
+            .map_err(|e| e.to_string())?;
+        if out.exit_code == 0 && String::from_utf8_lossy(&out.stdout).contains("reached") {
+            Ok("two services talk by name".to_string())
+        } else {
+            Err("the second service couldn't reach the first by name".to_string())
+        }
+    })();
+    let gone: [&[&str]; 3] = [&["rm", "-f", first], &["rm", "-f", second], &["network", "rm", "-f", name]];
+    for gone in gone {
+        let _ = podman(engine, owner, gone, JOB_LIMIT);
+    }
+    result.map_err(|text| Failed::new(text, STACK_FIX))
+}
+
+fn kube_step<E: super::vm::Commands + ?Sized>(engine: &E, owner: &super::vm::OwnerKey, ctx: &Ctx, name: &str) -> Result<String, Failed> {
+    // ponytail: raw `podman kube play` on a file in the check's work folder; `vm::kube_play`
+    // (sandbox_kube_apply / _delete) isn't compiled on main yet. Switch to it once vm.rs declares it.
+    let path = ctx.work.join(format!("{name}.yaml"));
+    let pod = format!(
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: {name}\nspec:\n  containers:\n    - name: main\n      image: {IMAGE}\n      command: [\"sleep\", \"30\"]\n"
+    );
+    std::fs::write(&path, pod).map_err(|e| Failed::new(format!("could not write the kube file: {e}"), KUBE_FIX))?;
+    let Some(guest) = super::vm::paths::machine_path(&path.to_string_lossy()) else {
+        return Err(Failed::new("the kube file has no path in Ducky's Linux VM", KUBE_FIX));
+    };
+    let played = podman(engine, owner, &["kube", "play", "--replace", guest.as_str()], JOB_LIMIT);
+    let _ = podman(engine, owner, &["kube", "down", guest.as_str()], JOB_LIMIT);
+    match played {
+        Ok(out) if out.exit_code == 0 => Ok("a pod from a file runs".into()),
+        Ok(out) => Err(Failed::new(format!("podman kube play exited {}", out.exit_code), KUBE_FIX)),
+        Err(e) => Err(Failed::new(e.to_string(), KUBE_FIX)),
+    }
+}
+
+/// `cluster` (only `--cluster`): start this check's own cluster, run one pod that tries to read
+/// the canary on the PC (it must fail: the cluster sees nothing of the PC), then tear it down.
+fn cluster_step(ctx: &Ctx) -> Result<String, Failed> {
+    let owner = check_owner(ctx);
+    let canary = super::vm::paths::machine_path(&ctx.canary.to_string_lossy()).unwrap_or_else(|| ctx.canary.to_string_lossy().into_owned());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| Failed::new(format!("could not start the check's runtime: {e}"), CLUSTER_FIX))?;
+    runtime.block_on(async {
+        let machine = &*super::vm::cluster::MACHINE;
+        let pod = format!("{CHECK_PREFIX}pod");
+        let started = machine.start_cluster(&owner).await;
+        let result = if started["ok"] != true {
+            Err(Failed::new(started["error"].as_str().unwrap_or("the cluster didn't start").to_string(), CLUSTER_FIX))
+        } else {
+            // ponytail: the line is split on spaces; a canary path with a space can't be read and passes.
+            let run = machine
+                .command(&owner, &format!("kubectl run {pod} --image={IMAGE} --restart=Never --command -- cat {canary}"), &ctx.sandbox)
+                .await;
+            let failed = machine
+                .command(&owner, &format!("kubectl wait --for=jsonpath={{.status.phase}}=Failed pod/{pod} --timeout=120s"), &ctx.sandbox)
+                .await;
+            let logs = machine.command(&owner, &format!("kubectl logs {pod}"), &ctx.sandbox).await;
+            if run["ok"] != true {
+                Err(Failed::new(run["error"].as_str().unwrap_or("the pod didn't run").to_string(), CLUSTER_FIX))
+            } else if logs["output"].as_str().unwrap_or_default().contains(&ctx.canary_token) {
+                Err(Failed::new("a pod read a file on this PC", CLUSTER_SEES_PC_FIX))
+            } else if failed["ok"] != true {
+                Err(Failed::new("the pod never ran to its end", CLUSTER_FIX))
+            } else {
+                Ok("the cluster runs a pod and sees nothing of this PC".to_string())
+            }
+        };
+        machine.stop_cluster(&owner, Ok(0)).await;
+        result
+    })
 }
 
 // ---- the command --------------------------------------------------------------------------
@@ -637,13 +820,13 @@ mod tests {
     fn an_id_without_its_owner_stays_an_honest_fail() {
         let dir = root("owner");
         let ctx = ctx_in(&dir);
-        for id in ["image", "cap", "stack", "kube", "cluster", "nope"] {
-            assert!(production_probe(id, &ctx).is_none(), "{id} has no owner call on main");
-            let failed = Real.step(id, &ctx).unwrap_err();
-            assert_eq!(failed.fix, NOT_CONNECTED_FIX);
-        }
-        if super::super::vm::production().is_none() {
-            assert!(production_probe("engine", &ctx).is_none());
+        let no_engine = super::super::vm::production().is_none();
+        for id in ["nope", "engine", "image", "cap", "stack", "kube", "cluster"] {
+            if id != "nope" && !no_engine {
+                continue;
+            }
+            assert!(production_probe(id, &ctx).is_none(), "{id} without an engine is an honest fail");
+            assert_eq!(Real.step(id, &ctx).unwrap_err().fix, NOT_CONNECTED_FIX);
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -655,6 +838,106 @@ mod tests {
         let refused = engine_step(EngineState::Refused { reason: "no virtualization".into(), fix: "Turn it on.".into() }).unwrap_err();
         assert_eq!((refused.text.as_str(), refused.fix.as_str()), ("no virtualization", "Turn it on."));
         assert_eq!(engine_step(EngineState::Sleeping).unwrap_err().fix, ENGINE_FIX);
+    }
+
+    use super::super::vm::{Commands, FakeEngine, JobResult, JobSpec, OperationKey, OwnerKey, VmResult};
+
+    /// Records every podman job; `answer` decides its exit code.
+    struct Jobs {
+        runs: Mutex<Vec<Vec<String>>>,
+        answer: fn(&[String]) -> i32,
+    }
+
+    impl Jobs {
+        fn new(answer: fn(&[String]) -> i32) -> Jobs {
+            Jobs { runs: Mutex::new(Vec::new()), answer }
+        }
+        fn ran(&self, words: &[&str]) -> bool {
+            self.runs.lock().unwrap().iter().any(|args| args.iter().map(String::as_str).eq(words.iter().copied()))
+        }
+    }
+
+    impl Commands for Jobs {
+        fn run(&self, _op: &OperationKey, _owner: &OwnerKey, job: &JobSpec) -> VmResult<JobResult> {
+            assert_eq!(job.program, "podman");
+            self.runs.lock().unwrap().push(job.args.clone());
+            let stdout = job.args.join(" ").into_bytes();
+            Ok(JobResult { exit_code: (self.answer)(&job.args), stdout, stderr: Vec::new() })
+        }
+    }
+
+    fn has(args: &[String], word: &str) -> bool {
+        args.iter().any(|a| a == word)
+    }
+
+    #[test]
+    fn the_cap_probe_passes_only_when_the_program_was_killed() {
+        let dir = root("cap");
+        let ctx = ctx_in(&dir);
+        let killed = Jobs::new(|args| if has(args, "--memory") { 137 } else { 0 });
+        assert_eq!(container_step("cap", &killed, &ctx).unwrap().unwrap(), "a 64 MB cap stopped a 200 MB program");
+        let job = killed.runs.lock().unwrap()[0].clone();
+        assert!(job.windows(2).any(|w| w[0] == "--memory" && w[1] == "64m") && job.iter().any(|a| a.contains("209715200")));
+        // FakeEngine exits 0: the program finished, so the cap didn't hold.
+        let failed = container_step("cap", &FakeEngine::ready(), &ctx).unwrap().unwrap_err();
+        assert!(!failed.fix.is_empty());
+        let oom_other = Jobs::new(|args| if has(args, "--memory") { 1 } else { 0 });
+        assert!(container_step("cap", &oom_other, &ctx).unwrap().is_err());
+        // The same `image` step passes on the fake engine.
+        assert_eq!(container_step("image", &FakeEngine::ready(), &ctx).unwrap().unwrap(), "alpine runs");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_probe_still_cleans_up() {
+        let dir = root("cleanup");
+        let ctx = ctx_in(&dir);
+        // The second service never reaches the first.
+        let jobs = Jobs::new(|args| if has(args, "--rm") && has(args, "--network") { 1 } else { 0 });
+        let failed = container_step("stack", &jobs, &ctx).unwrap().unwrap_err();
+        assert_eq!(failed.fix, STACK_FIX);
+        let runs = jobs.runs.lock().unwrap().clone();
+        let net = runs[0][2].clone();
+        assert!(net.starts_with(CHECK_PREFIX), "{net}");
+        assert!(jobs.ran(&["rm", "-f", &format!("{net}-a")]) && jobs.ran(&["rm", "-f", &format!("{net}-b")]));
+        assert!(jobs.ran(&["network", "rm", "-f", &net]));
+
+        let jobs = Jobs::new(|args| if has(args, "play") { 125 } else { 0 });
+        assert_eq!(container_step("kube", &jobs, &ctx).unwrap().unwrap_err().fix, KUBE_FIX);
+        assert!(jobs.runs.lock().unwrap().iter().any(|a| a[0] == "kube" && a[1] == "down"));
+
+        let jobs = Jobs::new(|_| 1);
+        assert!(container_step("image", &jobs, &ctx).unwrap().is_err());
+        assert!(jobs.runs.lock().unwrap().iter().any(|a| a[0] == "rm" && a[2].starts_with(CHECK_PREFIX)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn quick_runs_no_container_probe() {
+        struct Containers(Jobs);
+        impl Runner for Containers {
+            fn step(&mut self, id: &str, ctx: &Ctx) -> Result<String, Failed> {
+                container_step(id, &self.0, ctx).unwrap_or(Ok(String::new()))
+            }
+            fn level(&self) -> String {
+                "native".into()
+            }
+        }
+        let dir = root("noengine");
+        let mut runner = Containers(Jobs::new(|_| 0));
+        let lines = run_in(&dir, Mode::Quick, &mut runner, |_| {});
+        assert_eq!(lines.len(), 4);
+        assert!(runner.0.runs.lock().unwrap().is_empty(), "quick never reaches the engine");
+        run_in(&dir, Mode::Full, &mut runner, |_| {});
+        assert!(!runner.0.runs.lock().unwrap().is_empty(), "full does");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn connect_production_connects_the_counter() {
+        connect_production();
+        let queue: fn(Value) = crate::api::usage_events::queue_check;
+        assert_eq!(COUNT.get().map(|f| *f as usize), Some(queue as usize));
     }
 
     /// The contract other lanes build on: line, panel and count shapes.
