@@ -4,3 +4,8 @@
 .list { list-style: none; padding: 0; margin: 4px 0 8px; }
 .list li { padding: 2px 0; }
 .badge { border: 1px solid var(--border); border-radius: 999px; padding: 0 6px; margin-left: 6px; font-size: 0.85em; }
+.usage { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; margin: 4px 0; }
+.usage dt { color: var(--muted); }
+.usage dd { margin: 0; }
+.apply { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
+.result { margin-top: 8px; }
