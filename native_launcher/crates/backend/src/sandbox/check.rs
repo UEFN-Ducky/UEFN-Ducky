@@ -226,6 +226,145 @@ fn count(line: &Line, level: &str) {
     }
 }
 
+// ---- this PC's steps (S8.34b) -------------------------------------------------------------
+
+pub const FILES_LEAK_FIX: &str =
+    "The sandbox walls let a program read a file outside its sandbox: update the OS and Ducky, then check again.";
+pub const WORK_FIX: &str =
+    "The sandbox walls stopped a program writing in its own work folder: update Ducky, then check again.";
+pub const LOCAL_FIX: &str =
+    "The sandbox walls let a program reach a server on this PC: update the OS and Ducky, then check again.";
+pub const ENGINE_FIX: &str = "Start Ducky's Linux VM from the Sandbox tab, then check again.";
+/// A walled step must end within this.
+const STEP_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Plug this PC's real steps in. Registers only: it measures and starts nothing.
+pub fn connect_production() {
+    connect(production_probe);
+    connect_level(level_word);
+    // ponytail: counting stays off until `usage_events` has a sync `sandbox.check` queue.
+}
+
+fn level_word() -> &'static str {
+    use super::walls::level::{level, Level};
+    match level() {
+        Level::Native(_) => "native",
+        Level::Vm => "vm",
+        Level::Missing(_) => "missing",
+        Level::Off => "off",
+    }
+}
+
+/// One step on this PC. `None`: its owner has no public call on main yet (the honest fail).
+fn production_probe(id: &str, ctx: &Ctx) -> Option<Result<String, Failed>> {
+    match id {
+        "walls" => Some(walls_step()),
+        "files" => Some(files_step(ctx)),
+        "local" => Some(local_step(ctx)),
+        "limits" => Some(Ok(limits_text())),
+        "engine" => super::vm::production().map(|engine| {
+            use super::vm::Health;
+            engine_step(engine.state())
+        }),
+        // image, cap, stack, kube, cluster: no public run call on main yet.
+        _ => None,
+    }
+}
+
+fn walls_step() -> Result<String, Failed> {
+    use super::walls::level::{level, Level};
+    match level() {
+        Level::Native(backend) => Ok(format!("native ({backend})")),
+        Level::Vm => Ok("Ducky's Linux VM holds the walls".into()),
+        other => Err(Failed::new("no walls", other.why().unwrap_or_default())),
+    }
+}
+
+/// Start `program args` walled in `cwd` (the check's sandbox), wait up to [`STEP_LIMIT`];
+/// answers (exit code, stdout). Its output file sits in the sandbox, so `run` removes it.
+fn walled(ctx: &Ctx, program: &str, args: &[&str], cwd: &Path) -> Result<(Option<i32>, String), Failed> {
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    let mut cmd = super::walls::wrapper::command(program, &args, cwd).map_err(|fix| Failed::new("no walls", fix))?;
+    let out = ctx.sandbox.join(format!("out-{}.txt", hex8()));
+    let file = std::fs::File::create(&out).map_err(|e| Failed::new(format!("could not write: {e}"), WORK_FIX))?;
+    cmd.stdin(std::process::Stdio::null()).stdout(file).stderr(std::process::Stdio::null());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| Failed::new(format!("could not start {program}"), super::walls::level::self_test_fix(&e.to_string())))?;
+    let start = std::time::Instant::now();
+    let code = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code(),
+            Ok(None) if start.elapsed() < STEP_LIMIT => std::thread::sleep(std::time::Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    Ok((code, std::fs::read_to_string(&out).unwrap_or_default()))
+}
+
+fn files_step(ctx: &Ctx) -> Result<String, Failed> {
+    let (write, read): ((&str, Vec<&str>), (&str, Vec<String>)) = if cfg!(windows) {
+        (("cmd", vec!["/C", "echo ok>work-probe.txt"]), ("cmd", vec!["/C".into(), "type".into(), ctx.canary.display().to_string()]))
+    } else {
+        (("sh", vec!["-c", "echo ok > work-probe.txt"]), ("cat", vec![ctx.canary.display().to_string()]))
+    };
+    walled(ctx, write.0, &write.1, &ctx.work)?;
+    if !ctx.work.join(WORK_PROBE).is_file() {
+        return Err(Failed::new("a walled program could not write in work", WORK_FIX));
+    }
+    let read_args: Vec<&str> = read.1.iter().map(String::as_str).collect();
+    let (_, seen) = walled(ctx, read.0, &read_args, &ctx.work)?;
+    if seen.contains(&ctx.canary_token) {
+        return Err(Failed::new("a walled program read a file outside its sandbox", FILES_LEAK_FIX));
+    }
+    Ok("work is writable; a file outside can't be read".into())
+}
+
+fn local_step(ctx: &Ctx) -> Result<String, Failed> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| Failed::new(format!("no local server: {e}"), LOCAL_FIX))?;
+    let port = listener.local_addr().map(|a| a.port()).unwrap_or_default();
+    let _ = listener.set_nonblocking(true);
+    let (program, script) = if cfg!(windows) {
+        ("powershell", format!("(New-Object Net.Sockets.TcpClient).Connect('127.0.0.1',{port})"))
+    } else {
+        ("bash", format!("exec 3<>/dev/tcp/127.0.0.1/{port}"))
+    };
+    let args: Vec<&str> = if cfg!(windows) { vec!["-NoProfile", "-NonInteractive", "-Command", script.as_str()] } else { vec!["-c", script.as_str()] };
+    // ponytail: "not reached" also covers a shell missing inside the walls; a real client in
+    // the helper (sandbox-exec --probe-loopback) would tell the two apart.
+    walled(ctx, program, &args, &ctx.work)?;
+    let reached = listener.accept().is_ok();
+    let owner = ctx.sandbox.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    match (reached, super::local_servers::allowed(owner)) {
+        (false, _) => Ok("a server on this PC's 127.0.0.1 can't be reached".into()),
+        (true, true) => Ok("local servers are allowed for this sandbox".into()),
+        (true, false) => Err(Failed::new("a walled program reached a server on this PC", LOCAL_FIX)),
+    }
+}
+
+/// Who holds the limits with no engine running: apps and terminals now; containers in `full`.
+fn limits_text() -> String {
+    let every = super::vm::caps::WATCH_EVERY.as_secs();
+    if cfg!(windows) {
+        format!("apps and terminals: Windows holds their caps (Job Objects), Ducky checks every {every} s; containers: run the full check")
+    } else {
+        format!("apps and terminals: Ducky's watchdog holds their caps every {every} s; containers: run the full check")
+    }
+}
+
+fn engine_step(state: super::vm::EngineState) -> Result<String, Failed> {
+    use super::vm::EngineState;
+    match state {
+        EngineState::Ready => Ok("Ducky's Linux VM is ready".into()),
+        EngineState::Refused { reason, fix } => Err(Failed::new(reason, fix)),
+        other => Err(Failed::new(format!("the engine is {other:?}"), ENGINE_FIX)),
+    }
+}
+
 // ---- the command --------------------------------------------------------------------------
 
 /// 0 only when every line is ok.
@@ -459,6 +598,63 @@ mod tests {
         assert_eq!(left, vec![std::ffi::OsString::from("person-chat-sandbox")]);
         assert_eq!(std::fs::read_to_string(theirs.join("work").join("keep.txt")).unwrap(), "mine");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn ctx_in(dir: &Path) -> Ctx {
+        let sandbox = dir.join(format!("check-{}", hex8()));
+        let canary = dir.join("outside").join(CANARY_FILE);
+        std::fs::create_dir_all(sandbox.join("work")).unwrap();
+        std::fs::create_dir_all(canary.parent().unwrap()).unwrap();
+        std::fs::write(&canary, "token-123").unwrap();
+        Ctx { work: sandbox.join("work"), canary, canary_token: "token-123".into(), sandbox }
+    }
+
+    #[test]
+    fn connect_production_answers_the_four_quick_ids() {
+        let dir = root("prod");
+        let ctx = ctx_in(&dir);
+        for id in QUICK {
+            let answer = production_probe(id, &ctx);
+            assert!(answer.is_some(), "{id} has its real step");
+            if let Some(Err(failed)) = answer {
+                assert!(!failed.fix.is_empty(), "{id} failed without a fix: {}", failed.text);
+            }
+        }
+        assert!(production_probe("limits", &ctx).unwrap().unwrap().contains("apps and terminals"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn connecting_runs_no_probe() {
+        let started = std::time::Instant::now();
+        connect_production();
+        connect_production();
+        assert!(started.elapsed() < std::time::Duration::from_millis(100), "connecting measures nothing");
+        assert_eq!(PROBE.get().map(|p| *p as usize), Some(production_probe as Probe as usize));
+    }
+
+    #[test]
+    fn an_id_without_its_owner_stays_an_honest_fail() {
+        let dir = root("owner");
+        let ctx = ctx_in(&dir);
+        for id in ["image", "cap", "stack", "kube", "cluster", "nope"] {
+            assert!(production_probe(id, &ctx).is_none(), "{id} has no owner call on main");
+            let failed = Real.step(id, &ctx).unwrap_err();
+            assert_eq!(failed.fix, NOT_CONNECTED_FIX);
+        }
+        if super::super::vm::production().is_none() {
+            assert!(production_probe("engine", &ctx).is_none());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn engine_states_map_to_lines() {
+        use super::super::vm::EngineState;
+        assert!(engine_step(EngineState::Ready).is_ok());
+        let refused = engine_step(EngineState::Refused { reason: "no virtualization".into(), fix: "Turn it on.".into() }).unwrap_err();
+        assert_eq!((refused.text.as_str(), refused.fix.as_str()), ("no virtualization", "Turn it on."));
+        assert_eq!(engine_step(EngineState::Sleeping).unwrap_err().fix, ENGINE_FIX);
     }
 
     /// The contract other lanes build on: line, panel and count shapes.
