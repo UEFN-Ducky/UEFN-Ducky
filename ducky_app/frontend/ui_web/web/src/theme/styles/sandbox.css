@@ -1,0 +1,288 @@
+/* Sandbox tab (SandboxView): toolbar, a group per sandbox, and the detail pane beside the
+   list from 900 px wide, under it below that. Scoped under .sandbox-tab. */
+.sandbox-tab {
+  container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  height: 100%;
+  min-width: 360px;
+  padding: 12px;
+  overflow: auto;
+  color: var(--fg);
+}
+
+.sandbox-tab__toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.sandbox-tab__search {
+  flex: 1 1 200px;
+  min-width: 0;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--input-bg);
+  color: var(--fg);
+}
+.sandbox-tab__filters,
+.sandbox-tab__selection {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.sandbox-tab__filter,
+.sandbox-tab__selection button,
+.sandbox-tab__error button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--btn-bg);
+  color: var(--fg);
+  cursor: pointer;
+}
+.sandbox-tab__filter:hover,
+.sandbox-tab__selection button:hover,
+.sandbox-tab__error button:hover {
+  background: var(--btn-hover);
+}
+.sandbox-tab__filter.is-active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.sandbox-tab__count {
+  color: var(--muted);
+}
+.sandbox-tab .is-danger {
+  color: var(--red);
+}
+.sandbox-tab button:focus-visible,
+.sandbox-tab input:focus-visible {
+  outline: 2px solid var(--border-focus, var(--accent));
+  outline-offset: 1px;
+}
+
+.sandbox-tab__error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--red);
+  border-radius: var(--radius-sm);
+  color: var(--red);
+}
+.sandbox-tab__error > span {
+  flex: 1;
+}
+.sandbox-tab__fix {
+  color: var(--fg-dim);
+}
+
+/* Under 900 px the pane sits under the list; from 900 px beside it. */
+.sandbox-tab__body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+@container (min-width: 900px) {
+  .sandbox-tab__body {
+    grid-template-columns: minmax(0, 1fr) minmax(320px, 40%);
+  }
+  .sandbox-tab__pane {
+    position: sticky;
+    top: 0;
+  }
+}
+
+.sandbox-tab__list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.sandbox-tab__group {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--card);
+}
+.sandbox-tab__group.is-selected {
+  border-color: var(--accent);
+}
+.sandbox-tab__group-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border-subtle, var(--border));
+}
+.sandbox-tab__group-title {
+  margin: 0;
+  font-size: 1em;
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sandbox-tab__chat-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.sandbox-tab__chat-link:hover {
+  text-decoration: underline;
+}
+.sandbox-tab__meta {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 0.9em;
+}
+.sandbox-tab__walls,
+.sandbox-tab__tag {
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+}
+.sandbox-tab__walls.is-native,
+.sandbox-tab__walls.is-linux_vm {
+  border-color: var(--green);
+  color: var(--green);
+}
+.sandbox-tab__walls.is-none {
+  border-color: var(--amber);
+  color: var(--amber);
+}
+.sandbox-tab__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+}
+
+.sandbox-tab__rows {
+  list-style: none;
+  margin: 0;
+  padding: 4px 0;
+}
+.sandbox-tab__row.is-nested {
+  padding-left: 22px;
+}
+.sandbox-tab__row-line {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 10px;
+}
+.sandbox-tab__row.is-selected > .sandbox-tab__row-line {
+  background: var(--tab-active);
+}
+.sandbox-tab__row-line:hover {
+  background: var(--tab-hover);
+}
+.sandbox-tab__row-main {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 4px 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.sandbox-tab__kind {
+  display: inline-flex;
+  color: var(--muted);
+}
+.sandbox-tab__row.is-running .sandbox-tab__kind {
+  color: var(--green);
+}
+.sandbox-tab__text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.sandbox-tab__name,
+.sandbox-tab__sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sandbox-tab__sub,
+.sandbox-tab__muted {
+  color: var(--muted);
+  font-size: 0.9em;
+}
+.sandbox-tab__empty {
+  margin: 0;
+  padding: 8px 10px;
+}
+
+.sandbox-tab__pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--card);
+}
+.sandbox-tab__pane-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--border-subtle, var(--border));
+}
+.sandbox-tab__pane-tabs {
+  display: flex;
+  gap: 2px;
+}
+.sandbox-tab__pane-tab {
+  padding: 4px 10px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+}
+.sandbox-tab__pane-tab.is-active {
+  border-bottom-color: var(--accent);
+  color: var(--fg);
+}
+.sandbox-tab__pane-body {
+  padding: 10px;
+  min-height: 120px;
+}
+.sandbox-tab__facts {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+}
+.sandbox-tab__facts > div {
+  display: flex;
+  gap: 8px;
+}
+.sandbox-tab__facts dt {
+  min-width: 60px;
+  color: var(--muted);
+}
+.sandbox-tab__facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
