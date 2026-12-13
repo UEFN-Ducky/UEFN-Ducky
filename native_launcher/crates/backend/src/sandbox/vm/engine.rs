@@ -105,20 +105,47 @@ fn path_str(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
+/// The Windows machine's private folder, as `windows::data_dir` (`<app data>/vm/podman`).
+pub fn windows_data(paths: &Paths) -> PathBuf {
+    paths.app_data.join("vm").join("podman")
+}
+
+/// `podman.exe` on Windows: the path `windows::ensure_ready` saved in `podman-exe`, else the
+/// tools folder's.
+#[allow(clippy::disallowed_methods)] // one small file
+fn windows_exe(paths: &Paths) -> PathBuf {
+    std::fs::read_to_string(windows_data(paths).join("podman-exe"))
+        .ok()
+        .map(|saved| PathBuf::from(saved.trim()))
+        .filter(|saved| !saved.as_os_str().is_empty())
+        .unwrap_or_else(|| paths.tools_root.join("podman").join("podman.exe"))
+}
+
+/// The machine `windows.rs` builds: its program and moved profile (`windows::machine_env`).
+/// Podman ignores `XDG_CONFIG_HOME` on Windows, so the whole profile moves.
+fn windows_machine_tool(paths: &Paths) -> EngineCmd {
+    let program = windows_exe(paths);
+    let bin = program.parent().map(Path::to_path_buf).unwrap_or_default();
+    EngineCmd { env: super::windows::machine_env(&windows_data(paths), &bin), program, first_args: Vec::new() }
+}
+
+/// Ducky's machine name on `os`: Windows keeps the one `windows.rs` made for this install
+/// (`uefn-ducky-<id>`); Linux and macOS use [`machine_name`] of the data root.
+pub fn machine_for(os: Os, paths: &Paths) -> String {
+    match os {
+        Os::Windows => super::windows::machine_name(&windows_data(paths)),
+        _ => machine_name(&paths.app_data),
+    }
+}
+
 /// How Podman is called on `os` for Ducky's machine `machine`.
 pub fn podman(os: Os, paths: &Paths, machine: &str) -> EngineCmd {
     match os {
         Os::Windows => {
-            let home = path_str(&paths.app_data.join("podman"));
-            EngineCmd {
-                program: paths.tools_root.join("podman").join("podman.exe"),
-                first_args: Vec::new(),
-                env: vec![
-                    ("XDG_CONFIG_HOME".into(), home.clone()),
-                    ("XDG_DATA_HOME".into(), home),
-                    ("CONTAINER_CONNECTION".into(), machine.into()),
-                ],
-            }
+            // Container commands name the machine; `podman machine ...` calls don't.
+            let mut cmd = windows_machine_tool(paths);
+            cmd.env.push(("CONTAINER_CONNECTION".into(), machine.into()));
+            cmd
         }
         Os::Linux => EngineCmd { program: PathBuf::from("podman"), first_args: Vec::new(), env: Vec::new() },
         Os::MacOs => EngineCmd {
@@ -143,11 +170,8 @@ pub fn limactl(paths: &Paths) -> EngineCmd {
 fn machine_tool(os: Os, paths: &Paths, machine: &str) -> EngineCmd {
     match os {
         Os::MacOs => limactl(paths),
-        _ => {
-            let mut cmd = podman(os, paths, machine);
-            cmd.env.retain(|(k, _)| k != "CONTAINER_CONNECTION");
-            cmd
-        }
+        Os::Windows => windows_machine_tool(paths),
+        Os::Linux => podman(os, paths, machine),
     }
 }
 
@@ -420,8 +444,9 @@ pub fn working_containers(ps_json: &str) -> usize {
         .count()
 }
 
-/// Sets the machine up when it is missing (S6.2 Windows, S6.3 macOS register theirs).
-/// The last argument reports the step it is on.
+/// Sets the machine up when it is missing and leaves it running (S6.3 macOS registers its
+/// own; Windows uses `windows::ensure_ready` without one). The last argument reports the
+/// step it is on.
 pub type SetUpHook = Box<dyn Fn(Os, &Paths, &str, &dyn Fn(&str)) -> VmResult<()> + Send + Sync>;
 static SET_UP_HOOK: OnceLock<SetUpHook> = OnceLock::new();
 
@@ -437,9 +462,25 @@ pub struct PodmanDriver {
 }
 
 impl PodmanDriver {
+    pub fn new(os: Os, paths: Paths) -> PodmanDriver {
+        PodmanDriver { os, machine: machine_for(os, &paths), paths }
+    }
+
     pub fn for_this_ducky() -> PodmanDriver {
-        let paths = Paths::this_ducky();
-        PodmanDriver { os: Os::current(), machine: machine_name(&paths.app_data), paths }
+        PodmanDriver::new(Os::current(), Paths::this_ducky())
+    }
+
+    /// `windows::ensure_ready`: the zip, the machine (made once, started when stopped), the
+    /// one-folder mount, the host block, bridges and engine repair. Run on its own small
+    /// runtime: the driver is called from plain threads.
+    fn windows_ready(&self) -> VmResult<()> {
+        let refused = |reason: String| VmError::Refused { reason, fix: "Try again; if it keeps failing, restart the PC.".into() };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| refused(format!("no runtime for the VM: {e}")))?;
+        match rt.block_on(tokio::time::timeout(SETUP_LIMIT, super::windows::ensure_ready())) {
+            Err(_) => Err(VmError::TimedOut { after: SETUP_LIMIT }),
+            Ok(answer) if answer["ok"] == true => Ok(()),
+            Ok(answer) => Err(refused(answer["error"].as_str().unwrap_or("Ducky's Podman machine did not come up").to_string())),
+        }
     }
 
     fn run_tool<S: AsRef<str>>(&self, args: &[S], limit: Duration) -> VmResult<Ran> {
@@ -546,20 +587,12 @@ impl Driver for PodmanDriver {
         }
         match self.os {
             Os::Linux => Ok(()),
-            Os::Windows => {
-                if !podman(self.os, &self.paths, &self.machine).program.is_file() {
-                    return Err(VmError::Refused {
-                        reason: "Ducky's Podman is not downloaded yet".into(),
-                        fix: "Update Ducky, then try again.".into(),
-                    });
-                }
-                let ran = self.run_tool(&["machine", "init", &self.machine], SETUP_LIMIT);
-                self.must("podman machine init", ran)
-            }
+            Os::Windows => self.windows_ready(),
             Os::MacOs => {
+                // `start` with a template makes the instance and starts it.
                 let name = format!("--name={}", self.machine);
-                let ran = self.run_tool(&["create", "--tty=false", &name, "template://podman"], SETUP_LIMIT);
-                self.must("limactl create", ran)
+                let ran = self.run_tool(&["start", "--tty=false", &name, "template://podman"], SETUP_LIMIT);
+                self.must("limactl start", ran)
             }
         }
     }
@@ -567,10 +600,8 @@ impl Driver for PodmanDriver {
     fn start(&self) -> VmResult<()> {
         match self.os {
             Os::Linux => Ok(()),
-            Os::Windows => {
-                let ran = self.run_tool(&["machine", "start", &self.machine], START_LIMIT);
-                self.must("podman machine start", ran)
-            }
+            // Its start also repairs the mount, host block, bridges and engine.
+            Os::Windows => self.windows_ready(),
             Os::MacOs => {
                 let ran = self.run_tool(&["start", "--tty=false", &self.machine], START_LIMIT);
                 self.must("limactl start", ran)
@@ -582,7 +613,7 @@ impl Driver for PodmanDriver {
         match self.os {
             Os::Linux => Ok(()),
             Os::Windows => {
-                let ran = self.run_tool(&["machine", "stop", &self.machine], CALL_LIMIT);
+                let ran = self.run_tool(&["machine", "stop", &self.machine], START_LIMIT);
                 self.must("podman machine stop", ran)
             }
             Os::MacOs => {
@@ -602,7 +633,8 @@ impl Driver for PodmanDriver {
 
     fn set_up_before(&self) -> bool {
         match self.os {
-            Os::Windows => self.paths.app_data.join("podman").is_dir(),
+            // `windows.rs`'s marker that its machine was made: a stat, no process.
+            Os::Windows => super::windows::machine_exists(),
             Os::MacOs => self.paths.lima_home.join(&self.machine).is_dir(),
             // Rootless Podman has no machine to leave running.
             Os::Linux => false,
@@ -772,7 +804,8 @@ impl VmEngine {
                 .name("sandbox-vm-ready".into())
                 .spawn(move || {
                     let out = match job {
-                        Job::SettingUp => me.driver.set_up(&|step| me.set_progress(step)).and_then(|()| me.driver.start()),
+                        // Set-up leaves the machine running.
+                        Job::SettingUp => me.driver.set_up(&|step| me.set_progress(step)),
                         _ => me.driver.start(),
                     };
                     if out.is_ok() {
@@ -885,13 +918,13 @@ pub(crate) mod tests {
     #[test]
     fn podman_is_called_the_right_way_per_os() {
         let p = paths();
-        let win = podman(Os::Windows, &p, "ducky-1");
-        assert_eq!(win.program, p.tools_root.join("podman").join("podman.exe"));
+        let win = podman(Os::Windows, &p, "uefn-ducky-1a2b3c4d");
+        assert_eq!(win.program, p.tools_root.join("podman").join("podman.exe"), "no saved podman-exe: the tools folder's");
         assert!(win.first_args.is_empty());
-        let home = path_str(&p.app_data.join("podman"));
-        assert!(win.env.contains(&("XDG_CONFIG_HOME".into(), home.clone())));
-        assert!(win.env.contains(&("XDG_DATA_HOME".into(), home)));
-        assert!(win.env.contains(&("CONTAINER_CONNECTION".into(), "ducky-1".into())));
+        let home = path_str(&windows_data(&p).join("home"));
+        assert!(win.env.contains(&("USERPROFILE".into(), home)));
+        assert!(!win.env.iter().any(|(k, _)| k == "XDG_CONFIG_HOME"), "Podman ignores it on Windows");
+        assert!(win.env.contains(&("CONTAINER_CONNECTION".into(), "uefn-ducky-1a2b3c4d".into())));
 
         let linux = podman(Os::Linux, &p, "ducky-1");
         assert_eq!(linux.program, PathBuf::from("podman"));
@@ -906,20 +939,24 @@ pub(crate) mod tests {
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args, ["shell", "ducky-1", "podman", "ps", "--all"]);
         // `podman machine ...` must not name a connection.
-        assert!(!machine_tool(Os::Windows, &p, "ducky-1").env.iter().any(|(k, _)| k == "CONTAINER_CONNECTION"));
+        assert!(!machine_tool(Os::Windows, &p, "uefn-ducky-1a2b3c4d").env.iter().any(|(k, _)| k == "CONTAINER_CONNECTION"));
     }
 
     #[test]
     fn podman_never_gets_a_sandbox_environment() {
         let p = paths();
-        let allowed = ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "CONTAINER_CONNECTION", "LIMA_HOME"];
+        // Windows: the moved profile `windows::machine_env` builds (PATH is Ducky's own plus
+        // Podman, OpenSSH and System32).
+        let allowed = ["USERPROFILE", "HOME", "APPDATA", "XDG_DATA_HOME", "TEMP", "TMP", "PATH", "CONTAINER_CONNECTION", "LIMA_HOME"];
         for os in [Os::Windows, Os::Linux, Os::MacOs] {
             let cmd = podman(os, &p, "ducky-1").command(&["info"]);
             for (k, v) in cmd.get_envs() {
                 let k = k.to_string_lossy();
                 assert!(allowed.contains(&k.as_ref()), "{os:?} sets {k}");
                 let v = v.map(|v| v.to_string_lossy().into_owned()).unwrap_or_default();
-                assert!(!v.contains("sandboxes"), "{os:?} {k} points into a sandbox: {v}");
+                if k != "PATH" {
+                    assert!(!v.contains("sandboxes"), "{os:?} {k} points into a sandbox: {v}");
+                }
             }
             assert!(cmd.get_current_dir().is_none());
         }
@@ -933,6 +970,40 @@ pub(crate) mod tests {
         assert!(person.starts_with("ducky-") && person.len() == "ducky-".len() + 12);
         assert_eq!(person, machine_name(Path::new("C:/Users/a/AppData/Local/UEFN-Ducky/")));
         assert_eq!(person, machine_name(Path::new("C:\\Users\\a\\AppData\\Local\\UEFN-Ducky")));
+    }
+
+    #[test]
+    fn on_windows_the_engine_uses_the_machine_windows_rs_made() {
+        let root = std::env::temp_dir().join(format!("ducky-engine-win-{}", crate::api::uuid4()));
+        let p = Paths { tools_root: root.join("tools"), app_data: root.join("data"), lima_home: root.join("lima") };
+        let data = windows_data(&p);
+        // windows.rs names the machine once per install and saves where its podman.exe is.
+        let name = super::super::windows::machine_name(&data);
+        let exe = root.join("zip").join("usr").join("bin").join("podman.exe");
+        std::fs::write(data.join("podman-exe"), exe.to_string_lossy().as_bytes()).unwrap();
+
+        let driver = PodmanDriver::new(Os::Windows, p.clone());
+        assert_eq!(driver.machine, name);
+        assert!(name.starts_with("uefn-ducky-"));
+        let bin = exe.parent().unwrap();
+        let tool = machine_tool(Os::Windows, &p, &driver.machine);
+        assert_eq!(tool.program, exe);
+        assert_eq!(tool.env, super::super::windows::machine_env(&data, bin));
+        let run = podman(Os::Windows, &p, &driver.machine);
+        assert_eq!(run.program, exe);
+        let args = vec!["ps".to_string()];
+        assert_eq!(run.env, super::super::windows::call_env(&super::super::windows::machine_env(&data, bin), &name, &args));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn linux_and_macos_names_are_unchanged() {
+        let p = paths();
+        for os in [Os::Linux, Os::MacOs] {
+            let driver = PodmanDriver::new(os, p.clone());
+            assert_eq!(driver.machine, machine_name(&p.app_data));
+            assert!(driver.machine.starts_with("ducky-"));
+        }
     }
 
     fn win(machines: &str, info_ok: bool) -> Probes {
@@ -1023,7 +1094,8 @@ pub(crate) mod tests {
             progress("downloading Podman");
             std::thread::sleep(self.slow);
             self.set_up.fetch_add(1, Ordering::SeqCst);
-            self.state.lock().unwrap().0 = true;
+            // Set-up leaves the machine running.
+            *self.state.lock().unwrap() = (true, true);
             Ok(())
         }
         fn start(&self) -> VmResult<()> {
@@ -1096,7 +1168,7 @@ pub(crate) mod tests {
             assert_eq!(c.join().unwrap(), Ok(()));
         }
         assert_eq!(fake.set_up.load(Ordering::SeqCst), 1);
-        assert_eq!(fake.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 0, "set-up already started it");
         assert_eq!(e.ensure_ready(), Ok(()));
         assert_eq!(fake.set_up.load(Ordering::SeqCst), 1);
     }
