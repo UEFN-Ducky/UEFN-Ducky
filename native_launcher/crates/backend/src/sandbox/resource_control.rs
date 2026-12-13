@@ -304,34 +304,144 @@ pub fn connect_sources(sources: Sources) {
     watchdog::wake();
 }
 
-const NO_VM: &str = "The Linux VM isn't connected yet.";
-
-fn no_rows() -> Vec<Watched> {
-    Vec::new()
-}
-fn no_limit_rows(_: &str) -> Vec<Row> {
-    Vec::new()
-}
-fn no_keep(_: &str, _: &str, _: u64, _: f64) -> Result<(), String> {
-    Err(NO_VM.into())
-}
-fn no_podman(_: &[String]) -> Result<(), String> {
-    Err(NO_VM.into())
-}
-fn no_cgroup(_: &str) -> Result<(String, String), String> {
-    Err(NO_VM.into())
-}
-
-/// What the monitor reads until [`connect_sources`]: service rows from the shared
-/// inventory's cache (no engine call); nothing yet for the fields no owner fills.
+/// What the monitor reads until [`connect_sources`]: the shared inventory's cached rows with
+/// the caps kept here merged in, open sandbox terminals, and the VM's quiet `podman` and
+/// cgroup read (neither wakes a sleeping machine).
 pub const DEFAULT_SOURCES: Sources = Sources {
-    watched: no_rows,
-    limit_rows: no_limit_rows,
-    keep: no_keep,
-    podman: no_podman,
-    cgroup: no_cgroup,
-    services: super::inventory::services,
+    watched: live_watched,
+    limit_rows: live_limit_rows,
+    keep: keep_cap,
+    podman: super::vm::podman_quiet,
+    cgroup: super::vm::cgroup_caps,
+    services: live_services,
 };
+
+/// Caps kept for non-app rows, by (chat, row name) and (chat, container): MB and cores.
+// ponytail: in memory, so a restart forgets them (the OS-held cgroup keeps a live container's
+// cap); a stack manifest / container record that keeps them is the upgrade.
+static CAPS: LazyLock<Mutex<HashMap<(String, String), (u64, f64)>>> = LazyLock::new(Mutex::default);
+
+fn kept(chat: &str, key: &str) -> Option<(u64, f64)> {
+    CAPS.lock().unwrap_or_else(|p| p.into_inner()).get(&(chat.to_string(), key.to_string())).copied()
+}
+
+fn store_cap(chat: &str, name: &str, container: Option<&str>, memory_mb: u64, cpus: f64) {
+    let mut caps = CAPS.lock().unwrap_or_else(|p| p.into_inner());
+    for key in std::iter::once(name).chain(container) {
+        caps.insert((chat.to_string(), key.to_string()), (memory_mb, cpus));
+    }
+}
+
+/// `Sources.keep`: one of the chat's own rows in the inventory's cache, else refused.
+fn keep_cap(chat: &str, name: &str, memory_mb: u64, cpus: f64) -> Result<(), String> {
+    let rows = super::inventory::limit_rows(chat);
+    let row = rows.iter().find(|r| r.name == name).ok_or_else(|| format!("not_found: no row {name} in this chat."))?;
+    store_cap(chat, name, row.container.as_deref(), memory_mb, cpus);
+    watchdog::wake();
+    Ok(())
+}
+
+/// The OS holds each container's own cap at this level (else the watchdog does).
+fn os_holds_each(level: CapsLevel) -> bool {
+    !caps::watchdog_holds(level).0
+}
+
+/// A cached watched row with what the cache can't know: its kept cap (a group's is the sum
+/// of its containers', when each has one) and who holds it.
+fn with_limit(mut w: Watched, level: CapsLevel, kept: impl Fn(&str, &str) -> Option<(u64, f64)>) -> Watched {
+    let chat = w.target.sandbox.clone();
+    let parts: Option<Vec<(u64, f64)>> = match &w.target.measure {
+        Measure::Containers(names) if !names.is_empty() => names.iter().map(|c| kept(&chat, c)).collect(),
+        _ => None,
+    };
+    let cap = parts.map(|p| p.iter().fold((0, 0.0), |(m, c), (mb, cpus)| (m + mb, c + cpus))).or_else(|| kept(&chat, &w.target.name));
+    if let Some((mb, cpus)) = cap {
+        w.target.limit_mb = Some(mb);
+        w.cpus = Some(cpus).filter(|c| *c > 0.0);
+    }
+    w.held_by_os = matches!(w.target.measure, Measure::Containers(_)) && os_holds_each(level);
+    w
+}
+
+/// A sandbox terminal as a watched row: its shell and what it runs.
+fn terminal_row(chat: &str, session: &str, shell_pid: i64) -> Watched {
+    Watched {
+        target: Target { name: format!("{chat}/terminal-{session}"), kind: "terminal".into(), sandbox: chat.into(), measure: Measure::Tree(shell_pid), limit_mb: None },
+        kind: Kind::Terminal,
+        cpus: None,
+        held_by_os: false,
+    }
+}
+
+/// Every open terminal whose folder is inside its chat's sandbox.
+fn terminal_rows() -> Vec<Watched> {
+    let manager = &crate::terminals::manager::MANAGER;
+    manager
+        .list()
+        .into_iter()
+        .filter_map(|t| {
+            let (id, chat, cwd) = (t["session_id"].as_str()?, t["conv_id"].as_str()?, t["cwd"].as_str()?);
+            if chat.is_empty() || t["alive"] == false {
+                return None;
+            }
+            let sandbox = super::paths::sandbox_dir(chat, false).ok()?;
+            if !super::teardown::is_chats(cwd, &sandbox) {
+                return None;
+            }
+            let pid = manager.get(id)?.pid;
+            (pid > 0).then(|| terminal_row(chat, id, i64::from(pid)))
+        })
+        .collect()
+}
+
+fn live_watched() -> Vec<Watched> {
+    let level = caps_level();
+    let mut rows: Vec<Watched> = super::inventory::watched().into_iter().map(|w| with_limit(w, level, kept)).collect();
+    rows.extend(terminal_rows());
+    rows
+}
+
+/// A cached limits row with its cap (kept here, else its cgroup, else its budget), its use
+/// from the meter's last point, and who holds it.
+fn with_caps(
+    mut r: Row,
+    chat: &str,
+    level: CapsLevel,
+    b: Budgets,
+    kept: impl Fn(&str, &str) -> Option<(u64, f64)>,
+    cgroup: impl Fn(&str) -> (Option<u64>, Option<f64>),
+    usage: impl Fn(&str) -> (f64, u64),
+) -> Row {
+    let budget = if r.kind == RowKind::Cluster { b.clusters } else { b.containers };
+    let (mb, cpus) = match kept(chat, &r.name) {
+        Some((mb, cpus)) => (Some(mb), Some(cpus)),
+        None => r.container.as_deref().map_or((None, None), &cgroup),
+    };
+    r.memory_mb = mb.unwrap_or(budget.memory_mb);
+    r.cpus = cpus.unwrap_or(f64::from(budget.cpus));
+    let by_name = usage(&r.name).1;
+    r.used_mb = if by_name > 0 { by_name } else { r.container.as_deref().map_or(0, |c| usage(c).1) };
+    r.held_by = if os_holds_each(level) { HeldBy::Os } else { HeldBy::Ducky };
+    r
+}
+
+fn live_limit_rows(chat: &str) -> Vec<Row> {
+    let (level, b) = (caps_level(), budgets());
+    let cgroup = |c: &str| (sources().cgroup)(c).map_or((None, None), |(m, cpu)| limits::parse_cgroup(&m, &cpu));
+    super::inventory::limit_rows(chat).into_iter().map(|r| with_caps(r, chat, level, b, kept, cgroup, usage_now)).collect()
+}
+
+/// A service with its kept cap, by its container (`row`) or its `project/service` row.
+fn with_service_cap(mut s: Service, kept: impl Fn(&str, &str) -> Option<(u64, f64)>) -> Service {
+    if let Some((mb, cpus)) = kept(&s.owner, &s.row).or_else(|| kept(&s.owner, &format!("{}/{}", s.project, s.service))) {
+        (s.memory_mb, s.cpus) = (mb, cpus);
+    }
+    s
+}
+
+fn live_services() -> Vec<Service> {
+    super::inventory::services().into_iter().map(|s| with_service_cap(s, kept)).collect()
+}
 
 fn sources() -> Sources {
     SOURCES.get().copied().unwrap_or(DEFAULT_SOURCES)
@@ -692,10 +802,10 @@ mod tests {
         let s = pc(16, Some(8), CapsLevel::Watched);
         // The machine sleeps: the look has no containers, however long it lasts.
         assert!(ticks(&mut Watchdog::default(), 10, &look(false, &[]), &rows, &s).is_empty());
-        // Nothing connected: limits on a container are refused with the reason, not run.
+        // No running VM: limits on a container are refused with a sentence, nothing started.
         let host = limits_host("sleeping-chat");
-        assert_eq!(host.podman(&["ps".into()]), Err(NO_VM.into()));
-        assert_eq!(host.cgroup("db"), Err(NO_VM.into()));
+        assert!(host.podman(&["--ducky-no-such-flag".into()]).is_err());
+        assert!(host.cgroup("-not-a-container").is_err());
     }
 
     #[test]
@@ -769,7 +879,7 @@ mod tests {
         let gone = ChatLimits { chat: "chat-c".into(), apps: fake_apps, set_caps: |_, _, _, _| None };
         assert_eq!(gone.keep("vite", 1024, 1.0), Err("vite is no longer running.".into()));
         let none = ChatLimits { chat: "empty".into(), apps: fake_apps, set_caps: fake_set };
-        assert_eq!(none.keep("db", 1024, 1.0), Err(NO_VM.into()));
+        assert!(none.keep("db", 1024, 1.0).unwrap_err().starts_with("not_found:"));
     }
 
     #[test]
@@ -862,17 +972,81 @@ mod tests {
     }
 
     #[test]
-    fn the_default_sources_read_services_from_the_inventory() {
-        let inventory: fn() -> Vec<Service> = crate::sandbox::inventory::services;
-        assert_eq!(DEFAULT_SOURCES.services as usize, inventory as usize);
+    fn the_default_sources_are_all_real() {
+        let d = DEFAULT_SOURCES;
+        let podman: fn(&[String]) -> Result<(), String> = crate::sandbox::vm::podman_quiet;
+        let cgroup: fn(&str) -> Result<(String, String), String> = crate::sandbox::vm::cgroup_caps;
+        assert_eq!(d.podman as usize, podman as usize);
+        assert_eq!(d.cgroup as usize, cgroup as usize);
+        assert_eq!(d.watched as usize, (live_watched as fn() -> Vec<Watched>) as usize);
+        assert_eq!(d.limit_rows as usize, (live_limit_rows as fn(&str) -> Vec<Row>) as usize);
+        assert_eq!(d.keep as usize, (keep_cap as fn(&str, &str, u64, f64) -> Result<(), String>) as usize);
+        assert_eq!(d.services as usize, (live_services as fn() -> Vec<Service>) as usize);
         // Nothing calls connect_sources in tests: the monitor reads the default.
-        assert_eq!(sources().services as usize, inventory as usize);
-        // A cold cache: no rows, and nothing probed.
-        assert!((sources().services)().is_empty());
-        // The fields no owner fills yet answer plainly, never with made-up rows.
-        assert!((DEFAULT_SOURCES.watched)().is_empty() && (DEFAULT_SOURCES.limit_rows)("c").is_empty());
-        assert_eq!((DEFAULT_SOURCES.podman)(&[]), Err(NO_VM.into()));
-        assert_eq!((DEFAULT_SOURCES.keep)("c", "db", 512, 1.0), Err(NO_VM.into()));
+        assert_eq!(sources().watched as usize, d.watched as usize);
+        // Each reads the shared inventory (source check: no stub left).
+        let src = include_str!("resource_control.rs");
+        // (Split so these literals don't match themselves.)
+        for read in ["watched()", "limit_rows(chat)", "services()"] {
+            assert!(src.contains(&["super::inventory::", read].concat()), "{read}");
+        }
+        assert!(!["rows", "keep", "podman"].iter().any(|stub| src.contains(&["fn no_", stub].concat())));
+        // A cold cache: no rows, nothing probed; a cap for a row it doesn't know is refused.
+        assert!((d.services)().is_empty() && (d.limit_rows)("cold-chat").is_empty());
+        assert!((d.keep)("cold-chat", "db", 512, 1.0).unwrap_err().starts_with("not_found:"));
+    }
+
+    #[test]
+    fn a_service_row_carries_its_cap() {
+        store_cap("svc-c1", "shop/web", Some("ducky-c1-web"), 512, 0.5);
+        let s = Service { owner: "svc-c1".into(), project: "shop".into(), service: "web".into(), row: "ducky-c1-web".into(), running: true, up_secs: 90, ..Service::default() };
+        let s = with_service_cap(s, kept);
+        assert_eq!((s.memory_mb, s.cpus), (512, 0.5));
+        // Its baseline saves the real cap.
+        let saved = pass_at(&mut Baselines::default(), &[s], &[("ducky-c1-web", 200)], Instant::now());
+        assert_eq!((saved[0].1.spec.memory_mb, saved[0].1.spec.cpus), (512, 0.5));
+        // Found by its project/service name too; another chat's cap never applies.
+        store_cap("svc-c1", "shop/api", None, 256, 1.0);
+        let api = Service { owner: "svc-c1".into(), project: "shop".into(), service: "api".into(), row: "ducky-c1-api".into(), ..Service::default() };
+        assert_eq!(with_service_cap(api.clone(), kept).memory_mb, 256);
+        assert_eq!(with_service_cap(Service { owner: "svc-c2".into(), ..api }, kept).memory_mb, 0);
+    }
+
+    fn group(chat: &str, name: &str, containers: &[&str]) -> Watched {
+        Watched {
+            target: Target { name: name.into(), kind: "stack".into(), sandbox: chat.into(), measure: Measure::Containers(containers.iter().map(|c| c.to_string()).collect()), limit_mb: None },
+            kind: Kind::Container,
+            cpus: None,
+            held_by_os: false,
+        }
+    }
+
+    #[test]
+    fn a_watched_row_carries_its_limit_and_holder() {
+        store_cap("w-c1", "shop/web", Some("ducky-c1-web"), 512, 1.0);
+        let web = with_limit(group("w-c1", "shop", &["ducky-c1-web"]), CapsLevel::Total, kept);
+        assert_eq!((web.target.limit_mb, web.cpus, web.held_by_os), (Some(512), Some(1.0), true));
+        // `each` holds every cap in the OS too; `watched` leaves them to Ducky.
+        assert!(with_limit(group("w-c1", "shop", &["ducky-c1-web"]), CapsLevel::Each, kept).held_by_os);
+        assert!(!with_limit(group("w-c1", "shop", &["ducky-c1-web"]), CapsLevel::Watched, kept).held_by_os);
+        // A stack: the sum when each container has one, else no limit.
+        store_cap("w-c1", "shop/db", Some("ducky-c1-db"), 256, 0.5);
+        let both = with_limit(group("w-c1", "shop", &["ducky-c1-web", "ducky-c1-db"]), CapsLevel::Total, kept);
+        assert_eq!((both.target.limit_mb, both.cpus), (Some(768), Some(1.5)));
+        assert_eq!(with_limit(group("w-c1", "shop", &["ducky-c1-web", "ducky-c1-x"]), CapsLevel::Total, kept).target.limit_mb, None);
+        // A terminal is a process tree, held by Ducky.
+        let t = terminal_row("w-c1", "abc", 4242);
+        assert_eq!((t.kind, &t.target.measure, t.target.name.as_str(), t.held_by_os), (Kind::Terminal, &Measure::Tree(4242), "w-c1/terminal-abc", false));
+        // A limits row: kept cap first, else its cgroup, else its budget; use from the meter.
+        let cached = |name: &str, container: &str| Row { name: name.into(), kind: RowKind::Service, memory_mb: 0, cpus: 0.0, used_mb: 0, held_by: HeldBy::Ducky, container: Some(container.into()) };
+        let cgroup = |c: &str| if c == "ducky-c1-db2" { (Some(300), Some(0.75)) } else { (None, None) };
+        let usage = |n: &str| if n == "ducky-c1-web" { (5.0, 120) } else { (0.0, 0) };
+        let r = with_caps(cached("shop/web", "ducky-c1-web"), "w-c1", CapsLevel::Each, BUDGETS, kept, cgroup, usage);
+        assert_eq!((r.memory_mb, r.cpus, r.used_mb, r.held_by), (512, 1.0, 120, HeldBy::Os));
+        let r = with_caps(cached("shop/db2", "ducky-c1-db2"), "w-c1", CapsLevel::Watched, BUDGETS, kept, cgroup, usage);
+        assert_eq!((r.memory_mb, r.cpus, r.held_by), (300, 0.75, HeldBy::Ducky));
+        let r = with_caps(cached("shop/new", "ducky-c1-new"), "w-c1", CapsLevel::Total, BUDGETS, kept, cgroup, usage);
+        assert_eq!((r.memory_mb, r.cpus), (8192, 8.0), "no cap of its own: the containers budget");
     }
 
     #[test]
