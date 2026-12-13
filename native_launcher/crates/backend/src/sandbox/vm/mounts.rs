@@ -196,7 +196,8 @@ mod tests {
         let second = sandbox.join("work").join("wt2");
         run_git(&["worktree", "add", "-q", "--detach", &second.to_string_lossy(), "HEAD"], &repo);
         record_rows(&sandbox, &[(&repo, &tree), (&repo, &second)]);
-        let got = guests(&git_mounts(&sandbox));
+        let mounts = git_mounts(&sandbox);
+        let got = guests(&mounts);
         assert_eq!(got.iter().filter(|(_, ro)| *ro).count(), 1, "{got:?}");
         assert!(got.iter().all(|(guest, _)| guest.starts_with("/repo-git/0")), "{got:?}");
         assert!(got.contains(&("/repo-git/0/worktrees/wt", false)) && got.contains(&("/repo-git/0/worktrees/wt2", false)), "{got:?}");

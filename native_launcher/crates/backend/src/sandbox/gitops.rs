@@ -292,6 +292,8 @@ pub async fn worktree(api: &Arc<Api>, conv_id: &str, repo_path: &str, commit: &s
     keep_line_endings(&repo).await;
     let source = if copy_from.is_empty() { repo.clone() } else { known_repo(api, copy_from).await? };
     let (box_dir, repo_text, target_text) = (sandbox.clone(), repo.to_string_lossy().into_owned(), target.to_string_lossy().into_owned());
+    // The copy closure below takes `target` and these texts; the answer needs its own.
+    let (answer_repo, answer_path) = (repo_text.clone(), target_text.clone());
     let (copy, sha_kept) = (copy.to_vec(), sha.clone());
     let (copied, missing) = blocking(move || {
         let mut rows = records(&box_dir);
@@ -302,8 +304,7 @@ pub async fn worktree(api: &Arc<Api>, conv_id: &str, repo_path: &str, commit: &s
         (copied, missing)
     })
     .await?;
-    let (repo_text, target_text) = (repo.to_string_lossy().into_owned(), target.to_string_lossy().into_owned());
-    blocking(move || worktree_answer(&sandbox, &repo_text, &target_text, &sha, copied, missing)).await
+    blocking(move || worktree_answer(&sandbox, &answer_repo, &answer_path, &sha, copied, missing)).await
 }
 
 /// How a walled worktree reaches newer commits and publishes its own (S3.10).
