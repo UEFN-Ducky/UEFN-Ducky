@@ -127,6 +127,25 @@ impl Probe for PodmanProbe {
     }
 }
 
+static SHARED: std::sync::OnceLock<Arc<Inventory>> = std::sync::OnceLock::new();
+
+/// The one inventory production reads (logs, rows, overview, the container shell). Built on
+/// the first call from `vm::production()`. No engine on this PC: None, and a later call tries
+/// again. Building starts nothing: no engine call, no thread, no timer.
+pub fn shared() -> Option<Arc<Inventory>> {
+    shared_in(&SHARED, vm::production)
+}
+
+fn shared_in(slot: &std::sync::OnceLock<Arc<Inventory>>, engine: impl FnOnce() -> Option<Box<dyn vm::Engine>>) -> Option<Arc<Inventory>> {
+    if let Some(inv) = slot.get() {
+        return Some(inv.clone());
+    }
+    let engine: Arc<dyn vm::Engine> = Arc::from(engine()?);
+    // The install-wide owner `vm::guest` uses for its own podman calls.
+    let probe = Arc::new(PodmanProbe::new(engine, vm::OwnerKey::new("ducky", "box")));
+    Some(slot.get_or_init(|| Inventory::new(probe, KINDS, system_clock())).clone())
+}
+
 /// True when the engine answers without being started.
 pub fn awake(state: &EngineState) -> bool {
     matches!(state, EngineState::Ready | EngineState::Starting)
@@ -512,6 +531,38 @@ pub(crate) mod tests {
             assert_eq!(probe.calls(), KINDS.len(), "one call per kind for {n} rows");
             assert!(inv.snapshot("service").unwrap().live);
         }
+    }
+
+    #[test]
+    fn shared_gives_the_same_instance_twice() {
+        let slot = std::sync::OnceLock::new();
+        let built = AtomicUsize::new(0);
+        let make = || {
+            built.fetch_add(1, Ordering::SeqCst);
+            Some(Box::new(vm::FakeEngine::ready()) as Box<dyn vm::Engine>)
+        };
+        let a = shared_in(&slot, make).unwrap();
+        let b = shared_in(&slot, make).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(built.load(Ordering::SeqCst), 1, "the engine is fetched once");
+    }
+
+    #[test]
+    fn shared_is_none_without_an_engine_and_starts_nothing() {
+        let slot = std::sync::OnceLock::new();
+        let asked = AtomicUsize::new(0);
+        let none = || {
+            asked.fetch_add(1, Ordering::SeqCst);
+            None
+        };
+        assert!(shared_in(&slot, none).is_none());
+        assert!(shared_in(&slot, none).is_none());
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "a later call tries again");
+        assert!(slot.get().is_none(), "nothing built");
+        // Built with an engine: nothing was asked of it (no listing, no state read yet).
+        let inv = shared_in(&slot, || Some(Box::new(vm::FakeEngine::sleeping()) as Box<dyn vm::Engine>)).unwrap();
+        let snap = inv.snapshot("service").unwrap();
+        assert!(!snap.known && snap.revision == 0 && snap.last_seen_ms.is_none());
     }
 
     #[test]
