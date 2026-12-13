@@ -66,6 +66,7 @@ pub fn tools() -> HashMap<&'static str, Run> {
         sandbox_k8s,
         sandbox_k8s_load,
         sandbox_k8s_stop,
+        sandbox_os,
     });
     all
 }
@@ -986,6 +987,58 @@ async fn sandbox_k8s_stop(args: Value, who: Value) -> Value {
     reply(&args, &cluster::MACHINE.stop_cluster(&owner, retained).await)
 }
 
+// ── the sandbox's OS (`vm::image::BOX_OSES`, `walls::level::choose_os`) ─────────────────────
+
+fn os_choices() -> Vec<Value> {
+    super::vm::image::BOX_OSES.iter().map(|os| json!({"id": os.id, "label": os.label})).collect()
+}
+
+/// The id to save for `os`: `""` for this PC's own OS (`""` or `"pc"`), else a box OS id.
+fn os_choice(os: &str) -> Result<(&'static str, &'static str), Value> {
+    match os {
+        "" | "pc" => Ok(("", "this PC's own OS")),
+        id => super::vm::image::BOX_OSES.iter().find(|o| o.id == id).map(|o| (o.id, o.label)).ok_or_else(|| {
+            let ids: Vec<&str> = super::vm::image::BOX_OSES.iter().map(|o| o.id).collect();
+            json!({"ok": false, "code": "bad_request", "error": format!("No sandbox OS {id:?}: choose one of {}, or \"pc\" for this PC's own OS.", ids.join(", ")), "choices": os_choices()})
+        }),
+    }
+}
+
+/// `sandbox_os(os)`: without `os` the chat's choice and the choices (a read, no card); with
+/// it, the Allow card (a box and the native walls have different network rules), then the
+/// choice is saved. Starts nothing: the next command runs in the new OS.
+async fn sandbox_os(args: Value, who: Value) -> Value {
+    let me = match changer(&args, &who) {
+        Ok(me) => me,
+        Err(no) => return reply(&args, &no),
+    };
+    let Some(os) = args.get("os").filter(|v| !v.is_null()) else {
+        let chat = me.chat.clone();
+        let now = tokio::task::spawn_blocking(move || super::walls::level::chosen_os(&chat)).await.unwrap_or_default();
+        return reply(&args, &json!({"ok": true, "os": now, "choices": os_choices()}));
+    };
+    let (id, label) = match os_choice(os.as_str().unwrap_or("?").trim()) {
+        Ok(it) => it,
+        Err(no) => return reply(&args, &no),
+    };
+    let why = approved(&who, &format!("Move this sandbox to {label}"), "Its network rules change with it; files in work stay.").await;
+    if !why.is_empty() {
+        return refused(&args, why);
+    }
+    let chat = me.chat.clone();
+    let saved = tokio::task::spawn_blocking(move || super::walls::level::choose_os(&chat, id)).await;
+    let out = match saved {
+        Ok(Ok(())) => json!({
+            "ok": true,
+            "os": id,
+            "note": format!("The next command runs in {label}. Files in work stay; programs installed in the old box are gone."),
+        }),
+        Ok(Err(why)) => json!({"ok": false, "error": why}),
+        Err(_) => agent_reads::failed("Saving the OS stopped unexpectedly.", "internal"),
+    };
+    reply(&args, &out)
+}
+
 /// `sandbox_stack_logs(name, service="", lines=200)`: a read, no card.
 async fn sandbox_stack_logs(args: Value, who: Value) -> Value {
     stack_tool(args, who, None, |ctx, a| {
@@ -1039,6 +1092,37 @@ mod tests {
             assert_eq!(out["code"], "untrusted_caller", "{name}: {out}");
             assert!(!out.to_string().contains("other"), "{name}");
         }
+    }
+
+    #[test]
+    fn sandbox_os_is_listed() {
+        assert!(super::tools().contains_key("sandbox_os"));
+    }
+
+    #[tokio::test]
+    async fn sandbox_os_reads_without_a_card() {
+        // No window in tests: a card would refuse, so an ok answer means none was shown.
+        let out = said(super::tools()["sandbox_os"](json!({}), json!({"conv_id": A_CHAT})).await);
+        assert_eq!(out["ok"], true, "{out}");
+        assert!(out["os"].is_string());
+        let ids: Vec<&str> = out["choices"].as_array().unwrap().iter().filter_map(|c| c["id"].as_str()).collect();
+        assert!(ids.contains(&"ubuntu") && ids.contains(&"debian"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn sandbox_os_refuses_a_spoofed_conv_id() {
+        let out = said(super::tools()["sandbox_os"](json!({"os": "ubuntu", "conv_id": "other"}), json!({"conv_id": A_CHAT})).await);
+        assert_eq!(out["code"], "untrusted_caller", "{out}");
+    }
+
+    #[tokio::test]
+    async fn sandbox_os_refuses_an_unknown_os_with_the_choices() {
+        let out = said(super::tools()["sandbox_os"](json!({"os": "windows95"}), json!({"conv_id": A_CHAT})).await);
+        assert_eq!(out["code"], "bad_request", "{out}");
+        assert!(out["error"].as_str().unwrap().contains("ubuntu"), "{out}");
+        assert!(!out["choices"].as_array().unwrap().is_empty());
+        assert_eq!(super::os_choice("pc").unwrap().0, "");
+        assert_eq!(super::os_choice("").unwrap().0, "", "\"\" is this PC, not Debian");
     }
 
     #[test]
@@ -1099,7 +1183,7 @@ mod tests {
         for name in super::tools().keys() {
             assert!(crate::tools::listing(name).is_some(), "{name} is not in tool_contract.json");
         }
-        assert_eq!(super::tools().len(), 33);
+        assert_eq!(super::tools().len(), 34);
         assert!(super::planned_tools().is_empty());
     }
 
