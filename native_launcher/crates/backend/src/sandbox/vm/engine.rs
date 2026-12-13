@@ -393,13 +393,36 @@ pub fn run_limited(mut cmd: Command, limit: Duration) -> VmResult<Ran> {
 /// The side effects the engine needs. `PodmanDriver` runs the real commands; tests fake it.
 pub trait Driver: Send + Sync {
     fn probe(&self) -> Probes;
-    fn set_up(&self) -> VmResult<()>;
+    /// `progress` names the step it is on ('downloading Podman', 'making the machine'...).
+    fn set_up(&self, progress: &dyn Fn(&str)) -> VmResult<()>;
     fn start(&self) -> VmResult<()>;
     fn stop(&self) -> VmResult<()>;
+    /// `podman ps --format json`: the running containers.
+    fn containers(&self) -> VmResult<String>;
+    /// Ducky's Podman or Lima folder exists. A file check: never runs a program.
+    fn set_up_before(&self) -> bool;
+}
+
+/// Running containers in a `podman ps --format json` answer that are not idle boxes. A box
+/// (`sleep infinity`, label `ducky.box` or a `ducky-box` name, as `rows::parse_ps`) waits
+/// for work and never counts as use; a stack, cluster or image run does.
+pub fn working_containers(ps_json: &str) -> usize {
+    let Ok(Value::Array(list)) = serde_json::from_str::<Value>(ps_json.trim()) else {
+        return 0;
+    };
+    list.iter()
+        .filter(|c| c["State"].as_str().is_none_or(|s| s.eq_ignore_ascii_case("running")))
+        .filter(|c| {
+            let boxed = c["Labels"]["ducky.box"].as_str().is_some_and(|v| !v.is_empty());
+            let named = c["Names"].as_array().into_iter().flatten().any(|n| n.as_str().is_some_and(|n| n.starts_with("ducky-box")));
+            !boxed && !named
+        })
+        .count()
 }
 
 /// Sets the machine up when it is missing (S6.2 Windows, S6.3 macOS register theirs).
-pub type SetUpHook = Box<dyn Fn(Os, &Paths, &str) -> VmResult<()> + Send + Sync>;
+/// The last argument reports the step it is on.
+pub type SetUpHook = Box<dyn Fn(Os, &Paths, &str, &dyn Fn(&str)) -> VmResult<()> + Send + Sync>;
 static SET_UP_HOOK: OnceLock<SetUpHook> = OnceLock::new();
 
 /// Replace the built-in setup (download, image, provisioning). First registration wins.
@@ -514,9 +537,12 @@ impl Driver for PodmanDriver {
         p
     }
 
-    fn set_up(&self) -> VmResult<()> {
+    fn set_up(&self, progress: &dyn Fn(&str)) -> VmResult<()> {
         if let Some(hook) = SET_UP_HOOK.get() {
-            return hook(self.os, &self.paths, &self.machine);
+            return hook(self.os, &self.paths, &self.machine, progress);
+        }
+        if self.os != Os::Linux {
+            progress("making the machine");
         }
         match self.os {
             Os::Linux => Ok(()),
@@ -565,6 +591,23 @@ impl Driver for PodmanDriver {
             }
         }
     }
+
+    fn containers(&self) -> VmResult<String> {
+        let cmd = podman(self.os, &self.paths, &self.machine).command(&["ps", "--format", "json"]);
+        match run_limited(cmd, CALL_LIMIT)? {
+            Ran { ok: true, stdout, .. } => Ok(stdout),
+            Ran { stderr, .. } => Err(VmError::Refused { reason: format!("podman ps failed: {}", stderr.trim()), fix: "Try again.".into() }),
+        }
+    }
+
+    fn set_up_before(&self) -> bool {
+        match self.os {
+            Os::Windows => self.paths.app_data.join("podman").is_dir(),
+            Os::MacOs => self.paths.lima_home.join(&self.machine).is_dir(),
+            // Rootless Podman has no machine to leave running.
+            Os::Linux => false,
+        }
+    }
 }
 
 // ---------------------------------------------------------------- the engine
@@ -578,14 +621,13 @@ enum Job {
 }
 
 impl Job {
-    fn busy(self) -> VmError {
-        let reason = match self {
+    fn says(self) -> &'static str {
+        match self {
             Job::Checking => CHECKING,
             Job::SettingUp => SETTING_UP,
             Job::Starting => STARTING,
             Job::Stopping => STOPPING,
-        };
-        VmError::Refused { reason: reason.into(), fix: "Try again shortly.".into() }
+        }
     }
 }
 
@@ -606,6 +648,8 @@ pub struct VmEngine {
     done: Condvar,
     patience: Duration,
     idle: Arc<Idle>,
+    /// The setup step running now; empty when none.
+    step: Mutex<String>,
 }
 
 impl VmEngine {
@@ -618,7 +662,31 @@ impl VmEngine {
             done: Condvar::new(),
             patience,
             idle: Arc::new(Idle::new(idle_after)),
+            step: Mutex::new(String::new()),
         })
+    }
+
+    /// What setup is doing now ('downloading Podman', 'making the machine', 'building the
+    /// sandbox image'), or empty.
+    pub fn progress(&self) -> String {
+        self.step.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    fn set_progress(&self, step: &str) {
+        if let Ok(mut s) = self.step.lock() {
+            *s = step.to_string();
+        }
+    }
+
+    fn busy(&self, job: Job) -> VmError {
+        let step = self.progress();
+        let reason = if step.is_empty() { job.says().to_string() } else { format!("{} Now: {step}.", job.says()) };
+        VmError::Refused { reason, fix: "Try again shortly.".into() }
+    }
+
+    /// The idle time (Settings' `sandbox_idle_stop_minutes`).
+    pub fn set_idle_time(&self, after: Duration) {
+        self.idle.set_after(after);
     }
 
     pub fn os(&self) -> Os {
@@ -640,6 +708,7 @@ impl VmEngine {
     }
 
     fn finish(&self, w: &mut Work, last: VmResult<()>) {
+        self.set_progress("");
         w.job = None;
         w.round += 1;
         w.last = last;
@@ -658,12 +727,12 @@ impl VmEngine {
                 let round = w.round;
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
-                    return Err(job.busy());
+                    return Err(self.busy(job));
                 }
                 let (g, _) = self.done.wait_timeout_while(w, left, |w| w.round == round).unwrap_or_else(|p| p.into_inner());
                 w = g;
                 if w.round == round {
-                    return Err(job.busy());
+                    return Err(self.busy(job));
                 }
                 if job != Job::Checking {
                     w.last.clone()?;
@@ -703,7 +772,7 @@ impl VmEngine {
                 .name("sandbox-vm-ready".into())
                 .spawn(move || {
                     let out = match job {
-                        Job::SettingUp => me.driver.set_up().and_then(|()| me.driver.start()),
+                        Job::SettingUp => me.driver.set_up(&|step| me.set_progress(step)).and_then(|()| me.driver.start()),
                         _ => me.driver.start(),
                     };
                     if out.is_ok() {
@@ -716,9 +785,34 @@ impl VmEngine {
         }
     }
 
-    /// Stop the machine when nobody held it for the idle time. Returns whether it stopped.
-    pub fn tick(&self, now: Instant) -> bool {
+    /// After the idle time with no hold, ask `podman ps` once: a running container that
+    /// isn't a box keeps the machine up and is asked about again one idle time later;
+    /// otherwise the machine stops. Returns whether it stopped.
+    pub fn stop_if_idle(&self, now: Instant) -> bool {
+        if !self.idle.due(now) || self.work.lock().map(|w| w.job.is_some()).unwrap_or(true) {
+            return false;
+        }
+        // A failed `ps` (machine already gone) is no reason to keep it up.
+        if self.driver.containers().is_ok_and(|ps| working_containers(&ps) > 0) {
+            self.idle.touch(now);
+            return false;
+        }
         self.stop_if(|idle| idle.due(now))
+    }
+
+    /// A machine an earlier run left running gets the idle timer. Only when Ducky's Podman or
+    /// Lima folder exists: a PC that never used the VM runs nothing.
+    pub fn check_left_running(&self, now: Instant) -> bool {
+        if !self.driver.set_up_before() || self.machine_state() != MachineState::Ready {
+            return false;
+        }
+        self.idle.touch(now);
+        true
+    }
+
+    /// Running containers that aren't idle boxes; 0 when the machine isn't up. Never starts it.
+    pub fn working_containers(&self) -> usize {
+        self.driver.containers().map(|ps| working_containers(&ps)).unwrap_or(0)
     }
 
     /// Stop the machine if this Ducky used it (app shutdown). Holds don't keep it up.
@@ -736,6 +830,9 @@ impl VmEngine {
         let out = self.driver.stop();
         if out.is_ok() {
             self.idle.mark_stopped();
+        } else {
+            // Try again one idle time later, not every look.
+            self.idle.touch(Instant::now());
         }
         let mut w = self.work.lock().unwrap_or_else(|p| p.into_inner());
         let stopped = out.is_ok();
@@ -765,7 +862,7 @@ static GLOBAL: OnceLock<Arc<VmEngine>> = OnceLock::new();
 pub fn global() -> &'static Arc<VmEngine> {
     GLOBAL.get_or_init(|| {
         let driver = PodmanDriver::for_this_ducky();
-        let engine = VmEngine::new(driver.os, driver.machine.clone(), Box::new(driver), PATIENCE, super::idle::IDLE_AFTER);
+        let engine = VmEngine::new(driver.os, driver.machine.clone(), Box::new(driver), PATIENCE, super::idle::setting());
         super::idle::watch(Arc::clone(&engine));
         engine
     })
@@ -777,7 +874,7 @@ pub fn started() -> Option<&'static Arc<VmEngine>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -905,17 +1002,25 @@ mod tests {
         pub set_up: AtomicU32,
         pub starts: AtomicU32,
         pub stops: AtomicU32,
+        pub probes: AtomicU32,
+        pub ps_asked: AtomicU32,
         pub slow: Duration,
         pub state: Mutex<(bool, bool)>, // (exists, running)
+        /// `podman ps --format json` answer.
+        pub ps: Mutex<String>,
+        /// Ducky's Podman folder exists.
+        pub folder: std::sync::atomic::AtomicBool,
     }
 
     impl Driver for FakeDriver {
         fn probe(&self) -> Probes {
+            self.probes.fetch_add(1, Ordering::SeqCst);
             let (exists, running) = *self.state.lock().unwrap();
             let json = if exists { format!(r#"[{{"Name":"ducky-1","Running":{running},"VMType":"wsl"}}]"#) } else { "[]".into() };
             win(&json, running)
         }
-        fn set_up(&self) -> VmResult<()> {
+        fn set_up(&self, progress: &dyn Fn(&str)) -> VmResult<()> {
+            progress("downloading Podman");
             std::thread::sleep(self.slow);
             self.set_up.fetch_add(1, Ordering::SeqCst);
             self.state.lock().unwrap().0 = true;
@@ -931,6 +1036,13 @@ mod tests {
             self.state.lock().unwrap().1 = false;
             Ok(())
         }
+        fn containers(&self) -> VmResult<String> {
+            self.ps_asked.fetch_add(1, Ordering::SeqCst);
+            Ok(self.ps.lock().unwrap().clone())
+        }
+        fn set_up_before(&self) -> bool {
+            self.folder.load(Ordering::SeqCst)
+        }
     }
 
     /// The fake's counters stay reachable after the engine owns it.
@@ -939,8 +1051,8 @@ mod tests {
         fn probe(&self) -> Probes {
             self.0.probe()
         }
-        fn set_up(&self) -> VmResult<()> {
-            self.0.set_up()
+        fn set_up(&self, progress: &dyn Fn(&str)) -> VmResult<()> {
+            self.0.set_up(progress)
         }
         fn start(&self) -> VmResult<()> {
             self.0.start()
@@ -948,13 +1060,28 @@ mod tests {
         fn stop(&self) -> VmResult<()> {
             self.0.stop()
         }
+        fn containers(&self) -> VmResult<String> {
+            self.0.containers()
+        }
+        fn set_up_before(&self) -> bool {
+            self.0.set_up_before()
+        }
     }
 
     pub(crate) fn engine(slow: Duration, patience: Duration) -> (Arc<VmEngine>, Arc<FakeDriver>) {
-        let fake = Arc::new(FakeDriver { slow, ..FakeDriver::default() });
+        let fake = Arc::new(FakeDriver { slow, ps: Mutex::new("[]".into()), ..FakeDriver::default() });
         let e = VmEngine::new(Os::Windows, "ducky-1", Box::new(Shared(Arc::clone(&fake))), patience, Duration::from_secs(600));
         (e, fake)
     }
+
+    fn later(secs: u64) -> Instant {
+        Instant::now() + Duration::from_secs(secs)
+    }
+
+    const STACK: &str = r#"[{"Names":["web-1"],"State":"running","Labels":{"com.docker.compose.project":"shop"}}]"#;
+    const BOXES: &str = r#"[{"Names":["ducky-box-chat-a"],"State":"running","Labels":{"ducky.box":"1"}},
+                           {"Names":["other"],"State":"running","Labels":{"ducky.box":"1"}},
+                           {"Names":["ducky-box-b"],"State":"running","Labels":null}]"#;
 
     #[test]
     fn two_callers_set_up_once() {
@@ -978,12 +1105,25 @@ mod tests {
     fn a_caller_past_its_patience_is_told_to_come_back() {
         let (e, fake) = engine(Duration::from_millis(400), Duration::from_millis(50));
         match e.ensure_ready() {
-            Err(VmError::Refused { reason, .. }) => assert_eq!(reason, SETTING_UP),
+            Err(VmError::Refused { reason, .. }) => assert!(reason.starts_with(SETTING_UP), "{reason}"),
             other => panic!("{other:?}"),
         }
         std::thread::sleep(Duration::from_millis(600));
         assert_eq!(e.ensure_ready(), Ok(()));
         assert_eq!(fake.set_up.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn progress_names_the_setup_step() {
+        let (e, _fake) = engine(Duration::from_millis(400), Duration::from_millis(50));
+        assert_eq!(e.progress(), "");
+        match e.ensure_ready() {
+            Err(VmError::Refused { reason, .. }) => assert_eq!(reason, format!("{SETTING_UP} Now: downloading Podman.")),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(e.progress(), "downloading Podman");
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(e.progress(), "", "cleared when setup ends");
     }
 
     #[test]
@@ -1001,20 +1141,97 @@ mod tests {
         let (e, fake) = engine(Duration::ZERO, Duration::from_secs(10));
         assert!(!e.stop_now(), "never used: nothing to stop");
         assert_eq!(e.ensure_ready(), Ok(()));
-        let later = |d: u64| Instant::now() + Duration::from_secs(d);
         let hold = e.hold();
-        assert!(!e.tick(later(3600)), "held");
+        assert!(!e.stop_if_idle(later(3600)), "held");
         assert_eq!(fake.stops.load(Ordering::SeqCst), 0);
         drop(hold);
-        assert!(!e.tick(later(60)), "only a minute idle");
-        assert!(e.tick(later(601)));
+        assert!(!e.stop_if_idle(later(60)), "only a minute idle");
+        assert!(e.stop_if_idle(later(601)));
         assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
-        assert!(!e.tick(later(1200)), "already stopped");
+        assert!(!e.stop_if_idle(later(1200)), "already stopped");
         assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
         // Used again, then the app closes: shutdown stops it even while held.
         assert_eq!(e.ensure_ready(), Ok(()));
         let _held = e.hold();
         assert!(e.stop_now());
         assert_eq!(fake.stops.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_running_stack_keeps_the_machine_up() {
+        let (e, fake) = engine(Duration::ZERO, Duration::from_secs(10));
+        assert_eq!(e.ensure_ready(), Ok(()));
+        *fake.ps.lock().unwrap() = STACK.into();
+        assert!(!e.stop_if_idle(later(60)), "not idle yet");
+        assert_eq!(fake.ps_asked.load(Ordering::SeqCst), 0, "ps is only asked once idle");
+        assert!(!e.stop_if_idle(later(601)));
+        assert_eq!(fake.ps_asked.load(Ordering::SeqCst), 1);
+        assert!(!e.stop_if_idle(later(900)), "asked again only one idle time later");
+        assert_eq!(fake.ps_asked.load(Ordering::SeqCst), 1);
+        // The stack ends: the next idle time stops the machine.
+        *fake.ps.lock().unwrap() = "[]".into();
+        assert!(e.stop_if_idle(later(1202)));
+        assert_eq!((fake.ps_asked.load(Ordering::SeqCst), fake.stops.load(Ordering::SeqCst)), (2, 1));
+    }
+
+    #[test]
+    fn idle_boxes_do_not() {
+        assert_eq!(working_containers(BOXES), 0);
+        assert_eq!(working_containers(STACK), 1);
+        assert_eq!(working_containers(r#"[{"Names":["web"],"State":"exited"}]"#), 0);
+        assert_eq!(working_containers("not json"), 0);
+        let (e, fake) = engine(Duration::ZERO, Duration::from_secs(10));
+        assert_eq!(e.ensure_ready(), Ok(()));
+        *fake.ps.lock().unwrap() = BOXES.into();
+        assert!(e.stop_if_idle(later(601)));
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_guard_restarts_the_idle_time() {
+        let (e, fake) = engine(Duration::ZERO, Duration::from_secs(10));
+        e.set_idle_time(Duration::from_millis(300));
+        assert_eq!(e.ensure_ready(), Ok(()));
+        // Two thirds idle, then a hold: the idle time counts again from its drop.
+        std::thread::sleep(Duration::from_millis(200));
+        drop(e.hold());
+        let dropped = Instant::now();
+        // Past the first use's idle time, inside the hold's.
+        assert!(!e.stop_if_idle(dropped + Duration::from_millis(200)));
+        assert!(e.stop_if_idle(dropped + Duration::from_millis(301)));
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_idle_time_comes_from_the_setting() {
+        // `sandbox_idle_stop_minutes: 30`, as `settings::load(...).idle_stop` gives it.
+        let (e, fake) = engine(Duration::ZERO, Duration::from_secs(10));
+        e.set_idle_time(Duration::from_secs(30 * 60));
+        assert_eq!(e.ensure_ready(), Ok(()));
+        assert!(!e.stop_if_idle(later(11 * 60)), "ten minutes is not the setting");
+        assert!(e.stop_if_idle(later(31 * 60)));
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_machine_left_running_gets_the_idle_timer() {
+        let (e, fake) = engine(Duration::ZERO, Duration::from_secs(10));
+        fake.folder.store(true, Ordering::SeqCst);
+        *fake.state.lock().unwrap() = (true, true); // an earlier run left it up
+        assert!(!e.stop_if_idle(later(3600)), "unknown to this run until checked");
+        let t = later(0);
+        assert!(e.check_left_running(t));
+        assert!(!e.stop_if_idle(t + Duration::from_secs(300)));
+        assert!(e.stop_if_idle(t + Duration::from_secs(601)));
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn nothing_is_asked_when_podman_was_never_set_up() {
+        let (e, fake) = engine(Duration::ZERO, Duration::from_secs(10));
+        assert!(!e.check_left_running(Instant::now()));
+        assert_eq!(fake.probes.load(Ordering::SeqCst), 0, "no state probe without Ducky's Podman folder");
+        assert!(!e.stop_if_idle(later(3600)));
+        assert_eq!((fake.ps_asked.load(Ordering::SeqCst), fake.stops.load(Ordering::SeqCst)), (0, 0));
     }
 }

@@ -1,31 +1,43 @@
-//! When Ducky's VM machine may stop: holds keep it up, ten minutes with none stop it, and
-//! the app's shutdown stops it too. The clock is passed in, so tests never sleep minutes.
+//! When Ducky's VM machine may stop: holds keep it up (every box terminal, app, MCP
+//! session, git, image, stack or cluster command takes one while it runs), the idle time
+//! from Settings with none stops it unless a container is working, and the app's shutdown
+//! stops it too. A machine an earlier run left up gets the same timer. The clock is passed
+//! in, so tests never sleep minutes.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::engine::VmEngine;
+use serde_json::{json, Value};
 
-/// No hold for this long and the machine stops.
+use super::contracts::{EngineState, Health};
+use super::engine::{self, Driver, PodmanDriver, VmEngine};
+
+/// The idle time until Settings is read (`sandbox_idle_stop_minutes`' default).
 pub const IDLE_AFTER: Duration = Duration::from_secs(10 * 60);
 /// How often the watch looks.
 pub const LOOK_EVERY: Duration = Duration::from_secs(30);
+/// How long after start-up a machine left running is looked for.
+pub const LEFT_RUNNING_AFTER: Duration = Duration::from_secs(60);
 
 struct Clock {
     holds: usize,
     last_used: Instant,
     /// This run started or used the machine and has not stopped it since.
     used: bool,
+    after: Duration,
 }
 
 pub struct Idle {
     clock: Mutex<Clock>,
-    after: Duration,
 }
 
 impl Idle {
     pub fn new(after: Duration) -> Idle {
-        Idle { clock: Mutex::new(Clock { holds: 0, last_used: Instant::now(), used: false }), after }
+        Idle { clock: Mutex::new(Clock { holds: 0, last_used: Instant::now(), used: false, after }) }
+    }
+
+    pub fn set_after(&self, after: Duration) {
+        self.with(|c| c.after = after);
     }
 
     fn with<T>(&self, f: impl FnOnce(&mut Clock) -> T) -> T {
@@ -55,7 +67,7 @@ impl Idle {
 
     /// Nobody holds a machine this run used, and the last use is `after` old.
     pub fn due(&self, now: Instant) -> bool {
-        self.with(|c| c.used && c.holds == 0 && now.saturating_duration_since(c.last_used) >= self.after)
+        self.with(|c| c.used && c.holds == 0 && now.saturating_duration_since(c.last_used) >= c.after)
     }
 
     pub fn mark_stopped(&self) {
@@ -80,13 +92,71 @@ impl Drop for Hold {
 pub fn watch(engine: Arc<VmEngine>) {
     let _ = std::thread::Builder::new().name("sandbox-vm-idle".into()).spawn(move || loop {
         std::thread::sleep(LOOK_EVERY);
-        engine.tick(Instant::now());
+        engine.stop_if_idle(Instant::now());
     });
+}
+
+static SETTING: Mutex<Option<Duration>> = Mutex::new(None);
+
+/// The idle time Settings named last (`IDLE_AFTER` until it is read).
+pub fn setting() -> Duration {
+    SETTING.lock().ok().and_then(|s| *s).unwrap_or(IDLE_AFTER)
+}
+
+/// Use Settings' idle time (`sandbox::settings::load(api).await?.idle_stop`, S8.23): at
+/// start-up and after each save.
+pub fn apply_setting(after: Duration) {
+    if let Ok(mut s) = SETTING.lock() {
+        *s = Some(after);
+    }
+    if let Some(engine) = engine::started() {
+        engine.set_idle_time(after);
+    }
+}
+
+/// At start-up: 60 s later, if Ducky's Podman or Lima folder exists, a machine an earlier
+/// run left running gets the idle timer. A PC that never used the VM runs no program.
+pub fn check_left_running_soon() {
+    let _ = std::thread::Builder::new().name("sandbox-vm-left-running".into()).spawn(|| {
+        std::thread::sleep(LEFT_RUNNING_AFTER);
+        if PodmanDriver::for_this_ducky().set_up_before() {
+            engine::global().check_left_running(Instant::now());
+        }
+    });
+}
+
+fn state_name(state: &EngineState) -> &'static str {
+    match state {
+        EngineState::Absent => "not_set_up",
+        EngineState::Starting => "starting",
+        EngineState::Ready => "ready",
+        EngineState::Sleeping => "stopped",
+        EngineState::Stale => "stale",
+        EngineState::Refused { .. } => "cannot",
+        EngineState::Stopping => "stopping",
+    }
+}
+
+/// `sandbox_vm` for `ducky_health_snapshot`: `{state, containers, progress}`. Starts
+/// nothing; on a PC that never set the VM up it runs no program at all.
+pub fn health_snapshot() -> Value {
+    // ponytail: Linux has no machine folder, so it reads not_set_up until this run used Podman.
+    let engine = engine::started().or_else(|| PodmanDriver::for_this_ducky().set_up_before().then(engine::global));
+    let Some(engine) = engine else {
+        return json!({"state": "not_set_up", "containers": 0, "progress": ""});
+    };
+    snapshot_of(engine)
+}
+
+fn snapshot_of(engine: &VmEngine) -> Value {
+    let state = engine.state();
+    let containers = if state == EngineState::Ready { engine.working_containers() } else { 0 };
+    json!({"state": state_name(&state), "containers": containers, "progress": engine.progress()})
 }
 
 /// The app is closing: stop the machine if this run used it. Never creates the engine.
 pub fn at_shutdown() -> bool {
-    super::engine::started().is_some_and(|engine| engine.stop_now())
+    engine::started().is_some_and(|engine| engine.stop_now())
 }
 
 #[cfg(test)]
@@ -110,6 +180,17 @@ mod tests {
         assert!(idle.due(dropped + Duration::from_secs(600)));
         idle.mark_stopped();
         assert!(!idle.due(dropped + Duration::from_secs(6000)));
+    }
+
+    #[test]
+    fn a_snapshot_reads_without_starting() {
+        let (e, fake) = engine::tests::engine(Duration::ZERO, Duration::from_secs(10));
+        *fake.state.lock().unwrap() = (true, false);
+        assert_eq!(snapshot_of(&e), json!({"state": "stopped", "containers": 0, "progress": ""}));
+        assert_eq!(fake.starts.load(std::sync::atomic::Ordering::SeqCst), 0);
+        *fake.state.lock().unwrap() = (true, true);
+        *fake.ps.lock().unwrap() = r#"[{"Names":["db"],"State":"running"}]"#.into();
+        assert_eq!(snapshot_of(&e)["containers"], 1);
     }
 
     #[test]
