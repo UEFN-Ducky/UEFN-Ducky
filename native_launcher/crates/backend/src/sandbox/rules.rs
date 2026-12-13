@@ -90,7 +90,14 @@ impl Network {
 pub fn network_for(os: Os, policy: &Policy) -> Network {
     let open_loopback = policy.loopback == Loopback::Open;
     if os != Os::Mac {
-        return Network { internet: policy.egress, home_network: policy.lan, this_pc: open_loopback, limits: vec![] };
+        // On Windows loopback opens only through the person's "allow local servers" switch
+        // (`walls/windows.rs` `win_loopback`): say the walls are weaker and who chose it.
+        let limits = if os == Os::Windows && open_loopback {
+            vec![format!("{} Allowed by you.", super::local_servers::WHY_OPEN)]
+        } else {
+            vec![]
+        };
+        return Network { internet: policy.egress, home_network: policy.lan, this_pc: open_loopback, limits };
     }
     let mut weaker: Vec<&str> = Vec::new();
     if policy.egress && !policy.lan {
@@ -301,6 +308,18 @@ mod tests {
         let p = Policy { egress: true, lan: false, loopback: Loopback::Closed, deny_ports: vec![445], ..policy() };
         let n = network_for(Os::Windows, &p);
         assert_eq!(n, Network { internet: true, home_network: false, this_pc: false, limits: vec![] });
+    }
+
+    #[test]
+    fn an_allowed_windows_sandbox_says_local_ports_are_open_by_the_person() {
+        let p = Policy { egress: true, lan: false, loopback: Loopback::Open, deny_ports: vec![], ..policy() };
+        let n = network_for(Os::Windows, &p);
+        assert!(n.this_pc && n.internet && !n.home_network);
+        assert_eq!(n.limits.len(), 1);
+        assert!(n.limits[0].starts_with(super::super::local_servers::WHY_OPEN), "{:?}", n.limits);
+        assert!(n.limits[0].ends_with("Allowed by you."));
+        // Linux's open loopback is its own rule, not the person's switch.
+        assert!(network_for(Os::Linux, &p).limits.is_empty());
     }
 
     #[test]
