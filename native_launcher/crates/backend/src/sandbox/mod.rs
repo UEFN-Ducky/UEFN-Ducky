@@ -1190,7 +1190,7 @@ fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory
     let refuse = |code: &str, error: String| json!({"ok": false, "code": code, "error": error});
     let action = text(args, "action");
     let served = match name {
-        "sandbox_action" => matches!(action.as_str(), "start" | "delete"),
+        "sandbox_action" => matches!(action.as_str(), "start" | "delete" | "stop" | "restart"),
         _ => matches!(name, "sandbox_image_remove" | "sandbox_vm_start" | "sandbox_vm_stop"),
     };
     if !served {
@@ -1228,6 +1228,18 @@ fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory
             let Some(row) = inv.snapshots().into_iter().flat_map(|s| s.rows).find(|r| r.id == target) else {
                 return refuse("not_found", format!("No row '{target}' in the Sandbox tab: refresh it."));
             };
+            if matches!(action.as_str(), "stop" | "restart") {
+                // Services stop through `sandbox_service_action`; stacks, pods and clusters
+                // through their own pages.
+                if row.kind != "container" {
+                    return refuse("unsupported", format!("The Sandbox tab's '{action}' on a {} row isn't served here.", row.kind));
+                }
+                let current = inv.snapshots().iter().map(|s| s.revision).max().unwrap_or(0);
+                if args.get("generation").and_then(Value::as_u64).is_some_and(|seen| seen != current) {
+                    return json!({"ok": false, "code": "stale_generation", "error": "The Sandbox tab's rows changed since you picked them; nothing ran.", "fix": "Look at the rows again, then retry."});
+                }
+                return stop_container_row(&row, action == "restart");
+            }
             let owner = vm::OwnerKey::new(row.owner_chat.clone(), row.owner_chat.clone());
             // ponytail: no reader of the verified private compose / kube file on main yet, so a
             // stack or pod row answers `unsupported` from `start_job` / `remove_jobs`.
@@ -1240,6 +1252,36 @@ fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory
             }
         }
     }
+}
+
+/// What a Stop answers when the VM isn't running: nothing was woken to stop it.
+const ASLEEP_STOPPED: &str = "Ducky's Linux VM is asleep, so the container is already stopped.";
+
+/// True when the VM runs no container now (asleep, stopping, absent): a stop wakes nothing.
+fn vm_asleep(engine: Option<&dyn vm::Engine>) -> bool {
+    !matches!(engine.map(|engine| engine.state()), Some(vm::EngineState::Ready | vm::EngineState::Starting))
+}
+
+/// Stop (or restart) a plain container row: that chat's saved container (`containers::stop` /
+/// `restart`, which never starts after a failed stop), under the row's own chat.
+fn stop_container_row(row: &inventory::Row, restart: bool) -> Value {
+    let Ok(root) = paths::sandbox_dir(&row.owner_chat, false) else {
+        return json!({"ok": false, "code": "not_found", "error": format!("The chat that owns '{}' has no sandbox now.", row.name)});
+    };
+    let name = row.name.clone();
+    containers::with_live(&row.owner_chat, "", &root, |ctx| {
+        let saved = ctx.saved.list(ctx.chat).into_iter().find(|rec| rec.container == name || rec.spec.name == name).map(|rec| rec.spec.name);
+        let Some(saved) = saved else {
+            return json!({"ok": false, "code": "unsupported", "error": format!("'{name}' isn't one of this chat's saved containers, so Ducky can't stop it from here.")});
+        };
+        let asleep = !restart && vm_asleep(ctx.engine);
+        let mut out = containers::saved_reply(&saved, if restart { containers::restart(ctx, &saved) } else { containers::stop(ctx, &saved) });
+        if asleep && out["ok"] == true {
+            out["note"] = json!(ASLEEP_STOPPED);
+        }
+        out
+    })
+    .unwrap_or_else(|error| json!({"ok": false, "code": "disconnected", "error": error}))
 }
 
 /// The VM's readiness from its engine's state, never waking it. No engine yet: not installed.
@@ -1509,6 +1551,45 @@ mod tests {
             let body = body_of(head);
             assert!(!body.contains("drives::lease") && !body.contains("hold_letter"), "{head} leases a letter");
         }
+    }
+
+    #[test]
+    fn stop_on_a_container_row_runs_the_containers_stop() {
+        let actions = body_of("fn row_actions_with(");
+        let stop = actions.find("stop_container_row(&row, action == \"restart\")").expect("stop and restart arm");
+        assert!(actions.find("inv.snapshots().into_iter().flat_map(|s| s.rows).find(|r| r.id == target)").unwrap() < stop, "the row comes from the inventory by row_id");
+        assert!(actions[..stop].contains("row.kind != \"container\""), "only a plain container row");
+        assert!(actions[..stop].contains("stale_generation"));
+        let body = body_of("fn stop_container_row(");
+        assert!(body.contains("containers::with_live(&row.owner_chat") && body.contains("containers::stop(ctx, &saved)"), "{body}");
+        // Without a VM there is no row to click: the arm sits after the disconnected check.
+        let start = Fields::from_iter([("action".to_string(), json!("stop")), ("row_id".to_string(), json!("ctr-web"))]);
+        assert_eq!(row_actions_with("sandbox_action", &start, None, None)["code"], "disconnected");
+    }
+
+    #[test]
+    fn restart_does_not_start_after_a_failed_stop() {
+        assert!(body_of("fn stop_container_row(").contains("containers::restart(ctx, &saved)"));
+        let source = include_str!("containers.rs");
+        let at = source.find("pub fn restart(ctx: &Ctx, name: &str)").expect("containers::restart");
+        let restart = &source[at..at + source[at..].find("\n}\n").unwrap()];
+        let (stop, start) = (restart.find("stop(ctx, name)?;").expect("a failed stop returns first"), restart.find("start(ctx, name)").unwrap());
+        assert!(stop < start, "{restart}");
+    }
+
+    #[test]
+    fn stop_with_the_vm_asleep_wakes_nothing() {
+        let sleeping = vm::FakeEngine::sleeping();
+        assert!(vm_asleep(Some(&sleeping)));
+        assert!(vm_asleep(None));
+        assert_eq!(sleeping.starts(), 0, "reading the state woke the VM");
+        // containers::stop checks the state before any job and never calls ensure_ready.
+        let source = include_str!("containers.rs");
+        let at = source.find("pub fn stop(ctx: &Ctx, name: &str)").expect("containers::stop");
+        let stop = &source[at..at + source[at..].find("\n}\n").unwrap()];
+        assert!(!stop.contains("ensure_ready"), "{stop}");
+        assert!(stop.find("return Ok(Status::Stopped)").unwrap() < stop.find("job(ctx, \"stop\"").unwrap());
+        assert!(body_of("fn stop_container_row(").contains("out[\"note\"] = json!(ASLEEP_STOPPED)"));
     }
 
     #[test]
