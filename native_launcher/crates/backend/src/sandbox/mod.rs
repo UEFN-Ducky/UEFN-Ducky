@@ -10,11 +10,14 @@
 //! [`methods`] is this area's part of the route table; [`routes`] adds the test-only probe
 //! (`/__rs/sandbox/<what>`).
 
+pub mod actions;
 pub mod apparmor;
+pub mod backup;
 pub mod builds;
 pub mod capture;
 pub mod changes;
 pub mod check;
+pub mod cleanup;
 pub mod compose_preview;
 pub mod containers;
 pub mod dispatch;
@@ -22,9 +25,11 @@ pub mod events;
 pub mod fetch;
 pub mod gitops;
 pub mod http;
+pub mod image_archive;
 pub mod inspect;
 pub mod inventory;
 pub mod kube_check;
+pub mod launchers;
 pub mod local_servers;
 pub mod logs;
 pub mod mcp;
@@ -35,6 +40,7 @@ pub mod panel;
 pub mod paths;
 pub mod policy;
 pub mod programs;
+pub mod project_lifecycle;
 pub mod project_services;
 pub mod registry;
 pub mod relay;
@@ -47,6 +53,8 @@ pub mod services;
 pub mod settings;
 pub mod stack_check;
 pub mod stats;
+pub mod stats_tool;
+pub mod storage;
 pub mod teardown;
 pub mod tools;
 pub mod vm;
@@ -202,6 +210,16 @@ async fn open_sandbox(conv_id: &str) -> Result<Value, String> {
     .await??;
     programs::reap().await;
     out["programs"] = programs::of(conv_id).iter().map(|prog| prog.row(None)).collect();
+    // VM walls (S6.4): the chat's box runs from open on (wakes the machine; status never does).
+    if *blocking(walls::level::level).await? == walls::level::Level::Vm {
+        let (cid, dir) = (conv_id.to_string(), PathBuf::from(crate::store::pyjson::pystr(&out["path"])));
+        out["walls"] = json!("vm");
+        match blocking(move || vm::start_box(&cid, &dir)).await? {
+            Ok(vm::guest::BoxReady::Ready(_)) => out["box"] = json!("ready"),
+            Ok(vm::guest::BoxReady::SettingUp) => out["box"] = json!("setting_up"),
+            Err(error) => out["box_error"] = json!(error),
+        }
+    }
     Ok(out)
 }
 
@@ -255,6 +273,15 @@ async fn stop_leftovers(session_id: &str, mut result: Value) -> Value {
         result["stopped"] = json!(stopped);
     }
     result
+}
+
+/// The login hint (S3.10) when a walled git command failed to sign in; before the loopback hint.
+fn add_login_hint(answer: &mut Value) {
+    let text = format!("{}\n{}", crate::store::pyjson::pystr(&answer["output"]), crate::store::pyjson::pystr(&answer["error"]));
+    let hint = policy::login_hint(&text);
+    if !hint.is_empty() {
+        add_hint(answer, hint);
+    }
 }
 
 /// `hint` added to an answer after any hint already there (a login hint stays first).
@@ -341,6 +368,7 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
             _ => return Ok(fail("no result")),
         }
         let mut out = Value::Object(out);
+        add_login_hint(&mut out);
         loopback_hint(conv_id, &mut out);
         out
     };
@@ -389,6 +417,11 @@ async fn start_background(api: &Arc<Api>, sandbox: &Path, conv_id: &str, command
         let kept = live_output(&sid);
         MANAGER.kill(&api, &sid, true);
         let mut body = background_notice(&cmd_for_notice, &sid, &line, &kept);
+        let login = policy::login_hint(&format!("{kept}\n{}", crate::store::pyjson::pystr(&result["error"])));
+        if !login.is_empty() {
+            add_hint(&mut result, login);
+            body.push_str(&format!("\nHint: {login}"));
+        }
         if let Some(hint) = local_servers::hint(&conv, &format!("{kept}\n{}", crate::store::pyjson::pystr(&result["error"]))) {
             add_hint(&mut result, hint);
             body.push_str(&format!("\nHint: {hint}"));
@@ -951,7 +984,26 @@ pub async fn call(api: &Arc<Api>, name: &str, args: &Fields) -> Value {
         Err(error) => return fail(error),
     };
     prune_now_and_then(api).await;
+    match blocking(walls::level::level).await {
+        Ok(level) => {
+            if let Some(no) = refused_without_walls(name, level) {
+                return no;
+            }
+        }
+        Err(error) => return fail(error),
+    }
     dispatch::route(api, name, &conv_id, args).await
+}
+
+/// What still answers with no walls on this PC: everything else would run a program.
+const OPEN_WITHOUT_WALLS: [&str; 4] = ["status", "setup", "clear", "open"];
+
+/// No walls (`Missing`): every call but [`OPEN_WITHOUT_WALLS`] is refused with the fix.
+fn refused_without_walls(name: &str, level: &walls::level::Level) -> Option<Value> {
+    match level {
+        walls::level::Level::Missing(fix) if !OPEN_WITHOUT_WALLS.contains(&name) => Some(json!({"ok": false, "error": fix, "refused_by": "walls"})),
+        _ => None,
+    }
 }
 
 /// Download `url` into the sandbox's downloads folder (`service.fetch`).
@@ -1083,12 +1135,35 @@ fn connect_hooks(api: &Arc<Api>) {
     check::connect_production();
     // The dashboard's last-healthy comparison (S8.52); else it answers `unsupported`.
     panel::connect_changes(resource_control::change_hooks());
-    // ponytail: `walls::level::connect_vm` waits for a production `fn() -> VmReq` (none on
-    // main yet); until then the VM level never counts as ready, which refuses with the fix.
-    // Off the caller's thread: start_up never waits on settings or the job journal.
+    // The walls level's VM check (S6.4).
+    walls::level::connect_vm(vm_req);
+    // Off the caller's thread: start_up never waits on settings, the job journal or the inventory.
     if let Ok(rt) = tokio::runtime::Handle::try_current() {
         let api = Arc::clone(api);
-        rt.spawn(async move { apply_saved_budgets(&api).await });
+        rt.spawn(async move {
+            apply_saved_budgets(&api).await;
+            connect_reads().await;
+        });
+    }
+}
+
+/// The VM's readiness from its engine's state, never waking it. No engine yet: not installed.
+// ponytail: `Refused` reads as no virtualization; the engine's own fix text says more.
+fn vm_req() -> walls::VmReq {
+    let (virtualization, installed, image) = match vm::production().map(|engine| engine.state()) {
+        None | Some(vm::EngineState::Absent) => (true, false, false),
+        Some(vm::EngineState::Stale) => (true, true, false),
+        Some(vm::EngineState::Refused { .. }) => (false, false, false),
+        Some(vm::EngineState::Ready | vm::EngineState::Starting | vm::EngineState::Sleeping | vm::EngineState::Stopping) => (true, true, true),
+    };
+    walls::VmReq { virtualization, installed, image }
+}
+
+/// The agents' reads get the shared inventory's cached rows (S6.19b).
+// ponytail: connected once at start-up; a VM first set up later feeds them after a restart.
+async fn connect_reads() {
+    if let Ok(Some(inventory)) = blocking(inventory::shared).await {
+        tools::agent_reads::connect(Arc::new(tools::InventoryFeed(inventory)));
     }
 }
 
@@ -1302,6 +1377,92 @@ mod tests {
     #[test]
     fn connect_hooks_connects_the_comparison() {
         assert!(body_of("fn connect_hooks(").contains("panel::connect_changes(resource_control::change_hooks())"));
+    }
+
+    #[test]
+    fn a_walled_git_login_failure_in_sandbox_run_gets_the_hint() {
+        let mut answer = json!({"ok": true, "exit_code": 128, "output": "fatal: could not read Username for 'https://github.com': terminal prompts disabled"});
+        add_login_hint(&mut answer);
+        assert_eq!(answer["hint"], policy::LOGIN_HINT);
+        let mut fine = json!({"ok": true, "exit_code": 0, "output": "Everything up-to-date"});
+        add_login_hint(&mut fine);
+        assert!(fine.get("hint").is_none());
+        let run = body_of("async fn run_command(");
+        assert!(run.find("add_login_hint(&mut out)").unwrap() < run.find("loopback_hint(conv_id, &mut out)").unwrap(), "the login hint comes first");
+        assert!(body_of("async fn start_background(").contains("policy::login_hint("), "background runs get it too");
+    }
+
+    #[test]
+    fn with_no_walls_only_status_setup_clear_and_open_answer() {
+        let missing = walls::level::Level::Missing("Turn on the walls.".into());
+        for name in CALLS {
+            let refused = refused_without_walls(name, &missing);
+            if OPEN_WITHOUT_WALLS.contains(&name) {
+                assert!(refused.is_none(), "{name} still answers");
+            } else {
+                let refused = refused.unwrap_or_else(|| panic!("{name} ran with no walls"));
+                assert_eq!(refused["error"], "Turn on the walls.");
+                assert_eq!(refused["refused_by"], "walls");
+            }
+        }
+        for level in [walls::level::Level::Native("processcontainer"), walls::level::Level::Vm] {
+            assert!(CALLS.iter().all(|name| refused_without_walls(name, &level).is_none()));
+        }
+        let call = body_of("pub async fn call(");
+        assert!(call.find("refused_without_walls(").unwrap() < call.find("dispatch::route(").unwrap());
+    }
+
+    #[test]
+    fn open_on_vm_walls_starts_the_box_and_says_so() {
+        let open = body_of("async fn open_sandbox(");
+        assert!(open.contains("vm::start_box(&cid, &dir)") && open.contains("out[\"walls\"] = json!(\"vm\")"), "{open}");
+        assert!(!body_of("async fn status(").contains("start_box"), "status never wakes the VM");
+        assert!(body_of("fn connect_hooks(").contains("walls::level::connect_vm(vm_req)"));
+    }
+
+    /// Every `pub fn connect_*` hook under sandbox/ is called outside tests, unless it waits for
+    /// an owner named here.
+    #[test]
+    fn every_connect_hook_has_a_caller() {
+        // ponytail: hooks whose production argument doesn't exist on main yet.
+        const WAITING: [&str; 4] = [
+            "connect_sources",        // DEFAULT_SOURCES serve until an owner has live rows
+            "connect_recovery_check", // S7.16's verified-recovery check (backup.rs has none yet)
+            "connect_row_actions",    // the panel's adapter over actions.rs
+            "connect_login",          // Registry's method for the panel's Images service
+        ];
+        fn walk(dir: &Path, out: &mut Vec<(PathBuf, String)>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let code = text.split("#[cfg(test)]\nmod tests").next().unwrap_or_default().to_string();
+                    out.push((path, code));
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        let sandbox = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("sandbox");
+        let mut hooks = Vec::new();
+        for (path, code) in files.iter().filter(|(path, _)| path.starts_with(&sandbox)) {
+            for rest in code.split("pub fn connect_").skip(1) {
+                let name = format!("connect_{}", rest.split('(').next().unwrap_or_default());
+                hooks.push((path.clone(), name));
+            }
+        }
+        assert!(hooks.len() > 10, "found {hooks:?}");
+        let missing: Vec<_> = hooks
+            .iter()
+            .filter(|(_, name)| !WAITING.contains(&name.as_str()))
+            .filter(|(_, name)| {
+                let calls: usize = files.iter().map(|(_, code)| code.matches(&format!("{name}(")).count() - code.matches(&format!("fn {name}(")).count()).sum();
+                calls == 0
+            })
+            .collect();
+        assert!(missing.is_empty(), "hooks nobody calls: {missing:?}");
     }
 
     #[test]
