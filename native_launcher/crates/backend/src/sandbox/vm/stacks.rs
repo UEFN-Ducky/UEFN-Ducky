@@ -810,7 +810,8 @@ pub fn live_runner(chat: &str) -> Result<Live, String> {
     let facts = Facts {
         os,
         state: engine.machine_state(),
-        level: walls::level::level().clone(),
+        // The sandbox's own choice (a Linux box runs in the VM); the PC's level when it has none.
+        level: walls::level::level_for(chat),
         vm_box: apps::vm_for()(&sandbox),
         compose_root: compose::compose_root(),
         arch: Target::current().map(|target| target.arch),
@@ -922,6 +923,44 @@ mod production_tests {
         let source = include_str!("stacks.rs");
         let body = &source[source.find("pub fn live_runner(").unwrap()..source.find("pub fn clear_live(").unwrap()];
         assert!(body.contains("engine::started()") && !body.contains("engine::global()") && !body.contains("ensure_ready") && !body.contains("ensure_compose"));
+    }
+
+    /// live_runner's facts take the sandbox's own level, the one place that decides it.
+    fn runner_level_source() -> &'static str {
+        let source = include_str!("stacks.rs");
+        &source[source.find("pub fn live_runner(").unwrap()..source.find("pub fn clear_live(").unwrap()]
+    }
+
+    #[test]
+    fn a_stack_of_a_sandbox_set_to_linux_runs_in_its_box() {
+        // A Windows PC with native walls; the chat chose Ubuntu, so level_for answers Vm.
+        let ready = with_binaries("linux-choice");
+        let vm = VmBox { podman: "podman.exe".into(), podman_env: vec![], container: "ducky-c1".into(), host_root: "C:/sb/c1".into(), box_root: "/sandbox".into() };
+        let chosen = Facts { vm_box: Some(vm), ..facts(EngineOs::Windows, MachineState::Ready, walls::level::Level::Vm, &ready) };
+        let picked = pick(&chosen, lima).unwrap();
+        assert!(matches!(picked.isolation, Isolation::Box(_)), "the boxed runner, not the native walls");
+        assert!(picked.linux_binary.ends_with("docker-compose"));
+        assert!(picked.pc_binary.ends_with("docker-compose.exe"));
+        let body = runner_level_source();
+        assert!(body.contains("walls::level::level_for(chat)"), "the chat's own level");
+        assert!(!body.contains("walls::level::level()"), "not the PC's");
+    }
+
+    #[test]
+    fn a_stack_of_a_sandbox_with_no_choice_runs_as_before() {
+        // No choice saved: level_for is the PC's level, so native walls still resolve in the walls.
+        let ready = with_binaries("no-choice");
+        let picked = pick(&facts(EngineOs::Windows, MachineState::Ready, walls::level::Level::Native("processcontainer"), &ready), lima).unwrap();
+        assert!(matches!(picked.isolation, Isolation::Walls));
+        // And a PC without native walls still boxes, as it did with level().
+        let vm = VmBox { podman: "podman".into(), podman_env: vec![], container: "ducky-c2".into(), host_root: "/sb/c2".into(), box_root: "/sandbox".into() };
+        let boxed = pick(&Facts { vm_box: Some(vm), ..facts(EngineOs::Linux, MachineState::Ready, walls::level::Level::Vm, &ready) }, lima).unwrap();
+        assert!(matches!(boxed.isolation, Isolation::Box(_)));
+        // One place decides: the level comes only from level_for, pick never reads it itself.
+        let source = include_str!("stacks.rs");
+        let pick_body = &source[source.find("pub fn pick(").unwrap()..source.find("fn block_on<").unwrap()];
+        assert!(!pick_body.contains("level_for(") && !pick_body.contains("level::level()"));
+        assert_eq!(runner_level_source().matches("level_for(").count(), 1);
     }
 
     struct Downs(Mutex<Vec<Vec<String>>>);
