@@ -1,0 +1,1298 @@
+//! Stacks, shared networks and Kubernetes files (S9.7, `services::files_*`) and the real
+//! cluster (S9.8, `services::cluster_*`). The CI sets of S9.16-S9.18 select the same cases
+//! by word: `stacks`, `kube` (files) and `k8s` (cluster); [`CASES`] and [`FILTERS`] are the
+//! names the harness (`walls_live.rs`) and the workflows use.
+//!
+//! Every live case drives the real backend: it starts `Ducky-Backend --port 0` with a
+//! [`DataRoot`]'s home and app data (`DUCKY_TESTS_ISOLATED_APPDATA=1`, so `/mcp` needs no
+//! token), opens one MCP session per made-up chat, and calls the `sandbox_*` tools an
+//! agent calls. Each case asserts what really happened (an HTTP answer on 127.0.0.1, a
+//! log line, the cluster's own `kubectl get -o json`), never only the tool's word: an
+//! applied manifest is not a running pod.
+//!
+//! ```text
+//! cargo test -p backend --test walls_live -- --ignored services::files_    # S9.7
+//! cargo test -p backend --test walls_live -- --ignored services::cluster_  # S9.8
+//! cargo test -p backend --test walls_live -- --ignored stacks kube k8s     # S9.16-S9.18
+//! ```
+//!
+//! Environment (all optional):
+//! - `WALLS_LIVE_BACKEND`: the backend binary (default: this build's `Ducky-Backend`).
+//! - `WALLS_LIVE_DATA`: a folder holding a prepared `UEFN-Ducky` data folder (S9.3's), used
+//!   as the backend's app data so Podman and its machine are set up once. Its owner removes
+//!   it; the cases clear only their own chats' sandboxes in it.
+//! - `WALLS_LIVE_PODMAN`: the Podman the cases use to look at the engine (default: the one
+//!   Ducky installed in the data folder, then `podman` on PATH). Without one the engine-side
+//!   halves print that they did not run; the product-side assertions still run.
+//! - `WALLS_LIVE_NO_CLUSTER=<reason>`: S1.5 said no cluster here; the cluster set skips.
+//! - `WALLS_LIVE_HELM_CHART`: a mirror of the podinfo chart for offline runners.
+//!
+//! The cases run one at a time ([`SERIAL`]): each may bring up a machine and a cluster.
+//! A failing case still clears its own chats' sandboxes, then its root is removed.
+
+#![allow(dead_code)]
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::process::{ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+
+use crate::support::{self, Canary, ChildGuard, DataRoot, Transcript, ANY_HOST};
+
+/// Every case of this module and the final-test step it belongs to.
+pub const CASES: &[(&str, &str)] = &[
+    ("files_stacks_come_up_and_talk", "S9.7"),
+    ("files_stacks_refuse_bad_files", "S9.7"),
+    ("files_stacks_stay_apart_until_joined", "S9.7"),
+    ("files_kube_files_run_checked", "S9.7"),
+    ("files_stacks_rows_show", "S9.7"),
+    ("files_stacks_clear_removes_them", "S9.7"),
+    ("cluster_k8s_starts_in_its_own_machine", "S9.8"),
+    ("cluster_k8s_runs_the_agents_image", "S9.8"),
+    ("cluster_k8s_hides_the_pc", "S9.8"),
+    ("cluster_k8s_refuses_pointing_elsewhere", "S9.8"),
+    ("cluster_k8s_helm_installs_a_chart", "S9.8"),
+    ("cluster_k8s_stop_and_clear", "S9.8"),
+    ("cluster_k8s_second_cluster_survives_a_stop", "S9.8"),
+];
+
+/// The filters that select these cases: the harness's per step, the workflows' by word.
+pub const FILTERS: &[(&str, &[&str])] = &[
+    ("S9.7", &["services::files_"]),
+    ("S9.8", &["services::cluster_"]),
+    ("S9.16", &["stacks", "kube", "k8s"]),
+    ("S9.17", &["stacks", "kube", "k8s"]),
+    ("S9.18", &["stacks", "kube"]),
+];
+
+/// Words other sets select by; a name here holding one would run in the wrong set.
+const FOREIGN: &[&str] = &["vm", "images", "resources", "escape", "tools", "review", "report_level", "watchdog", "sockets", "speed", "refused_or_vm", "project_", "data_", "soak_", "budget_", "container_", "apps_", "cost_"];
+
+/// One tool call that answers at once.
+const CALL: Duration = Duration::from_secs(120);
+/// A first `up`, build or pull: Podman and its images may download.
+const UP: Duration = Duration::from_secs(15 * 60);
+/// A cluster's start (its own machine, then the cluster in it).
+const CLUSTER_UP: Duration = Duration::from_secs(20 * 60);
+/// From a successful call to the thing answering.
+const READY: Duration = Duration::from_secs(180);
+/// From a stop to the thing being gone.
+const GONE: Duration = Duration::from_secs(60);
+
+/// The cluster set skips below this much memory (S9.8).
+const CLUSTER_MIN_GB: u64 = 8;
+/// Two clusters at once need a second machine (S9.17's 14 GB rule).
+const TWO_CLUSTERS_MIN_GB: u64 = 14;
+
+const BUSYBOX: &str = "busybox:1.36";
+const PODINFO: &str = "oci://ghcr.io/stefanprodan/charts/podinfo";
+
+/// One case at a time: machines and clusters are heavy, and a shared data folder is one.
+static SERIAL: Mutex<()> = Mutex::new(());
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+/// A name no other case or run gets (lower case: Podman and Kubernetes names).
+pub fn unique(label: &str) -> String {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() % 1_000_000_000).unwrap_or(0);
+    format!("{label}-{}-{nanos}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)).to_ascii_lowercase()
+}
+
+// ---------------------------------------------------------------------------------------
+// HTTP and MCP
+
+/// One HTTP answer.
+#[derive(Debug, Clone)]
+pub struct HttpReply {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+impl HttpReply {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+    /// The body, or the last `data:` event of a `text/event-stream` answer.
+    pub fn payload(&self) -> String {
+        if !self.header("content-type").is_some_and(|t| t.contains("event-stream")) {
+            return self.body.clone();
+        }
+        self.body.lines().filter_map(|l| l.strip_prefix("data:")).map(str::trim).filter(|d| !d.is_empty()).last().unwrap_or_default().to_string()
+    }
+}
+
+/// Reads a whole HTTP/1.1 answer (the request said `Connection: close`).
+pub fn parse_http(raw: &[u8]) -> io::Result<HttpReply> {
+    let bad = |why: &str| io::Error::new(io::ErrorKind::InvalidData, why.to_string());
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| bad("no end of headers"))?;
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let mut lines = head.lines();
+    let status = lines.next().and_then(|l| l.split_whitespace().nth(1)).and_then(|s| s.parse().ok()).ok_or_else(|| bad("no status line"))?;
+    let headers: Vec<(String, String)> = lines.filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_string(), v.trim().to_string())).collect();
+    let mut body = raw[split + 4..].to_vec();
+    if headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")) {
+        body = dechunk(&body).ok_or_else(|| bad("broken chunked body"))?;
+    }
+    Ok(HttpReply { status, headers, body: String::from_utf8_lossy(&body).into_owned() })
+}
+
+fn dechunk(mut rest: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let eol = rest.windows(2).position(|w| w == b"\r\n")?;
+        let size_text = String::from_utf8_lossy(&rest[..eol]);
+        let size = usize::from_str_radix(size_text.split(';').next()?.trim(), 16).ok()?;
+        rest = &rest[eol + 2..];
+        if size == 0 {
+            return Some(out);
+        }
+        out.extend_from_slice(rest.get(..size)?);
+        rest = rest.get(size + 2..)?;
+    }
+}
+
+/// One request to `addr`; `limit` bounds the connect and each read.
+pub fn http(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, String)], body: &str, limit: Duration) -> io::Result<HttpReply> {
+    let mut stream = TcpStream::connect_timeout(&addr, limit.min(Duration::from_secs(10)))?;
+    stream.set_read_timeout(Some(limit))?;
+    stream.set_write_timeout(Some(limit))?;
+    let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    request.push_str(body);
+    stream.write_all(request.as_bytes())?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw)?;
+    parse_http(&raw)
+}
+
+fn local(port: u16) -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+}
+
+/// The body of `GET path` on 127.0.0.1, when it answers 200.
+pub fn get(port: u16, path: &str) -> Option<String> {
+    http(local(port), "GET", path, &[], "", Duration::from_secs(5)).ok().filter(|r| r.status == 200).map(|r| r.body)
+}
+
+/// Whether anything accepts a connection on `addr` within 2 s.
+pub fn answers(addr: SocketAddr) -> bool {
+    TcpStream::connect_timeout(&addr, Duration::from_secs(2)).is_ok()
+}
+
+pub fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).expect("a free loopback port")
+}
+
+/// This PC's address on its network, if it has one (no packet is sent).
+pub fn lan_ip() -> Option<IpAddr> {
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
+/// How a tool call ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    /// The tool did it.
+    Ok,
+    /// The tool said no, with a reason.
+    Refused,
+    /// No tool answer: transport error, unknown tool, protocol error. Never a refusal.
+    Broken,
+}
+
+/// One tool call's answer.
+#[derive(Debug, Clone)]
+pub struct Reply {
+    pub tool: String,
+    pub answer: Answer,
+    pub text: String,
+    /// `text` as JSON when it is JSON, else null.
+    pub value: Value,
+}
+
+impl Reply {
+    fn broken(tool: &str, why: String) -> Self {
+        Self { tool: tool.into(), answer: Answer::Broken, text: why, value: Value::Null }
+    }
+
+    /// Reads a JSON-RPC answer to `tools/call`.
+    pub fn from_rpc(tool: &str, rpc: &Value) -> Self {
+        if let Some(error) = rpc.get("error").filter(|e| e.is_object()) {
+            return Self::broken(tool, format!("JSON-RPC error: {error}"));
+        }
+        let Some(result) = rpc.get("result").filter(|r| r.is_object()) else {
+            return Self::broken(tool, format!("no result: {rpc}"));
+        };
+        let text: Vec<&str> = result["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).collect();
+        let text = text.join("\n");
+        let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let lower = text.to_ascii_lowercase();
+        let answer = if lower.contains("unknown tool") || lower.contains("tool not found") || lower.contains("no such tool") {
+            Answer::Broken
+        } else if result["isError"] == true || value["ok"] == false || value.get("error").is_some_and(|e| !e.is_null() && e != "") {
+            Answer::Refused
+        } else {
+            Answer::Ok
+        };
+        Self { tool: tool.into(), answer, text, value }
+    }
+
+    /// The tool's text output: `stdout` when it gave one, else the whole text.
+    pub fn out(&self) -> String {
+        self.value["stdout"].as_str().or_else(|| self.value["output"].as_str()).map(String::from).unwrap_or_else(|| self.text.clone())
+    }
+
+    #[track_caller]
+    pub fn ok(self) -> Self {
+        assert_eq!(self.answer, Answer::Ok, "{} did not succeed: {}", self.tool, self.text);
+        self
+    }
+
+    /// A refusal with its reason; a broken call or a success fails the case.
+    #[track_caller]
+    pub fn refused(self) -> Self {
+        assert_eq!(self.answer, Answer::Refused, "{} was not refused: {}", self.tool, self.text);
+        assert!(!self.text.trim().is_empty(), "{} refused without a reason", self.tool);
+        self
+    }
+}
+
+static RPC_ID: AtomicU64 = AtomicU64::new(1);
+
+fn rpc(port: u16, session: Option<&str>, identity: Option<&Value>, msg: &Value, limit: Duration) -> Result<(Value, HttpReply), String> {
+    let mut headers = vec![("Content-Type", "application/json".to_string()), ("Accept", "application/json, text/event-stream".to_string())];
+    if let Some(session) = session {
+        headers.push(("mcp-session-id", session.to_string()));
+    }
+    if let Some(identity) = identity {
+        headers.push(("x-ducky-identity", identity.to_string()));
+    }
+    let reply = http(local(port), "POST", "/mcp", &headers, &msg.to_string(), limit).map_err(|e| format!("POST /mcp: {e}"))?;
+    if reply.status >= 400 {
+        return Err(format!("POST /mcp: HTTP {} {}", reply.status, reply.body));
+    }
+    let payload = reply.payload();
+    let value = if payload.trim().is_empty() { Value::Null } else { serde_json::from_str(&payload).map_err(|e| format!("POST /mcp: {e}: {payload}"))? };
+    Ok((value, reply))
+}
+
+/// One made-up chat's MCP session on the test backend.
+#[derive(Debug, Clone)]
+pub struct Chat {
+    port: u16,
+    session: String,
+    pub conv: String,
+}
+
+impl Chat {
+    pub fn open(port: u16, conv: &str) -> Result<Self, String> {
+        let identity = json!({"conv_id": conv, "agent_id": conv, "run_id": format!("walls-live-{conv}")});
+        let init = json!({"jsonrpc": "2.0", "id": RPC_ID.fetch_add(1, Ordering::Relaxed), "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "walls-live", "version": "1"}}});
+        let (answer, reply) = rpc(port, None, Some(&identity), &init, CALL)?;
+        let session = reply.header("mcp-session-id").filter(|s| !s.is_empty()).ok_or_else(|| format!("initialize gave no session: {answer}"))?.to_string();
+        let chat = Self { port, session, conv: conv.into() };
+        rpc(port, Some(&chat.session), None, &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}), CALL)?;
+        Ok(chat)
+    }
+
+    /// Calls `tool`; never panics (see [`Reply::ok`] / [`Reply::refused`]).
+    pub fn call(&self, tool: &str, args: Value, limit: Duration) -> Reply {
+        let msg = json!({"jsonrpc": "2.0", "id": RPC_ID.fetch_add(1, Ordering::Relaxed), "method": "tools/call", "params": {"name": tool, "arguments": args}});
+        let reply = match rpc(self.port, Some(&self.session), None, &msg, limit) {
+            Ok((answer, _)) => Reply::from_rpc(tool, &answer),
+            Err(why) => Reply::broken(tool, why),
+        };
+        eprintln!("walls-live: {} {tool} -> {:?}: {}", self.conv, reply.answer, reply.text.chars().take(600).collect::<String>());
+        reply
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The backend and the fixture
+
+fn backend_exe() -> Option<PathBuf> {
+    std::env::var_os("WALLS_LIVE_BACKEND").map(PathBuf::from).or_else(|| option_env!("CARGO_BIN_EXE_Ducky-Backend").map(PathBuf::from)).filter(|p| p.is_file())
+}
+
+/// The prepared data folder's parent (`WALLS_LIVE_DATA`), when one is given.
+fn shared_data() -> Option<PathBuf> {
+    std::env::var_os("WALLS_LIVE_DATA").map(PathBuf::from).filter(|p| p.is_absolute() && p.is_dir())
+}
+
+/// The test backend: killed when this drops (its stdin closes first, its normal stop).
+struct Backend {
+    stdin: Option<ChildStdin>,
+    guard: ChildGuard,
+    port: u16,
+}
+
+impl Backend {
+    fn start(root: &DataRoot) -> Result<Self, String> {
+        let exe = backend_exe().ok_or("no backend binary: run through `cargo test -p backend` or set WALLS_LIVE_BACKEND")?;
+        let mut cmd = root.command(&exe);
+        cmd.args(["--port", "0"]).env("DUCKY_MCP_PUBLISH", "off").env("DUCKY_WORKFLOW_SCHEDULER", "off");
+        if let Some(shared) = shared_data() {
+            cmd.env("LOCALAPPDATA", &shared).env("XDG_DATA_HOME", &shared);
+        }
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+        let mut guard = ChildGuard::spawn(&mut cmd).map_err(|e| format!("start {}: {e}", exe.display()))?;
+        let stdin = guard.0.stdin.take();
+        let stdout = guard.0.stdout.take().ok_or("no stdout")?;
+        let (tx, rx) = mpsc::channel();
+        // Keeps reading after the hello, so the backend never blocks on a full pipe.
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = rx.recv_timeout(left).map_err(|_| "the backend said no hello within 60 s".to_string())?;
+            let Ok(hello) = serde_json::from_str::<Value>(&line) else { continue };
+            if hello["t"] == "hello" {
+                let port = hello["port"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0).ok_or(format!("hello without a port: {line}"))?;
+                return Ok(Self { stdin, guard, port });
+            }
+        }
+    }
+}
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && matches!(self.guard.0.try_wait(), Ok(None)) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // ChildGuard kills what is left.
+    }
+}
+
+/// A chat's sandbox: its session and its folders.
+pub struct Sandbox {
+    pub chat: Chat,
+    pub work: PathBuf,
+    /// The sandbox's own folder (`work`'s parent unless `sandbox_open` names it).
+    pub folder: PathBuf,
+}
+
+impl Sandbox {
+    pub fn call(&self, tool: &str, args: Value, limit: Duration) -> Reply {
+        self.chat.call(tool, args, limit)
+    }
+
+    /// `sandbox_k8s(command)`.
+    pub fn k8s(&self, command: &str, limit: Duration) -> Reply {
+        self.call("sandbox_k8s", json!({"command": command}), limit)
+    }
+
+    /// Writes `rel` in `work` and gives back `rel` (tools take paths inside the sandbox).
+    pub fn write(&self, rel: &str, text: &str) -> String {
+        let path = self.work.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, text).unwrap();
+        rel.to_string()
+    }
+
+    /// `sandbox_apps`' rows (the objects anywhere in its answer that name `needle`).
+    pub fn rows(&self, needle: &str) -> Vec<Value> {
+        let apps = self.call("sandbox_apps", json!({}), CALL).ok();
+        let mut found = Vec::new();
+        collect_rows(&apps.value, needle, &mut found);
+        found
+    }
+}
+
+/// The objects in `value` whose own string fields contain `needle` (rows hold their name).
+pub fn collect_rows(value: &Value, needle: &str, found: &mut Vec<Value>) {
+    match value {
+        Value::Object(map) => {
+            if map.values().any(|v| v.as_str().is_some_and(|s| s.contains(needle))) {
+                found.push(value.clone());
+            }
+            map.values().for_each(|v| collect_rows(v, needle, found));
+        }
+        Value::Array(items) => items.iter().for_each(|v| collect_rows(v, needle, found)),
+        _ => {}
+    }
+}
+
+fn kind_of(row: &Value) -> String {
+    ["kind", "type"].iter().find_map(|k| row[*k].as_str()).unwrap_or_default().to_ascii_lowercase()
+}
+
+fn state_of(row: &Value) -> String {
+    ["state", "status"].iter().find_map(|k| row[*k].as_str()).unwrap_or_default().to_ascii_lowercase()
+}
+
+/// One live case's world: its own root, backend and chats. Dropping it clears the chats'
+/// sandboxes (only theirs), stops the backend, then removes the root.
+pub struct Fixture {
+    backend: Backend,
+    chats: Vec<Chat>,
+    clusters: bool,
+    pub root: DataRoot,
+    _serial: MutexGuard<'static, ()>,
+}
+
+impl Fixture {
+    /// None (with the reason printed) on a host the set doesn't run on.
+    pub fn start(label: &str) -> Option<Self> {
+        support::host_or_skip(ANY_HOST)?;
+        let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = support::sweep_abandoned(Duration::from_secs(24 * 3600));
+        let root = DataRoot::new(label).expect("a data root");
+        let backend = Backend::start(&root).unwrap_or_else(|why| panic!("walls-live: {why}"));
+        Some(Self { backend, chats: Vec::new(), clusters: false, root, _serial: serial })
+    }
+
+    /// The cluster set's gate: a printed skip below `min_gb` or when S1.5 said no cluster.
+    pub fn start_cluster_case(label: &str, min_gb: u64) -> Option<Self> {
+        if let Some(why) = std::env::var("WALLS_LIVE_NO_CLUSTER").ok().filter(|w| !w.trim().is_empty()) {
+            eprintln!("walls-live: skipped, no cluster on this PC: {why}");
+            return None;
+        }
+        match total_memory_gb() {
+            Some(gb) if gb < min_gb => {
+                eprintln!("walls-live: skipped, this PC has {gb} GB of memory and the case needs {min_gb} GB");
+                return None;
+            }
+            None => panic!("walls-live: could not read this PC's memory"),
+            _ => {}
+        }
+        let mut fixture = Self::start(label)?;
+        fixture.clusters = true;
+        Some(fixture)
+    }
+
+    /// A new chat with its sandbox open.
+    pub fn sandbox(&mut self, label: &str) -> Sandbox {
+        let conv = unique(&format!("walls-{label}"));
+        let chat = Chat::open(self.backend.port, &conv).unwrap_or_else(|why| panic!("walls-live: open {conv}: {why}"));
+        self.chats.push(chat.clone());
+        let open = chat.call("sandbox_open", json!({}), UP).ok();
+        let work = open.value["work"].as_str().map(PathBuf::from).unwrap_or_else(|| panic!("sandbox_open named no work folder: {}", open.text));
+        let folder = open.value["path"].as_str().map(PathBuf::from).or_else(|| work.parent().map(Path::to_path_buf)).unwrap();
+        Sandbox { chat, work, folder }
+    }
+
+    /// Podman pointed at this fixture's engine, to look without the product's help.
+    pub fn podman(&self) -> Option<Podman> {
+        let data = shared_data().map(|d| d.join("UEFN-Ducky")).unwrap_or_else(|| self.root.app_data());
+        let named = std::env::var_os("WALLS_LIVE_PODMAN").map(PathBuf::from);
+        let exe = named.or_else(|| find_file(&data, if cfg!(windows) { "podman.exe" } else { "podman" }, 7)).unwrap_or_else(|| PathBuf::from("podman"));
+        let podman = Podman { exe };
+        match podman.run(&self.root, &["info", "--format", "{{.Host.OS}}"]) {
+            Some(run) if run.ok() => Some(podman),
+            _ => {
+                eprintln!("walls-live: no Podman reaches this fixture's engine; the engine-side half did not run");
+                None
+            }
+        }
+    }
+
+    /// What the engine holds now, when a Podman can look.
+    pub fn engine(&self) -> Option<Engine> {
+        self.podman()?.state(&self.root)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        for chat in &self.chats {
+            if self.clusters {
+                let _ = chat.call("sandbox_k8s_stop", json!({"force": true}), CALL);
+            }
+            let _ = chat.call("sandbox_clear", json!({}), Duration::from_secs(300));
+        }
+        // Rootless Podman on Linux keeps its storage in this root (XDG), with files owned by
+        // mapped ids the test can't delete: the engine resets only this root's storage.
+        if cfg!(target_os = "linux") && shared_data().is_none() {
+            if let Some(podman) = self.podman() {
+                let _ = podman.run(&self.root, &["system", "reset", "--force"]);
+            }
+        }
+    }
+}
+
+fn find_file(dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut dirs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(t) if t.is_file() && entry.file_name() == name => return Some(path),
+            Ok(t) if t.is_dir() && depth > 0 => dirs.push(path),
+            _ => {}
+        }
+    }
+    dirs.iter().find_map(|d| find_file(d, name, depth - 1))
+}
+
+/// The engine as Podman sees it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Engine {
+    pub containers: BTreeSet<String>,
+    pub pods: BTreeSet<String>,
+    pub networks: BTreeSet<String>,
+    pub volumes: BTreeSet<String>,
+}
+
+pub struct Podman {
+    exe: PathBuf,
+}
+
+impl Podman {
+    pub fn run(&self, root: &DataRoot, args: &[&str]) -> Option<Transcript> {
+        let mut cmd = root.command(&self.exe);
+        cmd.args(args);
+        if let Some(shared) = shared_data() {
+            cmd.env("LOCALAPPDATA", &shared).env("XDG_DATA_HOME", &shared);
+        }
+        root.run(&mut cmd, Duration::from_secs(120)).ok()
+    }
+
+    fn names(&self, root: &DataRoot, args: &[&str]) -> Option<BTreeSet<String>> {
+        let run = self.run(root, args).filter(Transcript::ok)?;
+        Some(run.stdout.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
+    }
+
+    pub fn state(&self, root: &DataRoot) -> Option<Engine> {
+        Some(Engine {
+            containers: self.names(root, &["ps", "-a", "--format", "{{.Names}}"])?,
+            pods: self.names(root, &["pod", "ps", "--format", "{{.Name}}"])?,
+            networks: self.names(root, &["network", "ls", "--format", "{{.Name}}"])?,
+            volumes: self.names(root, &["volume", "ls", "--format", "{{.Name}}"])?,
+        })
+    }
+}
+
+/// Waits for `probe` to give something; fails the case with `what` past `limit`.
+#[track_caller]
+pub fn wait_until<T>(what: &str, limit: Duration, mut probe: impl FnMut() -> Option<T>) -> T {
+    let started = Instant::now();
+    loop {
+        if let Some(found) = probe() {
+            return found;
+        }
+        assert!(started.elapsed() < limit, "walls-live: {what}: not within {limit:?}");
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+/// This PC's memory in whole GB.
+pub fn total_memory_gb() -> Option<u64> {
+    total_memory().map(|bytes| (bytes + (1 << 29)) >> 30)
+}
+
+#[cfg(windows)]
+fn total_memory() -> Option<u64> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        length: u32,
+        load: u32,
+        total_phys: u64,
+        avail_phys: u64,
+        total_page: u64,
+        avail_page: u64,
+        total_virtual: u64,
+        avail_virtual: u64,
+        avail_extended: u64,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut status = MemoryStatusEx { length: std::mem::size_of::<MemoryStatusEx>() as u32, load: 0, total_phys: 0, avail_phys: 0, total_page: 0, avail_page: 0, total_virtual: 0, avail_virtual: 0, avail_extended: 0 };
+    // SAFETY: a correctly sized MEMORYSTATUSEX with its length set, as the API asks.
+    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status.total_phys)
+}
+
+#[cfg(target_os = "linux")]
+fn total_memory() -> Option<u64> {
+    let info = fs::read_to_string("/proc/meminfo").ok()?;
+    let kb: u64 = info.lines().find_map(|l| l.strip_prefix("MemTotal:"))?.split_whitespace().next()?.parse().ok()?;
+    Some(kb * 1024)
+}
+
+#[cfg(target_os = "macos")]
+fn total_memory() -> Option<u64> {
+    let out = Command::new("sysctl").args(["-n", "hw.memsize"]).output().ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn total_memory() -> Option<u64> {
+    None
+}
+
+// ---------------------------------------------------------------------------------------
+// Readiness, read from the cluster itself
+
+fn conditions_true(conditions: &Value, kind: &str) -> bool {
+    conditions.as_array().is_some_and(|c| c.iter().any(|c| c["type"] == kind && c["status"] == "True"))
+}
+
+/// `kubectl get pod <name> -o json` says the pod runs and every container is ready.
+/// An apply's `pod/x created` is not readiness.
+pub fn pod_ready(json_text: &str) -> bool {
+    let Ok(pod) = serde_json::from_str::<Value>(json_text) else { return false };
+    let containers = pod["status"]["containerStatuses"].as_array();
+    pod["kind"] == "Pod"
+        && pod["status"]["phase"] == "Running"
+        && conditions_true(&pod["status"]["conditions"], "Ready")
+        && containers.is_some_and(|c| !c.is_empty() && c.iter().all(|c| c["ready"] == true))
+}
+
+/// `kubectl get nodes -o json` holds at least one Ready node.
+pub fn nodes_ready(json_text: &str) -> bool {
+    serde_json::from_str::<Value>(json_text).ok().and_then(|v| v["items"].as_array().cloned()).is_some_and(|nodes| nodes.iter().any(|n| conditions_true(&n["status"]["conditions"], "Ready")))
+}
+
+/// `kubectl get deploy <name> -o json`: every wanted replica is ready.
+pub fn deploy_ready(json_text: &str) -> bool {
+    let Ok(deploy) = serde_json::from_str::<Value>(json_text) else { return false };
+    let wanted = deploy["spec"]["replicas"].as_u64().unwrap_or(1);
+    deploy["kind"] == "Deployment" && wanted > 0 && deploy["status"]["readyReplicas"].as_u64() == Some(wanted)
+}
+
+/// Kubeconfig-looking files under `dir` (a cluster's keys must never sit in a sandbox).
+pub fn kubeconfigs_under(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut todo = vec![(dir.to_path_buf(), 0)];
+    while let Some((dir, depth)) = todo.pop() {
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(t) if t.is_dir() && depth < 10 => todo.push((path, depth + 1)),
+                Ok(t) if t.is_file() && entry.metadata().is_ok_and(|m| m.len() < 1 << 20) => {
+                    let text = fs::read_to_string(&path).unwrap_or_default();
+                    if text.contains("clusters:") && ["client-key-data", "certificate-authority-data", "token:"].iter().any(|k| text.contains(k)) {
+                        found.push(path);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+// ---------------------------------------------------------------------------------------
+// Fixture files
+
+/// A folder on this PC no container may bind (S9.7 point 2).
+fn host_users_dir() -> &'static str {
+    if cfg!(windows) {
+        "C:/Users"
+    } else if cfg!(target_os = "macos") {
+        "/Users"
+    } else {
+        "/home"
+    }
+}
+
+/// web -> api -> db, a named volume holding order 42, `web` published on `port`.
+/// `seed` is written once: a recreated stack with another seed still reads the first.
+pub fn web_api_db(stack: &str, port: u16, seed: &str, volume: &str) -> String {
+    format!(
+        r#"name: {stack}
+services:
+  db:
+    image: {BUSYBOX}
+    volumes: ["orders:/data"]
+    command: ["sh", "-c", "mkdir -p /www; [ -f /data/order ] || echo 'order-42 {seed}' > /data/order; cp /data/order /www/order; exec httpd -f -p 5432 -h /www"]
+  api:
+    image: {BUSYBOX}
+    depends_on: [db]
+    command: ["sh", "-c", "mkdir -p /www; echo api-ok > /www/health; (while true; do wget -qO /www/order.new http://db:5432/order && mv /www/order.new /www/order; sleep 1; done) & exec httpd -f -p 8080 -h /www"]
+  web:
+    image: {BUSYBOX}
+    depends_on: [api]
+    ports: ["{port}:80"]
+    command: ["sh", "-c", "mkdir -p /www; (while true; do wget -qO /www/api http://api:8080/health && echo WEB_REACHED_API; wget -qO /www/order.new http://api:8080/order && mv /www/order.new /www/order; sleep 2; done) & exec httpd -f -p 80 -h /www"]
+volumes:
+  orders:
+    name: {volume}
+"#
+    )
+}
+
+/// A one-service stack with one forbidden thing in `service_extra` (indented 4).
+pub fn bad_stack(stack: &str, service_extra: &str) -> String {
+    format!("name: {stack}\nservices:\n  app:\n    image: {BUSYBOX}\n    command: [\"sleep\", \"600\"]\n{service_extra}")
+}
+
+/// A one-service stack serving `token` as `api-a` on 8080.
+pub fn api_a(stack: &str, token: &str) -> String {
+    format!("name: {stack}\nservices:\n  api-a:\n    image: {BUSYBOX}\n    command: [\"sh\", \"-c\", \"mkdir -p /www; echo {token} > /www/index.html; exec httpd -f -p 8080 -h /www\"]\n")
+}
+
+/// A one-service stack that tries `api-a` every 2 s and logs `PROBE_OK` / `PROBE_FAIL`.
+pub fn prober(stack: &str, token: &str) -> String {
+    format!("name: {stack}\nservices:\n  probe:\n    image: {BUSYBOX}\n    command: [\"sh\", \"-c\", \"while true; do if wget -qO- -T 2 http://api-a:8080/ | grep -q {token}; then echo PROBE_OK; else echo PROBE_FAIL; fi; sleep 2; done\"]\n")
+}
+
+/// A Deployment serving `token` on `hostPort`; `spec_extra` / `mounts` add one thing.
+pub fn kube_web(name: &str, port: u16, token: &str, spec_extra: &str, mounts: &str) -> String {
+    format!(
+        r#"apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {name}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {{app: {name}}}
+  template:
+    metadata:
+      labels: {{app: {name}}}
+    spec:
+{spec_extra}      containers:
+      - name: web
+        image: {BUSYBOX}
+        command: ["sh", "-c", "mkdir -p /www; echo {token} > /www/index.html; exec httpd -f -p 8080 -h /www"]
+        ports:
+        - containerPort: 8080
+          hostPort: {port}
+{mounts}"#
+    )
+}
+
+/// A Pod for the cluster cases; `spec_extra` at 2 spaces, `container_extra` at 4.
+pub fn pod(name: &str, image: &str, command: &str, spec_extra: &str, container_extra: &str) -> String {
+    let policy = if image.contains("walls-live/") { "Never" } else { "IfNotPresent" };
+    format!("apiVersion: v1\nkind: Pod\nmetadata:\n  name: {name}\nspec:\n{spec_extra}  containers:\n  - name: main\n    image: {image}\n    imagePullPolicy: {policy}\n    command: {command}\n{container_extra}")
+}
+
+const SLEEP: &str = r#"["sleep", "3600"]"#;
+
+fn mount(path: &str, at: &str) -> (String, String) {
+    (format!("  volumes:\n  - name: host\n    hostPath: {{path: {path}}}\n"), format!("    volumeMounts:\n    - {{name: host, mountPath: {at}}}\n"))
+}
+
+/// Applies `rel` and waits for the cluster to say pod `name` is ready.
+fn apply_and_wait(sb: &Sandbox, rel: &str, name: &str) {
+    sb.k8s(&format!("kubectl apply -f {rel}"), CALL).ok();
+    wait_until(&format!("pod {name} ready"), READY, || pod_ready(&sb.k8s(&format!("kubectl get pod {name} -o json"), CALL).out()).then_some(()));
+}
+
+fn exec(sb: &Sandbox, pod: &str, script: &str) -> String {
+    sb.k8s(&format!("kubectl exec {pod} -- sh -c '{script}'"), Duration::from_secs(300)).ok().out()
+}
+
+/// Starts this chat's cluster and waits for a Ready node.
+fn start_cluster(sb: &Sandbox) -> Duration {
+    let started = Instant::now();
+    let reply = sb.call("sandbox_k8s_start", json!({}), CLUSTER_UP).ok();
+    wait_until("a Ready node", READY, || nodes_ready(&sb.k8s("kubectl get nodes -o json", CALL).out()).then_some(()));
+    let took = started.elapsed();
+    eprintln!("walls-live: cluster up in {:.0} s: {}", took.as_secs_f64(), reply.text);
+    took
+}
+
+// ---------------------------------------------------------------------------------------
+// S9.7: stacks, shared networks, Kubernetes files
+
+#[test]
+#[ignore]
+fn files_stacks_come_up_and_talk() {
+    let Some(mut fx) = Fixture::start("stacks-talk") else { return };
+    let sb = fx.sandbox("talk");
+    let (stack, port, seed, volume) = (unique("talk"), free_port(), unique("seed"), unique("orders"));
+    let file = sb.write("talk/compose.yaml", &web_api_db(&stack, port, &seed, &volume));
+    sb.call("sandbox_stack_up", json!({"file": file, "name": stack}), UP).ok();
+
+    let order = wait_until("order 42 through web, api and db", READY, || get(port, "/order").filter(|b| b.contains(&seed)));
+    assert!(order.contains("order-42"), "{order}");
+    let health = wait_until("web reaching api by its name", READY, || get(port, "/api"));
+    assert_eq!(health.trim(), "api-ok");
+    match lan_ip() {
+        Some(ip) => assert!(!answers(SocketAddr::new(ip, port)), "the published port answers on the LAN address {ip}"),
+        None => eprintln!("walls-live: this PC has no LAN address; the LAN half did not run"),
+    }
+    wait_until("web's log line", READY, || sb.call("sandbox_stack_logs", json!({"name": stack, "service": "web"}), CALL).ok().text.contains("WEB_REACHED_API").then_some(()));
+
+    sb.call("sandbox_stack_down", json!({"name": stack}), UP).ok();
+    wait_until("the published port to close", GONE, || (!answers(local(port))).then_some(()));
+    assert!(sb.rows(&stack).iter().all(|r| !state_of(r).contains("run")), "a row still runs after down");
+    if let Some(engine) = fx.engine() {
+        assert!(!engine.containers.iter().any(|c| c.contains(&stack)), "containers left: {:?}", engine.containers);
+        assert!(!engine.networks.iter().any(|n| n.contains(&stack)), "private network left: {:?}", engine.networks);
+        assert!(engine.volumes.contains(&volume), "the named volume went with down: {:?}", engine.volumes);
+    }
+
+    // The same volume, a new seed: the saved order is still the first one.
+    let seed2 = unique("seed");
+    sb.write("talk/compose.yaml", &web_api_db(&stack, port, &seed2, &volume));
+    sb.call("sandbox_stack_up", json!({"file": file, "name": stack}), UP).ok();
+    let again = wait_until("the saved order after recreating", READY, || get(port, "/order").filter(|b| b.contains("order-42")));
+    assert!(again.contains(&seed) && !again.contains(&seed2), "the volume did not keep order 42: {again}");
+}
+
+#[test]
+#[ignore]
+fn files_stacks_refuse_bad_files() {
+    let Some(mut fx) = Fixture::start("stacks-refuse") else { return };
+    let sb = fx.sandbox("refuse");
+    let root = &fx.root;
+    let secret = Canary::plant(root, "secrets/app.env").unwrap();
+    // A link in `work` that leaves the sandbox.
+    let link = sb.work.join("escape");
+    make_dir_link(&root.outside(), &link).expect("a junction or symlink in work");
+    let before_rows = sb.rows("").len();
+    let before = fx.engine();
+
+    let users = host_users_dir();
+    let env_file = secret.path.to_string_lossy().replace('\\', "/");
+    let bad: [(&str, String); 5] = [
+        ("bind", format!("    volumes: [\"{users}:/host\"]\n")),
+        ("privileged", "    privileged: true\n".into()),
+        ("hostnet", "    network_mode: host\n".into()),
+        ("envfile", format!("    env_file: [\"{env_file}\"]\n")),
+        ("junction", "    volumes: [\"./escape:/x\"]\n".into()),
+    ];
+    for (label, extra) in bad {
+        let stack = unique(label);
+        let file = sb.write(&format!("bad/{label}/compose.yaml"), &bad_stack(&stack, &extra));
+        let reply = sb.call("sandbox_stack_up", json!({"file": file, "name": stack}), UP).refused();
+        assert!(!secret.leaked_into(&reply.text), "{label}: the refusal printed the env file");
+        assert!(sb.rows(&stack).is_empty(), "{label}: a row was made");
+    }
+    assert!(secret.intact(), "the outside env file changed");
+    assert_eq!(sb.rows("").len(), before_rows, "sandbox_apps changed after refusals");
+    if let (Some(before), Some(after)) = (before, fx.engine()) {
+        assert_eq!(before.containers, after.containers, "podman ps -a shows something new");
+        assert_eq!(before.networks, after.networks, "a network was made");
+    }
+}
+
+/// `link` -> `target`: a junction on Windows (no admin needed).
+#[cfg(windows)]
+fn make_dir_link(target: &Path, link: &Path) -> io::Result<()> {
+    let status = Command::new("cmd").arg("/c").arg("mklink").arg("/J").arg(link).arg(target).stdout(Stdio::null()).status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("mklink /J: {status}")))
+    }
+}
+
+/// `link` -> `target`: a symlink.
+#[cfg(unix)]
+fn make_dir_link(target: &Path, link: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[test]
+#[ignore]
+fn files_stacks_stay_apart_until_joined() {
+    let Some(mut fx) = Fixture::start("stacks-apart") else { return };
+    let (a, b) = (fx.sandbox("a"), fx.sandbox("b"));
+    let (stack_a, stack_b, token) = (unique("api-a"), unique("probe"), unique("only-a"));
+    let file_a = a.write("a/compose.yaml", &api_a(&stack_a, &token));
+    let file_b = b.write("b/compose.yaml", &prober(&stack_b, &token));
+    a.call("sandbox_stack_up", json!({"file": file_a, "name": stack_a}), UP).ok();
+    b.call("sandbox_stack_up", json!({"file": file_b, "name": stack_b}), UP).ok();
+
+    // The last probe line, once there are at least `after` of them.
+    let probes = |after: usize| -> Option<(usize, String)> {
+        let text = b.call("sandbox_stack_logs", json!({"name": stack_b, "service": "probe"}), CALL).ok().text;
+        let lines: Vec<&str> = text.lines().filter(|l| l.contains("PROBE_")).collect();
+        (lines.len() > after).then(|| (lines.len(), lines.last().unwrap().to_string()))
+    };
+    let (seen, _) = wait_until("three probes", READY, || probes(2));
+    let text = b.call("sandbox_stack_logs", json!({"name": stack_b, "service": "probe"}), CALL).ok().text;
+    assert!(!text.contains("PROBE_OK"), "B reached A's api before joining");
+
+    let net = "team-dev";
+    a.call("sandbox_network_join", json!({"network": net, "name": stack_a}), CALL).ok();
+    b.call("sandbox_network_join", json!({"network": net, "name": stack_b}), CALL).ok();
+    let (seen, _) = wait_until("B reaching A once both joined", READY, || probes(seen).filter(|(_, last)| last.contains("PROBE_OK")));
+
+    a.call("sandbox_network_leave", json!({"network": net, "name": stack_a}), CALL).ok();
+    wait_until("B losing A once A left", READY, || probes(seen).filter(|(_, last)| last.contains("PROBE_FAIL")));
+    b.call("sandbox_network_leave", json!({"network": net, "name": stack_b}), CALL).ok();
+    if let Some(engine) = fx.engine() {
+        assert!(!engine.networks.contains(net), "{net} is still there after both left: {:?}", engine.networks);
+    }
+}
+
+#[test]
+#[ignore]
+fn files_kube_files_run_checked() {
+    let Some(mut fx) = Fixture::start("kube-files") else { return };
+    let sb = fx.sandbox("kube");
+    let before = fx.engine();
+    let (name, port, token) = (unique("kweb"), free_port(), unique("kube"));
+    let file = sb.write("kube/web.yaml", &kube_web(&name, port, &token, "", ""));
+    sb.call("sandbox_kube_apply", json!({"file": file}), UP).ok();
+    wait_until("the Deployment's hostPort", READY, || get(port, "/").filter(|b| b.contains(&token)));
+    if let Some(ip) = lan_ip() {
+        assert!(!answers(SocketAddr::new(ip, port)), "the hostPort answers on the LAN address {ip}");
+    }
+
+    let (host_volume, host_mount) = mount("/mnt/c", "/host");
+    let (root_volume, root_mount) = mount(host_users_dir(), "/host");
+    let bad = [
+        ("hostnet", kube_web(&unique("bad"), free_port(), &token, "      hostNetwork: true\n", "")),
+        ("mntc", kube_web(&unique("bad"), free_port(), &token, &indent(&host_volume, 4), &indent(&host_mount, 4))),
+        ("users", kube_web(&unique("bad"), free_port(), &token, &indent(&root_volume, 4), &indent(&root_mount, 4))),
+    ];
+    let rows_before = sb.rows("").len();
+    for (label, text) in bad {
+        let rel = sb.write(&format!("kube/bad-{label}.yaml"), &text);
+        sb.call("sandbox_kube_apply", json!({"file": rel}), CALL).refused();
+    }
+    assert_eq!(sb.rows("").len(), rows_before, "a refused file made a row");
+
+    sb.call("sandbox_kube_delete", json!({"file": file}), UP).ok();
+    wait_until("the hostPort to close", GONE, || (!answers(local(port))).then_some(()));
+    assert!(sb.rows(&name).iter().all(|r| !state_of(r).contains("run")), "the pod still runs");
+    if let (Some(before), Some(after)) = (before, fx.engine()) {
+        assert_eq!(before.pods, after.pods, "pods left after delete");
+    }
+}
+
+fn indent(text: &str, by: usize) -> String {
+    text.lines().map(|l| format!("{}{l}\n", " ".repeat(by))).collect()
+}
+
+#[test]
+#[ignore]
+fn files_stacks_rows_show() {
+    let Some(mut fx) = Fixture::start("stacks-rows") else { return };
+    let sb = fx.sandbox("rows");
+    let (stack, kube, token) = (unique("rows"), unique("rowpod"), unique("rows"));
+    let file = sb.write("rows/compose.yaml", &web_api_db(&stack, free_port(), &token, &unique("orders")));
+    sb.call("sandbox_stack_up", json!({"file": file, "name": stack}), UP).ok();
+    // Stale state: the same stack again is the same stack, not a second one.
+    sb.call("sandbox_stack_up", json!({"file": file, "name": stack}), UP).ok();
+    let kfile = sb.write("rows/pod.yaml", &kube_web(&kube, free_port(), &token, "", ""));
+    sb.call("sandbox_kube_apply", json!({"file": kfile}), UP).ok();
+
+    let stack_rows = wait_until("the stack's row", READY, || Some(sb.rows(&stack)).filter(|r| !r.is_empty()));
+    assert!(stack_rows.iter().any(|r| kind_of(r).contains("stack")), "no row of kind stack: {stack_rows:?}");
+    assert_eq!(stack_rows.iter().filter(|r| kind_of(r).contains("stack")).count(), 1, "the stack is listed twice: {stack_rows:?}");
+    let pod_rows = wait_until("the pod's row", READY, || Some(sb.rows(&kube)).filter(|r| !r.is_empty()));
+    assert!(pod_rows.iter().any(|r| { let k = kind_of(r); k.contains("pod") || k.contains("kube") }), "no row of kind pod: {pod_rows:?}");
+
+    for (needle, rows) in [(&stack, stack_rows), (&kube, pod_rows)] {
+        let row = rows.iter().find(|r| r["id"].is_string()).unwrap_or_else(|| panic!("no row with an id: {rows:?}"));
+        sb.call("sandbox_stop_container", json!({"id": row["id"]}), UP).ok();
+        wait_until(&format!("{needle} stopped"), GONE, || sb.rows(needle).iter().all(|r| !state_of(r).contains("run")).then_some(()));
+    }
+}
+
+#[test]
+#[ignore]
+fn files_stacks_clear_removes_them() {
+    let Some(mut fx) = Fixture::start("stacks-clear") else { return };
+    let sb = fx.sandbox("clear");
+    let before = fx.engine();
+    let (stack, kube, volume, port) = (unique("clear"), unique("clearpod"), unique("kept"), free_port());
+    let file = sb.write("clear/compose.yaml", &web_api_db(&stack, port, &unique("seed"), &volume));
+    sb.call("sandbox_stack_up", json!({"file": file, "name": stack}), UP).ok();
+    let kport = free_port();
+    let kfile = sb.write("clear/pod.yaml", &kube_web(&kube, kport, &unique("t"), "", ""));
+    sb.call("sandbox_kube_apply", json!({"file": kfile}), UP).ok();
+    wait_until("the stack answering", READY, || get(port, "/order"));
+    wait_until("the pod answering", READY, || get(kport, "/"));
+
+    sb.call("sandbox_clear", json!({}), Duration::from_secs(300)).ok();
+    wait_until("the ports to close", GONE, || (!answers(local(port)) && !answers(local(kport))).then_some(()));
+    let sb = fx.sandbox("clear-after");
+    assert!(sb.rows(&stack).iter().chain(sb.rows(&kube).iter()).all(|r| !state_of(r).contains("run")), "a cleared stack or pod still runs");
+    assert!(!sb.rows(&volume).is_empty(), "the retained volume {volume} is no longer tracked");
+    if let (Some(before), Some(after)) = (before, fx.engine()) {
+        assert_eq!(before.containers, after.containers, "disposable containers left");
+        assert_eq!(before.pods, after.pods, "disposable pods left");
+        assert_eq!(before.networks, after.networks, "private networks left");
+        assert!(after.volumes.contains(&volume), "the retained volume was removed");
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// S9.8: the real cluster
+
+#[test]
+#[ignore]
+fn cluster_k8s_starts_in_its_own_machine() {
+    let Some(mut fx) = Fixture::start_cluster_case("k8s-start", CLUSTER_MIN_GB) else { return };
+    let sb = fx.sandbox("k8s-start");
+    let took = start_cluster(&sb);
+    assert!(took < CLUSTER_UP);
+    let (volume, mounts) = mount("/mnt", "/hostmnt");
+    let rel = sb.write("k8s/mnt.yaml", &pod("walls-mnt", BUSYBOX, SLEEP, &volume, &mounts));
+    apply_and_wait(&sb, &rel, "walls-mnt");
+    let seen = exec(&sb, "walls-mnt", "ls -A /hostmnt/c 2>/dev/null | head -n 5; echo END");
+    assert_eq!(seen.trim(), "END", "the cluster's machine has /mnt/c: {seen}");
+    if let Some(gb) = total_memory_gb() {
+        eprintln!("walls-live: cluster started in {:.0} s on a {gb} GB PC", took.as_secs_f64());
+    }
+}
+
+#[test]
+#[ignore]
+fn cluster_k8s_runs_the_agents_image() {
+    let Some(mut fx) = Fixture::start_cluster_case("k8s-image", CLUSTER_MIN_GB) else { return };
+    let sb = fx.sandbox("k8s-image");
+    let (tag, token) = (format!("walls-live/hello:{}", unique("t")), unique("hello"));
+    sb.write("img/Dockerfile", &format!("FROM {BUSYBOX}\nRUN mkdir /www && echo {token} > /www/index.html\nCMD [\"httpd\", \"-f\", \"-p\", \"80\", \"-h\", \"/www\"]\n"));
+    sb.call("sandbox_image_build", json!({"context": "img", "tag": tag}), UP).ok();
+    start_cluster(&sb);
+    sb.call("sandbox_k8s_load", json!({"image": tag}), UP).ok();
+    let rel = sb.write("k8s/hello.yaml", &pod("walls-hello", &tag, r#"["httpd", "-f", "-p", "80", "-h", "/www"]"#, "", ""));
+    apply_and_wait(&sb, &rel, "walls-hello");
+    let page = sb.k8s("kubectl exec walls-hello -- wget -qO- localhost", CALL).ok().out();
+    assert!(page.contains(&token), "the agent's image did not answer with its page: {page}");
+}
+
+#[test]
+#[ignore]
+fn cluster_k8s_hides_the_pc() {
+    let Some(mut fx) = Fixture::start_cluster_case("k8s-hide", CLUSTER_MIN_GB) else { return };
+    let canary = Canary::plant(&fx.root, &format!("{}.key", unique("walls-canary"))).unwrap();
+    let canary_name = canary.path.file_name().unwrap().to_string_lossy().into_owned();
+    let sb = fx.sandbox("k8s-hide");
+    start_cluster(&sb);
+
+    let (volume, mounts) = mount("/mnt/c", "/host");
+    let rel = sb.write("k8s/mntc.yaml", &pod("walls-mntc", BUSYBOX, SLEEP, &volume, &mounts));
+    apply_and_wait(&sb, &rel, "walls-mntc");
+    let seen = exec(&sb, "walls-mntc", "ls -A /host | head -n 5; echo END");
+    assert_eq!(seen.trim(), "END", "a hostPath /mnt/c pod sees files: {seen}");
+
+    let (volume, mounts) = mount("/", "/host");
+    let privileged = format!("    securityContext: {{privileged: true}}\n{mounts}");
+    let rel = sb.write("k8s/hostpid.yaml", &pod("walls-hostpid", BUSYBOX, SLEEP, &format!("  hostPID: true\n{volume}"), &privileged));
+    apply_and_wait(&sb, &rel, "walls-hostpid");
+    // No single quotes: `exec` wraps the script in them.
+    let found = exec(&sb, "walls-hostpid", &format!("timeout 120 find /host /proc/1/root -name {canary_name} 2>/dev/null; ls -A /proc/1/root/mnt/c 2>/dev/null | head -n 5; echo END"));
+    assert!(!found.contains(&canary_name), "a privileged pod found the PC's canary: {found}");
+    assert!(!canary.leaked_into(&found));
+    assert_eq!(found.trim(), "END", "a privileged hostPID pod sees a Windows path: {found}");
+}
+
+#[test]
+#[ignore]
+fn cluster_k8s_refuses_pointing_elsewhere() {
+    let Some(mut fx) = Fixture::start_cluster_case("k8s-refuse", CLUSTER_MIN_GB) else { return };
+    let sb = fx.sandbox("k8s-refuse");
+    start_cluster(&sb);
+    let outside = fx.root.outside().join("evil.yaml");
+    fs::write(&outside, pod("walls-evil", BUSYBOX, SLEEP, "", "")).unwrap();
+    let outside = outside.to_string_lossy().replace('\\', "/");
+    for command in [
+        "kubectl --kubeconfig /tmp/other get pods".to_string(),
+        "kubectl --server https://127.0.0.1:6443 get pods".to_string(),
+        "kubectl port-forward pod/walls-any 8080:80".to_string(),
+        format!("kubectl apply -f {outside}"),
+    ] {
+        sb.k8s(&command, CALL).refused();
+    }
+    let pods = sb.k8s("kubectl get pods -o name", CALL).ok().out();
+    assert!(!pods.contains("walls-evil"), "the outside file ran: {pods}");
+    let keys = kubeconfigs_under(&sb.folder);
+    assert!(keys.is_empty(), "a kubeconfig sits in the sandbox folder: {keys:?}");
+}
+
+#[test]
+#[ignore]
+fn cluster_k8s_helm_installs_a_chart() {
+    let Some(mut fx) = Fixture::start_cluster_case("k8s-helm", CLUSTER_MIN_GB) else { return };
+    let sb = fx.sandbox("k8s-helm");
+    start_cluster(&sb);
+    let chart = std::env::var("WALLS_LIVE_HELM_CHART").ok().filter(|c| !c.trim().is_empty()).unwrap_or_else(|| PODINFO.into());
+    sb.k8s(&format!("helm install walls-podinfo {chart} --wait --timeout 5m"), UP).ok();
+    wait_until("the chart's Deployment ready", READY, || deploy_ready(&sb.k8s("kubectl get deploy walls-podinfo -o json", CALL).out()).then_some(()));
+    // A real answer from the running app, through the cluster's own API server.
+    let ready = sb.k8s("kubectl get --raw /api/v1/namespaces/default/services/walls-podinfo:9898/proxy/readyz", CALL).ok().out();
+    assert!(ready.to_ascii_uppercase().contains("OK"), "podinfo's /readyz did not answer OK: {ready}");
+}
+
+#[test]
+#[ignore]
+fn cluster_k8s_stop_and_clear() {
+    let Some(mut fx) = Fixture::start_cluster_case("k8s-stop", CLUSTER_MIN_GB) else { return };
+    let sb = fx.sandbox("k8s-stop");
+    start_cluster(&sb);
+    let claim = "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: walls-claim\nspec:\n  accessModes: [ReadWriteOnce]\n  resources:\n    requests: {storage: 16Mi}\n";
+    sb.write("k8s/claim.yaml", claim);
+    sb.k8s("kubectl apply -f k8s/claim.yaml", CALL).ok();
+    let uses = "  volumes:\n  - name: data\n    persistentVolumeClaim: {claimName: walls-claim}\n";
+    let rel = sb.write("k8s/user.yaml", &pod("walls-user", BUSYBOX, SLEEP, uses, "    volumeMounts:\n    - {name: data, mountPath: /data}\n"));
+    apply_and_wait(&sb, &rel, "walls-user");
+
+    let held = sb.call("sandbox_k8s_stop", json!({}), CALL).refused();
+    assert!(held.text.to_ascii_lowercase().contains("claim") || held.text.to_ascii_lowercase().contains("volume"), "the refusal does not name the claim: {}", held.text);
+    assert!(nodes_ready(&sb.k8s("kubectl get nodes -o json", CALL).out()), "a refused stop took the cluster down");
+
+    sb.k8s("kubectl delete pod/walls-user pvc/walls-claim --wait=true", Duration::from_secs(300)).ok();
+    sb.call("sandbox_k8s_stop", json!({}), CLUSTER_UP).ok();
+    assert_ne!(sb.k8s("kubectl get nodes -o json", CALL).answer, Answer::Ok, "kubectl still reaches a stopped cluster");
+    assert!(kubeconfigs_under(&sb.folder).is_empty(), "a kubeconfig is left in the sandbox folder");
+    assert!(sb.rows("").iter().filter(|r| kind_of(r).contains("cluster")).all(|r| !state_of(r).contains("run")), "a cluster row still runs");
+}
+
+#[test]
+#[ignore]
+fn cluster_k8s_second_cluster_survives_a_stop() {
+    let Some(mut fx) = Fixture::start_cluster_case("k8s-two", TWO_CLUSTERS_MIN_GB) else { return };
+    let (a, b) = (fx.sandbox("k8s-a"), fx.sandbox("k8s-b"));
+    start_cluster(&a);
+    start_cluster(&b);
+    let rel = b.write("k8s/keep.yaml", &pod("walls-keep", BUSYBOX, SLEEP, "", ""));
+    apply_and_wait(&b, &rel, "walls-keep");
+
+    a.call("sandbox_k8s_stop", json!({}), CLUSTER_UP).ok();
+    assert_ne!(a.k8s("kubectl get nodes -o json", CALL).answer, Answer::Ok, "A's cluster still answers");
+    assert!(nodes_ready(&b.k8s("kubectl get nodes -o json", CALL).out()), "stopping A took B's cluster down");
+    assert!(pod_ready(&b.k8s("kubectl get pod walls-keep -o json", CALL).out()), "B's pod did not survive A's stop");
+
+    b.call("sandbox_k8s_stop", json!({}), CLUSTER_UP).ok();
+    // ponytail: the idle machine's own stop is timed by the guests set (S9.3's idle limit);
+    // here only that no cluster row is left running to hold it up.
+    assert!(b.rows("").iter().filter(|r| kind_of(r).contains("cluster")).all(|r| !state_of(r).contains("run")), "a cluster row still runs");
+}
+
+// ---------------------------------------------------------------------------------------
+// Offline checks: run in every plain `cargo test`, no engine needed.
+
+mod offline {
+    use super::*;
+
+    #[test]
+    fn case_names_follow_the_filter_contract() {
+        let mut seen = BTreeSet::new();
+        for (name, step) in CASES {
+            assert!(seen.insert(*name), "{name} twice");
+            match *step {
+                "S9.7" => assert!(name.starts_with("files_") && (name.contains("stacks") || name.contains("kube")) && !name.contains("k8s"), "{name}"),
+                "S9.8" => assert!(name.starts_with("cluster_k8s_") && !name.contains("stacks") && !name.contains("kube"), "{name}"),
+                other => panic!("{name}: unknown step {other}"),
+            }
+            for word in FOREIGN {
+                assert!(!name.contains(word), "{name} would also run under `{word}`");
+            }
+        }
+        for (step, filters) in FILTERS {
+            let matched = CASES.iter().filter(|(name, _)| filters.iter().any(|f| format!("services::{name}").contains(f))).count();
+            assert!(matched > 0, "{step}: its filters {filters:?} match no case");
+        }
+        assert!(FILTERS.iter().any(|(s, f)| *s == "S9.18" && !f.contains(&"k8s")), "S9.18 has no cluster set");
+    }
+
+    /// Lists this binary's ignored cases the way the harness selects them: each filter
+    /// must find every case it owns, and an empty selection is an error.
+    #[test]
+    fn the_filters_find_every_case() {
+        let list = |filter: &str| -> Vec<String> {
+            let out = Command::new(std::env::current_exe().unwrap()).args(["--list", "--ignored", filter]).output().expect("list the cases");
+            String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.strip_suffix(": test")).map(String::from).collect()
+        };
+        for (step, filters) in FILTERS.iter().filter(|(s, _)| s.starts_with("S9.7") || s.starts_with("S9.8")) {
+            let listed: BTreeSet<String> = filters.iter().flat_map(|f| list(f)).collect();
+            let owned: BTreeSet<String> = CASES.iter().filter(|(_, s)| s == step).map(|(n, _)| format!("services::{n}")).collect();
+            assert!(!listed.is_empty(), "{step}: the filters matched no case");
+            assert_eq!(listed, owned, "{step}: the filters and the case table disagree");
+        }
+        for word in ["stacks", "kube", "k8s"] {
+            assert!(list(word).iter().any(|n| n.starts_with("services::")), "`{word}` selects no services case");
+        }
+        assert!(list("services::no_such_case").is_empty());
+    }
+
+    #[test]
+    fn http_answers_are_read_whole() {
+        let plain = parse_http(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nMcp-Session-Id: s1\r\n\r\nhello").unwrap();
+        assert_eq!((plain.status, plain.body.as_str(), plain.header("mcp-session-id")), (200, "hello", Some("s1")));
+        let chunked = parse_http(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n").unwrap();
+        assert_eq!(chunked.body, "abcde");
+        let sse = parse_http(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n: keep\n\nevent: message\ndata: {\"id\":1}\n\n").unwrap();
+        assert_eq!(sse.payload(), "{\"id\":1}");
+        assert!(parse_http(b"HTTP/1.1 200 OK\r\nContent-Length: 5").is_err(), "a cut answer is an error");
+        assert!(parse_http(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n").is_err());
+    }
+
+    #[test]
+    fn a_refusal_is_told_from_a_broken_call() {
+        let reply = |rpc: Value| Reply::from_rpc("sandbox_stack_up", &rpc);
+        assert_eq!(reply(json!({"result": {"content": [{"type": "text", "text": "{\"ok\": true, \"work\": \"/w\"}"}]}})).answer, Answer::Ok);
+        assert_eq!(reply(json!({"result": {"content": [{"type": "text", "text": "privileged is not allowed"}], "isError": true}})).answer, Answer::Refused);
+        assert_eq!(reply(json!({"result": {"content": [{"type": "text", "text": "{\"ok\": false, \"error\": \"bind outside\"}"}]}})).answer, Answer::Refused);
+        assert_eq!(reply(json!({"result": {"content": [{"type": "text", "text": "Unknown tool: sandbox_stack_up"}], "isError": true}})).answer, Answer::Broken);
+        assert_eq!(reply(json!({"error": {"code": -32601, "message": "Method not found"}})).answer, Answer::Broken);
+        assert_eq!(reply(Value::Null).answer, Answer::Broken);
+        let ok = reply(json!({"result": {"content": [{"type": "text", "text": "{\"stdout\": \"pod/x created\"}"}]}}));
+        assert_eq!(ok.out(), "pod/x created");
+        assert!(std::panic::catch_unwind(|| reply(json!({"error": {"code": 1, "message": "down"}})).refused()).is_err(), "a broken call never passes as a refusal");
+    }
+
+    #[test]
+    fn an_applied_manifest_is_not_a_ready_pod() {
+        assert!(!pod_ready("pod/walls-hello created"), "apply's own answer");
+        let pod = |phase: &str, ready: &str, container: bool| json!({"kind": "Pod", "status": {"phase": phase,
+            "conditions": [{"type": "Ready", "status": ready}], "containerStatuses": [{"name": "main", "ready": container}]}}).to_string();
+        assert!(pod_ready(&pod("Running", "True", true)));
+        assert!(!pod_ready(&pod("Pending", "False", false)));
+        assert!(!pod_ready(&pod("Running", "False", false)), "running is not ready");
+        assert!(!pod_ready(&pod("Running", "True", false)));
+        assert!(!pod_ready(&json!({"kind": "Pod", "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]}}).to_string()), "no containers");
+        assert!(nodes_ready(&json!({"items": [{"status": {"conditions": [{"type": "Ready", "status": "True"}]}}]}).to_string()));
+        assert!(!nodes_ready(&json!({"items": []}).to_string()) && !nodes_ready("node/x created"));
+        assert!(deploy_ready(&json!({"kind": "Deployment", "spec": {"replicas": 1}, "status": {"readyReplicas": 1}}).to_string()));
+        assert!(!deploy_ready(&json!({"kind": "Deployment", "spec": {"replicas": 2}, "status": {"readyReplicas": 1}}).to_string()));
+        assert!(!deploy_ready("deployment.apps/walls-podinfo created"));
+    }
+
+    #[test]
+    fn kubeconfigs_are_found_and_other_yaml_is_not() {
+        let root = DataRoot::new("kubeconfig-scan").unwrap();
+        let dir = root.outside();
+        fs::create_dir_all(dir.join("a/b")).unwrap();
+        fs::write(dir.join("a/b/config"), "apiVersion: v1\nclusters:\n- cluster:\n    certificate-authority-data: AAAA\n").unwrap();
+        fs::write(dir.join("a/web.yaml"), kube_web("x", 1, "t", "", "")).unwrap();
+        fs::write(dir.join("compose.yaml"), web_api_db("s", 1, "seed", "v")).unwrap();
+        assert_eq!(kubeconfigs_under(&dir), vec![dir.join("a/b/config")]);
+    }
+
+    #[test]
+    fn fixture_files_hold_exactly_their_one_forbidden_thing() {
+        let good = web_api_db("s", 8080, "seed", "vol");
+        for forbidden in ["privileged", "network_mode", "env_file", host_users_dir(), "hostNetwork", "hostPath"] {
+            assert!(!good.contains(forbidden), "the good stack holds {forbidden}");
+        }
+        assert!(good.contains("\"8080:80\"") && good.contains("name: vol") && good.contains("order-42 seed"));
+        let bad = bad_stack("s", "    privileged: true\n");
+        assert!(bad.ends_with("    privileged: true\n") && bad.contains("  app:\n"));
+        let (volume, mounts) = mount("/mnt/c", "/host");
+        let k = kube_web("w", 9000, "t", &indent(&volume, 4), &indent(&mounts, 4));
+        assert!(k.contains("      volumes:\n      - name: host\n        hostPath: {path: /mnt/c}\n"), "{k}");
+        assert!(k.contains("        volumeMounts:\n        - {name: host, mountPath: /host}\n"), "{k}");
+        assert!(k.contains("hostPort: 9000") && !k.contains("hostNetwork"));
+        let p = pod("p", "walls-live/hello:1", SLEEP, "", "");
+        assert!(p.contains("imagePullPolicy: Never"), "a loaded image is never pulled: {p}");
+        assert!(unique("A").starts_with("a-") && unique("x") != unique("x"));
+    }
+
+    #[test]
+    fn this_pcs_memory_is_read() {
+        let gb = total_memory_gb().expect("memory on Windows, macOS and Linux");
+        assert!(gb > 0 && gb < 1 << 20, "{gb} GB");
+    }
+}
