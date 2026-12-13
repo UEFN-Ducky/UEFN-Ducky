@@ -82,3 +82,35 @@
   flex-direction: column;
   gap: 8px;
 }
+
+.range {
+  display: inline-flex;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.range label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+
+.pods {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9em;
+}
+
+.pods th,
+.pods td {
+  padding: 2px 6px;
+  text-align: left;
+}
+
+.pods td + td,
+.pods th + th {
+  text-align: right;
+}

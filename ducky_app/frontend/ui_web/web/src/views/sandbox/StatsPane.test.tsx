@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SandboxMetricPoint, SandboxRow } from "../../types/panel";
 import { fixtureRow } from "../../types/sandboxFixtures";
-import StatsPane, { HISTORY_SECONDS, meterTone, type MetricsFetch } from "./StatsPane";
+import StatsPane, { HISTORY_SECONDS, meterTone, type MetricsFetch, type PodsFetch } from "./StatsPane";
 
 afterEach(cleanup);
 
@@ -101,7 +101,7 @@ describe("StatsPane", () => {
     const metrics = fakeMetrics({ api: points(3, 100), db: points(3, 50) });
     render(<StatsPane rows={rows} selectedId="shop" detailPage="stats" metrics={metrics} now={() => NOW} />);
     await flush();
-    expect(metrics).toHaveBeenCalledWith(["api", "db"], NOW - HISTORY_SECONDS);
+    expect(metrics).toHaveBeenCalledWith(["api", "db"], NOW - HISTORY_SECONDS, "10m");
     expect(screen.getAllByText("api", { selector: ".rich-chart-legend-item" })).toHaveLength(2);
     expect(screen.getAllByText("db", { selector: ".rich-chart-legend-item" })).toHaveLength(2);
   });
@@ -115,7 +115,7 @@ describe("StatsPane", () => {
     rerender(<StatsPane rows={rows} selectedId="api" detailPage="stats" metrics={metrics} tick={0} now={() => NOW} />);
     await flush();
     expect(metrics).toHaveBeenCalledTimes(1);
-    expect(metrics).toHaveBeenCalledWith(["api"], NOW - HISTORY_SECONDS);
+    expect(metrics).toHaveBeenCalledWith(["api"], NOW - HISTORY_SECONDS, "10m");
     // The shell's 5 s tick asks again; there is no timer of its own.
     rerender(<StatsPane rows={rows} selectedId="api" detailPage="stats" metrics={metrics} tick={1} now={() => NOW} />);
     await flush();
@@ -123,6 +123,84 @@ describe("StatsPane", () => {
     rerender(<StatsPane rows={rows} selectedId="api" detailPage="logs" metrics={metrics} tick={2} />);
     await flush();
     expect(metrics).toHaveBeenCalledTimes(2);
+  });
+
+  it("switches the range", async () => {
+    const metrics = fakeMetrics({ api: points(3, 100) });
+    const rows = [row("api", 100)];
+    render(<StatsPane rows={rows} selectedId="api" detailPage="stats" metrics={metrics} now={() => NOW} />);
+    await flush();
+    const radios = screen.getAllByRole("radio") as HTMLInputElement[];
+    expect(radios.map((r) => r.value)).toEqual(["10m", "1h", "24h"]);
+    expect(radios[0].checked).toBe(true);
+    fireEvent.click(screen.getByLabelText("24 hours"));
+    await flush();
+    expect(metrics).toHaveBeenLastCalledWith(["api"], NOW - 86400, "24h");
+    expect(screen.getByTestId("stats-page").textContent).toContain("Memory (last 24 hours)");
+    fireEvent.click(screen.getByLabelText("1 hour"));
+    await flush();
+    expect(metrics).toHaveBeenLastCalledWith(["api"], NOW - 3600, "1h");
+    expect(metrics).toHaveBeenCalledTimes(3);
+  });
+
+  it("shows the history note", async () => {
+    const note = "kept in memory: it starts again when Ducky restarts";
+    const metrics = vi.fn<MetricsFetch>(async () => ({ ok: true as const, generation: 1, series: { api: points(2, 100) }, history_note: note }));
+    render(<StatsPane rows={[row("api", 100)]} selectedId="api" detailPage="stats" metrics={metrics} now={() => NOW} />);
+    await flush();
+    expect(screen.getByTestId("history-note").textContent).toBe(note);
+    cleanup();
+    render(<StatsPane rows={[row("api", 100)]} selectedId="api" detailPage="stats" metrics={fakeMetrics({ api: points(2, 100) })} now={() => NOW} />);
+    await flush();
+    expect(screen.queryByTestId("history-note")).toBeNull();
+  });
+
+  it("a late answer for the old range is dropped", async () => {
+    const waiting: Array<(v: Awaited<ReturnType<MetricsFetch>>) => void> = [];
+    const metrics = vi.fn<MetricsFetch>(() => new Promise((resolve) => waiting.push(resolve)));
+    render(<StatsPane rows={[row("api", 100)]} selectedId="api" detailPage="stats" metrics={metrics} now={() => NOW} />);
+    await flush();
+    fireEvent.click(screen.getByLabelText("24 hours"));
+    await flush();
+    expect(waiting).toHaveLength(2);
+    // The 24-hour answer comes first, then the 10-minute one arrives late.
+    await act(async () => waiting[1]({ ok: true, generation: 1, series: { api: points(2, 1400) } }));
+    await act(async () => waiting[0]({ ok: true, generation: 1, series: { api: points(2, 100) } }));
+    const page = screen.getByTestId("stats-page");
+    expect(page.textContent).toContain("Memory (last 24 hours)");
+    expect(page.textContent).toContain("Peak 11% CPU · 1.4 GB");
+  });
+
+  it("lists a cluster's pods", async () => {
+    let fail = true;
+    const pods = vi.fn<PodsFetch>(async () => {
+      if (fail) throw new Error("the cluster is not answering");
+      return [
+        { name: "api-7d9", cpu_percent: 22, memory_mb: 610 },
+        { name: "worker-1", memory_mb: 120 },
+        { name: "init-x" },
+      ];
+    });
+    const cluster = row("kube", 900, 30, { kind: "cluster" });
+    render(<StatsPane rows={[cluster]} selectedId="kube" detailPage="stats" metrics={fakeMetrics({ kube: points(2, 900) })} pods={pods} now={() => NOW} />);
+    await flush();
+    expect(pods).toHaveBeenCalledWith("kube", expect.any(AbortSignal));
+    fail = false;
+    fireEvent.click(screen.getByText("Retry"));
+    await flush();
+    const cells = [...screen.getByTestId("pods").querySelectorAll("tbody tr")].map((tr) => [...tr.children].map((td) => td.textContent));
+    expect(cells).toEqual([
+      ["api-7d9", "22%", "610 MB"],
+      ["worker-1", "—", "120 MB"],
+      ["init-x", "—", "—"],
+    ]);
+    cleanup();
+    // Not a cluster: no pod table and no pod read.
+    pods.mockClear();
+    render(<StatsPane rows={[row("api", 100)]} selectedId="api" detailPage="stats" metrics={fakeMetrics({ api: points(2, 100) })} pods={pods} now={() => NOW} />);
+    await flush();
+    expect(pods).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("pods")).toBeNull();
   });
 
   it("shows a dash for a missing figure", () => {

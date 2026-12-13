@@ -1,5 +1,6 @@
 // Sandbox tab memory and CPU (S8.27): a meter line per row, header sums, a sort,
-// one totals line, and the detail pane's Stats page (ten minutes of history).
+// one totals line, and the detail pane's Stats page (10 min, 1 hour or 24 hours of
+// history, S8.33c; a cluster also lists its pods).
 // No timer of its own: the shell's 5 s setVisibleInterval bumps `tick`, so a
 // hidden tab asks nothing. History is asked only while the Stats page is open.
 import { useEffect, useMemo, useState } from "react";
@@ -10,12 +11,17 @@ import styles from "./StatsPane.module.css";
 
 export type StatsSort = "name" | "memory" | "cpu";
 export type MeterTone = "ok" | "warn" | "high";
+export type StatsRange = "10m" | "1h" | "24h";
+export const RANGE_LABELS: Record<StatsRange, string> = { "10m": "10 min", "1h": "1 hour", "24h": "24 hours" };
+export const RANGE_SECONDS: Record<StatsRange, number> = { "10m": 600, "1h": 3600, "24h": 86400 };
+/** `range` is the backend's `range`; `history_note` says how long history is kept. */
 export type MetricsFetch = (
   rowIds: string[],
   since?: number,
-) => Promise<SandboxReply<{ series: Record<string, SandboxMetricPoint[]> }>>;
+  range?: StatsRange,
+) => Promise<SandboxReply<{ series: Record<string, SandboxMetricPoint[]>; history_note?: string }>>;
 
-export const HISTORY_SECONDS = 600;
+export const HISTORY_SECONDS = RANGE_SECONDS["10m"];
 const DASH = "—";
 
 export function formatMb(mb: number): string {
@@ -113,11 +119,20 @@ export function totalsText({ rows, os, vmMemoryMb, pcFreeMb }: TotalsProps): str
   return parts.join(" · ");
 }
 
+export interface PodFigure {
+  name: string;
+  cpu_percent?: number;
+  memory_mb?: number;
+}
+export type PodsFetch = (rowId: string, signal: AbortSignal) => Promise<PodFigure[]>;
+
 export interface StatsPageProps {
   row: SandboxRow;
   /** A stack's services: one line each. */
   services?: readonly SandboxRow[];
   metrics?: MetricsFetch;
+  /** A cluster's pods, heaviest first as the backend sends them. */
+  pods?: PodsFetch;
   /** Bumped by the shell's 5 s visible interval. */
   tick?: number;
   /** Unix seconds; tests pin it. */
@@ -129,23 +144,81 @@ function peak(points: SandboxMetricPoint[][], key: keyof Use): number | null {
   return all.length ? Math.max(...all) : null;
 }
 
-/** The detail pane's Stats page: CPU % and memory MB over the last ten minutes. */
-export function StatsPage({ row, services, metrics, tick = 0, now = () => Date.now() / 1000 }: StatsPageProps) {
+const timeLabel = (at: number, range: StatsRange) => {
+  const t = new Date(at * 1000).toTimeString();
+  return range === "10m" ? t.slice(0, 8) : t.slice(0, 5);
+};
+
+/** A cluster's pods; a failed read offers Retry. Asked on open and on each tick. */
+function PodTable({ rowId, pods, tick }: { rowId: string; pods: PodsFetch; tick: number }) {
+  const [list, setList] = useState<{ rowId: string; pods: PodFigure[] } | null>(null);
+  const [error, setError] = useState<string>();
+  const [retry, setRetry] = useState(0);
+
+  useEffect(() => {
+    const ac = new AbortController();
+    pods(rowId, ac.signal).then(
+      (p) => {
+        if (ac.signal.aborted) return;
+        setList({ rowId, pods: p });
+        setError(undefined);
+      },
+      (e: Error) => !ac.signal.aborted && setError(e.message),
+    );
+    return () => ac.abort();
+  }, [pods, rowId, tick, retry]);
+
+  if (error) {
+    return (
+      <div className={styles.note} role="status">
+        {`Pods: ${error} `}
+        <button type="button" onClick={() => setRetry((n) => n + 1)}>Retry</button>
+      </div>
+    );
+  }
+  if (!list || list.rowId !== rowId) return <div className={styles.note}>{DASH}</div>;
+  return (
+    <table className={styles.pods} data-testid="pods">
+      <thead>
+        <tr>
+          <th>Pod</th>
+          <th>CPU</th>
+          <th>Memory</th>
+        </tr>
+      </thead>
+      <tbody>
+        {list.pods.map((p) => (
+          <tr key={p.name}>
+            <td>{p.name}</td>
+            <td>{p.cpu_percent == null ? DASH : `${Math.round(p.cpu_percent)}%`}</td>
+            <td>{p.memory_mb == null ? DASH : formatMb(p.memory_mb)}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+/** The detail pane's Stats page: CPU % and memory MB over 10 minutes, an hour or a day. */
+export function StatsPage({ row, services, metrics, pods, tick = 0, now = () => Date.now() / 1000 }: StatsPageProps) {
   const ids = useMemo(
     () => (row.kind === "stack" && services?.length ? services.map((s) => s.id) : [row.id]),
     [row.id, row.kind, services],
   );
-  const [series, setSeries] = useState<Record<string, SandboxMetricPoint[]> | null>(null);
+  const [range, setRange] = useState<StatsRange>("10m");
+  // Each answer carries the rows and range it was for; any other is late and not drawn.
+  const key = `${ids.join(",")}|${range}`;
+  const [answer, setAnswer] = useState<{ key: string; series: Record<string, SandboxMetricPoint[]>; note?: string } | null>(null);
   const [error, setError] = useState<string>();
 
   useEffect(() => {
     if (!metrics) return;
     let live = true;
-    metrics(ids, Math.floor(now()) - HISTORY_SECONDS).then(
+    metrics(ids, Math.floor(now()) - RANGE_SECONDS[range], range).then(
       (r) => {
         if (!live) return;
         if (r.ok) {
-          setSeries(r.series);
+          setAnswer({ key, series: r.series, note: r.history_note });
           setError(undefined);
         } else setError(r.error);
       },
@@ -154,17 +227,38 @@ export function StatsPage({ row, services, metrics, tick = 0, now = () => Date.n
     return () => {
       live = false;
     };
-    // `now` is a clock, not an input.
+    // `now` is a clock, not an input; `key` follows ids and range.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [metrics, ids, tick]);
+  }, [metrics, ids, range, tick]);
 
-  if (error) return <div className={styles.note} role="status">{error}</div>;
-  if (!series) return <div className={styles.note}>{DASH}</div>;
+  const switcher = (
+    <fieldset className={styles.range} role="radiogroup" aria-label="Range">
+      {(Object.keys(RANGE_LABELS) as StatsRange[]).map((r) => (
+        <label key={r}>
+          <input type="radio" name={`stats-range-${row.id}`} value={r} checked={range === r} onChange={() => setRange(r)} />
+          {RANGE_LABELS[r]}
+        </label>
+      ))}
+    </fieldset>
+  );
+  const podTable = row.kind === "cluster" && pods ? <PodTable rowId={row.id} pods={pods} tick={tick} /> : null;
 
+  if (error || !answer || answer.key !== key) {
+    return (
+      <div className={styles.stats} data-testid="stats-page">
+        {switcher}
+        {error ? <div className={styles.note} role="status">{error}</div> : <div className={styles.note}>{DASH}</div>}
+        {podTable}
+      </div>
+    );
+  }
+
+  const series = answer.series;
   const names = new Map((services ?? []).map((s) => [s.id, s.name]));
   const lines = ids.map((id) => ({ id, name: names.get(id) ?? row.name, points: series[id] ?? [] }));
   const longest = lines.reduce((a, l) => (l.points.length > a.length ? l.points : a), [] as SandboxMetricPoint[]);
-  const labels = longest.map((p) => new Date(p.at * 1000).toISOString().slice(14, 19));
+  const labels = longest.map((p) => timeLabel(p.at, range));
+  const span = RANGE_LABELS[range].replace(/^10 min$/, "10 minutes");
   const chart = (key: keyof Use, title: string, unit: string) => (
     <RichChart
       spec={{
@@ -181,12 +275,15 @@ export function StatsPage({ row, services, metrics, tick = 0, now = () => Date.n
   const pc = peak(lines.map((l) => l.points), "cpu_percent");
   return (
     <div className={styles.stats} data-testid="stats-page">
+      {switcher}
       <div className={styles.note}>
         {`Peak ${pc == null ? DASH : `${Math.round(pc)}%`} CPU · ${pm == null ? DASH : formatMb(pm)}`}
         {cap ? ` · cap ${cap.cpus} CPU${cap.cpus === 1 ? "" : "s"}, ${formatMb(cap.memory_mb)}` : ""}
       </div>
-      {chart("cpu_percent", "CPU (last 10 minutes)", "%")}
-      {chart("memory_mb", "Memory (last 10 minutes)", "MB")}
+      {chart("cpu_percent", `CPU (last ${span})`, "%")}
+      {chart("memory_mb", `Memory (last ${span})`, "MB")}
+      {answer.note ? <p className={styles.note} data-testid="history-note">{answer.note}</p> : null}
+      {podTable}
     </div>
   );
 }
@@ -197,12 +294,13 @@ export interface StatsPaneProps extends TotalsProps {
   /** The detail pane's open page; history is asked only on "stats". */
   detailPage?: string;
   metrics?: MetricsFetch;
+  pods?: PodsFetch;
   tick?: number;
   now?: () => number;
 }
 
 /** Rows with their meters, grouped under their sandbox/stack header, plus the Stats page for the selection. */
-export default function StatsPane({ rows, os, vmMemoryMb, pcFreeMb, selectedId, onSelect, detailPage, metrics, tick, now }: StatsPaneProps) {
+export default function StatsPane({ rows, os, vmMemoryMb, pcFreeMb, selectedId, onSelect, detailPage, metrics, pods, tick, now }: StatsPaneProps) {
   const [sort, setSort] = useState<StatsSort>("name");
   const { tops, kids } = useMemo(() => topLevel(rows), [rows]);
   const useOf = (r: SandboxRow) => rowUse(r, kids.get(r.id) ?? []);
@@ -241,7 +339,7 @@ export default function StatsPane({ rows, os, vmMemoryMb, pcFreeMb, selectedId, 
         })}
       </ul>
       {selected && detailPage === "stats" ? (
-        <StatsPage row={selected} services={kids.get(selected.id)} metrics={metrics} tick={tick} now={now} />
+        <StatsPage row={selected} services={kids.get(selected.id)} metrics={metrics} pods={pods} tick={tick} now={now} />
       ) : null}
     </div>
   );
