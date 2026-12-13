@@ -270,7 +270,7 @@ pub async fn call(api: &Arc<Api>, conv_id: &str, command: &str, args: Vec<String
         Err(error) => return fail(&error.to_string()),
     };
     let timeout = Duration::from_secs_f64(timeout_s.max(5.0));
-    let session = if !url.is_empty() {
+    let (session, cleanup) = if !url.is_empty() {
         let parsed = Url::parse(url).ok();
         let host_ok = parsed.as_ref().and_then(Url::host_str).is_some_and(|host| host == "127.0.0.1" || host == "localhost");
         let port = parsed.as_ref().and_then(Url::port_or_known_default).map_or(0, i64::from);
@@ -278,29 +278,37 @@ pub async fn call(api: &Arc<Api>, conv_id: &str, command: &str, args: Vec<String
             return fail("url must be an MCP server on a port this chat's sandbox programs use.");
         }
         let Ok(client) = reqwest::Client::builder().no_proxy().timeout(timeout).build() else { return fail("no HTTP client") };
-        Session { link: Link::Http { client, url: url.to_string(), session: None }, next_id: 0, answered: false }
+        (Session { link: Link::Http { client, url: url.to_string(), session: None }, next_id: 0, answered: false }, None)
     } else {
         if command.is_empty() {
             return fail("Pass command (a program in the sandbox) or url.");
         }
         let (box_dir, cid, cmd, dir) = (sandbox.clone(), conv_id.to_string(), command.to_string(), cwd.to_string());
-        let walls = mcp_session::walls();
-        let target = tokio::task::spawn_blocking(move || {
+        let (walls, vm) = (mcp_session::walls(), mcp_session::vm_for());
+        let tag = crate::api::uuid4();
+        let target = tokio::task::spawn_blocking(move || -> Result<_, String> {
             let (exe, workdir) = stdio_target(&box_dir, &cid, &cmd, &dir)?;
             // The helper keeps the variables the caller passed; the rest stays out.
             let env_keep: Vec<String> = env.keys().cloned().collect();
+            let run_env = paths::sandbox_env(&box_dir, &env);
+            if let Some(vm) = vm(&box_dir) {
+                // In the VM box only the caller's variables travel: host paths mean nothing there.
+                let pass: Vec<(String, String)> = env_keep.iter().filter_map(|name| run_env.get(name).map(|value| (name.clone(), value.clone()))).collect();
+                let (launch, cleanup) = mcp_session::plan_vm(&vm, &exe, &args, &workdir, &pass, &tag)?;
+                return Ok((launch, false, workdir, None, Some(cleanup)));
+            }
             let (launch, walled) = mcp_session::plan(walls, &workdir, &exe, &args, &env_keep)?;
-            Ok::<_, String>((launch, walled, workdir, paths::sandbox_env(&box_dir, &env)))
+            Ok((launch, walled, workdir, Some(run_env), None))
         })
         .await;
-        let (launch, walled, workdir, run_env) = match target {
+        let (launch, walled, workdir, run_env, cleanup) = match target {
             Ok(Ok(found)) => found,
             Ok(Err(error)) => return fail(&error),
             Err(error) => return fail(&error.to_string()),
         };
         let mut start = tokio::process::Command::new(&launch.program);
         let stderr = if walled { Stdio::piped() } else { Stdio::null() };
-        start.args(&launch.args).current_dir(&workdir).env_clear().envs(&run_env).envs(launch.env.iter().cloned()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(stderr).kill_on_drop(true);
+        start.args(&launch.args).current_dir(&workdir).env_clear().envs(run_env.unwrap_or_default()).envs(launch.env.iter().cloned()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(stderr).kill_on_drop(true);
         #[cfg(windows)]
         start.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         let mut child = match start.spawn() {
@@ -309,11 +317,16 @@ pub async fn call(api: &Arc<Api>, conv_id: &str, command: &str, args: Vec<String
         };
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else { return fail("MCP session failed: no pipes") };
         let stderr = child.stderr.take().map(mcp_session::keep_stderr);
-        Session { link: Link::Stdio { child, stdin, lines: BufReader::new(stdout).lines(), stderr }, next_id: 0, answered: false }
+        (Session { link: Link::Stdio { child, stdin, lines: BufReader::new(stdout).lines(), stderr }, next_id: 0, answered: false }, cleanup)
     };
     let calls: Vec<Map<String, Value>> = calls.into_iter().filter_map(|c| c.as_object().cloned()).take(MAX_CALLS).collect();
     let whole = Duration::from_secs_f64((timeout_s * (calls.len() as f64 + 2.0)).max(10.0));
-    let out = match tokio::time::timeout(whole, run_session(api, conv_id, session, &calls, list_tools, timeout)).await {
+    let ran = tokio::time::timeout(whole, run_session(api, conv_id, session, &calls, list_tools, timeout)).await;
+    // The session is dropped (podman exec killed); now kill what the server left in the box.
+    if let Some(cleanup) = cleanup {
+        mcp_session::run_cleanup(cleanup).await;
+    }
+    let out = match ran {
         Err(_) => return fail("The MCP server didn't finish in time."),
         Ok(Ok(out)) => out,
         Ok(Err(error)) => fail(&format!("MCP session failed: {error}")),
@@ -388,6 +401,61 @@ mod tests {
         assert_eq!(format!("MCP session failed: {said}"), "MCP session failed: the sandbox walls did not start: AppContainer profile refused");
         assert_eq!(mcp_session::walls_failed(Some(1), "x"), None);
         assert_eq!(mcp_session::walls_failed(None, "x"), None);
+    }
+
+    fn vm_box() -> mcp_session::VmBox {
+        mcp_session::VmBox {
+            podman: PathBuf::from("podman.exe"),
+            podman_env: vec![("USERPROFILE".into(), "P".into())],
+            container: "ducky-chat-1-box".into(),
+            host_root: paths::root().join("chat-1"),
+            box_root: "/sandbox".into(),
+        }
+    }
+
+    #[test]
+    fn a_vm_stdio_server_is_a_podman_exec_with_stdin() {
+        let vm = vm_box();
+        let dir = vm.host_root.join("work").join("node_modules").join(".bin");
+        let (start, _) = mcp_session::plan_vm(&vm, &dir.join("mcp-server-everything"), &["stdio".into()], &dir, &[("API_KEY".into(), "k".into())], "t1").unwrap();
+        assert_eq!(start.program, PathBuf::from("podman.exe"));
+        assert_eq!(start.env, vec![("USERPROFILE".to_string(), "P".to_string())]);
+        assert_eq!(start.args[..7], ["exec", "-i", "-w", "/sandbox/work/node_modules/.bin", "-e", "API_KEY=k", "ducky-chat-1-box"]);
+        assert_eq!(start.args[7..9], ["sh", "-c"]);
+        assert_eq!(start.args[11..], ["/tmp/ducky-mcp-t1.pgid", "/sandbox/work/node_modules/.bin/mcp-server-everything", "stdio"]);
+        assert_eq!(mcp_session::box_path(&vm, &paths::root().join("chat-2").join("x")), None);
+    }
+
+    #[test]
+    fn a_windows_program_in_a_vm_sandbox_gets_the_linux_hint() {
+        let vm = vm_box();
+        let work = vm.host_root.join("work");
+        for name in ["server.exe", "node_modules/.bin/mcp.CMD", "run.bat"] {
+            assert_eq!(mcp_session::plan_vm(&vm, &work.join(name), &[], &work, &[], "t").unwrap_err(), "This sandbox is a Linux VM: start the server with node or python.");
+        }
+        assert!(mcp_session::plan_vm(&vm, &work.join("server.py"), &[], &work, &[], "t").is_ok());
+    }
+
+    #[test]
+    fn what_a_vm_server_left_running_is_killed() {
+        let vm = vm_box();
+        let work = vm.host_root.join("work");
+        let (start, kill) = mcp_session::plan_vm(&vm, &work.join("server.js"), &[], &work, &[], "t2").unwrap();
+        // The server leads its own process group and writes its id where the kill reads it.
+        assert_eq!(start.args[4..7], ["ducky-chat-1-box", "sh", "-c"]);
+        assert!(start.args[7].contains("exec setsid") && start.args[9].contains("echo $$ > \"$1\""));
+        assert_eq!(kill.program, PathBuf::from("podman.exe"));
+        assert_eq!(kill.args[..4], ["exec", "ducky-chat-1-box", "sh", "-c"]);
+        assert!(kill.args[4].contains("kill -KILL -- \"-$g\"") && kill.args[4].contains("-gt 1"));
+        assert_eq!(kill.args[5], "/tmp/ducky-mcp-t2.pgid");
+    }
+
+    #[test]
+    fn look_in_a_vm_sandbox_says_there_are_no_windows() {
+        // ponytail: mod.rs `look`/`capture` answer with these in Vm mode (its owner wires them).
+        assert_eq!(mcp_session::NO_WINDOWS, "A VM sandbox has no windows.");
+        // Nothing connected the VM engine in this test run: sandboxes run natively.
+        assert_eq!(mcp_session::vm_for()(&paths::root().join("chat-1")), None);
     }
 
     #[test]
