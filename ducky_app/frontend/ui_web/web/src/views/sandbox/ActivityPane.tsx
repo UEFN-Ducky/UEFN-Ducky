@@ -81,7 +81,7 @@ export interface PcCheck {
 /** Thrown (or rejected) by the API with a machine reason code. */
 export class ActivityApiError extends Error {
   constructor(
-    public code: "offline" | "retry_expired" | "already_running" | "not_found" | "failed",
+    public code: "offline" | "retry_expired" | "already_running" | "not_found" | "stale_preview" | "failed",
     message: string,
   ) {
     super(message);
@@ -97,6 +97,72 @@ export interface ActivityApi {
   timeline(jobId: string, filter: TimelineFilter, signal: AbortSignal): Promise<TimelineReply>;
   diagnosticPreview(signal: AbortSignal): Promise<DiagnosticPreview>;
   checkPc(signal: AbortSignal): Promise<PcCheck>;
+  /** Last-healthy comparison (backend sandbox/changes.rs); absent until the app wires it. */
+  recovery?: RecoveryApi;
+}
+
+// Mirrors changes.rs JSON: compare / propose / apply / undo / verdict.
+export interface ChangeLink {
+  event_seq?: number;
+  metric?: string;
+  tool?: string;
+  args?: Record<string, unknown>;
+}
+
+export interface ChangeRow {
+  field: string;
+  before: unknown;
+  after: unknown;
+  evidence: "confirmed" | "correlation";
+  link: ChangeLink;
+}
+
+export type Comparison =
+  | { service: string; verdict: "insufficient_evidence"; why: string }
+  | {
+      service: string;
+      verdict: "no_change" | "changed";
+      reason: string;
+      baseline: { at: string; seq: number };
+      current: { at: string; seq: number };
+      changes: ChangeRow[];
+      /** Some diagnostics couldn't be read. */
+      partial?: boolean;
+    };
+
+export interface RecoverySpec {
+  image: string;
+  memory_mb: number;
+  cpus: number;
+}
+
+export type RecoveryField = "cap" | "image";
+
+export interface RecoveryPreview {
+  service: string;
+  preview: { id: number; field: RecoveryField; from: RecoverySpec; to: RecoverySpec };
+  writes: false;
+}
+
+export interface ProbeRun {
+  workload: string;
+  ok: boolean;
+  latency_ms: number;
+  memory_mb: number;
+}
+
+export interface RecoveryResult {
+  spec: RecoverySpec;
+  /** The matched readiness probe before and after; absent when it couldn't run. */
+  verdict?: { verdict: "recovered" | "still_failing" | "inconclusive"; before: ProbeRun; after: ProbeRun };
+}
+
+export interface RecoveryApi {
+  compare(service: string, signal: AbortSignal): Promise<Comparison>;
+  propose(service: string, field: RecoveryField, signal: AbortSignal): Promise<RecoveryPreview>;
+  /** The backend rechecks owner, revision, budget and dependencies; a stale preview rejects with `stale_preview`. */
+  apply(service: string, previewId: number, signal: AbortSignal): Promise<RecoveryResult>;
+  undo(service: string, signal: AbortSignal): Promise<RecoveryResult>;
 }
 
 export interface ActivityPaneProps {
@@ -107,6 +173,8 @@ export interface ActivityPaneProps {
   copy?: (text: string) => Promise<void>;
   /** Job to select first (a deep link or a failure toast). */
   initialJobId?: string;
+  /** Open a comparison row's event or metric for its service. */
+  onOpenLink?: (service: string, link: ChangeLink) => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -227,12 +295,33 @@ function isAbort(e: unknown): boolean {
 }
 
 function errorText(e: unknown): string {
+  if (isStale(e)) return "The service changed since this preview. Make a new one.";
   if (e instanceof ActivityApiError) {
     if (e.code === "retry_expired") return "This retry has expired. Start the job again from its page.";
     if (e.code === "already_running") return "It is already running.";
     if (e.code === "offline") return "Lost the connection to Ducky.";
   }
   return (e as Error)?.message || "Something went wrong.";
+}
+
+function isStale(e: unknown): boolean {
+  return (e instanceof ActivityApiError && e.code === "stale_preview") || /^stale_preview\b/.test((e as Error)?.message ?? "");
+}
+
+const CAP_FIELDS = new Set(["memory_mb", "cpus"]);
+
+/** Fields a preview touches, so a recovered retry can confirm them. */
+export function previewFields(field: RecoveryField): Set<string> {
+  return field === "cap" ? CAP_FIELDS : new Set(["image"]);
+}
+
+function shown(v: unknown): string {
+  if (v === null || v === undefined) return "—";
+  return redact(typeof v === "string" ? v : JSON.stringify(v)).text;
+}
+
+function specText(s: RecoverySpec): string {
+  return redact(`${s.image} · ${s.memory_mb} MB · ${s.cpus} CPU`).text;
 }
 
 function clock(ms: number): string {
@@ -250,6 +339,7 @@ export default function ActivityPane({
   now = Date.now,
   copy = (t) => navigator.clipboard.writeText(t),
   initialJobId,
+  onOpenLink,
 }: ActivityPaneProps) {
   const [jobs, setJobs] = useState<Map<string, ActivityJob>>(new Map());
   const [stale, setStale] = useState<Set<string>>(new Set());
@@ -410,7 +500,7 @@ export default function ActivityPane({
         ))}
       </ul>
 
-      {selected && <FailureDetail key={selected.id} api={api} job={selected} now={now} />}
+      {selected && <FailureDetail key={selected.id} api={api} job={selected} now={now} onOpenLink={onOpenLink} />}
 
       <Diagnostics api={api} copy={copy} />
     </section>
@@ -485,7 +575,17 @@ function JobRow({
   );
 }
 
-function FailureDetail({ api, job, now }: { api: ActivityApi; job: ActivityJob; now: () => number }) {
+function FailureDetail({
+  api,
+  job,
+  now,
+  onOpenLink,
+}: {
+  api: ActivityApi;
+  job: ActivityJob;
+  now: () => number;
+  onOpenLink?: (service: string, link: ChangeLink) => void;
+}) {
   const [service, setService] = useState<string>("");
   const [windowId, setWindowId] = useState<(typeof TIME_WINDOWS)[number]["id"]>("all");
   const [timeline, setTimeline] = useState<TimelineReply>();
@@ -569,6 +669,10 @@ function FailureDetail({ api, job, now }: { api: ActivityApi; job: ActivityJob; 
         </p>
       )}
 
+      {failed && job.service && api.recovery && (
+        <HealthyComparison recovery={api.recovery} service={job.service} onOpenLink={onOpenLink} />
+      )}
+
       <div className={styles.filters}>
         <label>
           Service{" "}
@@ -615,6 +719,207 @@ function FailureDetail({ api, job, now }: { api: ActivityApi; job: ActivityJob; 
           ),
         )}
       </ol>
+    </div>
+  );
+}
+
+const VERDICT_TEXT = {
+  recovered: "Recovered: the matched check passes now.",
+  still_failing: "Still failing: the matched check fails as before.",
+  inconclusive: "Inconclusive: the before and after runs can't be compared.",
+} as const;
+
+function HealthyComparison({
+  recovery,
+  service,
+  onOpenLink,
+}: {
+  recovery: RecoveryApi;
+  service: string;
+  onOpenLink?: (service: string, link: ChangeLink) => void;
+}) {
+  const [cmp, setCmp] = useState<Comparison>();
+  const [preview, setPreview] = useState<RecoveryPreview["preview"]>();
+  const [result, setResult] = useState<{ field: RecoveryField; r: RecoveryResult }>();
+  /** Set after an apply: the backend keeps the prior spec until undone. */
+  const [canUndo, setCanUndo] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const acRef = useRef<AbortController | null>(null);
+
+  const load = useCallback(() => {
+    acRef.current?.abort();
+    const ac = new AbortController();
+    acRef.current = ac;
+    recovery.compare(service, ac.signal).then(setCmp, (e) => {
+      if (!isAbort(e)) setError(errorText(e));
+    });
+  }, [recovery, service]);
+
+  useEffect(() => {
+    load();
+    return () => acRef.current?.abort();
+  }, [load]);
+
+  const step = async (fn: (s: AbortSignal) => Promise<void>) => {
+    const ac = new AbortController();
+    acRef.current = ac;
+    setBusy(true);
+    setError(undefined);
+    try {
+      await fn(ac.signal);
+    } catch (e) {
+      if (isAbort(e)) return;
+      if (isStale(e)) setPreview(undefined);
+      setError(errorText(e));
+    } finally {
+      if (!ac.signal.aborted) setBusy(false);
+    }
+  };
+
+  if (!cmp) return error ? <p role="alert">{error}</p> : null;
+  if (cmp.verdict === "insufficient_evidence")
+    return (
+      <p className={styles.note} data-testid="baseline-none">
+        No healthy run of {service} was saved yet, so there is nothing to compare with.
+      </p>
+    );
+
+  const confirmedByRetry = result?.r.verdict?.verdict === "recovered" ? previewFields(result.field) : new Set<string>();
+  const fields = new Set(cmp.changes.map((c) => c.field));
+  const offers: RecoveryField[] = [];
+  if (fields.has("memory_mb") || fields.has("cpus")) offers.push("cap");
+  if (fields.has("image")) offers.push("image");
+
+  return (
+    <div className={styles.compare} data-testid="baseline">
+      <p className={styles.muted}>
+        Last healthy run {shown(cmp.baseline.at)} · now {shown(cmp.current.at)}
+      </p>
+      {cmp.partial && <p className={styles.note}>Some diagnostics couldn't be read; the list may be incomplete.</p>}
+      {cmp.verdict === "no_change" ? (
+        <p data-testid="baseline-match">Nothing changed since the last healthy run.</p>
+      ) : (
+        <table className={styles.changes} aria-label="Changes since last healthy run">
+          <thead>
+            <tr>
+              <th>Field</th>
+              <th>Healthy</th>
+              <th>Now</th>
+              <th>Evidence</th>
+              <th />
+            </tr>
+          </thead>
+          <tbody>
+            {cmp.changes.map((c) => {
+              const label = confirmedByRetry.has(c.field)
+                ? "Confirmed by retry"
+                : c.evidence === "confirmed"
+                  ? "Confirmed cause"
+                  : "Correlated";
+              return (
+                <tr key={c.field} data-field={c.field}>
+                  <td>{c.field}</td>
+                  <td>{shown(c.before)}</td>
+                  <td>{shown(c.after)}</td>
+                  <td data-testid="evidence" className={c.evidence === "confirmed" ? styles.confirmed : styles.muted}>
+                    {label}
+                  </td>
+                  <td>
+                    {onOpenLink && (
+                      <button type="button" className={styles.link} onClick={() => onOpenLink(service, c.link)}>
+                        {c.link.metric ? "Chart" : `Event #${c.link.event_seq ?? "?"}`}
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      )}
+
+      {!preview && offers.length > 0 && (
+        <div className={styles.header}>
+          {offers.map((f) => (
+            <button
+              key={f}
+              type="button"
+              disabled={busy}
+              onClick={() =>
+                void step(async (s) => {
+                  const p = await recovery.propose(service, f, s);
+                  setPreview(p.preview);
+                })
+              }
+            >
+              Preview: return the {f === "cap" ? "limits" : "image"}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {preview && (
+        <div className={styles.preview} data-testid="recovery-preview">
+          <p>
+            {specText(preview.from)} → <strong>{specText(preview.to)}</strong>
+          </p>
+          <p className={styles.muted}>Nothing changes until you apply. Ducky checks the budget and the service again first.</p>
+          <div className={styles.header}>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() =>
+                void step(async (s) => {
+                  const r = await recovery.apply(service, preview.id, s);
+                  setResult({ field: preview.field, r });
+                  setPreview(undefined);
+                  setCanUndo(true);
+                })
+              }
+            >
+              Apply
+            </button>
+            <button type="button" disabled={busy} onClick={() => setPreview(undefined)}>
+              Discard
+            </button>
+          </div>
+        </div>
+      )}
+
+      {result?.r.verdict && (
+        <p data-testid="recovery-verdict" data-verdict={result.r.verdict.verdict}>
+          {VERDICT_TEXT[result.r.verdict.verdict]}{" "}
+          <span className={styles.muted}>
+            Before: {result.r.verdict.before.ok ? "ok" : "failed"}, {result.r.verdict.before.latency_ms} ms,{" "}
+            {result.r.verdict.before.memory_mb} MB · After: {result.r.verdict.after.ok ? "ok" : "failed"},{" "}
+            {result.r.verdict.after.latency_ms} ms, {result.r.verdict.after.memory_mb} MB
+          </span>
+        </p>
+      )}
+      {result && !result.r.verdict && (
+        <p data-testid="recovery-verdict" data-verdict="inconclusive">
+          {VERDICT_TEXT.inconclusive}
+        </p>
+      )}
+
+      {canUndo && (
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() =>
+            void step(async (s) => {
+              await recovery.undo(service, s);
+              setCanUndo(false);
+              setResult(undefined);
+              load();
+            })
+          }
+        >
+          Undo
+        </button>
+      )}
+      {error && <p role="alert">{error}</p>}
     </div>
   );
 }

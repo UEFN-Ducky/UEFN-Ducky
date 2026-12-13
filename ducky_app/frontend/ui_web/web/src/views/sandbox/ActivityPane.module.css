@@ -214,6 +214,29 @@
   word-break: break-word;
 }
 
+.compare {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.changes {
+  border-collapse: collapse;
+  width: 100%;
+}
+
+.changes th,
+.changes td {
+  text-align: left;
+  padding: 2px 8px 2px 0;
+  word-break: break-word;
+}
+
+.confirmed {
+  color: var(--red);
+  font-weight: 600;
+}
+
 @media (max-width: 480px) {
   .phase {
     min-width: 0;

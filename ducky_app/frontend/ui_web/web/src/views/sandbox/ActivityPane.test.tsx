@@ -9,7 +9,10 @@ import ActivityPane, {
   suggestRecovery,
   type ActivityApi,
   type ActivityJob,
+  type Comparison,
   type JobsReply,
+  type RecoveryApi,
+  type RecoveryField,
   type TimelineReply,
 } from "./ActivityPane";
 
@@ -273,6 +276,148 @@ describe("selection and failure detail", () => {
     fireEvent.change(screen.getByLabelText("Time"), { target: { value: "5m" } });
     await flush();
     expect(timeline).toHaveBeenLastCalledWith("b", { service: "db", since: NOW - 300_000 }, expect.anything());
+  });
+});
+
+describe("last healthy comparison", () => {
+  const failedApi = job("x", { phase: "finished", outcome: "oom", service: "api" });
+  const spec = (memory_mb: number) => ({ image: "shop/api:1", memory_mb, cpus: 1 });
+  const changed: Comparison = {
+    service: "api",
+    verdict: "changed",
+    reason: "out_of_memory",
+    baseline: { at: "2026-12-13T10:00:00Z", seq: 3 },
+    current: { at: "2026-12-13T11:00:00Z", seq: 9 },
+    changes: [
+      { field: "memory_mb", before: 512, after: 256, evidence: "correlation", link: { event_seq: 9 } },
+      { field: "cpu_pct", before: 10, after: 90, evidence: "correlation", link: { metric: "cpu_pct", tool: "sandbox_stats" } },
+      { field: "revision", before: "C:\\Users\\alice\\repo", after: "abc", evidence: "correlation", link: { event_seq: 9 } },
+    ],
+  };
+
+  function recoveryApi(over: Partial<RecoveryApi> = {}): RecoveryApi {
+    return {
+      compare: vi.fn(async () => structuredClone(changed)),
+      propose: vi.fn(async (service: string, field: RecoveryField) => ({
+        service,
+        preview: { id: 7, field, from: spec(256), to: spec(512) },
+        writes: false as const,
+      })),
+      apply: vi.fn(async () => ({
+        spec: spec(512),
+        verdict: {
+          verdict: "recovered" as const,
+          before: { workload: "GET /health", ok: false, latency_ms: 0, memory_mb: 256 },
+          after: { workload: "GET /health", ok: true, latency_ms: 40, memory_mb: 300 },
+        },
+      })),
+      undo: vi.fn(async () => ({ spec: spec(256) })),
+      ...over,
+    };
+  }
+
+  async function open(recovery: RecoveryApi, onOpenLink?: (s: string, l: unknown) => void) {
+    render(
+      <ActivityPane
+        api={fakeApi([{ jobs: [failedApi] }], { recovery })}
+        pollMs={0}
+        now={now}
+        initialJobId="x"
+        onOpenLink={onOpenLink}
+      />,
+    );
+    await flush();
+  }
+
+  it("says when there is no baseline, apart from a healthy match", async () => {
+    await open(recoveryApi({ compare: vi.fn(async () => ({ service: "api", verdict: "insufficient_evidence" as const, why: "x" })) }));
+    expect(screen.getByTestId("baseline-none").textContent).toContain("No healthy run of api");
+    expect(screen.queryByTestId("baseline-match")).toBeNull();
+    cleanup();
+    await open(recoveryApi({ compare: vi.fn(async () => ({ ...changed, verdict: "no_change" as const, changes: [] })) }));
+    expect(screen.getByTestId("baseline-match")).toBeTruthy();
+    expect(screen.queryByTestId("baseline-none")).toBeNull();
+  });
+
+  it("shows before/after with evidence labels, redacted values and links to the service", async () => {
+    const onOpenLink = vi.fn();
+    await open(recoveryApi(), onOpenLink);
+    const table = screen.getByRole("table", { name: "Changes since last healthy run" });
+    expect(table.textContent).toContain("512");
+    expect(table.textContent).not.toContain("alice");
+    expect(within(table).getAllByTestId("evidence").map((e) => e.textContent)).toEqual(["Correlated", "Correlated", "Correlated"]);
+    fireEvent.click(within(table).getByText("Chart"));
+    expect(onOpenLink).toHaveBeenCalledWith("api", { metric: "cpu_pct", tool: "sandbox_stats" });
+  });
+
+  it("marks partial diagnostics", async () => {
+    await open(recoveryApi({ compare: vi.fn(async () => ({ ...changed, partial: true })) }));
+    expect(screen.getByTestId("baseline").textContent).toContain("may be incomplete");
+  });
+
+  it("previews, applies, confirms the cap by the matched retry and undoes", async () => {
+    const r = recoveryApi();
+    await open(r);
+    fireEvent.click(screen.getByText("Preview: return the limits"));
+    await flush();
+    expect(screen.getByTestId("recovery-preview").textContent).toContain("256 MB");
+    expect(r.apply).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText("Apply"));
+    await flush();
+    expect(r.apply).toHaveBeenCalledWith("api", 7, expect.anything());
+    expect(screen.getByTestId("recovery-verdict").dataset.verdict).toBe("recovered");
+    expect(screen.getByTestId("recovery-verdict").textContent).toContain("40 ms");
+    const row = document.querySelector('[data-field="memory_mb"] [data-testid="evidence"]')!;
+    expect(row.textContent).toBe("Confirmed by retry");
+    fireEvent.click(screen.getByText("Undo"));
+    await flush();
+    expect(r.undo).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText("Undo")).toBeNull();
+    expect(screen.queryByTestId("recovery-verdict")).toBeNull();
+  });
+
+  it("rejects a stale preview and drops it", async () => {
+    await open(
+      recoveryApi({
+        apply: vi.fn(async () => {
+          throw new Error("stale_preview: the service changed since the preview; make a new one.");
+        }),
+      }),
+    );
+    fireEvent.click(screen.getByText("Preview: return the limits"));
+    await flush();
+    fireEvent.click(screen.getByText("Apply"));
+    await flush();
+    expect(screen.queryByTestId("recovery-preview")).toBeNull();
+    expect(screen.getByRole("alert").textContent).toContain("changed since this preview");
+    expect(screen.getByText("Preview: return the limits")).toBeTruthy();
+  });
+
+  it("shows still failing and keeps undo when undo is refused", async () => {
+    const r = recoveryApi({
+      apply: vi.fn(async () => ({
+        spec: spec(512),
+        verdict: {
+          verdict: "still_failing" as const,
+          before: { workload: "w", ok: false, latency_ms: 0, memory_mb: 256 },
+          after: { workload: "w", ok: false, latency_ms: 0, memory_mb: 512 },
+        },
+      })),
+      undo: vi.fn(async () => {
+        throw new ActivityApiError("failed", "Budget is full");
+      }),
+    });
+    await open(r);
+    fireEvent.click(screen.getByText("Preview: return the limits"));
+    await flush();
+    fireEvent.click(screen.getByText("Apply"));
+    await flush();
+    expect(screen.getByTestId("recovery-verdict").dataset.verdict).toBe("still_failing");
+    expect(document.querySelector('[data-field="memory_mb"] [data-testid="evidence"]')!.textContent).toBe("Correlated");
+    fireEvent.click(screen.getByText("Undo"));
+    await flush();
+    expect(screen.getByRole("alert").textContent).toContain("Budget is full");
+    expect(screen.getByText("Undo")).toBeTruthy();
   });
 });
 
