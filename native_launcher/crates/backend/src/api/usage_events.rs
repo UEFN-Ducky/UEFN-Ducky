@@ -1005,6 +1005,191 @@ pub async fn probe(api: &Api, what: &str, body: &Value) -> Value {
     Value::Bool(true)
 }
 
+// Sandbox walls, the VM and images (S8.3): words only, never a path, chat id, image name or
+// command. Each event names this PC's `os` and `arch`, so each platform reads by itself.
+
+/// Chats whose walls were already counted this run.
+static WALLS_SEEN: LazyLock<Mutex<std::collections::HashSet<String>>> = LazyLock::new(Mutex::default);
+/// Why native walls were missing, first match wins; anything else is `""`.
+const WHY_WORDS: [(&str, &[&str]); 8] = [
+    ("selftest", &["selftest", "self-test", "self test"]),
+    ("wsl", &["wsl"]),
+    ("virtualization", &["virtualiz", "hyper-v", "vt-x", "svm"]),
+    ("apparmor", &["apparmor"]),
+    ("bwrap", &["bwrap", "bubblewrap"]),
+    ("podman", &["podman"]),
+    ("macos", &["macos", "seatbelt", "sandbox-exec"]),
+    ("build", &["build", "version", "update windows"]),
+];
+
+/// `(os, arch)` of this PC: `windows|macos|linux|other`, `x64|arm64|other` (Rosetta reads
+/// as arm64, like the batch's platform).
+fn os_arch() -> (&'static str, &'static str) {
+    super::platform().split_once('-').unwrap_or(("other", "other"))
+}
+
+fn on_this_pc(mut props: Value) -> Value {
+    let (os, arch) = os_arch();
+    props["os"] = os.into();
+    props["arch"] = arch.into();
+    props
+}
+
+/// One word for why native walls were missing (a refusal's fix or a probe's error).
+pub fn why_word(text: &str) -> &'static str {
+    let lower = text.to_lowercase();
+    WHY_WORDS.iter().find(|(_, keys)| keys.iter().any(|key| lower.contains(key))).map_or("", |(word, _)| *word)
+}
+
+/// `<10s`, `<1m`, `<5m` or `5m+`.
+pub fn time_bucket(seconds: f64) -> &'static str {
+    match seconds {
+        s if s < 10.0 => "<10s",
+        s if s < 60.0 => "<1m",
+        s if s < 300.0 => "<5m",
+        _ => "5m+",
+    }
+}
+
+/// A backend's slug (`processcontainer`, `bwrap`, …); anything else is `other`.
+fn backend_word(backend: &str) -> String {
+    let lower = backend.trim().to_lowercase();
+    if is_slug(&lower) { lower } else { "other".into() }
+}
+
+fn walls_props(level: &crate::sandbox::walls::Level, backend: &str, why: &str) -> Value {
+    use crate::sandbox::walls::Level;
+    let (level, why) = match level {
+        Level::Off => ("off", why),
+        Level::Native => ("native", why),
+        Level::Vm => ("vm", why),
+        Level::Missing(fix) => ("missing", if why.is_empty() { fix.as_str() } else { why }),
+    };
+    on_this_pc(json!({"level": level, "backend": backend_word(backend), "why": why_word(why)}))
+}
+
+/// True the first time `chat` is seen this run.
+fn first_for(chat: &str) -> bool {
+    WALLS_SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert(chat.to_string())
+}
+
+/// `sandbox.walls`: the walls a chat's sandbox got, once per chat per run. `why` is the
+/// reason native walls were missing (text is fine: only its word leaves); a refusal's fix
+/// is read when `why` is empty.
+pub async fn sandbox_walls(api: &Api, chat: &str, level: &crate::sandbox::walls::Level, backend: &str, why: &str) {
+    if first_for(chat) {
+        queue(api, "sandbox.walls", walls_props(level, backend, why)).await;
+    }
+}
+
+fn vm_props(what: &str, ok: bool, seconds: f64) -> Value {
+    let what = if ["setup", "start", "box", "image"].contains(&what) { what } else { "other" };
+    on_this_pc(json!({"what": what, "ok": ok, "time": time_bucket(seconds)}))
+}
+
+/// `sandbox.vm`: the VM's `setup|start|box|image` step, whether it worked and how long it took.
+pub async fn sandbox_vm(api: &Api, what: &str, ok: bool, seconds: f64) {
+    queue(api, "sandbox.vm", vm_props(what, ok, seconds)).await;
+}
+
+fn images_props(kind: &str, ok: bool) -> Value {
+    let kind = if ["run", "build", "stack", "kube", "k8s", "network"].contains(&kind) { kind } else { "other" };
+    on_this_pc(json!({"kind": kind, "ok": ok}))
+}
+
+/// `sandbox.images`: one image, stack, kube, cluster or network tool call.
+pub async fn sandbox_images(api: &Api, kind: &str, ok: bool) {
+    queue(api, "sandbox.images", images_props(kind, ok)).await;
+}
+
+/// The `sandbox.walls_failed` props for a helper's exit: only exit 125 (the walls helper
+/// could not set the walls up) counts; `class` is MXC's error class.
+fn walls_failed_props(exit_code: i32, class: &str) -> Option<Value> {
+    (exit_code == 125).then(|| on_this_pc(json!({"word": super::words::code_of(class)})))
+}
+
+/// `sandbox.walls_failed`: call it with every helper exit; it counts exit 125 only.
+pub async fn walls_failed(api: &Api, exit_code: i32, class: &str) {
+    if let Some(props) = walls_failed_props(exit_code, class) {
+        queue(api, "sandbox.walls_failed", props).await;
+    }
+}
+
+#[cfg(test)]
+mod sandbox_event_tests {
+    use super::*;
+    use crate::sandbox::walls::Level;
+
+    fn words_only(props: &Value) -> bool {
+        props.as_object().unwrap().values().all(|value| match value {
+            Value::String(word) => word.is_empty() || is_slug(word) || ["<10s", "<1m", "<5m", "5m+"].contains(&word.as_str()),
+            Value::Bool(_) => true,
+            _ => false,
+        })
+    }
+
+    #[test]
+    fn walls_events_carry_only_words() {
+        let fix = Level::Missing("Install bubblewrap: sudo apt install bubblewrap (C:/Users/me/x)".into());
+        let all = [
+            walls_props(&fix, "C:/Users/me/helper.exe", ""),
+            walls_props(&Level::Native, "ProcessContainer", "chat-1234 C:/secret"),
+            vm_props("/home/me/vm.img", false, 12.0),
+            images_props("node:22", true),
+            walls_failed_props(125, "Mxc.SpawnFailed").unwrap(),
+        ];
+        assert!(all.iter().all(words_only), "{all:?}");
+        assert_eq!((&all[0]["backend"], &all[0]["why"], &all[1]["backend"]), (&json!("other"), &json!("bwrap"), &json!("processcontainer")));
+        assert_eq!((&all[1]["why"], &all[2]["what"], &all[3]["kind"], &all[4]["word"]), (&json!(""), &json!("other"), &json!("other"), &json!("mxc.spawnfailed")));
+    }
+
+    #[test]
+    fn a_chat_is_counted_once_per_run() {
+        let chat = "chat-once-per-run-test";
+        assert!(first_for(chat));
+        assert!(!first_for(chat) && !first_for(chat));
+        assert!(first_for("chat-once-per-run-other"));
+    }
+
+    #[test]
+    fn each_missing_reason_maps_to_one_word() {
+        let cases = [
+            ("Windows build 22000 is too old: update Windows", "build"),
+            ("Install WSL 2 with: wsl --install", "wsl"),
+            ("Turn on virtualization (VT-x/SVM) in the BIOS", "virtualization"),
+            ("macOS 12 has no usable Seatbelt profile", "macos"),
+            ("Install bubblewrap", "bwrap"),
+            ("AppArmor blocks unprivileged user namespaces", "apparmor"),
+            ("Podman is not installed in the VM", "podman"),
+            ("The walls self-test failed", "selftest"),
+            ("something new", ""),
+        ];
+        for (text, word) in cases {
+            assert_eq!(why_word(text), word, "{text}");
+            assert_eq!(why_word(word), word);
+        }
+        assert_eq!(walls_props(&Level::Missing("Install WSL".into()), "", "")["why"], "wsl");
+        assert_eq!(walls_props(&Level::Off, "", "")["level"], "off");
+    }
+
+    #[test]
+    fn times_fall_into_four_buckets() {
+        let got: Vec<_> = [0.0, 9.9, 10.0, 59.0, 60.0, 299.0, 300.0, 9e9].map(time_bucket).into();
+        assert_eq!(got, ["<10s", "<10s", "<1m", "<1m", "<5m", "<5m", "5m+", "5m+"]);
+        assert_eq!(vm_props("setup", true, 400.0)["time"], "5m+");
+    }
+
+    #[test]
+    fn each_event_names_its_os_and_arch() {
+        let (os, arch) = os_arch();
+        assert!(["windows", "macos", "linux", "other"].contains(&os) && ["x64", "arm64", "other"].contains(&arch));
+        for props in [walls_props(&Level::Vm, "vm", ""), vm_props("start", true, 1.0), images_props("run", true), walls_failed_props(125, "X").unwrap()] {
+            assert_eq!((&props["os"], &props["arch"]), (&json!(os), &json!(arch)));
+        }
+        assert!(walls_failed_props(1, "X").is_none() && walls_failed_props(137, "X").is_none());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
