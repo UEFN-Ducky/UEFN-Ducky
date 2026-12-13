@@ -204,6 +204,8 @@ pub const SERVED: &[&str] = &[
     "sandbox_overview",
     "sandbox_rows",
     "sandbox_logs",
+    "sandbox_metrics",
+    "sandbox_pods",
     "sandbox_shell",
     "sandbox_service_action",
     "sandbox_build_start",
@@ -325,6 +327,16 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
                 None => no_engine(),
             },
             "sandbox_logs" => logs_answer(inventory::shared(), &args).await,
+            "sandbox_metrics" => {
+                use crate::sandbox::{stats, watchdog};
+                tokio::task::spawn_blocking(move || {
+                    let targets: Vec<stats::Target> = watchdog::app_rows().into_iter().chain(watchdog::pid_rows()).map(|w| w.target).collect();
+                    metrics_answer(stats::meter(), &stats::Live, &targets, &args)
+                })
+                .await
+                .unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
+            }
+            "sandbox_pods" => pods_answer(inventory::shared(), &arg(&args, "row_id")).await,
             "sandbox_action" | "sandbox_image_remove" | "sandbox_vm_start" | "sandbox_vm_stop" => {
                 let answer = row_action(name, args).await;
                 if let Some(word) = count_word(name, &answer) {
@@ -389,6 +401,72 @@ async fn logs_answer(inv: Option<Arc<Inventory>>, args: &Fields) -> Value {
     let engine = crate::sandbox::vm::production();
     let limit = limit(args, logs::PANEL_LIMIT_DEFAULT).min(logs::PANEL_LIMIT_MAX);
     logs::panel_logs(&inv, engine.as_deref(), &arg(args, "chat_id"), &arg(args, "row_id"), &arg(args, "cursor"), limit).await
+}
+
+// ── the Stats page: its range and a cluster's pods (S8.33) ─────────────────────────
+
+const HISTORY_NOTE: &str = "kept in memory: it starts again when Ducky restarts";
+
+/// `sandbox_metrics(row_ids, since, range)`: today's figures; with a `range` (`10m`, `1h`,
+/// `24h`) also each named row's history over it. The same fields as `stats_tool::figures`,
+/// which `sandbox/mod.rs` doesn't compile yet.
+fn metrics_answer(meter: &crate::sandbox::stats::Meter, src: &dyn crate::sandbox::stats::Source, targets: &[crate::sandbox::stats::Target], args: &Fields) -> Value {
+    use crate::sandbox::stats::Range;
+    let word = arg(args, "range");
+    let range = match word.trim() {
+        "" => None,
+        w => match Range::parse(w) {
+            Some(range) => Some(range),
+            None => return refusal("invalid", "range is 10m, 1h or 24h".into(), None),
+        },
+    };
+    let now = std::time::Instant::now();
+    let snap = meter.snapshot(src, targets, None, true, now);
+    let mut out = serde_json::to_value(&snap).unwrap_or_else(|_| json!({}));
+    if let Some(range) = range {
+        let ids = args.get("row_ids").and_then(Value::as_array).cloned().unwrap_or_default();
+        let history: Map<String, Value> = ids.iter().filter_map(Value::as_str).map(|id| (id.to_string(), json!(meter.history_range(id, range, now)))).collect();
+        out["history"] = Value::Object(history);
+        out["range"] = json!(range.word());
+        out["history_note"] = json!(HISTORY_NOTE);
+    }
+    ok(out)
+}
+
+/// `sandbox_pods(row_id)`: a cluster row's pods, heaviest first. Starts nothing: a stopped
+/// cluster answers its state and no pods.
+async fn pods_answer(inv: Option<Arc<Inventory>>, row_id: &str) -> Value {
+    use crate::sandbox::vm::{cluster, kind, pod_stats};
+    let Some(inv) = inv else { return unsupported("sandbox_pods") };
+    let row = find_row(&inv, row_id);
+    if row.as_ref().is_some_and(|r| r.kind == "cluster" && r.state == "running") {
+        // A running cluster needed kubectl, so this finds it and downloads nothing.
+        let tools = kind::ensure_tools().await;
+        return tokio::task::spawn_blocking(move || {
+            pods_reply(row, |name| {
+                let tools = tools?;
+                pod_stats::pods(&tools.kubectl, &cluster::MACHINE.kubeconfig(name), name).map_err(|e| e.to_string())
+            })
+        })
+        .await
+        .unwrap_or_else(|error| refusal("unknown", error.to_string(), None));
+    }
+    pods_reply(row, |_| Ok(Vec::new()))
+}
+
+/// The pods answer for `row`; `list` runs only for a running cluster.
+fn pods_reply(row: Option<Row>, list: impl FnOnce(&str) -> Result<Vec<crate::sandbox::vm::pod_stats::Pod>, String>) -> Value {
+    let Some(row) = row.filter(|r| r.kind == "cluster") else {
+        return refusal("not_found", "No cluster with that id in the Sandbox tab.".into(), None);
+    };
+    let mut out = json!({"ok": true, "row_id": row.id, "name": row.name, "state": row.state, "pods": []});
+    if row.state == "running" {
+        match list(&row.name) {
+            Ok(pods) => out["pods"] = json!(pods),
+            Err(error) => out["error"] = error.into(),
+        }
+    }
+    out
 }
 
 /// The `sandbox.images` word a click counts under (S8.18b, `actions::COUNT_*`); None for
@@ -903,6 +981,68 @@ mod tests {
         let out = logs_answer(None, &fields(&[("row_id", json!("svc-1"))])).await;
         assert_eq!(out["code"], "unsupported", "{out}");
         assert_eq!(out["unavailable"], true);
+    }
+
+    #[test]
+    fn a_range_reaches_the_history() {
+        use crate::sandbox::stats::tests::{p, set, Fake};
+        use crate::sandbox::stats::{Measure, Meter, Target};
+        let (fake, meter) = (Fake::default(), Meter::default());
+        set(&fake, &[p(10, 1, "node", 612, 0.0)]);
+        let shop = [Target { name: "shop".into(), kind: "app".into(), sandbox: "s1".into(), measure: Measure::Tree(10), limit_mb: None }];
+        let today = metrics_answer(&meter, &fake, &shop, &fields(&[("row_ids", json!(["shop"]))]));
+        assert_eq!(today["ok"], true, "{today}");
+        assert!(today.get("history").is_none(), "no range: today's answer only: {today}");
+        let day = metrics_answer(&meter, &fake, &shop, &fields(&[("row_ids", json!(["shop"])), ("range", json!("24h"))]));
+        assert_eq!(day["range"], "24h", "{day}");
+        assert!(day["history"]["shop"].is_array(), "{day}");
+        assert_eq!(day["history_note"], HISTORY_NOTE);
+        let bad = metrics_answer(&meter, &fake, &shop, &fields(&[("range", json!("1w"))]));
+        assert_eq!(bad["code"], "invalid", "{bad}");
+    }
+
+    fn cluster_row(state: &str) -> Row {
+        Row { id: "ducky-a-1".into(), kind: "cluster".into(), name: "ducky-a-1".into(), owner_chat: "chat-a".into(), state: state.into(), ..Default::default() }
+    }
+
+    fn pod(name: &str, memory_mb: u64) -> crate::sandbox::vm::pod_stats::Pod {
+        crate::sandbox::vm::pod_stats::Pod { namespace: "default".into(), name: name.into(), cpu_percent: 1.0, memory_mb }
+    }
+
+    #[test]
+    fn pods_are_read_for_a_cluster_row() {
+        let out = pods_reply(Some(cluster_row("running")), |name| {
+            assert_eq!(name, "ducky-a-1");
+            Ok(vec![pod("shop-api-1", 480), pod("coredns-1", 12)])
+        });
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(out["pods"][0]["name"], "shop-api-1");
+        assert_eq!(out["pods"][1]["memory_mb"], 12);
+        let not_a_cluster = Row { kind: "container".into(), ..cluster_row("running") };
+        assert_eq!(pods_reply(Some(not_a_cluster), |_| panic!("only a cluster is asked"))["code"], "not_found");
+    }
+
+    #[tokio::test]
+    async fn a_remote_caller_reads_no_pods() {
+        static RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        fn spy(_: Arc<Api>, _: &'static str, _: Fields) -> Reply {
+            RAN.store(true, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { json!({"ok": true}) })
+        }
+        let mut services = Services::empty();
+        services.set(Service::Metrics, spy);
+        let out = call_in(&services, api(), "sandbox_pods", fields(&[("row_id", json!("ducky-a-1"))]), Caller::Remote).await;
+        assert_eq!(out["code"], "forbidden", "{out}");
+        assert!(!RAN.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(find("sandbox_pods").map(|m| m.access), Some(Access::Read));
+    }
+
+    #[test]
+    fn a_stopped_cluster_starts_nothing() {
+        let out = pods_reply(Some(cluster_row("stopped")), |_| panic!("a stopped cluster runs no kubectl"));
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(out["state"], "stopped");
+        assert_eq!(out["pods"], json!([]));
     }
 
     /// An engine that answers nothing; [`Operations`] only needs one to exist.
