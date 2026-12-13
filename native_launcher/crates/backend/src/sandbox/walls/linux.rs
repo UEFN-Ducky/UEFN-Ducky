@@ -49,10 +49,11 @@ pub fn linux_loopback(own_network_with_egress: bool) -> Loopback {
     }
 }
 
-/// One sandbox's Linux rules. `toolchains` is S2.8's `toolchains()` list.
+/// One sandbox's Linux rules. `toolchains` is S2.8's `toolchains()` list. The build folder is
+/// S3.11's `build_folder`: shared only with a sandbox holding a checked worktree.
 pub fn linux_rules(sandbox: &Path, home: &Path, toolchains: &[PathBuf], container: &str) -> Policy {
     let mut rw = work_folders(sandbox);
-    rw.push(paths::cargo_target_root());
+    rw.push(paths::build_folder(sandbox));
     let mut ro = vec![sandbox.join("logs"), paths::tools_root()];
     ro.extend(toolchains.iter().cloned());
     ro.extend(SYSTEM_RO.iter().map(PathBuf::from));
@@ -94,18 +95,40 @@ fn distro_ids(os_release: &str) -> Vec<String> {
     id
 }
 
-/// How to install `package` on this distro, from `/etc/os-release`'s `ID` / `ID_LIKE`.
-pub fn distro_install(os_release: &str, package: &str) -> String {
-    for id in distro_ids(os_release) {
+/// The command that installs `packages` (space-separated) on this distro, from
+/// `/etc/os-release`'s `ID` / `ID_LIKE`; `None` for a distro Ducky doesn't know.
+fn install_command(os_release: &str, packages: &str) -> Option<String> {
+    distro_ids(os_release).iter().find_map(|id| {
         let tool = match id.as_str() {
             "debian" | "ubuntu" => "apt install",
             "fedora" | "rhel" | "centos" => "dnf install",
             "arch" => "pacman -S",
-            _ => continue,
+            _ => return None,
         };
-        return format!("Install {package}: sudo {tool} {package}");
+        Some(format!("sudo {tool} {packages}"))
+    })
+}
+
+/// How to install `package` on this distro, from `/etc/os-release`'s `ID` / `ID_LIKE`.
+pub fn distro_install(os_release: &str, package: &str) -> String {
+    match install_command(os_release, package) {
+        Some(cmd) => format!("Install {package}: {cmd}"),
+        None => format!("Install the {package} package."),
     }
-    format!("Install the {package} package.")
+}
+
+/// What a sandbox with internet needs besides bwrap (S1.4 answer 2).
+const NETWORK_HELPERS: &[&str] = &["slirp4netns", "iptables", "iptables-restore", "ip", "nsenter", "unshare"];
+/// MXC has no fixed text for a missing helper (S1.4), so match a helper's name next to one of these.
+const MISSING: &[&str] = &["not found", "not installed", "no such file", "missing", "is required"];
+
+/// Whether `mxc_error` says a network helper is missing.
+fn names_missing_helper(mxc_error: &str) -> bool {
+    let lower = mxc_error.to_lowercase();
+    MISSING.iter().any(|m| lower.contains(m))
+        && lower
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+            .any(|word| NETWORK_HELPERS.contains(&word))
 }
 
 /// MXC's (and bwrap's) own refusal text, as of microsoft/mxc `3652dae` (S1.4 §3).
@@ -124,7 +147,13 @@ pub fn linux_reason(mxc_error: &str, os_release: &str) -> String {
     if mxc_error.contains(NO_BWRAP) {
         distro_install(os_release, "bubblewrap")
     } else if USERNS_BLOCKED.iter().any(|t| mxc_error.contains(t)) {
+        // Before the helpers: this text names `unshare` too, but the fix is AppArmor.
         ALLOW_APPARMOR.into()
+    } else if names_missing_helper(mxc_error) {
+        match install_command(os_release, "slirp4netns iptables") {
+            Some(cmd) => format!("Install slirp4netns and iptables: {cmd}"),
+            None => "Install the slirp4netns and iptables packages.".into(),
+        }
     } else {
         mxc_error.into()
     }
@@ -147,7 +176,7 @@ mod tests {
         for sub in ["work", "downloads", "home", "appdata/Local", "appdata/Roaming", "temp"] {
             assert!(p.rw.contains(&sbx.join(sub)), "{sub} not writable");
         }
-        assert!(p.rw.contains(&paths::cargo_target_root()));
+        assert!(p.rw.contains(&paths::build_folder(sbx)));
         assert!(!p.rw.contains(&sbx.join("logs")));
         for ro in [sbx.join("logs"), paths::tools_root(), "/home/p/.rustup/toolchains/stable".into(), "/usr/local".into()] {
             assert!(p.ro.contains(&ro), "{ro:?} not readable");
@@ -157,6 +186,41 @@ mod tests {
         assert!(p.rw.iter().chain(&p.ro).all(|g| !g.starts_with(home.join(".ssh"))));
         assert!(!p.ro.contains(&home.join(".cargo")));
         assert_eq!(p.check_version(), Ok(()));
+    }
+
+    #[test]
+    fn a_linux_sandbox_without_a_worktree_gets_its_own_build_folder() {
+        let base = std::env::temp_dir().join(format!("ducky-linux-rules-{}", crate::api::uuid4()));
+        let sandbox = base.join("box");
+        std::fs::create_dir_all(sandbox.join("work")).unwrap();
+        let p = linux_rules(&sandbox, Path::new("/home/p"), &[], "ducky-sbx-c1");
+        assert!(p.rw.contains(&sandbox.join("temp").join("cargo-target")));
+        assert!(!p.rw.contains(&paths::cargo_target_root()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_missing_network_helper_names_its_package() {
+        let cases = [
+            ("ID=ubuntu\nID_LIKE=debian\n", "Install slirp4netns and iptables: sudo apt install slirp4netns iptables"),
+            ("ID=fedora\n", "Install slirp4netns and iptables: sudo dnf install slirp4netns iptables"),
+            ("ID=arch\n", "Install slirp4netns and iptables: sudo pacman -S slirp4netns iptables"),
+            ("ID=nixos\n", "Install the slirp4netns and iptables packages."),
+        ];
+        for err in [
+            "Bubblewrap: egress allow requires slirp4netns, which was not found on PATH",
+            "iptables-restore: command not found",
+            "failed to run `ip`: No such file or directory (os error 2)",
+            "nsenter is required but missing",
+            "unshare: not found",
+        ] {
+            for (os_release, want) in cases {
+                assert_eq!(linux_reason(err, os_release), want, "{err} / {os_release:?}");
+            }
+        }
+        // A helper named without being missing, or a missing file that is no helper, passes through.
+        assert_eq!(linux_reason("slirp4netns exited with 1", "ID=ubuntu\n"), "slirp4netns exited with 1");
+        assert_eq!(linux_reason("zip: not found", "ID=ubuntu\n"), "zip: not found");
     }
 
     #[test]
