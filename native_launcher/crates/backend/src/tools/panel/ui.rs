@@ -32,11 +32,12 @@ const TARGET_KEYS: [&str; 6] = ["id", "role", "name", "text", "within", "nth"];
 const ACK: Duration = Duration::from_millis(2500);
 
 /// Routes `ducky_ui_navigate` takes, as the window's navigate handler knows them.
-const ROUTES: [&str; 27] = [
+const ROUTES: [&str; 28] = [
     "settings", "settings.store", "settings.general", "settings.llms", "settings.mcp", "settings.mcp_plugins",
     "settings.skills", "settings.appearance", "settings.audio", "settings.duckies", "settings.plans", "settings.memory",
     "settings.languages", "settings.log_errors", "settings.app_data", "settings.permissions", "settings.tab", "chat",
     "plugin_panel", "changes", "workflows", "skills_studio", "terminals", "plans", "project_picker", "files", "chats",
+    "sandbox",
 ];
 
 pub fn tools() -> HashMap<&'static str, Run> {

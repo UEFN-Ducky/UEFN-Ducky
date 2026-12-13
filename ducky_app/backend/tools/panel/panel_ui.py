@@ -53,6 +53,7 @@ _ROUTES = (
     "project_picker",
     "files",
     "chats",
+    "sandbox",
 )
 
 # User-paced UI budget (Skip / Got it / answers end earlier).
@@ -281,9 +282,9 @@ def ducky_ui_navigate(route: str, item_id: str = "", pretty: bool = False) -> st
     settings.mcp_plugins, settings.skills, settings.appearance, settings.audio,
     settings.duckies, settings.plans, settings.memory, settings.languages,
     settings.log_errors, settings.app_data, settings.tab, chat, chats, files, plugin_panel, changes,
-    workflows, skills_studio, terminals, plans, project_picker. `changes` is the
-    project-wide ledger. `workflows` is the Workflows editor.
-    `item_id`: settings.store → a Store slug (that plugin's page); settings.tab →
+    workflows, skills_studio, terminals, plans, project_picker, sandbox. `changes` is the
+    project-wide ledger. `workflows` is the Workflows editor. `sandbox` is the Sandbox tab.
+    `item_id`: sandbox → a chat id (its sandbox); settings.store → a Store slug (that plugin's page); settings.tab →
     any Settings tab by name (a plugin's own tab like "Meshy", or "Audio");
     settings.llms → a provider id; chat → a chat id; files → a project file path;
     plugin_panel → "<plugin_id>" or "<plugin_id>:<panel_id>" (that plugin's panel; its panel

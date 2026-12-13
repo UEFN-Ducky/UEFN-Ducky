@@ -21,6 +21,12 @@ Use it for ALL scratch work: never the project, never the OS temp folder.
 - Never runs in a sandbox: admin, system installers (msi, winget), registry/PATH changes,
   scheduled tasks, releases/publishes/deploys, git push. A sandbox ends at a report; commit
   and push happen in the project, deploys are the owner's.
+- The person sees each sandbox in the Sandbox tab (Apps menu, Open Sandbox): logs, a terminal,
+  start, stop, delete. Send them there instead of pasting logs: `ducky_ui_navigate("sandbox", item_id=<chat id>)`.
+- A walled window app has no clipboard and can't send keys to other windows.
+- The shared Rust build folder is only used by a sandbox that holds a worktree. Never run code you
+  don't trust in such a sandbox: use `sandbox_run(image=…)`, or clone it in another chat.
+- Stacks, networks, Kubernetes: `skill_read_subskill("ducky", "sandbox_projects")`. Memory and CPU: `"sandbox_limits"`.
 
 ## How your sandbox is walled
 
