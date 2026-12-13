@@ -249,6 +249,53 @@ pub const SERVED: &[&str] = &[
     "sandbox_change_undo",
 ];
 
+/// Catalog names `sandbox::methods()` serves itself (its own handler wins over ours).
+pub const SERVED_ELSEWHERE: &[&str] = &["walls_allow_local"];
+
+/// Catalog names that answer `unsupported` in production today, with what is missing and
+/// where. A name served through a hook nobody connects in `sandbox/mod.rs` is listed too.
+/// Every catalog name is in exactly one of [`SERVED`], [`SERVED_ELSEWHERE`] and this list.
+pub const UNSERVED: &[(&str, &str)] = &[
+    ("sandbox_settings_get", "no panel arm over settings::load (sandbox/panel.rs over sandbox/settings.rs)"),
+    ("sandbox_settings_set", "no whole-settings save with a generation check (sandbox/settings.rs)"),
+    ("sandbox_vm_remove", "no panel adapter over the VM removal (sandbox/vm/uninstall.rs)"),
+    ("sandbox_vm_start", "connect_row_actions is not called (sandbox/mod.rs, over sandbox/actions.rs)"),
+    ("sandbox_vm_stop", "connect_row_actions is not called (sandbox/mod.rs, over sandbox/actions.rs)"),
+    ("sandbox_action", "connect_row_actions is not called (sandbox/mod.rs, over sandbox/actions.rs)"),
+    ("sandbox_image_remove", "connect_row_actions is not called (sandbox/mod.rs, over sandbox/actions.rs)"),
+    ("sandbox_checks", "no list of past checks: check.rs has only sandbox_check and sandbox_check_result (sandbox/check.rs)"),
+    ("sandbox_timeline", "no job timeline reader by job id (sandbox/events.rs)"),
+    ("sandbox_diagnostic_preview", "no diagnostic bundle preview function (sandbox/capture.rs)"),
+    ("sandbox_terminals", "no per-row terminal list in terminals::manager (terminals/manager.rs)"),
+    ("sandbox_stop_container", "no panel adapter over containers::stop with the chat (sandbox/containers.rs)"),
+    ("sandbox_preview", "no row preview function (sandbox/rows.rs)"),
+    ("sandbox_transfer", "no PC-to-container file copy: inspect.rs only copies out (sandbox/inspect.rs)"),
+    ("sandbox_backup", "no panel adapter over backup::export_volume as a job (sandbox/backup.rs)"),
+    ("sandbox_backups", "no panel adapter over backup.rs: nothing lists a volume's backups (sandbox/backup.rs)"),
+    ("sandbox_restore", "no in-place restore in backup.rs (sandbox/backup.rs)"),
+    ("sandbox_restore_copy", "no panel adapter over backup::restore_copy as a job (sandbox/backup.rs)"),
+    ("sandbox_volume_cutover", "backup::cut_over has no panel adapter (sandbox/backup.rs)"),
+    ("sandbox_jobs", "no panel reader over the operations journal (sandbox/operations.rs)"),
+    ("sandbox_job", "no panel reader over the operations journal (sandbox/operations.rs)"),
+    ("sandbox_job_cancel", "no panel adapter over job cancel (sandbox/operations.rs)"),
+    ("sandbox_revisions", "no panel reader over saved revisions (sandbox/services.rs)"),
+    ("sandbox_recovery", "no panel reader over the VM's recovery state (sandbox/vm.rs)"),
+    ("sandbox_recover", "no panel adapter over the VM's recover (sandbox/vm.rs)"),
+    ("sandbox_build_history", "no panel reader over builds::history_path (sandbox/builds.rs)"),
+    ("sandbox_build_cancel", "no build cancel function (sandbox/builds.rs)"),
+    ("sandbox_build_watch", "no build progress reader (sandbox/builds.rs)"),
+    ("sandbox_kube_overview", "no cluster overview function (sandbox/vm/cluster.rs)"),
+    ("sandbox_compose_preview", "nothing builds compose_preview::Request and Facts (sandbox/compose_preview.rs)"),
+    ("sandbox_compose_apply", "connect_compose is not called; nothing rebuilds a preview's Request and Facts (sandbox/mod.rs, sandbox/compose_preview.rs)"),
+    ("sandbox_service_publish", "no loopback publish for a running service's port (sandbox/local_servers.rs or sandbox/vm/networks.rs)"),
+    ("sandbox_clear", "no production vm::stacks::Stacks instance (sandbox/vm/stacks.rs)"),
+    ("sandbox_storage_usage", "no panel adapter over storage::inventory (sandbox/storage.rs)"),
+    ("sandbox_storage_preview", "no panel adapter over storage.rs cleanup preview (sandbox/storage.rs)"),
+    ("sandbox_storage_apply", "no panel adapter over storage.rs cleanup apply (sandbox/storage.rs)"),
+    ("sandbox_set_limits", "no live per-row limits writer (sandbox/resource_control.rs)"),
+    ("walls_allow_apparmor", "no panel arm over apparmor::allow (sandbox/panel.rs over sandbox/apparmor.rs)"),
+];
+
 pub fn find(name: &str) -> Option<&'static PanelMethod> {
     CATALOG.iter().find(|method| method.name == name)
 }
@@ -1759,6 +1806,31 @@ mod tests {
     fn refused_names_field(field: &str) -> bool {
         let refused = service_change("sandbox_image_transfer", &transfer_req(json!({"direction": "import"}))).err().unwrap();
         refused["error"].as_str().unwrap().contains(field)
+    }
+
+    #[test]
+    fn every_catalog_name_is_served_or_listed() {
+        let src = include_str!("panel.rs");
+        let rows = &src[src.find("\ncatalog! {\n").expect("the catalog")..];
+        let rows = &rows[..rows.find("\n}\n").expect("its end")];
+        let names: Vec<&str> = rows.lines().filter_map(|line| line.trim().strip_prefix('"')?.split_once("\" =>").map(|(name, _)| name)).collect();
+        assert_eq!(names.len(), CATALOG.len(), "every catalog row was read");
+        let arms = body_of("builtin");
+        let unserved: Vec<&str> = UNSERVED.iter().map(|(name, _)| *name).collect();
+        for name in &names {
+            let served = SERVED.contains(name) || SERVED_ELSEWHERE.contains(name);
+            let listed = unserved.contains(name);
+            assert!(served != listed, "{name}: in exactly one of SERVED/SERVED_ELSEWHERE and UNSERVED (served {served}, listed {listed})");
+            if SERVED.contains(name) {
+                let armed = arms.contains(&format!("\"{name}\"")) || name.starts_with("sandbox_change_");
+                assert!(armed, "{name} is served but no handler arm (other than `_`) names it");
+            }
+        }
+        for (name, why) in UNSERVED {
+            assert!(names.contains(name), "{name} is listed but not in the catalog");
+            assert!(!why.trim().is_empty(), "{name} needs its reason");
+        }
+        assert_eq!(unserved.len(), unserved.iter().collect::<std::collections::BTreeSet<_>>().len(), "a name listed twice");
     }
 
     // ── row commands: networks, processes, clear ──
