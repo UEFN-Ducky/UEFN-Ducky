@@ -86,6 +86,44 @@ impl Probe for VmProbe {
     }
 }
 
+/// Containers in Ducky's VM: `service` is one `podman ps -a --format json` (S8.7), the
+/// other kinds stay empty without a call until their listings land.
+pub struct PodmanProbe {
+    pub engine: Arc<dyn vm::Engine>,
+    pub owner: vm::OwnerKey,
+    seq: std::sync::atomic::AtomicU64,
+}
+
+impl PodmanProbe {
+    pub fn new(engine: Arc<dyn vm::Engine>, owner: vm::OwnerKey) -> Self {
+        Self { engine, owner, seq: std::sync::atomic::AtomicU64::new(0) }
+    }
+}
+
+impl Probe for PodmanProbe {
+    fn state(&self) -> EngineState {
+        self.engine.state()
+    }
+    fn list(&self, kind: &str) -> Result<Vec<Row>, String> {
+        if kind != "service" {
+            return Ok(Vec::new());
+        }
+        let n = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let job = vm::JobSpec {
+            program: "podman".into(),
+            args: ["ps", "-a", "--format", "json"].map(String::from).to_vec(),
+            cwd: None,
+            env: Vec::new(),
+            timeout: std::time::Duration::from_secs(10),
+        };
+        let done = self.engine.run(&vm::OperationKey(format!("inventory-ps-{n}")), &self.owner, &job).map_err(|e| format!("{e:?}"))?;
+        if done.exit_code != 0 {
+            return Err(String::from_utf8_lossy(&done.stderr).trim().to_string());
+        }
+        super::rows::parse_ps(&String::from_utf8_lossy(&done.stdout))
+    }
+}
+
 /// True when the engine answers without being started.
 pub fn awake(state: &EngineState) -> bool {
     matches!(state, EngineState::Ready | EngineState::Starting)
@@ -471,6 +509,18 @@ pub(crate) mod tests {
             assert_eq!(probe.calls(), KINDS.len(), "one call per kind for {n} rows");
             assert!(inv.snapshot("service").unwrap().live);
         }
+    }
+
+    #[test]
+    fn podman_is_never_run_while_the_vm_sleeps() {
+        let engine = Arc::new(vm::FakeEngine::sleeping());
+        let probe = Arc::new(PodmanProbe::new(engine.clone(), vm::OwnerKey::new("chat-a", "box")));
+        let inv = Inventory::new(probe, KINDS, fake_clock().0);
+        let _v = inv.watch();
+        inv.tick();
+        inv.refresh("service");
+        assert_eq!((engine.executions(), engine.starts()), (0, 0));
+        assert!(!inv.snapshot("service").unwrap().known);
     }
 
     #[test]
