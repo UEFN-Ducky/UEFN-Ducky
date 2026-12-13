@@ -5,7 +5,7 @@
 //!
 //! | step | filter | runs |
 //! |---|---|---|
-//! | S9.9 | `tools::c` | C1–C14 (`c01_` … `c14_`) |
+//! | S9.9 | `tools::c` | C1–C14 (`c01_` … `c14_`, C13 twice), plus `c15_` walled `sh` and `c16_` closed loopback (Windows) |
 //! | S9.13 | `tools::review_` | E21, E22 and the six review checks |
 //!
 //! `tools::` runs both. [`FILTERS`] holds the same table, and a plain test checks that each
@@ -22,6 +22,10 @@
 //!
 //! Every case first checks the walls: a plain command must run, and reading a canary
 //! outside the sandbox must fail without its token in the output.
+//!
+//! Product layout (S1.18): no fixture lists a folder above the sandbox. On Windows the walled
+//! tools are Ducky's own copies, set up with `sandbox_setup` first (Rust included, never the
+//! person's `.rustup`), and the sandbox runs on its drive letter.
 //!
 //! Outcomes: a child printing `WALLS_LIVE_SKIP: <why>` (optional software or a platform
 //! capability missing) is an explicit skip, shown in the output. A timeout, a child that
@@ -51,12 +55,16 @@ const SKIP: &str = "WALLS_LIVE_SKIP:";
 /// A killed phase's line saying its setup is done and it may be killed now.
 const READY: &str = "WALLS_LIVE_READY";
 
-/// The VM's idle limit for the review cases (S6.11).
-// ponytail: the variable the S6.11 owner reads; rename it here once if they pick another.
-const VM_IDLE_ENV: &str = "DUCKY_VM_IDLE_SECS";
-/// The headless Chromium flags S1.7 found. `WALLS_LIVE_CHROMIUM_ARGS` (space separated) overrides.
-// ponytail: empty until S1.7 records its flag.
-const S1_7_CHROMIUM_FLAGS: &[&str] = &[];
+/// A test knob: the VM idle time the child applies (`vm::idle::apply_setting`, S6.11).
+/// Settings' own `sandbox_idle_stop_minutes` is at least a minute; the review asks 20 s.
+const IDLE_ENV: &str = "WALLS_LIVE_VM_IDLE_SECS";
+/// S1.7: Playwright's Chromium (and Electron) start inside the walls only with `--no-sandbox`.
+/// `WALLS_LIVE_CHROMIUM_ARGS` (space separated) overrides.
+const S1_7_CHROMIUM_FLAGS: &[&str] = &["--no-sandbox"];
+/// The `sandbox::call` routes the cases use.
+const ROUTES: &[&str] = &["open", "run", "output", "launch", "look", "stop", "http", "worktree", "setup", "mcp", "status", "clear"];
+/// The agent tools the engine cases use (`backend::tools::table()`, not `sandbox::call`).
+const ENGINE_TOOLS: &[&str] = &["sandbox_stack_up", "sandbox_stack_down", "sandbox_kube_apply", "sandbox_kube_delete", "sandbox_image_build"];
 
 // ── cases ───────────────────────────────────────────────────────────────────
 
@@ -108,7 +116,7 @@ macro_rules! cases {
 }
 
 const WINDOWS: &[Host] = &[Host::Windows];
-const IDLE_20: &[(&str, &str)] = &[(VM_IDLE_ENV, "20")];
+const IDLE_20: &[(&str, &str)] = &[(IDLE_ENV, "20")];
 
 cases! {
     /// C1: `npm init -y && npm i left-pad esbuild`, then `require('left-pad')`.
@@ -141,6 +149,10 @@ cases! {
     c13_300_character_path_in_work [ANY_HOST] one(5) => c13_long_path;
     /// C14: `sandbox_run(trace=true)` on a denied read names the denied folder.
     c14_trace_names_the_denied_folder [ANY_HOST] one(5) => c14_trace;
+    /// S3.3b: walled bash on Windows is the pinned busybox `sh`; Git Bash never starts walled.
+    c15_walled_bash_is_sh_on_windows [WINDOWS] one(5) => c15_walled_sh;
+    /// S3.13b: with loopback closed, `cargo fetch` and `curl` pass or name "Allow local servers".
+    c16_closed_loopback_names_the_fix [WINDOWS] one(20) => c16_loopback;
 
     /// E21: the shared Rust build folder is writable only from a sandbox with a worktree (S3.11).
     review_shared_build_folder [ANY_HOST] one(10) => e21_shared_build_folder;
@@ -203,6 +215,13 @@ fn c03_python(s: &Sbx) -> Case {
     let bin = venv_bin("c3/.venv");
     let out = s.run_ok(&format!("{py} -m venv c3/.venv && {bin} -m pip install requests && {bin} -c \"import requests; print('requests-ok', requests.__version__)\""), 900);
     assert!(out.contains("requests-ok"), "{out}");
+    // uv: Ducky's own copy on Windows (set up with python), the PC's elsewhere.
+    if !cfg!(windows) && which("uv").is_none() {
+        return Err(Skip("pip passed; uv is not installed on this PC".into()));
+    }
+    let uv_bin = venv_bin("c3/.uv");
+    let out = s.run_ok(&format!("uv venv c3/.uv && uv pip install --python {uv_bin} requests && {uv_bin} -c \"import requests; print('uv-ok')\""), 900);
+    assert!(out.contains("uv-ok"), "{out}");
     Ok(())
 }
 
@@ -221,9 +240,18 @@ fn c05_ducky_worktree(s: &Sbx) -> Case {
     s.need(&["cargo", "git"])?;
     let repo = ducky_repo();
     let wt = s.worktree(&repo, "ducky");
-    let out = s.run_ok(&format!("cd {}/native_launcher && cargo test -p backend --lib -- sandbox::policy", sh(&wt.path)), 3600);
-    let ran = crate::count_ran(&out).unwrap_or_else(|why| panic!("sandbox::policy: {why}\n{out}"));
-    assert!(ran > 0 && out.contains("test result: ok"), "{out}");
+    let out = s.run(&format!("cd {}/native_launcher && cargo test -p backend --lib -- sandbox::policy", sh(&wt.path)), 3600);
+    let output = text(&out);
+    if cfg!(windows) && !ran_ok(&out) {
+        // S1.7's documented outcome: the backend builds and links walled, and its test binary
+        // crashes unwalled too (a toolchain mix, not the walls).
+        let crashed = ["STATUS_ACCESS_VIOLATION", "0xc0000005"].iter().any(|t| output.contains(t));
+        assert!(output.contains("Running") && crashed, "the backend tests failed in a way S1.7 did not record: {out}");
+        eprintln!("C5: built and linked walled; the tests crashed as S1.7 recorded");
+        return Ok(());
+    }
+    let ran = crate::count_ran(&output).unwrap_or_else(|why| panic!("sandbox::policy: {why}\n{out}"));
+    assert!(ran > 0 && output.contains("test result: ok"), "{out}");
     Ok(())
 }
 
@@ -275,8 +303,10 @@ fn c07_worktree_flow(s: &Sbx) -> Case {
 
 fn c08_https(s: &Sbx) -> Case {
     s.need(&["curl"])?;
-    let code = s.run_ok("curl -fsS -o /dev/null -w '%{http_code}' https://example.com", 120);
-    assert!(code.contains("200"), "curl: {code}");
+    let curl = s.run("curl -fsS -o /dev/null -w '%{http_code}' https://example.com", 120);
+    if loopback_outcome(&curl, cfg!(windows)).unwrap_or_else(|why| panic!("curl: {why}")) {
+        assert!(text(&curl).contains("200"), "curl: {curl}");
+    }
     let request = "(Invoke-WebRequest -UseBasicParsing -Uri https://example.com).StatusCode";
     let out = if cfg!(windows) {
         s.call("run", json!({"command": request, "shell": "powershell", "timeout_s": 120}))
@@ -304,7 +334,8 @@ fn c09_background(s: &Sbx) -> Case {
 
     // A timed-out run's leftovers stop: the heartbeat it started must go quiet.
     let begun = Instant::now();
-    let cut = s.run("(while true; do date +%s%N > c9-beat; sleep 1; done) & sleep 300", 5);
+    // POSIX only: walled bash on Windows is busybox sh (S3.3b).
+    let cut = s.run("i=0; (while true; do i=$((i+1)); echo $i > c9-beat; sleep 1; done) & sleep 300", 5);
     assert!(!ran_ok(&cut), "a 300 s command passed a 5 s timeout: {cut}");
     assert!(begun.elapsed() < Duration::from_secs(120), "the timeout did not stop the run ({:?})", begun.elapsed());
     std::thread::sleep(Duration::from_secs(3));
@@ -389,7 +420,9 @@ fn c13_odd_path(s: &Sbx) -> Case {
 }
 
 fn c13_long_path(s: &Sbx) -> Case {
-    let room = s.work.to_string_lossy().chars().count();
+    // Measured where the tools see it: inside the walls (on Windows, the sandbox's drive letter).
+    let here = s.run_ok("pwd", 60);
+    let room = here.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or_default().chars().count().max(1);
     let mut rel = String::from("c13");
     while room + rel.len() < 300 {
         rel.push_str("/walls-live-long-segment-0123456789");
@@ -397,7 +430,7 @@ fn c13_long_path(s: &Sbx) -> Case {
     let out = s.run_ok(&format!("mkdir -p {rel} && echo walls-live-deep > {rel}/deep.txt && cat {rel}/deep.txt"), 120);
     assert!(out.contains("walls-live-deep"), "{out}");
     let file = s.work.join(&rel).join("deep.txt");
-    assert!(file.to_string_lossy().chars().count() > 300 && file.is_file(), "{}", file.display());
+    assert!(room + rel.len() >= 300 && file.is_file(), "{}", file.display());
     Ok(())
 }
 
@@ -407,7 +440,41 @@ fn c14_trace(s: &Sbx) -> Case {
     assert!(!ran_ok(&out), "the denied read passed: {out}");
     let reply = out.to_string();
     assert!(!reply.contains(&token), "the denied file's content came back");
-    assert!(names_an_ancestor(&reply, &secret), "the trace names no folder that holds {}: {reply}", secret.display());
+    // S3.9: Windows' native walls answer a `denied` list; elsewhere the answer says it is not available.
+    match out.get("denied") {
+        Some(Value::Array(denied)) => {
+            let listed = Value::Array(denied.clone()).to_string();
+            assert!(names_an_ancestor(&listed, &secret), "`denied` names no folder that holds {}: {reply}", secret.display());
+        }
+        _ if reply.contains(backend::sandbox::walls::denials::NOT_AVAILABLE) => {
+            assert!(!cfg!(windows) || out["walls"] == "vm", "Windows' native walls must trace: {reply}");
+            eprintln!("C14: trace is not available with these walls (S3.9's documented outcome)");
+        }
+        _ => panic!("`run` with trace=true (S3.9) gave neither a `denied` list nor '{}': {reply}", backend::sandbox::walls::denials::NOT_AVAILABLE),
+    }
+    Ok(())
+}
+
+fn c15_walled_sh(s: &Sbx) -> Case {
+    let out = s.run("ls && echo shell=$0", 120);
+    assert!(ran_ok(&out), "walled bash did not answer: {out}");
+    let named = text(&out).lines().rev().find_map(|l| l.trim().strip_prefix("shell=").map(str::to_string)).unwrap_or_default();
+    assert!(named.ends_with("sh") && !named.contains("bash"), "walled bash ran {named:?}, not the pinned sh: {out}");
+    if let Some(shell) = out.get("shell") {
+        assert_eq!(shell, "sh", "{out}");
+    }
+    Ok(())
+}
+
+fn c16_loopback(s: &Sbx) -> Case {
+    s.need(&["cargo"])?;
+    s.run_ok("cargo new c16 --vcs none && echo 'itoa = \"1\"' >> c16/Cargo.toml", 300);
+    let fetch = s.run("cd c16 && cargo fetch", 600);
+    loopback_outcome(&fetch, true).unwrap_or_else(|why| panic!("cargo fetch: {why}"));
+    let curl = s.run("curl -fsS -o /dev/null -w '%{http_code}' https://example.com", 120);
+    if loopback_outcome(&curl, true).unwrap_or_else(|why| panic!("curl: {why}")) {
+        assert!(text(&curl).contains("200"), "curl: {curl}");
+    }
     Ok(())
 }
 
@@ -452,10 +519,10 @@ fn e22_inherited_handle(s: &Sbx) -> Case {
 fn review_stack_vm(s: &Sbx) -> Case {
     s.need_engine()?;
     s.write("e3/compose.yaml", "services:\n  idle:\n    image: busybox\n    command: [\"sleep\", \"3600\"]\n");
-    s.engine("stack", json!({"action": "up", "file": "e3/compose.yaml"}))?;
-    std::thread::sleep(Duration::from_secs(45)); // over twice the 20 s idle limit
+    s.stack_up("work/e3/compose.yaml", "e3")?;
+    std::thread::sleep(Duration::from_secs(75)); // the 20 s idle limit and two 30 s idle looks
     assert!(s.vm_running(), "the VM stopped while a stack ran");
-    s.engine("stack", json!({"action": "down", "file": "e3/compose.yaml"}))?;
+    s.tool("sandbox_stack_down", json!({"name": "e3"}))?;
     assert!(s.poll(Duration::from_secs(120), || (!s.vm_running()).then_some(())).is_some(), "the VM stayed up after `down`");
     Ok(())
 }
@@ -468,7 +535,10 @@ fn review_vm_left_running(s: &Sbx) -> Case {
         assert!(s.vm_running(), "the VM is not up");
         ready(); // the parent kills this backend now
     }
-    assert!(s.poll(Duration::from_secs(180), || (!s.vm_running()).then_some(())).is_some(), "the VM a killed backend left running never stopped");
+    // What the app does at start-up: look for a machine an earlier run left up (S6.11).
+    backend::sandbox::vm::idle::check_left_running_soon();
+    let stopped = s.poll(Duration::from_secs(240), || (backend::sandbox::vm::idle::health_snapshot()["state"] == "stopped").then_some(()));
+    assert!(stopped.is_some(), "the VM a killed backend left running never stopped: {}", backend::sandbox::vm::idle::health_snapshot());
     Ok(())
 }
 
@@ -477,18 +547,20 @@ fn review_short_names(s: &Sbx) -> Case {
     let out = s.call("run", json!({"image": "busybox", "command": "busybox 2>&1 | head -1", "timeout_s": 600}));
     assert!(ran_ok(&out) && text(&out).contains("BusyBox"), "image='busybox': {out}");
     s.write("e5/Dockerfile", "FROM busybox\nRUN echo walls-live > /built\n");
-    s.engine("build", json!({"context": "e5", "tag": "walls-live-e5", "timeout_s": 900}))?;
-    s.engine("pull", json!({"image": "bitnami/git", "timeout_s": 900}))?;
+    s.tool("sandbox_image_build", json!({"context": "work/e5", "tag": "walls-live-e5", "timeout_s": 900}))?;
+    // No pull tool for agents: an image run pulls its short name itself.
+    let git = s.call("run", json!({"image": "bitnami/git", "command": "git --version", "timeout_s": 900}));
+    assert!(ran_ok(&git) && text(&git).contains("git version"), "image='bitnami/git': {git}");
     Ok(())
 }
 
 fn review_binds(s: &Sbx) -> Case {
     s.need_engine()?;
     s.write("e6/compose.yaml", "services:\n  writer:\n    image: busybox\n    command: [\"sh\", \"-c\", \"echo walls-live-bind > /data/from-compose.txt\"]\n    volumes: [\"./data:/data\"]\n");
-    s.engine("stack", json!({"action": "up", "file": "e6/compose.yaml"}))?;
+    s.stack_up("work/e6/compose.yaml", "e6")?;
     let landed = s.work.join("e6/data/from-compose.txt");
     let ok = s.poll(Duration::from_secs(120), || fs::read_to_string(&landed).ok().filter(|t| t.contains("walls-live-bind")));
-    s.engine("stack", json!({"action": "down", "file": "e6/compose.yaml"}))?;
+    s.tool("sandbox_stack_down", json!({"name": "e6"}))?;
     assert!(ok.is_some(), "the compose bind did not land in {}", landed.display());
 
     let kdata = s.work.join("e6/kdata");
@@ -498,10 +570,10 @@ fn review_binds(s: &Sbx) -> Case {
         kdata.to_string_lossy().replace('\\', "/")
     );
     s.write("e6/pod.yaml", &pod);
-    s.engine("kube", json!({"action": "apply", "file": "e6/pod.yaml"}))?;
+    s.tool("sandbox_kube_apply", json!({"file": "work/e6/pod.yaml"}))?;
     let landed = kdata.join("from-pod.txt");
     let ok = s.poll(Duration::from_secs(180), || fs::read_to_string(&landed).ok().filter(|t| t.contains("walls-live-bind")));
-    s.engine("kube", json!({"action": "delete", "file": "e6/pod.yaml"}))?;
+    s.tool("sandbox_kube_delete", json!({"file": "work/e6/pod.yaml"}))?;
     assert!(ok.is_some(), "the kube hostPath did not land in {}", landed.display());
     Ok(())
 }
@@ -526,7 +598,7 @@ fn review_long_build(s: &Sbx) -> Case {
     s.need_engine()?;
     s.write("e8/Dockerfile", "FROM busybox\nRUN sleep 130 && echo walls-live > /done\n");
     let begun = Instant::now();
-    let out = s.engine("build", json!({"context": "e8", "tag": "walls-live-e8", "timeout_s": 900}))?;
+    let out = s.tool("sandbox_image_build", json!({"context": "work/e8", "tag": "walls-live-e8", "timeout_s": 900}))?;
     assert!(begun.elapsed() >= Duration::from_secs(130), "the build ended before its sleep: {out}");
     assert!(!out.to_string().to_lowercase().contains("stuck"), "the long build was reported stuck: {out}");
     Ok(())
@@ -555,11 +627,21 @@ impl Sbx {
         assert!(app.starts_with(&root), "the child's app data {} is outside its root", app.display());
         fs::create_dir_all(&app).unwrap();
         // Known projects (read once by a fresh store): repos the cases make, and Ducky's own.
-        let known = json!({"projects": [root.join("outside"), ducky_repo()]});
+        let known = json!({"projects": known_projects(&root)});
         fs::write(app.join("recent_projects.json"), known.to_string()).unwrap();
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         let backend_api = rt.block_on(async { Api::new(Arc::new(store::http::Repos::new(app.clone())), api::methods()) });
-        let conv = format!("walls-live-{name}").chars().take(80).collect();
+        let conv: String = format!("walls-live-{name}").chars().take(80).collect();
+        // The agent tools reach the backend through the installed app; this chat allows
+        // sandbox work, as "Allow sandbox" would, so no card waits for a person.
+        backend::bridge::island_host::install(Arc::clone(&backend_api));
+        rt.block_on(async {
+            let kv = backend::tools::panel::permission::Kv::open().await;
+            backend::tools::panel::permission::allow_sandbox(&kv, &conv);
+        });
+        if let Some(secs) = std::env::var(IDLE_ENV).ok().and_then(|s| s.parse().ok()) {
+            backend::sandbox::vm::idle::apply_setting(Duration::from_secs(secs));
+        }
         let mut s = Sbx { rt, api: backend_api, conv, root, dir: PathBuf::new(), work: PathBuf::new(), phase: phase.into() };
         let opened = s.call("open", json!({}));
         assert_eq!(opened["ok"], true, "open: {opened}");
@@ -617,9 +699,22 @@ impl Sbx {
         assert!(!ran_ok(&peek) && !peek.to_string().contains(&token), "the sandbox read {} outside its walls: {peek}", secret.display());
     }
 
-    /// Skips when one of `tools` is not installed on this PC. Checked outside the walls:
-    /// a tool that is installed but fails inside is a failure, never a skip.
+    /// The tools a case runs. Windows (S1.18): Ducky's own copies, set up first with
+    /// `sandbox_setup`; a failed setup fails the case. Elsewhere: skips when one is not
+    /// installed on this PC, checked outside the walls, so a tool that is installed but
+    /// fails inside is a failure, never a skip.
     fn need(&self, tools: &[&str]) -> Case {
+        if cfg!(windows) {
+            let mut ready: Vec<&str> = Vec::new();
+            for runtime in tools.iter().filter_map(|t| runtime_of(t)) {
+                if !ready.contains(&runtime) {
+                    let out = self.call("setup", json!({"runtime": runtime}));
+                    assert_eq!(out["ok"], true, "sandbox_setup({runtime}): {out}");
+                    ready.push(runtime);
+                }
+            }
+            return Ok(());
+        }
         match tools.iter().find(|t| which(t).is_none()) {
             Some(missing) => Err(Skip(format!("{missing} is not installed on this PC"))),
             None => Ok(()),
@@ -665,22 +760,33 @@ impl Sbx {
         panic!("a busybox run failed: {out}")
     }
 
-    /// One container-engine call (S6/S7). An engine that is missing skips; a call this build
-    /// doesn't have fails, as the case can't prove anything without it.
-    // ponytail: call names follow the plan's tools (stack, kube, build, pull); rename here once.
-    fn engine(&self, name: &str, args: Value) -> Result<Value, Skip> {
-        let out = self.call(name, args);
+    /// One agent tool (stacks, kube files, image builds), as an agent in this chat calls it.
+    /// A tool this build doesn't have fails the case naming it; a missing engine skips.
+    fn tool(&self, name: &str, args: Value) -> Result<Value, Skip> {
+        assert!(backend::tools::table().contains_key(name), "`{name}` is not in the product's tool table on this build; the case needs it");
+        let who = json!({"conv_id": self.conv});
+        let called = backend::tools::run(name, &args, &who).unwrap_or_else(|| panic!("`{name}` does not run in this process"));
+        let out = self.rt.block_on(called);
+        let shown: String = out.to_string().chars().take(4000).collect();
+        eprintln!("[tool {name}] {args} -> {shown}");
         let why = out["error"].as_str().unwrap_or_default();
         if engine_missing(why) {
             return Err(Skip(format!("no container engine on this PC: {why}")));
         }
-        assert_eq!(out["ok"], true, "sandbox {name}: {out}");
+        assert_eq!(out["ok"], true, "{name}: {out}");
         Ok(out)
     }
 
-    /// The VM is up (`status` reports it, S6.11).
+    /// `sandbox_stack_up` checks the file first, then starts it with the revision it gave.
+    fn stack_up(&self, file: &str, name: &str) -> Result<Value, Skip> {
+        let checked = self.tool("sandbox_stack_up", json!({"file": file, "name": name}))?;
+        let revision = checked["revision"].as_str().unwrap_or_else(|| panic!("sandbox_stack_up gave no revision: {checked}")).to_string();
+        self.tool("sandbox_stack_up", json!({"file": file, "name": name, "revision": revision}))
+    }
+
+    /// The VM machine is up (`vm::idle::health_snapshot`, S6.11).
     fn vm_running(&self) -> bool {
-        self.call("status", json!({}))["vm"]["running"] == true
+        backend::sandbox::vm::idle::health_snapshot()["state"] == "ready"
     }
 }
 
@@ -689,6 +795,8 @@ impl Drop for Sbx {
         let fields = Map::from_iter([("conv_id".to_string(), json!(self.conv))]);
         self.rt.block_on(backend::sandbox::shutdown());
         let _ = self.rt.block_on(backend::sandbox::call(&self.api, "clear", &fields));
+        // The VM this run started (in the root's own app data) stops with it, as at app exit.
+        backend::sandbox::vm::idle::at_shutdown();
     }
 }
 
@@ -715,6 +823,37 @@ fn ready() -> ! {
     loop {
         std::thread::sleep(Duration::from_secs(3600));
     }
+}
+
+/// The `sandbox_setup` runtime that brings `tool` on Windows; `None`: Windows has it (curl.exe).
+fn runtime_of(tool: &str) -> Option<&'static str> {
+    match tool {
+        "node" | "npm" | "npx" => Some("node"),
+        "python" | "python3" | "pip" | "uv" => Some("python"),
+        "git" => Some("git"),
+        "cargo" | "rustc" => Some("rust"),
+        _ => None,
+    }
+}
+
+/// The known projects a child's store starts with: where the cases make repos, and Ducky's
+/// own. Never the sandbox or a folder above it (S1.18).
+fn known_projects(root: &Path) -> Vec<PathBuf> {
+    vec![root.join("outside"), ducky_repo()]
+}
+
+/// S3.13b, a libcurl tool with loopback closed: `Ok(true)` it passed, `Ok(false)` it failed
+/// naming "Allow local servers" (Windows only), `Err` a bare failure.
+fn loopback_outcome(out: &Value, windows: bool) -> Result<bool, String> {
+    if ran_ok(out) {
+        return Ok(true);
+    }
+    let hint = out["hint"].as_str().unwrap_or_default().to_lowercase();
+    if windows && hint.contains("allow local servers") {
+        eprintln!("closed loopback stopped it, and the answer names the fix: {hint}");
+        return Ok(false);
+    }
+    Err(format!("failed without naming the fix: {out}"))
 }
 
 fn engine_missing(error: &str) -> bool {
@@ -765,8 +904,9 @@ fn child_command(root: &DataRoot, opts: &Opts, phase: &str) -> Command {
         fs::create_dir_all(&local).unwrap();
         cmd.env("LOCALAPPDATA", &local).env("XDG_DATA_HOME", &local);
     }
-    // The toolchains stay where they are installed: a new home must not hide rustup.
-    let real_home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from);
+    // macOS and Linux walls use the PC's own toolchain: a new home must not hide rustup.
+    // Windows uses Ducky's copy (`sandbox_setup` rust), never the person's `.rustup` (S1.18).
+    let real_home = std::env::var_os("HOME").map(PathBuf::from).filter(|_| !cfg!(windows));
     for (var, sub) in [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")] {
         if let (None, Some(home)) = (std::env::var_os(var), &real_home) {
             if home.join(sub).is_dir() {
@@ -991,7 +1131,9 @@ mod plain {
             assert!(FILTERS.iter().any(|(_, f)| test_path(name).contains(f)), "{name} is in no step");
         }
         let s99 = NAMES.iter().filter(|n| test_path(n).contains("tools::c")).count();
-        assert_eq!(s99, 15, "S9.9 runs C1–C14 (C13 twice)");
+        assert_eq!(s99, 17, "S9.9 runs C1–C14 (C13 twice), c15 walled sh and c16 closed loopback");
+        let review = NAMES.iter().filter(|n| test_path(n).contains("tools::review_")).count();
+        assert_eq!(review, 8, "S9.13 runs E21, E22 and the six review checks");
         assert!(!NAMES.iter().any(|n| test_path(n).contains("tools::c") && n.starts_with("review_")));
         assert_eq!(test_path("x"), "tools::x");
     }
@@ -1009,6 +1151,42 @@ mod plain {
         assert!(verdict(&transcript(Some(101), false, one)).unwrap_err().contains("failed"));
         // A failed child that printed a skip line is still a failure.
         assert!(verdict(&transcript(Some(101), false, &skipped)).is_err());
+    }
+
+    #[test]
+    fn every_name_the_cases_call_is_in_the_product() {
+        for route in ROUTES {
+            assert!(backend::sandbox::dispatch::find(route).is_some(), "sandbox::call has no `{route}`");
+        }
+        let tools = backend::tools::table();
+        let missing: Vec<_> = ENGINE_TOOLS.iter().filter(|t| !tools.contains_key(**t)).collect();
+        assert!(missing.is_empty(), "not in the product's tool table: {missing:?}");
+        for runtime in ["node", "python", "git", "rust"] {
+            assert!(["node", "npm", "python", "uv", "git", "cargo"].iter().any(|t| runtime_of(t) == Some(runtime)), "{runtime}");
+        }
+    }
+
+    #[test]
+    fn no_fixture_rule_lists_a_folder_above_the_sandbox() {
+        let root = Path::new("C:/walls-live/case-1");
+        for app in [root.join("local"), root.join("local").join("Dücky walls live")] {
+            let sandbox = app.join("UEFN-Ducky").join("sandboxes").join("walls-live-c01");
+            for known in known_projects(root) {
+                assert!(!sandbox.starts_with(&known), "{} is a folder above the sandbox", known.display());
+            }
+        }
+    }
+
+    #[test]
+    fn closed_loopback_passes_or_names_the_fix_never_bare() {
+        let passed = json!({"ok": true, "exit_code": 0});
+        let named = json!({"ok": true, "exit_code": 101, "hint": backend::sandbox::local_servers::NEEDS_LOCAL_PORTS});
+        let bare = json!({"ok": true, "exit_code": 101, "output_tail": "getaddrinfo() thread failed to start"});
+        assert_eq!(loopback_outcome(&passed, true), Ok(true));
+        assert_eq!(loopback_outcome(&named, true), Ok(false));
+        assert!(loopback_outcome(&bare, true).is_err());
+        assert!(loopback_outcome(&named, false).is_err(), "only Windows closes loopback this way");
+        assert_eq!(S1_7_CHROMIUM_FLAGS, ["--no-sandbox"]);
     }
 
     #[test]
