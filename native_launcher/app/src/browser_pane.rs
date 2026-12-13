@@ -147,6 +147,36 @@ fn url_parts(url: &str) -> Option<(String, String, u16)> {
     Some((scheme, host.to_ascii_lowercase(), port))
 }
 
+/// Sandbox apps' (own port, port to open from outside) pairs (S3.7). The app's backend link
+/// fills it from the sandbox `status` rows (`ports` with their `open_ports`).
+static OPEN_PORTS: std::sync::Mutex<Vec<(u16, u16)>> = std::sync::Mutex::new(Vec::new());
+
+#[allow(dead_code)] // ponytail: the backend link calls it once it reads `open_ports` (hand-off)
+pub(super) fn set_open_ports(pairs: Vec<(u16, u16)>) {
+    *OPEN_PORTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = pairs;
+}
+
+fn open_port_url(url: &str) -> String {
+    to_open_port(url, &OPEN_PORTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+}
+
+/// `http://localhost:<app port>/…` of a sandbox app, on its open port; any other URL as is.
+pub(super) fn to_open_port(url: &str, pairs: &[(u16, u16)]) -> String {
+    let Some((scheme, host, port)) = url_parts(url) else { return url.to_string() };
+    let local = matches!(host.as_str(), "localhost" | "127.0.0.1");
+    let Some(open) = pairs.iter().find(|(own, open)| *own == port && *open != port).map(|(_, open)| *open) else {
+        return url.to_string();
+    };
+    if scheme != "http" || !local {
+        return url.to_string();
+    }
+    let (head, rest) = url.trim().split_once("://").unwrap_or(("http", url));
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let auth = &rest[..end];
+    let host_text = auth.rsplit_once(':').map_or(auth, |(h, _)| h);
+    format!("{head}://{host_text}:{open}{}", &rest[end..])
+}
+
 /// `host` and every domain above it (`a.b.com`, `b.com`, `com`).
 fn suffixes(host: &str) -> impl Iterator<Item = &str> {
     std::iter::successors(Some(host), |h| h.split_once('.').map(|(_, rest)| rest))
@@ -626,7 +656,7 @@ fn open(pid: &str, url: &str, wid: &str, keep: bool) -> Value {
     if keep {
         with(|p| p.keep = true);
     }
-    let mut target = normalize_url(url);
+    let mut target = open_port_url(&normalize_url(url));
     if !target.is_empty() && is_app_ui_url(&target, super::ui_port()) {
         return json!({"ok": false, "error": SELF_EMBED});
     }
@@ -795,7 +825,7 @@ pub(super) fn parent_moved(parent: HWND) {
 }
 
 fn navigate(pid: &str, url: &str) -> Value {
-    let target = normalize_url(url);
+    let target = open_port_url(&normalize_url(url));
     let exists = with(|p| p.get(pid).is_some());
     if !exists {
         return not_open();
@@ -2031,6 +2061,17 @@ mod tests {
         assert!(!arg_bool(&args, 3, true));
         assert!(arg_bool(&args, 9, true));
         assert_eq!(arg_str(&args, 9), "");
+    }
+
+    #[test]
+    fn a_sandbox_app_opens_on_its_open_port() {
+        let pairs = [(5173, 61544), (3000, 3000)];
+        assert_eq!(to_open_port("http://localhost:5173/a?b#c", &pairs), "http://localhost:61544/a?b#c");
+        assert_eq!(to_open_port("http://127.0.0.1:5173", &pairs), "http://127.0.0.1:61544");
+        assert_eq!(to_open_port("http://localhost:3000/", &pairs), "http://localhost:3000/", "open loopback: the same port");
+        assert_eq!(to_open_port("http://localhost:8080/", &pairs), "http://localhost:8080/", "not a sandbox app");
+        assert_eq!(to_open_port("http://example.com:5173/", &pairs), "http://example.com:5173/", "only this PC's loopback");
+        assert_eq!(to_open_port("https://localhost:5173/", &pairs), "https://localhost:5173/");
     }
 
     #[test]

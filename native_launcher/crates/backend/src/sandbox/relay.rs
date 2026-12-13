@@ -9,7 +9,7 @@
 //! they answer [`NO_NATIVE_RELAY`] until S3.6b.
 //!
 //! Which walls a chat has is the walls' answer: `wall-link` connects it with
-//! [`connect_walls`]; until then every forward is refused with [`NO_WALLS`].
+//! [`connect_walls`]; until then sandboxes run without walls, so ports are reached directly.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -27,8 +27,6 @@ pub const MAX_PER_CHAT: usize = 16;
 pub const IDLE: Duration = Duration::from_secs(600);
 /// Windows native walls: nothing relays through them yet (S3.6b).
 pub const NO_NATIVE_RELAY: &str = "This sandbox's servers can't be reached from outside its walls on Windows.";
-/// Answered while the walls have not connected [`connect_walls`].
-pub const NO_WALLS: &str = "The sandbox relay is not connected in this build; walled servers can't be reached yet.";
 
 pub fn not_owned(port: u16) -> String {
     format!("Port {port} isn't one this chat's sandbox programs use.")
@@ -75,8 +73,9 @@ pub fn connect_walls(walls: WallsOf) {
     let _ = WALLS.set(walls);
 }
 
+/// Not connected = no walls are live in this build: the sandbox shares the PC's loopback.
 fn walls_of(conv_id: &str) -> Result<Walls, String> {
-    WALLS.get().map_or_else(|| Err(NO_WALLS.to_string()), |walls| walls(conv_id))
+    WALLS.get().map_or(Ok(Walls::Off), |walls| walls(conv_id))
 }
 
 /// One relay's byte streams, and what keeps it alive.
@@ -263,7 +262,7 @@ pub fn close_all() -> usize {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -297,7 +296,7 @@ mod tests {
         }
     }
 
-    fn straight() -> Arc<dyn Spawner> {
+    pub(in crate::sandbox) fn straight() -> Arc<dyn Spawner> {
         Arc::new(Straight)
     }
 
@@ -379,7 +378,7 @@ mod tests {
             assert_eq!(way(Walls::Native { loopback_open: true }, windows), Ok(Way::Direct));
             assert_eq!(way(Walls::Vm, windows), Ok(Way::Vm));
         }
-        assert_eq!(walls_of("chat"), Err(NO_WALLS.to_string()), "refused until the walls connect");
+        assert_eq!(walls_of("chat"), Ok(Walls::Off), "no walls are live until they connect");
         assert_eq!(Vm { conv_id: "c1".into() }.args(80), ["exec", "-i", "ducky-c1", "nc", "127.0.0.1", "80"]);
     }
 

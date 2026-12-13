@@ -14,6 +14,7 @@ pub mod capture;
 pub mod dispatch;
 pub mod fetch;
 pub mod gitops;
+pub mod http;
 pub mod logs;
 pub mod mcp;
 pub mod paths;
@@ -618,54 +619,8 @@ fn ports_owned(mut given: Vec<i64>, trees: &[i64], listening: &BTreeMap<i64, Vec
     given
 }
 
-/// Call a sandbox program's own local web API (only ports its sandbox owns).
-#[allow(clippy::too_many_arguments)]
-async fn http(conv_id: &str, port: i64, method: &str, path: &str, body: Option<&Value>, headers: &Map<String, Value>, timeout_s: f64) -> Value {
-    if !owned_ports(conv_id).await.contains(&port) {
-        return fail(format!("Port {port} isn't one this chat's sandbox programs use."));
-    }
-    let url = format!("http://127.0.0.1:{port}/{}", path.trim_start_matches('/'));
-    let verb = if method.is_empty() { "GET".to_string() } else { method.to_uppercase() };
-    let verb = reqwest::Method::from_bytes(verb.as_bytes()).unwrap_or(reqwest::Method::GET);
-    let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs_f64(timeout_s.clamp(1.0, 300.0))).build();
-    let Ok(client) = client else { return fail("no HTTP client") };
-    let mut request = client.request(verb, &url);
-    let mut typed = false;
-    for (key, value) in headers {
-        typed |= key.eq_ignore_ascii_case("content-type");
-        request = request.header(key.as_str(), value.as_str().map_or_else(|| value.to_string(), str::to_string));
-    }
-    match body {
-        None | Some(Value::Null) => {}
-        Some(Value::String(text)) => request = request.body(text.clone()),
-        Some(other) => request = request.body(other.to_string()),
-    }
-    if body.is_some_and(|body| !body.is_null()) && !typed {
-        request = request.header("Content-Type", "application/json");
-    }
-    let mut response = match request.send().await {
-        Ok(response) => response,
-        Err(error) => return fail(format!("Nothing answered on port {port}: {error}")),
-    };
-    let (status, ctype) = (response.status().as_u16(), response.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string());
-    let mut raw = Vec::new();
-    while raw.len() <= HTTP_MAX {
-        match response.chunk().await {
-            Ok(Some(chunk)) => raw.extend_from_slice(&chunk),
-            Ok(None) => break,
-            Err(error) => return fail(format!("Nothing answered on port {port}: {error}")),
-        }
-    }
-    let truncated = raw.len() > HTTP_MAX;
-    raw.truncate(HTTP_MAX);
-    let text = String::from_utf8_lossy(&raw).into_owned();
-    let parsed = if ctype.contains("json") { serde_json::from_str::<Value>(&text).unwrap_or(Value::Null) } else { Value::Null };
-    let mut out = json!({"ok": status < 400, "status": status, "content_type": ctype, "truncated": truncated, "json": parsed});
-    if out["json"].is_null() {
-        out["text"] = json!(text);
-    }
-    out
-}
+/// Call a sandbox program's own local web API, through the relay (`http.rs`, S3.7).
+use self::http::http;
 
 /// What the chat panel's Sandbox section shows.
 async fn status(conv_id: &str) -> Result<Value, String> {
