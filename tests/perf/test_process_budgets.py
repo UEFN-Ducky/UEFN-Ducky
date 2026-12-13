@@ -420,3 +420,202 @@ def test_backend_idles_under_five_percent_of_a_core(tmp_path: Path) -> None:
             proc.kill()
             proc.wait(timeout=10)
         out.close()
+
+
+# ── a walled sandbox at rest (S9.11.5, S9.26.3): `pytest tests/perf -m slow -k sandbox` ──
+#
+# With one walled sandbox open and no command running, Ducky has no helper
+# (`sandbox-exec`), relay (`sandbox-relay`) or engine process, and reopening the
+# sandbox wakes nothing. After the last image run the engine stops within the idle
+# time (Settings `sandbox_idle_stop_minutes`, 10 by default) plus a minute. Engine
+# processes that ran before a test started are the control: never counted, never touched.
+
+SANDBOX_HELPERS = ("sandbox-exec", "sandbox-relay")
+ENGINE_NAMES = {
+    "podman.exe", "podman", "gvproxy.exe", "gvproxy", "win-sshproxy.exe", "vfkit", "krunkit",
+    "qemu-system-x86_64", "qemu-system-aarch64", "vmmemwsl", "vmmem",
+}
+SANDBOX_IDLE_S = 20.0
+REOPENS = 10
+ENGINE_IDLE_STOP_S = 10 * 60 + 60  # the default idle time plus a minute
+IMAGE = "docker.io/library/alpine:3.20"
+IMAGE_RUN_TIMEOUT_S = 20 * 60.0  # a first run downloads the engine, machine and image
+
+
+def engine_pids() -> set[int]:
+    import psutil
+
+    pids = set()
+    for p in psutil.process_iter(["name"]):
+        if str(p.info.get("name") or "").lower() in ENGINE_NAMES:
+            pids.add(p.pid)
+    return pids
+
+
+def sandbox_children(pid: int) -> list[str]:
+    """The backend's descendants that are a walled helper, relay or engine."""
+    import psutil
+
+    found = []
+    for child in psutil.Process(pid).children(recursive=True):
+        try:
+            name, cmdline = child.name().lower(), " ".join(child.cmdline())
+        except psutil.Error:
+            continue  # it ended while we looked
+        if name in ENGINE_NAMES or any(word in cmdline for word in SANDBOX_HELPERS):
+            found.append(f"{child.pid} {name} {cmdline[:200]}")
+    return found
+
+
+class _Backend:
+    """An isolated Ducky-Backend (as the launcher starts it) and its MCP route."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        import json
+
+        exe = backend_exe()
+        if exe is None:
+            pytest.skip("Ducky-Backend is not built")
+        self.log = tmp_path / "backend.log"
+        self._out = open(self.log, "wb")  # noqa: SIM115 — closed in stop()
+        self.proc = subprocess.Popen(
+            [str(exe), "--port", "0"], cwd=str(tmp_path), env=_isolated(tmp_path, exe),
+            stdin=subprocess.PIPE, stdout=self._out, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        self.session: str | None = None
+        self._ids = 0
+        deadline, self.port = time.monotonic() + READY_TIMEOUT_S, 0
+        while not self.port:
+            if self.proc.poll() is not None or time.monotonic() > deadline:
+                self.stop()
+                pytest.fail(f"the backend never said hello:\n{_tail(self.log)}")
+            for line in _tail(self.log).splitlines():
+                if line.startswith("{") and '"hello"' in line:
+                    self.port = int(json.loads(line)["port"])
+            time.sleep(0.2)
+        self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "perf", "version": "1"}})
+
+    def rpc(self, method: str, params: dict[str, Any], timeout: float = 120.0) -> dict[str, Any]:
+        import json
+        import urllib.request
+
+        self._ids += 1
+        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+        if self.session:
+            headers["Mcp-Session-Id"] = self.session
+        body = json.dumps({"jsonrpc": "2.0", "id": self._ids, "method": method, "params": params}).encode()
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}/mcp", data=body, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            self.session = resp.headers.get("Mcp-Session-Id") or self.session
+            text = resp.read().decode("utf-8", "replace")
+        for chunk in [text, *(line[5:] for line in text.splitlines() if line.startswith("data:"))]:
+            try:
+                msg = json.loads(chunk)
+            except ValueError:
+                continue
+            if msg.get("id") == self._ids:
+                assert "error" not in msg, f"{method}: {msg['error']}"
+                return msg["result"]
+        raise AssertionError(f"{method}: no answer in {text[:500]!r}")
+
+    def tool(self, name: str, args: dict[str, Any], timeout: float = 120.0) -> str:
+        result = self.rpc("tools/call", {"name": name, "arguments": args}, timeout)
+        text = "\n".join(str(c.get("text", "")) for c in result.get("content", []))
+        assert not result.get("isError"), f"{name} refused: {text[:1000]}\n{_tail(self.log)}"
+        return text
+
+    def stop(self) -> None:
+        """Ends this backend and only its own descendants."""
+        import psutil
+
+        try:
+            owned = psutil.Process(self.proc.pid).children(recursive=True)
+        except psutil.Error:
+            owned = []
+        if self.proc.stdin is not None:
+            self.proc.stdin.close()
+        try:
+            self.proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait(timeout=10)
+        for child in owned:
+            try:
+                child.kill()
+            except psutil.Error:
+                pass
+        self._out.close()
+
+
+def test_sandbox_idle_starts_no_helper_relay_or_engine(tmp_path: Path) -> None:
+    before = engine_pids()
+    backend = _Backend(tmp_path)
+    try:
+        backend.tool("sandbox_open", {})
+        time.sleep(SANDBOX_IDLE_S)
+        assert backend.proc.poll() is None, _tail(backend.log)
+        leftovers = sandbox_children(backend.proc.pid)
+        assert not leftovers, "an idle walled sandbox keeps processes:\n" + "\n".join(leftovers)
+        started = engine_pids() - before
+        assert not started, f"the engine started with nothing to run: pids {sorted(started)}"
+        print(f"idle walled sandbox: no helper, relay or engine after {SANDBOX_IDLE_S:.0f} s")
+    finally:
+        backend.stop()
+
+
+def test_sandbox_reopening_wakes_no_engine_and_samples_nothing(tmp_path: Path) -> None:
+    import psutil
+
+    before = engine_pids()
+    backend = _Backend(tmp_path)
+    try:
+        for _ in range(REOPENS):  # the inventory, read again and again
+            backend.tool("sandbox_open", {})
+        time.sleep(5.0)
+        host = psutil.Process(backend.proc.pid)
+        start = host.cpu_times()
+        time.sleep(IDLE_CPU_S)
+        end = host.cpu_times()
+        used = (end.user + end.system - start.user - start.system) / IDLE_CPU_S * 100.0
+        print(f"after {REOPENS} reopens, backend idle {IDLE_CPU_S:.0f} s: {used:.2f}% of one core")
+        assert used < IDLE_CPU_PERCENT, f"a stopped sandbox still samples: backend at {used:.1f}% of a core"
+        assert not sandbox_children(backend.proc.pid), sandbox_children(backend.proc.pid)
+        started = engine_pids() - before
+        assert not started, f"reopening the sandbox woke the engine: pids {sorted(started)}"
+    finally:
+        backend.stop()
+
+
+def test_sandbox_engine_stops_within_idle_time_plus_a_minute(tmp_path: Path) -> None:
+    import shutil
+
+    if shutil.which("podman") is None:
+        pytest.skip("no Podman on this PC: the engine stop is checked where Podman runs; "
+                    "the first-run download is S9.11.6, timed in the final run")
+    before = engine_pids()
+    if before:
+        pytest.skip(f"an engine was already running (pids {sorted(before)}): its stop can't be told from Ducky's")
+    backend = _Backend(tmp_path)
+    try:
+        backend.tool("sandbox_open", {})
+        for attempt in ("first", "second"):  # S9.11.6: the first image run, then a warm one
+            started = time.monotonic()
+            text = backend.tool("sandbox_run", {"command": "echo hi", "image": IMAGE}, timeout=IMAGE_RUN_TIMEOUT_S)
+            print(f"{attempt} image run: {time.monotonic() - started:.1f} s")
+            assert "hi" in text, text[:1000]
+        assert engine_pids(), "an image ran but no engine process was seen"
+        last_use = time.monotonic()
+        while engine_pids() and time.monotonic() - last_use < ENGINE_IDLE_STOP_S:
+            time.sleep(10.0)
+        left = engine_pids()
+        print(f"engine after the last use: {'stopped' if not left else 'still running'} at {time.monotonic() - last_use:.0f} s")
+        assert not left, f"the engine still runs {ENGINE_IDLE_STOP_S} s after the last use: pids {sorted(left)}"
+        assert not sandbox_children(backend.proc.pid), sandbox_children(backend.proc.pid)
+    finally:
+        backend.stop()
+
+
+def test_sandbox_cases_are_discoverable() -> None:
+    """`-k sandbox` must never match nothing: an empty match is no pass."""
+    cases = [name for name in globals() if name.startswith("test_") and "sandbox" in name]
+    assert len(cases) >= 4, cases
