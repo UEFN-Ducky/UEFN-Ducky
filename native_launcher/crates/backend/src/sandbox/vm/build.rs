@@ -355,6 +355,36 @@ fn reserve(recording: &Recording, owner: &OwnerKey, tag: &str) -> Result<Record,
     Ok(record)
 }
 
+/// A build's arguments made a recorded build's: the intent is reserved now, so call this
+/// right before the build runs. `display` is what the UI shows (the tag, the service).
+/// Shared by [`build_with`] and a stack's service builds (`project_services`).
+pub fn record_build(recording: &Recording, owner: &OwnerKey, display: &str, args: Vec<String>) -> Result<(Vec<String>, Record), String> {
+    let record = reserve(recording, owner, display)?;
+    Ok((recorded_args(args, &record), record))
+}
+
+/// Confirms the builds Podman now reports: `images` are `(reserved name, token label, id)`
+/// as the engine lists them. An intent of this engine whose name and token an image
+/// carries turns Ready with that image's id; anything else is left alone. For builds with
+/// no step after them to confirm in (a service build is plain podman steps), and for a
+/// build Ducky stopped before confirming. Returns how many were confirmed.
+pub fn confirm_reported(recording: &Recording, images: &[(String, String, String)]) -> Result<usize, String> {
+    let index = resources::Index::load(&recording.index)?;
+    let waiting = |name: &str, token: &str| {
+        index.get(name).is_some_and(|r| r.kind == Kind::Image && r.state == resources::State::Intent && r.token == token && r.owner.engine == recording.engine_id)
+    };
+    let mut confirmed = 0;
+    for (name, token, id) in images.iter().filter(|(name, token, _)| waiting(name, token)) {
+        let seen = Seen { id: id.clone(), name: name.clone(), kind: Kind::Image, token: Some(token.clone()), labels: Default::default() };
+        let reported = Reported { engine_id: recording.engine_id.clone(), seen: vec![seen] };
+        // One that can't be confirmed (its id is another record's) stays an intent.
+        if resources::update(&recording.index, |ix| ix.confirm(name, id, &reported)).is_ok() {
+            confirmed += 1;
+        }
+    }
+    Ok(confirmed)
+}
+
 /// What Podman says about the image under the reserved name, read before the index is
 /// locked (an engine call never runs under the index's lock).
 struct Reported {
@@ -417,9 +447,9 @@ pub fn build_with(engine: &dyn Engine, owner: &OwnerKey, spec: &Spec, recording:
     let mut args = build_args(&staging, spec.dockerfile, spec.context, spec.no_cache);
     let (mut record, mut unrecorded) = (None, None);
     if let Some(recording) = recording {
-        match reserve(recording, owner, spec.tag) {
-            Ok(reserved) => {
-                args = recorded_args(args, &reserved);
+        match record_build(recording, owner, spec.tag, args.clone()) {
+            Ok((recorded, reserved)) => {
+                args = recorded;
                 record = Some((recording, reserved));
             }
             Err(why) => unrecorded = Some(why),
@@ -642,6 +672,25 @@ mod tests {
         assert!(third.output.contains("Not recorded for storage cleanup"), "{}", third.output);
         let argv = podman.0.lock().unwrap().calls.iter().rev().find(|c| c[0] == "build").cloned().unwrap();
         assert_eq!(argv, build_args("ducky-b2e65e88/staging-3", None, "/sbx/work/app", false));
+    }
+
+    #[test]
+    fn a_reported_build_is_confirmed_once_and_only_with_its_own_token() {
+        let at = recording("reported");
+        let (args, record) = record_build(&at, &owner(), "api", build_args("ducky-b2e65e88/api", None, ".", false)).unwrap();
+        assert_eq!(args[args.len() - 5..args.len() - 1], ["--label".to_string(), format!("{TOKEN_LABEL}={}", record.token), "-t".into(), record.name.clone()]);
+        let image = |name: &str, token: &str, id: &str| vec![(name.to_string(), token.to_string(), id.to_string())];
+        assert_eq!(confirm_reported(&at, &image(&record.name, "forged", "sha-9")), Ok(0), "another token");
+        assert_eq!(confirm_reported(&at, &image("postgres", &record.token, "sha-9")), Ok(0), "another name");
+        let other_engine = Recording { index: at.index.clone(), engine_id: "vm-2".into() };
+        assert_eq!(confirm_reported(&other_engine, &image(&record.name, &record.token, "sha-9")), Ok(0), "another engine");
+        assert_eq!(images(&at)[0].state, resources::State::Intent, "a build that never produced its image stays an intent");
+
+        assert_eq!(confirm_reported(&at, &image(&record.name, &record.token, "sha-1")), Ok(1));
+        let ready = &images(&at)[0];
+        assert_eq!((ready.state, ready.id.as_deref(), ready.display.as_str()), (resources::State::Ready, Some("sha-1"), "api"));
+        assert_eq!(confirm_reported(&at, &image(&record.name, &record.token, "sha-2")), Ok(0), "confirmed once; its id never moves");
+        assert_eq!(images(&at)[0].id.as_deref(), Some("sha-1"));
     }
 
     #[test]

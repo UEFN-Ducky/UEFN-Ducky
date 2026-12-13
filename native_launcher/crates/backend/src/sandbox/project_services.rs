@@ -31,6 +31,7 @@ use super::registry;
 use super::runtimes::Target;
 use super::tools::agent_reads::{self, Feed};
 use super::tools::{agent_actions, InventoryFeed};
+use super::vm::build::Recording;
 use super::vm::{budget, cluster, engine, CancelReason, Engine, EngineState, Generation, Health, JobSpec, OperationKey, OwnerKey, VmError, VmResult};
 
 static OPS: OnceLock<Arc<Operations>> = OnceLock::new();
@@ -317,7 +318,7 @@ pub fn checks() -> &'static dyn Checks {
 // ---------------------------------------------------------------- service jobs → podman
 
 /// One `service` job (from [`submit`] or `agent_actions`) as the `podman` jobs that do it, in
-/// order. Pure. Every compose call is pinned to the owner's project
+/// order. Apart from a build's record (below) it changes nothing. Every compose call is pinned to the owner's project
 /// (`stacks::project_name(chat, sandbox)`), so another chat's same-named service is never
 /// reached. The checked compose payload goes where `stacks` keeps it (its checked copy,
 /// `-f <root>/checked/<sha256>.json`; the caller stores it with `Stacks::store_checked`
@@ -326,15 +327,33 @@ pub fn checks() -> &'static dyn Checks {
 ///
 /// `create`/`rebuild <svc> --image <ref>` become `containers::service_steps` (which resolves
 /// the image to its digest first), each step with this job's cwd, env and timeout.
+///
+/// A build (`build`, `create`/`rebuild --files`) is recorded like `vm::build::build`: an
+/// image intent is reserved in the resources index as the steps are made (the VM's job
+/// runner calls this right before it runs them), and the build carries the record's token
+/// as its label and its reserved name as a second tag, next to the service's own tag. The
+/// steps are plain podman, so nothing confirms here: the Storage disk confirms the image
+/// when it lists it (`vm::build::confirm_reported`). A build that fails leaves the intent,
+/// never a Ready record.
 pub fn service_jobs(job: &JobSpec, owner: &OwnerKey) -> Result<Vec<JobSpec>, String> {
-    jobs_with(job, owner, &super::containers::service_steps)
+    // A unit test never writes this install's index; `jobs_recorded` takes a test's own.
+    let recording = (!cfg!(test)).then(Recording::this_ducky);
+    jobs_recorded(job, owner, &super::containers::service_steps, recording.as_ref())
 }
 
 /// `containers::service_steps`' shape: (owner, project, verb, service, image) → podman argument lists.
 type ImageSteps<'a> = dyn Fn(&OwnerKey, &str, &str, &str, &str) -> Result<Vec<Vec<String>>, String> + 'a;
 
+#[cfg(test)]
 fn jobs_with(job: &JobSpec, owner: &OwnerKey, image_steps: &ImageSteps<'_>) -> Result<Vec<JobSpec>, String> {
-    use super::vm::build::{build_args, image_name};
+    jobs_recorded(job, owner, image_steps, None)
+}
+
+/// [`service_jobs`] with the image steps and the index passed in. `None`, or an index that
+/// can't take the record, builds unrecorded: the image works as before and cleanup never
+/// offers it.
+fn jobs_recorded(job: &JobSpec, owner: &OwnerKey, image_steps: &ImageSteps<'_>, recording: Option<&Recording>) -> Result<Vec<JobSpec>, String> {
+    use super::vm::build::{build_args, image_name, record_build};
     use super::vm::run_image::image_ok;
     use super::vm::stacks::{default_root, project_name};
     use sha2::{Digest, Sha256};
@@ -374,7 +393,15 @@ fn jobs_with(job: &JobSpec, owner: &OwnerKey, image_steps: &ImageSteps<'_>) -> R
         if job.cwd.is_none() {
             return Err(format!("{verb} {svc}: a build needs the project folder as the job's cwd"));
         }
-        Ok(podman(build_args(&image_name(owner, svc), None, ".", rest.iter().any(|a| a == "--no-cache"))))
+        let mut args = build_args(&image_name(owner, svc), None, ".", rest.iter().any(|a| a == "--no-cache"));
+        if let Some(recording) = recording {
+            match record_build(recording, owner, svc, args.clone()) {
+                Ok((recorded, _)) => args = recorded,
+                // ponytail: a step list has no output of its own, so the reason goes to Ducky's log.
+                Err(why) => eprintln!("[sandbox] {svc}'s image is built unrecorded, so storage cleanup won't offer it: {why}"),
+            }
+        }
+        Ok(podman(args))
     };
     Ok(match verb {
         "up" => vec![podman(up(&[]))],
@@ -1216,6 +1243,77 @@ mod tests {
         assert_eq!(a.len(), 1);
         assert_eq!(a[0].args, ["compose", "-p", pa.as_str(), "stop", "db"]);
         assert_ne!(a[0].args[2], b[0].args[2], "same service name, other chat: another project");
+    }
+
+    // --- recorded service builds -----------------------------------------------------------
+
+    #[allow(clippy::disallowed_methods)] // a test's own temp folder
+    fn recording(name: &str) -> Recording {
+        let dir = std::env::temp_dir().join(format!("ducky-service-build-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Recording { index: dir.join("index.json"), engine_id: "vm-1".into() }
+    }
+
+    fn image_records(at: &Recording) -> Vec<crate::sandbox::resources::Record> {
+        crate::sandbox::resources::Index::load(&at.index).unwrap().records
+    }
+
+    fn no_image_steps(_: &OwnerKey, _: &str, _: &str, _: &str, _: &str) -> Result<Vec<Vec<String>>, String> {
+        Ok(Vec::new())
+    }
+
+    #[test]
+    fn a_service_build_carries_the_label_and_both_tags() {
+        use crate::sandbox::resources::{Kind, State};
+        use crate::sandbox::vm::build::{build_args, confirm_reported, image_name};
+        let at = recording("argv");
+        let jobs = jobs_recorded(&svc_job(&["build", "api"], Some("/sandbox/work/shop"), &[]), &shop(), &no_image_steps, Some(&at)).unwrap();
+        let records = image_records(&at);
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert_eq!((record.kind, record.state, record.display.as_str()), (Kind::Image, State::Intent, "api"));
+        assert_eq!((record.owner.engine.as_str(), record.owner.chat.as_str(), record.owner.project.as_str()), ("vm-1", "chat-1", "shop"));
+
+        // The service's own tag is still the first one: `up` runs it.
+        let service_tag = image_name(&shop(), "api");
+        let label = format!("{}={}", crate::sandbox::storage::TOKEN_LABEL, record.token);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].args, ["build", "--pull=never", "-t", service_tag.as_str(), "--label", label.as_str(), "-t", record.name.as_str(), "."]);
+        assert_eq!(jobs[0].cwd.as_deref(), Some("/sandbox/work/shop"));
+
+        // A failed build never produced the image: nothing reports it, the record stays an intent.
+        assert_eq!(confirm_reported(&at, &[]), Ok(0));
+        assert_eq!(image_records(&at)[0].state, State::Intent);
+        // A successful one: the engine reports the reserved name with the token, and it turns Ready.
+        assert_eq!(confirm_reported(&at, &[(record.name.clone(), record.token.clone(), "sha-1".to_string())]), Ok(1));
+        let ready = &image_records(&at)[0];
+        assert_eq!((ready.state, ready.id.as_deref()), (State::Ready, Some("sha-1")));
+
+        // Unrecorded (no index passed): the argv as before.
+        let plain = jobs_recorded(&svc_job(&["build", "api"], Some("/sandbox/work/shop"), &[]), &shop(), &no_image_steps, None).unwrap();
+        assert_eq!(plain[0].args, build_args(&service_tag, None, ".", false));
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // damages the test's own index file
+    fn a_rebuild_from_files_is_recorded_and_a_damaged_index_still_builds() {
+        let at = recording("rebuild");
+        let job = svc_job(&["rebuild", "api", "--files", "Dockerfile"], Some("/sandbox/work/shop"), &[]);
+        let jobs = jobs_recorded(&job, &shop(), &no_image_steps, Some(&at)).unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert!(jobs[0].args.iter().any(|a| a.starts_with("ducky.token=")), "{:?}", jobs[0].args);
+        assert!(!jobs[1].args.iter().any(|a| a.starts_with("ducky.token=")), "only the build carries the label");
+        assert_eq!(image_records(&at).len(), 1);
+        // No build, no record.
+        jobs_recorded(&svc_job(&["stop", "api"], None, &[]), &shop(), &no_image_steps, Some(&at)).unwrap();
+        assert!(jobs_recorded(&svc_job(&["build", "api"], None, &[]), &shop(), &no_image_steps, Some(&at)).is_err(), "no project folder");
+        assert_eq!(image_records(&at).len(), 1);
+
+        std::fs::write(&at.index, "{nope").unwrap();
+        let unrecorded = jobs_recorded(&job, &shop(), &no_image_steps, Some(&at)).unwrap();
+        let image = crate::sandbox::vm::build::image_name(&shop(), "api");
+        assert_eq!(unrecorded[0].args, crate::sandbox::vm::build::build_args(&image, None, ".", false));
     }
 
     // --- inspection ----------------------------------------------------------------------

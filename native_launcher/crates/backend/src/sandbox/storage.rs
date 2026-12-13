@@ -24,6 +24,7 @@ use sha2::{Digest, Sha256};
 
 use super::paths::SIZE_WARN_BYTES;
 use super::resources::{Index, Kind, State, INVENTORY_LIMIT};
+use super::vm::build::Recording;
 use super::vm::{EngineState, VmError, VmResult};
 
 pub const VERSION: u64 = 1;
@@ -509,6 +510,10 @@ pub struct PodmanDisk {
     pub ducky_machine: bool,
     /// `(allocation, host bytes)` of the machine's disk; None = unknown.
     pub machine_disk: Box<dyn Fn() -> (Option<u64>, Option<u64>) + Send + Sync>,
+    /// Where builds are recorded. Each listing confirms the built images it sees there
+    /// (`vm::build::confirm_reported`): a stack's service build has no step of its own to
+    /// confirm in. None: nothing is confirmed.
+    pub confirm: Option<Recording>,
 }
 
 fn bad(reason: String) -> VmError {
@@ -641,6 +646,16 @@ impl Disk for PodmanDisk {
                 });
             }
         }
+        // Built images this listing shows turn their intents Ready, at no further podman call.
+        // ponytail: an index read by the caller before this listing still says "ownership
+        // uncertain" for them once; the next preview offers them. An index that can't be
+        // read confirms nothing, and they stay kept.
+        if let Some(recording) = &self.confirm {
+            let built: Vec<(String, String, String)> = out.iter().filter_map(|i| Some((i.name.clone(), i.token.clone()?, i.id.clone()))).collect();
+            if !built.is_empty() {
+                let _ = super::vm::build::confirm_reported(recording, &built);
+            }
+        }
         // Volumes are only ever shown as kept. An old Podman prints nothing for none.
         let listed = (self.podman)(&["volume", "ls", "--format", "json"]).map_err(bad)?;
         let volumes = if listed.iter().all(u8::is_ascii_whitespace) { Vec::new() } else { rows(&listed, "volume ls")? };
@@ -738,12 +753,13 @@ fn production_disk_from(
     engine_id: String,
     ducky_machine: bool,
     machine_disk: Box<dyn Fn() -> (Option<u64>, Option<u64>) + Send + Sync>,
+    confirm: Option<Recording>,
 ) -> Option<PodmanDisk> {
     let engine = engine?;
     if engine.state() != EngineState::Ready {
         return None;
     }
-    Some(PodmanDisk { podman, engine_id, state: Box::new(move || engine.state()), ducky_machine, machine_disk })
+    Some(PodmanDisk { podman, engine_id, state: Box::new(move || engine.state()), ducky_machine, machine_disk, confirm })
 }
 
 /// The Storage page's disk: Ducky's Podman, only while its engine is already running.
@@ -761,7 +777,8 @@ pub fn production_disk() -> Option<PodmanDisk> {
     let names: &'static [&'static str] = if mac { &["diffdisk", "basedisk"] } else { &[] };
     // ponytail: the disk's ceiling is not read (a WSL disk grows on demand); allocation stays unknown.
     let machine_disk = Box::new(move || (None::<u64>, if cfg!(target_os = "linux") { None } else { disk_files_bytes(&root, &["vhdx"], names) }));
-    production_disk_from(Some(engine), podman, driver.machine, !cfg!(target_os = "linux"), machine_disk)
+    let confirm = Recording { index: super::resources::index_path(), engine_id: driver.machine.clone() };
+    production_disk_from(Some(engine), podman, driver.machine, !cfg!(target_os = "linux"), machine_disk, Some(confirm))
 }
 
 #[cfg(test)]
@@ -1061,6 +1078,7 @@ mod cleanup_tests {
             state: Box::new(|| EngineState::Ready),
             ducky_machine: true,
             machine_disk: Box::new(|| (None, Some(10_000))),
+            confirm: None,
         };
         (disk, calls)
     }
@@ -1139,6 +1157,30 @@ mod cleanup_tests {
     }
 
     #[test]
+    fn a_service_built_image_is_confirmed_by_the_listing_and_then_offered() {
+        let (path, _) = setup("podman-service");
+        let at = || Recording { index: path.clone(), engine_id: "vm-1".into() };
+        // As `project_services` leaves it: an intent, and podman steps nothing confirms after.
+        let owner = crate::sandbox::vm::OwnerKey::new("chat-a", "shop");
+        let (_, rec) = crate::sandbox::vm::build::record_build(&at(), &owner, "api", vec!["build".into(), ".".into()]).unwrap();
+        let (mut disk, calls) = recorded(&rec.name, &rec.token, None);
+
+        // Without the index nothing is confirmed, and an intent is never offered.
+        let p = preview_cleanup(&disk, &Index::load(&path).unwrap(), &BTreeMap::new()).unwrap();
+        assert!(p.remove.is_empty());
+        assert_eq!(p.retained.iter().find(|(n, _)| *n == rec.name).unwrap().1, "ownership uncertain");
+
+        disk.confirm = Some(at());
+        disk.items(INVENTORY_LIMIT).unwrap();
+        let ix = Index::load(&path).unwrap();
+        let ready = ix.get(&rec.name).unwrap();
+        assert_eq!((ready.state, ready.id.as_deref()), (State::Ready, Some(IMG_A)));
+        let p = preview_cleanup(&disk, &ix, &BTreeMap::new()).unwrap();
+        assert_eq!(p.remove.iter().map(|(id, _, _)| id.as_str()).collect::<Vec<_>>(), vec![IMG_A], "unused: offered");
+        assert!(!calls.lock().unwrap().iter().any(|c| c.contains(" rm")), "confirming removes nothing");
+    }
+
+    #[test]
     fn unreadable_podman_output_is_an_error_not_an_empty_list() {
         for broken in ["{nope", "", r#"{"Id":"x"}"#, r#"[{"Names":["no-id"]}]"#] {
             let (disk, _) = recorded("a", "t", Some(broken));
@@ -1180,7 +1222,7 @@ mod cleanup_tests {
             })
         };
         let disk_of = |engine: Option<std::sync::Arc<dyn crate::sandbox::vm::Engine>>| {
-            production_disk_from(engine, runner(called.clone()), "vm-1".into(), true, Box::new(|| (None, None)))
+            production_disk_from(engine, runner(called.clone()), "vm-1".into(), true, Box::new(|| (None, None)), None)
         };
         assert!(disk_of(None).is_none(), "no VM on this PC");
         let asleep = std::sync::Arc::new(crate::sandbox::vm::FakeEngine::sleeping());
