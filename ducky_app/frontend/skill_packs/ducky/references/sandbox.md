@@ -45,13 +45,24 @@ person for a registry token in chat.
 
 - **Ports:** a server is reachable only on the ports `open_ports` names. A page reaches its API
   through relative URLs or the dev server's proxy, never a hard-coded `localhost:<other port>`.
-- **Other local servers:** on macOS and Linux the wall may leave loopback open, so servers
-  already running on this PC can stay reachable. That is a gap, not permission: don't use them.
+- **Local servers on Windows:** inside native walls loopback is closed: a server you start is not
+  reachable, and the answer says `NO_NATIVE_RELAY`: "This sandbox's servers can't be reached from
+  outside its walls on Windows. Allow local servers for this sandbox in the Sandbox tab (weaker
+  walls), or use a VM sandbox." Only the person can switch on 'Allow local servers', for one
+  sandbox (Apps menu, or Sandbox tab > Walls). Never try to switch it on and never ask through an
+  Allow card: tell them in one sentence where the switch is and that it weakens that sandbox's
+  walls (amber badge). With it on, Ducky's own API still answers 401: never look for its secret.
+- **Other local servers:** Linux walls close loopback too. On macOS loopback (and the LAN) stays
+  open, so servers already running on this PC are reachable. That is a gap, not permission: don't use them.
+- **The shell on Windows:** Git Bash can't start inside the walls. A walled terminal and
+  `sandbox_run` answer with the shell they used (`powershell` unless the answer names `sh`):
+  write the command for that shell. `ping` doesn't work inside the walls (ICMP is blocked):
+  check a port over TCP instead.
 - **Git:** clone code you don't trust (`sandbox_clone`) instead of making a worktree. In a
   worktree, commit only: fetch, push, deleting branches and `git gc` run in the project.
 - **'Access is denied':** run it again as `sandbox_run(command, trace=true)`; the trace names
-  the path or port the wall stopped. Chromium-based tools (headless Chrome, Electron, Playwright)
-  whose renderer won't start inside the wall take `--no-sandbox`.
+  the path or port the wall stopped. Playwright and Electron inside the walls need `--no-sandbox`
+  (their own renderer sandbox can't nest); WebView2 needs nothing.
 - **Socket cap:** a sandbox program (an app, a command or an MCP server) whose processes hold more than 1,500 network sockets at once is stopped: a connection loop runs Windows out of ports and takes the PC down. A connection inside the sandbox counts twice (both ends): keep a load test under 700 connections at once; through Ducky's relay one port takes 64.
 - After "[Sandbox] Stopped … network sockets": find the loop (a client that reconnects without closing, a server that calls itself) before you launch it again.
 
@@ -139,8 +150,7 @@ in a real app, beside the person's running Ducky:
    Drive it like an IDE agent does: `sandbox_mcp(command="ducky-test/dist/UEFN-Ducky-<v>/host/UEFN-Ducky-Bridge.exe",
    args=["bridge", "--port", "<UEFN_DUCKY_PORT>"], env={"UEFN_DUCKY_PANEL_PORT": "<port>", "DUCKY_CONV_ID": "<chat id>"},
    calls=[{"tool": "ducky_rename_self", "arguments": {"title": "Test"}}, {"tool": "<the tool you changed>", ...}])`
-   (a new chat must call ducky_rename_self first). When the test build writes a panel secret file,
-   pass it to every `sandbox_http` call as `secret_file`. A plugin changed: copy the new file in, then
+   (a new chat must call ducky_rename_self first). A plugin changed: copy the new file in, then
    `sandbox_http(..., "__panel_api/reload_uefn_plugin", {"args": {"plugin_id": "<id>"}})`.
 6. `sandbox_look(pid, capture=true)` for its window. Report with evidence.
 7. Stop it ONLY with `sandbox_stop(pid)`: never its panel API `exit_all` (that closes every Ducky,
