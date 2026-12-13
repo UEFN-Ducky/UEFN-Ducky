@@ -500,6 +500,7 @@ pub fn wrapper_on(sandbox: &Path, policy: Policy, held: Held, exe: PathBuf, cwd:
             .map(|(key, value)| (format!("{}{key}", helper::SET_PREFIX), value.clone()))
             .collect();
         env.extend(set);
+        env.push((helper::TOOLS_ENV.to_string(), letters.tools.to_string()));
         env.push((wrapper::CWD_ENV.to_string(), drives::spell(letters.sandbox, sandbox, cwd).display().to_string()));
     }
     wrapper::Wrapper { exe, policy, env, held: Leases(Some(std::sync::Arc::new(held))) }

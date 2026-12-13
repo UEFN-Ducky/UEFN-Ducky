@@ -36,6 +36,8 @@ pub const SET_PREFIX: &str = "DUCKY_WALLS_SET_";
 pub const PIDFILE_ENV: &str = "DUCKY_WALLS_PIDFILE";
 /// `sandbox-exec --reset -- <program> [args…]`: the helper's second run, inside the walls.
 pub const RESET: &str = "--reset";
+/// The tools folder's drive letter, so the second run starts from the copy on it.
+pub const TOOLS_ENV: &str = "DUCKY_WALLS_TOOLS";
 
 /// Set by console close, logoff, shutdown, SIGTERM or SIGHUP: stop the walled program, then exit.
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -100,11 +102,15 @@ fn exec(args: &[String]) -> u8 {
         Ok(values) => values,
         Err(why) => return fail(EXIT_POLICY, &format!("sandbox-exec: {why}")),
     };
+    let tools_letter = std::env::var(TOOLS_ENV).ok().and_then(|letter| letter.chars().next());
+    std::env::remove_var(TOOLS_ENV);
     let cmd = command(program, rest, cwd, std::env::vars(), &policy);
+    // The walls can't read Ducky's install folder: the second run starts from a copy in the
+    // tools folder they do grant.
     let exe = if values.is_empty() { PathBuf::new() } else {
-        match std::env::current_exe() {
-            Ok(exe) => exe,
-            Err(e) => return fail(EXIT_WALLS, &format!("sandbox walls: Ducky could not find its own program: {e}")),
+        match inner_exe() {
+            Ok(exe) => on_tools_letter(&exe, tools_letter),
+            Err(why) => return fail(EXIT_WALLS, &format!("sandbox walls: {why}")),
         }
     };
     let (cmd, write_pid) = planned(cmd, &exe, &values, policy.pidfile.as_deref());
@@ -133,7 +139,71 @@ fn carried(env: impl IntoIterator<Item = (String, String)>) -> Result<Vec<(Strin
 }
 
 fn is_carrier(name: &str) -> bool {
-    name.get(..SET_PREFIX.len()).is_some_and(|p| p.eq_ignore_ascii_case(SET_PREFIX)) || name.eq_ignore_ascii_case(PIDFILE_ENV)
+    name.get(..SET_PREFIX.len()).is_some_and(|p| p.eq_ignore_ascii_case(SET_PREFIX))
+        || name.eq_ignore_ascii_case(PIDFILE_ENV)
+        || name.eq_ignore_ascii_case(TOOLS_ENV)
+}
+
+/// This program, copied to `<tools>/helper/<version>/` where the walls can run it.
+fn inner_exe() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("Ducky could not find its own program ({e}), so the run was not started."))?;
+    inner_copy(&exe, &crate::sandbox::paths::tools_root().join("helper"), env!("CARGO_PKG_VERSION"))
+}
+
+/// `exe` (and the DLLs beside it) in `dir/<version>/`, copied when missing or when size or
+/// modified time differ (temp name, then rename); other versions' copies go once it is there.
+fn inner_copy(exe: &Path, dir: &Path, version: &str) -> Result<PathBuf, String> {
+    let refuse = |e: std::io::Error| format!("Ducky couldn't copy its sandbox helper into its tools folder ({e}), so the run was not started.");
+    let folder = dir.join(version);
+    let name = exe.file_name().ok_or_else(|| refuse(std::io::ErrorKind::InvalidInput.into()))?;
+    let target = folder.join(name);
+    let beside = exe.parent().map(Path::to_path_buf).unwrap_or_default();
+    let dlls: Vec<PathBuf> = std::fs::read_dir(&beside)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|p| p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dll")))
+        .collect();
+    let mut copied = false;
+    for source in std::iter::once(exe.to_path_buf()).chain(dlls) {
+        let Some(file) = source.file_name() else { continue };
+        copied |= copy_if_stale(&source, &folder.join(file)).map_err(refuse)?;
+    }
+    if copied {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if entry.file_name().as_os_str() != std::ffi::OsStr::new(version) && entry.path().is_dir() {
+                // A copy still running stays until next time.
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+    Ok(target)
+}
+
+/// `to` made a copy of `from` unless it already is one (same size and modified time).
+fn copy_if_stale(from: &Path, to: &Path) -> std::io::Result<bool> {
+    let source = std::fs::metadata(from)?;
+    if let Ok(have) = std::fs::metadata(to) {
+        if have.len() == source.len() && have.modified().ok() == source.modified().ok() {
+            return Ok(false);
+        }
+    }
+    std::fs::create_dir_all(to.parent().unwrap_or(Path::new(".")))?;
+    let temp = to.with_extension(format!("{}.tmp", std::process::id()));
+    let done = std::fs::copy(from, &temp).and_then(|_| {
+        std::fs::OpenOptions::new().write(true).open(&temp)?.set_modified(source.modified()?)?;
+        std::fs::rename(&temp, to)
+    });
+    if done.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    done.map(|_| true)
+}
+
+/// The copy written on the tools letter when it has one (Windows letters).
+fn on_tools_letter(exe: &Path, letter: Option<char>) -> PathBuf {
+    letter.map_or_else(|| exe.to_path_buf(), |l| super::drives::spell(l, &crate::sandbox::paths::tools_root(), exe))
 }
 
 /// What the walls start, and whether this run writes the pid file. With values, `exe sandbox-exec
@@ -512,6 +582,66 @@ mod tests {
         let source = include_str!("helper.rs");
         let exec_body = &source[source.find("fn exec(args").unwrap()..source.find("fn carried(").unwrap()];
         assert!(exec_body.find("carried(std::env::vars())").unwrap() < exec_body.find("run(os, &policy").unwrap(), "refused before anything starts");
+    }
+
+    // ---- S1.18v: the second run starts from a copy in the tools folder ----
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ducky-inner-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("install")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_inner_helper_runs_from_the_tools_folder() {
+        let dir = scratch("tools");
+        let exe = dir.join("install").join("Ducky-Backend.exe");
+        std::fs::write(&exe, b"helper").unwrap();
+        std::fs::write(dir.join("install").join("mxc.dll"), b"dll").unwrap();
+        let copy = inner_copy(&exe, &dir.join("helper"), "1.2.550").unwrap();
+        assert_eq!(copy, dir.join("helper").join("1.2.550").join("Ducky-Backend.exe"));
+        assert_eq!(std::fs::read(&copy).unwrap(), b"helper");
+        assert!(dir.join("helper").join("1.2.550").join("mxc.dll").exists(), "its DLLs beside it");
+
+        let tools = crate::sandbox::paths::tools_root();
+        let in_tools = tools.join("helper").join("1.2.550").join("Ducky-Backend.exe");
+        let spelled = on_tools_letter(&in_tools, Some('T'));
+        assert!(spelled.to_string_lossy().to_ascii_uppercase().starts_with("T:"), "{spelled:?}");
+        assert_eq!(on_tools_letter(&in_tools, None), in_tools, "no letter: the real path");
+        let values = carried(handed_over(r"S:\temp")).unwrap();
+        let spec = command("git".into(), words(&["status"]), r"S:\work".into(), Vec::new(), &rules());
+        let (spec, _) = planned(spec, &spelled, &values, None);
+        assert_eq!(spec.program, spelled);
+        assert_eq!(spec.args[..3], [HELPER, RESET, "--"]);
+        assert!(!spec.env.iter().any(|(k, _)| k == TOOLS_ENV), "the letter never reaches the walled env");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stale_copy_is_replaced() {
+        let dir = scratch("stale");
+        let exe = dir.join("install").join("Ducky-Backend.exe");
+        std::fs::write(&exe, b"v1").unwrap();
+        std::fs::create_dir_all(dir.join("helper").join("0.9.0")).unwrap();
+        let copy = inner_copy(&exe, &dir.join("helper"), "1.0.0").unwrap();
+        assert!(!dir.join("helper").join("0.9.0").exists(), "another version's copy is removed");
+        assert!(!copy_if_stale(&exe, &copy).unwrap(), "an up-to-date copy is kept");
+        std::fs::write(&exe, b"version two").unwrap();
+        inner_copy(&exe, &dir.join("helper"), "1.0.0").unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), b"version two");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_copy_starts_nothing() {
+        let dir = scratch("failed");
+        let why = inner_copy(&dir.join("install").join("missing.exe"), &dir.join("helper"), "1.0.0").unwrap_err();
+        assert!(why.contains("not started"), "{why}");
+        let source = include_str!("helper.rs");
+        let exec_body = &source[source.find("fn exec(args").unwrap()..source.find("fn carried(").unwrap()];
+        assert!(exec_body.find("inner_exe()").unwrap() < exec_body.find("run(os, &policy").unwrap(), "refused before anything starts");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
