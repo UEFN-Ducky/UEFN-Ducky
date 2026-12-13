@@ -370,11 +370,12 @@ pub fn rules_in(
 
 // ---- connecting the walls at startup -------------------------------------------------------
 
-/// Answered for a terminal or git when the walls live in the VM but no box starter is connected.
+/// Answered when the walls live in the VM but the launch has no way into the box (`launchers`).
 pub const NO_VM_BOX: &str = "Ducky's Linux VM can't start this sandbox's box yet; sandbox runs are refused.";
 
 /// Plug the walls into everything that starts a program in a sandbox folder. Call once at
-/// startup, before any sandbox call; a second call changes nothing.
+/// startup, before any sandbox call; a second call changes nothing. Starts nothing itself: a
+/// VM sandbox's box starts when its first terminal, git call, app or MCP server runs.
 pub fn connect() {
     wrapper::connect_rules(rules);
     super::programs::connect_walls(programs_walls);
@@ -383,10 +384,12 @@ pub fn connect() {
     crate::terminals::manager::connect_walls(crate::terminals::manager::WallsLink {
         level: this_level,
         wrap: terminal_wrap,
-        vm_box: no_vm_box,
+        vm_box: super::vm::start_box,
     });
     // The same box starter for git as for terminals.
-    git_command::connect_vm_box(no_vm_box);
+    git_command::connect_vm_box(super::vm::start_box);
+    // Sandbox apps and MCP sessions find the running box through this one lookup.
+    super::vm::apps::connect_vm(super::vm::box_for);
 }
 
 fn this_level() -> Level {
@@ -417,14 +420,6 @@ fn mcp_launch(launch: super::mcp::mcp_session::Launch, w: Wrap) -> super::mcp::m
 
 fn terminal_wrap(workdir: &Path, argv: &[String], env_keep: &[String]) -> Result<Wrap, String> {
     wrapper::for_path(workdir)?.map(|w| w.wrap(argv, env_keep, None, false)).ok_or_else(|| wrapper::NO_RULES.to_string())
-}
-
-// ponytail: refuses until a real box starter can be built: `vm::production()` returns None, and
-// `vm::mounts` (git mounts), `vm::budget` (memory and cpus) and a shared `CapsCache` aren't
-// reachable from here, so no `BoxSpec` can be made. Vm only arises once S6.4 connects its
-// readiness check, so native terminals and git are unaffected.
-fn no_vm_box(_conv_id: &str, _sandbox: &Path) -> Result<super::vm::guest::BoxReady, String> {
-    Err(NO_VM_BOX.to_string())
 }
 
 fn relay_walls(conv_id: &str) -> Result<super::relay::Walls, String> {
@@ -702,14 +697,33 @@ mod tests {
             let probe = level::level_in(true, os, &Err("no backend".into()), &Err("not run".into()), &VmReq::default(), None);
             assert!(matches!(probe, level::Level::Missing(_)));
         }
-        assert_eq!(no_vm_box("chat", Path::new("/sbx")).unwrap_err(), NO_VM_BOX);
+    }
+
+    /// `connect()`'s own source, so the hooks it hands out can be read.
+    fn connect_body() -> &'static str {
+        let source = include_str!("walls.rs");
+        let start = source.find("pub fn connect() {").expect("connect");
+        &source[start..start + source[start..].find("\n}\n").expect("end of connect")]
+    }
+
+    #[test]
+    fn connect_names_the_real_box_starter() {
+        let body = connect_body();
+        assert_eq!(body.matches("super::vm::start_box").count(), 2, "terminals and git get vm::start_box");
+        assert!(!include_str!("walls.rs").contains(&["fn no_", "vm_box"].concat()), "the stub is gone");
+        // The real starter has git_command's box-starter shape.
+        let _: git_command::VmBox = super::super::vm::start_box;
+    }
+
+    #[test]
+    fn connect_gives_apps_and_mcp_the_box_lookup() {
+        assert!(connect_body().contains("super::vm::apps::connect_vm(super::vm::box_for);"));
+        let _: super::super::vm::apps::VmFor = super::super::vm::box_for;
     }
 
     #[test]
     fn the_terminals_and_git_get_the_same_box_starter() {
-        let source = include_str!("walls.rs");
-        let start = source.find("pub fn connect() {").expect("connect");
-        let body = &source[start..start + source[start..].find("\n}\n").expect("end of connect")];
+        let body = connect_body();
         let terminals = body.split("vm_box: ").nth(1).and_then(|s| s.split(',').next()).expect("terminals' vm_box");
         let git = body.split("git_command::connect_vm_box(").nth(1).and_then(|s| s.split(')').next()).expect("git's box starter");
         assert_eq!(terminals.trim(), git.trim(), "terminals and git must get one box starter");
