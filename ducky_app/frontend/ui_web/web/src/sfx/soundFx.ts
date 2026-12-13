@@ -7,6 +7,7 @@
 import { PLUGIN_UI_ROUTE_PREFIX } from "../plugin-ui/constants";
 import { boundedGet, boundedSet } from "../utils/boundedMap";
 import { assetUrl } from "../remote/assetBase";
+import { mediaToken } from "../remote/remoteSocket";
 import { applyOutputDevice, effectivePlaybackVolume, isAudioMuted } from "../voice/audioSettings";
 import { isBuiltinSoundName, playBuiltinSound, type BuiltinSoundName } from "./builtinSounds";
 
@@ -89,6 +90,13 @@ export function parseSoundRef(
   return { kind: "none" };
 }
 
+/** `<route>/~<token>/<rest>` when this window holds the secret (an `<audio>` can't send the
+ * header on Mac/Linux), else `<route>/<rest>`. `scope` is URL text, as the server signs it. */
+function signed(route: string, scope: string, rest: string): string {
+  const token = mediaToken(route, scope);
+  return token ? `${route}/~${token}/${rest}` : `${route}/${rest}`;
+}
+
 export function soundUrlForRef(
   ref: SoundRef,
   pluginFileByKey?: Record<string, string>,
@@ -98,13 +106,13 @@ export function soundUrlForRef(
     const key = `${parsed.pluginId}:${parsed.soundId}`;
     const file = pluginFileByKey?.[key];
     if (!file) return null;
-    return assetUrl(`${PLUGIN_UI_ROUTE_PREFIX}/${encodeURIComponent(parsed.pluginId)}/${file
-      .split("/")
-      .map(encodeURIComponent)
-      .join("/")}`);
+    const plugin = encodeURIComponent(parsed.pluginId);
+    const rest = `${plugin}/${file.split("/").map(encodeURIComponent).join("/")}`;
+    return assetUrl(signed(PLUGIN_UI_ROUTE_PREFIX, plugin, rest));
   }
   if (parsed.kind === "file") {
-    return assetUrl(`user-sounds/${encodeURIComponent(parsed.filename)}`);
+    const name = encodeURIComponent(parsed.filename);
+    return assetUrl(signed("user-sounds", name, name));
   }
   return null;
 }

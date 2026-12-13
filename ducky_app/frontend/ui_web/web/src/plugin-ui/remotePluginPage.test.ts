@@ -3,6 +3,7 @@
  * the PC link (a sandboxed frame never goes through the panel's Service Worker), while
  * the desktop keeps loading the page from its own panel server. */
 import { describe, expect, it } from "vitest";
+import { mediaToken, resetLocalSecretForTests } from "../remote/remoteSocket";
 import { buildRemotePluginPage, desktopPathFor, pluginPageSource } from "./remotePluginPage";
 
 const SITE_PANEL = "/static/plugins/uefn-ducky/panel/";
@@ -11,6 +12,20 @@ describe("where a plugin page comes from", () => {
   it("the desktop keeps its local panel URL", () => {
     const got = pluginPageSource("account", "ui/index.html", false, (p) => `/${p}`);
     expect(got).toEqual({ kind: "local", url: "/plugin-ui/account/ui/index.html" });
+  });
+
+  it("with the secret, the desktop's page URL carries its plugin's folder token", () => {
+    resetLocalSecretForTests("s3cret");
+    try {
+      const token = mediaToken("plugin-ui", "account");
+      expect(token).toMatch(/^[0-9a-f]{32}$/);
+      const got = pluginPageSource("account", "ui/index.html", false, (p) => `/${p}`);
+      expect(got).toEqual({ kind: "local", url: `/plugin-ui/~${token}/account/ui/index.html` });
+      // Over the PC link the desktop path stays plain: the phone holds no secret.
+      expect(pluginPageSource("account", "ui/index.html", true, (p) => `/${p}`)).toEqual({ kind: "link", path: "/plugin-ui/account/ui/index.html" });
+    } finally {
+      resetLocalSecretForTests();
+    }
   });
 
   it("the phone panel builds the page over the PC link, never from the site's panel folder", () => {

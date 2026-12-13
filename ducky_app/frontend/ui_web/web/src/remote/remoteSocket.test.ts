@@ -2,11 +2,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   getLocalSecret,
+  hmacSha256,
   installLocalSecretFetch,
   loadLocalSecret,
   localSocketProtocols,
+  mediaToken,
   resetLocalSecretForTests,
   SECRET_HEADER,
+  sha256,
 } from "./remoteSocket";
 
 afterEach(() => {
@@ -68,5 +71,26 @@ describe("installLocalSecretFetch", () => {
     await target.fetch("/__panel_events?since=0");
     expect(urls.join(" ")).not.toContain("ab12");
     expect(log.mock.calls.flat().join(" ")).not.toContain("ab12");
+  });
+});
+
+describe("mediaToken", () => {
+  const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+
+  it("is SHA-256 and HMAC-SHA256 as published", () => {
+    expect(hex(sha256(new TextEncoder().encode("abc")))).toBe("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    expect(hex(sha256(new Uint8Array(0)))).toBe("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    const enc = new TextEncoder();
+    expect(hex(hmacSha256(enc.encode("Jefe"), enc.encode("what do ya want for nothing?")))).toBe(
+      "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+    );
+  });
+
+  it("equals the server's pinned vector, and is empty without a secret", () => {
+    expect(mediaToken("project-media", "art%2Fpic%20one.png")).toBe("");
+    resetLocalSecretForTests("s3cret");
+    // server `the_signature_matches_the_backends`
+    expect(mediaToken("project-media", "art%2Fpic%20one.png")).toBe("27db0706f8d542a4cc232c61565e7ec1");
+    expect(mediaToken("plugin-ui", "rojo")).not.toBe(mediaToken("plugin-ui", "blender"));
   });
 });

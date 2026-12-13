@@ -34,3 +34,13 @@ it("a phone-built page reads its own files and the kit's from the desktop, nothi
   }
   expect(link.asked).toEqual(["/plugin-ui/googledrive/ui/data.json?v=2", "/plugin-ui/_kit/ducky.css"]);
 });
+
+it("a signed page's own files pass with their token, another plugin's still don't", async () => {
+  link.asked = [];
+  const token = "ab".repeat(16);
+  expect((await call(`/plugin-ui/~${token}/googledrive/ui/data.json`)).ok).toBe(true);
+  expect((await call(`/plugin-ui/~${token}/account/ui/index.html`)).ok).toBe(false);
+  expect((await call(`/plugin-ui/~${token}/googledrive/../account/x`)).ok).toBe(false);
+  expect((await call(`/plugin-ui/~nothex/googledrive/x`)).ok).toBe(false);
+  expect(link.asked).toEqual([`/plugin-ui/~${token}/googledrive/ui/data.json`]);
+});

@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
+import { mediaToken, resetLocalSecretForTests } from "../remote/remoteSocket";
 import {
   DEFAULT_SOUNDS,
   normalizeSounds,
@@ -51,5 +52,19 @@ describe("soundFx mapping", () => {
     expect(soundUrlForRef("plugin:demo:missing", {})).toBeNull();
     expect(soundUrlForRef("file:hello.mp3")).toBe("/user-sounds/hello.mp3");
     expect(soundUrlForRef("builtin:click")).toBeNull();
+  });
+});
+
+describe("signed sound links", () => {
+  afterEach(() => resetLocalSecretForTests());
+
+  it("carry the token for their file or plugin, plain without a secret", () => {
+    resetLocalSecretForTests("s3cret");
+    const file = mediaToken("user-sounds", "my%20ding.mp3");
+    expect(soundUrlForRef("file:my ding.mp3")).toBe(`/user-sounds/~${file}/my%20ding.mp3`);
+    const plugin = mediaToken("plugin-ui", "demo");
+    expect(soundUrlForRef("plugin:demo:ping", { "demo:ping": "assets/ping.wav" })).toBe(`/plugin-ui/~${plugin}/demo/assets/ping.wav`);
+    resetLocalSecretForTests();
+    expect(soundUrlForRef("file:my ding.mp3")).toBe("/user-sounds/my%20ding.mp3");
   });
 });

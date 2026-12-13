@@ -1,3 +1,5 @@
+import { mediaToken } from "../remote/remoteSocket";
+
 /**
  * A plugin page for the phone panel, built from the desktop's files over the PC link.
  *
@@ -76,7 +78,11 @@ export function pluginPageSource(
   assetUrl: (path: string) => string,
 ): PluginPageSource {
   const path = pluginPagePath(pluginId, entry);
-  return linked ? { kind: "link", path } : { kind: "local", url: assetUrl(path.slice(1)) };
+  if (linked) return { kind: "link", path };
+  // The Mac/Linux window's frame can't send the secret header: the plugin's folder token
+  // rides in the path, so the page's relative loads keep it (server::SIGNED_ROUTES).
+  const token = mediaToken("plugin-ui", pluginId);
+  return { kind: "local", url: assetUrl(token ? `plugin-ui/~${token}/${path.slice("/plugin-ui/".length)}` : path.slice(1)) };
 }
 
 function base64(bytes: Uint8Array): string {

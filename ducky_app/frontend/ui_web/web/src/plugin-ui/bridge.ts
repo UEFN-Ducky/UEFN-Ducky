@@ -801,7 +801,10 @@ export const BRIDGE_HANDLERS: Record<string, BridgeHandler> = {
   "desktop.file": async (ctx, params) => {
     const path = new URL(String(params.path || ""), "https://desktop.invalid").pathname;
     const query = String(params.path || "").split("?")[1];
-    if (!path.startsWith(`/plugin-ui/${ctx.pluginId}/`) && !path.startsWith("/plugin-ui/_kit/")) {
+    // A signed page's loads carry its folder token (`/plugin-ui/~<token>/<plugin>/…`); the
+    // plugin is checked without it, and the desktop checks the token is that plugin's.
+    const plain = path.replace(/^\/plugin-ui\/~[0-9a-f]{32}\//, "/plugin-ui/");
+    if (!plain.startsWith(`/plugin-ui/${ctx.pluginId}/`) && !plain.startsWith("/plugin-ui/_kit/")) {
       throw new Error("not one of this plugin's files");
     }
     const transport = getDirectTransport();
