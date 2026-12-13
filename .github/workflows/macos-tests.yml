@@ -190,7 +190,8 @@ jobs:
                "expect_level": "Native(seatbelt)", "min_mem_gb": 0, "min_macos": 15,
                "sandbox_check": False},
               {"id": "vm-x64", "group": "vm", "runner": vm_runner, "arch": "x64",
-               "mode": "vm", "sets": "vm images stacks kube resources",
+               # caps:: alone would also pick caps::net::sockets_ (S9.29, a PC only).
+               "mode": "vm", "sets": "vm images stacks kube caps::container_ caps::budget_",
                "desktop": "project_ data_ images_", "expect_level": "",
                "min_mem_gb": 0, "min_macos": 13, "sandbox_check": True},
               # A second VM: only on a runner with 14 GB or more.
