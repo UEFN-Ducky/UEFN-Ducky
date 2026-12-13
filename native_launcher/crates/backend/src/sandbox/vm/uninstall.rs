@@ -161,11 +161,27 @@ pub enum Owned {
     Image(String),
 }
 
+/// The Windows machine's private profile under `app_data`: `windows::data_dir`.
+pub fn windows_data(app_data: &Path) -> PathBuf {
+    app_data.join("vm").join("podman")
+}
+
+/// The Windows machine's Podman environment, as `windows::machine_env` sets it: the whole
+/// profile moves (Podman ignores `XDG_CONFIG_HOME` on Windows). PATH is inherited.
+pub fn windows_machine_env(app_data: &Path) -> Vec<(String, String)> {
+    let data = windows_data(app_data);
+    let at = |sub: &str| data.join(sub).to_string_lossy().into_owned();
+    [("USERPROFILE", "home"), ("HOME", "home"), ("APPDATA", "appdata"), ("XDG_DATA_HOME", "data"), ("TEMP", "temp"), ("TMP", "temp")]
+        .iter()
+        .map(|(key, sub)| (key.to_string(), at(sub)))
+        .collect()
+}
+
 impl Where {
-    /// Folders made only for the engine: Ducky's Podman home, the cluster's profile and Lima's home.
+    /// Folders made only for the engine: Ducky's Podman profile, the cluster's profile and Lima's home.
     pub fn engine_folders(&self) -> Vec<PathBuf> {
         match self.os {
-            Os::Windows => vec![self.app_data.join("podman"), self.app_data.join("vm").join("k8s")],
+            Os::Windows => vec![windows_data(&self.app_data), self.app_data.join("vm").join("k8s")],
             Os::MacOs => vec![self.lima_home.clone(), self.app_data.join("vm").join("k8s")],
             Os::Linux => vec![self.app_data.join("vm").join("k8s")],
         }
@@ -174,7 +190,7 @@ impl Where {
     /// The machines' disks, for `disk_usage`.
     pub fn machine_disk(&self) -> Vec<PathBuf> {
         match (self.os, &self.machine) {
-            (Os::Windows, Some(_)) => vec![self.app_data.join("podman")],
+            (Os::Windows, Some(_)) => vec![windows_data(&self.app_data)],
             (Os::MacOs, Some(name)) => vec![self.lima_home.join(name)],
             _ => Vec::new(),
         }
@@ -200,9 +216,14 @@ fn hex(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-/// `ducky-` and 12 hex digits: `engine::machine_name`.
+/// `ducky-` and 12 hex digits (`engine::machine_name`, macOS and Linux), or Windows'
+/// `uefn-ducky-<id>` by `windows::machine_name`'s own rule (lowercase letters, digits and
+/// `-`). Never a cluster's `…-k8s` name: that is [`is_duckys_cluster`].
 pub fn is_duckys_machine(name: &str) -> bool {
-    name.strip_prefix("ducky-").is_some_and(|h| h.len() == 12 && hex(h))
+    let windows = name.strip_prefix("uefn-ducky-").is_some_and(|id| {
+        !id.is_empty() && !name.ends_with("-k8s") && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    });
+    windows || name.strip_prefix("ducky-").is_some_and(|h| h.len() == 12 && hex(h))
 }
 
 /// `uefn-ducky-<id>-k8s` (`cluster::machine_name`) or macOS's `ducky-k8s`.
@@ -238,9 +259,7 @@ pub fn plan(w: &Where) -> Result<Vec<Step>, String> {
                 if !is_duckys_machine(name) {
                     return Err(format!("{name} is not Ducky's machine"));
                 }
-                let home = w.app_data.join("podman").to_string_lossy().into_owned();
-                let env = vec![(s("XDG_CONFIG_HOME"), home.clone()), (s("XDG_DATA_HOME"), home)];
-                steps.push(Step::Run { program: podman_exe.clone(), args: vec![s("machine"), s("rm"), s("-f"), name.clone()], env });
+                steps.push(Step::Run { program: podman_exe.clone(), args: vec![s("machine"), s("rm"), s("-f"), name.clone()], env: windows_machine_env(&w.app_data) });
             }
             if let Some(name) = &w.k8s_machine {
                 if !is_duckys_cluster(name) {
@@ -491,7 +510,7 @@ mod tests {
         }
         // Kept data inside an engine folder keeps the whole plan from running.
         let mut inside = win();
-        inside.keep.push(PathBuf::from("C:/Ducky/data/podman/volumes-export"));
+        inside.keep.push(PathBuf::from("C:/Ducky/data/vm/podman/volumes-export"));
         assert!(plan(&inside).unwrap_err().contains("saved data"));
         // Saved data without a recovery copy refuses outright.
         let blockers = Blockers { unrecovered: vec!["db volume".into()], ..Blockers::default() };
@@ -531,5 +550,63 @@ mod tests {
         let all = remove_everything(&win(), &Blockers::default(), |_, _, _| Ok(()), |_| Ok(())).unwrap();
         assert!(all.ok());
         assert_eq!(all.done.len(), 4);
+    }
+
+    #[test]
+    fn windows_real_machine_name_is_duckys() {
+        for name in ["uefn-ducky-1a2b3c4d", "uefn-ducky-0f", "ducky-0123456789ab"] {
+            assert!(is_duckys_machine(name), "{name}");
+        }
+        let mut w = win();
+        w.machine = Some("uefn-ducky-1a2b3c4d".into());
+        w.k8s_machine = None;
+        let steps = plan(&w).unwrap();
+        assert_eq!(args(&steps), ["machine rm -f uefn-ducky-1a2b3c4d"]);
+        // A stopped, empty machine: the machine and its profile folder go.
+        let deleted = RefCell::new(Vec::new());
+        let out = remove_everything(&w, &Blockers::default(), |_, _, _| Ok(()), |dir| {
+            deleted.borrow_mut().push(dir.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert!(out.ok());
+        assert!(deleted.borrow().contains(&PathBuf::from("C:/Ducky/data/vm/podman")), "{:?}", deleted.borrow());
+    }
+
+    #[test]
+    fn a_cluster_name_is_not_the_machine() {
+        for name in ["uefn-ducky-1a2b3c4d-k8s", "ducky-k8s"] {
+            assert!(!is_duckys_machine(name), "{name}");
+            assert!(is_duckys_cluster(name), "{name}");
+        }
+        let mut w = win();
+        w.machine = Some("uefn-ducky-1a2b3c4d-k8s".into());
+        assert!(plan(&w).unwrap_err().contains("is not Ducky's machine"));
+    }
+
+    #[test]
+    fn windows_engine_folders_match_the_machines_data_dir() {
+        let w = win();
+        let data = PathBuf::from("C:/Ducky/data/vm/podman");
+        assert_eq!(windows_data(&w.app_data), data);
+        assert_eq!(w.engine_folders(), [data.clone(), PathBuf::from("C:/Ducky/data/vm/k8s")]);
+        assert_eq!(w.machine_disk(), [data.clone()]);
+        let Step::Run { env, .. } = &plan(&w).unwrap()[0] else { panic!() };
+        assert_eq!(env, &windows_machine_env(&w.app_data));
+        let at = |sub: &str| data.join(sub).to_string_lossy().into_owned();
+        for (key, sub) in [("USERPROFILE", "home"), ("HOME", "home"), ("APPDATA", "appdata"), ("XDG_DATA_HOME", "data"), ("TEMP", "temp")] {
+            assert!(env.contains(&(key.to_string(), at(sub))), "{key}");
+        }
+        assert!(env.iter().all(|(k, _)| k != "XDG_CONFIG_HOME"), "ignored on Windows");
+    }
+
+    #[test]
+    fn a_foreign_machine_stays_refused() {
+        for name in ["uefn-ducky-", "uefn-ducky-ABC", "uefn-ducky-a b", "uefn-duckyx", "podman-machine-default", "ducky-XYZ", "ducky-0123", "my-uefn-ducky-1a2b"] {
+            assert!(!is_duckys_machine(name), "{name}");
+            let mut w = win();
+            w.machine = Some(name.into());
+            assert!(plan(&w).is_err(), "{name}");
+        }
     }
 }

@@ -396,15 +396,14 @@ fn read_vm_facts() -> VmFacts {
     let (machine, k8s_machine) = match os {
         Os::Windows => {
             let podman = tools_root.join("podman").join("podman.exe");
-            // As `uninstall::plan` removes it.
-            let home = s(&app_data.join("podman"));
-            let env = vec![("XDG_CONFIG_HOME".to_string(), home.clone()), ("XDG_DATA_HOME".to_string(), home)];
+            // The profile `uninstall::plan` removes it with (`windows::machine_env`).
+            let env = crate::sandbox::vm::uninstall::windows_machine_env(&app_data);
             let k8s = app_data.join("vm").join("k8s");
             let k8s_env: Vec<(String, String)> =
                 [("USERPROFILE", "home"), ("HOME", "home"), ("XDG_DATA_HOME", "data"), ("APPDATA", "appdata")].iter().map(|(k, sub)| (k.to_string(), s(&k8s.join(sub)))).collect();
             // The names `vm::windows::machine_name` / `vm::cluster::machine_name` keep; read, never
             // made (those functions write a new name when none is kept).
-            let main = podman_vm(&podman, &env, kept_name(&app_data.join("vm").join("podman").join("machine-name")));
+            let main = podman_vm(&podman, &env, kept_name(&crate::sandbox::vm::uninstall::windows_data(&app_data).join("machine-name")));
             (main, podman_vm(&podman, &k8s_env, kept_name(&k8s.join("machine-name"))))
         }
         Os::MacOs => {
