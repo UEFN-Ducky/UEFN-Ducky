@@ -953,6 +953,7 @@ async fn perf_sample(api: &Api) {
 
 /// The heartbeats, until dropped (started with the sender).
 pub async fn heartbeats(api: std::sync::Arc<Api>) {
+    let _ = APP.set((std::sync::Arc::clone(&api), tokio::runtime::Handle::current()));
     loop {
         tokio::time::sleep(HEARTBEAT).await;
         heartbeat(&api).await;
@@ -1155,6 +1156,27 @@ fn sandbox_perf(procs: &crate::proc::Table, app_roots: &[i64], vm_names: &[&str]
     out
 }
 
+/// The app's `Api` and runtime for sync callers ([`queue_check`]); set when the heartbeats
+/// start, so a CLI run (no app) has none.
+static APP: OnceLock<(std::sync::Arc<Api>, tokio::runtime::Handle)> = OnceLock::new();
+/// The PC check's lines (`sandbox::check` ids).
+const CHECK_LINES: [&str; 10] = ["walls", "files", "local", "limits", "engine", "image", "cap", "stack", "kube", "cluster"];
+
+fn check_props(props: &Value) -> Value {
+    let word = |key: &str| props[key].as_str().unwrap_or_default();
+    let (line, level) = (pick(word("line"), &CHECK_LINES), pick(word("level"), &["native", "vm", "missing", "off", "unknown"]));
+    on_this_pc(json!({"line": line, "ok": props["ok"].as_bool().unwrap_or(false), "level": level}))
+}
+
+/// `sandbox.check`: one line of the PC check (`check::connect_count(queue_check)`). Sync and
+/// never blocking: the queueing runs on the app's runtime; without the app it is dropped.
+/// `os` and `arch` are this PC's words, whatever the caller sent.
+pub fn queue_check(props: Value) {
+    let Some((api, rt)) = APP.get() else { return };
+    let (api, props) = (std::sync::Arc::clone(api), check_props(&props));
+    rt.spawn(async move { queue(&api, "sandbox.check", props).await });
+}
+
 fn cap_hit_props(kind: &str, by: &str) -> Value {
     json!({"kind": pick(kind, &["container", "app", "budget", "sockets"]), "by": pick(by, &["os", "watchdog"])})
 }
@@ -1271,6 +1293,22 @@ mod sandbox_event_tests {
         assert_eq!(cap_hit_props("sockets", "watchdog"), json!({"kind": "sockets", "by": "watchdog"}));
         assert_eq!(cap_hit_props("shop/db", "C:/x"), json!({"kind": "other", "by": "other"}));
         assert_eq!(walls_props(&Level::Vm, "vm", "", "watched")["caps"], "watched");
+    }
+
+    #[test]
+    fn queue_check_has_the_shape_the_check_takes() {
+        let _: fn(Value) = queue_check;
+        let props = check_props(&json!({"line": "walls", "ok": true, "os": "windows", "arch": "x86_64", "level": "native"}));
+        let (os, arch) = os_arch();
+        assert_eq!(props, json!({"line": "walls", "ok": true, "level": "native", "os": os, "arch": arch}));
+        assert_eq!(check_props(&json!({"line": "C:/x", "level": "odd"}))["line"], "other");
+    }
+
+    #[test]
+    fn a_check_event_without_a_runtime_is_dropped_not_a_panic() {
+        // No app in a test: nothing set the Api and runtime.
+        assert!(APP.get().is_none());
+        queue_check(json!({"line": "walls", "ok": false, "level": "missing"}));
     }
 
     #[test]

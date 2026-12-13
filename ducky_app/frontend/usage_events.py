@@ -310,6 +310,11 @@ EVENTS: dict[str, dict[str, Any]] = {
     "sandbox.cap_hit": {"kind": ("container", "app", "budget", "sockets", "other"),
                         "by": ("os", "watchdog", "other")},
     "sandbox.limits": {"what": ("row", "budget", "other"), "by": ("agent", "person", "other")},
+    # One line of the PC check (sandbox::check): which line, whether it passed, the walls level.
+    "sandbox.check": {"line": ("walls", "files", "local", "limits", "engine", "image", "cap", "stack", "kube",
+                               "cluster", "other"),
+                      "ok": YES_NO, "level": ("native", "vm", "missing", "off", "unknown", "other"),
+                      "os": SANDBOX_OS, "arch": SANDBOX_ARCH},
     "perf.sample": {
         "startup": ("bucket", STARTUP_S, "startup_s"),
         "idle_cpu": ("bucket", IDLE_CPU_PCT, "idle_cpu_pct"),

@@ -45,6 +45,7 @@ SANDBOX_EVENTS = {
     "sandbox.walls_failed": {"word", "os", "arch"},
     "sandbox.cap_hit": {"kind", "by"},
     "sandbox.limits": {"what", "by"},
+    "sandbox.check": {"line", "ok", "level", "os", "arch"},
 }
 
 

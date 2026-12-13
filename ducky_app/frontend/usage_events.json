@@ -1991,6 +1991,47 @@
     "other"
    ]
   },
+  "sandbox.check": {
+   "line": [
+    "enum",
+    "walls",
+    "files",
+    "local",
+    "limits",
+    "engine",
+    "image",
+    "cap",
+    "stack",
+    "kube",
+    "cluster",
+    "other"
+   ],
+   "ok": [
+    "yes_no"
+   ],
+   "level": [
+    "enum",
+    "native",
+    "vm",
+    "missing",
+    "off",
+    "unknown",
+    "other"
+   ],
+   "os": [
+    "enum",
+    "windows",
+    "macos",
+    "linux",
+    "other"
+   ],
+   "arch": [
+    "enum",
+    "x64",
+    "arm64",
+    "other"
+   ]
+  },
   "perf.sample": {
    "startup": [
     "bucket",
