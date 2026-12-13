@@ -236,6 +236,56 @@ pub trait Installer {
     }
 }
 
+// A shared engine (`Arc<T>`) is an engine too, so one instance can be handed out as
+// `Box<dyn Engine>` many times.
+impl<T: Commands + ?Sized> Commands for std::sync::Arc<T> {
+    fn run(&self, op: &OperationKey, owner: &OwnerKey, job: &JobSpec) -> VmResult<JobResult> {
+        (**self).run(op, owner, job)
+    }
+    fn cancel(&self, op: &OperationKey, reason: CancelReason) -> VmResult<()> {
+        (**self).cancel(op, reason)
+    }
+}
+impl<T: Health + ?Sized> Health for std::sync::Arc<T> {
+    fn state(&self) -> EngineState {
+        (**self).state()
+    }
+}
+impl<T: Storage + ?Sized> Storage for std::sync::Arc<T> {
+    fn inventory(&self) -> VmResult<InventorySnapshot> {
+        (**self).inventory()
+    }
+    fn delete(&self, op: &OperationKey, owner: &OwnerKey, name: &str, expected: Generation) -> VmResult<()> {
+        (**self).delete(op, owner, name, expected)
+    }
+}
+impl<T: Capacity + ?Sized> Capacity for std::sync::Arc<T> {
+    fn budget(&self) -> VmResult<Budget> {
+        (**self).budget()
+    }
+}
+impl<T: Services + ?Sized> Services for std::sync::Arc<T> {
+    fn acquire_lease(&self, owner: &OwnerKey, ttl: Duration) -> VmResult<Lease> {
+        (**self).acquire_lease(owner, ttl)
+    }
+    fn release_lease(&self, lease: &Lease) -> VmResult<()> {
+        (**self).release_lease(lease)
+    }
+}
+impl<T: Recovery + ?Sized> Recovery for std::sync::Arc<T> {
+    fn recover(&self, op: &OperationKey) -> VmResult<EngineState> {
+        (**self).recover(op)
+    }
+}
+impl<T: Installer + ?Sized> Installer for std::sync::Arc<T> {
+    fn install_status(&self) -> VmResult<InstallStatus> {
+        (**self).install_status()
+    }
+    fn install(&self, op: &OperationKey) -> VmResult<InstallStatus> {
+        (**self).install(op)
+    }
+}
+
 /// The whole engine. Providers implement the slices above.
 pub trait Engine: Commands + Health + Storage + Capacity + Services + Recovery + Installer + Send + Sync {}
 
