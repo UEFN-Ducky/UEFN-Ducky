@@ -1,0 +1,373 @@
+//! How this machine is walled (S2.2): one answer for every sandbox call.
+//!
+//! [`level_from`] is the pure choice: native walls when MXC's request-aware probe accepts our
+//! real rules *and* a walled no-op really starts; Ducky's Linux VM when native is missing and
+//! the VM is ready (or `DUCKY_SANDBOX_WALLS=vm` asks for it); else [`Level::Missing`] with the
+//! fix, word for word. [`level`] measures once and caches; it blocks (probe + up to 10 s of
+//! self-test), so callers run it in `spawn_blocking` ([`level_async`]), never at start-up.
+
+use super::{adapter_for, Adapter, CommandSpec, Inherit, Loopback, Os, Policy, VmReq, POLICY_VERSION};
+use serde_json::{Map, Value};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+/// The environment variable that forces a level: `vm`, or `off` (debug builds only).
+pub const ENV: &str = "DUCKY_SANDBOX_WALLS";
+/// The walled no-op must finish within this.
+pub const SELF_TEST_LIMIT: Duration = Duration::from_secs(10);
+
+pub const WINDOWS_FIX: &str =
+    "Install the latest Windows 11 update (the walls need build 26100.9278 or newer), or turn on WSL.";
+pub const MACOS_FIX: &str = "The walls need macOS 15 or newer.";
+pub const OFF_REFUSED: &str =
+    "The sandbox walls cannot be switched off in this build; remove DUCKY_SANDBOX_WALLS=off.";
+pub const OFF_WHY: &str = "The sandbox walls are switched off (DUCKY_SANDBOX_WALLS=off, debug builds only).";
+pub const NO_WALLS_OS: &str = "Ducky has no sandbox walls for this operating system.";
+
+/// How a sandbox run is fenced on this machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Level {
+    /// OS walls, with the backend that holds them: `processcontainer`, `seatbelt` or `bubblewrap`.
+    Native(&'static str),
+    /// Ducky's Linux VM stands in for missing native walls.
+    Vm,
+    /// No walls: every sandbox run is refused with this fix.
+    Missing(String),
+    /// `DUCKY_SANDBOX_WALLS=off` in a debug build: nothing is wrapped. Never in production.
+    Off,
+}
+
+impl Level {
+    /// The fix to show when there are no walls.
+    pub fn why(&self) -> Option<&str> {
+        match self {
+            Level::Missing(why) => Some(why),
+            Level::Off => Some(OFF_WHY),
+            _ => None,
+        }
+    }
+
+    /// The same answer in the interface's shape (`walls::select`'s [`super::Level`]).
+    pub fn to_select(&self) -> super::Level {
+        match self {
+            Level::Native(_) => super::Level::Native,
+            Level::Vm => super::Level::Vm,
+            Level::Missing(why) => super::Level::Missing(why.clone()),
+            Level::Off => super::Level::Off,
+        }
+    }
+}
+
+/// The native walls' backend on `os`.
+pub fn backend(os: Os) -> &'static str {
+    match os {
+        Os::Windows => "processcontainer",
+        Os::Mac => "seatbelt",
+        Os::Linux => "bubblewrap",
+    }
+}
+
+/// A failed probe's fix for `os`. Linux keeps the adapter's text: its probe already names the
+/// distro's install command or the AppArmor rule (S5.1, `linux_reason`).
+pub fn probe_fix(os: Os, probe_error: &str) -> String {
+    match os {
+        Os::Windows => WINDOWS_FIX.to_string(),
+        Os::Mac => MACOS_FIX.to_string(),
+        Os::Linux => probe_error.trim().to_string(),
+    }
+}
+
+/// The self-test's failure, word for word.
+pub fn self_test_fix(error: &str) -> String {
+    format!("The walls did not start: {}.", error.trim().trim_end_matches('.'))
+}
+
+/// Production builds refuse `off`; debug builds (and tests) allow it.
+pub const PRODUCTION: bool = !cfg!(debug_assertions);
+
+/// The pure choice, in a production or debug build per [`PRODUCTION`].
+pub fn level_from(
+    os: Os,
+    probe: &Result<(), String>,
+    self_test: &Result<(), String>,
+    vm: &VmReq,
+    env: Option<&str>,
+) -> Level {
+    level_in(PRODUCTION, os, probe, self_test, vm, env)
+}
+
+/// [`level_from`] with the build kind given, so tests cover both.
+pub fn level_in(
+    production: bool,
+    os: Os,
+    probe: &Result<(), String>,
+    self_test: &Result<(), String>,
+    vm: &VmReq,
+    env: Option<&str>,
+) -> Level {
+    match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("off") if production => return Level::Missing(OFF_REFUSED.to_string()),
+        Some("off") => return Level::Off,
+        Some("vm") if vm.holds() => return Level::Vm,
+        Some("vm") => {
+            return Level::Missing(format!(
+                "DUCKY_SANDBOX_WALLS=vm, but Ducky's Linux VM is not ready. To fix: {}.",
+                vm.missing().join("; ")
+            ))
+        }
+        _ => {}
+    }
+    let native = match (probe, self_test) {
+        (Ok(()), Ok(())) => return Level::Native(backend(os)),
+        (Err(e), _) => probe_fix(os, e),
+        (Ok(()), Err(e)) => self_test_fix(e),
+    };
+    if vm.holds() {
+        Level::Vm
+    } else {
+        Level::Missing(native)
+    }
+}
+
+/// The `walls`, `walls_backend` and (when `walls` is `false`) `walls_why` fields that
+/// `open_sandbox` and `status` add to their answers.
+pub fn walls_fields(level: &Level) -> Map<String, Value> {
+    let mut out = Map::new();
+    let (walls, backend) = match level {
+        Level::Native(b) => (Value::from("native"), Value::from(*b)),
+        Level::Vm => (Value::from("vm"), Value::from("vm")),
+        Level::Missing(_) | Level::Off => (Value::Bool(false), Value::Null),
+    };
+    out.insert("walls".into(), walls);
+    out.insert("walls_backend".into(), backend);
+    if let Some(why) = level.why() {
+        out.insert("walls_why".into(), Value::from(why));
+    }
+    out
+}
+
+/// Adds [`walls_fields`] to an answer object (anything else is left as is).
+pub fn add_walls(answer: &mut Value, level: &Level) {
+    if let Some(obj) = answer.as_object_mut() {
+        obj.extend(walls_fields(level));
+    }
+}
+
+// ---- measuring this machine ---------------------------------------------------------------
+
+static LEVEL: OnceLock<Level> = OnceLock::new();
+static VM_CHECK: OnceLock<fn() -> VmReq> = OnceLock::new();
+
+/// S6.4 plugs in its VM readiness check here; until then the VM never counts as ready.
+pub fn connect_vm(check: fn() -> VmReq) {
+    let _ = VM_CHECK.set(check);
+}
+
+/// This machine's level, measured once. Blocks: call from `spawn_blocking` ([`level_async`]).
+pub fn level() -> &'static Level {
+    LEVEL.get_or_init(measure)
+}
+
+/// [`level`] off the async runtime.
+pub async fn level_async() -> Level {
+    match LEVEL.get() {
+        Some(level) => level.clone(),
+        None => tokio::task::spawn_blocking(|| level().clone())
+            .await
+            .unwrap_or_else(|e| Level::Missing(self_test_fix(&e.to_string()))),
+    }
+}
+
+fn measure() -> Level {
+    let Some(os) = Os::host() else { return Level::Missing(NO_WALLS_OS.to_string()) };
+    let vm = VM_CHECK.get().map(|check| check()).unwrap_or_default();
+    let env = std::env::var(ENV).ok();
+    let dir = crate::sandbox::paths::root().join(".walls-probe");
+    let _ = std::fs::create_dir_all(&dir);
+    let policy = probe_policy(&dir);
+    let (probe, self_test) = match adapter_for(os) {
+        Err(e) => (Err(e), Err("not run".to_string())),
+        Ok(adapter) => {
+            let probe = adapter.probe(&policy);
+            let self_test = if probe.is_ok() { self_test(adapter, &dir, &policy) } else { Err("not run".into()) };
+            (probe, self_test)
+        }
+    };
+    level_from(os, &probe, &self_test, &vm, env.as_deref())
+}
+
+/// The rules of a sandbox holding only `dir` (what `policy_for` gives a temp folder): the
+/// tightest real request MXC must accept.
+pub fn probe_policy(dir: &Path) -> Policy {
+    Policy {
+        v: POLICY_VERSION,
+        container: "ducky-walls-probe".into(),
+        rw: vec![dir.to_path_buf()],
+        ro: vec![],
+        deny: vec![],
+        list: vec![],
+        egress: false,
+        lan: false,
+        loopback: Loopback::Closed,
+        deny_ports: vec![],
+        windows: false,
+        env_keep: vec![],
+        pidfile: None,
+        trace: false,
+    }
+}
+
+/// A program that does nothing and exits 0 on this OS.
+pub fn no_op(os: Os, dir: &Path) -> CommandSpec {
+    let (program, args) = match os {
+        Os::Windows => {
+            let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+            (PathBuf::from(root).join("System32").join("cmd.exe"), vec!["/d".into(), "/c".into(), "exit 0".into()])
+        }
+        Os::Mac | Os::Linux => {
+            let t = ["/usr/bin/true", "/bin/true"].into_iter().find(|p| Path::new(p).exists()).unwrap_or("/usr/bin/true");
+            (PathBuf::from(t), vec![])
+        }
+    };
+    CommandSpec { program, args, cwd: dir.to_path_buf(), env: vec![] }
+}
+
+/// One walled no-op through the helper, within [`SELF_TEST_LIMIT`].
+fn self_test(adapter: &dyn Adapter, dir: &Path, policy: &Policy) -> Result<(), String> {
+    let os = adapter.os();
+    let wrap = adapter.wrap(&no_op(os, dir), &Inherit::default(), policy)?;
+    let mut child = std::process::Command::new(&wrap.program)
+        .args(&wrap.args)
+        .envs(wrap.env.iter().map(|(k, v)| (k, v)))
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(status) if status.success() => return Ok(()),
+            Some(status) => {
+                let out = child.wait_with_output().map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string());
+                return Err(match out {
+                    Ok(text) if !text.is_empty() => text,
+                    _ => format!("the walled no-op exited with {status}"),
+                });
+            }
+            None if start.elapsed() >= SELF_TEST_LIMIT => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("the walled no-op did not finish within {} s", SELF_TEST_LIMIT.as_secs()));
+            }
+            None => std::thread::sleep(Duration::from_millis(25)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::fixtures::vm_ready;
+    use super::*;
+
+    const OK: Result<(), String> = Ok(());
+
+    fn err(s: &str) -> Result<(), String> {
+        Err(s.to_string())
+    }
+
+    #[test]
+    fn a_supported_os_is_native_with_its_backend() {
+        for (os, b) in [(Os::Windows, "processcontainer"), (Os::Mac, "seatbelt"), (Os::Linux, "bubblewrap")] {
+            assert_eq!(level_in(true, os, &OK, &OK, &VmReq::default(), None), Level::Native(b));
+            // A ready VM never wins over working native walls.
+            assert_eq!(level_in(true, os, &OK, &OK, &vm_ready(), None), Level::Native(b));
+        }
+    }
+
+    #[test]
+    fn a_failed_probe_names_the_fix_per_os() {
+        let none = VmReq::default();
+        let probe = err("MXC: unsupported");
+        assert_eq!(level_in(true, Os::Windows, &probe, &OK, &none, None), Level::Missing(WINDOWS_FIX.into()));
+        assert_eq!(level_in(true, Os::Mac, &probe, &OK, &none, None), Level::Missing(MACOS_FIX.into()));
+        let linux = err("Install bubblewrap: sudo apt install bubblewrap");
+        assert_eq!(
+            level_in(true, Os::Linux, &linux, &OK, &none, None),
+            Level::Missing("Install bubblewrap: sudo apt install bubblewrap".into())
+        );
+        assert_eq!(
+            WINDOWS_FIX,
+            "Install the latest Windows 11 update (the walls need build 26100.9278 or newer), or turn on WSL."
+        );
+        assert_eq!(MACOS_FIX, "The walls need macOS 15 or newer.");
+    }
+
+    #[test]
+    fn a_failed_self_test_is_missing_not_native() {
+        let got = level_in(true, Os::Windows, &OK, &err("access denied"), &VmReq::default(), None);
+        assert_eq!(got, Level::Missing("The walls did not start: access denied.".into()));
+        assert_eq!(self_test_fix("timed out."), "The walls did not start: timed out.");
+    }
+
+    #[test]
+    fn the_vm_is_used_only_when_native_is_not() {
+        assert_eq!(level_in(true, Os::Linux, &err("no userns"), &OK, &vm_ready(), None), Level::Vm);
+        assert_eq!(level_in(true, Os::Mac, &OK, &err("boom"), &vm_ready(), None), Level::Vm);
+        assert_eq!(level_in(true, Os::Mac, &OK, &OK, &vm_ready(), None), Level::Native("seatbelt"));
+        let half = VmReq { image: false, ..vm_ready() };
+        assert!(matches!(level_in(true, Os::Linux, &err("no userns"), &OK, &half, None), Level::Missing(_)));
+    }
+
+    #[test]
+    fn production_refuses_off_and_can_force_a_vm() {
+        assert_eq!(level_in(true, Os::Windows, &OK, &OK, &vm_ready(), Some("off")), Level::Missing(OFF_REFUSED.into()));
+        assert_eq!(level_in(false, Os::Windows, &OK, &OK, &vm_ready(), Some("OFF")), Level::Off);
+        assert_eq!(level_in(true, Os::Windows, &OK, &OK, &vm_ready(), Some("vm")), Level::Vm);
+        match level_in(true, Os::Windows, &OK, &OK, &VmReq::default(), Some("vm")) {
+            Level::Missing(why) => assert!(why.contains("install Ducky's Linux VM"), "{why}"),
+            other => panic!("expected Missing, got {other:?}"),
+        }
+        // Any other value is the normal choice.
+        assert_eq!(level_in(true, Os::Linux, &OK, &OK, &VmReq::default(), Some("auto")), Level::Native("bubblewrap"));
+    }
+
+    #[test]
+    fn open_and_status_say_how_the_sandbox_is_walled() {
+        let mut open = serde_json::json!({"ok": true, "path": "/sbx"});
+        add_walls(&mut open, &Level::Native("processcontainer"));
+        assert_eq!(open["walls"], "native");
+        assert_eq!(open["walls_backend"], "processcontainer");
+        assert!(open.get("walls_why").is_none());
+        assert_eq!(open["ok"], true);
+
+        let vm = walls_fields(&Level::Vm);
+        assert_eq!(vm["walls"], "vm");
+        assert!(!vm.contains_key("walls_why"));
+
+        let missing = walls_fields(&Level::Missing(MACOS_FIX.into()));
+        assert_eq!(missing["walls"], false);
+        assert_eq!(missing["walls_backend"], Value::Null);
+        assert_eq!(missing["walls_why"], MACOS_FIX);
+
+        assert_eq!(walls_fields(&Level::Off)["walls"], false);
+        assert_eq!(Level::Native("seatbelt").to_select(), super::super::Level::Native);
+    }
+
+    #[test]
+    fn the_probe_asks_for_real_rules_and_a_real_no_op() {
+        let dir = Path::new("/sbx/.walls-probe");
+        let p = probe_policy(dir);
+        assert!(p.check_version().is_ok());
+        assert_eq!(p.rw, vec![dir.to_path_buf()]);
+        assert!(!p.egress && p.loopback == Loopback::Closed);
+        for os in [Os::Windows, Os::Mac, Os::Linux] {
+            let c = no_op(os, dir);
+            assert_eq!(c.cwd, dir);
+            assert!(c.program.is_absolute() || os == Os::Windows, "{os:?}");
+        }
+    }
+}
