@@ -64,9 +64,17 @@ pub fn route(level: &Level, vm_engine: bool) -> Result<Route, String> {
     }
 }
 
-/// This machine's route, for entry points that check before they start (look, http, session).
-pub fn this_route() -> Result<Route, String> {
-    route(walls::level::level(), super::vm::production().is_some())
+/// The route for `conv_id`'s sandbox, for entry points that check before they start (look,
+/// http, session): its own OS choice (`level_for`: a sandbox set to Linux runs in the VM even
+/// on a PC with native walls), the PC's level when no chat is known (`""`). Blocks like
+/// `level()`: call from `spawn_blocking`.
+pub fn this_route(conv_id: &str) -> Result<Route, String> {
+    route_of(conv_id, walls::level::level_for, super::vm::production().is_some())
+}
+
+/// [`route`] for the level `level_of` answers for `conv_id`.
+fn route_of(conv_id: &str, level_of: fn(&str) -> Level, vm_engine: bool) -> Result<Route, String> {
+    route(&level_of(conv_id), vm_engine)
 }
 
 /// The answer every launcher gives when the walls refuse it: the fix, never a run without walls.
@@ -74,9 +82,9 @@ pub fn refused(launcher: Launcher, fix: &str) -> Value {
     json!({"ok": false, "error": fix, "refused_by": "walls", "launcher": launcher.as_str()})
 }
 
-/// `this_route()` as an entry point uses it: `Err` is the answer to send back.
-pub fn check(launcher: Launcher) -> Result<Route, Value> {
-    this_route().map_err(|fix| refused(launcher, &fix))
+/// `this_route(conv_id)` as an entry point uses it: `Err` is the answer to send back.
+pub fn check(launcher: Launcher, conv_id: &str) -> Result<Route, Value> {
+    this_route(conv_id).map_err(|fix| refused(launcher, &fix))
 }
 
 /// The ports a program row listens on: `listening` when the row has detail, else the values of
@@ -130,6 +138,31 @@ mod tests {
     fn native_walls_route_every_launcher_through_the_wrapper() {
         assert_eq!(route(&Level::Native("processcontainer"), false), Ok(Route::Native));
         assert_eq!(route(&Level::Off, false), Ok(Route::Unwalled));
+    }
+
+    /// What `level_for` answers on a PC with native walls and a ready VM: chat `c1` chose ubuntu.
+    fn native_pc_with_c1_on_ubuntu(chat: &str) -> Level {
+        if chat == "c1" {
+            Level::Vm
+        } else {
+            Level::Native("processcontainer")
+        }
+    }
+
+    #[test]
+    fn a_sandbox_set_to_linux_takes_the_vm_route_on_a_pc_with_native_walls() {
+        assert_eq!(route_of("c1", native_pc_with_c1_on_ubuntu, true), Ok(Route::Vm));
+        // No engine: refused with the fix, never started on the PC's own OS.
+        assert_eq!(route_of("c1", native_pc_with_c1_on_ubuntu, false), Err(walls::NO_VM_BOX.to_string()));
+        // The chat's own level is what's read, not the PC's.
+        let body = include_str!("launchers.rs");
+        assert!(body.contains("route_of(conv_id, walls::level::level_for,"));
+    }
+
+    #[test]
+    fn a_sandbox_with_no_choice_keeps_the_pcs_route() {
+        assert_eq!(route_of("c2", native_pc_with_c1_on_ubuntu, true), Ok(Route::Native));
+        assert_eq!(route_of("", native_pc_with_c1_on_ubuntu, false), Ok(Route::Native));
     }
 
     #[test]
