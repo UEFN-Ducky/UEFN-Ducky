@@ -28,7 +28,9 @@ const PROTOCOL: &str = "2025-06-18";
 
 enum Link {
     /// `stderr` drains a walled server's stderr (unwalled servers keep it closed).
-    Stdio { child: Child, stdin: ChildStdin, lines: Lines<BufReader<ChildStdout>>, stderr: Option<JoinHandle<String>> },
+    /// `_held` = the walled start's drive-letter leases: they go when the session does, after
+    /// [`Session::close`] has ended the server.
+    Stdio { child: Child, stdin: ChildStdin, lines: Lines<BufReader<ChildStdout>>, stderr: Option<JoinHandle<String>>, _held: crate::sandbox::walls::Leases },
     Http { client: reqwest::Client, url: String, session: Option<String> },
 }
 
@@ -117,6 +119,15 @@ impl Session {
         mcp_session::walls_failed(code, &said).unwrap_or(closed)
     }
 
+    /// Ends a stdio server and waits (up to 5 s) until it has exited, so its letter is never
+    /// given away under a running server.
+    async fn close(&mut self) {
+        if let Link::Stdio { child, .. } = &mut self.link {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+        }
+    }
+
     async fn notify(&mut self, method: &str) -> Result<(), String> {
         self.send(&json!({"jsonrpc": "2.0", "method": method})).await.map(drop)
     }
@@ -182,7 +193,7 @@ fn content(result: &Value, mut save: impl FnMut(&[u8]) -> Option<String>) -> Map
     out
 }
 
-async fn run_session(api: &Arc<Api>, conv_id: &str, mut session: Session, calls: &[Map<String, Value>], list_tools: bool, timeout: Duration) -> Result<Value, String> {
+async fn run_session(api: &Arc<Api>, conv_id: &str, session: &mut Session, calls: &[Map<String, Value>], list_tools: bool, timeout: Duration) -> Result<Value, String> {
     let init = json!({"protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": {"name": "ducky-sandbox", "version": "1"}});
     tokio::time::timeout(timeout, session.request("initialize", init)).await.map_err(|_| "TimeoutError: initialize".to_string())??;
     session.notify("notifications/initialized").await?;
@@ -279,7 +290,7 @@ pub async fn call(api: &Arc<Api>, conv_id: &str, command: &str, args: Vec<String
         Err(error) => return fail(&error.to_string()),
     };
     let timeout = Duration::from_secs_f64(timeout_s.max(5.0));
-    let (session, after) = if !url.is_empty() {
+    let (mut session, after) = if !url.is_empty() {
         let parsed = Url::parse(url).ok();
         let host_ok = parsed.as_ref().and_then(Url::host_str).is_some_and(|host| host == "127.0.0.1" || host == "localhost");
         let port = parsed.as_ref().and_then(Url::port_or_known_default).map_or(0, i64::from);
@@ -319,7 +330,7 @@ pub async fn call(api: &Arc<Api>, conv_id: &str, command: &str, args: Vec<String
         let watched = cleanup.is_none().then(|| mcp_session::watched_name(Path::new(command)));
         let mut start = tokio::process::Command::new(&launch.program);
         let stderr = if walled { Stdio::piped() } else { Stdio::null() };
-        start.args(&launch.args).current_dir(&workdir).env_clear().envs(run_env.unwrap_or_default()).envs(launch.env.iter().cloned()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(stderr).kill_on_drop(true);
+        start.args(&launch.args).current_dir(launch.cwd.as_deref().unwrap_or(workdir.as_path())).env_clear().envs(run_env.unwrap_or_default()).envs(launch.env.iter().cloned()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(stderr).kill_on_drop(true);
         #[cfg(windows)]
         start.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         let mut child = match start.spawn() {
@@ -330,7 +341,8 @@ pub async fn call(api: &Arc<Api>, conv_id: &str, command: &str, args: Vec<String
         let stderr = child.stderr.take().map(mcp_session::keep_stderr);
         // Walled: the helper's pid; the watchdog joins the walled child's tree below it.
         let guard = watched.as_ref().zip(child.id()).map(|(name, pid)| watchdog::watch_pid(conv_id, name, i64::from(pid)));
-        (Session { link: Link::Stdio { child, stdin, lines: BufReader::new(stdout).lines(), stderr }, next_id: 0, answered: false }, cleanup.map(Ok).or(guard.map(Err)))
+        let held = launch.held;
+        (Session { link: Link::Stdio { child, stdin, lines: BufReader::new(stdout).lines(), stderr, _held: held }, next_id: 0, answered: false }, cleanup.map(Ok).or(guard.map(Err)))
     };
     // `Ok` = the VM box's cleanup; `Err` = the watchdog row, held for the session's life.
     let (cleanup, guard) = match after {
@@ -340,7 +352,10 @@ pub async fn call(api: &Arc<Api>, conv_id: &str, command: &str, args: Vec<String
     };
     let calls: Vec<Map<String, Value>> = calls.into_iter().filter_map(|c| c.as_object().cloned()).take(MAX_CALLS).collect();
     let whole = Duration::from_secs_f64((timeout_s * (calls.len() as f64 + 2.0)).max(10.0));
-    let ran = tokio::time::timeout(whole, run_session(api, conv_id, session, &calls, list_tools, timeout)).await;
+    let ran = tokio::time::timeout(whole, run_session(api, conv_id, &mut session, &calls, list_tools, timeout)).await;
+    // The server has exited before its letter leases go (with the session).
+    session.close().await;
+    drop(session);
     // The session is dropped (podman exec killed); now kill what the server left in the box.
     if let Some(cleanup) = cleanup {
         mcp_session::run_cleanup(cleanup).await;
@@ -385,7 +400,7 @@ mod tests {
     fn helper(workdir: &Path, launch: mcp_session::Launch, env_keep: &[String]) -> Option<Result<mcp_session::Launch, String>> {
         let mut args = vec![format!("--keep={}", env_keep.join(",")), "--".into(), launch.program.to_string_lossy().into_owned()];
         args.extend(launch.args);
-        Some(Ok(mcp_session::Launch { program: "walls-helper".into(), args, env: vec![("DUCKY_WALLS_RULES".into(), workdir.to_string_lossy().into_owned())] }))
+        Some(Ok(mcp_session::Launch { program: "walls-helper".into(), args, env: vec![("DUCKY_WALLS_RULES".into(), workdir.to_string_lossy().into_owned())], ..Default::default() }))
     }
 
     #[test]
@@ -401,7 +416,7 @@ mod tests {
     #[test]
     fn with_walls_off_it_starts_as_before() {
         let server = exe();
-        let before = mcp_session::Launch { program: server.clone(), args: vec!["a".into()], env: Vec::new() };
+        let before = mcp_session::Launch { program: server.clone(), args: vec!["a".into()], ..Default::default() };
         assert_eq!(mcp_session::plan(mcp_session::walls_off, Path::new("w"), &server, &["a".into()], &[]), Ok((before.clone(), false)));
         // The default walls (the wrapper) never wrap a path outside every sandbox.
         assert_eq!(mcp_session::plan(mcp_session::walls(), Path::new("w"), &server, &["a".into()], &[]), Ok((before, false)));
@@ -426,8 +441,8 @@ mod tests {
     #[test]
     fn the_default_walls_come_from_the_wrapper() {
         assert_eq!(mcp_session::walls() as usize, mcp_session::from_wrapper as usize);
-        let wrap = crate::sandbox::walls::Wrap { program: "ducky.exe".into(), args: vec!["sandbox-exec".into(), "--".into(), "server.exe".into()], env: vec![("DUCKY_WALLS_POLICY".into(), "{}".into())] };
-        let launch = mcp_session::Launch { program: wrap.program.clone(), args: wrap.args.clone(), env: wrap.env.clone() };
+        let wrap = crate::sandbox::walls::Wrap { program: "ducky.exe".into(), args: vec!["sandbox-exec".into(), "--".into(), "server.exe".into()], env: vec![("DUCKY_WALLS_POLICY".into(), "{}".into())], ..Default::default() };
+        let launch = mcp_session::Launch { program: wrap.program.clone(), args: wrap.args.clone(), env: wrap.env.clone(), ..Default::default() };
         assert_eq!(mcp_session::as_launch(Some(Ok(wrap))), Some(Ok(launch)));
         assert_eq!(mcp_session::as_launch(None), None);
     }
@@ -444,6 +459,56 @@ mod tests {
             Some(Err(wrapper::NO_RULES.into()))
         }
         assert_eq!(mcp_session::plan(refused, Path::new("w"), &exe(), &[], &[]), Err(wrapper::NO_RULES.to_string()));
+    }
+
+    /// A walled Windows start in `chat`'s sandbox on the fake PC's letters (S1.18o).
+    fn walled_on(drives: &std::sync::Arc<crate::sandbox::walls::drives::Drives>, chat: &str) -> Result<crate::sandbox::walls::Wrap, String> {
+        use crate::sandbox::walls::{fixtures, hold_with, wrapper_on, Os};
+        let sandbox = fixtures::letter_sandbox(chat);
+        let held = hold_with(Os::Windows, &sandbox, |p, shared| drives.lease(p, None, shared))?;
+        let wrapper = wrapper_on(&sandbox, fixtures::policy(), held, "/ducky".into(), &sandbox.join("work"), &serde_json::Map::new());
+        Ok(wrapper.wrap(&["node".to_string(), "server.js".into()], &[], None, false))
+    }
+
+    #[test]
+    fn a_running_mcp_server_keeps_its_letter() {
+        let drives = crate::sandbox::walls::fixtures::fake_drives(&[], &['S', 'T']);
+        let session = mcp_session::Launch { env: vec![("API_KEY".into(), "k".into())], ..Default::default() };
+        let launch = mcp_session::wrapped_launch(session, walled_on(&drives, "mcp-letter-a").unwrap());
+        assert_eq!(launch.held.letters().map(|l| l.sandbox), Some('S'));
+        let cwd = launch.cwd.clone().expect("the folder is on the letter").to_string_lossy().to_uppercase();
+        assert!(cwd.starts_with("S:") && cwd.ends_with("WORK"), "{cwd}");
+        assert_eq!(launch.env[0], ("API_KEY".to_string(), "k".to_string()), "the session's variables come first");
+        assert!(launch.env.iter().any(|(k, _)| k == crate::sandbox::walls::wrapper::CWD_ENV), "the Wrap's env is kept");
+        assert!(walled_on(&drives, "mcp-letter-b").is_err(), "S: stays leased while the server runs");
+    }
+
+    #[test]
+    fn stopping_the_server_frees_the_letter() {
+        let drives = crate::sandbox::walls::fixtures::fake_drives(&[], &['S', 'T']);
+        let launch = mcp_session::as_launch(Some(walled_on(&drives, "mcp-stop-a"))).unwrap().unwrap();
+        // `call` moves the leases into the session; `close` ends the server, then they drop.
+        let in_session = launch.held.clone();
+        drop(launch);
+        assert!(walled_on(&drives, "mcp-stop-b").is_err(), "held by the session until the server is stopped");
+        drop(in_session);
+        let next = walled_on(&drives, "mcp-stop-b").unwrap();
+        assert_eq!(next.held.letters().map(|l| l.sandbox), Some('S'), "the stopped server's letter went back");
+    }
+
+    #[test]
+    fn no_letter_starts_no_server() {
+        use crate::sandbox::walls::drives::NO_LETTER;
+        let drives = crate::sandbox::walls::fixtures::fake_drives(&['S'], &['S']);
+        let refused = walled_on(&drives, "mcp-full").unwrap_err();
+        assert!(refused.starts_with(NO_LETTER), "{refused}");
+        assert_eq!(mcp_session::as_launch(Some(Err(refused.clone()))), Some(Err(refused.clone())));
+        // Through `plan` (before any spawn) it reaches the caller as it is; only IN_THE_VM changes.
+        fn full(_: &Path, _: mcp_session::Launch, _: &[String]) -> Option<Result<mcp_session::Launch, String>> {
+            Some(Err(format!("{}: 1 sandboxes are running walled programs right now.", crate::sandbox::walls::drives::NO_LETTER)))
+        }
+        let said = mcp_session::plan(full, Path::new("w"), &exe(), &[], &[]).unwrap_err();
+        assert!(said.starts_with(NO_LETTER), "{said}");
     }
 
     #[test]

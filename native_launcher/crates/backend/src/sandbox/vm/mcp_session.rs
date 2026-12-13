@@ -8,12 +8,26 @@ use tokio::io::AsyncReadExt;
 use tokio::process::ChildStderr;
 use tokio::task::JoinHandle;
 
-/// One program start: what to run, its arguments and the variables added to its env.
-#[derive(Debug, Clone, PartialEq, Eq)]
+use crate::sandbox::walls::{Leases, Wrap};
+
+/// One program start: what to run, its arguments and the variables added to its env. A walled
+/// Windows start also has its folder on the sandbox's drive letter (`cwd`) and that letter's
+/// leases (`held`): keep them until the server has exited, or the letter can go to another
+/// sandbox under it (S1.18o).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Launch {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    pub cwd: Option<PathBuf>,
+    pub held: Leases,
+}
+
+/// `launch` wrapped by the walls: the `Wrap`'s program and args, the variables the session
+/// already added then the `Wrap`'s, its folder on the letter and its leases.
+pub fn wrapped_launch(launch: Launch, w: Wrap) -> Launch {
+    let cwd = w.cwd();
+    Launch { program: w.program, args: w.args, env: launch.env.into_iter().chain(w.env).collect(), cwd, held: w.held }
 }
 
 /// The walls for a launch, given the server's working folder, its launch and the env names it
@@ -36,12 +50,14 @@ pub fn walls_off(_: &Path, _: Launch, _: &[String]) -> Option<Result<Launch, Str
 
 /// S2.9's one wrapper decision (`walls::wrapper::for_launch`) as MCP sessions take it.
 pub fn from_wrapper(workdir: &Path, launch: Launch, env_keep: &[String]) -> Option<Result<Launch, String>> {
-    as_launch(crate::sandbox::walls::wrapper::for_launch(workdir, &launch.program, &launch.args, env_keep))
+    let got = crate::sandbox::walls::wrapper::for_launch(workdir, &launch.program, &launch.args, env_keep);
+    got.map(|got| got.map(|w| wrapped_launch(launch, w)))
 }
 
-/// A wrapper answer as a [`Launch`]: an error stays the answer.
-pub fn as_launch(got: Option<Result<crate::sandbox::walls::Wrap, String>>) -> Option<Result<Launch, String>> {
-    got.map(|got| got.map(|w| Launch { program: w.program, args: w.args, env: w.env }))
+/// A wrapper answer as a [`Launch`] (folder, env and leases kept): an error (`NO_LETTER`
+/// among them) stays the answer.
+pub fn as_launch(got: Option<Result<Wrap, String>>) -> Option<Result<Launch, String>> {
+    got.map(|got| got.map(|w| wrapped_launch(Launch::default(), w)))
 }
 
 pub fn walls() -> Walls {
@@ -56,7 +72,7 @@ pub fn box_not_ready_or(fix: String) -> String {
 
 /// What to start for `exe args` in `workdir` (no VM box holds it), and whether the walls wrap it.
 pub fn plan(walls: Walls, workdir: &Path, exe: &Path, args: &[String], env_keep: &[String]) -> Result<(Launch, bool), String> {
-    let launch = Launch { program: exe.to_path_buf(), args: args.to_vec(), env: Vec::new() };
+    let launch = Launch { program: exe.to_path_buf(), args: args.to_vec(), ..Launch::default() };
     match walls(workdir, launch.clone(), env_keep) {
         None => Ok((launch, false)),
         Some(Ok(wrapped)) => Ok((wrapped, true)),
@@ -98,7 +114,7 @@ pub fn plan_vm(vm: &VmBox, exe: &Path, args: &[String], workdir: &Path, env: &[(
     start.extend([vm.container.clone(), "sh".into(), "-c".into(), GROUP_LEADER.into(), GROUP_LEADER.into(), pidfile.clone(), box_exe]);
     start.extend(args.iter().cloned());
     let kill = ["exec", vm.container.as_str(), "sh", "-c", KILL_GROUP, pidfile.as_str()].map(str::to_string).to_vec();
-    let launch = |args| Launch { program: vm.podman.clone(), args, env: vm.podman_env.clone() };
+    let launch = |args| Launch { program: vm.podman.clone(), args, env: vm.podman_env.clone(), ..Launch::default() };
     Ok((launch(start), launch(kill)))
 }
 
