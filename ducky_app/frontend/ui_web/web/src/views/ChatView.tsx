@@ -760,6 +760,8 @@ function ChatViewBody({ layoutMode, sidebarRefresh, projectSlug, projectPath }: 
         if (!(await guardUnsavedChanges())) return;
       }
       if (tab?.kind === "workflows" && !(await guardUnsavedWorkflow())) return;
+      // Closed for good: reopening starts on the list, not the last row.
+      if (tab?.kind === SANDBOX_TAB_KIND) void import("./SandboxView").then((m) => m.forgetSandboxSelection());
       if (tab?.kind === "terminal") {
         // Closing the editor tab only hides it — shell keeps running in the header list.
         parkTerminalTab(tab);

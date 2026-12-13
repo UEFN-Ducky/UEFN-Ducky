@@ -6,9 +6,24 @@ import {
   canOpenSandboxTab,
   registerOpenSandboxTab,
   requestOpenSandboxTab,
+  resolveSandboxRoute,
+  sandboxLimitsInfo,
   sandboxTabId,
+  sandboxTargetFromItem,
   takeSandboxTarget,
 } from "./openSandboxTab";
+import type { SandboxOverview, SandboxRow } from "../types/panel";
+
+const row = (id: string, kind: SandboxRow["kind"], name: string, extra: Partial<SandboxRow> = {}): SandboxRow =>
+  ({ id, kind, name, state: "running", budget: "containers", updated: 0, ...extra });
+const ROWS: SandboxRow[] = [
+  row("sb-1", "sandbox", "Chat one", { conv_id: "c1" }),
+  row("app-1", "app", "web", { conv_id: "c1" }),
+  row("stack-1", "stack", "shop", { conv_id: "c1", project: "p1" }),
+  row("svc-1", "container", "shop-db", { conv_id: "c1", project: "p1", parent_id: "stack-1" }),
+  row("sb-2", "sandbox", "Chat two", { conv_id: "c2" }),
+];
+const at = (row_id: string) => ({ tab: "sandboxes", view: "rows", row_id });
 import { openPanelRoute } from "./openPanelRoute";
 
 const remote = vi.hoisted(() => ({ value: false }));
@@ -40,6 +55,27 @@ describe("openSandboxTab", () => {
     expect(takeSandboxTarget()).toBeNull();
     window.removeEventListener(SANDBOX_SELECT_EVENT, onSelect);
     stop();
+  });
+
+  it("a limits target with no chat opens the tab with the popover", () => {
+    const open = vi.fn();
+    const stop = registerOpenSandboxTab(open);
+    const onSelect = vi.fn();
+    window.addEventListener(SANDBOX_SELECT_EVENT, onSelect);
+    requestOpenSandboxTab({ conv_id: "", pane: "limits" });
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(takeSandboxTarget()).toEqual({ conv_id: "", pane: "limits" });
+    const ov = { os: "linux", budgets: [{ kind: "apps", auto: true, memory_mb: 2048, cpus: 2 }] } as unknown as SandboxOverview;
+    expect(sandboxLimitsInfo(ov, { sandbox_idle_stop_minutes: 20 })).toEqual({ os: "linux", budgets: ov.budgets, idle_stop_minutes: 20 });
+    expect(sandboxLimitsInfo(ov, null).idle_stop_minutes).toBe(10);
+    window.removeEventListener(SANDBOX_SELECT_EVENT, onSelect);
+    stop();
+  });
+
+  it("an empty target keeps nothing", () => {
+    requestOpenSandboxTab({ conv_id: "", pane: "logs" });
+    expect(takeSandboxTarget()).toBeNull();
   });
 
   it("no target opens the tab, keeps nothing and fires no select", () => {
@@ -80,7 +116,38 @@ describe("sandbox tab kind", () => {
   });
 });
 
+describe("resolveSandboxRoute", () => {
+  it("selects a chat's sandbox, a named row, a row id and a project", () => {
+    expect(resolveSandboxRoute({ conv_id: "c1" }, ROWS)).toEqual(at("sb-1"));
+    expect(resolveSandboxRoute({ conv_id: "c1", name: "web", pane: "logs" }, ROWS)).toEqual(at("app-1"));
+    expect(resolveSandboxRoute({ row_id: "svc-1" }, ROWS)).toEqual(at("svc-1"));
+    expect(resolveSandboxRoute({ project: "p1" }, ROWS)).toEqual(at("stack-1"));
+  });
+
+  it("a closed chat, a retired id or an unknown project shows as missing, never another row", () => {
+    expect(resolveSandboxRoute({ conv_id: "gone" }, ROWS)).toEqual(at("missing:gone/"));
+    expect(resolveSandboxRoute({ conv_id: "c2", name: "web" }, ROWS)).toEqual(at("missing:c2/web"));
+    expect(resolveSandboxRoute({ row_id: "old-7" }, ROWS)).toEqual(at("old-7"));
+    expect(resolveSandboxRoute({ project: "p9" }, ROWS)).toEqual(at("missing:project:p9"));
+    expect(resolveSandboxRoute({ conv_id: "c1" }, [])).toEqual(at("missing:c1/"));
+  });
+
+  it("reads a deep link or a chat id", () => {
+    expect(sandboxTargetFromItem("#/sandbox/stacks?project=p%201")).toEqual({ project: "p 1" });
+    expect(sandboxTargetFromItem("#/sandbox/stacks?other=1")).toBeUndefined();
+    expect(sandboxTargetFromItem(" c1 ")).toEqual({ conv_id: "c1" });
+    expect(sandboxTargetFromItem("")).toBeUndefined();
+  });
+});
+
 describe("sandbox route", () => {
+  it("a project deep link selects that project", () => {
+    const stop = registerOpenSandboxTab(() => {});
+    openPanelRoute("sandbox", "#/sandbox/stacks?project=p1");
+    expect(takeSandboxTarget()).toEqual({ project: "p1" });
+    stop();
+  });
+
   it("opens the tab and selects the chat's sandbox", () => {
     const open = vi.fn();
     const stop = registerOpenSandboxTab(open);

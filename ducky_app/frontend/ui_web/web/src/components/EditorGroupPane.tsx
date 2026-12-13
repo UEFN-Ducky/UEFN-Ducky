@@ -19,7 +19,16 @@ import { dropZoneFromPointer } from "../utils/editorLayoutOps";
 import { getEditorTabDragData, getEditorTabGroupDragData, handleExternalTabDrop, isEditorTabDrag, markEditorTabDropped } from "../utils/editorTabDrag";
 import { useDragOverlayIdle } from "../hooks/useDragOverlayIdle";
 import { getApi } from "../hooks/usePanelApi";
-import { SANDBOX_TAB_KIND } from "../navigation/openSandboxTab";
+import {
+  SANDBOX_LIMITS_PANE,
+  SANDBOX_SELECT_EVENT,
+  SANDBOX_TAB_KIND,
+  resolveSandboxRoute,
+  sandboxLimitsInfo,
+  takeSandboxTarget,
+} from "../navigation/openSandboxTab";
+import type { SandboxReply, SandboxRoute, SandboxRow } from "../types/panel";
+import type { LimitsInfo } from "../views/sandbox/LimitsPopover";
 import { dragHasOsFiles, isChatAttachDropTarget, OPEN_EXTERNAL_TARGET } from "../utils/osFileDrag";
 import type { ChatTab, FolderItem } from "../types/panel";
 import {
@@ -37,6 +46,64 @@ const PlanPane = lazy(() => import("./PlanPane").then((m) => ({ default: m.PlanP
 const AutomationsView = lazy(() =>
   import("../automations/AutomationsView").then((m) => ({ default: m.AutomationsView })),
 );
+
+const SandboxView = lazy(() => import("../views/SandboxView").then((m) => ({ default: m.SandboxView })));
+const LimitsPopover = lazy(() => import("../views/sandbox/LimitsPopover").then((m) => ({ default: m.LimitsPopover })));
+
+async function listSandboxRows(): Promise<SandboxRow[]> {
+  const api = getApi();
+  const all: SandboxRow[] = [];
+  let cursor = "";
+  for (let page = 0; page < 20 && api?.sandbox_rows; page++) {
+    const reply = await api.sandbox_rows(cursor, 100, "");
+    if (!reply.ok) break;
+    all.push(...reply.items);
+    if (!reply.next_cursor) break;
+    cursor = reply.next_cursor;
+  }
+  return all;
+}
+
+/** The Sandbox tab: the view, bound to openSandboxTab's target (a row, a chat's sandbox, a
+ *  project) and to the budgets popover a chat-less `{pane: "limits"}` asks for. */
+function SandboxTabPane() {
+  const [route, setRoute] = useState<SandboxRoute | null>(null);
+  const [limits, setLimits] = useState<LimitsInfo | null>(null);
+  useEffect(() => {
+    let live = true;
+    const apply = async () => {
+      const t = takeSandboxTarget();
+      if (!t) return;
+      const api = getApi();
+      if (t.pane === SANDBOX_LIMITS_PANE && !t.conv_id && !t.row_id && !t.project) {
+        const [ov, settings] = await Promise.all([
+          api?.sandbox_overview?.().catch(() => null),
+          api?.get_settings?.().catch(() => null),
+        ]);
+        if (live && ov?.ok) setLimits(sandboxLimitsInfo(ov, settings));
+        return;
+      }
+      const rows = await listSandboxRows().catch(() => []);
+      if (live) setRoute(resolveSandboxRoute(t, rows));
+    };
+    void apply();
+    const onSelect = () => void apply();
+    window.addEventListener(SANDBOX_SELECT_EVENT, onSelect);
+    return () => {
+      live = false;
+      window.removeEventListener(SANDBOX_SELECT_EVENT, onSelect);
+    };
+  }, []);
+  const setBudget = (patch: Record<string, number>) =>
+    (getApi()?.sandbox_set_budget?.(patch) ??
+      Promise.resolve({ ok: false, error: "This Ducky can't set sandbox budgets yet.", fix: "Update Ducky." })) as Promise<SandboxReply<object>>;
+  return (
+    <Suspense fallback={<p className="aw-empty-hint">Loading sandboxes…</p>}>
+      <SandboxView route={route} />
+      {limits ? <LimitsPopover info={limits} setBudget={setBudget} onClose={() => setLimits(null)} /> : null}
+    </Suspense>
+  );
+}
 
 /** Tabs kept mounted (hidden) once visited: a chat keeps its history and scroll, a
  * plugin panel keeps running instead of restarting on every tab switch. */
@@ -373,13 +440,7 @@ export const EditorGroupPane = memo(function EditorGroupPane({
       );
     }
     if (activeTab.kind === SANDBOX_TAB_KIND) {
-      // ponytail: empty view until SandboxView (S8.12+) lands; swap in its lazy import here then.
-      return (
-        <div className="aw-empty-hint">
-          <h2>Sandbox</h2>
-          <p>No sandboxes yet.</p>
-        </div>
-      );
+      return <SandboxTabPane />;
     }
     if (activeTab.kind === "plugin") {
       return (

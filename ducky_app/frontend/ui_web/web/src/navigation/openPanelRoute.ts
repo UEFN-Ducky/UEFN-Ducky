@@ -5,12 +5,14 @@
  * Audio, Duckies, Plans, Memory, Languages, Log & Errors, App data), settings.store with
  * item_id = a Store slug (that plugin's page), settings.tab with item_id = any Settings tab
  * (a plugin's own tab, "Audio"…), plans, changes, workflows, chat (item_id = chat id),
- * files (item_id = project file path), chats, sandbox (item_id = a chat id selects its sandbox).
+ * files (item_id = project file path), chats, sandbox (item_id = a chat id selects its sandbox,
+ * or a project deep link `#/sandbox/stacks?project=<id>` selects that project; one that isn't
+ * listed any more shows as missing, never as another project).
  */
 import { openLlmsProviderSettings, requestOpenSettings } from "./openSettingsTab";
 import { requestOpenChangesTab } from "./openChangesTab";
 import { requestOpenWorkflowsTab } from "./openWorkflowsTab";
-import { requestOpenSandboxTab } from "./openSandboxTab";
+import { requestOpenSandboxTab, sandboxTargetFromItem } from "./openSandboxTab";
 import { isRemote } from "../hooks/usePanelApi";
 import { requestOpenChatTab, requestOpenProjectFile } from "./openChatReference";
 import { requestOpenSidebarPanel } from "./openSidebarPanel";
@@ -90,7 +92,7 @@ export function openPanelRoute(route: string, itemId = ""): RouteResult {
   if (r === "sandbox") {
     // The sandbox methods are refused on a phone: the tab lives on the PC.
     if (isRemote()) return { ok: false, route: r, error: "The Sandbox tab opens on the PC." };
-    requestOpenSandboxTab(item ? { conv_id: item } : undefined);
+    requestOpenSandboxTab(sandboxTargetFromItem(item));
     return item ? { ok: true, route: r, item_id: item } : { ok: true, route: r };
   }
   if (r === "chat" && item) {
