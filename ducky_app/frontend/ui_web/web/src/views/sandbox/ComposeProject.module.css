@@ -1,0 +1,20 @@
+.root { display: flex; flex-direction: column; gap: 12px; color: var(--fg); }
+.section { display: flex; flex-direction: column; gap: 6px; }
+.row { display: flex; align-items: center; gap: 6px; }
+.order { margin: 0; padding-left: 20px; }
+.table { width: 100%; border-collapse: collapse; }
+.table th, .table td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--border, rgba(127, 127, 127, 0.3)); }
+.link { background: none; border: 0; padding: 0; color: var(--blue); text-decoration: underline; cursor: pointer; }
+.error { color: var(--red); }
+.warn { color: var(--amber); }
+.note { opacity: 0.8; margin: 0; }
+.services { list-style: none; margin: 0; padding: 0; }
+.services li { padding: 4px 6px; cursor: pointer; }
+.services li[aria-selected="true"] { background: var(--selection, rgba(127, 127, 127, 0.2)); }
+.controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.create, .ready { color: var(--green); }
+.replace, .waiting, .running { color: var(--amber); }
+.remove, .unhealthy { color: var(--red); }
+.unchanged, .stopped { opacity: 0.7; }
+:global(.sandbox-root--narrow) .table thead { display: none; }
+:global(.sandbox-root--narrow) .table td { display: block; border: 0; }
