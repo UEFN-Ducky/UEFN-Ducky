@@ -33,7 +33,8 @@ use crate::api::socket_watch::{self, TcpRow, LISTEN, TIME_WAIT};
 use crate::proc;
 
 use super::programs;
-use super::stats::{Measure, Meter, Row, Snapshot, Target};
+use super::stats::{self, Measure, Row, Snapshot, Target};
+use super::vm::Budget;
 use super::vm::exit::Ended;
 use super::vm::limits::Budgets;
 
@@ -239,8 +240,10 @@ pub trait Host: Send + Sync {
     fn held(&self) -> HeldByOs;
     /// Caps level below `total` (S6.14): the OS doesn't hold every container's numbers.
     fn watch_containers(&self) -> bool;
-    /// The numbers for `targets` (blocks; the loop calls it in `spawn_blocking`).
-    fn snapshot(&self, targets: &[Target], with_containers: bool) -> Snapshot;
+    /// The numbers for `targets` (blocks; the loop calls it in `spawn_blocking`), with the
+    /// VM's budget for the Stats page. Once per memory look: it also feeds the day of history
+    /// (S8.33, [`live_snapshot`]).
+    fn snapshot(&self, targets: &[Target], with_containers: bool, budget: Option<Budget>) -> Snapshot;
     /// Stop the row ([`stop_app`], [`stop_below`], or `podman` with [`podman_stop_args`]) and
     /// leave `sentence` where its tool reads it.
     fn stop(&self, row: &Watched, sentence: &str);
@@ -317,8 +320,10 @@ async fn socket_look(host: &Arc<dyn Host>, dog: &mut Watchdog, rows: &[Watched])
 async fn memory_tick(host: &Arc<dyn Host>, dog: &mut Watchdog, rows: &[Watched], n: u32) {
     let with_containers = n % CONTAINER_EVERY == 0 && rows.iter().any(|w| w.kind.is_container());
     let targets: Vec<Target> = rows.iter().map(|w| w.target.clone()).collect();
+    // The containers budget is the VM's (S6.13); 0: none to show.
+    let budget = Some(host.budgets().containers).filter(|b| b.memory_mb > 0);
     let h = Arc::clone(host);
-    let Ok(snap) = tokio::task::spawn_blocking(move || h.snapshot(&targets, with_containers)).await else { return };
+    let Ok(snap) = tokio::task::spawn_blocking(move || h.snapshot(&targets, with_containers, budget)).await else { return };
     for action in dog.decide(&snap, rows, &host.budgets(), host.held()) {
         let (Action::Stop { name, .. } | Action::LowPriority(name)) = &action;
         let Some(row) = rows.iter().find(|w| &w.target.name == name) else { continue };
@@ -430,7 +435,7 @@ pub fn pid_rows() -> Vec<Watched> {
     let pids = PIDS.lock().unwrap_or_else(|p| p.into_inner());
     pids.values()
         .map(|(conv, name, pid)| Watched {
-            target: Target { name: format!("{conv}/{name}"), sandbox: conv.clone(), measure: Measure::Tree(*pid), limit_mb: None },
+            target: Target { name: format!("{conv}/{name}"), kind: "app".into(), sandbox: conv.clone(), measure: Measure::Tree(*pid), limit_mb: None },
             kind: Kind::App,
             cpus: None,
             held_by_os: false,
@@ -504,6 +509,7 @@ pub fn app_rows() -> Vec<Watched> {
         .map(|p| Watched {
             target: Target {
                 name: format!("{}/{}", p.conv_id, p.name),
+                kind: "app".into(),
                 sandbox: p.conv_id.clone(),
                 measure: Measure::Tree(i64::from(p.pid)),
                 limit_mb: u64::try_from(p.memory_cap_mb()).ok().filter(|mb| *mb > 0),
@@ -533,16 +539,23 @@ fn append(log: &Path, line: &str) {
     }
 }
 
-/// A meter of the watchdog's own: the tab's snapshots never stand in for its rows.
-pub fn live_snapshot(targets: &[Target], with_containers: bool) -> Snapshot {
-    static METER: LazyLock<Meter> = LazyLock::new(Meter::default);
-    METER.snapshot(&super::stats::Live, targets, None, with_containers, Instant::now())
+/// The live [`Host::snapshot`]: one look through Ducky's one meter, which also keeps the
+/// day of minute points (S8.33). Its `tick` adds containers once a minute on its own; the
+/// watchdog's container looks (15 s, below `total`) ask for them outright.
+pub fn live_snapshot(targets: &[Target], with_containers: bool, budget: Option<Budget>) -> Snapshot {
+    let (meter, now) = (stats::meter(), Instant::now());
+    if with_containers {
+        meter.snapshot(&stats::Live, targets, budget, true, now)
+    } else {
+        meter.tick(&stats::Live, targets, budget, now)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sandbox::vm::Budget;
+    use crate::sandbox::stats::tests::{p as stats_p, set as stats_set, Fake as StatsPc};
+    use crate::sandbox::stats::{Meter, Range};
 
     const NONE: Budget = Budget { memory_mb: 0, cpus: 0 };
 
@@ -552,7 +565,7 @@ mod tests {
 
     fn app(name: &str, cap: Option<u64>, cpus: Option<f64>) -> Watched {
         Watched {
-            target: Target { name: name.into(), sandbox: "s1".into(), measure: Measure::Tree(10), limit_mb: cap },
+            target: Target { name: name.into(), kind: "app".into(), sandbox: "s1".into(), measure: Measure::Tree(10), limit_mb: cap },
             kind: Kind::App,
             cpus,
             held_by_os: false,
@@ -649,10 +662,19 @@ mod tests {
         looks: Mutex<u32>,
         stops: Mutex<Vec<String>>,
         told: Mutex<Vec<(String, usize)>>,
+        /// Set: the look goes through a meter's `tick` on a fixture PC, as the live host does.
+        feed: Option<(Meter, Mutex<StatsPc>)>,
     }
 
     fn fake(name: &'static str, kind: Kind, ticks: u32, tcp: Vec<TcpRow>) -> Arc<Fake> {
-        Arc::new(Fake { name, kind, ticks: Mutex::new(ticks), tcp, snaps: Mutex::default(), looks: Mutex::default(), stops: Mutex::default(), told: Mutex::default() })
+        Arc::new(Fake { name, kind, ticks: Mutex::new(ticks), tcp, snaps: Mutex::default(), looks: Mutex::default(), stops: Mutex::default(), told: Mutex::default(), feed: None })
+    }
+
+    /// A fake whose look feeds a meter: `dev` (pid 10) at 50 MB, under its 100 MB cap.
+    fn feeding(ticks: u32) -> Arc<Fake> {
+        let pc = StatsPc::default();
+        stats_set(&pc, &[stats_p(10, 1, "node", 50, 1.0)]);
+        Arc::new(Fake { feed: Some((Meter::default(), Mutex::new(pc))), ..Arc::into_inner(fake("dev", Kind::App, ticks, Vec::new())).unwrap() })
     }
 
     impl Host for Fake {
@@ -675,10 +697,13 @@ mod tests {
         fn watch_containers(&self) -> bool {
             false
         }
-        fn snapshot(&self, _: &[Target], with_containers: bool) -> Snapshot {
+        fn snapshot(&self, targets: &[Target], with_containers: bool, budget: Option<Budget>) -> Snapshot {
             assert!(!with_containers, "no container rows: no podman");
             *self.snaps.lock().unwrap() += 1;
-            snap(&[(self.name, 500, 0.0)])
+            match &self.feed {
+                Some((meter, pc)) => meter.tick(&*pc.lock().unwrap(), targets, budget, Instant::now()),
+                None => snap(&[(self.name, 500, 0.0)]),
+            }
         }
         fn stop(&self, row: &Watched, sentence: &str) {
             self.stops.lock().unwrap().push(format!("{}: {sentence}", row.target.name));
@@ -800,6 +825,37 @@ mod tests {
         // ...and the watchdog stops it.
         let tcp = owned(51, 3400);
         assert_eq!(over_socket_cap(&[("s1/term".to_string(), skip.into_iter().collect())], &tcp, programs::SOCKET_CAP), vec![("s1/term".to_string(), 3400)]);
+    }
+
+    /// (minute points kept for `dev`, process tables read) after the run.
+    fn fed(host: &Fake) -> (usize, u32) {
+        let (meter, pc) = host.feed.as_ref().unwrap();
+        (meter.history_range("dev", Range::Day, Instant::now()).len(), pc.lock().unwrap().tables.get())
+    }
+
+    #[tokio::test]
+    async fn the_memory_look_feeds_the_history_once() {
+        let host = feeding(1);
+        tokio::time::timeout(Duration::from_secs(5), run(host.clone(), FAST, SLOW)).await.expect("ends once the row is gone");
+        // One look: one process table, one minute point, nothing stopped.
+        assert_eq!(fed(&host), (1, 1));
+        assert!(host.stops.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_socket_look_does_not() {
+        let host = feeding(2);
+        tokio::time::timeout(Duration::from_secs(5), run(host.clone(), SLOW, FAST)).await.expect("ends once the row is gone");
+        assert_eq!(*host.looks.lock().unwrap(), 2);
+        assert_eq!(fed(&host), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn an_idle_watchdog_feeds_nothing() {
+        let host = feeding(0);
+        tokio::time::timeout(Duration::from_secs(5), run(host.clone(), FAST, FAST)).await.expect("ends at the first look");
+        assert_eq!(fed(&host), (0, 0));
+        assert_eq!((*host.snaps.lock().unwrap(), *host.looks.lock().unwrap()), (0, 0));
     }
 
     #[tokio::test]
