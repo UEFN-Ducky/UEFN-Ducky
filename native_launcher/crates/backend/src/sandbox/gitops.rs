@@ -139,7 +139,7 @@ async fn known_repo(api: &Arc<Api>, repo_path: &str) -> Result<PathBuf, String> 
 }
 
 #[allow(clippy::disallowed_methods)] // called in spawn_blocking
-fn records(sandbox: &Path) -> Vec<Value> {
+pub(crate) fn records(sandbox: &Path) -> Vec<Value> {
     let rows = std::fs::read_to_string(sandbox.join("worktrees.json")).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok());
     rows.and_then(|rows| rows.as_array().cloned()).unwrap_or_default().into_iter().filter(Value::is_object).collect()
 }
