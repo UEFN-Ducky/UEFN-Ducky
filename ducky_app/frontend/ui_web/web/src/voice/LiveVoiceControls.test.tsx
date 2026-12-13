@@ -21,14 +21,23 @@ beforeEach(() => { setLiveVoiceChat("voice", true); mock.progress.error = ""; mo
 afterEach(cleanup);
 
 describe("live voice controls", () => {
-  it("uses icon triggers, keeps accessible labels and offers Windows Speech as default", async () => {
-    render(<LiveVoicePickers voiceId="" speed={1} setVoiceId={vi.fn()} setSpeed={vi.fn()} />);
-    for (const label of ["Listen backend", "Voice", "Talking speed", "Microphone", "Speakers"]) {
-      expect(screen.getByRole("button", { name: label }).textContent).toBe("");
+  it("names and explains every setting and offers Windows Speech as default", async () => {
+    render(<LiveVoicePickers voiceId="" speed={1} setVoiceId={vi.fn()} setSpeed={vi.fn()} setProcessTalk={vi.fn()} />);
+    for (const title of ["Voice model", "Speech to text", "Microphone", "Voice", "Talking speed", "Narration", "Speakers"]) {
+      expect(screen.getByText(title, { selector: ".live-voice-row-title" })).toBeTruthy();
     }
-    expect(screen.getByRole("button", { name: "Voice" }).title).toContain("Windows Speech (default)");
+    expect(screen.getByText(/Windows is free; OpenAI is faster/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Voice" }).textContent).toContain("Windows Speech (default)");
     fireEvent.click(screen.getByRole("button", { name: "Voice" }));
     expect(screen.getByRole("radio", { name: "Windows Speech (default)" })).toBeTruthy();
+  });
+  it("keeps settings in a popup behind the gear, closed by Escape", () => {
+    render(<VoiceOverlay chatId="voice" open onClose={vi.fn()} onBack={vi.fn()} onForward={vi.fn()} onNewest={vi.fn()} setVoiceId={vi.fn()} setSpeed={vi.fn()} />);
+    expect(screen.queryByRole("dialog", { name: "Voice settings" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Voice settings" }));
+    expect(screen.getByRole("dialog", { name: "Voice settings" })).toBeTruthy();
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Voice settings" })).toBeNull();
   });
   it("plays the previous available line when idle", () => {
     const back = vi.fn();

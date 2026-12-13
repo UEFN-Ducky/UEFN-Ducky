@@ -1,8 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { ChoiceDropdown, type ChoiceOption } from "../components/ChoiceDropdown";
 import { ModelSelector } from "../components/ModelSelector";
-import { Icons } from "../icons/Icons";
 import { getApi, isRemote } from "../hooks/usePanelApi";
 import { getCachedModels } from "../hooks/modelsCatalogCache";
 import {
@@ -199,57 +198,79 @@ export function LiveVoicePickers({
 
   return (
     <div className="live-voice-pickers">
+      <div className="live-voice-group-title">You talking</div>
       {showChatModel && setChatModel ? (
-        <div className="live-voice-model">
+        <SettingRow title="Chat model" hint="The model that does the real work in this chat.">
+          <div className="live-voice-model">
+            <ModelSelector
+              selectedModel={chatModel}
+              setSelectedModel={setChatModel}
+              codingAgent={codingAgent}
+              setCodingAgent={setCodingAgent}
+              preserveSelection
+              menuPlacement="top"
+              placeholder="Default model"
+            />
+          </div>
+        </SettingRow>
+      ) : null}
+      <SettingRow title="Voice model" hint="Answers what you say right away. A fast model keeps the talk snappy.">
+        <div className="live-voice-model live-voice-model--voice">
           <ModelSelector
-            selectedModel={chatModel}
-            setSelectedModel={setChatModel}
-            codingAgent={codingAgent}
-            setCodingAgent={setCodingAgent}
+            selectedModel={voiceAgent === "ducky" ? voiceModel.slice(voiceModel.indexOf(":") + 1) : voiceModel}
+            setSelectedModel={setVoiceModel}
+            codingAgent={voiceAgent}
+            setCodingAgent={setVoiceAgent}
+            requireTools={false}
             preserveSelection
             menuPlacement="top"
-            placeholder="Default model"
+            placeholder="Voice: chat's model"
+            uiTarget="live-voice.voice-model"
           />
         </div>
-      ) : null}
-      <div className="live-voice-model live-voice-model--voice" title="Voice model: answers live talk right away">
-        <ModelSelector
-          selectedModel={voiceAgent === "ducky" ? voiceModel.slice(voiceModel.indexOf(":") + 1) : voiceModel}
-          setSelectedModel={setVoiceModel}
-          codingAgent={voiceAgent}
-          setCodingAgent={setVoiceAgent}
-          requireTools={false}
-          preserveSelection
-          menuPlacement="top"
-          placeholder="Voice: chat's model"
-          uiTarget="live-voice.voice-model"
+      </SettingRow>
+      <SettingRow title="Speech to text" hint="Turns your voice into words. Windows is free; OpenAI is faster and more accurate.">
+        <ChoiceDropdown
+          id="live-voice-listen"
+          aria-label="Listen backend"
+          mode="radio"
+          size="compact"
+          placement="top"
+          minWidth={220}
+          value={sttProvider === "openai" ? "openai" : ""}
+          options={listenOptions}
+          onChange={(next) => {
+            const value = normalizeSttProvider(next);
+            setSttProvider(value);
+            void saveVoiceSettings({ sttProvider: value });
+          }}
         />
-      </div>
-      <ChoiceDropdown
-        id="live-voice-listen"
-        icon={<Icons.Headphones />}
-        aria-label="Listen backend"
-        mode="radio"
-        size="compact"
-        placement="top"
-        minWidth={200}
-        value={sttProvider === "openai" ? "openai" : ""}
-        options={listenOptions}
-        onChange={(next) => {
-          const value = normalizeSttProvider(next);
-          setSttProvider(value);
-          void saveVoiceSettings({ sttProvider: value });
-        }}
-      />
-      <div className="live-voice-combo">
+      </SettingRow>
+      <SettingRow title="Microphone" hint="The mic Ducky listens to. Pick another if it doesn't hear you.">
+        <ChoiceDropdown
+          id="live-voice-mic"
+          aria-label="Microphone"
+          mode="radio"
+          size="compact"
+          placement="top"
+          minWidth={220}
+          value={micValue}
+          options={micOptions.length ? micOptions : [{ value: "", label: "Microphone" }]}
+          onChange={(next) => {
+            setMicDeviceId(next);
+            void saveAudioSettings({ micDeviceId: next });
+          }}
+        />
+      </SettingRow>
+      <div className="live-voice-group-title">Ducky talking</div>
+      <SettingRow title="Voice" hint="The voice that reads replies out loud.">
         <ChoiceDropdown
           id="live-voice-picker"
-          icon={<Icons.Speaker />}
           aria-label="Voice"
           mode="radio"
           size="compact"
           placement="top"
-          minWidth={180}
+          minWidth={220}
           value={voiceId}
           options={[
             { value: "", label: isRemote() ? "System speech (default)" : "Windows Speech (default)" },
@@ -257,10 +278,10 @@ export function LiveVoicePickers({
           ]}
           onChange={setVoiceId}
         />
-        <span className="live-voice-combo-split" aria-hidden />
+      </SettingRow>
+      <SettingRow title="Talking speed" hint="How fast Ducky speaks. 1× is normal.">
         <SpeedDropdown
           id="live-voice-speed"
-          icon={<Icons.Clock />}
           aria-label="Talking speed"
           size="compact"
           placement="top"
@@ -268,56 +289,59 @@ export function LiveVoicePickers({
           value={speed || 1}
           onChange={(next) => setSpeed(next || 1)}
         />
-      </div>
+      </SettingRow>
       {setProcessTalk ? (
-        <label className="live-voice-process-talk" title="How much to narrate tools and thinking (0 = mute process talk)">
-          <Icons.Settings />
-          <input
-            type="range"
-            className="live-voice-process-talk-input"
-            min={0}
-            max={1}
-            step={0.05}
-            value={talk}
-            aria-label="Process talk amount"
-            onChange={(e) => setProcessTalk(clampProcessTalk(Number(e.target.value)))}
-            style={{
-              background: `linear-gradient(to right, var(--accent, #3b82f6) ${talkPct}%, color-mix(in srgb, var(--fg) 14%, transparent) ${talkPct}%)`,
-            }}
-          />
-          <span className="live-voice-process-talk-value">{talkPct}%</span>
-        </label>
+        <SettingRow
+          title="Narration"
+          hint="How much Ducky says about what it's doing (tools, thinking). 0% = only the answers."
+        >
+          <label className="live-voice-process-talk">
+            <input
+              type="range"
+              className="live-voice-process-talk-input"
+              min={0}
+              max={1}
+              step={0.05}
+              value={talk}
+              aria-label="Process talk amount"
+              onChange={(e) => setProcessTalk(clampProcessTalk(Number(e.target.value)))}
+              style={{
+                background: `linear-gradient(to right, var(--accent, #3b82f6) ${talkPct}%, color-mix(in srgb, var(--fg) 14%, transparent) ${talkPct}%)`,
+              }}
+            />
+            <span className="live-voice-process-talk-value">{talkPct}%</span>
+          </label>
+        </SettingRow>
       ) : null}
-      <ChoiceDropdown
-        id="live-voice-mic"
-        icon={<Icons.Mic />}
-        aria-label="Microphone"
-        mode="radio"
-        size="compact"
-        placement="top"
-        minWidth={200}
-        value={micValue}
-        options={micOptions.length ? micOptions : [{ value: "", label: "Microphone" }]}
-        onChange={(next) => {
-          setMicDeviceId(next);
-          void saveAudioSettings({ micDeviceId: next });
-        }}
-      />
-      <ChoiceDropdown
-        id="live-voice-output"
-        icon={<Icons.Headphones />}
-        aria-label="Speakers"
-        mode="radio"
-        size="compact"
-        placement="top"
-        minWidth={200}
-        value={outputValue}
-        options={outputOptions.length ? outputOptions : [{ value: "", label: "Speakers" }]}
-        onChange={(next) => {
-          setOutputDeviceId(next);
-          void saveAudioSettings({ outputDeviceId: next });
-        }}
-      />
+      <SettingRow title="Speakers" hint="Where Ducky's voice plays.">
+        <ChoiceDropdown
+          id="live-voice-output"
+          aria-label="Speakers"
+          mode="radio"
+          size="compact"
+          placement="top"
+          minWidth={220}
+          value={outputValue}
+          options={outputOptions.length ? outputOptions : [{ value: "", label: "Speakers" }]}
+          onChange={(next) => {
+            setOutputDeviceId(next);
+            void saveAudioSettings({ outputDeviceId: next });
+          }}
+        />
+      </SettingRow>
+    </div>
+  );
+}
+
+/** One setting: name and a plain-words line on the left, its control on the right. */
+function SettingRow({ title, hint, children }: { title: string; hint: string; children: ReactNode }) {
+  return (
+    <div className="live-voice-row">
+      <div className="live-voice-row-text">
+        <span className="live-voice-row-title">{title}</span>
+        <span className="live-voice-row-hint">{hint}</span>
+      </div>
+      <div className="live-voice-row-control">{children}</div>
     </div>
   );
 }

@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 
 import { Icons } from "../icons/Icons";
 import { getApi } from "../hooks/usePanelApi";
@@ -113,6 +114,42 @@ export function VoiceOverlay({
   }, [chatId]);
 
   useEffect(() => ttsEngine.onProgress(setTts), []);
+
+  // Voice settings live in a popup, not a row of unlabeled chips.
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const settingsRef = useRef<HTMLDivElement>(null);
+  const settingsBtnRef = useRef<HTMLButtonElement>(null);
+  const [settingsPos, setSettingsPos] = useState<{ left: number; bottom: number } | null>(null);
+  useLayoutEffect(() => {
+    if (!settingsOpen) return;
+    const place = () => {
+      const r = settingsBtnRef.current?.getBoundingClientRect();
+      if (!r) return;
+      const width = Math.min(420, window.innerWidth - 16);
+      const left = Math.max(8, Math.min(r.right - width, window.innerWidth - width - 8));
+      setSettingsPos({ left, bottom: window.innerHeight - r.top + 8 });
+    };
+    place();
+    window.addEventListener("resize", place);
+    return () => window.removeEventListener("resize", place);
+  }, [settingsOpen]);
+  useEffect(() => {
+    if (!settingsOpen) return;
+    const onDown = (e: MouseEvent) => {
+      const t = e.target as Node;
+      if (settingsRef.current?.contains(t) || settingsBtnRef.current?.contains(t)) return;
+      setSettingsOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setSettingsOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [settingsOpen]);
 
   // "Mute all audio" silences every reply; the panel kept saying "Speaking…" with no sound.
   const [soundMuted, setSoundMuted] = useState<boolean>(() => isAudioMuted());
@@ -265,6 +302,20 @@ export function VoiceOverlay({
                 {micMuted ? <Icons.MicOff /> : <Icons.Mic />}
               </button>
             ) : null}
+            {pickers ? (
+              <button
+                ref={settingsBtnRef}
+                type="button"
+                className={`voice-btn voice-btn--tiny${settingsOpen ? " is-on" : ""}`}
+                aria-expanded={settingsOpen}
+                aria-haspopup="dialog"
+                title="Voice settings"
+                aria-label="Voice settings"
+                onClick={() => setSettingsOpen((v) => !v)}
+              >
+                <Icons.Settings />
+              </button>
+            ) : null}
             {setAutoSend ? (
               <button
                 type="button"
@@ -312,8 +363,26 @@ export function VoiceOverlay({
             ) : null}
           </div>
         ) : null}
-        {pickers && setVoiceId && setSpeed ? (
-          <div className="voice-overlay-controls">
+        {pickers && settingsOpen && settingsPos && setVoiceId && setSpeed ? createPortal(
+          <div
+            ref={settingsRef}
+            className="voice-settings-pop"
+            role="dialog"
+            aria-label="Voice settings"
+            style={{ left: settingsPos.left, bottom: settingsPos.bottom }}
+          >
+            <div className="voice-settings-pop-head">
+              <span>Voice settings</span>
+              <button
+                type="button"
+                className="voice-btn voice-btn--tiny"
+                aria-label="Close voice settings"
+                onClick={() => setSettingsOpen(false)}
+              >
+                <Icons.Close />
+              </button>
+            </div>
+            <div className="voice-settings-pop-sub">Changes apply right away, even mid-conversation.</div>
             <LiveVoicePickers
               voiceId={voiceId}
               speed={speed}
@@ -327,7 +396,8 @@ export function VoiceOverlay({
               setCodingAgent={setCodingAgent}
               showChatModel={showChatModel}
             />
-          </div>
+          </div>,
+          document.body,
         ) : null}
       </div>
     </div>

@@ -980,18 +980,67 @@
 
 .live-voice-pickers {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
+  flex-direction: column;
+  gap: 2px;
   min-width: 0;
 }
 
-.live-voice-pickers .choice-dropdown--icon,
-.live-voice-pickers .choice-dropdown--icon .choice-dropdown-trigger {
-  width: 32px;
-  min-width: 32px;
-  height: 30px;
-  padding: 0;
+.live-voice-group-title {
+  margin: 10px 0 2px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.live-voice-group-title:first-child {
+  margin-top: 0;
+}
+
+/* One setting: what it is on the left, its control on the right. */
+.live-voice-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 8px;
+  margin: 0 -8px;
+  border-radius: 8px;
+}
+
+.live-voice-row:hover {
+  background: color-mix(in srgb, var(--fg) 4%, transparent);
+}
+
+.live-voice-row-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.live-voice-row-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.live-voice-row-hint {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--muted);
+}
+
+.live-voice-row-control {
+  flex-shrink: 0;
+  max-width: 190px;
+}
+
+.live-voice-row-control .choice-dropdown,
+.live-voice-row-control .choice-dropdown-trigger {
+  max-width: 190px;
 }
 
 .live-voice-model {
