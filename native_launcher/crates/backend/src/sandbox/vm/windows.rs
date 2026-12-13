@@ -1,8 +1,11 @@
-//! Ducky's Podman machine on Windows (S6.2): one rootless WSL machine kept apart from the
-//! person's own Podman (private profile and data folders, S1.3 step 2), created once with
-//! its limits, mounting only the sandboxes folder when that works (S1.3 step 6).
-//! The WSL distro shows as `podman-uefn-ducky` in `wsl -l`.
+//! Ducky's Podman machine on Windows (S6.2, S6.2b): one rootless WSL machine kept apart from
+//! the person's own Podman (private profile and data folders, S1.3 step 2), named once per
+//! install, created with its limits, mounting only the sandboxes folder when that verifies
+//! (S1.3 step 6) and with the PC's own addresses rejected inside it (S1.3 step 5).
+//! The WSL distro shows as `podman-<name>` in `wsl -l`. The machine is driven only through
+//! `podman machine ssh`: running commands in the distro directly dropped Podman's socket.
 
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -11,20 +14,43 @@ use serde_json::{json, Value};
 
 use super::super::{paths, runtimes, wsl};
 
-/// Global names (the pipe and the WSL distro are `podman-<name>`), so one Ducky-only name.
-pub const MACHINE: &str = "uefn-ducky";
 pub const CPUS: u32 = 2;
 pub const MEMORY_MB: u32 = 2048;
 pub const DISK_GB: u32 = 20;
-/// Marker files in [`data_dir`]: the machine exists / the one-folder step has run.
+/// S1.3: the first `init --now` took 150 s.
+const INIT_SECONDS: u64 = 600;
+/// Files in [`data_dir`]: this install's machine name / the machine exists / drives hidden.
+const NAME: &str = "machine-name";
 const READY: &str = "machine-ready";
 const MOUNTS: &str = "mounts";
+const ONE_FOLDER: &str = "one-folder";
+
+pub const NEEDS_OPENSSH: &str = "Ducky's Podman machine needs Windows' OpenSSH client (ssh-keygen). Add it in Settings > System > Optional features > OpenSSH Client.";
 
 static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The machine's private home, data and temp; outside the sandboxes folder it mounts.
 pub fn data_dir() -> PathBuf {
     crate::app_data_dir().join("vm").join("podman")
+}
+
+/// This install's machine name, made once and kept in `data`: the pipe and the WSL distro
+/// (`podman-<name>`) are global, so two installs on one PC must not share it.
+#[allow(clippy::disallowed_methods)] // a small file, called from spawn_blocking or tests
+pub fn machine_name(data: &Path) -> String {
+    let file = data.join(NAME);
+    let valid = |name: &str| name.starts_with("uefn-ducky-") && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if let Ok(kept) = std::fs::read_to_string(&file) {
+        let kept = kept.trim();
+        if valid(kept) {
+            return kept.to_string();
+        }
+    }
+    let id: String = crate::api::uuid4().chars().filter(char::is_ascii_hexdigit).take(8).collect::<String>().to_ascii_lowercase();
+    let name = format!("uefn-ducky-{id}");
+    let _ = std::fs::create_dir_all(data);
+    let _ = std::fs::write(&file, &name);
+    name
 }
 
 /// `machine init` arguments: rootless (never `--rootful`), with the machine's own limits.
@@ -37,11 +63,28 @@ pub fn init_args(name: &str) -> Vec<String> {
     args
 }
 
+fn system32() -> PathBuf {
+    std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| r"C:\Windows".into()).join("System32")
+}
+
+/// What `machine init` needs on PATH that this PC lacks, as its reason.
+#[allow(clippy::disallowed_methods)] // two stats
+pub fn missing_tool(system: &Path) -> Option<&'static str> {
+    if !system.join("wsl.exe").is_file() {
+        return Some(wsl::NEEDS_WSL);
+    }
+    if !system.join("OpenSSH").join("ssh-keygen.exe").is_file() {
+        return Some(NEEDS_OPENSSH);
+    }
+    None
+}
+
 /// Podman's environment: `XDG_CONFIG_HOME` is ignored on Windows, so the whole profile moves;
 /// `ssh-keygen` (OpenSSH) and `wsl.exe` (System32) must be on PATH for `machine init`.
 pub fn machine_env(data: &Path, podman_bin: &Path) -> Vec<(String, String)> {
-    let system = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| r"C:\Windows".into()).join("System32");
-    let path = std::env::join_paths([podman_bin.to_path_buf(), system.join("OpenSSH"), system.clone()].into_iter().chain(std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default()))
+    let system = system32();
+    let inherited = std::env::var_os("PATH").map(|path| std::env::split_paths(&path).collect::<Vec<_>>()).unwrap_or_default();
+    let path = std::env::join_paths([podman_bin.to_path_buf(), system.join("OpenSSH"), system].into_iter().chain(inherited))
         .map(|joined| joined.to_string_lossy().into_owned())
         .unwrap_or_default();
     let at = |sub: &str| data.join(sub).to_string_lossy().into_owned();
@@ -61,9 +104,63 @@ pub fn machine_exists() -> bool {
     data_dir().join(READY).is_file()
 }
 
+/// The one-folder check passed only when it printed its token.
+pub fn drives_hidden(check: &Result<String, String>) -> bool {
+    check.as_ref().is_ok_and(|said| said.contains("ducky-one-folder"))
+}
+
+/// Root script: an nftables table that rejects the WSL gateway (but its DNS) and each of the
+/// PC's own addresses, for the machine and its containers. Rebuilt on every run (it does not
+/// survive a machine restart). Prints `ducky-host-blocked` when in place.
+pub fn host_block_script(pc: &[IpAddr]) -> String {
+    let mut v4: Vec<String> = Vec::new();
+    let mut v6: Vec<String> = Vec::new();
+    for addr in pc.iter().filter(|addr| !addr.is_loopback() && !addr.is_unspecified()) {
+        match addr {
+            IpAddr::V4(a) => v4.push(a.to_string()),
+            IpAddr::V6(a) => v6.push(a.to_string()),
+        }
+    }
+    let mut rules = String::from(
+        "set -e; gw=$(ip -4 route show default | awk '{print $3; exit}'); nft delete table inet ducky_host 2>/dev/null || true; \
+         nft add table inet ducky_host; \
+         nft add chain inet ducky_host out '{ type filter hook output priority 0; }'; \
+         nft add chain inet ducky_host fwd '{ type filter hook forward priority 0; }'; \
+         for c in out fwd; do if [ -n \"$gw\" ]; then nft add rule inet ducky_host $c ip daddr $gw meta l4proto '{ tcp, udp }' th dport 53 accept; \
+         nft add rule inet ducky_host $c ip daddr $gw reject; fi; ",
+    );
+    for a in &v4 {
+        rules.push_str(&format!("nft add rule inet ducky_host $c ip daddr {a} reject; "));
+    }
+    for a in &v6 {
+        rules.push_str(&format!("nft add rule inet ducky_host $c ip6 daddr {a} reject; "));
+    }
+    rules.push_str("done; echo ducky-host-blocked");
+    rules
+}
+
+/// The PC's own addresses (every adapter, the WSL one included).
+async fn pc_addresses() -> Vec<IpAddr> {
+    let mut command = tokio::process::Command::new(system32().join("WindowsPowerShell").join("v1.0").join("powershell.exe"));
+    command
+        .args(["-NoProfile", "-NonInteractive", "-Command", "(Get-NetIPAddress).IPAddress"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    match tokio::time::timeout(Duration::from_secs(30), command.output()).await {
+        // ponytail: `%zone` suffixes (link-local v6) don't parse and are skipped; containers can't route to them anyway
+        Ok(Ok(out)) => String::from_utf8_lossy(&out.stdout).lines().filter_map(|line| line.trim().parse().ok()).collect(),
+        _ => Vec::new(),
+    }
+}
+
 struct Podman {
     exe: PathBuf,
     env: Vec<(String, String)>,
+    name: String,
 }
 
 impl Podman {
@@ -86,47 +183,57 @@ impl Podman {
         }
     }
 
-    async fn root_sh(&self, script: &str) -> Result<String, String> {
-        let args = ["machine", "ssh", MACHINE, "sudo", "sh", "-c", script].map(String::from);
+    fn machine(&self, verb: &str) -> Vec<String> {
+        vec!["machine".into(), verb.into(), self.name.clone()]
+    }
+
+    /// A shell command in the machine, always through `podman machine ssh`.
+    async fn sh(&self, root: bool, script: &str) -> Result<String, String> {
+        let mut args = self.machine("ssh");
+        if root {
+            args.push("sudo".into());
+        }
+        args.extend(["sh".into(), "-c".into(), script.into()]);
         self.run(&args, 120).await
     }
 
-    async fn restart(&self) -> Result<(), String> {
-        self.run(&["machine".into(), "stop".into(), MACHINE.into()], 180).await?;
-        self.start().await
-    }
-
     async fn start(&self) -> Result<(), String> {
-        match self.run(&["machine".into(), "start".into(), MACHINE.into()], 600).await {
+        match self.run(&self.machine("start"), INIT_SECONDS).await {
             Err(error) if !error.contains("already running") => Err(error),
             _ => Ok(()),
         }
     }
+
+    async fn restart(&self) -> Result<(), String> {
+        self.run(&self.machine("stop"), 180).await?;
+        self.start().await
+    }
 }
 
 /// Turn the automount of every drive off and mount only `root`; if the check after the
-/// restart fails, put automount back. Returns "one-folder" or "automount".
-async fn mount_one_folder(podman: &Podman, root: &Path) -> String {
+/// restart fails, put automount back. True when the drives are hidden.
+async fn mount_one_folder(podman: &Podman, root: &Path) -> bool {
     let (Some(script), Some(check)) = (wsl::one_folder_script(root), wsl::check_script(root)) else {
-        return "automount".into();
+        return false;
     };
-    if podman.root_sh(&script).await.is_ok() && podman.restart().await.is_ok() {
-        let shell = ["machine", "ssh", MACHINE, "sh", "-c", check.as_str()].map(String::from);
-        if podman.run(&shell, 60).await.is_ok_and(|said| said.contains("ducky-one-folder")) {
-            return "one-folder".into();
-        }
+    if podman.sh(true, &script).await.is_ok() && podman.restart().await.is_ok() && drives_hidden(&podman.sh(false, &check).await) {
+        return true;
     }
-    let _ = podman.root_sh(wsl::RESTORE_SCRIPT).await;
+    let _ = podman.sh(true, wsl::RESTORE_SCRIPT).await;
     let _ = podman.restart().await;
-    "automount".into()
+    false
 }
 
-/// S6.2: Podman's zip, then Ducky's machine (created once, started when stopped). Answers
-/// like `runtimes::setup`; without WSL 2 it answers S8.5's reason and tries nothing.
+/// S6.2: Podman's zip, then Ducky's machine (created once, started when stopped), drives
+/// hidden once, host addresses rejected every time. Answers like `runtimes::setup` plus
+/// `drives_hidden` and `host_blocked`; without WSL 2 it answers S8.5's reason and tries nothing.
 pub async fn ensure_ready() -> Value {
     let _held = LOCK.lock().await;
     if let Err(reason) = wsl::gate(wsl::wsl2_ready().await) {
         return json!({"ok": false, "runtime": "podman", "error": reason, "fix": "wsl --install"});
+    }
+    if let Some(reason) = missing_tool(&system32()) {
+        return json!({"ok": false, "runtime": "podman", "error": reason});
     }
     let zip = runtimes::setup_pinned("podman").await;
     if zip["ok"] != true {
@@ -137,22 +244,28 @@ pub async fn ensure_ready() -> Value {
     for sub in ["home", "data", "temp"] {
         let _ = tokio::fs::create_dir_all(data.join(sub)).await;
     }
-    let podman = Podman { exe: bin.join("podman.exe"), env: machine_env(&data, &bin) };
-    let made = podman.run(&["machine".into(), "inspect".into(), MACHINE.into()], 60).await.is_ok();
-    let up = if made { podman.start().await } else { podman.run(&init_args(MACHINE), 900).await.map(|_| ()) };
+    let at = data.clone();
+    let name = tokio::task::spawn_blocking(move || machine_name(&at)).await.unwrap_or_default();
+    let podman = Podman { exe: bin.join("podman.exe"), env: machine_env(&data, &bin), name };
+    let made = podman.run(&podman.machine("inspect"), 60).await.is_ok();
+    let up = if made { podman.start().await } else { podman.run(&init_args(&podman.name), INIT_SECONDS).await.map(|_| ()) };
     if let Err(error) = up {
         return json!({"ok": false, "runtime": "podman", "error": format!("Setting up Ducky's Podman machine failed: {error}")});
     }
-    let mounts = match tokio::fs::read_to_string(data.join(MOUNTS)).await {
-        Ok(done) => done.trim().to_string(),
+    let hidden = match tokio::fs::read_to_string(data.join(MOUNTS)).await {
+        Ok(done) => done.trim() == ONE_FOLDER,
         Err(_) => {
-            let chosen = mount_one_folder(&podman, &paths::root()).await;
-            let _ = tokio::fs::write(data.join(MOUNTS), &chosen).await;
-            chosen
+            let hidden = mount_one_folder(&podman, &paths::root()).await;
+            let _ = tokio::fs::write(data.join(MOUNTS), if hidden { ONE_FOLDER } else { "automount" }).await;
+            hidden
         }
     };
-    let _ = tokio::fs::write(data.join(READY), MACHINE).await;
-    json!({"ok": true, "runtime": "podman", "path": podman.exe.to_string_lossy(), "version": wsl::PODMAN_VERSION, "machine": MACHINE, "mounts": mounts, "already": made})
+    let blocked = podman.sh(true, &host_block_script(&pc_addresses().await)).await.is_ok_and(|said| said.contains("ducky-host-blocked"));
+    let _ = tokio::fs::write(data.join(READY), &podman.name).await;
+    json!({
+        "ok": true, "runtime": "podman", "path": podman.exe.to_string_lossy(), "version": wsl::PODMAN_VERSION,
+        "machine": podman.name, "drives_hidden": hidden, "host_blocked": blocked, "already": made,
+    })
 }
 
 /// S6.2's name for the same step: the zip, then the machine.
@@ -161,25 +274,81 @@ pub async fn setup_windows() -> Value {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 
+    fn scratch() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ducky-vmwin-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn machine_init_is_rootless_with_its_limits() {
-        let args = init_args(MACHINE);
-        assert_eq!(args, ["machine", "init", "uefn-ducky", "--now", "--cpus", "2", "--memory", "2048", "--disk-size", "20"]);
+        let args = init_args("uefn-ducky-1a2b3c4d");
+        assert_eq!(args, ["machine", "init", "uefn-ducky-1a2b3c4d", "--now", "--cpus", "2", "--memory", "2048", "--disk-size", "20"]);
         assert!(!args.iter().any(|arg| arg.contains("rootful") || arg.contains("privileged") || arg.starts_with("-v") || arg == "--volume"));
     }
 
     #[test]
-    fn the_machine_lives_in_a_private_profile_outside_the_sandboxes() {
+    fn podman_gets_a_private_profile() {
         let data = data_dir();
         assert!(!paths::is_inside(&data, &paths::root()));
         let env = machine_env(&data, Path::new(r"C:\tools\podman\usr\bin"));
         let get = |key: &str| env.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()).unwrap();
-        assert_eq!(get("USERPROFILE"), data.join("home").to_string_lossy());
-        assert_eq!(get("XDG_DATA_HOME"), data.join("data").to_string_lossy());
+        for (key, sub) in [("USERPROFILE", "home"), ("HOME", "home"), ("XDG_DATA_HOME", "data"), ("TEMP", "temp")] {
+            assert_eq!(get(key), data.join(sub).to_string_lossy(), "{key}");
+        }
         assert!(get("PATH").contains("OpenSSH") && get("PATH").starts_with(r"C:\tools\podman\usr\bin"));
+        let system = scratch();
+        assert_eq!(missing_tool(&system), Some(wsl::NEEDS_WSL));
+        std::fs::write(system.join("wsl.exe"), "").unwrap();
+        assert_eq!(missing_tool(&system), Some(NEEDS_OPENSSH));
+        std::fs::create_dir_all(system.join("OpenSSH")).unwrap();
+        std::fs::write(system.join("OpenSSH").join("ssh-keygen.exe"), "").unwrap();
+        assert_eq!(missing_tool(&system), None);
+        let _ = std::fs::remove_dir_all(system);
+    }
+
+    #[test]
+    fn the_machine_name_is_unique_per_install() {
+        let (one, two) = (scratch(), scratch());
+        let first = machine_name(&one);
+        assert!(first.starts_with("uefn-ducky-") && first.len() == "uefn-ducky-".len() + 8, "{first}");
+        assert_eq!(machine_name(&one), first, "kept once made");
+        assert_ne!(machine_name(&two), first);
+        std::fs::write(one.join(NAME), "Bad Name; rm").unwrap();
+        assert!(machine_name(&one).starts_with("uefn-ducky-"));
+        let _ = (std::fs::remove_dir_all(one), std::fs::remove_dir_all(two));
+    }
+
+    #[test]
+    fn drives_hidden_is_false_when_the_check_fails() {
+        assert!(drives_hidden(&Ok("ducky-one-folder\n".into())));
+        assert!(!drives_hidden(&Ok(String::new())));
+        assert!(!drives_hidden(&Err("podman machine: exit 1".into())));
+    }
+
+    #[test]
+    fn host_addresses_are_rejected() {
+        let pc: Vec<IpAddr> = ["192.168.86.231", "172.27.240.1", "127.0.0.1", "0.0.0.0", "fd00::5"].iter().map(|a| a.parse().unwrap()).collect();
+        let script = host_block_script(&pc);
+        assert!(script.contains("ip daddr 192.168.86.231 reject") && script.contains("ip daddr 172.27.240.1 reject"));
+        assert!(script.contains("ip6 daddr fd00::5 reject"));
+        assert!(script.contains("ip daddr $gw reject") && script.contains("th dport 53 accept"));
+        assert!(!script.contains("127.0.0.1") && !script.contains("0.0.0.0"));
+        assert!(script.contains("hook output") && script.contains("hook forward") && script.ends_with("echo ducky-host-blocked"));
+    }
+
+    #[test]
+    fn wsl_exec_is_never_used() {
+        let exec = ["--", "exec"].concat();
+        let distro = ["\"-", "d\""].concat();
+        for source in [include_str!("windows.rs"), include_str!("../wsl.rs")] {
+            assert!(!source.contains(&exec) && !source.contains(&distro));
+        }
+        assert!(include_str!("windows.rs").contains("self.machine(\"ssh\")"));
     }
 
     #[tokio::test]
