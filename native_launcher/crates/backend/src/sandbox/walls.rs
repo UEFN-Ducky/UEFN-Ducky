@@ -330,9 +330,9 @@ pub fn rules(owner: &str) -> Result<Policy, String> {
     let path: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
     // ponytail: no `found` folders (MXC's available_tools_policy) yet; PATH and known homes cover the usual toolchains.
     let tools = toolchains::toolchain_grants(os, &path, &profile, &[], &[super::paths::root()], |p| p.exists());
-    // ponytail: `sandbox/local_servers.rs` is not a declared module yet, so the person's Allow
-    // can't be read: Windows loopback stays closed (the stricter side) until it is.
-    rules_in(os, &sandbox, &profile.home, &tools, owner, false, git::git_paths(&sandbox))
+    // The person's Allow is the only switch (the same read as the badge, `sandbox::native_walls`).
+    let local_servers = super::local_servers::allowed(owner);
+    rules_in(os, &sandbox, &profile.home, &tools, owner, local_servers, git::git_paths(&sandbox))
 }
 
 /// [`rules`] with every input given: the OS branch, plus that sandbox's git grants. The build
@@ -718,6 +718,31 @@ mod tests {
         let source = include_str!("walls.rs");
         for hook in ["wrapper::connect_rules(rules)", "programs::connect_walls(", "mcp_session::connect_walls(", "relay::connect_walls(", "manager::connect_walls("] {
             assert!(source.contains(hook), "connect() misses {hook}");
+        }
+    }
+
+    fn allow_rules(os: Os, allowed: bool) -> Policy {
+        let sandbox = super::super::paths::root().join("walls-allow-chat");
+        let home = PathBuf::from(if cfg!(windows) { r"C:\Users\p" } else { "/home/p" });
+        rules_in(os, &sandbox, &home, &[], "walls-allow-chat", allowed, git::GitPaths::default()).unwrap()
+    }
+
+    #[test]
+    fn an_allowed_sandbox_gets_open_loopback_on_windows() {
+        assert_eq!(allow_rules(Os::Windows, true).loopback, Loopback::Open);
+    }
+
+    #[test]
+    fn a_sandbox_nobody_allowed_keeps_loopback_closed() {
+        assert_eq!(allow_rules(Os::Windows, false).loopback, Loopback::Closed);
+        // `rules` reads only the person's Allow: a chat with no entry stays closed.
+        assert!(!super::super::local_servers::allowed("walls-nobody-allowed-this"));
+    }
+
+    #[test]
+    fn the_allow_changes_nothing_on_macos_or_linux() {
+        for os in [Os::Mac, Os::Linux] {
+            assert_eq!(allow_rules(os, true), allow_rules(os, false), "{os:?}");
         }
     }
 
