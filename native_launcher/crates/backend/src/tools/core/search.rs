@@ -329,9 +329,10 @@ fn git_argv(args: &[&str]) -> Vec<String> {
     ["-c", "core.quotepath=off", "--no-pager"].iter().chain(args).map(|a| a.to_string()).collect()
 }
 
-/// git in `cwd`, inside the walls when `cwd` is a sandbox folder; Err = refused with the fix.
+/// git in `cwd`, inside the walls when `cwd` is a sandbox folder (in its box for a VM
+/// sandbox); Err = refused with the fix.
 fn git_command(args: &[&str], cwd: &Path) -> Result<Command, String> {
-    let mut command = crate::sandbox::walls::wrapper::command("git", &git_argv(args), cwd)?;
+    let mut command = crate::sandbox::walls::git_command::command("git", &git_argv(args), cwd, &[])?;
     command
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
@@ -419,7 +420,13 @@ fn git_ok(args: &[&str], cwd: &Path, timeout: Duration) -> Option<(i32, Vec<u8>)
 
 /// `_git_scope`: (work tree root, `start` relative to it) when git can list `start`.
 fn git_scope(start: &Path, policy: &IgnorePolicy) -> Option<(PathBuf, String)> {
-    if policy.strict {
+    git_scope_in(start, policy, crate::sandbox::walls::git_command::skips_git_at)
+}
+
+/// [`git_scope`] with `skips_git` deciding a VM sandbox folder: the file walker reads its
+/// mounted folder directly, git never starts there.
+fn git_scope_in(start: &Path, policy: &IgnorePolicy, skips_git: impl Fn(&Path) -> bool) -> Option<(PathBuf, String)> {
+    if policy.strict || skips_git(start) {
         return None;
     }
     let mut top = normpath(if start.is_dir() { start } else { start.parent()? });
@@ -1018,6 +1025,17 @@ mod tests {
             assert_eq!(wrapper::wrapped_for(Path::new("ducky"), &argv(), "", &Level::Native("test"), |_| Ok(policy())), Ok(None));
             let cmd = super::super::git_command(&["ls-files"], &std::env::temp_dir()).unwrap();
             assert_eq!(cmd.get_program(), "git");
+        }
+
+        #[test]
+        fn search_in_a_vm_sandbox_uses_the_file_walker() {
+            let top = std::env::temp_dir().join(format!("ducky-search-vm-{}", std::process::id()));
+            std::fs::create_dir_all(top.join(".git")).unwrap();
+            let policy = crate::files::ignore::IgnorePolicy::default();
+            assert_eq!(super::super::git_scope_in(&top, &policy, |_| true), None, "a VM sandbox folder never starts git");
+            let (found, rel) = super::super::git_scope_in(&top, &policy, |_| false).expect("a repo elsewhere keeps git");
+            assert_eq!((found.file_name(), rel.as_str()), (top.file_name(), ""));
+            let _ = std::fs::remove_dir_all(&top);
         }
     }
 

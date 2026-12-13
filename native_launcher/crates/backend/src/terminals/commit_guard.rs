@@ -186,6 +186,9 @@ pub fn scratch_refusal(command: &str, cwd: &Path, sandboxes: &Path) -> String {
     String::new()
 }
 
+/// Where [`git_argv`] puts the `-C` folder: a PC path the VM box maps to its own.
+const ROOT_AT: usize = 1;
+
 fn git_argv(cwd: &Path, args: &[&str]) -> Vec<String> {
     ["-C".to_string(), cwd.to_string_lossy().into_owned()].into_iter().chain(args.iter().map(|a| a.to_string())).collect()
 }
@@ -194,7 +197,7 @@ fn git_argv(cwd: &Path, args: &[&str]) -> Vec<String> {
 /// refused because `cwd` is a sandbox folder with no walls (inside the walls otherwise).
 async fn git(cwd: &Path, args: &[&str]) -> String {
     let (argv, at) = (git_argv(cwd, args), cwd.to_path_buf());
-    let Ok(Ok(mut command)) = tokio::task::spawn_blocking(move || crate::sandbox::walls::wrapper::tokio_command("git", &argv, &at)).await else {
+    let Ok(Ok(mut command)) = tokio::task::spawn_blocking(move || crate::sandbox::walls::git_command::tokio_command("git", &argv, &at, &[ROOT_AT])).await else {
         return String::new();
     };
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
@@ -407,6 +410,13 @@ mod tests {
             assert_eq!(wrapper::wrapped_for(Path::new("ducky"), &argv(), "", &Level::Native("test"), |_| Ok(policy())), Ok(None));
             let cmd = wrapper::command("git", &argv()[1..], &std::env::temp_dir()).unwrap();
             assert_eq!(cmd.get_program(), "git");
+        }
+
+        #[test]
+        fn the_dash_c_folder_is_a_host_path_the_box_maps() {
+            let argv = super::super::git_argv(Path::new("/sbx/work/repo"), &["status"]);
+            let at = super::super::ROOT_AT;
+            assert_eq!((argv[at - 1].as_str(), argv[at].as_str()), ("-C", "/sbx/work/repo"));
         }
     }
 

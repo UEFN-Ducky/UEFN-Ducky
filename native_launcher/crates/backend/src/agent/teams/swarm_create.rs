@@ -354,14 +354,22 @@ fn plan_repo(plan: &Value, roots: &[String]) -> String {
     String::new()
 }
 
+/// Where [`ls_files_argv`] puts the `-C` repo: a PC path the VM box maps to its own.
+const ROOT_AT: usize = 1;
+
+fn ls_files_argv(repo: &str) -> Vec<String> {
+    vec!["-C".to_string(), repo.to_string(), "ls-files".to_string()]
+}
+
 /// `repo_file_list`: the repo's `git ls-files`; None when it is no git checkout.
 async fn repo_file_list(repo: &str) -> Option<Vec<String>> {
     if repo.is_empty() || !tokio::fs::metadata(repo).await.is_ok_and(|m| m.is_dir()) {
         return None;
     }
-    // Inside the walls when the repo is a sandbox folder; refused there without walls.
-    let (argv, at) = (vec!["-C".to_string(), repo.to_string(), "ls-files".to_string()], std::path::PathBuf::from(repo));
-    let mut command = tokio::task::spawn_blocking(move || crate::sandbox::walls::wrapper::tokio_command("git", &argv, &at)).await.ok()?.ok()?;
+    // Inside the walls (its box for a VM sandbox) when the repo is a sandbox folder; refused
+    // there without walls.
+    let (argv, at) = (ls_files_argv(repo), std::path::PathBuf::from(repo));
+    let mut command = tokio::task::spawn_blocking(move || crate::sandbox::walls::git_command::tokio_command("git", &argv, &at, &[ROOT_AT])).await.ok()?.ok()?;
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
@@ -1382,6 +1390,12 @@ pub(super) async fn swarm_create(args: &Value, who: &Value) -> Out {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_dash_c_repo_is_a_host_path_the_box_maps() {
+        let argv = ls_files_argv("/sbx/work/repo");
+        assert_eq!((argv[ROOT_AT - 1].as_str(), argv[ROOT_AT].as_str()), ("-C", "/sbx/work/repo"));
+    }
 
     fn plan() -> Value {
         json!({"id": "p", "title": "Ship", "chat_id": "lead", "nodes": [

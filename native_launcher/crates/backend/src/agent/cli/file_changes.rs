@@ -304,12 +304,18 @@ fn git_argv(root: &Path, args: &[&str], optional_locks: bool) -> Vec<String> {
     argv
 }
 
+/// Where [`git_argv`] puts the `-C` root: a PC path the VM box maps to its own.
+fn root_at(optional_locks: bool) -> usize {
+    if optional_locks { 1 } else { 2 }
+}
+
 /// `git --no-optional-locks -C <root> <args>`: stdout, Err when it fails or takes over 15 s.
 /// `check`: a non-zero exit is an error (`check=True`). In a sandbox folder git runs inside
 /// the walls, or is refused with the fix.
 #[allow(clippy::disallowed_methods)] // blocking by design: see the module doc
 fn git_raw(root: &Path, args: &[&str], stdin: Option<Vec<u8>>, check: bool, optional_locks: bool) -> Result<Vec<u8>, String> {
-    let mut command = crate::sandbox::walls::wrapper::command("git", &git_argv(root, args, optional_locks), root)?;
+    let argv = git_argv(root, args, optional_locks);
+    let mut command = crate::sandbox::walls::git_command::command("git", &argv, root, &[root_at(optional_locks)])?;
     command.stdout(Stdio::piped()).stderr(Stdio::null());
     command.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
     #[cfg(windows)]
@@ -1092,6 +1098,15 @@ mod tests {
             assert_eq!(wrapper::wrapped_for(Path::new("ducky"), &argv(), "", &Level::Native("test"), |_| Ok(policy())), Ok(None));
             let cmd = wrapper::command("git", &argv()[1..], &std::env::temp_dir()).unwrap();
             assert_eq!(cmd.get_program(), "git");
+        }
+
+        #[test]
+        fn the_dash_c_root_is_a_host_path_the_box_maps() {
+            for locks in [false, true] {
+                let argv = super::super::git_argv(Path::new("/sbx/work/repo"), &["status"], locks);
+                let at = super::super::root_at(locks);
+                assert_eq!((argv[at - 1].as_str(), argv[at].as_str()), ("-C", "/sbx/work/repo"));
+            }
         }
     }
 
