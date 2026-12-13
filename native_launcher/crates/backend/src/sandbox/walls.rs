@@ -20,6 +20,7 @@ pub mod bwrap; // the AppImage's bubblewrap first on MXC's PATH (S5.3)
 pub mod denials; // what a traced run's walls denied (S3.9)
 pub mod environment; // secrets out of the walled child's environment (S2.7)
 pub mod git; // a sandbox's worktree grants (S3.2)
+pub mod git_command; // Ducky's own git in a sandbox folder, walled or in the VM box (S3.8, S6.10)
 pub mod handles; // only stdio passes into the walls (S2.10)
 pub mod helper; // the `sandbox-exec` helper (S2.3)
 pub mod level; // this machine's level and its self-test (S2.2)
@@ -369,8 +370,8 @@ pub fn rules_in(
 
 // ---- connecting the walls at startup -------------------------------------------------------
 
-/// Answered for a terminal when the walls live in the VM but no VM box starter is connected.
-pub const NO_VM_BOX: &str = "Ducky's Linux VM can't start this sandbox's terminal yet; sandbox runs are refused.";
+/// Answered for a terminal or git when the walls live in the VM but no box starter is connected.
+pub const NO_VM_BOX: &str = "Ducky's Linux VM can't start this sandbox's box yet; sandbox runs are refused.";
 
 /// Plug the walls into everything that starts a program in a sandbox folder. Call once at
 /// startup, before any sandbox call; a second call changes nothing.
@@ -384,6 +385,8 @@ pub fn connect() {
         wrap: terminal_wrap,
         vm_box: no_vm_box,
     });
+    // The same box starter for git as for terminals.
+    git_command::connect_vm_box(no_vm_box);
 }
 
 fn this_level() -> Level {
@@ -416,8 +419,10 @@ fn terminal_wrap(workdir: &Path, argv: &[String], env_keep: &[String]) -> Result
     wrapper::for_path(workdir)?.map(|w| w.wrap(argv, env_keep, None, false)).ok_or_else(|| wrapper::NO_RULES.to_string())
 }
 
-// ponytail: refuses until the VM owner (S6.5) has a `vm_box` to connect; Vm only arises once
-// S6.4 connects its readiness check, so native terminals are unaffected.
+// ponytail: refuses until a real box starter can be built: `vm::production()` returns None, and
+// `vm::mounts` (git mounts), `vm::budget` (memory and cpus) and a shared `CapsCache` aren't
+// reachable from here, so no `BoxSpec` can be made. Vm only arises once S6.4 connects its
+// readiness check, so native terminals and git are unaffected.
 fn no_vm_box(_conv_id: &str, _sandbox: &Path) -> Result<super::vm::guest::BoxReady, String> {
     Err(NO_VM_BOX.to_string())
 }
@@ -621,7 +626,7 @@ mod tests {
             assert!(source.contains(&format!("\npub mod {stem};")), "walls/{stem}.rs is never compiled: declare `pub mod {stem};`");
             seen += 1;
         }
-        assert!(seen >= 14, "only {seen} files under walls/");
+        assert!(seen >= 15, "only {seen} files under walls/");
         assert!(!source.contains(&["#[cfg(", "any())]"].concat()), "no gated module is left");
     }
 
@@ -698,6 +703,16 @@ mod tests {
             assert!(matches!(probe, level::Level::Missing(_)));
         }
         assert_eq!(no_vm_box("chat", Path::new("/sbx")).unwrap_err(), NO_VM_BOX);
+    }
+
+    #[test]
+    fn the_terminals_and_git_get_the_same_box_starter() {
+        let source = include_str!("walls.rs");
+        let start = source.find("pub fn connect() {").expect("connect");
+        let body = &source[start..start + source[start..].find("\n}\n").expect("end of connect")];
+        let terminals = body.split("vm_box: ").nth(1).and_then(|s| s.split(',').next()).expect("terminals' vm_box");
+        let git = body.split("git_command::connect_vm_box(").nth(1).and_then(|s| s.split(')').next()).expect("git's box starter");
+        assert_eq!(terminals.trim(), git.trim(), "terminals and git must get one box starter");
     }
 
     #[test]
