@@ -10,7 +10,7 @@
 //! leased, the rules, folder and environment spelled on them. The [`Wrapper`], each [`Wrap`] it
 //! makes and the [`Walled`] command hold those letters until the last of them is dropped.
 
-use super::level::{level, Level};
+use super::level::{level_for, Level};
 use super::windows::Letters;
 use super::{Leases, Policy, Wrap};
 use std::ops::{Deref, DerefMut};
@@ -134,12 +134,16 @@ pub(super) fn this_exe() -> Result<PathBuf, String> {
 }
 
 /// The walls for something started in `path`. Outside every sandbox this answers at once;
-/// for a sandbox path the first call measures the machine ([`level`]) and on Windows may wait
+/// for a sandbox path the level is that sandbox's own ([`level_for`]: a sandbox set to a Linux
+/// box answers `IN_THE_VM`, never a native wrap); the first call measures the machine and on Windows may wait
 /// for a free drive letter, so async callers run it in `spawn_blocking`. Links are resolved: a
 /// link in a sandbox pointing outside is not a sandbox path. `NO_LETTER` is a refusal.
 pub fn for_path(path: &Path) -> Result<Option<Wrapper>, String> {
     let owner = crate::sandbox::paths::owner_of(path);
-    choose(&owner, level(), |owner| super::start(owner, path, &serde_json::Map::new(), rules_for))
+    if owner.is_empty() {
+        return Ok(None);
+    }
+    choose(&owner, &level_for(&owner), |owner| super::start(owner, path, &serde_json::Map::new(), rules_for))
 }
 
 /// `program args…` wrapped for `path`, as MCP sessions and apps take it: `None` = start as is.
@@ -387,6 +391,33 @@ mod tests {
             assert_eq!(cmd.get_current_dir(), Some(cwd.as_path()));
             assert_eq!(cmd.get_envs().map(|(k, _)| k.to_os_string()).collect::<Vec<_>>(), [POLICY_ENV]);
         }
+    }
+
+    // ---- OS7: each sandbox's own level ----
+
+    #[test]
+    fn a_sandbox_set_to_linux_is_not_wrapped_natively() {
+        let chat = format!("walls-os7-ubuntu-{}", crate::api::uuid4());
+        super::super::level::choose_os(&chat, "ubuntu").unwrap();
+        let level = level_for(&chat);
+        let _ = super::super::level::choose_os(&chat, "");
+        assert!(!matches!(level, Level::Native(_)), "a Linux box never runs on the PC's own walls: {level:?}");
+        let got = choose(&chat, &level, |_| -> Result<Wrapper, String> { panic!("no native wrapper for a Linux sandbox") });
+        assert!(got.is_err(), "the VM path starts it, or it is refused with the fix");
+        if level == Level::Vm {
+            assert_eq!(got.unwrap_err(), IN_THE_VM);
+        }
+        let source = include_str!("wrapper.rs");
+        let body = &source[source.find("pub fn for_path(").unwrap()..source.find("pub fn for_launch(").unwrap()];
+        assert!(body.contains("&level_for(&owner)"), "the wrap reads the sandbox's own level");
+    }
+
+    #[test]
+    fn a_sandbox_with_no_choice_is_wrapped_as_before() {
+        let chat = format!("walls-os7-none-{}", crate::api::uuid4());
+        assert_eq!(&level_for(&chat), super::super::level::level(), "no choice: the PC's level");
+        let native = choose(&chat, &Level::Native("processcontainer"), |owner| Ok(Wrapper::plain(EXE.into(), rules(owner)?))).unwrap().expect("wrapped");
+        assert_eq!(native.policy.container, format!("ducky-sbx-{chat}"));
     }
 
     #[test]

@@ -577,6 +577,8 @@ pub fn connect() {
     super::vm::apps::connect_vm(super::vm::box_for);
 }
 
+/// The PC's level: the terminals' hook names no chat (their wraps go through `for_path`, which
+/// reads the sandbox's own level).
 fn this_level() -> Level {
     level::level().to_select()
 }
@@ -609,7 +611,7 @@ fn terminal_wrap(workdir: &Path, argv: &[String], env_keep: &[String]) -> Result
 }
 
 fn relay_walls(conv_id: &str) -> Result<super::relay::Walls, String> {
-    relay_walls_in(level::level(), || rules(conv_id).map(|p| p.loopback))
+    relay_walls_in(&level::level_for(conv_id), || rules(conv_id).map(|p| p.loopback))
 }
 
 /// The relay's view of a chat's walls for `level`; `loopback` reads its rules when native.
@@ -1090,6 +1092,13 @@ mod tests {
             assert_eq!(run.cwd(), None);
             assert!(run.reassert().is_empty());
         }
+    }
+
+    #[test]
+    fn the_relay_reads_the_chats_own_level() {
+        let source = include_str!("walls.rs");
+        let body = &source[source.find("fn relay_walls(conv_id").unwrap()..source.find("fn relay_walls_in(").unwrap()];
+        assert!(body.contains("level::level_for(conv_id)"), "a chat set to a Linux box is never treated as native");
     }
 
     // ---- S1.18u: an MCP launch holds its letter for the session ----
