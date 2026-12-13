@@ -15,18 +15,25 @@
 //! platform can't run on this PC. Export takes only this chat's own images, and never one
 //! that came through a private registry grant unless the project allows it.
 //!
-//! [`ImageStore`] is the port to the VM's image store; its owner connects the Podman side.
+//! [`ImageStore`] is the port to the VM's image store; [`PodmanStore`] is the live one over
+//! Ducky's own Podman, and [`run_transfer`] is what a `transfer` service job runs.
+//!
+//! Everything here blocks (files, Podman): call it from the job runner's thread or
+//! `spawn_blocking`, never on an async worker.
+#![allow(clippy::disallowed_methods)]
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use flate2::read::GzDecoder;
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use super::vm::engine::{self, EngineCmd};
 use super::vm::OwnerKey;
 
 /// Kept free on a disk after a copy lands on it.
@@ -113,6 +120,10 @@ pub struct ImageInfo {
     pub layers: usize,
     pub expanded_bytes: u64,
     pub runs_here: Result<(), String>,
+    /// (offset, size) of the config in the checked archive.
+    pub config_at: (u64, u64),
+    /// (offset, size) of each layer, in order.
+    pub layers_at: Vec<(u64, u64)>,
 }
 
 /// What the person sees before import or after export.
@@ -285,8 +296,8 @@ fn fresh_name(store: &dyn ImageStore, owner: &OwnerKey, image: &ImageInfo) -> Re
         None => ("imported".into(), image.id.trim_start_matches("sha256:").chars().take(12).collect()),
     };
     let base = format!("ducky-{}/{repo}", short(owner));
-    for n in 1..=99 {
-        let tag = if n == 1 { tag.clone() } else { format!("{}-imported-{n}", &tag[..tag.len().min(MAX_NAME_PART - 12)]) };
+    for n in 0..=99 {
+        let tag = if n == 0 { tag.clone() } else { format!("{}-imported-{n}", &tag[..tag.len().min(MAX_NAME_PART - 12)]) };
         let name = format!("{base}:{tag}");
         if !store.tag_exists(&name) {
             return Ok(name);
@@ -353,6 +364,48 @@ fn copy(src: &Path, dst: &Path, cap: u64, cancel: &AtomicBool) -> Result<u64, St
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// One ustar header for a file (`kind` b'0') of `size` bytes.
+fn tar_header(name: &str, size: u64, kind: u8) -> [u8; 512] {
+    let mut h = [0u8; 512];
+    let n = name.as_bytes();
+    h[..n.len().min(100)].copy_from_slice(&n[..n.len().min(100)]);
+    h[100..107].copy_from_slice(b"0000644");
+    h[108..115].copy_from_slice(b"0000000");
+    h[116..123].copy_from_slice(b"0000000");
+    h[124..135].copy_from_slice(format!("{size:011o}").as_bytes());
+    h[136..147].copy_from_slice(b"00000000000");
+    h[156] = kind;
+    h[257..263].copy_from_slice(b"ustar\0");
+    h[263..265].copy_from_slice(b"00");
+    h[148..156].fill(b' ');
+    let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+    h[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+    h
+}
+
+/// Image `image` of the checked archive at `archive` as a `docker save` archive named only
+/// `name`: the archive's own names never reach the store. Layers are copied as stored.
+pub fn write_docker_archive(archive: &Path, image: &ImageInfo, name: &str, out: &mut dyn Write, cancel: &AtomicBool) -> io::Result<()> {
+    let file = File::open(archive)?;
+    let config = format!("{}.json", image.id.trim_start_matches("sha256:"));
+    let layers: Vec<String> = (0..image.layers_at.len()).map(|i| format!("{i}/layer.tar")).collect();
+    let manifest = serde_json::to_vec(&json!([{"Config": config, "RepoTags": [name], "Layers": layers}]))?;
+    let pad = |out: &mut dyn Write, size: u64| out.write_all(&[0u8; 512][..(size.div_ceil(512) * 512 - size) as usize]);
+    out.write_all(&tar_header("manifest.json", manifest.len() as u64, b'0'))?;
+    out.write_all(&manifest)?;
+    pad(out, manifest.len() as u64)?;
+    for (member, &(at, size)) in std::iter::once((&config, &image.config_at)).chain(layers.iter().zip(&image.layers_at)) {
+        out.write_all(&tar_header(member, size, b'0'))?;
+        let mut f = &file;
+        f.seek(SeekFrom::Start(at))?;
+        if io::copy(&mut Hashing::new(f.take(size), u64::MAX, cancel), out)? != size {
+            return Err(io::Error::other(TRUNCATED));
+        }
+        pad(out, size)?;
+    }
+    out.write_all(&[0u8; 1024])
 }
 
 /// Hashes and counts what passes through; errors past `cap` or once `cancel` is set.
@@ -650,9 +703,14 @@ impl Check<'_> {
         Ok(())
     }
 
-    fn image(&self, index: usize, id: String, tags: Vec<String>, platform: Platform, layers: usize, start: u64) -> ImageInfo {
+    fn at(&self, path: &str) -> (u64, u64) {
+        self.a.members.get(path).copied().unwrap_or_default()
+    }
+
+    fn image(&self, index: usize, id: String, tags: Vec<String>, platform: Platform, paths: (&str, &[String]), start: u64) -> ImageInfo {
         let runs_here = runs_here(&platform);
-        ImageInfo { index, id, tags, platform, layers, expanded_bytes: start - self.left, runs_here }
+        let (config_at, layers_at) = (self.at(paths.0), paths.1.iter().map(|p| self.at(p)).collect::<Vec<_>>());
+        ImageInfo { index, id, tags, platform, layers: layers_at.len(), expanded_bytes: start - self.left, runs_here, config_at, layers_at }
     }
 
     fn docker(&mut self) -> Result<Vec<ImageInfo>, String> {
@@ -673,13 +731,15 @@ impl Check<'_> {
                 return Err(damaged("The layer list"));
             }
             let start = self.left;
+            let mut paths = Vec::new();
             for (layer, diff) in layers.iter().zip(&diffs) {
                 let path = safe_name(s(layer))?;
                 let blob = path.strip_prefix("blobs/sha256/").map(str::to_string);
                 self.layer(&path, blob.as_deref(), "", diff)?;
+                paths.push(path);
             }
             let tags = arr(&entry["RepoTags"]).iter().map(|t| s(t).to_string()).collect();
-            images.push(self.image(i, format!("sha256:{want}"), tags, platform, layers.len(), start));
+            images.push(self.image(i, format!("sha256:{want}"), tags, platform, (&cfg_path, &paths), start));
         }
         Ok(images)
     }
@@ -715,12 +775,14 @@ impl Check<'_> {
         for (i, (desc, tags)) in found.into_iter().enumerate() {
             let manifest = self.blob(&desc)?;
             let (platform, diffs) = config_info(&self.blob(&manifest["config"])?)?;
-            let id = format!("sha256:{}", digest_hex(s(&manifest["config"]["digest"]))?);
+            let config_hex = digest_hex(s(&manifest["config"]["digest"]))?;
+            let id = format!("sha256:{config_hex}");
             let layers = arr(&manifest["layers"]);
             if layers.len() != diffs.len() {
                 return Err(damaged("The layer list"));
             }
             let start = self.left;
+            let mut paths = Vec::new();
             for (layer, diff) in layers.iter().zip(&diffs) {
                 let want = digest_hex(s(&layer["digest"]))?;
                 let path = format!("blobs/sha256/{want}");
@@ -729,10 +791,200 @@ impl Check<'_> {
                     return Err(damaged(&path));
                 }
                 self.layer(&path, Some(&want), s(&layer["mediaType"]), diff)?;
+                paths.push(path);
             }
-            images.push(self.image(i, id, tags, platform, layers.len(), start));
+            images.push(self.image(i, id, tags, platform, (&format!("blobs/sha256/{config_hex}"), &paths), start));
         }
         Ok(images)
+    }
+}
+
+// ------------------------------------------------------------------ live store
+
+/// Writes a program's stdin.
+pub type Feed<'a> = &'a mut (dyn FnMut(&mut dyn Write) -> io::Result<()> + Send);
+
+/// Runs one `podman` call: `args` as separate items (never a shell line), stdin from `feed`,
+/// stdout into `sink` (else returned as text). Err carries podman's error.
+pub trait Runner: Send + Sync {
+    fn run(&self, args: &[String], feed: Option<Feed>, sink: Option<&mut dyn Write>) -> Result<String, String>;
+}
+
+/// Ducky's own Podman (`engine::podman`), the client the VM's other callers use.
+pub struct CommandRunner(pub EngineCmd);
+
+impl Runner for CommandRunner {
+    fn run(&self, args: &[String], feed: Option<Feed>, sink: Option<&mut dyn Write>) -> Result<String, String> {
+        let what = args.first().map_or("podman", String::as_str);
+        let mut child = self
+            .0
+            .command(args)
+            .stdin(if feed.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("podman did not start: {e}"))?;
+        let (stdin, mut stdout, mut stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+        let (fed, out, err) = std::thread::scope(|s| {
+            let err = s.spawn(move || {
+                let mut text = String::new();
+                if let Some(e) = stderr.as_mut() {
+                    let _ = e.read_to_string(&mut text);
+                }
+                text
+            });
+            let fed = s.spawn(move || match (feed, stdin) {
+                (Some(feed), Some(mut w)) => feed(&mut w),
+                _ => Ok(()),
+            });
+            let mut text = Vec::new();
+            let out = match (stdout.as_mut(), sink) {
+                (Some(o), Some(w)) => io::copy(o, w).map(drop),
+                (Some(o), None) => o.read_to_end(&mut text).map(drop),
+                _ => Ok(()),
+            };
+            (fed.join().unwrap_or_else(|_| Err(io::Error::other("the feed stopped"))), out.map(|()| text), err.join().unwrap_or_default())
+        });
+        let status = child.wait().map_err(|e| format!("podman {what}: {e}"))?;
+        fed.map_err(io_err)?;
+        let text = out.map_err(|e| format!("podman {what}: {e}"))?;
+        if !status.success() {
+            let last = err.lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap_or("").to_string();
+            return Err(format!("podman {what} failed ({status}): {last}"));
+        }
+        Ok(String::from_utf8_lossy(&text).into_owned())
+    }
+}
+
+/// [`ImageStore`] over Ducky's Podman. Archives go through stdin and stdout, so the machine
+/// never needs to see a host drive. Never starts the engine: a stopped machine just fails.
+pub struct PodmanStore<'c> {
+    pub runner: Box<dyn Runner>,
+    /// Stops a load midway (the archive stream ends early, so Podman loads nothing).
+    pub cancel: &'c AtomicBool,
+}
+
+fn local(name: &str) -> String {
+    if name.starts_with("localhost/") { name.to_string() } else { format!("localhost/{name}") }
+}
+
+fn args(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| s.to_string()).collect()
+}
+
+impl<'c> PodmanStore<'c> {
+    /// The store over this Ducky's machine, built per call like `project_services::inspect_engine`.
+    pub fn this_ducky(cancel: &'c AtomicBool) -> Self {
+        let vm = engine::global();
+        let cmd = engine::podman(vm.os(), &engine::Paths::this_ducky(), vm.machine());
+        Self { runner: Box::new(CommandRunner(cmd)), cancel }
+    }
+}
+
+impl ImageStore for PodmanStore<'_> {
+    // ponytail: free space as Podman reports its graph root; unknown (old Podman) skips the
+    // check and Podman's own error stands.
+    fn free_bytes(&self) -> u64 {
+        let Ok(text) = self.runner.run(&args(&["info", "--format", "json"]), None, None) else { return u64::MAX };
+        let v: Value = serde_json::from_str(&text).unwrap_or_default();
+        let store = &v["store"];
+        match (store["graphRootAllocated"].as_u64(), store["graphRootUsed"].as_u64()) {
+            (Some(all), Some(used)) if all > 0 => all.saturating_sub(used),
+            _ => u64::MAX,
+        }
+    }
+
+    fn tag_exists(&self, name: &str) -> bool {
+        self.runner.run(&args(&["image", "exists", &local(name)]), None, None).is_ok()
+    }
+
+    fn load(&self, archive: &Path, preview: &Preview, which: usize, name: &str) -> Result<String, String> {
+        let image = preview.images.get(which).ok_or("The archive has no such image.")?;
+        let cancel = self.cancel;
+        let mut feed = |w: &mut dyn Write| write_docker_archive(archive, image, &local(name), w, cancel);
+        self.runner.run(&args(&["load"]), Some(&mut feed), None)?;
+        let id = self.runner.run(&args(&["image", "inspect", "--format", "{{.Id}}", &local(name)]), None, None)?;
+        let id = id.trim().trim_start_matches("sha256:");
+        Ok(format!("sha256:{id}"))
+    }
+
+    fn untag(&self, name: &str) {
+        // `rmi` of one of several names only drops that name.
+        let _ = self.runner.run(&args(&["rmi", &local(name)]), None, None);
+    }
+
+    fn save(&self, name: &str, to: &Path) -> Result<(), String> {
+        let mut file = File::create(to).map_err(|e| format!("Could not write {}: {e}", to.display()))?;
+        self.runner.run(&args(&["save", &local(name)]), None, Some(&mut file))?;
+        file.sync_all().map_err(|e| format!("Could not write {}: {e}", to.display()))
+    }
+}
+
+/// Where imports and exports stage: Ducky's app data, outside every chat's sandbox.
+pub fn staging_dir() -> PathBuf {
+    crate::app_data_dir().join("sandbox-image-staging")
+}
+
+/// Free bytes on the disk that holds `path` (or its nearest existing folder). Unknown is
+/// `u64::MAX`: the copy's own error then stands.
+pub fn disk_free(path: &Path) -> u64 {
+    let dir = path.ancestors().find(|p| p.is_dir()).unwrap_or(Path::new("."));
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut free = 0u64;
+        // SAFETY: `wide` is NUL-terminated and outlives the call; the other outputs are optional.
+        let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+        if ok != 0 { free } else { u64::MAX }
+    }
+    #[cfg(not(windows))]
+    {
+        // ponytail: `df -Pk` (POSIX) instead of a statvfs binding; one call per transfer.
+        std::process::Command::new("df")
+            .arg("-Pk")
+            .arg(dir)
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).lines().nth(1).and_then(|l| l.split_whitespace().nth(3)?.parse::<u64>().ok()))
+            .map_or(u64::MAX, |kb| kb * 1024)
+    }
+}
+
+/// What a `transfer` service job runs (the job runner already did the engine's start check).
+///
+/// `args`, after the job's `transfer <service>`:
+/// - `import <pc file> [image index]`: stage, check, load under a fresh `ducky-<short>/` name.
+/// - `export <image name> <pc file> [--private-grant] [--allow-private]`: the chosen file
+///   must not exist; `--private-grant` marks an image that came through a registry grant,
+///   which is refused unless `--allow-private` is also given.
+pub fn run_transfer(owner: &OwnerKey, args: &[String], cancel: &AtomicBool) -> Result<Value, String> {
+    transfer(&PodmanStore::this_ducky(cancel), owner, args, &staging_dir(), &disk_free, cancel)
+}
+
+fn transfer(store: &dyn ImageStore, owner: &OwnerKey, args: &[String], staging: &Path, free: &dyn Fn(&Path) -> u64, cancel: &AtomicBool) -> Result<Value, String> {
+    let limits = Limits::default();
+    let digest = |p: &Preview| json!({"digest": p.digest, "bytes": p.archive_bytes});
+    match args {
+        [dir, file, rest @ ..] if dir == "import" && rest.len() <= 1 => {
+            let which = rest.first().map_or(Ok(0), |n| n.parse::<usize>().map_err(|_| format!("{n:?} is not an image number")))?;
+            let staged = stage(Path::new(file), staging, free(staging), &limits, cancel)?;
+            let archive = digest(&staged.preview);
+            let got = load_staged(store, owner, staged, which, cancel)?;
+            Ok(json!({
+                "direction": "import", "id": got.id, "name": got.name, "platform": got.platform.to_string(),
+                "runs_here": got.runs_here.is_ok(), "why": got.runs_here.err(), "archive": archive,
+            }))
+        }
+        [dir, name, file, flags @ ..] if dir == "export" && flags.iter().all(|f| f == "--private-grant" || f == "--allow-private") => {
+            let dest = Path::new(file);
+            let has = |f: &str| flags.iter().any(|x| x == f);
+            let req = Export { owner, name, dest, private_grant: has("--private-grant"), allow_private: has("--allow-private") };
+            let preview = save(store, &req, staging, free(dest).min(free(staging)), &limits, cancel)?;
+            Ok(json!({"direction": "export", "path": file, "id": preview.images.first().map(|i| i.id.clone()), "archive": digest(&preview)}))
+        }
+        _ => Err("transfer needs `import <pc file> [image index]` or `export <image name> <pc file> [--private-grant] [--allow-private]`".into()),
     }
 }
 
@@ -753,18 +1005,7 @@ mod tests {
     }
 
     fn entry(out: &mut Vec<u8>, name: &str, data: &[u8], kind: u8) {
-        let mut h = [0u8; 512];
-        h[..name.len()].copy_from_slice(name.as_bytes());
-        h[100..107].copy_from_slice(b"0000644");
-        h[124..135].copy_from_slice(format!("{:011o}", data.len()).as_bytes());
-        h[136..147].copy_from_slice(b"00000000000");
-        h[156] = kind;
-        h[257..263].copy_from_slice(b"ustar\0");
-        h[263..265].copy_from_slice(b"00");
-        h[148..156].fill(b' ');
-        let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
-        h[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
-        out.extend(h);
+        out.extend(tar_header(name, data.len() as u64, kind));
         out.extend(data);
         out.resize(out.len().div_ceil(512) * 512, 0);
     }
@@ -950,7 +1191,7 @@ mod tests {
         store.tags.borrow_mut().insert("ducky-b2e65e88/app:1".into(), ("sha256:old".into(), Vec::new()));
         let src = file(&d, "in.tar", &docker(&host_platform().arch, "app:1", None).0);
         let got = import(&store, &src, &d.0.join("s")).unwrap();
-        assert_eq!(got.name, "ducky-b2e65e88/app:1-imported-2");
+        assert_eq!(got.name, "ducky-b2e65e88/app:1-imported-1");
         assert_eq!(store.tags.borrow()["ducky-b2e65e88/app:1"].0, "sha256:old");
     }
 
@@ -1057,5 +1298,133 @@ mod tests {
         assert_eq!(split_ref("docker.io/library/App_X:1.0@sha256:ab"), ("app_x".into(), "1.0".into()));
         assert_eq!(split_ref("localhost:5000/x"), ("x".into(), "latest".into()));
         assert_eq!(split_ref("../..:"), ("imported".into(), "latest".into()));
+    }
+
+    /// Scripted Podman: keeps images by name; `load` checks the stream as Podman would read it.
+    #[derive(Default)]
+    struct FakePodman {
+        images: std::sync::Mutex<BTreeMap<String, (String, Vec<u8>)>>,
+        calls: std::sync::Mutex<Vec<String>>,
+        /// Set when `load` starts: a cancel arriving mid-stream.
+        stop_on_load: Option<std::sync::Arc<AtomicBool>>,
+    }
+
+    impl Runner for std::sync::Arc<FakePodman> {
+        fn run(&self, args: &[String], feed: Option<Feed>, sink: Option<&mut dyn Write>) -> Result<String, String> {
+            self.calls.lock().unwrap().push(args.join(" "));
+            let mut images = self.images.lock().unwrap();
+            let a: Vec<&str> = args.iter().map(String::as_str).collect();
+            match a.as_slice() {
+                ["info", ..] => Ok(json!({"store": {"graphRootAllocated": BIG, "graphRootUsed": 0}}).to_string()),
+                ["image", "exists", n] => images.contains_key(*n).then(String::new).ok_or_else(|| "no".into()),
+                ["load"] => {
+                    if let Some(stop) = &self.stop_on_load {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    let mut bytes = Vec::new();
+                    feed.expect("load reads stdin")(&mut bytes).map_err(io_err)?;
+                    let tmp = std::env::temp_dir().join(format!("ducky-fake-load-{}-{}.tar", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+                    fs::write(&tmp, &bytes).unwrap();
+                    let read = inspect_archive(&tmp, &Limits::default(), &AtomicBool::new(false));
+                    let _ = fs::remove_file(&tmp);
+                    let image = read?.images.remove(0);
+                    assert_eq!(image.tags.len(), 1, "only the fresh name reaches the store");
+                    images.insert(image.tags[0].clone(), (image.id, bytes));
+                    Ok("Loaded image".into())
+                }
+                ["image", "inspect", "--format", _, n] => images.get(*n).map(|(id, _)| id.trim_start_matches("sha256:").to_string()).ok_or_else(|| "no such image".into()),
+                ["rmi", n] => {
+                    images.remove(*n);
+                    Ok(String::new())
+                }
+                ["save", n] => {
+                    let bytes = images.get(*n).ok_or("no such image")?.1.clone();
+                    sink.expect("save writes stdout").write_all(&bytes).map_err(|e| e.to_string())?;
+                    Ok(String::new())
+                }
+                other => Err(format!("unexpected podman call {other:?}")),
+            }
+        }
+    }
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn free(_: &Path) -> u64 {
+        BIG
+    }
+
+    #[test]
+    fn an_import_job_stages_then_loads() {
+        let host = host_platform().arch;
+        for (bytes, id) in [docker(&host, "docker.io/library/api:1", None), oci(&host, "api:1", "application/vnd.oci.image.layer.v1.tar+gzip", false)] {
+            let d = dir("job");
+            let staging = d.0.join("s");
+            let pod = std::sync::Arc::new(FakePodman::default());
+            pod.images.lock().unwrap().insert("localhost/ducky-b2e65e88/api:1".into(), ("sha256:old".into(), Vec::new()));
+            let stop = go();
+            let store = PodmanStore { runner: Box::new(pod.clone()), cancel: &stop };
+            let src = file(&d, "api.tar", &bytes);
+            let v = transfer(&store, &owner(), &strings(&["import", src.to_str().unwrap()]), &staging, &free, &stop).unwrap();
+            assert_eq!(v["name"], "ducky-b2e65e88/api:1-imported-1");
+            assert_eq!(v["id"], id.as_str());
+            assert_eq!(v["runs_here"], true);
+            let images = pod.images.lock().unwrap();
+            assert_eq!(images["localhost/ducky-b2e65e88/api:1"].0, "sha256:old", "the taken tag is kept");
+            assert_eq!(images["localhost/ducky-b2e65e88/api:1-imported-1"].0, id);
+            let calls = pod.calls.lock().unwrap().join("\n");
+            assert!(calls.contains("\nload\n") && calls.contains("image inspect --format {{.Id}} localhost/ducky-b2e65e88/api:1-imported-1"), "{calls}");
+            assert!(empty(&staging));
+        }
+    }
+
+    #[test]
+    fn an_export_job_never_overwrites_a_file() {
+        let d = dir("job-export");
+        let staging = d.0.join("s");
+        let pod = std::sync::Arc::new(FakePodman::default());
+        let stop = go();
+        let store = PodmanStore { runner: Box::new(pod.clone()), cancel: &stop };
+        let src = file(&d, "api.tar", &docker(&host_platform().arch, "api:1", None).0);
+        let v = transfer(&store, &owner(), &strings(&["import", src.to_str().unwrap()]), &staging, &free, &stop).unwrap();
+        let name = v["name"].as_str().unwrap().to_string();
+
+        let taken = file(&d, "taken.tar", b"keep me");
+        let err = transfer(&store, &owner(), &strings(&["export", &name, taken.to_str().unwrap()]), &staging, &free, &stop).unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(fs::read(&taken).unwrap(), b"keep me");
+        assert!(!pod.calls.lock().unwrap().iter().any(|c| c.starts_with("save")), "nothing was saved");
+
+        let out = d.0.join("out.tar");
+        let v = transfer(&store, &owner(), &strings(&["export", &name, out.to_str().unwrap()]), &staging, &free, &stop).unwrap();
+        assert_eq!(v["direction"], "export");
+        assert!(inspect_archive(&out, &Limits::default(), &go()).is_ok() && empty(&staging));
+        assert!(transfer(&store, &owner(), &strings(&["export", &name, d.0.join("p.tar").to_str().unwrap(), "--private-grant"]), &staging, &free, &stop)
+            .unwrap_err()
+            .contains("private registry"));
+    }
+
+    #[test]
+    fn a_cancelled_import_leaves_no_image_and_no_staged_file() {
+        let d = dir("job-cancel");
+        let staging = d.0.join("s");
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let pod = std::sync::Arc::new(FakePodman { stop_on_load: Some(stop.clone()), ..FakePodman::default() });
+        let store = PodmanStore { runner: Box::new(pod.clone()), cancel: &stop };
+        let src = file(&d, "api.tar", &docker(&host_platform().arch, "api:1", None).0);
+        let err = transfer(&store, &owner(), &strings(&["import", src.to_str().unwrap()]), &staging, &free, &stop).unwrap_err();
+        assert!(err.contains(CANCELLED), "{err}");
+        assert!(pod.images.lock().unwrap().is_empty(), "no image");
+        assert!(pod.calls.lock().unwrap().iter().any(|c| c == "rmi localhost/ducky-b2e65e88/api:1"), "its own name is removed");
+        assert!(empty(&staging) && src.exists(), "no staged file; the person's file stays");
+    }
+
+    #[test]
+    fn a_transfer_job_names_its_arguments() {
+        let stop = go();
+        let store = PodmanStore { runner: Box::new(std::sync::Arc::new(FakePodman::default())), cancel: &stop };
+        let err = transfer(&store, &owner(), &strings(&["sideways", "x"]), Path::new("."), &free, &stop).unwrap_err();
+        assert!(err.contains("import <pc file>"), "{err}");
     }
 }
