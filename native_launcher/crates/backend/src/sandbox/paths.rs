@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
@@ -25,18 +25,220 @@ pub fn now() -> f64 {
 }
 
 pub fn root() -> PathBuf {
-    crate::app_data_dir().join("sandboxes")
+    base().join("sandboxes")
 }
 
 /// Shared portable runtimes (one copy for every sandbox).
 pub fn tools_root() -> PathBuf {
-    crate::app_data_dir().join("tools").join("sandbox")
+    if windows_layout() { base().join("tools") } else { crate::app_data_dir().join("tools").join("sandbox") }
 }
 
 /// One Rust build folder for every sandbox: a target per worktree filled the disk (20-40 GB each).
 // ponytail: cargo locks it, so parallel sandbox builds queue; per-sandbox targets if that wait hurts.
 pub fn cargo_target_root() -> PathBuf {
-    crate::app_data_dir().join("cargo-target")
+    base().join("cargo-target")
+}
+
+// ── the Windows layout (S1.18) ───────────────────────────────────────────────
+// Walled programs must see nothing of the user folder, so on Windows sandboxes, tools and the
+// build folder live in `%ProgramData%\UEFN-Ducky-<user SID>`, owner-only (the user and SYSTEM).
+// Never reads the walls level: `walls::level` puts its probe under `root()`.
+
+const SYSTEM_SID: &str = "S-1-5-18";
+/// `CREATE_NO_WINDOW`: icacls, PowerShell and git never flash a console.
+#[cfg(windows)]
+const NO_WINDOW: u32 = 0x0800_0000;
+
+/// Windows, outside the parity tests (they redirect app data and must never touch ProgramData).
+fn windows_layout() -> bool {
+    cfg!(windows) && std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_none()
+}
+
+fn base() -> PathBuf {
+    if windows_layout() {
+        let program_data = std::env::var_os("ProgramData").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        windows_base(&program_data, user_sid().unwrap_or("unknown"))
+    } else {
+        crate::app_data_dir()
+    }
+}
+
+fn windows_base(program_data: &Path, sid: &str) -> PathBuf {
+    program_data.join(format!("UEFN-Ducky-{sid}"))
+}
+
+/// Where sandboxes, tools and the build folder lived before S1.18.
+fn legacy_root() -> PathBuf {
+    crate::app_data_dir().join("sandboxes")
+}
+
+fn hidden(program: &str) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut command = std::process::Command::new(program);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, NO_WINDOW);
+    command
+}
+
+fn run(command: &mut std::process::Command) -> Result<String, String> {
+    let out = command.output().map_err(|error| error.to_string())?;
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
+    if out.status.success() { Ok(text(&out.stdout)) } else { Err(format!("{} {}", text(&out.stderr), text(&out.stdout)).trim().to_string()) }
+}
+
+/// This Windows user's SID, read once (`whoami`, as `account_vault` reads it).
+fn user_sid() -> Option<&'static str> {
+    static SID: OnceLock<Option<String>> = OnceLock::new();
+    SID.get_or_init(|| {
+        let text = run(hidden("whoami").args(["/user", "/fo", "csv", "/nh"])).ok()?;
+        let sid = text.rsplit(',').next()?.trim().trim_matches('"').to_string();
+        sid.starts_with("S-1-").then_some(sid)
+    })
+    .as_deref()
+}
+
+/// Inheritance off, full control for `sid` and SYSTEM only (no admin needed for the owner).
+fn grant_owner_only(dir: &Path, sid: &str) -> Result<(), String> {
+    run(hidden("icacls").arg(dir).args(["/inheritance:r", "/grant:r", &format!("*{sid}:(OI)(CI)F"), &format!("*{SYSTEM_SID}:(OI)(CI)F")])).map(drop)
+}
+
+fn read_sddl(dir: &Path) -> Result<String, String> {
+    let script = format!("(Get-Acl -LiteralPath '{}').Sddl", dir.to_string_lossy().replace('\'', "''"));
+    run(hidden("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]))
+}
+
+/// The SDDL says: owned by `sid`, inheritance off (`D:P`), and every allow entry is `sid` or SYSTEM.
+fn owner_only(sddl: &str, sid: &str) -> bool {
+    let Some(rest) = sddl.trim().strip_prefix("O:") else { return false };
+    let end = ["G:", "D:", "S:"].iter().filter_map(|tag| rest.find(tag)).min().unwrap_or(rest.len());
+    let Some(dacl) = rest.find("D:").map(|at| &rest[at + 2..]) else { return false };
+    let flags = &dacl[..dacl.find('(').unwrap_or(dacl.len())];
+    let ours = |who: &str| who == sid || who == SYSTEM_SID || who == "SY";
+    rest[..end] == *sid
+        && flags.contains('P')
+        && dacl.split('(').skip(1).all(|ace| {
+            let fields: Vec<&str> = ace.trim_end_matches(|c| c == ')' || c == ' ').split(';').collect();
+            // Deny entries only take away; any allow entry must be ours.
+            fields.first().is_some_and(|kind| kind.starts_with('D')) || fields.get(5).is_some_and(|who| ours(who))
+        })
+}
+
+/// Make `base` owner-only, or refuse a folder that already exists with another owner or an
+/// entry for anyone else: another user could have pre-created it.
+fn secure_base(base: &Path, sid: &str, read: &dyn Fn(&Path) -> Result<String, String>, grant: &dyn Fn(&Path, &str) -> Result<(), String>) -> Result<(), String> {
+    if !base.exists() {
+        std::fs::create_dir_all(base).map_err(|error| format!("Couldn't create the sandbox folder {}: {error}", base.display()))?;
+        grant(base, sid)?;
+    }
+    // Read back either way: a folder someone else made first keeps its owner and entries.
+    match read(base) {
+        Ok(sddl) if owner_only(&sddl, sid) => Ok(()),
+        _ => Err(format!(
+            "The sandbox folder {} belongs to someone else or lets other people in, so Ducky won't use it. Delete that folder (as an administrator) and try again.",
+            base.display()
+        )),
+    }
+}
+
+/// The sandbox root, created; on Windows its folder made owner-only first (checked once per
+/// run) and the old shared tools moved in, the old build folder deleted.
+pub fn ensure_root() -> Result<PathBuf, String> {
+    static CHECKED: OnceLock<Result<(), String>> = OnceLock::new();
+    if windows_layout() {
+        CHECKED
+            .get_or_init(|| {
+                let sid = user_sid().ok_or("Couldn't read this Windows user's id, so the sandbox folder can't be made private.")?;
+                secure_base(&base(), sid, &read_sddl, &grant_owner_only)?;
+                move_legacy_shared();
+                Ok(())
+            })
+            .clone()?;
+    }
+    let dir = root();
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    Ok(dir)
+}
+
+/// The old `tools\sandbox` moves (re-downloaded if it can't); the old `cargo-target` is only a
+/// cache, so it is deleted, off this thread (it can be tens of GB).
+fn move_legacy_shared() {
+    let (old_tools, new_tools) = (crate::app_data_dir().join("tools").join("sandbox"), tools_root());
+    if old_tools.is_dir() && !new_tools.exists() && Real.rename(&old_tools, &new_tools).is_ok() {
+        let _ = Real.reacl(&new_tools);
+    }
+    let old_target = crate::app_data_dir().join("cargo-target");
+    if old_target.exists() {
+        std::thread::spawn(move || remove_tree(&old_target));
+    }
+}
+
+/// The steps of a move, swapped out by the tests.
+pub(crate) trait Mover {
+    fn rename(&mut self, from: &Path, to: &Path) -> std::io::Result<()>;
+    /// Drop the stale entries a moved folder keeps from its old parent.
+    fn reacl(&mut self, dir: &Path) -> Result<(), String>;
+    fn repair(&mut self, repo: &Path, tree: &Path) -> Result<(), String>;
+}
+
+struct Real;
+
+impl Mover for Real {
+    fn rename(&mut self, from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::rename(from, to)
+    }
+    fn reacl(&mut self, dir: &Path) -> Result<(), String> {
+        // Inherit again, everything below too: the parent is owner-only.
+        run(hidden("icacls").arg(dir).args(["/reset", "/T", "/C", "/Q"])).map(drop)
+    }
+    fn repair(&mut self, repo: &Path, tree: &Path) -> Result<(), String> {
+        run(hidden("git").arg("-C").arg(repo).args(["worktree", "repair"]).arg(tree)).map(drop)
+    }
+}
+
+/// Move one sandbox: rename (one volume: a fraction of a second), re-ACL, then point each of
+/// its worktrees' repos at the new place. A failed rename leaves everything where it was.
+pub(crate) fn move_sandbox(old: &Path, new: &Path, mover: &mut dyn Mover) -> Result<(), String> {
+    let old_norm = norm(old);
+    if let Err(error) = mover.rename(old, new) {
+        return Err(format!(
+            "This chat's sandbox is still at {} and couldn't move to {}: a program still has files open in it ({error}). Close the programs using it and try again.",
+            old.display(),
+            new.display()
+        ));
+    }
+    let mut failed = Vec::new();
+    if let Err(error) = mover.reacl(new) {
+        failed.push(format!("its permissions couldn't be reset ({error})"));
+    }
+    let mut rows = super::gitops::records(new);
+    for row in &mut rows {
+        let (Some(repo), Some(path)) = (row["repo"].as_str().map(PathBuf::from), row["path"].as_str().map(PathBuf::from)) else { continue };
+        let Ok(rel) = norm(&path).strip_prefix(&old_norm).map(Path::to_path_buf) else { continue };
+        let tree = new.join(rel);
+        if let Err(error) = mover.repair(&repo, &tree) {
+            failed.push(format!("git couldn't repair the worktree {} ({error})", tree.display()));
+        }
+        row["path"] = json!(tree.to_string_lossy());
+    }
+    if !rows.is_empty() {
+        let _ = std::fs::write(new.join("worktrees.json"), serde_json::to_string_pretty(&rows).unwrap_or_default());
+    }
+    if failed.is_empty() { Ok(()) } else { Err(format!("This chat's sandbox moved to {}, but {}.", new.display(), failed.join("; "))) }
+}
+
+/// A sandbox still under the old app data root moves the first time it is asked for.
+fn move_legacy(conv_id: &str, path: &Path) -> Result<(), String> {
+    static MOVING: Mutex<()> = Mutex::new(());
+    let old = legacy_root().join(conv_id);
+    if path.exists() || !is_chat_sandbox(&old) {
+        return Ok(());
+    }
+    let _held = MOVING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if path.exists() || !old.exists() {
+        return Ok(()); // another thread moved it meanwhile
+    }
+    ensure_root()?;
+    move_sandbox(&old, path, &mut Real)
 }
 
 /// Where `sandbox` builds Rust (S3.11): build output is code, so only a sandbox holding a real
@@ -59,8 +261,13 @@ pub fn valid_conv(conv_id: &str) -> Result<String, String> {
 }
 
 pub fn sandbox_dir(conv_id: &str, create: bool) -> Result<PathBuf, String> {
-    let path = root().join(valid_conv(conv_id)?);
+    let id = valid_conv(conv_id)?;
+    let path = root().join(&id);
+    if windows_layout() {
+        move_legacy(&id, &path)?;
+    }
     if create {
+        ensure_root()?;
         for sub in SUBDIRS {
             std::fs::create_dir_all(path.join(sub)).map_err(|error| error.to_string())?;
         }
@@ -509,5 +716,111 @@ pub(super) mod tests {
         let cut = short(&json!({"command": "x".repeat(2000), "list": (0..60).collect::<Vec<_>>()}));
         assert!(cut["command"].as_str().unwrap().chars().count() < 700);
         assert_eq!(cut["list"].as_array().unwrap().len(), 40);
+    }
+
+    // ── the Windows layout (S1.18) ──
+
+    #[test]
+    fn path_shapes_per_os() {
+        let sid = "S-1-5-21-1-2-3-1001";
+        assert_eq!(windows_base(Path::new(r"C:\ProgramData"), sid), Path::new(r"C:\ProgramData").join("UEFN-Ducky-S-1-5-21-1-2-3-1001"));
+        if windows_layout() {
+            let base = root().parent().unwrap().to_path_buf();
+            assert!(base.file_name().unwrap().to_string_lossy().starts_with("UEFN-Ducky-S-1-"), "{base:?}");
+            assert_eq!(tools_root(), base.join("tools"));
+            assert_eq!(cargo_target_root(), base.join("cargo-target"));
+        } else {
+            assert_eq!(root(), crate::app_data_dir().join("sandboxes"));
+            assert_eq!(tools_root(), crate::app_data_dir().join("tools").join("sandbox"));
+            assert_eq!(cargo_target_root(), crate::app_data_dir().join("cargo-target"));
+        }
+    }
+
+    #[test]
+    fn a_foreign_owner_is_refused() {
+        let me = "S-1-5-21-1-2-3-1001";
+        let mine = format!("O:{me}G:{me}D:P(A;OICI;FA;;;{me})(A;OICI;FA;;;SY)");
+        assert!(owner_only(&mine, me));
+        assert!(!owner_only(&format!("O:S-1-5-21-9-9-9-1002G:{me}D:P(A;OICI;FA;;;{me})"), me), "another owner");
+        assert!(!owner_only(&format!("O:BAD:P(A;OICI;FA;;;{me})"), me), "administrators own it");
+        assert!(!owner_only(&format!("O:{me}D:P(A;OICI;FA;;;{me})(A;OICI;0x1200a9;;;BU)"), me), "Users may read");
+        assert!(!owner_only(&format!("O:{me}D:(A;OICI;FA;;;{me})"), me), "inheritance still on");
+        assert!(owner_only(&format!("O:{me}D:P(D;OICI;FA;;;WD)(A;OICI;FA;;;{me})"), me), "a deny entry only takes away");
+
+        let base = temp_base("acl");
+        std::fs::create_dir_all(&base).unwrap();
+        let granted = std::cell::Cell::new(false);
+        let grant = |_: &Path, _: &str| -> Result<(), String> {
+            granted.set(true);
+            Ok(())
+        };
+        let foreign = |_: &Path| -> Result<String, String> { Ok(format!("O:S-1-5-21-9-9-9-1002D:P(A;OICI;FA;;;S-1-5-21-9-9-9-1002)(A;OICI;FA;;;{me})")) };
+        let refused = secure_base(&base, me, &foreign, &grant).unwrap_err();
+        assert!(refused.contains(&base.display().to_string()), "{refused}");
+        assert!(!granted.get(), "a folder someone else made is never taken over");
+        let ours = |_: &Path| -> Result<String, String> { Ok(mine.clone()) };
+        assert!(secure_base(&base, me, &ours, &grant).is_ok());
+
+        let fresh = base.join("new");
+        assert!(secure_base(&fresh, me, &ours, &grant).is_ok());
+        assert!(granted.get() && fresh.is_dir(), "a new folder is made owner-only");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Records each step; `rename` really renames unless told to fail.
+    #[derive(Default)]
+    struct Steps {
+        fail_rename: bool,
+        log: Vec<String>,
+    }
+
+    impl Mover for Steps {
+        fn rename(&mut self, from: &Path, to: &Path) -> std::io::Result<()> {
+            self.log.push("rename".into());
+            if self.fail_rename {
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "in use"));
+            }
+            std::fs::rename(from, to)
+        }
+        fn reacl(&mut self, dir: &Path) -> Result<(), String> {
+            self.log.push(format!("acl {}", dir.file_name().unwrap().to_string_lossy()));
+            Ok(())
+        }
+        fn repair(&mut self, repo: &Path, tree: &Path) -> Result<(), String> {
+            let rel = tree.strip_prefix(tree.ancestors().nth(2).unwrap()).unwrap();
+            self.log.push(format!("repair {} {}", repo.file_name().unwrap().to_string_lossy(), rel.to_string_lossy().replace('\\', "/")));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_rename_answers_the_sentence_and_leaves_the_old_folder() {
+        let base = temp_base("busy");
+        let (old, new) = (base.join("old").join("chat-1"), base.join("new").join("chat-1"));
+        std::fs::create_dir_all(old.join("work")).unwrap();
+        let mut steps = Steps { fail_rename: true, ..Steps::default() };
+        let said = move_sandbox(&old, &new, &mut steps).unwrap_err();
+        assert!(said.contains("a program still has files open"), "{said}");
+        assert!(old.join("work").is_dir());
+        assert!(!new.exists(), "never an empty new folder");
+        assert_eq!(steps.log, ["rename"]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn move_order_is_rename_acl_repair() {
+        let base = temp_base("move");
+        let (old, new) = (base.join("old").join("chat-1"), base.join("new").join("chat-1"));
+        let repo = base.join("repo");
+        std::fs::create_dir_all(old.join("work").join("wt")).unwrap();
+        std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+        record_rows(&old, &[(&repo, &old.join("work").join("wt"))]);
+        let mut steps = Steps::default();
+        move_sandbox(&old, &new, &mut steps).unwrap();
+        assert_eq!(steps.log, ["rename", "acl chat-1", "repair repo work/wt"]);
+        assert!(!old.exists() && new.join("work").join("wt").is_dir());
+        let rows = crate::sandbox::gitops::records(&new);
+        assert!(norm(Path::new(rows[0]["path"].as_str().unwrap())).starts_with(norm(&new)), "the record follows the move");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
