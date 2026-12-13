@@ -141,10 +141,10 @@ fn output<'a>(_api: &'a Arc<Api>, conv_id: &'a str, args: &'a Fields) -> Answer<
     Box::pin(async move { Ok(super::output(conv_id, &text(args, "session_id"), int(args, "offset"))) })
 }
 
-/// The socket guard starts before anything else, even for a launch that is then refused:
-/// a program dialling in a loop ran Windows out of ports and took the PC down (Dec 13 2026).
-fn launch<'a>(api: &'a Arc<Api>, conv_id: &'a str, args: &'a Fields) -> Answer<'a> {
-    super::ensure_socket_guard(api);
+/// The socket cap is the watchdog's (S8.53): `programs::start` wakes it and every running
+/// sandbox program is one of its rows, so a program dialling in a loop is stopped before
+/// Windows runs out of ports (Dec 13 2026).
+fn launch<'a>(_api: &'a Arc<Api>, conv_id: &'a str, args: &'a Fields) -> Answer<'a> {
     Box::pin(async move {
         let memory_mb = number(args, "memory_mb", DEFAULT_MEMORY_MB) as i64;
         super::launch(conv_id, &text(args, "program"), strings(args.get("args")), &text(args, "cwd"), &text(args, "name"), strings(args.get("ports")), object(args, "env"), object(args, "files"), memory_mb).await
@@ -285,12 +285,21 @@ mod tests {
         assert!(programs::of("chat-dispatch-image").is_empty(), "nothing started for an unavailable call");
     }
 
+    // A real program in a throwaway chat's sandbox (under app data), stopped and removed after.
     #[tokio::test]
-    async fn a_launch_starts_the_socket_guard() {
+    async fn a_launch_leaves_a_watched_row() {
         let api = api();
-        let args = Fields::from_iter([("program".to_string(), json!("git")), ("args".to_string(), json!(["push"]))]);
-        let out = route(&api, "launch", "chat-dispatch-guard", &args).await;
-        assert_eq!(out["ok"], false, "git push is refused in a sandbox: {out}");
-        assert!(super::super::SOCKET_GUARD.is_completed(), "launch must start the socket guard, even when refused");
+        let conv = format!("chat-dispatch-watch-{}", crate::api::uuid4());
+        let (program, args) = if cfg!(windows) { ("powershell", json!(["-NoProfile", "-Command", "Start-Sleep 20"])) } else { ("sleep", json!(["20"])) };
+        let call = Fields::from_iter([("program".to_string(), json!(program)), ("args".to_string(), args)]);
+        let out = route(&api, "launch", &conv, &call).await;
+        let pid = out["pid"].as_i64();
+        let watched = super::super::watchdog::watched_pids(&crate::proc::table());
+        programs::stop(&conv, 0).await;
+        if let Ok(dir) = super::super::paths::sandbox_dir(&conv, false) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        let pid = pid.unwrap_or_else(|| panic!("the launch started: {out}"));
+        assert!(watched.contains(&pid), "the watchdog watches the launched program {pid}");
     }
 }
