@@ -344,8 +344,14 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
     .await??;
     let work = sandbox.join("work").to_string_lossy().into_owned();
     let timeout = timeout_s.clamp(5.0, 3600.0);
+    // The sandbox's drive letter stays leased until the command ends (S1.18p). `NO_LETTER`
+    // goes back as it is: nothing runs without the letter.
+    let letter = match hold_letter(&sandbox).await {
+        Ok(letter) => letter,
+        Err(error) => return Ok(fail(error)),
+    };
     let out = if background {
-        start_background(api, &sandbox, conv_id, command, shell, timeout, &changed).await
+        start_background(api, &sandbox, conv_id, command, shell, timeout, &changed, letter).await
     } else {
         let (mut session, mut result) = (String::new(), Value::Null);
         for reuse in [true, false] {
@@ -367,6 +373,7 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
             Value::Object(fields) => out.extend(fields),
             _ => return Ok(fail("no result")),
         }
+        drop(letter);
         let mut out = Value::Object(out);
         add_login_hint(&mut out);
         loopback_hint(conv_id, &mut out);
@@ -381,8 +388,26 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
     Ok(out)
 }
 
-/// A new sandbox terminal runs `command` on its own task; the answer comes at once.
-async fn start_background(api: &Arc<Api>, sandbox: &Path, conv_id: &str, command: &str, shell: &str, timeout: f64, changed: &[(String, String)]) -> Value {
+/// On Windows native walls, the sandbox's drive-letter lease: the same letter its terminal is
+/// walled on, held so no other sandbox is handed it mid-run. `None` elsewhere.
+// ponytail: the terminal's own `Wrap` drops its leases once the shell starts (terminals keep a
+// letterless Wrap); this lease covers sandbox_run until that one is kept for the session.
+async fn hold_letter(sandbox: &Path) -> Result<Option<walls::drives::Lease>, String> {
+    if !cfg!(windows) {
+        return Ok(None);
+    }
+    let dir = sandbox.to_path_buf();
+    blocking(move || match walls::level::level() {
+        walls::level::Level::Native(_) => walls::drives::lease(&dir).map(Some),
+        _ => Ok(None),
+    })
+    .await?
+}
+
+/// A new sandbox terminal runs `command` on its own task; the answer comes at once. `letter`
+/// is held by that task until the run has ended.
+#[allow(clippy::too_many_arguments)]
+async fn start_background(api: &Arc<Api>, sandbox: &Path, conv_id: &str, command: &str, shell: &str, timeout: f64, changed: &[(String, String)], letter: Option<walls::drives::Lease>) -> Value {
     let work = sandbox.join("work").to_string_lossy().into_owned();
     let opened = MANAGER.spawn(api, shell, &work, "sandbox", true, conv_id, false, false, true, changed).await;
     let session = opened["session_id"].as_str().unwrap_or_default().to_string();
@@ -426,6 +451,8 @@ async fn start_background(api: &Arc<Api>, sandbox: &Path, conv_id: &str, command
             add_hint(&mut result, hint);
             body.push_str(&format!("\nHint: {hint}"));
         }
+        // The run and its terminal have ended: the letter goes back.
+        drop(letter);
         keep_result(&sid, kept, result);
         wake_chat(&api, &conv, &sid, &body).await;
     });
@@ -1254,7 +1281,14 @@ pub async fn apply_saved_budgets(api: &Arc<Api>) {
 
 /// Every sandbox program and forward ends with the backend (`teardown::shutdown`).
 pub async fn shutdown() -> usize {
-    teardown::shutdown().await
+    let ended = teardown::shutdown().await;
+    let _ = blocking(shut_down).await;
+    ended
+}
+
+/// Ducky is closing: unmap every drive letter it made, after the work on them has ended.
+pub fn shut_down() {
+    walls::shutdown();
 }
 
 /// The refusals and the folder rules on what a test makes up.
@@ -1445,6 +1479,36 @@ mod tests {
     #[test]
     fn connect_hooks_connects_the_comparison() {
         assert!(body_of("fn connect_hooks(").contains("panel::connect_changes(resource_control::change_hooks())"));
+    }
+
+    #[test]
+    fn a_background_run_keeps_its_letter_until_it_ends() {
+        let run = body_of("async fn run_command(");
+        let held = run.find("hold_letter(&sandbox).await").expect("sandbox_run leases the letter");
+        assert!(held < run.find("start_background(").unwrap() && held < run.find("MANAGER.spawn(").unwrap(), "leased before anything starts");
+        assert!(run.contains("Err(error) => return Ok(fail(error))"), "NO_LETTER goes back as it is");
+        assert!(run.find("drop(letter)").unwrap() > run.find("run_agent_command(").unwrap(), "a foreground run holds it to the end");
+        let background = body_of("async fn start_background(");
+        let task = &background[background.find("tokio::spawn(async move").expect("the run's task")..];
+        assert!(task.find("drop(letter)").expect("the task holds the letter") > task.find("run_agent_command(").unwrap(), "held until the run ends");
+        assert!(body_of("async fn hold_letter(").contains("walls::drives::lease(&dir)"));
+    }
+
+    #[test]
+    fn shut_down_releases_the_letters() {
+        assert!(body_of("pub fn shut_down()").contains("walls::shutdown()"));
+        let shutdown = body_of("pub async fn shutdown() -> usize {");
+        assert!(shutdown.find("teardown::shutdown().await").unwrap() < shutdown.find("blocking(shut_down)").unwrap(), "the letters go after the work on them");
+    }
+
+    #[test]
+    fn start_up_calls_no_lease_before_the_stale_letters_are_gone() {
+        // drives.rs has no list of an earlier run's letters to unmap, so start-up leases none
+        // at all: the first lease comes with the first walled run.
+        for head in ["pub fn start_up(", "fn connect_hooks(", "pub async fn apply_saved_budgets("] {
+            let body = body_of(head);
+            assert!(!body.contains("drives::lease") && !body.contains("hold_letter"), "{head} leases a letter");
+        }
     }
 
     #[test]
