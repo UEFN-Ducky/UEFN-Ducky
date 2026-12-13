@@ -14,9 +14,10 @@ License:        LicenseRef-Ducky-Source-Available
 URL:            https://uefnducky.org
 ExclusiveArch:  x86_64 aarch64
 AutoReqProv:    no
-Requires:       webkit2gtk4.1, libayatana-appindicator-gtk3, libsecret, gtk3, espeak-ng, portaudio
+Requires:       webkit2gtk4.1, libayatana-appindicator-gtk3, libsecret, gtk3, espeak-ng, portaudio, bubblewrap
 Recommends:     git
 Recommends:     (wl-clipboard or xclip)
+Recommends:     podman
 
 %description
 UEFN Ducky runs AI agents, Verse tools and the UEFN editor bridge from one desktop app.

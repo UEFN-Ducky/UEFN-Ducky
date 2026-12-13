@@ -22,7 +22,7 @@ chmod -R a+rX "$work"
 echo "deb [signed-by=/usr/share/keyrings/uefn-ducky.gpg] file://$work/repo stable main" \
   > /etc/apt/sources.list.d/uefn-ducky.list
 apt-get update
-apt-cache show uefn-ducky | grep -E '^Depends:.*espeak-ng.*libportaudio2'
+apt-cache show uefn-ducky | grep -E '^Depends:.*espeak-ng.*libportaudio2.*bubblewrap'
 apt-get install -y uefn-ducky
 
 test -x /usr/bin/uefn-ducky

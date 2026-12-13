@@ -19,6 +19,16 @@ def test_control_depends_on_the_runtime_and_voice_libraries():
     assert {"libwebkit2gtk-4.1-0", "libayatana-appindicator3-1", "libsecret-1-0", "espeak-ng", "libportaudio2"} <= depends
 
 
+def test_depends_has_bubblewrap():
+    assert "bubblewrap" in _names(_fields()["Depends"])  # the native sandbox walls
+
+
+def test_recommends_has_podman():
+    fields = _fields()
+    assert "podman" in _names(fields["Recommends"])  # images and the sandbox VM, optional
+    assert "podman" not in _names(fields["Depends"])
+
+
 def test_control_is_filled_in_by_build_deb():
     fields = _fields()
     assert fields["Package"] == "uefn-ducky"
