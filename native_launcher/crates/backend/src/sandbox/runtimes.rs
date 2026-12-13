@@ -1,8 +1,10 @@
 //! Portable runtimes for sandboxes (`backend/sandbox/runtimes.py`): Node, uv (and Python
-//! through it), Git. Pinned versions, each zip checked against its publisher's SHA-256 before
-//! it is unpacked into the one shared folder (`tools/sandbox`) every sandbox's PATH includes.
+//! through it), Git, plus the engines adapter modules pin (WSL, Lima, Compose, cluster).
+//! Each [`Manifest`] is one pinned build for one OS and CPU, checked against its publisher's
+//! SHA-256 before it is unpacked into the one shared folder (`tools/sandbox`) every sandbox's
+//! PATH includes. A failed setup or update never touches the engine already in use.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -10,38 +12,108 @@ use serde_json::{json, Map, Value};
 
 use super::{fetch, paths};
 
-pub struct Runtime {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Os {
+    Windows,
+    Macos,
+    Linux,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arch {
+    X64,
+    Arm64,
+}
+
+/// How the pinned download becomes a folder: `setup_zip`, `setup_tar` or `setup_file`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Zip,
+    /// Any tar the OS `tar` reads (.tar, .tar.gz, .tar.xz).
+    Tar,
+    /// One file, saved as `check` inside the folder.
+    File,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub os: Os,
+    pub arch: Arch,
+}
+
+impl Target {
+    /// This PC, or None on an OS or CPU no manifest can serve.
+    pub fn current() -> Option<Target> {
+        let os = if cfg!(windows) {
+            Os::Windows
+        } else if cfg!(target_os = "macos") {
+            Os::Macos
+        } else if cfg!(target_os = "linux") {
+            Os::Linux
+        } else {
+            return None;
+        };
+        let arch = if cfg!(target_arch = "x86_64") {
+            Arch::X64
+        } else if cfg!(target_arch = "aarch64") {
+            Arch::Arm64
+        } else {
+            return None;
+        };
+        Some(Target { os, arch })
+    }
+}
+
+/// One pinned build of a runtime for one OS and CPU.
+#[derive(Debug)]
+pub struct Manifest {
     pub name: &'static str,
     pub version: &'static str,
+    pub os: Os,
+    pub arch: Arch,
+    pub kind: Kind,
     pub url: &'static str,
     pub sha256: &'static str,
+    /// Versioned folder under `tools/sandbox`, `<name>-<version>`: an update lands beside the
+    /// active one, so a failed update leaves it selected.
     pub folder: &'static str,
+    /// The one top folder to lift out of an archive ("" for none).
     pub strip: &'static str,
+    /// The file that proves the folder is ready, relative to it.
     pub check: &'static str,
 }
 
-pub const RUNTIMES: [Runtime; 3] = [
-    Runtime {
+pub const PORTABLE: [Manifest; 3] = [
+    Manifest {
         name: "node",
         version: "24.21.0",
+        os: Os::Windows,
+        arch: Arch::X64,
+        kind: Kind::Zip,
         url: "https://nodejs.org/dist/v24.21.0/node-v24.21.0-win-x64.zip",
         sha256: "158f7685b44de51f6c0df1d153526cbcd3e1bc739a8dfc607721cef75de9e541",
         folder: "node-24.21.0",
         strip: "node-v24.21.0-win-x64",
         check: "node.exe",
     },
-    Runtime {
+    Manifest {
         name: "uv",
         version: "0.12.23",
+        os: Os::Windows,
+        arch: Arch::X64,
+        kind: Kind::Zip,
         url: "https://github.com/astral-sh/uv/releases/download/0.12.23/uv-x86_64-pc-windows-msvc.zip",
         sha256: "75d05de6762778c31ee183398de7dd15093fad0ed90b1f236d8205ea5ec00c90",
         folder: "uv-0.12.23",
         strip: "",
         check: "uv.exe",
     },
-    Runtime {
+    Manifest {
         name: "git",
         version: "2.56.0.2",
+        os: Os::Windows,
+        arch: Arch::X64,
+        kind: Kind::Zip,
         url: "https://github.com/git-for-windows/git/releases/download/v2.56.0.windows.2/MinGit-2.56.0.2-64-bit.zip",
         sha256: "da35e72aa21c005a5a0d298cfbae110bc1609a815730ea0dde84b01a1b3cd3be",
         folder: "git-2.56.0.2",
@@ -49,8 +121,101 @@ pub const RUNTIMES: [Runtime; 3] = [
         check: "cmd/git.exe",
     },
 ];
+
+/// The single integration point: each adapter module (WSL, Lima, Compose, cluster) owns a
+/// `pub const MANIFESTS: [Manifest; N]` and adds `&its::MANIFESTS` here, nothing else.
+const ADAPTERS: &[&[Manifest]] = &[];
+
 pub const PYTHON_VERSION: &str = "3.12";
 static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Every pinned manifest, portable runtimes first.
+pub fn manifests() -> impl Iterator<Item = &'static Manifest> {
+    PORTABLE.iter().chain(ADAPTERS.iter().flat_map(|list| list.iter()))
+}
+
+/// What [`select`] decided for one runtime on this PC.
+#[derive(Debug)]
+pub enum Selection<'a> {
+    /// The pinned build is ready at this folder.
+    Installed(&'a Manifest, PathBuf),
+    /// Nothing ready yet.
+    Setup(&'a Manifest),
+    /// An older build is active at `from`; it stays active until `to` is fully in place.
+    Update { from: PathBuf, to: &'a Manifest },
+}
+
+/// A real pin: 64 hex characters over HTTPS. Anything else is an unverified download.
+fn pinned(spec: &Manifest) -> bool {
+    spec.url.starts_with("https://") && spec.sha256.len() == 64 && spec.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn label<T: std::fmt::Debug>(value: T) -> String {
+    format!("{value:?}").to_lowercase()
+}
+
+#[allow(clippy::disallowed_methods)] // called in spawn_blocking
+fn ready(folder: &Path, check: &str) -> bool {
+    folder.join(check).is_file()
+}
+
+/// The folder in use for `spec`'s runtime: its pinned build when ready, else the newest
+/// older `<name>-*` build that is. Call from `spawn_blocking`.
+#[allow(clippy::disallowed_methods)]
+pub fn active(spec: &Manifest, base: &Path) -> Option<PathBuf> {
+    let pinned_at = base.join(spec.folder);
+    if ready(&pinned_at, spec.check) {
+        return Some(pinned_at);
+    }
+    let prefix = format!("{}-", spec.name);
+    let mut older: Vec<PathBuf> = std::fs::read_dir(base)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.starts_with(&prefix) && !name.ends_with(".part") && !name.ends_with(".old")
+        })
+        .map(|entry| entry.path())
+        .filter(|folder| ready(folder, spec.check))
+        .collect();
+    // ponytail: name order, so node-9 beats node-24; compare parsed versions if two old builds ever coexist
+    older.sort();
+    older.pop()
+}
+
+/// Pick `name`'s manifest for `target` from `list` and say what to do with it under `base`.
+/// Refuses an unknown runtime, a missing OS or CPU build and an unpinned download.
+pub fn select_in<'a>(list: impl IntoIterator<Item = &'a Manifest>, name: &str, target: Option<Target>, base: &Path) -> Result<Selection<'a>, String> {
+    let named: Vec<&Manifest> = list.into_iter().filter(|spec| spec.name == name).collect();
+    if named.is_empty() {
+        return Err(format!("unknown runtime: {name}"));
+    }
+    let Some(target) = target else {
+        return Err(format!("{name} is not built for this PC's OS or CPU"));
+    };
+    let for_os: Vec<&Manifest> = named.into_iter().filter(|spec| spec.os == target.os).collect();
+    if for_os.is_empty() {
+        return Err(format!("{name} has no build for {}", label(target.os)));
+    }
+    let Some(spec) = for_os.into_iter().find(|spec| spec.arch == target.arch) else {
+        return Err(format!("{name} has no {} build for {}", label(target.arch), label(target.os)));
+    };
+    if !pinned(spec) {
+        return Err(format!("{name} {} has no pinned HTTPS download and SHA-256; refusing an unverified download", spec.version));
+    }
+    let pinned_at = base.join(spec.folder);
+    Ok(match active(spec, base) {
+        Some(folder) if folder == pinned_at => Selection::Installed(spec, folder),
+        Some(from) => Selection::Update { from, to: spec },
+        None => Selection::Setup(spec),
+    })
+}
+
+/// [`select_in`] over every manifest for this PC. Call from `spawn_blocking`.
+pub fn select(name: &str) -> Result<Selection<'static>, String> {
+    select_in(manifests(), name, Target::current(), &paths::tools_root())
+}
 
 /// The newest uv-installed Python, or "". Call from `spawn_blocking`.
 #[allow(clippy::disallowed_methods)]
@@ -67,14 +232,14 @@ pub fn python_exe() -> String {
     found.pop().map(|exe| exe.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-/// Runtimes ready now: name to folder. Call from `spawn_blocking`.
-#[allow(clippy::disallowed_methods)]
+/// Runtimes ready now on this PC: name to active folder. Call from `spawn_blocking`.
 pub fn installed() -> Map<String, Value> {
     let base = paths::tools_root();
     let mut out = Map::new();
-    for spec in &RUNTIMES {
-        if base.join(spec.folder).join(spec.check).is_file() {
-            out.insert(spec.name.into(), json!(base.join(spec.folder).to_string_lossy()));
+    let here = Target::current();
+    for spec in manifests().filter(|spec| here == Some(Target { os: spec.os, arch: spec.arch })) {
+        if let Some(folder) = active(spec, &base) {
+            out.insert(spec.name.into(), json!(folder.to_string_lossy()));
         }
     }
     let python = python_exe();
@@ -84,39 +249,130 @@ pub fn installed() -> Map<String, Value> {
     out
 }
 
-/// Unpack `archive` into `dest` (through `dest.part`), refusing any entry that would land
-/// outside it; `strip` is the one top folder to lift out.
+fn beside(dest: &Path, suffix: &str) -> PathBuf {
+    let mut name = dest.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// An archive entry that would land outside its folder.
+fn escapes(entry: &str) -> bool {
+    Path::new(entry).components().any(|part| matches!(part, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+}
+
 #[allow(clippy::disallowed_methods)] // called in spawn_blocking
-pub fn unzip(archive: &Path, dest: &Path, strip: &str) -> Result<(), String> {
-    let mut tmp = dest.as_os_str().to_owned();
-    tmp.push(".part");
-    let tmp = PathBuf::from(tmp);
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).map_err(|error| error.to_string())?;
+fn unzip_into(archive: &Path, staged: &Path) -> Result<(), String> {
     let file = std::fs::File::open(archive).map_err(|error| error.to_string())?;
     let mut package = zip::ZipArchive::new(file).map_err(|error| error.to_string())?;
     for at in 0..package.len() {
         let entry = package.by_index(at).map_err(|error| error.to_string())?;
         if entry.enclosed_name().is_none() {
-            let _ = std::fs::remove_dir_all(&tmp);
             return Err(format!("unsafe path in the archive: {}", entry.name()));
         }
     }
-    package.extract(&tmp).map_err(|error| error.to_string())?;
-    let src = if strip.is_empty() { tmp.clone() } else { tmp.join(strip) };
-    if dest.exists() {
-        let _ = std::fs::remove_dir_all(dest);
+    package.extract(staged).map_err(|error| error.to_string())
+}
+
+/// The OS tar: Windows' own bsdtar by full path (a Git-for-Windows GNU tar on PATH reads
+/// `C:` as a remote host), else `tar` from PATH.
+fn tar_command() -> std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let mut command = std::process::Command::new(root.join("System32").join("tar.exe"));
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        command
     }
-    std::fs::rename(&src, dest).map_err(|error| error.to_string())?;
-    let _ = std::fs::remove_dir_all(&tmp);
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("tar")
+    }
+}
+
+fn tar_run(args: &[&std::ffi::OsStr]) -> Result<String, String> {
+    let out = tar_command().args(args).stdin(Stdio::null()).output().map_err(|error| format!("tar: {error}"))?;
+    if !out.status.success() {
+        return Err(format!("tar failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Lists the tar first and refuses any entry outside the folder, like [`unzip_into`].
+fn untar_into(archive: &Path, staged: &Path) -> Result<(), String> {
+    let listing = tar_run(&["-tf".as_ref(), archive.as_os_str()])?;
+    if let Some(bad) = listing.lines().find(|entry| escapes(entry)) {
+        return Err(format!("unsafe path in the archive: {bad}"));
+    }
+    tar_run(&["-xf".as_ref(), archive.as_os_str(), "-C".as_ref(), staged.as_os_str()]).map(|_| ())
+}
+
+#[allow(clippy::disallowed_methods)] // called in spawn_blocking
+fn place_file(download: &Path, staged: &Path, check: &str) -> Result<(), String> {
+    if check.is_empty() || escapes(check) {
+        return Err(format!("a single-file runtime needs a plain check path, not {check:?}"));
+    }
+    let to = staged.join(check);
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    std::fs::copy(download, to).map(|_| ()).map_err(|error| error.to_string())
+}
+
+/// Put `src` at `dest`; an old `dest` moves to `dest.old` and comes back if the move fails.
+#[allow(clippy::disallowed_methods)] // called in spawn_blocking
+fn swap_in(src: &Path, dest: &Path) -> Result<(), String> {
+    let old = beside(dest, ".old");
+    let _ = std::fs::remove_dir_all(&old);
+    let had = dest.exists();
+    if had {
+        std::fs::rename(dest, &old).map_err(|error| format!("could not move the old {} aside: {error}", dest.display()))?;
+    }
+    if let Err(error) = std::fs::rename(src, dest) {
+        if had {
+            let _ = std::fs::rename(&old, dest);
+        }
+        return Err(error.to_string());
+    }
+    let _ = std::fs::remove_dir_all(&old);
     Ok(())
 }
 
-/// Make `runtime` (node, uv, python, git) ready; does nothing when it already is.
+/// Unpack `download` into `dest` through `dest.part`: the staged folder must hold `check`
+/// ("" skips that) before it replaces `dest`, so a bad download never touches a ready one.
+#[allow(clippy::disallowed_methods)] // called in spawn_blocking
+pub fn install(download: &Path, dest: &Path, kind: Kind, strip: &str, check: &str) -> Result<(), String> {
+    let staged = beside(dest, ".part");
+    let _ = std::fs::remove_dir_all(&staged);
+    std::fs::create_dir_all(&staged).map_err(|error| error.to_string())?;
+    let done = match kind {
+        Kind::Zip => unzip_into(download, &staged),
+        Kind::Tar => untar_into(download, &staged),
+        Kind::File => place_file(download, &staged, check),
+    }
+    .and_then(|()| {
+        let src = if strip.is_empty() || kind == Kind::File { staged.clone() } else { staged.join(strip) };
+        if !check.is_empty() && !ready(&src, check) {
+            return Err(format!("{check} is missing from the download"));
+        }
+        swap_in(&src, dest)
+    });
+    let _ = std::fs::remove_dir_all(&staged);
+    done
+}
+
+/// Unpack a zip into `dest`, refusing any entry that would land outside it; `strip` is the
+/// one top folder to lift out.
+pub fn unzip(archive: &Path, dest: &Path, strip: &str) -> Result<(), String> {
+    install(archive, dest, Kind::Zip, strip, "")
+}
+
+/// Make `runtime` (node, uv, python, git or an adapter's engine) ready; does nothing when it
+/// already is.
 pub async fn setup(runtime: &str) -> Value {
     let name = runtime.trim().to_lowercase();
     if name == "python" {
-        let uv = setup_zip("uv").await;
+        let uv = setup_pinned("uv").await;
         if uv["ok"] != true {
             return uv;
         }
@@ -152,38 +408,47 @@ pub async fn setup(runtime: &str) -> Value {
         }
         return json!({"ok": true, "runtime": "python", "path": found, "version": PYTHON_VERSION});
     }
-    setup_zip(&name).await
+    setup_pinned(&name).await
 }
 
-/// One of [`RUNTIMES`], from its pinned zip.
-async fn setup_zip(name: &str) -> Value {
-    let Some(spec) = RUNTIMES.iter().find(|spec| spec.name == name) else {
-        return json!({"ok": false, "error": "runtime must be node, python, uv or git."});
+/// Set up or update one manifest runtime: download, verify, unpack beside the active build.
+async fn setup_pinned(name: &str) -> Value {
+    let _held = LOCK.lock().await;
+    let asked = name.to_string();
+    let chosen = tokio::task::spawn_blocking(move || select(&asked)).await.map_err(|error| error.to_string()).and_then(|chosen| chosen);
+    let (spec, from) = match chosen {
+        Err(error) => return json!({"ok": false, "error": error}),
+        Ok(Selection::Installed(spec, folder)) => {
+            return json!({"ok": true, "runtime": name, "path": folder.to_string_lossy(), "version": spec.version, "already": true});
+        }
+        Ok(Selection::Setup(spec)) => (spec, None),
+        Ok(Selection::Update { from, to }) => (to, Some(from)),
     };
-    if !cfg!(windows) {
-        return json!({"ok": false, "error": "Portable runtimes are set up on Windows only."});
-    }
     let base = paths::tools_root();
     let folder = base.join(spec.folder);
-    let _held = LOCK.lock().await;
-    let probe = folder.join(spec.check);
-    #[allow(clippy::disallowed_methods)] // a blocking thread
-    let ready = tokio::task::spawn_blocking(move || probe.is_file()).await.unwrap_or(false);
-    if ready {
-        return json!({"ok": true, "runtime": name, "path": folder.to_string_lossy(), "version": spec.version, "already": true});
-    }
-    let archive = base.join(format!("{}.zip", spec.folder));
-    let got = fetch::download(spec.url, &archive, 300 * 1024 * 1024, spec.sha256, 1800.0).await;
-    let (zip_at, dest, strip) = (archive.clone(), folder.clone(), spec.strip);
+    let ext = match spec.kind {
+        Kind::Zip => "zip",
+        Kind::Tar => "tar",
+        Kind::File => "download",
+    };
+    let download = base.join(format!("{}.{ext}", spec.folder));
+    let got = fetch::download(spec.url, &download, 300 * 1024 * 1024, spec.sha256, 1800.0).await;
+    let (at, dest) = (download.clone(), folder.clone());
     let unpacked = match got {
-        Ok(got) => tokio::task::spawn_blocking(move || unzip(&zip_at, &dest, strip)).await.map_err(|error| error.to_string()).and_then(|done| done).map(|()| got),
+        Ok(got) => tokio::task::spawn_blocking(move || install(&at, &dest, spec.kind, spec.strip, spec.check))
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|done| done)
+            .map(|()| got),
         Err(error) => Err(error),
     };
     #[allow(clippy::disallowed_methods)] // a blocking thread
-    let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(archive)).await;
-    match unpacked {
-        Ok(got) => json!({"ok": true, "runtime": name, "path": folder.to_string_lossy(), "version": spec.version, "sha256": got["sha256"]}),
-        Err(error) => json!({"ok": false, "error": format!("Setting up {name} failed: {error}")}),
+    let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(download)).await;
+    // ponytail: the replaced build stays on disk (a running sandbox may still use it); prune when disk matters
+    match (unpacked, from) {
+        (Ok(got), from) => json!({"ok": true, "runtime": name, "path": folder.to_string_lossy(), "version": spec.version, "sha256": got["sha256"], "replaced": from.map(|from| from.to_string_lossy().into_owned())}),
+        (Err(error), Some(from)) => json!({"ok": false, "error": format!("Updating {name} failed: {error}"), "active": from.to_string_lossy()}),
+        (Err(error), None) => json!({"ok": false, "error": format!("Setting up {name} failed: {error}")}),
     }
 }
 
@@ -192,6 +457,19 @@ async fn setup_zip(name: &str) -> Value {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    const SHA: &str = "158f7685b44de51f6c0df1d153526cbcd3e1bc739a8dfc607721cef75de9e541";
+    const WIN_X64: Option<Target> = Some(Target { os: Os::Windows, arch: Arch::X64 });
+
+    fn tool(arch: Arch, sha256: &'static str) -> Manifest {
+        Manifest { name: "tool", version: "2.0", os: Os::Windows, arch, kind: Kind::Zip, url: "https://example.test/tool.zip", sha256, folder: "tool-2.0", strip: "", check: "tool.exe" }
+    }
+
+    fn scratch() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ducky-runtimes-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     fn archive(dir: &Path, entries: &[&str]) -> PathBuf {
         let path = dir.join("a.zip");
@@ -204,10 +482,14 @@ mod tests {
         path
     }
 
+    fn put(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
     #[test]
     fn a_zip_unpacks_with_its_top_folder_lifted_and_never_outside() {
-        let dir = std::env::temp_dir().join(format!("ducky-runtimes-{}", crate::api::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch();
         let good = archive(&dir, &["top/bin/tool.exe"]);
         unzip(&good, &dir.join("tool"), "top").unwrap();
         assert!(dir.join("tool/bin/tool.exe").is_file());
@@ -219,6 +501,94 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_runtimes_are_refused() {
-        assert_eq!(setup("ruby").await["error"], "runtime must be node, python, uv or git.");
+        assert_eq!(setup("ruby").await["error"], "unknown runtime: ruby");
+    }
+
+    #[test]
+    fn an_unsupported_architecture_or_os_is_refused() {
+        let dir = scratch();
+        let list = [tool(Arch::X64, SHA)];
+        let arm = Some(Target { os: Os::Windows, arch: Arch::Arm64 });
+        assert_eq!(select_in(&list, "tool", arm, &dir).unwrap_err(), "tool has no arm64 build for windows");
+        let linux = Some(Target { os: Os::Linux, arch: Arch::X64 });
+        assert_eq!(select_in(&list, "tool", linux, &dir).unwrap_err(), "tool has no build for linux");
+        assert!(select_in(&list, "tool", None, &dir).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_unpinned_checksum_is_refused_before_any_download() {
+        let dir = scratch();
+        for sha in ["", "abc", "zz5f7685b44de51f6c0df1d153526cbcd3e1bc739a8dfc607721cef75de9e541"] {
+            let list = [tool(Arch::X64, sha)];
+            assert!(select_in(&list, "tool", WIN_X64, &dir).unwrap_err().contains("unverified download"), "{sha:?}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn every_shipped_manifest_is_pinned() {
+        for spec in manifests() {
+            assert!(pinned(spec), "{} {}", spec.name, spec.version);
+            assert!(spec.folder.starts_with(&format!("{}-", spec.name)), "{}", spec.folder);
+        }
+    }
+
+    #[test]
+    fn an_existing_install_is_selected_and_an_older_one_asks_for_an_update() {
+        let dir = scratch();
+        let list = [tool(Arch::X64, SHA)];
+        assert!(matches!(select_in(&list, "tool", WIN_X64, &dir).unwrap(), Selection::Setup(_)));
+        put(&dir.join("tool-1.0/tool.exe"), "old");
+        match select_in(&list, "tool", WIN_X64, &dir).unwrap() {
+            Selection::Update { from, to } => assert_eq!((from, to.version), (dir.join("tool-1.0"), "2.0")),
+            other => panic!("{other:?}"),
+        }
+        put(&dir.join("tool-2.0/tool.exe"), "new");
+        assert!(matches!(select_in(&list, "tool", WIN_X64, &dir).unwrap(), Selection::Installed(_, folder) if folder == dir.join("tool-2.0")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failed_upgrade_leaves_the_active_engine_selected() {
+        let dir = scratch();
+        let list = [tool(Arch::X64, SHA)];
+        put(&dir.join("tool-1.0/tool.exe"), "old");
+        let broken = archive(&dir, &["readme.txt"]);
+        assert_eq!(install(&broken, &dir.join("tool-2.0"), Kind::Zip, "", "tool.exe").unwrap_err(), "tool.exe is missing from the download");
+        assert!(!dir.join("tool-2.0").exists() && !dir.join("tool-2.0.part").exists());
+        assert_eq!(active(&list[0], &dir), Some(dir.join("tool-1.0")));
+        assert!(matches!(select_in(&list, "tool", WIN_X64, &dir).unwrap(), Selection::Update { .. }));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_broken_reinstall_keeps_the_ready_folder() {
+        let dir = scratch();
+        put(&dir.join("tool-2.0/tool.exe"), "ready");
+        let broken = archive(&dir, &["readme.txt"]);
+        assert!(install(&broken, &dir.join("tool-2.0"), Kind::Zip, "", "tool.exe").is_err());
+        assert_eq!(std::fs::read_to_string(dir.join("tool-2.0/tool.exe")).unwrap(), "ready");
+        let good = archive(&dir, &["tool.exe"]);
+        install(&good, &dir.join("tool-2.0"), Kind::Zip, "", "tool.exe").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("tool-2.0/tool.exe")).unwrap(), "x");
+        assert!(!dir.join("tool-2.0.old").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_single_file_runtime_lands_at_its_check_path() {
+        let dir = scratch();
+        put(&dir.join("dl"), "bin");
+        install(&dir.join("dl"), &dir.join("kubectl-1.0"), Kind::File, "", "bin/kubectl.exe").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("kubectl-1.0/bin/kubectl.exe")).unwrap(), "bin");
+        assert!(install(&dir.join("dl"), &dir.join("x-1.0"), Kind::File, "", "../x.exe").is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tar_entries_outside_the_folder_are_spotted() {
+        assert!(escapes("../evil") && escapes("/etc/passwd") && escapes("a/../../b"));
+        assert!(!escapes("lima-1.0/bin/limactl") && !escapes("./bin/x"));
     }
 }
