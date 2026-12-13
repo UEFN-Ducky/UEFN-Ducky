@@ -375,7 +375,7 @@ pub const FAILURE_CODES: &[&str] = &[
 
 const RUN_ARGS: &[(&str, &str, bool)] = &[
     ("command", "string", true), ("shell", "string", false), ("background", "boolean", false),
-    ("timeout_s", "number", false), ("expect_minutes", "number", false), ("trace", "boolean", false),
+    ("timeout_s", "number", false), ("expect_minutes", "number", false), ("image", "string", false), ("trace", "boolean", false),
 ];
 
 pub const SANDBOX_TOOLS: &[SandboxTool] = &[
@@ -410,7 +410,22 @@ pub const SANDBOX_TOOLS: &[SandboxTool] = &[
 ];
 
 /// Arguments agreed for a live tool and not in its contract yet: (tool, argument).
-pub const PENDING_ARGS: &[(&str, &str)] = &[("sandbox_run", "trace")];
+pub const PENDING_ARGS: &[(&str, &str)] = &[];
+
+/// What each tool refuses, one line its description carries (S8.2) once it is live.
+pub const REFUSES: &[(&str, &str)] = &[
+    ("sandbox_run", "git push, docker, podman, kubectl."),
+    ("sandbox_stats", "Other chats' rows never show: they are one number."),
+    ("sandbox_limits", "Refuses another chat's row, a cap above its budget, or below its use without force=true."),
+    ("sandbox_inventory", "Refuses other chats' and projects' resources."),
+    ("sandbox_inspect_service", "Refuses services this chat doesn't own; never answers file contents, credentials or raw inspect output."),
+    ("sandbox_job_status", "Refuses jobs this chat didn't start."),
+    ("sandbox_events", "Refuses services this chat doesn't own; log excerpts are bounded."),
+    ("sandbox_project_preview", "Refuses files outside the project, and Ask and Plan mode."),
+    ("sandbox_container_create", "Refuses without this chat's unexpired preview at the current revision."),
+    ("sandbox_service_action", "Refuses another chat's service, and rebuild or recover without a current preview."),
+    ("sandbox_job_cancel", "Refuses jobs this chat didn't start."),
+];
 
 pub const SERVICE_ACTIONS: &[&str] = &["start", "stop", "restart", "rebuild", "recover"];
 
@@ -650,6 +665,30 @@ mod sandbox_contract_tests {
                 }
                 assert_eq!(props[*arg]["type"], *kind, "{}.{arg}", t.name);
             }
+        }
+    }
+
+    #[test]
+    fn every_tool_says_what_it_refuses_and_live_descriptions_carry_it() {
+        for t in SANDBOX_TOOLS {
+            let line = REFUSES.iter().find(|(n, _)| *n == t.name).map(|(_, l)| *l).unwrap_or_default();
+            assert!(!line.is_empty(), "{} has no refusal line", t.name);
+            if let Some(contract) = crate::tools::CONTRACT.get(t.name) {
+                assert!(contract["description"].as_str().unwrap_or("").contains(line), "{}'s description lacks: {line}", t.name);
+            }
+        }
+    }
+
+    #[test]
+    fn sandbox_run_documents_image_and_trace() {
+        let run = &crate::tools::CONTRACT["sandbox_run"];
+        let text = run["description"].as_str().unwrap_or("");
+        assert!(text.contains("Docker image") && text.contains("/work") && text.contains("trace=true"));
+        assert_eq!(run["input"]["properties"]["image"]["default"], "");
+        assert_eq!(run["input"]["properties"]["trace"]["default"], false);
+        for (name, words) in [("sandbox_open", "walls_backend"), ("sandbox_setup", "podman"), ("sandbox_launch", "open_ports"),
+            ("sandbox_look", "open_ports"), ("sandbox_mcp", "walls"), ("sandbox_worktree", "push from the project")] {
+            assert!(crate::tools::CONTRACT[name]["description"].as_str().unwrap_or("").contains(words), "{name}: {words}");
         }
     }
 

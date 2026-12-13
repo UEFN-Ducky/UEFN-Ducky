@@ -6074,7 +6074,7 @@
   }
  },
  "sandbox_launch": {
-  "description": "Start an app or server that keeps running, inside the sandbox (its own profile folders,\na memory cap, stopped with its whole process tree by sandbox_stop or when Ducky closes).\n\nprogram: a path inside the sandbox, or a runtime on its PATH (node, python, npm.cmd, uv).\nports: environment variable names that each get a free port (e.g. [\"PORT\"]; a test Ducky:\n[\"UEFN_DUCKY_PANEL_PORT\", \"UEFN_DUCKY_PORT\"]); the ports come back and count as this\nsandbox's. \"%PORT%\" (any ports or env name) in args becomes its value. files: {path inside the sandbox: text} written first (e.g. a program's settings\nfile under appdata/Local). Then sandbox_look, browser_open('localhost:<port>'), sandbox_http\nor sandbox_mcp. Asks first unless the chat allows sandbox commands.",
+  "description": "Start an app or server that keeps running, inside the sandbox (its own profile folders,\na memory cap, stopped with its whole process tree by sandbox_stop or when Ducky closes).\n\nprogram: a path inside the sandbox, or a runtime on its PATH (node, python, npm.cmd, uv).\nports: environment variable names that each get a free port (e.g. [\"PORT\"]; a test Ducky:\n[\"UEFN_DUCKY_PANEL_PORT\", \"UEFN_DUCKY_PORT\"]); the ports come back and count as this\nsandbox's. \"%PORT%\" (any ports or env name) in args becomes its value. files: {path inside the sandbox: text} written first (e.g. a program's settings\nfile under appdata/Local). Then sandbox_look, browser_open('localhost:<port>'), sandbox_http\nor sandbox_mcp. Asks first unless the chat allows sandbox commands.\n\nRuns inside the sandbox's walls. open_ports names the port to open from outside.",
   "input": {
    "properties": {
     "args": {
@@ -6170,7 +6170,7 @@
   }
  },
  "sandbox_look": {
-  "description": "A sandbox program's state: alive, memory, CPU, listening ports, recent output and its\nwindows; capture=true (or an hwnd) saves a picture of its window in this chat (open it\nwith view_image). No pid: every program running in this chat's sandbox.",
+  "description": "A sandbox program's state: alive, memory, CPU, listening ports, recent output and its\nwindows; capture=true (or an hwnd) saves a picture of its window in this chat (open it\nwith view_image). No pid: every program running in this chat's sandbox.\nopen_ports names the port to open from outside.",
   "input": {
    "properties": {
     "capture": {
@@ -6204,7 +6204,7 @@
   }
  },
  "sandbox_mcp": {
-  "description": "Call tools on an MCP server the sandbox runs, in one session: start one (command = a\nprogram inside the sandbox, e.g. a test Ducky's host/UEFN-Ducky-Bridge.exe with args\n[\"bridge\", \"--port\", \"<its UEFN_DUCKY_PORT>\"] and env {\"UEFN_DUCKY_PANEL_PORT\": ..., \"DUCKY_CONV_ID\": ...})\nor reach one at url on a port the sandbox owns. calls = [{\"tool\": name, \"arguments\": {...}}, ...].\nPictures a tool returns are saved in this chat. Asks first when it starts a program.",
+  "description": "Call tools on an MCP server the sandbox runs, in one session: start one (command = a\nprogram inside the sandbox, e.g. a test Ducky's host/UEFN-Ducky-Bridge.exe with args\n[\"bridge\", \"--port\", \"<its UEFN_DUCKY_PORT>\"] and env {\"UEFN_DUCKY_PANEL_PORT\": ..., \"DUCKY_CONV_ID\": ...})\nor reach one at url on a port the sandbox owns. calls = [{\"tool\": name, \"arguments\": {...}}, ...].\nPictures a tool returns are saved in this chat. Asks first when it starts a program.\nRuns inside the sandbox's walls.",
   "input": {
    "properties": {
     "args": {
@@ -6279,7 +6279,7 @@
   }
  },
  "sandbox_open": {
-  "description": "This chat's sandbox: its folders (work, downloads), its own profile folders, size, portable\nruntimes ready, programs running and what happened so far. Creates it the first time.\n\nUse a sandbox for anything you would otherwise do in a scratch folder: try a library or a\nprogram, clone and build a repo, reproduce a bug, run a test copy of Ducky (only when tests\ncan't cover the change). Never the\nproject, never the OS temp folder. Recipe: skill_read_subskill(\"ducky\", \"sandbox\").",
+  "description": "This chat's sandbox: its folders (work, downloads), its own profile folders, size, portable\nruntimes ready, programs running and what happened so far. Creates it the first time.\n\nUse a sandbox for anything you would otherwise do in a scratch folder: try a library or a\nprogram, clone and build a repo, reproduce a bug, run a test copy of Ducky (only when tests\ncan't cover the change). Never the\nproject, never the OS temp folder. Recipe: skill_read_subskill(\"ducky\", \"sandbox\").\n\nAnswers how the sandbox is walled (walls, walls_backend, walls_why) and whether images\nwork (images, images_why).",
   "input": {
    "properties": {
     "pretty": {
@@ -6319,7 +6319,7 @@
   }
  },
  "sandbox_run": {
-  "description": "Run a command in the sandbox's own terminal (cwd = its work folder, its own profile\nfolders and caches; visible in the header's terminal list) and wait for it. Asks first\nunless the chat allows sandbox commands. For servers and apps that keep running, use\nsandbox_launch instead. Never runs: admin, system installers, registry/PATH changes,\nscheduled tasks, releases/publishes/deploys, git push.\n\nbackground=true for anything over a minute (test suites, builds): the chat stays free;\ncheck with sandbox_output. It returns at once with its session_id.\n\nexpect_minutes: how long this run should take; shows the person a progress bar, and a run\nthree times slower (at least 2 min) comes back still running.",
+  "description": "Run a command in the sandbox's own terminal (cwd = its work folder, its own profile\nfolders and caches; visible in the header's terminal list) and wait for it. Asks first\nunless the chat allows sandbox commands. For servers and apps that keep running, use\nsandbox_launch instead. Never runs: admin, system installers, registry/PATH changes,\nscheduled tasks, releases/publishes/deploys, git push, docker, podman, kubectl.\n\nimage: run the command in this Docker image (Podman), with work mounted at /work.\ntrace=true: report what the walls blocked (denied, denied_report).\n\nbackground=true for anything over a minute (test suites, builds): the chat stays free;\ncheck with sandbox_output. It returns at once with its session_id.\n\nexpect_minutes: how long this run should take; shows the person a progress bar, and a run\nthree times slower (at least 2 min) comes back still running.",
   "input": {
    "properties": {
     "background": {
@@ -6336,6 +6336,11 @@
      "title": "Expect Minutes",
      "type": "number"
     },
+    "image": {
+     "default": "",
+     "title": "Image",
+     "type": "string"
+    },
     "pretty": {
      "default": false,
      "title": "Pretty",
@@ -6350,6 +6355,11 @@
      "default": 600.0,
      "title": "Timeout S",
      "type": "number"
+    },
+    "trace": {
+     "default": false,
+     "title": "Trace",
+     "type": "boolean"
     }
    },
    "required": [
@@ -6360,7 +6370,7 @@
   }
  },
  "sandbox_setup": {
-  "description": "Make a portable runtime ready for every sandbox: node (Node 24 + npm), python (3.12 via\nuv), uv, or git (MinGit). Pinned versions, checked against the publisher's SHA-256, kept in\nDucky's own tools folder; nothing installs system-wide. Asks first the first time.",
+  "description": "Make a portable runtime ready for every sandbox: node (Node 24 + npm), python (3.12 via\nuv), uv, or git (MinGit). Pinned versions, checked against the publisher's SHA-256, kept in\nDucky's own tools folder; nothing installs system-wide. Asks first the first time.\n\nruntime: node, python, uv, git or podman. In a VM sandbox node and python are installed\nwith apt-get.",
   "input": {
    "properties": {
     "pretty": {
@@ -6400,7 +6410,7 @@
   }
  },
  "sandbox_worktree": {
-  "description": "A clean, detached git worktree of one of the person's projects at ``commit``, inside the\nsandbox: a build or test sees exactly that commit, never uncommitted work from other chats.\n``copy`` lists ignored files the build needs (relative paths, taken from the repo or from\n``copy_from``, another checkout of it). Removed when the sandbox is cleared. Asks first.",
+  "description": "A clean, detached git worktree of one of the person's projects at ``commit``, inside the\nsandbox: a build or test sees exactly that commit, never uncommitted work from other chats.\n``copy`` lists ignored files the build needs (relative paths, taken from the repo or from\n``copy_from``, another checkout of it). Removed when the sandbox is cleared. Asks first.\nCommit and rebase in the worktree; fetch and push from the project.",
   "input": {
    "properties": {
     "commit": {
