@@ -3444,7 +3444,7 @@ export interface PanelApi {
     holes?: number[][],
   ): Promise<{ ok?: boolean; error?: string }>;
   browser_pane_navigate?(pane_id: string, url: string): Promise<{ ok?: boolean; error?: string }>;
-  browser_pane_command?(pane_id: string, command: string): Promise<{ ok?: boolean; error?: string }>;
+  browser_pane_command?(pane_id: string, command: string, arg?: unknown): Promise<{ ok?: boolean; error?: string }>;
   browser_pane_state?(pane_id: string): Promise<BrowserPaneState>;
   browser_pane_close?(pane_id: string): Promise<{ ok?: boolean; closed?: boolean }>;
   /** JPEG data URL of what the pane shows, painted in its place under HTML overlays. */

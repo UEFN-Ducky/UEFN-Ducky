@@ -884,6 +884,12 @@ export const BRIDGE_HANDLERS: Record<string, BridgeHandler> = {
     const api = getApi();
     if (!api?.browser_pane_command) throw new Error("browser panes unavailable");
     const command = typeof params.command === "string" ? params.command : "";
+    // Only `shield` (the sites the ad/tracker blocker is off for) takes an argument: no other
+    // command, DevTools least of all, gets one from a plugin.
+    if (command === "shield") {
+      const off = (Array.isArray(params.off) ? params.off : []).filter((h): h is string => typeof h === "string");
+      return await api.browser_pane_command(browserPaneId(ctx, params), command, { off: off.slice(0, 500) });
+    }
     return await api.browser_pane_command(browserPaneId(ctx, params), command);
   },
   "browser.state": async (ctx, params) => {

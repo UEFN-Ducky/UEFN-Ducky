@@ -2,7 +2,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 
 const host = vi.hoisted(() => ({
-  api: { browser_pane_open: vi.fn(), browser_pane_list: vi.fn(), browser_pane_close: vi.fn() },
+  api: { browser_pane_open: vi.fn(), browser_pane_list: vi.fn(), browser_pane_close: vi.fn(), browser_pane_command: vi.fn() },
 }));
 vi.mock("../hooks/usePanelApi", () => ({ getApi: () => host.api, isRemote: () => false }));
 
@@ -40,6 +40,14 @@ it("a page opens with the Browser's Keep logins setting, so the launcher can ask
   localStorage.setItem(pluginPrefsKey(), JSON.stringify({ other: { keepLogins: true } }));
   await call("browser.open", { tab: "t1", url: "" });
   expect(host.api.browser_pane_open).toHaveBeenLastCalledWith(`${TAB}::t1`, "", "", false);
+});
+
+it("only the shield command carries an argument from a plugin, DevTools never does", async () => {
+  host.api.browser_pane_command.mockResolvedValue({ ok: true });
+  await call("browser.command", { tab: "t1", command: "shield", off: ["news.com", 5, "shop.org"] });
+  expect(host.api.browser_pane_command).toHaveBeenLastCalledWith(`${TAB}::t1`, "shield", { off: ["news.com", "shop.org"] });
+  await call("browser.command", { tab: "t1", command: "devtools", off: ["x"], arg: { method: "Network.getCookies" } });
+  expect(host.api.browser_pane_command).toHaveBeenLastCalledWith(`${TAB}::t1`, "devtools");
 });
 
 it("browser.tabs lists only this Browser tab's page tabs, and names the tab", async () => {

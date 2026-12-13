@@ -21,7 +21,8 @@
 //! bot checks: [`NEVER_BLOCK`]), tracking parameters (`utm_*`, `fbclid`...) cut from page
 //! addresses, `Sec-GPC: 1` on every request, WebRTC kept off local IPs, SmartScreen on,
 //! autofill and password saving off.
-//! ponytail: no per-site switch; add one to the Browser settings when a site needs a tracker.
+//! The Browser's shield button turns blocking off for one site: `browser_pane_command(_, "shield",
+//! {off: [hosts]})` sets those sites for every pane (pages on them load ads and trackers).
 //!
 //! Ducky's own backend reaches the panes through the page (`launcher_panes.py` asks
 //! `UiRpcBridge.tsx`'s `browser_pane`). For the Browser plugin's agent tools
@@ -41,7 +42,7 @@ use base64::Engine;
 use serde_json::{json, Value};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
-    take_pwstr, CallDevToolsProtocolMethodCompletedHandler, CapturePreviewCompletedHandler, ClearBrowsingDataCompletedHandler,
+    take_pwstr, AddScriptToExecuteOnDocumentCreatedCompletedHandler, CallDevToolsProtocolMethodCompletedHandler, CapturePreviewCompletedHandler, ClearBrowsingDataCompletedHandler,
     CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler, ExecuteScriptCompletedHandler,
     GetCookiesCompletedHandler, HistoryChangedEventHandler, NavigationCompletedEventHandler,
@@ -164,6 +165,26 @@ pub(super) fn blocked_host(host: &str) -> bool {
     });
     let listed = suffixes(&host).any(|h| list.contains(h));
     listed
+}
+
+/// The page at `page_url` is on a site the person turned the blocker off for.
+pub(super) fn site_off(page_url: &str, off: &HashSet<String>) -> bool {
+    let host = url_parts(page_url).map(|(_, h, _)| h).unwrap_or_default();
+    let on_list = !host.is_empty() && suffixes(&host).any(|h| off.contains(h));
+    on_list
+}
+
+/// The `shield` command's `{off: [hosts]}`: bare lowercase hosts, no `www.`, at most 500.
+pub(super) fn shield_hosts(arg: Option<&Value>) -> HashSet<String> {
+    let list = arg.and_then(|a| a.get("off")).and_then(Value::as_array);
+    list.into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+        .map(|h| h.strip_prefix("www.").map(str::to_string).unwrap_or(h))
+        .filter(|h| !h.is_empty() && !h.contains(['/', ':', ' ']))
+        .take(500)
+        .collect()
 }
 
 /// `url` without its tracking parameters, or None when it has none.
@@ -494,6 +515,8 @@ struct Panes {
     saved: Option<bool>,
     /// Why saved logins stayed locked this run ("" when they didn't).
     note: String,
+    /// Sites the blocker is off for (the Browser's shield button).
+    shield_off: HashSet<String>,
 }
 
 impl Panes {
@@ -816,6 +839,12 @@ fn command(call_id: &str, pid: &str, cmd: &str, arg: Option<&Value>) -> Option<V
     let action = cmd.trim().to_ascii_lowercase();
     if action == "behind" {
         return Some(draw_behind(pid, arg.and_then(Value::as_f64).unwrap_or(60.0)));
+    }
+    if action == "shield" {
+        let off = shield_hosts(arg);
+        let count = off.len();
+        with(|p| p.shield_off = off);
+        return Some(json!({"ok": true, "off": count}));
     }
     let Some(wv) = with(|p| p.get(pid).filter(|x| x.ready).and_then(|x| x.webview.clone())) else {
         return Some(not_open());
@@ -1287,6 +1316,10 @@ unsafe fn wire(id: &str, gen: u64, ctrl: &ICoreWebView2Controller) -> windows::c
     let settings = webview.Settings()?;
     settings.SetAreHostObjectsAllowed(false)?;
     settings.SetIsWebMessageEnabled(false)?;
+    // WebView2 gives this page chrome.webview too, so a Ducky page shown here (a sandbox test
+    // copy) took itself for the desktop window and waited forever for its bridge (Dec 13 2026).
+    let marked = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
+    let _ = webview.AddScriptToExecuteOnDocumentCreated(w!("window.__duckyBrowserTab = true;"), &marked);
     if let Ok(s4) = settings.cast::<ICoreWebView2Settings4>() {
         let _ = s4.SetIsPasswordAutosaveEnabled(false);
         let _ = s4.SetIsGeneralAutofillEnabled(false);
@@ -1310,13 +1343,19 @@ unsafe fn wire(id: &str, gen: u64, ctrl: &ICoreWebView2Controller) -> windows::c
             let Some(a) = args else { return Ok(()) };
             let req = a.Request()?;
             let host = url_parts(&read_pwstr(|p| req.Uri(p))).map(|(_, h, _)| h).unwrap_or_default();
-            if blocked_host(&host) {
-                let env = with(|s| {
+            let blocked = blocked_host(&host).then(|| {
+                with(|s| {
+                    let page = s.live(&key, gen).map(|x| x.url.clone()).unwrap_or_default();
+                    if site_off(&page, &s.shield_off) {
+                        return None;
+                    }
                     if let Some(x) = s.live(&key, gen) {
                         x.blocked += 1;
                     }
-                    s.env.clone()
-                });
+                    Some(s.env.clone())
+                })
+            });
+            if let Some(Some(env)) = blocked {
                 if let Some(env) = env {
                     a.SetResponse(&env.CreateWebResourceResponse(None, 403, w!("Blocked"), w!(""))?)?;
                 }
@@ -1843,6 +1882,18 @@ mod tests {
         // A name that only starts like YouTube is still the ad host it is.
         assert!(blocked_host("youtube.com.doubleclick.net"));
         assert!(BLOCKLIST.lines().all(|l| l == l.trim() && !l.contains("://")), "one bare host per line");
+    }
+
+    #[test]
+    fn the_shield_turns_blocking_off_for_listed_sites_only() {
+        let off = shield_hosts(Some(&json!({"off": [" WWW.News.com ", "shop.example.org.", "", "a/b", "x:1", 5]})));
+        assert_eq!(off, HashSet::from(["news.com".to_string(), "shop.example.org".to_string()]));
+        assert!(site_off("https://www.news.com/story", &off));
+        assert!(site_off("https://shop.example.org/", &off));
+        assert!(!site_off("https://example.org/", &off), "a parent of a listed site stays protected");
+        assert!(!site_off("https://notnews.com/", &off));
+        assert!(!site_off("about:blank", &off));
+        assert!(shield_hosts(None).is_empty() && shield_hosts(Some(&json!({"off": "x"}))).is_empty());
     }
 
     #[test]
