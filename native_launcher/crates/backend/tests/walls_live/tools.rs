@@ -1290,6 +1290,21 @@ fn place_cached(cache: &Path, base: &Path) -> Vec<PathBuf> {
     placed
 }
 
+/// In the cache folder: the file whose lock lets one child at a time set the shell up.
+const SH_LOCK: &str = "set-up.lock";
+
+/// The cross-process lock for the shell's set-up, held until the returned file is dropped.
+fn sh_setup_lock(cache: &Path) -> std::io::Result<fs::File> {
+    let file = open_sh_lock(cache)?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn open_sh_lock(cache: &Path) -> std::io::Result<fs::File> {
+    fs::create_dir_all(cache)?;
+    fs::OpenOptions::new().create(true).write(true).truncate(false).open(cache.join(SH_LOCK))
+}
+
 /// Keeps the product's installed `sh` (under `base`) for the next cases, and notes the download.
 fn keep_sh(sh: &Path, base: &Path, cache: &Path, note: &str) -> std::io::Result<()> {
     use std::io::Write;
@@ -1317,6 +1332,13 @@ fn shared_sh(rt: &tokio::runtime::Runtime) {
         return;
     }
     let cache = PathBuf::from(std::env::var_os(SH_CACHE).expect("a child without its sh cache"));
+    // One child at a time from here on: children that share a data folder (the set-up VM's)
+    // share its tools folder, and the product's set-up is one-at-a-time within a process only.
+    let _one = sh_setup_lock(&cache).unwrap_or_else(|why| panic!("the sh set-up lock in {}: {why}", cache.display()));
+    if runtimes::walled_sh().is_some() {
+        eprintln!("walls-live: sh set up by another case while this one waited");
+        return;
+    }
     let placed = place_cached(&cache, &base);
     if runtimes::walled_sh().is_some() {
         eprintln!("walls-live: sh from the cache {}", cache.display());
@@ -1670,6 +1692,21 @@ fn inheritable(file: &fs::File) -> u64 {
 
 mod plain {
     use super::*;
+
+    #[test]
+    fn one_child_at_a_time_sets_the_shell_up() {
+        let cache = std::env::temp_dir().join(format!("ducky-walls-live-sh-lock-{}", std::process::id()));
+        let held = sh_setup_lock(&cache).unwrap();
+        // A second child (its own handle) cannot take it while the first holds it.
+        let second = open_sh_lock(&cache).unwrap();
+        assert!(matches!(second.try_lock(), Err(fs::TryLockError::WouldBlock)), "two children held the set-up lock at once");
+        drop(held);
+        second.try_lock().expect("free once the first child is done");
+        drop(second);
+        // The lock is a file, so the cache's shell folders are still all `place_cached` copies.
+        assert!(place_cached(&cache, &cache.join("tools")).is_empty());
+        let _ = fs::remove_dir_all(&cache);
+    }
 
     #[test]
     fn a_missing_build_tool_is_named_and_any_other_build_error_is_not() {
