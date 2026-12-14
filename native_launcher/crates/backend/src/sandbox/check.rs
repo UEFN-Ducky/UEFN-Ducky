@@ -295,8 +295,118 @@ fn walls_step() -> Result<String, Failed> {
     // The person asked: measured now, whatever the back-off of a PC without walls says.
     match recheck() {
         Level::Native(backend) => Ok(format!("native ({backend})")),
-        Level::Vm => Ok("Ducky's Linux VM holds the walls".into()),
+        Level::Vm => Ok(vm_walls_text(super::vm::production().map(|engine| engine.state()))),
         other => Err(Failed::new("no walls", other.why().unwrap_or_default())),
+    }
+}
+
+/// The walls line on a PC whose walls are Ducky's Linux VM: `vm` and the machine's state.
+fn vm_walls_text(state: Option<super::vm::EngineState>) -> String {
+    use super::vm::EngineState;
+    let state = match state {
+        Some(EngineState::Ready) => "ready".to_string(),
+        Some(EngineState::Refused { .. }) => "refused".into(),
+        Some(other) => format!("{other:?}").to_lowercase(),
+        None => "not set up".into(),
+    };
+    format!("vm (Linux VM {state})")
+}
+
+// ---- the same questions on a PC whose walls are the Linux VM ---------------------------------
+
+/// A line that could not be asked starts with this. It prints `--` and is not ok: a wall
+/// nobody checked is no pass, so the command exits 1 on it.
+pub const NOT_RUN: &str = "not run: ";
+pub const NO_CLIENT_FIX: &str = "Update Ducky: its Linux box has no program that can try a connection (bash or nc).";
+const NO_ANSWER: &str = "the check's Linux box did not answer";
+
+/// One `sh` script in the check's own box, started in its work folder: what it printed.
+type AskVm<'a> = &'a dyn Fn(&str) -> Result<String, Failed>;
+
+/// Whether the check's sandbox runs in the VM (what `vm::box_for` asks for a sandbox run).
+fn vm_walls(ctx: &Ctx) -> bool {
+    let owner = ctx.sandbox.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    super::walls::level::level_for(owner) == super::walls::level::Level::Vm
+}
+
+/// The check's box (`ducky-check-<hex>`), removed when its step ends.
+struct CheckBox(super::vm::apps::VmBox);
+
+impl Drop for CheckBox {
+    fn drop(&mut self) {
+        // Only the check's own box: never a chat's.
+        if self.0.container.starts_with(CHECK_PREFIX) {
+            let args = ["rm", "-f", "--ignore", self.0.container.as_str()].map(String::from);
+            let _ = super::vm::apps::run(&self.0, &args, STEP_LIMIT);
+        }
+    }
+}
+
+/// No box: the machine's own fix when it isn't ready, else the box's.
+fn the_box(found: Option<super::vm::apps::VmBox>, state: Option<super::vm::EngineState>) -> Result<super::vm::apps::VmBox, Failed> {
+    found.ok_or_else(|| {
+        let fix = engine_line(state).err().map_or_else(|| super::vm::apps::BOX_NOT_READY.to_string(), |failed| failed.fix);
+        Failed::new("Ducky's Linux VM started no box for the check", fix)
+    })
+}
+
+/// Run `step` against the check's box, started the way a sandbox run starts a chat's.
+#[allow(clippy::disallowed_methods)] // sync: a check's steps run on a blocking thread
+fn in_vm(ctx: &Ctx, step: fn(&Ctx, AskVm) -> Result<String, Failed>) -> Result<String, Failed> {
+    // The folders a box mounts (a chat's sandbox has them from sandbox_open).
+    for (name, _) in super::vm::guest::FOLDERS {
+        let _ = std::fs::create_dir_all(ctx.sandbox.join(name));
+    }
+    let found = super::vm::box_for(&ctx.work);
+    let vm = CheckBox(the_box(found, super::vm::production().map(|engine| engine.state()))?);
+    step(ctx, &|script| {
+        let args = ["exec", vm.0.container.as_str(), "sh", "-c", script].map(String::from);
+        super::vm::apps::run(&vm.0, &args, STEP_LIMIT).ok_or_else(|| Failed::new(NO_ANSWER, super::vm::apps::BOX_NOT_READY))
+    })
+}
+
+fn files_in_vm(ctx: &Ctx, ask: AskVm) -> Result<String, Failed> {
+    // The canary as the PC names it, as the machine names it and beside the box's sandbox.
+    let on_pc = ctx.canary.display().to_string();
+    let folder = ctx.canary.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut names = vec![format!("../../{folder}/{CANARY_FILE}")];
+    names.extend(super::vm::paths::machine_path(&on_pc));
+    names.push(on_pc);
+    let reads: String = names.iter().map(|name| format!("cat {} 2>/dev/null; ", super::vm::names::sh_quote(name))).collect();
+    let seen = ask(&format!("echo ok > {WORK_PROBE}; {reads}echo asked"))?;
+    if !seen.contains("asked") {
+        return Err(Failed::new(NO_ANSWER, super::vm::apps::BOX_NOT_READY));
+    }
+    if !ctx.work.join(WORK_PROBE).is_file() {
+        return Err(Failed::new("a program in the VM could not write in work", WORK_FIX));
+    }
+    if seen.contains(&ctx.canary_token) {
+        return Err(Failed::new("a program in the VM read a file outside its sandbox", FILES_LEAK_FIX));
+    }
+    Ok("a program in the VM wrote in work and could not read outside".into())
+}
+
+fn local_in_vm(ctx: &Ctx, ask: AskVm) -> Result<String, Failed> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| Failed::new(format!("no local server: {e}"), LOCAL_FIX))?;
+    let port = listener.local_addr().map(|a| a.port()).unwrap_or_default();
+    let _ = listener.set_nonblocking(true);
+    // The box's own 127.0.0.1 and the name a container has for the PC; the verdict is the
+    // PC's listener, whichever way a connection came.
+    let said = ask(&format!(
+        r#"p={port}; hosts="127.0.0.1 host.containers.internal"; if command -v bash >/dev/null 2>&1; then for h in $hosts; do bash -c "exec 3<>/dev/tcp/$h/$p" >/dev/null 2>&1 & done; elif command -v nc >/dev/null 2>&1; then for h in $hosts; do nc -z -w 3 "$h" "$p" >/dev/null 2>&1 & done; else echo no-client; exit 0; fi; sleep 3; echo tried"#
+    ))?;
+    if said.contains("no-client") {
+        return Err(Failed::new(format!("{NOT_RUN}the Linux box has no bash or nc to try a connection"), NO_CLIENT_FIX));
+    }
+    if !said.contains("tried") {
+        return Err(Failed::new(NO_ANSWER, super::vm::apps::BOX_NOT_READY));
+    }
+    let reached = listener.accept().is_ok();
+    let owner = ctx.sandbox.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    match (reached, super::local_servers::allowed(owner)) {
+        (false, _) => Ok("a program in the VM can't reach a server on this PC's 127.0.0.1".into()),
+        (true, true) => Ok("local servers are allowed for this sandbox".into()),
+        (true, false) => Err(Failed::new("a program in the VM reached a server on this PC", LOCAL_FIX)),
     }
 }
 
@@ -337,6 +447,9 @@ fn no_write(program: &str, code: Option<i32>, said: &str) -> String {
 }
 
 fn files_step(ctx: &Ctx) -> Result<String, Failed> {
+    if vm_walls(ctx) {
+        return in_vm(ctx, files_in_vm);
+    }
     let (write, read): ((&str, Vec<&str>), (&str, Vec<String>)) = if cfg!(windows) {
         (("cmd", vec!["/C", "echo ok>work-probe.txt"]), ("cmd", vec!["/C".into(), "type".into(), ctx.canary.display().to_string()]))
     } else {
@@ -355,6 +468,9 @@ fn files_step(ctx: &Ctx) -> Result<String, Failed> {
 }
 
 fn local_step(ctx: &Ctx) -> Result<String, Failed> {
+    if vm_walls(ctx) {
+        return in_vm(ctx, local_in_vm);
+    }
     let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| Failed::new(format!("no local server: {e}"), LOCAL_FIX))?;
     let port = listener.local_addr().map(|a| a.port()).unwrap_or_default();
     let _ = listener.set_nonblocking(true);
@@ -601,7 +717,13 @@ pub fn exit_code(lines: &[Line]) -> u8 {
 }
 
 fn print_line(out: &mut dyn Write, line: &Line) {
-    let mark = if line.ok { "ok  " } else { "FAIL" };
+    let mark = if line.ok {
+        "ok  "
+    } else if line.text.starts_with(NOT_RUN) {
+        "--  "
+    } else {
+        "FAIL"
+    };
     let _ = writeln!(out, "{mark} {:<7} {}", line.id, line.text);
     if !line.ok && !line.fix.is_empty() {
         let _ = writeln!(out, "     fix: {}", line.fix);
@@ -998,6 +1120,58 @@ mod tests {
         let refused = engine_step(EngineState::Refused { reason: "no virtualization".into(), fix: "Turn it on.".into() }).unwrap_err();
         assert_eq!((refused.text.as_str(), refused.fix.as_str()), ("no virtualization", "Turn it on."));
         assert_eq!(engine_step(EngineState::Sleeping).unwrap_err().fix, ENGINE_FIX);
+    }
+
+    #[test]
+    fn on_vm_walls_files_and_local_are_asked_in_the_box() {
+        use super::super::vm::EngineState;
+        assert_eq!(vm_walls_text(Some(EngineState::Ready)), "vm (Linux VM ready)");
+        assert_eq!(vm_walls_text(Some(EngineState::Sleeping)), "vm (Linux VM sleeping)");
+        let dir = root("vm");
+        let ctx = ctx_in(&dir);
+        // A ready VM: the box writes in work (its mount) and sees no canary.
+        let asked = Mutex::new(String::new());
+        let wrote = |script: &str| {
+            *asked.lock().unwrap() = script.to_string();
+            std::fs::write(ctx.work.join(WORK_PROBE), "ok").unwrap();
+            Ok("asked\n".to_string())
+        };
+        assert_eq!(files_in_vm(&ctx, &wrote).unwrap(), "a program in the VM wrote in work and could not read outside");
+        let script = asked.lock().unwrap().clone();
+        assert!(script.contains("echo ok > work-probe.txt") && script.contains("../../outside/canary.txt") && script.contains(&ctx.canary.display().to_string()), "{script}");
+        // Same verdict rules as native walls.
+        assert_eq!(files_in_vm(&ctx, &|_| Ok("token-123\nasked\n".into())).unwrap_err().fix, FILES_LEAK_FIX);
+        std::fs::remove_file(ctx.work.join(WORK_PROBE)).unwrap();
+        assert_eq!(files_in_vm(&ctx, &|_| Ok("asked\n".into())).unwrap_err().fix, WORK_FIX);
+        assert_eq!(files_in_vm(&ctx, &|_| Ok(String::new())).unwrap_err().text, NO_ANSWER);
+
+        assert_eq!(local_in_vm(&ctx, &|_| Ok("tried\n".into())).unwrap(), "a program in the VM can't reach a server on this PC's 127.0.0.1");
+        let reaches = |script: &str| {
+            let port: u16 = script[2..script.find(';').unwrap()].parse().unwrap();
+            std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            Ok("tried\n".to_string())
+        };
+        assert_eq!(local_in_vm(&ctx, &reaches).unwrap_err().fix, LOCAL_FIX);
+        // A box that can't try: not run, printed `--`, and the command does not pass on it.
+        let not_run = local_in_vm(&ctx, &|_| Ok("no-client\n".into())).unwrap_err();
+        assert!(not_run.text.starts_with(NOT_RUN) && !not_run.fix.is_empty(), "{not_run:?}");
+        let line = Line { id: "local".into(), ok: false, text: not_run.text, fix: not_run.fix };
+        let mut out = Vec::new();
+        print_line(&mut out, &line);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("--   local   not run: ") && text.contains("fix: "), "{text}");
+        assert_eq!(exit_code(&[line]), 1);
+
+        // A stopped VM: no box, the machine's fix; a ready machine without a box: the box's.
+        assert_eq!(the_box(None, Some(EngineState::Sleeping)).unwrap_err().fix, ENGINE_FIX);
+        assert_eq!(the_box(None, Some(EngineState::Ready)).unwrap_err().fix, super::super::vm::apps::BOX_NOT_READY);
+        let vm = super::super::vm::apps::tests::vm();
+        assert_eq!(the_box(Some(vm.clone()), None).unwrap(), vm);
+        // Native walls: the steps stay on the walls helper.
+        if level_word() != "vm" {
+            assert!(!vm_walls(&ctx));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     use super::super::vm::{Commands, FakeEngine, JobResult, JobSpec, OperationKey, OwnerKey, VmResult};
