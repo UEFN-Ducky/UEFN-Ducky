@@ -1190,6 +1190,8 @@ mod tests {
         let auto = Budget { memory_gb: 0.0, cores: 0 };
         let b = apps_budget_for(auto, 16_384, 12);
         assert_eq!((b.memory_mb, b.cpus), (4096, 6), "a quarter and half the threads");
+        let reported = apps_budget_for(auto, 16_382, 4);
+        assert_eq!((reported.memory_mb, reported.cpus), (4095, 2), "a quarter of what the PC reports, never rounded up");
         assert_eq!(apps_budget_for(auto, 4096, 1).memory_mb, 2048, "never below 2,048 MB");
         assert_eq!(apps_budget_for(auto, 4096, 1).cpus, 1, "at least one core");
         assert_eq!(apps_budget_for(auto, 65_536, 32).memory_mb, 8192, "never above 8,192 MB");

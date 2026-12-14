@@ -643,6 +643,11 @@ pub fn total_memory_gb() -> Option<u64> {
     total_memory().map(|bytes| (bytes + (1 << 29)) >> 30)
 }
 
+/// This PC's memory in whole MB, rounded down as the product's budgets read it.
+pub fn total_memory_mb() -> Option<u64> {
+    total_memory().map(|bytes| bytes >> 20)
+}
+
 #[cfg(windows)]
 fn total_memory() -> Option<u64> {
     #[repr(C)]

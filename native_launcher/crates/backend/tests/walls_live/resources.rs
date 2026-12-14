@@ -705,6 +705,8 @@ mod fixture {
     fn automatic_follows_the_decision() {
         assert_eq!(expected_automatic(Pool::Containers, 4096, 2), Cap { memory_mb: 2048, cores: 1 });
         assert_eq!(expected_automatic(Pool::Apps, 16384, 8), Cap { memory_mb: 4096, cores: 4 });
+        // A "16 GB" PC that reports 16,382 MB: a quarter of what it has, never rounded up.
+        assert_eq!(expected_automatic(Pool::Apps, 16382, 4), Cap { memory_mb: 4095, cores: 2 });
         assert_eq!(expected_automatic(Pool::Containers, 65536, 32), Cap { memory_mb: 8192, cores: 16 });
         assert_eq!(expected_automatic(Pool::Clusters, 65536, 32), Cap { memory_mb: 4096, cores: 2 });
     }
@@ -1356,7 +1358,7 @@ pub mod link {
     /// writes `manifest.json`), `local:` = this PC read directly, `none:` = the product has no
     /// such call: the method fails as `Broken` with that sentence.
     pub const CALLS: &[(&str, &str)] = &[
-        ("Budgets::pc", "local:services::total_memory_gb + available_parallelism"),
+        ("Budgets::pc", "local:services::total_memory_mb + available_parallelism"),
         ("Budgets::hold", "sandbox_limits"),
         ("Budgets::cap", "sandbox_limits"),
         ("Budgets::set", "panel:sandbox_set_budget"),
@@ -1709,8 +1711,10 @@ pub mod link {
 
     impl Budgets for RealBudgets {
         fn pc(&self) -> (u64, u32) {
-            let gb = svc::total_memory_gb().unwrap_or_else(|| panic!("Broken: Budgets::pc: this PC's memory is unreadable"));
-            (gb * 1024, std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1))
+            // The MB Windows, Linux or macOS reports, as the product reads it: a 16 GB PC reports
+            // a little less than 16,384 MB, and a quarter of a rounded number would be over the rule.
+            let mb = svc::total_memory_mb().unwrap_or_else(|| panic!("Broken: Budgets::pc: this PC's memory is unreadable"));
+            (mb, std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1))
         }
         fn hold(&self, _: Pool) -> Option<Hold> {
             let v = self.limits("Budgets::hold");
