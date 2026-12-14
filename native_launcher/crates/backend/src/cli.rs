@@ -795,7 +795,8 @@ mod tests {
 
     #[test]
     fn remove_vm_builds_where_from_this_pc() {
-        let facts = win_facts(vm("ducky-0123456789ab", true, 0, &["other-volume"]), vm("uefn-ducky-1a2b3c4d-k8s", false, 0, &[]));
+        // `volumes` holds Ducky's own only: `ducky_volumes` drops the rest when the facts are read.
+        let facts = win_facts(vm("ducky-0123456789ab", true, 0, &[]), vm("uefn-ducky-1a2b3c4d-k8s", false, 0, &[]));
         let (w, b) = vm_removal(&facts);
         assert_eq!(b, uninstall::Blockers::default(), "running, idle, no Ducky volumes: nothing in the way");
         assert_eq!((w.os, &w.tools_root, &w.app_data, &w.lima_home), (Os::Windows, &facts.tools_root, &facts.app_data, &facts.lima_home));

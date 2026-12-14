@@ -3527,6 +3527,10 @@ mod tests {
     }
 
     fn vm_facts(running: bool, volumes: &[&str]) -> crate::cli::VmFacts {
+        named_vm_facts("ducky-0123456789ab", running, volumes)
+    }
+
+    fn named_vm_facts(machine: &str, running: bool, volumes: &[&str]) -> crate::cli::VmFacts {
         let dir = std::env::temp_dir().join("ducky-panel-vm-remove");
         crate::cli::VmFacts {
             os: crate::sandbox::vm::uninstall::Os::Windows,
@@ -3534,7 +3538,7 @@ mod tests {
             podman: Some(dir.join("podman.exe")),
             app_data: dir.join("data"),
             lima_home: dir.join("lima"),
-            machine: Ok(Some(crate::cli::VmState { name: "ducky-1".into(), running, containers: 0, volumes: volumes.iter().map(|v| v.to_string()).collect() })),
+            machine: Ok(Some(crate::cli::VmState { name: machine.into(), running, containers: 0, volumes: volumes.iter().map(|v| v.to_string()).collect() })),
             k8s_machine: Ok(None),
         }
     }
@@ -3639,6 +3643,13 @@ mod tests {
             Ok(())
         }, |_| Ok(()));
         assert!(ran > 0 && out["ok"] == true, "{out}");
+        // A machine whose name isn't one Ducky makes is never removed, with or without data.
+        for volumes in [&[][..], &["shop_db"][..]] {
+            let out = vm_remove_answer(&named_vm_facts("ducky-1", true, volumes), |_, _, _| panic!("not Ducky's machine"), |_| panic!("nothing deleted"));
+            assert_eq!((out["ok"].clone(), out["code"].clone()), (json!(false), json!("conflict")), "{out}");
+        }
+        let out = vm_remove_answer(&named_vm_facts("ducky-1", true, &[]), |_, _, _| panic!("not Ducky's machine"), |_| panic!("nothing deleted"));
+        assert_eq!(out["error"], "ducky-1 is not Ducky's machine");
     }
 
     #[tokio::test]
@@ -4185,10 +4196,16 @@ mod tests {
 
     #[tokio::test]
     async fn the_registered_method_runs_the_adapter_locally() {
-        // Nothing connects Recovery in this crate, so the registered method answers unavailable.
+        // A name nothing serves yet: the registered method reaches the adapter as a local caller
+        // (never `forbidden`) and gets its answer.
+        let name = UNSERVED[0].0;
+        let method = methods().remove(name).expect("registered");
+        let out = (method.run)(api(), Fields::new()).await.expect("an answer, not an error");
+        assert_eq!(out["code"], "unsupported", "{name}: {out}");
+        // `sandbox_recover` is served: with no generation it changes nothing and says the list moved on.
         let method = methods().remove("sandbox_recover").expect("registered");
         let out = (method.run)(api(), Fields::new()).await.expect("an answer, not an error");
-        assert_eq!(out["code"], "unsupported");
+        assert_eq!(out["code"], "stale_generation", "{out}");
     }
 
     // ── sandbox_change_* fixtures: owner "chat-a", service names unique per test ──
