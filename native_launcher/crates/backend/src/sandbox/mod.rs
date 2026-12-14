@@ -331,6 +331,20 @@ fn add_login_hint(answer: &mut Value) {
     }
 }
 
+/// The certificate hint when a walled tool on a Mac failed checking one (the keychain's trust
+/// service is closed inside the walls); after the login hint.
+fn add_trust_hint(answer: &mut Value) {
+    add_trust_hint_on(cfg!(target_os = "macos"), answer);
+}
+
+fn add_trust_hint_on(mac: bool, answer: &mut Value) {
+    let text = format!("{}\n{}", crate::store::pyjson::pystr(&answer["output"]), crate::store::pyjson::pystr(&answer["error"]));
+    let hint = walls::macos::trust_hint(mac, &text);
+    if !hint.is_empty() {
+        add_hint(answer, hint);
+    }
+}
+
 /// `hint` added to an answer after any hint already there (a login hint stays first).
 fn add_hint(answer: &mut Value, hint: &str) {
     let had = answer["hint"].as_str().unwrap_or_default().to_string();
@@ -544,6 +558,7 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
         let mut out = traced_run(conv_id, &sandbox, command, shell, timeout, &changed).await;
         drop(held);
         add_login_hint(&mut out);
+        add_trust_hint(&mut out);
         loopback_hint(conv_id, &mut out);
         let cid = conv_id.to_string();
         let _ = blocking(move || {
@@ -588,6 +603,7 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
         drop(letter);
         let mut out = Value::Object(out);
         add_login_hint(&mut out);
+        add_trust_hint(&mut out);
         loopback_hint(conv_id, &mut out);
         out
     };
@@ -1831,6 +1847,23 @@ mod tests {
         let mut answer = json!({"ok": false, "error": "curl: thread failed to start"});
         loopback_hint_with("c-walled", &mut answer, closed_walls);
         assert_eq!(answer["hint"], local_servers::NEEDS_LOCAL_PORTS);
+    }
+
+    #[test]
+    fn a_walled_certificate_failure_on_a_mac_gets_the_trust_hint() {
+        let failed = || json!({"ok": false, "exit_code": 60, "output": "curl: (60) SSL certificate problem: unable to get local issuer certificate"});
+        let mut answer = failed();
+        add_trust_hint_on(true, &mut answer);
+        assert_eq!(answer["hint"], walls::macos::TRUST_HINT);
+        assert_eq!(answer["exit_code"], 60, "the answer itself is unchanged");
+        let mut elsewhere = failed();
+        add_trust_hint_on(false, &mut elsewhere);
+        assert!(elsewhere.get("hint").is_none(), "Windows and Linux keep their answers");
+        let mut fine = json!({"ok": true, "exit_code": 0, "output": "200"});
+        add_trust_hint_on(true, &mut fine);
+        assert!(fine.get("hint").is_none());
+        let run = body_of("async fn run_command(");
+        assert_eq!(run.matches("add_trust_hint(&mut out)").count(), 2, "the traced run and the plain one");
     }
 
     #[test]

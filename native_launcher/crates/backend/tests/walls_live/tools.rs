@@ -267,11 +267,26 @@ fn c02_vite(s: &Sbx) -> Case {
     Ok(())
 }
 
+/// macOS: a failed run's answer names the certificate fix. Inside the walls the keychain's
+/// trust service is closed on purpose, so a tool that only asks that service can't pass; the
+/// product's part is to say so.
+fn names_trust_fix(out: &Value) -> bool {
+    cfg!(target_os = "macos") && out["hint"].as_str().is_some_and(|hint| hint.contains(backend::sandbox::walls::macos::TRUST_HINT))
+}
+
 fn c03_python(s: &Sbx) -> Case {
     let py = python();
     s.need(&[py])?;
     let bin = venv_bin("c3/.venv");
-    let out = s.run_ok(&format!("{py} -m venv c3/.venv && {bin} -m pip install requests && {bin} -c \"import requests; print('requests-ok', requests.__version__)\""), 900);
+    let first = s.run(&format!("{py} -m venv c3/.venv && {bin} -m pip install requests"), 900);
+    if !ran_ok(&first) {
+        // pip 24.2 and newer checks certificates through the Mac's trust service: the answer
+        // names the fix, and the fix it names works.
+        assert!(names_trust_fix(&first), "inside the walls the venv and `pip install requests` failed: {first}");
+        eprintln!("c03 (macOS): pip asked the trust service (closed inside the walls); the answer names the fix, installing with --use-deprecated=legacy-certs");
+        s.run_ok(&format!("{bin} -m pip install --use-deprecated=legacy-certs requests"), 900);
+    }
+    let out = s.run_ok(&format!("{bin} -c \"import requests; print('requests-ok', requests.__version__)\""), 120);
     assert!(out.contains("requests-ok"), "{out}");
     // uv: Ducky's own copy on Windows (set up with python), the PC's elsewhere.
     if !cfg!(windows) && which("uv").is_none() {
@@ -382,7 +397,11 @@ fn c08_https(s: &Sbx) -> Case {
     let out = if cfg!(windows) {
         s.call("run", json!({"command": request, "shell": "powershell", "timeout_s": 120}))
     } else if which("pwsh").is_some() {
-        s.run(&format!("pwsh -NoProfile -Command \"{request}\""), 120)
+        let out = s.run(&format!("pwsh -NoProfile -Command \"{request}\""), 120);
+        if !ran_ok(&out) && names_trust_fix(&out) {
+            return Err(Skip("curl over https passed; PowerShell checks certificates through the Mac's trust service, which is closed inside the walls, and the answer names the fix".into()));
+        }
+        out
     } else {
         return Err(Skip("curl over https passed; the PowerShell half needs pwsh, which is not installed".into()));
     };

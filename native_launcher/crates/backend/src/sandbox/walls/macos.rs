@@ -76,6 +76,52 @@ const HOME_SOCKET_FOLDERS: &[&str] = &[
     "Library/Group Containers",
 ];
 
+/// macOS's public CA bundle (`/etc/ssl/cert.pem`, spelled real): the roots Apple ships, in a
+/// file every program may read ([`SYSTEM_RO`] grants `/private/etc`).
+pub const CA_FILE: &str = "/private/etc/ssl/cert.pem";
+
+/// The variables that point an HTTPS tool at a CA file. Inside the walls the keychain and its
+/// trust service stay closed (E14), so a tool that would ask them can't check a certificate:
+/// OpenSSL and LibreSSL programs and Python's `ssl` read `SSL_CERT_FILE`, curl
+/// `CURL_CA_BUNDLE`, `requests` `REQUESTS_CA_BUNDLE`, pip `PIP_CERT`.
+pub const CA_VARS: &[&str] = &["SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "PIP_CERT"];
+
+/// [`CA_VARS`] for a walled program's environment: each one `set` does not hold yet (a value
+/// the person set is kept), none when this Mac has no such file.
+pub fn ca_env(set: impl Fn(&str) -> bool, has_file: bool) -> Vec<(&'static str, &'static str)> {
+    if !has_file {
+        return Vec::new();
+    }
+    CA_VARS.iter().filter(|name| !set(name)).map(|name| (*name, CA_FILE)).collect()
+}
+
+/// Said when a walled tool failed checking a certificate: some tools only ask the Mac's trust
+/// service (pip 24.2 and newer, PowerShell, Swift and other Apple-framework programs).
+pub const TRUST_HINT: &str = "Inside the walls the Mac's keychain and its certificate service are closed, so a tool that checks certificates through them fails. \
+    Ducky points tools at the public CA file /etc/ssl/cert.pem (SSL_CERT_FILE, CURL_CA_BUNDLE, REQUESTS_CA_BUNDLE, PIP_CERT); pass that file to a tool that takes one. \
+    For pip 24.2 or newer add --use-deprecated=legacy-certs, or install with uv.";
+
+/// What a failed certificate check looks like in a tool's output (any case).
+const TRUST_FAILURES: &[&str] = &[
+    "osstatus -26276",
+    "sslcertverificationerror",
+    "certificate verify failed",
+    "unable to get local issuer certificate",
+    "ssl certificate problem",
+    "remote certificate is invalid",
+    "ssl connection could not be established",
+];
+
+/// [`TRUST_HINT`] when a walled run's `output` on a Mac failed on a certificate check, else ''.
+pub fn trust_hint(mac: bool, output: &str) -> &'static str {
+    let text = output.to_lowercase();
+    if mac && TRUST_FAILURES.iter().any(|sign| text.contains(sign)) {
+        TRUST_HINT
+    } else {
+        ""
+    }
+}
+
 /// macOS's fixed links spelled out: `/tmp`, `/var` and `/etc` are `/private/…`, and a rule on
 /// one spelling does not cover the other.
 pub(super) fn real(path: &Path) -> PathBuf {
@@ -344,6 +390,40 @@ mod tests {
         let p = rules();
         assert!(!p.windows);
         assert!(p.rw.iter().chain(&p.ro).all(|g| !g.ends_with("Library/Keychains")));
+    }
+
+    #[test]
+    fn https_tools_are_pointed_at_the_public_ca_file_and_a_set_value_is_kept() {
+        // The file is under a folder the rules already grant: nothing is opened for it.
+        let p = rules();
+        assert!(p.ro.iter().any(|g| Path::new(CA_FILE).starts_with(g)), "{CA_FILE} is not readable inside the walls");
+        assert_eq!(real(Path::new("/etc/ssl/cert.pem")), PathBuf::from(CA_FILE));
+        let all = ca_env(|_| false, true);
+        assert_eq!(all.iter().map(|(name, _)| *name).collect::<Vec<_>>(), CA_VARS);
+        assert!(all.iter().all(|(_, file)| *file == CA_FILE));
+        for name in ["SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "PIP_CERT"] {
+            assert!(CA_VARS.contains(&name), "{name}");
+        }
+        // The person's own bundle (a company proxy's) stays; the others are still set.
+        let kept = ca_env(|name| name == "SSL_CERT_FILE", true);
+        assert!(!kept.iter().any(|(name, _)| *name == "SSL_CERT_FILE") && kept.len() == CA_VARS.len() - 1);
+        assert!(ca_env(|_| false, false).is_empty(), "no file on this Mac: no variable names it");
+    }
+
+    #[test]
+    fn a_failed_certificate_check_on_a_mac_names_the_fix() {
+        // The texts of macOS CI, Dec 14 2026: pip (through the trust service) and curl.
+        let pip = "Could not fetch URL https://pypi.org/simple/requests/: There was a problem confirming the ssl certificate: ('OSStatus -26276',) - skipping";
+        let curl = "curl: (60) SSL certificate problem: unable to get local issuer certificate";
+        for said in [pip, curl, "ssl.SSLCertVerificationError: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed"] {
+            assert_eq!(trust_hint(true, said), TRUST_HINT, "{said}");
+            assert_eq!(trust_hint(false, said), "", "only a Mac's walls close the trust service");
+        }
+        assert_eq!(trust_hint(true, "requests-ok 2.32.0"), "");
+        assert_eq!(trust_hint(true, ""), "");
+        assert!(TRUST_HINT.contains("/etc/ssl/cert.pem") && TRUST_HINT.contains("--use-deprecated=legacy-certs"));
+        // The hint opens nothing: the keychain stays closed.
+        assert_eq!(seatbelt()["keychainAccess"], false);
     }
 
     #[test]

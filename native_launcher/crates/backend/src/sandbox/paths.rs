@@ -759,6 +759,19 @@ pub fn sandbox_env(sandbox: &Path, extra: &Map<String, Value>) -> BTreeMap<Strin
     ] {
         env.insert(key.into(), value);
     }
+    if !cfg!(windows) {
+        // The temp folder's name on macOS and Linux. Without it Node (and every tool that reads
+        // only this one) writes to Ducky's own temp folder, which the walls keep closed
+        // ("EPERM: operation not permitted, mkdtemp", macOS CI, Dec 14 2026).
+        env.insert("TMPDIR".into(), at("temp"));
+    }
+    if cfg!(target_os = "macos") {
+        use super::walls::macos::{ca_env, CA_FILE};
+        let has_file = Path::new(CA_FILE).is_file();
+        for (key, file) in ca_env(|name| env.contains_key(name), has_file) {
+            env.insert(key.into(), file.into());
+        }
+    }
     let bins = tool_bins();
     if !bins.is_empty() {
         let sep = if cfg!(windows) { ";" } else { ":" };
@@ -1082,6 +1095,27 @@ pub(super) mod tests {
         assert_eq!(env["UV_PYTHON_INSTALL_DIR"], PathBuf::from(r"T:\").join("uv-python").to_string_lossy());
         assert_eq!(env["CARGO_TARGET_DIR"], s.join("temp").join("cargo-target").to_string_lossy());
         assert_eq!(env["MY_SETTING"], "on", "the caller's values stay");
+    }
+
+    #[test]
+    fn a_sandbox_program_gets_the_sandboxs_temp_folder_under_every_name() {
+        let sandbox = root().join("chat-temp-names");
+        let temp = sandbox.join("temp").to_string_lossy().into_owned();
+        let env = sandbox_env(&sandbox, &Map::new());
+        assert_eq!((env["TEMP"].as_str(), env["TMP"].as_str()), (temp.as_str(), temp.as_str()));
+        if !cfg!(windows) {
+            // Node reads only this name: without it a walled `npx playwright install` fails.
+            assert_eq!(env["TMPDIR"], temp);
+        }
+        let extra = Map::from_iter([("TMPDIR".to_string(), json!("/mine"))]);
+        assert_eq!(sandbox_env(&sandbox, &extra)["TMPDIR"], "/mine", "the caller's value wins");
+        // macOS: HTTPS tools are pointed at the public CA file, unless the person set their own.
+        let ca = crate::sandbox::walls::macos::CA_FILE;
+        for name in crate::sandbox::walls::macos::CA_VARS {
+            let mine = std::env::var(name).ok();
+            let expect = if cfg!(target_os = "macos") && Path::new(ca).is_file() { mine.or(Some(ca.to_string())) } else { mine };
+            assert_eq!(env.get(*name).cloned(), expect, "{name}");
+        }
     }
 
     #[test]
