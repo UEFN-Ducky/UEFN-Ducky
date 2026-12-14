@@ -184,7 +184,8 @@ jobs:
           run-id: ${{ inputs.run_id }}
           github-token: ${{ github.token }}
 
-      # S9.5 package check: postinst puts the rule in /etc/apparmor.d and loads it.
+      # S9.5 package check: postinst puts both rules in /etc/apparmor.d and loads them, and
+      # copies this PC's unshare to /opt/uefn-ducky/unshare (root's, 0755, in root's folder).
       - name: Install the .deb and list its AppArmor profile
         id: deb
         if: steps.probe.outputs.supported == 'true'
@@ -196,9 +197,15 @@ jobs:
           sudo apt-get install -y --no-install-recommends dpkg-dev apparmor apparmor-utils
           bash build/linux/deb/build_deb.sh 1.0.0 amd64 "$w/build/uefn-ducky" "$w/out"
           sudo apt-get install -y "$w/out/uefn-ducky_1.0.0_amd64.deb"
-          test -f /etc/apparmor.d/uefn-ducky-bwrap || { echo "::error::postinst did not install /etc/apparmor.d/uefn-ducky-bwrap"; exit 1; }
+          set -o pipefail
           sudo aa-status | tee "$w/aa-status.txt"
-          grep -qw uefn-ducky-bwrap "$w/aa-status.txt" || { echo "::error::aa-status does not list uefn-ducky-bwrap"; exit 1; }
+          for rule in uefn-ducky-bwrap uefn-ducky-unshare; do
+            test -f "/etc/apparmor.d/$rule" || { echo "::error::postinst did not install /etc/apparmor.d/$rule"; exit 1; }
+            grep -qw "$rule" "$w/aa-status.txt" || { echo "::error::aa-status does not list $rule"; exit 1; }
+          done
+          [ "$(stat -c '%U:%G %a' /opt/uefn-ducky/unshare)" = "root:root 755" ] || { echo "::error::/opt/uefn-ducky/unshare is not root's 0755 copy"; exit 1; }
+          [ "$(stat -c '%U:%G %a' /opt/uefn-ducky)" = "root:root 755" ] || { echo "::error::/opt/uefn-ducky is not root's 0755 folder"; exit 1; }
+          cmp /usr/bin/unshare /opt/uefn-ducky/unshare || { echo "::error::the starter is not a copy of this PC's unshare"; exit 1; }
 
       # Mandatory on every outcome: the recipe tests write only under the checkout; the .deb
       # is purged and its profile must be gone from the kernel and /etc/apparmor.d.
@@ -208,9 +215,12 @@ jobs:
         run: |
           if dpkg -s uefn-ducky >/dev/null 2>&1; then sudo apt-get remove -y --purge uefn-ducky; fi
           rm -rf "$RUNNER_TEMP/walls-deb"
-          if [ -e /etc/apparmor.d/uefn-ducky-bwrap ] || sudo aa-status 2>/dev/null | grep -qw uefn-ducky-bwrap; then
-            echo "::error::$CASE left the uefn-ducky-bwrap profile behind"; exit 1
-          fi
+          for rule in uefn-ducky-bwrap uefn-ducky-unshare; do
+            if [ -e "/etc/apparmor.d/$rule" ] || sudo aa-status 2>/dev/null | grep -qw "$rule"; then
+              echo "::error::$CASE left the $rule profile behind"; exit 1
+            fi
+          done
+          [ ! -e /opt/uefn-ducky ] || { echo "::error::$CASE left /opt/uefn-ducky behind"; exit 1; }
           git clean -fdxq -- build/linux
           [ -z "$(git status --porcelain --ignored -- build/linux)" ] || { echo "::error::$CASE left files in build/linux"; exit 1; }
 

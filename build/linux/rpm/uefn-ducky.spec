@@ -35,15 +35,32 @@ ln -s /opt/uefn-ducky/uefn-ducky %{buildroot}%{_bindir}/uefn-ducky
 install -Dm644 %{ducky_packaging}/uefn-ducky.desktop %{buildroot}%{_datadir}/applications/uefn-ducky.desktop
 cp -r %{ducky_packaging}/icons %{buildroot}%{_datadir}/icons
 install -Dm644 %{ducky_packaging}/../../build/linux/apparmor/uefn-ducky-bwrap %{buildroot}%{_datadir}/uefn-ducky/apparmor/uefn-ducky-bwrap
+# The namespace starter's rule. The starter itself is never in the package (no util-linux
+# binary ships with Ducky): the post script copies this PC's own unshare to
+# /opt/uefn-ducky/unshare. Ducky uses it only while it and its folder are root's and not
+# writable by anyone else.
+install -Dm644 %{ducky_packaging}/../../build/linux/apparmor/uefn-ducky-unshare %{buildroot}%{_datadir}/uefn-ducky/apparmor/uefn-ducky-unshare
+if [ -e %{buildroot}/opt/uefn-ducky/unshare ]; then echo "the build ships its own unshare; the package must not" >&2; exit 1; fi
+chmod 755 %{buildroot}/opt/uefn-ducky
 
 # The AppArmor rule for /usr/bin/bwrap (openSUSE and other AppArmor systems): installed only
 # when AppArmor is on and no other profile already names /usr/bin/bwrap.
 %post
 dst=/etc/apparmor.d/uefn-ducky-bwrap
-if command -v aa-enabled >/dev/null 2>&1 && aa-enabled --quiet 2>/dev/null \
-  && ! grep -lsE '^[[:space:]]*(profile[[:space:]]+[^[:space:]]+[[:space:]]+)?/usr/bin/bwrap([[:space:]{]|$)' /etc/apparmor.d/* | grep -qvx "$dst"; then
-  install -m644 %{_datadir}/uefn-ducky/apparmor/uefn-ducky-bwrap "$dst"
-  apparmor_parser -r "$dst" || echo "uefn-ducky: could not load $dst" >&2
+starter=/opt/uefn-ducky/unshare
+starter_rule=/etc/apparmor.d/uefn-ducky-unshare
+if command -v aa-enabled >/dev/null 2>&1 && aa-enabled --quiet 2>/dev/null; then
+  if ! grep -lsE '^[[:space:]]*(profile[[:space:]]+[^[:space:]]+[[:space:]]+)?/usr/bin/bwrap([[:space:]{]|$)' /etc/apparmor.d/* | grep -qvx "$dst"; then
+    install -m644 %{_datadir}/uefn-ducky/apparmor/uefn-ducky-bwrap "$dst"
+    apparmor_parser -r "$dst" || echo "uefn-ducky: could not load $dst" >&2
+  fi
+  # Ducky's namespace starter and its rule, also when a distro's own profile covers bwrap.
+  # Copied again on every install and upgrade, so it follows util-linux updates and an
+  # upgrade from a version that had only the bwrap rule ends with both.
+  { install -o root -g root -m755 /usr/bin/unshare "$starter" \
+      && install -m644 %{_datadir}/uefn-ducky/apparmor/uefn-ducky-unshare "$starter_rule" \
+      && apparmor_parser -r "$starter_rule"; } \
+    || echo "uefn-ducky: could not set up $starter and $starter_rule" >&2
 fi
 # Rootless clusters: delegate cgroup controllers to user services on systemd < 252
 # (sandbox/vm/rootless.rs postinstall_script).
@@ -60,6 +77,14 @@ if [ "$1" = 0 ] && [ -f /etc/apparmor.d/uefn-ducky-bwrap ]; then
   apparmor_parser -R /etc/apparmor.d/uefn-ducky-bwrap 2>/dev/null || true
   rm -f /etc/apparmor.d/uefn-ducky-bwrap
 fi
+if [ "$1" = 0 ]; then
+  if [ -f /etc/apparmor.d/uefn-ducky-unshare ]; then
+    apparmor_parser -R /etc/apparmor.d/uefn-ducky-unshare 2>/dev/null || true
+    rm -f /etc/apparmor.d/uefn-ducky-unshare
+  fi
+  rm -f /opt/uefn-ducky/unshare
+  rmdir /opt/uefn-ducky 2>/dev/null || true
+fi
 if [ "$1" = 0 ] && [ -f /etc/systemd/system/user@.service.d/uefn-ducky-delegate.conf ]; then
   rm -f /etc/systemd/system/user@.service.d/uefn-ducky-delegate.conf
   systemctl daemon-reload || true
@@ -72,3 +97,6 @@ exit 0
 %{_datadir}/applications/uefn-ducky.desktop
 %{_datadir}/icons/hicolor/*/apps/uefn-ducky.png
 %{_datadir}/uefn-ducky/apparmor/uefn-ducky-bwrap
+%{_datadir}/uefn-ducky/apparmor/uefn-ducky-unshare
+# The post script's copy of this PC's unshare: owned so an erase removes it, never packed.
+%ghost %attr(0755,root,root) /opt/uefn-ducky/unshare

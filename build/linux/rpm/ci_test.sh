@@ -25,6 +25,9 @@ test -f /usr/share/icons/hicolor/256x256/apps/uefn-ducky.png
 xvfb-run -a uefn-ducky --runtime-smoke "$work/smoke.json"
 python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['ok'], r" "$work/smoke.json"
 
+# The starter's rule ships; the starter itself is the post script's copy, never packed.
+test -f /usr/share/uefn-ducky/apparmor/uefn-ducky-unshare
+
 dnf remove -y uefn-ducky
-test ! -e /opt/uefn-ducky && test ! -e /usr/bin/uefn-ducky
+test ! -e /opt/uefn-ducky && test ! -e /usr/bin/uefn-ducky && test ! -e /etc/apparmor.d/uefn-ducky-unshare
 echo "rpm: install, start and remove OK"

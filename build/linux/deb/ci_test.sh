@@ -31,9 +31,13 @@ test -x /usr/bin/uefn-ducky
 test -f /usr/share/applications/uefn-ducky.desktop
 test -f /usr/share/icons/hicolor/256x256/apps/uefn-ducky.png
 apparmor_parser -QK /usr/share/uefn-ducky/apparmor/uefn-ducky-bwrap  # parses; no kernel load in CI
+apparmor_parser -QK /usr/share/uefn-ducky/apparmor/uefn-ducky-unshare
+# No util-linux binary in the package: the starter is postinst's copy (made only with AppArmor on).
+if dpkg -L uefn-ducky | grep -qx /opt/uefn-ducky/unshare; then echo "the .deb packs an unshare" >&2; exit 1; fi
 xvfb-run -a uefn-ducky --runtime-smoke "$work/smoke.json"
 python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['ok'], r" "$work/smoke.json"
 
 apt-get remove -y --purge uefn-ducky
 test ! -e /opt/uefn-ducky && test ! -e /usr/bin/uefn-ducky && test ! -e /etc/apparmor.d/uefn-ducky-bwrap
+test ! -e /etc/apparmor.d/uefn-ducky-unshare
 echo "deb: install, start and remove OK"
