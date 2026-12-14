@@ -315,6 +315,28 @@ def test_the_linux_vm_fallback_case_asks_for_what_the_product_uses():
     assert '"needs": "podman-rootless,cgroup2"' in row
     assert "kvm" not in row and "qemu" not in row
 
+    # The candidate's own sandbox-check --full is part of the case: after the tests, before
+    # Cleanup, time-limited, in a throwaway app data folder Cleanup removes.
+    assert '"sandbox_check": True' in row
+    steps = doc["jobs"]["walls"]["steps"]
+    names = [s.get("name") for s in steps]
+    assert names.index("Tests") < names.index("Sandbox check") < names.index("Cleanup")
+    by = {s.get("name"): s for s in steps}
+    check = by["Sandbox check"]
+    assert "matrix.sandbox_check" in check["if"] and "steps.probe.outputs.supported == 'true'" in check["if"]
+    assert check["timeout-minutes"] <= 30 and "timeout 900" in check["run"]
+    assert "Ducky-Backend sandbox-check --full" in check["run"]
+    assert 'LOCALAPPDATA="$DUCKY_WALLS_TMP/data"' in check["run"] and "XDG_DATA_HOME" not in check["run"]  # Podman's storage stays put
+    assert 'must rm -rf "$DUCKY_WALLS_TMP"' in by["Cleanup"]["run"]
+    # A failed or skipped check is a failed case with the check's reason; an unsupported
+    # runner is the probe's to say, with its limitation, and is never a pass.
+    result = by["Result"]
+    assert result["env"]["CHECK"] == "${{ steps.check.outcome }}"
+    assert result["env"]["CHECK_REASON"] == "${{ steps.check.outputs.reason }}"
+    assert 'check != "success"' in result["run"] and '"sandbox_check_exit"' in result["run"]
+    assert 'echo "limitation=$limitation" >> "$GITHUB_OUTPUT"' in by["Runner capabilities"]["run"]
+    assert '"limitation": e.get("LIMITATION") or None' in result["run"]
+
 
 def test_windows_walls_keep_each_runners_build_level_and_reason():
     """S9.10: cases that run report_level hand it WALLS_LIVE_LEVEL_FILE; Result keeps the object

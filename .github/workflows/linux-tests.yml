@@ -203,7 +203,7 @@ jobs:
               {"case": "vm-fallback", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "vm refused_or_vm",
                # On Linux Ducky's "Linux VM" is rootless Podman (vm/engine.rs: no machine, no hypervisor).
                "ignored": True, "needs": "podman-rootless,cgroup2", "heavy": True, "timeout": 60, "requires": "podman>=4.0 rootless, uidmap",
-               "may_be_unsupported": True},
+               "may_be_unsupported": True, "sandbox_check": True},
               {"case": "rootless-cluster", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "kube k8s",
                "ignored": True, "needs": "podman-rootless,cgroup2,delegation", "heavy": True, "timeout": 60,
                "requires": "podman>=4.0 rootless, cgroup v2 memory+cpu delegated", "may_be_unsupported": True},
@@ -231,6 +231,9 @@ jobs:
               c.setdefault("no_memcg", "")
               c.setdefault("may_be_unsupported", False)
               c.setdefault("userns_check", False)
+              c.setdefault("sandbox_check", False)
+              # sandbox-check --full needs the engine, which the probe proves before anything is built.
+              assert not c["sandbox_check"] or "podman-rootless" in c["needs"], f"{n}: the sandbox check needs rootless Podman"
               words = c["filters"].split()
               if c["target"] == "walls_live" and "report_level" in words:
                   # S9.5: every native case runs the escape, tools and leak sets.
@@ -314,6 +317,7 @@ jobs:
       NEEDS: ${{ matrix.needs }}
       HEAVY: ${{ matrix.heavy }}
       USERNS_CHECK: ${{ matrix.userns_check }}
+      SANDBOX_CHECK: ${{ matrix.sandbox_check }}
       REQUIRES: ${{ matrix.requires }}
       MAY_BE_UNSUPPORTED: ${{ matrix.may_be_unsupported }}
       DUCKY_WALLS_CASE: ${{ matrix.case }}
@@ -439,6 +443,31 @@ jobs:
           # shellcheck disable=SC2086
           cargo test --manifest-path native_launcher/Cargo.toml -p backend $CARGO_SEL -- $LIBTEST_IGNORED $FILTERS --test-threads="$threads"
 
+      # VM fallback case: the candidate's own whole-PC check after the tests, as windows-tests
+      # runs it (on Linux the engine is rootless Podman: there is no machine to set up first).
+      # Its app data is a throwaway folder Cleanup removes, through the tests' own redirect so
+      # Podman's storage stays where Cleanup empties it. A non-zero exit fails the case with
+      # the check's first FAIL line.
+      - name: Sandbox check
+        id: check
+        if: ${{ !cancelled() && steps.probe.outputs.supported == 'true' && steps.list.outcome == 'success' && matrix.sandbox_check }}
+        timeout-minutes: 25
+        run: |
+          set -o pipefail
+          fail() { echo "reason=$1" >> "$GITHUB_OUTPUT"; echo "::error::$CASE: $1"; exit 1; }
+          log="$RUNNER_TEMP/check.txt"
+          if ! cargo build --manifest-path native_launcher/Cargo.toml -p backend --bin Ducky-Backend 2>&1 | tee "$log"; then
+            fail "backend did not compile: $(grep -m1 '^error' "$log" || echo 'cargo build failed')"
+          fi
+          mkdir -p "$DUCKY_WALLS_TMP/data" walls-result
+          code=0
+          DUCKY_TESTS_ISOLATED_APPDATA=1 LOCALAPPDATA="$DUCKY_WALLS_TMP/data" timeout 900 \
+            native_launcher/target/debug/Ducky-Backend sandbox-check --full --out walls-result/sandbox-check.json 2>&1 | tee "$log" || code=$?
+          echo "exit=$code" >> "$GITHUB_OUTPUT"
+          [ "$code" -eq 0 ] && exit 0
+          [ "$code" -eq 124 ] && fail "sandbox-check --full did not end within 15 minutes"
+          fail "sandbox-check --full exited $code: $(grep -m1 '^FAIL' "$log" || echo 'no FAIL line')"
+
       # Mandatory on every outcome: nothing a case started outlives it, and a leftover fails it.
       - name: Cleanup
         id: cleanup
@@ -485,6 +514,9 @@ jobs:
           REASON: ${{ steps.list.outputs.reason }}
           RUN: ${{ steps.run.outcome }}
           USERNS: ${{ steps.userns.outcome }}
+          CHECK: ${{ steps.check.outcome }}
+          CHECK_REASON: ${{ steps.check.outputs.reason }}
+          CHECK_EXIT: ${{ steps.check.outputs.exit }}
           CLEANUP: ${{ steps.cleanup.outcome }}
         run: |
           import datetime, json, os, platform, shutil, subprocess
@@ -518,6 +550,11 @@ jobs:
           userns = e.get("USERNS") or "skipped"
           if e.get("USERNS_CHECK") == "true" and status == "passed" and userns != "success":
               status = "failed"  # the Missing-then-Native check is part of the case
+          check = e.get("CHECK") or "skipped"
+          if e.get("SANDBOX_CHECK") == "true" and status in ("passed", "failed") and check != "success":
+              # sandbox-check --full is part of the case: skipped or failed is never a pass
+              status = "failed"
+              reason = reason or e.get("CHECK_REASON") or f"sandbox check {check}"
           osr = dict(l.split("=", 1) for l in (read("/etc/os-release") or "").splitlines() if "=" in l)
           result = {
               "schema": "ducky-walls-ci/1",
@@ -531,6 +568,7 @@ jobs:
               "filters": e["FILTERS"].split(),
               "tests_listed": listed,
               "userns_levels": {"success": "Missing then Native"}.get(userns, userns) if e.get("USERNS_CHECK") == "true" else None,
+              "sandbox_check_exit": int(e["CHECK_EXIT"]) if e.get("CHECK_EXIT", "").isdigit() else None,
               "cleanup": "ok" if e.get("CLEANUP") == "success" else "failed",
               "requires": e["REQUIRES"],
               "may_be_unsupported": e.get("MAY_BE_UNSUPPORTED") == "true",
