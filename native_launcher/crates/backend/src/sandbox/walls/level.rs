@@ -576,6 +576,24 @@ mod tests {
         assert_eq!(Level::Native("seatbelt").to_select(), super::super::Level::Native);
     }
 
+    /// MXC's bubblewrap backend starts a ruleless outbound deny with `bwrap` alone, and anything
+    /// with rules or open outbound behind a user namespace that util-linux `unshare` makes.
+    /// A probe in the first shape would answer Native on a PC where no real walled run starts
+    /// (Ubuntu 24.04+ with an AppArmor rule for `bwrap` only).
+    #[test]
+    fn the_linux_probe_starts_in_the_network_mode_a_walled_run_uses() {
+        use super::super::linux::linux_rules;
+        use super::super::policy::request;
+        use mxc_sdk::v1::NetworkAction;
+        let dir = Path::new("/sbx/.walls-probe");
+        let behind_unshare = |policy: &Policy| {
+            let egress = request(Os::Linux, policy, &no_op(Os::Linux, dir)).unwrap().network.unwrap().egress.unwrap();
+            matches!(egress.default, Some(NetworkAction::Allow)) || egress.deny.is_some() || egress.allow.is_some()
+        };
+        assert!(behind_unshare(&linux_rules(Path::new("/sbx"), Path::new("/home/p"), &[], "ducky-sbx-c1")), "a walled run");
+        assert!(behind_unshare(&probe_policy(dir)), "the probe");
+    }
+
     #[test]
     fn the_probe_asks_for_real_rules_and_a_real_no_op() {
         let dir = Path::new("/sbx/.walls-probe");
