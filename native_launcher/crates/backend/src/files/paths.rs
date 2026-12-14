@@ -155,9 +155,10 @@ pub fn require_inside_project(file_path: &Path, root: &Path) -> Result<(), Strin
     }
 }
 
-/// The folder holding every chat's sandbox (`backend/sandbox/paths.py`).
+/// The folder holding every chat's sandbox: the sandbox service's own root, which on Windows
+/// is outside Ducky's app data (S1.18).
 pub fn sandboxes_root() -> PathBuf {
-    crate::app_data_dir().join("sandboxes")
+    crate::sandbox::paths::root()
 }
 
 /// `is_sandbox_path`: inside a chat's sandbox (`conv_id`'s, or any chat's when empty).

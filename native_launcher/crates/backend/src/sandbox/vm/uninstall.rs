@@ -612,9 +612,9 @@ mod tests {
         assert_eq!(w.machine_disk(), [data.clone()]);
         let Step::Run { env, .. } = &plan(&w).unwrap()[0] else { panic!() };
         assert_eq!(env, &windows_machine_env(&w.app_data));
-        let at = |sub: &str| data.join(sub).to_string_lossy().into_owned();
+        // Compared as paths: on Windows the joined text mixes `/` and `\`.
         for (key, sub) in [("USERPROFILE", "home"), ("HOME", "home"), ("APPDATA", "appdata"), ("XDG_DATA_HOME", "data"), ("TEMP", "temp")] {
-            assert!(env.contains(&(key.to_string(), at(sub))), "{key}");
+            assert!(env.iter().any(|(k, v)| k == key && PathBuf::from(v) == data.join(sub)), "{key}");
         }
         assert!(env.iter().all(|(k, _)| k != "XDG_CONFIG_HOME"), "ignored on Windows");
     }

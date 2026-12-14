@@ -78,12 +78,20 @@ fn legacy_root() -> PathBuf {
     crate::app_data_dir().join("sandboxes")
 }
 
-fn hidden(program: &str) -> std::process::Command {
+fn hidden(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     #[allow(unused_mut)]
     let mut command = std::process::Command::new(program);
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut command, NO_WINDOW);
     command
+}
+
+/// A Windows program by its full path under System32: the check that makes the sandbox
+/// folder private never takes `whoami`, `icacls` or PowerShell from PATH (a walled or
+/// trimmed PATH has no PowerShell, and a planted one would answer for the real one).
+fn system32(rel: &str) -> std::process::Command {
+    let windows = std::env::var_os("SystemRoot").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    hidden(windows.join("System32").join(rel))
 }
 
 fn run(command: &mut std::process::Command) -> Result<String, String> {
@@ -96,7 +104,7 @@ fn run(command: &mut std::process::Command) -> Result<String, String> {
 fn user_sid() -> Option<&'static str> {
     static SID: OnceLock<Option<String>> = OnceLock::new();
     SID.get_or_init(|| {
-        let text = run(hidden("whoami").args(["/user", "/fo", "csv", "/nh"])).ok()?;
+        let text = run(system32("whoami.exe").args(["/user", "/fo", "csv", "/nh"])).ok()?;
         let sid = text.rsplit(',').next()?.trim().trim_matches('"').to_string();
         sid.starts_with("S-1-").then_some(sid)
     })
@@ -105,12 +113,12 @@ fn user_sid() -> Option<&'static str> {
 
 /// Inheritance off, full control for `sid` and SYSTEM only (no admin needed for the owner).
 fn grant_owner_only(dir: &Path, sid: &str) -> Result<(), String> {
-    run(hidden("icacls").arg(dir).args(["/inheritance:r", "/grant:r", &format!("*{sid}:(OI)(CI)F"), &format!("*{SYSTEM_SID}:(OI)(CI)F")])).map(drop)
+    run(system32("icacls.exe").arg(dir).args(["/inheritance:r", "/grant:r", &format!("*{sid}:(OI)(CI)F"), &format!("*{SYSTEM_SID}:(OI)(CI)F")])).map(drop)
 }
 
 fn read_sddl(dir: &Path) -> Result<String, String> {
     let script = format!("(Get-Acl -LiteralPath '{}').Sddl", dir.to_string_lossy().replace('\'', "''"));
-    run(hidden("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]))
+    run(system32(r"WindowsPowerShell\v1.0\powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &script]))
 }
 
 /// The SDDL says: owned by `sid`, inheritance off (`D:P`), and every allow entry is `sid` or SYSTEM.
@@ -194,7 +202,7 @@ impl Mover for Real {
     }
     fn reacl(&mut self, dir: &Path) -> Result<(), String> {
         // Inherit again, everything below too: the parent is owner-only.
-        run(hidden("icacls").arg(dir).args(["/reset", "/T", "/C", "/Q"])).map(drop)
+        run(system32("icacls.exe").arg(dir).args(["/reset", "/T", "/C", "/Q"])).map(drop)
     }
     fn repair(&mut self, repo: &Path, tree: &Path) -> Result<(), String> {
         run(hidden("git").arg("-C").arg(repo).args(["worktree", "repair"]).arg(tree)).map(drop)
@@ -975,9 +983,13 @@ pub(super) mod tests {
         use crate::sandbox::walls::environment::secret_name;
         let extra = Map::from_iter([("STRIPE_SECRET".to_string(), json!("sk-test")), ("PORT".to_string(), json!("8080"))]);
         let env = sandbox_env(&root().join("chat-secrets"), &extra);
-        for key in env.keys() {
-            assert!(!secret_name(key) || extra.contains_key(key), "{key} came from Ducky's own environment");
+        for (key, value) in &env {
+            // `sandbox_env` writes this one itself, always the same (git's long-paths switch);
+            // any other value would be an inherited one.
+            let own = key == "GIT_CONFIG_KEY_0" && value == "core.longpaths";
+            assert!(!secret_name(key) || extra.contains_key(key) || own, "{key} came from Ducky's own environment");
         }
+        assert_eq!((env["GIT_CONFIG_COUNT"].as_str(), env["GIT_CONFIG_VALUE_0"].as_str()), ("1", "true"), "only Ducky's own git pair counts");
         assert_eq!(env["STRIPE_SECRET"], "sk-test");
         assert_eq!(env["PORT"], "8080");
         assert!(env.contains_key("DUCKY_SANDBOX") && env.contains_key("DUCKY_SKIP_CLI_UPDATE"));
