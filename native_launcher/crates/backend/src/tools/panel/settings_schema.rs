@@ -235,6 +235,11 @@ pub async fn save(api: &Api, after: &Map<String, Value>) -> Result<(), String> {
     let repo = api.repos.settings().await.map_err(crate::api::settings::failed)?;
     repo.save_fields(after.clone(), defaults(), None).await.map_err(crate::api::settings::failed)?;
     api.publish(vec![json!({"type": "settings_changed", "keys": after.keys().collect::<Vec<_>>()})]);
+    // A sandbox budget counts from this save on (`sandbox_limits`, the watchdog), not from
+    // the next start: both writers of these fields end here (`sandbox_set_budget`, the settings tool).
+    if after.keys().any(|key| key.starts_with("sandbox_")) {
+        crate::sandbox::resource_control::budget_changed(api).await;
+    }
     Ok(())
 }
 

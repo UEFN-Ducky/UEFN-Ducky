@@ -808,8 +808,28 @@ mod tests {
         assert!(host.cgroup("-not-a-container").is_err());
     }
 
+    /// The tests that write the kept settings run one at a time.
+    static KEPT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn a_saved_budget_is_kept_at_once_and_a_refused_one_changes_nothing() {
+        let _one = KEPT.lock().await;
+        let dir = std::env::temp_dir().join(format!("ducky-budget-{}-{}", std::process::id(), crate::sandbox::paths::now() as u64));
+        let api = Api::new(std::sync::Arc::new(crate::store::http::Repos::new(dir.clone())), std::collections::HashMap::new());
+        let patch = serde_json::json!({"sandbox_memory_budget_gb": 7, "sandbox_cpu_budget": 7});
+        let saved = settings::set_budget(&api, &patch).await.unwrap();
+        assert!(saved.get("error").is_none(), "{saved}");
+        // No restart, no second call: what `sandbox_limits` and the watchdog read is the saved row.
+        assert_eq!(now().settings.containers, Setting { memory_gb: 7.0, cores: 7 });
+        let refused = settings::set_budget(&api, &serde_json::json!({"sandbox_cpu_budget": 65})).await.unwrap();
+        assert!(refused.get("error").is_some(), "{refused}");
+        assert_eq!(now().settings.containers, Setting { memory_gb: 7.0, cores: 7 }, "a refused patch changes nothing that is kept");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn concurrent_budget_changes_end_on_one_whole_setting() {
+        let _one = KEPT.blocking_lock();
         let threads: Vec<_> = (1..=8u32)
             .map(|n| {
                 std::thread::spawn(move || {
