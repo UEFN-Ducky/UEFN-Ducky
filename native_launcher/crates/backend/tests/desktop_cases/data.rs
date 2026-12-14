@@ -1137,6 +1137,8 @@ impl Live {
         let root = run.root.join("ducky");
         let backend = Backend::start(&root)?;
         let chat = Chat::open(backend.port, &format!("{}-main", run.ns))?;
+        // Nobody answers an Allow card here: without this a stack waits on its card.
+        allow_everything(backend.port, &app_data(&root), &chat.conv)?;
         let work = open_sandbox(&chat)?;
         Ok(Live {
             chat,
@@ -1219,8 +1221,7 @@ impl Live {
             std::fs::write(dir.join("seed/orders.json"), Value::from(rows.to_vec()).to_string()).map_err(|e| e.to_string())?;
         }
         std::fs::write(dir.join("compose.yaml"), render(&read("compose.yaml"), name, port, &self.lock, self.platform, seed.is_some())?).map_err(|e| e.to_string())?;
-        let folder = work.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| "work".into());
-        Ok(format!("{folder}/{name}/compose.yaml"))
+        Ok(sandbox_rel(work, &format!("{name}/compose.yaml")))
     }
 
     /// `sandbox_stack_up` twice: check the file, then start the checked revision.
@@ -1482,6 +1483,7 @@ impl Store for Live {
         self.need("plant_foreign")?;
         let stack = stack_name(&self.run.ns, name);
         let chat = Chat::open(self.backend.port, &format!("{}-foreign-{stack}", self.run.ns))?;
+        allow_everything(self.backend.port, &app_data(&self.root), &chat.conv)?;
         let work = open_sandbox(&chat)?;
         let port = free_port()?;
         let rows = seed_rows();
@@ -1544,6 +1546,10 @@ impl Drop for Live {
         let hit = self.untested.lock().unwrap_or_else(|p| p.into_inner()).clone();
         // Exact ownership: only this run's chats, and only volumes those chats own.
         let convs: Vec<&Chat> = std::iter::once(&self.chat).chain(self.foreign.values().map(|f| &f.chat)).collect();
+        // A card this case left open is cancelled first (it would refuse the clear below and
+        // meet the next chat on a shared backend), and fails the case at the end.
+        let ids: Vec<&str> = convs.iter().map(|c| c.conv.as_str()).collect();
+        let left = close_questions(&ids, |method, args| panel_call(self.backend.port, &app_data(&self.root), method, &args, CALL));
         for chat in &convs {
             let _ = chat.call("sandbox_clear", json!({}), Duration::from_secs(300));
         }
@@ -1560,6 +1566,7 @@ impl Drop for Live {
             }
         }
         *self.untested.lock().unwrap_or_else(|p| p.into_inner()) = hit;
+        fail_if_left(&left);
     }
 }
 
@@ -1825,6 +1832,41 @@ fn data_a_live_case_asks_for_an_engine_before_its_first_engine_call() {
     // A status call that breaks is a failure too, and an answer with no `images` is no engine.
     assert!(engine_gate(false, || Err("tool sandbox_status: no answer within 30 s (POST /mcp)".into()), UP).unwrap_err().starts_with("sandbox_status: "));
     assert!(matches!(engine_state(&json!({"ok": true})), EngineState::Missing(_)));
+}
+
+#[test]
+fn data_a_card_left_open_is_cancelled_and_fails_its_case() {
+    // What the window's `ui_rpc_pending_questions` answers: this run's card, and another chat's.
+    let pending = json!([
+        {"type": "ui_rpc_request", "request_id": "r1", "method": "ask_user", "params": {"conv_id": "fx-1-main", "questions": [{"id": "agent_permission", "prompt": "Allow sandbox_stack_up?"}]}},
+        {"type": "ui_rpc_request", "request_id": "r2", "method": "ask_user", "params": {"conv_id": "someone-else", "title": "Pick one"}},
+        {"type": "ui_rpc_request", "request_id": "r3", "method": "ask_user", "params": {"conv_id": "fx-1-foreign", "title": "Remove the volume?"}},
+    ]);
+    let calls = std::cell::RefCell::new(Vec::new());
+    let panel = |method: &str, args: Value| -> R<Value> {
+        calls.borrow_mut().push((method.to_string(), args));
+        Ok(if method == "ui_rpc_pending_questions" { pending.clone() } else { json!(true) })
+    };
+    let left = close_questions(&["fx-1-main", "fx-1-foreign"], panel);
+    assert_eq!(left, ["fx-1-main: Allow sandbox_stack_up?", "fx-1-foreign: Remove the volume?"]);
+    // Only this run's cards are cancelled, each with the window's own Cancel.
+    let calls = calls.into_inner();
+    let cancelled: Vec<&Value> = calls.iter().filter(|(m, _)| m == "ui_rpc_respond").map(|(_, a)| a).collect();
+    assert_eq!(cancelled.iter().map(|a| a["request_id"].as_str().unwrap()).collect::<Vec<_>>(), ["r1", "r3"]);
+    assert!(cancelled.iter().all(|a| a["payload"]["cancelled"] == true));
+    // The case that left them fails, naming them; a clean case does not.
+    let failure = left_open_failure(&left).unwrap();
+    assert!(failure.contains("2 question card(s) open") && failure.contains("Allow sandbox_stack_up?"), "{failure}");
+    let caught = std::panic::catch_unwind(|| fail_if_left(&left)).unwrap_err();
+    assert_eq!(caught.downcast_ref::<String>(), Some(&failure));
+    assert_eq!(left_open_failure(&[]), None);
+    fail_if_left(&[]);
+    // No card, or a panel that does not answer: nothing left, nothing cancelled.
+    assert!(close_questions(&["fx-1-main"], |_, _| Ok(json!([]))).is_empty());
+    assert!(close_questions(&["fx-1-main"], |_, _| Err("no answer".into())).is_empty());
+    // A card that could not be cancelled still fails its case, and says so.
+    let stuck = close_questions(&["fx-1-main"], |method, _| if method == "ui_rpc_respond" { Err("gone".into()) } else { Ok(pending.clone()) });
+    assert_eq!(stuck, ["fx-1-main: Allow sandbox_stack_up? (and it could not be cancelled)"]);
 }
 
 #[test]

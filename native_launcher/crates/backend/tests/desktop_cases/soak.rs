@@ -790,6 +790,8 @@ pub struct Ducky {
     session: String,
     pub conv: String,
     pub work: PathBuf,
+    /// The backend's UEFN-Ducky data folder (the window's local secret is in it).
+    data: PathBuf,
 }
 
 impl Ducky {
@@ -856,8 +858,10 @@ impl Ducky {
                 }
             }
         };
-        let mut ducky = Ducky { child, stdin, port, session: String::new(), conv: format!("soak-{}", run.ns), work: PathBuf::new() };
+        let mut ducky = Ducky { child, stdin, port, session: String::new(), conv: format!("soak-{}", run.ns), work: PathBuf::new(), data: local.join("UEFN-Ducky") };
         ducky.session = ducky.open().unwrap_or_else(|e| panic!("MCP session on Ducky-Backend: {e}"));
+        // Nobody answers an Allow card here: without this a stack waits on its card.
+        allow_everything(ducky.port, &ducky.data, &ducky.conv).unwrap_or_else(|e| panic!("{e}"));
         let open = ducky.call("sandbox_open", json!({}), UP).ok();
         ducky.work = open.value["work"].as_str().map(PathBuf::from).unwrap_or_else(|| panic!("sandbox_open named no work folder: {}", open.text));
         let status = || {
@@ -912,7 +916,11 @@ impl Ducky {
 
 impl Drop for Ducky {
     fn drop(&mut self) {
+        let mut left = Vec::new();
         if !self.session.is_empty() {
+            // A card this case left open is cancelled first (it would refuse the clear), and
+            // fails the case once the backend is stopped.
+            left = close_questions(&[self.conv.as_str()], |method, args| panel_call(self.port, &self.data, method, &args, CALL));
             let _ = self.call("sandbox_clear", json!({}), STEP);
         }
         drop(self.stdin.take()); // the backend's normal stop
@@ -922,6 +930,7 @@ impl Drop for Ducky {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+        fail_if_left(&left);
     }
 }
 

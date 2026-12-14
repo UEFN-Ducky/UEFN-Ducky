@@ -55,6 +55,7 @@ pub const CASES: &[&str] = &[
     "project_reference_path_needs_the_variable",
     "project_unknown_tool_reads_as_broken",
     "project_ducky_compose_is_one_checked_file",
+    "project_ducky_paths_start_at_the_sandbox_folder",
     "project_live_selective_api_update",
     "project_live_unhealthy_update_rolls_back",
     "project_live_repeat_start_makes_no_duplicates",
@@ -580,6 +581,21 @@ fn project_filters_match_cases() {
     assert!(CASES.iter().all(|c| c.starts_with("project_")));
 }
 
+/// The paths the Ducky side hands to `sandbox_image_build` and `sandbox_stack_up`. Ducky reads
+/// them from the sandbox folder, and the fixture is copied into its `work` folder: without
+/// `work/` in front the build answered "The context '...\fx/img-python_image' is not a folder".
+#[test]
+fn project_ducky_paths_start_at_the_sandbox_folder() {
+    let work = Path::new("sandboxes").join("ducky-fx-1-2-3").join("work");
+    assert_eq!(image_context(&work, "PYTHON_IMAGE"), "work/fx/img-python_image");
+    assert_eq!(compose_file(&work), "work/fx/compose.yaml");
+    // The files are written where those paths point.
+    assert_eq!(work.parent().unwrap().join(compose_file(&work)), work.join(FX).join("compose.yaml"));
+    assert_eq!(work.parent().unwrap().join(image_context(&work, "NGINX_IMAGE")), work.join(FX).join("img-nginx_image"));
+    // A sandbox whose work folder has another name still gets its own name.
+    assert_eq!(compose_file(Path::new("sbx").join("files").as_path()), "files/fx/compose.yaml");
+}
+
 // ---------------------------------------------------------------------------------------
 // Live: which side drives the project
 
@@ -811,6 +827,8 @@ fn http_get(port: u16, path: &str) -> Result<(u16, String), String> {
 struct Backend {
     child: std::process::Child,
     port: u16,
+    /// Its UEFN-Ducky data folder (the window's local secret is in it).
+    data: std::path::PathBuf,
 }
 
 impl Backend {
@@ -835,8 +853,10 @@ impl Backend {
         cmd.env("DUCKY_TESTS_ISOLATED_APPDATA", "1").env("HOME", &home).env("USERPROFILE", &home).env("LOCALAPPDATA", &local).env("APPDATA", &roaming);
         cmd.env("XDG_DATA_HOME", &local).env("XDG_CONFIG_HOME", &roaming).env("XDG_CACHE_HOME", tmp.join("cache")).env("TMP", &tmp).env("TEMP", &tmp).env("TMPDIR", &tmp);
         // A prepared data folder (engine and images set up once), as walls_live's WALLS_LIVE_DATA.
+        let mut data = local.join("UEFN-Ducky");
         if let Some(shared) = std::env::var_os("DUCKY_FIXTURE_DATA").filter(|d| Path::new(d).is_dir()) {
             cmd.env("LOCALAPPDATA", &shared).env("XDG_DATA_HOME", &shared);
+            data = Path::new(&shared).join("UEFN-Ducky");
         }
         cmd.args(["--port", "0"]).env("DUCKY_MCP_PUBLISH", "off").env("DUCKY_WORKFLOW_SCHEDULER", "off").current_dir(root);
         cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::inherit());
@@ -850,7 +870,7 @@ impl Backend {
             }
         });
         let deadline = Instant::now() + Duration::from_secs(60);
-        let mut backend = Backend { child, port: 0 };
+        let mut backend = Backend { child, port: 0, data };
         while backend.port == 0 {
             let line = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).map_err(|_| "Ducky-Backend said no hello within 60 s".to_string())?;
             let hello: Value = serde_json::from_str(&line).unwrap_or_default();
@@ -940,6 +960,19 @@ struct DuckyProject {
     run: Run,
 }
 
+/// The fixture's folder inside a sandbox's `work` folder.
+const FX: &str = "fx";
+
+/// The build context of image `var`, as `sandbox_image_build` reads it.
+fn image_context(work: &Path, var: &str) -> String {
+    sandbox_rel(work, &format!("{FX}/img-{}", var.to_ascii_lowercase()))
+}
+
+/// The stack's compose file, as `sandbox_stack_up` reads it.
+fn compose_file(work: &Path) -> String {
+    sandbox_rel(work, &format!("{FX}/compose.yaml"))
+}
+
 fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
@@ -961,6 +994,8 @@ impl DuckyProject {
         let run = Run::new();
         let backend = backend.unwrap_or_else(|| Rc::new(Backend::start(&run.root).unwrap_or_else(|why| panic!("desktop-cases: {why}"))));
         let mcp = Mcp::open(backend.port, &run.ns).unwrap_or_else(|why| panic!("desktop-cases: open MCP for {}: {why}", run.ns));
+        // Nobody answers an Allow card here: without this a build or a stack waits on its card.
+        allow_everything(backend.port, &backend.data, &mcp.conv).unwrap_or_else(|why| panic!("desktop-cases: {why}"));
         let open = mcp.ok("sandbox_open", serde_json::json!({}), UP);
         let work = open["work"].as_str().map(std::path::PathBuf::from).unwrap_or_else(|| panic!("sandbox_open named no work folder: {open}"));
         let status = || mcp.call("sandbox_status", serde_json::json!({}), STATUS);
@@ -979,10 +1014,10 @@ impl DuckyProject {
         for var in image_vars(&read("compose.yaml")) {
             let pinned = pinned(&lock, &var, Some(platform)).unwrap();
             let tag = format!("ducky-fx-{}:r{FIXTURE_REVISION}", var.trim_end_matches("_IMAGE").to_ascii_lowercase());
-            let ctx = format!("fx/img-{}", var.to_ascii_lowercase());
-            std::fs::create_dir_all(work.join(&ctx)).unwrap();
-            std::fs::write(work.join(&ctx).join("Dockerfile"), format!("FROM {pinned}\n")).unwrap();
-            mcp.ok("sandbox_image_build", serde_json::json!({"context": ctx, "tag": tag}), UP);
+            let folder = work.join(FX).join(format!("img-{}", var.to_ascii_lowercase()));
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("Dockerfile"), format!("FROM {pinned}\n")).unwrap();
+            mcp.ok("sandbox_image_build", serde_json::json!({"context": image_context(&work, &var), "tag": tag}), UP);
             vars.insert(var, tag);
         }
         let p = DuckyProject { mcp, work, vars, variant: std::cell::Cell::new(Variant::Base), probe: RefCell::new(String::new()), last_revision: RefCell::new(String::new()), backend, run };
@@ -994,8 +1029,8 @@ impl DuckyProject {
     /// then applies that revision. The engine recreates only what changed.
     fn update(&self, variant: Variant) -> Result<(), String> {
         let text = ducky_compose(variant, &self.vars, &self.probe.borrow()).unwrap();
-        std::fs::write(self.work.join("fx/compose.yaml"), text).unwrap();
-        let file = "fx/compose.yaml";
+        std::fs::write(self.work.join(FX).join("compose.yaml"), text).unwrap();
+        let file = compose_file(&self.work);
         let checked = self.mcp.call("sandbox_stack_up", serde_json::json!({"file": file, "name": STACK}), UP)?;
         if let Some(revision) = checked["revision"].as_str().filter(|_| checked.get("next").is_some()) {
             *self.last_revision.borrow_mut() = revision.to_string();
@@ -1008,7 +1043,7 @@ impl DuckyProject {
     /// The same apply request again (a repeat or a reconnect).
     fn repeat_last(&self) -> Result<Value, String> {
         let revision = self.last_revision.borrow().clone();
-        self.mcp.call("sandbox_stack_up", serde_json::json!({"file": "fx/compose.yaml", "name": STACK, "revision": revision}), UP)
+        self.mcp.call("sandbox_stack_up", serde_json::json!({"file": compose_file(&self.work), "name": STACK, "revision": revision}), UP)
     }
 
     /// This chat's service rows (all pages).
@@ -1090,9 +1125,13 @@ impl DuckyProject {
 
 impl Drop for DuckyProject {
     fn drop(&mut self) {
+        // A card this case left open is cancelled first (it would refuse the clean-up below and
+        // meet the second project's chat), and fails the case at the end.
+        let left = close_questions(&[self.mcp.conv.as_str()], |method, args| panel_call(self.backend.port, &self.backend.data, method, &args, CALL));
         // Only this chat's stack and sandbox; its backend and folder go after.
         let _ = self.mcp.call("sandbox_stack_down", serde_json::json!({"name": STACK}), UP);
         let _ = self.mcp.call("sandbox_clear", serde_json::json!({}), Duration::from_secs(300));
+        fail_if_left(&left);
     }
 }
 

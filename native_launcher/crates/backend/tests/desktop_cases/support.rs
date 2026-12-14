@@ -125,6 +125,89 @@ pub fn asked(msg: &Value) -> String {
     }
 }
 
+// ---- the person's side of a test backend: paths, Allow everything, no card left open
+
+/// `rel` (inside the sandbox's `work` folder) as Ducky's tools read a path: from the sandbox
+/// folder, so with the work folder's own name in front (`work/fx/compose.yaml`).
+pub fn sandbox_rel(work: &Path, rel: &str) -> String {
+    let folder = work.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| "work".into());
+    format!("{folder}/{rel}")
+}
+
+/// One call of the window's panel API on the test backend, as the person's window makes it
+/// (`app_data`: the backend's UEFN-Ducky data folder, which holds the local secret): the
+/// method's reply.
+pub fn panel_call(port: u16, app_data: &Path, method: &str, args: &Value, limit: Duration) -> Result<Value, String> {
+    use std::io::{Read, Write};
+    let what = format!("panel method {method}");
+    let said = |e: std::io::Error| why(&e, limit, &what);
+    let secret = std::fs::read_to_string(app_data.join("run").join("local_secret")).map(|s| format!("x-ducky-local-secret: {}\r\n", s.trim())).unwrap_or_default();
+    let body = json!({"args": args}).to_string();
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(said)?;
+    s.set_read_timeout(Some(limit)).map_err(said)?;
+    // HTTP/1.0: the answer is never chunked.
+    let request = format!("POST /__panel_api/{method} HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\n{secret}Content-Length: {}\r\n\r\n{body}", body.len());
+    s.write_all(request.as_bytes()).map_err(said)?;
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).map_err(said)?;
+    let raw = String::from_utf8_lossy(&raw);
+    let (head, body) = raw.split_once("\r\n\r\n").ok_or_else(|| format!("{method}: no HTTP head"))?;
+    let answer: Value = serde_json::from_str(body).map_err(|e| format!("{method}: {e}: {} {body}", head.lines().next().unwrap_or_default()))?;
+    if answer["ok"] != true {
+        return Err(format!("{method}: {}", answer["error"].as_str().unwrap_or(body)));
+    }
+    Ok(answer["result"].clone())
+}
+
+/// The person's own "Allow everything" for a made-up chat, switched on the way their window
+/// does it (as `walls_live` does). Nobody answers a card in a test: without this a tool with
+/// an Allow card (a stack, an image build, a run) waits on its card until the call runs out
+/// of time, and the open question then refuses the chat's later writes. What a sandbox may do
+/// is unchanged: the walls hold either way.
+pub fn allow_everything(port: u16, app_data: &Path, conv: &str) -> Result<(), String> {
+    let out = panel_call(port, app_data, "set_agent_allow_everything", &json!({"conv_id": conv, "on": true}), Duration::from_secs(120))?;
+    if out["on"] == true {
+        Ok(())
+    } else {
+        Err(format!("set_agent_allow_everything did not switch on for {conv}: {out}"))
+    }
+}
+
+/// A case's own clean-up rule: every question card its chats (`convs`) left open is cancelled,
+/// so the next case never meets it, and named, so the case that left it fails
+/// ([`fail_if_left`]). `panel(method, args)` is the window's call ([`panel_call`]).
+pub fn close_questions(convs: &[&str], mut panel: impl FnMut(&str, Value) -> Result<Value, String>) -> Vec<String> {
+    let Ok(pending) = panel("ui_rpc_pending_questions", json!({})) else { return Vec::new() };
+    let mut left = Vec::new();
+    for asked in pending.as_array().into_iter().flatten() {
+        let conv = asked["params"]["conv_id"].as_str().unwrap_or_default();
+        let Some(rid) = asked["request_id"].as_str().filter(|_| convs.contains(&conv)) else { continue };
+        // The window's own Cancel: it ends the question, and its ask call is told no.
+        let cancel = json!({"ok": true, "answers": {}, "skipped_all": true, "cancelled": true});
+        let closed = panel("ui_rpc_respond", json!({"request_id": rid, "payload": cancel}));
+        let text = [&asked["params"]["questions"][0]["prompt"], &asked["params"]["title"]].into_iter().find_map(Value::as_str).unwrap_or("a card with no text");
+        left.push(format!("{conv}: {text}{}", if closed.is_ok() { "" } else { " (and it could not be cancelled)" }));
+    }
+    left
+}
+
+/// The failure of a case whose clean-up found cards open, or `None`.
+pub fn left_open_failure(left: &[String]) -> Option<String> {
+    (!left.is_empty()).then(|| format!("this case left {} question card(s) open, cancelled in its clean-up: {}", left.len(), left.join("; ")))
+}
+
+/// Fails the case that left a card open. A case that is failing already only prints it: a
+/// second panic while one unwinds would end the whole run.
+pub fn fail_if_left(left: &[String]) {
+    if let Some(failure) = left_open_failure(left) {
+        if std::thread::panicking() {
+            eprintln!("{failure}");
+        } else {
+            panic!("{failure}");
+        }
+    }
+}
+
 pub fn platform_for(arch: &str) -> Option<&'static str> {
     match arch {
         "x86_64" => Some("linux/amd64"),

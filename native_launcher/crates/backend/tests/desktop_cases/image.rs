@@ -251,11 +251,21 @@ impl Registry {
         let mut s = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let auth = auth.map(|a| format!("Authorization: {a}\r\n")).unwrap_or_default();
-        write!(s, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}Connection: close\r\n\r\n").unwrap();
-        let mut reply = String::new();
-        s.read_to_string(&mut reply).expect("the registry answers in time");
-        reply.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0)
+        // One write: the request never reaches the registry in pieces.
+        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}Connection: close\r\n\r\n").as_bytes()).unwrap();
+        let mut reply = Vec::new();
+        let read = s.read_to_end(&mut reply);
+        // A reset after the status line arrived (Windows, os error 10054) is still that answer;
+        // no status is a failure that shows what the registry itself saw.
+        reply_status(&reply).unwrap_or_else(|| panic!("the registry answers in time: GET {path}: {read:?}, {} bytes; the registry's log: {:?}", reply.len(), self.log()))
     }
+}
+
+/// The status of an HTTP reply whose status line arrived whole.
+fn reply_status(reply: &[u8]) -> Option<u16> {
+    let text = String::from_utf8_lossy(reply);
+    let (line, _) = text.split_once("\r\n")?;
+    line.strip_prefix("HTTP/1.1 ")?.split_whitespace().next()?.parse().ok()
 }
 
 fn basic(user: &str, secret: &str) -> String {
@@ -304,7 +314,13 @@ fn answer(mut conn: TcpStream, grants: &Mutex<Vec<Grant>>, port: u16) -> std::io
         (200, _) => r#"{"schemaVersion":2}"#.to_string(),
         _ => r#"{"errors":[{"code":"DENIED"}]}"#.to_string(),
     };
-    write!(conn, "HTTP/1.1 {status} {why}\r\n{challenge}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())?;
+    conn.write_all(format!("HTTP/1.1 {status} {why}\r\n{challenge}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes())?;
+    // Hang up gently: say the reply is done, then wait (briefly) for the client to close.
+    // Closing first can reset the connection on Windows, and the client loses the reply.
+    let _ = conn.shutdown(std::net::Shutdown::Write);
+    let _ = conn.set_read_timeout(Some(Duration::from_secs(1)));
+    let mut rest = [0u8; 256];
+    while matches!(reader.read(&mut rest), Ok(n) if n > 0) {}
     Ok(format!("{status} {path} auth={} {why}", if cred.is_some() { "yes" } else { "no" }))
 }
 
@@ -730,6 +746,8 @@ impl Ducky {
     fn sandbox(&mut self, case: &str, label: &str) -> Option<Sandbox> {
         let conv = format!("{}-{label}", self.run.ns).to_ascii_lowercase();
         let chat = Chat::open(self.port(), &conv).unwrap_or_else(|why| panic!("{case}: open chat {conv}: {why}"));
+        // Nobody answers an Allow card here: without this a build or a run waits on its card.
+        allow_everything(self.port(), &self.app_data(), &conv).unwrap_or_else(|why| panic!("{case}: {why}"));
         self.sessions.insert(conv.clone(), chat.clone());
         let mut open = chat.call("sandbox_open", json!({}), UP).ok();
         let deadline = Instant::now() + UP;
@@ -879,12 +897,17 @@ impl Drop for Ducky {
         if self.backend.is_none() {
             return;
         }
+        // A card this case left open is cancelled first (it would refuse the clear below), and
+        // fails the case at the end.
+        let convs: Vec<&str> = self.sessions.keys().map(String::as_str).collect();
+        let left = close_questions(&convs, |method, args| panel_call(self.port(), &self.app_data(), method, &args, CALL));
         for (project, registry) in &self.grants {
             let _ = self.revoke_registry(project, registry);
         }
         for chat in self.sessions.values() {
             let _ = chat.call("sandbox_clear", json!({}), Duration::from_secs(300));
         }
+        fail_if_left(&left);
     }
 }
 
@@ -1073,6 +1096,10 @@ fn images_registry_grants_hold_scope_owner_and_time() {
     assert!(!exported.contains("ducky-canary"), "a credential reached an export:\n{exported}");
     assert_eq!(credential(&basic("u", "p:with:colons")).as_deref(), Some("p:with:colons"));
     assert_eq!(credential("Digest x"), None);
+    // A reply counts once its status line is whole, whatever happens to the connection after.
+    assert_eq!(reply_status(b"HTTP/1.1 401 revoked\r\nContent-Length: 3\r\n"), Some(401));
+    assert_eq!(reply_status(b"HTTP/1.1 200 granted\r\n\r\n{}"), Some(200));
+    assert_eq!((reply_status(b""), reply_status(b"HTTP/1.1 20"), reply_status(b"garbage\r\n")), (None, None, None));
 }
 
 #[test]
