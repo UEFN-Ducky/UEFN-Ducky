@@ -110,6 +110,9 @@ fn live_engine() -> Option<Arc<dyn Engine>> {
 /// reason printed).
 fn guest_or_skip(case: &str) -> Option<Arc<dyn Engine>> {
     support::host_or_skip(hosts_for(case))?;
+    if !crate::can::containers_here(&format!("guests::{case}")) {
+        return None;
+    }
     let Some(engine) = live_engine() else {
         panic!("walls-live: guests::{case} needs a guest, and Ducky's Linux VM is not set up on this PC (vm::production() is None). Set it up in the Sandbox tab; only the refused_or_vm cases run without it");
     };
@@ -931,7 +934,7 @@ fn setup_vm_on_a_fresh_machine() {
         eprintln!("walls-live: skipped, guests::{case} sets Ducky's Linux VM up only with {SETUP_ENV}=1");
         return;
     }
-    if support::host_or_skip(hosts_for(case)).is_none() {
+    if support::host_or_skip(hosts_for(case)).is_none() || !crate::can::containers_here(&format!("guests::{case}")) {
         return;
     }
     let before = if live_engine().is_some() { "set up before" } else { "never set up" };
@@ -1071,7 +1074,7 @@ fn images_cleanup_removes_only_owned() {
 #[test]
 #[ignore]
 fn refused_or_vm_never_runs_unwalled() {
-    if support::host_or_skip(hosts_for("refused_or_vm_never_runs_unwalled")).is_none() {
+    if support::host_or_skip(hosts_for("refused_or_vm_never_runs_unwalled")).is_none() || !crate::can::containers_here("guests::refused_or_vm_never_runs_unwalled") {
         return;
     }
     let _g = shared();
@@ -1086,7 +1089,7 @@ fn refused_or_vm_never_runs_unwalled() {
 #[test]
 #[ignore]
 fn refused_or_vm_refusal_names_the_fix() {
-    if support::host_or_skip(hosts_for("refused_or_vm_refusal_names_the_fix")).is_none() {
+    if support::host_or_skip(hosts_for("refused_or_vm_refusal_names_the_fix")).is_none() || !crate::can::containers_here("guests::refused_or_vm_refusal_names_the_fix") {
         return;
     }
     let Some(engine) = live_engine() else {

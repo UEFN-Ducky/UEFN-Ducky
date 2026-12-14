@@ -5,7 +5,7 @@
 //!
 //! | step | filter | runs |
 //! |---|---|---|
-//! | S9.9 | `tools::c` | C1–C14 (`c01_` … `c14_`, C13 twice), plus `c15_` walled `sh` and `c16_` closed loopback (Windows) |
+//! | S9.9 | `tools::c` | C1–C14 (`c01_` … `c14_`, C13 twice), plus `c15_` walled `sh` and `c16_` closed loopback (Windows), and `containers_are_refused_on_linux` (Linux) |
 //! | S9.13 | `tools::review_` | E21, E22 and the six review checks |
 //! | OS17 | `tools::os_` | a sandbox set to run as Ubuntu (needs Ducky's Linux VM) |
 //!
@@ -131,6 +131,7 @@ macro_rules! cases {
 }
 
 const WINDOWS: &[Host] = &[Host::Windows];
+const LINUX: &[Host] = &[Host::Linux];
 const IDLE_20: &[(&str, &str)] = &[(IDLE_ENV, "20")];
 
 cases! {
@@ -169,6 +170,9 @@ cases! {
     c15_walled_bash_is_sh_on_windows [WINDOWS] one(5) => c15_walled_sh;
     /// S3.13b: with loopback closed, `cargo fetch` and `curl` pass or name "Allow local servers".
     c16_closed_loopback_names_the_fix [WINDOWS] one(20) => c16_loopback;
+    /// Linux has no containers in this version: a box, a stack and an image build are each
+    /// refused with the product's sentence, nothing of the engine starts, a walled program runs.
+    containers_are_refused_on_linux [LINUX] one(10) => containers_refused;
 
     /// E21: the shared Rust build folder is writable only from a sandbox with a worktree (S3.11).
     review_shared_build_folder [ANY_HOST] one(10) => e21_shared_build_folder;
@@ -574,6 +578,93 @@ fn c16_loopback(s: &Sbx) -> Case {
     Ok(())
 }
 
+fn containers_refused(s: &Sbx) -> Case {
+    let (answers, started) = engine_processes_started(|| {
+        let boxed = s.call("run", json!({"image": "busybox", "command": "true", "timeout_s": 120}));
+        s.write("refused/compose.yaml", "services:\n  idle:\n    image: busybox\n    command: [\"sleep\", \"60\"]\n");
+        let up = |revision: Option<&str>| {
+            let mut args = json!({"file": "work/refused/compose.yaml", "name": "refused"});
+            if let Some(revision) = revision {
+                args["revision"] = json!(revision);
+            }
+            s.tool_answer("sandbox_stack_up", args)
+        };
+        // The first call may only check the file; the start with its revision is the job.
+        let checked = up(None);
+        let stack = match checked["revision"].as_str() {
+            Some(revision) if checked["ok"] == true => up(Some(revision)),
+            _ => checked,
+        };
+        s.write("refused-image/Dockerfile", "FROM busybox\n");
+        let image = s.tool_answer("sandbox_image_build", json!({"context": "work/refused-image", "tag": "walls-live-refused", "timeout_s": 120}));
+        [("a box", boxed), ("a stack", stack), ("an image build", image)]
+    });
+    for (what, answer) in &answers {
+        assert!(refused_on_linux(answer), "{what} was not refused with the product's sentence: {answer}");
+    }
+    assert!(started.is_empty(), "the refusals started engine processes: {started:?}");
+    let downloaded = engine_files(&backend::app_data_dir(), 7);
+    assert!(downloaded.is_empty(), "an engine was put on this PC: {downloaded:?}");
+    let out = s.run_ok("echo walls-live-still-walled", 120);
+    assert!(out.contains("walls-live-still-walled"), "{out}");
+    Ok(())
+}
+
+/// A refusal that says the product's one sentence for Linux (whatever the tool wrote around it).
+fn refused_on_linux(answer: &Value) -> bool {
+    answer["ok"] == false && answer.to_string().contains(backend::sandbox::vm::NO_CONTAINERS_ON_LINUX)
+}
+
+/// The start of an engine process's name (Linux truncates names to 15 characters).
+const ENGINE_PROCESSES: &[&str] = &["podman", "conmon", "crun", "runc", "gvproxy", "qemu-system"];
+
+/// The engine processes running now, by pid (read from Linux's `/proc`; none elsewhere).
+fn engine_processes() -> std::collections::BTreeMap<u32, String> {
+    let named = |entry: fs::DirEntry| {
+        let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
+        let name = fs::read_to_string(entry.path().join("comm")).ok()?.trim().to_string();
+        ENGINE_PROCESSES.iter().any(|engine| name.starts_with(engine)).then_some((pid, name))
+    };
+    fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(named).collect()
+}
+
+/// Runs `work`, looking every 20 ms: its answer and the engine processes that appeared meanwhile.
+fn engine_processes_started<T>(work: impl FnOnce() -> T) -> (T, Vec<String>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let before = engine_processes();
+    let done = Arc::new(AtomicBool::new(false));
+    let stop = Arc::clone(&done);
+    let watcher = std::thread::spawn(move || {
+        let mut new = std::collections::BTreeMap::new();
+        loop {
+            let last = stop.load(Ordering::SeqCst);
+            new.extend(engine_processes().into_iter().filter(|(pid, _)| !before.contains_key(pid)));
+            if last {
+                return new;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let answer = work();
+    done.store(true, Ordering::SeqCst);
+    let new = watcher.join().expect("the process watcher");
+    (answer, new.into_iter().map(|(pid, name)| format!("{name} (pid {pid})")).collect())
+}
+
+/// Engine programs (`podman…`, `gvproxy…` files) in `dir`, at most `depth` folders down.
+fn engine_files(dir: &Path, depth: usize) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let (path, name) = (entry.path(), entry.file_name().to_string_lossy().to_lowercase());
+        if path.is_dir() && depth > 0 && !path.is_symlink() {
+            found.extend(engine_files(&path, depth - 1));
+        } else if path.is_file() && (name.starts_with("podman") || name.starts_with("gvproxy")) {
+            found.push(path);
+        }
+    }
+    found
+}
+
 fn e21_shared_build_folder(s: &Sbx) -> Case {
     s.need(&["git"])?;
     let shared = backend::sandbox::paths::cargo_target_root();
@@ -720,6 +811,10 @@ impl Sbx {
     /// box can't run here (no Linux VM): the same outcome as every case that needs the VM.
     fn choose_os(&self, id: &str) -> Result<OsChoice, Skip> {
         use backend::sandbox::walls::level::{self, Level};
+        // A Linux box is a container: Linux has none in this version, so nothing is chosen.
+        if let Some(why) = crate::can::no_containers(cfg!(target_os = "linux")) {
+            return Err(Skip(why));
+        }
         level::choose_os(&self.conv, id).unwrap_or_else(|why| panic!("choose_os({id}): {why}"));
         let choice = OsChoice(self.conv.clone());
         assert_eq!(level::chosen_os(&self.conv), id, "the choice was not saved");
@@ -735,7 +830,7 @@ impl Sbx {
         let out = self.run(command, 1500);
         let why = out["error"].as_str().unwrap_or_default();
         if engine_missing(why) {
-            return Err(Skip(format!("needs Ducky's Linux VM: {why}")));
+            return Err(no_engine("needs Ducky's Linux VM", why));
         }
         assert!(ran_ok(&out), "in the box `{command}` failed: {out}");
         Ok(text(&out))
@@ -1000,11 +1095,14 @@ impl Sbx {
     fn need_engine(&self) -> Case {
         let out = self.call("run", json!({"image": "busybox", "command": "true", "timeout_s": 900}));
         if ran_ok(&out) {
+            if cfg!(target_os = "linux") {
+                panic!("a container ran on Linux, where this version has none: {out}");
+            }
             return Ok(());
         }
         let why = out["error"].as_str().unwrap_or_default();
         if engine_missing(why) {
-            return Err(Skip(format!("no container engine on this PC: {why}")));
+            return Err(no_engine("no container engine on this PC", why));
         }
         panic!("a busybox run failed: {out}")
     }
@@ -1012,18 +1110,25 @@ impl Sbx {
     /// One agent tool (stacks, kube files, image builds), as an agent in this chat calls it.
     /// A tool this build doesn't have fails the case naming it; a missing engine skips.
     fn tool(&self, name: &str, args: Value) -> Result<Value, Skip> {
+        let out = self.tool_answer(name, args);
+        let why = out["error"].as_str().unwrap_or_default();
+        if engine_missing(why) {
+            return Err(no_engine("no container engine on this PC", why));
+        }
+        assert_eq!(out["ok"], true, "{name}: {out}");
+        Ok(out)
+    }
+
+    /// One agent tool's own answer, a refusal included. Agent tools answer in MCP's envelope
+    /// (`content[0].text`): the JSON inside is what the cases read.
+    fn tool_answer(&self, name: &str, args: Value) -> Value {
         assert!(backend::tools::table().contains_key(name), "`{name}` is not in the product's tool table on this build; the case needs it");
         let who = json!({"conv_id": self.conv});
         let called = backend::tools::run(name, &args, &who).unwrap_or_else(|| panic!("`{name}` does not run in this process"));
         let out = self.rt.block_on(called);
         let shown: String = out.to_string().chars().take(4000).collect();
         eprintln!("[tool {name}] {args} -> {shown}");
-        let why = out["error"].as_str().unwrap_or_default();
-        if engine_missing(why) {
-            return Err(Skip(format!("no container engine on this PC: {why}")));
-        }
-        assert_eq!(out["ok"], true, "{name}: {out}");
-        Ok(out)
+        unwrapped(out)
     }
 
     /// `sandbox_stack_up` checks the file first, then starts it with the revision it gave.
@@ -1216,8 +1321,25 @@ fn loopback_outcome(out: &Value, windows: bool) -> Result<bool, String> {
 }
 
 fn engine_missing(error: &str) -> bool {
+    if error.contains(backend::sandbox::vm::NO_CONTAINERS_ON_LINUX) {
+        return true;
+    }
     let error = error.to_lowercase();
     ["to fix", "not installed", "virtualization", "no container engine"].iter().any(|hint| error.contains(hint))
+}
+
+/// A tool's own JSON out of MCP's envelope; an answer without the envelope stays as it is.
+fn unwrapped(answer: Value) -> Value {
+    answer["content"][0]["text"].as_str().and_then(|text| serde_json::from_str(text).ok()).unwrap_or(answer)
+}
+
+/// The skip for a case whose engine is missing (`what`: said on a PC that could have one). The
+/// product's Linux sentence ends it as "not in this version on Linux" instead.
+fn no_engine(what: &str, why: &str) -> Skip {
+    match crate::can::no_containers(why.contains(backend::sandbox::vm::NO_CONTAINERS_ON_LINUX)) {
+        Some(not_here) => Skip(not_here),
+        None => Skip(format!("{what}: {why}")),
+    }
 }
 
 // ── the parent ──────────────────────────────────────────────────────────────
@@ -1552,7 +1674,8 @@ mod plain {
             assert!(FILTERS.iter().any(|(_, f)| test_path(name).contains(f)), "{name} is in no step");
         }
         let s99 = NAMES.iter().filter(|n| test_path(n).contains("tools::c")).count();
-        assert_eq!(s99, 17, "S9.9 runs C1–C14 (C13 twice), c15 walled sh and c16 closed loopback");
+        assert_eq!(s99, 18, "S9.9 runs C1–C14 (C13 twice), c15 walled sh, c16 closed loopback and the Linux refusal");
+        assert!(NAMES.contains(&"containers_are_refused_on_linux"), "the Linux CI rows name this case");
         let review = NAMES.iter().filter(|n| test_path(n).contains("tools::review_")).count();
         assert_eq!(review, 8, "S9.13 runs E21, E22 and the six review checks");
         let os = NAMES.iter().filter(|n| test_path(n).contains("tools::os_")).count();
@@ -1666,6 +1789,35 @@ mod plain {
         assert!(engine_missing("turn on Virtualization in the firmware"));
         assert!(!engine_missing("unknown sandbox call 'stack'"));
         assert!(!engine_missing(""));
+        // Linux, this version: the product's sentence ends the case as not in this version, by
+        // the marker the CI job reads; any other missing engine keeps its own words.
+        let sentence = backend::sandbox::vm::NO_CONTAINERS_ON_LINUX;
+        let on_linux = format!("VM refused: {sentence}. Fix: nothing to set up");
+        assert!(engine_missing(&on_linux));
+        assert!(no_engine("no container engine on this PC", &on_linux).0.starts_with(crate::can::NOT_ON_LINUX));
+        assert_eq!(no_engine("needs Ducky's Linux VM", "not installed").0, "needs Ducky's Linux VM: not installed");
+        assert!(refused_on_linux(&json!({"ok": false, "error": on_linux})));
+        assert!(!refused_on_linux(&json!({"ok": true, "exit_code": 0, "output": sentence})), "a job that ran was not refused");
+        assert!(!refused_on_linux(&json!({"ok": false, "error": "Ducky's Linux VM is not installed"})));
+        // What a Linux PC answered for sandbox_stack_up: the envelope, the tool's JSON as its text.
+        let inner = json!({"ok": false, "error": format!("{sentence} Nothing to set up on this PC."), "code": "disconnected"});
+        let envelope = json!({"content": [{"type": "text", "text": inner.to_string()}], "isError": false});
+        assert!(!refused_on_linux(&envelope) && refused_on_linux(&unwrapped(envelope)), "read from the tool's own JSON");
+        assert_eq!(unwrapped(inner.clone()), inner, "no envelope: as it came");
+    }
+
+    #[test]
+    fn engine_processes_and_files_are_found_by_name() {
+        let (answer, started) = engine_processes_started(|| 7);
+        assert_eq!(answer, 7);
+        assert!(started.iter().all(|p| ENGINE_PROCESSES.iter().any(|e| p.starts_with(e))), "{started:?}");
+        let root = DataRoot::new("engine-files").unwrap();
+        let deep = root.path().join("a/b");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("podman-remote"), b"x").unwrap();
+        fs::write(deep.join("notes.txt"), b"podman").unwrap();
+        assert_eq!(engine_files(root.path(), 7), [deep.join("podman-remote")]);
+        assert!(engine_files(root.path(), 1).is_empty(), "not past its depth");
     }
 
     #[test]

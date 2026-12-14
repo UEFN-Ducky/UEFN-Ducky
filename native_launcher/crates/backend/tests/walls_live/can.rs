@@ -87,6 +87,26 @@ pub fn unsupported(case: &str, why: &str) {
     eprintln!("walls-live: {case} ... {UNSUPPORTED_HERE} {why} ({n} unsupported in this run so far)");
 }
 
+/// Every line of a container case that ended on Linux holds this (the CI job reads it).
+pub const NOT_ON_LINUX: &str = "not in this version on Linux";
+
+/// Why a container case ends on Linux, in the product's own sentence; `None` on another OS.
+pub fn no_containers(linux: bool) -> Option<String> {
+    linux.then(|| format!("{NOT_ON_LINUX}: {}", vm::NO_CONTAINERS_ON_LINUX))
+}
+
+/// `false`: `case` needs containers and this is Linux, where this version has none. It ended
+/// "unsupported here" before it started anything. An engine that would start one fails it.
+pub fn containers_here(case: &str) -> bool {
+    let Some(why) = no_containers(cfg!(target_os = "linux")) else { return true };
+    if let Some(engine) = vm::production() {
+        let state = engine.state();
+        assert!(matches!(&state, vm::EngineState::Refused { reason, .. } if reason == vm::NO_CONTAINERS_ON_LINUX), "walls-live: {case}: Linux has no containers in this version, yet the engine is {state:?}");
+    }
+    unsupported(case, &why);
+    false
+}
+
 /// The line for a case that has no walls to run in, or the failure where native walls are
 /// required: required native walls never turn into "unsupported".
 pub fn without_walls(required: bool, why: &str) -> Result<String, String> {
@@ -141,6 +161,16 @@ mod tests {
         assert_eq!(place(Can::Vm, Some(data.clone())), Place::Shared(data.clone()));
         assert!(matches!(place(Can::Vm, None), Place::Nowhere(why) if why.contains("WALLS_LIVE_DATA")), "never a guessed data folder");
         assert_eq!(place(Can::Neither("no walls: turn on WSL".into()), Some(data)), Place::Nowhere("no walls: turn on WSL".into()));
+    }
+
+    #[test]
+    fn a_container_case_ends_on_linux_only_with_the_products_sentence() {
+        let why = no_containers(true).expect("Linux has no containers in this version");
+        assert!(why.starts_with(NOT_ON_LINUX) && why.contains(vm::NO_CONTAINERS_ON_LINUX), "{why}");
+        assert_eq!(no_containers(false), None, "Windows and macOS run their container cases");
+        assert_eq!(containers_here("can::plain"), !cfg!(target_os = "linux"));
+        // The product's sentence never holds the CI marker itself: a refusal that is shown is not a skip.
+        assert!(!vm::NO_CONTAINERS_ON_LINUX.contains(NOT_ON_LINUX));
     }
 
     #[test]

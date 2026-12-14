@@ -502,8 +502,17 @@ impl Fixture {
         Some(Self { backend, chats: Vec::new(), clusters: false, root, _serial: serial })
     }
 
+    /// [`Fixture::start`] for a case that starts containers: on Linux, where this version has
+    /// none, it ends "unsupported here" with the product's sentence before a backend starts.
+    pub fn start_containers(label: &str) -> Option<Self> {
+        crate::can::containers_here(&format!("services::{label}")).then(|| Self::start(label))?
+    }
+
     /// The cluster set's gate: a printed skip below `min_gb` or when S1.5 said no cluster.
     pub fn start_cluster_case(label: &str, min_gb: u64) -> Option<Self> {
+        if !crate::can::containers_here(&format!("services::{label}")) {
+            return None;
+        }
         if let Some(why) = std::env::var("WALLS_LIVE_NO_CLUSTER").ok().filter(|w| !w.trim().is_empty()) {
             eprintln!("walls-live: skipped, no cluster on this PC: {why}");
             return None;
@@ -860,7 +869,7 @@ fn start_cluster(sb: &Sandbox) -> Duration {
 #[test]
 #[ignore]
 fn files_stacks_come_up_and_talk() {
-    let Some(mut fx) = Fixture::start("stacks-talk") else { return };
+    let Some(mut fx) = Fixture::start_containers("stacks-talk") else { return };
     let sb = fx.sandbox("talk");
     let (stack, port, seed, volume) = (unique("talk"), free_port(), unique("seed"), unique("orders"));
     let file = sb.write("talk/compose.yaml", &web_api_db(&stack, port, &seed, &volume));
@@ -896,7 +905,7 @@ fn files_stacks_come_up_and_talk() {
 #[test]
 #[ignore]
 fn files_stacks_refuse_bad_files() {
-    let Some(mut fx) = Fixture::start("stacks-refuse") else { return };
+    let Some(mut fx) = Fixture::start_containers("stacks-refuse") else { return };
     let sb = fx.sandbox("refuse");
     let root = &fx.root;
     let secret = Canary::plant(root, "secrets/app.env").unwrap();
@@ -950,7 +959,7 @@ fn make_dir_link(target: &Path, link: &Path) -> io::Result<()> {
 #[test]
 #[ignore]
 fn files_stacks_stay_apart_until_joined() {
-    let Some(mut fx) = Fixture::start("stacks-apart") else { return };
+    let Some(mut fx) = Fixture::start_containers("stacks-apart") else { return };
     let (a, b) = (fx.sandbox("a"), fx.sandbox("b"));
     let (stack_a, stack_b, token) = (unique("api-a"), unique("probe"), unique("only-a"));
     let file_a = a.write("a/compose.yaml", &api_a(&stack_a, &token));
@@ -984,7 +993,7 @@ fn files_stacks_stay_apart_until_joined() {
 #[test]
 #[ignore]
 fn files_kube_files_run_checked() {
-    let Some(mut fx) = Fixture::start("kube-files") else { return };
+    let Some(mut fx) = Fixture::start_containers("kube-files") else { return };
     let sb = fx.sandbox("kube");
     let before = fx.engine();
     let (name, port, token) = (unique("kweb"), free_port(), unique("kube"));
@@ -1024,7 +1033,7 @@ fn indent(text: &str, by: usize) -> String {
 #[test]
 #[ignore]
 fn files_stacks_rows_show() {
-    let Some(mut fx) = Fixture::start("stacks-rows") else { return };
+    let Some(mut fx) = Fixture::start_containers("stacks-rows") else { return };
     let sb = fx.sandbox("rows");
     let (stack, kube, token) = (unique("rows"), unique("rowpod"), unique("rows"));
     let file = sb.write("rows/compose.yaml", &web_api_db(&stack, free_port(), &token, &unique("orders")));
@@ -1050,7 +1059,7 @@ fn files_stacks_rows_show() {
 #[test]
 #[ignore]
 fn files_stacks_clear_removes_them() {
-    let Some(mut fx) = Fixture::start("stacks-clear") else { return };
+    let Some(mut fx) = Fixture::start_containers("stacks-clear") else { return };
     let sb = fx.sandbox("clear");
     let before = fx.engine();
     let (stack, kube, volume, port) = (unique("clear"), unique("clearpod"), unique("kept"), free_port());

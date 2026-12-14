@@ -420,6 +420,10 @@ pub const LIVE_CASES: &[&str] = &[
 /// a shutdown on the way out (also when the scenario fails).
 fn live(name: &str, pools: &[Pool], scenario: Scenario) {
     let Some(_) = support::host_or_skip(ANY_HOST) else { return };
+    // A case that starts a container job: Linux has none in this version.
+    if pools.contains(&Pool::Containers) && !crate::can::containers_here(&format!("caps::{name}")) {
+        return;
+    }
     let root = DataRoot::new(name).expect("data root");
     // A case about containers alone has the VM as its subject: without native walls it runs
     // against the VM that was set up, or says why it cannot run here.

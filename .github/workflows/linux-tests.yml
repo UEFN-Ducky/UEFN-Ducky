@@ -11,11 +11,11 @@
 #   native-22.04      kernel >= 5.13 (Landlock), unprivileged user namespaces
 #   apparmor-24.04    kernel >= 5.13, AppArmor >= 3.0 restricting unprivileged userns
 #   native-24.04-arm  the same on aarch64 (ubuntu-24.04-arm)
-#   podman-rootless   podman >= 4.0 rootless, uidmap, cgroup v2
-#   desktop-fixture   podman >= 4.0 rootless (S9.21-24 project_/data_/images_)
 #   memcg-fallback    cgroup v2, memory controller withheld on purpose (watchdog holds the cap)
-#   vm-fallback       writable /dev/kvm, qemu-system-x86 (Ducky's Linux VM)
-#   rootless-cluster  podman >= 4.0 rootless, cgroup v2 with memory+cpu delegated to the user
+# Linux has no containers in this version of Ducky: the container rows (podman-rootless,
+# desktop-fixture, vm-fallback, rootless-cluster, memcg-fallback's caps::container_ part) are
+# gone and the summary lists them as refused by design. The native rows prove the refusal
+# (tools::containers_are_refused_on_linux).
 name: linux-tests
 
 # Manual or PR only: a push to main starts nothing (each run costs CI credits). The release
@@ -181,6 +181,7 @@ jobs:
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       cases: ${{ steps.plan.outputs.cases }}
+      refused: ${{ steps.plan.outputs.refused }}
       commit: ${{ steps.plan.outputs.commit }}
     steps:
       - uses: actions/checkout@v5
@@ -219,26 +220,30 @@ jobs:
               {"case": "native-24.04-arm", "runner": "ubuntu-24.04-arm", "target": "walls_live", "filters": "report_level escape tools speed::leak_",
                "ignored": True, "needs": "apparmor,cgroup2", "heavy": False, "timeout": 30, "requires": "aarch64, kernel>=5.13, AppArmor>=3.0",
                "userns_check": True},
-              {"case": "podman-rootless", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "images stacks",
-               "ignored": True, "needs": "podman-rootless,apparmor,cgroup2", "heavy": False, "timeout": 45, "requires": "podman>=4.0 rootless, uidmap",
-               "native_walls": True},
-              {"case": "desktop-fixture", "runner": "ubuntu-24.04", "target": "desktop_cases", "filters": "project_ data_ images_ soak_",
-               "ignored": True, "needs": "podman-rootless,apparmor,cgroup2", "heavy": False, "timeout": 45, "requires": "podman>=4.0 rootless",
-               "native_walls": True},
-              {"case": "memcg-fallback", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "caps::container_ caps::watchdog_",
+              # The watchdog cases that start no container, by name (watchdog_shutdown_owned_only
+              # starts one, so on Linux it ends "not in this version on Linux").
+              {"case": "memcg-fallback", "runner": "ubuntu-24.04", "target": "walls_live",
+               "filters": "caps::watchdog_service_attribution caps::watchdog_low_priority_fallback caps::watchdog_history_retained",
                "ignored": True, "needs": "apparmor,cgroup2", "heavy": False, "timeout": 30, "requires": "cgroup v2", "no_memcg": "1",
-               "native_walls": True},
-              {"case": "vm-fallback", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "vm refused_or_vm",
-               # On Linux Ducky's "Linux VM" is rootless Podman (vm/engine.rs: no machine, no hypervisor).
-               "ignored": True, "needs": "podman-rootless,cgroup2", "heavy": True, "timeout": 60, "requires": "podman>=4.0 rootless, uidmap",
-               "may_be_unsupported": True, "sandbox_check": True},
-              {"case": "rootless-cluster", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "kube k8s",
-               "ignored": True, "needs": "podman-rootless,apparmor,cgroup2,delegation", "heavy": True, "timeout": 60,
-               "requires": "podman>=4.0 rootless, cgroup v2 memory+cpu delegated", "may_be_unsupported": True,
                "native_walls": True},
           ]
           # case -> reason. A disabled case shows in the summary as disabled, never as passed.
           DISABLED = {}
+          # Linux has no containers in this version of Ducky (vm::NO_CONTAINERS_ON_LINUX): every
+          # container job is refused with one sentence before anything of an engine starts. The
+          # rows that ran containers are gone; the summary lists each as refused by design, and
+          # tools::containers_are_refused_on_linux (in every native row) proves the refusal.
+          REFUSED = {
+              "podman-rootless": "images and stacks (walls_live: images stacks)",
+              "desktop-fixture": "the desktop fixture's live cases (desktop_cases: project_ data_ images_ soak_)",
+              "vm-fallback": "Ducky's Linux VM in place of native walls (walls_live: vm refused_or_vm)",
+              "rootless-cluster": "Kubernetes files and a real cluster (walls_live: kube k8s)",
+              "memcg-fallback/containers": "the container cap cases (walls_live: caps::container_)",
+          }
+          # Filters and needs that would run a container job: none may come back to a Linux row.
+          CONTAINER_WORDS = {"images", "stacks", "kube", "k8s", "vm", "refused_or_vm", "guests::", "services::", "caps::container_", "tools::os_"}
+          CONTAINER_NEEDS = {"kvm", "podman-rootless", "delegation"}
+          REFUSAL_CASE = "containers_are_refused_on_linux"
 
           select, commit = os.environ["SELECT"], os.environ["COMMIT"]
           assert select in {"light", "heavy", "all"}, f"walls={select!r}: pick light, heavy or all"
@@ -257,6 +262,9 @@ jobs:
               assert set(filter(None, c["needs"].split(","))) <= NEEDS, f"{n}: unknown need"
               assert 5 <= c["timeout"] <= 90, f"{n}: timeout out of range"
               assert c["requires"].strip(), f"{n}: required host versions missing"
+              assert n not in REFUSED, f"{n}: containers are refused by design on Linux"
+              assert c["target"] != "desktop_cases" and not CONTAINER_WORDS & set(c["filters"].split()), f"{n}: a container filter on Linux"
+              assert not CONTAINER_NEEDS & set(c["needs"].split(",")), f"{n}: a container need on Linux"
               c.setdefault("no_memcg", "")
               c.setdefault("may_be_unsupported", False)
               c.setdefault("userns_check", False)
@@ -277,6 +285,7 @@ jobs:
               words = c["filters"].split()
               if c["target"] == "walls_live" and "report_level" in words:
                   # S9.5: every native case runs the escape, tools and leak sets.
+                  # `tools` also selects the refusal case (checked against the harness below).
                   assert {"escape", "tools", "speed::leak_"} <= set(words), f"{n}: a native case needs escape tools speed::leak_"
               if c["userns_check"]:
                   assert "apparmor" in c["needs"] and "report_level" in words, f"{n}: the userns check needs AppArmor and report_level"
@@ -284,7 +293,7 @@ jobs:
           assert arches == {False, True}, "S9.5: native cases on both x86_64 and aarch64"
           assert any(c["userns_check"] for c in CASES), "S9.5: the AppArmor userns check (Missing, then Native) has a case"
           # walls_live words must select live cases: the harness's CI_WORDS, a MANIFEST prefix, or
-          # a `module::` prefix plus a name start (speed::leak_). Never a DEAD_CI_WORDS entry, never
+          # a MANIFEST prefix plus the rest of a name (speed::leak_, caps::watchdog_history_retained). Never a DEAD_CI_WORDS entry, never
           # bare caps:: (it would pull in caps::net::sockets_, the connection-loop cases that run on
           # a PC only) and never bare speed:: (the speed budgets: shared runners are too noisy).
           harness = Path("native_launcher/crates/backend/tests/walls_live.rs")
@@ -305,15 +314,17 @@ jobs:
                       assert w.rstrip(":") != "caps", f"{c['case']}: bare caps:: also selects caps::net::sockets_"
                       assert w.rstrip(":") != "speed", f"{c['case']}: bare speed:: runs the speed budgets; use speed::leak_"
                       assert "sockets" not in w, f"{c['case']}: connection-loop cases run on a PC only"
-                      named = any(p.endswith("::") and re.fullmatch(re.escape(p) + r"[a-z0-9_]+", w) for p in prefixes)
+                      named = any(re.fullmatch(re.escape(p) + r"[a-z0-9_]+", w) for p in prefixes)
                       assert w in ci_words or w in prefixes or named, f"{c['case']}: {w!r} is not a CI word or manifest prefix"
+              tools = harness.with_name("walls_live") / "tools.rs"
+              assert re.search(rf"^\s*{REFUSAL_CASE} \[LINUX\]", tools.read_text(encoding="utf-8"), re.M), f"tools.rs: no Linux case {REFUSAL_CASE}"
           for name, why in DISABLED.items():
               assert name in names, f"disabled case {name} does not exist"
               assert why.strip(), f"disabled case {name} needs a reason"
 
           wanted = {"light": [False], "heavy": [True], "all": [False, True]}[select]
           chosen = [c for c in CASES if c["case"] not in DISABLED and c["heavy"] in wanted]
-          assert chosen, f"walls={select}: every case is disabled"
+          assert chosen, f"walls={select}: no case left (the heavy rows ran containers, refused by design on Linux): pick light or all"
 
           wf = Path(".github/workflows")
           docs = {n: yaml.safe_load((wf / n).read_text(encoding="utf-8")) for n in ("linux-tests.yml", "linux-packages.yml")}
@@ -335,9 +346,12 @@ jobs:
               out.write(f"walls={select} at `{commit}`: {', '.join(c['case'] for c in chosen)}\n")
               for name, why in DISABLED.items():
                   out.write(f"- disabled `{name}`: {why}\n")
+              for name, what in REFUSED.items():
+                  out.write(f"- `{name}`: refused by design on Linux ({what})\n")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"matrix={json.dumps({'include': chosen})}\n")
               out.write(f"cases={json.dumps([c['case'] for c in chosen])}\n")
+              out.write(f"refused={json.dumps(REFUSED)}\n")
               out.write(f"commit={commit}\n")
 
   walls:
@@ -544,7 +558,9 @@ jobs:
       # One test per invocation, its output not held back: a panic prints when it happens (libtest
       # shows captured output only after the last test, which a cancelled step never reaches). A
       # test past its limit is killed with its whole process group and named; the rest still run.
-      # tests.tsv (name, verdict, seconds) is written test by test, for Result.
+      # tests.tsv (name, verdict, seconds) is written test by test, for Result. A container case
+      # the harness ended with "not in this version on Linux" is written as unsupported, with
+      # that reason: it did not pass.
       - name: Tests
         id: run
         if: steps.probe.outputs.supported == 'true' && steps.list.outputs.listed != '0'
@@ -556,14 +572,19 @@ jobs:
           for t in "${tests[@]}"; do
             echo "=== $t (limit $TEST_LIMIT s)"
             start=$SECONDS
+            one="$RUNNER_TEMP/one-test.txt"; : > "$one"
             # shellcheck disable=SC2086
-            timeout -k 15 "$TEST_LIMIT" cargo test --manifest-path native_launcher/Cargo.toml -p backend $CARGO_SEL -- $LIBTEST_IGNORED --exact "$t" --nocapture --test-threads=1 &
+            timeout -k 15 "$TEST_LIMIT" cargo test --manifest-path native_launcher/Cargo.toml -p backend $CARGO_SEL -- $LIBTEST_IGNORED --exact "$t" --nocapture --test-threads=1 > "$one" 2>&1 &
             pid=$!
             # timeout leads its own process group: Cleanup kills the group if this step is cancelled.
             echo "$pid" >> "$RUNNER_TEMP/test-groups"
+            # Shown while it is written, and kept for the verdict below.
+            tail -n +1 -s 0.2 -f --pid="$pid" "$one" &
+            shown=$!
             code=0; wait "$pid" || code=$?
+            wait "$shown" 2>/dev/null || true
             case "$code" in
-              0) verdict=passed ;;
+              0) if grep -q "not in this version on Linux" "$one"; then verdict="unsupported: not in this version on Linux"; else verdict=passed; fi ;;
               124|137) verdict="timed out after $TEST_LIMIT s" ;;
               *) verdict="failed (exit $code)" ;;
             esac
@@ -697,7 +718,8 @@ jobs:
               status = "failed"  # the Missing-then-Native check is part of the case
           # The Tests step's own record: one row per test that ended (name, verdict, seconds).
           rows = [l.split("\t") for l in (read(Path(e["RUNNER_TEMP"], "tests.tsv")) or "").splitlines() if l.count("\t") == 2]
-          tests_failed = [f"{name}: {verdict}" for name, verdict, _ in rows if verdict != "passed"]
+          tests_unsupported = [name for name, verdict, _ in rows if verdict.startswith("unsupported")]
+          tests_failed = [f"{name}: {verdict}" for name, verdict, _ in rows if verdict != "passed" and name not in tests_unsupported]
           if status == "failed" and tests_failed and not reason:
               reason = f"{len(tests_failed)} of {listed} tests failed; first: {tests_failed[0]}"
           check = e.get("CHECK") or "skipped"
@@ -719,6 +741,7 @@ jobs:
               "tests_listed": listed,
               "tests_ended": len(rows),
               "tests_failed": tests_failed,
+              "tests_unsupported": tests_unsupported,
               "userns_levels": {"success": "Missing then Native"}.get(userns, userns) if e.get("USERNS_CHECK") == "true" else None,
               "sandbox_check_exit": int(e["CHECK_EXIT"]) if e.get("CHECK_EXIT", "").isdigit() else None,
               "cleanup": "ok" if e.get("CLEANUP") == "success" else "failed",
@@ -784,6 +807,7 @@ jobs:
         shell: python
         env:
           CASES: ${{ needs.walls-plan.outputs.cases }}
+          REFUSED: ${{ needs.walls-plan.outputs.refused }}
           COMMIT: ${{ needs.walls-plan.outputs.commit }}
         run: |
           import json, os, sys
@@ -804,7 +828,12 @@ jobs:
                   bad.append(f"{case}: {r['status']}{why}, cleanup {r['cleanup']}")
               if r["status"] == "unsupported" and not r["may_be_unsupported"]:
                   bad.append(f"{case}: unsupported where it must run")
-              rows.append(f"| {case} | {r['status']}{why} ({r['tests_listed']} tests) | {r['host']['os']} {r['host']['kernel']} | {r['limitation'] or ''} |")
+              skipped = r.get("tests_unsupported") or []
+              not_here = f", {len(skipped)} not in this version on Linux" if skipped else ""
+              rows.append(f"| {case} | {r['status']}{why} ({r['tests_listed']} tests{not_here}) | {r['host']['os']} {r['host']['kernel']} | {r['limitation'] or ''} |")
+          # The container rows that no longer run: Linux has no containers in this version.
+          for case, what in json.loads(os.environ.get("REFUSED") or "{}").items():
+              rows.append(f"| {case} | refused by design on Linux | | {what} |")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
               out.write(f"### Sandbox walls at `{os.environ['COMMIT']}`\n\n| case | status | host | limitation |\n|---|---|---|---|\n")
               out.write("\n".join(rows) + "\n")
