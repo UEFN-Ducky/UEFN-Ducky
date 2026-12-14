@@ -818,6 +818,12 @@ async fn clear(api: &Arc<Api>, conv_id: &str) -> Result<Value, String> {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let sandbox = paths::sandbox_dir(conv_id, false)?;
+    // Never opened and nothing of it runs: there is nothing to end, so nothing is asked
+    // (the VM least of all: asking it for a box would set the VM up for a no-op).
+    let folder = sandbox.clone();
+    if !blocking(move || folder.is_dir()).await? && programs::of(conv_id).is_empty() {
+        return Ok(json!({"ok": true, "worktrees_removed": [], "could_not_remove": []}));
+    }
     let mut answer = teardown::chat(Some(api), conv_id, teardown::Why::Clear).await;
     let failed = blocking(move || {
         let failed = paths::remove_tree(&sandbox);
@@ -1569,7 +1575,8 @@ mod tests {
         }
         // A name in both keeps ours: it is added after the dashboard's.
         let body = body_of("pub fn methods()");
-        assert!(body.find("panel::methods()").unwrap() < body.find("walls_allow_local").unwrap(), "{body}");
+        // (rfind: the comment above `panel::methods()` names it too.)
+        assert!(body.find("panel::methods()").unwrap() < body.rfind("walls_allow_local").unwrap(), "{body}");
     }
 
     #[test]
@@ -1891,6 +1898,17 @@ mod tests {
     }
 
     #[test]
+    fn clearing_a_never_opened_sandbox_asks_the_vm_nothing() {
+        let body = body_of("async fn clear(api: &Arc<Api>, conv_id: &str)");
+        let plain = body.find("if !blocking(move || folder.is_dir()).await? && programs::of(conv_id).is_empty() {").expect("clear checks the sandbox exists");
+        let ended = body.find("teardown::chat(").unwrap();
+        assert!(plain < ended, "the no-sandbox answer comes before teardown (which asks the VM for the box)");
+        let answer = &body[plain..ended];
+        assert!(answer.contains(r#"json!({"ok": true, "worktrees_removed": [], "could_not_remove": []})"#), "Python's three fields");
+        assert!(!answer.contains("box_error") && !answer.contains("vm::"));
+    }
+
+    #[test]
     fn an_attachment_link_without_a_chat_is_unchanged() {
         assert_eq!(attachment_url_with(4199, "", "shot.png", Some("s3cret")), "http://127.0.0.1:4199/chat-attachments//shot.png");
     }
@@ -1937,6 +1955,15 @@ mod tests {
         let inside = MANAGER.spawn(&api, "bash", &work, "sandbox", false, "chat-box-shells", false, false, true, &[]).await;
         let outside = MANAGER.spawn(&api, "bash", &elsewhere, "sandbox", false, "chat-box-shells", false, false, true, &[]).await;
         let (inside, outside) = (inside["session_id"].as_str().unwrap().to_string(), outside["session_id"].as_str().unwrap().to_string());
+        // Its prompt is out: a process opens its current folder as it starts, a moment after
+        // the spawn returns, and only then does Windows hold the folder.
+        for _ in 0..100 {
+            if MANAGER.get(&inside).is_some_and(|shell| !shell.tail(200).is_empty()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(MANAGER.get(&inside).is_some_and(|shell| shell.is_alive()), "the shell in the sandbox runs");
         if cfg!(windows) {
             // The bug (Dec 12 2026): Windows keeps a folder that is a live shell's current folder.
             assert!(!paths::remove_tree(&sandbox).is_empty(), "work stays while its shell runs");

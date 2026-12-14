@@ -35,6 +35,12 @@ INTENTIONAL = {
     "denied": "S3.9: what the walls denied; only a walled run has a report.",
     "denied_report": "S3.9: the denial report's path under logs; Rust only.",
     "denied_note": "S3.9: 'Not available on this OS.' where the walls can't trace; Rust only.",
+    "terminals_closed": "Clear: the sandbox terminals Rust closed first; Python leaves them open.",
+    "relays_closed": "Clear: the relay forwards closed; Python has no relay.",
+    "box_removed": "Clear: whether the chat's box in the Linux VM went; Python has no VM.",
+    "box_error": "Clear: why the box stayed; Python has no VM.",
+    "swept": "Clear: the walls' leftovers in the sandbox were swept; Python has no walls.",
+    "sweep_error": "Clear: why the sweep failed; Python has no walls.",
 }
 
 assert not (PLATFORM_FIELDS | INTENTIONAL.keys()) & COMPARED_FIELDS
@@ -42,8 +48,9 @@ assert TEXT_FIELDS <= PLATFORM_FIELDS
 
 # Refusal codes both backends may answer: the agent tools' failure codes plus the panel's.
 TOOL_ERRORS = (
-    "unknown_tool", "untrusted_caller", "bad_argument", "mode_read_only", "not_found", "preview_required",
-    "preview_stale", "preview_expired", "over_budget", "below_use", "engine_unavailable", "timeout", "cancelled",
+    "unknown_tool", "no_chat", "untrusted_caller", "not_ready", "bad_request", "bad_argument", "mode_read_only", "not_found",
+    "needs_preview", "wrong_preview", "preview_stale", "preview_expired", "over_budget", "below_use", "engine_unavailable", "timeout",
+    "cancelled", "internal",
 )  # fmt: skip
 PANEL_ERRORS = (
     "forbidden", "unsupported", "disconnected", "stale_generation", "not_found", "invalid", "busy", "over_budget", "unknown_version",
@@ -74,10 +81,21 @@ TOOL_DEFAULTS = {
     "sandbox_inspect_service": (15, 12_000),
     "sandbox_job_status": (15, 12_000),
     "sandbox_events": (15, 12_000),
-    "sandbox_project_preview": (120, 12_000),
+    "sandbox_project_preview": (60, 12_000),
     "sandbox_container_create": (300, 8_000),
     "sandbox_service_action": (300, 8_000),
     "sandbox_job_cancel": (15, 2_000),
+    "sandbox_stack_up": (600, 12_000),
+    "sandbox_stack_down": (300, 8_000),
+    "sandbox_stack_logs": (60, 20_000),
+    "sandbox_image_build": (1800, 12_000),
+    "sandbox_kube_apply": (600, 12_000),
+    "sandbox_kube_delete": (300, 8_000),
+    "sandbox_k8s_start": (600, 8_000),
+    "sandbox_k8s": (300, 20_000),
+    "sandbox_k8s_load": (600, 8_000),
+    "sandbox_k8s_stop": (300, 8_000),
+    "sandbox_os": (60, 4_000),
 }
 
 # Shared examples. ``error``/``fix`` text and ``wall`` may differ; everything else may not.

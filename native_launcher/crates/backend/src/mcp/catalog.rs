@@ -369,8 +369,9 @@ pub struct SandboxTool {
 
 /// Every failure code these tools answer, as `{"ok": false, "code": ..., "error": ...}`.
 pub const FAILURE_CODES: &[&str] = &[
-    "unknown_tool", "no_chat", "not_ready", "bad_request", "mode_read_only", "not_found", "needs_preview", "wrong_preview",
-    "preview_stale", "preview_expired", "over_budget", "below_use", "engine_unavailable", "timeout", "cancelled", "internal",
+    "unknown_tool", "no_chat", "untrusted_caller", "not_ready", "bad_request", "bad_argument", "mode_read_only", "not_found",
+    "needs_preview", "wrong_preview", "preview_stale", "preview_expired", "over_budget", "below_use", "engine_unavailable", "timeout",
+    "cancelled", "internal",
 ];
 
 const RUN_ARGS: &[(&str, &str, bool)] = &[
@@ -427,7 +428,8 @@ pub const SANDBOX_TOOLS: &[SandboxTool] = &[
     // `builds::parse`: context and dockerfile inside the sandbox, timeout_s up to 6 h (default 30 min).
     SandboxTool { name: "sandbox_image_build", step: "S7.2", live: true, access: Access::Mutate, preview: NeedsPreview::Never,
         args: &[("context", "string", true), ("tag", "string", true), ("dockerfile", "string", false), ("timeout_s", "number", false), ("no_cache", "boolean", false)],
-        streams: false, cancellable: false, timeout_s: 1_800, max_output_chars: 12_000 },
+        // 1800 with no `_`: the parity test reads this table with `timeout_s: (\d+)`.
+        streams: false, cancellable: false, timeout_s: 1800, max_output_chars: 12_000 },
     // `vm::kube_play::TOOLS`: podman kube play on the chat's own network.
     SandboxTool { name: "sandbox_kube_apply", step: "S7.8", live: true, access: Access::Mutate, preview: NeedsPreview::Never,
         args: &[("file", "string", true)], streams: false, cancellable: false, timeout_s: 600, max_output_chars: 12_000 },
@@ -694,7 +696,9 @@ mod sandbox_contract_tests {
             for mode in ["ask", "plan", "agent"] {
                 let caller = Caller { mode, ..ME };
                 let want = if read || mode == "agent" { Ok(()) } else { Err("mode_read_only") };
-                assert_eq!(call(name, args.clone(), &caller, Some(&MINE), None), want, "{name} {args} in {mode}");
+                // With a good preview: this test is about the mode alone (a create with none
+                // answers needs_preview, see stale_approvals_never_authorize_a_change).
+                assert_eq!(call(name, args.clone(), &caller, Some(&MINE), Some(&GOOD)), want, "{name} {args} in {mode}");
             }
         }
     }

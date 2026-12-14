@@ -611,6 +611,10 @@ pub fn unzip(archive: &Path, dest: &Path, strip: &str) -> Result<(), String> {
     install(archive, dest, Kind::Zip, strip, "")
 }
 
+/// What a name that is no runtime is told: the Python backend's sentence, word for word (the
+/// parity tests compare them). `rust` is set up too; Python has none, so it is not named.
+const NOT_A_RUNTIME: &str = "runtime must be node, python, uv or git.";
+
 /// Make `runtime` (node, uv, python, git, rust or an adapter's engine) ready; does nothing when
 /// it already is.
 pub async fn setup(runtime: &str) -> Value {
@@ -636,6 +640,9 @@ pub async fn setup(runtime: &str) -> Value {
             return json!({"ok": false, "error": ran.err().unwrap_or_else(|| "uv python install failed".into())});
         }
         return json!({"ok": true, "runtime": "python", "path": found, "version": PYTHON_VERSION});
+    }
+    if group_of(&name).is_none() {
+        return json!({"ok": false, "error": NOT_A_RUNTIME});
     }
     setup_pinned(&name).await
 }
@@ -733,7 +740,13 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_runtimes_are_refused() {
-        assert_eq!(setup("ruby").await["error"], "unknown runtime: ruby");
+        for name in ["ruby", "", "  "] {
+            assert_eq!(setup(name).await, json!({"ok": false, "error": "runtime must be node, python, uv or git."}), "{name:?}");
+        }
+        // Every runtime the sentence names is one this backend sets up.
+        for name in ["node", "uv", "git"] {
+            assert!(group_of(name).is_some(), "{name}");
+        }
     }
 
     #[test]

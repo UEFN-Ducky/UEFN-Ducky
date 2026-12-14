@@ -136,16 +136,23 @@ async fn close_terminals_in(api: &Arc<Api>, conv_id: &str) -> Vec<String> {
 #[cfg(test)]
 pub(crate) static TEST_BOXES: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
 
-/// The chat's box in Ducky's Linux VM; `Ok(false)` when there is no VM engine on this PC.
+/// The chat's box in Ducky's Linux VM; `Ok(false)` when there is no VM engine on this PC,
+/// or its machine was never made (no box can be in it, and asking would set the VM up).
 async fn remove_box(conv_id: &str) -> Result<bool, String> {
     #[cfg(test)]
     if TEST_BOXES.lock().unwrap_or_else(|p| p.into_inner()).remove(conv_id) {
         return Ok(true);
     }
     let cid = conv_id.to_string();
-    tokio::task::spawn_blocking(move || match super::vm::production() {
-        Some(engine) => super::vm::guest::remove_box(engine.as_ref(), &cid).map(|()| true),
-        None => Ok(false),
+    tokio::task::spawn_blocking(move || {
+        use super::vm::engine::{Driver, PodmanDriver};
+        if !PodmanDriver::for_this_ducky().set_up_before() {
+            return Ok(false);
+        }
+        match super::vm::production() {
+            Some(engine) => super::vm::guest::remove_box(engine.as_ref(), &cid).map(|()| true),
+            None => Ok(false),
+        }
     })
     .await
     .map_err(|error| error.to_string())?
@@ -235,6 +242,15 @@ mod tests {
         assert_eq!(answer["relays_closed"], json!(0));
         assert!(answer.get("terminals_closed").is_none());
         assert!(!TEST_BOXES.lock().unwrap().contains("teardown-no-api"));
+    }
+
+    #[test]
+    fn a_vm_that_was_never_set_up_is_not_asked_for_a_box() {
+        let source = include_str!("teardown.rs");
+        let body = &source[source.find("async fn remove_box(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let (made, asked) = (body.find("if !PodmanDriver::for_this_ducky().set_up_before() {").unwrap(), body.find("super::vm::production()").unwrap());
+        assert!(made < asked, "the file check comes before anything that can wake the VM");
     }
 
     #[tokio::test]
