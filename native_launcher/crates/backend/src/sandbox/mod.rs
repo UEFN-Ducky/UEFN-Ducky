@@ -1230,6 +1230,14 @@ fn start_up_with(once: &std::sync::Once, api: &Arc<Api>, hooks: fn(&Arc<Api>)) {
     once.call_once(|| hooks(api));
 }
 
+/// What `sandbox-check` connects in its own process, where no app started: the walls, the
+/// check's real steps and the level's VM check. It only registers, as [`start_up`] does.
+pub(crate) fn connect_for_check() {
+    walls::connect();
+    check::connect_production();
+    walls::level::connect_vm(vm_req);
+}
+
 fn connect_hooks(api: &Arc<Api>) {
     // Programs, MCP servers, terminals, the relay and git get the walls (else `NO_RULES`).
     walls::connect();
@@ -1864,6 +1872,11 @@ mod tests {
         let body = body_of("fn connect_hooks(api: &Arc<Api>) {");
         for hook in ["walls::connect();", "resource_control::connect_monitor(Arc::clone(api));", "check::connect_production();"] {
             assert!(body.contains(hook), "start_up must call {hook}");
+        }
+        // The check's own process connects the same three, with no app and no Api.
+        let check = body_of("pub(crate) fn connect_for_check() {");
+        for hook in ["walls::connect();", "check::connect_production();", "walls::level::connect_vm(vm_req);"] {
+            assert!(check.contains(hook), "connect_for_check must call {hook}");
         }
         // Starts nothing that measures or blocks.
         assert!(!body.contains("level::level()") && !body.contains("level_async"), "{body}");

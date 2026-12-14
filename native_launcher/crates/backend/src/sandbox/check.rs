@@ -237,6 +237,7 @@ pub const WORK_FIX: &str =
 pub const LOCAL_FIX: &str =
     "The sandbox walls let a program reach a server on this PC: update the OS and Ducky, then check again.";
 pub const ENGINE_FIX: &str = "Start Ducky's Linux VM from the Sandbox tab, then check again.";
+pub const ENGINE_SETUP_FIX: &str = "Set Ducky's Linux VM up in the Sandbox tab (Settings > Sandbox > Linux VM), then check again.";
 /// A walled step must end within this.
 const STEP_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
 
@@ -264,7 +265,7 @@ fn production_probe(id: &str, ctx: &Ctx) -> Option<Result<String, Failed>> {
         "files" => Some(files_step(ctx)),
         "local" => Some(local_step(ctx)),
         "limits" => Some(Ok(limits_text())),
-        "engine" => super::vm::production().map(|engine| engine_step(engine.state())),
+        "engine" => Some(engine_line(super::vm::production().map(|engine| engine.state()))),
         "image" | "cap" | "stack" | "kube" => super::vm::production().and_then(|engine| container_step(id, engine.as_ref(), ctx)),
         "cluster" => super::vm::production().map(|_| cluster_step(ctx)),
         _ => None,
@@ -285,6 +286,10 @@ fn walls_step() -> Result<String, Failed> {
 #[allow(clippy::disallowed_methods)] // sync: a check's steps run on a blocking thread
 fn walled(ctx: &Ctx, program: &str, args: &[&str], cwd: &Path) -> Result<(Option<i32>, String), Failed> {
     let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    // Every sandbox's rules name Ducky's shared tools folder, which opening a sandbox makes.
+    // The check's sandbox is made here, so on a PC that never opened one it makes that too
+    // (empty, in Ducky's own data), else the walls refuse the run before it starts.
+    let _ = std::fs::create_dir_all(super::paths::tools_root());
     let mut cmd = super::walls::wrapper::command(program, &args, cwd).map_err(|fix| Failed::new("no walls", fix))?;
     let out = ctx.sandbox.join(format!("out-{}.txt", hex8()));
     let file = std::fs::File::create(&out).map_err(|e| Failed::new(format!("could not write: {e}"), WORK_FIX))?;
@@ -354,6 +359,16 @@ fn limits_text() -> String {
         format!("apps and terminals: Windows holds their caps (Job Objects), Ducky checks every {every} s; containers: run the full check")
     } else {
         format!("apps and terminals: Ducky's watchdog holds their caps every {every} s; containers: run the full check")
+    }
+}
+
+/// The engine's line; `None` = this PC never set the engine up (on Linux: no Podman). That is
+/// this PC's own reason with its fix, not a check the build lacks.
+fn engine_line(state: Option<super::vm::EngineState>) -> Result<String, Failed> {
+    match state {
+        Some(state) => engine_step(state),
+        None if cfg!(target_os = "linux") => Err(Failed::new("podman is not installed", super::vm::engine::install_podman_fix(None))),
+        None => Err(Failed::new("Ducky's Linux VM isn't set up on this PC", ENGINE_SETUP_FIX)),
     }
 }
 
@@ -579,9 +594,11 @@ pub fn command_in(root: &Path, mode: Mode, runner: &mut dyn Runner, out: &mut dy
 }
 
 /// The `sandbox-check` handler: `--cluster` / `--full` (or `--mode <quick|full|cluster>`),
-/// `--out <report.json>` writes the lines too.
+/// `--out <report.json>` writes the lines too. This process is not the app, so it connects
+/// the walls and the steps itself first: without that every line is "not available".
 #[allow(clippy::disallowed_methods)] // the CLI's own thread, no async worker
 pub fn handle(call: &crate::cli::SandboxCall) -> u8 {
+    super::connect_for_check();
     let has = |flag: &str| call.flags.iter().any(|(f, _)| f == flag);
     let mode = if has("--cluster") {
         Mode::Cluster
@@ -840,12 +857,67 @@ mod tests {
         let dir = root("owner");
         let ctx = ctx_in(&dir);
         let no_engine = super::super::vm::production().is_none();
-        for id in ["nope", "engine", "image", "cap", "stack", "kube", "cluster"] {
+        for id in ["nope", "image", "cap", "stack", "kube", "cluster"] {
             if id != "nope" && !no_engine {
                 continue;
             }
             assert!(production_probe(id, &ctx).is_none(), "{id} without an engine is an honest fail");
             assert_eq!(Real.step(id, &ctx).unwrap_err().fix, NOT_CONNECTED_FIX);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_pc_without_an_engine_names_its_reason() {
+        let missing = engine_line(None).unwrap_err();
+        assert_ne!(missing.fix, NOT_CONNECTED_FIX);
+        assert!(!missing.text.contains("not available") && !missing.fix.is_empty(), "{missing:?}");
+        if cfg!(target_os = "linux") {
+            assert!(missing.text.contains("podman") && missing.fix.contains("podman"), "{missing:?}");
+        } else {
+            assert_eq!((missing.text.as_str(), missing.fix.as_str()), ("Ducky's Linux VM isn't set up on this PC", ENGINE_SETUP_FIX));
+        }
+        assert!(engine_line(Some(super::super::vm::EngineState::Ready)).is_ok());
+        // Through the connected probe, with or without an engine on this PC: always a real answer.
+        let dir = root("noengine-line");
+        let ctx = ctx_in(&dir);
+        connect_production();
+        if let Err(failed) = Real.step("engine", &ctx) {
+            assert_ne!(failed.fix, NOT_CONNECTED_FIX, "{failed:?}");
+        }
+        // The lines after a missing engine carry its fix, never "not available".
+        struct NoEngine;
+        impl Runner for NoEngine {
+            fn step(&mut self, id: &str, _: &Ctx) -> Result<String, Failed> {
+                if id == "engine" { engine_line(None) } else { Ok(String::new()) }
+            }
+            fn level(&self) -> String {
+                "native".into()
+            }
+        }
+        let lines = run_in(&dir, Mode::Full, &mut NoEngine, |_| {});
+        for line in lines.iter().filter(|l| NEEDS_ENGINE.contains(&l.id.as_str())) {
+            assert_eq!((line.ok, line.text.as_str(), &line.fix), (false, "skipped: the engine didn't start", &missing.fix));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_command_connects_its_steps_before_it_runs() {
+        // Connecting is per process and for good, so the real hooks are not set in a test run:
+        // the source says the command does it, first.
+        let source = include_str!("check.rs");
+        let body = &source[source.find("pub fn handle(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.find("super::connect_for_check();").unwrap() < body.find("command_in(").unwrap());
+        // Connected, every quick line is a real answer: a pass or this PC's own reason.
+        let dir = root("connected");
+        let ctx = ctx_in(&dir);
+        connect_production();
+        for id in QUICK {
+            if let Err(failed) = Real.step(id, &ctx) {
+                assert_ne!(failed.fix, NOT_CONNECTED_FIX, "{id}: {failed:?}");
+            }
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
