@@ -813,12 +813,33 @@ fn runner_after_download<T>(runner: impl Fn() -> Result<T, String>, download: im
     runner()
 }
 
-/// [`live_runner`] for `sandbox_stack_up`, the one call that downloads docker-compose (pinned
-/// and hash-checked, `compose::ensure_compose`) and waits for it. `live_runner` itself only
-/// looks: its pick refused a PC without the binary before the download further down that
-/// same function could run, so a first stack never started. Blocking.
+/// [`live_runner`] for `sandbox_stack_up`, the one call that starts something: it wakes the
+/// VM as a job does ([`wake_vm`]) and downloads docker-compose (pinned and hash-checked,
+/// `compose::ensure_compose`), waiting for both. `live_runner` itself only looks: it told the
+/// call that starts a stack to "start a container or stack" first, and its pick refused a PC
+/// without the binary before the download could run. Blocking.
 pub fn live_runner_downloading(chat: &str) -> Result<Live, String> {
-    runner_after_download(|| live_runner(chat), |linux| block_on(compose::ensure_pinned(linux))?)
+    starting_runner(wake_vm, || live_runner(chat), |linux| block_on(compose::ensure_pinned(linux))?)
+}
+
+/// The wake, then [`runner_after_download`]. A wake that fails is the answer, with its
+/// reason; nothing is looked at or downloaded after it.
+fn starting_runner<T>(wake: impl FnOnce() -> Result<(), String>, runner: impl Fn() -> Result<T, String>, download: impl Fn(bool) -> Result<(), String>) -> Result<T, String> {
+    wake()?;
+    runner_after_download(runner, download)
+}
+
+/// Wake Ducky's VM for a stack, the way a job is woken (`Vm::wake`: a start or a stop in
+/// flight is waited for, the PC's addresses are blocked before anything runs). A PC whose VM
+/// was never set up is not set up by a stack: that stays the Sandbox tab's.
+fn wake_vm() -> Result<(), String> {
+    if super::production().is_none() {
+        return Err(VM_NOT_SET_UP.into());
+    }
+    super::vm().wake().map_err(|refused| match refused {
+        super::VmError::Refused { reason, fix } => format!("{reason} {fix}"),
+        other => other.to_string(),
+    })
 }
 
 /// The real [`Live`] runner for `chat`'s sandbox. Reads state only: a VM that isn't running,
@@ -980,6 +1001,30 @@ mod production_tests {
         // Any other refusal passes through and fetches nothing.
         let stopped = runner_after_download(|| pick(&facts(EngineOs::Windows, MachineState::Stopped, native(), &root), lima), |_| panic!("fetched for a stopped VM")).unwrap_err();
         assert_eq!(stopped, VM_STOPPED);
+        // Stack up from asleep: the wake comes first, then the look (and only then a download).
+        let order = RefCell::new(Vec::new());
+        let woken = starting_runner(
+            || {
+                order.borrow_mut().push("wake");
+                Ok(())
+            },
+            || {
+                order.borrow_mut().push("look");
+                runner(native())
+            },
+            |_| panic!("compose is there"),
+        );
+        assert!(woken.is_ok());
+        assert_eq!(*order.borrow(), ["wake", "look"]);
+        // A wake that fails is the answer: nothing is looked at, nothing fetched.
+        let asleep = starting_runner(|| Err("WSL would not start Try again.".to_string()), || -> Result<Picked, String> { panic!("looked after a failed wake") }, |_| panic!("fetched after a failed wake")).unwrap_err();
+        assert_eq!(asleep, "WSL would not start Try again.");
+        // Only stack up wakes: the looking runner (status, logs, down, clear, the preview) never does.
+        let source = include_str!("stacks.rs");
+        let code = &source[..source.find("\nmod production_tests {").unwrap()];
+        assert_eq!(code.matches("wake_vm").count() - code.matches("[`wake_vm`]").count(), 2, "its definition and stack up's one call");
+        let looking = &code[code.find("pub fn live_runner(").unwrap()..code.find("pub fn clear_live(").unwrap()];
+        assert!(!looking.contains("wake") && !looking.contains("vm()"), "a read never wakes the VM");
         // Only sandbox_stack_up takes the downloading runner.
         let tools = include_str!("../tools.rs");
         assert_eq!(tools.matches("stacks::live_runner_downloading(").count(), 1);

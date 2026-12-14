@@ -236,6 +236,12 @@ impl Vm {
         self.host_gate()
     }
 
+    /// Wake the machine for work that does not run as a job of this engine (a compose stack):
+    /// the same wait and the same host gate as a job.
+    pub fn wake(&self) -> VmResult<()> {
+        self.wake_for_job(&Cancel::default())
+    }
+
     fn block_mac_host(&self) {
         if self.os == Os::MacOs {
             // The engine's own machine: the block goes into the instance set-up made.
