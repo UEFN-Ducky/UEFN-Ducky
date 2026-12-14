@@ -35,6 +35,7 @@ export type ChatRow =
       author?: ChatMessage["author"];
       /** Sent into the running turn and not taken in yet: shown at once, faded, never editable. */
       waiting?: boolean;
+      ts?: ChatMessage["ts"];
     }
   | { kind: "tool"; id: string; intent: ChatMessage; result: ChatMessage | null }
   /** Consecutive tools + thinking-only bubbles, collapsed like Cursor's activity accordion. */
@@ -279,6 +280,7 @@ export function groupChatMessages(messages: ChatMessage[]): ChatRow[] {
         live_run: msg.live_run,
         error: msg.error,
         author: msg.author,
+        ...(msg.ts ? { ts: msg.ts } : {}),
       });
     }
   }

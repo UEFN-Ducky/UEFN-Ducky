@@ -31,6 +31,13 @@ def _tool_result_text(result: dict[str, Any] | None) -> str:
     return json.dumps(result, ensure_ascii=False)
 
 
+def _stamp(row: dict[str, Any], message: dict[str, Any]) -> None:
+    """The time the message was saved (epoch seconds): the bubble shows it."""
+    ts = message.get("ts")
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts > 0:
+        row["ts"] = float(ts)
+
+
 # Row id = message index * ROW_ID_STEP + row index within that message, so a
 # page knows its ids without converting the messages before it.
 # UI ids are transient, never message database keys. Leave room for very large
@@ -76,6 +83,7 @@ def _messages_to_ui(
         role = m.get("role", "user")
         if role == "user":
             row: dict[str, Any] = {"id": i, "role": "user", "text": m.get("text", m.get("content", ""))}
+            _stamp(row, m)
             attachments = m.get("attachments")
             if attachments:
                 row["attachments"] = hydrate_attachment_dicts(attachments, conv.id, conv_dir, root, display=display_attachments)
@@ -206,6 +214,7 @@ def _messages_to_ui(
             pictures = m.get("attachments") if isinstance(m.get("attachments"), list) else []
             if content or pictures or (isinstance(thinking, str) and thinking.strip()):
                 row_asst: dict[str, Any] = {"id": i, "role": "assistant", "text": content}
+                _stamp(row_asst, m)
                 if pictures:
                     # Pictures the agent made this turn show under its reply.
                     row_asst["attachments"] = hydrate_attachment_dicts(pictures, conv.id, conv_dir, root, display=display_attachments)

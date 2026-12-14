@@ -701,6 +701,7 @@ export function chatRunReducer(state: RunState, action: RunAction): RunState {
         role: "user",
         text: action.text,
         attachments: action.attachments?.length ? action.attachments : undefined,
+        ts: Date.now() / 1000,
       };
       return startTurn(reset(state, { idSeq: state.idSeq + 1 }), [...state.messages, userMsg]);
     }
@@ -737,6 +738,7 @@ export function chatRunReducer(state: RunState, action: RunAction): RunState {
         role: "user",
         text: action.text,
         attachments: action.attachments?.length ? action.attachments : undefined,
+        ts: Date.now() / 1000,
       };
       const messages = [...state.messages.slice(0, cut), userMsg];
       return startTurn(reset(state, { idSeq: state.idSeq + 1 }), messages);

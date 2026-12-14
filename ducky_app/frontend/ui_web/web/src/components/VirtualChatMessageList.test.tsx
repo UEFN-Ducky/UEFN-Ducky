@@ -51,6 +51,7 @@ vi.mock("../ask-user", () => ({ AskUserForm: () => null, settleAskUser: vi.fn() 
 
 import {
   chatListWindowRange,
+  formatMessageTime,
   resetChatListMountCache,
   VirtualChatMessageList,
   type VirtualChatMessageListHandle,
@@ -480,6 +481,32 @@ it("a message waiting for the agent's next step shows faded and says so", () => 
   expect(waiting?.textContent).toContain("Goes in at the agent's next step");
   expect(view.container.querySelector('[data-chat-row-id="1"]')?.classList.contains("is-waiting")).toBe(false);
   view.unmount();
+});
+
+it("prompts and finished replies show when they were sent", () => {
+  const at = new Date(2026, 11, 14, 15, 42).getTime() / 1000;
+  const rows: ChatRow[] = [
+    { kind: "bubble", id: "1", role: "user", text: "build it", ts: at },
+    { kind: "bubble", id: "2", role: "assistant", text: "on it", ts: at + 60 },
+    { kind: "bubble", id: "3", role: "user", text: "old one" },
+    { kind: "bubble", id: "4", role: "assistant", text: "typing", ts: at + 120, isStreaming: true },
+  ];
+  const view = render(<VirtualChatMessageList {...listProps(rows)} />);
+  const time = (id: string) => view.container.querySelector(`[data-chat-row-id="${id}"] .chat-message-time`);
+  expect(time("1")?.getAttribute("datetime")).toBe(new Date(at * 1000).toISOString());
+  expect(time("2")).not.toBeNull();
+  expect(time("3")).toBeNull();
+  expect(time("4")).toBeNull();
+  view.unmount();
+});
+
+it("formats today as a time and another day with its date", () => {
+  const now = new Date(2026, 11, 14, 18, 0);
+  const today = new Date(2026, 11, 14, 15, 42).getTime() / 1000;
+  const before = new Date(2026, 11, 12, 15, 42).getTime() / 1000;
+  expect(formatMessageTime(today, now)).not.toMatch(/Dec/);
+  expect(formatMessageTime(before, now)).toMatch(/12/);
+  expect(formatMessageTime(before, now)).toContain(formatMessageTime(today, now));
 });
 
 it("mounts at most 60 replies of a 500-message turn and adds 60 when the sentinel scrolls into view", () => {

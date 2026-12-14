@@ -1049,6 +1049,8 @@ export interface ChatMessage {
   tours?: string[];
   /** A user message sent into a running turn (Send now): it sits inside that turn, not before it. */
   steered?: boolean;
+  /** When it was sent or saved, epoch seconds (the bubble shows the time). */
+  ts?: number;
 }
 
 export interface VideoFrameDto {

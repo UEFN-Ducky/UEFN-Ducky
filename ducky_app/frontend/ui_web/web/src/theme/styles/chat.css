@@ -4461,6 +4461,15 @@
   color: var(--accent, #4f8cff);
 }
 
+/* When a prompt, a lead's direction or a reply was sent. */
+.chat-message-time {
+  display: block;
+  padding: 2px 4px 0;
+  font-size: 0.72em;
+  color: var(--muted);
+  opacity: 0.75;
+}
+
 /* Inline edit + resend editor */
 .msg-edit-box {
   position: relative;

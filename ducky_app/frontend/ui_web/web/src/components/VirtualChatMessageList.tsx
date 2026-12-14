@@ -226,6 +226,24 @@ function useChatRowEnv(): ChatRowEnv {
   return env;
 }
 
+/** "3:42 PM" today, "Dec 12, 3:42 PM" on another day; the full date on hover. */
+export function formatMessageTime(ts: number, now: Date = new Date()): string {
+  const at = new Date(ts * 1000);
+  const time = at.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  return at.toDateString() === now.toDateString()
+    ? time
+    : `${at.toLocaleDateString([], { month: "short", day: "numeric" })}, ${time}`;
+}
+
+function MessageTime({ ts }: { ts?: number }) {
+  if (!ts) return null;
+  return (
+    <time className="chat-message-time" dateTime={new Date(ts * 1000).toISOString()} title={new Date(ts * 1000).toLocaleString()}>
+      {formatMessageTime(ts)}
+    </time>
+  );
+}
+
 interface ChatRowViewProps {
   row: ChatRow;
   /** This user row is the last one and may be edited/resent. */
@@ -255,6 +273,7 @@ const ChatRowView = memo(function ChatRowView({
         <ChatCollapseScopeProvider scope={scope}>
           <div className="virtual-chat-message-list-query" data-chat-row-id={row.id}>
             <AutomatedPromptMessage prompt={automated} onStop={editable ? env.onStop : undefined} />
+            <MessageTime ts={row.ts} />
           </div>
         </ChatCollapseScopeProvider>
       );
@@ -283,6 +302,7 @@ const ChatRowView = memo(function ChatRowView({
                 : undefined
             }
           />
+          <MessageTime ts={row.ts} />
           {row.waiting ? (
             <div className="chat-waiting-note" role="status">
               Goes in at the agent's next step
@@ -327,6 +347,7 @@ const ChatRowView = memo(function ChatRowView({
     );
   } else {
     body = (
+      <>
       <MessageBubble
         role={row.role}
         text={row.text}
@@ -351,6 +372,8 @@ const ChatRowView = memo(function ChatRowView({
         attachments={row.attachments}
         tours={row.tours}
       />
+      {row.isStreaming ? null : <MessageTime ts={row.ts} />}
+      </>
     );
   }
 

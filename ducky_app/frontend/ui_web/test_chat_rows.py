@@ -69,3 +69,17 @@ def test_first_page_of_a_900_message_chat_skips_old_edit_diffs(monkeypatch) -> N
     page = chat_rows._messages_to_ui(conv, project_root="", limit=300)
     assert len(page) == 300 and page[-1]["id"] // chat_rows.ROW_ID_STEP == 899
     assert 0 < len(diffs) <= 80  # 300 rows ≈ 75 user+assistant pairs, not all 450 edits
+
+
+def test_prompts_and_replies_carry_their_saved_time() -> None:
+    conv = SimpleNamespace(id="ts", messages=[
+        {"role": "user", "text": "build it", "ts": 1_765_000_000.5},
+        {"role": "assistant", "content": "done", "ts": 1_765_000_060.0,
+         "blocks": [{"type": "text", "text": "reading"}]},
+        {"role": "user", "text": "old chat, no time"},
+    ])
+    rows = chat_rows._messages_to_ui(conv, project_root="")
+    assert rows[0]["ts"] == 1_765_000_000.5
+    assert "ts" not in rows[1], "narration between tools stays unstamped"
+    assert rows[2] == {"id": rows[2]["id"], "role": "assistant", "text": "done", "ts": 1_765_000_060.0}
+    assert "ts" not in rows[3]
