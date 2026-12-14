@@ -497,20 +497,9 @@ fn publish(api: &Api, event: Value) {
 /// console host or Git Bash's thin `bin\bash.exe` -> `usr\bin\bash.exe` launcher shim.
 /// Matches Python's `shell_has_foreground_child`. Blocking (a process table): call inside `spawn_blocking`.
 fn running_under(procs: &crate::proc::Table, pid: u32) -> bool {
-    let mut cur = i64::from(pid);
-    for _ in 0..8 {
-        let Some(parent) = procs.get(&cur) else { return false };
-        let kids = super::session::non_console_children(procs, cur);
-        if kids.is_empty() {
-            return false;
-        }
-        if kids.len() == 1 && procs.get(&kids[0]).is_some_and(|kid| !parent.name.is_empty() && kid.name.eq_ignore_ascii_case(&parent.name)) {
-            cur = kids[0];
-            continue;
-        }
-        return true;
-    }
-    true
+    // The shell behind a launcher shim or the walls helper; a pid not in the table has no children.
+    let shell = super::session::real_shell_pid(procs, i64::from(pid));
+    !super::session::non_console_children(procs, shell).is_empty()
 }
 
 async fn table() -> crate::proc::Table {
@@ -2045,6 +2034,14 @@ mod tests {
         assert!(!super::running_under(&idle_ps, 50));
         let busy_ps = table(&[(50, 1, "powershell.exe", 10.0), (52, 50, "python.exe", 12.0)]);
         assert!(super::running_under(&busy_ps, 50));
+
+        // A walled terminal: helper -> helper (inside the walls) -> the shell. Idle unless the
+        // shell runs something, so `idle` hands it out again and the reaper can close it.
+        let helper = crate::sandbox::walls::CONSOLE_HELPER;
+        let idle_walled = table(&[(70, 1, helper, 10.0), (71, 70, "conhost.exe", 10.0), (72, 70, helper, 10.1), (73, 72, "powershell.exe", 10.2)]);
+        assert!(!super::running_under(&idle_walled, 70));
+        let busy_walled = table(&[(70, 1, helper, 10.0), (72, 70, helper, 10.1), (73, 72, "powershell.exe", 10.2), (74, 73, "python.exe", 12.0)]);
+        assert!(super::running_under(&busy_walled, 70));
 
         // Reused PID (started earlier than parent) is ignored; missing shell is false.
         let reused_pid = table(&[(60, 1, "powershell.exe", 100.0), (61, 60, "unrelated.exe", 50.0)]);

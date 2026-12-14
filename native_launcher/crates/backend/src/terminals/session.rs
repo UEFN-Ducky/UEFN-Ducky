@@ -63,15 +63,26 @@ pub(crate) fn non_console_children(procs: &crate::proc::Table, pid: i64) -> Vec<
         .collect()
 }
 
+/// Whether `name` is the sandbox walls' helper: the console build, or this program itself. A
+/// walled terminal's pty runs helper -> helper (inside the walls) -> the shell.
+fn is_walls_helper(name: &str) -> bool {
+    static OWN: LazyLock<String> =
+        LazyLock::new(|| std::env::current_exe().ok().and_then(|exe| exe.file_name().map(|name| name.to_string_lossy().into_owned())).unwrap_or_default());
+    !name.is_empty() && (name.eq_ignore_ascii_case(crate::sandbox::walls::CONSOLE_HELPER) || name.eq_ignore_ascii_case(&OWN))
+}
+
 /// Follow a same-name launcher -> shell shim chain (e.g. Git for Windows'
-/// `Git\bin\bash.exe` -> `Git\usr\bin\bash.exe`), ignoring console hosts.
+/// `Git\bin\bash.exe` -> `Git\usr\bin\bash.exe`), ignoring console hosts, and step through
+/// the walls helper to the shell it started: without that step a walled shell counts as a
+/// command that never ends, so its terminal is never idle, never reused and never closed
+/// (Dec 2026: every `sandbox_run` opened a new terminal, 1.5 threads each).
 /// Bounded to 8 hops, matching Python's `shell_has_foreground_child`.
 pub(crate) fn real_shell_pid(procs: &crate::proc::Table, pid: i64) -> i64 {
     let mut cur = pid;
     for _ in 0..8 {
         let Some(parent) = procs.get(&cur) else { break };
         let kids = non_console_children(procs, cur);
-        if kids.len() == 1 && procs.get(&kids[0]).is_some_and(|kid| !parent.name.is_empty() && kid.name.eq_ignore_ascii_case(&parent.name)) {
+        if kids.len() == 1 && procs.get(&kids[0]).is_some_and(|kid| !parent.name.is_empty() && (kid.name.eq_ignore_ascii_case(&parent.name) || is_walls_helper(&parent.name))) {
             cur = kids[0];
             continue;
         }
@@ -700,6 +711,27 @@ mod tests {
         rows.iter()
             .map(|&(pid, ppid, name, started)| (pid, crate::proc::Proc { pid, ppid, name: name.into(), started, ..Default::default() }))
             .collect()
+    }
+
+    #[test]
+    fn a_walled_shell_is_found_under_the_walls_helper() {
+        let helper = crate::sandbox::walls::CONSOLE_HELPER;
+        // Idle walled terminal: helper (10) -> helper inside the walls (20) -> powershell (30).
+        let idle = named_procs(&[(10, 1, helper, 10.0), (11, 10, "conhost.exe", 10.0), (20, 10, helper, 10.1), (30, 20, "powershell.exe", 10.2)]);
+        assert_eq!(real_shell_pid(&idle, 10), 30);
+        assert!(stop_left_running_roots(&idle, 10, None).is_empty(), "the shell itself is never a leftover");
+        // A command under it: the shell stays the shell, the command is what a timeout stops.
+        let mut busy = idle.clone();
+        busy.extend(named_procs(&[(40, 30, "python.exe", 12.0)]));
+        assert_eq!(real_shell_pid(&busy, 10), 30);
+        assert_eq!(stop_left_running_roots(&busy, 10, None), vec![40]);
+        // A walled busybox sh that is one program by two names is still found.
+        let sh = named_procs(&[(10, 1, helper, 10.0), (20, 10, helper, 10.1), (30, 20, "busybox64.exe", 10.2)]);
+        assert_eq!(real_shell_pid(&sh, 10), 30);
+        // Only the helper is stepped through: a plain shell's one command is not taken for the shell.
+        let plain = named_procs(&[(50, 1, "powershell.exe", 10.0), (52, 50, "python.exe", 12.0)]);
+        assert_eq!(real_shell_pid(&plain, 50), 50);
+        assert!(is_walls_helper(&helper.to_lowercase()) && !is_walls_helper("") && !is_walls_helper("powershell.exe"));
     }
 
     #[test]
