@@ -282,7 +282,10 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.walls-select.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 150  # the VM jobs download about 2 GB and boot Lima
+    # The VM jobs build cold (48 to 56 min on Intel), install Lima (6 to 13 min), set the VM up
+    # (35 min limit) and then run their sets: 150 minutes no longer holds that. GitHub allows a
+    # hosted job 360.
+    timeout-minutes: ${{ matrix.mode == 'vm' && 240 || 150 }}
     env:
       CANDIDATE_SHA: ${{ inputs.candidate_sha }}
       JOB_ID: ${{ matrix.id }}
@@ -359,23 +362,51 @@ jobs:
           mkdir -p "$LIMA_HOME"
           # Forces the Linux VM even on macOS 15; Lima's own CI needs one CPU for vz on GitHub.
           echo "DUCKY_SANDBOX_WALLS=vm" >> "$GITHUB_ENV"
-          echo "DUCKY_VM_CPUS=1" >> "$GITHUB_ENV"
+          echo "DUCKY_TEST_VM_CPUS=1" >> "$GITHUB_ENV"  # the name the product's set-up reads (vm/macos.rs)
 
       - name: Build
         id: build
         if: ${{ steps.cap.outputs.ok == 'true' && matrix.mode != 'lib' }}
         env:
           SANDBOX_CHECK: ${{ matrix.sandbox_check }}
+          MODE: ${{ matrix.mode }}
         run: |
           cargo build --profile backend -p backend --bin Ducky-Backend --manifest-path native_launcher/Cargo.toml
           [ "$SANDBOX_CHECK" != true ] || cargo build --release -p ducky-launcher --manifest-path native_launcher/Cargo.toml
+          # VM jobs: the live cases are built here, so VM set-up's limit times the set-up only.
+          [ "$MODE" != vm ] || cargo test --manifest-path native_launcher/Cargo.toml -p backend --test walls_live --no-run
+
+      # VM jobs: no case sets Ducky's Linux VM up, so the product does it first, through the live
+      # case that calls its own set-up, in the data folder and environment the VM cases then use.
+      # Failed: the product's own reason goes into the result row as "reason", every set of the
+      # job is recorded as failed with it, and the sets are not run (they would all fail on the
+      # same line). The case itself waits at most 25 minutes.
+      - name: VM set-up
+        id: vm_setup
+        if: ${{ steps.cap.outputs.ok == 'true' && matrix.mode == 'vm' }}
+        timeout-minutes: 35
+        env:
+          WALLS_LIVE_SETUP_VM: "1"
+        run: |
+          out="$WALLS_ROOT/vm-setup.log"
+          set +e
+          cargo test --manifest-path native_launcher/Cargo.toml -p backend --test walls_live -- --ignored --exact guests::setup_vm_on_a_fresh_machine --nocapture 2>&1 | tee "$out"
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -eq 0 ] && grep -q 'guests::setup_vm_on_a_fresh_machine: ready after' "$out"; then exit 0; fi
+          # The panic's own text: the line after libtest's "panicked at <file>:<line>".
+          reason=$(grep -A1 'panicked at' "$out" | sed -n 2p | tr -d '\r')
+          [ -n "$reason" ] || reason="cargo test exited $rc without the ready line"
+          echo "reason=$reason" >> "$GITHUB_OUTPUT"
+          echo "::error::VM set-up failed: $reason"
+          exit 1
 
       # Each filter runs alone so its count is its own. libtest prints `running N tests`; a filter
       # with no `running` line or N = 0 fails (an empty match is never a pass). The live sets run
       # with --nocapture: a failing case's panic is in the log when it happens, not after the
       # last case. Counts are read from libtest's own `test result:` lines only.
       - name: Test sets
-        if: ${{ steps.cap.outputs.ok == 'true' }}
+        if: ${{ steps.cap.outputs.ok == 'true' && steps.vm_setup.outcome != 'failure' }}
         env:
           SETS: ${{ matrix.sets }}
           DESKTOP: ${{ matrix.desktop }}
@@ -446,17 +477,31 @@ jobs:
       - name: Cleanup
         id: clean
         if: always()
+        env:
+          VM_SETUP: ${{ steps.vm_setup.outcome }}
         run: |
           # Never empty: an empty pattern would match every process on the runner.
           WALLS_ROOT="$RUNNER_TEMP/ducky-walls"; LIMA_HOME="$WALLS_ROOT/lima"; export LIMA_HOME
+          left=""
+          # What VM set-up made goes the product's own way (--remove-sandbox-vm: it knows its own
+          # Lima home). It prints what it removed; a non-zero exit's lines name what stayed.
+          if [ "$VM_SETUP" = success ] || [ "$VM_SETUP" = failure ]; then
+            exe="native_launcher/target/backend/Ducky-Backend"
+            if [ -x "$exe" ]; then
+              set +e; out="$("$exe" --remove-sandbox-vm 2>&1)"; code=$?; set -e
+              echo "--remove-sandbox-vm -> exit $code"; echo "$out"
+              [ "$code" -eq 0 ] || left="the sandbox VM (--remove-sandbox-vm exited $code: $(echo "$out" | tr '\n' ';'))"
+            else
+              left="the sandbox VM ($exe was not built)"
+            fi
+          fi
           if command -v limactl >/dev/null && [ -d "$LIMA_HOME" ]; then
             for vm in $(limactl list -q 2>/dev/null); do limactl delete -f "$vm" || true; done
           fi
           pkill -f "$WALLS_ROOT" || true
           sleep 2
           rm -rf "$WALLS_ROOT"
-          left=""
-          pgrep -fl "$WALLS_ROOT" && left="processes under $WALLS_ROOT"
+          pgrep -fl "$WALLS_ROOT" && left="$left processes under $WALLS_ROOT"
           [ ! -e "$WALLS_ROOT" ] || left="$left $WALLS_ROOT still exists"
           if [ -n "$left" ]; then echo "::error::cleanup left $left"; exit 1; fi
           echo "cleanup complete"
@@ -475,6 +520,8 @@ jobs:
           REQUIRED: ${{ matrix.required }}
           CLEANUP: ${{ steps.clean.outcome }}
           SANDBOX_CHECK: ${{ matrix.sandbox_check }}
+          VM_SETUP: ${{ steps.vm_setup.outcome }}
+          VM_SETUP_REASON: ${{ steps.vm_setup.outputs.reason }}
           CAP_OK: ${{ steps.cap.outputs.ok }}
           LIMITATION: ${{ steps.cap.outputs.limitation }}
           OS_VERSION: ${{ steps.cap.outputs.os_version }}
@@ -506,8 +553,13 @@ jobs:
           if env["SANDBOX_CHECK"] == "true":
               expected.append(("sandbox-check", "full"))
           done = {(r["target"], r["name"]) for r in ran}
+          reason = None
           if env.get("CAP_OK") == "false":
               outcome, cause = "unsupported", env["LIMITATION"]
+          elif env.get("VM_SETUP") == "failure":
+              # Every set that did not run failed for the product's own reason, not "untested".
+              reason = "VM set-up failed: " + (env.get("VM_SETUP_REASON") or "no reason written (stopped at its 35 minute limit?)")
+              outcome, cause = "fail", reason
           else:
               outcome, cause = "untested", "did not run (an earlier step failed or the run was cancelled)"
           for t, n in expected:
@@ -528,7 +580,8 @@ jobs:
               "runtime_versions": {"rustc": ver("rustc", "--version"), "cargo": ver("cargo", "--version"),
                                    "lima": ver("limactl", "--version") if env["MODE"] == "vm" else None},
               "limits": {"host_mem_gb": env.get("MEM_GB"), "host_cpus": env.get("CPUS"),
-                         "hv_support": env.get("HV"), "vm_cpus": env.get("DUCKY_VM_CPUS")},
+                         "hv_support": env.get("HV"), "vm_cpus": env.get("DUCKY_TEST_VM_CPUS")},
+              "vm_setup": env.get("VM_SETUP") or "not run", "reason": reason,
               "level": level,
               "sets": ran,
           }

@@ -626,11 +626,42 @@ jobs:
           workspaces: native_launcher
           key: walls-${{ matrix.arch }}
           cache-on-failure: true
+      # VM fallback cases: no case sets Ducky's Linux VM up, so the product does it first, through
+      # the live case that calls its own set-up (guests::setup_vm_on_a_fresh_machine), in the
+      # runner's own data folder: the one the VM cases then use. The build is its own step so the
+      # set-up's 35 minute limit times the set-up only (the case itself waits at most 25).
+      - name: VM build
+        id: vm_build
+        if: ${{ steps.caps.outputs.supported == 'true' && startsWith(matrix.case, 'vm-fallback-') }}
+        shell: bash
+        run: cargo test --manifest-path native_launcher/Cargo.toml -p backend --test walls_live --no-run
+      # Failed: the product's own reason goes into result.json as "reason", the case is failed and
+      # the VM test sets are not run (they would all fail on the same line).
+      - name: VM set-up
+        id: vm_setup
+        if: ${{ steps.caps.outputs.supported == 'true' && startsWith(matrix.case, 'vm-fallback-') }}
+        timeout-minutes: 35
+        shell: bash
+        env:
+          WALLS_LIVE_SETUP_VM: "1"
+        run: |
+          out="$RESULT_DIR/vm-setup.txt"
+          set +e
+          cargo test --manifest-path native_launcher/Cargo.toml -p backend --test walls_live -- --ignored --exact guests::setup_vm_on_a_fresh_machine --nocapture 2>&1 | tee "$out"
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -eq 0 ] && grep -q 'guests::setup_vm_on_a_fresh_machine: ready after' "$out"; then exit 0; fi
+          # The panic's own text: the line after libtest's "panicked at <file>:<line>".
+          reason=$(grep -A1 'panicked at' "$out" | sed -n 2p | tr -d '\r')
+          [ -n "$reason" ] || reason="cargo test exited $rc without the ready line"
+          echo "reason=$reason" >> "$GITHUB_OUTPUT"
+          echo "::error::VM set-up failed: $reason"
+          exit 1
       # Live cases are #[ignore]d on dev PCs; here they run. A filter that matched no test
       # fails: a missing case (a leak set not on main yet included) never passes.
       - name: Tests
         id: tests
-        if: ${{ steps.caps.outputs.supported == 'true' }}
+        if: ${{ steps.caps.outputs.supported == 'true' && steps.vm_build.outcome != 'failure' && steps.vm_setup.outcome != 'failure' }}
         shell: bash
         run: |
           if [ "$TARGET" = desktop_cases ] && [ ! -d "$FIXTURES" ]; then
@@ -713,11 +744,24 @@ jobs:
         id: cleanup
         if: ${{ always() }}
         shell: pwsh
+        env:
+          VM_SETUP: ${{ steps.vm_setup.outcome }}
         run: |
           Stop-Process -Name Ducky-Backend, UEFN-Ducky, UEFN-Ducky-Bridge -Force -ErrorAction SilentlyContinue
+          $bad = @()
+          # What VM set-up made goes the product's own way (--remove-sandbox-vm), before WSL is
+          # shut down. It prints what it removed; when it exits non-zero its lines name what stayed.
+          if ($env:VM_SETUP -in 'success', 'failure') {
+            $exe = 'native_launcher\target\debug\Ducky-Backend.exe'
+            if (Test-Path $exe) {
+              $out = ((& $exe --remove-sandbox-vm 2>&1) -join '; ')
+              "--remove-sandbox-vm -> exit ${LASTEXITCODE}: $out"
+              if ($LASTEXITCODE -ne 0) { $bad += "the sandbox VM was left (--remove-sandbox-vm exited ${LASTEXITCODE}): $out" }
+              $global:LASTEXITCODE = 0
+            } else { $bad += "the sandbox VM was not removed: $exe was not built" }
+          }
           # Only a WSL that answers has a VM to stop (the wsl.exe stub exits 1 without WSL: nothing
           # to stop, not an error). A shutdown that fails where WSL answers is a leftover.
-          $bad = @()
           if ($env:CAP -eq 'wsl' -and (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
             $null = wsl.exe --version 2>&1
             if ($LASTEXITCODE -eq 0) {
@@ -751,6 +795,9 @@ jobs:
           CHECK: ${{ steps.check.outcome }}
           CHECK_EXIT: ${{ steps.check.outputs.exit }}
           CHECK_REASON: ${{ steps.check.outputs.reason }}
+          VM_BUILD: ${{ steps.vm_build.outcome }}
+          VM_SETUP: ${{ steps.vm_setup.outcome }}
+          VM_SETUP_REASON: ${{ steps.vm_setup.outputs.reason }}
           RUNNER_LABEL: ${{ matrix.runner }}
         run: |
           $dir = "$env:RUNNER_TEMP\walls-result"
@@ -768,6 +815,10 @@ jobs:
             "::error::$($env:CASE): report_level ran but wrote no walls level (level.json)"
             $status = 'failed'
           }
+          # Why a supported VM case ran no test: the product's own reason for a failed VM set-up.
+          $reason = ''
+          if ($env:VM_SETUP -eq 'failure') { $reason = "VM set-up failed: $(if ($env:VM_SETUP_REASON) { $env:VM_SETUP_REASON } else { 'no reason written (stopped at its 35 minute limit?)' })" }
+          elseif ($env:VM_BUILD -eq 'failure') { $reason = 'the VM cases did not build' }
           # The sandbox check's lines (id, ok, text, fix); ok is null for a line that did not run.
           $checkLines = $null
           if (Test-Path "$dir\sandbox-check-lines.json") { try { $checkLines = @(Get-Content "$dir\sandbox-check-lines.json" -Raw | ConvertFrom-Json) } catch { $checkLines = $null } }
@@ -776,6 +827,7 @@ jobs:
             case = $env:CASE; os = 'windows'; arch = $env:ARCH; runner = $env:RUNNER_LABEL
             commit = $env:COMMIT; run_id = $env:GITHUB_RUN_ID; run_attempt = $env:GITHUB_RUN_ATTEMPT
             required = ($env:REQUIRED -eq 'true'); status = $status; limitation = $env:LIMITATION
+            reason = $reason; vm_setup = "$env:VM_SETUP"
             target = $env:TARGET; filter = $env:FILTER; fixtures = $env:FIXTURES
             tests_run = [int]("0$env:RAN"); tests_failed = [int]("0$env:FAILED"); cleanup = $env:CLEANUP
             sandbox_check_exit = $(if ($env:CHECK_EXIT -ne '') { [int]$env:CHECK_EXIT } else { $null })
@@ -832,7 +884,7 @@ jobs:
                   bad.append(name)
                   continue
               r = json.loads(f.read_text(encoding="utf-8-sig"))
-              why = r.get("limitation") or ""
+              why = r.get("limitation") or r.get("reason") or ""
               if r.get("commit") != os.environ["COMMIT"]:
                   why = f"tested {r.get('commit')}, not the candidate"
               elif r.get("status") != "unsupported" and r.get("cleanup") != "success":

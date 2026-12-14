@@ -588,6 +588,81 @@ def test_windows_sandbox_check_runs_where_the_vm_cases_ran_and_prints_its_report
     assert "r.get(\"sandbox_check_reason\")" in summary
 
 
+def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it():
+    """No VM case sets Ducky's Linux VM up, so the Windows and Mac VM jobs let the product do
+    it first (the live case behind WALLS_LIVE_SETUP_VM=1), built beforehand and under its own
+    limit, in the data folder the VM cases use. A failed set-up skips the VM sets and its
+    reason is the result's; Cleanup removes the VM with the product's own command."""
+    import yaml
+
+    def steps_of(workflow, job):
+        doc = yaml.safe_load((ROOT / ".github" / "workflows" / workflow).read_text(encoding="utf-8"))
+        return doc, doc["jobs"][job]["steps"]
+
+    harness = (ROOT / "native_launcher/crates/backend/tests/walls_live/guests.rs").read_text(encoding="utf-8")
+    assert '"setup_vm_on_a_fresh_machine"' in harness and "WALLS_LIVE_SETUP_VM" in harness
+    command = "-p backend --test walls_live -- --ignored --exact guests::setup_vm_on_a_fresh_machine --nocapture"
+    win_doc, win = steps_of("windows-tests.yml", "walls-windows")
+    mac_doc, mac = steps_of("macos-tests.yml", "walls")
+    for steps, build, first_set, vm_only, exe in (
+        (win, "VM build", "Tests", "${{ steps.caps.outputs.supported == 'true' && startsWith(matrix.case, 'vm-fallback-') }}", "native_launcher\\target\\debug\\Ducky-Backend.exe"),
+        (mac, "Build", "Test sets", "${{ steps.cap.outputs.ok == 'true' && matrix.mode == 'vm' }}", "native_launcher/target/backend/Ducky-Backend"),
+    ):
+        names = [s.get("name") for s in steps]
+        by = {s.get("name"): s for s in steps if s.get("name")}
+        setup = by["VM set-up"]
+        # Built first, set up before the first VM set, removed after the last.
+        assert names.index(build) < names.index("VM set-up") < names.index(first_set) < names.index("Cleanup")
+        assert "--test walls_live --no-run" in by[build]["run"]
+        assert setup["id"] == "vm_setup" and setup["if"] == vm_only
+        assert setup["timeout-minutes"] >= 30  # the case waits at most 25 minutes
+        assert setup["env"] == {"WALLS_LIVE_SETUP_VM": "1"}
+        run = setup["run"]
+        assert command in run
+        assert "LOCALAPPDATA" not in run and "WALLS_LIVE_DATA" not in run  # the product's own data folder
+        assert "grep -q 'guests::setup_vm_on_a_fresh_machine: ready after'" in run  # the skip line is not a set-up
+        assert "reason=$(grep -A1 'panicked at' \"$out\" | sed -n 2p" in run  # the product's own words
+        assert 'echo "reason=$reason" >> "$GITHUB_OUTPUT"' in run and run.rstrip().endswith("exit 1")
+        # Set-up failed: the VM sets are not run.
+        assert "steps.vm_setup.outcome != 'failure'" in by[first_set]["if"]
+        cleanup = by["Cleanup"]
+        assert cleanup["env"]["VM_SETUP"] == "${{ steps.vm_setup.outcome }}"
+        assert exe in cleanup["run"] and "--remove-sandbox-vm" in cleanup["run"]
+        assert "was left" in cleanup["run"] or 'left="the sandbox VM' in cleanup["run"]  # what stayed is named
+
+    by = {s.get("name"): s for s in win if s.get("name")}
+    assert by["VM build"]["if"] == by["VM set-up"]["if"]
+    cleanup = by["Cleanup"]["run"]
+    assert cleanup.index("--remove-sandbox-vm") < cleanup.index("wsl.exe --shutdown")  # removed while WSL still answers
+    result = by["Result"]
+    assert result["env"]["VM_SETUP"] == "${{ steps.vm_setup.outcome }}"
+    assert result["env"]["VM_SETUP_REASON"] == "${{ steps.vm_setup.outputs.reason }}"
+    body = result["run"]
+    assert "if ($env:VM_SETUP -eq 'failure') { $reason = \"VM set-up failed: " in body and "reason = $reason; vm_setup = " in body
+    assert "elseif ($env:TESTS -eq 'success' -and" in body  # skipped tests are never a passed case
+    # Unsupported stays the runner's own limitation (no WSL, no virtualization), decided before set-up.
+    assert "if ($env:SUPPORTED -ne 'true') { if ($env:REQUIRED -eq 'true') { 'failed' } else { 'unsupported' } }" in body
+    summary = next(s for s in win_doc["jobs"]["walls-summary"]["steps"] if s.get("name") == "Summary")["run"]
+    assert 'why = r.get("limitation") or r.get("reason") or ""' in summary
+
+    by = {s.get("name"): s for s in mac if s.get("name")}
+    row = by["Result row"]
+    assert row["env"]["VM_SETUP"] == "${{ steps.vm_setup.outcome }}"
+    assert row["env"]["VM_SETUP_REASON"] == "${{ steps.vm_setup.outputs.reason }}"
+    assert 'elif env.get("VM_SETUP") == "failure":' in row["run"] and 'outcome, cause = "fail", reason' in row["run"]
+    assert '"reason": reason,' in row["run"]
+    # Both VM rows get the set-up; the Intel VM jobs get the time for it.
+    select = next(s for s in mac_doc["jobs"]["walls-select"]["steps"] if s.get("id") == "pick")["run"]
+    for job in ("vm-x64", "cluster-x64"):
+        assert re.search(rf'"id": "{job}".*?"mode": "vm"', select, re.S), job
+    assert mac_doc["jobs"]["walls"]["timeout-minutes"] == "${{ matrix.mode == 'vm' && 240 || 150 }}"
+    # The CPU override under the name the product's set-up reads.
+    product = (ROOT / "native_launcher/crates/backend/src/sandbox/vm/macos.rs").read_text(encoding="utf-8")
+    assert 'CPU_OVERRIDE_ENV: &str = "DUCKY_TEST_VM_CPUS"' in product
+    lima = by["Lima and the VM switch"]["run"]
+    assert 'echo "DUCKY_TEST_VM_CPUS=1" >> "$GITHUB_ENV"' in lima and "DUCKY_VM_CPUS" not in lima
+
+
 def test_gate_jobs_get_no_secrets():
     import yaml
 
