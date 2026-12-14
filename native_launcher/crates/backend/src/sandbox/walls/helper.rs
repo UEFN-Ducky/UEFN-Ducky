@@ -11,6 +11,11 @@
 //! [`EXIT_USAGE`] for a bad call; [`EXIT_STOPPED`] when console close, logoff, shutdown,
 //! SIGTERM or SIGHUP stopped it. Ctrl+C and Ctrl+Break are swallowed here: the walled
 //! program gets them from the console itself ([`ctrl_action`]).
+//!
+//! macOS runs it as two processes ([`front_main`]): Seatbelt has no job object and no PID
+//! namespace, so a helper that is killed outright (its terminal closing) would leave the walled
+//! program running. The first process only starts the second and waits; the second does the
+//! work, and ends the whole run when the first is gone.
 
 #![allow(clippy::disallowed_methods)] // sync code only (no async fn here): async callers wrap it in spawn_blocking
 
@@ -45,6 +50,48 @@ pub const TOOLS_ENV: &str = "DUCKY_WALLS_TOOLS";
 /// Set by console close, logoff, shutdown, SIGTERM or SIGHUP: stop the walled program, then exit.
 static STOP: AtomicBool = AtomicBool::new(false);
 
+/// macOS: set by the helper's first process for its second, to the first one's pid. Read and
+/// removed at once: the walled program never sees it.
+pub const FRONT_ENV: &str = "DUCKY_WALLS_FRONT";
+/// The first process's pid in the second (0: this is no second process).
+static FRONT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// How long the second process has to end the run once asked, before it is killed.
+#[cfg(unix)]
+const KEEPER_GRACE: Duration = Duration::from_secs(10);
+
+/// The process that started this one is gone: its children are handed to another parent.
+#[cfg_attr(windows, allow(dead_code))]
+fn parent_gone(started_by: i32, parent_now: i32) -> bool {
+    parent_now != started_by
+}
+
+/// [`FRONT_ENV`]'s value as a pid; anything else is 1, which is never this process's parent
+/// here, so a value somebody else set stops the run instead of switching the watch off.
+fn front_pid(value: &str) -> i32 {
+    value.trim().parse().ok().filter(|pid| *pid > 1).unwrap_or(1)
+}
+
+/// Whether the run must end now: a stop signal, or (macOS) the helper's first process is gone.
+fn stopped() -> bool {
+    if STOP.load(Ordering::SeqCst) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        let front = FRONT.load(Ordering::SeqCst);
+        if front != 0 && parent_gone(front, unsafe { getppid() }) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn getppid() -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
 /// What the helper does on a console control event or signal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CtrlAction {
@@ -77,7 +124,55 @@ pub fn exec_main(args: &[String]) -> u8 {
     only_stdio();
     match args.split_first() {
         Some((first, rest)) if first == RESET => reset_main(rest),
+        #[cfg(unix)]
+        _ if Os::host() == Some(Os::Mac) && std::env::var_os(FRONT_ENV).is_none() => front_main(args),
         _ => exec(args),
+    }
+}
+
+/// macOS, the helper's first process: the one the terminal or the backend holds. It starts
+/// this program again with the same call and [`FRONT_ENV`], and waits for it.
+#[cfg(unix)]
+fn front_main(args: &[String]) -> u8 {
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => return fail(EXIT_WALLS, &format!("sandbox walls: Ducky could not find its own program ({e}), so the run was not started.")),
+    };
+    let mut keeper = std::process::Command::new(exe);
+    keeper.arg(HELPER).args(args).env(FRONT_ENV, std::process::id().to_string());
+    on_stop_signals();
+    let started_by = unsafe { getppid() };
+    match front(keeper, || STOP.load(Ordering::SeqCst) || parent_gone(started_by, unsafe { getppid() }), KEEPER_GRACE) {
+        Ok(code) => code,
+        Err(why) => fail(EXIT_WALLS, &format!("sandbox walls: {why}")),
+    }
+}
+
+/// Runs `keeper` (the helper's second process) with this process's stdio until it exits: its
+/// code. Once `stop()` says so (a stop signal, or the process that started this one is gone)
+/// the keeper is asked to end (SIGTERM: it ends the walled run through MXC, which also finds
+/// the programs that left the run's process group), given `grace`, then killed.
+#[cfg(unix)]
+fn front(mut keeper: std::process::Command, stop: impl Fn() -> bool, grace: Duration) -> Result<u8, String> {
+    let mut child = keeper.spawn().map_err(|e| format!("can't start the sandbox helper: {e}"))?;
+    loop {
+        if stop() {
+            // Not reaped yet, so this pid is still the keeper's own.
+            unsafe { kill(child.id() as i32, 15) };
+            let until = std::time::Instant::now() + grace;
+            while std::time::Instant::now() < until && matches!(child.try_wait(), Ok(None)) {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            // Does nothing once the keeper is reaped.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(EXIT_STOPPED);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status.code().map_or(255, exit_code)),
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(e) => return Err(e.to_string()),
+        }
     }
 }
 
@@ -94,6 +189,11 @@ fn exec(args: &[String]) -> u8 {
         Err(why) => return fail(EXIT_POLICY, &why),
     };
     std::env::remove_var(POLICY_ENV);
+    // macOS, the second process: from here on the run ends when the first is gone.
+    if let Ok(front) = std::env::var(FRONT_ENV) {
+        FRONT.store(front_pid(&front), Ordering::SeqCst);
+        std::env::remove_var(FRONT_ENV);
+    }
     let Some(os) = Os::host() else {
         return fail(EXIT_WALLS, "sandbox walls: Ducky has no sandbox walls for this operating system");
     };
@@ -311,7 +411,7 @@ fn command(
 ) -> CommandSpec {
     let env = clean_env(env, &policy.env_keep)
         .into_iter()
-        .filter(|(name, _)| !name.eq_ignore_ascii_case(POLICY_ENV) && !name.eq_ignore_ascii_case(CWD_ENV))
+        .filter(|(name, _)| !name.eq_ignore_ascii_case(POLICY_ENV) && !name.eq_ignore_ascii_case(CWD_ENV) && !name.eq_ignore_ascii_case(FRONT_ENV))
         .collect();
     CommandSpec { program, args, cwd, env }
 }
@@ -336,7 +436,7 @@ fn run(os: Os, policy: &Policy, cmd: CommandSpec) -> Result<u8, String> {
     }
     // ponytail: 25 ms polling instead of a blocking wait, so a stop signal is seen.
     loop {
-        if STOP.load(Ordering::SeqCst) {
+        if stopped() {
             let _ = child.kill();
             let _ = child.wait();
             return Ok(EXIT_STOPPED);
@@ -509,6 +609,7 @@ mod tests {
             (POLICY_ENV.to_string(), "{}".to_string()),
             ("ducky_walls_policy".to_string(), "{}".to_string()),
             (CWD_ENV.to_string(), r"S:\work".to_string()),
+            (FRONT_ENV.to_string(), "4242".to_string()),
             ("API_TOKEN".to_string(), "kept".to_string()),
             ("GITHUB_TOKEN".to_string(), "secret".to_string()),
             ("PATH".to_string(), "/bin".to_string()),
@@ -553,6 +654,59 @@ mod tests {
             assert_eq!(signal_action(15), CtrlAction::KillAndExit);
             assert_eq!(signal_action(1), CtrlAction::KillAndExit);
         }
+    }
+
+    // ---- E17 on macOS: the run ends when the helper's first process is gone ----
+
+    #[test]
+    fn the_second_process_ends_the_run_once_the_first_is_gone() {
+        assert!(!parent_gone(4242, 4242), "still started by it");
+        assert!(parent_gone(4242, 1), "handed to another parent: the first process was killed");
+        assert_eq!(front_pid("4242"), 4242);
+        // A value nobody's helper wrote stops the run; it never switches the watch off (0).
+        for bad in ["", "x", "0", "1", "-7"] {
+            assert_eq!(front_pid(bad), 1, "{bad:?}");
+        }
+        // This test process is no second process: only a stop signal ends a run here.
+        assert_eq!(FRONT.load(Ordering::SeqCst), 0);
+        assert!(!stopped() || STOP.load(Ordering::SeqCst));
+    }
+
+    #[cfg(unix)]
+    fn sh(script: &str) -> std::process::Command {
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", script]).stdin(std::process::Stdio::null());
+        cmd
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_first_process_hands_back_the_second_ones_code() {
+        assert_eq!(front(sh("exit 7"), || false, Duration::from_secs(5)), Ok(7));
+        assert_eq!(front(sh("exit 0"), || false, Duration::from_secs(5)), Ok(0));
+        assert_eq!(front(sh("kill -9 $$"), || false, Duration::from_secs(5)), Ok(255), "killed by a signal");
+        assert!(front(std::process::Command::new("/no/such/ducky-helper"), || false, Duration::from_secs(5)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_asks_the_second_process_first_and_then_forces_it() {
+        let dir = std::env::temp_dir().join(format!("ducky-front-{}-{}", std::process::id(), crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Asked: it gets SIGTERM, does its own ending (the mark) and is gone well inside the grace.
+        let (ready, mark) = (dir.join("ready"), dir.join("asked"));
+        let script = format!("trap 'echo asked > \"{}\"; exit 0' TERM; echo up > \"{}\"; while :; do sleep 0.05; done", mark.display(), ready.display());
+        let began = std::time::Instant::now();
+        assert_eq!(front(sh(&script), || ready.exists(), Duration::from_secs(20)), Ok(EXIT_STOPPED));
+        assert!(mark.exists(), "the second process was killed without being asked");
+        assert!(began.elapsed() < Duration::from_secs(15), "it waited out the grace though the second process had ended");
+        // Deaf to the ask: forced once the grace is over, and reaped before this returns.
+        let (ready, pid) = (dir.join("ready2"), dir.join("pid"));
+        let deaf = format!("trap '' TERM; echo $$ > \"{}\"; echo up > \"{}\"; while :; do sleep 0.05; done", pid.display(), ready.display());
+        assert_eq!(front(sh(&deaf), || ready.exists(), Duration::from_millis(300)), Ok(EXIT_STOPPED));
+        let pid: i32 = std::fs::read_to_string(&pid).unwrap().trim().parse().unwrap();
+        assert_ne!(unsafe { kill(pid, 0) }, 0, "the second process still runs after the stop");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ---- S1.18l: TEMP, TMP and LOCALAPPDATA set again inside the walls ----

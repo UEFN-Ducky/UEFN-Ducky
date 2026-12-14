@@ -8,8 +8,9 @@
 //! functions but [`mac_rules`]' look at which socket folders exist: the branch runs and is
 //! tested on any OS.
 //!
-//! Left to others: process cleanup stays `Program::stop`'s process-group kill (Seatbelt
-//! does not kill a walled child whose caller died); terminals start the shell itself
+//! Left to others: Seatbelt does not kill a walled child whose caller died, so the helper
+//! runs as two processes here and the second ends the run when the first is gone
+//! (`helper::front_main`); `Program::stop` still ends an app's tree; terminals start the shell itself
 //! (`terminals/shells.rs` `resolve_shell`), never the setuid `/usr/bin/login`; window
 //! capture is Windows-only (`sandbox/capture.rs`).
 
