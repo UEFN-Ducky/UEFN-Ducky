@@ -194,7 +194,23 @@ pub fn windows_machine_env(app_data: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Why a downloaded engine program stays after the VM is removed.
+pub const SHARED_PROGRAM: &str =
+    "the downloaded program stays. It is in the tools folder every Ducky sandbox on this PC shares, another Ducky's VM may need it to be removed, and the next set-up uses it again. Delete the folder by hand to free its space";
+
 impl Where {
+    /// The downloaded engine programs that are on disk: Podman's folder in the shared tools
+    /// folder (Windows) or Lima's (macOS). Never removed with the VM ([`SHARED_PROGRAM`]).
+    pub fn shared_programs(&self) -> Vec<PathBuf> {
+        let folder = match self.os {
+            // `<tools>/podman-<version>/usr/bin/podman.exe`: the folder right under the tools root.
+            Os::Windows => self.podman.as_ref().and_then(|exe| exe.ancestors().find(|dir| dir.parent() == Some(self.tools_root.as_path()))).map(Path::to_path_buf),
+            Os::MacOs => Some(self.tools_root.join("lima")),
+            Os::Linux => None,
+        };
+        folder.into_iter().filter(|dir| dir.is_dir()).collect()
+    }
+
     /// Folders made only for the engine: Ducky's Podman profile, the cluster's profile and Lima's home.
     pub fn engine_folders(&self) -> Vec<PathBuf> {
         match self.os {
@@ -336,6 +352,8 @@ pub fn plan(w: &Where) -> Result<Vec<Step>, String> {
 pub struct Removed {
     pub done: Vec<String>,
     pub failed: Vec<String>,
+    /// What stayed on purpose, and why.
+    pub kept: Vec<String>,
 }
 
 impl Removed {
@@ -343,7 +361,7 @@ impl Removed {
         self.failed.is_empty()
     }
     pub fn to_json(&self) -> Value {
-        json!({"ok": self.ok(), "done": self.done, "failed": self.failed})
+        json!({"ok": self.ok(), "done": self.done, "failed": self.failed, "kept": self.kept})
     }
 }
 
@@ -376,6 +394,9 @@ pub fn remove_everything(
             },
             Step::RemoveDir(dir) => out.failed.push(format!("{} kept: its machine is still there", dir.display())),
         }
+    }
+    if out.ok() {
+        out.kept = w.shared_programs().iter().map(|dir| format!("{}: {SHARED_PROGRAM}", dir.display())).collect();
     }
     Ok(out)
 }
@@ -646,6 +667,31 @@ mod tests {
         w.podman = windows_podman(&app, &tools);
         let Step::Run { program, .. } = &plan(&w).unwrap()[0] else { panic!() };
         assert_eq!(program, &real);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_shared_podman_program_stays_and_the_answer_says_so() {
+        let (base, app, tools) = roots("kept");
+        let real = tools.join("podman-6.2.1").join("usr").join("bin").join("podman.exe");
+        program(&real);
+        let mut w = win();
+        (w.app_data, w.tools_root, w.podman, w.keep) = (app.clone(), tools.clone(), Some(real.clone()), Vec::new());
+        let gone = RefCell::new(Vec::new());
+        let out = remove_everything(&w, &Blockers::default(), |_, _, _| Ok(()), |dir| {
+            gone.borrow_mut().push(dir.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert!(out.ok() && gone.borrow().iter().all(|dir| dir.starts_with(&app)), "only Ducky's own data folders go: {:?}", gone.borrow());
+        assert_eq!(out.kept, [format!("{}: {SHARED_PROGRAM}", tools.join("podman-6.2.1").display())]);
+        assert_eq!(out.to_json()["kept"][0], out.kept[0]);
+        assert!(real.is_file(), "the program is still there");
+        // A failed removal names no leftovers as kept on purpose; a program that is not on disk is not named.
+        let failed = remove_everything(&w, &Blockers::default(), |_, _, _| Err("busy".into()), |_| Ok(())).unwrap();
+        assert!(!failed.ok() && failed.kept.is_empty());
+        w.podman = Some(tools.join("podman-9").join("usr").join("bin").join("podman.exe"));
+        assert!(w.shared_programs().is_empty());
         let _ = std::fs::remove_dir_all(&base);
     }
 

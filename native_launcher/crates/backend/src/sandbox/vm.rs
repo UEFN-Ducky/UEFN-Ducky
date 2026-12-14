@@ -772,7 +772,7 @@ pub fn start_box(conv_id: &str, sandbox: &Path) -> Result<BoxReady, String> {
     match vm.ready_blocking() {
         Ok(()) => {}
         // Setup or start still running past its patience: the box's "setting up" answer.
-        Err(VmError::Refused { fix, .. }) if fix == "Try again shortly." => return Ok(BoxReady::SettingUp),
+        Err(VmError::Refused { fix, .. }) if fix == engine::TRY_AGAIN => return Ok(BoxReady::SettingUp),
         Err(error) => return Err(error.to_string()),
     }
     let inputs = BoxInputs {

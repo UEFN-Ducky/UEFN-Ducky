@@ -32,6 +32,8 @@ pub const PATIENCE: Duration = Duration::from_secs(10);
 
 pub const SETTING_UP: &str = "Setting up the sandbox VM (first time, a few minutes). Try again shortly.";
 pub const STARTING: &str = "Starting the sandbox VM. Try again shortly.";
+/// The fix of every "busy, not broken" refusal (set-up, start, check or stop under way).
+pub const TRY_AGAIN: &str = "Try again shortly.";
 pub const CHECKING: &str = "Checking the sandbox VM. Try again shortly.";
 pub const STOPPING: &str = "The sandbox VM is stopping. Try again shortly.";
 
@@ -938,7 +940,7 @@ impl VmEngine {
     fn busy(&self, job: Job) -> VmError {
         let step = self.progress();
         let reason = if step.is_empty() { job.says().to_string() } else { format!("{} Now: {step}.", job.says()) };
-        VmError::Refused { reason, fix: "Try again shortly.".into() }
+        VmError::Refused { reason, fix: TRY_AGAIN.into() }
     }
 
     /// The idle time (Settings' `sandbox_idle_stop_minutes`).

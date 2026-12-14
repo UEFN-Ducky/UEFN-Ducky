@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use super::inventory::Inventory;
 use super::rows::chat_rows;
 use super::vm::control::{self, image_matches, is_box_image, owner_job, remove_jobs, rmi_job, start_job};
-use super::vm::{Engine, EngineState, JobSpec, OperationKey, OwnerKey};
+use super::vm::{Engine, EngineState, JobSpec, OperationKey, OwnerKey, VmError, VmResult};
 use super::wsl::LocalClick;
 
 /// The `sandbox.images` kinds these clicks count under (S8.3).
@@ -163,11 +163,18 @@ pub fn image_remove(inv: &Inventory, engine: Option<&dyn Engine>, owner: &OwnerK
     }
 }
 
-/// `sandbox_vm_start()`: `ensure` is `vm::ensure_ready()`.
-pub fn vm_start(linux: bool, _click: &LocalClick, ensure: impl FnOnce() -> Result<(), String>) -> Value {
-    match control::vm_start(linux, ensure) {
+/// `sandbox_vm_start()`: `ensure` is the VM's `ready_blocking()`. While a set-up, start, check
+/// or stop is still running the code is `setting_up` (wait and ask again); `unsupported` is a
+/// PC that cannot run the VM as it is, with its fix; anything else is `unknown`.
+pub fn vm_start(linux: bool, _click: &LocalClick, ensure: impl FnOnce() -> VmResult<()>) -> Value {
+    if linux {
+        return fail("unsupported", control::NO_VM_ON_LINUX);
+    }
+    match ensure() {
         Ok(()) => json!({"ok": true}),
-        Err(why) => fail("unsupported", why),
+        Err(VmError::Refused { reason, fix }) if fix == super::vm::engine::TRY_AGAIN => fail("setting_up", reason),
+        Err(refused @ VmError::Refused { .. }) => fail("unsupported", refused.to_string()),
+        Err(other) => fail("unknown", other.to_string()),
     }
 }
 
@@ -338,8 +345,25 @@ mod tests {
         let out = vm_stop(&inv, false, &click(), || Ok(()));
         assert_eq!(out["stopped"], json!(["api", "blog-pod", "dev"]), "{out}");
         assert_eq!(vm_stop(&inv, true, &click(), || Ok(()))["error"], control::NO_VM_ON_LINUX);
-        assert_eq!(vm_start(true, &click(), || Ok(()))["error"], control::NO_VM_ON_LINUX);
-        assert_eq!(vm_start(false, &click(), || Err("no VM".into()))["error"], "no VM");
+        let on_linux = vm_start(true, &click(), || panic!("Linux has no machine to start"));
+        assert_eq!((on_linux["code"].as_str(), on_linux["error"].as_str()), (Some("unsupported"), Some(control::NO_VM_ON_LINUX)));
+    }
+
+    #[test]
+    fn starting_the_vm_tells_wait_from_never() {
+        use crate::sandbox::vm::engine::{SETTING_UP, TRY_AGAIN};
+        // Set-up still running: its own code and the words to wait, never "unsupported".
+        let busy = vm_start(false, &click(), || Err(VmError::Refused { reason: format!("{SETTING_UP} Now: downloading Podman."), fix: TRY_AGAIN.into() }));
+        assert_eq!(busy["code"], "setting_up", "{busy}");
+        let said = busy["error"].as_str().unwrap();
+        assert!(said.starts_with("Setting up the sandbox VM") && said.contains("Try again shortly") && said.contains("downloading Podman"), "{said}");
+        // A PC without WSL: unsupported, with its fix.
+        let no_wsl = vm_start(false, &click(), || Err(VmError::Refused { reason: "This PC needs WSL for sandboxes".into(), fix: "Press Turn on WSL".into() }));
+        assert_eq!(no_wsl["code"], "unsupported", "{no_wsl}");
+        assert!(no_wsl["error"].as_str().unwrap().contains("needs WSL") && no_wsl["error"].as_str().unwrap().contains("Turn on WSL"));
+        // Neither of the two: not called unsupported.
+        assert_eq!(vm_start(false, &click(), || Err(VmError::TimedOut { after: std::time::Duration::from_secs(5) }))["code"], "unknown");
+        assert_eq!(vm_start(false, &click(), || Ok(())), json!({"ok": true}));
     }
 
     /// Every answer is `{ok: bool}` plus a non-empty `error` string exactly when not ok.

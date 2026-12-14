@@ -1444,7 +1444,7 @@ fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory
     let linux = cfg!(target_os = "linux");
     // Start is how the VM first comes up: it needs neither the inventory nor a running engine.
     if name == "sandbox_vm_start" {
-        return actions::vm_start(linux, &click, || vm::vm().ready_blocking().map_err(|error| error.to_string()));
+        return actions::vm_start(linux, &click, || vm::vm().ready_blocking());
     }
     let (Some(inv), Some(engine)) = (inv, engine) else {
         return refuse("disconnected", "Ducky's Linux VM is not set up on this PC yet.".into());

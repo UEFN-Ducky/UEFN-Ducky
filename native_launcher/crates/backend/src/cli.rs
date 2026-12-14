@@ -462,6 +462,9 @@ fn remove_vm(_call: &SandboxCall) -> u8 {
             for line in &removed.failed {
                 println!("failed: {line}");
             }
+            for line in &removed.kept {
+                println!("kept: {line}");
+            }
             if removed.ok() {
                 0
             } else {
