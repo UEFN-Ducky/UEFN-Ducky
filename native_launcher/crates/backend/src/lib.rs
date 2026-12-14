@@ -667,6 +667,8 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
     // Walls, watchdog and PC check are connected before any program, server or terminal can
     // start (else the wrapper refuses with `NO_RULES`). It only registers hooks: no blocking.
     sandbox::start_up(&api);
+    // Drive letters a Ducky that was killed left mapped go now, not at the first walled run.
+    tokio::task::spawn_blocking(sandbox::walls::drives::release_stale);
     let out = LAUNCHER_OUT.get_or_init(stdout_writer).clone();
     let launcher = tokio::spawn(answer_launcher(Arc::clone(&api), calls, out));
     // This is the app process: its UEFN calls run the island watch, which alerts here.
@@ -731,6 +733,11 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
     api::account::settle_at_start(Arc::clone(&api));
     api::maintenance::sweep_at_start(Arc::clone(&api));
     let served = axum::serve(listener, routes(api)).with_graceful_shutdown(stop).await;
+    // Every sandbox program and forward ends, then the walls' drive letters are unmapped.
+    // ponytail: 15 s for the programs to end; past that the letters go anyway.
+    if tokio::time::timeout(std::time::Duration::from_secs(15), sandbox::shutdown()).await.is_err() {
+        let _ = tokio::task::spawn_blocking(sandbox::shut_down).await;
+    }
     // Stopped on purpose: the next start must not read this run as a crash.
     api::reports::boot::mark("closed", "");
     plugins::stop();
@@ -1013,6 +1020,20 @@ mod tests {
         let on = serve.find(call).expect("inside serve");
         assert!(on < serve.find("axum::serve(listener").expect("serve listens"), "before the listener serves");
         assert!(on < serve.find("answer_launcher").expect("launcher calls"), "before launcher calls are answered");
+    }
+
+    #[test]
+    fn the_backend_gives_its_drive_letters_back_at_exit_and_takes_stale_ones_at_start() {
+        let source = include_str!("lib.rs");
+        let code = &source[..source.find("\nmod tests {").expect("the tests module")];
+        let serve = &code[code.find("pub async fn serve(").expect("serve")..];
+        let listening = serve.find("axum::serve(listener").expect("serve listens");
+        // A killed Ducky's letters: at start, off the async threads.
+        let stale = serve.find("spawn_blocking(sandbox::walls::drives::release_stale)").expect("stale letters at start");
+        assert!(serve.find("sandbox::start_up(&api)").unwrap() < stale && stale < listening);
+        // A normal stop: the programs end, then the letters are unmapped, even when the programs are slow.
+        let exit = serve.find("sandbox::shutdown()").expect("the sandbox shuts down with the backend");
+        assert!(listening < exit && exit < serve.find("spawn_blocking(sandbox::shut_down)").expect("the letters go anyway"));
     }
 
     #[test]

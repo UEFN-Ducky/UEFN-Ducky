@@ -901,6 +901,33 @@ mod tests {
         assert_eq!(ledger.all(), [row('T', tools, LIVE)]);
     }
 
+    #[test]
+    fn start_up_unmaps_a_gone_processs_letters_before_any_lease() {
+        // S: a killed Ducky's. T: the person's own `subst` (no row). U: a live Ducky's.
+        let (gone, own_subst, live) = (test_sbx(1, "a"), PathBuf::from(r"D:\Shared"), sbx("live"));
+        let rows = [row('S', gone.clone(), GONE), row('U', live.clone(), LIVE)];
+        let (drives, pc, ledger) = recorded_setup("STU", |pid| pid == LIVE, &[('S', gone), ('T', own_subst.clone()), ('U', live.clone())], &rows);
+        let mut state = drives.lock();
+        drives.release_stale(&mut state);
+        drop(state);
+        assert_eq!(pc.lock().unwrap().maps, BTreeMap::from([('T', own_subst), ('U', live.clone())]));
+        assert_eq!(ledger.all(), [row('U', live, LIVE)]);
+    }
+
+    #[test]
+    fn a_normal_exit_unmaps_every_letter_and_clears_the_record() {
+        let (drives, pc, ledger) = recorded_setup("ST", |_| false, &[], &[]);
+        // Released and idle: it stays mapped for the sandbox's next run.
+        drop(drives.lease(&sbx("a"), None, false).unwrap());
+        assert_eq!(pc.lock().unwrap().maps.get(&'S'), Some(&sbx("a")));
+        // Still held when the backend stops.
+        let _held = drives.lease(&sbx("b"), None, false).unwrap();
+        assert_eq!(ledger.all().len(), 2);
+        drives.release_all();
+        assert!(pc.lock().unwrap().maps.is_empty(), "nothing of Ducky's is left mapped");
+        assert!(ledger.all().is_empty(), "and nothing is recorded for a later start to clean");
+    }
+
     static LATER_ALIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
     #[test]
