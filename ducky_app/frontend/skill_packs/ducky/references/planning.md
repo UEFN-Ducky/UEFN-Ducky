@@ -113,6 +113,81 @@ These are the mistakes that cost whole rounds. Plan for them at the start.
 9. **A discovery round is named as one.** When a test round is expected to find defects,
    say so, pin its revision, and plan the next round; do not call it final testing.
 
+## Fewer reruns
+
+A rerun of a full test round costs hours and every tester's tokens. Plan so a round runs
+once per candidate, and only on a candidate that can pass.
+
+1. **A gate ladder, cheapest first.** A candidate climbs: compiles on every target →
+   unit tests → ONE thin live case per feature → the full round. A full round never starts
+   on a revision that failed a cheaper gate. Write the ladder into the candidate step.
+2. **Fix seats prove their own fix.** A fix step for a live failure lets its seat run the
+   ONE named case that failed, alone, on throwaway data. A fix that is "unproven until the
+   next round" is how a round gets repeated.
+3. **Batch fixes into candidates.** Testers are parked (`after` = the candidate step)
+   while fixes land. Never rerun a round for one fix.
+4. **Rerun what failed, not everything.** Tests run one case per invocation and write a
+   result file with case names. The next round runs the failed cases plus the cases the
+   fixes touched; the full set runs once, on the release candidate.
+5. **A tester names the cause, not the symptom.** A result line is the case, file:line,
+   the exact message, and the owner. "30 cases failed" produces a guess, and a guess
+   produces a second round.
+6. **One cause, one step.** Thirty failures with one cause are one fix step. Group the
+   failures by first error before adding steps.
+7. **Cache what every run rebuilds.** A cold build paid in every CI job (30 to 60 minutes)
+   is planned away in the first week: a build cache, or one build job whose output the
+   test jobs download.
+
+## Fewer tokens
+
+Every turn resends the whole chat. Tokens are spent by long-lived chats, rediscovery and
+big replies, not by the number of seats.
+
+1. **Short-lived seats.** A section is 4 to 8 steps of one kind of work. When it is done
+   the seat is done. New work of another kind gets a new seat with an empty context, not
+   a tenth step for a seat that has run for a day.
+2. **Steps that need no searching.** Every file path, function, message and notes path the
+   seat needs is in the step. A seat that must find its own starting point spends more
+   than the lead would have spent writing it down once.
+3. **Results in a fixed first line.** `RESULT: PASS|FAIL · <passed>/<ran> · <SHA> · causes:
+   <n> (<n> without a fix)`. The lead reads that line and opens the rest only on FAIL.
+   Evidence stays in files; notes link it.
+4. **The right model per section.** Running prewritten cases, mechanical edits and
+   workflow files go to a smaller model. Diagnosing an unknown cause, isolation rules and
+   design go to the largest. Write `Model:` in each section.
+5. **The lead's turns stay small.** Batch plan calls, read one section never the tree,
+   answer a completed step with one line when nothing changes, and start a fresh session
+   with a handoff at each checkpoint.
+6. **Nothing waits awake.** A seat with nothing to start is not seated yet. A tester whose
+   candidate is not built is parked with `after`, not polling.
+
+## Many seats at once, nested
+
+The number of seats that can work in parallel is set by how the FILES split, not by how
+many agents you can start.
+
+1. **Split by files first.** List the files the work touches and cut them into groups
+   that never overlap; each group is a seat. A file many steps need gets a first "Split:"
+   step that breaks it into modules, each with its own owner.
+2. **Publish the contracts in wave 0.** Types, tool names, file formats and test fixtures
+   that seats share are written and pushed first by one seat. Then every other seat builds
+   against the committed contract and nobody waits for a teammate's code.
+3. **Nest when one lead has more than about 7 seats.** The top lead owns areas (for
+   example Windows, Mac and Linux, VM, test harness, CI). Each area is a group with its
+   own lead and 3 to 5 seats. The top lead hears from area leads only; an area lead maps
+   its own test failures to its own fix steps. Create nested groups with
+   `ducky_group_create(name, parent_folder_id=...)`; `ducky_swarm_create` builds the tree.
+4. **Waves.** Seat only work that can start now. A section whose `after` is not met is
+   seated when it is, so no seat idles with a growing context.
+5. **Separate thinking seats from compiling seats.** Many seats can read and write at
+   once; only 2 or 3 can compile on one PC. Give compile-heavy checks to CI, or to one
+   "build" seat that runs them for the others in order.
+6. **One live runner per machine.** Live checks on a single PC are serial. One seat owns
+   that PC's live queue; fix seats hand it a case name instead of all running live cases
+   at once.
+7. **Balance.** A seat with more than twice the median work is split; a seat that would
+   only wait is merged into its neighbour.
+
 ## The tools, in the order you use them
 
 **Before you write anything (read first)**
