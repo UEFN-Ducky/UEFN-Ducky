@@ -113,6 +113,57 @@ These are the mistakes that cost whole rounds. Plan for them at the start.
 9. **A discovery round is named as one.** When a test round is expected to find defects,
    say so, pin its revision, and plan the next round; do not call it final testing.
 
+## The tools, in the order you use them
+
+**Before you write anything (read first)**
+
+| Tool | Use it for |
+|---|---|
+| `project_memory_list` then `project_memory_get(name)` | Lessons and decisions this project already has. Pull the entries whose description fits before planning. |
+| `skill_search("<what you need>")` | The skill section or tool for a kind of work you are about to plan. |
+| `workspace_search` (`output_mode="files"` first), `workspace_file_outline`, `workspace_read_file` | The code a step will change: real file paths, function names, line numbers for **Files** and **Why**. |
+| `workspace_git` (`log`, `show`, `grep`, `blame`) | What already changed, and the code at a given commit (`show <ref>:<path>`) when your checkout is behind. |
+| `ducky_list_plans`, `ducky_get_plan` | A plan this chat or project already has: extend it, never start a second one. |
+| `ducky_list_plan_templates`, `ducky_instantiate_plan_template(template_id)` | A saved shape that fits (try `verify-loop`). |
+| `ducky_list_duckies` | Which profiles exist, before you name a **Ducky:** per section. A team never creates a profile. |
+| `ducky_ask_user` | The person's own decisions, all in ONE card (up to 8 questions), before the plan depends on them. |
+
+**Writing the plan**
+
+| Tool | Use it for |
+|---|---|
+| `ducky_create_plan(title, overview, body_markdown, nodes)` | The plan. `overview` = 1 to 3 plain sentences; `body_markdown` = the description; `nodes` = a real JSON array `[{id, content, body_markdown, children}]`, never text pasted into `overview`. Set `after` and `assignee` afterwards with `ducky_plan_update_node` and read them back. Its reply lists `plan_review`: steps too big or too thin. Fix those before work starts. |
+| `ducky_plan_add_node(content, parent_id, kind, body_markdown, after, assignee, index)` | One more step or section (`kind="step"` or `"subplan"`; `index=0` puts it first). Adding needs no pause. |
+| `ducky_plan_update_node(node_id, ...)` | Any field of one step: `status`, `content`, `body_markdown`, `after`, `assignee`, `planned_assignee`. |
+| `ducky_plan_move_node(node_id, parent_id, index)` | Reorder, or move a step to another section. |
+| `ducky_plan_delete_node(node_id)` | Remove a step and its children. Prefer `status="cancelled"` with the reason when the step was real work that is no longer needed. |
+| `ducky_update_plan` | The plan's own title, overview or body; `status="finished"` with `reason` closes it. Use the node tools for steps. |
+| `ducky_create_plan_template` | Save a shape worth reusing, only when the person asks. |
+
+**Seating a team**
+
+| Tool | Use it for |
+|---|---|
+| `ducky_swarm_create(from_plan=true)` | Seat the whole plan in one call: one seat per section. The profile comes from the section's `**Ducky:**` line, the model from its `Model:` line. The preview lists **Files** overlaps between sections; fix them, then `confirm=true`. Never hand-chain group and spawn tools. |
+| `ducky_group_invite(group_id, ducky, name, model)` then `ducky_plan_update_node(section, assignee=<member chat id>)` | One more seat later. Add the section and its steps first, WITHOUT an assignee; assigning it is what starts the member. |
+| `ducky_group_members(group_id)` | Who is seated, and their chat ids. |
+| `ducky_recycle_member(conv_id)` | A member whose context is bloated: same chat, fresh session. |
+| `ducky_answer_question` | Answer a member's question card for the person, only after the person allowed it (`ducky_ask_user` id `answer_for_team`) and only what the plan or their words settle. |
+| `ducky_finish_team` | When the plan is done: shows each seat's commits and leftovers, then archives the members. |
+
+**Working the plan**
+
+| Tool | Use it for |
+|---|---|
+| `ducky_plan_update_node(node_id, status="in_progress")` | Before a step's first call. Tools that change things are refused until a step is in progress. |
+| `ducky_plan_update_node(node_id, status="completed", body_markdown=<original notes + result>)` | When Done when is met. The result goes in the notes: the command, the SHA, the counts, what is unproven. |
+| `ducky_plan_update_node(node_id, status="pending", after=[...])` | Park a step behind another (a test behind the next candidate, a blocked step behind its fix). |
+| `ducky_get_plan(section="<id, number or title>")` | Read one section and its notes. `outline=true` gives titles and status only. |
+| `workspace_read_file(".ducky/plans/<plan id>/notes/<step id>.md")` | A step's full notes when the plan reply cuts them short. |
+| `ducky_terminal_open` + `ducky_terminal_run` | The step's commands (tests, builds, git). Long runs: `background=true`. |
+| `sandbox_worktree(repo_path, commit)` | A clean checkout of main for your own changes; commit there, `git pull --rebase origin main`, `git push origin HEAD:main`. |
+| `project_memory_save` | A durable lesson the moment you learn it, so the next plan starts with it. |
+
 ## Leading the plan: tool traps
 
 - `body_markdown` REPLACES the notes. To add a result, send the original text plus yours.
