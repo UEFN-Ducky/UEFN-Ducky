@@ -175,12 +175,16 @@ impl Vm {
     // ponytail: one extra machine probe per call to see whether it was up; drop it once the engine reports a boot id.
     /// True when this call started the machine.
     fn ensure(&self) -> VmResult<bool> {
+        self.ensure_with(|engine| engine.ensure_ready())
+    }
+
+    fn ensure_with(&self, ready: impl FnOnce(&Arc<VmEngine>) -> VmResult<()>) -> VmResult<bool> {
         // Before the engine is asked for anything: on Linux nothing of Podman starts.
         if self.os == Os::Linux {
             return Err(no_containers_on_linux());
         }
         let was_ready = self.engine.state() == EngineState::Ready;
-        self.engine.ensure_ready()?;
+        ready(&self.engine)?;
         if !was_ready {
             self.boots.fetch_add(1, Ordering::SeqCst);
         }
@@ -218,8 +222,15 @@ impl Vm {
 
     /// The engine's rule for a command: set up or start it when needed (one start for every
     /// caller); the Mac's host block runs again only when this call started the machine.
-    fn wake_for_job(&self) -> VmResult<()> {
-        if self.ensure()? {
+    /// A job waits for a start, a check or a stop in flight ([`JOB_WAKE_WAIT`] at most) and
+    /// is not told to try again: its own timeout starts when its command does, after this.
+    /// A cancelled job stops waiting; a wake that fails answers its reason.
+    fn wake_for_job(&self, cancel: &Cancel) -> VmResult<()> {
+        let woke = self.ensure_with(|engine| engine.ensure_ready_for_job(JOB_WAKE_WAIT, &|| cancel.reason().is_none()));
+        if let Some(reason) = cancel.reason() {
+            return Err(VmError::Cancelled(reason));
+        }
+        if woke? {
             self.block_mac_host();
         }
         self.host_gate()
@@ -314,7 +325,7 @@ impl Storage for Vm {
                 refused @ EngineState::Refused { .. } => return Err(gate(&refused).unwrap_err()),
                 _ => {}
             }
-            self.wake_for_job()?;
+            self.wake_for_job(&Cancel::default())?;
             let _held = self.engine.hold();
             let removed = self.client.run(&["rmi".to_string(), image.to_string()], &[], Duration::from_secs(120), &Cancel::default())?;
             let said = String::from_utf8_lossy(&removed.stderr).trim().to_string();
@@ -592,7 +603,11 @@ impl Vm {
     fn job(&self, owner: &OwnerKey, job: &JobSpec, cancel: &Cancel) -> VmResult<JobResult> {
         let verb = if job.program == "service" { job.args.first().map(String::as_str) } else { None };
         let jobs = match (job.program.as_str(), verb) {
-            ("podman", _) => vec![job.clone()],
+            ("podman", _) => {
+                // Before the wake: a bad request never starts the machine or waits for it.
+                job.validate()?;
+                vec![job.clone()]
+            }
             ("service", Some("cluster-start" | "transfer")) => {
                 job.validate()?;
                 Vec::new()
@@ -605,7 +620,7 @@ impl Vm {
             refused @ EngineState::Refused { .. } => return Err(gate(&refused).unwrap_err()),
             _ => {}
         }
-        self.wake_for_job()?;
+        self.wake_for_job(cancel)?;
         let _held = self.engine.hold();
         match verb {
             Some("cluster-start") => {
@@ -647,6 +662,10 @@ impl Commands for Vm {
 impl Capacity for Vm {}
 impl Recovery for Vm {}
 impl Installer for Vm {}
+
+/// How long a job waits for the machine to wake (a stop in flight, then the start) before it
+/// is told to try again. A wake took 52 to 75 s on a Windows PC (S9.3, Dec 2026).
+pub const JOB_WAKE_WAIT: Duration = Duration::from_secs(300);
 
 static VM: OnceLock<Arc<Vm>> = OnceLock::new();
 
@@ -1569,24 +1588,24 @@ mod tests {
     async fn a_machine_that_can_dial_the_pc_is_not_ready() {
         for os in [Os::Windows, Os::MacOs] {
             let (vm, _fake) = running(os);
-            assert_eq!(vm.wake_for_job(), Ok(()), "no answer yet and nobody to ask: as before");
+            assert_eq!(vm.wake_for_job(&Cancel::default()), Ok(()), "no answer yet and nobody to ask: as before");
             vm.record_safety(&json!({"host_blocked": false, "host_block": "the PC's addresses are not blocked from the VM: 0 of 8 rules are loaded"}));
             let shared: Box<dyn Engine> = Box::new(Arc::clone(&vm));
-            for refused in [vm.host_gate(), vm.wake_for_job(), shared.run(&OperationKey("gate".into()), &owner(), &podman_job(&["version"])).map(|_| ())] {
+            for refused in [vm.host_gate(), vm.wake_for_job(&Cancel::default()), shared.run(&OperationKey("gate".into()), &owner(), &podman_job(&["version"])).map(|_| ())] {
                 match refused {
                     Err(VmError::Refused { reason, .. }) => assert!(reason.contains("not ready") && reason.contains("0 of 8 rules"), "{reason}"),
                     other => panic!("{os:?}: a job ran in a machine that can dial the PC: {other:?}"),
                 }
             }
             vm.record_safety(&json!({"host_blocked": true}));
-            assert_eq!(vm.wake_for_job(), Ok(()));
+            assert_eq!(vm.wake_for_job(&Cancel::default()), Ok(()));
         }
         // Windows, left running by an earlier run: asked once, and its answer decides.
         let (engine, fake) = engine::tests::engine(Duration::ZERO, Duration::from_secs(10));
         *fake.state.lock().unwrap() = (true, true);
         let mut vm = Vm::with_client(engine, Os::Windows, Arc::new(FakeClient::default()));
         Arc::get_mut(&mut vm).unwrap().reblock = Some(|| json!({"host_blocked": false, "host_block": "nft said no"}));
-        assert!(matches!(vm.wake_for_job(), Err(VmError::Refused { reason, .. }) if reason.contains("nft said no")));
+        assert!(matches!(vm.wake_for_job(&Cancel::default()), Err(VmError::Refused { reason, .. }) if reason.contains("nft said no")));
         assert!(matches!(vm.ready_with(no_block).await, Err(VmError::Refused { .. })));
     }
 
@@ -1600,7 +1619,7 @@ mod tests {
         // A machine that would be ready, were it asked: it never is.
         let (vm, fake) = running(Os::Linux);
         assert_eq!(vm.host_gate(), refused.clone());
-        assert_eq!(vm.wake_for_job(), refused.clone());
+        assert_eq!(vm.wake_for_job(&Cancel::default()), refused.clone());
         assert_eq!(vm.ready_blocking(), refused.clone());
         // Each job kind goes through the one `run`: a box or run-image (`podman run`), a build,
         // an image pull or load, a stack or kube step (`service …`), a cluster start, a transfer.
@@ -1933,6 +1952,72 @@ mod tests {
         *fake.state.lock().unwrap() = machine;
         let client = Arc::new(FakeClient::default());
         (Vm::with_client(engine, Os::Windows, client.clone()), fake, client)
+    }
+
+    /// A stopped machine that takes `wake` to start; the engine's own patience is 30 ms.
+    fn asleep(wake: Duration) -> (Arc<Vm>, Arc<FakeDriver>, Arc<FakeClient>) {
+        let (engine, fake) = engine::tests::engine(Duration::ZERO, Duration::from_millis(30));
+        *fake.state.lock().unwrap() = (true, false);
+        *fake.slow_power.lock().unwrap() = wake;
+        let client = Arc::new(FakeClient::default());
+        (Vm::with_client(engine, Os::Windows, client.clone()), fake, client)
+    }
+
+    #[test]
+    fn a_job_sent_to_a_sleeping_vm_waits_for_the_wake_and_runs() {
+        let (vm, fake, client) = asleep(Duration::from_millis(400));
+        // Longer than the engine's patience: it used to answer "Starting the sandbox VM. Try again shortly."
+        let ran = vm.run(&OperationKey("wake-1".into()), &owner(), &podman_job(&["version"])).unwrap();
+        assert_eq!(ran.exit_code, 0);
+        assert_eq!((fake.starts.load(Ordering::SeqCst), client.calls.lock().unwrap().len()), (1, 1));
+        // A delete wakes the same way (the image claim's `rmi`).
+        let (vm, _fake, _client) = asleep(Duration::from_millis(400));
+        assert_eq!(vm.wake_for_job(&Cancel::default()), Ok(()));
+    }
+
+    #[test]
+    fn a_wake_that_fails_refuses_the_job_with_its_reason() {
+        let (vm, fake, client) = asleep(Duration::from_millis(200));
+        *fake.start_fails.lock().unwrap() = Some("WSL would not start".into());
+        match vm.run(&OperationKey("wake-2".into()), &owner(), &podman_job(&["version"])) {
+            Err(VmError::Refused { reason, .. }) => assert_eq!(reason, "WSL would not start"),
+            other => panic!("{other:?}"),
+        }
+        assert!(client.calls.lock().unwrap().is_empty(), "nothing ran");
+    }
+
+    #[test]
+    fn the_wake_is_not_counted_against_the_jobs_timeout() {
+        // The job may run 150 ms; the wake before it takes 500 ms.
+        let (vm, _fake, client) = asleep(Duration::from_millis(500));
+        let mut quick = podman_job(&["version"]);
+        quick.timeout = Duration::from_millis(150);
+        assert_eq!(vm.run(&OperationKey("wake-3".into()), &owner(), &quick).map(|r| r.exit_code), Ok(0), "a job that ends in time is not timed out by the wake");
+        // A job that hangs gets its whole own time after the wake, then stops.
+        let (vm, _fake, client_hung) = asleep(Duration::from_millis(500));
+        client_hung.hang.store(true, Ordering::SeqCst);
+        let asked = Instant::now();
+        assert_eq!(vm.run(&OperationKey("wake-4".into()), &owner(), &quick), Err(VmError::TimedOut { after: Duration::from_millis(150) }));
+        assert!(asked.elapsed() >= Duration::from_millis(600), "wake, then the job's own time: {:?}", asked.elapsed());
+        assert_eq!((client.calls.lock().unwrap().len(), client_hung.calls.lock().unwrap().len()), (1, 1));
+    }
+
+    #[test]
+    fn a_cancelled_job_stops_waiting_for_the_wake() {
+        let (vm, _fake, client) = asleep(Duration::from_secs(3));
+        let op = OperationKey("wake-5".into());
+        let runner = {
+            let (vm, op) = (Arc::clone(&vm), op.clone());
+            std::thread::spawn(move || vm.run(&op, &owner(), &podman_job(&["version"])))
+        };
+        let asked = Instant::now();
+        while vm.cancel(&op, CancelReason::ByCaller).is_err() {
+            assert!(asked.elapsed() < Duration::from_secs(5), "the job never registered");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(runner.join().unwrap(), Err(VmError::Cancelled(CancelReason::ByCaller)));
+        assert!(asked.elapsed() < Duration::from_secs(2), "{:?}", asked.elapsed());
+        assert!(client.calls.lock().unwrap().is_empty());
     }
 
     fn podman_job(args: &[&str]) -> JobSpec {

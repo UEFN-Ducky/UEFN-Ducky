@@ -32,6 +32,8 @@ pub const SETUP_LIMIT: Duration = Duration::from_secs(900);
 const MAC_SETUP_LIMIT: Duration = Duration::from_secs(2400);
 /// How long a caller waits for setup or start before it is told to come back.
 pub const PATIENCE: Duration = Duration::from_secs(10);
+/// How often a waiting caller looks whether it should go on waiting.
+const WAIT_SLICE: Duration = Duration::from_millis(250);
 
 pub const SETTING_UP: &str = "Setting up the sandbox VM (first time, a few minutes). Try again shortly.";
 pub const STARTING: &str = "Starting the sandbox VM. Try again shortly.";
@@ -990,22 +992,40 @@ impl VmEngine {
     /// within the patience (10 s); past it the job goes on and the caller hears why to come
     /// back.
     pub fn ensure_ready(self: &Arc<Self>) -> VmResult<()> {
-        let deadline = Instant::now() + self.patience;
+        self.ready_within(Duration::ZERO, &|| true)
+    }
+
+    /// [`VmEngine::ensure_ready`] for a job: a start, a check or a stop in flight is waited
+    /// out for up to `wake` (a stop, then the start after it), so the job runs instead of
+    /// being told to come back. A first set-up takes minutes and still answers within the
+    /// patience. `go_on` false (the job was cancelled) ends the wait. A start that fails
+    /// answers its own reason.
+    pub fn ensure_ready_for_job(self: &Arc<Self>, wake: Duration, go_on: &dyn Fn() -> bool) -> VmResult<()> {
+        self.ready_within(wake, go_on)
+    }
+
+    fn ready_within(self: &Arc<Self>, wake: Duration, go_on: &dyn Fn() -> bool) -> VmResult<()> {
+        let started = Instant::now();
+        let (short, long) = (started + self.patience, started + self.patience.max(wake));
         let mut ran_one = false;
         let mut w = self.work.lock().unwrap_or_else(|p| p.into_inner());
         loop {
             if let Some(job) = w.job {
                 let round = w.round;
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
+                let until = if job == Job::SettingUp { short } else { long };
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() || !go_on() {
                     return Err(self.busy(job));
                 }
-                let (g, _) = self.done.wait_timeout_while(w, left, |w| w.round == round).unwrap_or_else(|p| p.into_inner());
+                // In slices, so a cancelled job is not held to the end of the wait.
+                let (g, _) = self.done.wait_timeout_while(w, left.min(WAIT_SLICE), |w| w.round == round).unwrap_or_else(|p| p.into_inner());
                 w = g;
                 if w.round == round {
-                    return Err(self.busy(job));
+                    continue;
                 }
-                if job != Job::Checking {
+                // A set-up or start that ended: its failure is this caller's answer. A stop that
+                // ended is neither: the machine is looked at again and started.
+                if matches!(job, Job::SettingUp | Job::Starting) {
                     w.last.clone()?;
                     ran_one = true;
                 }
@@ -1422,6 +1442,10 @@ pub(crate) mod tests {
         pub probes: AtomicU32,
         pub ps_asked: AtomicU32,
         pub slow: Duration,
+        /// How long a start and a stop take.
+        pub slow_power: Mutex<Duration>,
+        /// A start that fails with this reason.
+        pub start_fails: Mutex<Option<String>>,
         pub state: Mutex<(bool, bool)>, // (exists, running)
         /// `podman ps --format json` answer.
         pub ps: Mutex<String>,
@@ -1479,11 +1503,18 @@ pub(crate) mod tests {
         }
         fn start(&self) -> VmResult<()> {
             self.starts.fetch_add(1, Ordering::SeqCst);
+            let slow = *self.slow_power.lock().unwrap();
+            std::thread::sleep(slow);
+            if let Some(reason) = self.start_fails.lock().unwrap().clone() {
+                return Err(VmError::Refused { reason, fix: "f".into() });
+            }
             self.state.lock().unwrap().1 = true;
             Ok(())
         }
         fn stop(&self) -> VmResult<()> {
             self.stops.fetch_add(1, Ordering::SeqCst);
+            let slow = *self.slow_power.lock().unwrap();
+            std::thread::sleep(slow);
             self.state.lock().unwrap().1 = false;
             Ok(())
         }
@@ -1705,6 +1736,66 @@ pub(crate) mod tests {
         assert_eq!(fake.starts.load(Ordering::SeqCst), 0, "set-up already started it");
         assert_eq!(e.ensure_ready(), Ok(()));
         assert_eq!(fake.set_up.load(Ordering::SeqCst), 1);
+    }
+
+    /// A stopped machine whose start and stop take `power`; callers have 30 ms of patience.
+    fn slow_power(power: Duration) -> (Arc<VmEngine>, Arc<FakeDriver>) {
+        let (e, fake) = engine(Duration::ZERO, Duration::from_millis(30));
+        no_inventory(&e);
+        *fake.state.lock().unwrap() = (true, false);
+        *fake.slow_power.lock().unwrap() = power;
+        (e, fake)
+    }
+
+    #[test]
+    fn a_job_waits_for_the_wake_and_a_plain_caller_is_still_told_to_come_back() {
+        let (e, fake) = slow_power(Duration::from_millis(400));
+        // A plain caller (the Sandbox tab) keeps its short answer.
+        assert!(matches!(e.ensure_ready(), Err(VmError::Refused { reason, .. }) if reason == STARTING));
+        // A job joins that same start and runs when it ends.
+        assert_eq!(e.ensure_ready_for_job(Duration::from_secs(20), &|| true), Ok(()));
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 1, "one start for both callers");
+        // The wait is bounded: past it the job hears the same come-back answer.
+        let (e, _fake) = slow_power(Duration::from_millis(600));
+        assert!(matches!(e.ensure_ready_for_job(Duration::from_millis(100), &|| true), Err(VmError::Refused { reason, fix }) if reason == STARTING && fix == TRY_AGAIN));
+        // A cancelled job stops waiting within a slice, long before the start ends.
+        let (e, _fake) = slow_power(Duration::from_secs(3));
+        let asked = Instant::now();
+        assert!(matches!(e.ensure_ready_for_job(Duration::from_secs(20), &|| asked.elapsed() < Duration::from_millis(100)), Err(VmError::Refused { .. })));
+        assert!(asked.elapsed() < Duration::from_secs(2), "{:?}", asked.elapsed());
+    }
+
+    #[test]
+    fn a_job_hears_why_the_wake_failed() {
+        let (e, fake) = slow_power(Duration::from_millis(200));
+        *fake.start_fails.lock().unwrap() = Some("WSL would not start".into());
+        match e.ensure_ready_for_job(Duration::from_secs(20), &|| true) {
+            Err(VmError::Refused { reason, .. }) => assert_eq!(reason, "WSL would not start"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 1, "a failed start is not tried again by the same job");
+    }
+
+    #[test]
+    fn a_job_sent_during_a_stop_waits_for_it_and_wakes_the_machine() {
+        let (e, fake) = slow_power(Duration::from_millis(300));
+        *fake.state.lock().unwrap() = (true, true);
+        assert_eq!(e.ensure_ready(), Ok(()));
+        let stopper = {
+            let e = Arc::clone(&e);
+            std::thread::spawn(move || e.stop_now())
+        };
+        // Wait until the stop holds the engine.
+        let asked = Instant::now();
+        while e.work.lock().unwrap().job != Some(Job::Stopping) {
+            assert!(asked.elapsed() < Duration::from_secs(5), "the stop never began");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(e.ensure_ready(), Err(VmError::Refused { reason, .. }) if reason == STOPPING), "a plain caller comes back");
+        assert_eq!(e.ensure_ready_for_job(Duration::from_secs(20), &|| true), Ok(()), "never 'did not come up' after a stop");
+        assert!(stopper.join().unwrap(), "the stop itself finished");
+        assert_eq!((fake.stops.load(Ordering::SeqCst), fake.starts.load(Ordering::SeqCst)), (1, 1));
+        assert_eq!(e.state(), EngineState::Ready);
     }
 
     #[test]

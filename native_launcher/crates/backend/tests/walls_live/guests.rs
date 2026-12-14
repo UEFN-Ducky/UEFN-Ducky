@@ -192,7 +192,8 @@ impl Owned {
     fn run_as(&self, op: OperationKey, job: JobSpec) -> VmResult<JobResult> {
         let (engine, owner) = (self.engine.clone(), self.owner.clone());
         let what = format!("guest job `{} {}`", job.program, job.args.join(" ").chars().take(80).collect::<String>());
-        within(job.timeout + CALL_GRACE, &what, move || engine.run(&op, &owner, &job))
+        // The product makes a job wait for a sleeping VM to wake, outside the job's own timeout.
+        within(job.timeout + CALL_GRACE + vm::JOB_WAKE_WAIT, &what, move || engine.run(&op, &owner, &job))
     }
     fn run(&self, step: &str, job: JobSpec) -> VmResult<JobResult> {
         self.run_as(self.op(step), job)
@@ -430,6 +431,10 @@ fn check_transfer(o: &Owned) -> Result<String, String> {
 
 /// A job past its timeout is stopped well before its own end, and the next job runs.
 fn check_timeout(o: &Owned) -> Result<String, String> {
+    // Awake first: a wake (about a minute from asleep) is not part of the job's 3 s.
+    let asked = Instant::now();
+    ok_out(o.in_box("awake", &[], &["true"], JOB)).map_err(|e| format!("the guest did not run a job before the timeout check: {e}"))?;
+    let woke = asked.elapsed();
     let started = Instant::now();
     match o.in_box("timeout", &[], &["sleep", "120"], Duration::from_secs(3)) {
         Err(VmError::TimedOut { .. } | VmError::Cancelled(_)) => {}
@@ -441,7 +446,7 @@ fn check_timeout(o: &Owned) -> Result<String, String> {
         return Err(format!("the timed-out job took {took:?} to stop"));
     }
     ok_out(o.in_box("after-timeout", &[], &["true"], JOB)).map_err(|e| format!("the guest is stuck after a timeout: {e}"))?;
-    Ok(format!("stopped after {took:?}"))
+    Ok(format!("stopped after {took:?} (the job before it, wake included, took {woke:?})"))
 }
 
 /// The same operation key twice answers once; a new key runs again.
