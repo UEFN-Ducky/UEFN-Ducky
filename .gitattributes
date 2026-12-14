@@ -1,6 +1,10 @@
 # Normalize text to LF in the repo; let Git pick per-platform working-tree endings.
 * text=auto
 
+# The Rust tests scan their own sources and embedded files (include_str!) for "\n",
+# and embedded scripts and lima.yaml reach Linux guests as checked out: LF on every OS.
+native_launcher/** text=auto eol=lf
+
 # Windows scripts always check out with CRLF.
 *.ps1 text eol=crlf
 *.bat text eol=crlf
