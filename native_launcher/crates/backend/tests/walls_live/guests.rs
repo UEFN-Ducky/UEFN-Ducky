@@ -5,6 +5,8 @@
 //!
 //! - Live cases are `#[ignore]`, skip on hosts [`hosts_for`] doesn't list, and drive the
 //!   production engine (`vm::production()`). An unset engine fails the case; it never skips.
+//!   The two `refused_or_vm_` cases are the exception: on a PC where the VM was never set up
+//!   they prove the product's refusal instead ([`check_no_engine`]).
 //! - The engine runs `podman` and `service` jobs only, so every guest command runs in a
 //!   container: `podman run --rm --name <case's own> <image> …`. The image is S6.9's box
 //!   image (`vm::image::ensure_box_image`: bash, curl, git, netcat-openbsd, procps), or
@@ -95,15 +97,18 @@ fn alone() -> RwLockWriteGuard<'static, ()> {
     GUEST.write().unwrap_or_else(|p| p.into_inner())
 }
 
-fn live_engine() -> Arc<dyn Engine> {
-    Arc::from(vm::production().expect("walls-live: vm::production() is None: Ducky's Linux VM is not set up on this PC, and the guest cases need it"))
+/// The product's engine, or `None` on a PC where Ducky's Linux VM was never set up.
+fn live_engine() -> Option<Arc<dyn Engine>> {
+    vm::production().map(Arc::from)
 }
 
 /// The engine for `case` when this host runs it and can run a guest, or `None` (skip,
 /// reason printed).
 fn guest_or_skip(case: &str) -> Option<Arc<dyn Engine>> {
     support::host_or_skip(hosts_for(case))?;
-    let engine = live_engine();
+    let Some(engine) = live_engine() else {
+        panic!("walls-live: guests::{case} needs a guest, and Ducky's Linux VM is not set up on this PC (vm::production() is None). Set it up in the Sandbox tab; only the refused_or_vm cases run without it");
+    };
     match engine.state() {
         EngineState::Refused { reason, fix } if std::env::var_os("WALLS_LIVE_REQUIRE_VM").is_none() => {
             eprintln!("walls-live: skipped, this PC can't run Ducky's VM: {reason} (fix: {fix})");
@@ -275,13 +280,18 @@ fn vm_req(engine: &dyn Engine) -> VmReq {
 /// The level a walled run gets here. `force` fails the native probe, as
 /// `DUCKY_SANDBOX_WALLS=vm` does.
 fn live_level(engine: &dyn Engine, root: &DataRoot, force: bool) -> Level {
+    level_with(vm_req(engine), root, force)
+}
+
+/// [`live_level`] from what the VM fallback can count on.
+fn level_with(vm: VmReq, root: &DataRoot, force: bool) -> Level {
     let os = Os::host().expect("walls-live: Ducky has walls on this OS");
     let native = if force {
         Err("forced to the VM by DUCKY_SANDBOX_WALLS=vm".to_string())
     } else {
         walls::adapter_for(os).and_then(|a| a.probe(&probe_policy(root)))
     };
-    walls::select(true, &Probe { os, native, vm: vm_req(engine) })
+    walls::select(true, &Probe { os, native, vm })
 }
 
 fn forced_by_env() -> bool {
@@ -601,6 +611,33 @@ fn check_never_unwalled(o: &Owned, root: &DataRoot, force: bool) -> Result<Strin
         Level::Vm => check_guest_backend(o),
         Level::Missing(fix) if fix.contains("To fix:") => Ok(format!("refused: {fix}")),
         Level::Missing(fix) => Err(format!("refused without a fix: {fix}")),
+    }
+}
+
+/// On a PC where Ducky's VM was never set up there is no engine to ask. The product's answer
+/// is the level it picks from `vm::req_from(None)` (what `vm::level_check` reads there):
+/// native walls, or a refusal whose fix names the VM set-up, and a start at that level is
+/// refused with the same words. Never the VM, never unwalled.
+fn check_no_engine(root: &DataRoot, force: bool) -> Result<String, String> {
+    let req = vm::req_from(None);
+    if req.holds() {
+        return Err(format!("no VM is set up on this PC, yet its requirements hold: {req:?}"));
+    }
+    match level_with(req, root, force) {
+        Level::Off => Err("walls on, yet the level is Off".into()),
+        Level::Vm => Err("no VM is set up on this PC, yet the level is Vm".into()),
+        Level::Native if force => Err("forced to the VM, yet the level is Native".into()),
+        Level::Native => Ok("native walls hold here; no VM is set up or needed".into()),
+        Level::Missing(fix) if fix.contains("To fix:") && fix.contains("install Ducky's Linux VM") => {
+            let never = |_: &str| Err::<walls::Policy, String>("a refused start never reads its rules".into());
+            match walls::wrapper::wrapped_for(Path::new("walls-live-never-started"), &["walls-live-never-started".into()], "walls-live-refusal", &walls::level::Level::Missing(fix.clone()), never) {
+                Err(why) if why == fix => Ok(format!("refused, no VM is set up: {fix}")),
+                Err(why) => Err(format!("the start was refused with other words than the level's fix: {why}")),
+                Ok(Some(_)) => Err("the product wrapped a start it has no walls for".into()),
+                Ok(None) => Err("the product would start the program unwalled".into()),
+            }
+        }
+        Level::Missing(fix) => Err(format!("refused without naming the VM set-up: {fix}")),
     }
 }
 
@@ -946,10 +983,13 @@ fn refused_or_vm_never_runs_unwalled() {
     if support::host_or_skip(hosts_for("refused_or_vm_never_runs_unwalled")).is_none() {
         return;
     }
-    let engine = live_engine();
     let _g = shared();
     let root = root("refused-or-vm");
-    pass("refused_or_vm_never_runs_unwalled", check_never_unwalled(&Owned::new(&engine, "unwalled"), &root, forced_by_env()));
+    let r = match live_engine() {
+        Some(engine) => check_never_unwalled(&Owned::new(&engine, "unwalled"), &root, forced_by_env()),
+        None => check_no_engine(&root, forced_by_env()),
+    };
+    pass("refused_or_vm_never_runs_unwalled", r);
 }
 
 #[test]
@@ -958,7 +998,10 @@ fn refused_or_vm_refusal_names_the_fix() {
     if support::host_or_skip(hosts_for("refused_or_vm_refusal_names_the_fix")).is_none() {
         return;
     }
-    let engine = live_engine();
+    let Some(engine) = live_engine() else {
+        // No VM was ever set up: a run forced off the native walls is refused with the fix.
+        return pass("refused_or_vm_refusal_names_the_fix", check_no_engine(&root("refusal"), true));
+    };
     if !matches!(engine.state(), EngineState::Refused { .. }) {
         eprintln!("walls-live: skipped, this PC can run Ducky's VM ({:?}); the refused path runs where virtualization is off", engine.state());
         return;
@@ -1183,6 +1226,17 @@ mod checks {
         for stale in [FakeEngine::stale(), FakeEngine::new(EngineState::Absent, Vec::new())] {
             assert!(matches!(live_level(&stale, &root, true), Level::Missing(fix) if fix.contains("To fix:")));
         }
+    }
+
+    #[test]
+    fn a_pc_with_no_vm_set_up_proves_the_refusal() {
+        let root = DataRoot::new("no-engine-check").unwrap();
+        let forced = check_no_engine(&root, true).unwrap();
+        assert!(forced.starts_with("refused") && forced.contains("install Ducky's Linux VM"), "{forced}");
+        // Unforced it is this host's own answer: native walls, or the same refusal. Never the VM.
+        let here = check_no_engine(&root, false).unwrap();
+        assert!(here.starts_with("native walls") || here.contains("install Ducky's Linux VM"), "{here}");
+        assert_eq!(level_with(VmReq { virtualization: true, installed: true, image: true }, &root, true), Level::Vm, "only a VM that is set up stands in");
     }
 
     #[test]

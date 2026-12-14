@@ -111,9 +111,23 @@ fn user_sid() -> Option<&'static str> {
     .as_deref()
 }
 
-/// Inheritance off, full control for `sid` and SYSTEM only (no admin needed for the owner).
+/// Inheritance off, full control for `sid` and SYSTEM only (no admin needed for the owner),
+/// then `sid` as the owner: what an elevated administrator creates belongs to
+/// `BUILTIN\Administrators`, and this folder must be the user's own.
 fn grant_owner_only(dir: &Path, sid: &str) -> Result<(), String> {
-    run(system32("icacls.exe").arg(dir).args(["/inheritance:r", "/grant:r", &format!("*{sid}:(OI)(CI)F"), &format!("*{SYSTEM_SID}:(OI)(CI)F")])).map(drop)
+    run(system32("icacls.exe").arg(dir).args(["/inheritance:r", "/grant:r", &format!("*{sid}:(OI)(CI)F"), &format!("*{SYSTEM_SID}:(OI)(CI)F")]))?;
+    // Its failure is not the answer: `secure_base` reads the owner back and judges that.
+    let _ = run(system32("icacls.exe").arg(dir).args(["/setowner", &format!("*{sid}")]));
+    Ok(())
+}
+
+/// The two-letter name Windows' SDDL text uses for `sid` on this PC, if it has one (`LA` for
+/// the built-in Administrator account), asked of Windows itself.
+fn sddl_short_name(sid: &str) -> Option<String> {
+    let script = format!("(New-Object System.Security.AccessControl.RawSecurityDescriptor('O:{sid}')).GetSddlForm('Owner')");
+    let text = run(system32(r"WindowsPowerShell\v1.0\powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &script])).ok()?;
+    let name = text.trim().strip_prefix("O:")?;
+    (name.len() == 2 && name.bytes().all(|byte| byte.is_ascii_uppercase())).then(|| name.to_string())
 }
 
 fn read_sddl(dir: &Path) -> Result<String, String> {
@@ -122,13 +136,15 @@ fn read_sddl(dir: &Path) -> Result<String, String> {
 }
 
 /// The SDDL says: owned by `sid`, inheritance off (`D:P`), and every allow entry is `sid` or SYSTEM.
-fn owner_only(sddl: &str, sid: &str) -> bool {
+/// `short` is SDDL's own two-letter name for `sid` ([`sddl_short_name`]), when it has one.
+fn owner_only(sddl: &str, sid: &str, short: Option<&str>) -> bool {
     let Some(rest) = sddl.trim().strip_prefix("O:") else { return false };
     let end = ["G:", "D:", "S:"].iter().filter_map(|tag| rest.find(tag)).min().unwrap_or(rest.len());
     let Some(dacl) = rest.find("D:").map(|at| &rest[at + 2..]) else { return false };
     let flags = &dacl[..dacl.find('(').unwrap_or(dacl.len())];
-    let ours = |who: &str| who == sid || who == SYSTEM_SID || who == "SY";
-    rest[..end] == *sid
+    let me = |who: &str| who == sid || short == Some(who);
+    let ours = |who: &str| me(who) || who == SYSTEM_SID || who == "SY";
+    me(&rest[..end])
         && flags.contains('P')
         && dacl.split('(').skip(1).all(|ace| {
             let fields: Vec<&str> = ace.trim_end_matches([')', ' ']).split(';').collect();
@@ -139,14 +155,21 @@ fn owner_only(sddl: &str, sid: &str) -> bool {
 
 /// Make `base` owner-only, or refuse a folder that already exists with another owner or an
 /// entry for anyone else: another user could have pre-created it.
-fn secure_base(base: &Path, sid: &str, read: &dyn Fn(&Path) -> Result<String, String>, grant: &dyn Fn(&Path, &str) -> Result<(), String>) -> Result<(), String> {
+fn secure_base(
+    base: &Path,
+    sid: &str,
+    short: &dyn Fn(&str) -> Option<String>,
+    read: &dyn Fn(&Path) -> Result<String, String>,
+    grant: &dyn Fn(&Path, &str) -> Result<(), String>,
+) -> Result<(), String> {
     if !base.exists() {
         std::fs::create_dir_all(base).map_err(|error| format!("Couldn't create the sandbox folder {}: {error}", base.display()))?;
         grant(base, sid)?;
     }
     // Read back either way: a folder someone else made first keeps its owner and entries.
     match read(base) {
-        Ok(sddl) if owner_only(&sddl, sid) => Ok(()),
+        // The short name is asked for only when the plain SID is not what the text shows.
+        Ok(sddl) if owner_only(&sddl, sid, None) || short(sid).is_some_and(|name| owner_only(&sddl, sid, Some(&name))) => Ok(()),
         _ => Err(format!(
             "The sandbox folder {} belongs to someone else or lets other people in, so Ducky won't use it. Delete that folder (as an administrator) and try again.",
             base.display()
@@ -162,7 +185,7 @@ pub fn ensure_root() -> Result<PathBuf, String> {
         CHECKED
             .get_or_init(|| {
                 let sid = user_sid().ok_or("Couldn't read this Windows user's id, so the sandbox folder can't be made private.")?;
-                secure_base(&base(), sid, &read_sddl, &grant_owner_only)?;
+                secure_base(&base(), sid, &sddl_short_name, &read_sddl, &grant_owner_only)?;
                 move_legacy_shared();
                 Ok(())
             })
@@ -1067,12 +1090,13 @@ pub(super) mod tests {
     fn a_foreign_owner_is_refused() {
         let me = "S-1-5-21-1-2-3-1001";
         let mine = format!("O:{me}G:{me}D:P(A;OICI;FA;;;{me})(A;OICI;FA;;;SY)");
-        assert!(owner_only(&mine, me));
-        assert!(!owner_only(&format!("O:S-1-5-21-9-9-9-1002G:{me}D:P(A;OICI;FA;;;{me})"), me), "another owner");
-        assert!(!owner_only(&format!("O:BAD:P(A;OICI;FA;;;{me})"), me), "administrators own it");
-        assert!(!owner_only(&format!("O:{me}D:P(A;OICI;FA;;;{me})(A;OICI;0x1200a9;;;BU)"), me), "Users may read");
-        assert!(!owner_only(&format!("O:{me}D:(A;OICI;FA;;;{me})"), me), "inheritance still on");
-        assert!(owner_only(&format!("O:{me}D:P(D;OICI;FA;;;WD)(A;OICI;FA;;;{me})"), me), "a deny entry only takes away");
+        assert!(owner_only(&mine, me, None));
+        assert!(!owner_only(&format!("O:S-1-5-21-9-9-9-1002G:{me}D:P(A;OICI;FA;;;{me})"), me, None), "another owner");
+        assert!(!owner_only(&format!("O:BAD:P(A;OICI;FA;;;{me})"), me, None), "administrators own it");
+        assert!(!owner_only(&format!("O:{me}D:P(A;OICI;FA;;;{me})(A;OICI;0x1200a9;;;BU)"), me, None), "Users may read");
+        assert!(!owner_only(&format!("O:{me}D:(A;OICI;FA;;;{me})"), me, None), "inheritance still on");
+        assert!(owner_only(&format!("O:{me}D:P(D;OICI;FA;;;WD)(A;OICI;FA;;;{me})"), me, None), "a deny entry only takes away");
+        let no_short = |_: &str| -> Option<String> { None };
 
         let base = temp_base("acl");
         std::fs::create_dir_all(&base).unwrap();
@@ -1082,16 +1106,68 @@ pub(super) mod tests {
             Ok(())
         };
         let foreign = |_: &Path| -> Result<String, String> { Ok(format!("O:S-1-5-21-9-9-9-1002D:P(A;OICI;FA;;;S-1-5-21-9-9-9-1002)(A;OICI;FA;;;{me})")) };
-        let refused = secure_base(&base, me, &foreign, &grant).unwrap_err();
+        let refused = secure_base(&base, me, &no_short, &foreign, &grant).unwrap_err();
         assert!(refused.contains(&base.display().to_string()), "{refused}");
         assert!(!granted.get(), "a folder someone else made is never taken over");
         let ours = |_: &Path| -> Result<String, String> { Ok(mine.clone()) };
-        assert!(secure_base(&base, me, &ours, &grant).is_ok());
+        assert!(secure_base(&base, me, &no_short, &ours, &grant).is_ok());
 
         let fresh = base.join("new");
-        assert!(secure_base(&fresh, me, &ours, &grant).is_ok());
+        assert!(secure_base(&fresh, me, &no_short, &ours, &grant).is_ok());
         assert!(granted.get() && fresh.is_dir(), "a new folder is made owner-only");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The built-in Administrator (GitHub's Windows runners): SDDL text calls that account `LA`.
+    #[test]
+    fn the_owner_rule_knows_this_users_short_name_and_nobody_elses() {
+        let me = "S-1-5-21-1-2-3-500";
+        let la = Some("LA");
+        let mine = "O:LAG:S-1-5-21-1-2-3-513D:P(A;OICI;FA;;;LA)(A;OICI;FA;;;SY)";
+        assert!(owner_only(mine, me, la), "this user, under SDDL's short name");
+        assert!(owner_only(&format!("O:{me}D:P(A;OICI;FA;;;{me})(A;OICI;FA;;;SY)"), me, la), "this user's own SID");
+        assert!(!owner_only(mine, me, None), "a short name is this user only when Windows says so");
+        assert!(!owner_only(mine, "S-1-5-21-1-2-3-1001", None), "the Administrator account is another user to anyone else");
+        // Administrators as the owner is never this user, elevated or not: Ducky sets the
+        // owner when it makes the folder instead of loosening this.
+        assert!(!owner_only("O:BAG:S-1-5-21-1-2-3-513D:P(A;OICI;FA;;;LA)(A;OICI;FA;;;SY)", me, la), "Administrators own it");
+        assert!(!owner_only("O:S-1-5-21-1-2-3-1002D:P(A;OICI;FA;;;LA)(A;OICI;FA;;;SY)", me, la), "another user owns it");
+        assert!(!owner_only("O:LAD:P(A;OICI;FA;;;LA)(A;OICI;FA;;;BA)", me, la), "Administrators are let in");
+        assert!(!owner_only("O:LAD:P(A;OICI;FA;;;LA)(A;OICI;0x1301bf;;;BU)", me, la), "other people can write");
+        assert!(!owner_only("O:LAD:P(A;OICI;FA;;;LA)(A;OICI;0x1301bf;;;S-1-5-21-1-2-3-1002)", me, la), "another user can write");
+
+        let base = temp_base("acl-short");
+        std::fs::create_dir_all(&base).unwrap();
+        let grant = |_: &Path, _: &str| -> Result<(), String> { Ok(()) };
+        let read = |_: &Path| -> Result<String, String> { Ok(mine.to_string()) };
+        let asked = std::cell::Cell::new(0);
+        let short = |sid: &str| -> Option<String> {
+            asked.set(asked.get() + 1);
+            (sid == me).then(|| "LA".to_string())
+        };
+        assert!(secure_base(&base, me, &short, &read, &grant).is_ok(), "Windows says LA is this user");
+        assert!(secure_base(&base, me, &|_| None, &read, &grant).is_err(), "no short name: LA is someone else");
+        let plain = |_: &Path| -> Result<String, String> { Ok(format!("O:{me}D:P(A;OICI;FA;;;{me})")) };
+        asked.set(0);
+        assert!(secure_base(&base, me, &short, &plain, &grant).is_ok());
+        assert_eq!(asked.get(), 0, "the short name is not asked for when the SID itself is there");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The real thing: a folder Ducky makes passes Ducky's own check, for an ordinary user and
+    /// for an elevated administrator (whose new folders Windows gives to Administrators).
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_ducky_makes_is_this_users_own() {
+        let sid = user_sid().expect("this Windows user's SID");
+        let base = temp_base("acl-live");
+        std::fs::create_dir_all(&base).unwrap();
+        let made = base.join("made");
+        let answer = secure_base(&made, sid, &sddl_short_name, &read_sddl, &grant_owner_only);
+        let sddl = read_sddl(&made);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(answer.is_ok(), "{answer:?}; the folder reads {sddl:?}");
+        assert!(!sddl.unwrap().starts_with("O:BA"), "the owner is the user, not Administrators");
     }
 
     /// Records each step; `rename` really renames unless told to fail.
