@@ -1,6 +1,12 @@
 [workspace]
 resolver = "2"
 members = ["app", "crates/*"]
+exclude = ["vendor"]
+
+# Microsoft's mxc-sdk 1.2.0 as published, plus one change to its macOS profile
+# (vendor/mxc-sdk/PATCH.md). Remove with the folder when mxc-sdk ships the same.
+[patch.crates-io]
+mxc-sdk = { path = "vendor/mxc-sdk" }
 
 [workspace.package]
 edition = "2021"
