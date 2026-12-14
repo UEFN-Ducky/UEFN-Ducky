@@ -746,6 +746,8 @@ fn dechunk(mut rest: &[u8]) -> Option<Vec<u8>> {
 fn post_mcp(port: u16, headers: &[(&str, &str)], body: &str, limit: Duration) -> Result<Http, String> {
     use std::io::{Read, Write};
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    // A read that ran out of time says so, with the limit.
+    let said = |e: std::io::Error| why(&e, limit, "POST /mcp");
     let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(|e| e.to_string())?;
     s.set_read_timeout(Some(limit)).map_err(|e| e.to_string())?;
     let mut req = format!("POST /mcp HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n", body.len());
@@ -754,9 +756,9 @@ fn post_mcp(port: u16, headers: &[(&str, &str)], body: &str, limit: Duration) ->
     }
     req.push_str("\r\n");
     req.push_str(body);
-    s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    s.write_all(req.as_bytes()).map_err(said)?;
     let mut raw = Vec::new();
-    s.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    s.read_to_end(&mut raw).map_err(said)?;
     parse_http(&raw)
 }
 
@@ -791,7 +793,9 @@ pub struct Ducky {
 }
 
 impl Ducky {
-    pub fn start(run: &Run) -> Ducky {
+    /// `Err(why)`: Ducky has no engine on this PC and none is required (asked once, before the
+    /// first engine call; with `WALLS_LIVE_REQUIRE_VM` set that is a failure instead).
+    pub fn start(run: &Run) -> Result<Ducky, String> {
         let exe = backend_exe_from(std::env::var_os("DUCKY_SOAK_BACKEND").map(PathBuf::from), option_env!("CARGO_BIN_EXE_Ducky-Backend")).unwrap_or_else(|e| panic!("{e}"));
         let home = run.root.join("ducky");
         let (local, roaming, tmp) = (home.join("local"), home.join("roaming"), home.join("tmp"));
@@ -856,7 +860,14 @@ impl Ducky {
         ducky.session = ducky.open().unwrap_or_else(|e| panic!("MCP session on Ducky-Backend: {e}"));
         let open = ducky.call("sandbox_open", json!({}), UP).ok();
         ducky.work = open.value["work"].as_str().map(PathBuf::from).unwrap_or_else(|| panic!("sandbox_open named no work folder: {}", open.text));
-        ducky
+        let status = || {
+            let r = ducky.call("sandbox_status", json!({}), STATUS);
+            if r.answer == Answer::Ok { Ok(r.value) } else { Err(r.text) }
+        };
+        match engine_gate(engine_required(), status, UP).unwrap_or_else(|why| panic!("{why}")) {
+            None => Ok(ducky),
+            Some(why) => Err(why),
+        }
     }
 
     fn rpc(&self, session: Option<&str>, msg: &Value, limit: Duration) -> Result<(Value, Option<String>), String> {
@@ -865,7 +876,8 @@ impl Ducky {
             Some(s) => vec![("mcp-session-id", s)],
             None => vec![("x-ducky-identity", identity.as_str())],
         };
-        let r = post_mcp(self.port, &headers, &msg.to_string(), limit).map_err(|e| format!("POST /mcp: {e}"))?;
+        // A call that got no answer names its tool and the limit.
+        let r = post_mcp(self.port, &headers, &msg.to_string(), limit).map_err(|e| format!("{}: {e}", asked(msg)))?;
         if r.status >= 400 {
             return Err(format!("POST /mcp: HTTP {} {}", r.status, r.body));
         }
@@ -1079,8 +1091,7 @@ pub fn health_events(prev: &Value, now: &Value, t: Duration) -> Vec<(Duration, E
     out
 }
 
-fn ducky_cycles(run: &Run, began: Instant) -> (Vec<Sample>, Vec<String>, u32) {
-    let d = Ducky::start(run);
+fn ducky_cycles(d: Ducky, run: &Run, began: Instant) -> (Vec<Sample>, Vec<String>, u32) {
     let stack = stack_name(run);
     let (v1, v2) = stage(&d, run, &stack);
     let (mut samples, mut kept) = (Vec::new(), BTreeSet::new());
@@ -1110,8 +1121,7 @@ struct IdleRun {
     unmeasured: Vec<&'static str>,
 }
 
-fn ducky_idle(run: &Run, minutes: u64, every: Duration) -> IdleRun {
-    let d = Ducky::start(run);
+fn ducky_idle(d: Ducky, run: &Run, minutes: u64, every: Duration) -> IdleRun {
     let stack = stack_name(run);
     let (v1, _) = stage(&d, run, &stack);
     let began = Instant::now();
@@ -1255,7 +1265,11 @@ fn soak_live_restart_cycles_leave_no_orphans() {
     let (run, began) = (Run::new(), Instant::now());
     let (driver, (samples, kept, pid)) = match driver() {
         Driver::Ducky => ("ducky", {
-            let (s, k, pid) = ducky_cycles(&run, began);
+            let d = match Ducky::start(&run) {
+                Ok(d) => d,
+                Err(why) => return unsupported(&format!("soak::{case}"), &why),
+            };
+            let (s, k, pid) = ducky_cycles(d, &run, began);
             (s, k, Some(pid))
         }),
         Driver::Engine(engine) => ("reference", (engine_cycles(&engine, &run, began), Vec::new(), backend_pid())),
@@ -1278,7 +1292,10 @@ fn soak_live_idle_window_stays_flat() {
     let (minutes, every) = (env_u64("DUCKY_SOAK_MINUTES", 120), Duration::from_secs(env_u64("DUCKY_SOAK_EVERY_S", 60).max(1)));
     let run = Run::new();
     let (driver, r) = match driver() {
-        Driver::Ducky => ("ducky", ducky_idle(&run, minutes, every)),
+        Driver::Ducky => match Ducky::start(&run) {
+            Ok(d) => ("ducky", ducky_idle(d, &run, minutes, every)),
+            Err(why) => return unsupported(&format!("soak::{case}"), &why),
+        },
         Driver::Engine(engine) => {
             let samples = engine_idle(&engine, &run, minutes, every);
             ("reference", IdleRun { samples, kept: Vec::new(), idle: Err("not measured on the reference path".into()), unmeasured: vec!["VM state", "background sampling", "engine calls", "watchdog"] })

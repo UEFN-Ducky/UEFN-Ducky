@@ -782,6 +782,8 @@ static RPC_ID: AtomicU64 = AtomicU64::new(1);
 /// One HTTP/1.0 exchange on 127.0.0.1 (no chunking): status, headers, body.
 fn http(port: u16, method: &str, path: &str, headers: &[(&str, String)], body: &str, limit: Duration) -> Result<(u16, Vec<(String, String)>, String), String> {
     use std::io::{Read, Write};
+    // A read that ran out of time says so, with the limit.
+    let said = |e: std::io::Error| why(&e, limit, &format!("{method} {path}"));
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
     s.set_read_timeout(Some(limit)).map_err(|e| e.to_string())?;
     let mut req = format!("{method} {path} HTTP/1.0\r\nHost: localhost\r\nContent-Length: {}\r\n", body.len());
@@ -790,9 +792,9 @@ fn http(port: u16, method: &str, path: &str, headers: &[(&str, String)], body: &
     }
     req.push_str("\r\n");
     req.push_str(body);
-    s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    s.write_all(req.as_bytes()).map_err(said)?;
     let mut raw = Vec::new();
-    s.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    s.read_to_end(&mut raw).map_err(said)?;
     let raw = String::from_utf8_lossy(&raw);
     let (head, body) = raw.split_once("\r\n\r\n").ok_or("no HTTP head")?;
     let mut lines = head.lines();
@@ -887,7 +889,8 @@ fn rpc(port: u16, session: Option<&str>, identity: Option<&Value>, msg: &Value, 
     if let Some(i) = identity {
         headers.push(("x-ducky-identity", i.to_string()));
     }
-    let (code, head, body) = http(port, "POST", "/mcp", &headers, &msg.to_string(), limit).map_err(|e| format!("POST /mcp: {e}"))?;
+    // A call that got no answer names its tool and the limit.
+    let (code, head, body) = http(port, "POST", "/mcp", &headers, &msg.to_string(), limit).map_err(|e| format!("{}: {e}", asked(msg)))?;
     if code >= 400 {
         return Err(format!("POST /mcp: HTTP {code} {body}"));
     }
@@ -952,13 +955,18 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
 
 impl DuckyProject {
     /// A new chat on `backend` (a new backend when None), with the fixture's images in
-    /// Ducky's engine and the base stack up and seeded.
-    fn open(backend: Option<Rc<Backend>>) -> DuckyProject {
+    /// Ducky's engine and the base stack up and seeded. `Err(why)`: Ducky has no engine on
+    /// this PC and none is required (asked once, before the first engine call).
+    fn open(backend: Option<Rc<Backend>>) -> Result<DuckyProject, String> {
         let run = Run::new();
         let backend = backend.unwrap_or_else(|| Rc::new(Backend::start(&run.root).unwrap_or_else(|why| panic!("desktop-cases: {why}"))));
         let mcp = Mcp::open(backend.port, &run.ns).unwrap_or_else(|why| panic!("desktop-cases: open MCP for {}: {why}", run.ns));
         let open = mcp.ok("sandbox_open", serde_json::json!({}), UP);
         let work = open["work"].as_str().map(std::path::PathBuf::from).unwrap_or_else(|| panic!("sandbox_open named no work folder: {open}"));
+        let status = || mcp.call("sandbox_status", serde_json::json!({}), STATUS);
+        if let Some(why) = engine_gate(engine_required(), status, UP).unwrap_or_else(|why| panic!("desktop-cases: {why}")) {
+            return Err(why);
+        }
         for d in ["api", "db", "web", "seed"] {
             copy_dir(&dir().join(d), &work.join("fx").join(d)).unwrap();
         }
@@ -979,7 +987,7 @@ impl DuckyProject {
         }
         let p = DuckyProject { mcp, work, vars, variant: std::cell::Cell::new(Variant::Base), probe: RefCell::new(String::new()), last_revision: RefCell::new(String::new()), backend, run };
         p.update(Variant::Base).unwrap_or_else(|why| panic!("the base stack did not come up: {why}"));
-        p
+        Ok(p)
     }
 
     /// Ducky's checked update: `sandbox_stack_up` checks the file and answers a revision,
@@ -1253,7 +1261,9 @@ enum Project {
 
 impl Project {
     /// Ducky by default; a raw engine only when DUCKY_FIXTURE_ENGINE names one. Only an
-    /// architecture with no fixture images skips; anything missing on the Ducky side fails.
+    /// architecture with no fixture images skips, and a PC where Ducky has no engine says
+    /// unsupported (a failure when `WALLS_LIVE_REQUIRE_VM` is set); anything else missing on
+    /// the Ducky side fails.
     fn open(case: &str) -> Option<(std::sync::MutexGuard<'static, ()>, Project)> {
         if native_platform().is_none() {
             eprintln!("{case}: skipped: no fixture images for {}", std::env::consts::ARCH);
@@ -1261,7 +1271,13 @@ impl Project {
         }
         let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let project = match driver(engine_var().as_deref()) {
-            Driver::Ducky => Project::Ducky(DuckyProject::open(None)),
+            Driver::Ducky => match DuckyProject::open(None) {
+                Ok(p) => Project::Ducky(p),
+                Err(why) => {
+                    unsupported(&format!("service::{case}"), &why);
+                    return None;
+                }
+            },
             Driver::Engine(_) => Project::Engine(Live::open(reference_engine(engine_var().as_deref()).unwrap())),
         };
         Some((serial, project))
@@ -1271,7 +1287,7 @@ impl Project {
     /// engine), or another compose project on the reference engine.
     fn second(&self) -> Project {
         match self {
-            Project::Ducky(p) => Project::Ducky(DuckyProject::open(Some(p.backend.clone()))),
+            Project::Ducky(p) => Project::Ducky(DuckyProject::open(Some(p.backend.clone())).unwrap_or_else(|why| panic!("the engine the first project ran on is gone: {why}"))),
             Project::Engine(l) => Project::Engine(Live::open(l.engine.clone())),
         }
     }

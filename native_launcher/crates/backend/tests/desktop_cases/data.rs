@@ -18,9 +18,13 @@
 //! Ducky lacks (a `Missing` row, an `unsupported` panel answer, an unknown tool) marks the
 //! case untested: it fails naming the call, even when the scenario expected a refusal there.
 //! No backend binary also fails as untested; a PC with no Linux image platform prints
-//! `SKIP <case>: <why>`. Records land in `$CARGO_TARGET_TMPDIR/data-records/`.
+//! `SKIP <case>: <why>`. Before its first engine call a live case asks `sandbox_status` once:
+//! no engine on this PC prints `<case> ... unsupported here: <the product's reason>` and
+//! returns, unless `WALLS_LIVE_REQUIRE_VM` is set, which makes it a failure.
+//! Records land in `$CARGO_TARGET_TMPDIR/data-records/`.
 //!
-//! Environment (all optional): `WALLS_LIVE_BACKEND` (the backend binary), `WALLS_LIVE_DATA`
+//! Environment (all optional): `WALLS_LIVE_REQUIRE_VM` (this PC must have an engine),
+//! `WALLS_LIVE_BACKEND` (the backend binary), `WALLS_LIVE_DATA`
 //! (a prepared data folder's parent, as in `walls_live`; then the backups live outside the
 //! run's folder and `corrupt` refuses to touch them, so that case reads untested).
 
@@ -755,7 +759,7 @@ pub fn life_key(step: Life) -> &'static str {
 pub type Http = (u16, Vec<(String, String)>, String);
 
 fn http(port: u16, method: &str, path: &str, headers: &[(&str, String)], body: &str, limit: Duration) -> R<Http> {
-    let what = |e: std::io::Error| format!("{method} {path}: {e}");
+    let what = |e: std::io::Error| why(&e, limit, &format!("{method} {path}"));
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = std::net::TcpStream::connect_timeout(&addr, limit.min(Duration::from_secs(10))).map_err(what)?;
     stream.set_read_timeout(Some(limit)).map_err(what)?;
@@ -862,7 +866,8 @@ fn rpc(port: u16, session: Option<&str>, identity: Option<&Value>, msg: &Value, 
     if let Some(identity) = identity {
         headers.push(("x-ducky-identity", identity.to_string()));
     }
-    let answer = http(port, "POST", "/mcp", &headers, &msg.to_string(), limit)?;
+    // A call that got no answer names its tool and the limit.
+    let answer = http(port, "POST", "/mcp", &headers, &msg.to_string(), limit).map_err(|e| format!("{}: {e}", asked(msg)))?;
     if answer.0 >= 400 {
         return Err(format!("POST /mcp: HTTP {} {}", answer.0, answer.2));
     }
@@ -1147,6 +1152,11 @@ impl Live {
             platform,
             untested,
         })
+    }
+
+    /// Whether Ducky has an engine, asked once before the first engine call (see [`engine_gate`]).
+    fn engine(&self) -> R<Option<String>> {
+        engine_gate(engine_required(), || self.chat.call("sandbox_status", json!({}), STATUS), UP)
     }
 
     /// Records an untested call, so a case that expected a refusal there still fails.
@@ -1589,6 +1599,8 @@ pub fn verdict(case: &str, out: R<Notes>, untested: &[String]) -> R<Notes> {
 /// store that can't start is a failure ("untested"), never a pass.
 pub enum Unavailable {
     Platform(String),
+    /// Ducky has no engine on this PC and none is required: unsupported here, said out loud.
+    Engine(String),
     Missing(String),
 }
 
@@ -1601,9 +1613,11 @@ pub fn product() -> Result<(Box<dyn Store>, Untested), Unavailable> {
         return Err(Unavailable::Missing("no backend binary: run through `cargo test -p backend` or set WALLS_LIVE_BACKEND".into()));
     }
     let untested = Untested::default();
-    match Live::start(untested.clone()) {
-        Ok(live) => Ok((Box::new(live), untested)),
-        Err(why) => Err(Unavailable::Missing(format!("the test backend did not open a sandbox: {why}"))),
+    let live = Live::start(untested.clone()).map_err(|why| Unavailable::Missing(format!("the test backend did not open a sandbox: {why}")))?;
+    match live.engine() {
+        Ok(None) => Ok((Box::new(live), untested)),
+        Ok(Some(why)) => Err(Unavailable::Engine(why)),
+        Err(why) => Err(Unavailable::Missing(why)),
     }
 }
 
@@ -1611,6 +1625,7 @@ fn live(case: &str, scenario: Scenario) {
     let (store, untested) = match product() {
         Ok(s) => s,
         Err(Unavailable::Platform(why)) => return eprintln!("SKIP {case}: {why}"),
+        Err(Unavailable::Engine(why)) => return unsupported(&format!("data::live::{case}"), &why),
         Err(Unavailable::Missing(why)) => panic!("{case} untested: {why}"),
     };
     let out = run_on(case, store, scenario, LIVE_LIMIT);
@@ -1776,6 +1791,56 @@ fn data_stacks_render_from_the_fixture() {
     assert!(seeded.contains(&pinned(&lock, "PYTHON_IMAGE", Some(platform)).unwrap()));
     let later = render(&compose.replace("\r\n", "\n").replace('\n', "\r\n"), &names[0], 4242, &lock, platform, false).unwrap();
     assert!(!later.contains("seed:") && later.contains("\nnetworks:\n") && later.contains("  web:\n"), "later starts never seed");
+}
+
+#[test]
+fn data_a_live_case_asks_for_an_engine_before_its_first_engine_call() {
+    let none = json!({"ok": true, "images": false, "images_why": "Ducky's Linux VM is not set up on this PC yet, so images can't run."});
+    let ready = json!({"ok": true, "images": true, "images_why": ""});
+    let setting_up = json!({"ok": true, "images": false, "box": "setting_up", "images_why": "Images can't run here: Setting up the sandbox VM. Fix: Try again shortly."});
+    let asks = std::cell::Cell::new(0);
+    let answer = |status: &Value| -> R<Value> {
+        asks.set(asks.get() + 1);
+        Ok(status.clone())
+    };
+    // Not ready and not required: the unsupported line, with the product's own reason.
+    let why = engine_gate(false, || answer(&none), UP).unwrap().expect("no engine reads as unsupported");
+    assert_eq!(why, none["images_why"]);
+    assert_eq!(asks.get(), 1, "asked once");
+    assert_eq!(
+        unsupported_line("data::live::data_cleanup_preview_removes_nothing", &why),
+        "data::live::data_cleanup_preview_removes_nothing ... unsupported here: Ducky's Linux VM is not set up on this PC yet, so images can't run."
+    );
+    // Not ready and required: a failure naming the variable and the reason, never unsupported.
+    let failed = engine_gate(true, || answer(&none), UP).unwrap_err();
+    assert!(failed.contains(REQUIRE_ENGINE) && failed.contains("not set up on this PC"), "{failed}");
+    // Ready: the case goes on, required or not.
+    assert_eq!(engine_gate(false, || answer(&ready), UP), Ok(None));
+    assert_eq!(engine_gate(true, || answer(&ready), UP), Ok(None));
+    // Still setting up: asked again until ready; never ready is a failure, not unsupported.
+    asks.set(0);
+    let coming = engine_gate(false, || if asks.get() == 0 { answer(&setting_up) } else { answer(&ready) }, Duration::from_millis(20));
+    assert_eq!((coming, asks.get()), (Ok(None), 2));
+    assert!(engine_gate(false, || answer(&setting_up), Duration::ZERO).unwrap_err().contains("still setting up"));
+    // A status call that breaks is a failure too, and an answer with no `images` is no engine.
+    assert!(engine_gate(false, || Err("tool sandbox_status: no answer within 30 s (POST /mcp)".into()), UP).unwrap_err().starts_with("sandbox_status: "));
+    assert!(matches!(engine_state(&json!({"ok": true})), EngineState::Missing(_)));
+}
+
+#[test]
+fn data_a_call_with_no_answer_names_its_tool_and_limit() {
+    let call = json!({"method": "tools/call", "params": {"name": "sandbox_stack_up"}});
+    for kind in [std::io::ErrorKind::TimedOut, std::io::ErrorKind::WouldBlock] {
+        let said = format!("{}: {}", asked(&call), why(&std::io::Error::from(kind), CALL, "POST /mcp"));
+        assert_eq!(said, "tool sandbox_stack_up: no answer within 120 s (POST /mcp)");
+    }
+    assert_eq!(asked(&json!({"method": "initialize"})), "method initialize");
+    let refused = why(&std::io::Error::from(std::io::ErrorKind::ConnectionRefused), CALL, "POST /mcp");
+    assert!(refused.starts_with("POST /mcp: ") && !refused.contains("no answer"), "{refused}");
+    // A listener that never answers: the real transport says the same.
+    let quiet = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let said = rpc(quiet.local_addr().unwrap().port(), None, None, &call, Duration::from_secs(1)).unwrap_err();
+    assert_eq!(said, "tool sandbox_stack_up: no answer within 1 s (POST /mcp)");
 }
 
 #[test]

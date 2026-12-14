@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -43,6 +44,85 @@ pub fn lock_hash() -> String {
 /// The engine a live run drives (`DUCKY_FIXTURE_ENGINE`), or `none` for the plain run.
 pub fn engine_tag() -> String {
     std::env::var("DUCKY_FIXTURE_ENGINE").unwrap_or_else(|_| "none".into())
+}
+
+// ---- is there an engine? (asked before a live case's first engine call)
+
+/// The walls cases' variable: set, this PC must have an engine, and a live case that finds
+/// none fails instead of saying unsupported.
+pub const REQUIRE_ENGINE: &str = "WALLS_LIVE_REQUIRE_VM";
+/// One `sandbox_status` call: a read, it answers at once.
+pub const STATUS: Duration = Duration::from_secs(30);
+
+pub fn engine_required() -> bool {
+    std::env::var_os(REQUIRE_ENGINE).is_some()
+}
+
+#[derive(Debug, PartialEq)]
+pub enum EngineState {
+    Ready,
+    /// Ducky is still setting its engine up: ask again.
+    SettingUp(String),
+    /// No engine on this PC, with the product's reason.
+    Missing(String),
+}
+
+/// Reads the product's `sandbox_status` (or `sandbox_open`) answer: `images`, `images_why`, `box`.
+pub fn engine_state(status: &Value) -> EngineState {
+    if status["images"] == true {
+        return EngineState::Ready;
+    }
+    let why = status["images_why"].as_str().filter(|w| !w.trim().is_empty()).unwrap_or("the status answer has no `images`").to_string();
+    if status["box"] == "setting_up" || why.to_ascii_lowercase().contains("setting up") {
+        EngineState::SettingUp(why)
+    } else {
+        EngineState::Missing(why)
+    }
+}
+
+/// Asks `status` (the product's `sandbox_status`) whether an engine is ready, waiting up to
+/// `wait` while it is being set up. `Ok(None)`: ready, the case goes on. `Ok(Some(why))`: none
+/// here and none required: say [`unsupported`] and return. `Err`: the failure (an engine is
+/// required, the status call broke, or set-up never ended).
+pub fn engine_gate(required: bool, mut status: impl FnMut() -> Result<Value, String>, wait: Duration) -> Result<Option<String>, String> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match engine_state(&status().map_err(|e| format!("sandbox_status: {e}"))?) {
+            EngineState::Ready => return Ok(None),
+            EngineState::SettingUp(_) if Instant::now() < deadline => std::thread::sleep(wait.min(Duration::from_secs(10))),
+            EngineState::SettingUp(why) => return Err(format!("Ducky's engine was still setting up after {} s: {why}", wait.as_secs())),
+            EngineState::Missing(why) if required => return Err(format!("{REQUIRE_ENGINE} is set and no engine is ready: {why}")),
+            EngineState::Missing(why) => return Ok(Some(why)),
+        }
+    }
+}
+
+/// The line a live case prints when this PC has no engine and none is required.
+pub fn unsupported_line(case: &str, why: &str) -> String {
+    format!("{case} ... unsupported here: {why}")
+}
+
+pub fn unsupported(case: &str, why: &str) {
+    eprintln!("{}", unsupported_line(case, why));
+}
+
+/// A transport error in words (as `walls_live`'s `why`). A read that ran out of time is
+/// `WouldBlock` on unix and `TimedOut` on Windows (os error 10060): both only mean nothing
+/// came back within `limit`.
+pub fn why(error: &std::io::Error, limit: Duration, what: &str) -> String {
+    if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) {
+        format!("no answer within {} s ({what})", limit.as_secs())
+    } else {
+        format!("{what}: {error}")
+    }
+}
+
+/// What an MCP message asks for: `tool <name>` for a tool call, else its method.
+pub fn asked(msg: &Value) -> String {
+    match msg["params"]["name"].as_str() {
+        Some(tool) => format!("tool {tool}"),
+        None => format!("method {}", msg["method"].as_str().unwrap_or("?")),
+    }
 }
 
 pub fn platform_for(arch: &str) -> Option<&'static str> {
