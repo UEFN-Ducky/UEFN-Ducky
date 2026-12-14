@@ -147,6 +147,7 @@ def sandbox_run(command: str, shell: str = "bash", timeout_s: float = 600.0, exp
 
     image: run the command in this Docker image (Podman), with work mounted at /work.
     trace=true: report what the walls blocked (denied, denied_report).
+    On Windows pass NUL, not /dev/null, to native programs (curl -o NUL); > /dev/null works.
 
     background=true for anything over a minute (test suites, builds): the chat stays free;
     check with sandbox_output. It returns at once with its session_id.

@@ -423,7 +423,8 @@ async fn traced_run(conv_id: &str, sandbox: &Path, command: &str, shell: &str, t
     let (cid, dir, cmd, env, powershell) = (conv_id.to_string(), sandbox.to_path_buf(), command.to_string(), env.to_vec(), label == "powershell");
     let prepared = blocking(move || {
         let argv: Vec<String> = if powershell {
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", cmd.as_str()].map(String::from).to_vec()
+            let quiet = format!("{} {cmd}", crate::terminals::session::PS_QUIET);
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", quiet.as_str()].map(String::from).to_vec()
         } else {
             let sh = runtimes::walled_sh().ok_or_else(|| format!("{NO_WALLED_SH}. Run the command once without trace (that downloads it), then again with trace=true."))?;
             vec![sh.to_string_lossy().into_owned(), "sh".into(), "-c".into(), cmd]

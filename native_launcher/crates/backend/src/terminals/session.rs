@@ -155,6 +155,10 @@ pub fn sh_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\"'\"'"))
 }
 
+/// No progress bars in an agent's PowerShell: drawing one reads the console's screen, which
+/// a walled process may not ("Access is denied ... reading the console output buffer").
+pub const PS_QUIET: &str = "$ProgressPreference = 'SilentlyContinue';";
+
 /// The line typed for an agent's command: its output between a begin and a done marker that
 /// carry `tag`. The typed line only spells the markers as format strings, so its echo never
 /// matches.
@@ -162,14 +166,16 @@ pub fn wrap(shell: &str, command: &str, tag: &str, background: bool) -> String {
     let cmd = command.trim_end_matches(['\r', '\n']);
     let end = enter(shell);
     if shell == "powershell" {
-        let set = AGENT_ENV.iter().map(|(k, v)| format!("$env:{k} = '{v}';")).collect::<Vec<_>>().join(" ");
+        let set = std::iter::once(PS_QUIET.to_string()).chain(AGENT_ENV.iter().map(|(k, v)| format!("$env:{k} = '{v}';"))).collect::<Vec<_>>().join(" ");
         if background {
             return format!("{set} Invoke-Expression {}; Write-Output (\"__DUCKY_{{0}}__\" -f \"BGDONE_{tag}\"){end}", ps_literal(cmd));
         }
         let run = format!("$__duckyOk = $false; Invoke-Expression ({} + \"`n`$__duckyOk = `$?\")", ps_literal(cmd));
+        // `finally`: an error that ends the whole line (a host error) still prints the done
+        // marker, so the command ends at once instead of waiting for its time limit.
         return format!(
-            "Write-Output (\"__DUCKY_{{0}}__\" -f \"BEGIN_{tag}\"); {set} $global:LASTEXITCODE = 0; {run}; \
-             Write-Output (\"__DUCKY_DONE_{tag}__{{0}}__\" -f $(if ($LASTEXITCODE) {{ $LASTEXITCODE }} elseif ($__duckyOk) {{ 0 }} else {{ 1 }})){end}"
+            "Write-Output (\"__DUCKY_{{0}}__\" -f \"BEGIN_{tag}\"); {set} $global:LASTEXITCODE = 0; try {{ {run} }} finally {{ \
+             Write-Output (\"__DUCKY_DONE_{tag}__{{0}}__\" -f $(if ($LASTEXITCODE) {{ $LASTEXITCODE }} elseif ($__duckyOk) {{ 0 }} else {{ 1 }})) }}{end}"
         );
     }
     let env = AGENT_ENV.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ");
@@ -679,6 +685,10 @@ mod tests {
         assert!(ps.contains("'Write-Host ‘‘x’’'") && ps.contains("-f \"BEGIN_ab\"") && !ps.contains("__DUCKY_BEGIN_ab__"));
         assert_eq!(wrap("bash", "sleep 5", "t", true), format!("(GIT_PAGER=cat GH_PAGER=cat GIT_EDITOR=true GH_PROMPT_DISABLED=1 eval 'sleep 5') &{}", enter("bash")));
         assert!(ps.ends_with(enter("powershell")));
+        // No progress bar is drawn, and the done marker is printed even when the line is cut short.
+        let (quiet, body, done) = (ps.find(PS_QUIET).unwrap(), ps.find("Invoke-Expression").unwrap(), ps.find("finally { Write-Output (\"__DUCKY_DONE_ab__").unwrap());
+        assert!(quiet < body && body < done, "{ps}");
+        assert!(wrap("powershell", "x", "t", true).contains(PS_QUIET));
         assert_eq!(sh_quote("plain-word_1.txt"), "plain-word_1.txt");
     }
 
