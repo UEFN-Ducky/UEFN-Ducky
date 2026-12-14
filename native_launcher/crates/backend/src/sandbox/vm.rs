@@ -66,9 +66,16 @@ fn safety_keys(os: Os) -> &'static [&'static str] {
     match os {
         Os::MacOs => &["host_blocked", "host_block"],
         Os::Windows => &["drives_hidden", "host_blocked", "host_block", "bridges_ready", "bridges_why"],
-        Os::Linux => &[],
+        Os::Linux => &["host_blocked", "host_block"],
     }
 }
+
+/// Linux's standing answer for `host_blocked`: there is no machine between a container and
+/// the PC, and rootless Podman's own network (slirp4netns, pasta) has no switch that closes
+/// the PC's network addresses. Seen live on Ubuntu 24.04, Podman 4.9.3, slirp4netns: the
+/// gateway `10.0.2.2` (the PC's loopback) was closed, the PC's address answered. Said in the
+/// status, never left silent.
+pub const LINUX_HOST_OPEN: &str = "On Linux a container can reach a server this PC runs on its own network address (rootless Podman has no switch that closes it). A server that listens on 127.0.0.1 only is not reachable.";
 
 /// Windows' host block again, from a plain thread ([`Vm::host_gate`]).
 fn windows_reblock() -> Value {
@@ -113,11 +120,16 @@ impl Vm {
 
     /// A `Vm` whose jobs go to `client` (tests pass a fake).
     pub fn with_client(engine: Arc<VmEngine>, os: Os, client: Arc<dyn Client>) -> Arc<Vm> {
+        let mut safety = Map::new();
+        if os == Os::Linux {
+            safety.insert("host_blocked".into(), Value::Bool(false));
+            safety.insert("host_block".into(), Value::String(LINUX_HOST_OPEN.into()));
+        }
         Arc::new(Vm {
             engine,
             os,
             leases: Mutex::new((0, HashMap::new())),
-            safety: Mutex::new(Map::new()),
+            safety: Mutex::new(safety),
             reblock: None,
             boots: AtomicU64::new(0),
             caps: Mutex::new(None),
@@ -168,6 +180,11 @@ impl Vm {
     /// A machine that can dial the PC is not ready: `host_blocked` false refuses, with the
     /// machine's own reason. A machine with no answer yet is asked once (`reblock`).
     fn host_gate(&self) -> VmResult<()> {
+        // Linux has no block to wait for: its status names the open path (`LINUX_HOST_OPEN`).
+        // Whether that becomes a refusal is the person's decision, not made here.
+        if self.os == Os::Linux {
+            return Ok(());
+        }
         let said = |key: &str| self.safety.lock().unwrap_or_else(|p| p.into_inner()).get(key).cloned();
         if said("host_blocked").is_none() {
             if let Some(reblock) = self.reblock {
@@ -1549,6 +1566,24 @@ mod tests {
         Arc::get_mut(&mut vm).unwrap().reblock = Some(|| json!({"host_blocked": false, "host_block": "nft said no"}));
         assert!(matches!(vm.wake_for_job(), Err(VmError::Refused { reason, .. }) if reason.contains("nft said no")));
         assert!(matches!(vm.ready_with(no_block).await, Err(VmError::Refused { .. })));
+    }
+
+    #[test]
+    fn linux_says_in_its_status_that_a_container_can_reach_the_pcs_address() {
+        let (vm, _fake) = running(Os::Linux);
+        let status = vm.status_from(json!({"state": "ready"}));
+        assert_eq!(status["host_blocked"], false, "never reported as blocked, never silent");
+        assert_eq!(status["host_block"], LINUX_HOST_OPEN);
+        assert!(LINUX_HOST_OPEN.contains("own network address") && LINUX_HOST_OPEN.contains("127.0.0.1 only is not reachable"));
+        // A named state, not a refusal: containers still start on Linux.
+        assert_eq!(vm.wake_for_job(), Ok(()));
+        // Nothing can flip it to blocked by accident: only a real block's answer would.
+        vm.record_safety(&json!({"drives_hidden": true}));
+        assert_eq!(vm.status_from(json!({}))["host_blocked"], false);
+        // Windows and macOS report nothing until their own block answered.
+        for os in [Os::Windows, Os::MacOs] {
+            assert!(running(os).0.status_from(json!({})).get("host_blocked").is_none(), "{os:?}");
+        }
     }
 
     // ---- the box starter
