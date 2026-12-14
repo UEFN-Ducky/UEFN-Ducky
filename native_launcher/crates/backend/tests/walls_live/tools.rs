@@ -253,7 +253,9 @@ fn c03_python(s: &Sbx) -> Case {
         return Err(Skip("pip passed; uv is not installed on this PC".into()));
     }
     let uv_bin = venv_bin("c3/.uv");
-    let out = s.run_ok(&format!("uv venv c3/.uv && uv pip install --python {uv_bin} requests && {uv_bin} -c \"import requests; print('uv-ok')\""), 900);
+    // `--python` gets the venv's folder: uv on Windows takes no `Scripts/python` without
+    // `.exe` (the same refusal with no walls at all), and the folder means the same on every OS.
+    let out = s.run_ok(&format!("uv venv c3/.uv && uv pip install --python c3/.uv requests && {uv_bin} -c \"import requests; print('uv-ok')\""), 900);
     assert!(out.contains("uv-ok"), "{out}");
     Ok(())
 }
