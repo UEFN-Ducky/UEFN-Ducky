@@ -398,7 +398,12 @@ fn rules_at(os: Os, owner: &str, sandbox: &Path, letters: Option<windows::Letter
     };
     // The person's Allow is the only switch (the same read as the badge, `sandbox::native_walls`).
     let local_servers = super::local_servers::allowed(owner);
-    rules_in(os, sandbox, &profile.home, &tools, owner, local_servers, git::git_paths(sandbox), letters)
+    let rules = rules_in(os, sandbox, &profile.home, &tools, owner, local_servers, git::git_paths(sandbox), letters)?;
+    match os {
+        // bwrap binds every granted folder and stops on one that is missing.
+        Os::Linux => linux::bindable(rules, sandbox, |dir| dir.exists()),
+        _ => Ok(rules),
+    }
 }
 
 /// [`rules`] with every input given: the OS branch, plus that sandbox's git grants. The build

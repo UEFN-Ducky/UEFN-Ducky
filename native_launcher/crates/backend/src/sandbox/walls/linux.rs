@@ -78,6 +78,25 @@ pub fn linux_rules(sandbox: &Path, home: &Path, toolchains: &[PathBuf], containe
     }
 }
 
+/// `policy` as bubblewrap can take it: bwrap stops on the first bind whose source is missing
+/// ("Can't find source path"), and then no walled program starts at all. A granted folder
+/// outside the sandbox that does not exist (a toolchain home this PC never installed) is left
+/// out, never its parent, and nothing is created. The sandbox's own `work` and Ducky's tools
+/// folder must exist: without one the run is refused by name.
+pub fn bindable(mut policy: Policy, sandbox: &Path, exists: impl Fn(&Path) -> bool) -> Result<Policy, String> {
+    let tools = paths::tools_root();
+    for needed in [sandbox.join("work"), tools.clone()] {
+        if !exists(&needed) {
+            return Err(format!("The sandbox folder {} is missing, so nothing can run inside the walls. Open the sandbox again to rebuild it.", needed.display()));
+        }
+    }
+    // The sandbox's own folders stay as they are: `paths` makes them, and a miss there is not a toolchain's.
+    let keep = |dir: &PathBuf| dir.starts_with(sandbox) || *dir == tools || exists(dir);
+    policy.rw.retain(keep);
+    policy.ro.retain(keep);
+    Ok(policy)
+}
+
 /// The distro ids in `/etc/os-release`: `ID` first, then each `ID_LIKE` word.
 fn distro_ids(os_release: &str) -> Vec<String> {
     let mut id = Vec::new();
@@ -204,6 +223,61 @@ mod tests {
         assert!(p.rw.contains(&sandbox.join("temp").join("cargo-target")));
         assert!(!p.rw.contains(&paths::cargo_target_root()));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `rules()` on a PC where only `present` (and the sandbox and tools folders) exist.
+    fn on_a_pc_with(present: &[&str]) -> Result<Policy, String> {
+        let sbx = Path::new(SBX);
+        let there: Vec<PathBuf> = present.iter().map(PathBuf::from).chain([sbx.join("work"), paths::tools_root()]).collect();
+        bindable(rules(), sbx, |dir| there.iter().any(|t| t == dir))
+    }
+
+    fn outside_the_sandbox(p: &Policy) -> Vec<PathBuf> {
+        p.rw.iter().chain(&p.ro).filter(|g| !g.starts_with(SBX) && **g != paths::tools_root()).cloned().collect()
+    }
+
+    #[test]
+    fn a_pc_without_any_tool_home_binds_none_of_them() {
+        let p = on_a_pc_with(&[]).unwrap();
+        assert_eq!(outside_the_sandbox(&p), Vec::<PathBuf>::new(), "a bind whose source is missing stops bwrap");
+        // What the sandbox itself needs is all still there.
+        let before = rules();
+        for own in before.rw.iter().chain(&before.ro).filter(|g| g.starts_with(SBX)) {
+            assert!(p.rw.contains(own) || p.ro.contains(own), "{own:?} was dropped");
+        }
+        assert!(p.ro.contains(&paths::tools_root()));
+        assert_eq!(p.rw.len() + p.ro.len(), before.rw.len() + before.ro.len() - outside_the_sandbox(&before).len());
+    }
+
+    #[test]
+    fn only_the_tool_homes_that_exist_are_bound() {
+        let p = on_a_pc_with(&["/home/p/.cargo/bin", "/home/p/.volta", "/usr/local", "/home/p", "/home/p/.cargo"]).unwrap();
+        let want: Vec<PathBuf> = ["/usr/local", "/home/p/.cargo/bin", "/home/p/.volta"].iter().map(PathBuf::from).collect();
+        assert_eq!(outside_the_sandbox(&p), want, "only what exists, and never a parent of what is missing");
+        assert!(p.ro.contains(&PathBuf::from("/home/p/.volta")) && !p.rw.contains(&PathBuf::from("/home/p/.volta")), "still read-only");
+        // Everything there: the rules are unchanged.
+        let all = rules();
+        let kept = bindable(rules(), Path::new(SBX), |_| true).unwrap();
+        assert_eq!((kept.rw, kept.ro), (all.rw, all.ro));
+    }
+
+    #[test]
+    fn a_missing_writable_folder_outside_the_sandbox_is_left_out_too() {
+        let mut policy = rules();
+        policy.rw.push("/home/p/repo/.git/worktrees/gone".into());
+        let there = [Path::new(SBX).join("work"), paths::tools_root()];
+        let p = bindable(policy, Path::new(SBX), |dir| there.iter().any(|t| t == dir)).unwrap();
+        assert!(!p.rw.contains(&PathBuf::from("/home/p/repo/.git/worktrees/gone")));
+    }
+
+    #[test]
+    fn a_sandbox_without_its_work_or_tools_folder_is_refused_by_name() {
+        let sbx = Path::new(SBX);
+        for missing in [sbx.join("work"), paths::tools_root()] {
+            let refused = bindable(rules(), sbx, |dir| dir != missing.as_path()).unwrap_err();
+            assert!(refused.contains(&missing.display().to_string()), "{refused}");
+            assert!(refused.starts_with("The sandbox folder ") && !refused.contains("bwrap"), "{refused}");
+        }
     }
 
     #[test]
