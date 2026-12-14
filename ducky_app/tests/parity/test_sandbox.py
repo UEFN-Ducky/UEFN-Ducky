@@ -48,7 +48,7 @@ def test_a_chat_id_is_checked_the_same(rust_store) -> None:
 def _same_shape(value: Any) -> Any:
     """A result without the folders, ids, times and Rust-only wall fields that differ by nature;
     both backends run on this PC, so their wording is compared too."""
-    from backend.sandbox.compat import portable
+    from .sandbox_compat import portable
 
     return portable(value, same_host=True)
 
@@ -188,7 +188,7 @@ def test_a_healthy_answer_matches_across_platforms() -> None:
     """Folders, pids, clocks, wall and wording may differ; owner, action and revision may not."""
     import copy
 
-    from backend.sandbox.compat import HEALTHY, differences
+    from .sandbox_compat import HEALTHY, differences
 
     rust = copy.deepcopy(HEALTHY)
     rust.update(path="/home/x/sandboxes/chat-1", wall="bwrap")
@@ -199,7 +199,7 @@ def test_a_healthy_answer_matches_across_platforms() -> None:
 def test_a_changed_owner_action_or_refusal_code_fails() -> None:
     import copy
 
-    from backend.sandbox.compat import CLEANUP, HEALTHY, REFUSAL, differences
+    from .sandbox_compat import CLEANUP, HEALTHY, REFUSAL, differences
 
     foreign = copy.deepcopy(HEALTHY)
     foreign["apps"][0]["revision"] = 3
@@ -212,7 +212,7 @@ def test_a_changed_owner_action_or_refusal_code_fails() -> None:
 
 
 def test_a_field_one_backend_adds_fails_unless_it_is_platform_specific() -> None:
-    from backend.sandbox.compat import HEALTHY, differences, unsupported
+    from .sandbox_compat import HEALTHY, differences, unsupported
 
     assert differences(HEALTHY, {**HEALTHY, "extra": 1}) == ["extra: rust only"]
     assert differences({**HEALTHY, "extra": 1}, HEALTHY) == ["extra: python only"]
@@ -227,7 +227,7 @@ def test_compared_fields_are_never_excluded_and_codes_match_rust() -> None:
     import re
     from pathlib import Path
 
-    from backend.sandbox import compat
+    from . import sandbox_compat as compat
 
     assert not compat.PLATFORM_FIELDS & compat.COMPARED_FIELDS
     assert set(compat.SERVICE_REVISION_FIELDS) <= compat.COMPARED_FIELDS
@@ -242,7 +242,7 @@ def test_compared_fields_are_never_excluded_and_codes_match_rust() -> None:
 
 def test_an_old_answer_and_a_new_walled_one_compare_equal() -> None:
     """Rust's wall and denial fields are intentional, each with its reason; nothing else is new."""
-    from backend.sandbox.compat import COMPARED_FIELDS, INTENTIONAL, differences, portable
+    from .sandbox_compat import COMPARED_FIELDS, INTENTIONAL, differences, portable
 
     old = {"ok": True, "exit_code": 0, "output_tail": "hi"}
     new = {**old, "walls": "native", "walls_backend": "processcontainer", "walls_why": "", "denied": [], "denied_note": "x"}
@@ -255,7 +255,7 @@ def test_an_old_answer_and_a_new_walled_one_compare_equal() -> None:
 
 
 def test_cancelled_and_timed_out_jobs_are_told_apart() -> None:
-    from backend.sandbox.compat import TOOL_ERRORS, differences
+    from .sandbox_compat import TOOL_ERRORS, differences
 
     cancelled = {"job_id": "j1", "phase": "done", "failure_code": "cancelled", "error": "Stopped by the person.", "at": 1}
     assert {"cancelled", "timeout"} <= set(TOOL_ERRORS)
@@ -269,7 +269,7 @@ def test_every_probe_is_registered_once_and_named_in_compat() -> None:
     from collections import Counter
     from pathlib import Path
 
-    from backend.sandbox.compat import HOST_PROBES
+    from .sandbox_compat import HOST_PROBES
 
     source = (Path(__file__).resolve().parents[3] / "native_launcher/crates/backend/src/sandbox/mod.rs").read_text(encoding="utf-8")
     probes = source.split("pub fn probe(", 1)[1].split("pub fn routes(", 1)[0]
