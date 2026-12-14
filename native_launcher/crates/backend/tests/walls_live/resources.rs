@@ -1696,6 +1696,8 @@ pub mod link {
                     Reply { tool: name.into(), answer, text: r.body, value }
                 }
             };
+            // As the tool calls are: a panel answer is in the log too.
+            eprintln!("walls-live: panel {name} {args} -> {:?}: {}", reply.answer, reply.text.chars().take(600).collect::<String>());
             usable(reply)
         }
 
