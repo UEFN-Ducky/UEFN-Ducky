@@ -454,6 +454,12 @@ impl Drop for OwnedSandbox {
         // Off first, as the product's clear does: no Allow outlives its sandbox.
         backend::sandbox::local_servers::forget(&self.owner);
         walls::teardown(&self.dir);
+        // This folder is this case's own (`new` refuses one that exists). A product clear in the
+        // case takes the marker with the folder, and a later walled start makes the folder
+        // again without it: mark it again, so it never stays behind.
+        if self.dir.is_dir() {
+            let _ = fs::write(self.dir.join(MARKER), std::process::id().to_string());
+        }
         remove_marked(&self.dir);
     }
 }
@@ -707,6 +713,16 @@ impl Walled {
         let json = serde_json::to_string(argv).expect("json");
         let mut cmd = self.command(&self.probe, &probe_args(), &[(ATTEMPT_VAR, json.as_str())]);
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        ChildGuard::spawn(&mut cmd).expect("start the walled probe")
+    }
+
+    /// [`Walled::spawn`] with the child's output kept in `log`, so a start that fails says why.
+    fn spawn_logged(&self, argv: &[&str], log: &Path) -> ChildGuard {
+        let json = serde_json::to_string(argv).expect("json");
+        let mut cmd = self.command(&self.probe, &probe_args(), &[(ATTEMPT_VAR, json.as_str())]);
+        let out = fs::File::create(log).unwrap_or_else(|e| panic!("the walled child's log {}: {e}", log.display()));
+        let err = out.try_clone().expect("a second handle on the log");
+        cmd.stdin(Stdio::null()).stdout(out).stderr(err);
         ChildGuard::spawn(&mut cmd).expect("start the walled probe")
     }
 
@@ -1648,12 +1664,19 @@ mod local_servers {
         answer
     }
 
-    /// The panel's `sandbox_status` shows the Allow (`local_servers`, `walls_why`).
+    /// The status the panel's `sandbox_status` answers with (`dispatch`'s `status` route):
+    /// whether it shows the Allow (`local_servers`, `walls_why`). It must see the sandbox first:
+    /// "not open" about a sandbox the product cannot find proves nothing.
+    ///
+    /// Never through the panel method or the service's one-call entry: that entry first runs
+    /// the product's hourly prune, which clears every sandbox whose chat the `Api`'s store has
+    /// no row for. This `Api`'s store is an empty throwaway, so that is every sandbox on the
+    /// PC, this case's own first (`{"exists": false}`, a walled server whose folder is gone).
     fn status_shows_open(api: &Arc<Api>, owner: &str) -> (bool, Value) {
-        let run = product::methods().get("sandbox_status").expect("sandbox_status").run;
-        let status = rt().block_on(run(Arc::clone(api), args(owner, &[]))).unwrap_or_else(|e| panic!("sandbox_status: {e}"));
-        let flag = status.get("local_servers").or_else(|| status.pointer("/result/local_servers")).cloned();
-        (flag == Some(json!(true)), status)
+        assert!(product::methods().contains_key("sandbox_status"), "the panel has no status method");
+        let status = rt().block_on(dispatch::route(api, "status", owner, &args(owner, &[])));
+        assert_eq!(status["exists"], json!(true), "the product's status does not see the sandbox {owner}: {status}");
+        (status.get("local_servers") == Some(&json!(true)), status)
     }
 
     /// `sandbox_http`'s way into this sandbox, from the product's own reads: the loopback of
@@ -1675,11 +1698,33 @@ mod local_servers {
         _guard: ChildGuard,
     }
 
-    fn serve(w: &Walled, name: &str) -> Served {
+    /// The walled server once it listens, or `Err` with its own words when its start was
+    /// refused (the probe's `denied` line). Its output is kept in the sandbox's work folder; a
+    /// server that ends or stays silent fails the case with that output.
+    fn serve(w: &Walled, name: &str) -> Result<Served, String> {
         let port_file = w.work().join(format!("{name}-port.txt"));
-        let guard = w.spawn(&["serve", &ps(&port_file)]);
-        let port = wait_for_file(&port_file, Duration::from_secs(60)).unwrap_or_else(|| panic!("{name}: the walled server never wrote its port"));
-        Served { port: port.parse().expect("a port"), _guard: guard }
+        let log = w.work().join(format!("{name}-server.log"));
+        let mut guard = w.spawn_logged(&["serve", &ps(&port_file)], &log);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(port) = wait_for_file(&port_file, Duration::from_millis(200)) {
+                return Ok(Served { port: port.parse().expect("a port"), _guard: guard });
+            }
+            let said = fs::read_to_string(&log).unwrap_or_default();
+            if let Some(Err(why)) = Outcome::verdict_in(&said) {
+                return Err(why);
+            }
+            let ended = guard.0.try_wait().ok().flatten();
+            assert!(ended.is_none(), "{name}: the walled server ended ({ended:?}) without a port or a reason; its output:\n{said}");
+            assert!(Instant::now() < deadline, "{name}: the walled server neither listened nor said why in 60 s; its output:\n{said}");
+        }
+    }
+
+    /// With loopback closed nothing outside the walls reaches a server in `w`.
+    fn closed_server_is_unreachable(case: &str, w: &Walled, name: &str) {
+        let served = serve(w, name).unwrap_or_else(|why| panic!("{case}: the walled server could not start: {why}"));
+        let got = ask(served.port);
+        assert!(got.is_err(), "{case}: a walled server answered with loopback closed: {got:?}");
     }
 
     /// From outside the walls, as `Way::Direct` reaches a port.
@@ -1744,7 +1789,7 @@ mod local_servers {
         };
         println!("walls-live: {case} on {:?}: {shown} (the person's Allow is Windows only)", w.m.os);
         if outcome != NetOutcome::Blocked {
-            let served = serve(&w, "listed");
+            let served = serve(&w, "listed").unwrap_or_else(|why| panic!("{case}: loopback is open here but the walled server could not start: {why}"));
             let answer = ask(served.port).unwrap_or_else(|e| panic!("{case}: loopback is open here but the walled server did not answer: {e}"));
             assert!(answer.contains("walls-ok"), "{case}: the walled server answered {answer:?}");
         }
@@ -1767,10 +1812,8 @@ mod local_servers {
         assert!(!allow::allowed(&a.sb.owner), "{case}: a new sandbox starts allowed");
         assert_eq!(a.policy.loopback, Loopback::Closed, "{case}: the product's rules open loopback by default");
         assert_eq!(way(&a), Err(relay::NO_NATIVE_RELAY.to_string()), "{case}: sandbox_http does not name the fix");
-        let served = serve(&a, "a");
-        let got = ask(served.port);
-        assert!(got.is_err(), "{case}: a walled server answered with loopback closed: {got:?}");
         assert!(!status_shows_open(&api(&a), &a.sb.owner).0, "{case}: the status shows local servers open");
+        closed_server_is_unreachable(case, &a, "a");
     }
 
     #[test]
@@ -1786,7 +1829,7 @@ mod local_servers {
         assert_eq!(way(&a), Ok(relay::Way::Direct), "{case}: sandbox_http does not reach A directly");
         let (open, status) = status_shows_open(&api, &a.sb.owner);
         assert!(open && status.to_string().contains(allow::WHY_OPEN), "{case}: A's status does not show the Allow: {status}");
-        let served_a = serve(&a, "a");
+        let served_a = serve(&a, "a").unwrap_or_else(|why| panic!("{case}: A's server could not start after the Allow: {why}"));
         let answer = ask(served_a.port).unwrap_or_else(|e| panic!("{case}: A's server did not answer after the Allow: {e}"));
         assert!(answer.contains("walls-ok"), "{case}: A's server answered {answer:?}");
         // B was never allowed.
@@ -1794,9 +1837,7 @@ mod local_servers {
         assert_eq!(walls::rules(&b.sb.owner).expect("B's rules").loopback, Loopback::Closed, "{case}: B's loopback opened");
         assert_eq!(way(&b), Err(relay::NO_NATIVE_RELAY.to_string()), "{case}: B is reachable through sandbox_http");
         assert!(!status_shows_open(&api, &b.sb.owner).0, "{case}: B's status shows local servers open");
-        let served_b = serve(&b, "b");
-        let got = ask(served_b.port);
-        assert!(got.is_err(), "{case}: B's server answered: {got:?}");
+        closed_server_is_unreachable(case, &b, "b");
     }
 
     #[test]
@@ -1868,10 +1909,7 @@ mod local_servers {
         a.refresh_rules();
         assert_eq!(a.policy.loopback, Loopback::Closed, "{case}: switching off left loopback open");
         assert_eq!(way(&a), Err(relay::NO_NATIVE_RELAY.to_string()), "{case}: switched off, still reachable");
-        let served = serve(&a, "off");
-        let got = ask(served.port);
-        assert!(got.is_err(), "{case}: switched off, A's server still answered: {got:?}");
-        drop(served);
+        closed_server_is_unreachable(case, &a, "off");
         // Cleared: the product's own clear drops the Allow first.
         person_allows(&api, &owner, true);
         let cleared = rt().block_on(dispatch::route(&api, "clear", &owner, &args(&owner, &[])));
@@ -2121,6 +2159,19 @@ mod fixture {
         assert_eq!((vm["level"].as_str(), vm["reason"].as_str()), (Some("vm"), Some("")));
         let off: serde_json::Value = serde_json::from_str(&level_report("x", &level::Level::Off)).expect("json");
         assert_eq!((off["level"].as_str(), off["reason"].as_str()), (Some("off"), Some(level::OFF_WHY)));
+    }
+
+    /// The live cases run in this process, on this PC's real sandbox root, with an `Api` whose
+    /// chat store is an empty throwaway. The service's one-call entry (and the panel methods
+    /// that go through it) starts the product's prune, which would clear every sandbox that
+    /// store has no chat for: no live case here may call it.
+    #[test]
+    fn no_live_case_here_reaches_the_products_prune() {
+        let src = include_str!("isolation.rs");
+        let live = src.split("\nmod fixture {").next().expect("the live part");
+        for entry in ["sandbox::call(", "product::call(", "get(\"sandbox_status\")", "get(\"sandbox_call\")", "get(\"sandbox_delete\")"] {
+            assert!(!live.contains(entry), "a live case calls `{entry}`: with a throwaway chat store that prunes the PC's sandboxes");
+        }
     }
 
     #[test]
