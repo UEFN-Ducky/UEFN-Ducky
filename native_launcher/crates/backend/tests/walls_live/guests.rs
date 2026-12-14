@@ -1335,7 +1335,9 @@ mod checks {
         // FakeEngine answers with its arguments: it is no Linux guest and no real run.
         let o = Owned::new(&fake(FakeEngine::ready()), "echo");
         assert!(check_guest_backend(&o).unwrap_err().contains("not Linux"));
-        assert!(check_transfer(&o).unwrap_err().contains("changed"));
+        // On Windows the check first asks for the too-long refusal, which the fake never gives.
+        let why = check_transfer(&o).unwrap_err();
+        assert!(why.contains(if cfg!(windows) { "not refused as too long" } else { "changed" }), "{why}");
         assert!(check_timeout(&o).is_err());
         assert!(check_internet(&o).is_err(), "only a line that is exactly ONLINE counts");
     }
