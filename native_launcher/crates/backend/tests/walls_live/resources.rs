@@ -426,16 +426,18 @@ fn live(name: &str, pools: &[Pool], scenario: Scenario) {
     }
     let root = DataRoot::new(name).expect("data root");
     // A case about containers alone has the VM as its subject: without native walls it runs
-    // against the VM that was set up, or says why it cannot run here.
+    // against the VM that was set up, or says why it cannot run here. With native walls it
+    // needs that VM just the same: a fresh root has none, and setting one up outlasts the case.
     let mut shared = false;
     if pools == [Pool::Containers] {
-        match crate::can::place_vm_case(&format!("caps::{name}"), &root) {
-            None => return,
-            Some(None) => {}
-            Some(Some(data)) => {
+        let Some(placed) = crate::can::place_vm_case(&format!("caps::{name}"), &root) else { return };
+        match container_case_data(placed, crate::can::vm_data()) {
+            Some(data) => {
+                eprintln!("walls-live: caps::{name}: running against the Linux VM set up in {}", data.display());
                 link::use_data(&root, &data).unwrap_or_else(|why| panic!("{name}: {why}"));
                 shared = true;
             }
+            None => eprintln!("walls-live: caps::{name}: WALLS_LIVE_DATA names no data folder with a Linux VM; the case runs in its own root, where it finds none"),
         }
     }
     let mut session = Session(product(&root).unwrap_or_else(|why| panic!("{name}: {why}")), shared);
@@ -447,6 +449,12 @@ fn live(name: &str, pools: &[Pool], scenario: Scenario) {
         }
     }
     scenario(&mut *session.0, &root, &product).unwrap_or_else(|why| panic!("{name}: {why}"));
+}
+
+/// The data folder a container case's backend uses, `None` for its own root: where the case
+/// was `placed` (no native walls), else the `set_up` VM's folder when one is named.
+fn container_case_data(placed: Option<PathBuf>, set_up: Option<PathBuf>) -> Option<PathBuf> {
+    placed.or(set_up)
 }
 
 /// Shuts the budgets down when dropped, so a failing case leaves no job behind. `1`: the
@@ -807,6 +815,22 @@ mod fixture {
             assert!(row != auto && row.memory_mb != auto.memory_mb && row.cores != auto.cores && row.memory_mb <= pc.0 && row.cores <= pc.1, "{row:?} on {pc:?}");
         }
         assert_eq!(expected_automatic(Pool::Clusters, 65536, 32), Cap { memory_mb: 4096, cores: 2 });
+    }
+
+    #[test]
+    fn s9_15_selects_the_five_container_and_budget_cases_and_they_get_the_set_up_vm() {
+        let step = crate::STEPS.iter().find(|s| s.id == "S9.15").unwrap();
+        let mut selected: Vec<&str> = LIVE_CASES.iter().copied().filter(|c| step.filters.iter().any(|f| format!("caps::{c}").starts_with(f))).collect();
+        selected.sort_unstable();
+        assert_eq!(selected, ["budget_automatic_rows", "budget_one_row_changes_alone", "budget_stale_share_released", "container_full_budget_refuses_start", "container_over_cap_stops_alone"]);
+        // The old word selects nothing; the launcher's step is the one command.
+        assert!(crate::DEAD_CI_WORDS.iter().any(|(word, fix)| *word == "resources" && *fix == "caps::"));
+        assert_eq!(crate::launch_args("S9.15").unwrap(), ["--ignored", "caps::container_", "caps::budget_"]);
+        // Native walls or not, a container case's backend uses the set-up VM's folder when one is named.
+        let (placed, set_up) = (PathBuf::from("/placed"), PathBuf::from("/set-up"));
+        assert_eq!(container_case_data(None, Some(set_up.clone())), Some(set_up.clone()), "native walls: the set-up VM, not a fresh root");
+        assert_eq!(container_case_data(Some(placed.clone()), Some(set_up)), Some(placed));
+        assert_eq!(container_case_data(None, None), None);
     }
 
     #[test]
@@ -1886,6 +1910,7 @@ pub mod link {
             let name = format!("{}-{}", job.service, self.jobs.len());
             let handle = match job.pool {
                 Pool::Apps => Handle::App(self.link.launch("Budgets::start(apps)", &name, &self.link.program(&job.command(root)), job.want_mb)?),
+                // `want_mb` is not sent: `sandbox_run` has no argument for a job's memory need.
                 _ => Handle::Run(self.link.background("Budgets::start(containers)", container_line(job), "busybox:1.36")?),
             };
             self.jobs.push(RJob { name: name.clone(), service: job.service.clone(), handle });
