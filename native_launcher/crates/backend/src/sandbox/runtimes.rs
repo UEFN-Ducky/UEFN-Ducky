@@ -164,6 +164,49 @@ pub const SH: [Manifest; 2] = [
         check: "busybox64.exe",
     },
 ];
+/// Ducky's own copies, tried before a manifest's own `url`: `(that url, the copy's url)`. Only
+/// the walled `sh` has one: its publisher's site refuses a PC after a day's downloads, and
+/// without `sh` a walled sandbox has no bash. A copy is a file in the Store's public storage,
+/// served like the app's own downloads at `https://uefnducky.org/api/v1/files/<id>/content`
+/// (the id is given at upload, so a row is added here once a build is uploaded). Every source
+/// is checked against the manifest's one pinned SHA-256: a copy can never serve other bytes.
+const STORE_FIRST: &[(&str, &str)] = &[];
+
+/// Where `spec`'s download is tried, in order: Ducky's own copies from `table`, then its `url`.
+fn sources_in(table: &[(&'static str, &'static str)], spec: &Manifest) -> Vec<&'static str> {
+    table.iter().filter(|(of, _)| *of == spec.url).map(|(_, copy)| *copy).chain([spec.url]).collect()
+}
+
+/// `download` from the first of `sources` whose bytes hash to `sha256`. A source that fails,
+/// or answers other bytes, is left and the next tried; when none is left the error names each
+/// source and what it said. One source: `fetch`'s own answer, as before.
+async fn fetch_first<F, Fut>(sources: &[&str], download: &Path, sha256: &str, fetch: F) -> Result<Value, String>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, String>>,
+{
+    if let [only] = sources {
+        return fetch(only.to_string()).await;
+    }
+    let mut failed = Vec::new();
+    for url in sources {
+        let said = match fetch(url.to_string()).await {
+            Ok(got) => {
+                let at = download.to_path_buf();
+                match tokio::task::spawn_blocking(move || sha256_of(&at)).await.ok().flatten() {
+                    Some(have) if have.eq_ignore_ascii_case(sha256) => return Ok(got),
+                    have => format!("its SHA-256 is {}, not the pinned {sha256}", have.unwrap_or_else(|| "unreadable".into())),
+                }
+            }
+            Err(error) => error,
+        };
+        let _ = tokio::fs::remove_file(download).await;
+        let said = said.strip_prefix(&format!("{url}: ")).unwrap_or(&said);
+        failed.push(format!("{url}: {said}"));
+    }
+    Err(format!("no source gave the pinned file ({})", failed.join("; ")))
+}
+
 /// For the app's third-party notices: busybox-w32's licence and the source of this exact build.
 pub const SH_LICENSE: &str = "GPL-2.0-only";
 pub const SH_SOURCE: &str = "https://frippery.org/files/busybox/busybox-w32-FRP-6354-g5f09fb446.tgz";
@@ -671,7 +714,12 @@ pub async fn setup_pinned(name: &str) -> Value {
         Kind::File => "download",
     };
     let download = base.join(format!("{}.{ext}", spec.folder));
-    let got = fetch::download(spec.url, &download, 300 * 1024 * 1024, spec.sha256, 1800.0).await;
+    let (to, sha256) = (download.clone(), spec.sha256);
+    let fetch_from = |url: String| {
+        let to = to.clone();
+        async move { fetch::download(&url, &to, 300 * 1024 * 1024, sha256, 1800.0).await }
+    };
+    let got = fetch_first(&sources_in(STORE_FIRST, spec), &download, spec.sha256, fetch_from).await;
     let (at, dest) = (download.clone(), folder.clone());
     let unpacked = match got {
         Ok(got) => tokio::task::spawn_blocking(move || install_checked(&at, &dest, spec))
@@ -945,6 +993,98 @@ mod tests {
         }
         assert_eq!((SH_LICENSE, SH_SOURCE.starts_with("https://")), ("GPL-2.0-only", true));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// sha256("x")
+    const SHA_X: &str = "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881";
+    const STORE: &str = "https://uefnducky.org/api/v1/files/f1/content";
+    const PUBLISHER: &str = "https://example.test/sh.exe";
+
+    /// A fetcher that writes `store` / `publisher` (None: fails with a status) and notes each url.
+    async fn fetched(store: Option<&str>, publisher: Option<&str>) -> (Result<Value, String>, Vec<String>, Option<String>) {
+        let dir = scratch();
+        let download = dir.join("sh.download");
+        let asked = std::sync::Mutex::new(Vec::new());
+        let fetch = |url: String| {
+            let bytes = if url == STORE { store } else { publisher }.map(str::to_string);
+            // A copy left by the source before it is never what the next one is judged by.
+            assert!(!download.exists(), "{url} started with an earlier source's file in place");
+            asked.lock().unwrap().push(url.clone());
+            let to = download.clone();
+            async move {
+                match bytes {
+                    Some(bytes) => std::fs::write(&to, bytes).map(|()| json!({"url": url})).map_err(|error| error.to_string()),
+                    None => Err(format!("{url}: HTTP 403")),
+                }
+            }
+        };
+        let got = fetch_first(&[STORE, PUBLISHER], &download, SHA_X, fetch).await;
+        let left = std::fs::read_to_string(&download).ok();
+        let _ = std::fs::remove_dir_all(dir);
+        (got, asked.into_inner().unwrap(), left)
+    }
+
+    #[tokio::test]
+    async fn a_failed_first_source_falls_back_to_the_second() {
+        let (got, asked, left) = fetched(None, Some("x")).await;
+        assert_eq!(got, Ok(json!({"url": PUBLISHER})));
+        assert_eq!(asked, [STORE, PUBLISHER], "Ducky's own copy first");
+        assert_eq!(left.as_deref(), Some("x"));
+        // A first source that answers the pinned bytes is the only one asked.
+        let (got, asked, _) = fetched(Some("x"), Some("x")).await;
+        assert_eq!((got, asked), (Ok(json!({"url": STORE})), vec![STORE.to_string()]));
+    }
+
+    #[tokio::test]
+    async fn a_first_source_with_other_bytes_is_refused_and_the_second_used() {
+        let (got, asked, left) = fetched(Some("y"), Some("x")).await;
+        assert_eq!(got, Ok(json!({"url": PUBLISHER})));
+        assert_eq!(asked, [STORE, PUBLISHER]);
+        assert_eq!(left.as_deref(), Some("x"), "the refused bytes are gone");
+    }
+
+    #[tokio::test]
+    async fn when_every_source_fails_the_message_names_each_one() {
+        let (got, asked, left) = fetched(Some("y"), None).await;
+        let error = got.unwrap_err();
+        assert_eq!(asked, [STORE, PUBLISHER]);
+        assert_eq!(left, None, "nothing unverified stays on disk");
+        let dir = scratch();
+        put(&dir.join("y"), "y");
+        let wrong = sha256_of(&dir.join("y")).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(error, format!("no source gave the pinned file ({STORE}: its SHA-256 is {wrong}, not the pinned {SHA_X}; {PUBLISHER}: HTTP 403)"));
+    }
+
+    #[tokio::test]
+    async fn one_source_is_fetched_exactly_as_before() {
+        let dir = scratch();
+        let download = dir.join("node.zip");
+        let refused = fetch_first(&[PUBLISHER], &download, SHA_X, |url| async move { Err(format!("{url}: HTTP 500")) }).await;
+        assert_eq!(refused, Err(format!("{PUBLISHER}: HTTP 500")), "the fetcher's own words, nothing added");
+        let given = fetch_first(&[PUBLISHER], &download, SHA_X, |_| async { Ok(json!({"sha256": "s"})) }).await;
+        assert_eq!(given, Ok(json!({"sha256": "s"})));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_the_walled_shell_has_a_copy_on_ducky_s_store() {
+        // With a copy: it goes first, the publisher stays the fallback.
+        let table = [(SH[0].url, STORE), ("https://example.test/other", "https://uefnducky.org/api/v1/files/f2/content")];
+        assert_eq!(sources_in(&table, &SH[0]), [STORE, SH[0].url]);
+        assert_eq!(sources_in(&table, &SH[1]), [SH[1].url], "another CPU's copy is never taken");
+        // The shipped table: copies for the shell only, on the Store's public files route, no query (no token).
+        for (of, copy) in STORE_FIRST {
+            assert!(SH.iter().any(|spec| spec.url == *of), "{of} is not a walled shell build");
+            assert!(copy.starts_with("https://uefnducky.org/api/v1/files/") && copy.ends_with("/content") && !copy.contains(['?', '@', '#']), "{copy}");
+        }
+        // node, uv, git and every other runtime keep their one publisher source.
+        for spec in manifests().filter(|spec| spec.name != "sh") {
+            assert_eq!(sources_in(STORE_FIRST, spec), [spec.url], "{}", spec.name);
+        }
+        for spec in &SH {
+            assert_eq!(sources_in(STORE_FIRST, spec).last(), Some(&spec.url), "the publisher is always the last source");
+        }
     }
 
     #[test]
