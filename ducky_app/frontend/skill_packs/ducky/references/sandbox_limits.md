@@ -9,6 +9,10 @@ metadata:
 
 ## Memory and CPU
 
+Compose stacks, Kubernetes files and clusters are not in this version of Ducky: their tools are
+not offered. Points 3 and 4 name them for the version that brings them back; today they apply to
+saved servers and image runs.
+
 1. **Slow, or something died:** `sandbox_stats()` first, before blaming the code. Exit 137 with
    'stopped by its memory cap' is the cap, not a bug.
 2. **One cap** for a service, an app or a cluster: `sandbox_limits(name, memory_mb, cpus)`, no need

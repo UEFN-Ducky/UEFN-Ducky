@@ -403,6 +403,12 @@ fn os_get_now(mut out: Value) -> Value {
         out["choices"] = json!([]);
         out["note"] = json!(if saved { SAVED_BOX_OS } else { why });
     }
+    // What the tab shows a sentence for instead of its controls: only what is left out.
+    let later: serde_json::Map<String, Value> = [("os", Later::BoxOs), ("stacks", Later::Stacks), ("kube", Later::KubeFiles), ("cluster", Later::Cluster)]
+        .into_iter()
+        .filter_map(|(key, what)| not_in_this_version(what).map(|why| (key.to_string(), json!(why))))
+        .collect();
+    out["not_in_this_version"] = Value::Object(later);
     out
 }
 

@@ -562,6 +562,51 @@ it("no chat shows no picker", async () => {
   expect(api.sandbox_os_get).not.toHaveBeenCalled();
 });
 
+// ── Not in this version: the tab shows the backend's sentence instead of a control that refuses ──
+
+const NO_OS = "Choosing a Linux OS for a sandbox is not in this version of Ducky. Run a command in an image instead: sandbox_run with image.";
+const NO_STACKS = "Compose stacks are not in this version of Ducky. Run a command in an image instead: sandbox_run with image.";
+const NO_KUBE = "Kubernetes files are not in this version of Ducky. Run a command in an image instead: sandbox_run with image.";
+const NO_CLUSTER = "A Kubernetes cluster is not in this version of Ducky. Run a command in an image instead: sandbox_run with image.";
+const SAVED_OS = "Choosing a Linux OS for a sandbox is not in this version of Ducky, and this sandbox was set to one earlier. Nothing ran. Switch it back to this PC: sandbox_os with os=\"pc\", or the Sandbox tab.";
+const LEFT_OUT = { os: NO_OS, stacks: NO_STACKS, kube: NO_KUBE, cluster: NO_CLUSTER };
+
+it("a Linux OS left out: no picker for a sandbox on this PC", async () => {
+  api.sandbox_os_get.mockResolvedValue({ ...OS_INFO, choices: [], note: NO_OS, not_in_this_version: LEFT_OUT });
+  openApp();
+  await waitFor(() => expect(api.sandbox_os_get).toHaveBeenCalledWith("c1"));
+  await act(async () => {});
+  expect(screen.queryByLabelText("Operating system")).toBeNull();
+  expect(screen.queryByText(/Linux runs in Ducky's Linux VM/)).toBeNull();
+  expect(screen.queryByRole("button", { name: "Switch back to this PC" })).toBeNull();
+});
+
+it("a sandbox set to Linux earlier shows the sentence and goes back to this PC", async () => {
+  api.sandbox_os_get.mockResolvedValue({ ...OS_INFO, os: "ubuntu", choices: [], note: SAVED_OS, not_in_this_version: LEFT_OUT });
+  api.sandbox_os_set.mockResolvedValue({ ok: true, os: "" });
+  openApp();
+  expect(await screen.findByText(SAVED_OS)).toBeTruthy();
+  expect(screen.queryByLabelText("Operating system")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Switch back to this PC" }));
+  await waitFor(() => expect(api.sandbox_os_set).toHaveBeenCalledWith("", "c1"));
+});
+
+it("stacks and clusters left out: their pages show the sentence and offer no control", async () => {
+  api.sandbox_os_get.mockResolvedValue({ ...OS_INFO, choices: [], note: NO_OS, not_in_this_version: LEFT_OUT });
+  render(<SandboxView widthPx={1200} />);
+  await screen.findByText("ducky-ui-dev");
+  fireEvent.click(screen.getByRole("tab", { name: "Projects" }));
+  expect(await screen.findByText(NO_STACKS, {}, { timeout: 4000 })).toBeTruthy();
+  expect(screen.queryByText(NO_CHAT_FOR_COMPOSE)).toBeNull();
+  fireEvent.click(screen.getByRole("tab", { name: "Clusters" }));
+  const clusters = screen.getByRole("tabpanel", { name: "Clusters" });
+  await waitFor(() => expect(clusters.textContent).toContain(NO_CLUSTER), { timeout: 4000 });
+  expect(clusters.textContent).toContain(NO_KUBE);
+  expect(within(clusters).queryByRole("button")).toBeNull();
+  expect(api.sandbox_compose_preview).not.toHaveBeenCalled();
+  expect(api.sandbox_compose_apply).not.toHaveBeenCalled();
+});
+
 it("compare sends the row's project", async () => {
   let project = "shop-a";
   const recovery = makeRecoveryApi(() => project);

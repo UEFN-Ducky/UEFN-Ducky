@@ -71,6 +71,36 @@ pub fn tools() -> HashMap<&'static str, Run> {
     all
 }
 
+/// The feature a tool is all of, for the features a version can leave out. `sandbox_os` is not
+/// here: it stays, so a sandbox an earlier version set to Linux can go back with `os="pc"`.
+fn feature_of(name: &str) -> Option<super::vm::Later> {
+    use super::vm::Later;
+    match name {
+        "sandbox_stack_up" | "sandbox_stack_down" | "sandbox_stack_logs" => Some(Later::Stacks),
+        "sandbox_kube_apply" | "sandbox_kube_delete" => Some(Later::KubeFiles),
+        "sandbox_k8s_start" | "sandbox_k8s" | "sandbox_k8s_load" | "sandbox_k8s_stop" => Some(Later::Cluster),
+        _ => None,
+    }
+}
+
+/// Whether agents are offered `name` now: not while its feature is left out of this version
+/// (`vm::not_in_this_version`, the same switch that refuses its call). The tool stays in
+/// [`tools`] and in the contract, so a call from an old prompt still answers the sentence.
+pub fn offered(name: &str) -> bool {
+    feature_of(name).and_then(super::vm::not_in_this_version).is_none()
+}
+
+/// `sandbox_os` as agents read it while a Linux OS is not in this version.
+pub const SANDBOX_OS_NOW: &str = "Read the operating system this chat's sandbox runs as, or switch it back to this PC. \
+Choosing a Linux OS is not in this version of Ducky: run a command in an image instead (sandbox_run with image). \
+No argument: the current OS. os='pc': back to this PC's own OS, for a sandbox an earlier version set to Linux. \
+Refuses any other os, and setting it in Ask and Plan mode.";
+
+/// A tool's description for this version when it differs from the contract's; `None`: the contract's.
+pub fn description_now(name: &str) -> Option<&'static str> {
+    (name == "sandbox_os" && super::vm::not_in_this_version(super::vm::Later::BoxOs).is_some()).then_some(SANDBOX_OS_NOW)
+}
+
 fn own_tools() -> HashMap<&'static str, Run> {
     table! {
         sandbox_open,
@@ -1174,6 +1204,47 @@ mod tests {
             assert!(why.ends_with("Run a command in an image instead: sandbox_run with image."), "{why}");
         }
         assert_eq!(vm::not_in_this_version(Later::Stacks), Some(NO_STACKS));
+    }
+
+    #[test]
+    fn agents_are_not_offered_the_tools_of_what_this_version_leaves_out() {
+        use crate::sandbox::vm::{self, Later};
+        let left_out = ["sandbox_stack_up", "sandbox_stack_down", "sandbox_stack_logs", "sandbox_kube_apply", "sandbox_kube_delete", "sandbox_k8s_start", "sandbox_k8s", "sandbox_k8s_load", "sandbox_k8s_stop"];
+        // Each is a real tool (a typo here would list it again without anyone noticing), still
+        // in the table and the contract, and its feature is one this version leaves out.
+        for name in left_out {
+            assert!(super::tools().contains_key(name) && crate::tools::CONTRACT.contains_key(name), "{name}");
+            assert!(super::feature_of(name).and_then(vm::not_in_this_version).is_some() && !super::offered(name), "{name}");
+        }
+        // Every engine tool but the image build is one of them; the build stays offered.
+        for name in crate::mcp::catalog::ENGINE_TOOLS {
+            assert_eq!(super::offered(name), *name == "sandbox_image_build", "{name}");
+        }
+        // The list agents read: the contract without those nine, nothing else missing.
+        let rows = crate::tools::offered();
+        let names: Vec<&str> = rows.iter().filter_map(|row| row["name"].as_str()).collect();
+        assert_eq!(names.len(), crate::tools::CONTRACT.len() - left_out.len());
+        assert!(!names.iter().any(|name| left_out.contains(name)));
+        for name in ["sandbox_run", "sandbox_image_build", "sandbox_os", "sandbox_open", "sandbox_limits"] {
+            assert!(names.contains(&name), "{name} stays offered");
+        }
+        assert!(!crate::tools::catalog().iter().any(|row| left_out.contains(&row["name"].as_str().unwrap_or_default())));
+        // sandbox_os stays for the way back, and no longer says a Linux OS can be chosen.
+        let os = rows.iter().find(|row| row["name"] == "sandbox_os").expect("sandbox_os");
+        let text = os["description"].as_str().unwrap();
+        assert_eq!(text, super::SANDBOX_OS_NOW);
+        assert!(text.contains("os='pc'") && text.contains("not in this version of Ducky") && !text.contains("ubuntu"), "{text}");
+        assert_eq!(os["inputSchema"], crate::tools::CONTRACT["sandbox_os"]["input"]);
+        assert!(vm::not_in_this_version(Later::BoxOs).is_some() && super::description_now("sandbox_run").is_none());
+        // Every other row is the contract's own.
+        let run = rows.iter().find(|row| row["name"] == "sandbox_run").unwrap();
+        assert_eq!(run["description"], crate::tools::CONTRACT["sandbox_run"]["description"]);
+        // The lists agents and the person read are built from that one function, never the contract directly.
+        for (file, source) in [("mcp/dispatch.rs", include_str!("../mcp/dispatch.rs")), ("mcp/plugin_gate.rs", include_str!("../mcp/plugin_gate.rs")), ("port_mcp/mod.rs", include_str!("../port_mcp/mod.rs"))] {
+            let code = source.split("\nmod tests").next().unwrap();
+            assert!(code.contains("crate::tools::offered()"), "{file}");
+            assert!(!code.contains("CONTRACT.iter()") && !code.contains("CONTRACT.keys()"), "{file} lists from the contract itself");
+        }
     }
 
     #[test]

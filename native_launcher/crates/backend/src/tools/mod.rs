@@ -152,13 +152,29 @@ pub fn listing(name: &str) -> Option<Value> {
     Some(json!({"name": name, "description": tool["description"], "inputSchema": tool["input"]}))
 }
 
+/// The contract's tools as agents are offered them now, in the contract's order: every tool
+/// but those of a feature this version leaves out (`sandbox::tools::offered`), each with this
+/// version's description where it differs (`sandbox::tools::description_now`). Every list an
+/// agent or the person reads is built from this, never from [`CONTRACT`] directly; a tool not
+/// offered still runs when called and answers its one sentence.
+pub fn offered() -> Vec<Value> {
+    CONTRACT
+        .iter()
+        .filter(|(name, _)| crate::sandbox::tools::offered(name))
+        .map(|(name, tool)| {
+            let description = crate::sandbox::tools::description_now(name).map_or_else(|| tool["description"].clone(), Value::from);
+            json!({"name": name, "description": description, "inputSchema": tool["input"]})
+        })
+        .collect()
+}
+
 /// The `tools/list` rows of the tools that run here, by name.
 /// ponytail: full contract schemas; the lean list (`plugin_gate.lean_schema`) is the MCP
 /// server's to shape, as it is Python's today.
 pub fn catalog() -> Vec<Value> {
-    let mut names: Vec<&str> = TABLE.keys().copied().collect();
-    names.sort_unstable();
-    names.into_iter().filter_map(listing).collect()
+    let mut rows: Vec<Value> = offered().into_iter().filter(|row| row["name"].as_str().is_some_and(|name| TABLE.contains_key(name))).collect();
+    rows.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    rows
 }
 
 /// Whether this call runs here. What is left are runtime conditions, not arguments:
@@ -268,7 +284,11 @@ mod tests {
         for name in &listed {
             assert!(super::listing(name).is_some(), "{name} is not in tool_contract.json");
         }
-        assert_eq!(super::catalog().len(), listed.len());
+        // The list agents read is every one of them but the nine tools of what this version
+        // leaves out (`sandbox::tools::offered`): those stay in the table and the contract.
+        let offered = listed.iter().filter(|name| crate::sandbox::tools::offered(name)).count();
+        assert_eq!(offered, listed.len() - 9);
+        assert_eq!(super::catalog().len(), offered);
     }
 
     #[test]

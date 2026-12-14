@@ -107,7 +107,7 @@ pub fn listed(tools: Vec<Value>, plugin_tools: &HashSet<String>, strict: bool) -
 /// on demand, then each listener command no tool covers. Nothing here waits on UEFN: the
 /// listener commands are the last kept manifest.
 pub fn registered(plugin_rows: Vec<Value>, nested_rows: Vec<Value>, servers: &Map<String, Value>, manifest: &[Value]) -> Vec<Value> {
-    let mut tools: Vec<Value> = crate::tools::CONTRACT.iter().map(|(name, tool)| json!({"name": name, "description": tool["description"], "inputSchema": tool["input"]})).collect();
+    let mut tools: Vec<Value> = crate::tools::offered();
     mark_always_load(&mut tools, CORE_TOOLS);
     let mut seen: HashSet<String> = tools.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
     for row in plugin_rows.into_iter().chain(super::bridge_proxy::listed_tools(nested_rows, &super::bridge_proxy::on_demand_server_ids(servers)).iter().map(super::bridge_proxy::proxy_row)) {

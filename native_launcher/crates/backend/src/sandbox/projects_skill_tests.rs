@@ -13,6 +13,8 @@ const CODE: &str = concat!(include_str!("agent_actions.rs"), include_str!("agent
 const OTHER_TOOLS: &[&str] = &[
     "sandbox_stack_up", "sandbox_stack_logs", "sandbox_stack_down", "sandbox_network_join", "sandbox_kube_apply",
     "sandbox_k8s_start", "sandbox_k8s", "sandbox_k8s_load", "sandbox_k8s_stop", "sandbox_image_build", "sandbox_stats",
+    // What the skill points to while stacks, Kubernetes files and clusters are not in this version.
+    "sandbox_run",
 ];
 
 /// Every `sandbox_name` or `sandbox_name(args)` in `text`: (name, args when called).

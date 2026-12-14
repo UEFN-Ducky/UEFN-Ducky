@@ -202,8 +202,8 @@ pub async fn is_nested_tool(name: &str) -> bool {
 
 async fn gather() -> Tools {
     let mut tools = Tools::default();
-    for (name, tool) in crate::tools::CONTRACT.iter() {
-        tools.add(json!({"name": name, "description": tool["description"], "inputSchema": tool["input"]}), Home::Builtin);
+    for row in crate::tools::offered() {
+        tools.add(row, Home::Builtin);
     }
     if let Some(pool) = crate::plugins::pool() {
         for row in pool.list_tools().await {
@@ -397,8 +397,8 @@ pub(crate) async fn diagnostics(server_id: &str, mode: &str) -> Value {
         let mut servers = crate::agent::turn::categories::builtin_group_rows(&disabled);
         for row in &servers {
             let group = pystr(&row["id"]);
-            let tools = crate::tools::CONTRACT.iter().filter(|(name, _)| crate::agent::turn::categories::builtin_group_for_tool(name) == Some(group.as_str()));
-            inventories.insert(group.clone(), tools.map(|(name, tool)| json!({"name": name, "description": tool["description"], "inputSchema": tool["input"]})).collect());
+            let tools = crate::tools::offered().into_iter().filter(|row| crate::agent::turn::categories::builtin_group_for_tool(row["name"].as_str().unwrap_or_default()) == Some(group.as_str()));
+            inventories.insert(group.clone(), tools.collect());
         }
         servers.extend(stored.into_iter().map(|(id, block)| json!({"id": id, "enabled": block["disabled"] != true, "kind": "mcp"})));
         Some(super::catalog::Observed { servers, inventories, complete: crate::plugins::pool().is_some(), ..Default::default() })

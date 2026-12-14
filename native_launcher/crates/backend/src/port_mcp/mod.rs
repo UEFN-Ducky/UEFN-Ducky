@@ -397,7 +397,7 @@ pub async fn test_mcp_server(api: Arc<Api>, args: Fields) -> Result<Value, Strin
     let server_id = text(&args, "server_id").trim().to_string();
     let pid = server_id.to_lowercase();
     if is_builtin_group(&pid) {
-        let tools: Vec<Value> = crate::tools::CONTRACT.keys().map(|name| json!({"name": name})).collect();
+        let tools: Vec<Value> = crate::tools::offered();
         return Ok(counted(count_builtin_group_tools(&pid, &tools)));
     }
     let desktop = Desktop::read(&api).await;
@@ -480,7 +480,7 @@ pub async fn get_mcp_tools_catalog(api: Arc<Api>, _args: Fields) -> Result<Value
 
 /// The app's own tools and the desktop plugins' (`_ensure_mcp().list_tools()`).
 async fn app_tools() -> Vec<Value> {
-    let mut tools: Vec<Value> = crate::tools::CONTRACT.iter().map(|(name, tool)| json!({"name": name, "description": tool["description"], "inputSchema": tool["input"]})).collect();
+    let mut tools: Vec<Value> = crate::tools::offered();
     if let Some(pool) = crate::plugins::pool() {
         tools.extend(pool.list_tools().await);
     }

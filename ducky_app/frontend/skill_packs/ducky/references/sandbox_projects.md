@@ -7,6 +7,16 @@ metadata:
   load_condition: "Running a server or several services together (web, API, database), a compose.yaml, joining another chat's stack, Kubernetes manifests, a Helm chart or an Ingress; a sandbox service that fails, is unhealthy or needs a change or a rollback"
 ---
 
+## Not in this version of Ducky
+
+Compose stacks (`sandbox_stack_up`, `sandbox_stack_down`, `sandbox_stack_logs`), Kubernetes files
+(`sandbox_kube_apply`), the real cluster (`sandbox_k8s_start`, `sandbox_k8s`, `sandbox_k8s_load`,
+`sandbox_k8s_stop`) and a Linux OS for the sandbox are left out of this version. Those tools are
+not offered, and a call answers one sentence. Today: one saved server from an image (the first
+row below), or one command in an image with `sandbox_run(command, image)`. For several services,
+run each as its own saved server. The parts below about stacks, Kubernetes and clusters describe
+the version that brings them back.
+
 ## Pick the smallest thing that works
 
 Use the chat's existing sandbox and services first (`sandbox_inventory()`); never start a

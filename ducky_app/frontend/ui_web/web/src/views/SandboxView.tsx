@@ -725,6 +725,47 @@ interface SandboxOsInfo {
   choices: { id: string; label: string }[];
   pc: string;
   vm_ready: boolean;
+  /** Set while this Ducky leaves a Linux OS out: its one sentence (with the way back when one is saved). */
+  note?: string;
+  not_in_this_version?: Later;
+}
+
+// ── Not in this version: what this Ducky's backend says it leaves out, each with its one sentence ──
+
+/** Feature → the backend's sentence; a feature it offers has no key. */
+export type Later = Partial<Record<"os" | "stacks" | "kube" | "cluster", string>>;
+
+/** What this Ducky leaves out (`sandbox_os_get` says; it needs no chat and no engine). `null` while it is asked. */
+function useLater(): Later | null {
+  const [later, setLater] = useState<Later | null>(null);
+  useEffect(() => {
+    let live = true;
+    void panelCall<({ ok: true } & SandboxOsInfo) | Refused>("sandbox_os_get", "").then(
+      (r) => live && setLater(refused(r) ? {} : r.not_in_this_version ?? {}),
+      () => live && setLater({}),
+    );
+    return () => void (live = false);
+  }, []);
+  return later;
+}
+
+/** The sentences for the features in `keys` this Ducky leaves out, shown in place of their controls. */
+function LaterNotice({ said }: { said: string[] }) {
+  return (
+    <div className="sandbox-tab__muted" role="status">
+      {said.map((s) => <p key={s}>{s}</p>)}
+    </div>
+  );
+}
+
+/** `Page`, or the sentence of each feature in `keys` that is left out: no control that leads to a refusal. */
+export function laterOr<P extends object>(keys: (keyof Later)[], Page: ComponentType<P>): ComponentType<P> {
+  return function LaterPage(props: P) {
+    const later = useLater();
+    if (!later) return null;
+    const said = keys.map((k) => later[k]).filter((s): s is string => !!s);
+    return said.length ? <LaterNotice said={said} /> : <Page {...props} />;
+  };
 }
 
 const PC_NAMES: Record<string, string> = { windows: "Windows", macos: "macOS", linux: "Linux" };
@@ -768,6 +809,18 @@ function OsPicker({ chatId, setUpVm }: { chatId: string; setUpVm?: () => Promise
   };
 
   if (!info) return error ? <p className="sandbox-tab__os-error" role="alert">{error}</p> : null;
+  // A Linux OS is not in this version: no picker. A sandbox an earlier version set to Linux
+  // shows the sentence and its one way on, back to this PC.
+  if (info.note) {
+    if (!info.os) return null;
+    return (
+      <div className="sandbox-tab__os">
+        <p className="sandbox-tab__muted" role="status">{info.note}</p>
+        <button type="button" className="sandbox-tab__back" disabled={busy} onClick={() => void change("")}>Switch back to this PC</button>
+        {error ? <span className="sandbox-tab__os-error" role="alert">{error}</span> : null}
+      </div>
+    );
+  }
   return (
     <div className="sandbox-tab__os">
       <label htmlFor={selectId}>Operating system</label>
@@ -804,10 +857,13 @@ function buildPageMounts(env: ShellEnv): SandboxPageMount[] {
       const projectId = [...ctx.rowState.selected][0];
       const projectChat = projectId ? env.rows().find((r) => r.id === projectId)?.conv_id : undefined;
       composeChat = projectChat || env.chatId();
+      const later = useLater();
       return (
         <>
           <ProjectList {...ctx} />
-          {composeChat ? (
+          {!later ? null : later.stacks ? (
+            <LaterNotice said={[later.stacks]} />
+          ) : composeChat ? (
             <ComposeProject key={composeChat} api={composeApi} availableFiles={[]} availableProfiles={[]} onOpenSource={() => undefined}
               onOpenView={(view, service) => env.openByName(service, view === "limits" ? "details" : view)} />
           ) : (
@@ -857,7 +913,12 @@ function buildPageMounts(env: ShellEnv): SandboxPageMount[] {
       props: (ctx) => ctx,
     }),
     definePage<SandboxPageProps>({ id: "networks", title: "Networks", load: () => import("./sandbox/NetworksPage"), props: (ctx) => ctx }),
-    definePage<SandboxPageProps>({ id: "clusters", title: "Clusters", load: () => import("./sandbox/KubernetesPane"), props: (ctx) => ctx }),
+    definePage<SandboxPageProps>({
+      id: "clusters",
+      title: "Clusters",
+      load: async () => ({ default: laterOr(["cluster", "kube"], (await import("./sandbox/KubernetesPane")).default) }),
+      props: (ctx) => ctx,
+    }),
     definePage<SandboxPageProps>({ id: "budgets", title: "Use and limits", load: async () => ({ default: BudgetsPage }), props: (ctx) => ctx }),
     definePage<BuildsPageProps>({
       id: "builds",

@@ -1316,6 +1316,10 @@ export interface SandboxOs {
   choices: SandboxOsChoice[];
   pc: "windows" | "macos" | "linux";
   vm_ready: boolean;
+  /** While a Linux OS is not in this version: its one sentence; `choices` is then empty. */
+  note?: string;
+  /** The features this Ducky leaves out, each with its one sentence. */
+  not_in_this_version?: Partial<Record<"os" | "stacks" | "kube" | "cluster", string>>;
 }
 
 /** One page of a list; `next_cursor` null = last page. */
