@@ -232,6 +232,10 @@ jobs:
               c.setdefault("may_be_unsupported", False)
               c.setdefault("userns_check", False)
               c.setdefault("sandbox_check", False)
+              # Seconds one test may take before it is killed and reported as timed out. Heavy
+              # cases build images, wait out the idle guest (600 s) and start clusters.
+              c.setdefault("test_limit", 1500 if c["heavy"] else 900)
+              assert 60 <= c["test_limit"] < c["timeout"] * 60, f"{n}: the per-test limit must fit inside the job's"
               # sandbox-check --full needs the engine, which the probe proves before anything is built.
               assert not c["sandbox_check"] or "podman-rootless" in c["needs"], f"{n}: the sandbox check needs rootless Podman"
               words = c["filters"].split()
@@ -318,6 +322,7 @@ jobs:
       HEAVY: ${{ matrix.heavy }}
       USERNS_CHECK: ${{ matrix.userns_check }}
       SANDBOX_CHECK: ${{ matrix.sandbox_check }}
+      TEST_LIMIT: ${{ matrix.test_limit }}
       REQUIRES: ${{ matrix.requires }}
       MAY_BE_UNSUPPORTED: ${{ matrix.may_be_unsupported }}
       DUCKY_WALLS_CASE: ${{ matrix.case }}
@@ -427,7 +432,7 @@ jobs:
           sudo apparmor_parser -R "$PROFILE" 2>/dev/null || true
           if sudo aa-status | grep -qw uefn-ducky-bwrap; then echo "::error::uefn-ducky-bwrap still loaded"; exit 1; fi
           level() {
-            WALLS_LIVE_EXPECT_LEVEL=$1 WALLS_LIVE_EXPECT_REASON=$2 cargo test --manifest-path native_launcher/Cargo.toml \
+            WALLS_LIVE_EXPECT_LEVEL=$1 WALLS_LIVE_EXPECT_REASON=$2 timeout -k 15 "$TEST_LIMIT" cargo test --manifest-path native_launcher/Cargo.toml \
               -p backend --test walls_live -- --ignored --exact native::report_level --nocapture
           }
           level Missing AppArmor
@@ -435,13 +440,36 @@ jobs:
           sudo aa-status | grep -qw uefn-ducky-bwrap || { echo "::error::uefn-ducky-bwrap did not load"; exit 1; }
           level Native ""
 
+      # One test per invocation, its output not held back: a panic prints when it happens (libtest
+      # shows captured output only after the last test, which a cancelled step never reaches). A
+      # test past its limit is killed with its whole process group and named; the rest still run.
+      # tests.tsv (name, verdict, seconds) is written test by test, for Result.
       - name: Tests
         id: run
         if: steps.probe.outputs.supported == 'true' && steps.list.outputs.listed != '0'
         run: |
-          threads=$([ "$HEAVY" = true ] && echo 1 || nproc)
-          # shellcheck disable=SC2086
-          cargo test --manifest-path native_launcher/Cargo.toml -p backend $CARGO_SEL -- $LIBTEST_IGNORED $FILTERS --test-threads="$threads"
+          set -o pipefail
+          mapfile -t tests < <(grep ': test$' "$RUNNER_TEMP/list.txt" | sed 's/: test$//')
+          results="$RUNNER_TEMP/tests.tsv"; : > "$results"
+          bad=0
+          for t in "${tests[@]}"; do
+            echo "=== $t (limit $TEST_LIMIT s)"
+            start=$SECONDS
+            # shellcheck disable=SC2086
+            timeout -k 15 "$TEST_LIMIT" cargo test --manifest-path native_launcher/Cargo.toml -p backend $CARGO_SEL -- $LIBTEST_IGNORED --exact "$t" --nocapture --test-threads=1 &
+            pid=$!
+            # timeout leads its own process group: Cleanup kills the group if this step is cancelled.
+            echo "$pid" >> "$RUNNER_TEMP/test-groups"
+            code=0; wait "$pid" || code=$?
+            case "$code" in
+              0) verdict=passed ;;
+              124|137) verdict="timed out after $TEST_LIMIT s" ;;
+              *) verdict="failed (exit $code)" ;;
+            esac
+            printf '%s\t%s\t%s\n' "$t" "$verdict" "$((SECONDS - start))" >> "$results"
+            [ "$code" -eq 0 ] || { bad=$((bad + 1)); echo "::error::$CASE: $t: $verdict"; }
+          done
+          [ "$bad" -eq 0 ] || { echo "::error::$CASE: $bad of ${#tests[@]} tests failed"; exit 1; }
 
       # VM fallback case: the candidate's own whole-PC check after the tests, as windows-tests
       # runs it (on Linux the engine is rootless Podman: there is no machine to set up first).
@@ -478,6 +506,12 @@ jobs:
           # A cleanup command that errors fails this step. pkill and the profile unload answer
           # non-zero when there was nothing to stop: the leftover scan below covers those.
           must() { "$@" || { echo "::error::$CASE cleanup: '$*' failed"; bad=1; }; }
+          # Named before anything is killed: pid, process group, age in seconds, full command line.
+          procs() { local p; p=$(pgrep -d, -f "$1") && ps -o pid=,pgid=,etimes=,args= -p "$p"; }
+          echo "still running before cleanup (pid, group, age in s, command):"
+          procs 'Ducky-Backend|qemu-system|walls_live|desktop_cases|cargo test' || echo "  nothing"
+          # The Tests step's process groups, one per test: everything a cancelled test started.
+          for g in $(cat "$RUNNER_TEMP/test-groups" 2>/dev/null); do kill -KILL -- "-$g" 2>/dev/null; done
           if command -v podman >/dev/null; then
             # Long flags only, and stop before rm: podman 3.4 (ubuntu-22.04) has no rm timeout.
             must podman pod rm --all --force
@@ -493,8 +527,9 @@ jobs:
           left=""
           [ "$USERNS_CHECK" = true ] && sudo aa-status 2>/dev/null | grep -qw uefn-ducky-bwrap && left="$left apparmor-profile"
           command -v podman >/dev/null && [ -n "$(podman ps -aq)" ] && left="$left containers"
-          pgrep -f qemu-system >/dev/null && left="$left vm"
-          pgrep -f Ducky-Backend >/dev/null && left="$left backend"
+          # procs prints each survivor (pid, group, age, command line), so the leftover has a name.
+          procs qemu-system && left="$left vm"
+          procs Ducky-Backend && left="$left backend"
           [ -n "$(find /sys/fs/cgroup -maxdepth 6 -type d -name 'ducky*' 2>/dev/null)" ] && left="$left cgroups"
           [ -n "$DUCKY_WALLS_TMP" ] && [ -e "$DUCKY_WALLS_TMP" ] && left="$left tmp"
           [ -z "$left" ] || { echo "::error::$CASE left behind:$left"; bad=1; }
@@ -550,6 +585,11 @@ jobs:
           userns = e.get("USERNS") or "skipped"
           if e.get("USERNS_CHECK") == "true" and status == "passed" and userns != "success":
               status = "failed"  # the Missing-then-Native check is part of the case
+          # The Tests step's own record: one row per test that ended (name, verdict, seconds).
+          rows = [l.split("\t") for l in (read(Path(e["RUNNER_TEMP"], "tests.tsv")) or "").splitlines() if l.count("\t") == 2]
+          tests_failed = [f"{name}: {verdict}" for name, verdict, _ in rows if verdict != "passed"]
+          if status == "failed" and tests_failed and not reason:
+              reason = f"{len(tests_failed)} of {listed} tests failed; first: {tests_failed[0]}"
           check = e.get("CHECK") or "skipped"
           if e.get("SANDBOX_CHECK") == "true" and status in ("passed", "failed") and check != "success":
               # sandbox-check --full is part of the case: skipped or failed is never a pass
@@ -567,6 +607,8 @@ jobs:
               "target": e["TARGET"],
               "filters": e["FILTERS"].split(),
               "tests_listed": listed,
+              "tests_ended": len(rows),
+              "tests_failed": tests_failed,
               "userns_levels": {"success": "Missing then Native"}.get(userns, userns) if e.get("USERNS_CHECK") == "true" else None,
               "sandbox_check_exit": int(e["CHECK_EXIT"]) if e.get("CHECK_EXIT", "").isdigit() else None,
               "cleanup": "ok" if e.get("CLEANUP") == "success" else "failed",

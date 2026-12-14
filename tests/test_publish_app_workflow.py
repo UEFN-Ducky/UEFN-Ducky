@@ -369,6 +369,41 @@ def test_windows_walls_keep_each_runners_build_level_and_reason():
     assert "or no_level):" in summary  # a native pass without a level fails the verdict
 
 
+def test_linux_walls_show_each_failure_at_once_and_name_leftovers():
+    """A cancelled case must still hold its failures' text: one test per invocation with
+    --nocapture, each under its own time limit (timed out = failed, by name), and Cleanup
+    prints every leftover's pid, age and command line before it kills anything."""
+    import yaml
+
+    doc = yaml.safe_load((ROOT / ".github" / "workflows" / "linux-tests.yml").read_text(encoding="utf-8"))
+    plan = next(s for s in doc["jobs"]["walls-plan"]["steps"] if s.get("id") == "plan")["run"]
+    assert 'c.setdefault("test_limit"' in plan
+    walls = doc["jobs"]["walls"]
+    assert walls["env"]["TEST_LIMIT"] == "${{ matrix.test_limit }}"
+    steps = {s.get("name"): s for s in walls["steps"]}
+
+    tests = steps["Tests"]["run"]
+    assert "set -o pipefail" in tests
+    line = next(l for l in tests.splitlines() if "cargo test" in l)
+    assert 'timeout -k 15 "$TEST_LIMIT" cargo test' in line  # every test has a limit
+    assert '--exact "$t"' in line and "--nocapture" in line  # one test, output as it happens
+    assert "$FILTERS" not in line  # never the whole selection in one invocation
+    assert 'verdict="timed out after $TEST_LIMIT s"' in tests and "unsupported" not in tests
+    assert tests.index("timed out after") < tests.index('>> "$results"') < tests.index("done")  # recorded test by test
+    assert 'timeout -k 15 "$TEST_LIMIT" cargo test' in steps["AppArmor userns levels"]["run"]
+
+    cleanup = steps["Cleanup"]["run"]
+    show, kill = cleanup.index("procs 'Ducky-Backend"), cleanup.index("kill -KILL")
+    assert "ps -o pid=,pgid=,etimes=,args=" in cleanup  # pid, group, age, full command line
+    assert show < kill < cleanup.index("pkill -f qemu-system") < cleanup.index('left=""')  # print, kill the groups, then scan
+    assert '"$RUNNER_TEMP/test-groups"' in cleanup and '>> "$RUNNER_TEMP/test-groups"' in tests
+    assert 'procs Ducky-Backend && left="$left backend"' in cleanup  # a survivor is named, and still fails
+    assert '[ -z "$bad" ] || exit 1' in cleanup
+
+    result = steps["Result"]["run"]
+    assert '"tests_failed": tests_failed' in result and "tests.tsv" in result
+
+
 def test_gate_jobs_get_no_secrets():
     import yaml
 
