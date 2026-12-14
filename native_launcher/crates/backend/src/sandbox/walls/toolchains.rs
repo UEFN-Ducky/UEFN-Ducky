@@ -33,12 +33,13 @@ fn under(base: &Path, rel: &str) -> PathBuf {
     rel.split('/').fold(base.to_path_buf(), |p, part| p.join(part))
 }
 
-/// The comparison form of a path: Windows names are case-insensitive.
+/// The comparison form of a path: Windows names are case-insensitive, and on a Mac `/tmp`,
+/// `/var` and `/etc` are links into `/private` (one folder, two spellings).
 fn key(os: Os, p: &Path) -> PathBuf {
-    if os == Os::Windows {
-        PathBuf::from(p.to_string_lossy().to_lowercase())
-    } else {
-        p.to_path_buf()
+    match os {
+        Os::Windows => PathBuf::from(p.to_string_lossy().to_lowercase()),
+        Os::Mac => super::macos::real(p),
+        Os::Linux => p.to_path_buf(),
     }
 }
 
@@ -194,8 +195,33 @@ mod tests {
     fn a_folder_inside_a_granted_folder_is_dropped() {
         let tools = under(&root(), "tools");
         let inner = under(&tools, "bin");
-        let g = toolchain_grants(host(), &[inner.clone(), tools.clone(), tools.clone()], &Profile::default(), &[inner], &[], |_| true);
+        // Only these exist: on a Mac the known system homes (`/opt/homebrew`) would be granted too.
+        let exists = |p: &Path| p.starts_with(&tools);
+        let g = toolchain_grants(host(), &[inner.clone(), tools.clone(), tools.clone()], &Profile::default(), &[inner], &[], exists);
         assert_eq!(g, [tools]);
+    }
+
+    #[test]
+    fn on_a_mac_a_path_spelled_through_the_var_link_is_the_same_folder() {
+        let p = Profile { home: PathBuf::from("/Users/p"), ..Profile::default() };
+        let grants = |path: &[&str], sandboxes: &[&str], exists: &dyn Fn(&Path) -> bool| {
+            let path: Vec<PathBuf> = path.iter().map(PathBuf::from).collect();
+            let sandboxes: Vec<PathBuf> = sandboxes.iter().map(PathBuf::from).collect();
+            toolchain_grants(Os::Mac, &path, &p, &[], &sandboxes, exists)
+        };
+        let only_var = |x: &Path| x.to_string_lossy().contains("var");
+        // A PATH folder inside a sandbox is skipped whichever way either is spelled.
+        for (entry, sandbox) in [
+            ("/var/folders/ab/T/sbx/c1/work/bin", "/private/var/folders/ab/T/sbx"),
+            ("/private/var/folders/ab/T/sbx/c1/work/bin", "/var/folders/ab/T/sbx"),
+        ] {
+            assert!(grants(&[entry], &[sandbox], &only_var).is_empty(), "{entry} is inside {sandbox}");
+        }
+        // The same folder twice, and a folder inside it, are one grant.
+        assert_eq!(grants(&["/private/var/tools", "/var/tools", "/var/tools/bin"], &[], &only_var).len(), 1);
+        // Linux has no such links: there the two spellings are two folders.
+        let linux = toolchain_grants(Os::Linux, &["/var/tools".into(), "/private/var/tools".into()], &p, &[], &[], only_var);
+        assert_eq!(linux.len(), 2);
     }
 
     #[test]

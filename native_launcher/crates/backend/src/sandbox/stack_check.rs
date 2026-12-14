@@ -474,7 +474,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn sockets_and_pipes_inside_are_refused() {
-        let root = sandbox("special");
+        // A short folder: a socket path holds 104 bytes on macOS, and its temp folder
+        // (`/var/folders/…/T`) plus `sandbox()`'s name is longer than that.
+        let root = PathBuf::from(format!("/tmp/dss-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("work").join("data")).unwrap();
         let fifo = root.join("work").join("pipe");
         assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
         let sock = root.join("work").join("s.sock");
@@ -484,6 +488,28 @@ mod tests {
             model["services"]["api"]["volumes"][0]["source"] = json!(path.to_string_lossy());
             assert!(refused(&model, &root).contains("socket, pipe or device"));
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_sandbox_spelled_through_a_link_is_the_same_sandbox() {
+        // macOS's temp folder is such a path (`/var` links to `/private/var`): the inside
+        // check compares real paths on both sides, whichever spelling each side has.
+        let root = sandbox("alias");
+        let alias = std::env::temp_dir().join(format!("ducky-stack-alias-link-{}", crate::api::uuid4()));
+        crate::sandbox::paths::tests::link_folder(&root, &alias);
+        for (source, sandbox) in [(alias.join("work").join("data"), &root), (root.join("work").join("data"), &alias)] {
+            let mut model = shop(sandbox);
+            model["services"]["api"]["volumes"][0]["source"] = json!(source.to_string_lossy());
+            let checked = check_compose(&model, sandbox, &["team-dev".to_string()]).unwrap();
+            assert_eq!(checked["services"]["api"]["volumes"][0]["source"], expect(&root.join("work").join("data")));
+        }
+        // The spelling does not widen it: the sandbox's parent through the link is still outside.
+        let mut model = shop(&root);
+        model["services"]["api"]["volumes"][0]["source"] = json!(alias.join("..").to_string_lossy());
+        assert!(refused(&model, &root).starts_with("volume outside the sandbox"));
+        let _ = std::fs::remove_dir(&alias);
+        let _ = std::fs::remove_file(&alias);
         let _ = std::fs::remove_dir_all(&root);
     }
 
