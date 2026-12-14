@@ -262,6 +262,39 @@ def test_windows_walls_steps_pass_on_a_runner_without_wsl():
     assert "if ($env:SUPPORTED -ne 'true') { if ($env:REQUIRED -eq 'true') { 'failed' } else { 'unsupported' } }" in steps["Result"]["run"]
 
 
+def test_windows_install_check_bounds_the_smoke_and_keeps_its_logs():
+    """A smoke that never returns fails in 5 minutes (not at the job's 45), its process tree is
+    killed, and what it left (process list, last 200 output lines, log files only) is uploaded.
+    The summary says the installed app is the released one, not the commit under test."""
+    import yaml
+
+    doc = yaml.safe_load((ROOT / ".github" / "workflows" / "windows-arm64-install-check.yml").read_text(encoding="utf-8"))
+    steps = doc["jobs"]["check"]["steps"]
+    smoke = next(s for s in steps if s.get("id") == "smoke")
+    run = smoke["run"]
+    start = next(line for line in run.splitlines() if "Start-Process" in line)
+    assert "--runtime-smoke" in start and "-Wait" not in start  # never an unbounded wait
+    assert "Wait-Process -Timeout 300" in run
+    assert "'runtime smoke did not return in 5 minutes'" in run
+    assert "taskkill /PID $p.Id /T /F" in run  # the app and its children
+    assert "processes.txt" in run and "-Tail 200" in run
+    assert run.rstrip().endswith("exit 1") and "if (-not $why) { exit 0 }" in run
+
+    # Logs only: files are picked by .log or a logs folder, never the whole app data folder.
+    assert "$_.Extension -eq '.log' -or $_.FullName -match '\\\\logs\\\\'" in run
+    assert "CommandLine" not in run
+    upload = steps[steps.index(smoke) + 1]
+    assert upload["uses"].startswith("actions/upload-artifact")
+    assert upload["if"] == "${{ failure() && steps.smoke.outcome == 'failure' }}"
+    assert upload["with"]["name"] == "smoke-logs-${{ matrix.arch }}"
+    assert upload["with"]["path"] == "${{ runner.temp }}/smoke-evidence"
+    assert "LOCALAPPDATA" not in str(upload["with"])
+
+    install = next(s for s in steps if str(s.get("name", "")).startswith("x64 installs"))["run"]
+    summary = next(line for line in install.splitlines() if "GITHUB_STEP_SUMMARY" in line)
+    assert "$ver" in summary and "the released app" in summary and "not the commit under test" in summary
+
+
 def test_gate_jobs_get_no_secrets():
     import yaml
 

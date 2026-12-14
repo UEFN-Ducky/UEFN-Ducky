@@ -106,14 +106,58 @@ jobs:
               Where-Object { (Get-ItemProperty $_.PSPath).DisplayName -eq 'UEFN Ducky' } }
           if (@($entries).Count -ne 1) { throw "$(@($entries).Count) UEFN Ducky uninstall entries, expected 1" }
           "INSTALL_DIR=$dir" >> $env:GITHUB_ENV
+          $ver = (Get-ItemProperty "HKCU:\$key").DisplayVersion
+          "Installed **UEFN Ducky $ver** ($($env:ARCH)): the released app from $($env:SITE), not the commit under test ($($env:GITHUB_SHA))." >> $env:GITHUB_STEP_SUMMARY
 
+      # The smoke has its own 5 minute limit (the job's 45 would hide where it stopped). On a
+      # failure or timeout it leaves smoke-evidence: who was still running, the last 200 lines
+      # of its own output and the app's log files (logs only: no settings, no tokens).
       - name: The installed app passes its runtime smoke
+        id: smoke
         shell: pwsh
         run: |
           $out = "$env:RUNNER_TEMP\smoke.json"
-          $p = Start-Process "$env:INSTALL_DIR\UEFN-Ducky.exe" -ArgumentList '--runtime-smoke', $out -Wait -PassThru
-          Get-Content $out
-          if ($p.ExitCode -ne 0 -or -not (Get-Content $out | ConvertFrom-Json).ok) { throw "runtime smoke failed ($($p.ExitCode))" }
+          $ev = "$env:RUNNER_TEMP\smoke-evidence"; New-Item -ItemType Directory -Force $ev | Out-Null
+          $p = Start-Process "$env:INSTALL_DIR\UEFN-Ducky.exe" -ArgumentList '--runtime-smoke', $out -PassThru -RedirectStandardOutput "$ev\stdout.txt" -RedirectStandardError "$ev\stderr.txt"
+          $null = $p.Handle  # keeps ExitCode readable without -Wait
+          $p | Wait-Process -Timeout 300 -ErrorAction SilentlyContinue
+          $why = ''
+          if (-not $p.HasExited) { $why = 'runtime smoke did not return in 5 minutes' }
+          elseif (-not (Test-Path $out)) { $why = "runtime smoke wrote no result ($($p.ExitCode))" }
+          else {
+            Get-Content $out
+            if ($p.ExitCode -ne 0 -or -not (Get-Content $out | ConvertFrom-Json).ok) { $why = "runtime smoke failed ($($p.ExitCode))" }
+          }
+          if (-not $why) { exit 0 }
+          Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'UEFN-Ducky*' -or $_.Name -like 'Ducky-*' } |
+            Select-Object ProcessId, ParentProcessId, Name, CreationDate, WorkingSetSize | Format-Table -AutoSize | Out-File "$ev\processes.txt" -Width 200
+          Get-Content "$ev\processes.txt"
+          if (-not $p.HasExited) { taskkill /PID $p.Id /T /F 2>&1 | Out-Null }
+          Stop-Process -Name UEFN-Ducky, UEFN-Ducky-Bridge, Ducky-Launcher, Ducky-Backend -Force -ErrorAction SilentlyContinue
+          foreach ($f in 'stdout.txt', 'stderr.txt') {
+            if (Test-Path "$ev\$f") { Get-Content "$ev\$f" -Tail 200 | Set-Content "$ev\last-200-$f"; Remove-Item "$ev\$f" -Force }
+          }
+          if (Test-Path $out) { Copy-Item $out $ev }
+          $root = "$env:LOCALAPPDATA\UEFN-Ducky"
+          if (Test-Path $root) {
+            Get-ChildItem $root -Recurse -File -ErrorAction SilentlyContinue |
+              Where-Object { $_.Extension -eq '.log' -or $_.FullName -match '\\logs\\' } |
+              ForEach-Object {
+                $to = Join-Path "$ev\logs" $_.FullName.Substring($root.Length + 1)
+                New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
+                Copy-Item $_.FullName $to -ErrorAction SilentlyContinue
+              }
+          }
+          "::error::$why"
+          exit 1
+      - name: Smoke evidence
+        if: ${{ failure() && steps.smoke.outcome == 'failure' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-logs-${{ matrix.arch }}
+          path: ${{ runner.temp }}/smoke-evidence
+          if-no-files-found: warn
+          retention-days: 14
 
       # Setup's own gate (release/installer/UEFN-Ducky.iss): UEFN-Ducky.exe hands
       # --verify-panel to Ducky-Backend (frontend/launcher.py BACKEND_PROBES).
