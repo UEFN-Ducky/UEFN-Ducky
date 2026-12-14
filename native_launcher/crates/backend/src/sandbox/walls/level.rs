@@ -91,9 +91,21 @@ pub fn probe_fix_on(os: Os, probe_error: &str, build: Option<(u32, u32)>) -> Str
         ),
         Os::Windows => WINDOWS_FIX.to_string(),
         Os::Mac => MACOS_FIX.to_string(),
-        Os::Linux if super::linux::userns_blocked(probe_error) => super::linux::ALLOW_APPARMOR.to_string(),
-        Os::Linux => probe_error.trim().to_string(),
+        Os::Linux => linux_fix(probe_error, &os_release()).unwrap_or_else(|| probe_error.trim().to_string()),
     }
+}
+
+/// Linux: the fix Ducky knows for MXC's error (the AppArmor rule, a package to install), or
+/// `None` for an error it does not know.
+fn linux_fix(error: &str, os_release: &str) -> Option<String> {
+    let known = super::linux::linux_reason(error, os_release);
+    (known != error).then_some(known)
+}
+
+/// `/etc/os-release` (empty off Linux): which install command a missing package gets.
+#[allow(clippy::disallowed_methods)] // sync: measuring the level blocks, callers use spawn_blocking (`level_async`)
+fn os_release() -> String {
+    std::fs::read_to_string("/etc/os-release").unwrap_or_default()
 }
 
 /// This PC's Windows build and revision (`26100.9278` is `(26100, 9278)`), from the registry:
@@ -128,13 +140,13 @@ pub const WINDOWS_NO_START: &str = "Windows could not start the sandbox walls on
 
 /// A failed walled no-op's reason on `os`: Windows' raw code gets a plain sentence first, and
 /// on Linux a refused user namespace (the `uid_map` write, whatever MXC wrote around it) gets
-/// Ducky's own words, which the panel's AppArmor button answers. The raw error goes to the log
-/// ([`measure`]), not to the person.
+/// Ducky's own words, which the panel's AppArmor button answers, and a missing package its
+/// install command. The raw error goes to the log ([`measure`]), not to the person.
 pub fn start_fix(os: Os, error: &str) -> String {
     match os {
         Os::Windows => format!("{WINDOWS_NO_START} {}", self_test_fix(error)),
-        Os::Linux if super::linux::userns_blocked(error) => super::linux::ALLOW_APPARMOR.to_string(),
-        _ => self_test_fix(error),
+        Os::Linux => linux_fix(error, &os_release()).unwrap_or_else(|| self_test_fix(error)),
+        Os::Mac => self_test_fix(error),
     }
 }
 
@@ -728,6 +740,11 @@ mod tests {
         }
         // With the starter and both rules in place both pass: Native, no reason.
         assert_eq!(level_in(true, Os::Linux, &OK, &OK, &VmReq::default(), None), Level::Native("bubblewrap"));
+        // A Linux PC without slirp4netns (WSL Ubuntu 24.04, word for word): the package, not MXC's text.
+        let no_slirp = "exit Some(125): sandbox walls: backend_error: Bubblewrap: network.egress requires 'slirp4netns', which was not found on PATH or in /usr/local/sbin, /usr/local/bin, /usr/sbin, /usr/bin, /sbin, /bin. Install it or use ruleless network.egress.default='deny'.";
+        assert_eq!(linux_fix(no_slirp, "ID=ubuntu\nID_LIKE=debian\n").as_deref(), Some("Install slirp4netns and iptables: sudo apt install slirp4netns iptables"));
+        assert!(start_fix(Os::Linux, no_slirp).starts_with("Install ") && !start_fix(Os::Linux, no_slirp).contains("backend_error"));
+        assert_eq!(linux_fix("boom", "ID=ubuntu\n"), None, "an unknown error keeps its own words");
         // Only Linux: the same words on another OS stay that OS's own text.
         assert_eq!(start_fix(Os::Mac, RUNNER_UID_MAP), self_test_fix(RUNNER_UID_MAP));
         assert!(start_fix(Os::Windows, RUNNER_UID_MAP).starts_with(WINDOWS_NO_START));
