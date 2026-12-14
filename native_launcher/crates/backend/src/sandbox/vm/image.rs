@@ -6,7 +6,8 @@
 
 use super::contracts::{Commands, JobSpec, OperationKey, OwnerKey};
 use sha2::{Digest, Sha256};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 /// Debian's recipe: what the image holds and what its tag hashes. [`ensure_box_image_for`]
@@ -85,13 +86,44 @@ pub fn recipe_for(os: &BoxOs) -> String {
     )
 }
 
-/// One build at a time across every OS; everyone else gets "setting up" meanwhile.
+/// The build running in this process, and its answer once it ended.
+struct Flight {
+    tag: String,
+    answer: Mutex<Option<Result<BoxImage, String>>>,
+    ended: Condvar,
+}
+
+/// One build at a time across every OS. A caller that wants the image being built waits and
+/// takes that build's answer, good or bad; a caller that wants another OS's image waits its
+/// turn. Nothing is kept once the build ended: the next call tries again.
 // ponytail: one global build slot also spares the VM; per-OS slots if people build several at once.
-static BUILDING: AtomicBool = AtomicBool::new(false);
+static FLIGHT: Mutex<Option<Arc<Flight>>> = Mutex::new(None);
 /// Fresh operation keys per call: a failed build must run again, never replay.
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
-// ponytail: BUILDING is process-wide; every test that reaches ensure_box_image holds this.
+/// Ends the flight when the builder leaves, however it leaves.
+struct Landing(Arc<Flight>);
+
+impl Landing {
+    fn land(&self, answer: Result<BoxImage, String>) {
+        let mut kept = self.0.answer.lock().unwrap_or_else(|p| p.into_inner());
+        if kept.is_none() {
+            *kept = Some(answer);
+            drop(kept);
+            *FLIGHT.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            self.0.ended.notify_all();
+        }
+    }
+}
+
+impl Drop for Landing {
+    fn drop(&mut self) {
+        self.land(Err("The sandbox image could not be built: the build stopped unexpectedly".into()));
+    }
+}
+
+// ponytail: FLIGHT is process-wide (a waiter takes another caller's answer, whatever engine
+// that caller used); every test that reaches ensure_box_image holds this.
 #[cfg(test)]
 pub(crate) static TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -99,7 +131,8 @@ pub(crate) static TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub enum BoxImage {
     /// The image is there; start boxes from this tag.
     Ready(String),
-    /// Another caller is building it right now (S6.1's "setting up" answer).
+    /// Another Ducky process is building it in this VM right now (S6.1's "setting up"
+    /// answer). A second caller in this process waits for the build instead.
     SettingUp,
 }
 
@@ -158,29 +191,60 @@ pub fn ensure_box_image(engine: &dyn Commands) -> Result<BoxImage, String> {
 /// container that is committed: the same steps, no file and no other program anywhere.
 pub fn ensure_box_image_for(engine: &dyn Commands, os: &BoxOs) -> Result<BoxImage, String> {
     let tag = box_image_for(os);
-    if run(engine, "exists", "podman", &["image", "exists", &tag], QUICK_TIMEOUT).map(|(c, _)| c == 0) == Ok(true) {
-        return Ok(BoxImage::Ready(tag));
+    loop {
+        // Asked again after a wait: the build waited for may have made it.
+        if run(engine, "exists", "podman", &["image", "exists", &tag], QUICK_TIMEOUT).map(|(c, _)| c == 0) == Ok(true) {
+            return Ok(BoxImage::Ready(tag));
+        }
+        let mut slot = FLIGHT.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(flight) = slot.clone() else {
+            let flight = Arc::new(Flight { tag: tag.clone(), answer: Mutex::new(None), ended: Condvar::new() });
+            *slot = Some(Arc::clone(&flight));
+            drop(slot);
+            let landing = Landing(flight);
+            let answer = build(engine, os, &tag);
+            landing.land(answer.clone());
+            return answer;
+        };
+        drop(slot);
+        let mut answer = flight.answer.lock().unwrap_or_else(|p| p.into_inner());
+        while answer.is_none() {
+            answer = flight.ended.wait(answer).unwrap_or_else(|p| p.into_inner());
+        }
+        if flight.tag == tag {
+            return answer.clone().unwrap_or(Ok(BoxImage::SettingUp));
+        }
+        // Another OS's build ended: this one's turn.
     }
-    if BUILDING.swap(true, Ordering::AcqRel) {
+}
+
+/// One build of `tag`, in a container of its own name: two Ducky processes on one VM never
+/// install into, remove or commit each other's container.
+fn build(engine: &dyn Commands, os: &BoxOs, tag: &str) -> Result<BoxImage, String> {
+    let failed = |why: String| format!("The sandbox image could not be built: {why}");
+    let family = builder_name(tag);
+    let ours = format!("name=^{family}-");
+    // Another process is installing this image right now: its build is the one to wait for.
+    let running = job(engine, "builders", "podman", &["ps", "-q", "--filter", &ours], QUICK_TIMEOUT).map_err(failed)?;
+    if !String::from_utf8_lossy(&running.stdout).trim().is_empty() {
         return Ok(BoxImage::SettingUp);
     }
-    struct Done;
-    impl Drop for Done {
-        fn drop(&mut self) {
-            BUILDING.store(false, Ordering::Release);
+    // Left by a run that was killed. Without `-f`: a builder that is running is never removed.
+    if let Ok(left) = job(engine, "left", "podman", &["ps", "-a", "-q", "--filter", &ours], QUICK_TIMEOUT) {
+        let left = String::from_utf8_lossy(&left.stdout).to_string();
+        let ids: Vec<&str> = left.split_whitespace().collect();
+        if !ids.is_empty() {
+            let _ = run(engine, "clear", "podman", &[&["rm", "--ignore"][..], &ids].concat(), QUICK_TIMEOUT);
         }
     }
-    let _done = Done;
-
-    let failed = |why: String| format!("The sandbox image could not be built: {why}");
-    let name = builder_name(&tag);
+    let name = format!("{family}-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
+    let tag = tag.to_string();
     let clear = ["rm", "-f", "--ignore", name.as_str()];
     // `WORKDIR` in a Containerfile makes its folder; `commit --change` only records it.
     let install = format!("{} && mkdir -p {WORKDIR}", os.install);
     let workdir = format!("WORKDIR {WORKDIR}");
     // Without it the image's command would be the install line.
     let commit = ["commit", "--change", workdir.as_str(), "--change", r#"CMD ["bash"]"#, name.as_str(), tag.as_str()];
-    let _ = run(engine, "clear", "podman", &clear, QUICK_TIMEOUT); // one left by a run that was killed
     let built = run(engine, "install", "podman", &["run", "--name", &name, os.from, "sh", "-c", &install], BUILD_TIMEOUT)
         .and_then(|(code, last)| if code == 0 { Ok(()) } else { Err(last) })
         .and_then(|()| run(engine, "commit", "podman", &commit, BUILD_TIMEOUT))
@@ -192,8 +256,9 @@ pub fn ensure_box_image_for(engine: &dyn Commands, os: &BoxOs) -> Result<BoxImag
     Ok(BoxImage::Ready(tag))
 }
 
-/// The container a build installs into: `box-build-<the tag's own part>`. No `ducky-`
-/// start, so it never reads as a chat's box.
+/// What the name of every container that builds `tag` starts with: `box-build-<the tag's own
+/// part>`; the process id and a count follow. No `ducky-` start, so it never reads as a
+/// chat's box.
 fn builder_name(tag: &str) -> String {
     format!("box-build-{}", tag.rsplit(':').next().unwrap_or_default())
 }
@@ -247,6 +312,12 @@ mod tests {
         images: Mutex<Vec<String>>,
         fail_builds: Mutex<u32>,
         jobs: Mutex<Vec<Vec<String>>>,
+        /// How long an install takes.
+        slow: Mutex<Duration>,
+        /// `podman ps -q`: builders another process is running.
+        running: Mutex<String>,
+        /// `podman ps -a -q`: every builder there is.
+        all: Mutex<String>,
     }
 
     impl Podman {
@@ -255,6 +326,9 @@ mod tests {
                 images: Mutex::new(images.iter().map(|s| s.to_string()).collect()),
                 fail_builds: Mutex::new(fail_builds),
                 jobs: Mutex::new(Vec::new()),
+                slow: Mutex::new(Duration::ZERO),
+                running: Mutex::new(String::new()),
+                all: Mutex::new(String::new()),
             }
         }
         fn count(&self, first: &str) -> usize {
@@ -277,8 +351,14 @@ mod tests {
             line.extend(job.args.iter().cloned());
             self.jobs.lock().unwrap().push(line);
             let a: Vec<&str> = job.args.iter().map(String::as_str).collect();
+            if a.first() == Some(&"run") {
+                let slow = *self.slow.lock().unwrap();
+                std::thread::sleep(slow);
+            }
             let mut images = self.images.lock().unwrap();
             match (job.program.as_str(), a.as_slice()) {
+                ("podman", ["ps", "-q", ..]) => ok(0, &self.running.lock().unwrap(), ""),
+                ("podman", ["ps", "-a", "-q", ..]) => ok(0, &self.all.lock().unwrap(), ""),
                 ("podman", ["image", "exists", t]) => ok(if images.iter().any(|i| i == t) { 0 } else { 1 }, "", ""),
                 ("podman", ["run", "--name", _, _, "sh", "-c", _]) => {
                     let mut fails = self.fail_builds.lock().unwrap();
@@ -355,9 +435,11 @@ mod tests {
             ensure_box_image(&podman),
             Err("The sandbox image could not be built: Error: temporary failure resolving 'deb.debian.org'".into())
         );
-        // The build's container is removed even after a failure, and nothing was committed.
-        let name = builder_name(&box_image());
-        assert_eq!(podman.jobs.lock().unwrap().last().unwrap()[1..], ["rm", "-f", "--ignore", name.as_str()]);
+        // The build's own container is removed even after a failure, and nothing was committed.
+        let jobs = podman.jobs.lock().unwrap().clone();
+        let name = jobs.iter().find(|j| j[1] == "run").unwrap()[3].clone();
+        assert!(name.starts_with(&format!("{}-{}-", builder_name(&box_image()), std::process::id())), "{name}");
+        assert_eq!(jobs.last().unwrap()[1..], ["rm", "-f", "--ignore", name.as_str()]);
         assert_eq!(podman.count("commit"), 0);
         assert_eq!(ensure_box_image(&podman), Ok(BoxImage::Ready(box_image())));
         assert_eq!(podman.count("run"), 2);
@@ -373,14 +455,76 @@ mod tests {
     }
 
     #[test]
-    fn a_second_caller_waits_while_one_builds() {
+    fn two_callers_at_once_share_one_build() {
         let _s = serial();
-        BUILDING.store(true, Ordering::Release);
         let podman = Podman::new(&[], 0);
-        let answer = ensure_box_image(&podman);
-        BUILDING.store(false, Ordering::Release);
-        assert_eq!(answer, Ok(BoxImage::SettingUp));
-        assert_eq!(podman.count("run"), 0);
+        *podman.slow.lock().unwrap() = Duration::from_millis(300);
+        let answers: Vec<_> = std::thread::scope(|s| {
+            let asked: Vec<_> = (0..3).map(|_| s.spawn(|| ensure_box_image(&podman))).collect();
+            asked.into_iter().map(|a| a.join().unwrap()).collect()
+        });
+        assert_eq!(answers, vec![Ok(BoxImage::Ready(box_image())); 3]);
+        assert_eq!((podman.count("run"), podman.count("commit")), (1, 1), "one build for every caller");
+    }
+
+    #[test]
+    fn a_failed_build_answers_every_waiter_and_the_next_call_builds_again() {
+        let _s = serial();
+        let podman = Podman::new(&[], 1);
+        *podman.slow.lock().unwrap() = Duration::from_millis(300);
+        let answers: Vec<_> = std::thread::scope(|s| {
+            let first = s.spawn(|| ensure_box_image(&podman));
+            // The second asks while the first installs.
+            while podman.count("run") == 0 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let second = s.spawn(|| ensure_box_image(&podman));
+            vec![first.join().unwrap(), second.join().unwrap()]
+        });
+        let failed: Result<BoxImage, String> = Err("The sandbox image could not be built: Error: temporary failure resolving 'deb.debian.org'".into());
+        assert_eq!(answers, vec![failed.clone(), failed], "the waiter hears the build's own reason");
+        assert_eq!(podman.count("run"), 1, "the waiter started no build of its own");
+        // Nothing is remembered: a third call builds again.
+        assert_eq!(ensure_box_image(&podman), Ok(BoxImage::Ready(box_image())));
+        assert_eq!((podman.count("run"), podman.count("commit")), (2, 1));
+    }
+
+    #[test]
+    fn another_os_waits_its_turn_and_then_builds_its_own_image() {
+        let _s = serial();
+        let podman = Podman::new(&[], 0);
+        *podman.slow.lock().unwrap() = Duration::from_millis(200);
+        let ubuntu = box_os("ubuntu").unwrap();
+        let (debian_said, ubuntu_said) = std::thread::scope(|s| {
+            let first = s.spawn(|| ensure_box_image(&podman));
+            while podman.count("run") == 0 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let second = s.spawn(|| ensure_box_image_for(&podman, ubuntu));
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        assert_eq!(debian_said, Ok(BoxImage::Ready(box_image())));
+        assert_eq!(ubuntu_said, Ok(BoxImage::Ready(box_image_for(ubuntu))), "never Debian's answer");
+        assert_eq!(podman.count("commit"), 2);
+    }
+
+    #[test]
+    fn another_process_s_running_build_is_never_touched() {
+        let _s = serial();
+        let podman = Podman::new(&[], 0);
+        // Another Ducky process on this VM is installing the same image.
+        *podman.running.lock().unwrap() = "aaa111\n".into();
+        *podman.all.lock().unwrap() = "aaa111\n".into();
+        assert_eq!(ensure_box_image(&podman), Ok(BoxImage::SettingUp));
+        assert_eq!((podman.count("run"), podman.count("rm"), podman.count("commit")), (0, 0, 0), "nothing started, removed or committed");
+        let asked = podman.jobs.lock().unwrap()[1].clone();
+        assert_eq!(asked[1..], ["ps", "-q", "--filter", &format!("name=^{}-", builder_name(&box_image()))]);
+        // It ended without an image (killed): its container is cleared without force, then this one builds.
+        *podman.running.lock().unwrap() = String::new();
+        assert_eq!(ensure_box_image(&podman), Ok(BoxImage::Ready(box_image())));
+        let jobs = podman.jobs.lock().unwrap().clone();
+        assert!(jobs.iter().any(|j| j[1..] == ["rm", "--ignore", "aaa111"]), "{jobs:?}");
+        assert!(!jobs.iter().any(|j| j[1] == "rm" && j[2] == "-f" && j.contains(&"aaa111".to_string())), "a builder that is not this build's own is never forced away");
     }
 
     #[test]
@@ -393,15 +537,20 @@ mod tests {
             assert_eq!(ensure_box_image_for(&podman, os), Ok(BoxImage::Ready(tag.clone())), "{}", os.id);
             let jobs = podman.jobs.lock().unwrap().clone();
             assert!(jobs.iter().all(|j| j[0] == "podman"), "{jobs:?}");
-            let name = builder_name(&tag);
-            assert!(!name.starts_with("ducky-") && !name.contains(':'), "{name}");
+            let family = builder_name(&tag);
+            assert!(!family.starts_with("ducky-") && !family.contains(':'), "{family}");
             let install = format!("{} && mkdir -p /sandbox/work", os.install);
             let steps: Vec<Vec<&str>> = jobs.iter().map(|j| j[1..].iter().map(String::as_str).collect()).collect();
+            // This build's own container: the family, this process, a count.
+            let name = steps[3][2];
+            assert!(name.starts_with(&format!("{family}-{}-", std::process::id())), "{name}");
+            let filter = format!("name=^{family}-");
             assert_eq!(steps[0], ["image", "exists", tag.as_str()]);
-            assert_eq!(steps[1], ["rm", "-f", "--ignore", name.as_str()]);
-            assert_eq!(steps[2], ["run", "--name", name.as_str(), os.from, "sh", "-c", install.as_str()]);
-            assert_eq!(steps[3], ["commit", "--change", "WORKDIR /sandbox/work", "--change", r#"CMD ["bash"]"#, name.as_str(), tag.as_str()]);
-            assert_eq!(steps[4], ["rm", "-f", "--ignore", name.as_str()]);
+            assert_eq!(steps[1], ["ps", "-q", "--filter", filter.as_str()]);
+            assert_eq!(steps[2], ["ps", "-a", "-q", "--filter", filter.as_str()]);
+            assert_eq!(steps[3], ["run", "--name", name, os.from, "sh", "-c", install.as_str()]);
+            assert_eq!(steps[4], ["commit", "--change", "WORKDIR /sandbox/work", "--change", r#"CMD ["bash"]"#, name, tag.as_str()]);
+            assert_eq!(steps[5], ["rm", "-f", "--ignore", name]);
             // The recipe's own lines are what ran: nothing in it is left out of the build.
             let recipe = recipe_for(os);
             assert!(recipe.contains(&format!("FROM {}\n", os.from)) && recipe.contains(&format!("RUN {}\n", os.install)) && recipe.ends_with("WORKDIR /sandbox/work\n"));

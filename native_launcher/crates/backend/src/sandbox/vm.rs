@@ -1921,7 +1921,10 @@ mod tests {
                 return Err(VmError::TimedOut { after: timeout });
             }
             let failed = self.fail.lock().unwrap().as_deref() == args.first().map(String::as_str);
-            Ok(JobResult { exit_code: i32::from(failed), stdout: args.join(" ").into_bytes(), stderr: Vec::new() })
+            // A listing of ids (`ps -q`) lists nothing here; every other command echoes itself.
+            let listing = args.first().map(String::as_str) == Some("ps") && args.iter().any(|a| a == "-q");
+            let stdout = if listing { Vec::new() } else { args.join(" ").into_bytes() };
+            Ok(JobResult { exit_code: i32::from(failed), stdout, stderr: Vec::new() })
         }
 
         fn start_cluster(&self, owner: &OwnerKey) -> Value {
@@ -2134,7 +2137,7 @@ mod tests {
         *client.fail.lock().unwrap() = Some("image".into()); // `image exists` says no
         assert_eq!(image::ensure_box_image(&*vm), Ok(image::BoxImage::Ready(image::box_image())));
         let firsts: Vec<String> = client.calls.lock().unwrap().iter().map(|a| a[0].clone()).collect();
-        assert_eq!(firsts, ["image", "rm", "run", "commit", "rm", "images"]);
+        assert_eq!(firsts, ["image", "ps", "ps", "run", "commit", "rm", "images"]);
     }
 
     #[test]
