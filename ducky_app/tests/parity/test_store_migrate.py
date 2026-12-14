@@ -183,15 +183,32 @@ def test_the_python_app_in_host_uses_the_install_folders_rust_backend(tmp_path: 
     assert (block["command"], block["args"]) == (str(backend), ["mcp"])
 
 
-def test_the_rust_backend_waits_while_python_is_still_opening(rust_store) -> None:
+def test_the_rust_backend_waits_while_python_is_still_opening(exe: Path, tmp_path: Path, monkeypatch) -> None:
+    """A backend started while Python holds the open lock: its first store call waits.
+
+    The backend must start inside the lock. It reads its saved settings by itself right after
+    it starts (the sandbox budgets), so a backend that is already up opened the store before
+    any test could take the lock, and its next call has nothing to wait for."""
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("DUCKY_TESTS_ISOLATED_APPDATA", "1")
+    monkeypatch.setenv(db.BACKEND_EXE_ENV, str(exe))
+    db.reset_for_tests()
+    db.connect()  # Python opens the file first, as in the app
     answers: list = []
-    caller = threading.Thread(target=lambda: answers.append(rust_store.store("account_rows", "claimer")))
-    with db._first_open_lock(db.app_root()):
-        caller.start()
-        caller.join(0.6)
-        assert caller.is_alive() and not answers
-    caller.join(20)
-    assert answers == [""]
+    backend = None
+    try:
+        with db._first_open_lock(db.app_root()):
+            backend = RustBackend(exe)
+            caller = threading.Thread(target=lambda: answers.append(backend.store("account_rows", "claimer")))
+            caller.start()
+            caller.join(0.6)
+            assert caller.is_alive() and not answers
+        caller.join(20)
+        assert answers == [""]
+    finally:
+        if backend is not None:
+            backend.close()
+        db.reset_for_tests()
 
 
 def test_rust_makes_the_database_when_it_opens_it_first(exe: Path, tmp_path: Path, monkeypatch) -> None:

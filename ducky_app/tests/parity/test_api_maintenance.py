@@ -51,14 +51,15 @@ def _fill(base: Path) -> None:
 
 
 def _tree(base: Path) -> list[str]:
-    """Every file and folder but the database's own."""
+    """Every file and folder but the database's own and the running Rust backend's job journal
+    (it writes that one by itself, whenever a sandbox job of its own starts: Python has none)."""
     out: list[str] = []
     for folder, dirs, files in os.walk(base):
         rel = Path(folder).relative_to(base).as_posix()
         if rel == "snapshots":
             dirs[:] = []
             continue
-        out += [f"{rel}/{name}" for name in dirs + files if not name.startswith("ducky.db")]
+        out += [f"{rel}/{name}" for name in dirs + files if not name.startswith("ducky.db") and name != "sandbox-operations.jsonl"]
     return sorted(out)
 
 
