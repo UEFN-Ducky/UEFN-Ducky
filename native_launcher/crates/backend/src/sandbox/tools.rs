@@ -336,19 +336,26 @@ async fn sandbox_setup(args: Value, who: Value) -> Value {
     reply(&args, &forward(&who, "setup", json!({"runtime": runtime})).await)
 }
 
+/// What `sandbox_run` hands the dispatcher: every argument of its schema. `image` decides
+/// where the command runs (`dispatch::run`): one left out here would run it on the PC instead.
+fn run_fields(args: &Value) -> Value {
+    let expect = given(args, "expect_minutes", json!(0)).as_f64().unwrap_or(0.0).max(0.0);
+    json!({
+        "command": arg_str(args, "command"), "shell": given(args, "shell", json!("bash")), "timeout_s": given(args, "timeout_s", json!(600.0)),
+        "expect_minutes": expect, "background": arg_bool(args, "background"),
+        "image": arg_str(args, "image"), "trace": arg_bool(args, "trace"),
+    })
+}
+
 async fn sandbox_run(args: Value, who: Value) -> Value {
-    let command = arg_str(&args, "command");
-    let why = checked(&who, "Run a command", &command).await;
+    let (command, image) = (arg_str(&args, "command"), arg_str(&args, "image"));
+    let what = if image.trim().is_empty() { "Run a command".to_string() } else { format!("Run a command in the image {}", image.trim()) };
+    let why = checked(&who, &what, &command).await;
     if !why.is_empty() {
         return refused(&args, why);
     }
     let background = arg_bool(&args, "background");
-    let expect = given(&args, "expect_minutes", json!(0)).as_f64().unwrap_or(0.0).max(0.0);
-    let fields = json!({
-        "command": command, "shell": given(&args, "shell", json!("bash")), "timeout_s": given(&args, "timeout_s", json!(600.0)),
-        "expect_minutes": expect, "background": background,
-    });
-    let out = forward(&who, "run", fields).await;
+    let out = forward(&who, "run", run_fields(&args)).await;
     reply(&args, &if background { out } else { early_return_hint(out) })
 }
 
@@ -1076,6 +1083,52 @@ mod tests {
     use serde_json::json;
 
     const A_CHAT: &str = "b2e65e88-tools-test-chat";
+
+    /// A function's text in `source`, from its head to its closing brace.
+    fn body<'a>(source: &'a str, head: &str) -> &'a str {
+        let from = &source[source.find(head).unwrap_or_else(|| panic!("no {head}"))..];
+        &from[..from.find("\n}\n").expect("the function's end")]
+    }
+
+    #[test]
+    fn sandbox_run_hands_image_and_trace_to_the_dispatcher() {
+        let fields = super::run_fields(&json!({"command": "cat /etc/os-release", "image": "busybox", "trace": true}));
+        assert_eq!((&fields["image"], &fields["trace"], &fields["command"]), (&json!("busybox"), &json!(true), &json!("cat /etc/os-release")));
+        let plain = super::run_fields(&json!({"command": "ls"}));
+        assert_eq!((&plain["image"], &plain["trace"], &plain["shell"], &plain["background"]), (&json!(""), &json!(false), &json!("bash"), &json!(false)));
+        // The tool sends exactly these; nothing is built beside them.
+        let tools = include_str!("tools.rs");
+        assert!(body(tools, "async fn sandbox_run(").contains("forward(&who, \"run\", run_fields(&args))"));
+        // Every field the dispatcher's `run` reads is one the tool sends: none can drift away.
+        let dispatch = include_str!("dispatch.rs");
+        let run = body(dispatch, "fn run<'a>(");
+        let read: Vec<&str> = run.split("args, \"").skip(1).filter_map(|rest| rest.split('"').next()).collect();
+        assert!(read.contains(&"image") && read.contains(&"trace") && read.contains(&"command"), "{read:?}");
+        for name in read {
+            assert!(fields.get(name).is_some(), "the dispatcher reads `{name}`, sandbox_run does not send it");
+        }
+        // With an image the command goes to the image run and never falls through to a host shell.
+        let image = run.find("return Box::pin(super::image_run(api, conv_id, args))").expect("the image run");
+        assert!(image < run.find("super::run_command(").expect("the host run"));
+    }
+
+    #[test]
+    fn every_argument_of_a_sandbox_tools_schema_is_read_by_the_tool() {
+        let tools = include_str!("tools.rs");
+        for name in [
+            "sandbox_open", "sandbox_fetch", "sandbox_clone", "sandbox_worktree", "sandbox_setup", "sandbox_run", "sandbox_output",
+            "sandbox_launch", "sandbox_look", "sandbox_http", "sandbox_mcp", "sandbox_stop", "sandbox_clear",
+        ] {
+            let mut text = body(tools, &format!("async fn {name}(")).to_string();
+            if name == "sandbox_run" {
+                text.push_str(body(tools, "fn run_fields("));
+            }
+            let schema = crate::tools::CONTRACT[name]["input"]["properties"].as_object().cloned().unwrap_or_default();
+            for arg in schema.keys().filter(|arg| *arg != "pretty") {
+                assert!(text.contains(&format!("\"{arg}\"")), "{name} never reads its argument `{arg}`");
+            }
+        }
+    }
 
     #[test]
     fn the_build_and_kube_tools_are_listed() {
