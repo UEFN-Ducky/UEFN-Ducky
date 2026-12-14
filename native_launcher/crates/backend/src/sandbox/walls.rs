@@ -480,8 +480,11 @@ pub fn hold_with(os: Os, sandbox: &Path, mut take: impl FnMut(&Path, bool) -> Re
     Ok(Held { letters, leases: [Some(own), Some(tools), build].into_iter().flatten().collect() })
 }
 
-/// [`hold_with`] on this PC's letters.
+/// [`hold_with`] on this PC's letters. Every walled start passes here before its rules are
+/// built, so Ducky's shared tools folder is made here (empty, in Ducky's own data): the rules
+/// of every OS name it, and until the first tool download nothing else makes it.
 pub fn hold(os: Os, sandbox: &Path) -> Result<Held, String> {
+    drives::made(&super::paths::tools_root(), "tools")?;
     hold_with(os, sandbox, |path, shared| {
         if !shared {
             drives::lease(path)
@@ -1131,6 +1134,23 @@ mod tests {
             assert_eq!(run.cwd(), None);
             assert!(run.reassert().is_empty());
         }
+    }
+
+    #[test]
+    fn a_fresh_data_folder_gets_its_tools_folder_before_any_lease() {
+        // Every launcher (terminals, programs, the relay, git, the check) starts through `hold`.
+        let source = include_str!("walls.rs");
+        let body = &source[source.find("pub fn hold(os: Os").unwrap()..];
+        assert!(body.find("drives::made(&super::paths::tools_root(), \"tools\")?").unwrap() < body.find("hold_with(os, sandbox").unwrap());
+        let base = std::env::temp_dir().join(format!("ducky-tools-folder-{}", std::process::id()));
+        let tools = base.join("fresh").join("tools").join("sandbox");
+        drives::made(&tools, "tools").unwrap();
+        assert!(tools.is_dir() && std::fs::read_dir(&tools).unwrap().next().is_none(), "made, empty");
+        // One that can't be made is a refusal naming it, never a bare `subst` or bwrap line.
+        std::fs::write(base.join("a-file"), "x").unwrap();
+        let why = drives::made(&base.join("a-file").join("tools"), "tools").unwrap_err();
+        assert!(why.starts_with("Ducky could not create its shared tools folder ") && why.contains("a-file"), "{why}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

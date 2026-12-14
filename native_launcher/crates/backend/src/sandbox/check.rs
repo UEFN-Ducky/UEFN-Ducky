@@ -286,10 +286,6 @@ fn walls_step() -> Result<String, Failed> {
 #[allow(clippy::disallowed_methods)] // sync: a check's steps run on a blocking thread
 fn walled(ctx: &Ctx, program: &str, args: &[&str], cwd: &Path) -> Result<(Option<i32>, String), Failed> {
     let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-    // Every sandbox's rules name Ducky's shared tools folder, which opening a sandbox makes.
-    // The check's sandbox is made here, so on a PC that never opened one it makes that too
-    // (empty, in Ducky's own data), else the walls refuse the run before it starts.
-    let _ = std::fs::create_dir_all(super::paths::tools_root());
     let mut cmd = super::walls::wrapper::command(program, &args, cwd).map_err(|fix| Failed::new("no walls", fix))?;
     let out = ctx.sandbox.join(format!("out-{}.txt", hex8()));
     let file = std::fs::File::create(&out).map_err(|e| Failed::new(format!("could not write: {e}"), WORK_FIX))?;
