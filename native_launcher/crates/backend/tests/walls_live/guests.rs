@@ -387,11 +387,12 @@ fn check_no_host_files(o: &Owned, canary: &Canary) -> Result<String, String> {
 }
 
 /// Text with every character a shell would act on, plus non-ASCII, about 64 KiB.
-fn transfer_payload() -> String {
+/// At least `at_least` bytes of awkward text.
+fn transfer_payload(at_least: usize) -> String {
     let unit = "$(echo pwned) `id` ; | & > < \" ' \\ * ? ~ $HOME %PATH% \t ünïcödé € 🦆 ";
     let printable: String = (0x20u8..0x7f).map(char::from).collect();
     let mut s = String::new();
-    while s.len() < 64 * 1024 {
+    while s.len() < at_least {
         s.push_str(unit);
         s.push_str(&printable);
     }
@@ -401,8 +402,17 @@ fn transfer_payload() -> String {
 /// Arguments reach the guest byte for byte and its output comes back the same way,
 /// through a file in the guest and back, binary bytes included.
 fn check_transfer(o: &Owned) -> Result<String, String> {
-    let payload = transfer_payload();
     let script = r#"f=$(mktemp) && printf %s "$1" > "$f" && cat "$f" && rm -f "$f""#;
+    // Windows starts the VM's client with one command line of at most 32,767 characters: an
+    // argument that cannot fit is refused with that reason before anything starts, and the
+    // round trip uses one that fits.
+    if cfg!(windows) {
+        match o.sh("transfer-too-long", &[], script, &[&transfer_payload(64 * 1024)]) {
+            Err(VmError::BadRequest { reason }) if reason.contains("32767") => {}
+            other => return Err(format!("a 64 KB argument on Windows was not refused as too long for a command line: {other:?}")),
+        }
+    }
+    let payload = transfer_payload(if cfg!(windows) { 16 * 1024 } else { 64 * 1024 });
     let back = ok_out(o.sh("transfer-text", &[], script, &[&payload]))?;
     if back != payload.as_bytes() {
         let at = back.iter().zip(payload.as_bytes()).position(|(a, b)| a != b).unwrap_or(back.len().min(payload.len()));
@@ -1352,8 +1362,11 @@ mod checks {
         let p = guest_paths(Path::new(r"C:\Users\me\x.key"));
         assert!(p.contains(&"/mnt/c/Users/me/x.key".to_string()) && p.contains(&"C:/Users/me/x.key".to_string()));
         assert_eq!(guest_paths(Path::new("/tmp/x.key")), vec!["/tmp/x.key".to_string()]);
-        let payload = transfer_payload();
+        let payload = transfer_payload(64 * 1024);
         assert!(payload.len() >= 64 * 1024 && payload.contains("$(echo pwned)") && payload.contains('🦆') && !payload.contains('\0'));
+        // The one sent on Windows fits its command line with room to spare.
+        let fits = transfer_payload(16 * 1024);
+        assert!(fits.len() >= 16 * 1024 && fits.encode_utf16().count() + fits.matches(['"', '\\']).count() < 32_767 - 2_048);
     }
 
     #[test]

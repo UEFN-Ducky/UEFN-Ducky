@@ -9,6 +9,7 @@ pub mod apps;
 pub mod budget;
 pub mod build;
 pub mod caps;
+pub mod claims; // which owner pulled which image
 pub mod cluster;
 pub mod compose;
 pub mod contracts;
@@ -77,7 +78,8 @@ fn windows_reblock() -> Value {
 /// `engine::VmEngine` behind the engine interface: state and inventory read without waking
 /// it, `podman` and `service` jobs run through the engine's own podman client, leases are
 /// the engine's idle holds, and the machine's safety flags ride along in the status. Storage
-/// writes, capacity, recovery and install keep answering Unavailable here.
+/// is the images each owner pulled (`claims`). Capacity, recovery and install keep answering
+/// Unavailable here.
 pub struct Vm {
     engine: Arc<VmEngine>,
     os: Os,
@@ -92,14 +94,18 @@ pub struct Vm {
     caps: Mutex<Option<(String, CapsLevel)>>,
     client: Arc<dyn Client>,
     jobs: Jobs,
+    /// Which owner pulled which image. In memory unless `new` names its file.
+    claims: claims::Claims,
 }
 
 impl Vm {
     pub fn new(engine: Arc<VmEngine>) -> Arc<Vm> {
         let (os, machine) = (engine.os(), engine.machine().to_string());
         let mut vm = Vm::with_client(engine, os, Arc::new(EngineClient { os, machine }));
+        let made = Arc::get_mut(&mut vm).expect("just made");
+        made.claims = claims::Claims::at(crate::app_data_dir().join("sandbox-vm-image-owners.json"));
         if os == Os::Windows {
-            Arc::get_mut(&mut vm).expect("just made").reblock = Some(windows_reblock);
+            made.reblock = Some(windows_reblock);
         }
         vm
     }
@@ -116,6 +122,7 @@ impl Vm {
             caps: Mutex::new(None),
             client,
             jobs: Jobs::default(),
+            claims: claims::Claims::in_memory(),
         })
     }
 
@@ -252,10 +259,33 @@ impl Health for Vm {
 }
 
 impl Storage for Vm {
-    /// Cold read: the state only, never a `podman` call that could wake the machine.
-    // ponytail: no resources listed; sandbox::inventory reads container rows. Fill this when a caller needs them here.
+    /// Cold read: the state and Ducky's own record of who pulled which image, never a
+    /// `podman` call that could wake the machine.
+    // ponytail: images only; sandbox::inventory reads container rows. Add other kinds when a caller needs them here.
     fn inventory(&self) -> VmResult<InventorySnapshot> {
-        Ok(InventorySnapshot { state: self.engine.state(), resources: Vec::new() })
+        Ok(InventorySnapshot { state: self.engine.state(), resources: self.claims.list()? })
+    }
+
+    /// Give up `owner`'s claim on an image it pulled. The image itself is removed (`podman
+    /// rmi`, never forced) only when no other owner holds it; a refused delete (not found,
+    /// not the owner, another generation) starts nothing.
+    fn delete(&self, _op: &OperationKey, owner: &OwnerKey, name: &str, expected: Generation) -> VmResult<()> {
+        self.claims.release(owner, name, expected, |image| {
+            match self.engine.state() {
+                EngineState::Stale => return Err(gate(&EngineState::Stale).unwrap_err()),
+                refused @ EngineState::Refused { .. } => return Err(gate(&refused).unwrap_err()),
+                _ => {}
+            }
+            self.wake_for_job()?;
+            let _held = self.engine.hold();
+            let removed = self.client.run(&["rmi".to_string(), image.to_string()], &[], Duration::from_secs(120), &Cancel::default())?;
+            let said = String::from_utf8_lossy(&removed.stderr).trim().to_string();
+            // Gone already (removed by hand, or the machine was made again): the claim can go.
+            if removed.exit_code == 0 || said.contains("image not known") {
+                return Ok(());
+            }
+            Err(VmError::Refused { reason: format!("the image was not removed: {said}"), fix: "Stop the containers that use it, then try again.".into() })
+        })
     }
 }
 
@@ -393,6 +423,30 @@ impl Client for EngineClient {
     }
 }
 
+/// Windows starts a program with one command line of at most this many UTF-16 units.
+const WINDOWS_COMMAND_LINE: usize = 32_767;
+/// Kept free of it for the client's own path and first arguments.
+const CLIENT_ROOM: usize = 1_024;
+
+/// On Windows a job whose arguments cannot fit one command line is refused with the reason,
+/// before anything starts (the OS would only answer error 206, "the filename or extension is
+/// too long"). Elsewhere the limits are far higher and the OS's own answer stands.
+fn fits_command_line(os: Os, args: &[String]) -> VmResult<()> {
+    if os != Os::Windows {
+        return Ok(());
+    }
+    // Quoting adds at most two quotes and a space per argument and doubles a quote or backslash.
+    let units: usize = args.iter().map(|a| a.encode_utf16().count() + a.matches(['"', '\\']).count() + 3).sum();
+    if units + CLIENT_ROOM <= WINDOWS_COMMAND_LINE {
+        return Ok(());
+    }
+    Err(VmError::BadRequest {
+        reason: format!(
+            "the job's arguments are about {units} characters, and Windows starts a program with at most {WINDOWS_COMMAND_LINE}. Put the data in a file the job reads, not in an argument"
+        ),
+    })
+}
+
 /// One operation's run: its answer once done, and its cancel request.
 #[derive(Default)]
 struct Slot {
@@ -451,6 +505,7 @@ impl Jobs {
 impl Vm {
     fn podman_job(&self, job: &JobSpec, cancel: &Cancel) -> VmResult<JobResult> {
         job.validate()?;
+        fits_command_line(self.os, &job.args)?;
         self.client.run(&job.args, &job.env, job.timeout, cancel)
     }
 
@@ -522,6 +577,10 @@ impl Vm {
             last = self.podman_job(step, cancel);
             if !matches!(&last, Ok(r) if r.exit_code == 0) {
                 break;
+            }
+            // Everything an owner pulled is listed for that owner (`Storage::inventory`).
+            for image in claims::pulled(&step.args) {
+                self.claims.record(owner, &image)?;
             }
         }
         last
@@ -1787,6 +1846,65 @@ mod tests {
         *client.fail.lock().unwrap() = Some("build".into());
         assert_eq!(vm.run(&OperationKey("s2".into()), &owner(), &service).unwrap().exit_code, 1);
         assert_eq!(client.calls.lock().unwrap().len(), 3, "compose never ran after the failed build");
+    }
+
+    #[test]
+    fn a_pulled_image_is_listed_for_its_owner_and_only_its_owner_deletes_it() {
+        let (vm, _fake, client) = with_fake_client((true, true));
+        let (ours, theirs) = (OwnerKey::new("chat-1", "ours"), OwnerKey::new("chat-1", "theirs"));
+        let pull = podman_job(&["pull", "-q", "docker.io/library/busybox:latest"]);
+        assert!(vm.inventory().unwrap().resources.is_empty());
+        // A pull that failed and a job that pulls nothing leave no claim.
+        *client.fail.lock().unwrap() = Some("pull".into());
+        assert_eq!(vm.run(&OperationKey("failed".into()), &ours, &pull).unwrap().exit_code, 1);
+        *client.fail.lock().unwrap() = None;
+        vm.run(&OperationKey("ps".into()), &ours, &podman_job(&["ps"])).unwrap();
+        assert!(vm.inventory().unwrap().resources.is_empty());
+
+        vm.run(&OperationKey("ours".into()), &ours, &pull).unwrap();
+        vm.run(&OperationKey("theirs".into()), &theirs, &pull).unwrap();
+        let listed = vm.inventory().unwrap().resources;
+        let of = |owner: &OwnerKey| listed.iter().filter(|r| r.owner == *owner).cloned().collect::<Vec<_>>();
+        let (mine, other) = (of(&ours), of(&theirs));
+        assert_eq!((mine.len(), other.len(), listed.len()), (1, 1, 2), "{listed:?}");
+        let (mine, other) = (mine[0].clone(), other[0].clone());
+
+        let op = OperationKey("delete".into());
+        let rmis = || client.calls.lock().unwrap().iter().filter(|a| a[0] == "rmi").cloned().collect::<Vec<_>>();
+        assert_eq!(vm.delete(&op, &theirs, &mine.name, mine.generation), Err(VmError::NotOwner));
+        let stale = Generation(mine.generation.0 - 1);
+        assert_eq!(vm.delete(&op, &ours, &mine.name, stale), Err(VmError::RevisionConflict { expected: stale, actual: mine.generation }));
+        assert_eq!(vm.inventory().unwrap().resources.len(), 2);
+
+        vm.delete(&op, &ours, &mine.name, mine.generation).unwrap();
+        assert!(rmis().is_empty(), "the other owner still holds the image");
+        assert_eq!(vm.inventory().unwrap().resources, [other.clone()]);
+        assert!(matches!(vm.delete(&op, &ours, &mine.name, mine.generation), Err(VmError::NotFound { .. })));
+        vm.delete(&op, &theirs, &other.name, other.generation).unwrap();
+        assert_eq!(rmis(), [["rmi", "docker.io/library/busybox:latest"]], "the last claim takes the image with it, unforced");
+        assert!(vm.inventory().unwrap().resources.is_empty());
+    }
+
+    #[test]
+    fn arguments_too_long_for_a_windows_command_line_are_refused_before_anything_starts() {
+        let (vm, _fake, client) = with_fake_client((true, true));
+        let big = "x".repeat(64 * 1024);
+        let job = podman_job(&["run", "--rm", "box", "sh", "-c", "cat", "sh", &big]);
+        match vm.run(&OperationKey("big".into()), &owner(), &job) {
+            Err(VmError::BadRequest { reason }) => assert!(reason.contains("32767") && reason.contains("file"), "{reason}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(client.calls.lock().unwrap().is_empty(), "nothing was started");
+        // Quotes and backslashes count twice; a 16 KB argument fits; Linux and macOS are not limited here.
+        assert!(fits_command_line(Os::Windows, &["\"".repeat(16_000)]).is_err());
+        assert!(fits_command_line(Os::Windows, &["x".repeat(16 * 1024)]).is_ok());
+        assert!(fits_command_line(Os::Linux, &[big.clone()]).is_ok() && fits_command_line(Os::MacOs, &[big]).is_ok());
+        // The room kept for the client's own words holds for a 240-character data root.
+        let root = std::path::PathBuf::from(format!(r"C:\{}", "d".repeat(237)));
+        let paths = engine::Paths { tools_root: root.join("tools"), app_data: root.clone(), lima_home: root };
+        let client = engine::podman(Os::Windows, &paths, "uefn-ducky-0123456789abcdef");
+        let own: usize = client.program.to_string_lossy().encode_utf16().count() + client.first_args.iter().map(|a| a.len() + 3).sum::<usize>();
+        assert!(own + 3 <= CLIENT_ROOM, "the client's own words take {own} characters");
     }
 
     #[test]
