@@ -201,7 +201,8 @@ jobs:
               {"case": "memcg-fallback", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "caps::container_ caps::watchdog_",
                "ignored": True, "needs": "cgroup2", "heavy": False, "timeout": 30, "requires": "cgroup v2", "no_memcg": "1"},
               {"case": "vm-fallback", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "vm refused_or_vm",
-               "ignored": True, "needs": "kvm", "heavy": True, "timeout": 60, "requires": "writable /dev/kvm, qemu-system-x86",
+               # On Linux Ducky's "Linux VM" is rootless Podman (vm/engine.rs: no machine, no hypervisor).
+               "ignored": True, "needs": "podman-rootless,cgroup2", "heavy": True, "timeout": 60, "requires": "podman>=4.0 rootless, uidmap",
                "may_be_unsupported": True},
               {"case": "rootless-cluster", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "kube k8s",
                "ignored": True, "needs": "podman-rootless,cgroup2,delegation", "heavy": True, "timeout": 60,

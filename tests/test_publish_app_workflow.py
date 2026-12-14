@@ -295,6 +295,18 @@ def test_windows_install_check_bounds_the_smoke_and_keeps_its_logs():
     assert "$ver" in summary and "the released app" in summary and "not the commit under test" in summary
 
 
+def test_the_linux_vm_fallback_case_asks_for_what_the_product_uses():
+    """On Linux the engine is rootless Podman: a runner without KVM must not end the case as
+    unsupported for a thing the product never touches."""
+    import yaml
+
+    doc = yaml.safe_load((ROOT / ".github" / "workflows" / "linux-tests.yml").read_text(encoding="utf-8"))
+    plan = next(s for s in doc["jobs"]["walls-plan"]["steps"] if s.get("id") == "plan")["run"]
+    row = re.search(r'\{"case": "vm-fallback".*?\}', plan, re.S).group(0)
+    assert '"needs": "podman-rootless,cgroup2"' in row
+    assert "kvm" not in row and "qemu" not in row
+
+
 def test_gate_jobs_get_no_secrets():
     import yaml
 
