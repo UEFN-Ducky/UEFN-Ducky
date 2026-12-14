@@ -361,6 +361,9 @@ def logs(rust_store, python):
 
     def files() -> dict:
         found = {path.relative_to(folder).as_posix(): path.read_text(encoding="utf-8") for path in folder.rglob("*.jsonl")}
+        # The sandbox's job journal shares the folder and is no log: the running Rust backend
+        # makes it whenever its job list is first read, in either half of the comparison.
+        found.pop("sandbox-operations.jsonl", None)
         return dict(sorted(found.items()))
 
     class Logs:
