@@ -56,6 +56,12 @@ const SKIP: &str = "WALLS_LIVE_SKIP:";
 /// A killed phase's line saying its setup is done and it may be killed now.
 const READY: &str = "WALLS_LIVE_READY";
 
+/// Set in a child: the folder, outside every data root, that keeps the one downloaded walled
+/// `sh` for all cases ([`sh_cache`]).
+const SH_CACHE: &str = "WALLS_LIVE_SH_CACHE";
+/// In the cache folder: one line per real download, so a run's downloads can be counted.
+const SH_DOWNLOADS: &str = "downloads.log";
+
 /// A test knob: the VM idle time the child applies (`vm::idle::apply_setting`, S6.11).
 /// Settings' own `sandbox_idle_stop_minutes` is at least a minute; the review asks 20 s.
 const IDLE_ENV: &str = "WALLS_LIVE_VM_IDLE_SECS";
@@ -205,12 +211,27 @@ fn c01_npm(s: &Sbx) -> Case {
 fn c02_vite(s: &Sbx) -> Case {
     s.need(&["node", "npm"])?;
     s.run_ok("mkdir -p c2 && cd c2 && npm init -y && npm i vite && printf '<!doctype html><title>walls-live-vite</title>' > index.html", 900);
-    let port = backend::sandbox::paths::free_port();
-    assert_ne!(port, 0, "no free port");
     // `npx vite` is node running vite's own bin; started as a sandbox program so it stays up.
-    let args = json!(["node_modules/vite/bin/vite.js", "--port", port.to_string(), "--strictPort", "--host", "127.0.0.1"]);
-    let launched = s.call("launch", json!({"program": "node", "args": args, "cwd": "c2", "name": "vite", "ports": [port.to_string()]}));
-    assert_eq!(launched["ok"], true, "launch: {launched}");
+    let serve = || {
+        let port = backend::sandbox::paths::free_port();
+        assert_ne!(port, 0, "no free port");
+        let args = json!(["node_modules/vite/bin/vite.js", "--port", port.to_string(), "--strictPort", "--host", "127.0.0.1"]);
+        let launched = s.call("launch", json!({"program": "node", "args": args, "cwd": "c2", "name": "vite", "ports": [port.to_string()]}));
+        assert_eq!(launched["ok"], true, "launch: {launched}");
+        (port, launched)
+    };
+    let (mut port, mut launched) = serve();
+    if cfg!(windows) && s.native_walls() {
+        // S3.13: closed by default. The refusal names the fix, and only the person's own
+        // Allow, for this one sandbox, opens it; the server then starts again with it open.
+        let refused = s.call("http", json!({"port": port, "method": "GET", "path": "/", "timeout_s": 10}));
+        assert_ne!(refused["ok"], true, "a walled server answered before local servers were allowed: {refused}");
+        assert_eq!(refused["error"], backend::sandbox::relay::NO_NATIVE_RELAY, "the refusal does not name the fix: {refused}");
+        assert!(backend::sandbox::relay::NO_NATIVE_RELAY.contains("Allow local servers"));
+        s.call("stop", json!({"pid": launched["pid"]}));
+        s.person_allows_local_servers();
+        (port, launched) = serve();
+    }
     let page = s.poll(Duration::from_secs(90), || {
         let page = s.call("http", json!({"port": port, "method": "GET", "path": "/", "timeout_s": 10}));
         (page["status"] == 200).then_some(page)
@@ -771,6 +792,7 @@ impl Sbx {
         // it runs, programs and terminals start with no walls at all. Inside the runtime, so
         // its background part (saved budgets, the dashboard's reads) starts too.
         rt.block_on(async { backend::sandbox::start_up(&backend_api) });
+        shared_sh(&rt);
         let conv: String = format!("walls-live-{name}").chars().take(80).collect();
         // The agent tools reach the backend through the installed app; this chat allows
         // sandbox work, as "Allow sandbox" would, so no card waits for a person.
@@ -829,6 +851,30 @@ impl Sbx {
         let path = self.work.join(rel);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, content).unwrap();
+    }
+
+    /// This sandbox's walls are this PC's own (not Ducky's Linux VM, not off).
+    fn native_walls(&self) -> bool {
+        matches!(backend::sandbox::walls::level::level_for(&self.conv), backend::sandbox::walls::level::Level::Native(_))
+    }
+
+    /// The person's own switch for this one sandbox: the panel method `walls_allow_local`
+    /// (this PC only), never an agent route.
+    fn person_allows_local_servers(&self) {
+        use backend::sandbox::local_servers as allow;
+        // The first-Allow hook as this process holds it: this child serves no panel, so the
+        // guard only has to turn on.
+        allow::set_first_allow_hook(|| {
+            backend::api::router::require_local_secret(format!("walls-live-{}-{}", std::process::id(), backend::sandbox::paths::now()));
+            Ok(())
+        });
+        let methods = backend::sandbox::methods();
+        let switch = methods.get("walls_allow_local").expect("the person's switch is a panel method");
+        let args = Map::from_iter([("conv_id".to_string(), json!(self.conv)), ("on".to_string(), json!(true))]);
+        let answer = self.rt.block_on((switch.run)(Arc::clone(&self.api), args)).unwrap_or_else(|e| panic!("walls_allow_local: {e}"));
+        eprintln!("[panel walls_allow_local] on -> {answer}");
+        assert_eq!(answer["ok"], true, "walls_allow_local refused the person: {answer}");
+        assert!(allow::allowed(&self.conv), "the Allow did not hold: {answer}");
     }
 
     /// The walls are on: a plain command runs, and a canary outside can't be read.
@@ -989,6 +1035,79 @@ fn helper_words(args: &[String]) -> Option<&[String]> {
     (args.get(1).map(String::as_str) == Some(backend::sandbox::walls::wrapper::HELPER)).then(|| &args[2..])
 }
 
+// ── one walled sh for every case ───────────────────────────────────────────
+
+/// Where the cases keep the one downloaded walled `sh` (the parent's side): `WALLS_LIVE_SH_CACHE`,
+/// else a folder beside the data roots. Every case has a fresh data root, so without it every
+/// case downloads the shell again, and the site refuses a PC that asks that often.
+fn sh_cache() -> PathBuf {
+    std::env::var_os(SH_CACHE).map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| std::env::temp_dir().join("ducky-walls-live-tools"))
+}
+
+/// Copies the cached shell's files to where the product looks (`<base>/<folder>/<file>`); what it wrote.
+fn place_cached(cache: &Path, base: &Path) -> Vec<PathBuf> {
+    let mut placed = Vec::new();
+    for folder in fs::read_dir(cache).into_iter().flatten().flatten().filter(|e| e.path().is_dir()) {
+        for file in fs::read_dir(folder.path()).into_iter().flatten().flatten().filter(|e| e.path().is_file()) {
+            let to = base.join(folder.file_name()).join(file.file_name());
+            if fs::create_dir_all(to.parent().unwrap()).is_ok() && fs::copy(file.path(), &to).is_ok() {
+                placed.push(to);
+            }
+        }
+    }
+    placed
+}
+
+/// Keeps the product's installed `sh` (under `base`) for the next cases, and notes the download.
+fn keep_sh(sh: &Path, base: &Path, cache: &Path, note: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let keep = cache.join(sh.strip_prefix(base).map_err(std::io::Error::other)?);
+    fs::create_dir_all(keep.parent().unwrap())?;
+    // A temp name first: a case killed mid-copy must not leave half a shell under the real name.
+    let part = keep.with_extension(format!("part-{}", std::process::id()));
+    fs::copy(sh, &part)?;
+    fs::rename(&part, &keep)?;
+    writeln!(fs::OpenOptions::new().create(true).append(true).open(cache.join(SH_DOWNLOADS))?, "{note}")
+}
+
+/// Windows with native walls: the pinned busybox `sh` is in this child's tools folder before
+/// the case starts. From the cache when it holds one that passes the product's own hash check
+/// (`runtimes::walled_sh`), else downloaded the product's way (`setup_pinned`) and kept. A
+/// refused download fails the case here, naming the site: without `sh` the product starts
+/// walled `bash` as PowerShell and every command fails on its syntax.
+fn shared_sh(rt: &tokio::runtime::Runtime) {
+    use backend::sandbox::{runtimes, walls::level};
+    if !cfg!(windows) || !matches!(level::level(), level::Level::Native(_)) {
+        return;
+    }
+    let Some((base, list)) = runtimes::group_of("sh") else { return };
+    if runtimes::walled_sh().is_some() {
+        return;
+    }
+    let cache = PathBuf::from(std::env::var_os(SH_CACHE).expect("a child without its sh cache"));
+    let placed = place_cached(&cache, &base);
+    if runtimes::walled_sh().is_some() {
+        eprintln!("walls-live: sh from the cache {}", cache.display());
+        return;
+    }
+    // Not this build's pin (or half a file): out of the way, so the product installs its own.
+    for file in placed {
+        let _ = fs::remove_file(file);
+    }
+    let got = rt.block_on(runtimes::setup_pinned("sh"));
+    let site = list.first().map_or("", |spec| spec.url);
+    let Some(sh) = runtimes::walled_sh().filter(|_| got["ok"] == true) else {
+        panic!("{NO_SH} {site}: {}. Put a copy in {} (as <folder>/<file>, e.g. sh-1.39.0/busybox64.exe) to run without the site.", got["error"].as_str().unwrap_or("it did not pass its hash check"), cache.display());
+    };
+    eprintln!("walls-live: sh downloaded from {site}");
+    if let Err(why) = keep_sh(&sh, &base, &cache, &format!("{} pid {} {site}", backend::sandbox::paths::now(), std::process::id())) {
+        eprintln!("walls-live: the downloaded sh was not kept in {} ({why}); the next case downloads it again", cache.display());
+    }
+}
+
+/// A case that needs the walled `sh` and can't get it starts its one failure line with this.
+const NO_SH: &str = "WALLS_LIVE_NO_SH: the walled sh (busybox) is not installed and could not be downloaded from";
+
 /// Tells the parent a killed phase is ready, then waits to be killed.
 fn ready() -> ! {
     use std::io::Write;
@@ -1072,7 +1191,7 @@ fn isolated(opts: &Opts, body: fn(&Sbx) -> Case) {
 /// This test binary again, running only `opts.name`, at home in `root`.
 fn child_command(root: &DataRoot, opts: &Opts, phase: &str) -> Command {
     let mut cmd = root.command(std::env::current_exe().unwrap());
-    cmd.args(["--ignored", "--exact", &test_path(opts.name), "--nocapture", "--test-threads=1"]).env(CHILD, phase).env(ROOT, root.path());
+    cmd.args(["--ignored", "--exact", &test_path(opts.name), "--nocapture", "--test-threads=1"]).env(CHILD, phase).env(ROOT, root.path()).env(SH_CACHE, sh_cache());
     if let Some(dir) = opts.appdata {
         let local = root.path().join("local").join(dir);
         fs::create_dir_all(&local).unwrap();
@@ -1352,6 +1471,28 @@ mod plain {
         // The child holds the backend's hooks: a source check, since connecting is per process.
         let me = include_str!("tools.rs");
         assert!(me.contains("backend::sandbox::start_up(&backend_api)"), "Sbx::open must connect the walls");
+    }
+
+    #[test]
+    fn the_shared_sh_is_kept_once_and_placed_where_the_product_looks() {
+        let root = DataRoot::new("sh-cache").unwrap();
+        let (base, cache, next) = (root.path().join("a/tools/sh"), root.path().join("cache"), root.path().join("b/tools/sh"));
+        let sh = base.join("sh-1.39.0").join("busybox64.exe");
+        fs::create_dir_all(sh.parent().unwrap()).unwrap();
+        fs::write(&sh, b"walls-live-sh").unwrap();
+        keep_sh(&sh, &base, &cache, "first").unwrap();
+        assert_eq!(fs::read_to_string(cache.join(SH_DOWNLOADS)).unwrap(), "first\n", "one line per download");
+        // The next case's root gets the same bytes at the same place; the log is not a shell.
+        let placed = place_cached(&cache, &next);
+        assert_eq!(placed, [next.join("sh-1.39.0").join("busybox64.exe")]);
+        assert_eq!(fs::read(&placed[0]).unwrap(), b"walls-live-sh");
+        assert!(place_cached(&root.path().join("no-cache"), &next).is_empty(), "no cache: nothing placed");
+        assert!(keep_sh(&cache.join("x.exe"), &base, &cache, "outside").is_err(), "only the product's own install is kept");
+        // The pin itself is the product's: this harness names no site and no hash.
+        let me = include_str!("tools.rs");
+        let (site, pin) = (backend::sandbox::runtimes::SH[0].url, backend::sandbox::runtimes::SH[0].sha256);
+        assert!(!me.contains(site) && !me.contains(pin), "the site and the hash come from the product's manifest");
+        assert!(sh_cache().is_absolute() && !sh_cache().starts_with(root.path()));
     }
 
     #[test]
