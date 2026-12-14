@@ -195,18 +195,22 @@ jobs:
                "ignored": True, "needs": "apparmor,cgroup2", "heavy": False, "timeout": 30, "requires": "aarch64, kernel>=5.13, AppArmor>=3.0",
                "userns_check": True},
               {"case": "podman-rootless", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "images stacks",
-               "ignored": True, "needs": "podman-rootless,cgroup2", "heavy": False, "timeout": 45, "requires": "podman>=4.0 rootless, uidmap"},
+               "ignored": True, "needs": "podman-rootless,apparmor,cgroup2", "heavy": False, "timeout": 45, "requires": "podman>=4.0 rootless, uidmap",
+               "native_walls": True},
               {"case": "desktop-fixture", "runner": "ubuntu-24.04", "target": "desktop_cases", "filters": "project_ data_ images_ soak_",
-               "ignored": True, "needs": "podman-rootless,cgroup2", "heavy": False, "timeout": 45, "requires": "podman>=4.0 rootless"},
+               "ignored": True, "needs": "podman-rootless,apparmor,cgroup2", "heavy": False, "timeout": 45, "requires": "podman>=4.0 rootless",
+               "native_walls": True},
               {"case": "memcg-fallback", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "caps::container_ caps::watchdog_",
-               "ignored": True, "needs": "cgroup2", "heavy": False, "timeout": 30, "requires": "cgroup v2", "no_memcg": "1"},
+               "ignored": True, "needs": "apparmor,cgroup2", "heavy": False, "timeout": 30, "requires": "cgroup v2", "no_memcg": "1",
+               "native_walls": True},
               {"case": "vm-fallback", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "vm refused_or_vm",
                # On Linux Ducky's "Linux VM" is rootless Podman (vm/engine.rs: no machine, no hypervisor).
                "ignored": True, "needs": "podman-rootless,cgroup2", "heavy": True, "timeout": 60, "requires": "podman>=4.0 rootless, uidmap",
                "may_be_unsupported": True, "sandbox_check": True},
               {"case": "rootless-cluster", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "kube k8s",
-               "ignored": True, "needs": "podman-rootless,cgroup2,delegation", "heavy": True, "timeout": 60,
-               "requires": "podman>=4.0 rootless, cgroup v2 memory+cpu delegated", "may_be_unsupported": True},
+               "ignored": True, "needs": "podman-rootless,apparmor,cgroup2,delegation", "heavy": True, "timeout": 60,
+               "requires": "podman>=4.0 rootless, cgroup v2 memory+cpu delegated", "may_be_unsupported": True,
+               "native_walls": True},
           ]
           # case -> reason. A disabled case shows in the summary as disabled, never as passed.
           DISABLED = {}
@@ -231,6 +235,13 @@ jobs:
               c.setdefault("no_memcg", "")
               c.setdefault("may_be_unsupported", False)
               c.setdefault("userns_check", False)
+              # native_walls: the package's AppArmor install (both rules and the namespace starter)
+              # before the tests, for Ubuntu 24.04 cases that start walled programs. The userns
+              # cases do it themselves, state by state; vm-fallback must stay without native walls.
+              c.setdefault("native_walls", False)
+              if c["native_walls"]:
+                  assert "apparmor" in c["needs"] and c["runner"].startswith("ubuntu-24.04"), f"{n}: native_walls is the Ubuntu 24.04 AppArmor setup"
+                  assert not c["userns_check"] and n != "vm-fallback", f"{n}: native_walls does not fit this case"
               c.setdefault("sandbox_check", False)
               # Seconds one test may take before it is killed and reported as timed out. Heavy
               # cases build images, wait out the idle guest (600 s) and start clusters.
@@ -321,6 +332,7 @@ jobs:
       NEEDS: ${{ matrix.needs }}
       HEAVY: ${{ matrix.heavy }}
       USERNS_CHECK: ${{ matrix.userns_check }}
+      NATIVE_WALLS: ${{ matrix.native_walls }}
       SANDBOX_CHECK: ${{ matrix.sandbox_check }}
       TEST_LIMIT: ${{ matrix.test_limit }}
       REQUIRES: ${{ matrix.requires }}
@@ -418,27 +430,70 @@ jobs:
           echo "listed=$n" >> "$GITHUB_OUTPUT"
           [ "$n" -gt 0 ] || echo "::error::$CASE: '$FILTERS' in $TARGET lists no tests (missing case)"
 
-      # S9.5 userns: with kernel.apparmor_restrict_unprivileged_userns=1 and no profile loaded
-      # report_level says Missing (the AppArmor fix); with uefn-ducky-bwrap loaded, Native.
-      # The profile stays loaded for the cases below; Cleanup unloads it.
+      # S9.5 userns, on a kernel with apparmor_restrict_unprivileged_userns=1: three states, each
+      # read with report_level. No Ducky rule: Missing. Only the bwrap rule (a PC upgraded from an
+      # older Ducky): still Missing, with Ducky's own words. The namespace starter in place and
+      # both rules loaded, by the commands of the package's install script (build_deb.sh's
+      # postinst): Native. That last state stays for the cases below; Cleanup undoes it.
+      # Never a rule for the system's own unshare: the starter's rule names Ducky's copy only.
       - name: AppArmor userns levels
         id: userns
         if: steps.probe.outputs.supported == 'true' && steps.list.outputs.listed != '0' && matrix.userns_check
         env:
-          PROFILE: build/linux/apparmor/uefn-ducky-bwrap
+          RULES: build/linux/apparmor
         run: |
+          set -o pipefail
           [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ] \
             || { echo "::error::$CASE: kernel.apparmor_restrict_unprivileged_userns is not 1 here"; exit 1; }
-          sudo apparmor_parser -R "$PROFILE" 2>/dev/null || true
-          if sudo aa-status | grep -qw uefn-ducky-bwrap; then echo "::error::uefn-ducky-bwrap still loaded"; exit 1; fi
+          # grep reads to the end (no -q): aa-status is never cut off under pipefail.
+          loaded() { sudo aa-status | grep -w "$1" > /dev/null; }
           level() {
             WALLS_LIVE_EXPECT_LEVEL=$1 WALLS_LIVE_EXPECT_REASON=$2 timeout -k 15 "$TEST_LIMIT" cargo test --manifest-path native_launcher/Cargo.toml \
               -p backend --test walls_live -- --ignored --exact native::report_level --nocapture
           }
+
+          echo "=== 1: no Ducky rule loaded"
+          for rule in uefn-ducky-bwrap uefn-ducky-unshare; do
+            sudo apparmor_parser -R "$RULES/$rule" 2>/dev/null || true
+            sudo rm -f "/etc/apparmor.d/$rule"
+            if loaded "$rule"; then echo "::error::$rule still loaded"; exit 1; fi
+          done
+          sudo rm -f /opt/uefn-ducky/unshare
           level Missing AppArmor
-          sudo apparmor_parser -r "$PROFILE"
-          sudo aa-status | grep -qw uefn-ducky-bwrap || { echo "::error::uefn-ducky-bwrap did not load"; exit 1; }
+
+          echo "=== 2: only the bwrap rule loaded"
+          sudo install -m644 "$RULES/uefn-ducky-bwrap" /etc/apparmor.d/uefn-ducky-bwrap
+          sudo apparmor_parser -r /etc/apparmor.d/uefn-ducky-bwrap
+          loaded uefn-ducky-bwrap || { echo "::error::uefn-ducky-bwrap did not load"; exit 1; }
+          level Missing "Allow Ducky's sandbox rule"
+
+          echo "=== 3: the starter in place and both rules loaded"
+          sudo install -d -o root -g root -m755 /opt/uefn-ducky
+          sudo install -o root -g root -m755 /usr/bin/unshare /opt/uefn-ducky/unshare
+          sudo install -m644 "$RULES/uefn-ducky-unshare" /etc/apparmor.d/uefn-ducky-unshare
+          sudo apparmor_parser -r /etc/apparmor.d/uefn-ducky-unshare
+          loaded uefn-ducky-unshare || { echo "::error::uefn-ducky-unshare did not load"; exit 1; }
           level Native ""
+
+      # Every other Ubuntu 24.04 case that starts walled programs: the same install, without the
+      # three readings (their own tests say what they need).
+      - name: Native walls setup
+        id: native
+        if: steps.probe.outputs.supported == 'true' && steps.list.outputs.listed != '0' && matrix.native_walls
+        env:
+          RULES: build/linux/apparmor
+        run: |
+          set -o pipefail
+          loaded() { sudo aa-status | grep -w "$1" > /dev/null; }
+          sudo install -m644 "$RULES/uefn-ducky-bwrap" /etc/apparmor.d/uefn-ducky-bwrap
+          sudo apparmor_parser -r /etc/apparmor.d/uefn-ducky-bwrap
+          sudo install -d -o root -g root -m755 /opt/uefn-ducky
+          sudo install -o root -g root -m755 /usr/bin/unshare /opt/uefn-ducky/unshare
+          sudo install -m644 "$RULES/uefn-ducky-unshare" /etc/apparmor.d/uefn-ducky-unshare
+          sudo apparmor_parser -r /etc/apparmor.d/uefn-ducky-unshare
+          for rule in uefn-ducky-bwrap uefn-ducky-unshare; do
+            loaded "$rule" || { echo "::error::$CASE: $rule did not load"; exit 1; }
+          done
 
       # One test per invocation, its output not held back: a panic prints when it happens (libtest
       # shows captured output only after the last test, which a cancelled step never reaches). A
@@ -503,8 +558,8 @@ jobs:
         run: |
           set +e
           bad=""
-          # A cleanup command that errors fails this step. pkill and the profile unload answer
-          # non-zero when there was nothing to stop: the leftover scan below covers those.
+          # A cleanup command that errors fails this step. pkill answers non-zero when there
+          # was nothing to stop: the leftover scan below covers that.
           must() { "$@" || { echo "::error::$CASE cleanup: '$*' failed"; bad=1; }; }
           # Named before anything is killed: pid, process group, age in seconds, full command line.
           procs() { local p; p=$(pgrep -d, -f "$1") && ps -o pid=,pgid=,etimes=,args= -p "$p"; }
@@ -522,10 +577,19 @@ jobs:
           fi
           pkill -f qemu-system; pkill -f Ducky-Backend
           must rm -rf "$DUCKY_WALLS_TMP"
-          if [ "$USERNS_CHECK" = true ]; then sudo apparmor_parser -R build/linux/apparmor/uefn-ducky-bwrap 2>/dev/null; fi
+          # Both of Ducky's rules and the namespace starter, as the package's removal does it.
+          for rule in uefn-ducky-bwrap uefn-ducky-unshare; do
+            if sudo aa-status 2>/dev/null | grep -w "$rule" > /dev/null; then must sudo apparmor_parser -R "build/linux/apparmor/$rule"; fi
+            must sudo rm -f "/etc/apparmor.d/$rule"
+          done
+          must sudo rm -f /opt/uefn-ducky/unshare
+          sudo rmdir /opt/uefn-ducky 2>/dev/null
           sleep 2
           left=""
-          [ "$USERNS_CHECK" = true ] && sudo aa-status 2>/dev/null | grep -qw uefn-ducky-bwrap && left="$left apparmor-profile"
+          for rule in uefn-ducky-bwrap uefn-ducky-unshare; do
+            { [ -e "/etc/apparmor.d/$rule" ] || sudo aa-status 2>/dev/null | grep -w "$rule" > /dev/null; } && left="$left $rule"
+          done
+          [ -e /opt/uefn-ducky/unshare ] && left="$left starter"
           command -v podman >/dev/null && [ -n "$(podman ps -aq)" ] && left="$left containers"
           # procs prints each survivor (pid, group, age, command line), so the leftover has a name.
           procs qemu-system && left="$left vm"

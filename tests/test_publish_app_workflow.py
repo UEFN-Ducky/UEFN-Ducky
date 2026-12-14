@@ -404,6 +404,66 @@ def test_linux_walls_show_each_failure_at_once_and_name_leftovers():
     assert '"tests_failed": tests_failed' in result and "tests.tsv" in result
 
 
+def test_linux_walls_read_three_apparmor_states_and_install_the_starter_as_the_package_does():
+    """Ubuntu 24.04: no Ducky rule is Missing, the bwrap rule alone is still Missing in Ducky's
+    own words, and only the namespace starter with both rules loaded is Native. The workflow
+    uses the package's own install commands, never a rule for the system's unshare, and
+    Cleanup takes both rules and the starter away again."""
+    import yaml
+
+    doc = yaml.safe_load((ROOT / ".github" / "workflows" / "linux-tests.yml").read_text(encoding="utf-8"))
+    steps = {s.get("name"): s for s in doc["jobs"]["walls"]["steps"]}
+    names = list(steps)
+    run = steps["AppArmor userns levels"]["run"]
+    assert "set -o pipefail" in run and "grep -q" not in run  # grep -q would cut aa-status off under pipefail
+
+    states = [run.index("level Missing AppArmor"), run.index('level Missing "Allow Ducky\'s sandbox rule"'), run.index('level Native ""')]
+    assert states == sorted(states) and run.count("\nlevel ") == 3
+    first, second, third = run[:states[0]], run[states[0]:states[1]], run[states[1]:states[2]]
+    assert "apparmor_parser -R" in first and "apparmor_parser -r" not in first  # 1: nothing of Ducky's loaded
+    assert "sudo rm -f /opt/uefn-ducky/unshare" in first
+    assert "apparmor_parser -r /etc/apparmor.d/uefn-ducky-bwrap" in second and "unshare" not in second  # 2: the bwrap rule only
+    # The reason of state 2 is Ducky's text (walls/linux.rs ALLOW_APPARMOR), not unshare's raw line.
+    linux_rs = (ROOT / "native_launcher/crates/backend/src/sandbox/walls/linux.rs").read_text(encoding="utf-8")
+    assert 'ALLOW_APPARMOR: &str = "Allow Ducky\'s sandbox rule (AppArmor)."' in linux_rs
+
+    # 3: the commands of the package's install script, same owner and mode.
+    deb = (ROOT / "build/linux/deb/build_deb.sh").read_text(encoding="utf-8")
+    copy = "install -o root -g root -m755 /usr/bin/unshare"
+    assert f'{copy} "$starter"' in deb and "starter=/opt/uefn-ducky/unshare\n" in deb
+    setup = [f"sudo {copy} /opt/uefn-ducky/unshare", 'sudo install -m644 "$RULES/uefn-ducky-unshare" /etc/apparmor.d/uefn-ducky-unshare',
+             "sudo apparmor_parser -r /etc/apparmor.d/uefn-ducky-unshare"]
+    at = [third.index(line) for line in setup]
+    assert at == sorted(at) and "sudo install -d -o root -g root -m755 /opt/uefn-ducky\n" in third
+
+    # Every other Ubuntu 24.04 case that starts walled programs gets the same install before its tests.
+    native = steps["Native walls setup"]
+    assert "matrix.native_walls" in native["if"] and names.index("Native walls setup") < names.index("Tests")
+    for line in ["sudo apparmor_parser -r /etc/apparmor.d/uefn-ducky-bwrap", *setup]:
+        assert line in native["run"], line
+    plan = next(s for s in doc["jobs"]["walls-plan"]["steps"] if s.get("id") == "plan")["run"]
+    rows = {m.group(1): m.group(0) for m in re.finditer(r'\{"case": "([a-z0-9.-]+)".*?\}', plan, re.S)}
+    wanted = {case for case, row in rows.items() if '"native_walls": True' in row}
+    assert wanted == {"podman-rootless", "desktop-fixture", "memcg-fallback", "rootless-cluster"}
+    for case in wanted:
+        assert '"runner": "ubuntu-24.04"' in rows[case] and "apparmor" in rows[case], case
+
+    # Never a rule for the system's unshare: it is only ever the source of the copy.
+    for step in (run, native["run"]):
+        for line in step.splitlines():
+            assert "/usr/bin/unshare" not in line or line.strip().startswith(f"sudo {copy} "), line
+    for rule in ("uefn-ducky-bwrap", "uefn-ducky-unshare"):
+        assert "/usr/bin/unshare" not in (ROOT / "build/linux/apparmor" / rule).read_text(encoding="utf-8")
+
+    # Cleanup: both rules unloaded and deleted and the starter removed through `must`; the scan looks for all three.
+    cleanup = steps["Cleanup"]["run"]
+    assert cleanup.count("for rule in uefn-ducky-bwrap uefn-ducky-unshare; do") == 2
+    assert 'must sudo apparmor_parser -R "build/linux/apparmor/$rule"' in cleanup and 'must sudo rm -f "/etc/apparmor.d/$rule"' in cleanup
+    assert "must sudo rm -f /opt/uefn-ducky/unshare" in cleanup
+    scan = cleanup[cleanup.index('left=""'):]
+    assert 'left="$left $rule"' in scan and '[ -e /opt/uefn-ducky/unshare ] && left="$left starter"' in scan
+
+
 def test_gate_jobs_get_no_secrets():
     import yaml
 
