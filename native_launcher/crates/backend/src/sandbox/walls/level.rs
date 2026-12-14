@@ -71,14 +71,50 @@ pub fn backend(os: Os) -> &'static str {
     }
 }
 
-/// A failed probe's fix for `os`. Linux keeps the adapter's text: its probe already names the
-/// distro's install command or the AppArmor rule (S5.1, `linux_reason`).
+/// The first Windows build (and revision) whose walls [`WINDOWS_FIX`] asks for.
+const MIN_WINDOWS: (u32, u32) = (26100, 9278);
+
+/// A failed probe's fix for `os` on this PC's Windows build ([`probe_fix_on`]).
 pub fn probe_fix(os: Os, probe_error: &str) -> String {
+    probe_fix_on(os, probe_error, if os == Os::Windows { windows_build() } else { None })
+}
+
+/// A failed probe's fix for `os`. Linux keeps the adapter's text: its probe already names the
+/// distro's install command or the AppArmor rule (S5.1, `linux_reason`). Windows asks for the
+/// update only when `build` is older than [`MIN_WINDOWS`] or unread; on a build that is new
+/// enough an update can't help, so the probe's own reason is told.
+pub fn probe_fix_on(os: Os, probe_error: &str, build: Option<(u32, u32)>) -> String {
     match os {
+        Os::Windows if build.is_some_and(|build| build >= MIN_WINDOWS) => format!(
+            "This Windows can't start the walls: {}. Turn on WSL to use Ducky's Linux VM instead.",
+            probe_error.trim().trim_end_matches('.')
+        ),
         Os::Windows => WINDOWS_FIX.to_string(),
         Os::Mac => MACOS_FIX.to_string(),
         Os::Linux => probe_error.trim().to_string(),
     }
+}
+
+/// This PC's Windows build and revision (`26100.9278` is `(26100, 9278)`), from the registry:
+/// `GetVersionEx` hides the real build.
+#[cfg(windows)]
+fn windows_build() -> Option<(u32, u32)> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let key = wide(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
+    let (name, mut text, mut bytes) = (wide("CurrentBuildNumber"), [0u16; 32], 64u32);
+    // SAFETY: `key` and `name` end in NUL; `text` holds `bytes` bytes.
+    let read = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), text.as_mut_ptr().cast(), &mut bytes) } == 0;
+    let build = read.then(|| String::from_utf16_lossy(&text[..(bytes as usize / 2).min(text.len())]).trim_end_matches('\0').parse::<u32>().ok()).flatten()?;
+    let (name, mut revision, mut bytes) = (wide("UBR"), 0u32, 4u32);
+    // SAFETY: `key` and `name` end in NUL; `revision` holds the 4 bytes a DWORD takes.
+    let read = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), std::ptr::from_mut(&mut revision).cast(), &mut bytes) } == 0;
+    read.then_some((build, revision))
+}
+
+#[cfg(not(windows))]
+fn windows_build() -> Option<(u32, u32)> {
+    None
 }
 
 /// The self-test's failure, word for word.
@@ -513,7 +549,8 @@ mod tests {
     fn a_failed_probe_names_the_fix_per_os() {
         let none = VmReq::default();
         let probe = err("MXC: unsupported");
-        assert_eq!(level_in(true, Os::Windows, &probe, &OK, &none, None), Level::Missing(WINDOWS_FIX.into()));
+        // Windows: by this PC's build, whatever it is.
+        assert_eq!(level_in(true, Os::Windows, &probe, &OK, &none, None), Level::Missing(probe_fix(Os::Windows, "MXC: unsupported")));
         assert_eq!(level_in(true, Os::Mac, &probe, &OK, &none, None), Level::Missing(MACOS_FIX.into()));
         let linux = err("Install bubblewrap: sudo apt install bubblewrap");
         assert_eq!(
@@ -525,6 +562,28 @@ mod tests {
             "Install the latest Windows 11 update (the walls need build 26100.9278 or newer), or turn on WSL."
         );
         assert_eq!(MACOS_FIX, "The walls need macOS 15 or newer.");
+    }
+
+    #[test]
+    fn a_new_enough_windows_tells_the_probes_own_reason() {
+        // An old or unread build: the update, word for word.
+        for old in [Some((22631, 4000)), Some((26100, 9277)), None] {
+            assert_eq!(probe_fix_on(Os::Windows, "feature not present", old), WINDOWS_FIX, "{old:?}");
+        }
+        // New enough (a Server 2025 runner was 26100.33828): an update can't help, so it isn't asked for.
+        for new in [(26100, 9278), (26100, 33828), (26200, 1)] {
+            let why = probe_fix_on(Os::Windows, " feature not present. ", Some(new));
+            assert_eq!(why, "This Windows can't start the walls: feature not present. Turn on WSL to use Ducky's Linux VM instead.", "{new:?}");
+            assert!(!why.contains("Install the latest Windows 11 update"));
+        }
+        // The build never changes another OS's fix, and never makes a failed probe anything but Missing.
+        assert_eq!(probe_fix_on(Os::Mac, "x", Some((26100, 33828))), MACOS_FIX);
+        assert_eq!(probe_fix_on(Os::Linux, " Install bubblewrap ", Some((26100, 33828))), "Install bubblewrap");
+        assert!(matches!(level_in(true, Os::Windows, &err("x"), &OK, &VmReq::default(), None), Level::Missing(_)));
+        assert_eq!(level_in(true, Os::Windows, &err("x"), &OK, &vm_ready(), None), Level::Vm);
+        if cfg!(windows) {
+            assert!(windows_build().is_some_and(|(build, _)| build >= 10240), "this PC's build is read");
+        }
     }
 
     #[test]
