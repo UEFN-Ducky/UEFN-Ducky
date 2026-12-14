@@ -1230,6 +1230,8 @@ REMOTE_DENY = frozenset(
 # so starting one for them only leaves a language server running on the PC for nobody.
 # Every remote page also brings a new window id, and enough of those push the Ducky
 # window's own session out of the pool. A browser on this PC can reach the socket.
+from frontend.sandbox_tab_methods import SANDBOX_TAB_METHODS  # noqa: E402
+
 OFF_PC_DENY = frozenset(
     {
         "get_verse_lsp_status",
@@ -1261,6 +1263,7 @@ OFF_PC_DENY = frozenset(
         "sandbox_open_folder",
         "sandbox_apps",
         "sandbox_relaunch",
+        *SANDBOX_TAB_METHODS,  # the Sandbox tab's own calls: Rust serves them, for this PC only
         "ducky_health_snapshot",
         "ducky_self_care_run",
         # Links to files on this PC are for this PC's windows (they point at 127.0.0.1).

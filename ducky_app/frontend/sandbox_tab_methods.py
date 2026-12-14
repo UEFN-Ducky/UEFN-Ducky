@@ -1,0 +1,25 @@
+"""The Sandbox tab's panel methods: the catalog of ``native_launcher/crates/backend/src/sandbox/panel.rs``.
+
+Rust serves them alone and only for this PC (they start, stop, read and delete things on
+it). Python names them so a phone or the website is refused here too
+(``duckyos_account.OFF_PC_DENY``); the parity suite holds this list against Rust's.
+"""
+
+from __future__ import annotations
+
+SANDBOX_TAB_METHODS = frozenset("""
+sandbox_action sandbox_backup sandbox_backups sandbox_build_cancel sandbox_build_history sandbox_build_start
+sandbox_build_watch sandbox_change_apply sandbox_change_compare sandbox_change_propose sandbox_change_undo
+sandbox_check sandbox_check_result sandbox_checks sandbox_clear sandbox_compose_apply sandbox_compose_preview
+sandbox_compose_services sandbox_container_create sandbox_copy_out sandbox_delete_volumes
+sandbox_diagnostic_preview sandbox_files sandbox_image_preview sandbox_image_remove sandbox_image_transfer
+sandbox_inspect sandbox_job sandbox_job_cancel sandbox_jobs sandbox_kube_action sandbox_kube_overview
+sandbox_logs sandbox_metrics sandbox_network_join sandbox_network_leave sandbox_os_get sandbox_os_set
+sandbox_overview sandbox_pods sandbox_preview sandbox_processes sandbox_recover sandbox_recovery
+sandbox_registry_connect sandbox_registry_revoke sandbox_restore sandbox_restore_copy sandbox_revisions
+sandbox_rows sandbox_rules sandbox_service_action sandbox_service_publish sandbox_set_budget sandbox_set_limits
+sandbox_settings_get sandbox_settings_set sandbox_shell sandbox_stop_container sandbox_storage_apply
+sandbox_storage_preview sandbox_storage_usage sandbox_terminals sandbox_timeline sandbox_transfer
+sandbox_vm_remove sandbox_vm_start sandbox_vm_stop sandbox_volume_cutover sandbox_volume_remove sandbox_volumes
+walls_allow_apparmor walls_allow_local walls_enable_wsl walls_update_wsl wsl_open_settings
+""".split())
