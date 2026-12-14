@@ -343,7 +343,18 @@ pub fn bridges_from(said: &Result<String, String>) -> (bool, Option<String>) {
 /// Root part of the hand start: the user's runtime folder, which a failed user session never made.
 pub const HAND_START_ROOT: &str = "mkdir -p /run/user/1000 && chown 1000:1000 /run/user/1000 && chmod 700 /run/user/1000";
 /// The user's engine without the systemd session another distro holds (S1.5: cgroupfs works).
-pub const HAND_START: &str = "export XDG_RUNTIME_DIR=/run/user/$(id -u); mkdir -p $XDG_RUNTIME_DIR/podman; setsid nohup podman --cgroup-manager=cgroupfs system service --time=0 unix://$XDG_RUNTIME_DIR/podman/podman.sock >/dev/null 2>&1 < /dev/null &";
+///
+/// WSL distros share one control-group tree, so a second distro with a uid-1000 systemd
+/// session (another Podman machine, an Ubuntu with systemd) leaves this machine's
+/// `user@1000.service` failed ("Failed to spawn executor: Device or resource busy"): no user
+/// manager, no session bus. Podman's network helper starts its DNS server (aardvark-dns, for
+/// every pod, stack and named network) with `systemd-run -q --scope --user <program> …`
+/// whenever `systemd-run` is on PATH, which then fails with "Failed to connect to user scope
+/// bus" and the container never starts. So this engine gets a stand-in first on its PATH
+/// that drops the leading options and runs the program itself, as the helper does on a PC
+/// without systemd. Only this hand-started engine has it; an engine in a working session
+/// keeps the real one.
+pub const HAND_START: &str = "export XDG_RUNTIME_DIR=/run/user/$(id -u); mkdir -p $XDG_RUNTIME_DIR/podman $XDG_RUNTIME_DIR/ducky-bin; printf '%s\\n' '#!/bin/sh' 'while [ $# -gt 0 ]; do case \"$1\" in -*) shift ;; *) break ;; esac; done' 'exec \"$@\"' > $XDG_RUNTIME_DIR/ducky-bin/systemd-run; chmod 755 $XDG_RUNTIME_DIR/ducky-bin/systemd-run; PATH=$XDG_RUNTIME_DIR/ducky-bin:$PATH setsid nohup podman --cgroup-manager=cgroupfs system service --time=0 unix://$XDG_RUNTIME_DIR/podman/podman.sock >/dev/null 2>&1 < /dev/null &";
 
 /// The fix when another distro holds the session. Ducky never terminates a distro itself.
 pub fn busy_answer(error: &str, others: &[String]) -> String {
@@ -1051,6 +1062,27 @@ mod tests {
         let order: Vec<String> = stuck.scripts().into_iter().map(|(_, s)| s).collect();
         let at = |s: &str| order.iter().position(|x| x == s).unwrap();
         assert!(at(SESSION_RESTART) < at(HAND_START));
+    }
+
+    #[test]
+    fn the_hand_started_engine_starts_dns_without_a_user_session() {
+        // The stand-in is written before the engine starts, and only that engine's PATH has it.
+        let (written, started) = (HAND_START.find("> $XDG_RUNTIME_DIR/ducky-bin/systemd-run").unwrap(), HAND_START.find("setsid nohup podman").unwrap());
+        assert!(written < started);
+        assert!(HAND_START.contains("chmod 755 $XDG_RUNTIME_DIR/ducky-bin/systemd-run; PATH=$XDG_RUNTIME_DIR/ducky-bin:$PATH setsid nohup podman --cgroup-manager=cgroupfs system service"));
+        assert_eq!(HAND_START.matches("PATH=").count(), 1, "set for that one command, never exported to the shell");
+        // Its three lines: drop the leading options (`-q --scope --user`), run the program itself.
+        for line in ["'#!/bin/sh'", r#"'while [ $# -gt 0 ]; do case "$1" in -*) shift ;; *) break ;; esac; done'"#, r#"'exec "$@"'"#] {
+            assert!(HAND_START.contains(line), "{line}");
+        }
+        // One line, and one shell word once quoted for ssh (`Podman::sh`).
+        assert!(!HAND_START.contains('\n'));
+        let sent = wsl::quote(HAND_START);
+        assert!(sent.starts_with('\'') && sent.ends_with('\'') && sent.matches(r"'\''").count() == HAND_START.matches('\'').count());
+        // A machine whose own session works never gets it: nothing else writes the stand-in.
+        let source = include_str!("windows.rs");
+        let code = &source[..source.find("\nmod tests {").unwrap()];
+        assert_eq!(code.matches("ducky-bin/systemd-run").count(), 2, "written and made runnable, in HAND_START only");
     }
 
     #[tokio::test]
