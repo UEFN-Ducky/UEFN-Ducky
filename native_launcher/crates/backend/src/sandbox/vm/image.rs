@@ -8,7 +8,7 @@ use super::contracts::{Commands, JobSpec, OperationKey, OwnerKey};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Debian's recipe: what the image holds and what its tag hashes. [`ensure_box_image_for`]
 /// makes the same image with `podman run` and `podman commit`.
@@ -18,6 +18,11 @@ const REPO: &str = "ducky-box";
 const WORKDIR: &str = "/sandbox/work";
 const BUILD_TIMEOUT: Duration = Duration::from_secs(900);
 const QUICK_TIMEOUT: Duration = Duration::from_secs(60);
+/// How often a caller looks at another process's build.
+const LOOK: Duration = if cfg!(test) { Duration::from_millis(10) } else { Duration::from_secs(3) };
+/// Looks at a builder that ended and left no image before it is taken for one a killed
+/// process left behind (2 minutes; its owner's commit takes seconds).
+const LEFT_LOOKS: u32 = 40;
 
 /// One Linux OS a sandbox box can run.
 #[derive(Debug, PartialEq, Eq)]
@@ -131,8 +136,8 @@ pub(crate) static TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub enum BoxImage {
     /// The image is there; start boxes from this tag.
     Ready(String),
-    /// Another Ducky process is building it in this VM right now (S6.1's "setting up"
-    /// answer). A second caller in this process waits for the build instead.
+    /// Another Ducky process is still building it in this VM after a whole build's time
+    /// (S6.1's "setting up" answer). Until then a second caller waits for that build.
     SettingUp,
 }
 
@@ -218,47 +223,100 @@ pub fn ensure_box_image_for(engine: &dyn Commands, os: &BoxOs) -> Result<BoxImag
     }
 }
 
-/// One build of `tag`, in a container of its own name: two Ducky processes on one VM never
-/// install into, remove or commit each other's container.
+/// One build of `tag`. The build container's name is the lock, for every Ducky process on
+/// this VM: Podman gives one name to one container, whoever asks, so only one install of an
+/// image runs at a time and the others wait for it ([`other_build`]). What this call then
+/// waits for, commits and removes is its own container by id (found by its own label): two
+/// processes never commit or remove each other's.
 fn build(engine: &dyn Commands, os: &BoxOs, tag: &str) -> Result<BoxImage, String> {
     let failed = |why: String| format!("The sandbox image could not be built: {why}");
-    let family = builder_name(tag);
-    let ours = format!("name=^{family}-");
-    // Another process is installing this image right now: its build is the one to wait for.
-    let running = job(engine, "builders", "podman", &["ps", "-q", "--filter", &ours], QUICK_TIMEOUT).map_err(failed)?;
-    if !String::from_utf8_lossy(&running.stdout).trim().is_empty() {
-        return Ok(BoxImage::SettingUp);
-    }
-    // Left by a run that was killed. Without `-f`: a builder that is running is never removed.
-    if let Ok(left) = job(engine, "left", "podman", &["ps", "-a", "-q", "--filter", &ours], QUICK_TIMEOUT) {
-        let left = String::from_utf8_lossy(&left.stdout).to_string();
-        let ids: Vec<&str> = left.split_whitespace().collect();
-        if !ids.is_empty() {
-            let _ = run(engine, "clear", "podman", &[&["rm", "--ignore"][..], &ids].concat(), QUICK_TIMEOUT);
-        }
-    }
-    let name = format!("{family}-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
-    let tag = tag.to_string();
-    let clear = ["rm", "-f", "--ignore", name.as_str()];
+    let name = builder_name(tag);
+    let mine = format!("ducky.build={}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
     // `WORKDIR` in a Containerfile makes its folder; `commit --change` only records it.
     let install = format!("{} && mkdir -p {WORKDIR}", os.install);
+    let deadline = Instant::now() + BUILD_TIMEOUT;
+    let (code, last) = loop {
+        let (code, last) = run(engine, "install", "podman", &["run", "--name", &name, "--label", &mine, os.from, "sh", "-c", &install], BUILD_TIMEOUT).map_err(failed)?;
+        if code == 0 || !last.contains("is already in use") {
+            break (code, last);
+        }
+        match other_build(engine, &name, tag, deadline).map_err(failed)? {
+            Other::Built => return Ok(BoxImage::Ready(tag.to_string())),
+            Other::StillBuilding => return Ok(BoxImage::SettingUp),
+            Other::Gone => {}
+        }
+    };
+    let id = job(engine, "mine", "podman", &["ps", "-a", "-q", "--filter", &format!("label={mine}")], QUICK_TIMEOUT)
+        .map(|out| String::from_utf8_lossy(&out.stdout).split_whitespace().next().unwrap_or_default().to_string())
+        .unwrap_or_default();
     let workdir = format!("WORKDIR {WORKDIR}");
-    // Without it the image's command would be the install line.
-    let commit = ["commit", "--change", workdir.as_str(), "--change", r#"CMD ["bash"]"#, name.as_str(), tag.as_str()];
-    let built = run(engine, "install", "podman", &["run", "--name", &name, os.from, "sh", "-c", &install], BUILD_TIMEOUT)
-        .and_then(|(code, last)| if code == 0 { Ok(()) } else { Err(last) })
-        .and_then(|()| run(engine, "commit", "podman", &commit, BUILD_TIMEOUT))
-        .and_then(|(code, last)| if code == 0 { Ok(()) } else { Err(last) });
-    let _ = run(engine, "cleanup", "podman", &clear, QUICK_TIMEOUT);
+    // `CMD`: without it the image's command would be the install line. `--pause=false`: the
+    // install has ended (asked with `wait`: an attached run can return early under load), and
+    // pausing a container needs cgroup rights a rootless machine may not have.
+    let commit = ["commit", "--pause=false", "--change", workdir.as_str(), "--change", r#"CMD ["bash"]"#, id.as_str(), tag];
+    let ok = |(code, last): (i32, String)| if code == 0 { Ok(last) } else { Err(last) };
+    let built = if code != 0 {
+        Err(last)
+    } else if id.is_empty() {
+        Err("its build container is gone".to_string())
+    } else {
+        run(engine, "wait", "podman", &["wait", &id], BUILD_TIMEOUT)
+            .and_then(ok)
+            .and_then(|ended| if ended == "0" { Ok(()) } else { Err(format!("the install ended with {ended}")) })
+            .and_then(|()| run(engine, "commit", "podman", &commit, BUILD_TIMEOUT))
+            .and_then(ok)
+    };
+    if !id.is_empty() {
+        let _ = run(engine, "cleanup", "podman", &["rm", "-f", "--ignore", &id], QUICK_TIMEOUT);
+    }
     built.map_err(failed)?;
 
-    remove_older(engine, os, &tag);
-    Ok(BoxImage::Ready(tag))
+    remove_older(engine, os, tag);
+    Ok(BoxImage::Ready(tag.to_string()))
 }
 
-/// What the name of every container that builds `tag` starts with: `box-build-<the tag's own
-/// part>`; the process id and a count follow. No `ducky-` start, so it never reads as a
-/// chat's box.
+/// How another process's build of the same image ended, for a caller that found the name taken.
+enum Other {
+    /// The image is there.
+    Built,
+    /// No builder and no image (it failed, or a killed process's was cleared): build it here.
+    Gone,
+    /// Still at it after a whole build's time.
+    StillBuilding,
+}
+
+/// Wait for the build that holds `name`. A builder that is running is never touched; one
+/// that ended and still left no image after [`LEFT_LOOKS`] looks was left by a killed
+/// process and is removed (without `-f`).
+#[allow(clippy::disallowed_methods)] // sync: blocking callers only, as the build's own jobs
+fn other_build(engine: &dyn Commands, name: &str, tag: &str, deadline: Instant) -> Result<Other, String> {
+    let exists = || run(engine, "exists", "podman", &["image", "exists", tag], QUICK_TIMEOUT).map(|(code, _)| code == 0);
+    let only = format!("name=^{name}$");
+    let mut ended = 0;
+    loop {
+        std::thread::sleep(LOOK);
+        if exists()? {
+            return Ok(Other::Built);
+        }
+        let state = job(engine, "other", "podman", &["ps", "-a", "--filter", &only, "--format", "{{.State}}"], QUICK_TIMEOUT)?;
+        let state = String::from_utf8_lossy(&state.stdout).trim().to_ascii_lowercase();
+        if state.is_empty() {
+            // Its commit may have landed between the two looks.
+            return Ok(if exists()? { Other::Built } else { Other::Gone });
+        }
+        ended = if state.starts_with("exited") || state.starts_with("stopped") { ended + 1 } else { 0 };
+        if ended >= LEFT_LOOKS {
+            let _ = run(engine, "clear", "podman", &["rm", "--ignore", name], QUICK_TIMEOUT);
+            return Ok(Other::Gone);
+        }
+        if Instant::now() >= deadline {
+            return Ok(Other::StillBuilding);
+        }
+    }
+}
+
+/// The name of the one container that builds `tag`: `box-build-<the tag's own part>`. No
+/// `ducky-` start, so it never reads as a chat's box.
 fn builder_name(tag: &str) -> String {
     format!("box-build-{}", tag.rsplit(':').next().unwrap_or_default())
 }
@@ -314,10 +372,10 @@ mod tests {
         jobs: Mutex<Vec<Vec<String>>>,
         /// How long an install takes.
         slow: Mutex<Duration>,
-        /// `podman ps -q`: builders another process is running.
-        running: Mutex<String>,
-        /// `podman ps -a -q`: every builder there is.
-        all: Mutex<String>,
+        /// Another process's builder holds the name: its state (`running`, `exited`).
+        held: Mutex<Option<&'static str>>,
+        /// The label of the builder this fake made (its id is `c0ffee`).
+        own: Mutex<Option<String>>,
     }
 
     impl Podman {
@@ -327,8 +385,8 @@ mod tests {
                 fail_builds: Mutex::new(fail_builds),
                 jobs: Mutex::new(Vec::new()),
                 slow: Mutex::new(Duration::ZERO),
-                running: Mutex::new(String::new()),
-                all: Mutex::new(String::new()),
+                held: Mutex::new(None),
+                own: Mutex::new(None),
             }
         }
         fn count(&self, first: &str) -> usize {
@@ -357,10 +415,28 @@ mod tests {
             }
             let mut images = self.images.lock().unwrap();
             match (job.program.as_str(), a.as_slice()) {
-                ("podman", ["ps", "-q", ..]) => ok(0, &self.running.lock().unwrap(), ""),
-                ("podman", ["ps", "-a", "-q", ..]) => ok(0, &self.all.lock().unwrap(), ""),
+                ("podman", ["ps", "-a", "-q", "--filter", f]) => {
+                    let mine = self.own.lock().unwrap().as_deref().is_some_and(|label| *f == format!("label={label}"));
+                    ok(0, if mine { "c0ffee\n" } else { "" }, "")
+                }
+                ("podman", ["ps", "-a", "--filter", _, "--format", _]) => ok(0, self.held.lock().unwrap().unwrap_or(""), ""),
+                ("podman", ["wait", _]) => ok(0, "0\n", ""),
+                ("podman", ["rm", "--ignore", _]) => {
+                    *self.held.lock().unwrap() = None;
+                    ok(0, "", "")
+                }
+                ("podman", ["rm", "-f", "--ignore", _]) => {
+                    *self.own.lock().unwrap() = None;
+                    ok(0, "", "")
+                }
                 ("podman", ["image", "exists", t]) => ok(if images.iter().any(|i| i == t) { 0 } else { 1 }, "", ""),
-                ("podman", ["run", "--name", _, _, "sh", "-c", _]) => {
+                ("podman", ["run", "--name", name, "--label", label, _, "sh", "-c", _]) => {
+                    if self.held.lock().unwrap().is_some() {
+                        // Podman 5's own answer for a name another container has.
+                        let taken = format!("Error: creating container storage: the container name \"{name}\" is already in use by aaa111. You have to remove that container to be able to reuse that name: that name is already in use, or use --replace to instruct Podman to do so.\n");
+                        return ok(125, "", &taken);
+                    }
+                    *self.own.lock().unwrap() = Some(label.to_string());
                     let mut fails = self.fail_builds.lock().unwrap();
                     if *fails > 0 {
                         *fails -= 1;
@@ -437,9 +513,8 @@ mod tests {
         );
         // The build's own container is removed even after a failure, and nothing was committed.
         let jobs = podman.jobs.lock().unwrap().clone();
-        let name = jobs.iter().find(|j| j[1] == "run").unwrap()[3].clone();
-        assert!(name.starts_with(&format!("{}-{}-", builder_name(&box_image()), std::process::id())), "{name}");
-        assert_eq!(jobs.last().unwrap()[1..], ["rm", "-f", "--ignore", name.as_str()]);
+        assert_eq!(jobs.iter().find(|j| j[1] == "run").unwrap()[3], builder_name(&box_image()));
+        assert_eq!(jobs.last().unwrap()[1..], ["rm", "-f", "--ignore", "c0ffee"]);
         assert_eq!(podman.count("commit"), 0);
         assert_eq!(ensure_box_image(&podman), Ok(BoxImage::Ready(box_image())));
         assert_eq!(podman.count("run"), 2);
@@ -509,22 +584,41 @@ mod tests {
     }
 
     #[test]
-    fn another_process_s_running_build_is_never_touched() {
+    fn another_process_s_build_is_waited_for_and_its_image_used() {
         let _s = serial();
         let podman = Podman::new(&[], 0);
-        // Another Ducky process on this VM is installing the same image.
-        *podman.running.lock().unwrap() = "aaa111\n".into();
-        *podman.all.lock().unwrap() = "aaa111\n".into();
-        assert_eq!(ensure_box_image(&podman), Ok(BoxImage::SettingUp));
-        assert_eq!((podman.count("run"), podman.count("rm"), podman.count("commit")), (0, 0, 0), "nothing started, removed or committed");
-        let asked = podman.jobs.lock().unwrap()[1].clone();
-        assert_eq!(asked[1..], ["ps", "-q", "--filter", &format!("name=^{}-", builder_name(&box_image()))]);
-        // It ended without an image (killed): its container is cleared without force, then this one builds.
-        *podman.running.lock().unwrap() = String::new();
+        // Another Ducky process on this VM is installing the same image: it has the name.
+        *podman.held.lock().unwrap() = Some("running");
+        let said = std::thread::scope(|s| {
+            let asked = s.spawn(|| ensure_box_image(&podman));
+            // Looked at a few times, it is still running; then its commit lands and it clears its builder.
+            while podman.count("ps") < 3 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            podman.images.lock().unwrap().push(box_image());
+            *podman.held.lock().unwrap() = None;
+            asked.join().unwrap()
+        });
+        assert_eq!(said, Ok(BoxImage::Ready(box_image())), "the second caller waits and uses the result");
+        assert_eq!((podman.count("run"), podman.count("rm"), podman.count("commit"), podman.count("wait")), (1, 0, 0, 0), "one refused start; nothing removed or committed");
+        let jobs = podman.jobs.lock().unwrap().clone();
+        let look = jobs.iter().find(|j| j[1] == "ps").unwrap();
+        assert_eq!(look[1..], ["ps", "-a", "--filter", &format!("name=^{}$", builder_name(&box_image())), "--format", "{{.State}}"]);
+    }
+
+    #[test]
+    fn a_builder_a_killed_process_left_is_cleared_without_force_and_the_image_built() {
+        let _s = serial();
+        let podman = Podman::new(&[], 0);
+        // Ended, and no image ever comes.
+        *podman.held.lock().unwrap() = Some("exited");
         assert_eq!(ensure_box_image(&podman), Ok(BoxImage::Ready(box_image())));
         let jobs = podman.jobs.lock().unwrap().clone();
-        assert!(jobs.iter().any(|j| j[1..] == ["rm", "--ignore", "aaa111"]), "{jobs:?}");
-        assert!(!jobs.iter().any(|j| j[1] == "rm" && j[2] == "-f" && j.contains(&"aaa111".to_string())), "a builder that is not this build's own is never forced away");
+        let name = builder_name(&box_image());
+        assert_eq!(jobs.iter().filter(|j| j[1] == "ps" && j[3] == "--filter").count() as u32, LEFT_LOOKS, "looked at for the whole wait first");
+        assert!(jobs.iter().any(|j| j[1..] == ["rm", "--ignore", name.as_str()]), "{jobs:?}");
+        assert!(!jobs.iter().any(|j| j[1] == "rm" && j[2] == "-f" && j.contains(&name)), "a builder that is not this call's own is never forced away");
+        assert_eq!((podman.count("run"), podman.count("commit")), (2, 1), "the refused start, then this call's own build");
     }
 
     #[test]
@@ -537,20 +631,21 @@ mod tests {
             assert_eq!(ensure_box_image_for(&podman, os), Ok(BoxImage::Ready(tag.clone())), "{}", os.id);
             let jobs = podman.jobs.lock().unwrap().clone();
             assert!(jobs.iter().all(|j| j[0] == "podman"), "{jobs:?}");
-            let family = builder_name(&tag);
-            assert!(!family.starts_with("ducky-") && !family.contains(':'), "{family}");
+            let name = builder_name(&tag);
+            assert!(!name.starts_with("ducky-") && !name.contains(':'), "{name}");
             let install = format!("{} && mkdir -p /sandbox/work", os.install);
             let steps: Vec<Vec<&str>> = jobs.iter().map(|j| j[1..].iter().map(String::as_str).collect()).collect();
-            // This build's own container: the family, this process, a count.
-            let name = steps[3][2];
-            assert!(name.starts_with(&format!("{family}-{}-", std::process::id())), "{name}");
-            let filter = format!("name=^{family}-");
+            // The lock: one fixed name per image for every process, and this call's own label.
+            let label = steps[1][4];
+            assert!(label.starts_with(&format!("ducky.build={}-", std::process::id())), "{label}");
+            let mine = format!("label={label}");
             assert_eq!(steps[0], ["image", "exists", tag.as_str()]);
-            assert_eq!(steps[1], ["ps", "-q", "--filter", filter.as_str()]);
-            assert_eq!(steps[2], ["ps", "-a", "-q", "--filter", filter.as_str()]);
-            assert_eq!(steps[3], ["run", "--name", name, os.from, "sh", "-c", install.as_str()]);
-            assert_eq!(steps[4], ["commit", "--change", "WORKDIR /sandbox/work", "--change", r#"CMD ["bash"]"#, name, tag.as_str()]);
-            assert_eq!(steps[5], ["rm", "-f", "--ignore", name]);
+            assert_eq!(steps[1], ["run", "--name", name.as_str(), "--label", label, os.from, "sh", "-c", install.as_str()]);
+            // From here by its own id, never by the shared name.
+            assert_eq!(steps[2], ["ps", "-a", "-q", "--filter", mine.as_str()]);
+            assert_eq!(steps[3], ["wait", "c0ffee"]);
+            assert_eq!(steps[4], ["commit", "--pause=false", "--change", "WORKDIR /sandbox/work", "--change", r#"CMD ["bash"]"#, "c0ffee", tag.as_str()]);
+            assert_eq!(steps[5], ["rm", "-f", "--ignore", "c0ffee"]);
             // The recipe's own lines are what ran: nothing in it is left out of the build.
             let recipe = recipe_for(os);
             assert!(recipe.contains(&format!("FROM {}\n", os.from)) && recipe.contains(&format!("RUN {}\n", os.install)) && recipe.ends_with("WORKDIR /sandbox/work\n"));

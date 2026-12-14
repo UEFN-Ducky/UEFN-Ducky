@@ -156,6 +156,7 @@ pub struct Vm {
     caps: Mutex<Option<(String, CapsLevel)>>,
     client: Arc<dyn Client>,
     jobs: Jobs,
+    room: Room,
     /// Which owner pulled which image. In memory unless `new` names its file.
     claims: claims::Claims,
 }
@@ -185,6 +186,7 @@ impl Vm {
             caps: Mutex::new(None),
             client,
             jobs: Jobs::default(),
+            room: Room::default(),
             claims: claims::Claims::in_memory(),
         })
     }
@@ -602,11 +604,81 @@ impl Jobs {
     }
 }
 
+/// Podman jobs this Ducky runs in the machine at once; the next ones wait their turn. Every
+/// container start forks its helpers in the machine at the same moment (conmon, pasta, crun,
+/// then the program), and with five processes' jobs landing together a start failed there
+/// with "fork/exec /usr/bin/pasta: resource temporarily unavailable" (S9.3, Dec 2026). 8
+/// keeps one Ducky's burst small and still lets several chats run side by side.
+// ponytail: a judged number, per Ducky process: the limit the machine hit was not measured,
+// and another Ducky process is not counted (its overload is answered by `no_room`). A long
+// job holds its place, so the ninth waits [`JOB_WAKE_WAIT`] at most and is then told the VM
+// is busy; separate short and long jobs if that shows.
+pub const JOBS_AT_ONCE: usize = 8;
+
+/// How many jobs are running in the machine, for [`JOBS_AT_ONCE`].
+#[derive(Default)]
+struct Room {
+    running: Mutex<usize>,
+    freed: std::sync::Condvar,
+}
+
+/// One job's place in the [`Room`], given back when the job ends.
+struct Place<'a>(&'a Room);
+
+impl Room {
+    /// Take a place, waiting up to `wait` for one while `limit` jobs run. The job's own
+    /// timeout starts after this. A cancelled job stops waiting.
+    fn enter(&self, limit: usize, wait: Duration, cancel: &Cancel) -> VmResult<Place<'_>> {
+        let deadline = Instant::now() + wait;
+        let mut running = self.running.lock().unwrap_or_else(|p| p.into_inner());
+        while *running >= limit {
+            if let Some(reason) = cancel.reason() {
+                return Err(VmError::Cancelled(reason));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(VmError::Refused {
+                    reason: format!("the sandbox VM is busy: {limit} jobs are already running in it"),
+                    fix: "Try again when one of them has ended.".into(),
+                });
+            }
+            // Short waits: a cancel is seen without anyone signalling.
+            running = self.freed.wait_timeout(running, left.min(Duration::from_millis(100))).unwrap_or_else(|p| p.into_inner()).0;
+        }
+        *running += 1;
+        Ok(Place(self))
+    }
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        *self.0.running.lock().unwrap_or_else(|p| p.into_inner()) -= 1;
+        self.0.freed.notify_one();
+    }
+}
+
+/// Podman could not start one more process in the machine (its own `Error:` line, exit 125
+/// or 126): the machine is out of room, which is not the job's failure. A program's own
+/// output with the same words is left as it is.
+fn no_room(out: &JobResult) -> Option<VmError> {
+    let said = String::from_utf8_lossy(&out.stderr);
+    let last = said.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or_default();
+    ((out.exit_code == 125 || out.exit_code == 126) && last.starts_with("Error:") && last.contains("resource temporarily unavailable")).then(|| VmError::Refused {
+        reason: "the sandbox VM is busy: it had no room to start another process".into(),
+        fix: "Try again in a moment; stop containers you no longer need.".into(),
+    })
+}
+
 impl Vm {
     fn podman_job(&self, job: &JobSpec, cancel: &Cancel) -> VmResult<JobResult> {
         job.validate()?;
         fits_command_line(self.os, &job.args)?;
-        self.client.run(&job.args, &job.env, job.timeout, cancel)
+        let _place = self.room.enter(JOBS_AT_ONCE, JOB_WAKE_WAIT, cancel)?;
+        let out = self.client.run(&job.args, &job.env, job.timeout, cancel)?;
+        match no_room(&out) {
+            Some(busy) => Err(busy),
+            None => Ok(out),
+        }
     }
 
     /// `service transfer <service> …`: the archive path gets what follows the service name. A
@@ -2030,9 +2102,15 @@ mod tests {
                 return Err(VmError::TimedOut { after: timeout });
             }
             let failed = self.fail.lock().unwrap().as_deref() == args.first().map(String::as_str);
-            // A listing of ids (`ps -q`) lists nothing here; every other command echoes itself.
+            // A listing of ids (`ps -q`) lists nothing here but a box image build's own builder;
+            // `wait` prints the exit code; every other command echoes itself.
             let listing = args.first().map(String::as_str) == Some("ps") && args.iter().any(|a| a == "-q");
-            let stdout = if listing { Vec::new() } else { args.join(" ").into_bytes() };
+            let stdout = match args.first().map(String::as_str) {
+                Some("wait") => b"0\n".to_vec(),
+                _ if listing && args.iter().any(|a| a.starts_with("label=ducky.build=")) => b"c0ffee\n".to_vec(),
+                _ if listing => Vec::new(),
+                _ => args.join(" ").into_bytes(),
+            };
             Ok(JobResult { exit_code: i32::from(failed), stdout, stderr: Vec::new() })
         }
 
@@ -2073,6 +2151,60 @@ mod tests {
         *fake.slow_power.lock().unwrap() = wake;
         let client = Arc::new(FakeClient::default());
         (Vm::with_client(engine, Os::Windows, client.clone()), fake, client)
+    }
+
+    #[test]
+    fn one_job_more_than_the_room_waits_and_none_fails() {
+        use std::sync::atomic::AtomicUsize;
+        let room = Room::default();
+        let (now, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let long = Duration::from_secs(20);
+        std::thread::scope(|s| {
+            let jobs: Vec<_> = (0..JOBS_AT_ONCE + 1)
+                .map(|_| {
+                    s.spawn(|| {
+                        let _place = room.enter(JOBS_AT_ONCE, long, &Cancel::default())?;
+                        peak.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(150));
+                        now.fetch_sub(1, Ordering::SeqCst);
+                        Ok::<(), VmError>(())
+                    })
+                })
+                .collect();
+            for job in jobs {
+                assert_eq!(job.join().unwrap(), Ok(()), "a job over the cap waits; it never fails");
+            }
+        });
+        let peak = peak.load(Ordering::SeqCst);
+        assert!((1..=JOBS_AT_ONCE).contains(&peak), "{peak} ran at once");
+        assert_eq!(*room.running.lock().unwrap(), 0, "every place was given back");
+
+        // A full room: the next job waits its time out and is told the VM is busy; a cancelled one stops waiting.
+        let full: Vec<_> = (0..JOBS_AT_ONCE).map(|_| room.enter(JOBS_AT_ONCE, long, &Cancel::default()).unwrap()).collect();
+        assert!(matches!(room.enter(JOBS_AT_ONCE, Duration::from_millis(50), &Cancel::default()), Err(VmError::Refused { reason, .. }) if reason.contains("busy: 8 jobs")));
+        let cancelled = Cancel::default();
+        cancelled.set(CancelReason::EngineStopping);
+        assert!(matches!(room.enter(JOBS_AT_ONCE, long, &cancelled), Err(VmError::Cancelled(CancelReason::EngineStopping))));
+        drop(full);
+        assert!(room.enter(JOBS_AT_ONCE, Duration::ZERO, &Cancel::default()).is_ok());
+
+        // A real job goes through the room and gives its place back.
+        let (vm, _fake, _client) = with_fake_client((true, true));
+        assert_eq!(vm.run(&OperationKey("room-1".into()), &owner(), &podman_job(&["version"])).unwrap().exit_code, 0);
+        assert_eq!(*vm.room.running.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_machine_out_of_processes_is_busy_not_exit_126() {
+        let said = |exit_code: i32, stderr: &str| JobResult { exit_code, stdout: Vec::new(), stderr: stderr.as_bytes().to_vec() };
+        let pasta = "Error: preparing container 4447c8 for attach: failed to start pasta: fork/exec /usr/bin/pasta: resource temporarily unavailable\n";
+        assert!(matches!(no_room(&said(126, pasta)), Some(VmError::Refused { reason, .. }) if reason.contains("busy")));
+        assert!(no_room(&said(125, pasta)).is_some());
+        // The program's own failure, and its own words, stay the job's answer.
+        assert_eq!(no_room(&said(1, pasta)), None);
+        assert_eq!(no_room(&said(126, "sh: fork: resource temporarily unavailable\n")), None);
+        assert_eq!(no_room(&said(125, "Error: image not known\n")), None);
+        assert_eq!(no_room(&said(0, "")), None);
     }
 
     #[test]
@@ -2250,7 +2382,7 @@ mod tests {
         *client.fail.lock().unwrap() = Some("image".into()); // `image exists` says no
         assert_eq!(image::ensure_box_image(&*vm), Ok(image::BoxImage::Ready(image::box_image())));
         let firsts: Vec<String> = client.calls.lock().unwrap().iter().map(|a| a[0].clone()).collect();
-        assert_eq!(firsts, ["image", "ps", "ps", "run", "commit", "rm", "images"]);
+        assert_eq!(firsts, ["image", "run", "ps", "wait", "commit", "rm", "images"]);
     }
 
     #[test]
