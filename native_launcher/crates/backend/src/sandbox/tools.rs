@@ -662,7 +662,10 @@ mod live_stats {
         #[test]
         fn pods_are_listed_for_my_cluster_only() {
             let (fake, meter, t0) = (Fake::default(), Meter::default(), Instant::now());
-            let feed = Clusters(vec![cluster("ducky-chat-a-1", "chat-a", "running"), cluster("ducky-chat-b-2", "chat-b", "running")]);
+            // The other chat's cluster has an id the asker never names.
+            let mut theirs = cluster("shop-2", "chat-b", "paused");
+            theirs.id = "cluster-id-7f3".into();
+            let feed = Clusters(vec![cluster("ducky-chat-a-1", "chat-a", "running"), theirs]);
             let asked = Cell::new(0);
             let pods = |name: &str| {
                 asked.set(asked.get() + 1);
@@ -672,9 +675,15 @@ mod live_stats {
             let out = stats_answer(&meter, &fake, &feed, &me(), &[], &json!({"pods": true, "name": "ducky-chat-a-1"}), &pods, &mut |_| t0);
             assert_eq!(out["cluster"]["pods"].as_array().unwrap().len(), 2, "{out}");
             assert_eq!(out["cluster"]["pods"][0]["name"], "api-7d9");
-            let theirs = stats_answer(&meter, &fake, &feed, &me(), &[], &json!({"pods": true, "name": "ducky-chat-b-2"}), &pods, &mut |_| t0);
-            assert_eq!(theirs["code"], "not_found");
-            assert!(!theirs.to_string().contains("chat-b"));
+            // By name or by id, another chat's cluster reads as missing: only the asked word comes back.
+            for (word, unsaid) in [("shop-2", "cluster-id-7f3"), ("cluster-id-7f3", "shop-2")] {
+                let theirs = stats_answer(&meter, &fake, &feed, &me(), &[], &json!({"pods": true, "name": word}), &pods, &mut |_| t0);
+                assert_eq!(theirs["code"], "not_found", "{theirs}");
+                assert!(theirs.get("cluster").is_none(), "{theirs}");
+                for leak in ["chat-b", "paused", unsaid] {
+                    assert!(!theirs.to_string().contains(leak), "{leak}: {theirs}");
+                }
+            }
             assert_eq!(asked.get(), 1, "another chat's cluster is never asked");
         }
 

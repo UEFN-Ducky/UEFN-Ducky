@@ -271,9 +271,23 @@ mod tests {
             assert!(path.starts_with("/mnt/"), "{path}");
         }
         let outside = std::env::temp_dir().to_string_lossy().into_owned();
-        for away in ["/", outside.as_str(), &format!("{}/../..", data.to_string_lossy())] {
-            assert!(checked(&volume(away), &root).unwrap_err().starts_with("hostPath outside the sandbox"), "{away}");
+        // A folder beside the sandbox whose name starts with the sandbox's.
+        let beside = format!("{}-2", root.to_string_lossy());
+        std::fs::create_dir_all(&beside).unwrap();
+        // A link inside the sandbox to a folder outside it.
+        let link = root.join("work").join("escape");
+        crate::sandbox::paths::tests::link_folder(Path::new(&beside), &link);
+        // Three up from `work/data` leaves the sandbox (two up is the sandbox's own folder).
+        let climbs = format!("{}/../../..", data.to_string_lossy());
+        let through = format!("{}/../../../{}", data.to_string_lossy(), Path::new(&beside).file_name().unwrap().to_string_lossy());
+        for away in ["/", "", outside.as_str(), beside.as_str(), climbs.as_str(), through.as_str(), &link.to_string_lossy()] {
+            match checked(&volume(away), &root) {
+                Err(said) => assert!(said.starts_with("hostPath outside the sandbox"), "{away}: {said}"),
+                Ok(docs) => panic!("{away} was accepted: {}", docs[0]["spec"]["volumes"][0]),
+            }
         }
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&beside);
         let miscased = pod("  volumes:\n  - name: d\n    HostPath:\n      path: /\n", "");
         assert!(checked(&miscased, &root).unwrap_err().starts_with("write "), "HostPath would skip the check");
         let _ = std::fs::remove_dir_all(&root);
