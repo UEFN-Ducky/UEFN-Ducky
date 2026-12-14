@@ -115,6 +115,31 @@ jobs:
       - name: pytest
         run: xvfb-run -a python -m pytest ducky_app -q -rfEs -n auto -p no:cacheprovider --ignore=ducky_app/tests/parity
 
+      # The parity suite compares a sandbox on native walls. Ubuntu 24.04 refuses user namespaces
+      # to a program without an AppArmor rule; the Rust side then takes the runner's Podman as its
+      # walls (a VM sandbox: other answers, a box to start), which Python has no counterpart for.
+      # So the product's own rules and starter go in, as in the walls jobs. Nothing runs unwalled.
+      - name: Native walls for the parity suite
+        if: ${{ !cancelled() }}
+        env:
+          RULES: build/linux/apparmor
+        run: |
+          set -o pipefail
+          # What the .deb depends on for native walls: MXC runs the first bwrap on PATH.
+          sudo apt-get install -y bubblewrap slirp4netns uidmap iptables
+          if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ]; then
+            loaded() { sudo aa-status | grep -w "$1" > /dev/null; }
+            sudo install -m644 "$RULES/uefn-ducky-bwrap" /etc/apparmor.d/uefn-ducky-bwrap
+            sudo apparmor_parser -r /etc/apparmor.d/uefn-ducky-bwrap
+            sudo install -d -o root -g root -m755 /opt/uefn-ducky
+            sudo install -o root -g root -m755 /usr/bin/unshare /opt/uefn-ducky/unshare
+            sudo install -m644 "$RULES/uefn-ducky-unshare" /etc/apparmor.d/uefn-ducky-unshare
+            sudo apparmor_parser -r /etc/apparmor.d/uefn-ducky-unshare
+            for rule in uefn-ducky-bwrap uefn-ducky-unshare; do
+              loaded "$rule" || { echo "::error::$rule did not load"; exit 1; }
+            done
+          fi
+
       # The parity suite runs Python and Rust side by side in one process: on its own, so no
       # cache another test left in that process (prompts, lanes, link keys) changes Python's side.
       - name: pytest parity
