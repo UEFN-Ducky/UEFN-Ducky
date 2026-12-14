@@ -425,7 +425,7 @@ pub fn read_vm_facts() -> VmFacts {
             (main, podman_vm(podman.as_deref(), &k8s_env, kept_name(&k8s.join("machine-name"))))
         }
         Os::MacOs => {
-            let limactl = tools_root.join("lima").join("bin").join("limactl");
+            let limactl = crate::sandbox::vm::macos::limactl_in(&tools_root);
             let env = vec![("LIMA_HOME".to_string(), s(&lima_home))];
             #[cfg(target_os = "macos")]
             let name = crate::sandbox::vm::engine::machine_name(&app_data);

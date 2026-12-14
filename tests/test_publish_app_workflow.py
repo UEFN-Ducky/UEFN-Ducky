@@ -664,8 +664,11 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
     # The CPU override under the name the product's set-up reads.
     product = (ROOT / "native_launcher/crates/backend/src/sandbox/vm/macos.rs").read_text(encoding="utf-8")
     assert 'CPU_OVERRIDE_ENV: &str = "DUCKY_TEST_VM_CPUS"' in product
-    lima = by["Lima and the VM switch"]["run"]
-    assert 'echo "DUCKY_TEST_VM_CPUS=1" >> "$GITHUB_ENV"' in lima and "DUCKY_VM_CPUS" not in lima
+    switch = by["The VM switch"]["run"]
+    assert 'echo "DUCKY_TEST_VM_CPUS=1" >> "$GITHUB_ENV"' in switch and "DUCKY_VM_CPUS" not in switch
+    # The product downloads its own pinned Lima at set-up: the job installs none.
+    assert "brew install lima" not in (ROOT / ".github/workflows/macos-tests.yml").read_text(encoding="utf-8")
+    assert 'lima_in(&tools, || runtimes::setup_pinned("lima"))' in product
 
 
 def test_sandbox_sh_builds_from_pinned_source_and_only_uploads_an_artifact():

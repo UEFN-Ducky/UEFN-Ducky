@@ -746,13 +746,14 @@ impl Host for RealHost {
                 Driver::Podman { exe: bin.join("podman.exe"), env: podman_env(&data, &bin) }
             }
             Some(Os::Macos) => {
-                let lima = runtimes::setup("lima").await;
-                if lima["ok"] != true {
-                    return Err(unavailable(&format!("Lima could not be set up ({})", lima["error"].as_str().unwrap_or("unknown error"))));
+                // Only looks: Lima is downloaded by the VM's own set-up (`macos::setup_macos`).
+                let limactl = super::macos::limactl_in(&super::super::paths::tools_root());
+                if !tokio::fs::metadata(&limactl).await.is_ok_and(|meta| meta.is_file()) {
+                    return Err(unavailable(super::macos::NOT_SET_UP));
                 }
                 *self.name.lock().unwrap_or_else(|poison| poison.into_inner()) = LIMA_INSTANCE.into();
                 let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp")).join(".ducky-lima");
-                Driver::Lima { limactl: Path::new(lima["path"].as_str().unwrap_or_default()).join("bin").join("limactl"), home }
+                Driver::Lima { limactl, home }
             }
             Some(Os::Linux) => {
                 // The rootless check (the host's facts through `rootless::cluster_ready`, as

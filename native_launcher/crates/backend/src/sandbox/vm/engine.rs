@@ -27,6 +27,9 @@ pub const CALL_LIMIT: Duration = Duration::from_secs(60);
 pub const START_LIMIT: Duration = Duration::from_secs(180);
 /// Time limit of setting the machine up (download, init).
 pub const SETUP_LIMIT: Duration = Duration::from_secs(900);
+/// macOS set-up: the Lima download, then `limactl start`'s own 1800 s (its first start
+/// downloads the guest image and installs Podman in it).
+const MAC_SETUP_LIMIT: Duration = Duration::from_secs(2400);
 /// How long a caller waits for setup or start before it is told to come back.
 pub const PATIENCE: Duration = Duration::from_secs(10);
 
@@ -77,8 +80,9 @@ impl Paths {
         Paths { tools_root: crate::sandbox::paths::tools_root(), app_data: crate::app_data_dir(), lima_home: home.join(".ducky-lima") }
     }
 
+    /// Ducky's own pinned `limactl`, where `macos::setup_macos` downloads it. Never PATH's.
     fn limactl(&self) -> PathBuf {
-        self.tools_root.join("lima").join("bin").join("limactl")
+        super::macos::limactl_in(&self.tools_root)
     }
 }
 
@@ -564,7 +568,23 @@ impl PodmanDriver {
         }
     }
 
+    /// `macos::setup_macos`: Lima downloaded first (pinned, hash-checked), then the machine
+    /// made from Ducky's own template (one mount: the sandboxes folder) and the host block.
+    fn mac_ready(&self) -> VmResult<()> {
+        let refused = |reason: String| VmError::Refused { reason, fix: "Try again; if it keeps failing, restart the Mac.".into() };
+        let answer = block_limited(MAC_SETUP_LIMIT, super::macos::setup_macos(&self.machine))?;
+        super::record_safety(&answer);
+        match answer["ok"] == true {
+            true => Ok(()),
+            false => Err(refused(answer["error"].as_str().unwrap_or("Ducky's Lima machine did not come up").to_string())),
+        }
+    }
+
     fn run_tool<S: AsRef<str>>(&self, args: &[S], limit: Duration) -> VmResult<Ran> {
+        // Only set-up downloads Lima: every other call looks, and says so when it is not there.
+        if self.os == Os::MacOs && !self.paths.limactl().is_file() {
+            return Err(VmError::Refused { reason: super::macos::NOT_SET_UP.into(), fix: "Set the VM up from the sandbox tab.".into() });
+        }
         run_limited(machine_tool(self.os, &self.paths, &self.machine).command(args), limit)
     }
 
@@ -653,12 +673,7 @@ impl Driver for PodmanDriver {
         match self.os {
             Os::Linux => Ok(()),
             Os::Windows => self.windows_ready(),
-            Os::MacOs => {
-                // `start` with a template makes the instance and starts it.
-                let name = format!("--name={}", self.machine);
-                let ran = self.run_tool(&["start", "--tty=false", &name, "template://podman"], SETUP_LIMIT);
-                self.must("limactl start", ran)
-            }
+            Os::MacOs => self.mac_ready(),
         }
     }
 
@@ -1191,7 +1206,7 @@ pub(crate) mod tests {
         assert!(linux.first_args.is_empty() && linux.env.is_empty());
 
         let mac = podman(Os::MacOs, &p, "ducky-1");
-        assert_eq!(mac.program, p.tools_root.join("lima").join("bin").join("limactl"));
+        assert_eq!(mac.program, p.tools_root.join(format!("lima-{}", super::super::macos::LIMA_VERSION)).join("bin").join("limactl"), "the folder the pinned download unpacks into");
         assert_eq!(mac.first_args, ["shell", "ducky-1", "podman"]);
         assert_eq!(mac.env, [("LIMA_HOME".to_string(), "/u/.ducky-lima".to_string())]);
 

@@ -227,11 +227,13 @@ impl Vm {
 
     fn block_mac_host(&self) {
         if self.os == Os::MacOs {
-            let answer = std::thread::spawn(|| {
+            // The engine's own machine: the block goes into the instance set-up made.
+            let machine = self.engine.machine().to_string();
+            let answer = std::thread::spawn(move || {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                    .map(|rt| rt.block_on(macos::block_host(macos::INSTANCE)))
+                    .map(|rt| rt.block_on(macos::block_host(&machine)))
                     .unwrap_or_else(|e| macos::host_status(Err(format!("no runtime for the host block: {e}"))))
             })
             .join()
@@ -670,7 +672,9 @@ pub fn production() -> Option<Box<dyn Engine>> {
 
 /// Wake the machine for work. On a Mac every ready re-applies the host block.
 pub async fn ready() -> VmResult<()> {
-    vm().ready_with(|| macos::block_host(macos::INSTANCE)).await
+    let vm = vm();
+    let machine = vm.engine.machine().to_string();
+    vm.ready_with(|| async move { macos::block_host(&machine).await }).await
 }
 
 /// Keep a machine's safety answer for the status (`windows::ensure_ready` passes its own).

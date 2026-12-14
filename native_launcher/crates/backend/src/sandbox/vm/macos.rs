@@ -41,8 +41,48 @@ pub const MANIFESTS: [Manifest; 2] = [
     },
 ];
 
-/// The one Lima instance Ducky runs.
-pub const INSTANCE: &str = "ducky";
+/// A machine name for this file's tests. The engine names the real one (`engine::machine_name`).
+#[cfg(test)]
+const INSTANCE: &str = "ducky";
+
+/// The pinned Lima build's folder under the tools folder (both CPUs' builds share its name).
+pub fn lima_folder_in(tools_root: &Path) -> PathBuf {
+    tools_root.join(MANIFESTS[0].folder)
+}
+
+/// Ducky's own `limactl` under the tools folder: the one place every caller takes it from.
+/// Never a `limactl` on PATH. The file is only there after [`setup_macos`] downloaded it.
+pub fn limactl_in(tools_root: &Path) -> PathBuf {
+    lima_folder_in(tools_root).join("bin").join("limactl")
+}
+
+/// What a call that only looks answers when Lima was never downloaded.
+pub const NOT_SET_UP: &str = "Ducky's Linux VM isn't set up on this Mac. Set it up from the sandbox tab first.";
+
+/// `limactl` under `tools_root`, downloaded first when it is missing: `download` is the
+/// pinned, hash-checked install of the `lima` manifest, passed in so a test can fake it. Only the VM's set-up calls this. A failed download answers the host and why.
+async fn lima_in<F, Fut>(tools_root: &Path, download: F) -> Result<PathBuf, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Value>,
+{
+    let limactl = limactl_in(tools_root);
+    let there = |at: PathBuf| async move { tokio::fs::metadata(&at).await.is_ok_and(|meta| meta.is_file()) };
+    if there(limactl.clone()).await {
+        return Ok(limactl);
+    }
+    let got = download().await;
+    if got["ok"] != true {
+        let host = MANIFESTS[0].url.split('/').nth(2).unwrap_or(MANIFESTS[0].url);
+        let why = got["error"].as_str().unwrap_or("no reason given");
+        let why = why.strip_prefix("Setting up lima failed: ").unwrap_or(why);
+        return Err(format!("Lima {LIMA_VERSION} could not be downloaded from {host}: {why}"));
+    }
+    if !there(limactl.clone()).await {
+        return Err(format!("Lima {LIMA_VERSION} was downloaded, but {} is not there", limactl.display()));
+    }
+    Ok(limactl)
+}
 const TEMPLATE: &str = include_str!("../lima.yaml");
 const CPUS: u32 = 2;
 /// Test-only: CI runners with fewer cores start the VM smaller (S9.17).
@@ -83,7 +123,7 @@ pub fn render(sandboxes: &Path, cpu_override: Option<&str>) -> String {
     TEMPLATE.replace("@SANDBOXES@", &location).replace("@CPUS@", &cpus(cpu_override).to_string())
 }
 
-/// Start (first time: create) Ducky's Lima VM. Refuses off macOS.
+/// Start (first time: download Lima, then create) Ducky's Lima VM `name`. Refuses off macOS.
 pub async fn setup_macos(name: &str) -> Value {
     if !cfg!(target_os = "macos") {
         return json!({"ok": false, "error": "Lima is Ducky's VM on macOS only"});
@@ -92,11 +132,12 @@ pub async fn setup_macos(name: &str) -> Value {
     if !socket_fits(&home, name) {
         return json!({"ok": false, "error": format!("{} is too long for Lima's sockets ({SOCKET_LIMIT} bytes)", longest_socket(&home, name).display())});
     }
-    let lima = runtimes::setup("lima").await;
-    if lima["ok"] != true {
-        return lima;
-    }
-    let folder = PathBuf::from(lima["path"].as_str().unwrap_or_default());
+    let tools = paths::tools_root();
+    let limactl = match lima_in(&tools, || runtimes::setup_pinned("lima")).await {
+        Ok(limactl) => limactl,
+        Err(error) => return json!({"ok": false, "error": error}),
+    };
+    let folder = lima_folder_in(&tools);
     let (yaml, existing) = (home.join(format!("{name}.yaml")), home.join(name).join("lima.yaml"));
     let text = render(&paths::root(), std::env::var(CPU_OVERRIDE_ENV).ok().as_deref());
     let (at, quarantined) = (yaml.clone(), folder.clone());
@@ -113,7 +154,7 @@ pub async fn setup_macos(name: &str) -> Value {
         Ok(exists) => exists,
         Err(error) => return json!({"ok": false, "error": format!("could not write the Lima template: {error}")}),
     };
-    let mut command = tokio::process::Command::new(folder.join("bin").join("limactl"));
+    let mut command = tokio::process::Command::new(&limactl);
     command.env("LIMA_HOME", &home).arg("start").arg("--tty=false");
     if exists {
         command.arg(name);
@@ -124,7 +165,7 @@ pub async fn setup_macos(name: &str) -> Value {
     match tokio::time::timeout(Duration::from_secs(1800), command.output()).await {
         Ok(Ok(out)) if out.status.success() => {
             let mut answer = json!({"ok": true, "vm": "lima", "name": name, "lima_home": home.to_string_lossy(), "version": LIMA_VERSION});
-            merge(&mut answer, block_host_with(&folder.join("bin").join("limactl"), &home, name).await);
+            merge(&mut answer, block_host_with(&limactl, &home, name).await);
             answer
         }
         Ok(Ok(out)) => {
@@ -236,15 +277,19 @@ async fn block_host_with(limactl: &Path, lima_home: &Path, name: &str) -> Value 
     }
 }
 
-/// Re-apply the host block on a running VM. The engine's ready path calls this every time
-/// the VM becomes ready: the Mac's addresses change with its networks.
+/// Re-apply the host block on the running VM `name`. The engine's ready path calls this
+/// every time the VM becomes ready: the Mac's addresses change with its networks. Only
+/// looks: with no Lima it answers not blocked and downloads nothing.
 pub async fn block_host(name: &str) -> Value {
-    let chosen = tokio::task::spawn_blocking(|| runtimes::select("lima")).await.map_err(|error| error.to_string()).and_then(|chosen| chosen);
-    match chosen {
-        Ok(runtimes::Selection::Installed(_, folder)) | Ok(runtimes::Selection::Update { from: folder, .. }) => block_host_with(&folder.join("bin").join("limactl"), &lima_home(), name).await,
-        Ok(runtimes::Selection::Setup(_)) => host_status(Err("Lima is not set up".into())),
-        Err(error) => host_status(Err(error)),
+    block_host_in(&paths::tools_root(), &lima_home(), name).await
+}
+
+async fn block_host_in(tools_root: &Path, lima_home: &Path, name: &str) -> Value {
+    let limactl = limactl_in(tools_root);
+    if !tokio::fs::metadata(&limactl).await.is_ok_and(|meta| meta.is_file()) {
+        return host_status(Err(NOT_SET_UP.into()));
     }
+    block_host_with(&limactl, lima_home, name).await
 }
 
 #[cfg(test)]
@@ -352,6 +397,62 @@ mod tests {
         assert_eq!(rejected, ["iptables -A DUCKY-HOST -d 192.168.5.2 -j REJECT", "iptables -A DUCKY-HOST -d 192.168.1.20 -j REJECT"]);
     }
 
+    fn tools() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ducky-lima-tools-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn set_up_downloads_lima_once_and_the_looking_calls_never_do() {
+        let dir = tools();
+        let limactl = limactl_in(&dir);
+        assert_eq!(limactl, dir.join(format!("lima-{LIMA_VERSION}")).join("bin").join("limactl"), "where the pinned download unpacks");
+        // Looking: no Lima is "not set up", and nothing appears in the tools folder.
+        let looked = block_host_in(&dir, &dir.join("home"), "ducky-0123456789ab").await;
+        assert_eq!(looked["host_blocked"], false);
+        assert!(looked["host_block"].as_str().unwrap().contains(NOT_SET_UP), "{looked}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "a looking call downloaded something");
+        // Set-up on an empty tools folder: the download runs first, then limactl is there to start.
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let fetch = || async {
+            asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::fs::create_dir_all(limactl.parent().unwrap()).unwrap();
+            std::fs::write(&limactl, "lima").unwrap();
+            json!({"ok": true})
+        };
+        assert_eq!(lima_in(&dir, fetch).await, Ok(limactl.clone()));
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // Already there: never downloaded twice.
+        assert_eq!(lima_in(&dir, || async { panic!("downloaded twice") }).await, Ok(limactl.clone()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_refused_lima_download_names_the_host_and_the_status() {
+        let dir = tools();
+        let refused = lima_in(&dir, || async { json!({"ok": false, "error": "Setting up lima failed: http 403"}) }).await;
+        assert_eq!(refused, Err(format!("Lima {LIMA_VERSION} could not be downloaded from github.com: http 403")));
+        assert!(!limactl_in(&dir).exists());
+        // An install that says ok without the program is not a set-up.
+        let empty = lima_in(&dir, || async { json!({"ok": true}) }).await.unwrap_err();
+        assert!(empty.contains("is not there"), "{empty}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn set_up_is_the_only_caller_that_downloads_lima() {
+        let me = include_str!("macos.rs").replace("\r\n", "\n");
+        let product = &me[..me.find("\nmod tests {").unwrap()];
+        assert_eq!(product.matches("runtimes::setup").count(), 1, "one download call in this file");
+        let set_up = &product[product.find("pub async fn setup_macos").unwrap()..];
+        assert!(set_up[..set_up.find("\n}\n").unwrap()].contains("runtimes::setup_pinned(\"lima\")"));
+        // The other limactl starters take the path from here and download nothing.
+        for (file, text) in [("engine.rs", include_str!("engine.rs")), ("cluster.rs", include_str!("cluster.rs")), ("uninstall.rs", include_str!("uninstall.rs")), ("compose.rs", include_str!("compose.rs"))] {
+            assert!(!text.contains("setup(\"lima\")") && !text.contains("setup_pinned(\"lima\")"), "{file} downloads Lima");
+        }
+    }
+
     #[tokio::test]
     async fn a_failed_apply_reports_host_blocked_false() {
         let missing = std::env::temp_dir().join(format!("ducky-no-limactl-{}", crate::api::uuid4())).join("limactl");
@@ -366,6 +467,8 @@ mod tests {
         // A 32-character macOS account name (the longest a short name gets).
         let home = lima_home_in(Path::new(&format!("/Users/{}", "u".repeat(32))));
         assert!(socket_fits(&home, INSTANCE), "{}", longest_socket(&home, INSTANCE).display());
+        // The engine's own machine name (`engine::machine_name`: `ducky-` and 12 hex digits).
+        assert!(socket_fits(&home, "ducky-0123456789ab"), "{}", longest_socket(&home, "ducky-0123456789ab").display());
         assert!(!home.to_string_lossy().contains("Application Support"));
         let support = Path::new("/Users/someone/Library/Application Support/UEFN-Ducky/vm/lima-home-folder");
         assert!(!socket_fits(support, "a-much-longer-instance-name"));

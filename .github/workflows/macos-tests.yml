@@ -8,7 +8,8 @@
 # hand, or called by the release (`workflow_call`). Each group is its own job and writes an
 # S9.27 result row; a runner that can't run a set records why instead of passing it.
 # Required hosts: macOS 15+ for the native and unit sets, macOS 13+ with nested virtualization
-# (kern.hv_support=1) and Lima for the VM sets, 14 GB or more for the k8s set.
+# (kern.hv_support=1) for the VM sets (the product downloads its own pinned Lima), 14 GB or
+# more for the k8s set.
 name: macos-tests
 
 # Manual, PR or called by the release: a push to main starts nothing (each run costs CI credits).
@@ -282,8 +283,8 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.walls-select.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
-    # The VM jobs build cold (48 to 56 min on Intel), install Lima (6 to 13 min), set the VM up
-    # (35 min limit) and then run their sets: 150 minutes no longer holds that. GitHub allows a
+    # The VM jobs build cold (48 to 56 min on Intel), set the VM up (35 min limit, the product's
+    # own Lima download included) and then run their sets: 150 minutes no longer holds that. GitHub allows a
     # hosted job 360.
     timeout-minutes: ${{ matrix.mode == 'vm' && 240 || 150 }}
     env:
@@ -355,10 +356,11 @@ jobs:
         if: ${{ steps.cap.outputs.ok == 'true' }}
         with: { workspaces: native_launcher, cache-on-failure: true, key: "walls-${{ matrix.id }}" }
 
-      - name: Lima and the VM switch
+      # No Lima is installed here: the product's set-up downloads its own pinned build into its
+      # tools folder and never starts a limactl from PATH.
+      - name: The VM switch
         if: ${{ steps.cap.outputs.ok == 'true' && matrix.mode == 'vm' }}
         run: |
-          brew install lima
           mkdir -p "$LIMA_HOME"
           # Forces the Linux VM even on macOS 15; Lima's own CI needs one CPU for vz on GitHub.
           echo "DUCKY_SANDBOX_WALLS=vm" >> "$GITHUB_ENV"

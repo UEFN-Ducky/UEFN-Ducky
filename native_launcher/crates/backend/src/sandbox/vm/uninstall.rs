@@ -205,7 +205,7 @@ impl Where {
         let folder = match self.os {
             // `<tools>/podman-<version>/usr/bin/podman.exe`: the folder right under the tools root.
             Os::Windows => self.podman.as_ref().and_then(|exe| exe.ancestors().find(|dir| dir.parent() == Some(self.tools_root.as_path()))).map(Path::to_path_buf),
-            Os::MacOs => Some(self.tools_root.join("lima")),
+            Os::MacOs => Some(super::macos::lima_folder_in(&self.tools_root)),
             Os::Linux => None,
         };
         folder.into_iter().filter(|dir| dir.is_dir()).collect()
@@ -284,7 +284,7 @@ pub fn plan(w: &Where) -> Result<Vec<Step>, String> {
     let s = |v: &str| v.to_string();
     let mut steps = Vec::new();
     let podman = || w.podman.clone().ok_or_else(|| PODMAN_MISSING.to_string());
-    let limactl = w.tools_root.join("lima").join("bin").join("limactl");
+    let limactl = super::macos::limactl_in(&w.tools_root);
     let lima_env = vec![(s("LIMA_HOME"), w.lima_home.to_string_lossy().into_owned())];
     match w.os {
         Os::Windows => {
