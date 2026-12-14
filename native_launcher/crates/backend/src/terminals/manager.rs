@@ -256,6 +256,25 @@ pub fn walled_shell(requested: &str, posix_sh: Option<PathBuf>) -> (String, Opti
     }
 }
 
+/// What the walled busybox `sh` reads when it starts (`$ENV`). Git for Windows 2.55 and later
+/// does its work and then ends with 0xC0000008 inside the Windows walls whenever its output is
+/// the terminal (the walls turn on strict handle checks); through a pipe it ends as it should.
+// ponytail: covers commands typed into the walled sh (sandbox_run, the person's terminal); git
+// started on the terminal from PowerShell or from a script's own shell still ends with that
+// code. Drop this when a pinned MinGit passes a walled `git --version` on a terminal.
+pub const WALLED_SH_RC: &str = "git() { ( set -o pipefail; command git \"$@\" | cat ); }\n";
+
+/// [`WALLED_SH_RC`] written beside the pinned `sh` (in Ducky's tools folder, read-only inside the
+/// walls); its path for `ENV`, with `/`. `None` when it can't be written: the shell starts without.
+#[allow(clippy::disallowed_methods)] // sync: called on a blocking thread
+fn walled_sh_rc(sh: &Path) -> Option<String> {
+    let rc = sh.parent()?.join("ducky-sh-rc");
+    if std::fs::read_to_string(&rc).ok().as_deref() != Some(WALLED_SH_RC) {
+        std::fs::write(&rc, WALLED_SH_RC).ok()?;
+    }
+    Some(rc.to_string_lossy().replace('\\', "/"))
+}
+
 /// Said when a walled `bash` on Windows runs in the pinned busybox `sh`.
 /// busybox `sh` has no long-path support: past 260 characters `mkdir`, `cat` and redirects
 /// fail ("No such file or directory"), while PowerShell and `cmd` on the same letter work.
@@ -742,12 +761,17 @@ impl Manager {
             let (extra, folder, fixed) = (env.to_vec(), workdir.clone(), walled_argv0.clone());
             async move {
                 let started = tokio::task::spawn_blocking(move || {
+                    let mut extra = extra;
                     if let Some(vm) = vm_start(&label, &extra, Path::new(&folder), WALLS.get().copied()) {
                         let argv = vm.map_err(|why| (true, why))?;
                         return Ok(Launch { argv, env: path_env::env_with_fresh_path(None), walled: true, held: None, cwd: None });
                     }
                     let argv = match fixed.filter(|_| label == "bash") {
-                        Some(argv) => argv,
+                        Some(argv) => {
+                            // In the caller's env, so the walls keep it for the shell.
+                            extra.extend(walled_sh_rc(Path::new(&argv[0])).map(|rc| ("ENV".to_string(), rc)));
+                            argv
+                        }
                         None => shells::resolve_shell(&label, agent).map_err(|error| (false, error))?,
                     };
                     let mut env = path_env::env_with_fresh_path(None);
@@ -1230,7 +1254,10 @@ impl Manager {
             }
         }
         // A chat's agent only: a command the person typed into a workflow may clone anywhere.
-        let scratch = if conv_id.is_empty() { String::new() } else { commit_guard::scratch_refusal(command, Path::new(&cwd), &crate::files::paths::sandboxes_root()) };
+        // The folder the terminal was opened in: a walled one on Windows starts on its sandbox's
+        // drive letter, which names no folder under the sandboxes root.
+        let opened_in = locked(&self.sessions).iter().find(|e| e.session.id == session_id).and_then(|e| e.reuse_key.as_ref().map(|key| key.2.clone())).unwrap_or_else(|| cwd.clone());
+        let scratch = if conv_id.is_empty() { String::new() } else { commit_guard::scratch_refusal(command, Path::new(&opened_in), &crate::files::paths::sandboxes_root()) };
         if !scratch.is_empty() {
             return json!({"ok": false, "fail": "outside_sandbox", "error": scratch});
         }
@@ -1876,6 +1903,20 @@ mod tests {
         assert_eq!(argv.unwrap(), words(&[r"C:\Ducky\tools\busybox.exe", "sh", "-i"]));
         assert_eq!(walled_shell("powershell", None), ("powershell".to_string(), None));
         assert!(GIT_BASH_WALLED.contains("PowerShell"));
+    }
+
+    #[test]
+    fn the_walled_sh_reads_a_git_that_writes_through_a_pipe() {
+        use crate::terminals::manager::{walled_sh_rc, WALLED_SH_RC};
+        let dir = std::env::temp_dir().join(format!("ducky-sh-rc-{}-{}", std::process::id(), crate::sandbox::paths::now() as u64));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rc = walled_sh_rc(&dir.join("busybox.exe")).expect("written beside sh");
+        assert!(!rc.contains('\\') && rc.ends_with("/ducky-sh-rc"), "{rc}");
+        assert_eq!(std::fs::read_to_string(&rc).unwrap(), WALLED_SH_RC);
+        // git's own exit code comes back, and only `git` is wrapped.
+        assert!(WALLED_SH_RC.contains("pipefail") && WALLED_SH_RC.contains("command git \"$@\" | cat"));
+        assert_eq!(walled_sh_rc(Path::new("")), None, "no folder: the shell starts without it");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     // ---- S3.3b: walled bash on Windows runs in the pinned busybox sh ----

@@ -167,7 +167,8 @@ pub fn scratch_refusal(command: &str, cwd: &Path, sandboxes: &Path) -> String {
     for segment in SPLIT.split(command) {
         let w = words(segment.trim());
         if w.first().is_some_and(|c| c == "cd" || c == "Set-Location" || c == "pushd") {
-            if let Some(dir) = w.get(1) {
+            // `cd -- dir`, `Set-Location -LiteralPath dir`: the folder is the first word that is no option.
+            if let Some(dir) = w.iter().skip(1).find(|word| !word.starts_with('-')) {
                 here = here.join(native(dir));
             }
             continue;
@@ -466,6 +467,12 @@ mod tests {
         for fine in ["git worktree list", "git worktree remove ../x", "git status && git log", "git clone"] {
             assert_eq!(scratch_refusal(fine, &repo, &sb), "", "{fine}");
         }
+        // As sandbox_run sends it to a reused shell: back to work first, then the command.
+        let work = sb.join("chat-1").join("work").to_string_lossy().replace('\\', "/");
+        let clone = "git clone -q --depth 1 https://github.com/a/b.git copy";
+        assert_eq!(scratch_refusal(&format!("cd -- '{work}' && {clone}"), &repo, &sb), "");
+        assert_eq!(scratch_refusal(&format!("Set-Location -LiteralPath '{work}'; {clone}"), &repo, &sb), "");
+        assert!(!scratch_refusal(&format!("cd -- .. && {clone}"), &repo, &sb).is_empty());
         if cfg!(windows) {
             assert_eq!(native("/c/Users/x"), PathBuf::from("C:/Users/x"));
         }
