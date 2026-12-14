@@ -316,6 +316,37 @@ def test_the_linux_vm_fallback_case_asks_for_what_the_product_uses():
     assert "kvm" not in row and "qemu" not in row
 
 
+def test_windows_walls_keep_each_runners_build_level_and_reason():
+    """S9.10: cases that run report_level hand it WALLS_LIVE_LEVEL_FILE; Result keeps the object
+    as "level" (additive, same schema name) and such a case without one is never passed; cases
+    that don't run report_level are not failed for it. The summary shows build and level."""
+    import json
+
+    import yaml
+
+    doc = yaml.safe_load((ROOT / ".github" / "workflows" / "windows-tests.yml").read_text(encoding="utf-8"))
+    cases = {c["case"]: c for c in json.loads(doc["env"]["WALLS_MATRIX"])}
+    with_level = {name for name, c in cases.items() if "report_level" in c["filter"].split()}
+    assert with_level == {"native-x64", "native-arm64"}
+
+    steps = {s.get("name"): s for s in doc["jobs"]["walls-windows"]["steps"]}
+    tests = steps["Tests"]["run"]
+    gate = 'case " $FILTER " in *" report_level "*) export WALLS_LIVE_LEVEL_FILE="$RESULT_DIR/level.json" ;; esac'
+    assert gate in tests and tests.index(gate) < tests.index("cargo test")  # set before the tests, native cases only
+
+    result = steps["Result"]["run"]
+    assert 'Test-Path "$dir\\level.json"' in result and "level = $level" in result
+    assert "schema = 'ducky.walls.ci/1'" in result  # additive: the schema name stays
+    demote = result.split("if ($status -eq 'passed' -and \" $env:FILTER \" -like '* report_level *' -and -not $level) {", 1)
+    assert len(demote) == 2 and "$status = 'failed'" in demote[1].split("$result = ", 1)[0]
+    assert result.index("$status = 'failed'") < result.index("$result = [ordered]@{")  # decided before it is written
+
+    summary = next(s for s in doc["jobs"]["walls-summary"]["steps"] if s.get("name") == "Summary")["run"]
+    assert 'r.get("level")' in summary and "build {level.get('build')} · {level.get('level')}" in summary
+    assert 'no_level = "report_level" in case["filter"].split() and r.get("status") == "passed" and not level' in summary
+    assert "or no_level):" in summary  # a native pass without a level fails the verdict
+
+
 def test_gate_jobs_get_no_secrets():
     import yaml
 

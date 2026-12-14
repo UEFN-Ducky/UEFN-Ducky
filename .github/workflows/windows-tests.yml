@@ -637,6 +637,9 @@ jobs:
             echo "::error::the fixture folder $FIXTURES is missing at $COMMIT"; exit 1
           fi
           out="$RESULT_DIR/tests.txt"
+          # S9.10: report_level writes this runner's build, walls level and reason here (schema
+          # ducky.walls.level/1); Result keeps it as "level". Only cases that run report_level.
+          case " $FILTER " in *" report_level "*) export WALLS_LIVE_LEVEL_FILE="$RESULT_DIR/level.json" ;; esac
           set +e  # the counts below are written even when cargo fails
           # shellcheck disable=SC2086 — FILTER is a list of filter words
           cargo test --manifest-path native_launcher/Cargo.toml -p backend --test "$TARGET" -- $FILTER --include-ignored 2>&1 | tee "$out"
@@ -713,6 +716,14 @@ jobs:
                     elseif ($env:TESTS -eq 'success' -and $env:CLEANUP -eq 'success' -and $env:CHECK -in '', 'skipped', 'success') { 'passed' }
                     elseif ($env:TESTS -eq 'cancelled') { 'cancelled' } else { 'failed' }
           $caps = if (Test-Path "$dir\caps.json") { Get-Content "$dir\caps.json" -Raw | ConvertFrom-Json } else { $null }
+          # The runner's walls level from report_level; null when the case wrote none. A case that
+          # runs report_level and left no level is never passed.
+          $level = $null
+          if (Test-Path "$dir\level.json") { try { $level = Get-Content "$dir\level.json" -Raw | ConvertFrom-Json } catch { $level = $null } }
+          if ($status -eq 'passed' -and " $env:FILTER " -like '* report_level *' -and -not $level) {
+            "::error::$($env:CASE): report_level ran but wrote no walls level (level.json)"
+            $status = 'failed'
+          }
           $result = [ordered]@{
             schema = 'ducky.walls.ci/1'
             case = $env:CASE; os = 'windows'; arch = $env:ARCH; runner = $env:RUNNER_LABEL
@@ -721,6 +732,7 @@ jobs:
             target = $env:TARGET; filter = $env:FILTER; fixtures = $env:FIXTURES
             tests_run = [int]("0$env:RAN"); tests_failed = [int]("0$env:FAILED"); cleanup = $env:CLEANUP
             sandbox_check_exit = $(if ($env:CHECK_EXIT -ne '') { [int]$env:CHECK_EXIT } else { $null })
+            level = $level
             host = [ordered]@{ caps = $caps; rustc = (Ver rustc); cargo = (Ver cargo); toolchain = $env:RUST_TOOLCHAIN }
             finished_at = (Get-Date).ToUniversalTime().ToString('o')
           }
@@ -779,9 +791,16 @@ jobs:
                   why = f"cleanup {r.get('cleanup')}"
               if r.get("sandbox_check_exit") is not None:
                   why = (why + " · " if why else "") + f"sandbox-check exit {r['sandbox_check_exit']}"
+              level = r.get("level") or {}
+              no_level = "report_level" in case["filter"].split() and r.get("status") == "passed" and not level
+              if level:
+                  note = f"build {level.get('build')} · {level.get('level')}" + (f" ({level['reason']})" if level.get("reason") else "")
+                  why = note + (" · " + why if why else "")
+              elif no_level:
+                  why = (why + " · " if why else "") + "no walls level recorded"
               rows.append((name, r.get("status"), why, r.get("tests_run", 0)))
               if (r.get("status") not in ("passed", "unsupported") or r.get("commit") != os.environ["COMMIT"]
-                      or (r.get("status") == "passed" and r.get("cleanup") != "success")):
+                      or (r.get("status") == "passed" and r.get("cleanup") != "success") or no_level):
                   bad.append(name)
           lines = [f"## Sandbox walls on Windows · `{os.environ['COMMIT'][:12]}`", "",
                    "| case | status | tests | note |", "|---|---|---|---|"]
