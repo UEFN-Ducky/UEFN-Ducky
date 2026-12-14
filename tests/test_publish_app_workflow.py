@@ -663,6 +663,48 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
     assert 'echo "DUCKY_TEST_VM_CPUS=1" >> "$GITHUB_ENV"' in lima and "DUCKY_VM_CPUS" not in lima
 
 
+def test_sandbox_sh_builds_from_pinned_source_and_only_uploads_an_artifact():
+    import yaml
+
+    name = ".github/workflows/sandbox-sh.yml"
+    text = (ROOT / name).read_text(encoding="utf-8")
+    doc = yaml.safe_load(text)
+    on = doc.get("on") or doc[True]  # YAML reads a bare `on` as True
+    assert set(on) == {"workflow_dispatch", "push"}  # no schedule
+    assert on["push"]["paths"] == [name]
+    assert doc["permissions"] == {"contents": "read"}
+    (job,) = doc["jobs"].values()
+    assert job["runs-on"] == "ubuntu-24.04" and "permissions" not in job
+
+    env = doc["env"]
+    commit = env["SRC_COMMIT"]
+    assert re.fullmatch(r"[0-9a-f]{40}", commit)
+    short = re.fullmatch(r"busybox-w32-FRP-\d+-g([0-9a-f]+)", env["SRC_NAME"]).group(1)
+    assert commit.startswith(short)
+    for notice in ("THIRD_PARTY_NOTICES.md", "release/portable/THIRD_PARTY_NOTICES.txt"):
+        said = (ROOT / notice).read_text(encoding="utf-8")
+        assert commit in said and "busybox-w32" in said and "GPL-2.0-only" in said, notice
+
+    steps = job["steps"]
+    run = "\n".join(s.get("run", "") for s in steps)
+    # The checkout is checked against the pin before anything is built.
+    assert '[ "$got" != "$SRC_COMMIT" ]' in run and run.index("rev-parse HEAD") < run.index("make ")
+    # One download, checked against its pinned hash before it is unpacked.
+    assert run.count("curl ") == 1 and '"$LLVM_MINGW_URL"' in run
+    assert re.fullmatch(r"[0-9a-f]{64}", env["LLVM_MINGW_SHA256"]) and env["LLVM_MINGW_URL"].startswith("https://github.com/mstorsjo/llvm-mingw/releases/download/")
+    assert run.index("sha256sum -c -") < run.index("tar -xJf llvm-mingw.tar.xz")
+    assert "frippery" not in text  # never someone else's binaries
+    for config, exe in (("mingw64u_defconfig", "busybox64u.exe"), ("mingw64a_defconfig", "busybox64a.exe")):
+        assert f"build {exe} {config}" in run
+    assert "SOURCE_DATE_EPOCH" in run and "bytes sha256" in run
+
+    # One artifact (both files and the source tarball), and nothing leaves any other way.
+    uses = [s["uses"] for s in steps if "uses" in s]
+    assert uses == ["actions/upload-artifact@v4"]
+    assert steps[-1]["with"]["path"] == "out/" and '"out/$SRC_NAME.tar.gz"' in run
+    assert "secrets." not in text and "gh release" not in text and "store-publish" not in text
+
+
 def test_gate_jobs_get_no_secrets():
     import yaml
 

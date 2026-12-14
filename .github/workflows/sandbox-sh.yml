@@ -1,0 +1,102 @@
+# Builds the Windows walls' `sh` (busybox-w32) from one pinned upstream commit, so Ducky can
+# ship its own build instead of someone else's binary. It uploads one workflow artifact and
+# nothing else: no release, no Store. busybox-w32 is GPL-2.0-only, so the artifact carries the
+# exact source tarball both files were built from.
+#
+# Manual, or a push that changes this file. Bumping the shell = new SRC_COMMIT and SRC_NAME
+# here, then the two hashes this run prints go into runtimes.rs `SH`.
+name: sandbox-sh
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/sandbox-sh.yml"]
+
+permissions:
+  contents: read
+
+env:
+  SRC_REPO: https://github.com/rmyorston/busybox-w32
+  # The commit behind upstream's tag FRP-6354-g5f09fb446 (BusyBox 1.39.0).
+  SRC_COMMIT: 5f09fb446adf81d005f0aad9dc47eca19ac3b74c
+  # Upstream's Makefile reads the version from this folder name.
+  SRC_NAME: busybox-w32-FRP-6354-g5f09fb446
+  # The arm64 compiler (clang). x64 uses Ubuntu's own signed mingw-w64 gcc packages.
+  LLVM_MINGW_URL: https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/llvm-mingw-20261202-ucrt-ubuntu-22.04-x86_64.tar.xz
+  LLVM_MINGW_SHA256: a6e2251b0e80035795726afe6b8f5be7c095826ff28434188ce18c4b82f0802b
+  TZ: UTC
+  LC_ALL: C
+
+jobs:
+  build:
+    name: busybox-w32 (x64, arm64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Source at the pinned commit
+        run: |
+          set -euo pipefail
+          git init -q src
+          git -C src fetch -q --depth 1 "$SRC_REPO" "$SRC_COMMIT"
+          git -C src checkout -q FETCH_HEAD
+          got=$(git -C src rev-parse HEAD)
+          if [ "$got" != "$SRC_COMMIT" ]; then
+            echo "::error::the source is $got, the pin is $SRC_COMMIT"
+            exit 1
+          fi
+          mkdir out
+          # The tarball is what gets built below, byte for byte the same on every run.
+          git -C src archive --format=tar --prefix="$SRC_NAME/" HEAD | gzip -n > "out/$SRC_NAME.tar.gz"
+          # The version banner holds a build time: the commit's, so two runs give one file.
+          echo "SOURCE_DATE_EPOCH=$(git -C src log -1 --format=%ct)" >> "$GITHUB_ENV"
+
+      - name: Compilers
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-win32 binutils-mingw-w64-x86-64
+          curl -fsSL --retry 3 -o llvm-mingw.tar.xz "$LLVM_MINGW_URL"
+          echo "$LLVM_MINGW_SHA256  llvm-mingw.tar.xz" | sha256sum -c -
+          mkdir llvm-mingw
+          tar -xJf llvm-mingw.tar.xz -C llvm-mingw --strip-components=1
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          build() {  # <output name> <upstream default config> <extra PATH> <machine `file` names>
+            mkdir -p "build/$1"
+            tar -xzf "out/$SRC_NAME.tar.gz" -C "build/$1"
+            (
+              cd "build/$1/$SRC_NAME"
+              export PATH="$3$PATH"
+              make "$2"
+              make -j"$(nproc)"
+            )
+            cp "build/$1/$SRC_NAME/busybox.exe" "out/$1"
+            file "out/$1" | grep -q "$4" || { echo "::error::$1 is not a $4 program: $(file -b "out/$1")"; exit 1; }
+          }
+          build busybox64u.exe mingw64u_defconfig "" "x86-64"
+          build busybox64a.exe mingw64a_defconfig "$PWD/llvm-mingw/bin:" "Aarch64"
+
+      - name: Sizes and hashes
+        run: |
+          set -euo pipefail
+          cd out
+          {
+            for f in busybox64u.exe busybox64a.exe "$SRC_NAME.tar.gz"; do
+              printf '%s %s bytes sha256 %s\n' "$f" "$(stat -c %s "$f")" "$(sha256sum "$f" | cut -d' ' -f1)"
+            done
+            echo "source: $SRC_REPO commit $SRC_COMMIT"
+            echo "x64 compiler: $(x86_64-w64-mingw32-gcc --version | head -n 1)"
+            dpkg-query -W -f='x64 package: ${Package} ${Version}\n' gcc-mingw-w64-x86-64-win32 binutils-mingw-w64-x86-64 mingw-w64-x86-64-dev
+            echo "arm64 compiler: $LLVM_MINGW_URL sha256 $LLVM_MINGW_SHA256"
+            echo "runner image: ${ImageOS:-} ${ImageVersion:-}"
+          } | tee BUILD-INFO.txt
+          { echo '```'; cat BUILD-INFO.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sandbox-sh-${{ env.SRC_NAME }}
+          path: out/
+          if-no-files-found: error

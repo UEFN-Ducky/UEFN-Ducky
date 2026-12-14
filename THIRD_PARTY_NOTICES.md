@@ -71,7 +71,12 @@ lands under `%LOCALAPPDATA%\UEFN-Ducky\tools\sandbox\`.
 - **License:** GPL-2.0-only (BusyBox's `LICENSE`: version 2 is the only version it may be
   distributed under)
 - **Source:** https://frippery.org/files/busybox/busybox-w32-FRP-6354-g5f09fb446.tgz (this exact
-  build); binaries from https://frippery.org/files/busybox/
+  build); binaries from https://frippery.org/files/busybox/. Upstream git:
+  https://github.com/rmyorston/busybox-w32 at commit
+  `5f09fb446adf81d005f0aad9dc47eca19ac3b74c`; BusyBox itself: https://busybox.net
+- **Ducky's own build:** `.github/workflows/sandbox-sh.yml` builds both files from that commit.
+  Its artifact holds the exact source tarball (`busybox-w32-FRP-6354-g5f09fb446.tar.gz`) beside
+  the two binaries.
 - Downloaded on first use; not part of the installer.
 
 ### MinGit (Git for Windows)

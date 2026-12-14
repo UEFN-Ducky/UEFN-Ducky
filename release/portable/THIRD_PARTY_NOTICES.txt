@@ -45,6 +45,9 @@ before it is unpacked or run, under %LOCALAPPDATA%\UEFN-Ducky\tools\sandbox\.
 - busybox-w32 1.39.0 (FRP-6354-g5f09fb446), a walled Windows sandbox's sh (Windows x64 and
   arm64). License: GPL-2.0-only.
   Source: https://frippery.org/files/busybox/busybox-w32-FRP-6354-g5f09fb446.tgz
+  Upstream git: https://github.com/rmyorston/busybox-w32 at commit
+  5f09fb446adf81d005f0aad9dc47eca19ac3b74c (BusyBox: https://busybox.net). Ducky's own build
+  of that commit keeps the exact source tarball beside its binaries.
   Downloaded on first use; not part of the installer.
 - MinGit (Git for Windows) 2.56.0.2. License: GPL-2.0-only; the archive carries the licences
   of the components it bundles.
