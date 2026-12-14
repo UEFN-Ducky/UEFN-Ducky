@@ -822,6 +822,41 @@ fn windows_folders() -> Vec<PathBuf> {
 /// and nothing inherited that names the profile or the real root stays. Without letters (macOS,
 /// Linux, a Windows PC without native walls) it is exactly [`sandbox_env`].
 pub fn sandbox_env_on(sandbox: &Path, extra: &Map<String, Value>, letters: Option<Letters>) -> BTreeMap<String, String> {
+    // A unit test never writes into the real tools folder; `sandbox_env_with` takes the file.
+    let preload = if cfg!(test) || letters.is_none() { None } else { node_preload(&tools_root()) };
+    sandbox_env_with(sandbox, extra, letters, preload.as_deref())
+}
+
+/// What every node inside the Windows walls loads first: a recursive `mkdir` refused with
+/// EPERM is tried again. Inside the walls a folder another thread is creating at that moment
+/// answers EPERM for a few milliseconds (unwalled Windows answers ENOENT or EEXIST, which
+/// node handles), and `npm install` then fails on its first scoped package.
+pub const NODE_PRELOAD: &str = include_str!("walls/node_preload.cjs");
+const NODE_PRELOAD_FILE: &str = "ducky-node-preload.cjs";
+
+/// [`NODE_PRELOAD`] in the tools folder (read-only inside the walls), written when missing or
+/// changed. None when it can't be written: node then starts without it.
+fn node_preload(tools: &Path) -> Option<PathBuf> {
+    let file = tools.join(NODE_PRELOAD_FILE);
+    if std::fs::read_to_string(&file).ok().as_deref() != Some(NODE_PRELOAD) {
+        std::fs::create_dir_all(tools).ok()?;
+        std::fs::write(&file, NODE_PRELOAD).ok()?;
+    }
+    Some(file)
+}
+
+/// `NODE_OPTIONS` loading `preload` (its path as the walls see it) before `theirs`. Written
+/// with `/`: a backslash is an escape there.
+fn node_options(preload: &Path, theirs: Option<&str>) -> String {
+    let ours = format!("--require {}", preload.to_string_lossy().replace('\\', "/"));
+    match theirs.map(str::trim).filter(|theirs| !theirs.is_empty()) {
+        Some(theirs) => format!("{ours} {theirs}"),
+        None => ours,
+    }
+}
+
+/// [`sandbox_env_on`] with node's preload file given (`None`: no `NODE_OPTIONS` is added).
+fn sandbox_env_with(sandbox: &Path, extra: &Map<String, Value>, letters: Option<Letters>, preload: Option<&Path>) -> BTreeMap<String, String> {
     let Some(letters) = letters else { return sandbox_env(sandbox, extra) };
     let (tools, target) = (tools_root(), cargo_target_root());
     let on = |path: &Path| -> PathBuf {
@@ -881,9 +916,19 @@ pub fn sandbox_env_on(sandbox: &Path, extra: &Map<String, Value>, letters: Optio
         .chain(windows_folders().iter().map(|folder| folder.to_string_lossy().into_owned()))
         .collect();
     env.insert("PATH".into(), path.join(";"));
+    let preload = preload.map(&on);
+    if let Some(file) = &preload {
+        let theirs = env.remove("NODE_OPTIONS");
+        env.insert("NODE_OPTIONS".into(), node_options(file, theirs.as_deref()));
+    }
     for (key, value) in extra {
         if let (false, Value::String(value)) = (key.is_empty(), value) {
-            env.insert(key.clone(), on(Path::new(value)).to_string_lossy().into_owned());
+            let value = on(Path::new(value)).to_string_lossy().into_owned();
+            match &preload {
+                // The caller's own node options are kept, after Ducky's preload.
+                Some(file) if key.eq_ignore_ascii_case("NODE_OPTIONS") => env.insert("NODE_OPTIONS".into(), node_options(file, Some(&value))),
+                _ => env.insert(key.clone(), value),
+            };
         }
     }
     env
@@ -1211,6 +1256,48 @@ pub(super) mod tests {
         assert!(secure_base(&base, "S-1-5-21-1", &|_| None, &wide, &grant, (1, Duration::ZERO)).is_err());
         assert!(!granted.get(), "nothing is granted on a folder that was already there");
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn node_inside_the_windows_walls_loads_duckys_preload_first() {
+        let sandbox = root().join("chat-node");
+        let file = tools_root().join(NODE_PRELOAD_FILE);
+        let env = sandbox_env_with(&sandbox, &Map::new(), letters(), Some(&file));
+        // On the tools letter (never the real folder), with `/`: a backslash is an escape there.
+        assert!(env["NODE_OPTIONS"].starts_with("--require T:/ducky-node-preload.cjs"), "{}", env["NODE_OPTIONS"]);
+        // The caller's own options stay, after it.
+        let extra = Map::from_iter([("node_options".to_string(), json!("--max-old-space-size=4096"))]);
+        let env = sandbox_env_with(&sandbox, &extra, letters(), Some(&file));
+        assert_eq!(env["NODE_OPTIONS"], "--require T:/ducky-node-preload.cjs --max-old-space-size=4096");
+        assert!(!env.contains_key("node_options"), "one spelling: Windows' environment has no case");
+        // No file (it could not be written), or no letters (no native walls, macOS, Linux): nothing added.
+        assert!(!sandbox_env_with(&sandbox, &Map::new(), letters(), None).values().any(|value| value.contains("ducky-node-preload")));
+        assert_eq!(sandbox_env_with(&sandbox, &Map::new(), None, Some(&file)), sandbox_env(&sandbox, &Map::new()));
+        assert_eq!(node_options(Path::new(r"T:\x.cjs"), Some("  ")), "--require T:/x.cjs");
+    }
+
+    #[test]
+    fn the_node_preload_is_written_once_and_retries_only_a_refused_recursive_mkdir() {
+        let tools = std::env::temp_dir().join(format!("ducky-node-preload-{}", crate::api::uuid4()));
+        let file = node_preload(&tools).expect("written");
+        assert_eq!(file, tools.join("ducky-node-preload.cjs"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), NODE_PRELOAD);
+        // An older or edited copy is replaced; a current one is left alone.
+        std::fs::write(&file, "old").unwrap();
+        assert_eq!(node_preload(&tools), Some(file.clone()));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), NODE_PRELOAD);
+        let _ = std::fs::remove_dir_all(&tools);
+        // Only EPERM, only mkdir, only recursive, only on Windows, and a bounded number of tries:
+        // a folder the walls really deny still fails.
+        for part in ["process.platform === 'win32'", "error.code === 'EPERM'", "error.syscall === 'mkdir'", "options.recursive === true", "const TRIES = 8;", "n > TRIES", "syncBuiltinESMExports"] {
+            assert!(NODE_PRELOAD.contains(part), "{part}");
+        }
+        for name in ["fs.mkdirSync = ", "fs.mkdir = ", "fs.promises.mkdir = "] {
+            assert_eq!(NODE_PRELOAD.matches(name).count(), 1, "{name}");
+        }
+        // Nothing else of fs is replaced, and it reads no file and no variable.
+        assert!(NODE_PRELOAD.split("fs.").skip(1).all(|rest| rest.starts_with("mkdir") || rest.starts_with("promises")));
+        assert!(!NODE_PRELOAD.contains("process.env") && !NODE_PRELOAD.contains("readFile"));
     }
 
     #[test]
