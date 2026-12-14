@@ -394,7 +394,13 @@ fn rules_at(os: Os, owner: &str, sandbox: &Path, letters: Option<windows::Letter
     } else {
         let path: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
         // ponytail: no `found` folders (MXC's available_tools_policy) yet; PATH and known homes cover the usual toolchains.
-        toolchains::toolchain_grants(os, &path, &profile, &[], &[super::paths::root()], |p| p.exists())
+        // One found folder on macOS and Linux: the rustup home `sandbox_env` names for the walled
+        // program, also when the person keeps it outside their home (`RUSTUP_HOME`).
+        let found: Vec<PathBuf> = match os {
+            Os::Windows => Vec::new(),
+            _ => toolchains::rustup_home(std::env::var_os("RUSTUP_HOME").map(PathBuf::from), &profile.home, |dir| dir.is_dir()).into_iter().collect(),
+        };
+        toolchains::toolchain_grants(os, &path, &profile, &found, &[super::paths::root()], |p| p.exists())
     };
     // The person's Allow is the only switch (the same read as the badge, `sandbox::native_walls`).
     let local_servers = super::local_servers::allowed(owner);

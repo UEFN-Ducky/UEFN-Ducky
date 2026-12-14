@@ -43,6 +43,17 @@ fn key(os: Os, p: &Path) -> PathBuf {
     }
 }
 
+/// rustup's home for a walled program on macOS and Linux: the folder `RUSTUP_HOME` already
+/// names (`set`), else the person's own `~/.rustup` when it is there. A walled program's `HOME`
+/// is the sandbox's, and rustup looks for its toolchains under `HOME`: without this the `cargo`
+/// on the person's PATH finds none. Read-only inside the walls (a toolchain grant).
+pub fn rustup_home(set: Option<PathBuf>, home: &Path, is_dir: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    match set.filter(|dir| dir.is_absolute()) {
+        Some(dir) => Some(dir),
+        None => Some(under(home, ".rustup")).filter(|dir| home.is_absolute() && is_dir(dir)),
+    }
+}
+
 /// The known toolchain homes for `os` (whether or not they exist); none on Windows.
 pub fn known_homes(os: Os, profile: &Profile) -> Vec<PathBuf> {
     let at = |base: Option<&PathBuf>, rels: &[&str]| -> Vec<PathBuf> {
@@ -222,6 +233,25 @@ mod tests {
         // Linux has no such links: there the two spellings are two folders.
         let linux = toolchain_grants(Os::Linux, &["/var/tools".into(), "/private/var/tools".into()], &p, &[], &[], only_var);
         assert_eq!(linux.len(), 2);
+    }
+
+    #[test]
+    fn a_walled_program_finds_the_persons_rustup_home() {
+        let p = profile();
+        let own = under(&p.home, ".rustup");
+        // No variable: the person's own folder, when it is there.
+        assert_eq!(rustup_home(None, &p.home, |_| true), Some(own.clone()));
+        assert_eq!(rustup_home(None, &p.home, |_| false), None, "no rustup on this PC: nothing is named");
+        assert_eq!(rustup_home(None, Path::new(""), |_| true), None, "no home: nothing is named");
+        // A place the person chose stays, there or not; a relative one never counts.
+        let chosen = under(&root(), "opt/rustup");
+        assert_eq!(rustup_home(Some(chosen.clone()), &p.home, |_| false), Some(chosen.clone()));
+        assert_eq!(rustup_home(Some(PathBuf::from("rustup")), &p.home, |_| true), Some(own.clone()));
+        // Granted read-only as a found toolchain: the chosen place too, never a login folder.
+        let exists = |x: &Path| x == chosen.as_path();
+        assert_eq!(toolchain_grants(Os::Linux, &[], &p, &[chosen.clone()], &[], exists), [chosen]);
+        let cargo = under(&p.home, ".cargo");
+        assert!(toolchain_grants(Os::Linux, &[], &p, &[cargo.clone()], &[], |x| x == cargo.as_path()).is_empty(), "RUSTUP_HOME=~/.cargo grants no tokens");
     }
 
     #[test]

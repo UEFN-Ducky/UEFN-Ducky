@@ -730,6 +730,25 @@ pub fn sandbox_env(sandbox: &Path, extra: &Map<String, Value>) -> BTreeMap<Strin
     // The person's secrets (tokens, keys, Ducky's own run ids and MCP bridges) never reach a
     // sandbox program (S2.7); what the caller passes in `extra` is added after, so it stays.
     let mut env = super::walls::environment::clean_env(std::env::vars(), &[]);
+    if !cfg!(windows) {
+        // Before `HOME` becomes the sandbox's: rustup looks for its toolchains under `HOME`.
+        let real_home = env.get("HOME").map(PathBuf::from).unwrap_or_default();
+        let set = env.get("RUSTUP_HOME").map(PathBuf::from);
+        if let Some(dir) = super::walls::toolchains::rustup_home(set, &real_home, |dir| dir.is_dir()) {
+            env.insert("RUSTUP_HOME".into(), dir.to_string_lossy().into_owned());
+        }
+    }
+    if cfg!(target_os = "macos") {
+        use super::walls::macos::{dev_tools, developer_dir, path_with_dev_tools};
+        if let Some(tools) = dev_tools(&developer_dir(), |dir| dir.is_dir()) {
+            let path = env.get("PATH").cloned().unwrap_or_default();
+            env.insert("PATH".into(), path_with_dev_tools(&path, &tools.bins));
+            env.entry("DEVELOPER_DIR".into()).or_insert_with(|| tools.dir.to_string_lossy().into_owned());
+            if let Some(sdk) = tools.sdk {
+                env.entry("SDKROOT".into()).or_insert_with(|| sdk.to_string_lossy().into_owned());
+            }
+        }
+    }
     let at = |rel: &str| sandbox.join(rel).to_string_lossy().into_owned();
     let (home, temp) = (at("home"), at("temp"));
     for (key, value) in [

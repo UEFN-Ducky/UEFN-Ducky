@@ -122,6 +122,53 @@ pub fn trust_hint(mac: bool, output: &str) -> &'static str {
     }
 }
 
+/// Where `xcode-select` keeps its choice of developer folder (Xcode or the Command Line Tools).
+pub const DEVELOPER_DIR_LINKS: &[&str] = &["/private/var/db/xcode_select_link", "/private/var/select/developer_dir"];
+/// The developer folder when nothing was chosen and only the Command Line Tools are installed.
+pub const COMMAND_LINE_TOOLS: &str = "/Library/Developer/CommandLineTools";
+
+/// The Mac's compiler tools as real programs. `/usr/bin/cc`, `git`, `make` and friends are
+/// small starters that look the real program up through `xcrun`, which keeps a cache in the
+/// person's temp folder. Inside the walls that folder is closed, so every start searches again
+/// (about 6 s each with Xcode, macOS CI Dec 14 2026) and prints "couldn't create cache file".
+/// Naming the real folders and the SDK lets the tools start without that lookup; all of it lies
+/// in folders the rules already grant read-only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DevTools {
+    /// `DEVELOPER_DIR`.
+    pub dir: PathBuf,
+    /// The folders holding the real `cc`, `ld`, `git`, …: on PATH just before `/usr/bin`.
+    pub bins: Vec<PathBuf>,
+    /// `SDKROOT`, when the SDK is there.
+    pub sdk: Option<PathBuf>,
+}
+
+/// [`DevTools`] of the developer folder `dir`; `None` when it holds no tools.
+pub fn dev_tools(dir: &Path, is_dir: impl Fn(&Path) -> bool) -> Option<DevTools> {
+    let bins: Vec<PathBuf> = ["Toolchains/XcodeDefault.xctoolchain/usr/bin", "usr/bin"].iter().map(|rel| dir.join(rel)).filter(|bin| is_dir(bin)).collect();
+    if bins.is_empty() {
+        return None;
+    }
+    let sdk = ["Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk", "SDKs/MacOSX.sdk"].iter().map(|rel| dir.join(rel)).find(|sdk| is_dir(sdk));
+    Some(DevTools { dir: dir.to_path_buf(), bins, sdk })
+}
+
+/// `path` with `bins` just before `/usr/bin` (at the end when it has none): what the person put
+/// ahead of the system's tools stays ahead, and only the `/usr/bin` starters are passed by.
+pub fn path_with_dev_tools(path: &str, bins: &[PathBuf]) -> String {
+    let mut parts: Vec<String> = path.split(':').filter(|part| !part.is_empty()).map(str::to_string).collect();
+    let new: Vec<String> = bins.iter().map(|bin| bin.to_string_lossy().replace('\\', "/")).filter(|bin| !parts.contains(bin)).collect();
+    let at = parts.iter().position(|part| part == "/usr/bin").unwrap_or(parts.len());
+    parts.splice(at..at, new);
+    parts.join(":")
+}
+
+/// The developer folder this Mac uses: `xcode-select`'s link, else the Command Line Tools.
+#[allow(clippy::disallowed_methods)] // two link reads; callers are sync or in spawn_blocking
+pub fn developer_dir() -> PathBuf {
+    DEVELOPER_DIR_LINKS.iter().filter_map(|link| std::fs::read_link(link).ok()).find(|dir| dir.is_absolute()).unwrap_or_else(|| PathBuf::from(COMMAND_LINE_TOOLS))
+}
+
 /// macOS's fixed links spelled out: `/tmp`, `/var` and `/etc` are `/private/…`, and a rule on
 /// one spelling does not cover the other.
 pub(super) fn real(path: &Path) -> PathBuf {
@@ -424,6 +471,33 @@ mod tests {
         assert!(TRUST_HINT.contains("/etc/ssl/cert.pem") && TRUST_HINT.contains("--use-deprecated=legacy-certs"));
         // The hint opens nothing: the keychain stays closed.
         assert_eq!(seatbelt()["keychainAccess"], false);
+    }
+
+    #[test]
+    fn the_compiler_tools_are_named_as_real_programs_before_the_usr_bin_starters() {
+        let xcode = Path::new("/Applications/Xcode.app/Contents/Developer");
+        let all = |_: &Path| true;
+        let tools = dev_tools(xcode, all).expect("Xcode");
+        assert_eq!(tools.dir, xcode);
+        assert_eq!(tools.bins, [xcode.join("Toolchains/XcodeDefault.xctoolchain/usr/bin"), xcode.join("usr/bin")]);
+        assert_eq!(tools.sdk, Some(xcode.join("Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk")));
+        // The Command Line Tools alone: one folder, their own SDK.
+        let clt = Path::new(COMMAND_LINE_TOOLS);
+        let only_clt = |x: &Path| x == clt.join("usr/bin") || x == clt.join("SDKs/MacOSX.sdk");
+        let tools = dev_tools(clt, only_clt).expect("the Command Line Tools");
+        assert_eq!((tools.bins, tools.sdk), (vec![clt.join("usr/bin")], Some(clt.join("SDKs/MacOSX.sdk"))));
+        assert_eq!(dev_tools(clt, |_| false), None, "no developer tools on this Mac: nothing is named");
+        // Every folder named lies under a folder the rules already grant read-only.
+        let p = rules();
+        for dir in [xcode.join("usr/bin"), clt.join("usr/bin"), clt.join("SDKs/MacOSX.sdk")] {
+            assert!(p.ro.iter().any(|g| dir.starts_with(g)), "{dir:?} is not readable inside the walls");
+        }
+        // On PATH: after what the person put first (Homebrew), before the starters.
+        let bins = [PathBuf::from("/X/tc/usr/bin"), PathBuf::from("/X/usr/bin")];
+        assert_eq!(path_with_dev_tools("/opt/homebrew/bin:/usr/bin:/bin", &bins), "/opt/homebrew/bin:/X/tc/usr/bin:/X/usr/bin:/usr/bin:/bin");
+        assert_eq!(path_with_dev_tools("/opt/homebrew/bin", &bins), "/opt/homebrew/bin:/X/tc/usr/bin:/X/usr/bin", "no /usr/bin: at the end");
+        assert_eq!(path_with_dev_tools("/X/usr/bin:/usr/bin", &bins), "/X/usr/bin:/X/tc/usr/bin:/usr/bin", "a folder already there is not named twice");
+        assert_eq!(path_with_dev_tools("", &[]), "");
     }
 
     #[test]
