@@ -81,6 +81,14 @@ impl Network {
     }
 }
 
+/// A Mac's local ports, open by Ducky's own rule (`walls/macos.rs` `mac_loopback`, S1.8), not by
+/// the person: the same words as [`super::local_servers::WHY_OPEN`], and why.
+pub const MAC_LOCAL_PORTS_OPEN: &str = "Local ports open: programs in this sandbox can reach every local port on this Mac. On macOS closing them would also cut a sandbox off from its own servers.";
+
+/// A Mac's Unix sockets: Ducky closes the folders in `walls/macos.rs` `SOCKET_FOLDERS`, the
+/// rest stay reachable with the internet on.
+pub const MAC_SOCKETS_OPEN: &str = "macOS cannot block local sockets for a walled program outside the temp folders and the ssh, gpg and container engine folders Ducky closes.";
+
 /// The network `policy` really gives a walled program on `os`'s native walls.
 ///
 /// Mirrors `walls::policy::egress_deny` (S2.4b): MXC 1.2.0's Seatbelt takes no address or port
@@ -109,11 +117,19 @@ pub fn network_for(os: Os, policy: &Policy) -> Network {
     if !policy.deny_ports.is_empty() {
         weaker.push("single ports");
     }
-    let limits = match weaker.split_last() {
+    let mut limits = match weaker.split_last() {
         None => vec![],
         Some((last, [])) => vec![format!("macOS cannot block {last} for a walled program.")],
         Some((last, rest)) => vec![format!("macOS cannot block {} or {last} for a walled program.", rest.join(", "))],
     };
+    // Open without the person choosing it is still a limit they are told (S1.8).
+    if open_loopback {
+        limits.push(MAC_LOCAL_PORTS_OPEN.to_string());
+    }
+    // MXC's bare outbound allow (internet on) covers a connect to any Unix socket.
+    if policy.egress {
+        limits.push(MAC_SOCKETS_OPEN.to_string());
+    }
     Network {
         internet: policy.egress,
         home_network: policy.lan || policy.egress,
@@ -293,14 +309,34 @@ mod tests {
         let asked = Policy { egress: true, lan: false, loopback: Loopback::Closed, deny_ports: vec![], ..policy() };
         let n = network_for(Os::Mac, &asked);
         assert!(n.internet && n.home_network && n.this_pc);
-        assert_eq!(n.limits, ["macOS cannot block the home network or this Mac's local ports for a walled program."]);
+        assert_eq!(n.limits, ["macOS cannot block the home network or this Mac's local ports for a walled program.", MAC_SOCKETS_OPEN]);
 
         let ports = network_for(Os::Mac, &Policy { deny_ports: vec![445], ..asked.clone() });
-        assert_eq!(ports.limits.len(), 1, "one sentence");
+        assert_eq!(ports.limits.len(), 2, "one sentence for the addresses, one for sockets");
         assert!(ports.limits[0].contains("the home network, this Mac's local ports or single ports"));
 
         let offline = network_for(Os::Mac, &Policy { egress: false, ..asked });
         assert!(!offline.internet && !offline.home_network && !offline.this_pc && offline.limits.is_empty());
+    }
+
+    #[test]
+    fn a_mac_says_its_local_ports_are_open() {
+        // The rules a Mac sandbox really gets: loopback open by Ducky's own rule (E8).
+        let sbx = Path::new("/Users/p/Library/Application Support/UEFN-Ducky/sandboxes/c1");
+        let mac = super::super::walls::macos::mac_rules(sbx, Path::new("/Users/p"), &[], "c");
+        assert_eq!(mac.loopback, Loopback::Open);
+        let n = network_for(Os::Mac, &mac);
+        assert!(n.this_pc, "reachable");
+        assert_eq!(n.limits, [MAC_LOCAL_PORTS_OPEN, MAC_SOCKETS_OPEN], "and said so");
+        assert!(MAC_LOCAL_PORTS_OPEN.starts_with("Local ports open: programs in this sandbox can reach every local port on this Mac."));
+        assert!(!n.limits.iter().any(|l| l.contains("Allowed by you")), "the person did not choose it");
+        // The same rules on the other systems say nothing new.
+        for os in [Os::Windows, Os::Linux] {
+            assert!(!network_for(os, &mac).limits.iter().any(|l| l.contains("Mac") || l.contains("macOS")));
+        }
+        // No internet: MXC writes no outbound allow, so neither ports nor sockets are a limit.
+        let offline = Policy { egress: false, lan: false, loopback: Loopback::Closed, ..mac };
+        assert!(network_for(Os::Mac, &offline).limits.is_empty());
     }
 
     #[test]
@@ -333,8 +369,8 @@ mod tests {
 
     #[test]
     fn limits_is_empty_when_nothing_is_weaker() {
-        // A Mac policy that already allows what Seatbelt can't block: nothing is overstated.
-        let mac = Policy { egress: true, lan: true, loopback: Loopback::Open, deny_ports: vec![], ..policy() };
+        // A Mac with the internet off: nothing gets out, so nothing is weaker than asked.
+        let mac = Policy { egress: false, lan: false, loopback: Loopback::Closed, deny_ports: vec![], ..policy() };
         assert!(network_for(Os::Mac, &mac).limits.is_empty());
         for os in [Os::Windows, Os::Linux] {
             assert!(network_for(os, &policy()).limits.is_empty());

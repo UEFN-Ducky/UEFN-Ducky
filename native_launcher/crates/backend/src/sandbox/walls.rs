@@ -434,6 +434,10 @@ pub fn rules_in(
             p.ro.push(dir);
         }
     }
+    if os == Os::Mac {
+        // A repo under a denied socket folder (`/tmp/repo`) keeps its git grants.
+        macos::keep_grants_open(&mut p);
+    }
     // Too big for the rules variable: refuse now, not inside the helper.
     policy::to_json(&p)?;
     Ok(p)

@@ -3,8 +3,10 @@
 //!
 //! Seatbelt starts from deny-all and a denied path beats every grant under it, so these
 //! rules deny no home folder (that would close the sandbox, which lives in
-//! `~/Library/Application Support`); everything not granted here is already closed, which
-//! is what keeps `~/.ssh` out. Pure functions: the branch runs and is tested on any OS.
+//! `~/Library/Application Support`); every file not granted here is already closed, which
+//! is what keeps `~/.ssh` out. Unix sockets are the exception ([`SOCKET_FOLDERS`]). Pure
+//! functions but [`mac_rules`]' look at which socket folders exist: the branch runs and is
+//! tested on any OS.
 //!
 //! Left to others: process cleanup stays `Program::stop`'s process-group kill (Seatbelt
 //! does not kill a walled child whose caller died); terminals start the shell itself
@@ -49,6 +51,58 @@ const HOME_TOOLCHAINS_RO: &[&str] = &[
     "Library/Application Support/fnm",
 ];
 
+/// Where programs outside keep their Unix sockets: the ssh agent, tmux and databases in
+/// `/private/tmp`, editors' and apps' IPC in the per-user temp folder. Denied, because with the
+/// internet on MXC 1.2.0 writes a bare `(allow network-outbound)` (its `profile_builder.rs`
+/// `write_outbound_allow_rules`), which lets a walled program connect to any Unix socket on the
+/// Mac; a denied path is the only rule MXC takes that closes one (its deny names
+/// `network-outbound`).
+/// ponytail: a list, not a closure. A socket in any other folder still connects, and
+/// `rules::network_for` tells the person. Closing them all needs the bare allow narrowed to
+/// `(remote ip "*:*")` plus the resolver's socket, which MXC 1.2.0 has no field for.
+const SOCKET_FOLDERS: &[&str] = &["/private/tmp", "/private/var/tmp", "/private/var/folders"];
+
+/// The same under the person's home: container engines' API sockets (as good as root on the
+/// Mac), the gpg and ssh agents, and sandboxed apps' IPC (1Password's ssh agent, Docker).
+const HOME_SOCKET_FOLDERS: &[&str] = &[
+    ".docker/run",
+    ".colima",
+    ".lima",
+    ".orbstack/run",
+    ".rd",
+    ".local/share/containers",
+    ".gnupg",
+    ".ssh",
+    "Library/Containers",
+    "Library/Group Containers",
+];
+
+/// macOS's fixed links spelled out: `/tmp`, `/var` and `/etc` are `/private/…`, and a rule on
+/// one spelling does not cover the other.
+pub(super) fn real(path: &Path) -> PathBuf {
+    for link in ["tmp", "var", "etc"] {
+        if let Ok(rest) = path.strip_prefix(Path::new("/").join(link)) {
+            return Path::new("/private").join(link).join(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// The socket folders to deny: those that are folders now (MXC refuses a profile whose path
+/// runs through a dangling link, and the rules are rebuilt on every run).
+fn socket_denies(home: &Path, is_dir: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let home_folders = HOME_SOCKET_FOLDERS.iter().map(|rel| home.join(rel));
+    SOCKET_FOLDERS.iter().map(PathBuf::from).chain(home_folders).filter(|folder| is_dir(folder)).collect()
+}
+
+/// Drops every denied folder that holds a grant, in either spelling: the deny would close the
+/// grant (a sandbox, a repo or a PATH folder under the temp folder). Called again once the git
+/// grants are in (`walls::rules_in`).
+pub fn keep_grants_open(policy: &mut Policy) {
+    let grants: Vec<PathBuf> = policy.rw.iter().chain(&policy.ro).map(|g| real(g)).collect();
+    policy.deny.retain(|deny| !grants.iter().any(|g| g.starts_with(real(deny))));
+}
+
 /// The sandbox folders its programs write: every `paths::SUBDIRS` entry but `logs`.
 fn work_folders(sandbox: &Path) -> Vec<PathBuf> {
     paths::SUBDIRS.iter().filter(|sub| **sub != "logs").map(|sub| sandbox.join(sub)).collect()
@@ -67,6 +121,11 @@ pub fn mac_loopback(walled_reach_each_other: bool) -> Loopback {
 
 /// One sandbox's macOS rules. `toolchains` is S2.8's `toolchains()` list.
 pub fn mac_rules(sandbox: &Path, home: &Path, toolchains: &[PathBuf], container: &str) -> Policy {
+    mac_rules_with(sandbox, home, toolchains, container, |folder| folder.is_dir())
+}
+
+/// [`mac_rules`] with the look at the disk given: `is_dir` says which socket folders exist.
+fn mac_rules_with(sandbox: &Path, home: &Path, toolchains: &[PathBuf], container: &str, is_dir: impl Fn(&Path) -> bool) -> Policy {
     let mut rw = work_folders(sandbox);
     // S3.11: the shared target only for a sandbox holding a checked worktree (build output is code).
     rw.push(paths::build_folder(sandbox));
@@ -76,13 +135,14 @@ pub fn mac_rules(sandbox: &Path, home: &Path, toolchains: &[PathBuf], container:
     ro.extend(SYSTEM_RO.iter().chain(TOOLCHAINS_RO).map(PathBuf::from));
     ro.extend(HOME_TOOLCHAINS_RO.iter().map(|rel| home.join(rel)));
     let loopback = mac_loopback(WALLED_REACH_EACH_OTHER_WITH_LOOPBACK_CLOSED);
-    Policy {
+    let mut policy = Policy {
         v: POLICY_VERSION,
         container: container.into(),
         rw,
         ro,
-        // ponytail: never a denied home; deny-all already closes what isn't granted.
-        deny: vec![],
+        // Never a denied home: deny-all already closes every file that isn't granted. Only
+        // the folders whose sockets the bare network allow would open.
+        deny: socket_denies(home, is_dir),
         list: vec![],
         egress: true,
         // Seatbelt's ingress is all-or-nothing: allowing it for loopback also lets the local
@@ -94,7 +154,9 @@ pub fn mac_rules(sandbox: &Path, home: &Path, toolchains: &[PathBuf], container:
         env_keep: vec![],
         pidfile: None,
         trace: false,
-    }
+    };
+    keep_grants_open(&mut policy);
+    policy
 }
 
 /// MXC's `seatbelt` block: a pty for nested shells, no keychain, no windows.
@@ -114,19 +176,95 @@ pub fn macos_supported(product_version: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    const SBX: &str = "/Users/p/Library/Application Support/UEFN-Ducky/sandboxes/c1";
+
+    /// A Mac where every socket folder exists.
     fn rules() -> Policy {
-        mac_rules(
-            Path::new("/Users/p/Library/Application Support/UEFN-Ducky/sandboxes/c1"),
-            Path::new("/Users/p"),
-            &[PathBuf::from("/Users/p/.rustup/toolchains/stable")],
-            "ducky-sbx-c1",
-        )
+        rules_at(SBX, &[PathBuf::from("/Users/p/.rustup/toolchains/stable")])
+    }
+
+    fn rules_at(sandbox: &str, toolchains: &[PathBuf]) -> Policy {
+        mac_rules_with(Path::new(sandbox), Path::new("/Users/p"), toolchains, "ducky-sbx-c1", |_| true)
+    }
+
+    /// What MXC's deny closes: a socket at `path` is in a denied folder, in either spelling.
+    fn socket_closed(p: &Policy, path: &str) -> bool {
+        p.deny.iter().any(|deny| real(Path::new(path)).starts_with(real(deny)))
+    }
+
+    #[test]
+    fn sockets_made_outside_are_in_denied_folders() {
+        let p = rules();
+        // E9's socket, the launchd ssh agent, tmux, an editor's IPC, the engines' API sockets.
+        for socket in [
+            "/tmp/dwl-1-e09.sock",
+            "/private/tmp/com.apple.launchd.x/Listeners",
+            "/private/tmp/tmux-501/default",
+            "/var/tmp/x.sock",
+            "/var/folders/ab/cd/T/vscode-ipc-1.sock",
+            "/private/var/folders/ab/cd/T/podman/podman-machine-default-api.sock",
+            "/Users/p/.docker/run/docker.sock",
+            "/Users/p/.colima/default/docker.sock",
+            "/Users/p/.gnupg/S.gpg-agent",
+            "/Users/p/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock",
+            "/Users/p/Library/Containers/com.docker.docker/Data/docker.raw.sock",
+        ] {
+            assert!(socket_closed(&p, socket), "{socket} can be connected to");
+        }
+        // The resolver's socket stays reachable: without it no name lookup works (C8).
+        assert!(!socket_closed(&p, "/private/var/run/mDNSResponder"));
+        assert!(!socket_closed(&p, "/var/run/mDNSResponder"));
+    }
+
+    #[test]
+    fn the_sandboxs_own_sockets_stay_open_and_no_deny_closes_a_grant() {
+        let p = rules();
+        assert!(!socket_closed(&p, &format!("{SBX}/temp/ipc.sock")));
+        assert!(!socket_closed(&p, &format!("{SBX}/work/node_modules/.cache/pipe")));
+        for grant in p.rw.iter().chain(&p.ro) {
+            assert!(!p.deny.iter().any(|deny| real(grant).starts_with(real(deny))), "{grant:?} is under a denied folder");
+        }
+        // The sandbox, a home and its parents are never denied.
+        for open in [SBX, "/Users/p", "/Users", "/private", "/private/var", "/"] {
+            assert!(!p.deny.contains(&PathBuf::from(open)), "{open} is denied");
+        }
+    }
+
+    #[test]
+    fn a_grant_spelled_through_the_var_link_keeps_its_folder_open() {
+        // A sandbox under the temp folder (the live tests' data root), spelled `/var/…`:
+        // the deny on `/private/var/folders` would close it, so that deny alone is dropped.
+        let p = rules_at("/var/folders/ab/cd/T/ducky-walls-live/c1", &[]);
+        assert!(!p.deny.contains(&PathBuf::from("/private/var/folders")));
+        assert!(p.deny.contains(&PathBuf::from("/private/tmp")) && p.deny.contains(&PathBuf::from("/Users/p/.docker/run")));
+        // A PATH folder there (fnm's shims) does the same; one under a home socket folder too.
+        let fnm = rules_at(SBX, &[PathBuf::from("/private/var/folders/ab/cd/T/fnm_multishells/1/bin")]);
+        assert!(!fnm.deny.contains(&PathBuf::from("/private/var/folders")));
+        let lima = rules_at(SBX, &[PathBuf::from("/Users/p/.lima/bin")]);
+        assert!(!lima.deny.contains(&PathBuf::from("/Users/p/.lima")) && lima.deny.contains(&PathBuf::from("/Users/p/.colima")));
+        // A git grant added later (`walls::rules_in`) is kept open the same way.
+        let mut git = rules();
+        git.rw.push("/tmp/repo/.git".into());
+        keep_grants_open(&mut git);
+        assert!(!git.deny.contains(&PathBuf::from("/private/tmp")));
+        assert_eq!(real(Path::new("/tmp")), PathBuf::from("/private/tmp"));
+        assert_eq!(real(Path::new("/etc/hosts")), PathBuf::from("/private/etc/hosts"));
+        assert_eq!(real(Path::new("/tmpfoo/x")), PathBuf::from("/tmpfoo/x"), "a name that only starts like the link");
+    }
+
+    #[test]
+    fn only_socket_folders_that_exist_are_denied() {
+        // A missing folder, or a link to nowhere, is left out: MXC refuses such a path.
+        let home = Path::new("/Users/p");
+        let p = mac_rules_with(Path::new(SBX), home, &[], "c", |folder| folder == Path::new("/private/tmp") || folder == home.join(".gnupg"));
+        assert_eq!(p.deny, [PathBuf::from("/private/tmp"), home.join(".gnupg")]);
+        assert!(mac_rules_with(Path::new(SBX), home, &[], "c", |_| false).deny.is_empty());
     }
 
     #[test]
     fn mac_rules_grant_the_work_folders_and_deny_no_home() {
         let p = rules();
-        let sbx = Path::new("/Users/p/Library/Application Support/UEFN-Ducky/sandboxes/c1");
+        let sbx = Path::new(SBX);
         for sub in ["work", "downloads", "home", "appdata/Local", "appdata/Roaming", "temp"] {
             assert!(p.rw.contains(&sbx.join(sub)), "{sub} not writable");
         }
@@ -134,8 +272,8 @@ mod tests {
         for ro in [sbx.join("logs"), paths::tools_root(), "/Users/p/.rustup/toolchains/stable".into()] {
             assert!(p.ro.contains(&ro), "{ro:?} not readable");
         }
-        assert!(p.deny.is_empty());
         let home = Path::new("/Users/p");
+        assert!(p.deny.iter().all(|deny| !home.starts_with(deny) && !sbx.starts_with(deny)), "the home or the sandbox is denied");
         assert!(p.rw.iter().chain(&p.ro).all(|g| !home.starts_with(g)), "home or a parent of it is granted");
         assert!(p.rw.iter().chain(&p.ro).all(|g| !g.starts_with(home.join(".ssh"))));
         assert!(!p.ro.contains(&home.join(".cargo")));
