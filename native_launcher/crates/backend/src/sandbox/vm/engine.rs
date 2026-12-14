@@ -507,7 +507,7 @@ pub fn set_set_up_hook(hook: SetUpHook) -> bool {
 /// Run `work` to its end on its own small runtime, for at most `limit`. For plain threads
 /// (no runtime entered): the timer is made INSIDE the runtime. Made outside, as an argument
 /// to `block_on`, it panics with "there is no reactor running".
-fn block_limited<T>(limit: Duration, work: impl std::future::Future<Output = T>) -> VmResult<T> {
+pub(super) fn block_limited<T>(limit: Duration, work: impl std::future::Future<Output = T>) -> VmResult<T> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| VmError::Refused {
         reason: format!("no runtime for the VM: {e}"),
         fix: "Try again; if it keeps failing, restart the PC.".into(),

@@ -64,9 +64,14 @@ use guest::{BoxReady, BoxSpec};
 fn safety_keys(os: Os) -> &'static [&'static str] {
     match os {
         Os::MacOs => &["host_blocked", "host_block"],
-        Os::Windows => &["drives_hidden", "host_blocked", "bridges_ready", "bridges_why"],
+        Os::Windows => &["drives_hidden", "host_blocked", "host_block", "bridges_ready", "bridges_why"],
         Os::Linux => &[],
     }
+}
+
+/// Windows' host block again, from a plain thread ([`Vm::host_gate`]).
+fn windows_reblock() -> Value {
+    engine::block_limited(engine::START_LIMIT, windows::block_host_again()).unwrap_or_else(|e| windows::host_status(Err(e.to_string())))
 }
 
 /// `engine::VmEngine` behind the engine interface: state and inventory read without waking
@@ -78,6 +83,9 @@ pub struct Vm {
     os: Os,
     leases: Mutex<(u64, HashMap<u64, (OwnerKey, idle::Hold)>)>,
     safety: Mutex<Map<String, Value>>,
+    /// Asks a machine that has no `host_blocked` answer yet (Windows, left running by an
+    /// earlier run) to block the PC again. None where a start always answers, and in tests.
+    reblock: Option<fn() -> Value>,
     /// Machine starts this run made: the boot key while the engine reports no boot id.
     boots: AtomicU64,
     /// The caps level decided for a boot (`boot_key`).
@@ -89,7 +97,11 @@ pub struct Vm {
 impl Vm {
     pub fn new(engine: Arc<VmEngine>) -> Arc<Vm> {
         let (os, machine) = (engine.os(), engine.machine().to_string());
-        Vm::with_client(engine, os, Arc::new(EngineClient { os, machine }))
+        let mut vm = Vm::with_client(engine, os, Arc::new(EngineClient { os, machine }));
+        if os == Os::Windows {
+            Arc::get_mut(&mut vm).expect("just made").reblock = Some(windows_reblock);
+        }
+        vm
     }
 
     /// A `Vm` whose jobs go to `client` (tests pass a fake).
@@ -99,6 +111,7 @@ impl Vm {
             os,
             leases: Mutex::new((0, HashMap::new())),
             safety: Mutex::new(Map::new()),
+            reblock: None,
             boots: AtomicU64::new(0),
             caps: Mutex::new(None),
             client,
@@ -141,7 +154,23 @@ impl Vm {
     pub fn ready_blocking(&self) -> VmResult<()> {
         self.ensure()?;
         self.block_mac_host();
-        Ok(())
+        self.host_gate()
+    }
+
+    /// A machine that can dial the PC is not ready: `host_blocked` false refuses, with the
+    /// machine's own reason. A machine with no answer yet is asked once (`reblock`).
+    fn host_gate(&self) -> VmResult<()> {
+        let said = |key: &str| self.safety.lock().unwrap_or_else(|p| p.into_inner()).get(key).cloned();
+        if said("host_blocked").is_none() {
+            if let Some(reblock) = self.reblock {
+                self.record_safety(&reblock());
+            }
+        }
+        if said("host_blocked") != Some(Value::Bool(false)) {
+            return Ok(());
+        }
+        let why = said("host_block").and_then(|v| v.as_str().map(String::from)).unwrap_or_else(|| "the PC's addresses are not blocked from the VM".into());
+        Err(VmError::Refused { reason: format!("The sandbox VM is not ready: {why}"), fix: "Try again; if it keeps failing, restart the PC.".into() })
     }
 
     /// The engine's rule for a command: set up or start it when needed (one start for every
@@ -150,7 +179,7 @@ impl Vm {
         if self.ensure()? {
             self.block_mac_host();
         }
-        Ok(())
+        self.host_gate()
     }
 
     fn block_mac_host(&self) {
@@ -208,7 +237,11 @@ impl Vm {
             let answer = block_host().await;
             self.record_safety(&answer);
         }
-        Ok(())
+        // The gate may run Windows' block: off the async worker.
+        let me = Arc::clone(self);
+        tokio::task::spawn_blocking(move || me.host_gate())
+            .await
+            .map_err(|e| VmError::Refused { reason: format!("the VM's host check was interrupted: {e}"), fix: "Try again.".into() })?
     }
 }
 
@@ -1397,6 +1430,31 @@ mod tests {
         let status = mac.status_from(json!({"state": "ready"}));
         assert_eq!(status["host_blocked"], false);
         assert!(status["host_block"].as_str().unwrap().contains("not blocked"));
+    }
+
+    #[tokio::test]
+    async fn a_machine_that_can_dial_the_pc_is_not_ready() {
+        for os in [Os::Windows, Os::MacOs] {
+            let (vm, _fake) = running(os);
+            assert_eq!(vm.wake_for_job(), Ok(()), "no answer yet and nobody to ask: as before");
+            vm.record_safety(&json!({"host_blocked": false, "host_block": "the PC's addresses are not blocked from the VM: 0 of 8 rules are loaded"}));
+            let shared: Box<dyn Engine> = Box::new(Arc::clone(&vm));
+            for refused in [vm.host_gate(), vm.wake_for_job(), shared.run(&OperationKey("gate".into()), &owner(), &podman_job(&["version"])).map(|_| ())] {
+                match refused {
+                    Err(VmError::Refused { reason, .. }) => assert!(reason.contains("not ready") && reason.contains("0 of 8 rules"), "{reason}"),
+                    other => panic!("{os:?}: a job ran in a machine that can dial the PC: {other:?}"),
+                }
+            }
+            vm.record_safety(&json!({"host_blocked": true}));
+            assert_eq!(vm.wake_for_job(), Ok(()));
+        }
+        // Windows, left running by an earlier run: asked once, and its answer decides.
+        let (engine, fake) = engine::tests::engine(Duration::ZERO, Duration::from_secs(10));
+        *fake.state.lock().unwrap() = (true, true);
+        let mut vm = Vm::with_client(engine, Os::Windows, Arc::new(FakeClient::default()));
+        Arc::get_mut(&mut vm).unwrap().reblock = Some(|| json!({"host_blocked": false, "host_block": "nft said no"}));
+        assert!(matches!(vm.wake_for_job(), Err(VmError::Refused { reason, .. }) if reason.contains("nft said no")));
+        assert!(matches!(vm.ready_with(no_block).await, Err(VmError::Refused { .. })));
     }
 
     // ---- the box starter

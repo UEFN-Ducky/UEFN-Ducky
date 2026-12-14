@@ -112,34 +112,84 @@ pub fn drives_hidden(check: &Result<String, String>) -> bool {
     check.as_ref().is_ok_and(|said| said.contains("ducky-one-folder"))
 }
 
+/// The PC's addresses a machine could dial: no loopback, no unspecified.
+fn dialable(pc: &[IpAddr]) -> Vec<&IpAddr> {
+    pc.iter().filter(|addr| !addr.is_loopback() && !addr.is_unspecified()).collect()
+}
+
 /// Root script: an nftables table that rejects the WSL gateway (but its DNS) and each of the
 /// PC's own addresses, for the machine and its containers. Rebuilt on every run (it does not
-/// survive a machine restart). Prints `ducky-host-blocked` when in place.
+/// survive a machine restart). The whole table goes to `nft -f` as one file: every rule
+/// loads or none does, and nft names the line it refused. Then the rules are read back:
+/// prints `ducky-host-rules:<loaded>:<wanted>`. The chains are `ducky_out` and `ducky_fwd`:
+/// `fwd` alone is a word of nft's own (1.1.6 answers "syntax error, unexpected fwd"), which
+/// stopped the old script after its first chain.
 pub fn host_block_script(pc: &[IpAddr]) -> String {
-    let mut v4: Vec<String> = Vec::new();
-    let mut v6: Vec<String> = Vec::new();
-    for addr in pc.iter().filter(|addr| !addr.is_loopback() && !addr.is_unspecified()) {
-        match addr {
-            IpAddr::V4(a) => v4.push(a.to_string()),
-            IpAddr::V6(a) => v6.push(a.to_string()),
-        }
+    let rules: Vec<String> = dialable(pc)
+        .into_iter()
+        .map(|addr| match addr {
+            IpAddr::V4(a) => format!("'ip daddr {a} reject'"),
+            IpAddr::V6(a) => format!("'ip6 daddr {a} reject'"),
+        })
+        .collect();
+    let own = if rules.is_empty() { String::new() } else { format!("printf '%s\\n' {}; ", rules.join(" ")) };
+    format!(
+        "gw=$(ip -4 route show default | awk '{{print $3; exit}}'); \
+         rules() {{ if [ -n \"$gw\" ]; then printf '%s\\n' \"ip daddr $gw meta l4proto {{ tcp, udp }} th dport 53 accept\" \"ip daddr $gw reject\"; fi; {own}}}; \
+         {{ printf '%s\\n' 'table inet ducky_host' 'delete table inet ducky_host' 'table inet ducky_host {{' 'chain ducky_out {{' 'type filter hook output priority 0; policy accept;'; rules; \
+         printf '%s\\n' '}}' 'chain ducky_fwd {{' 'type filter hook forward priority 0; policy accept;'; rules; printf '%s\\n' '}}' '}}'; }} | nft -f - || exit 1; \
+         echo \"ducky-host-rules:$(nft list table inet ducky_host | grep -c daddr):$(( $(rules | wc -l) * 2 ))\""
+    )
+}
+
+/// `(loaded, wanted)` from what [`host_block_script`] printed.
+pub fn host_rules(said: &str) -> Option<(usize, usize)> {
+    let (loaded, wanted) = said.lines().find_map(|line| line.trim().strip_prefix("ducky-host-rules:"))?.split_once(':')?;
+    Some((loaded.trim().parse().ok()?, wanted.trim().parse().ok()?))
+}
+
+/// Load the block and read it back: Ok(the rule count) only when every rule is in the
+/// machine. A table with an empty chain is not a block.
+async fn block_host(machine: &impl Machine, pc: &[IpAddr]) -> Result<usize, String> {
+    let own = dialable(pc).len();
+    if own == 0 {
+        return Err("Windows listed none of the PC's own addresses".into());
     }
-    let mut rules = String::from(
-        "set -e; gw=$(ip -4 route show default | awk '{print $3; exit}'); nft delete table inet ducky_host 2>/dev/null || true; \
-         nft add table inet ducky_host; \
-         nft add chain inet ducky_host out '{ type filter hook output priority 0; }'; \
-         nft add chain inet ducky_host fwd '{ type filter hook forward priority 0; }'; \
-         for c in out fwd; do if [ -n \"$gw\" ]; then nft add rule inet ducky_host $c ip daddr $gw meta l4proto '{ tcp, udp }' th dport 53 accept; \
-         nft add rule inet ducky_host $c ip daddr $gw reject; fi; ",
-    );
-    for a in &v4 {
-        rules.push_str(&format!("nft add rule inet ducky_host $c ip daddr {a} reject; "));
+    let said = machine.sh(true, &host_block_script(pc)).await?;
+    match host_rules(&said) {
+        Some((loaded, wanted)) if loaded == wanted && loaded >= 2 * own => Ok(loaded),
+        Some((loaded, wanted)) => Err(format!("{loaded} of {wanted} rules are loaded ({own} addresses, two chains)")),
+        None => Err(format!("the rules could not be read back ({})", said.trim())),
     }
-    for a in &v6 {
-        rules.push_str(&format!("nft add rule inet ducky_host $c ip6 daddr {a} reject; "));
+}
+
+/// The VM status fields for one apply: `host_blocked` and why. A failure is never silent.
+pub fn host_status(applied: Result<usize, String>) -> Value {
+    match applied {
+        Ok(count) => json!({"host_blocked": true, "host_block": format!("{count} rules reject the gateway and the PC's own addresses")}),
+        Err(error) => json!({"host_blocked": false, "host_block": format!("the PC's addresses are not blocked from the VM: {error}")}),
     }
-    rules.push_str("done; echo ducky-host-blocked");
-    rules
+}
+
+/// [`block_host`]; a machine it can't block is stopped (closed, not open): nothing runs in a
+/// machine that can dial the PC.
+async fn blocked_or_stopped(podman: &Podman) -> Value {
+    let host = host_status(block_host(podman, &pc_addresses().await).await);
+    if host["host_blocked"] != true {
+        let _ = tokio::fs::remove_file(data_dir().join(READY)).await;
+        let _ = podman.run(&podman.machine("stop"), 180).await;
+    }
+    host
+}
+
+/// The block again, for a machine an earlier run left running: its rules are only as good as
+/// that run's.
+pub async fn block_host_again() -> Value {
+    let _held = LOCK.lock().await;
+    match existing().await {
+        Some(podman) => blocked_or_stopped(&podman).await,
+        None => host_status(Err("Ducky's Podman machine is not set up yet".into())),
+    }
 }
 
 /// The PC's own addresses (every adapter, the WSL one included).
@@ -369,7 +419,7 @@ pub const PROBE_NETWORK: &str = "ducky-probe";
 /// so Ducky drops whatever is routed between two Podman bridges in the rootless network
 /// namespace. Traffic inside one bridge is switched, not routed, and stays. Prints
 /// `ducky-bridges-isolated` when in place.
-pub const BETWEEN_BRIDGES_SCRIPT: &str = "podman unshare --rootless-netns sh -c \"nft delete table inet ducky_bridges 2>/dev/null; nft add table inet ducky_bridges && nft add chain inet ducky_bridges fwd '{ type filter hook forward priority -10; policy accept; }' && nft add rule inet ducky_bridges fwd iifname 'podman*' oifname 'podman*' drop && echo ducky-bridges-isolated\"";
+pub const BETWEEN_BRIDGES_SCRIPT: &str = "podman unshare --rootless-netns sh -c \"nft delete table inet ducky_bridges 2>/dev/null; nft add table inet ducky_bridges && nft add chain inet ducky_bridges ducky_fwd '{ type filter hook forward priority -10; policy accept; }' && nft add rule inet ducky_bridges ducky_fwd iifname 'podman*' oifname 'podman*' drop && echo ducky-bridges-isolated\"";
 
 /// S6.2d: on a kernel without a fib module, run Podman without its firewall, prove a
 /// network can be made, and put Ducky's between-bridges drop in place. Any step failing
@@ -464,7 +514,8 @@ pub const LIMITS_NOTE: &str = "Windows holds this machine's CPU and memory (WSL 
 /// hidden once, bridge modules loaded and host addresses rejected every time, the engine
 /// checked (hand-started once when another distro holds the session). Answers like
 /// `runtimes::setup` plus `drives_hidden`, `host_blocked`, `bridges_ready`; without WSL 2 it
-/// answers S8.5's reason and tries nothing. Only Ducky's own machine is touched.
+/// answers S8.5's reason and tries nothing. A machine whose host block is not in place is
+/// stopped and the answer is not ok. Only Ducky's own machine is touched.
 pub async fn ensure_ready() -> Value {
     let _held = LOCK.lock().await;
     let wsl_state = wsl::state().await;
@@ -501,7 +552,14 @@ pub async fn ensure_ready() -> Value {
     };
     let fib = podman.sh(true, &fib_script()).await;
     let (mut bridges, mut bridges_why) = bridges_from(&fib);
-    let blocked = podman.sh(true, &host_block_script(&pc_addresses().await)).await.is_ok_and(|said| said.contains("ducky-host-blocked"));
+    let host = blocked_or_stopped(&podman).await;
+    if host["host_blocked"] != true {
+        return json!({
+            "ok": false, "runtime": "podman", "machine": podman.name, "drives_hidden": hidden,
+            "host_blocked": false, "host_block": host["host_block"],
+            "error": format!("Ducky's Linux VM was stopped: {}.", host["host_block"].as_str().unwrap_or_default()),
+        });
+    }
     if let Err(answer) = engine_up(&podman).await {
         return json!({"ok": false, "runtime": "podman", "machine": podman.name, "error": answer});
     }
@@ -517,7 +575,7 @@ pub async fn ensure_ready() -> Value {
     let _ = tokio::fs::write(data.join(READY), &podman.name).await;
     json!({
         "ok": true, "runtime": "podman", "path": podman.exe.to_string_lossy(), "version": wsl::PODMAN_VERSION,
-        "machine": podman.name, "drives_hidden": hidden, "host_blocked": blocked,
+        "machine": podman.name, "drives_hidden": hidden, "host_blocked": true, "host_block": host["host_block"],
         "bridges_ready": bridges, "bridges_why": bridges_why, "limits": LIMITS_NOTE, "already": made,
         "registries": registries,
         "ceiling": {"memory_mb": ceiling.memory_mb, "cpus": ceiling.cpus, "from_wslconfig": ceiling.from_wslconfig},
@@ -637,11 +695,49 @@ mod tests {
     fn host_addresses_are_rejected() {
         let pc: Vec<IpAddr> = ["192.168.86.231", "172.27.240.1", "127.0.0.1", "0.0.0.0", "fd00::5"].iter().map(|a| a.parse().unwrap()).collect();
         let script = host_block_script(&pc);
-        assert!(script.contains("ip daddr 192.168.86.231 reject") && script.contains("ip daddr 172.27.240.1 reject"));
-        assert!(script.contains("ip6 daddr fd00::5 reject"));
-        assert!(script.contains("ip daddr $gw reject") && script.contains("th dport 53 accept"));
+        for rule in ["'ip daddr 192.168.86.231 reject'", "'ip daddr 172.27.240.1 reject'", "'ip6 daddr fd00::5 reject'", "\"ip daddr $gw reject\"", "th dport 53 accept"] {
+            assert!(script.contains(rule), "{rule}");
+        }
         assert!(!script.contains("127.0.0.1") && !script.contains("0.0.0.0"));
-        assert!(script.contains("hook output") && script.contains("hook forward") && script.ends_with("echo ducky-host-blocked"));
+        // Both chains get the same rules, loaded as one file (all or none), then read back.
+        assert!(script.contains("'chain ducky_out {' 'type filter hook output") && script.contains("'chain ducky_fwd {' 'type filter hook forward"));
+        // `fwd` is nft's own word: a chain of that name is a syntax error (the old script's stop).
+        for script in [script.as_str(), BETWEEN_BRIDGES_SCRIPT] {
+            assert!(!script.contains("chain fwd") && !script.contains(" fwd "), "{script}");
+        }
+        assert_eq!(script.matches("; rules; ").count(), 2, "{script}");
+        assert!(script.contains("| nft -f - || exit 1") && script.contains("grep -c daddr") && !script.contains('\n'));
+        assert_eq!(script.matches('{').count(), script.matches('}').count());
+    }
+
+    #[tokio::test]
+    async fn an_empty_chain_is_not_a_block() {
+        let pc: Vec<IpAddr> = ["192.168.86.231", "172.27.240.1", "127.0.0.1"].iter().map(|a| a.parse().unwrap()).collect();
+        let says = |said: Result<&'static str, &'static str>| Fake::new(vec![Ok("up".into())], said.map(String::from).map_err(String::from));
+        // Two addresses and the gateway's two rules, in two chains.
+        assert_eq!(block_host(&says(Ok("ducky-host-rules:8:8\n")), &pc).await, Ok(8));
+        assert_eq!(block_host(&says(Ok("ducky-host-rules:4:4\n")), &pc).await, Ok(4), "no gateway: the addresses alone");
+        for (said, why) in [
+            (Ok("ducky-host-rules:0:8\n"), "0 of 8 rules"),
+            (Ok("ducky-host-rules:4:8\n"), "4 of 8 rules"),
+            (Ok("ducky-host-rules:2:2\n"), "2 of 2 rules"),
+            (Ok(""), "could not be read back"),
+            (Err("podman machine ssh: /dev/stdin:6:1-28: Error: Could not process rule"), "/dev/stdin:6"),
+        ] {
+            let answer = host_status(block_host(&says(said), &pc).await);
+            assert_eq!(answer["host_blocked"], false, "{said:?}");
+            assert!(answer["host_block"].as_str().unwrap().contains(why), "{answer}");
+        }
+        // No address listed: nothing is sent and it is not a block.
+        let silent = says(Ok("ducky-host-rules:4:4\n"));
+        assert!(block_host(&silent, &["127.0.0.1".parse().unwrap()]).await.unwrap_err().contains("none of the PC's own addresses"));
+        assert!(silent.scripts().is_empty());
+        assert_eq!(host_status(Ok(8))["host_blocked"], true);
+        // ensure_ready answers before the engine is brought up, and never ok.
+        let source = include_str!("windows.rs");
+        let body = &source[source.find("pub async fn ensure_ready").unwrap()..];
+        let refused = body.find("if host[\"host_blocked\"] != true").unwrap();
+        assert!(refused < body.find("engine_up(&podman)").unwrap() && body[refused..].find("\"ok\": false").unwrap() < 200);
     }
 
     #[test]
