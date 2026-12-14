@@ -966,6 +966,16 @@ impl VmEngine {
         self.idle.hold()
     }
 
+    /// Keep the machine running until `until`, or until [`VmEngine::end_lease`] gives `id` back.
+    pub fn lease(&self, id: u64, until: Instant) {
+        self.idle.lease(id, until);
+    }
+
+    /// Give lease `id` back at `now`; false when it had run out.
+    pub fn end_lease(&self, id: u64, now: Instant) -> bool {
+        self.idle.end_lease(id, now)
+    }
+
     fn finish(&self, w: &mut Work, last: VmResult<()>) {
         self.set_progress("");
         w.job = None;

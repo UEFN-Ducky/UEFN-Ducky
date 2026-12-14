@@ -513,12 +513,21 @@ fn check_reads_keep_asleep(e: &dyn Engine) -> Result<(), String> {
     }
 }
 
-/// After the last lease is released the guest goes to sleep within `idle`.
+/// What the product needs on top of its idle time before the guest reads as asleep: its
+/// watch looks every `vm::idle::LOOK_EVERY`, then asks `podman ps` and stops the machine
+/// (S1.3 saw a stop take up to a minute). The idle time itself is a floor, never a ceiling.
+const STOP_SLACK: Duration = Duration::from_secs(60);
+
+fn sleep_limit(idle: Duration) -> Duration {
+    idle + vm::idle::LOOK_EVERY + STOP_SLACK
+}
+
+/// After the last lease is released the guest goes to sleep within `idle` (plus [`sleep_limit`]'s room).
 fn check_idle_shutdown(o: &Owned, idle: Duration) -> Result<String, String> {
     ok_out(o.in_box("wake", &[], &["true"], JOB))?;
     let lease = o.engine.acquire_lease(&o.owner, Duration::from_secs(30)).map_err(|e| format!("Services::acquire_lease: {e}"))?;
     o.engine.release_lease(&lease).map_err(|e| format!("Services::release_lease: {e}"))?;
-    let took = wait_for_sleep(o.engine.as_ref(), idle)?;
+    let took = wait_for_sleep(o.engine.as_ref(), sleep_limit(idle))?;
     check_reads_keep_asleep(o.engine.as_ref())?;
     Ok(format!("asleep {took:?} after the lease was released"))
 }
@@ -531,7 +540,7 @@ fn check_stale_lease(o: &Owned, idle: Duration) -> Result<String, String> {
     if lease.owner != o.owner {
         return Err(format!("the lease went to {:?}", lease.owner));
     }
-    let slept = wait_for_sleep(o.engine.as_ref(), ttl + idle).map_err(|e| format!("{e}: an abandoned lease must run out (Services::acquire_lease's ttl)"));
+    let slept = wait_for_sleep(o.engine.as_ref(), ttl + sleep_limit(idle)).map_err(|e| format!("{e}: an abandoned lease must run out (Services::acquire_lease's ttl)"));
     let _ = o.engine.release_lease(&lease); // stale by now, or still held after a failure
     Ok(format!("asleep {:?} after an abandoned {ttl:?} lease", slept?))
 }

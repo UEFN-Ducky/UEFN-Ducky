@@ -50,7 +50,7 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 
@@ -83,7 +83,8 @@ fn windows_reblock() -> Value {
 pub struct Vm {
     engine: Arc<VmEngine>,
     os: Os,
-    leases: Mutex<(u64, HashMap<u64, (OwnerKey, idle::Hold)>)>,
+    /// The last lease id, and each running lease's owner and end.
+    leases: Mutex<(u64, HashMap<u64, (OwnerKey, Instant)>)>,
     safety: Mutex<Map<String, Value>>,
     /// Asks a machine that has no `host_blocked` answer yet (Windows, left running by an
     /// earlier run) to block the PC again. None where a start always answers, and in tests.
@@ -290,24 +291,33 @@ impl Storage for Vm {
 }
 
 impl Services for Vm {
-    /// Keep the machine up for `owner` until the lease is released. Starts nothing.
-    // ponytail: ttl is not enforced; a lease ends on release. Add an expiry sweep if a holder can vanish without releasing.
+    /// Keep the machine up for `owner` until the lease is released or `ttl` has passed,
+    /// whichever comes first: a holder that went away can't keep the machine up. The idle
+    /// time counts from the lease's end. Starts nothing.
+    // ponytail: no renewal; a holder that needs longer takes a new lease before this one ends.
     fn acquire_lease(&self, owner: &OwnerKey, ttl: Duration) -> VmResult<Lease> {
+        let now = Instant::now();
         let mut leases = self.leases.lock().unwrap_or_else(|p| p.into_inner());
+        leases.1.retain(|_, (_, until)| *until > now);
         leases.0 += 1;
         let id = leases.0;
-        leases.1.insert(id, (owner.clone(), self.engine.hold()));
+        leases.1.insert(id, (owner.clone(), now + ttl));
+        self.engine.lease(id, now + ttl);
         Ok(Lease { owner: owner.clone(), generation: Generation(id), ttl })
     }
 
-    /// Release one lease; others stay. A released or unknown lease is refused (stale id).
+    /// Release one lease; others stay. A released, run-out or unknown lease is refused (stale id).
     fn release_lease(&self, lease: &Lease) -> VmResult<()> {
+        let now = Instant::now();
+        let id = lease.generation.0;
         let mut leases = self.leases.lock().unwrap_or_else(|p| p.into_inner());
-        match leases.1.get(&lease.generation.0) {
-            None => Err(VmError::NotFound { name: format!("lease {}", lease.generation.0) }),
+        leases.1.retain(|_, (_, until)| *until > now);
+        match leases.1.get(&id) {
+            None => Err(VmError::NotFound { name: format!("lease {id}") }),
             Some((owner, _)) if *owner != lease.owner => Err(VmError::NotOwner),
             Some(_) => {
-                leases.1.remove(&lease.generation.0);
+                leases.1.remove(&id);
+                self.engine.end_lease(id, now);
                 Ok(())
             }
         }
@@ -1411,8 +1421,9 @@ mod tests {
     async fn two_leases_share_one_start_and_closing_one_keeps_the_other() {
         let (vm, fake) = running(Os::Windows);
         assert_eq!(vm.ready_with(no_block).await, Ok(()));
-        let a = vm.acquire_lease(&owner(), Duration::from_secs(60)).unwrap();
-        let b = vm.acquire_lease(&OwnerKey::new("chat-2", "box-2"), Duration::from_secs(60)).unwrap();
+        let day = Duration::from_secs(24 * 3600);
+        let a = vm.acquire_lease(&owner(), day).unwrap();
+        let b = vm.acquire_lease(&OwnerKey::new("chat-2", "box-2"), day).unwrap();
         assert_ne!(a.generation, b.generation);
         let much_later = || Instant::now() + Duration::from_secs(7200);
         vm.release_lease(&a).unwrap();
@@ -1420,6 +1431,30 @@ mod tests {
         vm.release_lease(&b).unwrap();
         assert!(vm.engine().stop_if_idle(much_later()));
         assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_lease_runs_out_and_the_idle_machine_is_stopped_once() {
+        let (vm, fake) = running(Os::Windows);
+        assert_eq!(vm.ready_with(no_block).await, Ok(()));
+        let after = |secs: u64| Instant::now() + Duration::from_secs(secs);
+        // No lease at all: the idle time (10 minutes) stops it, once.
+        assert!(!vm.engine().stop_if_idle(after(599)));
+        assert!(vm.engine().stop_if_idle(after(601)));
+        assert!(!vm.engine().stop_if_idle(after(1300)), "already stopped");
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
+        // Woken again; its holder takes a 5 s lease and goes away without giving it back.
+        *fake.state.lock().unwrap() = (true, true);
+        assert_eq!(vm.ready_with(no_block).await, Ok(()));
+        let lease = vm.acquire_lease(&owner(), Duration::from_secs(5)).unwrap();
+        assert!(!vm.engine().stop_if_idle(after(4)), "an active lease keeps the machine");
+        assert!(!vm.engine().stop_if_idle(after(5 + 598)), "idle counts from the lease's end");
+        assert!(vm.engine().stop_if_idle(after(5 + 602)), "the lease ran out by itself");
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 2);
+        assert_eq!(vm.release_lease(&lease), Ok(()), "still inside its 5 s on the real clock");
+        // A lease that ran out is a stale id for its late holder.
+        let gone = vm.acquire_lease(&owner(), Duration::ZERO).unwrap();
+        assert_eq!(vm.release_lease(&gone), Err(VmError::NotFound { name: format!("lease {}", gone.generation.0) }));
     }
 
     #[test]

@@ -1,9 +1,11 @@
 //! When Ducky's VM machine may stop: holds keep it up (every box terminal, app, MCP
 //! session, git, image, stack or cluster command takes one while it runs), the idle time
 //! from Settings with none stops it unless a container is working, and the app's shutdown
-//! stops it too. A machine an earlier run left up gets the same timer. The clock is passed
-//! in, so tests never sleep minutes.
+//! stops it too. A machine an earlier run left up gets the same timer. A lease is a hold
+//! with an end: it runs out by itself, so a holder that went away can't keep the machine up.
+//! The clock is passed in, so tests never sleep minutes.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,6 +27,22 @@ struct Clock {
     /// This run started or used the machine and has not stopped it since.
     used: bool,
     after: Duration,
+    /// Leases by id, each with the time it runs out.
+    leases: HashMap<u64, Instant>,
+}
+
+impl Clock {
+    /// Drop the leases that ran out by `now`; each counts as a use until its own end.
+    fn expire(&mut self, now: Instant) {
+        let Clock { leases, last_used, .. } = self;
+        leases.retain(|_, until| {
+            let live = *until > now;
+            if !live {
+                *last_used = (*last_used).max(*until);
+            }
+            live
+        });
+    }
 }
 
 pub struct Idle {
@@ -33,7 +51,7 @@ pub struct Idle {
 
 impl Idle {
     pub fn new(after: Duration) -> Idle {
-        Idle { clock: Mutex::new(Clock { holds: 0, last_used: Instant::now(), used: false, after }) }
+        Idle { clock: Mutex::new(Clock { holds: 0, last_used: Instant::now(), used: false, after, leases: HashMap::new() }) }
     }
 
     pub fn set_after(&self, after: Duration) {
@@ -57,17 +75,38 @@ impl Idle {
         Hold(Arc::clone(self))
     }
 
+    /// Keep the machine up until `until` or [`Idle::end_lease`], whichever comes first.
+    pub fn lease(&self, id: u64, until: Instant) {
+        self.with(|c| c.leases.insert(id, until));
+    }
+
+    /// Give lease `id` back at `now`: idle counts from here. False when it had run out.
+    pub fn end_lease(&self, id: u64, now: Instant) -> bool {
+        self.with(|c| {
+            c.expire(now);
+            let live = c.leases.remove(&id).is_some();
+            if live {
+                c.last_used = c.last_used.max(now);
+            }
+            live
+        })
+    }
+
     pub fn holds(&self) -> usize {
-        self.with(|c| c.holds)
+        self.with(|c| c.holds + c.leases.len())
     }
 
     pub fn used(&self) -> bool {
         self.with(|c| c.used)
     }
 
-    /// Nobody holds a machine this run used, and the last use is `after` old.
+    /// Nobody holds a machine this run used (no hold, no lease still running), and the last
+    /// use is `after` old.
     pub fn due(&self, now: Instant) -> bool {
-        self.with(|c| c.used && c.holds == 0 && now.saturating_duration_since(c.last_used) >= c.after)
+        self.with(|c| {
+            c.expire(now);
+            c.used && c.holds == 0 && c.leases.is_empty() && now.saturating_duration_since(c.last_used) >= c.after
+        })
     }
 
     pub fn mark_stopped(&self) {
@@ -185,6 +224,33 @@ mod tests {
         assert!(idle.due(dropped + Duration::from_secs(600)));
         idle.mark_stopped();
         assert!(!idle.due(dropped + Duration::from_secs(6000)));
+    }
+
+    #[test]
+    fn a_lease_runs_out_by_itself_and_idle_counts_from_its_end() {
+        let idle = Arc::new(Idle::new(Duration::from_secs(600)));
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        idle.touch(t0);
+        // Abandoned: nobody gives it back. It holds for its 30 s, then idle counts from there.
+        idle.lease(1, at(30));
+        assert!(!idle.due(at(29)), "an active lease keeps the machine");
+        assert_eq!(idle.holds(), 1);
+        assert!(!idle.due(at(30 + 599)), "idle counts from the lease's end, not its start");
+        assert!(idle.due(at(30 + 600)));
+        assert_eq!(idle.holds(), 0);
+        assert!(!idle.end_lease(1, at(700)), "it had run out");
+        // Given back early: idle counts from the release.
+        idle.lease(2, at(5000));
+        assert!(!idle.due(at(4000)));
+        assert!(idle.end_lease(2, at(4000)));
+        assert!(!idle.due(at(4000 + 599)));
+        assert!(idle.due(at(4000 + 600)));
+        // A longer lease outlasts a shorter one.
+        idle.lease(3, at(6000));
+        idle.lease(4, at(9000));
+        assert!(!idle.due(at(6000 + 600)), "the other lease still runs");
+        assert!(idle.due(at(9000 + 600)));
     }
 
     #[test]
