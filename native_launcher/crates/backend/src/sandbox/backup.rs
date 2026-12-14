@@ -257,7 +257,8 @@ struct Sink<'a> {
 impl Write for Sink<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.cancel.load(Ordering::Relaxed) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            // never ErrorKind::Interrupted: write_all and io::copy retry that kind forever
+            return Err(io::Error::other("cancelled"));
         }
         if self.bytes + buf.len() as u64 > self.limit {
             return Err(io::Error::other(format!("the archive is bigger than the {} byte limit", self.limit)));
@@ -380,7 +381,8 @@ struct CancelReader<'a, R> {
 impl<R: Read> Read for CancelReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.cancel.load(Ordering::Relaxed) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            // never ErrorKind::Interrupted: io::copy and read_to_end retry that kind forever
+            return Err(io::Error::other("cancelled"));
         }
         self.inner.read(buf)
     }
