@@ -503,6 +503,17 @@ pub fn set_set_up_hook(hook: SetUpHook) -> bool {
     SET_UP_HOOK.set(hook).is_ok()
 }
 
+/// Run `work` to its end on its own small runtime, for at most `limit`. For plain threads
+/// (no runtime entered): the timer is made INSIDE the runtime. Made outside, as an argument
+/// to `block_on`, it panics with "there is no reactor running".
+fn block_limited<T>(limit: Duration, work: impl std::future::Future<Output = T>) -> VmResult<T> {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| VmError::Refused {
+        reason: format!("no runtime for the VM: {e}"),
+        fix: "Try again; if it keeps failing, restart the PC.".into(),
+    })?;
+    rt.block_on(async { tokio::time::timeout(limit, work).await }).map_err(|_| VmError::TimedOut { after: limit })
+}
+
 pub struct PodmanDriver {
     pub os: Os,
     pub paths: Paths,
@@ -542,10 +553,7 @@ impl PodmanDriver {
     /// runtime: the driver is called from plain threads.
     fn windows_ready(&self) -> VmResult<()> {
         let refused = |reason: String| VmError::Refused { reason, fix: "Try again; if it keeps failing, restart the PC.".into() };
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| refused(format!("no runtime for the VM: {e}")))?;
-        let Ok(answer) = rt.block_on(tokio::time::timeout(SETUP_LIMIT, super::windows::ensure_ready())) else {
-            return Err(VmError::TimedOut { after: SETUP_LIMIT });
-        };
+        let answer = block_limited(SETUP_LIMIT, super::windows::ensure_ready())?;
         // The VM status shows Windows' safety flags (drives hidden, host blocked, bridges), ready or not.
         super::record_safety(&answer);
         match answer["ok"] == true {
@@ -1124,6 +1132,24 @@ pub fn started() -> Option<&'static Arc<VmEngine>> {
 pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn the_ready_threads_wait_needs_no_runtime() {
+        // As the `sandbox-vm-ready` thread runs it: a plain thread, no Tokio runtime entered.
+        let done = std::thread::spawn(|| {
+            assert!(tokio::runtime::Handle::try_current().is_err(), "this thread has no runtime");
+            block_limited(Duration::from_secs(5), async {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                7
+            })
+        })
+        .join()
+        .expect("the wait panicked on a thread with no runtime");
+        assert_eq!(done.ok(), Some(7));
+        let late = std::thread::spawn(|| block_limited(Duration::from_millis(20), std::future::pending::<()>())).join().expect("no panic");
+        assert!(matches!(late, Err(VmError::TimedOut { after }) if after == Duration::from_millis(20)), "a wait past its limit is TimedOut");
+        assert!(include_str!("engine.rs").contains("let answer = block_limited(SETUP_LIMIT, super::windows::ensure_ready())?;"), "windows_ready waits through block_limited");
+    }
 
     fn paths() -> Paths {
         Paths { tools_root: PathBuf::from("/d/tools/sandbox"), app_data: PathBuf::from("/d/data"), lima_home: PathBuf::from("/u/.ducky-lima") }
