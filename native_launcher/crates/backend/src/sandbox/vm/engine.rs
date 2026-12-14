@@ -424,7 +424,8 @@ pub trait Driver: Send + Sync {
     fn stop(&self) -> VmResult<()>;
     /// `podman ps --format json`: the running containers.
     fn containers(&self) -> VmResult<String>;
-    /// Ducky's Podman or Lima folder exists. A file check: never runs a program.
+    /// Ducky's Podman or Lima folder exists; on Linux, where the engine is the PC's own Podman,
+    /// `podman` is on PATH. A file check: never runs a program.
     fn set_up_before(&self) -> bool;
     /// The pinned engine client and the machine as `upgrade::switch` drives it; None where
     /// there is no client to move (Linux, macOS, or the pin not unpacked yet).
@@ -740,10 +741,18 @@ impl Driver for PodmanDriver {
             // `windows.rs`'s marker that its machine was made: a stat, no process.
             Os::Windows => super::windows::machine_exists(),
             Os::MacOs => self.paths.lima_home.join(&self.machine).is_dir(),
-            // Rootless Podman has no machine to leave running.
-            Os::Linux => false,
+            // No machine and no folder of Ducky's: the engine is there when Podman is. A fresh
+            // process (after a restart, `sandbox-check`) knows it without having used it.
+            // ponytail: not cached: a few stats, and a Podman installed later is seen at once.
+            Os::Linux => linux_engine_on(std::env::var_os("PATH").as_deref()),
         }
     }
+}
+
+/// Linux: whether the engine (the PC's own `podman`) is on `path`, a PATH value. Only looks
+/// at files; whether it runs rootless is [`Driver::probe`]'s to say, with the fix.
+pub fn linux_engine_on(path: Option<&std::ffi::OsStr>) -> bool {
+    crate::sandbox::walls::bwrap::program_on_path("podman", path)
 }
 
 /// Ducky's Windows machine as `upgrade::switch` drives it.
@@ -1055,7 +1064,8 @@ impl VmEngine {
     }
 
     /// A machine an earlier run left running gets the idle timer. Only when Ducky's Podman or
-    /// Lima folder exists: a PC that never used the VM runs nothing.
+    /// Lima folder exists: a PC that never used the VM runs nothing. (Linux has no machine:
+    /// `idle::check_left_running_soon` doesn't ask there.)
     pub fn check_left_running(&self, now: Instant) -> bool {
         if !self.driver.set_up_before() || self.machine_state() != MachineState::Ready {
             return false;
@@ -1245,6 +1255,39 @@ pub(crate) mod tests {
         assert!(recorded > body.find("super::windows::ensure_ready()").expect("Windows' ensure_ready"));
         assert!(recorded < body.find("match answer").expect("the match on the answer"), "before ok and refusal split");
         assert_eq!(body.matches("ensure_ready()").count(), 1, "no extra start");
+    }
+
+    #[test]
+    fn on_linux_the_engine_is_known_when_podman_is_on_path() {
+        let dir = std::env::temp_dir().join(format!("ducky-engine-path-{}", std::process::id()));
+        let (bin, empty) = (dir.join("bin"), dir.join("empty"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(!linux_engine_on(Some(bin.as_os_str())), "no podman there yet");
+        std::fs::write(bin.join("podman"), "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert!(!linux_engine_on(Some(bin.as_os_str())), "a file that can't run is no engine");
+            std::fs::set_permissions(bin.join("podman"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // Known from the files alone, anywhere on PATH: nothing ran, this process never used it.
+        let both = std::env::join_paths([&empty, &bin]).unwrap();
+        assert!(linux_engine_on(Some(both.as_os_str())));
+        // No Podman: not known, and the state keeps the reason and the fix callers show.
+        assert!(!linux_engine_on(Some(empty.as_os_str())));
+        assert!(!linux_engine_on(None));
+        assert!(matches!(state_from(Os::Linux, "x", &Probes::default()), MachineState::Cannot { reason, .. } if reason == "podman is not installed"));
+        // The Linux driver answers with that lookup on this process's PATH.
+        let mut p = paths();
+        assert_eq!(PodmanDriver::new(Os::Linux, p.clone()).set_up_before(), linux_engine_on(std::env::var_os("PATH").as_deref()));
+        // macOS is unchanged: its machine's folder under LIMA_HOME, whatever is on PATH.
+        p.lima_home = dir.join("lima");
+        let mac = PodmanDriver::new(Os::MacOs, p.clone());
+        assert!(!mac.set_up_before());
+        std::fs::create_dir_all(p.lima_home.join(&mac.machine)).unwrap();
+        assert!(mac.set_up_before());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

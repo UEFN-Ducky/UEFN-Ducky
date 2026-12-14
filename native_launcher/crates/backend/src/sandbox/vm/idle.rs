@@ -116,12 +116,14 @@ pub fn apply_setting(after: Duration) {
 }
 
 /// At start-up: 60 s later, if Ducky's Podman or Lima folder exists, a machine an earlier
-/// run left running gets the idle timer. A PC that never used the VM runs no program.
+/// run left running gets the idle timer. A PC that never used the VM runs no program; nor
+/// does Linux, which has no machine to leave running.
 #[allow(clippy::disallowed_methods)] // the sleep is on its own thread
 pub fn check_left_running_soon() {
     let _ = std::thread::Builder::new().name("sandbox-vm-left-running".into()).spawn(|| {
         std::thread::sleep(LEFT_RUNNING_AFTER);
-        if PodmanDriver::for_this_ducky().set_up_before() {
+        let driver = PodmanDriver::for_this_ducky();
+        if driver.os != engine::Os::Linux && driver.set_up_before() {
             engine::global().check_left_running(Instant::now());
         }
     });
@@ -141,9 +143,9 @@ fn state_name(state: &EngineState) -> &'static str {
 
 /// `sandbox_vm` for `ducky_health_snapshot` and the VM status: `{state, containers,
 /// progress, engine_update}` (`engine_update`: why a new engine client waits). Starts
-/// nothing; on a PC that never set the VM up it runs no program at all.
+/// nothing; on a PC that never set the VM up it runs no program at all. Linux has nothing to
+/// set up: with `podman` on PATH the state is its own (`podman --version`, `podman info`).
 pub fn health_snapshot() -> Value {
-    // ponytail: Linux has no machine folder, so it reads not_set_up until this run used Podman.
     let engine = engine::started().or_else(|| PodmanDriver::for_this_ducky().set_up_before().then(engine::global));
     let Some(engine) = engine else {
         return json!({"state": "not_set_up", "containers": 0, "progress": "", "engine_update": ""});

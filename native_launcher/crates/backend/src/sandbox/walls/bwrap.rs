@@ -25,7 +25,12 @@ pub fn bundled() -> Option<PathBuf> {
 
 /// Whether an executable `bwrap` is on `path` (a PATH value).
 pub fn on_path(path: Option<&OsStr>) -> bool {
-    path.is_some_and(|p| std::env::split_paths(p).any(|d| is_executable(&d.join("bwrap"))))
+    program_on_path("bwrap", path)
+}
+
+/// Whether an executable `name` is on `path` (a PATH value). Only looks at files: runs nothing.
+pub fn program_on_path(name: &str, path: Option<&OsStr>) -> bool {
+    path.is_some_and(|p| std::env::split_paths(p).any(|d| is_executable(&d.join(name))))
 }
 
 /// `path` with `dir` in front.

@@ -520,7 +520,8 @@ pub fn vm() -> &'static Arc<Vm> {
 }
 
 /// The VM when this run made its engine or an earlier run set it up; None on a PC that
-/// never used the VM. Runs no program.
+/// never used the VM. On Linux the engine is the PC's own Podman, so it is there whenever
+/// `podman` is on PATH (None without it). Runs no program.
 fn connected() -> Option<&'static Arc<Vm>> {
     VM.get().or_else(|| (engine::started().is_some() || engine::PodmanDriver::for_this_ducky().set_up_before()).then(vm))
 }
