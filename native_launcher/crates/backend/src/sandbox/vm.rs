@@ -831,6 +831,34 @@ fn probe_caps(engine: &dyn Commands, host: Host) -> CapsFacts {
     CapsFacts::from_podman_info(host, &info, false)
 }
 
+/// The caps level for `boot` of a machine that is up: one `podman info`, once per boot.
+fn decide_caps_with(engine: &dyn Commands, cache: &CapsCache, boot: &str, host: Host) -> CapsLevel {
+    cache.get_or_decide(boot, || probe_caps(engine, host))
+}
+
+/// [`decide_caps_with`] for this Ducky's machine, kept for [`caps_level`] and handed to the
+/// watchdog and the limits tools (`resource_control`), which hold what the OS does not.
+fn decide_caps(vm: &Arc<Vm>) -> CapsLevel {
+    let boot = vm.boot_key();
+    let level = decide_caps_with(vm.as_ref(), caps_cache(), &boot, caps_host(vm.os));
+    vm.remember_caps(&boot, level);
+    if super::resource_control::caps_level() != level {
+        super::resource_control::set_caps_level(level);
+    }
+    level
+}
+
+/// The caps level for a container run about to start: wakes the machine as the run itself
+/// would, so the level is decided before the run's arguments are built. A machine that can't
+/// start answers what is known (`Watched`); the run then says why itself.
+pub fn caps_for_run() -> CapsLevel {
+    let Some(vm) = connected() else { return CapsLevel::Watched };
+    if vm.ready_blocking().is_err() {
+        return vm.caps_level();
+    }
+    decide_caps(vm)
+}
+
 /// [`start_box`] with everything passed in. `None` engine: the fix.
 pub fn start_box_with(engine: Option<&dyn Commands>, cache: &CapsCache, conv_id: &str, sandbox: &Path, inputs: &BoxInputs) -> Result<BoxReady, String> {
     let engine = engine.ok_or_else(|| NO_ENGINE.to_string())?;
@@ -859,8 +887,7 @@ pub fn start_box(conv_id: &str, sandbox: &Path) -> Result<BoxReady, String> {
         os: os_for(&super::walls::level::chosen_os(conv_id)),
     };
     // Decided here once per boot (start_box_with then reads it from the cache) and kept for caps_level().
-    let level = caps_cache().get_or_decide(&inputs.boot, || probe_caps(vm.as_ref(), inputs.host));
-    vm.remember_caps(&inputs.boot, level);
+    decide_caps(vm);
     start_box_with(Some(vm.as_ref()), caps_cache(), conv_id, sandbox, &inputs)
 }
 
@@ -904,10 +931,12 @@ pub fn setup_in_box(conv_id: &str, sandbox: &Path, runtime: &str) -> Result<Valu
     setup_in_box_with(engine, conv_id, shell::packages_kind(conv_id), runtime, || start_box(conv_id, sandbox))
 }
 
-/// The caps level decided for this boot of the machine (what boxes get), `Watched` until a
-/// box start decides it. Never wakes or starts the machine.
+/// The caps level for this boot of the machine (what boxes, runs and stacks get). On a machine
+/// that is up it is decided now when nothing has decided it yet (one `podman info` per boot);
+/// `Watched` while the machine is not up. Never wakes or starts the machine.
 pub fn caps_level() -> CapsLevel {
-    VM.get().map_or(CapsLevel::Watched, |vm| vm.caps_level())
+    let Some(vm) = VM.get() else { return CapsLevel::Watched };
+    if vm.engine.state() == EngineState::Ready { decide_caps(vm) } else { vm.caps_level() }
 }
 
 /// `podman <args>` on a machine that is already up; anything else answers a sentence and
@@ -1803,6 +1832,25 @@ mod tests {
         for want in ["--memory=6144m", "--cpus=3", "/c/repo/.git:/repo-git/0:ro", "ducky-chat-1"] {
             assert!(run.iter().any(|a| a == want), "{want} missing from {run:?}");
         }
+    }
+
+    #[test]
+    fn an_image_run_is_capped_once_the_machine_is_up_with_no_box_started() {
+        use super::run_image::{run_args, Caps};
+        // No box was ever started: the level is decided from the machine itself, once per boot.
+        let (podman, cache) = (Podman::new(SYSTEMD_ROOTLESS), CapsCache::default());
+        let level = decide_caps_with(&podman, &cache, "b1", Host::Windows);
+        assert_eq!((level, decide_caps_with(&podman, &cache, "b1", Host::Windows)), (CapsLevel::Total, CapsLevel::Total));
+        assert_eq!(podman.calls("info").len(), 1);
+        let args = run_args("ducky-c1-run-1", "c1", Caps { level, memory_mb: 1024, cpus: 2.0 }, Path::new("/sbx/work"), "busybox@sha256:0", "true");
+        assert!(args.contains(&"--memory=1024m".to_string()), "the budget's cap is passed: {args:?}");
+        // The two callers read the machine's level, never the monitor's start value.
+        let source = include_str!("mod.rs");
+        let run = &source[source.find("fn image_run_now(").expect("image_run_now")..];
+        assert!(run[..run.find("\n}\n").unwrap()].contains("level: vm::caps_for_run()"));
+        // A machine whose Podman can't hold a cap stays watched: no flag, Ducky's watchdog holds it.
+        let silent = Podman::new("");
+        assert_eq!(decide_caps_with(&silent, &CapsCache::default(), "b1", Host::Windows), CapsLevel::Watched);
     }
 
     #[test]

@@ -871,7 +871,7 @@ fn stack_call(me: &agent_reads::Caller, sandbox: &std::path::Path, download: boo
             volumes: live.volumes,
             stacks: store,
             runner: &runner,
-            caps: super::resource_control::caps_level(),
+            caps: super::vm::caps_level(),
             cap_mb,
             now_ms: agent_reads::now_ms(),
         };

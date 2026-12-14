@@ -810,7 +810,7 @@ async fn image_run(api: &Arc<Api>, conv_id: &str, args: &Fields) -> Result<Value
 fn image_run_now(conv_id: &str, args: &Fields) -> Result<Value, String> {
     let work = paths::sandbox_dir(conv_id, true)?.join("work");
     let room = resource_control::budgets().containers;
-    let caps = vm::run_image::Caps { level: resource_control::caps_level(), memory_mb: room.memory_mb.min(containers::DEFAULT_MEMORY_MB), cpus: f64::from(room.cpus) };
+    let caps = vm::run_image::Caps { level: vm::caps_for_run(), memory_mb: room.memory_mb.min(containers::DEFAULT_MEMORY_MB), cpus: f64::from(room.cpus) };
     Ok(containers::run(conv_id, &work, args, caps, vm::production().as_deref(), registry::shared()))
 }
 
