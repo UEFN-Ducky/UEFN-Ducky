@@ -432,6 +432,7 @@ pub fn shared() -> &'static Registry {
 pub type Runner = Box<dyn Fn(&[String], Duration) -> Result<(bool, String, String), String> + Send + Sync>;
 
 const TIMED_OUT: &str = "timed out";
+const VM_NOT_UP: &str = "Ducky's Linux VM isn't running, so the image can't be checked or pulled. Run it again: a run wakes the VM.";
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(30);
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(600);
 static AUTH_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -461,6 +462,8 @@ impl PodmanClient {
         args.push(name.into());
         match (self.run)(&args, timeout) {
             Ok((true, _, _)) => {}
+            // Podman could not reach a machine that is not up: its failed dial is not the PC's network.
+            Ok((false, _, _)) if !(self.ready)() => return Err(PullError::Other(VM_NOT_UP.into())),
             Ok((false, _, stderr)) => return Err(classify(&stderr, auth)),
             Err(why) if why == TIMED_OUT => return Err(PullError::Interrupted),
             Err(why) => return Err(PullError::Other(scrub(&why, auth))),
@@ -1035,6 +1038,16 @@ mod tests {
         let asleep = PodmanClient::new(std::env::temp_dir(), run, Box::new(|| false));
         assert_eq!(asleep.cached(&Reference::parse(API), None), None);
         assert_eq!(*calls.lock().unwrap(), 0, "a sleeping engine is never asked");
+    }
+
+    #[test]
+    fn a_failed_dial_is_offline_only_when_the_vm_is_up() {
+        let refused = || -> Runner { Box::new(|_, _| Ok((false, String::new(), "Error: unable to connect to Podman socket: dial tcp 127.0.0.1:53431: connection refused".into()))) };
+        let r = Reference::parse(API);
+        let asleep = PodmanClient::new(std::env::temp_dir(), refused(), Box::new(|| false));
+        assert_eq!(asleep.manifest(&r, "linux/amd64", None).err(), Some(PullError::Other(VM_NOT_UP.into())), "a stopped VM is not 'offline'");
+        let up = PodmanClient::new(std::env::temp_dir(), refused(), Box::new(|| true));
+        assert_eq!(up.manifest(&r, "linux/amd64", None).err(), Some(PullError::Offline));
     }
 
     #[test]

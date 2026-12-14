@@ -168,6 +168,10 @@ pub fn run(engine: Option<&dyn Engine>, resolver: &dyn Resolver, req: &Request) 
         return Err(why.into());
     }
     let engine = ensure_ready(engine)?;
+    // The image check asks the engine's own Podman, and a stopped machine answers it with a
+    // failed dial that reads as "offline": wake first, as the run's job would. Before the
+    // clock starts: the wake is not the run's time.
+    engine.wake().map_err(|error| error.to_string())?;
     let started = Instant::now();
     let resolved = resolver.resolve(req.owner, req.image).map_err(|why| unresolved_message(req.image, &why))?;
     if !resolved.cached {
@@ -386,6 +390,34 @@ pub(crate) mod tests {
         let online = Registry::public();
         assert!(run(Some(&engine), &online, &req(&owner(), "busybox", "ls")).is_ok());
         assert_eq!(*online.pulls.lock().unwrap(), 1, "an uncached image is pulled first");
+    }
+
+    /// As `registry::PodmanClient`: the VM's image store is only read while the engine is up,
+    /// and nothing can be pulled (the PC is offline).
+    struct StoreInTheVm<'a>(&'a super::super::FakeEngine);
+
+    impl Resolver for StoreInTheVm<'_> {
+        fn resolve(&self, _owner: &OwnerKey, _image: &str) -> Result<Resolved, Unresolved> {
+            if self.0.state() != EngineState::Ready {
+                return Err(Unresolved::NotCached);
+            }
+            Ok(Resolved { id: "sha256:7".into(), cached: true })
+        }
+        fn pull(&self, _owner: &OwnerKey, _image: &str, _resolved: &Resolved, _timeout: Duration) -> Result<(), Unresolved> {
+            Err(Unresolved::NotCached)
+        }
+    }
+
+    #[test]
+    fn a_run_that_meets_a_stopped_vm_wakes_it_before_the_image_check() {
+        let engine = super::super::FakeEngine::sleeping();
+        let out = run(Some(&engine), &StoreInTheVm(&engine), &req(&owner(), "busybox", "echo hi")).unwrap();
+        assert_eq!((out.exit_code, out.image_id.as_str()), (Some(0), "sha256:7"), "the pulled image is found, never 'offline'");
+        assert_eq!((engine.starts(), engine.executions()), (1, 1), "one wake, one run");
+        // A machine that can't wake answers its own reason, and nothing is asked or run.
+        let refused = super::super::FakeEngine::stale();
+        let err = run(Some(&refused), &StoreInTheVm(&refused), &req(&owner(), "busybox", "echo hi")).unwrap_err();
+        assert!(err.contains("out of date") && !err.contains("offline"), "{err}");
     }
 
     #[test]

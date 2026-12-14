@@ -9,6 +9,7 @@
 //! Everything here blocks (it runs programs): call it from `spawn_blocking` or a thread.
 #![allow(clippy::disallowed_methods)]
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -487,15 +488,51 @@ pub fn has_ducky_volume(ls_json: &str) -> bool {
 /// (`sleep infinity`, label `ducky.box` or a `ducky-box` name, as `rows::parse_ps`) waits
 /// for work and never counts as use; a stack, cluster or image run does.
 pub fn working_containers(ps_json: &str) -> usize {
+    working(ps_json).len()
+}
+
+fn working(ps_json: &str) -> Vec<Value> {
     let Ok(Value::Array(list)) = serde_json::from_str::<Value>(ps_json.trim()) else {
-        return 0;
+        return Vec::new();
     };
-    list.iter()
+    list.into_iter()
         .filter(|c| c["State"].as_str().is_none_or(|s| s.eq_ignore_ascii_case("running")))
         .filter(|c| {
             let boxed = c["Labels"]["ducky.box"].as_str().is_some_and(|v| !v.is_empty());
             let named = c["Names"].as_array().into_iter().flatten().any(|n| n.as_str().is_some_and(|n| n.starts_with("ducky-box")));
             !boxed && !named
+        })
+        .collect()
+}
+
+/// When this run of Ducky first reached for the VM (unix seconds). A container started
+/// before it was started by an earlier run, so no live owner in this run holds it.
+pub fn born() -> u64 {
+    static BORN: OnceLock<u64> = OnceLock::new();
+    *BORN.get_or_init(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()))
+}
+
+/// Container ids of an earlier run that a chat of this run took back (Recovery's adopt).
+static ADOPTED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+/// Count these containers as this run's own from now on: they keep the machine up.
+pub fn adopt(ids: &[String]) {
+    ADOPTED.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(HashSet::new).extend(ids.iter().cloned());
+}
+
+/// The [`working_containers`] that keep the machine up past its idle time: started by this
+/// run (`StartedAt` at or after `born`) or adopted by it. One an earlier run left behind (it
+/// was killed, or closed over a running machine) has no live owner and does not: the idle
+/// stop ends it with the machine. A row with no start time counts (unknown is not orphaned).
+// ponytail: compares the machine's clock with the PC's; a machine clock running behind could
+// take a container started right after `born` for an older one. Label containers with the
+// run's id if that ever shows.
+pub fn holding_containers(ps_json: &str, born: u64, adopted: &HashSet<String>) -> usize {
+    working(ps_json)
+        .iter()
+        .filter(|c| {
+            let started = c["StartedAt"].as_u64().unwrap_or(0);
+            started == 0 || started >= born || c["Id"].as_str().is_some_and(|id| adopted.contains(id))
         })
         .count()
 }
@@ -1082,15 +1119,16 @@ impl VmEngine {
         }
     }
 
-    /// After the idle time with no hold, ask `podman ps` once: a running container that
-    /// isn't a box keeps the machine up and is asked about again one idle time later;
-    /// otherwise the machine stops. Returns whether it stopped.
+    /// After the idle time with no hold, ask `podman ps` once: a running container of this
+    /// run that isn't a box ([`holding_containers`]) keeps the machine up and is asked about
+    /// again one idle time later; otherwise the machine stops. Returns whether it stopped.
     pub fn stop_if_idle(&self, now: Instant) -> bool {
         if !self.idle.due(now) || self.work.lock().map(|w| w.job.is_some()).unwrap_or(true) {
             return false;
         }
         // A failed `ps` (machine already gone) is no reason to keep it up.
-        if self.driver.containers().is_ok_and(|ps| working_containers(&ps) > 0) {
+        let adopted = ADOPTED.lock().unwrap_or_else(|p| p.into_inner()).clone().unwrap_or_default();
+        if self.driver.containers().is_ok_and(|ps| holding_containers(&ps, born(), &adopted) > 0) {
             self.idle.touch(now);
             return false;
         }
@@ -1871,6 +1909,26 @@ pub(crate) mod tests {
         *fake.ps.lock().unwrap() = "[]".into();
         assert!(e.stop_if_idle(later(1202)));
         assert_eq!((fake.ps_asked.load(Ordering::SeqCst), fake.stops.load(Ordering::SeqCst)), (2, 1));
+    }
+
+    #[test]
+    fn a_container_an_earlier_run_left_behind_does_not_keep_the_machine_up() {
+        // A killed backend's `sleep 3600` image run, and the same started by this run.
+        let row = |started: u64| format!(r#"[{{"Id":"c1","Names":["ducky-chat-1-run-1"],"State":"running","StartedAt":{started},"Labels":{{"ducky.chat":"chat-1"}}}}]"#);
+        let (left, live, none) = (row(999), row(1000), HashSet::new());
+        assert_eq!((working_containers(&left), holding_containers(&left, 1000, &none)), (1, 0), "running, but nobody's");
+        assert_eq!(holding_containers(&live, 1000, &none), 1);
+        assert_eq!(holding_containers(STACK, 1000, &none), 1, "no start time: unknown is not orphaned");
+        assert_eq!(holding_containers(&left, 1000, &HashSet::from(["c1".to_string()])), 1, "adopted by a chat of this run");
+        assert_eq!(holding_containers(BOXES, 0, &none), 0);
+
+        let (e, fake) = engine(Duration::ZERO, Duration::from_secs(10));
+        assert_eq!(e.ensure_ready(), Ok(()));
+        *fake.ps.lock().unwrap() = row(born() + 5);
+        assert!(!e.stop_if_idle(later(601)), "a live owner's container keeps the machine up");
+        *fake.ps.lock().unwrap() = row(born() - 60);
+        assert!(e.stop_if_idle(later(1202)), "an earlier run's does not: the idle stop ends it");
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
     }
 
     #[test]

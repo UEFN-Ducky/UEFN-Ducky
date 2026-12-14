@@ -660,6 +660,16 @@ impl Commands for Vm {
         self.jobs.once(op, |cancel| self.job(owner, job, cancel))
     }
 
+    /// The same gate and wake as a job's.
+    fn wake(&self) -> VmResult<()> {
+        match self.engine.state() {
+            EngineState::Stale => return Err(gate(&EngineState::Stale).unwrap_err()),
+            refused @ EngineState::Refused { .. } => return Err(gate(&refused).unwrap_err()),
+            _ => {}
+        }
+        self.wake_for_job(&Cancel::default())
+    }
+
     /// End that operation's run (its process is killed); a finished one stays as it ended.
     fn cancel(&self, op: &OperationKey, reason: CancelReason) -> VmResult<()> {
         self.jobs.cancel(op, reason)
@@ -1164,8 +1174,7 @@ fn unix_now() -> u64 {
 /// When this run of Ducky first reached for the VM (unix seconds). A row started before it
 /// was started by an earlier run, so no live owner in this run holds it.
 fn born() -> u64 {
-    static BORN: OnceLock<u64> = OnceLock::new();
-    *BORN.get_or_init(unix_now)
+    engine::born()
 }
 
 /// The orphans in one `podman ps --format json`: running, carrying Ducky's exact
@@ -1275,6 +1284,10 @@ pub fn recover_with(engine: Option<&dyn Engine>, book: &RecoveryBook, exists: &d
         };
         match outcome {
             Ok(()) => {
+                if action == "adopt" {
+                    // A live chat's again: they keep the machine up like its own.
+                    engine::adopt(&orphan.ids);
+                }
                 if action != "stop_all" {
                     book.settled.extend(orphan.ids.iter().cloned());
                 }
@@ -1390,6 +1403,12 @@ impl Commands for FakeEngine {
         let out = Ok(JobResult { exit_code: 0, stdout: job.args.join(" ").into_bytes(), stderr: Vec::new() });
         s.done.insert(op.clone(), out.clone());
         out
+    }
+    fn wake(&self) -> VmResult<()> {
+        let mut s = self.inner.lock().unwrap();
+        gate(&s.state)?;
+        wake(&mut s);
+        Ok(())
     }
 }
 
@@ -2030,6 +2049,10 @@ mod tests {
         // A delete wakes the same way (the image claim's `rmi`).
         let (vm, _fake, _client) = asleep(Duration::from_millis(400));
         assert_eq!(vm.wake_for_job(&Cancel::default()), Ok(()));
+        // So does work that asks the engine before its job (an image run's image check).
+        let (vm, fake, client) = asleep(Duration::from_millis(400));
+        assert_eq!(Commands::wake(&*vm), Ok(()));
+        assert_eq!((fake.starts.load(Ordering::SeqCst), fake.state.lock().unwrap().1, client.calls.lock().unwrap().len()), (1, true, 0));
     }
 
     #[test]

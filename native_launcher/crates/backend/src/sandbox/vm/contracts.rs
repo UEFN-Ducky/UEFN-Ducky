@@ -185,6 +185,12 @@ pub trait Commands {
     fn cancel(&self, _op: &OperationKey, _reason: CancelReason) -> VmResult<()> {
         Err(VmError::Unavailable { op: "cancel" })
     }
+    /// Get the engine up for a job that is about to run, as `run` itself does: a sleeping one
+    /// wakes, a start or stop in flight is waited for. For work that must ask the engine
+    /// something before its job (is the image there?). An engine with nothing to wake is up.
+    fn wake(&self) -> VmResult<()> {
+        Ok(())
+    }
 }
 
 /// Health: read-only, never wakes a sleeping engine.
@@ -244,6 +250,9 @@ impl<T: Commands + ?Sized> Commands for std::sync::Arc<T> {
     }
     fn cancel(&self, op: &OperationKey, reason: CancelReason) -> VmResult<()> {
         (**self).cancel(op, reason)
+    }
+    fn wake(&self) -> VmResult<()> {
+        (**self).wake()
     }
 }
 impl<T: Health + ?Sized> Health for std::sync::Arc<T> {
