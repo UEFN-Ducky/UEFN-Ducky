@@ -259,7 +259,7 @@ def test_windows_walls_steps_pass_on_a_runner_without_wsl():
     assert cleanup.count("exit 1") == 1 and "if ($bad) {" in cleanup
 
     # An unsupported case never counts as passed; a required one fails.
-    assert "if ($env:SUPPORTED -ne 'true') { if ($env:REQUIRED -eq 'true') { 'failed' } else { 'unsupported' } }" in steps["Result"]["run"]
+    assert "if ($env:SUPPORTED -ne 'true' -or $noWalls) { if ($env:REQUIRED -eq 'true') { 'failed' } else { 'unsupported' } }" in steps["Result"]["run"]
 
 
 def test_windows_install_check_bounds_the_smoke_and_keeps_its_logs():
@@ -532,7 +532,7 @@ def test_windows_sandbox_check_runs_where_the_vm_cases_ran_and_prints_its_report
     assert tests.index("WALLS_LIVE_DATA=") < tests.index("cargo test")
     assert "LOCALAPPDATA=" not in run and "LOCALAPPDATA=" not in tests.replace('WALLS_LIVE_DATA="$LOCALAPPDATA"', "")
     assert "LOCALAPPDATA" not in cleanup and "wsl.exe --shutdown" in cleanup  # Cleanup stops the VM, after the check
-    assert check["if"] == "${{ !cancelled() && steps.caps.outputs.supported == 'true' && (matrix.sandbox_check || startsWith(matrix.case, 'native-')) }}"
+    assert check["if"] == "${{ !cancelled() && steps.caps.outputs.supported == 'true' && steps.level.outputs.native != 'false' && (matrix.sandbox_check || startsWith(matrix.case, 'native-')) }}"
     assert check["env"] == {"FULL": "${{ matrix.sandbox_check }}"}
     assert 'sandbox-check --full --out "$report"' in run and 'sandbox-check --out "$report"' in run
     assert 'echo "exit=$code" >> "$GITHUB_OUTPUT"' in run
@@ -641,7 +641,7 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
     assert "if ($env:VM_SETUP -eq 'failure') { $reason = \"VM set-up failed: " in body and "reason = $reason; vm_setup = " in body
     assert "elseif ($env:TESTS -eq 'success' -and" in body  # skipped tests are never a passed case
     # Unsupported stays the runner's own limitation (no WSL, no virtualization), decided before set-up.
-    assert "if ($env:SUPPORTED -ne 'true') { if ($env:REQUIRED -eq 'true') { 'failed' } else { 'unsupported' } }" in body
+    assert "if ($env:SUPPORTED -ne 'true' -or $noWalls) { if ($env:REQUIRED -eq 'true') { 'failed' } else { 'unsupported' } }" in body
     summary = next(s for s in win_doc["jobs"]["walls-summary"]["steps"] if s.get("name") == "Summary")["run"]
     assert 'why = r.get("limitation") or r.get("reason") or ""' in summary
 
@@ -703,6 +703,38 @@ def test_sandbox_sh_builds_from_pinned_source_and_only_uploads_an_artifact():
     assert uses == ["actions/upload-artifact@v4"]
     assert steps[-1]["with"]["path"] == "out/" and '"out/$SRC_NAME.tar.gz"' in run
     assert "secrets." not in text and "gh release" not in text and "store-publish" not in text
+
+
+def test_windows_native_case_reads_the_walls_level_first_and_ends_unsupported_without_walls():
+    """The product's own level decides: a native case runs report_level alone before Tests; a
+    level other than native runs no tests or check and ends unsupported with the product's
+    reason. windows-2025 has no native walls, so native-x64 is not required; the refusal is."""
+    import json
+
+    import yaml
+
+    doc = yaml.safe_load((ROOT / ".github" / "workflows" / "windows-tests.yml").read_text(encoding="utf-8"))
+    cases = {c["case"]: c for c in json.loads(doc["env"]["WALLS_MATRIX"])}
+    assert cases["native-x64"]["required"] is False and cases["refusal-x64"]["required"] is True
+    assert cases["native-arm64"]["required"] is False
+    steps = doc["jobs"]["walls-windows"]["steps"]
+    names = [s.get("name") for s in steps]
+    by = {s.get("name"): s for s in steps if s.get("name")}
+    level = by["Walls level"]
+    assert names.index("Capabilities") < names.index("Walls level") < names.index("Tests")
+    assert level["id"] == "level" and level["if"] == "${{ steps.caps.outputs.supported == 'true' && startsWith(matrix.case, 'native-') }}"
+    assert "-- report_level --include-ignored" in level["run"] and 'WALLS_LIVE_LEVEL_FILE="$RESULT_DIR/level.json"' in level["run"]
+    assert 'native = level == "native"' in level["run"] and "sys.exit(1)" in level["run"]  # no level written fails
+    for later in ("Tests", "Sandbox check"):
+        assert "steps.level.outputs.native != 'false'" in by[later]["if"]
+    result = by["Result"]
+    assert result["env"]["LEVEL_NATIVE"] == "${{ steps.level.outputs.native }}"
+    body = result["run"]
+    assert "$noWalls = $env:LEVEL_NATIVE -eq 'false'" in body
+    assert "$limitation = if ($noWalls) { $env:LEVEL_REASON } else { $env:LIMITATION }" in body and "limitation = $limitation" in body
+    summary = doc["jobs"]["walls-summary"]["steps"][-1]["run"]
+    assert "{r.get('runner')} · build {level.get('build')} · {level.get('level')}" in summary
+    assert 'r.get("status") not in ("passed", "unsupported")' in summary  # unsupported is shown, never a pass
 
 
 def test_gate_jobs_get_no_secrets():

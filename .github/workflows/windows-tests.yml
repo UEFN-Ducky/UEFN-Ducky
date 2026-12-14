@@ -74,9 +74,15 @@ env:
   # expects a result for each planned one. sandbox_check: the case also runs the candidate's
   # `Ducky-Backend sandbox-check --full` after its tests. Native cases include the leak set (speed::leak_);
   # the speed budgets (speed::speed_) stay out: shared runners are too noisy for them.
+  # A native case first asks the product for its walls level (step Walls level); a level other
+  # than native ends the case as unsupported with the product's reason, without tests.
+  # native-x64 is not required: windows-2025 (Windows Server 2025, build 26100.33828) answers
+  # level missing, "Windows ProcessContainer is unavailable: PSEC is not enabled", so it can only
+  # refuse there (refusal-x64, required, proves that). x64 native walls are proven on a Windows
+  # 11 PC outside CI. native-arm64 becomes required once it passes on windows-11-arm.
   WALLS_MATRIX: >-
     [
-    {"case": "native-x64", "runner": "windows-2025", "arch": "x64", "cap": "appcontainer", "required": true, "timeout": 60, "target": "walls_live", "filter": "escape report_level tools speed::leak_"},
+    {"case": "native-x64", "runner": "windows-2025", "arch": "x64", "cap": "appcontainer", "required": false, "timeout": 60, "target": "walls_live", "filter": "escape report_level tools speed::leak_"},
     {"case": "refusal-x64", "runner": "windows-2025", "arch": "x64", "cap": "appcontainer", "required": true, "timeout": 60, "target": "walls_live", "filter": "refused_or_vm"},
     {"case": "native-arm64", "runner": "windows-11-arm", "arch": "arm64", "cap": "appcontainer", "required": false, "timeout": 60, "target": "walls_live", "filter": "escape report_level tools speed::leak_"},
     {"case": "refusal-arm64", "runner": "windows-11-arm", "arch": "arm64", "cap": "appcontainer", "required": false, "timeout": 60, "target": "walls_live", "filter": "refused_or_vm"},
@@ -454,6 +460,12 @@ jobs:
               need(not any(f.startswith("speed::speed_") or f == "speed" for f in flt), f"{label}: no speed budgets on shared runners")
               if label.startswith("native-"):
                   need("speed::leak_" in flt, f"{label}: runs the leak set (speed::leak_)")
+                  need("report_level" in flt, f"{label}: records the walls level (report_level)")
+          by_case = {c["case"]: c for c in cases}
+          # windows-2025 has no native walls (level missing), so native-x64 can only end unsupported
+          # there; x64 native walls are proven on a Windows 11 PC outside CI. The refusal is required.
+          need(by_case.get("native-x64", {}).get("required") is False, "native-x64: not required (windows-2025 has no native walls)")
+          need(by_case.get("refusal-x64", {}).get("required") is True, "refusal-x64: stays required")
           need("soak_" in str(next((c for c in cases if c["case"] == "fixtures-x64"), {}).get("filter")).split(), "fixtures-x64: keeps soak_")
 
           for name, job in jobs.items():
@@ -476,7 +488,7 @@ jobs:
               by = {s.get("name"): s for s in steps if s.get("name")}
               checkout = next((s for s in steps if str(s.get("uses", "")).startswith("actions/checkout")), {})
               need(checkout.get("with", {}).get("ref") == PIN, f"{name}: checks out the pinned commit")
-              order = ["Commit identity", "WSL 2 setup", "Capabilities", "Tests", "Sandbox check", "Cleanup", "Result"]
+              order = ["Commit identity", "WSL 2 setup", "Capabilities", "Walls level", "Tests", "Sandbox check", "Cleanup", "Result"]
               for step in order:
                   need(step in by, f"{name}: has a {step} step")
               if all(s in names for s in order):
@@ -484,6 +496,13 @@ jobs:
                        f"{name}: identity, capabilities, tests, cleanup, result run in that order")
                   need("steps.caps.outputs.supported == 'true'" in str(by["Tests"].get("if", "")), f"{name}: an unsupported runner runs no tests")
                   need(by["Cleanup"].get("if") == ALWAYS, f"{name}: cleanup always runs")
+                  # A native case reads the product's walls level before Tests; not native = no tests.
+                  lvl = by["Walls level"]
+                  need("startsWith(matrix.case, 'native-')" in str(lvl.get("if", "")), f"{name}: native cases read the walls level")
+                  need("report_level" in lvl.get("run", "") and "WALLS_LIVE_LEVEL_FILE" in lvl.get("run", ""), f"{name}: the level comes from report_level")
+                  for later in ("Tests", "Sandbox check"):
+                      need("steps.level.outputs.native != 'false'" in str(by[later].get("if", "")), f"{name}: {later} never runs where the level is not native")
+                  need("steps.level.outputs.native" in yaml.safe_dump(by["Result"].get("env", {})), f"{name}: a level that is not native ends as unsupported in result.json")
                   setup = by["WSL 2 setup"]
                   need("matrix.cap == 'wsl'" in str(setup.get("if", "")), f"{name}: WSL 2 setup runs for WSL cases only")
                   for arg in ("--set-default-version 2", "--shutdown", "--update"):
@@ -626,6 +645,38 @@ jobs:
           workspaces: native_launcher
           key: walls-${{ matrix.arch }}
           cache-on-failure: true
+      # Native cases: the product's own walls level decides, before any other test runs
+      # (report_level alone writes level.json, schema ducky.walls.level/1). Not "native": the case
+      # ends unsupported with the product's reason and runs no tests or check; the refusal case on
+      # the same runner still runs. No level written: this step fails, and so does the case.
+      - name: Walls level
+        id: level
+        if: ${{ steps.caps.outputs.supported == 'true' && startsWith(matrix.case, 'native-') }}
+        shell: bash
+        run: |
+          export WALLS_LIVE_LEVEL_FILE="$RESULT_DIR/level.json"
+          cargo test --manifest-path native_launcher/Cargo.toml -p backend --test walls_live -- report_level --include-ignored 2>&1 | tee "$RESULT_DIR/level.txt" || true
+          python - "$WALLS_LIVE_LEVEL_FILE" <<'PY'
+          import json
+          import os
+          import sys
+
+          try:
+              with open(sys.argv[1], encoding="utf-8-sig") as fh:
+                  got = json.load(fh)
+          except (OSError, ValueError) as e:
+              print(f"::error::report_level wrote no walls level: {e}")
+              sys.exit(1)
+          level = str(got.get("level") or "")
+          reason = " ".join(str(got.get("reason") or "").split())
+          print(f"build {got.get('build')} · level {level or '(none)'} · {reason}")
+          native = level == "native"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"native={'true' if native else 'false'}\n")
+              fh.write(f"reason={reason or 'the walls level is ' + (level or 'not written')}\n")
+          if not native:
+              print(f"::warning::{os.environ['CASE']} unsupported here: walls level {level or '(none)'}: {reason}")
+          PY
       # VM fallback cases: no case sets Ducky's Linux VM up, so the product does it first, through
       # the live case that calls its own set-up (guests::setup_vm_on_a_fresh_machine), in the
       # runner's own data folder: the one the VM cases then use. The build is its own step so the
@@ -661,7 +712,7 @@ jobs:
       # fails: a missing case (a leak set not on main yet included) never passes.
       - name: Tests
         id: tests
-        if: ${{ steps.caps.outputs.supported == 'true' && steps.vm_build.outcome != 'failure' && steps.vm_setup.outcome != 'failure' }}
+        if: ${{ steps.caps.outputs.supported == 'true' && steps.level.outputs.native != 'false' && steps.vm_build.outcome != 'failure' && steps.vm_setup.outcome != 'failure' }}
         shell: bash
         run: |
           if [ "$TARGET" = desktop_cases ] && [ ! -d "$FIXTURES" ]; then
@@ -694,7 +745,7 @@ jobs:
       # the exit code, the first failed line and every line go into result.json.
       - name: Sandbox check
         id: check
-        if: ${{ !cancelled() && steps.caps.outputs.supported == 'true' && (matrix.sandbox_check || startsWith(matrix.case, 'native-')) }}
+        if: ${{ !cancelled() && steps.caps.outputs.supported == 'true' && steps.level.outputs.native != 'false' && (matrix.sandbox_check || startsWith(matrix.case, 'native-')) }}
         shell: bash
         env:
           FULL: ${{ matrix.sandbox_check }}
@@ -798,12 +849,18 @@ jobs:
           VM_BUILD: ${{ steps.vm_build.outcome }}
           VM_SETUP: ${{ steps.vm_setup.outcome }}
           VM_SETUP_REASON: ${{ steps.vm_setup.outputs.reason }}
+          LEVEL_STEP: ${{ steps.level.outcome }}
+          LEVEL_NATIVE: ${{ steps.level.outputs.native }}
+          LEVEL_REASON: ${{ steps.level.outputs.reason }}
           RUNNER_LABEL: ${{ matrix.runner }}
         run: |
           $dir = "$env:RUNNER_TEMP\walls-result"
           New-Item -ItemType Directory -Force $dir | Out-Null
           function Ver($cmd) { try { ((& $cmd -V 2>$null) -join ' ').Trim() } catch { '' } }
-          $status = if ($env:SUPPORTED -ne 'true') { if ($env:REQUIRED -eq 'true') { 'failed' } else { 'unsupported' } }
+          # A native case whose product level is not native is unsupported with the product's reason.
+          $noWalls = $env:LEVEL_NATIVE -eq 'false'
+          $limitation = if ($noWalls) { $env:LEVEL_REASON } else { $env:LIMITATION }
+          $status = if ($env:SUPPORTED -ne 'true' -or $noWalls) { if ($env:REQUIRED -eq 'true') { 'failed' } else { 'unsupported' } }
                     elseif ($env:TESTS -eq 'success' -and $env:CLEANUP -eq 'success' -and $env:CHECK -in '', 'skipped', 'success') { 'passed' }
                     elseif ($env:TESTS -eq 'cancelled') { 'cancelled' } else { 'failed' }
           $caps = if (Test-Path "$dir\caps.json") { Get-Content "$dir\caps.json" -Raw | ConvertFrom-Json } else { $null }
@@ -819,6 +876,7 @@ jobs:
           $reason = ''
           if ($env:VM_SETUP -eq 'failure') { $reason = "VM set-up failed: $(if ($env:VM_SETUP_REASON) { $env:VM_SETUP_REASON } else { 'no reason written (stopped at its 35 minute limit?)' })" }
           elseif ($env:VM_BUILD -eq 'failure') { $reason = 'the VM cases did not build' }
+          elseif ($env:LEVEL_STEP -eq 'failure') { $reason = 'report_level wrote no walls level' }
           # The sandbox check's lines (id, ok, text, fix); ok is null for a line that did not run.
           $checkLines = $null
           if (Test-Path "$dir\sandbox-check-lines.json") { try { $checkLines = @(Get-Content "$dir\sandbox-check-lines.json" -Raw | ConvertFrom-Json) } catch { $checkLines = $null } }
@@ -826,7 +884,7 @@ jobs:
             schema = 'ducky.walls.ci/1'
             case = $env:CASE; os = 'windows'; arch = $env:ARCH; runner = $env:RUNNER_LABEL
             commit = $env:COMMIT; run_id = $env:GITHUB_RUN_ID; run_attempt = $env:GITHUB_RUN_ATTEMPT
-            required = ($env:REQUIRED -eq 'true'); status = $status; limitation = $env:LIMITATION
+            required = ($env:REQUIRED -eq 'true'); status = $status; limitation = $limitation
             reason = $reason; vm_setup = "$env:VM_SETUP"
             target = $env:TARGET; filter = $env:FILTER; fixtures = $env:FIXTURES
             tests_run = [int]("0$env:RAN"); tests_failed = [int]("0$env:FAILED"); cleanup = $env:CLEANUP
@@ -896,7 +954,9 @@ jobs:
               level = r.get("level") or {}
               no_level = "report_level" in case["filter"].split() and r.get("status") == "passed" and not level
               if level:
-                  note = f"build {level.get('build')} · {level.get('level')}" + (f" ({level['reason']})" if level.get("reason") else "")
+                  if why == level.get("reason"):
+                      why = ""  # an unsupported native case: the limitation is the level's reason
+                  note = f"{r.get('runner')} · build {level.get('build')} · {level.get('level')}" + (f" ({level['reason']})" if level.get("reason") else "")
                   why = note + (" · " + why if why else "")
               elif no_level:
                   why = (why + " · " if why else "") + "no walls level recorded"
