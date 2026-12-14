@@ -1742,6 +1742,16 @@ mod tests {
     }
 
     #[test]
+    fn the_box_image_is_built_through_the_real_job_rule() {
+        let _s = image::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (vm, _fake, client) = with_fake_client((true, true));
+        *client.fail.lock().unwrap() = Some("image".into()); // `image exists` says no
+        assert_eq!(image::ensure_box_image(&*vm), Ok(image::BoxImage::Ready(image::box_image())));
+        let firsts: Vec<String> = client.calls.lock().unwrap().iter().map(|a| a[0].clone()).collect();
+        assert_eq!(firsts, ["image", "rm", "run", "commit", "rm", "images"]);
+    }
+
+    #[test]
     fn the_same_operation_runs_once() {
         let (vm, _fake, client) = with_fake_client((true, true));
         let op = OperationKey("same".into());

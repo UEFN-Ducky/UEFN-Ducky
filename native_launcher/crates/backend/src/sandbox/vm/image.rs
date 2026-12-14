@@ -9,10 +9,12 @@ use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-/// Debian's recipe, built inside the VM by Podman.
+/// Debian's recipe: what the image holds and what its tag hashes. [`ensure_box_image_for`]
+/// makes the same image with `podman run` and `podman commit`.
 pub const RECIPE: &str = include_str!("../box.Containerfile");
 
 const REPO: &str = "ducky-box";
+const WORKDIR: &str = "/sandbox/work";
 const BUILD_TIMEOUT: Duration = Duration::from_secs(900);
 const QUICK_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -78,7 +80,7 @@ pub fn recipe_for(os: &BoxOs) -> String {
     format!(
         "# The image every VM sandbox box starts from. Pinned to the multi-arch\n\
          # manifest list (OCI index) so x64 and ARM64 hosts both resolve it.\n\
-         FROM {}\nRUN {}\nWORKDIR /sandbox/work\n",
+         FROM {}\nRUN {}\nWORKDIR {WORKDIR}\n",
         os.from, os.install
     )
 }
@@ -150,6 +152,10 @@ pub fn ensure_box_image(engine: &dyn Commands) -> Result<BoxImage, String> {
 /// Make sure `os`'s box image exists in the VM, building it the first time.
 /// Errors are the person-facing sentence; nothing is remembered, so the next
 /// call tries the build again.
+///
+/// The engine runs `podman` jobs only, and a Containerfile would have to sit where Podman
+/// runs (this PC on Windows and Linux, the guest on macOS). So the recipe runs as one
+/// container that is committed: the same steps, no file and no other program anywhere.
 pub fn ensure_box_image_for(engine: &dyn Commands, os: &BoxOs) -> Result<BoxImage, String> {
     let tag = box_image_for(os);
     if run(engine, "exists", "podman", &["image", "exists", &tag], QUICK_TIMEOUT).map(|(c, _)| c == 0) == Ok(true) {
@@ -167,19 +173,29 @@ pub fn ensure_box_image_for(engine: &dyn Commands, os: &BoxOs) -> Result<BoxImag
     let _done = Done;
 
     let failed = |why: String| format!("The sandbox image could not be built: {why}");
-    // Inside the VM, under /var/tmp: outside every sandbox's mounted folders.
-    let dir = format!("/var/tmp/{}", tag.replace(':', "-"));
-    let write = r#"rm -rf "$1" && mkdir -p "$1" && printf %s "$2" > "$1/Containerfile""#;
-    let recipe = recipe_for(os);
-    let built = run(engine, "write", "sh", &["-c", write, "sh", &dir, &recipe], QUICK_TIMEOUT)
+    let name = builder_name(&tag);
+    let clear = ["rm", "-f", "--ignore", name.as_str()];
+    // `WORKDIR` in a Containerfile makes its folder; `commit --change` only records it.
+    let install = format!("{} && mkdir -p {WORKDIR}", os.install);
+    let workdir = format!("WORKDIR {WORKDIR}");
+    // Without it the image's command would be the install line.
+    let commit = ["commit", "--change", workdir.as_str(), "--change", r#"CMD ["bash"]"#, name.as_str(), tag.as_str()];
+    let _ = run(engine, "clear", "podman", &clear, QUICK_TIMEOUT); // one left by a run that was killed
+    let built = run(engine, "install", "podman", &["run", "--name", &name, os.from, "sh", "-c", &install], BUILD_TIMEOUT)
         .and_then(|(code, last)| if code == 0 { Ok(()) } else { Err(last) })
-        .and_then(|()| run(engine, "build", "podman", &["build", "-t", &tag, &dir], BUILD_TIMEOUT))
+        .and_then(|()| run(engine, "commit", "podman", &commit, BUILD_TIMEOUT))
         .and_then(|(code, last)| if code == 0 { Ok(()) } else { Err(last) });
-    let _ = run(engine, "cleanup", "rm", &["-rf", &dir], QUICK_TIMEOUT);
+    let _ = run(engine, "cleanup", "podman", &clear, QUICK_TIMEOUT);
     built.map_err(failed)?;
 
     remove_older(engine, os, &tag);
     Ok(BoxImage::Ready(tag))
+}
+
+/// The container a build installs into: `box-build-<the tag's own part>`. No `ducky-`
+/// start, so it never reads as a chat's box.
+fn builder_name(tag: &str) -> String {
+    format!("box-build-{}", tag.rsplit(':').next().unwrap_or_default())
 }
 
 /// Best effort: an old image of the same OS left behind only costs disk until next time.
@@ -253,6 +269,10 @@ mod tests {
     impl Commands for Podman {
         fn run(&self, _op: &OperationKey, _owner: &OwnerKey, job: &JobSpec) -> VmResult<JobResult> {
             job.validate()?;
+            // As the real engine (`Vm::job`): podman jobs only.
+            if job.program != "podman" {
+                return Err(super::super::contracts::VmError::BadRequest { reason: format!("the VM runs podman and service jobs, not {:?}", job.program) });
+            }
             let mut line = vec![job.program.clone()];
             line.extend(job.args.iter().cloned());
             self.jobs.lock().unwrap().push(line);
@@ -260,12 +280,15 @@ mod tests {
             let mut images = self.images.lock().unwrap();
             match (job.program.as_str(), a.as_slice()) {
                 ("podman", ["image", "exists", t]) => ok(if images.iter().any(|i| i == t) { 0 } else { 1 }, "", ""),
-                ("podman", ["build", "-t", t, _]) => {
+                ("podman", ["run", "--name", _, _, "sh", "-c", _]) => {
                     let mut fails = self.fail_builds.lock().unwrap();
                     if *fails > 0 {
                         *fails -= 1;
-                        return ok(125, "STEP 2/3: RUN apt-get update\n", "Error: temporary failure resolving 'deb.debian.org'\n");
+                        return ok(100, "Get:1 http://deb.debian.org\n", "Error: temporary failure resolving 'deb.debian.org'\n");
                     }
+                    ok(0, "", "")
+                }
+                ("podman", ["commit", .., _, t]) => {
                     images.push(t.to_string());
                     ok(0, "", "")
                 }
@@ -320,7 +343,7 @@ mod tests {
         let _s = serial();
         let podman = Podman::new(&[&box_image()], 0);
         assert_eq!(ensure_box_image(&podman), Ok(BoxImage::Ready(box_image())));
-        assert_eq!(podman.count("build"), 0);
+        assert_eq!(podman.count("run"), 0);
         assert_eq!(podman.jobs.lock().unwrap().len(), 1);
     }
 
@@ -332,10 +355,13 @@ mod tests {
             ensure_box_image(&podman),
             Err("The sandbox image could not be built: Error: temporary failure resolving 'deb.debian.org'".into())
         );
-        // The temp folder is cleaned up even after a failure.
-        assert!(podman.jobs.lock().unwrap().iter().any(|j| j[0] == "rm" && j[2].starts_with("/var/tmp/ducky-box-")));
+        // The build's container is removed even after a failure, and nothing was committed.
+        let name = builder_name(&box_image());
+        assert_eq!(podman.jobs.lock().unwrap().last().unwrap()[1..], ["rm", "-f", "--ignore", name.as_str()]);
+        assert_eq!(podman.count("commit"), 0);
         assert_eq!(ensure_box_image(&podman), Ok(BoxImage::Ready(box_image())));
-        assert_eq!(podman.count("build"), 2);
+        assert_eq!(podman.count("run"), 2);
+        assert_eq!(podman.count("commit"), 1);
     }
 
     #[test]
@@ -354,7 +380,33 @@ mod tests {
         let answer = ensure_box_image(&podman);
         BUILDING.store(false, Ordering::Release);
         assert_eq!(answer, Ok(BoxImage::SettingUp));
-        assert_eq!(podman.count("build"), 0);
+        assert_eq!(podman.count("run"), 0);
+    }
+
+    #[test]
+    fn a_build_runs_the_recipe_with_podman_jobs_only() {
+        let _s = serial();
+        for os in BOX_OSES {
+            // The fake refuses any other program, as the real engine does.
+            let podman = Podman::new(&[], 0);
+            let tag = box_image_for(os);
+            assert_eq!(ensure_box_image_for(&podman, os), Ok(BoxImage::Ready(tag.clone())), "{}", os.id);
+            let jobs = podman.jobs.lock().unwrap().clone();
+            assert!(jobs.iter().all(|j| j[0] == "podman"), "{jobs:?}");
+            let name = builder_name(&tag);
+            assert!(!name.starts_with("ducky-") && !name.contains(':'), "{name}");
+            let install = format!("{} && mkdir -p /sandbox/work", os.install);
+            let steps: Vec<Vec<&str>> = jobs.iter().map(|j| j[1..].iter().map(String::as_str).collect()).collect();
+            assert_eq!(steps[0], ["image", "exists", tag.as_str()]);
+            assert_eq!(steps[1], ["rm", "-f", "--ignore", name.as_str()]);
+            assert_eq!(steps[2], ["run", "--name", name.as_str(), os.from, "sh", "-c", install.as_str()]);
+            assert_eq!(steps[3], ["commit", "--change", "WORKDIR /sandbox/work", "--change", r#"CMD ["bash"]"#, name.as_str(), tag.as_str()]);
+            assert_eq!(steps[4], ["rm", "-f", "--ignore", name.as_str()]);
+            // The recipe's own lines are what ran: nothing in it is left out of the build.
+            let recipe = recipe_for(os);
+            assert!(recipe.contains(&format!("FROM {}\n", os.from)) && recipe.contains(&format!("RUN {}\n", os.install)) && recipe.ends_with("WORKDIR /sandbox/work\n"));
+            assert_eq!(recipe.lines().filter(|l| !l.starts_with('#')).count(), 3, "a new recipe line needs its build step");
+        }
     }
 
     #[test]
