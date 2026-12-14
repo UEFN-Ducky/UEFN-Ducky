@@ -1,0 +1,3 @@
+# Tests read their own source with include_str! and look for "\n}\n": a CRLF checkout
+# (core.autocrlf=true on Windows) breaks every one of them. Keep Rust sources LF everywhere.
+*.rs text eol=lf

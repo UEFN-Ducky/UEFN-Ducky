@@ -1482,6 +1482,12 @@ pub(crate) mod tests {
         }
     }
 
+    /// A timing test's engine never reaches this PC's real inventory: on a PC where Ducky's
+    /// VM was set up, building it the first time costs more than the test's margin.
+    fn no_inventory(e: &VmEngine) {
+        assert!(e.inventory_source.set(Box::new(|| None)).is_ok());
+    }
+
     pub(crate) fn engine(slow: Duration, patience: Duration) -> (Arc<VmEngine>, Arc<FakeDriver>) {
         let fake = Arc::new(FakeDriver { slow, ps: Mutex::new("[]".into()), ..FakeDriver::default() });
         let e = VmEngine::new(Os::Windows, "ducky-1", Box::new(Shared(Arc::clone(&fake))), patience, Duration::from_secs(600));
@@ -1644,6 +1650,7 @@ pub(crate) mod tests {
     #[test]
     fn a_caller_past_its_patience_is_told_to_come_back() {
         let (e, fake) = engine(Duration::from_millis(400), Duration::from_millis(50));
+        no_inventory(&e);
         match e.ensure_ready() {
             Err(VmError::Refused { reason, .. }) => assert!(reason.starts_with(SETTING_UP), "{reason}"),
             other => panic!("{other:?}"),
@@ -1656,6 +1663,7 @@ pub(crate) mod tests {
     #[test]
     fn progress_names_the_setup_step() {
         let (e, _fake) = engine(Duration::from_millis(400), Duration::from_millis(50));
+        no_inventory(&e);
         assert_eq!(e.progress(), "");
         match e.ensure_ready() {
             Err(VmError::Refused { reason, .. }) => assert_eq!(reason, format!("{SETTING_UP} Now: downloading Podman.")),
