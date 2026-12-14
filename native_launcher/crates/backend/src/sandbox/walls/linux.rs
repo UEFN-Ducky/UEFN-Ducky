@@ -78,23 +78,87 @@ pub fn linux_rules(sandbox: &Path, home: &Path, toolchains: &[PathBuf], containe
     }
 }
 
-/// `policy` as bubblewrap can take it: bwrap stops on the first bind whose source is missing
-/// ("Can't find source path"), and then no walled program starts at all. A granted folder
-/// outside the sandbox that does not exist (a toolchain home this PC never installed) is left
-/// out, never its parent, and nothing is created. The sandbox's own `work` and Ducky's tools
-/// folder must exist: without one the run is refused by name.
-pub fn bindable(mut policy: Policy, sandbox: &Path, exists: impl Fn(&Path) -> bool) -> Result<Policy, String> {
-    let tools = paths::tools_root();
-    for needed in [sandbox.join("work"), tools.clone()] {
-        if !exists(&needed) {
-            return Err(format!("The sandbox folder {} is missing, so nothing can run inside the walls. Open the sandbox again to rebuild it.", needed.display()));
-        }
-    }
-    // The sandbox's own folders stay as they are: `paths` makes them, and a miss there is not a toolchain's.
-    let keep = |dir: &PathBuf| dir.starts_with(sandbox) || *dir == tools || exists(dir);
+/// The granted folders that are Ducky's own: every sandbox folder, its build folder and the
+/// shared tools folder. [`make_own`] makes them before a walled start; nothing else is made.
+fn own_folders(sandbox: &Path) -> Vec<PathBuf> {
+    let mut own: Vec<PathBuf> = paths::SUBDIRS.iter().map(|sub| sandbox.join(sub)).collect();
+    own.extend([paths::build_folder(sandbox), paths::tools_root()]);
+    own
+}
+
+/// `policy` as bubblewrap can take it (macOS takes the same list): bwrap stops on the first
+/// bind whose source is missing ("Can't find source path"), and then no walled program starts
+/// at all. One rule for every granted folder: Ducky's own ([`own_folders`]) stay, missing or
+/// not, because every walled start makes them first ([`make_own`]); any other folder that does
+/// not exist (a toolchain home this PC never installed) is left out, never its parent, and
+/// never created. Makes nothing itself: the rules are also read for sandboxes that don't exist.
+pub fn bindable(mut policy: Policy, sandbox: &Path, exists: impl Fn(&Path) -> bool) -> Policy {
+    let own = own_folders(sandbox);
+    let keep = |dir: &PathBuf| own.contains(dir) || exists(dir);
     policy.rw.retain(keep);
     policy.ro.retain(keep);
-    Ok(policy)
+    policy
+}
+
+/// `dir` is a folder itself, never a link to one.
+fn real_folder(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir())
+}
+
+/// Makes `rest` below `root` one folder at a time. A link or a file on the way is refused, so
+/// nothing is ever made through a link a walled program left pointing outside the sandbox.
+fn make_below(root: &Path, rest: &Path) -> Result<(), String> {
+    let mut at = root.to_path_buf();
+    for part in rest.components() {
+        at.push(part);
+        if real_folder(&at) {
+            continue;
+        }
+        if std::fs::symlink_metadata(&at).is_ok() {
+            return Err(format!("Ducky's sandbox folder {} is a link or a file, not a folder, so nothing can run inside the walls. Clear the sandbox to rebuild it.", at.display()));
+        }
+        // Another start may have made it in between: that is fine.
+        if let Err(error) = std::fs::create_dir(&at) {
+            if !real_folder(&at) {
+                return Err(format!("Ducky could not make its own sandbox folder {}: {error}. This is a fault in Ducky, not in your program.", at.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Before a walled start on macOS or Linux: every one of Ducky's own granted folders exists
+/// ([`own_folders`]), as Windows makes its shared folders before use. The sandbox folder itself
+/// must be there (nothing at or above it is made); a fresh one has no `temp/cargo-target` yet.
+pub fn make_own(sandbox: &Path) -> Result<(), String> {
+    make_own_with(sandbox, super::drives::made)
+}
+
+/// [`make_own`] with the maker of Ducky's shared folders (outside the sandbox) given.
+fn make_own_with(sandbox: &Path, shared: impl Fn(&Path, &str) -> Result<(), String>) -> Result<(), String> {
+    if !real_folder(sandbox) {
+        return Err(format!("The sandbox folder {} is missing, so nothing can run inside the walls. Open the sandbox again to rebuild it.", sandbox.display()));
+    }
+    let tools = paths::tools_root();
+    for dir in own_folders(sandbox) {
+        match dir.strip_prefix(sandbox) {
+            Ok(rest) => make_below(sandbox, rest)?,
+            Err(_) => shared(&dir, if dir == tools { "tools" } else { "build" })?,
+        }
+    }
+    Ok(())
+}
+
+/// The first folder `policy` asks bubblewrap to bind that is not there, as the refusal the
+/// helper answers instead of starting: bwrap's own "Can't find source path" stops every walled
+/// program and reads as the person's fault. It is Ducky's ([`bindable`] and [`make_own`] exist
+/// so this never happens), and the text says so.
+pub fn missing_bind(policy: &Policy, exists: impl Fn(&Path) -> bool) -> Option<String> {
+    let gone = policy.rw.iter().chain(&policy.ro).find(|dir| !exists(dir))?;
+    Some(format!(
+        "Ducky asked the walls for a folder that does not exist: {}. This is a fault in Ducky, not in your program: open the sandbox again, and report it if it stays.",
+        gone.display()
+    ))
 }
 
 /// The distro ids in `/etc/os-release`: `ID` first, then each `ID_LIKE` word.
@@ -225,11 +289,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// `rules()` on a PC where only `present` (and the sandbox and tools folders) exist.
-    fn on_a_pc_with(present: &[&str]) -> Result<Policy, String> {
-        let sbx = Path::new(SBX);
-        let there: Vec<PathBuf> = present.iter().map(PathBuf::from).chain([sbx.join("work"), paths::tools_root()]).collect();
-        bindable(rules(), sbx, |dir| there.iter().any(|t| t == dir))
+    /// `rules()` on a PC where only `present` exists: not even the sandbox's own folders.
+    fn on_a_pc_with(present: &[&str]) -> Policy {
+        let there: Vec<PathBuf> = present.iter().map(PathBuf::from).collect();
+        bindable(rules(), Path::new(SBX), |dir| there.iter().any(|t| t == dir))
     }
 
     fn outside_the_sandbox(p: &Policy) -> Vec<PathBuf> {
@@ -238,9 +301,10 @@ mod tests {
 
     #[test]
     fn a_pc_without_any_tool_home_binds_none_of_them() {
-        let p = on_a_pc_with(&[]).unwrap();
+        let p = on_a_pc_with(&[]);
         assert_eq!(outside_the_sandbox(&p), Vec::<PathBuf>::new(), "a bind whose source is missing stops bwrap");
-        // What the sandbox itself needs is all still there.
+        // What the sandbox itself needs is all still there, though none of it exists yet: the
+        // rules are read for a sandbox that was never opened, and a start makes them first.
         let before = rules();
         for own in before.rw.iter().chain(&before.ro).filter(|g| g.starts_with(SBX)) {
             assert!(p.rw.contains(own) || p.ro.contains(own), "{own:?} was dropped");
@@ -251,13 +315,13 @@ mod tests {
 
     #[test]
     fn only_the_tool_homes_that_exist_are_bound() {
-        let p = on_a_pc_with(&["/home/p/.cargo/bin", "/home/p/.volta", "/usr/local", "/home/p", "/home/p/.cargo"]).unwrap();
+        let p = on_a_pc_with(&["/home/p/.cargo/bin", "/home/p/.volta", "/usr/local", "/home/p", "/home/p/.cargo"]);
         let want: Vec<PathBuf> = ["/usr/local", "/home/p/.cargo/bin", "/home/p/.volta"].iter().map(PathBuf::from).collect();
         assert_eq!(outside_the_sandbox(&p), want, "only what exists, and never a parent of what is missing");
         assert!(p.ro.contains(&PathBuf::from("/home/p/.volta")) && !p.rw.contains(&PathBuf::from("/home/p/.volta")), "still read-only");
         // Everything there: the rules are unchanged.
         let all = rules();
-        let kept = bindable(rules(), Path::new(SBX), |_| true).unwrap();
+        let kept = bindable(rules(), Path::new(SBX), |_| true);
         assert_eq!((kept.rw, kept.ro), (all.rw, all.ro));
     }
 
@@ -265,19 +329,87 @@ mod tests {
     fn a_missing_writable_folder_outside_the_sandbox_is_left_out_too() {
         let mut policy = rules();
         policy.rw.push("/home/p/repo/.git/worktrees/gone".into());
-        let there = [Path::new(SBX).join("work"), paths::tools_root()];
-        let p = bindable(policy, Path::new(SBX), |dir| there.iter().any(|t| t == dir)).unwrap();
+        // Inside the sandbox, but not a folder a start makes: left out as well.
+        let stray = Path::new(SBX).join("work").join("tree").join(".git");
+        policy.ro.push(stray.clone());
+        let p = bindable(policy, Path::new(SBX), |_| false);
         assert!(!p.rw.contains(&PathBuf::from("/home/p/repo/.git/worktrees/gone")));
+        assert!(!p.ro.contains(&stray));
+    }
+
+    /// An empty sandbox folder in a new temp folder: `(base, sandbox)`.
+    fn fresh_sandbox() -> (PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!("ducky-linux-own-{}", crate::api::uuid4()));
+        let sandbox = base.join("box");
+        std::fs::create_dir_all(&sandbox).unwrap();
+        (base, sandbox)
     }
 
     #[test]
-    fn a_sandbox_without_its_work_or_tools_folder_is_refused_by_name() {
-        let sbx = Path::new(SBX);
-        for missing in [sbx.join("work"), paths::tools_root()] {
-            let refused = bindable(rules(), sbx, |dir| dir != missing.as_path()).unwrap_err();
-            assert!(refused.contains(&missing.display().to_string()), "{refused}");
-            assert!(refused.starts_with("The sandbox folder ") && !refused.contains("bwrap"), "{refused}");
+    fn a_fresh_sandbox_gets_its_own_folders_and_binds_only_what_exists() {
+        let (base, sandbox) = fresh_sandbox();
+        let shared = std::cell::RefCell::new(Vec::new());
+        let note = |dir: &Path, what: &str| {
+            shared.borrow_mut().push((dir.to_path_buf(), what.to_string()));
+            Ok(())
+        };
+        make_own_with(&sandbox, note).unwrap();
+        for sub in paths::SUBDIRS {
+            assert!(sandbox.join(sub).is_dir(), "{sub} was not made");
         }
+        assert!(sandbox.join("temp").join("cargo-target").is_dir(), "the build folder was not made");
+        assert_eq!(*shared.borrow(), vec![(paths::tools_root(), "tools".to_string())], "the tools folder goes to its own maker");
+        // The rules of that sandbox on a PC with no tool home: every source is there.
+        let home = base.join("home");
+        let there = |dir: &Path| dir.exists() || dir == paths::tools_root();
+        let p = bindable(linux_rules(&sandbox, &home, &[], "ducky-sbx-c1"), &sandbox, there);
+        assert!(p.rw.contains(&sandbox.join("temp").join("cargo-target")) && p.ro.contains(&paths::tools_root()));
+        assert!(!p.ro.contains(&home.join(".volta")) && !home.exists(), "an absent tool home is left out, never made");
+        assert_eq!(missing_bind(&p, there), None, "bwrap is asked for nothing that is missing");
+        // A second start changes nothing.
+        make_own_with(&sandbox, note).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_sandbox_that_is_gone_is_refused_and_nothing_is_made() {
+        let (base, sandbox) = fresh_sandbox();
+        let gone = base.join("gone");
+        let refused = make_own_with(&gone, |_, _| panic!("nothing is made for a missing sandbox")).unwrap_err();
+        assert!(refused.starts_with("The sandbox folder ") && refused.contains(&gone.display().to_string()) && !refused.contains("bwrap"), "{refused}");
+        assert!(!gone.exists(), "the sandbox folder itself is never made here");
+        // A file where a folder belongs is refused by name, not written over.
+        std::fs::write(sandbox.join("temp"), "x").unwrap();
+        let refused = make_own_with(&sandbox, |_, _| Ok(())).unwrap_err();
+        assert!(refused.contains(&sandbox.join("temp").display().to_string()) && refused.contains("not a folder"), "{refused}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_the_sandbox_is_never_followed_out_of_it() {
+        let (base, sandbox) = fresh_sandbox();
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, sandbox.join("temp")).unwrap();
+        let refused = make_own_with(&sandbox, |_, _| Ok(())).unwrap_err();
+        assert!(refused.contains(&sandbox.join("temp").display().to_string()) && refused.contains("a link"), "{refused}");
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none(), "nothing was made through the link");
+        // The sandbox itself as a link is no sandbox.
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(make_own_with(&link, |_, _| Ok(())).unwrap_err().starts_with("The sandbox folder "));
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_bind_that_is_still_missing_names_the_folder_and_says_it_is_duckys_fault() {
+        let gone = Path::new(SBX).join("temp").join("cargo-target");
+        let why = missing_bind(&rules(), |dir| dir != gone).unwrap();
+        assert!(why.contains(&gone.display().to_string()) && why.contains("a fault in Ducky, not in your program"), "{why}");
+        assert!(!why.contains("bwrap") && !why.contains("did not start"), "{why}");
+        assert_eq!(missing_bind(&rules(), |_| true), None);
     }
 
     #[test]

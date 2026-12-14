@@ -119,6 +119,10 @@ fn exec(args: &[String]) -> u8 {
     let cmd = planned(cmd, &exe, &values);
     #[cfg(target_os = "linux")]
     bundled_bwrap_first();
+    // bwrap would stop on it with "Can't find source path" and nothing else: name it instead.
+    if let Some(why) = (os == Os::Linux).then(|| super::linux::missing_bind(&policy, |dir| dir.exists())).flatten() {
+        return fail(EXIT_WALLS, &format!("sandbox walls: {why}"));
+    }
     match run(os, &policy, cmd) {
         Ok(code) => code,
         Err(why) => fail(EXIT_WALLS, &format!("sandbox walls: {why}")),
