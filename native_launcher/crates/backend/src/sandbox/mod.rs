@@ -778,6 +778,14 @@ async fn image_run(api: &Arc<Api>, conv_id: &str, args: &Fields) -> Result<Value
     if !why.is_empty() {
         return Ok(fail(why));
     }
+    let room = resource_control::budgets().containers;
+    let active = locked(&BACKGROUND).iter().filter(|(_, run)| run.result.is_none() && run.container.is_some()).count() as u64;
+    if room.memory_mb > 0 && (active + 1).saturating_mul(containers::DEFAULT_RUN_RESERVE_MB) > room.memory_mb {
+        return Ok(fail(format!(
+            "Containers budget is full ({} MB limit; {} active container run(s)). Stop a run with sandbox_stop or raise the containers budget in Settings (sandbox_set_budget).",
+            room.memory_mb, active
+        )));
+    }
     let (cid, given) = (conv_id.to_string(), args.clone());
     if !crate::store::pyjson::truthy(args.get("background").unwrap_or(&Value::Null)) {
         return blocking(move || image_run_now(&cid, &given, None)).await?;

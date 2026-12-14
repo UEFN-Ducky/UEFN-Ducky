@@ -34,6 +34,8 @@ use super::volumes::{Kind as VolumeKind, Volumes};
 /// The memory cap of one image run when the caller names none.
 // ponytail: fixed half of the VM's 2 GB; the containers budget (S8.26) replaces it once wired.
 pub const DEFAULT_MEMORY_MB: u64 = 1024;
+/// Default memory reservation per active background image run when checking the containers budget.
+pub const DEFAULT_RUN_RESERVE_MB: u64 = 384;
 const MIN_MEMORY_MB: u64 = 64;
 
 /// `images` and `images_why` for `sandbox_open` / `sandbox_status`. Reads state only.

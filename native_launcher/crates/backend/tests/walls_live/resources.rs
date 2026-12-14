@@ -268,10 +268,10 @@ fn budget_per_row(b: &mut dyn Budgets, _: &DataRoot, _: Open) -> Result<(), Stri
 
 /// Only the over-budget job stops, within the deadline, with a memory reason.
 fn over_cap_stops_alone(pool: Pool, b: &mut dyn Budgets, root: &DataRoot) -> Result<(), String> {
-    let budget_mb = if pool == Pool::Containers { 512 } else { 1024 };
-    b.set(pool, Cap { memory_mb: budget_mb, cores: 2 })?;
+    b.set(pool, Cap { memory_mb: 1024, cores: 2 })?;
     let calm = b.start(&JobSpec::new(pool, "calm", 256, 64, 1), root)?;
-    let hog = b.start(&JobSpec::new(pool, "hog", 256, 768, 1), root)?;
+    let hog_mb = if pool == Pool::Containers { 1280 } else { 768 };
+    let hog = b.start(&JobSpec::new(pool, "hog", 256, hog_mb, 1), root)?;
     wait_until(b, "the over-budget job to stop", |b| stopped(b, hog))?;
     let Outcome::Stopped(reason) = b.outcome(hog) else { unreachable!() };
     check(reason.to_lowercase().contains("memory"), || format!("stop reason names no memory cap: {reason:?}"))?;
