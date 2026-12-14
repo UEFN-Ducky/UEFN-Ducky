@@ -747,6 +747,15 @@ impl Manager {
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         let state = session.to_dict();
                         let (alive, code) = (state["alive"].as_bool().unwrap_or(true), state["exit_code"].as_i64());
+                        if walls_start_error(true, alive, code, "").is_some() {
+                            // The helper said why on its way out; the pty's reader may still be delivering it.
+                            for _ in 0..10 {
+                                if !session.tail(2000).trim().is_empty() {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
+                        }
                         if let Some(why) = walls_start_error(true, alive, code, &session.tail(2000)) {
                             return Err((true, why));
                         }
