@@ -274,6 +274,15 @@ def test_windows_install_check_bounds_the_smoke_and_keeps_its_logs():
     run = smoke["run"]
     start = next(line for line in run.splitlines() if "Start-Process" in line)
     assert "--runtime-smoke" in start and "-Wait" not in start  # never an unbounded wait
+    # The smoke runs on the Python app's exe, never the launcher at the install root (a released
+    # launcher without the flag starts the whole app); an old layout fails, with no fallback.
+    assert start.strip().startswith("$p = Start-Process $exe ")
+    assert '$exe = "$env:INSTALL_DIR\\host\\UEFN-Ducky.exe"' in run
+    assert 'INSTALL_DIR\\UEFN-Ducky.exe' not in run
+    missing = next(line for line in run.splitlines() if "if (-not (Test-Path $exe))" in line)
+    assert "is missing" in missing and missing.rstrip().endswith("exit 1 }")
+    assert "elseif (-not (Test-Path $out)) { $why = \"runtime smoke wrote no result" in run  # a missing report fails
+    assert "(Get-Content $out | ConvertFrom-Json).ok" in run
     assert "Wait-Process -Timeout 300" in run
     assert "'runtime smoke did not return in 5 minutes'" in run
     assert "taskkill /PID $p.Id /T /F" in run  # the app and its children

@@ -118,7 +118,11 @@ jobs:
         run: |
           $out = "$env:RUNNER_TEMP\smoke.json"
           $ev = "$env:RUNNER_TEMP\smoke-evidence"; New-Item -ItemType Directory -Force $ev | Out-Null
-          $p = Start-Process "$env:INSTALL_DIR\UEFN-Ducky.exe" -ArgumentList '--runtime-smoke', $out -PassThru -RedirectStandardOutput "$ev\stdout.txt" -RedirectStandardError "$ev\stderr.txt"
+          # --runtime-smoke belongs to the Python app at host\UEFN-Ducky.exe; the install root's
+          # UEFN-Ducky.exe is the launcher, and a released one that lacks the flag starts the whole app.
+          $exe = "$env:INSTALL_DIR\host\UEFN-Ducky.exe"
+          if (-not (Test-Path $exe)) { "::error::host\UEFN-Ducky.exe is missing under $($env:INSTALL_DIR): an old install layout, no runtime smoke to run"; exit 1 }
+          $p = Start-Process $exe -ArgumentList '--runtime-smoke', $out -PassThru -RedirectStandardOutput "$ev\stdout.txt" -RedirectStandardError "$ev\stderr.txt"
           $null = $p.Handle  # keeps ExitCode readable without -Wait
           $p | Wait-Process -Timeout 300 -ErrorAction SilentlyContinue
           $why = ''
