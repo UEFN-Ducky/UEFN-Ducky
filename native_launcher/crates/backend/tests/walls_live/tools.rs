@@ -1670,11 +1670,18 @@ mod plain {
 
     #[test]
     fn a_trace_reply_names_a_folder_holding_the_file() {
-        let file = Path::new("C:/Users/p/AppData/Local/Temp/ducky-walls-live/c14-1/outside/c14-denied/secret.txt");
-        let reply = json!({"ok": false, "denied": ["C:\\Users\\p\\AppData\\Local\\Temp\\ducky-walls-live\\c14-1\\outside"]}).to_string();
+        // Each OS in its own spelling: off Windows `C:` is a folder name, not a drive, so a
+        // Windows path there has one folder more and `C:/Users` would count as deep enough.
+        let (file, holder, broad) = if cfg!(windows) {
+            ("C:/Users/p/AppData/Local/Temp/ducky-walls-live/c14-1/outside/c14-denied/secret.txt", "C:\\Users\\p\\AppData\\Local\\Temp\\ducky-walls-live\\c14-1\\outside", "C:/Users")
+        } else {
+            ("/home/p/.cache/ducky-walls-live/c14-1/outside/c14-denied/secret.txt", "/home/p/.cache/ducky-walls-live/c14-1/outside", "/home")
+        };
+        let file = Path::new(file);
+        let reply = json!({"ok": false, "denied": [holder]}).to_string();
         assert!(names_an_ancestor(&reply, file));
         assert!(!names_an_ancestor(r#"{"ok": false, "error": "denied"}"#, file));
-        assert!(!names_an_ancestor(r#"{"denied": ["C:/Users"]}"#, file), "too broad to count");
+        assert!(!names_an_ancestor(&json!({"denied": [broad]}).to_string(), file), "too broad to count");
     }
 
     #[test]

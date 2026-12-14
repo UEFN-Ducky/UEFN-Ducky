@@ -89,7 +89,8 @@ pub const STEPS: &[Step] = &[
     cases("S9.18", "VM fallback on Windows without native walls in CI", &[Host::Windows], &["guests::", "services::files_"]),
     cases("S9.19", "Apple silicon hardware coverage", &[Host::MacOs], &["native::escape::", "tools::", "guests::"]),
     cases("S9.20", "Watchdog, apps budget and cost checks on this PC", ANY_HOST, &["caps::watchdog_", "caps::apps_", "caps::cost_"]),
-    cases("S9.29", "Connection-loop checks on this PC", ANY_HOST, &["sockets"]),
+    // By prefix: the bare word also selects `speed::leak_relay_sockets_close`, which is S9.11's.
+    cases("S9.29", "Connection-loop checks on this PC", ANY_HOST, &["caps::net::sockets_"]),
 ];
 
 /// What a group of live cases needs and leaves behind. `samples`: the least number of
@@ -131,8 +132,9 @@ pub const MANIFEST: &[Group] = &[
     group("speed::", ANY_HOST, "native walls vs unwalled control", "launch-speed medians of 20 ABBA trials after 2 warmups; leaks back to baseline", 8, "its DataRoot"),
 ];
 
-/// Ignored entries that are not live cases: children and helpers other cases start.
-pub const HELPERS: &[&str] = &["launch", "support_sleeper", "::probe_child", "::hog_name", "::hog_child", "::loop_child"];
+/// Ignored entries that are not live cases: children and helpers other cases start, and the
+/// VM set-up a fresh CI machine runs first (it checks nothing and does nothing unasked).
+pub const HELPERS: &[&str] = &["launch", "support_sleeper", "::probe_child", "::hog_name", "::hog_child", "::loop_child", "::setup_vm_on_a_fresh_machine"];
 
 /// The words the CI workflows pass (each alone on macOS): each must select a live case.
 pub const CI_WORDS: &[&str] = &["report_level", "escape", "tools", "review", "images", "vm", "stacks", "kube", "k8s", "watchdog", "refused_or_vm", "speed", "sockets"];
