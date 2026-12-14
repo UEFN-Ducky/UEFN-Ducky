@@ -166,7 +166,9 @@ pub(crate) fn attachment_url(conv_id: &str, picture: &str) -> String {
 }
 
 fn attachment_url_with(port: i64, conv_id: &str, picture: &str, secret: Option<&str>) -> String {
-    let name = Path::new(picture).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    // The file's name after either separator, on every OS: `picture` can come from a stored
+    // record, and `Path::file_name` on Linux and macOS keeps a whole `C:\box\shot.png`.
+    let name = picture.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().filter(|name| !matches!(*name, "." | "..")).unwrap_or_default();
     let file = format!("{conv_id}/{name}");
     // No chat: today's `/chat-attachments//<name>`, unsigned; two callers rewrite that text.
     let path = if conv_id.is_empty() { format!("/chat-attachments/{file}") } else { crate::sources::known::signed_path_with(secret, "chat-attachments", &file, &file) };
@@ -1469,6 +1471,14 @@ mod tests {
         assert_eq!(sig.len(), 32);
         assert_eq!(url, format!("http://127.0.0.1:4199/chat-attachments/~{sig}/c1/shot.png"));
         assert_eq!(url.trim_start_matches("http://127.0.0.1:4199"), crate::sources::known::signed_path_with(Some("s3cret"), "chat-attachments", "c1/shot.png", "c1/shot.png"));
+        // The link names only the file, whichever OS wrote the path and whichever runs this.
+        for picture in ["/home/p/box/shot.png", "shot.png", r"C:\box/mixed\shot.png", "/home/p/box/shot.png/"] {
+            assert_eq!(attachment_url_with(4199, "c1", picture, Some("s3cret")), url, "{picture}");
+        }
+        // Never a link that climbs out of the chat's folder.
+        for picture in ["..", r"C:\box\..", "/home/p/.", ""] {
+            assert_eq!(attachment_url_with(4199, "c1", picture, Some("s3cret")), attachment_url_with(4199, "c1", "", Some("s3cret")), "{picture}");
+        }
     }
 
     #[test]

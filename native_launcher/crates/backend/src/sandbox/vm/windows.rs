@@ -600,7 +600,10 @@ mod tests {
         for (key, sub) in [("USERPROFILE", "home"), ("HOME", "home"), ("XDG_DATA_HOME", "data"), ("TEMP", "temp")] {
             assert_eq!(get(key), data.join(sub).to_string_lossy(), "{key}");
         }
-        assert!(get("PATH").contains("OpenSSH") && get("PATH").starts_with(r"C:\tools\podman\usr\bin"));
+        // A Windows PATH: `C:\…` holds the separator of every other OS, where it can't be joined.
+        if cfg!(windows) {
+            assert!(get("PATH").contains("OpenSSH") && get("PATH").starts_with(r"C:\tools\podman\usr\bin"));
+        }
         let system = scratch();
         assert_eq!(missing_tool(&system), wsl::WslState::NotInstalled.reason());
         std::fs::write(system.join("wsl.exe"), "").unwrap();
