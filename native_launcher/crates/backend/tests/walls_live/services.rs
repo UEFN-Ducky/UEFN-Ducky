@@ -833,9 +833,13 @@ spec:
 
 /// A Pod for the cluster cases; `spec_extra` at 2 spaces, `container_extra` at 4.
 pub fn pod(name: &str, image: &str, command: &str, spec_extra: &str, container_extra: &str) -> String {
-    let policy = if image.contains("walls-live/") { "Never" } else { "IfNotPresent" };
+    let policy = if image.starts_with(OWN_IMAGE) { "Never" } else { "IfNotPresent" };
     format!("apiVersion: v1\nkind: Pod\nmetadata:\n  name: {name}\nspec:\n{spec_extra}  containers:\n  - name: main\n    image: {image}\n    imagePullPolicy: {policy}\n    command: {command}\n{container_extra}")
 }
+
+/// How a case's own built image starts: loaded into the cluster, never pulled. No `/`: the
+/// product refuses a build tag with one (`vm::build::tag_ok`).
+const OWN_IMAGE: &str = "walls-live-";
 
 const SLEEP: &str = r#"["sleep", "3600"]"#;
 
@@ -857,10 +861,20 @@ fn exec(sb: &Sandbox, pod: &str, script: &str) -> String {
 fn start_cluster(sb: &Sandbox) -> Duration {
     let started = Instant::now();
     let reply = sb.call("sandbox_k8s_start", json!({}), CLUSTER_UP).ok();
+    if let Some(why) = failed_job(&reply.value) {
+        panic!("walls-live: the cluster's start job failed: {why}");
+    }
     wait_until("a Ready node", READY, || nodes_ready(&sb.k8s("kubectl get nodes -o json", CALL).out()).then_some(()));
     let took = started.elapsed();
     eprintln!("walls-live: cluster up in {:.0} s: {}", took.as_secs_f64(), reply.text);
     took
+}
+
+/// A start whose answer already says its job failed: the job's own detail. Waiting for a
+/// Ready node after that only ends in a timeout that hides the reason.
+fn failed_job(answer: &Value) -> Option<String> {
+    let job = &answer["job"];
+    (job["state"] == "failed").then(|| ["detail", "error", "message"].iter().find_map(|key| job[*key].as_str()).map_or_else(|| job.to_string(), String::from))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1109,7 +1123,7 @@ fn cluster_k8s_starts_in_its_own_machine() {
 fn cluster_k8s_runs_the_agents_image() {
     let Some(mut fx) = Fixture::start_cluster_case("k8s-image", CLUSTER_MIN_GB) else { return };
     let sb = fx.sandbox("k8s-image");
-    let (tag, token) = (format!("walls-live/hello:{}", unique("t")), unique("hello"));
+    let (tag, token) = (format!("{OWN_IMAGE}hello:{}", unique("t")), unique("hello"));
     sb.write("img/Dockerfile", &format!("FROM {BUSYBOX}\nRUN mkdir /www && echo {token} > /www/index.html\nCMD [\"httpd\", \"-f\", \"-p\", \"80\", \"-h\", \"/www\"]\n"));
     sb.call("sandbox_image_build", json!({"context": "img", "tag": tag}), UP).ok();
     start_cluster(&sb);
@@ -1423,8 +1437,17 @@ mod offline {
         assert!(k.contains("      volumes:\n      - name: host\n        hostPath: {path: /mnt/c}\n"), "{k}");
         assert!(k.contains("        volumeMounts:\n        - {name: host, mountPath: /host}\n"), "{k}");
         assert!(k.contains("hostPort: 9000") && !k.contains("hostNetwork"));
-        let p = pod("p", "walls-live/hello:1", SLEEP, "", "");
+        let own = format!("{OWN_IMAGE}hello:1");
+        assert!(backend::sandbox::vm::build::tag_ok(&own), "the product takes the case's own tag: {own}");
+        let p = pod("p", &own, SLEEP, "", "");
         assert!(p.contains("imagePullPolicy: Never"), "a loaded image is never pulled: {p}");
+        assert!(pod("p", BUSYBOX, SLEEP, "", "").contains("imagePullPolicy: IfNotPresent"), "a registry image is pulled once");
+        // A start whose job already failed says why at once; a queued or running job waits.
+        let failed = json!({"ok": true, "job": {"id": 3, "state": "failed", "detail": "k3s did not start"}});
+        assert_eq!(failed_job(&failed).as_deref(), Some("k3s did not start"));
+        assert!(failed_job(&json!({"job": {"state": "failed"}})).is_some_and(|why| why.contains("failed")), "no detail: the job itself");
+        assert_eq!(failed_job(&json!({"ok": true, "job": {"state": "running"}})), None);
+        assert_eq!(failed_job(&json!({"ok": true})), None);
         assert!(unique("A").starts_with("a-") && unique("x") != unique("x"));
     }
 
