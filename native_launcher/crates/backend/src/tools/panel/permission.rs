@@ -631,7 +631,7 @@ pub fn decide(rows: &dyn Rows, tool: &str, input: &Value, conv: &str, project_ro
 }
 
 /// The real rows: ducky.db's `workspace_state`, its chats and the person's Settings.
-/// Every call blocks on the store: use it inside `spawn_blocking`.
+/// Every call blocks on the store: prefer `spawn_blocking`, so an async worker is not held.
 pub struct Kv {
     everywhere: bool,
 }
@@ -646,8 +646,19 @@ impl Kv {
     }
 }
 
-fn block<T>(work: impl Future<Output = crate::store::Result<T>>) -> Result<T, String> {
-    tokio::runtime::Handle::current().block_on(work).map_err(|failed| failed.0)
+/// Runs store work to its end from any thread: a runtime worker, a `block_on` caller, a
+/// `spawn_blocking` thread, or a thread with no runtime at all. `Handle::block_on` panics
+/// on a thread that is driving a runtime, so the wait happens on a helper thread.
+/// ponytail: one short-lived thread per row call; the store does its own work off the
+/// runtime (`spawn_blocking`, the writer thread), so a current-thread runtime is fine too.
+fn block<T: Send>(work: impl Future<Output = crate::store::Result<T>> + Send) -> Result<T, String> {
+    static OWN: LazyLock<tokio::runtime::Runtime> =
+        LazyLock::new(|| tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime for the approval rows"));
+    let done = match tokio::runtime::Handle::try_current() {
+        Ok(handle) => std::thread::scope(|scope| scope.spawn(|| handle.block_on(work)).join()).map_err(|_| "the store call stopped".to_string())?,
+        Err(_) => OWN.block_on(work),
+    };
+    done.map_err(|failed| failed.0)
 }
 
 impl Rows for Kv {
@@ -747,6 +758,30 @@ mod tests {
 
     fn bash(command: &str) -> Value {
         json!({"command": command})
+    }
+
+    /// What the real rows hand `block`: store work that finishes off the runtime.
+    fn block_answers() {
+        let read = async { tokio::task::spawn_blocking(|| 7).await.map_err(|e| crate::store::Error(e.to_string())) };
+        assert_eq!(block(read), Ok(7));
+        assert_eq!(block(async { Err::<u32, _>(crate::store::Error("database is locked".into())) }), Err("database is locked".to_string()));
+    }
+
+    #[tokio::test]
+    async fn the_rows_block_on_a_current_thread_runtime() {
+        block_answers();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_rows_block_on_a_runtime_worker_and_a_blocking_thread() {
+        block_answers();
+        tokio::spawn(async { block_answers() }).await.unwrap();
+        tokio::task::spawn_blocking(block_answers).await.unwrap();
+    }
+
+    #[test]
+    fn the_rows_block_on_a_plain_thread() {
+        std::thread::spawn(block_answers).join().unwrap();
     }
 
     fn behavior(out: Value) -> String {
