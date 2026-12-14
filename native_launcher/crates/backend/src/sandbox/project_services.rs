@@ -59,7 +59,9 @@ pub fn set_containers_budget(row: Row) {
 pub fn operations() -> &'static Operations {
     install(|| {
         let row = CONTAINERS.get().copied().unwrap_or(Row { memory_gb: 0.0, cores: 0 });
-        let engine: Arc<dyn Engine> = engine::global().clone();
+        // The VM, never the bare engine: only the VM runs jobs (`podman`, `service …`,
+        // `cluster-start`); the engine's own `run` answers "VM operation not available: run".
+        let engine: Arc<dyn Engine> = super::vm::vm().clone();
         let journal: Arc<dyn Journal> = match FileJournal::new(journal_path()) {
             Ok(journal) => Arc::new(journal),
             Err(e) => {
@@ -754,6 +756,19 @@ mod tests {
         let tools = agent_actions::operations().expect("the tools were handed the operations");
         assert!(std::ptr::eq(tab, &*tools));
         assert!(std::ptr::eq(tab, operations()), "a second call must not open another");
+    }
+
+    #[test]
+    fn the_apps_operations_run_their_jobs_on_the_vm() {
+        // An engine that never opted in answers every job like this: what GitHub's Ubuntu
+        // runner got for `cluster-start` while the operations held the bare engine.
+        let job = JobSpec { program: "service".into(), args: vec!["cluster-start".into(), "dev".into()], cwd: None, env: Vec::new(), timeout: JOB_TIMEOUT };
+        let said = Idle.run(&OperationKey("k".into()), &OwnerKey::new("ducky", "chat"), &job).unwrap_err();
+        assert_eq!(said.to_string(), "VM operation not available: run");
+        let source = include_str!("project_services.rs");
+        let body = &source[source.find("pub fn operations()").unwrap()..source.find("fn install(make").unwrap()];
+        assert!(body.contains("= super::vm::vm().clone();"), "the VM runs jobs (vm.rs `impl Commands for Vm`)");
+        assert!(!body.contains("= engine::global()"), "the bare engine's `run` is the Unavailable default");
     }
 
     #[test]

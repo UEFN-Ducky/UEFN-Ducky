@@ -757,6 +757,18 @@ fn finished(out: Result<Result<Value, String>, tokio::task::JoinError>) -> Value
     }
 }
 
+/// A start whose job already ended failed is not ok: the caller reads why at once (`error` is
+/// the job's own detail), never a start that looks fine and a cluster that never comes. A
+/// fallback that succeeded keeps the answer ok.
+fn failed_job_is_not_ok(mut answer: Value) -> Value {
+    if answer["job"]["state"] == "failed" && answer["fallback"]["state"] != "succeeded" {
+        let why = answer["job"]["detail"].as_str().filter(|detail| !detail.is_empty()).unwrap_or("the job failed").to_string();
+        answer["ok"] = json!(false);
+        answer["error"] = json!(why);
+    }
+    answer
+}
+
 /// `sandbox_image_build(context, tag, dockerfile, timeout_s, no_cache)`: builds inside Ducky's
 /// VM, recorded in the chat's build history (`builds::image_build`). The context is checked
 /// (`builds::parse`) before the card; links out of the sandbox are refused inside the build.
@@ -949,7 +961,7 @@ async fn sandbox_k8s_start(args: Value, who: Value) -> Value {
         ps::submit(ps::operations(), ps::checks(), change)
     })
     .await;
-    reply(&args, &finished(out))
+    reply(&args, &failed_job_is_not_ok(finished(out)))
 }
 
 /// The calls that need this chat's cluster to exist: no card for one that isn't there.
@@ -1166,6 +1178,21 @@ mod tests {
         assert_eq!(refusal(&arm).as_deref(), Some(WINDOWS_ARM64));
         // The tool hands `submit`'s refusal back word for word.
         assert_eq!(super::finished(Ok(Err(SMALL_PC.to_string()))), json!({"ok": false, "error": SMALL_PC}));
+    }
+
+    #[test]
+    fn a_cluster_start_whose_job_failed_is_not_ok() {
+        // GitHub's Ubuntu runner, word for word: ok was true and the case waited 180 s for a node.
+        let failed = json!({"job": {"id": 1, "resource": "ducky-walls-k8s-he-d7b711ae", "state": "failed", "detail": "VM operation not available: run", "progress": []}, "fallback": null, "ok": true});
+        let said = super::failed_job_is_not_ok(super::finished(Ok(Ok(failed))));
+        assert_eq!((said["ok"].clone(), said["error"].clone()), (json!(false), json!("VM operation not available: run")));
+        assert_eq!(said["job"]["state"], "failed", "the job row stays in the answer");
+        // A started, running or queued job, and a failed one whose fallback worked, stay ok.
+        for (state, fallback) in [("succeeded", json!(null)), ("running", json!(null)), ("queued", json!(null)), ("failed", json!({"state": "succeeded"}))] {
+            let fine = super::failed_job_is_not_ok(super::finished(Ok(Ok(json!({"job": {"state": state, "detail": "x"}, "fallback": fallback})))));
+            assert_eq!(fine["ok"], true, "{state}");
+            assert!(fine.get("error").is_none(), "{state}");
+        }
     }
 
     #[tokio::test]
