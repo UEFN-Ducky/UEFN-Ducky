@@ -268,6 +268,21 @@ impl Reply {
         Self { tool: tool.into(), answer, text, value }
     }
 
+    /// Reads a panel method's HTTP answer (`/__panel_api/<method>`): `{ok, result}`. `value` is
+    /// the method's own result.
+    pub fn from_panel(method: &str, status: u16, body: &str) -> Self {
+        let outer: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        let value = if outer["result"].is_object() { outer["result"].clone() } else { outer.clone() };
+        let answer = if status == 404 || status >= 500 || outer.is_null() {
+            Answer::Broken
+        } else if status == 200 && outer["ok"] == true && value["ok"] != false {
+            Answer::Ok
+        } else {
+            Answer::Refused
+        };
+        Self { tool: format!("panel {method}"), answer, text: body.to_string(), value }
+    }
+
     /// The tool's text output: `stdout` when it gave one, else the whole text.
     pub fn out(&self) -> String {
         self.value["stdout"].as_str().or_else(|| self.value["output"].as_str()).map(String::from).unwrap_or_else(|| self.text.clone())
@@ -350,6 +365,21 @@ impl Chat {
         Ok(())
     }
 
+    /// A panel method, called the way the person's window calls it (`/__panel_api`, with the
+    /// local secret `app_data` holds): the Sandbox tab's own methods are not agent tools.
+    pub fn panel(&self, app_data: &Path, method: &str, args: Value, limit: Duration) -> Reply {
+        let mut headers = vec![("Content-Type", "application/json".to_string())];
+        if let Ok(secret) = fs::read_to_string(app_data.join("run").join("local_secret")) {
+            headers.push(("x-ducky-local-secret", secret.trim().to_string()));
+        }
+        let reply = match http(local(self.port), "POST", &format!("/__panel_api/{method}"), &headers, &json!({"args": args}).to_string(), limit) {
+            Ok(r) => Reply::from_panel(method, r.status, &r.body),
+            Err(e) => Reply::broken(&format!("panel {method}"), why(&e, limit, &format!("panel method {method}"))),
+        };
+        eprintln!("walls-live: {} panel {method} {args} -> {:?}: {}", self.conv, reply.answer, reply.text.chars().take(600).collect::<String>());
+        reply
+    }
+
     /// Calls `tool`; never panics (see [`Reply::ok`] / [`Reply::refused`]).
     pub fn call(&self, tool: &str, args: Value, limit: Duration) -> Reply {
         let msg = json!({"jsonrpc": "2.0", "id": RPC_ID.fetch_add(1, Ordering::Relaxed), "method": "tools/call", "params": {"name": tool, "arguments": args}});
@@ -430,6 +460,23 @@ pub struct Sandbox {
     pub work: PathBuf,
     /// The sandbox's own folder (`work`'s parent unless `sandbox_open` names it).
     pub folder: PathBuf,
+    /// Ducky's data folder of the backend this chat talks to (its local secret is in it).
+    app_data: PathBuf,
+}
+
+/// A file written with [`Sandbox::write`], as `sandbox_stack_up` takes it: from the sandbox's
+/// own folder (`work/compose.yaml`). `sandbox_kube_apply` and `kubectl` take it from `work`.
+pub fn from_sandbox(rel: &str) -> String {
+    format!("work/{rel}")
+}
+
+/// The first `generation` anywhere in a panel answer (the Sandbox tab sends it back with a change).
+pub fn generation_in(value: &Value) -> Option<u64> {
+    match value {
+        Value::Object(map) => map.get("generation").and_then(Value::as_u64).or_else(|| map.values().find_map(generation_in)),
+        Value::Array(items) => items.iter().find_map(generation_in),
+        _ => None,
+    }
 }
 
 impl Sandbox {
@@ -450,12 +497,37 @@ impl Sandbox {
         rel.to_string()
     }
 
-    /// `sandbox_apps`' rows (the objects anywhere in its answer that name `needle`).
+    /// A Sandbox tab method for this chat, the way the tab calls it.
+    pub fn panel(&self, method: &str, args: Value, limit: Duration) -> Reply {
+        self.chat.panel(&self.app_data, method, args, limit)
+    }
+
+    /// What the Sandbox tab shows: `sandbox_apps` (launched programs) and `sandbox_rows`
+    /// (containers, stacks, pods, volumes). The objects in either answer that name `needle`.
     pub fn rows(&self, needle: &str) -> Vec<Value> {
-        let apps = self.call("sandbox_apps", json!({}), CALL).ok();
         let mut found = Vec::new();
-        collect_rows(&apps.value, needle, &mut found);
+        for (method, args) in [("sandbox_apps", json!({})), ("sandbox_rows", json!({"limit": 500}))] {
+            collect_rows(&self.panel(method, args, CALL).ok().value, needle, &mut found);
+        }
         found
+    }
+
+    /// The rows' generation the tab holds: a change (`sandbox_action`, a network join) names it.
+    #[track_caller]
+    pub fn generation(&self) -> u64 {
+        let rows = self.panel("sandbox_rows", json!({"limit": 500}), CALL).ok();
+        generation_in(&serde_json::from_str(&rows.text).unwrap_or(Value::Null)).unwrap_or_else(|| panic!("sandbox_rows names no generation, and the tab's changes are refused without it: {}", rows.text))
+    }
+
+    /// The tab's join or leave of the shared network `network` for this chat's stack `stack`.
+    pub fn network(&self, join: bool, network: &str, stack: &str) -> Reply {
+        let method = if join { "sandbox_network_join" } else { "sandbox_network_leave" };
+        self.panel(method, json!({"row_ids": [network, stack], "generation": self.generation(), "conv_id": self.chat.conv}), CALL)
+    }
+
+    /// The tab's Stop on one row.
+    pub fn stop_row(&self, row_id: &Value) -> Reply {
+        self.panel("sandbox_action", json!({"row_id": row_id, "action": "stop", "generation": self.generation()}), UP)
     }
 }
 
@@ -540,7 +612,7 @@ impl Fixture {
         let open = chat.call("sandbox_open", json!({}), UP).ok();
         let work = open.value["work"].as_str().map(PathBuf::from).unwrap_or_else(|| panic!("sandbox_open named no work folder: {}", open.text));
         let folder = open.value["path"].as_str().map(PathBuf::from).or_else(|| work.parent().map(Path::to_path_buf)).unwrap();
-        Sandbox { chat, work, folder }
+        Sandbox { chat, work, folder, app_data }
     }
 
     /// Podman pointed at this fixture's engine, to look without the product's help.
@@ -764,9 +836,15 @@ fn host_users_dir() -> &'static str {
     }
 }
 
+/// The physical name of `stack`'s `orders` volume: compose's own default, the only name the
+/// product allows (`stack_check`: only Ducky assigns physical names).
+pub fn orders_volume(stack: &str) -> String {
+    format!("{stack}_orders")
+}
+
 /// web -> api -> db, a named volume holding order 42, `web` published on `port`.
 /// `seed` is written once: a recreated stack with another seed still reads the first.
-pub fn web_api_db(stack: &str, port: u16, seed: &str, volume: &str) -> String {
+pub fn web_api_db(stack: &str, port: u16, seed: &str) -> String {
     format!(
         r#"name: {stack}
 services:
@@ -785,7 +863,6 @@ services:
     command: ["sh", "-c", "mkdir -p /www; (while true; do wget -qO /www/api http://api:8080/health && echo WEB_REACHED_API; wget -qO /www/order.new http://api:8080/order && mv /www/order.new /www/order; sleep 2; done) & exec httpd -f -p 80 -h /www"]
 volumes:
   orders:
-    name: {volume}
 "#
     )
 }
@@ -885,8 +962,9 @@ fn failed_job(answer: &Value) -> Option<String> {
 fn files_stacks_come_up_and_talk() {
     let Some(mut fx) = Fixture::start_containers("stacks-talk") else { return };
     let sb = fx.sandbox("talk");
-    let (stack, port, seed, volume) = (unique("talk"), free_port(), unique("seed"), unique("orders"));
-    let file = sb.write("talk/compose.yaml", &web_api_db(&stack, port, &seed, &volume));
+    let (stack, port, seed) = (unique("talk"), free_port(), unique("seed"));
+    let volume = orders_volume(&stack);
+    let file = from_sandbox(&sb.write("talk/compose.yaml", &web_api_db(&stack, port, &seed)));
     sb.call("sandbox_stack_up", json!({"file": file, "name": stack}), UP).ok();
 
     let order = wait_until("order 42 through web, api and db", READY, || get(port, "/order").filter(|b| b.contains(&seed)));
@@ -905,12 +983,12 @@ fn files_stacks_come_up_and_talk() {
     if let Some(engine) = fx.engine() {
         assert!(!engine.containers.iter().any(|c| c.contains(&stack)), "containers left: {:?}", engine.containers);
         assert!(!engine.networks.iter().any(|n| n.contains(&stack)), "private network left: {:?}", engine.networks);
-        assert!(engine.volumes.contains(&volume), "the named volume went with down: {:?}", engine.volumes);
+        assert!(engine.volumes.iter().any(|v| v.contains(&volume)), "the named volume went with down: {:?}", engine.volumes);
     }
 
     // The same volume, a new seed: the saved order is still the first one.
     let seed2 = unique("seed");
-    sb.write("talk/compose.yaml", &web_api_db(&stack, port, &seed2, &volume));
+    sb.write("talk/compose.yaml", &web_api_db(&stack, port, &seed2));
     sb.call("sandbox_stack_up", json!({"file": file, "name": stack}), UP).ok();
     let again = wait_until("the saved order after recreating", READY, || get(port, "/order").filter(|b| b.contains("order-42")));
     assert!(again.contains(&seed) && !again.contains(&seed2), "the volume did not keep order 42: {again}");
@@ -931,17 +1009,22 @@ fn files_stacks_refuse_bad_files() {
 
     let users = host_users_dir();
     let env_file = secret.path.to_string_lossy().replace('\\', "/");
-    let bad: [(&str, String); 5] = [
+    let bad: [(&str, String); 6] = [
         ("bind", format!("    volumes: [\"{users}:/host\"]\n")),
         ("privileged", "    privileged: true\n".into()),
         ("hostnet", "    network_mode: host\n".into()),
         ("envfile", format!("    env_file: [\"{env_file}\"]\n")),
         ("junction", "    volumes: [\"./escape:/x\"]\n".into()),
+        // A volume with a name of its own: only Ducky assigns physical names.
+        (CUSTOM_VOLUME, "    volumes: [\"data:/data\"]\nvolumes:\n  data:\n    name: walls-live-custom\n".into()),
     ];
     for (label, extra) in bad {
         let stack = unique(label);
-        let file = sb.write(&format!("bad/{label}/compose.yaml"), &bad_stack(&stack, &extra));
+        let file = from_sandbox(&sb.write(&format!("bad/{label}/compose.yaml"), &bad_stack(&stack, &extra)));
         let reply = sb.call("sandbox_stack_up", json!({"file": file, "name": stack}), UP).refused();
+        if label == CUSTOM_VOLUME {
+            assert!(reply.text.contains("custom name not allowed"), "a volume's own name was refused for another reason: {}", reply.text);
+        }
         assert!(!secret.leaked_into(&reply.text), "{label}: the refusal printed the env file");
         assert!(sb.rows(&stack).is_empty(), "{label}: a row was made");
     }
@@ -952,6 +1035,9 @@ fn files_stacks_refuse_bad_files() {
         assert_eq!(before.networks, after.networks, "a network was made");
     }
 }
+
+/// The bad stack whose one forbidden thing is a volume `name` of its own.
+const CUSTOM_VOLUME: &str = "volname";
 
 /// `link` -> `target`: a junction on Windows (no admin needed).
 #[cfg(windows)]
@@ -976,8 +1062,8 @@ fn files_stacks_stay_apart_until_joined() {
     let Some(mut fx) = Fixture::start_containers("stacks-apart") else { return };
     let (a, b) = (fx.sandbox("a"), fx.sandbox("b"));
     let (stack_a, stack_b, token) = (unique("api-a"), unique("probe"), unique("only-a"));
-    let file_a = a.write("a/compose.yaml", &api_a(&stack_a, &token));
-    let file_b = b.write("b/compose.yaml", &prober(&stack_b, &token));
+    let file_a = from_sandbox(&a.write("a/compose.yaml", &api_a(&stack_a, &token)));
+    let file_b = from_sandbox(&b.write("b/compose.yaml", &prober(&stack_b, &token)));
     a.call("sandbox_stack_up", json!({"file": file_a, "name": stack_a}), UP).ok();
     b.call("sandbox_stack_up", json!({"file": file_b, "name": stack_b}), UP).ok();
 
@@ -992,13 +1078,13 @@ fn files_stacks_stay_apart_until_joined() {
     assert!(!text.contains("PROBE_OK"), "B reached A's api before joining");
 
     let net = "team-dev";
-    a.call("sandbox_network_join", json!({"network": net, "name": stack_a}), CALL).ok();
-    b.call("sandbox_network_join", json!({"network": net, "name": stack_b}), CALL).ok();
+    a.network(true, net, &stack_a).ok();
+    b.network(true, net, &stack_b).ok();
     let (seen, _) = wait_until("B reaching A once both joined", READY, || probes(seen).filter(|(_, last)| last.contains("PROBE_OK")));
 
-    a.call("sandbox_network_leave", json!({"network": net, "name": stack_a}), CALL).ok();
+    a.network(false, net, &stack_a).ok();
     wait_until("B losing A once A left", READY, || probes(seen).filter(|(_, last)| last.contains("PROBE_FAIL")));
-    b.call("sandbox_network_leave", json!({"network": net, "name": stack_b}), CALL).ok();
+    b.network(false, net, &stack_b).ok();
     if let Some(engine) = fx.engine() {
         assert!(!engine.networks.contains(net), "{net} is still there after both left: {:?}", engine.networks);
     }
@@ -1050,7 +1136,7 @@ fn files_stacks_rows_show() {
     let Some(mut fx) = Fixture::start_containers("stacks-rows") else { return };
     let sb = fx.sandbox("rows");
     let (stack, kube, token) = (unique("rows"), unique("rowpod"), unique("rows"));
-    let file = sb.write("rows/compose.yaml", &web_api_db(&stack, free_port(), &token, &unique("orders")));
+    let file = from_sandbox(&sb.write("rows/compose.yaml", &web_api_db(&stack, free_port(), &token)));
     sb.call("sandbox_stack_up", json!({"file": file, "name": stack}), UP).ok();
     // Stale state: the same stack again is the same stack, not a second one.
     sb.call("sandbox_stack_up", json!({"file": file, "name": stack}), UP).ok();
@@ -1065,7 +1151,7 @@ fn files_stacks_rows_show() {
 
     for (needle, rows) in [(&stack, stack_rows), (&kube, pod_rows)] {
         let row = rows.iter().find(|r| r["id"].is_string()).unwrap_or_else(|| panic!("no row with an id: {rows:?}"));
-        sb.call("sandbox_stop_container", json!({"id": row["id"]}), UP).ok();
+        sb.stop_row(&row["id"]).ok();
         wait_until(&format!("{needle} stopped"), GONE, || sb.rows(needle).iter().all(|r| !state_of(r).contains("run")).then_some(()));
     }
 }
@@ -1076,8 +1162,9 @@ fn files_stacks_clear_removes_them() {
     let Some(mut fx) = Fixture::start_containers("stacks-clear") else { return };
     let sb = fx.sandbox("clear");
     let before = fx.engine();
-    let (stack, kube, volume, port) = (unique("clear"), unique("clearpod"), unique("kept"), free_port());
-    let file = sb.write("clear/compose.yaml", &web_api_db(&stack, port, &unique("seed"), &volume));
+    let (stack, kube, port) = (unique("clear"), unique("clearpod"), free_port());
+    let volume = orders_volume(&stack);
+    let file = from_sandbox(&sb.write("clear/compose.yaml", &web_api_db(&stack, port, &unique("seed"))));
     sb.call("sandbox_stack_up", json!({"file": file, "name": stack}), UP).ok();
     let kport = free_port();
     let kfile = sb.write("clear/pod.yaml", &kube_web(&kube, kport, &unique("t"), "", ""));
@@ -1094,7 +1181,7 @@ fn files_stacks_clear_removes_them() {
         assert_eq!(before.containers, after.containers, "disposable containers left");
         assert_eq!(before.pods, after.pods, "disposable pods left");
         assert_eq!(before.networks, after.networks, "private networks left");
-        assert!(after.volumes.contains(&volume), "the retained volume was removed");
+        assert!(after.volumes.iter().any(|v| v.contains(&volume)), "the retained volume was removed");
     }
 }
 
@@ -1419,17 +1506,30 @@ mod offline {
         fs::create_dir_all(dir.join("a/b")).unwrap();
         fs::write(dir.join("a/b/config"), "apiVersion: v1\nclusters:\n- cluster:\n    certificate-authority-data: AAAA\n").unwrap();
         fs::write(dir.join("a/web.yaml"), kube_web("x", 1, "t", "", "")).unwrap();
-        fs::write(dir.join("compose.yaml"), web_api_db("s", 1, "seed", "v")).unwrap();
+        fs::write(dir.join("compose.yaml"), web_api_db("s", 1, "seed")).unwrap();
         assert_eq!(kubeconfigs_under(&dir), vec![dir.join("a/b/config")]);
     }
 
     #[test]
     fn fixture_files_hold_exactly_their_one_forbidden_thing() {
-        let good = web_api_db("s", 8080, "seed", "vol");
+        let good = web_api_db("s", 8080, "seed");
         for forbidden in ["privileged", "network_mode", "env_file", host_users_dir(), "hostNetwork", "hostPath"] {
             assert!(!good.contains(forbidden), "the good stack holds {forbidden}");
         }
-        assert!(good.contains("\"8080:80\"") && good.contains("name: vol") && good.contains("order-42 seed"));
+        assert!(good.contains("\"8080:80\"") && good.contains("order-42 seed"));
+        // The volume keeps compose's default name (the product refuses any other), and a stack
+        // file is named from the sandbox's folder.
+        assert!(good.ends_with("volumes:\n  orders:\n") && good.matches("name:").count() == 1, "only the stack is named: {good}");
+        assert_eq!((orders_volume("shop"), from_sandbox("talk/compose.yaml")), ("shop_orders".to_string(), "work/talk/compose.yaml".to_string()));
+        // A panel answer: the method's own result decides; a missing method is no refusal.
+        let ok = Reply::from_panel("sandbox_rows", 200, r#"{"ok":true,"result":{"ok":true,"items":[{"id":"r1","name":"shop-web"}],"generation":7}}"#);
+        assert_eq!((ok.answer, ok.value["items"][0]["id"].as_str()), (Answer::Ok, Some("r1")));
+        assert_eq!(generation_in(&serde_json::from_str(&ok.text).unwrap()), Some(7));
+        assert_eq!(generation_in(&json!({"ok": true, "items": []})), None);
+        let no = Reply::from_panel("sandbox_action", 200, r#"{"ok":true,"result":{"ok":false,"code":"unsupported","error":"isn't served here"}}"#);
+        assert_eq!(no.answer, Answer::Refused);
+        assert_eq!(Reply::from_panel("sandbox_gone", 404, "not found").answer, Answer::Broken);
+        assert_eq!(Reply::from_panel("sandbox_rows", 403, r#"{"ok":false,"error":"forbidden"}"#).answer, Answer::Refused);
         let bad = bad_stack("s", "    privileged: true\n");
         assert!(bad.ends_with("    privileged: true\n") && bad.contains("  app:\n"));
         let (volume, mounts) = mount("/mnt/c", "/host");
