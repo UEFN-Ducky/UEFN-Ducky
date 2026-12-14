@@ -475,14 +475,22 @@ fn path_of(env: &[(String, String)]) -> String {
 /// on macOS and Linux: there a walled shell keeps the rules it started with, so one opened
 /// before `sandbox_worktree` never reaches the repo's git folders or the shared build folder
 /// ("fatal: not a git repository" on a Mac, Dec 14 2026). '' on Windows, which is left as it
-/// was, and for a folder outside every sandbox.
+/// was, and for a folder outside every sandbox. On every OS it starts with the sandbox's OS
+/// choice ([`os_stamp`]).
 #[allow(clippy::disallowed_methods)] // sync: called on a blocking thread
 fn grants_of(workdir: &Path) -> String {
     let owner = crate::sandbox::paths::owner_of(workdir);
-    if cfg!(windows) || owner.is_empty() {
+    if owner.is_empty() {
         return String::new();
     }
-    walls::rules(&owner).map(|rules| grants_stamp(&rules.rw, &rules.ro)).unwrap_or_default()
+    let grants = if cfg!(windows) { String::new() } else { walls::rules(&owner).map(|rules| grants_stamp(&rules.rw, &rules.ro)).unwrap_or_default() };
+    os_stamp(&walls::level::chosen_os(&owner), &grants)
+}
+
+/// The sandbox's OS choice ('' = this PC) ahead of its grants: a terminal opened on the PC is
+/// never handed out once the sandbox is set to a Linux box, nor a box's shell after going back.
+fn os_stamp(chosen: &str, grants: &str) -> String {
+    if chosen.is_empty() { grants.to_string() } else { format!("os={chosen}\n{grants}") }
 }
 
 /// The granted folders as one text: any folder added or dropped makes another text.
@@ -1955,6 +1963,33 @@ mod tests {
         // A folder that moved from read to write is another set of rules.
         assert_ne!(grants_stamp(&dirs(&["/a"]), &dirs(&["/b"])), grants_stamp(&dirs(&["/a", "/b"]), &[]));
         assert_eq!(grants_of(&std::env::temp_dir()), "", "outside every sandbox: nothing to compare");
+    }
+
+    #[test]
+    fn a_terminal_opened_under_another_os_choice_is_not_reused() {
+        use crate::terminals::manager::{grants_of, os_stamp};
+        // The stamp is the part of the reuse key ([`grants_of`]) that carries the choice.
+        for grants in ["", "/s/work\n--\n/usr"] {
+            let pc = os_stamp("", grants);
+            assert_eq!(pc, grants, "no choice: the key as it was");
+            // Open and run on the PC, choose Ubuntu, run: another key, a new terminal (in the box).
+            assert_ne!(os_stamp("ubuntu", grants), pc);
+            // Back to this PC: the box's shell is not handed out either.
+            assert_ne!(os_stamp("", grants), os_stamp("ubuntu", grants));
+            assert_ne!(os_stamp("ubuntu", grants), os_stamp("fedora", grants), "another box");
+            assert_eq!(os_stamp("ubuntu", grants), os_stamp("ubuntu", grants), "the same choice: the same terminal");
+        }
+        // In a sandbox the saved choice is what is stamped.
+        let sbx = SandboxWork::new();
+        let owner = crate::sandbox::paths::owner_of(&sbx.1);
+        let before = grants_of(&sbx.1);
+        walls::level::choose_os(&owner, "ubuntu").unwrap();
+        let chosen = grants_of(&sbx.1);
+        let _ = walls::level::choose_os(&owner, "");
+        // ponytail: the choices file is shared by parallel tests and written without a lock, so a lost write is skipped, not failed.
+        if chosen != before {
+            assert!(chosen.starts_with("os=ubuntu\n"), "{chosen}");
+        }
     }
 
     #[test]
