@@ -28,7 +28,8 @@ const HEALTH: &[&str] = &["test", "interval", "timeout", "retries", "start_perio
 const DEPENDS: &[&str] = &["condition", "required", "restart"];
 const SERVICE_NETWORK: &[&str] = &["aliases"];
 const VOLUME_DEF: &[&str] = &["name", "labels"];
-const NETWORK_DEF: &[&str] = &["name", "labels", "internal", "external"];
+/// `ipam` only as the resolver writes it by itself, empty ([`empty_ipam`]).
+const NETWORK_DEF: &[&str] = &["name", "labels", "internal", "external", "ipam"];
 const FILE_DEF: &[&str] = &["name", "file"];
 /// Label prefixes the engines and Ducky own.
 const RESERVED_LABELS: &[&str] = &["com.docker.", "io.podman.", "io.containers.", "io.kubernetes.", "ducky."];
@@ -64,6 +65,15 @@ fn labels(value: Option<&Value>, at: &str) -> Result<(), String> {
         Some(name) => Err(format!("reserved label not allowed: {at}{name}")),
         None => Ok(()),
     }
+}
+
+/// `docker-compose config` (2.40.3) writes `"ipam": {}` into every network it defines, the
+/// default one included, for a file that says nothing about addresses. Exactly that passes.
+/// Anything inside it (a driver, a subnet, a gateway, options) was written by the person and
+/// is refused by name: Ducky's networks get their addresses from the engine.
+fn empty_ipam(def: &Value, at: &str) -> Result<(), String> {
+    object_or_none(def.get("ipam"), &format!("{at}ipam"))?;
+    keys(def.get("ipam").unwrap_or(&Value::Null), &[], &format!("{at}ipam."))
 }
 
 /// Only Ducky assigns physical names: a `name` is allowed only as compose's own default.
@@ -131,6 +141,7 @@ pub fn check_compose(model: &Value, root: &Path, joined: &[String]) -> Result<Va
         let at = format!("networks.{key}.");
         object_or_none(Some(def), &at)?;
         keys(def, NETWORK_DEF, &at)?;
+        empty_ipam(def, &at)?;
         labels(def.get("labels"), &at)?;
         if def.get("external").is_some_and(|e| e != false) {
             // A recorded membership, matched exactly: a prefix is not enough.
@@ -369,6 +380,82 @@ mod tests {
             "volumes": {"orders": {"name": "shop_orders"}},
             "networks": {"default": {"name": "shop_default"}},
         })
+    }
+
+    /// What `docker-compose.exe` 2.40.3 (the pinned build) printed on Dec 14 2026 for
+    /// `-p <name> -f compose.yaml config --format json`, byte for byte but for the spacing.
+    /// `min`: one service with `image` and `command`. `net`: a named network and a volume.
+    const RESOLVED_MIN: &str = r#"{"name":"min","networks":{"default":{"name":"min_default","ipam":{}}},"services":{"web":{"command":["sleep","600"],"entrypoint":null,"image":"busybox","networks":{"default":null}}}}"#;
+    const RESOLVED_NET: &str = r#"{"name":"net","networks":{"back":{"name":"net_back","ipam":{}},"default":{"name":"net_default","ipam":{}}},"services":{"db":{"command":null,"entrypoint":null,"image":"busybox","networks":{"default":null},"volumes":[{"type":"volume","source":"data","target":"/data","volume":{}}]},"web":{"command":null,"entrypoint":null,"image":"busybox","networks":{"back":null}}},"volumes":{"data":{"name":"net_data"}}}"#;
+    /// The same program on files the check must refuse: an `ipam` written by hand
+    /// (`driver`, `subnet`, `gateway`), `network_mode: host`, `privileged: true`, and a bind
+    /// of `/etc`.
+    const RESOLVED_HAND_IPAM: &str = r#"{"name":"hand","networks":{"default":{"name":"hand_default","ipam":{"driver":"default","config":[{"subnet":"10.9.0.0/24","gateway":"10.9.0.1"}]}}},"services":{"web":{"command":null,"entrypoint":null,"image":"busybox","networks":{"default":null}}}}"#;
+    const RESOLVED_HOST_NETWORK: &str = r#"{"name":"hostnet","services":{"web":{"command":null,"entrypoint":null,"image":"busybox","network_mode":"host"}}}"#;
+    const RESOLVED_PRIVILEGED: &str = r#"{"name":"priv","networks":{"default":{"name":"priv_default","ipam":{}}},"services":{"web":{"command":null,"entrypoint":null,"image":"busybox","networks":{"default":null},"privileged":true}}}"#;
+    const RESOLVED_BIND_ETC: &str = r#"{"name":"bind","networks":{"default":{"name":"bind_default","ipam":{}}},"services":{"web":{"command":null,"entrypoint":null,"image":"busybox","networks":{"default":null},"volumes":[{"type":"bind","source":"/etc","target":"/host-etc","bind":{"create_host_path":true}}]}}}"#;
+
+    fn resolved(text: &str) -> Value {
+        serde_json::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn the_real_resolved_model_of_a_plain_file_passes() {
+        let root = sandbox("real");
+        for text in [RESOLVED_MIN, RESOLVED_NET] {
+            let model = resolved(text);
+            assert_eq!(check_compose(&model, &root, &[]), Ok(model.clone()), "nothing in it needs rewriting");
+        }
+        // `null` is how a file's own empty `ipam:` could arrive: the same nothing.
+        let mut model = resolved(RESOLVED_MIN);
+        model["networks"]["default"]["ipam"] = Value::Null;
+        assert!(check_compose(&model, &root, &[]).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_ipam_with_anything_in_it_is_refused() {
+        let root = sandbox("ipam");
+        // The real model of a hand-written subnet: refused at its first key.
+        let said = refused(&resolved(RESOLVED_HAND_IPAM), &root);
+        assert!(said == "compose key not allowed: networks.default.ipam.config" || said == "compose key not allowed: networks.default.ipam.driver", "{said}");
+        // Each thing a person can put there, alone, on the default and on a named network.
+        for (net, at) in [("default", "networks.default.ipam."), ("back", "networks.back.ipam.")] {
+            for (key, value) in [
+                ("config", json!([{"subnet": "10.9.0.0/24"}])),
+                ("config", json!([])),
+                ("driver", json!("default")),
+                ("driver", json!("host-local")),
+                ("options", json!({"parent": "eth0"})),
+                ("x-own", json!(1)),
+            ] {
+                let mut model = resolved(RESOLVED_NET);
+                model["networks"][net]["ipam"] = json!({key: value});
+                assert_eq!(refused(&model, &root), format!("compose key not allowed: {at}{key}"));
+            }
+            // Not an object at all.
+            for odd in [json!("default"), json!([]), json!(true)] {
+                let mut model = resolved(RESOLVED_NET);
+                model["networks"][net]["ipam"] = odd;
+                assert!(refused(&model, &root).starts_with(&format!("{at}")[..at.len() - 1]), "{net}");
+            }
+        }
+        // The other network settings stay refused as before.
+        for key in ["driver", "driver_opts", "attachable", "enable_ipv6", "enable_ipv4"] {
+            let mut model = resolved(RESOLVED_MIN);
+            model["networks"]["default"][key] = json!("host");
+            assert_eq!(refused(&model, &root), format!("compose key not allowed: networks.default.{key}"));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_real_models_of_the_bad_files_are_refused_for_their_own_reason() {
+        let root = sandbox("bad");
+        assert_eq!(refused(&resolved(RESOLVED_HOST_NETWORK), &root), "compose key not allowed: network_mode");
+        assert_eq!(refused(&resolved(RESOLVED_PRIVILEGED), &root), "compose key not allowed: privileged");
+        assert_eq!(refused(&resolved(RESOLVED_BIND_ETC), &root), "volume outside the sandbox: /etc");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn refused(model: &Value, root: &Path) -> String {
