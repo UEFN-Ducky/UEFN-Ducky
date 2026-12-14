@@ -69,6 +69,24 @@ const VM_SUBJECT: [&str; 2] = ["review_a_stack_keeps_the_vm_up", "review_a_vm_le
 /// one. A fresh root of their own has no VM and could only skip.
 const OS_BOX: [&str; 4] = ["os_ubuntu_is_really_ubuntu", "os_choice_keeps_the_work_files", "os_ubuntu_is_still_walled", "os_back_to_this_pc"];
 
+/// The review cases that start a container, stack or image build: they need a container
+/// engine on every PC (the two [`VM_SUBJECT`] cases among them), so like [`OS_BOX`] they run
+/// in the data folder whose VM was set up whenever `WALLS_LIVE_DATA` names one.
+const ENGINE_REVIEW: [&str; 6] = [
+    "review_a_stack_keeps_the_vm_up",
+    "review_a_vm_left_running_stops",
+    "review_short_names_resolve",
+    "review_a_stack_binds_a_sandbox_folder",
+    "review_memory_follows_the_pc",
+    "review_a_long_build_is_not_stuck",
+];
+
+/// The data folder case `name`'s children run in, `None` for its own root: where a VM-subject
+/// case was `placed`, else the `set_up` VM's folder for a case that needs a Linux VM or engine.
+fn vm_data_for(name: &str, placed: Option<PathBuf>, set_up: Option<PathBuf>) -> Option<PathBuf> {
+    placed.or_else(|| set_up.filter(|_| OS_BOX.contains(&name) || ENGINE_REVIEW.contains(&name)))
+}
+
 /// `WALLS_LIVE_REQUIRE_VM=1`: this run must have Ducky's Linux VM, so a case that needs it fails
 /// instead of skipping.
 const REQUIRE_VM: &str = "WALLS_LIVE_REQUIRE_VM";
@@ -1163,7 +1181,7 @@ impl Sbx {
         }
         let why = out["error"].as_str().unwrap_or_default();
         if engine_missing(why) {
-            return Err(no_engine("no container engine on this PC", why));
+            return Err(engine_skip(why));
         }
         panic!("a busybox run failed: {out}")
     }
@@ -1174,7 +1192,7 @@ impl Sbx {
         let out = self.tool_answer(name, args);
         let why = out["error"].as_str().unwrap_or_default();
         if engine_missing(why) {
-            return Err(no_engine("no container engine on this PC", why));
+            return Err(engine_skip(why));
         }
         assert_eq!(out["ok"], true, "{name}: {out}");
         Ok(out)
@@ -1425,6 +1443,17 @@ fn no_engine(what: &str, why: &str) -> Skip {
     }
 }
 
+/// [`no_engine`] for a case that starts a container: where the VM is required
+/// (`WALLS_LIVE_REQUIRE_VM=1`) a missing engine fails the case. Linux, where this version has
+/// no containers at all, stays the product's own "not in this version" ending.
+fn engine_skip(why: &str) -> Skip {
+    let skip = no_engine("no container engine on this PC", why);
+    if skip.0.starts_with(crate::can::NOT_ON_LINUX) {
+        return skip;
+    }
+    needs_vm(skip.0)
+}
+
 // ── the parent ──────────────────────────────────────────────────────────────
 
 fn isolated(opts: &Opts, body: fn(&Sbx) -> Case) {
@@ -1447,8 +1476,9 @@ fn isolated(opts: &Opts, body: fn(&Sbx) -> Case) {
             None => return,
             Some(place) => vm_data = place,
         }
-    } else if OS_BOX.contains(&opts.name) {
-        vm_data = crate::can::vm_data();
+    }
+    if vm_data.is_none() && (OS_BOX.contains(&opts.name) || ENGINE_REVIEW.contains(&opts.name)) {
+        vm_data = vm_data_for(opts.name, None, crate::can::vm_data());
         match &vm_data {
             Some(data) => eprintln!("walls-live: {}: running against the Linux VM set up in {}", test_path(opts.name), data.display()),
             None => eprintln!("walls-live: {}: WALLS_LIVE_DATA names no data folder with a Linux VM; the case runs in its own root, where it finds none", test_path(opts.name)),
@@ -1751,9 +1781,23 @@ mod plain {
         for name in review {
             assert!(NAMES.contains(&name), "{name} missing");
         }
-        for name in VM_SUBJECT.iter().chain(&OS_BOX) {
+        for name in VM_SUBJECT.iter().chain(&OS_BOX).chain(&ENGINE_REVIEW) {
             assert!(NAMES.contains(name), "{name} is not a case");
         }
+        // The engine review cases are the six that start with the engine check, the two
+        // VM-subject ones among them; each gets the set-up VM's folder when one is named.
+        assert!(VM_SUBJECT.iter().all(|n| ENGINE_REVIEW.contains(n)));
+        let check = concat!("    s.need_", "engine()?;\n");
+        assert_eq!(include_str!("tools.rs").matches(check).count(), ENGINE_REVIEW.len(), "a case starts with the engine check and is not on the list (or the other way round)");
+        let set_up = || Some(PathBuf::from("/set-up"));
+        for name in ENGINE_REVIEW.iter().chain(&OS_BOX) {
+            assert_eq!(vm_data_for(name, None, set_up()), set_up(), "{name}");
+            assert_eq!(vm_data_for(name, None, None), None, "{name}: no folder named, its own root");
+        }
+        for name in ["c04_cargo_new_and_run", "review_inherited_handle", "os_no_choice_changes_nothing"] {
+            assert_eq!(vm_data_for(name, None, set_up()), None, "{name} needs no VM and keeps its own root");
+        }
+        assert_eq!(vm_data_for("review_a_vm_left_running_stops", Some(PathBuf::from("/placed")), set_up()), Some(PathBuf::from("/placed")));
         // Every Ubuntu-box case gets the set-up VM; the one that chooses no OS stays in its own root.
         let boxed: Vec<&str> = NAMES.iter().copied().filter(|n| n.starts_with("os_") && *n != "os_no_choice_changes_nothing").collect();
         assert_eq!(boxed.len(), OS_BOX.len());
