@@ -424,20 +424,14 @@ fn drive_path(windows: &Path) -> Option<(char, String)> {
     Some((drive.to_ascii_lowercase(), rest.to_string()))
 }
 
-/// Where WSL (and so Podman's `-v` translation) sees `windows`: `/mnt/<drive>/...`.
-pub fn mount_point(windows: &Path) -> Option<String> {
-    drive_path(windows).map(|(drive, rest)| format!("/mnt/{drive}{rest}"))
-}
+// Where the machine mounts Ducky's folder: never under `/mnt/<drive>/Users/<name>/...`,
+// whose folder names would spell the PC's path inside the machine.
+use super::vm::paths::MACHINE_ROOT;
 
-fn fstab_escape(text: &str) -> String {
-    text.replace('\\', "\\\\").replace(' ', "\\040").replace('\t', "\\011")
-}
-
-/// The one drvfs line that mounts `windows` (and nothing else of the PC) as the machine's user.
-pub fn fstab_line(windows: &Path) -> Option<String> {
+/// `windows` as drvfs takes it (`C:\a b\c`); None for anything but a drive path.
+fn drvfs_source(windows: &Path) -> Option<String> {
     let (drive, rest) = drive_path(windows)?;
-    let source = format!("{}:{}", drive.to_ascii_uppercase(), rest.replace('/', "\\"));
-    Some(format!("{} {} drvfs rw,noatime,uid=1000,gid=1000 0 0", fstab_escape(&source), fstab_escape(&mount_point(windows)?)))
+    Some(format!("{}:{}", drive.to_ascii_uppercase(), rest.replace('/', "\\")))
 }
 
 /// One POSIX shell word.
@@ -445,18 +439,28 @@ pub fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
-/// Root shell script: keep the originals once, turn automount off (every other section of
-/// `/etc/wsl.conf` stays), mount only `windows` through `/etc/fstab`. Takes effect on restart.
-pub fn one_folder_script(windows: &Path) -> Option<String> {
-    let line = fstab_line(windows)?;
-    let point = mount_point(windows)?;
+/// Root shell script, once per machine: keep the originals, turn automount off (every other
+/// section of `/etc/wsl.conf` stays) and leave no drvfs line in `/etc/fstab`. Takes effect on
+/// restart. Ducky's folder is not mounted from fstab: a mount that fails there drops the
+/// machine into systemd's maintenance mode, where Podman can't reach it. [`mount_script`]
+/// mounts it after each start.
+pub const ONE_FOLDER_SCRIPT: &str = "set -e; [ -f /etc/wsl.conf.ducky-orig ] || cp /etc/wsl.conf /etc/wsl.conf.ducky-orig; touch /etc/fstab; \
+     [ -f /etc/fstab.ducky-orig ] || cp /etc/fstab /etc/fstab.ducky-orig; \
+     awk '/^\\[/{skip=($0==\"[automount]\")} !skip' /etc/wsl.conf.ducky-orig > /etc/wsl.conf; \
+     printf '\\n[automount]\\nenabled=false\\nmountFsTab=true\\n' >> /etc/wsl.conf; \
+     grep -v ' drvfs ' /etc/fstab.ducky-orig > /etc/fstab || true";
+
+/// Root shell script, after every start: mount `windows` (and nothing else of the PC) at
+/// [`MACHINE_ROOT`] as the machine's user, then remove the empty folders left under an
+/// unmounted `/mnt/<drive>` (automount's mount points, an earlier Ducky's `/mnt/c/Users/...`
+/// chain). `-xdev` and `-empty`: never a file, never anything on a mounted drive. WSL's `/`
+/// is a private mount; it is made shared first, so a namespace made from now on (rootless
+/// Podman's) also gets what is mounted later.
+pub fn mount_script(windows: &Path) -> Option<String> {
     Some(format!(
-        "set -e; cp -n /etc/wsl.conf /etc/wsl.conf.ducky-orig; touch /etc/fstab; cp -n /etc/fstab /etc/fstab.ducky-orig; \
-         awk '/^\\[/{{skip=($0==\"[automount]\")}} !skip' /etc/wsl.conf.ducky-orig > /etc/wsl.conf; \
-         printf '\\n[automount]\\nenabled=false\\nmountFsTab=true\\n' >> /etc/wsl.conf; \
-         grep -v ' drvfs ' /etc/fstab.ducky-orig > /etc/fstab || true; printf '%s\\n' {} >> /etc/fstab; mkdir -p {}",
-        quote(&line),
-        quote(&point)
+        "set -e; mount --make-rshared /; mkdir -p {MACHINE_ROOT}; mountpoint -q {MACHINE_ROOT} || mount -t drvfs -o rw,noatime,uid=1000,gid=1000 {} {MACHINE_ROOT}; \
+         for d in /mnt/?; do if [ -d \"$d\" ] && ! mountpoint -q \"$d\"; then find \"$d\" -xdev -depth -type d -empty -delete 2>/dev/null || true; fi; done",
+        quote(&drvfs_source(windows)?)
     ))
 }
 
@@ -464,10 +468,20 @@ pub fn one_folder_script(windows: &Path) -> Option<String> {
 pub const RESTORE_SCRIPT: &str =
     "set -e; if [ -f /etc/wsl.conf.ducky-orig ]; then cp /etc/wsl.conf.ducky-orig /etc/wsl.conf; fi; if [ -f /etc/fstab.ducky-orig ]; then cp /etc/fstab.ducky-orig /etc/fstab; fi";
 
-/// Prints `ducky-one-folder` only when `windows` is mounted and the drive itself is not.
-pub fn check_script(windows: &Path) -> Option<String> {
-    let (drive, _) = drive_path(windows)?;
-    Some(format!("mountpoint -q {} && ! mountpoint -q /mnt/{drive} && echo ducky-one-folder", quote(&mount_point(windows)?)))
+/// User script: rootless Podman keeps a mount namespace of its own, made at boot, before
+/// [`mount_script`] ran, and a private `/` passed nothing on to it: containers would bind an
+/// empty folder. When that namespace doesn't show the mount it is made again (`podman system
+/// migrate`) and the engine is stopped (`stop_engine`), so it starts inside the new one.
+pub fn share_mount_script(stop_engine: &str) -> String {
+    format!("podman unshare mountpoint -q {MACHINE_ROOT} 2>/dev/null || {{ podman system migrate; {stop_engine}; }}")
+}
+
+/// User script, run where containers get their folders (Podman's namespace): prints
+/// `ducky-one-folder` only when Ducky's folder is mounted and no drive is: no `/mnt/<letter>`
+/// mount and nothing at all under one (not even an empty folder's name).
+pub fn check_script() -> String {
+    let check = format!("mountpoint -q {MACHINE_ROOT} && ! grep -qE '^[^ ]+ /mnt/[a-z] ' /proc/mounts && [ -z \"$(find /mnt/? -mindepth 1 2>/dev/null | head -n 1)\" ] && echo ducky-one-folder");
+    format!("podman unshare sh -c {}", quote(&check))
 }
 
 #[cfg(test)]
@@ -611,16 +625,21 @@ mod tests {
     #[test]
     fn only_the_sandboxes_folder_is_mounted() {
         let root = Path::new(r"C:\Users\A B\AppData\Local\UEFN-Ducky\sandboxes");
-        assert_eq!(mount_point(root).unwrap(), "/mnt/c/Users/A B/AppData/Local/UEFN-Ducky/sandboxes");
-        assert_eq!(
-            fstab_line(root).unwrap(),
-            r"C:\\Users\\A\040B\\AppData\\Local\\UEFN-Ducky\\sandboxes /mnt/c/Users/A\040B/AppData/Local/UEFN-Ducky/sandboxes drvfs rw,noatime,uid=1000,gid=1000 0 0"
-        );
-        let script = one_folder_script(root).unwrap();
-        assert!(script.contains("enabled=false") && script.contains("mountFsTab=true") && script.contains("/etc/wsl.conf.ducky-orig"));
-        assert!(check_script(root).unwrap().contains("! mountpoint -q /mnt/c &&"));
+        let script = mount_script(root).unwrap();
+        assert!(script.contains(r"mount -t drvfs -o rw,noatime,uid=1000,gid=1000 'C:\Users\A B\AppData\Local\UEFN-Ducky\sandboxes' /ducky/data;"), "{script}");
+        // The only place the PC's path is written is the drvfs source: no folder is named after it.
+        assert!(!script.contains("/mnt/c/Users") && !script.contains("mkdir -p /mnt"), "{script}");
+        assert!(script.contains("mountpoint -q /ducky/data ||"), "mounted once per start");
+        assert!(script.contains("-xdev -depth -type d -empty -delete"), "only empty folders, never across a mount");
+        assert!(ONE_FOLDER_SCRIPT.contains("enabled=false") && ONE_FOLDER_SCRIPT.contains("mountFsTab=true") && ONE_FOLDER_SCRIPT.contains("/etc/wsl.conf.ducky-orig"));
+        assert!(ONE_FOLDER_SCRIPT.ends_with("> /etc/fstab || true") && !ONE_FOLDER_SCRIPT.contains(">> /etc/fstab"), "no mount from fstab: a failed one stops the boot");
+        let check = check_script();
+        assert!(check.starts_with("podman unshare sh -c 'mountpoint -q /ducky/data && ") && check.contains("/mnt/[a-z] ") && check.contains("find /mnt/? -mindepth 1"));
+        assert!(script.starts_with("set -e; mount --make-rshared /; "));
+        let share = share_mount_script("stop-the-engine");
+        assert_eq!(share, "podman unshare mountpoint -q /ducky/data 2>/dev/null || { podman system migrate; stop-the-engine; }");
         for bad in [r"\\server\share", r"C:", r"relative\path", r"C:\a\..\b"] {
-            assert!(fstab_line(Path::new(bad)).is_none(), "{bad}");
+            assert!(mount_script(Path::new(bad)).is_none(), "{bad}");
         }
     }
 }

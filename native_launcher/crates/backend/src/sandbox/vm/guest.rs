@@ -62,10 +62,13 @@ pub struct BoxSpec<'a> {
 }
 
 impl BoxSpec<'_> {
-    /// Every `-v` value: the sandbox folders one by one, then the git mounts.
+    /// Every `-v` value: the sandbox folders one by one, then the git mounts. Each folder is
+    /// named as the machine sees it (`paths::machine_path`: on Windows under `/ducky/data`,
+    /// never Podman's own `C:\…` -> `/mnt/c/…` translation).
     pub fn volumes(&self) -> Vec<String> {
         let folders = FOLDERS.iter().map(|(name, read_only)| {
-            format!("{}:{BOX_ROOT}/{name}{}", self.sandbox.join(name).to_string_lossy(), if *read_only { ":ro" } else { "" })
+            let on_pc = self.sandbox.join(name).to_string_lossy().into_owned();
+            format!("{}:{BOX_ROOT}/{name}{}", super::paths::machine_path(&on_pc).unwrap_or(on_pc), if *read_only { ":ro" } else { "" })
         });
         folders.chain(self.git.iter().cloned()).collect()
     }

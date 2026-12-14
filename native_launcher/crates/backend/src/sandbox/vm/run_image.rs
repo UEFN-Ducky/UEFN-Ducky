@@ -119,7 +119,9 @@ pub struct Caps {
 /// The `podman run` argv: one item per argument. Only `work` is mounted, Podman's default
 /// network, never `--privileged` or `--network host`.
 pub fn run_args(name: &str, chat: &str, caps: Caps, work: &Path, image_id: &str, command: &str) -> Vec<String> {
-    let (label, mount) = (format!("ducky.chat={chat}"), format!("{}:/work", work.display()));
+    // The folder as the machine sees it (on Windows under `/ducky/data`, never `/mnt/c/Users/…`).
+    let on_pc = work.to_string_lossy().into_owned();
+    let (label, mount) = (format!("ducky.chat={chat}"), format!("{}:/work", super::paths::machine_path(&on_pc).unwrap_or(on_pc)));
     let mut args: Vec<String> = ["run", "--rm", "--name", name, "--label", label.as_str(), "--pull=never"].map(String::from).into();
     args.extend(limit_flags(caps.level, caps.memory_mb, caps.cpus, PIDS_LIMIT));
     args.extend(["--security-opt", "no-new-privileges", "-v", mount.as_str(), "-w", "/work", image_id, "sh", "-c", command].map(String::from));

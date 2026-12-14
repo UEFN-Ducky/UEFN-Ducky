@@ -652,10 +652,14 @@ fn mounts(info: &Value, work_dir: &Path) -> Vec<Mount> {
         .collect()
 }
 
-/// The work folder as an engine may report it: `c:/x`, `/mnt/c/x`, `/c/x` (lowercased).
+/// The work folder as an engine may report it: `c:/x`, `/mnt/c/x`, `/c/x`, and its place in
+/// Ducky's Windows machine (`/ducky/data/…`), all lowercased.
 fn host_forms(work_dir: &Path) -> Vec<String> {
     let base = work_dir.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_lowercase();
     let mut forms = vec![base.clone()];
+    if let Some(in_machine) = super::vm::paths::machine_path(&work_dir.to_string_lossy()).map(|p| p.to_lowercase()).filter(|p| *p != base) {
+        forms.push(in_machine);
+    }
     if let Some((drive, rest)) = base.split_once(":/") {
         if drive.len() == 1 {
             forms.push(format!("/mnt/{drive}/{rest}"));

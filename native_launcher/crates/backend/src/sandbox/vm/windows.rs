@@ -23,7 +23,11 @@ const INIT_SECONDS: u64 = 600;
 const NAME: &str = "machine-name";
 const READY: &str = "machine-ready";
 const MOUNTS: &str = "mounts";
-const ONE_FOLDER: &str = "one-folder";
+/// [`MOUNTS`] values. `-2`: Ducky's folder is mounted at `/ducky/data` after each start. A
+/// machine marked by an earlier Ducky (`one-folder`, `automount`: the mount came from fstab,
+/// under `/mnt/c/Users/...`) is set up once more.
+const ONE_FOLDER: &str = "one-folder-2";
+const AUTOMOUNT_KEPT: &str = "automount-2";
 const EXE: &str = "podman-exe";
 
 pub const NEEDS_OPENSSH: &str = "Ducky's Podman machine needs Windows' OpenSSH client (ssh-keygen). Add it in Settings > System > Optional features > OpenSSH Client.";
@@ -410,7 +414,10 @@ pub fn no_firewall_script() -> String {
 }
 
 /// User script: stop the engine so it reads the drop-in; [`engine_up`] starts it again.
-pub const STOP_ENGINE: &str = "systemctl --user stop podman.service podman.socket 2>/dev/null; pkill -u $(id -u) -f 'podman.* system service' 2>/dev/null; systemctl --user start podman.socket 2>/dev/null; true";
+/// `[s]ervice`: `pkill -f` reads whole command lines, and the shell running this script has
+/// the pattern in its own; written plainly it matched and killed that shell (exit 127)
+/// before the socket was started again.
+pub const STOP_ENGINE: &str = "systemctl --user stop podman.service podman.socket 2>/dev/null; pkill -u $(id -u) -f 'podman.* system [s]ervice' 2>/dev/null; systemctl --user start podman.socket 2>/dev/null; true";
 
 /// The network `no_firewall_mode` creates and removes to prove bridges work.
 pub const PROBE_NETWORK: &str = "ducky-probe";
@@ -493,13 +500,25 @@ pub async fn podman_cmd(args: &[&str]) -> Result<String, String> {
     with_live_engine(&podman, &ready, || Machine::podman(&podman, args)).await
 }
 
-/// Turn the automount of every drive off and mount only `root`; if the check after the
-/// restart fails, put automount back. True when the drives are hidden.
-async fn mount_one_folder(podman: &Podman, root: &Path) -> bool {
-    let (Some(script), Some(check)) = (wsl::one_folder_script(root), wsl::check_script(root)) else {
+/// Mount `root` at `/ducky/data` (after every start: nothing in the machine mounts it at
+/// boot), show it to rootless Podman's own namespace, then check there. True when it is
+/// mounted and no drive of the PC is. May stop the engine: call before [`engine_up`].
+async fn mount_data(machine: &impl Machine, root: &Path) -> bool {
+    let Some(script) = wsl::mount_script(root) else {
         return false;
     };
-    if podman.sh(true, &script).await.is_ok() && podman.restart().await.is_ok() && drives_hidden(&podman.sh(false, &check).await) {
+    if machine.sh(true, &script).await.is_err() {
+        return false;
+    }
+    // Its own exit says little (it stops things on the way); the check below decides.
+    let _ = machine.sh(false, &wsl::share_mount_script(STOP_ENGINE)).await;
+    drives_hidden(&machine.sh(false, &wsl::check_script()).await)
+}
+
+/// Once per machine: turn the automount of every drive off; if the check after the restart
+/// fails, put automount back. True when the drives are hidden.
+async fn hide_drives(podman: &Podman, root: &Path) -> bool {
+    if podman.sh(true, wsl::ONE_FOLDER_SCRIPT).await.is_ok() && podman.restart().await.is_ok() && mount_data(podman, root).await {
         return true;
     }
     let _ = podman.sh(true, wsl::RESTORE_SCRIPT).await;
@@ -542,14 +561,23 @@ pub async fn ensure_ready() -> Value {
     if let Err(error) = up {
         return json!({"ok": false, "runtime": "podman", "error": format!("Setting up Ducky's Podman machine failed: {error}")});
     }
-    let hidden = match tokio::fs::read_to_string(data.join(MOUNTS)).await {
-        Ok(done) => done.trim() == ONE_FOLDER,
-        Err(_) => {
-            let hidden = mount_one_folder(&podman, &paths::root()).await;
-            let _ = tokio::fs::write(data.join(MOUNTS), if hidden { ONE_FOLDER } else { "automount" }).await;
+    let root = paths::root();
+    // drvfs mounts a folder that is there.
+    let _ = tokio::fs::create_dir_all(&root).await;
+    let marked = tokio::fs::read_to_string(data.join(MOUNTS)).await.unwrap_or_default();
+    let hidden = match marked.trim() {
+        ONE_FOLDER => mount_data(&podman, &root).await,
+        AUTOMOUNT_KEPT => false,
+        _ => {
+            let hidden = hide_drives(&podman, &root).await;
+            let _ = tokio::fs::write(data.join(MOUNTS), if hidden { ONE_FOLDER } else { AUTOMOUNT_KEPT }).await;
             hidden
         }
     };
+    if !hidden {
+        // The drives show (reported as `drives_hidden: false`); Ducky's folder still has its one place.
+        let _ = mount_data(&podman, &root).await;
+    }
     let fib = podman.sh(true, &fib_script()).await;
     let (mut bridges, mut bridges_why) = bridges_from(&fib);
     let host = blocked_or_stopped(&podman).await;
@@ -708,6 +736,41 @@ mod tests {
         assert_eq!(script.matches("; rules; ").count(), 2, "{script}");
         assert!(script.contains("| nft -f - || exit 1") && script.contains("grep -c daddr") && !script.contains('\n'));
         assert_eq!(script.matches('{').count(), script.matches('}').count());
+    }
+
+    #[tokio::test]
+    async fn duckys_folder_is_mounted_at_a_neutral_place_after_every_start() {
+        let root = Path::new(r"C:\Users\Ada\AppData\Local\UEFN-Ducky\sandboxes");
+        let fake = Fake::with(vec![Ok("up".into())], Box::new(|root, _: &str| Ok(if root { String::new() } else { "ducky-one-folder\n".into() })));
+        assert!(mount_data(&fake, root).await);
+        let scripts = fake.scripts();
+        assert_eq!(scripts.len(), 3);
+        assert!(scripts[0].0 && scripts[0].1.contains("mount -t drvfs") && scripts[0].1.contains(" /ducky/data;"), "{scripts:?}");
+        // Containers bind from rootless Podman's namespace: shown there, and checked there.
+        assert_eq!(scripts[1], (false, wsl::share_mount_script(STOP_ENGINE)));
+        assert!(scripts[1].1.contains("podman system migrate") && scripts[1].1.contains("stop podman.service"));
+        // The stop must not match its own shell's command line.
+        assert!(STOP_ENGINE.contains("-f 'podman.* system [s]ervice'") && !STOP_ENGINE.contains("system service"));
+        assert_eq!(scripts[2], (false, wsl::check_script()));
+        assert!(scripts[2].1.starts_with("podman unshare sh -c "));
+        for (_, script) in &scripts {
+            assert!(!script.contains("/mnt/c/Users") && !script.contains("fstab"), "{script}");
+        }
+        // A drive still mounted, or a failed mount: not hidden.
+        let shown = Fake::new(vec![Ok("up".into())], Ok(String::new()));
+        assert!(!mount_data(&shown, root).await);
+        let failed = Fake::new(vec![Ok("up".into())], Err("mount: wrong fs type".into()));
+        assert!(!mount_data(&failed, root).await);
+        assert_eq!(failed.scripts().len(), 1, "no check after a failed mount");
+        assert!(!mount_data(&fake, Path::new(r"\\server\share")).await);
+        // An earlier Ducky's marker is not this one's: that machine is set up once more.
+        assert!(!["one-folder", "automount"].contains(&ONE_FOLDER) && ONE_FOLDER != AUTOMOUNT_KEPT);
+        let source = include_str!("windows.rs");
+        let body = &source[source.find("pub async fn ensure_ready").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.find("create_dir_all(&root)").unwrap() < body.find("mount_data(&podman, &root)").unwrap());
+        assert!(body.find("mount_data(&podman, &root)").unwrap() < body.find("blocked_or_stopped(&podman)").unwrap());
+        assert!(body.rfind("mount_data(&podman, &root)").unwrap() < body.find("engine_up(&podman)").unwrap(), "the engine it may stop is brought up after");
     }
 
     #[tokio::test]
