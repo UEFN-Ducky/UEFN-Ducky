@@ -471,12 +471,32 @@ fn path_of(env: &[(String, String)]) -> String {
     env.iter().find(|(name, _)| name.eq_ignore_ascii_case("PATH")).map(|(_, value)| value.clone()).unwrap_or_default()
 }
 
+/// A sandbox's grants as its walls have them now, part of what makes an idle terminal reusable
+/// on macOS and Linux: there a walled shell keeps the rules it started with, so one opened
+/// before `sandbox_worktree` never reaches the repo's git folders or the shared build folder
+/// ("fatal: not a git repository" on a Mac, Dec 14 2026). '' on Windows, which is left as it
+/// was, and for a folder outside every sandbox.
+#[allow(clippy::disallowed_methods)] // sync: called on a blocking thread
+fn grants_of(workdir: &Path) -> String {
+    let owner = crate::sandbox::paths::owner_of(workdir);
+    if cfg!(windows) || owner.is_empty() {
+        return String::new();
+    }
+    walls::rules(&owner).map(|rules| grants_stamp(&rules.rw, &rules.ro)).unwrap_or_default()
+}
+
+/// The granted folders as one text: any folder added or dropped makes another text.
+fn grants_stamp(rw: &[PathBuf], ro: &[PathBuf]) -> String {
+    let list = |dirs: &[PathBuf]| dirs.iter().map(|dir| dir.to_string_lossy()).collect::<Vec<_>>().join("\n");
+    format!("{}\n--\n{}", list(rw), list(ro))
+}
+
 struct Entry {
     session: Arc<Session>,
     /// The chat whose agent opened it; '' for the person's own.
     chat: String,
-    /// (chat, shell, folder, the caller's PATH).
-    reuse_key: Option<(String, String, String, String)>,
+    /// (chat, shell, folder, the caller's PATH, the sandbox's grants: [`grants_of`]).
+    reuse_key: Option<(String, String, String, String, String)>,
     /// A workflow run holds it: closed like an agent's once let go.
     run_owned: bool,
     /// The chat that started that workflow run ('' when none): listed as its `conv_id` only.
@@ -722,7 +742,7 @@ impl Manager {
         env: &[(String, String)],
     ) -> Value {
         let agent = !conv_id.is_empty() || from_agent;
-        let (asked, cwd_given) = (shell.to_string(), cwd.trim().to_string());
+        let (asked, cwd_given, for_chat) = (shell.to_string(), cwd.trim().to_string(), !conv_id.is_empty());
         let picked = tokio::task::spawn_blocking(move || {
             let label = shells::shell_label(&asked);
             let picked = if agent { shells::agent_shell(&asked) } else { label.clone() };
@@ -732,11 +752,12 @@ impl Manager {
             } else {
                 std::env::current_dir().map(|dir| dir.to_string_lossy().into_owned()).unwrap_or_else(|_| ".".into())
             };
-            (picked.clone(), picked != label, workdir)
+            let grants = if for_chat { grants_of(Path::new(&workdir)) } else { String::new() };
+            (picked.clone(), picked != label, workdir, grants)
         })
         .await;
-        let Ok((mut shell_norm, mut fallback, workdir)) = picked else { return json!({"ok": false, "error": "could not pick a shell"}) };
-        let reuse_key = (!conv_id.is_empty()).then(|| (conv_id.to_string(), shell_norm.clone(), workdir.clone(), path_of(env)));
+        let Ok((mut shell_norm, mut fallback, workdir, grants)) = picked else { return json!({"ok": false, "error": "could not pick a shell"}) };
+        let reuse_key = (!conv_id.is_empty()).then(|| (conv_id.to_string(), shell_norm.clone(), workdir.clone(), path_of(env), grants));
         if reuse_idle {
             if let Some(idle) = self.idle(reuse_key.as_ref()).await {
                 if push_open {
@@ -971,7 +992,7 @@ impl Manager {
     }
 
     /// This chat's idle live terminal with the same shell and folder.
-    async fn idle(&self, key: Option<&(String, String, String, String)>) -> Option<Arc<Session>> {
+    async fn idle(&self, key: Option<&(String, String, String, String, String)>) -> Option<Arc<Session>> {
         let key = key?;
         let candidates: Vec<Arc<Session>> = locked(&self.sessions).iter().filter(|entry| entry.reuse_key.as_ref() == Some(key)).map(|entry| Arc::clone(&entry.session)).collect();
         let procs = table().await;
@@ -1920,6 +1941,20 @@ mod tests {
         assert_eq!(path_of(&env("C:/Windows")), "C:/Windows");
         assert_ne!(path_of(&env("C:/Windows")), path_of(&env("T:/node-24.21.0;C:/Windows")), "node set up: another key, a new terminal");
         assert_eq!(path_of(&[]), "", "the person's own terminal: no PATH from the caller");
+    }
+
+    #[test]
+    fn a_terminal_opened_before_a_worktree_is_not_reused() {
+        use crate::terminals::manager::{grants_of, grants_stamp};
+        let dirs = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let before = grants_stamp(&dirs(&["/s/work", "/s/temp/cargo-target"]), &dirs(&["/usr"]));
+        assert_eq!(before, grants_stamp(&dirs(&["/s/work", "/s/temp/cargo-target"]), &dirs(&["/usr"])), "the same rules: the same terminal");
+        // The worktree's git folders and the shared build folder: another key, a new terminal.
+        assert_ne!(before, grants_stamp(&dirs(&["/s/work", "/d/cargo-target", "/repo/.git/objects"]), &dirs(&["/usr", "/repo/.git"])));
+        assert_ne!(before, grants_stamp(&dirs(&["/s/work", "/s/temp/cargo-target"]), &dirs(&["/usr", "/repo/.git"])), "a read grant alone counts");
+        // A folder that moved from read to write is another set of rules.
+        assert_ne!(grants_stamp(&dirs(&["/a"]), &dirs(&["/b"])), grants_stamp(&dirs(&["/a", "/b"]), &[]));
+        assert_eq!(grants_of(&std::env::temp_dir()), "", "outside every sandbox: nothing to compare");
     }
 
     #[test]

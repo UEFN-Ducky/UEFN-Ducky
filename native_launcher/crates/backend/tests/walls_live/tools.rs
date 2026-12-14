@@ -206,12 +206,24 @@ cases! {
     os_no_choice_changes_nothing [ANY_HOST] one(5) => os_no_choice;
 }
 
+/// How C1 starts esbuild. On Windows `bin/esbuild` is a script node runs. On macOS and Linux
+/// esbuild's install puts the native binary itself there, so node reads it as a script and
+/// fails ("SyntaxError: Invalid or unexpected token", macOS CI, Dec 14 2026): it is started as
+/// the program it is.
+fn esbuild_version(windows: bool) -> &'static str {
+    if windows {
+        "node c1/node_modules/esbuild/bin/esbuild --version"
+    } else {
+        "c1/node_modules/esbuild/bin/esbuild --version"
+    }
+}
+
 fn c01_npm(s: &Sbx) -> Case {
     s.need(&["node", "npm"])?;
     let out = s.run_ok("mkdir -p c1 && cd c1 && npm init -y && npm i left-pad esbuild && node -e \"require('left-pad'); console.log('left-pad-ok')\"", 900);
     assert!(out.contains("left-pad-ok"), "{out}");
     // esbuild's install fetched a native binary: it must also run inside the walls.
-    let version = s.run_ok("node c1/node_modules/esbuild/bin/esbuild --version", 120);
+    let version = s.run_ok(esbuild_version(cfg!(windows)), 120);
     assert!(version.trim().chars().next().is_some_and(|c| c.is_ascii_digit()), "esbuild --version: {version}");
     assert!(s.work.join("c1/node_modules/left-pad").is_dir());
     // npm's cache went into the sandbox, not the home the backend runs with.

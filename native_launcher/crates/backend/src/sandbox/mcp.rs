@@ -269,6 +269,15 @@ fn on_the_pc(level: &crate::sandbox::walls::level::Level) -> Result<(), String> 
     }
 }
 
+/// `exe` lies in `sandbox`: judged by the folder that holds it (that folder's links resolved),
+/// never by what `exe` itself points at. A venv's `bin/python` on macOS and Linux is a link to
+/// the interpreter outside the sandbox, and it is the walls that decide what a started program
+/// reaches. A folder link that leads out of the sandbox is still outside.
+fn lies_in(exe: &Path, sandbox: &Path) -> bool {
+    let (Some(folder), Some(name)) = (exe.parent(), exe.file_name()) else { return false };
+    paths::norm(folder).join(name).starts_with(paths::norm(sandbox))
+}
+
 /// Where a stdio server may start, or why it may not.
 #[allow(clippy::disallowed_methods)] // called in spawn_blocking
 fn stdio_target(sandbox: &Path, conv_id: &str, command: &str, cwd: &str) -> Result<(PathBuf, PathBuf), String> {
@@ -281,7 +290,7 @@ fn stdio_target(sandbox: &Path, conv_id: &str, command: &str, cwd: &str) -> Resu
     if !exe.is_file() {
         return Err(format!("No program at {}.", exe.to_string_lossy()));
     }
-    if !paths::is_sandbox_path(&exe, conv_id) {
+    if !lies_in(&exe, sandbox) {
         return Err(format!("command must be a program inside this chat's sandbox: {}", exe.to_string_lossy()));
     }
     let workdir = if cwd.is_empty() { exe.parent().map(Path::to_path_buf).unwrap_or_default() } else { PathBuf::from(cwd) };
@@ -405,6 +414,40 @@ mod tests {
         let said = stdio_target(&sandbox, "chat-mcp-1", &missing.to_string_lossy(), "").unwrap_err();
         assert_eq!(said, format!("No program at {}.", missing.to_string_lossy()));
         assert_eq!(stdio_target(&sandbox, "chat-mcp-1", "dist/x.exe", "").unwrap_err(), format!("No program at {}.", sandbox.join("work").join("dist/x.exe").to_string_lossy()));
+    }
+
+    #[test]
+    fn a_program_is_judged_by_where_it_lies_not_by_what_it_links_to() {
+        let base = std::env::temp_dir().join(format!("ducky-mcp-lies-{}", crate::api::uuid4()));
+        let (sandbox, outside) = (base.join("box"), base.join("outside"));
+        std::fs::create_dir_all(sandbox.join("work").join("bin")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("python"), "").unwrap();
+        std::fs::write(sandbox.join("work").join("bin").join("own"), "").unwrap();
+        assert!(lies_in(&sandbox.join("work").join("bin").join("own"), &sandbox));
+        assert!(!lies_in(&outside.join("python"), &sandbox));
+        // The sandbox spelled through a link (macOS: `/var` for `/private/var`) is the same sandbox.
+        let alias = base.join("alias");
+        paths::tests::link_folder(&sandbox, &alias);
+        assert!(lies_in(&alias.join("work").join("bin").join("own"), &sandbox));
+        assert!(lies_in(&sandbox.join("work").join("bin").join("own"), &alias));
+        // A folder link out of the sandbox: what lies there is outside.
+        paths::tests::link_folder(&outside, &sandbox.join("work").join("out"));
+        assert!(!lies_in(&sandbox.join("work").join("out").join("python"), &sandbox));
+        assert!(!lies_in(&sandbox.join("work").join("bin").join("..").join("..").join("..").join("outside").join("python"), &sandbox));
+        // A venv's interpreter: the link lies in the sandbox, its target does not.
+        #[cfg(unix)]
+        {
+            let venv = sandbox.join("work").join("bin").join("python");
+            std::os::unix::fs::symlink(outside.join("python"), &venv).unwrap();
+            assert!(lies_in(&venv, &sandbox));
+            assert!(!paths::is_inside(&venv, &sandbox), "its target is outside, which is why the folder is asked");
+        }
+        let _ = std::fs::remove_dir(sandbox.join("work").join("out"));
+        let _ = std::fs::remove_file(sandbox.join("work").join("out"));
+        let _ = std::fs::remove_dir(&alias);
+        let _ = std::fs::remove_file(&alias);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     fn exe() -> PathBuf {
