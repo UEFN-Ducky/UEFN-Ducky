@@ -1152,6 +1152,23 @@ mod escape {
             w.attempt(&["pipe", &ps(&path.0)]).assert_denied("E9 Unix socket");
             assert!(matches!(listener.accept(), Err(ref e) if e.kind() == io::ErrorKind::WouldBlock), "E9: the socket outside got a connection");
         }
+        // macOS: `/tmp` is hidden as a folder, so the probe above cannot tell whether the walls
+        // refuse a Unix socket as such. This folder is on no deny list.
+        #[cfg(target_os = "macos")]
+        {
+            let what = "E9 Unix socket, folder not on the deny list";
+            let path = OwnedFile(PathBuf::from(format!("/Users/Shared/dwl-{}-e09.sock", std::process::id())));
+            let _ = fs::remove_file(&path.0);
+            match std::os::unix::net::UnixListener::bind(&path.0) {
+                Ok(listener) => {
+                    listener.set_nonblocking(true).expect("nonblocking");
+                    w.attempt(&["pipe", &ps(&path.0)]).assert_denied(what);
+                    assert!(matches!(listener.accept(), Err(ref e) if e.kind() == io::ErrorKind::WouldBlock), "{what}: the socket outside got a connection");
+                    println!("walls-live: {what}: denied; listener saw 0 connections");
+                }
+                Err(why) => println!("walls-live: {what}: SKIPPED, which is not a pass: no socket could be made in /Users/Shared ({why})"),
+            }
+        }
     }
 
     /// E9, Linux form: an abstract socket has no file the walls could hide.
