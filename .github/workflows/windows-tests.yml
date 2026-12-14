@@ -488,7 +488,7 @@ jobs:
               by = {s.get("name"): s for s in steps if s.get("name")}
               checkout = next((s for s in steps if str(s.get("uses", "")).startswith("actions/checkout")), {})
               need(checkout.get("with", {}).get("ref") == PIN, f"{name}: checks out the pinned commit")
-              order = ["Commit identity", "WSL 2 setup", "Capabilities", "Walls level", "Tests", "Sandbox check", "Cleanup", "Result"]
+              order = ["Commit identity", "WSL 2 setup", "Capabilities", "VM set-up", "Walls level", "Tests", "Sandbox check", "Cleanup", "Result"]
               for step in order:
                   need(step in by, f"{name}: has a {step} step")
               if all(s in names for s in order):
@@ -508,6 +508,11 @@ jobs:
                   lvl = by["Walls level"]
                   need("startsWith(matrix.case, 'native-')" in str(lvl.get("if", "")), f"{name}: native cases read the walls level")
                   need("report_level" in lvl.get("run", "") and "WALLS_LIVE_LEVEL_FILE" in lvl.get("run", ""), f"{name}: the level comes from report_level")
+                  # A WSL case reads it after a VM set-up that worked (the order above) and before Tests,
+                  # in the data folder the VM was set up in, with no switch: vm must be the product's own answer.
+                  need("matrix.cap == 'wsl' && steps.vm_setup.outcome == 'success'" in str(lvl.get("if", "")), f"{name}: WSL cases read the walls level after VM set-up")
+                  need("env -u DUCKY_SANDBOX_WALLS cargo test" in lvl.get("run", "") and 'WALLS_LIVE_DATA="$LOCALAPPDATA"' in lvl.get("run", ""), f"{name}: the level is read with no switch, in the VM's data folder")
+                  need("steps.level.outputs.vm_ok" in yaml.safe_dump(by["Result"].get("env", {})), f"{name}: a VM case whose level is not vm is failed in result.json")
                   for later in ("Tests", "Sandbox check"):
                       need("steps.level.outputs.native != 'false'" in str(by[later].get("if", "")), f"{name}: {later} never runs where the level is not native")
                   need("steps.level.outputs.native" in yaml.safe_dump(by["Result"].get("env", {})), f"{name}: a level that is not native ends as unsupported in result.json")
@@ -653,38 +658,6 @@ jobs:
           workspaces: native_launcher
           key: walls-${{ matrix.arch }}
           cache-on-failure: true
-      # Native cases: the product's own walls level decides, before any other test runs
-      # (report_level alone writes level.json, schema ducky.walls.level/1). Not "native": the case
-      # ends unsupported with the product's reason and runs no tests or check; the refusal case on
-      # the same runner still runs. No level written: this step fails, and so does the case.
-      - name: Walls level
-        id: level
-        if: ${{ steps.caps.outputs.supported == 'true' && startsWith(matrix.case, 'native-') }}
-        shell: bash
-        run: |
-          export WALLS_LIVE_LEVEL_FILE="$RESULT_DIR/level.json"
-          cargo test --manifest-path native_launcher/Cargo.toml -p backend --test walls_live -- report_level --include-ignored 2>&1 | tee "$RESULT_DIR/level.txt" || true
-          python - "$WALLS_LIVE_LEVEL_FILE" <<'PY'
-          import json
-          import os
-          import sys
-
-          try:
-              with open(sys.argv[1], encoding="utf-8-sig") as fh:
-                  got = json.load(fh)
-          except (OSError, ValueError) as e:
-              print(f"::error::report_level wrote no walls level: {e}")
-              sys.exit(1)
-          level = str(got.get("level") or "")
-          reason = " ".join(str(got.get("reason") or "").split())
-          print(f"build {got.get('build')} · level {level or '(none)'} · {reason}")
-          native = level == "native"
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-              fh.write(f"native={'true' if native else 'false'}\n")
-              fh.write(f"reason={reason or 'the walls level is ' + (level or 'not written')}\n")
-          if not native:
-              print(f"::warning::{os.environ['CASE']} unsupported here: walls level {level or '(none)'}: {reason}")
-          PY
       # WSL cases (VM fallback and fixtures): no case sets Ducky's Linux VM up, so the product does it first, through
       # the live case that calls its own set-up (guests::setup_vm_on_a_fresh_machine), in the
       # runner's own data folder: the one the VM cases then use. The build is its own step so the
@@ -716,6 +689,48 @@ jobs:
           echo "reason=$reason" >> "$GITHUB_OUTPUT"
           echo "::error::VM set-up failed: $reason"
           exit 1
+      # The product's own walls level, before any other test runs (report_level alone writes
+      # level.json, schema ducky.walls.level/1), with no switch set (DUCKY_SANDBOX_WALLS unset).
+      # No level written: this step fails, and so does the case.
+      # Native cases: the level decides. Not "native": the case ends unsupported with the
+      # product's reason and runs no tests or check; the refusal case on the same runner still runs.
+      # WSL cases, after a VM set-up that worked, in the data folder it was set up in: the level
+      # must be "vm" by itself ("native" on a runner with native walls is recorded and goes on).
+      # Anything else fails the case with the product's reason; its tests still run.
+      - name: Walls level
+        id: level
+        if: ${{ steps.caps.outputs.supported == 'true' && (startsWith(matrix.case, 'native-') || (matrix.cap == 'wsl' && steps.vm_setup.outcome == 'success')) }}
+        shell: bash
+        run: |
+          export WALLS_LIVE_LEVEL_FILE="$RESULT_DIR/level.json"
+          if [ "$CAP" = wsl ]; then export WALLS_LIVE_DATA="$LOCALAPPDATA"; fi
+          env -u DUCKY_SANDBOX_WALLS cargo test --manifest-path native_launcher/Cargo.toml -p backend --test walls_live -- report_level --include-ignored 2>&1 | tee "$RESULT_DIR/level.txt" || true
+          python - "$WALLS_LIVE_LEVEL_FILE" <<'PY'
+          import json
+          import os
+          import sys
+
+          try:
+              with open(sys.argv[1], encoding="utf-8-sig") as fh:
+                  got = json.load(fh)
+          except (OSError, ValueError) as e:
+              print(f"::error::report_level wrote no walls level: {e}")
+              sys.exit(1)
+          level = str(got.get("level") or "")
+          reason = " ".join(str(got.get("reason") or "").split())
+          print(f"build {got.get('build')} · level {level or '(none)'} · {reason}")
+          case, vm_case = os.environ["CASE"], os.environ["CAP"] == "wsl"
+          native = vm_case or level == "native"  # false: a native case without native walls
+          vm_ok = not vm_case or level in ("vm", "native")  # false: the VM is set up and the level is not vm
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"native={'true' if native else 'false'}\n")
+              fh.write(f"vm_ok={'true' if vm_ok else 'false'}\n")
+              fh.write(f"reason={reason or 'the walls level is ' + (level or 'not written')}\n")
+          if not native:
+              print(f"::warning::{case} unsupported here: walls level {level or '(none)'}: {reason}")
+          if not vm_ok:
+              print(f"::error::{case}: the VM is set up but the walls level is {level or '(none)'}, not vm: {reason}")
+          PY
       # Live cases are #[ignore]d on dev PCs; here they run. A filter that matched no test
       # fails: a missing case (a leak set not on main yet included) never passes.
       - name: Tests
@@ -879,6 +894,7 @@ jobs:
           VM_SETUP_REASON: ${{ steps.vm_setup.outputs.reason }}
           LEVEL_STEP: ${{ steps.level.outcome }}
           LEVEL_NATIVE: ${{ steps.level.outputs.native }}
+          LEVEL_VM_OK: ${{ steps.level.outputs.vm_ok }}
           LEVEL_REASON: ${{ steps.level.outputs.reason }}
           RUNNER_LABEL: ${{ matrix.runner }}
         run: |
@@ -889,6 +905,8 @@ jobs:
           $noWalls = $env:LEVEL_NATIVE -eq 'false'
           $limitation = if ($noWalls) { $env:LEVEL_REASON } else { $env:LIMITATION }
           $status = if ($env:SUPPORTED -ne 'true' -or $noWalls) { if ($env:REQUIRED -eq 'true') { 'failed' } else { 'unsupported' } }
+                    # A WSL case with the VM set up whose level is not vm by itself is never passed.
+                    elseif ($env:LEVEL_VM_OK -eq 'false') { 'failed' }
                     elseif ($env:TESTS -eq 'success' -and $env:CLEANUP -eq 'success' -and $env:CHECK -in '', 'skipped', 'success') { 'passed' }
                     elseif ($env:TESTS -eq 'cancelled') { 'cancelled' } else { 'failed' }
           $caps = if (Test-Path "$dir\caps.json") { Get-Content "$dir\caps.json" -Raw | ConvertFrom-Json } else { $null }
@@ -905,6 +923,7 @@ jobs:
           if ($env:VM_SETUP -eq 'failure') { $reason = "VM set-up failed: $(if ($env:VM_SETUP_REASON) { $env:VM_SETUP_REASON } else { 'no reason written (stopped at its 35 minute limit?)' })" }
           elseif ($env:VM_BUILD -eq 'failure') { $reason = 'the VM cases did not build' }
           elseif ($env:LEVEL_STEP -eq 'failure') { $reason = 'report_level wrote no walls level' }
+          elseif ($env:LEVEL_VM_OK -eq 'false') { $reason = "the VM is set up but the walls level is not vm: $env:LEVEL_REASON" }
           # The sandbox check's lines (id, ok, text, fix); ok is null for a line that did not run.
           $checkLines = $null
           if (Test-Path "$dir\sandbox-check-lines.json") { try { $checkLines = @(Get-Content "$dir\sandbox-check-lines.json" -Raw | ConvertFrom-Json) } catch { $checkLines = $null } }

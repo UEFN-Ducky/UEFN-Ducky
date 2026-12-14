@@ -726,16 +726,24 @@ def test_windows_native_case_reads_the_walls_level_first_and_ends_unsupported_wi
     names = [s.get("name") for s in steps]
     by = {s.get("name"): s for s in steps if s.get("name")}
     level = by["Walls level"]
-    assert names.index("Capabilities") < names.index("Walls level") < names.index("Tests")
-    assert level["id"] == "level" and level["if"] == "${{ steps.caps.outputs.supported == 'true' && startsWith(matrix.case, 'native-') }}"
+    # WSL cases read it too, after a VM set-up that worked: vm must be the product's own answer
+    # (no switch set, the VM's data folder); an unsupported case reads none.
+    assert names.index("Capabilities") < names.index("VM set-up") < names.index("Walls level") < names.index("Tests")
+    assert level["id"] == "level" and level["if"] == (
+        "${{ steps.caps.outputs.supported == 'true' && (startsWith(matrix.case, 'native-') || (matrix.cap == 'wsl' && steps.vm_setup.outcome == 'success')) }}")
+    assert "env -u DUCKY_SANDBOX_WALLS cargo test" in level["run"] and 'if [ "$CAP" = wsl ]; then export WALLS_LIVE_DATA="$LOCALAPPDATA"; fi' in level["run"]
+    assert 'vm_ok = not vm_case or level in ("vm", "native")' in level["run"]
     assert "-- report_level --include-ignored" in level["run"] and 'WALLS_LIVE_LEVEL_FILE="$RESULT_DIR/level.json"' in level["run"]
-    assert 'native = level == "native"' in level["run"] and "sys.exit(1)" in level["run"]  # no level written fails
+    assert 'native = vm_case or level == "native"' in level["run"] and "sys.exit(1)" in level["run"]  # no level written fails
     for later in ("Tests", "Sandbox check"):
         assert "steps.level.outputs.native != 'false'" in by[later]["if"]
     result = by["Result"]
     assert result["env"]["LEVEL_NATIVE"] == "${{ steps.level.outputs.native }}"
     body = result["run"]
     assert "$noWalls = $env:LEVEL_NATIVE -eq 'false'" in body
+    assert result["env"]["LEVEL_VM_OK"] == "${{ steps.level.outputs.vm_ok }}"
+    assert body.index("elseif ($env:LEVEL_VM_OK -eq 'false') { 'failed' }") < body.index("elseif ($env:TESTS -eq 'success' -and")
+    assert '$reason = "the VM is set up but the walls level is not vm: $env:LEVEL_REASON"' in body
     assert "$limitation = if ($noWalls) { $env:LEVEL_REASON } else { $env:LIMITATION }" in body and "limitation = $limitation" in body
     summary = doc["jobs"]["walls-summary"]["steps"][-1]["run"]
     assert "{r.get('runner')} · build {level.get('build')} · {level.get('level')}" in summary
