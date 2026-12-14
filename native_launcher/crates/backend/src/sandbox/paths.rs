@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{LazyLock, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -146,43 +146,90 @@ fn read_sddl(dir: &Path) -> Result<String, String> {
 /// The SDDL says: owned by `sid`, inheritance off (`D:P`), and every allow entry is `sid` or SYSTEM.
 /// `short` is SDDL's own two-letter name for `sid` ([`sddl_short_name`]), when it has one.
 fn owner_only(sddl: &str, sid: &str, short: Option<&str>) -> bool {
-    let Some(rest) = sddl.trim().strip_prefix("O:") else { return false };
-    let end = ["G:", "D:", "S:"].iter().filter_map(|tag| rest.find(tag)).min().unwrap_or(rest.len());
-    let Some(dacl) = rest.find("D:").map(|at| &rest[at + 2..]) else { return false };
-    let flags = &dacl[..dacl.find('(').unwrap_or(dacl.len())];
+    let Some((owner, flags, entries)) = sddl_parts(sddl) else { return false };
     let me = |who: &str| who == sid || short == Some(who);
-    let ours = |who: &str| me(who) || who == SYSTEM_SID || who == "SY";
-    me(&rest[..end])
-        && flags.contains('P')
-        && dacl.split('(').skip(1).all(|ace| {
-            let fields: Vec<&str> = ace.trim_end_matches([')', ' ']).split(';').collect();
-            // Deny entries only take away; any allow entry must be ours.
-            fields.first().is_some_and(|kind| kind.starts_with('D')) || fields.get(5).is_some_and(|who| ours(who))
-        })
+    // Deny entries only take away; any allow entry must be ours.
+    me(owner) && flags.contains('P') && entries.iter().all(|(kind, who)| kind.starts_with('D') || me(who) || is_system(who))
 }
 
+fn is_system(who: &str) -> bool {
+    who == SYSTEM_SID || who == "SY"
+}
+
+/// An SDDL text's owner, its DACL flags and each entry's kind and trustee.
+fn sddl_parts(sddl: &str) -> Option<(&str, &str, Vec<(&str, &str)>)> {
+    let rest = sddl.trim().strip_prefix("O:")?;
+    let end = ["G:", "D:", "S:"].iter().filter_map(|tag| rest.find(tag)).min().unwrap_or(rest.len());
+    let dacl = rest.find("D:").map(|at| &rest[at + 2..])?;
+    let flags = &dacl[..dacl.find('(').unwrap_or(dacl.len())];
+    let entries = dacl
+        .split('(')
+        .skip(1)
+        .map(|ace| {
+            let fields: Vec<&str> = ace.trim_end_matches([')', ' ']).split(';').collect();
+            (fields.first().copied().unwrap_or_default(), fields.get(5).copied().unwrap_or_default())
+        })
+        .collect();
+    Some((&rest[..end], flags, entries))
+}
+
+/// For the log only: what [`owner_only`] did not accept, as SDDL writes it (SIDs and SDDL's
+/// two-letter group names, never an account name).
+fn not_ours(read: &Result<String, String>, sid: &str, short: Option<&str>) -> String {
+    let sddl = match read {
+        Ok(sddl) => sddl,
+        Err(error) => return format!("its permissions could not be read: {error}"),
+    };
+    let Some((owner, flags, entries)) = sddl_parts(sddl) else { return "its permissions read as no owner or no access list".into() };
+    let me = |who: &str| who == sid || short == Some(who);
+    let others: Vec<&str> = entries.iter().filter(|(kind, who)| !kind.starts_with('D') && !me(who) && !is_system(who)).map(|(_, who)| *who).collect();
+    format!(
+        "owner {owner} ({}), inheritance {}, allow entries for others: [{}]",
+        if me(owner) { "this user" } else { "not this user" },
+        if flags.contains('P') { "off" } else { "still on" },
+        others.join(", ")
+    )
+}
+
+/// A read-back that fails is read again this often, this far apart (about 3 s), before the
+/// refusal: another Ducky process may have made the folder a moment ago and still be making
+/// it private. A folder that stays wrong is refused as before.
+const BASE_READS: (u32, Duration) = (7, Duration::from_millis(500));
+
 /// Make `base` owner-only, or refuse a folder that already exists with another owner or an
-/// entry for anyone else: another user could have pre-created it.
+/// entry for anyone else: another user could have pre-created it. Nothing is ever granted on a
+/// folder that was already there. `reads` is how often and how far apart it is read ([`BASE_READS`]).
 fn secure_base(
     base: &Path,
     sid: &str,
     short: &dyn Fn(&str) -> Option<String>,
     read: &dyn Fn(&Path) -> Result<String, String>,
     grant: &dyn Fn(&Path, &str) -> Result<(), String>,
+    reads: (u32, Duration),
 ) -> Result<(), String> {
     if !base.exists() {
         std::fs::create_dir_all(base).map_err(|error| format!("Couldn't create the sandbox folder {}: {error}", base.display()))?;
         grant(base, sid)?;
     }
     // Read back either way: a folder someone else made first keeps its owner and entries.
-    match read(base) {
-        // The short name is asked for only when the plain SID is not what the text shows.
-        Ok(sddl) if owner_only(&sddl, sid, None) || short(sid).is_some_and(|name| owner_only(&sddl, sid, Some(&name))) => Ok(()),
-        _ => Err(format!(
-            "The sandbox folder {} belongs to someone else or lets other people in, so Ducky won't use it. Delete that folder (as an administrator) and try again.",
-            base.display()
-        )),
+    // The short name is asked for only when the plain SID is not what the text shows, and once.
+    let name = std::cell::OnceCell::new();
+    let ours = |sddl: &str| owner_only(sddl, sid, None) || name.get_or_init(|| short(sid)).as_deref().is_some_and(|name| owner_only(sddl, sid, Some(name)));
+    let mut last = Err(String::new());
+    for attempt in 0..reads.0.max(1) {
+        if attempt > 0 {
+            std::thread::sleep(reads.1);
+        }
+        last = read(base);
+        if last.as_deref().is_ok_and(&ours) {
+            return Ok(());
+        }
     }
+    tracing::warn!("sandbox folder {} refused after {} read(s): {}", base.display(), reads.0.max(1), not_ours(&last, sid, name.get().and_then(|name| name.as_deref())));
+    Err(format!(
+        "The sandbox folder {} belongs to someone else or lets other people in, so Ducky won't use it. Delete that folder (as an administrator) and try again.",
+        base.display()
+    ))
 }
 
 /// The sandbox root, created; on Windows its folder made owner-only first (checked once per
@@ -193,7 +240,7 @@ pub fn ensure_root() -> Result<PathBuf, String> {
         CHECKED
             .get_or_init(|| {
                 let sid = user_sid().ok_or("Couldn't read this Windows user's id, so the sandbox folder can't be made private.")?;
-                secure_base(&base(), sid, &sddl_short_name, &read_sddl, &grant_owner_only)?;
+                secure_base(&base(), sid, &sddl_short_name, &read_sddl, &grant_owner_only, BASE_READS)?;
                 move_legacy_shared();
                 Ok(())
             })
@@ -1124,14 +1171,15 @@ pub(super) mod tests {
             Ok(())
         };
         let foreign = |_: &Path| -> Result<String, String> { Ok(format!("O:S-1-5-21-9-9-9-1002D:P(A;OICI;FA;;;S-1-5-21-9-9-9-1002)(A;OICI;FA;;;{me})")) };
-        let refused = secure_base(&base, me, &no_short, &foreign, &grant).unwrap_err();
+        let once = (1, Duration::ZERO);
+        let refused = secure_base(&base, me, &no_short, &foreign, &grant, once).unwrap_err();
         assert!(refused.contains(&base.display().to_string()), "{refused}");
         assert!(!granted.get(), "a folder someone else made is never taken over");
         let ours = |_: &Path| -> Result<String, String> { Ok(mine.clone()) };
-        assert!(secure_base(&base, me, &no_short, &ours, &grant).is_ok());
+        assert!(secure_base(&base, me, &no_short, &ours, &grant, once).is_ok());
 
         let fresh = base.join("new");
-        assert!(secure_base(&fresh, me, &no_short, &ours, &grant).is_ok());
+        assert!(secure_base(&fresh, me, &no_short, &ours, &grant, once).is_ok());
         assert!(granted.get() && fresh.is_dir(), "a new folder is made owner-only");
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1163,13 +1211,62 @@ pub(super) mod tests {
             asked.set(asked.get() + 1);
             (sid == me).then(|| "LA".to_string())
         };
-        assert!(secure_base(&base, me, &short, &read, &grant).is_ok(), "Windows says LA is this user");
-        assert!(secure_base(&base, me, &|_| None, &read, &grant).is_err(), "no short name: LA is someone else");
+        let once = (1, Duration::ZERO);
+        assert!(secure_base(&base, me, &short, &read, &grant, once).is_ok(), "Windows says LA is this user");
+        assert!(secure_base(&base, me, &|_| None, &read, &grant, once).is_err(), "no short name: LA is someone else");
         let plain = |_: &Path| -> Result<String, String> { Ok(format!("O:{me}D:P(A;OICI;FA;;;{me})")) };
         asked.set(0);
-        assert!(secure_base(&base, me, &short, &plain, &grant).is_ok());
+        assert!(secure_base(&base, me, &short, &plain, &grant, once).is_ok());
         assert_eq!(asked.get(), 0, "the short name is not asked for when the SID itself is there");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Another Ducky process made the folder a moment ago and is still making it private: the
+    /// read-back is read again. A folder that stays wrong gets the same refusal, and no grant.
+    #[test]
+    fn a_folder_still_being_made_private_is_read_again_and_a_wrong_one_is_still_refused() {
+        let me = "S-1-5-21-1-2-3-1001";
+        let wide = format!("O:{me}D:AI(A;OICIID;FA;;;{me})(A;OICIID;0x1200a9;;;BU)");
+        let mine = format!("O:{me}D:P(A;OICI;FA;;;{me})(A;OICI;FA;;;SY)");
+        let base = temp_base("acl-again");
+        std::fs::create_dir_all(&base).unwrap();
+        let (reads, granted, asked) = (std::cell::Cell::new(0), std::cell::Cell::new(false), std::cell::Cell::new(0));
+        let grant = |_: &Path, _: &str| -> Result<(), String> {
+            granted.set(true);
+            Ok(())
+        };
+        let short = |_: &str| -> Option<String> {
+            asked.set(asked.get() + 1);
+            None
+        };
+        let settles = |_: &Path| -> Result<String, String> {
+            reads.set(reads.get() + 1);
+            Ok(if reads.get() == 1 { wide.clone() } else { mine.clone() })
+        };
+        let again = (4, Duration::ZERO);
+        assert!(secure_base(&base, me, &short, &settles, &grant, again).is_ok());
+        assert_eq!(reads.get(), 2, "it stops at the first good read");
+
+        reads.set(0);
+        asked.set(0);
+        let stays_wide = |_: &Path| -> Result<String, String> {
+            reads.set(reads.get() + 1);
+            Ok(wide.clone())
+        };
+        let refused = secure_base(&base, me, &short, &stays_wide, &grant, again).unwrap_err();
+        let once = secure_base(&base, me, &short, &stays_wide, &grant, (1, Duration::ZERO)).unwrap_err();
+        assert_eq!(refused, once, "the same refusal after the retries");
+        assert!(refused.contains("belongs to someone else or lets other people in"), "{refused}");
+        assert_eq!(reads.get(), 5, "four reads, then the one read of the second call");
+        assert_eq!(asked.get(), 2, "the short name is asked for once per call, not per read");
+        assert!(!granted.get(), "nothing is granted on a folder that was already there");
+        let _ = std::fs::remove_dir_all(&base);
+
+        // What the log line says: SIDs and SDDL's group names only.
+        assert_eq!(not_ours(&Ok(wide), me, None), "owner S-1-5-21-1-2-3-1001 (this user), inheritance still on, allow entries for others: [BU]");
+        let theirs = "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;S-1-5-21-9-9-9-1002)".to_string();
+        assert_eq!(not_ours(&Ok(theirs), me, None), "owner BA (not this user), inheritance off, allow entries for others: [BA, S-1-5-21-9-9-9-1002]");
+        assert!(not_ours(&Err("Access is denied".into()), me, None).contains("could not be read: Access is denied"));
     }
 
     /// The real thing: a folder Ducky makes passes Ducky's own check, for an ordinary user and
@@ -1181,7 +1278,7 @@ pub(super) mod tests {
         let base = temp_base("acl-live");
         std::fs::create_dir_all(&base).unwrap();
         let made = base.join("made");
-        let answer = secure_base(&made, sid, &sddl_short_name, &read_sddl, &grant_owner_only);
+        let answer = secure_base(&made, sid, &sddl_short_name, &read_sddl, &grant_owner_only, BASE_READS);
         let sddl = read_sddl(&made);
         let _ = std::fs::remove_dir_all(&base);
         assert!(answer.is_ok(), "{answer:?}; the folder reads {sddl:?}");
