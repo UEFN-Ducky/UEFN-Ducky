@@ -528,7 +528,7 @@ def test_windows_sandbox_check_runs_where_the_vm_cases_ran_and_prints_its_report
     tests, check, cleanup = by["Tests"]["run"], by["Sandbox check"], by["Cleanup"]["run"]
     run = check["run"]
     # One data folder: the stacks and kube cases share the runner's own, the check overrides nothing.
-    assert 'case "$CASE" in vm-fallback-*) export WALLS_LIVE_DATA="$LOCALAPPDATA" ;; esac' in tests
+    assert 'case "$CASE" in vm-fallback-*|fixtures-*) export WALLS_LIVE_DATA="$LOCALAPPDATA" DUCKY_FIXTURE_DATA="$LOCALAPPDATA" ;; esac' in tests
     assert tests.index("WALLS_LIVE_DATA=") < tests.index("cargo test")
     assert "LOCALAPPDATA=" not in run and "LOCALAPPDATA=" not in tests.replace('WALLS_LIVE_DATA="$LOCALAPPDATA"', "")
     assert "LOCALAPPDATA" not in cleanup and "wsl.exe --shutdown" in cleanup  # Cleanup stops the VM, after the check
@@ -605,7 +605,7 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
     win_doc, win = steps_of("windows-tests.yml", "walls-windows")
     mac_doc, mac = steps_of("macos-tests.yml", "walls")
     for steps, build, first_set, vm_only, exe in (
-        (win, "VM build", "Tests", "${{ steps.caps.outputs.supported == 'true' && startsWith(matrix.case, 'vm-fallback-') }}", "native_launcher\\target\\debug\\Ducky-Backend.exe"),
+        (win, "VM build", "Tests", "${{ steps.caps.outputs.supported == 'true' && matrix.cap == 'wsl' }}", "native_launcher\\target\\debug\\Ducky-Backend.exe"),
         (mac, "Build", "Test sets", "${{ steps.cap.outputs.ok == 'true' && matrix.mode == 'vm' }}", "native_launcher/target/backend/Ducky-Backend"),
     ):
         names = [s.get("name") for s in steps]
@@ -633,6 +633,11 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
     by = {s.get("name"): s for s in win if s.get("name")}
     assert by["VM build"]["if"] == by["VM set-up"]["if"]
     cleanup = by["Cleanup"]["run"]
+    # Ducky-Backend.exe is windowed: & would not wait or set an exit code. The real code is read,
+    # and a removal without one says why it did not run; either way a VM left fails Cleanup.
+    assert "Start-Process $exe -ArgumentList '--remove-sandbox-vm' -PassThru" in cleanup and "& $exe" not in cleanup
+    assert "$code = $p.ExitCode" in cleanup and "if ($code -ne 0) { $bad += " in cleanup
+    assert '$bad += "the sandbox VM was left (--remove-sandbox-vm did not run: $why)' in cleanup
     assert cleanup.index("--remove-sandbox-vm") < cleanup.index("wsl.exe --shutdown")  # removed while WSL still answers
     result = by["Result"]
     assert result["env"]["VM_SETUP"] == "${{ steps.vm_setup.outcome }}"

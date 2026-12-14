@@ -496,6 +496,14 @@ jobs:
                        f"{name}: identity, capabilities, tests, cleanup, result run in that order")
                   need("steps.caps.outputs.supported == 'true'" in str(by["Tests"].get("if", "")), f"{name}: an unsupported runner runs no tests")
                   need(by["Cleanup"].get("if") == ALWAYS, f"{name}: cleanup always runs")
+                  # Every WSL case (VM fallback and fixtures) gets the VM set up first, in one data folder.
+                  for vm_step in ("VM build", "VM set-up"):
+                      need(by.get(vm_step, {}).get("if") == OPEN + " steps.caps.outputs.supported == 'true' && matrix.cap == 'wsl' }}", f"{name}: {vm_step} runs for every WSL case")
+                  need("vm-fallback-*|fixtures-*) export WALLS_LIVE_DATA=" in by["Tests"].get("run", ""), f"{name}: the WSL cases share the data folder the VM was set up in")
+                  # The removal's real exit code: Ducky-Backend.exe is windowed, & would not wait for it.
+                  clean = by["Cleanup"].get("run", "")
+                  need("Start-Process $exe -ArgumentList '--remove-sandbox-vm'" in clean and "$p.ExitCode" in clean and "& $exe" not in clean, f"{name}: cleanup waits for --remove-sandbox-vm and reads its exit code")
+                  need("did not run: $why" in clean, f"{name}: a removal without an exit code says why it did not run")
                   # A native case reads the product's walls level before Tests; not native = no tests.
                   lvl = by["Walls level"]
                   need("startsWith(matrix.case, 'native-')" in str(lvl.get("if", "")), f"{name}: native cases read the walls level")
@@ -677,20 +685,20 @@ jobs:
           if not native:
               print(f"::warning::{os.environ['CASE']} unsupported here: walls level {level or '(none)'}: {reason}")
           PY
-      # VM fallback cases: no case sets Ducky's Linux VM up, so the product does it first, through
+      # WSL cases (VM fallback and fixtures): no case sets Ducky's Linux VM up, so the product does it first, through
       # the live case that calls its own set-up (guests::setup_vm_on_a_fresh_machine), in the
       # runner's own data folder: the one the VM cases then use. The build is its own step so the
       # set-up's 35 minute limit times the set-up only (the case itself waits at most 25).
       - name: VM build
         id: vm_build
-        if: ${{ steps.caps.outputs.supported == 'true' && startsWith(matrix.case, 'vm-fallback-') }}
+        if: ${{ steps.caps.outputs.supported == 'true' && matrix.cap == 'wsl' }}
         shell: bash
         run: cargo test --manifest-path native_launcher/Cargo.toml -p backend --test walls_live --no-run
       # Failed: the product's own reason goes into result.json as "reason", the case is failed and
       # the VM test sets are not run (they would all fail on the same line).
       - name: VM set-up
         id: vm_setup
-        if: ${{ steps.caps.outputs.supported == 'true' && startsWith(matrix.case, 'vm-fallback-') }}
+        if: ${{ steps.caps.outputs.supported == 'true' && matrix.cap == 'wsl' }}
         timeout-minutes: 35
         shell: bash
         env:
@@ -725,7 +733,9 @@ jobs:
           # VM cases: one data folder for all of them, the runner's own (Ducky's VM is named per data
           # folder). The guests:: cases use it already; WALLS_LIVE_DATA makes the stacks and kube
           # cases' backends use it too instead of a root per case, so Sandbox check finds their VM.
-          case "$CASE" in vm-fallback-*) export WALLS_LIVE_DATA="$LOCALAPPDATA" ;; esac
+          # The fixture cases' backends read the same folder from WALLS_LIVE_DATA (data_, images_)
+          # and DUCKY_FIXTURE_DATA (project_), or they would look for a VM in a folder per case.
+          case "$CASE" in vm-fallback-*|fixtures-*) export WALLS_LIVE_DATA="$LOCALAPPDATA" DUCKY_FIXTURE_DATA="$LOCALAPPDATA" ;; esac
           set +e  # the counts below are written even when cargo fails
           # shellcheck disable=SC2086 — FILTER is a list of filter words
           cargo test --manifest-path native_launcher/Cargo.toml -p backend --test "$TARGET" -- $FILTER --include-ignored 2>&1 | tee "$out"
@@ -802,14 +812,32 @@ jobs:
           $bad = @()
           # What VM set-up made goes the product's own way (--remove-sandbox-vm), before WSL is
           # shut down. It prints what it removed; when it exits non-zero its lines name what stayed.
+          # Ducky-Backend.exe is a windowed program: PowerShell's & does not wait for it and sets no
+          # $LASTEXITCODE ("exited" with nothing after it). Start-Process waits and holds the real
+          # code; no code at all is reported as "did not run" with the reason.
           if ($env:VM_SETUP -in 'success', 'failure') {
             $exe = 'native_launcher\target\debug\Ducky-Backend.exe'
-            if (Test-Path $exe) {
-              $out = ((& $exe --remove-sandbox-vm 2>&1) -join '; ')
-              "--remove-sandbox-vm -> exit ${LASTEXITCODE}: $out"
-              if ($LASTEXITCODE -ne 0) { $bad += "the sandbox VM was left (--remove-sandbox-vm exited ${LASTEXITCODE}): $out" }
-              $global:LASTEXITCODE = 0
-            } else { $bad += "the sandbox VM was not removed: $exe was not built" }
+            $log = "$env:RUNNER_TEMP\remove-sandbox-vm"
+            $why = ''; $code = $null; $out = ''
+            if (-not (Test-Path $exe)) { $why = "Ducky-Backend.exe not found at $exe" }
+            else {
+              try {
+                $exe = (Resolve-Path $exe).Path
+                $p = Start-Process $exe -ArgumentList '--remove-sandbox-vm' -PassThru -NoNewWindow -RedirectStandardOutput "$log.out" -RedirectStandardError "$log.err"
+                $null = $p.Handle  # keeps the exit code readable after the process ends
+                if ($p.WaitForExit(600000)) { $code = $p.ExitCode }
+                else { $why = 'it did not finish in 10 minutes and was stopped'; taskkill /PID $p.Id /T /F | Out-Null; $global:LASTEXITCODE = 0 }
+                $out = ((Get-Content "$log.out", "$log.err" -ErrorAction SilentlyContinue) -join '; ')
+              } catch { $why = $_.Exception.Message }
+              if ($null -eq $code -and -not $why) { $why = 'the process gave no exit code' }
+            }
+            if ($why) {
+              "--remove-sandbox-vm did not run: $why $out"
+              $bad += "the sandbox VM was left (--remove-sandbox-vm did not run: $why) $out"
+            } else {
+              "--remove-sandbox-vm -> exit ${code}: $out"
+              if ($code -ne 0) { $bad += "the sandbox VM was left (--remove-sandbox-vm exited ${code}): $out" }
+            }
           }
           # Only a WSL that answers has a VM to stop (the wsl.exe stub exits 1 without WSL: nothing
           # to stop, not an error). A shutdown that fails where WSL answers is a leftover.
