@@ -568,7 +568,10 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
                 return Ok(fail(refusal));
             }
             ran = ran_shell(&opened, native_windows);
-            let run = if opened["reused"] == true { from_work(shell, &work, command) } else { command.to_string() };
+            // Back to the folder the shell started in: walled on Windows that is `work` on the
+            // sandbox's drive letter, and the real path would take the run off the letter.
+            let started_in = opened["cwd"].as_str().filter(|cwd| !cwd.is_empty()).unwrap_or(&work);
+            let run = if opened["reused"] == true { from_work(shell, started_in, command) } else { command.to_string() };
             result = MANAGER.run_agent_command(api, &session, &run, "sandbox_run", conv_id, false, true, 120.0, timeout, true, 0.0).await;
             result = stop_leftovers(&session, result).await;
             // The idle cleanup can close a reused shell just as it is handed out: once more in a new one.

@@ -464,11 +464,19 @@ impl Pending {
     }
 }
 
+/// The caller's PATH, part of what makes an idle terminal reusable: a sandbox terminal opened
+/// before a runtime was set up still has the old PATH, so the next run opens a new one.
+// ponytail: PATH only; another variable the caller changes later starts no new terminal.
+fn path_of(env: &[(String, String)]) -> String {
+    env.iter().find(|(name, _)| name.eq_ignore_ascii_case("PATH")).map(|(_, value)| value.clone()).unwrap_or_default()
+}
+
 struct Entry {
     session: Arc<Session>,
     /// The chat whose agent opened it; '' for the person's own.
     chat: String,
-    reuse_key: Option<(String, String, String)>,
+    /// (chat, shell, folder, the caller's PATH).
+    reuse_key: Option<(String, String, String, String)>,
     /// A workflow run holds it: closed like an agent's once let go.
     run_owned: bool,
     /// The chat that started that workflow run ('' when none): listed as its `conv_id` only.
@@ -728,7 +736,7 @@ impl Manager {
         })
         .await;
         let Ok((mut shell_norm, mut fallback, workdir)) = picked else { return json!({"ok": false, "error": "could not pick a shell"}) };
-        let reuse_key = (!conv_id.is_empty()).then(|| (conv_id.to_string(), shell_norm.clone(), workdir.clone()));
+        let reuse_key = (!conv_id.is_empty()).then(|| (conv_id.to_string(), shell_norm.clone(), workdir.clone(), path_of(env)));
         if reuse_idle {
             if let Some(idle) = self.idle(reuse_key.as_ref()).await {
                 if push_open {
@@ -963,7 +971,7 @@ impl Manager {
     }
 
     /// This chat's idle live terminal with the same shell and folder.
-    async fn idle(&self, key: Option<&(String, String, String)>) -> Option<Arc<Session>> {
+    async fn idle(&self, key: Option<&(String, String, String, String)>) -> Option<Arc<Session>> {
         let key = key?;
         let candidates: Vec<Arc<Session>> = locked(&self.sessions).iter().filter(|entry| entry.reuse_key.as_ref() == Some(key)).map(|entry| Arc::clone(&entry.session)).collect();
         let procs = table().await;
@@ -1257,7 +1265,7 @@ impl Manager {
         // The folder the terminal was opened in: a walled one on Windows starts on its sandbox's
         // drive letter, which names no folder under the sandboxes root.
         let opened_in = locked(&self.sessions).iter().find(|e| e.session.id == session_id).and_then(|e| e.reuse_key.as_ref().map(|key| key.2.clone())).unwrap_or_else(|| cwd.clone());
-        let scratch = if conv_id.is_empty() { String::new() } else { commit_guard::scratch_refusal(command, Path::new(&opened_in), &crate::files::paths::sandboxes_root()) };
+        let scratch = if conv_id.is_empty() { String::new() } else { commit_guard::scratch_refusal_on(command, Path::new(&cwd), Path::new(&opened_in), &crate::files::paths::sandboxes_root()) };
         if !scratch.is_empty() {
             return json!({"ok": false, "fail": "outside_sandbox", "error": scratch});
         }
@@ -1903,6 +1911,15 @@ mod tests {
         assert_eq!(argv.unwrap(), words(&[r"C:\Ducky\tools\busybox.exe", "sh", "-i"]));
         assert_eq!(walled_shell("powershell", None), ("powershell".to_string(), None));
         assert!(GIT_BASH_WALLED.contains("PowerShell"));
+    }
+
+    #[test]
+    fn a_terminal_opened_before_a_runtime_was_set_up_is_not_reused() {
+        use crate::terminals::manager::path_of;
+        let env = |path: &str| vec![("HOME".to_string(), "h".to_string()), ("Path".to_string(), path.to_string())];
+        assert_eq!(path_of(&env("C:/Windows")), "C:/Windows");
+        assert_ne!(path_of(&env("C:/Windows")), path_of(&env("T:/node-24.21.0;C:/Windows")), "node set up: another key, a new terminal");
+        assert_eq!(path_of(&[]), "", "the person's own terminal: no PATH from the caller");
     }
 
     #[test]

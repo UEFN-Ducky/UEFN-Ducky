@@ -163,18 +163,41 @@ fn new_checkout(sub: &str, args: &[String], cwd: &Path) -> Option<PathBuf> {
 /// Why `command` would make a checkout outside Ducky's sandboxes ('' when it doesn't): agents
 /// left worktrees and clones beside the person's repos. `cd` in the same command is followed.
 pub fn scratch_refusal(command: &str, cwd: &Path, sandboxes: &Path) -> String {
-    let mut here = cwd.to_path_buf();
+    scratch_refusal_on(command, cwd, cwd, sandboxes)
+}
+
+/// `seen` (the shell's folder as it names it) and `real` (the same folder on the PC) with
+/// the trailing parts they share removed: a walled Windows shell's `E:\work` and the
+/// sandbox's real `...\work` give (`E:\`, the sandbox folder).
+fn alias(seen: &Path, real: &Path) -> (PathBuf, PathBuf) {
+    let (mut seen, mut real) = (seen.to_path_buf(), real.to_path_buf());
+    while seen.file_name().is_some() && seen.file_name() == real.file_name() {
+        seen.pop();
+        real.pop();
+    }
+    (seen, real)
+}
+
+/// [`scratch_refusal`] for a shell that names its folder `seen` where the PC has `real`
+/// (a walled terminal on Windows runs on its sandbox's drive letter).
+pub fn scratch_refusal_on(command: &str, seen: &Path, real: &Path, sandboxes: &Path) -> String {
+    let (letter, folder) = alias(seen, real);
+    let on_the_pc = |path: PathBuf| match (seen != real).then(|| key(&path)).and_then(|path| path.strip_prefix(&key(&letter)).map(str::to_string)) {
+        Some(rest) => folder.join(rest.trim_start_matches(['/', '\\'])),
+        None => path,
+    };
+    let mut here = real.to_path_buf();
     for segment in SPLIT.split(command) {
         let w = words(segment.trim());
         if w.first().is_some_and(|c| c == "cd" || c == "Set-Location" || c == "pushd") {
             // `cd -- dir`, `Set-Location -LiteralPath dir`: the folder is the first word that is no option.
             if let Some(dir) = w.iter().skip(1).find(|word| !word.starts_with('-')) {
-                here = here.join(native(dir));
+                here = on_the_pc(here.join(native(dir)));
             }
             continue;
         }
         let (sub, args, at) = git_call(&w, &here);
-        let Some(target) = new_checkout(&sub, &args, &at) else { continue };
+        let Some(target) = new_checkout(&sub, &args, &at).map(&on_the_pc) else { continue };
         let (target_key, base) = (key(&target), key(sandboxes));
         if !target_key.strip_prefix(&base).is_some_and(|rest| rest.starts_with(['/', '\\'])) {
             return format!(
@@ -473,6 +496,16 @@ mod tests {
         assert_eq!(scratch_refusal(&format!("cd -- '{work}' && {clone}"), &repo, &sb), "");
         assert_eq!(scratch_refusal(&format!("Set-Location -LiteralPath '{work}'; {clone}"), &repo, &sb), "");
         assert!(!scratch_refusal(&format!("cd -- .. && {clone}"), &repo, &sb).is_empty());
+        if cfg!(windows) {
+            // A walled terminal on Windows: the sandbox is a drive letter, `work` its folder.
+            let (seen, real) = (Path::new(r"E:\work"), sb.join("chat-1").join("work"));
+            for fine in [clone.to_string(), format!("cd -- 'E:/work' && {clone}"), "git clone https://github.com/a/b.git E:/work/sub/copy".to_string(), format!("cd -- '{work}' && {clone}")] {
+                assert_eq!(scratch_refusal_on(&fine, seen, &real, &sb), "", "{fine}");
+            }
+            for bad in [format!("cd -- 'D:/Repos' && {clone}"), "git clone https://github.com/a/b.git C:/Users/x/copy".to_string(), format!("cd -- .. && cd .. && cd .. && {clone}")] {
+                assert!(!scratch_refusal_on(&bad, seen, &real, &sb).is_empty(), "{bad}");
+            }
+        }
         if cfg!(windows) {
             assert_eq!(native("/c/Users/x"), PathBuf::from("C:/Users/x"));
         }
