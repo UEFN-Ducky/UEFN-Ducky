@@ -339,10 +339,14 @@ def test_the_dist_runs_every_process_as_uefn_ducky(tmp_path: Path) -> None:
     # Old shortcuts, the Run key and IDE configs still find Ducky-Launcher.exe,
     # Ducky-Backend.exe and host\UEFN-Ducky-Bridge.exe: the small forwarder, so the 55 MB
     # launcher ships once (1.2.543's copies broke the Store's update pack limit).
-    forwarders = [app / "Ducky-Launcher.exe", app / "Ducky-Backend.exe", app / be.HOST_DIR / "UEFN-Ducky-Bridge.exe"]
+    # BACKEND_EXE: this Windows layout is also exercised on Linux and macOS CI, where the
+    # backend's name has no .exe.
+    forwarders = [app / "Ducky-Launcher.exe", app / be.BACKEND_EXE, app / be.HOST_DIR / "UEFN-Ducky-Bridge.exe"]
     assert [p.read_bytes() for p in forwarders] == [b"MZ forward"] * 3
     assert (app / be.HOST_DIR / "UEFN-Ducky.exe").read_bytes() == b"MZ python"
-    assert sorted(p.name for p in app.iterdir()) == ["Ducky-Backend.exe", "Ducky-Launcher.exe", "UEFN-Ducky.exe", "WebView2Loader.dll", "host"]
+    assert sorted(p.name for p in app.iterdir()) == sorted([be.BACKEND_EXE, "Ducky-Launcher.exe", "UEFN-Ducky.exe", "WebView2Loader.dll", "host"])
+    if sys.platform == "win32":
+        assert be.BACKEND_EXE == "Ducky-Backend.exe"  # the name IDE configs and installer checks use
     text = Path(be.__file__).read_text(encoding="utf-8")
     main = text[text.index("def main() -> int:"):]
     assert be.HOST_DIR == "host" and "shutil.copytree(staged, out / HOST_DIR)" in main
