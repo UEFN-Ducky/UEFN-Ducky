@@ -273,7 +273,10 @@ class PythonBackend:
         # recording: Python answers live, except a method it no longer has
         recording = bool(os.environ.get("PARITY_RECORD")) and bool(self.test_id)
         live = recording and getattr(type(self.api), method, None) is not None
-        if not live and (golden := _replay(self.test_id, key, missing_ok=True)) is not None:
+        # PARITY_RECORD=<this test file> records a method Python no longer has again, from Rust
+        # (below): its old golden is not replayed, or it could never be refreshed.
+        again = recording and not live and bool(MIRROR) and _golden_file(self.test_id)[0].name.split(".")[0] in os.environ["PARITY_RECORD"].split(",")
+        if not live and not again and (golden := _replay(self.test_id, key, missing_ok=True)) is not None:
             if MIRROR and method not in _NO_MIRROR:
                 live = list(MIRROR[-1].call(method, *args))
                 _short_ids(list(golden), live, self._ids)
