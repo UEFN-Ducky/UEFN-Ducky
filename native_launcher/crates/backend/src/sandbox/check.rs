@@ -179,14 +179,19 @@ pub fn run_in(root: &Path, mode: Mode, runner: &mut dyn Runner, mut on_line: imp
         canary_token: format!("ducky-canary-{}", hex8()),
         sandbox,
     };
-    let setup = std::fs::create_dir_all(&ctx.work)
-        .and_then(|_| std::fs::create_dir_all(&canary_dir))
-        .and_then(|_| std::fs::write(&ctx.canary, &ctx.canary_token));
+    // The check's folders are under the sandbox base: that base is made private first, and
+    // its refusal is every line's fix.
+    let setup = super::paths::private_base_first(&ctx.sandbox).map_err(|refused| Failed::new("the sandbox folder can't be used", refused)).and_then(|()| {
+        std::fs::create_dir_all(&ctx.work)
+            .and_then(|_| std::fs::create_dir_all(&canary_dir))
+            .and_then(|_| std::fs::write(&ctx.canary, &ctx.canary_token))
+            .map_err(|e| Failed::new(format!("could not make the check's folders: {e}"), "Free some disk space in Ducky's data folder, then check again."))
+    });
     let mut lines = Vec::new();
     let mut engine_down: Option<String> = None;
     for id in mode.ids() {
         let result = match (&setup, &engine_down) {
-            (Err(e), _) => Err(Failed::new(format!("could not make the check's folders: {e}"), "Free some disk space in Ducky's data folder, then check again.")),
+            (Err(failed), _) => Err(failed.clone()),
             (_, Some(fix)) if NEEDS_ENGINE.contains(&id) => Err(Failed::new("skipped: the engine didn't start", fix.clone())),
             _ => runner.step(id, &ctx),
         };

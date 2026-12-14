@@ -124,6 +124,8 @@ where
         return Ok(target);
     }
     let folder = target.parent().map(Path::to_path_buf).unwrap_or_default();
+    let under = folder.clone();
+    tokio::task::spawn_blocking(move || paths::private_base_first(&under)).await.map_err(|error| error.to_string())??;
     tokio::fs::create_dir_all(&folder).await.map_err(|error| format!("compose folder: {error}"))?;
     let part = folder.join(format!("{}.part", spec.check));
     if let Err(error) = download(part.clone()).await {

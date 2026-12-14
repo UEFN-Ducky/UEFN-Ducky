@@ -709,6 +709,11 @@ pub async fn setup_pinned(name: &str) -> Value {
         Ok(Selection::Update { from, to }) => (to, Some(from)),
     };
     let base = group_of(name).map(|(base, _)| base).unwrap_or_else(paths::tools_root);
+    // The tools folder is under the sandbox base on Windows: that base is made private first.
+    let under = base.clone();
+    if let Err(error) = tokio::task::spawn_blocking(move || paths::private_base_first(&under)).await.map_err(|error| error.to_string()).and_then(|made| made) {
+        return json!({"ok": false, "error": error});
+    }
     let _ = tokio::fs::create_dir_all(&base).await;
     let folder = base.join(spec.folder);
     let ext = match spec.kind {

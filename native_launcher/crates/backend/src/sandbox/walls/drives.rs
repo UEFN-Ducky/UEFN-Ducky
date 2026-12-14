@@ -542,6 +542,7 @@ pub fn build() -> Result<Lease, String> {
 /// missing folder with a bare "Path not found". It takes its owner and rights from Ducky's own
 /// folder above it. A folder that can't be made is a refusal that names it.
 pub(super) fn made(folder: &Path, what: &str) -> Result<(), String> {
+    crate::sandbox::paths::private_base_first(folder)?;
     std::fs::create_dir_all(folder).map_err(|error| format!("Ducky could not create its shared {what} folder {}: {error}", folder.display()))
 }
 

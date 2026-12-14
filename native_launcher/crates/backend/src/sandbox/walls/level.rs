@@ -374,6 +374,7 @@ fn choose_in(file: &Path, chat: &str, id: &str) -> Result<(), String> {
         choices.insert(chat.to_string(), Value::from(id));
     }
     if let Some(dir) = file.parent() {
+        crate::sandbox::paths::private_base_first(dir)?;
         std::fs::create_dir_all(dir).map_err(|e| format!("Could not save the sandbox's OS choice: {e}"))?;
     }
     let part = file.with_extension("json.part");
@@ -398,6 +399,10 @@ fn measure() -> Level {
     let vm = VM_CHECK.get().map(|check| check()).unwrap_or_default();
     let env = std::env::var(ENV).ok();
     let dir = crate::sandbox::paths::root().join(".walls-probe");
+    // The probe folder is under the sandbox base: a base that can't be made private is the answer.
+    if let Err(refused) = crate::sandbox::paths::private_base_first(&dir) {
+        return Level::Missing(refused);
+    }
     let _ = std::fs::create_dir_all(&dir);
     let policy = probe_policy(&dir);
     let (probe, self_test) = match adapter_for(os) {

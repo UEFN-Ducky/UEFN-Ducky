@@ -562,6 +562,11 @@ pub async fn ensure_ready() -> Value {
         return json!({"ok": false, "runtime": "podman", "error": format!("Setting up Ducky's Podman machine failed: {error}")});
     }
     let root = paths::root();
+    // The sandboxes folder is under the sandbox base: that base is made private first.
+    let under = root.clone();
+    if let Err(error) = tokio::task::spawn_blocking(move || paths::private_base_first(&under)).await.map_err(|error| error.to_string()).and_then(|made| made) {
+        return json!({"ok": false, "runtime": "podman", "error": error});
+    }
     // drvfs mounts a folder that is there.
     let _ = tokio::fs::create_dir_all(&root).await;
     let marked = tokio::fs::read_to_string(data.join(MOUNTS)).await.unwrap_or_default();

@@ -251,6 +251,19 @@ pub fn ensure_root() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// Before anything is created at `path`: when it lies under the Windows sandbox base, the base
+/// is made private first ([`ensure_root`]). A folder made there earlier (tools, the walls
+/// probe, the VM's mount point) would create the base with ProgramData's inherited rights, and
+/// [`secure_base`] then refuses it for good. `Err` is `ensure_root`'s refusal. Blocks the first
+/// time (it asks Windows); a path anywhere else, and every path off Windows, costs nothing.
+pub fn private_base_first(path: &Path) -> Result<(), String> {
+    base_first(path, windows_layout().then(base).as_deref(), || ensure_root().map(drop))
+}
+
+fn base_first(path: &Path, base: Option<&Path>, ensure: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    if base.is_some_and(|base| path.starts_with(base)) { ensure() } else { Ok(()) }
+}
+
 /// The old `tools\sandbox` moves (re-downloaded if it can't); the old `cargo-target` is only a
 /// cache, so it is deleted, off this thread (it can be tens of GB).
 fn move_legacy_shared() {
@@ -1101,6 +1114,50 @@ pub(super) mod tests {
         assert_eq!(env["INSIDE"], drives(&sandbox.join("temp")));
         assert_eq!(env["OUTSIDE"], drives(&outside));
         assert_eq!(env["OUTSIDE"], outside.to_string_lossy(), "a path outside the root comes back unchanged");
+    }
+
+    #[test]
+    fn a_folder_under_the_base_makes_the_base_private_first() {
+        let base = std::env::temp_dir().join("ducky-base-first");
+        let asked = std::cell::Cell::new(0);
+        let ensure = |answer: Result<(), String>| {
+            asked.set(asked.get() + 1);
+            answer
+        };
+        // Tools, the walls probe, the VM's mount point, the OS choices: all under the base.
+        for under in ["tools", "tools/compose", "sandboxes", "sandboxes/.walls-probe", "cargo-target", ""] {
+            assert_eq!(base_first(&base.join(under), Some(&base), || ensure(Ok(()))), Ok(()), "{under}");
+        }
+        assert_eq!(asked.get(), 6, "asked before each of them is made");
+        // A base that is refused: the creator gets that refusal, never a silent skip.
+        assert_eq!(base_first(&base.join("tools"), Some(&base), || ensure(Err("refused".into()))), Err("refused".into()));
+        // Anywhere else (a test's own folder, app data), and off the Windows layout: nothing is asked.
+        asked.set(0);
+        assert_eq!(base_first(&std::env::temp_dir().join("elsewhere"), Some(&base), || ensure(Err("never".into()))), Ok(()));
+        assert_eq!(base_first(&base.join("tools"), None, || ensure(Err("never".into()))), Ok(()));
+        assert_eq!(asked.get(), 0);
+    }
+
+    #[test]
+    fn made_first_by_ducky_the_base_is_owner_only_and_passes() {
+        // The order the fix gives: the base does not exist, `secure_base` makes it and grants
+        // the owner; the read-back is owner-only, so it passes (and a tools folder made after
+        // inherits that).
+        let base = std::env::temp_dir().join(format!("ducky-base-fresh-{}-{}", std::process::id(), now() as u64));
+        let granted = std::cell::Cell::new(false);
+        let grant = |_: &Path, _: &str| {
+            granted.set(true);
+            Ok(())
+        };
+        let read = |_: &Path| Ok(format!("O:S-1-5-21-1D:P(A;OICI;FA;;;S-1-5-21-1)(A;OICI;FA;;;{SYSTEM_SID})"));
+        assert_eq!(secure_base(&base, "S-1-5-21-1", &|_| None, &read, &grant, (1, Duration::ZERO)), Ok(()));
+        assert!(granted.get() && base.is_dir());
+        // The bug's order: something made the base first, with inherited rights: refused, nothing granted.
+        granted.set(false);
+        let wide = |_: &Path| Ok("O:BAD:AI(A;OICIID;FA;;;BA)(A;OICIID;0x1200a9;;;BU)".to_string());
+        assert!(secure_base(&base, "S-1-5-21-1", &|_| None, &wide, &grant, (1, Duration::ZERO)).is_err());
+        assert!(!granted.get(), "nothing is granted on a folder that was already there");
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]
