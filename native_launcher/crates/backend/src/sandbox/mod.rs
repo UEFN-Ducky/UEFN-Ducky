@@ -372,8 +372,127 @@ fn took(secs: f64) -> String {
     if secs >= 60 { format!("{} m {} s", secs / 60, secs % 60) } else { format!("{secs} s") }
 }
 
+/// The start of [`wrong_shell`]'s refusal.
+pub const NO_WALLED_SH: &str = "Inside the sandbox walls on Windows a bash command runs in busybox sh, and that is not installed";
+/// A traced run is waited for: its report is read when it ends.
+pub const TRACE_WAITS: &str = "trace=true needs a run that is waited for: leave background off.";
+/// A traced run whose walls wrote no report.
+pub const NO_REPORT: &str = "The walls wrote no denial report for this run.";
+
+/// A command asked for in bash whose terminal came up as PowerShell inside Windows' native
+/// walls (no `sh`: its download failed): the refusal. It is never run in the other shell.
+fn wrong_shell(asked: &str, opened: &Value, native_windows: bool) -> Option<String> {
+    if !native_windows || crate::terminals::shells::shell_label(asked) != "bash" || opened["shell"] != "powershell" {
+        return None;
+    }
+    let why = opened["shell_missing"].as_str().unwrap_or("its download has not succeeded yet");
+    Some(format!("{NO_WALLED_SH}: {why}. Nothing was run. Ducky tries the download again on the next run; a PowerShell command runs now with shell=\"powershell\"."))
+}
+
+/// The shell a run's terminal really is: walled `bash` on Windows is busybox `sh`.
+fn ran_shell(opened: &Value, native_windows: bool) -> String {
+    let label = opened["shell"].as_str().unwrap_or_default();
+    if native_windows && label == "bash" { "sh".into() } else { label.into() }
+}
+
+/// The report MXC wrote for `report`. It stamps a run id into the name
+/// (`denials-<ms>.<id>.json`) and writes a longer `….verbose.json` beside it, which is not the report.
+#[allow(clippy::disallowed_methods)] // called in spawn_blocking
+fn stamped_report(report: &Path) -> Option<PathBuf> {
+    let stem = format!("{}.", report.file_stem()?.to_string_lossy());
+    let mut found: Vec<PathBuf> = std::fs::read_dir(report.parent()?).ok()?.flatten().map(|entry| entry.path()).collect();
+    found.retain(|path| {
+        let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        name.starts_with(&stem) && name.ends_with(".json") && !name.ends_with(".verbose.json")
+    });
+    found.sort();
+    found.pop()
+}
+
+/// The last `max` characters of a run's output.
+fn tail_of(text: &str, max: usize) -> String {
+    let skip = text.chars().count().saturating_sub(max);
+    text.chars().skip(skip).collect()
+}
+
+/// S3.9, Windows' native walls: `command` once in its own walled start with the walls
+/// recording what they block (still blocking), waited for, then the report read into `denied`.
+/// Its own start, not the chat's terminal: the walls write the report when their process ends.
+async fn traced_run(conv_id: &str, sandbox: &Path, command: &str, shell: &str, timeout: f64, env: &[(String, String)]) -> Value {
+    let label = crate::terminals::shells::shell_label(shell);
+    let (cid, dir, cmd, env, powershell) = (conv_id.to_string(), sandbox.to_path_buf(), command.to_string(), env.to_vec(), label == "powershell");
+    let prepared = blocking(move || {
+        let argv: Vec<String> = if powershell {
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", cmd.as_str()].map(String::from).to_vec()
+        } else {
+            let sh = runtimes::walled_sh().ok_or_else(|| format!("{NO_WALLED_SH}. Run the command once without trace (that downloads it), then again with trace=true."))?;
+            vec![sh.to_string_lossy().into_owned(), "sh".into(), "-c".into(), cmd]
+        };
+        let report = walls::denials::report_in(&dir, (paths::now() * 1000.0) as u64);
+        std::fs::create_dir_all(dir.join("logs")).map_err(|error| error.to_string())?;
+        let work = dir.join("work");
+        let inherit = walls::Inherit { env_keep: env.iter().map(|(name, _)| name.clone()).collect(), pidfile: None, trace: true };
+        let wrap = walls::launch(&cid, &argv, &work, &Map::new(), &inherit)?;
+        let mut walled = walls::wrapper::command_from(Path::new(&argv[0]), &argv[1..], &work, Some(wrap));
+        walled.envs(env.iter().map(|(name, value)| (name, value))).env(rules::DENIALS_ENV, &report);
+        walled.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        Ok::<_, String>((walled, report))
+    })
+    .await;
+    let (walled, report) = match prepared {
+        Ok(Ok(ready)) => ready,
+        Ok(Err(why)) | Err(why) => return fail(why),
+    };
+    // `walled` holds the sandbox's letters until the run has ended.
+    let mut walled = walled.map(tokio::process::Command::from);
+    walled.kill_on_drop(true);
+    #[cfg(windows)]
+    walled.creation_flags(0x0800_0000); // no console window
+    let child = match walled.spawn() {
+        Ok(child) => child,
+        Err(error) => return fail(format!("The traced run did not start: {error}")),
+    };
+    let ended = tokio::time::timeout(Duration::from_secs_f64(timeout), child.wait_with_output()).await;
+    drop(walled);
+    let mut answer = match ended {
+        Err(_) => json!({"ok": false, "error": "command timed out", "output_tail": ""}),
+        Ok(Err(error)) => fail(format!("The traced run could not be waited for: {error}")),
+        Ok(Ok(out)) => {
+            let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            let mut answer = json!({"ok": out.status.success(), "exit_code": out.status.code(), "output_tail": tail_of(text.trim_end(), 20_000)});
+            if !out.status.success() {
+                answer["fail"] = json!("exit_nonzero");
+                answer["error"] = json!(format!("Command failed (exit code {}).", out.status.code().map_or("?".to_string(), |code| code.to_string())));
+            }
+            answer
+        }
+    };
+    answer["shell"] = json!(if powershell { "powershell" } else { "sh" });
+    // The walls write the report as their process ends: a moment for it to land.
+    let mut found = None;
+    for _ in 0..25 {
+        let at = report.clone();
+        found = blocking(move || stamped_report(&at)).await.ok().flatten();
+        if found.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    if let Value::Object(fields) = &mut answer {
+        match found {
+            Some(found) => walls::denials::add_to_answer(fields, Some(&found)),
+            None => {
+                fields.insert("denied".into(), json!([]));
+                fields.insert("denied_note".into(), json!(NO_REPORT));
+            }
+        }
+    }
+    answer
+}
+
 /// Run `command` in the chat's sandbox terminal (shown in the header's terminal list).
-async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, timeout_s: f64, background: bool) -> Result<Value, String> {
+/// `trace` (S3.9): the answer also says what the walls denied, where the walls can tell.
+async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, timeout_s: f64, background: bool, trace: bool) -> Result<Value, String> {
     let why = policy::refusal(command);
     if !why.is_empty() {
         return Ok(fail(why));
@@ -397,16 +516,41 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
         Ok(letter) => letter,
         Err(error) => return Ok(fail(error)),
     };
-    let out = if background {
+    // Windows' native walls: the one place a trace can tell, and where bash is busybox sh.
+    let native_windows = letter.is_some();
+    if trace && native_windows {
+        if background {
+            return Ok(fail(TRACE_WAITS));
+        }
+        // The lease is held until the traced run has ended.
+        let held = letter;
+        let mut out = traced_run(conv_id, &sandbox, command, shell, timeout, &changed).await;
+        drop(held);
+        add_login_hint(&mut out);
+        loopback_hint(conv_id, &mut out);
+        let cid = conv_id.to_string();
+        let _ = blocking(move || {
+            paths::touch(&sandbox);
+            forget_size(&cid);
+        })
+        .await;
+        return Ok(out);
+    }
+    let mut out = if background {
         start_background(api, &sandbox, conv_id, command, shell, timeout, &changed, letter).await
     } else {
-        let (mut session, mut result) = (String::new(), Value::Null);
+        let (mut session, mut result, mut ran) = (String::new(), Value::Null, String::new());
         for reuse in [true, false] {
             let opened = MANAGER.spawn(api, shell, &work, "sandbox", true, conv_id, reuse, false, true, &changed).await;
             session = opened["session_id"].as_str().unwrap_or_default().to_string();
             if session.is_empty() {
                 return Ok(fail(opened["error"].as_str().filter(|e| !e.is_empty()).unwrap_or("The sandbox terminal did not open.")));
             }
+            if let Some(refusal) = wrong_shell(shell, &opened, native_windows) {
+                MANAGER.kill(api, &session, true);
+                return Ok(fail(refusal));
+            }
+            ran = ran_shell(&opened, native_windows);
             let run = if opened["reused"] == true { from_work(shell, &work, command) } else { command.to_string() };
             result = MANAGER.run_agent_command(api, &session, &run, "sandbox_run", conv_id, false, true, 120.0, timeout, true, 0.0).await;
             result = stop_leftovers(&session, result).await;
@@ -420,12 +564,17 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
             Value::Object(fields) => out.extend(fields),
             _ => return Ok(fail("no result")),
         }
+        out.insert("shell".into(), json!(ran));
         drop(letter);
         let mut out = Value::Object(out);
         add_login_hint(&mut out);
         loopback_hint(conv_id, &mut out);
         out
     };
+    // Asked for a trace where the walls can't tell (not Windows' native walls): said so.
+    if let (true, Value::Object(fields)) = (trace, &mut out) {
+        walls::denials::add_to_answer(fields, None);
+    }
     let cid = conv_id.to_string();
     let _ = blocking(move || {
         paths::touch(&sandbox);
@@ -462,6 +611,11 @@ async fn start_background(api: &Arc<Api>, sandbox: &Path, conv_id: &str, command
     if session.is_empty() {
         return fail(opened["error"].as_str().filter(|e| !e.is_empty()).unwrap_or("The sandbox terminal did not open."));
     }
+    if let Some(refusal) = wrong_shell(shell, &opened, letter.is_some()) {
+        MANAGER.kill(api, &session, true);
+        return fail(refusal);
+    }
+    let ran = ran_shell(&opened, letter.is_some());
     {
         let mut runs = locked(&BACKGROUND);
         runs.push((session.clone(), Background { conv_id: conv_id.into(), started: Instant::now(), result: None, output_full: String::new() }));
@@ -504,7 +658,7 @@ async fn start_background(api: &Arc<Api>, sandbox: &Path, conv_id: &str, command
         keep_result(&sid, kept, result);
         wake_chat(&api, &conv, &sid, &body).await;
     });
-    json!({"ok": true, "session_id": session, "running": true, "read_with": format!("sandbox_output(session_id=\"{session}\")")})
+    json!({"ok": true, "session_id": session, "running": true, "shell": ran, "read_with": format!("sandbox_output(session_id=\"{session}\")")})
 }
 
 /// A background run's end, kept for `sandbox_output`.
@@ -1462,6 +1616,81 @@ pub fn routes(_api: Arc<Api>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bash_command_without_sh_is_refused_never_run_in_powershell() {
+        let fell_back = json!({"ok": true, "session_id": "s1", "shell": "powershell", "shell_missing": "Setting up sh failed: http 403 (from https://example.org/sh.exe)"});
+        for asked in ["bash", "", "sh"] {
+            let refusal = wrong_shell(asked, &fell_back, true).unwrap_or_else(|| panic!("{asked:?} ran in PowerShell"));
+            assert!(refusal.starts_with(NO_WALLED_SH), "{refusal}");
+            for part in ["http 403", "https://example.org/sh.exe", "Nothing was run", "again on the next run", "shell=\"powershell\""] {
+                assert!(refusal.contains(part), "{part}: {refusal}");
+            }
+        }
+        // A reused terminal carries no reason: still refused.
+        assert!(wrong_shell("bash", &json!({"shell": "powershell", "reused": true}), true).unwrap().contains("has not succeeded yet"));
+        // Asked for in PowerShell, sh came up, or no native Windows walls: runs as before.
+        assert_eq!(wrong_shell("powershell", &fell_back, true), None);
+        assert_eq!(wrong_shell("bash", &json!({"shell": "sh"}), true), None);
+        assert_eq!(wrong_shell("bash", &json!({"shell": "bash"}), true), None);
+        assert_eq!(wrong_shell("bash", &fell_back, false), None);
+        // Refused before the command is typed into the terminal, on both paths; the terminal closes.
+        for body in [body_of("async fn run_command("), body_of("async fn start_background(")] {
+            let (refuse, run) = (body.find("wrong_shell(").expect("the refusal"), body.find("run_agent_command(").expect("the run"));
+            assert!(refuse < run && body[refuse..run].contains("MANAGER.kill("), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_run_names_the_shell_that_ran_it() {
+        assert_eq!(ran_shell(&json!({"shell": "bash"}), true), "sh", "walled bash on Windows is busybox sh (a reused terminal says bash)");
+        assert_eq!(ran_shell(&json!({"shell": "sh"}), true), "sh");
+        assert_eq!(ran_shell(&json!({"shell": "powershell"}), true), "powershell");
+        assert_eq!(ran_shell(&json!({"shell": "bash"}), false), "bash");
+        assert_eq!(ran_shell(&json!({"shell": "zsh"}), false), "zsh");
+        let run = body_of("async fn run_command(");
+        assert!(run.contains("out.insert(\"shell\".into(), json!(ran))"), "{run}");
+        assert!(body_of("async fn start_background(").contains("\"shell\": ran"));
+        assert!(body_of("async fn traced_run(").contains("answer[\"shell\"]"));
+    }
+
+    #[test]
+    fn a_trace_answers_denied_or_says_it_cannot_tell() {
+        // Where the walls can't tell: the not-available line, through the denials code.
+        let run = body_of("async fn run_command(");
+        let cannot = run.find("walls::denials::add_to_answer(fields, None)").expect("the not-available answer");
+        assert!(run[..cannot].contains("if let (true, Value::Object(fields)) = (trace, &mut out)"), "only when trace was asked: {run}");
+        let mut answer = Map::new();
+        walls::denials::add_to_answer(&mut answer, None);
+        assert_eq!(answer["denied_note"], walls::denials::NOT_AVAILABLE);
+        // Windows' native walls: its own traced start, before any terminal opens; never in the background.
+        let traced = run.find("traced_run(").expect("the traced run");
+        assert!(run[..traced].contains("if trace && native_windows") && traced < run.find("MANAGER.spawn(").unwrap(), "{run}");
+        assert!(run[..traced].contains("fail(TRACE_WAITS)"));
+        let body = body_of("async fn traced_run(");
+        assert!(body.contains("trace: true") && body.contains("rules::DENIALS_ENV") && body.contains("walls::denials::add_to_answer(fields, Some(&found))"), "{body}");
+        assert!(body.contains("NO_REPORT"), "no report is said, never an empty list alone");
+        // The report MXC stamped with its run id is the one read; other runs' reports are not.
+        let dir = std::env::temp_dir().join(format!("ducky-trace-{}-{}", std::process::id(), paths::now() as u64));
+        let logs = dir.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let report = walls::denials::report_in(&dir, 1234);
+        assert_eq!(stamped_report(&report), None);
+        std::fs::write(logs.join("denials-9999.abc.json"), r#"{"denials": ["C:\\other"]}"#).unwrap();
+        std::fs::write(logs.join("denials-1234.txt"), "x").unwrap();
+        std::fs::write(logs.join("denials-12345.run-1.json"), "{}").unwrap();
+        std::fs::write(logs.join("denials-1234.run-7.verbose.json"), "{}").unwrap();
+        assert_eq!(stamped_report(&report), None, "another run's report");
+        let stamped = logs.join("denials-1234.run-7.json");
+        std::fs::write(&stamped, r#"{"denials": ["C:\\Users\\p\\secret.txt"]}"#).unwrap();
+        assert_eq!(stamped_report(&report), Some(stamped.clone()));
+        let mut answer = Map::new();
+        walls::denials::add_to_answer(&mut answer, Some(&stamped));
+        assert_eq!(answer["denied"], json!([r"C:\Users\p\secret.txt"]));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(tail_of("abcdef", 3), "def");
+        assert_eq!(tail_of("ab", 3), "ab");
+    }
 
     #[test]
     fn a_background_run_notice_names_the_run_and_its_last_lines() {

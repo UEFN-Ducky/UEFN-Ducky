@@ -67,6 +67,16 @@ pub fn container_name(owner: &str, engine: &str) -> String {
     format!("ducky-{}-{}-{hash}", slug(engine, 12), slug(owner, 16))
 }
 
+/// A traced run's capture (S3.9): still blocking, its report at `report` (the helper's
+/// `rules::DENIALS_ENV`; MXC stamps a run id into the file name), no ETL kept. No path: MXC's
+/// own temporary file.
+fn capture_to(report: Option<String>) -> CaptureDenials {
+    let mut capture = CaptureDenials::default();
+    capture.output_path = report.filter(|path| !path.trim().is_empty());
+    capture.retain_etl = false;
+    capture
+}
+
 /// The backend and its own settings for `os`.
 pub fn containment_for(os: Os, policy: &Policy) -> Containment {
     match os {
@@ -75,7 +85,7 @@ pub fn containment_for(os: Os, policy: &Policy) -> Containment {
             fs.enumerate_paths = strings(&policy.list);
             let mut pc = ProcessContainerConfig::default();
             pc.filesystem = Some(fs);
-            pc.capture_denials = policy.trace.then(CaptureDenials::default);
+            pc.capture_denials = policy.trace.then(|| capture_to(std::env::var(crate::sandbox::rules::DENIALS_ENV).ok()));
             Containment::ProcessContainer(pc)
         }
         Os::Mac => {

@@ -317,6 +317,9 @@ fn command(
 fn run(os: Os, policy: &Policy, cmd: CommandSpec) -> Result<u8, String> {
     // Windows: `request` sets `Containment::ProcessContainer` (spike-mxc-pty).
     let req = request(os, policy, &cmd)?;
+    if policy.trace {
+        trace_temp();
+    }
     // Before the spawn: an early Ctrl+C must not end the helper.
     on_stop_signals();
     let mut child = spawn_with_extended_options(req, spawn_options()).map_err(|e| e.to_string())?;
@@ -335,7 +338,12 @@ fn run(os: Os, policy: &Policy, cmd: CommandSpec) -> Result<u8, String> {
             return Ok(EXIT_STOPPED);
         }
         match child.try_wait() {
-            Ok(Some(code)) => return Ok(exit_code(code)),
+            Ok(Some(code)) => {
+                if policy.trace {
+                    finish_trace(&mut child);
+                }
+                return Ok(exit_code(code));
+            }
             Ok(None) => std::thread::sleep(Duration::from_millis(25)),
             Err(_) => {
                 return match child.wait().map_err(|e| e.to_string())? {
@@ -344,6 +352,31 @@ fn run(os: Os, policy: &Policy, cmd: CommandSpec) -> Result<u8, String> {
                 }
             }
         }
+    }
+}
+
+/// A traced run (S3.9): MXC records into a new folder in this process's temp folder, and
+/// Windows' trace service ends the recording there. A path past 260 characters, or one on a
+/// sandbox's drive letter, fails it (`StopLearningModeTrace` 0x80070003, no report). This
+/// helper's temp becomes the folder that holds the sandboxes (`<it>/<chat>/logs/<report>`): a
+/// real, short path. The walled command's environment is already built and keeps its own.
+fn trace_temp() {
+    let report = std::env::var_os(crate::sandbox::rules::DENIALS_ENV).map(PathBuf::from);
+    if let Some(folder) = report.as_deref().and_then(|report| report.ancestors().nth(3)).filter(|folder| folder.is_dir()) {
+        std::env::set_var("TMP", folder);
+        std::env::set_var("TEMP", folder);
+    }
+}
+
+/// A traced run (S3.9) that has ended: MXC writes its denial report in the terminal `wait`,
+/// never in `try_wait`; without it the trace is dropped and no report exists. A report MXC
+/// could not write is said on stderr.
+fn finish_trace(child: &mut mxc_sdk::v1::MxcProcess) {
+    if let Err(error) = child.wait() {
+        eprintln!("sandbox walls: the denial report was not written: {error}");
+    }
+    if let Some(error) = child.output_metadata().and_then(|meta| meta.capture_denials_error.as_ref()) {
+        eprintln!("sandbox walls: the denial report was not written: {}", error.message);
     }
 }
 

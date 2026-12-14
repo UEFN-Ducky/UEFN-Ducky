@@ -293,7 +293,13 @@ where
 /// first use.
 async fn pinned_sh() -> Result<PathBuf, String> {
     // ponytail: walled_sh() is a stat and a hash check of one small exe, run inline here.
-    pinned_sh_with(&SH_DOWNLOAD, crate::sandbox::runtimes::walled_sh, || crate::sandbox::runtimes::setup_pinned("sh"), SH_DOWNLOAD_LIMIT).await
+    let got = pinned_sh_with(&SH_DOWNLOAD, crate::sandbox::runtimes::walled_sh, || crate::sandbox::runtimes::setup_pinned("sh"), SH_DOWNLOAD_LIMIT).await;
+    got.map_err(|why| from_site(&why, crate::sandbox::runtimes::SH.first().map_or("", |spec| spec.url)))
+}
+
+/// Why there is no `sh`, with the site it comes from: a refusal must say where the download failed.
+fn from_site(why: &str, url: &str) -> String {
+    if url.is_empty() || why.contains(url) { why.to_string() } else { format!("{why} (from {url})") }
 }
 
 /// What the answer adds for a walled `bash`: the shell that ran (`sh`) or PowerShell and why.
@@ -305,7 +311,8 @@ pub fn walled_shell_extra(sh: bool, why: Option<&str>) -> Value {
         Some(why) => format!("{GIT_BASH_WALLED} busybox sh is not available: {why}"),
         None => GIT_BASH_WALLED.to_string(),
     };
-    json!({"shell": "powershell", "shell_note": note})
+    // `shell_missing`: why there is no `sh`, for a caller that must refuse instead (`sandbox_run`).
+    json!({"shell": "powershell", "shell_note": note, "shell_missing": why.unwrap_or("busybox sh is not installed")})
 }
 
 /// Whether a terminal in `workdir` would start inside native walls (cheap: path + level).
@@ -1901,6 +1908,14 @@ mod tests {
         assert_eq!(extra["shell"], "powershell");
         let note = extra["shell_note"].as_str().unwrap();
         assert!(note.starts_with(super::GIT_BASH_WALLED) && note.ends_with("no internet"), "{note}");
+        // The reason alone, for a caller that refuses instead of running in PowerShell; with the site.
+        assert_eq!(extra["shell_missing"], "no internet");
+        assert_eq!(super::from_site("Setting up sh failed: http 403", "https://example.org/sh.exe"), "Setting up sh failed: http 403 (from https://example.org/sh.exe)");
+        assert_eq!(super::from_site("no answer from https://example.org/sh.exe", "https://example.org/sh.exe"), "no answer from https://example.org/sh.exe", "never twice");
+        assert!(super::walled_shell_extra(true, None).get("shell_missing").is_none(), "sh ran: nothing is missing");
+        // Nothing remembers a failed download: every start asks `installed`, then fetches again.
+        let again = super::pinned_sh_with(&lock, || None, offline, std::time::Duration::from_secs(60)).await.unwrap_err();
+        assert_eq!(again, "no internet");
     }
 
     #[tokio::test]

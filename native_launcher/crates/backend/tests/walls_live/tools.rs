@@ -154,8 +154,9 @@ cases! {
     c13_space_and_non_ascii_sandbox_path [ANY_HOST] one(5), appdata "Dücky walls live" => c13_odd_path;
     /// C13: a 300-character path in `work`.
     c13_300_character_path_in_work [ANY_HOST] one(5) => c13_long_path;
-    /// C14: `sandbox_run(trace=true)` on a denied read names the denied folder.
-    c14_trace_names_the_denied_folder [ANY_HOST] one(5) => c14_trace;
+    /// C14: `sandbox_run(trace=true)` on a denied read names the denied folder. A short name:
+    /// the walls stamp 50 characters into the report file's name, and it must stay under 260.
+    c14_trace_denied [ANY_HOST] one(5) => c14_trace;
     /// S3.3b: walled bash on Windows is the pinned busybox `sh`; Git Bash never starts walled.
     c15_walled_bash_is_sh_on_windows [WINDOWS] one(5) => c15_walled_sh;
     /// S3.13b: with loopback closed, `cargo fetch` and `curl` pass or name "Allow local servers".

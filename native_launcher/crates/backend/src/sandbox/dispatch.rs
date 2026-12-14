@@ -138,7 +138,7 @@ fn run<'a>(api: &'a Arc<Api>, conv_id: &'a str, args: &'a Fields) -> Answer<'a> 
     if !text(args, "image").trim().is_empty() {
         return Box::pin(super::image_run(api, conv_id, args));
     }
-    Box::pin(async move { super::run_command(api, conv_id, &text(args, "command"), &or(text(args, "shell"), "bash"), number(args, "timeout_s", 600.0), truthy(args, "background")).await })
+    Box::pin(async move { super::run_command(api, conv_id, &text(args, "command"), &or(text(args, "shell"), "bash"), number(args, "timeout_s", 600.0), truthy(args, "background"), truthy(args, "trace")).await })
 }
 
 fn output<'a>(_api: &'a Arc<Api>, conv_id: &'a str, args: &'a Fields) -> Answer<'a> {
