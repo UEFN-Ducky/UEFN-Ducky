@@ -11,6 +11,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Command::Launch(args) => ExitCode::from(ducky_launcher::run(args)),
+        Command::Smoke(args) => ExitCode::from(ducky_launcher::smoke::run(&args)),
         Command::Backend(args) => {
             give_back_freed_memory();
             backend::cli::run(args)

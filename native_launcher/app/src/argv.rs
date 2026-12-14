@@ -1,7 +1,7 @@
 //! Command line: `--version`; `--backend` (and the backend's own commands, `mcp` …) run the
 //! backend in this binary; else every argument passes through to the backend unchanged.
 //! `sandbox-*` words and `--remove-sandbox-vm` are backend commands too: decided here, before
-//! any window or app start.
+//! any window or app start. `--runtime-smoke` is the plugin host's (`smoke.rs`).
 
 use std::ffi::OsString;
 
@@ -17,6 +17,8 @@ pub enum Command {
     /// The backend in this binary (`backend::cli::run`): its arguments, `--backend` removed.
     /// One image name for the window and its backend keeps Ducky in one Task Manager row.
     Backend(Vec<String>),
+    /// The plugin host's smoke (`smoke::run`): its arguments, `--runtime-smoke` removed.
+    Smoke(Vec<OsString>),
 }
 
 /// Read the full argv (argv[0] first, as `std::env::args_os` gives it).
@@ -31,6 +33,9 @@ pub fn parse<I: IntoIterator<Item = OsString>>(argv: I) -> Command {
         Command::Backend(words(1))
     } else if backend::cli::is_command(&first) {
         Command::Backend(words(0))
+    } else if first == crate::smoke::FLAG {
+        // Taken for a launch (before Dec 13 2026) this opened the app and never returned.
+        Command::Smoke(rest[1..].to_vec())
     } else {
         Command::Launch(rest)
     }
@@ -92,6 +97,13 @@ mod tests {
         }
         assert_eq!(parse(os(&["x.exe", "--backend", "sandbox-check"])), Command::Backend(words(&["sandbox-check"])));
         assert_eq!(parse(os(&["x.exe", "C:/f.txt", "sandbox-check"])), Command::Launch(os(&["C:/f.txt", "sandbox-check"])), "only as the first argument");
+    }
+
+    #[test]
+    fn the_runtime_smoke_never_opens_the_app() {
+        assert_eq!(parse(os(&["UEFN-Ducky.exe", "--runtime-smoke", "C:/t/smoke.json"])), Command::Smoke(os(&["C:/t/smoke.json"])));
+        assert_eq!(parse(os(&["UEFN-Ducky.exe", "--runtime-smoke"])), Command::Smoke(vec![]));
+        assert_eq!(parse(os(&["x.exe", "C:/f.txt", "--runtime-smoke"])), Command::Launch(os(&["C:/f.txt", "--runtime-smoke"])), "only as the first argument");
     }
 
     #[test]
