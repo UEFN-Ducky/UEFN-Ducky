@@ -587,10 +587,13 @@ jobs:
           $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
           $build = [int]$os.BuildNumber
           $realArch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
+          # wsl.exe is a stub on every Windows: without WSL it exits 1. That code is read here and
+          # reset, or pwsh would end this step with it. Only a WSL case turns it into a limitation.
           $wsl = ''
           if (Get-Command wsl.exe -ErrorAction SilentlyContinue) {
             $wsl = ((wsl.exe --version 2>&1) -join ' ') -replace "`0", ''
             if ($LASTEXITCODE -ne 0) { $wsl = '' }
+            $global:LASTEXITCODE = 0
           }
           $limits = @()
           if ($env:SETUP_LIMIT) { $limits += "WSL 2 setup failed: $($env:SETUP_LIMIT)" }
@@ -612,6 +615,7 @@ jobs:
           "supported=$(if ($limits) { 'false' } else { 'true' })" >> $env:GITHUB_OUTPUT
           "limitation=$($limits -join '; ')" >> $env:GITHUB_OUTPUT
           if ($limits) { "::warning::$($env:CASE) unsupported here: $($limits -join '; ')" }
+          exit 0
       - uses: dtolnay/rust-toolchain@master
         if: ${{ steps.caps.outputs.supported == 'true' }}
         with:
@@ -665,7 +669,17 @@ jobs:
         shell: pwsh
         run: |
           Stop-Process -Name Ducky-Backend, UEFN-Ducky, UEFN-Ducky-Bridge -Force -ErrorAction SilentlyContinue
-          if ($env:CAP -eq 'wsl' -and (Get-Command wsl.exe -ErrorAction SilentlyContinue)) { wsl.exe --shutdown }
+          # Only a WSL that answers has a VM to stop (the wsl.exe stub exits 1 without WSL: nothing
+          # to stop, not an error). A shutdown that fails where WSL answers is a leftover.
+          $bad = @()
+          if ($env:CAP -eq 'wsl' -and (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
+            $null = wsl.exe --version 2>&1
+            if ($LASTEXITCODE -eq 0) {
+              $out = ((wsl.exe --shutdown 2>&1) -join ' ') -replace "`0", ''
+              if ($LASTEXITCODE -ne 0) { $bad += "wsl --shutdown exited ${LASTEXITCODE}: $out" }
+            } else { 'WSL is not installed on this runner: no VM to stop' }
+            $global:LASTEXITCODE = 0
+          }
           $work = "$env:RUNNER_TEMP\walls-work"
           Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
           $maps = 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings'
@@ -673,9 +687,10 @@ jobs:
           $procs = @(Get-Process -Name Ducky-* -ErrorAction SilentlyContinue)
           $dir = Test-Path $work
           if ($left.Count -or $procs.Count -or $dir) {
-            "::error::cleanup left $($left.Count) AppContainer profile(s), $($procs.Count) process(es), work folder still there: $dir"
-            exit 1
+            $bad += "cleanup left $($left.Count) AppContainer profile(s), $($procs.Count) process(es), work folder still there: $dir"
           }
+          if ($bad) { "::error::$($bad -join '; ')"; exit 1 }
+          exit 0
       # One result per case; these field names are what the final test phase reads.
       - name: Result
         if: ${{ always() }}

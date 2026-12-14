@@ -226,6 +226,42 @@ def test_linux_walls_report_a_build_failure_as_failed_and_clean_up_on_22_04():
     assert '[ -z "$bad" ] || exit 1' in cleanup
 
 
+def test_windows_walls_steps_pass_on_a_runner_without_wsl():
+    """wsl.exe is a stub on every Windows and exits 1 without WSL, and pwsh ends a step with
+    the last $LASTEXITCODE. Capabilities and Cleanup read every wsl.exe exit code, reset it and
+    set their own exit; only a WSL case becomes unsupported, and real leftovers still fail."""
+    import yaml
+
+    doc = yaml.safe_load((ROOT / ".github" / "workflows" / "windows-tests.yml").read_text(encoding="utf-8"))
+    steps = {s.get("name"): s for s in doc["jobs"]["walls-windows"]["steps"]}
+    caps, cleanup = steps["Capabilities"]["run"], steps["Cleanup"]["run"]
+    for name, run in (("Capabilities", caps), ("Cleanup", cleanup)):
+        lines = [line.strip() for line in run.splitlines() if line.strip()]
+        assert lines[-1] == "exit 0", name  # the step's last line sets the exit
+        calls = [i for i, line in enumerate(lines) if "wsl.exe --" in line]
+        assert calls, name
+        for i in calls:  # the exit code is read on the call's line or the next one
+            assert any("$LASTEXITCODE" in line for line in lines[i:i + 2]), lines[i]
+        assert "$global:LASTEXITCODE = 0" in lines[calls[-1]:], name  # and reset after the last call
+
+    # Capabilities: a failing wsl.exe is "no version"; only a WSL case makes that a limitation.
+    assert "if ($LASTEXITCODE -ne 0) { $wsl = '' }" in caps
+    assert "exit 1" not in caps  # unsupported is an output, never this step's failure
+    wsl_only = caps.split("if ($env:CAP -eq 'wsl') {", 1)[1].split("$caps = ", 1)[0]
+    assert "WSL is not installed or answers no version" in wsl_only
+    assert "WSL is not installed" not in caps.replace(wsl_only, "")
+    assert "supported=$(if ($limits) { 'false' } else { 'true' })" in caps
+
+    # Cleanup: shut down only a WSL that answers; a failed shutdown there and leftovers fail.
+    assert re.search(r"if \(\$LASTEXITCODE -eq 0\) \{\s*\n[^\n]*wsl\.exe --shutdown", cleanup)
+    assert '$bad += "wsl --shutdown exited' in cleanup
+    assert "if ($left.Count -or $procs.Count -or $dir) {\n  $bad +=" in cleanup
+    assert cleanup.count("exit 1") == 1 and "if ($bad) {" in cleanup
+
+    # An unsupported case never counts as passed; a required one fails.
+    assert "if ($env:SUPPORTED -ne 'true') { if ($env:REQUIRED -eq 'true') { 'failed' } else { 'unsupported' } }" in steps["Result"]["run"]
+
+
 def test_gate_jobs_get_no_secrets():
     import yaml
 
