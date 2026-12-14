@@ -79,8 +79,8 @@ pub fn probe_fix(os: Os, probe_error: &str) -> String {
     probe_fix_on(os, probe_error, if os == Os::Windows { windows_build() } else { None })
 }
 
-/// A failed probe's fix for `os`. Linux keeps the adapter's text: its probe already names the
-/// distro's install command or the AppArmor rule (S5.1, `linux_reason`). Windows asks for the
+/// A failed probe's fix for `os`. Linux keeps the adapter's text (its probe names the distro's
+/// install command), but a refused user namespace is the AppArmor fix. Windows asks for the
 /// update only when `build` is older than [`MIN_WINDOWS`] or unread; on a build that is new
 /// enough an update can't help, so the probe's own reason is told.
 pub fn probe_fix_on(os: Os, probe_error: &str, build: Option<(u32, u32)>) -> String {
@@ -91,6 +91,7 @@ pub fn probe_fix_on(os: Os, probe_error: &str, build: Option<(u32, u32)>) -> Str
         ),
         Os::Windows => WINDOWS_FIX.to_string(),
         Os::Mac => MACOS_FIX.to_string(),
+        Os::Linux if super::linux::userns_blocked(probe_error) => super::linux::ALLOW_APPARMOR.to_string(),
         Os::Linux => probe_error.trim().to_string(),
     }
 }
@@ -125,10 +126,14 @@ pub fn self_test_fix(error: &str) -> String {
 /// The plain sentence before Windows' own reason (an HRESULT). It promises no fix: none is proven.
 pub const WINDOWS_NO_START: &str = "Windows could not start the sandbox walls on this PC.";
 
-/// A failed walled no-op's reason on `os`: Windows' raw code gets a plain sentence first.
+/// A failed walled no-op's reason on `os`: Windows' raw code gets a plain sentence first, and
+/// on Linux a refused user namespace (the `uid_map` write, whatever MXC wrote around it) gets
+/// Ducky's own words, which the panel's AppArmor button answers. The raw error goes to the log
+/// ([`measure`]), not to the person.
 pub fn start_fix(os: Os, error: &str) -> String {
     match os {
         Os::Windows => format!("{WINDOWS_NO_START} {}", self_test_fix(error)),
+        Os::Linux if super::linux::userns_blocked(error) => super::linux::ALLOW_APPARMOR.to_string(),
         _ => self_test_fix(error),
     }
 }
@@ -171,8 +176,6 @@ pub fn level_in(
     let native = match (probe, self_test) {
         (Ok(()), Ok(())) => return Level::Native(backend(os)),
         (Err(e), _) => probe_fix(os, e),
-        // A refused user namespace gets Ducky's own words (and the panel's AppArmor button).
-        (Ok(()), Err(e)) if os == Os::Linux && super::linux::userns_blocked(e) => super::linux::ALLOW_APPARMOR.to_string(),
         (Ok(()), Err(e)) => start_fix(os, e),
     };
     if vm.holds() {
@@ -393,6 +396,12 @@ fn measure() -> Level {
             (probe, self_test)
         }
     };
+    // The person reads the fix; what the walls really said is kept here.
+    for (what, failed) in [("probe", &probe), ("walled no-op", &self_test)] {
+        if let Some(error) = failed.as_ref().err().filter(|error| error.as_str() != "not run") {
+            tracing::warn!("sandbox walls: the {what} failed: {error}");
+        }
+    }
     level_from(os, &probe, &self_test, &vm, env.as_deref())
 }
 
@@ -698,6 +707,30 @@ mod tests {
         // Another OS, or another failure, keeps the self-test's own words.
         assert_eq!(level_in(true, Os::Mac, &OK, &refused, &VmReq::default(), None), Level::Missing(self_test_fix(refused.as_ref().unwrap_err())));
         assert_eq!(level_in(true, Os::Linux, &OK, &err("boom"), &VmReq::default(), None), Level::Missing("The walls did not start: boom.".into()));
+    }
+
+    /// What GitHub's Ubuntu 24.04 runners (x64 and arm64) answered through the helper, word for
+    /// word, with no Ducky rule loaded and with only the bwrap rule loaded.
+    const RUNNER_UID_MAP: &str = "exit Some(125): sandbox walls: backend_error: Bubblewrap: user namespace startup exited during startup (exit status: 1): stderr: unshare: write failed /proc/self/uid_map: Operation not permitted. If unshare was refused, check AppArmor's kernel.apparmor_restrict_unprivileged_userns setting and the kernel.unprivileged_userns_clone and user.max_user_namespaces limits";
+
+    #[test]
+    fn the_runners_uid_map_refusal_is_the_apparmor_fix_in_every_text() {
+        let fix = super::super::linux::ALLOW_APPARMOR;
+        // The walled no-op: the level's reason and `start_fix` (what the live case compares) agree.
+        assert_eq!(start_fix(Os::Linux, RUNNER_UID_MAP), fix);
+        assert_eq!(level_in(true, Os::Linux, &OK, &err(RUNNER_UID_MAP), &VmReq::default(), None), Level::Missing(fix.into()));
+        // The probe, should MXC's own check meet the refusal first.
+        assert_eq!(probe_fix_on(Os::Linux, RUNNER_UID_MAP, None), fix);
+        assert_eq!(level_in(true, Os::Linux, &err(RUNNER_UID_MAP), &err("not run"), &VmReq::default(), None), Level::Missing(fix.into()));
+        // None of MXC's words reach the person.
+        for raw in ["uid_map", "exit Some", "unshare", "backend_error"] {
+            assert!(!start_fix(Os::Linux, RUNNER_UID_MAP).contains(raw) && !probe_fix_on(Os::Linux, RUNNER_UID_MAP, None).contains(raw), "{raw}");
+        }
+        // With the starter and both rules in place both pass: Native, no reason.
+        assert_eq!(level_in(true, Os::Linux, &OK, &OK, &VmReq::default(), None), Level::Native("bubblewrap"));
+        // Only Linux: the same words on another OS stay that OS's own text.
+        assert_eq!(start_fix(Os::Mac, RUNNER_UID_MAP), self_test_fix(RUNNER_UID_MAP));
+        assert!(start_fix(Os::Windows, RUNNER_UID_MAP).starts_with(WINDOWS_NO_START));
     }
 
     #[test]
