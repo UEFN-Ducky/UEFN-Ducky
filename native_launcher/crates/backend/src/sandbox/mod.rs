@@ -283,6 +283,8 @@ struct Background {
     started: Instant,
     result: Option<Value>,
     output_full: String,
+    /// Pre-chosen container name when this background run is an image run (`image-N`).
+    container: Option<String>,
 }
 
 /// Background sandbox runs by terminal session, oldest first.
@@ -698,7 +700,7 @@ async fn start_background(api: &Arc<Api>, sandbox: &Path, conv_id: &str, command
     let ran = ran_shell(&opened, letter.is_some());
     {
         let mut runs = locked(&BACKGROUND);
-        runs.push((session.clone(), Background { conv_id: conv_id.into(), started: Instant::now(), result: None, output_full: String::new() }));
+        runs.push((session.clone(), Background { conv_id: conv_id.into(), started: Instant::now(), result: None, output_full: String::new(), container: None }));
         while runs.len() > MAX_BACKGROUND_RUNS {
             let Some(at) = runs.iter().position(|(_, run)| run.result.is_some()) else { break };
             runs.remove(at);
@@ -778,13 +780,14 @@ async fn image_run(api: &Arc<Api>, conv_id: &str, args: &Fields) -> Result<Value
     }
     let (cid, given) = (conv_id.to_string(), args.clone());
     if !crate::store::pyjson::truthy(args.get("background").unwrap_or(&Value::Null)) {
-        return blocking(move || image_run_now(&cid, &given)).await?;
+        return blocking(move || image_run_now(&cid, &given, None)).await?;
     }
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let id = format!("image-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let container = vm::run_image::next_container_name(&vm::OwnerKey::new(&cid, &cid));
     {
         let mut runs = locked(&BACKGROUND);
-        runs.push((id.clone(), Background { conv_id: cid.clone(), started: Instant::now(), result: None, output_full: String::new() }));
+        runs.push((id.clone(), Background { conv_id: cid.clone(), started: Instant::now(), result: None, output_full: String::new(), container: Some(container.clone()) }));
         while runs.len() > MAX_BACKGROUND_RUNS {
             let Some(at) = runs.iter().position(|(_, run)| run.result.is_some()) else { break };
             runs.remove(at);
@@ -794,7 +797,7 @@ async fn image_run(api: &Arc<Api>, conv_id: &str, args: &Fields) -> Result<Value
     let started = Instant::now();
     tokio::spawn(async move {
         let conv = cid.clone();
-        let result = blocking(move || image_run_now(&cid, &given)).await.and_then(|run| run).unwrap_or_else(fail);
+        let result = blocking(move || image_run_now(&cid, &given, Some(container))).await.and_then(|run| run).unwrap_or_else(fail);
         let code = result["exit_code"].clone();
         let mut line = format!("sandbox run finished, exit {}, {}", if code.is_null() { "?".to_string() } else { code.to_string() }, took(started.elapsed().as_secs_f64()));
         if code.is_null() && crate::store::pyjson::truthy(&result["error"]) {
@@ -809,11 +812,66 @@ async fn image_run(api: &Arc<Api>, conv_id: &str, args: &Fields) -> Result<Value
 }
 
 /// One image run, blocking: the chat's own work folder, capped by the containers budget.
-fn image_run_now(conv_id: &str, args: &Fields) -> Result<Value, String> {
+fn image_run_now(conv_id: &str, args: &Fields, container: Option<String>) -> Result<Value, String> {
     let work = paths::sandbox_dir(conv_id, true)?.join("work");
     let room = resource_control::budgets().containers;
     let caps = vm::run_image::Caps { level: vm::caps_for_run(), memory_mb: room.memory_mb.min(containers::DEFAULT_MEMORY_MB), cpus: f64::from(room.cpus) };
-    Ok(containers::run(conv_id, &work, args, caps, vm::production().as_deref(), registry::shared()))
+    Ok(containers::run_named(conv_id, &work, args, caps, vm::production().as_deref(), registry::shared(), container))
+}
+
+/// Stop one background run of `conv_id` by its `session_id` (`image-N` or terminal session).
+pub(crate) async fn stop_background(api: &Arc<Api>, conv_id: &str, session_id: &str) -> Value {
+    let (found, already_done, container) = {
+        let runs = locked(&BACKGROUND);
+        match runs.iter().find(|(id, run)| id == session_id && run.conv_id == conv_id) {
+            None => (false, false, None),
+            Some((_, run)) => (true, run.result.is_some(), run.container.clone()),
+        }
+    };
+    if !found {
+        return fail(format!("No background sandbox run {session_id} in this chat."));
+    }
+    if already_done {
+        return json!({"ok": true, "session_id": session_id, "stopped": false, "already_finished": true});
+    }
+    if let Some(container) = container {
+        let owner = vm::OwnerKey::new(conv_id, conv_id);
+        let name = container.clone();
+        let _ = blocking(move || {
+            if let Some(engine) = vm::production() {
+                vm::run_image::remove(engine.as_ref(), &owner, &name);
+            }
+        })
+        .await;
+        return json!({"ok": true, "session_id": session_id, "stopped": true, "container": container});
+    }
+    MANAGER.kill(api, session_id, true);
+    json!({"ok": true, "session_id": session_id, "stopped": true})
+}
+
+/// Stop every still-running background image run of `conv_id` (used by `sandbox_stop(pid=0)`).
+pub(crate) async fn stop_all_background_images(conv_id: &str) -> Vec<String> {
+    let targets: Vec<(String, String)> = {
+        let runs = locked(&BACKGROUND);
+        runs.iter()
+            .filter(|(_, run)| run.conv_id == conv_id && run.result.is_none())
+            .filter_map(|(id, run)| run.container.as_ref().map(|c| (id.clone(), c.clone())))
+            .collect()
+    };
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let owner = vm::OwnerKey::new(conv_id, conv_id);
+    let stopped: Vec<String> = targets.iter().map(|(id, _)| id.clone()).collect();
+    let _ = blocking(move || {
+        if let Some(engine) = vm::production() {
+            for (_, name) in targets {
+                vm::run_image::remove(engine.as_ref(), &owner, &name);
+            }
+        }
+    })
+    .await;
+    stopped
 }
 
 /// The note that wakes the chat when its background run ends: what ran, how, its last 20 lines.
@@ -2024,10 +2082,34 @@ mod tests {
         let image = body_of("async fn image_run(");
         assert!(image.find("policy::refusal(").unwrap() < image.find("blocking(").unwrap(), "refused first: {image}");
         assert!(image.contains("BACKGROUND"), "background keeps the BACKGROUND list");
-        assert!(body_of("fn image_run_now(").contains("containers::run(conv_id, &work, args, caps, vm::production().as_deref(), registry::shared())"));
+        assert!(body_of("fn image_run_now(").contains("containers::run_named(conv_id, &work, args, caps, vm::production().as_deref(), registry::shared(), container)"));
         for head in ["async fn open_sandbox(", "async fn status("] {
             assert!(body_of(head).contains("with_images("), "{head} says whether images run");
         }
+    }
+
+    #[tokio::test]
+    async fn stop_background_rejects_unknown_and_accepts_finished_image_run() {
+        let api = Arc::new(Api::new(Arc::new(crate::store::http::Repos::new(std::env::temp_dir().join("ducky-stop-bg-test"))), std::collections::HashMap::new()));
+        let missing = stop_background(&api, "chat-stop-bg", "image-missing").await;
+        assert_eq!(missing["ok"], false);
+        {
+            let mut runs = locked(&BACKGROUND);
+            runs.push((
+                "image-done-test".into(),
+                Background {
+                    conv_id: "chat-stop-bg".into(),
+                    started: Instant::now(),
+                    result: Some(json!({"ok": true, "exit_code": 0})),
+                    output_full: String::new(),
+                    container: Some("ducky-run-test".into()),
+                },
+            ));
+        }
+        let done = stop_background(&api, "chat-stop-bg", "image-done-test").await;
+        assert_eq!(done["ok"], true);
+        assert_eq!(done["already_finished"], true);
+        locked(&BACKGROUND).retain(|(id, _)| id != "image-done-test");
     }
 
     #[test]

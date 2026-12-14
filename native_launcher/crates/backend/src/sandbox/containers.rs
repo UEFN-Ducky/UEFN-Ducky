@@ -46,6 +46,19 @@ pub fn add_images(out: &mut Value, engine: Option<&dyn Engine>) {
 /// `sandbox_run` with `image`: blocking, call from `spawn_blocking`. `work` is the chat's
 /// own sandbox work folder; `caps` is what the budget allows at this machine's caps level.
 pub fn run(conv_id: &str, work: &Path, args: &Map<String, Value>, caps: Caps, engine: Option<&dyn Engine>, resolver: &dyn Resolver) -> Value {
+    run_named(conv_id, work, args, caps, engine, resolver, None)
+}
+
+/// Like [`run`], with an optional pre-chosen container name so `sandbox_stop` can stop it.
+pub fn run_named(
+    conv_id: &str,
+    work: &Path,
+    args: &Map<String, Value>,
+    caps: Caps,
+    engine: Option<&dyn Engine>,
+    resolver: &dyn Resolver,
+    container: Option<String>,
+) -> Value {
     let image = args.get("image").and_then(Value::as_str).unwrap_or_default().trim().to_string();
     let command = args.get("command").and_then(Value::as_str).unwrap_or_default().to_string();
     if command.trim().is_empty() {
@@ -55,7 +68,11 @@ pub fn run(conv_id: &str, work: &Path, args: &Map<String, Value>, caps: Caps, en
     let owner = OwnerKey::new(conv_id, conv_id);
     let caps = Caps { memory_mb: caps.memory_mb.max(MIN_MEMORY_MB), ..caps };
     let req = Request { owner: &owner, image: &image, command: &command, work, caps, timeout: Duration::from_secs_f64(timeout_s) };
-    reply(&image, run_image::run(engine, resolver, &req))
+    let out = match container {
+        Some(name) => run_image::run_named(engine, resolver, &req, name),
+        None => run_image::run(engine, resolver, &req),
+    };
+    reply(&image, out)
 }
 
 /// The usual sandbox_run answer.

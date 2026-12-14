@@ -162,8 +162,22 @@ fn look<'a>(api: &'a Arc<Api>, conv_id: &'a str, args: &'a Fields) -> Answer<'a>
     })
 }
 
-fn stop<'a>(_api: &'a Arc<Api>, conv_id: &'a str, args: &'a Fields) -> Answer<'a> {
-    Box::pin(async move { Ok(programs::stop(conv_id, pid(args)).await) })
+fn stop<'a>(api: &'a Arc<Api>, conv_id: &'a str, args: &'a Fields) -> Answer<'a> {
+    Box::pin(async move {
+        let session_id = text(args, "session_id");
+        if !session_id.is_empty() {
+            return Ok(super::stop_background(api, conv_id, &session_id).await);
+        }
+        let p = pid(args);
+        let mut out = programs::stop(conv_id, p).await;
+        if p == 0 {
+            let stopped_sessions = super::stop_all_background_images(conv_id).await;
+            if !stopped_sessions.is_empty() {
+                out["stopped_sessions"] = json!(stopped_sessions);
+            }
+        }
+        Ok(out)
+    })
 }
 
 fn relaunch<'a>(_api: &'a Arc<Api>, conv_id: &'a str, args: &'a Fields) -> Answer<'a> {

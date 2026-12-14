@@ -160,8 +160,18 @@ pub struct Outcome {
     pub error: Option<String>,
 }
 
+/// Next unique container name for an image run.
+pub fn next_container_name(owner: &OwnerKey) -> String {
+    container_name(owner, RUNS.fetch_add(1, Ordering::Relaxed) + 1)
+}
+
 /// Validate, refuse, resolve, pull if needed, run, and clean up on a timeout.
 pub fn run(engine: Option<&dyn Engine>, resolver: &dyn Resolver, req: &Request) -> Result<Outcome, String> {
+    run_named(engine, resolver, req, next_container_name(req.owner))
+}
+
+/// Like [`run`], using a caller-chosen container name (so `sandbox_stop` can stop it by name).
+pub fn run_named(engine: Option<&dyn Engine>, resolver: &dyn Resolver, req: &Request, name: String) -> Result<Outcome, String> {
     image_ok(req.image)?;
     let why = crate::sandbox::policy::refusal(req.command);
     if !why.is_empty() {
@@ -178,7 +188,6 @@ pub fn run(engine: Option<&dyn Engine>, resolver: &dyn Resolver, req: &Request) 
         resolver.pull(req.owner, req.image, &resolved, req.timeout).map_err(|why| unresolved_message(req.image, &why))?;
     }
     let left = req.timeout.saturating_sub(started.elapsed());
-    let name = container_name(req.owner, RUNS.fetch_add(1, Ordering::Relaxed) + 1);
     let timed_out = |output: String| Outcome { container: name.clone(), image_id: resolved.id.clone(), output, exit_code: None, error: Some(TIMED_OUT.into()) };
     if left.is_zero() {
         return Ok(timed_out(format!("Pulling {} took the whole timeout; run it again to use the pulled image.", req.image)));

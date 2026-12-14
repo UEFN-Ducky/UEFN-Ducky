@@ -268,7 +268,8 @@ fn budget_per_row(b: &mut dyn Budgets, _: &DataRoot, _: Open) -> Result<(), Stri
 
 /// Only the over-budget job stops, within the deadline, with a memory reason.
 fn over_cap_stops_alone(pool: Pool, b: &mut dyn Budgets, root: &DataRoot) -> Result<(), String> {
-    b.set(pool, Cap { memory_mb: 1024, cores: 2 })?;
+    let budget_mb = if pool == Pool::Containers { 512 } else { 1024 };
+    b.set(pool, Cap { memory_mb: budget_mb, cores: 2 })?;
     let calm = b.start(&JobSpec::new(pool, "calm", 256, 64, 1), root)?;
     let hog = b.start(&JobSpec::new(pool, "hog", 256, 768, 1), root)?;
     wait_until(b, "the over-budget job to stop", |b| stopped(b, hog))?;
@@ -289,8 +290,8 @@ fn check_apps_over_cap_stops_alone(b: &mut dyn Budgets, root: &DataRoot, _: Open
 /// A start past the budget is refused with the fix; it fits once room is freed.
 fn check_container_full_budget_refuses_start(b: &mut dyn Budgets, root: &DataRoot, _: Open) -> Result<(), String> {
     b.set(Pool::Containers, Cap { memory_mb: 512, cores: 2 })?;
-    let first = b.start(&JobSpec::new(Pool::Containers, "first", 400, 64, 1), root)?;
-    let second = JobSpec::new(Pool::Containers, "second", 400, 64, 1);
+    let first = b.start(&JobSpec::new(Pool::Containers, "first", 400, 384, 1), root)?;
+    let second = JobSpec::new(Pool::Containers, "second", 400, 384, 1);
     match b.start(&second, root) {
         Ok(id) => return Err(format!("job {id} started past a full 512 MB budget")),
         Err(why) => check(why.contains("budget") && (why.contains("Settings") || why.contains("sandbox_set_budget")), || format!("refusal names no fix: {why:?}"))?,
@@ -1490,7 +1491,7 @@ pub mod link {
         ("Budgets::outcome(containers)", "sandbox_output"),
         ("Budgets::priority_lowered", "file:manifest.json"),
         ("Budgets::stop(apps)", "sandbox_stop"),
-        ("Budgets::stop(containers)", "none:a background sandbox_run has no stop by session_id"),
+        ("Budgets::stop(containers)", "sandbox_stop"),
         ("Budgets::usage_by_service", "sandbox_stats"),
         ("Budgets::shutdown", "sandbox_stop"),
         ("Budgets::history", "file:manifest.json"),
@@ -1935,9 +1936,10 @@ pub mod link {
             named(&self.link.events(), &self.job(id).name, None).iter().any(|e| normal_kind(e["kind"].as_str().unwrap_or_default()) == "lowered")
         }
         fn stop(&mut self, id: JobId) -> Result<(), String> {
-            match self.job(id).handle {
+            match &self.job(id).handle {
                 Handle::App(pid) => self.link.call("Budgets::stop(apps)", json!({"pid": pid})).map(drop),
-                _ => broken("Budgets::stop(containers)"),
+                Handle::Run(session) => self.link.call("Budgets::stop(containers)", json!({"session_id": session})).map(drop),
+                Handle::Gone => Ok(()),
             }
         }
         fn usage_by_service(&self) -> Vec<(String, u64)> {
@@ -1975,9 +1977,10 @@ pub mod link {
             out
         }
         fn kill_outside(&mut self, id: JobId) -> Result<(), String> {
-            match self.job(id).handle {
-                Handle::App(pid) => backend::proc::terminate_tree(pid, &self.job(id).name).then_some(()).ok_or_else(|| format!("could not end pid {pid}")),
-                _ => broken("Budgets::stop(containers)"),
+            match &self.job(id).handle {
+                Handle::App(pid) => backend::proc::terminate_tree(*pid, &self.job(id).name).then_some(()).ok_or_else(|| format!("could not end pid {pid}")),
+                Handle::Run(session) => self.link.call("Budgets::stop(containers)", json!({"session_id": session})).map(drop),
+                Handle::Gone => Ok(()),
             }
         }
         fn deadline(&self) -> Duration {

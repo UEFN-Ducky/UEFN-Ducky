@@ -449,7 +449,12 @@ async fn sandbox_mcp(args: Value, who: Value) -> Value {
 }
 
 async fn sandbox_stop(args: Value, who: Value) -> Value {
-    reply(&args, &forward(&who, "stop", json!({"pid": given(&args, "pid", json!(0))})).await)
+    let mut fields = json!({"pid": given(&args, "pid", json!(0))});
+    let session_id = arg_str(&args, "session_id");
+    if !session_id.is_empty() {
+        fields["session_id"] = json!(session_id);
+    }
+    reply(&args, &forward(&who, "stop", fields).await)
 }
 
 async fn sandbox_clear(args: Value, who: Value) -> Value {
