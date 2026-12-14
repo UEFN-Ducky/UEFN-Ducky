@@ -104,6 +104,10 @@ pub trait Budgets {
     fn hold(&self, pool: Pool) -> Option<Hold>;
     fn cap(&self, pool: Pool) -> Cap;
     fn set(&mut self, pool: Pool, cap: Cap) -> Result<(), String>;
+    /// What a row may be set to (the product's own range for the containers row).
+    fn settable(&self) -> Settable {
+        Settable { gb: (0, 64), cores: (0, 64) }
+    }
     /// Refused with the reason and the fix when the pool has no room.
     fn start(&mut self, job: &JobSpec, root: &DataRoot) -> Result<JobId, String>;
     fn outcome(&self, job: JobId) -> Outcome;
@@ -162,6 +166,43 @@ pub fn expected_automatic(pool: Pool, ram_mb: u64, threads: u32) -> Cap {
     }
 }
 
+/// The range a budget row's fields may be set to, lowest and highest, as the product's
+/// settings schema states it (0 is "automatic").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settable {
+    pub gb: (u64, u64),
+    pub cores: (u64, u64),
+}
+
+/// A value in `lo..=hi` that is not `automatic`: the one below it, else the one above. Never
+/// 0 (that means automatic). `None`: the range holds no other value.
+pub fn pick(lo: u64, hi: u64, automatic: u64) -> Option<u64> {
+    let lo = lo.max(1);
+    if hi < lo {
+        return None;
+    }
+    if !(lo..=hi).contains(&automatic) {
+        return Some(automatic.clamp(lo, hi));
+    }
+    if automatic > lo {
+        Some(automatic - 1)
+    } else if automatic < hi {
+        Some(automatic + 1)
+    } else {
+        None
+    }
+}
+
+/// A containers row this machine accepts and that differs from its automatic one in both
+/// fields: whole GB up to the PC's memory, cores up to its threads, both inside `range`.
+pub fn row_to_set(range: Settable, (pc_mb, threads): (u64, u32), automatic: Cap) -> Result<Cap, String> {
+    let numbers = || format!("{pc_mb} MB and {threads} threads, automatic {automatic:?}, settable {range:?}");
+    let gb = pick(range.gb.0, range.gb.1.min(pc_mb / 1024), automatic.memory_mb / 1024).ok_or_else(|| format!("no memory budget but the automatic one fits this machine ({})", numbers()))?;
+    let cores = pick(range.cores.0, range.cores.1.min(u64::from(threads)), u64::from(automatic.cores))
+        .ok_or_else(|| format!("no core budget but the automatic one fits this machine ({})", numbers()))?;
+    Ok(Cap { memory_mb: gb * 1024, cores: cores as u32 })
+}
+
 /// Polls `ok` until it holds or [`Budgets::deadline`] passes.
 pub fn wait_until(b: &mut dyn Budgets, what: &str, ok: impl Fn(&dyn Budgets) -> bool) -> Result<(), String> {
     let (start, deadline) = (Instant::now(), b.deadline());
@@ -205,12 +246,23 @@ fn budget_per_row(b: &mut dyn Budgets, _: &DataRoot, _: Open) -> Result<(), Stri
         b.set(pool, Cap { memory_mb: 0, cores: 0 })?;
     }
     let (apps, clusters) = (b.cap(Pool::Apps), b.cap(Pool::Clusters));
-    let row = Cap { memory_mb: 3072, cores: 3 };
-    b.set(Pool::Containers, row)?;
-    check(b.cap(Pool::Containers) == row, || format!("containers row reads {:?}, set {row:?}", b.cap(Pool::Containers)))?;
+    // A row this machine accepts and that is not its automatic one: fixed numbers are the
+    // automatic row on some PCs and more than others have.
+    let range = b.settable();
+    let row = match row_to_set(range, b.pc(), b.cap(Pool::Containers)) {
+        Ok(row) => row,
+        Err(why) => {
+            crate::can::unsupported("caps::budget_one_row_changes_alone", &why);
+            return Ok(());
+        }
+    };
+    // `set` checks the call's own answer; the row is then read back.
+    b.set(Pool::Containers, row).map_err(|why| format!("setting the containers row to {row:?}: {why}"))?;
+    check(b.cap(Pool::Containers) == row, || format!("containers row reads {:?}, set {row:?} (the set call answered ok)", b.cap(Pool::Containers)))?;
     check(b.cap(Pool::Apps) == apps && b.cap(Pool::Clusters) == clusters, || "changing one row moved another".into())?;
-    let refused = b.set(Pool::Containers, Cap { memory_mb: 3072, cores: 65 });
-    check(refused.is_err(), || "65 cores was accepted (range is 1-64)".into())?;
+    let over = range.cores.1 as u32 + 1;
+    let refused = b.set(Pool::Containers, Cap { memory_mb: row.memory_mb, cores: over });
+    check(refused.is_err(), || format!("{over} cores was accepted (the range ends at {})", range.cores.1))?;
     check(b.cap(Pool::Containers) == row, || "a refused change still changed the row".into())
 }
 
@@ -369,7 +421,20 @@ pub const LIVE_CASES: &[&str] = &[
 fn live(name: &str, pools: &[Pool], scenario: Scenario) {
     let Some(_) = support::host_or_skip(ANY_HOST) else { return };
     let root = DataRoot::new(name).expect("data root");
-    let mut session = Session(product(&root).unwrap_or_else(|why| panic!("{name}: {why}")));
+    // A case about containers alone has the VM as its subject: without native walls it runs
+    // against the VM that was set up, or says why it cannot run here.
+    let mut shared = false;
+    if pools == [Pool::Containers] {
+        match crate::can::place_vm_case(&format!("caps::{name}"), &root) {
+            None => return,
+            Some(None) => {}
+            Some(Some(data)) => {
+                link::use_data(&root, &data).unwrap_or_else(|why| panic!("{name}: {why}"));
+                shared = true;
+            }
+        }
+    }
+    let mut session = Session(product(&root).unwrap_or_else(|why| panic!("{name}: {why}")), shared);
     for &pool in pools {
         match session.0.hold(pool) {
             Some(_) => {}
@@ -380,12 +445,18 @@ fn live(name: &str, pools: &[Pool], scenario: Scenario) {
     scenario(&mut *session.0, &root, &product).unwrap_or_else(|why| panic!("{name}: {why}"));
 }
 
-/// Shuts the budgets down when dropped, so a failing case leaves no job behind.
-struct Session(Box<dyn Budgets>);
+/// Shuts the budgets down when dropped, so a failing case leaves no job behind. `1`: the
+/// case ran in a data folder other cases use too, so its containers row goes back to automatic.
+struct Session(Box<dyn Budgets>, bool);
 
 impl Drop for Session {
     fn drop(&mut self) {
         self.0.shutdown();
+        if self.1 {
+            if let Err(why) = self.0.set(Pool::Containers, Cap { memory_mb: 0, cores: 0 }) {
+                eprintln!("walls-live: the shared data folder's containers budget was not set back to automatic: {why}");
+            }
+        }
     }
 }
 
@@ -623,7 +694,7 @@ impl Budgets for Model {
 fn on_fixture(bug: Option<Bug>, hold: Hold, scenario: Scenario) -> Result<(), String> {
     let root = DataRoot::new("caps-fixture").map_err(|e| e.to_string())?;
     let open = move |r: &DataRoot| Model::open(r, bug, hold);
-    let mut session = Session(open(&root)?);
+    let mut session = Session(open(&root)?, false);
     scenario(&mut *session.0, &root, &open)
 }
 
@@ -687,7 +758,7 @@ mod fixture {
         let seen = std::sync::Mutex::new(None);
         let failed = std::panic::catch_unwind(|| {
             let root = DataRoot::new("caps-fail").unwrap();
-            let mut session = Session(Model::open(&root, None, Hold::Os).unwrap());
+            let mut session = Session(Model::open(&root, None, Hold::Os).unwrap(), false);
             session.0.start(&JobSpec::new(Pool::Apps, "left", 64, 16, 1), &root).unwrap();
             *seen.lock().unwrap() = Some(root.path().to_path_buf());
             let log = fs::read_to_string(root.app_data().join("fixture-budget-history.tsv")).unwrap();
@@ -708,6 +779,29 @@ mod fixture {
         // A "16 GB" PC that reports 16,382 MB: a quarter of what it has, never rounded up.
         assert_eq!(expected_automatic(Pool::Apps, 16382, 4), Cap { memory_mb: 4095, cores: 2 });
         assert_eq!(expected_automatic(Pool::Containers, 65536, 32), Cap { memory_mb: 8192, cores: 16 });
+    }
+
+    #[test]
+    fn the_row_to_set_is_in_range_and_never_the_automatic_one() {
+        // One value in the range and it is the automatic one: nothing to set.
+        assert_eq!(pick(1, 1, 1), None);
+        // 1..4 with the automatic value at each end, and in the middle.
+        assert_eq!((pick(1, 4, 1), pick(1, 4, 4), pick(1, 4, 2)), (Some(2), Some(3), Some(1)));
+        // 0 means automatic, so it is never picked; an automatic value outside the range is no obstacle.
+        assert_eq!((pick(0, 4, 1), pick(0, 1, 1), pick(0, 0, 0), pick(1, 4, 9)), (Some(2), None, None, Some(4)));
+
+        let range = Settable { gb: (0, 64), cores: (0, 64) };
+        // GitHub's 4-thread runner: automatic 4094 MB and 2 cores.
+        assert_eq!(row_to_set(range, (16379, 4), Cap { memory_mb: 4094, cores: 2 }), Ok(Cap { memory_mb: 2048, cores: 1 }));
+        assert_eq!(row_to_set(range, (65536, 32), Cap { memory_mb: 8192, cores: 16 }), Ok(Cap { memory_mb: 7168, cores: 15 }));
+        // One thread: 1 core is the only one and it is the automatic one.
+        let one = row_to_set(range, (4096, 1), Cap { memory_mb: 2048, cores: 1 }).unwrap_err();
+        assert!(one.contains("1 threads") && one.contains("core"), "{one}");
+        // The fixture accepts what the picker picks, and so does the product's range.
+        for (pc, auto) in [((16384, 8), Cap { memory_mb: 4096, cores: 4 }), ((2048, 2), Cap { memory_mb: 2048, cores: 1 })] {
+            let row = row_to_set(range, pc, auto).unwrap();
+            assert!(row != auto && row.memory_mb != auto.memory_mb && row.cores != auto.cores && row.memory_mb <= pc.0 && row.cores <= pc.1, "{row:?} on {pc:?}");
+        }
         assert_eq!(expected_automatic(Pool::Clusters, 65536, 32), Cap { memory_mb: 4096, cores: 2 });
     }
 
@@ -1340,7 +1434,7 @@ pub mod net {
 /// into the sandbox's work folder: a walled program can't run anything outside it.
 pub mod link {
     use super::net::{self, Guards, Id, Kind};
-    use super::{Budgets, Cap, Event, Hold, JobId, JobSpec, Observed, Outcome, Pool};
+    use super::{Budgets, Cap, Event, Hold, JobId, JobSpec, Observed, Outcome, Pool, Settable};
     use crate::services::{self as svc, Answer, Chat, Reply};
     use crate::support::{ChildGuard, DataRoot};
     use serde_json::{json, Value};
@@ -1431,6 +1525,24 @@ pub mod link {
         std::env::var_os("WALLS_LIVE_BACKEND").map(PathBuf::from).or_else(|| option_env!("CARGO_BIN_EXE_Ducky-Backend").map(PathBuf::from)).filter(|p| p.is_file())
     }
 
+    /// In a case's root: the data folder its backends use instead of the root's own.
+    const DATA_FILE: &str = "use-data-folder";
+
+    /// Every backend of `root` from now on (a reopened session too) uses Ducky's data in `data`.
+    pub fn use_data(root: &DataRoot, data: &Path) -> Result<(), String> {
+        fs::write(root.path().join(DATA_FILE), data.to_string_lossy().as_bytes()).map_err(|e| format!("note the data folder in the case's root: {e}"))
+    }
+
+    /// The data folder [`use_data`] named for `root`.
+    pub fn data_of(root: &DataRoot) -> Option<PathBuf> {
+        fs::read_to_string(root.path().join(DATA_FILE)).ok().map(|text| PathBuf::from(text.trim())).filter(|p| p.is_absolute())
+    }
+
+    /// Ducky's own data folder for `root`'s backends.
+    pub fn app_data_of(root: &DataRoot) -> PathBuf {
+        data_of(root).map_or_else(|| root.app_data(), |data| data.join("UEFN-Ducky"))
+    }
+
     /// The backend, stopped when this drops (stdin closes, then the guard kills).
     struct Backend {
         stdin: Option<ChildStdin>,
@@ -1443,6 +1555,10 @@ pub mod link {
             let exe = backend_exe().ok_or("no backend binary: run through `cargo test -p backend` or set WALLS_LIVE_BACKEND")?;
             let mut cmd = root.command(&exe);
             cmd.args(["--port", "0"]).env("DUCKY_MCP_PUBLISH", "off").env("DUCKY_WORKFLOW_SCHEDULER", "off");
+            // As `services`' backend: Ducky's data is the folder whose VM was set up.
+            if let Some(data) = data_of(root) {
+                cmd.env("LOCALAPPDATA", &data).env("XDG_DATA_HOME", &data);
+            }
             cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
             let mut guard = ChildGuard::spawn(&mut cmd).map_err(|e| format!("start {}: {e}", exe.display()))?;
             let stdin = guard.0.stdin.take();
@@ -1523,6 +1639,8 @@ pub mod link {
         pub folder: PathBuf,
         exe: PathBuf,
         secret_file: PathBuf,
+        /// The sandbox is in a data folder other cases use too: cleared on the way out.
+        shared: bool,
     }
 
     impl Link {
@@ -1536,7 +1654,7 @@ pub mod link {
             });
             let chat = Chat::open(backend.port, conv.trim())?;
             // No card waits for a person here (see `Chat::allow_everything`).
-            chat.allow_everything(&root.app_data())?;
+            chat.allow_everything(&app_data_of(root))?;
             let open = usable(chat.call("sandbox_open", json!({}), CALL)).map_err(|why| format!("sandbox_open refused: {why}"))?;
             let work = open.value["work"].as_str().map(PathBuf::from).ok_or_else(|| format!("sandbox_open named no work folder: {}", open.text))?;
             let folder = open.value["path"].as_str().map(PathBuf::from).or_else(|| work.parent().map(Path::to_path_buf)).ok_or("no sandbox folder")?;
@@ -1546,7 +1664,7 @@ pub mod link {
             if !exe.is_file() {
                 fs::copy(&me, &exe).map_err(|e| format!("copy the test binary into the sandbox: {e}"))?;
             }
-            Ok(Self { backend, chat, work, folder, exe, secret_file: root.app_data().join("run").join("local_secret") })
+            Ok(Self { backend, chat, work, folder, exe, secret_file: app_data_of(root).join("run").join("local_secret"), shared: data_of(root).is_some() })
         }
 
         /// The agents' tool `CALLS[method]` names.
@@ -1620,6 +1738,9 @@ pub mod link {
     impl Drop for Link {
         fn drop(&mut self) {
             let _ = self.quiet("sandbox_stop", json!({"pid": 0}));
+            if self.shared {
+                let _ = self.quiet("sandbox_clear", json!({}));
+            }
         }
     }
 
@@ -1732,7 +1853,28 @@ pub mod link {
         }
         fn set(&mut self, pool: Pool, cap: Cap) -> Result<(), String> {
             let (mem, cpu) = budget_keys(pool);
-            self.link.panel("Budgets::set", json!({"patch": {mem: cap.memory_mb as f64 / 1024.0, cpu: cap.cores}})).map(drop)
+            let gb = cap.memory_mb as f64 / 1024.0;
+            let r = self.link.panel("Budgets::set", json!({"patch": {mem: gb, cpu: cap.cores}}))?;
+            // The call's own answer: an ok that kept other values than the ones sent is a failure.
+            let after = [&r.value["result"]["after"], &r.value["after"]].into_iter().find(|v| v.is_object()).cloned().unwrap_or(Value::Null);
+            let kept = |key: &str, want: f64| after[key].as_f64().is_some_and(|got| (got - want).abs() < 1e-9);
+            if !(kept(mem, gb) && kept(cpu, f64::from(cap.cores))) {
+                return Err(format!("sandbox_set_budget answered ok, but its `after` is not what was sent ({mem}={gb}, {cpu}={}): {}", cap.cores, r.text));
+            }
+            Ok(())
+        }
+        fn settable(&self) -> Settable {
+            // The source `sandbox_set_budget` checks a patch against (`settings_schema`'s min and max).
+            let schema = backend::tools::panel::settings_schema::schema();
+            let (mem, cpu) = budget_keys(Pool::Containers);
+            let range = |key: &str| {
+                let field = &schema["fields"][key];
+                match (field["min"].as_f64(), field["max"].as_f64()) {
+                    (Some(lo), Some(hi)) => (lo as u64, hi as u64),
+                    _ => panic!("Broken: Budgets::settable: the settings schema states no range for {key}: {field}"),
+                }
+            };
+            Settable { gb: range(mem), cores: range(cpu) }
         }
         fn start(&mut self, job: &JobSpec, root: &DataRoot) -> Result<JobId, String> {
             let name = format!("{}-{}", job.service, self.jobs.len());
@@ -1928,7 +2070,7 @@ pub mod link {
             let held = backend::sandbox::programs::tree_sockets(&backend::proc::tree(&procs, copy.id() as i64), &counts);
             drop(copy);
             let mut log = String::new();
-            collect_logs(&root.app_data(), 4, &mut log);
+            collect_logs(&app_data_of(root), 4, &mut log);
             Ok((held, log))
         }
         fn stop_all(&mut self) {

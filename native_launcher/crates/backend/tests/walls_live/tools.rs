@@ -56,6 +56,14 @@ const SKIP: &str = "WALLS_LIVE_SKIP:";
 /// A killed phase's line saying its setup is done and it may be killed now.
 const READY: &str = "WALLS_LIVE_READY";
 
+/// Set in a child whose case runs against the Linux VM that was set up: Ducky's data is the
+/// folder `WALLS_LIVE_DATA` names, not the child's own root ([`VM_SUBJECT`]).
+const SHARED: &str = "WALLS_LIVE_TOOLS_SHARED";
+
+/// Cases whose subject is the VM itself: on a machine with no native walls they run against
+/// the VM that was set up, or end "unsupported here" with the product's reason (`can`).
+const VM_SUBJECT: [&str; 2] = ["review_a_stack_keeps_the_vm_up", "review_a_vm_left_running_stops"];
+
 /// Set in a child: the folder, outside every data root, that keeps the one downloaded walled
 /// `sh` for all cases ([`sh_cache`]).
 const SH_CACHE: &str = "WALLS_LIVE_SH_CACHE";
@@ -778,19 +786,26 @@ impl Sbx {
     fn open(name: &str, phase: &str) -> Sbx {
         let root = PathBuf::from(std::env::var_os(ROOT).expect("a child without its data root"));
         let app = backend::app_data_dir();
-        assert!(app.starts_with(&root), "the child's app data {} is outside its root", app.display());
+        // A VM-subject case on a machine with no native walls: the data folder whose VM was set
+        // up, which other cases use too. Nothing of this case's own is written into it.
+        let shared = std::env::var_os(SHARED).is_some();
+        assert!(shared || app.starts_with(&root), "the child's app data {} is outside its root", app.display());
         fs::create_dir_all(&app).unwrap();
-        // Known projects (read once by a fresh store): repos the cases make, and Ducky's own.
-        let known = json!({"projects": known_projects(&root)});
-        fs::write(app.join("recent_projects.json"), known.to_string()).unwrap();
+        if !shared {
+            // Known projects (read once by a fresh store): repos the cases make, and Ducky's own.
+            let known = json!({"projects": known_projects(&root)});
+            fs::write(app.join("recent_projects.json"), known.to_string()).unwrap();
+        }
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         let backend_api = rt.block_on(async { Api::new(Arc::new(store::http::Repos::new(app.clone())), api::methods()) });
         // The app imports the known projects when it starts; until then `worktree` refuses
         // every repo ("projects are not imported yet").
-        rt.block_on(async {
-            let db = backend_api.repos.store().await.expect("the child's store");
-            backend::store::importers::ensure(db, &app, "projects").await.expect("import the known projects");
-        });
+        if !shared {
+            rt.block_on(async {
+                let db = backend_api.repos.store().await.expect("the child's store");
+                backend::store::importers::ensure(db, &app, "projects").await.expect("import the known projects");
+            });
+        }
         // As the app does when its backend starts: connects the walls to the launchers. Without
         // it runs, programs and terminals start with no walls at all. Inside the runtime, so
         // its background part (saved budgets, the dashboard's reads) starts too.
@@ -985,7 +1000,10 @@ impl Drop for Sbx {
         self.rt.block_on(backend::sandbox::shutdown());
         let _ = self.rt.block_on(backend::sandbox::call(&self.api, "clear", &fields));
         // The VM this run started (in the root's own app data) stops with it, as at app exit.
-        backend::sandbox::vm::idle::at_shutdown();
+        // The VM of a data folder other cases use too is not this run's to stop.
+        if std::env::var_os(SHARED).is_none() {
+            backend::sandbox::vm::idle::at_shutdown();
+        }
     }
 }
 
@@ -1173,8 +1191,18 @@ fn isolated(opts: &Opts, body: fn(&Sbx) -> Case) {
     // Roots a killed earlier run left behind (never this run's, never unmarked folders).
     let _ = support::sweep_abandoned(Duration::from_secs(24 * 3600));
     let root = DataRoot::new(opts.name).expect("a data root");
+    let mut vm_data = None;
+    if VM_SUBJECT.contains(&opts.name) {
+        match crate::can::place_vm_case(&test_path(opts.name), &root) {
+            None => return,
+            Some(place) => vm_data = place,
+        }
+    }
     for phase in &opts.phases {
         let mut cmd = child_command(&root, opts, phase.name);
+        if let Some(data) = &vm_data {
+            in_shared_data(&mut cmd, data);
+        }
         let verdict = if phase.killed {
             run_until_ready(&mut cmd, phase.timeout)
         } else {
@@ -1222,6 +1250,13 @@ fn child_command(root: &DataRoot, opts: &Opts, phase: &str) -> Command {
         cmd.env(name, value);
     }
     cmd
+}
+
+/// Points a child at the data folder whose Linux VM was set up, as `services`' backend is:
+/// Ducky's data and its sandboxes are in `data` (the VM shares that folder's sandboxes), not
+/// in the child's own root.
+fn in_shared_data(cmd: &mut Command, data: &Path) {
+    cmd.env(SHARED, "1").env("LOCALAPPDATA", data).env("XDG_DATA_HOME", data).env_remove("DUCKY_TESTS_SANDBOX_BASE");
 }
 
 /// The libtest name of a case in this module (`tools::<name>`).
@@ -1425,6 +1460,17 @@ mod plain {
         for name in review {
             assert!(NAMES.contains(&name), "{name} missing");
         }
+        for name in VM_SUBJECT {
+            assert!(NAMES.contains(&name), "{name} is not a case");
+        }
+        // A VM-subject child on a machine with no native walls: Ducky's data and its sandboxes
+        // are the set-up folder's, and the child knows.
+        let mut cmd = Command::new("walls-live");
+        cmd.env("DUCKY_TESTS_SANDBOX_BASE", "own").env("LOCALAPPDATA", "own");
+        in_shared_data(&mut cmd, Path::new("/set-up"));
+        let env: std::collections::BTreeMap<_, _> = cmd.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))).collect();
+        assert_eq!((env["LOCALAPPDATA"].as_deref(), env["XDG_DATA_HOME"].as_deref(), env[SHARED].as_deref()), (Some("/set-up"), Some("/set-up"), Some("1")));
+        assert_eq!(env["DUCKY_TESTS_SANDBOX_BASE"], None, "the sandbox goes where the VM can see it");
         let mut sorted = NAMES.to_vec();
         sorted.sort_unstable();
         sorted.dedup();

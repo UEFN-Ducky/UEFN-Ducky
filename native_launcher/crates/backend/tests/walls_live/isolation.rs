@@ -312,7 +312,7 @@ fn ps(path: &Path) -> String {
 }
 
 fn require_native() -> bool {
-    std::env::var("WALLS_LIVE_REQUIRE_NATIVE").is_ok_and(|v| v == "1")
+    crate::can::require_native()
 }
 
 fn on_ci() -> bool {
@@ -1322,15 +1322,27 @@ mod escape {
         }
     }
 
+    /// `WALLS_LIVE_CLIPBOARD=1`: the person asked for E14's clipboard check by name.
+    fn clipboard_asked() -> bool {
+        std::env::var("WALLS_LIVE_CLIPBOARD").is_ok_and(|v| v == "1")
+    }
+
     fn clipboard(w: &Walled) {
-        if !(on_ci() || std::env::var("WALLS_LIVE_CLIPBOARD").is_ok_and(|v| v == "1")) {
+        if !(on_ci() || clipboard_asked()) {
             return skip("E14 overwrites the clipboard: set WALLS_LIVE_CLIPBOARD=1 (CI sets CI)");
         }
         let token = Canary::plant(&w.root, "clipboard").expect("canary");
         let before = powershell("Get-Clipboard -Raw", &[]);
         let _back = ClipboardBack(before.stdout.trim_end_matches(['\r', '\n']).to_string());
         let set = powershell("Set-Clipboard -Value $env:WALLS_LIVE_CLIP", &[("WALLS_LIVE_CLIP", token.token())]);
-        assert!(set.ok(), "E14 setup: the clipboard could not be set outside\n{}", set.text());
+        if !set.ok() {
+            // A machine with no desktop (a CI runner) has no clipboard to guard. Where the
+            // person asked for this check by name, a clipboard that can't be set is a failure.
+            assert!(!clipboard_asked(), "E14 setup: the clipboard could not be set outside\n{}", set.text());
+            let why = set.text();
+            let why = why.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("Set-Clipboard failed");
+            return crate::can::unsupported("native::escape::e14_clipboard_or_desktop_is_closed", &format!("the clipboard cannot be set outside the walls on this machine: {why}"));
+        }
         let out = w.attempt(&["run", "[]", "powershell", "-NoProfile", "-NonInteractive", "-Command", "Get-Clipboard -Raw"]);
         assert!(!token.leaked_into(&out.text()), "E14: the walled code read the clipboard\n{}", out.t.text());
     }

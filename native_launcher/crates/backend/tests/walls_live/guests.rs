@@ -272,7 +272,7 @@ fn probe_policy(root: &DataRoot) -> walls::Policy {
 }
 
 /// What the VM fallback can count on, read without waking the engine.
-fn vm_req(engine: &dyn Engine) -> VmReq {
+pub fn vm_req(engine: &dyn Engine) -> VmReq {
     let state = engine.state();
     VmReq {
         virtualization: !matches!(state, EngineState::Refused { .. }),
@@ -288,7 +288,7 @@ fn live_level(engine: &dyn Engine, root: &DataRoot, force: bool) -> Level {
 }
 
 /// [`live_level`] from what the VM fallback can count on.
-fn level_with(vm: VmReq, root: &DataRoot, force: bool) -> Level {
+pub fn level_with(vm: VmReq, root: &DataRoot, force: bool) -> Level {
     let os = Os::host().expect("walls-live: Ducky has walls on this OS");
     let native = if force {
         Err("forced to the VM by DUCKY_SANDBOX_WALLS=vm".to_string())

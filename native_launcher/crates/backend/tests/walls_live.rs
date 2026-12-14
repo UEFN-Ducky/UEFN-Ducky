@@ -30,6 +30,8 @@
 //! | `caps` | `walls_live/resources.rs` | budgets and watchdog; `caps::net` connection loops |
 //! | `speed` | `walls_live/speed.rs` | launch speed with the walls on |
 
+#[path = "walls_live/can.rs"]
+mod can;
 #[path = "walls_live/support.rs"]
 mod support;
 #[path = "walls_live/isolation.rs"]
