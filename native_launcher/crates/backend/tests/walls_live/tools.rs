@@ -1163,7 +1163,7 @@ fn shared_sh(rt: &tokio::runtime::Runtime) {
     let got = rt.block_on(runtimes::setup_pinned("sh"));
     let site = list.first().map_or("", |spec| spec.url);
     let Some(sh) = runtimes::walled_sh().filter(|_| got["ok"] == true) else {
-        panic!("{NO_SH} {site}: {}. Put a copy in {} (as <folder>/<file>, e.g. sh-1.39.0/busybox64.exe) to run without the site.", got["error"].as_str().unwrap_or("it did not pass its hash check"), cache.display());
+        panic!("{NO_SH} {site}: {}. Put a copy in {} (as <folder>/<file>, e.g. sh-1.39.0-ducky1/busybox64.exe) to run without the site.", got["error"].as_str().unwrap_or("it did not pass its hash check"), cache.display());
     };
     eprintln!("walls-live: sh downloaded from {site}");
     if let Err(why) = keep_sh(&sh, &base, &cache, &format!("{} pid {} {site}", backend::sandbox::paths::now(), std::process::id())) {

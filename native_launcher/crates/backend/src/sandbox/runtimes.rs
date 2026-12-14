@@ -137,7 +137,10 @@ const ADAPTERS: &[(&str, &[Manifest])] = &[
 /// busybox-w32's `sh`, the POSIX shell of a walled Windows sandbox: Git Bash's msys2 runtime
 /// dies at start inside the walls, busybox-w32 passed 7 of 7 console checks there. Windows
 /// only (macOS and Linux have their own shells), downloaded on first use by
-/// `setup_pinned("sh")`. Unicode builds, hashed 2026-12-13 from the author's versioned files.
+/// `setup_pinned("sh")`. Unicode builds made by Ducky (`.github/workflows/sandbox-sh.yml`) from
+/// rmyorston/busybox-w32 at `5f09fb446adf81d005f0aad9dc47eca19ac3b74c` (FRP-6354) and served
+/// from the Store's public files, the only source; hashed 2026-12-14. The folder is not the
+/// publisher build's `sh-1.39.0`, so a PC that holds that file downloads this one.
 pub const SH: [Manifest; 2] = [
     Manifest {
         name: "sh",
@@ -145,9 +148,9 @@ pub const SH: [Manifest; 2] = [
         os: Os::Windows,
         arch: Arch::X64,
         kind: Kind::File,
-        url: "https://frippery.org/files/busybox/busybox-w64u-FRP-6354-g5f09fb446.exe",
-        sha256: "36b266923fc5765b42f5f981319f39568498fba60b53ccf26e8fc1e575e2a9a9",
-        folder: "sh-1.39.0",
+        url: "https://uefnducky.org/api/v1/files/01a27516-3040-7043-aaa2-6aaf674543bb/content",
+        sha256: "addc086410fd451a3cc2223df5b45215bdbee2637775867246bd2511e5ec4343",
+        folder: SH_FOLDER,
         strip: "",
         check: "busybox64.exe",
     },
@@ -157,19 +160,19 @@ pub const SH: [Manifest; 2] = [
         os: Os::Windows,
         arch: Arch::Arm64,
         kind: Kind::File,
-        url: "https://frippery.org/files/busybox/busybox-w64a-FRP-6354-g5f09fb446.exe",
-        sha256: "ef426a4967f0a4657343242e85c290a8fb3272c6145c230439c587a0a97f9969",
-        folder: "sh-1.39.0",
+        url: "https://uefnducky.org/api/v1/files/01a27516-3657-7eb2-86da-d5aab4ee36d1/content",
+        sha256: "2a25c9ae2c9e557c296e3fb90a967ad88eaebde14d6c4b95f605da0f48ff5619",
+        folder: SH_FOLDER,
         strip: "",
         check: "busybox64.exe",
     },
 ];
-/// Ducky's own copies, tried before a manifest's own `url`: `(that url, the copy's url)`. Only
-/// the walled `sh` has one: its publisher's site refuses a PC after a day's downloads, and
-/// without `sh` a walled sandbox has no bash. A copy is a file in the Store's public storage,
-/// served like the app's own downloads at `https://uefnducky.org/api/v1/files/<id>/content`
-/// (the id is given at upload, so a row is added here once a build is uploaded). Every source
-/// is checked against the manifest's one pinned SHA-256: a copy can never serve other bytes.
+const SH_FOLDER: &str = "sh-1.39.0-ducky1";
+/// Ducky's own copies, tried before a manifest's own `url`: `(that url, the copy's url)`.
+/// Empty: the walled `sh` is Ducky's own build and the Store is its only source, so there is
+/// no publisher link to mirror. A copy is a file in the Store's public storage, served at
+/// `https://uefnducky.org/api/v1/files/<id>/content`. Every source is checked against the
+/// manifest's one pinned SHA-256: a copy can never serve other bytes.
 const STORE_FIRST: &[(&str, &str)] = &[];
 
 /// Where `spec`'s download is tried, in order: Ducky's own copies from `table`, then its `url`.
@@ -209,7 +212,7 @@ where
 
 /// For the app's third-party notices: busybox-w32's licence and the source of this exact build.
 pub const SH_LICENSE: &str = "GPL-2.0-only";
-pub const SH_SOURCE: &str = "https://frippery.org/files/busybox/busybox-w32-FRP-6354-g5f09fb446.tgz";
+pub const SH_SOURCE: &str = "https://uefnducky.org/api/v1/files/01a27516-3cb7-7843-977c-60440e4da6c1/content";
 
 #[allow(clippy::disallowed_methods)] // called in spawn_blocking
 fn sha256_of(file: &Path) -> Option<String> {
@@ -980,8 +983,12 @@ mod tests {
         assert_eq!(list.len(), 2);
         for spec in list {
             assert!(pinned(spec) && spec.kind == Kind::File && spec.os == Os::Windows && spec.check == "busybox64.exe", "{spec:?}");
-            assert!(spec.url.starts_with("https://frippery.org/files/busybox/") && spec.url.contains("FRP-6354"), "{}", spec.url);
+            assert!(store_file(spec.url), "{}", spec.url);
+            assert_eq!(spec.folder, SH_FOLDER);
+            assert_ne!(spec.folder, "sh-1.39.0", "the publisher build's folder is never reused");
         }
+        assert_ne!(list[0].url, list[1].url);
+        assert!(store_file(SH_SOURCE) && SH.iter().all(|spec| spec.url != SH_SOURCE));
         assert!(list.iter().any(|spec| spec.arch == Arch::X64) && list.iter().any(|spec| spec.arch == Arch::Arm64));
         assert_ne!(list[0].sha256, list[1].sha256);
         let dir = scratch();
@@ -993,6 +1000,12 @@ mod tests {
         }
         assert_eq!((SH_LICENSE, SH_SOURCE.starts_with("https://")), ("GPL-2.0-only", true));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A file on the Store's public files route, with no query, user or fragment (no token).
+    fn store_file(url: &str) -> bool {
+        let id = url.strip_prefix("https://uefnducky.org/api/v1/files/").and_then(|rest| rest.strip_suffix("/content"));
+        id.is_some_and(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
     }
 
     /// sha256("x")
@@ -1073,17 +1086,15 @@ mod tests {
         let table = [(SH[0].url, STORE), ("https://example.test/other", "https://uefnducky.org/api/v1/files/f2/content")];
         assert_eq!(sources_in(&table, &SH[0]), [STORE, SH[0].url]);
         assert_eq!(sources_in(&table, &SH[1]), [SH[1].url], "another CPU's copy is never taken");
-        // The shipped table: copies for the shell only, on the Store's public files route, no query (no token).
-        for (of, copy) in STORE_FIRST {
-            assert!(SH.iter().any(|spec| spec.url == *of), "{of} is not a walled shell build");
-            assert!(copy.starts_with("https://uefnducky.org/api/v1/files/") && copy.ends_with("/content") && !copy.contains(['?', '@', '#']), "{copy}");
+        // The shipped table is empty: the shell's own link is the Store, nothing is mirrored.
+        assert!(STORE_FIRST.is_empty());
+        for spec in &SH {
+            assert!(store_file(spec.url) && !spec.url.contains(['?', '@', '#']), "{}", spec.url);
+            assert_eq!(sources_in(STORE_FIRST, spec), [spec.url], "one source");
         }
         // node, uv, git and every other runtime keep their one publisher source.
         for spec in manifests().filter(|spec| spec.name != "sh") {
             assert_eq!(sources_in(STORE_FIRST, spec), [spec.url], "{}", spec.name);
-        }
-        for spec in &SH {
-            assert_eq!(sources_in(STORE_FIRST, spec).last(), Some(&spec.url), "the publisher is always the last source");
         }
     }
 
