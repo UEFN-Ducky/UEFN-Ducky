@@ -4,7 +4,7 @@ description: "UEFN-Ducky control panel — setup, IDE hookup, Skills studio, cha
 license: Ducky Source-Available License v1.0
 metadata:
   label: UEFN Ducky
-  version: 47
+  version: 48
   managed_by: uefn-ducky
   author: UEFN-Ducky
   copyright: Copyright 2026 UEFN-Ducky
@@ -122,6 +122,8 @@ Before a plan of more than a few steps, a team plan, or fix steps after a failed
 test: load `skill_read_subskill("ducky", "planning")`. It has the step format
 (Why, Files, Do, Watch out, Tests, Done when, Example), what to schedule first
 (a thin live run, a compile check on every target, what the machines support),
+how to keep outside sites from blocking the PC (one shared download cache, our
+own mirror for pinned files),
 and the plan tools' traps (`body_markdown` and `after` replace).
 
 ### Team plans

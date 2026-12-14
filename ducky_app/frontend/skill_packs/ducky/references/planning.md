@@ -113,6 +113,50 @@ These are the mistakes that cost whole rounds. Plan for them at the start.
 9. **A discovery round is named as one.** When a test round is expected to find defects,
    say so, pin its revision, and plan the next round; do not call it final testing.
 
+## Outside sites and downloads: never get the PC blocked
+
+A site that sees the same file fetched dozens of times from one address blocks that
+address. Then every test that needs the file stops, the person's own browser is blocked
+too, and nobody on the team can fix it. It happened: about 50 downloads of one small
+binary, one per test case with a fresh data folder, and the site answered 403 for days.
+
+Before the plan has any step that downloads, the plan has these:
+
+1. **List every outside download** the product or its tests make: the URL, the size, who
+   hosts it (a company's CDN, a project's release page, one person's website), and how
+   often a full test round would fetch it. Put the list in the plan's description.
+2. **One download per machine, ever.** Tests share ONE cache folder outside the per-test
+   data folders. A case copies from the cache; only a miss downloads, and the download is
+   logged (one line per download) so a round can assert "at most 1".
+3. **Our own mirror first for anything we pin.** A third-party binary the product pins by
+   hash is hosted on our own storage, tried first, with the original site as the fallback.
+   The pinned hash decides either way. Small personal or project sites are never the only
+   source. Uploading the copy is the person's decision: ask once, early, with the licence
+   named (some licences need a notice or the source offered beside the copy).
+4. **Count before you run.** A step that runs N cases says how many requests each outside
+   host will get. More than a handful to one host in an hour: fix the test first.
+5. **Parallel seats share the budget.** Five seats each "downloading once" are five
+   downloads from one address. One seat fetches; the others read the cache.
+6. **CI is not a loophole.** CI machines share addresses with thousands of other users
+   and are blocked or rate-limited sooner. Cache downloads in CI too (the CI cache, or an
+   artifact from one job).
+7. **Rate limits on APIs count the same way.** Package registries, GitHub's API, model
+   providers and image hosts all limit per address or per token. Plan retries with a wait
+   that grows, never a tight loop, and never a retry storm from many seats at once.
+8. **A refused download fails in one clear line** that names the site, the status, and
+   where a person can put a copy by hand. It never falls back to a different, unpinned
+   source.
+
+When a block has already happened:
+
+- Stop every step that would hit the site again; more requests extend the block.
+- Never route around it (a proxy, a VPN, another agent's address, a spoofed client).
+  That is evading the site's decision and can get the person's address banned for good.
+- Tell the person plainly, once: which site, which files, and the two ways forward: wait
+  for the block to lift, or they fetch the files on another connection and hand them over.
+- Verify any hand-delivered file against the pinned hash before it is used anywhere.
+- Add the missing cache and mirror as fix steps so it cannot happen a second time.
+
 ## Fewer reruns
 
 A rerun of a full test round costs hours and every tester's tokens. Plan so a round runs
