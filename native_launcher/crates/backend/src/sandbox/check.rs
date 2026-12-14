@@ -510,8 +510,9 @@ fn kube_step<E: super::vm::Commands + ?Sized>(engine: &E, owner: &super::vm::Own
         "apiVersion: v1\nkind: Pod\nmetadata:\n  name: {name}\nspec:\n  containers:\n    - name: main\n      image: {IMAGE}\n      command: [\"sleep\", \"30\"]\n"
     );
     std::fs::write(&path, pod).map_err(|e| Failed::new(format!("could not write the kube file: {e}"), KUBE_FIX))?;
-    let Some(guest) = super::vm::paths::machine_path(&path.to_string_lossy()) else {
-        return Err(Failed::new("the kube file has no path in Ducky's Linux VM", KUBE_FIX));
+    // Podman's client opens the file itself: the path where the client runs, not the machine's.
+    let Some(guest) = super::vm::paths::client_path(&path.to_string_lossy()) else {
+        return Err(Failed::new("Podman can't be given the kube file's path", KUBE_FIX));
     };
     let played = podman(engine, owner, &["kube", "play", "--replace", guest.as_str()], JOB_LIMIT);
     let _ = podman(engine, owner, &["kube", "down", guest.as_str()], JOB_LIMIT);

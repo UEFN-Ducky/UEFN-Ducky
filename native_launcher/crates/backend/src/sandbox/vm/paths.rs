@@ -15,6 +15,16 @@ pub fn machine_path(host: &str) -> Option<String> {
     machine_path_from(host, &root.to_string_lossy()).filter(|path| path.starts_with(MACHINE_ROOT)).or_else(|| machine_path_from(host, &crate::sandbox::paths::norm(&root).to_string_lossy()))
 }
 
+/// A file Podman's CLIENT opens itself and sends to the engine (`kube play <file>`,
+/// `kube down <file>`, a build's context and Containerfile): the path where the client runs.
+/// That is the PC on Windows (`podman.exe`) and Linux, so the PC's own path, never
+/// [`machine_path`]: `podman.exe` answered "open /mnt/c/…: The system cannot find the path
+/// specified". On macOS the client runs inside the Lima machine (`limactl shell … podman`),
+/// where a Mac path is spelled the same. None for a path [`machine_path`] has none for.
+pub fn client_path(host: &str) -> Option<String> {
+    machine_path_from(host, "").map(|_| host.to_string())
+}
+
 /// [`machine_path`] with the sandboxes root passed in.
 pub fn machine_path_from(host: &str, root: &str) -> Option<String> {
     if host.starts_with('/') {
@@ -38,7 +48,22 @@ pub fn machine_path_from(host: &str, root: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{machine_path, machine_path_from, MACHINE_ROOT};
+    use super::{client_path, machine_path, machine_path_from, MACHINE_ROOT};
+
+    #[test]
+    fn a_file_the_client_opens_keeps_the_path_of_where_the_client_runs() {
+        // Windows: podman.exe on the PC. Never a path of the machine, inside Ducky's folder or not.
+        for pc in [r"C:\Users\Ada\AppData\Local\UEFN-Ducky\kube-checked\ab12-00.yaml", &format!(r"{ROOT}\chat-1\work\app")] {
+            assert_eq!(client_path(pc).as_deref(), Some(pc));
+        }
+        // Linux: the PC's own podman. macOS: podman in the Lima machine, same spelling.
+        for unix in ["/home/me/.local/share/UEFN-Ducky/kube-checked/a.yaml", "/Users/me/Library/Application Support/UEFN-Ducky/kube-checked/a.yaml"] {
+            assert_eq!(client_path(unix).as_deref(), Some(unix));
+        }
+        for none in [r"\\server\share\x", "//server/share", "C:rel", ""] {
+            assert_eq!(client_path(none), None, "{none}");
+        }
+    }
 
     const ROOT: &str = r"C:\Users\Ada Lovelace\AppData\Local\UEFN-Ducky\sandboxes";
 

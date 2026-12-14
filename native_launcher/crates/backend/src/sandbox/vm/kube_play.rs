@@ -18,7 +18,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use super::build::short;
-use super::paths::machine_path;
+use super::paths::client_path;
 use super::{Commands, JobSpec, OperationKey, OwnerKey, VmError};
 use crate::sandbox::kube_check::{check_kube, prefix};
 use crate::sandbox::paths;
@@ -156,8 +156,11 @@ fn podman<E: Commands + ?Sized>(engine: &E, owner: &OwnerKey, args: &[&str], tim
     }
 }
 
-fn guest(path: &Path) -> Result<String, String> {
-    machine_path(&path.to_string_lossy()).ok_or_else(|| format!("The checked copy has no path in the Linux machine: {}", path.display()))
+/// The checked copy as `podman kube play` / `kube down` is given it. Podman's client opens
+/// the file itself and sends its text to the engine, so this is the path where the client
+/// runs (`client_path`), and no folder of the PC has to be mounted in the machine for it.
+fn played(copy: &Path) -> Result<String, String> {
+    client_path(&copy.to_string_lossy()).ok_or_else(|| format!("Podman can't be given the checked copy: {}", copy.display()))
 }
 
 /// `sandbox_kube_apply(file)`. `probe` tries a host port once (`port_answers` in the app).
@@ -178,7 +181,7 @@ pub fn sandbox_kube_apply<E: Commands + ?Sized>(
     if podman(engine, owner, &["network", "exists", &net], STEP_TIMEOUT)? != 0 {
         podman(engine, owner, &["network", "create", &net], STEP_TIMEOUT)?;
     }
-    podman(engine, owner, &["kube", "play", "--replace", "--network", &net, &guest(&copy)?], PLAY_TIMEOUT)?;
+    podman(engine, owner, &["kube", "play", "--replace", "--network", &net, &played(&copy)?], PLAY_TIMEOUT)?;
     let (pods, ports) = pods_and_ports(&checked);
     let (open, silent): (Vec<u16>, Vec<u16>) = ports.into_iter().partition(|p| probe(*p));
     Ok(json!({
@@ -194,7 +197,7 @@ pub fn sandbox_kube_apply<E: Commands + ?Sized>(
 /// `kube down` on a checked copy, then the copy goes. Claims stay.
 fn down<E: Commands + ?Sized>(engine: &E, owner: &OwnerKey, copy: &Path) -> Result<Value, String> {
     let checked_text = std::fs::read_to_string(copy).map_err(|e| e.to_string())?;
-    podman(engine, owner, &["kube", "down", &guest(copy)?], STEP_TIMEOUT)?;
+    podman(engine, owner, &["kube", "down", &played(copy)?], STEP_TIMEOUT)?;
     let _ = std::fs::remove_file(copy);
     // The copy is a multi-document file of JSON documents: read it back the same way.
     let docs: Vec<Value> = checked_text.split("\n---\n").filter_map(|d| serde_json::from_str(d.trim()).ok()).collect();
@@ -290,12 +293,33 @@ kind: Deployment\nmetadata:\n  name: web\nspec:\n  template:\n    spec:\n      c
         let jobs = vm.jobs();
         assert_eq!(jobs[0], ["network", "exists", net.as_str()]);
         assert_eq!(jobs[1], ["network", "create", net.as_str()]);
-        assert_eq!(jobs[2], ["kube", "play", "--replace", "--network", net.as_str(), machine_path(&copy.to_string_lossy()).unwrap().as_str()]);
+        // The client opens the file: it gets the copy's own path on this PC, on every OS.
+        assert_eq!(jobs[2], ["kube", "play", "--replace", "--network", net.as_str(), copy.to_string_lossy().as_ref()]);
+        assert!(Path::new(&jobs[2][5]).is_file(), "the program that is given the path can open it");
+        assert!(!jobs[2][5].starts_with("/mnt/") && !jobs[2][5].starts_with("/ducky/"), "{}", jobs[2][5]);
         assert_eq!(answer["pods"], json!([format!("{p}web-pod")]));
         assert_eq!(answer["network"], net);
         assert!(answer["note"].as_str().unwrap().contains("sandbox_k8s_start"));
         let played = std::fs::read_to_string(&copy).unwrap();
         assert!(played.contains("\"hostIP\":\"127.0.0.1\"") && played.contains(&format!("{p}orders")));
+    }
+
+    #[test]
+    fn what_podman_is_given_is_the_checked_copy_never_the_persons_file() {
+        let s = setup(WEB);
+        let vm = Vm::default();
+        let original = s.sandbox.join("work").join("kube").join("web.yaml");
+        sandbox_kube_apply(&vm, &s.owner, &s.sandbox, &s.runtime, "kube/web.yaml", &|_| true).unwrap();
+        let given = PathBuf::from(&vm.jobs()[2][5]);
+        assert_ne!(paths::norm(&given), paths::norm(&original));
+        assert!(!paths::is_inside(&given, &s.sandbox), "walled code can't change it after the check");
+        let checked = check_kube(&std::fs::read_to_string(&original).unwrap(), &s.sandbox, &s.owner).unwrap();
+        assert_eq!(std::fs::read(&given).unwrap(), play_text(&checked).unwrap().into_bytes(), "byte for byte the checked text");
+        assert_ne!(std::fs::read(&given).unwrap(), std::fs::read(&original).unwrap());
+        // The file changed after the apply: delete still downs the copy that ran.
+        std::fs::write(&original, "kind: Pod\nmetadata:\n  name: other\nspec:\n  containers: []\n").unwrap();
+        sandbox_kube_delete(&vm, &s.owner, &s.sandbox, &s.runtime, "kube/web.yaml").unwrap();
+        assert_eq!(vm.jobs().last().unwrap(), &["kube", "down", given.to_string_lossy().as_ref()]);
     }
 
     #[test]
@@ -327,7 +351,7 @@ kind: Deployment\nmetadata:\n  name: web\nspec:\n  template:\n    spec:\n      c
         let vm = Vm::default();
         sandbox_kube_apply(&vm, &s.owner, &s.sandbox, &s.runtime, "kube/web.yaml", &|_| true).unwrap();
         let copy = runtime_file(&s.runtime, &s.owner, &s.sandbox.join("work").join("kube").join("web.yaml"));
-        let guest_copy = machine_path(&copy.to_string_lossy()).unwrap();
+        let guest_copy = copy.to_string_lossy().into_owned();
         let answer = sandbox_kube_delete(&vm, &s.owner, &s.sandbox, &s.runtime, "kube/web.yaml").unwrap();
         let p = prefix(&s.owner);
         assert_eq!(vm.jobs().last().unwrap(), &["kube", "down", guest_copy.as_str()], "no --force: claims stay");

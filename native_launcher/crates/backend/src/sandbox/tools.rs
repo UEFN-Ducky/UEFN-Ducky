@@ -783,7 +783,8 @@ async fn sandbox_image_build(args: Value, who: Value) -> Value {
     let asked = args.clone();
     let out = tokio::task::spawn_blocking(move || {
         let engine = super::vm::production();
-        let to_box = |p: &std::path::Path| super::vm::paths::machine_path(&p.to_string_lossy());
+        // The context and Containerfile are read by Podman's client, which packs and sends them.
+        let to_box = |p: &std::path::Path| super::vm::paths::client_path(&p.to_string_lossy());
         builds::image_build(engine.as_deref(), &agent_actions::owner(&me), &me.chat, &asked, &to_box, &bases_ok)
     })
     .await;
