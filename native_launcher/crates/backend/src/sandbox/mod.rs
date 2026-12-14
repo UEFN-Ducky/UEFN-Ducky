@@ -426,6 +426,13 @@ pub const NO_WALLED_SH: &str = "Inside the sandbox walls on Windows a bash comma
 pub const TRACE_WAITS: &str = "trace=true needs a run that is waited for: leave background off.";
 /// A traced run whose walls wrote no report.
 pub const NO_REPORT: &str = "The walls wrote no denial report for this run.";
+/// A traced run that hit its time limit: the limit also covers reading the recording.
+pub const TRACE_SLOW: &str = "The time limit covers the command and the reading of its trace. Windows records the whole PC while the command runs, and reading that takes seconds, up to a minute on a busy PC: run it again with a longer timeout_s, or without trace.";
+
+/// A traced run that did not end in time: the plain time-out, saying the trace may be why.
+fn traced_timeout() -> Value {
+    json!({"ok": false, "error": "command timed out", "output_tail": "", "hint": TRACE_SLOW})
+}
 
 /// A command asked for in bash whose terminal came up as PowerShell inside Windows' native
 /// walls (no `sh`: its download failed): the refusal. It is never run in the other shell.
@@ -517,7 +524,7 @@ async fn traced_run(conv_id: &str, sandbox: &Path, command: &str, shell: &str, t
     let ended = tokio::time::timeout(Duration::from_secs_f64(timeout), child.wait_with_output()).await;
     drop(walled);
     let mut answer = match ended {
-        Err(_) => json!({"ok": false, "error": "command timed out", "output_tail": ""}),
+        Err(_) => traced_timeout(),
         Ok(Err(error)) => fail(format!("The traced run could not be waited for: {error}")),
         Ok(Ok(out)) => {
             let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -1828,6 +1835,11 @@ mod tests {
         let body = body_of("async fn traced_run(");
         assert!(body.contains("trace: true") && body.contains("rules::DENIALS_ENV") && body.contains("walls::denials::add_to_answer(fields, Some(&found))"), "{body}");
         assert!(body.contains("NO_REPORT"), "no report is said, never an empty list alone");
+        // A time-out says the trace may be what ran out of time, and stays a time-out.
+        assert!(body.contains("Err(_) => traced_timeout()"), "{body}");
+        let late = traced_timeout();
+        assert_eq!(late["error"], "command timed out");
+        assert!(late["hint"].as_str().unwrap().contains("reading of its trace") && late["hint"].as_str().unwrap().contains("timeout_s"), "{late}");
         // The report MXC stamped with its run id is the one read; other runs' reports are not.
         let dir = std::env::temp_dir().join(format!("ducky-trace-{}-{}", std::process::id(), paths::now() as u64));
         let logs = dir.join("logs");

@@ -12,6 +12,11 @@ mxc-sdk = { path = "vendor/mxc-sdk" }
 edition = "2021"
 publish = false
 
+# Debug and test builds: MXC optimized. Unoptimized, reading one traced run's recording
+# (sandbox_run trace=true on Windows) takes about a minute instead of seconds.
+[profile.dev.package.mxc-sdk]
+opt-level = 3
+
 [profile.release]
 lto = true
 opt-level = "s"
