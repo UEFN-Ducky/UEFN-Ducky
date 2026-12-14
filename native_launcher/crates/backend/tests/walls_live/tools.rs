@@ -313,9 +313,14 @@ fn c07_worktree_flow(s: &Sbx) -> Case {
     Ok(())
 }
 
+/// One https request; its last output is the status. The body goes to a file in `work`, not
+/// `-o /dev/null`: walled bash on Windows is busybox `sh` (S3.3b), which hands Windows'
+/// `curl.exe` that path as it is, and curl then fails writing it (exit 23) after a 200.
+const CURL_HTTPS: &str = "curl -fsS -o walls-live-curl.out -w '%{http_code}' https://example.com";
+
 fn c08_https(s: &Sbx) -> Case {
     s.need(&["curl"])?;
-    let curl = s.run("curl -fsS -o /dev/null -w '%{http_code}' https://example.com", 120);
+    let curl = s.run(CURL_HTTPS, 120);
     if loopback_outcome(&curl, cfg!(windows)).unwrap_or_else(|why| panic!("curl: {why}")) {
         assert!(text(&curl).contains("200"), "curl: {curl}");
     }
@@ -417,13 +422,15 @@ fn c12_mcp(s: &Sbx) -> Case {
     s.run_ok(&format!("{py} -m venv c12/.venv"), 300);
     fs::write(s.work.join("c12/server.py"), MCP_SERVER).unwrap();
     let interpreter = s.work.join(if cfg!(windows) { "c12/.venv/Scripts/python.exe" } else { "c12/.venv/bin/python" });
-    let out = s.call("mcp", json!({"command": interpreter, "args": ["server.py"], "cwd": "c12", "list_tools": true, "timeout_s": 120}));
+    // `cwd` in full: `mcp` takes a relative `command` from `work`, but not a relative `cwd`.
+    let out = s.call("mcp", json!({"command": interpreter, "args": ["server.py"], "cwd": s.work.join("c12"), "list_tools": true, "timeout_s": 120}));
     let tools: Vec<&str> = out["tools"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     assert!(tools.contains(&"walls_live_echo"), "the server's tools were not listed: {out}");
     Ok(())
 }
 
 fn c13_odd_path(s: &Sbx) -> Case {
+    s.need(&["git"])?;
     let path = s.dir.to_string_lossy().into_owned();
     assert!(path.contains(' ') && path.contains('ü'), "the sandbox is not under the odd folder: {path}");
     let out = s.run_ok(&format!("echo walls-live-c13 > f.txt && cat f.txt && git init -q c13 && cd c13 && echo x > x && git add x && git {ID} commit -qm odd && git log --oneline"), 120);
@@ -483,7 +490,7 @@ fn c16_loopback(s: &Sbx) -> Case {
     s.run_ok("cargo new c16 --vcs none && echo 'itoa = \"1\"' >> c16/Cargo.toml", 300);
     let fetch = s.run("cd c16 && cargo fetch", 600);
     loopback_outcome(&fetch, true).unwrap_or_else(|why| panic!("cargo fetch: {why}"));
-    let curl = s.run("curl -fsS -o /dev/null -w '%{http_code}' https://example.com", 120);
+    let curl = s.run(CURL_HTTPS, 120);
     if loopback_outcome(&curl, true).unwrap_or_else(|why| panic!("curl: {why}")) {
         assert!(text(&curl).contains("200"), "curl: {curl}");
     }
@@ -754,6 +761,16 @@ impl Sbx {
         fs::write(app.join("recent_projects.json"), known.to_string()).unwrap();
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         let backend_api = rt.block_on(async { Api::new(Arc::new(store::http::Repos::new(app.clone())), api::methods()) });
+        // The app imports the known projects when it starts; until then `worktree` refuses
+        // every repo ("projects are not imported yet").
+        rt.block_on(async {
+            let db = backend_api.repos.store().await.expect("the child's store");
+            backend::store::importers::ensure(db, &app, "projects").await.expect("import the known projects");
+        });
+        // As the app does when its backend starts: connects the walls to the launchers. Without
+        // it runs, programs and terminals start with no walls at all. Inside the runtime, so
+        // its background part (saved budgets, the dashboard's reads) starts too.
+        rt.block_on(async { backend::sandbox::start_up(&backend_api) });
         let conv: String = format!("walls-live-{name}").chars().take(80).collect();
         // The agent tools reach the backend through the installed app; this chat allows
         // sandbox work, as "Allow sandbox" would, so no card waits for a person.
@@ -936,6 +953,40 @@ impl Drop for Worktree {
             let _ = Command::new("git").arg("-C").arg(&self.repo).args(["worktree", "remove", "--force"]).arg(&self.path).output();
         }
     }
+}
+
+// ── this test binary as Ducky's own program ─────────────────────────────────
+
+/// Runs before libtest's `main`. The product starts every walled command as
+/// `<its own program> sandbox-exec -- …` (`wrapper::this_exe`, and the copy the helper puts
+/// inside the walls), and in a child that program is this test binary: libtest would read
+/// the words as test filters. Such a start runs the product's helper and exits with its
+/// code, as `Ducky-Backend`'s own `main` does.
+#[used]
+#[cfg_attr(windows, unsafe(link_section = ".CRT$XCU"))]
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+#[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
+static HELPER_START: extern "C" fn() = helper_start;
+
+extern "C" fn helper_start() {
+    let args = early_args();
+    if let Some(rest) = helper_words(&args) {
+        std::process::exit(i32::from(backend::sandbox::walls::helper::exec_main(rest)));
+    }
+}
+
+/// This process's arguments, readable before `main` (on Linux std fills its own later).
+fn early_args() -> Vec<String> {
+    if cfg!(target_os = "linux") {
+        let raw = fs::read("/proc/self/cmdline").unwrap_or_default();
+        return raw.split(|b| *b == 0).map(|w| String::from_utf8_lossy(w).into_owned()).collect();
+    }
+    std::env::args_os().map(|w| w.to_string_lossy().into_owned()).collect()
+}
+
+/// The helper's own words when `args` is a `sandbox-exec` start, else `None` (a test run).
+fn helper_words(args: &[String]) -> Option<&[String]> {
+    (args.get(1).map(String::as_str) == Some(backend::sandbox::walls::wrapper::HELPER)).then(|| &args[2..])
 }
 
 /// Tells the parent a killed phase is ready, then waits to be killed.
@@ -1287,6 +1338,20 @@ mod plain {
         assert!(verdict(&transcript(Some(101), false, one)).unwrap_err().contains("failed"));
         // A failed child that printed a skip line is still a failure.
         assert!(verdict(&transcript(Some(101), false, &skipped)).is_err());
+    }
+
+    #[test]
+    fn only_a_sandbox_exec_start_is_the_helper() {
+        let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(helper_words(&words(&["t.exe", "sandbox-exec", "--", "sh", "-c", "x"])), Some(&words(&["--", "sh", "-c", "x"])[..]));
+        assert_eq!(helper_words(&words(&["t.exe", "sandbox-exec", "--reset", "--", "sh"])).map(|w| w[0].as_str()), Some("--reset"));
+        // A test run, also one filtering on the word, is never the helper.
+        for run in [&["t.exe"][..], &["t.exe", "--ignored", "sandbox-exec"], &["t.exe", "tools::c"], &[]] {
+            assert_eq!(helper_words(&words(run)), None, "{run:?}");
+        }
+        // The child holds the backend's hooks: a source check, since connecting is per process.
+        let me = include_str!("tools.rs");
+        assert!(me.contains("backend::sandbox::start_up(&backend_api)"), "Sbx::open must connect the walls");
     }
 
     #[test]
