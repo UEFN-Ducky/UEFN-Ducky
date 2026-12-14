@@ -273,8 +273,9 @@ fn production_probe(id: &str, ctx: &Ctx) -> Option<Result<String, Failed>> {
 }
 
 fn walls_step() -> Result<String, Failed> {
-    use super::walls::level::{level, Level};
-    match level() {
+    use super::walls::level::{recheck, Level};
+    // The person asked: measured now, whatever the back-off of a PC without walls says.
+    match recheck() {
         Level::Native(backend) => Ok(format!("native ({backend})")),
         Level::Vm => Ok("Ducky's Linux VM holds the walls".into()),
         other => Err(Failed::new("no walls", other.why().unwrap_or_default())),

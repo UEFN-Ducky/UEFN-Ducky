@@ -868,7 +868,7 @@ fn report_level() {
         if let level::Level::Missing(why) = &m.level {
             let expected = match (&m.probe, &m.self_test) {
                 (Err(e), _) => level::probe_fix(m.os, e),
-                (Ok(()), Err(e)) => level::self_test_fix(e),
+                (Ok(()), Err(e)) => level::start_fix(m.os, e),
                 (Ok(()), Ok(())) => unreachable!("both passed"),
             };
             assert_eq!(why, &expected, "Missing carries the fix for what failed");

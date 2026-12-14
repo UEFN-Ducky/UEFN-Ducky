@@ -625,7 +625,13 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
                 Err(error) => refusal("forbidden", error, None),
             },
             // `builtin` is only reached by a local caller, and the name is no agent tool.
-            "walls_allow_apparmor" => tokio::task::spawn_blocking(|| apparmor_answer(true, crate::sandbox::apparmor::allow))
+            "walls_allow_apparmor" => tokio::task::spawn_blocking(|| {
+                let out = apparmor_answer(true, crate::sandbox::apparmor::allow);
+                if out["ok"] == true {
+                    level::recheck(); // the fix counts now, not when the back-off ends
+                }
+                out
+            })
                 .await
                 .unwrap_or_else(|error| json!({"ok": false, "error": format!("'{name}' stopped: {error}")})),
             n if n.starts_with("sandbox_change_") => changes_handler(api, name, args).await,
@@ -649,8 +655,8 @@ fn remove_tree(dir: &Path) -> std::io::Result<()> {
 }
 
 /// `walls_allow_apparmor` (S5.4): `{ok, message}` or `{ok: false, error}`. It asks for admin
-/// rights, so only the person's own click on this PC (`this_pc`) runs `allow`. A `Missing`
-/// level is measured again within `level::RECHECK`, so the next sandbox call is walled.
+/// rights, so only the person's own click on this PC (`this_pc`) runs `allow`. The arm then
+/// measures the level again (`level::recheck`), so the next sandbox call is walled.
 fn apparmor_answer(this_pc: bool, allow: impl FnOnce() -> Result<String, String>) -> Value {
     if !this_pc {
         return refusal("forbidden", "Only your own click in Ducky on this PC can allow the AppArmor rule; nothing ran.".into(), None);

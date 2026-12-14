@@ -122,6 +122,17 @@ pub fn self_test_fix(error: &str) -> String {
     format!("The walls did not start: {}.", error.trim().trim_end_matches('.'))
 }
 
+/// The plain sentence before Windows' own reason (an HRESULT). It promises no fix: none is proven.
+pub const WINDOWS_NO_START: &str = "Windows could not start the sandbox walls on this PC.";
+
+/// A failed walled no-op's reason on `os`: Windows' raw code gets a plain sentence first.
+pub fn start_fix(os: Os, error: &str) -> String {
+    match os {
+        Os::Windows => format!("{WINDOWS_NO_START} {}", self_test_fix(error)),
+        _ => self_test_fix(error),
+    }
+}
+
 /// Production builds refuse `off`; debug builds (and tests) allow it.
 pub const PRODUCTION: bool = !cfg!(debug_assertions);
 
@@ -162,7 +173,7 @@ pub fn level_in(
         (Err(e), _) => probe_fix(os, e),
         // A refused user namespace gets Ducky's own words (and the panel's AppArmor button).
         (Ok(()), Err(e)) if os == Os::Linux && super::linux::userns_blocked(e) => super::linux::ALLOW_APPARMOR.to_string(),
-        (Ok(()), Err(e)) => self_test_fix(e),
+        (Ok(()), Err(e)) => start_fix(os, e),
     };
     if vm.holds() {
         Level::Vm
@@ -199,11 +210,28 @@ pub fn add_walls(answer: &mut Value, level: &Level) {
 
 /// A working level, kept for the run: it never changes mid-run (no silent downgrade or upgrade).
 static LEVEL: OnceLock<Level> = OnceLock::new();
-/// The last `Missing` answer and when it was measured.
-static MISSING: Mutex<Option<(Instant, &'static Level)>> = Mutex::new(None);
+/// The last `Missing` answer: when it was measured, when the VM was last looked at, and how
+/// many measures in a row found no walls.
+struct Missed {
+    at: Instant,
+    looked: Instant,
+    level: &'static Level,
+    misses: u32,
+}
+type Last = Mutex<Option<Missed>>;
+static MISSING: Last = Mutex::new(None);
 static VM_CHECK: OnceLock<fn() -> VmReq> = OnceLock::new();
-/// A `Missing` answer is measured again after this, so a loop of sandbox calls stays cheap.
+/// A `Missing` answer is measured again after this, then after twice as long each time, up to
+/// [`RECHECK_MAX`]: on Windows every failed measure leaves an AppContainer profile and two
+/// firewall rules behind (Windows makes them inside the failing call and names them itself,
+/// so Ducky can't remove them), and a PC whose walls are down must not gain one every 5 s.
 pub const RECHECK: Duration = Duration::from_secs(5);
+pub const RECHECK_MAX: Duration = Duration::from_secs(600);
+
+/// The wait after `misses` measures in a row found no walls: `first`, doubling, at most [`RECHECK_MAX`].
+fn backoff(first: Duration, misses: u32) -> Duration {
+    first.saturating_mul(1u32 << misses.saturating_sub(1).min(16)).min(RECHECK_MAX)
+}
 
 /// S6.4 plugs in its VM readiness check here; until then the VM never counts as ready.
 pub fn connect_vm(check: fn() -> VmReq) {
@@ -212,36 +240,57 @@ pub fn connect_vm(check: fn() -> VmReq) {
 
 /// This machine's level. Blocks: call from `spawn_blocking` ([`level_async`]).
 pub fn level() -> &'static Level {
-    level_with(&LEVEL, &MISSING, &measure, RECHECK)
+    level_with(&LEVEL, &MISSING, &measure, &vm_ready, RECHECK, Instant::now())
 }
 
-/// A working answer once and for good; `Missing` measured again after `recheck`. The lock is
-/// held while measuring, so two callers never measure at once.
+/// [`level`] measured now, whatever the back-off says: the person asked (the tab's check, a
+/// fix they just applied). Blocks like [`level`].
+pub fn recheck() -> &'static Level {
+    level_with(&LEVEL, &MISSING, &measure, &vm_ready, Duration::ZERO, Instant::now())
+}
+
+fn vm_ready() -> bool {
+    VM_CHECK.get().is_some_and(|check| check().holds())
+}
+
+/// A working answer once and for good; `Missing` measured again after [`backoff`] from
+/// `recheck`. Inside the back-off the VM is still looked at every `recheck` (`vm_ready`, no
+/// walled start), so a VM set up meanwhile counts at once. The lock is held while measuring,
+/// so two callers never measure at once.
 fn level_with(
     working: &'static OnceLock<Level>,
-    missing: &Mutex<Option<(Instant, &'static Level)>>,
+    missing: &Last,
     measure: &dyn Fn() -> Level,
+    vm_ready: &dyn Fn() -> bool,
     recheck: Duration,
+    now: Instant,
 ) -> &'static Level {
     if let Some(level) = working.get() {
         return level;
     }
     let mut last = missing.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((at, level)) = *last {
-        if at.elapsed() < recheck {
-            return level;
+    if let Some(missed) = last.as_mut() {
+        if now.saturating_duration_since(missed.at) < backoff(recheck, missed.misses) {
+            let due = now.saturating_duration_since(missed.looked) >= recheck;
+            if due {
+                missed.looked = now;
+            }
+            if !(due && vm_ready()) {
+                return missed.level;
+            }
         }
     }
-    let now = measure();
-    if !matches!(now, Level::Missing(_)) {
-        return working.get_or_init(|| now);
+    let got = measure();
+    if !matches!(got, Level::Missing(_)) {
+        return working.get_or_init(|| got);
     }
     // ponytail: leaked only when the fix's text changes, so a few small strings per run at most.
-    let level: &'static Level = match *last {
-        Some((_, old)) if *old == now => old,
-        _ => Box::leak(Box::new(now)),
+    let level: &'static Level = match last.as_ref() {
+        Some(missed) if *missed.level == got => missed.level,
+        _ => Box::leak(Box::new(got)),
     };
-    *last = Some((Instant::now(), level));
+    let misses = last.as_ref().map_or(1, |missed| missed.misses.saturating_add(1));
+    *last = Some(Missed { at: now, looked: now, level, misses });
     level
 }
 
@@ -495,43 +544,83 @@ mod tests {
     #[test]
     fn a_pc_that_gets_its_vm_later_stops_being_missing() {
         static WORKING: OnceLock<Level> = OnceLock::new();
-        static LAST: Mutex<Option<(Instant, &'static Level)>> = Mutex::new(None);
+        static LAST: Last = Mutex::new(None);
         let checks = std::sync::atomic::AtomicUsize::new(0);
         // The connected VM check: not installed at first, ready on the second look.
         let measure = || {
             let vm = if checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 { VmReq::default() } else { vm_ready() };
             level_in(true, Os::Windows, &err("MXC: unsupported"), &OK, &vm, None)
         };
-        assert!(matches!(level_with(&WORKING, &LAST, &measure, Duration::ZERO), Level::Missing(_)));
-        assert_eq!(level_with(&WORKING, &LAST, &measure, Duration::ZERO), &Level::Vm);
-        assert_eq!(level_with(&WORKING, &LAST, &measure, Duration::ZERO), &Level::Vm);
+        let call = || level_with(&WORKING, &LAST, &measure, &|| false, Duration::ZERO, Instant::now());
+        assert!(matches!(call(), Level::Missing(_)));
+        assert_eq!(call(), &Level::Vm);
+        assert_eq!(call(), &Level::Vm);
         assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 2, "a working level is not measured again");
+    }
+
+    #[test]
+    fn a_pc_without_walls_is_measured_less_and_less_often() {
+        static WORKING: OnceLock<Level> = OnceLock::new();
+        static LAST: Last = Mutex::new(None);
+        let (measures, vm) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicBool::new(false));
+        let measure = || {
+            measures.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if vm.load(std::sync::atomic::Ordering::SeqCst) { Level::Vm } else { Level::Missing(WINDOWS_NO_START.into()) }
+        };
+        let ready = || vm.load(std::sync::atomic::Ordering::SeqCst);
+        let count = || measures.load(std::sync::atomic::Ordering::SeqCst);
+        let start = Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let ask = |seconds: u64| level_with(&WORKING, &LAST, &measure, &ready, RECHECK, at(seconds));
+        // Asked every second for 25 minutes: measured at 0, then 5, 10, 20, 40 … s later, at most every 10 min.
+        let mut measured_at = Vec::new();
+        for second in 0..1500 {
+            let before = count();
+            ask(second);
+            if count() > before {
+                measured_at.push(second);
+            }
+        }
+        assert_eq!(measured_at, [0, 5, 15, 35, 75, 155, 315, 635, 1235]);
+        assert_eq!(backoff(RECHECK, 1), Duration::from_secs(5));
+        assert_eq!(backoff(RECHECK, 4), Duration::from_secs(40));
+        assert_eq!(backoff(RECHECK, 40), RECHECK_MAX);
+        // The person's own recheck (first gap zero) measures at once, inside the back-off.
+        let before = count();
+        level_with(&WORKING, &LAST, &measure, &ready, Duration::ZERO, at(1500));
+        assert_eq!(count(), before + 1);
+        // Still inside the back-off, a VM that became ready is seen at the next look and kept.
+        ask(1501);
+        assert_eq!(count(), before + 1, "no measure: nothing changed");
+        vm.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(ask(1507), &Level::Vm);
+        assert_eq!(count(), before + 2);
     }
 
     #[test]
     fn a_working_level_is_measured_once() {
         static WORKING: OnceLock<Level> = OnceLock::new();
-        static LAST: Mutex<Option<(Instant, &'static Level)>> = Mutex::new(None);
+        static LAST: Last = Mutex::new(None);
         let runs = std::sync::atomic::AtomicUsize::new(0);
         let measure = || {
             runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Level::Native("processcontainer")
         };
         for _ in 0..3 {
-            assert_eq!(level_with(&WORKING, &LAST, &measure, Duration::ZERO), &Level::Native("processcontainer"));
+            assert_eq!(level_with(&WORKING, &LAST, &measure, &|| false, Duration::ZERO, Instant::now()), &Level::Native("processcontainer"));
         }
         assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         // A Missing answer inside the recheck window is not measured again either.
         static WORKING2: OnceLock<Level> = OnceLock::new();
-        static LAST2: Mutex<Option<(Instant, &'static Level)>> = Mutex::new(None);
+        static LAST2: Last = Mutex::new(None);
         let looks = std::sync::atomic::AtomicUsize::new(0);
         let missing = || {
             looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Level::Missing(WINDOWS_FIX.into())
         };
-        let first = level_with(&WORKING2, &LAST2, &missing, Duration::from_secs(3600));
-        let second = level_with(&WORKING2, &LAST2, &missing, Duration::from_secs(3600));
+        let first = level_with(&WORKING2, &LAST2, &missing, &|| false, Duration::from_secs(3600), Instant::now());
+        let second = level_with(&WORKING2, &LAST2, &missing, &|| false, Duration::from_secs(3600), Instant::now());
         assert!(std::ptr::eq(first, second));
         assert_eq!(looks.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
@@ -588,8 +677,13 @@ mod tests {
 
     #[test]
     fn a_failed_self_test_is_missing_not_native() {
-        let got = level_in(true, Os::Windows, &OK, &err("access denied"), &VmReq::default(), None);
+        let got = level_in(true, Os::Mac, &OK, &err("access denied"), &VmReq::default(), None);
         assert_eq!(got, Level::Missing("The walls did not start: access denied.".into()));
+        // Windows' reason is a raw code: one plain sentence first, the code kept, no promised fix.
+        let raw = "sandbox walls: backend_error: CreateProcessSecurityEnvironment failed (HRESULT = 0x8007000A)";
+        let Level::Missing(why) = level_in(true, Os::Windows, &OK, &err(raw), &VmReq::default(), None) else { panic!("never native") };
+        assert_eq!(why, format!("Windows could not start the sandbox walls on this PC. The walls did not start: {raw}."));
+        assert!(!why.to_lowercase().contains("restart"));
         assert_eq!(self_test_fix("timed out."), "The walls did not start: timed out.");
     }
 
