@@ -64,6 +64,28 @@ const SHARED: &str = "WALLS_LIVE_TOOLS_SHARED";
 /// the VM that was set up, or end "unsupported here" with the product's reason (`can`).
 const VM_SUBJECT: [&str; 2] = ["review_a_stack_keeps_the_vm_up", "review_a_vm_left_running_stops"];
 
+/// Cases that run a sandbox as a Linux box: they need a Linux VM on every PC, native walls or
+/// not, so they run in the data folder whose VM was set up whenever `WALLS_LIVE_DATA` names
+/// one. A fresh root of their own has no VM and could only skip.
+const OS_BOX: [&str; 4] = ["os_ubuntu_is_really_ubuntu", "os_choice_keeps_the_work_files", "os_ubuntu_is_still_walled", "os_back_to_this_pc"];
+
+/// `WALLS_LIVE_REQUIRE_VM=1`: this run must have Ducky's Linux VM, so a case that needs it fails
+/// instead of skipping.
+const REQUIRE_VM: &str = "WALLS_LIVE_REQUIRE_VM";
+
+/// The skip for a case that needs the Linux VM, or the failure where the VM is required.
+fn vm_skip(required: bool, why: String) -> Result<Skip, String> {
+    if required {
+        return Err(format!("the Linux VM is required in this run ({REQUIRE_VM}=1): {why}"));
+    }
+    Ok(Skip(why))
+}
+
+/// [`vm_skip`] in a case: the skip, or the case fails with the reason.
+fn needs_vm(why: String) -> Skip {
+    vm_skip(std::env::var(REQUIRE_VM).is_ok_and(|v| v == "1"), why).unwrap_or_else(|failure| panic!("{failure}"))
+}
+
 /// Set in a child: the folder, outside every data root, that keeps the one downloaded walled
 /// `sh` for all cases ([`sh_cache`]).
 const SH_CACHE: &str = "WALLS_LIVE_SH_CACHE";
@@ -859,7 +881,7 @@ impl Sbx {
         assert_eq!(level::chosen_os(&self.conv), id, "the choice was not saved");
         match level::level_for(&self.conv) {
             Level::Vm => Ok(choice),
-            Level::Missing(why) => Err(Skip(format!("needs Ducky's Linux VM: {why}"))),
+            Level::Missing(why) => Err(needs_vm(format!("needs Ducky's Linux VM: {why}"))),
             other => panic!("chose {id}, but the sandbox's level is {other:?}, not the VM box"),
         }
     }
@@ -869,7 +891,7 @@ impl Sbx {
         let out = self.run(command, 1500);
         let why = out["error"].as_str().unwrap_or_default();
         if engine_missing(why) {
-            return Err(no_engine("needs Ducky's Linux VM", why));
+            return Err(needs_vm(no_engine("needs Ducky's Linux VM", why).0));
         }
         assert!(ran_ok(&out), "in the box `{command}` failed: {out}");
         Ok(text(&out))
@@ -1403,6 +1425,12 @@ fn isolated(opts: &Opts, body: fn(&Sbx) -> Case) {
             None => return,
             Some(place) => vm_data = place,
         }
+    } else if OS_BOX.contains(&opts.name) {
+        vm_data = crate::can::vm_data();
+        match &vm_data {
+            Some(data) => eprintln!("walls-live: {}: running against the Linux VM set up in {}", test_path(opts.name), data.display()),
+            None => eprintln!("walls-live: {}: WALLS_LIVE_DATA names no data folder with a Linux VM; the case runs in its own root, where it finds none", test_path(opts.name)),
+        }
     }
     for phase in &opts.phases {
         let mut cmd = child_command(&root, opts, phase.name);
@@ -1686,9 +1714,18 @@ mod plain {
         for name in review {
             assert!(NAMES.contains(&name), "{name} missing");
         }
-        for name in VM_SUBJECT {
-            assert!(NAMES.contains(&name), "{name} is not a case");
+        for name in VM_SUBJECT.iter().chain(&OS_BOX) {
+            assert!(NAMES.contains(name), "{name} is not a case");
         }
+        // Every Ubuntu-box case gets the set-up VM; the one that chooses no OS stays in its own root.
+        let boxed: Vec<&str> = NAMES.iter().copied().filter(|n| n.starts_with("os_") && *n != "os_no_choice_changes_nothing").collect();
+        assert_eq!(boxed.len(), OS_BOX.len());
+        assert!(boxed.iter().all(|n| OS_BOX.contains(n)), "{boxed:?}");
+        assert!(!OS_BOX.iter().any(|n| VM_SUBJECT.contains(n)));
+        // A required VM that is missing is a failure naming the reason; else the skip as before.
+        let failure = vm_skip(true, "needs Ducky's Linux VM: not installed".into()).err().unwrap();
+        assert!(failure.contains("WALLS_LIVE_REQUIRE_VM=1") && failure.contains("needs Ducky's Linux VM: not installed"), "{failure}");
+        assert_eq!(vm_skip(false, "needs Ducky's Linux VM: not installed".into()).ok().unwrap().0, "needs Ducky's Linux VM: not installed");
         // A VM-subject child on a machine with no native walls: Ducky's data and its sandboxes
         // are the set-up folder's, and the child knows.
         let mut cmd = Command::new("walls-live");
