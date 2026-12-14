@@ -1,0 +1,136 @@
+---
+description: "How to write a plan an agent can build from: the step format, team plan shape, what to schedule first, the plan tools' traps, and the planning mistakes that cost whole test rounds"
+metadata:
+  order: 3
+  label: "Planning: write plans that work the first time"
+  default_enabled: false
+  load_condition: "Before ducky_create_plan for work of more than a few steps, before leading a team plan, when adding fix steps after a failed test, or when a plan keeps needing more rounds"
+---
+
+## What a good plan looks like
+
+A plan is a tree: sections (sub plans) holding steps. Every step is ONE outcome that one
+agent finishes in 15 to 30 minutes. A step that says "all", "every" or "end to end" is several
+steps. The step's title is plain words under 80 characters; everything else is in its
+`body_markdown`, written so the agent that builds it never has to ask anyone.
+
+Read the code before you write the plan. Name real files, real functions and line numbers.
+A step written from memory sends its agent searching, or to the wrong place.
+
+## The step format
+
+Use these parts, in this order. Leave a part out only when it truly has nothing to say.
+
+```markdown
+**This step compiles.**            (or: "Does not compile here: macOS code, CI proves it.")
+
+**Why:** the problem in one or two sentences, with the evidence: the test name, file:line
+and the exact message, and where the full result is (an absolute path to the notes or log).
+
+**Files:** exact paths and the functions to change. Say what the step owns.
+
+**Do:**
+1. Numbered, concrete actions. Say which side is wrong (product or test) when you know;
+   when you don't, say "decide which side is wrong, then fix that side" and how to tell.
+2. ...
+
+**Watch out:** only for a real trap (a constant other tests quote, a rule that must not
+be loosened, another seat changing the same folder).
+
+**Tests:** the tests to write, and the exact command to run them.
+
+**Done when:** a check the step's own agent can run with its own tools: a command that
+exits 0 on a commit pushed to main, and what the notes must hold (SHA, cause, counts).
+
+**Example:** one concrete result, e.g. `threads 72 after warm-up, 74 at the end`.
+```
+
+Rules for the parts:
+
+- **Done when** is never something only the person can do (look at a live panel, their own
+  files). That is a person check: ask it with `ducky_ask_user`, or note it and tick.
+- **Why** carries the evidence, not a summary of it. "30 cases fail" is useless; the case
+  name, `tools.rs:822` and the message let the agent start in the right file.
+- Safety rules go in the step that could break them: "an isolation check is never loosened
+  to make a case pass", "never touch the person's own data".
+- Keep a body under about 2,400 characters. Longer evidence stays in the notes file and
+  the step links it.
+
+## A fix step after a failed test
+
+A failed test result is not a to-do for "someone". For each cause in the result:
+
+1. Find the existing fix (a commit already on main, or an open step). Write that down.
+2. No fix exists: add one step, in the section of the seat that owns those files, in the
+   format above. Check the code first so **Why** names the real cause, not the symptom.
+3. Add the new step's id to the `after` of the step that builds the next candidate.
+4. Park the tester's step (`status="pending"`, `after=[the next candidate step]`) so it
+   does not rerun on a revision that cannot pass.
+
+Say plainly what is "fixed on main but unproven" versus "proven": a fix that has not run
+on the machine that failed is unproven.
+
+## Team plan shape
+
+- ONE main plan, in the lead's chat. One section per member, assigned to it, with **Files**
+  (what it owns), **Done when**, **Not yours**, and **Hands over**.
+- Every file has exactly one owner section. A change needed in another seat's files is a
+  separate "Hand-off:" step in the owner's section, with `after`.
+- Say per section whether the seat can compile and run what it writes. A seat writing code
+  for an OS it cannot build on must say in each step what only CI proves.
+- Build steps write code and its tests, commit and push. Test steps run suites. Fix steps
+  come back from test results. The candidate step (build check, then pin and push) waits
+  for every fix step through `after`.
+
+## Schedule these first, not last
+
+These are the mistakes that cost whole rounds. Plan for them at the start.
+
+1. **Run the real thing early.** Unit tests on fixtures pass while the real path fails.
+   For every feature with a live check (a real VM, a real OS wall, a real installer), the
+   first week has ONE thin live case that runs end to end, before the other cases are
+   written on top of its harness. "Test last" is for unit suites, not for the first proof
+   that the harness and the product meet.
+2. **Compile on every target from day one.** If the plan has code for an OS the seats
+   cannot build on, the first section adds a cheap compile-only CI job for that OS and
+   runs it after every push.
+3. **Find out what the machines support before designing for them.** A step that records
+   what each CI runner or target machine has (OS build, virtualization, WSL, time limit,
+   cold build time) comes before the features that depend on it.
+4. **Never download a third-party file once per test.** Tests share one cache; any binary
+   the product pins has our own mirror first. A site that blocks the PC stops every test.
+5. **Two parts, one rule: write the contract test when the rule is written.** If one part
+   refuses what another part sends (a job rule, a permission, a schema), a test that runs
+   the sender's real request through the receiver's real rule exists the same day.
+6. **Test harnesses start the app the way the app starts.** A harness that skips the
+   app's start-up tests nothing: walls not connected, timers not started, prompts with no
+   one to answer. The harness's first case proves the start-up ran.
+7. **Budget the PC.** Compiling seats share one disk and one memory. Cap how many compile
+   at once, give each a private target folder it deletes when done, and stop adding seats
+   when the disk is over 90% full.
+8. **Budget the usage.** Many seats on the largest model hit the weekly limit together and
+   the whole plan stops. Decide the model per section up front and stagger heavy steps.
+9. **A discovery round is named as one.** When a test round is expected to find defects,
+   say so, pin its revision, and plan the next round; do not call it final testing.
+
+## Leading the plan: tool traps
+
+- `body_markdown` REPLACES the notes. To add a result, send the original text plus yours.
+- `after` REPLACES the list. To add one id, resend the whole list.
+- Setting only `status`, `after` or `assignee` is safe on any step. Do not rewrite the body
+  of a step someone else is working on.
+- Adding a step to a finished section reopens it and wakes its seat.
+- Each plan call's reply is large: batch independent calls in one turn, and read a big
+  plan with `ducky_get_plan(section=...)`, never the whole tree.
+- Results live in `.ducky/plans/<plan id>/notes/<step id>.md`. Read the result there; give
+  seats the absolute path to another step's notes.
+- The lead plans and reviews; members build. The lead never messages members: every change
+  goes in the plan. End a waiting turn with one line: `WAITING: <what>`.
+- When a member reports BLOCKED: decide once. A point for whoever can give it (with
+  `after`), or `ducky_ask_user` when only the person can. Never ask the person the same
+  thing twice.
+
+## Reporting to the person
+
+Lead with the outcome. Short sections, plain words. For every claim say whether it is
+proven, and on which machine and revision. Name what is still blocked on them in one line.

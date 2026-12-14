@@ -4,7 +4,7 @@ description: "UEFN-Ducky control panel — setup, IDE hookup, Skills studio, cha
 license: Ducky Source-Available License v1.0
 metadata:
   label: UEFN Ducky
-  version: 44
+  version: 45
   managed_by: uefn-ducky
   author: UEFN-Ducky
   copyright: Copyright 2026 UEFN-Ducky
@@ -117,6 +117,12 @@ Follow the app `PLAN_PROTOCOL` (Diagnose → Fix → Verify; tick
 `ducky_instantiate_plan_template` (try `verify-loop`). Settings → Plans has
 Templates | Project Plans. Plan mode: outline only. Agent mode: follow and
 check off.
+
+Before a plan of more than a few steps, a team plan, or fix steps after a failed
+test: load `skill_read_subskill("ducky", "planning")`. It has the step format
+(Why, Files, Do, Watch out, Tests, Done when, Example), what to schedule first
+(a thin live run, a compile check on every target, what the machines support),
+and the plan tools' traps (`body_markdown` and `after` replace).
 
 ### Team plans
 
