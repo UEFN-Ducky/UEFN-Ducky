@@ -134,7 +134,8 @@ async fn git_in(args: &[&str], cwd: &Path, timeout_s: u64, env: Option<&BTreeMap
 async fn finish(command: &mut tokio::process::Command, args: &[&str], cwd: &Path, timeout_s: u64, sandbox: bool) -> Result<String, String> {
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    let first = args.first().copied().unwrap_or("git");
+    // The git command's own name, past any `-c key=value` in front of it.
+    let first = args.iter().copied().find(|arg| !arg.starts_with('-') && !arg.contains('=')).unwrap_or("git");
     let out = match tokio::time::timeout(Duration::from_secs(timeout_s), command.output()).await {
         Ok(Ok(out)) => out,
         Ok(Err(error)) => return Err(error.to_string()),
@@ -302,7 +303,8 @@ pub async fn worktree(api: &Arc<Api>, conv_id: &str, repo_path: &str, commit: &s
         return Err(format!("{} already exists in the sandbox; pass another name.", target.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()));
     }
     let sha = git(&["rev-parse", "--verify", &format!("{commit}^{{commit}}")], &repo, 600).await?;
-    git(&["worktree", "add", "--detach", &target.to_string_lossy(), &sha], &repo, 600).await?;
+    let target_arg = target.to_string_lossy().into_owned();
+    git(&worktree_add_args(&target_arg, &sha), &repo, 600).await?;
     keep_line_endings(&repo).await;
     let source = if copy_from.is_empty() { repo.clone() } else { known_repo(api, copy_from).await? };
     let (box_dir, repo_text, target_text) = (sandbox.clone(), repo.to_string_lossy().into_owned(), target.to_string_lossy().into_owned());
@@ -319,6 +321,14 @@ pub async fn worktree(api: &Arc<Api>, conv_id: &str, repo_path: &str, commit: &s
     })
     .await?;
     blocking(move || worktree_answer(&sandbox, &answer_repo, &answer_path, &sha, copied, missing)).await
+}
+
+/// `git worktree add` for a sandbox worktree. Long paths on for this one command: the
+/// worktree lies deep under the sandbox, and without it the checkout of a repo with deep
+/// folders stops at Windows' 260 characters ("Filename too long"). Per command, so the
+/// person's own git config is never written.
+fn worktree_add_args<'a>(target: &'a str, sha: &'a str) -> [&'a str; 7] {
+    ["-c", "core.longpaths=true", "worktree", "add", "--detach", target, sha]
 }
 
 /// How a walled worktree reaches newer commits and publishes its own (S3.10).
@@ -420,6 +430,13 @@ async fn remove_worktrees_in(sandbox: PathBuf) -> Vec<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_sandbox_worktree_is_checked_out_with_long_paths_on() {
+        let args = worktree_add_args("C:/sbx/work/wt", "abc123");
+        assert_eq!(args[..2], ["-c", "core.longpaths=true"], "before the command, for this command only");
+        assert_eq!(args[2..], ["worktree", "add", "--detach", "C:/sbx/work/wt", "abc123"]);
+    }
 
     /// Under `base`: a repo with one commit, a sandbox (`box`), and a worktree of the repo in
     /// the sandbox's work folder. `(repo, sandbox, tree)`.

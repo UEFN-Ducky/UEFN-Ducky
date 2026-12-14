@@ -407,7 +407,19 @@ pub fn tools() -> Result<Lease, String> {
 
 /// The one letter for the shared Rust build folder.
 pub fn build() -> Result<Lease, String> {
-    shared(&crate::sandbox::paths::cargo_target_root())
+    let folder = crate::sandbox::paths::cargo_target_root();
+    if cfg!(windows) {
+        made(&folder)?;
+    }
+    shared(&folder)
+}
+
+/// The shared build folder exists before it gets a letter: nothing else makes it before the
+/// first build, and `subst` answers a missing folder with a bare "Path not found". It takes
+/// its owner and rights from Ducky's own folder above it. A folder that can't be made is a
+/// refusal that names it.
+fn made(folder: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(folder).map_err(|error| format!("Ducky could not create its shared build folder {}: {error}", folder.display()))
 }
 
 /// `path` (under `root`) written on `letter`; any other path comes back unchanged.
@@ -446,6 +458,26 @@ pub fn sweep(sandbox: &Path) {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn the_shared_build_folder_is_made_before_it_gets_a_letter() {
+        let base = std::env::temp_dir().join(format!("ducky-build-folder-{}", std::process::id()));
+        let folder = base.join("fresh").join("cargo-target");
+        assert!(!folder.exists());
+        made(&folder).unwrap();
+        assert!(folder.is_dir());
+        made(&folder).unwrap(); // there already: fine
+        // In `build()` the folder is made first, then mapped.
+        let source = include_str!("drives.rs");
+        let body = &source[source.find("pub fn build()").unwrap()..];
+        assert!(body.find("made(&folder)?").unwrap() < body.find("shared(&folder)").unwrap());
+        // One that can't be made is a refusal naming it, never a bare `subst` line.
+        let file = base.join("a-file");
+        std::fs::write(&file, "x").unwrap();
+        let why = made(&file.join("cargo-target")).unwrap_err();
+        assert!(why.starts_with("Ducky could not create its shared build folder ") && why.contains("a-file"), "{why}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     /// A pretend PC: drives it uses itself, and the mappings made.
     #[derive(Default)]

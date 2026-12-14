@@ -257,7 +257,9 @@ pub fn walled_shell(requested: &str, posix_sh: Option<PathBuf>) -> (String, Opti
 }
 
 /// Said when a walled `bash` on Windows runs in the pinned busybox `sh`.
-pub const WALLED_SH: &str = "Git Bash can't run inside the sandbox walls: this terminal is busybox sh, so bash-only syntax may fail.";
+/// busybox `sh` has no long-path support: past 260 characters `mkdir`, `cat` and redirects
+/// fail ("No such file or directory"), while PowerShell and `cmd` on the same letter work.
+pub const WALLED_SH: &str = "Git Bash can't run inside the sandbox walls: this terminal is busybox sh, so bash-only syntax may fail. Paths past 260 characters need shell=\"powershell\" or a shorter folder.";
 /// How long a first use waits for the pinned `sh` download.
 const SH_DOWNLOAD_LIMIT: Duration = Duration::from_secs(60);
 /// One `sh` download at a time: a second caller waits for it, then finds it installed.
