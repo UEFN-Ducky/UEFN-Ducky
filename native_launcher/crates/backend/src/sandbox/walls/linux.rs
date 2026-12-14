@@ -140,13 +140,20 @@ const USERNS_BLOCKED: &[&str] = &[
     "Creating new namespace failed",
     "setting up uid map: Permission denied",
     "loopback: Failed RTM_NEWADDR",
+    // util-linux `unshare`, which MXC starts every walled run's user namespace with.
+    "unshare: write failed /proc/self/uid_map",
 ];
+
+/// MXC's (or bwrap's, or unshare's) text says the kernel refused a user namespace.
+pub fn userns_blocked(mxc_error: &str) -> bool {
+    USERNS_BLOCKED.iter().any(|t| mxc_error.contains(t))
+}
 
 /// The person-facing reason for MXC's error text; anything unknown is passed on as is.
 pub fn linux_reason(mxc_error: &str, os_release: &str) -> String {
     if mxc_error.contains(NO_BWRAP) {
         distro_install(os_release, "bubblewrap")
-    } else if USERNS_BLOCKED.iter().any(|t| mxc_error.contains(t)) {
+    } else if userns_blocked(mxc_error) {
         // Before the helpers: this text names `unshare` too, but the fix is AppArmor.
         ALLOW_APPARMOR.into()
     } else if names_missing_helper(mxc_error) {
@@ -261,10 +268,13 @@ mod tests {
             "bwrap: Creating new namespace failed: Operation not permitted",
             "bwrap: setting up uid map: Permission denied",
             "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted",
+            "Bubblewrap: user namespace startup exited (exit status: 1): unshare: write failed /proc/self/uid_map: Operation not permitted",
         ] {
+            assert!(userns_blocked(err), "{err}");
             assert_eq!(linux_reason(err, ubuntu), ALLOW_APPARMOR, "{err}");
         }
         assert_eq!(linux_reason("bwrap: execvp foo: No such file", ubuntu), "bwrap: execvp foo: No such file");
+        assert!(!userns_blocked("unshare: not found"));
     }
 
     #[test]

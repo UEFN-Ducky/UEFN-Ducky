@@ -40,6 +40,17 @@ pub fn path_first(dir: &Path, path: Option<&OsStr>) -> OsString {
     std::env::join_paths(dirs).unwrap_or_else(|_| dir.as_os_str().to_owned())
 }
 
+/// The PATH MXC sees: Ducky's namespace starter's folder first (S5.4,
+/// `apparmor::starter_dir`), then the bundled bwrap's, then `path`. `None`: neither is
+/// there and the PATH stays as it is.
+pub fn mxc_path(path: Option<&OsStr>, bwrap: Option<&Path>, starter: Option<&Path>) -> Option<OsString> {
+    let mut out: Option<OsString> = None;
+    for dir in [bwrap, starter].into_iter().flatten() {
+        out = Some(path_first(dir, out.as_deref().or(path)));
+    }
+    out
+}
+
 #[cfg(unix)]
 fn is_executable(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -87,6 +98,24 @@ mod tests {
         let path = path_first(&bundled, Some(OsStr::new("/usr/bin")));
         assert_eq!(std::env::split_paths(&path).next(), Some(bundled.clone()));
         std::fs::remove_dir_all(bundled).ok();
+    }
+
+    #[test]
+    fn the_namespace_starter_goes_before_everything_on_mxc_s_path() {
+        let dirs = |p: Option<OsString>| p.map(|p| std::env::split_paths(&p).collect::<Vec<_>>());
+        let system = Some(OsStr::new(if cfg!(windows) { "C:\\usr\\bin;C:\\bin" } else { "/usr/bin:/bin" }));
+        let rest: Vec<PathBuf> = std::env::split_paths(system.unwrap()).collect();
+        let (starter, bwrap) = (Path::new("/opt/uefn-ducky"), Path::new("/app/bwrap"));
+        // No starter (not installed, or not root's): the PATH is what it was before.
+        assert_eq!(mxc_path(system, None, None), None);
+        assert_eq!(dirs(mxc_path(system, Some(bwrap), None)), Some([vec![bwrap.to_path_buf()], rest.clone()].concat()));
+        // With it: MXC's first `unshare` is Ducky's, also ahead of a bundled bwrap's folder.
+        assert_eq!(dirs(mxc_path(system, None, Some(starter))), Some([vec![starter.to_path_buf()], rest.clone()].concat()));
+        assert_eq!(
+            dirs(mxc_path(system, Some(bwrap), Some(starter))),
+            Some([vec![starter.to_path_buf(), bwrap.to_path_buf()], rest].concat())
+        );
+        assert_eq!(dirs(mxc_path(None, None, Some(starter))), Some(vec![starter.to_path_buf()]));
     }
 
     #[test]

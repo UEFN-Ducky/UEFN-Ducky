@@ -1,0 +1,8 @@
+abi <abi/4.0>,
+include <tunables/global>
+
+profile uefn-ducky-unshare /opt/uefn-ducky/unshare flags=(unconfined) {
+  userns,
+
+  include if exists <local/uefn-ducky-unshare>
+}

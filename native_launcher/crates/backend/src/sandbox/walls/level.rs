@@ -124,6 +124,8 @@ pub fn level_in(
     let native = match (probe, self_test) {
         (Ok(()), Ok(())) => return Level::Native(backend(os)),
         (Err(e), _) => probe_fix(os, e),
+        // A refused user namespace gets Ducky's own words (and the panel's AppArmor button).
+        (Ok(()), Err(e)) if os == Os::Linux && super::linux::userns_blocked(e) => super::linux::ALLOW_APPARMOR.to_string(),
         (Ok(()), Err(e)) => self_test_fix(e),
     };
     if vm.holds() {
@@ -530,6 +532,19 @@ mod tests {
         let got = level_in(true, Os::Windows, &OK, &err("access denied"), &VmReq::default(), None);
         assert_eq!(got, Level::Missing("The walls did not start: access denied.".into()));
         assert_eq!(self_test_fix("timed out."), "The walls did not start: timed out.");
+    }
+
+    #[test]
+    fn a_refused_user_namespace_is_missing_with_the_apparmor_fix() {
+        // What Ubuntu 24.04 answers while `unshare` has no rule: never Native, whatever the probe said.
+        let refused = err("Bubblewrap: user namespace startup exited (exit status: 1): unshare: write failed /proc/self/uid_map: Operation not permitted");
+        let got = level_in(true, Os::Linux, &OK, &refused, &VmReq::default(), None);
+        assert_eq!(got, Level::Missing(super::super::linux::ALLOW_APPARMOR.into()));
+        // The panel offers its AppArmor button for a reason that names it.
+        assert!(got.why().is_some_and(|why| why.to_lowercase().contains("apparmor")));
+        // Another OS, or another failure, keeps the self-test's own words.
+        assert_eq!(level_in(true, Os::Mac, &OK, &refused, &VmReq::default(), None), Level::Missing(self_test_fix(refused.as_ref().unwrap_err())));
+        assert_eq!(level_in(true, Os::Linux, &OK, &err("boom"), &VmReq::default(), None), Level::Missing("The walls did not start: boom.".into()));
     }
 
     #[test]

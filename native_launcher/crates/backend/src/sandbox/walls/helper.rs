@@ -365,13 +365,17 @@ fn write_pidfile(path: &Path, pid: u32) -> std::io::Result<()> {
     std::fs::write(path, serde_json::json!({ "pid": pid }).to_string())
 }
 
-/// The AppImage's pinned `bwrap` first on the PATH MXC sees, when the PC has none (S5.3).
+/// The AppImage's pinned `bwrap` first on the PATH MXC sees, when the PC has none (S5.3),
+/// and before it Ducky's namespace starter, when root installed it (S5.4): MXC runs the
+/// first `unshare` on its PATH, and only Ducky's copy has an AppArmor rule.
 #[cfg(target_os = "linux")]
 fn bundled_bwrap_first() {
-    use super::bwrap::{bundled, bwrap_dir, on_path, path_first};
+    use super::bwrap::{bundled, bwrap_dir, mxc_path, on_path};
     let path = std::env::var_os("PATH");
-    if let Some(dir) = bundled().and_then(|b| bwrap_dir(on_path(path.as_deref()), &b)) {
-        std::env::set_var("PATH", path_first(&dir, path.as_deref()));
+    let bwrap = bundled().and_then(|b| bwrap_dir(on_path(path.as_deref()), &b));
+    let starter = crate::sandbox::apparmor::starter_dir();
+    if let Some(path) = mxc_path(path.as_deref(), bwrap.as_deref(), starter.as_deref()) {
+        std::env::set_var("PATH", path);
     }
 }
 
