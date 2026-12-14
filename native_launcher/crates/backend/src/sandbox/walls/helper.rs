@@ -111,8 +111,8 @@ fn exec(args: &[String]) -> u8 {
     // The walls can't read Ducky's install folder: the second run starts from a copy in the
     // tools folder they do grant.
     let exe = if values.is_empty() { PathBuf::new() } else {
-        match inner_exe() {
-            Ok(exe) => on_tools_letter(&exe, tools_letter),
+        match inner_exe(tools_letter) {
+            Ok(exe) => exe,
             Err(why) => return fail(EXIT_WALLS, &format!("sandbox walls: {why}")),
         }
     };
@@ -148,9 +148,17 @@ fn is_carrier(name: &str) -> bool {
 }
 
 /// This program, copied to `<tools>/helper/<version>/` where the walls can run it.
-fn inner_exe() -> Result<PathBuf, String> {
+fn inner_exe(letter: Option<char>) -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("Ducky could not find its own program ({e}), so the run was not started."))?;
-    inner_copy(&exe, &crate::sandbox::paths::tools_root().join("helper"), env!("CARGO_PKG_VERSION"))
+    inner_copy(&exe, &tools_for(letter).join("helper"), env!("CARGO_PKG_VERSION"))
+}
+
+/// The tools folder as the helper reaches it: its drive letter when the walls gave one
+/// (Windows letters), so the copy is written where the walls start it from. Never worked out
+/// again here: the helper runs with the sandbox's environment, and where the tools folder
+/// hangs off the app data folder that names another place than the letter maps.
+fn tools_for(letter: Option<char>) -> PathBuf {
+    letter.map_or_else(crate::sandbox::paths::tools_root, |l| PathBuf::from(format!(r"{l}:\")))
 }
 
 /// `exe` (and the DLLs beside it) in `dir/<version>/`, copied when missing or when size or
@@ -202,11 +210,6 @@ fn copy_if_stale(from: &Path, to: &Path) -> std::io::Result<bool> {
         let _ = std::fs::remove_file(&temp);
     }
     done.map(|_| true)
-}
-
-/// The copy written on the tools letter when it has one (Windows letters).
-fn on_tools_letter(exe: &Path, letter: Option<char>) -> PathBuf {
-    letter.map_or_else(|| exe.to_path_buf(), |l| super::drives::spell(l, &crate::sandbox::paths::tools_root(), exe))
 }
 
 /// What the walls start. With values, `exe sandbox-exec --reset -- program args…` starts inside
@@ -596,11 +599,12 @@ mod tests {
         assert_eq!(std::fs::read(&copy).unwrap(), b"helper");
         assert!(dir.join("helper").join("1.2.550").join("mxc.dll").exists(), "its DLLs beside it");
 
-        let tools = crate::sandbox::paths::tools_root();
-        let in_tools = tools.join("helper").join("1.2.550").join("Ducky-Backend.exe");
-        let spelled = on_tools_letter(&in_tools, Some('T'));
-        assert!(spelled.to_string_lossy().to_ascii_uppercase().starts_with("T:"), "{spelled:?}");
-        assert_eq!(on_tools_letter(&in_tools, None), in_tools, "no letter: the real path");
+        // With a letter the copy goes on the letter itself, whatever this process's
+        // environment says the tools folder is; without one, the real folder.
+        assert_eq!(tools_for(Some('T')), PathBuf::from(r"T:\"));
+        assert_eq!(tools_for(None), crate::sandbox::paths::tools_root(), "no letter: the real path");
+        let spelled = tools_for(Some('T')).join("helper").join("1.2.550").join("Ducky-Backend.exe");
+        assert!(spelled.to_string_lossy().starts_with("T:"), "{spelled:?}");
         let values = carried(handed_over(r"S:\temp")).unwrap();
         let spec = command("git".into(), words(&["status"]), r"S:\work".into(), Vec::new(), &rules());
         let spec = planned(spec, &spelled, &values);
@@ -632,7 +636,7 @@ mod tests {
         assert!(why.contains("not started"), "{why}");
         let source = include_str!("helper.rs");
         let exec_body = &source[source.find("fn exec(args").unwrap()..source.find("fn carried(").unwrap()];
-        assert!(exec_body.find("inner_exe()").unwrap() < exec_body.find("run(os, &policy").unwrap(), "refused before anything starts");
+        assert!(exec_body.find("inner_exe(tools_letter)").unwrap() < exec_body.find("run(os, &policy").unwrap(), "refused before anything starts");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

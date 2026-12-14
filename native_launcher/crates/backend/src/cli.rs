@@ -175,9 +175,15 @@ pub fn parse_sandbox(args: &[String]) -> Result<SandboxCall, String> {
     let bad = |why: String| -> Result<SandboxCall, String> { Err(format!("{}: {why}\n{}", role.name(), role.usage())) };
     let shape = role.shape();
     if shape.program {
-        return match &args[1..] {
+        // `--reset` first is the helper's own second run, inside the walls (`helper::RESET`).
+        let reset = crate::sandbox::walls::helper::RESET;
+        let (flags, rest) = match &args[1..] {
+            [first, rest @ ..] if first == reset => (vec![(reset.to_string(), String::new())], rest),
+            rest => (Vec::new(), rest),
+        };
+        return match rest {
             [dash, program @ ..] if dash == "--" && !program.is_empty() && !program[0].is_empty() => {
-                Ok(SandboxCall { role, flags: Vec::new(), program: program.to_vec() })
+                Ok(SandboxCall { role, flags, program: program.to_vec() })
             }
             [dash, ..] if dash == "--" => bad("no program to start".into()),
             _ => bad("the program goes after `--`".into()),
@@ -212,9 +218,12 @@ pub fn parse_sandbox(args: &[String]) -> Result<SandboxCall, String> {
     Ok(call)
 }
 
-/// `sandbox-exec`: the helper's own argv, `--` and the program's words untouched.
+/// `sandbox-exec`: the helper's own argv, `--reset` when given, `--` and the program's words
+/// untouched.
 pub fn helper_args(call: &SandboxCall) -> Vec<String> {
-    let mut args = vec!["--".to_string()];
+    let reset = crate::sandbox::walls::helper::RESET;
+    let mut args: Vec<String> = call.get(reset).map(|_| reset.to_string()).into_iter().collect();
+    args.push("--".to_string());
     args.extend(call.program.iter().cloned());
     args
 }
@@ -658,6 +667,9 @@ mod tests {
         assert_eq!(helper_args(&call), words(&["--", "C:/a b/py.exe", "-c", "print(\"x y\")", "", "--spec", "--"]));
         // The walls' wrapper starts `sandbox-exec -- <argv>`: what it built comes back as is.
         assert_eq!(helper_args(&parse_sandbox(&words(&["sandbox-exec", "--", "git", "status"])).unwrap()), words(&["--", "git", "status"]));
+        // The helper's second run, inside the walls on Windows letters, reaches it with its word.
+        assert_eq!(helper_args(&parse_sandbox(&words(&["sandbox-exec", "--reset", "--", "sh", "-i"])).unwrap()), words(&["--reset", "--", "sh", "-i"]));
+        assert!(parse_sandbox(&words(&["sandbox-exec", "--reset"])).is_err() && parse_sandbox(&words(&["sandbox-exec", "--", "--reset"])).unwrap().flags.is_empty());
     }
 
     #[test]

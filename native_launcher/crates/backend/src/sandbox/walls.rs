@@ -607,7 +607,22 @@ fn mcp_launch(launch: super::vm::mcp_session::Launch, w: Wrap) -> super::vm::mcp
 }
 
 fn terminal_wrap(workdir: &Path, argv: &[String], env_keep: &[String]) -> Result<Wrap, String> {
-    wrapper::for_path(workdir)?.map(|w| w.wrap(argv, env_keep, None, false)).ok_or_else(|| wrapper::NO_RULES.to_string())
+    let mut wrap = wrapper::for_path(workdir)?.map(|w| w.wrap(argv, env_keep, None, false)).ok_or_else(|| wrapper::NO_RULES.to_string())?;
+    if let Some(helper) = console_helper(cfg!(windows), &wrap.program) {
+        wrap.program = helper;
+    }
+    Ok(wrap)
+}
+
+/// The console build of the helper, beside the backend.
+pub const CONSOLE_HELPER: &str = "Ducky-Sandbox-Exec.exe";
+
+/// [`CONSOLE_HELPER`] beside `exe`, for a terminal on Windows: a terminal is a pseudo console,
+/// and Windows gives the windowless backend no stdin or stdout on one (the walled shell then
+/// can't start). None off Windows, or where the file is missing: the wrap stays as it is.
+fn console_helper(windows: bool, exe: &Path) -> Option<PathBuf> {
+    let helper = exe.with_file_name(CONSOLE_HELPER);
+    (windows && helper.is_file()).then_some(helper)
 }
 
 fn relay_walls(conv_id: &str) -> Result<super::relay::Walls, String> {
@@ -844,6 +859,21 @@ mod tests {
         }
         assert!(seen >= 15, "only {seen} files under walls/");
         assert!(!source.contains(&["#[cfg(", "any())]"].concat()), "no gated module is left");
+    }
+
+    #[test]
+    fn a_terminal_on_windows_takes_the_console_helper_when_it_is_there() {
+        let dir = std::env::temp_dir().join(format!("ducky-console-helper-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = dir.join("Ducky-Backend.exe");
+        assert_eq!(console_helper(true, &backend), None, "not shipped beside it: the wrap stays");
+        std::fs::write(dir.join(CONSOLE_HELPER), b"x").unwrap();
+        assert_eq!(console_helper(true, &backend), Some(dir.join(CONSOLE_HELPER)));
+        assert_eq!(console_helper(false, &backend), None, "only Windows has the windowless backend");
+        // Only the terminal's wrap takes it: apps and MCP sessions run on pipes.
+        let source = include_str!("walls.rs");
+        assert_eq!(source.matches(&["console_helper(", "cfg!(windows)"].concat()).count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

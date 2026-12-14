@@ -9,6 +9,11 @@ description = "Ducky's backend in Rust: answers the paths the launcher's UI serv
 name = "Ducky-Backend"
 path = "src/main.rs"
 
+# The walls helper for sandbox terminals on Windows: a console program (console_main.rs).
+[[bin]]
+name = "Ducky-Sandbox-Exec"
+path = "src/console_main.rs"
+
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "process", "io-util", "fs", "io-std"] }

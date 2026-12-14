@@ -107,8 +107,10 @@ const AGENT_ENV: [(&str, &str); 4] = [("GIT_PAGER", "cat"), ("GH_PAGER", "cat"),
 /// Git for Windows runs node, python2.7 and a few others through winpty in a terminal named
 /// xterm; on a ConPTY winpty outlives its program, waiting on input (Oct 31 2026: every
 /// `node ...` an agent ran waited out its timeout). Only aliases to winpty go.
+/// Only bash reads the loop (`eval`, behind `BASH_VERSION`): a walled sandbox's `bash` is
+/// busybox sh, which ends on its bash-only `${BASH_ALIASES[…]}` ("bad substitution").
 const DROP_WINPTY: &str =
-    "for __d in node ipython php php5 psql python2.7 winget; do [[ ${BASH_ALIASES[$__d]} == winpty\\ * ]] && unalias \"$__d\"; done; unset __d";
+    "[ -z \"$BASH_VERSION\" ] || eval 'for __d in node ipython php php5 psql python2.7 winget; do [[ ${BASH_ALIASES[$__d]} == winpty\\ * ]] && unalias \"$__d\"; done; unset __d'";
 /// A new terminal's size until its tab says its own.
 const COLS: u16 = 120;
 const ROWS: u16 = 30;
@@ -509,7 +511,11 @@ impl Session {
             if cleared {
                 self.emit_busy(false);
             }
-            return json!({"ok": false, "error": error});
+            // A shell that is gone says why in its exit code and its last words. (No
+            // `exit_code` field: that is a finished command's.)
+            let code = self.state().exit_code;
+            let error = code.map_or(error.clone(), |code| format!("{error} (exit code {code})"));
+            return json!({"ok": false, "error": error, "output_tail": self.tail(2000)});
         }
         if background {
             return json!({"ok": true, "status": "running"});

@@ -35,6 +35,8 @@ INTENTIONAL = {
     "denied": "S3.9: what the walls denied; only a walled run has a report.",
     "denied_report": "S3.9: the denial report's path under logs; Rust only.",
     "denied_note": "S3.9: 'Not available on this OS.' where the walls can't trace; Rust only.",
+    "images": "S7: whether container images run in this sandbox; Python runs none.",
+    "images_why": "S7: why images can't run here; Python runs none.",
     "terminals_closed": "Clear: the sandbox terminals Rust closed first; Python leaves them open.",
     "relays_closed": "Clear: the relay forwards closed; Python has no relay.",
     "box_removed": "Clear: whether the chat's box in the Linux VM went; Python has no VM.",
