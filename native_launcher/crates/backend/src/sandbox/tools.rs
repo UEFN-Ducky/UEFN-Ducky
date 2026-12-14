@@ -836,14 +836,15 @@ async fn sandbox_kube_delete(args: Value, who: Value) -> Value {
 
 /// One stack call for the trusted caller: the production store, the chat's live runner and
 /// the containers' volumes (`containers::with_live`). A missing VM, runner or engine answers
-/// `disconnected` with its sentence. Blocks: call from `spawn_blocking`.
-fn stack_call(me: &agent_reads::Caller, sandbox: &std::path::Path, f: impl FnOnce(&stacks::Ctx) -> Value) -> Value {
+/// `disconnected` with its sentence. `download`: this call may fetch docker-compose first
+/// (only `sandbox_stack_up`). Blocks: call from `spawn_blocking`.
+fn stack_call(me: &agent_reads::Caller, sandbox: &std::path::Path, download: bool, f: impl FnOnce(&stacks::Ctx) -> Value) -> Value {
     let down = |why: String| agent_reads::failed(&why, "disconnected");
     let store = match stacks::production() {
         Ok(store) => store,
         Err(why) => return down(why),
     };
-    let runner = match stacks::live_runner(&me.chat) {
+    let runner = match if download { stacks::live_runner_downloading(&me.chat) } else { stacks::live_runner(&me.chat) } {
         Ok(runner) => runner,
         Err(why) => return down(why),
     };
@@ -869,7 +870,7 @@ fn stack_call(me: &agent_reads::Caller, sandbox: &std::path::Path, f: impl FnOnc
 
 /// A stack tool: the caller (a `conv_id` argument is `untrusted_caller`), the Allow card for
 /// a change, then `stack_call` on a blocking thread.
-async fn stack_tool(args: Value, who: Value, change: Option<String>, f: impl FnOnce(&stacks::Ctx, &Value) -> Value + Send + 'static) -> Value {
+async fn stack_tool(args: Value, who: Value, change: Option<String>, download: bool, f: impl FnOnce(&stacks::Ctx, &Value) -> Value + Send + 'static) -> Value {
     let me = match changer(&args, &who) {
         Ok(me) => me,
         Err(no) => return reply(&args, &no),
@@ -885,20 +886,20 @@ async fn stack_tool(args: Value, who: Value, change: Option<String>, f: impl FnO
         }
     }
     let asked = args.clone();
-    let out = tokio::task::spawn_blocking(move || stack_call(&me, &sandbox, |ctx| f(ctx, &asked))).await;
+    let out = tokio::task::spawn_blocking(move || stack_call(&me, &sandbox, download, |ctx| f(ctx, &asked))).await;
     reply(&args, &out.unwrap_or_else(|_| agent_reads::failed("The stack tool stopped unexpectedly.", "internal")))
 }
 
 /// `sandbox_stack_up(file, name, revision="")`.
 async fn sandbox_stack_up(args: Value, who: Value) -> Value {
     let what = format!("Start the stack {} from {}", arg_str(&args, "name"), arg_str(&args, "file"));
-    stack_tool(args, who, Some(what), |ctx, a| stacks::stack_up(ctx, &arg_str(a, "file"), &arg_str(a, "name"), &arg_str(a, "revision"))).await
+    stack_tool(args, who, Some(what), true, |ctx, a| stacks::stack_up(ctx, &arg_str(a, "file"), &arg_str(a, "name"), &arg_str(a, "revision"))).await
 }
 
 /// `sandbox_stack_down(name)`: named volumes keep their data.
 async fn sandbox_stack_down(args: Value, who: Value) -> Value {
     let what = format!("Take down the stack {}", arg_str(&args, "name"));
-    stack_tool(args, who, Some(what), |ctx, a| stacks::stack_down(ctx, &arg_str(a, "name"))).await
+    stack_tool(args, who, Some(what), false, |ctx, a| stacks::stack_down(ctx, &arg_str(a, "name"))).await
 }
 
 // ── the chat's own kind cluster (`vm::cluster`): every call a change ──────────────────────────
@@ -1051,7 +1052,7 @@ async fn sandbox_os(args: Value, who: Value) -> Value {
 
 /// `sandbox_stack_logs(name, service="", lines=200)`: a read, no card.
 async fn sandbox_stack_logs(args: Value, who: Value) -> Value {
-    stack_tool(args, who, None, |ctx, a| {
+    stack_tool(args, who, None, false, |ctx, a| {
         let lines = a.get("lines").and_then(Value::as_u64).map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX));
         stacks::stack_logs(ctx, &arg_str(a, "name"), &arg_str(a, "service"), lines)
     })

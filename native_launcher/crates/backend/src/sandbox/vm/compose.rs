@@ -101,16 +101,35 @@ pub fn binary_in(root: &Path, spec: &Manifest) -> PathBuf {
 /// The binary for `spec`, downloaded (hash-checked) on first use.
 pub async fn ensure_compose(spec: &'static Manifest) -> Result<PathBuf, String> {
     let _guard = LOCK.lock().await;
-    let target = binary_in(&compose_root(), spec);
+    ensure_compose_in(&compose_root(), spec, |part| async move { fetch::download(spec.url, &part, MAX_BYTES, spec.sha256, 1800.0).await.map(|_| ()) }).await
+}
+
+/// `sandbox_stack_up`'s download, before the stack's runner is picked (`stacks::pick` only
+/// looks, it never downloads): this PC's own build, or with `linux` the one a VM box or
+/// macOS runs.
+pub async fn ensure_pinned(linux: bool) -> Result<(), String> {
+    let os = if cfg!(windows) && !linux { Os::Windows } else { Os::Linux };
+    ensure_compose(pinned_for(os)?).await.map(|_| ())
+}
+
+/// [`ensure_compose`] in `root`, with the download passed in (it writes the `.part` file it is
+/// given). A failed download answers where it came from and why, and leaves nothing behind.
+async fn ensure_compose_in<F, Fut>(root: &Path, spec: &Manifest, download: F) -> Result<PathBuf, String>
+where
+    F: FnOnce(PathBuf) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let target = binary_in(root, spec);
     if tokio::fs::metadata(&target).await.map(|meta| meta.is_file()).unwrap_or(false) {
         return Ok(target);
     }
     let folder = target.parent().map(Path::to_path_buf).unwrap_or_default();
     tokio::fs::create_dir_all(&folder).await.map_err(|error| format!("compose folder: {error}"))?;
     let part = folder.join(format!("{}.part", spec.check));
-    if let Err(error) = fetch::download(spec.url, &part, MAX_BYTES, spec.sha256, 1800.0).await {
+    if let Err(error) = download(part.clone()).await {
         let _ = tokio::fs::remove_file(&part).await;
-        return Err(format!("docker-compose download: {error}"));
+        let host = spec.url.split('/').nth(2).unwrap_or(spec.url);
+        return Err(format!("docker-compose {} could not be downloaded from {host}: {error}", spec.version));
     }
     #[cfg(unix)]
     {
@@ -389,6 +408,34 @@ mod tests {
             guest: Guest::Lima { limactl: PathBuf::from("/t/lima/bin/limactl"), lima_home: PathBuf::from("/Users/a/.ducky-lima"), instance: "ducky".into() },
             docker_host: "unix:///run/user/501/podman/podman.sock".into(),
         }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    async fn a_missing_binary_is_downloaded_once_and_a_failed_download_says_where_and_why() {
+        let root = std::env::temp_dir().join(format!("ducky-compose-get-{}", crate::api::uuid4()));
+        let spec = row(Os::Windows, Arch::X64).unwrap();
+        let target = binary_in(&root, spec);
+        // GitHub answers 403: the answer names the host and the status, and nothing is left.
+        let refused = ensure_compose_in(&root, spec, |part| async move {
+            std::fs::write(&part, b"half").unwrap();
+            Err("http 403".to_string())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(refused, format!("docker-compose {COMPOSE_VERSION} could not be downloaded from github.com: http 403"));
+        assert!(!target.exists() && std::fs::read_dir(target.parent().unwrap()).unwrap().next().is_none(), "no half file stays");
+        // The download works: the binary is in place under its own name.
+        let got = ensure_compose_in(&root, spec, |part| async move { std::fs::write(&part, b"compose").map_err(|e| e.to_string()) }).await.unwrap();
+        assert_eq!(got, target);
+        assert_eq!(std::fs::read(&target).unwrap(), b"compose");
+        // There already: nothing is fetched again.
+        let again = ensure_compose_in(&root, spec, |_| async { panic!("downloaded twice") }).await.unwrap();
+        assert_eq!(again, target);
+        // The real download keeps its pin and its hash check.
+        let source = include_str!("compose.rs");
+        assert!(source.contains("fetch::download(spec.url, &part, MAX_BYTES, spec.sha256, 1800.0)"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

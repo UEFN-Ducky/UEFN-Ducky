@@ -800,6 +800,27 @@ fn block_on<T: Send + 'static>(future: impl std::future::Future<Output = T> + Se
         .map_err(|_| "the compose route check stopped unexpectedly".to_string())?
 }
 
+/// `runner`, with docker-compose downloaded when that is all it misses: this PC's own build
+/// first (`download(false)`), then the Linux one when the pick still misses it (a VM box,
+/// macOS). A failed download is the answer, with its own reason, never [`NO_COMPOSE`].
+fn runner_after_download<T>(runner: impl Fn() -> Result<T, String>, download: impl Fn(bool) -> Result<(), String>) -> Result<T, String> {
+    for linux in [false, true] {
+        match runner() {
+            Err(why) if why == NO_COMPOSE => download(linux)?,
+            other => return other,
+        }
+    }
+    runner()
+}
+
+/// [`live_runner`] for `sandbox_stack_up`, the one call that downloads docker-compose (pinned
+/// and hash-checked, `compose::ensure_compose`) and waits for it. `live_runner` itself only
+/// looks: its pick refused a PC without the binary before the download further down that
+/// same function could run, so a first stack never started. Blocking.
+pub fn live_runner_downloading(chat: &str) -> Result<Live, String> {
+    runner_after_download(|| live_runner(chat), |linux| block_on(compose::ensure_pinned(linux))?)
+}
+
 /// The real [`Live`] runner for `chat`'s sandbox. Reads state only: a VM that isn't running,
 /// walls that aren't there or a compose that isn't downloaded answer what to set up.
 /// Blocking: call from `spawn_blocking`.
@@ -923,6 +944,47 @@ mod production_tests {
         let source = include_str!("stacks.rs");
         let body = &source[source.find("pub fn live_runner(").unwrap()..source.find("pub fn clear_live(").unwrap()];
         assert!(body.contains("engine::started()") && !body.contains("engine::global()") && !body.contains("ensure_ready") && !body.contains("ensure_compose"));
+    }
+
+    #[test]
+    fn the_first_stack_up_downloads_compose_and_other_calls_never_do() {
+        use std::cell::RefCell;
+        let native = || walls::level::Level::Native("processcontainer");
+        let root = temp("fresh");
+        let put = |os: ToolOs| {
+            let path = compose::binary_in(&root, compose::row(os, Arch::X64).unwrap());
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"x").unwrap();
+        };
+        let runner = |level: walls::level::Level| pick(&Facts { vm_box: Some(VmBox { podman: "podman".into(), podman_env: vec![], container: "ducky-c".into(), host_root: "/sb".into(), box_root: "/sandbox".into() }), ..facts(EngineOs::Windows, MachineState::Ready, level, &root) }, lima);
+        // A status or list call on a fresh PC: the plain answer, nothing fetched.
+        assert_eq!(runner(native()).unwrap_err(), NO_COMPOSE);
+        // Stack up, the download refused: its own reason, and the stack does not run.
+        let refused = runner_after_download(|| runner(native()), |_| Err("docker-compose 2.40.3 could not be downloaded from github.com: http 403".to_string())).unwrap_err();
+        assert!(refused.contains("github.com") && refused.contains("403") && refused != NO_COMPOSE, "{refused}");
+        // Stack up, the download works: this PC's build is enough for native walls.
+        let fetched = RefCell::new(Vec::new());
+        let download = |linux: bool| {
+            fetched.borrow_mut().push(linux);
+            put(if linux { ToolOs::Linux } else { ToolOs::Windows });
+            Ok(())
+        };
+        let picked = runner_after_download(|| runner(native()), download).unwrap();
+        assert!(matches!(picked.isolation, Isolation::Walls));
+        assert_eq!(*fetched.borrow(), [false], "the Linux build is not fetched for nothing");
+        // A VM box also needs the Linux build: fetched next, then the stack runs.
+        let boxed = runner_after_download(|| runner(walls::level::Level::Vm), download).unwrap();
+        assert!(matches!(boxed.isolation, Isolation::Box(_)));
+        // (The PC's build is asked for first again: there already, so nothing is fetched for it.)
+        assert_eq!(*fetched.borrow(), [false, false, true]);
+        // Any other refusal passes through and fetches nothing.
+        let stopped = runner_after_download(|| pick(&facts(EngineOs::Windows, MachineState::Stopped, native(), &root), lima), |_| panic!("fetched for a stopped VM")).unwrap_err();
+        assert_eq!(stopped, VM_STOPPED);
+        // Only sandbox_stack_up takes the downloading runner.
+        let tools = include_str!("../tools.rs");
+        assert_eq!(tools.matches("stacks::live_runner_downloading(").count(), 1);
+        let up = &tools[tools.find("async fn sandbox_stack_up(").unwrap()..tools.find("async fn sandbox_stack_down(").unwrap()];
+        assert!(up.contains("stack_tool(args, who, Some(what), true,"), "{up}");
     }
 
     /// live_runner's facts take the sandbox's own level, the one place that decides it.
