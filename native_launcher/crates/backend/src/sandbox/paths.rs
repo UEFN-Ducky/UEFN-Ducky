@@ -65,8 +65,16 @@ fn base() -> PathBuf {
         let program_data = std::env::var_os("ProgramData").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
         windows_base(&program_data, user_sid().unwrap_or("unknown"))
     } else {
-        crate::app_data_dir()
+        tests_base(std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some(), std::env::var_os("DUCKY_TESTS_SANDBOX_BASE")).unwrap_or_else(crate::app_data_dir)
     }
+}
+
+/// The live tests' own folder for sandboxes (`DUCKY_TESTS_SANDBOX_BASE`), read only under the
+/// tests' isolated app data. On a real Windows PC sandboxes lie outside Ducky's app data, which
+/// the walls deny whole; inside it a walled git can't see its own parent folders and no ref can
+/// be written ("cannot lock ref 'HEAD'"). Never ProgramData: the tests must not touch it.
+fn tests_base(isolated: bool, given: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    given.map(PathBuf::from).filter(|dir| isolated && dir.is_absolute())
 }
 
 fn windows_base(program_data: &Path, sid: &str) -> PathBuf {
@@ -1069,6 +1077,16 @@ pub(super) mod tests {
     }
 
     // ── the Windows layout (S1.18) ──
+
+    #[test]
+    fn the_tests_sandbox_base_counts_only_under_isolated_app_data() {
+        let dir = std::env::temp_dir().join("ducky-tests-base");
+        let given = || Some(dir.clone().into_os_string());
+        assert_eq!(tests_base(true, given()), Some(dir.clone()));
+        assert_eq!(tests_base(false, given()), None, "the app never reads it");
+        assert_eq!(tests_base(true, None), None);
+        assert_eq!(tests_base(true, Some("relative/base".into())), None, "a full path only");
+    }
 
     #[test]
     fn path_shapes_per_os() {

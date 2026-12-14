@@ -1194,10 +1194,18 @@ fn isolated(opts: &Opts, body: fn(&Sbx) -> Case) {
 fn child_command(root: &DataRoot, opts: &Opts, phase: &str) -> Command {
     let mut cmd = root.command(std::env::current_exe().unwrap());
     cmd.args(["--ignored", "--exact", &test_path(opts.name), "--nocapture", "--test-threads=1"]).env(CHILD, phase).env(ROOT, root.path()).env(SH_CACHE, sh_cache());
+    let mut local = root.path().join("local");
     if let Some(dir) = opts.appdata {
-        let local = root.path().join("local").join(dir);
+        local = local.join(dir);
         fs::create_dir_all(&local).unwrap();
         cmd.env("LOCALAPPDATA", &local).env("XDG_DATA_HOME", &local);
+    }
+    // As on a real Windows PC (`%ProgramData%\UEFN-Ducky-<sid>`): sandboxes beside Ducky's app
+    // data, never inside it. The walls deny the app data whole, and git for Windows resolves
+    // the sandbox's drive letter back to the real path and checks every parent folder: inside
+    // the denied folder no ref can be written ("cannot lock ref 'HEAD'").
+    if cfg!(windows) {
+        cmd.env("DUCKY_TESTS_SANDBOX_BASE", local.join("sbx"));
     }
     // macOS and Linux walls use the PC's own toolchain: a new home must not hide rustup.
     // Windows uses Ducky's copy (`sandbox_setup` rust), never the person's `.rustup` (S1.18).

@@ -16,8 +16,10 @@ const SECRET_NAMES: &[&str] =
     &["DATABASE_URL", "REDIS_URL", "MONGODB_URI", "KUBECONFIG", "DOCKER_HOST", "DOCKER_CONFIG", "NETRC", "PGPASSFILE"];
 /// Ducky's own (run ids, MCP bridges, ports) never reach walled code.
 const SECRET_PREFIXES: &[&str] = &["UEFN_DUCKY_", "DUCKY_"];
-/// Match a rule above but are not secrets; the last two are set by `sandbox_env` itself.
-const NEVER_SECRET: &[&str] = &["PWD", "OLDPWD", "DUCKY_SANDBOX", "DUCKY_SKIP_CLI_UPDATE"];
+/// Match a rule above but are not secrets; the last three are set by `sandbox_env` itself.
+/// `GIT_CONFIG_KEY_0` is a git setting's name (`core.longpaths`): dropped alone, git stops
+/// with "missing config key GIT_CONFIG_KEY_0" because its count and value stay.
+const NEVER_SECRET: &[&str] = &["PWD", "OLDPWD", "DUCKY_SANDBOX", "DUCKY_SKIP_CLI_UPDATE", "GIT_CONFIG_KEY_0"];
 
 /// Whether an environment variable's name looks like it holds a secret (any case).
 pub fn secret_name(name: &str) -> bool {
@@ -90,6 +92,13 @@ mod tests {
         assert_eq!(env["PORT"], "8080");
         assert_eq!(env["DUCKY_SANDBOX"], "/sbx");
         assert_eq!(env["PATH"], "/usr/bin");
+    }
+
+    #[test]
+    fn the_sandbox_git_setting_passes_whole() {
+        let inherited = vars(&[("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "core.longpaths"), ("GIT_CONFIG_VALUE_0", "true"), ("SSH_KEY_0", "k")]);
+        let env = clean_env(inherited, &[]);
+        assert_eq!(env.keys().collect::<Vec<_>>(), ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"], "never a count without its key");
     }
 
     #[test]
