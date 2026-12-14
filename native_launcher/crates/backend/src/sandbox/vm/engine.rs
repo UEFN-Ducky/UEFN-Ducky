@@ -426,6 +426,11 @@ pub trait Driver: Send + Sync {
     fn stop(&self) -> VmResult<()>;
     /// `podman ps --format json`: the running containers.
     fn containers(&self) -> VmResult<String>;
+    /// False where the engine is the PC's own Podman (Linux): there is no machine, so nothing
+    /// is ever stopped or asleep.
+    fn has_machine(&self) -> bool {
+        true
+    }
     /// Ducky's Podman or Lima folder exists; on Linux, where the engine is the PC's own Podman,
     /// `podman` is on PATH. A file check: never runs a program.
     fn set_up_before(&self) -> bool;
@@ -703,6 +708,10 @@ impl Driver for PodmanDriver {
                 self.must("limactl stop", ran)
             }
         }
+    }
+
+    fn has_machine(&self) -> bool {
+        self.os != Os::Linux
     }
 
     fn containers(&self) -> VmResult<String> {
@@ -1096,7 +1105,18 @@ impl VmEngine {
         self.stop_if(|idle| idle.used())
     }
 
+    /// Is there a machine of Ducky's to stop? False on Linux, where the engine is the PC's own
+    /// Podman: its state stays `Ready` for as long as Podman answers, idle or not, and no
+    /// idle stop, lease end or app shutdown changes that.
+    pub fn has_machine(&self) -> bool {
+        self.driver.has_machine()
+    }
+
     fn stop_if(&self, should: impl Fn(&Idle) -> bool) -> bool {
+        // Nothing to stop: never report a stop (or mark the inventory asleep) that did not happen.
+        if !self.driver.has_machine() {
+            return false;
+        }
         let mut w = self.work.lock().unwrap_or_else(|p| p.into_inner());
         if w.job.is_some() || !should(&self.idle) {
             return false;
@@ -1367,6 +1387,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn where_the_engine_is_the_pcs_own_podman_nothing_is_stopped() {
+        for (os, machine) in [(Os::Linux, false), (Os::Windows, true), (Os::MacOs, true)] {
+            assert_eq!(PodmanDriver { os, paths: Paths::this_ducky(), machine: "x".into() }.has_machine(), machine, "{os:?}");
+        }
+        let (e, fake) = tests::engine(Duration::ZERO, Duration::from_secs(10));
+        *fake.state.lock().unwrap() = (true, true);
+        fake.no_machine.store(true, Ordering::SeqCst);
+        assert_eq!(e.ensure_ready(), Ok(()));
+        assert!(!e.has_machine());
+        let much_later = Instant::now() + Duration::from_secs(7200);
+        assert!(!e.stop_if_idle(much_later), "idle for two hours: still nothing to stop");
+        assert!(!e.stop_now(), "nor at app shutdown");
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 0);
+        assert_eq!(e.state(), EngineState::Ready, "the state is Podman's own, never asleep");
+        // A machine is stopped as before.
+        fake.no_machine.store(false, Ordering::SeqCst);
+        assert!(e.has_machine() && e.stop_if_idle(Instant::now() + Duration::from_secs(7200)));
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn wsl_text_is_read_as_utf16() {
         let bytes: Vec<u8> = "Default Version: 2".encode_utf16().flat_map(u16::to_le_bytes).collect();
         assert_eq!(text_of(&bytes), "Default Version: 2");
@@ -1387,6 +1428,8 @@ pub(crate) mod tests {
         pub ps: Mutex<String>,
         /// Ducky's Podman folder exists.
         pub folder: std::sync::atomic::AtomicBool,
+        /// Linux: the engine is the PC's own Podman, no machine.
+        pub no_machine: std::sync::atomic::AtomicBool,
         /// The pinned client's version, and the folder holding `podman/engine.json`.
         pub pin: Mutex<Option<(String, PathBuf)>>,
         pub up_busy: std::sync::atomic::AtomicBool,
@@ -1449,6 +1492,9 @@ pub(crate) mod tests {
             self.ps_asked.fetch_add(1, Ordering::SeqCst);
             Ok(self.ps.lock().unwrap().clone())
         }
+        fn has_machine(&self) -> bool {
+            !self.no_machine.load(Ordering::SeqCst)
+        }
         fn set_up_before(&self) -> bool {
             self.folder.load(Ordering::SeqCst)
         }
@@ -1485,6 +1531,9 @@ pub(crate) mod tests {
         }
         fn set_up_before(&self) -> bool {
             self.0.set_up_before()
+        }
+        fn has_machine(&self) -> bool {
+            self.0.has_machine()
         }
         fn upgrade_target(&self) -> Option<Upgrade<'_>> {
             self.0.upgrade_target()

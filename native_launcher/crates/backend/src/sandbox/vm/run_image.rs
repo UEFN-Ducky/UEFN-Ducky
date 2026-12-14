@@ -128,6 +128,17 @@ pub fn run_args(name: &str, chat: &str, caps: Caps, work: &Path, image_id: &str,
     args
 }
 
+/// What `podman run` is given for a resolved image. The resolved id is the image's manifest
+/// digest (`registry::Resolver`), and a bare `sha256:<digest>` is read as an image only by
+/// newer Podman: 4.9.3 on Ubuntu answered "image not known" (exit 125) for an image it had
+/// just pulled. `<registry>/<repository>@<digest>` is the name the pull itself used and every
+/// Podman reads it; still the checked digest, never the tag. An image built here (`localhost/…`)
+/// was not pulled under such a name and keeps its digest.
+pub fn run_reference(image: &str, digest: &str) -> String {
+    let r = crate::sandbox::registry::Reference::parse(image);
+    if r.is_local() { digest.to_string() } else { format!("{}@{digest}", r.scope()) }
+}
+
 pub struct Request<'a> {
     pub owner: &'a OwnerKey,
     pub image: &'a str,
@@ -170,7 +181,7 @@ pub fn run(engine: Option<&dyn Engine>, resolver: &dyn Resolver, req: &Request) 
     }
     let job = JobSpec {
         program: "podman".into(),
-        args: run_args(&name, &req.owner.chat, req.caps, req.work, &resolved.id, req.command),
+        args: run_args(&name, &req.owner.chat, req.caps, req.work, &run_reference(req.image, &resolved.id), req.command),
         cwd: None,
         env: Vec::new(),
         timeout: left,
@@ -324,7 +335,13 @@ pub(crate) mod tests {
         }
         assert!(!args.iter().any(|a| a == "--privileged" || a == "--network" || a.contains("host")));
         assert_eq!(&args[args.len() - 3..], ["sh", "-c", "uname -m; echo 'a b'"]);
-        assert_eq!(args[args.len() - 4], "sha256:13", "the resolved id runs, not the tag");
+        assert_eq!(args[args.len() - 4], "docker.io/library/alpine@sha256:13", "the resolved digest runs, under the name it was pulled by, not the tag");
+        assert_eq!(out.image_id, "sha256:13");
+        // Never the bare digest for a pulled image (Podman 4.9.3: "image not known"), never a tag.
+        assert_eq!(run_reference("busybox", "sha256:ab"), "docker.io/library/busybox@sha256:ab");
+        assert_eq!(run_reference("ghcr.io/a/b:1.2", "sha256:ab"), "ghcr.io/a/b@sha256:ab");
+        assert_eq!(run_reference("ghcr.io/a/b@sha256:ab", "sha256:ab"), "ghcr.io/a/b@sha256:ab");
+        assert_eq!(run_reference("localhost/ducky-b2e65e88/app:dev", "sha256:cd"), "sha256:cd", "built here: no pulled name");
         assert!(out.container.starts_with("ducky-chat-1x-run-"), "{}", out.container);
     }
 
