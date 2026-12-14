@@ -27,6 +27,9 @@
 //!   and never passes.
 //! - Binding the 0.0.0.0 canary may raise a firewall prompt on a PC that never ran this
 //!   test binary; the case prints that first and never changes a firewall setting.
+//! - `WALLS_LIVE_SETUP_VM=1` lets `setup_vm_on_a_fresh_machine` set Ducky's Linux VM up as the
+//!   Sandbox tab's click does (`sandbox_vm_start`: `vm::vm().ready_blocking()`). A fresh CI
+//!   machine runs it first; without the variable it prints a skip and touches nothing.
 //! - Each case has its own `OwnerKey` and `DataRoot`; [`Owned`] removes only that owner's
 //!   resources and containers when the case ends, passed or failed.
 //!
@@ -46,6 +49,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Every live case, for the harness's filter check (kept honest by `checks::case_list_*`).
 pub const CASES: &[&str] = &[
+    "setup_vm_on_a_fresh_machine",
     "vm_forced_guest_reports_its_backend",
     "vm_guest_cannot_reach_host_loopback",
     "vm_guest_cannot_read_host_files",
@@ -858,6 +862,36 @@ fn check_internet(o: &Owned) -> Result<String, String> {
     }
 }
 
+/// Only with this set to `1` does `setup_vm_on_a_fresh_machine` set anything up.
+const SETUP_ENV: &str = "WALLS_LIVE_SETUP_VM";
+/// How long a set-up may take in all: the engine's own limits for set-up and start, and slack.
+const SETUP_WAIT: Duration = Duration::from_secs(25 * 60);
+
+/// The engine's "still working, come back" answers (a caller is answered within 10 s).
+fn still_working(reason: &str) -> bool {
+    [vm::engine::SETTING_UP, vm::engine::STARTING, vm::engine::CHECKING, vm::engine::STOPPING].iter().any(|said| reason.starts_with(said))
+}
+
+/// Calls `ready` (the product's set-up) until it answers ready, for at most `wait`. `Err` is the
+/// product's own reason: a refusal at once, its last "still working" answer past the limit.
+#[allow(clippy::disallowed_methods)] // sync: a test's own thread, no async worker
+fn set_up_vm(ready: impl Fn() -> VmResult<()>, wait: Duration, pause: Duration) -> Result<Duration, String> {
+    let started = Instant::now();
+    loop {
+        match ready() {
+            Ok(()) => return Ok(started.elapsed()),
+            Err(VmError::Refused { reason, .. }) if still_working(&reason) => {
+                if started.elapsed() >= wait {
+                    return Err(format!("not ready after {wait:?}: {reason}"));
+                }
+                eprintln!("walls-live: {reason}");
+                std::thread::sleep(pause);
+            }
+            Err(why) => return Err(why.to_string()),
+        }
+    }
+}
+
 fn pass(case: &str, r: Result<String, String>) {
     match r {
         Ok(note) => eprintln!("walls-live: guests::{case}: {note}"),
@@ -866,6 +900,44 @@ fn pass(case: &str, r: Result<String, String>) {
 }
 
 // ------------------------------------------------------------------ live cases
+
+/// A fresh machine has nobody to click "Set up" in the Sandbox tab, so this makes the same
+/// product call. Only with `WALLS_LIVE_SETUP_VM=1`: it never sets a VM up on a person's PC by
+/// accident. It uses the product's own data folder, the one every other case here reads.
+#[test]
+#[ignore]
+fn setup_vm_on_a_fresh_machine() {
+    let case = "setup_vm_on_a_fresh_machine";
+    if std::env::var(SETUP_ENV).as_deref() != Ok("1") {
+        eprintln!("walls-live: skipped, guests::{case} sets Ducky's Linux VM up only with {SETUP_ENV}=1");
+        return;
+    }
+    if support::host_or_skip(hosts_for(case)).is_none() {
+        return;
+    }
+    let before = if live_engine().is_some() { "set up before" } else { "never set up" };
+    let _g = alone();
+    eprintln!("walls-live: setting Ducky's Linux VM up as the Sandbox tab does (this PC: {before}); a first set-up downloads the engine and takes minutes");
+    let took = match set_up_vm(|| vm::vm().ready_blocking(), SETUP_WAIT, Duration::from_secs(5)) {
+        Ok(took) => took,
+        Err(why) => panic!("walls-live: guests::{case}: the product's set-up did not end ready: {why}"),
+    };
+    let Some(engine) = live_engine() else {
+        panic!("walls-live: guests::{case}: the set-up answered ready after {took:?}, yet vm::production() is still None");
+    };
+    let owner = OwnerKey::new("walls-live", format!("setup-{}-{}", std::process::id(), nanos()));
+    let op = OperationKey(format!("{}/{}/version", owner.chat, owner.sandbox));
+    let asked = job("podman", &["version"], JOB);
+    let answered = within(JOB + CALL_GRACE, "podman version", move || engine.run(&op, &owner, &asked));
+    pass(
+        case,
+        match answered {
+            Ok(out) if out.exit_code == 0 => Ok(format!("ready after {took:?} (this PC: {before}); the engine answers podman version")),
+            Ok(out) => Err(format!("ready after {took:?}, but podman version exited {}: {}", out.exit_code, String::from_utf8_lossy(&out.stderr).trim())),
+            Err(why) => Err(format!("ready after {took:?}, but the engine did not answer podman version: {why}")),
+        },
+    );
+}
 
 #[test]
 #[ignore]
@@ -1104,6 +1176,42 @@ mod checks {
             assert!(CASES.iter().any(|c| c.contains(f)), "the CI filter {f:?} matches no case");
         }
         assert!(super::super::STEPS.iter().filter(|s| s.filters.contains(&"guests::")).count() >= 4, "S9.3 and S9.16-18 run guests::");
+    }
+
+    #[test]
+    fn the_set_up_waits_out_still_working_and_passes_a_refusal_on() {
+        use std::cell::Cell;
+        let busy = |said: &str| VmError::Refused { reason: format!("{said} Now: downloading Podman."), fix: "Try again shortly.".into() };
+        // Still working twice, then ready.
+        let calls = Cell::new(0);
+        let ready = || {
+            calls.set(calls.get() + 1);
+            if calls.get() < 3 { Err(busy(vm::engine::SETTING_UP)) } else { Ok(()) }
+        };
+        assert!(set_up_vm(ready, Duration::from_secs(60), Duration::ZERO).is_ok());
+        assert_eq!(calls.get(), 3);
+        // A real refusal ends it at once, with the product's own words.
+        let calls = Cell::new(0);
+        let refused = || {
+            calls.set(calls.get() + 1);
+            Err(VmError::Refused { reason: "WSL 2 is not installed".into(), fix: "Run wsl --install.".into() })
+        };
+        let why = set_up_vm(refused, Duration::from_secs(60), Duration::ZERO).unwrap_err();
+        assert!(why.contains("WSL 2 is not installed") && why.contains("wsl --install"), "{why}");
+        assert_eq!(calls.get(), 1);
+        // Past the limit the last answer is the reason.
+        let late = set_up_vm(|| Err(busy(vm::engine::STARTING)), Duration::ZERO, Duration::ZERO).unwrap_err();
+        assert!(late.contains("not ready after") && late.contains(vm::engine::STARTING), "{late}");
+        for said in [vm::engine::SETTING_UP, vm::engine::STARTING, vm::engine::CHECKING, vm::engine::STOPPING] {
+            assert!(still_working(said), "{said}");
+        }
+        assert!(!still_working("WSL 2 is not installed"));
+        // The live case does nothing without its variable, and makes the tab's own call.
+        let src = include_str!("guests.rs").replace("\r\n", "\n");
+        let body = &src[src.find("\nfn setup_vm_on_a_fresh_machine()").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.find("!= Ok(\"1\")").unwrap() < body.find("ready_blocking()").unwrap(), "the variable is read before anything is set up");
+        assert_eq!(SETUP_ENV, "WALLS_LIVE_SETUP_VM");
     }
 
     #[test]
