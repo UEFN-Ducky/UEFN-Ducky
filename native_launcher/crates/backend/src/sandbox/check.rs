@@ -258,8 +258,21 @@ fn level_word() -> &'static str {
     }
 }
 
+/// What the engine line and every line that needs the engine say on Linux.
+pub const NOT_IN_THIS_VERSION: &str = "containers: not in this version of Ducky on Linux";
+
+/// On Linux containers are left out of this version (`vm::NO_CONTAINERS_ON_LINUX`): the engine
+/// line and the lines that need it say so and pass, and nothing of Podman runs. A PC is not
+/// broken for lacking what the version leaves out; the walls lines are not touched.
+fn linux_line(linux: bool, id: &str) -> Option<Result<String, Failed>> {
+    (linux && (id == "engine" || NEEDS_ENGINE.contains(&id))).then(|| Ok(NOT_IN_THIS_VERSION.to_string()))
+}
+
 /// One step on this PC. `None`: its owner has no public call on main yet (the honest fail).
 fn production_probe(id: &str, ctx: &Ctx) -> Option<Result<String, Failed>> {
+    if let Some(line) = linux_line(cfg!(target_os = "linux"), id) {
+        return Some(line);
+    }
     match id {
         "walls" => Some(walls_step()),
         "files" => Some(files_step(ctx)),
@@ -877,13 +890,45 @@ mod tests {
         let ctx = ctx_in(&dir);
         let no_engine = super::super::vm::production().is_none();
         for id in ["nope", "image", "cap", "stack", "kube", "cluster"] {
-            if id != "nope" && !no_engine {
+            // On Linux the container lines have their own answer, engine or not.
+            if id != "nope" && (!no_engine || cfg!(target_os = "linux")) {
                 continue;
             }
             assert!(production_probe(id, &ctx).is_none(), "{id} without an engine is an honest fail");
             assert_eq!(Real.step(id, &ctx).unwrap_err().fix, NOT_CONNECTED_FIX);
         }
+        if cfg!(target_os = "linux") {
+            assert_eq!(production_probe("image", &ctx), Some(Ok(NOT_IN_THIS_VERSION.to_string())));
+        }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn on_linux_the_container_lines_say_not_in_this_version_and_pass() {
+        for id in ["engine", "image", "cap", "stack", "kube", "cluster"] {
+            assert_eq!(linux_line(true, id), Some(Ok(NOT_IN_THIS_VERSION.to_string())), "{id}");
+            assert_eq!(linux_line(false, id), None, "{id}: Windows and macOS run their own step");
+        }
+        // The native walls rows stay real steps on Linux.
+        for id in ["walls", "files", "local", "limits"] {
+            assert_eq!(linux_line(true, id), None, "{id}");
+        }
+        assert!(NOT_IN_THIS_VERSION.contains("not in this version"));
+        // A whole full check with those answers: every container line is ok, none is skipped.
+        struct Linux;
+        impl Runner for Linux {
+            fn step(&mut self, id: &str, _: &Ctx) -> Result<String, Failed> {
+                linux_line(true, id).unwrap_or_else(|| Ok(String::new()))
+            }
+            fn level(&self) -> String {
+                "native".into()
+            }
+        }
+        let dir = root("linux-lines");
+        let lines = run_in(&dir, Mode::Full, &mut Linux, |_| {});
+        assert!(lines.iter().all(|l| l.ok), "{lines:?}");
+        assert!(lines.iter().filter(|l| l.id == "engine" || NEEDS_ENGINE.contains(&l.id.as_str())).all(|l| l.text == NOT_IN_THIS_VERSION));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

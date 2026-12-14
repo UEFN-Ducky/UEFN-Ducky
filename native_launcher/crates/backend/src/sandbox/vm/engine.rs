@@ -308,15 +308,9 @@ pub fn state_from(os: Os, name: &str, probes: &Probes) -> MachineState {
             ),
             Some(Wsl::Ready) => machine_state(os, name, probes),
         },
-        Os::Linux => {
-            if !probes.tool {
-                cannot("podman is not installed", install_podman_fix(probes.distro.as_deref()))
-            } else if probes.info_ok {
-                MachineState::Ready
-            } else {
-                MachineState::NotSetUp
-            }
-        }
+        // No containers on Linux in this version, whatever Podman the PC has: the same state
+        // as a Windows PC without virtualization, so nothing offers a set-up and no job starts.
+        Os::Linux => cannot(super::NO_CONTAINERS_ON_LINUX, super::NO_CONTAINERS_ON_LINUX_FIX),
         Os::MacOs => match probes.macos_major {
             Some(major) if major < 13 => cannot(
                 format!("macOS {major} is too old for the sandbox VM"),
@@ -611,16 +605,6 @@ impl PodmanDriver {
     }
 }
 
-fn os_release_ids() -> Option<String> {
-    let text = std::fs::read_to_string("/etc/os-release").ok()?;
-    let ids: Vec<String> = text
-        .lines()
-        .filter_map(|l| l.strip_prefix("ID=").or_else(|| l.strip_prefix("ID_LIKE=")))
-        .map(|v| v.trim_matches('"').to_string())
-        .collect();
-    Some(ids.join(" "))
-}
-
 impl Driver for PodmanDriver {
     fn probe(&self) -> Probes {
         let mut p = Probes::default();
@@ -636,14 +620,8 @@ impl Driver for PodmanDriver {
                 }
                 p.machines = self.run_tool(&["machine", "list", "--format", "json"], CALL_LIMIT).ok().filter(|r| r.ok).map(|r| r.stdout);
             }
-            Os::Linux => {
-                p.distro = os_release_ids();
-                p.tool = run_limited(podman(self.os, &self.paths, &self.machine).command(&["--version"]), CALL_LIMIT).is_ok_and(|r| r.ok);
-                if p.tool {
-                    p.info_ok = self.info_ok();
-                }
-                return p;
-            }
+            // Nothing of Podman runs on Linux in this version: the state needs no fact.
+            Os::Linux => return p,
             Os::MacOs => {
                 let mut sw = Command::new("sw_vers");
                 sw.arg("-productVersion");
@@ -1309,7 +1287,7 @@ pub(crate) mod tests {
         // No Podman: not known, and the state keeps the reason and the fix callers show.
         assert!(!linux_engine_on(Some(empty.as_os_str())));
         assert!(!linux_engine_on(None));
-        assert!(matches!(state_from(Os::Linux, "x", &Probes::default()), MachineState::Cannot { reason, .. } if reason == "podman is not installed"));
+        assert!(matches!(state_from(Os::Linux, "x", &Probes::default()), MachineState::Cannot { reason, .. } if reason == super::super::NO_CONTAINERS_ON_LINUX));
         // The Linux driver answers with that lookup on this process's PATH.
         let mut p = paths();
         assert_eq!(PodmanDriver::new(Os::Linux, p.clone()).set_up_before(), linux_engine_on(std::env::var_os("PATH").as_deref()));
@@ -1360,16 +1338,22 @@ pub(crate) mod tests {
         let no_virt = Probes { wsl: Some(Wsl::VirtualizationOff), ..Probes::default() };
         assert!(matches!(state_from(Os::Windows, "ducky-1", &no_virt), MachineState::Cannot { fix, .. } if fix.contains("BIOS")));
 
-        // Linux: missing Podman gets a fix for its distribution.
-        let ubuntu = Probes { distro: Some("ubuntu debian".into()), ..Probes::default() };
-        assert_eq!(
-            state_from(Os::Linux, "x", &ubuntu),
-            MachineState::Cannot { reason: "podman is not installed".into(), fix: "Install podman: sudo apt install podman".into() }
-        );
-        let fedora = Probes { distro: Some("fedora".into()), ..Probes::default() };
-        assert!(matches!(state_from(Os::Linux, "x", &fedora), MachineState::Cannot { fix, .. } if fix.contains("dnf")));
-        assert_eq!(state_from(Os::Linux, "x", &Probes { tool: true, info_ok: true, ..Probes::default() }), MachineState::Ready);
-        assert_eq!(state_from(Os::Linux, "x", &Probes { tool: true, ..Probes::default() }), MachineState::NotSetUp);
+        // Linux: no containers in this version, with Podman or without, running or not.
+        let no_containers = MachineState::Cannot { reason: super::super::NO_CONTAINERS_ON_LINUX.into(), fix: super::super::NO_CONTAINERS_ON_LINUX_FIX.into() };
+        for probes in [
+            Probes::default(),
+            Probes { distro: Some("ubuntu debian".into()), ..Probes::default() },
+            Probes { tool: true, ..Probes::default() },
+            Probes { tool: true, info_ok: true, ..Probes::default() },
+        ] {
+            assert_eq!(state_from(Os::Linux, "x", &probes), no_containers, "{probes:?}");
+        }
+        assert!(matches!(no_containers.engine_state(), EngineState::Refused { .. }), "what a PC that can't use the VM reports");
+        // The Linux driver gathers no fact: it runs no `podman`.
+        assert_eq!(PodmanDriver::new(Os::Linux, paths()).probe(), Probes::default());
+        let source = include_str!("engine.rs");
+        let probe = &source[source.find("impl Driver for PodmanDriver").unwrap()..];
+        assert!(probe[..probe.find("Os::MacOs =>").unwrap()].contains("Os::Linux => return p,"));
 
         // macOS: below 13 cannot; limactl prints one object per line.
         let old = Probes { macos_major: Some(12), tool: true, ..Probes::default() };
