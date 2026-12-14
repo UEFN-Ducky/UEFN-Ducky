@@ -621,7 +621,9 @@ mod tests {
         let (start, kill) = mcp_session::plan_vm(&vm, &work.join("server.js"), &[], &work, &[], "t2").unwrap();
         // The server leads its own process group and writes its id where the kill reads it.
         assert_eq!(start.args[4..7], ["ducky-chat-1-box", "sh", "-c"]);
-        assert!(start.args[7].contains("exec setsid") && start.args[9].contains("echo $$ > \"$1\""));
+        // args: … sh -c <script> <$0> <$1 = the pid file> <the server>.
+        assert!(start.args[7].contains("exec setsid") && start.args[7].contains("echo $$ > \"$1\""), "{:?}", start.args);
+        assert_eq!(start.args[9..], ["/tmp/ducky-mcp-t2.pgid", "/sandbox/work/server.js"]);
         assert_eq!(kill.program, PathBuf::from("podman.exe"));
         assert_eq!(kill.args[..4], ["exec", "ducky-chat-1-box", "sh", "-c"]);
         assert!(kill.args[4].contains("kill -KILL -- \"-$g\"") && kill.args[4].contains("-gt 1"));

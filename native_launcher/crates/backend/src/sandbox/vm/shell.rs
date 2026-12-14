@@ -18,18 +18,26 @@ pub const USE_PIP: &str = "Use pip in a VM sandbox.";
 pub const NOT_MOUNTED: &str = "This folder is not inside the sandbox's box (only work, downloads, home, appdata, temp and logs are).";
 
 /// `<sandbox>/<sub>/…` as the box sees it: `/sandbox/<sub>/…`, forward slashes. `None` for a
-/// path outside the five work folders and `logs`, or one that climbs out with `..`.
+/// path outside the five work folders and `logs`, or one that climbs out with `..`. Names keep
+/// their own case (Linux tells `Local` from `local`); the inside check ignores it on Windows.
 pub fn box_path(sandbox: &Path, host: &Path) -> Option<String> {
-    let rel = crate::sandbox::paths::norm(host).strip_prefix(crate::sandbox::paths::norm(sandbox)).ok()?.to_path_buf();
+    use crate::sandbox::paths::{fold_case, norm, resolved};
+    let real = resolved(host);
+    // How deep under the sandbox, compared the PC's way; then that many names in their own case.
+    let depth = fold_case(&real).strip_prefix(norm(sandbox)).ok()?.components().count();
+    let all: Vec<Component> = real.components().collect();
     let mut parts = Vec::new();
-    for part in rel.components() {
+    for part in &all[all.len().checked_sub(depth)?..] {
         match part {
             Component::Normal(name) => parts.push(name.to_string_lossy().into_owned()),
             _ => return None,
         }
     }
-    let first = parts.first()?;
-    FOLDERS.iter().any(|(sub, _)| sub == first).then(|| format!("{BOX_ROOT}/{}", parts.join("/")))
+    // The mount's own name, whatever case the PC path was typed in.
+    let first = parts.first_mut()?;
+    let (sub, _) = FOLDERS.iter().find(|(sub, _)| if cfg!(windows) { sub.eq_ignore_ascii_case(first.as_str()) } else { *sub == first.as_str() })?;
+    *first = sub.to_string();
+    Some(format!("{BOX_ROOT}/{}", parts.join("/")))
 }
 
 /// The box's environment: its home, temp and caches under `/sandbox`, polling file watchers
@@ -173,7 +181,17 @@ mod tests {
         assert_eq!(box_path(&sbx(), &sbx().join("work").join("repo").join("src")).as_deref(), Some("/sandbox/work/repo/src"));
         assert_eq!(box_path(&sbx(), &sbx().join("logs")).as_deref(), Some("/sandbox/logs"));
         assert_eq!(box_path(&sbx(), &sbx().join("appdata").join("Local")).as_deref(), Some("/sandbox/appdata/Local"));
-        assert_eq!(from_work_in_box("ls"), "cd -- '/sandbox/work' && ls");
+        // `sh_quote` leaves a plain path as it is.
+        assert_eq!(from_work_in_box("ls"), "cd -- /sandbox/work && ls");
+        // Linux tells names apart by case and keeps spaces: both arrive as they are.
+        assert_eq!(box_path(&sbx(), &sbx().join("work").join("My App").join("README.md")).as_deref(), Some("/sandbox/work/My App/README.md"));
+        assert_eq!(box_path(&sbx(), &sbx().join("work").join("a").join("..").join("Src")).as_deref(), Some("/sandbox/work/Src"));
+        if cfg!(windows) {
+            // The PC compares without case (drive letter, folders); the mount keeps its own name.
+            let typed = PathBuf::from(r"c:\USERS\p\appdata\local\uefn-ducky\Sandboxes\CHAT-1\Work\Repo");
+            assert_eq!(box_path(&sbx(), &typed).as_deref(), Some("/sandbox/work/Repo"));
+            assert_eq!(box_path(&sbx(), &sbx().join("work/repo/src")).as_deref(), Some("/sandbox/work/repo/src"));
+        }
     }
 
     #[test]
@@ -183,6 +201,10 @@ mod tests {
         assert_eq!(box_path(&sbx(), &sbx().join("builds")), None);
         assert_eq!(box_path(&sbx(), &sbx().join("work").join("..").join("..").join("other")), None);
         assert_eq!(box_path(&sbx(), &std::env::temp_dir()), None);
+        // Beside the sandbox, a name that starts with its name or with a mounted folder's.
+        assert_eq!(box_path(&sbx(), &sbx().parent().unwrap().join("chat-12").join("work")), None);
+        assert_eq!(box_path(&sbx(), &sbx().join("work2")), None);
+        assert_eq!(box_path(&sbx(), &sbx().join("work").join("..").join("..").join("chat-2").join("work")), None);
         let refused = terminal("chat-1", &sbx(), &sbx(), "bash", &[], || panic!("no box for an unmounted folder"));
         assert_eq!(refused.unwrap_err(), NOT_MOUNTED);
     }

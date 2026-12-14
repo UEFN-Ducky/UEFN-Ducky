@@ -319,6 +319,21 @@ pub fn is_gone(path: &Path) -> bool {
 /// `normcase(realpath(abspath(path)))`: links of the part that exists resolved, `..` folded,
 /// and on Windows one case and one slash.
 pub fn norm(path: &Path) -> PathBuf {
+    fold_case(&resolved(path))
+}
+
+/// `path` in one case on Windows (its names compare without case there); as it is elsewhere.
+pub fn fold_case(path: &Path) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(path.to_string_lossy().to_lowercase())
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// [`norm`] with the names' own case kept (the case on disk for the part that exists): for a
+/// path that is handed on to a place where case matters, like the Linux box.
+pub fn resolved(path: &Path) -> PathBuf {
     let absolute = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(path) };
     let mut folded = PathBuf::new();
     for part in absolute.components() {
@@ -350,7 +365,7 @@ pub fn norm(path: &Path) -> PathBuf {
     let text = out.to_string_lossy().into_owned();
     let text = text.strip_prefix(r"\\?\").unwrap_or(&text).to_string();
     if cfg!(windows) {
-        PathBuf::from(text.replace('/', "\\").to_lowercase())
+        PathBuf::from(text.replace('/', "\\"))
     } else {
         PathBuf::from(text)
     }

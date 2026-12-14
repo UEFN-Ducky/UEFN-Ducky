@@ -1206,7 +1206,7 @@ mod tests {
         let refused = start_with(vm_walls, |_| None, "box-not-ready", "app", argv(&["python3"]), &dir, &BTreeMap::new(), dir.join("box-not-ready.log"), Map::new(), 0);
         let said = refused.err().expect("refused");
         assert_eq!(said, vm_apps::BOX_NOT_READY);
-        assert!(said.contains("sandbox_status") && said.contains("try again"), "it says what to do");
+        assert!(said.contains("sandbox_status") && said.contains("Try again"), "it says what to do");
         assert_ne!(said, super::super::walls::wrapper::IN_THE_VM);
         assert_eq!(of("box-not-ready").len(), before, "nothing started outside the box");
     }
