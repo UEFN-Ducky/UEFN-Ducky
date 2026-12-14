@@ -344,9 +344,9 @@ mod tests {
         assert!(matches!(containment_for(Os::Mac, &policy()), Containment::Seatbelt(_)));
         assert_eq!(containment_for(Os::Linux, &policy()), Containment::Bubblewrap);
         assert_eq!(request(Os::Linux, &policy(), &command()).unwrap().command, "git status");
-        // No adapter is registered yet, so no OS gets a request through policy_for.
+        // Only this build's own OS has an adapter, so no other OS gets a request through policy_for.
         for os in [Os::Windows, Os::Mac, Os::Linux] {
-            assert!(policy_for(os, &policy(), &command()).is_err());
+            assert_eq!(policy_for(os, &policy(), &command()).is_ok(), Os::host() == Some(os), "{os:?}");
         }
     }
 

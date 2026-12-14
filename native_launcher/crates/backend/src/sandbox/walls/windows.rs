@@ -155,8 +155,16 @@ mod tests {
         let p = rules(false);
         assert_eq!(p.deny, vec![PathBuf::from(PROFILE), crate::app_data_dir()]);
         let s = sbx("chatX");
-        assert!(s.join("work").starts_with(crate::app_data_dir()), "the grant lies inside the denied parent");
         assert!(p.rw.contains(&s.join("work")));
+        // Windows keeps its sandboxes outside Ducky's data (S1.18); elsewhere the grant lies
+        // inside the denied parent. Either way, nothing else of Ducky's data is granted.
+        let data = crate::app_data_dir();
+        if !cfg!(windows) {
+            assert!(s.join("work").starts_with(&data), "the grant lies inside the denied parent");
+        }
+        for g in grants(&p).filter(|g| g.starts_with(&data)) {
+            assert!(g.starts_with(&s) || g.starts_with(paths::tools_root()), "{g:?} opens Ducky's data");
+        }
         // No grant opens a denied folder or one of its parents as a whole.
         for d in &p.deny {
             assert!(grants(&p).all(|g| !d.starts_with(g)), "{d:?} is granted whole");

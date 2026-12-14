@@ -586,7 +586,9 @@ mod tests {
         for os in [Os::Windows, Os::Mac, Os::Linux] {
             let c = no_op(os, dir);
             assert_eq!(c.cwd, dir);
-            assert!(c.program.is_absolute() || os == Os::Windows, "{os:?}");
+            // By each OS's own spelling: a Windows host does not call `/usr/bin/true` absolute, nor a Unix host `C:\...`.
+            let program = c.program.to_string_lossy();
+            assert!(if os == Os::Windows { program.ends_with("cmd.exe") && c.program.parent().is_some() } else { program.starts_with('/') }, "{os:?}: {program}");
         }
     }
 }
