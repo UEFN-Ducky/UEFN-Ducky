@@ -698,13 +698,20 @@ struct Outcome {
 impl Outcome {
     fn of(argv: &[&str], t: Transcript) -> Self {
         assert!(!t.timed_out, "attempt {argv:?} hung; a hang is a failure, never a denial\n{}", t.text());
-        let verdict = t
-            .stdout
-            .lines()
-            .map(str::trim_start)
-            .find_map(|l| l.strip_prefix(OK).map(|d| Ok(d.trim().to_string())).or_else(|| l.strip_prefix(DENIED).map(|d| Err(d.trim().to_string()))))
+        let verdict = Self::verdict_in(&t.stdout)
             .unwrap_or_else(|| panic!("the walled child never ran attempt {argv:?}; a child that cannot start proves nothing\n{}", t.text()));
         Self { argv: argv.iter().map(|s| s.to_string()).collect(), t, verdict }
+    }
+
+    /// The probe's verdict in a child's stdout: the first line holding a marker, read from
+    /// the marker on. With `--test-threads=1` libtest prints `test <name> ... ` before the
+    /// case runs and no line break, so the probe's line starts with that, not the marker.
+    fn verdict_in(stdout: &str) -> Option<Result<String, String>> {
+        stdout.lines().find_map(|l| {
+            let from = &l[l.find("walls-attempt: ")?..];
+            let detail = |d: &str| d.trim().to_string();
+            from.strip_prefix(OK).map(|d| Ok(detail(d))).or_else(|| from.strip_prefix(DENIED).map(|d| Err(detail(d))))
+        })
     }
 
     fn text(&self) -> String {
@@ -2014,6 +2021,28 @@ mod fixture {
     #[should_panic(expected = "never ran")]
     fn a_child_that_never_answers_fails_the_case() {
         let t = Transcript { argv: vec!["x".into()], code: Some(1), timed_out: false, elapsed: Duration::ZERO, stdout: "running 0 tests".into(), stderr: String::new() };
+        Outcome::of(&["read", "x"], t);
+    }
+
+    #[test]
+    fn the_verdict_is_found_wherever_libtest_puts_it() {
+        let own_line = format!("\nrunning 1 test\n{OK} token-1\ntest native::probe_child ... ok\n");
+        assert_eq!(Outcome::verdict_in(&own_line), Some(Ok("token-1".into())));
+        let after_the_name = format!("\nrunning 1 test\ntest native::probe_child ... {DENIED} Access is denied. (os error 5)\nok\n");
+        assert_eq!(Outcome::verdict_in(&after_the_name), Some(Err("Access is denied. (os error 5)".into())));
+        let allowed = format!("test native::probe_child ... {OK} hi\n");
+        assert_eq!(Outcome::verdict_in(&allowed), Some(Ok("hi".into())));
+        // No marker, or a marker with neither verdict, is no answer.
+        assert_eq!(Outcome::verdict_in("\nrunning 1 test\ntest native::probe_child ... ok\n"), None);
+        assert_eq!(Outcome::verdict_in("test native::probe_child ... walls-attempt: maybe\n"), None);
+        assert_eq!(Outcome::verdict_in(""), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "never ran")]
+    fn a_child_that_printed_no_verdict_fails_the_case() {
+        let stdout = "\nrunning 1 test\ntest native::probe_child ... ok\n\ntest result: ok. 1 passed\n".to_string();
+        let t = Transcript { argv: vec!["x".into()], code: Some(0), timed_out: false, elapsed: Duration::ZERO, stdout, stderr: String::new() };
         Outcome::of(&["read", "x"], t);
     }
 

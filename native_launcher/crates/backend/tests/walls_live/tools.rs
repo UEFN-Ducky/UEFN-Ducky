@@ -1061,7 +1061,13 @@ fn verdict(run: &Transcript) -> Result<Option<String>, String> {
     if !run.ok() {
         return Err(format!("the case failed\n{}", run.text()));
     }
-    Ok(run.stdout.lines().find_map(|line| line.trim().strip_prefix(SKIP)).map(|why| why.trim().to_string()))
+    Ok(run.stdout.lines().find_map(skip_in))
+}
+
+/// A child's skip reason on `line`. With `--test-threads=1` libtest prints `test <name> ... `
+/// before the case runs and no line break, so the case's first line starts with that.
+fn skip_in(line: &str) -> Option<String> {
+    line.find(SKIP).map(|at| line[at + SKIP.len()..].trim().to_string())
 }
 
 /// Runs a phase until it prints [`READY`], then kills it: a backend that dies mid-work.
@@ -1080,11 +1086,11 @@ fn run_until_ready(cmd: &mut Command, timeout: Duration) -> Result<Option<String
     let mut seen = Vec::new();
     while begun.elapsed() < timeout {
         match rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(line) if line.trim() == READY => return Ok(None), // the guard kills it on return
+            Ok(line) if line.trim_end().ends_with(READY) => return Ok(None), // the guard kills it on return
             Ok(line) => seen.push(line),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                let skipped = seen.iter().find_map(|l| l.trim().strip_prefix(SKIP)).map(|why| why.trim().to_string());
+                let skipped = seen.iter().find_map(|l| skip_in(l));
                 return skipped.map(Some).ok_or_else(|| format!("ended before it was ready\n{}", seen.join("\n")));
             }
         }
@@ -1272,6 +1278,8 @@ mod plain {
         assert_eq!(verdict(&transcript(Some(0), false, one)), Ok(None));
         let skipped = format!("running 1 test\n{SKIP} npm is not installed on this PC\n");
         assert_eq!(verdict(&transcript(Some(0), false, &skipped)), Ok(Some("npm is not installed on this PC".into())));
+        let after_the_name = format!("running 1 test\ntest tools::c01 ... {SKIP} npm is not installed on this PC\nok\n");
+        assert_eq!(verdict(&transcript(Some(0), false, &after_the_name)), Ok(Some("npm is not installed on this PC".into())));
         assert!(verdict(&transcript(None, true, one)).unwrap_err().contains("timed out"));
         assert!(verdict(&transcript(Some(0), false, "running 0 tests\n")).unwrap_err().contains("matched no case"));
         assert!(verdict(&transcript(Some(0), false, "error: no such test")).is_err());
