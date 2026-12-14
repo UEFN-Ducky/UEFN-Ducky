@@ -565,6 +565,12 @@ fn says_sh_limit(answer: &str) -> bool {
     answer.contains("260 characters") && answer.contains("powershell")
 }
 
+/// A traced run's answer says these walls can't tell what they blocked: the product's note,
+/// which it sends with an empty `denied` list (`walls::denials::add_to_answer`).
+fn trace_not_available(out: &Value) -> bool {
+    out["denied_note"] == backend::sandbox::walls::denials::NOT_AVAILABLE
+}
+
 fn c14_trace(s: &Sbx) -> Case {
     let (secret, token) = s.plant("c14-denied/secret.txt");
     let out = s.call("run", json!({"command": format!("cat {}", sh(&secret)), "trace": true, "timeout_s": 60}));
@@ -573,13 +579,15 @@ fn c14_trace(s: &Sbx) -> Case {
     assert!(!reply.contains(&token), "the denied file's content came back");
     // S3.9: Windows' native walls answer a `denied` list; elsewhere the answer says it is not available.
     match out.get("denied") {
+        // First: the product answers `denied: []` together with its note (macOS, Linux, the VM),
+        // and an empty list names no folder.
+        _ if trace_not_available(&out) => {
+            assert!(!cfg!(windows) || out["walls"] == "vm", "Windows' native walls must trace: {reply}");
+            eprintln!("C14: the read was refused; trace: not available on this OS (S3.9's documented outcome), so no denied folder is checked");
+        }
         Some(Value::Array(denied)) => {
             let listed = Value::Array(denied.clone()).to_string();
             assert!(names_an_ancestor(&listed, &secret), "`denied` names no folder that holds {}: {reply}", secret.display());
-        }
-        _ if reply.contains(backend::sandbox::walls::denials::NOT_AVAILABLE) => {
-            assert!(!cfg!(windows) || out["walls"] == "vm", "Windows' native walls must trace: {reply}");
-            eprintln!("C14: trace is not available with these walls (S3.9's documented outcome)");
         }
         _ => panic!("`run` with trace=true (S3.9) gave neither a `denied` list nor '{}': {reply}", backend::sandbox::walls::denials::NOT_AVAILABLE),
     }
@@ -1849,6 +1857,20 @@ mod plain {
         fs::write(deep.join("notes.txt"), b"podman").unwrap();
         assert_eq!(engine_files(root.path(), 7), [deep.join("podman-remote")]);
         assert!(engine_files(root.path(), 1).is_empty(), "not past its depth");
+    }
+
+    #[test]
+    fn a_trace_answer_with_the_note_is_not_read_as_a_denied_list() {
+        // macOS CI, Dec 14 2026: the read was refused, and the answer held both fields.
+        let mac = json!({"ok": false, "exit_code": 1, "denied": [], "denied_note": "Not available on this OS."});
+        assert!(trace_not_available(&mac));
+        let mut built = serde_json::Map::new();
+        backend::sandbox::walls::denials::add_to_answer(&mut built, None);
+        assert!(trace_not_available(&Value::Object(built)), "the product's own answer without a report");
+        // Windows' native walls: a list and no note, so the folder check runs.
+        assert!(!trace_not_available(&json!({"denied": ["C:/Users/p/outside"]})));
+        assert!(!trace_not_available(&json!({"denied": []})), "an empty list without the note is a failed trace");
+        assert!(!trace_not_available(&json!({"ok": false})));
     }
 
     #[test]
