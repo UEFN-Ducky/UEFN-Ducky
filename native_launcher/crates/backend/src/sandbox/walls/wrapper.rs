@@ -129,6 +129,13 @@ fn rules_for(owner: &str, letters: Option<Letters>) -> Result<Policy, String> {
     }
 }
 
+/// For a launcher whose walls hook was never connected: something started in a sandbox
+/// folder is refused with [`NO_RULES`], never started unwalled. `None` = `path` is outside
+/// every sandbox, start it as it is.
+pub fn unconnected(path: &Path) -> Option<String> {
+    (!crate::sandbox::paths::owner_of(path).is_empty()).then(|| NO_RULES.to_string())
+}
+
 pub(super) fn this_exe() -> Result<PathBuf, String> {
     std::env::current_exe().map_err(|e| format!("Ducky could not find its own program: {e}"))
 }
@@ -418,6 +425,16 @@ mod tests {
         assert_eq!(&level_for(&chat), super::super::level::level(), "no choice: the PC's level");
         let native = choose(&chat, &Level::Native("processcontainer"), |owner| Ok(Wrapper::plain(EXE.into(), rules(owner)?))).unwrap().expect("wrapped");
         assert_eq!(native.policy.container, format!("ducky-sbx-{chat}"));
+    }
+
+    #[test]
+    fn an_unconnected_launcher_refuses_a_sandbox_folder_only() {
+        let root = crate::sandbox::paths::root().join(format!("unconnected-{}", crate::api::uuid4()));
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        assert_eq!(unconnected(&work).as_deref(), Some(NO_RULES), "never started unwalled");
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(unconnected(&std::env::temp_dir()), None, "outside every sandbox: as before");
     }
 
     #[test]

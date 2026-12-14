@@ -84,9 +84,13 @@ pub fn connect_walls(walls: WallsOf) {
     let _ = WALLS.set(walls);
 }
 
-/// Not connected = no walls are live in this build: the sandbox shares the PC's loopback.
 pub(super) fn walls_of(conv_id: &str) -> Result<Walls, String> {
-    WALLS.get().map_or(Ok(Walls::Off), |walls| walls(conv_id))
+    walls_from(WALLS.get().copied(), conv_id)
+}
+
+/// Not connected = refused: an unknown sandbox is never treated as one with no walls.
+fn walls_from(hook: Option<WallsOf>, conv_id: &str) -> Result<Walls, String> {
+    hook.map_or_else(|| Err(super::walls::wrapper::NO_RULES.to_string()), |walls| walls(conv_id))
 }
 
 /// One relay's byte streams, and what keeps it alive.
@@ -544,8 +548,19 @@ pub(super) mod tests {
             assert_eq!(way(Walls::Native { loopback_open: true }, windows), Ok(Way::Direct));
             assert_eq!(way(Walls::Vm, windows), Ok(Way::Vm));
         }
-        assert_eq!(walls_of("chat"), Ok(Walls::Off), "no walls are live until they connect");
         assert_eq!(Vm { conv_id: "c1".into() }.args(80), ["exec", "-i", "ducky-c1", "nc", "127.0.0.1", "80"]);
+    }
+
+    #[test]
+    fn walls_that_never_connected_refuse_the_relay() {
+        let no_rules = super::super::walls::wrapper::NO_RULES;
+        assert_eq!(walls_from(None, "chat"), Err(no_rules.to_string()), "never read as no walls");
+        // Refused before any way is chosen: nothing is forwarded.
+        assert_eq!(walls_from(None, "chat").and_then(|walls| way(walls, cfg!(windows))), Err(no_rules.to_string()));
+        // Connected: the hook's own answer, unchanged.
+        assert_eq!(walls_from(Some(|_| Ok(Walls::Vm)), "chat"), Ok(Walls::Vm));
+        assert_eq!(walls_from(Some(|_| Ok(Walls::Off)), "chat"), Ok(Walls::Off));
+        assert_eq!(walls_from(Some(|_| Err("the fix".into())), "chat"), Err("the fix".to_string()));
     }
 
     #[test]

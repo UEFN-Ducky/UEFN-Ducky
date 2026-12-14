@@ -65,10 +65,23 @@ fn vm_start(label: &str, caller: &[(String, String)], workdir: &Path, link: Opti
 
 static WALLS: OnceLock<WallsLink> = OnceLock::new();
 
-/// wall-link connects the walls once at startup. Until then terminals start as before
-/// (nothing on main can wall them yet).
+/// wall-link connects the walls once at startup. Until then a terminal in a sandbox folder
+/// is refused (`wrapper::NO_RULES`); one outside every sandbox starts as before.
 pub fn connect_walls(link: WallsLink) {
     let _ = WALLS.set(link);
+}
+
+/// For tests that open a real terminal in a sandbox folder: connects walls that are off
+/// (never connected = refused).
+#[cfg(test)]
+pub(crate) fn connect_walls_off() {
+    fn never(_: &Path, _: &[String], _: &[String]) -> Result<walls::Wrap, String> {
+        Err(walls::wrapper::NO_RULES.to_string())
+    }
+    fn no_box(_: &str, _: &Path) -> Result<crate::sandbox::vm::guest::BoxReady, String> {
+        Err(walls::wrapper::NO_RULES.to_string())
+    }
+    connect_walls(WallsLink { level: || walls::Level::Off, wrap: never, vm_box: no_box });
 }
 
 /// The pure choice for a terminal started in `workdir`: `Ok(None)` = start `argv` as is,
@@ -139,7 +152,8 @@ fn walled_launch(
     link: Option<WallsLink>,
 ) -> Result<Launch, String> {
     let plain = |argv, env| Launch { argv, env, walled: false, held: None, cwd: None };
-    let Some(link) = link else { return Ok(plain(argv, env)) };
+    // Never connected: a sandbox folder is refused, never started unwalled.
+    let Some(link) = link else { return walls::wrapper::unconnected(workdir).map_or_else(|| Ok(plain(argv, env)), Err) };
     let added = sandbox_env_for(workdir, caller);
     let mut keep: Vec<String> = caller.iter().map(|(name, _)| name.clone()).collect();
     keep.extend(added.iter().map(|(name, _)| name.clone()));
@@ -1674,6 +1688,8 @@ mod tests {
         let conv = crate::sandbox::paths::owner_of(&sbx.1);
         let (api, dir) = leaked_api();
         let mgr: &'static super::Manager = Box::leak(Box::new(super::Manager::default()));
+        // A real shell in a sandbox folder: walls connected and off (never connected = refused).
+        super::connect_walls_off();
         let first = mgr.sandbox_shell(&api, &conv, "", "").await;
         assert_eq!(first["ok"], true, "{first}");
         assert_eq!(first["reused"], false);
@@ -1787,9 +1803,10 @@ mod tests {
         let env = vec![("PATH".to_string(), "/usr/bin".to_string())];
         let (argv, got_env, walled) = walled_argv(shell.clone(), env.clone(), &[], &outside, Some(link)).unwrap();
         assert_eq!((argv, got_env, walled), (shell.clone(), env.clone(), false));
-        // Not connected yet: exactly as before.
+        // Not connected: outside a sandbox as before, in one refused (never unwalled).
+        assert_eq!(walled_argv(shell.clone(), env.clone(), &[], &outside, None).unwrap(), (shell.clone(), env.clone(), false));
         let sbx = SandboxWork::new();
-        assert_eq!(walled_argv(shell.clone(), env.clone(), &[], &sbx.1, None).unwrap(), (shell, env, false));
+        assert_eq!(walled_argv(shell, env, &[], &sbx.1, None).unwrap_err(), walls::wrapper::NO_RULES);
     }
 
     #[test]

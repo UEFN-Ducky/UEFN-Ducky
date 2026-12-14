@@ -292,6 +292,8 @@ mod tests {
     // A real program in a throwaway chat's sandbox (under app data), stopped and removed after.
     #[tokio::test]
     async fn a_launch_leaves_a_watched_row() {
+        // A real program in a sandbox folder: walls connected and off (never connected = refused).
+        programs::connect_walls_off();
         let api = api();
         let conv = format!("chat-dispatch-watch-{}", crate::api::uuid4());
         let (program, args) = if cfg!(windows) { ("powershell", json!(["-NoProfile", "-Command", "Start-Sleep 20"])) } else { ("sleep", json!(["20"])) };

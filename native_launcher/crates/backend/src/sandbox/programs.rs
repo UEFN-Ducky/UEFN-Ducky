@@ -271,9 +271,17 @@ pub fn connect_walls(walls: Walls) {
     let _ = WALLS.set(walls);
 }
 
-// ponytail: until walls::for_path is connected (wall-link), programs start as before.
-fn walls_off(_: &Path, _: &[String], _: &[String], _: &Path) -> Option<Result<Wrap, String>> {
-    None
+/// For tests that start a real program in a sandbox folder: connects walls that are off
+/// (never connected = refused).
+#[cfg(test)]
+pub(crate) fn connect_walls_off() {
+    connect_walls(|_, _, _, _| None);
+}
+
+/// The walls were never connected: a program in a sandbox folder is refused, never started
+/// unwalled; one outside every sandbox starts as it is.
+fn walls_unconnected(cwd: &Path, _: &[String], _: &[String], _: &Path) -> Option<Result<Wrap, String>> {
+    super::walls::wrapper::unconnected(cwd).map(Err)
 }
 
 /// A VM PC's walls answer `IN_THE_VM` when the box lookup gave nothing: the chat's box is
@@ -462,7 +470,7 @@ pub fn read_tail(log: &Path, max_chars: usize) -> String {
 /// walls helper; `argv` stays the command as given (the manifest and `relaunch` use it).
 #[allow(clippy::too_many_arguments)]
 pub fn start(conv_id: &str, name: &str, argv: Vec<String>, cwd: &Path, env: &BTreeMap<String, String>, log: PathBuf, ports: Map<String, Value>, memory_mb: i64) -> Result<Arc<Program>, String> {
-    start_with(WALLS.get().copied().unwrap_or(walls_off), vm_apps::vm_for(), conv_id, name, argv, cwd, env, log, ports, memory_mb)
+    start_with(WALLS.get().copied().unwrap_or(walls_unconnected), vm_apps::vm_for(), conv_id, name, argv, cwd, env, log, ports, memory_mb)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1069,6 +1077,28 @@ mod tests {
         let dir = std::env::temp_dir();
         let refused = start_with(no_walls, |_| None, "walls-test", "app", argv(&["python"]), &dir, &BTreeMap::new(), dir.join("never.log"), Map::new(), 0);
         assert_eq!(refused.err().as_deref(), Some("no walls on this PC: the fix"), "refused, never started unwalled");
+    }
+
+    #[test]
+    fn walls_that_never_connected_refuse_a_sandbox_program() {
+        let root = paths::root().join(format!("unconnected-{}", crate::api::uuid4()));
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let (program, args) = sleeper();
+        let given: Vec<String> = std::iter::once(program.to_string_lossy().into_owned()).chain(args).collect();
+        let refused = start_with(walls_unconnected, |_| None, "unconnected-test", "app", given.clone(), &work, &BTreeMap::new(), root.join("logs").join("1.log"), Map::new(), 0);
+        assert_eq!(refused.err().as_deref(), Some(crate::sandbox::walls::wrapper::NO_RULES), "refused, never started unwalled");
+        assert!(of("unconnected-test").is_empty(), "no process was started");
+        let _ = std::fs::remove_dir_all(&root);
+        // Outside every sandbox nothing is walled: it starts as it is.
+        let dir = std::env::temp_dir().join(format!("ducky-unconnected-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(walls_unconnected(&dir, &given, &[], Path::new("p")).is_none());
+        let log = dir.join("1.log");
+        let prog = start_with(walls_unconnected, |_| None, "unconnected-outside", "app", given, &dir, &BTreeMap::new(), log.clone(), Map::new(), 0).unwrap();
+        assert!(prog.alive());
+        cleanup(&prog, &log, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
