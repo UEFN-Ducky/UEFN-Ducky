@@ -7,6 +7,11 @@
 //! longest gives its letter up; none idle, the call waits, then answers [`NO_LETTER`].
 //! Every OS call goes through [`Dos`], so the tests run on any OS.
 //!
+//! Other Ducky processes (a test copy, `sandbox-check`) pick letters at the same moment, and
+//! the lock here is per process: a `map` that fails is judged by what the letter points at
+//! afterwards (never by `subst`'s wording, which Windows translates), and a letter that points
+//! anywhere but its slot's folder is never unmapped.
+//!
 //! Every letter a run maps is recorded (with its folder and the process) in one file under
 //! Ducky's Windows root, so the next run's first lease unmaps what a crash left ([`release_stale`]).
 #![allow(clippy::disallowed_methods)] // called in spawn_blocking
@@ -231,7 +236,8 @@ impl Drives {
             let letter = state.slots[at].letter;
             match state.dos.target(letter) {
                 Some(target) if same(&target, path) => {}
-                None if !state.dos.used().contains(&letter) => state.dos.map(letter, path)?,
+                // Vanished: map it again. A failure is judged like any free letter's, below.
+                None if !state.dos.used().contains(&letter) && state.dos.map(letter, path).is_ok() => {}
                 // Something else holds the letter now: find another.
                 _ => {
                     state.slots.remove(at);
@@ -253,7 +259,16 @@ impl Drives {
                 continue; // the PC's: never
             }
             if !ours {
-                state.dos.map(letter, path)?;
+                if let Err(error) = state.dos.map(letter, path) {
+                    // Another Ducky process may have taken the letter since `used` was read.
+                    match state.dos.target(letter) {
+                        Some(target) if same(&target, path) => {} // it mapped this very folder: use it
+                        Some(_) => continue,
+                        None if state.dos.used().contains(&letter) => continue,
+                        // Still free: the failure is about the folder (missing), not the letter.
+                        None => return Err(error),
+                    }
+                }
             }
             state.slots.push(Slot { letter, path: path.to_path_buf(), users: 1, idle_since: Instant::now(), shared });
             return Ok(Some(letter));
@@ -261,9 +276,18 @@ impl Drives {
         // The sandbox idle the longest gives its letter up; a busy one never does.
         let idle = state.slots.iter().enumerate().filter(|(_, slot)| slot.users == 0 && !slot.shared).min_by_key(|(_, slot)| slot.idle_since).map(|(at, _)| at);
         let Some(at) = idle else { return Ok(None) };
-        let letter = state.slots.remove(at).letter;
-        state.dos.unmap(letter);
-        state.dos.map(letter, path)?;
+        let slot = state.slots.remove(at);
+        let letter = slot.letter;
+        match state.dos.target(letter) {
+            Some(target) if same(&target, &slot.path) => state.dos.unmap(letter),
+            None if !state.dos.used().contains(&letter) => {} // vanished: free already
+            // Someone else's now: never unmapped. Its slot is gone; look again.
+            _ => return self.take(state, path, saved, shared),
+        }
+        if let Err(error) = state.dos.map(letter, path) {
+            self.save(state); // the slot is gone and the letter is free: the record says so
+            return Err(error);
+        }
         state.slots.push(Slot { letter, path: path.to_path_buf(), users: 1, idle_since: Instant::now(), shared });
         Ok(Some(letter))
     }
@@ -282,9 +306,12 @@ impl Drives {
 
     pub(crate) fn release_all(&self) {
         let mut state = self.lock();
-        let letters: Vec<char> = state.slots.drain(..).map(|slot| slot.letter).collect();
-        for letter in letters {
-            state.dos.unmap(letter);
+        let slots: Vec<Slot> = state.slots.drain(..).collect();
+        for slot in slots {
+            // One that points elsewhere now is someone else's.
+            if state.dos.target(slot.letter).is_some_and(|target| same(&target, &slot.path)) {
+                state.dos.unmap(slot.letter);
+            }
         }
         self.save(&state);
     }
@@ -485,7 +512,15 @@ mod tests {
         own: Vec<char>,
         maps: BTreeMap<char, PathBuf>,
         mapped: usize,
+        /// Another process maps this letter (to that folder) just before our `map` of it: once.
+        race: BTreeMap<char, PathBuf>,
+        /// The folder to map is missing: every `map` fails and changes nothing.
+        missing: bool,
     }
+
+    // `subst`'s own lines on a German Windows: the code must never read them.
+    const TAKEN: &str = "subst failed: Laufwerk wurde bereits mit SUBST zugeordnet";
+    const MISSING: &str = "subst failed: Der Pfad wurde nicht gefunden";
 
     struct Fake(Arc<Mutex<Pc>>);
 
@@ -499,6 +534,13 @@ mod tests {
         }
         fn map(&mut self, letter: char, path: &Path) -> Result<(), String> {
             let mut pc = self.0.lock().unwrap();
+            if pc.missing {
+                return Err(MISSING.into());
+            }
+            if let Some(theirs) = pc.race.remove(&letter) {
+                pc.maps.insert(letter, theirs);
+                return Err(TAKEN.into());
+            }
             pc.maps.insert(letter, path.to_path_buf());
             pc.mapped += 1;
             Ok(())
@@ -583,6 +625,74 @@ mod tests {
         assert_eq!(drives.lease(&sbx("a"), None, false).unwrap().letter(), Some('X'));
         let pc = pc.lock().unwrap();
         assert_eq!((pc.mapped, &pc.maps[&'X']), (2, &sbx("a")));
+    }
+
+    // ── another Ducky process picks letters at the same moment ──
+
+    #[test]
+    fn a_letter_another_process_took_in_between_is_skipped() {
+        // A and B both see H free; A maps H, B's `subst H:` fails, B leases I.
+        let (drives, pc) = setup("HIJ", "", 10);
+        pc.lock().unwrap().race.insert('H', sbx("theirs"));
+        assert_eq!(drives.lease(&sbx("b"), None, false).unwrap().letter(), Some('I'));
+        let maps = pc.lock().unwrap().maps.clone();
+        assert_eq!((maps.get(&'H'), maps.get(&'I')), (Some(&sbx("theirs")), Some(&sbx("b"))));
+        // The other process mapped this very folder (the shared tools folder): H is used as it is.
+        let (drives, pc) = setup("HI", "", 10);
+        let tools = own_root().join("tools");
+        pc.lock().unwrap().race.insert('H', tools.clone());
+        assert_eq!(drives.lease(&tools, None, true).unwrap().letter(), Some('H'));
+        assert_eq!(pc.lock().unwrap().maps.len(), 1);
+        // Every letter taken that way: no letter, and theirs stay mapped.
+        let (drives, pc) = setup("H", "", 10);
+        pc.lock().unwrap().race.insert('H', sbx("theirs"));
+        assert!(drives.lease(&sbx("b"), None, false).unwrap_err().starts_with(NO_LETTER));
+        assert_eq!(pc.lock().unwrap().maps.get(&'H'), Some(&sbx("theirs")));
+        // A vanished letter of ours that another process took meanwhile: the next one.
+        let (drives, pc) = setup("HI", "", 10);
+        drop(drives.lease(&sbx("a"), None, false).unwrap());
+        pc.lock().unwrap().maps.clear(); // logoff
+        pc.lock().unwrap().race.insert('H', sbx("theirs"));
+        assert_eq!(drives.lease(&sbx("a"), None, false).unwrap().letter(), Some('I'));
+    }
+
+    #[test]
+    fn a_missing_folder_answers_the_error_and_keeps_no_slot() {
+        let (drives, pc) = setup("HI", "", 10);
+        pc.lock().unwrap().missing = true;
+        assert_eq!(drives.lease(&sbx("gone"), None, false).unwrap_err(), MISSING);
+        assert!(drives.lock().slots.is_empty() && pc.lock().unwrap().maps.is_empty());
+        pc.lock().unwrap().missing = false;
+        assert_eq!(drives.lease(&sbx("gone"), None, false).unwrap().letter(), Some('H'), "H was never spent");
+    }
+
+    #[test]
+    fn an_idle_letter_that_cannot_be_mapped_again_is_left_free() {
+        let (drives, pc) = setup("X", "", 10);
+        drop(drives.lease(&sbx("a"), None, false).unwrap());
+        pc.lock().unwrap().missing = true;
+        assert_eq!(drives.lease(&sbx("gone"), None, false).unwrap_err(), MISSING);
+        assert!(drives.lock().slots.is_empty() && pc.lock().unwrap().maps.is_empty(), "no slot kept, X free");
+        pc.lock().unwrap().missing = false;
+        assert_eq!(drives.lease(&sbx("c"), None, false).unwrap().letter(), Some('X'));
+    }
+
+    #[test]
+    fn a_letter_that_points_elsewhere_now_is_never_unmapped() {
+        let theirs = PathBuf::from(r"C:\Users\p\Projects");
+        // An idle slot whose letter someone else holds now is not handed over.
+        let (drives, pc) = setup("X", "", 10);
+        drop(drives.lease(&sbx("a"), None, false).unwrap());
+        pc.lock().unwrap().maps.insert('X', theirs.clone());
+        assert!(drives.lease(&sbx("b"), None, false).unwrap_err().starts_with(NO_LETTER));
+        assert_eq!(pc.lock().unwrap().maps.get(&'X'), Some(&theirs));
+        // Shutdown unmaps ours only.
+        let (drives, pc) = setup("XY", "", 10);
+        let _a = drives.lease(&sbx("a"), None, false).unwrap();
+        let _b = drives.lease(&sbx("b"), None, false).unwrap();
+        pc.lock().unwrap().maps.insert('X', theirs.clone());
+        drives.release_all();
+        assert_eq!(pc.lock().unwrap().maps, BTreeMap::from([('X', theirs)]));
     }
 
     // ── letters a crashed run left (S1.18w) ──
