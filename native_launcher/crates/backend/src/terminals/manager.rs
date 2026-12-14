@@ -1989,7 +1989,7 @@ mod tests {
         let sbx = SandboxWork::new();
         let owner = crate::sandbox::paths::owner_of(&sbx.1);
         let before = grants_of(&sbx.1);
-        walls::level::choose_os(&owner, "ubuntu").unwrap();
+        walls::level::choose_saved(&owner, "ubuntu").unwrap();
         let chosen = grants_of(&sbx.1);
         let _ = walls::level::choose_os(&owner, "");
         // ponytail: the choices file is shared by parallel tests and written without a lock, so a lost write is skipped, not failed.

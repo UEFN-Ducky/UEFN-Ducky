@@ -740,6 +740,13 @@ fn disconnected() -> Value {
     agent_reads::failed(builds::NO_VM, "disconnected")
 }
 
+/// The refusal for a feature this version leaves out (`vm::not_in_this_version`), answered
+/// right after the caller check (a spoofed `conv_id` is still `untrusted_caller`) and before
+/// a folder is read, a card is shown or anything of Podman runs. `None`: go on.
+fn later(args: &Value, what: super::vm::Later) -> Option<Value> {
+    super::vm::not_in_this_version(what).map(|why| reply(args, &json!({"ok": false, "error": why})))
+}
+
 /// A base image never carries credentials (`user:token@registry/...`); a private base pulls
 /// with the grant the engine holds.
 // ponytail: no S7.18 base-image policy on main yet; call it here when it lands.
@@ -817,6 +824,9 @@ async fn kube(args: Value, who: Value, apply: bool) -> Value {
         Ok(me) => me,
         Err(no) => return reply(&args, &no),
     };
+    if let Some(no) = later(&args, super::vm::Later::KubeFiles) {
+        return no;
+    }
     let sandbox = match super::paths::sandbox_dir(&me.chat, false) {
         Ok(dir) => dir,
         Err(why) => return refused(&args, why),
@@ -894,6 +904,9 @@ async fn stack_tool(args: Value, who: Value, change: Option<String>, download: b
         Ok(me) => me,
         Err(no) => return reply(&args, &no),
     };
+    if let Some(no) = later(&args, super::vm::Later::Stacks) {
+        return no;
+    }
     let sandbox = match super::paths::sandbox_dir(&me.chat, false) {
         Ok(dir) => dir,
         Err(why) => return refused(&args, why),
@@ -946,6 +959,9 @@ async fn sandbox_k8s_start(args: Value, who: Value) -> Value {
         Ok(it) => it,
         Err(no) => return reply(&args, &no),
     };
+    if let Some(no) = later(&args, super::vm::Later::Cluster) {
+        return no;
+    }
     let why = approved(&who, "Start this sandbox's Kubernetes cluster", &cluster::cluster_name(&owner)).await;
     if !why.is_empty() {
         return refused(&args, why);
@@ -974,6 +990,9 @@ async fn sandbox_k8s_start(args: Value, who: Value) -> Value {
 /// The calls that need this chat's cluster to exist: no card for one that isn't there.
 async fn on_my_cluster(args: &Value, who: &Value, what: &str) -> Result<(super::vm::OwnerKey, std::path::PathBuf), Value> {
     let (me, owner) = cluster_owner(args, who)?;
+    if let Some(why) = super::vm::not_in_this_version(super::vm::Later::Cluster) {
+        return Err(json!({"ok": false, "error": why}));
+    }
     let sandbox = super::paths::sandbox_dir(&me.chat, false).map_err(|why| json!({"ok": false, "error": why}))?;
     if !has_cluster(&owner) {
         return Err(json!({"ok": false, "error": cluster::NO_CLUSTER}));
@@ -1019,7 +1038,11 @@ async fn sandbox_k8s_stop(args: Value, who: Value) -> Value {
 
 // ── the sandbox's OS (`vm::image::BOX_OSES`, `walls::level::choose_os`) ─────────────────────
 
+/// The Linux boxes a sandbox can be set to: none while a box OS is not in this version.
 fn os_choices() -> Vec<Value> {
+    if super::vm::not_in_this_version(super::vm::Later::BoxOs).is_some() {
+        return Vec::new();
+    }
     super::vm::image::BOX_OSES.iter().map(|os| json!({"id": os.id, "label": os.label})).collect()
 }
 
@@ -1045,9 +1068,22 @@ async fn sandbox_os(args: Value, who: Value) -> Value {
     let Some(os) = args.get("os").filter(|v| !v.is_null()) else {
         let chat = me.chat.clone();
         let now = tokio::task::spawn_blocking(move || super::walls::level::chosen_os(&chat)).await.unwrap_or_default();
-        return reply(&args, &json!({"ok": true, "os": now, "choices": os_choices()}));
+        let mut out = json!({"ok": true, "os": now, "choices": os_choices()});
+        if let Some(why) = super::vm::not_in_this_version(super::vm::Later::BoxOs) {
+            // A choice an earlier build saved is said with its way back.
+            out["note"] = json!(if now.is_empty() { why } else { super::vm::SAVED_BOX_OS });
+        }
+        return reply(&args, &out);
     };
-    let (id, label) = match os_choice(os.as_str().unwrap_or("?").trim()) {
+    let asked = os.as_str().unwrap_or("?").trim();
+    // A Linux box (any id but this PC's): refused before the card and before its name is
+    // checked. Back to this PC (`pc`) is always allowed.
+    if !matches!(asked, "" | "pc") {
+        if let Some(no) = later(&args, super::vm::Later::BoxOs) {
+            return no;
+        }
+    }
+    let (id, label) = match os_choice(asked) {
         Ok(it) => it,
         Err(no) => return reply(&args, &no),
     };
@@ -1088,6 +1124,56 @@ mod tests {
     fn body<'a>(source: &'a str, head: &str) -> &'a str {
         let from = &source[source.find(head).unwrap_or_else(|| panic!("no {head}"))..];
         &from[..from.find("\n}\n").expect("the function's end")]
+    }
+
+    #[tokio::test]
+    async fn what_this_version_leaves_out_is_refused_by_every_tool_before_anything_starts() {
+        use crate::sandbox::vm::{self, Later, NO_BOX_OS, NO_CLUSTER, NO_KUBE_FILES, NO_STACKS};
+        // No app, no engine, no window for a card: the sentence comes before any of them is asked for.
+        let who = json!({"conv_id": A_CHAT});
+        let said = |out: serde_json::Value| out["content"][0]["text"].as_str().unwrap_or_default().to_string();
+        let stack = json!({"name": "shop", "file": "work/compose.yaml"});
+        let cases = [
+            (said(super::sandbox_stack_up(stack.clone(), who.clone()).await), NO_STACKS, "sandbox_stack_up"),
+            (said(super::sandbox_stack_down(stack.clone(), who.clone()).await), NO_STACKS, "sandbox_stack_down"),
+            (said(super::sandbox_stack_logs(stack, who.clone()).await), NO_STACKS, "sandbox_stack_logs"),
+            (said(super::sandbox_kube_apply(json!({"file": "work/pod.yaml"}), who.clone()).await), NO_KUBE_FILES, "sandbox_kube_apply"),
+            (said(super::sandbox_kube_delete(json!({"file": "work/pod.yaml"}), who.clone()).await), NO_KUBE_FILES, "sandbox_kube_delete"),
+            (said(super::sandbox_k8s_start(json!({}), who.clone()).await), NO_CLUSTER, "sandbox_k8s_start"),
+            (said(super::sandbox_k8s(json!({"command": "kubectl get pods"}), who.clone()).await), NO_CLUSTER, "sandbox_k8s"),
+            (said(super::sandbox_k8s_load(json!({"tag": "web"}), who.clone()).await), NO_CLUSTER, "sandbox_k8s_load"),
+            (said(super::sandbox_k8s_stop(json!({}), who.clone()).await), NO_CLUSTER, "sandbox_k8s_stop"),
+        ];
+        for (text, why, name) in cases {
+            let answer: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|_| panic!("{name}: {text}"));
+            assert_eq!((&answer["ok"], &answer["error"]), (&json!(false), &json!(why)), "{name}");
+        }
+        // The OS choice: a Linux box is refused whatever its name, before the card; none is offered.
+        let chat = json!({"conv_id": A_CHAT});
+        for os in ["ubuntu", "debian", "windows95"] {
+            let answer: serde_json::Value = serde_json::from_str(&said(super::sandbox_os(json!({"os": os}), chat.clone()).await)).unwrap();
+            assert_eq!((&answer["ok"], &answer["error"]), (&json!(false), &json!(NO_BOX_OS)), "{os}");
+        }
+        assert!(super::os_choices().is_empty());
+        assert_eq!(super::os_choice("pc").unwrap().0, "", "back to this PC stays");
+        // In each gated entry point the gate comes right after the caller check (a spoofed
+        // conv_id stays `untrusted_caller`) and before a folder, the card and any job.
+        let tools = include_str!("tools.rs");
+        for (head, caller) in [("async fn kube(", "changer("), ("async fn stack_tool(", "changer("), ("async fn sandbox_k8s_start(", "cluster_owner("), ("async fn on_my_cluster(", "cluster_owner(")] {
+            let text = body(tools, head);
+            let gate = text.find("later(").or_else(|| text.find("not_in_this_version(")).unwrap_or_else(|| panic!("{head} is not gated"));
+            assert!(text.find(caller).unwrap() < gate, "{head}: the caller is checked first");
+            for after in ["sandbox_dir(", "approved(", "spawn_blocking(", "has_cluster(", "production()"] {
+                assert!(gate < text.find(after).unwrap_or(usize::MAX), "{head}: the gate comes before {after}");
+            }
+        }
+        // One place holds the four sentences, each naming what to use instead.
+        for what in vm::ALL_LATER {
+            let why = vm::not_in_this_version(what).expect("left out of this version");
+            assert!(why.contains("is not in this version of Ducky") || why.contains("are not in this version of Ducky"), "{why}");
+            assert!(why.ends_with("Run a command in an image instead: sandbox_run with image."), "{why}");
+        }
+        assert_eq!(vm::not_in_this_version(Later::Stacks), Some(NO_STACKS));
     }
 
     #[test]
@@ -1181,8 +1267,8 @@ mod tests {
         let out = said(super::tools()["sandbox_os"](json!({}), json!({"conv_id": A_CHAT})).await);
         assert_eq!(out["ok"], true, "{out}");
         assert!(out["os"].is_string());
-        let ids: Vec<&str> = out["choices"].as_array().unwrap().iter().filter_map(|c| c["id"].as_str()).collect();
-        assert!(ids.contains(&"ubuntu") && ids.contains(&"debian"), "{out}");
+        // A Linux box is not in this version: none is offered, and the note says so.
+        assert_eq!((&out["choices"], &out["note"]), (&json!([]), &json!(crate::sandbox::vm::NO_BOX_OS)), "{out}");
     }
 
     #[tokio::test]
@@ -1193,10 +1279,11 @@ mod tests {
 
     #[tokio::test]
     async fn sandbox_os_refuses_an_unknown_os_with_the_choices() {
+        // While a Linux box is not in this version, any OS but this PC's answers that sentence
+        // and names no choice; the id check behind it stays for when the choice is back.
         let out = said(super::tools()["sandbox_os"](json!({"os": "windows95"}), json!({"conv_id": A_CHAT})).await);
-        assert_eq!(out["code"], "bad_request", "{out}");
-        assert!(out["error"].as_str().unwrap().contains("ubuntu"), "{out}");
-        assert!(!out["choices"].as_array().unwrap().is_empty());
+        assert_eq!((&out["ok"], &out["error"]), (&json!(false), &json!(crate::sandbox::vm::NO_BOX_OS)), "{out}");
+        assert_eq!(super::os_choice("windows95").unwrap_err()["code"], "bad_request");
         assert_eq!(super::os_choice("pc").unwrap().0, "");
         assert_eq!(super::os_choice("").unwrap().0, "", "\"\" is this PC, not Debian");
     }
@@ -1216,9 +1303,10 @@ mod tests {
             let out = said(tools[name](json!({"command": "kubectl get pods", "tag": "api:1", "conv_id": "other"}), json!({"conv_id": A_CHAT})).await);
             assert_eq!(out["code"], "untrusted_caller", "{name}: {out}");
         }
-        // A chat without a cluster: no card, nothing started, the cluster's own sentence.
+        // Not in this version: no card, nothing started, the one sentence (before the lookup
+        // that answers `cluster::NO_CLUSTER` for a chat without one).
         let none = said(tools["sandbox_k8s"](json!({"command": "kubectl get pods"}), json!({"conv_id": A_CHAT})).await);
-        assert_eq!(none["error"], super::cluster::NO_CLUSTER, "{none}");
+        assert_eq!(none["error"], crate::sandbox::vm::NO_CLUSTER, "{none}");
     }
 
     #[test]
@@ -1249,24 +1337,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stack_logs_without_a_vm_is_disconnected() {
+    async fn stack_logs_is_not_in_this_version() {
         let out = said(super::tools()["sandbox_stack_logs"](json!({"name": "shop"}), json!({"conv_id": A_CHAT})).await);
-        assert_eq!(out["ok"], false);
-        // No engine started in a test run: `live_runner` answers NO_VM before anything runs.
-        if crate::sandbox::vm::engine::started().is_none() {
-            assert_eq!(out["code"], "disconnected", "{out}");
-        }
+        // Stacks are not in this version: the sentence, before the engine is looked for.
+        assert_eq!((&out["ok"], &out["error"]), (&json!(false), &json!(crate::sandbox::vm::NO_STACKS)), "{out}");
     }
 
     #[tokio::test]
-    async fn kube_apply_without_a_vm_is_disconnected() {
+    async fn kube_apply_is_not_in_this_version() {
         let out = said(super::tools()["sandbox_kube_apply"](json!({"file": "app.yaml"}), json!({"conv_id": A_CHAT})).await);
-        assert_eq!(out["ok"], false);
-        // ponytail: a PC that set the VM up gets past this to the card (no window in tests: refused).
-        if crate::sandbox::vm::production().is_none() {
-            assert_eq!(out["code"], "disconnected", "{out}");
-            assert_eq!(out["error"], super::builds::NO_VM);
-        }
+        // Kubernetes files are not in this version: the sentence, before the engine and the card.
+        assert_eq!((&out["ok"], &out["error"]), (&json!(false), &json!(crate::sandbox::vm::NO_KUBE_FILES)), "{out}");
     }
 
     #[test]

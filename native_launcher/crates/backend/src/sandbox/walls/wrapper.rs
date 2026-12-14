@@ -405,7 +405,7 @@ mod tests {
     #[test]
     fn a_sandbox_set_to_linux_is_not_wrapped_natively() {
         let chat = format!("walls-os7-ubuntu-{}", crate::api::uuid4());
-        super::super::level::choose_os(&chat, "ubuntu").unwrap();
+        super::super::level::choose_saved(&chat, "ubuntu").unwrap();
         let level = level_for(&chat);
         let _ = super::super::level::choose_os(&chat, "");
         assert!(!matches!(level, Level::Native(_)), "a Linux box never runs on the PC's own walls: {level:?}");

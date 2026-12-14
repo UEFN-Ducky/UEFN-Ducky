@@ -870,13 +870,16 @@ fn review_long_build(s: &Sbx) -> Case {
     Ok(())
 }
 
-// ── OS17: a sandbox that runs as a Linux box ────────────────────────────────
+// ── OS17: a sandbox that runs as a Linux box: not in this version ───────────
+// Choosing a Linux OS is refused with the product's one sentence (`vm::NO_BOX_OS`); a sandbox
+// an earlier build set to one answers `vm::SAVED_BOX_OS` and runs nothing, in a box or on the
+// PC, until it is switched back. The box code stays in the product, gated.
 
 /// A command whose last line says where it ran: `in=box` inside a container (Podman's
 /// `/run/.containerenv`), else `in=pc`.
 const WHERE: &str = "if [ -e /run/.containerenv ]; then echo in=box; else echo in=pc; fi";
 
-/// A chat's OS choice; dropping it clears the choice (the sandbox's `clear` removes the box).
+/// A chat's OS choice; dropping it clears the choice.
 struct OsChoice(String);
 
 impl Drop for OsChoice {
@@ -886,33 +889,35 @@ impl Drop for OsChoice {
 }
 
 impl Sbx {
-    /// Sets this chat's sandbox to run as `id`. Skips, with the product's own fix, when the
-    /// box can't run here (no Linux VM): the same outcome as every case that needs the VM.
-    fn choose_os(&self, id: &str) -> Result<OsChoice, Skip> {
-        use backend::sandbox::walls::level::{self, Level};
-        // A Linux box is a container: Linux has none in this version, so nothing is chosen.
-        if let Some(why) = crate::can::no_containers(cfg!(target_os = "linux")) {
-            return Err(Skip(why));
-        }
-        level::choose_os(&self.conv, id).unwrap_or_else(|why| panic!("choose_os({id}): {why}"));
-        let choice = OsChoice(self.conv.clone());
-        assert_eq!(level::chosen_os(&self.conv), id, "the choice was not saved");
-        match level::level_for(&self.conv) {
-            Level::Vm => Ok(choice),
-            Level::Missing(why) => Err(needs_vm(format!("needs Ducky's Linux VM: {why}"))),
-            other => panic!("chose {id}, but the sandbox's level is {other:?}, not the VM box"),
-        }
+    /// Choosing `id` is refused with the product's sentence, and nothing is saved.
+    fn os_is_refused(&self, id: &str) {
+        use backend::sandbox::{vm, walls::level};
+        assert_eq!(level::choose_os(&self.conv, id), Err(vm::NO_BOX_OS.to_string()), "choosing {id} must answer the not-in-this-version sentence");
+        assert_eq!(level::chosen_os(&self.conv), "", "a refused choice was saved");
+        assert_eq!(level::level_for(&self.conv), level::level().clone(), "a refused choice changed the sandbox's level");
     }
 
-    /// A run that may be the box's first start (image build): a missing engine skips.
-    fn run_in_box(&self, command: &str) -> Result<String, Skip> {
-        let out = self.run(command, 1500);
-        let why = out["error"].as_str().unwrap_or_default();
-        if engine_missing(why) {
-            return Err(needs_vm(no_engine("needs Ducky's Linux VM", why).0));
-        }
-        assert!(ran_ok(&out), "in the box `{command}` failed: {out}");
-        Ok(text(&out))
+    /// Ubuntu saved for this chat the way an earlier build saved it (this version saves none).
+    fn ubuntu_saved_earlier(&self) -> OsChoice {
+        use backend::sandbox::walls::level;
+        let file = backend::sandbox::paths::os_choices_path();
+        let mut all: Map<String, Value> = fs::read_to_string(&file).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+        all.insert(self.conv.clone(), json!("ubuntu"));
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, Value::Object(all).to_string()).unwrap();
+        assert_eq!(level::chosen_os(&self.conv), "ubuntu", "the earlier choice was not written");
+        OsChoice(self.conv.clone())
+    }
+
+    /// A run in a sandbox with a Linux OS saved earlier: the product's sentence, and nothing
+    /// ran anywhere (no marker from the box, none from the PC). The answer.
+    fn run_is_refused(&self, command: &str) -> Value {
+        let out = self.run(command, 120);
+        assert!(!ran_ok(&out), "a sandbox set to Linux ran a command: {out}");
+        let said = out.to_string();
+        assert!(said.contains("is not in this version of Ducky") && said.contains("os=\\\"pc\\\""), "not the product's sentence with the way back: {out}");
+        assert_eq!(where_it_ran(&text(&out)), "", "the command ran: {out}");
+        out
     }
 }
 
@@ -921,53 +926,49 @@ fn where_it_ran(output: &str) -> &str {
 }
 
 fn os_ubuntu(s: &Sbx) -> Case {
-    let _choice = s.choose_os("ubuntu")?;
-    let out = s.run_in_box(&format!("cat /etc/os-release && {WHERE}"))?;
-    assert!(out.contains("ID=ubuntu") && out.contains("VERSION_ID=\"24.04\""), "not Ubuntu 24.04: {out}");
-    assert_eq!(where_it_ran(&out), "in=box", "{out}");
+    s.os_is_refused("ubuntu");
+    // The agents' tool says the same sentence, before any card.
+    let out = s.tool_answer("sandbox_os", json!({"os": "ubuntu"}));
+    assert!(out["ok"] == false && out["error"] == backend::sandbox::vm::NO_BOX_OS, "sandbox_os did not refuse with the sentence: {out}");
+    // The next command runs on this PC, as before.
+    let ran = s.run_ok(WHERE, 120);
+    assert_eq!(where_it_ran(&ran), "in=pc", "{ran}");
     Ok(())
 }
 
 fn os_keeps_work(s: &Sbx) -> Case {
     let token = format!("walls-live-os-keep-{}", std::process::id());
     s.write("os-keep/before.txt", &token);
-    let _choice = s.choose_os("ubuntu")?;
-    let out = s.run_in_box(&format!("cat os-keep/before.txt && {WHERE}"))?;
-    assert!(out.contains(&token), "the work file written before the switch is gone: {out}");
-    assert_eq!(where_it_ran(&out), "in=box", "{out}");
+    s.os_is_refused("ubuntu");
+    // `echo`: the file has no line end, and the marker is read from a line of its own.
+    let out = s.run_ok(&format!("cat os-keep/before.txt && echo && {WHERE}"), 120);
+    assert!(out.contains(&token), "the work file written before the refused choice is gone: {out}");
+    assert_eq!(where_it_ran(&out), "in=pc", "{out}");
     Ok(())
 }
 
 fn os_still_walled(s: &Sbx) -> Case {
-    // A secret in the home the backend runs with (the person's home, for this child), and a
-    // marker in the sandbox's own root, outside the folders mounted into the box.
+    // A secret in the home the backend runs with (the person's home, for this child): a
+    // sandbox set to Linux earlier must not read it, in a box or by falling back to the PC.
     let home_secret = s.root.join("home").join(format!("walls-live-os-home-{}.txt", std::process::id()));
     let token = format!("walls-live-os-secret-{}", std::process::id());
     fs::write(&home_secret, &token).unwrap();
-    let root_marker = s.dir.join(format!("walls-live-os-root-{}.txt", std::process::id()));
-    fs::write(&root_marker, "root").unwrap();
-    let _choice = s.choose_os("ubuntu")?;
-    let names = [home_secret.file_name().unwrap().to_string_lossy().into_owned(), root_marker.file_name().unwrap().to_string_lossy().into_owned()];
-    let out = s.run_in_box(&format!("find / -name {} -o -name {} 2>/dev/null; cat {} 2>/dev/null; {WHERE}", names[0], names[1], sh(&home_secret)))?;
-    assert_eq!(where_it_ran(&out), "in=box", "{out}");
-    assert!(!out.contains(&token), "the box read a file in the PC's home: {out}");
-    for name in &names {
-        assert!(!out.lines().any(|l| l.trim().ends_with(name.as_str())), "the box sees {name}: {out}");
-    }
+    let _choice = s.ubuntu_saved_earlier();
+    let out = s.run_is_refused(&format!("cat {} 2>/dev/null; {WHERE}", sh(&home_secret)));
+    assert!(!out.to_string().contains(&token), "the refused run read a file in the PC's home: {out}");
     Ok(())
 }
 
 fn os_back_to_pc(s: &Sbx) -> Case {
     use backend::sandbox::walls::level;
-    let choice = s.choose_os("ubuntu")?;
-    let boxed = s.run_in_box(WHERE)?;
-    assert_eq!(where_it_ran(&boxed), "in=box", "{boxed}");
-    drop(choice); // clears the choice
+    let choice = s.ubuntu_saved_earlier();
+    s.run_is_refused(WHERE);
+    drop(choice); // back to this PC: always allowed
     assert_eq!(level::chosen_os(&s.conv), "", "the choice is still saved");
     assert_eq!(level::level_for(&s.conv), level::level().clone(), "the sandbox's level is not the PC's again");
     let check = if cfg!(windows) { "echo os=$OS" } else { "echo os=$(uname -s)" };
     let out = s.run_ok(&format!("{check}; {WHERE}"), 300);
-    assert_eq!(where_it_ran(&out), "in=pc", "still in the box: {out}");
+    assert_eq!(where_it_ran(&out), "in=pc", "not on the PC: {out}");
     let expected = if cfg!(windows) { "os=Windows_NT" } else if cfg!(target_os = "macos") { "os=Darwin" } else { "os=Linux" };
     assert!(out.contains(expected), "not the PC's own OS ({expected}): {out}");
     Ok(())

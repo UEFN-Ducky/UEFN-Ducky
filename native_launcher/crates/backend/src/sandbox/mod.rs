@@ -763,6 +763,8 @@ async fn wake_chat(api: &Arc<Api>, conv: &str, id: &str, body: &str) {
 /// `images` and `images_why` on an open or status answer. Reads state only: never wakes the VM.
 fn with_images(mut out: Value) -> Value {
     containers::add_images(&mut out, vm::production().as_deref());
+    // What this version leaves out, each with its one sentence: said, never a failure.
+    out["not_in_this_version"] = vm::ALL_LATER.into_iter().filter_map(vm::not_in_this_version).collect();
     out
 }
 

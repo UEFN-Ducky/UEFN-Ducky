@@ -80,6 +80,42 @@ pub const NO_CONTAINERS_ON_LINUX: &str = "Containers are not available on Linux 
 /// Nothing the person can do on this PC.
 pub const NO_CONTAINERS_ON_LINUX_FIX: &str = "Nothing to set up on this PC: a later version of Ducky brings containers to Linux.";
 
+/// What this version of Ducky leaves out on every OS (the person's decision, Dec 14 2026):
+/// it ships the walls and running a command in an image. The code of these four stays; every
+/// entry point asks [`not_in_this_version`] first, before anything of Podman runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Later {
+    /// A sandbox that runs as a Linux box (`sandbox_os`, the tab's OS choice).
+    BoxOs,
+    /// Compose stacks (`sandbox_stack_*`, the tab's compose preview and apply).
+    Stacks,
+    /// Kubernetes files (`sandbox_kube_apply` / `sandbox_kube_delete`).
+    KubeFiles,
+    /// The real cluster (`sandbox_k8s*`, the tab's cluster start).
+    Cluster,
+}
+
+pub const NO_BOX_OS: &str = "Choosing a Linux OS for a sandbox is not in this version of Ducky. Run a command in an image instead: sandbox_run with image.";
+pub const NO_STACKS: &str = "Compose stacks are not in this version of Ducky. Run a command in an image instead: sandbox_run with image.";
+pub const NO_KUBE_FILES: &str = "Kubernetes files are not in this version of Ducky. Run a command in an image instead: sandbox_run with image.";
+pub const NO_CLUSTER: &str = "A Kubernetes cluster is not in this version of Ducky. Run a command in an image instead: sandbox_run with image.";
+/// A sandbox an earlier build set to a Linux box: refused with the way back, never run in a
+/// box and never on this PC without the person saying so.
+pub const SAVED_BOX_OS: &str = "Choosing a Linux OS for a sandbox is not in this version of Ducky, and this sandbox was set to one earlier. Nothing ran. Switch it back to this PC: sandbox_os with os=\"pc\", or the Sandbox tab.";
+
+pub const ALL_LATER: [Later; 4] = [Later::BoxOs, Later::Stacks, Later::KubeFiles, Later::Cluster];
+
+/// The one switch: `Some(sentence)` while this version leaves `what` out (all four today). A
+/// later version brings a feature back by answering `None` for it here.
+pub fn not_in_this_version(what: Later) -> Option<&'static str> {
+    Some(match what {
+        Later::BoxOs => NO_BOX_OS,
+        Later::Stacks => NO_STACKS,
+        Later::KubeFiles => NO_KUBE_FILES,
+        Later::Cluster => NO_CLUSTER,
+    })
+}
+
 fn no_containers_on_linux() -> VmError {
     VmError::Refused { reason: NO_CONTAINERS_ON_LINUX.into(), fix: NO_CONTAINERS_ON_LINUX_FIX.into() }
 }

@@ -273,9 +273,26 @@ fn linux_line(linux: bool, id: &str) -> Option<Result<String, Failed>> {
     (linux && (id == "engine" || NEEDS_ENGINE.contains(&id))).then(|| Ok(NOT_IN_THIS_VERSION.to_string()))
 }
 
+/// What the stack, Kubernetes-file and cluster lines say on every OS while this version
+/// leaves them out.
+pub const LATER_LINE: &str = "not in this version of Ducky";
+
+/// The lines for what this version leaves out on every OS (`vm::not_in_this_version`): they
+/// say so and pass, and nothing of Podman runs for them.
+fn later_line(id: &str) -> Option<Result<String, Failed>> {
+    use super::vm::{not_in_this_version, Later};
+    let what = match id {
+        "stack" => Later::Stacks,
+        "kube" => Later::KubeFiles,
+        "cluster" => Later::Cluster,
+        _ => return None,
+    };
+    not_in_this_version(what).map(|_| Ok(LATER_LINE.to_string()))
+}
+
 /// One step on this PC. `None`: its owner has no public call on main yet (the honest fail).
 fn production_probe(id: &str, ctx: &Ctx) -> Option<Result<String, Failed>> {
-    if let Some(line) = linux_line(cfg!(target_os = "linux"), id) {
+    if let Some(line) = linux_line(cfg!(target_os = "linux"), id).or_else(|| later_line(id)) {
         return Some(line);
     }
     match id {
@@ -1016,7 +1033,17 @@ mod tests {
         let dir = root("owner");
         let ctx = ctx_in(&dir);
         let no_engine = super::super::vm::production().is_none();
-        for id in ["nope", "image", "cap", "stack", "kube", "cluster"] {
+        // Stacks, Kubernetes files and the cluster are not in this version: they say so and pass.
+        for id in ["stack", "kube", "cluster"] {
+            if !cfg!(target_os = "linux") {
+                assert_eq!(production_probe(id, &ctx), Some(Ok(LATER_LINE.to_string())), "{id}");
+            }
+            assert_eq!(later_line(id), Some(Ok(LATER_LINE.to_string())));
+        }
+        for id in ["walls", "files", "local", "limits", "engine", "image", "cap"] {
+            assert_eq!(later_line(id), None, "{id} is in this version");
+        }
+        for id in ["nope", "image", "cap"] {
             // On Linux the container lines have their own answer, engine or not.
             if id != "nope" && (!no_engine || cfg!(target_os = "linux")) {
                 continue;

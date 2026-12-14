@@ -373,10 +373,37 @@ pub async fn call_in(services: &Services, api: Arc<Api>, name: &str, args: Field
         let what = if method.access == Access::Write { "change" } else { "read" };
         return refusal("forbidden", format!("'{name}' is this PC's only: a remote caller may not {what} this PC's sandboxes; nothing ran."), Some("Open the Sandbox tab in Ducky on this PC."));
     }
+    if let Some(why) = later_method(name) {
+        return refusal("unsupported", why.to_string(), None);
+    }
     match services.get(method.service) {
         Some(handler) => handler(api, method.name, args).await,
         None => unsupported(name),
     }
+}
+
+/// The tab's methods for what this version leaves out (`vm::not_in_this_version`): each
+/// answers the feature's one sentence before any handler runs. The OS choice is refused where
+/// it is saved (`level::choose_os`), so going back to this PC still works.
+fn later_method(name: &str) -> Option<&'static str> {
+    use crate::sandbox::vm::{not_in_this_version, Later};
+    match name {
+        "sandbox_compose_preview" | "sandbox_compose_apply" => not_in_this_version(Later::Stacks),
+        "sandbox_kube_action" => not_in_this_version(Later::Cluster),
+        _ => None,
+    }
+}
+
+/// `sandbox_os_get` while a Linux box is not in this version: no choice is offered, and the
+/// note says so (for a choice an earlier build saved: with the way back).
+fn os_get_now(mut out: Value) -> Value {
+    use crate::sandbox::vm::{not_in_this_version, Later, SAVED_BOX_OS};
+    if let Some(why) = not_in_this_version(Later::BoxOs) {
+        let saved = out["os"].as_str().is_some_and(|os| !os.is_empty());
+        out["choices"] = json!([]);
+        out["note"] = json!(if saved { SAVED_BOX_OS } else { why });
+    }
+    out
 }
 
 // ── the built-in handler: the services on main ──────────────────────────────
@@ -611,7 +638,7 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
             "sandbox_os_get" => tokio::task::spawn_blocking(move || {
                 let chat = asking_chat(&args);
                 let os = if chat.is_empty() { String::new() } else { level::chosen_os(&chat) };
-                os_get_answer(os, vm_ready())
+                os_get_now(os_get_answer(os, vm_ready()))
             })
             .await
             .unwrap_or_else(|error| refusal("invalid", format!("'{name}' stopped: {error}"), None)),
@@ -3592,6 +3619,28 @@ mod tests {
         assert_eq!(saved.borrow()["c1"], "");
         let no_chat = os_set_answer(&fields(&[("os", json!("ubuntu"))]), |_, _| panic!("saved without a chat"));
         assert_eq!(no_chat["code"], "invalid");
+    }
+
+    #[tokio::test]
+    async fn what_this_version_leaves_out_is_refused_before_any_handler() {
+        use crate::sandbox::vm::{NO_BOX_OS, NO_CLUSTER, NO_STACKS, SAVED_BOX_OS};
+        // Stacks and the cluster: one sentence, whatever handler is connected.
+        for (name, why) in [("sandbox_compose_preview", NO_STACKS), ("sandbox_compose_apply", NO_STACKS), ("sandbox_kube_action", NO_CLUSTER)] {
+            assert_eq!(later_method(name), Some(why));
+            let out = call(api(), name, fields(&[("chat_id", json!("c1")), ("action", json!("start"))]), Caller::Local).await;
+            assert_eq!((&out["ok"], &out["code"], &out["error"]), (&json!(false), &json!("unsupported"), &json!(why)), "{name}");
+        }
+        // What still works is not gated.
+        for name in ["sandbox_image_preview", "sandbox_build_start", "sandbox_vm_start", "sandbox_os_set", "sandbox_container_create"] {
+            assert_eq!(later_method(name), None, "{name}");
+        }
+        // The OS choice: nothing offered; a Linux box is refused where it is saved, back to this PC is not.
+        let none = os_get_now(os_get_answer(String::new(), true));
+        assert_eq!((&none["choices"], &none["note"]), (&json!([]), &json!(NO_BOX_OS)));
+        assert_eq!(os_get_now(os_get_answer("ubuntu".into(), true))["note"], SAVED_BOX_OS);
+        let set = os_set_answer(&fields(&[("os", json!("ubuntu")), ("chat_id", json!("panel-later-chat"))]), level::choose_os);
+        assert_eq!((&set["ok"], &set["error"]), (&json!(false), &json!(NO_BOX_OS)));
+        assert_eq!(os_set_answer(&fields(&[("os", json!("")), ("chat_id", json!("panel-later-chat"))]), level::choose_os)["ok"], true);
     }
 
     #[test]
