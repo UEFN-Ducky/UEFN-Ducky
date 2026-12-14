@@ -10,7 +10,7 @@
 //!
 //! | filter | cases | steps |
 //! |---|---|---|
-//! | `report_level` | prints `walls-level: os=… build=… level=Native(<backend>)/Vm/Missing probe=… self_test=… why=…` | S9.4, S9.5, S9.10 |
+//! | `report_level` | prints one line `walls-level: {"schema":"ducky.walls.level/1","os":…,"build":…,"arch":…,"level":…,"reason":…}` (also written to `WALLS_LIVE_LEVEL_FILE`), then `walls-level-detail: os=… level=Native(<backend>)/Vm/Missing probe=… self_test=… why=…` | S9.4, S9.5, S9.10 |
 //! | `escape` | E1–E20, S1.18's listing, a refused start and two positives | S9.2, S9.4, S9.5 |
 //! | `local_servers` | the person's Allow local servers (S3.13): closed by default, one sandbox only, the 401 guard, no agent switch, forget closes | S9.2b |
 //! | `refused_or_vm` | a host without native walls refuses or takes the VM path | S9.10 |
@@ -43,6 +43,9 @@
 //! - `WALLS_LIVE_REQUIRE_NATIVE=1`: this host must hold native walls (this PC in S9.2, the
 //!   macOS and Linux runners). Without it, a host whose level is not native skips the escape
 //!   cases and prints why; with it they fail.
+//! - `WALLS_LIVE_LEVEL_FILE=<file>`: `report_level` also writes its JSON object there (create
+//!   or replace), before its assertions, so a failing host is recorded too. A write error
+//!   fails the case.
 //! - `WALLS_LIVE_EXPECT_LEVEL` / `WALLS_LIVE_EXPECT_REASON`: what `report_level` must print
 //!   (S9.5 step 2: `Missing` with the AppArmor reason, then `Native`).
 //! - `WALLS_LIVE_CLIPBOARD=1` (or `CI`): E14 on Windows may overwrite the clipboard; it puts
@@ -572,6 +575,41 @@ fn self_test_here(os: Os, dir: &Path, policy: &Policy) -> Result<(), String> {
     }
 }
 
+const LEVEL_SCHEMA: &str = "ducky.walls.level/1";
+/// Where `report_level` also writes its object, for CI to keep.
+const LEVEL_FILE_VAR: &str = "WALLS_LIVE_LEVEL_FILE";
+
+/// [`os_build`]'s text, short. Windows: `26300.9550` from `ver`'s `[Version 10.0.26300.9550]`
+/// (build and revision, as the product's own fix names them); other OSes: as given.
+fn build_of(os_build: &str) -> String {
+    let text = os_build.trim();
+    let bracketed = text.split_once('[').and_then(|(_, rest)| rest.split_once(']')).and_then(|(inside, _)| inside.split_whitespace().last());
+    match bracketed {
+        Some(version) => version.strip_prefix("10.0.").unwrap_or(version).to_string(),
+        None => text.to_string(),
+    }
+}
+
+/// S9.10's record: one JSON object on one line, its fields in this order. `level` and
+/// `reason` are the product's own answer (`level::walls_fields`: `walls`, `walls_why`); with
+/// no walls the product's `walls` is `false`, and `level` is `missing` (or `off`).
+fn level_report(build: &str, lvl: &level::Level) -> String {
+    let fields = level::walls_fields(lvl);
+    let none = if *lvl == level::Level::Off { "off" } else { "missing" };
+    let name = fields.get("walls").and_then(|w| w.as_str()).unwrap_or(none);
+    let reason = fields.get("walls_why").and_then(|w| w.as_str()).unwrap_or("");
+    let q = |text: &str| serde_json::to_string(text).expect("json");
+    format!(
+        r#"{{"schema":{},"os":{},"build":{},"arch":{},"level":{},"reason":{}}}"#,
+        q(LEVEL_SCHEMA),
+        q(std::env::consts::OS),
+        q(build),
+        q(std::env::consts::ARCH),
+        q(name),
+        q(reason)
+    )
+}
+
 fn level_name(level: &level::Level) -> String {
     match level {
         level::Level::Native(name) => format!("Native({name})"),
@@ -790,8 +828,15 @@ fn report_level() {
     let m = measured();
     let name = level_name(&m.level);
     let why = m.level.why().map(str::to_string).or_else(|| m.probe.clone().err()).unwrap_or_default();
+    // The record first, before any assertion: a host that fails below is recorded too. The
+    // empty line puts it at the start of a line (libtest may have printed `test <name> ... `).
+    let report = level_report(&build_of(&os_build()), &m.level);
+    println!("\nwalls-level: {report}");
+    if let Some(file) = std::env::var_os(LEVEL_FILE_VAR).filter(|f| !f.is_empty()) {
+        fs::write(&file, format!("{report}\n")).unwrap_or_else(|e| panic!("{LEVEL_FILE_VAR}: could not write {}: {e}", Path::new(&file).display()));
+    }
     println!(
-        "walls-level: os={:?} build={} level={name} probe={} self_test={} vm_missing={:?} env={:?} why={why}",
+        "walls-level-detail: os={:?} build={} level={name} probe={} self_test={} vm_missing={:?} env={:?} why={why}",
         m.os,
         os_build(),
         m.probe.as_ref().map_or_else(|e| e.as_str(), |_| "ok"),
@@ -848,12 +893,12 @@ fn refused_or_vm_never_starts_unwalled() {
     match &m.level {
         level::Level::Vm => {
             assert_eq!(answer.unwrap_err(), wrapper::IN_THE_VM, "a VM host sends the start to the VM path");
-            println!("walls-level: Vm; the start goes to Ducky's Linux VM (guests:: cases)");
+            println!("walls-refusal: level Vm; the start goes to Ducky's Linux VM (guests:: cases)");
         }
         level::Level::Missing(why) => {
             assert!(!why.trim().is_empty(), "the refusal names the fix");
             assert_eq!(&answer.unwrap_err(), why, "the refusal is the level's own fix, word for word");
-            println!("walls-level: Missing, refused: {why}");
+            println!("walls-refusal: level Missing, refused: {why}");
         }
         other => panic!("walls switched on gave {other:?}"),
     }
@@ -2051,6 +2096,31 @@ mod fixture {
     fn a_hung_attempt_fails_the_case() {
         let t = Transcript { argv: vec!["x".into()], code: None, timed_out: true, elapsed: ATTEMPT_TIMEOUT, stdout: format!("{DENIED} late"), stderr: String::new() };
         Outcome::of(&["read", "x"], t);
+    }
+
+    #[test]
+    fn the_level_record_is_one_json_object_with_the_products_answer() {
+        assert_eq!(build_of("\r\nMicrosoft Windows [Version 10.0.26300.9550]\r\n"), "26300.9550");
+        assert_eq!(build_of("Microsoft Windows [version 10.0.26100.4349]"), "26100.4349", "other languages' wording");
+        assert_eq!(build_of("15.1\n"), "15.1");
+        assert_eq!(build_of("Linux 6.8.0-45-generic"), "Linux 6.8.0-45-generic");
+
+        let native = level_report("26300.9550", &level::Level::Native("processcontainer"));
+        assert!(!native.contains('\n') && native.starts_with(r#"{"schema":"ducky.walls.level/1","os":""#), "{native}");
+        let read: serde_json::Value = serde_json::from_str(&native).expect("one JSON object");
+        let keys: Vec<&str> = read.as_object().expect("an object").keys().map(String::as_str).collect();
+        assert_eq!(keys.len(), 6, "{keys:?}");
+        assert_eq!(read["os"], std::env::consts::OS);
+        assert_eq!(read["arch"], std::env::consts::ARCH);
+        assert_eq!((read["build"].as_str(), read["level"].as_str(), read["reason"].as_str()), (Some("26300.9550"), Some("native"), Some("")));
+
+        let fix = "Install the latest Windows 11 update (the walls need build 26100.9278 or newer), or turn on WSL. \"quoted\"";
+        let missing: serde_json::Value = serde_json::from_str(&level_report("26100.1", &level::Level::Missing(fix.into()))).expect("json");
+        assert_eq!((missing["level"].as_str(), missing["reason"].as_str()), (Some("missing"), Some(fix)), "the reason is the product's fix, word for word");
+        let vm: serde_json::Value = serde_json::from_str(&level_report("x", &level::Level::Vm)).expect("json");
+        assert_eq!((vm["level"].as_str(), vm["reason"].as_str()), (Some("vm"), Some("")));
+        let off: serde_json::Value = serde_json::from_str(&level_report("x", &level::Level::Off)).expect("json");
+        assert_eq!((off["level"].as_str(), off["reason"].as_str()), (Some("off"), Some(level::OFF_WHY)));
     }
 
     #[test]
