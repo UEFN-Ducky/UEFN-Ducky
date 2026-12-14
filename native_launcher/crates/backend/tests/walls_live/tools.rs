@@ -286,6 +286,12 @@ fn c05_ducky_worktree(s: &Sbx) -> Case {
     let wt = s.worktree(&repo, "ducky");
     let out = s.run(&format!("cd {}/native_launcher && cargo test -p backend --lib -- sandbox::policy", sh(&wt.path)), 3600);
     let output = text(&out);
+    if !ran_ok(&out) {
+        // Ducky's Rust copy brings no C linker, and the person's own tools are outside the walls.
+        if let Some(missing) = missing_build_tool(&output) {
+            return Err(Skip(missing));
+        }
+    }
     if cfg!(windows) && !ran_ok(&out) {
         // S1.7's documented outcome: the backend builds and links walled, and its test binary
         // crashes unwalled too (a toolchain mix, not the walls).
@@ -413,8 +419,16 @@ fn c10_playwright(s: &Sbx) -> Case {
     Ok(())
 }
 
+/// Classic window programs in System32, first found wins. Never `notepad.exe`: on Windows 11
+/// it hands over to a Store app, which cannot run inside the walls and exits at once.
+const C11_PROGRAMS: &[&str] = &["charmap.exe", "winver.exe"];
+
 fn c11_window(s: &Sbx) -> Case {
-    let launched = s.call("launch", json!({"program": "notepad.exe", "name": "c11"}));
+    let system32 = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join("System32");
+    let Some(program) = C11_PROGRAMS.iter().find(|p| system32.join(p).is_file()) else {
+        return Err(Skip(format!("this Windows has no classic window program to capture ({})", C11_PROGRAMS.join(", "))));
+    };
+    let launched = s.call("launch", json!({"program": program, "name": "c11"}));
     assert_eq!(launched["ok"], true, "launch: {launched}");
     let pid = launched["pid"].clone();
     let seen = s.poll(Duration::from_secs(30), || {
@@ -422,7 +436,7 @@ fn c11_window(s: &Sbx) -> Case {
         let has_window = look["windows"].as_array().is_some_and(|w| !w.is_empty());
         (has_window && look["capture"]["path"].is_string()).then_some(look)
     });
-    let look = seen.expect("sandbox_look never captured notepad's window");
+    let look = seen.unwrap_or_else(|| panic!("sandbox_look never captured {program}'s window"));
     let png = PathBuf::from(look["capture"]["path"].as_str().unwrap());
     assert!(fs::metadata(&png).is_ok_and(|m| m.len() > 0), "no picture at {}", png.display());
     assert!(look["capture"]["width"].as_u64().unwrap_or(0) > 0, "{look}");
@@ -478,11 +492,42 @@ fn c13_long_path(s: &Sbx) -> Case {
     while room + rel.len() < 300 {
         rel.push_str("/walls-live-long-segment-0123456789");
     }
-    let out = s.run_ok(&format!("mkdir -p {rel} && echo walls-live-deep > {rel}/deep.txt && cat {rel}/deep.txt"), 120);
-    assert!(out.contains("walls-live-deep"), "{out}");
+    let deep = format!("{rel}/deep.txt");
+    let made = s.run(&format!("mkdir -p {rel} && echo walls-live-deep > {deep} && cat {deep}"), 120);
+    if ran_ok(&made) {
+        assert!(text(&made).contains("walls-live-deep"), "{made}");
+    } else {
+        // Windows' walled sh (busybox) stops at 260 characters. The product's promise: its
+        // answer says so and names the shell that works, and that shell makes the path.
+        assert!(cfg!(windows) && made["shell"] == "sh", "a long path failed in a shell that has no such limit: {made}");
+        let command = format!("New-Item -ItemType Directory -Force -Path '{rel}' | Out-Null; Set-Content -Path '{deep}' -Value walls-live-deep; Get-Content -Path '{deep}'");
+        let ps = s.call("run", json!({"command": command, "shell": "powershell", "timeout_s": 120}));
+        assert!(ran_ok(&ps) && text(&ps).contains("walls-live-deep"), "PowerShell, the shell the product names for long paths, did not make it either: {ps}");
+        assert!(says_sh_limit(&made.to_string()), "PowerShell made the long path, but the walled sh's failed answer names neither the 260-character limit nor the shell that works: {made}");
+        eprintln!("C13: the walled sh said its 260-character limit; PowerShell made the path");
+    }
     let file = s.work.join(&rel).join("deep.txt");
     assert!(room + rel.len() >= 300 && file.is_file(), "{}", file.display());
     Ok(())
+}
+
+/// A failed walled build that only lacked a build tool: the skip reason naming the tool.
+/// Any other build error is `None`, and stays a failure.
+fn missing_build_tool(output: &str) -> Option<String> {
+    for line in output.lines() {
+        if let Some(linker) = line.split_once("error: linker `").and_then(|(_, rest)| rest.split_once('`')).filter(|(_, after)| after.trim_start().starts_with("not found")).map(|(linker, _)| linker) {
+            return Some(format!("no C linker inside the walls ({linker})"));
+        }
+        if let Some(tool) = line.split_once("error calling dlltool '").and_then(|(_, rest)| rest.split_once('\'')).filter(|(_, after)| after.contains("not found")).map(|(tool, _)| tool) {
+            return Some(format!("no dlltool inside the walls ({tool})"));
+        }
+    }
+    None
+}
+
+/// An answer that says the walled sh's path limit and the shell that has none.
+fn says_sh_limit(answer: &str) -> bool {
+    answer.contains("260 characters") && answer.contains("powershell")
 }
 
 fn c14_trace(s: &Sbx) -> Case {
@@ -1436,6 +1481,26 @@ fn inheritable(file: &fs::File) -> u64 {
 
 mod plain {
     use super::*;
+
+    #[test]
+    fn a_missing_build_tool_is_named_and_any_other_build_error_is_not() {
+        let linker = "   Compiling backend v0.1.0\nerror: linker `x86_64-w64-mingw32-gcc` not found\n  |\n  = note: program not found\n";
+        assert_eq!(missing_build_tool(linker).as_deref(), Some("no C linker inside the walls (x86_64-w64-mingw32-gcc)"));
+        let dlltool = "error: error calling dlltool 'dlltool.exe': program not found\n";
+        assert_eq!(missing_build_tool(dlltool).as_deref(), Some("no dlltool inside the walls (dlltool.exe)"));
+        // The linker ran and failed, a compile error, a crash: never a skip.
+        for other in ["error: linking with `x86_64-w64-mingw32-gcc` failed: exit code: 1", "error[E0425]: cannot find value `linker` in this scope", "error: could not compile `backend`", "process didn't exit successfully (exit code: 0xc0000005, STATUS_ACCESS_VIOLATION)", ""] {
+            assert_eq!(missing_build_tool(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn the_walled_sh_limit_is_read_from_the_products_own_words() {
+        assert!(says_sh_limit(backend::terminals::manager::WALLED_SH), "the product's note no longer names the limit and PowerShell");
+        assert!(says_sh_limit(&json!({"ok": false, "shell": "sh", "shell_note": backend::terminals::manager::WALLED_SH}).to_string()));
+        assert!(!says_sh_limit(r#"{"ok":false,"shell":"sh","output_tail":"mkdir: can't create directory: No such file or directory"}"#));
+        assert!(!C11_PROGRAMS.contains(&"notepad.exe"), "notepad.exe is a Store stub on Windows 11");
+    }
 
     fn transcript(code: Option<i32>, timed_out: bool, stdout: &str) -> Transcript {
         Transcript { argv: vec!["child".into()], code, timed_out, elapsed: Duration::from_secs(1), stdout: stdout.into(), stderr: String::new() }
