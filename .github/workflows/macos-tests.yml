@@ -362,6 +362,7 @@ jobs:
           echo "DUCKY_VM_CPUS=1" >> "$GITHUB_ENV"
 
       - name: Build
+        id: build
         if: ${{ steps.cap.outputs.ok == 'true' && matrix.mode != 'lib' }}
         env:
           SANDBOX_CHECK: ${{ matrix.sandbox_check }}
@@ -370,7 +371,9 @@ jobs:
           [ "$SANDBOX_CHECK" != true ] || cargo build --release -p ducky-launcher --manifest-path native_launcher/Cargo.toml
 
       # Each filter runs alone so its count is its own. libtest prints `running N tests`; a filter
-      # with no `running` line or N = 0 fails (an empty match is never a pass).
+      # with no `running` line or N = 0 fails (an empty match is never a pass). The live sets run
+      # with --nocapture: a failing case's panic is in the log when it happens, not after the
+      # last case. Counts are read from libtest's own `test result:` lines only.
       - name: Test sets
         if: ${{ steps.cap.outputs.ok == 'true' }}
         env:
@@ -378,33 +381,43 @@ jobs:
           DESKTOP: ${{ matrix.desktop }}
           LIB: ${{ matrix.lib }}
           EXPECT_LEVEL: ${{ matrix.expect_level }}
+          # report_level writes its one JSON object here; the result row keeps it.
+          LEVEL_FILE: ${{ github.workspace }}/walls-results/level.json
         run: |
           bad=0
           run_set() {  # $1 = target, $2 = set name, the rest = cargo test arguments
             local t="$1" n="$2"; shift 2
             log="$WALLS_ROOT/$t-${n//:/_}.log"
+            if [ "$n" = report_level ]; then rm -f "$LEVEL_FILE"; export WALLS_LIVE_LEVEL_FILE="$LEVEL_FILE"; fi
             set +e
             cargo test --manifest-path native_launcher/Cargo.toml "$@" 2>&1 | tee "$log"
             code=${PIPESTATUS[0]}
             set -e
             set -- "$t" "$n"
             matched=$(grep -Eo '^running [0-9]+ tests?' "$log" | awk '{s+=$2} END {print s+0}')
-            passed=$(grep -Eo '[0-9]+ passed' "$log" | awk '{s+=$1} END {print s+0}')
-            failed=$(grep -Eo '[0-9]+ failed' "$log" | awk '{s+=$1} END {print s+0}')
+            passed=$(grep -E '^test result:' "$log" | grep -Eo '[0-9]+ passed' | awk '{s+=$1} END {print s+0}')
+            failed=$(grep -E '^test result:' "$log" | grep -Eo '[0-9]+ failed' | awk '{s+=$1} END {print s+0}')
             skipped=$(grep -cE '^(SKIP|skip)[: ]' "$log" || true)
             outcome=pass; cause=""
             if [ "$matched" -eq 0 ]; then outcome=fail; cause="filter matched no test"
             elif [ "$code" -ne 0 ]; then outcome=fail; cause="cargo test exited $code"
             fi
-            if [ "$2" = report_level ] && [ -n "$EXPECT_LEVEL" ] && ! grep -qF "$EXPECT_LEVEL" "$log"; then
-              outcome=fail; cause="report_level did not print $EXPECT_LEVEL"
+            # The level is the file's `level` field (the product's own answer); its kind is the
+            # `level=` word of the detail line the same test prints.
+            if [ "$2" = report_level ] && [ -n "$EXPECT_LEVEL" ]; then
+              got=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["level"])' "$LEVEL_FILE" 2>/dev/null || true)
+              if [ ! -s "$LEVEL_FILE" ]; then outcome=fail; cause="report_level wrote no level file"
+              elif [ "$got" != native ]; then outcome=fail; cause="the walls level is '$got', not native"; cat "$LEVEL_FILE"
+              elif ! grep -E '^walls-level-detail: ' "$log" | grep -F "level=$EXPECT_LEVEL " > /dev/null; then
+                outcome=fail; cause="the detail line does not say level=$EXPECT_LEVEL"
+              fi
             fi
             [ "$outcome" = pass ] || { bad=1; echo "::error::$1 $2: $cause"; }
             printf '{"target":"%s","name":"%s","outcome":"%s","tests_matched":%s,"passed":%s,"failed":%s,"skipped":%s,"cause":"%s"}\n' \
               "$1" "$2" "$outcome" "$matched" "$passed" "$failed" "$skipped" "$cause" >> "$RESULTS/sets.jsonl"
           }
-          for f in $SETS; do run_set walls_live "$f" -p backend --test walls_live -- --ignored "$f"; done
-          for f in $DESKTOP; do run_set desktop_cases "$f" -p backend --test desktop_cases -- --ignored "$f"; done
+          for f in $SETS; do run_set walls_live "$f" -p backend --test walls_live -- --ignored "$f" --nocapture; done
+          for f in $DESKTOP; do run_set desktop_cases "$f" -p backend --test desktop_cases -- --ignored "$f" --nocapture; done
           # crate=filter; an empty filter runs the crate's whole lib suite.
           for p in $LIB; do
             c="${p%%=*}"; f="${p#*=}"
@@ -412,8 +425,9 @@ jobs:
           done
           exit $bad
 
+      # Runs whenever the build succeeded, also after a failed test set; its exit is recorded.
       - name: sandbox-check --full
-        if: ${{ !cancelled() && steps.cap.outputs.ok == 'true' && matrix.sandbox_check }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.sandbox_check }}
         run: |
           exe="native_launcher/target/release/UEFN-Ducky"
           if [ ! -x "$exe" ]; then
@@ -422,8 +436,8 @@ jobs:
           fi
           set +e; "$exe" sandbox-check --full; code=$?; set -e
           if [ "$code" -eq 0 ]; then o=pass p=1 f=0 c=""; else o=fail p=0 f=1 c="exited $code"; fi
-          printf '{"target":"sandbox-check","name":"full","outcome":"%s","tests_matched":1,"passed":%s,"failed":%s,"skipped":0,"cause":"%s"}\n' \
-            "$o" "$p" "$f" "$c" >> "$RESULTS/sets.jsonl"
+          printf '{"target":"sandbox-check","name":"full","outcome":"%s","tests_matched":1,"passed":%s,"failed":%s,"skipped":0,"cause":"%s","exit":%s}\n' \
+            "$o" "$p" "$f" "$c" "$code" >> "$RESULTS/sets.jsonl"
           exit $code
 
       # Mandatory: removes only what this job made (its VMs under LIMA_HOME, its data root) and
@@ -499,6 +513,11 @@ jobs:
           for t, n in expected:
               if (t, n) not in done:
                   ran.append({"target": t, "name": n, "outcome": outcome, "tests_matched": 0, "cause": cause})
+          # report_level's own object (schema ducky.walls.level/1), None when it wrote none.
+          try:
+              level = json.loads((results / "level.json").read_text(encoding="utf-8"))
+          except (OSError, ValueError):
+              level = None
           row = {
               "schema": "ducky.ci-result/1",
               "job": env["JOB_ID"], "sha": env["CANDIDATE_SHA"], "result_ref": env["RUN_URL"],
@@ -510,6 +529,7 @@ jobs:
                                    "lima": ver("limactl", "--version") if env["MODE"] == "vm" else None},
               "limits": {"host_mem_gb": env.get("MEM_GB"), "host_cpus": env.get("CPUS"),
                          "hv_support": env.get("HV"), "vm_cpus": env.get("DUCKY_VM_CPUS")},
+              "level": level,
               "sets": ran,
           }
           (results / f"{env['JOB_ID']}.json").write_text(json.dumps(row, indent=2), encoding="utf-8")
@@ -565,6 +585,9 @@ jobs:
                   if s["outcome"] == "unsupported" and r.get("required"):
                       cause += " (required job)"
                   failed |= bad
+                  level = r.get("level")
+                  if s["name"] == "report_level" and level:
+                      cause = f"build {level.get('build')} · {level.get('level')}. {cause}".strip(" .")
                   rows.append((job, r["runner"], r.get("arch"), f"{s['target']}:{s['name']}",
                                s["outcome"], s.get("tests_matched", 0), cause))
           if os.environ["WALLS_RESULT"] == "cancelled":

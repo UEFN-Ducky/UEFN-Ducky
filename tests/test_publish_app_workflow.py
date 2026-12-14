@@ -369,6 +369,43 @@ def test_windows_walls_keep_each_runners_build_level_and_reason():
     assert "or no_level):" in summary  # a native pass without a level fails the verdict
 
 
+def test_macos_walls_read_the_level_file_and_always_run_the_sandbox_check():
+    """report_level's answer is read from WALLS_LIVE_LEVEL_FILE (field `level`), not from a
+    display string in a captured log; the result row keeps the object; the live sets print as
+    they go; sandbox-check runs after a failed test set once the build succeeded."""
+    import yaml
+
+    doc = yaml.safe_load((ROOT / ".github" / "workflows" / "macos-tests.yml").read_text(encoding="utf-8"))
+    steps = {s.get("name"): s for s in doc["jobs"]["walls"]["steps"]}
+    tests = steps["Test sets"]
+    run = tests["run"]
+    assert tests["env"]["LEVEL_FILE"].endswith("/walls-results/level.json")
+    export = 'if [ "$n" = report_level ]; then rm -f "$LEVEL_FILE"; export WALLS_LIVE_LEVEL_FILE="$LEVEL_FILE"; fi'
+    assert export in run and run.index(export) < run.index("cargo test --manifest-path")
+    assert 'cause="report_level wrote no level file"' in run and '[ "$got" != native ]' in run
+    assert '["level"])\' "$LEVEL_FILE"' in run  # the JSON's own field (isolation.rs level_report)
+    harness = (ROOT / "native_launcher/crates/backend/tests/walls_live/isolation.rs").read_text(encoding="utf-8")
+    assert '"schema":{},"os":{},"build":{},"arch":{},"level":{},"reason":{}' in harness
+    assert '"walls-level-detail: os={:?} build={} level={name} probe={}' in harness
+    assert "grep -E '^walls-level-detail: ' \"$log\" | grep -F \"level=$EXPECT_LEVEL \"" in run
+    assert 'grep -qF "$EXPECT_LEVEL" "$log"' not in run  # the old check of a captured log
+    for line in [l for l in run.splitlines() if "--ignored" in l]:
+        assert line.rstrip().endswith('--nocapture; done'), line
+    assert run.count("grep -E '^test result:'") == 2  # counts never come from a test's own output
+
+    assert steps["Build"]["id"] == "build"
+    check = steps["sandbox-check --full"]
+    assert check["if"] == "${{ !cancelled() && steps.build.outcome == 'success' && matrix.sandbox_check }}"
+    assert '"exit":%s' in check["run"] and check["run"].rstrip().endswith("exit $code")
+    names = list(steps)
+    assert names.index("Test sets") < names.index("sandbox-check --full") < names.index("Cleanup")
+
+    row = steps["Result row"]["run"]
+    assert '(results / "level.json").read_text' in row and '"level": level,' in row
+    summary = next(s for s in doc["jobs"]["walls-summary"]["steps"] if s.get("name") == "Summarize")["run"]
+    assert "build {level.get('build')} · {level.get('level')}" in summary
+
+
 def test_linux_walls_show_each_failure_at_once_and_name_leftovers():
     """A cancelled case must still hold its failures' text: one test per invocation with
     --nocapture, each under its own time limit (timed out = failed, by name), and Cleanup
