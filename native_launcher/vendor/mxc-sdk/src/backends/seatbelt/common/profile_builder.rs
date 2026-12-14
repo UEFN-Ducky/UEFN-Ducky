@@ -524,8 +524,15 @@ fn write_host_loopback_rules(
     }
 }
 
+/// Ducky's patch (PATCH.md): outbound to network addresses (IPv4 and IPv6) and to the
+/// resolver's socket only. A bare `(allow network-outbound)` also allows `connect()` to
+/// every Unix socket on the Mac (a container engine's API, an ssh agent); sockets in
+/// read-write grants keep their own path rule (`write_filesystem_allow`).
+pub const OUTBOUND_ALLOW: &str = "(allow network-outbound (remote ip \"*:*\"))\n\
+(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))\n";
+
 fn write_outbound_allow_rules(out: &mut String) {
-    out.push_str("(allow network-outbound)\n");
+    out.push_str(OUTBOUND_ALLOW);
     out.push_str("(allow network-bind (local ip))\n");
     out.push_str("(allow system-socket)\n");
 }
@@ -1271,7 +1278,7 @@ mod tests {
             ..Default::default()
         });
         let p = build_profile(&r).unwrap();
-        assert!(!p.contains("(allow network-outbound)"));
+        assert!(!p.contains("(allow network-outbound (remote ip \"*:*\"))"));
         assert!(p.contains("network: default-deny"));
         assert!(!p.contains("(remote"));
     }
@@ -1282,7 +1289,7 @@ mod tests {
         r.policy.network_egress = Some(egress(NetworkAction::Deny));
         let address = ProxyAddress::new("127.0.0.1".into(), 8080);
         let p = build_profile_with_proxy(&r, Some(&address)).unwrap();
-        assert!(!p.contains("(allow network-outbound)"));
+        assert!(!p.contains("(allow network-outbound (remote ip \"*:*\"))"));
         assert!(p.contains("8080"));
     }
 
@@ -1307,7 +1314,7 @@ mod tests {
             let p = build_profile_with_proxy(&r, Some(&address)).unwrap();
 
             assert!(
-                !p.contains("(allow network-outbound)"),
+                !p.contains("(allow network-outbound (remote ip \"*:*\"))"),
                 "proxy host {host:?} widened egress to allow-all under default-deny; \
                  profile:\n{p}"
             );
@@ -1341,7 +1348,7 @@ mod tests {
         let mut r = req();
         r.policy.network_egress = Some(egress(NetworkAction::Allow));
         let p = build_profile(&r).unwrap();
-        assert!(p.contains("(allow network-outbound)"));
+        assert!(p.contains("(allow network-outbound (remote ip \"*:*\"))"));
     }
 
     #[test]
@@ -1350,7 +1357,7 @@ mod tests {
         r.policy.network_egress = Some(egress(NetworkAction::Allow));
         r.policy.network_ingress = Some(ingress(NetworkAction::Deny));
         let p = build_profile(&r).unwrap();
-        assert!(p.contains("(allow network-outbound)"));
+        assert!(p.contains("(allow network-outbound (remote ip \"*:*\"))"));
         assert!(p.contains("(deny network-outbound (remote ip \"localhost:*\"))"));
         assert!(!p.contains("(allow network-inbound"));
     }
@@ -1367,7 +1374,7 @@ mod tests {
         assert!(p.contains("(allow network-outbound (remote ip \"localhost:8080\"))"));
         // Must NOT open outbound to all loopback ports or the whole network.
         assert!(!p.contains("localhost:*"));
-        assert!(!p.contains("(allow network-outbound)\n"));
+        assert!(!p.contains("(allow network-outbound (remote ip \"*:*\"))\n"));
     }
 
     #[test]
@@ -1394,7 +1401,7 @@ mod tests {
         r.policy.network_egress = Some(egress(NetworkAction::Allow));
         let addr = ProxyAddress::new("127.0.0.1".into(), 8080);
         let p = build_profile_with_proxy(&r, Some(&addr)).unwrap();
-        assert!(p.contains("(allow network-outbound)\n"));
+        assert!(p.contains("(allow network-outbound (remote ip \"*:*\"))\n"));
         assert!(!p.contains("(allow network-outbound (remote ip \"localhost:8080\"))"));
         assert!(p.contains("(deny network-outbound (remote ip \"localhost:*\"))"));
     }
@@ -1449,7 +1456,7 @@ mod tests {
         });
         let p = build_profile(&r).unwrap();
         assert!(p.contains("(allow network-inbound (local ip))"));
-        assert!(!p.contains("(allow network-outbound)"));
+        assert!(!p.contains("(allow network-outbound (remote ip \"*:*\"))"));
     }
 
     #[test]
@@ -1472,7 +1479,7 @@ mod tests {
             ..Default::default()
         });
         let p = build_profile(&r).unwrap();
-        assert!(p.contains("(allow network-outbound)"));
+        assert!(p.contains("(allow network-outbound (remote ip \"*:*\"))"));
     }
 
     #[test]
@@ -1511,7 +1518,7 @@ mod tests {
         assert!(p.contains("(allow network-outbound (remote ip \"localhost:9091\"))"));
         // The bypass this posture exists to avoid: every other host port.
         assert!(!p.contains("(allow network-outbound (remote ip \"localhost:*\"))"));
-        assert!(!p.contains("(allow network-outbound)"));
+        assert!(!p.contains("(allow network-outbound (remote ip \"*:*\"))"));
     }
 
     #[test]
@@ -1527,10 +1534,10 @@ mod tests {
         });
         let p = build_profile(&r).unwrap();
         assert!(p.contains("(allow network-inbound (local ip))"));
-        assert!(p.contains("(allow network-outbound)"));
+        assert!(p.contains("(allow network-outbound (remote ip \"*:*\"))"));
         assert!(
             p.find("(deny network-outbound (remote ip \"localhost:*\"))")
-                > p.find("(allow network-outbound)"),
+                > p.find("(allow network-outbound (remote ip \"*:*\"))"),
             "the localhost deny must follow the broad allow; profile:\n{p}"
         );
     }
@@ -1562,12 +1569,12 @@ mod tests {
         r.policy.network_ingress = Some(ingress(NetworkAction::Deny));
         let p = build_profile(&r).unwrap();
 
-        assert!(p.contains("(allow network-outbound)"));
+        assert!(p.contains("(allow network-outbound (remote ip \"*:*\"))"));
         assert!(p.contains("(deny network-outbound (remote ip \"localhost:*\"))"));
         // Between two rules that both match, Seatbelt takes the last one.
         assert!(
             p.find("(deny network-outbound (remote ip \"localhost:*\"))")
-                > p.find("(allow network-outbound)"),
+                > p.find("(allow network-outbound (remote ip \"*:*\"))"),
             "the loopback deny must follow the blanket allow to take effect"
         );
     }
@@ -1579,7 +1586,7 @@ mod tests {
         r.policy.network_ingress = Some(ingress(NetworkAction::Allow));
         let p = build_profile(&r).unwrap();
 
-        assert!(p.contains("(allow network-outbound)"));
+        assert!(p.contains("(allow network-outbound (remote ip \"*:*\"))"));
         assert!(!p.contains("localhost:*"));
     }
 
@@ -1591,7 +1598,7 @@ mod tests {
         let p = build_profile(&r).unwrap();
 
         assert!(p.contains("(allow network-outbound (remote ip \"localhost:*\"))"));
-        assert!(!p.contains("(allow network-outbound)\n"));
+        assert!(!p.contains("(allow network-outbound (remote ip \"*:*\"))\n"));
     }
 
     #[test]
@@ -1668,7 +1675,7 @@ mod tests {
         let addr = ProxyAddress::new("127.0.0.1".into(), 56159);
         let p = build_profile_with_proxy(&r, Some(&addr)).unwrap();
         assert!(p.contains("(allow network-outbound (remote ip \"localhost:56159\"))"));
-        assert!(!p.contains("(allow network-outbound)\n"));
+        assert!(!p.contains("(allow network-outbound (remote ip \"*:*\"))\n"));
     }
 
     #[test]
@@ -1793,7 +1800,7 @@ mod tests {
         let p = build_profile(&r).unwrap();
         assert!(p.contains(RW_RULE));
         assert!(!p.contains("network-inbound"));
-        assert!(!p.contains("(allow network-outbound)"));
+        assert!(!p.contains("(allow network-outbound (remote ip \"*:*\"))"));
     }
 
     #[test]

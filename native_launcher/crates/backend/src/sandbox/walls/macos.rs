@@ -52,14 +52,12 @@ const HOME_TOOLCHAINS_RO: &[&str] = &[
 ];
 
 /// Where programs outside keep their Unix sockets: the ssh agent, tmux and databases in
-/// `/private/tmp`, editors' and apps' IPC in the per-user temp folder. Denied, because with the
-/// internet on MXC 1.2.0 writes a bare `(allow network-outbound)` (its `profile_builder.rs`
-/// `write_outbound_allow_rules`), which lets a walled program connect to any Unix socket on the
-/// Mac; a denied path is the only rule MXC takes that closes one (its deny names
-/// `network-outbound`).
-/// ponytail: a list, not a closure. A socket in any other folder still connects, and
-/// `rules::network_for` tells the person. Closing them all needs the bare allow narrowed to
-/// `(remote ip "*:*")` plus the resolver's socket, which MXC 1.2.0 has no field for.
+/// `/private/tmp`, editors' and apps' IPC in the per-user temp folder. Denied as a second
+/// layer (MXC's deny names `network-outbound`). The first is the profile itself: Ducky builds
+/// with a patched mxc-sdk (`vendor/mxc-sdk/PATCH.md`) whose outbound allow names network
+/// addresses and the resolver's socket only, where 1.2.0 as published wrote a bare
+/// `(allow network-outbound)` that let a walled program connect to any Unix socket on the Mac.
+/// The profile test below fails if a build ever runs without that patch.
 const SOCKET_FOLDERS: &[&str] = &["/private/tmp", "/private/var/tmp", "/private/var/folders"];
 
 /// The same under the person's home: container engines' API sockets (as good as root on the
@@ -190,6 +188,56 @@ mod tests {
     /// What MXC's deny closes: a socket at `path` is in a denied folder, in either spelling.
     fn socket_closed(p: &Policy, path: &str) -> bool {
         p.deny.iter().any(|deny| real(Path::new(path)).starts_with(real(deny)))
+    }
+
+    /// The profile MXC writes for `p` (its builder runs on every OS and reads no disk).
+    fn profile(p: &Policy) -> String {
+        use mxc_sdk::mxc_common::models::{ExecutionRequest, NetworkAction, NetworkEgressPolicy, NetworkIngressPolicy};
+        use mxc_sdk::seatbelt_common::profile_builder::{build_profile_with_proxy, ProfileInputs};
+        let action = |allow: bool| if allow { NetworkAction::Allow } else { NetworkAction::Deny };
+        let mut request = ExecutionRequest { script_code: "true".into(), ..Default::default() };
+        request.policy.network_egress = Some(NetworkEgressPolicy { default: action(p.egress), ..Default::default() });
+        request.policy.network_ingress = Some(NetworkIngressPolicy { default: action(p.lan), host_loopback: action(p.loopback == Loopback::Open) });
+        let inputs = ProfileInputs { readonly_paths: texts(&p.ro), readwrite_paths: texts(&p.rw), denied_paths: texts(&p.deny), ..Default::default() };
+        build_profile_with_proxy(&request, None, &inputs).expect("the profile builds")
+    }
+
+    /// Paths as a Mac spells them (a Windows test host joins with `\`).
+    fn texts(paths: &[PathBuf]) -> Vec<String> {
+        paths.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect()
+    }
+
+    #[test]
+    fn the_profile_allows_outbound_to_addresses_the_resolver_and_the_sandboxs_own_sockets_only() {
+        let p = rules();
+        let text = profile(&p);
+        assert!(!text.lines().any(|l| l.trim() == "(allow network-outbound)"), "a bare allow covers every Unix socket on the Mac:\n{text}");
+        // Every rule that allows outbound, by what it names.
+        let allows: Vec<&str> = text.split("\n(").filter(|rule| rule.starts_with("allow ") && rule.lines().next().is_some_and(|head| head.contains("network-outbound"))).collect();
+        let (mut addresses, mut resolver, mut own) = (0, 0, Vec::new());
+        let writable = texts(&p.rw);
+        for rule in &allows {
+            let head = rule.lines().next().unwrap_or_default();
+            if head == "allow network-outbound (remote ip \"*:*\"))" {
+                addresses += 1;
+            } else if head == "allow network-outbound (literal \"/private/var/run/mDNSResponder\"))" {
+                resolver += 1;
+            } else {
+                // A read-write grant's own rule: every path it names is one of the sandbox's.
+                assert_eq!(head, "allow file-read* file-write* network-bind network-outbound", "an outbound allow nobody named:\n({rule}");
+                let named: Vec<&str> = rule.lines().filter_map(|l| l.trim().strip_prefix("(subpath \"")).filter_map(|l| l.split('"').next()).collect();
+                assert!(!named.is_empty() && named.iter().all(|path| writable.iter().any(|w| w == path)), "outbound allowed outside the sandbox's grants:\n({rule}");
+                own.extend(named);
+            }
+        }
+        assert_eq!((addresses, resolver), (1, 1), "network addresses once, the resolver's socket once:\n{text}");
+        assert!(own.contains(&format!("{SBX}/work").as_str()) && own.contains(&format!("{SBX}/temp").as_str()), "the sandbox's own sockets: {own:?}");
+        // The second layer is in the profile too, after every allow.
+        let deny = text.rfind("(deny file-read* file-read-metadata file-write* network-bind network-outbound").expect("the folder denies");
+        assert!(text[deny..].contains("(subpath \"/private/tmp\")") && deny > text.rfind("(allow network-outbound").unwrap());
+        // No internet: no outbound allow at all but the sandbox's own sockets.
+        let offline = profile(&Policy { egress: false, lan: false, loopback: Loopback::Closed, ..p });
+        assert!(!offline.contains("(allow network-outbound"), "{offline}");
     }
 
     #[test]
