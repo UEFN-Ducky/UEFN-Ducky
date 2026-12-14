@@ -471,19 +471,18 @@ fn path_of(env: &[(String, String)]) -> String {
     env.iter().find(|(name, _)| name.eq_ignore_ascii_case("PATH")).map(|(_, value)| value.clone()).unwrap_or_default()
 }
 
-/// A sandbox's grants as its walls have them now, part of what makes an idle terminal reusable
-/// on macOS and Linux: there a walled shell keeps the rules it started with, so one opened
-/// before `sandbox_worktree` never reaches the repo's git folders or the shared build folder
-/// ("fatal: not a git repository" on a Mac, Dec 14 2026). '' on Windows, which is left as it
-/// was, and for a folder outside every sandbox. On every OS it starts with the sandbox's OS
-/// choice ([`os_stamp`]).
+/// A sandbox's grants as its walls have them now, part of what makes an idle terminal reusable:
+/// a walled shell keeps the rules it started with on every OS, so one opened before
+/// `sandbox_worktree` never reaches the repo's git folders or the shared build folder ("fatal:
+/// not a git repository" on a Mac, a refused write into the build folder on Windows). '' for a
+/// folder outside every sandbox. It starts with the sandbox's OS choice ([`os_stamp`]).
 #[allow(clippy::disallowed_methods)] // sync: called on a blocking thread
 fn grants_of(workdir: &Path) -> String {
     let owner = crate::sandbox::paths::owner_of(workdir);
     if owner.is_empty() {
         return String::new();
     }
-    let grants = if cfg!(windows) { String::new() } else { walls::rules(&owner).map(|rules| grants_stamp(&rules.rw, &rules.ro)).unwrap_or_default() };
+    let grants = walls::rules(&owner).map(|rules| grants_stamp(&rules.rw, &rules.ro)).unwrap_or_default();
     os_stamp(&walls::level::chosen_os(&owner), &grants)
 }
 
@@ -1963,6 +1962,13 @@ mod tests {
         // A folder that moved from read to write is another set of rules.
         assert_ne!(grants_stamp(&dirs(&["/a"]), &dirs(&["/b"])), grants_stamp(&dirs(&["/a", "/b"]), &[]));
         assert_eq!(grants_of(&std::env::temp_dir()), "", "outside every sandbox: nothing to compare");
+        // In a sandbox, on every OS (Windows too): the key carries the rules the walls have now,
+        // so open, run, worktree, run is two keys and the second run gets a new terminal.
+        let sbx = SandboxWork::new();
+        let rules = walls::rules(&crate::sandbox::paths::owner_of(&sbx.1)).expect("the sandbox's rules");
+        let now = grants_of(&sbx.1);
+        assert_eq!(now, grants_stamp(&rules.rw, &rules.ro));
+        assert!(!rules.rw.is_empty() && now != grants_stamp(&[rules.rw.clone(), dirs(&["/d/cargo-target"])].concat(), &rules.ro), "a worktree's build folder: another key");
     }
 
     #[test]
