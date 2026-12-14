@@ -63,6 +63,12 @@ pub(crate) fn non_console_children(procs: &crate::proc::Table, pid: i64) -> Vec<
         .collect()
 }
 
+/// A run whose shell ended first: the shell's exit code and last words say why (a walled
+/// shell that the walls or the OS ended at once leaves nothing else to go by).
+fn shell_ended(shell: &str, code: Option<i64>, said: &str) -> String {
+    format!("The terminal's shell ended before the command finished ({}).", crate::agent::cli::shared::ended_why(shell, code, said))
+}
+
 /// Whether `name` is the sandbox walls' helper: the console build, or this program itself. A
 /// walled terminal's pty runs helper -> helper (inside the walls) -> the shell.
 fn is_walls_helper(name: &str) -> bool {
@@ -556,7 +562,10 @@ impl Session {
         }
         match finished {
             None => json!({"ok": false, "error": "command timed out", "output_tail": output()}),
-            Some(None) => json!({"ok": false, "error": "The terminal's shell ended before the command finished.", "output_tail": output()}),
+            Some(None) => {
+                let (out, code) = (output(), self.state().exit_code);
+                json!({"ok": false, "error": shell_ended(&self.shell, code, &out), "output_tail": out})
+            }
             Some(Some(code)) => json!({"ok": true, "exit_code": code, "output_tail": output()}),
         }
     }
@@ -711,6 +720,13 @@ mod tests {
         rows.iter()
             .map(|&(pid, ppid, name, started)| (pid, crate::proc::Proc { pid, ppid, name: name.into(), started, ..Default::default() }))
             .collect()
+    }
+
+    #[test]
+    fn a_shell_that_ended_first_says_its_exit_code_and_last_words() {
+        let why = shell_ended("powershell", Some(-1_073_741_502), "sandbox walls: backend_error: C:\\Users\\kim\\x failed\n");
+        assert_eq!(why, "The terminal's shell ended before the command finished (powershell exited 0xC0000142; it wrote: sandbox walls: backend_error: ~\\x failed).");
+        assert!(shell_ended("sh", Some(1), "").ends_with("(sh exited 1 and wrote nothing)."));
     }
 
     #[test]

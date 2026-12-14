@@ -907,10 +907,17 @@ async fn launch(conv_id: &str, program: &str, args: Vec<String>, cwd: &str, name
              browser_capture (width=375 for a phone) the same way; sandbox_http / sandbox_mcp talk to it."
         );
     } else {
+        let code = prog.exit_code();
         programs::reap().await;
-        out["error"] = json!("It exited right away. Its output is above.");
+        out["error"] = json!(exited_at_once(&prog.name, code, out["output"].as_str().unwrap_or_default()));
     }
     Ok(out)
+}
+
+/// A launch that ended within its first second: the exit code and last words say why (inside
+/// the walls that is the helper's or the OS's reason when the program never ran).
+fn exited_at_once(name: &str, code: Option<i64>, output: &str) -> String {
+    format!("It exited right away ({}). Its output is above.", crate::agent::cli::shared::ended_why(name, code, output))
 }
 
 /// A program's state, output and windows; with `capture` (or a `hwnd`) a picture of one.
@@ -1680,6 +1687,14 @@ mod tests {
         let never = || -> std::future::Ready<Result<(), String>> { panic!("sh is not needed here") };
         assert_eq!(no_sh("powershell", true, never).await, None);
         assert_eq!(no_sh("bash", false, never).await, None);
+    }
+
+    #[test]
+    fn a_launch_that_exits_at_once_says_its_code_and_last_words() {
+        let why = exited_at_once("leak-relay", Some(-1_073_741_502), "sandbox walls: backend_error: C:\\Users\\kim\\app failed\n");
+        assert_eq!(why, "It exited right away (leak-relay exited 0xC0000142; it wrote: sandbox walls: backend_error: ~\\app failed). Its output is above.");
+        assert_eq!(exited_at_once("web", Some(3), ""), "It exited right away (web exited 3 and wrote nothing). Its output is above.");
+        assert!(body_of("async fn launch(").contains("exited_at_once(&prog.name, code"), "the launch answer uses it");
     }
 
     #[test]

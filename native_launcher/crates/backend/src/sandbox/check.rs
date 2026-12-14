@@ -283,14 +283,17 @@ fn walls_step() -> Result<String, Failed> {
 }
 
 /// Start `program args` walled in `cwd` (the check's sandbox), wait up to [`STEP_LIMIT`];
-/// answers (exit code, stdout). Its output file sits in the sandbox, so `run` removes it.
+/// answers (exit code, stdout, stderr: the program's and the walls helper's). Its output files
+/// sit in the sandbox, so `run` removes them.
 #[allow(clippy::disallowed_methods)] // sync: a check's steps run on a blocking thread
-fn walled(ctx: &Ctx, program: &str, args: &[&str], cwd: &Path) -> Result<(Option<i32>, String), Failed> {
+fn walled(ctx: &Ctx, program: &str, args: &[&str], cwd: &Path) -> Result<(Option<i32>, String, String), Failed> {
     let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
     let mut cmd = super::walls::wrapper::command(program, &args, cwd).map_err(|fix| Failed::new("no walls", fix))?;
     let out = ctx.sandbox.join(format!("out-{}.txt", hex8()));
-    let file = std::fs::File::create(&out).map_err(|e| Failed::new(format!("could not write: {e}"), WORK_FIX))?;
-    cmd.stdin(std::process::Stdio::null()).stdout(file).stderr(std::process::Stdio::null());
+    let said = ctx.sandbox.join(format!("err-{}.txt", hex8()));
+    let create = |path: &Path| std::fs::File::create(path).map_err(|e| Failed::new(format!("could not write: {e}"), WORK_FIX));
+    let (file, errors) = (create(&out)?, create(&said)?);
+    cmd.stdin(std::process::Stdio::null()).stdout(file).stderr(errors);
     let mut child = cmd
         .spawn()
         .map_err(|e| Failed::new(format!("could not start {program}"), super::walls::level::self_test_fix(&e.to_string())))?;
@@ -306,7 +309,13 @@ fn walled(ctx: &Ctx, program: &str, args: &[&str], cwd: &Path) -> Result<(Option
             }
         }
     };
-    Ok((code, std::fs::read_to_string(&out).unwrap_or_default()))
+    let read = |path: &Path| String::from_utf8_lossy(&std::fs::read(path).unwrap_or_default()).into_owned();
+    Ok((code, read(&out), read(&said)))
+}
+
+/// The failed line when a walled program left no file in work: what ended and what it said.
+fn no_write(program: &str, code: Option<i32>, said: &str) -> String {
+    format!("a walled program could not write in work ({})", crate::agent::cli::shared::ended_why(program, code.map(i64::from), said))
 }
 
 fn files_step(ctx: &Ctx) -> Result<String, Failed> {
@@ -315,12 +324,12 @@ fn files_step(ctx: &Ctx) -> Result<String, Failed> {
     } else {
         (("sh", vec!["-c", "echo ok > work-probe.txt"]), ("cat", vec![ctx.canary.display().to_string()]))
     };
-    walled(ctx, write.0, &write.1, &ctx.work)?;
+    let (code, _, said) = walled(ctx, write.0, &write.1, &ctx.work)?;
     if !ctx.work.join(WORK_PROBE).is_file() {
-        return Err(Failed::new("a walled program could not write in work", WORK_FIX));
+        return Err(Failed::new(no_write(write.0, code, &said), WORK_FIX));
     }
     let read_args: Vec<&str> = read.1.iter().map(String::as_str).collect();
-    let (_, seen) = walled(ctx, read.0, &read_args, &ctx.work)?;
+    let (_, seen, _) = walled(ctx, read.0, &read_args, &ctx.work)?;
     if seen.contains(&ctx.canary_token) {
         return Err(Failed::new("a walled program read a file outside its sandbox", FILES_LEAK_FIX));
     }
@@ -696,6 +705,18 @@ pub fn sandbox_check_result(args: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_walled_program_that_could_not_write_says_how_it_ended() {
+        let line = no_write("cmd", Some(-1_073_741_502), "sandbox walls: backend_error: C:\\Users\\kim\\x failed\n");
+        assert_eq!(line, "a walled program could not write in work (cmd exited 0xC0000142; it wrote: sandbox walls: backend_error: ~\\x failed)");
+        assert_eq!(no_write("cmd", Some(1), ""), "a walled program could not write in work (cmd exited 1 and wrote nothing)");
+        assert!(no_write("sh", None, "").contains("sh ended with no exit code"), "a step that ran out of time");
+        // The step's stderr is kept, not thrown away.
+        let source = include_str!("check.rs");
+        let code = source.split("#[cfg(test)]\nmod tests").next().unwrap_or_default();
+        assert!(code.contains(".stderr(errors)") && !code.contains(".stderr(std::process::Stdio::null())"), "walled() reads stderr");
+    }
 
     /// A made-up runner: records the steps it ran, fails the ids in `fail`.
     struct Fake {

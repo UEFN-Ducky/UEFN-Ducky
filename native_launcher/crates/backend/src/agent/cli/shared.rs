@@ -54,6 +54,15 @@ pub fn exit_code_text(code: i64) -> String {
     }
 }
 
+/// Why a program ended at once, for an answer: its exit code as people search for it and the
+/// last two lines it (or the walls helper) wrote, home folders as `~`, at most 300 characters.
+pub fn ended_why(what: &str, code: Option<i64>, said: &str) -> String {
+    let lines: Vec<&str> = said.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    let tail: String = HOME_RE.replace_all(&lines[lines.len().saturating_sub(2)..].join(" | "), "~").chars().take(300).collect();
+    let code = code.map_or_else(|| "ended with no exit code".to_string(), |code| format!("exited {}", exit_code_text(code)));
+    if tail.is_empty() { format!("{what} {code} and wrote nothing") } else { format!("{what} {code}; it wrote: {tail}") }
+}
+
 /// `exit_detail`: '<label> exited with code N: <last 3 stderr lines>', home paths as ~.
 pub fn exit_detail(proc: &Outcome, agent_label: &str) -> String {
     let lines: Vec<&str> = proc.stderr_tail.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
@@ -347,6 +356,11 @@ mod tests {
         assert_eq!(exit_code_text(-1), "0xFFFFFFFF");
         let proc = Outcome { returncode: 2, stderr_tail: "a\n\n b \nC:\\Users\\kim\\x.txt failed\nlast".into(), ..Default::default() };
         assert_eq!(exit_detail(&proc, "Codex"), "Codex exited with code 2: b | ~\\x.txt failed | last");
+        // A program that ended at once: an NTSTATUS in hex, the last two lines, no user name.
+        assert_eq!(ended_why("cmd", Some(-1_073_741_502), "first\nC:\\Users\\RUNNER~1\\AppData\\x: denied\n\nlast\n"), "cmd exited 0xC0000142; it wrote: ~\\AppData\\x: denied | last");
+        assert_eq!(ended_why("powershell", Some(1), " \n"), "powershell exited 1 and wrote nothing");
+        assert_eq!(ended_why("sh", None, ""), "sh ended with no exit code and wrote nothing");
+        assert!(ended_why("x", Some(0), &"y".repeat(900)).chars().count() < 340);
     }
 
     #[test]

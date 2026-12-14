@@ -99,7 +99,7 @@ impl Program {
         locked(&self.held).letters()
     }
 
-    fn exit_code(&self) -> Option<i64> {
+    pub fn exit_code(&self) -> Option<i64> {
         locked(&self.child).try_wait().ok().flatten().and_then(|status| status.code()).map(i64::from)
     }
 
