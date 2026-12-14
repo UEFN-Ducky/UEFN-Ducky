@@ -385,8 +385,21 @@ fn wrong_shell(asked: &str, opened: &Value, native_windows: bool) -> Option<Stri
     if !native_windows || crate::terminals::shells::shell_label(asked) != "bash" || opened["shell"] != "powershell" {
         return None;
     }
-    let why = opened["shell_missing"].as_str().unwrap_or("its download has not succeeded yet");
-    Some(format!("{NO_WALLED_SH}: {why}. Nothing was run. Ducky tries the download again on the next run; a PowerShell command runs now with shell=\"powershell\"."))
+    Some(no_sh_refusal(opened["shell_missing"].as_str().unwrap_or("its download has not succeeded yet")))
+}
+
+/// The refusal for a bash command with no `sh`; `why` is the set-up's own reason.
+fn no_sh_refusal(why: &str) -> String {
+    format!("{NO_WALLED_SH}: {why}. Nothing was run. Ducky tries the download again on the next run; a PowerShell command runs now with shell=\"powershell\".")
+}
+
+/// A bash command inside Windows' native walls whose `sh` can't be set up: the refusal, asked
+/// for before any terminal starts, so every run answers the same and nothing is started.
+async fn no_sh<Fut: std::future::Future<Output = Result<(), String>>>(asked: &str, native_windows: bool, ready: impl FnOnce() -> Fut) -> Option<String> {
+    if !native_windows || crate::terminals::shells::shell_label(asked) != "bash" {
+        return None;
+    }
+    ready().await.err().map(|why| no_sh_refusal(&why))
 }
 
 /// The shell a run's terminal really is: walled `bash` on Windows is busybox `sh`.
@@ -519,6 +532,9 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
     };
     // Windows' native walls: the one place a trace can tell, and where bash is busybox sh.
     let native_windows = letter.is_some();
+    if let Some(refusal) = no_sh(shell, native_windows, crate::terminals::manager::walled_sh_ready).await {
+        return Ok(fail(refusal));
+    }
     if trace && native_windows {
         if background {
             return Ok(fail(TRACE_WAITS));
@@ -1635,11 +1651,35 @@ mod tests {
         assert_eq!(wrong_shell("bash", &json!({"shell": "sh"}), true), None);
         assert_eq!(wrong_shell("bash", &json!({"shell": "bash"}), true), None);
         assert_eq!(wrong_shell("bash", &fell_back, false), None);
+        // Asked before any terminal or traced start, so background and traced runs are covered too.
+        let run = body_of("async fn run_command(");
+        let asked = run.find("no_sh(shell, native_windows").expect("the early refusal");
+        assert!(asked < run.find("traced_run(").unwrap() && asked < run.find("start_background(").unwrap() && asked < run.find("MANAGER.spawn(").unwrap(), "{run}");
         // Refused before the command is typed into the terminal, on both paths; the terminal closes.
         for body in [body_of("async fn run_command("), body_of("async fn start_background(")] {
             let (refuse, run) = (body.find("wrong_shell(").expect("the refusal"), body.find("run_agent_command(").expect("the run"));
             assert!(refuse < run && body[refuse..run].contains("MANAGER.kill("), "{body}");
         }
+    }
+
+    #[tokio::test]
+    async fn two_runs_without_sh_answer_the_same_refusal_and_start_nothing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let asked = AtomicUsize::new(0);
+        let failing = || {
+            asked.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Err::<(), String>("Setting up sh failed: http 403 (from https://example.org/sh.exe)".into()))
+        };
+        let first = no_sh("bash", true, failing).await.expect("refused");
+        let second = no_sh("", true, failing).await.expect("refused again");
+        assert_eq!(first, second, "the same words on every try");
+        assert!(first.starts_with(NO_WALLED_SH) && first.contains("http 403") && first.contains("Nothing was run"), "{first}");
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "nothing remembers the failure: each run asks again");
+        // With sh, in PowerShell, or outside Windows' native walls: no refusal, and the last two never ask.
+        assert_eq!(no_sh("bash", true, || std::future::ready(Ok(()))).await, None);
+        let never = || -> std::future::Ready<Result<(), String>> { panic!("sh is not needed here") };
+        assert_eq!(no_sh("powershell", true, never).await, None);
+        assert_eq!(no_sh("bash", false, never).await, None);
     }
 
     #[test]

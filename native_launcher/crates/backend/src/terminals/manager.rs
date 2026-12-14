@@ -299,6 +299,12 @@ async fn pinned_sh() -> Result<PathBuf, String> {
     got.map_err(|why| from_site(&why, crate::sandbox::runtimes::SH.first().map_or("", |spec| spec.url)))
 }
 
+/// Whether a walled `bash` on Windows has its `sh` (set up on first use); `Err` = why not.
+/// For a caller that must refuse before it starts anything (`sandbox_run`).
+pub async fn walled_sh_ready() -> Result<(), String> {
+    pinned_sh().await.map(drop)
+}
+
 /// Why there is no `sh`, with the site it comes from: a refusal must say where the download failed.
 fn from_site(why: &str, url: &str) -> String {
     if url.is_empty() || why.contains(url) { why.to_string() } else { format!("{why} (from {url})") }
@@ -324,11 +330,16 @@ fn walls_hold(workdir: &Path) -> bool {
 }
 
 /// A walled shell that ended at once with the helper's [`WALLS_EXIT`]: the walls failed,
-/// not the shell. `None` for anything else.
-pub fn walls_start_error(walled: bool, alive: bool, exit_code: Option<i64>, tail: &str) -> Option<String> {
+/// not the shell. `None` for anything else. A helper that printed no reason: `what` was being
+/// started is said instead.
+pub fn walls_start_error(walled: bool, alive: bool, exit_code: Option<i64>, tail: &str, what: &str) -> Option<String> {
     (walled && !alive && exit_code == Some(WALLS_EXIT)).then(|| {
         let text = tail.trim();
-        format!("{WALLS_DID_NOT_START}{}", if text.is_empty() { "the walls helper exited with 125" } else { text })
+        if text.is_empty() {
+            format!("{WALLS_DID_NOT_START}the walls helper exited with 125 while starting {what} and gave no reason")
+        } else {
+            format!("{WALLS_DID_NOT_START}{text}")
+        }
     })
 }
 
@@ -759,7 +770,7 @@ impl Manager {
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         let state = session.to_dict();
                         let (alive, code) = (state["alive"].as_bool().unwrap_or(true), state["exit_code"].as_i64());
-                        if walls_start_error(true, alive, code, "").is_some() {
+                        if walls_start_error(true, alive, code, "", &shell).is_some() {
                             // The helper said why on its way out; the pty's reader may still be delivering it.
                             for _ in 0..10 {
                                 if !session.tail(2000).trim().is_empty() {
@@ -768,7 +779,7 @@ impl Manager {
                                 tokio::time::sleep(Duration::from_millis(50)).await;
                             }
                         }
-                        if let Some(why) = walls_start_error(true, alive, code, &session.tail(2000)) {
+                        if let Some(why) = walls_start_error(true, alive, code, &session.tail(2000), &format!("{shell} ({})", argv.first().map_or("", String::as_str))) {
                             return Err((true, why));
                         }
                         if !alive {
@@ -1845,12 +1856,13 @@ mod tests {
 
     #[test]
     fn a_walls_error_is_not_read_as_a_missing_bash() {
-        let why = walls_start_error(true, false, Some(125), "policy: unknown field `x`\n").unwrap();
+        let why = walls_start_error(true, false, Some(125), "policy: unknown field `x`\n", "sh").unwrap();
         assert_eq!(why, format!("{WALLS_DID_NOT_START}policy: unknown field `x`"));
-        assert!(walls_start_error(true, false, Some(125), "").unwrap().starts_with(WALLS_DID_NOT_START));
-        assert_eq!(walls_start_error(false, false, Some(125), "x"), None, "an unwalled shell's 125 is its own");
-        assert_eq!(walls_start_error(true, true, None, ""), None, "still running: started fine");
-        assert_eq!(walls_start_error(true, false, Some(1), "bash: no"), None);
+        let silent = walls_start_error(true, false, Some(125), " \n", "powershell (pwsh.exe)").unwrap();
+        assert!(silent.starts_with(WALLS_DID_NOT_START) && silent.contains("while starting powershell (pwsh.exe)") && silent.contains("gave no reason"), "{silent}");
+        assert_eq!(walls_start_error(false, false, Some(125), "x", "sh"), None, "an unwalled shell's 125 is its own");
+        assert_eq!(walls_start_error(true, true, None, "", "sh"), None, "still running: started fine");
+        assert_eq!(walls_start_error(true, false, Some(1), "bash: no", "sh"), None);
         assert_eq!(start_failed(true, "spawn failed".into()), format!("{WALLS_DID_NOT_START}spawn failed"));
         assert_eq!(start_failed(false, "Git Bash not found".into()), "Git Bash not found");
     }
