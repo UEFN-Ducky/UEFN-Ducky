@@ -448,9 +448,27 @@ jobs:
           # grep reads to the end (no -q): aa-status is never cut off under pipefail.
           loaded() { sudo aa-status | grep -w "$1" > /dev/null; }
           level() {
-            WALLS_LIVE_EXPECT_LEVEL=$1 WALLS_LIVE_EXPECT_REASON=$2 timeout -k 15 "$TEST_LIMIT" cargo test --manifest-path native_launcher/Cargo.toml \
+            PATH=$level_path WALLS_LIVE_EXPECT_LEVEL=$1 WALLS_LIVE_EXPECT_REASON=$2 timeout -k 15 "$TEST_LIMIT" cargo test --manifest-path native_launcher/Cargo.toml \
               -p backend --test walls_live -- --ignored --exact native::report_level --nocapture
           }
+          # States 1 and 2 are read with Podman out of reach. With podman on PATH the engine
+          # stands in and the level is Vm, which carries no reason: nothing would be said about
+          # AppArmor. Each PATH folder that holds podman is swapped for links to all its other files.
+          without="$RUNNER_TEMP/path-without-podman"
+          rm -rf "$without"
+          level_path= n=0
+          IFS=: read -ra dirs <<< "$PATH"
+          for d in "${dirs[@]}"; do
+            if [ -x "$d/podman" ]; then
+              n=$((n + 1)); mkdir -p "$without/$n"
+              ln -s "$d"/* "$without/$n/"
+              rm -f "$without/$n/podman"
+              d="$without/$n"
+            fi
+            level_path="$level_path${level_path:+:}$d"
+          done
+          if PATH=$level_path command -v podman; then echo "::error::podman is still on the PATH of states 1 and 2"; exit 1; fi
+          PATH=$level_path command -v cargo > /dev/null || { echo "::error::cargo is missing from the PATH of states 1 and 2"; exit 1; }
 
           echo "=== 1: no Ducky rule loaded"
           for rule in uefn-ducky-bwrap uefn-ducky-unshare; do
@@ -468,6 +486,9 @@ jobs:
           level Missing "Allow Ducky's sandbox rule"
 
           echo "=== 3: the starter in place and both rules loaded"
+          # Read on the runner's own PATH, podman included: Native wins over the engine.
+          level_path=$PATH
+          rm -rf "$without"
           sudo install -d -o root -g root -m755 /opt/uefn-ducky
           sudo install -o root -g root -m755 /usr/bin/unshare /opt/uefn-ducky/unshare
           sudo install -m644 "$RULES/uefn-ducky-unshare" /etc/apparmor.d/uefn-ducky-unshare
