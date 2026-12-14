@@ -640,6 +640,10 @@ jobs:
           # S9.10: report_level writes this runner's build, walls level and reason here (schema
           # ducky.walls.level/1); Result keeps it as "level". Only cases that run report_level.
           case " $FILTER " in *" report_level "*) export WALLS_LIVE_LEVEL_FILE="$RESULT_DIR/level.json" ;; esac
+          # VM cases: one data folder for all of them, the runner's own (Ducky's VM is named per data
+          # folder). The guests:: cases use it already; WALLS_LIVE_DATA makes the stacks and kube
+          # cases' backends use it too instead of a root per case, so Sandbox check finds their VM.
+          case "$CASE" in vm-fallback-*) export WALLS_LIVE_DATA="$LOCALAPPDATA" ;; esac
           set +e  # the counts below are written even when cargo fails
           # shellcheck disable=SC2086 — FILTER is a list of filter words
           cargo test --manifest-path native_launcher/Cargo.toml -p backend --test "$TARGET" -- $FILTER --include-ignored 2>&1 | tee "$out"
@@ -650,21 +654,60 @@ jobs:
           echo "failed=$failed" >> "$GITHUB_OUTPUT"
           [ "$ran" -gt 0 ] || { echo "::error::'$FILTER' matched no test in $TARGET: a missing case never passes"; exit 1; }
           exit "$rc"
-      # VM fallback cases: the candidate's own whole-PC check after the tests. A non-zero exit
-      # fails the case; the exit code goes into result.json.
+      # The candidate's own check after the tests and before Cleanup, in the runner's own data
+      # folder: the one the VM cases used (no LOCALAPPDATA override: the check never sets up,
+      # starts or wakes the VM, and the product has no command that sets it up).
+      # VM fallback cases: sandbox-check --full, all nine lines must be ok. Native cases: the
+      # quick check (walls, files, local, limits) must be ok; the five engine lines are recorded
+      # as not run. The report is printed (the exe's own lines don't reach a bash log on Windows);
+      # the exit code, the first failed line and every line go into result.json.
       - name: Sandbox check
         id: check
-        if: ${{ !cancelled() && steps.caps.outputs.supported == 'true' && matrix.sandbox_check }}
+        if: ${{ !cancelled() && steps.caps.outputs.supported == 'true' && (matrix.sandbox_check || startsWith(matrix.case, 'native-')) }}
         shell: bash
+        env:
+          FULL: ${{ matrix.sandbox_check }}
         run: |
           cargo build --manifest-path native_launcher/Cargo.toml -p backend --bin Ducky-Backend
-          mkdir -p "$DUCKY_WALLS_WORK/appdata"
+          report="$RESULT_DIR/sandbox-check.json"
           set +e
-          LOCALAPPDATA="$DUCKY_WALLS_WORK/appdata" native_launcher/target/debug/Ducky-Backend.exe sandbox-check --full --out "$RESULT_DIR/sandbox-check.json"
+          if [ "$FULL" = true ]; then
+            native_launcher/target/debug/Ducky-Backend.exe sandbox-check --full --out "$report"
+          else
+            native_launcher/target/debug/Ducky-Backend.exe sandbox-check --out "$report"
+          fi
           code=$?
           set -e
           echo "exit=$code" >> "$GITHUB_OUTPUT"
-          [ "$code" -eq 0 ] || { echo "::error::sandbox-check --full exited $code"; exit 1; }
+          python - "$report" "$code" "$FULL" <<'PY'
+          import json
+          import os
+          import sys
+
+          report, code, full = sys.argv[1], int(sys.argv[2]), sys.argv[3] == "true"
+          try:
+              with open(report, encoding="utf-8") as fh:
+                  lines = json.load(fh)["lines"]
+          except (OSError, ValueError, KeyError) as e:
+              lines = []
+              print(f"no report at {report}: {e}")
+          if lines and not full:
+              lines += [{"id": i, "ok": None, "text": "not run: no engine on this runner", "fix": ""} for i in ("engine", "image", "cap", "stack", "kube")]
+          for line in lines:
+              mark = {True: "ok  ", False: "FAIL", None: "--  "}[line["ok"]]
+              print(f"{mark} {line['id']:<7} {line['text']}")
+              if line["ok"] is False and line.get("fix"):
+                  print(f"     fix: {line['fix']}")
+          with open(os.path.join(os.path.dirname(report), "sandbox-check-lines.json"), "w", encoding="utf-8") as fh:
+              json.dump(lines, fh)
+          bad = [line for line in lines if line["ok"] is False]
+          reason = f"{bad[0]['id']}: {bad[0]['text']}" if bad else ("" if lines else "no report written")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"reason={reason}\n")
+          if code != 0 or not lines:
+              print(f"::error::sandbox-check exited {code}: {reason or 'the report names no failed line'}")
+              sys.exit(1)
+          PY
       # Mandatory: nothing a wall test started outlives the job. A leftover fails it.
       - name: Cleanup
         id: cleanup
@@ -707,6 +750,7 @@ jobs:
           CLEANUP: ${{ steps.cleanup.outcome }}
           CHECK: ${{ steps.check.outcome }}
           CHECK_EXIT: ${{ steps.check.outputs.exit }}
+          CHECK_REASON: ${{ steps.check.outputs.reason }}
           RUNNER_LABEL: ${{ matrix.runner }}
         run: |
           $dir = "$env:RUNNER_TEMP\walls-result"
@@ -724,6 +768,9 @@ jobs:
             "::error::$($env:CASE): report_level ran but wrote no walls level (level.json)"
             $status = 'failed'
           }
+          # The sandbox check's lines (id, ok, text, fix); ok is null for a line that did not run.
+          $checkLines = $null
+          if (Test-Path "$dir\sandbox-check-lines.json") { try { $checkLines = @(Get-Content "$dir\sandbox-check-lines.json" -Raw | ConvertFrom-Json) } catch { $checkLines = $null } }
           $result = [ordered]@{
             schema = 'ducky.walls.ci/1'
             case = $env:CASE; os = 'windows'; arch = $env:ARCH; runner = $env:RUNNER_LABEL
@@ -732,6 +779,7 @@ jobs:
             target = $env:TARGET; filter = $env:FILTER; fixtures = $env:FIXTURES
             tests_run = [int]("0$env:RAN"); tests_failed = [int]("0$env:FAILED"); cleanup = $env:CLEANUP
             sandbox_check_exit = $(if ($env:CHECK_EXIT -ne '') { [int]$env:CHECK_EXIT } else { $null })
+            sandbox_check_reason = "$env:CHECK_REASON"; sandbox_check = $checkLines
             level = $level
             host = [ordered]@{ caps = $caps; rustc = (Ver rustc); cargo = (Ver cargo); toolchain = $env:RUST_TOOLCHAIN }
             finished_at = (Get-Date).ToUniversalTime().ToString('o')
@@ -791,6 +839,8 @@ jobs:
                   why = f"cleanup {r.get('cleanup')}"
               if r.get("sandbox_check_exit") is not None:
                   why = (why + " · " if why else "") + f"sandbox-check exit {r['sandbox_check_exit']}"
+                  if r.get("sandbox_check_reason"):
+                      why += f" ({r['sandbox_check_reason']})"
               level = r.get("level") or {}
               no_level = "report_level" in case["filter"].split() and r.get("status") == "passed" and not level
               if level:

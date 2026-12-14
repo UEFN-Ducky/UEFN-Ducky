@@ -509,6 +509,85 @@ def test_linux_walls_read_three_apparmor_states_and_install_the_starter_as_the_p
     assert 'left="$left $rule"' in scan and '[ -e /opt/uefn-ducky/unshare ] && left="$left starter"' in scan
 
 
+def test_windows_sandbox_check_runs_where_the_vm_cases_ran_and_prints_its_report(tmp_path):
+    """Ducky's VM is named per data folder and the check never sets it up: it runs after Tests
+    and before Cleanup in the folder the VM cases used (the runner's own, no override), prints
+    the --out report and keeps every line. Native cases need the four quick lines only."""
+    import json
+    import subprocess
+    import sys
+
+    import yaml
+
+    doc = yaml.safe_load((ROOT / ".github" / "workflows" / "windows-tests.yml").read_text(encoding="utf-8"))
+    steps = doc["jobs"]["walls-windows"]["steps"]
+    names = [s.get("name") for s in steps]
+    by = {s.get("name"): s for s in steps if s.get("name")}
+    assert names.index("Tests") < names.index("Sandbox check") < names.index("Cleanup")  # before the folder's VM is shut down
+
+    tests, check, cleanup = by["Tests"]["run"], by["Sandbox check"], by["Cleanup"]["run"]
+    run = check["run"]
+    # One data folder: the stacks and kube cases share the runner's own, the check overrides nothing.
+    assert 'case "$CASE" in vm-fallback-*) export WALLS_LIVE_DATA="$LOCALAPPDATA" ;; esac' in tests
+    assert tests.index("WALLS_LIVE_DATA=") < tests.index("cargo test")
+    assert "LOCALAPPDATA=" not in run and "LOCALAPPDATA=" not in tests.replace('WALLS_LIVE_DATA="$LOCALAPPDATA"', "")
+    assert "LOCALAPPDATA" not in cleanup and "wsl.exe --shutdown" in cleanup  # Cleanup stops the VM, after the check
+    assert check["if"] == "${{ !cancelled() && steps.caps.outputs.supported == 'true' && (matrix.sandbox_check || startsWith(matrix.case, 'native-')) }}"
+    assert check["env"] == {"FULL": "${{ matrix.sandbox_check }}"}
+    assert 'sandbox-check --full --out "$report"' in run and 'sandbox-check --out "$report"' in run
+    assert 'echo "exit=$code" >> "$GITHUB_OUTPUT"' in run
+
+    # The step's own script, run for real on made-up reports.
+    script = tmp_path / "print_report.py"
+    script.write_text(run.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0], encoding="utf-8")
+    quick = [{"id": i, "ok": True, "text": f"{i} holds", "fix": ""} for i in ("walls", "files", "local", "limits")]
+    engine = [{"id": "engine", "ok": False, "text": "Ducky's Linux VM isn't set up on this PC", "fix": "Set it up"}]
+    engine += [{"id": i, "ok": False, "text": "skipped: the engine didn't start", "fix": "Set it up"} for i in ("image", "cap", "stack", "kube")]
+
+    def play(lines, code, full):
+        folder = tmp_path / f"{code}-{full}-{len(lines or [])}"
+        folder.mkdir()
+        report = folder / "sandbox-check.json"
+        if lines is not None:
+            report.write_text(json.dumps({"mode": "full", "ok": code == 0, "lines": lines}), encoding="utf-8")
+        out = folder / "github_output"
+        done = subprocess.run([sys.executable, str(script), str(report), str(code), full], capture_output=True, text=True,
+                              env={**__import__("os").environ, "GITHUB_OUTPUT": str(out), "PYTHONUTF8": "1"})
+        kept = folder / "sandbox-check-lines.json"
+        return done, out.read_text(encoding="utf-8"), json.loads(kept.read_text(encoding="utf-8")) if kept.exists() else None
+
+    done, output, kept = play(quick + engine, 1, "true")  # a VM case whose engine is not set up: failed, with the reason
+    assert done.returncode == 1 and "FAIL engine  Ducky's Linux VM isn't set up on this PC" in done.stdout
+    assert "ok   walls   walls holds" in done.stdout and "     fix: Set it up" in done.stdout
+    assert "reason=engine: Ducky's Linux VM isn't set up on this PC\n" == output
+    assert "::error::sandbox-check exited 1: engine: Ducky's Linux VM isn't set up on this PC" in done.stdout
+    assert [line["id"] for line in kept] == ["walls", "files", "local", "limits", "engine", "image", "cap", "stack", "kube"]
+
+    done, output, kept = play(quick + [dict(line, ok=True, fix="") for line in engine], 0, "true")  # all nine ok
+    assert done.returncode == 0 and output == "reason=\n" and all(line["ok"] is True for line in kept)
+
+    done, output, kept = play(quick, 0, "")  # a native case: four lines are the proof, five did not run
+    assert done.returncode == 0 and output == "reason=\n"
+    assert [line["ok"] for line in kept] == [True] * 4 + [None] * 5
+    assert done.stdout.count("not run: no engine on this runner") == 5 and "FAIL" not in done.stdout
+
+    done, output, kept = play([dict(quick[0], ok=False, text="no walls")] + quick[1:], 1, "")  # a native wall line fails the case
+    assert done.returncode == 1 and output == "reason=walls: no walls\n"
+
+    done, output, kept = play(None, 0, "true")  # no report is never a pass
+    assert done.returncode == 1 and output == "reason=no report written\n" and kept == []
+
+    result = by["Result"]
+    assert result["env"]["CHECK_EXIT"] == "${{ steps.check.outputs.exit }}"
+    assert result["env"]["CHECK_REASON"] == "${{ steps.check.outputs.reason }}"
+    body = result["run"]
+    assert "sandbox_check_exit = " in body and 'sandbox_check_reason = "$env:CHECK_REASON"; sandbox_check = $checkLines' in body
+    assert 'Test-Path "$dir\\sandbox-check-lines.json"' in body
+    assert "$env:CHECK -in '', 'skipped', 'success'" in body  # a failed check is never a passed case
+    summary = next(s for s in doc["jobs"]["walls-summary"]["steps"] if s.get("name") == "Summary")["run"]
+    assert "r.get(\"sandbox_check_reason\")" in summary
+
+
 def test_gate_jobs_get_no_secrets():
     import yaml
 
