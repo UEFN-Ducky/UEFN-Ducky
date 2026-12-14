@@ -175,6 +175,25 @@ pub fn http(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, String
     parse_http(&raw)
 }
 
+/// A transport error in words. A read that ran out of time is `WouldBlock` on unix
+/// ("Resource temporarily unavailable", os error 11 or 35) and `TimedOut` on Windows
+/// (os error 10060): both only mean nothing came back within `limit`.
+pub fn why(error: &io::Error, limit: Duration, what: &str) -> String {
+    if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) {
+        format!("no answer within {} s ({what})", limit.as_secs())
+    } else {
+        error.to_string()
+    }
+}
+
+/// What an MCP message asks for: `tool <name>` for a tool call, else its method.
+fn asked(msg: &Value) -> String {
+    match msg["params"]["name"].as_str() {
+        Some(tool) => format!("tool {tool}"),
+        None => format!("method {}", msg["method"].as_str().unwrap_or("?")),
+    }
+}
+
 fn local(port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
 }
@@ -279,7 +298,7 @@ fn rpc(port: u16, session: Option<&str>, identity: Option<&Value>, msg: &Value, 
     if let Some(identity) = identity {
         headers.push(("x-ducky-identity", identity.to_string()));
     }
-    let reply = http(local(port), "POST", "/mcp", &headers, &msg.to_string(), limit).map_err(|e| format!("POST /mcp: {e}"))?;
+    let reply = http(local(port), "POST", "/mcp", &headers, &msg.to_string(), limit).map_err(|e| format!("POST /mcp: {}", why(&e, limit, &asked(msg))))?;
     if reply.status >= 400 {
         return Err(format!("POST /mcp: HTTP {} {}", reply.status, reply.body));
     }
@@ -306,6 +325,29 @@ impl Chat {
         let chat = Self { port, session, conv: conv.into() };
         rpc(port, Some(&chat.session), None, &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}), CALL)?;
         Ok(chat)
+    }
+
+    /// The person's own "Allow everything" for this made-up chat, switched on the way their
+    /// window does it (the panel's `set_agent_allow_everything`; `app_data` holds the local
+    /// secret when the backend asks for it). Nobody answers a card here: without this every
+    /// tool with an Allow card (`sandbox_run`, `sandbox_launch`, a terminal command, a stack)
+    /// waits on its card until the call runs out of time, and the open question then refuses
+    /// the chat's later writes. What a sandbox may do is unchanged: the walls hold either
+    /// way, and refusals (admin, installs, pushes) are decided before any card.
+    pub fn allow_everything(&self, app_data: &Path) -> Result<(), String> {
+        const METHOD: &str = "set_agent_allow_everything";
+        let mut headers = vec![("Content-Type", "application/json".to_string())];
+        if let Ok(secret) = fs::read_to_string(app_data.join("run").join("local_secret")) {
+            headers.push(("x-ducky-local-secret", secret.trim().to_string()));
+        }
+        let body = json!({"args": {"conv_id": self.conv, "on": true}}).to_string();
+        let reply = http(local(self.port), "POST", &format!("/__panel_api/{METHOD}"), &headers, &body, CALL)
+            .map_err(|e| format!("{METHOD}: {}", why(&e, CALL, &format!("panel method {METHOD}"))))?;
+        let value: Value = serde_json::from_str(&reply.body).unwrap_or(Value::Null);
+        if reply.status != 200 || value["result"]["on"] != true {
+            return Err(format!("{METHOD}: HTTP {} {}", reply.status, reply.body));
+        }
+        Ok(())
     }
 
     /// Calls `tool`; never panics (see [`Reply::ok`] / [`Reply::refused`]).
@@ -483,6 +525,8 @@ impl Fixture {
     pub fn sandbox(&mut self, label: &str) -> Sandbox {
         let conv = unique(&format!("walls-{label}"));
         let chat = Chat::open(self.backend.port, &conv).unwrap_or_else(|why| panic!("walls-live: open {conv}: {why}"));
+        let app_data = shared_data().map(|d| d.join("UEFN-Ducky")).unwrap_or_else(|| self.root.app_data());
+        chat.allow_everything(&app_data).unwrap_or_else(|why| panic!("walls-live: {conv}: {why}"));
         self.chats.push(chat.clone());
         let open = chat.call("sandbox_open", json!({}), UP).ok();
         let work = open.value["work"].as_str().map(PathBuf::from).unwrap_or_else(|| panic!("sandbox_open named no work folder: {}", open.text));
@@ -1215,6 +1259,86 @@ mod offline {
             assert!(list(word).iter().any(|n| n.starts_with("services::")), "`{word}` selects no services case");
         }
         assert!(list("services::no_such_case").is_empty());
+    }
+
+    #[test]
+    fn a_call_that_runs_out_of_time_says_so_on_every_os() {
+        // The two shapes a read timeout takes (unix, Windows), in words.
+        for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut] {
+            assert_eq!(why(&io::Error::from(kind), Duration::from_secs(120), "tool sandbox_run"), "no answer within 120 s (tool sandbox_run)");
+        }
+        let refused = io::Error::from(io::ErrorKind::ConnectionRefused);
+        assert_eq!(why(&refused, CALL, "tool x"), refused.to_string(), "any other error keeps its own words");
+        assert_eq!(asked(&json!({"method": "tools/call", "params": {"name": "sandbox_run"}})), "tool sandbox_run");
+        assert_eq!(asked(&json!({"method": "initialize"})), "method initialize");
+
+        // For real: a server that takes the call and never answers, as a backend waiting on a card does.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let held = std::thread::spawn(move || {
+            let taken = listener.accept();
+            std::thread::sleep(Duration::from_secs(3));
+            drop(taken);
+        });
+        let chat = Chat { port, session: "s".into(), conv: "c".into() };
+        let reply = chat.call("sandbox_run", json!({"command": "echo hi"}), Duration::from_secs(1));
+        assert_eq!(reply.answer, Answer::Broken);
+        assert_eq!(reply.text, "POST /mcp: no answer within 1 s (tool sandbox_run)");
+        let _ = held.join();
+    }
+
+    #[test]
+    fn allow_everything_asks_the_panel_as_the_persons_window_does() {
+        // A stand-in backend: it records the request and answers as the panel method does.
+        let serve = |answer: &'static str| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let seen = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut ask = Vec::new();
+                let mut buf = [0u8; 2048];
+                // Headers, then the body they announce.
+                while let Ok(n @ 1..) = stream.read(&mut buf) {
+                    ask.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&ask).to_string();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+                    let length = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())).unwrap_or(0);
+                    if body.len() >= length {
+                        break;
+                    }
+                }
+                let _ = stream.write_all(answer.as_bytes());
+                String::from_utf8_lossy(&ask).to_string()
+            });
+            (port, seen)
+        };
+        let data = std::env::temp_dir().join(unique("walls-live-allow"));
+        fs::create_dir_all(data.join("run")).unwrap();
+        fs::write(data.join("run").join("local_secret"), "s3cret\n").unwrap();
+
+        let on = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"ok\": true, \"result\": {\"ok\": true, \"on\": true, \"own\": true}}";
+        let (port, seen) = serve(on);
+        let chat = Chat { port, session: "s".into(), conv: "walls-c1".into() };
+        assert_eq!(chat.allow_everything(&data), Ok(()));
+        let ask = seen.join().unwrap();
+        assert!(ask.starts_with("POST /__panel_api/set_agent_allow_everything HTTP/1.1\r\n"), "{ask}");
+        assert!(ask.contains("x-ducky-local-secret: s3cret\r\n"), "the local secret goes along when the folder has one: {ask}");
+        let body: Value = serde_json::from_str(ask.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body, json!({"args": {"conv_id": "walls-c1", "on": true}}), "only this chat");
+
+        // Anything but a confirmed `on` stops the case at once, with the answer.
+        for refusal in [
+            "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n{\"ok\": false, \"error\": \"unauthorized\"}",
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"ok\": true, \"result\": {\"ok\": true, \"on\": false}}",
+        ] {
+            let (port, seen) = serve(refusal);
+            let chat = Chat { port, session: "s".into(), conv: "walls-c1".into() };
+            let err = chat.allow_everything(&data).unwrap_err();
+            assert!(err.starts_with("set_agent_allow_everything: HTTP "), "{err}");
+            let _ = seen.join();
+        }
+        let _ = fs::remove_dir_all(&data);
     }
 
     #[test]

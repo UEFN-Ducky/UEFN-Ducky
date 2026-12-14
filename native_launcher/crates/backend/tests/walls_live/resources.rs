@@ -1533,6 +1533,8 @@ pub mod link {
                 conv
             });
             let chat = Chat::open(backend.port, conv.trim())?;
+            // No card waits for a person here (see `Chat::allow_everything`).
+            chat.allow_everything(&root.app_data())?;
             let open = usable(chat.call("sandbox_open", json!({}), CALL)).map_err(|why| format!("sandbox_open refused: {why}"))?;
             let work = open.value["work"].as_str().map(PathBuf::from).ok_or_else(|| format!("sandbox_open named no work folder: {}", open.text))?;
             let folder = open.value["path"].as_str().map(PathBuf::from).or_else(|| work.parent().map(Path::to_path_buf)).ok_or("no sandbox folder")?;
@@ -1566,7 +1568,7 @@ pub mod link {
             }
             let addr = std::net::SocketAddr::from(([127, 0, 0, 1], self.backend.port));
             let reply = match svc::http(addr, "POST", &format!("/__panel_api/{name}"), &headers, &json!({"args": args}).to_string(), CALL) {
-                Err(e) => Reply { tool: name.into(), answer: Answer::Broken, text: e.to_string(), value: Value::Null },
+                Err(e) => Reply { tool: name.into(), answer: Answer::Broken, text: svc::why(&e, CALL, &format!("panel method {name}")), value: Value::Null },
                 Ok(r) if r.status == 404 => Reply { tool: name.into(), answer: Answer::Broken, text: r.body, value: Value::Null },
                 Ok(r) => {
                     let value: Value = serde_json::from_str(&r.body).unwrap_or(Value::Null);
