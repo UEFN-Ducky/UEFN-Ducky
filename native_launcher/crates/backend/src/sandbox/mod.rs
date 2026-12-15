@@ -1039,8 +1039,23 @@ async fn launch(conv_id: &str, program: &str, args: Vec<String>, cwd: &str, name
         );
     } else {
         let code = prog.exit_code();
+        let tail_text = out["output"].as_str().unwrap_or_default().to_string();
+        let oom = tail_text.to_ascii_lowercase().contains("memory allocation");
         programs::reap().await;
-        out["error"] = json!(exited_at_once(&prog.name, code, out["output"].as_str().unwrap_or_default()));
+        if oom {
+            let cid = conv_id.to_string();
+            let pname = prog.name.clone();
+            let ppid = prog.pid;
+            let _ = blocking(move || {
+                if let Ok(dir) = paths::sandbox_dir(&cid, false) {
+                    paths::record(&dir, "stopped", json!({"pid": ppid, "name": pname, "reason": "memory cap"}));
+                }
+            })
+            .await;
+            out["error"] = json!(format!("{} Hit its memory cap.", exited_at_once(&prog.name, code, &tail_text)));
+        } else {
+            out["error"] = json!(exited_at_once(&prog.name, code, &tail_text));
+        }
     }
     Ok(out)
 }

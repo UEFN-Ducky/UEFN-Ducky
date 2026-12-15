@@ -415,10 +415,14 @@ pub async fn reap() {
     let ended: Vec<Arc<Program>> = all().into_iter().filter(|prog| !prog.alive()).collect();
     for prog in ended {
         forget(prog.pid);
-        let (code, conv, name, pid) = (prog.exit_code(), prog.conv_id.clone(), prog.name.clone(), prog.pid);
+        let (code, conv, name, pid, log, cap) = (prog.exit_code(), prog.conv_id.clone(), prog.name.clone(), prog.pid, prog.log.clone(), prog.memory_cap_mb());
         let _ = tokio::task::spawn_blocking(move || {
             if let Ok(dir) = paths::sandbox_dir(&conv, false) {
-                paths::record(&dir, "exited", json!({"pid": pid, "name": name, "exit_code": code}));
+                let mut fields = json!({"pid": pid, "name": name, "exit_code": code});
+                if cap > 0 && read_tail(&log, 2000).to_ascii_lowercase().contains("memory allocation") {
+                    fields["reason"] = json!("hit its memory cap");
+                }
+                paths::record(&dir, "exited", fields);
             }
         })
         .await;

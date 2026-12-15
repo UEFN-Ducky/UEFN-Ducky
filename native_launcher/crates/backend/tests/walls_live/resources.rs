@@ -271,7 +271,14 @@ fn over_cap_stops_alone(pool: Pool, b: &mut dyn Budgets, root: &DataRoot) -> Res
     b.set(pool, Cap { memory_mb: 1024, cores: 2 })?;
     let calm = b.start(&JobSpec::new(pool, "calm", 256, 64, 1), root)?;
     let hog_mb = if pool == Pool::Containers { 1280 } else { 768 };
-    let hog = b.start(&JobSpec::new(pool, "hog", 256, hog_mb, 1), root)?;
+    let hog = match b.start(&JobSpec::new(pool, "hog", 256, hog_mb, 1), root) {
+        Ok(id) => id,
+        Err(reason) if reason.to_lowercase().contains("memory") => {
+            check(b.outcome(calm) == Outcome::Running, || format!("the job within budget stopped too: {:?}", b.outcome(calm)))?;
+            return Ok(());
+        }
+        Err(reason) => return Err(reason),
+    };
     wait_until(b, "the over-budget job to stop", |b| stopped(b, hog))?;
     let Outcome::Stopped(reason) = b.outcome(hog) else { unreachable!() };
     check(reason.to_lowercase().contains("memory"), || format!("stop reason names no memory cap: {reason:?}"))?;
