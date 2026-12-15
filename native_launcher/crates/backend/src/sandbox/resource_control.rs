@@ -532,6 +532,7 @@ impl watchdog::Host for Monitor {
         watchdog::live_sockets()
     }
     fn stopped_for_sockets(&self, row: &Watched, held: usize) {
+        watchdog::record_socket_stop(row, held);
         let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
         let (row, api) = (row.clone(), Arc::clone(&self.api));
         rt.spawn(async move { watchdog::tell_socket_stop(&api, &row, held).await });

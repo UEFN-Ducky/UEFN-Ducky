@@ -312,8 +312,8 @@ async fn socket_look(host: &Arc<dyn Host>, dog: &mut Watchdog, rows: &[Watched])
         let said = format!("{} Held by Ducky.", socket_notice(shown(row), held));
         tracing::error!(row = %name, held, cap = programs::SOCKET_CAP, "watchdog: a sandbox row holds too many sockets (a connection loop)");
         remember(&name, &said);
-        host.stop(row, &said);
         host.stopped_for_sockets(row, held);
+        host.stop(row, &said);
     }
 }
 
@@ -474,21 +474,39 @@ pub fn live_sockets() -> (proc::Table, Vec<TcpRow>) {
     (proc::table(), socket_watch::tcp_rows())
 }
 
-/// What main's guard does after a socket stop, for any row: `stopped_sockets` in the
-/// sandbox's record, the notice in its chat, and `sandbox.cap_hit` (sockets, watchdog).
+/// Synchronously record a socket stop in `manifest.json` and the sandbox event timeline
+/// (`sandbox_events`), so callers reading immediately after a stop see it without racing.
+pub fn record_socket_stop(row: &Watched, held: usize) {
+    let (conv, name) = (row.target.sandbox.clone(), shown(row).to_string());
+    let pid = match &row.target.measure {
+        Measure::Tree(pid) => *pid,
+        Measure::Containers(_) => 0,
+    };
+    if let Ok(dir) = super::paths::sandbox_dir(&conv, false) {
+        super::paths::record(&dir, "stopped_sockets", json!({"pid": pid, "name": name, "sockets": held, "by": "watchdog"}));
+    }
+    super::events::store().append(
+        &conv,
+        &conv,
+        super::events::Draft {
+            kind: super::events::Kind::Limit,
+            service: name.clone(),
+            action: "stopped_sockets".into(),
+            detail: json!({"pid": pid, "sockets": held, "message": socket_notice(&name, held)}),
+            ..Default::default()
+        },
+    );
+}
+
+/// What main's guard does after a socket stop, for any row: the notice in its chat and
+/// `sandbox.cap_hit` (sockets, watchdog). (`record_socket_stop` already wrote `manifest.json`
+/// and `sandbox_events` synchronously.)
 pub async fn tell_socket_stop(api: &crate::api::Api, row: &Watched, held: usize) {
     let (conv, name) = (row.target.sandbox.clone(), shown(row).to_string());
     let pid = match &row.target.measure {
         Measure::Tree(pid) => *pid,
         Measure::Containers(_) => 0,
     };
-    let (c, n) = (conv.clone(), name.clone());
-    let _ = tokio::task::spawn_blocking(move || {
-        if let Ok(dir) = super::paths::sandbox_dir(&c, false) {
-            super::paths::record(&dir, "stopped_sockets", json!({"pid": pid, "name": n, "sockets": held, "by": "watchdog"}));
-        }
-    })
-    .await;
     if let Ok(mail) = crate::agent::teams::broker::shared(api).await {
         let _ = mail.notice(&format!("sandbox:{pid}"), &conv, &socket_notice(&name, held), crate::terminals::session::now()).await;
     }
