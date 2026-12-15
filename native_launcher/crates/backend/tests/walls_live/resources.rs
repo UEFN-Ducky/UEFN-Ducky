@@ -1853,11 +1853,14 @@ pub mod link {
         }
     }
 
-    /// A container job's load in busybox: `threads - 1` busy loops and `load_mb` held by
-    /// `tail` (it keeps a line without a newline whole), for up to two minutes.
+    /// A container job's load in busybox: `threads - 1` busy loops and `load_mb` of real RSS
+    /// held by `awk` (unique 1 MB strings in an array, then `sleep 120`).
     pub fn container_line(job: &JobSpec) -> String {
         let spin = (1..job.threads.max(1)).map(|_| "yes >/dev/null & ").collect::<String>();
-        format!("sh -c '{spin}head -c {}m /dev/zero | timeout 120 tail; sleep 1'", job.load_mb)
+        format!(
+            "sh -c '{spin}awk -v n={} \"BEGIN {{ b = sprintf(\\\"%1048576s\\\", \\\"\\\"); for (i = 0; i < n; i++) a[i] = b i; system(\\\"sleep 120\\\") }}\"'",
+            job.load_mb
+        )
     }
 
     impl RealBudgets {
@@ -1981,7 +1984,11 @@ pub mod link {
             let events = self.link.events();
             let mut out = Vec::new();
             for (id, j) in self.jobs.iter().enumerate() {
-                for e in named(&events, &j.name, None) {
+                let key = match &j.handle {
+                    Handle::Run(session) => session.as_str(),
+                    _ => j.name.as_str(),
+                };
+                for e in named(&events, key, None) {
                     out.push(Event { job: id as JobId, service: j.service.clone(), kind: normal_kind(e["kind"].as_str().unwrap_or_default()), reason: reason_of(&e) });
                 }
             }

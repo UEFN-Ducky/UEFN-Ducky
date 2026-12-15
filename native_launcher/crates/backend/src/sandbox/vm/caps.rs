@@ -141,7 +141,7 @@ pub fn limit_flags(level: CapsLevel, memory_mb: u64, cpus: f64, pids: u32) -> Ve
     if level == CapsLevel::Watched {
         return Vec::new();
     }
-    vec![format!("--memory={memory_mb}m"), format!("--cpus={cpus}"), format!("--pids-limit={pids}")]
+    vec![format!("--memory={memory_mb}m"), format!("--memory-swap={memory_mb}m"), format!("--cpus={cpus}"), format!("--pids-limit={pids}")]
 }
 
 /// A checked compose model at `Watched`: takes `mem_limit`, `cpus`, `pids_limit` and
@@ -235,7 +235,7 @@ mod tests {
     #[test]
     fn no_limit_flag_at_watched() {
         assert!(limit_flags(CapsLevel::Watched, 512, 1.0, 256).is_empty());
-        assert_eq!(limit_flags(CapsLevel::Each, 512, 0.5, 256), vec!["--memory=512m", "--cpus=0.5", "--pids-limit=256"]);
+        assert_eq!(limit_flags(CapsLevel::Each, 512, 0.5, 256), vec!["--memory=512m", "--memory-swap=512m", "--cpus=0.5", "--pids-limit=256"]);
     }
 
     #[test]

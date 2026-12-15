@@ -813,6 +813,23 @@ async fn image_run(api: &Arc<Api>, conv_id: &str, args: &Fields) -> Result<Value
         }
         let kept = crate::store::pyjson::pystr(&result["output"]);
         let body = background_notice(&command, &sid, &line, &kept);
+        if result["exit_code"].as_i64() == Some(137) && crate::store::pyjson::truthy(&result["error"]) {
+            let reason = crate::store::pyjson::pystr(&result["error"]);
+            if let Ok(dir) = paths::sandbox_dir(&conv, false) {
+                paths::record(&dir, "stopped", json!({"name": sid, "session_id": sid, "exit_code": 137, "reason": reason}));
+            }
+            events::store().append(
+                &conv,
+                &conv,
+                events::Draft {
+                    kind: events::Kind::Limit,
+                    service: sid.clone(),
+                    action: "stopped".into(),
+                    detail: json!({"session_id": sid, "exit_code": 137, "reason": reason}),
+                    ..Default::default()
+                },
+            );
+        }
         keep_result(&sid, kept, result);
         wake_chat(&api, &conv, &sid, &body).await;
     });

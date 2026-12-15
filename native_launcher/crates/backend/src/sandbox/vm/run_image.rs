@@ -203,7 +203,9 @@ pub fn run_named(engine: Option<&dyn Engine>, resolver: &dyn Resolver, req: &Req
         Ok(out) => {
             let mut output = String::from_utf8_lossy(&out.stdout).into_owned();
             output.push_str(&String::from_utf8_lossy(&out.stderr));
-            Ok(Outcome { container: name, image_id: resolved.id, output, exit_code: Some(out.exit_code), error: None })
+            let error = (out.exit_code == 137 && req.caps.memory_mb > 0)
+                .then(|| "Stopped: container hit its memory cap.".into());
+            Ok(Outcome { container: name, image_id: resolved.id, output, exit_code: Some(out.exit_code), error })
         }
         Err(VmError::TimedOut { .. }) => {
             remove(engine, req.owner, &name);
