@@ -1524,7 +1524,6 @@ pub mod link {
         ("Guards::forward", "none:no tool hands out a relay port (relay::ensure is internal)"),
         ("Guards::relay", "none:no reading of a forward's live connections (relay::count is internal)"),
         ("Guards::hidden_copy", "local:WALLS_LIVE_HIDDEN_COPY, run in the root, sockets by backend::proc::tree"),
-        ("Guards::allow_local", "panel:walls_allow_local"),
         ("Guards::stop_all", "sandbox_stop"),
     ];
 
@@ -1719,6 +1718,10 @@ pub mod link {
         /// The panel method `CALLS[method]` names, as the Sandbox tab calls it.
         fn panel(&self, method: &str, args: Value) -> Result<Reply, String> {
             let name = call_of(method).strip_prefix("panel:").unwrap_or_else(|| panic!("{method} is not a panel method"));
+            self.panel_named(name, args)
+        }
+
+        fn panel_named(&self, name: &str, args: Value) -> Result<Reply, String> {
             let mut headers = vec![("Content-Type", "application/json".to_string())];
             if let Ok(secret) = fs::read_to_string(&self.secret_file) {
                 headers.push(("x-ducky-local-secret", secret.trim().to_string()));
@@ -2021,7 +2024,7 @@ pub mod link {
     pub fn guards(root: &DataRoot) -> Result<Box<dyn Guards>, String> {
         let link = Link::open(root, "sockets")?;
         let conv = link.folder.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
-        let _ = link.panel("Guards::allow_local", json!({"conv_id": conv, "on": true}));
+        let _ = link.panel_named("walls_allow_local", json!({"conv_id": conv, "on": true}));
         Ok(Box::new(RealGuards { link, progs: Vec::new() }))
     }
 
