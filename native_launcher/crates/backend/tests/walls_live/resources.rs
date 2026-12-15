@@ -2001,7 +2001,7 @@ pub mod link {
     enum GHandle {
         App(i64, String),
         Run(String),
-        Mcp(Arc<Mutex<Option<Reply>>>, String),
+        Mcp(Arc<Mutex<Option<Reply>>>, #[allow(dead_code)] String),
         /// Held only so the client is killed when the session ends.
         Client(#[allow(dead_code)] ChildGuard),
     }
@@ -2067,7 +2067,7 @@ pub mod link {
         fn record(&self, id: Id) -> Vec<String> {
             let (name, pid) = match &self.progs[id as usize].0 {
                 GHandle::App(pid, name) => (name.clone(), Some(*pid)),
-                GHandle::Mcp(_, name) => (name.clone(), None),
+                GHandle::Mcp(_, _) => (String::new(), None),
                 _ => (String::new(), None),
             };
             let events = self.link.events();

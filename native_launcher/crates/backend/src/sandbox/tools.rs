@@ -168,7 +168,7 @@ impl agent_reads::Feed for InventoryFeed {
         Vec::new()
     }
     fn events(&self) -> Vec<agent_reads::Event> {
-        Vec::new()
+        super::events::store().agent_events()
     }
 }
 

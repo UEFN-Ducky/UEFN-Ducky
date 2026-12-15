@@ -151,6 +151,28 @@ pub(crate) fn check(reader: Reader, owner: &str) -> Result<(), String> {
 }
 
 impl Store {
+    /// All recorded events shaped for `sandbox_events` (`agent_reads::Feed::events`).
+    pub fn agent_events(&self) -> Vec<crate::sandbox::tools::agent_reads::Event> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = crate::sandbox::tools::agent_reads::now_ms();
+        let mut out = Vec::new();
+        for ((owner, _), ring) in &inner.rings {
+            for e in &ring.events {
+                let message = e.draft.detail["message"].as_str().unwrap_or_default().to_string();
+                out.push(crate::sandbox::tools::agent_reads::Event {
+                    seq: e.seq,
+                    at_ms: now,
+                    owner_chat: owner.clone(),
+                    project: String::new(),
+                    name: e.draft.service.clone(),
+                    kind: e.draft.action.clone(),
+                    message,
+                });
+            }
+        }
+        out
+    }
+
     /// Adds one event; `None` when its span was already seen (a reconnect replay).
     pub fn append(&self, owner: &str, project: &str, mut draft: Draft) -> Option<u64> {
         if serde_json::to_string(&draft.detail).map_or(0, |s| s.len()) > MAX_DETAIL_BYTES {
