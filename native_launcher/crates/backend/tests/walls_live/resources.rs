@@ -1517,6 +1517,7 @@ pub mod link {
         ("Guards::forward", "none:no tool hands out a relay port (relay::ensure is internal)"),
         ("Guards::relay", "none:no reading of a forward's live connections (relay::count is internal)"),
         ("Guards::hidden_copy", "local:WALLS_LIVE_HIDDEN_COPY, run in the root, sockets by backend::proc::tree"),
+        ("Guards::allow_local", "panel:walls_allow_local"),
         ("Guards::stop_all", "sandbox_stop"),
     ];
 
@@ -2011,7 +2012,10 @@ pub mod link {
     }
 
     pub fn guards(root: &DataRoot) -> Result<Box<dyn Guards>, String> {
-        Ok(Box::new(RealGuards { link: Link::open(root, "sockets")?, progs: Vec::new() }))
+        let link = Link::open(root, "sockets")?;
+        let conv = link.folder.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+        let _ = link.panel("Guards::allow_local", json!({"conv_id": conv, "on": true}));
+        Ok(Box::new(RealGuards { link, progs: Vec::new() }))
     }
 
     impl Guards for RealGuards {
