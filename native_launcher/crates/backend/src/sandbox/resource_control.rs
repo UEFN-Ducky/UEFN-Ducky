@@ -524,6 +524,7 @@ impl watchdog::Host for Monitor {
     fn lower(&self, row: &Watched) {
         let Measure::Tree(root) = &row.target.measure else { return };
         let root = *root;
+        watchdog::record_priority_lowered(row);
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn_blocking(move || watchdog::lower_tree(root));
         }

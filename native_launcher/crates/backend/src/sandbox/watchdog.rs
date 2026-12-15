@@ -474,6 +474,30 @@ pub fn live_sockets() -> (proc::Table, Vec<TcpRow>) {
     (proc::table(), socket_watch::tcp_rows())
 }
 
+/// Synchronously record a priority-lowered action in `manifest.json` and the sandbox event
+/// timeline (`sandbox_events`).
+pub fn record_priority_lowered(row: &Watched) {
+    let (conv, name) = (row.target.sandbox.clone(), shown(row).to_string());
+    let pid = match &row.target.measure {
+        Measure::Tree(pid) => *pid,
+        Measure::Containers(_) => 0,
+    };
+    if let Ok(dir) = super::paths::sandbox_dir(&conv, false) {
+        super::paths::record(&dir, "priority_lowered", json!({"pid": pid, "name": name, "by": "watchdog"}));
+    }
+    super::events::store().append(
+        &conv,
+        &conv,
+        super::events::Draft {
+            kind: super::events::Kind::Limit,
+            service: name.clone(),
+            action: "priority_lowered".into(),
+            detail: json!({"pid": pid, "message": format!("{name} used more CPU than the apps budget; lowered its priority.")}),
+            ..Default::default()
+        },
+    );
+}
+
 /// Synchronously record a socket stop in `manifest.json` and the sandbox event timeline
 /// (`sandbox_events`), so callers reading immediately after a stop see it without racing.
 pub fn record_socket_stop(row: &Watched, held: usize) {
