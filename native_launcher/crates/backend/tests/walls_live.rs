@@ -185,7 +185,7 @@ fn launch() {
     let minutes = std::env::var("WALLS_LIVE_TIMEOUT_MIN").ok().and_then(|m| m.parse().ok()).unwrap_or(60u64);
     let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
     cmd.args(&args);
-    if step.trim().eq_ignore_ascii_case("S9.15") {
+    if step.trim().eq_ignore_ascii_case("S9.15") || step.trim().eq_ignore_ascii_case("S9.13") {
         cmd.arg("--test-threads=1");
     }
     let run = support::run_with_timeout(&mut cmd, Duration::from_secs(minutes * 60)).unwrap();

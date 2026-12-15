@@ -783,6 +783,13 @@ fn e22_inherited_handle(s: &Sbx) -> Case {
 }
 
 fn review_stack_vm(s: &Sbx) -> Case {
+    if let Some(sentence) = backend::sandbox::vm::not_in_this_version(backend::sandbox::vm::Later::Stacks) {
+        let out = s.tool_answer("sandbox_stack_up", json!({"file": "work/e3/compose.yaml", "name": "e3"}));
+        let err = out["error"].as_str().unwrap_or_default();
+        assert!(out["ok"] == false && err.contains(sentence), "expected stacks refusal {sentence:?}, got {out}");
+        eprintln!("walls-live: unsupported in this version (stacks refused): {sentence}");
+        return Ok(());
+    }
     s.need_engine()?;
     s.write("e3/compose.yaml", "services:\n  idle:\n    image: busybox\n    command: [\"sleep\", \"3600\"]\n");
     s.stack_up("work/e3/compose.yaml", "e3")?;
@@ -821,6 +828,18 @@ fn review_short_names(s: &Sbx) -> Case {
 }
 
 fn review_binds(s: &Sbx) -> Case {
+    if let Some(sentence) = backend::sandbox::vm::not_in_this_version(backend::sandbox::vm::Later::Stacks) {
+        let out = s.tool_answer("sandbox_stack_up", json!({"file": "work/e6/compose.yaml", "name": "e6"}));
+        let err = out["error"].as_str().unwrap_or_default();
+        assert!(out["ok"] == false && err.contains(sentence), "expected stacks refusal {sentence:?}, got {out}");
+        if let Some(kube_sentence) = backend::sandbox::vm::not_in_this_version(backend::sandbox::vm::Later::KubeFiles) {
+            let kout = s.tool_answer("sandbox_kube_apply", json!({"file": "work/e6/pod.yaml"}));
+            let kerr = kout["error"].as_str().unwrap_or_default();
+            assert!(kout["ok"] == false && kerr.contains(kube_sentence), "expected kube refusal {kube_sentence:?}, got {kout}");
+        }
+        eprintln!("walls-live: unsupported in this version (stacks/kube refused): {sentence}");
+        return Ok(());
+    }
     s.need_engine()?;
     s.write("e6/compose.yaml", "services:\n  writer:\n    image: busybox\n    command: [\"sh\", \"-c\", \"echo walls-live-bind > /data/from-compose.txt\"]\n    volumes: [\"./data:/data\"]\n");
     s.stack_up("work/e6/compose.yaml", "e6")?;
@@ -845,12 +864,25 @@ fn review_binds(s: &Sbx) -> Case {
 }
 
 fn review_memory(s: &Sbx) -> Case {
-    if which("podman").is_none() {
-        return Err(Skip("podman is not installed, so `podman info` can't give the machine's total".into()));
-    }
     s.need_engine()?;
-    let info = Command::new("podman").args(["info", "--format", "json"]).output().expect("podman info");
-    let info: Value = serde_json::from_slice(&info.stdout).unwrap_or_else(|e| panic!("podman info: {e}: {}", String::from_utf8_lossy(&info.stderr)));
+    let info_bytes = if let Some(engine) = backend::sandbox::vm::production() {
+        let owner = backend::sandbox::vm::OwnerKey::new(&s.conv, &s.conv);
+        let op = backend::sandbox::vm::OperationKey(format!("review-mem-info-{}", s.conv));
+        let job = backend::sandbox::vm::JobSpec {
+            program: "podman".into(),
+            args: vec!["info".into(), "--format".into(), "json".into()],
+            cwd: None,
+            env: Vec::new(),
+            timeout: Duration::from_secs(60),
+        };
+        engine.run(&op, &owner, &job).map_err(|e| Skip(format!("podman info through VM engine failed: {e}")))?.stdout
+    } else if which("podman").is_some() {
+        let info = Command::new("podman").args(["info", "--format", "json"]).output().expect("podman info");
+        info.stdout
+    } else {
+        return Err(Skip("podman is not installed, so `podman info` can't give the machine's total".into()));
+    };
+    let info: Value = serde_json::from_slice(&info_bytes).unwrap_or_else(|e| panic!("podman info: {e}: {}", String::from_utf8_lossy(&info_bytes)));
     let total = info["host"]["memTotal"].as_u64().unwrap_or_else(|| panic!("no host.memTotal in podman info: {info}"));
     let out = s.call("run", json!({"image": "busybox", "command": "cat /sys/fs/cgroup/memory.max", "timeout_s": 600}));
     let cap = text(&out).trim().to_string();
