@@ -848,7 +848,8 @@ fn node_preload(tools: &Path) -> Option<PathBuf> {
 /// `NODE_OPTIONS` loading `preload` (its path as the walls see it) before `theirs`. Written
 /// with `/`: a backslash is an escape there.
 fn node_options(preload: &Path, theirs: Option<&str>) -> String {
-    let ours = format!("--require {}", preload.to_string_lossy().replace('\\', "/"));
+    let path = preload.to_string_lossy().replace('\\', "/").replace("://", ":/");
+    let ours = format!("--require {path}");
     match theirs.map(str::trim).filter(|theirs| !theirs.is_empty()) {
         Some(theirs) => format!("{ours} {theirs}"),
         None => ours,
