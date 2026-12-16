@@ -181,10 +181,31 @@ pub fn require_local_secret(secret: String) {
 /// The request carries `secret` (none required: true). Compared in constant time.
 fn carries_secret(headers: &HeaderMap, secret: Option<&str>) -> bool {
     let Some(secret) = secret else { return true };
-    let same = |given: &str| given.len() == secret.len() && given.bytes().zip(secret.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
+    let same = |given: &str| same_secret(given, secret);
     let value = |name: &str| headers.get(name).and_then(|h| h.to_str().ok()).map(str::trim);
     value(SECRET_HEADER).is_some_and(same)
         || value("sec-websocket-protocol").is_some_and(|v| v.split(',').filter_map(|p| p.trim().strip_prefix(SECRET_PROTOCOL)).any(same))
+}
+
+/// `given` is `secret`, compared in constant time.
+fn same_secret(given: &str, secret: &str) -> bool {
+    given.len() == secret.len() && given.bytes().zip(secret.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+}
+
+/// A hand-made websocket's answer (terminal tabs, verse-lsp): `upgrade` (its 101) with the
+/// offered `protocol` (`crate::offered_secret_protocol`) echoed, or, while the guard is on
+/// and `protocol` lacks the secret, Err with a 401 to write before closing the socket.
+pub fn socket_answer(upgrade: String, protocol: Option<&str>) -> Result<String, String> {
+    socket_answer_with(upgrade, protocol, LOCAL_SECRET.get().map(String::as_str))
+}
+
+fn socket_answer_with(upgrade: String, protocol: Option<&str>, secret: Option<&str>) -> Result<String, String> {
+    if let Some(secret) = secret {
+        if !protocol.and_then(|p| p.strip_prefix(SECRET_PROTOCOL)).is_some_and(|given| same_secret(given, secret)) {
+            return Err(format!("HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{REFUSED}", REFUSED.len()));
+        }
+    }
+    Ok(crate::echo_protocol(upgrade, protocol))
 }
 
 /// A refused call's error (`server::REFUSED`): it names the header, so a forgotten caller
@@ -675,6 +696,19 @@ mod tests {
         assert!(!carries_secret(&headers(&[("x-ducky-local-secret", "s3cres")]), Some("s3cret")));
         assert!(carries_secret(&headers(&[("x-ducky-local-secret", "s3cret")]), Some("s3cret")));
         assert!(carries_secret(&headers(&[("sec-websocket-protocol", "chat, ducky-secret.s3cret")]), Some("s3cret")));
+    }
+
+    #[test]
+    fn a_hand_made_socket_upgrades_only_with_the_secret_protocol() {
+        let upgrade = || "HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: k\r\n\r\n".to_string();
+        let refused = |answer: Result<String, String>| answer.is_err_and(|a| a.starts_with("HTTP/1.1 401 ") && a.ends_with(REFUSED));
+        assert!(refused(socket_answer_with(upgrade(), None, Some("s3cret"))), "no protocol");
+        assert!(refused(socket_answer_with(upgrade(), Some("ducky-secret.s3cres"), Some("s3cret"))), "wrong secret");
+        assert!(refused(socket_answer_with(upgrade(), Some("ducky-secret.s3cret0"), Some("s3cret"))), "longer secret");
+        assert!(refused(socket_answer_with(upgrade(), Some("s3cret"), Some("s3cret"))), "no ducky-secret. prefix");
+        let ok = socket_answer_with(upgrade(), Some("ducky-secret.s3cret"), Some("s3cret")).unwrap();
+        assert!(ok.starts_with("HTTP/1.1 101 ") && ok.contains("\r\nSec-WebSocket-Protocol: ducky-secret.s3cret\r\n"), "{ok}");
+        assert_eq!(socket_answer_with(upgrade(), None, None).unwrap(), upgrade(), "guard off: as before");
     }
 
     #[tokio::test]

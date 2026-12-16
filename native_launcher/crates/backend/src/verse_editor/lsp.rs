@@ -351,8 +351,12 @@ async fn serve(listener: &TcpListener, stdin: &tokio::sync::Mutex<ChildStdin>, c
         protocol = crate::offered_secret_protocol(&line).or(protocol);
     }
     let accept = base64::engine::general_purpose::STANDARD.encode(Sha1::digest(format!("{key}{WS_GUID}")));
-    let answer = crate::echo_protocol(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"), protocol.as_deref());
-    if write.write_all(answer.as_bytes()).await.is_err() {
+    let upgrade = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
+    let (answer, refused) = match crate::api::router::socket_answer(upgrade, protocol.as_deref()) {
+        Ok(answer) => (answer, false),
+        Err(answer) => (answer, true),
+    };
+    if write.write_all(answer.as_bytes()).await.is_err() || refused {
         return true;
     }
     // Only now may verse-lsp's messages go to the page: never into the handshake.

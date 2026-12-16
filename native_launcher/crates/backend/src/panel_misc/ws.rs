@@ -232,7 +232,12 @@ async fn client_loop(socket: tokio::net::TcpStream, shared: Arc<Shared>) {
         }
         protocol = crate::offered_secret_protocol(&line).or(protocol);
     }
-    if write.write_all(crate::echo_protocol(upgrade_response(&key), protocol.as_deref()).as_bytes()).await.is_err() {
+    // A tab without the local secret gets a 401, never the shell (any local process could drive it).
+    let (answer, refused) = match crate::api::router::socket_answer(upgrade_response(&key), protocol.as_deref()) {
+        Ok(answer) => (answer, false),
+        Err(answer) => (answer, true),
+    };
+    if write.write_all(answer.as_bytes()).await.is_err() || refused {
         return;
     }
     {
