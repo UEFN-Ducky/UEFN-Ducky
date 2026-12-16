@@ -157,8 +157,7 @@ pub(crate) struct AliasedGrant {
     pub climbs_out_of: Vec<String>,
 }
 
-/// What a mount argument leaves at its destination.
-#[cfg(any(target_os = "linux", test))]
+/// What a mount argument leaves at its destination. Ducky: on every OS, for `closed_parents`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SandboxEntry<'a> {
     /// A bind of the same host path, which shows the host's own links.
@@ -363,7 +362,6 @@ fn sandbox_link_target(location: &str, target: &str) -> String {
 
 /// The entry each of `mount_args` leaves at its destination, or `None` for an
 /// option this does not know.
-#[cfg(any(target_os = "linux", test))]
 fn sandbox_layout(mount_args: &[String]) -> Option<Vec<(&str, SandboxEntry<'_>)>> {
     let mut layout = Vec::new();
     let mut overlay_source = None;
@@ -373,6 +371,12 @@ fn sandbox_layout(mount_args: &[String]) -> Option<Vec<(&str, SandboxEntry<'_>)>
             "--unshare-user" | "--unshare-pid" | "--unshare-ipc" | "--unshare-uts"
             | "--unshare-net" | "--die-with-parent" => continue,
             "--cap-drop" => {
+                args.next()?;
+                continue;
+            }
+            // Ducky's `closed_parents`: a mode, then a directory already in the layout.
+            "--chmod" => {
+                args.next()?;
                 args.next()?;
                 continue;
             }
@@ -455,6 +459,38 @@ fn link_placement<'a>(
         };
     }
     placement
+}
+
+/// Ducky: `--chmod 0111` for every directory bwrap makes in the sandbox's root tmpfs only to
+/// hold a policy mount below it (`/home`, `/home/<user>`, the folders above a granted one).
+/// bwrap makes them `0755` and owned by the sandbox's user, so a walled program could list
+/// them (the grants' names) and write into them (a private tmpfs, but a write all the same).
+/// Traverse-only, the grants below stay reachable and nothing above them can be listed or
+/// written. A directory that also holds a baseline or virtual mount (`/usr`, `/var`) or lies
+/// inside a mount (host content) is left alone. Empty when `base_args` has an option the
+/// layout does not know. Built on every OS, so Ducky's tests check it on every OS.
+fn closed_parents(base_args: &[String], mounts: &[PolicyMount]) -> Vec<String> {
+    use std::path::Path;
+    let Some(base) = sandbox_layout(base_args) else { return Vec::new() };
+    let mut closed = std::collections::BTreeSet::new();
+    for mount in mounts {
+        for parent in Path::new(&mount.destination).ancestors().skip(1) {
+            if parent == Path::new("/") || parent.as_os_str().is_empty() {
+                break;
+            }
+            let holds_base = base.iter().any(|(path, _)| {
+                let path = Path::new(path);
+                parent.starts_with(path) || path.starts_with(parent)
+            });
+            let mounted = mounts.iter().any(|m| parent.starts_with(&m.destination));
+            if !holds_base && !mounted {
+                if let Some(parent) = parent.to_str() {
+                    closed.insert(parent.to_string());
+                }
+            }
+        }
+    }
+    closed.into_iter().flat_map(|dir| ["--chmod".to_string(), "0111".to_string(), dir]).collect()
 }
 
 /// The link's target relative to its directory, since bwrap cannot create later
@@ -907,6 +943,7 @@ pub(crate) fn build_args_classified_with_mode(
     // precedence. `resolve_mount_order` assumes object normalization already ran
     // (it does, in the runner before `build_args`), so exact same-path conflicts
     // are already collapsed to the strictest intent.
+    let closed = closed_parents(&args, mounts);
     let mut denied_directories = Vec::new();
     for mount in mounts {
         match mount.intent {
@@ -956,6 +993,9 @@ pub(crate) fn build_args_classified_with_mode(
     // them, and before the masks they may sit in become read-only.
     let grant_link_args = grant_links(&args);
     args.extend(grant_link_args);
+
+    // Ducky: after every mount and link, so bwrap has made the directories it closes.
+    args.extend(closed);
 
     // Child mounts need their mountpoints created before the masks become read-only.
     for destination in denied_directories {

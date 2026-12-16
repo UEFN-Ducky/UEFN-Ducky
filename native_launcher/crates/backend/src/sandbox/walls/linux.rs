@@ -448,6 +448,39 @@ mod tests {
         assert!(p.env_keep.iter().all(|k| k != "DISPLAY" && k != "WAYLAND_DISPLAY"));
     }
 
+    /// The bwrap arguments MXC builds for `p` (pure: reads no disk, runs on any OS). Only the
+    /// Linux-shaped paths: a Windows test host's tools folder is no Linux path.
+    fn bwrap_args(p: &Policy) -> Vec<String> {
+        use mxc_sdk::bwrap_common::bwrap_command::build_args;
+        use mxc_sdk::mxc_common::models::ExecutionRequest;
+        let unix = |paths: &[PathBuf]| paths.iter().map(|p| p.to_string_lossy().replace('\\', "/")).filter(|p| p.starts_with('/')).collect();
+        let mut request = ExecutionRequest { script_code: "true".into(), ..Default::default() };
+        request.policy.readwrite_paths = unix(&p.rw);
+        request.policy.readonly_paths = unix(&p.ro);
+        build_args(&request, None)
+    }
+
+    /// S9 escapes E3 and E6 (WSL, Dec 2026): bwrap makes the folders above a grant in its own
+    /// root, `0755` and the walled user's, so `/home/<user>` listed the grants' names and the
+    /// sandboxes folder and the sandbox's own folder took writes. Each is traverse-only now.
+    #[test]
+    fn nothing_above_a_grant_can_be_listed_or_written() {
+        let p = rules();
+        let args = bwrap_args(&p);
+        let closed: Vec<&str> = args.windows(3).filter(|w| w[0] == "--chmod" && w[1] == "0111").map(|w| w[2].as_str()).collect();
+        for dir in ["/home", "/home/p", "/home/p/.cargo", "/home/p/.local/share/UEFN-Ducky/sandboxes", SBX] {
+            assert!(closed.contains(&dir), "{dir} is open: {closed:?}");
+        }
+        // The grants themselves, the system folders and the private /tmp stay as they are.
+        for open in p.rw.iter().chain(&p.ro).map(|g| g.to_string_lossy().replace('\\', "/")).chain(["/".into(), "/usr".into(), "/tmp".into()]) {
+            assert!(!closed.contains(&open.as_str()), "{open} was closed");
+        }
+        // After every mount (bwrap makes them first), before the command.
+        let last_mount = args.iter().rposition(|a| a == "--bind" || a == "--ro-bind").expect("the grants");
+        let first_close = args.iter().position(|a| a == "--chmod").expect("a close");
+        assert!(last_mount < first_close && first_close < args.iter().position(|a| a == "--").expect("the command"));
+    }
+
     #[test]
     fn a_missing_bwrap_names_the_package_for_this_distro() {
         let err = "Bubblewrap (bwrap) is not installed: it was not found on PATH or in /usr/local/sbin, /usr/local/bin, /usr/sbin, /usr/bin, /sbin, /bin. Install it via your package manager (e.g., apt install bubblewrap). Version 0.5.0 or newer is required.";

@@ -446,9 +446,14 @@ fn command(
     let env = clean_env(env, &policy.env_keep)
         .into_iter()
         .filter(|(name, _)| !name.eq_ignore_ascii_case(POLICY_ENV) && !name.eq_ignore_ascii_case(CWD_ENV) && !name.eq_ignore_ascii_case(FRONT_ENV))
+        .filter(|(name, _)| policy.windows || !DESKTOP_ENV.iter().any(|d| name.eq_ignore_ascii_case(d)))
         .collect();
     CommandSpec { program, args, cwd, env }
 }
+
+/// Where the person's desktop is (X11, Wayland): kept only when the rules let the program
+/// open windows. WSLg's `DISPLAY=:0` reached walled programs (S9 escape E14).
+const DESKTOP_ENV: &[&str] = &["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"];
 
 /// Start `cmd` in the walls with this process's stdio, write the pid file from out here (the
 /// walled program or, on the reset path, the copy whose only child it is), wait.
@@ -666,6 +671,17 @@ mod tests {
         let names: Vec<&str> = cmd.env.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(names, ["API_TOKEN", "PATH"], "rules and unkept secrets are dropped, even when named in env_keep");
         assert_eq!((cmd.program, cmd.args, cmd.cwd), (PathBuf::from("p"), words(&["a"]), PathBuf::from("/w")));
+    }
+
+    #[test]
+    fn the_desktop_is_named_only_to_a_program_allowed_windows() {
+        let env = || ["DISPLAY", "wayland_display", "XAUTHORITY", "PATH"].map(|k| (k.to_string(), ":0".to_string()));
+        let mut policy = rules();
+        policy.windows = false;
+        let names: Vec<String> = command("p".into(), vec![], "/w".into(), env(), &policy).env.into_iter().map(|(k, _)| k).collect();
+        assert_eq!(names, ["PATH"], "WSLg's DISPLAY=:0 reached walled programs (E14)");
+        policy.windows = true;
+        assert_eq!(command("p".into(), vec![], "/w".into(), env(), &policy).env.len(), 4, "a granted window keeps them");
     }
 
     #[test]
