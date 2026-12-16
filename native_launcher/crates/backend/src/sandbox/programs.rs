@@ -573,6 +573,8 @@ pub async fn stop(conv_id: &str, pid: u32) -> Value {
     }
     let mut stopped = Vec::new();
     for prog in targets {
+        let (conv, held) = (conv_id.to_string(), Arc::clone(&prog));
+        let _ = tokio::task::spawn_blocking(move || mark_ducky_stopped(&conv, &held.tree(&crate::proc::table()))).await;
         let code = prog.stop(Duration::from_secs(5)).await;
         forget(prog.pid);
         stopped.push(json!({"pid": prog.pid, "name": prog.name, "exit_code": code}));
@@ -585,6 +587,26 @@ pub async fn stop(conv_id: &str, pid: u32) -> Value {
         .await;
     }
     json!({"ok": true, "stopped": stopped})
+}
+
+/// A test Ducky this sandbox runs, stopped on purpose: `stopped.json` beside its boot record
+/// names its pid, so its next start reports no "Ducky closed by itself" crash
+/// (`boot_report.mark_stopped`, which only Python's `sandbox_stop` called; S9.23).
+#[allow(clippy::disallowed_methods)] // called in spawn_blocking
+fn mark_ducky_stopped(conv: &str, tree: &[i64]) {
+    let Ok(dir) = paths::sandbox_dir(conv, false) else { return };
+    let crash = dir.join("appdata").join("Local").join("UEFN-Ducky").join("crash");
+    if let Some(pid) = stopped_ducky(&crash, tree) {
+        let _ = std::fs::write(crash.join("stopped.json"), json!({"pid": pid, "at": paths::now()}).to_string());
+    }
+}
+
+/// The pid `crash/boot.json` names when it is one of `tree` (the program being stopped).
+#[allow(clippy::disallowed_methods)] // called in spawn_blocking
+fn stopped_ducky(crash: &Path, tree: &[i64]) -> Option<i64> {
+    let boot: Value = serde_json::from_slice(&std::fs::read(crash.join("boot.json")).ok()?).ok()?;
+    let pid = boot["pid"].as_i64().or_else(|| boot["pid"].as_f64().map(|p| p as i64))?;
+    tree.contains(&pid).then_some(pid)
 }
 
 /// Every sandbox program of every chat (Ducky quitting); how many there were.
@@ -968,6 +990,18 @@ mod ports {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stopped_test_ducky_is_marked_by_its_boot_pid_only() {
+        let crash = std::env::temp_dir().join(format!("ducky-stopped-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&crash).unwrap();
+        assert_eq!(stopped_ducky(&crash, &[10, 11]), None, "no boot record: not a Ducky");
+        std::fs::write(crash.join("boot.json"), r#"{"pid": 11, "state": "ok"}"#).unwrap();
+        // The backend is a child of the launched program: anywhere in the stopped tree counts.
+        assert_eq!(stopped_ducky(&crash, &[10, 11]), Some(11));
+        assert_eq!(stopped_ducky(&crash, &[10, 12]), None, "another program of the sandbox is not that Ducky");
+        std::fs::remove_dir_all(crash).unwrap();
+    }
 
     #[test]
     fn port_tables_read_their_rows() {

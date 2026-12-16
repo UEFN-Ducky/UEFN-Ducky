@@ -332,6 +332,11 @@ fn read_program(program: &std::path::Path, args: &[&str], env: &[(String, String
     }
 }
 
+/// `podman machine inspect`'s answer for a name with no machine ("Error: <name>: VM does not exist").
+fn machine_gone(why: &str) -> bool {
+    why.to_ascii_lowercase().contains("vm does not exist")
+}
+
 /// A kept machine-name file: absent is no machine; unreadable or empty is an unread fact.
 fn kept_name(file: &std::path::Path) -> Result<Option<String>, String> {
     match std::fs::read_to_string(file) {
@@ -367,7 +372,13 @@ fn inspect_running(json: &str) -> Result<bool, String> {
 fn podman_vm(podman: Option<&std::path::Path>, env: &[(String, String)], name: Result<Option<String>, String>) -> Result<Option<VmState>, String> {
     let Some(name) = name? else { return Ok(None) };
     let podman = podman.ok_or(crate::sandbox::vm::uninstall::PODMAN_MISSING)?;
-    let running = inspect_running(&read_program(podman, &["machine", "inspect", &name], env)?)?;
+    let inspected = match read_program(podman, &["machine", "inspect", &name], env) {
+        // A kept name whose machine Podman says is gone is no machine, not an unread fact: a
+        // copy whose VM start stopped half-way could never remove it (S9.23).
+        Err(why) if machine_gone(&why) => return Ok(None),
+        inspected => inspected?,
+    };
+    let running = inspect_running(&inspected)?;
     let mut vm = VmState { name, running, containers: 0, volumes: Vec::new() };
     if running {
         vm.containers = running_containers(&read_program(podman, &["--connection", &vm.name, "ps", "--format", "json"], env)?)?;
@@ -837,6 +848,8 @@ mod tests {
         // A kept machine with no Podman to ask: unread (so refused); no machine: nothing to ask.
         assert_eq!(podman_vm(None, &[], Ok(Some("uefn-ducky-1a2b3c4d".into()))), Err(uninstall::PODMAN_MISSING.to_string()));
         assert_eq!(podman_vm(None, &[], Ok(None)), Ok(None));
+        assert!(machine_gone("podman machine inspect uefn-ducky-1a: Error: uefn-ducky-1a: VM does not exist"));
+        assert!(!machine_gone("podman machine inspect uefn-ducky-1a: Access is denied."), "an unread fact stays unsure");
         let dir = std::env::temp_dir().join(format!("ducky-cli-kept-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(kept_name(&dir.join("absent")), Ok(None));

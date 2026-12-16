@@ -63,7 +63,7 @@ fn windows_layout() -> bool {
 fn base() -> PathBuf {
     if windows_layout() {
         let program_data = std::env::var_os("ProgramData").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-        windows_base(&program_data, user_sid().unwrap_or("unknown"))
+        own_base(&windows_base(&program_data, user_sid().unwrap_or("unknown")), &crate::app_data_dir())
     } else {
         tests_base(std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some(), std::env::var_os("DUCKY_TESTS_SANDBOX_BASE")).unwrap_or_else(crate::app_data_dir)
     }
@@ -79,6 +79,13 @@ fn tests_base(isolated: bool, given: Option<std::ffi::OsString>) -> Option<PathB
 
 fn windows_base(program_data: &Path, sid: &str) -> PathBuf {
     program_data.join(format!("UEFN-Ducky-{sid}"))
+}
+
+/// A Ducky whose data folder lies inside a sandbox (a test copy an agent launched, its
+/// LOCALAPPDATA the sandbox's) keeps its sandboxes, tools and VM choices in that data folder.
+/// Sharing the user's base, it listed and changed the installed app's sandboxes (S9.23).
+fn own_base(user_base: &Path, data: &Path) -> PathBuf {
+    if data.starts_with(user_base) { data.join("sandbox-base") } else { user_base.to_path_buf() }
 }
 
 /// Where sandboxes, tools and the build folder lived before S1.18.
@@ -1337,6 +1344,11 @@ pub(super) mod tests {
     fn path_shapes_per_os() {
         let sid = "S-1-5-21-1-2-3-1001";
         assert_eq!(windows_base(Path::new(r"C:\ProgramData"), sid), Path::new(r"C:\ProgramData").join("UEFN-Ducky-S-1-5-21-1-2-3-1001"));
+        // A test copy run from a sandbox (its data folder inside the base) gets its own base.
+        let user = windows_base(Path::new(r"C:\ProgramData"), sid);
+        let copy = user.join("sandboxes").join("chat-1").join("appdata").join("Local").join("UEFN-Ducky");
+        assert_eq!(own_base(&user, &copy), copy.join("sandbox-base"));
+        assert_eq!(own_base(&user, Path::new(r"C:\Users\a\AppData\Local\UEFN-Ducky")), user, "the installed app keeps the user's base");
         if windows_layout() {
             let base = root().parent().unwrap().to_path_buf();
             assert!(base.file_name().unwrap().to_string_lossy().starts_with("UEFN-Ducky-S-1-"), "{base:?}");

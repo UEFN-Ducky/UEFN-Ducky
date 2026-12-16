@@ -183,9 +183,12 @@ pub fn preview(feed: &dyn Feed, me: &Caller, held: &Previews, service: &str, ima
 /// caller's, unexpired, the expected verb, and nothing it was pinned to has moved.
 pub fn preflight(feed: &dyn Feed, me: &Caller, held: &Previews, revision: &str, verb: &str, now: u64) -> Result<Preview, Value> {
     let found = held.0.lock().unwrap_or_else(|e| e.into_inner()).get(revision.trim()).cloned();
-    let Some(p) = found.filter(|p| p.chat == me.chat && p.project == me.project) else {
+    // A revision is the chat's: a session that names no project (the bridge route sends none)
+    // uses the preview's own, so it carries across a chat's MCP sessions (S9.23).
+    let Some(p) = found.filter(|p| p.chat == me.chat && (me.project.is_empty() || p.project == me.project)) else {
         return Err(failed("No preview with that revision in this chat; call sandbox_project_preview first.", "not_found"));
     };
+    let me = &Caller { chat: me.chat.clone(), project: p.project.clone() };
     if p.expires_ms <= now {
         return Err(failed("That preview expired; call sandbox_project_preview again.", "preview_expired"));
     }
@@ -521,6 +524,20 @@ mod tests {
 
     fn revision(out: &Value) -> String {
         out["revision"].as_str().unwrap_or_else(|| panic!("no revision: {out}")).to_string()
+    }
+
+    #[test]
+    fn a_revision_carries_to_another_session_of_the_same_chat_only() {
+        let (shop, _engine, ops, held) = setup(2);
+        let rev = revision(&preview(&shop, &me("chat-a"), &held, "api", "shop/api:dev", &[], NOW));
+        // Another MCP session of the chat that names no project (the bridge route).
+        let other_session = Caller { chat: "chat-a".into(), project: String::new() };
+        let req = asked(plan_service_action(&ops, &shop, &other_session, &held, "api", "rebuild", &rev, NOW));
+        assert_eq!(req.resource, "api");
+        let other_chat = Caller { chat: "chat-b".into(), project: String::new() };
+        assert_eq!(preflight(&shop, &other_chat, &held, &rev, "rebuild", NOW).unwrap_err()["code"], "not_found");
+        let other_project = Caller { chat: "chat-a".into(), project: "Q".into() };
+        assert_eq!(preflight(&shop, &other_project, &held, &rev, "rebuild", NOW).unwrap_err()["code"], "not_found");
     }
 
     #[test]
