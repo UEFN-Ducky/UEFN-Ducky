@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::TcpStream;
@@ -174,5 +174,149 @@ impl Upstream {
 
     pub async fn bye(&self) {
         let _ = write_frame(&mut *self.writer.lock().await, &json!({"op": "bye"})).await;
+    }
+}
+
+// ── starting the shared tool server from the app (`shared_mcp.start_daemon_from_app`) ──────
+
+/// A tool server the app just started needs this long to import and write its state.
+const SPAWN_HOLD: std::time::Duration = std::time::Duration::from_secs(45);
+/// When this app last started one (held so a burst of adapters starts one, not several).
+static SPAWNED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// `_daemon_answers`: the tool server `data_dir`'s state file names takes a hello. A file
+/// left by a server that died with the last app (an old port) does not.
+pub async fn answers(data_dir: &Path) -> bool {
+    match tokio::time::timeout(std::time::Duration::from_secs(3), Upstream::connect(data_dir, json!({}))).await {
+        Ok(Ok(up)) => {
+            up.bye().await;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// `start_daemon_from_app`: start the shared tool server as this app's child, never an agent's,
+/// unless the one the state file names answers. Its own start writes a new state file over a
+/// stale one. Called at start-up and by `POST /__panel_shared_mcp` (an adapter that found none),
+/// so tools come back after a restart without a new chat (S9.23).
+pub async fn start_daemon(settings: &Map<String, Value>, data_dir: &Path) -> Value {
+    if crate::agent::cli::shared::in_agent_host() {
+        return json!({"ok": false, "error": "an agent host serves its agents' tools itself"});
+    }
+    if !crate::mcp::ide::shared_mcp(settings) {
+        return json!({"ok": false, "error": "shared MCP is off"});
+    }
+    if answers(data_dir).await {
+        return json!({"ok": true, "started": false});
+    }
+    {
+        let mut at = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+        if at.is_some_and(|t| t.elapsed() < SPAWN_HOLD) {
+            return json!({"ok": true, "started": false, "starting": true});
+        }
+        *at = Some(std::time::Instant::now());
+    }
+    let started = bridge_exe().ok_or_else(|| "no UEFN-Ducky-Bridge beside Ducky".to_string()).and_then(|exe| spawn_daemon(&exe, settings));
+    match started {
+        Ok(()) => json!({"ok": true, "started": true}),
+        Err(error) => {
+            *SPAWNED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            json!({"ok": false, "error": error})
+        }
+    }
+}
+
+/// The Bridge beside this EXE (`UEFN-Ducky-Bridge`), or in its `host` folder.
+fn bridge_exe() -> Option<std::path::PathBuf> {
+    let name = format!("UEFN-Ducky-Bridge{}", std::env::consts::EXE_SUFFIX);
+    let here = std::env::current_exe().ok()?;
+    let dir = here.parent()?;
+    [dir.join(&name), dir.join("host").join(&name)].into_iter().find(|p| p.is_file())
+}
+
+/// `bridge --port <listener> --shared-daemon`, detached and windowless, with the server
+/// block's env and no agent identity (`DUCKY_*`) or PyInstaller boot vars.
+fn daemon_command(exe: &Path, settings: &Map<String, Value>) -> std::process::Command {
+    let block = crate::mcp::ide::server_block(settings, &exe.to_string_lossy());
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(block["args"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|a| *a != "--adapter"));
+    cmd.arg("--shared-daemon");
+    for (key, _) in std::env::vars_os() {
+        let k = key.to_string_lossy();
+        if k.starts_with("DUCKY_") || k.starts_with("_PYI_") || k == "_MEIPASS2" {
+            cmd.env_remove(&key);
+        }
+    }
+    for (key, value) in block["env"].as_object().into_iter().flatten() {
+        cmd.env(key, value.as_str().unwrap_or_default());
+    }
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    cmd
+}
+
+fn spawn_daemon(exe: &Path, settings: &Map<String, Value>) -> Result<(), String> {
+    let mut cmd = daemon_command(exe, settings);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW; out of this job first.
+        for extra in [0x0100_0000u32, 0] {
+            if cmd.creation_flags(0x8 | 0x200 | 0x0800_0000 | extra).spawn().is_ok() {
+                return Ok(());
+            }
+        }
+        Err(format!("could not start {}", exe.display()))
+    }
+    #[cfg(not(windows))]
+    cmd.spawn().map(drop).map_err(|e| format!("could not start {}: {e}", exe.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ducky-shared-mcp-{label}-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn a_state_file_with_a_dead_port_does_not_answer() {
+        let dir = dir("dead");
+        assert!(!answers(&dir).await, "no state file");
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        // The listener is gone: the port the last app's server held answers nobody.
+        std::fs::write(dir.join(state_name()), json!({"port": port, "token": "old"}).to_string()).unwrap();
+        assert!(!answers(&dir).await, "a stale port reads as no server");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn off_or_no_bridge_starts_nothing_and_says_why() {
+        let dir = dir("off");
+        if std::env::var_os("UEFN_DUCKY_SHARED_MCP").is_none() && !crate::agent::cli::shared::in_agent_host() {
+            assert_eq!(start_daemon(&Map::new(), &dir).await, json!({"ok": false, "error": "shared MCP is off"}));
+            // On, with no Bridge beside the test binary: a reason, and the hold is let go.
+            let on = Map::from_iter([("shared_mcp".to_string(), json!(true))]);
+            if bridge_exe().is_none() {
+                let out = start_daemon(&on, &dir).await;
+                assert_eq!((&out["ok"], &out["error"]), (&json!(false), &json!("no UEFN-Ducky-Bridge beside Ducky")), "{out}");
+                assert!(SPAWNED.lock().unwrap().is_none(), "a failed start holds nothing");
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_daemon_runs_the_bridge_as_the_shared_server_without_an_agent_identity() {
+        let on = Map::from_iter([("shared_mcp".to_string(), json!(true))]);
+        let cmd = daemon_command(Path::new("C:/Ducky/UEFN-Ducky-Bridge.exe"), &on);
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args.first().map(String::as_str), Some("bridge"));
+        assert_eq!(args.last().map(String::as_str), Some("--shared-daemon"));
+        assert!(!args.iter().any(|a| a == "--adapter"), "{args:?}");
+        assert!(cmd.get_envs().any(|(k, _)| k == "UEFN_DUCKY_PORT"));
     }
 }

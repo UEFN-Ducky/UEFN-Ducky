@@ -231,6 +231,7 @@ fn routes(api: Arc<api::Api>) -> Router {
         .route("/__fonts/{slug}/{name}", get(font))
         .route("/__panel_api/{method}", post(api::router::call))
         .route("/__panel_event", post(api::router::publish))
+        .route("/__panel_shared_mcp", post(api::router::shared_mcp))
         .with_state(Arc::clone(&api))
         // Keeps the app for the web tools' permission questions (its test routes too).
         .merge(tools_web::routes(Arc::clone(&api)));
@@ -690,6 +691,16 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
             tokio::spawn(api::reports::boot::run_heartbeat(|| crate::agent::turn::state::RUNS.running().len()));
             if sends {
                 api::usage_events::app_opened(&api, &before.end, &before.how, None).await;
+            }
+        });
+    }
+    // Agents' shared tool server, started now: one left in the state file died with the last
+    // app, and waiting for a new chat to start one left every agent without tools (S9.23).
+    if owns_service("DUCKY_SHARED_MCP_START") {
+        let api = Arc::clone(&api);
+        tokio::spawn(async move {
+            if let Ok(loaded) = api::settings::load(&api).await {
+                mcp::passthrough::start_daemon(&loaded.fields, &app_data_dir()).await;
             }
         });
     }

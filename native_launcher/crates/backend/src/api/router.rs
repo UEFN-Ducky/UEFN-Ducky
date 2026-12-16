@@ -489,6 +489,20 @@ pub async fn events(State(api): State<Arc<Api>>, headers: HeaderMap, uri: Uri) -
 
 /// `POST /__panel_event`: another process on this PC (an agent's MCP bridge) publishes
 /// one event or a list of them.
+/// `POST /__panel_shared_mcp` (`panel_httpd`): an agent's adapter found no shared tool server,
+/// so the app starts it as its own child (`passthrough::start_daemon`). Missing here, it was a
+/// 404 and agents' tools came back only when a new chat started one (S9.23).
+pub async fn shared_mcp(State(api): State<Arc<Api>>, headers: HeaderMap) -> Result<Json<Value>, StatusCode> {
+    if !has_secret(&headers) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    if !host_is_local(&headers) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let settings = crate::api::settings::load(&api).await.map(|loaded| loaded.fields).unwrap_or_default();
+    Ok(Json(crate::mcp::passthrough::start_daemon(&settings, &crate::app_data_dir()).await))
+}
+
 pub async fn publish(State(api): State<Arc<Api>>, headers: HeaderMap, body: Bytes) -> StatusCode {
     if !has_secret(&headers) {
         return StatusCode::UNAUTHORIZED;
@@ -827,5 +841,19 @@ mod tests {
         assert_eq!(publish(State(Arc::clone(&api)), local(), one).await, StatusCode::NO_CONTENT);
         let Json(page) = events(State(Arc::clone(&api)), local(), "/__panel_events?since=1".parse().unwrap()).await.1;
         assert_eq!(page, json!({"cursor": 2, "events": [{"type": "chats_changed"}], "head": 2}));
+    }
+
+    #[tokio::test]
+    async fn the_shared_tool_server_route_answers_this_pc_only() {
+        let api = api();
+        let refused = shared_mcp(State(Arc::clone(&api)), headers(&[("host", "evil.org")])).await;
+        assert_eq!(refused.err(), Some(StatusCode::FORBIDDEN));
+        // From this PC: an answer the adapter reads (`ok` and why), never a 404.
+        let Ok(Json(out)) = shared_mcp(State(Arc::clone(&api)), headers(&[("host", "127.0.0.1:1")])).await else { panic!("refused a local caller") };
+        assert!(out["ok"].is_boolean(), "{out}");
+        assert!(out["ok"] == true || out["error"].is_string(), "{out}");
+        // It is routed.
+        let code = include_str!("../lib.rs");
+        assert!(code.contains(".route(\"/__panel_shared_mcp\", post(api::router::shared_mcp))"));
     }
 }
