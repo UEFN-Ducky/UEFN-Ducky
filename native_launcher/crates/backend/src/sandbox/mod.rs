@@ -216,6 +216,7 @@ async fn open_sandbox(conv_id: &str) -> Result<Value, String> {
     let cid = conv_id.to_string();
     let (level, os) = blocking(move || (walls::level::level_for(&cid), walls::level::chosen_os(&cid))).await?;
     out["os"] = json!(os);
+    out = with_walls(out, &level);
     match box_at_open(&level, &os) {
         // VM walls (S6.4): the chat's box runs from open on (wakes the machine; status never does).
         BoxAtOpen::Start => {
@@ -1259,14 +1260,43 @@ async fn status(conv_id: &str) -> Result<Value, String> {
             })
             .collect();
         let size = size_of(&cid);
+        let level = walls::level::level_for(&cid);
         let from = pictures.len().saturating_sub(8);
         let out = json!({
             "ok": true, "exists": true, "path": sandbox.to_string_lossy(), "size_mb": mb(size), "size_warning": size > paths::SIZE_WARN_BYTES,
             "programs": progs, "events": events, "pictures": pictures[from..],
         });
-        Ok(with_local_servers(with_images(out), local_servers::allowed(&cid)))
+        Ok(with_local_servers(with_walls(with_images(out), &level), local_servers::allowed(&cid)))
     })
     .await?
+}
+
+/// The walls word on a row (`sandbox_rows`' native rows): `native`, `vm`, `off` or `none`.
+pub fn walls_tag(level: &walls::level::Level) -> &'static str {
+    match level {
+        walls::level::Level::Native(_) => "native",
+        walls::level::Level::Vm => "vm",
+        walls::level::Level::Off => "off",
+        walls::level::Level::Missing(_) => "none",
+    }
+}
+
+/// `walls` (and `walls_backend` / `walls_why`) on a status or open answer, what the chat's
+/// walls badge reads (S8.4): `native` with its backend, `vm`, `off`, or false with the fix.
+pub fn with_walls(mut out: Value, level: &walls::level::Level) -> Value {
+    match level {
+        walls::level::Level::Native(backend) => {
+            out["walls"] = json!("native");
+            out["walls_backend"] = json!(backend);
+        }
+        walls::level::Level::Vm => out["walls"] = json!("vm"),
+        walls::level::Level::Off => out["walls"] = json!("off"),
+        walls::level::Level::Missing(fix) => {
+            out["walls"] = json!(false);
+            out["walls_why"] = json!(fix);
+        }
+    }
+    out
 }
 
 /// `local_servers` on a status or walls answer; allowed: the weaker-walls reason (S3.13).
@@ -1834,6 +1864,28 @@ pub fn routes(_api: Arc<Api>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_level_puts_walls_on_the_status_answer() {
+        use walls::level::Level;
+        let on = |level: &Level| with_walls(json!({"ok": true}), level);
+        let native = on(&Level::Native("processcontainer"));
+        assert_eq!((&native["walls"], &native["walls_backend"]), (&json!("native"), &json!("processcontainer")));
+        assert_eq!(on(&Level::Vm)["walls"], "vm");
+        assert_eq!(on(&Level::Off)["walls"], "off");
+        let none = on(&Level::Missing("Turn on WSL".into()));
+        assert_eq!((&none["walls"], &none["walls_why"]), (&json!(false), &json!("Turn on WSL")));
+        // The Windows native badge is the one with the 'Allow local servers' switch.
+        assert_eq!(walls_tag(&Level::Native("processcontainer")), "native");
+        assert_eq!(walls_tag(&Level::Missing(String::new())), "none");
+        // Both answers the badge reads carry it; status never starts the box for it.
+        for head in ["async fn open_sandbox(", "async fn status("] {
+            let src = include_str!("mod.rs");
+            let body = &src[src.find(head).unwrap()..];
+            let body = &body[..body.find("\n}\n").unwrap()];
+            assert!(body.contains("with_walls("), "{head} sets walls");
+        }
+    }
 
     #[test]
     fn a_bash_command_without_sh_is_refused_never_run_in_powershell() {

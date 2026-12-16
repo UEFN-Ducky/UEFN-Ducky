@@ -14,7 +14,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use super::inventory::{awake, engine_word, Inventory, Row, Snapshot};
-use super::vm::{Engine, JobSpec, OperationKey, OwnerKey};
+use super::vm::{Engine, EngineState, JobSpec, OperationKey, OwnerKey};
 
 pub const DEFAULT_LIMIT: usize = 100;
 pub const MAX_LIMIT: usize = 500;
@@ -29,18 +29,83 @@ fn actions(snap: &Snapshot, state: &str) -> Vec<&'static str> {
     }
 }
 
+/// Kinds this PC's own walls hold, next to the engine's (S9.12): a chat's sandbox and its
+/// running apps. Never read from the engine.
+pub const NATIVE_KINDS: &[&str] = &["sandbox", "app"];
+
+/// A chat's sandbox as a row (`sandbox:<chat>`), tagged with its walls.
+pub fn sandbox_row(conv: &str, walls: &str) -> Row {
+    let detail = json!({"walls": walls}).to_string();
+    Row { id: format!("sandbox:{conv}"), kind: "sandbox".into(), name: conv.into(), owner_chat: conv.into(), state: "open".into(), detail }
+}
+
+/// A running sandbox app as a row (`app:<chat>/<name>`), with its memory now and its walls.
+pub fn app_row(conv: &str, name: &str, pid: u32, memory_mb: f64, walls: &str) -> Row {
+    let detail = json!({"pid": pid, "memory_mb": memory_mb, "walls": walls}).to_string();
+    Row { id: format!("app:{conv}/{name}"), kind: "app".into(), name: name.into(), owner_chat: conv.into(), state: "running".into(), detail }
+}
+
+/// `rows` as one snapshot per native kind: always live, no engine involved.
+pub fn native_snapshots(rows: Vec<Row>) -> Vec<Snapshot> {
+    NATIVE_KINDS
+        .iter()
+        .map(|kind| Snapshot {
+            kind: kind.to_string(),
+            rows: rows.iter().filter(|r| r.kind == *kind).cloned().collect(),
+            engine: EngineState::Ready,
+            known: true,
+            stale: false,
+            last_seen_ms: None,
+            error: None,
+            live: true,
+            epoch: 0,
+            revision: 0,
+        })
+        .collect()
+}
+
+/// This PC's sandboxes and their running apps now (blocking: the process table). Reads
+/// folders and processes only; never the engine.
+pub fn native_rows() -> Vec<Snapshot> {
+    use super::{paths, programs, walls_tag};
+    let tag = |conv: &str| walls_tag(&super::walls::level::level_for(conv));
+    let mut out: Vec<Row> = paths::list_sandboxes().iter().filter_map(|s| s["conv_id"].as_str()).map(|conv| sandbox_row(conv, tag(conv))).collect();
+    let running: Vec<_> = programs::all().into_iter().filter(|p| p.alive()).collect();
+    if !running.is_empty() {
+        let procs = crate::proc::table();
+        for prog in running {
+            let bytes: u64 = prog.tree(&procs).iter().filter_map(|pid| procs.get(pid)).map(|p| p.rss).sum();
+            let mb = ((bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0;
+            out.push(app_row(&prog.conv_id, &prog.name, prog.pid, mb, tag(&prog.conv_id)));
+        }
+    }
+    native_snapshots(out)
+}
+
 /// One page of rows. `kind` empty or "all" means every kind.
 pub fn rows(inv: &Inventory, cursor: &str, limit: usize, kind: &str) -> Value {
-    inv.touch(); // the tab is reading: keep the timer loop running
+    rows_with(Some(inv), Vec::new(), cursor, limit, kind)
+}
+
+/// [`rows`] with this PC's own rows (`native`, [`native_rows`]) after the engine's; no
+/// inventory (no engine set up): the native rows alone.
+pub fn rows_with(inv: Option<&Inventory>, native: Vec<Snapshot>, cursor: &str, limit: usize, kind: &str) -> Value {
+    if let Some(inv) = inv {
+        inv.touch(); // the tab is reading: keep the timer loop running
+    }
     let kind = kind.trim();
-    let snaps: Vec<Snapshot> = if kind.is_empty() || kind == "all" {
-        inv.snapshots()
-    } else {
-        match inv.snapshot(kind) {
-            Some(s) => vec![s],
-            None => return json!({"ok": false, "code": "bad_kind", "error": format!("No rows of kind '{kind}'.")}),
-        }
+    let every = kind.is_empty() || kind == "all";
+    let mut snaps: Vec<Snapshot> = match inv {
+        Some(inv) if every => inv.snapshots(),
+        Some(inv) => inv.snapshot(kind).into_iter().collect(),
+        None => Vec::new(),
     };
+    let known = !snaps.is_empty() || NATIVE_KINDS.contains(&kind) || (inv.is_none() && super::inventory::KINDS.contains(&kind));
+    if !every && !known {
+        return json!({"ok": false, "code": "bad_kind", "error": format!("No rows of kind '{kind}'.")});
+    }
+    let engine = snaps.first().map(|s| engine_word(&s.engine)).unwrap_or("stopped");
+    snaps.extend(native.into_iter().filter(|s| every || s.kind == kind));
     let limit = if limit == 0 { DEFAULT_LIMIT } else { limit.min(MAX_LIMIT) };
 
     let mut all: Vec<(&Snapshot, &Row)> = snaps.iter().flat_map(|s| s.rows.iter().map(move |r| (s, r))).collect();
@@ -52,15 +117,26 @@ pub fn rows(inv: &Inventory, cursor: &str, limit: usize, kind: &str) -> Value {
         .take(limit)
         .map(|(s, r)| {
             let state = if s.live { r.state.as_str() } else { "saved" };
-            json!({
+            let native = NATIVE_KINDS.contains(&r.kind.as_str());
+            // Native rows have no engine buttons; Details (`sandbox_inspect`) reads them.
+            let acts = if native { Vec::new() } else { actions(s, &r.state) };
+            let mut item = json!({
                 "id": r.id, "kind": r.kind, "name": r.name, "owner_chat": r.owner_chat,
                 "state": state, "engine_state": r.state, "detail": r.detail,
-                "stale": s.stale, "last_seen_ms": s.last_seen_ms, "actions": actions(s, &r.state),
-            })
+                "stale": s.stale, "last_seen_ms": s.last_seen_ms, "actions": acts,
+            });
+            if native {
+                let detail: Value = serde_json::from_str(&r.detail).unwrap_or_default();
+                for key in ["walls", "memory_mb"] {
+                    if !detail[key].is_null() {
+                        item[key] = detail[key].clone();
+                    }
+                }
+            }
+            item
         })
         .collect();
     let next = if more { items.last().map(|i| i["id"].clone()).unwrap_or(Value::Null) } else { Value::Null };
-    let engine = snaps.first().map(|s| engine_word(&s.engine)).unwrap_or("stopped");
     let errors: Vec<Value> = snaps.iter().filter_map(|s| s.error.as_ref().map(|e| json!({"kind": s.kind, "error": e}))).collect();
     json!({
         "ok": true,
@@ -467,6 +543,30 @@ mod tests {
         assert_eq!(probe.calls(), 1);
         assert_eq!(first["items"][0]["actions"][0], "stop");
         assert_eq!(rows(&inv, "", 10, "boats")["code"], "bad_kind");
+        // S9.12: `app` and `sandbox` are kinds too, with or without an engine.
+        assert_eq!(rows(&inv, "", 10, "app")["ok"], true);
+        assert_eq!(rows_with(None, Vec::new(), "", 10, "service")["ok"], true, "no engine: an engine kind is empty, not bad");
+    }
+
+    #[test]
+    fn native_sandboxes_and_their_apps_are_rows_with_memory_and_walls() {
+        let native = || native_snapshots(vec![sandbox_row("chat-a", "native"), app_row("chat-a", "web", 4242, 61.5, "native")]);
+        let all = rows_with(None, native(), "", 10, "");
+        assert_eq!(all["ok"], true, "{all}");
+        let ids: Vec<&str> = all["items"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["app:chat-a/web", "sandbox:chat-a"]);
+        let apps = rows_with(None, native(), "", 10, "app");
+        let app = &apps["items"][0];
+        assert_eq!(apps["items"].as_array().unwrap().len(), 1);
+        assert_eq!((&app["kind"], &app["state"], &app["owner_chat"]), (&json!("app"), &json!("running"), &json!("chat-a")));
+        assert_eq!((&app["memory_mb"], &app["walls"]), (&json!(61.5), &json!("native")));
+        assert_eq!(app["actions"], json!([]), "no engine buttons on a native row");
+        assert_eq!(rows_with(None, native(), "", 10, "sandbox")["items"][0]["walls"], "native");
+        // Next to an engine's rows: both, the engine's word unchanged.
+        let (inv, _probe, _) = setup(EngineState::Ready, 2);
+        let both = rows_with(Some(&inv), native(), "", 10, "");
+        assert!(both["items"].as_array().unwrap().iter().any(|i| i["kind"] == "app"), "{both}");
+        assert_eq!(rows_with(None, native(), "", 10, "boats")["code"], "bad_kind");
     }
 
     #[test]

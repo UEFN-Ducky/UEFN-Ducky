@@ -429,10 +429,16 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
     Box::pin(async move {
         match name {
             "sandbox_overview" => inventory::shared().map_or_else(no_engine, |inv| ok(overview::overview(&inv))),
-            "sandbox_rows" => match inventory::shared() {
-                Some(inv) => ok(rows::rows(&inv, &arg(&args, "cursor"), limit(&args, 100), &arg(&args, "kind"))),
-                None => no_engine(),
-            },
+            // The engine's rows and this PC's own sandboxes and apps (S9.12).
+            "sandbox_rows" => {
+                let native = tokio::task::spawn_blocking(rows::native_rows).await.unwrap_or_default();
+                let inv = inventory::shared();
+                if inv.is_none() && native.iter().all(|s| s.rows.is_empty()) {
+                    no_engine()
+                } else {
+                    ok(rows::rows_with(inv.as_deref(), native, &arg(&args, "cursor"), limit(&args, 100), &arg(&args, "kind")))
+                }
+            }
             "sandbox_logs" => logs_answer(inventory::shared(), &args).await,
             "sandbox_metrics" => {
                 use crate::sandbox::{stats, watchdog};
@@ -2399,6 +2405,9 @@ fn submit_answer(result: Result<Value, String>) -> Value {
 fn inspect_answer(name: &str, args: &Fields, inv: Option<&Inventory>) -> Value {
     use crate::sandbox::{inspect, paths, project_services, resources};
     let row_id = arg(args, "row_id");
+    if let Some(app) = row_id.strip_prefix("app:") {
+        return app_details(app, &arg(args, "chat_id"), name);
+    }
     let chat = Some(arg(args, "chat_id")).filter(|c| !c.is_empty()).or_else(|| inv.and_then(|inv| find_row(inv, &row_id)).map(|row| row.owner_chat)).unwrap_or_default();
     if chat.is_empty() {
         return refusal("not_found", format!("No container row '{row_id}'."), None);
@@ -2424,6 +2433,38 @@ fn inspect_answer(name: &str, args: &Fields, inv: Option<&Inventory>) -> Value {
         "sandbox_files" => inspect::list_dir(&ctx, &row_id, &arg(args, "path"), &arg(args, "cursor"), &ticket),
         _ => inspect::copy_out(&ctx, &row_id, &arg(args, "path"), args.get("dry_run").and_then(Value::as_bool).unwrap_or(false), &ticket),
     }
+}
+
+/// Details of an app row (`app:<chat>/<name>`, `sandbox_rows`' native rows): the running
+/// program itself; no container, so no files to list or copy.
+fn app_details(app: &str, chat: &str, method: &str) -> Value {
+    use crate::sandbox::{programs, walls_tag};
+    let Some((conv, name)) = app.split_once('/') else { return refusal("not_found", format!("No app row 'app:{app}'."), None) };
+    if !chat.is_empty() && chat != conv {
+        return refusal("forbidden", "That app belongs to another chat's sandbox.".into(), None);
+    }
+    if method != "sandbox_inspect" {
+        return refusal("unsupported", "An app's files are its sandbox's: open the sandbox folder.".into(), None);
+    }
+    let Some(prog) = programs::of(conv).into_iter().find(|p| p.name == name && p.alive()) else {
+        return refusal("not_found", format!("The app '{name}' is not running."), None);
+    };
+    let procs = crate::proc::table();
+    let tree = prog.tree(&procs);
+    let bytes: u64 = tree.iter().filter_map(|pid| procs.get(pid)).map(|p| p.rss).sum();
+    ok(app_summary(&prog.row(None), &prog.argv, &prog.cwd, tree.len(), bytes, prog.memory_cap_mb(), walls_tag(&level::level_for(conv))))
+}
+
+fn app_summary(row: &Value, argv: &[String], cwd: &str, processes: usize, bytes: u64, cap_mb: i64, walls: &str) -> Value {
+    let mut out = row.clone();
+    out["kind"] = json!("app");
+    out["command"] = json!(argv);
+    out["cwd"] = json!(cwd);
+    out["processes"] = json!(processes);
+    out["memory_mb"] = json!(((bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0);
+    out["memory_cap_mb"] = json!(cap_mb.max(0));
+    out["walls"] = json!(walls);
+    out
 }
 
 fn backend_of(level: &level::Level) -> &'static str {
@@ -2661,6 +2702,21 @@ mod tests {
             assert_eq!(access(read), Some(Access::Read), "{read}");
         }
         assert_eq!(find("sandbox_restore").map(|m| m.params), Some(&["backup_id", "generation"][..]));
+    }
+
+    #[test]
+    fn an_app_rows_details_come_from_its_program() {
+        let code = |v: Value| v["code"].as_str().unwrap_or_default().to_string();
+        let inspect = |row: &str, chat: &str| inspect_answer("sandbox_inspect", &Fields::from_iter([("row_id".to_string(), json!(row)), ("chat_id".to_string(), json!(chat))]), None);
+        assert_eq!(code(inspect("app:chat-a/web", "chat-b")), "forbidden", "another chat's app");
+        assert_eq!(code(inspect("app:chat-a", "")), "not_found", "no app name");
+        assert_eq!(code(inspect("app:chat-s912-none/web", "")), "not_found", "not running");
+        assert_eq!(code(app_details("chat-a/web", "chat-a", "sandbox_files")), "unsupported");
+        let row = json!({"pid": 4242, "name": "web", "alive": true});
+        let out = app_summary(&row, &["node".into(), "server.js".into()], "/w", 3, 64 * 1024 * 1024, 512, "native");
+        assert_eq!((&out["kind"], &out["pid"], &out["processes"]), (&json!("app"), &json!(4242), &json!(3)));
+        assert_eq!((&out["memory_mb"], &out["memory_cap_mb"], &out["walls"]), (&json!(64.0), &json!(512), &json!("native")));
+        assert_eq!(out["command"], json!(["node", "server.js"]));
     }
 
     #[tokio::test]
