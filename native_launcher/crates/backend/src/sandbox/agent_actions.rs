@@ -341,6 +341,10 @@ pub fn cancel(ops: &Operations, me: &Caller, id: u64) -> Value {
         Ok(job) => job,
         Err(e) => return op_failed(&e),
     };
+    // `cancel` answers a live job as it stood; an ended one was not touched.
+    if !matches!(job.state, JobState::Queued | JobState::Running) {
+        return already_done(&job);
+    }
     for _ in 0..50 {
         if job.state != JobState::Queued {
             break;
@@ -350,6 +354,18 @@ pub fn cancel(ops: &Operations, me: &Caller, id: u64) -> Value {
     }
     let mut out = job_view(&job);
     out["cancel_requested"] = json!(true);
+    out
+}
+
+/// Cancelling a job that already ended (S9.23: a failed job answered `ok:true,
+/// cancel_requested:true`). The tab says the same.
+pub const ALREADY_DONE: &str = "That job already finished; there is nothing to cancel.";
+
+fn already_done(job: &Job) -> Value {
+    let mut out = job_view(job);
+    out["ok"] = json!(false);
+    out["code"] = json!("already_done");
+    out["error"] = json!(ALREADY_DONE);
     out
 }
 
@@ -564,6 +580,18 @@ mod tests {
         for state in [JobState::Queued, JobState::Running, JobState::Succeeded, JobState::Uncertain("look".into())] {
             assert_eq!(job_view(&job(state.clone()))["changed_resources"], json!(["probe"]), "{state:?}");
         }
+    }
+
+    #[test]
+    fn cancelling_an_ended_job_says_it_already_finished() {
+        let (shop, _engine, ops, held) = setup(2);
+        let rev = revision(&preview(&shop, &me("chat-a"), &held, "api", "shop/api:dev", &[], NOW));
+        let done = submit(ops.clone(), asked(plan_service_action(&ops, &shop, &me("chat-a"), &held, "api", "rebuild", &rev, NOW)), WAIT);
+        assert_eq!(done["phase"], "succeeded");
+        let out = cancel(&ops, &me("chat-a"), done["job_id"].as_u64().unwrap());
+        assert_eq!((&out["ok"], &out["code"], &out["error"]), (&json!(false), &json!("already_done"), &json!(ALREADY_DONE)), "{out}");
+        assert_eq!(out["phase"], "succeeded", "the job is left as it ended");
+        assert!(out.get("cancel_requested").is_none(), "{out}");
     }
 
     #[test]

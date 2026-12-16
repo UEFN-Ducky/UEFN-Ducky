@@ -929,6 +929,14 @@ impl VmEngine {
         }
     }
 
+    /// The machine is up: the tab's rows say so. Only a timer tick read the state before, so
+    /// `sandbox_rows` said `sleeping` while the VM ran (S9.23). A short lock only; never probes.
+    fn inventory_awake(&self) {
+        if let Some(inv) = self.inventory() {
+            inv.set_engine(EngineState::Ready);
+        }
+    }
+
     /// `engine_update` for the VM status: why a newly pinned engine client is not in use yet,
     /// or empty. Never an error: work goes on with the recorded client.
     pub fn engine_update(&self) -> String {
@@ -1079,7 +1087,9 @@ impl VmEngine {
             let job = match state {
                 MachineState::Ready => {
                     self.finish(&mut w, Ok(()));
+                    drop(w);
                     self.idle.touch(Instant::now());
+                    self.inventory_awake();
                     return Ok(());
                 }
                 MachineState::Cannot { reason, fix } => {
@@ -1111,6 +1121,7 @@ impl VmEngine {
                     if out.is_ok() {
                         me.idle.touch(Instant::now());
                         me.inventory_restarted();
+                        me.inventory_awake();
                     }
                     let mut w = me.work.lock().unwrap_or_else(|p| p.into_inner());
                     me.finish(&mut w, out);
@@ -1722,6 +1733,23 @@ pub(crate) mod tests {
         assert!(between("pub fn stop_now", "fn stop_if(").contains("self.stop_if("));
         // Never builds an engine or probes: only `shared()` and the two short calls.
         assert!(between("fn inventory(&self)", "fn inventory_restarted").contains("inventory::shared()"));
+    }
+
+    #[test]
+    fn a_start_or_a_running_machine_shows_the_rows_awake() {
+        let (e, _fake) = engine(Duration::ZERO, Duration::from_secs(10));
+        let (inv, _probe, _t) = crate::sandbox::inventory::tests::setup(EngineState::Ready, 2);
+        let shared = Arc::clone(&inv);
+        assert!(e.inventory_source.set(Box::new(move || Some(Arc::clone(&shared)))).is_ok());
+        // A new inventory knows nothing yet: sleeping, as the tab saw it after sandbox_vm_start.
+        assert_eq!(inv.engine(), EngineState::Sleeping);
+        // First set-up and start (the worker thread).
+        assert_eq!(e.ensure_ready(), Ok(()));
+        assert_eq!(inv.engine(), EngineState::Ready, "the start told the rows");
+        // Already running (another Ducky or an earlier run started it): said too.
+        inv.set_engine(EngineState::Sleeping);
+        assert_eq!(e.ensure_ready(), Ok(()));
+        assert_eq!(inv.engine(), EngineState::Ready, "a running machine told the rows");
     }
 
     #[test]

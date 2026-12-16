@@ -1432,6 +1432,11 @@ fn job_answer(args: &Fields, rows: &[Row], list: JobList) -> Value {
 /// `sandbox_job_cancel(job_id)`: the owner comes from the journal, never the arguments.
 fn cancel_job(args: &Fields, rows: &[Row], list: JobList, cancel: impl FnOnce(u64, &OwnerKey) -> Result<Job, OpError>) -> Value {
     let Some(job) = find_job(args, list) else { return no_job(args) };
+    if !matches!(job.state, JobState::Queued | JobState::Running) {
+        let mut out = refusal("already_done", crate::sandbox::tools::agent_actions::ALREADY_DONE.into(), None);
+        out["job"] = page_job(&job, rows);
+        return out;
+    }
     match cancel(job.id, &job.owner) {
         Ok(job) => json!({"ok": true, "job": page_job(&job, rows), "cancel_requested": true}),
         Err(OpError::NotFound | OpError::NotOwner) => no_job(args),
@@ -3269,6 +3274,17 @@ mod tests {
             Ok(job(3, "chat-a", "web", JobState::Cancelled))
         });
         assert_eq!(mine["job"]["state"], "cancelled", "{mine}");
+    }
+
+    #[test]
+    fn cancelling_an_ended_job_says_it_already_finished() {
+        let rows = [container("web", "chat-a", "running")];
+        // Succeeded, failed, and chat-c's failed create (S9.23 answered `ok:true, cancel_requested:true`).
+        for id in ["1", "2", "5"] {
+            let out = cancel_job(&fields(&[("job_id", json!(id))]), &rows, &journal, |_, _| panic!("an ended job is never cancelled"));
+            assert_eq!((&out["ok"], &out["code"], &out["job"]["id"]), (&json!(false), &json!("already_done"), &json!(id)), "{out}");
+            assert!(out.get("cancel_requested").is_none(), "{out}");
+        }
     }
 
     #[test]
