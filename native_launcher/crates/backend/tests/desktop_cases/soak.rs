@@ -865,7 +865,7 @@ impl Ducky {
         let open = ducky.call("sandbox_open", json!({}), UP).ok();
         ducky.work = open.value["work"].as_str().map(PathBuf::from).unwrap_or_else(|| panic!("sandbox_open named no work folder: {}", open.text));
         let status = || {
-            let r = ducky.call("sandbox_status", json!({}), STATUS);
+            let r = ducky.call("sandbox_open", json!({}), STATUS);
             if r.answer == Answer::Ok { Ok(r.value) } else { Err(r.text) }
         };
         match engine_gate(engine_required(), status, UP).unwrap_or_else(|why| panic!("{why}")) {

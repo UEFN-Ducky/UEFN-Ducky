@@ -18,7 +18,7 @@
 //! Ducky lacks (a `Missing` row, an `unsupported` panel answer, an unknown tool) marks the
 //! case untested: it fails naming the call, even when the scenario expected a refusal there.
 //! No backend binary also fails as untested; a PC with no Linux image platform prints
-//! `SKIP <case>: <why>`. Before its first engine call a live case asks `sandbox_status` once:
+//! `SKIP <case>: <why>`. Before its first engine call a live case asks `sandbox_open` once:
 //! no engine on this PC prints `<case> ... unsupported here: <the product's reason>` and
 //! returns, unless `WALLS_LIVE_REQUIRE_VM` is set, which makes it a failure.
 //! Records land in `$CARGO_TARGET_TMPDIR/data-records/`.
@@ -1158,7 +1158,7 @@ impl Live {
 
     /// Whether Ducky has an engine, asked once before the first engine call (see [`engine_gate`]).
     fn engine(&self) -> R<Option<String>> {
-        engine_gate(engine_required(), || self.chat.call("sandbox_status", json!({}), STATUS), UP)
+        engine_gate(engine_required(), || self.chat.call("sandbox_open", json!({}), STATUS), UP)
     }
 
     /// Records an untested call, so a case that expected a refusal there still fails.
@@ -1830,7 +1830,7 @@ fn data_a_live_case_asks_for_an_engine_before_its_first_engine_call() {
     assert_eq!((coming, asks.get()), (Ok(None), 2));
     assert!(engine_gate(false, || answer(&setting_up), Duration::ZERO).unwrap_err().contains("still setting up"));
     // A status call that breaks is a failure too, and an answer with no `images` is no engine.
-    assert!(engine_gate(false, || Err("tool sandbox_status: no answer within 30 s (POST /mcp)".into()), UP).unwrap_err().starts_with("sandbox_status: "));
+    assert!(engine_gate(false, || Err("tool sandbox_open: no answer within 30 s (POST /mcp)".into()), UP).unwrap_err().starts_with("sandbox_open: "));
     assert!(matches!(engine_state(&json!({"ok": true})), EngineState::Missing(_)));
 }
 

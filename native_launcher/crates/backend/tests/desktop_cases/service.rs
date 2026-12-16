@@ -998,7 +998,7 @@ impl DuckyProject {
         allow_everything(backend.port, &backend.data, &mcp.conv).unwrap_or_else(|why| panic!("desktop-cases: {why}"));
         let open = mcp.ok("sandbox_open", serde_json::json!({}), UP);
         let work = open["work"].as_str().map(std::path::PathBuf::from).unwrap_or_else(|| panic!("sandbox_open named no work folder: {open}"));
-        let status = || mcp.call("sandbox_status", serde_json::json!({}), STATUS);
+        let status = || mcp.call("sandbox_open", serde_json::json!({}), STATUS);
         if let Some(why) = engine_gate(engine_required(), status, UP).unwrap_or_else(|why| panic!("desktop-cases: {why}")) {
             return Err(why);
         }

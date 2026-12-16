@@ -51,7 +51,9 @@ pub fn engine_tag() -> String {
 /// The walls cases' variable: set, this PC must have an engine, and a live case that finds
 /// none fails instead of saying unsupported.
 pub const REQUIRE_ENGINE: &str = "WALLS_LIVE_REQUIRE_VM";
-/// One `sandbox_status` call: a read, it answers at once.
+/// One engine question (`sandbox_open` on an open sandbox): a read, it answers at once.
+/// Never `sandbox_status`: that is a panel method, and `/mcp` hands unknown names to the
+/// Python tool server, which a bare backend (CI) does not have (`server::DOWN`).
 pub const STATUS: Duration = Duration::from_secs(30);
 
 pub fn engine_required() -> bool {
@@ -67,7 +69,7 @@ pub enum EngineState {
     Missing(String),
 }
 
-/// Reads the product's `sandbox_status` (or `sandbox_open`) answer: `images`, `images_why`, `box`.
+/// Reads the product's `sandbox_open` answer: `images`, `images_why`, `box`.
 pub fn engine_state(status: &Value) -> EngineState {
     if status["images"] == true {
         return EngineState::Ready;
@@ -80,14 +82,14 @@ pub fn engine_state(status: &Value) -> EngineState {
     }
 }
 
-/// Asks `status` (the product's `sandbox_status`) whether an engine is ready, waiting up to
+/// Asks `status` (the agent tool `sandbox_open`) whether an engine is ready, waiting up to
 /// `wait` while it is being set up. `Ok(None)`: ready, the case goes on. `Ok(Some(why))`: none
 /// here and none required: say [`unsupported`] and return. `Err`: the failure (an engine is
 /// required, the status call broke, or set-up never ended).
 pub fn engine_gate(required: bool, mut status: impl FnMut() -> Result<Value, String>, wait: Duration) -> Result<Option<String>, String> {
     let deadline = Instant::now() + wait;
     loop {
-        match engine_state(&status().map_err(|e| format!("sandbox_status: {e}"))?) {
+        match engine_state(&status().map_err(|e| format!("sandbox_open: {e}"))?) {
             EngineState::Ready => return Ok(None),
             EngineState::SettingUp(_) if Instant::now() < deadline => std::thread::sleep(wait.min(Duration::from_secs(10))),
             EngineState::SettingUp(why) => return Err(format!("Ducky's engine was still setting up after {} s: {why}", wait.as_secs())),

@@ -248,6 +248,7 @@ impl Registry {
 
     /// The status a GET of `path` gets with `auth` as its Authorization header.
     fn get(&self, path: &str, auth: Option<&str>) -> u16 {
+        let logged = self.log.lock().unwrap().len();
         let mut s = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let auth = auth.map(|a| format!("Authorization: {a}\r\n")).unwrap_or_default();
@@ -257,7 +258,14 @@ impl Registry {
         let read = s.read_to_end(&mut reply);
         // A reset after the status line arrived (Windows, os error 10054) is still that answer;
         // no status is a failure that shows what the registry itself saw.
-        reply_status(&reply).unwrap_or_else(|| panic!("the registry answers in time: GET {path}: {read:?}, {} bytes; the registry's log: {:?}", reply.len(), self.log()))
+        let status = reply_status(&reply).unwrap_or_else(|| panic!("the registry answers in time: GET {path}: {read:?}, {} bytes; the registry's log: {:?}", reply.len(), self.log()));
+        // The registry logs after its reply is out: wait for that line, so `log()` holds this request.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.log.lock().unwrap().len() <= logged {
+            assert!(Instant::now() < deadline, "the registry never logged GET {path}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        status
     }
 }
 
