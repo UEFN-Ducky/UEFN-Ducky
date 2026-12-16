@@ -104,7 +104,8 @@ def test_launcher_is_optional_no_named_file_entry():
 def test_close_kills_the_launcher_with_the_app_and_bridge():
     kill = next(l for l in ISS.splitlines() if "taskkill.exe" in l)
     # Ducky-Backend.exe: an old backend left running kept the old tool server for an hour
-    for name in ("UEFN-Ducky.exe", "UEFN-Ducky-Bridge.exe", "Ducky-Launcher.exe", "Ducky-Backend.exe"):
+    # Ducky-Sandbox-Exec.exe: a sandbox terminal's walls helper, run from the app folder
+    for name in ("UEFN-Ducky.exe", "UEFN-Ducky-Bridge.exe", "Ducky-Launcher.exe", "Ducky-Backend.exe", "Ducky-Sandbox-Exec.exe"):
         assert f"/IM {name}" in kill
     assert "/T" not in kill.split("'")[3]  # never the process tree: Setup is Ducky's child
 

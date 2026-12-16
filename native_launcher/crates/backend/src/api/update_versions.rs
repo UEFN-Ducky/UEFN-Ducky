@@ -35,8 +35,16 @@ const MAX_UNREADY_STARTS: i64 = 2;
 /// The programs an app folder runs; a running one keeps the folder from being swapped.
 /// Both layouts: `UEFN-Ducky.exe` is the Python app (older) or the launcher, with the Python
 /// app in `host/` (newer); `Ducky-Launcher.exe` is the window (older) or its old name.
-const EXE_NAMES: [&str; 6] =
-    [APP_EXE, "UEFN-Ducky-Bridge.exe", "Ducky-Launcher.exe", "Ducky-Backend.exe", "host/UEFN-Ducky.exe", "host/UEFN-Ducky-Bridge.exe"];
+/// `Ducky-Sandbox-Exec.exe` is the walls helper an open sandbox terminal runs.
+const EXE_NAMES: [&str; 7] = [
+    APP_EXE,
+    "UEFN-Ducky-Bridge.exe",
+    "Ducky-Launcher.exe",
+    "Ducky-Backend.exe",
+    crate::sandbox::walls::CONSOLE_HELPER,
+    "host/UEFN-Ducky.exe",
+    "host/UEFN-Ducky-Bridge.exe",
+];
 
 /// `parse_version`: `major.minor.patch`, nothing else.
 pub fn parse_version(text: &str) -> Option<(u64, u64, u64)> {

@@ -364,6 +364,11 @@ LAUNCHER_EXE = "Ducky-Launcher.exe"
 # Ducky-Backend.exe so the 55 MB launcher ships once (three copies broke the Store's update
 # pack limit in 1.2.543). Both names hand their start to the root's UEFN-Ducky.exe.
 FORWARD_EXE = "Ducky-Forward.exe"
+# The walls helper for sandbox terminals (crates/backend console_main.rs): a console program,
+# because Windows connects only a console program to a terminal's pseudo console. Without it
+# beside UEFN-Ducky.exe the windowless launcher is the helper and every walled terminal (so
+# every plain sandbox_run) ends at once with exit 125 and no words.
+SANDBOX_EXEC_EXE = "Ducky-Sandbox-Exec.exe"
 # webview2-com-sys links this at load time: the launcher cannot even print --version without it.
 LAUNCHER_DLL = "WebView2Loader.dll"
 
@@ -457,7 +462,7 @@ def build_launcher(
     digest = launcher_source_hash(src, app_version)
     cached = cache_root / digest / LAUNCHER_EXE
     # An entry without the dll or the forwarder (made before they were cached) is a miss.
-    if cached.is_file() and all((cached.parent / name).is_file() for name in (LAUNCHER_DLL, FORWARD_EXE)):
+    if cached.is_file() and all((cached.parent / name).is_file() for name in (LAUNCHER_DLL, FORWARD_EXE, SANDBOX_EXEC_EXE)):
         print(f"{LAUNCHER_EXE}: cache hit {digest} ({cached})")
         return cached
     cargo = cargo or shutil.which("cargo")
@@ -485,9 +490,12 @@ def build_launcher(
     forward = target_dir / LAUNCHER_PROFILE / FORWARD_EXE
     if not forward.is_file():
         raise launcher_missing(f"cargo built no {FORWARD_EXE}")
+    sandbox_exec = target_dir / LAUNCHER_PROFILE / SANDBOX_EXEC_EXE
+    if not sandbox_exec.is_file():
+        raise launcher_missing(f"cargo built no {SANDBOX_EXEC_EXE}")
     cached.parent.mkdir(parents=True, exist_ok=True)
-    # The dll and the forwarder first: the EXE landing is what makes the entry a hit.
-    for source, dest in ((dll, cached.parent / LAUNCHER_DLL), (forward, cached.parent / FORWARD_EXE), (built, cached)):
+    # The dll, the forwarder and the helper first: the EXE landing is what makes the entry a hit.
+    for source, dest in ((dll, cached.parent / LAUNCHER_DLL), (forward, cached.parent / FORWARD_EXE), (sandbox_exec, cached.parent / SANDBOX_EXEC_EXE), (built, cached)):
         tmp = dest.with_name(dest.name + ".tmp")
         shutil.copy2(source, tmp)
         os.replace(tmp, dest)
@@ -507,11 +515,16 @@ def place_launcher(launcher: Path | None, app_dir: Path, window: str = "") -> Pa
     if not dll.is_file():
         raise launcher_missing(f"{dll} missing")
     forward = launcher.parent / FORWARD_EXE
-    if window and window != LAUNCHER_EXE and not forward.is_file():
-        raise launcher_missing(f"{forward} missing")
+    sandbox_exec = launcher.parent / SANDBOX_EXEC_EXE
+    if window and window != LAUNCHER_EXE:
+        for needed in (forward, sandbox_exec):
+            if not needed.is_file():
+                raise launcher_missing(f"{needed} missing")
     shutil.copy2(dll, app_dir / LAUNCHER_DLL)
     if window and window != LAUNCHER_EXE:
         shutil.copy2(launcher, app_dir / window)
+        # Beside the window's EXE: the walls look for it next to their own program.
+        shutil.copy2(sandbox_exec, app_dir / SANDBOX_EXEC_EXE)
         for name in (LAUNCHER_EXE, BACKEND_EXE):
             shutil.copy2(forward, app_dir / name)
         # host\UEFN-Ducky-Bridge.exe was a second 37 MB copy of the Python app that only handed

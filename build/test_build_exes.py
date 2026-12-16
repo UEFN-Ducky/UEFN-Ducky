@@ -149,11 +149,12 @@ def _launcher_src(tmp_path: Path) -> Path:
 
 
 class _FakeCargo:
-    def __init__(self, rc: int = 0, dll: bool = True) -> None:
+    def __init__(self, rc: int = 0, dll: bool = True, sandbox_exec: bool = True) -> None:
         self.calls: list[list[str]] = []
         self.envs: list[dict | None] = []
         self.rc = rc
         self.dll = dll
+        self.sandbox_exec = sandbox_exec
 
     def __call__(self, cmd, cwd=None, env=None):
         self.calls.append(list(cmd))
@@ -164,6 +165,8 @@ class _FakeCargo:
             (target / profile).mkdir(parents=True, exist_ok=True)
             (target / profile / be.LAUNCHER_EXE).write_bytes(b"MZ launcher")
             (target / profile / be.FORWARD_EXE).write_bytes(b"MZ forward")
+            if self.sandbox_exec:
+                (target / profile / be.SANDBOX_EXEC_EXE).write_bytes(b"MZ console helper")
             if self.dll:
                 out = target / profile / "build" / "webview2-com-sys-0123abcd" / "out"
                 for arch in ("x64", "x86", "arm64"):
@@ -330,6 +333,7 @@ def test_the_dist_runs_every_process_as_uefn_ducky(tmp_path: Path) -> None:
     exe.write_bytes(b"MZ rust")
     (exe.parent / be.LAUNCHER_DLL).write_bytes(b"MZ dll")
     (exe.parent / be.FORWARD_EXE).write_bytes(b"MZ forward")
+    (exe.parent / be.SANDBOX_EXEC_EXE).write_bytes(b"MZ console helper")
     app = tmp_path / "UEFN-Ducky-1.2.3"
     (app / be.HOST_DIR).mkdir(parents=True)
     (app / be.HOST_DIR / "UEFN-Ducky.exe").write_bytes(b"MZ python")
@@ -344,7 +348,9 @@ def test_the_dist_runs_every_process_as_uefn_ducky(tmp_path: Path) -> None:
     forwarders = [app / "Ducky-Launcher.exe", app / be.BACKEND_EXE, app / be.HOST_DIR / "UEFN-Ducky-Bridge.exe"]
     assert [p.read_bytes() for p in forwarders] == [b"MZ forward"] * 3
     assert (app / be.HOST_DIR / "UEFN-Ducky.exe").read_bytes() == b"MZ python"
-    assert sorted(p.name for p in app.iterdir()) == sorted([be.BACKEND_EXE, "Ducky-Launcher.exe", "UEFN-Ducky.exe", "WebView2Loader.dll", "host"])
+    # The walls helper for sandbox terminals sits beside UEFN-Ducky.exe, where the walls look.
+    assert (app / "Ducky-Sandbox-Exec.exe").read_bytes() == b"MZ console helper"
+    assert sorted(p.name for p in app.iterdir()) == sorted([be.BACKEND_EXE, "Ducky-Launcher.exe", "Ducky-Sandbox-Exec.exe", "UEFN-Ducky.exe", "WebView2Loader.dll", "host"])
     if sys.platform == "win32":
         assert be.BACKEND_EXE == "Ducky-Backend.exe"  # the name IDE configs and installer checks use
     text = Path(be.__file__).read_text(encoding="utf-8")
@@ -370,7 +376,7 @@ def test_cache_holds_the_x64_dll_next_to_the_exe(tmp_path: Path, monkeypatch) ->
     src = _launcher_src(tmp_path)
     exe = be.build_launcher(src, cache_root=tmp_path / "cache", cargo="cargo", run=_FakeCargo())
     assert (exe.parent / "WebView2Loader.dll").read_bytes() == b"MZ loader x64"
-    assert sorted(p.name for p in exe.parent.iterdir()) == ["Ducky-Forward.exe", "Ducky-Launcher.exe", "WebView2Loader.dll"]
+    assert sorted(p.name for p in exe.parent.iterdir()) == ["Ducky-Forward.exe", "Ducky-Launcher.exe", "Ducky-Sandbox-Exec.exe", "WebView2Loader.dll"]
 
 
 def test_a_window_name_without_the_forwarder_fails_the_build(tmp_path: Path) -> None:
@@ -382,6 +388,34 @@ def test_a_window_name_without_the_forwarder_fails_the_build(tmp_path: Path) -> 
     app.mkdir()
     assert be.FORWARD_EXE in _fails(be.place_launcher, exe, app, "UEFN-Ducky.exe")
     assert list(app.iterdir()) == []
+
+
+def test_a_window_name_without_the_sandbox_terminal_helper_fails_the_build(tmp_path: Path) -> None:
+    # Without it every walled sandbox terminal ends at once with exit 125 (the windowless
+    # launcher gets no stdin or stdout on a pseudo console): never shipped that way.
+    exe = tmp_path / "cached" / be.LAUNCHER_EXE
+    exe.parent.mkdir()
+    exe.write_bytes(b"MZ")
+    (exe.parent / be.LAUNCHER_DLL).write_bytes(b"MZ dll")
+    (exe.parent / be.FORWARD_EXE).write_bytes(b"MZ forward")
+    app = tmp_path / "app"
+    app.mkdir()
+    assert be.SANDBOX_EXEC_EXE in _fails(be.place_launcher, exe, app, "UEFN-Ducky.exe")
+    assert list(app.iterdir()) == []
+
+
+def test_a_cargo_build_without_the_sandbox_terminal_helper_fails_the_build(tmp_path: Path) -> None:
+    src = _launcher_src(tmp_path)
+    cache = tmp_path / "cache"
+    assert be.SANDBOX_EXEC_EXE in _fails(be.build_launcher, src, cache_root=cache, cargo="cargo", run=_FakeCargo(sandbox_exec=False))
+    assert not (cache / be.launcher_source_hash(src)).exists()
+
+
+def test_the_helper_name_is_the_one_the_walls_look_for() -> None:
+    walls = (Path(be.__file__).resolve().parents[1] / "native_launcher" / "crates" / "backend" / "src" / "sandbox" / "walls.rs").read_text(encoding="utf-8")
+    assert f'pub const CONSOLE_HELPER: &str = "{be.SANDBOX_EXEC_EXE}";' in walls
+    cargo = (Path(be.__file__).resolve().parents[1] / "native_launcher" / "crates" / "backend" / "Cargo.toml").read_text(encoding="utf-8")
+    assert f'name = "{Path(be.SANDBOX_EXEC_EXE).stem}"' in cargo
 
 
 @pytest.mark.parametrize("layout", ["webview2-com-sys-0123abcd", "webview2-com-sys/0123abcd"])
