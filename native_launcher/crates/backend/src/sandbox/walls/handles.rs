@@ -62,6 +62,7 @@ mod imp {
     const F_SETFD: c_int = 2;
     pub const FD_CLOEXEC: c_int = 1;
 
+    #[allow(clippy::disallowed_methods)] // sync: the walls helper's first step, before anything async
     pub fn only_stdio() {
         // ponytail: raw syscall, not glibc's close_range() (2.34+), so older distros link.
         // 436 is close_range on every Linux arch; CLOSE_RANGE_CLOEXEC = 1 << 2 (kernel 5.11+).

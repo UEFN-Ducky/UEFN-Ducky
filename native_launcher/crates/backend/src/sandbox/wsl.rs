@@ -89,7 +89,7 @@ pub fn state_from(output: &str, exit_code: Option<i32>) -> WslState {
 fn decode(bytes: &[u8]) -> String {
     let odd_nuls = bytes.iter().skip(1).step_by(2).filter(|b| **b == 0).count();
     if bytes.len() >= 2 && odd_nuls * 2 >= bytes.len() / 2 {
-        let units: Vec<u16> = bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+        let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
         String::from_utf16_lossy(&units)
     } else {
         String::from_utf8_lossy(bytes).into_owned()

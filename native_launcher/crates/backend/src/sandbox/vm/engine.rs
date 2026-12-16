@@ -372,7 +372,7 @@ pub struct Ran {
 fn text_of(bytes: &[u8]) -> String {
     // `wsl.exe` writes UTF-16LE.
     if bytes.len() >= 2 && bytes.iter().skip(1).step_by(2).filter(|b| **b == 0).count() * 2 >= bytes.len() / 2 {
-        let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
         return String::from_utf16_lossy(&units).replace('\u{feff}', "");
     }
     String::from_utf8_lossy(bytes).into_owned()

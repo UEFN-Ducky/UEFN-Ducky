@@ -809,7 +809,7 @@ fn payload(answer: &Http) -> String {
     if !stream {
         return answer.2.clone();
     }
-    answer.2.lines().filter_map(|l| l.strip_prefix("data:")).map(str::trim).filter(|d| !d.is_empty()).last().unwrap_or_default().to_string()
+    answer.2.lines().filter_map(|l| l.strip_prefix("data:")).map(str::trim).rfind(|d| !d.is_empty()).unwrap_or_default().to_string()
 }
 
 /// A `tools/call` answer: the tool's JSON (or `{"text": ..}`), its refusal, or untested when
@@ -1559,8 +1559,8 @@ impl Drop for Live {
                 let Ok((generation, mine)) = self.owned_volumes(&chat.conv) else { break };
                 let Some(v) = mine.first() else { break };
                 let gone = self.panel("sandbox_volume_remove", json!({"volume_id": v["id"], "identity": v["identity"], "generation": generation}));
-                if gone.is_err() {
-                    eprintln!("data-live: left {} ({}): {}", v["identity"], chat.conv, gone.unwrap_err());
+                if let Err(why) = gone {
+                    eprintln!("data-live: left {} ({}): {}", v["identity"], chat.conv, why);
                     break;
                 }
             }

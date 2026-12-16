@@ -333,7 +333,7 @@ impl Drives {
 
     pub(crate) fn release_all(&self) {
         let mut state = self.lock();
-        let slots: Vec<Slot> = state.slots.drain(..).collect();
+        let slots: Vec<Slot> = std::mem::take(&mut state.slots);
         // A shared folder's letter another live Ducky also records stays for that one.
         let held = self.others_letters();
         for slot in slots {

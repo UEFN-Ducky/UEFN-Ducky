@@ -1234,7 +1234,7 @@ mod tests {
         let fake = Arc::new(Fake::default());
         let machine = ClusterMachine::with_dir(fake.clone(), scratch());
         machine.start_cluster(&owner("box-1")).await;
-        assert_eq!(machine.clusters()[0].2, true);
+        assert!(machine.clusters()[0].2);
         machine.stop().await.unwrap();
         let listed = machine.clusters();
         assert_eq!(listed, [(cluster_name(&owner("box-1")), owner("box-1"), false)]);

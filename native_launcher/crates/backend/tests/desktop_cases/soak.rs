@@ -88,7 +88,8 @@ pub fn judge(s: &[Sample], saved: &[&str]) -> Vec<Finding> {
     let (first, last) = (&s[..WARM], &s[s.len() - WARM..]);
     let pair = |f: fn(&Sample) -> u64| (med(first.iter().map(f)), med(last.iter().map(f)));
     let mut out = Vec::new();
-    let sized: [(&'static str, fn(&Sample) -> u64, u64); 2] =
+    type Measure = fn(&Sample) -> u64;
+    let sized: [(&'static str, Measure, u64); 2] =
         [("backend memory", |x| x.backend_bytes, LEAK_BYTES), ("disk", Sample::unexplained_disk, DISK_SLACK)];
     for (what, f, slack) in sized {
         let (a, b) = pair(f);
@@ -98,7 +99,7 @@ pub fn judge(s: &[Sample], saved: &[&str]) -> Vec<Finding> {
             out.push(Finding::Monotonic(what));
         }
     }
-    let counts: [(&'static str, fn(&Sample) -> u64); 3] =
+    let counts: [(&'static str, Measure); 3] =
         [("processes", |x| x.processes), ("handles", |x| x.handles), ("threads", |x| x.threads)];
     for (what, f) in counts {
         let peak = first.iter().map(f).max().unwrap_or_default();
@@ -724,7 +725,7 @@ pub fn parse_http(raw: &[u8]) -> Result<Http, String> {
     }
     let mut body = String::from_utf8_lossy(&body).into_owned();
     if header("content-type").is_some_and(|t| t.contains("event-stream")) {
-        body = body.lines().filter_map(|l| l.strip_prefix("data:")).map(str::trim).filter(|d| !d.is_empty()).last().unwrap_or_default().to_string();
+        body = body.lines().filter_map(|l| l.strip_prefix("data:")).map(str::trim).rfind(|d| !d.is_empty()).unwrap_or_default().to_string();
     }
     Ok(Http { status, session: header("mcp-session-id"), body })
 }

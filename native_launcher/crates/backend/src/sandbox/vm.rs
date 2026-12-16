@@ -2372,7 +2372,7 @@ mod tests {
 
         vm.delete(&op, &ours, &mine.name, mine.generation).unwrap();
         assert!(rmis().is_empty(), "the other owner still holds the image");
-        assert_eq!(vm.inventory().unwrap().resources, [other.clone()]);
+        assert_eq!(vm.inventory().unwrap().resources, std::slice::from_ref(&other));
         assert!(matches!(vm.delete(&op, &ours, &mine.name, mine.generation), Err(VmError::NotFound { .. })));
         vm.delete(&op, &theirs, &other.name, other.generation).unwrap();
         assert_eq!(rmis(), [["rmi", "docker.io/library/busybox:latest"]], "the last claim takes the image with it, unforced");
@@ -2392,7 +2392,7 @@ mod tests {
         // Quotes and backslashes count twice; a 16 KB argument fits; Linux and macOS are not limited here.
         assert!(fits_command_line(Os::Windows, &["\"".repeat(16_000)]).is_err());
         assert!(fits_command_line(Os::Windows, &["x".repeat(16 * 1024)]).is_ok());
-        assert!(fits_command_line(Os::Linux, &[big.clone()]).is_ok() && fits_command_line(Os::MacOs, &[big]).is_ok());
+        assert!(fits_command_line(Os::Linux, std::slice::from_ref(&big)).is_ok() && fits_command_line(Os::MacOs, &[big]).is_ok());
         // The room kept for the client's own words holds for a 240-character data root.
         let root = std::path::PathBuf::from(format!(r"C:\{}", "d".repeat(237)));
         let paths = engine::Paths { tools_root: root.join("tools"), app_data: root.clone(), lima_home: root };

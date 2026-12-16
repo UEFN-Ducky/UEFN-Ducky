@@ -181,10 +181,11 @@ fn files_holding(dir: &Path, needle: &str) -> Vec<PathBuf> {
             let (path, Ok(kind)) = (entry.path(), entry.file_type()) else { continue };
             if kind.is_dir() && depth < 12 {
                 stack.push((path, depth + 1));
-            } else if kind.is_file() && entry.metadata().is_ok_and(|m| m.len() <= 8 << 20) {
-                if std::fs::read(&path).is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle.as_bytes())) {
-                    found.push(path);
-                }
+            } else if kind.is_file()
+                && entry.metadata().is_ok_and(|m| m.len() <= 8 << 20)
+                && std::fs::read(&path).is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle.as_bytes()))
+            {
+                found.push(path);
             }
         }
     }
@@ -494,7 +495,7 @@ impl HttpReply {
         if !self.header("content-type").is_some_and(|t| t.contains("event-stream")) {
             return self.body.clone();
         }
-        self.body.lines().filter_map(|l| l.strip_prefix("data:")).map(str::trim).filter(|d| !d.is_empty()).last().unwrap_or_default().to_string()
+        self.body.lines().filter_map(|l| l.strip_prefix("data:")).map(str::trim).rfind(|d| !d.is_empty()).unwrap_or_default().to_string()
     }
 }
 
@@ -600,7 +601,7 @@ impl Chat {
 fn backend_exe() -> Result<PathBuf, String> {
     ["DUCKY_IMAGES_BACKEND", "WALLS_LIVE_BACKEND"]
         .iter()
-        .find_map(|k| std::env::var_os(k))
+        .find_map(std::env::var_os)
         .map(PathBuf::from)
         .or_else(|| option_env!("CARGO_BIN_EXE_Ducky-Backend").map(PathBuf::from))
         .filter(|p| p.is_file())
@@ -872,6 +873,7 @@ impl Ducky {
 
     /// The tab's `sandbox_image_transfer`, then the job's end through `sandbox_job_status`.
     /// Err: the request was refused before a job was made.
+    #[allow(clippy::result_large_err)] // a test helper: the whole reply is the error worth reading
     fn transfer(&self, sb: &Sandbox, mut req: Value) -> Result<Value, Reply> {
         req["chat_id"] = sb.conv.clone().into();
         req["project"] = sb.conv.clone().into();
@@ -1144,7 +1146,8 @@ fn images_archive_checksum_refuses_damage_and_unknown_format() {
 
 #[test]
 fn images_engine_calls_time_out_and_report() {
-    let (slow, quick): ((&str, &[&str]), (&str, &[&str])) = if cfg!(windows) {
+    type Call<'a> = (&'a str, &'a [&'a str]);
+    let (slow, quick): (Call, Call) = if cfg!(windows) {
         (("ping", &["-n", "30", "127.0.0.1"]), ("cmd", &["/C", "echo ready"]))
     } else {
         (("sleep", &["30"]), ("echo", &["ready"]))

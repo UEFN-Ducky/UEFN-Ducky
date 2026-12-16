@@ -197,6 +197,8 @@ mod tests {
     async fn teardown_sweeps_after_the_programs_stop() {
         let id = "teardown-sweep-order";
         let sandbox = paths::sandbox_dir(id, true).unwrap();
+        // Its box is a test box: a PC with Ducky's VM set up never answers for the test.
+        TEST_BOXES.lock().unwrap().insert(id.into());
         let answer = chat_with(None, id, Why::Clear, record_sweep).await;
         let seen: Vec<_> = SWEPT.lock().unwrap().iter().filter(|(dir, ..)| *dir == sandbox).cloned().collect();
         // Swept once, with no program of the chat left, while the folder was still there

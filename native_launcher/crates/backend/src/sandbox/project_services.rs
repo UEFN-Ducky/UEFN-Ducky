@@ -958,7 +958,7 @@ mod tests {
 
     #[test]
     fn cancelling_a_slow_pull_stops_only_that_job() {
-        let (eng, ops, ck) = setup(&[]);
+        let (eng, ops, _) = setup(&[]);
         eng.s().block = true;
         let pull = {
             let (ops, ck) = (ops.clone(), Ck { eng: eng.clone(), grants: HashSet::new(), cluster: Ok(()) });

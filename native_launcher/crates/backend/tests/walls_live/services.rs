@@ -124,7 +124,7 @@ impl HttpReply {
         if !self.header("content-type").is_some_and(|t| t.contains("event-stream")) {
             return self.body.clone();
         }
-        self.body.lines().filter_map(|l| l.strip_prefix("data:")).map(str::trim).filter(|d| !d.is_empty()).last().unwrap_or_default().to_string()
+        self.body.lines().filter_map(|l| l.strip_prefix("data:")).map(str::trim).rfind(|d| !d.is_empty()).unwrap_or_default().to_string()
     }
 }
 

@@ -630,12 +630,12 @@ mod tests {
         let data = PathBuf::from("C:/Ducky/data/vm/podman");
         assert_eq!(windows_data(&w.app_data), data);
         assert_eq!(w.engine_folders(), [data.clone(), PathBuf::from("C:/Ducky/data/vm/k8s")]);
-        assert_eq!(w.machine_disk(), [data.clone()]);
+        assert_eq!(w.machine_disk(), std::slice::from_ref(&data));
         let Step::Run { env, .. } = &plan(&w).unwrap()[0] else { panic!() };
         assert_eq!(env, &windows_machine_env(&w.app_data));
         // Compared as paths: on Windows the joined text mixes `/` and `\`.
         for (key, sub) in [("USERPROFILE", "home"), ("HOME", "home"), ("APPDATA", "appdata"), ("XDG_DATA_HOME", "data"), ("TEMP", "temp")] {
-            assert!(env.iter().any(|(k, v)| k == key && PathBuf::from(v) == data.join(sub)), "{key}");
+            assert!(env.iter().any(|(k, v)| k == key && Path::new(v) == data.join(sub)), "{key}");
         }
         assert!(env.iter().all(|(k, _)| k != "XDG_CONFIG_HOME"), "ignored on Windows");
     }

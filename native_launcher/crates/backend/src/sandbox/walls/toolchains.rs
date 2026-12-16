@@ -161,7 +161,7 @@ mod tests {
         assert!(!linux.contains(&PathBuf::from("/opt/homebrew")));
         // Only those that exist.
         let rustup = under(&p.home, ".rustup");
-        assert_eq!(toolchain_grants(Os::Linux, &[], &p, &[], &[], |x| x == rustup.as_path()), [rustup.clone()]);
+        assert_eq!(toolchain_grants(Os::Linux, &[], &p, &[], &[], |x| x == rustup.as_path()), std::slice::from_ref(&rustup));
     }
 
     #[test]
@@ -198,7 +198,7 @@ mod tests {
         if host() == Os::Windows {
             // Case does not sneak the home past the check.
             let shouty = PathBuf::from(p.home.to_string_lossy().to_uppercase());
-            assert!(!toolchain_grants(Os::Windows, &[shouty.clone()], &p, &[], &[], |_| true).contains(&shouty));
+            assert!(!toolchain_grants(Os::Windows, std::slice::from_ref(&shouty), &p, &[], &[], |_| true).contains(&shouty));
         }
     }
 
@@ -249,9 +249,9 @@ mod tests {
         assert_eq!(rustup_home(Some(PathBuf::from("rustup")), &p.home, |_| true), Some(own.clone()));
         // Granted read-only as a found toolchain: the chosen place too, never a login folder.
         let exists = |x: &Path| x == chosen.as_path();
-        assert_eq!(toolchain_grants(Os::Linux, &[], &p, &[chosen.clone()], &[], exists), [chosen]);
+        assert_eq!(toolchain_grants(Os::Linux, &[], &p, std::slice::from_ref(&chosen), &[], exists), [chosen]);
         let cargo = under(&p.home, ".cargo");
-        assert!(toolchain_grants(Os::Linux, &[], &p, &[cargo.clone()], &[], |x| x == cargo.as_path()).is_empty(), "RUSTUP_HOME=~/.cargo grants no tokens");
+        assert!(toolchain_grants(Os::Linux, &[], &p, std::slice::from_ref(&cargo), &[], |x| x == cargo.as_path()).is_empty(), "RUSTUP_HOME=~/.cargo grants no tokens");
     }
 
     #[test]

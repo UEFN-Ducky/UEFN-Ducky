@@ -30,6 +30,9 @@
 //! | `caps` | `walls_live/resources.rs` | budgets and watchdog; `caps::net` connection loops |
 //! | `speed` | `walls_live/speed.rs` | launch speed with the walls on |
 
+// A test crate on plain threads: blocking file and process calls are the point.
+#![allow(clippy::disallowed_methods)]
+
 #[path = "walls_live/can.rs"]
 mod can;
 #[path = "walls_live/support.rs"]

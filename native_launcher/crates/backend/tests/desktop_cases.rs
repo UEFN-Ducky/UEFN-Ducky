@@ -84,7 +84,7 @@ fn seed() -> Vec<Value> {
     json_file("seed/orders.json").as_array().unwrap().clone()
 }
 
-fn order<'a>(rows: &'a [Value], id: i64) -> &'a Value {
+fn order(rows: &[Value], id: i64) -> &Value {
     rows.iter().find(|r| r["id"].as_i64() == Some(id)).unwrap()
 }
 
@@ -219,7 +219,8 @@ fn fixture_preflight_refuses_each_error_and_cleans_up() {
         h.preloaded.insert("WEB_IMAGE".into(), "docker.io/nginxinc/nginx-unprivileged:1.27.3-alpine@sha256:0000".into());
         h
     };
-    let cases: Vec<(&str, Box<dyn Fn(&Run) -> Result<(), Refusal> + '_>)> = vec![
+    type Case<'a> = (&'a str, Box<dyn Fn(&Run) -> Result<(), Refusal> + 'a>);
+    let cases: Vec<Case> = vec![
         ("unsupported", Box::new(|r: &Run| preflight(&read("unsupported/compose.yaml"), r.port, &lock, platform, &ok))),
         ("occupied port", Box::new(|r: &Run| {
             let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

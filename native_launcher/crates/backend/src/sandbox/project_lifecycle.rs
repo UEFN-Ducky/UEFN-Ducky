@@ -619,11 +619,11 @@ mod tests {
 
         assert!(engine_removal(&store, &held, &[]).is_err(), "no backup: refused");
         let inside = back_up(&io, &engine_dir.0);
-        assert!(engine_removal(&store, &held, &[inside.clone()]).is_err(), "a backup inside the engine goes with it");
+        assert!(engine_removal(&store, &held, std::slice::from_ref(&inside)).is_err(), "a backup inside the engine goes with it");
         assert!(migrate(&store, &inside, &switch(), &mut mapped(), |_| Ok(()), &AtomicBool::new(false)).unwrap_err().contains("separate store"));
 
         let outside = back_up(&io, &store_dir.0);
-        engine_removal(&store, &held, &[outside.clone()]).unwrap();
+        engine_removal(&store, &held, std::slice::from_ref(&outside)).unwrap();
         // A damaged backup no longer counts.
         let archive = outside.with_file_name("b1.tar");
         let mut bytes = std::fs::read(&archive).unwrap();

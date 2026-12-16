@@ -329,6 +329,7 @@ fn host_probe(_os: Os, req: &mxc_sdk::v1::ContainerRequest) -> Result<(), String
 }
 
 #[cfg(not(target_os = "windows"))]
+#[allow(clippy::disallowed_methods)] // sync: the level probe runs on a blocking thread
 fn host_probe(os: Os, _req: &mxc_sdk::v1::ContainerRequest) -> Result<(), String> {
     // MXC's request probe is ProcessContainer-only; elsewhere it lists the backends this host
     // runs and the self-test's real launch validates the request.

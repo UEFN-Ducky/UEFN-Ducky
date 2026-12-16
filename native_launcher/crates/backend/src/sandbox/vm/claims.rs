@@ -237,13 +237,13 @@ mod tests {
 
         claims.release(&ours, &mine.name, mine.generation, rmi).unwrap();
         assert!(removed.borrow().is_empty(), "another owner still holds the image");
-        assert_eq!(claims.list().unwrap(), [other.clone()]);
+        assert_eq!(claims.list().unwrap(), std::slice::from_ref(&other));
         assert!(matches!(claims.release(&ours, &mine.name, mine.generation, rmi), Err(VmError::NotFound { .. })));
 
         // The last claim: the image is removed first, and a failed removal keeps the claim.
         let failing = |_: &str| Err(VmError::Refused { reason: "image is in use".into(), fix: "stop it".into() });
         assert!(matches!(claims.release(&theirs, &other.name, other.generation, failing), Err(VmError::Refused { .. })));
-        assert_eq!(claims.list().unwrap(), [other.clone()]);
+        assert_eq!(claims.list().unwrap(), std::slice::from_ref(&other));
         claims.release(&theirs, &other.name, other.generation, rmi).unwrap();
         assert_eq!(*removed.borrow(), ["busybox"]);
         assert!(claims.list().unwrap().is_empty());

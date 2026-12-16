@@ -101,6 +101,7 @@ enum CtrlAction {
 }
 
 /// Windows console events: CTRL_C 0, CTRL_BREAK 1, CLOSE 2, LOGOFF 5, SHUTDOWN 6.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn ctrl_action(event: u32) -> CtrlAction {
     match event {
         0 | 1 => CtrlAction::Swallow,

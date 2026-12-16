@@ -1064,7 +1064,7 @@ pub(crate) mod tests {
         let (inv, _) = watch_inventory(true);
         let c1 = limit_rows_of(&inv, "c1");
         let names: Vec<&str> = c1.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(names, vec!["ducky-c1-web".to_string(), c1_cluster()].iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(names, ["ducky-c1-web".to_string(), c1_cluster()].iter().map(String::as_str).collect::<Vec<_>>());
         assert_eq!((c1[0].kind, c1[0].container.as_deref()), (RowKind::Container, Some("ducky-c1-web")));
         assert_eq!(c1[1].kind, RowKind::Cluster);
         let c2 = limit_rows_of(&inv, "c2");

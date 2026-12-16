@@ -288,7 +288,7 @@ impl Model {
             image: env.get("image").cloned().unwrap_or_default(),
             mem: 256 << 20,
             cpus: 1_000_000_000,
-            healthy: env.get("FAIL_HEALTH").map_or(true, |v| v != "1"),
+            healthy: env.get("FAIL_HEALTH").is_none_or(|v| v != "1"),
             env,
         }
     }
@@ -641,7 +641,10 @@ pub enum Variant {
 pub fn ducky_compose(variant: Variant, vars: &BTreeMap<String, String>, probe: &str) -> Result<String, String> {
     let mut text = read("compose.yaml");
     let swap = |text: &mut String, from: &str, to: &str| match text.matches(from).count() {
-        1 => Ok(*text = text.replacen(from, to, 1)),
+        1 => {
+            *text = text.replacen(from, to, 1);
+            Ok(())
+        }
         n => Err(format!("compose.yaml holds {from:?} {n} times, expected once")),
     };
     swap(&mut text, "    profiles: [\"seed\"]\n", "    depends_on:\n      db: {condition: service_healthy}\n")?;
@@ -796,7 +799,9 @@ static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static RPC_ID: AtomicU64 = AtomicU64::new(1);
 
 /// One HTTP/1.0 exchange on 127.0.0.1 (no chunking): status, headers, body.
-fn http(port: u16, method: &str, path: &str, headers: &[(&str, String)], body: &str, limit: Duration) -> Result<(u16, Vec<(String, String)>, String), String> {
+type Exchange = (u16, Vec<(String, String)>, String);
+
+fn http(port: u16, method: &str, path: &str, headers: &[(&str, String)], body: &str, limit: Duration) -> Result<Exchange, String> {
     use std::io::{Read, Write};
     // A read that ran out of time says so, with the limit.
     let said = |e: std::io::Error| why(&e, limit, &format!("{method} {path}"));
@@ -915,7 +920,7 @@ fn rpc(port: u16, session: Option<&str>, identity: Option<&Value>, msg: &Value, 
         return Err(format!("POST /mcp: HTTP {code} {body}"));
     }
     let sse = head.iter().any(|(k, v)| k == "content-type" && v.contains("event-stream"));
-    let payload = if sse { body.lines().filter_map(|l| l.strip_prefix("data:")).map(str::trim).filter(|d| !d.is_empty()).last().unwrap_or_default().to_string() } else { body };
+    let payload = if sse { body.lines().filter_map(|l| l.strip_prefix("data:")).map(str::trim).rfind(|d| !d.is_empty()).unwrap_or_default().to_string() } else { body };
     let value = if payload.trim().is_empty() { Value::Null } else { serde_json::from_str(&payload).map_err(|e| format!("POST /mcp: {e}: {payload}"))? };
     Ok((value, head))
 }

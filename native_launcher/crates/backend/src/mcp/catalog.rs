@@ -931,7 +931,7 @@ mod sandbox_contract_tests {
             let props: BTreeSet<&str> = row["input"]["properties"].as_object().expect("properties").keys().map(String::as_str).collect();
             assert_eq!(props, BTreeSet::from(["os", "pretty"]));
             assert_eq!(row["input"]["properties"]["os"]["type"], "string");
-            assert!(row["input"]["required"].as_array().map_or(true, |r| r.is_empty()));
+            assert!(row["input"]["required"].as_array().is_none_or(|r| r.is_empty()));
         }
     }
 

@@ -339,7 +339,7 @@ mod tests {
         let (inv, _) = loaded(EngineState::Ready);
         let out = build(&inv, &sizes_now(1));
         let rows = out["sandboxes"][0]["rows"].as_array().unwrap();
-        let menu = merge_apps(apps(), chat_rows(&inv), &|c: &str| format!("Chat {c}"));
+        let menu = merge_apps(apps(), chat_rows(&inv), |c: &str| format!("Chat {c}"));
         let names = |list: &[Value]| list.iter().map(|r| r["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         assert_eq!(names(rows), names(&menu));
         let vite = rows.iter().find(|r| r["name"] == "vite").unwrap();

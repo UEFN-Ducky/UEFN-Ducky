@@ -497,7 +497,7 @@ mod tests {
 
     #[test]
     fn the_default_walls_come_from_the_wrapper() {
-        assert_eq!(mcp_session::walls() as usize, mcp_session::from_wrapper as usize);
+        assert!(std::ptr::fn_addr_eq(mcp_session::walls(), mcp_session::from_wrapper as mcp_session::Walls));
         let wrap = crate::sandbox::walls::Wrap { program: "ducky.exe".into(), args: vec!["sandbox-exec".into(), "--".into(), "server.exe".into()], env: vec![("DUCKY_WALLS_POLICY".into(), "{}".into())], ..Default::default() };
         let launch = mcp_session::Launch { program: wrap.program.clone(), args: wrap.args.clone(), env: wrap.env.clone(), ..Default::default() };
         assert_eq!(mcp_session::as_launch(Some(Ok(wrap))), Some(Ok(launch)));

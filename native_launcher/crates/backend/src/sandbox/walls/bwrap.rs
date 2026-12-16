@@ -103,8 +103,9 @@ mod tests {
     #[test]
     fn the_namespace_starter_goes_before_everything_on_mxc_s_path() {
         let dirs = |p: Option<OsString>| p.map(|p| std::env::split_paths(&p).collect::<Vec<_>>());
-        let system = Some(OsStr::new(if cfg!(windows) { "C:\\usr\\bin;C:\\bin" } else { "/usr/bin:/bin" }));
-        let rest: Vec<PathBuf> = std::env::split_paths(system.unwrap()).collect();
+        let raw = OsStr::new(if cfg!(windows) { "C:\\usr\\bin;C:\\bin" } else { "/usr/bin:/bin" });
+        let system = Some(raw);
+        let rest: Vec<PathBuf> = std::env::split_paths(raw).collect();
         let (starter, bwrap) = (Path::new("/opt/uefn-ducky"), Path::new("/app/bwrap"));
         // No starter (not installed, or not root's): the PATH is what it was before.
         assert_eq!(mxc_path(system, None, None), None);

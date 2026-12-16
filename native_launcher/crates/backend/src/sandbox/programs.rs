@@ -1323,6 +1323,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the guard serialises the letter tests; nothing it awaits takes it
     async fn the_letter_is_free_after_the_program_exits() {
         let _one = locked(&LETTER_TESTS);
         let drives = fixtures::fake_drives(&[], &['S', 'T']);

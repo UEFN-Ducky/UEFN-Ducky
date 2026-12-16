@@ -848,7 +848,7 @@ mod tests {
         let got = get(&reg, &chat("a1"), "alpine:3").unwrap();
         assert_eq!(got, Resolved { id: "sha256:a1".into(), cached: false });
         assert_eq!(reg.describe("alpine:3", &got), "docker.io/library/alpine:3 for linux/amd64 → sha256:a1");
-        assert_eq!(get(&reg, &chat("a1"), "alpine:3").unwrap().cached, true, "the second run uses the cache");
+        assert!(get(&reg, &chat("a1"), "alpine:3").unwrap().cached, "the second run uses the cache");
     }
 
     #[test]
@@ -1014,7 +1014,7 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let seen = calls.clone();
         let run: Runner = Box::new(move |args: &[String], _| {
-            let file = args.iter().position(|a| a == "--authfile").map(|i| std::fs::read_to_string(&args[i + 1]).ok()).flatten();
+            let file = args.iter().position(|a| a == "--authfile").and_then(|i| std::fs::read_to_string(&args[i + 1]).ok());
             seen.lock().unwrap().push((args.to_vec(), file));
             match (args[0].as_str(), ok) {
                 ("pull", true) => Ok((true, "abc\n".into(), String::new())),

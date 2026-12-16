@@ -681,7 +681,7 @@ impl Budgets for Model {
         let minutes = (for_.as_secs() / 60) as u32;
         let per_minute = if running || self.bug == Some(Bug::TicksWhileIdle) { 60 / every } else { 0 };
         let ticks = per_minute * minutes;
-        Ok(Observed { engine_starts_per_minute: vec![per_minute as u32; minutes as usize], engine_calls: ticks as u32, ticks: ticks as u32, backend_cpu: Duration::from_millis(5) * ticks as u32 })
+        Ok(Observed { engine_starts_per_minute: vec![per_minute; minutes as usize], engine_calls: ticks, ticks, backend_cpu: Duration::from_millis(5) * ticks })
     }
     fn deadline(&self) -> Duration {
         Duration::from_millis(50)
@@ -2095,7 +2095,7 @@ pub mod link {
             let r = self.link.call("Guards::notice", json!({})).ok()?;
             let mut texts = Vec::new();
             collect_strings(&r.value, &mut texts);
-            texts.into_iter().filter(|t| t.contains("network sockets")).last()
+            texts.into_iter().rfind(|t| t.contains("network sockets"))
         }
         fn mcp_call(&mut self, id: Id) -> String {
             match &self.progs[id as usize].0 {
@@ -2241,7 +2241,7 @@ pub mod link {
             }
             let line = container_line(&JobSpec::new(Pool::Containers, "c", 256, 512, 3));
             assert_eq!(line.matches("yes >/dev/null &").count(), 2);
-            assert!(line.contains("head -c 512m") && line.contains("timeout 120"));
+            assert!(line.contains("awk -v n=512 ") && line.contains("sleep 120"), "{line}");
             assert_eq!(normal_kind("stopped_sockets"), "stopped");
             assert_eq!(normal_kind("lowered_priority"), "lowered");
         }

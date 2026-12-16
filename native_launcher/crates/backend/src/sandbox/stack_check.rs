@@ -437,7 +437,7 @@ mod tests {
             for odd in [json!("default"), json!([]), json!(true)] {
                 let mut model = resolved(RESOLVED_NET);
                 model["networks"][net]["ipam"] = odd;
-                assert!(refused(&model, &root).starts_with(&format!("{at}")[..at.len() - 1]), "{net}");
+                assert!(refused(&model, &root).starts_with(&at.to_string()[..at.len() - 1]), "{net}");
             }
         }
         // The other network settings stay refused as before.
