@@ -378,10 +378,13 @@ pub fn job_view(job: &Job) -> Value {
     };
     let outcome = job.outcome.as_ref().map(|o| json!({"exit_code": o.exit_code, "stdout": o.stdout, "stderr": o.stderr}));
     let progress: Vec<&String> = job.progress.iter().rev().take(10).rev().collect();
+    // What the job changes: a job that failed, was cancelled or never reached the engine changed
+    // nothing (S9.23: a create that failed at once still said `["probe"]`). An uncertain one may have.
+    let changed: Vec<&String> = if matches!(phase, "failed" | "cancelled" | "interrupted") { vec![] } else { vec![&job.resource] };
     json!({
         // `state` as `agent_reads::job_status` names it, so one reader works for every job.
         "ok": true, "job_id": job.id, "phase": phase, "state": phase, "failure_code": code, "failure": failure,
-        "changed_resources": [job.resource], "recovery_hint": hint, "progress": progress, "outcome": outcome,
+        "changed_resources": changed, "recovery_hint": hint, "progress": progress, "outcome": outcome,
         "journal_error": job.journal_error,
     })
 }
@@ -538,6 +541,29 @@ mod tests {
         assert_eq!(preflight(&shop, &other_chat, &held, &rev, "rebuild", NOW).unwrap_err()["code"], "not_found");
         let other_project = Caller { chat: "chat-a".into(), project: "Q".into() };
         assert_eq!(preflight(&shop, &other_project, &held, &rev, "rebuild", NOW).unwrap_err()["code"], "not_found");
+    }
+
+    #[test]
+    fn a_job_that_failed_or_never_ran_changed_nothing() {
+        use crate::sandbox::operations::Kind;
+        let job = |state: JobState| Job {
+            id: 1,
+            key: OperationKey("agent:r".into()),
+            owner: OwnerKey::new("chat-a", "shop"),
+            resource: "probe".into(),
+            generation: Generation(0),
+            kind: Kind::Run,
+            state,
+            outcome: None,
+            progress: vec![],
+            journal_error: None,
+        };
+        for state in [JobState::Failed("VM operation not available: run".into()), JobState::Cancelled, JobState::Interrupted] {
+            assert_eq!(job_view(&job(state.clone()))["changed_resources"], json!([]), "{state:?}");
+        }
+        for state in [JobState::Queued, JobState::Running, JobState::Succeeded, JobState::Uncertain("look".into())] {
+            assert_eq!(job_view(&job(state.clone()))["changed_resources"], json!(["probe"]), "{state:?}");
+        }
     }
 
     #[test]

@@ -359,6 +359,43 @@ impl Operations {
         jobs
     }
 
+    /// Every chat's jobs, oldest first: the Sandbox tab with no chat named. A chat whose only
+    /// job failed has no row, and its job was missing from the tab.
+    pub fn list_all(&self) -> Vec<Job> {
+        let g = self.lock();
+        let mut jobs: Vec<Job> = g.jobs.values().map(Rec::snapshot).collect();
+        jobs.sort_by_key(|j| j.id);
+        jobs
+    }
+
+    /// Work Ducky does itself rather than the engine (the tab's container create), journaled
+    /// like a run so `list`, `status` and the tab's jobs strip show it. Answers the job at
+    /// once, running; `work` runs on its own thread and its error is the job's failure.
+    /// `req.key` must be new for every call: nothing replays `work` after a backend exit.
+    // ponytail: no slot or cancel; the tab's create is one container, add both if it grows.
+    pub fn spawn_local(&'static self, req: Request, work: impl FnOnce() -> Result<(), String> + Send + 'static) -> Result<Job, OpError> {
+        let id = match self.admit(req)? {
+            Admitted::Existing(job) => return Ok(job),
+            Admitted::Go(id) => id,
+        };
+        let job = {
+            let mut g = self.lock();
+            let rec = g.jobs.get_mut(&id).expect("admitted");
+            rec.state = JobState::Running;
+            self.write(rec);
+            rec.snapshot()
+        };
+        std::thread::spawn(move || {
+            let state = match std::panic::catch_unwind(AssertUnwindSafe(work)) {
+                Ok(Ok(())) => JobState::Succeeded,
+                Ok(Err(why)) => JobState::Failed(scrub(&why)),
+                Err(_) => JobState::Failed("the work stopped unexpectedly".into()),
+            };
+            self.finish(self.lock(), id, state, None);
+        });
+        Ok(job)
+    }
+
     /// Stop the owner's job: a queued one never reaches the engine; a running one is
     /// cancelled in the engine by its own key, so no other job is touched.
     pub fn cancel(&self, id: u64, owner: &OwnerKey) -> Result<Job, OpError> {
@@ -841,6 +878,33 @@ mod tests {
         let g = ops.lock();
         assert_eq!(g.heavy, 0);
         assert!(g.busy.is_empty());
+    }
+
+    #[test]
+    fn local_work_is_a_job_that_answers_at_once_and_keeps_its_failure() {
+        let engine = TestEngine::with(|_| {});
+        let journal = Arc::new(MemJournal::default());
+        let ops: &'static Operations = Box::leak(Box::new(Operations::open(engine.clone(), journal.clone(), 2)));
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let job = ops
+            .spawn_local(run_req("tab-1", "web"), move || {
+                let _ = wait.recv();
+                Err("port 8080 is in use".into())
+            })
+            .unwrap();
+        assert_eq!(job.state, JobState::Running, "answered before the work ends");
+        assert_eq!(ops.list_all().iter().map(|j| j.id).collect::<Vec<_>>(), [job.id]);
+        go.send(()).unwrap();
+        let done = loop {
+            let now = ops.status(job.id, &job.owner).unwrap();
+            if now.state != JobState::Running {
+                break now;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(done.state, JobState::Failed("port 8080 is in use".into()));
+        assert_eq!(engine.s().runs, 0, "the engine never ran it");
+        assert!(journal.lines().last().unwrap().contains("failed"), "the failure is journaled");
     }
 
     #[test]

@@ -474,12 +474,13 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
                     let rows: Vec<Row> = inv.as_deref().map(|inv| inv.snapshots().into_iter().flat_map(|s| s.rows).collect()).unwrap_or_default();
                     // The one journal: the same `Operations` the agent tools read and cancel through.
                     let ops = project_services::operations();
-                    let list = |chat: &str| ops.list(chat);
+                    // `""`: the tab named no chat, so every chat's jobs.
+                    let list = |chat: &str| if chat.is_empty() { ops.list_all() } else { ops.list(chat) };
                     match name {
                         "sandbox_jobs" => jobs_answer(&args, &rows, &list),
                         "sandbox_job" => job_answer(&args, &rows, &list),
                         "sandbox_job_cancel" => cancel_job(&args, &rows, &list, |id, owner| ops.cancel(id, owner)),
-                        _ => timeline_answer(&args, &rows, &list, &stored_events),
+                        _ => timeline_answer(&args, &list, &stored_events),
                     }
                 })
                 .await
@@ -1022,10 +1023,56 @@ fn create_answer(args: &Fields) -> Value {
         Ok(dir) => dir,
         Err(error) => return refusal("invalid", error, None),
     };
-    match containers::with_live(&chat, &project, &root, |ctx| containers::saved_reply(&spec.name, containers::create(ctx, &spec))) {
-        Ok(out) => out,
-        Err(error) => refusal("disconnected", error, Some("Open the Sandbox tab's Linux setup.")),
+    let owner = crate::sandbox::vm::OwnerKey::new(chat.clone(), project.clone());
+    let name = spec.name.clone();
+    create_job(crate::sandbox::project_services::operations(), owner, &name, CREATE_WAIT, move || {
+        match containers::with_live(&chat, &project, &root, |ctx| containers::saved_reply(&spec.name, containers::create(ctx, &spec))) {
+            Ok(out) => out,
+            Err(error) => refusal("disconnected", error, Some("Open the Sandbox tab's Linux setup.")),
+        }
+    })
+}
+
+/// How long the tab's create waits before answering with its job. Its call gives up at 30 s,
+/// and a VM wake or an image pull takes minutes (S9.23: the create timed out and left no job).
+const CREATE_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// The tab's create as a job in the one journal, so the jobs strip, `sandbox_job` and the agent
+/// see it and a failure stays on the job. A refusal within `wait` (a taken port, with its
+/// suggestion) comes back as the answer itself, as before.
+fn create_job(ops: &'static crate::sandbox::operations::Operations, owner: OwnerKey, name: &str, wait: std::time::Duration, work: impl FnOnce() -> Value + Send + 'static) -> Value {
+    use crate::sandbox::operations::{Action, Request};
+    use crate::sandbox::vm::{JobSpec, OperationKey};
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    // A new key every click: the work is never replayed after an exit (`spawn_local`).
+    let request = Request {
+        key: OperationKey(format!("create/tab/{}/{name}/{nanos}", owner.chat)),
+        owner: owner.clone(),
+        resource: name.into(),
+        generation: Generation(0),
+        action: Action::Run(JobSpec { program: "container".into(), args: vec!["create".into(), name.into()], cwd: None, env: Vec::new(), timeout: std::time::Duration::from_secs(3600) }),
+        heavy: false,
+        temps: Vec::new(),
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let started = ops.spawn_local(request, move || {
+        let out = work();
+        let failed = (out["ok"] != true).then(|| out["error"].as_str().unwrap_or("The container was not created.").to_string());
+        let _ = tx.send(out);
+        failed.map_or(Ok(()), Err)
+    });
+    let job = match started {
+        Ok(job) => job,
+        Err(error) => return refusal("unknown", error.to_string(), None),
+    };
+    if let Ok(out) = rx.recv_timeout(wait) {
+        if out["ok"] != true {
+            return out;
+        }
     }
+    let job = ops.status(job.id, &owner).unwrap_or(job);
+    let page = page_job(&job, &[]);
+    json!({"ok": true, "name": name, "generation": 1, "job": page, "row_id": page["row_id"]})
 }
 
 // ── the Projects page: compose preview, apply and the service list ────────────────
@@ -1347,9 +1394,16 @@ fn page_job(job: &Job, rows: &[Row]) -> Value {
 }
 
 /// The job `job_id` names among the chats the caller may see.
-fn find_job(args: &Fields, rows: &[Row], list: JobList) -> Option<Job> {
+fn find_job(args: &Fields, list: JobList) -> Option<Job> {
     let id = pick(args, "job_id").trim().parse::<u64>().ok().or_else(|| args.get("job_id").and_then(Value::as_u64))?;
-    job_chats(args, rows).iter().flat_map(|chat| list(chat)).find(|job| job.id == id)
+    tab_jobs(args, list).into_iter().find(|job| job.id == id)
+}
+
+/// The jobs the caller may see: the asking chat's, else every chat's (`list("")`). Read from
+/// the journal, never from the rows: a chat whose only job failed has no row, so an agent's
+/// failed create and the tab's own were missing from the tab (S9.23).
+fn tab_jobs(args: &Fields, list: JobList) -> Vec<Job> {
+    list(&asking_chat(args))
 }
 
 fn no_job(args: &Fields) -> Value {
@@ -1358,7 +1412,7 @@ fn no_job(args: &Fields) -> Value {
 
 /// `sandbox_jobs(cursor, limit)`: `SandboxPage<SandboxJob>`, newest first.
 fn jobs_answer(args: &Fields, rows: &[Row], list: JobList) -> Value {
-    let mut all: Vec<Job> = job_chats(args, rows).iter().flat_map(|chat| list(chat)).collect();
+    let mut all: Vec<Job> = tab_jobs(args, list);
     all.sort_by(|a, b| b.id.cmp(&a.id));
     let from = pick(args, "cursor").parse::<usize>().unwrap_or(0).min(all.len());
     let limit = args.get("limit").and_then(Value::as_u64).map_or(100, |l| l.clamp(1, 500) as usize);
@@ -1369,7 +1423,7 @@ fn jobs_answer(args: &Fields, rows: &[Row], list: JobList) -> Value {
 
 /// `sandbox_job(job_id)`: `{job}` (VolumesPage's `VolumeJob` reads the same fields).
 fn job_answer(args: &Fields, rows: &[Row], list: JobList) -> Value {
-    match find_job(args, rows, list) {
+    match find_job(args, list) {
         Some(job) => json!({"ok": true, "job": page_job(&job, rows)}),
         None => no_job(args),
     }
@@ -1377,7 +1431,7 @@ fn job_answer(args: &Fields, rows: &[Row], list: JobList) -> Value {
 
 /// `sandbox_job_cancel(job_id)`: the owner comes from the journal, never the arguments.
 fn cancel_job(args: &Fields, rows: &[Row], list: JobList, cancel: impl FnOnce(u64, &OwnerKey) -> Result<Job, OpError>) -> Value {
-    let Some(job) = find_job(args, rows, list) else { return no_job(args) };
+    let Some(job) = find_job(args, list) else { return no_job(args) };
     match cancel(job.id, &job.owner) {
         Ok(job) => json!({"ok": true, "job": page_job(&job, rows), "cancel_requested": true}),
         Err(OpError::NotFound | OpError::NotOwner) => no_job(args),
@@ -1413,9 +1467,9 @@ fn stored_events(chat: &str, project: &str) -> Vec<crate::sandbox::events::Event
 
 /// `sandbox_timeline(job_id, filter)`: `TimelineReply`, the job's service's events oldest first.
 // ponytail: events carry no job id in production (`op_id` is unset), so the job's service stands in for it.
-fn timeline_answer(args: &Fields, rows: &[Row], list: JobList, events: &dyn Fn(&str, &str) -> Vec<crate::sandbox::events::Event>) -> Value {
+fn timeline_answer(args: &Fields, list: JobList, events: &dyn Fn(&str, &str) -> Vec<crate::sandbox::events::Event>) -> Value {
     use crate::sandbox::events::Kind;
-    let Some(job) = find_job(args, rows, list) else { return no_job(args) };
+    let Some(job) = find_job(args, list) else { return no_job(args) };
     let filter = args.get("filter").cloned().unwrap_or(Value::Null);
     let service = filter["service"].as_str().filter(|s| !s.is_empty()).unwrap_or(&job.resource).to_string();
     let since = filter["since"].as_u64().unwrap_or(0);
@@ -2932,6 +2986,41 @@ mod tests {
         assert_eq!(spec.data[0].target, "/data");
         let no_chat = create_answer(&fields(&[("spec", page)]));
         assert_eq!(no_chat["code"], "invalid", "a create without its chat starts nothing: {no_chat}");
+        assert!(body_of("create_answer").contains("create_job(crate::sandbox::project_services::operations(),"), "the tab's create is a job in the one journal");
+    }
+
+    #[test]
+    fn the_tabs_create_answers_its_job_at_once_and_a_quick_refusal_as_before() {
+        use crate::sandbox::operations::{MemJournal, Operations};
+        use std::time::{Duration, Instant};
+        let ops: &'static Operations = Box::leak(Box::new(Operations::open(Arc::new(crate::sandbox::vm::FakeEngine::ready()), Arc::new(MemJournal::default()), 1)));
+        let owner = OwnerKey::new("chat-a", "P");
+        // A wake and a pull take minutes (S9.23: the tab's call timed out at 30 s, no job left):
+        // the answer is the running job.
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let at = Instant::now();
+        let slow = create_job(ops, owner.clone(), "web", Duration::from_millis(50), move || {
+            let _ = wait.recv();
+            json!({"ok": false, "name": "web", "error": "VM operation not available: run"})
+        });
+        assert!(at.elapsed() < Duration::from_secs(5));
+        assert_eq!((&slow["ok"], &slow["job"]["state"], &slow["job"]["action"]), (&json!(true), &json!("running"), &json!("create")), "{slow}");
+        let id = slow["job"]["job_id"].as_u64().unwrap();
+        go.send(()).unwrap();
+        // Its failure stays on the job the tab polls.
+        let failed = loop {
+            let now = ops.status(id, &owner).unwrap();
+            if now.state != JobState::Running {
+                break now;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(failed.state, JobState::Failed("VM operation not available: run".into()));
+        // A refusal within the wait is the answer itself, its conflict kept for the retry button.
+        let conflict = json!({"field": "port", "value": 5432, "suggestion": 5433});
+        let taken = create_job(ops, owner.clone(), "db", Duration::from_secs(5), move || json!({"ok": false, "name": "db", "error": "Port 5432 is in use on this PC.", "conflict": conflict}));
+        assert_eq!((&taken["ok"], &taken["conflict"]["suggestion"]), (&json!(false), &json!(5433)), "{taken}");
+        assert_eq!(ops.list("chat-a").len(), 2, "both are jobs in the one journal");
     }
 
     #[test]
@@ -3112,11 +3201,14 @@ mod tests {
         }
     }
 
-    /// chat-a has jobs 1, 2, 3; chat-b has job 9.
+    /// chat-a has jobs 1, 2, 3; chat-b has job 9; chat-c (no row: its create failed) has job 5.
+    /// `""` is every chat's, as the dispatch's `ops.list_all()`.
     fn journal(chat: &str) -> Vec<Job> {
         match chat {
             "chat-a" => vec![job(1, "chat-a", "web", JobState::Succeeded), job(2, "chat-a", "db", JobState::Failed("boom".into())), job(3, "chat-a", "web", JobState::Running)],
             "chat-b" => vec![job(9, "chat-b", "api", JobState::Queued)],
+            "chat-c" => vec![job(5, "chat-c", "probe", JobState::Failed("VM operation not available: run".into()))],
+            "" => ["chat-a", "chat-b", "chat-c"].into_iter().flat_map(journal).collect(),
             _ => vec![],
         }
     }
@@ -3134,10 +3226,15 @@ mod tests {
         assert_eq!(second["items"][0]["id"], "1");
         assert_eq!(second["items"][0]["state"], "done");
         assert_eq!(second["next_cursor"], Value::Null);
-        // No chat named: every chat with a row, still newest first.
+        // No chat named: every chat's jobs, newest first; chat-c has no row (S9.23: an agent's
+        // failed create never reached the tab), and its job is listed and found.
         let all = jobs_answer(&Fields::new(), &rows, &journal);
         assert_eq!(all["items"][0]["id"], "9", "{all}");
-        assert_eq!(all["items"].as_array().unwrap().len(), 4);
+        assert_eq!(all["items"].as_array().unwrap().len(), 5);
+        let failed = job_answer(&fields(&[("job_id", json!("5"))]), &rows, &journal);
+        assert_eq!((&failed["job"]["state"], &failed["job"]["error"]), (&json!("failed"), &json!("VM operation not available: run")), "{failed}");
+        // The dispatch hands the tab every chat's jobs for `""`.
+        assert!(include_str!("panel.rs").contains("if chat.is_empty() { ops.list_all() } else { ops.list(chat) }"));
     }
 
     #[tokio::test]
@@ -3179,7 +3276,7 @@ mod tests {
         let rows = [container("web", "chat-a", "running")];
         let unknown = fields(&[("job_id", json!("99"))]);
         assert_eq!(job_answer(&unknown, &rows, &journal)["code"], "not_found");
-        assert_eq!(timeline_answer(&unknown, &rows, &journal, &|_, _| panic!("no events read for an unknown job"))["code"], "not_found");
+        assert_eq!(timeline_answer(&unknown, &journal, &|_, _| panic!("no events read for an unknown job"))["code"], "not_found");
         assert_eq!(cancel_job(&unknown, &rows, &journal, |_, _| panic!("nothing cancelled"))["code"], "not_found");
         assert_eq!(utc_ms("1970-01-02T00:00:01Z"), 86_401_000);
     }
