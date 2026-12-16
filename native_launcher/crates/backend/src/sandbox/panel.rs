@@ -944,7 +944,7 @@ fn asking_chat(args: &Fields) -> String {
 /// manifest or the VM's store. Pulls nothing.
 fn preview_answer(reg: &crate::sandbox::registry::Registry, args: &Fields) -> Value {
     use crate::sandbox::registry::Reference;
-    use crate::sandbox::vm::run_image::{unresolved_message, Resolver, Unresolved};
+    use crate::sandbox::vm::run_image::{unresolved_message, Unresolved};
     use crate::sandbox::vm::OwnerKey;
     let image = pick(args, "ref");
     if image.trim().is_empty() {
@@ -954,14 +954,18 @@ fn preview_answer(reg: &crate::sandbox::registry::Registry, args: &Fields) -> Va
     let owner = OwnerKey::new(asking_chat(args), pick(args, "project"));
     // ponytail: `image` (ImageInfo) stays null: no image inspect is on main for the panel yet.
     let mut preview = json!({"ref": image, "image": null, "cached": false, "registry": if r.is_local() { "local_only" } else { "reachable" }, "host_platform": reg.platform, "platform_ok": true, "source": r.source(), "platform": reg.platform});
-    match reg.resolve(&owner, &image) {
+    // The store only (`Registry::peek`): asking the registry pulls the image.
+    match reg.peek(&owner, &image) {
         Ok(resolved) => {
             preview["cached"] = resolved.cached.into();
             preview["describe"] = reg.describe(&image, &resolved).into();
             preview["digest"] = resolved.id.into();
         }
-        Err(why @ (Unresolved::NoGrant { .. } | Unresolved::NotCached)) => {
-            preview["registry"] = if matches!(why, Unresolved::NotCached) { "offline" } else { "needs_login" }.into();
+        Err(Unresolved::NotCached) => {
+            preview["note"] = format!("{image} isn't on this PC yet; running it pulls it.").into();
+        }
+        Err(why @ Unresolved::NoGrant { .. }) => {
+            preview["registry"] = "needs_login".into();
             preview["error"] = unresolved_message(&image, &why).into();
         }
         Err(why) => return refusal("invalid", unresolved_message(&image, &why), None),
@@ -1489,10 +1493,23 @@ fn page_build(r: &Record) -> Value {
 /// The chats' records: the asking chat's, else every chat with a row. Each record stays
 /// with the chat whose history holds it.
 fn chat_builds(args: &Fields, rows: &[Row], history: BuildHistory) -> Vec<Record> {
-    job_chats(args, rows).iter().flat_map(|chat| history(chat).records.into_iter().map(move |mut r| {
+    build_chats(args, rows, crate::sandbox::builds::chats).iter().flat_map(|chat| history(chat).records.into_iter().map(move |mut r| {
         r.chat = chat.clone();
         r
     })).collect()
+}
+
+/// Whose builds the page shows: the asking chat's; else every chat with a row and every chat
+/// with a build history (`saved`). A chat with builds but no live row (its containers gone,
+/// the VM asleep) was missing, so the page listed no build at all.
+fn build_chats(args: &Fields, rows: &[Row], saved: impl FnOnce() -> Vec<String>) -> Vec<String> {
+    let mut chats = job_chats(args, rows);
+    if asking_chat(args).is_empty() {
+        chats.extend(saved());
+        chats.sort();
+        chats.dedup();
+    }
+    chats
 }
 
 fn find_build(args: &Fields, rows: &[Row], history: BuildHistory) -> Result<Record, Value> {
@@ -2843,11 +2860,13 @@ mod tests {
 
     static PULLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-    /// A registry that offers one digest for this PC's platform and counts pulls.
+    /// A registry that offers one digest for this PC's platform and counts pulls. A manifest
+    /// read counts too: Ducky's real client (`PodmanClient::manifest`) pulls to read one.
     struct Offers;
 
     impl crate::sandbox::registry::Client for Offers {
         fn manifest(&self, _: &crate::sandbox::registry::Reference, platform: &str, _: Option<&crate::sandbox::registry::Secret>) -> Result<crate::sandbox::registry::Manifest, crate::sandbox::registry::PullError> {
+            PULLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(crate::sandbox::registry::Manifest { digest: format!("sha256:{}", "a".repeat(64)), platform: platform.into() })
         }
         fn pull(&self, _: &crate::sandbox::registry::Reference, digest: &str, _: &str, _: Option<&crate::sandbox::registry::Secret>, _: std::time::Duration) -> Result<String, crate::sandbox::registry::PullError> {
@@ -2920,10 +2939,13 @@ mod tests {
         let before = PULLS.load(std::sync::atomic::Ordering::SeqCst);
         let out = preview_answer(&test_registry(MemVault::default()), &fields(&[("ref", json!("ghcr.io/team/api:1")), ("project", json!("P"))]));
         assert_eq!(out["ok"], true, "{out}");
-        assert!(out["preview"]["digest"].as_str().unwrap().starts_with("sha256:"), "{out}");
         assert_eq!(out["preview"]["source"], crate::sandbox::registry::Reference::parse("ghcr.io/team/api:1").source());
+        // Not in the store: said so, no digest (reading one from the registry pulls).
         assert_eq!(out["preview"]["cached"], false);
+        assert!(out["preview"]["digest"].is_null(), "{out}");
+        assert!(out["preview"]["note"].as_str().unwrap().contains("isn't on this PC yet"), "{out}");
         assert_eq!(PULLS.load(std::sync::atomic::Ordering::SeqCst), before, "a preview never pulls");
+        assert!(body_of("preview_answer").contains("reg.peek(&owner, &image)") && !body_of("preview_answer").contains("reg.resolve("));
     }
 
     // ── image import and export ──
@@ -3185,6 +3207,18 @@ mod tests {
         let foreign = build_watch_answer(&fields(&[("chat_id", json!("chat-b")), ("job_id", json!("image-build-chat-a-2"))]), &rows, &build_book);
         assert_eq!(foreign["code"], "not_found", "{foreign}");
         assert!(body_of("builtin").contains("builds::history(chat)"), "the panel reads builds.rs's history");
+    }
+
+    #[test]
+    fn the_tab_lists_builds_of_chats_without_a_row() {
+        // No chat asked and no row at all (no container left, VM asleep): the saved histories still list.
+        let saved = || vec!["chat-b".to_string(), "chat-a".to_string()];
+        assert_eq!(build_chats(&fields(&[]), &[], saved), ["chat-a", "chat-b"]);
+        let rows = [container("web", "chat-a", "running")];
+        assert_eq!(build_chats(&fields(&[]), &rows, saved), ["chat-a", "chat-b"], "a chat with a row and a history once");
+        // An asking chat sees its own only.
+        assert_eq!(build_chats(&fields(&[("chat_id", json!("chat-b"))]), &rows, || panic!("no other chat read")), ["chat-b"]);
+        assert!(body_of("chat_builds").contains("build_chats(args, rows, crate::sandbox::builds::chats)"));
     }
 
     #[tokio::test]

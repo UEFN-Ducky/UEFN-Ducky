@@ -307,16 +307,33 @@ pub fn submit(ops: Arc<Operations>, request: Request, wait: Duration) -> Value {
     }
 }
 
+/// The owner keys the caller's own jobs carry: the chat in its project ([`owner`]), and the
+/// chat's own sandbox (`(chat, chat)`), the key the Sandbox tab, image runs and boxes use for
+/// a chat. A job the tab started for this chat (an image transfer) was "No such job" to the
+/// chat's own agent. Still this chat only: another chat, or this chat in another project, is not.
+fn own_key(ops: &Operations, me: &Caller, id: u64) -> Result<OwnerKey, OpError> {
+    let mine = owner(me);
+    let sandbox = OwnerKey::new(me.chat.clone(), me.chat.clone());
+    match ops.status(id, &mine) {
+        Ok(_) => Ok(mine),
+        Err(OpError::NotOwner) if sandbox != mine => ops.status(id, &sandbox).map(|_| sandbox),
+        Err(e) => Err(e),
+    }
+}
+
 /// `sandbox_job_status` for an `Operations` job.
 pub fn status(ops: &Operations, me: &Caller, id: u64) -> Value {
-    ops.status(id, &owner(me)).map(|j| job_view(&j)).unwrap_or_else(|e| op_failed(&e))
+    own_key(ops, me, id).and_then(|who| ops.status(id, &who)).map(|j| job_view(&j)).unwrap_or_else(|e| op_failed(&e))
 }
 
 /// `sandbox_job_cancel(id)`: only the caller's own job.
 /// A queued job turns `cancelled` a moment after the flag is set (its waiting thread marks
 /// it); a running one when the engine stops it, which `sandbox_job_status` then shows.
 pub fn cancel(ops: &Operations, me: &Caller, id: u64) -> Value {
-    let who = owner(me);
+    let who = match own_key(ops, me, id) {
+        Ok(who) => who,
+        Err(e) => return op_failed(&e),
+    };
     let mut job = match ops.cancel(id, &who) {
         Ok(job) => job,
         Err(e) => return op_failed(&e),
@@ -359,7 +376,8 @@ pub fn job_view(job: &Job) -> Value {
     let outcome = job.outcome.as_ref().map(|o| json!({"exit_code": o.exit_code, "stdout": o.stdout, "stderr": o.stderr}));
     let progress: Vec<&String> = job.progress.iter().rev().take(10).rev().collect();
     json!({
-        "ok": true, "job_id": job.id, "phase": phase, "failure_code": code, "failure": failure,
+        // `state` as `agent_reads::job_status` names it, so one reader works for every job.
+        "ok": true, "job_id": job.id, "phase": phase, "state": phase, "failure_code": code, "failure": failure,
         "changed_resources": [job.resource], "recovery_hint": hint, "progress": progress, "outcome": outcome,
         "journal_error": job.journal_error,
     })
@@ -542,6 +560,26 @@ mod tests {
         let second = submit(ops.clone(), asked(restart(&ops)), WAIT);
         assert_ne!(second["job_id"], job["job_id"], "a second restart after the first finished is new work");
         assert_eq!(engine.runs().len(), 3);
+    }
+
+    #[test]
+    fn a_job_the_tab_started_for_this_chat_is_its_own() {
+        let (_, _, ops, _) = setup(2);
+        // The tab's transfer: owned by the chat's own sandbox key, as `panel::service_change` makes it.
+        let mut tab = request(&me("chat-a"), "tab-transfer-1".into(), "api", 3, vec!["transfer".into(), "api".into()], true);
+        tab.owner = OwnerKey::new("chat-a", "chat-a");
+        let id = ops.start(tab).unwrap().id;
+        let read = status(&ops, &me("chat-a"), id);
+        assert_eq!((read["job_id"].as_u64(), read["state"].as_str()), (Some(id), Some("succeeded")), "{read}");
+        assert_eq!(read["state"], read["phase"], "the same word under both names");
+        assert_eq!(cancel(&ops, &me("chat-a"), id)["job_id"].as_u64(), Some(id));
+        // Never another chat's, nor this chat's job in another project.
+        assert_eq!(status(&ops, &me("chat-b"), id)["code"], "not_found");
+        let mut other = request(&me("chat-a"), "elsewhere-1".into(), "api", 3, vec!["up".into(), "api".into()], false);
+        other.owner = OwnerKey::new("chat-a", "Q");
+        let theirs = ops.start(other).unwrap().id;
+        assert_eq!(status(&ops, &me("chat-a"), theirs)["code"], "not_found");
+        assert_eq!(cancel(&ops, &me("chat-a"), theirs)["code"], "not_found");
     }
 
     #[test]

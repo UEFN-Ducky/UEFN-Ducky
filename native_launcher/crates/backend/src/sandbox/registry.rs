@@ -288,6 +288,17 @@ impl Registry {
         self.vault.remove(&grant_key(project, &format!("{registry}/{repository}"))).map_err(|why| off(&why))
     }
 
+    /// What the VM's store holds for `image`, asking no registry (the Images page's preview):
+    /// `NotCached` when it isn't there. [`Resolver::resolve`] can't serve a preview: Podman's
+    /// client reads a remote digest by pulling (`PodmanClient::manifest`), so a preview pulled.
+    pub fn peek(&self, owner: &OwnerKey, image: &str) -> Result<Resolved, Unresolved> {
+        let r = Reference::parse(image);
+        let id = self.client.cached(&r, r.digest.as_deref()).ok_or(Unresolved::NotCached)?;
+        check_pin(&r, &id)?;
+        self.authorize(owner, &id)?;
+        Ok(Resolved { id, cached: true })
+    }
+
     /// `docker.io/library/alpine:3 for linux/amd64 → sha256:…`
     pub fn describe(&self, image: &str, resolved: &Resolved) -> String {
         format!("{} for {} → {}", Reference::parse(image).source(), self.platform, resolved.id)
@@ -811,6 +822,23 @@ mod tests {
         assert_eq!((r.registry.as_str(), r.repository.as_str(), r.tag.as_deref(), r.digest.as_deref()), ("localhost:5000", "x/y", Some("2"), Some("sha256:ab")));
         assert_eq!(r.source(), "localhost:5000/x/y:2@sha256:ab");
         assert!(Reference::parse("localhost/ducky-ab/app:1").is_local());
+    }
+
+    #[test]
+    fn a_peek_reads_the_store_and_never_asks_the_registry() {
+        let fake = Fake::with(&[("docker.io/library/nginx", "sha256:n1", false), (API, "sha256:p1", true)]);
+        let vault = Arc::new(MemVault::default());
+        let reg = registry(&fake, &vault);
+        assert_eq!(reg.peek(&chat("a1"), "nginx:1"), Err(Unresolved::NotCached));
+        assert_eq!(*fake.calls.lock().unwrap(), 0, "nothing pulled, no manifest asked");
+        get(&reg, &chat("a1"), "nginx:1").unwrap();
+        let calls = *fake.calls.lock().unwrap();
+        assert_eq!(reg.peek(&chat("a1"), "nginx:1"), Ok(Resolved { id: "sha256:n1".into(), cached: true }));
+        assert_eq!(*fake.calls.lock().unwrap(), calls);
+        // A private digest in the store still needs this project's grant.
+        vault.map.lock().unwrap().insert(grant_key("A", API), Secret::new(format!("u:{CANARY}")));
+        get(&reg, &chat("a1"), &format!("{API}:1")).unwrap();
+        assert!(matches!(reg.peek(&chat("c1"), &format!("{API}:1")), Err(Unresolved::NoGrant { .. })));
     }
 
     #[test]

@@ -69,12 +69,26 @@ pub fn run_named(
     let timeout_s = args.get("timeout_s").and_then(Value::as_f64).unwrap_or(600.0).clamp(5.0, 3600.0);
     let owner = OwnerKey::new(conv_id, conv_id);
     let caps = Caps { memory_mb: caps.memory_mb.max(MIN_MEMORY_MB), ..caps };
-    let req = Request { owner: &owner, image: &image, command: &command, work, caps, timeout: Duration::from_secs_f64(timeout_s) };
+    let full = match run_name(&owner, &image, &super::builds::history(conv_id)) {
+        Ok(full) => full,
+        Err(error) => return json!({"ok": false, "image": image, "error": error}),
+    };
+    let req = Request { owner: &owner, image: &full, command: &command, work, caps, timeout: Duration::from_secs_f64(timeout_s) };
     let out = match container {
         Some(name) => run_image::run_named(engine, resolver, &req, name),
         None => run_image::run(engine, resolver, &req),
     };
     reply(&image, out)
+}
+
+/// The name a one-off run asks the registry for (`vm::names::qualify`): this chat's own
+/// built image, given as its tag (`app:current`) or in full (`ducky-<short>/app:current`, what
+/// `sandbox_image_build` answers), is its local `localhost/…` image; another chat's is refused;
+/// any other name gets its registry. "Own" = a succeeded build of that target in the chat's
+/// history. Without this the build's own name went to Docker Hub as a private image.
+pub fn run_name(owner: &OwnerKey, image: &str, hist: &super::builds::History) -> Result<String, String> {
+    let built = |name: &str| hist.records.iter().any(|r| r.target == name && r.result == "succeeded");
+    super::vm::names::qualify(owner, image, built)
 }
 
 /// The usual sandbox_run answer.
@@ -813,6 +827,33 @@ mod tests {
         assert_eq!(out["output"], "x86_64\n");
         assert_eq!(out["exit_code"], 0);
         assert!(engine.argvs()[0].contains(&"--memory=512m".to_string()));
+    }
+
+    #[test]
+    fn a_chats_built_image_runs_by_the_name_its_build_answered() {
+        use crate::sandbox::builds::{History, Record};
+        let owner = OwnerKey::new("b2e65e88-aaaa", "b2e65e88-aaaa");
+        let built = |target: &str, result: &str| Record { target: target.into(), result: result.into(), ..Record::default() };
+        let hist = History { last_id: 3, records: vec![built("ducky-b2e65e88/app:current", "succeeded"), built("ducky-b2e65e88/broken:1", "failed")] };
+        // The name `sandbox_image_build` answered, the bare tag and the local name: the chat's own image.
+        for asked in ["ducky-b2e65e88/app:current", "app:current", "localhost/ducky-b2e65e88/app:current"] {
+            assert_eq!(run_name(&owner, asked, &hist).unwrap(), "localhost/ducky-b2e65e88/app:current", "{asked}");
+        }
+        // Another chat's image, or a build that never succeeded: refused, never sent to Docker Hub.
+        for refused in ["ducky-0123abcd/app:current", "ducky-b2e65e88/broken:1", "ducky-b2e65e88/never:1"] {
+            assert!(run_name(&owner, refused, &hist).unwrap_err().contains("not one of this chat's images"), "{refused}");
+        }
+        // Public images keep their registry; a tag this chat never built is the public one.
+        assert_eq!(run_name(&owner, "alpine:3.20", &hist).unwrap(), "docker.io/library/alpine:3.20");
+        assert_eq!(run_name(&owner, "broken:1", &hist).unwrap(), "docker.io/library/broken:1");
+        assert!(body_has_run_name());
+    }
+
+    fn body_has_run_name() -> bool {
+        let source = include_str!("containers.rs");
+        let body = &source[source.find("pub fn run_named(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        body.find("run_name(&owner, &image, &super::builds::history(conv_id))").unwrap() < body.find("run_image::run_named(").unwrap()
     }
 
     #[test]

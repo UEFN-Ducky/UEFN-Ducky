@@ -846,7 +846,17 @@ async fn sandbox_image_build(args: Value, who: Value) -> Value {
         let engine = super::vm::production();
         // The context and Containerfile are read by Podman's client, which packs and sends them.
         let to_box = |p: &std::path::Path| super::vm::paths::client_path(&p.to_string_lossy());
-        builds::image_build(engine.as_deref(), &agent_actions::owner(&me), &me.chat, &asked, &to_box, &bases_ok)
+        let owner = agent_actions::owner(&me);
+        // Permitted, then pulled when missing: the build itself never pulls (`--pull=never`).
+        let bases = |bases: &[String]| {
+            bases_ok(bases)?;
+            // The pull asks the engine's own Podman: wake it first, as a run does.
+            if let Some(engine) = engine.as_deref() {
+                engine.wake().map_err(|error| error.to_string())?;
+            }
+            builds::fetch_bases(super::registry::shared(), &owner, bases, &builds::history(&me.chat))
+        };
+        builds::image_build(engine.as_deref(), &owner, &me.chat, &asked, &to_box, &bases)
     })
     .await;
     reply(&args, &finished(out))

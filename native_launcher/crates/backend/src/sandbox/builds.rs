@@ -340,6 +340,20 @@ pub fn history_path(conv_id: &str) -> Result<PathBuf, String> {
     Ok(crate::app_data_dir().join("sandbox-builds").join(format!("{}.json", paths::valid_conv(conv_id)?)))
 }
 
+/// Every chat with a build history on this PC (the Builds page with no chat asked).
+pub fn chats() -> Vec<String> {
+    let dir = crate::app_data_dir().join("sandbox-builds");
+    let mut out: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.strip_suffix(".json").map(String::from))
+        .filter(|chat| paths::valid_conv(chat).is_ok())
+        .collect();
+    out.sort();
+    out
+}
+
 /// The chat's build history (empty when it has none or the file is unreadable).
 pub fn history(conv_id: &str) -> History {
     history_path(conv_id).ok().and_then(|path| std::fs::read(path).ok()).and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
@@ -428,6 +442,27 @@ pub fn cancel(engine: &dyn Engine, conv_id: &str, id: u64) -> Result<(), String>
     let hist = history(conv_id);
     let record = hist.records.iter().find(|r| r.id == id && r.result == "running").ok_or_else(|| format!("No running build {id} in this chat."))?;
     vm_build::cancel(engine, &OperationKey(record.job.clone()))
+}
+
+/// How long the pull of one missing base may take.
+pub const BASE_PULL_TIMEOUT: Duration = Duration::from_secs(900);
+
+/// Every `FROM` base the VM doesn't have yet is pulled before the build, through the same
+/// registry port (`resolver`, S7.18) and grants as a run's pull: `podman build --pull=never`
+/// never fetches, so a fresh store failed every build with "image not known". Each base is
+/// named as a run names it (`containers::run_name`): this chat's own build stays local,
+/// another chat's is refused. A base built from an argument (`$BASE`) is the builder's.
+pub fn fetch_bases(resolver: &dyn super::vm::run_image::Resolver, owner: &OwnerKey, bases: &[String], hist: &History) -> Result<(), String> {
+    use super::vm::run_image::unresolved_message;
+    for base in bases.iter().filter(|base| !base.contains('$')) {
+        let full = super::containers::run_name(owner, base, hist)?;
+        let failed = |why| format!("The base image can't be used: {}", unresolved_message(base, &why));
+        let resolved = resolver.resolve(owner, &full).map_err(failed)?;
+        if !resolved.cached {
+            resolver.pull(owner, &full, &resolved, BASE_PULL_TIMEOUT).map_err(failed)?;
+        }
+    }
+    Ok(())
 }
 
 fn job_id(conv_id: &str, id: u64) -> String {
@@ -564,6 +599,47 @@ mod tests {
     }
 
     const STEPS: &str = "STEP 1/2: FROM alpine:3.20\n--> Using cache 1a2b3c4d\nSTEP 2/2: COPY . /app\n--> 2b3c4d5e\n";
+
+    /// Records what the registry port was asked; `cached` names are on the engine already.
+    struct Port {
+        cached: Vec<&'static str>,
+        asked: RefCell<Vec<String>>,
+    }
+
+    impl super::super::vm::run_image::Resolver for Port {
+        fn resolve(&self, _: &OwnerKey, image: &str) -> Result<super::super::vm::run_image::Resolved, super::super::vm::run_image::Unresolved> {
+            self.asked.borrow_mut().push(format!("resolve {image}"));
+            if image.contains("private") {
+                return Err(super::super::vm::run_image::Unresolved::NoGrant { registry: "registry.example".into() });
+            }
+            Ok(super::super::vm::run_image::Resolved { id: "sha256:1".into(), cached: self.cached.contains(&image) })
+        }
+        fn pull(&self, _: &OwnerKey, image: &str, _: &super::super::vm::run_image::Resolved, _: Duration) -> Result<(), super::super::vm::run_image::Unresolved> {
+            self.asked.borrow_mut().push(format!("pull {image}"));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_missing_base_is_pulled_first() {
+        let owner = OwnerKey::new("b2e65e88-x", "b2e65e88-x");
+        let hist = History { last_id: 1, records: vec![Record { target: "ducky-b2e65e88/base:1".into(), result: "succeeded".into(), ..Record::default() }] };
+        let port = Port { cached: vec!["localhost/ducky-b2e65e88/base:1", "docker.io/library/debian:12"], asked: RefCell::new(Vec::new()) };
+        let bases: Vec<String> = ["alpine:3.20", "debian:12", "base:1", "${BASE}"].map(String::from).into();
+        fetch_bases(&port, &owner, &bases, &hist).unwrap();
+        // Only the base the engine lacks is pulled; the chat's own image stays local; `$` is the builder's.
+        assert_eq!(
+            *port.asked.borrow(),
+            ["resolve docker.io/library/alpine:3.20", "pull docker.io/library/alpine:3.20", "resolve docker.io/library/debian:12", "resolve localhost/ducky-b2e65e88/base:1"]
+        );
+        // Same rules as a run: another chat's image and a private one without a grant are refused.
+        assert!(fetch_bases(&port, &owner, &["ducky-0123abcd/base:1".into()], &hist).unwrap_err().contains("not one of this chat's images"));
+        assert!(fetch_bases(&port, &owner, &["registry.example/private/x:1".into()], &hist).unwrap_err().contains("is private"));
+        // The tool permits, then fetches, before the `--pull=never` build.
+        let tool = include_str!("tools.rs");
+        let tool = &tool[tool.find("async fn sandbox_image_build(").unwrap()..];
+        assert!(tool.find("bases_ok(bases)?").unwrap() < tool.find("builds::fetch_bases(super::registry::shared(), &owner, bases").unwrap());
+    }
 
     #[test]
     fn a_built_image_is_named_after_its_chat() {
