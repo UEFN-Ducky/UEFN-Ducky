@@ -36,6 +36,11 @@ pub const BACKOFF_MAX_MS: u64 = 30_000;
 
 /// A tab read counts as someone watching for this long.
 pub const VIEW_MS: u64 = 15_000;
+/// Timer ticks that asked the engine (`ducky_health`'s `sampler_ticks`) and the engine
+/// listings themselves (`engine_calls`): counters only, for the idle check.
+pub static SAMPLER_TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static ENGINE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The timer loop ticks about this often while watched.
 pub const LOOP_PACE_MS: u64 = 1_000;
 
@@ -512,6 +517,7 @@ impl Inventory {
         s.shelves.get_mut(kind)?.busy = true;
         drop(s);
 
+        ENGINE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let answer = self.probe.list(kind);
         let now = (self.clock)();
 
@@ -694,6 +700,7 @@ impl Inventory {
         if due.is_empty() {
             return 0;
         }
+        SAMPLER_TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let engine = self.probe.state();
         self.set_engine(engine.clone());
         if !awake(&engine) {
@@ -792,6 +799,20 @@ pub(crate) mod tests {
             assert_eq!(probe.calls(), KINDS.len(), "one call per kind for {n} rows");
             assert!(inv.snapshot("service").unwrap().live);
         }
+    }
+
+    #[test]
+    fn a_tick_moves_the_health_counters() {
+        let (inv, _probe, _) = setup(EngineState::Ready, 3);
+        let read = || (SAMPLER_TICKS.load(Ordering::SeqCst), ENGINE_CALLS.load(Ordering::SeqCst));
+        let (ticks, calls) = read();
+        assert_eq!(inv.tick(), 0, "nobody watches: no engine call");
+        let _v = inv.watch();
+        assert_eq!(inv.tick(), KINDS.len());
+        // Other tests tick too (the counters are the process's): at least ours moved.
+        let (ticks_after, calls_after) = read();
+        assert!(ticks_after > ticks, "sampler_ticks");
+        assert!(calls_after >= calls + KINDS.len() as u64, "engine_calls");
     }
 
     /// A test inventory whose loop ticks every 5 ms of real time (the fake clock stays put).

@@ -22,7 +22,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -284,6 +284,7 @@ pub async fn run(host: Arc<dyn Host>, memory_every: Duration, sockets_every: Dur
         if rows.is_empty() {
             break;
         }
+        TICKS.fetch_add(1, Ordering::Relaxed);
         if memory_look {
             memory_tick(&host, &mut dog, &rows, n).await;
             n = n.wrapping_add(1);
@@ -313,6 +314,7 @@ async fn socket_look(host: &Arc<dyn Host>, dog: &mut Watchdog, rows: &[Watched])
         tracing::error!(row = %name, held, cap = programs::SOCKET_CAP, "watchdog: a sandbox row holds too many sockets (a connection loop)");
         remember(&name, &said);
         host.stopped_for_sockets(row, held);
+        STOPS.fetch_add(1, Ordering::Relaxed);
         host.stop(row, &said);
     }
 }
@@ -332,6 +334,7 @@ async fn memory_tick(host: &Arc<dyn Host>, dog: &mut Watchdog, rows: &[Watched],
                 let said = sentence(why);
                 tracing::warn!(row = %name, "watchdog: {said}");
                 remember(name, &said);
+                STOPS.fetch_add(1, Ordering::Relaxed);
                 host.stop(row, &said);
             }
             Action::LowPriority(_) => host.lower(row),
@@ -341,6 +344,24 @@ async fn memory_tick(host: &Arc<dyn Host>, dog: &mut Watchdog, rows: &[Watched],
 
 static HOST: OnceLock<Arc<dyn Host>> = OnceLock::new();
 static RUNNING: AtomicBool = AtomicBool::new(false);
+/// Looks taken and rows stopped since start: counters only, for `ducky_health`.
+static TICKS: AtomicU64 = AtomicU64::new(0);
+static STOPS: AtomicU64 = AtomicU64::new(0);
+
+/// `ducky_health`'s `watchdog`: `"off"` only when a row needs watching and no loop runs
+/// (the idle check's failure); else whether it runs, with its counters.
+pub fn health() -> serde_json::Value {
+    let on = RUNNING.load(Ordering::SeqCst);
+    let needed = || HOST.get().is_some_and(|host| !watched(&**host).is_empty());
+    health_of(on, !on && needed(), TICKS.load(Ordering::SeqCst), STOPS.load(Ordering::SeqCst))
+}
+
+fn health_of(on: bool, off_but_needed: bool, ticks: u64, stops: u64) -> serde_json::Value {
+    if off_but_needed {
+        return json!("off");
+    }
+    json!({"on": on, "ticks": ticks, "stops": stops})
+}
 
 /// The wiring hands its host in once; until then [`wake`] does nothing.
 pub fn connect(host: Arc<dyn Host>) {
@@ -609,6 +630,17 @@ pub fn live_snapshot(targets: &[Target], with_containers: bool, budget: Option<B
 mod tests {
     use super::*;
     use crate::sandbox::stats::tests::{p as stats_p, set as stats_set, Fake as StatsPc};
+
+    #[test]
+    fn health_says_off_only_when_a_row_needs_the_loop() {
+        assert_eq!(health_of(false, true, 7, 1), json!("off"));
+        assert_eq!(health_of(true, false, 7, 1), json!({"on": true, "ticks": 7, "stops": 1}));
+        assert_eq!(health_of(false, false, 0, 0), json!({"on": false, "ticks": 0, "stops": 0}), "nothing to watch: not off");
+        // A look moves `ticks` (the counter is the process's; other tests may move it too).
+        let before = TICKS.load(Ordering::SeqCst);
+        TICKS.fetch_add(1, Ordering::SeqCst);
+        assert!(health_of(true, false, TICKS.load(Ordering::SeqCst), 0)["ticks"].as_u64().unwrap() > before);
+    }
     use crate::sandbox::stats::{Meter, Range};
 
     const NONE: Budget = Budget { memory_mb: 0, cpus: 0 };

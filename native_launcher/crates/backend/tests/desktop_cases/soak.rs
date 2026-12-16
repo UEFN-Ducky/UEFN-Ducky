@@ -1069,7 +1069,8 @@ pub fn find_key<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
 }
 
 /// The idle check's event sources and the key in Ducky's health answer that carries each
-/// (`sandbox_vm` is `vm::idle::health_snapshot`; the others are not exposed on main yet).
+/// (all four under `ducky_health`'s `sandbox_idle`: `sandbox_vm` is `vm::idle::health_snapshot`,
+/// the counters are the inventory's and the watchdog's).
 pub const SOURCES: &[(&str, &str)] = &[("VM state", "sandbox_vm"), ("background sampling", "sampler_ticks"), ("engine calls", "engine_calls"), ("watchdog", "watchdog")];
 
 /// Sources the health answer does not carry: named in the result, never passed.

@@ -926,9 +926,23 @@ async fn snapshot(api: Arc<Api>, args: Fields) -> Result<Value, String> {
             Err(failed) => json!({"error": failed}),
         };
     }
+    out["sandbox_idle"] = tokio::task::spawn_blocking(|| sandbox_idle(crate::sandbox::vm::idle::health_snapshot())).await.unwrap_or(Value::Null);
     let found = findings::findings(&out, now());
     out["findings"] = found.into();
     Ok(out)
+}
+
+/// The idle check's sources: the VM's state (`sandbox_vm`, which starts nothing) and the
+/// sandbox counters (`sampler_ticks`, `engine_calls`, `watchdog`). Reading them is all.
+fn sandbox_idle(vm: Value) -> Value {
+    use crate::sandbox::inventory::{ENGINE_CALLS, SAMPLER_TICKS};
+    use std::sync::atomic::Ordering::SeqCst;
+    json!({
+        "sandbox_vm": vm,
+        "sampler_ticks": SAMPLER_TICKS.load(SeqCst),
+        "engine_calls": ENGINE_CALLS.load(SeqCst),
+        "watchdog": crate::sandbox::watchdog::health(),
+    })
 }
 
 // ----------------------------------------------------------------------- self-care
@@ -1202,6 +1216,23 @@ pub fn check(what: &str, body: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_idle_sources_are_in_the_snapshot_and_move_with_their_counters() {
+        use crate::sandbox::inventory::{ENGINE_CALLS, SAMPLER_TICKS};
+        use std::sync::atomic::Ordering::SeqCst;
+        let before = sandbox_idle(json!({"state": "stopped"}));
+        for key in ["sandbox_vm", "sampler_ticks", "engine_calls", "watchdog"] {
+            assert!(before.get(key).is_some(), "{key}: {before}");
+        }
+        assert_eq!(before["sandbox_vm"]["state"], "stopped");
+        SAMPLER_TICKS.fetch_add(1, SeqCst);
+        ENGINE_CALLS.fetch_add(2, SeqCst);
+        let after = sandbox_idle(Value::Null);
+        let n = |v: &Value, k: &str| v[k].as_u64().unwrap();
+        assert!(n(&after, "sampler_ticks") > n(&before, "sampler_ticks"));
+        assert!(n(&after, "engine_calls") >= n(&before, "engine_calls") + 2);
+    }
 
     fn args(words: &[&str]) -> Vec<String> {
         words.iter().map(|word| word.to_string()).collect()
