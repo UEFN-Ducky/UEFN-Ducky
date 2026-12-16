@@ -71,6 +71,29 @@ pub fn find(name: &str) -> Option<&'static Route> {
     TABLE.iter().find(|route| route.name == name)
 }
 
+/// A listed agent tool by its short name (`inventory` for `sandbox_inventory`), for a caller
+/// that sends every `sandbox_*` tool here: the bridge's tool server (`sandbox_tools.py`
+/// `_forward`). The Rust tool itself answers, with the call's chat as its caller, so its own
+/// scope checks, Allow cards and "not in this version" sentences hold. `None`: no such tool.
+/// Without it the 14 tools beyond [`TABLE`] answered `unknown sandbox call` there (S9.23).
+pub async fn agent_tool(name: &str, args: &Fields) -> Option<Value> {
+    let run = *super::tools::tools().get(format!("sandbox_{name}").as_str())?;
+    let mut args = args.clone();
+    // The chat is the caller's, never an argument (`changer` refuses a `conv_id` argument).
+    let conv = args.remove("conv_id").unwrap_or(Value::Null);
+    Some(plain(run(Value::Object(args), json!({"conv_id": conv})).await))
+}
+
+/// An agent tool's MCP text answer as the object `sandbox_call` callers read.
+fn plain(out: Value) -> Value {
+    let said = out["content"][0]["text"].as_str().unwrap_or_default();
+    match serde_json::from_str::<Value>(said) {
+        Ok(value) if value.is_object() => value,
+        _ if out["isError"] == true => fail(said.to_string()),
+        _ => json!({"ok": true, "result": said}),
+    }
+}
+
 /// One call for a chat whose id is already checked.
 pub async fn route(api: &Arc<Api>, name: &str, conv_id: &str, args: &Fields) -> Value {
     match find(name) {
@@ -286,11 +309,50 @@ mod tests {
     #[tokio::test]
     async fn an_unregistered_call_is_refused_by_name() {
         let api = api();
-        let out = route(&api, "image_build", "chat-dispatch", &Fields::new()).await;
-        assert_eq!(out, json!({"ok": false, "error": "unknown sandbox call 'image_build'"}));
+        let out = route(&api, "nope", "chat-dispatch", &Fields::new()).await;
+        assert_eq!(out, json!({"ok": false, "error": "unknown sandbox call 'nope'"}));
         // `call` refuses it before the chat check or pruning.
-        let out = super::super::call(&api, "image_build", &Fields::new()).await;
-        assert_eq!(out["error"], "unknown sandbox call 'image_build'");
+        let out = super::super::call(&api, "nope", &Fields::new()).await;
+        assert_eq!(out["error"], "unknown sandbox call 'nope'");
+    }
+
+    /// S9.23: every `sandbox_*` tool agents are listed reaches a handler by its short name,
+    /// a legacy route or the agent tool itself; none answers `unknown sandbox call`.
+    #[test]
+    fn every_listed_sandbox_tool_resolves_by_its_short_name() {
+        let agent = super::super::tools::tools();
+        let listed: Vec<&String> = crate::tools::CONTRACT.keys().filter(|n| n.starts_with("sandbox_")).collect();
+        assert!(listed.len() > TABLE.len(), "the contract lists the sandbox tools: {listed:?}");
+        for name in listed {
+            let short = &name["sandbox_".len()..];
+            assert!(find(short).is_some() || agent.contains_key(name.as_str()), "{name} has no route by '{short}'");
+        }
+        for short in ["os", "inventory", "limits", "stats", "events", "stack_up", "stack_down", "stack_logs", "inspect_service", "service_action", "project_preview", "job_status", "job_cancel", "k8s", "kube_delete"] {
+            assert!(agent.contains_key(format!("sandbox_{short}").as_str()), "sandbox_{short}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listed_tool_by_short_name_answers_through_call() {
+        let api = api();
+        let conv = format!("chat-dispatch-agent-{}", crate::api::uuid4());
+        let with_chat = Fields::from_iter([("conv_id".to_string(), json!(conv))]);
+        // A read: answered with no card (there is no window in tests, so a card would refuse).
+        let out = super::super::call(&api, "os", &with_chat).await;
+        assert_eq!(out["ok"], true, "{out}");
+        // Left out of this version: its one sentence, not `unknown sandbox call`.
+        let mut stack = with_chat.clone();
+        stack.insert("name".into(), json!("web"));
+        let out = super::super::call(&api, "stack_down", &stack).await;
+        assert_eq!((&out["ok"], &out["error"]), (&json!(false), &json!(super::super::vm::NO_STACKS)), "{out}");
+    }
+
+    #[test]
+    fn an_agent_answer_reads_as_an_object() {
+        let said = |text: &str, error: bool| json!({"content": [{"type": "text", "text": text}], "isError": error});
+        assert_eq!(plain(said(r#"{"ok":true,"os":"pc"}"#, false)), json!({"ok": true, "os": "pc"}));
+        assert_eq!(plain(said("Error executing tool x: no", true)), json!({"ok": false, "error": "Error executing tool x: no"}));
+        assert_eq!(plain(said("plain words", false)), json!({"ok": true, "result": "plain words"}));
     }
 
     #[tokio::test]

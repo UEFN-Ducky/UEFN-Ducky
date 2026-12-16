@@ -1426,6 +1426,10 @@ async fn prune_now_and_then(api: &Arc<Api>) {
 /// One sandbox call by name (`service.call`; the panel's `sandbox_call` lands here).
 pub async fn call(api: &Arc<Api>, name: &str, args: &Fields) -> Value {
     if !CALLS.contains(&name) {
+        // A listed agent tool by its short name (the bridge's tool server): it checks itself.
+        if let Some(out) = dispatch::agent_tool(name, args).await {
+            return out;
+        }
         return fail(format!("unknown sandbox call '{name}'"));
     }
     let conv_id = match paths::valid_conv(&text(args, "conv_id")) {

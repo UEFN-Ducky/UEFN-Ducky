@@ -259,7 +259,9 @@ def sandbox_clear(pretty: bool = False) -> str:
 
 
 # The scoped reads and actions (S8.46/47). The chat is always this run's (`_forward`), never an
-# argument. The Rust backend runs them itself; here they reach the window the same way.
+# argument. The Rust backend runs them itself; here they reach the window the same way, and the
+# window's own tool shows its Allow card: asking here too showed the person two cards, and a
+# read that asked here waited on a card nobody needed (S9.23).
 
 @mcp.tool()
 def sandbox_inventory(kind: Literal["all", "service", "stack", "volume", "image", "network", "cluster"] = "all",
@@ -316,9 +318,6 @@ def sandbox_container_create(revision: str, pretty: bool = False) -> str:
     runs. Asks first unless the chat allows sandbox commands. Answers a job_id at once;
     sandbox_job_status follows it, sandbox_job_cancel stops it.
     Refuses without this chat's unexpired preview revision."""
-    why = _approved("Create a service", f"From the checked preview {revision}.")
-    if why:
-        return tool_json({"ok": False, "error": why}, pretty=pretty)
     return tool_json(_forward("container_create", revision=revision), pretty=pretty)
 
 
@@ -330,9 +329,6 @@ def sandbox_service_action(name: str, action: Literal["start", "stop", "restart"
     its data. Asks first unless the chat allows sandbox commands. Answers a job_id; a repeat
     while it runs gets the same job back.
     Refuses another chat's service, and rebuild without a current preview revision."""
-    why = _approved(f"{action.capitalize()} the service {name}", f"Revision: {revision}" if revision else "Only this service.")
-    if why:
-        return tool_json({"ok": False, "error": why}, pretty=pretty)
     return tool_json(_forward("service_action", name=name, action=action, revision=revision), pretty=pretty)
 
 
@@ -356,19 +352,16 @@ def sandbox_limits(name: str = "", memory_mb: int = 0, cpus: float = 0.0, force:
     cap; force=true allows a cap below what it uses now. Asks first unless the chat allows
     sandbox commands; never in Ask or Plan mode.
     Refuses another chat's row, a cap above its budget, or below its use without force=true."""
-    why = _approved(f"Change the caps of {name}" if name else "Read the sandbox caps",
-                    f"memory_mb={memory_mb}, cpus={cpus}, force={force}" if name else "Only reads.")
+    # Reading the caps is a read: no card. The window's sandbox_limits shows none, so a change asks here.
+    why = _approved(f"Change the caps of {name}", f"memory_mb={memory_mb}, cpus={cpus}, force={force}") if name else ""
     if why:
         return tool_json({"ok": False, "error": why}, pretty=pretty)
     return tool_json(_forward("limits", name=name, memory_mb=int(memory_mb or 0), cpus=float(cpus or 0),
                               force=bool(force)), pretty=pretty)
 
 
-def _change(what: str, detail: str, call: str, pretty: bool, **args: Any) -> str:
-    """An engine change: the sandbox Allow card first, then the call."""
-    why = _approved(what, detail)
-    if why:
-        return tool_json({"ok": False, "error": why}, pretty=pretty)
+def _change(what: str, detail: str, call: str, pretty: bool, **args: Any) -> str:  # noqa: ARG001 - the card's words, kept beside each call
+    """An engine change: the window's tool shows the sandbox Allow card, then runs it."""
     return tool_json(_forward(call, **args), pretty=pretty)
 
 
