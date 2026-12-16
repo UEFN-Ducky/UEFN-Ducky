@@ -95,6 +95,23 @@ function AppIcon({ app }: { app: SandboxApp }) {
   );
 }
 
+/** What Tab reaches inside `root`, in order. */
+function focusables(root: HTMLElement): HTMLElement[] {
+  return Array.from(root.querySelectorAll<HTMLElement>("button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex='-1'])"));
+}
+
+/** Tab and Shift+Tab go round the menu instead of leaving it for the page behind. */
+export function cycleTab(e: { key: string; shiftKey: boolean; currentTarget: HTMLElement; preventDefault: () => void }): void {
+  if (e.key !== "Tab") return;
+  const all = focusables(e.currentTarget);
+  if (!all.length) return;
+  const at = all.indexOf(document.activeElement as HTMLElement);
+  if (e.shiftKey ? at <= 0 : at === all.length - 1) {
+    e.preventDefault();
+    all[e.shiftKey ? all.length - 1 : 0].focus();
+  }
+}
+
 /** Header menu of every app a sandbox built, in any chat: open, run, stop, delete. Always shown. */
 export function SandboxAppsDropdown() {
   const [apps, setApps] = useState<SandboxApp[]>([]);
@@ -122,6 +139,13 @@ export function SandboxAppsDropdown() {
     }
     wasOpen.current = open;
   }, [open]);
+  // Opening it puts focus in it (S9.23): the menu is portaled to the page's end, so focus left
+  // on Apps made Tab walk the page behind it. The search box takes it when there is one.
+  useEffect(() => {
+    const menu = menuRef.current;
+    if (!open || !menu || menu.contains(document.activeElement)) return;
+    (focusables(menu)[0] ?? menu).focus();
+  }, [open, menuPos, pop.mounted]);
 
   // Revision check: only the newest list request may set the rows, and a local change (a row
   // removed) outdates every request still in flight, so a slow poll never brings it back.
@@ -263,7 +287,7 @@ export function SandboxAppsDropdown() {
     setAnchor(id);
   };
   const menu = pop.mounted && menuPos ? (
-    <div ref={menuRef}
+    <div ref={menuRef} role="dialog" aria-label="Apps you built" tabIndex={-1} onKeyDown={(e) => cycleTab(e)}
       className={`terminal-header-menu terminal-header-menu--portaled sandbox-apps-menu no-drag menu-pop${pop.closing ? " is-closing" : ""}`}
       style={{ top: menuPos.top, left: menuPos.left, width: MENU_WIDTH, transformOrigin: popOrigin(triggerRef.current, menuPos) }}>
       <div className="sandbox-apps-head">

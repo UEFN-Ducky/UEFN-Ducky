@@ -23,6 +23,24 @@ import "./walkthrough.css";
 
 const TIP_W = 340;
 
+/** The tour's keys: Escape ends it; Tab and Shift+Tab go round the card's buttons. */
+export function tourKey(e: KeyboardEvent, card: HTMLElement | null): void {
+  if (e.key === "Escape") {
+    e.preventDefault();
+    e.stopPropagation();
+    void skipTour();
+    return;
+  }
+  if (e.key !== "Tab" || !card) return;
+  const buttons = Array.from(card.querySelectorAll<HTMLButtonElement>("button:not([disabled])"));
+  if (!buttons.length) return;
+  const at = buttons.indexOf(document.activeElement as HTMLButtonElement);
+  if (at === -1 || (e.shiftKey ? at === 0 : at === buttons.length - 1)) {
+    e.preventDefault();
+    buttons[e.shiftKey ? buttons.length - 1 : 0].focus();
+  }
+}
+
 function placeTooltip(hole: DOMRect | null, tipH: number): { x: number; y: number } {
   return placeCard(hole, TIP_W, tipH, "below");
 }
@@ -130,6 +148,19 @@ export function WalkthroughOverlay() {
     if (wasActive.current && !active) document.body.dispatchEvent(new Event("pointerdown", { bubbles: true }));
     wasActive.current = active;
   }, [active]);
+
+  // Keyboard (S9.23): Escape ends the tour; each step puts focus on its card, and Tab stays
+  // on the card's buttons (End tour, Back, Next) instead of the page behind the dim.
+  useEffect(() => {
+    if (!active) return;
+    const onKey = (e: KeyboardEvent) => tourKey(e, tipRef.current);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [active]);
+  useEffect(() => {
+    if (!active) return;
+    tipRef.current?.querySelector<HTMLButtonElement>(".walkthrough-btn-primary, .walkthrough-tooltip-actions .walkthrough-btn")?.focus();
+  }, [active, state.stepIndex]);
 
   useEffect(() => {
     if (!tipRef.current) return;

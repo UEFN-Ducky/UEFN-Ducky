@@ -222,6 +222,24 @@ it("gives focus back to the Apps button when the menu closes", async () => {
   await waitFor(() => expect(document.activeElement).toBe(trigger));
 });
 
+it("puts focus in the menu with no apps too, and Tab goes round it instead of the page behind", async () => {
+  api.sandbox_apps.mockResolvedValue({ ok: true, apps: [] });
+  render(<SandboxAppsDropdown />);
+  const trigger = await screen.findByRole("button", { name: /Apps/ });
+  fireEvent.click(trigger);
+  const menu = screen.getByRole("dialog", { name: "Apps you built" });
+  await waitFor(() => expect(menu.contains(document.activeElement)).toBe(true));
+  const open = screen.getByRole("button", { name: "Open Sandbox" });
+  open.focus();
+  // The only control: Tab and Shift+Tab stay on it.
+  expect(fireEvent.keyDown(open, { key: "Tab" })).toBe(false);
+  expect(document.activeElement).toBe(open);
+  expect(fireEvent.keyDown(open, { key: "Tab", shiftKey: true })).toBe(false);
+  expect(document.activeElement).toBe(open);
+  fireEvent.keyDown(document, { key: "Escape" });
+  await waitFor(() => expect(document.activeElement).toBe(trigger));
+});
+
 it("offers Turn on WSL when an app's sandbox needs it", async () => {
   api.sandbox_apps.mockResolvedValue({ ok: true, apps: [
     { ...app({ name: "web" }), walls: false, walls_why: "This PC needs WSL for sandboxes. Press Turn on WSL (it asks for admin, then a restart)." },

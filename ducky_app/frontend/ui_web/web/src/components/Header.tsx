@@ -24,6 +24,7 @@ import { isMacWindow, isNativeWindowChrome } from "../utils/nativeWindowChrome";
 import { requestOpenSettings } from "../navigation/openSettingsTab";
 import { requestOpenChangesTab } from "../navigation/openChangesTab";
 import { requestOpenWorkflowsTab } from "../navigation/openWorkflowsTab";
+import { requestOpenSandboxTab } from "../navigation/openSandboxTab";
 import { usePluginContributions } from "../hooks/usePluginContributions";
 import { useHeaderVisibility } from "../hooks/useHeaderVisibility";
 import { useStoreUpdateBadge } from "../hooks/useStoreUpdateBadge";
@@ -168,6 +169,7 @@ function HeaderToolIcons({
   onTerminal,
   onLedger,
   onAutomations,
+  onApps,
   showSearch,
   onDone,
 }: {
@@ -193,6 +195,8 @@ function HeaderToolIcons({
   onTerminal?: () => void;
   onLedger?: () => void;
   onAutomations?: () => void;
+  /** The Apps menu's place on a narrow header, where its button is folded away (S9.23). */
+  onApps?: () => void;
   showSearch?: boolean;
   onDone: () => void;
 }) {
@@ -223,6 +227,7 @@ function HeaderToolIcons({
       {showWorkflow && canPush ? item("Push Verse", <Icons.Upload />, onPush, compileBusy) : null}
       {item("Problems", <Icons.AlertTriangle />, onProblems)}
       {item("Terminal", <Icons.Terminal />, onTerminal)}
+      {item("Apps", <Icons.Grid />, onApps)}
       {item("Workflows", <Icons.GitBranch />, onAutomations)}
       {item("Ledger", <Icons.Diff />, onLedger)}
     </>
@@ -623,6 +628,7 @@ export function Header({
             }
             onLedger={showLedgerBtn ? () => requestOpenChangesTab() : undefined}
             onAutomations={showWorkflowsBtn ? () => requestOpenWorkflowsTab() : undefined}
+            onApps={showSandboxBtn && !isRemote() ? () => requestOpenSandboxTab() : undefined}
             showSearch={showSearch}
             onSearch={showSearch ? () => openPalette("file") : undefined}
           />

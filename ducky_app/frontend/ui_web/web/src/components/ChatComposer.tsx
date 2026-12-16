@@ -1010,10 +1010,8 @@ export const ChatComposer = memo(function ChatComposer({
                     return;
                   }
                 }
-                if (e.key === "Tab") {
-                  e.preventDefault();
-                  return;
-                }
+                // Tab and Shift+Tab move focus on (S9.23): the composer has no indent key, and
+                // swallowing Tab trapped keyboard users here.
                 if (e.key === "Enter" && !e.shiftKey) {
                   if (enterInsertsNewline()) return;
                   e.preventDefault();

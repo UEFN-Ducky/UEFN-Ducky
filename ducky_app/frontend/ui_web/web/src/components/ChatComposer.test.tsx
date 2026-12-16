@@ -86,6 +86,13 @@ it("renders the draft and sends from the Send button", () => {
   expect(onSend).toHaveBeenCalledTimes(1);
 });
 
+it("Tab and Shift+Tab leave the composer instead of being swallowed", () => {
+  render(<ConfirmModalProvider><Composer onSend={vi.fn()} /></ConfirmModalProvider>);
+  const box = screen.getByRole("textbox");
+  expect(fireEvent.keyDown(box, { key: "Tab" })).toBe(true);
+  expect(fireEvent.keyDown(box, { key: "Tab", shiftKey: true })).toBe(true);
+});
+
 function ComposerWithAttachments() {
   const attachmentState = useComposerAttachments();
   return <Composer onSend={noop} attachmentState={attachmentState} />;
