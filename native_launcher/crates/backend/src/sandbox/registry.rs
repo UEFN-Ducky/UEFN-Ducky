@@ -233,6 +233,11 @@ pub trait Client: Send + Sync {
     fn pull(&self, r: &Reference, digest: &str, platform: &str, auth: Option<&Secret>, timeout: Duration) -> Result<String, PullError>;
     /// The digest in the VM's store for `r` (by `digest` when given, else by tag).
     fn cached(&self, r: &Reference, digest: Option<&str>) -> Option<String>;
+    /// [`Client::cached`] for a caller that uses the engine next (a run, a build, a pull): asked
+    /// even when the engine doesn't read as up, as the registry step after it would be.
+    fn cached_for_use(&self, r: &Reference, digest: Option<&str>) -> Option<String> {
+        self.cached(r, digest)
+    }
 }
 
 /// When Ducky asks the registry.
@@ -512,6 +517,12 @@ impl Client for PodmanClient {
         if !(self.ready)() {
             return None;
         }
+        self.cached_for_use(r, digest)
+    }
+
+    // The run path wakes its engine and then resolves; `ready` is a fresh probe of the machine
+    // that can still read "not up" then, and a local build would read as missing.
+    fn cached_for_use(&self, r: &Reference, digest: Option<&str>) -> Option<String> {
         let name = digest.map_or_else(|| r.source(), |d| format!("{}@{d}", r.scope()));
         self.inspect(&name, "{{.Digest}}", INSPECT_TIMEOUT)
     }
@@ -644,7 +655,10 @@ fn check_pin(r: &Reference, digest: &str) -> Result<(), Unresolved> {
 impl Resolver for Registry {
     fn resolve(&self, owner: &OwnerKey, image: &str) -> Result<Resolved, Unresolved> {
         let r = Reference::parse(image);
-        let cached = self.client.cached(&r, r.digest.as_deref());
+        // Every resolve is followed by engine work (the run, build or pull it is for), and the
+        // registry step below asks the engine's Podman anyway: never gated on `ready`. Only
+        // `peek` (a preview) leaves a sleeping engine alone.
+        let cached = self.client.cached_for_use(&r, r.digest.as_deref());
         if r.is_local() {
             let id = cached.ok_or_else(|| Unresolved::Failed(format!("{image} isn't on this PC: build it first.")))?;
             return Ok(Resolved { id, cached: true });
@@ -1066,6 +1080,29 @@ mod tests {
         let asleep = PodmanClient::new(std::env::temp_dir(), run, Box::new(|| false));
         assert_eq!(asleep.cached(&Reference::parse(API), None), None);
         assert_eq!(*calls.lock().unwrap(), 0, "a sleeping engine is never asked");
+    }
+
+    #[test]
+    fn a_local_build_runs_while_the_engine_reads_asleep() {
+        // The S9.24 rerun: the run woke the engine, the machine probe still read "not up", and
+        // the chat's own build read as "isn't on this PC: build it first".
+        let asked = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let seen = asked.clone();
+        let run: Runner = Box::new(move |args, _| {
+            seen.lock().unwrap().push(args.to_vec());
+            Ok((true, "sha256:local1\n".into(), String::new()))
+        });
+        let client = PodmanClient::new(std::env::temp_dir(), run, Box::new(|| false));
+        let reg = Registry::new(Box::new(client), Box::new(SharedVault(Arc::new(MemVault::default()))), Box::new(|_: &OwnerKey| None), None);
+        let image = "localhost/ducky-ducky-fx/app:current";
+        assert_eq!(reg.resolve(&chat("a1"), image), Ok(Resolved { id: "sha256:local1".into(), cached: true }));
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 1, "one local inspect, no pull: {asked:?}");
+        assert_eq!(asked[0][..2], ["image".to_string(), "inspect".to_string()]);
+        assert_eq!(asked[0].last().map(String::as_str), Some(image));
+        drop(asked);
+        // The preview still never asks a sleeping engine.
+        assert_eq!(reg.peek(&chat("a1"), image), Err(Unresolved::NotCached));
     }
 
     #[test]
