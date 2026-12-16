@@ -608,11 +608,6 @@ fn backend_exe() -> Result<PathBuf, String> {
         .ok_or_else(|| "no Ducky-Backend binary: run through `cargo test -p backend` or set DUCKY_IMAGES_BACKEND".to_string())
 }
 
-/// A prepared data folder (`WALLS_LIVE_DATA`): its image VM is set up once.
-fn shared_data() -> Option<PathBuf> {
-    std::env::var_os("WALLS_LIVE_DATA").map(PathBuf::from).filter(|p| p.is_absolute() && p.is_dir())
-}
-
 fn secret_name(name: &std::ffi::OsStr) -> bool {
     let name = name.to_string_lossy().to_ascii_uppercase();
     ["TOKEN", "SECRET", "PASSWORD", "API_KEY", "CREDENTIAL"].iter().any(|w| name.contains(w))
@@ -630,7 +625,7 @@ impl Backend {
     fn start(root: &Path) -> Result<Backend, String> {
         let exe = backend_exe()?;
         let (home, roaming, tmp) = (root.join("home"), root.join("roaming"), root.join("tmp"));
-        let local = shared_data().unwrap_or_else(|| root.join("local"));
+        let local = local_data(shared_data(), root.join("local"));
         for dir in [&home, &roaming, &tmp, &local] {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }

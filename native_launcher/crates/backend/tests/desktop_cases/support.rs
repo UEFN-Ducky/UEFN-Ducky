@@ -108,6 +108,59 @@ pub fn unsupported(case: &str, why: &str) {
     eprintln!("{}", unsupported_line(case, why));
 }
 
+/// A prepared data folder (`WALLS_LIVE_DATA`, shared with `walls_live`, whose
+/// `setup_vm_on_a_fresh_machine` sets its VM up once): an absolute folder that exists.
+pub fn shared_data() -> Option<PathBuf> {
+    std::env::var_os("WALLS_LIVE_DATA").map(PathBuf::from).filter(|p| p.is_absolute() && p.is_dir())
+}
+
+/// A test backend's LOCALAPPDATA: the prepared folder when there is one, else the case's `own`.
+pub fn local_data(shared: Option<PathBuf>, own: PathBuf) -> PathBuf {
+    shared.unwrap_or(own)
+}
+
+/// Ducky's Linux VM brought up as the Sandbox tab's click does (`start`: the panel method
+/// `sandbox_vm_start`; the first time it downloads and sets up, about 6 minutes). A
+/// `setting_up` answer is asked again every `pause` until `limit`; any other refusal is the why.
+pub fn bring_up_vm(mut start: impl FnMut() -> Result<Value, String>, limit: Duration, pause: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + limit;
+    loop {
+        let answer = start().map_err(|e| format!("sandbox_vm_start: {e}"))?;
+        if answer["ok"] == true {
+            return Ok(());
+        }
+        let why = answer["error"].as_str().unwrap_or("no reason given").to_string();
+        if answer["code"] != "setting_up" || Instant::now() >= deadline {
+            return Err(format!("Ducky's Linux VM did not come up: {why}"));
+        }
+        std::thread::sleep(pause);
+    }
+}
+
+#[test]
+fn a_prepared_data_folder_wins_over_the_cases_own() {
+    let own = PathBuf::from("/run/ducky/local");
+    assert_eq!(local_data(None, own.clone()), own);
+    assert_eq!(local_data(Some(PathBuf::from("/prepared")), own), PathBuf::from("/prepared"));
+}
+
+#[test]
+fn the_vm_comes_up_or_says_why() {
+    let no_wait = Duration::ZERO;
+    assert_eq!(bring_up_vm(|| Ok(json!({"ok": true})), no_wait, no_wait), Ok(()));
+    // Still setting up: asked again until it is up.
+    let mut answers = vec![json!({"ok": true}), json!({"ok": false, "code": "setting_up", "error": "downloading"})];
+    assert_eq!(bring_up_vm(|| Ok(answers.pop().unwrap()), Duration::from_secs(60), no_wait), Ok(()));
+    assert!(answers.is_empty(), "asked twice");
+    // A PC that can't run it: its reason, asked once.
+    let mut asked = 0;
+    let why = bring_up_vm(|| { asked += 1; Ok(json!({"ok": false, "code": "unsupported", "error": "This PC needs WSL"})) }, Duration::from_secs(60), no_wait);
+    assert_eq!((why, asked), (Err("Ducky's Linux VM did not come up: This PC needs WSL".to_string()), 1));
+    // Setting up past the limit, and a broken call, are failures with their words.
+    assert!(bring_up_vm(|| Ok(json!({"ok": false, "code": "setting_up", "error": "still"})), no_wait, no_wait).unwrap_err().ends_with("still"));
+    assert_eq!(bring_up_vm(|| Err("HTTP 500".into()), no_wait, no_wait), Err("sandbox_vm_start: HTTP 500".to_string()));
+}
+
 /// A transport error in words (as `walls_live`'s `why`). A read that ran out of time is
 /// `WouldBlock` on unix and `TimedOut` on Windows (os error 10060): both only mean nothing
 /// came back within `limit`.

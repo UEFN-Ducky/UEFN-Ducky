@@ -801,7 +801,8 @@ impl Ducky {
     pub fn start(run: &Run) -> Result<Ducky, String> {
         let exe = backend_exe_from(std::env::var_os("DUCKY_SOAK_BACKEND").map(PathBuf::from), option_env!("CARGO_BIN_EXE_Ducky-Backend")).unwrap_or_else(|e| panic!("{e}"));
         let home = run.root.join("ducky");
-        let (local, roaming, tmp) = (home.join("local"), home.join("roaming"), home.join("tmp"));
+        // A prepared data folder (`WALLS_LIVE_DATA`) brings its set-up VM, as the image cases.
+        let (local, roaming, tmp) = (local_data(shared_data(), home.join("local")), home.join("roaming"), home.join("tmp"));
         for d in [&local, &roaming, &tmp] {
             std::fs::create_dir_all(d).unwrap();
         }
@@ -869,7 +870,18 @@ impl Ducky {
             let r = ducky.call("sandbox_open", json!({}), STATUS);
             if r.answer == Answer::Ok { Ok(r.value) } else { Err(r.text) }
         };
-        match engine_gate(engine_required(), status, UP).unwrap_or_else(|why| panic!("{why}")) {
+        let required = engine_required();
+        if engine_gate(false, &status, UP).unwrap_or_else(|why| panic!("{why}")).is_some() {
+            // No VM in this data folder yet: set it up as the Sandbox tab's click does, then ask again.
+            let vm_start = || panel_call(ducky.port, &ducky.data, "sandbox_vm_start", &json!({}), UP);
+            if let Err(why) = bring_up_vm(vm_start, UP, Duration::from_secs(10)) {
+                if required {
+                    panic!("{REQUIRE_ENGINE} is set and {why}");
+                }
+                return Err(why);
+            }
+        }
+        match engine_gate(required, status, UP).unwrap_or_else(|why| panic!("{why}")) {
             None => Ok(ducky),
             Some(why) => Err(why),
         }
@@ -1266,6 +1278,12 @@ fn keep_evidence(case: &str, v: &Value) {
     std::fs::write(Path::new(&out).join(format!("{case}-{host}.json")), serde_json::to_string_pretty(v).unwrap()).unwrap();
 }
 
+/// No engine here and none required: unsupported, said out loud and kept as evidence too.
+fn skipped(case: &str, why: &str) {
+    keep_evidence(case, &json!({"driver": "ducky", "unsupported": why, "line": unsupported_line(&format!("soak::{case}"), why)}));
+    unsupported(&format!("soak::{case}"), why);
+}
+
 /// 50 create, update, stop and remove cycles with an interrupted start and a cancelled job
 /// every tenth, through Ducky's stack and job tools (or the raw-engine reference).
 #[test]
@@ -1277,7 +1295,7 @@ fn soak_live_restart_cycles_leave_no_orphans() {
         Driver::Ducky => ("ducky", {
             let d = match Ducky::start(&run) {
                 Ok(d) => d,
-                Err(why) => return unsupported(&format!("soak::{case}"), &why),
+                Err(why) => return skipped(case, &why),
             };
             let (s, k, pid) = ducky_cycles(d, &run, began);
             (s, k, Some(pid))
@@ -1304,7 +1322,7 @@ fn soak_live_idle_window_stays_flat() {
     let (driver, r) = match driver() {
         Driver::Ducky => match Ducky::start(&run) {
             Ok(d) => ("ducky", ducky_idle(d, &run, minutes, every)),
-            Err(why) => return unsupported(&format!("soak::{case}"), &why),
+            Err(why) => return skipped(case, &why),
         },
         Driver::Engine(engine) => {
             let samples = engine_idle(&engine, &run, minutes, every);

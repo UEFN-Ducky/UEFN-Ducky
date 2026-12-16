@@ -912,11 +912,6 @@ fn backend_exe() -> Option<PathBuf> {
     std::env::var_os("WALLS_LIVE_BACKEND").map(PathBuf::from).or_else(|| option_env!("CARGO_BIN_EXE_Ducky-Backend").map(PathBuf::from)).filter(|p| p.is_file())
 }
 
-/// A prepared data folder's parent (`WALLS_LIVE_DATA`), shared with `walls_live`.
-fn shared_data() -> Option<PathBuf> {
-    std::env::var_os("WALLS_LIVE_DATA").map(PathBuf::from).filter(|p| p.is_absolute() && p.is_dir())
-}
-
 /// `exe` with `root`'s own home, app data and temp folders (as `walls_live`'s `DataRoot`).
 fn isolated(exe: &Path, root: &Path) -> Command {
     let (home, local, roaming, tmp) = (root.join("home"), root.join("local"), root.join("roaming"), root.join("tmp"));
