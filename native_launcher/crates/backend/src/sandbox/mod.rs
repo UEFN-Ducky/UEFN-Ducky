@@ -874,24 +874,30 @@ pub(crate) async fn stop_background(api: &Arc<Api>, conv_id: &str, session_id: &
     json!({"ok": true, "session_id": session_id, "stopped": true})
 }
 
-/// Stop every still-running background image run of `conv_id` (used by `sandbox_stop(pid=0)`).
+/// Stop every still-running background image run of `conv_id` (`sandbox_stop(pid=0)`, a clear).
 pub(crate) async fn stop_all_background_images(conv_id: &str) -> Vec<String> {
-    let targets: Vec<(String, String)> = {
+    stop_background_images(Some(conv_id)).await
+}
+
+/// Stop still-running background image runs: one chat's, or every chat's (`None`: Ducky is
+/// quitting). Their containers live in the VM, not under this process: left alone they kept
+/// running after the backend ended, and `--remove-sandbox-vm` refused ("Sandbox work is running").
+pub(crate) async fn stop_background_images(only: Option<&str>) -> Vec<String> {
+    let targets: Vec<(String, String, String)> = {
         let runs = locked(&BACKGROUND);
         runs.iter()
-            .filter(|(_, run)| run.conv_id == conv_id && run.result.is_none())
-            .filter_map(|(id, run)| run.container.as_ref().map(|c| (id.clone(), c.clone())))
+            .filter(|(_, run)| only.is_none_or(|conv| run.conv_id == conv) && run.result.is_none())
+            .filter_map(|(id, run)| run.container.as_ref().map(|c| (id.clone(), run.conv_id.clone(), c.clone())))
             .collect()
     };
     if targets.is_empty() {
         return Vec::new();
     }
-    let owner = vm::OwnerKey::new(conv_id, conv_id);
-    let stopped: Vec<String> = targets.iter().map(|(id, _)| id.clone()).collect();
+    let stopped: Vec<String> = targets.iter().map(|(id, _, _)| id.clone()).collect();
     let _ = blocking(move || {
         if let Some(engine) = vm::production() {
-            for (_, name) in targets {
-                vm::run_image::remove(engine.as_ref(), &owner, &name);
+            for (_, conv, name) in targets {
+                vm::run_image::remove(engine.as_ref(), &vm::OwnerKey::new(&conv, &conv), &name);
             }
         }
     })

@@ -515,14 +515,16 @@ pub async fn podman_cmd(args: &[&str]) -> Result<String, String> {
 /// boot), show it to rootless Podman's own namespace, then check there. True when it is
 /// mounted and no drive of the PC is. May stop the engine: call before [`engine_up`].
 async fn mount_data(machine: &impl Machine, root: &Path) -> bool {
-    let Some(script) = wsl::mount_script(root) else {
+    let (Some(script), Some(share), Some(marker)) = (wsl::mount_script(root), wsl::share_mount_script(root, STOP_ENGINE), wsl::mount_marker(root)) else {
         return false;
     };
+    // What tells this folder's mount from another data root's (`wsl::mount_marker`).
+    let _ = tokio::fs::write(&marker, b"").await;
     if machine.sh(true, &script).await.is_err() {
         return false;
     }
     // Its own exit says little (it stops things on the way); the check below decides.
-    let _ = machine.sh(false, &wsl::share_mount_script(STOP_ENGINE)).await;
+    let _ = machine.sh(false, &share).await;
     drives_hidden(&machine.sh(false, &wsl::check_script()).await)
 }
 
@@ -763,7 +765,7 @@ mod tests {
         assert_eq!(scripts.len(), 3);
         assert!(scripts[0].0 && scripts[0].1.contains("mount -t drvfs") && scripts[0].1.contains(" /ducky/data;"), "{scripts:?}");
         // Containers bind from rootless Podman's namespace: shown there, and checked there.
-        assert_eq!(scripts[1], (false, wsl::share_mount_script(STOP_ENGINE)));
+        assert_eq!(scripts[1], (false, wsl::share_mount_script(root, STOP_ENGINE).unwrap()));
         assert!(scripts[1].1.contains("podman system migrate") && scripts[1].1.contains("stop podman.service"));
         // The stop must not match its own shell's command line.
         assert!(STOP_ENGINE.contains("-f 'podman.* system [s]ervice'") && !STOP_ENGINE.contains("system service"));

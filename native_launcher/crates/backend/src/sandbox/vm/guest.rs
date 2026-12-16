@@ -127,6 +127,7 @@ pub fn ensure_box(engine: &dyn Commands, spec: &BoxSpec) -> Result<BoxReady, Str
         BoxImage::SettingUp => return Ok(BoxReady::SettingUp),
         BoxImage::Ready(tag) => tag,
     };
+    make_folders(spec.sandbox);
     let name = box_name(spec.conv_id);
     let (want, want_caps) = (mounts_label(&spec.volumes()), mounts_label(&spec.limits()));
     let format = format!(
@@ -156,6 +157,17 @@ pub fn ensure_box(engine: &dyn Commands, spec: &BoxSpec) -> Result<BoxReady, Str
     }
     ok(made, "made")?;
     Ok(BoxReady::Ready(name))
+}
+
+/// Every folder a box mounts, made inside an existing sandbox: Podman refuses a missing one
+/// (`statfs …: no such file or directory`, exit 125). Never the sandbox folder itself.
+#[allow(clippy::disallowed_methods)] // ensure_box blocks already (spawn_blocking)
+fn make_folders(sandbox: &Path) {
+    if sandbox.is_dir() {
+        for (name, _) in FOLDERS {
+            let _ = std::fs::create_dir_all(sandbox.join(name));
+        }
+    }
 }
 
 /// Remove the chat's box. A box already gone counts as removed. The caller resolves the exact
@@ -286,6 +298,23 @@ mod tests {
         let podman = Podman::new(Some((true, mounts, debian, caps)));
         assert_eq!(ensure_box(&podman, &ubuntu(&root)), Ok(BoxReady::Ready("ducky-chat-1".into())));
         assert_eq!(podman.verbs(), ["container", "rm", "run"]);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn the_mounted_folders_are_there_before_the_box_is_made() {
+        let _s = image::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("ducky-box-folders-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // No sandbox folder: nothing is made (never the sandbox itself).
+        assert_eq!(ensure_box(&Podman::new(None), &spec(&root)), Ok(BoxReady::Ready("ducky-chat-1".into())));
+        assert!(!root.exists());
+        std::fs::create_dir_all(root.join("work")).unwrap();
+        assert_eq!(ensure_box(&Podman::new(None), &spec(&root)), Ok(BoxReady::Ready("ducky-chat-1".into())));
+        for (name, _) in FOLDERS {
+            assert!(root.join(name).is_dir(), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

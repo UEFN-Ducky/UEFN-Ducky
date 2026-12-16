@@ -450,15 +450,36 @@ pub const ONE_FOLDER_SCRIPT: &str = "set -e; [ -f /etc/wsl.conf.ducky-orig ] || 
      printf '\\n[automount]\\nenabled=false\\nmountFsTab=true\\n' >> /etc/wsl.conf; \
      grep -v ' drvfs ' /etc/fstab.ducky-orig > /etc/fstab || true";
 
+/// The empty file in `windows` whose name says which PC folder [`MACHINE_ROOT`] shows
+/// (`.ducky-mount-<8 hex of the drvfs source>`). The machine outlives a Ducky: another data
+/// root (a second install, the live tests) found the folder of the first still mounted, and
+/// every box mount of its own sandboxes failed `statfs … no such file or directory`.
+pub fn mount_marker(windows: &Path) -> Option<std::path::PathBuf> {
+    use sha2::{Digest, Sha256};
+    let source = drvfs_source(windows)?.to_ascii_lowercase();
+    let hash: String = Sha256::digest(source.as_bytes()).iter().take(4).map(|b| format!("{b:02x}")).collect();
+    Some(windows.join(format!(".ducky-mount-{hash}")))
+}
+
+/// [`mount_marker`] as the machine sees it.
+fn marker_in_machine(windows: &Path) -> Option<String> {
+    let marker = mount_marker(windows)?;
+    Some(format!("{MACHINE_ROOT}/{}", marker.file_name()?.to_string_lossy()))
+}
+
 /// Root shell script, after every start: mount `windows` (and nothing else of the PC) at
 /// [`MACHINE_ROOT`] as the machine's user, then remove the empty folders left under an
 /// unmounted `/mnt/<drive>` (automount's mount points, an earlier Ducky's `/mnt/c/Users/...`
 /// chain). `-xdev` and `-empty`: never a file, never anything on a mounted drive. WSL's `/`
 /// is a private mount; it is made shared first, so a namespace made from now on (rootless
-/// Podman's) also gets what is mounted later.
+/// Podman's) also gets what is mounted later. A mount that doesn't show `windows`' own
+/// [`mount_marker`] is another folder's: it is let go (lazily: a running box keeps its binds)
+/// and `windows` is mounted in its place.
 pub fn mount_script(windows: &Path) -> Option<String> {
+    let marker = quote(&marker_in_machine(windows)?);
     Some(format!(
-        "set -e; mount --make-rshared /; mkdir -p {MACHINE_ROOT}; mountpoint -q {MACHINE_ROOT} || mount -t drvfs -o rw,noatime,uid=1000,gid=1000 {} {MACHINE_ROOT}; \
+        "set -e; mount --make-rshared /; mkdir -p {MACHINE_ROOT}; if mountpoint -q {MACHINE_ROOT} && [ ! -e {marker} ]; then umount -l {MACHINE_ROOT}; fi; \
+         mountpoint -q {MACHINE_ROOT} || mount -t drvfs -o rw,noatime,uid=1000,gid=1000 {} {MACHINE_ROOT}; \
          for d in /mnt/?; do if [ -d \"$d\" ] && ! mountpoint -q \"$d\"; then find \"$d\" -xdev -depth -type d -empty -delete 2>/dev/null || true; fi; done",
         quote(&drvfs_source(windows)?)
     ))
@@ -470,10 +491,12 @@ pub const RESTORE_SCRIPT: &str =
 
 /// User script: rootless Podman keeps a mount namespace of its own, made at boot, before
 /// [`mount_script`] ran, and a private `/` passed nothing on to it: containers would bind an
-/// empty folder. When that namespace doesn't show the mount it is made again (`podman system
-/// migrate`) and the engine is stopped (`stop_engine`), so it starts inside the new one.
-pub fn share_mount_script(stop_engine: &str) -> String {
-    format!("podman unshare mountpoint -q {MACHINE_ROOT} 2>/dev/null || {{ podman system migrate; {stop_engine}; }}")
+/// empty folder. When that namespace doesn't show the mount of `windows` (its
+/// [`mount_marker`]) it is made again (`podman system migrate`) and the engine is stopped
+/// (`stop_engine`), so it starts inside the new one.
+pub fn share_mount_script(windows: &Path, stop_engine: &str) -> Option<String> {
+    let marker = quote(&marker_in_machine(windows)?);
+    Some(format!("podman unshare sh -c {} 2>/dev/null || {{ podman system migrate; {stop_engine}; }}", quote(&format!("mountpoint -q {MACHINE_ROOT} && [ -e {marker} ]"))))
 }
 
 /// User script, run where containers get their folders (Podman's namespace): prints
@@ -630,16 +653,27 @@ mod tests {
         // The only place the PC's path is written is the drvfs source: no folder is named after it.
         assert!(!script.contains("/mnt/c/Users") && !script.contains("mkdir -p /mnt"), "{script}");
         assert!(script.contains("mountpoint -q /ducky/data ||"), "mounted once per start");
+        // Another folder already there (another data root's): let go, this one mounted instead.
+        let marker = mount_marker(root).unwrap();
+        let name = marker.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(marker.parent(), Some(root));
+        assert!(name.starts_with(".ducky-mount-") && name.len() == ".ducky-mount-".len() + 8, "{name}");
+        let unmount = script.find(&format!("if mountpoint -q /ducky/data && [ ! -e '/ducky/data/{name}' ]; then umount -l /ducky/data; fi;")).expect("remounts another folder");
+        assert!(unmount < script.find("mount -t drvfs").unwrap(), "{script}");
+        // One marker per folder; the same folder in another case or slash is the same one.
+        let other = mount_marker(Path::new(r"C:\Users\A B\AppData\Local\UEFN-Ducky\sandboxes-2")).unwrap();
+        assert_ne!(other.file_name(), marker.file_name());
+        assert_eq!(mount_marker(Path::new("c:/users/a b/appdata/local/uefn-ducky/sandboxes")).unwrap().file_name(), marker.file_name());
         assert!(script.contains("-xdev -depth -type d -empty -delete"), "only empty folders, never across a mount");
         assert!(ONE_FOLDER_SCRIPT.contains("enabled=false") && ONE_FOLDER_SCRIPT.contains("mountFsTab=true") && ONE_FOLDER_SCRIPT.contains("/etc/wsl.conf.ducky-orig"));
         assert!(ONE_FOLDER_SCRIPT.ends_with("> /etc/fstab || true") && !ONE_FOLDER_SCRIPT.contains(">> /etc/fstab"), "no mount from fstab: a failed one stops the boot");
         let check = check_script();
         assert!(check.starts_with("podman unshare sh -c 'mountpoint -q /ducky/data && ") && check.contains("/mnt/[a-z] ") && check.contains("find /mnt/? -mindepth 1"));
         assert!(script.starts_with("set -e; mount --make-rshared /; "));
-        let share = share_mount_script("stop-the-engine");
-        assert_eq!(share, "podman unshare mountpoint -q /ducky/data 2>/dev/null || { podman system migrate; stop-the-engine; }");
+        let share = share_mount_script(root, "stop-the-engine").unwrap();
+        assert_eq!(share, format!("podman unshare sh -c 'mountpoint -q /ducky/data && [ -e '\\''/ducky/data/{name}'\\'' ]' 2>/dev/null || {{ podman system migrate; stop-the-engine; }}"));
         for bad in [r"\\server\share", r"C:", r"relative\path", r"C:\a\..\b"] {
-            assert!(mount_script(Path::new(bad)).is_none(), "{bad}");
+            assert!(mount_script(Path::new(bad)).is_none() && mount_marker(Path::new(bad)).is_none() && share_mount_script(Path::new(bad), "x").is_none(), "{bad}");
         }
     }
 }

@@ -371,11 +371,44 @@ fn reset_run(program: PathBuf, args: Vec<String>, values: &[(String, String)], s
             return Ok(EXIT_STOPPED);
         }
         match child.try_wait() {
-            Ok(Some(status)) => return Ok(exit_code(status.code().unwrap_or(-1))),
+            Ok(Some(status)) => {
+                let code = status.code().unwrap_or(-1);
+                say_status(code);
+                return Ok(exit_code(code));
+            }
             Ok(None) => std::thread::sleep(Duration::from_millis(25)),
             Err(e) => return Err(e.to_string()),
         }
     }
+}
+
+/// Windows: a walled program that died with a status (`0xC0000008`) is named on stderr. Its
+/// exit code is only the low byte (8), and a program that dies while it starts writes nothing:
+/// Windows ARM64 runs ended "exit 8" with no other word.
+fn say_status(code: i32) {
+    if cfg!(windows) {
+        if let Some(note) = status_note(code) {
+            eprintln!("{note}");
+        }
+    }
+}
+
+/// The sentence for a Windows error status (`0xC…`); None for an ordinary exit code.
+fn status_note(code: i32) -> Option<String> {
+    let status = code as u32;
+    if status < 0xC000_0000 {
+        return None;
+    }
+    let name = match status {
+        0xC000_0005 => " (access violation)",
+        0xC000_0008 => " (invalid handle)",
+        0xC000_0022 => " (access denied)",
+        0xC000_0135 => " (a DLL it needs was not found)",
+        0xC000_0142 => " (a DLL failed to start)",
+        0xC000_013A => " (stopped by Ctrl+C)",
+        _ => "",
+    };
+    Some(format!("sandbox walls: the walled program ended with Windows status 0x{status:08X}{name}; its exit code is that status's last byte ({}).", exit_code(code)))
 }
 
 fn fail(code: u8, why: &str) -> u8 {
@@ -446,6 +479,7 @@ fn run(os: Os, policy: &Policy, cmd: CommandSpec) -> Result<u8, String> {
                 if policy.trace {
                     finish_trace(&mut child);
                 }
+                say_status(code);
                 return Ok(exit_code(code));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(25)),
@@ -566,6 +600,19 @@ mod tests {
         let mut policy = policy();
         policy.env_keep = vec![POLICY_ENV.to_string(), "API_TOKEN".into()];
         policy
+    }
+
+    #[test]
+    fn a_windows_status_is_named_in_full() {
+        let note = status_note(0xC000_0008_u32 as i32).unwrap();
+        assert!(note.contains("0xC0000008 (invalid handle)") && note.contains("last byte (8)"), "{note}");
+        assert!(status_note(0xC000_0142_u32 as i32).unwrap().contains("0xC0000142 (a DLL failed to start)"));
+        assert!(status_note(0xC0FF_EE00_u32 as i32).unwrap().contains("0xC0FFEE00;"));
+        // Ordinary codes, including a program's own exit 8, say nothing.
+        for code in [0, 1, 8, 125, 255, 0x7FFF_FFFF] {
+            assert_eq!(status_note(code), None, "{code}");
+        }
+        assert_eq!(exit_code(0xC000_0008_u32 as i32), 8);
     }
 
     #[test]

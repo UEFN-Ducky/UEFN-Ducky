@@ -77,6 +77,8 @@ async fn chat_with(api: Option<&Arc<Api>>, conv_id: &str, why: Why, sweep: Sweep
     }
     if todo.programs {
         answer["programs"] = programs::stop(conv_id, 0).await;
+        // Background image runs: containers in the VM, which outlive this process.
+        answer["image_runs_stopped"] = json!(super::stop_all_background_images(conv_id).await);
     }
     if todo.relays {
         answer["relays_closed"] = json!(relay::close_chat(conv_id));
@@ -113,6 +115,7 @@ async fn chat_with(api: Option<&Arc<Api>>, conv_id: &str, why: Why, sweep: Sweep
 pub async fn shutdown() -> usize {
     debug_assert!(!steps(Why::Shutdown).worktrees);
     relay::close_all();
+    super::stop_background_images(None).await;
     programs::stop_everything().await
 }
 
@@ -220,7 +223,22 @@ mod tests {
         // The steps before it still ran.
         assert_eq!(answer["box_removed"], json!(true));
         assert!(answer.get("programs").is_some());
+        assert_eq!(answer["image_runs_stopped"], json!([]), "no image run of this chat");
         paths::remove_tree(&sandbox);
+    }
+
+    #[test]
+    fn clear_and_quit_stop_the_background_image_runs() {
+        let source = include_str!("teardown.rs");
+        let body = |head: &str| {
+            let at = &source[source.find(head).unwrap()..];
+            at[..at.find("\n}\n").unwrap()].to_string()
+        };
+        let chat = body("async fn chat_with(");
+        let programs = chat.find("if todo.programs {").unwrap();
+        assert!(chat[programs..].find("super::stop_all_background_images(conv_id).await").unwrap() < chat[programs..].find("if todo.relays").unwrap(), "a clear (programs step) stops them");
+        assert!(body("pub async fn shutdown() -> usize {").contains("super::stop_background_images(None).await"), "quitting stops every chat's");
+        assert!(!steps(Why::Cancel).programs, "a cancelled turn keeps them, like launched apps");
     }
 
     #[test]
