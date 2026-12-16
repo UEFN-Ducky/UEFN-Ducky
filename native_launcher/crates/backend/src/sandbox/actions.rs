@@ -133,7 +133,12 @@ pub fn remove_container(
 /// container uses (any chat, stopped too) or one listed more than once is never removed,
 /// force or not; `force` only lets Ducky's own `ducky-box` image go.
 pub fn image_remove(inv: &Inventory, engine: Option<&dyn Engine>, owner: &OwnerKey, _click: &LocalClick, id: &str, force: bool, op: &OperationKey) -> Value {
-    let images = inv.snapshot("image").map(|s| s.rows).unwrap_or_default();
+    let listed = |rows: &[super::inventory::Row]| rows.iter().any(|r| r.id == id || r.name == id);
+    let mut images = inv.snapshot("image").map(|s| s.rows).unwrap_or_default();
+    if !listed(&images) {
+        // A run or pull since the last listing: look once more before saying no.
+        images = inv.refresh("image").map(|s| s.rows).unwrap_or(images);
+    }
     let Some(image) = images.iter().find(|r| r.id == id || r.name == id) else {
         return fail("not_found", "Ducky doesn't list that image: refresh the Images page.");
     };
@@ -309,6 +314,20 @@ mod tests {
         let ctx = Ctx { inv: &inv, engine: Some(&engine), owner: &owner, model: &model };
         let out = remove_container(&ctx, &click(), "chat-a", "dev", &|name| Ok(format!("cluster {name} and its 1 node")), &op());
         assert_eq!(out["impact"], "cluster dev and its 1 node");
+    }
+
+    #[test]
+    fn an_image_pulled_since_the_last_listing_can_be_removed() {
+        let (inv, probe, _) = setup(EngineState::Ready, 0);
+        inv.refresh("image");
+        assert!(inv.snapshot("image").unwrap().rows.is_empty(), "listed before the run");
+        // `sandbox_run(image=...)` pulled it; the cached listing hasn't seen it yet.
+        let pulled = r#"[{"Id":"a7","Names":["docker.io/library/alpine:latest"],"Size":8000000,"Labels":{}}]"#;
+        *probe.rows.lock().unwrap() = parse_images(pulled).unwrap();
+        let engine = rec("chat-a");
+        let out = image_remove(&inv, Some(&engine), &OwnerKey::new("chat-a", "box"), &click(), "a7", false, &op());
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(*engine.jobs.lock().unwrap(), ["podman rmi a7"]);
     }
 
     #[test]

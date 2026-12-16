@@ -169,8 +169,51 @@ impl Probe for PodmanProbe {
             return Err(String::from_utf8_lossy(&done.stderr).trim().to_string());
         }
         let text = String::from_utf8_lossy(&done.stdout);
-        if kind == "image" { super::overview::parse_images(&text) } else { super::rows::parse_ps(&text) }
+        if kind == "image" {
+            let ran = RAN_BY.lock().map(|r| r.clone()).unwrap_or_default();
+            super::overview::parse_images(&text).map(|rows| with_runners(rows, &ran))
+        } else {
+            super::rows::parse_ps(&text)
+        }
     }
+}
+
+/// Images a chat ran or pulled (`sandbox_run(image=...)`), by the name it gave, newest last.
+/// ponytail: in memory only (a restart forgets); an image Ducky built keeps its `ducky.chat` label.
+static RAN_BY: std::sync::LazyLock<std::sync::Mutex<Vec<(String, String)>>> = std::sync::LazyLock::new(Default::default);
+
+/// `conv` ran `image`: its row names that chat, and the cached listings look again.
+pub fn image_ran_by(image: &str, conv: &str) {
+    if image.trim().is_empty() || conv.is_empty() {
+        return;
+    }
+    if let Ok(mut ran) = RAN_BY.lock() {
+        ran.retain(|(name, _)| name != image);
+        ran.push((image.to_string(), conv.to_string()));
+        let over = ran.len().saturating_sub(500);
+        ran.drain(..over);
+    }
+    if let Some(inv) = SHARED.get() {
+        inv.invalidate(Some("image"));
+        inv.invalidate(Some("service"));
+    }
+}
+
+/// Image rows without a `ducky.chat` label get the chat that last ran them (`ran`).
+fn with_runners(rows: Vec<Row>, ran: &[(String, String)]) -> Vec<Row> {
+    rows.into_iter()
+        .map(|mut row| {
+            if row.owner_chat.is_empty() {
+                if let Some((_, conv)) = ran.iter().rev().find(|(used, _)| vm::control::image_matches(used, &row.name, &row.id)) {
+                    row.owner_chat = conv.clone();
+                    let mut detail: serde_json::Value = serde_json::from_str(&row.detail).unwrap_or_default();
+                    detail["conv_id"] = serde_json::json!(conv);
+                    row.detail = detail.to_string();
+                }
+            }
+            row
+        })
+        .collect()
 }
 
 static SHARED: std::sync::OnceLock<Arc<Inventory>> = std::sync::OnceLock::new();
@@ -799,6 +842,24 @@ pub(crate) mod tests {
             assert_eq!(probe.calls(), KINDS.len(), "one call per kind for {n} rows");
             assert!(inv.snapshot("service").unwrap().live);
         }
+    }
+
+    #[test]
+    fn a_pulled_image_names_the_chat_that_ran_it() {
+        let rows = crate::sandbox::overview::parse_images(
+            r#"[{"Id":"a7","Names":["docker.io/library/alpine:latest"],"Size":8000000,"Labels":{}},
+                {"Id":"b2","Names":["localhost/api:1"],"Size":1,"Labels":{"ducky.chat":"chat-built"}}]"#,
+        )
+        .unwrap();
+        let ran = vec![("alpine:latest".to_string(), "chat-old".to_string()), ("alpine:latest".to_string(), "chat-a".to_string()), ("api:1".to_string(), "chat-z".to_string())];
+        let rows = with_runners(rows, &ran);
+        assert_eq!(rows[0].owner_chat, "chat-a", "the last chat that ran it");
+        let detail: serde_json::Value = serde_json::from_str(&rows[0].detail).unwrap();
+        assert_eq!((&detail["conv_id"], detail["size_mb"].as_f64().unwrap() > 0.0), (&serde_json::json!("chat-a"), true));
+        assert_eq!(rows[1].owner_chat, "chat-built", "a label wins");
+        image_ran_by("", "chat-a");
+        image_ran_by("alpine:latest", "");
+        assert!(RAN_BY.lock().unwrap().iter().all(|(i, c)| !i.is_empty() && !c.is_empty()), "blank runs are not kept");
     }
 
     #[test]

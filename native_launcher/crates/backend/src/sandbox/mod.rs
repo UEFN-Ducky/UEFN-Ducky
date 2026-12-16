@@ -857,7 +857,10 @@ fn image_run_now(conv_id: &str, args: &Fields, container: Option<String>) -> Res
     let work = paths::sandbox_dir(conv_id, true)?.join("work");
     let room = resource_control::budgets().containers;
     let caps = vm::run_image::Caps { level: vm::caps_for_run(), memory_mb: room.memory_mb.min(containers::DEFAULT_MEMORY_MB), cpus: f64::from(room.cpus) };
-    Ok(containers::run_named(conv_id, &work, args, caps, vm::production().as_deref(), registry::shared(), container))
+    let out = containers::run_named(conv_id, &work, args, caps, vm::production().as_deref(), registry::shared(), container);
+    // The run pulled its image (and made a container): the Images and rows lists look again.
+    inventory::image_ran_by(&text(args, "image"), conv_id);
+    Ok(out)
 }
 
 /// Stop one background run of `conv_id` by its `session_id` (`image-N` or terminal session).
@@ -1864,6 +1867,23 @@ pub fn routes(_api: Arc<Api>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panel_relaunch_starts_the_app_as_the_agent_launch_does() {
+        // One start for both: the panel's relaunch replays the record through `launch`, which
+        // starts through `programs::start` with no console window (CREATE_NO_WINDOW).
+        assert!(body_of("async fn relaunch(").contains("launch(conv_id, &program, args,"));
+        assert!(body_of("async fn launch(").contains("programs::start("));
+        let programs = include_str!("programs.rs");
+        let start = &programs[programs.find("fn start_with(").unwrap()..];
+        let spawn = start.find("command.spawn()").unwrap();
+        assert!(start[..spawn].contains("command.creation_flags(0x0800_0000"), "no console window for any app");
+        // Piped output: the walls helper starts the app windowless too (its pipe mode).
+        let command_for = &programs[programs.find("fn command_for(").unwrap()..];
+        assert!(command_for[..command_for.find("\n}\n").unwrap()].contains(".stdout(Stdio::piped()).stderr(Stdio::piped())"));
+        // And the image runs it pulled show up: the run tells the listings.
+        assert!(body_of("fn image_run_now(").contains("inventory::image_ran_by(&text(args, \"image\"), conv_id)"));
+    }
 
     #[test]
     fn every_level_puts_walls_on_the_status_answer() {
