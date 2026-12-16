@@ -442,19 +442,25 @@ fn clock_s(text: &str) -> f64 {
     seconds + days.parse::<f64>().unwrap_or(0.0) * 86400.0
 }
 
-/// macOS: every process from the text of one `ps -axo pid=,ppid=,rss=,time=,etime=,comm=`.
+/// macOS: every running process from the text of one
+/// `ps -axo pid=,ppid=,rss=,time=,etime=,stat=,comm=`. A zombie (`Z`: exited, not reaped yet)
+/// is left out, as on Linux: it must not look like a running child (a terminal's leftover,
+/// a tree the watchdog measures).
 #[cfg(any(target_os = "macos", test))]
 fn mac_table(text: &str, now: f64) -> Table {
     let mut out = Table::new();
     for line in text.lines() {
         let mut rest = line.trim_start();
         let mut f: Vec<&str> = Vec::new();
-        while f.len() < 5 {
+        while f.len() < 6 {
             let Some((word, tail)) = rest.split_once(char::is_whitespace) else { break };
             f.push(word);
             rest = tail.trim_start();
         }
-        let (Some(pid), true) = (f.first().and_then(|pid| pid.parse::<i64>().ok()), f.len() == 5) else { continue };
+        let (Some(pid), true) = (f.first().and_then(|pid| pid.parse::<i64>().ok()), f.len() == 6) else { continue };
+        if f[5].starts_with('Z') {
+            continue;
+        }
         let rss = f[2].parse::<u64>().unwrap_or(0) * 1024;
         // The program's path may hold spaces: it is the rest of the line.
         let name = rest.trim().rsplit('/').next().unwrap_or_default().to_string();
@@ -471,7 +477,7 @@ mod mac {
 
     pub fn table() -> super::Table {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|since| since.as_secs_f64()).unwrap_or_default();
-        let listed = Command::new("ps").args(["-axo", "pid=,ppid=,rss=,time=,etime=,comm="]).env("LC_ALL", "C").output();
+        let listed = Command::new("ps").args(["-axo", "pid=,ppid=,rss=,time=,etime=,stat=,comm="]).env("LC_ALL", "C").output();
         listed.map(|ps| super::mac_table(&String::from_utf8_lossy(&ps.stdout), now)).unwrap_or_default()
     }
 }
@@ -589,8 +595,10 @@ mod tests {
     #[test]
     fn ps_and_proc_are_read() {
         assert_eq!((clock_s("01:02.50"), clock_s("1:00:00"), clock_s("2-00:00:01")), (62.5, 3600.0, 172801.0));
-        let ps = "    1     0   9000   0:01.50 1-00:00:00 /sbin/launchd\n  321     1  20480   1:02.00    10:00 /Applications/My App.app/Contents/MacOS/My App\nnot a row\n";
+        // 18898: exited, not reaped yet (`Z`): not a process that runs (macOS CI leak case, Dec 2026).
+        let ps = "    1     0   9000   0:01.50 1-00:00:00 Ss   /sbin/launchd\n  321     1  20480   1:02.00    10:00 S    /Applications/My App.app/Contents/MacOS/My App\n18898   321      0   0:00.00    00:05 Z    (bash)\nnot a row\n";
         let procs = mac_table(ps, 100_000.0);
+        assert!(!procs.contains_key(&18898), "a zombie is no running process");
         assert_eq!(procs[&1], Proc { pid: 1, ppid: 0, name: "launchd".into(), rss: 9_216_000, private: 9_216_000, threads: 0, handles: 0, cpu_s: 1.5, started: 13_600.0 });
         assert_eq!((procs[&321].name.as_str(), procs[&321].cpu_s, procs[&321].started, procs.len()), ("My App", 62.0, 99_400.0, 2));
 
