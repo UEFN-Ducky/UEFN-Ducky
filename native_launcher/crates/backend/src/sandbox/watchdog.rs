@@ -543,7 +543,7 @@ pub fn podman_stop_args(container: &str) -> Vec<String> {
 }
 
 /// The running sandbox apps as rows, with their caps now (S8.32): held by the OS where
-/// their Job Object holds them, else by Ducky (an rlimit caps one process, not the tree).
+/// their Job Object holds them, else by Ducky.
 pub fn app_rows() -> Vec<Watched> {
     programs::all()
         .into_iter()
@@ -563,14 +563,26 @@ pub fn app_rows() -> Vec<Watched> {
         .collect()
 }
 
-/// Stop the sandbox app whose helper is `pid` and leave `sentence` at the end of its log,
-/// where `sandbox_output` reads it.
+/// Stop the sandbox app whose helper is `pid`, leave `sentence` at the end of its log, where
+/// `sandbox_output` reads it, and record the stop with it in the sandbox's record (as the
+/// launch records a memory-cap exit), where its history and `sandbox_open` read it.
 pub async fn stop_app(pid: i64, sentence: String) -> bool {
     let Some(prog) = programs::all().into_iter().find(|p| i64::from(p.pid) == pid) else { return false };
     prog.stop(Duration::from_secs(5)).await;
-    let log = prog.log.clone();
-    let _ = tokio::task::spawn_blocking(move || append(&log, &sentence)).await;
+    let (log, conv, name) = (prog.log.clone(), prog.conv_id.clone(), prog.name.clone());
+    let _ = tokio::task::spawn_blocking(move || {
+        append(&log, &sentence);
+        record_app_stop(&conv, pid, &name, &sentence);
+    })
+    .await;
     true
+}
+
+/// The `stopped` line for an app the watchdog stopped, its reason the tools' sentence.
+fn record_app_stop(conv: &str, pid: i64, name: &str, sentence: &str) {
+    if let Ok(dir) = super::paths::sandbox_dir(conv, false) {
+        super::paths::record(&dir, "stopped", json!({"pid": pid, "name": name, "reason": sentence, "by": "watchdog"}));
+    }
 }
 
 #[allow(clippy::disallowed_methods)] // one line, in spawn_blocking
@@ -600,6 +612,19 @@ mod tests {
     use crate::sandbox::stats::{Meter, Range};
 
     const NONE: Budget = Budget { memory_mb: 0, cpus: 0 };
+
+    #[test]
+    fn an_app_the_watchdog_stopped_is_recorded_with_its_reason() {
+        let conv = format!("wd-stop-{}", crate::api::uuid4());
+        let dir = crate::sandbox::paths::sandbox_dir(&conv, true).unwrap();
+        let said = sentence(&Ended::Cap { mb: 128 });
+        record_app_stop(&conv, 42, "kept-0", &said);
+        let stopped: Vec<serde_json::Value> = crate::sandbox::paths::events(&dir).into_iter().filter(|e| e["kind"] == "stopped").collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(stopped.len(), 1, "{stopped:?}");
+        assert_eq!((&stopped[0]["pid"], &stopped[0]["name"], &stopped[0]["by"]), (&json!(42), &json!("kept-0"), &json!("watchdog")));
+        assert!(stopped[0]["reason"].as_str().unwrap().contains("memory cap (128 MB)"), "{stopped:?}");
+    }
 
     fn budgets(apps: Budget, containers: Budget) -> Budgets {
         Budgets { containers, clusters: NONE, apps }

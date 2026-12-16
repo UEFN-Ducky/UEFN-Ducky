@@ -528,7 +528,7 @@ fn start_with(walls: Walls, vm: VmFor, conv_id: &str, name: &str, argv: Vec<Stri
     let job = job.and_then(|job| job.adopt(&child).then_some(job));
     #[cfg(windows)]
     let os_holds = job.is_some();
-    // ponytail: macOS/Linux keep posix::limit, but only the watchdog holds a tree's caps there.
+    // ponytail: macOS/Linux: only the watchdog holds a tree's caps there.
     #[cfg(not(windows))]
     let os_holds = false;
     let shared = Arc::new(Mutex::new((log.clone(), 0u64)));
@@ -812,32 +812,38 @@ mod job {
 mod posix {
     use std::os::unix::process::CommandExt;
 
+    #[cfg(target_os = "linux")]
     unsafe extern "C" {
-        fn setrlimit(resource: i32, limit: *const [u64; 2]) -> i32;
-        #[cfg(target_os = "linux")]
         fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
     }
 
-    #[cfg(target_os = "linux")]
-    const RLIMIT_AS: i32 = 9;
-    #[cfg(not(target_os = "linux"))]
-    const RLIMIT_AS: i32 = 5;
-
-    /// Its own process group, its address space capped; on Linux it dies with Ducky.
-    pub fn limit(command: &mut std::process::Command, memory_mb: i64) {
+    /// Its own process group; on Linux it dies with Ducky. Its memory is the watchdog's to
+    /// hold (resident memory, the whole tree). Never an address-space rlimit: that counts
+    /// reservations, not use, and the walls helper, bwrap, a threaded program or Node reserve
+    /// far more than their cap, so the start died at once with no output.
+    pub fn limit(command: &mut std::process::Command, _memory_mb: i64) {
         command.process_group(0);
-        let cap = u64::try_from(memory_mb.max(0)).unwrap_or(0) * 1024 * 1024;
+        #[cfg(target_os = "linux")]
         // SAFETY: only async-signal-safe calls between fork and exec.
         unsafe {
-            command.pre_exec(move || {
-                // The outer `unsafe` covers this closure: an inner block is an unused_unsafe error.
-                #[cfg(target_os = "linux")]
+            command.pre_exec(|| {
                 prctl(1, 9, 0, 0, 0); // PR_SET_PDEATHSIG, SIGKILL
-                if cap > 0 {
-                    setrlimit(RLIMIT_AS, &[cap, cap]);
-                }
                 Ok(())
             });
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn a_small_cap_never_stops_the_start() {
+            // A 1 MB address space would fail this exec; the cap is the watchdog's, not an rlimit.
+            let mut sh = std::process::Command::new("/bin/sh");
+            sh.args(["-c", "echo started"]);
+            super::limit(&mut sh, 1);
+            let out = sh.output().expect("sh starts");
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "started");
         }
     }
 }

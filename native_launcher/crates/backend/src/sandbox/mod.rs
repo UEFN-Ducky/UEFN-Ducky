@@ -1077,7 +1077,13 @@ async fn launch(conv_id: &str, program: &str, args: Vec<String>, cwd: &str, name
             .await;
             out["error"] = json!(format!("{} Hit its memory cap.", exited_at_once(&prog.name, code, &tail_text)));
         } else {
-            out["error"] = json!(exited_at_once(&prog.name, code, &tail_text));
+            // Stopped by Ducky's own watchdog (no memory cgroup on this PC): its reason, not
+            // "ended with no exit code and wrote nothing".
+            let stopped = watchdog::reason(&format!("{conv_id}/{}", prog.name));
+            out["error"] = json!(match stopped {
+                Some(why) => format!("{} {why}", exited_at_once(&prog.name, code, &tail_text)),
+                None => exited_at_once(&prog.name, code, &tail_text),
+            });
         }
     }
     Ok(out)
@@ -1864,6 +1870,10 @@ mod tests {
         assert_eq!(why, "It exited right away (leak-relay exited 0xC0000142; it wrote: sandbox walls: backend_error: ~\\app failed). Its output is above.");
         assert_eq!(exited_at_once("web", Some(3), ""), "It exited right away (web exited 3 and wrote nothing). Its output is above.");
         assert!(body_of("async fn launch(").contains("exited_at_once(&prog.name, code"), "the launch answer uses it");
+        // A program the watchdog stopped in its first second: the answer gives Ducky's reason,
+        // read under the row name the watchdog watches apps by.
+        assert!(body_of("async fn launch(").contains(r#"watchdog::reason(&format!("{conv_id}/{}", prog.name))"#));
+        assert!(include_str!("watchdog.rs").contains(r#"name: format!("{}/{}", p.conv_id, p.name)"#), "app rows are named <chat>/<name>");
     }
 
     #[test]

@@ -1307,10 +1307,20 @@ extern "C" fn helper_start() {
 /// This process's arguments, readable before `main` (on Linux std fills its own later).
 fn early_args() -> Vec<String> {
     if cfg!(target_os = "linux") {
-        let raw = fs::read("/proc/self/cmdline").unwrap_or_default();
-        return raw.split(|b| *b == 0).map(|w| String::from_utf8_lossy(w).into_owned()).collect();
+        return cmdline_words(&fs::read("/proc/self/cmdline").unwrap_or_default());
     }
     std::env::args_os().map(|w| w.to_string_lossy().into_owned()).collect()
+}
+
+/// `/proc/self/cmdline`'s words. Each one ends with a NUL, the last one too: split as is, the
+/// file gives one more, empty, word, which the helper would hand the walled program
+/// (`bash --noprofile --norc ''`: "bash: : No such file or directory").
+fn cmdline_words(raw: &[u8]) -> Vec<String> {
+    let raw = raw.strip_suffix(&[0]).unwrap_or(raw);
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    raw.split(|b| *b == 0).map(|w| String::from_utf8_lossy(w).into_owned()).collect()
 }
 
 /// The helper's own words when `args` is a `sandbox-exec` start, else `None` (a test run).
@@ -1903,6 +1913,10 @@ mod plain {
         for run in [&["t.exe"][..], &["t.exe", "--ignored", "sandbox-exec"], &["t.exe", "tools::c"], &[]] {
             assert_eq!(helper_words(&words(run)), None, "{run:?}");
         }
+        // Linux reads the words from /proc/self/cmdline: its closing NUL is no extra, empty word.
+        assert_eq!(cmdline_words(b"t\0sandbox-exec\0--\0/usr/bin/bash\0--norc\0"), words(&["t", "sandbox-exec", "--", "/usr/bin/bash", "--norc"]));
+        assert_eq!(cmdline_words(b"t\0a\0\0"), words(&["t", "a", ""]), "an empty last argument stays");
+        assert!(cmdline_words(b"").is_empty());
         // The child holds the backend's hooks: a source check, since connecting is per process.
         let me = include_str!("tools.rs");
         assert!(me.contains("backend::sandbox::start_up(&backend_api)"), "Sbx::open must connect the walls");

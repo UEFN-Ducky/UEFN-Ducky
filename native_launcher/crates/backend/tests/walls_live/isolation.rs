@@ -679,6 +679,11 @@ impl Walled {
 
     /// `program args…` started the way `walls::command` starts it in this sandbox.
     fn command(&self, program: &Path, args: &[String], extra: &[(&str, &str)]) -> wrapper::Walled<Command> {
+        // As every product start does (`walls::hold`): the rules grant Ducky's own folders,
+        // `temp/cargo-target` among them, and on macOS and Linux they must exist before a start.
+        if !cfg!(windows) {
+            walls::linux::make_own(&self.sb.dir).unwrap_or_else(|why| panic!("the sandbox's own folders: {why}"));
+        }
         let mut argv = vec![ps(program)];
         argv.extend(args.iter().cloned());
         let wrapped = wrapper::wrapped_for(&helper_exe(), &argv, &self.sb.owner, &self.m.level, |_| Ok(self.policy.clone()))
