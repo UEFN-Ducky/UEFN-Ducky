@@ -237,6 +237,15 @@ impl Vm {
         self.host_gate()
     }
 
+    /// The VM set up as a sandbox needs it (the Sandbox tab's start, the set-up check): ready,
+    /// and the sandbox image built. A machine that comes up but can't build the image (no DNS
+    /// in the guest, no registry) is not set up: the image's own reason, never a "ready" that
+    /// every first job then refuses.
+    pub fn set_up_blocking(&self) -> VmResult<()> {
+        self.ready_blocking()?;
+        set_up_answer(image::ensure_box_image(self))
+    }
+
     /// A machine that can dial the PC is not ready: `host_blocked` false refuses, with the
     /// machine's own reason. A machine with no answer yet is asked once (`reblock`).
     fn host_gate(&self) -> VmResult<()> {
@@ -792,6 +801,17 @@ impl Installer for Vm {}
 pub const JOB_WAKE_WAIT: Duration = Duration::from_secs(300);
 
 static VM: OnceLock<Arc<Vm>> = OnceLock::new();
+
+/// [`Vm::set_up_blocking`]'s answer for the image step: built is set up; another process still
+/// building it is "try again shortly" (the tab's `setting_up`); a failed build refuses with its
+/// own sentence.
+fn set_up_answer(image: Result<image::BoxImage, String>) -> VmResult<()> {
+    match image {
+        Ok(image::BoxImage::Ready(_)) => Ok(()),
+        Ok(image::BoxImage::SettingUp) => Err(VmError::Refused { reason: engine::SETTING_UP.into(), fix: engine::TRY_AGAIN.into() }),
+        Err(reason) => Err(VmError::Refused { reason, fix: "Check this PC's internet connection, then start the VM again.".into() }),
+    }
+}
 
 /// This Ducky's VM; makes the engine (and its idle watch) on first use.
 pub fn vm() -> &'static Arc<Vm> {
@@ -1567,6 +1587,22 @@ mod tests {
 
     fn owner() -> OwnerKey {
         OwnerKey::new("chat-1", "box-1")
+    }
+
+    #[test]
+    fn set_up_is_not_done_until_the_sandbox_image_is_built() {
+        assert_eq!(set_up_answer(Ok(image::BoxImage::Ready("localhost/ducky-box:abc".into()))), Ok(()));
+        // Another process still builds it: the tab's "setting up", asked again shortly.
+        assert!(matches!(set_up_answer(Ok(image::BoxImage::SettingUp)), Err(VmError::Refused { fix, .. }) if fix == engine::TRY_AGAIN));
+        // The guest could not pull the base image (no DNS in a vz guest, Dec 15 2026): refused with the build's own sentence.
+        let failed = "The sandbox image could not be built: Error: pinging container registry registry-1.docker.io: lookup registry-1.docker.io: Temporary failure in name resolution";
+        match set_up_answer(Err(failed.into())) {
+            Err(VmError::Refused { reason, fix }) => assert!(reason == failed && fix != engine::TRY_AGAIN, "{reason} / {fix}"),
+            other => panic!("{other:?}"),
+        }
+        // The tab's start and the set-up check both go through it.
+        let product = include_str!("mod.rs");
+        assert!(product.contains("actions::vm_start(linux, &click, || vm::vm().set_up_blocking())"));
     }
 
     fn job() -> JobSpec {

@@ -882,6 +882,11 @@ pub fn prober(stack: &str, token: &str) -> String {
     format!("name: {stack}\nservices:\n  probe:\n    image: {BUSYBOX}\n    command: [\"sh\", \"-c\", \"while true; do if wget -qO- -T 2 http://api-a:8080/ | grep -q {token}; then echo PROBE_OK; else echo PROBE_FAIL; fi; sleep 2; done\"]\n")
 }
 
+/// `text`'s lines, each moved `by` spaces right (a fragment placed inside [`kube_web`]).
+fn indent(text: &str, by: usize) -> String {
+    text.lines().map(|l| format!("{}{l}\n", " ".repeat(by))).collect()
+}
+
 /// A Deployment serving `token` on `hostPort`; `spec_extra` / `mounts` add one thing.
 pub fn kube_web(name: &str, port: u16, token: &str, spec_extra: &str, mounts: &str) -> String {
     format!(

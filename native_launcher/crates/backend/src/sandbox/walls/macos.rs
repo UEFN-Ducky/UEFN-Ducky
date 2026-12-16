@@ -122,6 +122,23 @@ pub fn trust_hint(mac: bool, output: &str) -> &'static str {
     }
 }
 
+/// Said when a Chromium-based browser stopped at start inside the Mac's walls: it registers a
+/// Mach service (`bootstrap_check_in` of its MachPortRendezvousServer), which the walls refuse
+/// as they refuse every new Mach service.
+pub const CHROMIUM_HINT: &str = "Chromium-based browsers (Chrome, Edge, Playwright's and Puppeteer's Chromium) can't start inside the Mac's walls: \
+    they register a Mach service at start, and the walls refuse that. Run the browser in an image instead (sandbox_run with image), \
+    or use Playwright's WebKit or Firefox here.";
+
+/// [`CHROMIUM_HINT`] when a walled run's `output` on a Mac shows Chromium's refused Mach
+/// registration, else ''.
+pub fn chromium_hint(mac: bool, output: &str) -> &'static str {
+    if mac && output.contains("bootstrap_check_in") && output.contains("MachPortRendezvousServer") {
+        CHROMIUM_HINT
+    } else {
+        ""
+    }
+}
+
 /// Where `xcode-select` keeps its choice of developer folder (Xcode or the Command Line Tools).
 pub const DEVELOPER_DIR_LINKS: &[&str] = &["/private/var/db/xcode_select_link", "/private/var/select/developer_dir"];
 /// The developer folder when nothing was chosen and only the Command Line Tools are installed.

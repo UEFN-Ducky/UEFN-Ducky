@@ -326,8 +326,7 @@ async fn stop_leftovers(session_id: &str, mut result: Value) -> Value {
 
 /// The login hint (S3.10) when a walled git command failed to sign in; before the loopback hint.
 fn add_login_hint(answer: &mut Value) {
-    let text = format!("{}\n{}", crate::store::pyjson::pystr(&answer["output"]), crate::store::pyjson::pystr(&answer["error"]));
-    let hint = policy::login_hint(&text);
+    let hint = policy::login_hint(&said(answer));
     if !hint.is_empty() {
         add_hint(answer, hint);
     }
@@ -340,11 +339,26 @@ fn add_trust_hint(answer: &mut Value) {
 }
 
 fn add_trust_hint_on(mac: bool, answer: &mut Value) {
-    let text = format!("{}\n{}", crate::store::pyjson::pystr(&answer["output"]), crate::store::pyjson::pystr(&answer["error"]));
-    let hint = walls::macos::trust_hint(mac, &text);
-    if !hint.is_empty() {
-        add_hint(answer, hint);
+    let text = said(answer);
+    for hint in [walls::macos::trust_hint(mac, &text), walls::macos::chromium_hint(mac, &text)] {
+        if !hint.is_empty() {
+            add_hint(answer, hint);
+        }
     }
+}
+
+/// Why Ducky's watchdog stopped what a terminal run started (the apps budget, S8.32), once:
+/// otherwise the answer says only "exit code 143".
+fn add_watchdog_reason(conv_id: &str, session: &str, answer: &mut Value) {
+    if let Some(why) = watchdog::reason(&format!("{conv_id}/terminal-{session}")) {
+        add_hint(answer, &why);
+    }
+}
+
+/// What a run's answer says: its output (`output_tail` from a terminal run, `output`
+/// elsewhere) and its error.
+fn said(answer: &Value) -> String {
+    ["output", "output_tail", "error"].iter().map(|key| crate::store::pyjson::pystr(&answer[*key])).collect::<Vec<_>>().join("\n")
 }
 
 /// `hint` added to an answer after any hint already there (a login hint stays first).
@@ -647,6 +661,7 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
         out.insert("shell".into(), json!(ran));
         drop(letter);
         let mut out = Value::Object(out);
+        add_watchdog_reason(conv_id, &session, &mut out);
         add_login_hint(&mut out);
         add_trust_hint(&mut out);
         loopback_hint(conv_id, &mut out);
@@ -1642,7 +1657,7 @@ fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory
     let linux = cfg!(target_os = "linux");
     // Start is how the VM first comes up: it needs neither the inventory nor a running engine.
     if name == "sandbox_vm_start" {
-        return actions::vm_start(linux, &click, || vm::vm().ready_blocking());
+        return actions::vm_start(linux, &click, || vm::vm().set_up_blocking());
     }
     let (Some(inv), Some(engine)) = (inv, engine) else {
         return refuse("disconnected", "Ducky's Linux VM is not set up on this PC yet.".into());
@@ -1870,6 +1885,9 @@ mod tests {
         assert_eq!(why, "It exited right away (leak-relay exited 0xC0000142; it wrote: sandbox walls: backend_error: ~\\app failed). Its output is above.");
         assert_eq!(exited_at_once("web", Some(3), ""), "It exited right away (web exited 3 and wrote nothing). Its output is above.");
         assert!(body_of("async fn launch(").contains("exited_at_once(&prog.name, code"), "the launch answer uses it");
+        // A terminal run whose command the watchdog stopped says why, under the terminal row's name.
+        assert!(body_of("async fn run_command(").contains("add_watchdog_reason(conv_id, &session, &mut out)"));
+        assert!(include_str!("resource_control.rs").contains(r#"name: format!("{chat}/terminal-{session}")"#), "terminal rows are named <chat>/terminal-<session>");
         // A program the watchdog stopped in its first second: the answer gives Ducky's reason,
         // read under the row name the watchdog watches apps by.
         assert!(body_of("async fn launch(").contains(r#"watchdog::reason(&format!("{conv_id}/{}", prog.name))"#));
@@ -2066,6 +2084,18 @@ mod tests {
         let mut answer = failed();
         add_trust_hint_on(true, &mut answer);
         assert_eq!(answer["hint"], walls::macos::TRUST_HINT);
+        // A terminal run's answer carries its output as `output_tail` (pip's walled failure).
+        let mut ran = json!({"ok": false, "exit_code": 1, "output_tail": "Could not fetch URL https://pypi.org/simple/pip/: There was a problem confirming the ssl certificate: ('OSStatus -26276',) - skipping"});
+        add_trust_hint_on(true, &mut ran);
+        assert_eq!(ran["hint"], walls::macos::TRUST_HINT, "{ran}");
+        // Chromium's refused Mach registration names the limit and the way around it.
+        let chromium = "[1215/181421.058459:FATAL:base/apple/mach_port_rendezvous_mac.cc:159] Check failed: kr == KERN_SUCCESS. bootstrap_check_in org.chromium.Chromium.MachPortRendezvousServer.56837: Permission denied (1100)";
+        let mut browser = json!({"ok": false, "exit_code": 1, "output_tail": chromium});
+        add_trust_hint_on(true, &mut browser);
+        assert_eq!(browser["hint"], walls::macos::CHROMIUM_HINT, "{browser}");
+        let mut browser_elsewhere = json!({"ok": false, "output_tail": chromium});
+        add_trust_hint_on(false, &mut browser_elsewhere);
+        assert!(browser_elsewhere.get("hint").is_none());
         assert_eq!(answer["exit_code"], 60, "the answer itself is unchanged");
         let mut elsewhere = failed();
         add_trust_hint_on(false, &mut elsewhere);

@@ -184,10 +184,14 @@ fn merge(into: &mut Value, from: Value) {
     }
 }
 
-/// `host.lima.internal`: Lima's user network maps it to the Mac's 127.0.0.1.
+/// `host.lima.internal`: Lima's user network maps it to the Mac's 127.0.0.1. With `vmType: vz`
+/// it is also the guest's only nameserver (Lima's `cidata`: `SlirpDNS = GatewayIP` for VZ), so
+/// its port 53 stays open ([`DNS_PORT`]) and everything else to it is rejected.
 pub const HOST_GATEWAY: &str = "192.168.5.2";
-/// Lima's DNS inside the guest: never blocked.
+/// Lima's DNS inside a QEMU guest: never blocked.
 pub const GUEST_DNS: &str = "192.168.5.3";
+/// DNS on [`HOST_GATEWAY`], over UDP and TCP: Lima's own resolver, the one hole in the block.
+pub const DNS_PORT: u16 = 53;
 /// The guest chain holding every Mac address; flushed and refilled on each apply.
 pub const HOST_CHAIN: &str = "DUCKY-HOST";
 
@@ -212,6 +216,9 @@ pub fn host_block_rules(addresses: &[std::net::IpAddr]) -> String {
         for chain in ["OUTPUT", "FORWARD"] {
             lines.push(format!("{table} -C {chain} -j {HOST_CHAIN} 2>/dev/null || {table} -I {chain} 1 -j {HOST_CHAIN}"));
         }
+    }
+    for proto in ["udp", "tcp"] {
+        lines.push(format!("iptables -A {HOST_CHAIN} -d {HOST_GATEWAY} -p {proto} --dport {DNS_PORT} -j RETURN"));
     }
     lines.push(format!("iptables -A {HOST_CHAIN} -d {HOST_GATEWAY} -j REJECT"));
     for ip in blockable(addresses) {
@@ -347,10 +354,14 @@ mod tests {
     fn lima_yaml_rejects_the_host_gateway() {
         let text = render(Path::new("/s"), None);
         // Containers too (FORWARD), and on every boot: Lima reruns system provision scripts.
-        for chain in ["OUTPUT", "FORWARD"] {
-            assert!(text.contains(&format!("iptables -I {chain} 1 -d 192.168.5.2 -j REJECT")), "{chain}");
-        }
+        assert!(text.contains("iptables -I $chain 1 -d 192.168.5.2 -j REJECT"));
         assert!(!text.contains("192.168.5.3 -j"), "DNS must stay open");
+        // vz's DNS is the gateway's port 53: let through, and inserted after the REJECT so it
+        // sits above it (an `-I 1` goes first).
+        let accept = "iptables -I $chain 1 -d 192.168.5.2 -p $proto --dport 53 -j ACCEPT";
+        let reject = "iptables -I $chain 1 -d 192.168.5.2 -j REJECT";
+        assert!(text.find(accept).is_some_and(|at| at > text.find(reject).unwrap()), "{text}");
+        assert!(text.contains("for chain in OUTPUT FORWARD; do") && text.contains("for proto in udp tcp; do"));
         assert!(text.contains("  hostLoopback: false\n"));
     }
 
@@ -394,7 +405,15 @@ mod tests {
     fn loopback_and_dns_stay_out_of_the_list() {
         let script = host_block_rules(&ips(&["127.0.0.1", "::1", "0.0.0.0", "192.168.5.3", "224.0.0.251", "192.168.1.20", "192.168.1.20"]));
         let rejected: Vec<&str> = script.lines().filter(|line| line.contains(" -A DUCKY-HOST ")).collect();
-        assert_eq!(rejected, ["iptables -A DUCKY-HOST -d 192.168.5.2 -j REJECT", "iptables -A DUCKY-HOST -d 192.168.1.20 -j REJECT"]);
+        assert_eq!(
+            rejected,
+            [
+                "iptables -A DUCKY-HOST -d 192.168.5.2 -p udp --dport 53 -j RETURN",
+                "iptables -A DUCKY-HOST -d 192.168.5.2 -p tcp --dport 53 -j RETURN",
+                "iptables -A DUCKY-HOST -d 192.168.5.2 -j REJECT",
+                "iptables -A DUCKY-HOST -d 192.168.1.20 -j REJECT"
+            ]
+        );
     }
 
     fn tools() -> PathBuf {

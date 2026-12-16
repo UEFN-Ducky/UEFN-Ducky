@@ -28,7 +28,7 @@
 //! - Binding the 0.0.0.0 canary may raise a firewall prompt on a PC that never ran this
 //!   test binary; the case prints that first and never changes a firewall setting.
 //! - `WALLS_LIVE_SETUP_VM=1` lets `setup_vm_on_a_fresh_machine` set Ducky's Linux VM up as the
-//!   Sandbox tab's click does (`sandbox_vm_start`: `vm::vm().ready_blocking()`). A fresh CI
+//!   Sandbox tab's click does (`sandbox_vm_start`: `vm::vm().set_up_blocking()`, the sandbox image too). A fresh CI
 //!   machine runs it first; without the variable it prints a skip and touches nothing.
 //! - Each case has its own `OwnerKey` and `DataRoot`; [`Owned`] removes only that owner's
 //!   resources and containers when the case ends, passed or failed.
@@ -945,7 +945,7 @@ fn setup_vm_on_a_fresh_machine() {
     let before = if live_engine().is_some() { "set up before" } else { "never set up" };
     let _g = alone();
     eprintln!("walls-live: setting Ducky's Linux VM up as the Sandbox tab does (this PC: {before}); a first set-up downloads the engine and takes minutes");
-    let took = match set_up_vm(|| vm::vm().ready_blocking(), SETUP_WAIT, Duration::from_secs(5)) {
+    let took = match set_up_vm(|| vm::vm().set_up_blocking(), SETUP_WAIT, Duration::from_secs(5)) {
         Ok(took) => took,
         Err(why) => panic!("walls-live: guests::{case}: the product's set-up did not end ready: {why}"),
     };
@@ -1237,7 +1237,7 @@ mod checks {
         let src = include_str!("guests.rs").replace("\r\n", "\n");
         let body = &src[src.find("\nfn setup_vm_on_a_fresh_machine()").unwrap()..];
         let body = &body[..body.find("\n}\n").unwrap()];
-        assert!(body.find("!= Ok(\"1\")").unwrap() < body.find("ready_blocking()").unwrap(), "the variable is read before anything is set up");
+        assert!(body.find("!= Ok(\"1\")").unwrap() < body.find("set_up_blocking()").unwrap(), "the variable is read before anything is set up");
         assert_eq!(SETUP_ENV, "WALLS_LIVE_SETUP_VM");
     }
 

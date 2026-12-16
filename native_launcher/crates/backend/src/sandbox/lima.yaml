@@ -25,10 +25,16 @@ provision:
     command -v podman >/dev/null 2>&1 || dnf -y install --best podman
     command -v iptables >/dev/null 2>&1 || dnf -y install --best iptables-nft
     # host.lima.internal (192.168.5.2) is the Mac's 127.0.0.1: closed again on every boot, in case
-    # hostLoopback above is ignored. DNS on 192.168.5.3 stays open. This is the floor: once the VM
-    # is up, vm/macos.rs block_host also rejects the Mac's own addresses (chain DUCKY-HOST).
-    iptables -C OUTPUT -d 192.168.5.2 -j REJECT 2>/dev/null || iptables -I OUTPUT 1 -d 192.168.5.2 -j REJECT
-    iptables -C FORWARD -d 192.168.5.2 -j REJECT 2>/dev/null || iptables -I FORWARD 1 -d 192.168.5.2 -j REJECT
+    # hostLoopback above is ignored. Its port 53 stays open: with vmType vz Lima's DNS answers on
+    # the gateway itself (the guest's only nameserver), so closing it left the guest with no DNS.
+    # This is the floor: once the VM is up, vm/macos.rs block_host also rejects the Mac's own
+    # addresses (chain DUCKY-HOST). Each ACCEPT is inserted after its REJECT, so it comes first.
+    for chain in OUTPUT FORWARD; do
+      iptables -C $chain -d 192.168.5.2 -j REJECT 2>/dev/null || iptables -I $chain 1 -d 192.168.5.2 -j REJECT
+      for proto in udp tcp; do
+        iptables -C $chain -d 192.168.5.2 -p $proto --dport 53 -j ACCEPT 2>/dev/null || iptables -I $chain 1 -d 192.168.5.2 -p $proto --dport 53 -j ACCEPT
+      done
+    done
     # Pulls resolve short names on docker.io only, never through a registry the person set up.
     mkdir -p /etc/containers/registries.conf.d
     printf 'unqualified-search-registries = ["docker.io"]\nshort-name-mode = "enforcing"\n' > /etc/containers/registries.conf.d/50-ducky.conf

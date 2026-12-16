@@ -2,14 +2,13 @@
 # and Intel (macos-15-intel), and the panel's vitest.
 # No retry: a test that fails here is fixed, never re-run until it passes.
 #
-# The sandbox walls checks (S9.4 native Seatbelt, S9.17 the Mac's Linux VM, its cluster set and
+# The sandbox walls checks (S9.4 native Seatbelt, S9.17 the Mac's Linux VM and
 # the S9.21/22/24/26 desktop project cases, the native leak cases and the macOS-only unit tests)
 # run only when `walls` is set and `candidate_sha` names the one commit under test: started by
 # hand, or called by the release (`workflow_call`). Each group is its own job and writes an
 # S9.27 result row; a runner that can't run a set records why instead of passing it.
 # Required hosts: macOS 15+ for the native and unit sets, macOS 13+ with nested virtualization
-# (kern.hv_support=1) for the VM sets (the product downloads its own pinned Lima), 14 GB or
-# more for the k8s set.
+# (kern.hv_support=1) for the VM sets (the product downloads its own pinned Lima).
 name: macos-tests
 
 # Manual, PR or called by the release: a push to main starts nothing (each run costs CI credits).
@@ -220,14 +219,13 @@ jobs:
                "expect_level": "", "min_mem_gb": 0, "min_macos": 15,
                "sandbox_check": False, "required": True},
               {"id": "vm-x64", "group": "vm", "runner": vm_runner, "arch": "x64",
-               # caps:: alone would also pick caps::net::sockets_ (S9.29, a PC only).
-               "mode": "vm", "sets": "vm images stacks kube caps::container_ caps::budget_",
+               # caps:: alone would also pick caps::net::sockets_ (S9.29, a PC only). No stacks
+               # or kube: compose stacks and Kubernetes files are refused in this version.
+               "mode": "vm", "sets": "vm images caps::container_ caps::budget_",
                "desktop": "project_ data_ images_ soak_", "lib": "", "expect_level": "",
                "min_mem_gb": 0, "min_macos": 13, "sandbox_check": True, "required": False},
-              # A second VM: only on a runner with 14 GB or more.
-              {"id": "cluster-x64", "group": "cluster", "runner": vm_runner, "arch": "x64",
-               "mode": "vm", "sets": "k8s", "desktop": "", "lib": "", "expect_level": "",
-               "min_mem_gb": 14, "min_macos": 13, "sandbox_check": False, "required": False},
+              # No cluster job: a Kubernetes cluster is refused in this version, so walls=cluster
+              # runs the macOS unit tests alone.
           ]
           INTEL, ARM = {"macos-15-intel", "macos-15-large"}, {"macos-26"}
           for e in ALL:
@@ -370,11 +368,9 @@ jobs:
         id: build
         if: ${{ steps.cap.outputs.ok == 'true' && matrix.mode != 'lib' }}
         env:
-          SANDBOX_CHECK: ${{ matrix.sandbox_check }}
           MODE: ${{ matrix.mode }}
         run: |
           cargo build --profile backend -p backend --bin Ducky-Backend --manifest-path native_launcher/Cargo.toml
-          [ "$SANDBOX_CHECK" != true ] || cargo build --release -p ducky-launcher --manifest-path native_launcher/Cargo.toml
           # VM jobs: the live cases are built here, so VM set-up's limit times the set-up only.
           [ "$MODE" != vm ] || cargo test --manifest-path native_launcher/Cargo.toml -p backend --test walls_live --no-run
 
@@ -462,9 +458,10 @@ jobs:
       - name: sandbox-check --full
         if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.sandbox_check }}
         run: |
-          exe="native_launcher/target/release/UEFN-Ducky"
+          # The backend binary the Build step made answers `sandbox-check` itself, as on Linux.
+          exe="native_launcher/target/backend/Ducky-Backend"
           if [ ! -x "$exe" ]; then
-            echo '{"target":"sandbox-check","name":"full","outcome":"fail","tests_matched":0,"passed":0,"failed":1,"skipped":0,"cause":"UEFN-Ducky not built"}' >> "$RESULTS/sets.jsonl"
+            echo '{"target":"sandbox-check","name":"full","outcome":"fail","tests_matched":0,"passed":0,"failed":1,"skipped":0,"cause":"Ducky-Backend not built"}' >> "$RESULTS/sets.jsonl"
             echo "::error::$exe was not built"; exit 1
           fi
           set +e; "$exe" sandbox-check --full; code=$?; set -e

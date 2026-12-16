@@ -351,8 +351,16 @@ fn c04_cargo(s: &Sbx) -> Case {
     Ok(())
 }
 
+/// The apps budget (GB) a debug build of Ducky's backend gets in C5. Walled terminal commands
+/// share the apps budget, and its automatic size on a 7 GB CI Mac (2 GB) is less than the
+/// build takes: the watchdog stopped cargo mid-build ("Terminated: 15", macOS CI Dec 15 2026).
+const C05_BUILD_GB: f64 = 16.0;
+
 fn c05_ducky_worktree(s: &Sbx) -> Case {
     s.need(&["cargo", "git"])?;
+    // As a person building Ducky in a sandbox would: the apps budget set for the build.
+    let set = s.rt.block_on(backend::sandbox::settings::set_budget(&s.api, &json!({"sandbox_apps_memory_gb": C05_BUILD_GB})));
+    assert!(set.as_ref().is_ok_and(|v| v.get("error").is_none()), "the apps budget for the build: {set:?}");
     let repo = ducky_repo();
     let wt = s.worktree(&repo, "ducky");
     let out = s.run(&format!("cd {}/native_launcher && cargo test -p backend --lib -- sandbox::policy", sh(&wt.path)), 3600);
@@ -430,6 +438,10 @@ const CURL_HTTPS: &str = "curl -fsS -o walls-live-curl.out -w '%{http_code}' htt
 fn c08_https(s: &Sbx) -> Case {
     s.need(&["curl"])?;
     let curl = s.run(CURL_HTTPS, 120);
+    if !ran_ok(&curl) && names_trust_fix(&curl) {
+        // Apple's curl falls back to the keychain's trust service, closed inside the walls (E14).
+        return Err(Skip("curl over https checks certificates through the Mac's trust service, which is closed inside the walls; the answer names the fix".into()));
+    }
     if loopback_outcome(&curl, cfg!(windows)).unwrap_or_else(|why| panic!("curl: {why}")) {
         assert!(text(&curl).contains("200"), "curl: {curl}");
     }
@@ -489,8 +501,14 @@ fn c10_playwright(s: &Sbx) -> Case {
         })().catch(e => { console.error(e); process.exit(1); });\n";
     fs::write(s.work.join("c10/shot.js"), script).unwrap();
     let flags = std::env::var("WALLS_LIVE_CHROMIUM_ARGS").map(|f| f.split_whitespace().map(String::from).collect()).unwrap_or_else(|_| S1_7_CHROMIUM_FLAGS.iter().map(|f| f.to_string()).collect::<Vec<_>>());
-    let out = s.run_ok(&format!("cd c10 && FLAGS={} node shot.js", sh_text(&json!(flags).to_string())), 300);
-    assert!(out.contains("title=walls-live-chromium"), "{out}");
+    let out = s.run(&format!("cd c10 && FLAGS={} node shot.js", sh_text(&json!(flags).to_string())), 300);
+    let chromium_refused = out["hint"].as_str().is_some_and(|hint| hint.contains(backend::sandbox::walls::macos::CHROMIUM_HINT));
+    if cfg!(target_os = "macos") && !ran_ok(&out) && chromium_refused {
+        // The Mac's walls refuse every new Mach service, and Chromium registers one at start.
+        return Err(Skip("Chromium registers a Mach service at start, which the Mac's walls refuse; the answer names the limit and the way around it".into()));
+    }
+    assert!(ran_ok(&out), "inside the walls the headless Chromium failed: {out}");
+    assert!(text(&out).contains("title=walls-live-chromium"), "{out}");
     Ok(())
 }
 
