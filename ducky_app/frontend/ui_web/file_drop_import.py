@@ -130,6 +130,9 @@ def _on_drop(window: Any, api: Any, event: Any) -> None:
 
 
 def _notify_open_external(window: Any, paths: list[str]) -> None:
+    from frontend.open_files import allow_outside
+
+    allow_outside(paths)
     payload = json.dumps({"paths": paths})
     schedule_evaluate_js(
         window,

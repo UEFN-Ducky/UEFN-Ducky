@@ -91,6 +91,22 @@ def test_write_ext_rejects_png(tmp_path):
     assert f.read_bytes() == png
 
 
+def test_only_an_opened_file_reads_from_outside(tmp_path, real_outside_gate):
+    from frontend import open_files
+
+    opened, other = tmp_path / "Opened.txt", tmp_path / "other.txt"
+    opened.write_text("o", encoding="utf-8")
+    other.write_text("x", encoding="utf-8")
+    with pytest.raises(ValueError, match="Only a file you opened in Ducky"):
+        read_project_file(_ext(opened))
+    open_files.enqueue_open_paths([str(opened)])
+    assert read_project_file(_ext(opened))["content"] == "o"
+    assert read_project_file(_ext(str(opened).lower()))["content"] == "o"  # the page lowercases ext: paths
+    with pytest.raises(ValueError, match="Only a file you opened in Ducky"):
+        write_external_file(_ext(other), "y")
+    assert other.read_text(encoding="utf-8") == "x"
+
+
 def test_read_ext_png_is_image_not_hex(tmp_path):
     import base64
 

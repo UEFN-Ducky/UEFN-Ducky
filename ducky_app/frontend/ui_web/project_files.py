@@ -329,16 +329,21 @@ def _encode_ext_path(path: Path) -> str:
 
 
 def _decode_ext_path(encoded: str) -> Path:
-    """Decode an ext: key into an absolute path. Unlike abs:, this is NOT gated to
-    workspace folders — an ext: key only ever comes from a file the user dragged into
-    the panel, so the drop itself is the authorization to read it."""
+    """Decode an ext: key into an absolute path: only a file the person opened in Ducky
+    (Open with, a second launch, a drop on the editor), so a phone or the website can't
+    name ``~/.ssh/id_rsa`` and read it."""
+    from frontend.open_files import OUTSIDE_NOT_OPENED, outside_allowed
+
     raw = (encoded or "").strip().replace("\\", "/")
     if not raw.lower().startswith(EXT_PATH_PREFIX.lower()):
         raise ValueError(f"Not an external file path: {encoded!r}")
     abs_part = raw[len(EXT_PATH_PREFIX) :]
     if not abs_part:
         raise ValueError(f"Empty external file path: {encoded!r}")
-    return Path(abs_part).resolve()
+    target = Path(abs_part).resolve()
+    if not outside_allowed(target):
+        raise ValueError(f"{OUTSIDE_NOT_OPENED}: {raw!r}")
+    return target
 
 
 def _is_ext_encoded_path(relative_path: str) -> bool:

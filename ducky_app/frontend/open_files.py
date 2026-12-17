@@ -31,6 +31,32 @@ _pending_links: list[str] = []
 _open_handler: Callable[[list[str]], None] | None = None
 _link_handler: Callable[[list[str]], None] | None = None
 
+# Files the person opened from outside every project (Open with, a second launch, a drop on
+# the editor): the only ext: paths a panel call reads or saves (files/paths.rs allow_outside).
+# ponytail: kept in memory only; Rust also keeps it in opened-outside.json for restored tabs.
+_opened_outside: set[str] = set()
+OUTSIDE_NOT_OPENED = ("Only a file you opened in Ducky (Open with, or dropped on the editor) "
+                      "can be read from outside the project")
+
+
+def _outside_key(path: str | Path) -> str:
+    try:
+        resolved = Path(path).resolve()
+    except (OSError, RuntimeError, ValueError):
+        resolved = Path(path)
+    return str(resolved).replace("\\", "/").lower()
+
+
+def allow_outside(paths: list[str]) -> None:
+    """The person opened ``paths`` in Ducky: their ext: paths resolve from now on."""
+    with _pending_lock:
+        _opened_outside.update(_outside_key(p.strip()) for p in paths if (p or "").strip())
+
+
+def outside_allowed(path: str | Path) -> bool:
+    with _pending_lock:
+        return _outside_key(path) in _opened_outside
+
 
 def cli_open_paths(argv: list[str] | None = None) -> list[str]:
     """Absolute paths of existing files passed on the command line (not flags / bridge)."""
@@ -115,6 +141,7 @@ def enqueue_open_paths(paths: list[str]) -> None:
     """Queue absolute paths until React mounts (cold start) or a handler is ready."""
     if not paths:
         return
+    allow_outside(paths)
     with _pending_lock:
         seen = set(_pending_paths)
         for raw in paths:
@@ -177,6 +204,7 @@ def dispatch_open_files(paths: list[str]) -> bool:
     requires a handler — returns False so the caller can retry.
     """
     cleaned = [(p or "").strip() for p in paths if (p or "").strip()]
+    allow_outside(cleaned)
     handler = _open_handler
     if handler is not None:
         try:
