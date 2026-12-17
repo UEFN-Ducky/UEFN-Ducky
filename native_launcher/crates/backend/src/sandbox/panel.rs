@@ -1021,6 +1021,7 @@ fn preview_answer(reg: &crate::sandbox::registry::Registry, args: &Fields) -> Va
     match reg.peek(&owner, &image) {
         Ok(resolved) => {
             preview["image"] = reg.image_info(&image).unwrap_or(Value::Null);
+            stored_platform(&mut preview, &reg.platform);
             preview["cached"] = resolved.cached.into();
             preview["describe"] = reg.describe(&image, &resolved).into();
             preview["digest"] = resolved.id.into();
@@ -1035,6 +1036,15 @@ fn preview_answer(reg: &crate::sandbox::registry::Registry, args: &Fields) -> Va
         Err(why) => return refusal("invalid", unresolved_message(&image, &why), None),
     }
     json!({"ok": true, "preview": preview})
+}
+
+/// A stored image's own platform is what runs: one that isn't this PC's previews as not
+/// runnable here (an arm64 digest read `platform_ok` on an amd64 PC).
+fn stored_platform(preview: &mut Value, host: &str) {
+    if let Some(platform) = preview["image"]["platform"].as_str().map(String::from) {
+        preview["platform_ok"] = (platform == host).into();
+        preview["platform"] = platform.into();
+    }
 }
 
 /// The page's `ContainerSpec` as a saved container's [`Spec`](crate::sandbox::containers::Spec).
@@ -3337,6 +3347,19 @@ mod tests {
         assert!(out["preview"]["note"].as_str().unwrap().contains("isn't on this PC yet"), "{out}");
         assert_eq!(PULLS.load(std::sync::atomic::Ordering::SeqCst), before, "a preview never pulls");
         assert!(body_of("preview_answer").contains("reg.peek(&owner, &image)") && !body_of("preview_answer").contains("reg.resolve("));
+    }
+
+    #[test]
+    fn a_stored_image_for_another_platform_previews_as_not_runnable() {
+        let mut foreign = json!({"platform": "linux/amd64", "platform_ok": true, "image": {"platform": "linux/arm64"}});
+        stored_platform(&mut foreign, "linux/amd64");
+        assert_eq!((&foreign["platform"], &foreign["platform_ok"]), (&json!("linux/arm64"), &json!(false)));
+        let mut native = json!({"platform": "linux/amd64", "platform_ok": true, "image": {"platform": "linux/amd64"}});
+        stored_platform(&mut native, "linux/amd64");
+        assert_eq!(native["platform_ok"], true);
+        let mut unknown = json!({"platform": "linux/amd64", "platform_ok": true, "image": null});
+        stored_platform(&mut unknown, "linux/amd64");
+        assert_eq!(unknown["platform_ok"], true, "nothing stored: the registry's answer stands");
     }
 
     // ── image import and export ──

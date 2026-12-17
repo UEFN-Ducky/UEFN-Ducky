@@ -1607,6 +1607,9 @@ fn ducky_interrupt_and_restart(case: &str) {
     };
     assert!(["cancelled", "failed", "interrupted"].contains(&record["result"].as_str().unwrap_or_default()), "{record}");
     assert_eq!(d.content(&sb, &image), good, "the last good image still serves after the restart");
+    // A started backend prunes sandboxes whose chat it has no record of, and a test chat has
+    // none: the retry's inputs are written again, as the person's would still be there.
+    let good_ctx = d.context(&sb, "good", "good", None);
     d.build(&sb, &good_ctx, "app:current", json!({})).ok();
     assert_eq!(d.content(&sb, &image).0, "good", "the retry works");
 }
