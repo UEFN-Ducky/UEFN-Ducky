@@ -459,7 +459,9 @@ pub fn create_args(spec: &Spec, service: &Value, volume_names: &BTreeMap<String,
     for name in spec.env.keys().chain(spec.secrets.keys()) {
         out.extend(["-e".to_string(), name.clone()]);
     }
-    out.push(spec.image_id.clone());
+    // `<repository>@<digest>`, as a run gives it: a bare `sha256:<manifest digest>` is read as an
+    // image id, and Podman answered "image not known" (exit 125) for an image it held.
+    out.push(run_image::run_reference(&spec.image, &spec.image_id));
     out.extend(spec.command.iter().flatten().cloned());
     out
 }
@@ -986,7 +988,8 @@ mod tests {
         assert_eq!(create(&ctx(&w, &p, CapsLevel::Total), &web()), Ok(Status::Created));
         let made = creates(&p);
         let argv = &made[0];
-        assert_eq!(argv.last().unwrap(), "sha256:10", "nothing after the image id: {argv:?}");
+        assert_eq!(*argv.last().unwrap(), run_image::run_reference(&web().image, "sha256:10"), "nothing after the image: {argv:?}");
+        assert!(argv.last().unwrap().ends_with("@sha256:10"), "repository@digest, never a bare digest: {argv:?}");
         assert!(!argv.iter().any(|a| a == "sh" || a == "--entrypoint"));
         for want in ["127.0.0.1:8080:80/tcp", "--restart=no", "no-new-privileges", "--pull=never", "--memory=256m"] {
             assert!(argv.iter().any(|a| a == want), "{want} in {argv:?}");
@@ -1001,7 +1004,8 @@ mod tests {
         create(&ctx(&w, &p, CapsLevel::Total), &spec).unwrap();
         let made = creates(&p);
         let argv = &made[0];
-        assert_eq!(argv[argv.len() - 4..], ["sha256:10", "nginx", "-g", "daemon off;"]);
+        let image = run_image::run_reference(&web().image, "sha256:10");
+        assert_eq!(argv[argv.len() - 4..], [image.as_str(), "nginx", "-g", "daemon off;"]);
     }
 
     #[test]
@@ -1159,7 +1163,8 @@ mod tests {
         let steps = steps_with(&registry, CapsLevel::Total, &owner, "shop", "create", "api", "shop/api:dev").unwrap();
         assert_eq!(steps.len(), 2, "{steps:?}");
         assert_eq!(steps[0][..2], ["container", "create"]);
-        assert_eq!(steps[0].last().unwrap(), "sha256:12", "the digest runs, nothing after it: {:?}", steps[0]);
+        // By `repository@digest`: a bare `sha256:<digest>` is an image id to Podman ("image not known", 125).
+        assert_eq!(steps[0].last().unwrap(), "docker.io/shop/api@sha256:12", "the digest runs, nothing after it: {:?}", steps[0]);
         for want in ["--pull=never", "--restart=no", "no-new-privileges", "ducky-chat-1-api", "ducky.project=shop", "--memory=1024m"] {
             assert!(steps[0].iter().any(|a| a == want), "{want} in {:?}", steps[0]);
         }
@@ -1175,6 +1180,13 @@ mod tests {
         assert!(steps_with(&registry, CapsLevel::Total, &owner, "shop", "up", "api", "shop/api:dev").is_err());
         assert!(steps_with(&registry, CapsLevel::Total, &owner, "shop", "create", "-api", "shop/api:dev").is_err());
         assert!(steps_with(&registry, CapsLevel::Total, &owner, "shop", "create", "api", "--privileged").is_err());
+    }
+
+    #[test]
+    fn a_create_names_a_pulled_image_by_repository_and_a_chats_build_by_its_id() {
+        let args = |image: &str| create_args(&Spec { image: image.into(), image_id: "sha256:9".into(), ..Spec::default() }, &json!({}), &BTreeMap::new(), "c", "chat-1", "p", CapsLevel::Watched);
+        assert_eq!(args("ghcr.io/nginxinc/nginx-unprivileged@sha256:9").last().unwrap(), "ghcr.io/nginxinc/nginx-unprivileged@sha256:9");
+        assert_eq!(args("localhost/ducky-abc/app:current").last().unwrap(), "sha256:9", "never pulled under a repository name");
     }
 
     #[test]
@@ -1197,7 +1209,7 @@ mod tests {
         for want in ["--memory=1024m", "--cpus=1", "--pids-limit=2048"] {
             assert!(steps[0].iter().any(|a| a == want), "{want} in {:?}", steps[0]);
         }
-        assert_eq!(steps[0].last().unwrap(), "sha256:12");
+        assert_eq!(steps[0].last().unwrap(), "docker.io/shop/api@sha256:12");
     }
 
     #[test]

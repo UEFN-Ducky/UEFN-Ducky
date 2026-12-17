@@ -735,7 +735,15 @@ impl Vm {
                 job.validate()?;
                 Vec::new()
             }
-            ("service", _) => super::project_services::service_jobs(job, owner).map_err(|reason| VmError::BadRequest { reason })?,
+            ("service", _) => {
+                // `create`/`rebuild` resolve their image while the steps are made, and that asks
+                // the VM's Podman: a VM the idle timer stopped answered "Run it again: a run wakes
+                // the VM", and nothing did. Wake first for those, as an image run does.
+                if matches!(verb, Some("create" | "rebuild")) {
+                    self.wake_for_job(cancel)?;
+                }
+                super::project_services::service_jobs(job, owner).map_err(|reason| VmError::BadRequest { reason })?
+            }
             (other, _) => return Err(VmError::BadRequest { reason: format!("the VM runs podman and service jobs, not {other:?}") }),
         };
         match self.engine.state() {
@@ -2295,6 +2303,20 @@ mod tests {
             Err(VmError::Refused { reason, .. }) => assert_eq!(reason, "WSL would not start"),
             other => panic!("{other:?}"),
         }
+        assert!(client.calls.lock().unwrap().is_empty(), "nothing ran");
+    }
+
+    #[test]
+    fn a_service_create_wakes_the_vm_before_its_image_check() {
+        let (vm, fake, client) = asleep(Duration::from_millis(200));
+        *fake.start_fails.lock().unwrap() = Some("WSL would not start".into());
+        let create = JobSpec { program: "service".into(), ..podman_job(&["create", "web2", "--image", "docker.io/library/nginx:1"]) };
+        // The wake's own answer: the image was never asked of a sleeping VM's Podman.
+        match vm.run(&OperationKey("wake-svc".into()), &owner(), &create) {
+            Err(VmError::Refused { reason, .. }) => assert_eq!(reason, "WSL would not start"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 1, "the create woke the VM");
         assert!(client.calls.lock().unwrap().is_empty(), "nothing ran");
     }
 

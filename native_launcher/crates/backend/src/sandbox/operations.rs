@@ -328,7 +328,9 @@ impl Operations {
         };
         for rec in journal.load().unwrap_or_default().iter().filter_map(|l| decode(l)) {
             inner.next = inner.next.max(rec.id + 1);
-            inner.by_key.insert(rec.key.clone(), rec.id);
+            // A key retried after a failure names its newest job.
+            let newest = inner.by_key.get(&rec.key).map_or(rec.id, |&id| id.max(rec.id));
+            inner.by_key.insert(rec.key.clone(), newest);
             inner.jobs.insert(rec.id, rec);
         }
         let ops = Self { engine, journal, max_heavy: max_heavy.max(1), inner: Mutex::new(inner), turn: Condvar::new() };
@@ -456,14 +458,19 @@ impl Operations {
             if rec.fp != fp {
                 return Err(OpError::KeyReused);
             }
-            // Only a run recovery proved never happened goes again.
-            if !(rec.state == JobState::Interrupted && rec.kind == Kind::Run) {
-                return Ok(Admitted::Existing(rec.snapshot()));
+            // A failed run is tried again as a new job (the failed one stays as it ended):
+            // its own hint says "call the action again", and answering the old failure
+            // forever left only a new name to get past it. Active and succeeded jobs dedupe.
+            if !(matches!(rec.state, JobState::Failed(_)) && rec.kind == Kind::Run) {
+                // Only a run recovery proved never happened goes again.
+                if !(rec.state == JobState::Interrupted && rec.kind == Kind::Run) {
+                    return Ok(Admitted::Existing(rec.snapshot()));
+                }
+                rec.state = JobState::Queued;
+                rec.cancel = false;
+                self.write(rec);
+                return Ok(Admitted::Go(id));
             }
-            rec.state = JobState::Queued;
-            rec.cancel = false;
-            self.write(rec);
-            return Ok(Admitted::Go(id));
         }
         let id = g.next;
         let rec = Rec {
@@ -521,6 +528,13 @@ impl Operations {
                 Action::Delete => self.engine.delete(&key, &owner, &slot.1, gen).map(|()| None),
             }));
             let (state, outcome) = match out {
+                // A step that ran but answered non-zero (Podman's 125 "image not known") changed
+                // nothing: failed, with Podman's last words, never "succeeded".
+                Ok(Ok(Some(result))) if result.exit_code != 0 => {
+                    let outcome = Outcome::from(result);
+                    let said = outcome.stderr.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("no message").to_string();
+                    (JobState::Failed(format!("exit code {}: {said}", outcome.exit_code)), Some(outcome))
+                }
                 Ok(Ok(result)) => (JobState::Succeeded, result.map(Outcome::from)),
                 Ok(Err(VmError::Cancelled(_))) => (JobState::Cancelled, None),
                 Ok(Err(e)) => (JobState::Failed(scrub(&e.to_string())), None),
@@ -746,6 +760,8 @@ mod tests {
         block: bool,
         cancelled: HashSet<String>,
         fill: Option<Arc<MemJournal>>,
+        /// A step that runs and answers this exit code (Podman's 125), changing nothing.
+        fails_with: Option<i32>,
     }
 
     #[derive(Default)]
@@ -789,6 +805,9 @@ mod tests {
             }
             if let Some(j) = &s.fill {
                 j.set_full(true);
+            }
+            if let Some(code) = s.fails_with {
+                return Ok(JobResult { exit_code: code, stdout: Vec::new(), stderr: b"Error: sha256:f0425016: image not known\n".to_vec() });
             }
             let name = job.args[0].clone();
             match s.resources.iter_mut().find(|r| &r.owner == owner && r.name == name) {
@@ -878,6 +897,26 @@ mod tests {
         let g = ops.lock();
         assert_eq!(g.heavy, 0);
         assert!(g.busy.is_empty());
+    }
+
+    #[test]
+    fn a_step_that_exits_non_zero_is_a_failed_job() {
+        let engine = TestEngine::with(|s| s.fails_with = Some(125));
+        let ops = open(&engine, &Arc::new(MemJournal::default()), 2);
+        let job = ops.start(run_req("k1", "web2")).unwrap();
+        assert_eq!(job.state, JobState::Failed("exit code 125: Error: sha256:f0425016: image not known".into()));
+        assert_eq!(job.outcome.as_ref().map(|o| o.exit_code), Some(125), "the outcome is kept");
+        assert!(engine.s().resources.is_empty(), "nothing was made");
+        assert_released(&ops);
+        // The same request again (after the VM woke, say) runs as a new job; the failure stays.
+        engine.s().fails_with = None;
+        let again = ops.start(run_req("k1", "web2")).unwrap();
+        assert_ne!(again.id, job.id, "a new job, not the old failure");
+        assert_eq!(again.state, JobState::Succeeded);
+        assert!(matches!(ops.status(job.id, &owner()).unwrap().state, JobState::Failed(_)));
+        assert_eq!(ops.start(run_req("k1", "web2")).unwrap().id, again.id, "a succeeded job still dedupes");
+        let reopened = Operations::open(engine.clone(), ops.journal.clone(), 2);
+        assert_eq!(reopened.start(run_req("k1", "web2")).unwrap().id, again.id, "after a restart the key names its newest job");
     }
 
     #[test]
