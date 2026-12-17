@@ -4,7 +4,9 @@
 //! server, Ducky included. [`reach`] answers the port itself when the loopback is open (walls
 //! off; macOS and Linux native walls), else [`ensure`]: one listener on `127.0.0.1:0` per
 //! (chat, port), each connection pumped through the sandbox's [`Spawner`]. A VM box relays
-//! with `podman exec -i ducky-<chat> nc 127.0.0.1 <port>`. Windows native walls have no relay
+//! with `podman exec -i ducky-<chat> nc 127.0.0.1 <port>`. Linux native walls (bubblewrap in
+//! its own network, loopback closed) relay with [`Namespace`]: each connection is made inside
+//! the listening program's network namespace. Windows native walls have no relay
 //! yet (S1.6: a walled relay is its own container and can't reach the server either, 10013):
 //! they answer [`NO_NATIVE_RELAY`], naming the fix: the person's Allow local servers
 //! (`local_servers.rs`, S3.13), which opens that sandbox's loopback (`Native { loopback_open:
@@ -63,15 +65,17 @@ pub enum Way {
     Direct,
     /// Forward through the VM box's relay.
     Vm,
+    /// Forward into the listening program's own network namespace (Linux native walls).
+    Namespace,
 }
 
-/// The pure choice: `windows` = this PC is Windows.
+/// The pure choice: `windows` = this PC is Windows. Off Windows a closed native loopback is
+/// Linux's (macOS walls open it): [`Way::Namespace`].
 pub fn way(walls: Walls, windows: bool) -> Result<Way, String> {
     match walls {
         Walls::Off | Walls::Native { loopback_open: true } => Ok(Way::Direct),
         Walls::Native { loopback_open: false } if windows => Err(NO_NATIVE_RELAY.to_string()),
-        // ponytail: closed native loopback off Windows has no relay either; S3.6b covers both.
-        Walls::Native { loopback_open: false } => Err(format!("{NO_RELAY_YET}.")),
+        Walls::Native { loopback_open: false } => Ok(Way::Namespace),
         Walls::Vm => Ok(Way::Vm),
     }
 }
@@ -136,6 +140,168 @@ impl Spawner for Vm {
             };
             Ok(Pipe { read: Box::new(read), write: Box::new(write), keep: Some(child) })
         })
+    }
+}
+
+/// Native walls with their own network (Linux bubblewrap): each connection is made inside the
+/// network namespace of the chat's program that listens on the port ([`netns::connect`]),
+/// looked up again per connection, so a restarted server is found. Ducky to the program
+/// only: the program reaches nothing new.
+pub struct Namespace {
+    pub conv_id: String,
+}
+
+impl Spawner for Namespace {
+    fn open(&self, port: u16) -> Opening {
+        let conv_id = self.conv_id.clone();
+        Box::pin(async move {
+            let found = tokio::task::spawn_blocking(move || {
+                let pid = super::listener_of(&conv_id, port).ok_or_else(|| std::io::Error::other(not_owned(port)))?;
+                netns::connect(pid, port)
+            });
+            let stream = found.await.map_err(std::io::Error::other)??;
+            stream.set_nonblocking(true)?;
+            let (read, write) = tokio::net::TcpStream::from_std(stream)?.into_split();
+            Ok(Pipe { read: Box::new(read), write: Box::new(write), keep: None })
+        })
+    }
+}
+
+/// A TCP connection to `127.0.0.1:<port>` in `pid`'s network namespace.
+///
+/// Ducky can't enter that namespace itself: joining a network namespace needs
+/// `CAP_SYS_ADMIN` in the caller's own user namespace too, and a threaded process may not
+/// join a user namespace. So a forked child joins the program's user namespace (Ducky's uid
+/// owns the walls' one, which gives it every capability there, with no root), then its
+/// network namespace, connects, and hands the connected socket back over a Unix socket
+/// (`SCM_RIGHTS`). A socket stays in the namespace it was made in, so Ducky then uses it
+/// from its own. The child only makes system calls: everything it touches is made before
+/// the fork.
+#[cfg(target_os = "linux")]
+pub(super) mod netns {
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+
+    #[allow(clippy::disallowed_methods)] // called in spawn_blocking
+    pub fn connect(pid: i64, port: u16) -> io::Result<std::net::TcpStream> {
+        let link = |who: &str, kind: &str| std::fs::read_link(format!("/proc/{who}/ns/{kind}")).ok();
+        let open = |kind: &str| std::fs::File::open(format!("/proc/{pid}/ns/{kind}"));
+        let net_link = link(&pid.to_string(), "net").ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("process {pid} is gone")))?;
+        if Some(net_link) == link("self", "net") {
+            // Ducky's own network (walls without one): setns would still need CAP_SYS_ADMIN.
+            return std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port));
+        }
+        // Joining the user namespace one is already in fails (EINVAL): only a different one.
+        let user = if link("self", "user") == link(&pid.to_string(), "user") { None } else { Some(open("user")?) };
+        let net = open("net")?;
+        let mut pair = [0 as libc::c_int; 2];
+        // SAFETY: `pair` has room for the two descriptors socketpair writes.
+        if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0, pair.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: both descriptors were just made and are owned here only.
+        let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1])) };
+        let addr = libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: port.to_be(),
+            sin_addr: libc::in_addr { s_addr: u32::from(std::net::Ipv4Addr::LOCALHOST).to_be() },
+            sin_zero: [0; 8],
+        };
+        let user_fd = user.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+        // SAFETY: the child runs `in_child` only (system calls, no allocation, no lock) and ends
+        // with `_exit`.
+        let child = unsafe { libc::fork() };
+        if child < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if child == 0 {
+            // SAFETY: the descriptors and `addr` were made before the fork and stay valid here.
+            unsafe { libc::_exit(in_child(user_fd, net.as_raw_fd(), theirs.as_raw_fd(), &addr)) }
+        }
+        drop(theirs); // the child's copy is the only one left: its exit ends the answer
+        let got = receive(ours.as_raw_fd());
+        let mut status = 0;
+        // SAFETY: `child` is this call's own child.
+        unsafe { libc::waitpid(child, &mut status, 0) };
+        got
+    }
+
+    /// The child: join, connect, send the socket back; on a failed step its errno instead.
+    unsafe fn in_child(user: RawFd, net: RawFd, back: RawFd, addr: &libc::sockaddr_in) -> libc::c_int {
+        let failed = || {
+            let errno = *libc::__errno_location();
+            libc::write(back, std::ptr::from_ref(&errno).cast(), std::mem::size_of::<libc::c_int>());
+            1
+        };
+        if user >= 0 && libc::setns(user, libc::CLONE_NEWUSER) != 0 {
+            return failed();
+        }
+        if libc::setns(net, libc::CLONE_NEWNET) != 0 {
+            return failed();
+        }
+        let socket = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        if socket < 0 {
+            return failed();
+        }
+        let size = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        if libc::connect(socket, std::ptr::from_ref(addr).cast(), size) != 0 {
+            return failed();
+        }
+        let mut byte = [0u8; 1];
+        let mut iov = libc::iovec { iov_base: byte.as_mut_ptr().cast(), iov_len: 1 };
+        let mut space = [0u64; 4];
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = space.as_mut_ptr().cast();
+        msg.msg_controllen = libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) as _;
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as u32) as _;
+        std::ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::c_int>(), socket);
+        if libc::sendmsg(back, &msg, 0) < 0 {
+            return failed();
+        }
+        0
+    }
+
+    /// The child's answer: the connected socket, or the errno of the step that failed.
+    fn receive(from: RawFd) -> io::Result<std::net::TcpStream> {
+        let mut data = [0u8; 4];
+        let mut iov = libc::iovec { iov_base: data.as_mut_ptr().cast(), iov_len: data.len() };
+        let mut space = [0u64; 4];
+        // SAFETY: a zeroed msghdr is valid; every pointer set below outlives the call.
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = space.as_mut_ptr().cast();
+        msg.msg_controllen = std::mem::size_of_val(&space) as _;
+        // SAFETY: `msg` points at buffers owned by this frame.
+        let n = unsafe { libc::recvmsg(from, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the control buffer was filled by recvmsg; a descriptor in it is ours now.
+        unsafe {
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            if !cmsg.is_null() && (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let fd = std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::c_int>());
+                return Ok(std::net::TcpStream::from_raw_fd(fd));
+            }
+        }
+        if n == 4 {
+            return Err(io::Error::from_raw_os_error(i32::from_ne_bytes(data)));
+        }
+        Err(io::Error::other("the relay's helper ended without a connection"))
+    }
+}
+
+/// No namespaces to enter here (macOS walls open the loopback: reached directly).
+#[cfg(not(target_os = "linux"))]
+pub(super) mod netns {
+    pub fn connect(_pid: i64, _port: u16) -> std::io::Result<std::net::TcpStream> {
+        Err(std::io::Error::other(format!("{}.", super::NO_RELAY_YET)))
     }
 }
 
@@ -332,6 +498,7 @@ pub async fn ensure(conv_id: &str, port: u16) -> Result<u16, String> {
     match way {
         Way::Direct => Ok(port),
         Way::Vm => RELAYS.open(conv_id, port, &owned, Arc::new(Vm { conv_id: conv_id.to_string() })).await,
+        Way::Namespace => RELAYS.open(conv_id, port, &owned, Arc::new(Namespace { conv_id: conv_id.to_string() })).await,
     }
 }
 
@@ -568,6 +735,42 @@ pub(super) mod tests {
         assert_eq!(walls_from(Some(|_| Err("the fix".into())), "chat"), Err("the fix".to_string()));
     }
 
+    /// A listener in Ducky's own network is connected to directly; a gone process is an error. The fork path into a walled program's namespace is the live
+    /// case c02's (`sandbox_http` to vite under bubblewrap).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_connection_is_made_in_the_listening_processs_namespace() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let (pid, port) = (i64::from(std::process::id()), listener.local_addr().unwrap().port());
+        let stream = netns::connect(pid, port).expect("connected");
+        assert_eq!(stream.peer_addr().unwrap().port(), port);
+        drop((stream, listener));
+        assert!(netns::connect(i64::from(i32::MAX), port).is_err(), "no such process");
+    }
+
+    /// A listener in its own user and network namespace, as bubblewrap makes them: the helper
+    /// joins both and its socket reaches it. Prints a skip where the PC refuses user namespaces.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_connection_is_made_inside_another_programs_network_namespace() {
+        use std::io::{BufRead, Read};
+        let serve = "import socket;s=socket.socket();s.bind(('127.0.0.1',0));s.listen();print(s.getsockname()[1],flush=True);c,_=s.accept();c.sendall(b'inside')";
+        let Ok(mut child) = std::process::Command::new("unshare").args(["-rn", "sh", "-c", &format!("ip link set lo up && exec python3 -c \"{serve}\"")]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn() else {
+            return eprintln!("skipped: no unshare on this PC");
+        };
+        let mut line = String::new();
+        let _ = std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line);
+        let Ok(port) = line.trim().parse::<u16>() else {
+            let _ = child.kill();
+            return eprintln!("skipped: this PC refuses an unprivileged user namespace (or has no `ip`)");
+        };
+        let mut stream = netns::connect(i64::from(child.id()), port).expect("connected inside its namespace");
+        let mut got = String::new();
+        stream.read_to_string(&mut got).unwrap();
+        assert_eq!(got, "inside");
+        let _ = child.wait();
+    }
+
     #[test]
     fn windows_native_walls_answer_no_native_relay() {
         assert_eq!(way(Walls::Native { loopback_open: false }, true), Err(NO_NATIVE_RELAY.to_string()));
@@ -577,10 +780,10 @@ pub(super) mod tests {
         let body = &source[source.find("pub async fn ensure(").unwrap()..];
         let body = &body[..body.find("\n}\n").unwrap()];
         assert!(body.find("way(walls_of(conv_id)?").unwrap() < body.find("owned_ports(conv_id)").unwrap(), "{body}");
-        // Every OS's "no relay yet" starts the same, so a caller can tell it from a failure.
-        for windows in [true, false] {
-            assert!(way(Walls::Native { loopback_open: false }, windows).unwrap_err().starts_with(NO_RELAY_YET));
-        }
+        // "No relay yet" starts the same everywhere, so a caller can tell it from a failure.
+        assert!(way(Walls::Native { loopback_open: false }, true).unwrap_err().starts_with(NO_RELAY_YET));
+        // Off Windows a closed loopback (Linux's own network) is relayed into the namespace.
+        assert_eq!(way(Walls::Native { loopback_open: false }, false), Ok(Way::Namespace));
     }
 
     #[test]

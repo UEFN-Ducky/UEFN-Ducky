@@ -1640,6 +1640,11 @@ fn stage_resolver(
 /// broken inside the namespace, so replacing it cannot regress a host that
 /// works. The IPv4 requirement is libslirp's: it forwards a query to the first
 /// IPv4 nameserver in the host's file and drops the packet when there is none.
+///
+/// Ducky's patch (PATCH.md): a private-range nameserver (WSL's `10.255.255.254`,
+/// a home router's `192.168.x.1`) counts too. Ducky's walls deny the LAN ranges on
+/// the way out, so that resolver is as unreachable as a loopback one, while the
+/// forwarder sends the query from the host's namespace, where it answers.
 fn resolvers_are_loopback_only(contents: &str) -> bool {
     let mut saw_ipv4_loopback = false;
     for value in nameserver_values(contents) {
@@ -1647,11 +1652,25 @@ fn resolvers_are_loopback_only(contents: &str) -> bool {
         // of the address.
         let literal = value.split('%').next().unwrap_or(value);
         match literal.parse::<IpAddr>() {
-            Ok(address) if address.is_loopback() => saw_ipv4_loopback |= address.is_ipv4(),
+            Ok(address) if address.is_loopback() || is_private_resolver(address) => saw_ipv4_loopback |= address.is_ipv4(),
             _ => return false,
         }
     }
     saw_ipv4_loopback
+}
+
+/// The LAN ranges Ducky's walls deny on the way out (`policy::PRIVATE_RANGES`).
+fn is_private_resolver(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_private() || v4.is_link_local() || (a == 100 && (64..128).contains(&b))
+        }
+        IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+        }
+    }
 }
 
 /// The sandbox's resolver file, pointed at slirp's forwarder.
@@ -3219,6 +3238,16 @@ mod tests {
     #[test]
     fn forwarder_constants_agree() {
         assert_eq!(SLIRP_DNS_FORWARDER_IP.to_string(), SLIRP_DNS_FORWARDER);
+    }
+
+    /// Ducky's patch: a LAN resolver the walls deny is pinned too; a public one is not.
+    #[test]
+    fn a_private_range_resolver_is_pinned() {
+        for host in ["nameserver 10.255.255.254\n", "nameserver 192.168.1.1\n", "nameserver 100.100.100.100\n"] {
+            assert!(resolvers_are_loopback_only(host), "{host}");
+        }
+        assert!(!resolvers_are_loopback_only("nameserver 8.8.8.8\n"));
+        assert!(!resolvers_are_loopback_only("nameserver 192.168.1.1\nnameserver 1.1.1.1\n"), "a reachable resolver keeps the host's file");
     }
 
     #[test]

@@ -1268,6 +1268,19 @@ fn ports_owned(mut given: Vec<i64>, trees: &[i64], listening: &BTreeMap<i64, Vec
     given
 }
 
+/// The process in `conv_id`'s program trees that listens on `port`: the relay connects in its
+/// network namespace (`relay::Namespace`). Blocking.
+pub(super) fn listener_of(conv_id: &str, port: u16) -> Option<i64> {
+    let progs = programs::of(conv_id);
+    let (procs, listening) = table_and_ports(progs.clone())();
+    let trees: Vec<i64> = progs.iter().flat_map(|prog| prog.tree(&procs)).collect();
+    listener_in(&trees, &listening, port)
+}
+
+fn listener_in(trees: &[i64], listening: &BTreeMap<i64, Vec<u16>>, port: u16) -> Option<i64> {
+    trees.iter().copied().find(|pid| listening.get(pid).is_some_and(|ports| ports.contains(&port)))
+}
+
 /// Call a sandbox program's own local web API, through the relay (`http.rs`, S3.7).
 use self::http::http;
 
@@ -2267,6 +2280,14 @@ mod tests {
         for picture in ["..", r"C:\box\..", "/home/p/.", ""] {
             assert_eq!(attachment_url_with(4199, "c1", picture, Some("s3cret")), attachment_url_with(4199, "c1", "", Some("s3cret")), "{picture}");
         }
+    }
+
+    #[test]
+    fn the_relay_enters_the_namespace_of_the_chats_process_that_listens() {
+        let listening = BTreeMap::from([(10, vec![3000]), (11, vec![5173, 8080]), (99, vec![5173])]);
+        assert_eq!(listener_in(&[10, 11], &listening, 5173), Some(11));
+        assert_eq!(listener_in(&[10, 11], &listening, 4000), None, "no process of the chat listens");
+        assert_eq!(listener_in(&[10], &listening, 5173), None, "another chat's process is never used");
     }
 
     #[test]

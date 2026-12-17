@@ -297,18 +297,11 @@ fn c02_vite(s: &Sbx) -> Case {
         s.person_allows_local_servers();
         (port, launched) = serve();
     }
-    // Off Windows, native walls with a closed loopback have no relay yet (S3.6b): once vite
-    // listens, sandbox_http says so. Windows answered that above and was allowed.
-    let no_relay = |page: &Value| !cfg!(windows) && page["error"].as_str().is_some_and(|e| e.starts_with(backend::sandbox::relay::NO_RELAY_YET));
     let page = s.poll(Duration::from_secs(90), || {
         let page = s.call("http", json!({"port": port, "method": "GET", "path": "/", "timeout_s": 10}));
-        (page["status"] == 200 || no_relay(&page)).then_some(page)
+        (page["status"] == 200).then_some(page)
     });
     let page = page.unwrap_or_else(|| panic!("vite never answered 200 through sandbox_http on port {port}"));
-    if no_relay(&page) {
-        s.call("stop", json!({"pid": launched["pid"]}));
-        return Err(Skip(format!("vite listens on port {port}, but sandbox_http has no way through this PC's native walls yet (S3.6b): {}", page["error"])));
-    }
     assert!(page["text"].as_str().unwrap_or_default().contains("walls-live-vite"), "{page}");
     s.call("stop", json!({"pid": launched["pid"]}));
     Ok(())
