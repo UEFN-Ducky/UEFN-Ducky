@@ -22,6 +22,22 @@ def test_a_plugin_tools_result_is_offered_to_the_chat_pictures(monkeypatch) -> N
         lifecycle.invalidate_plugin_runtime("imgprobe")
 
 
+def test_a_plugin_trigger_starts_its_workflows_in_the_app_and_returns_at_once(monkeypatch) -> None:
+    import time
+
+    from backend.automations import runner
+    from backend.panel import rpc
+
+    asked: list[tuple[str, dict]] = []
+    monkeypatch.setattr(rpc, "panel_rpc", lambda method, params, timeout=0: asked.append((method, params)) or {"ok": True, "started": True})
+    monkeypatch.setattr(runner, "emit_trigger", lambda *a, **k: (_ for _ in ()).throw(AssertionError("the old runner ran it")))
+    started = time.perf_counter()
+    answer = api._PluginApi("trigprobe").emit_automation("bot.message", {"text": "hi"})
+    assert time.perf_counter() - started < 1
+    assert answer == {"ok": True, "started": True}
+    assert asked == [("workflow_trigger", {"trigger_id": "bot.message", "payload": {"text": "hi"}})]
+
+
 def test_chat_reference_drops_a_bad_href() -> None:
     probe = api._PluginApi("refprobe")
     try:

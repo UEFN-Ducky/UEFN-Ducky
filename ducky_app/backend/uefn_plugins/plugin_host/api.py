@@ -541,7 +541,14 @@ class _PluginApi:
 
     def emit_automation(self, trigger_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         """Fire enabled workflows on this PC whose trigger matches ``trigger_id``
-        (plugin API name kept from before Workflows)."""
+        (plugin API name kept from before Workflows). They run in the app's workflow runner
+        in the background: this returns at once, so a bot's event thread is never held."""
+        from backend.panel.rpc import panel_rpc
+
+        answer = panel_rpc("workflow_trigger", {"trigger_id": str(trigger_id or ""), "payload": dict(payload or {})}, timeout=10.0)
+        if answer.get("error") != "panel not open":
+            return answer
+        # ponytail: no app to reach (a bare plugin-host test) → the old in-process runner.
         from backend.automations.runner import emit_trigger
 
         return emit_trigger(trigger_id, payload or {})

@@ -490,6 +490,15 @@ async fn own_rpc(api: &Arc<api::Api>, method: &str, params: &serde_json::Map<Str
             workflows::tools::start_background_run(Arc::clone(api), params.clone());
             ok(json!({"ok": true}))
         }
+        "workflow_trigger" => {
+            // A Store plugin's `emit_automation`: its workflows run here, in this runner's one
+            // running set, in the background so the plugin's own thread goes on at once.
+            let (api, args, tid) = (Arc::clone(api), params.clone(), text("trigger_id"));
+            tokio::spawn(async move {
+                let _ = workflows::runner::emit_workflow_trigger(api, args).await;
+            });
+            ok(json!({"ok": true, "started": true, "trigger_id": tid}))
+        }
         "agent_runs" => {
             let runs = &agent::turn::state::RUNS;
             let cancel = text("cancel");
