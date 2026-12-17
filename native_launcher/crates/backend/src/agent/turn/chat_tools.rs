@@ -499,6 +499,34 @@ async fn compress_doc(api: &Api, mut doc: Map<String, Value>, settings: &Map<Str
     Ok(answer)
 }
 
+/// The chat's rolling summary and the message count it covers.
+fn memory_of(doc: &Map<String, Value>) -> (String, i64) {
+    (s(field(doc, "context_summary")), int(field(doc, "context_summary_through")))
+}
+
+/// The runner's epoch compaction before a built-in turn: when `should_compress` says so,
+/// the older turns fold into the summary (by the summary model, mechanically when
+/// auto-compress is off). Answers the summary the turn sends; None when the chat can't be read.
+pub(super) async fn compact_before_turn(api: &Api, conv_id: &str) -> Option<(String, i64)> {
+    let meter = Meter::load(api).await.ok()?;
+    let doc = load(api, conv_id).await.ok()?;
+    let window = meter.chat_window(&doc);
+    let use_llm = meter.settings.get("memory_auto_compress").is_none_or(truthy);
+    epoch(api, doc, &meter.settings, window, use_llm).await
+}
+
+/// [`compact_before_turn`] on a loaded chat.
+async fn epoch(api: &Api, doc: Map<String, Value>, settings: &Map<String, Value>, window: Option<i64>, use_llm: bool) -> Option<(String, i64)> {
+    let keep = keep_last_messages(field(settings, "memory_keep_last_messages"));
+    let (summary, through) = memory_of(&doc);
+    if !should_compress(&messages(&doc), keep, through, &summary, settings, window) {
+        return Some((summary, through));
+    }
+    let id = s(field(&doc, "id"));
+    compress_doc(api, doc, settings, window, use_llm).await.ok()?;
+    Some(memory_of(&load(api, &id).await.ok()?))
+}
+
 /// `ducky_get_chat_context`'s answer: the chat, its `usage`, then its memory.
 #[allow(clippy::too_many_arguments)]
 fn with_memory(doc: &Map<String, Value>, usage: Map<String, Value>, messages: &[Value], keep: i64, summary: &str, through: i64, tokens: i64, settings: &Map<String, Value>, window: Option<i64>) -> Value {
@@ -786,6 +814,28 @@ mod tests {
         assert_eq!(field(&doc, "updated"), &json!(1.0), "a compress keeps the chat's updated time");
         let status = with_memory(&doc, Map::new(), &messages(&doc), 20, &summary, through, 0, &settings, None);
         assert_eq!((status["has_context_summary"].clone(), status["compress_recommended"].clone()), (json!(true), json!(false)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_turn_compacts_a_long_chat_first_and_sends_the_summary_and_the_rest() {
+        let dir = std::env::temp_dir().join(format!("ducky-epoch-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), std::collections::HashMap::new());
+        let rows: Vec<Value> = (0..45).map(|n| json!({"role": if n % 2 == 0 { "user" } else { "assistant" }, "content": format!("m{n}")})).collect();
+        let settings = Map::new();
+        for (id, count) in [("conv-short", 10), ("conv-long", 45)] {
+            let doc = json!({"id": id, "title": "t", "updated": 1.0}).as_object().cloned().unwrap();
+            save_doc(&api, doc, Some(rows[..count].to_vec()), false).await.unwrap();
+        }
+        let short = epoch(&api, load(&api, "conv-short").await.unwrap(), &settings, None, false).await.unwrap();
+        assert_eq!(short, (String::new(), 0), "a short chat is sent whole");
+        let (summary, through) = epoch(&api, load(&api, "conv-long").await.unwrap(), &settings, None, false).await.unwrap();
+        assert!(through > 0 && summary.starts_with("Original goal: m0"), "{through} {summary}");
+        let sent = meter::compacted(&rows, &summary, through, "conv-long");
+        assert_eq!(sent.len(), 1 + 45 - through as usize);
+        assert!(pystr(&sent[0]["content"]).contains(&summary));
+        assert_eq!(sent[1], rows[through as usize]);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

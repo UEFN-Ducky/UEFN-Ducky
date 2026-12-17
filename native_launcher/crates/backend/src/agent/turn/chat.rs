@@ -302,7 +302,20 @@ async fn system_prompt(api: &Api, conv: &Value, conv_id: &str, mode: &str, field
             PromptInputs { folder_project: root.is_empty(), project_root: root, mcp_instructions: instructions, ..PromptInputs::default() }
         }
     };
-    assemble_system_prompt(&system_prompt_parts(&inputs, Platform::this()), &[], Platform::this())
+    let omit = omitted_segments(conv);
+    let omit: Vec<&str> = omit.iter().map(String::as_str).collect();
+    assemble_system_prompt(&system_prompt_parts(&inputs, Platform::this()), &omit, Platform::this())
+}
+
+/// The chat's `context_omit` as prompt segment ids: dropping the MCP tools also drops their
+/// instructions and the tool index, as the meter counts it.
+fn omitted_segments(conv: &Value) -> Vec<String> {
+    let omit = super::context::context_omit_set(&conv["context_omit"]);
+    let mut ids: Vec<String> = omit.iter().cloned().collect();
+    if super::context::mcp_tools_omitted(&omit) {
+        ids.push("mcp".into());
+    }
+    ids
 }
 
 /// `record_api_call` + `save_conversation`: one model call in the chat's `token_usage`, and
@@ -387,12 +400,21 @@ async fn turn_body(
         chats.upsert_run_message(who.clone(), conv_id.to_string(), String::new(), user, now(), None).await.map_err(err)?;
         (text.to_string(), content, runtime)
     };
+    // The runner's epoch compaction: a long chat folds into its summary first, and the model
+    // gets that summary and the messages after it, as the meter counts them.
+    let (summary, through) = match super::chat_tools::compact_before_turn(api, conv_id).await {
+        Some(memory) => memory,
+        None => (text_of(&conv["context_summary"]), conv["context_summary_through"].as_i64().unwrap_or(0)),
+    };
+    let history = super::meter::compacted(&history, &summary, through, conv_id);
     let history = with_model_attachments(conv_id, history, &fields).await;
 
     let system = system_prompt(api, &conv, conv_id, mode, &fields, tools, tool_defs).await;
     let cfg = TurnConfig { provider: text_of(&conv["provider"]), model: text_of(&conv["model"]), fmt: None };
     let allowed = crate::tools::groups::honour_tool_groups(&conv, tool_defs);
-    let input = TurnInput { user_text, user_content, user_attachments: stored, history, system, tools: select_tools(&allowed, mode == "plan"), resume: extras.resume, ..TurnInput::default() };
+    let tools_off = super::context::mcp_tools_omitted(&super::context::context_omit_set(&conv["context_omit"]));
+    let tool_list = if tools_off { Vec::new() } else { select_tools(&allowed, mode == "plan") };
+    let input = TurnInput { user_text, user_content, user_attachments: stored, history, system, tools: tool_list, resume: extras.resume, ..TurnInput::default() };
 
     // The guards' inputs: the chat's role, and the checks this run passes (`gates::after`).
     let toolsets: Option<Vec<String>> = conv["builtin_toolsets"].as_array().map(|ids| ids.iter().map(pystr).collect());
@@ -760,6 +782,20 @@ pub async fn probe(api: Arc<Api>, body: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_omitted_part_is_left_out_of_the_turns_prompt() {
+        let skill_off = omitted_segments(&json!({"context_omit": ["skill"]}));
+        assert_eq!(skill_off, ["skill"]);
+        let tools_off = omitted_segments(&json!({"context_omit": ["tools"]}));
+        assert!(["mcp", "tool_index", "mcp_tools"].iter().all(|id| tools_off.iter().any(|x| x == id)), "{tools_off:?}");
+        assert!(omitted_segments(&json!({})).is_empty());
+        let mut parts = Map::new();
+        parts.insert("skill".into(), json!("SKILL-INDEX-TEXT"));
+        let omit: Vec<&str> = skill_off.iter().map(String::as_str).collect();
+        assert!(!assemble_system_prompt(&parts, &omit, Platform::Windows).contains("SKILL-INDEX-TEXT"));
+        assert!(assemble_system_prompt(&parts, &[], Platform::Windows).contains("SKILL-INDEX-TEXT"));
+    }
 
     #[test]
     fn rows_and_results() {
