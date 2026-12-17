@@ -157,8 +157,13 @@ pub(crate) fn vacuum_into(conn: &Connection, folder: &Path, suffix: &str) -> Res
         target = dir.join(format!("ducky-{stamp}{suffix}-{n}.db"));
     }
     conn.execute("VACUUM INTO ?1", [target.to_string_lossy().as_ref()])?;
-    for (old, _) in snapshots(&dir).into_iter().skip(KEEP_SNAPSHOTS) {
-        let _ = fs::remove_file(old);
+    let all = snapshots(&dir);
+    // The newest pre-upgrade copy outlives the rotation: daily copies never push it out.
+    let pre_migrate = all.iter().map(|(p, _)| p.clone()).find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().contains("-pre-migrate-")));
+    for (old, _) in all.into_iter().skip(KEEP_SNAPSHOTS) {
+        if Some(&old) != pre_migrate.as_ref() {
+            let _ = fs::remove_file(old);
+        }
     }
     Ok(target)
 }
@@ -333,26 +338,37 @@ fn restore_snapshot(path: &Path) -> Result<PathBuf> {
     if held_elsewhere(path) {
         return Err(Error("ducky.db failed its integrity check while another process has it open; it is restored when nothing holds it".into()));
     }
+    // The first snapshot that passes the full check, newest first; none: nothing is moved.
+    let Some(good) = found.into_iter().map(|(snapshot, _)| snapshot).find(|s| !super::sealed_file::is_sealed_file(s) && snapshot_passes(s)) else {
+        return Err(Error("ducky.db failed its integrity check and no snapshot here passes its own".into()));
+    };
     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    // An earlier failed restore's `*.corrupt` (the person's real data) is never replaced.
+    let tag = (1..).map(|n: u32| if n == 1 { String::new() } else { format!("-{n}") }).find(|tag| ["", "-wal", "-shm"].iter().all(|s| !folder.join(format!("{name}{s}.corrupt{tag}")).exists())).unwrap_or_default();
     let mut moved = Vec::new();
     for suffix in ["", "-wal", "-shm"] {
         let original = folder.join(format!("{name}{suffix}"));
         if original.exists() {
-            let corrupt = folder.join(format!("{name}{suffix}.corrupt"));
+            let corrupt = folder.join(format!("{name}{suffix}.corrupt{tag}"));
             replace_retrying(&original, &corrupt)?;
             moved.push((corrupt, original));
         }
     }
-    for (snapshot, _written) in found {
-        if !super::sealed_file::is_sealed_file(&snapshot) && fs::copy(&snapshot, path).is_ok() {
-            return Ok(snapshot);
-        }
+    if fs::copy(&good, path).is_ok() {
+        return Ok(good);
     }
     let _ = fs::remove_file(path);
     for (corrupt, original) in moved {
         let _ = fs::rename(corrupt, original);
     }
     Err(Error("ducky.db failed its integrity check and no snapshot here can be opened".into()))
+}
+
+/// The snapshot opens read-only and passes the full check: only such a copy replaces ducky.db.
+fn snapshot_passes(snapshot: &Path) -> bool {
+    let checked = Connection::open_with_flags(snapshot, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .and_then(|conn| conn.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0)));
+    checked.is_ok_and(|result| result == "ok")
 }
 
 /// True while another process has `path` open (`db._held_elsewhere_settled`): Windows
@@ -694,6 +710,48 @@ mod tests {
         fs::write(dir.db(), &garbage).unwrap();
         assert!(ensure(&dir.db()).unwrap_err().0.contains("no snapshot exists"));
         assert_eq!(fs::read(dir.db()).unwrap(), garbage);
+    }
+
+    #[test]
+    fn a_bad_snapshot_is_skipped_and_an_earlier_corrupt_copy_is_kept() {
+        let dir = Dir::new("bad-snapshots");
+        ensure(&dir.db()).unwrap();
+        let snaps = dir.0.join(SNAPSHOT_DIR_NAME);
+        let good = {
+            let conn = Connection::open(dir.db()).unwrap();
+            conn.execute("INSERT INTO meta(key, value, updated) VALUES ('kept', 'yes', 0)", []).unwrap();
+            vacuum_into(&conn, &dir.0, "-good").unwrap()
+        };
+        // Two newer copies that are not databases at all.
+        std::thread::sleep(Duration::from_millis(1100));
+        for bad in ["ducky-29990101-000000-bad1.db", "ducky-29990101-000001-bad2.db"] {
+            fs::write(snaps.join(bad), b"not a database".repeat(100)).unwrap();
+        }
+        let garbage = b"the person's damaged data".repeat(200);
+        fs::write(dir.0.join("ducky.db.corrupt"), b"an older damaged copy").unwrap();
+        let _ = fs::remove_file(dir.0.join("ducky.db-wal"));
+        let _ = fs::remove_file(dir.0.join("ducky.db-shm"));
+        fs::write(dir.db(), &garbage).unwrap();
+        assert_eq!(ensure(&dir.db()), Ok(head()));
+        let conn = Connection::open(dir.db()).unwrap();
+        let why: String = conn.query_row("SELECT value FROM meta WHERE key=?1", [LAST_RESTORE_KEY], |row| row.get(0)).unwrap();
+        assert!(why.starts_with(&good.file_name().unwrap().to_string_lossy().into_owned()), "{why}");
+        assert_eq!(fs::read(dir.0.join("ducky.db.corrupt")).unwrap(), b"an older damaged copy", "never replaced");
+        assert_eq!(fs::read(dir.0.join("ducky.db.corrupt-2")).unwrap(), garbage);
+    }
+
+    #[test]
+    fn the_newest_pre_upgrade_copy_outlives_the_rotation() {
+        let dir = Dir::new("rotation");
+        ensure(&dir.db()).unwrap();
+        let conn = Connection::open(dir.db()).unwrap();
+        let pre = vacuum_into(&conn, &dir.0, "-pre-migrate-v1").unwrap();
+        for _ in 0..KEEP_SNAPSHOTS + 2 {
+            std::thread::sleep(Duration::from_millis(1100));
+            vacuum_into(&conn, &dir.0, "-daily").unwrap();
+        }
+        assert!(pre.is_file(), "the pre-upgrade copy was rotated out");
+        assert_eq!(snapshots(&dir.0.join(SNAPSHOT_DIR_NAME)).len(), KEEP_SNAPSHOTS + 1);
     }
 
     #[test]
