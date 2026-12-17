@@ -142,6 +142,10 @@ pub trait ImageStore {
     /// Free bytes where the store keeps images.
     fn free_bytes(&self) -> u64;
     fn tag_exists(&self, name: &str) -> bool;
+    /// [`ImageStore::tag_exists`], with the store's own words when it isn't there.
+    fn tag_check(&self, name: &str) -> Result<(), String> {
+        if self.tag_exists(name) { Ok(()) } else { Err(String::new()) }
+    }
     /// Load image `which` of the checked archive under `name` only, never the archive's own
     /// names (e.g. `skopeo copy docker-archive:<path>:@<which> containers-storage:<name>`).
     /// Returns the loaded image id.
@@ -243,14 +247,21 @@ pub fn load_staged(store: &dyn ImageStore, owner: &OwnerKey, staged: Staged, whi
 /// Export one of this chat's own images to `req.dest`, checked before it lands there.
 pub fn save(store: &dyn ImageStore, req: &Export, staging: &Path, host_free: u64, limits: &Limits, cancel: &AtomicBool) -> Result<Preview, String> {
     let own = format!("ducky-{}/", short(req.owner));
-    let bare = req.name.strip_prefix("localhost/").unwrap_or(req.name);
-    if !bare.starts_with(&own) || !store.tag_exists(req.name) {
+    // A bare tag (`app:current`) is the chat's own, as `sandbox_run` reads it.
+    let scoped = format!("{own}{}", req.name);
+    let name = if req.name.contains('/') { req.name } else { scoped.as_str() };
+    let bare = name.strip_prefix("localhost/").unwrap_or(name);
+    if !bare.starts_with(&own) {
         return Err(format!("Only this chat's own images (built or imported here) can be exported; {} isn't one.", req.name));
+    }
+    if let Err(why) = store.tag_check(name) {
+        let said = if why.is_empty() { String::new() } else { format!(" ({why})") };
+        tracing::warn!("export found no {name}{said}");
+        return Err(format!("{name} isn't in Ducky's Linux VM, so there is nothing to export{said}. Build or import it here first."));
     }
     if req.private_grant && !req.allow_private {
         return Err(format!(
-            "{} came from a private registry, so exporting it is off: it could share something that isn't yours to share. Allow private exports for this project to change that.",
-            req.name
+            "{name} came from a private registry, so exporting it is off: it could share something that isn't yours to share. Allow private exports for this project to change that."
         ));
     }
     if req.dest.exists() {
@@ -258,7 +269,7 @@ pub fn save(store: &dyn ImageStore, req: &Export, staging: &Path, host_free: u64
     }
     fs::create_dir_all(staging).map_err(|e| format!("Could not make the staging folder: {e}"))?;
     let temp = Temp::new(staging, "export");
-    store.save(req.name, &temp.0).map_err(|e| format!("Could not export {}: {e}", req.name))?;
+    store.save(name, &temp.0).map_err(|e| format!("Could not export {name}: {e}"))?;
     cancelled(cancel)?;
     let preview = inspect_archive(&temp.0, limits, cancel)?;
     space(preview.archive_bytes, host_free, "the chosen drive")?;
@@ -895,7 +906,11 @@ impl ImageStore for PodmanStore<'_> {
     }
 
     fn tag_exists(&self, name: &str) -> bool {
-        self.runner.run(&args(&["image", "exists", &local(name)]), None, None).is_ok()
+        self.tag_check(name).is_ok()
+    }
+
+    fn tag_check(&self, name: &str) -> Result<(), String> {
+        self.runner.run(&args(&["image", "exists", &local(name)]), None, None).map(drop)
     }
 
     fn load(&self, archive: &Path, preview: &Preview, which: usize, name: &str) -> Result<String, String> {
@@ -1287,6 +1302,9 @@ mod tests {
         };
         assert!(run("docker.io/library/alpine:3", false, false).unwrap_err().contains("own images"));
         assert!(run("ducky-other000/app:1", false, false).unwrap_err().contains("own images"));
+        assert!(run("localhost/ducky-other000/app:1", false, false).unwrap_err().contains("own images"), "another chat's, by its full name");
+        // The chat's own name that isn't in the store: said so, not "not yours".
+        assert!(run("ducky-b2e65e88/never:1", false, false).unwrap_err().contains("isn't in Ducky's Linux VM"));
         assert!(run(&got.name, true, false).unwrap_err().contains("private registry"));
         assert!(!out.exists());
         run(&got.name, true, true).unwrap();
@@ -1418,6 +1436,25 @@ mod tests {
         assert!(pod.images.lock().unwrap().is_empty(), "no image");
         assert!(pod.calls.lock().unwrap().iter().any(|c| c == "rmi localhost/ducky-b2e65e88/api:1"), "its own name is removed");
         assert!(empty(&staging) && src.exists(), "no staged file; the person's file stays");
+    }
+
+    #[test]
+    fn an_export_finds_the_chats_build_by_its_full_and_short_names() {
+        // S9.24 rerun: the name `sandbox_image_build` answered, its local form and the bare tag.
+        let d = dir("job-export-names");
+        let pod = std::sync::Arc::new(FakePodman::default());
+        pod.images.lock().unwrap().insert("localhost/ducky-b2e65e88/app:current".into(), ("sha256:i".into(), Vec::new()));
+        let stop = go();
+        let store = PodmanStore { runner: Box::new(pod.clone()), cancel: &stop };
+        let taken = file(&d, "taken.tar", b"keep me");
+        let export = |name: &str| save(&store, &Export { owner: &owner(), name, dest: &taken, private_grant: false, allow_private: false }, &d.0.join("s"), BIG, &Limits::default(), &stop);
+        for name in ["ducky-b2e65e88/app:current", "localhost/ducky-b2e65e88/app:current", "app:current"] {
+            // Past the ownership and store checks: only the chosen file is in the way.
+            assert!(export(name).unwrap_err().contains("already exists"), "{name}");
+        }
+        let gone = export("app:gone").unwrap_err();
+        assert!(gone.contains("isn't in Ducky's Linux VM") && gone.contains("(no)"), "Podman's words come along: {gone}");
+        assert!(export("ducky-0123abcd/app:current").unwrap_err().contains("own images"), "another chat's image stays refused");
     }
 
     #[test]

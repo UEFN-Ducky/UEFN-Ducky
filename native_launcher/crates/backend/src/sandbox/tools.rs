@@ -856,7 +856,12 @@ async fn sandbox_image_build(args: Value, who: Value) -> Value {
             }
             builds::fetch_bases(super::registry::shared(), &owner, bases, &builds::history(&me.chat))
         };
-        builds::image_build(engine.as_deref(), &owner, &me.chat, &asked, &to_box, &bases)
+        let built = builds::image_build(engine.as_deref(), &owner, &me.chat, &asked, &to_box, &bases);
+        // The new image is listed with this chat at once, as after a run (`image_ran_by`).
+        if let Some(image) = built.as_ref().ok().and_then(|answer| answer["image"].as_str()) {
+            super::inventory::image_ran_by(image, &me.chat);
+        }
+        built
     })
     .await;
     reply(&args, &finished(out))
@@ -1260,6 +1265,15 @@ mod tests {
             assert!(code.contains("crate::tools::offered()"), "{file}");
             assert!(!code.contains("CONTRACT.iter()") && !code.contains("CONTRACT.keys()"), "{file} lists from the contract itself");
         }
+    }
+
+    #[test]
+    fn a_finished_build_refreshes_the_image_listing() {
+        let source = include_str!("tools.rs");
+        let body = &source[source.find("async fn sandbox_image_build(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let built = body.find("builds::image_build(").unwrap();
+        assert!(body[built..].contains("super::inventory::image_ran_by(image, &me.chat)"), "the listing looks again after the build");
     }
 
     #[test]

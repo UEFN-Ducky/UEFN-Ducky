@@ -238,6 +238,11 @@ pub trait Client: Send + Sync {
     fn cached_for_use(&self, r: &Reference, digest: Option<&str>) -> Option<String> {
         self.cached(r, digest)
     }
+    /// A chat's own build (`localhost/…`) in the VM's store, or Podman's own words for why it
+    /// isn't there (empty when the client has none).
+    fn built(&self, r: &Reference, digest: Option<&str>) -> Result<String, String> {
+        self.cached_for_use(r, digest).ok_or_else(String::new)
+    }
 }
 
 /// When Ducky asks the registry.
@@ -492,12 +497,23 @@ impl PodmanClient {
     }
 
     fn inspect(&self, name: &str, format: &str, timeout: Duration) -> Option<String> {
+        self.inspect_why(name, format, timeout).ok()
+    }
+
+    /// [`PodmanClient::inspect`], or what Podman said when it found nothing.
+    fn inspect_why(&self, name: &str, format: &str, timeout: Duration) -> Result<String, String> {
         let args: Vec<String> = ["image", "inspect", "--format", format, name].iter().map(|a| a.to_string()).collect();
         match (self.run)(&args, timeout) {
-            Ok((true, out, _)) => Some(out.trim().to_string()).filter(|o| !o.is_empty()),
-            _ => None,
+            Ok((true, out, _)) if !out.trim().is_empty() => Ok(out.trim().to_string()),
+            Ok((true, _, _)) => Err(format!("podman image inspect answered no {format} for {name}")),
+            Ok((false, _, stderr)) => Err(format!("podman image inspect {name}: {}", last_line(&stderr))),
+            Err(why) => Err(format!("podman image inspect {name}: {why}")),
         }
     }
+}
+
+fn last_line(text: &str) -> &str {
+    text.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("failed with no message")
 }
 
 impl Client for PodmanClient {
@@ -523,8 +539,19 @@ impl Client for PodmanClient {
     // The run path wakes its engine and then resolves; `ready` is a fresh probe of the machine
     // that can still read "not up" then, and a local build would read as missing.
     fn cached_for_use(&self, r: &Reference, digest: Option<&str>) -> Option<String> {
+        self.built(r, digest).ok()
+    }
+
+    fn built(&self, r: &Reference, digest: Option<&str>) -> Result<String, String> {
         let name = digest.map_or_else(|| r.source(), |d| format!("{}@{d}", r.scope()));
-        self.inspect(&name, "{{.Digest}}", INSPECT_TIMEOUT)
+        match self.inspect_why(&name, "{{.Digest}}", INSPECT_TIMEOUT) {
+            // A local build Podman gave no manifest digest is still the chat's image: its id
+            // (`podman run` reads a bare `sha256:<id>` on every version).
+            Err(why) if r.is_local() => {
+                self.inspect_why(&name, "{{.Id}}", INSPECT_TIMEOUT).map(|id| if id.starts_with("sha256:") { id } else { format!("sha256:{id}") }).map_err(|_| why)
+            }
+            other => other,
+        }
     }
 }
 
@@ -658,11 +685,17 @@ impl Resolver for Registry {
         // Every resolve is followed by engine work (the run, build or pull it is for), and the
         // registry step below asks the engine's Podman anyway: never gated on `ready`. Only
         // `peek` (a preview) leaves a sleeping engine alone.
-        let cached = self.client.cached_for_use(&r, r.digest.as_deref());
         if r.is_local() {
-            let id = cached.ok_or_else(|| Unresolved::Failed(format!("{image} isn't on this PC: build it first.")))?;
+            // Podman's own words with the answer: a build that just answered Ok and then reads
+            // as missing must say why (S9.24 rerun).
+            let id = self.client.built(&r, r.digest.as_deref()).map_err(|why| {
+                let said = if why.is_empty() { String::new() } else { format!(" ({why})") };
+                tracing::warn!("local image lookup missed {image}{said}");
+                Unresolved::Failed(format!("{image} isn't on this PC: build it first.{said}"))
+            })?;
             return Ok(Resolved { id, cached: true });
         }
+        let cached = self.client.cached_for_use(&r, r.digest.as_deref());
         let (digest, hit) = match (self.policy, cached) {
             (Policy::Offline, None) => return Err(Unresolved::NotCached),
             (Policy::Offline | Policy::IfMissing, Some(digest)) => (digest, true),
@@ -1103,6 +1136,33 @@ mod tests {
         drop(asked);
         // The preview still never asks a sleeping engine.
         assert_eq!(reg.peek(&chat("a1"), image), Err(Unresolved::NotCached));
+    }
+
+    fn local_registry(run: Runner) -> Registry {
+        let client = PodmanClient::new(std::env::temp_dir(), run, Box::new(|| true));
+        Registry::new(Box::new(client), Box::new(SharedVault(Arc::new(MemVault::default()))), Box::new(|_: &OwnerKey| None), None)
+    }
+
+    #[test]
+    fn a_local_build_without_a_manifest_digest_runs_by_its_id() {
+        let reg = local_registry(Box::new(|args, _| match args[3].as_str() {
+            "{{.Digest}}" => Ok((true, "\n".into(), String::new())),
+            _ => Ok((true, "4f1c0ffee\n".into(), String::new())),
+        }));
+        let image = "localhost/ducky-ducky-fx/app:current";
+        assert_eq!(reg.resolve(&chat("a1"), image), Ok(Resolved { id: "sha256:4f1c0ffee".into(), cached: true }));
+        // A public image never falls back to an id: its digest is what a pin and a grant check.
+        assert!(reg.client.cached_for_use(&Reference::parse("alpine:3.20"), None).is_none());
+    }
+
+    #[test]
+    fn a_missing_local_build_says_what_podman_said() {
+        let reg = local_registry(Box::new(|_, _| Ok((false, String::new(), "Error: localhost/ducky-ducky-fx/app:current: image not known\n".into()))));
+        let image = "localhost/ducky-ducky-fx/app:current";
+        match reg.resolve(&chat("a1"), image) {
+            Err(Unresolved::Failed(why)) => assert!(why.starts_with(&format!("{image} isn't on this PC: build it first. (")) && why.contains("image not known"), "{why}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
