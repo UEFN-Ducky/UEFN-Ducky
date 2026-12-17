@@ -7,8 +7,12 @@ use serde_json::{json, Value};
 
 const PREVIEW_CHARS: usize = 800;
 const FILE_MAX_BYTES: usize = 2 * 1024 * 1024;
-const KEEP_FILES: usize = 20;
-const DIR_MAX_BYTES: u64 = 32 * 1024 * 1024;
+/// A spill is kept this long: every chat shares the folder, and pruning to the newest 20
+/// deleted one agent's spill before it read page 2 while other seats spilled.
+const KEEP_SECS: u64 = 3600;
+/// Over this much, the oldest go first, but never one younger than [`FRESH_SECS`].
+const DIR_MAX_BYTES: u64 = 128 * 1024 * 1024;
+const FRESH_SECS: u64 = 600;
 
 /// `inline_or_spill`. Blocking: call it inside spawn_blocking.
 pub fn inline_or_spill(tool: &str, text: String, limit: usize) -> String {
@@ -63,23 +67,22 @@ fn spill(tool: &str, text: &str, dir: &Path) -> String {
     format!("{{{}}}", body.join(", "))
 }
 
-/// `_prune`: the newest 20 files, and no more than 32 MB of them.
+/// `_prune`: spills older than an hour go; past 128 MB the oldest go first, sparing the
+/// last ten minutes' (an agent is still paging them).
 #[allow(clippy::disallowed_methods)] // only ever called inside spawn_blocking
 fn prune(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let now = std::time::SystemTime::now();
+    let age = |at: std::time::SystemTime| now.duration_since(at).map_or(0, |d| d.as_secs());
     let mut files: Vec<(std::path::PathBuf, std::time::SystemTime, u64)> = entries
         .flatten()
         .filter_map(|e| e.metadata().ok().filter(|m| m.is_file()).map(|m| (e.path(), m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len())))
         .collect();
-    files.sort_by(|a, b| b.1.cmp(&a.1));
-    for (stale, _, _) in files.iter().skip(KEEP_FILES) {
-        let _ = std::fs::remove_file(stale);
-    }
-    files.truncate(KEEP_FILES);
-    files.reverse(); // oldest first
+    files.retain(|(stale, at, _)| age(*at) <= KEEP_SECS || std::fs::remove_file(stale).is_err());
+    files.sort_by(|a, b| a.1.cmp(&b.1)); // oldest first
     let mut total: u64 = files.iter().map(|f| f.2).sum();
-    for (victim, _, size) in &files {
-        if total <= DIR_MAX_BYTES {
+    for (victim, at, size) in &files {
+        if total <= DIR_MAX_BYTES || age(*at) < FRESH_SECS {
             break;
         }
         total -= size;
@@ -153,6 +156,26 @@ mod tests {
         assert_eq!(stub["preview"].as_str().unwrap().len(), 800);
         assert!(stub["name"].as_str().unwrap().starts_with("my_tool_"));
         assert_eq!(std::fs::read_to_string(stub["path"].as_str().unwrap()).unwrap().len(), 2000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn many_spills_from_two_chats_leave_the_first_readable() {
+        let dir = std::env::temp_dir().join(format!("ducky-spill-many-{}", crate::api::uuid4()));
+        let names: Vec<String> = (0..25)
+            .map(|n| {
+                let stub: serde_json::Value = serde_json::from_str(&super::spill(if n % 2 == 0 { "chat_a" } else { "chat_b" }, &"y".repeat(1000), &dir)).unwrap();
+                stub["name"].as_str().unwrap().to_string()
+            })
+            .collect();
+        let page = super::read_page(&dir, &names[0], 0, 100).unwrap();
+        assert_eq!((page["ok"].clone(), page["chars"].clone()), (serde_json::json!(true), serde_json::json!(1000)));
+        // An hour-old spill goes at the next prune.
+        let old = dir.join(&names[1]);
+        std::fs::File::options().write(true).open(&old).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(super::KEEP_SECS + 60)).unwrap();
+        super::prune(&dir);
+        assert!(!old.exists() && dir.join(&names[0]).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
