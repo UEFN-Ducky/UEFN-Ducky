@@ -122,10 +122,21 @@ pub fn model_picture(raw: &[u8], suffix: &str, name: &str, side: u32) -> Result<
     Ok((jpg_bytes, "image/jpeg"))
 }
 
-/// `_capture_file`: a picture straight inside Ducky's tool_captures folder.
-fn capture_file(raw: &str) -> Option<PathBuf> {
+/// A picture Ducky made in its own data folder `data` (tool captures and their subfolders,
+/// plugin renders, this chat's sandbox). Pictures only, never the keys and databases beside
+/// them; chat files stay with `Access::chat_file`, another chat's sandbox stays out.
+fn own_picture(raw: &str, data: &Path, conv_id: &str) -> Option<PathBuf> {
     let full = resolved(Path::new(raw));
-    (full.parent() == Some(resolved(&crate::app_data_dir().join("tool_captures")).as_path())).then_some(full)
+    if suffix(&full.to_string_lossy()).is_empty() {
+        return None;
+    }
+    let rel = crate::files::paths::rel_from_root(&full, data)?;
+    let mut parts = rel.split('/');
+    match parts.next()?.to_lowercase().as_str() {
+        "chats" => None,
+        "sandboxes" if conv_id.is_empty() || parts.next() != Some(conv_id) => None,
+        _ => Some(full),
+    }
 }
 
 /// `_image_path`: the picture's full path, or why it can't be read.
@@ -140,7 +151,7 @@ async fn image_path(raw: &str, who: &Value) -> Result<PathBuf, String> {
     let access = Access::of(who).await?;
     let full = match access.chat_file(raw)? {
         Some(p) => p,
-        None => match capture_file(raw) {
+        None => match own_picture(raw, &crate::app_data_dir(), &access.conv_id) {
             Some(p) => p,
             None => access.resolve(raw)?,
         },
@@ -206,6 +217,24 @@ mod tests {
 
     fn picture(w: u32, h: u32) -> Vec<u8> {
         png(&Picture { width: w, height: h, rgb: vec![90; (w * h * 3) as usize] })
+    }
+
+    #[test]
+    fn ducky_s_own_pictures_in_app_data_are_read_and_nothing_else() {
+        let data = std::env::temp_dir().join("ducky-view-image-test");
+        let at = |rel: &str| data.join(rel).to_string_lossy().into_owned();
+        assert!(own_picture(&at("tool_captures/shot.png"), &data, "c1").is_some());
+        assert!(own_picture(&at("tool_captures/uefn/sub/shot.png"), &data, "c1").is_some());
+        assert!(own_picture(&at("sandboxes/c1/work/out.jpg"), &data, "c1").is_some());
+        // Not a picture: the keys and databases in app data stay out.
+        assert!(own_picture(&at("tool_captures/notes.json"), &data, "c1").is_none());
+        assert!(own_picture(&at("settings.db"), &data, "c1").is_none());
+        // Another chat's attachment or sandbox stays out.
+        assert!(own_picture(&at("chats/projects/p/conversations/c2/attachments/a.png"), &data, "c1").is_none());
+        assert!(own_picture(&at("sandboxes/c2/work/out.png"), &data, "c1").is_none());
+        assert!(own_picture(&at("sandboxes/c1/work/out.png"), &data, "").is_none());
+        // Outside app data.
+        assert!(own_picture(&std::env::temp_dir().join("elsewhere.png").to_string_lossy(), &data, "c1").is_none());
     }
 
     #[test]
