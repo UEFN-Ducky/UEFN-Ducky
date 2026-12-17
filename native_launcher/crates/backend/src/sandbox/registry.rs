@@ -544,14 +544,12 @@ impl Client for PodmanClient {
 
     fn built(&self, r: &Reference, digest: Option<&str>) -> Result<String, String> {
         let name = digest.map_or_else(|| r.source(), |d| format!("{}@{d}", r.scope()));
-        match self.inspect_why(&name, "{{.Digest}}", INSPECT_TIMEOUT) {
-            // A local build Podman gave no manifest digest is still the chat's image: its id
-            // (`podman run` reads a bare `sha256:<id>` on every version).
-            Err(why) if r.is_local() => {
-                self.inspect_why(&name, "{{.Id}}", INSPECT_TIMEOUT).map(|id| if id.starts_with("sha256:") { id } else { format!("sha256:{id}") }).map_err(|_| why)
-            }
-            other => other,
+        // A local build runs by its image id (`run_reference` passes it bare): `podman run` reads
+        // a bare `sha256:<id>`, never a bare manifest digest, which a local build may also have.
+        if r.is_local() {
+            return self.inspect_why(&name, "{{.Id}}", INSPECT_TIMEOUT).map(|id| if id.starts_with("sha256:") { id } else { format!("sha256:{id}") });
         }
+        self.inspect_why(&name, "{{.Digest}}", INSPECT_TIMEOUT)
     }
 }
 
@@ -1144,15 +1142,16 @@ mod tests {
     }
 
     #[test]
-    fn a_local_build_without_a_manifest_digest_runs_by_its_id() {
+    fn a_local_build_runs_by_its_id_even_with_a_manifest_digest() {
+        // The S9.24 rerun: the build's manifest digest went to `podman run` bare, "image not known".
         let reg = local_registry(Box::new(|args, _| match args[3].as_str() {
-            "{{.Digest}}" => Ok((true, "\n".into(), String::new())),
+            "{{.Digest}}" => Ok((true, "sha256:adb6manifest\n".into(), String::new())),
             _ => Ok((true, "4f1c0ffee\n".into(), String::new())),
         }));
         let image = "localhost/ducky-ducky-fx/app:current";
         assert_eq!(reg.resolve(&chat("a1"), image), Ok(Resolved { id: "sha256:4f1c0ffee".into(), cached: true }));
-        // A public image never falls back to an id: its digest is what a pin and a grant check.
-        assert!(reg.client.cached_for_use(&Reference::parse("alpine:3.20"), None).is_none());
+        // A public image is never answered by its id: its digest is what a pin and a grant check.
+        assert_eq!(reg.client.cached_for_use(&Reference::parse("alpine:3.20"), None).as_deref(), Some("sha256:adb6manifest"));
     }
 
     #[test]
