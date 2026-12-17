@@ -17,20 +17,40 @@ from .parity_harness import MIRROR, PythonBackend, RustBackend, backend_exe, che
 # Words of a skip that only means "no backend to compare with": not built, or its test
 # routes not mounted. CI sets DUCKY_PARITY_REQUIRED=1, where such a skip is a failure: about
 # 35 tests skipped silently without a built backend and CI stayed green. "does not serve X
-# yet" (a route not ported) stays a skip.
+# yet" (a route not ported) stays a skip, but is never silent: the run ends with their list.
 _BACKEND_SKIP_WORDS = ("not built", "is not mounted")
+_NOT_PORTED: list[str] = []
+
+
+def not_ported(reason: str) -> bool:
+    """A skip that says the Rust side isn't there yet ("does not serve … yet", "… is not in
+    tools::table() yet", "is not joined yet", "is not merged in lib.rs yet")."""
+    return " yet" in str(reason)
 
 
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item, call):
     outcome = yield
     report = outcome.get_result()
-    if os.environ.get("DUCKY_PARITY_REQUIRED") != "1" or not report.skipped:
+    if not report.skipped:
         return
     reason = report.longrepr[-1] if isinstance(report.longrepr, tuple) else str(report.longrepr)
+    if not_ported(reason):
+        _NOT_PORTED.append(f"{item.nodeid}: {reason}")
+    if os.environ.get("DUCKY_PARITY_REQUIRED") != "1":
+        return
     if any(word in str(reason) for word in _BACKEND_SKIP_WORDS):
         report.outcome = "failed"
         report.longrepr = f"DUCKY_PARITY_REQUIRED=1 turns this skip into a failure: {reason}"
+
+
+def pytest_terminal_summary(terminalreporter):
+    """Name every parity test the Rust side can't answer yet: a route that went missing again
+    shows here instead of hiding among ordinary skips."""
+    if _NOT_PORTED:
+        terminalreporter.section(f"{len(_NOT_PORTED)} parity tests wait on an unported Rust side")
+        for line in sorted(set(_NOT_PORTED)):
+            terminalreporter.write_line(line)
 
 # Every backend these tests start leaves the app's `rust_mcp.json` alone (and its `/mcp`
 # tokenless); the MCP tests publish by route, in their own data folder.
