@@ -506,21 +506,50 @@ const SVG_TAGS = new Set([
   "fecolormatrix", "feflood", "fecomposite",
 ]);
 
+/** Style properties a drawing needs; anything else (position, backgrounds, image-set, @rules)
+ *  could cover the app with a fake screen or fetch an outside address. */
+const SVG_STYLE = new Set([
+  "fill", "fill-opacity", "fill-rule", "stroke", "stroke-width", "stroke-opacity", "stroke-dasharray", "stroke-dashoffset",
+  "stroke-linecap", "stroke-linejoin", "opacity", "color", "font-size", "font-family", "font-weight", "font-style",
+  "text-anchor", "dominant-baseline", "letter-spacing", "stop-color", "stop-opacity",
+]);
+
+/** `style` with only [`SVG_STYLE`] properties and plain values; "" when nothing is left. */
+function cleanStyle(style: string): string {
+  return style
+    .split(";")
+    .map((decl) => decl.split(":"))
+    .filter(([prop, ...rest]) => SVG_STYLE.has((prop ?? "").trim().toLowerCase()) && rest.length > 0
+      && !/url\(|image-set|expression|@|\\|</i.test(rest.join(":")))
+    .map(([prop, ...rest]) => `${(prop ?? "").trim()}:${rest.join(":").trim()}`)
+    .join(";");
+}
+
 /** Agent-written SVG → safe markup: allowlisted tags, no on* handlers, no outside links. */
 export function sanitizeSvg(text: string): string | null {
   const doc = new DOMParser().parseFromString(text.trim(), "image/svg+xml");
   const root = doc.documentElement;
   if (!root || root.nodeName.toLowerCase() !== "svg" || doc.getElementsByTagName("parsererror").length) return null;
   const walk = (el: Element) => {
-    for (const child of Array.from(el.children)) {
-      if (!SVG_TAGS.has(child.nodeName.toLowerCase())) child.remove();
-      else walk(child);
+    // Every node, not just elements: a processing instruction or comment survives the XML
+    // serializer and the HTML parser then ends `<?…` at its first `>`, so the rest is live markup.
+    for (const child of Array.from(el.childNodes)) {
+      if (child.nodeType === Node.TEXT_NODE) continue;
+      if (child.nodeType !== Node.ELEMENT_NODE || !SVG_TAGS.has(child.nodeName.toLowerCase())) child.parentNode?.removeChild(child);
+      else walk(child as Element);
     }
     for (const attr of Array.from(el.attributes)) {
       const name = attr.name.toLowerCase();
       const value = attr.value.trim();
       const outside = /url\(\s*['"]?(?!#)/i.test(value) || /javascript:/i.test(value);
-      if (name.startsWith("on") || outside || ((name === "href" || name === "xlink:href") && !value.startsWith("#"))) {
+      if (name === "style") {
+        const kept = cleanStyle(value);
+        if (kept) el.setAttribute(attr.name, kept);
+        else el.removeAttribute(attr.name);
+        continue;
+      }
+      // `class` would borrow the app's own styles (a fake button, a full-screen panel).
+      if (name.startsWith("on") || name === "class" || outside || ((name === "href" || name === "xlink:href") && !value.startsWith("#"))) {
         el.removeAttribute(attr.name);
       }
     }

@@ -58,6 +58,24 @@ describe("sanitizeSvg", () => {
     expect(out).toContain('href="#ok"');
   });
 
+  it("drops processing instructions, comments and CDATA, so nothing turns into live markup", () => {
+    const out = sanitizeSvg('<svg xmlns="http://www.w3.org/2000/svg"><?x ><img src=x onerror=alert(1)>?><!-- <img src=y onerror=z()> --><text><![CDATA[<b onclick=q()>]]>hi</text></svg>')!;
+    expect(out).not.toContain("<?");
+    expect(out).not.toMatch(/onerror|onclick|<img|<!--|CDATA/);
+    expect(out).toContain("hi");
+    const host = document.createElement("div");
+    host.innerHTML = out; // as the chat renders it
+    expect(host.querySelector("img")).toBeNull();
+  });
+
+  it("keeps drawing styles and drops overlays, outside fetches and app classes", () => {
+    const out = sanitizeSvg('<svg xmlns="http://www.w3.org/2000/svg"><rect class="panel-overlay" style="fill:var(--blue);position:fixed;inset:0;background:image-set(&quot;https://x/a.png&quot;)"/><circle style="position:fixed"/></svg>')!;
+    expect(out).toContain('style="fill:var(--blue)"');
+    expect(out).not.toMatch(/position|inset|image-set|https:|class=/);
+    expect(out).toContain("<circle");
+    expect(out).not.toMatch(/<circle[^>]*style/);
+  });
+
   it("returns null for non-SVG", () => {
     expect(sanitizeSvg("<div>hi</div>")).toBeNull();
     expect(sanitizeSvg("<svg")).toBeNull();
