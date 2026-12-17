@@ -627,6 +627,7 @@ mod tests {
     fn vm_box() -> mcp_session::VmBox {
         mcp_session::VmBox {
             podman: PathBuf::from("podman.exe"),
+            podman_args: Vec::new(),
             podman_env: vec![("USERPROFILE".into(), "P".into())],
             container: "ducky-chat-1-box".into(),
             host_root: paths::root().join("chat-1"),

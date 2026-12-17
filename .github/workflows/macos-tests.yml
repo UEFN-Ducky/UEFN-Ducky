@@ -300,7 +300,9 @@ jobs:
       - name: Data root
         run: |
           echo "WALLS_ROOT=$RUNNER_TEMP/ducky-walls" >> "$GITHUB_ENV"
-          echo "LIMA_HOME=$RUNNER_TEMP/ducky-walls/lima" >> "$GITHUB_ENV"
+          # The product's Lima home: the account's own home (vm/macos.rs lima_home), whatever
+          # HOME a live case gives its child. A fresh runner, so only this job's VMs are in it.
+          echo "LIMA_HOME=$HOME/.ducky-lima" >> "$GITHUB_ENV"
 
       - name: Commit identity
         run: |
@@ -480,11 +482,21 @@ jobs:
           VM_SETUP: ${{ steps.vm_setup.outcome }}
         run: |
           # Never empty: an empty pattern would match every process on the runner.
-          WALLS_ROOT="$RUNNER_TEMP/ducky-walls"; LIMA_HOME="$WALLS_ROOT/lima"; export LIMA_HOME
+          WALLS_ROOT="$RUNNER_TEMP/ducky-walls"; LIMA_HOME="$HOME/.ducky-lima"; export LIMA_HOME
           left=""
+          # No Lima on PATH: the product's own pinned limactl, in whichever data root set it up.
+          lima_bin="$(find "$WALLS_ROOT" "$HOME/Library/Application Support/UEFN-Ducky" -path '*/bin/limactl' -type f 2>/dev/null | head -n 1 || true)"
           # What VM set-up made goes the product's own way (--remove-sandbox-vm: it knows its own
           # Lima home). It prints what it removed; a non-zero exit's lines name what stayed.
           if [ "$VM_SETUP" = success ] || [ "$VM_SETUP" = failure ]; then
+            # A box a case left running is this job's own work: it stops first, or
+            # --remove-sandbox-vm keeps the VM ("Sandbox work is running").
+            if [ -n "$lima_bin" ] && [ -d "$LIMA_HOME" ]; then
+              for vm in $("$lima_bin" list -q 2>/dev/null); do
+                echo "stopping this job's containers in $vm"
+                "$lima_bin" shell "$vm" podman stop --all --time 10 || true
+              done
+            fi
             exe="native_launcher/target/backend/Ducky-Backend"
             if [ -x "$exe" ]; then
               set +e; out="$("$exe" --remove-sandbox-vm 2>&1)"; code=$?; set -e
@@ -494,8 +506,8 @@ jobs:
               left="the sandbox VM ($exe was not built)"
             fi
           fi
-          if command -v limactl >/dev/null && [ -d "$LIMA_HOME" ]; then
-            for vm in $(limactl list -q 2>/dev/null); do limactl delete -f "$vm" || true; done
+          if [ -n "$lima_bin" ] && [ -d "$LIMA_HOME" ]; then
+            for vm in $("$lima_bin" list -q 2>/dev/null); do "$lima_bin" delete -f "$vm" || true; done
           fi
           pkill -f "$WALLS_ROOT" || true
           sleep 2

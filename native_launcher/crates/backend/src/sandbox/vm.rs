@@ -1153,8 +1153,8 @@ pub const BOX_ROOT: &str = "/sandbox";
 /// [`box_for`] with everything passed in: a box only on VM walls (the sandbox's own level,
 /// `walls::level::level_for(chat)`: a sandbox set to Linux is on the VM even on a PC with
 /// native walls), once `started` is ready,
-/// through a podman client that takes its arguments directly. Anything else is `None`, so
-/// the caller's wrapper refuses (`IN_THE_VM`) and nothing runs unwalled.
+/// through Ducky's podman client (macOS: `limactl shell <machine> podman`). Anything else is
+/// `None`, so the caller's wrapper refuses (`IN_THE_VM`) and nothing runs unwalled.
 pub fn box_from(level: &super::walls::level::Level, sandbox: &Path, started: Result<BoxReady, String>, podman: Option<engine::EngineCmd>) -> Option<apps::VmBox> {
     if *level != super::walls::level::Level::Vm {
         return None;
@@ -1162,9 +1162,22 @@ pub fn box_from(level: &super::walls::level::Level, sandbox: &Path, started: Res
     let BoxReady::Ready(container) = started.ok()? else {
         return None;
     };
-    // macOS reaches Podman through `limactl shell …`: VmBox has no field for those first arguments.
-    let podman = podman.filter(|cmd| cmd.first_args.is_empty())?;
-    Some(apps::VmBox { podman: podman.program, podman_env: podman.env, container, host_root: sandbox.to_path_buf(), box_root: BOX_ROOT.into() })
+    let podman = podman?;
+    let mut env = podman.env;
+    if !podman.first_args.is_empty() {
+        // `limactl shell …` runs with the box's cleared environment: it still needs `ssh` on
+        // PATH and the account's home.
+        env.extend(lima_basics(&macos::lima_home()));
+    }
+    Some(apps::VmBox { podman: podman.program, podman_args: podman.first_args, podman_env: env, container, host_root: sandbox.to_path_buf(), box_root: BOX_ROOT.into() })
+}
+
+/// What `limactl shell` needs beside `LIMA_HOME` when its environment was cleared: the
+/// system's own `ssh` and the home its Lima folder sits in.
+fn lima_basics(lima_home: &Path) -> Vec<(String, String)> {
+    let mut env = vec![("PATH".to_string(), "/usr/bin:/bin:/usr/sbin:/sbin".to_string())];
+    env.extend(lima_home.parent().map(|home| ("HOME".to_string(), home.to_string_lossy().into_owned())));
+    env
 }
 
 /// `apps::VmFor`: the running box for a program about to start in `cwd`, or `None` when `cwd`
@@ -2077,18 +2090,27 @@ mod tests {
             found,
             Some(apps::VmBox {
                 podman: "C:/ducky/tools/podman/usr/bin/podman.exe".into(),
+                podman_args: Vec::new(),
                 podman_env: windows_podman().env,
                 container: "ducky-chat-1".into(),
                 host_root: sandbox.to_path_buf(),
                 box_root: "/sandbox".into(),
             })
         );
-        // Not ready, failed, no engine, or a client that needs first arguments: no box, so the run is refused.
+        // Not ready, failed or no engine: no box, so the run is refused.
         assert_eq!(box_from(&Level::Vm, sandbox, Ok(BoxReady::SettingUp), Some(windows_podman())), None);
         assert_eq!(box_from(&Level::Vm, sandbox, Err("no space left".into()), Some(windows_podman())), None);
         assert_eq!(box_from(&Level::Vm, sandbox, Ok(BoxReady::Ready("ducky-chat-1".into())), None), None);
-        let lima = engine::EngineCmd { program: "limactl".into(), first_args: vec!["shell".into(), "ducky".into(), "podman".into()], env: Vec::new() };
-        assert_eq!(box_from(&Level::Vm, sandbox, Ok(BoxReady::Ready("ducky-chat-1".into())), Some(lima)), None);
+        // macOS: the box's podman is `limactl shell <machine> podman`, with what limactl needs.
+        let lima = engine::EngineCmd { program: "limactl".into(), first_args: vec!["shell".into(), "ducky".into(), "podman".into()], env: vec![("LIMA_HOME".into(), "/Users/r/.ducky-lima".into())] };
+        let mac = box_from(&Level::Vm, sandbox, Ok(BoxReady::Ready("ducky-chat-1".into())), Some(lima)).expect("a Mac box");
+        assert_eq!(mac.podman_args, ["shell", "ducky", "podman"]);
+        assert!(mac.podman_env.iter().any(|(k, v)| k == "PATH" && v.split(':').any(|d| d == "/usr/bin")), "ssh is found: {:?}", mac.podman_env);
+        assert!(mac.podman_env.contains(&("LIMA_HOME".to_string(), "/Users/r/.ducky-lima".to_string())));
+        let run = apps::podman(&mac, &["exec".to_string(), "ducky-chat-1".to_string(), "true".to_string()]);
+        let args: Vec<String> = run.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, ["shell", "ducky", "podman", "exec", "ducky-chat-1", "true"]);
+        assert_eq!(lima_basics(Path::new("/Users/r/.ducky-lima"))[1], ("HOME".to_string(), "/Users/r".to_string()));
     }
 
     // ---- the walls level's VM check

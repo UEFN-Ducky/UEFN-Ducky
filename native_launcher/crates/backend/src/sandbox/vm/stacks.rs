@@ -956,7 +956,7 @@ mod production_tests {
         assert!(walls.pc_binary.ends_with("docker-compose.exe"));
         let mac = pick(&facts(EngineOs::MacOs, MachineState::Ready, native(), &ready), lima).unwrap();
         assert!(matches!(mac.isolation, Isolation::Lima(_)), "macOS resolves inside Lima");
-        let vm = VmBox { podman: "podman".into(), podman_env: vec![], container: "ducky-c".into(), host_root: "/sb".into(), box_root: "/sandbox".into() };
+        let vm = VmBox { podman_args: Vec::new(), podman: "podman".into(), podman_env: vec![], container: "ducky-c".into(), host_root: "/sb".into(), box_root: "/sandbox".into() };
         let boxed = pick(&Facts { vm_box: Some(vm), ..facts(EngineOs::Linux, MachineState::Ready, walls::level::Level::Vm, &ready) }, lima).unwrap();
         assert!(matches!(boxed.isolation, Isolation::Box(_)));
         assert!(boxed.linux_binary.ends_with("docker-compose"));
@@ -977,7 +977,7 @@ mod production_tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, b"x").unwrap();
         };
-        let runner = |level: walls::level::Level| pick(&Facts { vm_box: Some(VmBox { podman: "podman".into(), podman_env: vec![], container: "ducky-c".into(), host_root: "/sb".into(), box_root: "/sandbox".into() }), ..facts(EngineOs::Windows, MachineState::Ready, level, &root) }, lima);
+        let runner = |level: walls::level::Level| pick(&Facts { vm_box: Some(VmBox { podman_args: Vec::new(), podman: "podman".into(), podman_env: vec![], container: "ducky-c".into(), host_root: "/sb".into(), box_root: "/sandbox".into() }), ..facts(EngineOs::Windows, MachineState::Ready, level, &root) }, lima);
         // A status or list call on a fresh PC: the plain answer, nothing fetched.
         assert_eq!(runner(native()).unwrap_err(), NO_COMPOSE);
         // Stack up, the download refused: its own reason, and the stack does not run.
@@ -1042,7 +1042,7 @@ mod production_tests {
     fn a_stack_of_a_sandbox_set_to_linux_runs_in_its_box() {
         // A Windows PC with native walls; the chat chose Ubuntu, so level_for answers Vm.
         let ready = with_binaries("linux-choice");
-        let vm = VmBox { podman: "podman.exe".into(), podman_env: vec![], container: "ducky-c1".into(), host_root: "C:/sb/c1".into(), box_root: "/sandbox".into() };
+        let vm = VmBox { podman_args: Vec::new(), podman: "podman.exe".into(), podman_env: vec![], container: "ducky-c1".into(), host_root: "C:/sb/c1".into(), box_root: "/sandbox".into() };
         let chosen = Facts { vm_box: Some(vm), ..facts(EngineOs::Windows, MachineState::Ready, walls::level::Level::Vm, &ready) };
         let picked = pick(&chosen, lima).unwrap();
         assert!(matches!(picked.isolation, Isolation::Box(_)), "the boxed runner, not the native walls");
@@ -1060,7 +1060,7 @@ mod production_tests {
         let picked = pick(&facts(EngineOs::Windows, MachineState::Ready, walls::level::Level::Native("processcontainer"), &ready), lima).unwrap();
         assert!(matches!(picked.isolation, Isolation::Walls));
         // And a PC without native walls still boxes, as it did with level().
-        let vm = VmBox { podman: "podman".into(), podman_env: vec![], container: "ducky-c2".into(), host_root: "/sb/c2".into(), box_root: "/sandbox".into() };
+        let vm = VmBox { podman_args: Vec::new(), podman: "podman".into(), podman_env: vec![], container: "ducky-c2".into(), host_root: "/sb/c2".into(), box_root: "/sandbox".into() };
         let boxed = pick(&Facts { vm_box: Some(vm), ..facts(EngineOs::Linux, MachineState::Ready, walls::level::Level::Vm, &ready) }, lima).unwrap();
         assert!(matches!(boxed.isolation, Isolation::Box(_)));
         // One place decides: the level comes only from level_for, pick never reads it itself.
@@ -1260,7 +1260,7 @@ mod tests {
 
     #[test]
     fn the_box_and_lima_arms_are_unchanged() {
-        let vm = VmBox { podman: "podman".into(), podman_env: vec![], container: "ducky-c1".into(), host_root: PathBuf::from("/sb/c1"), box_root: "/sandbox".into() };
+        let vm = VmBox { podman_args: Vec::new(), podman: "podman".into(), podman_env: vec![], container: "ducky-c1".into(), host_root: PathBuf::from("/sb/c1"), box_root: "/sandbox".into() };
         let base = vec![("DOCKER_HOST".to_string(), "unix:///elsewhere.sock".to_string())];
         let file = Path::new("/sb/c1/work/compose.yaml");
         let (command, stdin) = resolve_command(&Isolation::Box(vm), Path::new("dc"), Path::new("/tools/linux/docker-compose"), &base, Path::new("/sb/c1"), file, "ducky-x-shop").unwrap();

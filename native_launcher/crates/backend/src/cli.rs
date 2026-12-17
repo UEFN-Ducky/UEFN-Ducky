@@ -411,8 +411,7 @@ pub fn read_vm_facts() -> VmFacts {
     use crate::sandbox::vm::uninstall::Os;
     let app_data = crate::app_data_dir();
     let tools_root = crate::sandbox::paths::tools_root();
-    // `vm::macos::lima_home`.
-    let lima_home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(|| "/tmp".into()).join(".ducky-lima");
+    let lima_home = crate::sandbox::vm::macos::lima_home();
     let os = if cfg!(windows) {
         Os::Windows
     } else if cfg!(target_os = "macos") {

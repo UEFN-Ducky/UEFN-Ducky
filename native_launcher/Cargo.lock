@@ -410,6 +410,7 @@ dependencies = [
  "hkdf",
  "image",
  "keyring",
+ "libc",
  "lopdf",
  "md-5",
  "mxc-sdk",

@@ -98,9 +98,39 @@ pub fn lima_home_in(home: &Path) -> PathBuf {
     home.join(".ducky-lima")
 }
 
-/// `LIMA_HOME` for this Mac's user.
+/// `LIMA_HOME` for this Mac's account: under the account's own home folder (the user
+/// database's), never `$HOME`, so every Ducky process of one account finds the same machines,
+/// whatever `HOME` it was given (a test child, the CLI, the app). The one place it is decided.
 pub fn lima_home() -> PathBuf {
-    lima_home_in(&std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp")))
+    lima_home_in(&home_for_lima(account_home(), std::env::var_os("HOME").map(PathBuf::from)))
+}
+
+/// The account's home; `$HOME` only when the user database has no entry, then `/tmp`.
+fn home_for_lima(account: Option<PathBuf>, env_home: Option<PathBuf>) -> PathBuf {
+    account.filter(|p| p.is_absolute()).or_else(|| env_home.filter(|p| p.is_absolute())).unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+/// This account's home folder from the user database (`getpwuid_r`), not the environment.
+#[cfg(unix)]
+fn account_home() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: an all-zero `passwd` is a valid out-value; getpwuid_r fills it or leaves `found` null.
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: every pointer is to a live local; `buf.len()` is its real size.
+    let rc = unsafe { libc::getpwuid_r(libc::getuid(), &mut entry, buf.as_mut_ptr(), buf.len(), &mut found) };
+    if rc != 0 || found.is_null() || entry.pw_dir.is_null() {
+        return None;
+    }
+    // SAFETY: `pw_dir` points into `buf`, NUL-terminated by getpwuid_r, and `buf` still lives.
+    let dir = unsafe { std::ffi::CStr::from_ptr(entry.pw_dir) };
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes())))
+}
+
+#[cfg(not(unix))]
+fn account_home() -> Option<PathBuf> {
+    None
 }
 
 /// The longest socket path Lima makes for `instance` under `lima_home`.
@@ -303,6 +333,35 @@ async fn block_host_in(tools_root: &Path, lima_home: &Path, name: &str) -> Value
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lima_home_is_the_accounts_whatever_home_a_process_was_given() {
+        let (account, child) = (Some(PathBuf::from("/Users/runner")), Some(PathBuf::from("/private/tmp/walls-1/home")));
+        // A live case's child (its own HOME) and the set-up (the real one) find one Lima home.
+        assert_eq!(lima_home_in(&home_for_lima(account.clone(), child)), PathBuf::from("/Users/runner/.ducky-lima"));
+        assert_eq!(lima_home_in(&home_for_lima(account, Some(PathBuf::from("/Users/runner")))), PathBuf::from("/Users/runner/.ducky-lima"));
+        // No database entry: HOME, then /tmp; a relative value is never used.
+        assert_eq!(home_for_lima(None, Some(PathBuf::from("/h"))), PathBuf::from("/h"));
+        assert_eq!(home_for_lima(Some(PathBuf::from("rel")), Some(PathBuf::from("rel2"))), PathBuf::from("/tmp"));
+        if cfg!(unix) {
+            assert!(account_home().is_some_and(|home| home.is_absolute()), "this account is in the user database");
+        }
+    }
+
+    #[test]
+    fn every_lima_home_comes_from_lima_home() {
+        // A copy that reads HOME itself sends one process to another Lima home (CI round 5:
+        // the live cases' children made a new machine beside the one set up).
+        for (name, source) in [
+            ("engine.rs", include_str!("engine.rs")),
+            ("cluster.rs", include_str!("cluster.rs")),
+            ("cli.rs", include_str!("../../cli.rs")),
+        ] {
+            let product = source.split("\nmod tests {").next().unwrap();
+            assert!(product.contains("macos::lima_home()"), "{name} asks lima_home");
+            assert!(!product.contains(&[".join(\".ducky", "-lima\")"].concat()), "{name} builds its own Lima home");
+        }
+    }
 
     #[test]
     fn each_lima_row_has_a_url_and_a_sha256_per_arch() {

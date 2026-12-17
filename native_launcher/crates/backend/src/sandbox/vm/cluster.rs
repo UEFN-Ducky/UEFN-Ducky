@@ -752,7 +752,7 @@ impl Host for RealHost {
                     return Err(unavailable(super::macos::NOT_SET_UP));
                 }
                 *self.name.lock().unwrap_or_else(|poison| poison.into_inner()) = LIMA_INSTANCE.into();
-                let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp")).join(".ducky-lima");
+                let home = super::macos::lima_home();
                 Driver::Lima { limactl, home }
             }
             Some(Os::Linux) => {

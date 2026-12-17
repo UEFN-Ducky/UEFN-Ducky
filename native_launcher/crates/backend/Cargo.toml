@@ -95,11 +95,14 @@ mxc-sdk = "=1.2.0"
 keyring = { version = "3.6", features = ["apple-native"] }
 # Sandbox walls: MXC's Seatbelt backend.
 mxc-sdk = "=1.2.0"
+# The account's home for Lima (`vm::macos::lima_home`); already in the lock through tokio.
+libc = "0.2"
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 keyring = { version = "3.6", features = ["async-secret-service", "async-io", "crypto-rust"] }
 # Sandbox walls: MXC's bubblewrap backend.
 mxc-sdk = "=1.2.0"
+libc = "0.2"
 # mxc-sdk always pulls native-tls (OpenSSL here): build it in, so the binary needs no
 # distro libssl and the aarch64 cross build needs no arm64 libssl-dev.
 openssl = { version = "0.10", features = ["vendored"] }

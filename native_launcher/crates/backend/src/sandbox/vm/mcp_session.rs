@@ -114,7 +114,7 @@ pub fn plan_vm(vm: &VmBox, exe: &Path, args: &[String], workdir: &Path, env: &[(
     start.extend([vm.container.clone(), "sh".into(), "-c".into(), GROUP_LEADER.into(), GROUP_LEADER.into(), pidfile.clone(), box_exe]);
     start.extend(args.iter().cloned());
     let kill = ["exec", vm.container.as_str(), "sh", "-c", KILL_GROUP, pidfile.as_str()].map(str::to_string).to_vec();
-    let launch = |args| Launch { program: vm.podman.clone(), args, env: vm.podman_env.clone(), ..Launch::default() };
+    let launch = |args: Vec<String>| Launch { program: vm.podman.clone(), args: vm.podman_args.iter().cloned().chain(args).collect(), env: vm.podman_env.clone(), ..Launch::default() };
     Ok((launch(start), launch(kill)))
 }
 

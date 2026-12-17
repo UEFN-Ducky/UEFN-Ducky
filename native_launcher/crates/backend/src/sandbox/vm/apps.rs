@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmBox {
     pub podman: PathBuf,
+    /// Arguments before Podman's own: `shell <machine> podman` when `podman` is macOS's limactl.
+    pub podman_args: Vec<String>,
     pub podman_env: Vec<(String, String)>,
     pub container: String,
     pub host_root: PathBuf,
@@ -131,7 +133,7 @@ pub fn which_args(vm: &VmBox, name: &str) -> Vec<String> {
 /// The local `podman` client for `vm`, with its private profile and no window.
 pub fn podman(vm: &VmBox, args: &[String]) -> Command {
     let mut command = Command::new(&vm.podman);
-    command.args(args).env_clear().envs(vm.podman_env.iter().map(|(k, v)| (k, v)));
+    command.args(&vm.podman_args).args(args).env_clear().envs(vm.podman_env.iter().map(|(k, v)| (k, v)));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -183,6 +185,7 @@ pub mod tests {
     pub fn vm() -> VmBox {
         VmBox {
             podman: PathBuf::from("/opt/ducky/podman"),
+            podman_args: Vec::new(),
             podman_env: vec![("XDG_DATA_HOME".into(), "/opt/ducky/vm".into())],
             container: "ducky-chat-1".into(),
             host_root: PathBuf::from("/data/sandboxes/chat-1"),

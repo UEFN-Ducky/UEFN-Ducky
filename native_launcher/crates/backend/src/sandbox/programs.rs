@@ -1199,7 +1199,7 @@ mod tests {
     /// A box rooted at the temp folder whose "podman" is the sleeper: it rejects podman's
     /// arguments and exits, but starting it is all these tests need.
     fn fake_vm(_: &Path) -> Option<VmBox> {
-        Some(VmBox { podman: sleeper().0, podman_env: Vec::new(), container: "ducky-chat-1".into(), host_root: std::env::temp_dir(), box_root: "/sandbox".into() })
+        Some(VmBox { podman: sleeper().0, podman_args: Vec::new(), podman_env: Vec::new(), container: "ducky-chat-1".into(), host_root: std::env::temp_dir(), box_root: "/sandbox".into() })
     }
 
     #[test]

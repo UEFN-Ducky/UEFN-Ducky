@@ -78,9 +78,7 @@ pub struct Paths {
 
 impl Paths {
     pub fn this_ducky() -> Paths {
-        // ponytail: mirrors `vm::macos::lima_home`; call it once vm.rs declares that module.
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
-        Paths { tools_root: crate::sandbox::paths::tools_root(), app_data: crate::app_data_dir(), lima_home: home.join(".ducky-lima") }
+        Paths { tools_root: crate::sandbox::paths::tools_root(), app_data: crate::app_data_dir(), lima_home: super::macos::lima_home() }
     }
 
     /// Ducky's own pinned `limactl`, where `macos::setup_macos` downloads it. Never PATH's.
