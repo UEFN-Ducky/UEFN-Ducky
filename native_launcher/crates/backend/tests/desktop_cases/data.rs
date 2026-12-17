@@ -1151,9 +1151,34 @@ impl Live {
         })
     }
 
-    /// Whether Ducky has an engine, asked once before the first engine call (see [`engine_gate`]).
-    fn engine(&self) -> R<Option<String>> {
-        engine_gate(engine_required(), || self.chat.call("sandbox_open", json!({}), STATUS), UP)
+    /// The live check while this version leaves Compose stacks out. No container call on main
+    /// keeps the fixture up with a port and a named volume (`sandbox_run` runs one command to
+    /// its end; a saved container is created but nothing starts it), so the scenarios can't
+    /// run: `sandbox_stack_up` must refuse with the version sentence and leave no volume. The
+    /// refusal comes before any engine work, so it holds with or without Ducky's VM.
+    fn stacks_refused(&mut self) -> R<Notes> {
+        self.add_stack(MAIN)?;
+        let (name, port) = {
+            let st = self.stack(MAIN)?;
+            (st.name.clone(), st.port)
+        };
+        let file = self.write_stack(&self.work, &name, port, Some(&seed_rows()))?;
+        // Volumes are compared only where they can be read (no VM: no volume page).
+        let count = |live: &Live| live.owned_volumes(&live.chat.conv).ok().map(|(_, mine)| mine.len());
+        let before = count(&*self);
+        match self.chat.call("sandbox_stack_up", json!({"file": file, "name": name}), CALL) {
+            Ok(v) => return Err(format!("sandbox_stack_up ran, but this version leaves stacks out: {v}")),
+            Err(e) if !e.contains(STACKS_LEFT_OUT) => return Err(format!("sandbox_stack_up did not say stacks are not in this version: {e}")),
+            Err(_) => {}
+        }
+        if let (Some(before), Some(after)) = (before, count(&*self)) {
+            if before != after {
+                return Err(format!("the refused stack changed this chat's volumes: {before} before, {after} after"));
+            }
+        }
+        let mut notes = Notes::new();
+        notes.insert("refused".into(), STACKS_LEFT_OUT.into());
+        Ok(notes)
     }
 
     /// Records an untested call, so a case that expected a refusal there still fails.
@@ -1601,13 +1626,11 @@ pub fn verdict(case: &str, out: R<Notes>, untested: &[String]) -> R<Notes> {
 /// store that can't start is a failure ("untested"), never a pass.
 pub enum Unavailable {
     Platform(String),
-    /// Ducky has no engine on this PC and none is required: unsupported here, said out loud.
-    Engine(String),
     Missing(String),
 }
 
 /// Ducky's own store for the live run.
-pub fn product() -> Result<(Box<dyn Store>, Untested), Unavailable> {
+fn product() -> Result<(Live, Untested), Unavailable> {
     if native_platform().is_none() {
         return Err(Unavailable::Platform(format!("no Linux image platform for {}", std::env::consts::ARCH)));
     }
@@ -1616,21 +1639,22 @@ pub fn product() -> Result<(Box<dyn Store>, Untested), Unavailable> {
     }
     let untested = Untested::default();
     let live = Live::start(untested.clone()).map_err(|why| Unavailable::Missing(format!("the test backend did not open a sandbox: {why}")))?;
-    match live.engine() {
-        Ok(None) => Ok((Box::new(live), untested)),
-        Ok(Some(why)) => Err(Unavailable::Engine(why)),
-        Err(why) => Err(Unavailable::Missing(why)),
-    }
+    Ok((live, untested))
 }
 
-fn live(case: &str, scenario: Scenario) {
+/// A live case: the stack refusal ([`Live::stacks_refused`]). Its scenario runs on the model
+/// only, until stacks (or a started container with a port and a volume) are in this version.
+fn live(case: &str, _scenario: Scenario) {
     let (store, untested) = match product() {
         Ok(s) => s,
         Err(Unavailable::Platform(why)) => return eprintln!("SKIP {case}: {why}"),
-        Err(Unavailable::Engine(why)) => return unsupported(&format!("data::live::{case}"), &why),
         Err(Unavailable::Missing(why)) => panic!("{case} untested: {why}"),
     };
-    let out = run_on(case, store, scenario, LIVE_LIMIT);
+    let out = within(case, LIVE_LIMIT, move || {
+        let mut store = store;
+        store.stacks_refused()
+    })
+    .and_then(|refused| refused);
     let missed = untested.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let mut notes = verdict(case, out, &missed).unwrap_or_else(|e| panic!("{e}"));
     notes.insert("case".into(), case.into());

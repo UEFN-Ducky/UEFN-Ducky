@@ -1045,6 +1045,12 @@ impl DuckyProject {
         Ok(())
     }
 
+    /// This chat's service rows, or None where the engine can't list them (no VM).
+    fn row_count(&self) -> Option<usize> {
+        let page = self.mcp.call("sandbox_inventory", serde_json::json!({"kind": "service"}), CALL).ok()?;
+        page["items"].as_array().map(Vec::len)
+    }
+
     /// The same apply request again (a repeat or a reconnect).
     fn repeat_last(&self) -> Result<Value, String> {
         let revision = self.last_revision.borrow().clone();
@@ -1295,6 +1301,43 @@ fn project_cleanup_is_scoped_to_its_project() {
     assert!(env.contains(&("DUCKY_FIXTURE_NS".into(), run.ns.clone())));
 }
 
+/// Ducky's side of a live project case while this version leaves Compose stacks out: the
+/// fixture's stack is refused with the version sentence and makes no service row. No
+/// container call on main runs this web -> api -> db project instead (a saved container is
+/// created but nothing starts it; `sandbox_run` runs one command to its end). The refusal
+/// comes before any engine work, so it needs no VM, image or build.
+fn stacks_refused(case: &str) {
+    let run = Run::new();
+    let backend = Backend::start(&run.root).unwrap_or_else(|why| panic!("desktop-cases: {why}"));
+    let mcp = Mcp::open(backend.port, &run.ns).unwrap_or_else(|why| panic!("desktop-cases: open MCP for {}: {why}", run.ns));
+    // A card nobody answers would hold the call: the refusal must come without one.
+    allow_everything(backend.port, &backend.data, &mcp.conv).unwrap_or_else(|why| panic!("desktop-cases: {why}"));
+    let open = mcp.ok("sandbox_open", serde_json::json!({}), UP);
+    let work = open["work"].as_str().map(std::path::PathBuf::from).unwrap_or_else(|| panic!("sandbox_open named no work folder: {open}"));
+    std::fs::create_dir_all(work.join(FX)).unwrap();
+    std::fs::write(work.join(FX).join("compose.yaml"), read("compose.yaml")).unwrap();
+    let p = DuckyProject {
+        mcp,
+        work,
+        vars: BTreeMap::new(),
+        variant: std::cell::Cell::new(Variant::Base),
+        probe: RefCell::new(String::new()),
+        last_revision: RefCell::new(String::new()),
+        backend: Rc::new(backend),
+        run,
+    };
+    let before = p.row_count();
+    let said = match p.mcp.call("sandbox_stack_up", serde_json::json!({"file": compose_file(&p.work), "name": STACK}), CALL) {
+        Ok(answer) => panic!("{case}: sandbox_stack_up ran, but this version leaves stacks out: {answer}"),
+        Err(said) => said,
+    };
+    assert!(said.contains(STACKS_LEFT_OUT), "{case}: sandbox_stack_up did not say stacks are not in this version: {said}");
+    if let (Some(before), Some(after)) = (before, p.row_count()) {
+        assert_eq!(before, after, "{case}: the refused stack changed this chat's service rows");
+    }
+    eprintln!("service::{case}: {STACKS_LEFT_OUT}: refused as it should be, nothing made");
+}
+
 // ---------------------------------------------------------------------------------------
 // Live cases: the same steps and checks on either side
 
@@ -1315,13 +1358,12 @@ impl Project {
         }
         let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let project = match driver(engine_var().as_deref()) {
-            Driver::Ducky => match DuckyProject::open(None) {
-                Ok(p) => Project::Ducky(p),
-                Err(why) => {
-                    unsupported(&format!("service::{case}"), &why);
-                    return None;
-                }
-            },
+            // ponytail: Ducky's side is the refusal until stacks are in this version; the
+            // steps below still run on the reference engine.
+            Driver::Ducky => {
+                stacks_refused(case);
+                return None;
+            }
             Driver::Engine(_) => Project::Engine(Live::open(reference_engine(engine_var().as_deref()).unwrap())),
         };
         Some((serial, project))
