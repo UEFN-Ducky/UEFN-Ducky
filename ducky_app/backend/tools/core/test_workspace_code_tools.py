@@ -112,6 +112,15 @@ def test_reads_a_file_attached_to_a_chat(project, tmp_path, monkeypatch) -> None
     assert wc.chat_file_path(str(outside)) == ""
 
 
+@pytest.mark.skipif(os.name != "nt", reason="drive letters are Windows-only")
+def test_chat_file_path_on_another_drive_is_not_a_chat_file(tmp_path, monkeypatch) -> None:
+    import frontend.settings as settings
+
+    monkeypatch.setattr(settings, "default_app_data_dir", lambda: tmp_path / "appdata")
+    other = "E:/x.png" if not str(tmp_path).upper().startswith("E:") else "F:/x.png"
+    assert wc.chat_file_path(other) == ""
+
+
 def test_read_files_reads_several_and_reports_missing(project) -> None:
     out = _call(wc.workspace_read_files, ["src/app.py", "nope.py", "README.md"], start_line=1, end_line=1,
                 format="json")

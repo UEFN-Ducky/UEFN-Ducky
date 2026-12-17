@@ -74,7 +74,10 @@ def chat_file_path(raw: str) -> str:
         chats = os.path.realpath(str(default_app_data_dir() / "chats"))
     except Exception:
         return ""
-    if os.path.commonpath([os.path.normcase(full), os.path.normcase(chats)]) != os.path.normcase(chats):
+    try:
+        if os.path.commonpath([os.path.normcase(full), os.path.normcase(chats)]) != os.path.normcase(chats):
+            return ""
+    except ValueError:  # another drive than the chats folder
         return ""
     require_ai_access(full)
     return full
