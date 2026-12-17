@@ -39,6 +39,22 @@ pub fn win_loopback(local_servers: bool) -> Loopback {
     }
 }
 
+/// `path` as Windows spells it in full, when that differs: no 8.3 short names (`RUNNER~1`), no
+/// drive letter from `subst`. A program that finds its helpers through its own resolved folder
+/// runs them by this spelling: llvm-mingw's clang starts `ld.lld` from it, and a rule written
+/// only as `C:\Users\RUNNER~1\...` or `T:\...` never matches `C:\Users\runneradmin\...`.
+/// Same folder, so never a wider grant. `None` off Windows or for a folder not made yet.
+fn long_name(path: &Path) -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let full = std::fs::canonicalize(path).ok()?;
+    let text = full.to_string_lossy();
+    // `\\?\UNC\server\share` stays as given: a share has no short names to undo.
+    let plain = PathBuf::from(text.strip_prefix(r"\\?\").filter(|rest| !rest.starts_with(r"UNC\"))?);
+    (plain.to_string_lossy().to_lowercase() != path.to_string_lossy().to_lowercase()).then_some(plain)
+}
+
 /// One sandbox's Windows rules without drive letters (no native walls yet): real paths only.
 pub fn win_rules(sandbox: &Path, profile: &Path, toolchains: &[PathBuf], container: &str, local_servers: bool) -> Policy {
     win_rules_on(sandbox, profile, toolchains, container, local_servers, None)
@@ -57,6 +73,7 @@ pub fn win_rules_on(
 ) -> Policy {
     let on = |letter: Option<char>, root: &Path, path: PathBuf| -> Vec<PathBuf> {
         let mut out: Vec<PathBuf> = letter.map(|l| spell(l, root, &path)).into_iter().filter(|p| *p != path).collect();
+        out.extend(long_name(&path));
         out.push(path);
         out
     };
@@ -77,7 +94,10 @@ pub fn win_rules_on(
     let tools = paths::tools_root();
     let mut ro = on(letters.map(|l| l.tools), &tools, tools.clone());
     ro.extend(on(s, sandbox, sandbox.join("logs")));
-    ro.extend(toolchains.iter().cloned());
+    for dir in toolchains {
+        ro.extend(long_name(dir));
+        ro.push(dir.clone());
+    }
     Policy {
         v: POLICY_VERSION,
         container: container.into(),
@@ -273,6 +293,24 @@ mod tests {
         if cfg!(windows) {
             assert_eq!(on_letter, PathBuf::from(r"S:\temp"));
         }
+    }
+
+    #[test]
+    fn a_short_name_grant_is_also_written_in_full_so_clang_reaches_ld_lld() {
+        assert_eq!(long_name(Path::new(r"C:\no-such-folder\ducky")), None, "a folder not made yet");
+        // CI's tools folder sits under `C:\Users\RUNNER~1`; clang runs `ld.lld` by its full name.
+        let short = PathBuf::from(r"C:\PROGRA~1");
+        let Some(full) = long_name(&short) else {
+            return eprintln!("no 8.3 names on this volume: nothing to undo");
+        };
+        assert_eq!(full, PathBuf::from(r"C:\Program Files"));
+        let p = win_rules(&sbx("chatX"), Path::new(PROFILE), std::slice::from_ref(&short), "c", false);
+        for exe in ["ld.lld.exe", "lld.exe", "aarch64-w64-mingw32-clang.exe"] {
+            let linker = full.join("llvm-mingw-20261215").join("bin").join(exe);
+            assert!(p.ro.iter().any(|g| linker.starts_with(g)), "{linker:?} not granted: {:?}", p.ro);
+        }
+        assert!(p.ro.contains(&short), "the given spelling stays");
+        assert!(!p.rw.iter().any(|g| g.starts_with(&full)), "read only");
     }
 
     #[test]
