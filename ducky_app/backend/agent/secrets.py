@@ -74,21 +74,46 @@ def _keyring_master_key() -> bytes | None:
     return None
 
 
+def _read_master_key(path: Path) -> bytes:
+    """The key file's 32 bytes. A file of any other size is never replaced: every sealed
+    secret needs that key, so it is kept as ``master.key.bad`` and the open fails loudly
+    (``seal.rs`` ``file_master_key``)."""
+    key = path.read_bytes()
+    if len(key) != 32:
+        bad = path.with_name(path.name + ".bad")
+        try:
+            bad.write_bytes(key)
+        except OSError:
+            pass
+        raise RuntimeError(
+            f"the master key file {path} is damaged ({len(key)} bytes, not 32), so sealed keys and chats can't be "
+            f"opened. A copy is at {bad}: restore the file from a backup, or delete it to start over."
+        )
+    return key
+
+
 def _file_master_key(path: Path) -> bytes:
-    try:
-        key = path.read_bytes()
-        if len(key) == 32:
-            return key
-    except OSError:
-        pass
+    if path.exists():
+        return _read_master_key(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     key = os.urandom(32)
-    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    tmp = path.with_name(path.name + f".{os.getpid()}.{key[:4].hex()}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "wb") as fh:
         fh.write(key)
-    os.replace(tmp, path)
-    return key
+        fh.flush()
+        os.fsync(fh.fileno())
+    try:
+        # Linked in, never renamed over: a key another process just wrote stays, and both use it.
+        os.link(tmp, path)
+    except FileExistsError:
+        pass
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+    return _read_master_key(path)
 
 
 def _linux_master_key() -> bytes:

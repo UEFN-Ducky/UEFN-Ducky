@@ -147,22 +147,54 @@ fn load_master_key(path: &std::path::Path, keyring: impl FnOnce() -> Option<[u8;
     keyring().map_or_else(|| file_master_key(path), Ok)
 }
 
-/// `_file_master_key`: the file's 32 bytes, or a new key written there (0600, atomically).
+/// `_file_master_key`: the file's 32 bytes, or a new key written there (0600).
+///
+/// A file that is there but not 32 bytes is never replaced: every sealed secret and chat
+/// needs that key, so it is kept as `master.key.bad` too and the open fails loudly. A new key
+/// is linked in, never renamed over: two processes starting at once both end on the one key
+/// that landed first.
 #[cfg(not(windows))]
 #[allow(clippy::disallowed_methods)] // 32 bytes, once per process, on a blocking thread
 fn file_master_key(path: &std::path::Path) -> Result<[u8; 32]> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    if let Some(key) = std::fs::read(path).ok().and_then(|b| <[u8; 32]>::try_from(b).ok()) {
-        return Ok(key);
-    }
     let fail = |e: std::io::Error| Error(format!("master key file: {e}"));
-    std::fs::create_dir_all(path.parent().unwrap_or(path)).map_err(fail)?;
+    let read = |path: &std::path::Path| -> Result<[u8; 32]> {
+        let bytes = std::fs::read(path).map_err(fail)?;
+        <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
+            let bad = path.with_extension("key.bad");
+            let _ = std::fs::copy(path, &bad);
+            Error(format!(
+                "the master key file {} is damaged ({} bytes, not 32), so sealed keys and chats can't be opened. A copy is at {}: \
+                 restore the file from a backup, or delete it to start over (what it sealed is then lost).",
+                path.display(),
+                bytes.len(),
+                bad.display()
+            ))
+        })
+    };
+    if path.exists() {
+        return read(path);
+    }
+    let folder = path.parent().unwrap_or(path);
+    std::fs::create_dir_all(folder).map_err(fail)?;
     let key: [u8; 32] = Aes256Gcm::generate_key(&mut OsRng).into();
-    let tmp = path.with_extension(format!("key.{}.tmp", std::process::id()));
-    std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp).and_then(|mut f| f.write_all(&key)).map_err(fail)?;
-    std::fs::rename(&tmp, path).map_err(fail)?;
-    Ok(key)
+    // Unique per try, not per process: two threads of one process may start at once too.
+    let tmp = path.with_extension(format!("key.{}.{:02x}{:02x}{:02x}{:02x}.tmp", std::process::id(), key[0], key[1], key[2], key[3]));
+    let written = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp).and_then(|mut f| {
+        f.write_all(&key)?;
+        f.sync_all()
+    });
+    let linked = written.and_then(|()| match std::fs::hard_link(&tmp, path) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()), // another process's key landed first
+        other => other,
+    });
+    let _ = std::fs::remove_file(&tmp);
+    linked.map_err(fail)?;
+    if let Ok(dir) = std::fs::File::open(folder) {
+        let _ = dir.sync_all();
+    }
+    read(path)
 }
 
 /// `_keyring_master_key`: service "UEFN-Ducky", user "master-key", base64, the entry
@@ -261,6 +293,35 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), made);
         // A file that exists wins over the keyring.
         assert_eq!(load_master_key(&path, || Some([3; 32])).unwrap(), made);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_damaged_key_file_is_kept_and_refused_never_replaced() {
+        let dir = std::env::temp_dir().join(format!("ducky-seal-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("master.key");
+        std::fs::write(&path, [7u8; 31]).unwrap();
+        let err = load_master_key(&path, || Some([3; 32])).unwrap_err();
+        assert!(err.0.contains("damaged (31 bytes"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), [7u8; 31], "untouched");
+        assert_eq!(std::fs::read(dir.join("master.key.bad")).unwrap(), [7u8; 31]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn two_starts_at_once_end_on_one_key() {
+        let dir = std::env::temp_dir().join(format!("ducky-seal-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("master.key");
+        let keys: Vec<[u8; 32]> = std::thread::scope(|s| {
+            let runs: Vec<_> = (0..8).map(|_| s.spawn(|| file_master_key(&path).unwrap())).collect();
+            runs.into_iter().map(|run| run.join().unwrap()).collect()
+        });
+        assert!(keys.iter().all(|k| *k == keys[0]), "every start reads the key that landed");
+        assert_eq!(std::fs::read(&path).unwrap(), keys[0]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

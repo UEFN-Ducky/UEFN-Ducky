@@ -73,6 +73,29 @@ def test_no_keyring_falls_back_to_0600_key_file(linux, monkeypatch, caplog) -> N
     assert sec.unseal(blob) == b"secret"
 
 
+def test_a_damaged_key_file_is_kept_and_refused_never_replaced(linux, monkeypatch) -> None:
+    _fake_keyring(monkeypatch, {})
+    key_file = linux / "master.key"
+    key_file.write_bytes(b"\x07" * 31)
+    with pytest.raises(RuntimeError, match=r"damaged \(31 bytes"):
+        sec.seal(b"secret")
+    assert key_file.read_bytes() == b"\x07" * 31, "untouched"
+    assert (linux / "master.key.bad").read_bytes() == b"\x07" * 31
+
+
+def test_two_starts_at_once_end_on_one_key(linux) -> None:
+    import threading
+
+    keys: list[bytes] = []
+    runs = [threading.Thread(target=lambda: keys.append(sec._file_master_key(linux / "master.key"))) for _ in range(8)]
+    for run in runs:
+        run.start()
+    for run in runs:
+        run.join()
+    assert len(keys) == 8 and len(set(keys)) == 1
+    assert (linux / "master.key").read_bytes() == keys[0]
+
+
 def test_restart_new_process_reads_old_blob(linux, monkeypatch) -> None:
     _fake_keyring(monkeypatch, None, broken=True)
     blob = sec.protect_text("sk-after-restart")
