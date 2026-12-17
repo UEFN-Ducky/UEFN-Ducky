@@ -471,7 +471,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 #[cfg(test)]
 mod tests {
-    use super::page_can_be_seen;
+    use super::{begin_drag, begin_resize, page_can_be_seen};
+    use windows::Win32::Foundation::HWND;
+
+    // Assumes nobody holds the left mouse button while the tests run. Without the guard a
+    // post to a null HWND lands in this thread's queue and returns true.
+    #[test]
+    fn no_move_or_resize_loop_without_the_left_button_down() {
+        assert!(!begin_drag(HWND::default()));
+        assert!(!begin_resize(HWND::default(), "nw", false));
+        assert!(!begin_resize(HWND::default(), "se", true));
+    }
 
     #[test]
     fn a_minimized_or_hidden_window_is_not_seen() {
