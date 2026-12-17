@@ -103,13 +103,14 @@ impl Program {
         locked(&self.child).try_wait().ok().flatten().and_then(|status| status.code()).map(i64::from)
     }
 
-    /// The walled child's pid, once the walls helper has written its pid file.
+    /// The walled child's pid, once the walls helper has written its pid file. Only Ducky
+    /// writes it: `logs/` is read-only to the walled program on every OS (`walls::*` rules).
     #[allow(clippy::disallowed_methods)] // a few bytes, read once
     pub fn walled_pid(&self) -> Option<u32> {
         if let Some(pid) = self.walled.get() {
             return Some(*pid);
         }
-        let pid = std::fs::read_to_string(self.pidfile.as_ref()?).ok()?.trim().parse().ok()?;
+        let pid = pid_in(&std::fs::read_to_string(self.pidfile.as_ref()?).ok()?)?;
         let mut first = false;
         let pid = *self.walled.get_or_init(|| {
             first = true;
@@ -288,6 +289,13 @@ fn walls_unconnected(cwd: &Path, _: &[String], _: &[String], _: &Path) -> Option
 /// still starting or its start failed. Say that and what to do; any other fix as it is.
 fn box_not_ready_or(fix: String) -> String {
     if fix == super::walls::wrapper::IN_THE_VM { vm_apps::BOX_NOT_READY.to_string() } else { fix }
+}
+
+/// The pid in a pid file: the walls helper's `{"pid": N}` (`walls::helper::write_pidfile`),
+/// or a bare number.
+fn pid_in(text: &str) -> Option<u32> {
+    let text = text.trim();
+    serde_json::from_str::<Value>(text).ok().and_then(|v| v["pid"].as_u64()).and_then(|pid| u32::try_from(pid).ok()).or_else(|| text.parse().ok())
 }
 
 /// The helper's pid file for a program logging to `log` (`logs/<log name>.pid`).
@@ -1076,13 +1084,22 @@ mod tests {
         (prog, log)
     }
 
-    /// The walled child: started on its own (not under the helper), its pid in the pid file.
+    /// The walled child: started on its own (not under the helper), its pid in the pid file in
+    /// the helper's own format (`walls::helper::write_pidfile`: `{"pid": N}`).
     #[allow(clippy::disallowed_methods)]
     fn walled_child(log: &Path) -> Child {
         let (program, args) = sleeper();
         let child = std::process::Command::new(program).args(args).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-        std::fs::write(pid_file(log), format!("{}\n", child.id())).unwrap();
+        std::fs::write(pid_file(log), serde_json::json!({"pid": child.id()}).to_string()).unwrap();
         child
+    }
+
+    #[test]
+    fn the_pid_file_is_read_in_the_helpers_format() {
+        assert_eq!(pid_in("{\"pid\": 4242}"), Some(4242));
+        assert_eq!(pid_in(" 4242\n"), Some(4242));
+        assert_eq!(pid_in("{\"pid\": -1}"), None);
+        assert_eq!(pid_in(""), None);
     }
 
     fn cleanup(prog: &Program, log: &Path, mut walled: Option<Child>) {
