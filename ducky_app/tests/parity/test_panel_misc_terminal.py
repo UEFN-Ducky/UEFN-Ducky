@@ -102,10 +102,14 @@ _ECHO = "import sys\nfor line in sys.stdin:\n    line = line.strip()\n    if lin
 
 
 def _connect(url: str) -> socket.socket:
-    host, port = url.removeprefix("ws://").split(":")
-    sock = socket.create_connection((host, int(port)), timeout=15)
+    """As a browser opens ``url``: its path and query (a bridge's ``?t=`` token) included."""
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(url)
+    host, target = parts.hostname or "127.0.0.1", (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+    sock = socket.create_connection((host, int(parts.port or 80)), timeout=15)
     key = base64.b64encode(os.urandom(16)).decode()
-    sock.sendall(f"GET / HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+    sock.sendall(f"GET {target} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                  f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode())
     head = b""
     while b"\r\n\r\n" not in head:

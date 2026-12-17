@@ -4,12 +4,34 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import socket
 import struct
+import urllib.parse
 from typing import Any
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1"})
+# The answer to a refused upgrade: no replay, no input, the slot untouched.
+REFUSED = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+
+
+def upgrade_allowed(req: bytes, token: str) -> bool:
+    """The upgrade carries this socket's token (``?t=``, from the ``ws_url`` Ducky handed out)
+    and no foreign page's Origin. Browsers don't apply CORS to WebSockets, so without these
+    any page could scan loopback ports, read a terminal's scrollback and type into it."""
+    lines = req.decode("utf-8", errors="replace").split("\r\n")
+    parts = lines[0].split(" ") if lines else []
+    target = parts[1] if len(parts) > 1 else ""
+    given = urllib.parse.parse_qs(urllib.parse.urlsplit(target).query).get("t", [""])[0]
+    origin = ""
+    for line in lines[1:]:
+        if line.lower().startswith("origin:"):
+            origin = line.split(":", 1)[1].strip()
+    if origin and urllib.parse.urlsplit(origin).hostname not in _LOOPBACK:
+        return False
+    return bool(token) and hmac.compare_digest(given.encode("utf-8"), token.encode("utf-8"))
 
 
 def ws_accept_key(key: str) -> str:

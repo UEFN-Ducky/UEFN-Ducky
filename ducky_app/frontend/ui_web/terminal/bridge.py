@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import json
+import secrets
 import socket
 import threading
 from typing import Any, Callable
 
 from frontend.ui_web.terminal.ws_util import (
+    REFUSED,
     handshake_websocket,
     parse_ws_frame,
     send_ws_json,
+    upgrade_allowed,
 )
 
 
@@ -39,6 +42,8 @@ class TerminalBridge:
         self._client_lock = threading.Lock()
         self._listening = threading.Event()
         self._exit_code: int | None = None
+        # Only whoever was handed ws_url may attach (ws_util.upgrade_allowed).
+        self._token = secrets.token_urlsafe(24)
 
     @property
     def port(self) -> int:
@@ -46,7 +51,7 @@ class TerminalBridge:
 
     @property
     def ws_url(self) -> str:
-        return f"ws://127.0.0.1:{self._port}" if self._port else ""
+        return f"ws://127.0.0.1:{self._port}/?t={self._token}" if self._port else ""
 
     def start(self) -> None:
         self._stop.clear()
@@ -147,22 +152,26 @@ class TerminalBridge:
             self._listening.clear()
 
     def _client_loop(self, client: socket.socket) -> None:
-        with self._client_lock:
-            prev = self._client_sock
-            self._client_sock = client
-        if prev and prev is not client:
-            try:
-                prev.close()
-            except OSError:
-                pass
-
         try:
             req = b""
             while b"\r\n\r\n" not in req:
                 chunk = client.recv(4096)
-                if not chunk:
+                if not chunk or len(req) > 16384:
                     return
                 req += chunk
+            # Checked before the client takes the slot: a refused one never sees the replay
+            # and never knocks the panel's own socket off.
+            if not upgrade_allowed(req, self._token):
+                client.sendall(REFUSED)
+                return
+            with self._client_lock:
+                prev = self._client_sock
+                self._client_sock = client
+            if prev and prev is not client:
+                try:
+                    prev.close()
+                except OSError:
+                    pass
             handshake_websocket(client, req)
 
             if self._get_replay:
@@ -209,8 +218,11 @@ class TerminalBridge:
                     if data:
                         self._on_input(data)
                 elif mtype == "resize":
-                    cols = int(msg.get("cols", 80))
-                    rows = int(msg.get("rows", 24))
+                    try:
+                        cols = int(msg.get("cols", 80))
+                        rows = int(msg.get("rows", 24))
+                    except (TypeError, ValueError):
+                        continue  # a bad frame, not a reason to drop the socket
                     self._on_resize(cols, rows)
         finally:
             with self._client_lock:

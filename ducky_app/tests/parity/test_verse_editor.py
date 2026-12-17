@@ -347,8 +347,12 @@ def _runs(port: int) -> bool:
 
 def _page(url: str) -> socket.socket:
     """An editor page, connected to a session's WebSocket."""
-    page = socket.create_connection(("127.0.0.1", int(url.rsplit(":", 1)[1])), 10)
-    page.sendall(f"GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nsec-websocket-key: {_KEY}\r\n\r\n".encode())
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(url)  # path and query as a browser sends them (a bridge's ?t= token)
+    target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+    page = socket.create_connection(("127.0.0.1", int(parts.port or 80)), 10)
+    page.sendall(f"GET {target} HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nsec-websocket-key: {_KEY}\r\n\r\n".encode())
     head = b""
     while not head.endswith(b"\r\n\r\n"):
         head += page.recv(1)

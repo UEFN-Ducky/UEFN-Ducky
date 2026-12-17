@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 import socket
 import subprocess
 import sys
@@ -10,7 +11,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
-from frontend.ui_web.terminal.ws_util import parse_ws_frame, send_ws_text, ws_accept_key
+from frontend.ui_web.terminal.ws_util import REFUSED, parse_ws_frame, send_ws_text, upgrade_allowed, ws_accept_key
 from frontend.ui_web.verse_editor.lsp.detect import detect_verse_lsp
 from frontend.ui_web.verse_editor.lsp.project_root import normalize_verse_lsp_project_root
 from frontend.ui_web.verse_editor.lsp.verse_workspace import workspace_folder_fingerprint
@@ -106,6 +107,8 @@ class LspBridge:
         self._stdin_lock = threading.Lock()
         self._ws_send_lock = threading.Lock()
         self._bridge_listening = threading.Event()
+        # Only whoever was handed ws_url may take the one client slot (ws_util.upgrade_allowed).
+        self._ws_token = secrets.token_urlsafe(24)
 
     def _proc_running(self) -> bool:
         proc = self._proc
@@ -121,7 +124,7 @@ class LspBridge:
             running = self._proc_running()
             bridge_up = self._bridge_alive()
             ws_url = (
-                f"ws://127.0.0.1:{self._port}"
+                f"ws://127.0.0.1:{self._port}/?t={self._ws_token}"
                 if running and self._port and bridge_up
                 else ""
             )
@@ -399,27 +402,42 @@ class LspBridge:
         try:
             self._bridge_listening.set()
             server.settimeout(0.5)
+            req = b""
             while not self._stop.is_set() and self._server_sock is server:
                 try:
                     client, _ = server.accept()
-                    break
                 except socket.timeout:
                     if proc.poll() is not None:
                         if self._proc is proc:
                             self._error = "verse-lsp exited unexpectedly"
                         return
+                    continue
                 except OSError:
                     # Listener closed under us (reattach/stop) — not an error state.
                     return
+                req = b""
+                client.settimeout(5.0)
+                try:
+                    while b"\r\n\r\n" not in req and len(req) <= 16384:
+                        chunk = client.recv(4096)
+                        if not chunk:
+                            break
+                        req += chunk
+                except OSError:
+                    req = b""
+                # A foreign or tokenless upgrade is refused and the slot stays free.
+                if b"\r\n\r\n" in req and upgrade_allowed(req, self._ws_token):
+                    client.settimeout(None)
+                    break
+                try:
+                    client.sendall(REFUSED)
+                    client.close()
+                except OSError:
+                    pass
+                client = None
             if client is None:
                 return
 
-            req = b""
-            while b"\r\n\r\n" not in req:
-                chunk = client.recv(4096)
-                if not chunk:
-                    return
-                req += chunk
             headers: dict[str, str] = {}
             for line in req.decode("utf-8", errors="replace").split("\r\n")[1:]:
                 if ":" in line:
