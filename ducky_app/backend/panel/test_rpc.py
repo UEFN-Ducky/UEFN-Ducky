@@ -70,7 +70,7 @@ def test_question_gate_retries_until_answer_and_fails_closed(monkeypatch):
     rpc_mod.wait_for_question_answers("chat")
     assert len(calls) == 3
     assert all(method == "question_gate" and params == {"conv_id": "chat"} for method, params, _ in calls)
-    assert all(timeout == float("inf") for _, _, timeout in calls)
+    assert all(timeout == rpc_mod._GATE_ROUND_S for _, _, timeout in calls)
     monkeypatch.setattr(rpc_mod, "panel_rpc", lambda *args, **kwargs: {"error": "panel not open"})
     with pytest.raises(RuntimeError, match="remain blocked"):
         rpc_mod.wait_for_question_answers("chat")
@@ -92,6 +92,27 @@ def test_question_gate_with_stop_set_returns_within_one_round(monkeypatch):
     assert calls == ["question_gate"]
     assert rpc_mod.wait_for_question_answers("chat", stop) is False
     assert calls == ["question_gate"]  # already set: no round at all
+
+
+def test_a_silent_host_cannot_hold_a_stopped_gate(monkeypatch):
+    import threading
+
+    stop = threading.Event()
+    rounds = []
+
+    def silent_host(pipe, key, method, params, timeout):
+        rounds.append(timeout)
+        stop.set()  # Stop pressed while the host is silent
+        raise TimeoutError("agent host did not answer question_gate")
+
+    def app_asked(*args, **kwargs):
+        raise AssertionError("a slow host fell back to the app, which does not know its questions")
+
+    monkeypatch.setattr(rpc_mod, "_host_target", lambda: ("pipe", b""))
+    monkeypatch.setattr(rpc_mod, "host_rpc", silent_host)
+    monkeypatch.setattr(rpc_mod, "panel_rpc", app_asked)
+    assert rpc_mod.wait_for_question_answers("chat", stop) is False
+    assert rounds == [rpc_mod._GATE_ROUND_S]
 
 
 def test_question_gate_sees_the_bound_stop_in_a_worker_thread(monkeypatch):

@@ -175,12 +175,17 @@ def host_rpc(pipe: str, authkey: bytes, method: str, params: dict[str, Any], tim
     return reply if isinstance(reply, dict) else {}
 
 
-def _agent_rpc(method: str, params: dict[str, Any], timeout: float) -> dict[str, Any]:
-    """The steer and question checks: the chat's agent host when it has one, else the app."""
+def _agent_rpc(method: str, params: dict[str, Any], timeout: float, *, host_timeout_raises: bool = False) -> dict[str, Any]:
+    """The steer and question checks: the chat's agent host when it has one, else the app.
+    ``host_timeout_raises``: a host that is there but slow raises TimeoutError instead of
+    falling back to the app (which does not know the host's questions)."""
     pipe, key = _host_target()
     if pipe:
         try:
             return host_rpc(pipe, key, method, params, timeout)
+        except TimeoutError:
+            if host_timeout_raises:
+                raise
         except (OSError, EOFError, ValueError):
             pass  # ponytail: host gone or unreadable → the app path, which still knows non-host chats
     return panel_rpc(method, params, timeout=timeout)
@@ -226,6 +231,12 @@ def unbind_gate_stop(token: contextvars.Token) -> None:
     _GATE_STOP.reset(token)
 
 
+# One round of the question gate: a given-up call sees its stop within a round. Longer than
+# the host's own round (steer_host.GATE_WAIT_S, 25 s), so a healthy host always answers
+# first; only a silent one times out.
+_GATE_ROUND_S = 30.0
+
+
 def wait_for_question_answers(conv_id: str, stop: Any = None) -> bool:
     """Check the owning panel, including when this bridge is a separate process.
 
@@ -237,7 +248,12 @@ def wait_for_question_answers(conv_id: str, stop: Any = None) -> bool:
     while True:
         if stop is not None and stop.is_set():
             return False
-        response = _agent_rpc("question_gate", {"conv_id": conv_id}, float("inf"))
+        try:
+            response = _agent_rpc("question_gate", {"conv_id": conv_id}, _GATE_ROUND_S, host_timeout_raises=True)
+        except TimeoutError:
+            continue  # still waiting on the person: check stop, then ask again
+        if response.get("error") == "timeout":
+            continue
         if "error" in response or "blocked" not in response:
             raise RuntimeError("Cannot verify the user's answers: panel unavailable. Task tools remain blocked.")
         if response["blocked"] is False:
