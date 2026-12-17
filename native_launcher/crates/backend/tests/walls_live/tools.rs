@@ -520,29 +520,65 @@ fn c10_playwright(s: &Sbx) -> Case {
     Ok(())
 }
 
-/// Classic window programs in System32, first found wins. Never `notepad.exe`: on Windows 11
-/// it hands over to a Store app, which cannot run inside the walls and exits at once.
+/// Classic window programs in System32, tried in order until one shows a window. Never
+/// `notepad.exe`: on Windows 11 it hands over to a Store app, which cannot run inside the walls
+/// and exits at once.
 const C11_PROGRAMS: &[&str] = &["charmap.exe", "winver.exe"];
+
+/// Whether `exe`, started outside the walls, shows a window within 15 s: a runner with no
+/// interactive desktop shows none, and then no walled window can be captured either.
+fn shows_a_window_unwalled(exe: &Path) -> bool {
+    let Ok(mut child) = Command::new(exe).spawn() else { return false };
+    let begun = Instant::now();
+    let mut seen = false;
+    while !seen && begun.elapsed() < Duration::from_secs(15) {
+        seen = !backend::sandbox::capture::windows_of(&[i64::from(child.id())]).is_empty();
+        if !seen {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    seen
+}
 
 fn c11_window(s: &Sbx) -> Case {
     let system32 = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join("System32");
-    let Some(program) = C11_PROGRAMS.iter().find(|p| system32.join(p).is_file()) else {
+    let programs: Vec<&str> = C11_PROGRAMS.iter().copied().filter(|p| system32.join(p).is_file()).collect();
+    if programs.is_empty() {
         return Err(Skip(format!("this Windows has no classic window program to capture ({})", C11_PROGRAMS.join(", "))));
-    };
-    let launched = s.call("launch", json!({"program": program, "name": "c11"}));
-    assert_eq!(launched["ok"], true, "launch: {launched}");
-    let pid = launched["pid"].clone();
-    let seen = s.poll(Duration::from_secs(30), || {
-        let look = s.call("look", json!({"pid": pid, "capture_window": true}));
-        let has_window = look["windows"].as_array().is_some_and(|w| !w.is_empty());
-        (has_window && look["capture"]["path"].is_string()).then_some(look)
-    });
-    let look = seen.unwrap_or_else(|| panic!("sandbox_look never captured {program}'s window"));
-    let png = PathBuf::from(look["capture"]["path"].as_str().unwrap());
-    assert!(fs::metadata(&png).is_ok_and(|m| m.len() > 0), "no picture at {}", png.display());
-    assert!(look["capture"]["width"].as_u64().unwrap_or(0) > 0, "{look}");
-    s.call("stop", json!({"pid": pid}));
-    Ok(())
+    }
+    let mut failed = Vec::new();
+    for program in &programs {
+        let launched = s.call("launch", json!({"program": program, "name": "c11"}));
+        assert_eq!(launched["ok"], true, "launch: {launched}");
+        let pid = launched["pid"].clone();
+        // A program that ends stops the wait: sandbox_look then says how it ended.
+        let mut ended = None;
+        let seen = s.poll(Duration::from_secs(30), || {
+            let look = s.call("look", json!({"pid": pid, "capture_window": true}));
+            if look["ok"] == false {
+                ended = Some(look["error"].as_str().unwrap_or("it ended").to_string());
+                return Some(None);
+            }
+            let has_window = look["windows"].as_array().is_some_and(|w| !w.is_empty());
+            (has_window && look["capture"]["path"].is_string()).then_some(Some(look))
+        });
+        s.call("stop", json!({"pid": pid}));
+        let Some(look) = seen.flatten() else {
+            failed.push(format!("{program}: {}", ended.unwrap_or_else(|| "it ran 30 s and showed no window".into())));
+            continue;
+        };
+        let png = PathBuf::from(look["capture"]["path"].as_str().unwrap());
+        assert!(fs::metadata(&png).is_ok_and(|m| m.len() > 0), "no picture at {}", png.display());
+        assert!(look["capture"]["width"].as_u64().unwrap_or(0) > 0, "{look}");
+        return Ok(());
+    }
+    let failed = failed.join("; ");
+    if !programs.iter().any(|p| shows_a_window_unwalled(&system32.join(p))) {
+        return Err(Skip(format!("this runner shows no window even outside the walls (no interactive desktop), so none can be captured inside them: {failed}")));
+    }
+    panic!("sandbox_look never captured a window: outside the walls the programs show one, inside the walls: {failed}");
 }
 
 /// A stdio MCP server with one tool: newline-delimited JSON-RPC.

@@ -1114,6 +1114,13 @@ fn exited_at_once(name: &str, code: Option<i64>, output: &str) -> String {
     format!("It exited right away ({}). Its output is above.", crate::agent::cli::shared::ended_why(name, code, output))
 }
 
+/// How program `pid` ended, from the newest `exited` record `programs::reap` wrote for it.
+fn ended_note(events: &[Value], pid: u32) -> Option<String> {
+    let event = events.iter().rev().find(|event| event["kind"] == "exited" && event["pid"] == pid)?;
+    let name = event["name"].as_str().filter(|name| !name.is_empty()).unwrap_or("It");
+    Some(crate::agent::cli::shared::ended_why(name, event["exit_code"].as_i64(), event["said"].as_str().unwrap_or("")))
+}
+
 /// A program's state, output and windows; with `capture` (or a `hwnd`) a picture of one.
 async fn look(api: &Arc<Api>, conv_id: &str, pid: u32, capture: bool, hwnd: i64, tail_chars: i64) -> Value {
     programs::reap().await;
@@ -1122,7 +1129,12 @@ async fn look(api: &Arc<Api>, conv_id: &str, pid: u32, capture: bool, hwnd: i64,
         return json!({"ok": true, "programs": rows(&mine).await});
     }
     let Some(prog) = mine.into_iter().find(|prog| prog.pid == pid) else {
-        return fail(format!("No running sandbox program {pid} in this chat (it may have exited; see sandbox_open)."));
+        let cid = conv_id.to_string();
+        let events = blocking(move || paths::sandbox_dir(&cid, false).map(|dir| paths::events(&dir)).unwrap_or_default()).await.unwrap_or_default();
+        return fail(match ended_note(&events, pid) {
+            Some(why) => format!("Sandbox program {pid} is no longer running: {why}."),
+            None => format!("No running sandbox program {pid} in this chat (it may have exited; see sandbox_open)."),
+        });
     };
     let mut out = Map::from_iter([("ok".to_string(), json!(true))]);
     if let Value::Object(row) = rows(std::slice::from_ref(&prog)).await.remove(0) {
@@ -1866,6 +1878,23 @@ pub fn routes(_api: Arc<Api>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_look_at_an_ended_program_says_how_it_ended() {
+        let events = vec![
+            json!({"kind": "launch", "pid": 7}),
+            json!({"kind": "exited", "pid": 7, "name": "c11", "exit_code": 1, "said": "old run"}),
+            json!({"kind": "exited", "pid": 8, "name": "other", "exit_code": 0}),
+            json!({"kind": "exited", "pid": 7, "name": "c11", "exit_code": 3_221_225_480_i64, "said": "sandbox walls: the walled program ended"}),
+        ];
+        let why = ended_note(&events, 7).expect("pid 7 has an exited record");
+        assert!(why.starts_with("c11 exited 0xC0000008"), "{why}");
+        assert!(why.contains("the walled program ended"), "{why}");
+        assert_eq!(ended_note(&events, 8).as_deref(), Some("other exited 0 and wrote nothing"));
+        assert_eq!(ended_note(&events, 9), None, "no record: the old answer stays");
+        let unnamed = ended_note(&[json!({"kind": "exited", "pid": 5, "exit_code": null})], 5).unwrap();
+        assert_eq!(unnamed, "It ended with no exit code and wrote nothing");
+    }
 
     #[test]
     fn a_panel_relaunch_starts_the_app_as_the_agent_launch_does() {
