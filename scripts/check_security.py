@@ -1,6 +1,6 @@
 """Local Daily Security Check: secrets + dep CVEs for the EXE and org plugins.
 
-Mirrors .github/workflows/security.yml (gitleaks + pip-audit + npm audit).
+Mirrors .github/workflows/security.yml (gitleaks + pip-audit + npm audit + cargo audit).
 ``release/publish_app.py`` runs this with ``--app-only`` and refuses to
 bump or upload when it exits 1. npm audit includes devDependencies — the
 same set ``npm install`` prints.
@@ -25,6 +25,8 @@ from pathlib import Path
 RELEASE = Path(__file__).resolve().parents[1]
 PLUGINS_ROOT = RELEASE.parent / "uefn-plugins"
 GITLEAKS_VERSION = "8.30.1"
+# Same pin as security.yml's cargo-audit job.
+CARGO_AUDIT_VERSION = "0.21.2"
 TOOLS = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()) / "UEFN-Ducky" / "tools"
 
 
@@ -229,6 +231,48 @@ def _npm_audit(root: Path) -> tuple[str, bool]:
     return "\n".join(failed), False
 
 
+# RustSec ids let through on every run, each with why. Remove an entry once a fixed
+# version is in Cargo.lock.
+ALLOWED_CARGO_ADVISORIES: dict[str, str] = {}
+
+
+def _cargo_targets(root: Path) -> list[Path]:
+    """Cargo.lock files that ship: not build output, not a vendored crate (its own lock
+    never builds; the workspace lock above it pins what does)."""
+    skip = {"target", "vendor", "node_modules", ".git"}
+    return sorted(p for p in root.rglob("Cargo.lock") if not skip & set(p.relative_to(root).parts))
+
+
+def _ensure_cargo_audit() -> str | None:
+    """cargo-audit at the pinned version (installed once into cargo's bin), or None."""
+    cargo = shutil.which("cargo")
+    if not cargo:
+        return None
+    code, out = _run([cargo, "audit", "--version"], cwd=RELEASE)
+    if code != 0 or CARGO_AUDIT_VERSION not in out:
+        subprocess.check_call([cargo, "install", "cargo-audit", "--version", CARGO_AUDIT_VERSION, "--locked"])
+    return cargo
+
+
+def _cargo_audit(root: Path) -> tuple[str, bool]:
+    locks = _cargo_targets(root)
+    if not locks:
+        return "skip (no Cargo.lock)", True
+    cargo = _ensure_cargo_audit()
+    if not cargo:
+        return "cargo not on PATH", False
+    ignore = [arg for rid in sorted(ALLOWED_CARGO_ADVISORIES) for arg in ("--ignore", rid)]
+    failed: list[str] = []
+    for lock in locks:
+        code, out = _run([cargo, "audit", "--file", str(lock), *ignore], cwd=lock.parent)
+        if code != 0:
+            failed.append(f"{lock.relative_to(root).as_posix()}:\n{out or f'exit {code}'}")
+    if failed:
+        return "\n".join(failed), False
+    warning = f" WARNING: allowed: {', '.join(sorted(ALLOWED_CARGO_ADVISORIES))}" if ALLOWED_CARGO_ADVISORIES else ""
+    return f"ok ({len(locks)}){warning}", True
+
+
 def _self_check() -> None:
     assert _req_pins("# a\nmcp>=1\ntoon @ git+https://x\n-r other.txt\n") == ["mcp>=1"]
     with tempfile.TemporaryDirectory() as td:
@@ -264,6 +308,14 @@ def _self_check() -> None:
         got = [p.parent.relative_to(root).as_posix() for p in _npm_targets(root)]
         assert got == [".", "vendor/locked"], got
         assert _venv_audit(root) == ("skip (no .venv)", True)
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        for rel in ("native_launcher/Cargo.lock", "native_launcher/vendor/sdk/Cargo.lock", "target/x/Cargo.lock"):
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text("", encoding="utf-8")
+        got = [p.relative_to(root).as_posix() for p in _cargo_targets(root)]
+        assert got == ["native_launcher/Cargo.lock"], got
+        assert _cargo_audit(Path(td) / "none") == ("skip (no Cargo.lock)", True)
     print("self-check: ok")
 
 
@@ -292,6 +344,7 @@ def main() -> int:
             ("pip-audit", lambda: _pip_audit(root)),
             ("venv-audit", lambda: _venv_audit(root)),
             ("npm-audit", lambda: _npm_audit(root)),
+            ("cargo-audit", lambda: _cargo_audit(root)),
         )
         for label, fn in checks:
             msg, ok = fn()

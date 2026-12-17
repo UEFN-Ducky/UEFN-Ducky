@@ -82,3 +82,15 @@ jobs:
           set -euo pipefail
           npm ci
           npm audit
+
+  # The launcher and backend that ship are Rust: RustSec advisories against Cargo.lock.
+  cargo-audit:
+    name: cargo-audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-audit (same pin as scripts/check_security.py)
+        run: cargo install cargo-audit --version 0.21.2 --locked
+      - name: Audit native_launcher/Cargo.lock
+        run: cargo audit --file native_launcher/Cargo.lock
