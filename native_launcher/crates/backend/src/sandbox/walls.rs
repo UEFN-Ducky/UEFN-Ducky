@@ -595,6 +595,7 @@ pub fn connect() {
         level: this_level,
         wrap: terminal_wrap,
         vm_box: super::vm::start_box,
+        vm_podman: super::vm::box_podman,
     });
     // The same box starter for git as for terminals.
     git_command::connect_vm_box(super::vm::start_box);

@@ -1004,6 +1004,12 @@ pub fn start_box_with(engine: Option<&dyn Commands>, cache: &CapsCache, conv_id:
     guest::ensure_box(engine, &box_spec_for(conv_id, sandbox, inputs, level))
 }
 
+/// Ducky's own Podman client for the boxes (its path, machine connection and profile), for a
+/// sandbox terminal's `podman exec`.
+pub fn box_podman() -> Result<engine::EngineCmd, String> {
+    connected().map(|vm| vm.podman()).ok_or_else(|| NO_ENGINE.to_string())
+}
+
 /// Make sure `conv_id`'s box runs (`ducky-<chat id>`), for a terminal or git about to run in
 /// `sandbox`: the shape of `walls::git_command::VmBox`. Wakes the machine; a status read
 /// never calls this. A second terminal reuses the running box (`ensure_box` keeps it).
