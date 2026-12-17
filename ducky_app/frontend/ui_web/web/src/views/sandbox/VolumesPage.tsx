@@ -232,15 +232,26 @@ function VolumeCard({ v, online, generation, api, pollMs, now, reload }: CardPro
   const w = writers(v);
   const blockers = deleteBlockers(v, online);
 
+  const failed = (e: unknown) => String((e as Error)?.message ?? e);
+
   async function follow(first: VolumeJob) {
     let j = first;
     setJob(j);
     while (!DONE.has(j.state)) {
       await new Promise((r) => setTimeout(r, pollMs));
       if (!alive.current) return;
-      const r = await api.job(j.id);
+      let r: Awaited<ReturnType<typeof api.job>>;
+      try {
+        r = await api.job(j.id);
+      } catch (e) {
+        r = { ok: false, error: `Could not check the job: ${failed(e)}` } as Awaited<ReturnType<typeof api.job>>;
+      }
+      if (!alive.current) return;
       if (!r.ok) {
+        // The job is unknown now: let go of it so Back up, Restore and Delete work again.
         setMsg(r.error);
+        setJob(null);
+        setKind(null);
         return;
       }
       j = r.job;
@@ -252,10 +263,14 @@ function VolumeCard({ v, online, generation, api, pollMs, now, reload }: CardPro
   async function start(which: "backup" | "restore") {
     setMsg("");
     setKind(which);
-    const r =
-      which === "backup"
-        ? await api.backup(v.id)
-        : await api.restore_copy(v.latest_backup!.id, target.trim(), generation);
+    let r: Awaited<ReturnType<typeof api.backup>>;
+    try {
+      r = which === "backup" ? await api.backup(v.id) : await api.restore_copy(v.latest_backup!.id, target.trim(), generation);
+    } catch (e) {
+      setMsg(failed(e));
+      setKind(null);
+      return;
+    }
     if (!r.ok) {
       setMsg(r.error);
       setKind(null);
@@ -272,7 +287,7 @@ function VolumeCard({ v, online, generation, api, pollMs, now, reload }: CardPro
 
   async function cutover() {
     if (!job?.copy_id) return;
-    const r = await api.cutover(v.id, job.copy_id, generation);
+    const r = await api.cutover(v.id, job.copy_id, generation).catch((e: unknown) => ({ ok: false as const, error: failed(e) }));
     if (!r.ok) return setMsg(r.error);
     setMsg(`Now using the restored copy. ${v.name} is kept until you delete it.`);
     setJob(null);
@@ -280,7 +295,7 @@ function VolumeCard({ v, online, generation, api, pollMs, now, reload }: CardPro
   }
 
   async function remove() {
-    const r = await api.remove(v.id, v.identity, generation);
+    const r = await api.remove(v.id, v.identity, generation).catch((e: unknown) => ({ ok: false as const, error: failed(e) }));
     setTyped("");
     if (!r.ok) return setMsg(r.error);
     void reload();

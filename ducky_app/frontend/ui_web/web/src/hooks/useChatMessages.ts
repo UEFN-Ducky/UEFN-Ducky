@@ -319,16 +319,29 @@ export function useChatMessages(chatId: string, visible: boolean, isAgentRunning
   useEffect(() => {
     if (state.status !== "running" || isAgentRunning) return;
     let cancelled = false;
-    const timer = window.setTimeout(async () => {
+    let timer = 0;
+    const check = async () => {
       const api = getApi();
       if (!api?.list_running_agents) {
         if (!cancelled) dispatch({ type: "reconcile", running: false });
         return;
       }
-      const ids = await api.list_running_agents();
+      // A failed or empty answer (a blip, a 502) is "unknown": ask again later instead of
+      // leaving the pane "running" forever with an unhandled rejection.
+      let ids: unknown;
+      try {
+        ids = await withTimeout(api.list_running_agents(), 5_000);
+      } catch {
+        ids = undefined;
+      }
       if (cancelled) return;
+      if (!Array.isArray(ids)) {
+        timer = window.setTimeout(() => void check(), RECONCILE_GRACE_MS);
+        return;
+      }
       dispatch({ type: "reconcile", running: ids.includes(chatId) });
-    }, RECONCILE_GRACE_MS);
+    };
+    timer = window.setTimeout(() => void check(), RECONCILE_GRACE_MS);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);

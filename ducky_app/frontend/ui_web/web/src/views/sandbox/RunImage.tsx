@@ -449,7 +449,16 @@ export function RunImage(props: RunImageProps) {
     if (!tracked || TERMINAL.has(tracked.job.state)) return;
     let stopped = false;
     const timer = setTimeout(async () => {
-      const r = await api.sandbox_job(tracked.job.id);
+      let r: Awaited<ReturnType<typeof api.sandbox_job>>;
+      try {
+        r = await api.sandbox_job(tracked.job.id);
+      } catch (e) {
+        // A failed poll ends the follow: the page is no longer busy and says why.
+        if (stopped || !alive.current) return;
+        setMessage({ kind: "error", text: `Could not check the job: ${String((e as Error)?.message ?? e)}` });
+        setTracked(null);
+        return;
+      }
       if (stopped || !alive.current || ended.current === tracked.job.id) return;
       if (!r.ok) {
         refuse(r);
@@ -479,7 +488,13 @@ export function RunImage(props: RunImageProps) {
 
   const transfer = async (direction: ImageTransferRequest["direction"], host_path: string, overwrite = false) => {
     setMessage(null);
-    const r = await api.sandbox_image_transfer({ direction, ref: preview?.ref ?? ref.trim(), project, host_path, overwrite });
+    let r: Awaited<ReturnType<typeof api.sandbox_image_transfer>>;
+    try {
+      r = await api.sandbox_image_transfer({ direction, ref: preview?.ref ?? ref.trim(), project, host_path, overwrite });
+    } catch (e) {
+      if (alive.current) setMessage({ kind: "error", text: `Could not start it: ${String((e as Error)?.message ?? e)}` });
+      return;
+    }
     if (!alive.current) return;
     if (!r.ok) {
       if (direction === "export" && r.exists) {

@@ -128,6 +128,16 @@ it("cancels a running restore", async () => {
   expect(await c.findByText(/Cancelled\. shop-db is untouched/)).toBeTruthy();
 });
 
+it("a job poll that fails lets go of the job, so the buttons work again", async () => {
+  const api = fakeApi(inv());
+  api.job.mockRejectedValueOnce(new Error("connection reset"));
+  show(api);
+  const c = within(await card("shop-db"));
+  fireEvent.click(c.getByRole("button", { name: "Restore as copy" }));
+  expect(await c.findByText(/Could not check the job: connection reset/)).toBeTruthy();
+  await waitFor(() => expect((c.getByRole("button", { name: "Restore as copy" }) as HTMLButtonElement).disabled).toBe(false));
+});
+
 it("offline inventory: shows the saved list, blocks backup, restore and delete", async () => {
   const api = fakeApi(inv({ online: false }));
   show(api);
