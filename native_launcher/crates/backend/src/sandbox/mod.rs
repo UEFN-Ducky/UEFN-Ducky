@@ -537,8 +537,12 @@ async fn traced_run(conv_id: &str, sandbox: &Path, command: &str, shell: &str, t
         let work = dir.join("work");
         let inherit = walls::Inherit { env_keep: env.iter().map(|(name, _)| name.clone()).collect(), pidfile: None, trace: true };
         let wrap = walls::launch(&cid, &argv, &work, &Map::new(), &inherit)?;
+        let walls_env = wrap.env.clone();
         let mut walled = walls::wrapper::command_from(Path::new(&argv[0]), &argv[1..], &work, Some(wrap));
-        walled.envs(env.iter().map(|(name, value)| (name, value))).env(rules::DENIALS_ENV, &report);
+        // The agent's environment first, the walls' last (`programs::command_for`'s order): a
+        // command's own DUCKY_WALLS_POLICY or DUCKY_WALLS_CWD never replaces the walls'.
+        walled.envs(env.iter().map(|(name, value)| (name, value)));
+        walled.envs(walls_env.iter().map(|(name, value)| (name, value))).env(rules::DENIALS_ENV, &report);
         walled.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
         Ok::<_, String>((walled, report))
     })
@@ -1297,11 +1301,14 @@ async fn owned_ports(conv_id: &str) -> Vec<i64> {
     ports_owned(given, &trees, &listening)
 }
 
-/// `given` and what the processes `trees` listen on: a test Ducky serves its panel API one
-/// below the port it was given (Dec 11 2026: sandbox_http refused it).
-fn ports_owned(mut given: Vec<i64>, trees: &[i64], listening: &BTreeMap<i64, Vec<u16>>) -> Vec<i64> {
-    given.extend(trees.iter().flat_map(|pid| listening.get(pid).into_iter().flatten()).map(|port| i64::from(*port)));
-    given
+/// What the processes `trees` listen on, the `given` ones first: a port Ducky handed out that
+/// nothing in the sandbox bound is not the sandbox's (another program may hold it), and a
+/// test Ducky serves its panel API one below the port it was given (Dec 11 2026).
+fn ports_owned(given: Vec<i64>, trees: &[i64], listening: &BTreeMap<i64, Vec<u16>>) -> Vec<i64> {
+    let bound: Vec<i64> = trees.iter().flat_map(|pid| listening.get(pid).into_iter().flatten()).map(|port| i64::from(*port)).collect();
+    let mut owned: Vec<i64> = given.into_iter().filter(|port| bound.contains(port)).collect();
+    owned.extend(bound.into_iter().filter(|port| !owned.contains(port)).collect::<Vec<_>>());
+    owned
 }
 
 /// The process in `conv_id`'s program trees that listens on `port`: the relay connects in its
@@ -2055,6 +2062,14 @@ pub fn routes(_api: Arc<Api>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_traced_run_puts_the_walls_environment_last() {
+        let body = body_of("async fn traced_run(");
+        let agent = body.find("walled.envs(env.iter()").expect("the agent's environment");
+        let walls = body.find("walled.envs(walls_env.iter()").expect("the walls' environment");
+        assert!(agent < walls, "{body}");
+    }
 
     #[test]
     fn a_chats_ninth_running_background_run_waits() {
@@ -2975,8 +2990,10 @@ mod tests {
 
     #[test]
     fn a_port_a_program_tree_listens_on_is_its_own_and_no_other() {
-        let listening = BTreeMap::from([(7, vec![4300]), (99, vec![5000])]);
-        assert_eq!(ports_owned(vec![4301], &[5, 7], &listening), vec![4301, 4300]);
+        let listening = BTreeMap::from([(7, vec![4300, 4301]), (99, vec![5000])]);
+        assert_eq!(ports_owned(vec![4301], &[5, 7], &listening), vec![4301, 4300], "given first, then the rest it binds");
+        assert_eq!(ports_owned(vec![4302], &[5, 7], &listening), vec![4300, 4301], "a handed-out port nothing bound is not its");
+        assert_eq!(ports_owned(vec![5000], &[7], &listening), vec![4300, 4301], "another tree's port is not its");
         assert_eq!(ports_owned(vec![], &[], &listening), Vec::<i64>::new());
     }
 

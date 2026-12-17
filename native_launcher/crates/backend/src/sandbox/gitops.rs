@@ -283,15 +283,23 @@ fn save_records(sandbox: &Path, rows: &[Value]) {
     let _ = std::fs::write(sandbox.join("worktrees.json"), serde_json::to_string_pretty(rows).unwrap_or_default());
 }
 
-/// Pin the person's line-ending settings in the repo's own config, which its worktrees
-/// share: sandbox terminals run git with their own profile, where a global setting is lost.
-async fn keep_line_endings(repo: &Path) {
+/// Pin the person's line-ending settings in the sandbox worktree's own config: sandbox
+/// terminals run git with their own profile, where a global setting is lost. Never in the
+/// repo's shared config (the person's own checkout would follow it); the repo only gets
+/// `extensions.worktreeConfig`, which by itself changes nothing.
+async fn keep_line_endings(repo: &Path, tree: &Path) {
+    let mut pairs = Vec::new();
     for key in EOL_KEYS {
         let Ok(value) = git(&["config", "--get", key], repo, 30).await else { continue };
-        if git(&["config", "--local", "--get", key], repo, 30).await.is_ok() {
-            continue;
+        if git(&["config", "--local", "--get", key], repo, 30).await.is_err() {
+            pairs.push((key, value));
         }
-        let _ = git(&["config", "--local", key, &value], repo, 30).await;
+    }
+    if pairs.is_empty() || git(&["config", "--local", "extensions.worktreeConfig", "true"], repo, 30).await.is_err() {
+        return;
+    }
+    for (key, value) in pairs {
+        let _ = git(&["config", "--worktree", key, &value], tree, 30).await;
     }
 }
 
@@ -312,7 +320,7 @@ pub async fn worktree(api: &Arc<Api>, conv_id: &str, repo_path: &str, commit: &s
     let sha = git(&["rev-parse", "--verify", &format!("{commit}^{{commit}}")], &repo, 600).await?;
     let target_arg = target.to_string_lossy().into_owned();
     git(&worktree_add_args(&target_arg, &sha), &repo, 600).await?;
-    keep_line_endings(&repo).await;
+    keep_line_endings(&repo, &target).await;
     let source = if copy_from.is_empty() { repo.clone() } else { known_repo(api, copy_from).await? };
     let (box_dir, repo_text, target_text) = (sandbox.clone(), repo.to_string_lossy().into_owned(), target.to_string_lossy().into_owned());
     // The copy closure below takes `target` and these texts; the answer needs its own.
@@ -439,6 +447,15 @@ async fn remove_worktrees_in(sandbox: PathBuf) -> Vec<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn line_endings_go_to_the_worktree_never_the_repos_shared_config() {
+        let source = include_str!("gitops.rs");
+        let body = &source[source.find("async fn keep_line_endings(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("\"--worktree\", key, &value], tree"), "{body}");
+        assert!(!body.contains("\"--local\", key, &value"), "never the person's own repo config: {body}");
+    }
 
     #[test]
     fn a_repo_a_walled_program_could_build_is_never_run_in() {

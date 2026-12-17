@@ -632,8 +632,44 @@ fn tar_command() -> std::process::Command {
     }
     #[cfg(not(windows))]
     {
-        std::process::Command::new("tar")
+        // The system's own tar, never a `tar` some folder early on PATH puts first.
+        let system = ["/usr/bin/tar", "/bin/tar"].into_iter().find(|path| Path::new(path).is_file()).unwrap_or("tar");
+        std::process::Command::new(system)
     }
+}
+
+/// A link entry of a verbose tar listing (`tar -tvf`, GNU or bsdtar) that points outside the
+/// folder: a symlink with an absolute target or one that climbs above the root, or a hard
+/// link to such a path. A file written through it would land outside, though every name passes.
+fn link_escapes(line: &str) -> bool {
+    let kind = line.chars().next().unwrap_or(' ');
+    if kind == 'h' || line.contains(" link to ") {
+        return line.rsplit_once(" link to ").is_some_and(|(_, target)| escapes(target.trim()));
+    }
+    if kind != 'l' {
+        return false;
+    }
+    let Some((left, target)) = line.rsplit_once(" -> ") else { return true };
+    let target = target.trim();
+    if target.starts_with('/') || target.starts_with('\\') || target.contains(':') {
+        return true;
+    }
+    // Folders above the link's own place: the target may climb that many, never more.
+    let entry = left.split_whitespace().last().unwrap_or_default().trim_end_matches('/');
+    let mut depth = entry.split('/').filter(|p| !p.is_empty() && *p != ".").count() as i64 - 1;
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                depth -= 1;
+                if depth < 0 {
+                    return true;
+                }
+            }
+            _ => depth += 1,
+        }
+    }
+    false
 }
 
 #[allow(clippy::disallowed_methods)] // sync: callers run it on a blocking thread
@@ -650,6 +686,10 @@ fn untar_into(archive: &Path, staged: &Path) -> Result<(), String> {
     let listing = tar_run(&["-tf".as_ref(), archive.as_os_str()])?;
     if let Some(bad) = listing.lines().find(|entry| escapes(entry)) {
         return Err(format!("unsafe path in the archive: {bad}"));
+    }
+    let verbose = tar_run(&["-tvf".as_ref(), archive.as_os_str()])?;
+    if let Some(bad) = verbose.lines().find(|line| link_escapes(line)) {
+        return Err(format!("unsafe link in the archive: {bad}"));
     }
     tar_run(&["-xf".as_ref(), archive.as_os_str(), "-C".as_ref(), staged.as_os_str()]).map(|_| ())
 }
@@ -823,6 +863,27 @@ pub async fn setup_pinned(name: &str) -> Value {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn a_link_that_points_out_of_the_folder_is_refused() {
+        // GNU tar and bsdtar listings.
+        for safe in [
+            "lrwxrwxrwx user/group 0 2026-01-01 00:00 node/bin/npm -> ../lib/node_modules/npm/bin/npm-cli.js",
+            "lrwxr-xr-x  0 user group 0 Jan  1  2026 node/bin/npx -> ../lib/x.js",
+            "-rw-r--r-- user/group 10 2026-01-01 00:00 node/README.md",
+            "hrw-r--r-- user/group 0 2026-01-01 00:00 node/b link to node/a",
+        ] {
+            assert!(!link_escapes(safe), "{safe}");
+        }
+        for bad in [
+            "lrwxrwxrwx user/group 0 2026-01-01 00:00 x -> /etc",
+            "lrwxrwxrwx user/group 0 2026-01-01 00:00 node/x -> ../../outside",
+            "lrwxrwxrwx user/group 0 2026-01-01 00:00 x -> C:\\Windows",
+            "hrw-r--r-- user/group 0 2026-01-01 00:00 node/b link to ../../etc/passwd",
+        ] {
+            assert!(link_escapes(bad), "{bad}");
+        }
+    }
 
     const SHA: &str = "158f7685b44de51f6c0df1d153526cbcd3e1bc739a8dfc607721cef75de9e541";
     const WIN_X64: Option<Target> = Some(Target { os: Os::Windows, arch: Arch::X64 });

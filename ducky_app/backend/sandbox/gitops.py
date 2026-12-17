@@ -93,8 +93,11 @@ def _known_repo(repo_path: str) -> Path:
     roots = [*workspace_roots(), *_recent_project_roots()]
     if not any(paths.is_inside(full, r) for r in roots):
         raise GitError("A worktree comes from one of your projects (open, recent or configured in Ducky).")
-    out = subprocess.run(["git", "-C", full, "rev-parse", "--show-toplevel"], capture_output=True, text=True, encoding="utf-8", errors="replace",
-                         creationflags=_NO_WINDOW, stdin=subprocess.DEVNULL) if shutil.which("git") else None
+    try:
+        out = subprocess.run(["git", "-C", full, "rev-parse", "--show-toplevel"], capture_output=True, text=True, encoding="utf-8",
+                             errors="replace", creationflags=_NO_WINDOW, stdin=subprocess.DEVNULL, timeout=15) if shutil.which("git") else None
+    except subprocess.TimeoutExpired:
+        out = None
     if out is None or out.returncode != 0:
         raise GitError(f"{full} isn't a git repository (or git isn't installed).")
     return Path(out.stdout.strip())
@@ -115,11 +118,13 @@ def _save_records(box: Path, rows: list[dict[str, str]]) -> None:
 _EOL_KEYS = ("core.autocrlf", "core.eol")
 
 
-def _keep_line_endings(repo: Path, env: dict[str, str]) -> None:
-    """Pin the person's line-ending settings in the repo's own config, which its worktrees
-    share. Sandbox terminals run git with their own profile, so a setting from the person's
-    global config was lost there and edits came out CRLF (Nov 2026). Same value, so the
-    person's own git behaves as before."""
+def _keep_line_endings(repo: Path, tree: Path, env: dict[str, str]) -> None:
+    """Pin the person's line-ending settings in the sandbox worktree's own config. Sandbox
+    terminals run git with their own profile, so a setting from the person's global config was
+    lost there and edits came out CRLF (Nov 2026). Never in the repo's shared config (the
+    person's own checkout would follow it); the repo only gets ``extensions.worktreeConfig``
+    (``gitops.rs`` ``keep_line_endings``)."""
+    pairs = []
     for key in _EOL_KEYS:
         try:
             value = _git(["config", "--get", key], cwd=str(repo), env=env, timeout=30)
@@ -127,11 +132,18 @@ def _keep_line_endings(repo: Path, env: dict[str, str]) -> None:
             continue  # not set anywhere: git's default everywhere
         try:
             _git(["config", "--local", "--get", key], cwd=str(repo), env=env, timeout=30)
-            continue  # already in the repo's config
+            continue  # already in the repo's config: its worktrees read it
         except GitError:
-            pass
+            pairs.append((key, value))
+    if not pairs:
+        return
+    try:
+        _git(["config", "--local", "extensions.worktreeConfig", "true"], cwd=str(repo), env=env, timeout=30)
+    except GitError:
+        return
+    for key, value in pairs:
         try:
-            _git(["config", "--local", key, value], cwd=str(repo), env=env, timeout=30)
+            _git(["config", "--worktree", key, value], cwd=str(tree), env=env, timeout=30)
         except GitError:
             pass
 
@@ -148,7 +160,7 @@ def worktree(conv_id: str, repo_path: str, commit: str = "HEAD", name: str = "",
         raise GitError(f"{target.name} already exists in the sandbox; pass another name.")
     sha = _git(["rev-parse", "--verify", f"{commit}^{{commit}}"], cwd=str(repo), env=env)
     _git(["worktree", "add", "--detach", str(target), sha], cwd=str(repo), env=env)
-    _keep_line_endings(repo, env)
+    _keep_line_endings(repo, target, env)
     rows = _records(box)
     rows.append({"repo": str(repo), "path": str(target)})
     _save_records(box, rows)

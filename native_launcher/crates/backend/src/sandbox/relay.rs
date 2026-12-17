@@ -13,7 +13,7 @@
 //! true }`, reached directly), or a VM sandbox.
 //!
 //! Which walls a chat has is the walls' answer: `wall-link` connects it with
-//! [`connect_walls`]; until then sandboxes run without walls, so ports are reached directly.
+//! [`connect_walls`]; until then no walled port is reached (it fails closed).
 
 use std::collections::HashMap;
 use std::future::Future;

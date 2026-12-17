@@ -168,9 +168,18 @@ pub fn plan(restricted: bool, dir: &Path, bwrap: &str, starter_ready: bool) -> P
     }
 }
 
+/// The rule staged for `pkexec` to install as root: in a fresh folder only this user can
+/// open, made new (never one a guessed `/tmp` name let another user plant first).
 fn temp_rule(name: &str, text: String) -> Result<PathBuf, String> {
-    let temp = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
-    std::fs::write(&temp, text).map_err(|e| format!("could not write the profile: {e}"))?;
+    use std::io::Write;
+    let fail = |e: std::io::Error| format!("could not write the profile: {e}");
+    let dir = std::env::temp_dir().join(format!("ducky-{name}-{}", crate::api::uuid4().replace('-', "")));
+    let mut folder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+    folder.create(&dir).map_err(fail)?;
+    let temp = dir.join(name);
+    std::fs::OpenOptions::new().write(true).create_new(true).open(&temp).and_then(|mut f| f.write_all(text.as_bytes())).map_err(fail)?;
     Ok(temp)
 }
 

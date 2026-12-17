@@ -451,8 +451,13 @@ fn pump(mut stream: impl Read, log: Arc<Mutex<(PathBuf, u64)>>) {
         if held.1 + n as u64 > LOG_CAP_BYTES {
             let mut old = path.clone().into_os_string();
             old.push(".old");
-            let _ = std::fs::rename(&path, old);
-            held.1 = 0;
+            // A reader holding the file can refuse the rename: start the file over instead. When
+            // neither works this chunk is dropped, so the cap holds (the next one tries again).
+            if std::fs::rename(&path, old).is_ok() || std::fs::File::create(&path).is_ok() {
+                held.1 = 0;
+            } else {
+                continue;
+            }
         }
         let file = std::fs::OpenOptions::new().create(true).append(true).open(&path);
         if file.and_then(|mut file| file.write_all(&chunk[..n])).is_ok() {
