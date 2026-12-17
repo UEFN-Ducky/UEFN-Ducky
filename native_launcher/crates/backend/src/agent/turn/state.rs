@@ -16,6 +16,8 @@ use super::run::Cancel;
 
 /// Messages kept for a chat with no model, at most.
 pub const HELD_MAX: usize = 10;
+/// Parent links kept before those of chats that no longer run are dropped.
+pub const PARENTS_MAX: usize = 4096;
 pub const HELD_FOR_MODEL: &str = "held_for_model";
 pub const BUSY_QUEUED: &str = "That chat is still working on its own turn, so your message waits and runs right after it. Don't send it again.";
 
@@ -151,6 +153,7 @@ impl Runs {
             let ended = state.sessions.get(conv_id).is_some_and(|s| s.run_id == run_id);
             if ended {
                 state.sessions.remove(conv_id);
+                super::lanes::forget(conv_id);
             }
             ended && !state.pending.contains_key(conv_id) && !state.person_sends.contains_key(conv_id)
         };
@@ -343,7 +346,15 @@ impl Runs {
     }
 
     pub fn link_parent(&self, child: &str, parent: &str) {
-        self.lock().parents.insert(child.into(), parent.into());
+        let mut guard = self.lock();
+        let state = &mut *guard;
+        if state.parents.len() >= PARENTS_MAX {
+            // One link per sub-agent ever started, otherwise. Links of chats that run (or
+            // whose parent runs) stay: a lead still reads its live children.
+            let running = &state.sessions;
+            state.parents.retain(|c, p| running.contains_key(c) || running.contains_key(p));
+        }
+        state.parents.insert(child.into(), parent.into());
     }
 
     pub fn parent_of(&self, conv_id: &str) -> Option<String> {
@@ -383,6 +394,29 @@ mod tests {
         assert!(runs.live_run_ids().is_empty() && !runs.cancel("c", false));
         assert_eq!(runs.take_pending("c"), (Some("a\n\nb".into()), vec![]));
     }
+
+    #[tokio::test]
+    async fn parent_links_stay_bounded_and_keep_the_running_ones() {
+        let runs = Arc::new(Runs::default());
+        runs.start("live-child", "r1", |cancel| async move { cancel.wait().await }).unwrap();
+        runs.link_parent("live-child", "lead");
+        for n in 0..PARENTS_MAX + 50 {
+            runs.link_parent(&format!("done-{n}"), "lead");
+        }
+        let kept = runs.children_of("lead");
+        assert!(kept.len() <= PARENTS_MAX, "{}", kept.len());
+        assert!(kept.contains(&"live-child".to_string()), "a running child keeps its link");
+        // After 100 short runs, lanes keep no streak for any of them.
+        for n in 0..100 {
+            let chat = format!("short-{n}");
+            crate::agent::turn::lanes::note_failure(&chat, "tool", "boom");
+            runs.start(&chat, &format!("s{n}"), |_| async {}).unwrap();
+            assert!(runs.wait_for_idle(&chat, Duration::from_secs(5)).await);
+            assert_eq!(crate::agent::turn::lanes::note_failure(&chat, "tool", "boom"), 1, "streak forgotten at the run's end");
+        }
+        runs.cancel("live-child", false);
+    }
+
 
     #[tokio::test]
     async fn a_message_for_a_stopping_chat_wakes_it_once_the_stop_has_ended() {

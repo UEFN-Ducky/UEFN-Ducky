@@ -78,6 +78,11 @@ pub fn reset_all() {
     streaks().clear();
 }
 
+/// The chat's run ended: its streaks go with it (one entry per chat ever run, otherwise).
+pub fn forget(conv_id: &str) {
+    streaks().remove(conv_id);
+}
+
 // ---- a Stop- and time-limited wait ---------------------------------------------------
 
 #[derive(Debug, PartialEq)]

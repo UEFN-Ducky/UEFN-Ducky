@@ -31,6 +31,19 @@ static SOLO: LazyLock<Mutex<HashMap<String, (u32, i64)>>> = LazyLock::new(Defaul
 const SOLO_TRIES: u32 = 3;
 /// Solo chats that said BLOCKED: on a step: chat → (that step, steps finished then).
 static HELD: LazyLock<Mutex<HashMap<String, (String, i64)>>> = LazyLock::new(Default::default);
+/// The most entries any of the three maps above keeps: the app runs all day, and NOTICED
+/// gained one per request forever. Past it the map starts over.
+/// ponytail: starting over only means a nudge or notice may be said once more.
+const MAP_MAX: usize = 4096;
+
+/// A "finished without replying" notice for `response_id` not yet sent (and now marked).
+fn first_notice(response_id: &str) -> bool {
+    let mut noticed = NOTICED.lock().unwrap_or_else(|e| e.into_inner());
+    if noticed.len() >= MAP_MAX {
+        noticed.clear();
+    }
+    noticed.insert(response_id.to_string())
+}
 
 /// Whether a solo chat's turn end starts `step` again. A BLOCKED: reply holds that step
 /// until a step is finished or the next one changes: a later turn about something else
@@ -38,6 +51,9 @@ static HELD: LazyLock<Mutex<HashMap<String, (String, i64)>>> = LazyLock::new(Def
 /// "steps left" nudge came back for a step only the person could unblock.
 fn held_go(held: &mut HashMap<String, (String, i64)>, conv_id: &str, step: &str, done: i64, blocked: bool) -> bool {
     if blocked {
+        if held.len() >= MAP_MAX && !held.contains_key(conv_id) {
+            held.clear();
+        }
         held.insert(conv_id.to_string(), (step.to_string(), done));
         return false;
     }
@@ -167,7 +183,7 @@ pub async fn on_agent_stopped(api: &Arc<Api>, conv_id: &str, reason: &str) {
                     let _ = mail.notice(conv_id, &t.sender_conv_id, &body, now).await;
                     continue;
                 }
-                if notice == "turn-ended" && !NOTICED.lock().unwrap_or_else(|e| e.into_inner()).insert(t.response_id.clone()) {
+                if notice == "turn-ended" && !first_notice(&t.response_id) {
                     continue;
                 }
                 let body = format_agent_notice(conv_id, &title, &agent, &t.response_id, notice, "");
@@ -239,6 +255,9 @@ async fn continue_solo(api: &Arc<Api>, conv_id: &str) {
     }
     let tries = {
         let mut solo = SOLO.lock().unwrap_or_else(|e| e.into_inner());
+        if solo.len() >= MAP_MAX && !solo.contains_key(conv_id) {
+            solo.clear();
+        }
         let entry = solo.entry(conv_id.to_string()).or_insert((0, done));
         if entry.1 != done {
             *entry = (0, done);
