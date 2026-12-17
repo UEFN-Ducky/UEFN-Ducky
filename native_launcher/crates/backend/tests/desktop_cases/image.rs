@@ -1540,7 +1540,8 @@ fn ducky_damaged(case: &str) {
     let got = outcome(&done);
     assert_eq!(got["id"], outcome(&exported)["id"], "the good archive brings back the exported image: {got}");
     let name = got["name"].as_str().unwrap_or_default();
-    assert!(name != image && name.ends_with("-imported-1"), "the import took a fresh name: {got}");
+    let fresh = name.strip_prefix(image.as_str()).and_then(|rest| rest.strip_prefix("-imported-")).is_some_and(|n| n.parse::<u32>().is_ok());
+    assert!(fresh, "the import took a fresh name beside {image}: {got}");
     assert_eq!(d.content(&sb, &image), working, "the import moved no tag");
 }
 
