@@ -468,6 +468,10 @@ pub async fn call(
     }
     let args = payload.as_object().map(|body| body.get("args").unwrap_or(&payload));
     let id = request_id(&headers, &payload);
+    // A resend replays its own call's answer only: the same id sent to another method, or
+    // from another Host (a phone, the website), runs fresh instead of reading that answer.
+    let host = headers.get("host").and_then(|h| h.to_str().ok()).unwrap_or_default().trim().to_lowercase();
+    let replay_key = id.as_ref().map(|id| format!("{method}\0{host}\0{id}"));
     let run = found.run;
     let work = {
         let (api, args) = (Arc::clone(&api), named(&method, args));
@@ -476,8 +480,8 @@ pub async fn call(
             api.shared.call(&method, &args, || run(Arc::clone(&api), args.clone())).await
         }
     };
-    let (out, replayed) = match &id {
-        Some(id) => api.once(id, work, RESEND_WAIT).await,
+    let (out, replayed) = match &replay_key {
+        Some(key) => api.once(key, work, RESEND_WAIT).await,
         None => (finished(work).await, false),
     };
     match out {
@@ -789,6 +793,20 @@ mod tests {
         }
         let Json(table) = reaches(State(Arc::clone(&api))).await;
         assert_eq!((&table["agent_send"], &table["start_verse_lsp"], &table["pick_project_path"]), (&json!("anyone"), &json!("this_pc"), &json!("window")));
+    }
+
+    #[tokio::test]
+    async fn a_request_id_replays_only_its_own_method_and_host() {
+        let api = api();
+        let id = |host: &str| headers(&[("x-ducky-request-id", "same-id"), ("host", host)]);
+        let (_, first) = post(&api, "agent_send", id("127.0.0.1:8765"), json!({"args": ["a", "b", "hi"]})).await;
+        let (_, other) = post(&api, "list_workflows", id("127.0.0.1:8765"), Value::Null).await;
+        assert_eq!((&first["replayed"], &other["replayed"]), (&json!(false), &json!(false)), "{other}");
+        assert_ne!(first["result"]["run"], other["result"]["run"]);
+        let (_, elsewhere) = post(&api, "agent_send", id("localhost:8765"), json!({"args": ["a", "b", "hi"]})).await;
+        assert_eq!(elsewhere["replayed"], json!(false), "another Host runs fresh");
+        let (_, again) = post(&api, "agent_send", id("127.0.0.1:8765"), json!({"args": ["a", "b", "hi"]})).await;
+        assert_eq!((&again["replayed"], &again["result"]), (&json!(true), &first["result"]));
     }
 
     #[tokio::test]
