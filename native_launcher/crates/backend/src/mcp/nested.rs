@@ -424,7 +424,9 @@ impl NestedPool {
                 }
                 if result["isError"] == true {
                     let trimmed: String = text.trim().chars().take(4000).collect();
-                    return Err(format!("{server} {tool} failed: {trimmed}"));
+                    let said = format!("{server} {tool} failed: {trimmed}");
+                    // Epic's reason as a `fail` word, so the failed-call count can tell them apart.
+                    return Err(if epic { py_dumps(&[("ok", json!(false)), ("fail", json!(epic_fail_word(&trimmed))), ("error", json!(said))]) } else { said });
                 }
                 let saved_images = save_mcp_images(&result["content"], &format!("{server}_{tool}")).await;
                 if saved_images.is_empty() {
@@ -450,9 +452,37 @@ fn epic_not_found(text: &str) -> bool {
     RE.is_match(text)
 }
 
+/// The `fail` word of an Epic error answer: what it was about, from its text.
+fn epic_fail_word(text: &str) -> &'static str {
+    static NOT_FOUND: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?i)not found|unknown (?:tool|toolset)|no (?:such )?(?:actor|asset|tool)|does not exist|no longer available").expect("pattern"));
+    static ARGS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)invalid|required|expected|must be|missing (?:argument|parameter|field)").expect("pattern"));
+    static BUSY: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\bbusy\b|\bpie\b|play in editor|\bmodal\b").expect("pattern"));
+    if epic_not_found(text) || NOT_FOUND.is_match(text) {
+        "not_found"
+    } else if ARGS.is_match(text) {
+        "args"
+    } else if BUSY.is_match(text) {
+        "busy"
+    } else {
+        "editor_error"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_epic_error_says_what_it_was_about() {
+        assert_eq!(epic_fail_word("Toolset 'X' not found"), "not_found");
+        assert_eq!(epic_fail_word("Invalid argument 'actorType': expected a class path"), "args");
+        assert_eq!(epic_fail_word("The editor is busy: a PIE session is running"), "busy");
+        assert_eq!(epic_fail_word("Failed to spawn the actor"), "editor_error");
+        // The count reads it as the call's fail word.
+        let said = py_dumps(&[("ok", json!(false)), ("fail", json!(epic_fail_word("Toolset 'X' not found"))), ("error", json!("x"))]);
+        assert_eq!(super::super::gates::fail_of(&said), "not_found");
+    }
 
     #[test]
     fn words() {
