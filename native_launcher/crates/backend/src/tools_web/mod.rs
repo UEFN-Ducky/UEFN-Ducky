@@ -52,10 +52,11 @@ pub fn methods() -> HashMap<&'static str, Method> {
     HashMap::new()
 }
 
-/// Keeps the app for the permission questions; in tests also `/__rs/web/{call,chat}`.
+/// Keeps the app for the permission questions; in the parity build also `/__rs/web/{call,chat}`
+/// (it saves chats and runs any web tool for whoever asks: never in a shipped build).
 pub fn routes(api: Arc<Api>) -> Router {
     let _ = APP.set(Arc::clone(&api));
-    if std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_none() {
+    if !cfg!(feature = "parity-tests") || std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_none() {
         return Router::new();
     }
     let probe = |State(_api): State<Arc<Api>>, Path(what): Path<String>, Json(body): Json<Value>| async move { Json(probe(&what, body).await) };
