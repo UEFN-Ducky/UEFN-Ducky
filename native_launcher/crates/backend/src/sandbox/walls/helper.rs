@@ -367,7 +367,31 @@ fn reset_command(program: &Path, args: &[String], values: &[(String, String)]) -
         cmd.env_remove(format!("{SET_PREFIX}{key}"));
     }
     cmd.env_remove(PIDFILE_ENV);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, child_flags(has_console()));
     cmd
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// The real command's creation flags. An app's or MCP session's copy is the windowless backend
+/// itself and has no console, so Windows gave a console program (`node.exe`) a new, visible one
+/// (S9.12). A terminal's copy (the console helper) has the pseudo console: its program shares it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn child_flags(has_console: bool) -> u32 {
+    if has_console { 0 } else { CREATE_NO_WINDOW }
+}
+
+/// This process has a console (`GetConsoleCP` answers 0 without one).
+#[cfg(windows)]
+fn has_console() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleCP() -> u32;
+    }
+    // SAFETY: no arguments; reads this process's console code page.
+    unsafe { GetConsoleCP() != 0 }
 }
 
 /// Runs the real command until it exits or `stop` is set; a stop ends it before this returns.
@@ -607,6 +631,16 @@ fn on_stop_signals() {
 mod tests {
     use super::super::fixtures::policy;
     use super::*;
+
+    #[test]
+    fn a_copy_without_a_console_starts_its_program_windowless() {
+        assert_eq!(child_flags(false), CREATE_NO_WINDOW, "an app's copy: no visible node.exe console");
+        assert_eq!(child_flags(true), 0, "a terminal's copy: its program shares the pseudo console");
+        // The one place the real command is made carries the flags (apps and relaunches alike).
+        let source = include_str!("helper.rs");
+        let made = source.split("fn reset_command(").nth(1).and_then(|rest| rest.split("\n}\n").next()).unwrap();
+        assert!(made.contains("creation_flags(&mut cmd, child_flags(has_console()))"), "{made}");
+    }
 
     fn words(w: &[&str]) -> Vec<String> {
         w.iter().map(|s| s.to_string()).collect()

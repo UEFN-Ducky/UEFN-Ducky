@@ -267,8 +267,17 @@ impl Invocation {
     pub fn command(&self) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(&self.program);
         command.args(&self.args).env_clear().envs(self.env.iter().cloned()).kill_on_drop(true);
+        no_window(&mut command);
         command
     }
+}
+
+/// The machine route runs `podman.exe` (a console program) from the windowless backend: without
+/// this each compose run opened a visible `podman.exe` console (S9.12).
+fn no_window(command: &mut tokio::process::Command) {
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let _ = command;
 }
 
 fn build(route: &Route, base_env: &[(String, String)], cwd: &str, args: &[String], with_api: bool) -> Invocation {
@@ -316,6 +325,7 @@ pub fn config(route: &Route, base_env: &[(String, String)], cwd: &str, args: &[S
 async fn run(program: &Path, args: &[String], env: &[(String, String)], stdin: Option<&Path>, seconds: u64) -> Result<String, String> {
     let mut command = tokio::process::Command::new(program);
     command.args(args).envs(env.iter().cloned()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    no_window(&mut command);
     match stdin {
         Some(file) => {
             let file = tokio::fs::File::open(file).await.map_err(|error| error.to_string())?.into_std().await;
@@ -389,6 +399,17 @@ pub async fn route_macos(limactl: &Path, lima_home: &Path, instance: &str) -> Re
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_compose_spawn_is_windowless() {
+        // Each tokio Command made here gets `no_window` before it runs (podman.exe from the
+        // windowless backend opened a visible console, S9.12).
+        let source = include_str!("compose.rs");
+        let product = source.split("#[cfg(test)]").next().unwrap();
+        let spawns = product.matches("tokio::process::Command::new(").count();
+        assert_eq!(spawns, 2, "a new spawn point: give it no_window");
+        assert_eq!(product.matches("no_window(&mut command);").count(), spawns);
+    }
 
     fn strings(list: &[&str]) -> Vec<String> {
         list.iter().map(|item| item.to_string()).collect()
