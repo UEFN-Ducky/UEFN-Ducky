@@ -620,6 +620,7 @@ pub async fn ducky_call_tool(args: Value, who: Value) -> Value {
     let result = work.await;
     if let Some(api) = api {
         gates::after(api, &ran, &a, &who, &result, started, false).await;
+        gates::mark_inner_counted();
     }
     shaped(result, &ran, &note, pretty).await
 }

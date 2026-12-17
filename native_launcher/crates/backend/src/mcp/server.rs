@@ -426,11 +426,15 @@ impl Session {
         let started = Instant::now();
         let inner = limits::inner_name(name, arguments).to_string();
         let limit = limits::call_limit(name, &inner, false);
-        let (result, timed_out) = match crate::bridge::stuck_watch::watched(api, name, arguments, &self.identity, limit, work).await {
-            Some(result) => (result, false),
-            None => (refusal(&limits::timed_out_message(&inner, limit.unwrap_or_default())), true),
+        let watched = crate::bridge::stuck_watch::watched(api, name, arguments, &self.identity, limit, work);
+        let (result, timed_out, counted) = match gates::counting_inner(watched).await {
+            (Some(result), counted) => (result, false, counted),
+            (None, counted) => (refusal(&limits::timed_out_message(&inner, limit.unwrap_or_default())), true, counted),
         };
-        gates::after(api, name, arguments, &self.identity, &result, started, timed_out).await;
+        // ducky_call_tool already counted the tool it ran: one call, one `tool.call` row.
+        if !counted {
+            gates::after(api, name, arguments, &self.identity, &result, started, timed_out).await;
+        }
         Some(gates::with_steer(api, &self.identity, result))
     }
 

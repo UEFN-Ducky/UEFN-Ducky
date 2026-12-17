@@ -14,7 +14,9 @@
 //! no `server__tool`), which is all [`mode_block_reason`] has to judge.
 
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
@@ -330,6 +332,23 @@ pub async fn after(api: &Api, name: &str, arguments: &Value, identity: &Value, r
     crate::api::usage::track(api, "tool.call", &props).await;
 }
 
+tokio::task_local! {
+    /// Set when `ducky_call_tool` counted the tool it ran, so the wrapper is not counted again.
+    static INNER_COUNTED: Arc<AtomicBool>;
+}
+
+/// Run `work`; true = a wrapped call inside it was already counted as its own tool.
+pub async fn counting_inner<F: Future>(work: F) -> (F::Output, bool) {
+    let flag = Arc::new(AtomicBool::new(false));
+    let out = INNER_COUNTED.scope(flag.clone(), work).await;
+    (out, flag.load(Ordering::Relaxed))
+}
+
+/// `ducky_call_tool` counted the tool it ran (outside [`counting_inner`] it does nothing).
+pub fn mark_inner_counted() {
+    let _ = INNER_COUNTED.try_with(|flag| flag.store(true, Ordering::Relaxed));
+}
+
 /// `server._with_steer`'s words before the person's mid-turn messages.
 const STEER_NOTE: &str = "[The person just sent this while you were working. It adds to your task; it replaces \
      or cancels earlier work only where it says so. Do what it asks, then finish everything \
@@ -493,6 +512,14 @@ mod tests {
         assert!(unknown["fail"] == "not_found" && !unknown.contains_key("no"));
         assert!(!tool_call_props("t", "c1", &text("boom", true), 0.1, false).contains_key("after_fail"));
         assert_eq!(tool_call_props("t", "c1", &text("boom", true), 0.1, false)["after_fail"], "yes");
+    }
+
+    #[tokio::test]
+    async fn a_wrapped_call_counted_inside_is_not_counted_again() {
+        assert_eq!(counting_inner(async { mark_inner_counted(); 1 }).await, (1, true));
+        // A refusal before the inner tool ran: only the wrapper counts it.
+        assert_eq!(counting_inner(async { 2 }).await, (2, false));
+        mark_inner_counted();
     }
 
     #[test]
