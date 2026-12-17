@@ -17,7 +17,6 @@ from listener.bulk_removed import bulk_removed_error
 from listener import config
 from listener.dispatch import register
 from listener.logutil import log_msg
-from listener.main_thread import run_on_main_thread
 from listener.serialize import serialize
 from listener.state import accept_lock, command_queue, log_ring, metrics
 from listener.tk_root import get_tk_root
