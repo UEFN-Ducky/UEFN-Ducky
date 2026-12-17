@@ -1515,8 +1515,8 @@ fn ducky_damaged(case: &str) {
     let ctx = d.context(&sb, "app", "replacement", None);
     let image = Ducky::image_of(&d.build(&sb, &ctx, "app:current", json!({})).ok());
     let archive = d.run.root.join("replacement.tar");
-    let done = d.transfer(&sb, json!({"direction": "export", "ref": image, "host_path": archive})).unwrap_or_else(|r| panic!("export refused: {}", r.text));
-    assert!(succeeded(&done), "export: {done}");
+    let exported = d.transfer(&sb, json!({"direction": "export", "ref": image, "host_path": archive})).unwrap_or_else(|r| panic!("export refused: {}", r.text));
+    assert!(succeeded(&exported), "export: {exported}");
     std::fs::write(Path::new(&ctx).join("input.txt"), "working").unwrap();
     d.build(&sb, &ctx, "app:current", json!({})).ok();
     let working = d.content(&sb, &image);
@@ -1535,7 +1535,18 @@ fn ducky_damaged(case: &str) {
     }
     let done = d.transfer(&sb, json!({"direction": "import", "host_path": archive, "index": 0})).unwrap_or_else(|r| panic!("import refused: {}", r.text));
     assert!(succeeded(&done), "the good archive: {done}");
-    assert_eq!(d.content(&sb, &image).0, "replacement", "the good archive moves the tag");
+    // An import never overwrites a tag: the good archive comes back as the exported image under
+    // a fresh name of the chat's own (`<tag>-imported-N`), and the working tag is untouched.
+    let got = outcome(&done);
+    assert_eq!(got["id"], outcome(&exported)["id"], "the good archive brings back the exported image: {got}");
+    let name = got["name"].as_str().unwrap_or_default();
+    assert!(name != image && name.ends_with("-imported-1"), "the import took a fresh name: {got}");
+    assert_eq!(d.content(&sb, &image), working, "the import moved no tag");
+}
+
+/// What a finished transfer job printed (`image_archive::run_transfer`'s JSON).
+fn outcome(job: &Value) -> Value {
+    serde_json::from_str(job["outcome"]["stdout"].as_str().unwrap_or_default()).unwrap_or_default()
 }
 
 /// S7.3, S7.17, S7.21: a rebuild keeps the previous image as its rollback tag, cleanup of
