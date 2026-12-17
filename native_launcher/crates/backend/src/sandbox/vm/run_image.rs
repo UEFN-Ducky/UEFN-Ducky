@@ -206,15 +206,24 @@ pub fn run_named(engine: Option<&dyn Engine>, resolver: &dyn Resolver, req: &Req
         env: Vec::new(),
         timeout: left,
     };
+    let stopped_first = |name: String| Outcome { container: name, image_id: resolved.id.clone(), output: String::new(), exit_code: Some(137), error: Some(STOPPED_BY_YOU.into()) };
+    // A stop that came before the container (S9.26): never start it. Started anyway, it ran
+    // `sleep 3600` on with its client holding a job place, and the places ran out.
+    // ponytail: a stop landing between this look and the job's start is caught by its cancel.
+    if take_stopped(&name) {
+        return Ok(stopped_first(name));
+    }
     match engine.run(&OperationKey(format!("run-image-{name}")), req.owner, &job) {
+        Err(VmError::Cancelled(_)) => {
+            // [`stop`] cancelled it before its container was seen: one made late goes too.
+            let _ = rm(engine, req.owner, &name, &format!("rm-cancelled-{name}"));
+            take_stopped(&name);
+            Ok(stopped_first(name))
+        }
         Ok(out) => {
             let mut output = String::from_utf8_lossy(&out.stdout).into_owned();
             output.push_str(&String::from_utf8_lossy(&out.stderr));
-            let stopped = {
-                let mut stopped = STOPPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let at = stopped.iter().position(|n| *n == name);
-                at.map(|at| stopped.remove(at)).is_some()
-            };
+            let stopped = take_stopped(&name);
             let error = if stopped {
                 Some(STOPPED_BY_YOU.to_string())
             } else if out.exit_code == 137 && oom_killed(engine, req.owner, &name) {
@@ -245,17 +254,55 @@ fn oom_killed(engine: &dyn Engine, owner: &OwnerKey, name: &str) -> bool {
 /// True when the container is gone.
 pub fn stop(engine: &dyn Engine, owner: &OwnerKey, name: &str) -> bool {
     STOPPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(name.to_string());
-    remove(engine, owner, name)
+    match rm(engine, owner, name, &format!("rm-{name}")) {
+        Some(Gone::Removed) => true,
+        // Not made yet (the run is still resolving, waking or waiting for a job place): its
+        // job is cancelled, or [`run_named`] sees the stop before it starts anything.
+        Some(Gone::NeverMade) => {
+            let _ = engine.cancel(&OperationKey(format!("run-image-{name}")), super::CancelReason::ByCaller);
+            true
+        }
+        None => false,
+    }
 }
 
-/// `podman rm -f <name>`: an ended or timed-out run's container never outlives it. True when
-/// it is gone (removed now, or already).
+/// `podman rm -f -t 0 <name>`: an ended or timed-out run's container never outlives it. True
+/// when it is gone (removed now, or already). `-t 0`: a stop is a kill, never Podman's 10 s
+/// wait for a `sh` that ignores SIGTERM.
 pub fn remove(engine: &dyn Engine, owner: &OwnerKey, name: &str) -> bool {
-    let job = JobSpec { program: "podman".into(), args: vec!["rm".into(), "-f".into(), name.into()], cwd: None, env: Vec::new(), timeout: CLEANUP_TIMEOUT };
     // ponytail: best effort; the inventory sweep (S6.17 reconcile) catches a container this misses.
-    engine
-        .run(&OperationKey(format!("rm-{name}")), owner, &job)
-        .is_ok_and(|out| out.exit_code == 0 || String::from_utf8_lossy(&out.stderr).to_lowercase().contains("no such container"))
+    rm(engine, owner, name, &format!("rm-{name}")).is_some()
+}
+
+#[derive(Debug, PartialEq)]
+enum Gone {
+    Removed,
+    /// Podman has no container by that name.
+    NeverMade,
+}
+
+/// One `rm` under `key` (a key answers once: a second removal needs its own). None: it failed.
+fn rm(engine: &dyn Engine, owner: &OwnerKey, name: &str, key: &str) -> Option<Gone> {
+    let job = JobSpec { program: "podman".into(), args: rm_args(name), cwd: None, env: Vec::new(), timeout: CLEANUP_TIMEOUT };
+    let out = engine.run(&OperationKey(key.into()), owner, &job).ok()?;
+    // `rm -f` names what it removed and is silent, exit 0, for a name it never had (Podman
+    // 6.2.1 in Ducky's machine, S9.26); without `-f` semantics it says "no such container".
+    if out.exit_code == 0 && String::from_utf8_lossy(&out.stdout).lines().any(|line| line.trim() == name) {
+        return Some(Gone::Removed);
+    }
+    let never = out.exit_code == 0 || String::from_utf8_lossy(&out.stderr).to_lowercase().contains("no such container");
+    never.then_some(Gone::NeverMade)
+}
+
+fn rm_args(name: &str) -> Vec<String> {
+    ["rm", "-f", "-t", "0", name].map(String::from).into()
+}
+
+/// Whether [`stop`] ended `name`; read once.
+fn take_stopped(name: &str) -> bool {
+    let mut stopped = STOPPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let at = stopped.iter().position(|n| n == name);
+    at.map(|at| stopped.remove(at)).is_some()
 }
 
 #[cfg(test)]
@@ -270,6 +317,10 @@ pub(crate) mod tests {
     pub struct Recorder {
         pub state: EngineState,
         pub jobs: Mutex<Vec<JobSpec>>,
+        /// Each job's operation key, in order.
+        pub keys: Mutex<Vec<String>>,
+        /// Operation keys cancelled.
+        pub cancels: Mutex<Vec<String>>,
         answer: Answer,
     }
 
@@ -283,7 +334,7 @@ pub(crate) mod tests {
             Self::with(state, |_| said(0, "x86_64\n"))
         }
         pub fn with(state: EngineState, answer: impl Fn(&JobSpec) -> VmResult<JobResult> + Send + Sync + 'static) -> Self {
-            Self { state, jobs: Mutex::default(), answer: Box::new(answer) }
+            Self { state, jobs: Mutex::default(), keys: Mutex::default(), cancels: Mutex::default(), answer: Box::new(answer) }
         }
         /// `podman run` times out; everything else exits 0.
         pub fn timing_out() -> Self {
@@ -299,10 +350,15 @@ pub(crate) mod tests {
     }
 
     impl Commands for Recorder {
-        fn run(&self, _op: &OperationKey, _owner: &OwnerKey, job: &JobSpec) -> VmResult<JobResult> {
+        fn run(&self, op: &OperationKey, _owner: &OwnerKey, job: &JobSpec) -> VmResult<JobResult> {
             job.validate()?;
             self.jobs.lock().unwrap().push(job.clone());
+            self.keys.lock().unwrap().push(op.0.clone());
             (self.answer)(job)
+        }
+        fn cancel(&self, op: &OperationKey, _reason: super::super::CancelReason) -> VmResult<()> {
+            self.cancels.lock().unwrap().push(op.0.clone());
+            Ok(())
         }
     }
     impl Health for Recorder {
@@ -376,7 +432,7 @@ pub(crate) mod tests {
         assert_eq!(out.output, "x86_64\n");
         let jobs = engine.jobs();
         assert_eq!(jobs.len(), 2, "the run, then its container is removed");
-        assert_eq!(jobs[1].args, ["rm", "-f", out.container.as_str()]);
+        assert_eq!(jobs[1].args, ["rm", "-f", "-t", "0", out.container.as_str()]);
         let args = &jobs[0].args;
         assert_eq!(jobs[0].program, "podman");
         assert_eq!(args.iter().filter(|a| *a == "-v").count(), 1);
@@ -414,7 +470,53 @@ pub(crate) mod tests {
         assert_eq!(out.error.as_deref(), Some(TIMED_OUT));
         let jobs = engine.jobs();
         assert_eq!(jobs.len(), 2);
-        assert_eq!(jobs[1].args, ["rm", "-f", out.container.as_str()]);
+        assert_eq!(jobs[1].args, ["rm", "-f", "-t", "0", out.container.as_str()]);
+    }
+
+    /// S9.26: a stop that reaches Podman before the run's container is made.
+    #[test]
+    fn a_stop_before_the_container_is_made_never_starts_it() {
+        let me = owner();
+        let engine = Recorder::new(EngineState::Ready);
+        let name = next_container_name(&me);
+        // `rm -f` of a name Podman never had: silent, exit 0. The stop holds, and the run's job is cancelled.
+        assert!(stop(&engine, &me, &name));
+        assert_eq!(*engine.cancels.lock().unwrap(), [format!("run-image-{name}")]);
+        let out = run_named(Some(&engine), &Registry::public(), &req(&me, "alpine", "sleep 3600"), name.clone()).unwrap();
+        assert_eq!((out.exit_code, out.error.as_deref()), (Some(137), Some(STOPPED_BY_YOU)));
+        assert!(!engine.argvs().iter().any(|a| a[0] == "run"), "never started: {:?}", engine.argvs());
+        assert!(!STOPPED.lock().unwrap().contains(&name), "read once");
+    }
+
+    #[test]
+    fn a_run_cancelled_by_a_stop_removes_a_container_made_late() {
+        let me = owner();
+        let engine = Recorder::with(EngineState::Ready, |job| match job.args[0].as_str() {
+            "run" => Err(VmError::Cancelled(super::super::CancelReason::ByCaller)),
+            _ => said(0, ""),
+        });
+        let name = next_container_name(&me);
+        let out = run_named(Some(&engine), &Registry::public(), &req(&me, "alpine", "sleep 3600"), name.clone()).unwrap();
+        assert_eq!((out.exit_code, out.error.as_deref()), (Some(137), Some(STOPPED_BY_YOU)));
+        assert_eq!(engine.argvs().last().unwrap(), &rm_args(&name));
+        assert_eq!(engine.keys.lock().unwrap().last().unwrap(), &format!("rm-cancelled-{name}"), "its own key: `rm-<name>` already answered the stop");
+    }
+
+    #[test]
+    fn a_stop_of_a_running_container_removes_it_and_cancels_nothing() {
+        let me = owner();
+        let name = next_container_name(&me);
+        let said_name = name.clone();
+        let engine = Recorder::with(EngineState::Ready, move |_| said(0, &format!("{said_name}\n")));
+        assert!(stop(&engine, &me, &name));
+        assert!(engine.cancels.lock().unwrap().is_empty(), "its run answers itself, its output kept");
+        assert_eq!(engine.argvs(), [rm_args(&name)]);
+        assert!(take_stopped(&name));
+        // A failed rm is not gone; an old Podman's "no such container" is never made.
+        let failed = Recorder::with(EngineState::Ready, |_| Ok(JobResult { exit_code: 125, stdout: Vec::new(), stderr: b"Error: lock timeout".to_vec() }));
+        assert_eq!(rm(&failed, &me, &name, "k"), None);
+        let old = Recorder::with(EngineState::Ready, |_| Ok(JobResult { exit_code: 1, stdout: Vec::new(), stderr: b"Error: no such container x".to_vec() }));
+        assert_eq!(rm(&old, &me, &name, "k"), Some(Gone::NeverMade));
     }
 
     #[test]

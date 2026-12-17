@@ -46,6 +46,8 @@ pub struct Sample {
     /// Owned job, container and volume IDs alive at this sample.
     pub owned: Vec<String>,
     pub vm_running: bool,
+    /// Seconds each `sandbox_stop` of this cycle took (Ducky driver; evidence only, not judged).
+    pub stops_s: Vec<f64>,
 }
 
 impl Sample {
@@ -56,7 +58,8 @@ impl Sample {
     fn to_json(&self) -> Value {
         json!({"at_s": self.at.as_secs_f64(), "backend": self.backend_bytes, "vm": self.vm_bytes, "cores": self.cores,
             "processes": self.processes, "handles": self.handles, "threads": self.threads, "disk": self.disk_bytes,
-            "cache": self.cache_bytes, "retained": self.retained_bytes, "owned": self.owned, "vm_running": self.vm_running})
+            "cache": self.cache_bytes, "retained": self.retained_bytes, "owned": self.owned, "vm_running": self.vm_running,
+            "stops_s": self.stops_s})
     }
 }
 
@@ -610,7 +613,8 @@ fn soak_filters_each_match_cases() {
 // `DUCKY_FIXTURE_ENGINE=docker|podman` (`DUCKY_FIXTURE_ENGINE` alone does not switch).
 //
 // Environment: `DUCKY_SOAK_BACKEND` (backend binary, default this build's), `DUCKY_SOAK_MINUTES`
-// (idle window, default 120; less is partial), `DUCKY_SOAK_EVERY_S` (default 60),
+// (idle window, default 120; less is partial), `DUCKY_SOAK_CYCLES` (restart cycles, default
+// 50; fewer is partial), `DUCKY_SOAK_EVERY_S` (default 60),
 // `DUCKY_SOAK_IDLE_MINUTES` (Ducky's idle stop, default 10), `DUCKY_SOAK_OUT` (evidence).
 
 const STEP: Duration = Duration::from_secs(300);
@@ -915,11 +919,13 @@ impl Ducky {
     /// Calls `tool`; never panics (see [`Reply::ok`]).
     pub fn call(&self, tool: &str, args: Value, limit: Duration) -> Reply {
         let msg = json!({"jsonrpc": "2.0", "id": next_id(), "method": "tools/call", "params": {"name": tool, "arguments": args}});
+        let began = Instant::now();
         let reply = match self.rpc(Some(&self.session), &msg, limit) {
             Ok((v, _)) => Reply::from_rpc(tool, &v),
             Err(why) => Reply::broken(tool, why),
         };
-        eprintln!("soak: {tool} -> {:?}: {}", reply.answer, reply.text.chars().take(400).collect::<String>());
+        // The time each call took: a slow stop shows which call waited (S9.26).
+        eprintln!("soak: {tool} ({:.1} s) -> {:?}: {}", began.elapsed().as_secs_f64(), reply.answer, reply.text.chars().take(400).collect::<String>());
         reply
     }
 
@@ -991,9 +997,12 @@ fn run_up(d: &Ducky, image: &str) -> String {
 }
 
 /// Stops a background run: stop and remove, as an image run's stop takes its container.
-fn run_down(d: &Ducky, id: &str) {
+/// The seconds the stop took.
+fn run_down(d: &Ducky, id: &str) -> f64 {
+    let began = Instant::now();
     let r = d.call("sandbox_stop", json!({"session_id": id}), UP).ok();
     assert!(stopped(&r.value), "sandbox_stop {id}: {}", r.text);
+    began.elapsed().as_secs_f64()
 }
 
 /// An interrupted start (the caller gives up on a waited `sandbox_run`) and a cancelled run
@@ -1102,20 +1111,23 @@ pub fn health_events(prev: &Value, now: &Value, t: Duration) -> Vec<(Duration, E
 fn ducky_cycles(d: Ducky, run: &Run, began: Instant) -> (Vec<Sample>, Vec<String>, u32) {
     let image = warm(&d);
     let (mut samples, mut kept) = (Vec::new(), BTreeSet::new());
-    for i in 0..CYCLES {
+    // `DUCKY_SOAK_CYCLES`: a shorter local look (judged `TooShort` under 20, never a pass).
+    for i in 0..env_u64("DUCKY_SOAK_CYCLES", CYCLES as u64) as usize {
         // Create, then update: the new run is up before the old one goes, as a replace.
         let first = run_up(&d, &image);
         let second = run_up(&d, &image);
         // Stop and remove both.
+        let mut stops_s = Vec::new();
         for id in [&first, &second] {
             eprintln!("soak: cycle {i}: stop {id}");
-            run_down(&d, id);
+            stops_s.push(run_down(&d, id));
         }
         if i % 10 == 5 {
             interrupted_and_cancelled(&d, &image);
         }
         std::thread::sleep(Duration::from_secs(2));
-        let (s, k) = ducky_sample(&d, &run.root, began.elapsed());
+        let (mut s, k) = ducky_sample(&d, &run.root, began.elapsed());
+        s.stops_s = stops_s;
         kept.extend(k);
         samples.push(s);
     }
