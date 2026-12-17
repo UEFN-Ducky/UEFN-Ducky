@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, VK_LBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{browser_env_defaults, options_browser_args};
@@ -26,6 +26,9 @@ const CLASS_NAME: PCWSTR = w!("DuckyLauncherWindow");
 const DWMWA_BORDER_COLOR: u32 = 34;
 const DWMWA_CAPTION_COLOR: u32 = 35;
 const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+/// A caption drag or edge resize the page asked for: wparam = hit test | double click << 16.
+/// Checked and started in one handler, so the button can't be let go in between.
+const WM_DUCKY_NC_PRESS: u32 = WM_APP + 0x51;
 const BG: COREWEBVIEW2_COLOR = COREWEBVIEW2_COLOR { A: 255, R: 10, G: 10, B: 10 };
 
 pub struct WindowOptions {
@@ -267,13 +270,19 @@ pub fn set_hit_config(hwnd: HWND, hit: HitConfig) {
 
 /// Hand a caption drag to the OS (`begin_native_drag` in `win_frameless.py`).
 pub fn begin_drag(hwnd: HWND) -> bool {
-    post_nc_button(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, true)
+    post_nc_press(hwnd, HTCAPTION, false)
 }
 
 /// The caption's system menu at the cursor (`show_native_window_menu`): DefWindowProc
 /// opens it on WM_NCRBUTTONUP over HTCAPTION; posted so its modal loop never blocks.
 pub fn show_menu(hwnd: HWND) -> bool {
-    post_nc_button(hwnd, WM_NCRBUTTONUP, HTCAPTION, false)
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() {
+            return false;
+        }
+        PostMessageW(Some(hwnd), WM_NCRBUTTONUP, WPARAM(HTCAPTION as usize), point_lparam(pt)).is_ok()
+    }
 }
 
 /// Hand an edge resize to the OS; `edge` is n/s/e/w/nw/ne/sw/se. A double click on the
@@ -293,26 +302,36 @@ pub fn begin_resize(hwnd: HWND, edge: &str, double_click: bool) -> bool {
     if unsafe { IsZoomed(hwnd).as_bool() } {
         return false;
     }
-    let msg = if double_click { WM_NCLBUTTONDBLCLK } else { WM_NCLBUTTONDOWN };
-    post_nc_button(hwnd, msg, HTLEFT + wmsz - 1, true)
+    post_nc_press(hwnd, HTLEFT + wmsz - 1, double_click)
 }
 
-fn post_nc_button(hwnd: HWND, msg: u32, ht: u32, release_capture: bool) -> bool {
+/// The primary mouse button (the right one when the buttons are swapped) is held now.
+fn primary_button_down() -> bool {
     unsafe {
-        // A move/size loop started with the button already up never ends on its own: it
-        // pins the person's cursor to the window corner until a click or Alt-Tab.
-        if release_capture && GetAsyncKeyState(i32::from(VK_LBUTTON.0)) as u16 & 0x8000 == 0 {
-            return false;
-        }
+        let vk = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
+        GetAsyncKeyState(i32::from(vk.0)) as u16 & 0x8000 != 0
+    }
+}
+
+fn point_lparam(pt: POINT) -> LPARAM {
+    LPARAM(((((pt.y as u32) & 0xFFFF) << 16) | ((pt.x as u32) & 0xFFFF)) as isize)
+}
+
+/// A move/size loop started with the button already up never ends on its own: it pins the
+/// person's cursor to the window corner until a click or Alt-Tab. So the button is checked
+/// here and again in `wndproc` right before the loop starts.
+fn post_nc_press(hwnd: HWND, ht: u32, double_click: bool) -> bool {
+    if !primary_button_down() {
+        return false;
+    }
+    unsafe {
         let mut pt = POINT::default();
         if GetCursorPos(&mut pt).is_err() {
             return false;
         }
-        let lparam = (((pt.y as u32) & 0xFFFF) << 16) | ((pt.x as u32) & 0xFFFF);
-        if release_capture {
-            let _ = ReleaseCapture();
-        }
-        PostMessageW(Some(hwnd), msg, WPARAM(ht as usize), LPARAM(lparam as isize)).is_ok()
+        let _ = ReleaseCapture();
+        let wparam = ht as usize | (usize::from(double_click) << 16);
+        PostMessageW(Some(hwnd), WM_DUCKY_NC_PRESS, WPARAM(wparam), point_lparam(pt)).is_ok()
     }
 }
 
@@ -378,6 +397,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         set_page_visible(hwnd, page_can_be_seen(IsWindowVisible(hwnd).as_bool(), IsIconic(hwnd).as_bool()));
     }
     match msg {
+        WM_DUCKY_NC_PRESS => {
+            if !primary_button_down() {
+                return LRESULT(0);
+            }
+            let _ = ReleaseCapture();
+            let nc = if wparam.0 >> 16 != 0 { WM_NCLBUTTONDBLCLK } else { WM_NCLBUTTONDOWN };
+            return DefWindowProcW(hwnd, nc, WPARAM(wparam.0 & 0xFFFF), lparam);
+        }
         WM_NCCALCSIZE if lparam.0 != 0 => {
             // Both forms start with the proposed RECT; strip only the top caption.
             let rect = &mut *(lparam.0 as *mut RECT);
