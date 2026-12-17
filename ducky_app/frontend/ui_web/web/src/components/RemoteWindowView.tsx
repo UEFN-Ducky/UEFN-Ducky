@@ -148,12 +148,15 @@ function useWindowViews(enabled: boolean): WindowViewRow[] {
     const listViews = getApi()?.list_window_views;
     if (!listViews) return;
     let live = true;
+    let seq = 0;
     const load = async () => {
+      const n = ++seq;
       try {
         const next = await listViews();
-        if (live && Array.isArray(next)) setRows(next);
+        if (live && n === seq && Array.isArray(next)) setRows(next);
       } catch {
-        if (live) setRows([]);
+        // A failed look (a phone's network blip) keeps the last list: an empty one would
+        // forget which window this is.
       }
     };
     void load();
@@ -429,15 +432,19 @@ export function RemoteWindowSelect({
     [onChange, stopWaiting, value],
   );
 
+  const loadSeq = useRef(0);
   const load = useCallback(async () => {
     if (!isRemote()) return;
     const listViews = getApi()?.list_window_views;
     if (!listViews) return;
+    const n = ++loadSeq.current;
     try {
       const next = await listViews();
-      if (Array.isArray(next)) applyRows(next);
+      // An older answer after a newer one never counts: it could say the window is gone.
+      if (n === loadSeq.current && Array.isArray(next)) applyRows(next);
     } catch {
-      applyRows([]);
+      // A failed look keeps what is showing: an empty list read as "the window closed"
+      // and ended the person's stream on one network blip.
     }
   }, [applyRows]);
 
