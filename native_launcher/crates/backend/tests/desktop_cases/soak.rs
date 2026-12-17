@@ -755,7 +755,7 @@ fn post_mcp(port: u16, headers: &[(&str, &str)], body: &str, limit: Duration) ->
     for (k, v) in headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
-    req.push_str("\r\n");
+    req.push_str(&format!("{MCP_TOKEN_HEADER}: {}\r\n\r\n", mcp_token(port)));
     req.push_str(body);
     s.write_all(req.as_bytes()).map_err(said)?;
     let mut raw = Vec::new();
@@ -851,7 +851,10 @@ impl Ducky {
             let Ok(hello) = serde_json::from_str::<Value>(&line) else { continue };
             if hello["t"] == "hello" {
                 match hello["port"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0) {
-                    Some(port) => break port,
+                    Some(port) => {
+                        remember_mcp_token(port, &hello);
+                        break port;
+                    }
                     None => {
                         let _ = child.kill();
                         panic!("Ducky-Backend's hello has no port: {line}");

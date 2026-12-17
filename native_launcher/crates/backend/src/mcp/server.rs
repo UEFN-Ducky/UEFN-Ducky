@@ -142,6 +142,16 @@ pub async fn publish(origin: &str) -> std::io::Result<()> {
     tokio::fs::rename(&temp, dir.join(PUBLISHED)).await
 }
 
+/// A backend that never publishes (the parity tests) still keeps `/mcp` closed: its own token,
+/// made once in memory and never written; its parent reads it from the hello line.
+pub fn unpublished_token() -> String {
+    let mut token = TOKEN.lock().unwrap_or_else(|e| e.into_inner());
+    if token.is_empty() {
+        *token = crate::api::uuid4();
+    }
+    token.clone()
+}
+
 /// The caller sent the published token. Before [`publish`] there is none, and nobody is let in.
 fn allowed(headers: &HeaderMap) -> bool {
     let token = TOKEN.lock().unwrap_or_else(|e| e.into_inner()).clone();

@@ -686,6 +686,13 @@ fn publishes_mcp(named: Option<&str>, isolated: bool) -> bool {
     !isolated && named.map(str::trim) != Some("off")
 }
 
+/// The `/mcp` token of a backend that doesn't publish, for its hello line (its parent, a test
+/// harness, sends it back); None when it publishes (agents read the published file).
+pub fn unpublished_mcp_token() -> Option<String> {
+    let publishes = publishes_mcp(std::env::var("DUCKY_MCP_PUBLISH").ok().as_deref(), std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some());
+    (!publishes).then(mcp::server::unpublished_token)
+}
+
 async fn publish_mcp(origin: &str) {
     if !publishes_mcp(std::env::var("DUCKY_MCP_PUBLISH").ok().as_deref(), std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some()) {
         return;

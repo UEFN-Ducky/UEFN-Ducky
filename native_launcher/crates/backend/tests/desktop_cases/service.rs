@@ -881,6 +881,7 @@ impl Backend {
             let hello: Value = serde_json::from_str(&line).unwrap_or_default();
             if hello["t"] == "hello" {
                 backend.port = hello["port"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0).ok_or(format!("hello without a port: {line}"))?;
+                remember_mcp_token(backend.port, &hello);
             }
         }
         Ok(backend)
@@ -907,7 +908,7 @@ struct Mcp {
 }
 
 fn rpc(port: u16, session: Option<&str>, identity: Option<&Value>, msg: &Value, limit: Duration) -> Result<(Value, Vec<(String, String)>), String> {
-    let mut headers = vec![("Content-Type", "application/json".to_string()), ("Accept", "application/json, text/event-stream".to_string())];
+    let mut headers = vec![("Content-Type", "application/json".to_string()), ("Accept", "application/json, text/event-stream".to_string()), (MCP_TOKEN_HEADER, mcp_token(port))];
     if let Some(s) = session {
         headers.push(("mcp-session-id", s.to_string()));
     }

@@ -859,7 +859,7 @@ pub fn panel_answer(method: &str, status: u16, body: &str) -> R<Value> {
 static RPC_ID: AtomicU64 = AtomicU64::new(1);
 
 fn rpc(port: u16, session: Option<&str>, identity: Option<&Value>, msg: &Value, limit: Duration) -> R<(Value, Http)> {
-    let mut headers = vec![("Content-Type", "application/json".to_string()), ("Accept", "application/json, text/event-stream".to_string())];
+    let mut headers = vec![("Content-Type", "application/json".to_string()), ("Accept", "application/json, text/event-stream".to_string()), (MCP_TOKEN_HEADER, mcp_token(port))];
     if let Some(session) = session {
         headers.push(("mcp-session-id", session.to_string()));
     }
@@ -972,6 +972,7 @@ impl Backend {
             let Ok(hello) = serde_json::from_str::<Value>(&line) else { continue };
             if hello["t"] == "hello" {
                 backend.port = hello["port"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0).ok_or(format!("hello without a port: {line}"))?;
+                remember_mcp_token(backend.port, &hello);
                 return Ok(backend);
             }
         }

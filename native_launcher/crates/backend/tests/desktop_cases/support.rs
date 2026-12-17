@@ -12,6 +12,23 @@ use sha2::{Digest, Sha256};
 
 /// Bumped with every change to the fixture's images, sources or seed.
 pub const FIXTURE_REVISION: u64 = 1;
+
+// ---- the test backend's `/mcp` token (it never publishes; its hello line hands it over)
+
+pub const MCP_TOKEN_HEADER: &str = "x-ducky-mcp-token";
+static MCP_TOKENS: std::sync::Mutex<BTreeMap<u16, String>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// Keep the token a backend's hello on `port` gave.
+pub fn remember_mcp_token(port: u16, hello: &Value) {
+    if let Some(token) = hello["mcp_token"].as_str() {
+        MCP_TOKENS.lock().unwrap_or_else(|e| e.into_inner()).insert(port, token.to_string());
+    }
+}
+
+/// The token for the backend on `port` (empty when its hello gave none).
+pub fn mcp_token(port: u16) -> String {
+    MCP_TOKENS.lock().unwrap_or_else(|e| e.into_inner()).get(&port).cloned().unwrap_or_default()
+}
 /// Written into every run folder; cleanup removes only folders holding its own namespace.
 pub const OWNER_FILE: &str = ".ducky-fixture-owner";
 /// The pinned images plus the seeded volume, with room to spare.

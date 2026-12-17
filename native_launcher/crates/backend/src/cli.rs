@@ -622,7 +622,13 @@ async fn serve(port: u16) -> ExitCode {
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
     {
         let mut out = std::io::stdout().lock();
-        let _ = writeln!(out, "{}", crate::hello_line(port));
+        let mut hello = crate::hello_line(port);
+        if let Some(token) = crate::unpublished_mcp_token() {
+            let mut line: serde_json::Value = serde_json::from_str(&hello).unwrap_or_default();
+            line["mcp_token"] = token.into();
+            hello = line.to_string();
+        }
+        let _ = writeln!(out, "{hello}");
         let _ = out.flush();
     }
     let (gone, calls) = launcher_lines();
