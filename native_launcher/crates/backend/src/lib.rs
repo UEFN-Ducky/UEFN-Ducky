@@ -716,6 +716,8 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
     // Walls, watchdog and PC check are connected before any program, server or terminal can
     // start (else the wrapper refuses with `NO_RULES`). It only registers hooks: no blocking.
     sandbox::start_up(&api);
+    // Builds a stopped backend left `running` read interrupted from now on, on disk too.
+    tokio::task::spawn_blocking(sandbox::builds::settle_all);
     // Drive letters a Ducky that was killed left mapped go now, not at the first walled run.
     tokio::task::spawn_blocking(sandbox::walls::drives::release_stale);
     let out = LAUNCHER_OUT.get_or_init(stdout_writer).clone();

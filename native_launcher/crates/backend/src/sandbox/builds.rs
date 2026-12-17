@@ -373,9 +373,23 @@ pub fn chats() -> Vec<String> {
 
 /// The chat's build history (empty when it has none or the file is unreadable).
 pub fn history(conv_id: &str) -> History {
-    let mut hist: History = history_path(conv_id).ok().and_then(|path| std::fs::read(path).ok()).and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+    let mut hist = load(conv_id);
     settle(&mut hist);
     hist
+}
+
+fn load(conv_id: &str) -> History {
+    history_path(conv_id).ok().and_then(|path| std::fs::read(path).ok()).and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+}
+
+/// Backend startup: builds the last backend left `running` are written as interrupted, once,
+/// so the file (and whoever reads it) never shows a build nobody runs.
+pub fn settle_all() {
+    for chat in chats() {
+        if load(&chat).records.iter().any(|r| r.result == "running") {
+            let _ = update(&chat, |_| ());
+        }
+    }
 }
 
 /// Load, change and save the chat's history under one lock; write-then-rename.
