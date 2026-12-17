@@ -319,7 +319,8 @@ fn promote(engine: &dyn Engine, owner: &OwnerKey, staging: &str, image: &str) ->
     if image_id(engine, owner, image).as_deref() != Some(new.as_str()) {
         return Err(format!("{image} doesn't point at the new image after tagging."));
     }
-    let _ = quick(engine, owner, &["untag", staging]);
+    // Name the tag: `podman untag <image>` alone drops every name of the image, the new tag too.
+    let _ = quick(engine, owner, &["untag", staging, staging]);
     Ok((new, rollback))
 }
 
@@ -570,8 +571,16 @@ pub mod fake {
                     s.tags.insert(to.to_string(), id);
                     answer(0, "")
                 }
-                ["untag", name] => {
-                    s.tags.remove(*name);
+                // As Podman: names given drop only those; none drops every name of the image.
+                ["untag", image, names @ ..] => {
+                    if names.is_empty() {
+                        let id = s.tags.get(*image).cloned();
+                        s.tags.retain(|_, v| Some(v.as_str()) != id.as_deref());
+                    } else {
+                        for name in names {
+                            s.tags.remove(*name);
+                        }
+                    }
                     answer(0, "")
                 }
                 ["version", ..] => answer(0, "5.4.2 linux/amd64"),
@@ -652,6 +661,18 @@ mod tests {
         let records = images(&at);
         assert_eq!(records.len(), 2, "a bad tag reserves nothing");
         assert!(records.iter().all(|r| r.state == resources::State::Intent && r.id.is_none()));
+    }
+
+    #[test]
+    fn the_promoted_tag_survives_the_staging_cleanup() {
+        let podman = Podman::with("STEP 1/1: FROM alpine\n", 0);
+        let run = build(&podman, &owner(), &spec("app:current", 1));
+        assert_eq!(run.error, None);
+        let image = image_name(&owner(), "app:current");
+        assert_eq!(podman.id(&image), run.image_id, "the chat's tag still names the new image");
+        assert_eq!(podman.id(&staging_name(&owner(), 1)), None, "only the staging name is gone");
+        let untag = podman.0.lock().unwrap().calls.iter().find(|c| c[0] == "untag").cloned().unwrap();
+        assert_eq!(untag.len(), 3, "untag names the tag it drops: {untag:?}");
     }
 
     #[test]
