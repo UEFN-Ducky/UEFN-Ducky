@@ -505,14 +505,16 @@ class PanelApiStoreMixin:
             return {"ok": False, "error": str(exc)}
 
     def install_uefn_plugin_bytes(self, b64: str, source: str = "local") -> dict[str, Any]:
-        """Sideload or Store-install a plugin zip (base64). Never contains secrets."""
+        """Sideload a plugin zip (base64). Never contains secrets. ``source`` is ignored: a
+        sideload is always local (a Store install has its own signed path)."""
         import base64
 
+        del source
         try:
             from backend.uefn_plugins.store import import_plugin_from_bytes
 
             raw = base64.b64decode(str(b64 or ""))
-            result = import_plugin_from_bytes(raw, source=str(source or "local"), replace=True)
+            result = import_plugin_from_bytes(raw, source="local", replace=True)
             if result.get("ok"):
                 self._push_panel({"type": "uefn_plugins_changed"})
             return result

@@ -214,14 +214,17 @@ def uninstall_uefn_plugin(plugin_id: str, erase_data: bool = False) -> dict[str,
 
 
 def install_uefn_plugin_bytes(b64: str, source: str = "local") -> dict[str, Any]:
-    """Sideload or Store-install a plugin zip (base64). Never contains secrets."""
+    """Sideload a plugin zip (base64). Never contains secrets. ``source`` is ignored: a caller
+    that claimed "store" or "bundled" skipped the signature and the person's enable step, so a
+    sideload is always local (a Store install has its own signed path)."""
     import base64
 
+    del source
     try:
         from backend.uefn_plugins.store import import_plugin_from_bytes
 
         raw = base64.b64decode(str(b64 or ""))
-        result = import_plugin_from_bytes(raw, source=str(source or "local"), replace=True)
+        result = import_plugin_from_bytes(raw, source="local", replace=True)
         if result.get("ok"):
             _push({"type": "uefn_plugins_changed"})
         return result

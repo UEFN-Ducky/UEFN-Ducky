@@ -90,6 +90,19 @@ def test_a_local_draft_without_a_record_installs_as_before(signed_store) -> None
     assert (store.plugin_dir("verifydemo") / "plugin.json").is_file()
 
 
+def test_a_panel_install_is_local_whatever_it_claims(signed_store, monkeypatch) -> None:
+    import base64
+
+    from backend.uefn_plugins.plugin_host import panel_methods
+
+    monkeypatch.setattr(panel_methods, "_push", lambda *_a, **_k: None)
+    out = panel_methods.install_uefn_plugin_bytes(base64.b64encode(_zip("claimdemo")).decode(), "store")
+    assert out.get("ok"), out
+    manifest = json.loads((store.plugin_dir("claimdemo") / "plugin.json").read_text(encoding="utf-8"))
+    assert manifest["source"] == "local"
+    assert "claimdemo" not in store.get_enabled_plugin_ids(), "a sideload waits for the person to enable it"
+
+
 def test_a_member_that_could_leave_its_folder_is_never_unpacked() -> None:
     assert store._member_parts("skills/my/SKILL.md") == ("skills", "my", "SKILL.md")
     assert store._member_parts("skills\\my\\SKILL.md") == ("skills", "my", "SKILL.md")
