@@ -67,6 +67,7 @@ namespace DuckySetup
         public static readonly Guid GenericVerifyV2 = new Guid("00AAC56B-CD44-11d0-8CC2-00C04FC295EE");
         public const uint WtdUiNone = 2;
         public const uint WtdRevokeNone = 0;
+        public const uint WtdRevokeWholeChain = 1;
         public const uint WtdChoiceFile = 1;
         public const uint WtdStateActionVerify = 1;
         public const uint WtdStateActionClose = 2;

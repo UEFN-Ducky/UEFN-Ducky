@@ -210,9 +210,27 @@ namespace DuckySetup
         {
             foreach (var p in Process.GetProcessesByName("Setup-engine"))
             {
-                try { if (!p.HasExited) p.Kill(); }
+                try { if (!p.HasExited && WebRelease.OurEngine(ImagePath(p.Id), EngineDir)) p.Kill(); }
                 catch { /* already gone, or elevated */ }
                 finally { p.Dispose(); }
+            }
+        }
+
+        // The process's own EXE path ("" when it can't be read).
+        static string ImagePath(int pid)
+        {
+            var h = Native.OpenProcess(Native.ProcessQueryLimitedInformation, false, pid);
+            if (h == IntPtr.Zero)
+                return "";
+            try
+            {
+                var sb = new StringBuilder(1024);
+                var size = sb.Capacity;
+                return Native.QueryFullProcessImageName(h, 0, sb, ref size) ? sb.ToString(0, size) : "";
+            }
+            finally
+            {
+                Native.CloseHandle(h);
             }
         }
 

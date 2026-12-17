@@ -223,6 +223,11 @@ namespace DuckySetup.Tests
             Check(!WebRelease.SignerOk("CN=\"Mindful Path Company, LLC\", O=\"Someone Else\", C=US"), "our name only in CN refused");
             Check(!WebRelease.SignerOk("CN=Evil, O=\"Mindful Path Company, LLC Ltd\""), "look-alike organization refused");
             Check(!WebRelease.SignerOk(""), "unsigned refused");
+            Check(WebRelease.RevocationUnknown(unchecked((int)0x80092013)) && WebRelease.RevocationUnknown(unchecked((int)0x800B010E)), "offline revocation lookup falls back");
+            Check(!WebRelease.RevocationUnknown(unchecked((int)0x800B010C)) && !WebRelease.RevocationUnknown(0), "a revoked certificate never falls back");
+            Check(WebRelease.OurEngine(@"C:\Users\a\AppData\Local\UEFN-Ducky\setup-engine\run-9\Setup-engine.exe", @"C:\Users\a\AppData\Local\UEFN-Ducky\setup-engine"), "our engine is cancelled");
+            Check(!WebRelease.OurEngine(@"C:\Program Files\Other\Setup-engine.exe", @"C:\Users\a\AppData\Local\UEFN-Ducky\setup-engine"), "another program's Setup-engine is left alone");
+            Check(!WebRelease.OurEngine("", @"C:\x"), "an unreadable path is left alone");
 
             Check(WebRelease.SameSha(Sha, Sha.ToUpperInvariant()) && !WebRelease.SameSha("", "") && !WebRelease.SameSha(Sha, Sha.Substring(1) + "0"), "sha compare");
 

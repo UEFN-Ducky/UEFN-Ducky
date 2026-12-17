@@ -302,7 +302,19 @@ namespace DuckySetup
             return sb.ToString();
         }
 
+        // A revoked signing certificate fails. When revocation can't be looked up (offline, a
+        // proxy) the signature is still checked without it, so an offline install keeps working.
         static bool SignatureValid(string path)
+        {
+            var full = Trust(path, Native.WtdRevokeWholeChain, 0);
+            if (full == 0)
+                return true;
+            if (!WebRelease.RevocationUnknown(full))
+                return false;
+            return Trust(path, Native.WtdRevokeNone, Native.WtdCacheOnlyUrlRetrieval) == 0;
+        }
+
+        static int Trust(string path, uint revoke, uint provFlags)
         {
             var file = new Native.WinTrustFileInfo
             {
@@ -317,16 +329,16 @@ namespace DuckySetup
                 {
                     cbStruct = (uint)Marshal.SizeOf(typeof(Native.WinTrustData)),
                     dwUIChoice = Native.WtdUiNone,
-                    fdwRevocationChecks = Native.WtdRevokeNone,
+                    fdwRevocationChecks = revoke,
                     dwUnionChoice = Native.WtdChoiceFile,
                     pFile = filePtr,
                     dwStateAction = Native.WtdStateActionVerify,
-                    dwProvFlags = Native.WtdCacheOnlyUrlRetrieval,
+                    dwProvFlags = provFlags,
                 };
                 var result = Native.WinVerifyTrust(IntPtr.Zero, Native.GenericVerifyV2, ref data);
                 data.dwStateAction = Native.WtdStateActionClose;
                 Native.WinVerifyTrust(IntPtr.Zero, Native.GenericVerifyV2, ref data);
-                return result == 0;
+                return result;
             }
             finally
             {

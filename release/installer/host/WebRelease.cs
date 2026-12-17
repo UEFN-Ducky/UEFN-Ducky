@@ -142,6 +142,24 @@ namespace DuckySetup
                 || subject.EndsWith("O=" + SignerOrganization, StringComparison.Ordinal);
         }
 
+        // WinVerifyTrust's answers when revocation can't be looked up (offline, a proxy), which
+        // is not a bad signature: CERT_E_REVOCATION_FAILURE, CRYPT_E_REVOCATION_OFFLINE,
+        // CRYPT_E_NO_REVOCATION_CHECK. A revoked certificate (CERT_E_REVOKED) is none of them.
+        public static bool RevocationUnknown(int hresult) =>
+            hresult == unchecked((int)0x800B010E)
+            || hresult == unchecked((int)0x80092013)
+            || hresult == unchecked((int)0x80092012);
+
+        // Cancel ends a Setup-engine only when it runs from our own engine folder: the name
+        // alone is generic, and another program's Setup-engine.exe was killed with ours.
+        public static bool OurEngine(string imagePath, string engineDir)
+        {
+            if (string.IsNullOrEmpty(imagePath) || string.IsNullOrEmpty(engineDir))
+                return false;
+            var dir = engineDir.TrimEnd('\\', '/') + "\\";
+            return imagePath.Replace('/', '\\').StartsWith(dir.Replace('/', '\\'), StringComparison.OrdinalIgnoreCase);
+        }
+
         // Seconds between tries of the Store's version request: 4 tries in all.
         public static readonly int[] StoreRetryWaits = { 1, 3, 9 };
 
