@@ -519,9 +519,12 @@ fn exact(id: &str) -> VmResult<()> {
     }
 }
 
+/// Podman saying the PATH is not there. Only words about a file: "not found" alone also
+/// covers a missing connection, socket or program, and calling those "no such file or
+/// folder" hid why every path of a running container read as missing (S9.23 rerun 4).
 fn missing(text: &str) -> bool {
     let t = text.to_lowercase();
-    ["no such", "could not find", "not found", "does not exist"].iter().any(|k| t.contains(k))
+    ["no such file", "could not find", "does not exist"].iter().any(|k| t.contains(k)) && !t.contains("no such container")
 }
 
 fn engine_err(text: impl ToString) -> VmError {
@@ -605,15 +608,18 @@ impl inspect::Engine for PodmanInspect {
     // archive endpoint costs the same, a guest-side lister would not.
     fn list(&self, id: &str, path: &str, limit: usize) -> VmResult<Vec<Node>> {
         let Some((mut r, first)) = self.archive(id, path)? else { return Ok(Vec::new()) };
-        let prefix = format!("{}/", first.path);
-        let mut out = Vec::new();
+        // The root's archive names its children `./etc` (which `next_head` reads as `etc`) or
+        // `etc` with no entry for `/` itself: no prefix, and the first entry may be a child.
+        // With `./` as the prefix every child was dropped and `/` listed nothing (S9.23 rerun 4).
+        let root = path.trim_end_matches('/').is_empty();
+        let prefix = if root || first.path == "." { String::new() } else { format!("{}/", first.path) };
+        let child = |h: &Head| h.path.strip_prefix(&prefix).filter(|rest| !rest.is_empty() && *rest != "." && !rest.contains('/')).map(|rest| h.node(rest.to_string()));
+        let mut out: Vec<Node> = child(&first).into_iter().collect();
         skip(&mut *r, padded(first.data)).map_err(engine_err)?;
         while out.len() < limit {
             let Some(h) = next_head(&mut *r).map_err(engine_err)? else { break };
             skip(&mut *r, padded(h.data)).map_err(engine_err)?;
-            if let Some(rest) = h.path.strip_prefix(&prefix).filter(|rest| !rest.is_empty() && !rest.contains('/')) {
-                out.push(h.node(rest.to_string()));
-            }
+            out.extend(child(&h));
         }
         Ok(out)
     }
@@ -1418,6 +1424,52 @@ mod tests {
             assert!(ok, "not a read: {argv:?}");
         }
         assert!(eng.call(&["exec", ID, "sh"]).is_err() && eng.call(&["cp", "-", &format!("{ID}:/etc")]).is_err());
+    }
+
+    /// Answers `cp <id>:<path> -` with `says(path)`: an archive, or Podman's error.
+    struct Archives(Box<dyn Fn(&str) -> Result<Vec<u8>, String> + Send + Sync>);
+
+    impl Podman for Archives {
+        fn stream(&self, args: &[&str]) -> Result<Box<dyn Read>, String> {
+            let ["cp", src, "-"] = args else { return Ok(Box::new(Cursor::new(Vec::new()))) };
+            let path = src.split_once(':').map_or("", |(_, p)| p);
+            (self.0)(path).map(|body| Box::new(Cursor::new(body)) as Box<dyn Read>)
+        }
+    }
+
+    fn archives(says: impl Fn(&str) -> Result<Vec<u8>, String> + Send + Sync + 'static) -> PodmanInspect {
+        PodmanInspect { podman: Box::new(Archives(Box::new(says))), engine_id: "podman-1".into(), state: Box::new(|| EngineState::Ready) }
+    }
+
+    #[test]
+    fn a_running_containers_root_and_etc_list_their_folders() {
+        use inspect::Engine as _;
+        let names = |eng: &PodmanInspect, path: &str| eng.list(ID, path, 50).unwrap().into_iter().map(|n| n.name).collect::<Vec<_>>();
+        // The root as `./…` (the `./` dropped by the reader) and with no entry for `/` itself.
+        let dotted = archives(|_| Ok(tar(&[("./", b'5', b""), ("./bin/", b'5', b""), ("./bin/sh", b'0', b"#!"), ("./etc/", b'5', b""), ("./etc/nginx/", b'5', b"")])));
+        assert_eq!(names(&dotted, "/"), ["bin", "etc"]);
+        let bare = archives(|_| Ok(tar(&[("bin/", b'5', b""), ("bin/sh", b'0', b"#!"), ("etc/", b'5', b""), ("etc/nginx/nginx.conf", b'0', b"x")])));
+        assert_eq!(names(&bare, "/"), ["bin", "etc"]);
+        // nginx's folder: its own entry first, then its children, never grandchildren.
+        let nginx = archives(|path| match path {
+            "/etc/nginx" => Ok(tar(&[("nginx/", b'5', b""), ("nginx/nginx.conf", b'0', b"events {}"), ("nginx/conf.d/", b'5', b""), ("nginx/conf.d/default.conf", b'0', b"x")])),
+            "/bin" => Ok(tar(&[("bin/", b'5', b"")])),
+            "/bin/sh" => Ok(tar(&[("sh", b'0', b"#!")])),
+            _ => Err(format!("Error: copying from container: \"{path}\": stat {path}: no such file or directory")),
+        });
+        assert_eq!(names(&nginx, "/etc/nginx"), ["nginx.conf", "conf.d"]);
+        // `has_shell` walks /bin then /bin/sh through `stat`.
+        assert!(nginx.stat(ID, "/bin/sh").unwrap().unwrap().kind == NodeKind::File);
+        // A path that is not there is still missing.
+        assert!(nginx.stat(ID, "/gone").unwrap().is_none());
+        // Podman failing for another reason is that reason, never "no such file or folder".
+        let unreachable = archives(|_| Err("Error: unable to connect to Podman socket: connection \"m\" not found".into()));
+        let err = match unreachable.stat(ID, "/etc") {
+            Err(e) => e.to_string(),
+            Ok(found) => panic!("an unreachable engine answered found={}", found.is_some()),
+        };
+        assert!(err.contains("unable to connect"), "{err}");
+        assert!(!missing("Error: no such container abc") && missing("stat /x: no such file or directory"));
     }
 
     #[test]
