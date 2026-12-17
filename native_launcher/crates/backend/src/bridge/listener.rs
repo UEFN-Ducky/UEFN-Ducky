@@ -266,6 +266,7 @@ impl Listener {
         if SAVE_LISTENER_COMMANDS.contains(&command) && super::save_first::verse_skip_active().await {
             return Err(BridgeError::Failed(SKIP_SAVE_ERROR.into()));
         }
+        let _held = mutating.then(|| super::gateway::keep_lease(chat, command));
         self.send_now(identity, command, params, timeout).await
     }
 

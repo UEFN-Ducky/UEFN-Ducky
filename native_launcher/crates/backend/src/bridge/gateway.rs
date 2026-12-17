@@ -8,7 +8,7 @@
 //! after heavy calls), and running a call on a linked PC.
 
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -16,6 +16,8 @@ pub const LEASE_IDLE_S: f64 = 60.0;
 pub const LEASE_POLL_S: f64 = 0.5;
 pub const LEASE_WAIT_S: f64 = 90.0;
 pub const LEASE_FILE: &str = "editor_lease.json";
+/// A call in flight renews its lease this often, so a 300 s Verse build keeps it.
+const RENEW_EVERY: Duration = Duration::from_secs(20);
 
 /// Takes and renews of the lease in this process, one at a time (`_lease_lock`).
 static LEASE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -55,12 +57,39 @@ pub async fn lease_holder() -> Value {
     lease
 }
 
+/// The lease file's OS lock (released if the process dies), held around each read-then-write:
+/// the tokio lock covers this process only, and every agent's `Ducky-Backend mcp` bridge is
+/// another one, so two could both read "free" and both take the lease. None when the lock
+/// can't be had in 5 s: the call goes on as before rather than never.
+async fn os_lock() -> Option<std::fs::File> {
+    let path = lease_path().with_file_name(format!("{LEASE_FILE}.lock"));
+    tokio::task::spawn_blocking(move || lock_at(&path, Duration::from_secs(5))).await.ok().flatten()
+}
+
+/// The OS lock on `path`, waiting up to `wait` for another holder. Blocking.
+#[allow(clippy::disallowed_methods)] // on a blocking thread
+fn lock_at(path: &std::path::Path, wait: Duration) -> Option<std::fs::File> {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).ok()?;
+    let deadline = Instant::now() + wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Some(file),
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => return None,
+        }
+    }
+}
+
 /// Take or renew the lease for `chat`; false while another chat holds it.
 pub async fn try_lease(chat: &str, op: &str) -> bool {
     if chat.is_empty() {
         return true;
     }
     let _one = LEASE_LOCK.lock().await;
+    let _os = os_lock().await;
     let held = lease_holder().await;
     if held.get("chat_id").is_some_and(|c| c.as_str() != Some(chat)) {
         return false;
@@ -96,9 +125,36 @@ pub async fn take_lease(chat: &str, op: &str) -> Result<(), String> {
 /// Give the lease back early.
 pub async fn release_lease(chat: &str) {
     let _one = LEASE_LOCK.lock().await;
+    let _os = os_lock().await;
     if read_lease().await["chat_id"] == chat {
         write_lease(&json!({})).await;
     }
+}
+
+/// Renews a chat's lease every [`RENEW_EVERY`] until dropped (the call it covers ended).
+pub struct Renewal(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for Renewal {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+
+/// Keep `chat`'s lease while its call runs: past [`LEASE_IDLE_S`] it lapsed mid-build and
+/// another chat drove UEFN under it.
+pub fn keep_lease(chat: &str, op: &str) -> Renewal {
+    if chat.is_empty() {
+        return Renewal(None);
+    }
+    let (chat, op) = (chat.to_string(), op.to_string());
+    Renewal(Some(tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(RENEW_EVERY).await;
+            let _ = try_lease(&chat, &op).await;
+        }
+    })))
 }
 
 const HEAVY_WORDS: &[&str] = &[
@@ -229,5 +285,28 @@ mod tests {
         assert!(!is_canvas_billed_run("call_tool", &json!({"toolset_name": "Gen.Cards", "tool_name": "SaveCardToContent"})));
         assert!(!is_canvas_billed_run("call_tool", &json!({"toolset_name": "OtherToolset", "tool_name": "Run"})));
         assert_eq!(snake("FindActorsByClass"), "find_actors_by_class");
+    }
+
+    #[test]
+    fn one_lease_lock_holder_at_a_time_across_handles() {
+        // Each process opens its own handle: the second must wait while the first holds it.
+        let path = std::env::temp_dir().join(format!("ducky-lease-{}", crate::api::uuid4())).join("editor_lease.json.lock");
+        let first = lock_at(&path, Duration::from_secs(1)).expect("free lock");
+        let other = path.clone();
+        let second = std::thread::spawn(move || lock_at(&other, Duration::from_millis(150)).is_some()).join().unwrap();
+        assert!(!second, "two holders at once");
+        drop(first);
+        assert!(lock_at(&path, Duration::from_secs(1)).is_some(), "free again once released");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_renewal_ends_with_its_call() {
+        let renew = keep_lease("c-renew", "build");
+        let task = renew.0.as_ref().map(|t| t.abort_handle()).expect("a renewing task");
+        drop(renew);
+        tokio::task::yield_now().await;
+        assert!(task.is_finished() || { tokio::time::sleep(Duration::from_millis(50)).await; task.is_finished() });
+        assert!(keep_lease("", "build").0.is_none(), "no chat, nothing to keep");
     }
 }
