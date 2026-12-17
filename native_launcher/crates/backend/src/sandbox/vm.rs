@@ -817,7 +817,20 @@ fn set_up_answer(image: Result<image::BoxImage, String>) -> VmResult<()> {
     match image {
         Ok(image::BoxImage::Ready(_)) => Ok(()),
         Ok(image::BoxImage::SettingUp) => Err(VmError::Refused { reason: engine::SETTING_UP.into(), fix: engine::TRY_AGAIN.into() }),
-        Err(reason) => Err(VmError::Refused { reason, fix: "Check this PC's internet connection, then start the VM again.".into() }),
+        Err(reason) => {
+            let fix = set_up_fix(&reason);
+            Err(VmError::Refused { reason, fix: fix.into() })
+        }
+    }
+}
+
+/// The fix for a failed box image build. crun's "controller `pids` is not available" is the VM's
+/// user session without its cgroup controllers (S9.23), never the internet.
+fn set_up_fix(reason: &str) -> &'static str {
+    if reason.contains("controller") && reason.contains("is not available") {
+        "Ducky's Linux VM started its user session without the cgroup controllers containers need. Start the VM again: Ducky hands them over at start. If it keeps failing, restart WSL with wsl --shutdown, then start the VM again."
+    } else {
+        "Check this PC's internet connection, then start the VM again."
     }
 }
 
@@ -2304,6 +2317,22 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(client.calls.lock().unwrap().is_empty(), "nothing ran");
+    }
+
+    #[test]
+    fn a_missing_cgroup_controller_is_named_not_the_internet() {
+        let crun = "The sandbox image could not be built: Error: preparing container abc for attach: crun: controller `pids` is not available under /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-abc.scope/container: OCI runtime error";
+        match set_up_answer(Err(crun.into())) {
+            Err(VmError::Refused { reason, fix }) => {
+                assert_eq!(reason, crun);
+                assert!(fix.contains("cgroup controllers") && !fix.contains("internet"), "{fix}");
+            }
+            other => panic!("{other:?}"),
+        }
+        match set_up_answer(Err("The sandbox image could not be built: Error: initializing source docker://debian: dial tcp: i/o timeout".into())) {
+            Err(VmError::Refused { fix, .. }) => assert!(fix.contains("internet")),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

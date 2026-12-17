@@ -371,6 +371,40 @@ pub const SESSION_STATE: &str = "systemctl is-failed user@1000.service";
 /// Sent only after [`SESSION_STATE`] said `failed`: a live session's containers would die.
 pub const SESSION_RESTART: &str = "systemctl kill -s KILL user@1000; systemctl reset-failed user@1000; systemctl start user@1000";
 
+/// Holds `pids_limit = 0` while the user session has no pids controller (see [`DELEGATION_SCRIPT`]).
+pub const NO_PIDS_DROPIN: &str = "/etc/containers/containers.conf.d/50-ducky-no-pids-limit.conf";
+
+/// Root, at machine start before the engine comes up. WSL can start `user@1000.service`
+/// before systemd hands it its controllers (S9.23: `user-1000.slice/cgroup.subtree_control`
+/// empty although the image's drop-in delegates memory, pids, cpu and io). crun then refuses
+/// every container ("controller `pids` is not available"), the box image build first. When
+/// pids, memory or cpu is missing, one daemon-reload and restart of that session hands them
+/// over; still no pids, Podman's default pids limit is switched off by a drop-in so containers
+/// start and Ducky's watchdog holds the cap (as at `Watched`). Delegation back: the drop-in
+/// goes. A tree with no such file (cgroup v1) is left alone. Prints `ducky-delegated: <list>`.
+pub fn delegation_script() -> String {
+    delegation_script_at("/sys/fs/cgroup/user.slice/user-1000.slice/cgroup.subtree_control", NO_PIDS_DROPIN)
+}
+
+/// [`delegation_script`] on the given files (a test runs it on its own).
+fn delegation_script_at(subtree: &str, dropin: &str) -> String {
+    format!(
+        "f={subtree}; d={dropin}; \
+         has() {{ for c in $1; do grep -qw $c $f 2>/dev/null || return 1; done; }}; \
+         if [ -f $f ] && ! has 'pids memory cpu'; then systemctl daemon-reload; systemctl restart user@1000.service; sleep 1; fi; \
+         if [ ! -f $f ] || has pids; then rm -f $d; \
+         else mkdir -p \"$(dirname $d)\" && printf '[containers]\\npids_limit = 0\\n' > $d; fi; \
+         echo ducky-delegated: $(cat $f 2>/dev/null)"
+    )
+}
+
+/// The controllers [`delegation_script`] found in the end; None when it said nothing.
+pub fn delegated(said: &Result<String, String>) -> Option<Vec<String>> {
+    let text = said.as_ref().ok()?;
+    let line = text.lines().find_map(|line| line.trim().strip_prefix("ducky-delegated:"))?;
+    Some(line.split_whitespace().map(String::from).collect())
+}
+
 /// Up to three 1 s looks for `podman info` from the PC; Err is the last thing it said.
 async fn answers(machine: &impl Machine) -> Result<(), String> {
     let mut last = String::new();
@@ -608,6 +642,8 @@ pub async fn ensure_ready() -> Value {
             "error": format!("Ducky's Linux VM was stopped: {}.", host["host_block"].as_str().unwrap_or_default()),
         });
     }
+    // Before the engine: a session restart here stops it, and engine_up brings it back.
+    let controllers = delegated(&podman.sh(true, &delegation_script()).await);
     if let Err(answer) = engine_up(&podman).await {
         return json!({"ok": false, "runtime": "podman", "machine": podman.name, "error": answer});
     }
@@ -626,6 +662,8 @@ pub async fn ensure_ready() -> Value {
         "machine": podman.name, "drives_hidden": hidden, "host_blocked": true, "host_block": host["host_block"],
         "bridges_ready": bridges, "bridges_why": bridges_why, "limits": LIMITS_NOTE, "already": made,
         "registries": registries,
+        // The user session's cgroup controllers after the delegation check (null: not read).
+        "controllers": controllers,
         "ceiling": {"memory_mb": ceiling.memory_mb, "cpus": ceiling.cpus, "from_wslconfig": ceiling.from_wslconfig},
         "capabilities": wsl::capabilities(true, wsl_version),
     })
@@ -990,6 +1028,48 @@ mod tests {
         assert!(fib_script().contains("/sys/module/$m") && fib_script().contains("modules.builtin"));
         assert!(!bridges_from(&Err("ssh: exit 1".into())).0);
         assert!(!bridges_from(&Ok(String::new())).0);
+    }
+
+    #[test]
+    fn a_session_without_pids_is_restarted_once_then_runs_without_a_pids_limit() {
+        // Runs the real script on scratch files, with a `systemctl` stand-in (a shell function,
+        // so no PATH is needed) that records its calls.
+        let dir = std::env::temp_dir().join(format!("ducky-delegation-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let calls = dir.join("calls");
+        let (subtree, dropin) = (dir.join("subtree_control"), dir.join("conf.d").join("50-no-pids.conf"));
+        let slash = |p: &Path| p.to_string_lossy().replace('\\', "/");
+        let run = |control: Option<&str>| -> Option<(Result<String, String>, String)> {
+            let _ = std::fs::remove_file(&calls);
+            match control {
+                Some(text) => std::fs::write(&subtree, text).unwrap(),
+                None => {
+                    let _ = std::fs::remove_file(&subtree);
+                }
+            }
+            let script = format!("systemctl() {{ echo \"$*\" >> '{}'; }}; {}", slash(&calls), delegation_script_at(&slash(&subtree), &slash(&dropin)));
+            let out = std::process::Command::new("sh").arg("-c").arg(&script).output().ok()?;
+            Some((Ok(String::from_utf8_lossy(&out.stdout).into_owned()), std::fs::read_to_string(&calls).unwrap_or_default()))
+        };
+        let Some((said, restarted)) = run(Some("")) else { return }; // no sh on this PC
+        // Empty: one reload and restart; the stand-in hands nothing over, so no pids limit.
+        assert_eq!(restarted, "daemon-reload\nrestart user@1000.service\n");
+        assert_eq!(delegated(&said), Some(vec![]));
+        assert_eq!(std::fs::read_to_string(&dropin).unwrap(), "[containers]\npids_limit = 0\n");
+        // Delegated: no restart, and the drop-in goes so caps work again.
+        let (said, restarted) = run(Some("cpu io memory pids")).unwrap();
+        assert_eq!(restarted, "", "a session with its controllers is never restarted");
+        assert_eq!(delegated(&said).unwrap(), ["cpu", "io", "memory", "pids"]);
+        assert!(!dropin.exists());
+        // No such file (cgroup v1): nothing restarted, nothing written.
+        let (_, restarted) = run(None).unwrap();
+        assert!(restarted.is_empty() && !dropin.exists());
+        assert_eq!(delegated(&Err("ssh: exit 1".into())), None);
+        // At start, before the engine: a session restart stops it and engine_up brings it back.
+        let source = include_str!("windows.rs");
+        let body = &source[source.find("pub async fn ensure_ready").unwrap()..];
+        assert!(body.find("delegation_script()").unwrap() < body.find("engine_up(&podman)").unwrap());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
