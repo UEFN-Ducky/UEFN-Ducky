@@ -167,17 +167,19 @@ impl Sizes {
 }
 
 /// `podman image ls --format json` as inventory rows (kind `image`); `detail` holds
-/// `{size_mb, created, conv_id, own}`.
+/// `{size_mb, created, conv_id, own, names}`; `names` is every name the image has (a pull
+/// by tag and by digest gives one image two).
 pub fn parse_images(text: &str) -> Result<Vec<Row>, String> {
     let list: Vec<Value> = serde_json::from_str(text).map_err(|e| format!("podman image ls answered something unreadable: {e}"))?;
     Ok(list
         .iter()
         .map(|i| {
-            let name = i["Names"][0].as_str().or_else(|| i["RepoTags"][0].as_str()).unwrap_or_default().to_string();
+            let names: Vec<&str> = [&i["Names"], &i["RepoTags"]].into_iter().find_map(|v| v.as_array().filter(|a| !a.is_empty())).into_iter().flatten().filter_map(Value::as_str).collect();
+            let name = names.first().copied().unwrap_or_default().to_string();
             let conv = i["Labels"]["ducky.chat"].as_str().unwrap_or_default().to_string();
             let detail = json!({
                 "size_mb": mb(i["Size"].as_u64().unwrap_or(0)), "created": i["Created"].as_f64().unwrap_or(0.0),
-                "conv_id": conv, "own": name.contains("ducky-box"),
+                "conv_id": conv, "own": name.contains("ducky-box"), "names": names,
             });
             Row { id: i["Id"].as_str().unwrap_or_default().to_string(), kind: "image".into(), name, owner_chat: conv, state: String::new(), detail: detail.to_string() }
         })

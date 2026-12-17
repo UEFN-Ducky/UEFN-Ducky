@@ -145,25 +145,35 @@ pub fn image_remove(inv: &Inventory, engine: Option<&dyn Engine>, owner: &OwnerK
     if images.iter().filter(|r| r.id == image.id).count() > 1 {
         return fail("in_use", format!("{} is shared by several names: remove those first.", image.name));
     }
+    let names = super::inventory::image_names(image);
     let services = inv.snapshot("service").map(|s| s.rows).unwrap_or_default();
     let users: Vec<&str> = services
         .iter()
         .filter(|r| {
             let detail: Value = serde_json::from_str(&r.detail).unwrap_or_default();
-            image_matches(detail["image"].as_str().unwrap_or_default(), &image.name, &image.id)
+            let used = detail["image"].as_str().unwrap_or_default();
+            names.iter().any(|name| image_matches(used, name, &image.id))
         })
         .map(|r| r.name.as_str())
         .collect();
     if !users.is_empty() {
         return fail("in_use", format!("In use by {}: remove those first.", users.join(", ")));
     }
-    if is_box_image(&image.name) && !force {
+    if names.iter().any(|name| is_box_image(name)) && !force {
         return fail("confirm", "This is Ducky's own box image: remove it with force.");
     }
-    let done = ready(engine).and_then(|engine| exec(engine, owner, op, 0, &rmi_job(&image.id)));
+    // The engine refuses to remove by id an image with several names: each name goes, and
+    // the last one takes the image with it.
+    let jobs: Vec<JobSpec> = if names.len() > 1 { names.iter().map(|name| rmi_job(name)).collect() } else { vec![rmi_job(&image.id)] };
+    let done = ready(engine).and_then(|engine| jobs.iter().enumerate().try_for_each(|(i, job)| exec(engine, owner, op, i, job).map(|_| ())));
     inv.invalidate(Some("image"));
     match done {
-        Ok(_) => json!({"ok": true, "id": image.id, "name": image.name, "removed": true}),
+        Ok(()) => json!({"ok": true, "id": image.id, "name": image.name, "removed": true}),
+        // ponytail: the engine's own words stay out of the answer; the tab shows this sentence.
+        Err(answer) if answer["code"] == "unknown" => fail(
+            "unknown",
+            format!("Ducky's Linux VM did not remove {}: something may still use it. Refresh the Images page and try again.", image.name),
+        ),
         Err(answer) => answer,
     }
 }
@@ -351,6 +361,41 @@ mod tests {
         let out = image_remove(&inv, Some(&engine), &OwnerKey::new("chat-a", "box"), &click(), "a7", false, &op());
         assert_eq!(out["ok"], true, "{out}");
         assert_eq!(*engine.jobs.lock().unwrap(), ["podman rmi a7"]);
+    }
+
+    #[test]
+    fn an_image_with_two_names_goes_name_by_name() {
+        let (inv, probe, _) = setup(EngineState::Ready, 0);
+        let pulled = r#"[{"Id":"a7","Names":["docker.io/library/alpine:latest","docker.io/library/alpine@sha256:1f2e"],"Size":1,"Labels":{}}]"#;
+        *probe.rows.lock().unwrap() = parse_images(pulled).unwrap();
+        inv.refresh("image");
+        let engine = rec("chat-a");
+        let owner = OwnerKey::new("chat-a", "box");
+        let out = image_remove(&inv, Some(&engine), &owner, &click(), "a7", false, &op());
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(*engine.jobs.lock().unwrap(), ["podman rmi docker.io/library/alpine:latest", "podman rmi docker.io/library/alpine@sha256:1f2e"]);
+
+        struct Refuses;
+        impl Commands for Refuses {
+            fn run(&self, _op: &OperationKey, _owner: &OwnerKey, _job: &JobSpec) -> VmResult<JobResult> {
+                Ok(JobResult { exit_code: 125, stdout: Vec::new(), stderr: b"Error: unable to delete image by ID with more than one tag".to_vec() })
+            }
+        }
+        impl Health for Refuses {
+            fn state(&self) -> EngineState {
+                EngineState::Ready
+            }
+        }
+        impl Storage for Refuses {}
+        impl Capacity for Refuses {}
+        impl Services for Refuses {}
+        impl Recovery for Refuses {}
+        impl Installer for Refuses {}
+        inv.refresh("image");
+        let out = image_remove(&inv, Some(&Refuses), &owner, &click(), "a7", false, &op());
+        let said = out["error"].as_str().unwrap();
+        assert_eq!(out["ok"], false);
+        assert!(said.starts_with("Ducky's Linux VM did not remove docker.io/library/alpine:latest") && !said.contains("Error:"), "a plain reason, never the engine's text: {said}");
     }
 
     #[test]

@@ -199,12 +199,27 @@ pub fn image_ran_by(image: &str, conv: &str) {
     }
 }
 
+/// Every name of an image row (`detail.names` from `parse_images`), else its one `name`.
+pub fn image_names(row: &Row) -> Vec<String> {
+    let detail: serde_json::Value = serde_json::from_str(&row.detail).unwrap_or_default();
+    let names: Vec<String> = detail["names"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(String::from)).collect();
+    if names.is_empty() { vec![row.name.clone()] } else { names }
+}
+
+/// Whether the image a chat asked for (`alpine`, `alpine:latest`, a digest, an id) is `row`,
+/// by any of its names; a name with no tag means `:latest`, as the engine reads it.
+fn ran_is(used: &str, row: &Row) -> bool {
+    let last = used.rsplit('/').next().unwrap_or(used);
+    let tagged = if last.contains(':') || last.contains('@') { used.to_string() } else { format!("{used}:latest") };
+    image_names(row).iter().any(|name| vm::control::image_matches(used, name, &row.id) || vm::control::image_matches(&tagged, name, &row.id))
+}
+
 /// Image rows without a `ducky.chat` label get the chat that last ran them (`ran`).
 fn with_runners(rows: Vec<Row>, ran: &[(String, String)]) -> Vec<Row> {
     rows.into_iter()
         .map(|mut row| {
             if row.owner_chat.is_empty() {
-                if let Some((_, conv)) = ran.iter().rev().find(|(used, _)| vm::control::image_matches(used, &row.name, &row.id)) {
+                if let Some((_, conv)) = ran.iter().rev().find(|(used, _)| ran_is(used, &row)) {
                     row.owner_chat = conv.clone();
                     let mut detail: serde_json::Value = serde_json::from_str(&row.detail).unwrap_or_default();
                     detail["conv_id"] = serde_json::json!(conv);
@@ -857,6 +872,17 @@ pub(crate) mod tests {
         let detail: serde_json::Value = serde_json::from_str(&rows[0].detail).unwrap();
         assert_eq!((&detail["conv_id"], detail["size_mb"].as_f64().unwrap() > 0.0), (&serde_json::json!("chat-a"), true));
         assert_eq!(rows[1].owner_chat, "chat-built", "a label wins");
+        // A pinned pull: the digest name comes first, the chat asked for the bare name.
+        let rows = crate::sandbox::overview::parse_images(
+            r#"[{"Id":"c3","Names":["docker.io/library/alpine@sha256:1f2e","docker.io/library/alpine:latest"],"Size":1,"Labels":{}},
+                {"Id":"d4","Names":["docker.io/library/busybox:1"],"Size":1,"Labels":{}}]"#,
+        )
+        .unwrap();
+        let rows = with_runners(rows, &[("alpine".to_string(), "chat-p".to_string())]);
+        let detail: serde_json::Value = serde_json::from_str(&rows[0].detail).unwrap();
+        assert_eq!((rows[0].owner_chat.as_str(), &detail["conv_id"]), ("chat-p", &serde_json::json!("chat-p")), "the tab reads owner_chat and conv_id");
+        assert_eq!(image_names(&rows[0]).len(), 2);
+        assert_eq!(rows[1].owner_chat, "", "busybox:1 is not alpine");
         image_ran_by("", "chat-a");
         image_ran_by("alpine:latest", "");
         assert!(RAN_BY.lock().unwrap().iter().all(|(i, c)| !i.is_empty() && !c.is_empty()), "blank runs are not kept");
