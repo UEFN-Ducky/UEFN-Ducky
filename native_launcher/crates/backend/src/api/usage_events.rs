@@ -152,8 +152,8 @@ static NO_RULES: LazyLock<Vec<(&str, Regex)>> = LazyLock::new(|| {
         ("args", r"missing required|required parameter|field required|validation error|invalid|parameter error|old_(text|string)|appears \d+ times|must be"),
         ("busy", r"editor busy|is busy|still (running|building)|wait for the current|popup|dialog"),
         ("timeout", r"timed out|timeout"),
-        ("missing", r"not found|no such|unknown tool|does not exist|no step"),
-        ("rule", r"\brefused\b|\bnever\b|not allowed|not an allowed|was not in the last|stop: this exact call"),
+        ("missing", r"not found|no such|unknown tool|does not exist|no step|no section"),
+        ("rule", r"\brefused\b|\bnever\b|not allowed|not an allowed|was not in the last|stop: this exact call|denied for this ducky"),
     ])
 });
 
@@ -179,10 +179,12 @@ static TURN_REASONS: LazyLock<Vec<(&str, Regex)>> = LazyLock::new(|| {
         ("plan", r"payment required|plan does not include|no usage left|used your ducky ai"),
         ("rate_limit", r"\b429\b|rate.?limit|usage limit"),
         ("model_not_found", r"model was not found|model .{0,40}not (found|available)"),
-        ("http", r"\bhttp (?P<code>[1-5]\d\d)\b"),
+        ("http", r"\b(?:http|api error:?|status(?: code)?:?) ?(?P<code>[1-5]\d\d)\b"),
         ("sdk_request", r"sdk request failed"),
         ("stuck_start", r"stuck on .{0,80}before the agent started"),
         ("no_detail", r"agent (errored|timed out) before finishing"),
+        // The runner's fallback when the CLI ended without a word: `<agent_id> <reason>`.
+        ("no_text", r"^\s*[a-z0-9_-]+ (error|timeout|failed)\s*$"),
     ])
 });
 
@@ -190,6 +192,9 @@ static TURN_REASONS: LazyLock<Vec<(&str, Regex)>> = LazyLock::new(|| {
 /// `http_<status>` keep their number. No rule: the error's kind.
 pub fn turn_reason(detail: &str) -> String {
     let text = detail.to_lowercase();
+    if text.trim().is_empty() {
+        return "no_text".into();
+    }
     for (reason, rule) in TURN_REASONS.iter() {
         if let Some(found) = rule.captures(&text) {
             return match found.name("code") {
@@ -1338,6 +1343,10 @@ mod tests {
         assert_eq!(turn_reason("No Claude model selected"), "no_model");
         assert_eq!(turn_reason("Ducky AI is busy"), "busy");
         assert_eq!(turn_reason("all fine"), "other");
+        // A turn whose CLI said nothing, and the API's own status words (Dec 16: 77 of 79 were 'other').
+        assert_eq!((turn_reason("claude_code error"), turn_reason(""), turn_reason("codex timeout")), ("no_text".into(), "no_text".into(), "no_text".into()));
+        assert_eq!((turn_reason("API Error: 529 {\"type\":\"overloaded_error\"}"), turn_reason("request failed with status code 500")), ("http_529".into(), "http_500".into()));
+        assert_eq!(turn_reason("claude_code failed to read the stream: boom"), "other");
         assert_eq!((error_word("httpx.ReadTimeout"), error_word("__"), error_word("AVeryLongExceptionClassNameError")), ("exc_httpx_readtimeout".into(), String::new(), "exc_averylongexceptionclas".chars().take(24).collect::<String>()));
         assert_eq!((turn_outcome("error", "You hit your limit"), turn_outcome("cancelled", ""), turn_outcome("weird", "")), ("limit", "stopped", "other"));
         // A throttle the rate_limit reason reads is a limit too, not a failed turn.
@@ -1347,6 +1356,8 @@ mod tests {
     #[test]
     fn a_tool_answer_and_a_command_are_one_word_each() {
         assert_eq!((no_kind("Path is outside the allowed folders"), no_kind("Editor busy, try later"), no_kind("")), ("folder", "busy", "other"));
+        // skill_read_subskill's own answers (skills/skill_index.rs).
+        assert_eq!((no_kind("ERROR: no section 'Make a swarm' in ducky/groups. Sections:\n- A"), no_kind("ERROR: pack denied for this ducky: verse")), ("missing", "rule"));
         assert_eq!((cmd_kind(&json!("cargo test -p backend")), cmd_kind(&json!("  git status")), cmd_kind(&json!("py -3 x.py")), cmd_kind(&Value::Null)), ("test", "git", "script", "other"));
         assert_eq!((provider_of("claude_code", ""), provider_of("", "openai"), provider_of("", ""), provider_of("ducky", "x")), ("claude", "codex", "ducky_ai", "other"));
         assert_eq!((model_family("gpt-5", ""), model_family("", "google"), model_family("llama", "")), ("gpt", "gemini", "other"));
