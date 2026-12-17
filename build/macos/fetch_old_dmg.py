@@ -1,8 +1,9 @@
 """Download the N-1 DMG for macos-install-check's update/rollback jobs to old.dmg.
 
 The Store has no per-version download path; files live at /api/v1/files/<id>/content.
-FROM_DMG (a Store file id or URL) picks N-1 directly; empty means N-1 is the feed's
-current release, taken from the feed row and checked against its sha256.
+FROM_DMG ("<Store file id or URL> <sha256>") picks N-1 directly and is checked against
+that sha256; empty means N-1 is the feed's current release, taken from the feed row and
+checked against its sha256.
 """
 import hashlib
 import json
@@ -39,15 +40,27 @@ def feed_row(arch, version):
     return row
 
 
+def parse_ref(raw):
+    """FROM_DMG's "<ref> <sha256>" as (ref, sha256); a ref without its hash is refused."""
+    parts = raw.split()
+    if not parts:
+        return "", ""
+    if len(parts) != 2 or len(parts[1]) != 64:
+        sys.exit("FROM_DMG needs '<Store file id or URL> <sha256>' (the DMG's sha256, 64 hex)")
+    return parts[0], parts[1].lower()
+
+
 def main():
-    arch, version, ref = os.environ["ARCH"], os.environ["FROM_VERSION"], os.environ.get("FROM_DMG", "").strip()
+    arch, version = os.environ["ARCH"], os.environ["FROM_VERSION"]
+    ref, want = parse_ref(os.environ.get("FROM_DMG", ""))
     if not version:
         sys.exit("update/rollback need from_version (N-1)")
     row = None if ref else feed_row(arch, version)
     link = link_for(ref or row["url"])
+    want = want or str(row["sha256"]).lower()
     data = urllib.request.urlopen(urllib.request.Request(link, headers=UA), timeout=900).read()
-    if row and hashlib.sha256(data).hexdigest() != str(row["sha256"]).lower():
-        sys.exit("sha256 mismatch on the feed DMG")
+    if hashlib.sha256(data).hexdigest() != want:
+        sys.exit("sha256 mismatch on the N-1 DMG")
     open("old.dmg", "wb").write(data)
     print("fetched", version, arch, link, len(data), "bytes")
 

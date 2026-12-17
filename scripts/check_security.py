@@ -12,8 +12,10 @@ same set ``npm install`` prints.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -25,6 +27,15 @@ from pathlib import Path
 RELEASE = Path(__file__).resolve().parents[1]
 PLUGINS_ROOT = RELEASE.parent / "uefn-plugins"
 GITLEAKS_VERSION = "8.30.1"
+# From the release's gitleaks_8.30.1_checksums.txt; a download that differs is refused.
+GITLEAKS_SHA256 = {
+    "windows_x64.zip": "d29144deff3a68aa93ced33dddf84b7fdc26070add4aa0f4513094c8332afc4e",
+    "windows_arm64.zip": "b95f5e4f5c425cedca7ee203d9afd29597e692c4924a12ed42f970537c72cc0f",
+    "linux_x64.tar.gz": "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb",
+    "linux_arm64.tar.gz": "e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080",
+    "darwin_x64.tar.gz": "dfe101a4db2255fc85120ac7f3d25e4342c3c20cf749f2c20a18081af1952709",
+    "darwin_arm64.tar.gz": "b40ab0ae55c505963e365f271a8d3846efbc170aa17f2607f13df610a9aeb6a5",
+}
 # Same pin as security.yml's cargo-audit job.
 CARGO_AUDIT_VERSION = "0.21.2"
 TOOLS = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()) / "UEFN-Ducky" / "tools"
@@ -58,6 +69,15 @@ def _targets(*, app_only: bool) -> list[tuple[str, Path]]:
     return found
 
 
+def _gitleaks_asset(system: str, machine: str) -> str:
+    """The release archive's suffix for this OS and CPU (a GITLEAKS_SHA256 key)."""
+    os_name = {"windows": "windows", "linux": "linux", "darwin": "darwin"}.get(system.lower())
+    arch = "arm64" if machine.lower() in ("arm64", "aarch64") else "x64"
+    if not os_name:
+        raise SystemExit(f"no gitleaks build for {system}: install gitleaks on PATH")
+    return f"{os_name}_{arch}.{'zip' if os_name == 'windows' else 'tar.gz'}"
+
+
 def _ensure_gitleaks() -> Path:
     exe_name = "gitleaks.exe" if os.name == "nt" else "gitleaks"
     cached = TOOLS / exe_name
@@ -67,13 +87,25 @@ def _ensure_gitleaks() -> Path:
     if cached.is_file():
         return cached
     TOOLS.mkdir(parents=True, exist_ok=True)
-    archive = f"gitleaks_{GITLEAKS_VERSION}_windows_x64.zip"
+    asset = _gitleaks_asset(platform.system(), platform.machine())
+    archive = f"gitleaks_{GITLEAKS_VERSION}_{asset}"
     url = f"https://github.com/gitleaks/gitleaks/releases/download/v{GITLEAKS_VERSION}/{archive}"
-    dest_zip = TOOLS / archive
-    urllib.request.urlretrieve(url, dest_zip)
-    with zipfile.ZipFile(dest_zip) as zf:
-        zf.extract(exe_name, TOOLS)
-    dest_zip.unlink(missing_ok=True)
+    dest = TOOLS / archive
+    urllib.request.urlretrieve(url, dest)
+    try:
+        if hashlib.sha256(dest.read_bytes()).hexdigest() != GITLEAKS_SHA256[asset]:
+            raise SystemExit(f"{archive} does not match its pinned sha256: refusing to run it")
+        if asset.endswith(".zip"):
+            with zipfile.ZipFile(dest) as zf:
+                zf.extract(exe_name, TOOLS)
+        else:
+            import tarfile
+
+            with tarfile.open(dest) as tf:
+                tf.extract(exe_name, TOOLS, filter="data")
+            cached.chmod(0o755)
+    finally:
+        dest.unlink(missing_ok=True)
     return cached
 
 
@@ -275,6 +307,10 @@ def _cargo_audit(root: Path) -> tuple[str, bool]:
 
 def _self_check() -> None:
     assert _req_pins("# a\nmcp>=1\ntoon @ git+https://x\n-r other.txt\n") == ["mcp>=1"]
+    assert _gitleaks_asset("Windows", "AMD64") == "windows_x64.zip"
+    assert _gitleaks_asset("Darwin", "arm64") == "darwin_arm64.tar.gz"
+    assert _gitleaks_asset("Linux", "aarch64") == "linux_arm64.tar.gz"
+    assert all(_gitleaks_asset(s, m) in GITLEAKS_SHA256 for s in ("Windows", "Linux", "Darwin") for m in ("x86_64", "arm64"))
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         (root / "uefn-plugin-x").mkdir()

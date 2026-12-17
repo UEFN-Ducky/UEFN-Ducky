@@ -146,8 +146,8 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: ducky_app/frontend/ui_web/web/package-lock.json
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with: { workspaces: native_launcher }
       - name: System packages
         run: |
@@ -326,7 +326,7 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: "22"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - name: OpenSSL for cryptography (vcpkg, static)
         shell: pwsh
         run: |
@@ -412,7 +412,7 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: ducky_app/frontend/ui_web/web/package-lock.json
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - name: Dependencies
         run: |
           # ripgrep from cargo: Homebrew has no Intel bottles, and its source build (asciidoctor) outruns the 2 h limit.
@@ -508,11 +508,11 @@ jobs:
         with:
           python-version: "3.13"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
       # Saved even when the tests fail: a red run still leaves the next build warm.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with: { workspaces: native_launcher, cache-on-failure: true }
 
       - name: Python venv and panel packages
@@ -643,14 +643,14 @@ jobs:
       # OIDC sign-in of the Azure CLI; the dlib signs as that identity (DUCKY_AZURE_AUTH=cli).
       - name: Azure login
         if: env.DUCKY_SIGN_PROVIDER == 'azure'
-        uses: azure/login@v2
+        uses: azure/login@7184910d9eb2b1c5e48f7073824a90609bb9b6d6 # v2
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           allow-no-subscriptions: true
 
-      - uses: nuget/setup-nuget@v2
+      - uses: nuget/setup-nuget@d105a947828025cd7a980103c35ba2bfae586d0f # v2
         if: env.DUCKY_SIGN_PROVIDER == 'azure'
 
       - name: Artifact Signing client tools (dlib + signtool)
@@ -756,7 +756,7 @@ jobs:
           path: innoextract-bin
           key: innoextract-${{ env.INNOEXTRACT_SHA }}
 
-      - uses: msys2/setup-msys2@v2
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
         if: steps.innoextract.outputs.cache-hit != 'true'
         with:
           msystem: MINGW64
@@ -1097,7 +1097,9 @@ jobs:
           if [ "$DRY_RUN" = "true" ]; then echo "dry run: AUR not pushed"; exit 0; fi
           install -m700 -d ~/.ssh
           printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/aur && chmod 600 ~/.ssh/aur
-          ssh-keyscan -t ed25519 aur.archlinux.org >> ~/.ssh/known_hosts
+          # The AUR's published Ed25519 key (fingerprint SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4
+          # on aur.archlinux.org), never trust-on-first-use in a job holding the push key.
+          echo 'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' >> ~/.ssh/known_hosts
           export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/aur -o IdentitiesOnly=yes"
           git clone ssh://aur@aur.archlinux.org/uefn-ducky-bin.git "$RUNNER_TEMP/aur-repo"
           cp "$out/PKGBUILD" "$out/.SRCINFO" "$RUNNER_TEMP/aur-repo/"

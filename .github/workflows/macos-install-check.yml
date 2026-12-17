@@ -30,12 +30,12 @@ on:
         default: ""
         type: string
       from_dmg_arm64:
-        description: "N-1 arm64 DMG Store file id (empty: N-1 is the feed's current release)"
+        description: "N-1 arm64 DMG as '<Store file id> <sha256>' (empty: N-1 is the feed's current release)"
         required: false
         default: ""
         type: string
       from_dmg_x64:
-        description: "N-1 x64 DMG Store file id (empty: N-1 is the feed's current release)"
+        description: "N-1 x64 DMG as '<Store file id> <sha256>' (empty: N-1 is the feed's current release)"
         required: false
         default: ""
         type: string
