@@ -336,6 +336,23 @@ pub struct History {
 
 static HISTORY_LOCK: Mutex<()> = Mutex::new(());
 
+/// Jobs of the builds this backend is running. A `running` record whose job isn't here was
+/// started by a backend that stopped before it finished: it reads (and is saved) as interrupted.
+static LIVE: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::collections::BTreeSet::new());
+
+fn live() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<String>> {
+    LIVE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// `running` records no build of this backend owns: interrupted, one outcome, never running again.
+fn settle(hist: &mut History) {
+    let live = live();
+    for record in hist.records.iter_mut().filter(|r| r.result == "running" && !live.contains(&r.job)) {
+        record.result = "interrupted".into();
+        record.error = Some("Ducky stopped before this build finished; the previous image keeps its tag. Build again.".into());
+    }
+}
+
 pub fn history_path(conv_id: &str) -> Result<PathBuf, String> {
     Ok(crate::app_data_dir().join("sandbox-builds").join(format!("{}.json", paths::valid_conv(conv_id)?)))
 }
@@ -356,7 +373,9 @@ pub fn chats() -> Vec<String> {
 
 /// The chat's build history (empty when it has none or the file is unreadable).
 pub fn history(conv_id: &str) -> History {
-    history_path(conv_id).ok().and_then(|path| std::fs::read(path).ok()).and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+    let mut hist: History = history_path(conv_id).ok().and_then(|path| std::fs::read(path).ok()).and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+    settle(&mut hist);
+    hist
 }
 
 /// Load, change and save the chat's history under one lock; write-then-rename.
@@ -508,12 +527,15 @@ pub fn image_build(
     };
     let id = update(conv_id, |hist| {
         let id = begin(hist, record);
-        hist.records.last_mut().expect("begun").job = job_id(conv_id, id);
+        let job = job_id(conv_id, id);
+        live().insert(job.clone());
+        hist.records.last_mut().expect("begun").job = job;
         id
     })?;
     let spec = Spec { tag: &req.tag, dockerfile: dockerfile.as_deref(), context: &context, timeout: req.timeout, no_cache: req.no_cache, build: id, op: OperationKey(job_id(conv_id, id)) };
     let run = vm_build::build(engine, owner, &spec);
     let record = update(conv_id, |hist| {
+        live().remove(&job_id(conv_id, id));
         finish(hist, id, &run);
         let record = hist.records.iter().find(|r| r.id == id).cloned().unwrap_or_default();
         prune(hist, paths::now());
@@ -869,5 +891,20 @@ mod tests {
         sbx.build(&podman, app()).unwrap();
         let saved = std::fs::read_to_string(history_path(&sbx.id).unwrap()).unwrap();
         assert!(!saved.contains("s3cr3tvalue") && !saved.contains("hunter2"), "{saved}");
+    }
+
+    #[test]
+    fn a_build_its_backend_stopped_reads_interrupted_and_a_live_one_running() {
+        let mut hist = History::default();
+        for (i, job) in ["image-build-gone-1", "image-build-live-2"].into_iter().enumerate() {
+            begin(&mut hist, Record { context: format!("c{i}"), ..Record::default() });
+            hist.records[i].job = job.into();
+        }
+        live().insert("image-build-live-2".into());
+        settle(&mut hist);
+        live().remove("image-build-live-2");
+        assert_eq!(hist.records[0].result, "interrupted", "the backend that ran it stopped: one outcome, not running");
+        assert!(hist.records[0].error.as_deref().is_some_and(|e| e.contains("Build again")));
+        assert_eq!(hist.records[1].result, "running", "a build this backend runs stays running");
     }
 }
