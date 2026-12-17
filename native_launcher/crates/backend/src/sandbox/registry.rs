@@ -450,8 +450,9 @@ pub fn shared() -> &'static Registry {
     static SHARED: OnceLock<Registry> = OnceLock::new();
     SHARED.get_or_init(|| {
         let root = crate::app_data_dir().join("sandbox").join("registry");
+        let auth = auth_dir(super::vm::engine::Os::current(), &crate::app_data_dir(), &super::paths::root());
         Registry::new(
-            Box::new(PodmanClient::new(root.join("auth"), podman_runner(), Box::new(engine_ready))),
+            Box::new(PodmanClient::new(auth, podman_runner(), Box::new(engine_ready))),
             Box::new(OsVault::new(root.join("grants"))),
             Box::new(|owner: &OwnerKey| (!owner.sandbox.is_empty()).then(|| owner.sandbox.clone())),
             Some(root.join("private.json")),
@@ -460,6 +461,22 @@ pub fn shared() -> &'static Registry {
 }
 
 // ---------------------------------------------------------------- Podman as the client
+
+/// The folder under Ducky's sandboxes folder that holds a pull's auth file on macOS. Not a
+/// chat id, so no list takes it for a sandbox; a walled program sees only its own sandbox.
+const AUTH_IN_SANDBOXES: &str = ".ducky-registry-auth";
+
+/// Where a pull's auth file is written: where the Podman that reads `--authfile` sees it, at
+/// the same path. Windows' Podman is a remote client that reads the file on the PC itself, and
+/// Linux runs the PC's own Podman: Ducky's app data. macOS runs Podman inside Lima (`limactl
+/// shell … podman`), whose only mount is the sandboxes folder, at its own path (`lima.yaml`):
+/// a file in app data was not there (`faccessat …/auth-…json: no such file`, every pull).
+fn auth_dir(os: super::vm::engine::Os, app_data: &Path, sandboxes: &Path) -> PathBuf {
+    match os {
+        super::vm::engine::Os::MacOs => sandboxes.join(AUTH_IN_SANDBOXES),
+        _ => app_data.join("sandbox").join("registry").join("auth"),
+    }
+}
 
 /// Runs Podman with `args` within `timeout`: `(succeeded, stdout, stderr)`, or why it
 /// didn't finish ("timed out" when it ran out of time).
@@ -589,7 +606,13 @@ impl AuthFile {
     fn write(dir: &Path, registry: &str, auth: Option<&Secret>) -> Result<Self, PullError> {
         let path = dir.join(format!("auth-{}-{}.json", std::process::id(), AUTH_SEQ.fetch_add(1, Ordering::Relaxed)));
         let failed = |e: std::io::Error| PullError::Other(format!("Ducky couldn't prepare the registry login: {e}"));
-        std::fs::create_dir_all(dir).map_err(failed)?;
+        // Made for this account only (it may sit beside the sandboxes, on macOS); a folder that
+        // is already there keeps its own mode.
+        let mut folder = std::fs::DirBuilder::new();
+        folder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+        folder.create(dir).map_err(failed)?;
         let mut auths = serde_json::Map::new();
         if let Some(secret) = auth {
             auths.insert(registry.to_string(), json!({ "auth": base64::engine::general_purpose::STANDARD.encode(secret.expose()) }));
@@ -655,8 +678,8 @@ fn engine_ready() -> bool {
 }
 
 /// Ducky's Podman for this PC (`project_services::inspect_engine`'s command), with a deadline.
-// ponytail: on macOS Podman runs inside Lima (`limactl shell`), so the host auth file must sit
-// under a folder Lima mounts; app data under $HOME is, by Lima's default home mount.
+// On macOS Podman runs inside Lima (`limactl shell`): the auth file sits where Lima mounts
+// ([`auth_dir`]).
 fn podman_runner() -> Runner {
     Box::new(|args: &[String], timeout: Duration| {
         use std::io::Read as _;
@@ -761,6 +784,51 @@ mod tests {
     use std::sync::Arc;
 
     const CANARY: &str = "canary-s3cr3t-7f1d";
+
+    #[test]
+    fn the_auth_file_is_where_the_podman_that_reads_it_sees_it() {
+        use super::super::vm::engine::Os;
+        let data = Path::new("/u/Library/Application Support/UEFN-Ducky");
+        let sandboxes = data.join("sandboxes");
+        // macOS: Lima mounts only the sandboxes folder, at its own path, so the file's path in
+        // the VM is the one `--authfile` names. Its folder is never a chat's.
+        let mac = auth_dir(Os::MacOs, data, &sandboxes);
+        assert_eq!(mac, sandboxes.join(AUTH_IN_SANDBOXES));
+        assert!(!AUTH_IN_SANDBOXES.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'), "a dot name no sandbox list matches");
+        // Windows (a remote client reading the file on the PC) and Linux (the PC's Podman): app data.
+        for os in [Os::Windows, Os::Linux] {
+            assert_eq!(auth_dir(os, data, &sandboxes), data.join("sandbox").join("registry").join("auth"), "{os:?}");
+        }
+        // The pull names the file it wrote, at the path where it was written; gone afterwards.
+        let dir = std::env::temp_dir().join(format!("ducky-auth-{}", crate::api::uuid4())).join(AUTH_IN_SANDBOXES);
+        let (seen, file) = (Arc::new(Mutex::new(Vec::<String>::new())), Arc::new(Mutex::new(None)));
+        let (s, f) = (Arc::clone(&seen), Arc::clone(&file));
+        let client = PodmanClient::new(
+            dir.clone(),
+            Box::new(move |args: &[String], _| {
+                // The read-back after the pull (`image inspect`) names no auth file.
+                let Some(at) = args.iter().position(|a| a == "--authfile") else { return Ok((true, "sha256:abc linux/amd64".into(), String::new())) };
+                let path = args[at + 1].clone();
+                *f.lock().unwrap() = Some((Path::new(&path).is_file(), std::fs::read_to_string(&path).unwrap_or_default()));
+                s.lock().unwrap().push(path);
+                Ok((true, "sha256:abc linux/amd64".into(), String::new()))
+            }),
+            Box::new(|| true),
+        );
+        let r = Reference::parse("busybox");
+        client.manifest(&r, "linux/amd64", Some(&Secret::new(format!("u:{CANARY}")))).unwrap();
+        let path = seen.lock().unwrap()[0].clone();
+        assert!(Path::new(&path).starts_with(&dir), "{path}");
+        let (existed, body) = file.lock().unwrap().clone().unwrap();
+        assert!(existed && body.contains("auths"), "the file was there while Podman ran");
+        assert!(!Path::new(&path).exists(), "the file is removed after the pull");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
     const API: &str = "registry.example/team/api";
 
     #[test]
