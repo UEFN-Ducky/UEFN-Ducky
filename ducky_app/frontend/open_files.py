@@ -58,6 +58,14 @@ def outside_allowed(path: str | Path) -> bool:
         return _outside_key(path) in _opened_outside
 
 
+def require_opened(target: Path, encoded: str) -> Path:
+    """``target`` when the person opened it, so a phone or the website can't name
+    ``~/.ssh/id_rsa`` and read it; else the error Rust's panel gives."""
+    if not outside_allowed(target):
+        raise ValueError(f"{OUTSIDE_NOT_OPENED}: {encoded!r}")
+    return target
+
+
 def cli_open_paths(argv: list[str] | None = None) -> list[str]:
     """Absolute paths of existing files passed on the command line (not flags / bridge)."""
     args = list(sys.argv if argv is None else argv)
