@@ -20,6 +20,12 @@ pub const PIDS_LIMIT: u32 = 2048;
 /// How long `podman rm -f` may take after a run timed out.
 pub const CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
 pub const TIMED_OUT: &str = "command timed out";
+/// A run `sandbox_stop` (the person or the agent) ended.
+pub const STOPPED_BY_YOU: &str = "Stopped by you.";
+/// A run the engine reports `OOMKilled`: never exit 137 alone, which a plain kill gives too.
+pub const MEMORY_CAP: &str = "Stopped: container hit its memory cap.";
+/// Containers [`stop`] ended, so their run answers [`STOPPED_BY_YOU`].
+static STOPPED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 const MAX_NAME: usize = 255;
 
 /// `^[a-z0-9][a-z0-9._/:@-]{0,254}$`: a name never starts with `-`, so it can't be an option.
@@ -122,7 +128,8 @@ pub fn run_args(name: &str, chat: &str, caps: Caps, work: &Path, image_id: &str,
     // The folder as the machine sees it (on Windows under `/ducky/data`, never `/mnt/c/Users/…`).
     let on_pc = work.to_string_lossy().into_owned();
     let (label, mount) = (format!("ducky.chat={chat}"), format!("{}:/work", super::paths::machine_path(&on_pc).unwrap_or(on_pc)));
-    let mut args: Vec<String> = ["run", "--rm", "--name", name, "--label", label.as_str(), "--pull=never"].map(String::from).into();
+    // No `--rm`: an ended run is inspected (`OOMKilled`) before [`run_named`] removes it.
+    let mut args: Vec<String> = ["run", "--name", name, "--label", label.as_str(), "--pull=never"].map(String::from).into();
     args.extend(limit_flags(caps.level, caps.memory_mb, caps.cpus, PIDS_LIMIT));
     args.extend(["--security-opt", "no-new-privileges", "-v", mount.as_str(), "-w", "/work", image_id, "sh", "-c", command].map(String::from));
     args
@@ -203,8 +210,19 @@ pub fn run_named(engine: Option<&dyn Engine>, resolver: &dyn Resolver, req: &Req
         Ok(out) => {
             let mut output = String::from_utf8_lossy(&out.stdout).into_owned();
             output.push_str(&String::from_utf8_lossy(&out.stderr));
-            let error = (out.exit_code == 137 && req.caps.memory_mb > 0)
-                .then(|| "Stopped: container hit its memory cap.".into());
+            let stopped = {
+                let mut stopped = STOPPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let at = stopped.iter().position(|n| *n == name);
+                at.map(|at| stopped.remove(at)).is_some()
+            };
+            let error = if stopped {
+                Some(STOPPED_BY_YOU.to_string())
+            } else if out.exit_code == 137 && oom_killed(engine, req.owner, &name) {
+                Some(MEMORY_CAP.to_string())
+            } else {
+                None
+            };
+            remove(engine, req.owner, &name);
             Ok(Outcome { container: name, image_id: resolved.id, output, exit_code: Some(out.exit_code), error })
         }
         Err(VmError::TimedOut { .. }) => {
@@ -215,7 +233,21 @@ pub fn run_named(engine: Option<&dyn Engine>, resolver: &dyn Resolver, req: &Req
     }
 }
 
-/// `podman rm -f <name>`: a timed-out run's container never outlives it.
+/// Whether the engine says memory killed the ended container `name`.
+fn oom_killed(engine: &dyn Engine, owner: &OwnerKey, name: &str) -> bool {
+    let job = JobSpec { program: "podman".into(), args: super::exit::inspect_args(name), cwd: None, env: Vec::new(), timeout: CLEANUP_TIMEOUT };
+    let Ok(out) = engine.run(&OperationKey(format!("inspect-{name}")), owner, &job) else { return false };
+    let inspect = String::from_utf8_lossy(&out.stdout);
+    matches!(super::exit::why_it_ended(&super::exit::Seen { inspect: &inspect, ..Default::default() }), Some(super::exit::Ended::Cap { .. }))
+}
+
+/// `sandbox_stop` on a running image run: its answer says it was stopped, never a memory cap.
+pub fn stop(engine: &dyn Engine, owner: &OwnerKey, name: &str) {
+    STOPPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(name.to_string());
+    remove(engine, owner, name);
+}
+
+/// `podman rm -f <name>`: an ended or timed-out run's container never outlives it.
 pub fn remove(engine: &dyn Engine, owner: &OwnerKey, name: &str) {
     let job = JobSpec { program: "podman".into(), args: vec!["rm".into(), "-f".into(), name.into()], cwd: None, env: Vec::new(), timeout: CLEANUP_TIMEOUT };
     // ponytail: best effort; the inventory sweep (S6.17 reconcile) catches a container this misses.
@@ -339,13 +371,15 @@ pub(crate) mod tests {
         assert_eq!(out.exit_code, Some(0));
         assert_eq!(out.output, "x86_64\n");
         let jobs = engine.jobs();
-        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs.len(), 2, "the run, then its container is removed");
+        assert_eq!(jobs[1].args, ["rm", "-f", out.container.as_str()]);
         let args = &jobs[0].args;
         assert_eq!(jobs[0].program, "podman");
         assert_eq!(args.iter().filter(|a| *a == "-v").count(), 1);
         let mount = &args[args.iter().position(|a| a == "-v").unwrap() + 1];
         assert_eq!(mount, &format!("{}:/work", Path::new("/sandboxes/chat-1/work").display()));
-        for want in ["--rm", "--pull=never", "--memory=1024m", "--cpus=2", "--pids-limit=2048", "no-new-privileges", "ducky.chat=Chat-1_x"] {
+        assert!(!args.iter().any(|a| a == "--rm"), "kept until its end is read: {args:?}");
+        for want in ["--pull=never", "--memory=1024m", "--cpus=2", "--pids-limit=2048", "no-new-privileges", "ducky.chat=Chat-1_x"] {
             assert!(args.iter().any(|a| a.contains(want)), "{want} in {args:?}");
         }
         assert!(!args.iter().any(|a| a == "--privileged" || a == "--network" || a.contains("host")));
@@ -424,11 +458,40 @@ pub(crate) mod tests {
         let engine = super::super::FakeEngine::sleeping();
         let out = run(Some(&engine), &StoreInTheVm(&engine), &req(&owner(), "busybox", "echo hi")).unwrap();
         assert_eq!((out.exit_code, out.image_id.as_str()), (Some(0), "sha256:7"), "the pulled image is found, never 'offline'");
-        assert_eq!((engine.starts(), engine.executions()), (1, 1), "one wake, one run");
+        assert_eq!((engine.starts(), engine.executions()), (1, 2), "one wake, one run and its removal");
         // A machine that can't wake answers its own reason, and nothing is asked or run.
         let refused = super::super::FakeEngine::stale();
         let err = run(Some(&refused), &StoreInTheVm(&refused), &req(&owner(), "busybox", "echo hi")).unwrap_err();
         assert!(err.contains("out of date") && !err.contains("offline"), "{err}");
+    }
+
+    #[test]
+    fn exit_137_says_memory_cap_only_when_the_engine_says_oom_and_a_stop_says_so() {
+        let me = owner();
+        let killed = |oom: &'static str| {
+            Recorder::with(EngineState::Ready, move |job| match job.args[0].as_str() {
+                "run" => said(137, ""),
+                "container" => said(0, oom),
+                _ => said(0, ""),
+            })
+        };
+        let engine = killed("true 137\n");
+        let out = run(Some(&engine), &Registry::public(), &req(&me, "alpine", "hog")).unwrap();
+        assert_eq!(out.error.as_deref(), Some(MEMORY_CAP));
+        assert_eq!(engine.argvs()[1], super::super::exit::inspect_args(&out.container));
+
+        let engine = killed("false 137\n");
+        let out = run(Some(&engine), &Registry::public(), &req(&me, "alpine", "sleep 99")).unwrap();
+        assert_eq!((out.exit_code, out.error), (Some(137), None), "a plain kill is no memory cap");
+
+        // `sandbox_stop` ended it: no inspect, the answer names the stop.
+        let engine = killed("true 137\n");
+        let name = next_container_name(&me);
+        stop(&engine, &me, &name);
+        let out = run_named(Some(&engine), &Registry::public(), &req(&me, "alpine", "sleep 99"), name.clone()).unwrap();
+        assert_eq!(out.error.as_deref(), Some(STOPPED_BY_YOU));
+        assert!(!engine.argvs().iter().any(|a| a[0] == "container"), "{:?}", engine.argvs());
+        assert!(!STOPPED.lock().unwrap().contains(&name), "read once");
     }
 
     #[test]

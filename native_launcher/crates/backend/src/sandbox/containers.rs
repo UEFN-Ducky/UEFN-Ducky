@@ -99,8 +99,10 @@ pub fn reply(image: &str, result: Result<Outcome, String>) -> Value {
             let mut reply = json!({"ok": out.error.is_none(), "image": image, "image_id": out.image_id, "container": out.container,
                 "output": out.output, "exit_code": out.exit_code});
             if let Some(error) = out.error {
+                if error == run_image::TIMED_OUT {
+                    reply["hint"] = json!("It timed out, so its container was removed. A first pull counts against timeout_s: pass a longer one.");
+                }
                 reply["error"] = json!(error);
-                reply["hint"] = json!("It timed out, so its container was removed. A first pull counts against timeout_s: pass a longer one.");
             }
             reply
         }

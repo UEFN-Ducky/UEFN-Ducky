@@ -146,7 +146,9 @@ pub fn image_remove(inv: &Inventory, engine: Option<&dyn Engine>, owner: &OwnerK
         return fail("in_use", format!("{} is shared by several names: remove those first.", image.name));
     }
     let names = super::inventory::image_names(image);
-    let services = inv.snapshot("service").map(|s| s.rows).unwrap_or_default();
+    // Every container as the engine has it now (services and `sandbox_run` image runs alike):
+    // a cached listing missed a run started since, and a refused name left the others half gone.
+    let services = inv.refresh("service").or_else(|| inv.snapshot("service")).map(|s| s.rows).unwrap_or_default();
     let users: Vec<&str> = services
         .iter()
         .filter(|r| {
@@ -166,7 +168,10 @@ pub fn image_remove(inv: &Inventory, engine: Option<&dyn Engine>, owner: &OwnerK
     // the last one takes the image with it.
     let jobs: Vec<JobSpec> = if names.len() > 1 { names.iter().map(|name| rmi_job(name)).collect() } else { vec![rmi_job(&image.id)] };
     let done = ready(engine).and_then(|engine| jobs.iter().enumerate().try_for_each(|(i, job)| exec(engine, owner, op, i, job).map(|_| ())));
-    inv.invalidate(Some("image"));
+    // The Images page reads the engine again now, not a listing marked stale.
+    if inv.refresh("image").is_none() {
+        inv.invalidate(Some("image"));
+    }
     match done {
         Ok(()) => json!({"ok": true, "id": image.id, "name": image.name, "removed": true}),
         // ponytail: the engine's own words stay out of the answer; the tab shows this sentence.
@@ -396,6 +401,38 @@ mod tests {
         let said = out["error"].as_str().unwrap();
         assert_eq!(out["ok"], false);
         assert!(said.starts_with("Ducky's Linux VM did not remove docker.io/library/alpine:latest") && !said.contains("Error:"), "a plain reason, never the engine's text: {said}");
+    }
+
+    #[test]
+    fn an_image_run_started_since_the_listing_keeps_the_image_and_is_named() {
+        let (inv, probe, _) = setup(EngineState::Ready, 0);
+        let pulled = r#"[{"Id":"a7","Names":["docker.io/library/alpine:latest","docker.io/library/alpine@sha256:1f2e"],"Size":1,"Labels":{}}]"#;
+        *probe.rows.lock().unwrap() = parse_images(pulled).unwrap();
+        inv.refresh("service");
+        inv.refresh("image");
+        // `sandbox_run(image=…, background=true)` started after both listings.
+        probe.rows.lock().unwrap().push(Row {
+            id: "c9".into(),
+            kind: "service".into(),
+            name: "ducky-chat-a-run-3".into(),
+            owner_chat: "chat-a".into(),
+            state: "running".into(),
+            detail: json!({"image": "docker.io/library/alpine@sha256:1f2e"}).to_string(),
+        });
+        let engine = rec("chat-a");
+        let owner = OwnerKey::new("chat-a", "box");
+        let out = image_remove(&inv, Some(&engine), &owner, &click(), "a7", false, &op());
+        assert_eq!(out["error"], "In use by ducky-chat-a-run-3: remove those first.", "{out}");
+        assert!(engine.jobs.lock().unwrap().is_empty(), "a refusal removes no name");
+
+        // The run ended and the engine no longer has the image: both names go, and the
+        // Images page is read again, not left stale.
+        probe.rows.lock().unwrap().clear();
+        let out = image_remove(&inv, Some(&engine), &owner, &click(), "a7", false, &op());
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(engine.jobs.lock().unwrap().len(), 2);
+        let listed = inv.snapshot("image").unwrap();
+        assert!(!listed.stale && listed.rows.is_empty(), "the removed image is gone from a fresh listing");
     }
 
     #[test]

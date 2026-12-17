@@ -834,6 +834,10 @@ async fn image_run(api: &Arc<Api>, conv_id: &str, args: &Fields) -> Result<Value
             if let Ok(dir) = paths::sandbox_dir(&conv, false) {
                 paths::record(&dir, "stopped", json!({"name": sid, "session_id": sid, "exit_code": 137, "reason": reason}));
             }
+        }
+        // A limit event only for a run the engine reported OOM-killed, never for a stop asked for.
+        if result["error"] == vm::run_image::MEMORY_CAP {
+            let reason = vm::run_image::MEMORY_CAP;
             events::store().append(
                 &conv,
                 &conv,
@@ -883,7 +887,7 @@ pub(crate) async fn stop_background(api: &Arc<Api>, conv_id: &str, session_id: &
         let name = container.clone();
         let _ = blocking(move || {
             if let Some(engine) = vm::production() {
-                vm::run_image::remove(engine.as_ref(), &owner, &name);
+                vm::run_image::stop(engine.as_ref(), &owner, &name);
             }
         })
         .await;
