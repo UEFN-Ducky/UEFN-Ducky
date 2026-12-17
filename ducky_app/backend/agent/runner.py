@@ -749,6 +749,9 @@ class AgentRunner:
                     )
                 )
                 continue
+            if role != "user":
+                # Error rows and notices are Ducky's own: never replayed as the person's words.
+                continue
             out.append(
                 ProviderMessage(
                     role="user",

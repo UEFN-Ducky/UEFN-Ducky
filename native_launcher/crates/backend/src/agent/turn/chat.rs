@@ -20,6 +20,7 @@ use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
 
 use super::evidence;
+use super::history::clear_last_interrupt;
 use crate::agent::cli::tick_claim;
 use super::guards::{self, TurnGuards};
 use super::prompt::{assemble_system_prompt, system_prompt_parts, Platform, PromptInputs};
@@ -70,29 +71,6 @@ fn crash_row(partial: Option<&Value>, error: &str, tools_run: usize, written: &B
         row.insert("content".into(), json!(if prior.is_empty() { line } else { format!("{prior}\n\n{line}") }));
     }
     Value::Object(row)
-}
-
-/// `clear_last_interrupt`: the interrupted reply loses its `incomplete` / `error` marks and
-/// keeps its partial text; an empty one, or an error row, goes, so a resume does not feed
-/// the model a blank assistant. True when the chat changed.
-fn clear_last_interrupt(messages: &mut Vec<Value>) -> bool {
-    let (error_row, empty) = {
-        let Some(last) = messages.last().and_then(Value::as_object) else { return false };
-        let error_row = last.get("role").is_some_and(|r| r == "error");
-        if !(last.get("incomplete").is_some_and(truthy) || error_row) {
-            return false;
-        }
-        let said = |k: &str| last.get(k).filter(|v| truthy(v)).map(pystr).unwrap_or_default();
-        let content = Some(said("content")).filter(|c| !c.is_empty()).unwrap_or_else(|| said("text"));
-        (error_row, content.trim().is_empty() && said("thinking").trim().is_empty() && !last.get("blocks").is_some_and(truthy))
-    };
-    if empty || error_row {
-        messages.pop();
-    } else if let Some(last) = messages.last_mut().and_then(Value::as_object_mut) {
-        last.remove("incomplete");
-        last.remove("error");
-    }
-    true
 }
 
 /// `last_user_payload`'s text: the person's last message, the one a resume goes on from.

@@ -143,11 +143,13 @@ pub fn to_provider(messages: &[Value], stub_tools: &[&str], fmt: Fmt) -> Vec<Pro
                 let id = message.get("tool_call_id").map(pystr).unwrap_or_default();
                 out.push(ProviderMessage::tool(&id, content));
             }
-            _ => {
+            "user" => {
                 let content = message.get("content").filter(|v| truthy(v)).or_else(|| message.get("text")).filter(|v| truthy(v)).map(pystr).unwrap_or_default();
                 let attachments = message.get("attachments").and_then(Value::as_array).cloned().unwrap_or_default();
                 out.push(ProviderMessage { attachments, ..ProviderMessage::new("user", content) });
             }
+            // Error rows and notices are Ducky's own: never replayed as the person's words.
+            _ => {}
         }
     }
     out
@@ -190,6 +192,14 @@ pub fn last_user_payload(messages: &[Value]) -> Option<(String, Value, Vec<Value
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn error_rows_are_not_sent_as_the_persons_words() {
+        let history = vec![json!({"role": "user", "content": "hi"}), json!({"role": "error", "content": "BOOM 529"}), json!({"content": "no role is the person"})];
+        let sent = to_provider(&history, &[], Fmt::Json);
+        assert_eq!(sent.len(), 2);
+        assert!(sent.iter().all(|m| m.role == "user" && !m.content.contains("BOOM")));
+    }
 
     #[test]
     fn a_saved_turn_replays_as_calls_then_the_reply() {
