@@ -1,5 +1,6 @@
 """HTTP surface: GET health, POST command."""
 
+import hmac
 import json
 import os
 import sys
@@ -36,6 +37,36 @@ def request_trusted(headers: Any, *, post: bool) -> bool:
     if name not in _LOOPBACK_HOSTS:
         return False
     return not post or (headers.get(LISTENER_HEADER) or "").strip() == "1"
+
+
+# The launcher's local secret (``server::SECRET_HEADER``). The header above keeps browsers
+# out; this keeps out a local program Ducky didn't start (a walled sandbox that can reach
+# loopback but can't read Ducky's data folder).
+SECRET_HEADER = "X-Ducky-Local-Secret"
+
+
+def _secret_file() -> str:
+    """``<app data>/run/local_secret`` (``server::local_secret_path``); tests point it elsewhere."""
+    override = os.environ.get("UEFN_DUCKY_LOCAL_SECRET_FILE")
+    if override:
+        return override
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "UEFN-Ducky", "run", "local_secret")
+
+
+def secret_ok(headers: Any) -> bool:
+    """A POST carries the running Ducky's secret, read each time (a relaunch writes a new one).
+    ponytail: no secret file (a Ducky older than this listener) lets it through on the header
+    rule alone, so an update never locks Ducky out of its own editor."""
+    try:
+        with open(_secret_file(), encoding="utf-8") as f:
+            secret = f.read().strip()
+    except OSError:
+        secret = ""
+    if not secret:
+        return True
+    given = (headers.get(SECRET_HEADER) or "").strip()
+    return hmac.compare_digest(given.encode("utf-8"), secret.encode("utf-8"))
 
 
 def _is_client_disconnect(exc: BaseException) -> bool:
@@ -161,7 +192,7 @@ class MCPRequestHandler(BaseHTTPRequestHandler):
         self._send_json(200, body)
 
     def do_POST(self) -> None:
-        if not request_trusted(self.headers, post=True):
+        if not request_trusted(self.headers, post=True) or not secret_ok(self.headers):
             self._refuse()
             return
         # Many agents' retries open a thread each: past the cap, back off at once.

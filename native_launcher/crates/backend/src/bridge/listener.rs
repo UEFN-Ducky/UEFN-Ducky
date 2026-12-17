@@ -209,6 +209,8 @@ impl Listener {
             if let Some(version) = std::env::var("UEFN_DUCKY_APP_VERSION").ok().filter(|v| !v.trim().is_empty()) {
                 req = req.header("X-Ducky-Version", version.trim().to_string());
             }
+            // The listener runs code in UEFN only for a caller holding this run's secret.
+            req = crate::send_secret(req);
             let sent = async {
                 let resp = req.send().await?;
                 let status = resp.status().as_u16();

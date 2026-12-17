@@ -134,6 +134,23 @@ def test_a_second_listener_cannot_take_the_same_port(runtime, monkeypatch):
         rt._find_free_port()
 
 
+def test_with_a_secret_file_a_post_must_carry_it(runtime, tmp_path, monkeypatch):
+    from listener.http import SECRET_HEADER, secret_ok
+
+    port = runtime
+    assert secret_ok({})  # no secret file: an older Ducky, the header rule alone
+    secret = tmp_path / "local_secret"
+    secret.write_text("abc123\n", encoding="utf-8")
+    monkeypatch.setenv("UEFN_DUCKY_LOCAL_SECRET_FILE", str(secret))
+    assert not secret_ok({})
+    assert not secret_ok({SECRET_HEADER: "wrong"})
+    assert secret_ok({SECRET_HEADER: "abc123"})
+    trusted = {"Content-Type": "application/json", "X-Ducky-Listener": "1"}
+    assert _status(port, "POST", trusted) == 403
+    secret.write_text("def456", encoding="utf-8")  # a relaunch writes a new one
+    assert not secret_ok({SECRET_HEADER: "abc123"})
+
+
 def _raw_post(port: int, body: bytes, length: str) -> int:
     with socket.create_connection(("127.0.0.1", port), timeout=3) as s:
         head = (

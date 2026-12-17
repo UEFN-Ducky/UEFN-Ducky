@@ -190,8 +190,10 @@ def _uefn_closed() -> bool:
 
 def _listener_headers(**extra: str) -> dict[str, str]:
     from backend.bridge import bridge_version
+    from backend.uefn_plugins.plugin_host.events import local_secret_headers
 
-    headers = {"X-Ducky-Client": client_tag(), **extra}
+    # The listener runs code in UEFN only for a caller holding this run's secret.
+    headers = {"X-Ducky-Client": client_tag(), **local_secret_headers(), **extra}
     version = bridge_version.own_version()
     if version:
         headers["X-Ducky-Version"] = version
