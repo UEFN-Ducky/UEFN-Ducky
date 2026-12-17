@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import functools
 import json
 import logging
@@ -45,6 +46,10 @@ class _EpicDeadline(Exception):
     def __init__(self, limit: float, done: int = 0, steps: int = 1) -> None:
         super().__init__(limit)
         self.limit, self.done, self.steps = limit, done, steps
+
+
+# The Epic probe call_tool made for this call, read by _ensure_session (None: probe there).
+_EPIC_PROBE: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar("epic_probe", default=None)
 
 
 def _mark_where(word: str) -> None:
@@ -370,18 +375,17 @@ class PluginClientPool:
     def _clear_http_fail(self, plugin_id: str) -> None:
         self._failed_until.pop(plugin_id, None)
 
-    async def _ensure_session(self, conn: PluginConnection, epic: dict[str, Any] | None = None) -> OwnedSession:
-        """``epic``: the probe the caller already made (call_tool), so one call probes once."""
+    async def _ensure_session(self, conn: PluginConnection) -> OwnedSession:
         async with conn.lock:
             if self._closing or conn.retired:
                 raise RuntimeError("plugin pool is shutting down")
             from backend.mcp_plugins.epic import EPIC_MCP_SERVER_ID, probe_epic_mcp
 
-            # Epic's MCP lives on UEFN's port or Unreal Editor's: follow the one the probe picked.
-            if conn.plugin_id != EPIC_MCP_SERVER_ID:
-                epic = {}
-            elif epic is None:
-                epic = await asyncio.to_thread(probe_epic_mcp)
+            # Epic's MCP lives on UEFN's port or Unreal Editor's: follow the one the probe picked
+            # (the probe call_tool already made for this call, so one call probes once).
+            epic: dict[str, Any] = {}
+            if conn.plugin_id == EPIC_MCP_SERVER_ID:
+                epic = _EPIC_PROBE.get() or await asyncio.to_thread(probe_epic_mcp)
             epic_url = str(epic.get("epic_mcp_url") or "")
             if (
                 conn.session is not None and conn.owner is not None and conn.owner.alive
@@ -747,7 +751,11 @@ class PluginClientPool:
         _mark_where("connect")
         try:
             conn = await self._get_or_create(plugin_id)
-            session = await self._ensure_session(conn, epic)
+            probe_token = _EPIC_PROBE.set(epic)
+            try:
+                session = await self._ensure_session(conn)
+            finally:
+                _EPIC_PROBE.reset(probe_token)
             conn.last_used = time.time()  # before any await, so the idle sweep cannot close it now
         except Exception as e:
             detail = str(e).strip() or type(e).__name__

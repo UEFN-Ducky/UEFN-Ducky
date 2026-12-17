@@ -65,6 +65,10 @@ def posix_full_path(path: str) -> str:
     return p if top and os.path.isdir("/" + top) else ""
 
 
+# ``journal.rs`` ``TOO_LARGE``: a revert whose earlier text was never stored.
+TOO_LARGE = "too large to keep (or not UTF-8 text): this file's earlier text was not stored"
+
+
 def content_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:HASH_HEX_CHARS]
 

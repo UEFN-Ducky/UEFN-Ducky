@@ -282,7 +282,6 @@ def run_message_and_wait(
     return result
 
 
-@_with_admission
 def _another_run(conv_id: str, run_id: str) -> bool:
     """True when this process knows the chat now runs a different turn than ``run_id``:
     a timeout must never cancel a turn its caller didn't start."""
@@ -293,6 +292,7 @@ def _another_run(conv_id: str, run_id: str) -> bool:
     return bool(run_id and current and current != run_id)
 
 
+@_with_admission
 def run_message(
     conv_id: str,
     user_text: str,

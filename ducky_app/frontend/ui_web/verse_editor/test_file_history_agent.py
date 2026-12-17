@@ -115,6 +115,7 @@ def test_urc_commit_says_its_message_is_not_passed_and_a_hang_is_an_error(monkey
 
     svc = cli_service.UrcCliService()
     svc._urc_path, svc._project_root = "urc.exe", "C:/island"  # noqa: SLF001
+    real_run_urc = cli_service._run_urc  # noqa: SLF001
     monkeypatch.setattr(cli_service, "_run_urc", lambda *a, **k: "")
     out = svc.commit("Fix the doors")
     assert out["ok"] and "Fix the doors" not in out["message"] and "can't take the message" in out["message"]
@@ -124,4 +125,4 @@ def test_urc_commit_says_its_message_is_not_passed_and_a_hang_is_an_error(monkey
 
     monkeypatch.setattr(cli_service.subprocess, "run", hang)
     with pytest.raises(RuntimeError, match="did not answer"):
-        cli_service._run_urc(cli_service.Path("urc.exe"), cli_service.Path("."), ["project", "status"], timeout=1)  # noqa: SLF001
+        real_run_urc(cli_service.Path("urc.exe"), cli_service.Path("."), ["project", "status"], timeout=1)

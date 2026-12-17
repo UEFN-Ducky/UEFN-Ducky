@@ -176,9 +176,9 @@ def _hold_for_model(conv: Any, text: str, mode: str, attachments: list[dict[str,
             "parent": parent or "", "started_by": started_by}
     with _held_lock:
         held = _held_messages.setdefault(conv.id, [])
-        # Every send is kept, the same text twice too ("yes", "continue"): dropping one
-        # silently lost a real message. ponytail: the oldest past _HELD_MAX still goes.
-        held.append(item)
+        # One copy of each text: a send delivered again while the chat waits is the same send.
+        if not any(h["text"] == text for h in held):
+            held.append(item)
         del held[:-_HELD_MAX]
         count = len(held)
     push({"type": "model_needed", "conv_id": conv.id, "held": count, "text": why})

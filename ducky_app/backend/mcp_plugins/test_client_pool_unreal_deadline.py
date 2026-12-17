@@ -31,8 +31,8 @@ def test_a_hung_unreal_editor_call_ends_at_its_deadline(monkeypatch) -> None:
     async def get_or_create(_pid):
         return conn
 
-    async def ensure(_conn, probe=None):
-        seen["probe"] = probe
+    async def ensure(_conn):
+        seen["probe"] = client_pool._EPIC_PROBE.get()
         return Hung()
 
     monkeypatch.setattr(pool, "_get_or_create", get_or_create)

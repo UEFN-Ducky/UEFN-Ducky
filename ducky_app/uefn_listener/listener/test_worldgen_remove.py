@@ -18,7 +18,12 @@ def worldgen(monkeypatch):
     listener.__path__ = []
     stubs = {name: types.ModuleType(name) for name in (
         "listener.lookup", "listener.dispatch", "listener.island_placeable",
-        "listener.project_paths", "listener.serialize")}
+        "listener.project_paths", "listener.serialize", "listener.registry",
+        "listener.registry.landscape_heightmap")}
+    stubs["listener.registry"].__path__ = []
+    heightmap = stubs["listener.registry.landscape_heightmap"]
+    for name in ("landscape_create", "landscape_get_info", "landscape_list", "landscape_rename", "landscape_sculpt"):
+        setattr(heightmap, name, lambda *a, **k: None)
     stubs["listener.dispatch"].register = lambda _name: (lambda fn: fn)
     ip = stubs["listener.island_placeable"]
     ip.FOLIAGE_SOURCE_FOLDERS = ()

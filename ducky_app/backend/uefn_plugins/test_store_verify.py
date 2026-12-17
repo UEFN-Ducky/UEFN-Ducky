@@ -100,7 +100,8 @@ def test_a_panel_install_is_local_whatever_it_claims(signed_store, monkeypatch) 
     assert out.get("ok"), out
     manifest = json.loads((store.plugin_dir("claimdemo") / "plugin.json").read_text(encoding="utf-8"))
     assert manifest["source"] == "local"
-    assert "claimdemo" not in store.get_enabled_plugin_ids(), "a sideload waits for the person to enable it"
+    # A sideload waits for the person: turning it on asks for their trust first.
+    assert store.set_uefn_plugin_enabled("claimdemo", True).get("needs_trust") is True
 
 
 def test_a_member_that_could_leave_its_folder_is_never_unpacked() -> None:

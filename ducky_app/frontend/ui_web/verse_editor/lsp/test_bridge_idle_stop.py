@@ -49,7 +49,8 @@ def test_a_client_that_leaves_starts_the_idle_stop(monkeypatch) -> None:
     b._proc = proc
     b._spawn_bridge_listener(proc)
     client = socket.create_connection(("127.0.0.1", b._port), timeout=5)
-    client.sendall(b"GET / HTTP/1.1\r\nSec-WebSocket-Key: abc\r\n\r\n")
+    # The editor connects with the ws_url Ducky handed it, token included.
+    client.sendall(f"GET /?t={b._ws_token} HTTP/1.1\r\nSec-WebSocket-Key: abc\r\n\r\n".encode())
     assert client.recv(4096).startswith(b"HTTP/1.1 101")
     client.close()  # the editor tab closed; proc.stdin is None, so the loop ends here too
     deadline = time.monotonic() + 5
