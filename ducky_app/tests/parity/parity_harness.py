@@ -328,7 +328,9 @@ class RustBackend:
         self.proc = subprocess.Popen([str(exe)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                                      encoding="utf-8", errors="replace", cwd=_REPO / "ducky_app")
         assert self.proc.stdout is not None
-        self.origin = json.loads(self.proc.stdout.readline())["origin"]
+        hello = json.loads(self.proc.stdout.readline())
+        # a test backend never publishes /mcp: its hello hands over the token /mcp asks for
+        self.origin, self.mcp_token = hello["origin"], hello.get("mcp_token", "")
         # Kept-alive connections. urllib opened one per call and closed it, and the backend's
         # side of each sat in TIME_WAIT: thousands a parity run, until Windows refused a new
         # loopback connect with WinError 10048 (Dec 2026, a run beside an Android build).

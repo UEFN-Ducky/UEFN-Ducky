@@ -155,11 +155,13 @@ class HttpClient:
 
     def __init__(self, backend: RustBackend) -> None:
         self.url = backend.origin + "/mcp"
+        self.token = backend.mcp_token
         self.session = ""
         self.pool = ThreadPoolExecutor(8)
 
     def _post(self, msg: dict[str, Any]) -> dict[str, Any] | None:
-        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+                   "X-Ducky-Mcp-Token": self.token}
         if self.session:
             headers["Mcp-Session-Id"] = self.session
         req = urllib.request.Request(self.url, data=json.dumps({"jsonrpc": "2.0", **msg}).encode(), headers=headers)

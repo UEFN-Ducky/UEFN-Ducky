@@ -51,9 +51,7 @@ class Agent:
 
     def __init__(self, backend: RustBackend, identity: dict[str, Any], token: str = "") -> None:
         self.url = backend.origin + "/mcp"
-        self.headers = {"X-Ducky-Identity": json.dumps(identity)}
-        if token:
-            self.headers["X-Ducky-Mcp-Token"] = token
+        self.headers = {"X-Ducky-Identity": json.dumps(identity), "X-Ducky-Mcp-Token": token or backend.mcp_token}
         status, answer, self.sid = _post(self.url, INIT, self.headers)
         assert status == 200 and answer and "result" in answer, answer
 
