@@ -2,10 +2,10 @@
 //! has the crash row): one automatic Continue 60 s after a service hiccup, and the switch to
 //! Claude Code when the Ducky AI plan limit is hit.
 //!
-//! Both end in a resumed turn, which the turn starter runs (Hand-off: the `send_message` /
-//! resume owner — after [`AUTO_RESUME_DELAY_S`], resume when [`still_due`] holds; on a plan
-//! limit, apply [`quota_fallback`] to the chat, push [`QUOTA_SWITCHED`] and resume, or push
-//! [`QUOTA_NO_FALLBACK`] when Claude Code is not ready).
+//! Both end in a resumed turn: `agent/turn/chat.rs` resumes after [`AUTO_RESUME_DELAY_S`]
+//! when [`still_due`] holds, and on a plan limit applies [`quota_fallback`], pushes
+//! [`QUOTA_SWITCHED`] and resumes, or pushes [`QUOTA_NO_FALLBACK`] when Claude Code is not
+//! ready ([`fallback_ready`]).
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -59,6 +59,13 @@ pub fn quota_fallback(chat: &mut Map<String, Value>) {
     chat.insert("provider".into(), json!(""));
 }
 
+/// `_continue_on_claude_code`'s check, on this PC's last saved detect answers: Claude Code
+/// is enabled, found and not signed out.
+pub fn fallback_ready(detect: &Value) -> bool {
+    let ready = |a: &Value| a["id"] == QUOTA_FALLBACK_AGENT && a["enabled"] != false && a["available"] == true && a["logged_in"] != false;
+    detect["agents"].as_array().is_some_and(|agents| agents.iter().any(ready))
+}
+
 /// The parity probe: `steps` (`{conv, at}`) through a fresh gate.
 pub fn replay(steps: &Value) -> Vec<bool> {
     let mut gate = Resumes::default();
@@ -76,5 +83,18 @@ mod tests {
         assert!(still_due(&json!({"messages": [{"incomplete": true, "error": "busy"}]}), "busy"));
         assert!(!still_due(&json!({"messages": [{"incomplete": true, "error": "busy"}, {"role": "user"}]}), "busy"));
         assert!(is_transient("503 Service Unavailable"));
+    }
+
+    #[test]
+    fn the_quota_fallback_needs_claude_code_ready() {
+        let detect = |row: Value| json!({"agents": [{"id": "ducky", "available": true}, row]});
+        assert!(fallback_ready(&detect(json!({"id": "claude_code", "enabled": true, "available": true, "logged_in": true}))));
+        assert!(!fallback_ready(&detect(json!({"id": "claude_code", "enabled": true, "available": true, "logged_in": false}))));
+        assert!(!fallback_ready(&detect(json!({"id": "claude_code", "enabled": false, "available": true}))));
+        assert!(!fallback_ready(&detect(json!({"id": "claude_code", "available": false}))));
+        assert!(!fallback_ready(&Value::Null));
+        let mut chat = Map::new();
+        quota_fallback(&mut chat);
+        assert_eq!((&chat["coding_agent"], &chat["model"]), (&json!(QUOTA_FALLBACK_AGENT), &json!(QUOTA_FALLBACK_MODEL)));
     }
 }

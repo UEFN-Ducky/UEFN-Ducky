@@ -977,13 +977,16 @@ def _run_coding_agent_message(
     apply_workspace_env(settings.uefn_project_root)
     cfg = coding_agent_cfg(settings, agent_id)
     if not cfg.get("enabled", True):
-        push({"type": "error", "text": f"{adapter.label} is disabled in Settings → LLMs", "conv_id": conv.id})
+        error = f"{adapter.label} is disabled in Settings → LLMs"
+        push({"type": "error", "text": error, "conv_id": conv.id, "run_id": run_id})
+        push({"type": "agent_stopped", "reason": "error", "detail": error, "conv_id": conv.id, "run_id": run_id})
         return {"ok": False, "error": "disabled"}
 
     stall.set_step(f"finding {adapter.label}")
     info = adapter.detect(settings)
     if not info.available:
-        push({"type": "error", "text": info.status, "conv_id": conv.id})
+        push({"type": "error", "text": info.status, "conv_id": conv.id, "run_id": run_id})
+        push({"type": "agent_stopped", "reason": "error", "detail": info.status, "conv_id": conv.id, "run_id": run_id})
         return {"ok": False, "error": info.status}
 
     rid = run_id or str(uuid.uuid4())

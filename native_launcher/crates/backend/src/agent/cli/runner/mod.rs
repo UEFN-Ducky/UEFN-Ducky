@@ -241,13 +241,16 @@ async fn run_turn(
         }
     };
     if setup.cfg.get("enabled").is_some_and(|on| !truthy(on)) {
-        push(json!({"type": "error", "text": format!("{label} is disabled in Settings → LLMs"), "conv_id": conv_id}));
+        let error = format!("{label} is disabled in Settings → LLMs");
+        push(json!({"type": "error", "text": error, "conv_id": conv_id, "run_id": rid}));
+        push(json!({"type": "agent_stopped", "reason": "error", "detail": error, "conv_id": conv_id, "run_id": rid}));
         return done(json!({"ok": false, "error": "disabled"}));
     }
     stall.set_step(&format!("finding {label}"), true);
     let (available, status) = adapter.detect().await;
     if !available {
-        push(json!({"type": "error", "text": status, "conv_id": conv_id}));
+        push(json!({"type": "error", "text": status, "conv_id": conv_id, "run_id": rid}));
+        push(json!({"type": "agent_stopped", "reason": "error", "detail": status, "conv_id": conv_id, "run_id": rid}));
         return done(json!({"ok": false, "error": status}));
     }
 
@@ -575,4 +578,24 @@ pub async fn probe(api: &Arc<Api>, body: &Value) -> Value {
     let launch = adapter.and_then(|a| a.seen.into_inner().unwrap_or_else(PoisonError::into_inner));
     let pushes = pushes.lock().unwrap_or_else(PoisonError::into_inner).clone();
     json!({"ok": true, "answer": turn.answer, "message": turn.message, "pushes": pushes, "conv": conv, "launch": launch})
+}
+
+#[cfg(test)]
+mod early_return_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn every_early_return_says_the_agent_stopped() {
+        let dir = std::env::temp_dir().join(format!("ducky-cli-early-{}", crate::api::uuid4()));
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), std::collections::HashMap::new());
+        let request = json!({"agent": "claude_code", "text": "hi", "run_id": "r1"});
+        for (cfg, script) in [(json!({"enabled": false}), json!({"label": "Claude Code"})), (json!({}), json!({"label": "Claude Code", "available": false, "status": "not found"}))] {
+            let body = json!({"conv": {"id": "c1"}, "request": request, "setup": {"cfg": cfg}, "script": script});
+            let out = probe(&api, &body).await;
+            let kinds: Vec<&str> = out["pushes"].as_array().unwrap().iter().filter_map(|p| p["type"].as_str()).collect();
+            assert_eq!(kinds, ["error", "agent_stopped"], "{out}");
+            assert_eq!(out["pushes"][1]["run_id"], "r1");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

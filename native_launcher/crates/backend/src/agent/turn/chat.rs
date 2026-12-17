@@ -335,6 +335,32 @@ fn schedule_resume(api: &Api, conv_id: &str, error: &str, tools_run: usize, mode
     true
 }
 
+/// `_continue_on_claude_code`: the Ducky AI plan limit carries the chat on with Claude Code
+/// (Opus 5.5) when this PC's last detect found it ready; else the chat hears why it stops.
+fn continue_on_claude_code(api: &Api, conv_id: &str, mode: &str) {
+    use crate::panel_chats::errors;
+    let Some(api) = api.handle() else { return };
+    let (conv_id, mode) = (conv_id.to_string(), if mode == "plan" { "plan" } else { "agent" });
+    tokio::spawn(async move {
+        let detect = tokio::task::spawn_blocking(|| crate::agent::cli::agents::read_saved_detect(&crate::app_data_dir())).await.ok().flatten();
+        if !detect.is_some_and(|d| errors::fallback_ready(&d)) {
+            api.publish(vec![json!({"type": "error", "text": errors::QUOTA_NO_FALLBACK, "conv_id": conv_id})]);
+            return;
+        }
+        let doc = match (api.repos.chats().await, api.repos.who().await) {
+            (Ok(chats), Ok(who)) => chats.conv_get(who, conv_id.clone(), None, false).await.ok().flatten(),
+            _ => None,
+        };
+        let Some(Value::Object(mut doc)) = doc else { return };
+        errors::quota_fallback(&mut doc);
+        if super::chat_tools::save_doc(&api, doc, None, true).await.is_err() {
+            return;
+        }
+        api.publish(vec![json!({"type": "status", "text": errors::QUOTA_SWITCHED, "conv_id": conv_id})]);
+        let _ = crate::workflows::services::method(&api, "continue_interrupted", json!({"conv_id": conv_id, "mode": mode})).await;
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn turn_body(
     api: &Api,
@@ -457,6 +483,9 @@ async fn turn_body(
                     };
                     crate::app_services::agent_crash_log::record_crash(api, crash).await;
                     let auto = schedule_resume(api, conv_id, error, watch.tools_run, mode);
+                    if crate::agent::providers::wrapper::is_plan_limit(error) {
+                        continue_on_claude_code(api, conv_id, mode);
+                    }
                     Some(crash_row(event.partial_message.as_ref(), error, watch.tools_run, &watch.writes.written, auto))
                 }
                 "usage_step" => {
