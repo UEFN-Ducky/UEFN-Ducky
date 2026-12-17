@@ -121,6 +121,19 @@ def test_a_command_during_a_reload_is_refused_until_the_swap(runtime):
     assert not unreal._mcp_in_flight
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="SO_REUSEADDR only shares a listening port on Windows")
+def test_a_second_listener_cannot_take_the_same_port(runtime, monkeypatch):
+    import listener.runtime as rt
+    from listener.http import MCPHTTPServer, MCPRequestHandler
+
+    port = runtime
+    with pytest.raises(OSError):
+        MCPHTTPServer(("127.0.0.1", port), MCPRequestHandler)
+    monkeypatch.setattr(rt, "listener_bind_port_range", lambda: (port, port))
+    with pytest.raises(RuntimeError, match="No free port"):
+        rt._find_free_port()
+
+
 def test_server_refuses_untrusted_requests(runtime):
     port = runtime
     assert _status(port, "GET", {}) == 200

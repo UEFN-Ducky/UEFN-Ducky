@@ -53,10 +53,12 @@ def _find_free_port() -> int:
     lo, hi = listener_bind_port_range()
     for port in range(lo, hi + 1):
         try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            s.bind(("127.0.0.1", port))
-            s.close()
+            # The same bind rules as the server (MCPHTTPServer.allow_reuse_address): on
+            # Windows a port another UEFN listens on must read busy here.
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                if MCPHTTPServer.allow_reuse_address:
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s.bind(("127.0.0.1", port))
             return port
         except OSError:
             continue
@@ -105,7 +107,6 @@ def start_listener(port: int = 0, show_status: bool = True) -> int:
     # remains the single main-thread serialization point, which is correct.
     server = MCPHTTPServer(("127.0.0.1", port), MCPRequestHandler)
     server.daemon_threads = True
-    server.allow_reuse_address = True
     unreal._mcp_server = server
     unreal._mcp_bound_port = port
 

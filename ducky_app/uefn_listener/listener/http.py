@@ -1,6 +1,7 @@
 """HTTP surface: GET health, POST command."""
 
 import json
+import os
 import sys
 import threading
 import time
@@ -68,6 +69,11 @@ def _busy_payload(retry_ms: int | None = None) -> bytes:
 
 class MCPHTTPServer(ThreadingHTTPServer):
     """Suppress WinError 10053 noise when reload_listener shuts down mid-request."""
+
+    # On Windows SO_REUSEADDR lets a second UEFN bind a port another one already listens on,
+    # and connections then reach either island. Elsewhere it only allows rebinding a port
+    # whose old connections sit in TIME_WAIT, which a reload needs.
+    allow_reuse_address = os.name != "nt"
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         if _is_client_disconnect(sys.exc_info()[1]):
