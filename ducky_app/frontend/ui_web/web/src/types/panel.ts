@@ -1523,6 +1523,8 @@ export interface SandboxRoute {
   tab: SandboxTabId;
   view: SandboxView;
   row_id?: string;
+  /** The detail tab to open on the row ("logs", "terminal", "stats", "details"). */
+  pane?: string;
 }
 
 export interface KnownProjectsListing {

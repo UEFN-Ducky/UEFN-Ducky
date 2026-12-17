@@ -214,6 +214,12 @@ it("selects the row a target names", async () => {
   expect(within(pane).getByRole("tab", { name: "Stats" }).getAttribute("aria-selected")).toBe("true");
 });
 
+it("a target with pane logs opens its row on the Logs tab (Apps › Logs of …)", async () => {
+  render(<SandboxView route={{ tab: "sandboxes", view: "rows", row_id: "svc-1", pane: "logs" }} />);
+  const pane = await screen.findByRole("region", { name: "Details for shop-db" });
+  expect(within(pane).getByRole("tab", { name: "Logs" }).getAttribute("aria-selected")).toBe("true");
+});
+
 it("asks only while visible", async () => {
   vi.useFakeTimers();
   let hidden = false;

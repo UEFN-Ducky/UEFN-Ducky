@@ -119,7 +119,8 @@ describe("sandbox tab kind", () => {
 describe("resolveSandboxRoute", () => {
   it("selects a chat's sandbox, a named row, a row id and a project", () => {
     expect(resolveSandboxRoute({ conv_id: "c1" }, ROWS)).toEqual(at("sb-1"));
-    expect(resolveSandboxRoute({ conv_id: "c1", name: "web", pane: "logs" }, ROWS)).toEqual(at("app-1"));
+    // Apps › Logs of … keeps its pane, so the view opens on Logs.
+    expect(resolveSandboxRoute({ conv_id: "c1", name: "web", pane: "logs" }, ROWS)).toEqual({ ...at("app-1"), pane: "logs" });
     expect(resolveSandboxRoute({ row_id: "svc-1" }, ROWS)).toEqual(at("svc-1"));
     expect(resolveSandboxRoute({ project: "p1" }, ROWS)).toEqual(at("stack-1"));
   });

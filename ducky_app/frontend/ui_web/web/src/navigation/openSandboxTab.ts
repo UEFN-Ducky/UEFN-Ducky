@@ -79,7 +79,8 @@ export function resolveSandboxRoute(t: SandboxTarget, rows: readonly SandboxRow[
         ? rows.find((r) => r.conv_id === t.conv_id && (t.name ? r.name === t.name : r.kind === "sandbox"))
         : undefined;
   const missing = t.project ? `project:${t.project}` : `${t.conv_id ?? ""}/${t.name ?? ""}`;
-  return { tab: "sandboxes", view: "rows", row_id: hit?.id ?? t.row_id ?? `missing:${missing}` };
+  // `pane` opens that detail tab (Apps › Logs of … lands on Logs, not Details).
+  return { tab: "sandboxes", view: "rows", row_id: hit?.id ?? t.row_id ?? `missing:${missing}`, ...(t.pane ? { pane: t.pane } : {}) };
 }
 
 /** The budgets popover's info from `sandbox_overview` and the app settings (idle minutes; 10 = the backend's default). */

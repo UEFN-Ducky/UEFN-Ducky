@@ -1180,6 +1180,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
   // S8.11's target: select its row (opening the stack it sits in) or its sandbox. A target that
   // isn't listed is still selected, so the pane says it is missing instead of showing another row.
   const targetId = route?.row_id;
+  const targetPane = DETAIL_TABS.find((t) => t.id === route?.pane)?.id;
   useEffect(() => {
     if (!targetId || !rows) return;
     returnTo.current = null; // nothing on screen opened it: Back goes to its row
@@ -1189,9 +1190,10 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
       setSelection({ kind: "row", id: targetId });
       if (hit?.parent_id) setOpen((s) => new Set(s).add(hit.parent_id!));
     }
+    if (targetPane) setTab(targetPane);
     // Only when the target changes or first loads, never on every poll.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [targetId, rows === null]);
+  }, [targetId, targetPane, rows === null]);
 
   const target: SandboxTarget | null = useMemo(() => {
     if (selection?.kind === "row") {
