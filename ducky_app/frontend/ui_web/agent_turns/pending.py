@@ -225,7 +225,9 @@ def _queue_person_send(conv_id: str, text: str, mode: str, kwargs: dict[str, Any
     """
     body = str(text or "")
     attachments = kwargs.get("attachments") or None
-    if attachments:
+    # The text queue below runs as Agent: an Ask or Plan message keeps its mode here instead,
+    # or it would later run as an Agent turn that can write files.
+    if attachments or (mode or "agent") != "agent":
         with _pending_lock:
             _pending_person_sends.setdefault(conv_id, []).append(
                 {"text": body, "mode": mode or "agent", "attachments": attachments})

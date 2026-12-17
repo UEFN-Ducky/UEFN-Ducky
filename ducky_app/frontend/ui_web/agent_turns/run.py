@@ -192,6 +192,13 @@ def _approve_tool_calls(conv_id: str, pending: list[Any]) -> bool:
     return True
 
 
+def _turn_mode(config: RunConfig, plan_filter: bool) -> str:
+    """The mode a resumed or continued turn runs in: this turn's own (an Ask turn resumed as
+    Agent could write files)."""
+    mode = str(getattr(config, "mode", "") or "").strip().lower()
+    return mode or ("plan" if plan_filter else "agent")
+
+
 async def _run_agent_loop(
     conv,
     user_text: str,
@@ -309,7 +316,7 @@ async def _run_agent_loop(
                     err_text = event.text or "LLM error"
                     auto = bool(tools_run) and _is_transient(err_text)
                     if auto:
-                        auto = _schedule_auto_resume(conv.id, err_text, "plan" if plan_filter else "agent")
+                        auto = _schedule_auto_resume(conv.id, err_text, _turn_mode(config, plan_filter))
                     # Persist so reload / empty stream still shows the crash and what the
                     # turn already did (UI used to drop standalone role=error rows).
                     ckpt.close()
@@ -343,7 +350,7 @@ async def _run_agent_loop(
                         # Off this thread: detect can probe the CLI for seconds.
                         threading.Thread(
                             target=_continue_on_claude_code,
-                            args=(conv.id, "plan" if plan_filter else "agent", push),
+                            args=(conv.id, _turn_mode(config, plan_filter), push),
                             daemon=True,
                         ).start()
                 return stop_reason

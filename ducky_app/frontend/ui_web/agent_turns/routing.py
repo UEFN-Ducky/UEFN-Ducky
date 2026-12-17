@@ -121,8 +121,8 @@ def run_message_and_wait(
     started_by: the chat whose "Allow everything" covers this run ('' = none). None keeps
     what the chat had, unless ``parent`` names the chat that sent the work.
     queue_if_busy (another agent sends it): a busy chat keeps its turn and runs this message
-    after it ({"status": "queued"}). Without it the new message replaces the running turn,
-    as a person's follow-up does."""
+    after it ({"status": "queued"}). Without it a busy chat also queues the message (a send
+    never stops a running turn) and this returns {"status": "queued"} at once."""
     if not _local and _in_bridge_process():
         resp = _post_panel_run(
             {
@@ -225,7 +225,7 @@ def run_message_and_wait(
             _child_waiters.setdefault(parent_active, set()).add(conv_id)
 
     try:
-        run_message(
+        started = run_message(
             conv_id,
             text,
             mode,
@@ -236,6 +236,10 @@ def run_message_and_wait(
             started_by=started_by,
             attachments=attachments,
         )
+        # A busy chat holds the message for after its turn: nothing of this call's will
+        # reach collecting_push, so waiting (then cancelling) would only stop the other turn.
+        if started == "queued":
+            return {"status": "queued", "conv_id": conv_id, "error": BUSY_QUEUED}
         # timeout_sec <= 0: wait until the agent finishes (no wall-clock interrupt).
         # A pending ask_user pauses the clock — the agent is waiting on the user, not stalled.
         if float(timeout_sec) <= 0:
@@ -253,7 +257,7 @@ def run_message_and_wait(
                     break
                 remaining -= time.monotonic() - t0
             if not done.is_set():
-                if cancel_on_timeout:
+                if cancel_on_timeout and not _another_run(conv_id, started):
                     cancel_agent(conv_id)
                 parent = _linked_parents.get(conv_id)
                 if parent:
@@ -275,6 +279,16 @@ def run_message_and_wait(
 
 
 @_with_admission
+def _another_run(conv_id: str, run_id: str) -> bool:
+    """True when this process knows the chat now runs a different turn than ``run_id``:
+    a timeout must never cancel a turn its caller didn't start."""
+    from frontend.ui_web.agent_turns.state import _sessions
+
+    session = _sessions.get(conv_id)
+    current = str(getattr(session, "run_id", "") or "") if session is not None else ""
+    return bool(run_id and current and current != run_id)
+
+
 def run_message(
     conv_id: str,
     user_text: str,
