@@ -145,7 +145,10 @@ pub fn image_remove(inv: &Inventory, engine: Option<&dyn Engine>, owner: &OwnerK
     let Some(image) = images.iter().find(is) else {
         return fail("not_found", "Ducky doesn't list that image: refresh the Images page.");
     };
-    if images.iter().filter(|r| r.id == image.id).count() > 1 {
+    // Podman lists an image once per tag, every entry with all its names: only a row with
+    // other names is another listing.
+    let names_of = super::inventory::image_names;
+    if images.iter().any(|r| r.id == image.id && names_of(r) != names_of(image)) {
         return fail("in_use", format!("{} is shared by several names: remove those first.", image.name));
     }
     let names = super::inventory::image_names(image);
@@ -370,6 +373,20 @@ mod tests {
         let out = image_remove(&inv, Some(&engine), &OwnerKey::new("chat-a", "box"), &click(), "sha256:a7", false, &op());
         assert_eq!(out["ok"], true, "{out}");
         assert_eq!(*engine.jobs.lock().unwrap(), ["podman rmi a7"]);
+    }
+
+    #[test]
+    fn a_build_with_its_record_tag_is_removed_though_podman_lists_it_per_tag() {
+        let (inv, probe, _) = setup(EngineState::Ready, 0);
+        // What `podman image ls --format json` answers for a recorded build: one entry per name.
+        let both = r#"["localhost/ducky-image-chat-a-1f:latest","localhost/ducky-chat-a/app:export"]"#;
+        let listed = format!(r#"[{{"Id":"b9","Names":{both},"Size":1,"Labels":{{}}}},{{"Id":"b9","Names":{both},"Size":1,"Labels":{{}}}}]"#);
+        *probe.rows.lock().unwrap() = parse_images(&listed).unwrap();
+        inv.refresh("image");
+        let engine = rec("chat-a");
+        let out = image_remove(&inv, Some(&engine), &OwnerKey::new("chat-a", "box"), &click(), "sha256:b9", false, &op());
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(*engine.jobs.lock().unwrap(), ["podman rmi localhost/ducky-image-chat-a-1f:latest", "podman rmi localhost/ducky-chat-a/app:export"]);
     }
 
     #[test]
