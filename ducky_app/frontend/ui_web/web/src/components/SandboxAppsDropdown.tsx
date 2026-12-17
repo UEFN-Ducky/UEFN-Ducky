@@ -85,7 +85,8 @@ function AppIcon({ app }: { app: SandboxApp }) {
   useEffect(() => setAt(0), [key]);
   const src = sources[at];
   if (app.kind && app.kind !== "app") {
-    const KindIcon = KIND_ICON[app.kind];
+    // A kind this build doesn't know gets a box, never an undefined element (React #130).
+    const KindIcon = (KIND_ICON as Record<string, typeof Icons.Box | undefined>)[app.kind] ?? Icons.Box;
     return <span className={`sandbox-app-icon sandbox-app-icon--${app.kind}`} aria-hidden="true"><KindIcon /></span>;
   }
   return src ? (

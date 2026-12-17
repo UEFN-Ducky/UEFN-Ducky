@@ -1339,7 +1339,9 @@ export type SandboxRowKind =
   | "image"
   | "cluster"
   | "app"
-  | "terminal";
+  | "terminal"
+  /** A container `sandbox_container_create` made (the engine's own word in `sandbox_rows`). */
+  | "service";
 export type SandboxRowState = "running" | "stopped" | "starting" | "stopping" | "failed" | "unknown";
 export type SandboxBudgetKind = "containers" | "clusters" | "apps";
 

@@ -121,6 +121,19 @@ it("renders rows from the backend's own overview shape, also an older one withou
   expect(await screen.findByRole("button", { name: "Stop ducky-ui-dev" })).toBeTruthy();
 });
 
+it("renders a service row (sandbox_rows' kind for a created container) and an unknown kind without crashing", async () => {
+  api.sandbox_rows.mockResolvedValue({ ok: true, generation: 7, next_cursor: null, items: [
+    fixtureRow({ id: "svc-web", kind: "service", name: "ducky-c1-web", conv_id: "c1", image: "nginx", ports: [8080] }),
+    fixtureRow({ id: "odd-1", kind: "widget" as never, name: "from-a-newer-backend", conv_id: "c1", ports: [] }),
+  ] });
+  render(<SandboxView />);
+  expect(await screen.findByText("ducky-c1-web")).toBeTruthy();
+  expect(screen.getByText("from-a-newer-backend")).toBeTruthy();
+  expect(screen.getByTitle("service")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Logs for ducky-c1-web" })).toBeTruthy();
+  expect(screen.queryByText(/App hit an error/)).toBeNull();
+});
+
 it("stops an app and a stack with their own methods", async () => {
   render(<SandboxView />);
   fireEvent.click(await screen.findByRole("button", { name: "Stop ducky-ui-dev" }));

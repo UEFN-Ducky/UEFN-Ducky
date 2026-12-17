@@ -1386,15 +1386,21 @@ async fn apps(api: &Arc<Api>) -> Result<Value, String> {
         let key = |app: &Value| (app["running"] != true, -app["launched"].as_f64().unwrap_or_default());
         key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal)
     });
+    // The chats' containers, stacks, pods and clusters too (from the shared cache, no Podman
+    // run): the menu listed launched apps only, so a service `sandbox_container_create` made
+    // had no row and no "Logs of" there (S9.23).
+    let rows = inventory::shared().map(|inv| rows::chat_rows(&inv)).unwrap_or_default();
     let mut titles: HashMap<String, String> = HashMap::new();
-    for app in &mut out {
-        let conv = app["conv_id"].as_str().unwrap_or_default().to_string();
-        if !titles.contains_key(&conv) {
-            let title = chat_title(api, &conv).await;
-            titles.insert(conv.clone(), title);
+    for conv in out.iter().chain(&rows).map(|row| row["conv_id"].as_str().unwrap_or_default().to_string()) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = titles.entry(conv) {
+            let title = chat_title(api, slot.key()).await;
+            slot.insert(title);
         }
-        app["chat"] = json!(titles[&conv]);
     }
+    for app in &mut out {
+        app["chat"] = json!(titles[app["conv_id"].as_str().unwrap_or_default()]);
+    }
+    let out = rows::merge_apps(out, rows, |conv| titles.get(conv).cloned().unwrap_or_default());
     Ok(json!({"ok": true, "apps": out}))
 }
 

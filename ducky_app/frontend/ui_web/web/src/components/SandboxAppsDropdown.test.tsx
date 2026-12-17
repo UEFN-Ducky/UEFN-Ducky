@@ -44,6 +44,18 @@ it("always shows its button; with no apps the menu says so, and a press outside 
   expect(screen.queryByText("No apps yet")).toBeNull();
 });
 
+it("lists a service a chat created with its logs two clicks away, and draws an unknown kind as a box", async () => {
+  // `chat_rows`' shape for a lone container `sandbox_container_create` made (S9.23).
+  const service = { ...app({ name: "ducky-c1-web", running: true }), kind: "container", container: "ducky-c1-web", image: "nginx", services: [], networks: [], open_ports: [8080], ports: [8080] } as Row;
+  const unknown = { ...app({ conv_id: "c2", name: "later" }), kind: "widget" } as unknown as Row;
+  api.sandbox_apps.mockResolvedValue({ ok: true, apps: [service, unknown] });
+  render(<SandboxAppsDropdown />);
+  fireEvent.click(await screen.findByRole("button", { name: "Apps · 1 running" }));
+  expect(screen.getByText("later")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Logs of ducky-c1-web" }));
+  expect(openTab).toHaveBeenCalledWith({ conv_id: "c1", name: "ducky-c1-web", pane: "logs" });
+});
+
 it("runs a stopped app, stops, opens and deletes a running one", async () => {
   api.sandbox_apps.mockResolvedValue({ ok: true, apps: [
     app({ name: "web", running: true, pid: 42, ports: [5173], picture: "http://x/shot.png" }),

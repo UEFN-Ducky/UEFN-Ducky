@@ -113,12 +113,13 @@ const KIND_ICON: Record<SandboxRowKind, keyof typeof Icons> = {
   cluster: "Share",
   app: "Globe",
   terminal: "Terminal",
+  service: "Box",
 };
-/** What each kind can do; a button a kind doesn't have is left out. */
-const LIFECYCLE = new Set<SandboxRowKind>(["app", "container", "stack", "cluster"]);
-const REMOVABLE = new Set<SandboxRowKind>(["container", "stack", "cluster", "volume", "image"]);
-const HAS_LOGS = new Set<SandboxRowKind>(["app", "container", "stack", "cluster"]);
-const HAS_TERMINAL = new Set<SandboxRowKind>(["app", "container", "terminal"]);
+/** What each kind can do; a button a kind doesn't have is left out. A service is a container. */
+const LIFECYCLE = new Set<SandboxRowKind>(["app", "container", "service", "stack", "cluster"]);
+const REMOVABLE = new Set<SandboxRowKind>(["container", "service", "stack", "cluster", "volume", "image"]);
+const HAS_LOGS = new Set<SandboxRowKind>(["app", "container", "service", "stack", "cluster"]);
+const HAS_TERMINAL = new Set<SandboxRowKind>(["app", "container", "service", "terminal"]);
 
 export interface SandboxGroup {
   key: string;
@@ -215,7 +216,8 @@ function WallsBadge({ wall }: { wall: SandboxWall }) {
 }
 
 function KindIcon({ kind }: { kind: SandboxRowKind }) {
-  const Icon = Icons[KIND_ICON[kind]];
+  // A kind this build doesn't know (a newer backend) gets a box, never an undefined element (React #130).
+  const Icon = Icons[KIND_ICON[kind] ?? "Box"];
   return (
     <span className="sandbox-tab__kind" title={kind}>
       <Icon />
