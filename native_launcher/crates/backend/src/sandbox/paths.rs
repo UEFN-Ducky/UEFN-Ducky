@@ -85,7 +85,16 @@ fn windows_base(program_data: &Path, sid: &str) -> PathBuf {
 /// LOCALAPPDATA the sandbox's) keeps its sandboxes, tools and VM choices in that data folder.
 /// Sharing the user's base, it listed and changed the installed app's sandboxes (S9.23).
 fn own_base(user_base: &Path, data: &Path) -> PathBuf {
-    if data.starts_with(user_base) { data.join("sandbox-base") } else { user_base.to_path_buf() }
+    if data.starts_with(user_base) || in_a_sandbox(data) { data.join("sandbox-base") } else { user_base.to_path_buf() }
+}
+
+/// `data` is laid out as a sandbox's app data (`…\sandboxes\<chat>\appdata\Local\UEFN-Ducky`),
+/// whichever sandboxes root holds it: the legacy `%LOCALAPPDATA%\UEFN-Ducky\sandboxes` the
+/// installed app's agent sandboxes still use too. The installed app's own data folder
+/// (`…\Users\<u>\AppData\Local\UEFN-Ducky`) has `Users` there, never `sandboxes`.
+fn in_a_sandbox(data: &Path) -> bool {
+    let named = |n: usize, name: &str| data.ancestors().nth(n).and_then(Path::file_name).is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case(name));
+    named(2, "appdata") && named(4, "sandboxes")
 }
 
 /// Where sandboxes, tools and the build folder lived before S1.18.
@@ -1349,9 +1358,21 @@ pub(super) mod tests {
         let copy = user.join("sandboxes").join("chat-1").join("appdata").join("Local").join("UEFN-Ducky");
         assert_eq!(own_base(&user, &copy), copy.join("sandbox-base"));
         assert_eq!(own_base(&user, Path::new(r"C:\Users\a\AppData\Local\UEFN-Ducky")), user, "the installed app keeps the user's base");
+        // A copy launched from an agent sandbox under the legacy root (S9.23 rerun) gets its own too.
+        let installed = Path::new("Users").join("a").join("AppData").join("Local").join("UEFN-Ducky");
+        let legacy = ["sandboxes", "chat-2", "appdata", "Local", "UEFN-Ducky"].iter().fold(installed.clone(), |p, part| p.join(part));
+        assert_eq!(own_base(&user, &legacy), legacy.join("sandbox-base"));
+        assert_eq!(own_base(&user, &installed), user, "the installed app's own folder is no sandbox");
+        let near = ["sandboxes", "appdata", "Local", "UEFN-Ducky"].iter().fold(PathBuf::from("data"), |p, part| p.join(part));
+        assert_eq!(own_base(&user, &near), user, "only the sandbox layout counts");
         if windows_layout() {
             let base = root().parent().unwrap().to_path_buf();
-            assert!(base.file_name().unwrap().to_string_lossy().starts_with("UEFN-Ducky-S-1-"), "{base:?}");
+            if in_a_sandbox(&crate::app_data_dir()) {
+                // These tests run in an agent's sandbox too: then they are such a copy.
+                assert_eq!(base, crate::app_data_dir().join("sandbox-base"));
+            } else {
+                assert!(base.file_name().unwrap().to_string_lossy().starts_with("UEFN-Ducky-S-1-"), "{base:?}");
+            }
             assert_eq!(tools_root(), base.join("tools"));
             assert_eq!(cargo_target_root(), base.join("cargo-target"));
         } else {
