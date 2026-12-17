@@ -63,6 +63,10 @@ pub fn words(text: &str) -> Vec<String> {
     out
 }
 
+/// A word's blind search token: a keyed 40-bit Blake2b of the word, the same every time.
+/// Known trade-off, kept on purpose: full-text search needs equal words to give equal
+/// tokens, so anyone holding the database file (without the key) still sees which words
+/// repeat within and across chats, and how often, though not the words themselves.
 fn token(word: &str, key: &Key) -> String {
     // Key::new checked the length, the only thing this refuses.
     let Ok(mut mac) = Blake2bMac::<U5>::new_with_salt_and_personal(&key.0, &[], b"chat-word") else {

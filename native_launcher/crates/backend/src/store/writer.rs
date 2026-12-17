@@ -8,17 +8,22 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OpenFlags};
+use tokio::sync::mpsc as queue;
 use tokio::sync::oneshot;
 
 use super::{conn, Error, Result};
 
 /// Writes taken into one transaction at most.
 const BATCH: usize = 256;
+/// Writes waiting for the writer at most: past it a caller awaits room. Unbounded, a
+/// writer stalled on another process's lock (a whole `BEGIN_TRIES` minute) let the queue,
+/// and every closure's captured rows, grow without end.
+const QUEUE: usize = 4096;
 /// `BEGIN IMMEDIATE` attempts, each waiting the busy timeout, while the Python backend
 /// (or another process) holds the write lock: a minute at the default timeout.
 const BEGIN_TRIES: u32 = 12;
@@ -75,7 +80,7 @@ struct Job {
 
 #[derive(Clone)]
 pub struct Writer {
-    jobs: mpsc::Sender<Job>,
+    jobs: queue::Sender<Job>,
     commits: Arc<AtomicU64>,
 }
 
@@ -84,12 +89,12 @@ impl Writer {
     /// when the last clone is dropped, after the writes already queued.
     pub fn start(path: &Path, opts: Options) -> Result<Writer> {
         let conn = conn::open_writer(path, opts.busy)?;
-        let (jobs, queue) = mpsc::channel();
+        let (jobs, waiting) = queue::channel(QUEUE);
         let commits = Arc::new(AtomicU64::new(0));
         let (counted, checkpoint) = (Arc::clone(&commits), checkpointer(path)?);
         std::thread::Builder::new()
             .name("rs-writer".into())
-            .spawn(move || run(&conn, &queue, &opts, &counted, &checkpoint))
+            .spawn(move || run(&conn, waiting, &opts, &counted, &checkpoint))
             .map_err(|e| Error(format!("the store writer could not start: {e}")))?;
         Ok(Writer { jobs, commits })
     }
@@ -110,6 +115,7 @@ impl Writer {
         });
         self.jobs
             .send(Job { caller, queued: Instant::now(), run })
+            .await
             .map_err(|_| Error("the store writer has stopped".into()))?;
         answered.await.unwrap_or_else(|_| Err(Error("the store writer dropped the write".into())))
     }
@@ -150,9 +156,16 @@ fn begin(conn: &Connection) -> Result<()> {
     }
 }
 
-fn run(conn: &Connection, queue: &Receiver<Job>, opts: &Options, commits: &AtomicU64, checkpoint: &SyncSender<()>) {
+/// COMMIT, and once more when it fails: a COMMIT refused while another process still read
+/// (SQLITE_BUSY) leaves the transaction open, and failing it failed every job in the batch
+/// though each one's savepoint had succeeded.
+fn commit_retrying(mut commit: impl FnMut() -> Result<()>) -> Result<()> {
+    commit().or_else(|_| commit())
+}
+
+fn run(conn: &Connection, mut queue: queue::Receiver<Job>, opts: &Options, commits: &AtomicU64, checkpoint: &SyncSender<()>) {
     let ms = |d: Duration| d.as_millis() as u64;
-    while let Ok(first) = queue.recv() {
+    while let Some(first) = queue.blocking_recv() {
         let mut batch = vec![first];
         while batch.len() < BATCH {
             match queue.try_recv() {
@@ -175,7 +188,7 @@ fn run(conn: &Connection, queue: &Receiver<Job>, opts: &Options, commits: &Atomi
             ran.push((job.caller, started.duration_since(job.queued), started.elapsed(), done));
         }
         let committing = Instant::now();
-        let commit = conn.execute_batch("COMMIT").map_err(Error::from);
+        let commit = commit_retrying(|| conn.execute_batch("COMMIT").map_err(Error::from));
         if commit.is_err() {
             let _ = conn.execute_batch("ROLLBACK");
         } else {
@@ -220,4 +233,27 @@ fn checkpointer(path: &Path) -> Result<SyncSender<()>> {
         })
         .map_err(|e| Error(format!("the checkpoint thread could not start: {e}")))?;
     Ok(due)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_commit_is_tried_once_more_and_no_more() {
+        let mut calls = 0;
+        assert!(commit_retrying(|| {
+            calls += 1;
+            if calls == 1 { Err(Error("busy".into())) } else { Ok(()) }
+        })
+        .is_ok());
+        assert_eq!(calls, 2);
+        let mut calls = 0;
+        assert!(commit_retrying(|| {
+            calls += 1;
+            Err(Error("disk full".into()))
+        })
+        .is_err());
+        assert_eq!(calls, 2);
+    }
 }

@@ -39,6 +39,18 @@ def test_documents_are_stored_and_read_the_same(rust_store, table: str) -> None:
         assert rust("list_docs", table=table, prefix=prefix) == kv.list_docs(table, prefix)
 
 
+def test_a_listed_prefix_is_literal_and_case_sensitive(rust_store) -> None:
+    """LIKE made ``_`` and ``%`` wildcards and ignored case: ``t:a_b:`` listed ``t:aXb:`` too."""
+    python, rust = callers(rust_store, "kv", kv)
+    _sql("DELETE FROM cache_docs WHERE key LIKE 't:%'")
+    for key in ("t:a_b:1", "t:aXb:1", "t:A_B:1", "t:a%b:1", "t:a_b"):
+        kv.set_doc("cache_docs", key, key)
+    for call in (python, rust):
+        assert sorted(call("list_docs", table="cache_docs", prefix="t:a_b:")) == ["t:a_b:1"]
+        assert sorted(call("list_docs", table="cache_docs", prefix="t:a%")) == ["t:a%b:1"]
+    assert rust("list_docs", table="cache_docs", prefix="") == kv.list_docs("cache_docs", "")
+
+
 @pytest.mark.parametrize(("prefix", "keep"), [("t:p:", 3), ("t:p:", 0), ("t:p:", 100), ("t:", 2), ("none", 1), ("t:p:1", 0)])
 def test_a_prune_keeps_the_highest_keys(rust_store, prefix: str, keep: int) -> None:
     python, rust = callers(rust_store, "kv", kv)

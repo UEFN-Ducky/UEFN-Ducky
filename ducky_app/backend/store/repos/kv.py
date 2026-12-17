@@ -35,10 +35,17 @@ def delete_doc(table: str, key: str) -> None:
         conn.execute(f"DELETE FROM {table} WHERE key=?", (key,))
 
 
+def _upper_bound(prefix: str) -> str:
+    """The first key after every key starting with *prefix* (non-empty): ``key >= prefix AND
+    key < upper`` is exactly the prefix, on the key index. Never ``LIKE prefix%``: ``_`` and
+    ``%`` are wildcards there and ASCII case is ignored."""
+    return prefix[:-1] + chr(ord(prefix[-1]) + 1)
+
+
 def prune_docs(table: str, prefix: str, *, keep: int) -> int:
     """Delete documents whose key starts with *prefix* (non-empty), except the
     *keep* with the highest keys. Returns how many were deleted."""
-    upper = prefix[:-1] + chr(ord(prefix[-1]) + 1)  # key range = the prefix, on the key index
+    upper = _upper_bound(prefix)
     conn = db.connect()
     total = conn.execute(f"SELECT count(*) FROM {table} WHERE key >= ? AND key < ?", (prefix, upper)).fetchone()[0]
     if total <= keep:
@@ -54,8 +61,9 @@ def prune_docs(table: str, prefix: str, *, keep: int) -> int:
 
 def list_docs(table: str, prefix: str = "") -> dict[str, Any]:
     conn = db.connect()
+    upper = _upper_bound(prefix) if prefix else chr(0x10FFFF)  # "": every key
     rows = conn.execute(
-        f"SELECT key, value FROM {table} WHERE key LIKE ? ORDER BY key", (prefix + "%",)
+        f"SELECT key, value FROM {table} WHERE key >= ? AND key < ? ORDER BY key", (prefix, upper)
     ).fetchall()
     out: dict[str, Any] = {}
     for key, value in rows:

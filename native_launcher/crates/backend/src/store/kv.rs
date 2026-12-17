@@ -45,15 +45,23 @@ pub async fn delete_doc(store: &Store, table: &str, key: String) -> Result<()> {
     store.writer.write("kv::delete_doc", move |conn| conn.execute(&format!("DELETE FROM {table} WHERE key=?1"), [key]).map(|_| ())).await
 }
 
+/// The first key after every key that starts with `prefix` (not empty): `key >= prefix AND
+/// key < upper` is exactly the prefix, on the key index. Never `LIKE prefix%`: `_` and `%`
+/// in a prefix are wildcards there and ASCII case is ignored (`agent_allow:` matched
+/// `agentXallow:`).
+fn upper_bound(prefix: &str) -> Result<String> {
+    let mut upper: Vec<char> = prefix.chars().collect();
+    // Only a prune asks with an empty prefix (list_docs takes every key then).
+    let last = upper.pop().ok_or_else(|| Error("a prune needs a prefix".into()))?;
+    upper.push(char::from_u32(last as u32 + 1).ok_or_else(|| Error("no key sorts after this prefix".into()))?);
+    Ok(upper.into_iter().collect())
+}
+
 /// Delete documents whose key starts with `prefix` (not empty), except the `keep` with
 /// the highest keys: how many went.
 pub async fn prune_docs(store: &Store, table: &str, prefix: String, keep: i64) -> Result<usize> {
     let table = known(table)?;
-    // The key range is the prefix, on the key index.
-    let mut upper: Vec<char> = prefix.chars().collect();
-    let last = upper.pop().ok_or_else(|| Error("a prune needs a prefix".into()))?;
-    upper.push(char::from_u32(last as u32 + 1).ok_or_else(|| Error("no key sorts after this prefix".into()))?);
-    let upper: String = upper.into_iter().collect();
+    let upper = upper_bound(&prefix)?;
     let (from, to) = (prefix.clone(), upper.clone());
     let total: i64 = store
         .readers
@@ -77,12 +85,14 @@ pub async fn prune_docs(store: &Store, table: &str, prefix: String, keep: i64) -
 /// Every document whose key starts with `prefix`, by key; one that is not JSON is left out.
 pub async fn list_docs(store: &Store, table: &str, prefix: String) -> Result<Map<String, Value>> {
     let table = known(table)?;
+    // An empty prefix is every key: the range from "" past the last char there is.
+    let upper = if prefix.is_empty() { char::MAX.to_string() } else { upper_bound(&prefix)? };
     store
         .readers
         .read(move |conn| {
             let mut out = Map::new();
-            let mut rows = conn.prepare(&format!("SELECT key, value FROM {table} WHERE key LIKE ?1 ORDER BY key"))?;
-            for row in rows.query_map([prefix + "%"], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let mut rows = conn.prepare(&format!("SELECT key, value FROM {table} WHERE key >= ?1 AND key < ?2 ORDER BY key"))?;
+            for row in rows.query_map([prefix, upper], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
                 let (key, text) = row?;
                 if let Ok(value) = serde_json::from_str(&text) {
                     out.insert(key, value);
