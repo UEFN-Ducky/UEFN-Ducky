@@ -215,18 +215,39 @@ fn find_urc_vsix() -> Option<PathBuf> {
     named.chain(drives).map(under).find(|vsix| vsix.is_file())
 }
 
-/// `ensure_lorelib`: the library under Ducky's data folder, taken out of the vsix once.
-#[allow(clippy::disallowed_methods)] // reads and writes files: runs inside spawn_blocking
+/// `ensure_lorelib`: the library under Ducky's data folder, taken out of the vsix.
 fn ensure_lorelib(data_dir: &Path) -> Result<PathBuf, String> {
+    lorelib_from(data_dir, find_urc_vsix())
+}
+
+/// The library copied out of `vsix` when the copy here isn't the vsix's own (its size and
+/// CRC, kept in `lorelib.dll.stamp`): after a UEFN update the old one was loaded with the new
+/// argument layouts (memory corruption, not an error). Written to a temp file, then renamed
+/// in, so a half-written copy is never loaded. No vsix: a copy here still serves.
+#[allow(clippy::disallowed_methods)] // reads and writes files: runs inside spawn_blocking
+fn lorelib_from(data_dir: &Path, vsix: Option<PathBuf>) -> Result<PathBuf, String> {
     let dest = data_dir.join("lorelib").join("lorelib.dll");
-    if dest.metadata().is_ok_and(|found| found.is_file() && found.len() > 1_000_000) {
+    let stamp_path = dest.with_extension("dll.stamp");
+    let Some(vsix) = vsix else {
+        return if dest.metadata().is_ok_and(|found| found.is_file() && found.len() > 1_000_000) { Ok(dest) } else { Err(NO_VSIX.into()) };
+    };
+    let failed = |error: &dyn std::fmt::Display| error.to_string();
+    let mut pack = std::fs::File::open(&vsix).map_err(|e| failed(&e)).and_then(|file| zip::ZipArchive::new(file).map_err(|e| failed(&e)))?;
+    let mut member = pack.by_name(VSIX_MEMBER).map_err(|e| failed(&e))?;
+    let stamp = format!("{}:{:08x}", member.size(), member.crc32());
+    if dest.is_file() && std::fs::read_to_string(&stamp_path).is_ok_and(|kept| kept == stamp) {
         return Ok(dest);
     }
-    let vsix = find_urc_vsix().ok_or(NO_VSIX)?;
     let mut bytes = Vec::new();
-    let mut pack = std::fs::File::open(&vsix).map_err(|error| error.to_string()).and_then(|file| zip::ZipArchive::new(file).map_err(|error| error.to_string()))?;
-    pack.by_name(VSIX_MEMBER).map_err(|error| error.to_string())?.read_to_end(&mut bytes).map_err(|error| error.to_string())?;
-    std::fs::create_dir_all(dest.parent().unwrap_or(data_dir)).and_then(|()| std::fs::write(&dest, bytes)).map_err(|error| error.to_string())?;
+    member.read_to_end(&mut bytes).map_err(|e| failed(&e))?;
+    let tmp = dest.with_extension(format!("dll.{}.tmp", std::process::id()));
+    std::fs::create_dir_all(dest.parent().unwrap_or(data_dir)).and_then(|()| std::fs::write(&tmp, bytes)).map_err(|e| failed(&e))?;
+    if std::fs::rename(&tmp, &dest).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        // Windows keeps a loaded DLL in use: the old one serves this process until it restarts.
+        return Err("UEFN updated its Verse library: restart UEFN Ducky to use the new one.".into());
+    }
+    std::fs::write(&stamp_path, stamp).map_err(|e| failed(&e))?;
     Ok(dest)
 }
 
@@ -328,6 +349,33 @@ impl Backend for Ffi {
 mod tests {
     use super::*;
     use std::mem::size_of;
+
+    #[allow(clippy::disallowed_methods)]
+    fn fake_vsix(path: &Path, fill: u8) {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        zip.start_file(VSIX_MEMBER, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(&vec![fill; 1_100_000]).unwrap();
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn an_updated_vsix_replaces_the_library_and_a_temp_file_is_never_it() {
+        let dir = std::env::temp_dir().join(format!("ducky-lorelib-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vsix = dir.join("URC.vsix");
+        fake_vsix(&vsix, 1);
+        let dll = lorelib_from(&dir, Some(vsix.clone())).unwrap();
+        assert_eq!(std::fs::read(&dll).unwrap()[0], 1);
+        let stamp = std::fs::read_to_string(dll.with_extension("dll.stamp")).unwrap();
+        assert!(stamp.starts_with("1100000:"), "{stamp}");
+        fake_vsix(&vsix, 2); // UEFN updated: same size, another CRC
+        assert_eq!(std::fs::read(lorelib_from(&dir, Some(vsix.clone())).unwrap()).unwrap()[0], 2);
+        assert!(std::fs::read_dir(dll.parent().unwrap()).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")));
+        assert_eq!(lorelib_from(&dir, None).unwrap(), dll, "no vsix: the copy here still serves");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[cfg(target_pointer_width = "64")]
     #[test]
