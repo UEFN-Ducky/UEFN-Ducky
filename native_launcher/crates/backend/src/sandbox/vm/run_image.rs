@@ -242,16 +242,20 @@ fn oom_killed(engine: &dyn Engine, owner: &OwnerKey, name: &str) -> bool {
 }
 
 /// `sandbox_stop` on a running image run: its answer says it was stopped, never a memory cap.
-pub fn stop(engine: &dyn Engine, owner: &OwnerKey, name: &str) {
+/// True when the container is gone.
+pub fn stop(engine: &dyn Engine, owner: &OwnerKey, name: &str) -> bool {
     STOPPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(name.to_string());
-    remove(engine, owner, name);
+    remove(engine, owner, name)
 }
 
-/// `podman rm -f <name>`: an ended or timed-out run's container never outlives it.
-pub fn remove(engine: &dyn Engine, owner: &OwnerKey, name: &str) {
+/// `podman rm -f <name>`: an ended or timed-out run's container never outlives it. True when
+/// it is gone (removed now, or already).
+pub fn remove(engine: &dyn Engine, owner: &OwnerKey, name: &str) -> bool {
     let job = JobSpec { program: "podman".into(), args: vec!["rm".into(), "-f".into(), name.into()], cwd: None, env: Vec::new(), timeout: CLEANUP_TIMEOUT };
     // ponytail: best effort; the inventory sweep (S6.17 reconcile) catches a container this misses.
-    let _ = engine.run(&OperationKey(format!("rm-{name}")), owner, &job);
+    engine
+        .run(&OperationKey(format!("rm-{name}")), owner, &job)
+        .is_ok_and(|out| out.exit_code == 0 || String::from_utf8_lossy(&out.stderr).to_lowercase().contains("no such container"))
 }
 
 #[cfg(test)]

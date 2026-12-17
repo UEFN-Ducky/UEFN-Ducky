@@ -795,7 +795,7 @@ async fn image_run(api: &Arc<Api>, conv_id: &str, args: &Fields) -> Result<Value
         return Ok(fail(why));
     }
     let room = resource_control::budgets().containers;
-    let active = locked(&BACKGROUND).iter().filter(|(_, run)| run.result.is_none() && run.container.is_some()).count() as u64;
+    let active = active_container_runs();
     if room.memory_mb > 0 && (active + 1).saturating_mul(containers::DEFAULT_RUN_RESERVE_MB) > room.memory_mb {
         return Ok(fail(format!(
             "Containers budget is full ({} MB limit; {} active container run(s)). Stop a run with sandbox_stop or raise the containers budget in Settings (sandbox_set_budget).",
@@ -885,16 +885,30 @@ pub(crate) async fn stop_background(api: &Arc<Api>, conv_id: &str, session_id: &
     if let Some(container) = container {
         let owner = vm::OwnerKey::new(conv_id, conv_id);
         let name = container.clone();
-        let _ = blocking(move || {
-            if let Some(engine) = vm::production() {
-                vm::run_image::stop(engine.as_ref(), &owner, &name);
-            }
-        })
-        .await;
+        let gone = blocking(move || vm::production().is_some_and(|engine| vm::run_image::stop(engine.as_ref(), &owner, &name))).await.unwrap_or(false);
+        if gone {
+            ended_by_stop(session_id);
+        }
         return json!({"ok": true, "session_id": session_id, "stopped": true, "container": container});
     }
     MANAGER.kill(api, session_id, true);
     json!({"ok": true, "session_id": session_id, "stopped": true})
+}
+
+/// Background image runs still holding a share of the containers budget.
+fn active_container_runs() -> u64 {
+    locked(&BACKGROUND).iter().filter(|(_, run)| run.result.is_none() && run.container.is_some()).count() as u64
+}
+
+/// A stopped image run whose container is gone has ended: `sandbox_output` says so and its
+/// budget share is free now. Its blocking `podman run` may answer much later (S9.9: a job
+/// sleeping 120 s held its share past the 60 s a freed start may take); that answer still
+/// replaces this one when it comes.
+fn ended_by_stop(session_id: &str) {
+    let mut runs = locked(&BACKGROUND);
+    if let Some((_, run)) = runs.iter_mut().find(|(id, run)| id == session_id && run.result.is_none()) {
+        run.result = Some(json!({"ok": false, "exit_code": 137, "error": vm::run_image::STOPPED_BY_YOU}));
+    }
 }
 
 /// Stop every still-running background image run of `conv_id` (`sandbox_stop(pid=0)`, a clear).
@@ -917,14 +931,15 @@ pub(crate) async fn stop_background_images(only: Option<&str>) -> Vec<String> {
         return Vec::new();
     }
     let stopped: Vec<String> = targets.iter().map(|(id, _, _)| id.clone()).collect();
-    let _ = blocking(move || {
-        if let Some(engine) = vm::production() {
-            for (_, conv, name) in targets {
-                vm::run_image::remove(engine.as_ref(), &vm::OwnerKey::new(&conv, &conv), &name);
-            }
-        }
+    let gone = blocking(move || {
+        let Some(engine) = vm::production() else { return Vec::new() };
+        targets.into_iter().filter(|(_, conv, name)| vm::run_image::remove(engine.as_ref(), &vm::OwnerKey::new(conv, conv), name)).map(|(id, _, _)| id).collect::<Vec<_>>()
     })
-    .await;
+    .await
+    .unwrap_or_default();
+    for id in gone {
+        ended_by_stop(&id);
+    }
     stopped
 }
 
@@ -2444,6 +2459,31 @@ mod tests {
         let restart = &source[at..at + source[at..].find("\n}\n").unwrap()];
         let (stop, start) = (restart.find("stop(ctx, name)?;").expect("a failed stop returns first"), restart.find("start(ctx, name)").unwrap());
         assert!(stop < start, "{restart}");
+    }
+
+    #[test]
+    fn a_stopped_image_run_ends_now_and_gives_its_share_back() {
+        let (conv, id) = ("chat-ended-by-stop", "image-ended-by-stop");
+        let held = |id: &str| locked(&BACKGROUND).iter().any(|(run_id, run)| run_id == id && run.result.is_none() && run.container.is_some());
+        locked(&BACKGROUND).push((id.into(), Background { conv_id: conv.into(), started: Instant::now(), result: None, output_full: "busy\n".into(), container: Some("ducky-run-1".into()) }));
+        assert_eq!(output(conv, id, 0)["running"], true);
+        assert!(held(id), "a running image run holds a share");
+        // The container is gone: the run has ended, though its `podman run` has not answered.
+        ended_by_stop(id);
+        let out = output(conv, id, 0);
+        assert_eq!((out["running"].clone(), out["exit_code"].clone()), (json!(false), json!(137)), "{out}");
+        assert_eq!(out["output"], "busy\n", "what it printed stays readable");
+        assert!(!held(id), "its budget share is free");
+        // The run's own answer, when it comes, still replaces this one; a second stop changes nothing.
+        keep_result(id, "busy\ndone\n".into(), json!({"ok": false, "exit_code": 137, "error": vm::run_image::STOPPED_BY_YOU, "output": "done"}));
+        ended_by_stop(id);
+        assert_eq!(output(conv, id, 0)["output"], "busy\ndone\n");
+        // The budget counts only runs that hold a share, and a stop marks the run only once its
+        // container is gone (a failed rm leaves the share held).
+        assert!(body_of("async fn image_run(").contains("let active = active_container_runs();"));
+        let stop = body_of("pub(crate) async fn stop_background(");
+        assert!(stop.contains("if gone {\n            ended_by_stop(session_id);"), "{stop}");
+        locked(&BACKGROUND).retain(|(run_id, _)| run_id != id);
     }
 
     #[test]

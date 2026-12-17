@@ -144,7 +144,7 @@ pub fn ensure_box(engine: &dyn Commands, spec: &BoxSpec) -> Result<BoxReady, Str
             return Ok(BoxReady::Ready(name));
         }
         if same {
-            ok(podman(engine, &["start", &name])?, "started")?;
+            start(engine, &name)?;
             return Ok(BoxReady::Ready(name));
         }
         ok(podman(engine, &["rm", "-f", &name])?, "replaced")?;
@@ -157,6 +157,27 @@ pub fn ensure_box(engine: &dyn Commands, spec: &BoxSpec) -> Result<BoxReady, Str
     }
     ok(made, "made")?;
     Ok(BoxReady::Ready(name))
+}
+
+/// Start a box that was not running, idempotently. `.State.Running` is false for a paused or
+/// stopping box too, and another call may start it between the look and the start: Podman then
+/// refuses ("must be in Created or Stopped state to be started: container state improper",
+/// S9.9 review cases). On that answer the box's state decides: running is ready, paused is
+/// unpaused, anything else (stopping) is stopped and started once.
+fn start(engine: &dyn Commands, name: &str) -> Result<(), String> {
+    let started = podman(engine, &["start", name])?;
+    if started.exit_code == 0 || !String::from_utf8_lossy(&started.stderr).contains("container state improper") {
+        return ok(started, "started");
+    }
+    let status = podman(engine, &["container", "inspect", "--format", "{{.State.Status}}", name])?;
+    match String::from_utf8_lossy(&status.stdout).trim() {
+        "running" => Ok(()),
+        "paused" => ok(podman(engine, &["unpause", name])?, "started"),
+        _ => {
+            ok(podman(engine, &["stop", name])?, "started")?;
+            ok(podman(engine, &["start", name])?, "started")
+        }
+    }
 }
 
 /// Every folder a box mounts, made inside an existing sandbox: Podman refuses a missing one
@@ -210,11 +231,14 @@ mod tests {
         jobs: Mutex<Vec<Vec<String>>>,
         /// `podman run` fails like crun without cgroups (S1.10).
         refuse_caps: bool,
+        /// While set, `start` is refused as "container state improper" and `.State.Status` says
+        /// this; `unpause` and `stop` clear it.
+        busy: Mutex<Option<&'static str>>,
     }
 
     impl Podman {
         fn new(state: Option<(bool, String, String, String)>) -> Self {
-            Self { state: Mutex::new(state), jobs: Mutex::new(Vec::new()), refuse_caps: false }
+            Self { state: Mutex::new(state), jobs: Mutex::new(Vec::new()), refuse_caps: false, busy: Mutex::new(None) }
         }
         fn verbs(&self) -> Vec<String> {
             self.jobs.lock().unwrap().iter().map(|j| j[0].clone()).collect()
@@ -231,7 +255,19 @@ mod tests {
                 return done(0, String::new()); // the image is built; image.rs covers building it
             }
             self.jobs.lock().unwrap().push(job.args.clone());
+            let mut busy = self.busy.lock().unwrap();
             match a[0] {
+                "container" if a.contains(&"{{.State.Status}}") => done(0, format!("{}\n", busy.unwrap_or("exited"))),
+                "start" if busy.is_some() => Ok(JobResult {
+                    exit_code: 125,
+                    stdout: Vec::new(),
+                    stderr: b"Error: unable to start container \"abc\": container abc must be in Created or Stopped state to be started: container state improper\n".to_vec(),
+                }),
+                "unpause" | "stop" => {
+                    state.as_mut().unwrap().0 = a[0] == "unpause";
+                    *busy = None;
+                    done(0, String::new())
+                }
                 "container" => match &*state {
                     Some((running, mounts, image, caps)) => done(0, format!("{running} {mounts} {image} {caps}\n")),
                     None => done(125, String::new()),
@@ -414,6 +450,27 @@ mod tests {
         // Running now: nothing more to do.
         assert_eq!(ensure_box(&podman, &spec(&root)), Ok(BoxReady::Ready("ducky-chat-1".into())));
         assert_eq!(podman.verbs(), ["container", "start", "container"]);
+    }
+
+    #[test]
+    fn a_box_that_is_up_or_on_its_way_is_never_an_error() {
+        let _s = image::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let root = PathBuf::from("/data/sandboxes/chat-1");
+        let (mounts, image, caps) = current(&spec(&root));
+        // Started by another call between the look and the start: ready, nothing else sent.
+        // Paused: unpaused. Stopping: stopped, then started once.
+        for (status, then) in [("running", &[][..]), ("paused", &["unpause"][..]), ("stopping", &["stop", "start"][..])] {
+            let podman = Podman::new(Some((false, mounts.clone(), image.clone(), caps.clone())));
+            *podman.busy.lock().unwrap() = Some(status);
+            assert_eq!(ensure_box(&podman, &spec(&root)), Ok(BoxReady::Ready("ducky-chat-1".into())), "{status}");
+            let verbs = podman.verbs();
+            assert_eq!(&verbs[..3], ["container", "start", "container"], "{status}");
+            assert_eq!(&verbs[3..], then, "{status}");
+            assert!(!verbs.contains(&"rm".to_string()) && !verbs.contains(&"run".to_string()), "never made again: {verbs:?}");
+        }
+        // Any other refusal is still the person-facing error.
+        let podman = Podman::new(Some((false, mounts, image, caps)));
+        assert!(start(&podman, "ducky-chat-1").is_ok(), "a plain start");
     }
 
     #[test]
