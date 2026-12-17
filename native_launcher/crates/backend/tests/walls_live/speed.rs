@@ -704,6 +704,20 @@ fn open_files(pid: i64, proc: &backend::proc::Proc) -> u32 {
     }
 }
 
+/// Linux: the backend's threads by name, most first (`/proc/<pid>/task/*/comm`), so a thread
+/// leak names its source. Empty elsewhere.
+fn thread_names(pid: i64) -> String {
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return String::new() };
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for task in tasks.flatten() {
+        let name = std::fs::read_to_string(task.path().join("comm")).unwrap_or_default();
+        *counts.entry(name.trim().to_string()).or_default() += 1;
+    }
+    let mut named: Vec<_> = counts.into_iter().collect();
+    named.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    named.iter().map(|(name, n)| format!("{name} x{n}")).collect::<Vec<_>>().join(", ")
+}
+
 fn sample(pid: i64) -> Sample {
     let table = backend::proc::table();
     let proc = table.get(&pid).unwrap_or_else(|| panic!("the backend ({pid}) is gone"));
@@ -796,7 +810,14 @@ fn leak_walled_commands_return_to_baseline() {
     std::thread::sleep(SETTLE);
     let end = sample(pid);
     eprintln!("speed: {case}: warm-up {warm:?}, end {end:?}");
-    judge_back(warm, end).unwrap_or_else(|why| panic!("{case}: {why}"));
+    judge_back(warm, end).unwrap_or_else(|why| {
+        let mut names: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        let table = backend::proc::table();
+        for child in tree_of(pid) {
+            *names.entry(table.get(&child).map_or("(gone)".into(), |proc| proc.name.clone())).or_default() += 1;
+        }
+        panic!("{case}: {why}; threads now: {}; the backend's processes: {names:?}", thread_names(pid))
+    });
     match host_busy(&spins) {
         Some(why) => eprintln!("speed: {case}: unmeasured (memory only): {why}"),
         None => eprintln!("speed: {case}: {}", judge_memory(&memory).unwrap_or_else(|why| panic!("{case}: {why}"))),
@@ -852,7 +873,7 @@ fn leak_relay_sockets_close() {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let first = ask();
-        if first.text.contains(relay::NO_NATIVE_RELAY) {
+        if first.text.contains(relay::NO_RELAY_YET) {
             return eprintln!("walls-live: skipped, the relay does not run for this PC's native walls yet (S3.6b): {}", first.text);
         }
         if first.answer == Answer::Ok && first.text.contains(LOOP_BODY) {

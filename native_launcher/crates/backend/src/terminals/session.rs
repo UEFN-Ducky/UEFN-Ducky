@@ -85,10 +85,21 @@ fn is_walls_helper(name: &str) -> bool {
 /// Bounded to 8 hops, matching Python's `shell_has_foreground_child`.
 pub(crate) fn real_shell_pid(procs: &crate::proc::Table, pid: i64) -> i64 {
     let mut cur = pid;
+    let named = |pid: &i64, name: &str| procs.get(pid).is_some_and(|proc| proc.name == name);
     for _ in 0..8 {
         let Some(parent) = procs.get(&cur) else { break };
         let kids = non_console_children(procs, cur);
-        if kids.len() == 1 && procs.get(&kids[0]).is_some_and(|kid| !parent.name.is_empty() && (kid.name.eq_ignore_ascii_case(&parent.name) || is_walls_helper(&parent.name))) {
+        // Linux walls: the helper starts its network (`sh` -> `slirp4netns`) beside `bwrap`,
+        // and the shell is under `bwrap`: neither is a command the person runs.
+        if is_walls_helper(&parent.name) {
+            if let Some(&bwrap) = kids.iter().find(|kid| named(kid, "bwrap")) {
+                cur = bwrap;
+                continue;
+            }
+        }
+        // bwrap -> bwrap (its namespace's first process) -> MXC's `sh` runner -> the shell.
+        let walls_runner = parent.name == "bwrap" || (parent.name == "sh" && named(&parent.ppid, "bwrap"));
+        if kids.len() == 1 && procs.get(&kids[0]).is_some_and(|kid| !parent.name.is_empty() && (kid.name.eq_ignore_ascii_case(&parent.name) || is_walls_helper(&parent.name) || walls_runner)) {
             cur = kids[0];
             continue;
         }
@@ -748,6 +759,31 @@ mod tests {
         let plain = named_procs(&[(50, 1, "powershell.exe", 10.0), (52, 50, "python.exe", 12.0)]);
         assert_eq!(real_shell_pid(&plain, 50), 50);
         assert!(is_walls_helper(&helper.to_lowercase()) && !is_walls_helper("") && !is_walls_helper("powershell.exe"));
+    }
+
+    #[test]
+    fn a_linux_walled_shell_is_found_under_bwrap_and_its_network() {
+        // As a walled terminal runs on Linux (WSL, Dec 2026): helper -> sh -> slirp4netns, and
+        // helper -> bwrap -> bwrap -> sh (MXC's runner) -> bash.
+        let helper = crate::sandbox::walls::CONSOLE_HELPER;
+        let idle = named_procs(&[
+            (594, 1, helper, 10.0),
+            (632, 594, "sh", 10.1),
+            (634, 594, "bwrap", 10.1),
+            (635, 634, "bwrap", 10.2),
+            (637, 632, "slirp4netns", 10.2),
+            (643, 635, "sh", 10.3),
+            (644, 643, "bash", 10.4),
+        ]);
+        assert_eq!(real_shell_pid(&idle, 594), 644, "the shell, not the walls around it");
+        assert!(non_console_children(&idle, real_shell_pid(&idle, 594)).is_empty(), "an idle walled shell runs nothing");
+        assert!(stop_left_running_roots(&idle, 594, None).is_empty(), "a timeout never stops the walls themselves");
+        let mut busy = idle.clone();
+        busy.extend(named_procs(&[(700, 644, "cargo", 12.0)]));
+        assert_eq!(stop_left_running_roots(&busy, 594, None), vec![700]);
+        // The person's own `sh` under MXC's runner is the shell.
+        let own_sh = named_procs(&[(1, 0, helper, 1.0), (2, 1, "bwrap", 1.1), (3, 2, "bwrap", 1.2), (4, 3, "sh", 1.3), (5, 4, "sh", 1.4)]);
+        assert_eq!(real_shell_pid(&own_sh, 1), 5);
     }
 
     #[test]

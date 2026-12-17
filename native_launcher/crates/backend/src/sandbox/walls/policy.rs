@@ -26,6 +26,11 @@ pub const TELEMETRY_OFF: TelemetryConfig = TelemetryConfig { enabled: Some(false
 pub const PRIVATE_RANGES: [&str; 7] =
     ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10", "fc00::/7", "fe80::/10"];
 
+/// Linux walls' DNS: slirp4netns's forwarder, where MXC points a walled program when the PC
+/// resolves through a loopback stub (systemd-resolved's `127.0.0.53`, as on Ubuntu). It answers
+/// DNS only and sits inside `10.0.0.0/8`, so the LAN deny keeps it open or no name resolves.
+pub const SLIRP_DNS: &str = "10.0.2.3/32";
+
 /// S1.6: with `hostLoopback` allowed, ProcessContainer ignores port denies without an error.
 pub const OPEN_LOOPBACK_PORTS: &str = "Port blocks do not hold with open loopback on Windows.";
 
@@ -166,7 +171,13 @@ fn egress_deny(os: Os, policy: &Policy) -> Option<Vec<NetworkRulePolicy>> {
     } else {
         PRIVATE_RANGES
             .iter()
-            .map(|cidr| NetworkRulePolicy { to: Some(vec![NetworkPeerPolicy::new(*cidr)]), ports: None })
+            .map(|cidr| {
+                let mut peer = NetworkPeerPolicy::new(*cidr);
+                if os == Os::Linux && *cidr == "10.0.0.0/8" {
+                    peer.except = Some(vec![SLIRP_DNS.to_string()]);
+                }
+                NetworkRulePolicy { to: Some(vec![peer]), ports: None }
+            })
             .collect()
     };
     rules.extend(deny_ports(&policy.deny_ports));
@@ -289,6 +300,19 @@ mod tests {
         // Seatbelt has no egress rule engine: no rules at all, or MXC rejects the request.
         let mac = request(Os::Mac, &p, &command()).unwrap();
         assert!(mac.network.unwrap().egress.unwrap().deny.is_none());
+    }
+
+    #[test]
+    fn linux_walls_keep_slirps_dns_forwarder_open_and_only_it() {
+        let p = Policy { lan: false, ..policy() };
+        let deny = request(Os::Linux, &p, &command()).unwrap().network.unwrap().egress.unwrap().deny.unwrap();
+        let peers: Vec<_> = deny.iter().filter_map(|rule| rule.to.as_ref()).map(|to| &to[0]).collect();
+        let ten = peers.iter().find(|peer| peer.cidr == "10.0.0.0/8").unwrap();
+        assert_eq!(ten.except.as_deref(), Some(&[SLIRP_DNS.to_string()][..]), "names resolve through slirp");
+        assert!(peers.iter().filter(|peer| peer.cidr != "10.0.0.0/8").all(|peer| peer.except.is_none()), "the rest of the LAN stays closed");
+        // Windows has no slirp: its block has no hole.
+        let win = request(Os::Windows, &p, &command()).unwrap().network.unwrap().egress.unwrap().deny.unwrap();
+        assert!(win.iter().filter_map(|rule| rule.to.as_ref()).all(|to| to[0].except.is_none()));
     }
 
     #[test]

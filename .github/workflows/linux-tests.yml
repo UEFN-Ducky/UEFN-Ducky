@@ -212,14 +212,17 @@ jobs:
           CASES = [
               {"case": "walls-interface", "runner": "ubuntu-24.04", "target": "lib", "filters": "sandbox::walls::",
                "ignored": False, "needs": "", "heavy": False, "timeout": 30, "requires": "any Linux"},
+              # The native rows: 300 s a case, so one case that hangs (round 5: no DNS) is killed
+              # and reported alone instead of running the whole row into its 30-minute cancel.
               {"case": "native-22.04", "runner": "ubuntu-22.04", "target": "walls_live", "filters": "report_level escape tools speed::leak_",
-               "ignored": True, "needs": "cgroup2", "heavy": False, "timeout": 30, "requires": "kernel>=5.13, unprivileged userns"},
+               "ignored": True, "needs": "cgroup2", "heavy": False, "timeout": 30, "requires": "kernel>=5.13, unprivileged userns",
+               "test_limit": 300},
               {"case": "apparmor-24.04", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "report_level escape tools speed::leak_",
                "ignored": True, "needs": "apparmor,cgroup2", "heavy": False, "timeout": 30, "requires": "kernel>=5.13, AppArmor>=3.0",
-               "userns_check": True},
+               "userns_check": True, "test_limit": 300},
               {"case": "native-24.04-arm", "runner": "ubuntu-24.04-arm", "target": "walls_live", "filters": "report_level escape tools speed::leak_",
                "ignored": True, "needs": "apparmor,cgroup2", "heavy": False, "timeout": 30, "requires": "aarch64, kernel>=5.13, AppArmor>=3.0",
-               "userns_check": True},
+               "userns_check": True, "test_limit": 300},
               # The watchdog cases that start no container, by name (watchdog_shutdown_owned_only
               # starts one, so on Linux it ends "not in this version on Linux").
               {"case": "memcg-fallback", "runner": "ubuntu-24.04", "target": "walls_live",

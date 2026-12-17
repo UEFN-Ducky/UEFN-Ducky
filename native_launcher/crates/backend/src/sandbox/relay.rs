@@ -36,6 +36,8 @@ pub const MAX_LIVE_PER_CHAT: usize = 256;
 pub const AT_CAP: &str = "This sandbox port already has 64 connections open through Ducky: close some, or look for a client that reconnects in a loop.";
 /// At most one refusal line per forward this often.
 const LOG_EVERY: Duration = Duration::from_secs(60);
+/// How every "no relay through these native walls yet" answer starts (S3.6b), on any OS.
+pub const NO_RELAY_YET: &str = "This sandbox's servers can't be reached from outside its walls";
 /// Windows native walls: nothing relays through them yet (S3.6b).
 pub const NO_NATIVE_RELAY: &str = "This sandbox's servers can't be reached from outside its walls on Windows. Allow local servers for this sandbox in the Sandbox tab (weaker walls), or use a VM sandbox.";
 
@@ -69,7 +71,7 @@ pub fn way(walls: Walls, windows: bool) -> Result<Way, String> {
         Walls::Off | Walls::Native { loopback_open: true } => Ok(Way::Direct),
         Walls::Native { loopback_open: false } if windows => Err(NO_NATIVE_RELAY.to_string()),
         // ponytail: closed native loopback off Windows has no relay either; S3.6b covers both.
-        Walls::Native { loopback_open: false } => Err("This sandbox's servers can't be reached from outside its walls.".to_string()),
+        Walls::Native { loopback_open: false } => Err(format!("{NO_RELAY_YET}.")),
         Walls::Vm => Ok(Way::Vm),
     }
 }
@@ -567,6 +569,10 @@ pub(super) mod tests {
     fn windows_native_walls_answer_no_native_relay() {
         assert_eq!(way(Walls::Native { loopback_open: false }, true), Err(NO_NATIVE_RELAY.to_string()));
         assert!(NO_NATIVE_RELAY.starts_with("This sandbox's servers can't be reached from outside its walls on Windows."));
+        // Every OS's "no relay yet" starts the same, so a caller can tell it from a failure.
+        for windows in [true, false] {
+            assert!(way(Walls::Native { loopback_open: false }, windows).unwrap_err().starts_with(NO_RELAY_YET));
+        }
     }
 
     #[test]
