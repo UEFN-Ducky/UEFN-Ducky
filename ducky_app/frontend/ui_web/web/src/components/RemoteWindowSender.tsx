@@ -28,6 +28,19 @@ const STUN: RTCConfiguration = {
   rtcpMuxPolicy: "require",
 };
 
+/** Only the viewer's "input" channel drives the window, and only `{type: string, …}` objects.
+ *  ponytail: the backend's window_input stays the real gate; this just drops stray channels. */
+export function inputEvent(label: string, data: unknown): Record<string, unknown> | null {
+  if (label !== "input" || typeof data !== "string") return null;
+  try {
+    const event: unknown = JSON.parse(data);
+    if (!event || typeof event !== "object" || Array.isArray(event)) return null;
+    return typeof (event as { type?: unknown }).type === "string" ? (event as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
 type Session = {
   pc: RTCPeerConnection;
   hwnd: string;
@@ -103,14 +116,10 @@ async function openSession(sessionId: string, hwnd: string): Promise<Session | n
     if (pc.connectionState === "failed" || pc.connectionState === "closed") teardown(sessionId);
   };
   pc.ondatachannel = (ev) => {
+    const label = ev.channel.label;
     ev.channel.onmessage = (msg) => {
-      if (typeof msg.data !== "string") return;
-      try {
-        const event = JSON.parse(msg.data) as Record<string, unknown>;
-        void inject?.(hwnd, event);
-      } catch {
-        /* ignore */
-      }
+      const event = inputEvent(label, msg.data);
+      if (event) void inject?.(hwnd, event);
     };
   };
   abort.signal.addEventListener("abort", () => {

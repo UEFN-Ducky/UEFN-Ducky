@@ -8,6 +8,16 @@
 /** URL path prefix served by panel_httpd → backend.uefn_plugins.webview. */
 export const PLUGIN_UI_ROUTE_PREFIX = "plugin-ui";
 
+/** One cache-buster per app load: a remount reuses the cached file, a restart fetches fresh.
+ *  ponytail: a plugin updated mid-session shows its new CSS/JS after restart; key by the
+ *  plugin's version once appearance contributions carry one. */
+const ASSET_STAMP = Date.now();
+
+/** `plugin-ui/<plugin>/<entry>?t=<stamp>`, stable for this app load. */
+export function pluginAssetPath(pluginId: string, entry: string): string {
+  return `${PLUGIN_UI_ROUTE_PREFIX}/${pluginId}/${entry.replace(/^\/+/, "")}?t=${ASSET_STAMP}`;
+}
+
 /**
  * iframe sandbox flags.
  * - allow-scripts: run plugin JS

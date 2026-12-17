@@ -5,7 +5,7 @@ import { assetUrl as desktopAssetUrl } from "../remote/assetBase";
 import { useAppearance } from "./AppearanceContext";
 import { parsePluginSkinId } from "./appearancePluginIds";
 import { usePluginContributions } from "../hooks/usePluginContributions";
-import { PLUGIN_UI_ROUTE_PREFIX } from "../plugin-ui/constants";
+import { pluginAssetPath } from "../plugin-ui/constants";
 import { handlePluginFault } from "../plugin-ui/pluginCrashGuard";
 
 export type AppearanceSkinSlots = {
@@ -51,7 +51,7 @@ function runSkinCleanup(key: string): void {
 }
 
 function assetUrl(pluginId: string, entry: string): string {
-  return desktopAssetUrl(`${PLUGIN_UI_ROUTE_PREFIX}/${pluginId}/${entry.replace(/^\/+/, "")}?t=${Date.now()}`);
+  return desktopAssetUrl(pluginAssetPath(pluginId, entry));
 }
 
 export function AppearanceSkinBridge() {

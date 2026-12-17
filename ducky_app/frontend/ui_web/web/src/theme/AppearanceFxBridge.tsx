@@ -6,7 +6,7 @@ import { useAppearance } from "./AppearanceContext";
 import { MATRIX_EFFECT_ID, mountMatrixFx } from "./matrixFx";
 import { parsePluginEffectId } from "./appearancePluginIds";
 import { usePluginContributions } from "../hooks/usePluginContributions";
-import { PLUGIN_UI_ROUTE_PREFIX } from "../plugin-ui/constants";
+import { pluginAssetPath } from "../plugin-ui/constants";
 import { handlePluginFault } from "../plugin-ui/pluginCrashGuard";
 
 declare global {
@@ -47,8 +47,7 @@ function runFxCleanup(key: string): void {
 }
 
 function effectScriptUrl(pluginId: string, entry: string): string {
-  const path = entry.replace(/^\/+/, "");
-  return assetUrl(`${PLUGIN_UI_ROUTE_PREFIX}/${pluginId}/${path}?t=${Date.now()}`);
+  return assetUrl(pluginAssetPath(pluginId, entry));
 }
 
 export function AppearanceFxBridge() {

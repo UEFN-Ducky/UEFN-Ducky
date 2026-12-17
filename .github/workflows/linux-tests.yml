@@ -171,6 +171,14 @@ jobs:
         working-directory: ducky_app/frontend/ui_web/web
         run: npm test
 
+      # vitest strips types without checking them; this is the only check of the test files' types.
+      # ponytail: reports only until the existing backlog is fixed, then drop continue-on-error.
+      - name: Test file types
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        working-directory: ducky_app/frontend/ui_web/web
+        run: npm run typecheck:test
+
   # Checks the walls setup before any runner starts: the commit is the one asked for, every
   # case names a known runner and nonempty test filters, disabled cases say why, both walls
   # workflows read no secrets and clean up before they write a result. Then hands out the matrix.

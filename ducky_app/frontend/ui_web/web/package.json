@@ -11,6 +11,7 @@
     "lint": "eslint src && node scripts/check-no-inline-styles.mjs && node scripts/check-automations-css.mjs && node scripts/check-shipped-ui.mjs",
     "pretest": "node scripts/ensure-verse-assets.mjs",
     "test": "node scripts/run-vitest.mjs",
+    "typecheck:test": "tsc -p tsconfig.test.json",
     "test:soak": "vitest run src/perf/soak.test.tsx",
     "preview": "vite preview"
   },

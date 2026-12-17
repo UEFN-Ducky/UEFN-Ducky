@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef } from "react";
 import { assetUrl } from "../remote/assetBase";
 import { usePluginContributions, type PluginAppearanceCss } from "../hooks/usePluginContributions";
-import { PLUGIN_UI_ROUTE_PREFIX } from "../plugin-ui/constants";
+import { pluginAssetPath } from "../plugin-ui/constants";
 import { useAppearance } from "./AppearanceContext";
 import {
   isPluginProfileId,
@@ -13,8 +13,7 @@ import {
 import { handlePluginFault } from "../plugin-ui/pluginCrashGuard";
 
 function cssUrl(row: PluginAppearanceCss): string {
-  const entry = row.entry.replace(/^\/+/, "");
-  return assetUrl(`${PLUGIN_UI_ROUTE_PREFIX}/${row.plugin_id}/${entry}?t=${Date.now()}`);
+  return assetUrl(pluginAssetPath(row.plugin_id, row.entry));
 }
 
 export function AppearanceCssBridge() {
