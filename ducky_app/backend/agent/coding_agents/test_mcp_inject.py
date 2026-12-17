@@ -183,7 +183,9 @@ def test_coding_agents_get_one_fixed_uefn_line(monkeypatch, folder, online):
 # person allows it; the tool's own description carries the rest.
 # +177 (Dec 13 2026): words typed instead of a question card's option are the answer, so agents
 # answer them instead of putting the same card back up.
-PROMPT_CEILING_CHARS = {"island": 35_389, "folder": 28_899}
+# +109 (Dec 13 2026, S3.10b): a team member commits in its worktree and pushes from a terminal
+# in the project folder (`git push origin <commit>:main`), in the team rules and the hard rules.
+PROMPT_CEILING_CHARS = {"island": 35_498, "folder": 29_008}
 
 
 @pytest.mark.parametrize("kind", ["island", "folder"])
