@@ -345,6 +345,14 @@ pub fn service_jobs(job: &JobSpec, owner: &OwnerKey) -> Result<Vec<JobSpec>, Str
     jobs_recorded(job, owner, &super::containers::service_steps, recording.as_ref())
 }
 
+/// The chat's container for `svc`: its full name as `sandbox_container_create` answered it
+/// (`ducky-<chat>-web`), or the service name it was made from. Any other name gets this chat's
+/// prefix, so another chat's container is never reached.
+fn own_container(owner: &OwnerKey, svc: &str) -> String {
+    let mine = super::containers::service_container(owner, "");
+    if svc.starts_with(&mine) && svc.len() > mine.len() { svc.to_string() } else { super::containers::service_container(owner, svc) }
+}
+
 /// `containers::service_steps`' shape: (owner, project, verb, service, image) → podman argument lists.
 type ImageSteps<'a> = dyn Fn(&OwnerKey, &str, &str, &str, &str) -> Result<Vec<Vec<String>>, String> + 'a;
 
@@ -411,7 +419,10 @@ fn jobs_recorded(job: &JobSpec, owner: &OwnerKey, image_steps: &ImageSteps<'_>, 
         "up" => vec![podman(up(&[]))],
         "recover" => vec![podman(compose(None, &["up", "-d", "--no-build", "--pull", "never", svc]))],
         "update" => vec![podman(up(&["--force-recreate", "--no-deps"]))],
-        "start" | "stop" | "restart" => vec![podman(compose(None, &[verb, svc]))],
+        // One service is one container (`containers::service_container`): plain podman. `podman
+        // compose` here ran the PC's own Docker Desktop docker-compose as Podman's external
+        // provider (S9.23). A name is always this chat's own container.
+        "start" | "stop" | "restart" => vec![podman(vec![verb.to_string(), own_container(owner, svc)])],
         "down" if svc == owner.sandbox => vec![podman(compose(None, &["down", "--remove-orphans"]))],
         "down" => vec![podman(compose(None, &["rm", "--stop", "--force", svc]))],
         "pull" => {
@@ -1142,9 +1153,9 @@ mod tests {
         let one = |args: &[&str], cwd: Option<&str>| service_jobs(&svc_job(args, cwd, &[]), &shop()).unwrap();
         let cases: Vec<(Vec<JobSpec>, Vec<Vec<String>>)> = vec![
             (one(&["up", "db"], None), vec![compose(&["up", "-d", "--no-build", "--pull", "never", "db"])]),
-            (one(&["start", "db"], None), vec![compose(&["start", "db"])]),
-            (one(&["stop", "db"], None), vec![compose(&["stop", "db"])]),
-            (one(&["restart", "db"], None), vec![compose(&["restart", "db"])]),
+            (one(&["start", "db"], None), vec![vec!["start".into(), "ducky-chat-1-db".into()]]),
+            (one(&["stop", "db"], None), vec![vec!["stop".into(), "ducky-chat-1-db".into()]]),
+            (one(&["restart", "ducky-chat-1-web"], None), vec![vec!["restart".into(), "ducky-chat-1-web".into()]]),
             (one(&["recover", "db"], None), vec![compose(&["up", "-d", "--no-build", "--pull", "never", "db"])]),
             (one(&["update", "api"], None), vec![compose(&["up", "-d", "--no-build", "--pull", "never", "--force-recreate", "--no-deps", "api"])]),
             (one(&["down", "api"], None), vec![compose(&["rm", "--stop", "--force", "api"])]),
@@ -1256,10 +1267,16 @@ mod tests {
     fn an_agents_stop_reaches_only_its_owners_service() {
         let a = service_jobs(&svc_job(&["stop", "db"], None, &[]), &OwnerKey::new("chat-a", "shop")).unwrap();
         let b = service_jobs(&svc_job(&["stop", "db"], None, &[]), &OwnerKey::new("chat-b", "shop")).unwrap();
-        let pa = crate::sandbox::vm::stacks::project_name("chat-a", "shop");
         assert_eq!(a.len(), 1);
-        assert_eq!(a[0].args, ["compose", "-p", pa.as_str(), "stop", "db"]);
-        assert_ne!(a[0].args[2], b[0].args[2], "same service name, other chat: another project");
+        assert_eq!(a[0].args, ["stop", "ducky-chat-a-db"]);
+        assert_eq!(b[0].args, ["stop", "ducky-chat-b-db"], "same service name, other chat: its own container");
+        // Another chat's full container name never reaches that container.
+        let other = service_jobs(&svc_job(&["restart", "ducky-chat-b-db"], None, &[]), &OwnerKey::new("chat-a", "shop")).unwrap();
+        assert_eq!(other[0].args, ["restart", "ducky-chat-a-ducky-chat-b-db"]);
+        for verb in ["start", "stop", "restart"] {
+            let jobs = service_jobs(&svc_job(&[verb, "web"], None, &[]), &OwnerKey::new("chat-a", "shop")).unwrap();
+            assert!(!jobs.iter().any(|j| j.args.iter().any(|a| a == "compose")), "{verb}: plain podman, never compose");
+        }
     }
 
     // --- recorded service builds -----------------------------------------------------------

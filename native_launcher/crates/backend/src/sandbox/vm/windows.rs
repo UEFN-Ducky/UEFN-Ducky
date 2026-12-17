@@ -102,6 +102,8 @@ pub fn machine_env(data: &Path, podman_bin: &Path) -> Vec<(String, String)> {
         ("TEMP".into(), at("temp")),
         ("TMP".into(), at("temp")),
         ("PATH".into(), path),
+        // PATH keeps the PC's own folders (wsl.exe, OpenSSH): never its compose.
+        super::compose::provider(),
     ]
 }
 
@@ -707,6 +709,12 @@ mod tests {
         // A Windows PATH: `C:\…` holds the separator of every other OS, where it can't be joined.
         if cfg!(windows) {
             assert!(get("PATH").contains("OpenSSH") && get("PATH").starts_with(r"C:\tools\podman\usr\bin"));
+        }
+        // `podman compose` runs Ducky's pinned compose, never one the PC's PATH holds (Docker Desktop's).
+        let provider = get(super::super::compose::PROVIDER_ENV);
+        assert!(std::path::Path::new(&provider).starts_with(super::super::compose::compose_root()), "{provider}");
+        for env in [super::super::cluster::podman_env(&data, Path::new("bin")), super::super::rootless::linux_podman_env(Path::new("c.conf"))] {
+            assert!(env.iter().any(|(k, v)| k == super::super::compose::PROVIDER_ENV && *v == provider), "{env:?}");
         }
         let system = scratch();
         assert_eq!(missing_tool(&system), wsl::WslState::NotInstalled.reason());

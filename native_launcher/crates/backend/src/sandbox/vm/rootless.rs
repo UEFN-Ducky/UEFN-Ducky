@@ -40,7 +40,7 @@ pub fn write_containers_conf(dir: &Path) -> std::io::Result<PathBuf> {
 /// Ducky's Podman environment on Linux: the override file on top of the
 /// person's config.
 pub fn linux_podman_env(conf: &Path) -> Vec<(String, String)> {
-    vec![(CONF_OVERRIDE.into(), conf.to_string_lossy().into_owned())]
+    vec![(CONF_OVERRIDE.into(), conf.to_string_lossy().into_owned()), super::compose::provider()]
 }
 
 /// Environment for every `kind` call on every OS: Ducky's Podman environment

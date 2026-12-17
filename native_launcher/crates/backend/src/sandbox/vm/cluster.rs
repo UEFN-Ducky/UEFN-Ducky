@@ -636,6 +636,7 @@ pub fn podman_env(data: &Path, podman_bin: &Path) -> Vec<(String, String)> {
         ("TMP".into(), at("temp")),
         ("APPDATA".into(), at("appdata")),
         ("PATH".into(), path),
+        super::compose::provider(),
     ]
 }
 

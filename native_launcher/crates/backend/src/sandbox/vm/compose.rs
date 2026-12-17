@@ -94,6 +94,17 @@ pub fn compose_root() -> PathBuf {
     paths::tools_root().join("compose")
 }
 
+/// `PODMAN_COMPOSE_PROVIDER` for every Podman Ducky runs: its own pinned compose, downloaded or
+/// not. Without it `podman compose` took the first compose on the PC's PATH, Docker Desktop's
+/// `docker-compose.exe` (S9.23); a missing pinned file fails plainly instead.
+pub const PROVIDER_ENV: &str = "PODMAN_COMPOSE_PROVIDER";
+
+pub fn provider() -> (String, String) {
+    let os = if cfg!(windows) { Os::Windows } else { Os::Linux };
+    let path = pinned_for(os).map(|spec| binary_in(&compose_root(), spec)).unwrap_or_else(|_| compose_root().join("docker-compose"));
+    (PROVIDER_ENV.into(), path.to_string_lossy().into_owned())
+}
+
 pub fn binary_in(root: &Path, spec: &Manifest) -> PathBuf {
     root.join(spec.folder).join(spec.check)
 }

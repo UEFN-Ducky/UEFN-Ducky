@@ -1334,14 +1334,15 @@ pub(crate) mod tests {
         let p = paths();
         // Windows: the moved profile `windows::machine_env` builds (PATH is Ducky's own plus
         // Podman, OpenSSH and System32).
-        let allowed = ["USERPROFILE", "HOME", "APPDATA", "XDG_DATA_HOME", "TEMP", "TMP", "PATH", "CONTAINER_CONNECTION", "LIMA_HOME"];
+        // `PODMAN_COMPOSE_PROVIDER`: Ducky's pinned compose in its tools folder, never the PC's.
+        let allowed = ["USERPROFILE", "HOME", "APPDATA", "XDG_DATA_HOME", "TEMP", "TMP", "PATH", "CONTAINER_CONNECTION", "LIMA_HOME", "PODMAN_COMPOSE_PROVIDER"];
         for os in [Os::Windows, Os::Linux, Os::MacOs] {
             let cmd = podman(os, &p, "ducky-1").command(&["info"]);
             for (k, v) in cmd.get_envs() {
                 let k = k.to_string_lossy();
                 assert!(allowed.contains(&k.as_ref()), "{os:?} sets {k}");
                 let v = v.map(|v| v.to_string_lossy().into_owned()).unwrap_or_default();
-                if k != "PATH" {
+                if k != "PATH" && k != "PODMAN_COMPOSE_PROVIDER" {
                     assert!(!v.contains("sandboxes"), "{os:?} {k} points into a sandbox: {v}");
                 }
             }
