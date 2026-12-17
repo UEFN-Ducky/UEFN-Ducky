@@ -522,9 +522,24 @@ fn exact(id: &str) -> VmResult<()> {
 /// Podman saying the PATH is not there. Only words about a file: "not found" alone also
 /// covers a missing connection, socket or program, and calling those "no such file or
 /// folder" hid why every path of a running container read as missing (S9.23 rerun 4).
+/// "... could not be found on the host" is the client's side failing, not the container's
+/// path: Windows' podman.exe once mapped `cp ... -` to a host `/dev/stdout` (S9.23 rerun 5).
 fn missing(text: &str) -> bool {
     let t = text.to_lowercase();
-    ["no such file", "could not find", "does not exist"].iter().any(|k| t.contains(k)) && !t.contains("no such container")
+    ["no such file", "could not find", "does not exist"].iter().any(|k| t.contains(k)) && !t.contains("no such container") && !t.contains("on the host")
+}
+
+/// The argv the client runs for a read. On Windows `podman.exe cp <src> -` maps `-` to a host
+/// `/dev/stdout` that isn't there, so the archive is streamed by the machine's own Podman over
+/// `podman machine ssh` (one quoted remote line, as compose's guest calls do).
+fn route(os: engine::Os, machine: &str, args: &[&str]) -> Vec<String> {
+    match (os, args) {
+        (engine::Os::Windows, ["cp", src, "-"]) => {
+            let line = ["podman", "cp", src, "-"].map(super::vm::names::sh_quote).join(" ");
+            vec!["machine".into(), "ssh".into(), machine.into(), line]
+        }
+        _ => args.iter().map(|a| a.to_string()).collect(),
+    }
 }
 
 fn engine_err(text: impl ToString) -> VmError {
@@ -654,10 +669,11 @@ impl inspect::Engine for PodmanInspect {
 /// machine as the engine id, and its health read (never wakes it). Building this runs nothing.
 pub fn inspect_engine() -> PodmanInspect {
     let vm = engine::global();
-    let cmd = engine::podman(vm.os(), &engine::Paths::this_ducky(), vm.machine());
+    let (os, machine) = (vm.os(), vm.machine().to_string());
+    let cmd = engine::podman(os, &engine::Paths::this_ducky(), &machine);
     let health = Arc::clone(vm);
     PodmanInspect {
-        podman: Box::new(CommandPodman(Box::new(move |args: &[&str]| cmd.command(args)))),
+        podman: Box::new(CommandPodman(Box::new(move |args: &[&str]| cmd.command(&route(os, &machine, args))))),
         engine_id: vm.machine().to_string(),
         state: Box::new(move || Health::state(&*health)),
     }
@@ -1470,6 +1486,27 @@ mod tests {
         };
         assert!(err.contains("unable to connect"), "{err}");
         assert!(!missing("Error: no such container abc") && missing("stat /x: no such file or directory"));
+    }
+
+    #[test]
+    fn a_host_side_stdout_error_is_an_engine_error_and_windows_reads_through_the_machine() {
+        use inspect::Engine as _;
+        let host = "Error: \"/dev/stdout\" could not be found on the host: no such file or directory";
+        assert!(!missing(host));
+        let eng = archives(move |_| Err(host.into()));
+        let err = match eng.list(ID, "/etc/nginx", 50) {
+            Err(e) => e.to_string(),
+            Ok(nodes) => panic!("a host-side failure listed {} entries", nodes.len()),
+        };
+        assert!(err.contains("/dev/stdout"), "{err}");
+        // Windows: the machine's own Podman streams the archive; other OSes call the client.
+        let src = format!("{ID}:/etc/my nginx");
+        assert_eq!(
+            route(engine::Os::Windows, "uefn-ducky-1a2b", &["cp", &src, "-"]),
+            ["machine", "ssh", "uefn-ducky-1a2b", &format!("'podman' 'cp' '{ID}:/etc/my nginx' '-'")]
+        );
+        assert_eq!(route(engine::Os::Linux, "m", &["cp", &src, "-"]), ["cp", src.as_str(), "-"]);
+        assert_eq!(route(engine::Os::Windows, "m", &["top", ID, "pid", "args"]), ["top", ID, "pid", "args"]);
     }
 
     #[test]
