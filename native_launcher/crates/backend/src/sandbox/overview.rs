@@ -58,6 +58,19 @@ pub fn overview(inv: &Inventory) -> Value {
     Value::Object(out)
 }
 
+/// [`overview`]'s `apps` with this PC's running sandbox apps added: the `app` rows
+/// `sandbox_rows` lists (`rows::native_rows`, one per running program). The engine's service
+/// rows alone were counted, so a running app read `total:0, running:0` (S9.12). An engine
+/// count never listed stays unknown (`null`).
+pub fn add_native_apps(out: &mut Value, running_apps: usize) {
+    let apps = &mut out["apps"];
+    for key in ["total", "running"] {
+        if let Some(n) = apps[key].as_u64() {
+            apps[key] = json!(n as usize + running_apps);
+        }
+    }
+}
+
 /// The actions every row offers while the engine runs; a stopped one starts, deletes and inspects.
 const SUPPORTS_RUNNING: [&str; 10] = ["start", "stop", "restart", "delete", "preview", "terminal", "inspect", "backup", "restore", "transfer"];
 const SUPPORTS_STOPPED: [&str; 3] = ["start", "delete", "inspect"];
@@ -497,6 +510,21 @@ mod tests {
         assert_eq!(a["rows"].as_array().unwrap().len(), 1, "live list: the host app only");
         assert_eq!(a["saved_rows"][0]["name"], "shop");
         assert_eq!(a["saved_rows"][0]["state"], "saved");
+    }
+
+    #[test]
+    fn running_sandbox_apps_count_with_the_services() {
+        let (inv, _probe, _) = setup(EngineState::Ready, 5);
+        inv.refresh("service");
+        let mut out = overview(&inv);
+        add_native_apps(&mut out, 1);
+        assert_eq!(out["apps"], json!({"total": 6, "running": 6, "saved": 0}));
+        let mut none = json!({"apps": {"total": 0, "running": 0, "saved": 0}});
+        add_native_apps(&mut none, 1);
+        assert_eq!(none["apps"], json!({"total": 1, "running": 1, "saved": 0}), "devapp alone");
+        let mut unknown = json!({"apps": {"total": null, "running": null, "saved": null}});
+        add_native_apps(&mut unknown, 2);
+        assert!(unknown["apps"]["total"].is_null(), "an unlisted engine count stays unknown");
     }
 
     #[test]

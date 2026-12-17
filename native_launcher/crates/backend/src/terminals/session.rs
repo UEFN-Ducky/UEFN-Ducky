@@ -183,6 +183,16 @@ pub fn sh_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\"'\"'"))
 }
 
+/// The shell a terminal really runs: a walled `bash` on Windows starts the pinned busybox as
+/// `<busybox> sh -i` (`manager::walled_shell`) and is `sh`; its reuse and `terminal_list` said
+/// `bash` while its first answer said `sh` (S9.12).
+pub fn shown_shell(label: &str, argv: &[String]) -> String {
+    if label == "bash" && argv.get(1).is_some_and(|word| word == "sh") {
+        return "sh".into();
+    }
+    label.to_string()
+}
+
 /// No progress bars in an agent's PowerShell: drawing one reads the console's screen, which
 /// a walled process may not ("Access is denied ... reading the console output buffer").
 pub const PS_QUIET: &str = "$ProgressPreference = 'SilentlyContinue';";
@@ -252,7 +262,10 @@ type BusyCallback = Arc<dyn Fn(bool) + Send + Sync>;
 
 pub struct Session {
     pub id: String,
+    /// The label its commands are wrapped for (`bash`, `powershell`, ...).
     pub shell: String,
+    /// The shell that really runs, as answers and the terminal list name it ([`shown_shell`]).
+    pub shown: String,
     pub cwd: String,
     pub title: String,
     pub hidden: bool,
@@ -316,6 +329,7 @@ impl Session {
         let session = Arc::new(Session {
             id: hex_id(12),
             shell: shell.to_string(),
+            shown: shown_shell(shell, argv),
             cwd: cwd.to_string(),
             title,
             hidden,
@@ -494,7 +508,7 @@ impl Session {
     pub fn to_dict(&self) -> Value {
         let state = self.state();
         json!({
-            "session_id": self.id, "shell": self.shell, "cwd": self.cwd, "title": self.title, "ws_url": self.ws_url(),
+            "session_id": self.id, "shell": self.shown, "cwd": self.cwd, "title": self.title, "ws_url": self.ws_url(),
             "busy": state.busy, "alive": state.alive, "exit_code": state.exit_code, "hidden": self.hidden, "owner": self.owner,
         })
     }
@@ -731,6 +745,16 @@ mod tests {
             assert!(!line.contains("Write-Output") && !line.contains("Invoke-Expression"), "{line}");
         }
         assert_eq!(sh_quote("plain-word_1.txt"), "plain-word_1.txt");
+    }
+
+    #[test]
+    fn a_walled_bash_that_runs_busybox_sh_is_named_sh() {
+        let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (label, argv) = super::super::manager::walled_shell("bash", Some(std::path::PathBuf::from(r"C:\Ducky\tools\busybox.exe")));
+        assert_eq!(shown_shell(&label, &argv.unwrap()), "sh");
+        assert_eq!(shown_shell("bash", &words(&["/bin/bash", "--noprofile", "--norc"])), "bash");
+        assert_eq!(shown_shell("bash", &words(&[r"C:\Program Files\Git\bin\bash.exe", "--login"])), "bash");
+        assert_eq!(shown_shell("powershell", &words(&["powershell.exe", "-NoLogo"])), "powershell");
     }
 
     fn procs(rows: &[(i64, i64)]) -> crate::proc::Table {

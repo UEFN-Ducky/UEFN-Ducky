@@ -660,7 +660,31 @@ fn short(value: &Value) -> Value {
 }
 
 pub fn events(sandbox: &Path) -> Vec<Value> {
-    manifest_read(sandbox)["events"].as_array().into_iter().flatten().filter(|e| e.is_object()).cloned().collect()
+    manifest_read(sandbox)["events"].as_array().into_iter().flatten().filter(|e| e.is_object()).map(names_only).collect()
+}
+
+/// An event's `env` as its sorted names and `ports` as a plain list: a value is never kept nor
+/// returned. A launch event kept the env's values (`sandbox_status` showed a token, S9.12);
+/// an old one is cleaned here as it is read, and on the next write.
+fn names_only(event: &Value) -> Value {
+    let mut event = event.clone();
+    let Some(map) = event.as_object_mut() else { return event };
+    if let Some(env) = map.get("env") {
+        let mut names: Vec<String> = match env {
+            Value::Object(env) => env.keys().cloned().collect(),
+            Value::Array(list) => list.iter().filter_map(Value::as_str).map(|e| e.split('=').next().unwrap_or_default().to_string()).collect(),
+            _ => Vec::new(),
+        };
+        names.retain(|name| !name.is_empty());
+        names.sort();
+        names.dedup();
+        map.insert("env".into(), json!(names));
+    }
+    if let Some(Value::Object(ports)) = map.get("ports") {
+        let list: Vec<String> = ports.keys().cloned().collect();
+        map.insert("ports".into(), json!(list));
+    }
+    event
 }
 
 /// Append one event (download, clone, worktree, setup, run, launch, stop, evidence).
@@ -672,7 +696,7 @@ pub fn record(sandbox: &Path, kind: &str, fields: Value) {
     if let Value::Object(more) = short(&fields) {
         event.extend(more);
     }
-    list.push(Value::Object(event));
+    list.push(names_only(&Value::Object(event)));
     let drop_n = list.len().saturating_sub(MAX_EVENTS);
     data["events"] = Value::Array(list.split_off(drop_n));
     let mut text = Vec::new();
@@ -1039,6 +1063,29 @@ pub(super) mod tests {
         assert!(std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target).output().unwrap().status.success());
         #[cfg(unix)]
         std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    #[test]
+    fn a_launchs_env_values_are_never_kept_nor_returned() {
+        let dir = std::env::temp_dir().join(format!("ducky-env-names-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A manifest written before the fix: the old launch kept its values.
+        let old = json!({"events": [{"at": 1.0, "kind": "launch", "name": "old", "pid": 3, "env": {"OLD_TOKEN": "old-secret"}, "ports": {"PORT": 5173}}]});
+        std::fs::write(dir.join("manifest.json"), old.to_string()).unwrap();
+        assert_eq!(events(&dir)[0]["env"], json!(["OLD_TOKEN"]), "an old values-event is cleaned when read");
+        assert_eq!(events(&dir)[0]["ports"], json!(["PORT"]));
+        record(&dir, "launch", json!({"pid": 9, "name": "envapp", "ports": {"PORT": 5174}, "env": {"S912_TOKEN": "secret", "API_URL": "http://x"}}));
+        let file = std::fs::read_to_string(dir.join("manifest.json")).unwrap();
+        let status = summary(&dir, 20).to_string();
+        for text in [&file, &status, &json!(events(&dir)).to_string()] {
+            // (ports are checked by shape below: a number could match the event's time.)
+            for value in ["secret", "http://x"] {
+                assert!(!text.contains(value), "{value} in {text}");
+            }
+        }
+        let last = events(&dir).pop().unwrap();
+        assert_eq!((&last["env"], &last["ports"]), (&json!(["API_URL", "S912_TOKEN"]), &json!(["PORT"])));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

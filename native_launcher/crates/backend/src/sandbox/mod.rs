@@ -1431,9 +1431,16 @@ async fn relaunch(conv_id: &str, name: &str) -> Result<Value, String> {
         (program, args) = (first.clone(), rest.to_vec());
     }
     // ponytail: manifest fields are cut at 600 chars / 40 items; a longer command won't replay.
-    let ports: Vec<String> = event["ports"].as_object().map(|ports| ports.keys().cloned().collect()).unwrap_or_default();
-    let env = event["env"].as_object().cloned().unwrap_or_default();
-    launch(conv_id, &program, args, event["cwd"].as_str().unwrap_or_default(), name, ports, env, Map::new(), DEFAULT_MEMORY_MB as i64).await
+    let ports = strings(event.get("ports"));
+    // ponytail: the record keeps env names only (never values), so a relaunch starts without
+    // them and says so; the agent launches again with its env when the app needs it.
+    let unset = strings(event.get("env"));
+    let mut answer = launch(conv_id, &program, args, event["cwd"].as_str().unwrap_or_default(), name, ports, Map::new(), Map::new(), DEFAULT_MEMORY_MB as i64).await?;
+    if !unset.is_empty() && answer["ok"] == true {
+        answer["env_not_set"] = json!(unset);
+        answer["note"] = json!(format!("Started without its env ({}): Ducky never keeps env values. Launch it again with env if it needs them.", unset.join(", ")));
+    }
+    Ok(answer)
 }
 
 static LAST_PRUNE: Mutex<Option<Instant>> = Mutex::new(None);

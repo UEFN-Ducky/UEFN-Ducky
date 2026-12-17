@@ -718,7 +718,7 @@ impl Manager {
 
     fn emit_open(api: &Api, session: &Session, conv_id: &str, activate: bool) {
         publish(api, json!({
-            "type": "terminal_open", "session_id": session.id, "shell": session.shell, "title": session.title, "cwd": session.cwd,
+            "type": "terminal_open", "session_id": session.id, "shell": session.shown, "title": session.title, "cwd": session.cwd,
             "ws_url": session.ws_url(), "conv_id": conv_id, "owner": session.owner, "activate": activate,
         }));
     }

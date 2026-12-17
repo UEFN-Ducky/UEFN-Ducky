@@ -428,7 +428,15 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
     use crate::sandbox::{check, inventory, overview, rows, wsl};
     Box::pin(async move {
         match name {
-            "sandbox_overview" => inventory::shared().map_or_else(no_engine, |inv| ok(overview::overview(&inv))),
+            "sandbox_overview" => {
+                // The same running programs `rows::native_rows` lists as `app` rows.
+                let running_apps = tokio::task::spawn_blocking(|| crate::sandbox::programs::all().into_iter().filter(|p| p.alive()).count()).await.unwrap_or(0);
+                inventory::shared().map_or_else(no_engine, |inv| {
+                    let mut out = overview::overview(&inv);
+                    overview::add_native_apps(&mut out, running_apps);
+                    ok(out)
+                })
+            }
             // The engine's rows and this PC's own sandboxes and apps (S9.12).
             "sandbox_rows" => {
                 let native = tokio::task::spawn_blocking(rows::native_rows).await.unwrap_or_default();
