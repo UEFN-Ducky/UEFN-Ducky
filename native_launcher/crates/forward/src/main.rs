@@ -43,6 +43,16 @@ fn plan(name: &str, args: Vec<OsString>) -> (Vec<OsString>, bool) {
     (out, true)
 }
 
+/// The child's exit code as one byte. Windows crash codes (0xC0000005) are negative as i32:
+/// clamping made them 0, so an IDE saw a crashed backend as success. Anything out of range
+/// is a failure.
+fn exit_byte(code: Option<i32>) -> u8 {
+    match code {
+        Some(c @ 0..=255) => c as u8,
+        _ => 1,
+    }
+}
+
 /// The launcher: beside this EXE, or one folder up from `host\`.
 fn target(me: &Path) -> PathBuf {
     let dir = me.parent().unwrap_or(Path::new("."));
@@ -66,7 +76,7 @@ fn main() -> ExitCode {
     #[cfg(windows)]
     job::join(&child);
     match child.wait() {
-        Ok(status) => ExitCode::from(status.code().map_or(1, |c| c.clamp(0, 255) as u8)),
+        Ok(status) => ExitCode::from(exit_byte(status.code())),
         Err(_) => ExitCode::from(1),
     }
 }
@@ -162,6 +172,15 @@ mod tests {
         assert_eq!(plan("UEFN-Ducky-Bridge.exe", os(&["bridge", "--port", "4200"])), (os(&["bridge", "--port", "4200"]), true));
         assert_eq!(plan("UEFN-Ducky-Bridge.exe", os(&["--port", "4200"])), (os(&["bridge", "--port", "4200"]), true));
         assert_eq!(plan("UEFN-Ducky-Bridge.exe", vec![]), (os(&["bridge"]), true));
+    }
+
+    #[test]
+    fn a_crash_code_is_a_failure_never_success() {
+        assert_eq!(exit_byte(Some(-1073741819)), 1); // 0xC0000005
+        assert_eq!(exit_byte(Some(3)), 3);
+        assert_eq!(exit_byte(Some(0)), 0);
+        assert_eq!(exit_byte(Some(256)), 1);
+        assert_eq!(exit_byte(None), 1);
     }
 
     #[test]
