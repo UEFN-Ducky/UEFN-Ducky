@@ -732,8 +732,17 @@ impl Driver for PodmanDriver {
         match self.os {
             Os::Linux => Ok(()),
             Os::Windows => {
-                let ran = self.run_tool(&["machine", "stop", &self.machine], START_LIMIT);
-                self.must("podman machine stop", ran)
+                let ran = self.run_tool(&["machine", "stop", &self.machine], CALL_LIMIT);
+                self.must("podman machine stop", ran).or_else(|error| {
+                    // A stop that hung or failed leaves WSL holding the machine's disk: end
+                    // Ducky's own distro, never another one or all of WSL.
+                    let mut wsl = Command::new("wsl.exe");
+                    wsl.args(own_distro_end_args(&self.machine));
+                    match run_limited(wsl, CALL_LIMIT) {
+                        Ok(Ran { ok: true, .. }) => Ok(()),
+                        _ => Err(error),
+                    }
+                })
             }
             Os::MacOs => {
                 let ran = self.run_tool(&["stop", &self.machine], CALL_LIMIT);
@@ -790,6 +799,12 @@ impl Driver for PodmanDriver {
             Os::Linux => linux_engine_on(std::env::var_os("PATH").as_deref()),
         }
     }
+}
+
+/// `wsl.exe` arguments that end Ducky's own machine distro (`podman-<machine>`, as Podman
+/// names it): only that distro, never another one or all of WSL.
+pub fn own_distro_end_args(machine: &str) -> [String; 2] {
+    ["--terminate".into(), format!("podman-{machine}")]
 }
 
 /// Linux: whether the engine (the PC's own `podman`) is on `path`, a PATH value. Only looks
@@ -1185,6 +1200,37 @@ impl VmEngine {
         }
         w.job = Some(Job::Stopping);
         drop(w);
+        self.run_stop().is_ok()
+    }
+
+    /// The person's stop (`sandbox_vm_stop`): stops Ducky's machine whatever this run did with
+    /// it (no idle or "used" rule). A check or start in flight is waited out for the patience,
+    /// then answered busy; a stop in flight is this stop. `Ok(false)`: no machine to stop.
+    pub fn stop_for_person(&self) -> VmResult<bool> {
+        if !self.driver.has_machine() {
+            return Ok(false);
+        }
+        let until = Instant::now() + self.patience;
+        let mut w = self.work.lock().unwrap_or_else(|p| p.into_inner());
+        while let Some(job) = w.job {
+            if job == Job::Stopping {
+                return Ok(true);
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(self.busy(job));
+            }
+            let round = w.round;
+            w = self.done.wait_timeout_while(w, left.min(WAIT_SLICE), |w| w.round == round).unwrap_or_else(|p| p.into_inner()).0;
+        }
+        w.job = Some(Job::Stopping);
+        drop(w);
+        self.run_stop().map(|()| true)
+    }
+
+    /// The stop job (its `Job::Stopping` already set): the driver's stop, then the idle
+    /// timer and the inventory told, and the job ended.
+    fn run_stop(&self) -> VmResult<()> {
         let out = self.driver.stop();
         if out.is_ok() {
             self.idle.mark_stopped();
@@ -1194,9 +1240,8 @@ impl VmEngine {
             self.idle.touch(Instant::now());
         }
         let mut w = self.work.lock().unwrap_or_else(|p| p.into_inner());
-        let stopped = out.is_ok();
-        self.finish(&mut w, out);
-        stopped
+        self.finish(&mut w, out.clone());
+        out
     }
 }
 
@@ -1647,6 +1692,56 @@ pub(crate) mod tests {
 
     fn recorded(dir: &Path) -> String {
         upgrade::read_record(&upgrade::record_path(dir)).unwrap().current.version
+    }
+
+    #[test]
+    fn the_persons_stop_runs_even_when_this_run_never_used_the_machine() {
+        let (e, fake) = engine(Duration::ZERO, Duration::from_millis(300));
+        no_inventory(&e);
+        *fake.state.lock().unwrap() = (true, true);
+        assert!(!e.stop_now(), "the app's shutdown stop keeps its used-only rule");
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 0);
+        assert_eq!(e.stop_for_person(), Ok(true), "a click stops it");
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
+        assert!(!fake.state.lock().unwrap().1, "the machine is down");
+        assert_eq!(e.machine_state(), MachineState::Stopped);
+        let no_machine = Arc::new(FakeDriver { no_machine: std::sync::atomic::AtomicBool::new(true), ..FakeDriver::default() });
+        let none = VmEngine::new(Os::Windows, "ducky-1", Box::new(Shared(no_machine)), Duration::ZERO, Duration::from_secs(600));
+        assert_eq!(none.stop_for_person(), Ok(false), "no machine: nothing stopped");
+    }
+
+    #[test]
+    fn the_persons_stop_waits_out_a_check_and_answers_a_long_start_busy() {
+        let (e, fake) = engine(Duration::ZERO, Duration::from_millis(200));
+        no_inventory(&e);
+        *fake.state.lock().unwrap() = (true, false);
+        *fake.slow_power.lock().unwrap() = Duration::from_millis(1500);
+        let starter = Arc::clone(&e);
+        let start = std::thread::spawn(move || starter.ensure_ready());
+        while e.work.lock().unwrap().job != Some(Job::Starting) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let asked = Instant::now();
+        let busy = e.stop_for_person().unwrap_err();
+        assert!(asked.elapsed() < Duration::from_millis(1000), "answered within the patience");
+        assert!(busy.to_string().contains(STARTING), "{busy}");
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 0);
+        let _ = start.join();
+        *fake.slow_power.lock().unwrap() = Duration::ZERO;
+        while e.work.lock().unwrap().job.is_some() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(e.stop_for_person(), Ok(true));
+    }
+
+    #[test]
+    fn the_stop_fallback_ends_only_duckys_own_distro() {
+        assert_eq!(own_distro_end_args("uefn-ducky-1a2b"), ["--terminate".to_string(), "podman-uefn-ducky-1a2b".to_string()]);
+        let source = include_str!("engine.rs");
+        let stop = &source[source.find("    fn stop(&self) -> VmResult<()> {\n        match self.os").unwrap()..];
+        let stop = &stop[..stop.find("\n    }\n").unwrap()];
+        assert!(stop.contains("own_distro_end_args(&self.machine)"), "{stop}");
+        assert!(!["shutdown", "--unregister"].iter().any(|bad| stop.contains(bad)), "{stop}");
     }
 
     #[test]

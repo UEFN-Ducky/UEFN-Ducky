@@ -1703,10 +1703,9 @@ fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory
     let generation = args.get("generation").map(Value::to_string).unwrap_or_default();
     let op = vm::OperationKey(format!("tab-{name}-{action}-{target}-{generation}"));
     match name {
-        // Nothing running to stop is a stopped VM too.
-        "sandbox_vm_stop" => actions::vm_stop(inv, linux, &click, || {
-            let _ = vm::engine::started().map(|engine| engine.stop_now());
-            Ok(())
+        // The person's stop: whatever this run did with the machine, its failure said.
+        "sandbox_vm_stop" => actions::vm_stop(inv, linux, &click, actions::STOP_ANSWER, || {
+            vm::engine::global().stop_for_person().map(|_| ()).map_err(|error| error.to_string())
         }),
         "sandbox_image_remove" => {
             // ponytail: an image row with no chat runs under the tab's own owner key.

@@ -183,12 +183,35 @@ pub fn vm_start(linux: bool, _click: &LocalClick, ensure: impl FnOnce() -> VmRes
     }
 }
 
-/// `sandbox_vm_stop()`: stops the machine (`stop`) and names the rows that were running.
-pub fn vm_stop(inv: &Inventory, linux: bool, _click: &LocalClick, stop: impl FnOnce() -> Result<(), String>) -> Value {
+/// How long the tab's stop waits for the machine before it answers "still stopping" (the
+/// tab gives up on a call at 30 s).
+pub const STOP_ANSWER: std::time::Duration = std::time::Duration::from_secs(20);
+/// Said when the stop goes on past [`STOP_ANSWER`].
+pub const STILL_STOPPING: &str = "The sandbox VM is still stopping; the tab shows it asleep once it has.";
+
+/// `sandbox_vm_stop()`: stops the machine (`stop`, on its own thread) and names the rows that
+/// were running. Answers within `wait` every time: a stop still going then is `stopping`, a
+/// failed one is `ok: false` with its reason, never a silent `ok`.
+pub fn vm_stop(inv: &Inventory, linux: bool, _click: &LocalClick, wait: std::time::Duration, stop: impl FnOnce() -> Result<(), String> + Send + 'static) -> Value {
     let running: Vec<String> = chat_rows(inv).into_iter().filter(|r| r["running"] == true).filter_map(|r| r["name"].as_str().map(String::from)).collect();
-    let answer = match control::vm_stop(linux, running, stop) {
+    let mut still = false;
+    let ran = control::vm_stop(linux, running, || {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("sandbox-vm-stop".into())
+            .spawn(move || {
+                let _ = tx.send(stop());
+            })
+            .map_err(|e| format!("no thread to stop the VM: {e}"))?;
+        rx.recv_timeout(wait).unwrap_or_else(|_| {
+            still = true;
+            Ok(())
+        })
+    });
+    let answer = match ran {
+        Ok(stopped) if still => json!({"ok": true, "stopping": true, "stopped": stopped, "note": STILL_STOPPING}),
         Ok(stopped) => json!({"ok": true, "stopped": stopped}),
-        Err(why) => fail("unsupported", why),
+        Err(why) => fail(if linux { "unsupported" } else { "stop_failed" }, why),
     };
     inv.invalidate(None);
     answer
@@ -361,11 +384,28 @@ mod tests {
     #[test]
     fn stopping_the_vm_names_the_running_rows() {
         let inv = loaded();
-        let out = vm_stop(&inv, false, &click(), || Ok(()));
+        let out = vm_stop(&inv, false, &click(), STOP_ANSWER, || Ok(()));
         assert_eq!(out["stopped"], json!(["api", "blog-pod", "dev"]), "{out}");
-        assert_eq!(vm_stop(&inv, true, &click(), || Ok(()))["error"], control::NO_VM_ON_LINUX);
+        assert!(out.get("stopping").is_none(), "{out}");
+        assert_eq!(vm_stop(&inv, true, &click(), STOP_ANSWER, || Ok(()))["error"], control::NO_VM_ON_LINUX);
         let on_linux = vm_start(true, &click(), || panic!("Linux has no machine to start"));
         assert_eq!((on_linux["code"].as_str(), on_linux["error"].as_str()), (Some("unsupported"), Some(control::NO_VM_ON_LINUX)));
+    }
+
+    #[test]
+    fn the_vm_stop_answers_in_time_and_never_hides_a_failure() {
+        let inv = loaded();
+        let wait = std::time::Duration::from_millis(50);
+        let asked = std::time::Instant::now();
+        let slow = vm_stop(&inv, false, &click(), wait, || {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            Ok(())
+        });
+        assert!(asked.elapsed() < std::time::Duration::from_millis(500), "answered at its limit, not the stop's end");
+        assert_eq!((slow["ok"].as_bool(), slow["stopping"].as_bool(), slow["note"].as_str()), (Some(true), Some(true), Some(STILL_STOPPING)), "{slow}");
+        let failed = vm_stop(&inv, false, &click(), STOP_ANSWER, || Err("Starting the sandbox VM. Try again shortly.".into()));
+        assert_eq!((failed["ok"].as_bool(), failed["code"].as_str()), (Some(false), Some("stop_failed")), "{failed}");
+        assert!(failed["error"].as_str().unwrap().contains("Try again"));
     }
 
     #[test]
@@ -405,7 +445,7 @@ mod tests {
             }
         }
         answers.push(vm_start(false, &click(), || Ok(())));
-        answers.push(vm_stop(&inv, true, &click(), || Ok(())));
+        answers.push(vm_stop(&inv, true, &click(), STOP_ANSWER, || Ok(())));
         assert!(answers.iter().any(|a| a["ok"] == true) && answers.iter().any(|a| a["ok"] == false));
         for a in answers {
             let ok = a["ok"].as_bool().unwrap_or_else(|| panic!("no ok: {a}"));
