@@ -33,6 +33,16 @@ def test_each_crate_carries_its_own_licence_text_and_no_local_path(tmp_path: Pat
     assert str(tmp_path) not in text, "no local path goes into the notices"
 
 
+def test_every_platform_build_writes_the_notices() -> None:
+    text = (Path(__file__).resolve().parent / "build_exes.py").read_text(encoding="utf-8")
+    win = text[text.index("def main() -> int:"):]
+    linux = text[text.index("def main_linux("): text.index("def mac_names(")]
+    mac = text[text.index("def main_macos("): text.index("def main() -> int:")]
+    assert "write_rust_notices(wrote)" in win
+    assert "write_rust_notices(out)" in linux
+    assert 'write_rust_notices(out / "Contents" / "Resources")' in mac
+
+
 def test_the_app_folder_gets_the_file(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(rn, "packages", lambda _workspace=None: [])
     dest = rn.write(tmp_path / "UEFN Ducky.app" / "Contents" / "Resources")
