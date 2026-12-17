@@ -167,11 +167,15 @@ function WorkingPlansPanel() {
     return () => window.clearTimeout(timer);
   }, [detailOpen]);
 
+  // The plan on screen now: a slow answer for one opened before never replaces it.
+  const selectedKeyRef = useRef(selectedKey);
+  selectedKeyRef.current = selectedKey;
   const reloadFullPlan = useCallback(
     async (item: PlanListItem) => {
       const api = getApi();
       if (!api?.get_plan) return;
       const res = await api.get_plan(item.chat_id, item.project_root);
+      if (selectedKeyRef.current !== rowKey(item)) return;
       setFullPlan(res.plan ?? null);
       setPlanProgress(res.progress ?? null);
       // Drop focus if the focused node was deleted.
@@ -1176,10 +1180,13 @@ function TemplatesPanel() {
     return () => window.clearTimeout(timer);
   }, [detailOpen]);
 
+  const selectedIdRef = useRef(selectedId);
+  selectedIdRef.current = selectedId;
   const reloadFullTemplate = useCallback(async (item: PlanTemplateListItem) => {
     const api = getApi();
     if (!api?.get_plan_template) return;
     const res = await api.get_plan_template(item.template_id);
+    if (selectedIdRef.current !== item.template_id) return; // another template opened meanwhile
     setFullPlan(res.template ?? null);
     setFocusNodeId((fid) => {
       if (!fid || !res.template) return null;
@@ -1314,8 +1321,15 @@ function TemplatesPanel() {
       const conv = await api.create_conversation("", undefined, undefined, {
         title: useItem.title || "Plan",
       });
-      const res = await api.instantiate_plan_template(useItem.template_id, conv.id, root);
+      const res = await api.instantiate_plan_template(useItem.template_id, conv.id, root).catch(
+        (err: unknown) =>
+          ({ ok: false, error: err instanceof Error ? err.message : String(err) }) as Awaited<
+            ReturnType<typeof api.instantiate_plan_template>
+          >,
+      );
       if (!res.ok || !res.plan) {
+        // The chat was made only for this plan: don't leave it empty in the sidebar.
+        void Promise.resolve(api.delete_conversation?.(conv.id)).catch(() => {});
         setStatusMsg(res.error || "Instantiate failed");
         return;
       }
