@@ -277,10 +277,22 @@ def _git_env() -> dict[str, str]:
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
+# Config a repo can't override for Ducky's own git reads (``git.rs`` ``SAFE_CONFIG``):
+# ``.git/config`` is a file agents may write, and git runs the programs it names on a read
+# (``core.fsmonitor`` on status, ls-files and grep; ``gpg.program`` with ``log.showSignature``).
+_GIT_SAFE = ("-c", "core.quotepath=off", "-c", "core.fsmonitor=false", "-c", "log.showSignature=false")
+# Per command: never an external diff helper or textconv filter, which git runs by default.
+_GIT_NO_HELPERS = {"diff": ("--no-ext-diff", "--no-textconv"), "show": ("--no-ext-diff", "--no-textconv"),
+                   "log": ("--no-ext-diff", "--no-textconv"), "blame": ("--no-textconv",), "grep": ("--no-textconv",)}
+# git runs filter.<x>.clean on a status or diff of a changed file, and no flag turns it off.
+_GIT_FILTER_KEYS = r"^filter\..*\.(clean|smudge|process)$"
+_GIT_FILTERED = ("this repo's git config names filter programs (filter.*.clean / smudge / process), which git "
+                 "would run on this read. Use your shell for it (it asks first).")
+
 
 def _git(argv: list[str], cwd: str, timeout: float) -> Optional[subprocess.CompletedProcess]:
     try:
-        return subprocess.run(["git", "-c", "core.quotepath=off", "--no-pager", *argv], cwd=cwd, env=_git_env(),
+        return subprocess.run(["git", *_GIT_SAFE, "--no-pager", *argv], cwd=cwd, env=_git_env(),
                               stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, creationflags=_NO_WINDOW)
     except (OSError, subprocess.SubprocessError):
         return None
@@ -797,7 +809,7 @@ def _git_search(
         flags += ["-c", "--null"]
     specs = _git_pathspecs(top, srel, start, base, globs)
     for syntax in (["-P"], ["-E"]) if regex else (["-F"],):
-        argv = ["git", "-c", "core.quotepath=off", "--no-pager", "grep", *flags, *syntax, "-e", pattern, "--", *specs]
+        argv = ["git", *_GIT_SAFE, "--no-pager", "grep", *flags, *syntax, "-e", pattern, "--", *specs]
         try:
             proc = subprocess.Popen(argv, cwd=top, env=_git_env(), stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_NO_WINDOW)
@@ -1387,7 +1399,8 @@ _GIT_READ_COMMANDS = frozenset(
     {"status", "diff", "log", "show", "ls-files", "blame", "branch", "rev-parse", "shortlog", "grep", "describe", "tag"}
 )
 # Writes a file, runs a program, or reads a file outside the repo (--no-index, blame --contents).
-_GIT_BLOCKED_ARGS = ("--output", "--open-files-in-pager", "--ext-diff", "--exec", "--no-index", "--contents", "-c")
+_GIT_BLOCKED_ARGS = ("--output", "--open-files-in-pager", "--ext-diff", "--textconv", "--show-signature", "--exec",
+                     "--no-index", "--contents", "-c")
 # branch / tag only list: these flags (or a bare name) would create, move or delete one.
 _GIT_LIST_ONLY_FLAGS = frozenset(
     {"-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "--list", "-l", "--show-current",
@@ -1450,9 +1463,12 @@ def workspace_git(
     cwd = resolve_workspace_path(path or ".")
     if os.path.isfile(cwd):
         cwd = os.path.dirname(cwd)
+    probe = _git(["config", "--local", "--includes", "--get-regexp", _GIT_FILTER_KEYS], cwd, 30)
+    if probe is not None and probe.stdout.strip():
+        raise ValueError(_GIT_FILTERED)
     try:
         proc = subprocess.run(
-            ["git", "-c", "core.quotepath=off", "--no-pager", cmd, *argv],
+            ["git", *_GIT_SAFE, "--no-pager", cmd, *_GIT_NO_HELPERS.get(cmd, ()), *argv],
             cwd=cwd, env=_git_env(), stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
             creationflags=_NO_WINDOW,
         )

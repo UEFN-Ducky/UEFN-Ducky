@@ -488,6 +488,37 @@ def test_git_reads_status_log_and_branches(project) -> None:
     assert failed.startswith("exit 128\n") and "no-such-ref" in failed
 
 
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+def test_git_never_runs_a_program_the_repos_config_names(project) -> None:
+    """``.git/config`` is a file agents may write: its fsmonitor, external diff and filter
+    programs never run on a workspace_git read."""
+    from frontend.settings import PanelSettings
+    settings = PanelSettings.load()
+    settings.ai_ignore_strict = False
+    settings.save()
+    root, _ = project
+    for argv in (["init", "-q"], ["add", "src/app.py"], ["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "first"]):
+        subprocess.run(["git", *argv], cwd=root, check=True, capture_output=True)
+    marker = root / "ran.txt"
+    touch = f"sh -c 'echo x > \"{marker.as_posix()}\"'"
+    for key in ("core.fsmonitor", "diff.external"):
+        subprocess.run(["git", "config", key, touch], cwd=root, check=True, capture_output=True)
+    (root / "src" / "app.py").write_text("changed\n", encoding="utf-8")
+    for command in ("status", "diff", "log", "show"):
+        wc.workspace_git(command, [])
+        assert not marker.exists(), command
+    subprocess.run(["git", "config", "filter.evil.clean", touch], cwd=root, check=True, capture_output=True)
+    with pytest.raises(ValueError, match="filter programs"):
+        wc.workspace_git("status", [])
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize(("command", "args"), [("log", ["--show-signature"]), ("grep", ["--textconv", "x"])])
+def test_git_refuses_flags_that_run_helpers(project, command, args) -> None:
+    with pytest.raises(ValueError, match="not allowed"):
+        wc.workspace_git(command, args)
+
+
 def test_multi_edit_takes_claudes_old_string_new_string(project) -> None:
     # Oct 22 2026: a Sonnet 5.5 member wrote its edits the way Claude's own Edit tool takes them
     # and the whole multi-edit failed with "old_text is required".

@@ -13,10 +13,12 @@ use super::lanes::{self, Env};
 const GIT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Where [`git_argv`] puts the `-C` folder: a PC path the VM box maps to its own.
-const ROOT_AT: usize = 4;
+const ROOT_AT: usize = 8;
 
+/// `--no-optional-locks`, the config a repo can't override (`tools::core::git::SAFE_CONFIG`:
+/// its `core.fsmonitor` would run on this status), then `-C <folder>`.
 fn git_argv(cwd: &Path, args: &[&str]) -> Vec<String> {
-    let mut argv: Vec<String> = ["--no-optional-locks", "-c", "core.quotepath=off", "-C"].map(String::from).to_vec();
+    let mut argv: Vec<String> = std::iter::once("--no-optional-locks").chain(crate::tools::core::git::SAFE_CONFIG).chain(["-C"]).map(String::from).collect();
     argv.push(cwd.to_string_lossy().into_owned());
     argv.extend(args.iter().map(|a| a.to_string()));
     argv
@@ -171,7 +173,10 @@ mod tests {
         #[test]
         fn git_for_a_sandbox_folder_is_wrapped() {
             let argv = argv();
-            assert_eq!(argv[4..6], ["-C", "/sbx/work/repo"]);
+            // After "git": the -C folder sits one later than in git's own argv.
+            let at = super::super::ROOT_AT;
+            assert_eq!(argv[at..at + 2], ["-C", "/sbx/work/repo"]);
+            assert!(argv.contains(&"core.fsmonitor=false".to_string()), "the repo's fsmonitor never runs on a lane status");
             let w = wrapper::wrapped_for(Path::new("ducky"), &argv, "chat-1", &Level::Native("test"), |_| Ok(policy())).unwrap().expect("wrapped");
             assert_eq!(w.args[..2], ["sandbox-exec", "--"]);
             assert_eq!(w.args[2..], argv[..]);

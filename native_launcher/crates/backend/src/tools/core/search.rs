@@ -325,8 +325,9 @@ struct GitRun {
     timed_out: bool,
 }
 
+/// [`super::git::SAFE_CONFIG`]: the repo's `core.fsmonitor` would run on ls-files and grep.
 fn git_argv(args: &[&str]) -> Vec<String> {
-    ["-c", "core.quotepath=off", "--no-pager"].iter().chain(args).map(|a| a.to_string()).collect()
+    super::git::SAFE_CONFIG.iter().chain(&["--no-pager"]).chain(args).map(|a| a.to_string()).collect()
 }
 
 /// git in `cwd`, inside the walls when `cwd` is a sandbox folder (in its box for a VM

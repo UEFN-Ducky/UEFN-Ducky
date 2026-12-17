@@ -14,7 +14,27 @@ const GIT_SECONDS: u64 = 30;
 /// Sorted, as the refusal lists them.
 const READ_COMMANDS: [&str; 12] = ["blame", "branch", "describe", "diff", "grep", "log", "ls-files", "rev-parse", "shortlog", "show", "status", "tag"];
 /// Writes a file, runs a program, or reads a file outside the repo.
-const BLOCKED_ARGS: [&str; 7] = ["--output", "--open-files-in-pager", "--ext-diff", "--exec", "--no-index", "--contents", "-c"];
+const BLOCKED_ARGS: [&str; 9] = ["--output", "--open-files-in-pager", "--ext-diff", "--textconv", "--show-signature", "--exec", "--no-index", "--contents", "-c"];
+
+/// Config a repo can't override for Ducky's own git reads: `.git/config` is a file agents may
+/// write, and git runs the programs it names on a read (`core.fsmonitor` on status, ls-files
+/// and grep; `gpg.program` when `log.showSignature` is on).
+pub const SAFE_CONFIG: [&str; 6] = ["-c", "core.quotepath=off", "-c", "core.fsmonitor=false", "-c", "log.showSignature=false"];
+
+/// Per command: never an external diff helper (`diff.external`, a `.gitattributes` diff
+/// driver) or textconv filter, which git runs on these by default.
+fn no_helpers(cmd: &str) -> &'static [&'static str] {
+    match cmd {
+        "diff" | "show" | "log" => &["--no-ext-diff", "--no-textconv"],
+        "blame" | "grep" => &["--no-textconv"],
+        _ => &[],
+    }
+}
+
+/// A repo whose config names a filter program: git runs `filter.<x>.clean` on a status or a
+/// diff of a changed file, and no flag turns that off, so such a repo is read in the shell.
+const FILTER_KEYS: &str = r"^filter\..*\.(clean|smudge|process)$";
+const FILTERED: &str = "this repo's git config names filter programs (filter.*.clean / smudge / process), which git would run on this read. Use your shell for it (it asks first).";
 /// branch / tag only list: these flags (or a bare name) would create, move or delete one.
 const LIST_ONLY_FLAGS: [&str; 22] = [
     "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "--list", "-l", "--show-current", "--merged", "--no-merged", "--contains",
@@ -52,9 +72,9 @@ pub fn args_refused(command: &str, args: &[String]) -> String {
     String::new()
 }
 
-/// git's argv after the program: `-c core.quotepath=off --no-pager <cmd> <args>`.
+/// git's argv after the program: [`SAFE_CONFIG`] `--no-pager <cmd>` [`no_helpers`] `<args>`.
 fn git_argv(cmd: &str, args: &[String]) -> Vec<String> {
-    let mut argv: Vec<String> = ["-c", "core.quotepath=off", "--no-pager", cmd].map(String::from).to_vec();
+    let mut argv: Vec<String> = SAFE_CONFIG.iter().chain(&["--no-pager", cmd]).chain(no_helpers(cmd)).map(|a| a.to_string()).collect();
     argv.extend(args.iter().cloned());
     argv
 }
@@ -96,9 +116,19 @@ async fn git(access: Access, args: Value) -> Result<String, String> {
     let resolved = tokio::task::spawn_blocking(move || {
         let cwd = access.resolve(&path)?;
         let cwd = if cwd.is_file() { cwd.parent().map(|p| p.to_path_buf()).unwrap_or(cwd) } else { cwd };
-        crate::sandbox::walls::git_command::tokio_command("git", &git_args, &cwd, &host_paths(&git_args))
+        let probe: Vec<String> = SAFE_CONFIG.iter().chain(&["config", "--local", "--includes", "--get-regexp", FILTER_KEYS]).map(|a| a.to_string()).collect();
+        let probe = crate::sandbox::walls::git_command::tokio_command("git", &probe, &cwd, &[])?;
+        Ok::<_, String>((crate::sandbox::walls::git_command::tokio_command("git", &git_args, &cwd, &host_paths(&git_args))?, probe))
     });
-    let mut command = resolved.await.map_err(|e| e.to_string())??;
+    let (mut command, mut probe) = resolved.await.map_err(|e| e.to_string())??;
+    probe.stdin(std::process::Stdio::null()).kill_on_drop(true);
+    #[cfg(windows)]
+    probe.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    if let Ok(Ok(found)) = tokio::time::timeout(Duration::from_secs(GIT_SECONDS), probe.output()).await {
+        if !found.stdout.trim_ascii().is_empty() {
+            return Err(FILTERED.into());
+        }
+    }
     command
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
@@ -166,6 +196,45 @@ mod tests {
         assert_eq!(refused("grep", &["-Ovim"]), "-Ovim is not allowed here");
         assert_eq!(refused("log", &["-c", "x=y"]), "-c is not allowed here");
         assert_eq!(refused("log", &["--oneline", "-20"]), "");
+        assert_eq!(refused("log", &["--show-signature"]), "--show-signature is not allowed here");
+        assert_eq!(refused("grep", &["--textconv", "x"]), "--textconv is not allowed here");
+    }
+
+    #[test]
+    fn the_repos_own_config_never_names_a_program_git_runs() {
+        let diff = super::git_argv("diff", &["HEAD".to_string()]);
+        assert_eq!(diff[..6], super::SAFE_CONFIG);
+        assert_eq!(diff[6..], ["--no-pager", "diff", "--no-ext-diff", "--no-textconv", "HEAD"]);
+        assert_eq!(super::git_argv("status", &[])[6..], ["--no-pager", "status"]);
+        assert!(super::git_argv("blame", &[])[8..].contains(&"--no-textconv".to_string()));
+    }
+
+    /// A repo that names a program in `core.fsmonitor`, `diff.external` or a filter: reading it
+    /// through Ducky never runs that program.
+    #[test]
+    fn a_repo_config_program_never_runs_on_a_read() {
+        let run = |dir: &std::path::Path, args: &[&str]| std::process::Command::new("git").args(args).current_dir(dir).output();
+        let dir = std::env::temp_dir().join(format!("ducky-git-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        if run(&dir, &["init", "-q"]).is_err() {
+            return; // no git on this PC
+        }
+        let marker = dir.join("ran.txt");
+        let touch = format!("sh -c 'echo x > \"{}\"'", marker.to_string_lossy().replace('\\', "/"));
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        run(&dir, &["add", "a.txt"]).unwrap();
+        run(&dir, &["-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-qm", "one"]).unwrap();
+        // The programs go in after the setup's own git calls, which would run them.
+        for key in ["core.fsmonitor", "diff.external"] {
+            run(&dir, &["config", key, touch.as_str()]).unwrap();
+        }
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        for cmd in ["status", "diff", "log", "show"] {
+            let _ = run(&dir, &super::git_argv(cmd, &[]).iter().map(String::as_str).collect::<Vec<_>>());
+            assert!(!marker.exists(), "git {cmd} ran the repo's program");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -216,7 +285,8 @@ mod tests {
             }
             let argv = vm_argv("ducky-chat-1", sandbox, &cwd, "git", &args, &at, &[]).unwrap();
             assert_eq!(argv[..4], ["podman", "exec", "-w", "/sandbox/work/repo"]);
-            assert_eq!(argv[4..10], ["ducky-chat-1", "git", "-c", "core.quotepath=off", "--no-pager", "diff"]);
+            assert_eq!(argv[4..8], ["ducky-chat-1", "git", "-c", "core.quotepath=off"]);
+            assert_eq!(argv[11..14], ["log.showSignature=false", "--no-pager", "diff"]);
             if !at.is_empty() {
                 assert_eq!(argv.last().unwrap(), "/sandbox/work/repo/src/a.rs");
             }
