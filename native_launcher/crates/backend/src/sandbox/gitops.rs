@@ -255,7 +255,7 @@ pub(crate) fn checked_worktrees(sandbox: &Path) -> Vec<Checked> {
     for row in records(sandbox) {
         let (Some(repo), Some(path)) = (row["repo"].as_str(), row["path"].as_str()) else { continue };
         let tree = paths::norm(Path::new(path));
-        if tree == within || !tree.starts_with(&within) {
+        if tree == within || !tree.starts_with(&within) || !trusted_repo(Path::new(repo)) {
             continue;
         }
         // ponytail: a repo whose `.git` is a file (itself a linked worktree or a submodule) never checks out; follow its commondir if someone needs it.
@@ -269,6 +269,13 @@ pub(crate) fn checked_worktrees(sandbox: &Path) -> Vec<Checked> {
         }
     }
     out
+}
+
+/// A recorded repo Ducky may run its own (unwalled) git in: never one a walled program could
+/// have built, in any sandbox or the shared build folder. `worktrees.json` is a file in the
+/// sandbox root, so its `repo` is only a claim (the CVE-2022-24765 class).
+pub(crate) fn trusted_repo(repo: &Path) -> bool {
+    !repo.as_os_str().is_empty() && !paths::is_inside(repo, &paths::root()) && !paths::is_inside(repo, &paths::cargo_target_root())
 }
 
 #[allow(clippy::disallowed_methods)] // called in spawn_blocking
@@ -416,7 +423,9 @@ async fn remove_worktrees_in(sandbox: PathBuf) -> Vec<String> {
         if gone == Ok(true) {
             removed.push(path.to_string());
         }
-        let _ = git(&["worktree", "prune"], Path::new(repo), 60).await;
+        if trusted_repo(Path::new(repo)) {
+            let _ = git(&["worktree", "prune"], Path::new(repo), 60).await;
+        }
     }
     let _ = blocking(move || {
         if sandbox.join("worktrees.json").exists() {
@@ -430,6 +439,14 @@ async fn remove_worktrees_in(sandbox: PathBuf) -> Vec<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_repo_a_walled_program_could_build_is_never_run_in() {
+        assert!(!trusted_repo(&paths::root().join("chat-x").join("work").join("evil")));
+        assert!(!trusted_repo(&paths::cargo_target_root().join("evil")));
+        assert!(!trusted_repo(Path::new("")));
+        assert!(trusted_repo(&std::env::temp_dir().join("ducky-person-repo")));
+    }
 
     #[test]
     fn a_sandbox_worktree_is_checked_out_with_long_paths_on() {

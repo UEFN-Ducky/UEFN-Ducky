@@ -999,6 +999,16 @@ fn fill(arg: &str, values: &Map<String, Value>) -> String {
     values.iter().fold(arg.to_string(), |arg, (key, value)| arg.replace(&format!("%{key}%"), &value.as_str().map_or_else(|| value.to_string(), str::to_string)))
 }
 
+/// A `sandbox_launch` file goes only where the walls let the program write itself (`work`,
+/// `downloads`, `home`, `appdata`, `temp`): never `logs/` (the helper's pid files) or the
+/// sandbox root (`manifest.json`, `worktrees.json`, `.last_used`), which Ducky trusts.
+fn launch_file_allowed(box_dir: &Path, target: &Path) -> bool {
+    paths::SUBDIRS.iter().filter(|sub| **sub != "logs").any(|sub| {
+        let folder = box_dir.join(sub);
+        paths::is_inside(target, &folder) && paths::norm(target) != paths::norm(&folder)
+    })
+}
+
 /// Start an app or server with the sandbox's environment and free ports.
 #[allow(clippy::too_many_arguments)]
 async fn launch(conv_id: &str, program: &str, args: Vec<String>, cwd: &str, name: &str, ports: Vec<String>, env: Map<String, Value>, files: Map<String, Value>, memory_mb: i64) -> Result<Value, String> {
@@ -1039,8 +1049,8 @@ async fn launch(conv_id: &str, program: &str, args: Vec<String>, cwd: &str, name
         }
         for (rel, content) in &files {
             let target = box_dir.join(rel);
-            if !paths::is_sandbox_path(&target, &cid) {
-                return Ok(Err(fail(format!("files must stay inside the sandbox: {rel}"))));
+            if !paths::is_sandbox_path(&target, &cid) || !launch_file_allowed(&box_dir, &target) {
+                return Ok(Err(fail(format!("files go in the sandbox's work, downloads, home, appdata or temp folder: {rel}"))));
             }
             if let Some(folder) = target.parent() {
                 std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
@@ -2019,6 +2029,17 @@ pub fn routes(_api: Arc<Api>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_files_stay_out_of_what_ducky_trusts() {
+        let sbx = std::env::temp_dir().join("ducky-launch-files").join("chat-1");
+        for ok in ["work/app/.env", "downloads/x.txt", "home/.config/a", "appdata/Local/a", "temp/x"] {
+            assert!(launch_file_allowed(&sbx, &sbx.join(ok)), "{ok}");
+        }
+        for bad in ["manifest.json", "worktrees.json", ".last_used", "logs/1.log.pid", "work", "work/../manifest.json", "appdata/x"] {
+            assert!(!launch_file_allowed(&sbx, &sbx.join(bad)), "{bad}");
+        }
+    }
 
     #[test]
     fn the_tabs_stop_serves_a_lone_container_row() {
