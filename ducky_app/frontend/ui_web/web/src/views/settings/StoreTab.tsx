@@ -61,7 +61,7 @@ import {
   SHARED_CATEGORY,
 } from "./storeFilters";
 import { StoreCard } from "./store/StoreCard";
-import { StoreDetailView } from "./store/StoreDetailView";
+import { APP_CODE_WARNING, runsAppCode, StoreDetailView } from "./store/StoreDetailView";
 import { StoreHero } from "./store/StoreHero";
 import { StoreJobStack } from "./store/StoreJobStack";
 import { StoreRow } from "./store/StoreRow";
@@ -603,6 +603,17 @@ export function StoreTab() {
     }
     const prevEnabled = Boolean(item.enabled);
     const isAi = (item.source || "") === "ai";
+    const appCode = !isSkill && enabled && runsAppCode(item);
+    // Store plugins get no trust prompt, so ask here; local and AI-made ones get it in theirs.
+    if (appCode && !trustLocal && !isAi && (item.source || "") !== "local") {
+      const ok = await confirm({
+        title: `Enable "${item.name || slug}"?`,
+        message: APP_CODE_WARNING,
+        confirmLabel: "Enable",
+        danger: true,
+      });
+      if (!ok) return;
+    }
     // Optimistic — don't wait on a full Store catalog network refresh.
     patchItemEnabled(slug, enabled);
     setActionBusySlug(slug, true);
@@ -631,8 +642,9 @@ export function StoreTab() {
         const ok = await confirm({
           title: isAi ? "Enable AI-made plugin?" : "Enable local plugin?",
           message:
-            result.error ||
-            `Unofficial ${isAi ? "AI-made" : "local"} plugin — enable "${item.name || slug}" anyway? It runs with app permissions.`,
+            (result.error ||
+              `Unofficial ${isAi ? "AI-made" : "local"} plugin — enable "${item.name || slug}" anyway? It runs with app permissions.`) +
+            (appCode ? ` ${APP_CODE_WARNING}` : ""),
           confirmLabel: "Enable",
           danger: true,
         });

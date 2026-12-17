@@ -121,6 +121,8 @@ export function AppearanceFxBridge() {
       effectId: effect.id,
     };
 
+    // Trust model: an enabled plugin's effect runs in the main window with the full app API
+    // (no sandbox). The Store says so before enabling (StoreDetailView APP_CODE_WARNING).
     const script = document.createElement("script");
     script.src = effectScriptUrl(effect.plugin_id, effect.entry);
     script.async = true;

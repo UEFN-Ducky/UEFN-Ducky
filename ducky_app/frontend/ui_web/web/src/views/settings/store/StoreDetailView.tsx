@@ -8,6 +8,17 @@ import { StoreInstallOverlay } from "./StoreInstallOverlay";
 import { StorePatchNotes } from "./StorePatchNotes";
 import { authorLabelFor, formatInstalls, itemInitials, type CardBusy } from "./storeData";
 
+/** Shown before enabling, and on the detail page, for plugins that ship appearance effects or skins. */
+export const APP_CODE_WARNING = "This plugin runs code inside Ducky with full access to the app.";
+
+/** Appearance effects and skins load as scripts in the main window (AppearanceFxBridge /
+ *  AppearanceSkinBridge), not in a sandboxed panel.
+ *  ponytail: the catalog's "skin" label also covers CSS-only skins, so those get the warning too. */
+export function runsAppCode(item: DuckyOSStoreItemDto): boolean {
+  const includes = item.contributes_summary || [];
+  return includes.includes("effects") || includes.includes("skin");
+}
+
 type Props = {
   item: DuckyOSStoreItemDto | null;
   /** Deep-link slug while the catalog row is still missing — never a blank pane. */
@@ -133,6 +144,11 @@ export function StoreDetailView({ item, pendingSlug, catalogReady, jobs, actionB
               {item.kind === "skill" ? "About this skill pack" : "About this plugin"}
             </h3>
             <p className="ds-panel-desc">{item.description || "No description."}</p>
+            {runsAppCode(item) ? (
+              <p className="ds-panel-desc" role="note" data-testid="store-app-code-warning">
+                <strong>{APP_CODE_WARNING}</strong>
+              </p>
+            ) : null}
           </div>
 
           {item.kind !== "skill" && (state === "installed" || state === "update") ? (

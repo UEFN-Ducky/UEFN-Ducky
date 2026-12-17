@@ -145,6 +145,8 @@ export function AppearanceSkinBridge() {
         cssRef.current = link;
       }
 
+      // Trust model: an enabled plugin's skin runs in the main window with the full app API
+      // (no sandbox). The Store says so before enabling (StoreDetailView APP_CODE_WARNING).
       const script = document.createElement("script");
       script.src = assetUrl(skin.plugin_id, skin.entry);
       script.async = true;
