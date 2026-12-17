@@ -174,7 +174,9 @@ export function GatewayAccounts({ provider, kind, title, keyUrl }: {
     setDefaultId(a.id);
     void run(() => api()?.set_gateway_account?.(provider, a.id), `${a.label} is the default for new chats.`).then(
       // The pick was shown before the call: a failure reloads the real default.
-      (ok) => ok || load(),
+      (ok) => {
+        if (!ok) void load();
+      },
     );
   };
   /** True once a CLI install the plugin is running for this row has finished cleanly. */

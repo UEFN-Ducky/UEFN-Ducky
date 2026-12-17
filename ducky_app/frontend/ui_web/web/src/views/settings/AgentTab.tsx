@@ -62,7 +62,7 @@ export function useSavedToggle(key: "chat_auto_title" | "freeze_prompt_prefix", 
       onApiReady((api) => {
         void api.get_settings().then(
           (settings) => {
-            const saved = (settings as Record<string, unknown>)[key];
+            const saved = (settings as unknown as Record<string, unknown>)[key];
             if (typeof saved === "boolean") setValue(saved);
             setLoaded(true);
           },

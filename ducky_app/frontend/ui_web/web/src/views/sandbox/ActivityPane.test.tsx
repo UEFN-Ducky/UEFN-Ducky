@@ -75,7 +75,7 @@ describe("poll loop", () => {
       let release!: (r: JobsReply) => void;
       let calls = 0;
       const api = fakeApi([{ jobs: [] }]);
-      api.jobs.mockImplementation(() => {
+      vi.mocked(api.jobs).mockImplementation(() => {
         calls++;
         return calls === 2 ? new Promise<JobsReply>((r) => (release = r)) : Promise.resolve({ jobs: [] });
       });
