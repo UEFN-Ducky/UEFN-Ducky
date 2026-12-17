@@ -151,6 +151,44 @@ pub fn build_args(image: &str, dockerfile: Option<&str>, context: &str, no_cache
     args
 }
 
+/// The host name only this build's `RUN` steps see in their `/etc/hosts`: `ducky-build-<short>-<build>`.
+/// Over the remote API a step's process carries neither the tag nor the label, so this is
+/// how a cancel finds that one build's steps in the VM (S9.24). It is not in the layer cache key.
+pub fn marker(owner: &OwnerKey, build: u64) -> String {
+    let short: String = short(owner).chars().filter(char::is_ascii_alphanumeric).collect();
+    format!("ducky-build-{short}-{build}")
+}
+
+/// `args` with [`marker`]'s `--add-host` right after `build`.
+pub fn marked_args(mut args: Vec<String>, marker: &str) -> Vec<String> {
+    args.insert(1.min(args.len()), format!("--add-host={marker}:127.0.0.9"));
+    args
+}
+
+/// The podman job that kills, inside the VM, each process whose root's `/etc/hosts` names
+/// `marker`: that build's `RUN` step only, never another build or Podman's service. The
+/// killed step fails the build, so nothing is committed or tagged. Windows runs it over
+/// `podman machine ssh` (its podman is a remote client); elsewhere `podman unshare` runs it
+/// where the containers are (Linux's host, macOS's Lima VM).
+pub fn stop_args(os: super::engine::Os, machine: &str, marker: &str) -> Vec<String> {
+    let script = format!(r#"for f in /proc/[0-9]*/root/etc/hosts; do grep -qswF {marker} "$f" || continue; p=${{f#/proc/}}; kill -KILL "${{p%%/*}}" 2>/dev/null; done; true"#);
+    match os {
+        super::engine::Os::Windows => vec!["machine".into(), "ssh".into(), machine.into(), script],
+        _ => vec!["unshare".into(), "sh".into(), "-c".into(), script],
+    }
+}
+
+/// A cancelled or timed-out build: its client is gone, but the VM's Podman service finishes
+/// the build anyway (S9.24: the step's layer was later served from cache and the staging
+/// tag set). Kill its steps in the VM, then drop a staging tag that still landed.
+fn stop_in_vm(engine: &dyn Engine, owner: &OwnerKey, spec: &Spec, staging: &str) {
+    let os = super::engine::Os::current();
+    let machine = if os == super::engine::Os::Windows { super::engine::machine_for(os, &super::engine::Paths::this_ducky()) } else { String::new() };
+    let job = JobSpec { program: "podman".into(), args: stop_args(os, &machine, &marker(owner, spec.build)), cwd: None, env: Vec::new(), timeout: QUICK };
+    let _ = engine.run(&OperationKey(format!("{}-stop", spec.op.0)), owner, &job);
+    let _ = quick(engine, owner, &["untag", staging, staging]);
+}
+
 /// [`build_args`] for a recorded build: the record's token as the image's label and its
 /// reserved name as a second tag, both ahead of the context.
 pub fn recorded_args(mut args: Vec<String>, record: &Record) -> Vec<String> {
@@ -451,7 +489,7 @@ pub fn build_with(engine: &dyn Engine, owner: &OwnerKey, spec: &Spec, recording:
         return run;
     }
     let (image, staging) = (image_name(owner, spec.tag), staging_name(owner, spec.build));
-    let mut args = build_args(&staging, spec.dockerfile, spec.context, spec.no_cache);
+    let mut args = marked_args(build_args(&staging, spec.dockerfile, spec.context, spec.no_cache), &marker(owner, spec.build));
     let (mut record, mut unrecorded) = (None, None);
     if let Some(recording) = recording {
         match record_build(recording, owner, spec.tag, args.clone()) {
@@ -465,10 +503,16 @@ pub fn build_with(engine: &dyn Engine, owner: &OwnerKey, spec: &Spec, recording:
     let job = JobSpec { program: "podman".into(), args, cwd: None, env: Vec::new(), timeout: spec.timeout };
     match engine.run(&spec.op, owner, &job) {
         Err(VmError::Cancelled(_)) => {
+            stop_in_vm(engine, owner, spec, &staging);
             run.cancelled = true;
             run.error = Some("The build was cancelled.".into());
         }
-        Err(error) => run.error = Some(error.to_string()),
+        Err(error) => {
+            if matches!(error, VmError::TimedOut { .. }) {
+                stop_in_vm(engine, owner, spec, &staging);
+            }
+            run.error = Some(error.to_string());
+        }
         Ok(out) => {
             let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
             text.push_str(&String::from_utf8_lossy(&out.stderr));
@@ -648,7 +692,7 @@ mod tests {
 
         let argv = podman.0.lock().unwrap().calls.iter().find(|c| c[0] == "build").cloned().unwrap();
         let label = format!("{TOKEN_LABEL}={}", record.token);
-        assert_eq!(argv, ["build", "--pull=never", "-t", "ducky-b2e65e88/staging-1", "--label", label.as_str(), "-t", record.name.as_str(), "/sbx/work/app"]);
+        assert_eq!(argv, ["build", "--add-host=ducky-build-b2e65e88-1:127.0.0.9", "--pull=never", "-t", "ducky-b2e65e88/staging-1", "--label", label.as_str(), "-t", record.name.as_str(), "/sbx/work/app"]);
         // The caller's tag works as before, next to the reserved name.
         assert_eq!(podman.id("ducky-b2e65e88/web"), run.image_id);
         assert_eq!(podman.id(&record.name), run.image_id);
@@ -698,7 +742,7 @@ mod tests {
         assert_eq!(third.error, None);
         assert!(third.output.contains("Not recorded for storage cleanup"), "{}", third.output);
         let argv = podman.0.lock().unwrap().calls.iter().rev().find(|c| c[0] == "build").cloned().unwrap();
-        assert_eq!(argv, build_args("ducky-b2e65e88/staging-3", None, "/sbx/work/app", false));
+        assert_eq!(argv, marked_args(build_args("ducky-b2e65e88/staging-3", None, "/sbx/work/app", false), "ducky-build-b2e65e88-3"));
     }
 
     #[test]
@@ -745,7 +789,7 @@ mod tests {
         assert_eq!(podman.id("ducky-b2e65e88/app:dev"), run.image_id);
         assert_eq!(podman.id("ducky-b2e65e88/staging-1"), None, "the staging tag is dropped once promoted");
         let first = &podman.0.lock().unwrap().calls.iter().find(|c| c[0] == "build").cloned().unwrap();
-        assert_eq!(first, &build_args("ducky-b2e65e88/staging-1", None, "/sbx/work/app", false));
+        assert_eq!(first, &marked_args(build_args("ducky-b2e65e88/staging-1", None, "/sbx/work/app", false), "ducky-build-b2e65e88-1"));
         let with_file = build_args("i", Some("/sbx/work/app/Dockerfile.dev"), "/sbx/work/app", true);
         assert_eq!(with_file, ["build", "--pull=never", "--no-cache", "-t", "i", "-f", "/sbx/work/app/Dockerfile.dev", "/sbx/work/app"]);
     }
@@ -851,6 +895,28 @@ mod tests {
         assert!(run.cancelled);
         assert_eq!(run.failed_stage(), None);
         assert_eq!(podman.id("ducky-b2e65e88/app"), None);
+
+        // The VM's own build is stopped too (S9.24): its marked steps killed, a staging tag dropped.
+        let calls = podman.0.lock().unwrap().calls.clone();
+        let stop = calls.iter().find(|c| c[0] != "build" && c[0] != "untag").expect("a stop job");
+        let expected = stop_args(super::super::engine::Os::current(), "m", "ducky-build-b2e65e88-1");
+        assert_eq!((stop.first(), stop.last()), (expected.first(), expected.last()), "this build's marker, this OS's route");
+        assert!(calls.contains(&vec!["untag".to_string(), "ducky-b2e65e88/staging-1".into(), "ducky-b2e65e88/staging-1".into()]));
+    }
+
+    #[test]
+    fn the_stop_job_kills_only_the_one_builds_marked_steps() {
+        use super::super::engine::Os;
+        let mark = marker(&owner(), 7);
+        assert_eq!(mark, "ducky-build-b2e65e88-7");
+        let script = r#"for f in /proc/[0-9]*/root/etc/hosts; do grep -qswF ducky-build-b2e65e88-7 "$f" || continue; p=${f#/proc/}; kill -KILL "${p%%/*}" 2>/dev/null; done; true"#;
+        assert_eq!(stop_args(Os::Windows, "uefn-ducky-1a2b", &mark), ["machine", "ssh", "uefn-ducky-1a2b", script]);
+        for os in [Os::Linux, Os::MacOs] {
+            assert_eq!(stop_args(os, "", &mark), ["unshare", "sh", "-c", script]);
+        }
+        // `-w`: build 7's marker never matches build 71's host line; no service or other kill.
+        assert!(script.contains("-qswF") && !script.contains("pkill") && !script.contains("system service"));
+        assert_eq!(marked_args(vec!["build".into(), "ctx".into()], &mark), ["build", "--add-host=ducky-build-b2e65e88-7:127.0.0.9", "ctx"]);
     }
 
     #[test]
