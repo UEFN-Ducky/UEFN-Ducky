@@ -1168,7 +1168,8 @@ impl Manager {
             return Err(json!({"ok": false, "fail": "error", "error": "command must not be empty"}));
         }
         let Some(session) = self.get(session_id) else { return Err(json!({"ok": false, "fail": "not_found", "error": "session not found"})) };
-        if session.is_busy() && !background {
+        // Background too: its text would go to whatever the running command waits on.
+        if session.is_busy() {
             return Err(json!({
                 "ok": false, "fail": "busy", "error": "session busy",
                 "hint": "Wait for the current command or open another terminal with ducky_terminal_open.",

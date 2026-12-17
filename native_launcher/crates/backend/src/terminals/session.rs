@@ -524,7 +524,8 @@ impl Session {
         };
         let (wrapped, became_busy) = {
             let mut state = self.state();
-            if state.busy && !background {
+            // Background too: its text would go to whatever the running command waits on.
+            if state.busy {
                 return json!({"ok": false, "error": "session busy", "hint": "Wait for the current command or open another terminal."});
             }
             let mut became_busy = false;
