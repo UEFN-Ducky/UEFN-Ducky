@@ -756,8 +756,9 @@ pub fn tool_bins() -> Vec<String> {
         }
         for sub in ["", "bin", "cmd", "Scripts", "mingw64/bin", "usr/bin"] {
             let folder = if sub.is_empty() { child.clone() } else { child.join(sub) };
-            // `cargo.exe`: the rustup proxies in `<tools>\cargo-bin` (S1.18g).
-            if folder.is_dir() && ["node.exe", "uv.exe", "python.exe", "git.exe", "npm.cmd", "cargo.exe"].iter().any(|exe| folder.join(exe).is_file()) {
+            // `cargo.exe`: the rustup proxies in `<tools>\cargo-bin` (S1.18g); the clang wrapper:
+            // llvm-mingw, the arm64 toolchain's linker (`runtimes::LLVM_MINGW`).
+            if folder.is_dir() && ["node.exe", "uv.exe", "python.exe", "git.exe", "npm.cmd", "cargo.exe", "aarch64-w64-mingw32-clang.exe"].iter().any(|exe| folder.join(exe).is_file()) {
                 out.push(folder.to_string_lossy().into_owned());
             }
         }

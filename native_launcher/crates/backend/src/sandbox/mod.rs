@@ -274,6 +274,17 @@ fn box_at_open(level: &walls::level::Level, os: &str) -> BoxAtOpen {
     }
 }
 
+/// The line a run sends: a new shell already starts in work/; a reused one goes back there, in
+/// a Linux box by the box's path. The host's path there failed every reused box run (`bash:
+/// cd: C:/ProgramData/.../work: No such file or directory`, S9.9 CI r13 vm-fallback-x64).
+fn start_line(reused: bool, in_box: bool, shell: &str, started_in: &str, command: &str) -> String {
+    match (reused, in_box) {
+        (false, _) => command.to_string(),
+        (true, true) => vm::shell::from_work_in_box(command),
+        (true, false) => from_work(shell, started_in, command),
+    }
+}
+
 /// Every sandbox run starts in work/: a reused shell is still wherever the last command cd'd.
 fn from_work(shell: &str, work: &str, command: &str) -> String {
     if crate::terminals::shells::shell_label(shell) == "powershell" {
@@ -672,7 +683,7 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
             // sandbox's drive letter, and the real path would take the run off the letter.
             let started_in = opened["cwd"].as_str().filter(|cwd| !cwd.is_empty()).unwrap_or(&work);
             ran_in = started_in.to_string();
-            let run = if opened["reused"] == true { from_work(shell, started_in, command) } else { command.to_string() };
+            let run = start_line(opened["reused"] == true, crate::terminals::manager::in_vm_box(conv_id), shell, started_in, command);
             result = MANAGER.run_agent_command(api, &session, &run, "sandbox_run", conv_id, false, true, 120.0, timeout, true, 0.0).await;
             result = stop_leftovers(&session, result).await;
             // The idle cleanup can close a reused shell just as it is handed out: once more in a new one.
@@ -2986,6 +2997,12 @@ mod tests {
     fn a_reused_shell_goes_back_to_work_first() {
         assert_eq!(from_work("powershell", r"C:\it's\work", "npm ci"), r"Set-Location -LiteralPath 'C:\it''s\work'; npm ci");
         assert_eq!(from_work("bash", r"C:\box\work", "npm ci"), "cd -- C:/box/work && npm ci");
+        // A reused Linux box shell goes back by the box's path, never the host's.
+        let host = r"C:\ProgramData\UEFN-Ducky-S-1\sandboxes\c1\work";
+        assert_eq!(start_line(true, true, "bash", host, "echo hi"), vm::shell::from_work_in_box("echo hi"));
+        assert!(!start_line(true, true, "bash", host, "echo hi").contains("C:"));
+        assert_eq!(start_line(true, false, "bash", host, "ls"), from_work("bash", host, "ls"));
+        assert_eq!(start_line(false, true, "bash", host, "ls"), "ls", "a new shell starts in work/ already");
     }
 
     #[test]

@@ -144,10 +144,18 @@ pub fn ensure_box(engine: &dyn Commands, spec: &BoxSpec) -> Result<BoxReady, Str
             return Ok(BoxReady::Ready(name));
         }
         if same {
-            start(engine, &name)?;
-            return Ok(BoxReady::Ready(name));
+            // Removed between the look and the start (another run cleared it, the machine was
+            // made again): made again below, never "could not be started" (S9.9 CI r13).
+            match start(engine, &name) {
+                Err(why) if why.contains("no such container") => {}
+                started => {
+                    started?;
+                    return Ok(BoxReady::Ready(name));
+                }
+            }
+        } else {
+            ok(podman(engine, &["rm", "-f", &name])?, "replaced")?;
         }
-        ok(podman(engine, &["rm", "-f", &name])?, "replaced")?;
     }
     let args = run_args(spec, &image);
     let made = podman(engine, &args.iter().map(String::as_str).collect::<Vec<_>>())?;
@@ -258,6 +266,12 @@ mod tests {
             let mut busy = self.busy.lock().unwrap();
             match a[0] {
                 "container" if a.contains(&"{{.State.Status}}") => done(0, format!("{}\n", busy.unwrap_or("exited"))),
+                // `busy = "gone"`: the box was removed after the look.
+                "start" if *busy == Some("gone") => Ok(JobResult {
+                    exit_code: 125,
+                    stdout: Vec::new(),
+                    stderr: b"Error: no container with name or ID \"ducky-chat-1\" found: no such container\n".to_vec(),
+                }),
                 "start" if busy.is_some() => Ok(JobResult {
                     exit_code: 125,
                     stdout: Vec::new(),
@@ -310,6 +324,17 @@ mod tests {
 
     fn ubuntu(root: &Path) -> BoxSpec<'_> {
         BoxSpec { os: image::box_os("ubuntu").unwrap(), ..spec(root) }
+    }
+
+    #[test]
+    fn a_box_removed_between_the_look_and_the_start_is_made_again() {
+        let _s = image::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let root = PathBuf::from("/data/sandboxes/chat-1");
+        let (mounts, image, caps) = current(&spec(&root));
+        let podman = Podman::new(Some((false, mounts, image, caps)));
+        *podman.busy.lock().unwrap() = Some("gone");
+        assert_eq!(ensure_box(&podman, &spec(&root)), Ok(BoxReady::Ready("ducky-chat-1".into())));
+        assert_eq!(podman.verbs(), ["container", "start", "run"], "made again, not 'could not be started'");
     }
 
     #[test]

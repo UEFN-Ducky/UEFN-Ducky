@@ -50,6 +50,11 @@ fn level_of(link: WallsLink, owner: &str) -> walls::Level {
     sandbox_level(link.level, &chosen, || walls::level::level_for(owner).to_select())
 }
 
+/// True when `owner`'s sandbox terminals run in its Linux box ([`vm_start`]'s own test).
+pub fn in_vm_box(owner: &str) -> bool {
+    !owner.is_empty() && WALLS.get().is_some_and(|link| level_of(*link, owner) == walls::Level::Vm)
+}
+
 /// `Vm` mode, a terminal in a sandbox folder: `podman exec` into the chat's box (S6.5).
 /// `None` = not a VM sandbox terminal, start it the usual way. `Some(Ok)` = the argv and the
 /// Podman client's own environment.

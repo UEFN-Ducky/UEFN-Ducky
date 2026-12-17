@@ -170,6 +170,7 @@ const ADAPTERS: &[(&str, &[Manifest])] = &[
     ("k8s", &super::vm::kind::TOOLS),
     ("sh", &SH),
     ("", &RUSTUP_INIT),
+    ("", &LLVM_MINGW),
 ];
 
 /// busybox-w32's `sh`, the POSIX shell of a walled Windows sandbox: Git Bash's msys2 runtime
@@ -306,6 +307,30 @@ pub const RUSTUP_INIT: [Manifest; 2] = [
     },
 ];
 
+/// The arm64 toolchain's linker. `aarch64-pc-windows-gnullvm` links with
+/// `aarch64-w64-mingw32-clang`, which rustup does not ship (S9.9 CI r13 ARM64 c04: "linker
+/// `aarch64-w64-mingw32-clang` not found"); msvc instead would need Visual Studio's link.exe,
+/// which a walled sandbox doesn't have. llvm-mingw brings clang, lld and the mingw-w64 libraries
+/// in one zip. Hash read 2026-12-17 from the GitHub release's asset digest and checked after
+/// download.
+pub const LLVM_MINGW: [Manifest; 1] = [Manifest {
+    name: "llvm-mingw",
+    version: "20261215",
+    os: Os::Windows,
+    arch: Arch::Arm64,
+    kind: Kind::Zip,
+    url: "https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-aarch64.zip",
+    sha256: "229e7ee3a76c1a8a1814691508bbd1671976262f7b63b9c260aeac3bad047bc6",
+    folder: "llvm-mingw-20261215",
+    strip: "llvm-mingw-20261215-ucrt-aarch64",
+    check: "bin/aarch64-w64-mingw32-clang.exe",
+}];
+
+/// The linker download `arch`'s toolchain needs beside rustup's own files, if any.
+pub fn rust_linker(arch: Arch) -> Option<&'static str> {
+    (arch == Arch::Arm64).then_some(LLVM_MINGW[0].name)
+}
+
 /// The host rustup installs for `arch` (the [`RUSTUP_INIT`] build's own).
 pub fn rust_host(arch: Arch) -> &'static str {
     match arch {
@@ -404,8 +429,19 @@ async fn run_quiet(mut command: tokio::process::Command, secs: u64, what: &str) 
 
 static RUST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Rust for walled Windows sandboxes, on first ask (about 1 GB, never at start-up).
+/// Rust for walled Windows sandboxes, on first ask (about 1 GB, never at start-up), and on
+/// arm64 the linker its toolchain calls ([`rust_linker`]).
 async fn setup_rust() -> Value {
+    let rust = setup_rust_toolchain().await;
+    let Some(linker) = rust_linker(this_arch()).filter(|_| rust["ok"] == true) else { return rust };
+    let linked = setup_pinned(linker).await;
+    if linked["ok"] != true {
+        return linked;
+    }
+    rust
+}
+
+async fn setup_rust_toolchain() -> Value {
     if !cfg!(windows) {
         return json!({"ok": false, "error": "Ducky sets up Rust for Windows sandboxes only; macOS and Linux use the PC's own toolchain."});
     }
@@ -1046,6 +1082,13 @@ mod tests {
         let arm_init = RUSTUP_INIT.iter().find(|spec| spec.arch == Arch::Arm64).unwrap();
         assert!(pinned(arm_init) && arm_init.url.contains(&format!("/1.29.3/{}/", rust_host(Arch::Arm64))));
         assert_eq!((rustup_home(&root), cargo_bin(&root)), (root.join("rustup"), root.join("cargo-bin")));
+        // gnullvm links with `aarch64-w64-mingw32-clang`: arm64 sets up llvm-mingw, which ships it
+        // in the bin folder the walled PATH lists; x64's gnu toolchain brings its own linker.
+        assert_eq!((rust_linker(Arch::Arm64), rust_linker(Arch::X64)), (Some("llvm-mingw"), None));
+        let linker = &LLVM_MINGW[0];
+        assert!(pinned(linker) && linker.arch == Arch::Arm64 && linker.url.ends_with(&format!("{}.zip", linker.strip)));
+        assert_eq!(linker.check, "bin/aarch64-w64-mingw32-clang.exe");
+        assert!(group_of("llvm-mingw").is_some_and(|(base, _)| base == paths::tools_root()), "the shared tools folder, on every sandbox's PATH");
     }
 
     #[test]
@@ -1053,6 +1096,8 @@ mod tests {
         // Windows ARM64 (CI's windows-11-arm): `sandbox_setup` answered "node has no arm64
         // build for windows" (and uv, rustup-init, git) though each publisher ships one.
         const NO_UPSTREAM_BUILD: [&str; 1] = ["kind"];
+        // Only arm64's gnullvm toolchain needs it; x64's gnu toolchain brings its own linker.
+        const ARM64_ONLY: [&str; 1] = ["llvm-mingw"];
         let dir = scratch();
         let arm = Some(Target { os: Os::Windows, arch: Arch::Arm64 });
         let mut names: Vec<&str> = manifests().filter(|spec| spec.os == Os::Windows).map(|spec| spec.name).collect();
@@ -1065,6 +1110,9 @@ mod tests {
             match select_in(manifests(), name, arm, &dir) {
                 Ok(Selection::Setup(spec)) => {
                     assert!(!NO_UPSTREAM_BUILD.contains(&name) && spec.arch == Arch::Arm64 && spec.os == Os::Windows && pinned(spec), "{name}: {spec:?}");
+                    if ARM64_ONLY.contains(&name) {
+                        continue;
+                    }
                     let x64 = manifests().find(|other| other.name == name && other.os == Os::Windows && other.arch == Arch::X64).unwrap();
                     assert_eq!((spec.version, spec.check), (x64.version, x64.check), "{name}: the same pin on both CPUs");
                     assert_ne!(spec.url, x64.url, "{name}");
