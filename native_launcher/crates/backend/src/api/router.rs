@@ -800,7 +800,7 @@ mod tests {
         let api = api();
         let id = |host: &str| headers(&[("x-ducky-request-id", "same-id"), ("host", host)]);
         let (_, first) = post(&api, "agent_send", id("127.0.0.1:8765"), json!({"args": ["a", "b", "hi"]})).await;
-        let (_, other) = post(&api, "list_workflows", id("127.0.0.1:8765"), Value::Null).await;
+        let (_, other) = post(&api, "save_workflow", id("127.0.0.1:8765"), Value::Null).await;
         assert_eq!((&first["replayed"], &other["replayed"]), (&json!(false), &json!(false)), "{other}");
         assert_ne!(first["result"]["run"], other["result"]["run"]);
         let (_, elsewhere) = post(&api, "agent_send", id("localhost:8765"), json!({"args": ["a", "b", "hi"]})).await;
