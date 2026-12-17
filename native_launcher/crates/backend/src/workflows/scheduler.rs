@@ -55,7 +55,13 @@ pub fn cron_due(expr: &str, clock: &Clock, at: f64, last_run: f64) -> bool {
     if last_run != 0.0 && (at.trunc() as i64).div_euclid(60) == (last_run.trunc() as i64).div_euclid(60) {
         return false;
     }
-    field_match(minute, clock.minute) && field_match(hour, clock.hour) && field_match(dom, clock.day) && field_match(month, clock.month) && field_match(dow, clock.dow)
+    // Standard cron: with both day fields set, either day may match ("1 * 1" = the 1st and Mondays).
+    let day = if dom.trim() != "*" && dow.trim() != "*" {
+        field_match(dom, clock.day) || field_match(dow, clock.dow)
+    } else {
+        field_match(dom, clock.day) && field_match(dow, clock.dow)
+    };
+    field_match(minute, clock.minute) && field_match(hour, clock.hour) && day && field_match(month, clock.month)
 }
 
 /// `interval_due(seconds, last_run, now)`.
@@ -295,6 +301,14 @@ mod tests {
         assert!(!cron_due("30 9 * * 1-5", &MONDAY_0930, at, at - 10.0), "a run already in this minute");
         assert!(cron_due("30 9 * * 1-5", &MONDAY_0930, at, at - 70.0));
         assert!(!cron_due("30 9 * * 0", &MONDAY_0930, at, 0.0) && !cron_due("30 9 * *", &MONDAY_0930, at, 0.0));
+    }
+
+    #[test]
+    fn day_of_month_or_day_of_week_when_both_are_set() {
+        let (other_day, at) = ((MONDAY_0930.day % 28) + 1, 1_000_030.0);
+        assert!(cron_due(&format!("30 9 {other_day} * 1"), &MONDAY_0930, at, 0.0), "Mondays, whatever the date");
+        assert!(!cron_due(&format!("30 9 {other_day} * 0"), &MONDAY_0930, at, 0.0));
+        assert!(!cron_due(&format!("30 9 {other_day} * *"), &MONDAY_0930, at, 0.0));
     }
 
     #[test]

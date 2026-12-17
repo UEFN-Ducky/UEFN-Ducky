@@ -945,12 +945,16 @@ def clean_clone_test_check(repo: str | Path, *, test_cmd: list[str] | None = Non
     if top.returncode != 0:
         return {"ok": False, "error": f"not a git repository: {repo}"}
     repo = Path(top.stdout.strip())
-    ignored = _git(repo, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory").stdout.split()
-    untracked = _git(repo, "ls-files", "--others", "--exclude-standard").stdout.split()
+    # -z: a path with a space stays one path.
+    ignored = [p for p in _git(repo, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory").stdout.split("\0") if p]
+    untracked = [p for p in _git(repo, "ls-files", "-z", "--others", "--exclude-standard").stdout.split("\0") if p]
     tmp = Path(tempfile.mkdtemp(prefix="ducky-release-clone-"))
     try:
         clone = tmp / "clone"
-        cloned = _git(tmp, "clone", "--quiet", "--no-hardlinks", str(repo), str(clone), timeout=300)
+        try:
+            cloned = _git(tmp, "clone", "--quiet", "--no-hardlinks", str(repo), str(clone), timeout=300)
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "error": "clean clone took over 300 s"}
         if cloned.returncode != 0:
             return {"ok": False, "error": f"clean clone failed: {cloned.stderr.strip()[-500:]}"}
         cmd = test_cmd or [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"]

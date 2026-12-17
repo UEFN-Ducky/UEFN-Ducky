@@ -367,7 +367,8 @@ def _model_catalog(_req: dict[str, Any]) -> dict[str, Any]:
 _turn_ended: dict[str, threading.Event] = {}
 _turn_guard = threading.Lock()
 # A stopped CLI gets proc_exec.STOP_GRACE_S (15 s) to end, then the kill and the turn's saves.
-PREVIOUS_TURN_WAIT_S = 45.0
+# Same as the app's STOPPED_TURN_WAIT (native_launcher/crates/backend/src/plugins/mod.rs).
+PREVIOUS_TURN_WAIT_S = 30.0
 
 
 def _after_previous_turn(previous: threading.Event | None, cancel: threading.Event, push: Callable[[dict[str, Any]], None]) -> None:

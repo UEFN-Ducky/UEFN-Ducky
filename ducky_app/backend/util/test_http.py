@@ -21,6 +21,31 @@ def test_encode_and_resolve_image(tmp_path) -> None:
     assert resolve_image("") == ""
 
 
+def test_only_image_files_are_encoded(tmp_path) -> None:
+    import pytest
+
+    secret = tmp_path / ".env"
+    secret.write_text("API_KEY=x")
+    with pytest.raises(ValueError, match="not an image"):
+        resolve_image(str(secret))
+    with pytest.raises(ValueError, match="not an image"):
+        encode_image(str(tmp_path / "notes.txt"))
+
+
+def test_http_json_timeout_while_reading_is_an_http_error() -> None:
+    resp = MagicMock()
+    resp.read.side_effect = TimeoutError("timed out")
+    resp.__enter__.return_value = resp
+    resp.__exit__.return_value = False
+    with patch("backend.util.http.urllib.request.urlopen", return_value=resp):
+        try:
+            http_json("GET", "https://example.com/x")
+        except HttpError as exc:
+            assert "network error" in str(exc)
+        else:
+            raise AssertionError("expected HttpError")
+
+
 def test_http_json_ok() -> None:
     payload = json.dumps({"ok": True}).encode()
     resp = MagicMock()

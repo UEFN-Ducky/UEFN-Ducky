@@ -41,11 +41,18 @@ from backend.skills.seeding import _materialize_pack_to_appdata
 from backend.skills.versions import skill_version, skill_version_key
 
 
+# A skill file is text: one larger than this is not a skill (and would be read whole).
+_MAX_MEMBER_BYTES = 2 * 1024 * 1024
+
+
 def validate_skill_pack_archive(zip_path: Path) -> dict[str, Any]:
     if not zip_path.is_file():
         raise FileNotFoundError(f"Archive not found: {zip_path}")
     with zipfile.ZipFile(zip_path, "r") as zf:
         names = zf.namelist()
+        big = [i.filename for i in zf.infolist() if i.file_size > _MAX_MEMBER_BYTES]
+        if big:
+            raise ValueError(f"Invalid archive: {big[0]} is over 2 MB")
         export_meta = None
         if EXPORT_META_FILE in names:
             try:
@@ -261,6 +268,7 @@ def import_skill_pack_from_zip(
             store_ver = skill_version(store_version)
         except ValueError:
             store_ver = None
+    written: set[str] = set()
     with zipfile.ZipFile(src_path, "r") as zf:
         for name in info["files"]:
             if name == PACK_FILE:
@@ -288,6 +296,7 @@ def import_skill_pack_from_zip(
                 )
             else:
                 out = dest / REFERENCES_DIR / Path(name).name
+                written.add(out.name)
                 if out.is_file() and _is_user_origin_file(out):
                     continue
                 out.parent.mkdir(parents=True, exist_ok=True)
@@ -298,6 +307,11 @@ def import_skill_pack_from_zip(
                 (dest / LICENSE_FILE).write_bytes(zf.read(LICENSE_FILE))
             except OSError:
                 pass
+    if exists and replace:
+        # An update drops the references the new pack no longer has; the person's own stay.
+        for ref in (dest / REFERENCES_DIR).glob("*.md"):
+            if ref.name not in written and not _is_user_origin_file(ref):
+                ref.unlink(missing_ok=True)
     manifest = load_pack_manifest(target_id) or {}
     result: dict[str, Any] = {
         "ok": True,

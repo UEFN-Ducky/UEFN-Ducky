@@ -91,3 +91,32 @@ def test_dispatch_fails_closed_when_panel_cannot_confirm_answers(monkeypatch):
         assert not entered
     finally:
         identity.reset(token)
+
+
+def test_a_call_that_ran_is_not_reported_failed_when_its_evidence_cannot_be_kept(monkeypatch):
+    # A failure after the tool ran made the agent call it again: duplicate writes and actors.
+    from backend.agent import chat_title, verify_evidence
+
+    server = ProtectedFastMCP("evidence-fails")
+    ran = []
+
+    @server.tool()
+    def task_write() -> str:
+        ran.append(True)
+        return "done"
+
+    def broken(*_args):
+        raise RuntimeError("evidence store broke")
+
+    monkeypatch.setattr(ai_ignore, "require_safe_tool", lambda _name: None)
+    monkeypatch.setattr(rpc, "wait_for_question_answers", lambda *_a, **_k: True)
+    monkeypatch.setattr(rpc, "take_steer_messages", lambda _conv_id: ("", []))
+    monkeypatch.setattr(chat_title, "require_self_name", lambda *_args: None)
+    monkeypatch.setattr(verify_evidence, "record_result", broken)
+    token = identity.bind(identity.RunContext(run_id="run", conv_id="evidence"))
+    try:
+        result = asyncio.run(server.call_tool("task_write", {}))
+    finally:
+        identity.reset(token)
+    assert ran == [True]
+    assert "done" in str(result)

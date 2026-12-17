@@ -182,6 +182,9 @@ def download(
                         have += len(chunk)
                         if on_progress:
                             on_progress(have)
+        except ValueError:
+            part.unlink(missing_ok=True)  # not the manifest's pack: never resumed from
+            raise
         except (OSError, http.client.HTTPException) as exc:  # URLError is an OSError; a cut body is IncompleteRead
             last_exc = exc
             _log.info("asset pack download interrupted at %d/%d: %s", have, size, exc)

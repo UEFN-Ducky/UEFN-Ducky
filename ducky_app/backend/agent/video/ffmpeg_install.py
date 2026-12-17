@@ -62,6 +62,10 @@ def bundled_dir() -> Path | None:
 
 
 def binaries() -> tuple[Path, Path] | None:
+    if os.name != "nt":
+        # The pinned download is a Windows build: elsewhere ffmpeg comes from the system.
+        ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
+        return (Path(ffmpeg), Path(ffprobe)) if ffmpeg and ffprobe else None
     b = bundled_dir()
     if b is not None:
         return b / "ffmpeg.exe", b / "ffprobe.exe"
@@ -163,6 +167,8 @@ def extract_members(zip_path: Path, dest: Path) -> None:
 
 
 def _install_now() -> None:
+    if os.name != "nt":
+        raise FfmpegInstallError("Install ffmpeg with your system's package manager (it needs ffmpeg and ffprobe on PATH).")
     root = tools_root()
     root.mkdir(parents=True, exist_ok=True)
     part = root / f"{FFMPEG_VERSION}.zip.part"

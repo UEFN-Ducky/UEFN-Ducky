@@ -235,7 +235,7 @@ class ProtectedFastMCP(FastMCP):
 
         try:
             await off_loop(verify_evidence.record_result, name, arguments, result)
-        except OSError:
+        except Exception:  # the call succeeded: a failure here must not make the agent run it again
             import logging
 
             logging.getLogger(__name__).exception("Could not persist verification evidence")

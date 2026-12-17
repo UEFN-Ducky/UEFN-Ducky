@@ -57,13 +57,12 @@ def cron_due(expr: str, now: datetime, last_run: float) -> bool:
         return False
     minute, hour, dom, month, dow = parts
     py_dow = (now.weekday() + 1) % 7  # cron 0 = Sunday
-    return (
-        _field_match(minute, now.minute)
-        and _field_match(hour, now.hour)
-        and _field_match(dom, now.day)
-        and _field_match(month, now.month)
-        and _field_match(dow, py_dow)
-    )
+    if dom.strip() != "*" and dow.strip() != "*":
+        # Standard cron: with both day fields set, either day may match ("1 * 1" = the 1st and Mondays).
+        day = _field_match(dom, now.day) or _field_match(dow, py_dow)
+    else:
+        day = _field_match(dom, now.day) and _field_match(dow, py_dow)
+    return _field_match(minute, now.minute) and _field_match(hour, now.hour) and day and _field_match(month, now.month)
 
 
 def interval_due(seconds: float, last_run: float, now: float) -> bool:
@@ -137,26 +136,35 @@ def _tick() -> list[threading.Thread]:
     workflows = all_workflows()
     shared.background(workflows, now)
     for wf in workflows:
-        if not wf.get("enabled") or not runs_here(wf):
+        try:
+            thread = _due_start(wf, now, now_dt)
+        except Exception:  # one bad workflow (a broken config value) never stops the others
+            _log.exception("schedule check failed for workflow %s", wf.get("id"))
             continue
-        last = float(wf.get("last_run") or 0.0)
-        for node in (wf.get("graph") or {}).get("nodes") or []:
-            if not isinstance(node, dict) or str(node.get("type") or "") != "start.cron":
-                continue
-            cfg = node.get("config") if isinstance(node.get("config"), dict) else {}
-            interval = float(cfg.get("interval_seconds") or 0)
-            cron = str(cfg.get("cron") or "").strip()
-            due = False
-            if interval > 0:
-                due = interval_due(interval, last, now)
-            elif cron:
-                due = cron_due(cron, now_dt, last)
-            if due:
-                thread = _start(str(wf["id"]), str(node.get("id") or ""))
-                if thread is not None:
-                    started.append(thread)
-                break
+        if thread is not None:
+            started.append(thread)
     return started
+
+
+def _due_start(wf: dict, now: float, now_dt: datetime) -> threading.Thread | None:
+    """Start ``wf`` when one of its schedules is due; the run's thread, else None."""
+    if not wf.get("enabled") or not runs_here(wf):
+        return None
+    last = float(wf.get("last_run") or 0.0)
+    for node in (wf.get("graph") or {}).get("nodes") or []:
+        if not isinstance(node, dict) or str(node.get("type") or "") != "start.cron":
+            continue
+        cfg = node.get("config") if isinstance(node.get("config"), dict) else {}
+        interval = float(cfg.get("interval_seconds") or 0)
+        cron = str(cfg.get("cron") or "").strip()
+        due = False
+        if interval > 0:
+            due = interval_due(interval, last, now)
+        elif cron:
+            due = cron_due(cron, now_dt, last)
+        if due:
+            return _start(str(wf["id"]), str(node.get("id") or ""))
+    return None
 
 
 def _field_match(pat: str, value: int) -> bool:

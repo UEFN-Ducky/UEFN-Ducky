@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import concurrent.futures
 import contextvars
 import json
 import logging
@@ -282,6 +283,8 @@ class _Run:
         self.done: asyncio.Future[Any] | None = None
         self.deliveries: set[asyncio.Task[Any]] = set()
         self.stopping = False
+        # ducky.tool / sleep calls: one bounded pool per run, never a thread per call.
+        self.calls = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="custom-code-call")
 
     # ------------------------------------------------------------------ worker thread
 
@@ -302,6 +305,7 @@ class _Run:
             except Exception:
                 pass
             loop.close()
+            self.calls.shutdown(wait=False, cancel_futures=True)
             if self.log_pending:
                 self._stream_log()
             self.finished.set()
@@ -389,7 +393,10 @@ class _Run:
             if self.done is not None and not self.done.done():
                 self.done.set_result(args)
         else:
-            threading.Thread(target=self._host_call, args=(int(rid), str(name), args), name="custom-code-call", daemon=True).start()
+            try:
+                self.calls.submit(self._host_call, int(rid), str(name), args)
+            except RuntimeError:
+                pass  # the run has ended: nothing waits for this answer
 
     def _host_call(self, rid: int, name: str, args: Any) -> None:
         try:

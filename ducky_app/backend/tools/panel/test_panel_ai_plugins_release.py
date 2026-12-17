@@ -51,6 +51,19 @@ def test_a_test_that_reads_an_ignored_file_fails_in_the_clean_clone_and_names_it
                             "tests/evidence/ → fix before publishing")
 
 
+def test_a_clone_that_hangs_is_reported_not_raised(tmp_path, monkeypatch) -> None:
+    repo = _repo(tmp_path / "plug", "def test_ok():\n    assert True\n")
+    real = p._git
+
+    def slow_clone(cwd, *args, **kw):
+        if args and args[0] == "clone":
+            raise subprocess.TimeoutExpired(["git", "clone"], 300)
+        return real(cwd, *args, **kw)
+
+    monkeypatch.setattr(p, "_git", slow_clone)
+    assert p.clean_clone_test_check(repo, test_cmd=_CMD) == {"ok": False, "error": "clean clone took over 300 s"}
+
+
 def test_a_clean_repo_passes(tmp_path) -> None:
     repo = _repo(tmp_path / "plug", "def test_ok():\n    assert 1 + 1 == 2\n")
     assert p.clean_clone_test_check(repo, test_cmd=_CMD) == {"ok": True, "clone_tests": "passed"}

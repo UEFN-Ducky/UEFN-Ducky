@@ -80,6 +80,31 @@ def _errors(result: dict) -> list[tuple[int, int, str]]:
 # --------------------------------------------------------------------------- the check
 
 
+def test_custom_code_calls_share_one_bounded_pool(monkeypatch):
+    import threading
+
+    from backend.automations import jsrt
+
+    job = jsrt._Run("", "{}", "{}", "{}", "{}", None, None, 64)
+    seen: list[str] = []
+    all_in = threading.Event()
+
+    def host_call(rid, name, args):
+        seen.append(threading.current_thread().name)
+        if len(seen) == 20:
+            all_in.set()
+
+    monkeypatch.setattr(job, "_host_call", host_call)
+    job.mr = types.SimpleNamespace(_ctx=types.SimpleNamespace(_value_handle_to_python=lambda h: [h]))
+    try:
+        for n in range(20):
+            job._message(json.dumps([n, "tool", []]))
+        assert all_in.wait(5)
+        assert len(set(seen)) <= 8 and all(name.startswith("custom-code-call") for name in seen)
+    finally:
+        job.calls.shutdown()
+
+
 def test_blank_code_passes_and_declares_its_pins():
     out = code_check.check(BLANK)
     assert out["ok"] is True and out["problems"] == []

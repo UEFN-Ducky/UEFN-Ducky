@@ -29,11 +29,14 @@ class HttpError(Exception):
 
 
 def encode_image(path: str) -> str:
-    """Local image path → data URI."""
+    """Local image path → data URI. Only image files: a plugin's "image" argument must never
+    upload some other file (a ``.env``) to an outside service."""
     p = Path(path)
+    mime = _IMAGE_MIME.get(p.suffix.lower())
+    if mime is None:
+        raise ValueError(f"not an image file (.jpg, .png, .webp, .gif): {path}")
     if not p.is_file():
         raise FileNotFoundError(f"image not found: {path}")
-    mime = _IMAGE_MIME.get(p.suffix.lower(), "image/jpeg")
     return f"data:{mime};base64,{base64.b64encode(p.read_bytes()).decode()}"
 
 
@@ -84,6 +87,8 @@ def http_json(
         ) from exc
     except urllib.error.URLError as exc:
         raise HttpError(f"network error: {exc.reason}") from exc
+    except OSError as exc:  # a timeout or reset while the body was read
+        raise HttpError(f"network error: {exc}") from exc
     if not body.strip():
         return {}
     try:
