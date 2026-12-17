@@ -18,6 +18,8 @@ mod imp {
     unsafe extern "system" {
         fn GetStdHandle(which: u32) -> Handle;
         pub fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> i32;
+        fn GetCurrentProcess() -> Handle;
+        fn GetProcessMitigationPolicy(process: Handle, policy: i32, buffer: *mut u32, length: usize) -> i32;
         #[cfg(test)]
         pub fn GetHandleInformation(handle: Handle, flags: *mut u32) -> i32;
     }
@@ -43,7 +45,21 @@ mod imp {
         }
     }
 
+    /// `ProcessStrictHandleCheckPolicy` (3): a reference to a value that is no handle raises
+    /// 0xC0000008 and ends the process. False when Windows can't say.
+    pub fn strict() -> bool {
+        let mut flags = 0u32;
+        let ok = unsafe { GetProcessMitigationPolicy(GetCurrentProcess(), 3, &mut flags, size_of::<u32>()) } != 0;
+        ok && flags & 1 != 0
+    }
+
     pub fn only_stdio() {
+        // The sweep tries every value; under strict handle checks the first that is no handle
+        // would end this process. Such a process was itself started with only what was handed
+        // to it, so there is nothing of Ducky's to sweep.
+        if strict() {
+            return;
+        }
         sweep(4, LAST);
     }
 }
@@ -150,6 +166,13 @@ mod tests {
             unsafe { imp::GetHandleInformation(h, &mut after) };
             assert_eq!(after, flags, "stdio handle {h} was changed");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_ordinary_process_has_no_strict_handle_checks_so_it_sweeps() {
+        // The policy read works and says "off" for an ordinary process: `only_stdio` sweeps.
+        assert!(!imp::strict());
     }
 
     #[cfg(windows)]

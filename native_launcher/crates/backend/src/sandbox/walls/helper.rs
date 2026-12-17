@@ -122,13 +122,23 @@ fn signal_action(sig: i32) -> CtrlAction {
 /// Run one walled command; `args` is everything after `sandbox-exec`. Returns the exit code.
 pub fn exec_main(args: &[String]) -> u8 {
     // First: nothing Ducky left inheritable may pass into the walls (S2.10).
-    only_stdio();
+    if sweeps_first(args) {
+        only_stdio();
+    }
     match args.split_first() {
         Some((first, rest)) if first == RESET => reset_main(rest),
         #[cfg(unix)]
         _ if Os::host() == Some(Os::Mac) && std::env::var_os(FRONT_ENV).is_none() => front_main(args),
         _ => exec(args),
     }
+}
+
+/// The handle sweep runs out here, never in the `--reset` copy: that one already runs inside
+/// the walls, which hand it only stdio (MXC's handle list), and its sweep touched every value up
+/// to 65536. Where the walls check handles strictly (Windows ARM64), the first value that was
+/// no handle ended it with 0xC0000008 before it wrote a word.
+fn sweeps_first(args: &[String]) -> bool {
+    args.first().map(String::as_str) != Some(RESET)
 }
 
 /// macOS, the helper's first process: the one the terminal or the backend holds. It starts
@@ -606,6 +616,16 @@ mod tests {
         let mut policy = policy();
         policy.env_keep = vec![POLICY_ENV.to_string(), "API_TOKEN".into()];
         policy
+    }
+
+    #[test]
+    fn the_copy_inside_the_walls_never_sweeps_handles() {
+        assert!(!sweeps_first(&words(&["--reset", "--", "sh"])), "inside the walls: only stdio came in");
+        assert!(sweeps_first(&words(&["--", "sh"])), "outside: Ducky's leftovers are swept first");
+        assert!(sweeps_first(&[]));
+        let source = include_str!("helper.rs");
+        let body = &source[source.find("pub fn exec_main(").unwrap()..source.find("fn sweeps_first(").unwrap()];
+        assert!(body.contains("if sweeps_first(args) {\n        only_stdio();"), "the sweep is behind the check");
     }
 
     #[test]
