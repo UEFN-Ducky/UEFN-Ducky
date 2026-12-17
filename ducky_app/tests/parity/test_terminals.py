@@ -20,7 +20,8 @@ _COMMANDS = (
     'echo "hi there" more', "git status && git push", "ls | grep x", "echo $(whoami)", "git push origin HEAD:main", "git -C ../r push",
     "git -c core.x=1 reset --hard", "git clean -fdx", "git commit -m x --amend", "rm -rf build", "Remove-Item x", "npm publish",
     "py release/publish_app.py", "gh pr create", "taskkill /F /IM x.exe", "cargo build --force", "echo x > file", "git 'commit",
-    "GIT STATUS", "cargo check -p backend",
+    "GIT STATUS", "cargo check -p backend", "cargo test & python evil.py", "cargo test (iex x)", "cargo test %PATH%",
+    'python -c "print(1)"', "powershell -Command x", "node -e x", "cmd /c dir",
 )  # fmt: skip
 
 

@@ -87,6 +87,22 @@ _REMOTE_CHANGE_RE = re.compile(
     re.IGNORECASE,
 )
 _CHAIN_RE = re.compile(r"(;|&&|\|\||\||`|\$\(|>|<|\n)")
+# A remembered rule names plain words only: a single ``&``, PowerShell's ``(...)``,
+# ``@(...)``, ``{...}``, ``$x=``, cmd's ``%VAR%`` or ``!`` can each start a second command.
+_PLAIN_RE = re.compile(r"""[A-Za-z0-9 \t._/\\:=@+,'"-]*""")
+# Flags that run the text after them as code: one approval would allow every script.
+_INLINE_SCRIPT = frozenset({"-c", "-e", "--eval", "-command", "-encodedcommand", "-ec", "-enc", "/c", "/k"})
+
+
+def _never_remembered(command: str) -> bool:
+    """Not plain, an unclosed quote, or an inline script (``approval.rs`` ``never_remembered``)."""
+    if not _PLAIN_RE.fullmatch(command):
+        return True
+    try:
+        words = shlex.split(command, posix=False)
+    except ValueError:
+        return True
+    return any(word.lower() in _INLINE_SCRIPT for word in words)
 
 
 def _conv_id() -> str:
@@ -144,7 +160,7 @@ def describe(tool_name: str, tool_input: dict[str, Any], *, project_root: str = 
     if name in _SHELL_TOOLS:
         command = _command_of(tool_input)
         reason = _risk(command)
-        chained = bool(_CHAIN_RE.search(command))
+        chained = bool(_CHAIN_RE.search(command)) or _never_remembered(command)
         key = "" if reason or chained or not command else f"{name}:{_command_key(command)}"
         desc = str(tool_input.get("description") or "").strip()
         return {

@@ -52,6 +52,20 @@ pub static REMOTE_CHANGE: LazyLock<Regex> = LazyLock::new(|| {
 
 static CHAIN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(;|&&|\|\||\||`|\$\(|>|<|\n)").expect("chain pattern"));
 
+/// A remembered rule names plain words only: a single `&` (bash background, cmd's chain),
+/// PowerShell's `(…)`, `@(…)`, `{…}`, `$x=`, cmd's `%VAR%` or `!` can each start a second
+/// command the rule never named. Closed quotes stay (a commit message).
+static PLAIN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^[A-Za-z0-9 \t._/\\:=@+,'"-]*$"#).expect("plain pattern"));
+
+/// Flags that run the text after them as code (`python -c`, `node -e`, `powershell
+/// -Command`, `cmd /c`): one approval would allow every script.
+const INLINE_SCRIPT: [&str; 9] = ["-c", "-e", "--eval", "-command", "-encodedcommand", "-ec", "-enc", "/c", "/k"];
+
+/// Not plain, an unclosed quote, or an inline script: never remembered.
+fn never_remembered(cmd: &str) -> bool {
+    !PLAIN.is_match(cmd) || words_non_posix(cmd).is_none_or(|words| words.iter().any(|w| INLINE_SCRIPT.contains(&w.to_lowercase().as_str())))
+}
+
 pub const RULE_PREFIX: &str = "Terminal:";
 
 /// Why the command always asks ('' when it may be remembered).
@@ -122,7 +136,7 @@ pub fn command_key(command: &str) -> String {
 /// What "Always allow ... in this chat" names ('' = never remembered).
 pub fn rule_label(command: &str) -> String {
     let cmd = command.trim();
-    if cmd.is_empty() || !risk(cmd).is_empty() || CHAIN.is_match(cmd) || REMOTE_CHANGE.is_match(cmd) {
+    if cmd.is_empty() || !risk(cmd).is_empty() || CHAIN.is_match(cmd) || REMOTE_CHANGE.is_match(cmd) || never_remembered(cmd) {
         return String::new();
     }
     command_key(cmd)
@@ -171,6 +185,21 @@ mod tests {
             "taskkill /F /IM x.exe",
             "cargo build --force",
             "echo x > file",
+            // A single `&`, PowerShell's own syntax, an unclosed quote, inline scripts.
+            "cargo test & python evil.py",
+            "cargo test (iex x)",
+            "cargo test @(x)",
+            "cargo test {x}",
+            "cargo test $x=1",
+            "cargo test %PATH%",
+            "git 'commit",
+            "python -c \"print(1)\"",
+            "py -3 -c x",
+            "powershell -Command \"x\"",
+            "pwsh -EncodedCommand abc",
+            "node -e x",
+            "node --eval x",
+            "cmd /c dir",
         ] {
             assert_eq!(rule_label(command), "", "{command}");
         }

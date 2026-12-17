@@ -81,6 +81,13 @@ def test_risky_commands_never_offer_always(monkeypatch, conv, command: str) -> N
         "gh auth status 2>&1 | head -5",
         "git add -A && git commit -m x",
         'py -3 -c "\nimport json\nprint(json.dumps({}))\n"',
+        "cargo test & python evil.py",
+        "cargo test (iex x)",
+        "cargo test $x=1",
+        'python -c "print(1)"',
+        'powershell -Command "x"',
+        "node -e x",
+        "cmd /c dir",
     ],
 )
 def test_chained_commands_offer_only_allow_everything(monkeypatch, conv, command: str) -> None:
