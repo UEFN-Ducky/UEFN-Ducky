@@ -783,11 +783,12 @@ fn disconnected() -> Value {
     agent_reads::failed(builds::NO_VM, "disconnected")
 }
 
-/// The refusal for a feature this version leaves out (`vm::not_in_this_version`), answered
+/// The refusal for a feature this version leaves out (`vm::refusal_here`: on Linux the
+/// no-containers sentence comes first), answered
 /// right after the caller check (a spoofed `conv_id` is still `untrusted_caller`) and before
 /// a folder is read, a card is shown or anything of Podman runs. `None`: go on.
 fn later(args: &Value, what: super::vm::Later) -> Option<Value> {
-    super::vm::not_in_this_version(what).map(|why| reply(args, &json!({"ok": false, "error": why})))
+    super::vm::refusal_here(what).map(|why| reply(args, &json!({"ok": false, "error": why})))
 }
 
 /// A base image never carries credentials (`user:token@registry/...`); a private base pulls
@@ -1048,7 +1049,7 @@ async fn sandbox_k8s_start(args: Value, who: Value) -> Value {
 /// The calls that need this chat's cluster to exist: no card for one that isn't there.
 async fn on_my_cluster(args: &Value, who: &Value, what: &str) -> Result<(super::vm::OwnerKey, std::path::PathBuf), Value> {
     let (me, owner) = cluster_owner(args, who)?;
-    if let Some(why) = super::vm::not_in_this_version(super::vm::Later::Cluster) {
+    if let Some(why) = super::vm::refusal_here(super::vm::Later::Cluster) {
         return Err(json!({"ok": false, "error": why}));
     }
     let sandbox = super::paths::sandbox_dir(&me.chat, false).map_err(|why| json!({"ok": false, "error": why}))?;
@@ -1195,21 +1196,23 @@ mod tests {
 
     #[tokio::test]
     async fn what_this_version_leaves_out_is_refused_by_every_tool_before_anything_starts() {
-        use crate::sandbox::vm::{self, Later, NO_BOX_OS, NO_CLUSTER, NO_KUBE_FILES, NO_STACKS};
+        use crate::sandbox::vm::{self, Later, NO_BOX_OS, NO_STACKS};
         // No app, no engine, no window for a card: the sentence comes before any of them is asked for.
         let who = json!({"conv_id": A_CHAT});
         let said = |out: serde_json::Value| out["content"][0]["text"].as_str().unwrap_or_default().to_string();
         let stack = json!({"name": "shop", "file": "work/compose.yaml"});
+        // This PC's sentence: on Linux the no-containers one comes first.
+        let here = |what| vm::refusal_here(what).expect("refused");
         let cases = [
-            (said(super::sandbox_stack_up(stack.clone(), who.clone()).await), NO_STACKS, "sandbox_stack_up"),
-            (said(super::sandbox_stack_down(stack.clone(), who.clone()).await), NO_STACKS, "sandbox_stack_down"),
-            (said(super::sandbox_stack_logs(stack, who.clone()).await), NO_STACKS, "sandbox_stack_logs"),
-            (said(super::sandbox_kube_apply(json!({"file": "work/pod.yaml"}), who.clone()).await), NO_KUBE_FILES, "sandbox_kube_apply"),
-            (said(super::sandbox_kube_delete(json!({"file": "work/pod.yaml"}), who.clone()).await), NO_KUBE_FILES, "sandbox_kube_delete"),
-            (said(super::sandbox_k8s_start(json!({}), who.clone()).await), NO_CLUSTER, "sandbox_k8s_start"),
-            (said(super::sandbox_k8s(json!({"command": "kubectl get pods"}), who.clone()).await), NO_CLUSTER, "sandbox_k8s"),
-            (said(super::sandbox_k8s_load(json!({"tag": "web"}), who.clone()).await), NO_CLUSTER, "sandbox_k8s_load"),
-            (said(super::sandbox_k8s_stop(json!({}), who.clone()).await), NO_CLUSTER, "sandbox_k8s_stop"),
+            (said(super::sandbox_stack_up(stack.clone(), who.clone()).await), here(Later::Stacks), "sandbox_stack_up"),
+            (said(super::sandbox_stack_down(stack.clone(), who.clone()).await), here(Later::Stacks), "sandbox_stack_down"),
+            (said(super::sandbox_stack_logs(stack, who.clone()).await), here(Later::Stacks), "sandbox_stack_logs"),
+            (said(super::sandbox_kube_apply(json!({"file": "work/pod.yaml"}), who.clone()).await), here(Later::KubeFiles), "sandbox_kube_apply"),
+            (said(super::sandbox_kube_delete(json!({"file": "work/pod.yaml"}), who.clone()).await), here(Later::KubeFiles), "sandbox_kube_delete"),
+            (said(super::sandbox_k8s_start(json!({}), who.clone()).await), here(Later::Cluster), "sandbox_k8s_start"),
+            (said(super::sandbox_k8s(json!({"command": "kubectl get pods"}), who.clone()).await), here(Later::Cluster), "sandbox_k8s"),
+            (said(super::sandbox_k8s_load(json!({"tag": "web"}), who.clone()).await), here(Later::Cluster), "sandbox_k8s_load"),
+            (said(super::sandbox_k8s_stop(json!({}), who.clone()).await), here(Later::Cluster), "sandbox_k8s_stop"),
         ];
         for (text, why, name) in cases {
             let answer: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|_| panic!("{name}: {text}"));
@@ -1228,7 +1231,7 @@ mod tests {
         let tools = include_str!("tools.rs");
         for (head, caller) in [("async fn kube(", "changer("), ("async fn stack_tool(", "changer("), ("async fn sandbox_k8s_start(", "cluster_owner("), ("async fn on_my_cluster(", "cluster_owner(")] {
             let text = body(tools, head);
-            let gate = text.find("later(").or_else(|| text.find("not_in_this_version(")).unwrap_or_else(|| panic!("{head} is not gated"));
+            let gate = text.find("later(").or_else(|| text.find("refusal_here(")).or_else(|| text.find("not_in_this_version(")).unwrap_or_else(|| panic!("{head} is not gated"));
             assert!(text.find(caller).unwrap() < gate, "{head}: the caller is checked first");
             for after in ["sandbox_dir(", "approved(", "spawn_blocking(", "has_cluster(", "production()"] {
                 assert!(gate < text.find(after).unwrap_or(usize::MAX), "{head}: the gate comes before {after}");
@@ -1423,7 +1426,7 @@ mod tests {
         // Not in this version: no card, nothing started, the one sentence (before the lookup
         // that answers `cluster::NO_CLUSTER` for a chat without one).
         let none = said(tools["sandbox_k8s"](json!({"command": "kubectl get pods"}), json!({"conv_id": A_CHAT})).await);
-        assert_eq!(none["error"], crate::sandbox::vm::NO_CLUSTER, "{none}");
+        assert_eq!(none["error"], crate::sandbox::vm::refusal_here(crate::sandbox::vm::Later::Cluster).unwrap(), "{none}");
     }
 
     #[test]
@@ -1457,14 +1460,14 @@ mod tests {
     async fn stack_logs_is_not_in_this_version() {
         let out = said(super::tools()["sandbox_stack_logs"](json!({"name": "shop"}), json!({"conv_id": A_CHAT})).await);
         // Stacks are not in this version: the sentence, before the engine is looked for.
-        assert_eq!((&out["ok"], &out["error"]), (&json!(false), &json!(crate::sandbox::vm::NO_STACKS)), "{out}");
+        assert_eq!((&out["ok"], &out["error"]), (&json!(false), &json!(crate::sandbox::vm::refusal_here(crate::sandbox::vm::Later::Stacks))), "{out}");
     }
 
     #[tokio::test]
     async fn kube_apply_is_not_in_this_version() {
         let out = said(super::tools()["sandbox_kube_apply"](json!({"file": "app.yaml"}), json!({"conv_id": A_CHAT})).await);
         // Kubernetes files are not in this version: the sentence, before the engine and the card.
-        assert_eq!((&out["ok"], &out["error"]), (&json!(false), &json!(crate::sandbox::vm::NO_KUBE_FILES)), "{out}");
+        assert_eq!((&out["ok"], &out["error"]), (&json!(false), &json!(crate::sandbox::vm::refusal_here(crate::sandbox::vm::Later::KubeFiles))), "{out}");
     }
 
     #[test]

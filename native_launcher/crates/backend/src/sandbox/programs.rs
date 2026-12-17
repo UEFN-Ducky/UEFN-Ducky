@@ -929,16 +929,20 @@ mod ports {
             .collect()
     }
 
-    /// `/proc/net/tcp(6)` LISTEN rows by socket inode, owners found in `/proc/<pid>/fd`.
+    /// Each process's own `/proc/<pid>/net/tcp(6)` LISTEN rows by socket inode (read once per
+    /// network namespace), owners found in `/proc/<pid>/fd`. A walled program runs in its own
+    /// namespace, so Ducky's `/proc/net/tcp` never lists its sockets.
     #[cfg(target_os = "linux")]
     #[allow(clippy::disallowed_methods)] // called in spawn_blocking
     pub fn listening(pids: &[i64]) -> Vec<(i64, u16)> {
-        let mut by_inode = std::collections::HashMap::new();
-        for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
-            by_inode.extend(parse_proc_net(&std::fs::read_to_string(table).unwrap_or_default()));
-        }
+        let mut tables: std::collections::HashMap<String, std::collections::HashMap<String, u16>> = std::collections::HashMap::new();
         let mut out = Vec::new();
         for pid in pids {
+            // Unreadable namespace link: a table of its own (never another pid's).
+            let ns = std::fs::read_link(format!("/proc/{pid}/ns/net")).map_or_else(|_| format!("pid:{pid}"), |l| l.to_string_lossy().into_owned());
+            let by_inode = tables.entry(ns).or_insert_with(|| {
+                ["tcp", "tcp6"].iter().flat_map(|table| parse_proc_net(&std::fs::read_to_string(format!("/proc/{pid}/net/{table}")).unwrap_or_default())).collect()
+            });
             for fd in std::fs::read_dir(format!("/proc/{pid}/fd")).into_iter().flatten().flatten() {
                 let link = std::fs::read_link(fd.path()).map(|l| l.to_string_lossy().into_owned()).unwrap_or_default();
                 let inode = link.strip_prefix("socket:[").and_then(|rest| rest.strip_suffix(']')).unwrap_or_default();
@@ -1225,6 +1229,16 @@ mod tests {
         assert_eq!(box_listening(&format!("{tcp}{tcp6}")), vec![3000, 8000], "LISTEN rows of both tables, each port once");
         assert!(box_listening("").is_empty());
         assert_eq!(look_up_in_box(&std::env::temp_dir(), "python3"), None, "no VM connected: the PC's sandbox PATH");
+    }
+
+    /// Read through the process's own `/proc/<pid>/net` (its network namespace's table).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_listening_port_is_found_in_its_own_net_table() {
+        let socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let (pid, port) = (i64::from(std::process::id()), socket.local_addr().unwrap().port());
+        let found = super::ports::listening(&[pid, pid]);
+        assert!(found.contains(&(pid, port)), "{found:?}");
     }
 
     // ---- budget and live caps (S8.32) --------------------------------------------------

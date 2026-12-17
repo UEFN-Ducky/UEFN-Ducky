@@ -344,7 +344,7 @@ mod tests {
         let mut stack = with_chat.clone();
         stack.insert("name".into(), json!("web"));
         let out = super::super::call(&api, "stack_down", &stack).await;
-        assert_eq!((&out["ok"], &out["error"]), (&json!(false), &json!(super::super::vm::NO_STACKS)), "{out}");
+        assert_eq!((&out["ok"], &out["error"]), (&json!(false), &json!(super::super::vm::refusal_here(super::super::vm::Later::Stacks))), "{out}");
     }
 
     #[test]

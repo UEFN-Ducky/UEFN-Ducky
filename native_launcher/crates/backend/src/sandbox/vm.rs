@@ -116,6 +116,21 @@ pub fn not_in_this_version(what: Later) -> Option<&'static str> {
     })
 }
 
+/// The refusal `os` answers for `what`: on Linux no container runs in this version, so every
+/// container feature (stacks, Kubernetes files, the cluster) says [`NO_CONTAINERS_ON_LINUX`]
+/// first, as `run` with an image and an image build do. The OS choice keeps its own sentence.
+pub fn refusal_on(os: Os, what: Later) -> Option<&'static str> {
+    if os == Os::Linux && what != Later::BoxOs {
+        return Some(NO_CONTAINERS_ON_LINUX);
+    }
+    not_in_this_version(what)
+}
+
+/// [`refusal_on`] for this PC.
+pub fn refusal_here(what: Later) -> Option<&'static str> {
+    refusal_on(Os::current(), what)
+}
+
 fn no_containers_on_linux() -> VmError {
     VmError::Refused { reason: NO_CONTAINERS_ON_LINUX.into(), fix: NO_CONTAINERS_ON_LINUX_FIX.into() }
 }
@@ -1629,6 +1644,20 @@ mod tests {
 
     fn owner() -> OwnerKey {
         OwnerKey::new("chat-1", "box-1")
+    }
+
+    #[test]
+    fn linux_refuses_every_container_feature_with_its_own_sentence_first() {
+        for what in [Later::Stacks, Later::KubeFiles, Later::Cluster] {
+            assert_eq!(refusal_on(Os::Linux, what), Some(NO_CONTAINERS_ON_LINUX), "{what:?}");
+            for os in [Os::Windows, Os::MacOs] {
+                assert_eq!(refusal_on(os, what), not_in_this_version(what), "{os:?} {what:?}");
+            }
+        }
+        // The OS choice is not a container job: its own sentence everywhere.
+        for os in [Os::Linux, Os::Windows, Os::MacOs] {
+            assert_eq!(refusal_on(os, Later::BoxOs), Some(NO_BOX_OS));
+        }
     }
 
     #[test]
