@@ -74,6 +74,11 @@ export function cachedChatStats(): { chats: number; bytes: number } {
   return { chats: cache.size, bytes };
 }
 
+/** The cached chats whose run is still believed to be going. */
+export function cachedRunningChatIds(): string[] {
+  return [...cache].filter(([, entry]) => entry.state.optimisticRunning).map(([id]) => id);
+}
+
 export function getCachedChatMessages(chatId: string): CachedChatMessagesState | undefined {
   const hit = cache.get(chatId);
   if (!hit) return undefined;

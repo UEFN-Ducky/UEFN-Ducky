@@ -183,7 +183,15 @@ export async function queuedPromptStillOwed(
   } catch {
     /* ignore: check anyway */
   }
-  const res = await Promise.resolve(api.steer_message?.(chatId, id, "")).catch(() => null);
+  if (!api.steer_message) return true; // a backend with no such check: send it
+  // A failed check is "unknown", not "not delivered": ask once more before sending it again
+  // (a prompt the turn already took was sent twice).
+  const ask = () => Promise.resolve(api.steer_message?.(chatId, id, "")).catch(() => null);
+  let res = await ask();
+  if (!res || typeof res.delivered !== "boolean") {
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    res = await ask();
+  }
   return !res?.delivered;
 }
 

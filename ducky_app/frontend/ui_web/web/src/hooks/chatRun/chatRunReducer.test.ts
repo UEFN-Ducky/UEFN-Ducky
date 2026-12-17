@@ -5,6 +5,7 @@ import {
   chatRunReducer,
   initialRunState,
   isRunActive,
+  isUserTwin,
   type RunAction,
   type RunState,
 } from "./chatRunReducer";
@@ -473,6 +474,13 @@ describe("chatRunReducer — reconcile (the send-race guard)", () => {
     expect(s.status).toBe("idle");
     expect(s.runId).toBeNull();
     expect(s.reloadToken).toBe(before.reloadToken + 1);
+  });
+
+  it("a short prompt inside an earlier one is not its saved copy", () => {
+    const user = (text: string) => ({ id: "1", role: "user", text }) as ChatMessage;
+    expect(isUserTwin(user("please check the build is ok now"), user("ok"))).toBe(false);
+    expect(isUserTwin(user("look\n[Attached: C:/shots/a.png]"), user("look"))).toBe(true);
+    expect(isUserTwin(user("fix  the   road"), user("fix the road"))).toBe(true);
   });
 
   it("after a Stop, another run of the same chat shows live again", () => {

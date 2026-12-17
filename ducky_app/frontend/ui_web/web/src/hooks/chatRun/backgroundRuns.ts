@@ -1,5 +1,5 @@
 import type { AgentEvent } from "../../types/panel";
-import { getCachedChatMessages, setCachedChatMessages, type CachedChatMessagesState } from "../chatMessagesCache";
+import { cachedRunningChatIds, getCachedChatMessages, setCachedChatMessages, type CachedChatMessagesState } from "../chatMessagesCache";
 import { getPromptQueue, removePrompt, setPromptQueue } from "../promptQueue";
 import { setTurnAi } from "../turnAi";
 import { subscribeAgentEvents } from "../useAgentEventBus";
@@ -48,6 +48,22 @@ function onEvent(event: AgentEvent): void {
   if (!run) return;
   const next = chatRunReducer(run, { type: "agentEvent", event });
   if (next !== run) setCachedChatMessages(chatId, snapshotOf(next));
+}
+
+/** The running-set poll's answer for chats with no pane: one whose `agent_stopped` was missed
+ *  stayed "running" in the cache forever (never evicted, never counted as idle). */
+export function settleMissedStops(running: ReadonlySet<string>): void {
+  for (const chatId of cachedRunningChatIds()) {
+    if (mounted.has(chatId) || running.has(chatId)) continue;
+    const cached = getCachedChatMessages(chatId);
+    if (!cached) continue;
+    if (!cached.run) {
+      setCachedChatMessages(chatId, { ...cached, optimisticRunning: false });
+      continue;
+    }
+    const next = chatRunReducer(cached.run, { type: "reconcile", running: false });
+    if (next !== cached.run) setCachedChatMessages(chatId, snapshotOf(next));
+  }
 }
 
 export function installBackgroundRuns(): void {

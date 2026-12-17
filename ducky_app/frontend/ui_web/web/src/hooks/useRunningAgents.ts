@@ -2,6 +2,7 @@ import { useSyncExternalStore } from "react";
 import { setVisibleInterval } from "../utils/visibleInterval";
 import type { AgentEvent } from "../types/panel";
 import { getApi } from "./usePanelApi";
+import { settleMissedStops } from "./chatRun/backgroundRuns";
 import { agentEventRunningSignal } from "./chatRun/runningSignal";
 import { syncChatTurnTimersFromRunningSet } from "./chatTurnTimer";
 import { subscribeAgentEvents } from "./useAgentEventBus";
@@ -62,8 +63,11 @@ function _applyEvent(event: AgentEvent) {
 async function _syncFromApi() {
   const api = getApi();
   if (!api?.list_running_agents) return;
-  const ids = await api.list_running_agents();
-  _setRunning(new Set(ids));
+  const ids = await Promise.resolve(api.list_running_agents()).catch(() => undefined);
+  if (!Array.isArray(ids)) return; // a blip: keep what is known until the next poll
+  const running = new Set(ids);
+  _setRunning(running);
+  settleMissedStops(running);
 }
 
 function _ensureStarted(pollMs: number) {

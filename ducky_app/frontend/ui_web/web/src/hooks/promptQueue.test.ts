@@ -38,6 +38,19 @@ describe("queuedPromptStillOwed", () => {
     expect(calls).toEqual(["idle", "steer:taken:", "idle", "steer:fresh:"]);
     expect(await queuedPromptStillOwed({}, "c1", "old-backend")).toBe(true);
   });
+
+  it("asks again when the check fails, instead of sending a taken prompt twice", async () => {
+    let tries = 0;
+    const api = {
+      steer_message: async () => {
+        tries += 1;
+        if (tries === 1) throw new Error("blip");
+        return { ok: false, delivered: true };
+      },
+    };
+    expect(await queuedPromptStillOwed(api, "c1", "taken")).toBe(false);
+    expect(tries).toBe(2);
+  });
 });
 
 describe("steerQueuedPrompt", () => {

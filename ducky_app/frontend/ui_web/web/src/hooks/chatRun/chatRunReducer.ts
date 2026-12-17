@@ -142,7 +142,12 @@ export function isUserTwin(saved: ChatMessage, sent: ChatMessage): boolean {
   const a = squash(saved.text);
   const b = squash(sent.text);
   if (!a || !b) return a === b;
-  return a === b || a.includes(b) || b.includes(a);
+  if (a === b) return true;
+  // The save adds hints or capture paths before or after the typed text; a short "ok" found
+  // somewhere inside an earlier long prompt is a new message, not that prompt's copy (its
+  // saved reply was hidden until the next reload).
+  const [short, long] = a.length <= b.length ? [a, b] : [b, a];
+  return long.startsWith(short) || long.endsWith(short) || (short.length >= long.length * 0.8 && long.includes(short));
 }
 
 function isOptimistic(m: ChatMessage): boolean {
