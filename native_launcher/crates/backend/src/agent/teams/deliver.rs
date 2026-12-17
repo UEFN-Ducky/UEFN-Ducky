@@ -117,6 +117,12 @@ async fn deliver(api: &Arc<Api>, receiver: &str) {
         return;
     }
     let _one = DELIVERING.lock().await;
+    // A busy chat's mail stays in the journal until its run ends (`on_agent_stopped` kicks
+    // it again): acked mail waiting only in RAM (`RUNS.queue_pending`) was lost on a restart.
+    // ponytail: a run starting between this check and `start_chat` still queues it in RAM.
+    if crate::agent::turn::state::RUNS.is_running(receiver) {
+        return;
+    }
     let batch = mail.pending(receiver).await;
     if batch.is_empty() {
         return;
@@ -140,6 +146,8 @@ async fn deliver(api: &Arc<Api>, receiver: &str) {
 /// sender gets the answer, other senders it owes a reply hear it ended, and the keeper starts
 /// the team's members again.
 pub async fn on_agent_stopped(api: &Arc<Api>, conv_id: &str, reason: &str) {
+    // Mail that came while it was busy.
+    kick(conv_id);
     if let Ok(mail) = broker::shared(api).await {
         let owed = mail.open_threads_for(conv_id).await;
         if !owed.is_empty() {

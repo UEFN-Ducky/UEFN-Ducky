@@ -257,11 +257,14 @@ impl State {
         self.threads.iter().find(|t| t.sender_conv_id == sender && t.receiver_conv_id == receiver)
     }
 
-    /// `_held_back`: why this message is not sent (a repeat, or a member over its burst).
-    fn held_back(&self, sender: &str, receiver: &str, body: &str, capped: bool, now: f64) -> Option<Value> {
+}
+
+/// `_held_back`: why this message is not sent (a repeat, or a member over its burst), from
+/// the sender's log. Runs outside the broker lock: the similarity check is slow.
+/// ponytail: two identical sends at the same instant can both pass; the log catches the third.
+fn held_back(log: &VecDeque<(f64, String, String)>, receiver: &str, body: &str, capped: bool, now: f64) -> Option<Value> {
+    {
         let key = text_key(body);
-        let empty = VecDeque::new();
-        let log = self.sent.get(sender).unwrap_or(&empty);
         for (at, to, earlier) in log.iter().rev() {
             let similar = || earlier.chars().count().min(key.chars().count()) >= REPEAT_MIN_CHARS && ratio(earlier, &key) >= REPEAT_SIMILARITY;
             if to == receiver && now - at <= REPEAT_WINDOW_S && (*earlier == key || similar()) {
@@ -430,9 +433,12 @@ impl Broker {
         let leads = teams.leads_receiver(sender, receiver);
         let fyi = !expect_reply && response_id.is_empty() && !leads;
         if response_id.is_empty() {
-            if let Some(held) = state.held_back(sender, receiver, body, !leads && teams.teammates(sender, receiver), now) {
+            let log = state.sent.get(sender).cloned().unwrap_or_default();
+            drop(state);
+            if let Some(held) = held_back(&log, receiver, body, !leads && teams.teammates(sender, receiver), now) {
                 return Ok(held);
             }
+            state = self.state.lock().await;
         }
         let mut events = Vec::new();
         let (mut reply_to, mut late, mut closing) = (response_id.to_string(), false, false);
@@ -534,6 +540,11 @@ impl Broker {
         self.state.lock().await.inbox.get(receiver).cloned().unwrap_or_default()
     }
 
+    /// The chats with mail not yet acknowledged.
+    pub async fn waiting_receivers(&self) -> Vec<String> {
+        self.state.lock().await.inbox.iter().filter(|(_, q)| !q.is_empty()).map(|(k, _)| k.clone()).collect()
+    }
+
     /// The receiver has the mail: it leaves the inbox for the re-readable ring. Unknown
     /// or already acknowledged ids change nothing.
     pub async fn ack(&self, receiver: &str, ids: &[String]) -> Result<(), String> {
@@ -620,6 +631,10 @@ pub async fn shared(api: &crate::api::Api) -> Result<Arc<Broker>, String> {
     }
     let broker = Arc::new(Broker::open(dir.clone()).await?);
     open.insert(dir, Arc::clone(&broker));
+    // Mail left waiting before a restart goes out now.
+    for receiver in broker.waiting_receivers().await {
+        super::deliver::kick(&receiver);
+    }
     Ok(broker)
 }
 
@@ -780,6 +795,22 @@ mod tests {
         assert_eq!(answer["queued_for"], "m1");
         assert!(broker.unanswered_reports("lead").await.is_empty());
         broker.acknowledge_reports("lead", "m1").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mail_for_a_busy_chat_survives_a_restart_once() {
+        // `deliver` leaves a busy receiver's mail unacknowledged: it is in the journal.
+        let dir = temp();
+        let broker = Broker::open(dir.clone()).await.unwrap();
+        broker.send(&Teams::default(), Send { expect_reply: true, ..msg("lead", "busy", "do it") }, 1.0).await.unwrap();
+        assert_eq!(broker.waiting_receivers().await, ["busy"]);
+        drop(broker);
+        let broker = Broker::open(dir).await.unwrap();
+        assert_eq!(broker.waiting_receivers().await, ["busy"]);
+        let mail = broker.pending("busy").await;
+        assert_eq!(mail.len(), 1);
+        broker.ack("busy", &[mail[0].id.clone()]).await.unwrap();
+        assert!(broker.waiting_receivers().await.is_empty() && broker.pending("busy").await.is_empty());
     }
 
     #[tokio::test]
