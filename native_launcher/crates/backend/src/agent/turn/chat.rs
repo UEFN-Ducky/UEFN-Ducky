@@ -413,6 +413,7 @@ async fn turn_body(
         // The plan ticks this turn made.
         let mut ticked: Vec<String> = Vec::new();
         let mut first_token_s: Option<f64> = None;
+        let mut live = InFlight::default();
         while let Some(event) = events.recv().await {
             if first_token_s.is_none() && matches!(event.kind.as_str(), "text_delta" | "thinking") {
                 first_token_s = Some(started.elapsed().as_secs_f64());
@@ -494,7 +495,15 @@ async fn turn_body(
                         crate::api::usage_events::turn_tool(run_id, true);
                     }
                     ticked.extend(tick_claim::ticked_steps(&rec.name, &rec.arguments, &rec.status, &rec.result));
+                    // The reply so far is saved after each call, so a crash keeps the turn's calls.
+                    let mut row = live.after_tool(rec);
+                    row["run_id"] = json!(run_id);
+                    let _ = chats.upsert_run_message(who.clone(), conv_id.to_string(), run_id.to_string(), row, now(), None).await;
                     tools.file_edit(&rec.name, &rec.arguments, &rec.result)
+                }
+                ("text_delta", _) => {
+                    live.text(&event.text);
+                    None
                 }
                 _ => None,
             };
@@ -508,6 +517,36 @@ async fn turn_body(
     tokio::join!(turn, save);
     evidence::reset(&scope);
     Ok(())
+}
+
+/// The reply a built-in turn has made so far (`upsert_in_flight_assistant`'s row): its text
+/// and the calls that finished, in order. The turn's own row replaces it when it ends; the
+/// boot heal marks one a closed app left behind.
+#[derive(Default)]
+struct InFlight {
+    content: String,
+    unsaid: String,
+    blocks: Vec<Value>,
+}
+
+impl InFlight {
+    fn text(&mut self, delta: &str) {
+        self.content.push_str(delta);
+        self.unsaid.push_str(delta);
+    }
+
+    /// The row after `rec` finished.
+    fn after_tool(&mut self, rec: &run::ToolRecord) -> Value {
+        let said = std::mem::take(&mut self.unsaid);
+        if !said.trim().is_empty() {
+            self.blocks.push(json!({"type": "text", "text": said}));
+        }
+        self.blocks.push(json!({
+            "type": "tool_call", "id": rec.id, "name": rec.name, "arguments": rec.arguments, "started": rec.started,
+            "duration_ms": rec.duration_ms, "result": rec.result, "status": rec.status, "llm_content": rec.llm_content,
+        }));
+        json!({"role": "assistant", "content": self.content, "blocks": self.blocks, "ts": now(), "incomplete": true})
+    }
 }
 
 /// The Default Model when it is an API model this built-in turn can call; None for none
@@ -760,6 +799,23 @@ pub async fn probe(api: Arc<Api>, body: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_saved_reply_so_far_has_every_finished_call_in_order() {
+        let rec = |id: &str| run::ToolRecord {
+            id: id.into(), name: "ping".into(), arguments: json!({}), started: 1.0, duration_ms: 2, result: json!({"ok": true}),
+            status: "success".into(), llm_content: "ok".into(), llm_tokens: 1,
+        };
+        let mut live = InFlight::default();
+        live.text("Looking. ");
+        live.after_tool(&rec("a"));
+        let row = live.after_tool(&rec("b"));
+        assert_eq!(row["incomplete"], true);
+        assert_eq!(row["content"], "Looking. ");
+        let kinds: Vec<&str> = row["blocks"].as_array().unwrap().iter().map(|b| b["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["text", "tool_call", "tool_call"]);
+        assert_eq!((row["blocks"][1]["id"].as_str(), row["blocks"][2]["id"].as_str()), (Some("a"), Some("b")));
+    }
 
     #[test]
     fn an_omitted_part_is_left_out_of_the_turns_prompt() {

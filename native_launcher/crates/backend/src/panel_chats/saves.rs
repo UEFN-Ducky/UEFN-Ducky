@@ -89,6 +89,36 @@ pub async fn heal_usage_orphaned_turns_for_project(chats: &Chats, who: &Who, pro
     Ok(healed)
 }
 
+/// The reply a run was still saving when the app closed (its own `run_id`, `incomplete`,
+/// no error): `(run_id, the row marked interrupted)`.
+pub fn left_unfinished(doc: &Value, now: f64) -> Option<(String, Value)> {
+    let last = last_turn_row(doc).filter(|m| m.get("role") == Some(&json!("assistant")))?;
+    let rid = last.get("run_id").filter(|v| truthy(v)).map(pystr)?;
+    killed_row(doc, &rid, now).map(|row| (rid, row))
+}
+
+/// Boot: each chat updated since `since` whose turn died with the app gets its interrupted
+/// row: a reply left mid-turn ([`left_unfinished`]) or a prompt with usage and no reply.
+/// `running` skips chats a turn runs in already.
+pub async fn heal_at_boot(chats: &Chats, who: &Who, since: f64, running: &(dyn Fn(&str) -> bool + Sync)) -> Result<Vec<String>> {
+    let mut healed = Vec::new();
+    for (project, stub) in chats.conv_list_all_projects(who.clone(), false).await? {
+        let id = pystr(&stub["id"]);
+        if ts(stub.get("updated")) < since || running(&id) {
+            continue;
+        }
+        let Some(doc) = chats.conv_get(who.clone(), id.clone(), Some(project), true).await? else { continue };
+        let now = crate::store::now();
+        if let Some((rid, row)) = left_unfinished(&doc, now) {
+            chats.upsert_run_message(who.clone(), id.clone(), rid, row, now, None).await?;
+            healed.push(id);
+        } else if heal_usage_orphaned_turn(chats, who, &doc, None).await? {
+            healed.push(id);
+        }
+    }
+    Ok(healed)
+}
+
 /// `heal_killed_coding_turn`: a dead run that left only the prompt (or its unfinished
 /// reply) gets the interrupted row.
 pub async fn heal_killed_coding_turn(chats: &Chats, who: &Who, conv_id: &str, run_id: &str) -> Result<bool> {
@@ -119,6 +149,18 @@ mod tests {
         let unfinished = json!({"messages": [{"role": "assistant", "run_id": "r1", "incomplete": true}]});
         assert_eq!(killed_row(&unfinished, "r1", 0.0).unwrap()["error"], KILLED_TURN_ERROR);
         assert!(killed_row(&unfinished, "r2", 0.0).is_none());
+    }
+
+    #[test]
+    fn a_reply_left_mid_turn_keeps_its_calls_and_is_marked_interrupted() {
+        let calls = json!([{"type": "tool_call", "id": "a", "name": "ping"}, {"type": "tool_call", "id": "b", "name": "ping"}]);
+        let doc = json!({"messages": [{"role": "user"}, {"role": "assistant", "run_id": "r9", "incomplete": true, "blocks": calls}]});
+        let (rid, row) = left_unfinished(&doc, 1.0).unwrap();
+        assert_eq!((rid.as_str(), &row["error"], &row["blocks"]), ("r9", &json!(KILLED_TURN_ERROR), &calls));
+        let finished = json!({"messages": [{"role": "user"}, {"role": "assistant", "run_id": "r9", "blocks": calls}]});
+        assert!(left_unfinished(&finished, 1.0).is_none());
+        let stopped = json!({"messages": [{"role": "assistant", "run_id": "r9", "incomplete": true, "error": "Stopped"}]});
+        assert!(left_unfinished(&stopped, 1.0).is_none());
     }
 
     #[test]

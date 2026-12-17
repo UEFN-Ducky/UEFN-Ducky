@@ -186,6 +186,17 @@ pub fn settle_at_start(api: Arc<Api>) {
     if std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some() && std::env::var_os("DUCKY_TESTS_SEAL_AT_START").is_none() {
         return;
     }
+    {
+        // A turn the closed app left mid-way shows as interrupted, its finished calls kept.
+        let api = Arc::clone(&api);
+        tokio::spawn(async move {
+            let since = crate::store::now() - 14.0 * 86_400.0;
+            if let (Ok(chats), Ok(who)) = (api.repos.chats().await, api.repos.who().await) {
+                let running = |id: &str| crate::agent::turn::state::RUNS.is_running(id);
+                let _ = crate::panel_chats::saves::heal_at_boot(chats, &who, since, &running).await;
+            }
+        });
+    }
     settle_later(api);
 }
 
