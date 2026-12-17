@@ -556,19 +556,32 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
             }
             "sandbox_storage_usage" => tokio::task::spawn_blocking(|| {
                 use crate::sandbox::{image_archive, storage};
-                let data = crate::app_data_dir();
-                let cache = storage::usage_cache_path();
-                // A running engine is measured; no engine or a sleeping one answers the cached figures. Never started.
-                let inv = match storage::production_disk() {
-                    Some(disk) => storage::inventory(&disk, &cache, None),
-                    None => storage::inventory(&CachedOnly, &cache, None),
+                let measure = || {
+                    let data = crate::app_data_dir();
+                    let cache = storage::usage_cache_path();
+                    // A running engine is measured; no engine or a sleeping one answers the cached figures. Never started.
+                    let inv = match storage::production_disk() {
+                        Some(disk) => storage::inventory(&disk, &cache, None),
+                        None => storage::inventory(&CachedOnly, &cache, None),
+                    };
+                    storage_usage_answer(inv, image_archive::disk_free(&data))
                 };
-                storage_usage_answer(inv, image_archive::disk_free(&data))
+                match STORAGE_USAGE.answer(STORAGE_WAIT, measure) {
+                    Some(fresh) => fresh,
+                    // Still measuring: the figures last written to the cache, said to be old.
+                    None => stale(storage_usage_answer(storage::inventory(&CachedOnly, &storage::usage_cache_path(), None), image_archive::disk_free(&crate::app_data_dir()))),
+                }
             })
             .await
             .unwrap_or_else(|error| refusal("unknown", error.to_string(), None)),
             // Podman and the resources index block: off the async threads.
-            "sandbox_storage_preview" | "sandbox_storage_apply" => tokio::task::spawn_blocking(move || storage_live(name, &args))
+            "sandbox_storage_preview" => tokio::task::spawn_blocking(move || match STORAGE_PREVIEW.answer(STORAGE_WAIT, move || storage_live(name, &args)) {
+                Some(fresh) => fresh,
+                None => last_preview(STORAGE_PREVIEW.last(), &STORAGE_PREVIEWS),
+            })
+            .await
+            .unwrap_or_else(|error| refusal("unknown", error.to_string(), None)),
+            "sandbox_storage_apply" => tokio::task::spawn_blocking(move || storage_live(name, &args))
                 .await
                 .unwrap_or_else(|error| refusal("unknown", error.to_string(), None)),
             "sandbox_backup" | "sandbox_backups" | "sandbox_restore_copy" | "sandbox_volume_cutover" => {
@@ -2221,6 +2234,105 @@ fn storage_usage_answer(inv: Option<storage::Inventory>, host_free: u64) -> Valu
 /// The ids each storage preview offers, by preview id: apply takes only these.
 static STORAGE_PREVIEWS: std::sync::Mutex<Vec<(String, Vec<String>)>> = std::sync::Mutex::new(Vec::new());
 
+/// How long a Storage read waits for its measurement before it answers what it last had.
+/// `podman system df` and the image listing took past the tab's 30 s (S9.23 rerun 2: 3
+/// services, 1 volume, 5 images), so both reads timed out every time.
+const STORAGE_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
+static STORAGE_USAGE: Measured = Measured::new();
+static STORAGE_PREVIEW: Measured = Measured::new();
+
+/// One slow measurement at a time, on its own thread: a call waits for it up to its limit,
+/// else answers `None` and the measurement goes on; its answer is kept for the next call.
+/// One running longer than [`Measured::GIVE_UP`] is left behind and a new one starts.
+struct Measured {
+    running: std::sync::Mutex<Option<(std::time::Instant, std::sync::mpsc::Receiver<Value>)>>,
+    last: std::sync::Mutex<Option<Value>>,
+}
+
+impl Measured {
+    const GIVE_UP: std::time::Duration = std::time::Duration::from_secs(300);
+
+    const fn new() -> Self {
+        Measured { running: std::sync::Mutex::new(None), last: std::sync::Mutex::new(None) }
+    }
+
+    fn last(&self) -> Option<Value> {
+        self.last.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn keep(&self, value: &Value) {
+        *self.last.lock().unwrap_or_else(|p| p.into_inner()) = Some(value.clone());
+    }
+
+    /// A fresh answer within `wait`, else `None` (the last one is [`Measured::last`]).
+    fn answer(&self, wait: std::time::Duration, work: impl FnOnce() -> Value + Send + 'static) -> Option<Value> {
+        use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+        let mut running = self.running.lock().unwrap_or_else(|p| p.into_inner());
+        // One that ended since the last call: keep its answer, then measure again.
+        if let Some((started, rx)) = running.as_ref() {
+            match rx.try_recv() {
+                Ok(done) => {
+                    self.keep(&done);
+                    *running = None;
+                }
+                Err(TryRecvError::Disconnected) => *running = None,
+                Err(TryRecvError::Empty) if started.elapsed() > Self::GIVE_UP => *running = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if running.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let spawned = std::thread::Builder::new().name("sandbox-storage-measure".into()).spawn(move || {
+                let _ = tx.send(work());
+            });
+            if let Err(error) = spawned {
+                return Some(refusal("unknown", error.to_string(), None));
+            }
+            *running = Some((std::time::Instant::now(), rx));
+        }
+        let rx = &running.as_ref()?.1;
+        match rx.recv_timeout(wait) {
+            Ok(done) => {
+                self.keep(&done);
+                *running = None;
+                Some(done)
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                *running = None;
+                Some(refusal("unknown", "The storage measurement stopped before it answered.".into(), Some("Try again.")))
+            }
+            Err(RecvTimeoutError::Timeout) => None,
+        }
+    }
+}
+
+/// An answer read while a newer measurement runs: `stale` and `measuring` true.
+fn stale(mut answer: Value) -> Value {
+    if let Some(map) = answer.as_object_mut() {
+        map.insert("stale".into(), true.into());
+        map.insert("measuring".into(), true.into());
+    }
+    answer
+}
+
+/// The cleanup preview while a new one is being made: the last one, `stale`, only while apply
+/// still takes its id; else an empty preview that says it is still measuring (no id to apply).
+fn last_preview(last: Option<Value>, kept: &std::sync::Mutex<Vec<(String, Vec<String>)>>) -> Value {
+    let offered = |id: &str| kept.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|(known, _)| known == id);
+    match last.filter(|v| v["ok"] == true && v["preview"]["preview_id"].as_str().is_some_and(offered)) {
+        Some(mut answer) => {
+            answer["preview"]["stale"] = true.into();
+            stale(answer)
+        }
+        None => stale(json!({
+            "ok": true,
+            "preview": {"preview_id": "", "items": [], "measured_at": Value::Null, "stale": true},
+            "reclaimable_mb": Value::Null,
+            "note": "Ducky is still measuring the VM's storage; preview again in a moment.",
+        })),
+    }
+}
+
 /// `sandbox_storage_preview`: `CleanupPreview` over `storage::preview_cleanup` (only while
 /// the engine is already ready; never started for this).
 fn storage_preview_answer(disk: &dyn Disk, index: &crate::sandbox::resources::Index, kept: &std::sync::Mutex<Vec<(String, Vec<String>)>>) -> Value {
@@ -3869,6 +3981,45 @@ mod tests {
         for name in ["sandbox_storage_preview", "sandbox_storage_apply"] {
             assert!(SERVED.contains(&name) && !UNSERVED.iter().any(|(n, _)| *n == name), "{name}");
         }
+    }
+
+    #[test]
+    fn a_slow_storage_measurement_never_holds_the_call() {
+        use std::time::{Duration, Instant};
+        let measured = Measured::new();
+        let slow = |n: i64| move || {
+            std::thread::sleep(Duration::from_millis(400));
+            json!({"ok": true, "n": n})
+        };
+        // The first call can't wait out the measurement: it answers within its limit, empty.
+        let started = Instant::now();
+        assert_eq!(measured.answer(Duration::from_millis(50), slow(1)), None);
+        assert!(started.elapsed() < Duration::from_millis(300), "{:?}", started.elapsed());
+        // A call while it still runs starts no second one and answers at once.
+        assert_eq!(measured.answer(Duration::from_millis(10), slow(99)), None);
+        std::thread::sleep(Duration::from_millis(500));
+        // The ended one is kept; a new one starts and this call answers from what it had.
+        assert_eq!(measured.answer(Duration::from_millis(10), slow(2)), None);
+        assert_eq!(measured.last(), Some(json!({"ok": true, "n": 1})), "the second call started no measurement");
+        // A quick measurement answers fresh.
+        let quick = Measured::new();
+        assert_eq!(quick.answer(Duration::from_secs(5), || json!({"ok": true, "n": 3})), Some(json!({"ok": true, "n": 3})));
+        assert_eq!(quick.last(), Some(json!({"ok": true, "n": 3})));
+    }
+
+    #[test]
+    fn a_stale_cleanup_preview_is_offered_only_while_apply_takes_it() {
+        let kept = std::sync::Mutex::new(vec![("p1".to_string(), vec!["a".to_string()])]);
+        let last = json!({"ok": true, "preview": {"preview_id": "p1", "items": [{"id": "a"}], "stale": false}, "reclaimable_mb": 5});
+        let out = last_preview(Some(last.clone()), &kept);
+        assert_eq!((&out["preview"]["preview_id"], &out["preview"]["stale"], &out["stale"]), (&json!("p1"), &json!(true), &json!(true)));
+        assert_eq!(out["preview"]["items"], json!([{"id": "a"}]));
+        // Applied (or expired): its id can't be applied, so it is never shown again.
+        kept.lock().unwrap().clear();
+        let out = last_preview(Some(last), &kept);
+        assert_eq!((&out["ok"], &out["preview"]["preview_id"], &out["preview"]["items"], &out["measuring"]), (&json!(true), &json!(""), &json!([]), &json!(true)));
+        assert_eq!(last_preview(None, &kept)["preview"]["stale"], true);
+        assert_eq!(stale(json!({"ok": true}))["stale"], true);
     }
 
     #[tokio::test]
