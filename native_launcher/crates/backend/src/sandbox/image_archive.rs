@@ -459,6 +459,8 @@ struct Entry {
     kind: u8,
     size: u64,
     offset: u64,
+    /// A link's target (header `linkname`, or PAX `linkpath`).
+    link: String,
 }
 
 /// Ok(false) on a clean end of input.
@@ -505,7 +507,7 @@ fn parse_num(f: &[u8]) -> Result<u64, String> {
 /// Stream every entry of a tar (ustar, pax, GNU long names) through `each`.
 fn walk(r: &mut dyn Read, max: usize, each: &mut dyn FnMut(&Entry, &mut dyn Read) -> Result<(), String>) -> Result<(), String> {
     let (mut pos, mut count) = (0u64, 0usize);
-    let (mut long, mut pax_size): (Option<String>, Option<u64>) = (None, None);
+    let (mut long, mut pax_size, mut pax_link): (Option<String>, Option<u64>, Option<String>) = (None, None, None);
     let mut h = [0u8; 512];
     loop {
         if !read_full(r, &mut h)? || h.iter().all(|&b| b == 0) {
@@ -542,6 +544,7 @@ fn walk(r: &mut dyn Read, max: usize, each: &mut dyn FnMut(&Entry, &mut dyn Read
                     match line.split_once(' ').and_then(|(_, kv)| kv.split_once('=')) {
                         Some(("path", v)) => long = Some(v.to_string()),
                         Some(("size", v)) => pax_size = Some(v.parse().map_err(|_| NOT_TAR.to_string())?),
+                        Some(("linkpath", v)) => pax_link = Some(v.to_string()),
                         _ => {}
                     }
                 }
@@ -553,7 +556,8 @@ fn walk(r: &mut dyn Read, max: usize, each: &mut dyn FnMut(&Entry, &mut dyn Read
                     return Err(format!("The archive has more than {max} entries."));
                 }
                 let mut data = (&mut *r).take(size);
-                each(&Entry { name, kind, size, offset: pos }, &mut data)?;
+                let link = pax_link.take().unwrap_or_else(|| cstr(&h[157..257]));
+                each(&Entry { name, kind, size, offset: pos, link }, &mut data)?;
                 let left = data.limit();
                 drain(r, left)?;
             }
@@ -571,6 +575,26 @@ fn safe_name(name: &str) -> Result<String, String> {
     if bad { Err(format!("The archive has an unsafe path ({name}), so it is refused.")) } else { Ok(n.to_string()) }
 }
 
+/// Where symlink `link` (an archive path) points: `target` read from the link's folder.
+/// None when it leaves the archive or is absolute.
+fn link_target(link: &str, target: &str) -> Option<String> {
+    if target.starts_with('/') {
+        return None;
+    }
+    let mut parts: Vec<&str> = link.split('/').collect();
+    parts.pop();
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            part => parts.push(part),
+        }
+    }
+    safe_name(&parts.join("/")).ok()
+}
+
 // ------------------------------------------------------------------ archive
 
 struct Archive {
@@ -584,6 +608,7 @@ impl Archive {
     fn open(path: &Path, limits: &Limits, cancel: &AtomicBool) -> Result<(Self, String), String> {
         let file = File::open(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
         let mut members = BTreeMap::new();
+        let mut links = Vec::new();
         let digest = {
         let mut r = Hashing::new(io::BufReader::new(&file), u64::MAX, cancel);
         walk(&mut r, limits.entries, &mut |e, _| match e.kind {
@@ -594,11 +619,26 @@ impl Archive {
                 Ok(())
             }
             b'5' => safe_name(&e.name).map(drop),
+            // `podman save` stores a layer two images share once and links the other name to it.
+            b'1' | b'2' => {
+                links.push((safe_name(&e.name)?, e.kind, e.link.clone()));
+                Ok(())
+            }
             _ => Err(format!("The archive holds a link or device ({}); image archives never do, so it is refused.", e.name)),
         })?;
         io::copy(&mut r, &mut io::sink()).map_err(io_err)?;
         r.hex()
         };
+        // A link reads as the file it names, and only a file inside the archive.
+        for (name, kind, target) in links {
+            let to = if kind == b'2' { link_target(&name, &target) } else { safe_name(&target).ok() };
+            let Some(&at) = to.as_ref().and_then(|t| members.get(t)) else {
+                return Err(format!("The archive holds a link or device ({name} → {target}) that leads outside it or to nothing, so it is refused."));
+            };
+            if members.insert(name.clone(), at).is_some() {
+                return Err(format!("The archive has {name} twice, so it is refused."));
+            }
+        }
         Ok((Self { file, members }, digest))
     }
 
@@ -1025,6 +1065,15 @@ mod tests {
         out.resize(out.len().div_ceil(512) * 512, 0);
     }
 
+    fn link_entry(out: &mut Vec<u8>, name: &str, target: &str) {
+        let mut h = tar_header(name, 0, b'2');
+        h[157..157 + target.len()].copy_from_slice(target.as_bytes());
+        h[148..156].fill(b' ');
+        let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+        h[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+        out.extend(h);
+    }
+
     fn tar(files: &[(&str, &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
         for (name, data) in files {
@@ -1238,6 +1287,25 @@ mod tests {
             assert!(err.contains("doesn't match its recorded sha256"), "{err}");
         }
         assert!(store.tags.borrow().is_empty() && empty(&staging));
+    }
+
+    #[test]
+    fn a_shared_layer_linked_inside_the_archive_reads_as_its_file() {
+        let d = dir("links");
+        let with = |target: &str| {
+            let mut bytes = Vec::new();
+            entry(&mut bytes, "aaa/layer.tar", b"layer bytes", b'0');
+            link_entry(&mut bytes, "bbb/layer.tar", target);
+            bytes.resize(bytes.len() + 1024, 0);
+            bytes
+        };
+        // `podman save` of two images sharing a layer: the second name links to the first.
+        let (archive, _) = Archive::open(&file(&d, "ok.tar", &with("../aaa/layer.tar")), &Limits::default(), &go()).unwrap();
+        assert_eq!(archive.members.get("bbb/layer.tar"), archive.members.get("aaa/layer.tar"));
+        for target in ["../../outside", "/etc/passwd", "../missing/layer.tar"] {
+            let err = Archive::open(&file(&d, "bad.tar", &with(target)), &Limits::default(), &go()).err().unwrap();
+            assert!(err.contains("leads outside it or to nothing"), "{target}: {err}");
+        }
     }
 
     #[test]
