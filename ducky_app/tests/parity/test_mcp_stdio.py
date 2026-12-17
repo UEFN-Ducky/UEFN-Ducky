@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 
 from .parity_harness import RustBackend, backend_exe
+from .sandbox_compat import LEFT_OUT_TOOLS
 from .test_mcp_server import APP
 
 INIT = {"id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {},
@@ -126,6 +127,8 @@ def test_list_and_calls_match_python(both) -> None:
     rust_list = agent.ask(1, "tools/list", {})["result"]["tools"]
     rust_rows, py_rows = ({t["name"]: t for t in rows} for rows in (rust_list, py[0]["tools"]))
     assert len(py_rows) > 200
+    assert not LEFT_OUT_TOOLS & set(rust_rows), "a tool this version leaves out is offered"
+    py_rows = {name: row for name, row in py_rows.items() if name not in LEFT_OUT_TOOLS}
     assert sorted(rust_rows) == sorted(py_rows)
     for name, row in py_rows.items():
         assert rust_rows[name]["inputSchema"] == row["inputSchema"], name

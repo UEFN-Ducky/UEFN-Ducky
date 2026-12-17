@@ -43,7 +43,22 @@ INTENTIONAL = {
     "box_error": "Clear: why the box stayed; Python has no VM.",
     "swept": "Clear: the walls' leftovers in the sandbox were swept; Python has no walls.",
     "sweep_error": "Clear: why the sweep failed; Python has no walls.",
+    "not_in_this_version": "Open: the features this version leaves out (vm::not_in_this_version); Rust only.",
+    "shell": "Run: the shell that ran the command (busybox sh under Windows walls); Rust only.",
 }
+
+# Tools whose feature this version leaves out (Rust ``sandbox::tools::offered``): they stay in
+# the contract and still answer the version sentence, but Rust no longer offers them; the
+# retiring Python twin still lists them.
+LEFT_OUT_TOOLS = frozenset({
+    "sandbox_stack_up", "sandbox_stack_down", "sandbox_stack_logs", "sandbox_kube_apply", "sandbox_kube_delete",
+    "sandbox_k8s_start", "sandbox_k8s", "sandbox_k8s_load", "sandbox_k8s_stop",
+})  # fmt: skip
+
+# Tools whose description this version words itself (Rust ``sandbox::tools::description_now``);
+# the contract keeps the full one for when the feature returns.
+NOW_DESCRIBED = frozenset({"sandbox_os"})
+NOT_IN_THIS_VERSION = "not in this version of Ducky"
 
 assert not (PLATFORM_FIELDS | INTENTIONAL.keys()) & COMPARED_FIELDS
 assert TEXT_FIELDS <= PLATFORM_FIELDS
