@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{browser_env_defaults, options_browser_args};
@@ -299,6 +299,11 @@ pub fn begin_resize(hwnd: HWND, edge: &str, double_click: bool) -> bool {
 
 fn post_nc_button(hwnd: HWND, msg: u32, ht: u32, release_capture: bool) -> bool {
     unsafe {
+        // A move/size loop started with the button already up never ends on its own: it
+        // pins the person's cursor to the window corner until a click or Alt-Tab.
+        if release_capture && GetAsyncKeyState(i32::from(VK_LBUTTON.0)) as u16 & 0x8000 == 0 {
+            return false;
+        }
         let mut pt = POINT::default();
         if GetCursorPos(&mut pt).is_err() {
             return false;
