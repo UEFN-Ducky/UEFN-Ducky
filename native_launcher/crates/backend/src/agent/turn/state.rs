@@ -110,10 +110,38 @@ impl Runs {
         let work = turn(cancel);
         let (runs, conv_id, run_id) = (Arc::clone(self), conv_id.to_string(), run_id.to_string());
         tokio::spawn(async move {
-            work.await;
+            // The turn on its own task: a panic in it ends the turn, never this bookkeeping, so
+            // the chat is idle again either way (it stayed Busy until a restart).
+            if let Err(err) = tokio::spawn(work).await {
+                if err.is_panic() {
+                    runs.crashed(&conv_id, &run_id, &crate::panicked(err));
+                }
+            }
             runs.finished(&conv_id, &run_id);
         });
         Ok(())
+    }
+
+    /// The app the windows hear from (a test's own when it set one).
+    fn api(&self) -> Option<Arc<crate::api::Api>> {
+        #[cfg(test)]
+        let api = self.test_api.lock().unwrap_or_else(|e| e.into_inner()).clone().or_else(|| crate::bridge::island_host::app().cloned());
+        #[cfg(not(test))]
+        let api = crate::bridge::island_host::app().cloned();
+        api
+    }
+
+    /// A turn that panicked: the chat hears it as any failed turn says it (`error`, then
+    /// `agent_stopped`), so the person sees why and can send again at once.
+    fn crashed(&self, conv_id: &str, run_id: &str, why: &str) {
+        tracing::error!("the turn {run_id} of chat {conv_id} crashed: {why}");
+        let text = format!("This turn stopped on an internal error ({why}). Send your message again.");
+        if let Some(api) = self.api() {
+            api.publish(vec![
+                json!({"type": "error", "text": text, "conv_id": conv_id, "run_id": run_id}),
+                json!({"type": "agent_stopped", "reason": "error", "detail": text, "conv_id": conv_id, "run_id": run_id}),
+            ]);
+        }
     }
 
     fn finished(&self, conv_id: &str, run_id: &str) {
@@ -128,11 +156,7 @@ impl Runs {
         };
         self.idle.notify_waiters();
         if close_terminals {
-            #[cfg(test)]
-            let api = self.test_api.lock().unwrap_or_else(|e| e.into_inner()).clone().or_else(|| crate::bridge::island_host::app().cloned());
-            #[cfg(not(test))]
-            let api = crate::bridge::island_host::app().cloned();
-            if let Some(api) = api {
+            if let Some(api) = self.api() {
                 let conv = conv_id.to_string();
                 tokio::spawn(async move {
                     crate::terminals::manager::MANAGER.close_for_turn_end(&api, &conv).await;
@@ -394,6 +418,23 @@ mod tests {
         assert!(runs.wait_for_idle("c", Duration::from_secs(5)).await);
         runs.start("c", "r4", |_| async {}).unwrap();
         assert!(!runs.take_woken("c"));
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_panics_frees_its_chat_and_says_why() {
+        let dir = std::env::temp_dir().join(format!("turn-panic-{}", crate::api::uuid4()));
+        let api = crate::api::Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        let runs = Arc::new(Runs::default());
+        *runs.test_api.lock().unwrap() = Some(api.clone());
+        runs.start("c-panic", "r1", |_| async { panic!("a provider bug") }).unwrap();
+        assert!(runs.wait_for_idle("c-panic", Duration::from_secs(5)).await, "the chat is idle again");
+        assert!(runs.live_run_ids().is_empty());
+        assert_eq!(runs.start("c-panic", "r2", |_| async {}), Ok(()), "a new turn starts at once");
+        let page = api.push.poll(0, Duration::from_millis(200)).await;
+        let said: Vec<&Value> = page.events.iter().filter(|e| e["conv_id"] == "c-panic").collect();
+        assert!(said.iter().any(|e| e["type"] == "error" && e["text"].as_str().is_some_and(|t| t.contains("a provider bug"))), "{said:?}");
+        assert!(said.iter().any(|e| e["type"] == "agent_stopped" && e["reason"] == "error"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
