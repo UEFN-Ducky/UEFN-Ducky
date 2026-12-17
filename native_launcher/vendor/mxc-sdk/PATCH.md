@@ -1,4 +1,4 @@
-# Ducky's patch to mxc-sdk 1.2.0
+# Ducky's patches to mxc-sdk 1.2.0
 
 This folder is Microsoft's `mxc-sdk` 1.2.0 exactly as published on crates.io
 (checksum `9695730d086729b71f47c68f1b16d2589669ead7c425b5cf718ce0d318097230`,
@@ -9,7 +9,20 @@ of every source file; the published package holds no separate licence file).
 
 ## What changed
 
-One file: `src/backends/seatbelt/common/profile_builder.rs`.
+Three files, one patch each, every one closing a sandbox escape Ducky's live cases found:
+
+| File | Section below | Closes |
+|---|---|---|
+| `src/backends/seatbelt/common/profile_builder.rs` | Seatbelt (macOS) | E9 |
+| `src/backends/bubblewrap/common/bwrap_command.rs` (commit `3bd78a83f`) | Bubblewrap: traverse-only folders | E03, E06 |
+| `src/backends/bubblewrap/common/proxy_network.rs` | Bubblewrap: LAN resolver | name lookups on WSL / LAN resolvers |
+
+An upgrade must carry or replace each one: dropping a file's patch silently reopens its
+escape. Check every "Remove when" below.
+
+## Seatbelt: outbound allows addresses, not every Unix socket
+
+`src/backends/seatbelt/common/profile_builder.rs`.
 
 Upstream, `write_outbound_allow_rules` (line 527) writes, when
 `network.egress.default` is `allow`:
@@ -46,10 +59,13 @@ This change is Seatbelt only; the bubblewrap changes are below.
 
 ## Bubblewrap: folders made only to hold a grant are traverse-only
 
-`src/backends/bubblewrap/common/bwrap_command.rs`: each folder bubblewrap creates only
-to hold a grant gets `--chmod 0111`, so a walled program can pass through it but can't
-list it or write in it (Ducky's live escape cases E03 and E06: the real home and the
-sandboxes folder were listable and writable).
+`src/backends/bubblewrap/common/bwrap_command.rs` (commit `3bd78a83f`, +43/-3): each
+folder bubblewrap creates only to hold a grant (`/home`, `/home/<user>`, the sandboxes
+folder, a sandbox's own folder) gets `--chmod 0111` after the mounts, so a walled program
+can pass through it but can't list it or write in it (Ducky's live escape cases E03 and
+E06: the real home and the sandboxes folder were listable and writable). The same commit
+takes `SandboxEntry` / `sandbox_layout` out of `cfg(target_os = "linux")`, so Ducky's tests
+build those arguments on any OS.
 
 ## Bubblewrap: a LAN resolver is pinned to slirp's forwarder too
 
@@ -61,9 +77,33 @@ resolved inside them on such a PC. Test: `a_private_range_resolver_is_pinned`.
 
 ## Remove when
 
-mxc-sdk ships an outbound allow that does not cover Unix sockets. Check a new
-version with: build a profile with `egress.default: allow` and look for a line that
-is exactly `(allow network-outbound)`. If there is none, delete this folder and the
-`[patch.crates-io]` entry and take the new version. Ducky's test
-`sandbox::walls::macos::tests::the_profile_allows_outbound_to_addresses_the_resolver_and_the_sandboxs_own_sockets_only`
-fails on any build whose profile has the bare rule.
+This folder (and the `[patch.crates-io]` entry) goes only when a new mxc-sdk needs none
+of the three patches. Check each one:
+
+- **Seatbelt:** build a profile with `egress.default: allow` and look for a line that is
+  exactly `(allow network-outbound)`. None: upstream fixed it. Ducky's test
+  `sandbox::walls::macos::tests::the_profile_allows_outbound_to_addresses_the_resolver_and_the_sandboxs_own_sockets_only`
+  fails on any build whose profile has the bare rule.
+- **Bubblewrap traverse-only folders:** build the arguments for a grant under
+  `/home/<user>/...` and check that `/home`, `/home/<user>`, the sandboxes folder and the
+  sandbox's own folder each get `--chmod 0111` (or upstream makes them neither listable nor
+  writable some other way). Ducky's test
+  `sandbox::walls::linux::tests::nothing_above_a_grant_can_be_listed_or_written` fails
+  without it.
+- **Bubblewrap LAN resolver:** `resolvers_are_loopback_only` must count a private-range
+  nameserver (`10.255.255.254`, `192.168.x.1`) like a loopback one. The vendored test
+  `a_private_range_resolver_is_pinned` (in `proxy_network.rs`) shows the rule; carry it
+  forward, as upstream has no such test.
+
+Ducky's tests reach SDK internals to check these: `walls/linux.rs` calls
+`mxc_sdk::bwrap_common::bwrap_command::build_args`, `walls/macos.rs` calls the Seatbelt
+`profile_builder`. A new version that renames or hides them breaks the build before any
+test runs: fix the call, never drop the test.
+
+## Unused files kept as published
+
+`assets/mxc-wslc-gateway-aarch64.tar`, `assets/mxc-wslc-gateway-x86_64.tar` and
+`build/wslc_common/Microsoft.WSL.Containers.3.0.5.nupkg` are used only by the `wslc`
+feature, which Ducky never enables (`crates/backend/Cargo.toml` asks for `mxc-sdk = "=1.2.0"`
+with no features). They stay so the folder matches the published crate byte for byte; nothing
+builds or ships them.

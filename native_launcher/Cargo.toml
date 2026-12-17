@@ -3,8 +3,9 @@ resolver = "2"
 members = ["app", "crates/*"]
 exclude = ["vendor"]
 
-# Microsoft's mxc-sdk 1.2.0 as published, plus one change to its macOS profile
-# (vendor/mxc-sdk/PATCH.md). Remove with the folder when mxc-sdk ships the same.
+# Microsoft's mxc-sdk 1.2.0 as published, plus three sandbox-escape patches (macOS
+# Seatbelt, two bubblewrap): vendor/mxc-sdk/PATCH.md. Remove with the folder only when
+# mxc-sdk needs none of them (each has its own check there).
 [patch.crates-io]
 mxc-sdk = { path = "vendor/mxc-sdk" }
 
