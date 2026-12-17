@@ -124,7 +124,8 @@ function FocusViewContent({ focusId }: FocusViewProps) {
         const path = `ext:${norm.toLowerCase()}`;
         openTab(
           { id: fileTabId(path), kind: "file", name, path },
-          { preview: true, activate: i === 0 },
+          // A real tab each: preview tabs replace one another, so only the last of several stayed.
+          { activate: i === 0 },
         );
       });
     };

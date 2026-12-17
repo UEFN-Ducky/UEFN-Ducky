@@ -52,6 +52,13 @@ const TERMINAL_HINT = "Finish signing in in the terminal tab, then Refresh.";
 const reducedMotion = () =>
   typeof window !== "undefined" && !!window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
 
+/** Percent of a usage window spent, 0-100; a missing or bad count is 0, never NaN. */
+export function usedPercent(w: Pick<UsageWindow, "used" | "limit">): number {
+  const limit = Number(w.limit);
+  const used = Number(w.used) || 0;
+  return limit > 0 ? Math.max(0, Math.min(100, (used / limit) * 100)) : 0;
+}
+
 function UsageBars({ windows }: { windows: UsageWindow[] | undefined }) {
   const rows = (windows || []).filter((w) => Number(w.limit) > 0);
   if (!windows) return <span className="gateway-accounts-muted">…</span>;
@@ -59,7 +66,7 @@ function UsageBars({ windows }: { windows: UsageWindow[] | undefined }) {
   return (
     <div className="gateway-accounts-usage">
       {rows.map((w) => {
-        const used = Math.max(0, Math.min(100, (Number(w.used) / Number(w.limit)) * 100));
+        const used = usedPercent(w);
         const left = Math.round(100 - used);
         return (
           <div key={w.id || w.label} className="gateway-accounts-bar" title={w.label}>

@@ -170,13 +170,15 @@ export function AudioTab({ sectionTab = "input" }: AudioTabProps) {
       setTestingMic(true);
       void refreshDevices();
       const unhold = holdMic(() => stopMicTest());
+      // This test's own 8 s limit: cleared with it, so a Stop then Test again gets its full 8 s.
+      const limit = window.setTimeout(() => stopMicTest(), 8000);
       testCleanupRef.current = () => {
+        window.clearTimeout(limit);
         unhold();
         window.cancelAnimationFrame(raf);
         stream.getTracks().forEach((t) => t.stop());
         void ctx.close().catch(() => undefined);
       };
-      window.setTimeout(() => stopMicTest(), 8000);
     } catch (err) {
       setMicError(
         err instanceof Error

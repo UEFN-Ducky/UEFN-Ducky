@@ -22,7 +22,14 @@ vi.mock("../../hooks/usePanelApi", () => ({ getApi: () => api, isRemote: () => f
 vi.mock("../../hooks/onApiReady", () => ({ onApiReady: (fn: () => void) => (fn(), () => {}) }));
 vi.mock("../../contexts/ConfirmModalContext", () => ({ useConfirmModal: () => ({ confirm }) }));
 vi.mock("../../hooks/bridgeJobAsync", () => ({ runBridgeJob }));
-const { GatewayAccounts } = await import("./GatewayAccounts");
+const { GatewayAccounts, usedPercent } = await import("./GatewayAccounts");
+
+it("a usage window with a missing or zero count shows a number, never NaN", () => {
+  expect(usedPercent({ used: undefined as unknown as number, limit: 100 })).toBe(0);
+  expect(usedPercent({ used: 50, limit: 0 })).toBe(0);
+  expect(usedPercent({ used: 50, limit: 200 })).toBe(25);
+  expect(usedPercent({ used: 500, limit: 100 })).toBe(100);
+});
 
 const logins = [
   { id: "default", label: "Personal", kind: "login", active: true, exhausted_until: null,
