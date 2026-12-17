@@ -16,8 +16,11 @@ READ_MAX_CHARS = 8_000
 INLINE_MAX = 12_000
 PREVIEW_CHARS = 800
 FILE_MAX_BYTES = 2 * 1024 * 1024
-KEEP_FILES = 20
-DIR_MAX_BYTES = 32 * 1024 * 1024
+# Kept by age, not by count: every chat shares the folder, and pruning to the newest 20
+# deleted one agent's spill before it read page 2 while other seats spilled (Rust: spill.rs).
+KEEP_SECS = 3600
+DIR_MAX_BYTES = 128 * 1024 * 1024
+FRESH_SECS = 600
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.txt$")
 
@@ -34,28 +37,29 @@ def _safe_tool(name: str) -> str:
 
 
 def _prune(directory: Path) -> None:
-    files = [p for p in directory.iterdir() if p.is_file()]
-    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    for stale in files[KEEP_FILES:]:
+    """Spills older than an hour go; past 128 MB the oldest go first, sparing the last ten
+    minutes' (an agent is still paging them)."""
+    now = time.time()
+    sized: list[tuple[Path, float, int]] = []
+    for p in directory.iterdir():
         try:
-            stale.unlink()
-        except OSError:
-            pass
-    kept = [p for p in files[:KEEP_FILES] if p.exists()]
-    kept.sort(key=lambda p: p.stat().st_mtime)
-    total = 0
-    sized: list[tuple[Path, int]] = []
-    for p in kept:
-        try:
-            n = p.stat().st_size
+            st = p.stat()
         except OSError:
             continue
-        sized.append((p, n))
-        total += n
-    i = 0
-    while total > DIR_MAX_BYTES and i < len(sized):
-        victim, n = sized[i]
-        i += 1
+        if not p.is_file():
+            continue
+        if now - st.st_mtime > KEEP_SECS:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+            continue
+        sized.append((p, st.st_mtime, st.st_size))
+    sized.sort(key=lambda row: row[1])
+    total = sum(n for _, _, n in sized)
+    for victim, mtime, n in sized:
+        if total <= DIR_MAX_BYTES or now - mtime < FRESH_SECS:
+            break
         total -= n
         try:
             victim.unlink()

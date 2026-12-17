@@ -38,11 +38,18 @@ def test_small_result_stays_inline(spill_root: Path) -> None:
     assert ts.inline_or_spill("demo__ping", text) == text
 
 
-def test_prune_keeps_n(spill_root: Path) -> None:
-    for i in range(25):
-        ts.spill_tool_result("demo__tool", f"payload-{i}-" + ("y" * 100))
-    files = list((spill_root / "tool_spills").glob("*.txt"))
-    assert len(files) <= ts.KEEP_FILES
+def test_many_spills_keep_the_first_and_an_hour_old_one_goes(spill_root: Path) -> None:
+    import os
+    import time
+
+    stubs = [json.loads(ts.spill_tool_result("chat_a" if i % 2 else "chat_b", f"payload-{i}-" + ("y" * 100))) for i in range(25)]
+    first = Path(stubs[0]["path"])
+    assert first.is_file(), "another chat's spills never push out one still being read"
+    old = Path(stubs[1]["path"])
+    stamp = time.time() - ts.KEEP_SECS - 60
+    os.utime(old, (stamp, stamp))
+    ts._prune(spill_root / "tool_spills")
+    assert not old.exists() and first.is_file()
 
 
 def test_reader_offset_page(spill_root: Path) -> None:
