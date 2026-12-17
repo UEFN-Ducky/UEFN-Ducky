@@ -472,6 +472,11 @@ async fn sandbox_inspect_service(args: Value, who: Value) -> Value {
     reply(&args, &agent_reads::answer(&who, scoped_feed(), |feed, me| agent_reads::inspect_service(feed, me, &name)))
 }
 
+/// A job id as a number or as its text; anything else is None.
+fn job_number(id: &Value) -> Option<u64> {
+    id.as_u64().or_else(|| id.as_str().and_then(|text| text.trim().parse().ok()))
+}
+
 async fn sandbox_job_status(args: Value, who: Value) -> Value {
     let id = pystr(&given(&args, "id", json!("")));
     let ops = agent_actions::operations();
@@ -501,7 +506,8 @@ async fn sandbox_service_action(args: Value, who: Value) -> Value {
 }
 
 async fn sandbox_job_cancel(args: Value, who: Value) -> Value {
-    let id = given(&args, "id", json!(-1)).as_u64();
+    // The same id forms `sandbox_job_status` takes: a number, or its text ("4").
+    let id = job_number(&given(&args, "id", json!(-1)));
     let Some(me) = agent_reads::caller(&who) else { return reply(&args, &no_chat()) };
     let Some(ops) = agent_actions::operations() else { return reply(&args, &agent_actions::not_ready()) };
     let Some(id) = id else { return reply(&args, &agent_reads::failed("id must be a job_id number.", "bad_request")) };
@@ -1171,6 +1177,15 @@ mod tests {
     use serde_json::json;
 
     const A_CHAT: &str = "b2e65e88-tools-test-chat";
+
+    #[test]
+    fn job_cancel_takes_the_id_forms_job_status_takes() {
+        assert_eq!(super::job_number(&json!(4)), Some(4));
+        assert_eq!(super::job_number(&json!("4")), Some(4), "sandbox_job_status takes \"4\"; cancel refused it");
+        assert_eq!(super::job_number(&json!(" 12 ")), Some(12));
+        assert_eq!(super::job_number(&json!("uidata-1797")), None);
+        assert_eq!(super::job_number(&json!(-1)), None);
+    }
 
     /// A function's text in `source`, from its head to its closing brace.
     fn body<'a>(source: &'a str, head: &str) -> &'a str {

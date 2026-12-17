@@ -1822,7 +1822,12 @@ fn volumes_page(store: &Volumes, chats: &[String], online: bool, now: u64) -> Va
 }
 
 fn stale_volumes() -> Value {
-    refusal("stale_generation", "The volumes changed since the page loaded; nothing was deleted.".into(), Some("Look at the Volumes page again, then remove."))
+    stale_volumes_for("deleted", "remove")
+}
+
+/// The stale answer in the action's own words (a restore said "nothing was deleted … then remove").
+fn stale_volumes_for(done: &str, verb: &str) -> Value {
+    refusal("stale_generation", format!("The volumes changed since the page loaded; nothing was {done}."), Some(&format!("Look at the Volumes page again, then {verb}.")))
 }
 
 /// The two-step delete, as the person at this PC. A mounted volume is refused with its users named.
@@ -1990,7 +1995,7 @@ fn backups_answer(vols: &[Volume], volume_id: &str, cursor: &str, dir_of: &dyn F
 #[allow(clippy::too_many_arguments)]
 fn restore_answer(io: &dyn VolumeIo, store: &Volumes, vols: &[Volume], args: &Fields, current: u64, dir_of: &dyn Fn(&str) -> PathBuf, now: u64) -> Value {
     if args.get("generation").and_then(Value::as_u64) != Some(current) {
-        return stale_volumes();
+        return stale_volumes_for("restored", "restore");
     }
     let wanted = pick(args, "backup_id");
     let mut chats: Vec<&str> = vols.iter().map(|v| v.key.chat.as_str()).collect();
@@ -2027,7 +2032,7 @@ fn restore_answer(io: &dyn VolumeIo, store: &Volumes, vols: &[Volume], args: &Fi
 /// unregistered or foreign copy) is the error text, unchanged; the prior volume is kept.
 fn cutover_answer(vols: &[Volume], args: &Fields, current: u64, apply: impl FnOnce(&Volume, &str) -> Result<(), String>) -> Value {
     if args.get("generation").and_then(Value::as_u64) != Some(current) {
-        return stale_volumes();
+        return stale_volumes_for("switched", "switch");
     }
     let v = match find_volume(vols, &pick(args, "volume_id")) {
         Ok(v) => v,
@@ -2845,6 +2850,20 @@ fn change_answer(hooks: &ChangeHooks, recovery: &Recovery, name: &str, args: &Fi
 mod tests {
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn a_stale_restore_or_switch_says_its_own_action() {
+        let restore = super::stale_volumes_for("restored", "restore");
+        assert_eq!(restore["code"], "stale_generation");
+        assert!(restore["error"].as_str().unwrap().ends_with("nothing was restored.") && restore["fix"].as_str().unwrap().ends_with("then restore."), "{restore}");
+        assert!(!restore.to_string().contains("deleted") && !restore.to_string().contains("remove"));
+        let remove = super::stale_volumes();
+        assert!(remove["error"].as_str().unwrap().contains("nothing was deleted") && remove["fix"].as_str().unwrap().ends_with("then remove."));
+        let source = include_str!("panel.rs");
+        let body = |name: &str| source[source.find(name).unwrap()..].split("\n}\n").next().unwrap().to_string();
+        assert!(body("fn restore_answer(").contains("stale_volumes_for(\"restored\", \"restore\")"));
+        assert!(body("fn cutover_answer(").contains("stale_volumes_for(\"switched\", \"switch\")"));
+    }
 
     use super::*;
 

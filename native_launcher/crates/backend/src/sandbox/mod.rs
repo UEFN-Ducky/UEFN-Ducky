@@ -1729,8 +1729,12 @@ fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory
         return refuse("disconnected", "Ducky's Linux VM is not set up on this PC yet.".into());
     };
     let target = if name == "sandbox_image_remove" { text(args, "id") } else { text(args, "row_id") };
-    let generation = args.get("generation").map(Value::to_string).unwrap_or_default();
-    let op = vm::OperationKey(format!("tab-{name}-{action}-{target}-{generation}"));
+    // Keyed by the rows as the backend has them now, never by what the tab sent: the tab sent
+    // null, so every Start of a row had one key and replayed the first start's answer (S9.23).
+    // Each start, stop and restart lists the rows again (below), so the next click is new; a
+    // double click with nothing changed between still runs once.
+    let current = rows::generation(Some(inv));
+    let op = tab_op(name, &action, &target, inv);
     match name {
         // The person's stop: whatever this run did with the machine, its failure said.
         "sandbox_vm_stop" => actions::vm_stop(inv, linux, &click, actions::STOP_ANSWER, || {
@@ -1753,23 +1757,41 @@ fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory
                 if !stoppable_here(&row) {
                     return refuse("unsupported", format!("The Sandbox tab's '{action}' on a {} row isn't served here.", row.kind));
                 }
-                let current = inv.snapshots().iter().map(|s| s.revision).max().unwrap_or(0);
                 if args.get("generation").and_then(Value::as_u64).is_some_and(|seen| seen != current) {
                     return json!({"ok": false, "code": "stale_generation", "error": "The Sandbox tab's rows changed since you picked them; nothing ran.", "fix": "Look at the rows again, then retry."});
                 }
-                return stop_container_row(&row, action == "restart");
+                let out = stop_container_row(&row, action == "restart");
+                relist(inv);
+                return out;
             }
             let owner = vm::OwnerKey::new(row.owner_chat.clone(), row.owner_chat.clone());
             // ponytail: no reader of the verified private compose / kube file on main yet, so a
             // stack or pod row answers `unsupported` from `start_job` / `remove_jobs`.
             let model = |_: &str, _: &str| -> Option<String> { None };
             let ctx = actions::Ctx { inv, engine: Some(engine), owner: &owner, model: &model };
-            if action == "start" {
+            let out = if action == "start" {
                 actions::start_container(&ctx, &click, &row.owner_chat, &row.name, &op)
             } else {
                 actions::remove_container(&ctx, &click, &row.owner_chat, &row.name, &|_| Err(CLUSTER_REMOVE.to_string()), &op)
-            }
+            };
+            relist(inv);
+            out
         }
+    }
+}
+
+/// A tab action's key: the rows' generation as the backend has it now.
+fn tab_op(name: &str, action: &str, target: &str, inv: &inventory::Inventory) -> vm::OperationKey {
+    vm::OperationKey(format!("tab-{name}-{action}-{target}-{}", rows::generation(Some(inv))))
+}
+
+/// After a row action: the rows are listed again now, so the tab and the Apps menu show the
+/// new state (they showed "stopped" for a container serving 200) and the next action's key and
+/// generation are new.
+fn relist(inv: &inventory::Inventory) {
+    inv.invalidate(None);
+    for kind in inv.kinds() {
+        inv.refresh(&kind);
     }
 }
 
@@ -2376,6 +2398,28 @@ mod tests {
             let body = body_of(head);
             assert!(!body.contains("drives::lease") && !body.contains("hold_letter"), "{head} leases a letter");
         }
+    }
+
+    #[test]
+    fn a_start_after_a_stop_is_a_new_job_and_the_rows_carry_their_generation() {
+        let (inv, _, _) = crate::sandbox::inventory::tests::setup(vm::EngineState::Ready, 1);
+        let _watch = inv.watch();
+        inv.tick();
+        let page = rows::rows(&inv, "", 0, "");
+        let generation = page["generation"].as_u64().expect("the rows answer their generation");
+        assert!(generation > 0 && generation == rows::generation(Some(&inv)), "{page}");
+        // A double click with nothing changed between: one key, so one run.
+        let first = tab_op("sandbox_action", "start", "svc-000", &inv);
+        assert_eq!(first, tab_op("sandbox_action", "start", "svc-000", &inv));
+        // Each start, stop and restart lists the rows again: the next Start is its own job,
+        // never the first start's answer replayed (the tab sent null and every key was one).
+        relist(&inv);
+        assert_ne!(first, tab_op("sandbox_action", "start", "svc-000", &inv));
+        assert!(rows::generation(Some(&inv)) > generation, "the stop guard sees the rows changed");
+        // Every action arm relists, and the stop guard compares the rows' own generation.
+        let actions = body_of("fn row_actions_with(");
+        assert_eq!(actions.matches("relist(inv);").count(), 2, "stop/restart and start/delete");
+        assert!(actions.contains("let current = rows::generation(Some(inv));") && actions.contains("seen != current"));
     }
 
     #[test]

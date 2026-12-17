@@ -82,6 +82,11 @@ pub fn native_rows() -> Vec<Snapshot> {
     native_snapshots(out)
 }
 
+/// The rows' generation: the newest revision any kind's listing applied (0 without an engine).
+pub fn generation(inv: Option<&Inventory>) -> u64 {
+    inv.map_or(0, |inv| inv.snapshots().iter().map(|s| s.revision).max().unwrap_or(0))
+}
+
 /// One page of rows. `kind` empty or "all" means every kind.
 pub fn rows(inv: &Inventory, cursor: &str, limit: usize, kind: &str) -> Value {
     rows_with(Some(inv), Vec::new(), cursor, limit, kind)
@@ -142,6 +147,9 @@ pub fn rows_with(inv: Option<&Inventory>, native: Vec<Snapshot>, cursor: &str, l
         "ok": true,
         "items": items,
         "next_cursor": next,
+        // What the tab sends back with a row action: the stop guard compares the same number
+        // (`row_actions_with`). Missing, every action sent null (S9.23 rerun 3).
+        "generation": generation(inv),
         "engine": engine,
         "stale": snaps.iter().any(|s| s.stale),
         "last_seen_ms": snaps.iter().filter_map(|s| s.last_seen_ms).min(),
