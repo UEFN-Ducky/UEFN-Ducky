@@ -21,6 +21,7 @@ import errno
 import hashlib
 import logging
 import os
+import shutil
 import threading
 import time
 import uuid
@@ -671,10 +672,14 @@ class ProjectWriter:
             require_ai_mutation(tmp_name)
         if parent:
             os.makedirs(parent, exist_ok=True)
-        fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+        # A new file gets 0o666 less the umask, as any editor's would.
+        fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o666)
         try:
             with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
                 f.write(content)
+            # An edited file keeps its mode: a script stays executable, a shared file stays shared.
+            if os.name == "posix" and os.path.exists(full):
+                shutil.copymode(full, tmp_name)
             # Windows readers (including scanners) can briefly deny replacement.
             # Keep the caller's thread/OS CAS locks throughout the retry: the
             # bytes checked above must still be the bytes this write replaces.

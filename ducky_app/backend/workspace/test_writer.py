@@ -586,6 +586,15 @@ def test_a_write_controlled_folder_access_refused_says_so(project, monkeypatch):
     assert "CFA" not in str(plain.value)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+def test_an_edited_file_keeps_its_mode(project):
+    script = project / "Content" / "build.sh"
+    script.write_text("echo one\n", encoding="utf-8")
+    script.chmod(0o755)
+    ProjectWriter.for_root(str(project)).write_text("Content/build.sh", "echo two\n")
+    assert script.stat().st_mode & 0o777 == 0o755
+
+
 def test_atomic_write_does_not_retry_unrelated_error(project, monkeypatch):
     from backend.workspace import writer as writer_module
 

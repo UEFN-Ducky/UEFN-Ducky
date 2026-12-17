@@ -780,13 +780,19 @@ impl Writer {
         }
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
+        // A new file gets 0o666 less the umask, as any editor's would.
         #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o666);
         let written = (|| -> std::io::Result<()> {
             let mut file = options.open(&tmp)?;
             file.write_all(content.as_bytes())?;
             file.flush()?;
             drop(file);
+            // An edited file keeps its mode: a script stays executable, a shared file stays shared.
+            #[cfg(unix)]
+            if let Ok(meta) = fs::metadata(full) {
+                fs::set_permissions(&tmp, meta.permissions())?;
+            }
             // Windows scanners can briefly deny the replace: retry for up to a second,
             // still holding the locks, so the bytes checked are the bytes replaced.
             let deadline = Instant::now() + Duration::from_secs(1);
@@ -994,6 +1000,19 @@ mod tests {
 
     fn write(path: &str, content: &str) -> Change {
         Change { op: Op::Write { content: content.into(), expected_hash: None }, path: path.into(), tool: String::new(), ctx: None, writer: Map::new() }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_edited_file_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = project("mode");
+        let script = root.join("Content/build.sh");
+        fs::write(&script, "echo one\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        writer(&root).apply_now(write("Content/build.sh", "echo two\n")).unwrap();
+        assert_eq!(fs::metadata(&script).unwrap().permissions().mode() & 0o777, 0o755);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[derive(Default)]
