@@ -114,15 +114,19 @@ def data(rust_store, python, tmp_path, monkeypatch):
 
 
 def _steady(answer: Any) -> Any:
-    """An answer without what changes by itself: the sizes of the database's files."""
+    """An answer without what changes by itself: the sizes of the database's files, and the
+    running Rust backend's job journal (as in ``_tree``: it may appear in either half)."""
     answer = plain(answer)
     result = answer[1].get("result")
     if isinstance(result, dict) and "items" in result:
+        journal = [row for row in result["items"] if row["name"] == "sandbox-operations.jsonl"]
         own = [row for row in result["items"] if row["name"].startswith("ducky.db")]
-        result["items"] = [row for row in result["items"] if row not in own]
+        result["items"] = [row for row in result["items"] if row not in own and row not in journal]
         result["database"] = sorted(({**row, "bytes": 0} for row in own), key=lambda row: row["name"])
         if "bytes" in result:
-            result["bytes"] -= sum(row["bytes"] for row in own)
+            result["bytes"] -= sum(row["bytes"] for row in own + journal)
+        if "files" in result:
+            result["files"] -= sum(row["files"] for row in journal)
     return answer
 
 

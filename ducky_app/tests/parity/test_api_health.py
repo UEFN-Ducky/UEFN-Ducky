@@ -347,6 +347,8 @@ def test_a_report_of_this_pc_has_the_same_parts_and_reads_the_same_files(health,
     assert ours["sandboxes"]["count"] == theirs["sandboxes"]["count"] == 2
     assert any("could not join Ducky's tool server" in found["what"] for found in ours["findings"])
 
+    # Rust only: the sandbox VM's idle sources (Python has no sandbox VM), just before findings.
+    assert set(ours.pop("sandbox_idle")) == {"sandbox_vm", "sampler_ticks", "engine_calls", "watchdog"}
     assert list(ours) == list(theirs)
     for part in ("app", "pc", "storage", "ducky_total", "tool_fallbacks", "helpers", "other_ducky_processes", "uefn", "findings"):
         _same_shape(ours[part], theirs[part], part)
