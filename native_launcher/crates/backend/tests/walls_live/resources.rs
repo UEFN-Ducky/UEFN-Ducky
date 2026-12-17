@@ -1613,6 +1613,7 @@ pub mod link {
                 let Ok(hello) = serde_json::from_str::<Value>(&line) else { continue };
                 if hello["t"] == "hello" {
                     let port = hello["port"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0).ok_or(format!("hello without a port: {line}"))?;
+                    svc::remember_mcp_token(port, &hello);
                     return Ok(Self { stdin, guard, port });
                 }
             }

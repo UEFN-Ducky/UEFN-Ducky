@@ -305,8 +305,24 @@ impl Reply {
 
 static RPC_ID: AtomicU64 = AtomicU64::new(1);
 
+/// `/mcp` wants its token: the test backend never publishes it (`DUCKY_MCP_PUBLISH=off`), its
+/// hello line hands it over, per port, and every `/mcp` POST sends it back.
+const MCP_TOKEN_HEADER: &str = "x-ducky-mcp-token";
+static MCP_TOKENS: Mutex<std::collections::BTreeMap<u16, String>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// Keep the token the backend's hello on `port` gave.
+pub fn remember_mcp_token(port: u16, hello: &Value) {
+    if let Some(token) = hello["mcp_token"].as_str() {
+        MCP_TOKENS.lock().unwrap_or_else(|e| e.into_inner()).insert(port, token.to_string());
+    }
+}
+
+fn mcp_token(port: u16) -> String {
+    MCP_TOKENS.lock().unwrap_or_else(|e| e.into_inner()).get(&port).cloned().unwrap_or_default()
+}
+
 fn rpc(port: u16, session: Option<&str>, identity: Option<&Value>, msg: &Value, limit: Duration) -> Result<(Value, HttpReply), String> {
-    let mut headers = vec![("Content-Type", "application/json".to_string()), ("Accept", "application/json, text/event-stream".to_string())];
+    let mut headers = vec![("Content-Type", "application/json".to_string()), ("Accept", "application/json, text/event-stream".to_string()), (MCP_TOKEN_HEADER, mcp_token(port))];
     if let Some(session) = session {
         headers.push(("mcp-session-id", session.to_string()));
     }
@@ -437,6 +453,7 @@ impl Backend {
             let Ok(hello) = serde_json::from_str::<Value>(&line) else { continue };
             if hello["t"] == "hello" {
                 let port = hello["port"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0).ok_or(format!("hello without a port: {line}"))?;
+                remember_mcp_token(port, &hello);
                 return Ok(Self { stdin, guard, port });
             }
         }
@@ -1242,6 +1259,32 @@ mod offline {
         assert_eq!(reply.answer, Answer::Broken);
         assert_eq!(reply.text, "POST /mcp: no answer within 1 s (tool sandbox_run)");
         let _ = held.join();
+    }
+
+    #[test]
+    fn mcp_posts_carry_the_token_the_hello_gave() {
+        // `/mcp` answers 403 without its token: every POST sends the one the hello line handed over.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        remember_mcp_token(port, &json!({"t": "hello", "port": port, "mcp_token": "tok-123"}));
+        let seen = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut ask = Vec::new();
+            let mut buf = [0u8; 2048];
+            while !String::from_utf8_lossy(&ask).contains("\r\n\r\n") {
+                let Ok(n @ 1..) = stream.read(&mut buf) else { break };
+                ask.extend_from_slice(&buf[..n]);
+            }
+            let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+            String::from_utf8_lossy(&ask).to_string()
+        });
+        let chat = Chat { port, session: "s".into(), conv: "c".into() };
+        let reply = chat.call("sandbox_run", json!({"command": "echo hi"}), CALL);
+        let ask = seen.join().unwrap();
+        assert!(ask.starts_with("POST /mcp HTTP/1.1\r\n"), "{ask}");
+        assert!(ask.to_ascii_lowercase().contains("x-ducky-mcp-token: tok-123\r\n"), "the hello's token goes along: {ask}");
+        assert_eq!(reply.answer, Answer::Broken, "a 403 still stops the case: {}", reply.text);
     }
 
     #[test]
