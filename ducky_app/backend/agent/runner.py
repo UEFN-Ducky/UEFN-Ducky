@@ -69,6 +69,16 @@ _MAX_SIGNATURE_CALLS = 4  # hard cap on identical (tool, args) calls even if res
 # Steps in a row whose every call the guard blocked: the model is looping, so the turn ends.
 # Oct 21 2026: one agent made 604 blocked project_memory_get calls, a model call each.
 _MAX_BLOCKED_STEPS = 3
+# Model calls one turn may make before it ends.
+_MAX_STEPS = 200
+_REFUSED_BY_SETTING = (
+    "Refused: this chat's permissions never allow this tool. Do not call it again; "
+    "use another tool or tell the person what you need."
+)
+_NO_APPROVAL_CARD = (
+    "Refused: this tool needs the person's approval and no approval card can be shown here. "
+    "Do not call it again; tell the person what you would do instead."
+)
 _MAX_HEAVY_TOOLS_PER_STEP = 1  # one wire/spawn/save per LLM tool-call batch — editor freezes otherwise
 
 
@@ -1145,7 +1155,9 @@ class AgentRunner:
                         turn_thinking += event.text
                         yield AgentEvent(kind="thinking", text=event.text)
                     elif event.kind == StreamEventKind.TOOL_CALLS:
-                        tool_calls = event.tool_calls
+                        # A second batch in the same step adds its calls (one already seen by id is skipped).
+                        seen_ids = {c.id for c in tool_calls if c.id}
+                        tool_calls = tool_calls + [c for c in event.tool_calls if not c.id or c.id not in seen_ids]
                         if event.thinking_blocks:
                             turn_thinking_blocks = list(event.thinking_blocks)
                         if event.usage:
@@ -1233,13 +1245,18 @@ class AgentRunner:
                 gate = _tool_gate(self.config.conv_id, call_names[id(r)])
                 if gate == "run":
                     continue
-                approved: bool | None = False
-                if gate == "ask" and self._approval_callback is not None:
-                    yield AgentEvent(kind="approval_needed", tools_pending=[r], text="Approve this tool call?")
-                    approved = await self._approve(r, bridge)
-                    if approved is None:
-                        yield _cancelled_event(assistant_blocks, assistant_text, turn_text, turn_thinking, total_usage)
-                        return
+                # A refusal says why, so the model doesn't read it as the person's no.
+                if gate == "refuse":
+                    blocked[id(r)] = _REFUSED_BY_SETTING
+                    continue
+                if self._approval_callback is None:
+                    blocked[id(r)] = _NO_APPROVAL_CARD
+                    continue
+                yield AgentEvent(kind="approval_needed", tools_pending=[r], text="Approve this tool call?")
+                approved = await self._approve(r, bridge)
+                if approved is None:
+                    yield _cancelled_event(assistant_blocks, assistant_text, turn_text, turn_thinking, total_usage)
+                    return
                 if not approved:
                     r.status = "rejected"
 
@@ -1267,9 +1284,12 @@ class AgentRunner:
                     error = blocked[id(rec)]
                     payload = ToolCallResult(ok=False, tool=rec.name, error=error).to_json_str()
                     yield self._refuse(rec, payload, error, "", assistant_blocks, provider_messages)
+                    # Refused and rejected calls count as blocked: a model retrying them ends the turn.
+                    guarded.append(call_names[id(rec)])
                     continue
                 if rec.status == "rejected":
                     yield self._refuse(rec, None, "", "", assistant_blocks, provider_messages)
+                    guarded.append(call_names[id(rec)])
                     continue
 
                 call_name = call_names[id(rec)]
@@ -1393,6 +1413,14 @@ class AgentRunner:
                     usage_stats.stuck("ducky", time.time() - turn_started)
                 except Exception:
                     pass
+                yield AgentEvent(kind="done", usage=total_usage, assistant_message={
+                    "role": "assistant", "content": stop, "blocks": assistant_blocks,
+                    "ts": time.time(), "usage": total_usage,
+                })
+                return
+            if turn + 1 >= _MAX_STEPS:
+                stop = f"I stopped here: this turn reached its limit of {_MAX_STEPS} steps. Tell me how you'd like me to go on."
+                assistant_blocks.append({"type": "text", "text": stop})
                 yield AgentEvent(kind="done", usage=total_usage, assistant_message={
                     "role": "assistant", "content": stop, "blocks": assistant_blocks,
                     "ts": time.time(), "usage": total_usage,

@@ -94,7 +94,12 @@ def test_tool_results_read_the_same(rust_store, fmt) -> None:
         assert _rust(rust_store, "block", {"block": block, "fmt": fmt})["text"] == format_tool_block_for_llm(block, fmt=fmt), block
     rejected = _rust(rust_store, "run", {"model": "m", "fmt": fmt, "user_text": "x", "gates": {"t": "refuse"},
                                          "steps": [[{"kind": "tool_calls", "tool_calls": [{"id": "1", "name": "t"}]}], [{"kind": "done"}]]})  # fmt: skip
-    assert rejected["requests"][1]["messages"][-1]["content"] == format_rejected_tool_result(fmt=fmt)
+    from backend.agent.runner import _REFUSED_BY_SETTING
+    from backend.agent.tools import ToolCallResult
+
+    refused = ToolCallResult(ok=False, tool="t", error=_REFUSED_BY_SETTING).to_json_str()
+    assert rejected["requests"][1]["messages"][-1]["content"] == format_tool_result_for_llm("t", refused, fmt=fmt)
+    assert format_rejected_tool_result(fmt=fmt) != format_tool_result_for_llm("t", refused, fmt=fmt)
 
 
 @pytest.mark.parametrize("fmt", _FMTS)
@@ -160,6 +165,13 @@ _TURNS = {
     "approvals and refusals": {
         "gates": {"delete_asset": "ask", "rm": "refuse", "save_asset": "ask"}, "approvals": [False, True], "blocked": {"plan_only_tool": "Ask mode: read only"},
         "steps": [[{"kind": "tool_calls", "tool_calls": [_call("d", "delete_asset"), _call("r", "rm"), _call("s", "save_asset"), _call("p", "plan_only_tool", a=1)]}], [{"kind": "done", "text": "ok"}]],
+    },
+    "a retried refusal ends the turn": {
+        "gates": {"rm": "refuse", "save_asset": "ask"},
+        "steps": [[{"kind": "tool_calls", "tool_calls": [_call("r", "rm"), _call("s", "save_asset")]}]] * 5,
+    },
+    "two tool-call batches in one step": {
+        "steps": [[{"kind": "tool_calls", "tool_calls": [_call("a", "ping")]}, {"kind": "tool_calls", "tool_calls": [_call("a", "ping"), _call("b", "workspace_read_file", path="x")]}], [{"kind": "done", "text": "ok"}]],
     },
     "the rename runs first and a nested call shows its tool": {
         "steps": [[{"kind": "tool_calls", "tool_calls": [_call("n", "ducky_call_tool", name="blender_x", arguments={"k": 1}), _call("m", "ducky_rename_self", title="T")]}], [{"kind": "done", "text": "ok"}]],

@@ -14,6 +14,16 @@ pub const MAX_IDENTICAL_RESULT_CALLS: usize = 2;
 pub const MAX_SIGNATURE_CALLS: usize = 4;
 /// Steps in a row whose every call was blocked end the turn.
 pub const MAX_BLOCKED_STEPS: usize = 3;
+/// Model calls one turn may make before it ends.
+pub const MAX_STEPS: i64 = 200;
+/// The answer to a call the chat's permissions refuse.
+pub const REFUSED_BY_SETTING: &str = "Refused: this chat's permissions never allow this tool. Do not call it again; use another tool or tell the person what you need.";
+/// The answer to a call that needs approval where no card can be shown.
+pub const NO_APPROVAL_CARD: &str = "Refused: this tool needs the person's approval and no approval card can be shown here. Do not call it again; tell the person what you would do instead.";
+
+pub fn step_cap_message() -> String {
+    format!("I stopped here: this turn reached its limit of {MAX_STEPS} steps. Tell me how you'd like me to go on.")
+}
 /// Heavy editor tools a step (`bridge/serial.py`'s `HEAVY_MCP_TOOLS`).
 pub const MAX_HEAVY_TOOLS_PER_STEP: usize = 1;
 

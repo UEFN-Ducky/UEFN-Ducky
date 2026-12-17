@@ -588,7 +588,44 @@ mod tests {
         let blocks = events.last().map(|e| e["assistant_message"]["blocks"].clone()).unwrap_or_default();
         assert_eq!(blocks[0]["status"], "rejected");
         assert_eq!(blocks[0]["llm_content"], r#"{"ok":false,"error":"User rejected destructive action"}"#);
-        assert_eq!(blocks[1]["status"], "rejected");
+        // A refusal by the chat's permissions says so; it is not the person's no.
+        assert_eq!(blocks[1]["status"], "error");
+        assert!(blocks[1]["llm_content"].as_str().unwrap_or_default().contains(guard::REFUSED_BY_SETTING), "{}", blocks[1]);
+    }
+
+    #[tokio::test]
+    async fn an_ask_with_no_card_and_a_retried_refusal_end_the_turn() {
+        let step = || json!([{"kind": "tool_calls", "tool_calls": [call("r", "rm", json!({})), call("a", "save_asset", json!({}))]}]);
+        let body = json!({"model": "m", "fmt": "json", "user_text": "go", "gates": {"rm": "refuse", "save_asset": "ask"}, "steps": [step(), step(), step(), step(), step()]});
+        let (events, out) = turn(body).await;
+        assert_eq!(out["ran"], json!([]));
+        assert_eq!(out["requests"].as_array().map(Vec::len), Some(guard::MAX_BLOCKED_STEPS));
+        let done = events.last().cloned().unwrap_or_default();
+        assert_eq!(done["kind"], "done");
+        let blocks = done["assistant_message"]["blocks"].as_array().cloned().unwrap_or_default();
+        assert!(blocks[1]["llm_content"].as_str().unwrap_or_default().contains(guard::NO_APPROVAL_CARD), "{}", blocks[1]);
+        assert!(done["assistant_message"]["content"].as_str().unwrap_or_default().starts_with("I stopped here: I kept repeating"));
+    }
+
+    #[tokio::test]
+    async fn two_tool_call_batches_in_one_step_both_run() {
+        let body = json!({
+            "model": "m", "fmt": "json", "user_text": "go",
+            "steps": [[{"kind": "tool_calls", "tool_calls": [call("a", "ping", json!({}))]}, {"kind": "tool_calls", "tool_calls": [call("a", "ping", json!({})), call("b", "workspace_read_file", json!({"path": "x"}))]}], [{"kind": "done", "text": "ok"}]],
+        });
+        let (_events, out) = turn(body).await;
+        let ran: Vec<&str> = out["ran"].as_array().into_iter().flatten().filter_map(|r| r[0].as_str()).collect();
+        assert_eq!(ran, ["ping", "workspace_read_file"]);
+    }
+
+    #[tokio::test]
+    async fn a_turn_ends_at_its_step_limit() {
+        let steps: Vec<Value> = (0..guard::MAX_STEPS + 5).map(|n| json!([{"kind": "tool_calls", "tool_calls": [call(&format!("c{n}"), "workspace_read_file", json!({"path": format!("f{n}")}))]}])).collect();
+        let body = json!({"model": "m", "fmt": "json", "user_text": "go", "steps": steps});
+        let (events, out) = turn(body).await;
+        assert_eq!(out["requests"].as_array().map(Vec::len), Some(guard::MAX_STEPS as usize));
+        let done = events.last().cloned().unwrap_or_default();
+        assert_eq!(done["assistant_message"]["content"], guard::step_cap_message());
     }
 
     /// A tool that never answers within the test.

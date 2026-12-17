@@ -354,6 +354,13 @@ impl Turn<'_> {
         };
         self.finish(rec, llm_content).await;
     }
+
+    /// A guard ends the turn with `text` as the reply.
+    async fn stop_with(&mut self, text: String) {
+        self.blocks.push(json!({"type": "text", "text": text}));
+        let msg = json!({"role": "assistant", "content": text, "blocks": self.blocks, "ts": now(), "usage": self.total});
+        self.emit(AgentEvent { assistant_message: Some(msg), usage: self.total.clone(), ..AgentEvent::new("done", "") }).await;
+    }
 }
 
 /// One turn, its events sent to `out` as they happen; it ends with a `done` or an `error`.
@@ -439,7 +446,12 @@ pub async fn run_turn(cfg: &TurnConfig, input: TurnInput, model: &dyn Model, too
                     t.emit(AgentEvent::new("thinking", event.text)).await;
                 }
                 Kind::ToolCalls => {
-                    calls = event.tool_calls.into_iter().map(|c| ToolCall { id: c.id, name: c.name, arguments: Value::Object(c.arguments) }).collect();
+                    // A second batch in the same step adds its calls (one already seen by id is skipped).
+                    for c in event.tool_calls {
+                        if c.id.is_empty() || !calls.iter().any(|seen| seen.id == c.id) {
+                            calls.push(ToolCall { id: c.id, name: c.name, arguments: Value::Object(c.arguments) });
+                        }
+                    }
                 }
                 Kind::Done => {
                     if !event.text.is_empty() && t.turn_text.is_empty() {
@@ -512,23 +524,25 @@ pub async fn run_turn(cfg: &TurnConfig, input: TurnInput, model: &dyn Model, too
             if gate == Gate::Run {
                 continue;
             }
-            let mut approved = false;
-            if gate == Gate::Ask {
-                if let Some(answer) = tools.approve(rec) {
-                    t.emit(AgentEvent { tools_pending: vec![rec.clone()], ..AgentEvent::new("approval_needed", "Approve this tool call?") }).await;
-                    let answer = tokio::select! {
-                        biased;
-                        _ = cancel.wait() => None,
-                        ok = answer => Some(ok),
-                    };
-                    match answer {
-                        Some(ok) => approved = ok,
-                        None => return t.cancelled().await,
-                    }
-                }
+            // A refusal says why, so the model doesn't read it as the person's no.
+            if gate == Gate::Refuse {
+                *reason = guard::REFUSED_BY_SETTING.to_string();
+                continue;
             }
-            if !approved {
-                rec.status = "rejected".into();
+            let Some(answer) = tools.approve(rec) else {
+                *reason = guard::NO_APPROVAL_CARD.to_string();
+                continue;
+            };
+            t.emit(AgentEvent { tools_pending: vec![rec.clone()], ..AgentEvent::new("approval_needed", "Approve this tool call?") }).await;
+            let answer = tokio::select! {
+                biased;
+                _ = cancel.wait() => None,
+                ok = answer => Some(ok),
+            };
+            match answer {
+                Some(true) => {}
+                Some(false) => rec.status = "rejected".into(),
+                None => return t.cancelled().await,
             }
         }
 
@@ -551,10 +565,13 @@ pub async fn run_turn(cfg: &TurnConfig, input: TurnInput, model: &dyn Model, too
             if !reason.is_empty() {
                 let payload = ToolResult { ok: false, error: reason.clone(), ..Default::default() }.to_json(&rec.name);
                 t.refuse(rec, Some(payload), &reason, "").await;
+                // Refused and rejected calls count as blocked: a model retrying them ends the turn.
+                guarded.push(call_name);
                 continue;
             }
             if rec.status == "rejected" {
                 t.refuse(rec, None, "", "").await;
+                guarded.push(call_name);
                 continue;
             }
             let call_args = match (rec.name.as_str(), rec.arguments.get("arguments")) {
@@ -616,10 +633,10 @@ pub async fn run_turn(cfg: &TurnConfig, input: TurnInput, model: &dyn Model, too
 
         blocked_steps = if guarded.len() == total_calls { blocked_steps + 1 } else { 0 };
         if blocked_steps >= guard::MAX_BLOCKED_STEPS {
-            let stop = guard::looping_stop_message(guarded.last().map_or("", String::as_str));
-            t.blocks.push(json!({"type": "text", "text": stop}));
-            let msg = json!({"role": "assistant", "content": stop, "blocks": t.blocks, "ts": now(), "usage": t.total});
-            return t.emit(AgentEvent { assistant_message: Some(msg), usage: t.total.clone(), ..AgentEvent::new("done", "") }).await;
+            return t.stop_with(guard::looping_stop_message(guarded.last().map_or("", String::as_str))).await;
+        }
+        if step + 1 >= guard::MAX_STEPS {
+            return t.stop_with(guard::step_cap_message()).await;
         }
         t.assistant_text.clear();
         step += 1;
