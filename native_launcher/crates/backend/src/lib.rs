@@ -1105,7 +1105,7 @@ mod tests {
         let code = &source[..source.find("\nmod tests {").expect("the tests module")];
         assert!(!code.contains("DefaultBodyLimit::disable()"), "no route takes an unlimited body");
         assert!(code.contains(".layer(DefaultBodyLimit::max(MAX_BODY_BYTES))"));
-        assert!(MAX_BODY_BYTES > 200 * 1024 * 1024 * 4 / 3 + 1024 * 1024);
+        const { assert!(MAX_BODY_BYTES > 200 * 1024 * 1024 * 4 / 3 + 1024 * 1024) };
     }
 
     /// A shipped build has no `/__rs/*` probe: they mount only with the parity-tests feature

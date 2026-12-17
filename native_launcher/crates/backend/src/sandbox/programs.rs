@@ -439,6 +439,7 @@ pub async fn reap() {
 
 /// Copy a program's output into `log`; past `LOG_CAP_BYTES` a fresh file starts and the
 /// previous one is kept as `.old`, so a chatty program never fills the disk.
+#[allow(clippy::disallowed_methods)] // runs on its own log thread
 fn pump(mut stream: impl Read, log: Arc<Mutex<(PathBuf, u64)>>) {
     let mut chunk = vec![0u8; 65536];
     loop {

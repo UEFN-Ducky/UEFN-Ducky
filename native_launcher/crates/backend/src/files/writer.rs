@@ -521,6 +521,7 @@ impl Writer {
     }
 
     /// [`apply`] on this thread: for blocking callers (a revert) already off the async workers.
+    #[allow(clippy::disallowed_methods)] // only ever off the async workers
     pub(super) fn apply_now(&self, change: Change) -> Result<WriteResult, WriteError> {
         let ai = change.tool.starts_with("workspace_") || change.ctx.as_ref().is_some_and(Ctx::is_agent);
         let (canonical, full, root) = self.resolve(&change.path)?;
