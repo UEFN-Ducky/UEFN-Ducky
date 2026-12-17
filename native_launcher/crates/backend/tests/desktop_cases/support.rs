@@ -125,6 +125,16 @@ pub fn local_data(shared: Option<PathBuf>, own: PathBuf) -> PathBuf {
 /// Ducky's Linux VM brought up as the Sandbox tab's click does (`start`: the panel method
 /// `sandbox_vm_start`; the first time it downloads and sets up, about 6 minutes). A
 /// `setting_up` answer is asked again every `pause` until `limit`; any other refusal is the why.
+/// How long a live case waits for Ducky's VM to come up: a first set-up takes about 345 s.
+pub const VM_UP: Duration = Duration::from_secs(10 * 60);
+
+/// Whether a `sandbox_vm_start` answer means the VM is still on its way: setting up, or the
+/// backend's 30 s route limit (`guard.rs`) answered while the set-up goes on (the panel runs it
+/// on its own thread, so a dropped call does not stop it).
+pub fn vm_still_coming(answer: &Value) -> bool {
+    answer["code"] == "setting_up" || answer["error"].as_str().is_some_and(|e| e.starts_with("timed out after "))
+}
+
 pub fn bring_up_vm(mut start: impl FnMut() -> Result<Value, String>, limit: Duration, pause: Duration) -> Result<(), String> {
     let deadline = Instant::now() + limit;
     loop {
@@ -133,7 +143,7 @@ pub fn bring_up_vm(mut start: impl FnMut() -> Result<Value, String>, limit: Dura
             return Ok(());
         }
         let why = answer["error"].as_str().unwrap_or("no reason given").to_string();
-        if answer["code"] != "setting_up" || Instant::now() >= deadline {
+        if !vm_still_coming(&answer) || Instant::now() >= deadline {
             return Err(format!("Ducky's Linux VM did not come up: {why}"));
         }
         std::thread::sleep(pause);
@@ -162,6 +172,13 @@ fn the_vm_comes_up_or_says_why() {
     // Setting up past the limit, and a broken call, are failures with their words.
     assert!(bring_up_vm(|| Ok(json!({"ok": false, "code": "setting_up", "error": "still"})), no_wait, no_wait).unwrap_err().ends_with("still"));
     assert_eq!(bring_up_vm(|| Err("HTTP 500".into()), no_wait, no_wait), Err("sandbox_vm_start: HTTP 500".to_string()));
+    // The backend's 30 s route limit ended a call while the set-up goes on: asked again.
+    let cut = json!({"ok": false, "error": "timed out after 30000 ms", "path": "/__panel_api/sandbox_vm_start"});
+    let mut answers = vec![json!({"ok": true}), cut.clone()];
+    assert_eq!(bring_up_vm(|| Ok(answers.pop().unwrap()), VM_UP, no_wait), Ok(()));
+    assert!(answers.is_empty(), "asked again after the cut call");
+    assert!(bring_up_vm(|| Ok(cut.clone()), no_wait, no_wait).unwrap_err().ends_with("timed out after 30000 ms"));
+    assert!(!vm_still_coming(&json!({"ok": false, "code": "unsupported", "error": "This PC needs WSL"})));
 }
 
 /// A transport error in words (as `walls_live`'s `why`). A read that ran out of time is

@@ -1,7 +1,7 @@
 //! Restart and idle cost (S9.26): repeated create, update, stop and remove cycles, idle exit,
 //! leak attribution, bounded history, budgets and cleanup. Fixture and driver cases need no
 //! engine; the `soak_live_*` cases (ignored, final test phase only) drive Ducky itself: its
-//! backend, stack and job tools, idle stop and inventory (see the live section).
+//! backend, image runs, idle stop and inventory (see the live section).
 //!
 //! Filters: see `FILTERS` (`cargo test -p backend --test desktop_cases soak_`).
 
@@ -600,10 +600,11 @@ fn soak_filters_each_match_cases() {
 //
 // The default driver is Ducky itself: the case starts this build's `Ducky-Backend --port 0`
 // with the run's own home and app data, opens one made-up chat over `/mcp` and calls what an
-// agent calls: `sandbox_stack_up` (check, then start with its revision), `sandbox_service_action`
-// jobs, `sandbox_job_status`, `sandbox_job_cancel`, `sandbox_stack_down`, `sandbox_inventory`,
-// and `ducky_health` for the VM's state. It never starts an engine of its own; dropping the
-// driver clears only its chat's sandbox. A missing backend or an unknown tool fails the case.
+// agent calls: `sandbox_run` with the pinned image (waited, and in the background),
+// `sandbox_output`, `sandbox_stop`, `sandbox_inventory`, and `ducky_health` for the VM's state.
+// Compose stacks are not in this version, so no case starts one. With no VM in its data folder
+// the case sets it up through `sandbox_vm_start` and waits for it (`support::VM_UP`). It never
+// starts an engine of its own; dropping the driver clears only its chat's sandbox. A missing backend or an unknown tool fails the case.
 //
 // The raw-engine path is the S9.25 reference only: `DUCKY_SOAK_REFERENCE=1` with
 // `DUCKY_FIXTURE_ENGINE=docker|podman` (`DUCKY_FIXTURE_ENGINE` alone does not switch).
@@ -615,9 +616,8 @@ fn soak_filters_each_match_cases() {
 const STEP: Duration = Duration::from_secs(300);
 /// One tool call that answers at once.
 const CALL: Duration = Duration::from_secs(120);
-/// A stack's first `up` (the machine and images may download) or a job's end.
+/// An image's first run (it may download) or a run's stop.
 const UP: Duration = Duration::from_secs(15 * 60);
-const TERMINAL: &[&str] = &["succeeded", "failed", "cancelled", "interrupted", "uncertain"];
 
 fn env_var(k: &str) -> Option<String> {
     std::env::var(k).ok().filter(|v| !v.trim().is_empty())
@@ -790,7 +790,6 @@ pub struct Ducky {
     port: u16,
     session: String,
     pub conv: String,
-    pub work: PathBuf,
     /// The backend's UEFN-Ducky data folder (the window's local secret is in it).
     data: PathBuf,
 }
@@ -860,12 +859,12 @@ impl Ducky {
                 }
             }
         };
-        let mut ducky = Ducky { child, stdin, port, session: String::new(), conv: format!("soak-{}", run.ns), work: PathBuf::new(), data: local.join("UEFN-Ducky") };
+        let mut ducky = Ducky { child, stdin, port, session: String::new(), conv: format!("soak-{}", run.ns), data: local.join("UEFN-Ducky") };
         ducky.session = ducky.open().unwrap_or_else(|e| panic!("MCP session on Ducky-Backend: {e}"));
-        // Nobody answers an Allow card here: without this a stack waits on its card.
+        // Nobody answers an Allow card here: without this a run waits on its card.
         allow_everything(ducky.port, &ducky.data, &ducky.conv).unwrap_or_else(|e| panic!("{e}"));
         let open = ducky.call("sandbox_open", json!({}), UP).ok();
-        ducky.work = open.value["work"].as_str().map(PathBuf::from).unwrap_or_else(|| panic!("sandbox_open named no work folder: {}", open.text));
+        assert!(open.value["work"].as_str().is_some_and(|w| !w.is_empty()), "sandbox_open named no work folder: {}", open.text);
         let status = || {
             let r = ducky.call("sandbox_open", json!({}), STATUS);
             if r.answer == Answer::Ok { Ok(r.value) } else { Err(r.text) }
@@ -874,7 +873,7 @@ impl Ducky {
         if engine_gate(false, &status, UP).unwrap_or_else(|why| panic!("{why}")).is_some() {
             // No VM in this data folder yet: set it up as the Sandbox tab's click does, then ask again.
             let vm_start = || panel_call(ducky.port, &ducky.data, "sandbox_vm_start", &json!({}), UP);
-            if let Err(why) = bring_up_vm(vm_start, UP, Duration::from_secs(10)) {
+            if let Err(why) = bring_up_vm(vm_start, VM_UP, Duration::from_secs(10)) {
                 if required {
                     panic!("{REQUIRE_ENGINE} is set and {why}");
                 }
@@ -947,80 +946,64 @@ impl Drop for Ducky {
     }
 }
 
-// -- the Ducky driver: the fixture as a stack, and what Ducky reports
+// -- the Ducky driver: the load as image runs, and what Ducky reports
+//
+// Compose stacks are not in this version of Ducky (they stay off), so the load is what an
+// agent can run: the pinned image the image cases use, in `sandbox_run` with `image`, kept up
+// in the background and stopped with `sandbox_stop` (which removes its container).
 
-/// Fills `${VAR}` and `${VAR:?}`; `${VAR:-default}` stays for compose (stacks run with a cleared
-/// environment, so the files carry every value).
-pub fn render(text: &str, vars: &[(String, String)]) -> String {
-    vars.iter().fold(text.to_string(), |out, (k, v)| out.replace(&format!("${{{k}:?}}"), v).replace(&format!("${{{k}}}"), v))
+/// What a background run holds open until the soak stops it.
+const HOLD: &str = "sleep 3600";
+
+/// The pinned image the image cases run (`PYTHON_IMAGE` in images.lock.json).
+fn soak_image() -> String {
+    pinned(&lock(), "PYTHON_IMAGE", native_platform()).expect("images.lock.json pins PYTHON_IMAGE for this platform")
 }
 
-/// A stack name Ducky accepts (`^[a-z0-9][a-z0-9-]{0,30}$`), unique to the run.
-fn stack_name(run: &Run) -> String {
-    format!("soak{}", run.port)
+/// One waited run, so the image is in Ducky's engine before anything is timed: it must exit 0.
+fn warm(d: &Ducky) -> String {
+    let image = soak_image();
+    let r = d.call("sandbox_run", json!({"command": "true", "image": image, "timeout_s": 1800}), UP).ok();
+    assert_eq!(r.value["exit_code"], 0, "the soak image did not run: {}", r.text);
+    image
 }
 
-/// Copies the fixture into `work/<stack>` with its v1 and v2 files; returns them relative to the sandbox.
-fn stage(d: &Ducky, run: &Run, stack: &str) -> (String, String) {
-    let dest = d.work.join(stack);
-    for f in ["api/app.py", "db/db.py", "web/default.conf", "seed/orders.json", "seed/recovery/orders.json"] {
-        std::fs::create_dir_all(dest.join(f).parent().unwrap()).unwrap();
-        std::fs::copy(dir().join(f), dest.join(f)).unwrap_or_else(|e| panic!("{f}: {e}"));
-    }
-    let mut vars = run.env(&lock(), native_platform().unwrap());
-    vars.iter_mut().filter(|(k, _)| k == "DUCKY_FIXTURE_NS").for_each(|(_, v)| *v = stack.into());
-    let v1 = render(&read("compose.yaml"), &vars);
-    let v2 = v1.replace("API_VERSION: \"1\"", "API_VERSION: \"2\"");
-    assert!(!v1.contains("${DUCKY_") && v1 != v2, "the fixture's compose.yaml changed shape");
-    std::fs::write(dest.join("compose.yaml"), v1).unwrap();
-    std::fs::write(dest.join("compose.v2.yaml"), v2).unwrap();
-    (format!("work/{stack}/compose.yaml"), format!("work/{stack}/compose.v2.yaml"))
+/// Whether a `sandbox_output` answer is a run that is still going.
+pub fn still_up(output: &Value) -> bool {
+    output["ok"] == true && output["running"] == true
 }
 
-fn stack_up(d: &Ducky, file: &str, stack: &str) {
-    let check = d.call("sandbox_stack_up", json!({"file": file, "name": stack}), UP).ok();
-    let revision = check.value["revision"].as_str().unwrap_or_else(|| panic!("sandbox_stack_up gave no revision: {}", check.text)).to_string();
-    d.call("sandbox_stack_up", json!({"file": file, "name": stack, "revision": revision}), UP).ok();
+/// Whether a `sandbox_stop` answer stopped the run (or found it already ended).
+pub fn stopped(answer: &Value) -> bool {
+    answer["ok"] == true && (answer["stopped"] == true || answer["already_finished"] == true)
 }
 
-fn action(d: &Ducky, stack: &str, service: &str, what: &str) -> Reply {
-    d.call("sandbox_service_action", json!({"name": format!("{stack}/{service}"), "action": what}), UP).ok()
+/// Starts `image` holding open in the background; its session id once it is seen running.
+fn run_up(d: &Ducky, image: &str) -> String {
+    let r = d.call("sandbox_run", json!({"command": HOLD, "image": image, "background": true, "timeout_s": 3600}), UP).ok();
+    let id = r.value["session_id"].as_str().unwrap_or_else(|| panic!("sandbox_run gave no session_id: {}", r.text)).to_string();
+    std::thread::sleep(Duration::from_secs(2));
+    let out = d.call("sandbox_output", json!({"session_id": id}), CALL).ok();
+    assert!(still_up(&out.value), "image run {id} did not stay up: {}", out.text);
+    id
 }
 
-/// The job an action started, followed to its end: its last phase.
-fn wait_job(d: &Ducky, r: &Reply) -> String {
-    let Some(id) = r.value["job_id"].as_i64() else {
-        return r.value["phase"].as_str().unwrap_or_else(|| panic!("{} gave no job_id or phase: {}", r.tool, r.text)).to_string();
-    };
-    let end = Instant::now() + UP;
-    loop {
-        let s = d.call("sandbox_job_status", json!({"id": id.to_string()}), CALL).ok();
-        let phase = s.value["phase"].as_str().unwrap_or_default().to_string();
-        if TERMINAL.contains(&phase.as_str()) {
-            return phase;
-        }
-        assert!(Instant::now() < end, "job {id} still `{phase}` after {UP:?}");
-        std::thread::sleep(Duration::from_secs(1));
-    }
+/// Stops a background run: stop and remove, as an image run's stop takes its container.
+fn run_down(d: &Ducky, id: &str) {
+    let r = d.call("sandbox_stop", json!({"session_id": id}), UP).ok();
+    assert!(stopped(&r.value), "sandbox_stop {id}: {}", r.text);
 }
 
-/// An interrupted start (the caller gives up on `sandbox_stack_up`) and a cancelled job (S6.18).
-fn interrupted_and_cancelled(d: &Ducky, file: &str, stack: &str) {
-    let check = d.call("sandbox_stack_up", json!({"file": file, "name": stack}), UP).ok();
-    let revision = check.value["revision"].as_str().unwrap_or_default();
-    let cut = d.call("sandbox_stack_up", json!({"file": file, "name": stack, "revision": revision}), Duration::from_secs(2));
+/// An interrupted start (the caller gives up on a waited `sandbox_run`) and a cancelled run
+/// (stopped right after it started), S6.18.
+fn interrupted_and_cancelled(d: &Ducky, image: &str) {
+    let cut = d.call("sandbox_run", json!({"command": "sleep 5", "image": image, "timeout_s": 60}), Duration::from_secs(2));
     eprintln!("soak: interrupted start answered {:?}", cut.answer);
-    d.call("sandbox_stack_down", json!({"name": stack}), UP).ok();
-    stack_up(d, file, stack);
-    let restart = action(d, stack, "api", "restart");
-    // ponytail: the action may finish before the cancel lands; a refusal then means "already done".
-    if let Some(id) = restart.value["job_id"].as_i64() {
-        let cancel = d.call("sandbox_job_cancel", json!({"id": id}), CALL);
-        assert_ne!(cancel.answer, Answer::Broken, "sandbox_job_cancel: {}", cancel.text);
-    }
-    let phase = wait_job(d, &restart);
-    assert!(["succeeded", "cancelled", "interrupted"].contains(&phase.as_str()), "restart ended `{phase}`");
-    d.call("sandbox_stack_down", json!({"name": stack}), UP).ok();
+    // The run the caller left ends by itself; the samples after it show anything it left.
+    std::thread::sleep(Duration::from_secs(6));
+    let r = d.call("sandbox_run", json!({"command": HOLD, "image": image, "background": true, "timeout_s": 3600}), UP).ok();
+    let id = r.value["session_id"].as_str().unwrap_or_else(|| panic!("sandbox_run gave no session_id: {}", r.text)).to_string();
+    run_down(d, &id);
 }
 
 /// The objects in an answer that look like inventory rows: a `kind` and an id or name.
@@ -1038,7 +1021,7 @@ fn inventory_rows(v: &Value, out: &mut Vec<Value>) {
 }
 
 /// One sample from Ducky's own inventory and the backend process; volumes are the kept items.
-/// ponytail: the inventory's first page; a run of one stack fits in it.
+/// ponytail: the inventory's first page; a soak's two runs fit in it.
 fn ducky_sample(d: &Ducky, root: &Path, at: Duration) -> (Sample, Vec<String>) {
     let inv = d.call("sandbox_inventory", json!({}), CALL).ok();
     let mut rows = Vec::new();
@@ -1115,19 +1098,19 @@ pub fn health_events(prev: &Value, now: &Value, t: Duration) -> Vec<(Duration, E
 }
 
 fn ducky_cycles(d: Ducky, run: &Run, began: Instant) -> (Vec<Sample>, Vec<String>, u32) {
-    let stack = stack_name(run);
-    let (v1, v2) = stage(&d, run, &stack);
+    let image = warm(&d);
     let (mut samples, mut kept) = (Vec::new(), BTreeSet::new());
     for i in 0..CYCLES {
-        stack_up(&d, &v1, &stack);
-        stack_up(&d, &v2, &stack);
-        for service in ["web", "api", "db"] {
-            let stop = action(&d, &stack, service, "stop");
-            assert_eq!(wait_job(&d, &stop), "succeeded", "cycle {i}: stop {service}");
+        // Create, then update: the new run is up before the old one goes, as a replace.
+        let first = run_up(&d, &image);
+        let second = run_up(&d, &image);
+        // Stop and remove both.
+        for id in [&first, &second] {
+            eprintln!("soak: cycle {i}: stop {id}");
+            run_down(&d, id);
         }
-        d.call("sandbox_stack_down", json!({"name": stack}), UP).ok();
         if i % 10 == 5 {
-            interrupted_and_cancelled(&d, &v1, &stack);
+            interrupted_and_cancelled(&d, &image);
         }
         std::thread::sleep(Duration::from_secs(2));
         let (s, k) = ducky_sample(&d, &run.root, began.elapsed());
@@ -1145,14 +1128,13 @@ struct IdleRun {
 }
 
 fn ducky_idle(d: Ducky, run: &Run, minutes: u64, every: Duration) -> IdleRun {
-    let stack = stack_name(run);
-    let (v1, _) = stage(&d, run, &stack);
+    let image = warm(&d);
     let began = Instant::now();
     let mut events = Vec::new();
-    stack_up(&d, &v1, &stack);
-    events.push((began.elapsed(), Ev::Start(stack.clone())));
-    d.call("sandbox_stack_down", json!({"name": stack}), UP).ok();
-    events.push((began.elapsed(), Ev::Stop(stack.clone())));
+    let id = run_up(&d, &image);
+    events.push((began.elapsed(), Ev::Start(id.clone())));
+    run_down(&d, &id);
+    events.push((began.elapsed(), Ev::Stop(id.clone())));
     let mut prev = d.call("ducky_health", json!({}), CALL).ok().value;
     let missing = unmeasured(&prev);
     let (mut samples, mut kept) = (Vec::new(), BTreeSet::new());
@@ -1285,8 +1267,8 @@ fn skipped(case: &str, why: &str) {
     unsupported(&format!("soak::{case}"), why);
 }
 
-/// 50 create, update, stop and remove cycles with an interrupted start and a cancelled job
-/// every tenth, through Ducky's stack and job tools (or the raw-engine reference).
+/// 50 create, update, stop and remove cycles with an interrupted start and a cancelled run
+/// every tenth, through Ducky's image runs (or the raw-engine reference).
 #[test]
 #[ignore = "soak: 50 cycles through Ducky"]
 fn soak_live_restart_cycles_leave_no_orphans() {
@@ -1403,14 +1385,18 @@ fn soak_driver_unexposed_event_source_reads_as_unmeasured() {
 }
 
 #[test]
-fn soak_driver_renders_the_fixture_for_a_stack() {
-    let vars = vec![("DUCKY_FIXTURE_NS".to_string(), "soak1".to_string()), ("PYTHON_IMAGE".to_string(), "py@sha256:1".to_string())];
-    let out = render("name: ${DUCKY_FIXTURE_NS:?}\nimage: ${PYTHON_IMAGE}\nseed: ${SEED_FILE:-/seed/orders.json}\n", &vars);
-    assert_eq!(out, "name: soak1\nimage: py@sha256:1\nseed: ${SEED_FILE:-/seed/orders.json}\n");
-    let run = Run::new();
-    let name = stack_name(&run);
-    assert!(name.len() <= 31 && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'), "{name}");
-    let full = render(&read("compose.yaml"), &run.env(&lock(), native_platform().unwrap()));
-    assert!(!full.contains("${DUCKY_") && !full.contains("_IMAGE:?}"), "every variable but the seed default is filled");
-    assert!(full.contains("API_VERSION: \"1\""), "the v2 file is made by changing this line");
+fn soak_driver_reads_image_runs() {
+    // `sandbox_output` of a background image run: still going, ended, refused.
+    assert!(still_up(&json!({"ok": true, "session_id": "image-1", "running": true, "output": ""})));
+    assert!(!still_up(&json!({"ok": true, "running": false, "exit_code": 125, "output": "Error: statfs /ducky/data/x/work"})));
+    assert!(!still_up(&json!({"ok": false, "error": "No background sandbox run image-9 in this chat."})));
+    // `sandbox_stop`: stopped, already ended, or not stopped.
+    assert!(stopped(&json!({"ok": true, "session_id": "image-1", "stopped": true, "container": "c"})));
+    assert!(stopped(&json!({"ok": true, "session_id": "image-1", "stopped": false, "already_finished": true})));
+    assert!(!stopped(&json!({"ok": true, "stopped": false})));
+    assert!(!stopped(&json!({"ok": false, "error": "No background sandbox run image-9 in this chat."})));
+    // The image the soak runs is the pinned one the image cases use, when this platform has it.
+    if native_platform().is_some() {
+        assert!(soak_image().contains("@sha256:"), "{}", soak_image());
+    }
 }
