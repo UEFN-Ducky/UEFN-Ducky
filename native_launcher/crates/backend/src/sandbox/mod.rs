@@ -1767,6 +1767,9 @@ fn connect_hooks(api: &Arc<Api>) {
     panel::connect_row_actions(row_actions);
     // The walls level's VM check (S6.4).
     walls::level::connect_vm(vm_req);
+    // A VM a crashed run left up gets the idle timer (60 s later, on its own thread; nothing
+    // runs where the VM was never set up). Never called before: it kept 2-8 GB until a click.
+    vm::idle::check_left_running_soon();
     // Off the caller's thread: start_up never waits on settings, the job journal or the inventory.
     if let Ok(rt) = tokio::runtime::Handle::try_current() {
         let api = Arc::clone(api);
@@ -2915,7 +2918,7 @@ mod tests {
     #[test]
     fn start_up_names_the_walls_and_the_monitor() {
         let body = body_of("fn connect_hooks(api: &Arc<Api>) {");
-        for hook in ["walls::connect();", "resource_control::connect_monitor(Arc::clone(api));", "check::connect_production();"] {
+        for hook in ["walls::connect();", "resource_control::connect_monitor(Arc::clone(api));", "check::connect_production();", "vm::idle::check_left_running_soon();"] {
             assert!(body.contains(hook), "start_up must call {hook}");
         }
         // The check's own process connects the same three, with no app and no Api.

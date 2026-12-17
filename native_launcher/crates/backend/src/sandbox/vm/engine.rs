@@ -535,10 +535,60 @@ pub fn holding_containers(ps_json: &str, born: u64, adopted: &HashSet<String>) -
     working(ps_json)
         .iter()
         .filter(|c| {
-            let started = c["StartedAt"].as_u64().unwrap_or(0);
+            let started = started_at(&c["StartedAt"]).unwrap_or(0);
             started == 0 || started >= born || c["Id"].as_str().is_some_and(|id| adopted.contains(id))
         })
         .count()
+}
+
+/// A container's `StartedAt` in unix seconds, as Podman writes it: a number (seconds, or
+/// nanoseconds), a number in a string, or a date (`2026-12-17T10:00:00.5Z`, `+01:00`, or Go's
+/// `2026-12-17 10:00:00.5 +0000 UTC`). None when it can't be read: the caller keeps it held.
+pub fn started_at(v: &Value) -> Option<u64> {
+    const NANOS: u64 = 100_000_000_000; // above this a "seconds" value is nanoseconds
+    let secs = |n: u64| if n > NANOS { n / 1_000_000_000 } else { n };
+    if let Some(n) = v.as_u64() {
+        return Some(secs(n));
+    }
+    let text = v.as_str()?.trim();
+    if let Ok(n) = text.parse::<u64>() {
+        return Some(secs(n));
+    }
+    date_secs(text)
+}
+
+/// `YYYY-MM-DD[T ]hh:mm:ss[.frac][Z|±hh:mm|±hhmm][ UTC]` to unix seconds.
+fn date_secs(text: &str) -> Option<u64> {
+    let num = |s: &str| s.parse::<i64>().ok();
+    let (date, rest) = (text.get(..10)?, text.get(11..)?);
+    if !matches!(text.as_bytes().get(10), Some(b'T' | b' ')) {
+        return None;
+    }
+    let mut d = date.split('-');
+    let (y, m, day) = (num(d.next()?)?, num(d.next()?)?, num(d.next()?)?);
+    let (h, min, s) = (num(rest.get(..2)?)?, num(rest.get(3..5)?)?, num(rest.get(6..8)?)?);
+    // After the seconds: an optional fraction, then the zone.
+    let zone = rest[8..].trim_start_matches(|c: char| c == '.' || c.is_ascii_digit()).trim().trim_end_matches("UTC").trim();
+    let offset = match zone {
+        "" | "Z" => 0,
+        z => {
+            let sign = match z.as_bytes()[0] {
+                b'+' => 1,
+                b'-' => -1,
+                _ => return None,
+            };
+            let digits: String = z[1..].chars().filter(char::is_ascii_digit).collect();
+            (num(digits.get(..2)?)? * 3600 + num(digits.get(2..4)?)? * 60) * sign
+        }
+    };
+    // Days from 1970-01-01 (Howard Hinnant's days_from_civil).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86_400 + h * 3600 + min * 60 + s - offset).ok()
 }
 
 /// Sets the machine up when it is missing and leaves it running (S6.3 macOS registers its
@@ -2119,6 +2169,28 @@ pub(crate) mod tests {
         *fake.ps.lock().unwrap() = "[]".into();
         assert!(e.stop_if_idle(later(1202)));
         assert_eq!((fake.ps_asked.load(Ordering::SeqCst), fake.stops.load(Ordering::SeqCst)), (2, 1));
+    }
+
+    #[test]
+    fn podmans_started_at_is_read_in_each_of_its_forms() {
+        let t = 1_797_500_000u64; // 2026-12-17T09:33:20Z
+        assert_eq!(started_at(&serde_json::json!(t)), Some(t));
+        assert_eq!(started_at(&serde_json::json!(t * 1_000_000_000)), Some(t), "nanoseconds");
+        assert_eq!(started_at(&serde_json::json!(t.to_string())), Some(t));
+        assert_eq!(started_at(&serde_json::json!("2026-12-17T09:33:20Z")), Some(t));
+        assert_eq!(started_at(&serde_json::json!("2026-12-17T09:33:20.123456789Z")), Some(t));
+        assert_eq!(started_at(&serde_json::json!("2026-12-17T10:33:20+01:00")), Some(t));
+        assert_eq!(started_at(&serde_json::json!("2026-12-17 09:33:20.5 +0000 UTC")), Some(t), "Go's time.String");
+        assert_eq!(started_at(&serde_json::json!("1970-01-01T00:00:00Z")), Some(0));
+        for unread in [serde_json::json!(null), serde_json::json!("soon"), serde_json::json!("2026-12-17T08:53:20 CET")] {
+            assert_eq!(started_at(&unread), None, "{unread}");
+        }
+        // A date string from before `born` no longer reads as unknown (held forever).
+        let row = |started: &str| format!(r#"[{{"Id":"c1","Names":["ducky-chat-1-run-1"],"State":"running","StartedAt":"{started}"}}]"#);
+        let none = HashSet::new();
+        assert_eq!(holding_containers(&row("2026-12-17T09:33:20Z"), t + 60, &none), 0, "an earlier run's");
+        assert_eq!(holding_containers(&row("2026-12-17T09:33:20Z"), t - 60, &none), 1, "this run's");
+        assert_eq!(holding_containers(&row("whenever"), t + 60, &none), 1, "unknown is still held");
     }
 
     #[test]
