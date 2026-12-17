@@ -7,7 +7,14 @@ use std::path::{Path, PathBuf};
 
 const BASH_CANDIDATES: [&str; 2] = [r"C:\Program Files\Git\bin\bash.exe", r"C:\Program Files (x86)\Git\bin\bash.exe"];
 /// An agent's PowerShell: no profile and no PSReadLine (~93 MB against ~35 MB, Nov 5 2026).
-const PS_AGENT_ARGS: [&str; 3] = ["-NoProfile", "-Command", "Remove-Module PSReadLine -ErrorAction SilentlyContinue"];
+/// The two modules nearly every command needs are imported by name, not left to autoload:
+/// walled Windows PowerShell on ARM64 found no `Write-Output` through autoload, and a failed
+/// import prints its real reason on the first screen instead of "not recognized" later.
+const PS_AGENT_ARGS: [&str; 3] = [
+    "-NoProfile",
+    "-Command",
+    "Remove-Module PSReadLine -ErrorAction SilentlyContinue; Import-Module Microsoft.PowerShell.Utility, Microsoft.PowerShell.Management",
+];
 const POSIX_SHELLS: [&str; 3] = ["bash", "zsh", "fish"];
 
 fn posix() -> bool {
@@ -147,6 +154,12 @@ mod tests {
         }
         // An agent never gets an error for a missing Git Bash: PowerShell instead.
         assert!(["bash", "powershell", "zsh"].contains(&agent_shell("bash").as_str()));
+    }
+
+    #[test]
+    fn an_agents_powershell_loads_its_core_modules_by_name() {
+        let start = PS_AGENT_ARGS[2];
+        assert!(start.starts_with("Remove-Module PSReadLine") && start.contains("Import-Module Microsoft.PowerShell.Utility, Microsoft.PowerShell.Management"));
     }
 
     #[test]

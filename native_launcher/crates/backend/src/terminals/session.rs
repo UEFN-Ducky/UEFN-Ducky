@@ -189,21 +189,26 @@ pub const PS_QUIET: &str = "$ProgressPreference = 'SilentlyContinue';";
 
 /// The line typed for an agent's command: its output between a begin and a done marker that
 /// carry `tag`. The typed line only spells the markers as format strings, so its echo never
-/// matches.
+/// matches. PowerShell's line uses no cmdlet of its own (no `Write-Output`, no
+/// `Invoke-Expression`): where a module fails to load (walled Windows PowerShell on ARM64 said
+/// "The term 'Write-Output' is not recognized") the done marker still prints, so the command
+/// ends at once with that error instead of waiting out its time limit.
 pub fn wrap(shell: &str, command: &str, tag: &str, background: bool) -> String {
     let cmd = command.trim_end_matches(['\r', '\n']);
     let end = enter(shell);
     if shell == "powershell" {
         let set = std::iter::once(PS_QUIET.to_string()).chain(AGENT_ENV.iter().map(|(k, v)| format!("$env:{k} = '{v}';"))).collect::<Vec<_>>().join(" ");
         if background {
-            return format!("{set} Invoke-Expression {}; Write-Output (\"__DUCKY_{{0}}__\" -f \"BGDONE_{tag}\"){end}", ps_literal(cmd));
+            return format!("{set} . ([scriptblock]::Create({})); (\"__DUCKY_{{0}}__\" -f \"BGDONE_{tag}\"){end}", ps_literal(cmd));
         }
-        let run = format!("$__duckyOk = $false; Invoke-Expression ({} + \"`n`$__duckyOk = `$?\")", ps_literal(cmd));
+        // `Out-Default` (built in, no module) draws the output before the done marker, as
+        // `Invoke-Expression` did: a table's last row no longer runs into the marker.
+        let run = format!("$__duckyOk = $false; . ([scriptblock]::Create({} + \"`n`$__duckyOk = `$?\")) | Out-Default", ps_literal(cmd));
         // `finally`: an error that ends the whole line (a host error) still prints the done
         // marker, so the command ends at once instead of waiting for its time limit.
         return format!(
-            "Write-Output (\"__DUCKY_{{0}}__\" -f \"BEGIN_{tag}\"); {set} $global:LASTEXITCODE = 0; try {{ {run} }} finally {{ \
-             Write-Output (\"__DUCKY_DONE_{tag}__{{0}}__\" -f $(if ($LASTEXITCODE) {{ $LASTEXITCODE }} elseif ($__duckyOk) {{ 0 }} else {{ 1 }})) }}{end}"
+            "(\"__DUCKY_{{0}}__\" -f \"BEGIN_{tag}\"); {set} $global:LASTEXITCODE = 0; try {{ {run} }} finally {{ \
+             (\"__DUCKY_DONE_{tag}__{{0}}__\" -f $(if ($LASTEXITCODE) {{ $LASTEXITCODE }} elseif ($__duckyOk) {{ 0 }} else {{ 1 }})) }}{end}"
         );
     }
     let env = AGENT_ENV.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ");
@@ -717,9 +722,14 @@ mod tests {
         assert_eq!(wrap("bash", "sleep 5", "t", true), format!("(GIT_PAGER=cat GH_PAGER=cat GIT_EDITOR=true GH_PROMPT_DISABLED=1 eval 'sleep 5') &{}", enter("bash")));
         assert!(ps.ends_with(enter("powershell")));
         // No progress bar is drawn, and the done marker is printed even when the line is cut short.
-        let (quiet, body, done) = (ps.find(PS_QUIET).unwrap(), ps.find("Invoke-Expression").unwrap(), ps.find("finally { Write-Output (\"__DUCKY_DONE_ab__").unwrap());
+        let (quiet, body, done) = (ps.find(PS_QUIET).unwrap(), ps.find("[scriptblock]::Create(").unwrap(), ps.find("| Out-Default } finally { (\"__DUCKY_DONE_ab__").unwrap());
         assert!(quiet < body && body < done, "{ps}");
-        assert!(wrap("powershell", "x", "t", true).contains(PS_QUIET));
+        let bg = wrap("powershell", "x", "t", true);
+        assert!(bg.contains(PS_QUIET));
+        // No module cmdlet: a PowerShell whose Utility module won't load still prints both markers.
+        for line in [&ps, &bg] {
+            assert!(!line.contains("Write-Output") && !line.contains("Invoke-Expression"), "{line}");
+        }
         assert_eq!(sh_quote("plain-word_1.txt"), "plain-word_1.txt");
     }
 
