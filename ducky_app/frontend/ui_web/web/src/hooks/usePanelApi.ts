@@ -31,11 +31,30 @@ export function isRemoteNetworkBlip(err: unknown): boolean {
   return typeof err === "object" && err !== null && "name" in err && String((err as { name: unknown }).name) === "AbortError";
 }
 
-export function remoteInflightKey(name: string, args: unknown[]): string {
-  return `${name}:${JSON.stringify(args)}`;
+const READ_PREFIX = /^(get|list|read|is|has|load|search|find|poll|peek|count|stat)_/;
+
+/** The key two identical calls in flight share one answer by, or null to always send: only
+ *  reads are merged (a second identical send_message or toggle must reach the backend), and
+ *  never a large payload (a picture's base64 was stringified just to build the key). */
+export function remoteInflightKey(name: string, args: unknown[]): string | null {
+  if (!READ_PREFIX.test(name) && !HTTP_ROUTED_METHODS.has(name)) return null;
+  const key = `${name}:${JSON.stringify(args)}`;
+  return key.length > 16_384 ? null : key;
 }
 
 const _inflight = new Map<string, Promise<unknown>>();
+
+/** `send()`, shared with an identical read already in flight. */
+function shared(key: string | null, send: () => Promise<unknown>): Promise<unknown> {
+  if (key === null) return send();
+  const hit = _inflight.get(key);
+  if (hit) return hit;
+  const pending = send().finally(() => {
+    if (_inflight.get(key) === pending) _inflight.delete(key);
+  });
+  _inflight.set(key, pending);
+  return pending;
+}
 
 function remoteApi(): PanelApi {
   const invoke = (name: string, args: unknown[]) => {
@@ -49,10 +68,7 @@ function remoteApi(): PanelApi {
         () => false,
       );
     }
-    const key = remoteInflightKey(name, args);
-    const hit = _inflight.get(key);
-    if (hit) return hit;
-    const pending = fetch("/__panel_api/" + encodeURIComponent(name), {
+    return shared(remoteInflightKey(name, args), () => fetch("/__panel_api/" + encodeURIComponent(name), {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json", Accept: "application/json" },
@@ -79,12 +95,7 @@ function remoteApi(): PanelApi {
       .catch((err: unknown) => {
         if (isRemoteNetworkBlip(err)) return undefined;
         throw err;
-      })
-      .finally(() => {
-        if (_inflight.get(key) === pending) _inflight.delete(key);
-      });
-    _inflight.set(key, pending);
-    return pending;
+      }));
   };
   return new Proxy({} as PanelApi, {
     get(_target, prop) {
@@ -112,21 +123,13 @@ function directApi(): PanelApi {
         }
         const transport = getDirectTransport();
         if (!transport) return Promise.resolve(undefined);
-        const key = remoteInflightKey(prop, args);
-        const hit = _inflight.get(key);
-        if (hit) return hit;
-        const pending = transport
+        return shared(remoteInflightKey(prop, args), () => transport
           .invoke(prop, args)
           .catch((err: unknown) => {
             const msg = String((err as Error)?.message || err);
             if (msg.startsWith("method not allowed") || msg === "desktop not connected" || msg === "timeout") return undefined;
             throw err;
-          })
-          .finally(() => {
-            if (_inflight.get(key) === pending) _inflight.delete(key);
-          });
-        _inflight.set(key, pending);
-        return pending;
+          }));
       };
     },
   });

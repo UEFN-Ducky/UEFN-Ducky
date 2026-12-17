@@ -40,6 +40,13 @@ describe("remoteInflightKey", () => {
     expect(remoteInflightKey("has_any_api_key", [])).toBe(remoteInflightKey("has_any_api_key", []));
     expect(remoteInflightKey("get_session_files", ["a"])).not.toBe(remoteInflightKey("get_session_files", ["b"]));
   });
+
+  it("never merges a write or a large payload", () => {
+    expect(remoteInflightKey("send_message", ["c1", "hi"])).toBeNull();
+    expect(remoteInflightKey("steer_message", ["c1", "go"])).toBeNull();
+    expect(remoteInflightKey("get_skill_info", ["x".repeat(20_000)])).toBeNull();
+    expect(remoteInflightKey("list_running_agents", [])).not.toBeNull();
+  });
 });
 
 describe("desktop bridge replies over 1 MB", () => {
@@ -87,6 +94,18 @@ describe("remoteApi", () => {
     expect(calls).toBe(1);
     expect(a).toBe(true);
     expect(b).toBe(true);
+  });
+
+  it("sends two identical writes twice and merges two identical reads", async () => {
+    const fetch = vi.fn(() => new Promise<Response>((resolve) => {
+      setTimeout(() => resolve(new Response(JSON.stringify({ ok: true, result: true }), { status: 200 })), 20);
+    }));
+    vi.stubGlobal("fetch", fetch);
+    const api = getApi() as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+    await Promise.all([api.send_message("c1", "hi"), api.send_message("c1", "hi")]);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    await Promise.all([api.list_running_agents(), api.list_running_agents()]);
+    expect(fetch).toHaveBeenCalledTimes(3);
   });
 
   it("returns undefined on Failed to fetch instead of throwing", async () => {
