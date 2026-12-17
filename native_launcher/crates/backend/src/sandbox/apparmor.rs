@@ -174,6 +174,7 @@ fn temp_rule(name: &str, text: String) -> Result<PathBuf, String> {
     use std::io::Write;
     let fail = |e: std::io::Error| format!("could not write the profile: {e}");
     let dir = std::env::temp_dir().join(format!("ducky-{name}-{}", crate::api::uuid4().replace('-', "")));
+    #[cfg_attr(not(unix), allow(unused_mut))] // the mode is set on Unix only
     let mut folder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
