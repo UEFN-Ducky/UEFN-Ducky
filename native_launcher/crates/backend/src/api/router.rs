@@ -212,33 +212,11 @@ fn socket_answer_with(upgrade: String, protocol: Option<&str>, secret: Option<&s
 /// shows up in its first test run.
 pub const REFUSED: &str = "unauthorized: this PC's callers send the x-ducky-local-secret header (websockets: the ducky-secret.<secret> protocol), read from <app data>/run/local_secret";
 
-/// `server::REQUIRE_SECRET_ENV`: `1` turns the guard on whatever the OS. Never off.
-pub const REQUIRE_SECRET_ENV: &str = "DUCKY_REQUIRE_LOCAL_SECRET";
-
-/// `sandbox::walls::linux::MXC_OWN_NETWORK_WITH_EGRESS` (S1.4): Linux walls close loopback.
-/// ponytail: the same copy `server` holds; a change to Linux walls changes both.
-const LINUX_WALLS_CLOSE_LOOPBACK: bool = true;
-
-/// `server::secret_required`: walled programs on `os` reach local ports (macOS; Linux only
-/// if its walls left loopback open; Windows never), or the test switch is set.
-pub fn secret_required(os: &str, test_switch: bool) -> bool {
-    test_switch || os == "macos" || (os == "linux" && !LINUX_WALLS_CLOSE_LOOPBACK)
-}
-
-/// The launcher's secret when this PC needs the guard ([`secret_required`]), for
-/// [`require_local_secret`] at start. None when not needed or not written yet.
+/// The launcher's secret for [`require_local_secret`] at start (`server::secret_if_required`),
+/// on every OS: any browser page can POST to or open a websocket on 127.0.0.1, so being on
+/// this PC vouches for nobody. None only before the launcher wrote it.
 pub fn secret_if_required() -> Option<String> {
-    let test_switch = std::env::var(REQUIRE_SECRET_ENV).is_ok_and(|v| v.trim() == "1");
-    guard_needed(std::env::consts::OS, test_switch, &crate::app_data_dir()).then(crate::local_secret).flatten()
-}
-
-/// `server::guard_needed`: [`secret_required`], or on Windows a sandbox the person allowed
-/// local servers (S3.13), read by `local_servers`' own file rule.
-#[allow(clippy::disallowed_methods)] // one small file
-pub fn guard_needed(os: &str, test_switch: bool, app_data: &std::path::Path) -> bool {
-    let text = std::fs::read_to_string(app_data.join("sandbox-local-servers.json")).unwrap_or_default();
-    let allowed = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["allowed"].as_array().map(|a| !a.is_empty())).unwrap_or(false);
-    secret_required(os, test_switch) || (os == "windows" && allowed)
+    crate::local_secret()
 }
 
 /// `server::REQUIRE_SECRET_PATH`: the UI port's switch for its own guard.
@@ -607,43 +585,6 @@ mod tests {
         let body = if body.is_null() { Bytes::new() } else { Bytes::from(body.to_string()) };
         let (status, Json(reply)) = call(State(Arc::clone(api)), Path(method.to_string()), headers, body).await;
         (status.as_u16(), reply)
-    }
-
-    #[test]
-    fn macos_requires_the_secret() {
-        assert!(secret_required("macos", false));
-    }
-
-    #[test]
-    fn windows_does_not_unless_the_test_switch_is_set() {
-        assert!(!secret_required("windows", false));
-        assert!(secret_required("windows", true));
-    }
-
-    #[test]
-    fn linux_follows_its_loopback_rule() {
-        assert_eq!(secret_required("linux", false), !LINUX_WALLS_CLOSE_LOOPBACK);
-        assert!(secret_required("linux", true));
-    }
-
-    fn local_servers_dir(name: &str, allowed: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("ducky-router-local-servers-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("sandbox-local-servers.json"), format!(r#"{{"v":1,"allowed":[{allowed}]}}"#)).unwrap();
-        dir
-    }
-
-    #[test]
-    fn windows_starts_guarded_when_a_sandbox_has_local_servers() {
-        assert!(guard_needed("windows", false, &local_servers_dir("on", r#""chat-1""#)));
-    }
-
-    #[test]
-    fn windows_without_an_allow_requires_nothing() {
-        let dir = local_servers_dir("off", "");
-        assert!(!guard_needed("windows", false, &dir));
-        assert!(!guard_needed("windows", false, &dir.join("missing")));
-        assert!(guard_needed("windows", true, &dir));
     }
 
     /// A one-shot UI port answering `status`; gives back the request it got.

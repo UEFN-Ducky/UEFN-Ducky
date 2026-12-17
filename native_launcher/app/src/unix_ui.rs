@@ -518,7 +518,7 @@ fn run_window(args: &[OsString]) -> Result<u8, String> {
     let dist = start::ui_dist(&anchor_exe(&launcher), &app_data).ok_or("no built UI beside the launcher")?;
     let wanted = server::port::pick_panel_port(&app_data).ui_port();
     let server = server::Server::bind_ui(wanted, dist, server::DEFAULT_HOLD, server::PORT_WAIT).map_err(|e| format!("UI port {wanted}: {e}"))?;
-    // macOS: walled programs reach local ports, so a call here without the secret gets 401.
+    // Every OS: a call here without the secret gets 401.
     if let Some(s) = server::secret_if_required() {
         server.require_secret(s)
     }
@@ -610,23 +610,6 @@ mod tests {
     fn the_adapter_runs_before_the_shim_and_feeds_it() {
         assert!(WRY_ADAPTER_JS.contains("window.ipc.postMessage") && WRY_ADAPTER_JS.contains("__duckyPost"));
         assert!(shim::SHIM_JS.contains("window.chrome && window.chrome.webview"));
-    }
-
-    #[test]
-    fn the_ui_server_requires_the_secret_where_it_must() {
-        let tmp = std::env::temp_dir().join(format!("ducky-unix-ui-guard-{}", std::process::id()));
-        std::fs::create_dir_all(&tmp).unwrap();
-        let list = tmp.join("sandbox-local-servers.json");
-        let _ = std::fs::remove_file(&list);
-        assert!(server::guard_needed("macos", false, &tmp));
-        assert!(!server::guard_needed("windows", false, &tmp));
-        assert!(server::guard_needed("windows", true, &tmp));
-        std::fs::write(&list, r#"{"v":1,"allowed":["chat-1"]}"#).unwrap();
-        assert!(server::guard_needed("windows", false, &tmp));
-        // Linux: its walls close loopback (server's LINUX_WALLS_CLOSE_LOOPBACK), so only the switch.
-        assert!(!server::guard_needed("linux", false, &tmp));
-        assert!(server::guard_needed("linux", true, &tmp));
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

@@ -566,41 +566,11 @@ pub const SECRET_PROTOCOL: &str = "ducky-secret.";
 /// shows up in its first test run instead of as a blank page.
 pub const REFUSED: &str = "unauthorized: this PC's callers send the x-ducky-local-secret header (websockets: the ducky-secret.<secret> protocol), read from <app data>/run/local_secret";
 
-/// Set to `1`, the guard is on whatever the OS (the test build, S9.6b). It only ever turns
-/// the guard on: there is no switch that turns it off.
-pub const REQUIRE_SECRET_ENV: &str = "DUCKY_REQUIRE_LOCAL_SECRET";
-
-/// `backend::sandbox::walls::linux::MXC_OWN_NETWORK_WITH_EGRESS` (S1.4): Linux walls get
-/// their own network, so walled programs can't reach this PC's loopback.
-/// ponytail: a copy, this crate can't link the backend; `backend::api::router` holds its own
-/// copy of the same rule, and a change to Linux walls changes both.
-const LINUX_WALLS_CLOSE_LOOPBACK: bool = true;
-
-/// Whether walled programs on `os` (`std::env::consts::OS`) can reach this port, so it
-/// must want the secret: macOS (S1.8: loopback stays open), Linux only if its walls left
-/// loopback open, Windows never (S1.6 closes it), any OS with `test_switch`.
-pub fn secret_required(os: &str, test_switch: bool) -> bool {
-    test_switch || os == "macos" || (os == "linux" && !LINUX_WALLS_CLOSE_LOOPBACK)
-}
-
-/// The secret [`Server::require_secret`] should want on this PC, or none ([`secret_required`]).
+/// The secret [`Server::require_secret`] wants, on every OS: any browser page can POST to
+/// or open a websocket on 127.0.0.1, and walled programs may reach local ports, so being
+/// on this PC vouches for nobody (`backend::api::router::secret_if_required`).
 pub fn secret_if_required() -> Option<String> {
-    let test_switch = std::env::var(REQUIRE_SECRET_ENV).is_ok_and(|v| v.trim() == "1");
-    guard_needed(std::env::consts::OS, test_switch, &app_data_dir()).then(|| local_secret().to_string())
-}
-
-/// [`secret_required`], or on Windows a sandbox the person allowed local servers (S3.13):
-/// its walled programs reach every local port from then on.
-pub fn guard_needed(os: &str, test_switch: bool, app_data: &Path) -> bool {
-    secret_required(os, test_switch) || (os == "windows" && local_servers_allowed(app_data))
-}
-
-/// `backend::sandbox::local_servers::any_allowed`, read by the same path rule: this crate
-/// can't see the backend. Missing or unreadable = none.
-/// ponytail: a copy of the file rule; a change to `local_servers.rs` changes it here too.
-pub fn local_servers_allowed(app_data: &Path) -> bool {
-    let text = std::fs::read_to_string(app_data.join("sandbox-local-servers.json")).unwrap_or_default();
-    serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v["allowed"].as_array().map(|a| !a.is_empty())).unwrap_or(false)
+    Some(local_secret().to_string())
 }
 
 /// `POST` here with the secret header turns this port's guard on for the rest of the run:
@@ -1249,28 +1219,9 @@ mod tests {
         assert_eq!(status(&server, &format!("/project-media/~{}/a.png", "0".repeat(32)), ""), 200);
     }
 
-    fn temp_app_data(name: &str, allowed: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ducky-local-servers-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("sandbox-local-servers.json"), format!(r#"{{"v":1,"allowed":[{allowed}]}}"#)).unwrap();
-        dir
-    }
-
     #[test]
-    fn windows_starts_guarded_when_a_sandbox_has_local_servers() {
-        let dir = temp_app_data("on", r#""chat-1""#);
-        assert!(guard_needed("windows", false, &dir));
-        assert!(guard_needed("macos", false, &dir));
-    }
-
-    #[test]
-    fn windows_without_an_allow_requires_nothing() {
-        let dir = temp_app_data("off", "");
-        assert!(!guard_needed("windows", false, &dir));
-        assert!(!guard_needed("windows", false, &dir.join("missing")));
-        std::fs::write(dir.join("sandbox-local-servers.json"), "not json").unwrap();
-        assert!(!guard_needed("windows", false, &dir));
-        assert!(guard_needed("windows", true, &dir));
+    fn every_os_requires_the_secret() {
+        assert_eq!(secret_if_required().as_deref(), Some(local_secret()));
     }
 
     /// The status code for `method path` with `extra` headers, Host 127.0.0.1.
@@ -1340,23 +1291,6 @@ mod tests {
         let raw = b"GET /ws HTTP/1.1\r\nSec-WebSocket-Protocol: chat, ducky-secret.ab12\r\n\r\n";
         assert_eq!(secret_protocol_echo(raw), "Sec-WebSocket-Protocol: ducky-secret.ab12\r\n");
         assert_eq!(secret_protocol_echo(b"GET /ws HTTP/1.1\r\nSec-WebSocket-Protocol: chat\r\n\r\n"), "");
-    }
-
-    #[test]
-    fn macos_requires_the_secret() {
-        assert!(secret_required("macos", false));
-    }
-
-    #[test]
-    fn windows_does_not_unless_the_test_switch_is_set() {
-        assert!(!secret_required("windows", false));
-        assert!(secret_required("windows", true));
-    }
-
-    #[test]
-    fn linux_follows_its_loopback_rule() {
-        assert_eq!(secret_required("linux", false), !LINUX_WALLS_CLOSE_LOOPBACK);
-        assert!(secret_required("linux", true));
     }
 
     #[test]

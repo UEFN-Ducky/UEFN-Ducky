@@ -656,9 +656,8 @@ async fn publish_mcp(origin: &str) {
 
 /// Serve until `stop` resolves; requests in flight finish first.
 pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send + 'static, calls: LauncherCalls) -> io::Result<()> {
-    // The local-secret guard, before any request can be answered: where walled programs can
-    // reach local ports, every call must carry the launcher's secret (`secret_if_required`
-    // decides per OS). Set once; never logged or handed to a child.
+    // The local-secret guard, before any request can be answered: every call must carry the
+    // launcher's secret, on every OS. Set once; never logged or handed to a child.
     if let Some(secret) = api::router::secret_if_required() {
         api::router::require_local_secret(secret);
     }
@@ -1045,15 +1044,5 @@ mod tests {
         // A normal stop: the programs end, then the letters are unmapped, even when the programs are slow.
         let exit = serve.find("sandbox::shutdown()").expect("the sandbox shuts down with the backend");
         assert!(listening < exit && exit < serve.find("spawn_blocking(sandbox::shut_down)").expect("the letters go anyway"));
-    }
-
-    #[test]
-    fn nothing_is_required_on_windows_without_the_switch() {
-        let dir = std::env::temp_dir().join(format!("ducky-guard-{}", api::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        assert!(!api::router::guard_needed("windows", false, &dir), "no switch, no allowed local server");
-        assert!(api::router::guard_needed("windows", true, &dir), "DUCKY_REQUIRE_LOCAL_SECRET=1");
-        assert!(api::router::guard_needed("macos", false, &dir), "macOS always");
-        let _ = std::fs::remove_dir_all(dir);
     }
 }
