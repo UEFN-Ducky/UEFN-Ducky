@@ -389,12 +389,14 @@ def collect_image_paths(conv: Conversation, project_root: str | None = None) -> 
             rels = [f.get("path") for f in att.get("frames") or [] if isinstance(f, dict)]
         else:
             continue
+        base = conv_dir.resolve()
         for rel in rels:
             rel = str(rel or "").strip()
             if not rel:
                 continue
             full = (conv_dir / rel).resolve()
-            if full.is_file():
+            # Only the chat's own files: a `..` path would hand any picture on the PC to the agent.
+            if full.is_relative_to(base) and full.is_file():
                 out.append(str(full))
     return out
 
@@ -1152,41 +1154,45 @@ def _run_coding_agent_message(
 
     run_ctx = build_run_context(conv, run_id=rid, model=(model or conv.model or ''), coding_agent=agent_id)
     from backend.agent.coding_agents.file_changes import TurnFileChanges
-
-    file_changes = TurnFileChanges(cwd, run_ctx, build_journal())
-    push = file_changes.wrap(push)
     from frontend.ui_web import steer
 
-    steer.bind_run(conv.id, push)
-    from frontend.ui_web.live_agent_runs import set_live_writer
-
-    # Native Edit/Write hits disk outside the writer pipeline. The watcher
-    # must pin those files to this duck, not "You".
-    set_live_writer(rid, run_ctx.as_writer())
-    mcp_path = write_uefn_mcp_config(conv_id=conv.id, settings=settings, identity=run_ctx,
-                                     uefn_env=_agent_host_env())
-    prompt_path = write_prompt_file(prompt_text, conv_id=conv.id)
-    env = launch_env(
-        prompt=prompt_text,
-        prompt_file=prompt_path,
-        system_prompt=system_prompt,
-        conv_id=conv.id,
-        project_root=project_root,
-        extra={**_thinking_env(agent_id, getattr(conv, "thinking_effort", "")),
-               "DUCKY_REQUESTED_MODE": mode,
-               **({"DUCKY_COMPACT_FIRST": "1"} if cold_compact else {}),
-               **_team_cache_env(agent_id, conv.id),
-               **_account_env(agent_id, conv.id)},
-        identity=run_ctx,
-    )
-    from backend.mcp_plugins.login_path import IS_POSIX
-
-    if IS_POSIX:
-        cli_path = linux_cli(agent_id, cli_path, env)
-    # The CLI is next: from here a quiet stream is the model or a tool, never a stuck setup.
-    stall.set_step("")
-
+    # Set up inside the try: a setup step that raised (a config write, launch_env) used to
+    # leave steer bound to a dead push, the MCP config on disk and no agent_stopped.
+    file_changes: Any = None
+    mcp_path: Path | None = None
+    prompt_path: Path | None = None
     try:
+        file_changes = TurnFileChanges(cwd, run_ctx, build_journal())
+        push = file_changes.wrap(push)
+        steer.bind_run(conv.id, push)
+        from frontend.ui_web.live_agent_runs import set_live_writer
+
+        # Native Edit/Write hits disk outside the writer pipeline. The watcher
+        # must pin those files to this duck, not "You".
+        set_live_writer(rid, run_ctx.as_writer())
+        mcp_path = write_uefn_mcp_config(conv_id=conv.id, settings=settings, identity=run_ctx,
+                                         uefn_env=_agent_host_env())
+        prompt_path = write_prompt_file(prompt_text, conv_id=conv.id)
+        env = launch_env(
+            prompt=prompt_text,
+            prompt_file=prompt_path,
+            system_prompt=system_prompt,
+            conv_id=conv.id,
+            project_root=project_root,
+            extra={**_thinking_env(agent_id, getattr(conv, "thinking_effort", "")),
+                   "DUCKY_REQUESTED_MODE": mode,
+                   **({"DUCKY_COMPACT_FIRST": "1"} if cold_compact else {}),
+                   **_team_cache_env(agent_id, conv.id),
+                   **_account_env(agent_id, conv.id)},
+            identity=run_ctx,
+        )
+        from backend.mcp_plugins.login_path import IS_POSIX
+
+        if IS_POSIX:
+            cli_path = linux_cli(agent_id, cli_path, env)
+        # The CLI is next: from here a quiet stream is the model or a tool, never a stuck setup.
+        stall.set_step("")
+
         launch_model = _normalize_launch_model(
             agent_id, (model or conv.model or "").strip()
         )
@@ -1258,8 +1264,11 @@ def _run_coding_agent_message(
         proc_exec.set_stop_requester(conv.id, None)
         ckpt.close()
         steer.end_run(conv.id)
-        file_changes.close("done" if "result" in locals() and getattr(result, "ok", False) else "error")
+        if file_changes is not None:
+            file_changes.close("done" if "result" in locals() and getattr(result, "ok", False) else "error")
         for path in (mcp_path, prompt_path):
+            if path is None:
+                continue
             try:
                 path.unlink(missing_ok=True)
             except OSError:

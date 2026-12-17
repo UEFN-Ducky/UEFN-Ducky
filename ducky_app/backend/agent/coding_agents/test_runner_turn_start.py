@@ -192,6 +192,42 @@ def test_a_turn_leaves_no_config_or_prompt_file_behind(turn, config_dir) -> None
     assert left == []
 
 
+def test_a_failed_setup_step_ends_the_turn_cleanly(turn, config_dir, monkeypatch) -> None:
+    # launch_env raising used to leave steer bound, the config on disk and no agent_stopped.
+    from frontend.ui_web import steer
+
+    run, _ = turn
+    ended: list = []
+    monkeypatch.setattr(steer, "end_run", lambda cid: ended.append(cid))
+
+    def broken(**_kw):
+        raise OSError("env broke")
+
+    monkeypatch.setattr(runner, "launch_env", broken)
+    pushed: list = []
+    out = run(push=pushed.append)
+    assert out["ok"] is False and "env broke" in out["error"]
+    assert ended == ["chat"]
+    assert any(e.get("type") == "agent_stopped" for e in pushed)
+    left = [p.name for p in config_dir.iterdir() if p.name.startswith(("uefn-mcp-", "ducky-prompt-"))]
+    assert left == []
+
+
+def test_attached_pictures_stay_inside_the_chat_folder(tmp_path, monkeypatch) -> None:
+    from frontend.ui_web.chats import store
+
+    monkeypatch.setattr(store, "get_conversations_dir", lambda _root=None: tmp_path / "convs")
+    (tmp_path / "convs" / "chat" / "attachments").mkdir(parents=True)
+    (tmp_path / "convs" / "chat" / "attachments" / "a.png").write_bytes(b"png")
+    (tmp_path / "secret.png").write_bytes(b"png")
+    conv = SimpleNamespace(id="chat", messages=[{"role": "user", "attachments": [
+        {"kind": "image", "path": "attachments/a.png"},
+        {"kind": "image", "path": "../../secret.png"},
+    ]}])
+    got = runner.collect_image_paths(conv, str(tmp_path))
+    assert [Path(p).name for p in got] == ["a.png"]
+
+
 @pytest.mark.parametrize("host", [False, True], ids=["app", "host"])
 def test_the_config_is_written_once(turn, monkeypatch, host) -> None:
     run, seen = turn
