@@ -60,6 +60,8 @@ def probe_stdio_mcp(command: str, args: list[str], timeout_sec: float = 15.0) ->
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             bufsize=0,
+            # A windowed Ducky has no console: an IDE's node / npx / python bridge would open one.
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except OSError as e:
         return False, f"spawn failed: {e}\nCommand: {cmd_line}"

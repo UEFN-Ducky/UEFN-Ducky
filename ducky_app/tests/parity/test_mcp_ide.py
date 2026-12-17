@@ -181,3 +181,20 @@ def test_the_probe_reads_a_stand_in_bridge(rust, tmp_path) -> None:
     assert probe_stdio_mcp(python, [str(script)]) == (True, "initialize OK")
     status, reply = rust.request("/__rs/mcp/ide_probe", {"command": python, "args": [str(script)]})
     assert status == 200 and reply == {"ok": True, "detail": "initialize OK"}
+
+
+def test_the_probe_opens_no_console_window(monkeypatch) -> None:
+    """Like Rust's probe_stdio: a windowed Ducky must not flash a console for the bridge."""
+    import subprocess
+
+    from frontend import stdio_probe
+
+    seen: dict = {}
+
+    def refuse(*args, **kwargs):
+        seen.update(kwargs)
+        raise OSError("stop here")
+
+    monkeypatch.setattr(stdio_probe.subprocess, "Popen", refuse)
+    assert stdio_probe.probe_stdio_mcp("npx", ["x"])[0] is False
+    assert seen["creationflags"] == getattr(subprocess, "CREATE_NO_WINDOW", 0)
