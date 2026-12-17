@@ -370,14 +370,18 @@ class PluginClientPool:
     def _clear_http_fail(self, plugin_id: str) -> None:
         self._failed_until.pop(plugin_id, None)
 
-    async def _ensure_session(self, conn: PluginConnection) -> OwnedSession:
+    async def _ensure_session(self, conn: PluginConnection, epic: dict[str, Any] | None = None) -> OwnedSession:
+        """``epic``: the probe the caller already made (call_tool), so one call probes once."""
         async with conn.lock:
             if self._closing or conn.retired:
                 raise RuntimeError("plugin pool is shutting down")
             from backend.mcp_plugins.epic import EPIC_MCP_SERVER_ID, probe_epic_mcp
 
             # Epic's MCP lives on UEFN's port or Unreal Editor's: follow the one the probe picked.
-            epic = await asyncio.to_thread(probe_epic_mcp) if conn.plugin_id == EPIC_MCP_SERVER_ID else {}
+            if conn.plugin_id != EPIC_MCP_SERVER_ID:
+                epic = {}
+            elif epic is None:
+                epic = await asyncio.to_thread(probe_epic_mcp)
             epic_url = str(epic.get("epic_mcp_url") or "")
             if (
                 conn.session is not None and conn.owner is not None and conn.owner.alive
@@ -730,6 +734,7 @@ class PluginClientPool:
 
         epic_call = plugin_id == EPIC_MCP_SERVER_ID
         epic_editor = ""
+        epic: dict[str, Any] | None = None
         if epic_call:
             # UEFN and Unreal Editor share Epic's MCP port: never send work to the wrong one.
             epic = await asyncio.to_thread(probe_epic_mcp)
@@ -742,7 +747,7 @@ class PluginClientPool:
         _mark_where("connect")
         try:
             conn = await self._get_or_create(plugin_id)
-            session = await self._ensure_session(conn)
+            session = await self._ensure_session(conn, epic)
             conn.last_used = time.time()  # before any await, so the idle sweep cannot close it now
         except Exception as e:
             detail = str(e).strip() or type(e).__name__
@@ -759,12 +764,15 @@ class PluginClientPool:
             catalog = await self._live_epic_catalog(session) if needs_toolset(args) else {}
             args = fill_toolset(catalog, args)
         uefn_call = epic_call and epic_editor != EDITOR_UNREAL
-        call_timeout = None if epic_call else _TOOL_TIMEOUT_SEC
-        if uefn_call:
+        call_timeout: float | None = _TOOL_TIMEOUT_SEC
+        if epic_call:
             from backend.bridge.call_limits import epic_call_limit
             from backend.mcp_plugins.epic import epic_tool_heavy
 
             deadline = epic_call_limit(epic_tool_heavy(original_name, args))
+            # UEFN: the deadline below (its work goes on, the agent hears why). Unreal Editor
+            # had none at all: a hung editor held the agent's call until Stop.
+            call_timeout = None if uefn_call else deadline
 
         def _watchdog():
             # Epic's MCP runs on UEFN's Slate thread: a Save prompt or message box
@@ -885,9 +893,11 @@ class PluginClientPool:
             retry, close = resolve(catalog, args)
             if retry is not None:
                 try:
-                    for step in expand_epic_call(original_name, retry):
-                        raw = await asyncio.wait_for(session.call_tool(original_name, step),
-                                                     timeout=deadline if uefn_call else _TOOL_TIMEOUT_SEC)
+                    # The retry waits on the same popups as the first try: the watchdog presses them.
+                    with _watchdog() as pressed_again:
+                        for step in expand_epic_call(original_name, retry):
+                            raw = await asyncio.wait_for(session.call_tool(original_name, step), timeout=deadline)
+                    pressed.extend(pressed_again)
                 except Exception:
                     self.invalidate_tools_cache()
                     await self._close_connection(conn)
