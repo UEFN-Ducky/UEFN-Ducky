@@ -11,16 +11,22 @@
 //! (`register_coding_agent`), Python, as the plugin API stays the same.
 
 pub mod agents;
-pub mod exec;
-pub mod file_changes;
 pub mod git_locks;
 pub mod mcp;
-pub mod pty;
-pub mod runner;
 pub mod session_refresh;
 pub mod shared;
-pub mod stall;
 pub mod tick_claim;
+
+// Not reached by production code: a coding turn runs in the plugin sidecar (turn/chat.rs),
+// and nothing outside this folder calls these (`shared` takes only `exec::Outcome`). They
+// answer the parity tests' `/__rs/cli/*` probes, as the reference the sidecar's behaviour is
+// checked against. Fix a bug in the sidecar path first; delete these once the parity suite
+// no longer needs them.
+pub mod exec;
+pub mod file_changes;
+pub mod pty;
+pub mod runner;
+pub mod stall;
 
 use std::collections::HashMap;
 use std::sync::Arc;

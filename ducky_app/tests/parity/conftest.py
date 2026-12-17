@@ -14,6 +14,24 @@ import pytest
 from . import dev_pins
 from .parity_harness import MIRROR, PythonBackend, RustBackend, backend_exe, check_same
 
+# Words of a skip that only means "no backend to compare with": not built, or its test
+# routes not mounted. CI sets DUCKY_PARITY_REQUIRED=1, where such a skip is a failure: about
+# 35 tests skipped silently without a built backend and CI stayed green. "does not serve X
+# yet" (a route not ported) stays a skip.
+_BACKEND_SKIP_WORDS = ("not built", "is not mounted")
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    report = outcome.get_result()
+    if os.environ.get("DUCKY_PARITY_REQUIRED") != "1" or not report.skipped:
+        return
+    reason = report.longrepr[-1] if isinstance(report.longrepr, tuple) else str(report.longrepr)
+    if any(word in str(reason) for word in _BACKEND_SKIP_WORDS):
+        report.outcome = "failed"
+        report.longrepr = f"DUCKY_PARITY_REQUIRED=1 turns this skip into a failure: {reason}"
+
 # Every backend these tests start leaves the app's `rust_mcp.json` alone (and its `/mcp`
 # tokenless); the MCP tests publish by route, in their own data folder.
 os.environ.setdefault("DUCKY_MCP_PUBLISH", "off")

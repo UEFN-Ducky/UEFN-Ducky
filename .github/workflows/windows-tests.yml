@@ -208,6 +208,8 @@ jobs:
       - name: pytest
         id: pytest
         continue-on-error: true
+        env:
+          DUCKY_PARITY_REQUIRED: "1" # a "backend not built" parity skip fails here
         run: python -m pytest ducky_app -q -n auto --junitxml="${{ runner.temp }}/pytest.xml"
 
       - name: pytest (failed tests, once more, alone)

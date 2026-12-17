@@ -144,6 +144,8 @@ jobs:
       # cache another test left in that process (prompts, lanes, link keys) changes Python's side.
       - name: pytest parity
         if: ${{ !cancelled() }}
+        env:
+          DUCKY_PARITY_REQUIRED: "1" # a "backend not built" skip fails here
         run: xvfb-run -a python -m pytest ducky_app/tests/parity -q -rfEs -n auto -p no:cacheprovider
 
       # CI has no UEFN: the Verse editor's grammar imports get empty stand-ins (as in windows-tests).

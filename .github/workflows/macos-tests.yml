@@ -131,6 +131,8 @@ jobs:
       # cache another test left in that process (prompts, lanes, link keys) changes Python's side.
       - name: pytest parity
         if: ${{ !cancelled() }}
+        env:
+          DUCKY_PARITY_REQUIRED: "1" # a "backend not built" skip fails here
         run: >-
           python -m pytest ducky_app/tests/parity -q -rfEs -n auto -p no:cacheprovider
           --timeout=120 --timeout-method=thread -o faulthandler_timeout=110

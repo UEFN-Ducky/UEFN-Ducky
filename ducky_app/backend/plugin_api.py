@@ -4,6 +4,11 @@ module behind a name as long as this table still points at it. Names load on fir
 importing this module pulls in nothing (some targets are platform-only).
 
 An entry ``name: (module, attr)`` re-exports ``module.attr``; ``attr`` None re-exports the module.
+
+Deprecated: the names starting with ``_`` (``_gateway``, ``_cache_put``, …) are private helpers
+that plugins came to import. They stay so those plugins keep working, but no new one is added
+(``backend/test_plugin_api_names.py`` fails on it): give the helper a public name here instead,
+and move plugins onto it.
 """
 
 from __future__ import annotations
