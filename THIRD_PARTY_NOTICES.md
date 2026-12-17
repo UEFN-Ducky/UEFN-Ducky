@@ -136,6 +136,16 @@ lands under `%LOCALAPPDATA%\UEFN-Ducky\tools\sandbox\`.
 - **License:** GPL with a bootloader exception permitting distribution of frozen apps
 - https://pyinstaller.org
 
+### mxc-sdk (sandbox walls) and the other Rust crates
+- **mxc-sdk 1.2.0** — Microsoft's sandbox SDK, compiled into Ducky-Backend and
+  `sandbox-exec`, with Ducky's three patches (`native_launcher/vendor/mxc-sdk/PATCH.md`).
+  **License:** MIT, Copyright (c) Microsoft Corporation (its `Cargo.toml` and every
+  source file's header; the published package has no separate licence file).
+  Source: https://github.com/microsoft/mxc
+- Every Rust crate in the launcher, the backend and `sandbox-exec` is listed with its
+  licence text in `THIRD_PARTY_RUST.txt` beside the app (written at build time by
+  `build/rust_notices.py` from `cargo metadata`).
+
 ### Python and Node dependencies
 - Runtime Python wheels are listed in `requirements.txt`; each is under its own
   license. Generate an exact inventory with `pip-licenses`.

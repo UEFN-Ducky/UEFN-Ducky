@@ -595,6 +595,17 @@ def build_backend(
     return cached
 
 
+def write_rust_notices(app_dir: Path) -> None:
+    """``THIRD_PARTY_RUST.txt`` beside the programs (``build/rust_notices.py``): every Rust
+    crate's licence text goes with every copy of the app. Cargo can't list them: the build stops."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import rust_notices
+
+    rust_notices.write(app_dir)
+
+
 def place_backend(backend: Path | None, app_dir: Path) -> Path:
     """Copy ``Ducky-Backend`` into ``app_dir`` (beside ``UEFN-Ducky``), executable."""
     if backend is None or not backend.is_file():
@@ -788,6 +799,7 @@ def main_linux(args: argparse.Namespace) -> int:
     shutil.copy2(launcher, out / LINUX_LAUNCHER)
     (out / LINUX_LAUNCHER).chmod(0o755)
     place_backend(backend, out)
+    write_rust_notices(out)
     shutil.rmtree(dist_stage, ignore_errors=True)
 
     missing = missing_linux_files(out, app_name, bridge_name)
@@ -914,6 +926,7 @@ def main_macos(args: argparse.Namespace, run=subprocess.run) -> int:
     shutil.move(str(dist_stage / MAC_APP), str(out))  # a move keeps the bundle's symlinks
     shutil.rmtree(dist_stage, ignore_errors=True)
     place_backend(backend, out / "Contents" / "MacOS")
+    write_rust_notices(out / "Contents" / "Resources")
 
     missing = missing_macos_files(out, app_name, bridge_name)
     if missing:
@@ -1162,6 +1175,11 @@ def main() -> int:
         place_launcher(launcher_exe, wrote, f"{exe_stem}.exe")
     except OSError as exc:
         print(f"ERROR: could not copy {LAUNCHER_EXE} / {BACKEND_EXE} into {wrote} ({exc})", file=sys.stderr)
+        return 1
+    try:
+        write_rust_notices(wrote)
+    except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+        print(f"ERROR: could not write the Rust licence notices into {wrote} ({exc})", file=sys.stderr)
         return 1
 
     host = wrote / HOST_DIR

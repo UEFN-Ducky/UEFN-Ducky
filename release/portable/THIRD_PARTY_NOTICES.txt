@@ -2,14 +2,41 @@ Third-party notices — UEFN Ducky (Windows bundle)
 =================================================
 
 This archive may contain UEFN-Ducky.exe and text files. The application is built from
-open-source and commercially licensed components. Replace this file with a complete
-inventory for your shipping product.
-
-Typical components in a PyInstaller-frozen build (non-exhaustive):
+open-source and commercially licensed components.
 
 - Python standard library and runtime (PSF License; https://docs.python.org/3/license.html)
 - PyInstaller bootloader and bundling (GPL with exception; https://pyinstaller.org)
 - Transitive wheels from requirements.txt (each under its own license; run pip-licenses or similar for an exact list)
+- The web UI's npm packages: listed in ducky_app/frontend/ui_web/web/package-lock.json, each
+  under its own license.
+- Every Rust crate in UEFN-Ducky's launcher, Ducky-Backend and sandbox-exec, with its licence
+  text: THIRD_PARTY_RUST.txt beside the application (written at build time).
+
+mxc-sdk
+-------
+
+Microsoft's sandbox SDK 1.2.0, compiled into Ducky-Backend and sandbox-exec with three
+small patches (sandbox-escape fixes). Source: https://github.com/microsoft/mxc
+
+MIT License
+
+Copyright (c) Microsoft Corporation.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this
+software and associated documentation files (the "Software"), to deal in the Software
+without restriction, including without limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons
+to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or
+substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE
+FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 
 FFmpeg
 ------
