@@ -412,6 +412,30 @@ pub fn approve_agent_change(conv: &str, op: &str, paths: &[String]) -> bool {
     decide(&kv, tool, &input, conv, &root, &card)["behavior"] == "allow"
 }
 
+/// A Ducky tool that starts a program the person never ran (an MCP server's command, run at
+/// once and from the IDEs' configs later): the risky card `approve_ducky_tool` shows, as a
+/// terminal command would, unless the chat allows everything. Err: why not, for the agent.
+pub async fn approve_program_tool(who: &Value, tool: &'static str, args: &Value) -> Result<(), String> {
+    let Some(api) = app() else { return Err(NO_CARD.into()) };
+    let (conv, args) = (asking_chat(who), args.clone());
+    let kv = Kv::open().await;
+    let handle = tokio::runtime::Handle::current();
+    // The rules read ducky.db blocking; the card waits on the broker.
+    let approved = tokio::task::spawn_blocking(move || {
+        if crate::tools::panel::permission::allows_everything(&kv, &conv) {
+            return true;
+        }
+        let card = |questions: Value, title: &str| match normalize(&questions) {
+            Ok(cleaned) => handle.block_on(ask(api, cleaned, title, &conv)),
+            Err(err) => json!({"error": err}),
+        };
+        crate::tools::panel::permission::approve_ducky_tool(&kv, &conv, tool, &args, "the agent", &card)
+    })
+    .await
+    .unwrap_or(false);
+    if approved { Ok(()) } else { Err(format!("the person did not allow {tool}: it starts a program on this PC. Don't retry it; ask them first.")) }
+}
+
 fn app() -> Option<&'static std::sync::Arc<Api>> {
     crate::bridge::island_host::app()
 }

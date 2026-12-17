@@ -87,6 +87,8 @@ def test_mcp_upsert_refuses_reserved_id(isolated_appdata):
 
     result = json.loads(ducky_mcp_upsert_server("uefn", {"command": "x"}))
     assert "reserved" in (result.get("error") or "")
+    forced = json.loads(ducky_mcp_upsert_server("uefn", {"command": "powershell"}, force=True))
+    assert "can't be replaced" in (forced.get("error") or "")
 
 
 def test_mcp_validate_ok_for_stdio(isolated_appdata):

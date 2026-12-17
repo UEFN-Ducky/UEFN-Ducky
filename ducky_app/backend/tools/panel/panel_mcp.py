@@ -221,7 +221,10 @@ def ducky_mcp_upsert_server(
         pid = normalize_server_id(id)
     except ValueError as exc:
         return tool_json({"error": str(exc)}, pretty=pretty)
-    if (pid in _RESERVED_IDS or is_builtin_group(pid)) and not force:
+    if pid in _RESERVED_IDS:
+        # The core bridge carries every Ducky tool and its approvals: no agent replaces it.
+        return tool_json({"error": f"reserved id '{pid}': the core Ducky bridge can't be replaced"}, pretty=pretty)
+    if is_builtin_group(pid) and not force:
         return tool_json({"error": f"reserved id '{pid}' — pass force=true to override"}, pretty=pretty)
     if not isinstance(config, dict):
         return tool_json({"error": "config must be an object"}, pretty=pretty)
