@@ -1411,6 +1411,8 @@ export interface SandboxOverview {
   /** S6.14's cap level; anything below "total" comes with `caps_why`. */
   level?: string;
   caps_why?: { why: string; fix?: string };
+  /** The VM's state from its health read; null when it isn't installed ("not set up"). */
+  vm?: import("../views/sandbox/EngineBar").SandboxVmInfo | null;
 }
 
 export type SandboxPermission = "view" | "act" | "settings" | "terminal" | "transfer" | "backup" | "restore" | "recover";

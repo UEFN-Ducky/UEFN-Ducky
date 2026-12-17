@@ -31,6 +31,11 @@ describe("EngineBar", () => {
     expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
   });
 
+  it("reads the overview's own vm: running with two containers, no machine size", () => {
+    render(<EngineBar overview={{ os: "windows", vm: { state: "running", running: ["uiweb-1", "web-1"] } }} actions={{}} />);
+    expect(screen.getByTestId("vm-state").textContent).toBe("running · 2 containers");
+  });
+
   it("Stop names what it stops", async () => {
     const stop = vi.fn().mockResolvedValue({ ok: true, generation: 2 });
     render(<EngineBar overview={overview({ running: ["web-1", "db-1"] })} actions={{ stop }} />);

@@ -1502,7 +1502,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
       data-layout={layout}>
       <PageBoundary name="The engine bar">
         <Suspense fallback={null}>
-          <EngineBar overview={overview ? { os: overview.os } : null} captureFocus={captureFocusReturn} checks={checkApi}
+          <EngineBar overview={overview ? { os: overview.os, vm: overview.vm } : null} captureFocus={captureFocusReturn} checks={checkApi}
             actions={{
               removeVm: () => unwrap(panelCall("sandbox_vm_remove")),
               turnOnWsl: () => unwrap(panelCall("walls_enable_wsl")),

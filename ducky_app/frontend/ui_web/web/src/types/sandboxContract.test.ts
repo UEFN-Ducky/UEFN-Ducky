@@ -176,6 +176,20 @@ describe("sandbox method list", () => {
   });
 });
 
+describe("the keys the view reads", () => {
+  it("sandbox_rows sends conv_id and sandbox_overview sends vm, and the view reads those", () => {
+    const rowsRs = read("../../../../../../native_launcher/crates/backend/src/sandbox/rows.rs");
+    const overviewRs = read("../../../../../../native_launcher/crates/backend/src/sandbox/overview.rs");
+    const view = read("../views/SandboxView.tsx");
+    // owner_chat alone grouped every row under the open chat (S9.23 rerun 5).
+    expect(rowsRs).toMatch(/"conv_id": r\.owner_chat/);
+    expect(view).toMatch(/\.conv_id\b/);
+    // Without vm the bar said "not set up" while the VM ran.
+    expect(overviewRs).toMatch(/\("vm"\.to_string\(\), vm_info\(/);
+    expect(view).toMatch(/vm: overview\.vm/);
+  });
+});
+
 describe("old, new, stale and refused replies", () => {
   it("a reply with no version is version 1; an unknown version is refused", () => {
     expect(sandboxReplyState({ ok: true, generation: 7, items: [], next_cursor: null }, 7)).toBe("ok");

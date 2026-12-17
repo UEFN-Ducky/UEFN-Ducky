@@ -15,6 +15,7 @@ use serde_json::{json, Map, Value};
 use super::inventory::{engine_word, system_clock, Clock, Inventory, Row};
 use super::paths;
 use super::rows::{chat_rows, merge_apps};
+use super::vm::EngineState;
 
 pub fn overview(inv: &Inventory) -> Value {
     let snaps = inv.snapshots();
@@ -22,8 +23,9 @@ pub fn overview(inv: &Inventory) -> Value {
     for s in &snaps {
         counts.insert(s.kind.clone(), if s.known { json!(s.rows.len()) } else { Value::Null });
     }
-    let apps = snaps.iter().find(|s| s.kind == "service");
-    let apps = match apps {
+    let service = snaps.iter().find(|s| s.kind == "service");
+    let running: Vec<String> = service.filter(|s| s.live).map(|s| s.rows.iter().filter(|r| r.state == "running").map(|r| r.name.clone()).collect()).unwrap_or_default();
+    let apps = match service {
         Some(s) if s.known => {
             let running = if s.live { s.rows.iter().filter(|r| r.state == "running").count() } else { 0 };
             json!({"total": s.rows.len(), "running": running, "saved": if s.live { 0 } else { s.rows.len() }})
@@ -51,11 +53,26 @@ pub fn overview(inv: &Inventory) -> Value {
         ("engine".to_string(), json!(engine)),
         ("counts".to_string(), Value::Object(counts)),
         ("apps".to_string(), apps),
+        ("vm".to_string(), vm_info(&inv.engine(), running)),
         ("stale".to_string(), json!(snaps.iter().any(|s| s.stale))),
         ("last_seen_ms".to_string(), json!(snaps.iter().filter_map(|s| s.last_seen_ms).min())),
         ("live".to_string(), json!(!snaps.is_empty() && snaps.iter().all(|s| s.live))),
     ]);
     Value::Object(out)
+}
+
+/// The tab's `vm` (EngineBar's `SandboxVmInfo`) from the engine's health read, which never
+/// starts it; null ("not set up") only when it isn't installed. Without it a running VM read
+/// "not set up" (S9.23 rerun 5).
+// ponytail: no machine_mb here, reading the disk image's size is the VM owner's figure.
+fn vm_info(state: &EngineState, running: Vec<String>) -> Value {
+    match state {
+        EngineState::Absent => Value::Null,
+        EngineState::Ready => json!({"state": "running", "running": running}),
+        EngineState::Starting => json!({"state": "starting", "running": running}),
+        EngineState::Refused { reason, fix } => json!({"state": "unavailable", "reason": reason, "fix": fix}),
+        _ => json!({"state": "stopped"}),
+    }
 }
 
 /// [`overview`]'s `apps` with this PC's running sandbox apps added: the `app` rows
@@ -545,11 +562,15 @@ mod tests {
         let out = overview(&inv);
         assert_eq!(out["apps"], json!({"total": 5, "running": 5, "saved": 0}));
         assert_eq!(out["counts"]["service"], 5);
+        assert_eq!(out["vm"]["state"], "running");
+        assert_eq!(out["vm"]["running"].as_array().map(Vec::len), Some(5));
         inv.set_engine(EngineState::Sleeping);
         *probe.engine.lock().unwrap() = EngineState::Sleeping;
         let out = overview(&inv);
         assert_eq!(out["apps"], json!({"total": 5, "running": 0, "saved": 5}));
         assert_eq!(out["engine"], "sleeping");
         assert_eq!(out["stale"], true);
+        assert_eq!(out["vm"], json!({"state": "stopped"}));
+        assert!(vm_info(&EngineState::Absent, Vec::new()).is_null(), "only an absent VM is not set up");
     }
 }

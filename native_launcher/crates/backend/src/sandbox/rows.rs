@@ -129,7 +129,9 @@ pub fn rows_with(inv: Option<&Inventory>, native: Vec<Snapshot>, cursor: &str, l
             // Native rows have no engine buttons; Details (`sandbox_inspect`) reads them.
             let acts = if native { Vec::new() } else { actions(s, &r.state) };
             let mut item = json!({
-                "id": r.id, "kind": r.kind, "name": r.name, "owner_chat": r.owner_chat,
+                // The view reads `conv_id`; `owner_chat` alone grouped every row under the
+                // open chat and lost Logs of another chat's container (S9.23 rerun 5).
+                "id": r.id, "kind": r.kind, "name": r.name, "owner_chat": r.owner_chat, "conv_id": r.owner_chat,
                 "state": state, "engine_state": r.state, "detail": r.detail,
                 "stale": s.stale, "last_seen_ms": s.last_seen_ms, "actions": acts,
             });
@@ -570,6 +572,7 @@ mod tests {
         let app = &apps["items"][0];
         assert_eq!(apps["items"].as_array().unwrap().len(), 1);
         assert_eq!((&app["kind"], &app["state"], &app["owner_chat"]), (&json!("app"), &json!("running"), &json!("chat-a")));
+        assert_eq!(app["conv_id"], "chat-a", "the view groups and opens rows by conv_id");
         assert_eq!((&app["memory_mb"], &app["walls"]), (&json!(61.5), &json!("native")));
         assert_eq!(app["actions"], json!([]), "no engine buttons on a native row");
         assert_eq!(rows_with(None, native(), "", 10, "sandbox")["items"][0]["walls"], "native");
