@@ -138,7 +138,13 @@ pub fn vm_still_coming(answer: &Value) -> bool {
 pub fn bring_up_vm(mut start: impl FnMut() -> Result<Value, String>, limit: Duration, pause: Duration) -> Result<(), String> {
     let deadline = Instant::now() + limit;
     loop {
-        let answer = start().map_err(|e| format!("sandbox_vm_start: {e}"))?;
+        let answer = match start() {
+            Ok(answer) => answer,
+            // The 30 s route limit can also come back as the call's error (`panel_call` on an
+            // HTTP error status): the set-up goes on, so it is "still coming", as the Ok form.
+            Err(e) if e.contains("timed out after ") => json!({"ok": false, "error": e[e.find("timed out after ").unwrap_or(0)..]}),
+            Err(e) => return Err(format!("sandbox_vm_start: {e}")),
+        };
         if answer["ok"] == true {
             return Ok(());
         }
@@ -214,6 +220,12 @@ fn the_vm_comes_up_or_says_why() {
     assert!(answers.is_empty(), "asked again after the cut call");
     assert!(bring_up_vm(|| Ok(cut.clone()), no_wait, no_wait).unwrap_err().ends_with("timed out after 30000 ms"));
     assert!(!vm_still_coming(&json!({"ok": false, "code": "unsupported", "error": "This PC needs WSL"})));
+    // The same cut as the call's error (S9.26): asked again, not given up.
+    let mut answers: Vec<Result<Value, String>> = vec![Ok(json!({"ok": true})), Err("HTTP 504: timed out after 30000 ms".into())];
+    assert_eq!(bring_up_vm(|| answers.pop().unwrap(), VM_UP, no_wait), Ok(()));
+    assert!(answers.is_empty(), "asked again after the cut call");
+    let why = bring_up_vm(|| Err("HTTP 504: timed out after 30000 ms".into()), no_wait, no_wait).unwrap_err();
+    assert!(why.ends_with("timed out after 30000 ms"), "past the limit it fails with its words: {why}");
 }
 
 /// A transport error in words (as `walls_live`'s `why`). A read that ran out of time is
