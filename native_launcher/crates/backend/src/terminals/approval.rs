@@ -57,13 +57,21 @@ static CHAIN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(;|&&|\|\||\||`|\$
 /// command the rule never named. Closed quotes stay (a commit message).
 static PLAIN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^[A-Za-z0-9 \t._/\\:=@+,'"-]*$"#).expect("plain pattern"));
 
-/// Flags that run the text after them as code (`python -c`, `node -e`, `powershell
-/// -Command`, `cmd /c`): one approval would allow every script.
-const INLINE_SCRIPT: [&str; 9] = ["-c", "-e", "--eval", "-command", "-encodedcommand", "-ec", "-enc", "/c", "/k"];
+/// Flags that run the text after them as code (`python -c`, `node -e`): one approval would
+/// allow every script. Exact case, and never after `git`: `git -C <folder>` and
+/// `git -c <key=value>` are a folder and a setting.
+const INLINE_SCRIPT: [&str; 3] = ["-c", "-e", "--eval"];
+/// The same for PowerShell (`-Command`, `-EncodedCommand`) and cmd (`/c`, `/k`), in any case.
+const INLINE_SCRIPT_ANY_CASE: [&str; 6] = ["-command", "-encodedcommand", "-ec", "-enc", "/c", "/k"];
+
+fn inline_script(words: &[String]) -> bool {
+    let git = words.first().is_some_and(|w| matches!(basename(w).to_lowercase().as_str(), "git" | "git.exe"));
+    words.iter().any(|w| (!git && INLINE_SCRIPT.contains(&w.as_str())) || INLINE_SCRIPT_ANY_CASE.contains(&w.to_lowercase().as_str()))
+}
 
 /// Not plain, an unclosed quote, or an inline script: never remembered.
 fn never_remembered(cmd: &str) -> bool {
-    !PLAIN.is_match(cmd) || words_non_posix(cmd).is_none_or(|words| words.iter().any(|w| INLINE_SCRIPT.contains(&w.to_lowercase().as_str())))
+    !PLAIN.is_match(cmd) || words_non_posix(cmd).is_none_or(|words| inline_script(&words))
 }
 
 pub const RULE_PREFIX: &str = "Terminal:";

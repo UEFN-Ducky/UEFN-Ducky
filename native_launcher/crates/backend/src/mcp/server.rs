@@ -67,17 +67,23 @@ pub fn open_run(identity: Value) -> (String, String) {
     let run = format!("r-{}", crate::api::uuid4().replace('-', ""));
     let token = crate::api::uuid4();
     let mut runs = lock(&RUNS);
-    if runs.len() >= RUNS_MAX {
-        // ponytail: a run nobody closed is dropped after a day; close_run per run ends it sooner.
-        runs.retain(|_, (_, _, opened)| opened.elapsed() < RUN_KEEP);
-        // A busy day opens more than that: the oldest go, so the table stays bounded.
-        while runs.len() >= RUNS_MAX {
-            let Some(oldest) = runs.iter().min_by_key(|(_, (_, _, opened))| *opened).map(|(id, _)| id.clone()) else { break };
-            runs.remove(&oldest);
-        }
-    }
+    make_room(&mut runs, RUNS_MAX);
     runs.insert(run.clone(), (token.clone(), identity, Instant::now()));
     (run, token)
+}
+
+/// Room for one more run in a table kept under `max`.
+fn make_room(runs: &mut HashMap<String, (String, Value, Instant)>, max: usize) {
+    if runs.len() < max {
+        return;
+    }
+    // ponytail: a run nobody closed is dropped after a day; close_run per run ends it sooner.
+    runs.retain(|_, (_, _, opened)| opened.elapsed() < RUN_KEEP);
+    // A busy day opens more than that: the oldest go, so the table stays bounded.
+    while runs.len() >= max {
+        let Some(oldest) = runs.iter().min_by_key(|(_, (_, _, opened))| *opened).map(|(id, _)| id.clone()) else { break };
+        runs.remove(&oldest);
+    }
 }
 
 /// `/mcp` is served and published in this process: a run can be given its HTTP address.
@@ -1007,12 +1013,14 @@ mod tests {
     #[test]
     fn tokens_compare_whole_and_the_run_table_stays_bounded() {
         assert!(same("abc", "abc") && !same("abd", "abc") && !same("ab", "abc") && !same("", "abc"));
-        let opened: Vec<String> = (0..RUNS_MAX + 40).map(|n| open_run(json!({"run_id": format!("bound-{n}")})).0).collect();
-        assert!(lock(&RUNS).len() <= RUNS_MAX, "{} runs kept", lock(&RUNS).len());
-        assert!(lock(&RUNS).contains_key(opened.last().unwrap()), "the newest stays");
-        for run in opened {
-            close_run(&run);
+        // A table of its own: filling the shared one pushed out the runs of tests running beside it.
+        let mut runs = HashMap::new();
+        for n in 0..40 {
+            make_room(&mut runs, 16);
+            runs.insert(format!("bound-{n}"), (String::new(), json!({}), Instant::now()));
         }
+        assert!(runs.len() <= 16, "{} runs kept", runs.len());
+        assert!(runs.contains_key("bound-39"), "the newest stays");
     }
 
     #[test]

@@ -1117,6 +1117,10 @@ mod tests {
         let start = code.find(gate).unwrap();
         let end = start + code[start..].find("routes = routes.merge(tests.route_layer(axum::middleware::from_fn(test_route_guard)));").expect("guarded");
         for (at, _) in code.match_indices("\"/__rs/") {
+            // `/__rs/health` is the launcher's own liveness check: it is in every build.
+            if code[at..].starts_with("\"/__rs/health\"") {
+                continue;
+            }
             assert!(start < at && at < end, "a /__rs/ route outside the parity block at byte {at}");
         }
         let manifest = include_str!("../Cargo.toml");

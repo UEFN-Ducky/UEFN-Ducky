@@ -90,8 +90,11 @@ _CHAIN_RE = re.compile(r"(;|&&|\|\||\||`|\$\(|>|<|\n)")
 # A remembered rule names plain words only: a single ``&``, PowerShell's ``(...)``,
 # ``@(...)``, ``{...}``, ``$x=``, cmd's ``%VAR%`` or ``!`` can each start a second command.
 _PLAIN_RE = re.compile(r"""[A-Za-z0-9 \t._/\\:=@+,'"-]*""")
-# Flags that run the text after them as code: one approval would allow every script.
-_INLINE_SCRIPT = frozenset({"-c", "-e", "--eval", "-command", "-encodedcommand", "-ec", "-enc", "/c", "/k"})
+# Flags that run the text after them as code: one approval would allow every script. Exact
+# case and never after git (``git -C <folder>``, ``git -c <key=value>``); PowerShell and cmd
+# flags in any case (``approval.rs`` ``inline_script``).
+_INLINE_SCRIPT = frozenset({"-c", "-e", "--eval"})
+_INLINE_SCRIPT_ANY_CASE = frozenset({"-command", "-encodedcommand", "-ec", "-enc", "/c", "/k"})
 
 
 def _never_remembered(command: str) -> bool:
@@ -102,7 +105,9 @@ def _never_remembered(command: str) -> bool:
         words = shlex.split(command, posix=False)
     except ValueError:
         return True
-    return any(word.lower() in _INLINE_SCRIPT for word in words)
+    first = os.path.basename(words[0].replace("\\", "/")).lower() if words else ""
+    git = first in ("git", "git.exe")
+    return any((not git and word in _INLINE_SCRIPT) or word.lower() in _INLINE_SCRIPT_ANY_CASE for word in words)
 
 
 def _conv_id() -> str:

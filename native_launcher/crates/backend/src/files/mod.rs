@@ -333,7 +333,10 @@ mod tests {
 
     /// The one sanctioned writer, and the template, generated-media and chat-attachment
     /// stores, which write only their own files in app data, never a project file.
-    const SANCTIONED: [&str; 4] = ["files/writer.rs", "files/verse_templates.rs", "files/generated_media.rs", "files/media.rs"];
+    // paths.rs writes only Ducky's own list of files the person opened (in App Data), never a
+    // project file.
+    const SANCTIONED: [&str; 5] =
+        ["files/writer.rs", "files/verse_templates.rs", "files/generated_media.rs", "files/media.rs", "files/paths.rs"];
 
     fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap().flatten() {
