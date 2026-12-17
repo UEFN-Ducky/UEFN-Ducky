@@ -26,7 +26,10 @@ def _run_urc(urc_exe: Path, project_root: Path, args: list[str], timeout: float 
     }
     if sys.platform == "win32":
         kwargs["creationflags"] = _CREATE_NO_WINDOW
-    proc = subprocess.run(cmd, **kwargs)  # type: ignore[arg-type]
+    try:
+        proc = subprocess.run(cmd, **kwargs)  # type: ignore[arg-type]
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"urc {' '.join(args[:2])} did not answer in {timeout:.0f}s") from exc
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()
         _LOG.error("urc command failed: %s (exit %s): %s", " ".join(args), proc.returncode, err)
@@ -108,12 +111,17 @@ class UrcCliService:
         }
 
     def commit(self, message: str = "") -> dict[str, Any]:
+        # URC CLI v1's CheckIn trigger takes no description: URC asks for it in its own
+        # check-in window. Never echo ``message`` back as if it were used.
         _run_urc(
             self._exe(),
             self._root(),
             ["trigger", "--command", "CheckIn", "--json"],
         )
-        return {"ok": True, "message": message or "CheckIn triggered"}
+        note = "CheckIn triggered: enter the description in URC's check-in window."
+        if message.strip():
+            note += " (URC v1 can't take the message from here.)"
+        return {"ok": True, "message": note}
 
     def push(self) -> dict[str, Any]:
         return {"ok": False, "error": "Push not available via URC CLI v1 in this project"}

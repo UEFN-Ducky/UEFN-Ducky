@@ -196,8 +196,8 @@ class VerseEditorApi:
             return {"ok": False, "error": "No project root set"}
         rel = relative_path.strip().replace("\\", "/").lstrip("/")
         key = rel.lower()
-        abs_path = Path(root) / rel
-        if not abs_path.is_file():
+        abs_path = (Path(root) / rel).resolve()
+        if not abs_path.is_relative_to(Path(root).resolve()) or not abs_path.is_file():
             return {"ok": False, "error": "File not found"}
         cache = load(root)
         result = {
@@ -380,7 +380,7 @@ class VerseEditorApi:
         try:
             status = svc.get_status()
             return {**cfg, **status}
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:  # urc failed, timed out or answered badly
             return {**cfg, "error": str(exc), "staged_count": 0, "unstaged_count": 0}
 
     def urc_commit(self, message: str = "", project_root: str | None = None) -> dict[str, Any]:

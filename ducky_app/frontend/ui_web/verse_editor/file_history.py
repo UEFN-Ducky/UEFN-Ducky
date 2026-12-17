@@ -84,7 +84,11 @@ def _entries_dir(relative_path: str, project_root: str | None = None) -> Path:
     rel = _norm_path(relative_path)
     if not rel:
         raise ValueError("relative_path is required")
-    d = _history_root(project_root) / Path(rel)
+    root = _history_root(project_root).resolve()
+    # ".." or an absolute C:/... would put history files anywhere on the PC.
+    d = (root / Path(rel)).resolve()
+    if d == root or not d.is_relative_to(root):
+        raise ValueError(f"relative_path must stay inside the project: {relative_path!r}")
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -345,6 +349,8 @@ def read_entry(relative_path: str, entry_id: str, project_root: str | None = Non
     eid = (entry_id or "").strip()
     if not eid:
         raise ValueError("entry_id is required")
+    if not eid.isdigit():  # ids are millisecond stamps (_entry_id); never a path
+        raise ValueError(f"History entry not found: {eid}")
     if _use_db():
         text = _repo().content(_project_id(project_root), rel, eid)
         if text is None:

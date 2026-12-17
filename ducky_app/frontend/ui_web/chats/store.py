@@ -12,12 +12,24 @@ _migrate_lock_guard = threading.Lock()
 _migrate_locks: dict[str, threading.Lock] = {}
 _conv_lock_guard = threading.Lock()
 _conv_locks: dict[str, threading.RLock] = {}
+# Every load → change → save of a project's folder list runs under this: save_folders
+# replaces the whole list, so two unlocked edits (an agent's ducky_create_folder during the
+# person's drag) lost one side's change. Re-entrant: load_folders may save on its own.
+# ponytail: one lock for every project's folders; per project if it ever contends.
+FOLDERS_LOCK = threading.RLock()
 
 
 def release_conversation_lock(conv_id: str) -> None:
-    """Drop the per-conv lock after delete so the dict does not grow forever."""
+    """Drop the per-conv lock after delete so the dict does not grow forever. Not while
+    another thread holds it: a later caller would get a fresh lock and run beside it."""
     with _conv_lock_guard:
-        _conv_locks.pop(conv_id, None)
+        lock = _conv_locks.get(conv_id)
+        if lock is None or not lock.acquire(blocking=False):
+            return
+        try:
+            _conv_locks.pop(conv_id, None)
+        finally:
+            lock.release()
 
 
 def _conversation_lock(conv_id: str) -> threading.RLock:

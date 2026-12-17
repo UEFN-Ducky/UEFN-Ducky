@@ -95,3 +95,33 @@ def test_record_agent_write_is_a_deprecated_shim(root: str) -> None:
         file_history.record_agent_write(REL, BEFORE, AFTER, project_root=root)
     newest = file_history.list_entries(REL, project_root=root)[0]
     assert newest["source"] == "agent" and newest["run_id"] == ""
+
+
+@pytest.mark.parametrize("rel", ["../../outside.verse", "C:/Windows/evil.verse", "/etc/evil.verse"])
+def test_history_paths_never_leave_the_project_history_folder(root: str, rel: str) -> None:
+    with pytest.raises(ValueError, match="inside the project"):
+        file_history._entries_dir(rel, root)  # noqa: SLF001
+
+
+def test_an_entry_id_is_only_digits(root: str) -> None:
+    with pytest.raises(ValueError, match="not found"):
+        file_history.read_entry(REL, "../../secret", project_root=root)
+
+
+def test_urc_commit_says_its_message_is_not_passed_and_a_hang_is_an_error(monkeypatch) -> None:
+    import subprocess
+
+    from frontend.ui_web.verse_editor.urc import cli_service
+
+    svc = cli_service.UrcCliService()
+    svc._urc_path, svc._project_root = "urc.exe", "C:/island"  # noqa: SLF001
+    monkeypatch.setattr(cli_service, "_run_urc", lambda *a, **k: "")
+    out = svc.commit("Fix the doors")
+    assert out["ok"] and "Fix the doors" not in out["message"] and "can't take the message" in out["message"]
+
+    def hang(*_a, **_k):
+        raise subprocess.TimeoutExpired("urc", 1)
+
+    monkeypatch.setattr(cli_service.subprocess, "run", hang)
+    with pytest.raises(RuntimeError, match="did not answer"):
+        cli_service._run_urc(cli_service.Path("urc.exe"), cli_service.Path("."), ["project", "status"], timeout=1)  # noqa: SLF001

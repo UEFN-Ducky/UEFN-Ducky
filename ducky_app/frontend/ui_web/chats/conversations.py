@@ -912,17 +912,25 @@ def retitle_if_unchanged(
 
 
 def rename_conversation(conv_id: str, title: str, project_root: str | None = None) -> None:
-    conv = load_conversation(conv_id, project_root)
-    if conv is None:
-        raise ValueError(f"Conversation not found: {conv_id!r}")
     text = title.strip()
     if not text:
         raise ValueError("title must not be empty")
-    conv.title = text[:120]
-    _saves.save_conversation(conv, project_root)
+    # Under the chat's lock, as every other load-change-save of it: a turn saving the chat
+    # meanwhile kept its own copy and wrote the old title back.
+    with _store._conversation_lock(conv_id):
+        conv = load_conversation(conv_id, project_root)
+        if conv is None:
+            raise ValueError(f"Conversation not found: {conv_id!r}")
+        conv.title = text[:120]
+        _saves.save_conversation(conv, project_root)
 
 
 def move_conversation(conv_id: str, folder_id: str, project_root: str | None = None) -> None:
+    with _store._conversation_lock(conv_id):
+        _move_conversation(conv_id, folder_id, project_root)
+
+
+def _move_conversation(conv_id: str, folder_id: str, project_root: str | None) -> None:
     conv = load_conversation(conv_id, project_root)
     if conv is None:
         raise ValueError(f"Conversation not found: {conv_id!r}")

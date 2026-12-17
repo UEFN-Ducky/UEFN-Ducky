@@ -13,6 +13,11 @@ from frontend.ui_web.chats import store as _store
 
 def ensure_group_folder_hubs(project_root: str | None = None) -> int:
     """Wrap legacy is_group chats in a folder hub so the sidebar shows one Group, not chat+folder."""
+    with _store.FOLDERS_LOCK:
+        return _ensure_group_folder_hubs(project_root)
+
+
+def _ensure_group_folder_hubs(project_root: str | None) -> int:
     folders = _folders.load_folders(project_root)
     linked = {(getattr(f, "group_hub_id", None) or "").strip() for f in folders}
     linked.discard("")
@@ -30,15 +35,10 @@ def ensure_group_folder_hubs(project_root: str | None = None) -> int:
         # root on the very next sidebar load.
         if is_archive_folder_id(parent):
             continue
-        hub_folder = _folders.create_folder(conv.title or "Group", parent, project_root)
+        # Made with its hub link: no second load-and-save of the whole list.
+        hub_folder = _folders.create_folder(conv.title or "Group", parent, project_root, group_hub_id=conv.id)
         conv.folder_id = hub_folder.id
         _saves.save_conversation(conv, project_root)
-        folders = _folders.load_folders(project_root)
-        for folder in folders:
-            if folder.id == hub_folder.id:
-                folder.group_hub_id = conv.id
-                break
-        _folders.save_folders(folders, project_root)
         linked.add(conv.id)
         migrated += 1
     return migrated
@@ -66,17 +66,19 @@ def _remove_folder(
     save_conversation = _saves.save_conversation
     folder_id = target.id
     if not (getattr(target, "group_hub_id", None) or "").strip() and not archive_members:
-        # Plain folder: its contents surface at the root rather than being deleted.
+        # Plain folder: its contents move up to its parent (the root for a top-level one)
+        # rather than being deleted. A nested folder's children used to jump to the root.
+        up = (target.parent_id or "").strip()
         for folder in folders:
             if folder.parent_id == folder_id:
-                folder.parent_id = ""
+                folder.parent_id = up
         _folders.save_folders([f for f in folders if f.id != folder_id], project_root)
         # Full load: list_conversations() strips messages, so saving those back
         # would blank the chat history. (Rows: a metadata save leaves them alone.)
         for conv in _convs._load_all_conversations(project_root, include_messages=not _store._use_db()):
             if conv.folder_id != folder_id:
                 continue
-            conv.folder_id = ""
+            conv.folder_id = up
             save_conversation(conv, project_root)
         return []
 
@@ -207,12 +209,7 @@ def restore_archived_group(hub_id: str, project_root: str | None = None, parent_
         if group.id in seen:
             return
         seen.add(group.id)
-        folder = _folders.create_folder(group.title or "Group", parent_id, project_root)
-        rows = _folders.load_folders(project_root)
-        for row in rows:
-            if row.id == folder.id:
-                row.group_hub_id = group.id
-        _folders.save_folders(rows, project_root)
+        folder = _folders.create_folder(group.title or "Group", parent_id, project_root, group_hub_id=group.id)
         group.folder_id = folder.id
         group.parent_conv_id = ""  # active nesting is the folder tree
         _saves.save_conversation(group, project_root)

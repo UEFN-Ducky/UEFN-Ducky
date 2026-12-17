@@ -150,35 +150,37 @@ def create_folder(
 ) -> ChatFolder:
     if is_archive_folder_id(parent_id):
         raise ValueError("Cannot create folders inside Archive")
-    folders = load_folders(project_root)
-    parent_key = parent_id or ""
-    siblings = [f for f in folders if (f.parent_id or "") == parent_key]
-    next_order = max((f.sort_order for f in siblings), default=-1.0) + 1.0
-    folder = ChatFolder(
-        id=str(uuid.uuid4()),
-        name=name.strip() or "Folder",
-        parent_id=parent_id,
-        sort_order=next_order,
-    )
-    if group_hub_id:
-        folder.group_hub_id = group_hub_id
-    folders.append(folder)
-    save_folders(folders, project_root)
+    with _store.FOLDERS_LOCK:
+        folders = load_folders(project_root)
+        parent_key = parent_id or ""
+        siblings = [f for f in folders if (f.parent_id or "") == parent_key]
+        next_order = max((f.sort_order for f in siblings), default=-1.0) + 1.0
+        folder = ChatFolder(
+            id=str(uuid.uuid4()),
+            name=name.strip() or "Folder",
+            parent_id=parent_id,
+            sort_order=next_order,
+        )
+        if group_hub_id:
+            folder.group_hub_id = group_hub_id
+        folders.append(folder)
+        save_folders(folders, project_root)
     return folder
 
 
 def rename_folder(folder_id: str, name: str, project_root: str | None = None) -> None:
     assert_not_archive_folder(folder_id, action="rename")
-    folders = load_folders(project_root)
     hub_id = ""
     new_name = ""
-    for folder in folders:
-        if folder.id == folder_id:
-            folder.name = name.strip() or folder.name
-            new_name = folder.name
-            hub_id = (getattr(folder, "group_hub_id", None) or "").strip()
-            break
-    save_folders(folders, project_root)
+    with _store.FOLDERS_LOCK:
+        folders = load_folders(project_root)
+        for folder in folders:
+            if folder.id == folder_id:
+                folder.name = name.strip() or folder.name
+                new_name = folder.name
+                hub_id = (getattr(folder, "group_hub_id", None) or "").strip()
+                break
+        save_folders(folders, project_root)
     # Group folders share their name with the hub chat.
     if hub_id and new_name:
         hub = _convs.load_conversation(hub_id, project_root=project_root)
@@ -223,15 +225,16 @@ def delete_folder(
     folder is marked deleted so a stale folder list can't bring it back.
     """
     assert_not_archive_folder(folder_id, action="delete")
-    folders = load_folders(project_root)
-    target = next((f for f in folders if f.id == folder_id), None)
-    if target is None:
-        return []
-    subtree = folder_subtree_ids(folder_id, project_root)
-    archived = _groups._remove_folder(target, folders, project_root, archive_members)
-    if archived or archive_members:
-        subtree += _drop_emptied_parents((target.parent_id or "").strip(), project_root)
-    mark_folders_deleted(subtree, project_root)
+    with _store.FOLDERS_LOCK:
+        folders = load_folders(project_root)
+        target = next((f for f in folders if f.id == folder_id), None)
+        if target is None:
+            return []
+        subtree = folder_subtree_ids(folder_id, project_root)
+        archived = _groups._remove_folder(target, folders, project_root, archive_members)
+        if archived or archive_members:
+            subtree += _drop_emptied_parents((target.parent_id or "").strip(), project_root)
+        mark_folders_deleted(subtree, project_root)
     return archived
 
 
@@ -239,21 +242,30 @@ def _drop_emptied_parents(parent_id: str, project_root: str | None) -> list[str]
     """Plain folders that held only what was just archived: removed, nearest first."""
     dropped: list[str] = []
     while parent_id and not is_archive_folder_id(parent_id):
-        folders = load_folders(project_root)
-        parent = next((f for f in folders if f.id == parent_id), None)
-        if parent is None or (getattr(parent, "group_hub_id", None) or "").strip():
+        with _store.FOLDERS_LOCK:
+            parent = _drop_if_emptied(parent_id, project_root)
+        if parent is None:
             break
-        if any((f.parent_id or "") == parent_id for f in folders):
-            break
-        if any(
-            (c.folder_id or "") == parent_id
-            for c in _convs._load_all_conversations(project_root, include_messages=False)
-        ):
-            break
-        save_folders([f for f in folders if f.id != parent_id], project_root)
         dropped.append(parent_id)
         parent_id = (parent.parent_id or "").strip()
     return dropped
+
+
+def _drop_if_emptied(parent_id: str, project_root: str | None) -> ChatFolder | None:
+    """Remove ``parent_id`` when it is a plain folder holding nothing; the folder, else None."""
+    folders = load_folders(project_root)
+    parent = next((f for f in folders if f.id == parent_id), None)
+    if parent is None or (getattr(parent, "group_hub_id", None) or "").strip():
+        return None
+    if any((f.parent_id or "") == parent_id for f in folders):
+        return None
+    if any(
+        (c.folder_id or "") == parent_id
+        for c in _convs._load_all_conversations(project_root, include_messages=False)
+    ):
+        return None
+    save_folders([f for f in folders if f.id != parent_id], project_root)
+    return parent
 
 
 def _folder_subtree(folders: list[ChatFolder], root_ids: list[str]) -> list[ChatFolder]:
@@ -598,20 +610,21 @@ def apply_sidebar_layout(
     if changed:
         # Re-read right before writing: a folder deleted meanwhile stays deleted, and
         # folders this layout did not touch keep whatever they have now.
-        latest = load_folders(project_root)
-        latest_ids = {folder.id for folder in latest}
-        for folder in latest:
-            update = changed.get(folder.id)
-            if update is None:
-                continue
-            parent_id, sort_order = update
-            if parent_id and parent_id not in latest_ids:
-                continue
-            if _would_create_cycle(latest, folder.id, parent_id):
-                continue
-            folder.parent_id = parent_id
-            folder.sort_order = sort_order
-        save_folders(latest, project_root)
+        with _store.FOLDERS_LOCK:
+            latest = load_folders(project_root)
+            latest_ids = {folder.id for folder in latest}
+            for folder in latest:
+                update = changed.get(folder.id)
+                if update is None:
+                    continue
+                parent_id, sort_order = update
+                if parent_id and parent_id not in latest_ids:
+                    continue
+                if _would_create_cycle(latest, folder.id, parent_id):
+                    continue
+                folder.parent_id = parent_id
+                folder.sort_order = sort_order
+            save_folders(latest, project_root)
         by_folder_id = _folder_by_id(latest)
 
     if chat_updates:

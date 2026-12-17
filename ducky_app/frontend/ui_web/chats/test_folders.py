@@ -54,3 +54,35 @@ def test_a_sidebar_layout_skips_unknown_rows_and_moves_known_ones(tmp_path) -> N
     assert skipped == 2
     moved = load_conversation(chat.id, project_root=root)
     assert (moved.folder_id, moved.sort_order) == (folder.id, 5.0)
+
+
+def test_folders_made_at_the_same_time_are_all_kept(tmp_path) -> None:
+    """Each create is load → add → save of the whole list: unlocked, racing ones lost rows."""
+    import threading
+
+    root = str(tmp_path)
+    folders.load_folders(root)
+    start = threading.Barrier(8)
+
+    def make(n: int) -> None:
+        start.wait()
+        folders.create_folder(f"F{n}", "", root)
+
+    threads = [threading.Thread(target=make, args=(n,)) for n in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    names = {f.name for f in folders.load_folders(root)}
+    assert {f"F{n}" for n in range(8)} <= names
+
+
+def test_deleting_a_nested_plain_folder_moves_its_contents_to_its_parent(tmp_path) -> None:
+    root = str(tmp_path)
+    outer = folders.create_folder("Outer", "", root)
+    middle = folders.create_folder("Middle", outer.id, root)
+    inner = folders.create_folder("Inner", middle.id, root)
+    chat = create_conversation(PanelSettings.load(), middle.id, title="Kept", project_root=root)
+    assert folders.delete_folder(middle.id, root) == []
+    assert next(f for f in folders.load_folders(root) if f.id == inner.id).parent_id == outer.id
+    assert load_conversation(chat.id, project_root=root).folder_id == outer.id

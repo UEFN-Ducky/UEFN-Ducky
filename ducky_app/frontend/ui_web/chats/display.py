@@ -14,6 +14,8 @@ def load_display_rows(conv_id: str, *, before_id: int | None, limit: int, live: 
                       display_attachments: bool = True) -> list[dict[str, Any]]:
     """One SQL snapshot, preceded by pending local writes. On a failed flush,
     preserve the existing queued-copy fallback instead of returning stale data."""
+    if limit <= 0:  # rows[-0:] is every row, not none
+        return []
     if not store._use_db() or not saves.flush_chat_saves(conv_id):
         conv = conversations.load_conversation(conv_id)
         return [] if conv is None else _messages_to_ui(
