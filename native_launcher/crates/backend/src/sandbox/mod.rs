@@ -2372,7 +2372,7 @@ mod tests {
         let actions = body_of("fn row_actions_with(");
         let stop = actions.find("stop_container_row(&row, action == \"restart\")").expect("stop and restart arm");
         assert!(actions.find("inv.snapshots().into_iter().flat_map(|s| s.rows).find(|r| r.id == target)").unwrap() < stop, "the row comes from the inventory by row_id");
-        assert!(actions[..stop].contains("row.kind != \"container\""), "only a plain container row");
+        assert!(actions[..stop].contains("!stoppable_here(&row)"), "only a lone container row");
         assert!(actions[..stop].contains("stale_generation"));
         let body = body_of("fn stop_container_row(");
         assert!(body.contains("containers::with_live(&row.owner_chat") && body.contains("containers::stop(ctx, &saved)"), "{body}");

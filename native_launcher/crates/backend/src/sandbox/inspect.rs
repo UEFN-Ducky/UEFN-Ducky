@@ -925,7 +925,7 @@ mod tests {
     #[test]
     fn a_saved_container_is_inspected_by_its_create_labels() {
         // `containers::create` makes no index record: only its labels name the chat.
-        let mut index = Index::new();
+        let index = Index::new();
         let owner = index.owner("eng", "chat-1", "chat-1", 0).unwrap();
         let mut fake = Fake::new("ducky-chat-1-uiweb-1", true);
         fake.info.as_mut().unwrap()["Config"]["Labels"] = json!({"ducky.chat": "chat-1", "ducky.container": "uiweb"});
