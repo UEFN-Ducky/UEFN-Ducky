@@ -70,6 +70,11 @@ pub fn open_run(identity: Value) -> (String, String) {
     if runs.len() >= RUNS_MAX {
         // ponytail: a run nobody closed is dropped after a day; close_run per run ends it sooner.
         runs.retain(|_, (_, _, opened)| opened.elapsed() < RUN_KEEP);
+        // A busy day opens more than that: the oldest go, so the table stays bounded.
+        while runs.len() >= RUNS_MAX {
+            let Some(oldest) = runs.iter().min_by_key(|(_, (_, _, opened))| *opened).map(|(id, _)| id.clone()) else { break };
+            runs.remove(&oldest);
+        }
     }
     runs.insert(run.clone(), (token.clone(), identity, Instant::now()));
     (run, token)
@@ -91,7 +96,12 @@ fn run_identity(run: &str, headers: &HeaderMap) -> Option<Value> {
     let bearer = headers.get(axum::http::header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")?.trim();
     let runs = lock(&RUNS);
     let (token, identity, _) = runs.get(run)?;
-    (!bearer.is_empty() && bearer == token).then(|| identity.clone())
+    (!bearer.is_empty() && same(bearer, token)).then(|| identity.clone())
+}
+
+/// Equal tokens, compared in constant time (as `api::router`'s secret).
+fn same(given: &str, token: &str) -> bool {
+    given.len() == token.len() && given.bytes().zip(token.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
 }
 
 /// Only this PC: the peer (when the server knows it) and the Host the caller named, so a web
@@ -132,9 +142,16 @@ pub async fn publish(origin: &str) -> std::io::Result<()> {
     tokio::fs::rename(&temp, dir.join(PUBLISHED)).await
 }
 
+/// The caller sent the published token. Before [`publish`] there is none, and nobody is let in.
 fn allowed(headers: &HeaderMap) -> bool {
     let token = TOKEN.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    token.is_empty() || headers.get(TOKEN_HEADER).and_then(|v| v.to_str().ok()) == Some(token.as_str())
+    !token.is_empty() && headers.get(TOKEN_HEADER).and_then(|v| v.to_str().ok()).is_some_and(|given| same(given, &token))
+}
+
+/// What a caller that isn't [`allowed`] hears: 503 while `/mcp` is not published yet (try
+/// again), 403 for a wrong token.
+fn refused() -> StatusCode {
+    if lock(&TOKEN).is_empty() { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::FORBIDDEN }
 }
 
 /// The tool server's last `initialize` and `tools/list` answers, for the token that gave them.
@@ -634,7 +651,7 @@ pub fn router(api: Arc<Api>) -> Router {
 /// stays here (`agent::cli::mcp::http_block`). Answering proves `/mcp` is served.
 async fn post_run_block(headers: HeaderMap, body: Bytes) -> Response {
     if !allowed(&headers) {
-        return StatusCode::FORBIDDEN.into_response();
+        return refused().into_response();
     }
     let asked: Value = serde_json::from_slice(&body).unwrap_or_default();
     let origin = crate::plugins::ORIGIN.get().map(String::as_str);
@@ -672,7 +689,7 @@ fn session_id(headers: &HeaderMap) -> String {
 
 async fn post_mcp(State(served): State<Served>, headers: HeaderMap, body: Bytes) -> Response {
     if !allowed(&headers) {
-        return StatusCode::FORBIDDEN.into_response();
+        return refused().into_response();
     }
     // The relay reads one JSON body (`Stdio::send`) and waits without a limit.
     answer_mcp(served, "", None, &headers, body, None).await
@@ -761,7 +778,7 @@ async fn answer_mcp(Served { sessions, api }: Served, prefix: &str, identity: Op
 
 async fn delete_mcp(State(Served { sessions, .. }): State<Served>, headers: HeaderMap) -> StatusCode {
     if !allowed(&headers) {
-        return StatusCode::FORBIDDEN;
+        return refused();
     }
     end_session(&sessions, &session_id(&headers)).await
 }
@@ -886,7 +903,7 @@ mod tests {
 
         // The relay's `/mcp` still answers a call with one JSON body.
         let relay = |sid: &str, msg: Value| {
-            let mut request = client.post(&mcp).header(TOKEN_HEADER, lock(&TOKEN).clone()).header(axum::http::header::CONTENT_TYPE, "application/json").body(msg.to_string());
+            let mut request = client.post(&mcp).header(TOKEN_HEADER, app_token()).header(axum::http::header::CONTENT_TYPE, "application/json").body(msg.to_string());
             if !sid.is_empty() {
                 request = request.header(SESSION_HEADER, sid);
             }
@@ -901,8 +918,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The app's `/mcp` token, set once for every test that needs one (`allowed` lets any
-    /// caller in while it is empty).
+    /// The app's `/mcp` token, set once for every test that needs one (`allowed` lets nobody
+    /// in while it is empty).
     fn app_token() -> String {
         let mut token = lock(&TOKEN);
         if token.is_empty() {
@@ -975,6 +992,17 @@ mod tests {
         let (before, after) = text.split_once("event: message").expect("a message event");
         assert!(before.lines().any(|line| line.starts_with(':')), "a comment line first: {text:?}");
         assert_eq!(message(after), json!({"jsonrpc": "2.0", "id": 7, "result": {"ok": true}}));
+    }
+
+    #[test]
+    fn tokens_compare_whole_and_the_run_table_stays_bounded() {
+        assert!(same("abc", "abc") && !same("abd", "abc") && !same("ab", "abc") && !same("", "abc"));
+        let opened: Vec<String> = (0..RUNS_MAX + 40).map(|n| open_run(json!({"run_id": format!("bound-{n}")})).0).collect();
+        assert!(lock(&RUNS).len() <= RUNS_MAX, "{} runs kept", lock(&RUNS).len());
+        assert!(lock(&RUNS).contains_key(opened.last().unwrap()), "the newest stays");
+        for run in opened {
+            close_run(&run);
+        }
     }
 
     #[test]

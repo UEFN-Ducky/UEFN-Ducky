@@ -134,9 +134,16 @@ def _command_key(command: str) -> str:
     except ValueError:
         words = command.split()
     plain: list[str] = []
+    skip = False
     for word in words:
+        if skip:
+            skip = False
+            continue  # the value of -C / -c: ``git -C repo status`` is ``git status``
         if word.startswith(("'", '"')):
             break  # a quoted script or message body is not part of the rule
+        if word in ("-C", "-c"):
+            skip = True
+            continue
         if word and not word.startswith("-"):
             plain.append(word)
     words = plain

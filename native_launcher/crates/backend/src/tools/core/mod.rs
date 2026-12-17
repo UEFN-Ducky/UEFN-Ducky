@@ -130,6 +130,8 @@ pub struct Access {
     pub writer: Writer,
     /// The person's settings, as read for this call.
     pub settings: Map<String, Value>,
+    /// The calling chat ('' for the panel and tools called with no chat).
+    pub conv_id: String,
 }
 
 /// `workspace_roots`: the identity's workspace folders, then its project root, then the
@@ -175,6 +177,7 @@ impl Access {
         let removed = projects::removed_paths(store).await.map_err(failed)?;
         let roots = workspace_roots(identity, &settings);
         let sandbox = own_sandbox(identity);
+        let conv_id = identity["conv_id"].as_str().map(str::trim).unwrap_or_default().to_string();
         tokio::task::spawn_blocking(move || {
             let known = Known { opened, removed, documents: documents_dir(), ..Known::default() };
             let mut others: Vec<PathBuf> = roots.iter().skip(1).cloned().collect();
@@ -184,7 +187,7 @@ impl Access {
             let all: Vec<PathBuf> = roots.iter().chain(&others).cloned().collect();
             let ignore = IgnorePolicy::from_settings(&settings, all)?;
             let writer = Writer { other_roots: others, ignore, ..if root.as_os_str().is_empty() { Writer::default() } else { Writer::for_root(&root) } };
-            Ok(Access { writer, settings })
+            Ok(Access { writer, settings, conv_id })
         })
         .await
         .map_err(|stopped| stopped.to_string())?
@@ -228,8 +231,9 @@ impl Access {
         }
         let full = real_path(Path::new(raw));
         let chats = real_path(&crate::app_data_dir().join("chats"));
-        if crate::files::paths::rel_from_root(&full, &chats).is_none() {
-            return Ok(None);
+        let Some(rel) = crate::files::paths::rel_from_root(&full, &chats) else { return Ok(None) };
+        if let Some(owner) = chat_of(&rel).filter(|owner| !self.conv_id.is_empty() && owner != &self.conv_id) {
+            return Err(format!("That file belongs to another chat ({owner}): a chat reads only its own attachments."));
         }
         self.writer.ignore.require(&full)?;
         Ok(Some(full))
@@ -244,6 +248,13 @@ impl Access {
     }
 }
 
+/// The chat a file under `chats/` belongs to: the folder after `conversations/`.
+fn chat_of(rel: &str) -> Option<String> {
+    let mut parts = rel.split(['/', '\\']);
+    parts.by_ref().find(|part| *part == "conversations")?;
+    parts.next().filter(|id| !id.is_empty()).map(str::to_string)
+}
+
 /// `raw` when it is a full path naming one of `roots` itself.
 fn project_root_named<'a>(raw: &str, roots: impl IntoIterator<Item = &'a Path>) -> Option<PathBuf> {
     if !Path::new(raw).is_absolute() {
@@ -256,6 +267,13 @@ fn project_root_named<'a>(raw: &str, roots: impl IntoIterator<Item = &'a Path>) 
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    #[test]
+    fn a_chat_file_names_the_chat_it_belongs_to() {
+        assert_eq!(super::chat_of("projects/p/conversations/c-1/attachments/a.png").as_deref(), Some("c-1"));
+        assert_eq!(super::chat_of("projects\\p\\conversations\\c-2\\shot.png").as_deref(), Some("c-2"));
+        assert_eq!(super::chat_of("projects/p/folders.json"), None);
+    }
 
     #[test]
     fn any_project_root_is_readable_by_its_full_path() {

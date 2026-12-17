@@ -86,6 +86,20 @@ fn host_paths(git_args: &[String]) -> Vec<usize> {
     git_args.iter().enumerate().skip(4).filter(|(_, a)| std::path::Path::new(a.as_str()).is_absolute()).map(|(i, _)| i).collect()
 }
 
+/// The file an argument names: `<rev>:<path>`'s path, else the argument itself when it is no
+/// option. A drive letter (`C:`) is no revision.
+fn named_path(arg: &str) -> Option<String> {
+    if arg.starts_with('-') || arg.is_empty() {
+        return None;
+    }
+    let path = match arg.split_once(':') {
+        Some((rev, path)) if rev.len() > 1 => path,
+        _ => arg,
+    };
+    let path = path.trim_start_matches("./");
+    (!path.is_empty()).then(|| path.to_string())
+}
+
 /// Python's `s[:n]` on characters.
 fn chars(text: &str, n: usize) -> &str {
     text.char_indices().nth(n).map_or(text, |(i, _)| &text[..i])
@@ -116,6 +130,11 @@ async fn git(access: Access, args: Value) -> Result<String, String> {
     let resolved = tokio::task::spawn_blocking(move || {
         let cwd = access.resolve(&path)?;
         let cwd = if cwd.is_file() { cwd.parent().map(|p| p.to_path_buf()).unwrap_or(cwd) } else { cwd };
+        // The AI ignore rules hold for git too: `git show HEAD:<file>` or a pathspec naming an
+        // ignored file is refused as the read tools refuse it.
+        if let Some(named) = argv.iter().filter_map(|arg| named_path(arg)).find(|rel| access.writer.ignore.denied(&cwd.join(rel))) {
+            return Err(format!("AI_FILE_PROTECTION: {named} is on the AI ignore list, so git may not read it either."));
+        }
         let probe: Vec<String> = SAFE_CONFIG.iter().chain(&["config", "--local", "--includes", "--get-regexp", FILTER_KEYS]).map(|a| a.to_string()).collect();
         let probe = crate::sandbox::walls::git_command::tokio_command("git", &probe, &cwd, &[])?;
         Ok::<_, String>((crate::sandbox::walls::git_command::tokio_command("git", &git_args, &cwd, &host_paths(&git_args))?, probe))
@@ -184,6 +203,15 @@ pub async fn workspace_git(args: Value, identity: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::args_refused;
+
+    #[test]
+    fn git_arguments_name_the_files_the_ignore_rules_check() {
+        assert_eq!(super::named_path("HEAD:secrets/.env").as_deref(), Some("secrets/.env"));
+        assert_eq!(super::named_path("./notes.txt").as_deref(), Some("notes.txt"));
+        assert_eq!(super::named_path("C:/repo/a.txt").as_deref(), Some("C:/repo/a.txt"), "a drive letter is no revision");
+        assert_eq!(super::named_path("--stat"), None);
+        assert_eq!(super::named_path("HEAD:"), None);
+    }
 
     fn refused(command: &str, args: &[&str]) -> String {
         args_refused(command, &args.iter().map(|a| a.to_string()).collect::<Vec<_>>())

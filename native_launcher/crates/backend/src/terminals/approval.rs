@@ -116,9 +116,17 @@ fn basename(word: &str) -> &str {
 pub fn command_key(command: &str) -> String {
     let words = words_non_posix(command).unwrap_or_else(|| command.split_whitespace().map(str::to_string).collect());
     let mut plain: Vec<String> = Vec::new();
+    let mut skip = false;
     for word in words {
+        if std::mem::take(&mut skip) {
+            continue; // the value of -C / -c: `git -C repo status` is `git status`
+        }
         if word.starts_with(['\'', '"']) {
             break; // a quoted script or message body is not part of the rule
+        }
+        if word == "-C" || word == "-c" {
+            skip = true;
+            continue;
         }
         if !word.is_empty() && !word.starts_with('-') {
             plain.push(word);
@@ -155,7 +163,8 @@ mod tests {
     #[test]
     fn a_plain_command_is_remembered_by_program_and_subcommand() {
         assert_eq!(rule_label("git status"), "git status");
-        assert_eq!(rule_label("git -C repo status --short"), "git repo"); // as Python keys it
+        assert_eq!(rule_label("git -C repo status --short"), "git status"); // -C's value is no subcommand
+        assert_eq!(rule_label("git -c core.pager=cat log"), "git log");
         assert_eq!(rule_label("npm run test -- --watch"), "npm run test");
         assert_eq!(rule_label("C:/Tools/Python.EXE -m pytest"), "python pytest");
         assert_eq!(rule_label("py -3 tools/x.py"), "py tools/x.py");

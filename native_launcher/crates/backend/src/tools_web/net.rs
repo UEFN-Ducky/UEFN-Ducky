@@ -53,8 +53,9 @@ pub enum Limit {
     Refuse(usize),
 }
 
+/// The parity tests' fake web: never in a release build, whatever the environment says.
 fn testing() -> bool {
-    std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some()
+    cfg!(any(test, debug_assertions)) && std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some()
 }
 
 fn fake_origin() -> Option<String> {
@@ -160,6 +161,11 @@ pub async fn send(url: &str, method: &str, body: Option<Vec<u8>>, headers: &[(&s
     Ok(Reply { status, headers: got, body: data, location: String::new() })
 }
 
+/// Headers that carry who the caller is.
+fn is_credential(name: &str) -> bool {
+    ["authorization", "cookie", "proxy-authorization"].contains(&name.to_ascii_lowercase().as_str())
+}
+
 /// `web_http.request`: an https request inside `hosts`, following up to four redirects
 /// inside them. The error text is safe to show.
 pub async fn request(url: &str, hosts: &[&str], method: &str, body: Option<Vec<u8>>, headers: &[(&str, String)], limit: usize, timeout_s: f64) -> Result<Reply, String> {
@@ -170,6 +176,7 @@ pub async fn request(url: &str, hosts: &[&str], method: &str, body: Option<Vec<u
         sent.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
         sent.push((name, value.clone()));
     }
+    let first_host = split(url).hostname();
     for _hop in 0..=HTTP_MAX_REDIRECTS {
         let parts = split(&current);
         if parts.scheme != "https" || parts.has_credentials() {
@@ -181,6 +188,10 @@ pub async fn request(url: &str, hosts: &[&str], method: &str, body: Option<Vec<u
         let host = parts.hostname();
         if !host_allowed_in(&host, hosts) {
             return Err(format!("{} is not one this tool reads", if host.is_empty() { "that host" } else { &host }));
+        }
+        // A redirect to another host never carries the caller's credentials (a GitHub token).
+        if !host.eq_ignore_ascii_case(&first_host) {
+            sent.retain(|(name, _)| !is_credential(name));
         }
         let reply = match send(&current, &method, body.clone(), &sent, Duration::from_secs_f64(timeout_s), Limit::Refuse(limit), false).await {
             Ok(reply) => reply,
@@ -202,4 +213,16 @@ pub async fn request(url: &str, hosts: &[&str], method: &str, body: Option<Vec<u
         return Ok(reply);
     }
     Err("too many redirects".into())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn credentials_are_the_headers_a_redirect_to_another_host_drops() {
+        assert!(super::is_credential("Authorization") && super::is_credential("cookie") && super::is_credential("Proxy-Authorization"));
+        assert!(!super::is_credential("User-Agent") && !super::is_credential("Accept"));
+        let mut sent: Vec<(&str, String)> = vec![("User-Agent", "x".into()), ("Authorization", "Bearer t".into())];
+        sent.retain(|(name, _)| !super::is_credential(name));
+        assert_eq!(sent, vec![("User-Agent", "x".to_string())]);
+    }
 }
