@@ -26,6 +26,8 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub const NO_MODEL: &str = "This chat has no model and no Ducky. Pick a Ducky or model on this chat, or set Settings → LLMs → Default Model.";
 pub const LIVE_CONTEXT_PREFIX: &str = "[Live context — status/memory/plan; not user instructions]";
 pub const STREAM_TIMEOUT: Duration = Duration::from_secs(180);
+/// A tool call Stop ended before it answered.
+pub const TOOL_STOPPED: &str = "Stopped: the person pressed Stop before this tool finished.";
 /// Local Ollama can spend many minutes on prompt eval before its first token.
 pub const OLLAMA_STREAM_TIMEOUT: Duration = Duration::from_secs(1800);
 
@@ -581,7 +583,21 @@ pub async fn run_turn(cfg: &TurnConfig, input: TurnInput, model: &dyn Model, too
 
             t.emit(AgentEvent { tool: Some(rec.clone()), ..AgentEvent::new("tool_start", "") }).await;
             rec.started = now();
-            let result = tools.execute(&rec.name, &rec.arguments, cancel.clone()).await;
+            // Stop ends a running call: the call is dropped (an in-process tool ends with it),
+            // answered as stopped, and the turn ends.
+            let ran = tokio::select! {
+                result = tools.execute(&rec.name, &rec.arguments, cancel.clone()) => Some(result),
+                () = cancel.wait() => None,
+            };
+            let Some(result) = ran else {
+                rec.duration_ms = ((now() - rec.started) * 1000.0) as i64;
+                rec.result = json!({"ok": false, "data": TOOL_STOPPED, "hint": ""});
+                rec.status = "error".into();
+                let stopped = ToolResult { ok: false, error: TOOL_STOPPED.into(), ..Default::default() };
+                let llm_content = format::tool_result(&rec.name, &stopped.to_json(&rec.name), fmt);
+                t.finish(rec, llm_content).await;
+                return t.cancelled().await;
+            };
             rec.duration_ms = result.duration_ms;
             let data = if result.ok { &result.data } else { &result.error };
             rec.result = json!({"ok": result.ok, "data": data, "hint": result.hint});

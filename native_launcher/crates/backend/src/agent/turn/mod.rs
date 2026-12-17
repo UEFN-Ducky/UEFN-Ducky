@@ -591,6 +591,45 @@ mod tests {
         assert_eq!(blocks[1]["status"], "rejected");
     }
 
+    /// A tool that never answers within the test.
+    struct Hung;
+    impl Tools for Hung {
+        fn execute<'a>(&'a self, _name: &'a str, _arguments: &'a Value, _cancel: Cancel) -> BoxFuture<'a, ToolResult> {
+            Box::pin(async {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                ToolResult { ok: true, ..Default::default() }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_ends_a_running_tool_and_the_turn() {
+        let model = ScriptedModel::from_json(&json!([[{"kind": "tool_calls", "tool_calls": [call("s", "workspace_compile_verse", json!({}))]}]]));
+        let cfg = TurnConfig { provider: String::new(), model: "m".into(), fmt: Some(fmt_of(&json!({"fmt": "json"}))) };
+        let input = TurnInput { user_text: "go".into(), ..TurnInput::default() };
+        let (out, mut events) = mpsc::channel(64);
+        let (stop, cancel) = Cancel::new();
+        let started = std::time::Instant::now();
+        let turn = run::run_turn(&cfg, input, &model, &Hung, cancel, out);
+        let press = async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            stop.send(true).unwrap();
+        };
+        let mut seen = Vec::new();
+        let collect = async {
+            while let Some(event) = events.recv().await {
+                seen.push(serde_json::to_value(&event).unwrap_or_default());
+            }
+        };
+        tokio::join!(turn, press, collect);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "Stop must not wait for the tool");
+        let end = seen.iter().find(|e| e["kind"] == "tool_end").cloned().unwrap_or_default();
+        assert_eq!(end["tool"]["status"], "error", "{end}");
+        assert_eq!(end["tool"]["result"]["data"], run::TOOL_STOPPED);
+        let last = seen.last().cloned().unwrap_or_default();
+        assert_eq!((last["kind"].as_str(), last["text"].as_str()), (Some("error"), Some("Cancelled")));
+    }
+
     #[tokio::test]
     async fn a_provider_error_keeps_what_streamed() {
         let body = json!({"model": "m", "user_text": "go", "steps": [[{"kind": "text_delta", "text": "half"}, {"kind": "error", "error": "boom"}]]});
