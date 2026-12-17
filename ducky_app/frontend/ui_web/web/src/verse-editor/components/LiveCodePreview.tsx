@@ -38,9 +38,20 @@ const STATIC_STYLE: CSSProperties = {
   overflowWrap: "normal",
 };
 
-// ponytail: unbounded text+language cache; add an LRU if long sessions grow it.
+// Token classes (mtkN) follow the theme, so a theme change empties the cache.
 const colorizeCache = new Map<string, string>();
 const colorizing = new Map<string, Promise<string>>();
+export const COLORIZE_CACHE_MAX = 200;
+let colorizeTheme: unknown = null;
+
+// ponytail: drop-oldest cap, not LRU; chat fences are rarely revisited out of order.
+export function rememberColorized(key: string, html: string, cache = colorizeCache): void {
+  if (cache.size >= COLORIZE_CACHE_MAX && !cache.has(key)) {
+    const oldest = cache.keys().next();
+    if (!oldest.done) cache.delete(oldest.value);
+  }
+  cache.set(key, html);
+}
 
 function useColorized(value: string, language: string, enabled: boolean): string | null {
   const appearance = useAppearanceOptional();
@@ -49,6 +60,10 @@ function useColorized(value: string, language: string, enabled: boolean): string
   const ready = Boolean(appearance?.appearanceReady);
   useEffect(() => {
     if (!enabled) return;
+    if (appearance && appearance.cssVars !== colorizeTheme) {
+      colorizeTheme = appearance.cssVars;
+      colorizeCache.clear();
+    }
     const hit = colorizeCache.get(key);
     if (hit !== undefined) {
       setHtml(hit);
@@ -64,7 +79,7 @@ function useColorized(value: string, language: string, enabled: boolean): string
         // The theme's token classes (mtkN) are global once it is set.
         applyVerseMonacoTheme(monaco, appearance.cssVars, appearance.foundation);
         const out = await monaco.editor.colorize(value, language || "plaintext", {});
-        colorizeCache.set(key, out);
+        rememberColorized(key, out);
         return out;
       })().finally(() => colorizing.delete(key));
       colorizing.set(key, job);

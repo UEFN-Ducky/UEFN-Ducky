@@ -693,12 +693,13 @@ export class VerseLspClient {
     this.pending.clear();
   }
 
-  private send(msg: object): void {
+  private send(msg: object): boolean {
     if (this.ws?.readyState !== WebSocket.OPEN) {
       verseLspWarn("client", "send skipped — socket not open", msg);
-      return;
+      return false;
     }
     this.ws.send(JSON.stringify(msg));
+    return true;
   }
 
   private cancelRequest(id: number): void {
@@ -757,7 +758,12 @@ export class VerseLspClient {
           reject(e);
         },
       });
-      this.send({ jsonrpc: "2.0", id, method, params });
+      if (!this.send({ jsonrpc: "2.0", id, method, params })) {
+        // Nothing will ever answer: fail now instead of holding a queue slot until the timeout.
+        const entry = this.pending.get(id);
+        this.pending.delete(id);
+        entry?.reject(new Error("LSP not connected"));
+      }
     });
   }
 

@@ -39,7 +39,6 @@ type Session = {
   client: VerseLspClient;
   projectRoot: string;
   workspaceFolderPaths: string[];
-  refCount: number;
   providersDisposable: { dispose(): void } | null;
   models: Map<string, editor.ITextModel>;
   monaco: typeof import("monaco-editor");
@@ -47,6 +46,12 @@ type Session = {
 
 let session: Session | null = null;
 let connectPromise: Promise<Session> | null = null;
+
+/** The backend answers with its own spelling of the root (slashes, case, trailing slash). */
+export function sameProjectRoot(a: string, b: string): boolean {
+  const norm = (p: string) => p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  return norm(a) === norm(b);
+}
 
 /** Exact last diagnostics (full ranges) per file for this session — the equivalent of
  * VS Code's markers service. Tab activation restores squiggles from here verbatim. */
@@ -243,7 +248,7 @@ function logLspStartupFailure(
 
 async function teardownSession(): Promise<void> {
   if (!session) return;
-  verseLspLog("session", "teardown", { refCount: session.refCount });
+  verseLspLog("session", "teardown");
   const s = session;
   session = null;
   connectPromise = null;
@@ -267,7 +272,7 @@ export async function acquireVerseLspSession(
     throw new Error("Verse tools are off for folder projects");
   }
 
-  if (session && session.projectRoot === projectRoot) {
+  if (session && sameProjectRoot(session.projectRoot, projectRoot)) {
     const status = await getLspStatus();
     verseLspLog("session", "reuse check", { status, connected: session.client.isConnected() });
     if (status.running && status.ws_url && session.client.isConnected()) {
@@ -282,7 +287,7 @@ export async function acquireVerseLspSession(
 
   if (connectPromise) {
     const pending = await connectPromise;
-    if (pending.projectRoot === projectRoot) {
+    if (sameProjectRoot(pending.projectRoot, projectRoot)) {
       return pending;
     }
   }
@@ -291,7 +296,7 @@ export async function acquireVerseLspSession(
     await teardownSession();
   }
 
-  connectPromise = (async () => {
+  const attempt = (async () => {
     let lastError: Error | null = null;
     for (let attempt = 0; attempt < 2; attempt++) {
       verseLspLog("session", "start_lsp attempt", { attempt, projectRoot });
@@ -329,7 +334,6 @@ export async function acquireVerseLspSession(
           client,
           projectRoot: resolvedRoot,
           workspaceFolderPaths,
-          refCount: 1,
           providersDisposable: null,
           models,
           monaco,
@@ -380,11 +384,13 @@ export async function acquireVerseLspSession(
     }
     throw lastError ?? new Error("verse-lsp bridge failed to start — syntax check unavailable");
   })();
+  connectPromise = attempt;
 
   try {
-    return await connectPromise;
+    return await attempt;
   } finally {
-    connectPromise = null;
+    // A later attempt may own the slot by now; only clear our own.
+    if (connectPromise === attempt) connectPromise = null;
   }
 }
 
