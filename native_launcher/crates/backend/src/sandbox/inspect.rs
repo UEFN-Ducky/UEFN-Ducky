@@ -24,7 +24,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use serde_json::{json, Map, Value};
 
-use super::resources::{Access, Index, Kind, Owner, Record};
+use super::resources::{Access, Index, Kind, Owner, Record, State};
 use super::vm::{EngineState, VmResult};
 
 /// Most bytes a file preview shows.
@@ -172,6 +172,9 @@ fn cancelled() -> Value {
 fn target(ctx: &Ctx, row: &str) -> Result<Target, Value> {
     let rec = match ctx.index.resolve(ctx.caller, row) {
         Access::Control(r) => r.clone(),
+        // A saved container (`containers::create`, the tab's and the agents' create) is not in
+        // the index: the labels Ducky gave it at create name its chat.
+        Access::ReadOnly(_) if ctx.index.get(row).is_none() => return saved_target(ctx, row),
         Access::ReadOnly(why) => return Err(unavailable(&format!("read-only: {why}"))),
     };
     if rec.kind != Kind::Box {
@@ -194,6 +197,42 @@ fn target(ctx: &Ctx, row: &str) -> Result<Target, Value> {
     if !same_id || !same_name {
         return Err(unavailable("the container under this name is not the one Ducky made"));
     }
+    let mounts = mounts(&info, ctx.work_dir);
+    Ok(Target { rec, id, info, mounts })
+}
+
+/// The caller's saved container under `row` (its name or id): the engine's own inspect must
+/// carry `ducky.chat` = the caller's chat and a `ducky.container` name, the labels only
+/// `containers::create` sets (`RESERVED_LABEL` refuses them from anyone else).
+fn saved_target(ctx: &Ctx, row: &str) -> Result<Target, Value> {
+    const NOT_OURS: &str = "read-only: not created by Ducky for this chat";
+    if ctx.engine.state() != EngineState::Ready {
+        return Err(unavailable("the engine is not running; inspecting never starts it"));
+    }
+    let info = match ctx.engine.inspect(row) {
+        Ok(Some(v)) => v,
+        Ok(None) => return Err(unavailable(NOT_OURS)),
+        Err(e) => return Err(unavailable(&e.to_string())),
+    };
+    let labels = info.pointer("/Config/Labels");
+    let label = |k: &str| labels.and_then(|l| l.get(k)).and_then(Value::as_str).unwrap_or("");
+    let id = info.get("Id").and_then(Value::as_str).unwrap_or("").to_string();
+    let name = info.get("Name").and_then(Value::as_str).map(|n| n.trim_start_matches('/')).unwrap_or("").to_string();
+    if label("ducky.chat") != ctx.caller.chat || label("ducky.container").is_empty() || id.is_empty() || (row != name && row != id) {
+        return Err(unavailable(NOT_OURS));
+    }
+    let rec = Record {
+        owner: ctx.caller.clone(),
+        kind: Kind::Box,
+        display: label("ducky.container").to_string(),
+        name,
+        token: String::new(),
+        id: Some(id.clone()),
+        refs: Vec::new(),
+        created: 0.0,
+        state: State::Ready,
+        verified: None,
+    };
     let mounts = mounts(&info, ctx.work_dir);
     Ok(Target { rec, id, info, mounts })
 }
@@ -880,6 +919,33 @@ mod tests {
         assert_eq!(f["truncated"], false);
         // Inspecting changed nothing about the container.
         assert_eq!(fake.info.as_ref().unwrap()["State"]["Running"], false);
+        let _ = std::fs::remove_dir_all(&w);
+    }
+
+    #[test]
+    fn a_saved_container_is_inspected_by_its_create_labels() {
+        // `containers::create` makes no index record: only its labels name the chat.
+        let mut index = Index::new();
+        let owner = index.owner("eng", "chat-1", "chat-1", 0).unwrap();
+        let mut fake = Fake::new("ducky-chat-1-uiweb-1", true);
+        fake.info.as_mut().unwrap()["Config"]["Labels"] = json!({"ducky.chat": "chat-1", "ducky.container": "uiweb"});
+        fake.file("/etc/nginx.conf", b"x");
+        let w = work_dir();
+        let s = summary(&ctx!(index, owner, fake, w), ID);
+        assert_eq!((&s["image"], &s["ports"]), (&json!("ghcr.io/me/server:1"), &json!(["8080/tcp"])), "{s}");
+        let etc = list_dir(&ctx!(index, owner, fake, w), ID, "/etc", "", &ticket());
+        assert_eq!(etc["kind"], "dir", "{etc}");
+        // Another chat's labels, a container with no create label, an unknown id: read-only.
+        let other = index.owner("eng", "chat-2", "chat-2", 0).unwrap();
+        assert!(summary(&ctx!(index, other, fake, w), ID)["unavailable"].as_str().unwrap().starts_with("read-only"));
+        fake.info.as_mut().unwrap()["Config"]["Labels"] = json!({"ducky.chat": "chat-1"});
+        assert!(summary(&ctx!(index, owner, fake, w), ID)["unavailable"].as_str().unwrap().starts_with("read-only"));
+        assert!(summary(&ctx!(index, owner, fake, w), "deadbeef")["unavailable"].as_str().unwrap().starts_with("read-only"));
+        // A sleeping engine is never woken for it.
+        fake.state = EngineState::Sleeping;
+        let calls = fake.called("inspect");
+        assert!(summary(&ctx!(index, owner, fake, w), ID)["unavailable"].as_str().unwrap().contains("not running"));
+        assert_eq!(fake.called("inspect"), calls);
         let _ = std::fs::remove_dir_all(&w);
     }
 

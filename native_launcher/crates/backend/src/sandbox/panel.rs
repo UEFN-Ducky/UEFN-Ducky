@@ -443,7 +443,8 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
             "sandbox_metrics" => {
                 use crate::sandbox::{stats, watchdog};
                 tokio::task::spawn_blocking(move || {
-                    let targets: Vec<stats::Target> = watchdog::app_rows().into_iter().chain(watchdog::pid_rows()).map(|w| w.target).collect();
+                    // Containers too (the watchdog's own list): a running service has a row.
+                    let targets: Vec<stats::Target> = watchdog::app_rows().into_iter().chain(watchdog::pid_rows()).chain(inventory::watched()).map(|w| w.target).collect();
                     metrics_answer(stats::meter(), &stats::Live, &targets, &args)
                 })
                 .await
@@ -484,7 +485,11 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
                     let list = |chat: &str| if chat.is_empty() { ops.list_all() } else { ops.list(chat) };
                     match name {
                         "sandbox_jobs" => jobs_answer(&args, &rows, &list),
-                        "sandbox_job" => job_answer(&args, &rows, &list),
+                        // A backup settles in its own call and keeps no journal entry: its id finds its manifest.
+                        "sandbox_job" => Some(job_answer(&args, &rows, &list))
+                            .filter(|out| out["code"] != "not_found")
+                            .or_else(|| backup_job(&args, &crate::app_data_dir().join("sandbox-backups")))
+                            .unwrap_or_else(|| no_job(&args)),
                         "sandbox_job_cancel" => cancel_job(&args, &rows, &list, |id, owner| ops.cancel(id, owner)),
                         _ => timeline_answer(&args, &list, &stored_events),
                     }
@@ -499,10 +504,13 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
                     .unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
             }
             "sandbox_processes" => {
-                let rows: Vec<Row> = inventory::shared().map(|inv| inv.snapshots().into_iter().flat_map(|s| s.rows).collect()).unwrap_or_default();
+                let inv = inventory::shared();
+                let rows: Vec<Row> = inv.as_ref().map(|inv| inv.snapshots().into_iter().flat_map(|s| s.rows).collect()).unwrap_or_default();
+                // After a start or stop the cached state is old until the next listing.
+                let stale = inv.as_ref().and_then(|inv| inv.snapshot("service")).is_some_and(|s| s.stale);
                 // `podman top` runs only on a ready machine; a sleeping one stays asleep.
                 tokio::task::spawn_blocking(move || {
-                    processes_answer(&rows, &asking_chat(&args), &arg(&args, "row_id"), &arg(&args, "cursor"), |container| {
+                    processes_answer(&rows, stale, &asking_chat(&args), &arg(&args, "row_id"), &arg(&args, "cursor"), |container| {
                         top_reply(crate::sandbox::vm::podman_quiet_output(&["top", container, "pid", "comm"].map(String::from)))
                     })
                 })
@@ -1694,15 +1702,16 @@ const PROCESS_PAGE: usize = 100;
 
 /// `sandbox_processes(row_id, cursor)`: `InspectPage<InspectProcess>` for a container row.
 /// Another chat's container is refused; a stopped one is an empty page; `top` reads
-/// `podman top <container> pid comm` (header line first).
-fn processes_answer(rows: &[Row], chat: &str, row_id: &str, cursor: &str, top: impl FnOnce(&str) -> Result<String, Value>) -> Value {
+/// `podman top <container> pid comm` (header line first). With `stale` rows (a start or stop
+/// since the last listing) the cached state is not trusted: `top` answers for it.
+fn processes_answer(rows: &[Row], stale: bool, chat: &str, row_id: &str, cursor: &str, top: impl FnOnce(&str) -> Result<String, Value>) -> Value {
     let Some(row) = rows.iter().find(|r| r.id == row_id && r.kind == "service") else {
         return refusal("not_found", format!("No container row '{row_id}'."), None);
     };
     if !chat.is_empty() && row.owner_chat != chat {
         return refusal("forbidden", "That container belongs to another chat; nothing was read.".into(), None);
     }
-    if row.state != "running" {
+    if row.state != "running" && !stale {
         return json!({"ok": true, "items": [], "next_cursor": null});
     }
     let text = match top(&row.name) {
@@ -1887,6 +1896,28 @@ fn settled(id: &str, action: &str, now: u64, result: Result<Value, String>) -> V
         }
     }
     json!({"ok": true, "job": job})
+}
+
+/// `sandbox_job(job_id)` for a backup: `sandbox_backup` answers its job settled (id
+/// `<volume>-<time>`, [`backup_answer`]) and writes no journal entry, so the id is found again
+/// from the manifest in the asking chat's backups folder (every chat's when none is named).
+#[allow(clippy::disallowed_methods)] // sync: the jobs arm runs inside spawn_blocking
+fn backup_job(args: &Fields, root: &Path) -> Option<Value> {
+    let plain = |s: &str| !s.is_empty() && !s.contains(['/', '\\']) && !s.contains("..");
+    let id = pick(args, "job_id").trim().to_string();
+    let chat = asking_chat(args);
+    if !plain(&id) || !(chat.is_empty() || plain(&chat)) {
+        return None;
+    }
+    let dirs: Vec<PathBuf> = if chat.is_empty() { std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()).collect() } else { vec![root.join(&chat)] };
+    let (path, m) = dirs
+        .iter()
+        .flat_map(|dir| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()))
+        .filter(|p| p.to_string_lossy().ends_with(".manifest.json"))
+        .filter_map(|p| Some((p.clone(), serde_json::from_slice::<Manifest>(&std::fs::read(&p).ok()?).ok()?)))
+        .find(|(_, m)| backup_id(m) == id)?;
+    let check = backup::verify(&path, &backup::Limits::default()).map(|_| json!({"integrity": "pass", "row_id": m.source.engine})).map_err(|e| e.to_string());
+    Some(settled(&id, "backup", m.created, check))
 }
 
 fn find_volume<'a>(vols: &'a [Volume], id: &str) -> Result<&'a Volume, Value> {
@@ -3281,16 +3312,19 @@ mod tests {
     #[test]
     fn processes_of_another_chats_container_are_refused() {
         let rows = [container("web", "chat-a", "running"), container("db", "chat-a", "exited")];
-        let out = processes_answer(&rows, "chat-b", "web", "", |_| panic!("another chat's container is never read"));
+        let out = processes_answer(&rows, false, "chat-b", "web", "", |_| panic!("another chat's container is never read"));
         assert_eq!(out["code"], "forbidden", "{out}");
-        let page = processes_answer(&rows, "chat-a", "web", "", |name| {
+        let page = processes_answer(&rows, false, "chat-a", "web", "", |name| {
             assert_eq!(name, "ducky-web");
             Ok("PID   COMMAND\n1     nginx\n29    nginx\n".into())
         });
         assert_eq!(page["items"][1], json!({"pid": 29, "name": "nginx"}), "{page}");
         assert_eq!(page["next_cursor"], Value::Null);
-        let stopped = processes_answer(&rows, "chat-a", "db", "", |_| panic!("a stopped container runs no podman"));
+        let stopped = processes_answer(&rows, false, "chat-a", "db", "", |_| panic!("a stopped container runs no podman"));
         assert_eq!((stopped["ok"].clone(), stopped["items"].clone()), (json!(true), json!([])), "{stopped}");
+        // Started from the tab since the last listing: the cache still says exited, top answers.
+        let started = processes_answer(&rows, true, "chat-a", "db", "", |_| Ok("PID COMMAND\n1 nginx\n".into()));
+        assert_eq!(started["items"], json!([{"pid": 1, "name": "nginx"}]), "{started}");
     }
 
     struct NoCompose;
@@ -3538,6 +3572,34 @@ mod tests {
         assert_eq!(listed["items"][0]["verified"], true);
         assert_eq!(listed["items"][0]["id"], made["job"]["id"]);
         assert!(include_str!("panel.rs").contains(&["backup::export_volume(io, &pf, ", "&id"].concat()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn metrics_and_stats_measure_the_chats_containers() {
+        // `inventory::watched` turns each lone container, stack and cluster into a
+        // `Measure::Containers` target (inventory's own test); both reads must ask for them.
+        assert!(include_str!("panel.rs").contains(&["chain(watchdog::pid_rows())", ".chain(inventory::watched())"].concat()));
+        assert!(include_str!("tools.rs").contains(&["rows.extend(super::super::inventory::", "watched());"].concat()));
+    }
+
+    #[test]
+    fn a_backups_job_id_is_found_by_sandbox_job() {
+        let (store, io, engine) = shop_db();
+        let base = scratch("backup-jobs");
+        let dir_of = |chat: &str| base.join(chat);
+        let made = backup_answer(&io, &store.list("chat-a"), &engine, &dir_of, u64::MAX, &[], 100);
+        let id = made["job"]["id"].as_str().unwrap().to_string();
+        for asking in [vec![], vec![("chat_id", json!("chat-a"))]] {
+            let mut args: Vec<(&str, Value)> = asking.clone();
+            args.push(("job_id", json!(id)));
+            let found = backup_job(&fields(&args), &base).unwrap_or_else(|| panic!("{id} for {asking:?}"));
+            assert_eq!((&found["job"]["id"], &found["job"]["action"], &found["job"]["state"]), (&json!(id), &json!("backup"), &json!("done")), "{found}");
+            assert_eq!(found["job"]["row_id"], json!(engine));
+        }
+        assert!(backup_job(&fields(&[("chat_id", json!("chat-b")), ("job_id", json!(id))]), &base).is_none(), "another chat's backup");
+        assert!(backup_job(&fields(&[("job_id", json!("../chat-a"))]), &base).is_none());
+        assert!(backup_job(&fields(&[("job_id", json!("nope-1"))]), &base).is_none());
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -4093,7 +4155,7 @@ mod tests {
     #[test]
     fn a_running_containers_processes_are_listed() {
         let rows = [container("web", "chat-a", "running")];
-        let page = processes_answer(&rows, "chat-a", "web", "", |name| top_reply(Ok(format!("PID COMMAND\n7 {name}\n").into_bytes())));
+        let page = processes_answer(&rows, false, "chat-a", "web", "", |name| top_reply(Ok(format!("PID COMMAND\n7 {name}\n").into_bytes())));
         assert_eq!(page["items"], json!([{"pid": 7, "name": "ducky-web"}]), "{page}");
         let source = include_str!("panel.rs");
         assert!(source.contains(&["podman_quiet_output(&[\"top\", container, \"pid\", \"comm\"]"].concat()), "production reads podman top");
@@ -4102,7 +4164,7 @@ mod tests {
     #[test]
     fn processes_of_a_sleeping_machine_answer_empty() {
         let rows = [container("web", "chat-a", "running")];
-        let page = processes_answer(&rows, "chat-a", "web", "", |_| top_reply(Err("Ducky's VM is asleep.".into())));
+        let page = processes_answer(&rows, false, "chat-a", "web", "", |_| top_reply(Err("Ducky's VM is asleep.".into())));
         assert_eq!((page["ok"].clone(), page["items"].clone()), (json!(true), json!([])), "{page}");
         assert_eq!(page["reason"], "Ducky's VM is asleep.");
     }

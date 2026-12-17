@@ -1730,9 +1730,10 @@ fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory
                 return refuse("not_found", format!("No row '{target}' in the Sandbox tab: refresh it."));
             };
             if matches!(action.as_str(), "stop" | "restart") {
-                // Services stop through `sandbox_service_action`; stacks, pods and clusters
-                // through their own pages.
-                if row.kind != "container" {
+                // A lone container is a `service` row in the inventory (`rows::parse_ps`): the
+                // chat's saved container behind it stops here (`podman stop`, never compose).
+                // Stacks, pods and clusters stop through their own pages.
+                if !stoppable_here(&row) {
                     return refuse("unsupported", format!("The Sandbox tab's '{action}' on a {} row isn't served here.", row.kind));
                 }
                 let current = inv.snapshots().iter().map(|s| s.revision).max().unwrap_or(0);
@@ -1753,6 +1754,14 @@ fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory
             }
         }
     }
+}
+
+/// A row the tab's Stop and Restart serve: a lone container, never a stack's, pod's or
+/// cluster's part nor Ducky's own box.
+fn stoppable_here(row: &inventory::Row) -> bool {
+    let detail: Value = serde_json::from_str(&row.detail).unwrap_or_default();
+    let part_of = ["project", "pod", "cluster"].iter().any(|k| !detail[*k].as_str().unwrap_or_default().is_empty());
+    row.kind == "container" || (row.kind == "service" && !part_of && detail["box"] != true && detail["infra"] != true)
 }
 
 /// What a Stop answers when the VM isn't running: nothing was woken to stop it.
@@ -1878,6 +1887,21 @@ pub fn routes(_api: Arc<Api>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tabs_stop_serves_a_lone_container_row() {
+        let row = |kind: &str, detail: Value| inventory::Row { id: "c1".into(), kind: kind.into(), name: "ducky-a-uiweb-1".into(), owner_chat: "a".into(), state: "running".into(), detail: detail.to_string() };
+        // What `rows::parse_ps` makes of the tab's own `sandbox_container_create`.
+        assert!(stoppable_here(&row("service", json!({"project": "", "pod": "", "cluster": "", "box": false, "infra": false}))));
+        assert!(stoppable_here(&row("container", json!({}))));
+        for part in [json!({"project": "shop"}), json!({"pod": "blog"}), json!({"cluster": "dev"}), json!({"box": true}), json!({"infra": true})] {
+            assert!(!stoppable_here(&row("service", part.clone())), "{part}");
+        }
+        assert!(!stoppable_here(&row("cluster", json!({}))));
+        let body = include_str!("mod.rs");
+        let at = body.find("if !stoppable_here(&row)").expect("the stop arm asks stoppable_here");
+        assert!(body[at..].find("stop_container_row(&row, action == \"restart\")").is_some_and(|i| i < 900), "the stop arm stops the saved container");
+    }
 
     #[test]
     fn a_look_at_an_ended_program_says_how_it_ended() {

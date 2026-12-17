@@ -624,6 +624,8 @@ mod live_stats {
             };
             let mut rows = watchdog::app_rows();
             rows.extend(watchdog::pid_rows());
+            // The chat's containers too (the watchdog's own list, cache only).
+            rows.extend(super::super::inventory::watched());
             let targets = my_targets(rows, &me.chat);
             let mut wait = stats_tool::real_wait;
             stats_answer(stats::meter(), &stats::Live, feed.as_ref(), &me, &targets, &asked, &pods, &mut wait)
