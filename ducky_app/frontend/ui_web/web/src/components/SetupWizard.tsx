@@ -349,6 +349,31 @@ function PluginTile({
   );
 }
 
+/** Before anything downloads: take the recommended set in one click, or see every choice first. */
+function SetupChoice({ onAuto, onPick }: { onAuto: () => void; onPick: () => void }) {
+  return (
+    <>
+      <h2 id="setup-wizard-title">How do you want to set up?</h2>
+      <p className="setup-wizard-lead">Nothing installs until you choose. You can change everything later in Settings.</p>
+      <div
+        className="setup-wizard-choice"
+        role="group"
+        aria-label="Setup choice"
+        style={{ display: "grid", gridTemplateColumns: "auto 1fr", gap: 12, alignItems: "center" }}
+      >
+        <button type="button" className="setup-wizard-btn is-primary" onClick={onAuto}>
+          Choose for me
+        </button>
+        <span className="setup-wizard-muted">Installs the recommended plugins (every AI and tool), then you connect an AI.</span>
+        <button type="button" className="setup-wizard-btn is-ghost" onClick={onPick}>
+          Let me pick
+        </button>
+        <span className="setup-wizard-muted">Shows each AI and plugin first, all ticked; untick what you don't want.</span>
+      </div>
+    </>
+  );
+}
+
 function PluginsStep({
   plugins,
   rows,
@@ -1353,6 +1378,9 @@ export function SetupWizard(props: SetupWizardProps) {
     [plugins],
   );
   const installChosen = () => onInstall(chosen.map((p) => p.slug));
+  // Nothing downloads before the person picks how: the recommended set, or every choice shown.
+  const [choice, setChoice] = useState<"" | "auto" | "pick">("");
+  const choosing = !choice && missing.length > 0 && !installing && !props.installError && !failed;
   const installOne = useCallback((slug: string) => onInstall([slug]), [onInstall]);
   // A failed install never traps the page: Skip goes on, plugins can be added later in the Store.
   const stuck = !installing && (Boolean(props.installError) || failed);
@@ -1388,6 +1416,13 @@ export function SetupWizard(props: SetupWizardProps) {
         <button type="button" className="setup-wizard-btn is-primary" onClick={settled(() => onStep("plugins"))}>
           Get started <Icons.ChevronRight />
         </button>
+      </>
+    );
+  } else if (step === "plugins" && choosing) {
+    footer = (
+      <>
+        {backBtn("welcome")}
+        <span />
       </>
     );
   } else if (step === "plugins") {
@@ -1484,7 +1519,16 @@ export function SetupWizard(props: SetupWizardProps) {
           className={`setup-wizard-body is-${onScreen}${leaving ? " is-leaving" : " is-entering"}${goingBack.current ? " is-back" : ""}`}
         >
           {onScreen === "welcome" ? <WelcomeStep /> : null}
-          {onScreen === "plugins" ? (
+          {onScreen === "plugins" && choosing ? (
+            <SetupChoice
+              onAuto={() => {
+                setChoice("auto");
+                installChosen();
+              }}
+              onPick={() => setChoice("pick")}
+            />
+          ) : null}
+          {onScreen === "plugins" && !choosing ? (
             <PluginsStep
               plugins={plugins}
               rows={rows}

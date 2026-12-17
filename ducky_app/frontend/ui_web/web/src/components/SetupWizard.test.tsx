@@ -232,8 +232,28 @@ describe("SetupWizard", () => {
     expect(screen.queryByRole("tooltip")).toBeNull();
   });
 
+  it("asks Choose for me or Let me pick before anything installs", () => {
+    const ready = { phase: "ready" as const };
+    const auto = wizard({ step: "plugins", rows: { openai: ready, uefn: ready } });
+    expect(screen.getByRole("dialog", { name: "How do you want to set up?" })).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "AI models" })).toBeNull();
+    expect(auto.onInstall).not.toHaveBeenCalled();
+    // Choose for me: today's path, every plugin installs.
+    fireEvent.click(screen.getByRole("button", { name: "Choose for me" }));
+    expect(auto.onInstall).toHaveBeenCalledWith(["openai", "uefn"]);
+    expect(screen.getByRole("region", { name: "AI models" })).toBeTruthy();
+    cleanup();
+    // Let me pick: every choice shown, all ticked, nothing installed yet.
+    const pick = wizard({ step: "plugins", rows: { openai: ready, uefn: ready } });
+    fireEvent.click(screen.getByRole("button", { name: "Let me pick" }));
+    expect(screen.getByRole("region", { name: "AI models" }).textContent).toContain("OpenAI");
+    expect(screen.getByRole("button", { name: /Install 2 selected/ })).toBeTruthy();
+    expect(pick.onInstall).not.toHaveBeenCalled();
+  });
+
   it("lists the plugins by group with their Store icon and a ? for the Store text", async () => {
     const props = wizard({ step: "plugins" });
+    fireEvent.click(screen.getByRole("button", { name: "Let me pick" }));
     expect(screen.getByRole("region", { name: "AI models" }).textContent).toContain("OpenAI");
     expect(screen.getByRole("region", { name: "UEFN" }).textContent).toContain("UEFN");
     expect(screen.queryByRole("region", { name: "Art & 3D" })).toBeNull(); // no plugins, no group
@@ -273,6 +293,7 @@ describe("SetupWizard", () => {
     ];
     const ready = { phase: "ready" as const };
     const props = wizard({ step: "plugins", plugins, rows: { openai: ready, uefn: ready, blender: ready } });
+    fireEvent.click(screen.getByRole("button", { name: "Let me pick" }));
     expect(screen.getByRole("button", { name: /Install 3 selected/ })).toBeTruthy();
     fireEvent.click(screen.getByLabelText("Download UEFN"));
     fireEvent.click(screen.getByLabelText("Download Blender"));
