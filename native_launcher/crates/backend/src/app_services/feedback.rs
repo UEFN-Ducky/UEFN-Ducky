@@ -24,8 +24,15 @@ const ORIGIN: &str = "https://uefnducky.org";
 const ERROR_LOG_MAX_BYTES: usize = 8000;
 const SEND_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// `support_dump._SECRET_RE`.
-static SECRET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(sk-[A-Za-z0-9_-]{8,}|Bearer\s+\S+|api[_-]?key\s*[:=]\s*\S+)").expect("a fixed pattern"));
+/// `support_dump._SECRET_RE`: OpenAI-style, Bearer and `api_key=` values, and Google
+/// (`AIza…`), GitHub (`ghp_…`, `github_pat_…`) and Slack (`xox?-…`) keys.
+static SECRET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)(sk-[A-Za-z0-9_-]{8,}|Bearer\s+\S+|api[_-]?key\s*[:=]\s*\S+",
+        r"|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abprs]-[A-Za-z0-9-]{10,})",
+    ))
+    .expect("a fixed pattern")
+});
 
 /// Python's `str.isspace`, which also counts the four separator controls.
 fn py_space(ch: char) -> bool {

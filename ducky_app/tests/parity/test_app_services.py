@@ -65,8 +65,11 @@ def test_feedback_payload_is_the_same(rust_store):
     ]
     for case in cases:
         assert _probe(rust_store, "feedback_payload", **case) == build_payload(**case), case
-    for text in ("Bearer token123 and SK-abcdefghij", "api-key: hunter2", "C:/Users/someone/x.txt"):
+    keys = ("AIzaSyA1b2C3d4E5f6G7h8I9j0KlmnOPQrs", "ghp_" + "a1B2" * 9, "github_pat_" + "x1_" * 10, "xoxb-1234567890-abcdef")
+    for text in ("Bearer token123 and SK-abcdefghij", "api-key: hunter2", "C:/Users/someone/x.txt", *(f"key {k} end" for k in keys)):
         assert _probe(rust_store, "redact", text=text) == _redact(text)
+    for key in keys:
+        assert key not in _redact(f"key {key} end"), key
 
 
 def _sent(fake) -> list:

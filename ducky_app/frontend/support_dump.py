@@ -8,8 +8,11 @@ import time
 from frontend.error_log import format_entries, read_activity, read_errors, trim
 
 _DISCORD_SOFT_CAP = 1800
+# The same pattern as Rust's app_services/feedback.rs SECRET (a parity test compares them).
+# Google (AIza…), GitHub (ghp_/gho_/ghu_/ghs_/ghr_…, github_pat_…) and Slack (xox?-…) keys too.
 _SECRET_RE = re.compile(
-    r"(?i)(sk-[A-Za-z0-9_-]{8,}|Bearer\s+\S+|api[_-]?key\s*[:=]\s*\S+)"
+    r"(?i)(sk-[A-Za-z0-9_-]{8,}|Bearer\s+\S+|api[_-]?key\s*[:=]\s*\S+"
+    r"|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abprs]-[A-Za-z0-9-]{10,})"
 )
 
 

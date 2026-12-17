@@ -79,6 +79,26 @@ fn git_running() -> bool {
     crate::proc::table().values().any(|proc| is_git(&proc.name))
 }
 
+/// Remove `lock` only if no process still has it open for writing: on Windows it is opened
+/// letting nobody else write, which fails while a git that just took it holds it, and is
+/// deleted through that handle. Elsewhere the caller's "no git runs" check is all there is.
+/// ponytail: no such check off Windows (no mandatory locks); add flock probing if it bites.
+fn remove_unused(lock: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_DELETE: u32 = 0x4;
+        let Ok(held) = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_DELETE).open(lock) else { return false };
+        let removed = std::fs::remove_file(lock).is_ok();
+        drop(held);
+        removed
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::remove_file(lock).is_ok()
+    }
+}
+
 /// Remove the locks of `repos` once no git runs (waiting up to `wait` for a just-killed one
 /// to go); what was removed, as `{repo, lock, age_s}`.
 pub fn clean(repos: &[PathBuf], wait: Duration) -> Vec<Value> {
@@ -98,8 +118,12 @@ pub fn clean(repos: &[PathBuf], wait: Duration) -> Vec<Value> {
             continue;
         }
         for lock in locks {
+            // A git that started since the check above owns its lock now: leave them all.
+            if git_running() {
+                break;
+            }
             let age = std::fs::metadata(&lock).and_then(|meta| meta.modified()).ok().and_then(|at| SystemTime::now().duration_since(at).ok()).map_or(0.0, |age| age.as_secs_f64());
-            if std::fs::remove_file(&lock).is_ok() {
+            if remove_unused(&lock) {
                 removed.push(json!({"repo": repo.to_string_lossy(), "lock": lock.to_string_lossy(), "age_s": (age * 10.0).round() / 10.0}));
             }
         }
@@ -130,5 +154,19 @@ mod tests {
         assert_eq!(lock_files(&tree).len(), 3, "its own index lock and the common dir's two");
         assert!(is_git("git.exe") && is_git("GIT") && !is_git("gitk.exe"));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_lock_someone_still_writes_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!("ducky-git-lock-held-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = dir.join("index.lock");
+        let writer = std::fs::File::create(&lock).unwrap();
+        if cfg!(windows) {
+            assert!(!remove_unused(&lock) && lock.exists(), "a git still writing keeps its lock");
+        }
+        drop(writer);
+        assert!(remove_unused(&lock) && !lock.exists(), "a left-over lock goes");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -232,9 +232,14 @@ pub fn start(api: Arc<Api>) {
     if STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
+    // A weak handle, as keep::start_ticker: the loop never keeps the app alive on its own,
+    // and ends once the app is gone.
+    let api = Arc::downgrade(&api);
     tokio::spawn(async move {
         loop {
-            sync_round(&api).await;
+            let Some(app) = api.upgrade() else { return };
+            sync_round(&app).await;
+            drop(app);
             tokio::select! {
                 _ = tokio::time::sleep(SYNC_EVERY) => {}
                 _ = WAKE.notified() => {}
