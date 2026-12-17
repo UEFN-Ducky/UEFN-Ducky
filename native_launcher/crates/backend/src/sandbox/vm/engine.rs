@@ -433,6 +433,12 @@ pub trait Driver: Send + Sync {
     /// Ducky's Podman or Lima folder exists; on Linux, where the engine is the PC's own Podman,
     /// `podman` is on PATH. A file check: never runs a program.
     fn set_up_before(&self) -> bool;
+    /// A running machine shows this Ducky's sandboxes folder at `/ducky/data`. False sends it
+    /// through [`Driver::start`] once, which mounts it: a machine another Ducky process started
+    /// (its own data root) read Ready, and every run here failed `statfs /ducky/data/<sandbox>`.
+    fn mounted_here(&self) -> bool {
+        true
+    }
     /// The pinned engine client and the machine as `upgrade::switch` drives it; None where
     /// there is no client to move (Linux, macOS, or the pin not unpacked yet).
     fn upgrade_target(&self) -> Option<Upgrade<'_>> {
@@ -751,6 +757,24 @@ impl Driver for PodmanDriver {
 
     fn has_machine(&self) -> bool {
         self.os != Os::Linux
+    }
+
+    // ponytail: asked once per run; a later remount by another process isn't noticed. A
+    // false sends one start (`windows_ready` mounts this folder), never a start per job.
+    fn mounted_here(&self) -> bool {
+        static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if self.os != Os::Windows || ASKED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return true;
+        }
+        // `windows::mount_data` writes this marker into the folder before mounting it, so the
+        // machine sees it only when `/ducky/data` is this folder.
+        let Some(marker) = super::super::wsl::mount_marker(&super::super::paths::root()) else { return true };
+        let Some(name) = marker.file_name().map(|n| n.to_string_lossy().into_owned()) else { return true };
+        if !marker.is_file() {
+            return false;
+        }
+        let inside = format!("{}/{name}", super::paths::MACHINE_ROOT);
+        self.run_tool(&["machine", "ssh", self.machine.as_str(), "podman", "unshare", "test", "-e", inside.as_str()], CALL_LIMIT).is_ok_and(|ran| ran.ok)
     }
 
     fn containers(&self) -> VmResult<String> {
@@ -1098,6 +1122,8 @@ impl VmEngine {
             }
             w = self.work.lock().unwrap_or_else(|p| p.into_inner());
             let job = match state {
+                // Running, but `/ducky/data` is another data root's: one start mounts this one.
+                MachineState::Ready if !ran_one && !self.driver.mounted_here() => Job::Starting,
                 MachineState::Ready => {
                     self.finish(&mut w, Ok(()));
                     drop(w);
@@ -1529,6 +1555,8 @@ pub(crate) mod tests {
     /// A Windows machine in memory: set up, running, counted.
     #[derive(Default)]
     pub(crate) struct FakeDriver {
+        /// `mounted_here` answers false once (another data root's mount), then true.
+        pub unmounted: std::sync::atomic::AtomicBool,
         pub set_up: AtomicU32,
         pub starts: AtomicU32,
         pub stops: AtomicU32,
@@ -1658,6 +1686,9 @@ pub(crate) mod tests {
         fn has_machine(&self) -> bool {
             self.0.has_machine()
         }
+        fn mounted_here(&self) -> bool {
+            !self.0.unmounted.swap(false, Ordering::SeqCst)
+        }
         fn upgrade_target(&self) -> Option<Upgrade<'_>> {
             self.0.upgrade_target()
         }
@@ -1691,6 +1722,19 @@ pub(crate) mod tests {
 
     fn recorded(dir: &Path) -> String {
         upgrade::read_record(&upgrade::record_path(dir)).unwrap().current.version
+    }
+
+    #[test]
+    fn a_running_machine_without_this_folder_mounted_is_started_once() {
+        let (e, fake) = engine(Duration::ZERO, Duration::from_secs(10));
+        no_inventory(&e);
+        // Running and answering, started by another process with its own data root.
+        *fake.state.lock().unwrap() = (true, true);
+        fake.unmounted.store(true, Ordering::SeqCst);
+        assert_eq!(e.ensure_ready(), Ok(()));
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 1, "one start mounts this folder");
+        assert_eq!(e.ensure_ready(), Ok(()));
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 1, "mounted: a ready machine is used as it is");
     }
 
     #[test]
