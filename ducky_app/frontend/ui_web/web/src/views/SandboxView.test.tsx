@@ -60,6 +60,14 @@ it("a Stop that answers its tab job is followed until it ends", async () => {
   expect(await followTabJob({ ok: true, job: { id: 7, state: "running" } }, failed, 0)).toEqual({ ok: true, job: { id: 7, state: "running" } });
 });
 
+it("a tab job's follow-up stops once the tab closes", async () => {
+  const read = vi.fn(async () => ({ job: { id: "tab-z", state: "running" } }));
+  const closed = new AbortController();
+  closed.abort();
+  expect(await followTabJob({ ok: true, job: { id: "tab-z", state: "running" } }, read, 0, 600, closed.signal)).toEqual({ ok: true });
+  expect(read).not.toHaveBeenCalled();
+});
+
 const sandboxCss = readFileSync("src/theme/styles/sandbox.css", "utf8"); // vitest runs in the web folder
 
 const meter = (memory_mb: number, disk_mb?: number) => ({ memory_mb, cpu_percent: 1, at: 1, ...(disk_mb ? { disk_mb } : {}) });

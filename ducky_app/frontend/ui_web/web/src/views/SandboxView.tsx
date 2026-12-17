@@ -261,11 +261,19 @@ const isRefusal = (r: unknown): r is SandboxRefusal => refused(r) && typeof r.co
 /** A Start / Stop / Restart answers its tab job at once (a restart can take 45 s, past the
  *  call's 30 s); this follows it with `sandbox_job` and answers how it ended. Any other
  *  answer is returned as it is. */
-export async function followTabJob(answer: unknown, read: (id: string) => Promise<unknown>, waitMs = 1000, maxPolls = 600): Promise<unknown> {
+export async function followTabJob(
+  answer: unknown,
+  read: (id: string) => Promise<unknown>,
+  waitMs = 1000,
+  maxPolls = 600,
+  signal?: AbortSignal,
+): Promise<unknown> {
   const job = (answer as { job?: { id?: unknown; state?: string } } | null)?.job;
   if (!job || typeof job.id !== "string" || !job.id.startsWith("tab-") || job.state !== "running") return answer;
   for (let i = 0; i < maxPolls; i++) {
     await new Promise((done) => setTimeout(done, waitMs));
+    // The tab closed: stop asking (it went on for up to 10 minutes); the job itself runs on.
+    if (signal?.aborted) return { ok: true };
     const now = ((await read(job.id).catch(() => null)) as { job?: { state?: string; error?: string; result?: unknown } } | null)?.job;
     if (now && now.state !== "running") return now.result ?? { ok: now.state === "done", error: now.error };
   }
@@ -801,13 +809,16 @@ function OsPicker({ chatId, setUpVm }: { chatId: string; setUpVm?: () => Promise
 
   useEffect(() => {
     let live = true;
-    void panelCall<({ ok: true } & SandboxOsInfo) | Refused>("sandbox_os_get", chatId).then((r) => {
-      if (!live) return;
-      // A Ducky without the picker (unsupported) shows nothing rather than an error.
-      if (refused(r)) return setError(r.code === "unsupported" ? "" : r.error ?? "Couldn't read the sandbox's OS.");
-      setInfo(r);
-      setValue(r.os);
-    });
+    void panelCall<({ ok: true } & SandboxOsInfo) | Refused>("sandbox_os_get", chatId).then(
+      (r) => {
+        if (!live) return;
+        // A Ducky without the picker (unsupported) shows nothing rather than an error.
+        if (refused(r)) return setError(r.code === "unsupported" ? "" : r.error ?? "Couldn't read the sandbox's OS.");
+        setInfo(r);
+        setValue(r.os);
+      },
+      () => live && setError("Couldn't read the sandbox's OS."),
+    );
     return () => void (live = false);
   }, [chatId, reloads]);
 
@@ -815,8 +826,15 @@ function OsPicker({ chatId, setUpVm }: { chatId: string; setUpVm?: () => Promise
     setValue(next);
     setError("");
     setBusy(true);
-    const r = await panelCall<{ ok: true; os: string } | Refused>("sandbox_os_set", next, chatId);
-    setBusy(false);
+    let r: { ok: true; os: string } | Refused;
+    try {
+      r = await panelCall<{ ok: true; os: string } | Refused>("sandbox_os_set", next, chatId);
+    } catch (e) {
+      r = { ok: false, error: (e as Error).message || "The OS wasn't changed." } as Refused;
+    } finally {
+      // A call that threw used to leave the picker greyed out for good.
+      setBusy(false);
+    }
     if (refused(r)) {
       setError(r.error ?? "The OS wasn't changed.");
       setValue(info?.os ?? ""); // back to the saved value
@@ -1075,7 +1093,17 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
   const returnTo = useRef<{ el: Element | null; rowId?: string; scroll: number } | null>(null);
   const restorePending = useRef(false);
 
-  useEffect(() => () => void (mounted.current = false), []);
+  // Aborted when the tab closes: a Start / Stop job's follow-up stops polling.
+  const unmounted = useRef(new AbortController());
+  useEffect(() => {
+    // Made here, not only at first render: a remount (StrictMode) gets a live one again.
+    mounted.current = true;
+    unmounted.current = new AbortController();
+    return () => {
+      mounted.current = false;
+      unmounted.current.abort();
+    };
+  }, []);
   useEffect(() => {
     remembered = { selection, tab, page };
   }, [selection, tab, page]);
@@ -1147,7 +1175,8 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
       const results: unknown[] = [];
       try {
         const r = await work();
-        const follow = (x: unknown) => followTabJob(x, (id) => panelCall("sandbox_job", id));
+        const follow = (x: unknown) =>
+          followTabJob(x, (id) => panelCall("sandbox_job", id), 1000, 600, unmounted.current.signal);
         if (Array.isArray(r)) {
           for (const s of r as PromiseSettledResult<unknown>[]) results.push(s.status === "fulfilled" ? await follow(s.value) : { ok: false, error: String(s.reason) });
         } else results.push(await follow(r));
