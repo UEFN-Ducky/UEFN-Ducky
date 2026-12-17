@@ -60,6 +60,7 @@ pub fn native_snapshots(rows: Vec<Row>) -> Vec<Snapshot> {
             live: true,
             epoch: 0,
             revision: 0,
+            changed: 0,
         })
         .collect()
 }
@@ -82,9 +83,11 @@ pub fn native_rows() -> Vec<Snapshot> {
     native_snapshots(out)
 }
 
-/// The rows' generation: the newest revision any kind's listing applied (0 without an engine).
+/// The rows' generation: the newest revision that changed what any kind's rows show (0 without
+/// an engine). A refresh that finds the same rows, or a read (processes, files), keeps it, so a
+/// Stop picked a moment ago is not refused as stale.
 pub fn generation(inv: Option<&Inventory>) -> u64 {
-    inv.map_or(0, |inv| inv.snapshots().iter().map(|s| s.revision).max().unwrap_or(0))
+    inv.map_or(0, |inv| inv.snapshots().iter().map(|s| s.changed).max().unwrap_or(0))
 }
 
 /// One page of rows. `kind` empty or "all" means every kind.

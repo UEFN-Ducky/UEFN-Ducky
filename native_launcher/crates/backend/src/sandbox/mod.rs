@@ -1717,10 +1717,54 @@ const CLUSTER_REMOVE: &str = "Remove a cluster from its Kubernetes page.";
 /// remove and VM start / stop. The row and its owner come from the inventory, never from the
 /// caller's text.
 fn row_actions(name: &'static str, args: Fields) -> Value {
-    row_actions_with(name, &args, inventory::shared().as_deref(), vm::production().as_deref())
+    row_actions_with(name, &args, inventory::shared().as_deref(), vm::production().as_deref(), &tab_job)
 }
 
-fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory>, engine: Option<&dyn vm::Engine>) -> Value {
+/// Slow work a tab action hands off: its job key and the work. Production runs it as a
+/// [`tab_job`]; a test runs it inline.
+type Defer<'a> = &'a dyn Fn(String, Box<dyn FnOnce() -> Value + Send>) -> Value;
+
+/// The tab's Start, Stop and Restart, off the panel's call: a restart took about 45 s and a stop
+/// up to 30 s, so the 30 s call answered "timed out" for work that went on and finished (S9.23
+/// rerun 4). Keyed like the operation; read with `sandbox_job(job_id)` ([`tab_job_status`]).
+static TAB_JOBS: LazyLock<Mutex<Vec<(String, Value)>>> = LazyLock::new(Mutex::default);
+/// Finished tab jobs kept for the tab to read.
+const TAB_JOBS_KEPT: usize = 64;
+
+/// Run `work` as tab job `key` and answer `{ok, job}` at once. That job still running (a double
+/// click) is answered again, never run twice; a finished one runs again.
+fn tab_job(key: String, work: Box<dyn FnOnce() -> Value + Send>) -> Value {
+    let job = json!({"id": key, "state": "running"});
+    {
+        let mut jobs = locked(&TAB_JOBS);
+        if let Some((_, running)) = jobs.iter().find(|(id, job)| *id == key && job["state"] == "running") {
+            return json!({"ok": true, "job": running});
+        }
+        jobs.retain(|(id, _)| *id != key);
+        while jobs.len() >= TAB_JOBS_KEPT {
+            let Some(at) = jobs.iter().position(|(_, job)| job["state"] != "running") else { break };
+            jobs.remove(at);
+        }
+        jobs.push((key.clone(), job.clone()));
+    }
+    std::thread::spawn(move || {
+        let out = work();
+        let mut jobs = locked(&TAB_JOBS);
+        if let Some((_, job)) = jobs.iter_mut().find(|(id, _)| *id == key) {
+            job["state"] = json!(if out["ok"] == true { "done" } else { "failed" });
+            job["error"] = out["error"].clone();
+            job["result"] = out;
+        }
+    });
+    json!({"ok": true, "job": job})
+}
+
+/// A tab job by its id (`sandbox_job`), or None for any other job id.
+pub(crate) fn tab_job_status(id: &str) -> Option<Value> {
+    locked(&TAB_JOBS).iter().find(|(key, _)| key == id).map(|(_, job)| job.clone())
+}
+
+fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory>, engine: Option<&dyn vm::Engine>, defer: Defer) -> Value {
     let refuse = |code: &str, error: String| json!({"ok": false, "code": code, "error": error});
     let action = text(args, "action");
     let served = match name {
@@ -1746,8 +1790,8 @@ fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory
     let target = if name == "sandbox_image_remove" { text(args, "id") } else { text(args, "row_id") };
     // Keyed by the rows as the backend has them now, never by what the tab sent: the tab sent
     // null, so every Start of a row had one key and replayed the first start's answer (S9.23).
-    // Each start, stop and restart lists the rows again (below), so the next click is new; a
-    // double click with nothing changed between still runs once.
+    // Each start, stop and restart lists the rows again when it ends, so the next click is new;
+    // a double click with nothing changed between still runs once.
     let current = rows::generation(Some(inv));
     let op = tab_op(name, &action, &target, inv);
     match name {
@@ -1775,20 +1819,34 @@ fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory
                 if args.get("generation").and_then(Value::as_u64).is_some_and(|seen| seen != current) {
                     return json!({"ok": false, "code": "stale_generation", "error": "The Sandbox tab's rows changed since you picked them; nothing ran.", "fix": "Look at the rows again, then retry."});
                 }
-                let out = stop_container_row(&row, action == "restart");
-                relist(inv);
-                return out;
+                let restart = action == "restart";
+                return defer(op.0, Box::new(move || {
+                    let out = stop_container_row(&row, restart);
+                    relist_shared();
+                    out
+                }));
             }
             let owner = vm::OwnerKey::new(row.owner_chat.clone(), row.owner_chat.clone());
+            if action == "start" {
+                // Checked here, run as a job: the start's own engine and rows are read again there.
+                let key = op.0.clone();
+                return defer(key, Box::new(move || {
+                    let (Some(inv), Some(engine)) = (inventory::shared(), vm::production()) else {
+                        return json!({"ok": false, "code": "disconnected", "error": "Ducky's Linux VM is not set up on this PC yet."});
+                    };
+                    let Ok(click) = wsl::LocalClick::from_panel(true) else { return json!({"ok": false, "code": "forbidden"}) };
+                    let model = |_: &str, _: &str| -> Option<String> { None };
+                    let ctx = actions::Ctx { inv: &inv, engine: Some(engine.as_ref()), owner: &owner, model: &model };
+                    let out = actions::start_container(&ctx, &click, &row.owner_chat, &row.name, &op);
+                    relist(&inv);
+                    out
+                }));
+            }
             // ponytail: no reader of the verified private compose / kube file on main yet, so a
             // stack or pod row answers `unsupported` from `start_job` / `remove_jobs`.
             let model = |_: &str, _: &str| -> Option<String> { None };
             let ctx = actions::Ctx { inv, engine: Some(engine), owner: &owner, model: &model };
-            let out = if action == "start" {
-                actions::start_container(&ctx, &click, &row.owner_chat, &row.name, &op)
-            } else {
-                actions::remove_container(&ctx, &click, &row.owner_chat, &row.name, &|_| Err(CLUSTER_REMOVE.to_string()), &op)
-            };
+            let out = actions::remove_container(&ctx, &click, &row.owner_chat, &row.name, &|_| Err(CLUSTER_REMOVE.to_string()), &op);
             relist(inv);
             out
         }
@@ -1807,6 +1865,13 @@ fn relist(inv: &inventory::Inventory) {
     inv.invalidate(None);
     for kind in inv.kinds() {
         inv.refresh(&kind);
+    }
+}
+
+/// [`relist`] on the app's inventory, from a tab job's thread.
+fn relist_shared() {
+    if let Some(inv) = inventory::shared() {
+        relist(&inv);
     }
 }
 
@@ -1954,7 +2019,7 @@ mod tests {
         assert!(!stoppable_here(&row("cluster", json!({}))));
         let body = include_str!("mod.rs");
         let at = body.find("if !stoppable_here(&row)").expect("the stop arm asks stoppable_here");
-        assert!(body[at..].find("stop_container_row(&row, action == \"restart\")").is_some_and(|i| i < 900), "the stop arm stops the saved container");
+        assert!(body[at..].find("stop_container_row(&row, restart)").is_some_and(|i| i < 900), "the stop arm stops the saved container");
     }
 
     #[test]
@@ -2415,9 +2480,14 @@ mod tests {
         }
     }
 
+    /// A test's [`Defer`]: the work runs now, on the caller's thread.
+    fn inline(_: String, work: Box<dyn FnOnce() -> Value + Send>) -> Value {
+        work()
+    }
+
     #[test]
     fn a_start_after_a_stop_is_a_new_job_and_the_rows_carry_their_generation() {
-        let (inv, _, _) = crate::sandbox::inventory::tests::setup(vm::EngineState::Ready, 1);
+        let (inv, probe, _) = crate::sandbox::inventory::tests::setup(vm::EngineState::Ready, 1);
         let _watch = inv.watch();
         inv.tick();
         let page = rows::rows(&inv, "", 0, "");
@@ -2426,21 +2496,67 @@ mod tests {
         // A double click with nothing changed between: one key, so one run.
         let first = tab_op("sandbox_action", "start", "svc-000", &inv);
         assert_eq!(first, tab_op("sandbox_action", "start", "svc-000", &inv));
-        // Each start, stop and restart lists the rows again: the next Start is its own job,
-        // never the first start's answer replayed (the tab sent null and every key was one).
+        // Listing again and finding the same rows (a read's refresh, the timer's) moves nothing.
+        relist(&inv);
+        relist(&inv);
+        assert_eq!(rows::generation(Some(&inv)), generation, "the same rows keep their generation");
+        // The stop changed the row: the next Start is its own job, never the first one replayed.
+        probe.rows.lock().unwrap()[0].state = "exited".into();
         relist(&inv);
         assert_ne!(first, tab_op("sandbox_action", "start", "svc-000", &inv));
         assert!(rows::generation(Some(&inv)) > generation, "the stop guard sees the rows changed");
-        // Every action arm relists, and the stop guard compares the rows' own generation.
+        // Every action arm relists when its work ends, and the stop guard compares the rows' own generation.
         let actions = body_of("fn row_actions_with(");
-        assert_eq!(actions.matches("relist(inv);").count(), 2, "stop/restart and start/delete");
+        assert_eq!(actions.matches("relist_shared();").count() + actions.matches("relist(&inv);").count() + actions.matches("relist(inv);").count(), 3, "stop/restart, start, delete");
         assert!(actions.contains("let current = rows::generation(Some(inv));") && actions.contains("seen != current"));
+    }
+
+    #[test]
+    fn a_stop_picked_after_reads_runs_and_a_slow_one_answers_a_job() {
+        let (inv, _, _) = crate::sandbox::inventory::tests::setup(vm::EngineState::Ready, 1);
+        let _watch = inv.watch();
+        inv.tick();
+        let picked = rows::generation(Some(&inv));
+        // Two reads later (each lists the kinds again), the Stop given that generation still runs.
+        relist(&inv);
+        relist(&inv);
+        let engine = vm::FakeEngine::sleeping();
+        let stop = Fields::from_iter([("action".to_string(), json!("stop")), ("row_id".to_string(), json!("svc-000")), ("generation".to_string(), json!(picked))]);
+        let answer = row_actions_with("sandbox_action", &stop, Some(&inv), Some(&engine as &dyn vm::Engine), &inline);
+        assert_ne!(answer["code"], "stale_generation", "{answer}");
+        // A stop that takes long answers its job at once; the job ends done.
+        let key = format!("tab-test-slow-{}", std::process::id());
+        let started = Instant::now();
+        let answer = tab_job(key.clone(), Box::new(|| {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            json!({"ok": true, "stopped": true})
+        }));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "answered at once");
+        assert_eq!((answer["job"]["id"].clone(), answer["job"]["state"].clone()), (json!(key), json!("running")), "{answer}");
+        // A second click while it runs is the same job, never a second run.
+        assert_eq!(tab_job(key.clone(), Box::new(|| panic!("ran twice")))["job"]["state"], "running");
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while tab_job_status(&key).is_some_and(|job| job["state"] == "running") && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let job = tab_job_status(&key).expect("kept");
+        assert_eq!((job["state"].clone(), job["result"]["stopped"].clone()), (json!("done"), json!(true)), "{job}");
+        // A failed one says why.
+        let failed = format!("{key}-failed");
+        tab_job(failed.clone(), Box::new(|| json!({"ok": false, "error": "no such container"})));
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while tab_job_status(&failed).is_some_and(|job| job["state"] == "running") && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(tab_job_status(&failed).unwrap()["error"], "no such container");
+        // The tab's actions hand their slow work to the job; the panel's job read finds it.
+        assert!(body_of("fn row_actions(").contains("&tab_job"));
     }
 
     #[test]
     fn stop_on_a_container_row_runs_the_containers_stop() {
         let actions = body_of("fn row_actions_with(");
-        let stop = actions.find("stop_container_row(&row, action == \"restart\")").expect("stop and restart arm");
+        let stop = actions.find("stop_container_row(&row, restart)").expect("stop and restart arm");
         assert!(actions.find("inv.snapshots().into_iter().flat_map(|s| s.rows).find(|r| r.id == target)").unwrap() < stop, "the row comes from the inventory by row_id");
         assert!(actions[..stop].contains("!stoppable_here(&row)"), "only a lone container row");
         assert!(actions[..stop].contains("stale_generation"));
@@ -2448,7 +2564,7 @@ mod tests {
         assert!(body.contains("containers::with_live(&row.owner_chat") && body.contains("containers::stop(ctx, &saved)"), "{body}");
         // Without a VM there is no row to click: the arm sits after the disconnected check.
         let start = Fields::from_iter([("action".to_string(), json!("stop")), ("row_id".to_string(), json!("ctr-web"))]);
-        assert_eq!(row_actions_with("sandbox_action", &start, None, None)["code"], "disconnected");
+        assert_eq!(row_actions_with("sandbox_action", &start, None, None, &inline)["code"], "disconnected");
     }
 
     #[test]
@@ -2561,10 +2677,10 @@ mod tests {
     #[test]
     fn an_unknown_row_action_is_unsupported() {
         let pause = Fields::from_iter([("action".to_string(), json!("pause")), ("row_id".to_string(), json!("svc-1"))]);
-        let answer = row_actions_with("sandbox_action", &pause, None, None);
+        let answer = row_actions_with("sandbox_action", &pause, None, None, &inline);
         assert_eq!(answer["code"], "unsupported");
         assert!(answer["error"].as_str().unwrap().contains("pause"), "{answer}");
-        assert_eq!(row_actions_with("sandbox_frobnicate", &Fields::new(), None, None)["code"], "unsupported");
+        assert_eq!(row_actions_with("sandbox_frobnicate", &Fields::new(), None, None, &inline)["code"], "unsupported");
     }
 
     #[test]
@@ -2572,7 +2688,7 @@ mod tests {
         let start = Fields::from_iter([("action".to_string(), json!("start")), ("row_id".to_string(), json!("svc-1"))]);
         let image = Fields::from_iter([("id".to_string(), json!("sha256:abc"))]);
         for (name, args) in [("sandbox_action", &start), ("sandbox_image_remove", &image), ("sandbox_vm_stop", &Fields::new())] {
-            let answer = row_actions_with(name, args, None, None);
+            let answer = row_actions_with(name, args, None, None, &inline);
             assert_eq!(answer["code"], "disconnected", "{name}: {answer}");
             assert_eq!(answer["ok"], false);
         }

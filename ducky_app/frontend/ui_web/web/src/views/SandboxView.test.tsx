@@ -36,6 +36,7 @@ import {
   makeComposeApi,
   SANDBOX_ROWS_PAGE,
   SandboxView,
+  followTabJob,
   forgetSandboxSelection,
   makeRecoveryApi,
   makeRunImageApi,
@@ -45,6 +46,19 @@ import {
 } from "./SandboxView";
 import type { ContainerSpec } from "./sandbox/RunImage";
 import { readFileSync } from "node:fs";
+
+it("a Stop that answers its tab job is followed until it ends", async () => {
+  const states = [{ job: { id: "tab-x", state: "running" } }, { job: { id: "tab-x", state: "done", result: { ok: true, stopped: true } } }];
+  const read = vi.fn(async () => states.shift());
+  expect(await followTabJob({ ok: true, job: { id: "tab-x", state: "running" } }, read, 0)).toEqual({ ok: true, stopped: true });
+  expect(read).toHaveBeenCalledTimes(2);
+  // A failed one says why; an answer without a tab job (an older backend, a refusal) is kept.
+  const failed = vi.fn(async () => ({ job: { id: "tab-y", state: "failed", error: "no such container" } }));
+  expect(await followTabJob({ ok: true, job: { id: "tab-y", state: "running" } }, failed, 0)).toEqual({ ok: false, error: "no such container" });
+  const plain = { ok: false, code: "stale_generation", error: "rows changed" };
+  expect(await followTabJob(plain, failed, 0)).toBe(plain);
+  expect(await followTabJob({ ok: true, job: { id: 7, state: "running" } }, failed, 0)).toEqual({ ok: true, job: { id: 7, state: "running" } });
+});
 
 const sandboxCss = readFileSync("src/theme/styles/sandbox.css", "utf8"); // vitest runs in the web folder
 

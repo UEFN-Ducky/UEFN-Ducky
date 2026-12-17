@@ -258,6 +258,20 @@ const refused = (r: unknown): r is Refused => !!r && typeof r === "object" && (r
 /** A sandbox refusal (has a `code`), as opposed to a page result that is itself `ok: false`. */
 const isRefusal = (r: unknown): r is SandboxRefusal => refused(r) && typeof r.code === "string";
 
+/** A Start / Stop / Restart answers its tab job at once (a restart can take 45 s, past the
+ *  call's 30 s); this follows it with `sandbox_job` and answers how it ended. Any other
+ *  answer is returned as it is. */
+export async function followTabJob(answer: unknown, read: (id: string) => Promise<unknown>, waitMs = 1000, maxPolls = 600): Promise<unknown> {
+  const job = (answer as { job?: { id?: unknown; state?: string } } | null)?.job;
+  if (!job || typeof job.id !== "string" || !job.id.startsWith("tab-") || job.state !== "running") return answer;
+  for (let i = 0; i < maxPolls; i++) {
+    await new Promise((done) => setTimeout(done, waitMs));
+    const now = ((await read(job.id).catch(() => null)) as { job?: { state?: string; error?: string; result?: unknown } } | null)?.job;
+    if (now && now.state !== "running") return now.result ?? { ok: now.state === "done", error: now.error };
+  }
+  return { ok: false, error: "It is still running; the rows show it when it ends." };
+}
+
 /** Calls a panel method by name; one this build doesn't serve answers `unsupported`. */
 export function panelCall<T>(name: string, ...args: unknown[]): Promise<T> {
   const fn = (getApi() as unknown as Record<string, unknown> | null)?.[name];
@@ -1132,9 +1146,10 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
       const results: unknown[] = [];
       try {
         const r = await work();
+        const follow = (x: unknown) => followTabJob(x, (id) => panelCall("sandbox_job", id));
         if (Array.isArray(r)) {
-          for (const s of r as PromiseSettledResult<unknown>[]) results.push(s.status === "fulfilled" ? s.value : { ok: false, error: String(s.reason) });
-        } else results.push(r);
+          for (const s of r as PromiseSettledResult<unknown>[]) results.push(s.status === "fulfilled" ? await follow(s.value) : { ok: false, error: String(s.reason) });
+        } else results.push(await follow(r));
       } catch (e) {
         results.push({ ok: false, error: (e as Error).message });
       }

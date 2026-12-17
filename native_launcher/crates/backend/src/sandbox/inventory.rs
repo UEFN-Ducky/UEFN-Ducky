@@ -66,6 +66,11 @@ pub struct Row {
     pub detail: String,
 }
 
+/// What a row shows the person: its id, name and state (never the detail's changing text).
+fn visible(rows: &[Row]) -> Vec<(&str, &str, &str)> {
+    rows.iter().map(|r| (r.id.as_str(), r.name.as_str(), r.state.as_str())).collect()
+}
+
 /// What the inventory asks the engine. `state` is a health read and never wakes it;
 /// `list` is the one real probe, one call per kind however many rows come back.
 pub trait Probe: Send + Sync {
@@ -423,6 +428,9 @@ pub struct Snapshot {
     pub live: bool,
     pub epoch: u64,
     pub revision: u64,
+    /// The revision whose listing last changed what the rows show (ids, names, states); a
+    /// listing that finds the same rows keeps it. `rows::generation` reads this.
+    pub changed: u64,
 }
 
 #[derive(Default)]
@@ -432,6 +440,8 @@ struct Shelf {
     last_try_ms: Option<u64>,
     error: Option<String>,
     applied_rev: u64,
+    /// The revision that last changed the visible rows ([`Snapshot::changed`]).
+    changed_rev: u64,
     applied_epoch: u64,
     /// The issued revision when it was invalidated; a refresh started after it clears it.
     dirty_since: Option<u64>,
@@ -542,6 +552,7 @@ impl Inventory {
             live: up && current && shelf.last_ok_ms.is_some() && shelf.error.is_none(),
             epoch: s.epoch,
             revision: shelf.applied_rev,
+            changed: shelf.changed_rev,
         })
     }
 
@@ -588,6 +599,11 @@ impl Inventory {
                 shelf.last_try_ms = Some(now);
                 match answer {
                     Ok(rows) => {
+                        // Every refresh (a read's, the timer's) is a new revision; what the rows
+                        // show only moves on a real change (S9.23 rerun 4: 73 → 82 while idle).
+                        if shelf.last_ok_ms.is_none() || visible(&rows) != visible(&shelf.rows) {
+                            shelf.changed_rev = rev;
+                        }
                         shelf.rows = rows;
                         shelf.last_ok_ms = Some(now);
                         shelf.error = None;

@@ -494,6 +494,10 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
                     match name {
                         "sandbox_jobs" => jobs_answer(&args, &rows, &list),
                         // A backup settles in its own call and keeps no journal entry: its id finds its manifest.
+                        // The tab's own Start / Stop / Restart run as tab jobs (`tab-…` ids).
+                        "sandbox_job" if crate::sandbox::tab_job_status(&pick(&args, "job_id")).is_some() => {
+                            json!({"ok": true, "job": crate::sandbox::tab_job_status(&pick(&args, "job_id"))})
+                        }
                         "sandbox_job" => Some(job_answer(&args, &rows, &list))
                             .filter(|out| out["code"] != "not_found")
                             .or_else(|| backup_job(&args, &crate::app_data_dir().join("sandbox-backups")))
