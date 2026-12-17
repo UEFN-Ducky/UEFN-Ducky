@@ -237,33 +237,36 @@ fn routes(api: Arc<api::Api>) -> Router {
         .merge(tools_web::routes(Arc::clone(&api)));
     // An agent's `/mcp` session lives as long as the agent: outside the call limit.
     let mut mcp = mcp::server::router(Arc::clone(&api));
-    // The repo route opens sealed rows for whoever asks: only under the parity tests,
-    // which mark their environment with this.
-    if std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some() {
+    // The test probes (`/__rs/*`): the repo route opens sealed rows for whoever asks, and
+    // `panel_chats` can point turns at any URL. Compiled only into the parity tests' build
+    // (`--features parity-tests`), mounted only when they mark their environment, and still
+    // behind the secret and this PC's Host.
+    if cfg!(feature = "parity-tests") && std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some() {
+        let mut tests = Router::new();
         let store = Router::new().route("/__rs/store/{repo}/{function}", post(store::http::call));
-        routes = routes.merge(store.with_state(Arc::clone(&api.repos)));
-        routes = routes.merge(Router::new().route("/__rs/api/methods", get(api::router::reaches)).with_state(Arc::clone(&api)));
+        tests = tests.merge(store.with_state(Arc::clone(&api.repos)));
+        tests = tests.merge(Router::new().route("/__rs/api/methods", get(api::router::reaches)).with_state(Arc::clone(&api)));
         // The account's agent limits are fetched after a sign-in, which only a real site answers.
         let caps = |State(api): State<Arc<api::Api>>| async move { Json(json!({"ok": api::account::fetch_agent_caps(&api).await.is_ok()})) };
-        routes = routes.merge(Router::new().route("/__rs/account/agent_caps", post(caps)).with_state(Arc::clone(&api)));
+        tests = tests.merge(Router::new().route("/__rs/account/agent_caps", post(caps)).with_state(Arc::clone(&api)));
         // Any usage event and a batch sent now: the page may only report its own few events.
         let usage = |State(api): State<Arc<api::Api>>, Path(what): Path<String>, Json(body): Json<Value>| async move { Json(api::usage::probe(&api, &what, &body).await) };
-        routes = routes.merge(Router::new().route("/__rs/usage/{what}", post(usage)).with_state(Arc::clone(&api)));
+        tests = tests.merge(Router::new().route("/__rs/usage/{what}", post(usage)).with_state(Arc::clone(&api)));
         // The health report's rules, on the processes and command lines a test makes up.
         let health = |Path(what): Path<String>, Json(body): Json<Value>| async move { Json(api::health::check(&what, &body)) };
-        routes = routes.merge(Router::new().route("/__rs/health/{what}", post(health)).with_state(Arc::clone(&api)));
+        tests = tests.merge(Router::new().route("/__rs/health/{what}", post(health)).with_state(Arc::clone(&api)));
         // The scrubber and the error words, on any text.
         let reports = |Path(what): Path<String>, Json(body): Json<Value>| async move { Json(api::reports::check(&what, body["text"].as_str().unwrap_or_default())) };
-        routes = routes.merge(Router::new().route("/__rs/reports/{what}", post(reports)));
+        tests = tests.merge(Router::new().route("/__rs/reports/{what}", post(reports)));
         // An update check now, and the update status of a copy the test describes.
         let update = |State(api): State<Arc<api::Api>>, Path(what): Path<String>, Json(body): Json<Value>| async move { Json(api::update::probe(&api, &what, &body).await) };
-        routes = routes.merge(Router::new().route("/__rs/update/{what}", post(update)).with_state(Arc::clone(&api)));
+        tests = tests.merge(Router::new().route("/__rs/update/{what}", post(update)).with_state(Arc::clone(&api)));
         // The lore calls, and the changelist drops on a changelist the test makes up.
         let lore = |Path(what): Path<String>, Json(body): Json<Value>| async move { Json(verse_editor::lore::probe(&what, &body).await) };
-        routes = routes.merge(Router::new().route("/__rs/lore/{what}", post(lore)));
+        tests = tests.merge(Router::new().route("/__rs/lore/{what}", post(lore)));
         // One round of the island watch on the island a test names, and what agents read of it.
         let watch = |State(api): State<Arc<api::Api>>, Path(what): Path<String>, Json(body): Json<Value>| async move { Json(verse_editor::island_watch::probe(&api, &what, &body).await) };
-        routes = routes.merge(Router::new().route("/__rs/island_watch/{what}", post(watch)).with_state(Arc::clone(&api)));
+        tests = tests.merge(Router::new().route("/__rs/island_watch/{what}", post(watch)).with_state(Arc::clone(&api)));
         // Each area's own test routes.
         // `mcp::routes` holds `/mcp` itself and the tests' MCP probes.
         mcp = mcp::routes(Arc::clone(&api));
@@ -296,8 +299,9 @@ fn routes(api: Arc<api::Api>) -> Router {
             port_window::routes,
         ];
         for area in areas {
-            routes = routes.merge(area(Arc::clone(&api)));
+            tests = tests.merge(area(Arc::clone(&api)));
         }
+        routes = routes.merge(tests.route_layer(axum::middleware::from_fn(test_route_guard)));
     }
     // A window's poll waits 20 s by design, a sign-in waits for the person to approve its
     // code, a Verse build or push takes UEFN up to two minutes, and a video upload is up to
@@ -315,6 +319,16 @@ fn routes(api: Arc<api::Api>) -> Router {
     guard::wrap(routes, guard::CALL_LIMIT).merge(waits.with_state(api)).merge(files).merge(mcp)
         // A message's files go inline as base64, any size: axum's own 2 MB cap refused them.
         .layer(DefaultBodyLimit::disable())
+}
+
+/// The `/__rs/*` test probes answer only this PC's Host with the secret (when one is set),
+/// as the panel's own entries do: they open sealed rows and redirect turns.
+async fn test_route_guard(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if !api::router::trusted(req.headers()) || !from_this_pc(req.headers()) {
+        return (StatusCode::FORBIDDEN, Json(json!({"error": "forbidden"}))).into_response();
+    }
+    next.run(req).await
 }
 
 /// `POST /__panel_open_files` (`ducky_instance::HANDOFF_PATH`): a launch's files and
@@ -1067,5 +1081,23 @@ mod tests {
         // A normal stop: the programs end, then the letters are unmapped, even when the programs are slow.
         let exit = serve.find("sandbox::shutdown()").expect("the sandbox shuts down with the backend");
         assert!(listening < exit && exit < serve.find("spawn_blocking(sandbox::shut_down)").expect("the letters go anyway"));
+    }
+
+    /// A shipped build has no `/__rs/*` probe: they mount only with the parity-tests feature
+    /// (never a default) and the tests' environment, behind the secret and this PC's Host.
+    #[test]
+    fn the_test_probes_are_compiled_only_into_the_parity_build() {
+        let source = include_str!("lib.rs");
+        let code = &source[..source.find("\nmod tests {").expect("the tests module")];
+        let gate = "if cfg!(feature = \"parity-tests\") && std::env::var_os(\"DUCKY_TESTS_ISOLATED_APPDATA\").is_some() {";
+        assert_eq!(code.matches(gate).count(), 1);
+        let start = code.find(gate).unwrap();
+        let end = start + code[start..].find("routes = routes.merge(tests.route_layer(axum::middleware::from_fn(test_route_guard)));").expect("guarded");
+        for (at, _) in code.match_indices("\"/__rs/") {
+            assert!(start < at && at < end, "a /__rs/ route outside the parity block at byte {at}");
+        }
+        let manifest = include_str!("../Cargo.toml");
+        let defaults = manifest.split("\n[features]").nth(1).unwrap_or_default().lines().find(|l| l.starts_with("default"));
+        assert!(defaults.is_none_or(|l| !l.contains("parity-tests")), "parity-tests is never a default feature");
     }
 }

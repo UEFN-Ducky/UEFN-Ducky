@@ -3,7 +3,7 @@
 A call moves to Rust only when a test gets the same ``(status, reply)`` from both.
 ``PythonBackend`` runs the call the way the ``/__panel_api/<method>`` route does, in this
 process; ``RustBackend`` posts it to a Ducky-Backend it started. Build that with
-``cargo build -p backend`` in native_launcher/, or point DUCKY_BACKEND_EXE at one.
+``cargo build -p backend --features parity-tests`` in native_launcher/, or point DUCKY_BACKEND_EXE at one.
 """
 
 from __future__ import annotations

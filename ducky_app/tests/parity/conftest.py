@@ -114,7 +114,7 @@ def rust_store(tmp_path, monkeypatch):
 
     exe = backend_exe()
     if exe is None:
-        pytest.skip("Ducky-Backend is not built: run `cargo build -p backend` in native_launcher/")
+        pytest.skip("Ducky-Backend is not built: run `cargo build -p backend --features parity-tests` in native_launcher/")
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     monkeypatch.setenv("DUCKY_TESTS_ISOLATED_APPDATA", "1")
     # Neither backend's scheduler loop runs: the tests tick by hand.
@@ -284,7 +284,7 @@ def account(request, login) -> str:
 def rust():
     exe = backend_exe()
     if exe is None:
-        pytest.skip("Ducky-Backend is not built: run `cargo build -p backend` in native_launcher/")
+        pytest.skip("Ducky-Backend is not built: run `cargo build -p backend --features parity-tests` in native_launcher/")
     backend = RustBackend(exe)
     yield backend
     backend.close()

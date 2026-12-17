@@ -1478,8 +1478,10 @@ def build_test_backend(manifest: Path | None = None, run=subprocess.run) -> None
     if not cargo:
         raise SystemExit("cargo not found: the tests need Ducky-Backend (it upgrades ducky.db)")
     print("=== Ducky-Backend (cargo build --profile backend -p backend, no LTO) ===")
+    # parity-tests: the /__rs/* probes the parity suite drives (never in build_exes' shipped
+    # build, which has its own target dir).
     proc = run([cargo, "build", "--profile", "backend", "-p", "backend", "--bins", "--examples",
-                "--manifest-path", str(manifest)],
+                "--features", "parity-tests", "--manifest-path", str(manifest)],
                cwd=str(ROOT), env=backend_test_env())
     if proc.returncode != 0:
         raise SystemExit(f"cargo build -p backend failed (exit {proc.returncode})")

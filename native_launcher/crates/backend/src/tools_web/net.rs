@@ -53,9 +53,10 @@ pub enum Limit {
     Refuse(usize),
 }
 
-/// The parity tests' fake web: never in a release build, whatever the environment says.
+/// The parity tests' fake web: only in their build (`--features parity-tests`), never in a
+/// shipped one, whatever the environment says.
 fn testing() -> bool {
-    cfg!(any(test, debug_assertions)) && std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some()
+    cfg!(any(test, feature = "parity-tests")) && std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some()
 }
 
 fn fake_origin() -> Option<String> {

@@ -124,7 +124,7 @@ jobs:
         env:
           EXE: ${{ github.workspace }}/native_launcher/target/backend/Ducky-Backend.exe
         run: |
-          cargo build --profile backend -p backend --bin Ducky-Backend --manifest-path native_launcher/Cargo.toml
+          cargo build --profile backend -p backend --bin Ducky-Backend --features parity-tests --manifest-path native_launcher/Cargo.toml
           cargo test -p backend --lib --no-run --manifest-path native_launcher/Cargo.toml
           test -f "$EXE" || { echo "::error::Ducky-Backend was not built at $EXE"; exit 1; }
           echo "DUCKY_BACKEND_EXE=$EXE" >> "$GITHUB_ENV"
@@ -197,7 +197,7 @@ jobs:
         env:
           EXE: ${{ github.workspace }}/native_launcher/target/backend/Ducky-Backend.exe
         run: |
-          cargo build --profile backend -p backend --bin Ducky-Backend --example fake_verse_lsp --example fake_cli --manifest-path native_launcher/Cargo.toml
+          cargo build --profile backend -p backend --bin Ducky-Backend --features parity-tests --example fake_verse_lsp --example fake_cli --manifest-path native_launcher/Cargo.toml
           test -f "$EXE" || { echo "::error::Ducky-Backend was not built at $EXE"; exit 1; }
           echo "DUCKY_BACKEND_EXE=$EXE" >> "$GITHUB_ENV"
 

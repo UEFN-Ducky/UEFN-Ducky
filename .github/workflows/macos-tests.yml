@@ -114,7 +114,7 @@ jobs:
         env:
           EXE: ${{ github.workspace }}/native_launcher/target/backend/Ducky-Backend
         run: |
-          cargo build --profile backend -p backend --bin Ducky-Backend --manifest-path native_launcher/Cargo.toml
+          cargo build --profile backend -p backend --bin Ducky-Backend --features parity-tests --manifest-path native_launcher/Cargo.toml
           test -f "$EXE" || { echo "::error::Ducky-Backend was not built at $EXE"; exit 1; }
           echo "DUCKY_BACKEND_EXE=$EXE" >> "$GITHUB_ENV"
 
@@ -372,7 +372,7 @@ jobs:
         env:
           MODE: ${{ matrix.mode }}
         run: |
-          cargo build --profile backend -p backend --bin Ducky-Backend --manifest-path native_launcher/Cargo.toml
+          cargo build --profile backend -p backend --bin Ducky-Backend --features parity-tests --manifest-path native_launcher/Cargo.toml
           # VM jobs: the live cases are built here, so VM set-up's limit times the set-up only.
           [ "$MODE" != vm ] || cargo test --manifest-path native_launcher/Cargo.toml -p backend --test walls_live --no-run
 
