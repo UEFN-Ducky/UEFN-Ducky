@@ -87,7 +87,10 @@ pub fn run_named(
 /// any other name gets its registry. "Own" = a succeeded build of that target in the chat's
 /// history. Without this the build's own name went to Docker Hub as a private image.
 pub fn run_name(owner: &OwnerKey, image: &str, hist: &super::builds::History) -> Result<String, String> {
-    let built = |name: &str| hist.records.iter().any(|r| r.target == name && r.result == "succeeded");
+    // A succeeded target's `-rollback` (the `previous_image` a rebuild answers) is the chat's too.
+    let built = |name: &str| {
+        hist.records.iter().any(|r| r.result == "succeeded" && (r.target == name || super::vm::build::rollback_name(&r.target) == name))
+    };
     super::vm::names::qualify(owner, image, built)
 }
 
@@ -842,6 +845,10 @@ mod tests {
         // The name `sandbox_image_build` answered, the bare tag and the local name: the chat's own image.
         for asked in ["ducky-b2e65e88/app:current", "app:current", "localhost/ducky-b2e65e88/app:current"] {
             assert_eq!(run_name(&owner, asked, &hist).unwrap(), "localhost/ducky-b2e65e88/app:current", "{asked}");
+        }
+        // The image a rebuild replaced keeps `-rollback` and runs as the chat's own.
+        for asked in ["ducky-b2e65e88/app:current-rollback", "app:current-rollback"] {
+            assert_eq!(run_name(&owner, asked, &hist).unwrap(), "localhost/ducky-b2e65e88/app:current-rollback", "{asked}");
         }
         // Another chat's image, or a build that never succeeded: refused, never sent to Docker Hub.
         for refused in ["ducky-0123abcd/app:current", "ducky-b2e65e88/broken:1", "ducky-b2e65e88/never:1"] {
