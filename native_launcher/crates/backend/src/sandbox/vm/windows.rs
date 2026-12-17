@@ -365,11 +365,73 @@ pub fn busy_answer(error: &str, others: &[String]) -> String {
     format!("The sandbox VM could not start its engine: another Linux distro on this PC holds the session ({last}). Close it with wsl --terminate {name}, then try again.")
 }
 
-/// Root, read only: prints `failed` only for a failed user session.
-pub const SESSION_STATE: &str = "systemctl is-failed user@1000.service";
-/// Root: restart a FAILED user session (S1.13: this brought the socket back on both machines).
-/// Sent only after [`SESSION_STATE`] said `failed`: a live session's containers would die.
-pub const SESSION_RESTART: &str = "systemctl kill -s KILL user@1000; systemctl reset-failed user@1000; systemctl start user@1000";
+/// User 1000's session bus: a manager that is `active` but has none can't start a container.
+pub const SESSION_BUS: &str = "/run/user/1000/bus";
+
+/// Shell function `w`: wait up to 10 s for `user@1000.service` to be `active` with its bus
+/// at `bus`; a `failed` manager ends the wait. A restart answers before the manager is up
+/// (S9.23: Podman then ran without it).
+fn session_wait(bus: &str) -> String {
+    format!(
+        "w() {{ for i in 1 2 3 4 5 6 7 8 9 10; do s=$(systemctl is-active user@1000.service); [ \"$s\" = active ] && [ -e {bus} ] && return; [ \"$s\" = failed ] && return; sleep 1; done; }}"
+    )
+}
+
+/// Prints `ducky-session: <is-active> <bus|nobus>`.
+fn session_line(bus: &str) -> String {
+    format!("echo ducky-session: $(systemctl is-active user@1000.service) $([ -e {bus} ] && echo bus || echo nobus)")
+}
+
+/// Root, read only: the user session's state line.
+pub fn session_check() -> String {
+    session_line(SESSION_BUS)
+}
+
+/// Root: restart a session that is not `active` with its bus (S1.13: this brought the socket
+/// back on both machines). The old manager's processes are killed first: a start while its
+/// cgroup still holds them fails "Failed to spawn executor: Device or resource busy" (S9.23).
+/// Waits for `active` and the bus, then prints the state line. Sent only after
+/// [`session_check`] said it is down: a live session's containers would die.
+pub fn session_restart() -> String {
+    format!(
+        "{}; systemctl kill -s KILL user@1000.service; systemctl reset-failed user@1000.service; systemctl start user@1000.service; w; {}",
+        session_wait(SESSION_BUS),
+        session_line(SESSION_BUS)
+    )
+}
+
+/// The `ducky-session:` line: Some(false) down (`failed`, or `active` without its bus, as
+/// S9.23's `State=closing` session), Some(true) otherwise, None unread. A session that is
+/// still `activating` (or `inactive`) is never called down: killing it would stop a start.
+pub fn session_ok(said: &Result<String, String>) -> Option<bool> {
+    let text = said.as_ref().ok()?;
+    let line = text.lines().find_map(|line| line.trim().strip_prefix("ducky-session:"))?;
+    let mut words = line.split_whitespace();
+    let (state, bus) = (words.next().unwrap_or_default(), words.next() == Some("bus"));
+    Some(!(state == "failed" || (state == "active" && !bus)))
+}
+
+/// What Podman says when the VM's user session (its manager or bus) went away under it.
+pub fn session_lost(error: &str) -> bool {
+    let error = error.to_lowercase();
+    ["conmon exited prematurely", "conmon process killed", "sd-bus call", "failed to connect to user scope bus", "failed to connect to bus"]
+        .iter()
+        .any(|said| error.contains(said))
+}
+
+/// The named refusal for a user session that stays down, never conmon's or crun's words.
+pub const SESSION_DOWN: &str = "The sandbox VM's user session stopped, so its containers can't start or stop. Start the VM again: Ducky restarts the session at start. If it keeps failing, restart WSL with wsl --shutdown, then start the VM again.";
+
+/// Check the user session; down, one [`session_restart`]. Ok(true): it was restarted and is up.
+async fn session_up(machine: &impl Machine) -> Result<bool, String> {
+    if session_ok(&machine.sh(true, &session_check()).await) != Some(false) {
+        return Ok(false);
+    }
+    match session_ok(&machine.sh(true, &session_restart()).await) {
+        Some(false) => Err(SESSION_DOWN.into()),
+        _ => Ok(true),
+    }
+}
 
 /// Holds `pids_limit = 0` while the user session has no pids controller (see [`DELEGATION_SCRIPT`]).
 pub const NO_PIDS_DROPIN: &str = "/etc/containers/containers.conf.d/50-ducky-no-pids-limit.conf";
@@ -379,22 +441,26 @@ pub const NO_PIDS_DROPIN: &str = "/etc/containers/containers.conf.d/50-ducky-no-
 /// empty although the image's drop-in delegates memory, pids, cpu and io). crun then refuses
 /// every container ("controller `pids` is not available"), the box image build first. When
 /// pids, memory or cpu is missing, one daemon-reload and restart of that session hands them
-/// over; still no pids, Podman's default pids limit is switched off by a drop-in so containers
-/// start and Ducky's watchdog holds the cap (as at `Watched`). Delegation back: the drop-in
-/// goes. A tree with no such file (cgroup v1) is left alone. Prints `ducky-delegated: <list>`.
+/// over; the script then waits for it to be `active` with its bus, and a restart that left it
+/// failed gets one reset-failed and start. Still no pids, Podman's default pids limit is
+/// switched off by a drop-in so containers start and Ducky's watchdog holds the cap (as at
+/// `Watched`). Delegation back: the drop-in goes. A tree with no such file (cgroup v1) is
+/// left alone. Prints `ducky-delegated: <list>`.
 pub fn delegation_script() -> String {
-    delegation_script_at("/sys/fs/cgroup/user.slice/user-1000.slice/cgroup.subtree_control", NO_PIDS_DROPIN)
+    delegation_script_at("/sys/fs/cgroup/user.slice/user-1000.slice/cgroup.subtree_control", NO_PIDS_DROPIN, SESSION_BUS)
 }
 
 /// [`delegation_script`] on the given files (a test runs it on its own).
-fn delegation_script_at(subtree: &str, dropin: &str) -> String {
+fn delegation_script_at(subtree: &str, dropin: &str, bus: &str) -> String {
     format!(
-        "f={subtree}; d={dropin}; \
+        "f={subtree}; d={dropin}; {wait}; \
          has() {{ for c in $1; do grep -qw $c $f 2>/dev/null || return 1; done; }}; \
-         if [ -f $f ] && ! has 'pids memory cpu'; then systemctl daemon-reload; systemctl restart user@1000.service; sleep 1; fi; \
+         if [ -f $f ] && ! has 'pids memory cpu'; then systemctl daemon-reload; systemctl restart user@1000.service; w; \
+         [ \"$(systemctl is-active user@1000.service)\" = active ] || {{ systemctl reset-failed user@1000.service; systemctl start user@1000.service; w; }}; fi; \
          if [ ! -f $f ] || has pids; then rm -f $d; \
          else mkdir -p \"$(dirname $d)\" && printf '[containers]\\npids_limit = 0\\n' > $d; fi; \
-         echo ducky-delegated: $(cat $f 2>/dev/null)"
+         echo ducky-delegated: $(cat $f 2>/dev/null)",
+        wait = session_wait(bus)
     )
 }
 
@@ -419,23 +485,28 @@ async fn answers(machine: &impl Machine) -> Result<(), String> {
 }
 
 /// Ready means `podman info` answered from the PC, never "the machine runs". When silent:
-/// a failed user session is restarted; still silent, one hand-started service; still
-/// silent, the busy-session answer.
+/// a user session that is down is restarted once; still silent, one hand-started service;
+/// still silent, the busy-session answer when another distro may hold the session, else
+/// [`SESSION_DOWN`] for a session that would not come back.
 async fn engine_up(machine: &impl Machine) -> Result<(), String> {
     if machine.info().await.is_ok() {
         return Ok(());
     }
-    if machine.sh(true, SESSION_STATE).await.is_ok_and(|said| said.trim() == "failed") {
-        let _ = machine.sh(true, SESSION_RESTART).await;
-        if answers(machine).await.is_ok() {
-            return Ok(());
-        }
+    let session = session_up(machine).await;
+    if session == Ok(true) && answers(machine).await.is_ok() {
+        return Ok(());
     }
     let _ = machine.sh(true, HAND_START_ROOT).await;
     let _ = machine.sh(false, HAND_START).await;
     match answers(machine).await {
         Ok(()) => Ok(()),
-        Err(last) => Err(busy_answer(&last, &machine.others().await)),
+        Err(last) => {
+            let others = machine.others().await;
+            match session {
+                Err(down) if others.is_empty() => Err(down),
+                _ => Err(busy_answer(&last, &others)),
+            }
+        }
     }
 }
 
@@ -644,6 +715,9 @@ pub async fn ensure_ready() -> Value {
     }
     // Before the engine: a session restart here stops it, and engine_up brings it back.
     let controllers = delegated(&podman.sh(true, &delegation_script()).await);
+    // Every start: a session left down (S9.23: `failed` after a restart, `closing` without its
+    // bus) is restarted once, even while the engine still answers; engine_up names what stays down.
+    let _ = session_up(&podman).await;
     if let Err(answer) = engine_up(&podman).await {
         return json!({"ok": false, "runtime": "podman", "machine": podman.name, "error": answer});
     }
@@ -885,6 +959,8 @@ mod tests {
         sh_says: Says,
         scripts: std::sync::Mutex<Vec<(bool, String)>>,
         calls: std::sync::Mutex<Vec<String>>,
+        /// What `others` answers (Ubuntu-24.04 unless a test empties it).
+        others: Vec<String>,
     }
 
     impl Fake {
@@ -892,7 +968,7 @@ mod tests {
             Self::with(infos, Box::new(move |_, _| said.clone()))
         }
         fn with(infos: Vec<Result<String, String>>, sh_says: Says) -> Self {
-            Fake { infos: std::sync::Mutex::new(infos), sh_says, scripts: Default::default(), calls: Default::default() }
+            Fake { infos: std::sync::Mutex::new(infos), sh_says, scripts: Default::default(), calls: Default::default(), others: vec!["Ubuntu-24.04".into()] }
         }
         fn scripts(&self) -> Vec<(bool, String)> {
             self.scripts.lock().unwrap().clone()
@@ -912,7 +988,7 @@ mod tests {
             (self.sh_says)(root, script)
         }
         async fn others(&self) -> Vec<String> {
-            vec!["Ubuntu-24.04".into()]
+            self.others.clone()
         }
         async fn podman(&self, args: &[&str]) -> Result<String, String> {
             self.calls.lock().unwrap().push(args.join(" "));
@@ -1033,43 +1109,124 @@ mod tests {
     #[test]
     fn a_session_without_pids_is_restarted_once_then_runs_without_a_pids_limit() {
         // Runs the real script on scratch files, with a `systemctl` stand-in (a shell function,
-        // so no PATH is needed) that records its calls.
+        // so no PATH is needed) that records its calls. `is-active` says `activating` for its
+        // first two looks, then what the state file holds: `restart` writes `after` there, and
+        // `start` writes `active`.
         let dir = std::env::temp_dir().join(format!("ducky-delegation-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let calls = dir.join("calls");
+        let (calls, polls, state, bus) = (dir.join("calls"), dir.join("polls"), dir.join("state"), dir.join("bus"));
+        std::fs::write(&bus, "").unwrap();
         let (subtree, dropin) = (dir.join("subtree_control"), dir.join("conf.d").join("50-no-pids.conf"));
         let slash = |p: &Path| p.to_string_lossy().replace('\\', "/");
-        let run = |control: Option<&str>| -> Option<(Result<String, String>, String)> {
-            let _ = std::fs::remove_file(&calls);
+        let run = |control: Option<&str>, after: &str| -> Option<(Result<String, String>, String, usize)> {
+            let _ = (std::fs::remove_file(&calls), std::fs::remove_file(&polls));
+            std::fs::write(&state, "active\n").unwrap();
             match control {
                 Some(text) => std::fs::write(&subtree, text).unwrap(),
                 None => {
                     let _ = std::fs::remove_file(&subtree);
                 }
             }
-            let script = format!("systemctl() {{ echo \"$*\" >> '{}'; }}; {}", slash(&calls), delegation_script_at(&slash(&subtree), &slash(&dropin)));
+            let (c, p, s) = (slash(&calls), slash(&polls), slash(&state));
+            let stand_in = format!(
+                "systemctl() {{ case \"$1\" in \
+                 is-active) echo x >> '{p}'; [ $(wc -l < '{p}') -ge 3 ] && cat '{s}' || echo activating;; \
+                 restart) echo \"$*\" >> '{c}'; echo {after} > '{s}';; \
+                 start) echo \"$*\" >> '{c}'; echo active > '{s}';; \
+                 *) echo \"$*\" >> '{c}';; esac; }}"
+            );
+            let script = format!("{stand_in}; {}", delegation_script_at(&slash(&subtree), &slash(&dropin), &slash(&bus)));
             let out = std::process::Command::new("sh").arg("-c").arg(&script).output().ok()?;
-            Some((Ok(String::from_utf8_lossy(&out.stdout).into_owned()), std::fs::read_to_string(&calls).unwrap_or_default()))
+            let looks = std::fs::read_to_string(&polls).unwrap_or_default().lines().count();
+            Some((Ok(String::from_utf8_lossy(&out.stdout).into_owned()), std::fs::read_to_string(&calls).unwrap_or_default(), looks))
         };
-        let Some((said, restarted)) = run(Some("")) else { return }; // no sh on this PC
+        let Some((said, restarted, looks)) = run(Some(""), "active") else { return }; // no sh on this PC
         // Empty: one reload and restart; the stand-in hands nothing over, so no pids limit.
         assert_eq!(restarted, "daemon-reload\nrestart user@1000.service\n");
+        // The script waits through `activating` for `active` (and its bus) before going on.
+        assert!(looks >= 3, "{looks} looks");
         assert_eq!(delegated(&said), Some(vec![]));
         assert_eq!(std::fs::read_to_string(&dropin).unwrap(), "[containers]\npids_limit = 0\n");
+        // A restart that leaves the manager failed (S9.23: "Device or resource busy") gets
+        // one reset-failed and start, and no more.
+        let (_, restarted, _) = run(Some(""), "failed").unwrap();
+        assert_eq!(restarted, "daemon-reload\nrestart user@1000.service\nreset-failed user@1000.service\nstart user@1000.service\n");
         // Delegated: no restart, and the drop-in goes so caps work again.
-        let (said, restarted) = run(Some("cpu io memory pids")).unwrap();
-        assert_eq!(restarted, "", "a session with its controllers is never restarted");
+        let (said, restarted, looks) = run(Some("cpu io memory pids"), "active").unwrap();
+        assert_eq!((restarted.as_str(), looks), ("", 0), "a session with its controllers is never restarted");
         assert_eq!(delegated(&said).unwrap(), ["cpu", "io", "memory", "pids"]);
         assert!(!dropin.exists());
         // No such file (cgroup v1): nothing restarted, nothing written.
-        let (_, restarted) = run(None).unwrap();
+        let (_, restarted, _) = run(None, "active").unwrap();
         assert!(restarted.is_empty() && !dropin.exists());
         assert_eq!(delegated(&Err("ssh: exit 1".into())), None);
-        // At start, before the engine: a session restart stops it and engine_up brings it back.
+        // At start, before the engine: a session restart stops it and engine_up brings it back;
+        // the session itself is checked (and repaired once) at every start.
         let source = include_str!("windows.rs");
         let body = &source[source.find("pub async fn ensure_ready").unwrap()..];
-        assert!(body.find("delegation_script()").unwrap() < body.find("engine_up(&podman)").unwrap());
+        assert!(body.find("delegation_script()").unwrap() < body.find("session_up(&podman)").unwrap());
+        assert!(body.find("session_up(&podman)").unwrap() < body.find("engine_up(&podman)").unwrap());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Answers the session check with `check` and the restart with `restart`.
+    fn session_says(check: &'static str, restart: &'static str) -> Says {
+        Box::new(move |_, script: &str| {
+            Ok(if script.contains("systemctl kill") {
+                restart.into()
+            } else if script.starts_with("echo ducky-session:") {
+                check.into()
+            } else {
+                String::new()
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_busless_session_gets_one_restart_then_the_named_refusal() {
+        assert_eq!(session_ok(&Ok("ducky-session: active bus\n".into())), Some(true));
+        for down in ["ducky-session: failed nobus", "ducky-session: failed bus", "ducky-session: active nobus"] {
+            assert_eq!(session_ok(&Ok(down.into())), Some(false), "{down}");
+        }
+        for starting in ["ducky-session: activating nobus", "ducky-session: inactive nobus"] {
+            assert_eq!(session_ok(&Ok(starting.into())), Some(true), "{starting}: never killed");
+        }
+        assert_eq!(session_ok(&Ok(String::new())), None);
+        assert_eq!(session_ok(&Err("ssh: exit 255".into())), None);
+        let restarts = |fake: &Fake| fake.scripts().iter().filter(|(root, s)| *root && s.contains("systemctl kill")).count();
+        // Up: nothing restarted.
+        let up = Fake::with(vec![Ok("up".into())], session_says("ducky-session: active bus", ""));
+        assert_eq!(session_up(&up).await, Ok(false));
+        assert_eq!(restarts(&up), 0, "a live session's containers would die");
+        // Failed, or active without its bus (State=closing): one restart, which waits for both.
+        for check in ["ducky-session: failed nobus", "ducky-session: active nobus"] {
+            let fake = Fake::with(vec![Ok("up".into())], session_says(check, "ducky-session: active bus"));
+            assert_eq!(session_up(&fake).await, Ok(true), "{check}");
+            assert_eq!(restarts(&fake), 1);
+        }
+        assert!(session_restart().contains("w; echo ducky-session:") && session_restart().contains("= active ] && [ -e /run/user/1000/bus ]"));
+        // Still down after the one restart: the named refusal, never conmon's or crun's words.
+        let stays = Fake::with(vec![Ok("up".into())], session_says("ducky-session: failed nobus", "ducky-session: failed nobus"));
+        assert_eq!(session_up(&stays).await, Err(SESSION_DOWN.to_string()));
+        assert_eq!(restarts(&stays), 1, "one repair attempt");
+        // engine_up: a silent engine with a failed session, no other distro: the session's answer.
+        let alone = Fake { others: vec![], ..Fake::with(vec![Err("cannot connect to Podman".into())], session_says("ducky-session: failed nobus", "ducky-session: failed nobus")) };
+        assert_eq!(engine_up(&alone).await, Err(SESSION_DOWN.to_string()));
+        assert_eq!(restarts(&alone), 1);
+        // Repaired: the engine answers without a hand-started service.
+        let repaired = Fake::with(vec![Err("cannot connect to Podman".into()), Ok("up".into())], session_says("ducky-session: failed nobus", "ducky-session: active bus"));
+        assert_eq!(engine_up(&repaired).await, Ok(()));
+        assert!(!repaired.scripts().iter().any(|(_, s)| s == HAND_START));
+        // What a job's Podman says when the session went away under it.
+        for said in [
+            "Error: conmon exited prematurely",
+            "conmon process killed",
+            "crun: sd-bus call: Permission denied: OCI permission denied",
+            "Failed to connect to user scope bus via local transport",
+        ] {
+            assert!(session_lost(said), "{said}");
+        }
+        assert!(!session_lost("Error: no such container") && !session_lost("controller `pids` is not available"));
     }
 
     #[tokio::test]
@@ -1135,23 +1292,19 @@ mod tests {
         assert!(!source.contains(&["self.machine(\"", "start\")"].concat()), "every start goes through start_args");
     }
 
-    /// `is-failed` answers `session`; everything else answers "".
-    fn session(state: &'static str) -> Says {
-        Box::new(move |_, script: &str| if script == SESSION_STATE { if state == "failed" { Ok("failed\n".into()) } else { Err(state.into()) } } else { Ok(String::new()) })
-    }
-
     #[tokio::test]
     async fn a_failed_session_is_restarted_before_the_hand_start() {
-        let fake = Fake::with(vec![Err("down".into()), Ok("up".into())], session("failed"));
+        let says = || session_says("ducky-session: failed nobus", "ducky-session: active bus");
+        let fake = Fake::with(vec![Err("down".into()), Ok("up".into())], says());
         assert_eq!(engine_up(&fake).await, Ok(()));
         let scripts: Vec<String> = fake.scripts().into_iter().map(|(root, s)| { assert!(root, "{s}"); s }).collect();
-        assert_eq!(scripts, [SESSION_STATE, SESSION_RESTART], "fixed without a hand start");
+        assert_eq!(scripts, [session_check(), session_restart()], "fixed without a hand start");
         // A restart that doesn't help falls through to the hand start, after it.
-        let stuck = Fake::with(vec![Err("down".into())], session("failed"));
+        let stuck = Fake::with(vec![Err("down".into())], says());
         assert!(engine_up(&stuck).await.is_err());
         let order: Vec<String> = stuck.scripts().into_iter().map(|(_, s)| s).collect();
         let at = |s: &str| order.iter().position(|x| x == s).unwrap();
-        assert!(at(SESSION_RESTART) < at(HAND_START));
+        assert!(at(&session_restart()) < at(HAND_START));
     }
 
     #[test]
@@ -1177,13 +1330,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_live_session_is_never_killed() {
-        for state in ["active", "inactive", "activating"] {
-            let fake = Fake::with(vec![Err("down".into()), Ok("up".into())], session(state));
+        for state in ["ducky-session: active bus", "ducky-session: inactive nobus", "ducky-session: activating nobus"] {
+            let fake = Fake::with(vec![Err("down".into()), Ok("up".into())], session_says(state, "ducky-session: active bus"));
             assert_eq!(engine_up(&fake).await, Ok(()));
             assert!(!fake.scripts().iter().any(|(_, s)| s.contains("systemctl kill")), "{state}");
             assert!(fake.scripts().iter().any(|(_, s)| s == HAND_START));
         }
-        let fine = Fake::with(vec![Ok("up".into())], session("failed"));
+        let fine = Fake::with(vec![Ok("up".into())], session_says("ducky-session: failed nobus", "ducky-session: active bus"));
         assert_eq!(engine_up(&fine).await, Ok(()));
         assert!(fine.scripts().is_empty(), "a live socket: nothing is asked or killed");
     }

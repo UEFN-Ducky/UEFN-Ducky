@@ -533,6 +533,8 @@ impl Operations {
                 Ok(Ok(Some(result))) if result.exit_code != 0 => {
                     let outcome = Outcome::from(result);
                     let said = outcome.stderr.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("no message").to_string();
+                    // A lost VM user session gets its fix, not conmon's or crun's words.
+                    let said = if super::vm::windows::session_lost(&outcome.stderr) { super::vm::windows::SESSION_DOWN.to_string() } else { said };
                     (JobState::Failed(format!("exit code {}: {said}", outcome.exit_code)), Some(outcome))
                 }
                 Ok(Ok(result)) => (JobState::Succeeded, result.map(Outcome::from)),

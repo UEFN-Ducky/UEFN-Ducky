@@ -829,6 +829,8 @@ fn set_up_answer(image: Result<image::BoxImage, String>) -> VmResult<()> {
 fn set_up_fix(reason: &str) -> &'static str {
     if reason.contains("controller") && reason.contains("is not available") {
         "Ducky's Linux VM started its user session without the cgroup controllers containers need. Start the VM again: Ducky hands them over at start. If it keeps failing, restart WSL with wsl --shutdown, then start the VM again."
+    } else if windows::session_lost(reason) {
+        windows::SESSION_DOWN
     } else {
         "Check this PC's internet connection, then start the VM again."
     }
@@ -2331,6 +2333,11 @@ mod tests {
         }
         match set_up_answer(Err("The sandbox image could not be built: Error: initializing source docker://debian: dial tcp: i/o timeout".into())) {
             Err(VmError::Refused { fix, .. }) => assert!(fix.contains("internet")),
+            other => panic!("{other:?}"),
+        }
+        // A user session that went away under Podman: its own fix, not the internet.
+        match set_up_answer(Err("The sandbox image could not be built: Error: conmon exited prematurely".into())) {
+            Err(VmError::Refused { fix, .. }) => assert_eq!(fix, super::windows::SESSION_DOWN),
             other => panic!("{other:?}"),
         }
     }
