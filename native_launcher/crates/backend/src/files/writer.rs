@@ -588,10 +588,17 @@ impl Writer {
                 // Over the cap the old text is never read: its hash is never the empty file's, so
                 // an undo answers "too large" instead of writing "" over it (`journal` revert).
                 let over_cap = existed && full.metadata().is_ok_and(|m| m.len() > TEXT_READ_MAX_BYTES);
-                if over_cap && matches!(change.op, Op::Write { expected_hash: Some(_), .. }) {
+                // Bytes that are not UTF-8 read as U+FFFD: that text is no restore point either.
+                let not_text = existed && !over_cap && fs::read(&full).is_ok_and(|bytes| std::str::from_utf8(&bytes).is_err());
+                let editing = matches!(change.op, Op::Write { expected_hash: Some(_), .. });
+                if over_cap && editing {
                     return Err(WriteError::Refused(format!("{canonical} is over {} MB: too large to edit here. Write the whole file, or use your shell.", TEXT_READ_MAX_BYTES >> 20)));
                 }
-                let before_hash = if over_cap { over_cap_hash(&full) } else if existed { content_hash(&before) } else { String::new() };
+                if not_text && editing {
+                    return Err(WriteError::Refused(format!("{canonical} is not UTF-8 text: an edit here would change its other bytes. Write the whole file, or use your shell.")));
+                }
+                let before_hash = if over_cap || not_text { over_cap_hash(&full) } else if existed { content_hash(&before) } else { String::new() };
+                let before = if not_text { String::new() } else { before };
                 if let Op::Write { expected_hash: Some(expected), .. } = &change.op {
                     if *expected != before_hash {
                         return Err(WriteError::Stale { path: canonical.clone(), expected: expected.clone(), found: before_hash });
@@ -931,8 +938,8 @@ impl Drop for Held {
     }
 }
 
-/// The `before_hash` of a file over [`TEXT_READ_MAX_BYTES`]: never `content_hash("")`, so the
-/// journal knows its text was not kept (`writer.py` `_over_cap_hash`).
+/// The `before_hash` of a file over [`TEXT_READ_MAX_BYTES`] or not UTF-8: never
+/// `content_hash("")`, so the journal knows its text was not kept (`writer.py` `_over_cap_hash`).
 pub fn over_cap_hash(full: &Path) -> String {
     content_hash(&format!("\0over the text cap: {} bytes", full.metadata().map_or(0, |m| m.len())))
 }

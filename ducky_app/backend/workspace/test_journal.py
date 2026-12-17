@@ -348,6 +348,24 @@ def test_undo_never_empties_a_file_whose_old_text_was_over_the_read_cap(env) -> 
     assert huge.read_text(encoding="utf-8") == "x\n", "never emptied"
 
 
+def test_undo_never_writes_replacement_characters_over_a_file_that_was_not_utf8(env) -> None:
+    from backend.workspace.journal import TOO_LARGE
+
+    root, _, journal, writer, _ = env
+    latin1 = root / "Content" / "latin1.txt"
+    latin1.write_bytes(b"caf\xe9\n")
+    with pytest.raises(ValueError, match="not UTF-8 text"):
+        writer.write_text("Content/latin1.txt", "x\n", expected_hash="anything")
+    token = as_run("r1")
+    try:
+        writer.write_text("Content/latin1.txt", "x\n")
+    finally:
+        identity.reset(token)
+    result = journal.revert_run("r1", project_root=str(root))
+    assert TOO_LARGE in json.dumps(result), result
+    assert latin1.read_bytes() == b"x\n", "no U+FFFD written"
+
+
 def test_write_after_revert_unlocks_the_run(env) -> None:
     root, _, journal, writer, _ = env
     (root / "Content" / "Verse" / "a.verse").write_text("orig\n", encoding="utf-8")

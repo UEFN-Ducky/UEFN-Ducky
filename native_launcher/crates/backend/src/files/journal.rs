@@ -1318,7 +1318,7 @@ pub const BLOB_CAP_BYTES: i64 = 512 * 1024 * 1024;
 const CAP_BATCH: usize = 50;
 /// A single file text above this is not kept: the entry has its hash and size only.
 pub const BLOB_MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
-pub const TOO_LARGE: &str = "too large to keep: this file's earlier text was not stored";
+pub const TOO_LARGE: &str = "too large to keep (or not UTF-8 text): this file's earlier text was not stored";
 
 impl Journal for Ledger {
     fn record(&self, record: &WriteRecord) -> Result<Map<String, Value>, String> {
@@ -1878,5 +1878,25 @@ mod tests {
         assert!(entry["before_blob"].is_null() && entry["before_hash"] != json!(content_hash("")), "{entry}");
         assert!(undone["errors"][0].as_str().unwrap().ends_with(TOO_LARGE), "{undone}");
         assert_eq!(std::fs::read_to_string(root.join("Content/huge.json")).unwrap(), "x", "never emptied");
+    }
+
+    /// A Latin-1 file reads as U+FFFD: undo never writes that back, and an edit is refused.
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn undo_never_writes_replacement_characters_over_a_file_that_was_not_utf8() {
+        let fx = fixture("not-utf8");
+        let root = fx.root();
+        std::fs::write(root.join("Content/latin1.txt"), b"caf\xe9\n").unwrap();
+        let writer = Arc::new(fx.writer());
+        let (ledger, w, r) = (fx.ledger.clone(), writer.clone(), root.clone());
+        let (edit, undone) = fx.blocking(move || {
+            let edit = Change { op: Op::Write { content: "x".into(), expected_hash: Some(content_hash("caf\u{fffd}\n")) }, ..write("Content/latin1.txt", "", "c1", "r0") };
+            let refused = w.apply_now(edit).unwrap_err().to_string();
+            w.apply_now(write("Content/latin1.txt", "x", "c1", "r1")).unwrap();
+            (refused, ledger.revert_run(&w, &r, "r1", false, &Map::new(), "").unwrap())
+        });
+        assert!(edit.contains("not UTF-8 text"), "{edit}");
+        assert!(undone["errors"][0].as_str().unwrap().ends_with(TOO_LARGE), "{undone}");
+        assert_eq!(std::fs::read(root.join("Content/latin1.txt")).unwrap(), b"x", "no U+FFFD written");
     }
 }

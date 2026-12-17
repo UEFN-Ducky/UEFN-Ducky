@@ -75,6 +75,17 @@ def _over_cap(full: str) -> bool:
         return False
 
 
+def _is_utf8(full: str) -> bool:
+    try:
+        with open(full, "rb") as f:
+            f.read().decode("utf-8")
+        return True
+    except UnicodeDecodeError:
+        return False
+    except OSError:
+        return True
+
+
 def _over_cap_hash(full: str) -> str:
     """``writer.rs`` ``over_cap_hash``: never ``content_hash("")``."""
     try:
@@ -341,10 +352,17 @@ class ProjectWriter:
             # Over the cap the old text is never read: its hash is never the empty file's, so an
             # undo answers "too large" instead of writing "" over it (``writer.rs`` ``over_cap_hash``).
             over_cap = existed and _over_cap(full)
+            # Bytes that are not UTF-8 read as U+FFFD: that text is no restore point either.
+            not_text = existed and not over_cap and not _is_utf8(full)
             if over_cap and expected_hash is not None:
                 raise ValueError(f"{canonical} is over {TEXT_READ_MAX_BYTES >> 20} MB: too large to edit here. "
                                  "Write the whole file, or use your shell.")
-            before_hash = _over_cap_hash(full) if over_cap else (content_hash(before) if existed else "")
+            if not_text and expected_hash is not None:
+                raise ValueError(f"{canonical} is not UTF-8 text: an edit here would change its other bytes. "
+                                 "Write the whole file, or use your shell.")
+            before_hash = _over_cap_hash(full) if over_cap or not_text else (content_hash(before) if existed else "")
+            if not_text:
+                before = ""
             if expected_hash is not None and before_hash != expected_hash:
                 raise StaleWrite(canonical, expected_hash, before_hash)
             added, removed = line_delta(before, content)

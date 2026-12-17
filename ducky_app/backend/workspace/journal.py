@@ -31,7 +31,7 @@ from backend.workspace.journal_ledgers import AllLedgersMixin
 from backend.workspace.paths import content_hash, normalize_rel, same_project_roots
 
 # ``journal.rs`` ``TOO_LARGE``: a revert whose earlier text was never stored.
-TOO_LARGE = "too large to keep: this file's earlier text was not stored"
+TOO_LARGE = "too large to keep (or not UTF-8 text): this file's earlier text was not stored"
 from backend.workspace.verse_cleanup import kick_verse_compile, prune_empty_parents, revert_uefn_for_deleted_verse
 
 if TYPE_CHECKING:
