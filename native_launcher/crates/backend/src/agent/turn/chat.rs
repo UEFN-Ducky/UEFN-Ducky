@@ -612,17 +612,33 @@ impl Model for HttpModel {
 
 /// The chat's tools: Ducky's MCP server in this process (`mcp::server::Session`), as an
 /// agent connected to `/mcp` with this chat's identity calls them.
-pub struct McpTools(Arc<crate::mcp::server::Session>);
+pub struct McpTools {
+    session: Arc<crate::mcp::server::Session>,
+    /// The turn's own mode: Plan and Ask refuse every call that is not a read ([`Tools::blocked`]).
+    mode: String,
+    catalog: super::toolsets::Catalog,
+}
 
 impl McpTools {
     /// The session and its tool list; None when the tool server can't be reached.
-    pub async fn open(api: Arc<Api>, conv_id: &str, run_id: &str) -> Option<(McpTools, Vec<Value>)> {
+    pub async fn open(api: Arc<Api>, conv_id: &str, run_id: &str, mode: &str) -> Option<(McpTools, Vec<Value>)> {
         let identity = json!({"conv_id": conv_id, "run_id": run_id, "coding_agent": "ducky"});
         let session = crate::mcp::server::Session::open(identity, None, Some(api)).await.ok()?;
         let list = session.handle(json!({"jsonrpc": "2.0", "id": 0, "method": "tools/list", "params": {}})).await?;
         let defs = list["result"]["tools"].as_array().cloned().unwrap_or_default();
-        Some((McpTools(session), defs))
+        let catalog = defs.iter().filter_map(|d| Some((d["name"].as_str()?.to_string(), d.clone()))).collect();
+        Some((McpTools { session, mode: mode.to_string(), catalog }, defs))
     }
+}
+
+/// Why the turn's `mode` refuses this call, `ducky_call_tool` judged by the tool it wraps
+/// (`toolsets::mode_tool_block_reason`); empty: it may run. The built-in turn writes no run
+/// checkpoint, so the tool server's own gate (`mcp::gates::calling_mode`) reads "agent": this
+/// is where its Plan and Ask modes hold.
+pub fn turn_block_reason(mode: &str, catalog: &super::toolsets::Catalog, name: &str, arguments: &Value) -> String {
+    let mode = mode.trim().to_lowercase();
+    let mode = if mode.is_empty() { "agent" } else { mode.as_str() };
+    super::toolsets::mode_tool_block_reason(mode, name, arguments, catalog, false)
 }
 
 /// An MCP `tools/call` answer as the turn's result: the text parts, ok unless `isError`.
@@ -644,15 +660,19 @@ impl Tools for McpTools {
         Box::pin(async move {
             let started = Instant::now();
             let call = json!({"jsonrpc": "2.0", "id": crate::api::uuid4(), "method": "tools/call", "params": {"name": name, "arguments": arguments}});
-            let answer = self.0.handle(call).await.unwrap_or_default();
+            let answer = self.session.handle(call).await.unwrap_or_default();
             mcp_result(&answer, started.elapsed().as_millis() as i64)
         })
+    }
+
+    fn blocked(&self, name: &str, arguments: &Value) -> String {
+        turn_block_reason(&self.mode, &self.catalog, name, arguments)
     }
 
     /// The server's `initialize` instructions, the prompt's MCP block.
     fn instructions(&self) -> BoxFuture<'_, String> {
         Box::pin(async move {
-            let answer = self.0.handle(json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}})).await.unwrap_or_default();
+            let answer = self.session.handle(json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}})).await.unwrap_or_default();
             text_of(&answer["result"]["instructions"])
         })
     }
@@ -1035,6 +1055,48 @@ mod tests {
         let system = model.requests.lock().unwrap()[0].system.clone();
         assert!(system.contains("USE THE DUCKY TOOLS"), "{system}");
         assert!(system.contains("zz_widget_spin"), "the tool index: {system}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_plan_or_ask_turn_refuses_a_write_even_through_ducky_call_tool() {
+        let catalog: super::super::toolsets::Catalog =
+            serde_json::from_value(json!({"workspace_read_file": {}, "workspace_write_file": {}, "ducky_call_tool": {}, "ducky_plan_update_node": {}})).unwrap();
+        let wrapped = json!({"name": "workspace_write_file", "arguments": {"relative_path": "a.verse", "content": "x"}});
+        for mode in ["plan", "Plan", "ask"] {
+            assert!(turn_block_reason(mode, &catalog, "ducky_call_tool", &wrapped).starts_with("blocked in"), "{mode}");
+            assert!(turn_block_reason(mode, &catalog, "workspace_write_file", &json!({})).starts_with("blocked in"), "{mode}");
+            assert_eq!(turn_block_reason(mode, &catalog, "workspace_read_file", &json!({"path": "a"})), "", "{mode}");
+        }
+        assert_eq!(turn_block_reason("plan", &catalog, "ducky_plan_update_node", &json!({})), "", "Plan keeps its bookkeeping");
+        for mode in ["agent", ""] {
+            assert_eq!(turn_block_reason(mode, &catalog, "ducky_call_tool", &wrapped), "", "{mode:?}");
+        }
+    }
+
+    /// The turn asks `blocked` before every call: a refused call never reaches `execute`.
+    #[tokio::test]
+    async fn a_blocked_call_never_runs() {
+        struct PlanTools(std::sync::Mutex<Vec<String>>);
+        impl Tools for PlanTools {
+            fn execute<'a>(&'a self, name: &'a str, _arguments: &'a Value, _cancel: Cancel) -> BoxFuture<'a, ToolResult> {
+                self.0.lock().unwrap().push(name.to_string());
+                Box::pin(async { ToolResult { ok: true, ..ToolResult::default() } })
+            }
+            fn blocked(&self, name: &str, arguments: &Value) -> String {
+                let catalog = serde_json::from_value(json!({"workspace_write_file": {}, "ducky_call_tool": {}})).unwrap();
+                turn_block_reason("plan", &catalog, name, arguments)
+            }
+        }
+        let (api, dir) = chat_api("c-plan-block").await;
+        let sink = |_: &AgentEvent, _: Option<&Value>| {};
+        let (_stop, cancel) = Cancel::new();
+        let call = json!({"kind": "tool_calls", "tool_calls": [{"id": "t1", "name": "ducky_call_tool", "arguments": {"name": "workspace_write_file", "arguments": {"relative_path": "a", "content": "x"}}}]});
+        let model = super::super::ScriptedModel::from_json(&json!([[call], [{"kind": "done", "text": "ok"}]]));
+        let tools = PlanTools(std::sync::Mutex::default());
+        let defs = [json!({"name": "ducky_call_tool", "inputSchema": {"type": "object"}})];
+        let _ = run_chat_turn(&api, "c-plan-block", "r", "plan", "go", &model, &tools, &defs, cancel, &sink).await;
+        assert!(tools.0.lock().unwrap().is_empty(), "the write ran in Plan mode");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

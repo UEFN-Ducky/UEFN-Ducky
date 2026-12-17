@@ -351,7 +351,7 @@ async fn one_turn(api: &Arc<Api>, conv_id: &str, mode: &str, text: &str, extras:
     let ran = match fake_provider() {
         Some(url) => chat::run_chat_turn_with(api, conv_id, &run_id, mode, text, &chat::HttpModel { url }, &chat::NoTools, &[], cancel, &sink, extras).await,
         None => {
-            let opened = chat::McpTools::open(Arc::clone(api), conv_id, &run_id).await;
+            let opened = chat::McpTools::open(Arc::clone(api), conv_id, &run_id, mode).await;
             let (tools, defs): (&dyn Tools, Vec<Value>) = match &opened {
                 Some((tools, defs)) => (tools as &dyn Tools, defs.clone()),
                 None => (&chat::NoTools, Vec::new()),
