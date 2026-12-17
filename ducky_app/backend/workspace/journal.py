@@ -29,6 +29,9 @@ from frontend.atomic_json import read_json_object, write_json_plain, write_text_
 from backend.workspace.editor_ops import usable_ident
 from backend.workspace.journal_ledgers import AllLedgersMixin
 from backend.workspace.paths import content_hash, normalize_rel, same_project_roots
+
+# ``journal.rs`` ``TOO_LARGE``: a revert whose earlier text was never stored.
+TOO_LARGE = "too large to keep: this file's earlier text was not stored"
 from backend.workspace.verse_cleanup import kick_verse_compile, prune_empty_parents, revert_uefn_for_deleted_verse
 
 if TYPE_CHECKING:
@@ -1064,8 +1067,11 @@ class FileChangeJournal(AllLedgersMixin):
             return "reverted"
         if op_old in _TEXT_OPS:
             before = self._read_blob(storage, earliest.get("before_blob"))
-            if before is None:
+            if before is None and earliest.get("before_hash") == content_hash(""):
                 before = ""  # an empty file has a hash but no blob
+            if before is None:
+                # Any other missing blob (a file over the read cap) is never restored as "".
+                raise ValueError(TOO_LARGE)
             writer.write_text(path, before, tool="changeset_revert", writer=meta)
             return "reverted"
         if op_old == "delete":

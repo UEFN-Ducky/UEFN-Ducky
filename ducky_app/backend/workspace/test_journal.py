@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -325,6 +326,26 @@ def test_revert_run_restores_files_newest_first(env) -> None:
     assert any(r["run_id"].startswith("revert:") for r in journal.list_runs(project_root=str(root), conv_id="conv-r1"))
     assert seen[-1]["type"] == "files_reverted" and set(seen[-1]["paths"]) == {"Content/Verse/a.verse", "Content/Verse/new.verse"}
     assert revert_runs[0].get("reverts_run_id") == "r1"
+
+
+def test_undo_never_empties_a_file_whose_old_text_was_over_the_read_cap(env) -> None:
+    from backend.workspace.journal import TOO_LARGE
+    from backend.workspace.paths import content_hash
+    from backend.workspace.writer import TEXT_READ_MAX_BYTES
+
+    root, _, journal, writer, _ = env
+    huge = root / "Content" / "huge.json"
+    huge.write_text("h" * (TEXT_READ_MAX_BYTES + 1), encoding="utf-8")
+    token = as_run("r1")
+    try:
+        writer.write_text("Content/huge.json", "x\n")
+    finally:
+        identity.reset(token)
+    entry = journal.get_run("r1", project_root=str(root))["entries"][0]
+    assert entry.get("before_hash") != content_hash("") and not entry.get("before_blob")
+    result = journal.revert_run("r1", project_root=str(root))
+    assert TOO_LARGE in json.dumps(result), result
+    assert huge.read_text(encoding="utf-8") == "x\n", "never emptied"
 
 
 def test_write_after_revert_unlocks_the_run(env) -> None:

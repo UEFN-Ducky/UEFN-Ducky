@@ -585,7 +585,13 @@ impl Writer {
                 if matches!(change.op, Op::Create { .. }) && existed {
                     return Err(WriteError::Refused(format!("Already exists: {canonical}")));
                 }
-                let before_hash = if existed { content_hash(&before) } else { String::new() };
+                // Over the cap the old text is never read: its hash is never the empty file's, so
+                // an undo answers "too large" instead of writing "" over it (`journal` revert).
+                let over_cap = existed && full.metadata().is_ok_and(|m| m.len() > TEXT_READ_MAX_BYTES);
+                if over_cap && matches!(change.op, Op::Write { expected_hash: Some(_), .. }) {
+                    return Err(WriteError::Refused(format!("{canonical} is over {} MB: too large to edit here. Write the whole file, or use your shell.", TEXT_READ_MAX_BYTES >> 20)));
+                }
+                let before_hash = if over_cap { over_cap_hash(&full) } else if existed { content_hash(&before) } else { String::new() };
                 if let Op::Write { expected_hash: Some(expected), .. } = &change.op {
                     if *expected != before_hash {
                         return Err(WriteError::Stale { path: canonical.clone(), expected: expected.clone(), found: before_hash });
@@ -598,7 +604,14 @@ impl Writer {
                     let key = rel_from_root(&full, &island_root(&root)).unwrap_or_else(|| canonical.clone());
                     crate::verse_editor::agent_sync::seed_cache(&key, content);
                 }
-                let rec = WriteRecord { after: content.clone(), after_hash: content_hash(content), lines_added: added, lines_removed: removed, ..record(change.op.name(), before.clone(), existed) };
+                let rec = WriteRecord {
+                    after: content.clone(),
+                    after_hash: content_hash(content),
+                    before_hash: before_hash.clone(),
+                    lines_added: added,
+                    lines_removed: removed,
+                    ..record(change.op.name(), before.clone(), existed)
+                };
                 let mut result = WriteResult {
                     op: rec.op.clone(),
                     path: canonical.clone(),
@@ -910,6 +923,12 @@ impl Drop for Held {
         taken.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
         freed.notify_all();
     }
+}
+
+/// The `before_hash` of a file over [`TEXT_READ_MAX_BYTES`]: never `content_hash("")`, so the
+/// journal knows its text was not kept (`writer.py` `_over_cap_hash`).
+pub fn over_cap_hash(full: &Path) -> String {
+    content_hash(&format!("\0over the text cap: {} bytes", full.metadata().map_or(0, |m| m.len())))
 }
 
 /// The old text as Python's text mode reads it: invalid bytes replaced, line ends `\n`.

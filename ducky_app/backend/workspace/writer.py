@@ -65,6 +65,24 @@ TEXT_READ_MAX_BYTES = 8 * 1024 * 1024
 
 # rename/move/copy have an in-project source; import/restore bring content in from
 # outside Content (external disk, the undo trash); delete removes.
+
+
+def _over_cap(full: str) -> bool:
+    try:
+        return os.path.getsize(full) > TEXT_READ_MAX_BYTES
+    except OSError:
+        return False
+
+
+def _over_cap_hash(full: str) -> str:
+    """``writer.rs`` ``over_cap_hash``: never ``content_hash("")``."""
+    try:
+        size = os.path.getsize(full)
+    except OSError:
+        size = 0
+    return content_hash(f"\0over the text cap: {size} bytes")
+
+
 PATH_OPS = frozenset({"rename", "move", "delete", "copy", "import", "restore"})
 _SOURCE_REQUIRED = frozenset({"rename", "move", "copy"})
 # Ops whose source is itself mutated, so policy must clear both ends.
@@ -319,7 +337,13 @@ class ProjectWriter:
             before, existed = self._read_text(full)
             if op == "create" and existed:
                 raise ValueError(f"Already exists: {canonical}")
-            before_hash = content_hash(before) if existed else ""
+            # Over the cap the old text is never read: its hash is never the empty file's, so an
+            # undo answers "too large" instead of writing "" over it (``writer.rs`` ``over_cap_hash``).
+            over_cap = existed and _over_cap(full)
+            if over_cap and expected_hash is not None:
+                raise ValueError(f"{canonical} is over {TEXT_READ_MAX_BYTES >> 20} MB: too large to edit here. "
+                                 "Write the whole file, or use your shell.")
+            before_hash = _over_cap_hash(full) if over_cap else (content_hash(before) if existed else "")
             if expected_hash is not None and before_hash != expected_hash:
                 raise StaleWrite(canonical, expected_hash, before_hash)
             added, removed = line_delta(before, content)

@@ -848,7 +848,10 @@ impl Ledger {
             // The file did not exist before this run touched it.
             "write" | "create" if !truthy(&earliest["before_hash"]) => unlink(),
             "write" | "create" => {
-                let before = self.read_blob(&earliest["before_blob"]).unwrap_or_default(); // an empty file has a hash but no blob
+                // An empty file has a hash but no blob. Any other missing blob (a file over the
+                // writer's read cap) is never restored as "": that would empty the person's file.
+                let empty = earliest["before_hash"] == content_hash("").as_str();
+                let before = self.read_blob(&earliest["before_blob"]).or_else(|| empty.then(String::new)).ok_or(TOO_LARGE)?;
                 apply(change(Op::Write { content: before, expected_hash: None }, &path))
             }
             "delete" => {
@@ -1854,5 +1857,26 @@ mod tests {
         assert_eq!(entry["too_large"]["after_size"], json!(BLOB_MAX_FILE_BYTES + 1));
         assert!(undone["errors"][0].as_str().unwrap().ends_with(TOO_LARGE), "{undone}");
         assert_eq!(std::fs::metadata(root.join("Content/big.txt")).unwrap().len() as usize, BLOB_MAX_FILE_BYTES + 1);
+    }
+
+    /// A file over the writer's read cap, then a small write: its old text was never read, so
+    /// an undo says so and never writes "" over the file.
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn undo_never_empties_a_file_whose_old_text_was_over_the_read_cap() {
+        let fx = fixture("over-read-cap");
+        let root = fx.root();
+        let huge = crate::files::writer::TEXT_READ_MAX_BYTES as usize + 1;
+        std::fs::write(root.join("Content/huge.json"), "h".repeat(huge)).unwrap();
+        let writer = Arc::new(fx.writer());
+        let (ledger, w, r) = (fx.ledger.clone(), writer.clone(), root.clone());
+        let (run, undone) = fx.blocking(move || {
+            w.apply_now(write("Content/huge.json", "x", "c1", "r1")).unwrap();
+            (ledger.get_run(&r, "r1").unwrap(), ledger.revert_run(&w, &r, "r1", false, &Map::new(), "").unwrap())
+        });
+        let entry = &entries(&run)[0];
+        assert!(entry["before_blob"].is_null() && entry["before_hash"] != json!(content_hash("")), "{entry}");
+        assert!(undone["errors"][0].as_str().unwrap().ends_with(TOO_LARGE), "{undone}");
+        assert_eq!(std::fs::read_to_string(root.join("Content/huge.json")).unwrap(), "x", "never emptied");
     }
 }
