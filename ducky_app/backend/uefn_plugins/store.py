@@ -11,7 +11,7 @@ import shutil
 import threading
 import time
 import zipfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from backend.skills.discovery import appdata_dir
@@ -1055,6 +1055,17 @@ _INSTALL_BUSY = {
 }
 
 
+def _member_parts(name: str) -> tuple[str, ...]:
+    """A zip member's path parts, or () when it could land outside the folder it unpacks
+    into: ``..``, an absolute or rooted path, a drive (``C:evil.md`` is relative to drive
+    C's own folder on Windows) or a stream (``a.md:evil``) in any part."""
+    win = PureWindowsPath(name)
+    parts = tuple(p for p in name.replace("\\", "/").split("/") if p not in ("", "."))
+    if not parts or win.drive or win.root or Path(name).is_absolute() or any(p == ".." or ":" in p for p in parts):
+        return ()
+    return parts
+
+
 def import_plugin_from_bytes(
     data: bytes,
     *,
@@ -1190,8 +1201,8 @@ def _import_plugin_from_bytes(
             for info in zf.infolist():
                 if info.is_dir():
                     continue
-                parts = Path(info.filename).parts
-                if not parts or ".." in parts or Path(info.filename).is_absolute():
+                parts = _member_parts(info.filename)
+                if not parts:
                     continue
                 rel_parts = parts[1:] if strip_root and parts[0] == strip_root else parts
                 if not rel_parts:

@@ -49,6 +49,15 @@ fn text(raw: Vec<u8>) -> Result<String, String> {
     String::from_utf8(raw).map_err(|_| "'utf-8' codec can't decode the archive member".to_string())
 }
 
+/// A `references/` entry's file name: the last part whichever slash it uses, a `.md` that is
+/// never `..`, a drive (`C:x.md`) or a stream (`x.md:y`). None: the entry is not taken, so a
+/// pack never writes outside its own references folder (`references/..\..\CLAUDE.md`).
+fn ref_name(entry: &str) -> Option<String> {
+    let base = entry.rsplit(['/', '\\']).next()?.trim();
+    let plain = base.len() > 3 && base.ends_with(".md") && !base.contains(':') && !base.starts_with("..");
+    plain.then(|| base.to_string())
+}
+
 /// `validate_skill_pack_archive`. `stem` names the pack when nothing inside does.
 pub fn validate(data: Vec<u8>, stem: &str) -> Result<Contents, String> {
     let mut zip = zip::ZipArchive::new(Cursor::new(data)).map_err(|_| "File is not a zip file".to_string())?;
@@ -67,7 +76,7 @@ pub fn validate(data: Vec<u8>, stem: &str) -> Result<Contents, String> {
     contents.pack_id = [from_export, text_or_empty(meta.get("name")), stem.to_string()].into_iter().find(|s| !s.is_empty()).unwrap_or_default();
     contents.label = [text_or_empty(md.get("label")), text_or_empty(meta.get("name")), contents.pack_id.clone()].into_iter().find(|s| !s.is_empty()).unwrap_or_default();
     let refs = format!("{REFERENCES_DIR}/");
-    contents.files = contents.names.iter().filter(|n| n.as_str() == PACK_FILE || (n.starts_with(&refs) && n.ends_with(".md"))).cloned().collect();
+    contents.files = contents.names.iter().filter(|n| n.as_str() == PACK_FILE || (n.starts_with(&refs) && ref_name(n).is_some())).cloned().collect();
     Ok(contents)
 }
 
@@ -210,8 +219,11 @@ pub fn import_pack(pass: &Pass, data: Vec<u8>, stem: &str, how: &Import) -> Resu
             }
             write_text(&dest.join(PACK_FILE), &serialize(&meta, &body)).map_err(io)?;
         } else {
-            let base = name.rsplit('/').next().unwrap_or(&name).to_string();
+            let Some(base) = ref_name(&name) else { continue };
             let out = dest.join(REFERENCES_DIR).join(base);
+            if !out.starts_with(dest.join(REFERENCES_DIR)) {
+                continue;
+            }
             if out.is_file() && is_user_origin_file(&out) {
                 continue;
             }
@@ -234,4 +246,28 @@ pub fn import_pack(pass: &Pass, data: Vec<u8>, stem: &str, how: &Import) -> Resu
         }
     }
     Ok((result, true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reference_never_leaves_the_packs_folder() {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for name in [PACK_FILE, "references/ok.md", "references/..\\..\\..\\x\\CLAUDE.md", "references/C:evil.md", "references/a.md:evil", "references/../up.md", "references/sub/deep.md"] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(b"---\nname: p\n---\nx\n").unwrap();
+        }
+        let contents = validate(zip.finish().unwrap().into_inner(), "p").unwrap();
+        assert!(contents.files.iter().any(|n| n == "references/ok.md"));
+        assert!(!contents.files.iter().any(|n| n.contains(':')), "{:?}", contents.files);
+        // Only an entry's own name is kept, so every path lands in the pack's references folder.
+        assert_eq!(ref_name("references/..\\..\\..\\x\\CLAUDE.md").as_deref(), Some("CLAUDE.md"));
+        assert_eq!(ref_name("references/../up.md").as_deref(), Some("up.md"));
+        assert_eq!(ref_name("references/sub/deep.md").as_deref(), Some("deep.md"));
+        for bad in ["references/C:evil.md", "references/a.md:evil", "references/..", "references/.md", "references/x.txt"] {
+            assert_eq!(ref_name(bad), None, "{bad}");
+        }
+    }
 }

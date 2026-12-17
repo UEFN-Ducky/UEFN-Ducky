@@ -88,3 +88,20 @@ def test_a_local_draft_without_a_record_installs_as_before(signed_store) -> None
     out = store.import_plugin_from_bytes(_zip("verifydemo"), source="local", signed_record=None)
     assert out.get("ok"), out
     assert (store.plugin_dir("verifydemo") / "plugin.json").is_file()
+
+
+def test_a_member_that_could_leave_its_folder_is_never_unpacked() -> None:
+    assert store._member_parts("skills/my/SKILL.md") == ("skills", "my", "SKILL.md")
+    assert store._member_parts("skills\\my\\SKILL.md") == ("skills", "my", "SKILL.md")
+    for bad in ("skills/C:evil.md", "C:/x/plugin.json", "/etc/x", "skills/../../x.md", "\\\\server\\share\\x", "skills/a.md:evil", ""):
+        assert store._member_parts(bad) == (), bad
+
+
+def test_a_drive_relative_skill_lands_nowhere(signed_store, tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("plugin.json", json.dumps({"id": "slipdemo", "kind": "plugin", "version": "1.0.0", "label": "slipdemo"}))
+        zf.writestr("skills/C:evil.md", "---\nname: evil\n---\nx\n")
+    store.import_plugin_from_bytes(buf.getvalue(), source="local", signed_record=None)
+    assert not list(tmp_path.glob("*evil*")), "a member landed in the working folder"
