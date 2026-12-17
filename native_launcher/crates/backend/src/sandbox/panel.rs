@@ -833,17 +833,31 @@ async fn row_action(name: &'static str, args: Fields) -> Value {
 }
 
 /// `sandbox_shell(row_id)`: a container row's shell (`podman exec`), or a chat's folder
-/// shell when `row_id` is that chat's id. `terminals::manager` refuses another chat's or a
-/// stopped container.
+/// shell for the tab's own row ids (see [`shell_row`]). `terminals::manager` refuses another
+/// chat's or a stopped container.
 async fn shell_answer(api: &Arc<Api>, inv: Option<Arc<Inventory>>, row_id: &str) -> Value {
     let manager = &crate::terminals::manager::MANAGER;
     if let Some(row) = inv.as_deref().and_then(|inv| find_row(inv, row_id)) {
         return manager.sandbox_shell(api, &row.owner_chat, &row.name, "").await;
     }
-    match crate::sandbox::paths::valid_conv(row_id) {
-        Ok(conv) => manager.sandbox_shell(api, &conv, "", "").await,
+    let (conv, app) = shell_row(row_id);
+    match crate::sandbox::paths::valid_conv(conv) {
+        Ok(conv) => manager.sandbox_shell(api, &conv, app, "").await,
         Err(_) if inv.is_none() => unsupported("sandbox_shell"),
         Err(_) => refusal("not_found", format!("No sandbox or container row '{row_id}'."), None),
+    }
+}
+
+/// The chat and app a tab row names: `sandbox:<chat>` (the chat's shell), `app:<chat>/<name>`
+/// (its shell in the app's folder) or a bare chat id. The tab sent these row ids and got
+/// `not_found` (S9.12 #3, #8): only the container inventory and bare ids were read.
+fn shell_row(row_id: &str) -> (&str, &str) {
+    if let Some(chat) = row_id.strip_prefix("sandbox:") {
+        return (chat, "");
+    }
+    match row_id.strip_prefix("app:") {
+        Some(app) => app.split_once('/').unwrap_or((app, "")),
+        None => (row_id, ""),
     }
 }
 
@@ -2438,7 +2452,7 @@ fn inspect_answer(name: &str, args: &Fields, inv: Option<&Inventory>) -> Value {
 /// Details of an app row (`app:<chat>/<name>`, `sandbox_rows`' native rows): the running
 /// program itself; no container, so no files to list or copy.
 fn app_details(app: &str, chat: &str, method: &str) -> Value {
-    use crate::sandbox::{programs, walls_tag};
+    use crate::sandbox::{paths, programs, walls_tag};
     let Some((conv, name)) = app.split_once('/') else { return refusal("not_found", format!("No app row 'app:{app}'."), None) };
     if !chat.is_empty() && chat != conv {
         return refusal("forbidden", "That app belongs to another chat's sandbox.".into(), None);
@@ -2452,7 +2466,23 @@ fn app_details(app: &str, chat: &str, method: &str) -> Value {
     let procs = crate::proc::table();
     let tree = prog.tree(&procs);
     let bytes: u64 = tree.iter().filter_map(|pid| procs.get(pid)).map(|p| p.rss).sum();
-    ok(app_summary(&prog.row(None), &prog.argv, &prog.cwd, tree.len(), bytes, prog.memory_cap_mb(), walls_tag(&level::level_for(conv))))
+    let mut out = app_summary(&prog.row(None), &prog.argv, &prog.cwd, tree.len(), bytes, prog.memory_cap_mb(), walls_tag(&level::level_for(conv)));
+    let events = paths::sandbox_dir(conv, false).map(|dir| paths::events(&dir)).unwrap_or_default();
+    out["env_names"] = json!(launch_env_names(&events, prog.pid));
+    ok(out)
+}
+
+/// The names of the env vars this run's launch set (its record in the sandbox's manifest),
+/// sorted; never their values. Details showed no "Env names" line (S9.12 #9).
+fn launch_env_names(events: &[Value], pid: u32) -> Vec<String> {
+    let launch = events.iter().rev().find(|e| e["kind"] == "launch" && e["pid"].as_u64() == Some(u64::from(pid)));
+    let mut names: Vec<String> = match launch.map(|e| &e["env"]) {
+        Some(Value::Object(env)) => env.keys().cloned().collect(),
+        Some(Value::Array(list)) => list.iter().filter_map(Value::as_str).map(|e| e.split('=').next().unwrap_or_default().to_string()).collect(),
+        _ => Vec::new(),
+    };
+    names.sort();
+    names
 }
 
 fn app_summary(row: &Value, argv: &[String], cwd: &str, processes: usize, bytes: u64, cap_mb: i64, walls: &str) -> Value {
@@ -2717,6 +2747,33 @@ mod tests {
         assert_eq!((&out["kind"], &out["pid"], &out["processes"]), (&json!("app"), &json!(4242), &json!(3)));
         assert_eq!((&out["memory_mb"], &out["memory_cap_mb"], &out["walls"]), (&json!(64.0), &json!(512), &json!("native")));
         assert_eq!(out["command"], json!(["node", "server.js"]));
+    }
+
+    #[test]
+    fn the_tabs_row_ids_name_their_chat_and_app() {
+        assert_eq!(shell_row("sandbox:31aa"), ("31aa", ""));
+        assert_eq!(shell_row("app:31aa/devapp"), ("31aa", "devapp"));
+        assert_eq!(shell_row("app:31aa"), ("31aa", ""));
+        assert_eq!(shell_row("31aa"), ("31aa", ""), "a bare chat id still works");
+        let body = &include_str!("panel.rs")[include_str!("panel.rs").find("async fn shell_answer(").unwrap()..];
+        assert!(body[..body.find("\n}\n").unwrap()].contains("valid_conv(conv)"), "the parsed chat is the one checked");
+    }
+
+    #[test]
+    fn an_apps_details_name_its_env_and_never_show_a_value() {
+        let events = [
+            json!({"kind": "launch", "pid": 7, "env": {"OLD": "x"}}),
+            json!({"kind": "launch", "pid": 9, "env": {"S912_TOKEN": "secret-value-1", "API_URL": "http://x"}}),
+            json!({"kind": "exited", "pid": 9, "env": {"NOT": "me"}}),
+        ];
+        let names = launch_env_names(&events, 9);
+        assert_eq!(names, ["API_URL", "S912_TOKEN"]);
+        let mut out = app_summary(&json!({"pid": 9, "name": "envapp"}), &["node".into()], "/w", 1, 0, 0, "native");
+        out["env_names"] = json!(names);
+        let text = out.to_string();
+        assert!(!text.contains("secret-value-1") && !text.contains("http://x"), "{text}");
+        assert!(launch_env_names(&events, 5).is_empty(), "no launch record: no names");
+        assert_eq!(launch_env_names(&[json!({"kind": "launch", "pid": 3, "env": ["A=1"]})], 3), ["A"]);
     }
 
     #[tokio::test]
