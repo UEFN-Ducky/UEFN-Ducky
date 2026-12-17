@@ -461,14 +461,43 @@ pub async fn duckyos_open_site(api: Arc<Api>, args: Fields) -> Result<Value, Str
             Err(refused) => return Ok(json!({"ok": false, "error": refused.message, "code": refused.code})),
         },
     };
-    let url = format!("{}{}{path}", base.trim_end_matches('/'), if path.starts_with('/') { "" } else { "/" });
+    let url = match site_page(&base, &path) {
+        Ok(url) => url,
+        Err(error) => return Ok(json!({"ok": false, "error": error})),
+    };
     open_in_browser(url.clone());
     Ok(json!({"ok": true, "url": url}))
+}
+
+/// A page of the account's own site: `path` stays on `base`'s scheme and host. A path
+/// like `//evil.example/x` or one with `\\` (browsers read it as `/`) would leave it.
+fn site_page(base: &str, path: &str) -> Result<String, String> {
+    let path = if path.starts_with('/') { path.to_string() } else { format!("/{path}") };
+    if path.starts_with("//") || path.contains('\\') {
+        return Err(format!("Not a page of this site: {path:?}"));
+    }
+    let url = format!("{}{path}", base.trim_end_matches('/'));
+    let (site, page) = (Url::parse(base).map_err(|e| e.to_string())?, Url::parse(&url).map_err(|e| e.to_string())?);
+    if (page.scheme(), page.host_str(), page.port()) != (site.scheme(), site.host_str(), site.port()) || !page.username().is_empty() {
+        return Err(format!("Not a page of this site: {path:?}"));
+    }
+    Ok(url)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_opened_site_page_never_leaves_the_site() {
+        let base = "https://uefnducky.org";
+        assert_eq!(site_page(base, "/account").unwrap(), "https://uefnducky.org/account");
+        assert_eq!(site_page(base, "account").unwrap(), "https://uefnducky.org/account");
+        assert_eq!(site_page("https://uefnducky.org/", "/@me").unwrap(), "https://uefnducky.org/@me");
+        for bad in ["//evil.example/x", "/\\evil.example", "\\\\evil"] {
+            assert!(site_page(base, bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn the_installed_backend_runs_the_presence_beat() {

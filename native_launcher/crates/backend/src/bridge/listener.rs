@@ -5,7 +5,7 @@
 //! listener command.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -107,6 +107,9 @@ pub struct Listener {
     /// One command at a time (`client._listener_lock`).
     lock: tokio::sync::Mutex<()>,
     cache: Mutex<HashMap<(String, String), (Instant, Value)>>,
+    /// Writes that landed: a read caches its answer only if none did since it was sent, so a
+    /// read finishing after a write never puts the pre-write answer back.
+    writes: AtomicU64,
     last_ok: Mutex<Option<Instant>>,
     http: reqwest::Client,
 }
@@ -130,7 +133,7 @@ fn client_tag() -> String {
 impl Listener {
     pub fn new(port: u16) -> Listener {
         let http = reqwest::Client::builder().no_proxy().build().unwrap_or_default();
-        Listener { port: AtomicU16::new(port), lock: tokio::sync::Mutex::new(()), cache: Mutex::default(), last_ok: Mutex::default(), http }
+        Listener { port: AtomicU16::new(port), lock: tokio::sync::Mutex::new(()), cache: Mutex::default(), writes: AtomicU64::new(0), last_ok: Mutex::default(), http }
     }
 
     pub fn port(&self) -> u16 {
@@ -227,9 +230,11 @@ impl Listener {
                     tokio::time::sleep(Duration::from_secs_f64(sleep)).await;
                     attempt += 1;
                 }
-                // Any other HTTP error: Python's HTTPError, which reads as "not running".
-                Ok((status, _)) if status >= 400 => return Err(BridgeError::Offline(NOT_RUNNING.into())),
-                Ok((_, raw)) => return serde_json::from_slice(&raw).map_err(|_| BridgeError::Offline(NOT_RUNNING.into())),
+                // Any other HTTP error, or an answer that isn't JSON: something else (or a
+                // listener refusing us) is on the port. Still "not running" for callers, with
+                // what actually answered, so a 403 or another program's page is not a mystery.
+                Ok((status, raw)) if status >= 400 => return Err(BridgeError::Offline(answered(port, status, &raw))),
+                Ok((status, raw)) => return serde_json::from_slice(&raw).map_err(|_| BridgeError::Offline(answered(port, status, &raw))),
                 Err(e) if e.is_timeout() => {
                     tokio::time::sleep(Duration::from_secs_f64(POST_TIMEOUT_COOLDOWN_S)).await;
                     // ponytail: Python adds blocked_call_hint() (open UEFN popups); R4.3b's window look.
@@ -293,9 +298,20 @@ impl Listener {
             journal(json!({}), false, format!("refused: {refused}"));
             return Err(BridgeError::Failed(format!("UEFN command '{command}' refused: {refused}")));
         }
+        let seen = self.writes.load(Ordering::SeqCst);
         let body = {
             let _one_at_a_time = self.lock.lock().await;
-            self.post(port, command, params, timeout).await?
+            match self.post(port, command, params, timeout).await {
+                Ok(body) => body,
+                Err(error) => {
+                    if matches!(error, BridgeError::Offline(_)) {
+                        // UEFN went away or switched islands: nothing cached describes it now
+                        // (get_project_info kept naming the old island for 30 s).
+                        self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    }
+                    return Err(error);
+                }
+            }
         };
         *self.last_ok.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         super::island_host::on_uefn_call_ok();
@@ -307,10 +323,15 @@ impl Listener {
         }
         let result = body.get("result").cloned().unwrap_or(json!({}));
         journal(body, true, String::new());
+        if !is_read_command(command) {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+        }
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         if !is_read_command(command) {
             // A write drops every cached read but get_project_info (no command changes the island).
             cache.retain(|(cmd, _), _| cmd == "get_project_info");
+        } else if self.writes.load(Ordering::SeqCst) != seen {
+            // A write landed while this read was out: its answer may be from before it.
         } else if let Some(ttl) = ttl {
             if cache.len() >= CACHE_MAX_ENTRIES {
                 cache.clear(); // ponytail: Python drops the oldest; all of them is enough at 256
@@ -367,9 +388,24 @@ fn canonical(params: &Value) -> String {
     sorted(params).to_string()
 }
 
+/// The "not running" error with what answered on `port` instead: its status and the start
+/// of its body.
+fn answered(port: u16, status: u16, raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let start: String = text.trim().chars().take(200).collect();
+    format!("{NOT_RUNNING} (port {port} answered HTTP {status}: {start})")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unexpected_answer_says_what_answered() {
+        let said = answered(4200, 403, b"{\"error\": \"forbidden\"}");
+        assert!(said.starts_with(NOT_RUNNING) && said.contains("HTTP 403") && said.contains("forbidden"));
+        assert!(answered(4200, 200, &[b'x'; 5000]).len() < NOT_RUNNING.len() + 260);
+    }
 
     #[test]
     fn python_words() {

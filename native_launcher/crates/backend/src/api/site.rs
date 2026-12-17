@@ -134,6 +134,14 @@ fn timed_out() -> Refused {
     network("timed out")
 }
 
+/// The most of one website answer kept in memory: past it the read stops (a broken or
+/// hostile server streaming without end grew the backend's memory without limit).
+const MAX_ANSWER_BYTES: usize = 32 * 1024 * 1024;
+
+fn over_cap(have: usize, more: usize) -> bool {
+    have.saturating_add(more) > MAX_ANSWER_BYTES
+}
+
 /// A failed send or read, with what caused it (the client's own words stop at "error
 /// sending request").
 fn broken(error: reqwest::Error) -> Refused {
@@ -231,6 +239,9 @@ pub(super) async fn send_on(client: Client, method: reqwest::Method, url: Url, h
     let (status, headers) = (response.status().as_u16(), response.headers().clone());
     let mut bytes = Vec::new();
     while let Some(chunk) = tokio::time::timeout(timeout, response.chunk()).await.map_err(|_| timed_out())?.map_err(broken)? {
+        if over_cap(bytes.len(), chunk.len()) {
+            return Err(network("the answer was larger than 32 MB"));
+        }
         bytes.extend_from_slice(&chunk);
     }
     let raw = String::from_utf8_lossy(&bytes).into_owned();
@@ -422,6 +433,13 @@ mod tests {
     fn answer(status: u16, raw: &str, headers: &[(&'static str, &'static str)]) -> Answer {
         let headers = headers.iter().map(|(name, value)| (reqwest::header::HeaderName::from_static(name), HeaderValue::from_static(value))).collect();
         Answer { status, parsed: parsed(raw), raw: raw.to_string(), headers }
+    }
+
+    #[test]
+    fn a_website_answer_stops_past_32_mb() {
+        assert!(!over_cap(0, MAX_ANSWER_BYTES));
+        assert!(over_cap(MAX_ANSWER_BYTES, 1));
+        assert!(over_cap(usize::MAX, 1), "no overflow");
     }
 
     #[test]

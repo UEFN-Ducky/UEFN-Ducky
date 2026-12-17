@@ -74,8 +74,10 @@ fn alive(record: &Value) -> bool {
     if started == 0.0 {
         return false;
     }
+    // A record without its start time can't tell its process from a newer one that got
+    // the same pid: not alive (it counted as alive, and the old-bridge sweep could kill it).
     let want = record["create_time"].as_f64().unwrap_or(0.0);
-    want == 0.0 || (started - want).abs() < 2.0
+    want != 0.0 && (started - want).abs() < 2.0
 }
 
 fn write(path: &Path, record: &Value) -> std::io::Result<()> {
@@ -252,7 +254,8 @@ fn installed_at(exe: &str) -> f64 {
 
 fn terminate(pid: i64) -> bool {
     let name = crate::proc::table().get(&pid).map(|p| p.name.clone()).unwrap_or_default();
-    !name.is_empty() && crate::proc::terminate(pid, &name)
+    // Only ever one of Ducky's own programs: a pid reused by anything else is left alone.
+    ducky_name(&name) && crate::proc::terminate(pid, &name)
 }
 
 fn same_file(a: &str, b: &str) -> bool {
@@ -357,5 +360,16 @@ mod tests {
         assert!(killed.borrow().is_empty());
         assert!(!root.join("424242.json").exists(), "a dead bridge's record is dropped");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_record_without_its_start_time_never_vouches_for_a_reused_pid() {
+        let me = i64::from(std::process::id());
+        let started = create_time(me);
+        assert!(alive(&json!({"pid": me, "create_time": started})));
+        assert!(!alive(&json!({"pid": me, "create_time": 0.0})), "no start time: could be anyone's pid");
+        assert!(!alive(&json!({"pid": me})));
+        assert!(!alive(&json!({"pid": me, "create_time": started - 60.0})), "another process's start");
+        assert!(!ducky_name("explorer.exe") && ducky_name("UEFN-Ducky-Bridge.exe"));
     }
 }

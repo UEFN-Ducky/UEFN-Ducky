@@ -317,9 +317,14 @@ fn routes(api: Arc<api::Api>) -> Router {
         .route("/__panel_boot", post(|| async { Json(json!({"ok": true})) }))
         .route("/__panel_open_files", post(open_files));
     guard::wrap(routes, guard::CALL_LIMIT).merge(waits.with_state(api)).merge(files).merge(mcp)
-        // A message's files go inline as base64, any size: axum's own 2 MB cap refused them.
-        .layer(DefaultBodyLimit::disable())
+        // A message's files go inline as base64: axum's own 2 MB cap refused them. Big, not
+        // unlimited: the largest is a 200 MB video (Settings → Videos), ~270 MB as base64,
+        // and with no cap at all one request could take every byte of memory.
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
 }
+
+/// The largest request body any route takes (a 200 MB video as base64, with room).
+pub const MAX_BODY_BYTES: usize = 320 * 1024 * 1024;
 
 /// The `/__rs/*` test probes answer only this PC's Host with the secret (when one is set),
 /// as the panel's own entries do: they open sealed rows and redirect turns.
@@ -1081,6 +1086,17 @@ mod tests {
         // A normal stop: the programs end, then the letters are unmapped, even when the programs are slow.
         let exit = serve.find("sandbox::shutdown()").expect("the sandbox shuts down with the backend");
         assert!(listening < exit && exit < serve.find("spawn_blocking(sandbox::shut_down)").expect("the letters go anyway"));
+    }
+
+    /// Every route has a body cap, and it still fits the biggest real upload (a 200 MB
+    /// video sent as base64).
+    #[test]
+    fn request_bodies_are_capped_but_fit_a_video() {
+        let source = include_str!("lib.rs");
+        let code = &source[..source.find("\nmod tests {").expect("the tests module")];
+        assert!(!code.contains("DefaultBodyLimit::disable()"), "no route takes an unlimited body");
+        assert!(code.contains(".layer(DefaultBodyLimit::max(MAX_BODY_BYTES))"));
+        assert!(MAX_BODY_BYTES > 200 * 1024 * 1024 * 4 / 3 + 1024 * 1024);
     }
 
     /// A shipped build has no `/__rs/*` probe: they mount only with the parity-tests feature

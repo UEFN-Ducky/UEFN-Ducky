@@ -437,6 +437,13 @@ fn mirror(src: &Path, dest: &Path) -> std::io::Result<bool> {
     Ok(changed)
 }
 
+/// A Store plugin id: `^[a-z0-9][a-z0-9_-]*$` (`ue_web_export` has underscores), never a
+/// path part like `..` or a separator.
+fn plugin_id_ok(id: &str) -> bool {
+    id.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
 /// `_overlay_plugin_listeners`: each enabled plugin's `listener/` (under `plugins`) mirrored
 /// into `listener/plugins/<id, hyphens as underscores>/`, the loader package written when
 /// missing, and overlays of plugins no longer enabled dropped. True when anything changed.
@@ -451,6 +458,11 @@ fn overlay_plugins(dest: &Path, plugins: &Path, enabled: &[String]) -> std::io::
     }
     let mut wanted = std::collections::HashSet::new();
     for pid in enabled {
+        // The id names folders here and `mirror` deletes what the plugin doesn't ship: an
+        // id like ".." would mirror a plugin over listener/ itself.
+        if !plugin_id_ok(pid) {
+            continue;
+        }
         let src = plugins.join(pid).join("listener");
         if !src.is_dir() {
             continue;
@@ -745,6 +757,16 @@ pub fn methods() -> Vec<(&'static str, Method)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_plain_plugin_id_names_an_overlay_folder() {
+        for good in ["blender", "uefn-plugin-x", "ue_web_export", "9lives"] {
+            assert!(plugin_id_ok(good), "{good}");
+        }
+        for bad in ["", "..", ".", "-x", "_x", "a/b", "a\\b", "Blender", "x..y/../", "c:"] {
+            assert!(!plugin_id_ok(bad), "{bad}");
+        }
+    }
 
     /// The vector `listener/source_stamp.py` and `frontend/deploy.py` assert too.
     #[test]
