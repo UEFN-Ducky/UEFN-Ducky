@@ -183,6 +183,15 @@ def test_matched_entries_are_named_in_the_user_prompt(turn, monkeypatch) -> None
     assert asked == [("chat", "release the app"), ("chat", "fix the roads")]
 
 
+def test_a_turn_leaves_no_config_or_prompt_file_behind(turn, config_dir) -> None:
+    # Both carry the run's identity and prompt; only a daily sweep removed them before.
+    run, seen = turn
+    run()
+    assert seen["mcp"], "the turn did write its config"
+    left = [p.name for p in config_dir.iterdir() if p.name.startswith(("uefn-mcp-", "ducky-prompt-"))]
+    assert left == []
+
+
 @pytest.mark.parametrize("host", [False, True], ids=["app", "host"])
 def test_the_config_is_written_once(turn, monkeypatch, host) -> None:
     run, seen = turn
