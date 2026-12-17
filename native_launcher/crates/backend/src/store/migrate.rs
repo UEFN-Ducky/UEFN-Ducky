@@ -33,10 +33,9 @@ const FULL_CHECK_EVERY_S: f64 = 7.0 * 24.0 * 3600.0;
 const FULL_CHECK_KEY: &str = "last_full_integrity";
 /// `{"result", "ts"}` of the last check (this one, the daily sweep, the Database tab).
 const LAST_CHECK_KEY: &str = "last_integrity";
-/// The quick check reads every page too: 17 s on a 4.3 GB store, every start, with each
-/// read of the app waiting behind it (1.2.534's empty sidebar). One that passed this
-/// recently is trusted; a failed one writes no "ok", so the next start checks again.
-const QUICK_CHECK_EVERY_S: f64 = 24.0 * 3600.0;
+/// Left beside ducky.db by a check that failed off the open (the start-up sweep): the next
+/// open checks the file under the open lock and puts the newest snapshot in its place.
+pub const CHECK_FAILED_NAME: &str = "ducky.db.check-failed";
 /// Meta row: which snapshot replaced a damaged file, and why.
 pub const LAST_RESTORE_KEY: &str = "last_restore";
 
@@ -242,8 +241,12 @@ pub fn ensure(path: &Path) -> Result<i64> {
     }
     request_vacuum_if_sparse(path);
     vacuum_if_requested(path);
-    let damaged = if path.is_file() { damage(path)? } else { None };
-    let Some(why) = damaged else { return upgrade(path, head()) };
+    let marker = folder.join(CHECK_FAILED_NAME);
+    let damaged = if path.is_file() && check_due(path, &marker) { damage(path)? } else { None };
+    let Some(why) = damaged else {
+        let _ = fs::remove_file(&marker);
+        return upgrade(path, head());
+    };
     // `db.open_checked`: the newest snapshot in its place, brought to this schema and
     // checked in full.
     let restored = restore_snapshot(path)?;
@@ -255,7 +258,29 @@ pub fn ensure(path: &Path) -> Result<i64> {
     }
     conn.execute("INSERT OR REPLACE INTO meta(key, value, updated) VALUES (?1, ?2, ?3)", (LAST_RESTORE_KEY, format!("{name}: {why}"), now()))?;
     eprintln!("ducky.db failed its check ({why}); restored {name}");
+    let _ = fs::remove_file(&marker);
     Ok(version)
+}
+
+/// Whether this open checks the file first: a check since the last start failed (its
+/// marker, or a failed `last_integrity`), or the file can't even be read. Every other open
+/// leaves the check to the start-up sweep, which runs it off the open: the quick check
+/// reads every page (55 s on a 2.3 GB store read cold) and every read of the app waited
+/// behind it, so each start showed an empty sidebar for that long.
+/// ponytail: a page damaged since the last check shows as SQLITE_CORRUPT on the read that
+/// meets it until the sweep's check fails and the next start restores a snapshot.
+fn check_due(path: &Path, marker: &Path) -> bool {
+    if marker.is_file() {
+        return true;
+    }
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let last = Connection::open_with_flags(path, flags)
+        .and_then(|conn| conn.query_row("SELECT value FROM meta WHERE key=?1", [LAST_CHECK_KEY], |row| row.get::<_, String>(0)));
+    match last {
+        Ok(saved) => serde_json::from_str::<Value>(&saved).unwrap_or_default()["result"] != "ok",
+        Err(rusqlite::Error::QueryReturnedNoRows) => false,
+        Err(_) => true,
+    }
 }
 
 fn busy(err: &rusqlite::Error) -> bool {
@@ -266,9 +291,6 @@ fn busy(err: &rusqlite::Error) -> bool {
 /// last full one is a week old. "ok" or the failing result.
 fn startup_check(conn: &Connection) -> rusqlite::Result<String> {
     let ask = |pragma: &str| conn.query_row(pragma, [], |row| row.get::<_, String>(0));
-    if recently_checked(conn) {
-        return Ok("ok".into());
-    }
     let quick = ask("PRAGMA quick_check")?;
     if quick == "ok" {
         let at = now();
@@ -285,15 +307,6 @@ fn startup_check(conn: &Connection) -> rusqlite::Result<String> {
         let _ = conn.execute("INSERT OR REPLACE INTO meta(key, value, updated) VALUES (?1, ?2, ?3)", (FULL_CHECK_KEY, super::pyjson::float_repr(at), at));
     }
     Ok(full)
-}
-
-/// The last check passed less than [`QUICK_CHECK_EVERY_S`] ago.
-/// ponytail: a page damaged since then shows as SQLITE_CORRUPT on the read that meets it
-/// until the next daily check restores a snapshot.
-fn recently_checked(conn: &Connection) -> bool {
-    let Ok(saved) = conn.query_row("SELECT value FROM meta WHERE key=?1", [LAST_CHECK_KEY], |row| row.get::<_, String>(0)) else { return false };
-    let saved: serde_json::Value = serde_json::from_str(&saved).unwrap_or_default();
-    saved["result"] == "ok" && saved["ts"].as_f64().is_some_and(|at| (0.0..QUICK_CHECK_EVERY_S).contains(&(now() - at)))
 }
 
 /// Why the file at `path` is damaged, or `None` when its check passes. A file another
@@ -669,20 +682,37 @@ mod tests {
     }
 
     #[test]
-    fn a_start_skips_the_page_scan_for_a_day_after_a_passing_check() {
+    fn an_open_leaves_the_page_scan_to_the_sweep_unless_a_check_failed() {
         let dir = Dir::new("checked");
         ensure(&dir.db()).unwrap();
+        let marker = dir.0.join(CHECK_FAILED_NAME);
         let conn = Connection::open(dir.db()).unwrap();
-        assert!(!recently_checked(&conn), "a new file has no check on record");
-        assert_eq!(startup_check(&conn).unwrap(), "ok");
-        assert!(recently_checked(&conn), "a passing start check is recorded");
-        let record = |result: &str, ago: f64| {
-            conn.execute("UPDATE meta SET value=?1 WHERE key=?2", (json!({"result": result, "ts": now() - ago}).to_string(), LAST_CHECK_KEY)).unwrap();
+        let record = |result: &str| {
+            conn.execute("INSERT OR REPLACE INTO meta(key, value, updated) VALUES (?1, ?2, 0)", (LAST_CHECK_KEY, json!({"result": result, "ts": 0.0}).to_string())).unwrap();
         };
-        record("ok", QUICK_CHECK_EVERY_S + 60.0);
-        assert!(!recently_checked(&conn), "a day old: check again");
-        record("*** in database main ***", 60.0);
-        assert!(!recently_checked(&conn), "a failed check is never trusted");
+        let checked_at = || {
+            let saved = conn.query_row("SELECT value FROM meta WHERE key=?1", [LAST_CHECK_KEY], |row| row.get::<_, String>(0)).unwrap();
+            serde_json::from_str::<Value>(&saved).unwrap()["ts"].as_f64().unwrap()
+        };
+        // No check on record, or a passing one however old (55 s of page reads on a big
+        // store, every read waiting): the open doesn't scan.
+        assert!(!check_due(&dir.db(), &marker), "never checked: the sweep checks it");
+        record("ok");
+        assert!(!check_due(&dir.db(), &marker), "an old pass is not a reason to block the start");
+        ensure(&dir.db()).unwrap();
+        assert_eq!(checked_at(), 0.0, "not checked at open");
+        // A failed check on record, or the sweep's marker: the open checks and clears it.
+        record("*** in database main ***");
+        assert!(check_due(&dir.db(), &marker));
+        record("ok");
+        fs::write(&marker, "*** in database main ***").unwrap();
+        assert!(check_due(&dir.db(), &marker));
+        ensure(&dir.db()).unwrap();
+        assert!(!marker.exists(), "a passing check clears the marker");
+        assert!(checked_at() > 0.0, "checked at open");
+        // A file that can't be read is checked (and restored, below).
+        fs::write(dir.0.join("junk.db"), b"not a database".repeat(200)).unwrap();
+        assert!(check_due(&dir.0.join("junk.db"), &marker));
     }
 
     #[test]

@@ -3,8 +3,8 @@
 //!
 //! ponytail: three parts of Python's sweep are not here and answer 0, each until its
 //! owner is answered by this backend:
-//! - a database that fails its check is only reported: the Python backend's first open
-//!   restores the newest snapshot (`db.py::open_checked`);
+//! - a database that fails its check is reported and marked (`CHECK_FAILED_NAME`): the
+//!   next start's open checks it and restores the newest snapshot (`migrate::ensure`);
 //! - `db_imported`: the pre-database files are imported by the Python backend
 //!   (`store/importers`);
 //! - `removed_installer_cache`: kept for old readers; nothing sweeps Setup-*.exe here.
@@ -27,7 +27,7 @@ use super::disk::{safe_rmtree, PROJECT_AREAS};
 use crate::api::project_paths::text;
 use crate::proc;
 use crate::store::conn::{open_writer, BUSY_TIMEOUT};
-use crate::store::migrate::{snapshots, vacuum_into, SNAPSHOT_DIR_NAME};
+use crate::store::migrate::{snapshots, vacuum_into, CHECK_FAILED_NAME, SNAPSHOT_DIR_NAME};
 use crate::store::pyjson::{dumps, float_repr};
 use crate::store::{now, Error, Result};
 
@@ -318,6 +318,8 @@ fn maintain_store(root: &Path, out: &mut Map<String, Value>) -> Result<()> {
     let conn = open_writer(&root.join("ducky.db"), BUSY_TIMEOUT)?;
     let result = check(&conn).unwrap_or_else(|failed| format!("error: {failed}"));
     if result != "ok" {
+        // The open no longer scans every page at each start: this tells the next one to.
+        let _ = fs::write(root.join(CHECK_FAILED_NAME), &result);
         return Err(Error(format!("it failed its check ({result}); the app restores the newest snapshot when it next starts")));
     }
     out["db_checked"] = json!(1);
