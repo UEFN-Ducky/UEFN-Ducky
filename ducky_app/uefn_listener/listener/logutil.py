@@ -16,7 +16,7 @@ def log_msg(msg: str, level: str = "info") -> None:
         unreal.log_error(entry)
         # Persist to appdata so the control panel's Errors window can show history.
         error_file.record_error("editor", msg)
-    elif level == "warning":
+    elif level in ("warning", "warn"):  # several callers say "warn"
         unreal.log_warning(entry)
     else:
         unreal.log(entry)

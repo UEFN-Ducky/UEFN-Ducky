@@ -90,30 +90,37 @@ def _source_listener_dir() -> Path | None:
     return repo if (repo / "listener").is_dir() else None
 
 
+def listener_stamp_from_rows(rows: list[str]) -> str:
+    """``"<file count>:<16 hex>"``: sha256 over the sorted ``path\\tsize\\tmtime_ms`` rows."""
+    import hashlib
+
+    digest = hashlib.sha256("\n".join(sorted(rows)).encode("utf-8")).hexdigest()[:16]
+    return f"{len(rows)}:{digest}"
+
+
 def listener_tree_stamp(root: Path) -> str:
-    """``"<py file count>:<max mtime>"`` — MUST match ``listener/source_stamp.compute_stamp``.
+    """MUST match ``listener/source_stamp.compute_stamp`` and ``bridge/deploy.rs:tree_stamp``.
 
     The listener reports the stamp it was imported from (ping.source_stamp); the host
     computes this over AppData. Mismatch = deployed-but-not-loaded → auto reload_listener.
     """
-    latest = 0.0
-    count = 0
+    base = root / "listener"
+    rows: list[str] = []
     try:
-        for dirpath, dirnames, filenames in os.walk(root / "listener"):
+        for dirpath, dirnames, filenames in os.walk(base):
             dirnames[:] = [d for d in dirnames if d != "__pycache__"]
             for name in filenames:
                 if not name.endswith(".py"):
                     continue
+                path = Path(dirpath) / name
                 try:
-                    m = (Path(dirpath) / name).stat().st_mtime
+                    st = path.stat()
                 except OSError:
                     continue
-                count += 1
-                if m > latest:
-                    latest = m
+                rows.append(f"{path.relative_to(base).as_posix()}\t{st.st_size}\t{st.st_mtime_ns // 1_000_000}")
     except OSError:
         pass
-    return f"{count}:{latest:.0f}"
+    return listener_stamp_from_rows(rows)
 
 
 _DEPLOY_STAMP_NAME = ".deploy_stamp"

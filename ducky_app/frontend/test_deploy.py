@@ -437,3 +437,20 @@ def test_a_failed_reload_is_logged(monkeypatch, tmp_path, caplog) -> None:
     with caplog.at_level("WARNING", logger=deploy.__name__):
         assert deploy.overlay_plugin_listeners_to_appdata() is True
     assert "listener reload failed" in caplog.text
+
+
+def test_listener_tree_stamp_matches_the_running_listener_s(tmp_path) -> None:
+    """The host and the listener must agree, or every check reloads the listener."""
+    import importlib.util
+
+    src = Path(__file__).resolve().parents[1] / "uefn_listener" / "listener" / "source_stamp.py"
+    spec = importlib.util.spec_from_file_location("listener_stamp_twin", src)
+    twin = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(twin)
+    assert deploy.listener_stamp_from_rows(["sub/b.py\t5\t2000", "a.py\t3\t1000"]) == "2:b099abbdb6f6c537"
+    pkg = tmp_path / "listener"
+    (pkg / "sub").mkdir(parents=True)
+    (pkg / "a.py").write_text("x", encoding="utf-8")
+    (pkg / "sub" / "b.py").write_text("yy", encoding="utf-8")
+    assert deploy.listener_tree_stamp(tmp_path) == twin.compute_stamp(pkg)

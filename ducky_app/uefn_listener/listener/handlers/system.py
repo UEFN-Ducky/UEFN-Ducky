@@ -111,7 +111,8 @@ def cmd_shutdown() -> dict:
         time.sleep(0.5)
         from listener.runtime import stop_listener
 
-        run_on_main_thread(stop_listener)
+        # Off the game thread, as reload does: joining the server thread stalled a frame.
+        stop_listener()
 
     threading.Thread(target=_deferred_stop, daemon=True).start()
     log_msg("Shutdown scheduled in 0.5s")

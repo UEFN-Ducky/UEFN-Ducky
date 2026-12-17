@@ -181,6 +181,11 @@ class MCPRequestHandler(BaseHTTPRequestHandler):
             content_length = int(self.headers.get("Content-Length", 0))
         except (TypeError, ValueError):
             content_length = 0
+        if content_length < 0:
+            # rfile.read(-1) would wait for EOF and hold one of the few open-request slots.
+            self._send_json(400, json.dumps({"success": False, "error": "Bad Content-Length"}).encode())
+            self.close_connection = True
+            return
         if limits.body_too_large(content_length):
             # Never read it: a huge script or params blob would sit in UEFN's memory.
             self._send_json(413, json.dumps({
@@ -201,6 +206,9 @@ class MCPRequestHandler(BaseHTTPRequestHandler):
             body = json.loads(raw)
         except json.JSONDecodeError as e:
             self._send_json(400, json.dumps({"success": False, "error": f"Invalid JSON: {e}"}).encode())
+            return
+        if not isinstance(body, dict):
+            self._send_json(400, json.dumps({"success": False, "error": "The body must be a JSON object"}).encode())
             return
 
         command = body.get("command", "")

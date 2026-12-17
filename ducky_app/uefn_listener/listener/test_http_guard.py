@@ -134,6 +134,36 @@ def test_a_second_listener_cannot_take_the_same_port(runtime, monkeypatch):
         rt._find_free_port()
 
 
+def _raw_post(port: int, body: bytes, length: str) -> int:
+    with socket.create_connection(("127.0.0.1", port), timeout=3) as s:
+        head = (
+            f"POST / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Ducky-Listener: 1\r\n"
+            f"Content-Type: application/json\r\nContent-Length: {length}\r\n\r\n"
+        )
+        s.sendall(head.encode() + body)
+        return int(s.recv(64).split(b" ", 2)[1])
+
+
+def test_a_negative_length_or_a_non_object_body_gets_400(runtime):
+    port = runtime
+    assert _raw_post(port, b"", "-1") == 400  # answered at once, never a read to EOF
+    for body in (b"[]", b'"x"', b"3"):
+        assert _raw_post(port, body, str(len(body))) == 400
+
+
+def test_errors_file_rotates_past_its_cap(tmp_path, monkeypatch):
+    from listener import error_file
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(error_file, "MAX_BYTES", 100)
+    monkeypatch.setattr(error_file, "_last_message", None)
+    for i in range(10):
+        error_file.record_error("editor", f"error number {i} " + "x" * 30)
+    path = tmp_path / "UEFN-Ducky" / "errors.jsonl"
+    assert path.stat().st_size <= 100 + 200
+    assert (tmp_path / "UEFN-Ducky" / "errors.jsonl.1").is_file()
+
+
 def test_server_refuses_untrusted_requests(runtime):
     port = runtime
     assert _status(port, "GET", {}) == 200

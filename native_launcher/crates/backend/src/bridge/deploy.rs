@@ -348,13 +348,31 @@ fn source_recency(src: &Path, bundled: bool) -> f64 {
     files.iter().filter(|r| r.extension().is_some_and(|x| x == "py")).filter_map(|r| mtime(&src.join(r))).fold(0.0, f64::max)
 }
 
-/// `listener_tree_stamp`: `"<py count>:<newest mtime>"` over `root/listener`, as the running
-/// listener reports it (`listener/source_stamp.py`).
+/// `"<file count>:<16 hex>"`: sha256 over the sorted `path\tsize\tmtime_ms` rows.
+fn stamp_from_rows(mut rows: Vec<String>) -> String {
+    use sha2::{Digest, Sha256};
+    rows.sort();
+    let hex = format!("{:x}", Sha256::digest(rows.join("\n").as_bytes()));
+    format!("{}:{}", rows.len(), &hex[..16])
+}
+
+/// `listener_tree_stamp` over `root/listener`, as the running listener reports it
+/// (`listener/source_stamp.py`; the three share one test vector, or every check reloads).
+/// Names, sizes and mtimes: a redeploy that keeps mtimes still changes a name or a size.
 pub fn tree_stamp(root: &Path) -> String {
     let mut files = Vec::new();
     walk(root, Path::new("listener"), &mut files);
-    let times: Vec<f64> = files.iter().filter(|r| r.extension().is_some_and(|x| x == "py")).filter_map(|r| mtime(&root.join(r))).collect();
-    format!("{}:{:.0}", times.len(), times.iter().copied().fold(0.0, f64::max))
+    let rows = files
+        .iter()
+        .filter(|r| r.extension().is_some_and(|x| x == "py"))
+        .filter_map(|r| {
+            let meta = std::fs::metadata(root.join(r)).ok()?;
+            let ms = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis();
+            let rel = r.strip_prefix("listener").unwrap_or(r).to_string_lossy().replace('\\', "/");
+            Some(format!("{rel}\t{}\t{ms}", meta.len()))
+        })
+        .collect();
+    stamp_from_rows(rows)
 }
 
 /// `_read_deploy_stamp`: `(version, recency)`; a missing or old-style stamp reads as no version.
@@ -727,6 +745,30 @@ pub fn methods() -> Vec<(&'static str, Method)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The vector `listener/source_stamp.py` and `frontend/deploy.py` assert too.
+    #[test]
+    fn the_listener_stamp_matches_the_python_twins() {
+        assert_eq!(stamp_from_rows(vec!["sub/b.py\t5\t2000".into(), "a.py\t3\t1000".into()]), "2:b099abbdb6f6c537");
+    }
+
+    #[test]
+    fn a_redeploy_that_keeps_mtimes_still_changes_the_stamp() {
+        let root = std::env::temp_dir().join(format!("ducky-stamp-{}", std::process::id()));
+        let file = root.join("listener").join("a.py");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let write = |body: &str| {
+            std::fs::write(&file, body).unwrap();
+            std::fs::File::options().write(true).open(&file).unwrap().set_modified(at).unwrap();
+        };
+        write("x = 1\n");
+        let before = tree_stamp(&root);
+        write("x = 10\n");
+        assert_ne!(tree_stamp(&root), before);
+        assert!(before.starts_with("1:"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn tabs_indent_like_python() {
