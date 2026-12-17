@@ -906,7 +906,15 @@ struct Work {
     round: u64,
     /// How the last job ended.
     last: VmResult<()>,
+    /// When a check last read the machine Ready; any job that ends clears it.
+    ready_at: Option<Instant>,
 }
+
+/// A Ready read this recent stands for the next job and `state()`: a Windows probe (WSL status,
+/// machine list, `podman info`) took 4-5 s, two or three per job, so a 4-call image remove ran
+/// past the tab's 30 s.
+/// ponytail: a machine stopped outside Ducky inside this window fails one job; its error says so.
+const READY_FRESH: Duration = Duration::from_secs(10);
 
 /// Ducky's machine: readiness one caller at a time, holds, and the idle stop.
 pub struct VmEngine {
@@ -933,7 +941,7 @@ impl VmEngine {
             os,
             name: name.into(),
             driver,
-            work: Mutex::new(Work { job: None, round: 0, last: Ok(()) }),
+            work: Mutex::new(Work { job: None, round: 0, last: Ok(()), ready_at: None }),
             done: Condvar::new(),
             patience,
             idle: Arc::new(Idle::new(idle_after)),
@@ -1067,6 +1075,7 @@ impl VmEngine {
         w.job = None;
         w.round += 1;
         w.last = last;
+        w.ready_at = None;
         self.done.notify_all();
     }
 
@@ -1083,7 +1092,20 @@ impl VmEngine {
     /// patience. `go_on` false (the job was cancelled) ends the wait. A start that fails
     /// answers its own reason.
     pub fn ensure_ready_for_job(self: &Arc<Self>, wake: Duration, go_on: &dyn Fn() -> bool) -> VmResult<()> {
+        // Jobs only: a plain caller (the tab, a pin move) still looks every time.
+        if self.ready_lately() {
+            self.idle.touch(Instant::now());
+            self.inventory_awake();
+            return Ok(());
+        }
         self.ready_within(wake, go_on)
+    }
+
+    /// Nothing in flight and a check read Ready within [`READY_FRESH`]. Only a real check
+    /// renews it, so a steady stream of jobs still looks again every few seconds.
+    fn ready_lately(&self) -> bool {
+        let w = self.work.lock().unwrap_or_else(|p| p.into_inner());
+        w.job.is_none() && w.ready_at.is_some_and(|at| at.elapsed() < READY_FRESH)
     }
 
     fn ready_within(self: &Arc<Self>, wake: Duration, go_on: &dyn Fn() -> bool) -> VmResult<()> {
@@ -1126,6 +1148,7 @@ impl VmEngine {
                 MachineState::Ready if !ran_one && !self.driver.mounted_here() => Job::Starting,
                 MachineState::Ready => {
                     self.finish(&mut w, Ok(()));
+                    w.ready_at = Some(Instant::now());
                     drop(w);
                     self.idle.touch(Instant::now());
                     self.inventory_awake();
@@ -1273,6 +1296,11 @@ impl Health for VmEngine {
     fn state(&self) -> EngineState {
         if self.work.lock().map(|w| w.job == Some(Job::Starting) || w.job == Some(Job::SettingUp)).unwrap_or(false) {
             return EngineState::Starting;
+        }
+        // Every job asks this first (the gate, the tab's checks, the inventory): one probe each
+        // was 4-5 s on Windows.
+        if self.ready_lately() {
+            return EngineState::Ready;
         }
         self.machine_state().engine_state()
     }
@@ -1978,6 +2006,22 @@ pub(crate) mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(fake.starts.load(Ordering::SeqCst), 1, "a failed start is not tried again by the same job");
+    }
+
+    #[test]
+    fn back_to_back_jobs_probe_a_ready_machine_once_and_a_stop_makes_the_next_look_again() {
+        let (e, fake) = slow_power(Duration::ZERO);
+        *fake.state.lock().unwrap() = (true, true);
+        for _ in 0..4 {
+            assert_eq!(e.ensure_ready_for_job(Duration::from_secs(20), &|| true), Ok(()));
+        }
+        assert_eq!(e.state(), EngineState::Ready);
+        assert_eq!(fake.probes.load(Ordering::SeqCst), 1, "a Ready read moments ago stands");
+        assert!(e.stop_now());
+        let probed = fake.probes.load(Ordering::SeqCst);
+        assert_eq!(e.ensure_ready_for_job(Duration::from_secs(20), &|| true), Ok(()));
+        assert!(fake.probes.load(Ordering::SeqCst) > probed, "after a stop the machine is looked at again");
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 1, "and started");
     }
 
     #[test]
