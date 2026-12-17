@@ -83,7 +83,9 @@ pub struct Manifest {
     pub check: &'static str,
 }
 
-pub const PORTABLE: [Manifest; 3] = [
+/// Hashes read 2026-12-16 from each publisher: Node's `SHASUMS256.txt`, uv's `<asset>.sha256`,
+/// Git for Windows' release notes (the arm64 zip also hashed after download).
+pub const PORTABLE: [Manifest; 6] = [
     Manifest {
         name: "node",
         version: "24.21.0",
@@ -94,6 +96,18 @@ pub const PORTABLE: [Manifest; 3] = [
         sha256: "158f7685b44de51f6c0df1d153526cbcd3e1bc739a8dfc607721cef75de9e541",
         folder: "node-24.21.0",
         strip: "node-v24.21.0-win-x64",
+        check: "node.exe",
+    },
+    Manifest {
+        name: "node",
+        version: "24.21.0",
+        os: Os::Windows,
+        arch: Arch::Arm64,
+        kind: Kind::Zip,
+        url: "https://nodejs.org/dist/v24.21.0/node-v24.21.0-win-arm64.zip",
+        sha256: "8779b1bde1d39f8d420e3b57aa657b39891af434d3de44a919044cec06785921",
+        folder: "node-24.21.0",
+        strip: "node-v24.21.0-win-arm64",
         check: "node.exe",
     },
     Manifest {
@@ -109,6 +123,18 @@ pub const PORTABLE: [Manifest; 3] = [
         check: "uv.exe",
     },
     Manifest {
+        name: "uv",
+        version: "0.12.23",
+        os: Os::Windows,
+        arch: Arch::Arm64,
+        kind: Kind::Zip,
+        url: "https://github.com/astral-sh/uv/releases/download/0.12.23/uv-aarch64-pc-windows-msvc.zip",
+        sha256: "13294e232ececbe709c06b74e6ced06f2a225ea5591476685362f22be56a50d5",
+        folder: "uv-0.12.23",
+        strip: "",
+        check: "uv.exe",
+    },
+    Manifest {
         name: "git",
         version: "2.56.0.2",
         os: Os::Windows,
@@ -116,6 +142,18 @@ pub const PORTABLE: [Manifest; 3] = [
         kind: Kind::Zip,
         url: "https://github.com/git-for-windows/git/releases/download/v2.56.0.windows.2/MinGit-2.56.0.2-64-bit.zip",
         sha256: "da35e72aa21c005a5a0d298cfbae110bc1609a815730ea0dde84b01a1b3cd3be",
+        folder: "git-2.56.0.2",
+        strip: "",
+        check: "cmd/git.exe",
+    },
+    Manifest {
+        name: "git",
+        version: "2.56.0.2",
+        os: Os::Windows,
+        arch: Arch::Arm64,
+        kind: Kind::Zip,
+        url: "https://github.com/git-for-windows/git/releases/download/v2.56.0.windows.2/MinGit-2.56.0.2-arm64.zip",
+        sha256: "38b33dc6024026e3315cf88ab2cfea65205bbd7bb3a8e824bd21c8ad4fe609a7",
         folder: "git-2.56.0.2",
         strip: "",
         check: "cmd/git.exe",
@@ -238,23 +276,56 @@ pub fn walled_sh() -> Option<PathBuf> {
     walled_sh_in(list, &base, Target::current())
 }
 
-/// rustup's installer, gnu host build: the walls have no Visual Studio linker, so the toolchain
-/// is the gnu one (its own linker ships with it). Hash read 2026-12-13, same as the published
-/// `rustup-init.exe.sha256`.
-pub const RUSTUP_INIT: [Manifest; 1] = [Manifest {
-    name: "rustup-init",
-    version: "1.29.3",
-    os: Os::Windows,
-    arch: Arch::X64,
-    kind: Kind::File,
-    url: "https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-pc-windows-gnu/rustup-init.exe",
-    sha256: "f6289656ce42e1099f3cbc6f10ef6321dfde54773faf599dd36fd3b1f07d9103",
-    folder: "rustup-init-1.29.3",
-    strip: "",
-    check: "rustup-init.exe",
-}];
-pub const RUST_TOOLCHAIN: &str = "stable-x86_64-pc-windows-gnu";
-const RUST_HOST: &str = "x86_64-pc-windows-gnu";
+/// rustup's installer, gnu-style host builds: the walls have no Visual Studio linker, so the
+/// toolchain is one that brings its own (x64: gnu; arm64: gnullvm, the gnu-style arm64 host).
+/// Hashes read from the published `rustup-init.exe.sha256` (x64 2026-12-13, arm64 2026-12-16).
+pub const RUSTUP_INIT: [Manifest; 2] = [
+    Manifest {
+        name: "rustup-init",
+        version: "1.29.3",
+        os: Os::Windows,
+        arch: Arch::X64,
+        kind: Kind::File,
+        url: "https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-pc-windows-gnu/rustup-init.exe",
+        sha256: "f6289656ce42e1099f3cbc6f10ef6321dfde54773faf599dd36fd3b1f07d9103",
+        folder: "rustup-init-1.29.3",
+        strip: "",
+        check: "rustup-init.exe",
+    },
+    Manifest {
+        name: "rustup-init",
+        version: "1.29.3",
+        os: Os::Windows,
+        arch: Arch::Arm64,
+        kind: Kind::File,
+        url: "https://static.rust-lang.org/rustup/archive/1.29.3/aarch64-pc-windows-gnullvm/rustup-init.exe",
+        sha256: "6055a192e5e47e50d354f41d236163e463b1cd858e55dc86380c5090a47e4d19",
+        folder: "rustup-init-1.29.3",
+        strip: "",
+        check: "rustup-init.exe",
+    },
+];
+
+/// The host rustup installs for `arch` (the [`RUSTUP_INIT`] build's own).
+pub fn rust_host(arch: Arch) -> &'static str {
+    match arch {
+        Arch::X64 => "x86_64-pc-windows-gnu",
+        Arch::Arm64 => "aarch64-pc-windows-gnullvm",
+    }
+}
+
+/// The toolchain installed for `arch`, as its folder under `rustup/toolchains` is named.
+pub fn rust_toolchain(arch: Arch) -> &'static str {
+    match arch {
+        Arch::X64 => "stable-x86_64-pc-windows-gnu",
+        Arch::Arm64 => "stable-aarch64-pc-windows-gnullvm",
+    }
+}
+
+/// This PC's CPU (x64 where it can't be told: the only other build).
+fn this_arch() -> Arch {
+    Target::current().map_or(Arch::X64, |target| target.arch)
+}
 /// rustup's proxies: one exe that acts as whichever tool its file name says.
 const RUST_PROXIES: [&str; 3] = ["cargo.exe", "rustc.exe", "rustup.exe"];
 
@@ -279,10 +350,10 @@ pub struct Invocation {
 /// rustup-init installing into `staged` (`rustup` and `cargo` inside it), never the profile:
 /// no PATH or registry change, no `~/.rustup` or `~/.cargo`. None off Windows: macOS and Linux
 /// keep the PC's own toolchain, as before.
-pub fn rust_install(os: Os, init: &Path, staged: &Path) -> Option<Invocation> {
+pub fn rust_install(os: Os, arch: Arch, init: &Path, staged: &Path) -> Option<Invocation> {
     (os == Os::Windows).then(|| Invocation {
         program: init.to_path_buf(),
-        args: ["-y", "--no-modify-path", "--profile", "minimal", "--default-host", RUST_HOST, "--default-toolchain", RUST_TOOLCHAIN].map(String::from).to_vec(),
+        args: ["-y", "--no-modify-path", "--profile", "minimal", "--default-host", rust_host(arch), "--default-toolchain", rust_toolchain(arch)].map(String::from).to_vec(),
         env: vec![("RUSTUP_HOME".into(), staged.join("rustup")), ("CARGO_HOME".into(), staged.join("cargo"))],
     })
 }
@@ -291,7 +362,7 @@ pub fn rust_install(os: Os, init: &Path, staged: &Path) -> Option<Invocation> {
 #[allow(clippy::disallowed_methods)] // called in spawn_blocking
 pub fn rust_ready_in(root: &Path) -> Option<PathBuf> {
     let bins = cargo_bin(root);
-    let toolchain = rustup_home(root).join("toolchains").join(RUST_TOOLCHAIN).join("bin").join("rustc.exe");
+    let toolchain = rustup_home(root).join("toolchains").join(rust_toolchain(this_arch())).join("bin").join("rustc.exe");
     (toolchain.is_file() && RUST_PROXIES.iter().all(|proxy| bins.join(proxy).is_file())).then_some(bins)
 }
 
@@ -299,10 +370,10 @@ pub fn rust_ready_in(root: &Path) -> Option<PathBuf> {
 /// `rustup.exe`) and the toolchain to `rustup`, each through `.part`/`.old`.
 #[allow(clippy::disallowed_methods)] // called in spawn_blocking
 fn finish_rust(root: &Path, staged: &Path) -> Result<PathBuf, String> {
-    let toolchain = staged.join("rustup").join("toolchains").join(RUST_TOOLCHAIN).join("bin").join("rustc.exe");
+    let toolchain = staged.join("rustup").join("toolchains").join(rust_toolchain(this_arch())).join("bin").join("rustc.exe");
     let proxy = staged.join("cargo").join("bin").join("rustup.exe");
     if !toolchain.is_file() || !proxy.is_file() {
-        return Err(format!("rustup-init finished without {RUST_TOOLCHAIN}"));
+        return Err(format!("rustup-init finished without {}", rust_toolchain(this_arch())));
     }
     let bins = beside(&cargo_bin(root), ".part");
     let _ = std::fs::remove_dir_all(&bins);
@@ -342,7 +413,7 @@ async fn setup_rust() -> Value {
     let root = paths::tools_root();
     let probe = root.clone();
     if let Some(bins) = tokio::task::spawn_blocking(move || rust_ready_in(&probe)).await.ok().flatten() {
-        return json!({"ok": true, "runtime": "rust", "path": bins.to_string_lossy(), "version": RUST_TOOLCHAIN, "already": true});
+        return json!({"ok": true, "runtime": "rust", "path": bins.to_string_lossy(), "version": rust_toolchain(this_arch()), "already": true});
     }
     let init = setup_pinned("rustup-init").await;
     if init["ok"] != true {
@@ -351,7 +422,7 @@ async fn setup_rust() -> Value {
     let init_exe = Path::new(init["path"].as_str().unwrap_or_default()).join(RUSTUP_INIT[0].check);
     let staged = root.join("rust.part");
     let _ = tokio::fs::remove_dir_all(&staged).await;
-    let Some(plan) = rust_install(Os::Windows, &init_exe, &staged) else {
+    let Some(plan) = rust_install(Os::Windows, this_arch(), &init_exe, &staged) else {
         return json!({"ok": false, "error": "no Rust install for this OS"});
     };
     let mut command = tokio::process::Command::new(&plan.program);
@@ -369,7 +440,7 @@ async fn setup_rust() -> Value {
     };
     let _ = tokio::fs::remove_dir_all(&staged).await;
     match done {
-        Ok(bins) => json!({"ok": true, "runtime": "rust", "path": bins.to_string_lossy(), "version": RUST_TOOLCHAIN}),
+        Ok(bins) => json!({"ok": true, "runtime": "rust", "path": bins.to_string_lossy(), "version": rust_toolchain(this_arch())}),
         Err(error) => json!({"ok": false, "error": format!("Setting up rust failed: {error}")}),
     }
 }
@@ -897,16 +968,52 @@ mod tests {
     fn the_rust_install_keeps_rustup_and_cargo_under_the_tools_root() {
         let root = PathBuf::from(r"C:\tools\sandbox");
         let init = root.join(RUSTUP_INIT[0].folder).join(RUSTUP_INIT[0].check);
-        let plan = rust_install(Os::Windows, &init, &root.join("rust.part")).unwrap();
+        let plan = rust_install(Os::Windows, Arch::X64, &init, &root.join("rust.part")).unwrap();
         assert_eq!(plan.program, init);
         let keys: Vec<&str> = plan.env.iter().map(|(key, _)| key.as_str()).collect();
         assert_eq!(keys, ["RUSTUP_HOME", "CARGO_HOME"], "nothing else, never HOME, USERPROFILE or PATH");
         assert!(plan.env.iter().all(|(_, value)| value.starts_with(&root)), "{:?}", plan.env);
-        for arg in ["-y", "--no-modify-path", "minimal", RUST_HOST, RUST_TOOLCHAIN] {
+        for arg in ["-y", "--no-modify-path", "minimal", "x86_64-pc-windows-gnu", "stable-x86_64-pc-windows-gnu"] {
             assert!(plan.args.iter().any(|have| have == arg), "{arg} in {:?}", plan.args);
         }
         assert!(pinned(&RUSTUP_INIT[0]) && RUSTUP_INIT[0].url.contains("/1.29.3/x86_64-pc-windows-gnu/"));
+        // ARM64: the gnu-style host that brings its own linker, from its own rustup-init.
+        let arm = rust_install(Os::Windows, Arch::Arm64, &init, &root.join("rust.part")).unwrap();
+        for arg in ["aarch64-pc-windows-gnullvm", "stable-aarch64-pc-windows-gnullvm"] {
+            assert!(arm.args.iter().any(|have| have == arg), "{arg} in {:?}", arm.args);
+        }
+        let arm_init = RUSTUP_INIT.iter().find(|spec| spec.arch == Arch::Arm64).unwrap();
+        assert!(pinned(arm_init) && arm_init.url.contains(&format!("/1.29.3/{}/", rust_host(Arch::Arm64))));
         assert_eq!((rustup_home(&root), cargo_bin(&root)), (root.join("rustup"), root.join("cargo-bin")));
+    }
+
+    #[test]
+    fn every_windows_tool_has_an_arm64_build_or_says_it_has_none() {
+        // Windows ARM64 (CI's windows-11-arm): `sandbox_setup` answered "node has no arm64
+        // build for windows" (and uv, rustup-init, git) though each publisher ships one.
+        const NO_UPSTREAM_BUILD: [&str; 1] = ["kind"];
+        let dir = scratch();
+        let arm = Some(Target { os: Os::Windows, arch: Arch::Arm64 });
+        let mut names: Vec<&str> = manifests().filter(|spec| spec.os == Os::Windows).map(|spec| spec.name).collect();
+        names.sort_unstable();
+        names.dedup();
+        for name in ["node", "uv", "git", "rustup-init", "sh", "podman", "compose", "kubectl", "helm"] {
+            assert!(names.contains(&name), "{name} is a Windows tool");
+        }
+        for name in names {
+            match select_in(manifests(), name, arm, &dir) {
+                Ok(Selection::Setup(spec)) => {
+                    assert!(!NO_UPSTREAM_BUILD.contains(&name) && spec.arch == Arch::Arm64 && spec.os == Os::Windows && pinned(spec), "{name}: {spec:?}");
+                    let x64 = manifests().find(|other| other.name == name && other.os == Os::Windows && other.arch == Arch::X64).unwrap();
+                    assert_eq!((spec.version, spec.check), (x64.version, x64.check), "{name}: the same pin on both CPUs");
+                    assert_ne!(spec.url, x64.url, "{name}");
+                    assert_ne!(spec.sha256, x64.sha256, "{name}");
+                }
+                Ok(other) => panic!("{name}: {other:?} in an empty folder"),
+                Err(why) => assert!(NO_UPSTREAM_BUILD.contains(&name) && why == format!("{name} has no arm64 build for windows"), "{name}: {why}"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -929,7 +1036,7 @@ mod tests {
     fn macos_and_linux_build_the_same_commands_as_before() {
         let dir = scratch();
         for os in [Os::Macos, Os::Linux] {
-            assert_eq!(rust_install(os, &dir.join("rustup-init"), &dir), None);
+            assert_eq!(rust_install(os, Arch::X64, &dir.join("rustup-init"), &dir), None);
             for arch in [Arch::X64, Arch::Arm64] {
                 assert!(select_in(manifests(), "rustup-init", Some(Target { os, arch }), &dir).is_err());
             }
@@ -942,14 +1049,14 @@ mod tests {
         let dir = scratch();
         let (root, staged) = (dir.join("tools"), dir.join("tools/rust.part"));
         assert!(finish_rust(&root, &staged).is_err() && !cargo_bin(&root).exists());
-        put(&staged.join("rustup/toolchains").join(RUST_TOOLCHAIN).join("bin/rustc.exe"), "rustc");
+        put(&staged.join("rustup/toolchains").join(rust_toolchain(this_arch())).join("bin/rustc.exe"), "rustc");
         put(&staged.join("cargo/bin/rustup.exe"), "proxy");
         assert_eq!(rust_ready_in(&root), None);
         assert_eq!(finish_rust(&root, &staged).unwrap(), cargo_bin(&root));
         for proxy in RUST_PROXIES {
             assert_eq!(std::fs::read_to_string(cargo_bin(&root).join(proxy)).unwrap(), "proxy");
         }
-        assert!(rustup_home(&root).join("toolchains").join(RUST_TOOLCHAIN).join("bin/rustc.exe").is_file());
+        assert!(rustup_home(&root).join("toolchains").join(rust_toolchain(this_arch())).join("bin/rustc.exe").is_file());
         assert_eq!(rust_ready_in(&root), Some(cargo_bin(&root)));
         std::fs::remove_file(cargo_bin(&root).join("rustc.exe")).unwrap();
         assert_eq!(rust_ready_in(&root), None);
