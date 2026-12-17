@@ -238,7 +238,7 @@ export function KubernetesPane({ api, project, narrow = false, onNavigate, captu
   const cluster = ov.cluster;
   const foreign = cluster !== null && !cluster.owned;
   const real = ov.mode === "cluster" && cluster !== null && !foreign;
-  const can = (a: KubeAction) => ov.supports.includes(a) && !foreign;
+  const can = (a: KubeAction) => (ov.supports ?? []).includes(a) && !foreign;
   const startBlock =
     ov.machine === "none"
       ? ov.machine_fix ?? "No machine here can hold a cluster."

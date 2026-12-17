@@ -253,6 +253,11 @@ pub fn connect_vm(check: fn() -> VmReq) {
     let _ = VM_CHECK.set(check);
 }
 
+/// The working level once one was measured; never measures (a read for answers that must not block).
+pub fn measured() -> Option<&'static Level> {
+    LEVEL.get()
+}
+
 /// This machine's level. Blocks: call from `spawn_blocking` ([`level_async`]).
 pub fn level() -> &'static Level {
     level_with(&LEVEL, &MISSING, &measure, &vm_ready, RECHECK, Instant::now())

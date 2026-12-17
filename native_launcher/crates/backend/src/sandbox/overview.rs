@@ -30,15 +30,64 @@ pub fn overview(inv: &Inventory) -> Value {
         }
         _ => json!({"total": null, "running": null, "saved": null}),
     };
-    json!({
-        "ok": true,
-        "engine": engine_word(&inv.engine()),
-        "counts": counts,
-        "apps": apps,
-        "stale": snaps.iter().any(|s| s.stale),
-        "last_seen_ms": snaps.iter().filter_map(|s| s.last_seen_ms).min(),
-        "live": !snaps.is_empty() && snaps.iter().all(|s| s.live),
-    })
+    let engine = engine_word(&inv.engine());
+    let rows = snaps.iter().filter(|s| s.known).map(|s| s.rows.len()).sum();
+    let wall = match super::walls::level::measured() {
+        Some(super::walls::level::Level::Native(_)) => "native",
+        Some(super::walls::level::Level::Vm) => "linux_vm",
+        _ => "none",
+    };
+    let state = super::resource_control::now();
+    let budgets = super::resource_control::budgets();
+    let auto = |b: super::settings::Budget| b.memory_gb == 0.0 && b.cores == 0;
+    let budgets = [
+        ("containers", auto(state.settings.containers), budgets.containers),
+        ("clusters", auto(state.settings.clusters), budgets.clusters),
+        ("apps", auto(state.settings.apps), budgets.apps),
+    ];
+    let mut out = contract(engine, rows, wall, &budgets.map(|(kind, auto, b)| (kind, auto, b.memory_mb, b.cpus)));
+    out.extend([
+        ("ok".to_string(), json!(true)),
+        ("engine".to_string(), json!(engine)),
+        ("counts".to_string(), Value::Object(counts)),
+        ("apps".to_string(), apps),
+        ("stale".to_string(), json!(snaps.iter().any(|s| s.stale))),
+        ("last_seen_ms".to_string(), json!(snaps.iter().filter_map(|s| s.last_seen_ms).min())),
+        ("live".to_string(), json!(!snaps.is_empty() && snaps.iter().all(|s| s.live))),
+    ]);
+    Value::Object(out)
+}
+
+/// The actions every row offers while the engine runs; a stopped one starts, deletes and inspects.
+const SUPPORTS_RUNNING: [&str; 10] = ["start", "stop", "restart", "delete", "preview", "terminal", "inspect", "backup", "restore", "transfer"];
+const SUPPORTS_STOPPED: [&str; 3] = ["start", "delete", "inspect"];
+/// The panel is a local caller ([`super::panel`] refuses a remote one first): it may do all of it.
+const PERMISSIONS: [&str; 8] = ["view", "act", "settings", "terminal", "transfer", "backup", "restore", "recover"];
+
+/// The fields the tab's `SandboxOverview` contract reads beyond the counts. An answer without
+/// `supports` crashed the Sandbox tab once it had a row ("reading 'includes'").
+fn contract(engine: &str, rows: usize, wall: &str, budgets: &[(&str, bool, u64, u32)]) -> Map<String, Value> {
+    let os = match std::env::consts::OS {
+        "windows" => "windows",
+        "macos" => "macos",
+        _ => "linux",
+    };
+    let supports: &[&str] = if engine == "ready" { &SUPPORTS_RUNNING } else { &SUPPORTS_STOPPED };
+    let budgets: Vec<Value> = budgets.iter().map(|(kind, auto, memory_mb, cpus)| json!({"kind": kind, "auto": auto, "memory_mb": memory_mb, "cpus": cpus})).collect();
+    let fields = json!({
+        "os": os,
+        "wall": wall,
+        // ponytail: no version read here (it would ask the engine); '' is the contract's "not known".
+        "engine_version": "",
+        "budgets": budgets,
+        "rows": rows,
+        "supports": supports,
+        "permissions": PERMISSIONS,
+    });
+    match fields {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    }
 }
 
 // ── S8.12: every sandbox and what is in it, for the tab ──────────────────────────────────
@@ -273,6 +322,29 @@ mod tests {
     use crate::sandbox::inventory::tests::{fake_clock, setup};
     use crate::sandbox::vm::EngineState;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn the_overview_answers_every_field_the_tabs_contract_requires() {
+        let ts = include_str!("../../../../../ducky_app/frontend/ui_web/web/src/types/panel.ts");
+        let body = ts.split("export interface SandboxOverview {").nth(1).and_then(|rest| rest.split("\n}").next()).expect("the contract");
+        let required: Vec<&str> = body
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with('/') && !l.starts_with('*'))
+            .filter_map(|l| l.split_once(':').map(|(name, _)| name))
+            .filter(|name| !name.ends_with('?') && !name.is_empty())
+            .collect();
+        assert!(required.contains(&"supports") && required.contains(&"permissions"), "{required:?}");
+        let mut answer = contract("ready", 2, "native", &[("containers", true, 4096, 4)]);
+        answer.insert("engine".into(), json!("ready"));
+        for key in &required {
+            assert!(answer.contains_key(*key), "the overview lacks `{key}`: {answer:?}");
+        }
+        assert!(answer["supports"].as_array().unwrap().iter().any(|a| a == "terminal"));
+        let stopped = contract("stopped", 0, "none", &[]);
+        assert_eq!(stopped["supports"], json!(["start", "delete", "inspect"]), "a stopped engine still answers a list");
+        assert_eq!(answer["budgets"][0], json!({"kind": "containers", "auto": true, "memory_mb": 4096, "cpus": 4}));
+    }
 
     const PS: &str = r#"[
       {"Id":"a1","Names":["shop-web-1"],"Image":"localhost/shop:latest","State":"running","Created":1700000300,

@@ -1157,7 +1157,8 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
   const groups = useMemo(() => groupSandboxRows(rows ?? []), [rows]);
   const allRows = useMemo(() => groups.flatMap((g) => [...g.rows, ...[...g.services.values()].flat()]), [groups]);
   const appOf = (r: SandboxRow) => apps.find((a) => a.conv_id === r.conv_id && a.name === r.name);
-  const supports = (action: "start" | "stop" | "delete") => !overview || overview.supports.includes(action);
+  // An older backend's overview had no `supports`: no list means no action, never a crash.
+  const supports = (action: "start" | "stop" | "delete") => !overview || (overview.supports ?? []).includes(action);
 
   // S8.11's target: select its row (opening the stack it sits in) or its sandbox. A target that
   // isn't listed is still selected, so the pane says it is missing instead of showing another row.

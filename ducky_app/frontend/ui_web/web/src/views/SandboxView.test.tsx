@@ -101,6 +101,26 @@ it("lists a group per sandbox, also one without rows", async () => {
   expect(openChat).toHaveBeenCalledWith("c1", "Chat padding and bullets");
 });
 
+it("renders rows from the backend's own overview shape, also an older one without supports", async () => {
+  // What `overview.rs` answered before it carried the contract's fields: the tab crashed on
+  // "reading 'includes'" once it had a row.
+  const older = { ok: true, engine: "ready", counts: { image: 2 }, apps: { total: 0, running: 0, saved: 0 }, stale: false, last_seen_ms: 1, live: true };
+  api.sandbox_overview.mockResolvedValue(older as never);
+  render(<SandboxView />);
+  expect(await screen.findByText("ducky-ui-dev")).toBeTruthy();
+  expect(screen.queryByText(/App hit an error/)).toBeNull();
+  cleanup();
+  // Today's answer: the contract's fields beside the counts.
+  api.sandbox_overview.mockResolvedValue({
+    ...older, os: "windows", wall: "native", engine_version: "", rows: 2,
+    budgets: [{ kind: "containers", auto: true, memory_mb: 4096, cpus: 4 }],
+    supports: ["start", "stop", "restart", "delete", "preview", "terminal", "inspect", "backup", "restore", "transfer"],
+    permissions: ["view", "act", "settings", "terminal", "transfer", "backup", "restore", "recover"],
+  } as never);
+  render(<SandboxView />);
+  expect(await screen.findByRole("button", { name: "Stop ducky-ui-dev" })).toBeTruthy();
+});
+
 it("stops an app and a stack with their own methods", async () => {
   render(<SandboxView />);
   fireEvent.click(await screen.findByRole("button", { name: "Stop ducky-ui-dev" }));
