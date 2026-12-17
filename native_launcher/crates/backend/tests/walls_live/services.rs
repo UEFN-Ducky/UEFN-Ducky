@@ -417,7 +417,7 @@ impl Backend {
         let mut cmd = root.command(&exe);
         cmd.args(["--port", "0"]).env("DUCKY_MCP_PUBLISH", "off").env("DUCKY_WORKFLOW_SCHEDULER", "off");
         if let Some(shared) = shared_data() {
-            cmd.env("LOCALAPPDATA", &shared).env("XDG_DATA_HOME", &shared);
+            support::in_vm_data(&mut cmd, &shared);
         }
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
         let mut guard = ChildGuard::spawn(&mut cmd).map_err(|e| format!("start {}: {e}", exe.display()))?;

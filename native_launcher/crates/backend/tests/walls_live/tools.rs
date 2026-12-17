@@ -1608,10 +1608,10 @@ fn child_command(root: &DataRoot, opts: &Opts, phase: &str) -> Command {
 }
 
 /// Points a child at the data folder whose Linux VM was set up, as `services`' backend is:
-/// Ducky's data and its sandboxes are in `data` (the VM shares that folder's sandboxes), not
-/// in the child's own root.
+/// Ducky's data is in `data`, its sandboxes where that VM shows them (`support::in_vm_data`).
 fn in_shared_data(cmd: &mut Command, data: &Path) {
-    cmd.env(SHARED, "1").env("LOCALAPPDATA", data).env("XDG_DATA_HOME", data).env_remove("DUCKY_TESTS_SANDBOX_BASE");
+    cmd.env(SHARED, "1");
+    support::in_vm_data(cmd, data);
 }
 
 /// The libtest name of a case in this module (`tools::<name>`).
@@ -1878,12 +1878,23 @@ mod plain {
         assert_eq!(vm_skip(false, "needs Ducky's Linux VM: not installed".into()).ok().unwrap().0, "needs Ducky's Linux VM: not installed");
         // A VM-subject child on a machine with no native walls: Ducky's data and its sandboxes
         // are the set-up folder's, and the child knows.
+        let envs = |cmd: &Command| -> std::collections::BTreeMap<String, Option<String>> {
+            cmd.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))).collect()
+        };
+        let shown = std::env::temp_dir().join("vm-base").join("sandboxes");
         let mut cmd = Command::new("walls-live");
         cmd.env("DUCKY_TESTS_SANDBOX_BASE", "own").env("LOCALAPPDATA", "own");
-        in_shared_data(&mut cmd, Path::new("/set-up"));
-        let env: std::collections::BTreeMap<_, _> = cmd.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))).collect();
+        cmd.env(SHARED, "1");
+        support::in_vm_data_with(&mut cmd, Path::new("/set-up"), &shown);
+        let env = envs(&cmd);
         assert_eq!((env["LOCALAPPDATA"].as_deref(), env["XDG_DATA_HOME"].as_deref(), env[SHARED].as_deref()), (Some("/set-up"), Some("/set-up"), Some("1")));
-        assert_eq!(env["DUCKY_TESTS_SANDBOX_BASE"], None, "the sandbox goes where the VM can see it");
+        let base = shown.parent().unwrap().to_string_lossy().into_owned();
+        assert_eq!(env["DUCKY_TESTS_SANDBOX_BASE"].as_deref(), Some(base.as_str()), "the sandbox goes where the VM can see it");
+        // The real call names this process's own sandboxes folder: the one its VM shows.
+        let mut real = Command::new("walls-live");
+        in_shared_data(&mut real, Path::new("/set-up"));
+        let own = backend::sandbox::paths::root().parent().unwrap().to_string_lossy().into_owned();
+        assert_eq!(envs(&real)["DUCKY_TESTS_SANDBOX_BASE"].as_deref(), Some(own.as_str()));
         let mut sorted = NAMES.to_vec();
         sorted.sort_unstable();
         sorted.dedup();

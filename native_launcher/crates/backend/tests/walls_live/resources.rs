@@ -1593,7 +1593,7 @@ pub mod link {
             cmd.args(["--port", "0"]).env("DUCKY_MCP_PUBLISH", "off").env("DUCKY_WORKFLOW_SCHEDULER", "off");
             // As `services`' backend: Ducky's data is the folder whose VM was set up.
             if let Some(data) = data_of(root) {
-                cmd.env("LOCALAPPDATA", &data).env("XDG_DATA_HOME", &data);
+                crate::support::in_vm_data(&mut cmd, &data);
             }
             cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
             let mut guard = ChildGuard::spawn(&mut cmd).map_err(|e| format!("start {}: {e}", exe.display()))?;
