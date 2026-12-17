@@ -82,6 +82,9 @@ const SIZE_TTL: Duration = Duration::from_secs(30);
 const HTTP_MAX: usize = 200_000;
 const OUTPUT_PAGE: usize = 20_000;
 const MAX_BACKGROUND_RUNS: usize = 50;
+/// Background runs still going, per chat and in all (apps: `programs.rs`' 8 and 24).
+const MAX_RUNNING_PER_CHAT: usize = 8;
+const MAX_RUNNING_ALL: usize = 24;
 const DEFAULT_MEMORY_MB: f64 = 4096.0;
 const CALLS: [&str; 17] = ["open", "run", "launch", "look", "stop", "clear", "http", "status", "fetch", "clone", "worktree", "setup", "mcp", "relaunch", "output", "ports", "allow_local"];
 
@@ -290,6 +293,21 @@ struct Background {
 
 /// Background sandbox runs by terminal session, oldest first.
 static BACKGROUND: LazyLock<Mutex<Vec<(String, Background)>>> = LazyLock::new(Mutex::default);
+
+/// Why a new background run of `conv_id` must wait, or "": too many are still going. Only
+/// finished runs are ever dropped from [`BACKGROUND`], so without this it grew with each one.
+fn background_full(conv_id: &str) -> String {
+    let runs = locked(&BACKGROUND);
+    let running: Vec<&Background> = runs.iter().map(|(_, run)| run).filter(|run| run.result.is_none()).collect();
+    let mine = running.iter().filter(|run| run.conv_id == conv_id).count();
+    if mine >= MAX_RUNNING_PER_CHAT {
+        return format!("This chat already has {mine} background sandbox runs going (the most is {MAX_RUNNING_PER_CHAT}). Read one with sandbox_output or stop one with sandbox_stop first.");
+    }
+    if running.len() >= MAX_RUNNING_ALL {
+        return format!("{} background sandbox runs are going across all chats (the most is {MAX_RUNNING_ALL}). Wait for one to end, or stop one with sandbox_stop.", running.len());
+    }
+    String::new()
+}
 
 /// The run's whole kept output, between its begin and done markers.
 fn live_output(session_id: &str) -> String {
@@ -627,6 +645,10 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
         return Ok(out);
     }
     let mut out = if background {
+        let full = background_full(conv_id);
+        if !full.is_empty() {
+            return Ok(fail(full));
+        }
         start_background(api, &sandbox, conv_id, command, shell, timeout, &changed, letter).await
     } else {
         let (mut session, mut result, mut ran) = (String::new(), Value::Null, String::new());
@@ -805,6 +827,10 @@ async fn image_run(api: &Arc<Api>, conv_id: &str, args: &Fields) -> Result<Value
     let (cid, given) = (conv_id.to_string(), args.clone());
     if !crate::store::pyjson::truthy(args.get("background").unwrap_or(&Value::Null)) {
         return blocking(move || image_run_now(&cid, &given, None)).await?;
+    }
+    let full = background_full(conv_id);
+    if !full.is_empty() {
+        return Ok(fail(full));
     }
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let id = format!("image-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
@@ -2029,6 +2055,26 @@ pub fn routes(_api: Arc<Api>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chats_ninth_running_background_run_waits() {
+        let conv = "chat-background-cap";
+        let run = |done: bool| Background { conv_id: conv.into(), started: Instant::now(), result: done.then(|| json!({"ok": true})), output_full: String::new(), container: None };
+        {
+            let mut runs = locked(&BACKGROUND);
+            for n in 0..MAX_RUNNING_PER_CHAT {
+                runs.push((format!("cap-{n}"), run(false)));
+            }
+            runs.push(("cap-done".into(), run(true)));
+        }
+        assert!(background_full(conv).contains("already has 8 background sandbox runs"), "a finished run takes no slot");
+        assert!(!background_full("another-chat").contains("This chat"), "another chat has its own slots");
+        if let Some((_, first)) = locked(&BACKGROUND).iter_mut().find(|(id, _)| id == "cap-0") {
+            first.result = Some(json!({"ok": true}));
+        }
+        assert!(!background_full(conv).contains("This chat"), "one that finished frees its slot");
+        locked(&BACKGROUND).retain(|(id, _)| !id.starts_with("cap-"));
+    }
 
     #[test]
     fn launch_files_stay_out_of_what_ducky_trusts() {
