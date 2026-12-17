@@ -420,10 +420,10 @@ pub async fn apply(api: Option<&Api>, installer: Arc<dyn Installer>, status: &Va
     if cancelled() {
         return result(false, Some(CANCELLED.into()), "verify");
     }
-    if installer.checks_signature() && !super::update_stage::authenticode_ok(&dest).await {
+    if installer.checks_signature() && !super::stage::authenticode_ok(&dest).await {
         let gone = dest.clone();
         let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(gone)).await;
-        let signer = super::update_stage::SIGNER;
+        let signer = super::stage::SIGNER;
         return result(false, Some(format!("The downloaded installer is not signed by {signer} — refusing to run it.")), "verify");
     }
 
