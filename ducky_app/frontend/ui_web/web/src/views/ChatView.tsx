@@ -106,6 +106,7 @@ import { focusActivatedEditorTab, openProjectFileAt } from "../utils/openProject
 import { collectActiveTabIds, collectTabIds, findGroupForTab } from "../utils/editorLayoutOps";
 import { formatAskDraft } from "../utils/formatAskDraft";
 import { openChatBesideFile } from "../utils/openChatBesideFile";
+import { callFailure } from "../utils/callFailure";
 import { enqueueComposerDraft } from "../hooks/chatComposerCache";
 import { shouldSplitFollowTabs } from "../verse-editor/queue/followCodeSettings";
 import { VerseEditorProvider, useVerseEditorOptional } from "../verse-editor";
@@ -158,7 +159,7 @@ export function ChatView(props: ChatViewProps) {
 }
 
 function ChatViewBody({ layoutMode, sidebarRefresh, projectSlug, projectPath }: ChatViewProps) {
-  const { confirm } = useConfirmModal();
+  const { confirm, alert } = useConfirmModal();
   const { guardUnsavedChanges } = useAppearance();
   const { openFocus, openFocusAtPoint } = useFocusWindow();
   const editor = useEditorLayout();
@@ -444,7 +445,7 @@ function ChatViewBody({ layoutMode, sidebarRefresh, projectSlug, projectPath }: 
         void (async () => {
           const chat = await ensureDucktactoeGameChat(allChats);
           if (chat) openChatTab(chat);
-        })();
+        })().catch((e) => console.warn("[ChatView] Duck-Tac-Toe chat", e));
         return;
       }
       const instance = pluginUiInstance(options);
@@ -520,10 +521,13 @@ function ChatViewBody({ layoutMode, sidebarRefresh, projectSlug, projectPath }: 
       setDiscordTabOpen(false);
       return;
     }
-    void api.list_focus_tab_ids().then((ids) => {
-      const occupied = (ids ?? []).some((id) => isDiscordPluginTabId(id));
-      setDiscordTabOpen(occupied);
-    });
+    void api.list_focus_tab_ids().then(
+      (ids) => {
+        const occupied = (ids ?? []).some((id) => isDiscordPluginTabId(id));
+        setDiscordTabOpen(occupied);
+      },
+      (e) => console.warn("[ChatView] focus tab ids", e),
+    );
   }, [openTabsRef]);
 
   useEffect(() => {
@@ -1045,7 +1049,7 @@ function ChatViewBody({ layoutMode, sidebarRefresh, projectSlug, projectPath }: 
       // birth claim race doesn't immediately bounce the tab back and forth.
       openTabRef.current(tab, { activate: true });
       window.setTimeout(() => {
-        void getApi()?.claim_tab(tab.id, "main");
+        void Promise.resolve(getApi()?.claim_tab(tab.id, "main")).catch((e) => console.warn("[ChatView] claim tab", e));
       }, 0);
       if (isDiscordPluginTabId(tab.id)) setDiscordTabOpen(true);
     };
@@ -1360,9 +1364,11 @@ function ChatViewBody({ layoutMode, sidebarRefresh, projectSlug, projectPath }: 
       } else {
         openChatTab(chat);
       }
-      void load().finally(() => {
-        setPendingChats((prev) => prev.filter((c) => c.id !== chat.id));
-      });
+      void load()
+        .catch((e) => console.warn("[ChatView] reload chats", e))
+        .finally(() => {
+          setPendingChats((prev) => prev.filter((c) => c.id !== chat.id));
+        });
     },
     [load, openChatTab, openChatWithAskDraft],
   );
@@ -1380,19 +1386,22 @@ function ChatViewBody({ layoutMode, sidebarRefresh, projectSlug, projectPath }: 
           }))
         )
           return;
-        setDuckyModal(null);
         const api = getApi();
         if (!api) return;
-        if (archived) {
-          await api.delete_conversation(chat.id);
-        } else {
-          await api.move_conversation(chat.id, ARCHIVE_FOLDER_ID);
+        const failed = await callFailure(() =>
+          archived ? api.delete_conversation(chat.id) : api.move_conversation(chat.id, ARCHIVE_FOLDER_ID),
+        );
+        if (failed) {
+          // The chat is still there: keep its tab and editor, and say why.
+          await alert(`${archived ? "Couldn't delete" : "Couldn't archive"} "${chat.name}": ${failed}`);
+          return;
         }
+        setDuckyModal(null);
         handleChatDeleted(chat.id);
         await load();
-      })();
+      })().catch((e) => console.warn("[ChatView] delete ducky", e));
     },
-    [archiveChats, confirm, handleChatDeleted, load],
+    [archiveChats, alert, confirm, handleChatDeleted, load],
   );
 
   const hasVisibleTabs = layoutTabIds.length > 0;
@@ -1708,8 +1717,15 @@ function ChatViewEditorChrome({
   const saveAndClose = useCallback(async () => {
     if (!unsavedPrompt || !verseEditor) return;
     setUnsavedSaving(true);
-    const ok = await verseEditor.savePath(unsavedPrompt.path);
-    setUnsavedSaving(false);
+    let ok = false;
+    try {
+      ok = await verseEditor.savePath(unsavedPrompt.path);
+    } catch (e) {
+      console.warn("[ChatView] save before close", e);
+    } finally {
+      // A save that threw used to leave Save disabled for good.
+      setUnsavedSaving(false);
+    }
     if (!ok) return;
     const { tabId, action } = unsavedPrompt;
     setUnsavedPrompt(null);
