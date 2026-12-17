@@ -1138,7 +1138,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ducky-unconnected-{}", crate::api::uuid4()));
         std::fs::create_dir_all(&dir).unwrap();
         assert!(walls_unconnected(&dir, &given, &[], Path::new("p")).is_none());
-        let log = dir.join("1.log");
+        // logs/<name>: cleanup removes the log's grandparent, `dir`, never the temp folder itself
+        let log = dir.join("logs").join("1.log");
         let prog = start_with(walls_unconnected, |_| None, "unconnected-outside", "app", given, &dir, &BTreeMap::new(), log.clone(), Map::new(), 0).unwrap();
         assert!(prog.alive());
         cleanup(&prog, &log, None);
