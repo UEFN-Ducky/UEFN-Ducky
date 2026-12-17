@@ -7,7 +7,7 @@ import { setProjectContentRoot } from "../verse-editor/utils/isVerseFile";
 import { SidebarFileTree } from "./SidebarFileTree";
 import { SidebarFolderTree } from "./SidebarFolderTree";
 
-const confirm = vi.hoisted(() => vi.fn(async () => false));
+const confirm = vi.hoisted(() => vi.fn(async (_opts: unknown) => false));
 vi.mock("../contexts/ConfirmModalContext", () => ({ useConfirmModal: () => ({ confirm }) }));
 vi.mock("./ducky/DuckyAvatars", () => ({ DuckyAvatar: () => null, DUCKY_AVATAR_SIZES: { sidebar: 22 } }));
 vi.mock("./editor/ChatTabHoverCard", () => ({ ChatTabHoverCard: ({ children }: { children: unknown }) => children }));

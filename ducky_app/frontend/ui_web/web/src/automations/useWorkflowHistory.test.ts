@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { useWorkflowHistory } from "./useWorkflowHistory";
 import type { AutomationDto } from "../types/panel";
 
-const doc = (): AutomationDto => ({ id: "one", kind: "pipeline", name: "Original", enabled: true, graph: { nodes: [{ id: "a", type: "flow.wait", x: 0, y: 0, config: {} }], edges: [] } });
+const doc = (): AutomationDto => ({ id: "one", name: "Original", enabled: true, graph: { nodes: [{ id: "a", type: "flow.wait", x: 0, y: 0, config: {} }], edges: [] } });
 describe("workflow edit history", () => {
   it("coalesces a gesture, survives save acknowledgement and preserves run metadata on undo", () => {
     const { result } = renderHook(useWorkflowHistory);

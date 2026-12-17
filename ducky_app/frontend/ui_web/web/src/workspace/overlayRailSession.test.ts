@@ -20,7 +20,7 @@ describe("effectiveRailOpen", () => {
 
   it("does not reopen a closed rail just because layoutMode is full", () => {
     const leftRailOpen = false;
-    const layoutMode = "full";
+    const layoutMode: string = "full";
     const persistedLeft = leftRailOpen && layoutMode !== "sidebarHidden";
     expect(effectiveRailOpen({ overlay: false, persisted: persistedLeft, session: false })).toBe(
       false,

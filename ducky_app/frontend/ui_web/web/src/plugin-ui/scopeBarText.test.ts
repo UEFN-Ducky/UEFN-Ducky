@@ -231,7 +231,7 @@ describe("the bar's one status phrase", () => {
       ] } } },
       { user: "me", user_name: "Me", me: true, device: "MainPC", plugins: { forge: { viewing: true } } },
     ];
-    const rows = presence(roster, "forge");
+    const rows = presence(roster as unknown as Parameters<typeof presence>[0], "forge");
     expect(rows.map((r) => [r.name, r.state])).toEqual([
       ["Me", "viewing"], ["Ana", "editing"], ["Ben", "editing"], ["Cy", "viewing"], ["Ed", "away"],
     ]);

@@ -9,7 +9,7 @@ import type { AutomationGraphNodeDto, AutomationNodeDto } from "../types/panel";
 // No bridge_job_start on this stub → runBridgeJob calls the method directly.
 const api = vi.hoisted(() => ({ get_workflow_tools_catalog: vi.fn(), get_mcp_tools_catalog: vi.fn(), pick_workflow_folder: vi.fn() }));
 vi.mock("../hooks/usePanelApi", () => ({ getApi: () => api }));
-const nav = vi.hoisted(() => ({ openPanelRoute: vi.fn(), playShowMe: vi.fn(async () => ({ ok: true })) }));
+const nav = vi.hoisted(() => ({ openPanelRoute: vi.fn(), playShowMe: vi.fn(async (_tour: unknown) => ({ ok: true })) }));
 vi.mock("../navigation/openPanelRoute", () => ({ openPanelRoute: nav.openPanelRoute }));
 vi.mock("../showme/ShowMeService", () => ({ playShowMe: nav.playShowMe }));
 let current: AutomationGraphNodeDto;
@@ -52,7 +52,7 @@ describe("node settings", () => {
     expect((screen.getByRole("textbox", { name: "size" }) as HTMLInputElement).value).toBe("3.");  // half-typed stays as typed
     fireEvent.change(screen.getByRole("textbox", { name: "size" }), { target: { value: "3.5" } });
     fireEvent.click(screen.getByRole("button", { name: "visible" }));
-    fireEvent.click(screen.getByRole("radio", { name: "No", exact: true }));
+    fireEvent.click(screen.getByRole("radio", { name: "No" }));
     expect(current.config.arguments).toEqual({ object_name: "Island", size: 3.5, visible: false });
     expect(current.config.arguments_json).toBeUndefined();
   });
@@ -108,7 +108,7 @@ describe("node settings", () => {
     expect(api.get_workflow_tools_catalog).toHaveBeenCalledTimes(1);
   });
   it("uses a shared checkbox menu for multiple choices and retains saved unknown values", () => {
-    render(<Editor config={{ targets: ["saved"] }} meta={{ type: "plugin.action", label: "Action", config_fields: [{ id: "targets", label: "Targets", type: "multiselect", options: [{ id: "one", label: "One" }, { id: "two", label: "Two" }] }] }} />);
+    render(<Editor config={{ targets: ["saved"] }} meta={{ type: "plugin.action", label: "Action", group: "Plugins", config_fields: [{ id: "targets", label: "Targets", type: "multiselect", options: [{ id: "one", label: "One" }, { id: "two", label: "Two" }] }] }} />);
     fireEvent.click(screen.getByRole("button", { name: "Targets" }));
     fireEvent.click(screen.getByRole("checkbox", { name: "One" }));
     fireEvent.click(screen.getByRole("checkbox", { name: "Two" }));

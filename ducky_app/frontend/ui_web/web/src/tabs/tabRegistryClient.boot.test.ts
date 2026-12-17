@@ -12,7 +12,7 @@ vi.mock("../utils/visibleInterval", () => ({ setVisibleInterval: () => () => {} 
 it("the restored tabs at boot are reported once the page is idle, not during startup", async () => {
   vi.useFakeTimers();
   const idle: Array<() => void> = [];
-  (window as Window & { requestIdleCallback?: unknown }).requestIdleCallback = (cb: () => void) => {
+  (window as unknown as { requestIdleCallback?: unknown }).requestIdleCallback = (cb: () => void) => {
     idle.push(cb);
     return idle.length;
   };
@@ -40,7 +40,7 @@ it("a newer report while the boot one waits for idle wins", async () => {
   vi.resetModules();
   reportOpen.mockClear();
   const idle: Array<() => void> = [];
-  (window as Window & { requestIdleCallback?: unknown }).requestIdleCallback = (cb: () => void) => {
+  (window as unknown as { requestIdleCallback?: unknown }).requestIdleCallback = (cb: () => void) => {
     idle.push(cb);
     return idle.length;
   };

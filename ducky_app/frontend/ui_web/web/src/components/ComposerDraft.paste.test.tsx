@@ -12,6 +12,7 @@ function Box() {
   const [caret, setCaret] = useState(0);
   return (
     <ComposerDraft
+      placeholder=""
       value={value}
       caret={caret}
       onChange={(next, at) => {
@@ -40,6 +41,7 @@ function Seeded({ start }: { start: string }) {
   const [caret, setCaret] = useState(start.length);
   return (
     <ComposerDraft
+      placeholder=""
       value={value}
       caret={caret}
       onChange={(next, at) => {

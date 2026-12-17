@@ -21,7 +21,8 @@ vi.stubGlobal("window", {
 });
 
 const saveAgentSettings = vi.fn(async () => "ok");
-const getSettings = vi.fn(async () => ({
+// Loose like the settings the backend sends ("false" strings included).
+const getSettings = vi.fn(async (): Promise<Record<string, unknown>> => ({
   follow_code_enabled: true,
   follow_code_speed: "normal",
   follow_code_split_beside_chat: true,
@@ -87,7 +88,7 @@ describe("followCodeSettings persistence", () => {
     getSettings.mockImplementation(
       () =>
         new Promise((resolve) => {
-          resolveSettings = resolve;
+          resolveSettings = resolve as (v: unknown) => void;
         }),
     );
     const mod = await import("./followCodeSettings");

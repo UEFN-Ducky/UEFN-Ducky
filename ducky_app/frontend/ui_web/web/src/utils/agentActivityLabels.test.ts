@@ -4,7 +4,7 @@ import type { ChatMessage } from "../types/panel";
 
 it("uses completion action details in the activity feed", () => {
   const intent = { id: 1, role: "tool", tool: { name: "web_search", arguments: {}, status: "pending" } } as ChatMessage;
-  const done = { id: 2, role: "success", tool: { name: "web_search", arguments: { action: { type: "find_in_page" } }, status: "success" } } as ChatMessage;
+  const done = { id: 2, role: "success", tool: { name: "web_search", arguments: { action: { type: "find_in_page" } }, status: "success" } } as unknown as ChatMessage;
   expect(buildActivityLines([intent, done], "")[0].text).toBe("Find in page");
   expect(buildActivityLines([intent], "")[0].text).toBe("Web lookup");
 });

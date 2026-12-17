@@ -106,9 +106,9 @@ it("restores concurrent run controls on opening and stops only the chosen run", 
     }
   });
   await open();
-  expect(screen.getByRole("button", { name: "Stop", exact: true })).toBeTruthy();
-  expect(screen.getByRole("button", { name: "Test", exact: true }).hasAttribute("disabled")).toBe(false);
-  const picker = screen.getByRole("button", { name: "Workflow run", exact: true });
+  expect(screen.getByRole("button", { name: "Stop" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Test" }).hasAttribute("disabled")).toBe(false);
+  const picker = screen.getByRole("button", { name: "Workflow run" });
   expect(picker.textContent).toBe("");
   expect(picker.querySelector("svg")).toBeTruthy();
   expect(picker.getAttribute("aria-expanded")).toBe("false");
@@ -123,7 +123,7 @@ it("restores concurrent run controls on opening and stops only the chosen run", 
   expect(screen.queryByRole("dialog", { name: "Workflow run" })).toBeNull();
   expect(picker.getAttribute("aria-expanded")).toBe("false");
   expect(document.activeElement).toBe(picker);
-  fireEvent.click(screen.getByRole("button", { name: "Stop", exact: true }));
+  fireEvent.click(screen.getByRole("button", { name: "Stop" }));
   await waitFor(() => expect(api.stop_workflow).toHaveBeenCalledWith("p", "first"));
   act(() => applyWorkflowEvent({ type: "workflow_run", id: "p", run: "first", state: "stopped" }));
   fireEvent.keyDown(picker, { key: "ArrowDown" });
@@ -133,8 +133,8 @@ it("restores concurrent run controls on opening and stops only the chosen run", 
   expect(document.activeElement).toBe(picker);
   fireEvent.click(picker);
   fireEvent.click(screen.getByRole("radio", { name: "Run 2 · running" }));
-  expect(screen.getByRole("button", { name: "Stop", exact: true })).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: "Test", exact: true }));
+  expect(screen.getByRole("button", { name: "Stop" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Test" }));
   await waitFor(() => expect(api.run_workflow).toHaveBeenCalledWith("p"));
 });
 
@@ -160,7 +160,7 @@ describe("saved run history", () => {
     dropdown("Workflow run");
     fireEvent.click(screen.getByRole("radio", { name: "Run 3 · running" }));
     expect(document.querySelector(".aw-log-dock-body")?.textContent).toContain("Starting…");
-    expect(screen.getByRole("button", { name: "Stop", exact: true })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Stop" })).toBeTruthy();
   });
   it("names a past run by its title and start time and opens it", async () => {
     saved.runs![0] = { ...saved.runs![0], title: "Grey Wolf", started: new Date(2026, 9, 25, 13, 40).getTime() / 1000 };
@@ -175,7 +175,7 @@ describe("saved run history", () => {
     await open();
     dropdown("Workflow run");
     fireEvent.click(screen.getByRole("radio", { name: "Run 1 · done" }));
-    fireEvent.click(screen.getByRole("button", { name: "Test", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Test" }));
     await waitFor(() => expect(document.querySelector(".aw-log-dock-body")?.textContent).toContain("New test ok"));
     dropdown("Workflow run");
     expect((screen.getByRole("radio", { name: "Run 3 · done" }) as HTMLInputElement).checked).toBe(true);
@@ -190,7 +190,7 @@ describe("saved run history", () => {
     expect(api.clear_workflow_runs).toHaveBeenCalledWith("p");
     expect(screen.getByRole("radio", { name: "Run 1 · running" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Clear finished runs" }).hasAttribute("disabled")).toBe(true);
-    expect(screen.getByRole("button", { name: "Stop", exact: true })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Stop" })).toBeTruthy();
     view.unmount();
     await open();
     dropdown("Workflow run");
@@ -233,7 +233,7 @@ async function open(name = "Example") {
   else await screen.findByDisplayValue(name);
   return view;
 }
-async function save() { fireEvent.click(screen.getByRole("button", { name: "Save", exact: true })); await waitFor(() => expect(api.save_workflow).toHaveBeenCalled()); }
+async function save() { fireEvent.click(screen.getByRole("button", { name: "Save" })); await waitFor(() => expect(api.save_workflow).toHaveBeenCalled()); }
 /** Click a card: it becomes the selection and its details slide in on the right. */
 function editNode(id = "a") {
   fireEvent.pointerDown(document.querySelector(`[data-aw-node="${id}"] .aw-node-card`)!, { button: 0, pointerId: 9 });
@@ -250,7 +250,7 @@ function editText(fields: { name?: string; description?: string }, save = true) 
   if (fields.description !== undefined) within(panel).getByRole("textbox", { name: "Description" }).textContent = fields.description;
   if (save) fireEvent.click(within(panel).getByRole("button", { name: "Save" }));
 }
-function dropdown(name: string) { fireEvent.click(screen.getByRole("button", { name, exact: true })); }
+function dropdown(name: string) { fireEvent.click(screen.getByRole("button", { name })); }
 /** The app's confirm dialog: press its main button ("Delete (Enter)" and so on). */
 async function confirmIt(label: string) {
   const name = new RegExp(`^${label} \\(`);
@@ -457,7 +457,7 @@ describe("workflow editor interactions", () => {
     fireEvent.click(container.querySelector(".aw-wire")!);
     expect(details()?.textContent).toContain("Chat input → Pause");
     dropdown("Connection route");
-    fireEvent.click(screen.getByRole("radio", { name: "False", exact: true }));
+    fireEvent.click(screen.getByRole("radio", { name: "False" }));
     await save();
     expect(saved.graph.edges).toEqual([{ source: "s", target: "a", kind: "false" }]);
     api.save_workflow.mockClear();
@@ -472,8 +472,8 @@ describe("workflow editor interactions", () => {
     const { container } = await open();
     fireEvent.click(container.querySelector(".aw-wire")!);
     dropdown("Connection route");
-    expect(screen.queryByRole("radio", { name: "Each item", exact: true })).toBeNull();
-    fireEvent.click(screen.getByRole("radio", { name: "Each try", exact: true }));
+    expect(screen.queryByRole("radio", { name: "Each item" })).toBeNull();
+    fireEvent.click(screen.getByRole("radio", { name: "Each try" }));
     await save();
     expect(saved.graph.edges).toEqual([{ source: "s", target: "a", kind: "each" }]);
   });
@@ -590,7 +590,7 @@ describe("workflow editor interactions", () => {
     fireEvent.pointerDown(board, { button: 1, clientX: 100, clientY: 100 });
     fireEvent.pointerMove(board, { clientX: 150, clientY: 130 });
     fireEvent.pointerUp(board, { button: 1, clientX: 150, clientY: 130 });
-    fireEvent.click(screen.getByRole("button", { name: "Workflows", exact: true }));  // fold the list too
+    fireEvent.click(screen.getByRole("button", { name: "Workflows" }));  // fold the list too
     await waitFor(() => expect(JSON.parse(window.localStorage.getItem("ducky.workflows.view.v1") || "{}").cameras?.p).toEqual({ x: 330, y: 190, zoom: 1 }));
     unmount();
     renderView();
@@ -741,7 +741,7 @@ describe("Workflows folders by owner", () => {
     fireEvent.click(screen.getByText("Example"));
     await screen.findByDisplayValue("Example");
     expect(screen.getByRole("toolbar", { name: "Workflow actions" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Delete", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
     await screen.findByText("Delete “Example”?");  // always asks first
     expect(api.delete_workflow).not.toHaveBeenCalled();
     await confirmIt("Delete");
@@ -759,7 +759,7 @@ describe("Workflows folders by owner", () => {
     expect(space.textContent).toContain("Daily check");
     expect(within(space).getByRole("img", { name: "Every 5m" })).toBeTruthy();
     expect(space.textContent).not.toContain("Not synced yet");  // no sync line under the space…
-    expect(screen.getByRole("button", { name: "Space · Alpha Studio", exact: true }).getAttribute("title")).toContain("Not synced yet");  // …it is in the tooltip
+    expect(screen.getByRole("button", { name: "Space · Alpha Studio" }).getAttribute("title")).toContain("Not synced yet");  // …it is in the tooltip
     expect(document.querySelector(".aw-folder-status")).toBeNull();
     expect(space.querySelector(".aw-trigger")?.getAttribute("title")).toContain("not on this PC");
     fireEvent.click(screen.getByText("Daily check"));
@@ -774,21 +774,21 @@ describe("Workflows folders by owner", () => {
   });
   it("collapses the entire list without losing the graph or folder states", async () => {
     await open();
-    fireEvent.click(screen.getByRole("button", { name: "Space · Alpha Studio", exact: true }));
-    const toggle = screen.getByRole("button", { name: "Workflows", exact: true });
+    fireEvent.click(screen.getByRole("button", { name: "Space · Alpha Studio" }));
+    const toggle = screen.getByRole("button", { name: "Workflows" });
     fireEvent.click(toggle);
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
     expect(document.querySelector(".aw-root")?.classList.contains("is-list-collapsed")).toBe(true);
     expect(screen.queryByRole("button", { name: "New workflow in Local" })).toBeNull();
     expect(screen.queryByRole("separator", { name: "Resize workflow list" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Local", exact: true })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Local" })).toBeNull();
     expect(screen.getByDisplayValue("Example")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Connect from Pause" })).toBeTruthy();
     fireEvent.click(toggle);
-    expect(screen.queryByRole("button", { name: "New workflow", exact: true })).toBeNull();  // each section has its own +
+    expect(screen.queryByRole("button", { name: "New workflow" })).toBeNull();  // each section has its own +
     expect(screen.getByRole("button", { name: "New workflow in Local" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Local", exact: true }).getAttribute("aria-expanded")).toBe("true");
-    expect(screen.getByRole("button", { name: "Space · Alpha Studio", exact: true }).getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByRole("button", { name: "Local" }).getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByRole("button", { name: "Space · Alpha Studio" }).getAttribute("aria-expanded")).toBe("false");
   });
   it("creates a workflow in the folder whose + was used", async () => {
     await open();
@@ -813,10 +813,10 @@ describe("Workflows folders by owner", () => {
     await open("Daily check");
     expect(screen.getByRole("note").textContent).toContain("Only space editors can change these workflows.");
     for (const name of ["Save", "Delete", "Enabled", "Undo"]) {
-      expect(screen.getByRole("button", { name, exact: true }).hasAttribute("disabled")).toBe(true);
+      expect(screen.getByRole("button", { name }).hasAttribute("disabled")).toBe(true);
     }
     expect(screen.queryByRole("button", { name: "New workflow in Space · Alpha Studio" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Test", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Test" }));
     await waitFor(() => expect(api.run_workflow).toHaveBeenCalledWith("d"));
     expect(api.save_workflow).not.toHaveBeenCalled();
     dropdown("Duplicate");
@@ -839,7 +839,7 @@ describe("Workflows folders by owner", () => {
   });
   it("asks before deleting a space workflow for everyone", async () => {
     await open("Daily check");
-    fireEvent.click(screen.getByRole("button", { name: "Delete", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
     await screen.findByText("Delete for everyone in Alpha Studio?");
     expect(api.delete_workflow).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: /^Delete \(/ }));
@@ -893,7 +893,7 @@ describe("Workflows folders by owner", () => {
     await open();
     let finish!: (value: { workflow: AutomationDto }) => void;
     api.save_workflow.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
-    fireEvent.click(screen.getByRole("button", { name: "Save", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
     fireEvent.click(screen.getByText("Daily check"));
     await screen.findByDisplayValue("Daily check");
     await act(async () => { finish({ workflow: saved }); });
@@ -968,7 +968,7 @@ describe("details panel", () => {
     api.run_workflow.mockResolvedValue({ ok: true, steps: [{ label: "Pause", ok: true }] });
     api.clear_workflow_runs.mockResolvedValue({ ok: true });
     await open();
-    fireEvent.click(screen.getByRole("button", { name: "Test", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Test" }));
     await screen.findByText("Pause ok");
     expect(screen.getByRole("button", { name: "Run log" }).textContent).toBe("1");
     fireEvent.click(screen.getByRole("button", { name: "Clear log" }));
@@ -1069,7 +1069,7 @@ describe("details panel", () => {
     editNode();
     editText({ name: "Wait for UEFN" });
     await screen.findByRole("alert");
-    fireEvent.click(screen.getByRole("button", { name: "Save", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
     expect(saved.graph.nodes[1].label).toBe("Wait for UEFN");
   });
@@ -1252,7 +1252,7 @@ describe("workflow history controls", () => {
   it("shows only the workflow name and supports keyboard undo/redo after saving", async () => {
     await open();
     expect(screen.queryByLabelText("Workflow description")).toBeNull();
-    expect(screen.getByRole("button", { name: "Undo", exact: true }).hasAttribute("disabled")).toBe(true);
+    expect(screen.getByRole("button", { name: "Undo" }).hasAttribute("disabled")).toBe(true);
     const name = screen.getByRole("textbox", { name: "Workflow name" });
     fireEvent.focus(name);
     fireEvent.change(name, { target: { value: "Ren" } });
@@ -1279,9 +1279,9 @@ describe("workflow history controls", () => {
     fireEvent.keyDown(board, { key: "z", ctrlKey: true });
     await waitFor(() => expect(api.save_workflow).toHaveBeenCalled());
     expect(saved.graph.nodes[1].x).toBe(280);
-    expect(screen.getByRole("button", { name: "Undo", exact: true }).hasAttribute("disabled")).toBe(true);
-    fireEvent.click(screen.getByRole("button", { name: "Enabled", exact: true }));
-    expect(screen.getByRole("button", { name: "Redo", exact: true }).hasAttribute("disabled")).toBe(true);
+    expect(screen.getByRole("button", { name: "Undo" }).hasAttribute("disabled")).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Enabled" }));
+    expect(screen.getByRole("button", { name: "Redo" }).hasAttribute("disabled")).toBe(true);
   });
 
   it("restores saved versions as undoable new saves, retaining run history", async () => {
@@ -1295,17 +1295,17 @@ describe("workflow history controls", () => {
     await waitFor(() => expect(saved.name).toBe("Earlier"));
     expect(saved.graph.groups?.[0].name).toBe("Setup");
     expect(saved.runs).toHaveLength(1);
-    fireEvent.click(screen.getByRole("button", { name: "Undo", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
     await waitFor(() => expect(saved.name).toBe("Example"));
     expect(saved.graph.groups).toBeUndefined();
   });
 
   it("starts a fresh history for another workflow", async () => {
     await open();
-    fireEvent.click(screen.getByRole("button", { name: "Enabled", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Enabled" }));
     fireEvent.click(screen.getByText("Daily check"));
     await screen.findByDisplayValue("Daily check");
-    expect(screen.getByRole("button", { name: "Undo", exact: true }).hasAttribute("disabled")).toBe(true);
+    expect(screen.getByRole("button", { name: "Undo" }).hasAttribute("disabled")).toBe(true);
   });
 });
 
@@ -1771,7 +1771,7 @@ describe("nested groups from the details panel", () => {
     expect(innerBox.classList.contains("is-nested")).toBe(true);
     expect(parseFloat(outerBox.style.top)).toBeLessThanOrEqual(parseFloat(innerBox.style.top) - 44 - 24);  // room for the inner title
     expect(outerBox.compareDocumentPosition(innerBox) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();  // inner paints on top
-    fireEvent.click(screen.getByRole("button", { name: "Ungroup", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Ungroup" }));
     await waitFor(() => expect(saved.graph.groups).toEqual([{ id: inner, name: "Group", node_ids: ["s", "a"] }]));
   });
 });
@@ -1846,7 +1846,7 @@ describe("reusable workflows", () => {
       { label: "Greeter", ok: true, substeps: [{ label: "Inputs", ok: true }, { label: "Return", ok: true }] },
     ] });
     await open();
-    fireEvent.click(screen.getByRole("button", { name: "Test", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Test" }));
     await screen.findByText("Returned: greeting = Hello");
     expect([...document.querySelectorAll(".aw-log-substeps li")].map((li) => li.textContent)).toEqual(["Inputs ok", "Return ok"]);
   });
@@ -2076,7 +2076,7 @@ describe("right-click menus in the Workflows list", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: "Rename" }));
     expect((screen.getByRole("textbox", { name: "Folder name" }) as HTMLInputElement).value).toBe("Smoke");
     fireEvent.keyDown(screen.getByRole("textbox", { name: "Folder name" }), { key: "Escape" });
-    fireEvent.contextMenu(screen.getByRole("button", { name: "Local", exact: true }));
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Local" }));
     expect(items()).toEqual(["New workflow", "New folder"]);
   });
 });
@@ -2157,7 +2157,7 @@ describe("image nodes", () => {
     } });
     await openPipe();
     expect(document.querySelector('[data-aw-node="gen"] .aw-node-thumb')?.textContent).toContain("Press play to make one");
-    fireEvent.click(screen.getByRole("button", { name: "Test", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Test" }));
     await waitFor(() => expect(document.querySelector('[data-aw-node="gen"] .aw-node-thumb img')?.getAttribute("src")).toBe(url));
     expect(document.querySelector('[data-aw-node="show"] .aw-node-thumb img')?.getAttribute("src")).toBe(url);
     const height = parseFloat((document.querySelector('[data-aw-node="gen"]') as HTMLElement).style.height);
@@ -2267,7 +2267,7 @@ describe("image nodes", () => {
     saved = { ...structuredClone(saved), updated: 2, graph: { ...saved.graph, nodes: saved.graph.nodes.filter((node) => node.id !== "show") } };
     await act(async () => { window.__uefnPanelPush?.({ type: "graphs_changed" }); });
     await waitFor(() => expect(document.querySelector('[data-aw-node="show"]')).toBeNull());
-    fireEvent.click(screen.getByRole("button", { name: "Test", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Test" }));
     await waitFor(() => expect(api.run_workflow).toHaveBeenCalledWith("p"));
     expect(api.save_workflow).not.toHaveBeenCalled();
   });
@@ -2283,7 +2283,7 @@ describe("image nodes", () => {
     api.run_workflow_node.mockResolvedValue({ ok: true, steps: [], node_outputs: shown });
     await openPipe();
     expect(screen.queryByRole("button", { name: "Use this" })).toBeNull();  // nothing to keep yet
-    fireEvent.click(screen.getByRole("button", { name: "Test", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Test" }));
     const card = await waitFor(() => { const el = document.querySelector('[data-aw-node="show"]') as HTMLElement; expect(within(el).getByRole("button", { name: /Use this/ })).toBeTruthy(); return el; });
     fireEvent.click(within(card).getByRole("button", { name: /Use this/ }));
     await waitFor(() => expect(keep).toHaveBeenCalledWith("p", "show"));
@@ -2465,7 +2465,7 @@ describe("phone layout", () => {
 });
 
 describe("unsaved changes and Save", () => {
-  const saveButton = () => screen.getByRole("button", { name: "Save", exact: true });
+  const saveButton = () => screen.getByRole("button", { name: "Save" });
   const nameBox = () => screen.getByRole("textbox", { name: "Workflow name" }) as HTMLInputElement;
   const canvas = () => document.querySelector(".aw-board") as HTMLElement;
   /** Ctrl+S (or Cmd+S) pressed on `target`: false when the page's own save was held back. */

@@ -17,7 +17,7 @@ import { loadRoster, resetRosterStore, setRoster, useRoster, useRosters } from "
 
 const member = (id: string, extra: Partial<GroupMemberDto> = {}): GroupMemberDto =>
   ({ name: id, profile_id: "", member_conv_id: id, ...extra }) as GroupMemberDto;
-const push = (event: Record<string, unknown>) => act(() => { for (const fn of [...listeners]) fn(event as AgentEvent); });
+const push = (event: Record<string, unknown>) => act(() => { for (const fn of [...listeners]) fn(event as unknown as AgentEvent); });
 const groups = ["g1", "g2", "g3", "g4", "g5", "g6"];
 let rosters: Record<string, GroupMemberDto[]> = {};
 const callsFor = (id: string) => api.group_members.mock.calls.filter(([g]) => g === id).length;

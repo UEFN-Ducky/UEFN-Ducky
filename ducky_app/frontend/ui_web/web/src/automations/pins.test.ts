@@ -21,9 +21,9 @@ describe("pins", () => {
   });
 
   it("works pins out from a node's settings", () => {
-    const ask: AutomationNodeDto = { type: "llm.ask", label: "Ask a model", inputs: [{ id: "prompt", label: "Prompt", type: "text" }], outputs: [{ id: "text", label: "Text", type: "text" }] };
+    const ask: AutomationNodeDto = { type: "llm.ask", label: "Ask a model", group: "Text & AI", inputs: [{ id: "prompt", label: "Prompt", type: "text" }], outputs: [{ id: "text", label: "Text", type: "text" }] };
     expect(nodePins(node("llm.ask"), ask)).toEqual({ exec: true, inputs: [{ id: "prompt", label: "Prompt", type: "text" }], outputs: [{ id: "text", label: "Text", type: "text" }] });
-    expect(nodePins(node("logic.if"), { type: "logic.if", label: "If" }).inputs.map((pin) => pin.id)).toEqual(["value"]);
+    expect(nodePins(node("logic.if"), { type: "logic.if", label: "If", group: "Logic" }).inputs.map((pin) => pin.id)).toEqual(["value"]);
     expect(nodePins(node("logic.expression", { names: ["score", "name"] }), undefined).inputs.map((pin) => pin.id)).toEqual(["score", "name"]);
     expect(nodePins(node("flow.input", { inputs: [{ name: "who", type: "text" }, { name: "pic", type: "image" }] }), undefined).outputs)
       .toEqual([{ id: "who", label: "who", type: "text" }, { id: "pic", label: "pic", type: "image" }]);
@@ -31,7 +31,7 @@ describe("pins", () => {
     const call = nodePins(node("workflow.call", { workflow_id: "fn" }), undefined, [fn]);
     expect(call.inputs).toEqual([{ id: "who", label: "who", type: "text", default: "world" }]);
     expect(call.outputs).toEqual([{ id: "greeting", label: "greeting", type: "text" }]);
-    expect(nodePins(node("input.text"), { type: "input.text", label: "Text", exec: false, outputs: [{ id: "value", label: "Text", type: "text" }] }).exec).toBe(false);
+    expect(nodePins(node("input.text"), { type: "input.text", label: "Text", group: "Inputs", exec: false, outputs: [{ id: "value", label: "Text", type: "text" }] }).exec).toBe(false);
   });
 
   it("reads a custom code node's pins from what its code declared (config.pins), like pins.py", () => {
@@ -56,7 +56,7 @@ describe("pins", () => {
   it("makes a pin per name: Make List inputs, Extract data outputs", () => {
     expect(nodePins(node("list.make"), undefined).inputs.map((pin) => pin.id)).toEqual(["a", "b"]);
     expect(nodePins(node("list.make", { names: ["x", "y", "z"] }), undefined).inputs.map((pin) => pin.id)).toEqual(["x", "y", "z"]);
-    const extract: AutomationNodeDto = { type: "llm.extract", label: "Extract data", outputs: [{ id: "data", label: "Data", type: "json" }] };
+    const extract: AutomationNodeDto = { type: "llm.extract", label: "Extract data", group: "Text & AI", outputs: [{ id: "data", label: "Data", type: "json" }] };
     expect(nodePins(node("llm.extract", { names: ["name", "level", "data"] }), extract).outputs.map((pin) => pin.id)).toEqual(["data", "name", "level"]);
   });
 

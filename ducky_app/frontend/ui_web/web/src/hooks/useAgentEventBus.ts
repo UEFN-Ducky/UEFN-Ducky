@@ -106,7 +106,7 @@ function scheduleDelivery() {
   deliveryScheduled = true;
   const hasFrames = typeof window.requestAnimationFrame === "function";
   let ran = false;
-  let fallback: ReturnType<typeof setTimeout> | undefined;
+  let fallback: number | undefined; // window.setTimeout's id (not Node's Timeout)
   const run = (fromFrame: boolean) => {
     if (ran) return; // the frame and the fallback timer both fire: only the first delivers
     ran = true;

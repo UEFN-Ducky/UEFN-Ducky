@@ -93,8 +93,8 @@ describe("onInput", () => {
       applied.push([hwnd, ev]);
       return Promise.resolve();
     };
-    const ch = { readyState: "open" as RTCDataChannelState, sent: [] as string[], send(s: string) {
-      this.sent.push(s);
+    const ch = { readyState: "open" as RTCDataChannelState, sent: [] as string[], send(s: string | Blob | ArrayBuffer | ArrayBufferView) {
+      this.sent.push(s as string);
     } };
     await onInput(ch, 7, JSON.stringify({ type: "tap", x: 1, seq: 42 }));
     await onInput(ch, 7, JSON.stringify({ type: "tap", x: 2 }));
@@ -116,8 +116,8 @@ describe("onInput", () => {
   });
 
   it("still echoes a probe when no window is watched, so the phone does not count it lost", async () => {
-    const ch = { readyState: "open" as RTCDataChannelState, sent: [] as string[], send(s: string) {
-      this.sent.push(s);
+    const ch = { readyState: "open" as RTCDataChannelState, sent: [] as string[], send(s: string | Blob | ArrayBuffer | ArrayBufferView) {
+      this.sent.push(s as string);
     } };
     await onInput(ch, undefined, JSON.stringify({ type: "tap", seq: 3 }));
     await onInput(ch, undefined, "not json");

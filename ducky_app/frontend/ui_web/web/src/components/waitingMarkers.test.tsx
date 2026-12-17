@@ -123,7 +123,7 @@ describe("waiting for your answer markers", () => {
     stop();
 
     // Answered (here or anywhere): the marker goes.
-    act(() => settleAskUser({ ok: true, answers: { q: { selected: ["a"], text: "", skipped: false } } }, listAskUserSessions()[0].id));
+    act(() => settleAskUser({ ok: true, answers: { q: { selected: ["a"], text: "", skipped: false } }, skipped_all: false }, listAskUserSessions()[0].id));
     await waitFor(() => expect(document.querySelector("[data-waiting-marker]")).toBeNull());
   });
 
@@ -145,7 +145,6 @@ describe("waiting for your answer markers", () => {
         rootChats={[chat("c1", "Builder"), chat("c2", "Tester")]}
         setRootChats={noop}
         archiveChats={[]}
-        setArchiveChats={noop}
         load={async () => {}}
         activeChats={[]}
         runningChatIds={new Set(["c1", "c2", "m1"])}

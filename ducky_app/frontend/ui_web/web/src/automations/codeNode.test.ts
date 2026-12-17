@@ -28,7 +28,7 @@ function graphWith(node: AutomationGraphNodeDto): AutomationGraphDto {
   };
 }
 
-function info(pins = { exec: true, inputs: [{ id: "prompt", label: "Prompt", type: "text" as const }], outputs: [{ id: "text", label: "Text", type: "text" as const }] }): WorkflowNodeCodeDto {
+function info(pins: WorkflowNodeCodeDto["pins"] = { exec: true, inputs: [{ id: "prompt", label: "Prompt", type: "text" as const }], outputs: [{ id: "text", label: "Text", type: "text" as const }] }): WorkflowNodeCodeDto {
   return {
     kind: "builtin", code: "// generated\nexport const node = {};\nexport default async function run() { return {}; }\n", code_sha: "sha-gen",
     pins, settings_spec: [], uses: { tools: [], builtins: ["llm.ask"] }, problems: [], convertible: true, reason: "", approved: true,

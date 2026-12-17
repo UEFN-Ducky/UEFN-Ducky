@@ -8,6 +8,7 @@
  * sees: the tab their screen shows after someone clicks one. */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+// @ts-expect-error jsdom ships no types and @types/jsdom isn't a dependency; vitest's jsdom is the same package
 import { JSDOM } from "jsdom";
 import { afterEach, expect, it, vi } from "vitest";
 
@@ -101,7 +102,7 @@ function page(name: string, device: string, app: "now" | "1.2.433"): Page {
     p.clicks[t] = (p.clicks[t] || 0) + 1;
     show(t);
   });
-  win.addEventListener("ducky-live-goto", (e) => {  // the plugin opens the leader's screen, as Island Media Kit does
+  win.addEventListener("ducky-live-goto", (e: Event) => {  // the plugin opens the leader's screen, as Island Media Kit does
     const tab = String((e as CustomEvent<{ view: string }>).detail.view).split(":")[1];
     if (TABS.includes(tab)) show(tab);
   });

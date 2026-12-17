@@ -8,8 +8,8 @@ import {
 
 describe("osFileDrag", () => {
   it("detects OS file MIME type", () => {
-    expect(dragHasOsFiles({ types: ["Files"] } as DataTransfer)).toBe(true);
-    expect(dragHasOsFiles({ types: ["text/plain"] } as DataTransfer)).toBe(false);
+    expect(dragHasOsFiles({ types: ["Files"] } as unknown as DataTransfer)).toBe(true);
+    expect(dragHasOsFiles({ types: ["text/plain"] } as unknown as DataTransfer)).toBe(false);
     expect(dragHasOsFiles(null)).toBe(false);
   });
 

@@ -5,7 +5,7 @@ import type { ChatTab, EditorTab } from "../types/panel";
 import { createDefaultLayout, createEmptyLayout } from "../utils/editorLayoutOps";
 
 const api = {
-  save_editor_workspace: vi.fn(async () => {}),
+  save_editor_workspace: vi.fn(async (_workspace: { openTabs: EditorTab[]; origin?: string }) => {}),
   get_editor_workspace: vi.fn(),
   stat_project_file: vi.fn(async (path: string) => ({ path, mtime_ns: 1, size: 1, exists: true })),
   read_project_file: vi.fn(),

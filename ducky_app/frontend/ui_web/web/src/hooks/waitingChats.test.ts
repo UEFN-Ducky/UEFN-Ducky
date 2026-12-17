@@ -79,7 +79,7 @@ describe("chats waiting on the user", () => {
 
     // Answered in this window.
     const ask = listAskUserSessions()[0];
-    act(() => settleAskUser({ ok: true, answers: { q: { selected: ["a"], text: "", skipped: false } } }, ask.id));
+    act(() => settleAskUser({ ok: true, answers: { q: { selected: ["a"], text: "", skipped: false } }, skipped_all: false }, ask.id));
     expect(isChatWaiting("c1")).toBe(false);
 
     // Answered in another window: the backend's decided event.
@@ -129,7 +129,7 @@ describe("chats waiting on the user", () => {
       expect(stub7.result.current).toBe(before);
 
       const ask = listAskUserSessions()[0];
-      act(() => settleAskUser({ ok: true, answers: { q: { selected: ["a"], text: "", skipped: false } } }, ask.id));
+      act(() => settleAskUser({ ok: true, answers: { q: { selected: ["a"], text: "", skipped: false } }, skipped_all: false }, ask.id));
       expect(stub7.result.current).toBeNull();
       expect(hub.result.current).toBeNull();
     } finally {

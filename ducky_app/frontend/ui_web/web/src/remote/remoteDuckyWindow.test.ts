@@ -29,7 +29,7 @@ describe("a window showing another of your UEFN Duckies", () => {
 
   it("never gets this Ducky's JS bridge, even when pywebview assigns one later", () => {
     hideDesktopBridge();
-    (window as Window & { pywebview?: unknown }).pywebview = { api: {} };
+    (window as unknown as { pywebview?: unknown }).pywebview = { api: {} };
     expect((window as Window & { pywebview?: unknown }).pywebview).toBeUndefined();
   });
 });

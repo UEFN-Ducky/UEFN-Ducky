@@ -53,8 +53,10 @@ function withEntries(entries: Partial<ChangesetRunDto["entries"][number]>[], ext
   } as ChangesetRunDto;
 }
 
-function editorEntry(over: Record<string, unknown> = {}, editor: Record<string, unknown> = {}) {
-  return {
+type Entry = Partial<ChangesetRunDto["entries"][number]>;
+
+function editorEntry(over: Record<string, unknown> = {}, editor: Record<string, unknown> = {}): Entry {
+  return <Entry>{
     path: "uefn://actor/AAA/transform",
     op: "editor" as const,
     tool: "set_actor_transform",

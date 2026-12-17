@@ -2535,6 +2535,9 @@ export interface AgentEvent {
   kind?: string;
   lane?: string[];
   leader_conv_id?: string;
+  /** terminal_approval: a team member's card also shows in its lead's chat, naming the member. */
+  lead_conv_id?: string;
+  asked_by?: string;
   /** files_reverted: project paths restored. */
   paths?: string[];
   /** lane_changed */

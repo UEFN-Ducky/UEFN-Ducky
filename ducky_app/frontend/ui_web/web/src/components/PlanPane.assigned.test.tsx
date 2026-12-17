@@ -22,6 +22,7 @@ vi.mock("./ducky/DuckyProfileModal", () => ({ DuckyProfileModal: () => null }));
 import { PlanPane } from "./PlanPane";
 import { pushLocalAgentEvent } from "../hooks/useAgentEventBus";
 import { registerOpenChatReference } from "../navigation/openChatReference";
+import type { ChatPlan } from "../types/panel";
 
 const assigned = {
   id: "p1",
@@ -40,7 +41,7 @@ const assigned = {
     },
   ],
   assigned_from: { chat_id: "coord", node_id: "a", plan_title: "Repair modes", assignee: "group-a" },
-};
+} as unknown as ChatPlan;
 
 afterEach(() => {
   cleanup();
@@ -107,7 +108,7 @@ describe("PlanPane for a team member", () => {
     await waitFor(() => expect(screen.getAllByText("Full plan")).toHaveLength(2));
     api.get_plan.mockClear();
     api.get_plan.mockResolvedValue({ ok: true, plan: {
-      ...assigned, nodes: [{ ...assigned.nodes[0], content: "Canonical changed step" }],
+      ...assigned, nodes: [{ ...assigned.nodes![0], content: "Canonical changed step" }],
     } });
     act(() => pushLocalAgentEvent({ type: "plan_updated", conv_id: "coord" }));
     await waitFor(() => {

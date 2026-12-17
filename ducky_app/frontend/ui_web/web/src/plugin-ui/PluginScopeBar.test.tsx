@@ -225,7 +225,7 @@ describe("plugin scope bar", () => {
       members: [{ name: "You", device: "me", me: true }] };
     const live = (on: boolean, groups: Record<string, unknown>[] = [], peers: Record<string, unknown>[] = []) =>
       sharedStatus({ live: { supported: true, on, room: on ? "h:me" : "", state: on ? "live" : "off", peers, groups } });
-    const followBar = (followed: ReturnType<typeof vi.fn>) =>
+    const followBar = (followed: (device: string, leading: boolean, older: string[]) => void) =>
       render(
         <ConfirmModalProvider>
           <PluginScopeBar pluginId="brainrot-tcg" onScopeChanged={() => {}} onFollow={followed} />

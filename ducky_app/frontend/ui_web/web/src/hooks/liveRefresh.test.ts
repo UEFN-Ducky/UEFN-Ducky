@@ -28,7 +28,7 @@ afterEach(() => vi.useRealTimers());
 describe("subscribeLiveRefresh", () => {
   it("100 events in a second refetch once, 1.5 s after the last", () => {
     const refresh = vi.fn();
-    const stop = subscribeLiveRefresh((e) => e.type === "changeset_row", refresh);
+    const stop = subscribeLiveRefresh((e) => (e.type as string) === "changeset_row", refresh);
     for (let i = 0; i < 100; i++) {
       emit("changeset_row");
       emit("tool_done"); // not accepted: never schedules

@@ -71,7 +71,7 @@ describe("boot splash", () => {
   });
 
   it("goes with no fade in the native launcher (its first data came from the start-up cache)", async () => {
-    (window as Window & { pywebview?: unknown }).pywebview = { native: true };
+    (window as unknown as { pywebview?: unknown }).pywebview = { native: true };
     try {
       dismissBootSplashAfterPaint();
       await vi.advanceTimersByTimeAsync(1);
