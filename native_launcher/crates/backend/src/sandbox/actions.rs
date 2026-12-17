@@ -133,13 +133,16 @@ pub fn remove_container(
 /// container uses (any chat, stopped too) or one listed more than once is never removed,
 /// force or not; `force` only lets Ducky's own `ducky-box` image go.
 pub fn image_remove(inv: &Inventory, engine: Option<&dyn Engine>, owner: &OwnerKey, _click: &LocalClick, id: &str, force: bool, op: &OperationKey) -> Value {
-    let listed = |rows: &[super::inventory::Row]| rows.iter().any(|r| r.id == id || r.name == id);
+    // A run or build answers `sha256:<hex>`; the engine lists the bare hex.
+    let wanted = id.strip_prefix("sha256:").unwrap_or(id);
+    let is = |r: &&super::inventory::Row| r.id.strip_prefix("sha256:").unwrap_or(&r.id) == wanted || r.name == id;
+    let listed = |rows: &[super::inventory::Row]| rows.iter().any(|r| is(&r));
     let mut images = inv.snapshot("image").map(|s| s.rows).unwrap_or_default();
     if !listed(&images) {
         // A run or pull since the last listing: look once more before saying no.
         images = inv.refresh("image").map(|s| s.rows).unwrap_or(images);
     }
-    let Some(image) = images.iter().find(|r| r.id == id || r.name == id) else {
+    let Some(image) = images.iter().find(is) else {
         return fail("not_found", "Ducky doesn't list that image: refresh the Images page.");
     };
     if images.iter().filter(|r| r.id == image.id).count() > 1 {
@@ -363,7 +366,8 @@ mod tests {
         let pulled = r#"[{"Id":"a7","Names":["docker.io/library/alpine:latest"],"Size":8000000,"Labels":{}}]"#;
         *probe.rows.lock().unwrap() = parse_images(pulled).unwrap();
         let engine = rec("chat-a");
-        let out = image_remove(&inv, Some(&engine), &OwnerKey::new("chat-a", "box"), &click(), "a7", false, &op());
+        // Asked by the id a run answered (`sha256:` + the hex the engine lists).
+        let out = image_remove(&inv, Some(&engine), &OwnerKey::new("chat-a", "box"), &click(), "sha256:a7", false, &op());
         assert_eq!(out["ok"], true, "{out}");
         assert_eq!(*engine.jobs.lock().unwrap(), ["podman rmi a7"]);
     }
