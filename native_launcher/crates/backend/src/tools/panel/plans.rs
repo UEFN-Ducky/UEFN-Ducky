@@ -83,6 +83,29 @@ fn context(who: &Value) -> String {
     s(&who["conv_id"]).trim().to_string()
 }
 
+/// The whole-plan tools change only the calling chat's own plan: another chat's plan changes
+/// step by step (`ducky_plan_*_node`), where its section, evidence and `after` rules hold. The
+/// person (no calling chat) may. A member once could finish its lead's whole plan in one call.
+fn other_chats_plan(cid: &str, caller: &str) -> Option<String> {
+    (!caller.is_empty() && caller != cid).then(|| format!(
+        "This chat ({caller}) can't rewrite chat {cid}'s plan with this tool. Change its steps with \
+         ducky_plan_add_node / ducky_plan_update_node (your own steps' rules apply there), or ask that chat."
+    ))
+}
+
+/// `ducky_create_plan` over a plan that is still open: it would throw away every status and
+/// note. The person may; a chat updates its plan instead (or closes it first).
+fn create_refusal(existing: Option<&Doc>, cid: &str, caller: &str) -> Option<String> {
+    let status = existing?.get("status").map(s).unwrap_or_default();
+    if matches!(status.as_str(), "archived" | "finished" | "completed") || caller.is_empty() {
+        return None;
+    }
+    other_chats_plan(cid, caller).or_else(|| Some(format!(
+        "Chat {cid} already has an open plan. Change it with ducky_update_plan (nodes=… replaces its steps) \
+         or the ducky_plan_*_node tools; close it first (ducky_update_plan status=\"finished\") to start a new one."
+    )))
+}
+
 /// `_project_root`: the selected project in Settings.
 pub(super) async fn project_root(api: &Api) -> String {
     match crate::api::settings::load(api).await {
@@ -479,6 +502,11 @@ async fn ducky_create_plan(args: Value, who: Value) -> Value {
     if title.is_empty() {
         title = "Plan".into();
     }
+    let root = project_root(api).await;
+    let existing = store::load_plan(api, &cid, &root).await.ok().flatten();
+    if let Some(err) = create_refusal(existing.as_ref(), &cid, &context(&who)) {
+        return reply(&args, &json!({"ok": false, "error": err}));
+    }
     let new = store::NewPlan {
         title,
         overview,
@@ -487,7 +515,6 @@ async fn ducky_create_plan(args: Value, who: Value) -> Value {
         todos: list_arg(&args, "todos"),
         template_id: None,
     };
-    let root = project_root(api).await;
     let plan = match store::create_plan(api, &cid, new, &root, true).await {
         Ok(plan) => plan,
         Err(err) => return reply(&args, &json!({"ok": false, "error": err})),
@@ -513,6 +540,9 @@ async fn ducky_update_plan(args: Value, who: Value) -> Value {
     let cid = plan_chat(&args, &who);
     if cid.is_empty() {
         return reply(&args, &json!({"ok": false, "error": NO_CHAT}));
+    }
+    if let Some(err) = other_chats_plan(&cid, &context(&who)) {
+        return reply(&args, &json!({"ok": false, "error": err}));
     }
     let nodes = list_arg(&args, "nodes");
     let edit = rules::PlanEdit {
@@ -644,6 +674,24 @@ mod tests {
         for id in ["sec", "a", "gone"] {
             assert_eq!(rt.block_on(super::tick_gate(&plan, id, &json!({}), "")), Ok(()));
         }
+    }
+
+    #[test]
+    fn only_a_plans_own_chat_or_the_person_rewrites_it() {
+        assert!(super::other_chats_plan("lead", "member").is_some(), "a member can't rewrite its lead's plan");
+        assert!(super::other_chats_plan("lead", "lead").is_none(), "the plan's own chat may");
+        assert!(super::other_chats_plan("lead", "").is_none(), "the person may");
+    }
+
+    #[test]
+    fn create_never_replaces_an_open_plan() {
+        let open = json!({"status": "open"}).as_object().cloned().unwrap();
+        let done = json!({"status": "finished"}).as_object().cloned().unwrap();
+        assert!(super::create_refusal(None, "c", "other").is_none(), "no plan yet: a swarm may make its lead's");
+        assert!(super::create_refusal(Some(&open), "c", "c").unwrap().contains("already has an open plan"));
+        assert!(super::create_refusal(Some(&open), "c", "other").unwrap().contains("can't rewrite"));
+        assert!(super::create_refusal(Some(&done), "c", "c").is_none(), "a finished plan may be replaced");
+        assert!(super::create_refusal(Some(&open), "c", "").is_none(), "the person may");
     }
 
     #[test]

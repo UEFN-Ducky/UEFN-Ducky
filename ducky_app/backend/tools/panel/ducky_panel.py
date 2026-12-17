@@ -2421,6 +2421,31 @@ def _resolve_plan_chat_id(chat_id: str = "") -> str:
     return (os.environ.get("DUCKY_CONV_ID") or "").strip()
 
 
+def _calling_chat() -> str:
+    """The chat whose turn runs this call; "" for the person (no calling chat)."""
+    from backend.workspace import identity as run_identity
+
+    ctx = run_identity.current()
+    return str(getattr(ctx, "conv_id", "") or "").strip() if ctx is not None else ""
+
+
+def _other_chats_plan(cid: str, caller: str) -> str:
+    """The whole-plan tools change only the calling chat's own plan (Rust ``other_chats_plan``)."""
+    if not caller or caller == cid:
+        return ""
+    return (f"This chat ({caller}) can't rewrite chat {cid}'s plan with this tool. Change its steps with "
+            "ducky_plan_add_node / ducky_plan_update_node (your own steps' rules apply there), or ask that chat.")
+
+
+def _create_refusal(existing: dict[str, Any] | None, cid: str, caller: str) -> str:
+    """``ducky_create_plan`` never throws away an open plan (Rust ``create_refusal``)."""
+    if existing is None or not caller or str(existing.get("status") or "") in ("archived", "finished", "completed"):
+        return ""
+    return _other_chats_plan(cid, caller) or (
+        f"Chat {cid} already has an open plan. Change it with ducky_update_plan (nodes=… replaces its steps) "
+        'or the ducky_plan_*_node tools; close it first (ducky_update_plan status="finished") to start a new one.')
+
+
 def _plan_head(plan: dict[str, Any], full: bool) -> dict[str, Any]:
     """A plan in a tool reply: the whole plan only on ``full``. Nov 5 2026: a 50-step plan echoed
     78k chars back on every update, too big for the agent to read."""
@@ -2488,11 +2513,16 @@ def ducky_create_plan(
     not woken until they finish. A member blocked by a teammate's work: the lead adds
     the fix as a step for that teammate and sets the blocked step's ``after`` to it.
     """
-    from backend.agent.coding_agents.plans import create_plan, outline_numbers, push_plan_updated, todo_progress
+    from backend.agent.coding_agents.plans import create_plan, load_plan, outline_numbers, push_plan_updated, todo_progress
 
     cid = _resolve_plan_chat_id(chat_id)
     if not cid:
         return tool_json({"ok": False, "error": "chat_id required (no active conversation)"}, pretty=pretty)
+    caller = _calling_chat()
+    # The person (no calling chat) may replace a plan: nothing to read then.
+    refused = _create_refusal(load_plan(cid, _project_root()), cid, caller) if caller else ""
+    if refused:
+        return tool_json({"ok": False, "error": refused}, pretty=pretty)
     # Oct 17 2026: a lead sent overview without title twice and got a validation error each time.
     title = (title or "").strip() or (" ".join((overview or "").split())[:80].rstrip(" .,;:") or "Plan")
     try:
@@ -2571,6 +2601,9 @@ def ducky_update_plan(
     cid = _resolve_plan_chat_id(chat_id)
     if not cid:
         return tool_json({"ok": False, "error": "chat_id required (no active conversation)"}, pretty=pretty)
+    refused = _other_chats_plan(cid, _calling_chat())
+    if refused:
+        return tool_json({"ok": False, "error": refused}, pretty=pretty)
     fields: dict[str, Any] = dict(
         title=title if title else None,
         overview=overview if overview else None,
