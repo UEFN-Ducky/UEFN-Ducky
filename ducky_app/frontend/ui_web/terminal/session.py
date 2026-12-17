@@ -854,6 +854,20 @@ class TerminalSession:
         with self._busy_lock:
             return self._busy
 
+    def try_set_busy(self) -> bool:
+        """Claim the session for one waited command: check and set under one lock, so two
+        approved commands can't both pass a separate is_busy() and type over each other."""
+        with self._busy_lock:
+            if self._busy:
+                return False
+            self._busy = True
+        if self._on_busy:
+            try:
+                self._on_busy(True)
+            except Exception:
+                pass
+        return True
+
     def set_busy(self, busy: bool) -> None:
         with self._busy_lock:
             changed = self._busy != busy
@@ -1052,10 +1066,18 @@ class TerminalSession:
         background: bool = False,
         timeout_s: float = 300.0,
     ) -> dict[str, Any]:
-        if self.is_busy() and not background:
-            return {"ok": False, "error": "session busy", "hint": "Wait for the current command or open another terminal."}
+        busy = {"ok": False, "error": "session busy", "hint": "Wait for the current command or open another terminal."}
+        # A background command into a busy session would be typed into the running program's
+        # stdin (a git credential prompt, a y/N): refused like a waited one.
+        if background:
+            if self.is_busy():
+                return busy
+        elif not self.try_set_busy():
+            return busy
         left = self.left_running()
         if left:
+            if not background:
+                self.set_busy(False)
             # Typing on would answer whatever it waits on (a prompt, an editor), not run a command.
             return {
                 "ok": False,

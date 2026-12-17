@@ -194,68 +194,71 @@ class TerminalManager:
                 }
         closed = self._make_room(conv_id) if conv_id else []
         entry: _SessionEntry | None = None
+        # The slow parts (the socket bridge, the shell's start) run outside the manager lock:
+        # under it every get_session waited behind a slow shell start (up to seconds).
+        session = TerminalSession(
+            shell=shell_norm,
+            cwd=workdir,
+            title=title,
+            hidden=hidden,
+            spawn_argv=argv,
+            env_extra=extra,
+            agent=bool(conv_id or from_agent),
+        )  # type: ignore[arg-type]
+        pacer = OutputPacer(
+            lambda data: bridge.push_output(data),
+            lambda status: bridge.push_status(status),
+            replay=lambda s=session: s.read_output_tail(_OUTPUT_RING_CHARS),
+        )
+        bridge = TerminalBridge(
+            on_input=lambda data, s=session: self._user_write(s.id, data),
+            on_resize=lambda c, r, s=session: s.resize(c, r),
+            # A tab shown again gets its whole kept history back, not just the last screen.
+            get_replay=lambda s=session: s.read_output_tail(_OUTPUT_RING_CHARS),
+            on_attach=pacer.drop_pending,
+            get_status=lambda s=session: self._session_status(s),
+        )
+        bridge.start()
+        session.port = bridge.port
+        session.ws_url = bridge.ws_url
+        pacer.set_visible(self._is_shown(session.id))
+
+        def on_output(text: str, p=pacer) -> None:
+            p.push(text)
+
+        def on_exit(code: int, b=bridge, p=pacer) -> None:
+            p.flush()
+            b.push_exit(code)
+
+        session._on_output = on_output  # type: ignore[attr-defined]
+        session._on_exit = on_exit  # type: ignore[attr-defined]
+        session._on_busy = lambda busy, sid=session.id: self._busy_changed(sid, busy)  # type: ignore[attr-defined]
+        shell_fallback = swapped
+        if self._host_baseline is None:
+            # ponytail: two first spawns may both take it; the same snapshot either way.
+            self._host_baseline = console_hosts(_process_snapshot)
+        try:
+            session.spawn()
+        except Exception as exc:
+            if argv:
+                bridge.stop()
+                return {"ok": False, "error": str(exc)}
+            if shell_norm == "bash":
+                session.shell = "powershell"
+                shell_norm = "powershell"
+                shell_fallback = True
+                try:
+                    session.spawn()
+                except Exception as exc2:
+                    bridge.stop()
+                    return {"ok": False, "error": str(exc2), "hint": f"bash failed ({exc}); powershell also failed"}
+            else:
+                bridge.stop()
+                return {"ok": False, "error": str(exc)}
+        session.owner = _chat_title(conv_id)
+        entry = _SessionEntry(session=session, bridge=bridge, reuse_key=reuse_key, chat=conv_id, pacer=pacer)
+        entry.run_owned = bool(from_agent and not conv_id)
         with self._lock:
-            session = TerminalSession(
-                shell=shell_norm,
-                cwd=workdir,
-                title=title,
-                hidden=hidden,
-                spawn_argv=argv,
-                env_extra=extra,
-                agent=bool(conv_id or from_agent),
-            )  # type: ignore[arg-type]
-            pacer = OutputPacer(
-                lambda data: bridge.push_output(data),
-                lambda status: bridge.push_status(status),
-                replay=lambda s=session: s.read_output_tail(_OUTPUT_RING_CHARS),
-            )
-            bridge = TerminalBridge(
-                on_input=lambda data, s=session: self._user_write(s.id, data),
-                on_resize=lambda c, r, s=session: s.resize(c, r),
-                # A tab shown again gets its whole kept history back, not just the last screen.
-                get_replay=lambda s=session: s.read_output_tail(_OUTPUT_RING_CHARS),
-                on_attach=pacer.drop_pending,
-                get_status=lambda s=session: self._session_status(s),
-            )
-            bridge.start()
-            session.port = bridge.port
-            session.ws_url = bridge.ws_url
-            pacer.set_visible(self._is_shown(session.id))
-
-            def on_output(text: str, p=pacer) -> None:
-                p.push(text)
-
-            def on_exit(code: int, b=bridge, p=pacer) -> None:
-                p.flush()
-                b.push_exit(code)
-
-            session._on_output = on_output  # type: ignore[attr-defined]
-            session._on_exit = on_exit  # type: ignore[attr-defined]
-            session._on_busy = lambda busy, sid=session.id: self._busy_changed(sid, busy)  # type: ignore[attr-defined]
-            shell_fallback = swapped
-            if self._host_baseline is None:
-                self._host_baseline = console_hosts(_process_snapshot)
-            try:
-                session.spawn()
-            except Exception as exc:
-                if argv:
-                    bridge.stop()
-                    return {"ok": False, "error": str(exc)}
-                if shell_norm == "bash":
-                    session.shell = "powershell"
-                    shell_norm = "powershell"
-                    shell_fallback = True
-                    try:
-                        session.spawn()
-                    except Exception as exc2:
-                        bridge.stop()
-                        return {"ok": False, "error": str(exc2), "hint": f"bash failed ({exc}); powershell also failed"}
-                else:
-                    bridge.stop()
-                    return {"ok": False, "error": str(exc)}
-            session.owner = _chat_title(conv_id)
-            entry = _SessionEntry(session=session, bridge=bridge, reuse_key=reuse_key, chat=conv_id, pacer=pacer)
-            entry.run_owned = bool(from_agent and not conv_id)
             self._sessions[session.id] = entry
 
         result = {
@@ -702,7 +705,8 @@ class TerminalManager:
         session = self.get_session(session_id)
         if not session:
             return {"ok": False, "fail": "not_found", "error": "session not found"}
-        if session.is_busy() and not background:
+        # Background too: its text would go to whatever the running command is waiting on.
+        if session.is_busy():
             return {
                 "ok": False,
                 "fail": "busy",
