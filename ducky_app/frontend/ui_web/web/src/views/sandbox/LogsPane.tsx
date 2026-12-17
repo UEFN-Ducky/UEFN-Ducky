@@ -9,7 +9,7 @@ export const MAX_LOG_LINES = 5000;
 export const LOG_POLL_MS = 1000;
 export const LOG_RESTARTED_TEXT = "log started over";
 
-export type LogsRowKind = "app" | "container" | "stack";
+export type LogsRowKind = "app" | "container" | "service" | "stack";
 
 /** One `sandbox_logs` ask. First ask: `offset: -1` (the end). Later: `next`, or `since` (last line's `at`). */
 export interface LogsRequest {

@@ -148,6 +148,17 @@ it("renders a service row (sandbox_rows' kind for a created container) and an un
   expect(screen.queryByText(/App hit an error/)).toBeNull();
 });
 
+it("a service row's Logs tab shows its log, never 'A service has no logs'", async () => {
+  api.sandbox_rows.mockResolvedValue({ ok: true, generation: 7, next_cursor: null, items: [
+    fixtureRow({ id: "svc-web", kind: "service", name: "ducky-c1-uiweb-1", conv_id: "c1", image: "nginx", ports: [8080] }),
+  ] });
+  api.sandbox_logs.mockResolvedValue({ ok: true, generation: 7, items: [{ at: 5, stream: "stderr", text: "[notice] 1#1: signal 29 (SIGIO) received" }], next_cursor: null });
+  render(<SandboxView route={{ tab: "sandboxes", view: "rows", row_id: "svc-web", pane: "logs" }} />);
+  expect(await screen.findByText(/signal 29 \(SIGIO\) received/)).toBeTruthy();
+  expect(api.sandbox_logs).toHaveBeenCalledWith("svc-web", "", 500);
+  expect(screen.queryByText(/has no logs/)).toBeNull();
+});
+
 it("stops an app and a stack with their own methods", async () => {
   render(<SandboxView />);
   fireEvent.click(await screen.findByRole("button", { name: "Stop ducky-ui-dev" }));

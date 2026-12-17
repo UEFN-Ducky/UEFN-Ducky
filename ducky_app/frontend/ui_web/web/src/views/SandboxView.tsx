@@ -731,7 +731,8 @@ const EngineBar = lazy(() => import("./sandbox/EngineBar"));
 const ActivityPane = lazy(() => import("./sandbox/ActivityPane"));
 const LimitsPopover = lazy(() => import("./sandbox/LimitsPopover").then((m) => ({ default: m.LimitsPopover })));
 
-const LOG_KINDS = new Set<SandboxRowKind>(["app", "container", "stack"]);
+// Ducky's own containers are `service` rows: without it the menu offered Logs the pane refused.
+const LOG_KINDS = new Set<SandboxRowKind>(["app", "container", "service", "stack"]);
 
 // ── OS picker (OS14): run a sandbox as a Linux distribution instead of this PC's own OS ──
 
