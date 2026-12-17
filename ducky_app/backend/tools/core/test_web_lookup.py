@@ -51,6 +51,18 @@ def test_reject_private_and_file_urls():
     assert web.reject_url("https://example.com/", _public_resolve) is None
 
 
+def test_tailnet_and_wrapped_private_addresses_are_refused():
+    def to(addr: str):
+        return lambda *a: [(0, 0, 0, "", (addr, 80))]
+
+    assert web.reject_url("http://x/", to("100.100.1.1")) == "blocked address"  # CGNAT / Tailscale
+    assert web.reject_url("http://x/", to("192.0.0.8")) == "blocked address"
+    assert web.reject_url("http://x/", to("2002:a00:1::")) == "blocked address"  # 6to4 around 10.0.0.1
+    assert web.reject_url("http://x/", to("64:ff9b::a00:1")) == "blocked address"  # NAT64 around 10.0.0.1
+    assert web.reject_url("http://x/", to("64:ff9b::808:808")) is None  # NAT64 around 8.8.8.8
+    assert web.reject_url("http://x/", to("8.8.8.8")) is None
+
+
 def test_redirect_to_private_drops_body():
     web.begin_web_turn()
     calls: list[str] = []

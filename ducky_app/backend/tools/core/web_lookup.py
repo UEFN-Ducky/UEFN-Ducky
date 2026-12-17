@@ -177,17 +177,21 @@ def fence_web_text(text: str) -> str:
     )
 
 
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+
+
 def _blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-    return bool(
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_reserved
-        or ip.is_unspecified
-    )
+    """Only public internet addresses may be fetched. An IPv6 address that carries an IPv4
+    one (mapped, 6to4, NAT64) is judged by the IPv4 inside; ``is_global`` also leaves out
+    CGNAT 100.64.0.0/10, where every Tailscale node lives."""
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif ip.sixtofour is not None:
+            ip = ip.sixtofour
+        elif ip in _NAT64:
+            ip = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+    return not ip.is_global or ip.is_multicast
 
 
 def reject_url(url: str, resolve: ResolveFn | None = None) -> str | None:
