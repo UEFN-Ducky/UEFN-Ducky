@@ -210,12 +210,18 @@ fn stage_name(from: &str) -> String {
 /// Splits builder output into stages and steps. Lines before the first step are dropped;
 /// a builder that prints no `STEP` lines gives no stages (the history says so).
 pub fn parse_stages(output: &str) -> Vec<Stage> {
-    let (mut stages, mut current) = (Vec::<Stage>::new(), None::<String>);
+    let (mut stages, mut current, mut ours) = (Vec::<Stage>::new(), None::<String>, false);
     for raw in output.lines() {
         let line = clean(raw.trim_end());
         if let Some(found) = STEP.captures(&line) {
             let index = found.get(1).map_or("1", |m| m.as_str()).to_string();
             let text = found[2].to_string();
+            // The `--label ducky.token=…` Ducky adds is a step of its own, new on every build:
+            // not the Dockerfile's, so it never counts (the same inputs would never read cached).
+            ours = text.starts_with("LABEL") && text.contains(TOKEN_LABEL);
+            if ours {
+                continue;
+            }
             if current.as_deref() != Some(index.as_str()) {
                 current = Some(index);
                 stages.push(Stage { name: stage_name(&text), ..Default::default() });
@@ -224,7 +230,7 @@ pub fn parse_stages(output: &str) -> Vec<Stage> {
             continue;
         }
         let Some(stage) = stages.last_mut() else { continue };
-        if let Some(step) = stage.steps.last_mut() {
+        if let Some(step) = stage.steps.last_mut().filter(|_| !ours) {
             if CACHED.is_match(&line) {
                 step.cached = Some(true);
             } else if LAYER.is_match(&line) && step.cached.is_none() {
@@ -784,6 +790,14 @@ mod tests {
         assert!(stages[0].log.contains("Compiling app"));
         let arg = clean("--build-arg NPM_TOKEN=abc123 x");
         assert!(arg.starts_with("--build-arg NPM_TOKEN=") && !arg.contains("abc123"), "{arg}");
+    }
+
+    #[test]
+    fn the_token_label_ducky_adds_is_never_a_built_step() {
+        let out = "STEP 1/3: FROM alpine\nSTEP 2/3: COPY input.txt /app/input.txt\n--> Using cache 5f78a7bf\n--> 5f78a7bf\nSTEP 3/3: LABEL \"ducky.token\"=\"[redacted]\"\nCOMMIT ducky-b2e65e88/staging-2\n--> 46c2b9d4\n";
+        let stages = parse_stages(out);
+        assert_eq!(stages[0].steps.len(), 2, "{:?}", stages[0].steps);
+        assert_eq!(stages[0].cache(), (1, 0, 1), "the same inputs read as cached: nothing built");
     }
 
     #[test]
