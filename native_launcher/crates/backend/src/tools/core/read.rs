@@ -20,6 +20,93 @@ pub const READ_LINE_CAP: i64 = 2000;
 pub const READ_CHAR_CAP: usize = 200_000;
 /// A multi-file read answers inline up to this much text, else it spills.
 pub const INLINE_RESULT_CHARS: usize = 30_000;
+/// A file above this is never read whole (a 2 GB `.pak` was, then copied twice more): only a
+/// line range, streamed ([`big_part`]).
+pub const READ_WHOLE_BYTES: u64 = 20 * 1024 * 1024;
+
+/// The file's size when it is over [`READ_WHOLE_BYTES`].
+#[allow(clippy::disallowed_methods)] // only ever called inside spawn_blocking
+fn too_big(full: &Path) -> Option<u64> {
+    std::fs::metadata(full).ok().map(|m| m.len()).filter(|n| *n > READ_WHOLE_BYTES)
+}
+
+/// Lines `start..=end` of a file too big to read whole, read in 1 MB pieces: only the lines
+/// asked for are kept (at most [`READ_CHAR_CAP`]), so a huge one-line binary costs no memory.
+/// Without a range it says how to read a part.
+#[allow(clippy::disallowed_methods)] // only ever called inside spawn_blocking
+fn big_part(full: &Path, size: u64, start: i64, end: i64, numbers: bool) -> Result<Map<String, Value>, String> {
+    use std::io::BufRead;
+    if start <= 0 && end <= 0 {
+        return Err(format!(
+            "This file is {} MB, too big to read whole. Read part of it with start_line and end_line (for example start_line=1, end_line=200), or find the lines with workspace_search.",
+            size / (1024 * 1024)
+        ));
+    }
+    let first = start.max(1);
+    let last = if end <= 0 { first + READ_LINE_CAP - 1 } else { end };
+    let file = std::fs::File::open(full).map_err(|e| e.to_string())?;
+    let mut reader = std::io::BufReader::with_capacity(1 << 20, file);
+    let (mut n, mut chosen, mut line, mut kept, mut open, mut cut) = (1i64, Vec::<String>::new(), Vec::<u8>::new(), 0usize, false, false);
+    let wanted = |n: i64| n >= first && n <= last;
+    loop {
+        let chunk = reader.fill_buf().map_err(|e| e.to_string())?;
+        if chunk.is_empty() {
+            break;
+        }
+        let used = chunk.len();
+        for piece in chunk.split_inclusive(|b| *b == b'\n') {
+            let ends = piece.last() == Some(&b'\n');
+            open = !ends;
+            if wanted(n) && !cut {
+                let body = if ends { &piece[..piece.len() - 1] } else { piece };
+                let room = READ_CHAR_CAP.saturating_sub(kept + line.len());
+                line.extend_from_slice(&body[..body.len().min(room)]);
+            }
+            if ends {
+                if wanted(n) && !cut {
+                    let text = String::from_utf8_lossy(&line).trim_end_matches('\r').to_string();
+                    kept += text.len() + 1;
+                    chosen.push(text);
+                    cut = kept >= READ_CHAR_CAP;
+                }
+                line.clear();
+                n += 1;
+            }
+        }
+        reader.consume(used);
+    }
+    let total = if open { n } else { n - 1 };
+    if open && wanted(n) && !cut {
+        chosen.push(String::from_utf8_lossy(&line).trim_end_matches('\r').to_string());
+    }
+    let shown_last = first + chosen.len() as i64 - 1;
+    let body = if numbers {
+        let width = shown_last.max(1).to_string().len();
+        chosen.iter().zip(first..).map(|(l, n)| format!("{n:>width$}| {l}")).collect::<Vec<_>>().join("\n")
+    } else {
+        chosen.join("\n")
+    };
+    let mut out = Map::new();
+    out.insert("content".into(), json!(body));
+    out.insert("total_lines".into(), json!(total));
+    out.insert("start_line".into(), json!(first));
+    out.insert("end_line".into(), json!(shown_last.max(first - 1)));
+    if shown_last < last.min(total) {
+        out.insert("more".into(), json!(format!("Lines {}-{} not shown: read them with start_line={}.", shown_last + 1, last.min(total), shown_last + 1)));
+    }
+    Ok(out)
+}
+
+/// `start..=end` of `full` as the result dict: [`read_lines`] of the text, or [`big_part`]
+/// for a file too big to read whole. `note` gets the whole text when it was read.
+fn file_part(full: &Path, start: i64, end: i64, numbers: bool, note: &dyn Fn(&str)) -> Result<Map<String, Value>, String> {
+    if let Some(size) = too_big(full) {
+        return big_part(full, size, start, end, numbers);
+    }
+    let text = read_text(full).map_err(|e| e.to_string())?;
+    note(&text);
+    Ok(read_lines(&text, start, end, numbers))
+}
 
 /// Python's text-mode read: UTF-8 with replacement, universal newlines.
 #[allow(clippy::disallowed_methods)] // only ever called inside spawn_blocking
@@ -160,17 +247,16 @@ fn read_one(access: &Access, args: &Value, note: &dyn Fn(&str, &str)) -> Result<
         if !attached.is_file() {
             return Err(format!("Not a file: {display}"));
         }
-        let part = read_lines(&read_text(&attached).map_err(|e| e.to_string())?, start, end, numbers);
+        let part = file_part(&attached, start, end, numbers, &|_| {})?;
         return Ok(shown(&display, &attached, part));
     }
     let full = access.resolve(&rel_in)?;
     if !full.is_file() {
         return Err(not_a_file(access, &full));
     }
-    let text = read_text(&full).map_err(|e| e.to_string())?;
     let rel = rel_in.replace('\\', "/");
-    note(rel.trim(), &text);
-    Ok(shown(&rel, &full, read_lines(&text, start, end, numbers)))
+    let part = file_part(&full, start, end, numbers, &|text| note(rel.trim(), text))?;
+    Ok(shown(&rel, &full, part))
 }
 
 pub async fn workspace_read_file(args: Value, identity: Value) -> Value {
@@ -228,10 +314,10 @@ fn read_many(access: &Access, args: &Value) -> Result<String, String> {
     let mut files: Vec<Map<String, Value>> = Vec::new();
     for path in paths.iter().take(20) {
         let mut row = Map::new();
-        match require_file(access, path).and_then(|full| read_text(&full).map(|text| (full, text)).map_err(|e| e.to_string())) {
-            Ok((full, text)) => {
+        match require_file(access, path).and_then(|full| file_part(&full, start, end, numbers, &|_| {}).map(|part| (full, part))) {
+            Ok((full, part)) => {
                 row.insert("path".into(), json!(access.shown(&full)));
-                row.extend(read_lines(&text, start, end, numbers));
+                row.extend(part);
             }
             Err(err) => {
                 row.insert("path".into(), json!(path));
@@ -304,6 +390,35 @@ mod tests {
         assert_eq!(part["end_line"], 2000);
         assert_eq!(part["more"], "Lines 2001-2005 not shown: read them with start_line=2001.");
         assert!(format_read("f", &part).ends_with("2000\n[Lines 2001-2005 not shown: read them with start_line=2001.]"));
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_file_too_big_to_read_whole_gives_a_hint_or_only_its_range() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("ducky-big-read-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.log");
+        let mut file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+        let mut n = 0u64;
+        while n * 16 <= super::READ_WHOLE_BYTES {
+            n += 1;
+            write!(file, "line {n:010}\r\n").unwrap(); // 17 bytes a line
+        }
+        drop(file);
+        let size = super::too_big(&path).expect("over the whole-read limit");
+        let err = super::file_part(&path, 0, 0, false, &|_| panic!("a whole read")).unwrap_err();
+        assert!(err.contains("too big to read whole") && err.contains("start_line"), "{err}");
+        let part = super::big_part(&path, size, 3, 4, true).unwrap();
+        assert_eq!(part["content"], "3| line 0000000003\n4| line 0000000004");
+        assert_eq!((part["start_line"].as_i64(), part["end_line"].as_i64(), part["total_lines"].as_u64()), (Some(3), Some(4), Some(n)));
+        // One line bigger than the limit (a binary with no newline): only READ_CHAR_CAP of it is kept.
+        let blob = dir.join("blob.pak");
+        std::fs::write(&blob, vec![b'x'; super::READ_WHOLE_BYTES as usize + 10]).unwrap();
+        let part = super::big_part(&blob, super::READ_WHOLE_BYTES + 10, 1, 1, false).unwrap();
+        assert_eq!(part["content"].as_str().unwrap().len(), super::READ_CHAR_CAP);
+        assert_eq!(part["total_lines"], 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
