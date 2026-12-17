@@ -17,7 +17,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,13 @@ pub const MAX_LOG_CHARS: usize = 16 * 1024;
 pub const MAX_SLEEP_S: f64 = 3600.0;
 pub const MEMORY_MB: usize = 256;
 const STOP_GRACE: Duration = Duration::from_millis(1500);
+/// The longest a run may compute without a `ducky` call (a sleep or a tool resets it), so a
+/// runaway loop ends by itself; a node's `timeout_sec` sets its own.
+pub const TIME_LIMIT_S: u64 = 60;
+/// QuickJS's own stack limit, well inside the worker thread's [`WORKER_STACK`]: deep
+/// recursion throws a RangeError instead of overflowing the native stack (the backend).
+const JS_STACK: usize = 512 * 1024;
+const WORKER_STACK: usize = 8 * 1024 * 1024;
 
 static FRAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"ducky-node\.js:(\d+)(?::(\d+))?").expect("frame pattern"));
 static NODE_EXPORT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(export)\s+const\s+node\b").expect("export pattern"));
@@ -301,6 +308,8 @@ pub struct Settings {
     pub nodes: Value,
     pub run_info: Value,
     pub memory_mb: usize,
+    /// Seconds of computing without a `ducky` call; 0 is [`TIME_LIMIT_S`].
+    pub timeout_s: u64,
 }
 
 fn js_string(value: &Value) -> String {
@@ -323,9 +332,9 @@ fn caught(ctx: &Ctx<'_>, error: rquickjs::Error) -> String {
     }
 }
 
-/// The promise jobs `run` queued (its awaits), until none is left or Stop.
-fn drain(ctx: &Ctx<'_>, cancel: &AtomicBool) {
-    while !cancel.load(Ordering::SeqCst) && ctx.execute_pending_job() {}
+/// The promise jobs `run` queued (its awaits), until none is left, Stop or the time limit.
+fn drain(ctx: &Ctx<'_>, cancel: &AtomicBool, timed_out: &AtomicBool) {
+    while !cancel.load(Ordering::SeqCst) && !timed_out.load(Ordering::SeqCst) && ctx.execute_pending_job() {}
 }
 
 /// The runtime's thread: set it up, run the code, report the outcome (once).
@@ -338,8 +347,17 @@ fn work(code: String, setup: Settings, host: Box<dyn Host>, cancel: Arc<AtomicBo
         Err(why) => return quit(why.to_string()),
     };
     runtime.set_memory_limit(memory);
-    let stop = cancel.clone();
-    runtime.set_interrupt_handler(Some(Box::new(move || stop.load(Ordering::SeqCst))));
+    runtime.set_max_stack_size(JS_STACK);
+    let limit_ms = (if setup.timeout_s == 0 { TIME_LIMIT_S } else { setup.timeout_s }) * 1000;
+    let (base, last_call, timed_out) = (Instant::now(), Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+    let (stop, since, over) = (cancel.clone(), last_call.clone(), timed_out.clone());
+    runtime.set_interrupt_handler(Some(Box::new(move || {
+        let busy = (base.elapsed().as_millis() as u64).saturating_sub(since.load(Ordering::SeqCst));
+        if busy > limit_ms {
+            over.store(true, Ordering::SeqCst);
+        }
+        stop.load(Ordering::SeqCst) || over.load(Ordering::SeqCst)
+    })));
     let context = match Context::full(&runtime) {
         Ok(context) => context,
         Err(why) => return quit(why.to_string()),
@@ -354,8 +372,13 @@ fn work(code: String, setup: Settings, host: Box<dyn Host>, cancel: Arc<AtomicBo
     // The module's own lines first, so every line number is the editor's.
     let script = format!("{}\n;globalThis.__ducky_run = typeof run === \"function\" ? run : undefined;", strip_exports(&code));
     let outcome = context.with(|ctx| {
-        let host_job = job.clone();
-        let op = Function::new(ctx.clone(), move |name: String, args: String| host_job.borrow_mut().answer(&name, &args)).map_err(|e| caught(&ctx, e))?;
+        let (host_job, mark) = (job.clone(), last_call.clone());
+        let op = Function::new(ctx.clone(), move |name: String, args: String| {
+            let reply = host_job.borrow_mut().answer(&name, &args);
+            mark.store(base.elapsed().as_millis() as u64, Ordering::SeqCst); // a call ends a busy stretch
+            reply
+        })
+        .map_err(|e| caught(&ctx, e))?;
         ctx.globals().set("__ducky_op", op).map_err(|e| caught(&ctx, e))?;
         // The harness says whether code from strings still works: it must not, or nothing runs.
         ctx.eval::<(), _>(harness).map_err(|e| caught(&ctx, e))?;
@@ -363,18 +386,19 @@ fn work(code: String, setup: Settings, host: Box<dyn Host>, cancel: Arc<AtomicBo
             return Ok(failure("Custom code can't run safely here: restart Ducky and try again.", Value::Null, Value::Null));
         }
         let (_, loaded) = Module::declare(ctx.clone(), FILE_NAME, script).and_then(|module| module.eval()).map_err(|e| caught(&ctx, e))?;
-        drain(&ctx, &cancel);
+        drain(&ctx, &cancel, &timed_out);
         if let Some(Err(e)) = loaded.result::<rquickjs::Value>() {
             return Err(caught(&ctx, e));
         }
         ctx.eval::<(), _>("__ducky_go(); void 0").map_err(|e| caught(&ctx, e))?;
-        drain(&ctx, &cancel);
+        drain(&ctx, &cancel, &timed_out);
         Ok::<Value, String>(Value::Null)
     });
     let job = job.borrow();
     let log = job.log_text();
     let result = match outcome {
         _ if job.cancel.load(Ordering::SeqCst) => json!({"ok": false, "stopped": true, "error": {"message": "Stopped", "line": null, "col": null}}),
+        _ if timed_out.load(Ordering::SeqCst) => failure(&format!("Timed out: custom code may compute at most {} s without a ducky call.", limit_ms / 1000), Value::Null, Value::Null),
         Ok(Value::Object(refused)) => Value::Object(refused),
         Err(why) => {
             let (line, col) = place(&why);
@@ -443,7 +467,7 @@ pub fn run(code: &str, setup: Settings, host: Box<dyn Host>, cancel: Arc<AtomicB
     let (done_tx, done_rx) = mpsc::channel();
     let code = code.to_string();
     let worker_cancel = cancel.clone();
-    let spawned = std::thread::Builder::new().name("custom-code".into()).spawn(move || {
+    let spawned = std::thread::Builder::new().name("custom-code".into()).stack_size(WORKER_STACK).spawn(move || {
         let _ = done_tx.send(work(code, setup, host, worker_cancel));
     });
     if let Err(why) = spawned {
@@ -511,7 +535,7 @@ mod tests {
     }
 
     fn go(code: &str) -> Value {
-        let setup = Settings { input: json!({"n": 2}), settings: json!({"k": "v"}), nodes: json!({}), run_info: json!({}), memory_mb: 32 };
+        let setup = Settings { input: json!({"n": 2}), settings: json!({"k": "v"}), nodes: json!({}), run_info: json!({}), memory_mb: 32, timeout_s: 0 };
         run(code, setup, Box::new(Echo), Arc::new(AtomicBool::new(false)))
     }
 
@@ -551,9 +575,24 @@ mod tests {
             std::thread::sleep(Duration::from_millis(200));
             flag.store(true, Ordering::SeqCst);
         });
-        let setup = Settings { input: json!({}), settings: json!({}), nodes: json!({}), run_info: json!({}), memory_mb: 32 };
+        let setup = Settings { input: json!({}), settings: json!({}), nodes: json!({}), run_info: json!({}), memory_mb: 32, timeout_s: 0 };
         let out = run("export default async function run() { while (true) {} }", setup, Box::new(Echo), cancel);
         assert_eq!((out["ok"].clone(), out["stopped"].clone()), (json!(false), json!(true)), "{out}");
+    }
+
+    #[test]
+    fn a_runaway_loop_times_out_and_deep_recursion_fails_cleanly() {
+        let setup = |timeout_s| Settings { input: json!({}), settings: json!({}), nodes: json!({}), run_info: json!({}), memory_mb: 32, timeout_s };
+        let started = Instant::now();
+        let out = run("export default async function run() { while (true) {} }", setup(1), Box::new(Echo), Arc::new(AtomicBool::new(false)));
+        assert!(started.elapsed() < Duration::from_secs(10), "the loop ended by itself");
+        assert_eq!((out["ok"].clone(), out["stopped"].clone()), (json!(false), json!(false)), "{out}");
+        assert!(out["error"]["message"].as_str().unwrap_or_default().starts_with("Timed out"), "{out}");
+        let out = run("export default async function run() { function f() { return f() + 1; } return { n: f() }; }", setup(0), Box::new(Echo), Arc::new(AtomicBool::new(false)));
+        assert_eq!(out["ok"], json!(false), "{out}");
+        assert!(!out["error"]["message"].as_str().unwrap_or_default().is_empty(), "{out}");
+        // The backend is still up: another run works.
+        assert_eq!(go("export default async function run(input) { return { n: input.n }; }")["ok"], json!(true));
     }
 
     #[test]

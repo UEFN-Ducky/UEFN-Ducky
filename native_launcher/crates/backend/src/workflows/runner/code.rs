@@ -284,6 +284,8 @@ fn run_code(run: &mut Runner, node: &Value, ctx: &Fields, inputs: &Fields, draft
         nodes: ctx.get("nodes").filter(|n| n.is_object()).cloned().unwrap_or_else(|| json!({})),
         run_info: json!({"workflow_id": wid, "workflow_name": text(wf.get("name")), "run_id": run.live.as_ref().map(|l| l.1.clone()).unwrap_or_default(), "caller_conv_id": text(ctx.get("caller_conv_id"))}),
         memory_mb: MEMORY_MB,
+        // The node's own limit when it set one (1 s to 1 h), else js::TIME_LIMIT_S.
+        timeout_s: cfg.get("timeout_sec").and_then(Value::as_u64).map_or(0, |s| s.clamp(1, 3600)),
     };
     let out = js::run(&code, setup, Box::new(host), run.cancel.clone());
     let mut step: Fields = [("ok".to_string(), json!(out["ok"] == Value::Bool(true))), ("result".to_string(), json!({})), ("log".to_string(), json!(text(out.get("log"))))].into_iter().collect();
