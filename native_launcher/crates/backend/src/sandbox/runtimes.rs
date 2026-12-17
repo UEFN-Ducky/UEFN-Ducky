@@ -323,7 +323,7 @@ pub fn rust_toolchain(arch: Arch) -> &'static str {
 }
 
 /// This PC's CPU (x64 where it can't be told: the only other build).
-fn this_arch() -> Arch {
+pub fn this_arch() -> Arch {
     Target::current().map_or(Arch::X64, |target| target.arch)
 }
 /// rustup's proxies: one exe that acts as whichever tool its file name says.

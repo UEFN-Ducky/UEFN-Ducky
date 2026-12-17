@@ -322,11 +322,14 @@ impl Relays {
 
 /// A local port forwarding to `conv_id`'s sandbox `port` (VM boxes), or why there is none.
 pub async fn ensure(conv_id: &str, port: u16) -> Result<u16, String> {
+    // The walls first: a sandbox whose loopback nothing reaches answers that fix for every port,
+    // also when the port lookup misses its program (S9.9 ARM64: a vite deeper in the walled tree).
+    let way = way(walls_of(conv_id)?, cfg!(windows))?;
     let owned = super::owned_ports(conv_id).await;
     if !owned.contains(&i64::from(port)) {
         return Err(not_owned(port));
     }
-    match way(walls_of(conv_id)?, cfg!(windows))? {
+    match way {
         Way::Direct => Ok(port),
         Way::Vm => RELAYS.open(conv_id, port, &owned, Arc::new(Vm { conv_id: conv_id.to_string() })).await,
     }
@@ -569,6 +572,11 @@ pub(super) mod tests {
     fn windows_native_walls_answer_no_native_relay() {
         assert_eq!(way(Walls::Native { loopback_open: false }, true), Err(NO_NATIVE_RELAY.to_string()));
         assert!(NO_NATIVE_RELAY.starts_with("This sandbox's servers can't be reached from outside its walls on Windows."));
+        // The walls answer before the port lookup: a port the lookup misses still gets the fix.
+        let source = include_str!("relay.rs");
+        let body = &source[source.find("pub async fn ensure(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.find("way(walls_of(conv_id)?").unwrap() < body.find("owned_ports(conv_id)").unwrap(), "{body}");
         // Every OS's "no relay yet" starts the same, so a caller can tell it from a failure.
         for windows in [true, false] {
             assert!(way(Walls::Native { loopback_open: false }, windows).unwrap_err().starts_with(NO_RELAY_YET));

@@ -946,6 +946,13 @@ fn sandbox_env_with(sandbox: &Path, extra: &Map<String, Value>, letters: Option<
         ("HOMEPATH", "\\home".to_string()),
         ("PLAYWRIGHT_BROWSERS_PATH", s("appdata/Local/ms-playwright")),
         ("RUSTUP_HOME", t("rustup")),
+        // The toolchain Ducky installed in that read-only home, by its full name. Without it
+        // rustup takes Windows' msvc host (S9.9 ARM64: "syncing channel updates for
+        // stable-aarch64-pc-windows-msvc") and tries to install it, writing its temp files in
+        // the shared home the walls keep read-only. rustup has no temp folder of its own to move,
+        // so nothing is ever installed from inside: no auto-install, and the home stays closed.
+        ("RUSTUP_TOOLCHAIN", super::runtimes::rust_toolchain(super::runtimes::this_arch()).to_string()),
+        ("RUSTUP_AUTO_INSTALL", "0".to_string()),
         ("UV_PYTHON_INSTALL_DIR", t("uv-python")),
         ("CARGO_TARGET_DIR", cargo_target),
     ] {
@@ -1220,6 +1227,10 @@ pub(super) mod tests {
         assert_eq!(env["TEMP"], s.join("temp").to_string_lossy());
         assert_eq!(env["USERPROFILE"], s.join("home").to_string_lossy());
         assert_eq!(env["RUSTUP_HOME"], PathBuf::from(r"T:\").join("rustup").to_string_lossy());
+        // rustup runs the installed toolchain (gnullvm on arm64), never syncs another into T:.
+        assert_eq!(env["RUSTUP_TOOLCHAIN"], super::super::runtimes::rust_toolchain(super::super::runtimes::this_arch()));
+        assert!(env["RUSTUP_TOOLCHAIN"].ends_with("-pc-windows-gnu") || env["RUSTUP_TOOLCHAIN"].ends_with("-pc-windows-gnullvm"), "never msvc");
+        assert_eq!(env["RUSTUP_AUTO_INSTALL"], "0");
         assert_eq!(env["UV_PYTHON_INSTALL_DIR"], PathBuf::from(r"T:\").join("uv-python").to_string_lossy());
         assert_eq!(env["CARGO_TARGET_DIR"], s.join("temp").join("cargo-target").to_string_lossy());
         assert_eq!(env["MY_SETTING"], "on", "the caller's values stay");
