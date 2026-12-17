@@ -208,7 +208,10 @@ class MCPRequestHandler(BaseHTTPRequestHandler):
         # Atomic try-accept: check + set in_flight + enqueue under one lock so two
         # ThreadingHTTPServer workers cannot both pass a non-atomic busy check.
         with accept_lock:
-            if unreal._mcp_in_flight or command_queue.qsize() > 0:
+            # A reload swaps the tick and dispatch table after the new server is up: a command
+            # taken before the swap would run on the old table. Busy (retry) until it lands.
+            reloading = bool(getattr(unreal, "_mcp_reload_in_progress", False))
+            if unreal._mcp_in_flight or reloading or command_queue.qsize() > 0:
                 self._send_json(503, _busy_payload())
                 return
             unreal._mcp_request_counter += 1

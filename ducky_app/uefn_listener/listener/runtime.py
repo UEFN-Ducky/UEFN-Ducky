@@ -23,8 +23,10 @@ def abort_pending_commands(reason: str) -> int:
 
     released = 0
     with accept_lock:
-        unreal._mcp_in_flight = False
-        unreal._mcp_in_flight_since = 0.0
+        # A reload holds in_flight across its own restart; its tick swap releases it.
+        if not bool(getattr(unreal, "_mcp_reload_in_progress", False)):
+            unreal._mcp_in_flight = False
+            unreal._mcp_in_flight_since = 0.0
         unreal._mcp_dispatching = False
         unreal._mcp_current_command = ""
         unreal._mcp_nested_since = 0.0

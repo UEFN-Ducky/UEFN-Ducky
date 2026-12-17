@@ -102,6 +102,25 @@ def test_health_names_the_running_command_and_the_window_that_holds_it(runtime):
     assert _health(port)["current_command"] == ""
 
 
+def test_a_command_during_a_reload_is_refused_until_the_swap(runtime):
+    """Between restart_listener and _swap_tick a command would run on the old dispatch
+    table: it is told busy (503) instead, and the reload's claim survives the restart."""
+    unreal = sys.modules["unreal"]
+    from listener.runtime import abort_pending_commands
+
+    port = runtime
+    trusted = {"Content-Type": "application/json", "X-Ducky-Listener": "1"}
+    unreal._mcp_reload_in_progress = True
+    unreal._mcp_in_flight = True  # the reload's claim
+    abort_pending_commands("listener restarting")  # what stop_listener runs
+    assert unreal._mcp_in_flight, "the reload keeps its claim across the restart"
+    unreal._mcp_in_flight = False  # even with no claim, the reload flag alone refuses
+    assert _status(port, "POST", trusted) == 503
+    unreal._mcp_reload_in_progress = False
+    abort_pending_commands("listener restarting")
+    assert not unreal._mcp_in_flight
+
+
 def test_server_refuses_untrusted_requests(runtime):
     port = runtime
     assert _status(port, "GET", {}) == 200
