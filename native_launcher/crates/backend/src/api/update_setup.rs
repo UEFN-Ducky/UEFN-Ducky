@@ -165,6 +165,12 @@ pub trait Installer: Send + Sync {
     fn launch(&self, exe: &Path, args: &[String], machine: bool) -> (i32, bool);
     /// Close this backend in a moment, so the answer still reaches the window.
     fn exit_soon(&self);
+    /// Check the publisher's Authenticode signature before launch. The installer record's
+    /// hash comes from the same feed as its URL, so the signature is the check a feed or
+    /// CDN compromise can't fake. Off only for test fakes, whose "Setup" is a few bytes.
+    fn checks_signature(&self) -> bool {
+        true
+    }
 }
 
 pub struct Real;
@@ -414,6 +420,12 @@ pub async fn apply(api: Option<&Api>, installer: Arc<dyn Installer>, status: &Va
     if cancelled() {
         return result(false, Some(CANCELLED.into()), "verify");
     }
+    if installer.checks_signature() && !super::update_stage::authenticode_ok(&dest).await {
+        let gone = dest.clone();
+        let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(gone)).await;
+        let signer = super::update_stage::SIGNER;
+        return result(false, Some(format!("The downloaded installer is not signed by {signer} — refusing to run it.")), "verify");
+    }
 
     stage("launch");
     let args = install_args(&text("install_scope"), &places.logs);
@@ -520,6 +532,7 @@ mod tests {
         launched: Mutex<Vec<Vec<String>>>,
         exits: Mutex<u32>,
         answer: Mutex<(i32, bool)>,
+        signature: bool,
     }
 
     impl Installer for Fake {
@@ -531,6 +544,27 @@ mod tests {
         fn exit_soon(&self) {
             *self.exits.lock().unwrap() += 1;
         }
+
+        fn checks_signature(&self) -> bool {
+            self.signature
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_unsigned_setup_is_refused_and_not_kept() {
+        const BODY: &[u8] = b"not a signed Setup";
+        let good = format!("{:x}", Sha256::digest(BODY));
+        let (base, _seen) = serve(|_| reply("200 OK", &[("Content-Length", BODY.len().to_string())], BODY)).await;
+        let places = places("unsigned");
+        let fake = Arc::new(Fake { signature: true, ..Fake::default() });
+        let installer: Arc<dyn Installer> = fake.clone();
+        let refused = apply(None, installer, &status(&format!("{base}/s.exe"), &good), &places).await;
+        assert_eq!(refused["stage"], "verify");
+        assert!(refused["error"].as_str().unwrap().contains("not signed by"));
+        assert!(fake.launched.lock().unwrap().is_empty());
+        assert!(!installer_path(&places.cache, "9.0.0").exists(), "an unsigned download is never kept");
+        let _ = std::fs::remove_dir_all(places.cache.parent().unwrap());
     }
 
     fn places(name: &str) -> Places {

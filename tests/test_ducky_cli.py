@@ -228,3 +228,64 @@ def test_repl_exit_does_not_poll(tmp_path: Path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+class _Feed(BaseHTTPRequestHandler):
+    """The Store's app-version feed and a Setup.exe that isn't signed."""
+
+    def do_POST(self) -> None:  # noqa: N802
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        data = json.dumps(self.server.feed).encode("utf-8")  # type: ignore[attr-defined]
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self) -> None:  # noqa: N802
+        self.server.downloads += 1  # type: ignore[attr-defined]
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(_UNSIGNED)))
+        self.end_headers()
+        self.wfile.write(_UNSIGNED)
+
+    def log_message(self, fmt: str, *args: object) -> None:
+        return
+
+
+_UNSIGNED = b"MZ not really a Setup"
+
+
+def _install(tmp_path: Path, feed: dict) -> tuple[subprocess.CompletedProcess[str], int]:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Feed)
+    server.feed = feed  # type: ignore[attr-defined]
+    server.downloads = 0  # type: ignore[attr-defined]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        env, _ = _env(1, tmp_path, DUCKY_UPDATE_BASE_URL=f"http://127.0.0.1:{server.server_address[1]}", TEMP=str(tmp_path))
+        return _run(["install"], env, timeout=60), server.downloads  # type: ignore[attr-defined]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="ducky.ps1 is the Windows CLI")
+def test_install_refuses_a_feed_without_a_hash(tmp_path: Path) -> None:
+    proc, downloads = _install(tmp_path, {"installerUrl": "/s.exe", "currentVersion": "9.0.0"})
+    assert proc.returncode != 0
+    assert "no installer hash" in proc.stderr + proc.stdout
+    assert downloads == 0
+
+
+@pytest.mark.skipif(os.name != "nt", reason="ducky.ps1 is the Windows CLI")
+def test_install_deletes_an_unsigned_setup_and_never_starts_it(tmp_path: Path) -> None:
+    import hashlib
+
+    feed = {"installerUrl": "/s.exe", "currentVersion": "..\\..\\evil", "installerSha256": hashlib.sha256(_UNSIGNED).hexdigest()}
+    proc, downloads = _install(tmp_path, feed)
+    assert proc.returncode != 0
+    assert "not signed by" in proc.stderr + proc.stdout
+    assert downloads == 1
+    # The odd version became "latest", and the unsigned file is gone.
+    assert not list(tmp_path.glob("UEFN-Ducky-Setup-*.exe"))
+    assert not (tmp_path.parent / "evil.exe").exists()

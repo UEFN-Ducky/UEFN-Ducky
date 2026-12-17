@@ -11,6 +11,8 @@ if ($env:DUCKY_PANEL_PORT) {
 $script:Base = "http://127.0.0.1:$($script:PanelPort)"
 $script:AppId = "{EAD694ED-E221-40B0-909B-AFFD7F683C9E}_is1"
 $script:FeedHost = "https://uefnducky.org"
+# The certificate CN every Setup.exe is signed with (update_stage.rs SIGNER).
+$script:Publisher = "Mindful Path Company"
 if ($env:DUCKY_UPDATE_BASE_URL) {
     $script:FeedHost = $env:DUCKY_UPDATE_BASE_URL.TrimEnd("/")
 }
@@ -377,17 +379,27 @@ function Install-App {
     if ($url.StartsWith("/")) { $url = $script:FeedHost + $url }
     $version = [string]$feed.currentVersion
     if (-not $version) { $version = [string]$feed.version }
-    if (-not $version) { $version = "latest" }
-    $dest = Join-Path $env:TEMP ("UEFN-Ducky-Setup-" + $version + ".exe")
-    Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing
+    # The version names a file in TEMP: nothing that could climb out of it or break the name.
+    if (-not $version -or $version -notmatch '^[0-9A-Za-z.-]+$') { $version = "latest" }
     $hash = [string]$feed.installerSha256
     if (-not $hash) { $hash = [string]$feed.sha256 }
-    if ($hash) {
-        $got = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash
-        if ($got.ToLowerInvariant() -ne $hash.ToLowerInvariant()) {
-            Remove-Item -LiteralPath $dest -Force
-            throw "Installer hash did not match the Store feed."
-        }
+    if (-not $hash) { throw "The Store feed has no installer hash. Download from https://uefnducky.org/download" }
+    $dest = Join-Path $env:TEMP ("UEFN-Ducky-Setup-" + $version + ".exe")
+    Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing
+    $got = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash
+    if ($got.ToLowerInvariant() -ne $hash.ToLowerInvariant()) {
+        Remove-Item -LiteralPath $dest -Force
+        throw "Installer hash did not match the Store feed."
+    }
+    # The hash comes from the same feed: the publisher's signature is the check a feed can't fake.
+    $sig = Get-AuthenticodeSignature -LiteralPath $dest
+    $signer = ""
+    if ($sig.SignerCertificate) {
+        $signer = $sig.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+    }
+    if ($sig.Status -ne "Valid" -or $signer -ne $script:Publisher) {
+        Remove-Item -LiteralPath $dest -Force
+        throw "The installer is not signed by $($script:Publisher). Download from https://uefnducky.org/download"
     }
     Start-Process -FilePath $dest -Wait | Out-Null
 }

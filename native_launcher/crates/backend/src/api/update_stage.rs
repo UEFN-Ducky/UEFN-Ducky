@@ -237,9 +237,18 @@ pub fn spans(mut entries: Vec<Entry>) -> Vec<Vec<Entry>> {
     groups
 }
 
+/// The signer subject's CN is exactly the publisher: `CN=Evil, O=Mindful Path Company` fails.
+fn signer_is_publisher(subject: &str) -> bool {
+    subject
+        .split(',')
+        .map(str::trim)
+        .find_map(|part| part.strip_prefix("CN=").or_else(|| part.strip_prefix("cn=")))
+        .is_some_and(|cn| cn.trim_matches('"').eq_ignore_ascii_case(SIGNER))
+}
+
 /// `authenticode_ok`: the EXE carries a valid signature from the publisher (PowerShell's
 /// `Get-AuthenticodeSignature`, as Python asks it). Anywhere but Windows: true.
-async fn authenticode_ok(exe: &Path) -> bool {
+pub(super) async fn authenticode_ok(exe: &Path) -> bool {
     if !cfg!(windows) {
         return true;
     }
@@ -252,8 +261,9 @@ async fn authenticode_ok(exe: &Path) -> bool {
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let Ok(Ok(out)) = tokio::time::timeout(std::time::Duration::from_secs(60), command.output()).await else { return false };
-    let out = String::from_utf8_lossy(&out.stdout).to_lowercase();
-    out.contains(&SIGNER.to_lowercase()) && !out.contains("invalid")
+    let out = String::from_utf8_lossy(&out.stdout);
+    let subject = out.trim();
+    !subject.starts_with("INVALID") && signer_is_publisher(subject)
 }
 
 async fn disk<T: Send + 'static>(work: impl FnOnce() -> Result<T, StageError> + Send + 'static) -> Result<T, StageError> {
@@ -477,6 +487,16 @@ mod tests {
         let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
         encoder.write_all(body).unwrap();
         encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn only_the_publisher_s_exact_cn_passes() {
+        assert!(signer_is_publisher("CN=Mindful Path Company, O=Mindful Path Company, L=Austin, S=Texas, C=US"));
+        assert!(signer_is_publisher("O=Mindful Path Company, CN=\"Mindful Path Company\""));
+        assert!(!signer_is_publisher("CN=Evil, O=Mindful Path Company"));
+        assert!(!signer_is_publisher("CN=Mindful Path Company Ltd Evil, O=X"));
+        assert!(!signer_is_publisher("INVALID NotSigned"));
+        assert!(!signer_is_publisher(""));
     }
 
     /// A pack of `files` and the manifest zip that names them.
