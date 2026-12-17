@@ -911,7 +911,7 @@ function spawnRipple(host: HTMLElement, clientX: number, clientY: number, kind: 
  * Remote Desktop: tap = click, long press = double-click, slide = drag, two fingers
  * pan/zoom the local view. Keys go to the PC, held keys repeat there.
  */
-function attachInput(
+export function attachInput(
   video: HTMLVideoElement,
   send: (payload: Record<string, unknown>) => void,
   viewport: HTMLElement,
@@ -1142,15 +1142,23 @@ function attachInput(
     if (pts.size === 0) ignoreUntilClear = false;
   };
   // The picture has the keyboard: this app's own shortcuts stay out of it.
+  const keysDown = new Set<string>();
   const onKeyDown = (ev: KeyboardEvent) => {
     ev.preventDefault();
     ev.stopPropagation();
+    keysDown.add(ev.key);
     send({ type: "keydown", key: ev.key });
   };
   const onKeyUp = (ev: KeyboardEvent) => {
     ev.preventDefault();
     ev.stopPropagation();
+    keysDown.delete(ev.key);
     send({ type: "keyup", key: ev.key });
+  };
+  // Focus left the picture (another tab, the type bar) with a key held: its keyup never comes.
+  const releaseKeys = () => {
+    for (const key of keysDown) send({ type: "keyup", key });
+    keysDown.clear();
   };
   const onContext = (ev: Event) => ev.preventDefault();
   // A middle click is the PC's, not this page's auto-scroll.
@@ -1164,12 +1172,15 @@ function attachInput(
   video.addEventListener("pointermove", onMove);
   video.addEventListener("keydown", onKeyDown);
   video.addEventListener("keyup", onKeyUp);
+  video.addEventListener("blur", releaseKeys);
   video.addEventListener("contextmenu", onContext);
   video.addEventListener("mousedown", onMouseDown);
   return () => {
     if (raf) cancelAnimationFrame(raf);
     stopKeepAlive();
-    if (dragId >= 0 && dragTouch) send({ type: "up", ...lastRemotePoint, button: 0, touch: true });
+    // A drag or a held key cut off here (the stream dropped) is let go on the PC.
+    if (dragId >= 0) send({ type: "up", ...lastRemotePoint, button: dragTouch ? 0 : dragButton, ...(dragTouch ? { touch: true } : {}) });
+    releaseKeys();
     clearHold();
     video.removeEventListener("wheel", onWheel);
     video.removeEventListener("pointerdown", onDown);
@@ -1178,6 +1189,7 @@ function attachInput(
     video.removeEventListener("pointermove", onMove);
     video.removeEventListener("keydown", onKeyDown);
     video.removeEventListener("keyup", onKeyUp);
+    video.removeEventListener("blur", releaseKeys);
     video.removeEventListener("contextmenu", onContext);
     video.removeEventListener("mousedown", onMouseDown);
   };
@@ -1359,6 +1371,8 @@ export function StickBtn({
       onPointerDown={(ev) => {
         ev.preventDefault();
         ev.stopPropagation();
+        // Held (Q, E, Jump): a finger that slides off the button still lifts it here.
+        ev.currentTarget.setPointerCapture?.(ev.pointerId);
         onDown();
       }}
       onPointerUp={(ev) => {

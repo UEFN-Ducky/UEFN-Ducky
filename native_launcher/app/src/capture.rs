@@ -902,12 +902,69 @@ fn inject_key(hwnd: Hwnd, key: &str, down: bool) {
     send_key(vk, down);
 }
 
+/// Keys and mouse buttons a stream holds down on this PC. A phone whose stream drops (or a
+/// tab hidden mid-drag) never sends the matching up: `release` lets them all go, so `W` in
+/// UEFN doesn't fly the camera on forever.
+#[derive(Default)]
+struct Held {
+    keys: std::collections::BTreeSet<u16>,
+    buttons: std::collections::BTreeSet<i64>,
+}
+
+impl Held {
+    fn key(&mut self, vk: u16, down: bool) {
+        if down {
+            self.keys.insert(vk);
+        } else {
+            self.keys.remove(&vk);
+        }
+    }
+
+    fn button(&mut self, button: i64, down: bool) {
+        if down {
+            self.buttons.insert(button);
+        } else {
+            self.buttons.remove(&button);
+        }
+    }
+
+    /// Everything still down, emptied: (keys, buttons).
+    fn take(&mut self) -> (Vec<u16>, Vec<i64>) {
+        (std::mem::take(&mut self.keys).into_iter().collect(), std::mem::take(&mut self.buttons).into_iter().collect())
+    }
+}
+
+thread_local! {
+    /// The input thread's held keys and buttons (one lane: no lock).
+    static HELD: RefCell<Held> = RefCell::default();
+}
+
+/// Let go of every key, button and finger a stream still holds.
+fn release_held() {
+    let (keys, buttons) = HELD.with_borrow_mut(Held::take);
+    for vk in keys {
+        send_key(vk, false);
+    }
+    for button in buttons {
+        let up = match button {
+            1 => 0x0040,
+            2 => 0x0010,
+            _ => 0x0004,
+        };
+        send(&[mouse(0, 0, 0, up)]);
+    }
+    if let Some((x, y)) = TOUCH.with_borrow_mut(|(_, at)| at.take()) {
+        inject_touch(x, y, TOUCH_UP);
+    }
+}
+
 /// One stream event (`handle_stream_message`).
 fn handle_event(view: &str, ev: &Value) {
     let num = |k: &str| ev.get(k).and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))).unwrap_or(0.0);
     let kind = ev.get("type").and_then(Value::as_str).unwrap_or("");
     let (hwnd, screen) = (as_hwnd(view), is_screen_view(view));
     match kind {
+        "release" => release_held(),
         "size" if hwnd != 0 => {
             fit_window(hwnd, num("w") as i64, num("h") as i64);
         }
@@ -925,6 +982,9 @@ fn handle_event(view: &str, ev: &Value) {
                 // A phone finger: touch, so the PC's mouse pointer stays where it is, hidden.
                 touch: truthy && has_xy && button == 0,
             };
+            if matches!(kind, "down" | "up") && !p.touch {
+                HELD.with_borrow_mut(|held| held.button(button, kind == "down"));
+            }
             if !screen {
                 return inject_pointer(hwnd, p, has_xy);
             }
@@ -942,6 +1002,10 @@ fn handle_event(view: &str, ev: &Value) {
         "key" | "keydown" | "keyup" => {
             let key = ev.get("key").and_then(Value::as_str).unwrap_or("");
             let down = kind != "keyup";
+            let vk = vk_for_key(key);
+            if vk != 0 {
+                HELD.with_borrow_mut(|held| held.key(vk, down));
+            }
             if !screen {
                 return inject_key(hwnd, key, down);
             }
@@ -1101,6 +1165,8 @@ fn start(view: &str, fps: i64) -> Value {
 /// `native_capture_stop(view)`: true when it was streaming. Its buffer goes once the
 /// capture thread is out of it.
 fn stop(view: &str) -> bool {
+    // After the stream's own events, on the input lane: whatever it still holds goes up.
+    input(view.to_string(), serde_json::json!({"type": "release"}));
     CAPS.with_borrow_mut(|caps| caps.remove(view)).map(|cap| cap.live.closed.store(true, Ordering::Relaxed)).is_some()
 }
 
@@ -1435,6 +1501,19 @@ mod tests {
         // A portrait phone keeps its aspect inside a 1920x1040 work area.
         assert_eq!(window_fit_size(1080, 2340, 1920, 1040), (480, 1040));
         assert_eq!(window_fit_size(0, 0, 1920, 1040), (400, 300));
+    }
+
+    #[test]
+    fn held_keys_and_buttons_are_let_go_once() {
+        let mut held = super::Held::default();
+        held.key(0x57, true); // W
+        held.key(0x10, true); // Shift
+        held.key(0x10, false);
+        held.button(0, true);
+        held.button(2, true);
+        held.button(2, false);
+        assert_eq!(held.take(), (vec![0x57], vec![0]));
+        assert_eq!(held.take(), (vec![], vec![]), "released once");
     }
 
     #[test]

@@ -75,6 +75,8 @@ function teardown(sessionId: string) {
   const session = sessions.get(sessionId);
   if (!session) return;
   sessions.delete(sessionId);
+  // A viewer that dropped mid-press never sends the key or button up: let go of it here.
+  void Promise.resolve(getApi()?.window_input?.(session.hwnd, { type: "release" })).catch(() => {});
   session.abort.abort();
   try {
     session.pc.close();
