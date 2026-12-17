@@ -100,12 +100,15 @@ pub fn plan(app_data: &Path, from: &str, failed: &str, pid: u32, args: &[std::ff
     row.insert("bad".into(), json!(true));
     row.insert("reason".into(), json!("backend missed its hello"));
     boot.insert(failed.to_string(), Value::Object(row));
-    let _ = write_map(&versions.join(BOOT_FILE), boot);
-    let mut current = read_map(&versions.join(CURRENT_FILE));
-    let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    current.insert("version".into(), json!(from));
-    current.insert("dir".into(), json!(format!("{VERSIONS_DIR}/{name}")));
-    let _ = write_map(&versions.join(CURRENT_FILE), current);
+    // The bad mark first: current.json is only repointed once boot.json says why, so the
+    // two never disagree. Either way this start still runs the previous version.
+    if write_map(&versions.join(BOOT_FILE), boot).is_ok() {
+        let mut current = read_map(&versions.join(CURRENT_FILE));
+        let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        current.insert("version".into(), json!(from));
+        current.insert("dir".into(), json!(format!("{VERSIONS_DIR}/{name}")));
+        let _ = write_map(&versions.join(CURRENT_FILE), current);
+    }
     // The update's own `--after-update` and `--background` stay with it; this pid replaces them.
     let mut rest: Vec<std::ffi::OsString> = Vec::new();
     let mut it = args.iter();
@@ -181,6 +184,20 @@ mod tests {
         // A bad target is never started.
         std::fs::write(v.join(BOOT_FILE), r#"{"1.2.9":{"bad":true}}"#).unwrap();
         assert!(plan(&d, "1.2.9", "1.3.0", 1, &[], None).is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_unwritable_boot_json_leaves_current_json_alone() {
+        let d = scratch("unwritable");
+        let previous = ready(&d, "app.previous", "1.2.9");
+        let v = d.join(VERSIONS_DIR);
+        let current = r#"{"version":"1.3.0","dir":"versions/app"}"#;
+        std::fs::write(v.join(CURRENT_FILE), current).unwrap();
+        std::fs::create_dir_all(v.join(BOOT_FILE)).unwrap(); // a folder where boot.json goes: its write fails
+        let spawn = plan(&d, "1.2.9", "1.3.0", 1, &[], None).expect("this start still rolls back");
+        assert_eq!(spawn.exe, previous.join(LAUNCHER_EXE));
+        assert_eq!(std::fs::read_to_string(v.join(CURRENT_FILE)).unwrap(), current);
         let _ = std::fs::remove_dir_all(&d);
     }
 

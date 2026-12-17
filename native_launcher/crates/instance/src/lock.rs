@@ -2,6 +2,7 @@
 //! first to finish starting (or die: an abandoned mutex is taken over at once, so only a
 //! living owner is ever waited for, and only for the caller's `wait`), then hands off to
 //! the Ducky it started. Ownership is per thread: drop the lock on the thread that took it.
+//! Off Windows it is a `flock` on a file in the temp folder, released when its holder exits.
 
 use std::time::Duration;
 
@@ -26,7 +27,19 @@ mod sys {
 pub struct InstanceLock {
     #[cfg(windows)]
     handle: isize,
+    /// The locked file; closing it releases the lock.
+    #[cfg(not(windows))]
+    _file: Option<std::fs::File>,
     owned: bool,
+}
+
+/// Where the lock file for `name` lives: the temp folder, one file per user.
+/// ponytail: temp dir, not app data (this crate doesn't know it); per-user via $USER.
+#[cfg(not(windows))]
+fn lock_path(name: &str) -> std::path::PathBuf {
+    let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+    let user = std::env::var("USER").unwrap_or_default();
+    std::env::temp_dir().join(format!("{safe}-{user}.lock"))
 }
 
 impl InstanceLock {
@@ -53,8 +66,19 @@ impl InstanceLock {
         }
         #[cfg(not(windows))]
         {
-            let _ = (name, wait);
-            InstanceLock { owned: true }
+            let Ok(file) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(lock_path(name)) else {
+                return InstanceLock { _file: None, owned: false };
+            };
+            let deadline = std::time::Instant::now() + wait;
+            loop {
+                match file.try_lock() {
+                    Ok(()) => return InstanceLock { _file: Some(file), owned: true },
+                    Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(_) => return InstanceLock { _file: None, owned: false },
+                }
+            }
         }
     }
 
@@ -103,15 +127,16 @@ mod tests {
         assert!(took_rx.recv().unwrap());
         let n = name.clone();
         let busy = thread::spawn(move || InstanceLock::acquire_named(&n, Duration::from_millis(100)).owned()).join().unwrap();
-        #[cfg(windows)]
         assert!(!busy, "the first launcher still holds it");
-        let _ = busy;
         release.send(()).unwrap();
         first.join().unwrap();
         let n = name.clone();
         assert!(thread::spawn(move || InstanceLock::acquire_named(&n, Duration::from_secs(5)).owned()).join().unwrap());
     }
 
+    /// Windows only: off Windows a forgotten lock's file stays open in this process, and
+    /// the lock is released when its process exits (which a test can't do to itself).
+    #[cfg(windows)]
     #[test]
     fn a_dead_launchers_lock_is_taken_over() {
         let name = unique("abandoned");

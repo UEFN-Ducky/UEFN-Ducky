@@ -18,7 +18,7 @@ pub mod window_stream;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -216,6 +216,10 @@ fn routed(paths: &[&str], path: &str) -> bool {
     paths.iter().any(|p| if p.ends_with('/') { path.starts_with(p) } else { path == *p })
 }
 const MAX_HEAD: usize = 64 * 1024;
+/// Connections served at once (one thread each). Past it a new one is closed unanswered, so
+/// a local caller can't pile up threads that each wait 30 s on a slow head.
+/// ponytail: a flat cap well above the window's own sockets and streams; per-peer if it bites.
+const MAX_CONNECTIONS: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum GateState {
@@ -367,12 +371,19 @@ impl Server {
         let remote: RemoteSlot = Arc::new(Mutex::new(Some(Arc::new(remote::Auth::new(app_data_dir())))));
         let secret: SecretSlot = Arc::default();
         let (g, rs, s, r, rm, sc) = (gate.clone(), rust.clone(), stop.clone(), roots.clone(), remote.clone(), secret.clone());
+        let open = Arc::new(AtomicUsize::new(0));
         thread::spawn(move || {
             for conn in listener.incoming() {
                 if s.load(Ordering::SeqCst) {
                     break;
                 }
                 if let Ok(stream) = conn {
+                    if open.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                        open.fetch_sub(1, Ordering::SeqCst);
+                        drop(stream);
+                        continue;
+                    }
+                    let held = Held(open.clone());
                     let routes = Routes {
                         roots: r.lock().unwrap().clone(),
                         gate: g.clone(),
@@ -383,6 +394,7 @@ impl Server {
                         slot: sc.clone(),
                     };
                     thread::spawn(move || {
+                        let _held = held;
                         let _ = handle(stream, &routes);
                     });
                 }
@@ -463,6 +475,15 @@ impl Drop for Server {
     }
 }
 
+/// One counted connection: [`MAX_CONNECTIONS`] counts it down when its thread ends.
+struct Held(Arc<AtomicUsize>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Parsed request head: what routing needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Head {
@@ -480,13 +501,20 @@ pub fn parse_head(head: &[u8]) -> Option<Head> {
     let method = first.next()?.to_string();
     let target = first.next()?;
     let path = target.split(['?', '#']).next().unwrap_or("/").to_string();
-    let (mut websocket, mut local) = (false, false);
+    let (mut websocket, mut local, mut hosts) = (false, false, 0);
     for l in lines {
         let mut kv = l.splitn(2, ':');
         let k = kv.next().unwrap_or("").trim();
         let v = kv.next().unwrap_or("").trim();
         websocket |= k.eq_ignore_ascii_case("upgrade") && v.eq_ignore_ascii_case("websocket");
-        local |= k.eq_ignore_ascii_case("host") && host_is_local(v);
+        if k.eq_ignore_ascii_case("host") {
+            hosts += 1;
+            local = host_is_local(v);
+        }
+    }
+    // Two Host headers: `local` and `header()` could each read a different one (400).
+    if hosts > 1 {
+        return None;
     }
     Some(Head { method, path, websocket, local })
 }
@@ -1073,6 +1101,14 @@ fn respond(client: &mut TcpStream, status: u16, ctype: &str, body: &[u8], head_o
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_with_two_host_headers_is_refused() {
+        let one = parse_head(b"GET / HTTP/1.1\r\nHost: 127.0.0.1:9\r\n\r\n").unwrap();
+        assert!(one.local);
+        assert!(parse_head(b"GET / HTTP/1.1\r\nHost: evil.example\r\nHost: 127.0.0.1\r\n\r\n").is_none());
+        assert!(parse_head(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nhost: evil.example\r\n\r\n").is_none());
+    }
 
     #[test]
     fn the_question_broker_moves_to_rust_as_one() {
