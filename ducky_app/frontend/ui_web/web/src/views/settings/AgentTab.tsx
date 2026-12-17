@@ -49,6 +49,46 @@ import {
 } from "../../navigation/openUsageTab";
 
 import { connectedViaAgent } from "./providerStatus";
+import { callFailure } from "../../utils/callFailure";
+
+/** A setting switch: loaded once, saved on change, back to its old value (with why) when
+ *  the save fails. A failed load leaves it usable at its default instead of greyed out. */
+export function useSavedToggle(key: "chat_auto_title" | "freeze_prompt_prefix", initial: boolean) {
+  const [loaded, setLoaded] = useState(false);
+  const [value, setValue] = useState(initial);
+  const [error, setError] = useState("");
+  useEffect(
+    () =>
+      onApiReady((api) => {
+        void api.get_settings().then(
+          (settings) => {
+            const saved = (settings as Record<string, unknown>)[key];
+            if (typeof saved === "boolean") setValue(saved);
+            setLoaded(true);
+          },
+          () => {
+            setError("Couldn't read this setting.");
+            setLoaded(true);
+          },
+        );
+      }),
+    [key],
+  );
+  const change = (next: boolean) => {
+    const before = value;
+    setValue(next);
+    setError("");
+    const api = getApi();
+    if (!api) return;
+    const patch = { [key]: next } as Parameters<typeof api.save_agent_settings>[0];
+    void callFailure(() => api.save_agent_settings(patch)).then((failed) => {
+      if (!failed) return;
+      setValue(before);
+      setError(`Not saved: ${failed}`);
+    });
+  };
+  return { loaded, value, error, change };
+}
 
 const DETAIL_SLIDE_MS = 280;
 
@@ -129,34 +169,18 @@ function applyKeyTestResult(
 }
 
 function ChatTitleSection() {
-  const [loaded, setLoaded] = useState(false);
-  const [autoTitle, setAutoTitle] = useState(true);
-
-  useEffect(() => {
-    return onApiReady((api) => {
-      void api.get_settings().then((settings) => {
-        if (typeof settings.chat_auto_title === "boolean") {
-          setAutoTitle(settings.chat_auto_title);
-        }
-        setLoaded(true);
-      });
-    });
-  }, []);
-
+  const toggle = useSavedToggle("chat_auto_title", true);
   return (
     <div className="general-tab-toggle-card">
       <SettingsToggleRow
         id="toggle-chat-auto-title"
         label="Auto-name new duckies by role"
-        checked={autoTitle}
-        disabled={!loaded}
-        onChange={(value) => {
-          setAutoTitle(value);
-          const api = getApi();
-          if (api) void api.save_agent_settings({ chat_auto_title: value });
-        }}
+        checked={toggle.value}
+        disabled={!toggle.loaded}
+        onChange={toggle.change}
       />
       <p className="general-tab-toggle-desc">The working AI chooses a task name as its first tool call. No separate naming model is used.</p>
+      {toggle.error ? <p role="status">{toggle.error}</p> : null}
     </div>
   );
 }
@@ -219,33 +243,17 @@ export function WebAccessSection() {
 }
 
 function PromptPrefixSection() {
-  const [loaded, setLoaded] = useState(false);
-  const [freezePrefix, setFreezePrefix] = useState(true);
-
-  useEffect(() => {
-    return onApiReady((api) => {
-      void api.get_settings().then((settings) => {
-        if (typeof settings.freeze_prompt_prefix === "boolean") {
-          setFreezePrefix(settings.freeze_prompt_prefix);
-        }
-        setLoaded(true);
-      });
-    });
-  }, []);
-
+  const toggle = useSavedToggle("freeze_prompt_prefix", true);
   return (
     <div className="general-tab-toggle-card">
       <SettingsToggleRow
         id="toggle-cache-freeze"
         label="Freeze prompt prefix per chat"
-        checked={freezePrefix}
-        disabled={!loaded}
-        onChange={(value) => {
-          setFreezePrefix(value);
-          const api = getApi();
-          if (api) void api.save_agent_settings({ freeze_prompt_prefix: value });
-        }}
+        checked={toggle.value}
+        disabled={!toggle.loaded}
+        onChange={toggle.change}
       />
+      {toggle.error ? <p role="status">{toggle.error}</p> : null}
     </div>
   );
 }
@@ -507,7 +515,8 @@ export function AgentTab() {
   const refreshAgentOk = useCallback(async () => {
     const api = getApi();
     if (!api) return;
-    const list = await api.list_coding_agents();
+    const list = await api.list_coding_agents().catch(() => null);
+    if (!list) return; // keep the last known checkmarks
     const next: Record<string, boolean> = {};
     for (const a of list.agents || []) {
       const pid = (a.plugin_id || "").trim().toLowerCase();
@@ -568,7 +577,11 @@ export function AgentTab() {
         const toSave = isUrl
           ? (value ?? "").trim() || (row.default_url || "").trim()
           : (value ?? "").trim();
-        if (toSave) void api.save_agent_settings({ keys: { [key]: toSave } });
+        if (toSave) {
+          // "Saved" must mean saved: a failed write says so instead of a quiet loss.
+          const failed = await callFailure(() => api.save_agent_settings({ keys: { [key]: toSave } }));
+          if (failed) setKeyStatus((s) => ({ ...s, [key]: { text: `Tested, but not saved: ${failed}`, ok: false } }));
+        }
       }
     } catch (e) {
       if (inFlightTest.key === key) inFlightTest.key = null;
