@@ -116,7 +116,7 @@ export function PermissionsTab() {
       <hr className="general-tab-divider" />
       <section className="general-tab-section">
         <GeneralSectionHeader icon={<Icons.Settings />} title="Anonymous usage stats" description="Counts which features you use, how long Ducky is open and which errors happen, by code. A random install id, never your chats, files, project names or email. Off empties the queue at once." />
-        <SettingsToggleRow id="usage_stats" label="Send anonymous usage stats" description="Helps fix what breaks most. Signed in, the counts are linked to your account so support can see your sessions."
+        <SettingsToggleRow id="usage_stats" label="Send anonymous usage stats" description="Helps fix what breaks most. Never linked to your account, signed in or not: nobody can see your sessions."
           checked={usageStats} disabled={!usageLoaded || savingUsage}
           onChange={(checked) => { void saveUsage(checked); }} />
         <p role="status">{usageStatus}</p>
