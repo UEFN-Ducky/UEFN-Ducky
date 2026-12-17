@@ -45,8 +45,12 @@ export interface RunState {
   status: RunStatus;
   /** Active backend run id, once send_message resolves. Null while sending/idle. */
   runId: string | null;
-  /** Latched by a user stop: ignore all further events until the next send. */
+  /** Latched by a user stop: ignore all further events until the next send, or until a
+   *  different run of this chat starts (see `stoppedRunId`). */
   stopped: boolean;
+  /** The run the person stopped: a live event from another run (a team wake-up, a queued
+   *  follow-up) starts showing again instead of being dropped by the latch. */
+  stoppedRunId?: string | null;
   /** Mirror of the global useRunningAgents membership for this chat (isAgentRunning prop). */
   externalRunning: boolean;
   messages: ChatMessage[];
@@ -404,6 +408,10 @@ function startTurn(state: RunState, messages: ChatMessage[]): RunState {
 const LIVE_EVENTS = new Set(["text_delta", "thinking", "tool", "tool_done", "user_steered", "assistant_done", "error"]);
 
 function applyAgentEvent(current: RunState, event: AgentEvent): RunState {
+  // A new run of this chat after a Stop: lift the latch and follow it.
+  if (current.stopped && event.run_id && current.stoppedRunId && event.run_id !== current.stoppedRunId && LIVE_EVENTS.has(event.type)) {
+    current = { ...current, stopped: false, stoppedRunId: null, status: "running", runId: event.run_id };
+  }
   if (!eventMatchesRun(event, current.runId, current.stopped)) return current;
   // Another turn is live on screen: a load now belongs to it and merges as before.
   const state = current.settling && LIVE_EVENTS.has(event.type) ? { ...current, settling: false } : current;
@@ -647,6 +655,7 @@ function applyAgentEvent(current: RunState, event: AgentEvent): RunState {
           status: "idle",
           runId: null,
           stopped: true,
+          stoppedRunId: event.run_id ?? state.runId,
           messages: flushed.messages,
           stream: "",
           thinking: "",
@@ -756,6 +765,7 @@ export function chatRunReducer(state: RunState, action: RunAction): RunState {
         status: "idle",
         runId: null,
         stopped: true,
+        stoppedRunId: state.runId,
         messages: flushed.messages,
         stream: "",
         thinking: "",

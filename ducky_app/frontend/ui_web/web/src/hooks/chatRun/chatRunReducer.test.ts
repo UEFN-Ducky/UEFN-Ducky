@@ -475,6 +475,18 @@ describe("chatRunReducer — reconcile (the send-race guard)", () => {
     expect(s.reloadToken).toBe(before.reloadToken + 1);
   });
 
+  it("after a Stop, another run of the same chat shows live again", () => {
+    let s = run(initialRunState, { type: "send", text: "hi" }, { type: "sendAccepted", runId: "rA" }, { type: "stop" });
+    expect(s.stopped).toBe(true);
+    s = chatRunReducer(s, ev({ type: "text_delta", text: "late A", run_id: "rA" } as AgentEvent));
+    expect(s.stream).toBe(""); // the stopped run stays quiet
+    s = chatRunReducer(s, ev({ type: "text_delta", text: "B says hi", run_id: "rB" } as AgentEvent));
+    expect(s.stopped).toBe(false);
+    expect(s.runId).toBe("rB");
+    expect(s.stream).toContain("B says hi");
+    expect(isRunActive(s)).toBe(true);
+  });
+
   it("a 'still running' confirmation leaves the run untouched", () => {
     const before = run(initialRunState, { type: "send", text: "hi" }, { type: "sendAccepted", runId: "r1" });
     const s = chatRunReducer(before, { type: "reconcile", running: true });
