@@ -115,19 +115,20 @@ fn remote_denied_names() -> Vec<&'static str> {
 /// `duckyos_account.REMOTE_DENY | OFF_PC_DENY`, sorted. `test_panel_rest_workspace` holds
 /// it against Python's sets.
 const REMOTE_DENY_METHODS: &[&str] = &[
-    "adopt_tab_into_this_focus_window", "appdata_open", "apply_auto_update_now", "begin_native_window_move",
+    "add_gateway_account", "adopt_tab_into_this_focus_window", "appdata_open", "apply_auto_update_now", "begin_native_window_move",
     "begin_native_window_resize", "browser_clear_browsing_data", "browser_pane_close", "browser_pane_command",
     "browser_pane_hide_all", "browser_pane_list", "browser_pane_navigate", "browser_pane_open",
     "browser_pane_set_bounds", "browser_pane_snapshot", "browser_pane_state", "capture_list_shield",
     "chat_tool_view", "copy_text", "ducky_health_snapshot", "ducky_link_call", "ducky_link_list",
     "ducky_link_open", "ducky_link_rtc_connect", "ducky_self_care_run", "ducky_sync_copy", "ducky_sync_forget",
     "ducky_sync_list", "ducky_sync_now", "get_mcp_config", "get_verse_lsp_status", "get_window_bounds",
-    "hide_window", "inspect_project_folder", "is_window_maximized", "minimize_window", "native_capture_start",
+    "hide_window", "inspect_project_folder", "is_window_maximized", "minimize_window", "move_to_linux", "native_capture_start",
     "native_capture_stop", "native_menu_pick", "open_devtools", "open_focus_window", "open_focus_window_at_point",
     "open_focus_window_group", "pick_project_path", "queue_file_pick", "raise_focus_window", "reload_uefn_plugin",
     "remote_device_remove", "remote_devices_list", "remote_pair_decide", "report_update_ui", "rtc_event",
     "rtc_reply", "rtc_signal", "sandbox_apps", "sandbox_call", "sandbox_delete", "sandbox_open_folder",
-    "sandbox_relaunch", "sandbox_status", "sandbox_stop_program", "set_mcp_config",
+    "sandbox_relaunch", "sandbox_status", "sandbox_stop_program", "set_agent_allow_everything",
+    "set_agent_permission_mode", "set_gateway_account", "set_gateway_account_key", "set_mcp_config",
     "set_uefn_plugin_allowed_models", "set_uefn_plugin_secret", "set_window_bounds", "snip_screen",
     "start_verse_lsp", "stop_verse_lsp", "test_key", "test_uefn_plugin_secret", "toggle_maximize",
     "uses_native_window_chrome", "voice_open_windows_settings", "voice_win_stt_cancel", "voice_win_stt_poll",
@@ -354,5 +355,15 @@ mod tests {
         }
         assert!(denied.windows(2).all(|pair| pair[0] < pair[1]), "the deny list is not sorted and unique");
         assert!(!denied.contains(&"get_workspace_dock"));
+    }
+
+    #[test]
+    fn keys_exports_and_approval_switches_stay_on_this_pc() {
+        let methods = crate::api::methods();
+        let denied = remote_denied_names();
+        for name in ["move_to_linux", "set_agent_allow_everything", "set_agent_permission_mode", "add_gateway_account", "set_gateway_account", "set_gateway_account_key"] {
+            assert_eq!(methods[name].reach, crate::api::Reach::ThisPc, "{name}");
+            assert!(denied.contains(&name), "{name}: the remote page still shows it");
+        }
     }
 }

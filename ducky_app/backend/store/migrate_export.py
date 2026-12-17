@@ -54,6 +54,10 @@ def default_name() -> str:
 # --------------------------------------------------------------------------- collect
 
 
+# This PC's Remote identity and trusted devices: never exported, never imported over its own.
+_STAYS_HERE = frozenset({"remote_pc_key", "remote_viewers", "remote_pinned_pcs"})
+
+
 def _collect() -> dict[str, Any]:
     from backend.agent import secrets
     from backend.automations import bundles
@@ -71,7 +75,7 @@ def _collect() -> dict[str, Any]:
         "settings": settings.load_fields(),
         "plans": plans,
         "workflows": bundles.export_folder("", ""),
-        "keys": secrets.load_keys(use_cache=False),
+        "keys": {k: v for k, v in secrets.load_keys(use_cache=False).items() if k not in _STAYS_HERE},
     }
 
 
@@ -211,7 +215,7 @@ def import_archive(src: str | Path, passphrase: str) -> dict[str, Any]:
         made = bundles.import_bundle(bundle, "", name=f"From {str(manifest.get('os') or 'old PC').title()}")
         imported["workflows"] = len(made["workflows"])
 
-    keys = {str(k): str(v) for k, v in (data.get("keys") or {}).items() if v}
+    keys = {str(k): str(v) for k, v in (data.get("keys") or {}).items() if v and str(k) not in _STAYS_HERE}
     have_keys = secrets.load_keys(use_cache=False)
     new_keys = {k: v for k, v in keys.items() if k not in have_keys}
     skipped["keys"] = len(keys) - len(new_keys)

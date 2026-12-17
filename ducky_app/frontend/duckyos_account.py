@@ -1272,6 +1272,14 @@ OFF_PC_DENY = frozenset(
         "queue_file_pick",
         # Opens a folder in this PC's file manager: nothing for a phone or the website.
         "appdata_open",
+        # Every key and chat to a path the caller picks; keys and base URLs that would send
+        # this PC's model traffic elsewhere; approval cards switched off.
+        "move_to_linux",
+        "add_gateway_account",
+        "set_gateway_account",
+        "set_gateway_account_key",
+        "set_agent_allow_everything",
+        "set_agent_permission_mode",
     }
 )
 

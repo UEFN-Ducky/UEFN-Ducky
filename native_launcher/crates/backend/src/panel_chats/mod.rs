@@ -48,9 +48,10 @@ pub fn methods() -> HashMap<&'static str, Method> {
         };
     }
     HashMap::from([
-        ("set_agent_allow_everything", Method { run: |api, args| Box::pin(permissions::set_agent_allow_everything(api, args)), reach: Reach::Anyone }),
+        // Turning approval cards off is this PC's call: never a phone's or the website's.
+        ("set_agent_allow_everything", Method { run: |api, args| Box::pin(permissions::set_agent_allow_everything(api, args)), reach: Reach::ThisPc }),
         ("get_agent_permissions", Method { run: |api, args| Box::pin(permissions::get_agent_permissions(api, args)), reach: Reach::Anyone }),
-        ("set_agent_permission_mode", Method { run: |api, args| Box::pin(permissions::set_agent_permission_mode(api, args)), reach: Reach::Anyone }),
+        ("set_agent_permission_mode", Method { run: |api, args| Box::pin(permissions::set_agent_permission_mode(api, args)), reach: Reach::ThisPc }),
         ("remove_agent_permission_rule", Method { run: |api, args| Box::pin(permissions::remove_agent_permission_rule(api, args)), reach: Reach::Anyone }),
         ("clear_agent_permission_rules", Method { run: |api, args| Box::pin(permissions::clear_agent_permission_rules(api, args)), reach: Reach::Anyone }),
         ("list_saved_agent_permissions", Method { run: |api, args| Box::pin(permissions::list_saved_agent_permissions(api, args)), reach: Reach::Anyone }),

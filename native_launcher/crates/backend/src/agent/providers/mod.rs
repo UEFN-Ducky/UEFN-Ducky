@@ -34,19 +34,20 @@ use crate::api::{Api, Method, Reach};
 /// The panel calls answered here, by their name in `api_contract.json`.
 pub fn methods() -> HashMap<&'static str, Method> {
     macro_rules! table {
-        ($($name:ident,)*) => {
-            HashMap::from([$((stringify!($name), Method { run: |api, args| Box::pin(panel::$name(api, args)), reach: Reach::Anyone }),)*])
+        ($($name:ident => $reach:ident,)*) => {
+            HashMap::from([$((stringify!($name), Method { run: |api, args| Box::pin(panel::$name(api, args)), reach: Reach::$reach }),)*])
         };
     }
+    // A key or base URL a phone or the website set would send this PC's traffic to it.
     table! {
-        add_gateway_account,
-        rename_gateway_account,
-        reorder_gateway_accounts,
-        set_gateway_account,
-        set_chat_account,
-        get_chat_account,
-        set_gateway_account_key,
-        set_gateway_auto_switch,
+        add_gateway_account => ThisPc,
+        rename_gateway_account => Anyone,
+        reorder_gateway_accounts => Anyone,
+        set_gateway_account => ThisPc,
+        set_chat_account => Anyone,
+        get_chat_account => Anyone,
+        set_gateway_account_key => ThisPc,
+        set_gateway_auto_switch => Anyone,
     }
 }
 

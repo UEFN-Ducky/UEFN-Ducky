@@ -54,6 +54,9 @@ const P: u32 = 1;
 const MAX_MEM: u64 = 256 * 1024 * 1024;
 pub const MIN_PASSPHRASE: usize = 8;
 const DAMAGED: &str = "This archive is damaged.";
+/// This PC's Remote identity and the devices it trusts: never exported, never imported
+/// over this PC's own (an archive could otherwise hand its maker this PC's trust).
+const STAYS_HERE: [&str; 3] = [super::remote_trust::PC_KEY, super::remote_trust::VIEWERS_KEY, super::remote_trust::PINNED_KEY];
 const NOT_ONE: &str = "This file isn't a Ducky move archive.";
 
 // ------------------------------------------------------------------ scrypt (RFC 7914)
@@ -218,7 +221,8 @@ async fn collect(api: &Api) -> Result<Value, String> {
     let folders: Vec<Value> = chats.folders_list_all_projects(who).await.map_err(failed)?.into_iter().map(|(p, f)| json!({"project_id": p, "folders": f})).collect();
     let settings = api.repos.settings().await.map_err(failed)?.load_fields().await.map_err(failed)?;
     let workflows = bundles::export_folder(api, "", "").await?.unwrap_or_else(|| json!({"workflows": []}));
-    Ok(json!({"chats": convs, "folders": folders, "settings": settings, "plans": plan_rows, "workflows": workflows, "keys": all_keys(api).await?}))
+    let keys: Fields = all_keys(api).await?.into_iter().filter(|(name, _)| !STAYS_HERE.contains(&name.as_str())).collect();
+    Ok(json!({"chats": convs, "folders": folders, "settings": settings, "plans": plan_rows, "workflows": workflows, "keys": keys}))
 }
 
 /// Every key that opens on this PC (`secrets.load_keys`).
@@ -255,6 +259,10 @@ fn write_archive(dest: &str, passphrase: &str, data: &Value) -> Result<Value, St
     let mut path = PathBuf::from(dest);
     if path.as_os_str().is_empty() || path.is_dir() {
         path = path.join(default_name());
+    }
+    // The rename below replaces what is there: only an older move archive may be.
+    if path.exists() && entry(&path, MANIFEST).is_err() {
+        return Err(format!("{} already exists and isn't a Ducky move archive: pick a folder or a new name.", path.display()));
     }
     let (mut salt, mut nonce) = ([0u8; 16], [0u8; 12]);
     OsRng.fill_bytes(&mut salt);
@@ -427,7 +435,8 @@ pub async fn import_archive(api: &Api, src: &str, passphrase: &str) -> Result<Va
         imported_workflows = made["workflows"].as_array().map_or(0, Vec::len);
     }
 
-    let given: Vec<(String, String)> = data["keys"].as_object().into_iter().flatten().filter(|(_, v)| truthy(v)).map(|(k, v)| (k.clone(), pystr(v))).collect();
+    let given: Vec<(String, String)> =
+        data["keys"].as_object().into_iter().flatten().filter(|(k, v)| truthy(v) && !STAYS_HERE.contains(&k.as_str())).map(|(k, v)| (k.clone(), pystr(v))).collect();
     let have = all_keys(api).await?;
     let new: Vec<&(String, String)> = given.iter().filter(|(k, _)| !have.contains_key(k)).collect();
     for (name, value) in &new {
@@ -488,6 +497,23 @@ mod tests {
         assert_eq!(title("old PC"), "Old Pc");
         let name = default_name();
         assert!(name.starts_with("ducky-move-20") && name.ends_with(".zip") && name.len() == "ducky-move-2026-11-28.zip".len());
+    }
+
+    #[test]
+    fn an_export_never_replaces_a_file_that_is_not_an_archive() {
+        let dir = std::env::temp_dir().join(format!("ducky-move-dest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let notes = dir.join("notes.txt");
+        std::fs::write(&notes, "mine").unwrap();
+        let error = write_archive(&notes.to_string_lossy(), "correct horse", &json!({})).unwrap_err();
+        assert!(error.contains("isn't a Ducky move archive"), "{error}");
+        assert_eq!(std::fs::read_to_string(&notes).unwrap(), "mine");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_remote_identity_stays_on_this_pc() {
+        assert_eq!(STAYS_HERE, ["remote_pc_key", "remote_viewers", "remote_pinned_pcs"]);
     }
 
     #[test]
