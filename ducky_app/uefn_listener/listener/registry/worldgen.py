@@ -372,6 +372,25 @@ def _content_root() -> str:
     )
 
 
+_OWN_MESH_PREFIX = "SM_WG_"
+
+
+def _worldgen_owned(folder: str, name: str) -> bool:
+    """A mesh this tool made: its own name prefix, or anything in its default folder."""
+    return name.startswith(_OWN_MESH_PREFIX) or folder.rstrip("/") == _asset_folder("").rstrip("/")
+
+
+def removable_terrain_asset(name: str, prefix: str) -> str:
+    """How ``terrain_remove_generated`` may remove an asset named ``name``: "own" (this tool's
+    terrain, replaced freely), "checked" (matches the caller's prefix: only when nothing uses
+    it) or "" (left alone). A prefix under 4 characters ("S") matches nothing."""
+    if name.startswith("SM_WG_Terrain"):
+        return "own"
+    if len(prefix) >= 4 and name.startswith(prefix):
+        return "checked"
+    return ""
+
+
 def _asset_folder(folder: str = "") -> str:
     f = (folder or "").strip()
     if not f:
@@ -572,6 +591,12 @@ def _create_heightfield_mesh_actor(
         name = f"SM_{name}"
     asset_path = f"{folder}/{name}"
     if unreal.EditorAssetLibrary.does_asset_exist(asset_path):
+        # Rebuilding this tool's own terrain replaces it in place; any other asset of that
+        # name (a mesh the level uses) is never deleted to make room.
+        if not _worldgen_owned(folder, name):
+            raise ValueError(
+                f"{asset_path} already exists and wasn't made by the terrain tool: pick another asset_name"
+            )
         unreal.EditorAssetLibrary.delete_asset(asset_path)
 
     create_opts = unreal.GeometryScriptCreateNewStaticMeshAssetOptions()
@@ -692,14 +717,25 @@ def terrain_remove_generated(folder_prefix: str = "", asset_name_prefix: str = "
     lookup.invalidate()
 
     removed_assets = []
-    prefix = asset_name_prefix or "SM_WG_Terrain"
+    refused_assets = []
+    prefix = (asset_name_prefix or "").strip()
     folder = _asset_folder("")
     try:
+        from listener.asset_delete import delete_unreferenced_project_asset
+
         for ap in unreal.EditorAssetLibrary.list_assets(folder, recursive=True) or []:
-            name = str(ap).rsplit("/", 1)[-1].split(".")[0]
-            if name.startswith(prefix) or name.startswith("SM_WG_Terrain"):
-                if unreal.EditorAssetLibrary.delete_asset(str(ap).split(".")[0]):
+            path = str(ap).split(".")[0]
+            how = removable_terrain_asset(path.rsplit("/", 1)[-1], prefix)
+            if how == "own":
+                if unreal.EditorAssetLibrary.delete_asset(path):
                     removed_assets.append(str(ap))
+            elif how == "checked":
+                # Someone else's mesh that only shares the prefix: never one still in use.
+                try:
+                    if delete_unreferenced_project_asset(path).get("removed"):
+                        removed_assets.append(str(ap))
+                except ValueError as exc:
+                    refused_assets.append({"path": path, "why": str(exc)})
     except Exception:
         pass
     return {
@@ -708,6 +744,7 @@ def terrain_remove_generated(folder_prefix: str = "", asset_name_prefix: str = "
         "removed_actor_count": len(removed_actors),
         "removed_assets": removed_assets,
         "removed_asset_count": len(removed_assets),
+        **({"refused_assets": refused_assets} if refused_assets else {}),
     }
 
 
