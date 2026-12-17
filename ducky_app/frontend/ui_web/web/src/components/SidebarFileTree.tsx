@@ -197,6 +197,30 @@ function sortListing(entries: ProjectFileEntry[]): ProjectFileEntry[] {
   );
 }
 
+/** The selected paths without those inside another selected folder (deleting the folder
+ *  already takes them; trying them again only fails). */
+export function outermostPaths(paths: readonly string[]): string[] {
+  return paths.filter((path) => !paths.some((other) => other !== path && path.startsWith(`${other.replace(/\/+$/, "")}/`)));
+}
+
+/** `remove(path)` for each path on its own: what reached the trash and what failed. */
+export async function trashEach(
+  paths: readonly string[],
+  remove: (path: string) => Promise<{ trash_token?: string | null }>,
+): Promise<{ trashed: { path: string; token: string | null }[]; failures: { path: string; error: string }[] }> {
+  const trashed: { path: string; token: string | null }[] = [];
+  const failures: { path: string; error: string }[] = [];
+  for (const path of paths) {
+    try {
+      const result = await remove(path);
+      trashed.push({ path, token: result.trash_token ?? null });
+    } catch (e) {
+      failures.push({ path, error: e instanceof Error ? e.message : String(e) });
+    }
+  }
+  return { trashed, failures };
+}
+
 /**
  * The listing with moves that are still being saved already applied, so a moved file
  * shows in its new folder at once and a refresh that lands mid-move can't put it back.
@@ -1451,54 +1475,49 @@ export const SidebarFileTree = forwardRef<SidebarFileTreeHandle, SidebarFileTree
             : `Delete all ${count} selected items?`;
         const confirmLabel = count === 1 ? "Delete" : "Delete ALL";
         if (!(await confirm({ message, confirmLabel, danger: true }))) return;
-        try {
-          const trashed: { path: string; token: string | null }[] = [];
-          for (const path of paths) {
-            const result = await api.delete_project_entry(path);
-            trashed.push({ path, token: result.trash_token ?? null });
-          }
-          await refreshAfterMutation(parentPathRef.current);
-          setSelection(emptySelection());
-          keepTreeFocus("files");
-          if (undoHistory && trashed.some((item) => item.token)) {
-            const tokens = trashed.map((item) => item.token);
-            const pathsCopy = [...paths];
-            undoHistory.push("files", {
-              label: count === 1 ? `Delete ${entry.name}` : `Delete ${count} items`,
-              undo: async () => {
-                const a = getApi();
-                if (!a) return;
-                const restored: string[] = [];
-                for (let i = 0; i < trashed.length; i++) {
-                  const token = tokens[i];
-                  if (!token) continue;
+        // One item failing (a locked file) never loses the others' undo: each is tried on its
+        // own, the tree always refreshes, and whatever reached the trash gets its undo entry.
+        const targets = outermostPaths(paths);
+        const { trashed, failures } = await trashEach(targets, (path) => api.delete_project_entry(path));
+        await refreshAfterMutation(parentPathRef.current).catch(() => undefined);
+        setSelection(emptySelection());
+        keepTreeFocus("files");
+        if (failures.length) setError(failures.map((f) => `${f.path}: ${f.error}`).join("\n"));
+        if (undoHistory && trashed.some((item) => item.token)) {
+          const tokens = trashed.map((item) => item.token);
+          const pathsCopy = trashed.map((item) => item.path);
+          undoHistory.push("files", {
+            label: trashed.length === 1 ? `Delete ${pathsCopy[0].split("/").pop()}` : `Delete ${trashed.length} items`,
+            undo: async () => {
+              const a = getApi();
+              if (!a) return;
+              const restored: string[] = [];
+              const errors: string[] = [];
+              for (let i = 0; i < tokens.length; i++) {
+                const token = tokens[i];
+                if (!token) continue;
+                try {
                   const r = await a.restore_trashed_entry(token);
                   tokens[i] = null;
                   restored.push(r.path);
+                } catch (e) {
+                  errors.push(e instanceof Error ? e.message : String(e));
                 }
-                window.dispatchEvent(
-                  new CustomEvent("ducky:project-files-imported", {
-                    detail: { paths: restored, errors: [] },
-                  }),
-                );
-              },
-              redo: async () => {
-                const a = getApi();
-                if (!a) return;
-                for (let i = 0; i < pathsCopy.length; i++) {
-                  const r = await a.delete_project_entry(pathsCopy[i]);
-                  tokens[i] = r.trash_token ?? null;
-                }
-                window.dispatchEvent(
-                  new CustomEvent("ducky:project-files-imported", {
-                    detail: { paths: [], errors: [] },
-                  }),
-                );
-              },
-            });
-          }
-        } catch (e) {
-          setError(e instanceof Error ? e.message : "Failed to delete");
+              }
+              window.dispatchEvent(new CustomEvent("ducky:project-files-imported", { detail: { paths: restored, errors } }));
+            },
+            redo: async () => {
+              const a = getApi();
+              if (!a) return;
+              const again = await trashEach(pathsCopy, (path) => a.delete_project_entry(path));
+              pathsCopy.forEach((path, i) => (tokens[i] = again.trashed.find((t) => t.path === path)?.token ?? null));
+              window.dispatchEvent(
+                new CustomEvent("ducky:project-files-imported", {
+                  detail: { paths: [], errors: again.failures.map((f) => `${f.path}: ${f.error}`) },
+                }),
+              );
+            },
+          });
         }
       },
       [clipboardPathsForEntry, confirm, refreshAfterMutation, undoHistory],

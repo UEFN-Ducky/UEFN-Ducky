@@ -5,12 +5,29 @@ import { UndoHistoryProvider, useUndoHistoryOptional } from "../navigation/UndoH
 import { useUndoShortcuts } from "../navigation/useUndoShortcuts";
 import type { ProjectFileEntry } from "../types/panel";
 import { setProjectContentRoot } from "../verse-editor/utils/isVerseFile";
-import { SidebarFileTree, withPendingMoves } from "./SidebarFileTree";
+import { outermostPaths, SidebarFileTree, trashEach, withPendingMoves } from "./SidebarFileTree";
 
 vi.mock("../contexts/ConfirmModalContext", () => ({ useConfirmModal: () => ({ confirm: async () => true }) }));
 vi.mock("../hooks/usePluginContributions", () => ({ usePluginContributions: () => ({}), pluginContributesSettingsTab: () => false }));
 vi.mock("../hooks/usePluginUiPrefs", () => ({ usePluginUiPrefs: () => ({ prefs: {}, setPref: () => {} }) }));
 vi.mock("./editor/FileTabHoverCard", () => ({ FileTabHoverCard: ({ children }: { children: unknown }) => children }));
+
+describe("deleting several items", () => {
+  it("skips items inside a selected folder", () => {
+    expect(outermostPaths(["Content/Art", "Content/Art/a.png", "Content/b.verse", "Content/Artwork"])).toEqual(["Content/Art", "Content/b.verse", "Content/Artwork"]);
+  });
+
+  it("keeps what reached the trash when one item fails, so its undo exists", async () => {
+    const remove = vi.fn(async (path: string) => {
+      if (path === "b") throw new Error("locked");
+      return { trash_token: `t-${path}` };
+    });
+    const { trashed, failures } = await trashEach(["a", "b", "c"], remove);
+    expect(trashed).toEqual([{ path: "a", token: "t-a" }, { path: "c", token: "t-c" }]);
+    expect(failures).toEqual([{ path: "b", error: "locked" }]);
+    expect(remove).toHaveBeenCalledTimes(3);
+  });
+});
 
 const dir = (path: string): ProjectFileEntry => ({ name: path.split("/").pop()!, path, is_dir: true, read_only: false } as ProjectFileEntry);
 const file = (path: string): ProjectFileEntry => ({ name: path.split("/").pop()!, path, is_dir: false, read_only: false } as ProjectFileEntry);
