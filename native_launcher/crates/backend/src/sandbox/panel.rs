@@ -1004,13 +1004,23 @@ fn preview_answer(reg: &crate::sandbox::registry::Registry, args: &Fields) -> Va
     if image.trim().is_empty() {
         return refusal("invalid", "Name an image, like alpine:3.".into(), None);
     }
+    let project = pick(args, "project");
+    let chat = Some(asking_chat(args)).filter(|c| !c.is_empty()).unwrap_or_else(|| project.clone());
+    let owner = OwnerKey::new(chat.clone(), project);
+    // The chat's own build (`app:current`, `ducky-<short>/…`) is its local image, as a run reads
+    // it; without this the preview looked it up on Docker Hub.
+    let asked = image.clone();
+    let image = match crate::sandbox::containers::run_name(&owner, &image, &crate::sandbox::builds::history(&chat)) {
+        Ok(full) if full.starts_with("localhost/") => full,
+        Ok(_) => image,
+        Err(why) => return refusal("invalid", why, None),
+    };
     let r = Reference::parse(&image);
-    let owner = OwnerKey::new(asking_chat(args), pick(args, "project"));
-    // ponytail: `image` (ImageInfo) stays null: no image inspect is on main for the panel yet.
-    let mut preview = json!({"ref": image, "image": null, "cached": false, "registry": if r.is_local() { "local_only" } else { "reachable" }, "host_platform": reg.platform, "platform_ok": true, "source": r.source(), "platform": reg.platform});
+    let mut preview = json!({"ref": asked, "image": null, "cached": false, "registry": if r.is_local() { "local_only" } else { "reachable" }, "host_platform": reg.platform, "platform_ok": true, "source": r.source(), "platform": reg.platform});
     // The store only (`Registry::peek`): asking the registry pulls the image.
     match reg.peek(&owner, &image) {
         Ok(resolved) => {
+            preview["image"] = reg.image_info(&image).unwrap_or(Value::Null);
             preview["cached"] = resolved.cached.into();
             preview["describe"] = reg.describe(&image, &resolved).into();
             preview["digest"] = resolved.id.into();

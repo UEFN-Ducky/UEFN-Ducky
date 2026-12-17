@@ -243,6 +243,11 @@ pub trait Client: Send + Sync {
     fn built(&self, r: &Reference, digest: Option<&str>) -> Result<String, String> {
         self.cached_for_use(r, digest).ok_or_else(String::new)
     }
+    /// The store's facts about `r` (id, platform, size, layer count) for a preview; None when
+    /// the client can't say. Reads only.
+    fn info(&self, _r: &Reference) -> Option<Value> {
+        None
+    }
 }
 
 /// When Ducky asks the registry.
@@ -304,9 +309,17 @@ impl Registry {
     pub fn peek(&self, owner: &OwnerKey, image: &str) -> Result<Resolved, Unresolved> {
         let r = Reference::parse(image);
         let id = self.client.cached(&r, r.digest.as_deref()).ok_or(Unresolved::NotCached)?;
+        if r.is_local() {
+            return Ok(Resolved { id, cached: true });
+        }
         check_pin(&r, &id)?;
         self.authorize(owner, &id)?;
         Ok(Resolved { id, cached: true })
+    }
+
+    /// What the VM's store says about `image` (id, platform, size, layers), asking no registry.
+    pub fn image_info(&self, image: &str) -> Option<Value> {
+        self.client.info(&Reference::parse(image))
     }
 
     /// `docker.io/library/alpine:3 for linux/amd64 → sha256:…`
@@ -501,6 +514,14 @@ impl PodmanClient {
     }
 
     /// [`PodmanClient::inspect`], or what Podman said when it found nothing.
+    fn store_info(&self, r: &Reference) -> Option<Value> {
+        let out = self.inspect_why(&r.source(), "{{.Id}}|{{.Os}}/{{.Architecture}}|{{.Size}}|{{len .RootFS.Layers}}", INSPECT_TIMEOUT).ok()?;
+        let mut f = out.split('|');
+        let id = f.next()?;
+        let id = if id.starts_with("sha256:") { id.to_string() } else { format!("sha256:{id}") };
+        Some(json!({"id": id, "platform": f.next()?, "size": f.next()?.parse::<u64>().ok()?, "layers": f.next()?.parse::<u64>().ok()?}))
+    }
+
     fn inspect_why(&self, name: &str, format: &str, timeout: Duration) -> Result<String, String> {
         let args: Vec<String> = ["image", "inspect", "--format", format, name].iter().map(|a| a.to_string()).collect();
         match (self.run)(&args, timeout) {
@@ -517,6 +538,10 @@ fn last_line(text: &str) -> &str {
 }
 
 impl Client for PodmanClient {
+    fn info(&self, r: &Reference) -> Option<Value> {
+        self.store_info(r)
+    }
+
     // ponytail: Podman has no platform-aware remote digest read, so the manifest step pulls
     // (`-q`) and reads the digest back; the later `pull` of that digest is then a cache hit.
     fn manifest(&self, r: &Reference, platform: &str, auth: Option<&Secret>) -> Result<Manifest, PullError> {
@@ -1152,6 +1177,19 @@ mod tests {
         assert_eq!(reg.resolve(&chat("a1"), image), Ok(Resolved { id: "sha256:4f1c0ffee".into(), cached: true }));
         // A public image is never answered by its id: its digest is what a pin and a grant check.
         assert_eq!(reg.client.cached_for_use(&Reference::parse("alpine:3.20"), None).as_deref(), Some("sha256:adb6manifest"));
+    }
+
+    #[test]
+    fn a_preview_reads_a_local_build_from_the_store_only() {
+        let reg = local_registry(Box::new(|args, _| match args[3].as_str() {
+            f if f.starts_with("{{.Id}}|") => Ok((true, "4f1c0ffee|linux/amd64|5242880|3\n".into(), String::new())),
+            "{{.Id}}" => Ok((true, "4f1c0ffee\n".into(), String::new())),
+            other => panic!("asked {other}"),
+        }));
+        let image = "localhost/ducky-ducky-fx/app:current";
+        assert_eq!(reg.peek(&chat("a1"), image), Ok(Resolved { id: "sha256:4f1c0ffee".into(), cached: true }));
+        let info = json!({"id": "sha256:4f1c0ffee", "platform": "linux/amd64", "size": 5_242_880, "layers": 3});
+        assert_eq!(reg.image_info(image), Some(info));
     }
 
     #[test]
