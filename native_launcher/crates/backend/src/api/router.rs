@@ -259,9 +259,25 @@ fn has_secret(headers: &HeaderMap) -> bool {
 /// a browser's Origin (when it sends one) is that same host, so no other site's page can
 /// call in (`panel_httpd.request_is_authorized`, `webview.panel_post_origin_allowed`).
 fn caller_ok(headers: &HeaderMap) -> bool {
+    signed_in(headers) && same_origin(headers)
+}
+
+/// A browser's Origin, when it sends one, is the request's own Host: no other site's page.
+fn same_origin(headers: &HeaderMap) -> bool {
     let header = |name: &str| headers.get(name).and_then(|h| h.to_str().ok()).map(|h| h.trim().to_lowercase());
     let same_host = |origin: String| origin.split_once("://").is_some_and(|(_, at)| Some(at) == header("host").as_deref());
-    signed_in(headers) && (!headers.contains_key("origin") || header("origin").is_some_and(same_host))
+    !headers.contains_key("origin") || header("origin").is_some_and(same_host)
+}
+
+/// What every entry outside [`call`] checks first (`/__panel_rpc`, `/__panel_open_files`,
+/// `/__panel_events`, `/__panel_event`, `/__panel_shared_mcp`): the launcher's secret, and no
+/// other site's Origin. A page elsewhere can POST `text/plain` here with no CORS preflight.
+pub(crate) fn trusted(headers: &HeaderMap) -> bool {
+    trusted_with(headers, LOCAL_SECRET.get().map(String::as_str))
+}
+
+fn trusted_with(headers: &HeaderMap, secret: Option<&str>) -> bool {
+    carries_secret(headers, secret) && same_origin(headers)
 }
 
 impl Reach {
@@ -471,7 +487,7 @@ pub async fn call(
 
 /// `GET /__panel_events?since=N`: a window's long-poll.
 pub async fn events(State(api): State<Arc<Api>>, headers: HeaderMap, uri: Uri) -> (StatusCode, Json<Value>) {
-    if !has_secret(&headers) {
+    if !trusted(&headers) {
         return refused(StatusCode::UNAUTHORIZED, REFUSED);
     }
     if !signed_in(&headers) {
@@ -492,7 +508,7 @@ pub async fn events(State(api): State<Arc<Api>>, headers: HeaderMap, uri: Uri) -
 /// so the app starts it as its own child (`passthrough::start_daemon`). Missing here, it was a
 /// 404 and agents' tools came back only when a new chat started one (S9.23).
 pub async fn shared_mcp(State(api): State<Arc<Api>>, headers: HeaderMap) -> Result<Json<Value>, StatusCode> {
-    if !has_secret(&headers) {
+    if !trusted(&headers) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     if !host_is_local(&headers) {
@@ -503,7 +519,7 @@ pub async fn shared_mcp(State(api): State<Arc<Api>>, headers: HeaderMap) -> Resu
 }
 
 pub async fn publish(State(api): State<Arc<Api>>, headers: HeaderMap, body: Bytes) -> StatusCode {
-    if !has_secret(&headers) {
+    if !trusted(&headers) {
         return StatusCode::UNAUTHORIZED;
     }
     if !host_is_local(&headers) {
@@ -637,6 +653,30 @@ mod tests {
         assert!(!carries_secret(&headers(&[("x-ducky-local-secret", "s3cres")]), Some("s3cret")));
         assert!(carries_secret(&headers(&[("x-ducky-local-secret", "s3cret")]), Some("s3cret")));
         assert!(carries_secret(&headers(&[("sec-websocket-protocol", "chat, ducky-secret.s3cret")]), Some("s3cret")));
+    }
+
+    #[test]
+    fn a_trusted_entry_wants_the_secret_and_no_other_sites_origin() {
+        let s = Some("s3cret");
+        assert!(trusted_with(&headers(&[("x-ducky-local-secret", "s3cret")]), s), "secret, no Origin (rpc.py, the hand-off)");
+        assert!(!trusted_with(&headers(&[]), s), "no secret");
+        let evil = [("x-ducky-local-secret", "s3cret"), ("host", "127.0.0.1:8765"), ("origin", "https://evil.example")];
+        assert!(!trusted_with(&headers(&evil), s), "another site's page");
+        let own = [("x-ducky-local-secret", "s3cret"), ("host", "127.0.0.1:8765"), ("origin", "http://127.0.0.1:8765")];
+        assert!(trusted_with(&headers(&own), s), "the page itself");
+    }
+
+    #[test]
+    fn every_entry_outside_call_checks_trusted_first() {
+        let code = |source: &'static str| &source[..source.find("\nmod tests {").expect("the tests module")];
+        let sources = [code(include_str!("router.rs")), code(include_str!("../lib.rs"))];
+        let entries = ["pub async fn events(", "pub async fn shared_mcp(", "pub async fn publish(", "async fn open_files(", "async fn panel_rpc(", "async fn panel_rpc_leg("];
+        for entry in entries {
+            let source = sources.iter().find(|s| s.contains(entry)).unwrap_or_else(|| panic!("{entry} moved"));
+            let body = &source[source.find(entry).unwrap()..];
+            let first_if = body.find("if !").unwrap_or_else(|| panic!("{entry}: no check"));
+            assert!(body[first_if..].starts_with("if !trusted(&headers)") || body[first_if..].starts_with("if !api::router::trusted(&headers)"), "{entry}: trusted is not its first check");
+        }
     }
 
     #[test]

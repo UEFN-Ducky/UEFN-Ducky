@@ -321,6 +321,9 @@ fn routes(api: Arc<api::Api>) -> Router {
 /// `uefn-ducky://` links for the page's queue. A second launch also raises the window;
 /// `?show=0` is the launcher handing over its own first launch, which raises nothing.
 async fn open_files(uri: Uri, headers: HeaderMap, body: Bytes) -> (StatusCode, Json<Value>) {
+    if !api::router::trusted(&headers) {
+        return untrusted();
+    }
     if !from_this_pc(&headers) {
         return (StatusCode::FORBIDDEN, Json(json!({"error": "forbidden"})));
     }
@@ -374,6 +377,11 @@ fn rpc_reply(status: StatusCode, body: Value) -> (StatusCode, Json<Value>) {
     (status, Json(body))
 }
 
+/// No local secret, or another site's Origin ([`api::router::trusted`]).
+fn untrusted() -> (StatusCode, Json<Value>) {
+    rpc_reply(StatusCode::UNAUTHORIZED, json!({"error": api::router::REFUSED}))
+}
+
 /// One leg's answer: the result, or `{pending, request_id}` while nobody has answered.
 fn rpc_leg(request_id: &str, result: Option<Value>) -> (StatusCode, Json<Value>) {
     match result {
@@ -389,6 +397,9 @@ fn rpc_leg(request_id: &str, result: Option<Value>) -> (StatusCode, Json<Value>)
 /// alerts stay with Python's tray until notifications move.
 async fn panel_rpc(State(api): State<Arc<api::Api>>, headers: HeaderMap, body: Bytes) -> (StatusCode, Json<Value>) {
     use panel_rest::ui_rpc;
+    if !api::router::trusted(&headers) {
+        return untrusted();
+    }
     if !from_this_pc(&headers) {
         return rpc_reply(StatusCode::FORBIDDEN, json!({"error": "forbidden"}));
     }
@@ -433,6 +444,9 @@ async fn panel_rpc(State(api): State<Arc<api::Api>>, headers: HeaderMap, body: B
 
 /// `GET /__panel_rpc?id=<request_id>`: the next leg of a request still waiting.
 async fn panel_rpc_leg(headers: HeaderMap, uri: Uri) -> (StatusCode, Json<Value>) {
+    if !api::router::trusted(&headers) {
+        return untrusted();
+    }
     if !from_this_pc(&headers) {
         return rpc_reply(StatusCode::FORBIDDEN, json!({"error": "forbidden"}));
     }
