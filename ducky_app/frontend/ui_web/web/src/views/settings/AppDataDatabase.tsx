@@ -235,6 +235,9 @@ export function SearchIndexCard({ refreshKey }: { refreshKey: number }) {
     try {
       await api.search_rebuild();
       await load();
+    } catch (e) {
+      const error = `Rebuild failed: ${e instanceof Error ? e.message : String(e)}`;
+      setStatus((s) => ({ ...(s || {}), error }) as SearchStatus);
     } finally {
       setRebuilding(false);
     }
@@ -308,6 +311,8 @@ export function AppDataDatabase({ onOpenRel }: { onOpenRel: (rel: string) => voi
           setNote(describe(result));
         }
         await reload();
+      } catch (e) {
+        setNote(e instanceof Error ? e.message : String(e));
       } finally {
         setBusy(null);
       }

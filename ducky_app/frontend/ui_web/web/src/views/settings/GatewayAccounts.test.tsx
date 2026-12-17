@@ -105,6 +105,21 @@ it("Make default calls set_gateway_account and moves the star", async () => {
   expect(screen.getByRole("button", { name: "Make Personal default" })).toBeTruthy();
 });
 
+it("a failed Make default puts the star back and says why", async () => {
+  render(<GatewayAccounts provider="claude_code" kind="login" />);
+  await screen.findByText("Work");
+  api.set_gateway_account.mockRejectedValueOnce(new Error("backend down"));
+  fireEvent.click(screen.getByRole("button", { name: "Make Work default" }));
+  await screen.findByText("backend down");
+  await waitFor(() => expect(within(row("Personal")).getByText("★ Default")).toBeTruthy());
+});
+
+it("a list call that throws shows its error instead of nothing", async () => {
+  api.list_gateway_accounts.mockRejectedValue(new Error("list failed"));
+  render(<GatewayAccounts provider="claude_code" kind="login" />);
+  await screen.findByText("list failed");
+});
+
 it("asks before removing and only removes on yes", async () => {
   confirm.mockResolvedValueOnce(false);
   render(<GatewayAccounts provider="claude_code" kind="login" />);

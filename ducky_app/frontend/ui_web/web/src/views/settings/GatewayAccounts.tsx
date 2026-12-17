@@ -125,7 +125,9 @@ export function GatewayAccounts({ provider, kind, title, keyUrl }: {
     async (refresh = false) => {
       const api = getApi();
       if (!api?.list_gateway_accounts) return;
-      const res = await api.list_gateway_accounts(provider);
+      const res = await api
+        .list_gateway_accounts(provider)
+        .catch((e: unknown) => ({ ok: false as const, error: e instanceof Error ? e.message : String(e) }));
       if (!res.ok) {
         setNote(res.error);
         return;
@@ -170,7 +172,10 @@ export function GatewayAccounts({ provider, kind, title, keyUrl }: {
   const api = () => getApi();
   const makeDefault = (a: GatewayAccountDto) => {
     setDefaultId(a.id);
-    void run(() => api()?.set_gateway_account?.(provider, a.id), `${a.label} is the default for new chats.`);
+    void run(() => api()?.set_gateway_account?.(provider, a.id), `${a.label} is the default for new chats.`).then(
+      // The pick was shown before the call: a failure reloads the real default.
+      (ok) => ok || load(),
+    );
   };
   /** True once a CLI install the plugin is running for this row has finished cleanly. */
   const waitForInstall = async (id: string): Promise<boolean> => {
@@ -232,13 +237,17 @@ export function GatewayAccounts({ provider, kind, title, keyUrl }: {
     const names = new Set(accounts.map((a) => a.label));
     let n = accounts.length + 1;
     while (names.has(`Account ${n}`)) n += 1;
-    const res = await api()?.add_gateway_account?.(provider, `Account ${n}`, "login");
-    if (!res?.ok) return setNote(res && !res.ok ? res.error : "Update Ducky to manage accounts.");
-    // A sign-in that couldn't start leaves no empty row behind (three "Account 2" rows
-    // piled up while Claude Code wasn't installed).
-    if (!(await startLogin(res.id))) {
-      await api()?.remove_gateway_account?.(provider, res.id);
-      await load();
+    try {
+      const res = await api()?.add_gateway_account?.(provider, `Account ${n}`, "login");
+      if (!res?.ok) return setNote(res && !res.ok ? res.error : "Update Ducky to manage accounts.");
+      // A sign-in that couldn't start leaves no empty row behind (three "Account 2" rows
+      // piled up while Claude Code wasn't installed).
+      if (!(await startLogin(res.id))) {
+        await api()?.remove_gateway_account?.(provider, res.id);
+        await load();
+      }
+    } catch (e) {
+      setNote(e instanceof Error ? e.message : String(e));
     }
   };
   const move = (index: number, delta: number) => {

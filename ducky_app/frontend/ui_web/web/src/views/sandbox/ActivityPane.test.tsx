@@ -68,6 +68,35 @@ function row(id: string) {
   return el;
 }
 
+describe("poll loop", () => {
+  it("a refresh still waiting when polling stops starts no second loop", async () => {
+    vi.useFakeTimers();
+    try {
+      let release!: (r: JobsReply) => void;
+      let calls = 0;
+      const api = fakeApi([{ jobs: [] }]);
+      api.jobs.mockImplementation(() => {
+        calls++;
+        return calls === 2 ? new Promise<JobsReply>((r) => (release = r)) : Promise.resolve({ jobs: [] });
+      });
+      const view = render(<ActivityPane api={api} pollMs={100} now={now} />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100);
+      });
+      expect(calls).toBe(2);
+      view.rerender(<ActivityPane api={api} pollMs={0} now={now} />);
+      await act(async () => {
+        release({ jobs: [] });
+        await vi.advanceTimersByTimeAsync(1_000);
+      });
+      // Only the re-run's own refresh: the old loop must not reschedule itself.
+      expect(calls).toBe(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("job strip", () => {
   it("shows queued, active and finished jobs with phase, elapsed, progress and service", async () => {
     const api = fakeApi([

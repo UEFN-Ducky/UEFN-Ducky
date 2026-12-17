@@ -395,15 +395,21 @@ export default function ActivityPane({
     void refresh();
     if (!pollMs) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    // A refresh awaiting across a re-run must not start a second loop.
+    let stopped = false;
     const loop = () => {
       timer = setTimeout(async () => {
         await refresh();
+        if (stopped) return;
         tick((n) => n + 1);
         if (!mounted.current.signal.aborted) loop();
       }, pollMs);
     };
     loop();
-    return () => clearTimeout(timer);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
   }, [refresh, pollMs]);
 
   // Keep the selection on the same id; drop it when that job is gone.

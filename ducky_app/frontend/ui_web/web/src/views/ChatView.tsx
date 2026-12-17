@@ -566,11 +566,14 @@ function ChatViewBody({ layoutMode, sidebarRefresh, projectSlug, projectPath }: 
   useEffect(() => {
     const api = getApi();
     if (!api?.consume_pending_open_files) return;
-    void api.consume_pending_open_files().then((paths) => {
-      (paths ?? []).forEach((p, i) => {
-        if (typeof p === "string" && p) openExternalFileTab(p, { activate: i === 0 });
-      });
-    });
+    api.consume_pending_open_files().then(
+      (paths) => {
+        (paths ?? []).forEach((p, i) => {
+          if (typeof p === "string" && p) openExternalFileTab(p, { activate: i === 0 });
+        });
+      },
+      (e) => console.warn("[ChatView] pending open files", e),
+    );
   }, [openExternalFileTab]);
 
   // Tester dock "Create test": open the new Tester chat + draft without freezing the bridge.

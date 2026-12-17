@@ -497,7 +497,7 @@ export function AgentTab() {
 
   useEffect(() => {
     return onApiReady((api) => {
-      void api.get_key_status().then(setKeySaved);
+      api.get_key_status().then(setKeySaved, () => { /* keep the last known state */ });
     });
   }, []);
 
@@ -526,7 +526,7 @@ export function AgentTab() {
       void refreshModelsCatalog();
       void refreshAgentOk();
       const api = getApi();
-      if (api) void api.get_key_status().then(setKeySaved);
+      if (api) api.get_key_status().then(setKeySaved, () => { /* keep the last known state */ });
     });
   }, [handleKeyTestPush, refreshAgentOk]);
 
