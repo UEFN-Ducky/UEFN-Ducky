@@ -1342,6 +1342,9 @@ fn stacks_refused(case: &str) {
 // Live cases: the same steps and checks on either side
 
 enum Project {
+    // ponytail: unbuilt while stacks are out of this version (`open` answers the refusal);
+    // its steps stay for when they come back.
+    #[allow(dead_code)]
     Ducky(DuckyProject),
     Engine(Live),
 }

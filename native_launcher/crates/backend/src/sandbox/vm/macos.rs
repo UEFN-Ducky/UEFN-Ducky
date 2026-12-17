@@ -335,6 +335,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(unix)] // macOS paths: on Windows `/Users/runner` has no drive, so it is not absolute
     fn the_lima_home_is_the_accounts_whatever_home_a_process_was_given() {
         let (account, child) = (Some(PathBuf::from("/Users/runner")), Some(PathBuf::from("/private/tmp/walls-1/home")));
         // A live case's child (its own HOME) and the set-up (the real one) find one Lima home.
