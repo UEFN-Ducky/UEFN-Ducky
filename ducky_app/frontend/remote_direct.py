@@ -91,7 +91,10 @@ def _connect(args: dict[str, Any] | None) -> dict[str, Any]:
     raw = args if isinstance(args, dict) else {}
     session = str(raw.get("session") or "").strip()
     offer = _clean_sdp(raw.get("offer"))
-    protocol = int(raw.get("protocol") or 0)
+    try:
+        protocol = int(raw.get("protocol") or 0)
+    except (TypeError, ValueError):
+        protocol = -1  # a non-number is a mismatch, answered below (this never raises)
     if not session or len(session) > 64 or not session.isalnum():
         return {"error": "invalid session"}
     if offer is None or offer["type"] != "offer":

@@ -299,7 +299,9 @@ pub async fn pair_request(store: &Store, args: &Value) -> (Value, Option<(String
     let mut rows = pending();
     let fresh = !rows.iter().any(|(vid, _)| *vid == id);
     if fresh && rows.len() >= PENDING_MAX {
-        return (json!({"ok": false, "error": "Too many devices are waiting for approval on this PC."}), None);
+        // The oldest waiting request makes room (rows are in arrival order): refusing let
+        // anyone who reaches the mailbox keep every slot full, so a real device never got in.
+        rows.remove(0);
     }
     let mut news = None;
     if fresh {

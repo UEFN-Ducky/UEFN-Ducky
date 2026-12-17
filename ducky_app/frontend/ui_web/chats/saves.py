@@ -95,6 +95,8 @@ def _host_owned(conv_id: str) -> bool:
 
 def _refuse_host_messages(conv_id: str) -> None:
     if conv_id not in _host_refused:
+        if len(_host_refused) >= 1000:  # it only stops a repeated log line
+            _host_refused.clear()
         _host_refused.add(conv_id)
         logging.getLogger(__name__).warning(
             "chat %s runs in an agent host: saved its metadata, not its messages", conv_id

@@ -108,6 +108,8 @@ def _schedule_auto_resume(conv_id: str, error: str, mode: str) -> bool:
     now = time.time()
     if now - _auto_resumed_at.get(conv_id, 0.0) < 600:
         return False
+    for old in [cid for cid, at in _auto_resumed_at.items() if now - at >= 600]:
+        _auto_resumed_at.pop(old, None)  # past the window they mean nothing: no growing map
     _auto_resumed_at[conv_id] = now
 
     def fire() -> None:

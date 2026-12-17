@@ -334,7 +334,10 @@ def pair_request(args: dict[str, Any] | None) -> dict[str, Any]:
         now = time.monotonic()
         _prune_pending(now)
         if vid not in _PENDING and len(_PENDING) >= PENDING_MAX:
-            return {"ok": False, "error": "Too many devices are waiting for approval on this PC."}
+            # The oldest waiting request makes room: refusing let anyone who reaches the
+            # mailbox keep every slot full for 10 minutes, so a real device never got in.
+            oldest = min(_PENDING, key=lambda v: _PENDING[v]["at"])
+            _PENDING.pop(oldest, None)
         fresh = vid not in _PENDING
         row = _PENDING.setdefault(vid, {"pub": pub, "label": label, "code": code, "at": now})
     if fresh:

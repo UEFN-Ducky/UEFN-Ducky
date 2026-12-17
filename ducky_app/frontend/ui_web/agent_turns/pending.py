@@ -176,8 +176,9 @@ def _hold_for_model(conv: Any, text: str, mode: str, attachments: list[dict[str,
             "parent": parent or "", "started_by": started_by}
     with _held_lock:
         held = _held_messages.setdefault(conv.id, [])
-        if not any(h["text"] == text for h in held):
-            held.append(item)
+        # Every send is kept, the same text twice too ("yes", "continue"): dropping one
+        # silently lost a real message. ponytail: the oldest past _HELD_MAX still goes.
+        held.append(item)
         del held[:-_HELD_MAX]
         count = len(held)
     push({"type": "model_needed", "conv_id": conv.id, "held": count, "text": why})
@@ -208,8 +209,11 @@ def release_held_for_model(conv_id: str) -> int:
         from frontend.ui_web.agent_turns.routing import run_message
 
         for item in held:
+            # A person's own send (no parent, no starter) runs as theirs: agent work goes
+            # through the agent queue and its seat cap, and a person's never did.
+            person = not item["parent"] and item["started_by"] is None
             run_message(conv_id, item["text"], item["mode"], "", attachments=item["attachments"] or None,
-                        parent=item["parent"], started_by=item["started_by"], queue_if_busy=True)
+                        parent=item["parent"], started_by=item["started_by"], queue_if_busy=not person)
 
     threading.Thread(target=_worker, daemon=True, name=f"held-for-model-{conv_id[:8]}").start()
     return len(held)

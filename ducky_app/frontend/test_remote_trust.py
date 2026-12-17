@@ -91,9 +91,15 @@ def test_a_request_waits_for_this_pcs_window_and_only_three_wait() -> None:
     assert rt.decide(rt.pub_id(pub), True)
     assert rt.pair_status({"pub": pub})["result"] == {"approved": True, "pending": False}
     assert rt.pair_request({"pub": pub})["result"]["approved"] is True
-    for _ in range(rt.PENDING_MAX):
-        assert rt.pair_request({"pub": _viewer()[1]})["ok"]
-    assert rt.pair_request({"pub": _viewer()[1]})["ok"] is False
+    waiting = [_viewer()[1] for _ in range(rt.PENDING_MAX)]
+    for pub_n in waiting:
+        assert rt.pair_request({"pub": pub_n})["ok"]
+    # A full list never locks a new device out: the oldest request makes room.
+    newest = _viewer()[1]
+    assert rt.pair_request({"pub": newest})["ok"] is True
+    assert rt.pair_status({"pub": waiting[0]})["result"]["pending"] is False
+    assert rt.pair_status({"pub": newest})["result"]["pending"] is True
+    assert len(rt.pending_requests()) == rt.PENDING_MAX
     assert rt.pair_request({"pub": "junk"})["ok"] is False
 
 

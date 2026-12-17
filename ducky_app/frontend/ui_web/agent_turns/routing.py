@@ -274,7 +274,11 @@ def run_message_and_wait(
     finally:
         if parent_active and parent_active != conv_id:
             with _sessions_lock:
-                _child_waiters.get(parent_active, set()).discard(conv_id)
+                waiting = _child_waiters.get(parent_active)
+                if waiting is not None:
+                    waiting.discard(conv_id)
+                    if not waiting:  # an empty set per parent ever seen, otherwise
+                        _child_waiters.pop(parent_active, None)
     return result
 
 

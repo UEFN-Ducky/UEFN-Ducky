@@ -82,6 +82,7 @@ class AgentSession:
                     last = self.run_id == run_id  # no follow-up prepared on this session
                     if self.conv_id and _sessions.get(self.conv_id) is self and last:
                         _sessions.pop(self.conv_id, None)
+                        _turn_activity.pop(self.conv_id, None)  # one per chat ever run, otherwise
                 if last:
                     _close_turn_terminals(self.conv_id)
         worker = threading.Thread(target=run, daemon=True, name=f"agent-{run_id[:8]}")
@@ -130,7 +131,10 @@ def _close_turn_terminals(conv_id: str) -> None:
         pass
 
 
+# Changed and iterated only under _admission_lock (below): a turn's end pops its session
+# under it, so walking the dict under any other lock raised "dict changed size".
 _sessions: dict[str, AgentSession] = {}
+# _child_waiters' lock (and its own, not _sessions').
 _sessions_lock = threading.Lock()
 _linked_parents: dict[str, str] = {}
 _child_waiters: dict[str, set[str]] = {}
@@ -269,10 +273,10 @@ def running_turn_settings(conv_id: str) -> dict[str, str]:
 
 def live_changeset_run_ids() -> frozenset[str]:
     """Run ids whose agent thread is still alive — the only ledgers that may stay ``running``."""
-    with _sessions_lock:
-        return frozenset(
-            session.run_id for cid, session in _sessions.items() if session.run_id and is_agent_running(cid)
-        )
+    # Snapshot under the lock; is_agent_running may ask the panel, which never runs under it.
+    with _admission_lock:
+        rows = [(cid, session.run_id) for cid, session in _sessions.items() if session.run_id]
+    return frozenset(run_id for cid, run_id in rows if is_agent_running(cid))
 
 
 # Per chat: the live run's last output time and its Ducky tools started but not done
@@ -296,7 +300,7 @@ def _note_activity(conv_id: str, run_id: str, event: dict[str, Any]) -> None:
 
 def _live_activity(conv_id: str) -> dict[str, Any] | None:
     act = _turn_activity.get(conv_id)
-    with _sessions_lock:
+    with _admission_lock:
         session = _sessions.get(conv_id)
     if act is None or session is None or session.run_id != act["run_id"] or not _running_here(conv_id):
         return None
@@ -469,7 +473,9 @@ def wait_for_idle(conv_id: str, timeout: float = SESSION_JOIN_TIMEOUT) -> bool:
 def join_running_agents(timeout: float = 0.5) -> None:
     cancel_agent()
     deadline = time.time() + max(0.05, float(timeout))
-    for cid in list(_sessions.keys()):
+    with _admission_lock:
+        ids = list(_sessions)
+    for cid in ids:
         remaining = deadline - time.time()
         if remaining <= 0:
             break
@@ -549,10 +555,8 @@ def _cancel_here(conv_id: str | None = None, *, by_user: bool = True) -> None:
                 if child not in targets:
                     targets.append(child)
     else:
-        with _sessions_lock:
-            targets = list(_sessions.keys())
         with _admission_lock:
-            targets = list(set(targets) | set(_admissions))
+            targets = list(set(_sessions) | set(_admissions))
 
     for cid in targets:
         with _admission_lock:
@@ -593,6 +597,8 @@ def _cancel_here(conv_id: str | None = None, *, by_user: bool = True) -> None:
 
 
 def _session(conv_id: str) -> AgentSession:
-    if conv_id not in _sessions:
-        _sessions[conv_id] = AgentSession(conv_id)
-    return _sessions[conv_id]
+    with _admission_lock:
+        session = _sessions.get(conv_id)
+        if session is None:
+            session = _sessions[conv_id] = AgentSession(conv_id)
+        return session
