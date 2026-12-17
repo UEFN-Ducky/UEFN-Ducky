@@ -55,7 +55,7 @@ pub fn methods() -> HashMap<&'static str, Method> {
         os::consume_pending_deep_links => Anyone,
         os::report_open_tabs => Anyone,
         os::get_restore_tabs => Anyone,
-        os::import_sound_file => Anyone,
+        os::import_sound_file => ThisPc,
         // Exports every key and chat to a path the caller picks: this PC's pages only.
         move_pc::move_to_linux => ThisPc,
     }

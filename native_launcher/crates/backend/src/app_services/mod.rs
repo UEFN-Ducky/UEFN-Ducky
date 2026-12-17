@@ -45,7 +45,8 @@ pub fn methods() -> HashMap<&'static str, Method> {
         ducky_sync::ducky_sync_forget,
     };
     // `OFF_PC_DENY`: a phone or the website never uses this Ducky as a relay to the others.
-    for name in ["ducky_sync_list", "ducky_sync_copy", "ducky_sync_now", "ducky_sync_forget"] {
+    // `store_action` clears tables, deletes snapshots and stages a restore: this PC only too.
+    for name in ["ducky_sync_list", "ducky_sync_copy", "ducky_sync_now", "ducky_sync_forget", "store_action"] {
         if let Some(method) = methods.get_mut(name) {
             method.reach = Reach::ThisPc;
         }

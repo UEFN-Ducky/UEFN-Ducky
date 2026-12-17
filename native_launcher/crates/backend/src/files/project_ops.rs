@@ -100,7 +100,11 @@ fn decode_ext(encoded: &str) -> Result<PathBuf, String> {
     if part.is_empty() {
         return Err(format!("Empty external file path: {}", pyrepr(encoded)));
     }
-    Ok(real_path(Path::new(part)))
+    let target = real_path(Path::new(part));
+    if !crate::files::paths::outside_allowed(&target) {
+        return Err(format!("{}: {}", crate::files::paths::OUTSIDE_NOT_OPENED, pyrepr(encoded)));
+    }
+    Ok(target)
 }
 
 fn posix(path: &Path) -> String {

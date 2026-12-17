@@ -25,7 +25,7 @@ pub fn methods() -> HashMap<&'static str, Method> {
             HashMap::from([$(($name, Method { run: |api, args| Box::pin(call(api, $name, args)), reach: Reach::Anyone }),)*])
         };
     }
-    table! {
+    let mut methods = table! {
         "create_project_folder",
         "create_project_file",
         "create_project_verse_file",
@@ -36,7 +36,12 @@ pub fn methods() -> HashMap<&'static str, Method> {
         "restore_trashed_entry",
         "import_external_entries",
         "write_project_file",
+    };
+    // Copies any file on this PC into the project, where a tree read then shows it.
+    if let Some(method) = methods.get_mut("import_external_entries") {
+        method.reach = Reach::ThisPc;
     }
+    methods
 }
 
 fn arg(args: &Fields, name: &str) -> String {

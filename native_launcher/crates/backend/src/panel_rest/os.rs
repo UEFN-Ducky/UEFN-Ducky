@@ -221,6 +221,7 @@ fn enqueue(list: &mut Vec<String>, given: &[String]) {
 
 /// Paths from Open with / the command line / a second launch, until the page asks.
 pub fn enqueue_open_paths(paths: &[String]) {
+    crate::files::paths::allow_outside(paths);
     enqueue(&mut kept().paths, paths);
 }
 

@@ -167,9 +167,72 @@ pub fn is_sandbox_path(path: &Path, conv_id: &str) -> bool {
     rel_from_root(path, &base).is_some_and(|rel| rel != ".")
 }
 
+/// Files the person opened from outside every project (Open with, a second launch, a drop on
+/// the editor): the only `ext:` paths a panel call reads or saves, so a phone or the website
+/// can't name `~/.ssh/id_rsa` and read it. Kept in `<app data>/opened-outside.json` so a
+/// restored tab still opens. ponytail: the newest [`OPENED_OUTSIDE_MAX`], rewritten per open.
+static OPENED_OUTSIDE: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
+const OPENED_OUTSIDE_MAX: usize = 500;
+pub const OUTSIDE_NOT_OPENED: &str = "Only a file you opened in Ducky (Open with, or dropped on the editor) can be read from outside the project";
+
+fn outside_key(path: &Path) -> String {
+    real_path(path).to_string_lossy().replace('\\', "/").to_lowercase()
+}
+
+fn opened_outside_file() -> PathBuf {
+    crate::app_data_dir().join("opened-outside.json")
+}
+
+#[allow(clippy::disallowed_methods)] // one small file, read once per run
+fn opened_outside() -> std::sync::MutexGuard<'static, Option<Vec<String>>> {
+    let mut kept = OPENED_OUTSIDE.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.is_none() {
+        // A unit test never reads or writes the person's own list.
+        let text = if cfg!(test) { String::new() } else { std::fs::read_to_string(opened_outside_file()).unwrap_or_default() };
+        *kept = Some(serde_json::from_str(&text).unwrap_or_default());
+    }
+    kept
+}
+
+/// The person opened `paths` in Ducky: their `ext:` paths resolve from now on.
+#[allow(clippy::disallowed_methods)] // one small file
+pub fn allow_outside(paths: &[String]) {
+    let mut kept = opened_outside();
+    let list = kept.get_or_insert_with(Vec::new);
+    for path in paths.iter().map(|p| p.trim()).filter(|p| !p.is_empty()) {
+        let key = outside_key(Path::new(path));
+        list.retain(|k| *k != key);
+        list.push(key);
+    }
+    let over = list.len().saturating_sub(OPENED_OUTSIDE_MAX);
+    list.drain(..over);
+    if !cfg!(test) {
+        let _ = std::fs::write(opened_outside_file(), serde_json::to_string(&*list).unwrap_or_default());
+    }
+}
+
+/// `path` (an `ext:` file's) is one the person opened ([`allow_outside`]).
+pub fn outside_allowed(path: &Path) -> bool {
+    let key = outside_key(path);
+    opened_outside().as_ref().is_some_and(|list| list.contains(&key))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_file_the_person_opened_resolves_from_outside() {
+        let dir = std::env::temp_dir().join(format!("ducky-outside-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (opened, other) = (dir.join("Opened.txt"), dir.join("other.txt"));
+        assert!(!outside_allowed(&opened));
+        allow_outside(&[opened.to_string_lossy().into_owned()]);
+        assert!(outside_allowed(&opened));
+        assert!(outside_allowed(Path::new(&opened.to_string_lossy().to_lowercase())), "the page lowercases ext: paths");
+        assert!(!outside_allowed(&other));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn relative_paths_are_normalized() {

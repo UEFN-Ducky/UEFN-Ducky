@@ -63,7 +63,10 @@ pub async fn file_drop_import(api: Arc<Api>, args: Map<String, Value>) -> Result
     let paths: Vec<String> = args.get("paths").and_then(Value::as_array).into_iter().flatten().map(pystr).filter(|p| !p.is_empty()).collect();
     let folder = match route(&dest, &paths) {
         Dropped::Nothing => return Ok(json!({"action": "none", "paths": [], "errors": []})),
-        Dropped::OpenExternal => return Ok(json!({"action": "open_external", "paths": paths, "errors": []})),
+        Dropped::OpenExternal => {
+            crate::files::paths::allow_outside(&paths);
+            return Ok(json!({"action": "open_external", "paths": paths, "errors": []}));
+        }
         Dropped::Import(folder) => folder,
     };
     let Some(import) = crate::api::methods().remove("import_external_entries") else {

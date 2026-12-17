@@ -1280,6 +1280,16 @@ OFF_PC_DENY = frozenset(
         "set_gateway_account_key",
         "set_agent_allow_everything",
         "set_agent_permission_mode",
+        # Deletes in App Data or the database, the uninstaller, and copies of any file on
+        # this PC (a sound, a project import): never a phone's or the website's.
+        "store_action",
+        "appdata_clear",
+        "appdata_delete",
+        "appdata_delete_project",
+        "launch_uninstall",
+        "crash_report_send",
+        "import_sound_file",
+        "import_external_entries",
     }
 )
 

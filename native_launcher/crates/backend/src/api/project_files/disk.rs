@@ -406,8 +406,13 @@ impl Project {
             return Err("Use list_workspace_roots for workspace roots.".into());
         }
         if starts(rel, "ext:") {
-            // A dropped file: the drop is the permission to read it, wherever it is.
-            return if rel.len() > 4 { Ok(resolve(Path::new(&rel[4..]))) } else { Err(format!("Empty external file path: {}", quoted(rel))) };
+            // A file the person opened from outside: that open is the permission, wherever it is.
+            if rel.len() <= 4 {
+                return Err(format!("Empty external file path: {}", quoted(rel)));
+            }
+            let target = resolve(Path::new(&rel[4..]));
+            let opened = crate::files::paths::outside_allowed(&target);
+            return if opened { Ok(target) } else { Err(format!("{}: {}", crate::files::paths::OUTSIDE_NOT_OPENED, quoted(rel))) };
         }
         if starts(rel, "abs:") {
             return self.decode_abs(rel);
@@ -733,8 +738,12 @@ mod tests {
         assert_eq!(project.list("ws:1"), Err("Workspace root index out of range: 'ws:1'".into()));
         assert_eq!(project.list("ws:x"), Err("Invalid workspace root index: 'ws:x'".into()));
         assert_eq!(project.list("src/app.py"), Err("Not a directory: src/app.py".into()));
-        // A dropped file and a chat's sandbox are read wherever they are.
-        let dropped = format!("ext:{}", posix(&temp.0.join("Elsewhere").join("secret.txt")));
+        // A file the person opened and a chat's sandbox are read wherever they are; an
+        // outside file nobody opened is not (a phone naming ~/.ssh).
+        let secret = temp.0.join("Elsewhere").join("secret.txt");
+        let dropped = format!("ext:{}", posix(&secret));
+        assert!(project.read(&dropped).unwrap_err().starts_with(crate::files::paths::OUTSIDE_NOT_OPENED));
+        crate::files::paths::allow_outside(&[secret.to_string_lossy().into_owned()]);
         assert_eq!(project.read(&dropped).unwrap()["content"], "s");
         let sandbox = format!("abs:{}", posix(&data.join("sandboxes").join("chat1").join("work").join("note.md")));
         assert_eq!(project.read(&sandbox).unwrap(), json!({"path": sandbox, "content": "n", "kind": "text", "mime": "text/markdown"}));

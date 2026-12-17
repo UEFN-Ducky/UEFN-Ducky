@@ -231,10 +231,17 @@ def test_every_file_reads_stats_and_classifies_the_same(site, which, hidden):
 
 
 @pytest.mark.parametrize("which", ["island", "folder"])
-def test_paths_outside_the_project_get_the_same_answer(site, which):
+def test_paths_outside_the_project_get_the_same_answer(site, rust_store, which):
     site.open(getattr(site, which))
     alone = str(site.outside / "alone.txt").replace("\\", "/")
     other = str(site.found / "Content" / "found.verse").replace("\\", "/")
+    # Rust reads an ext: file only once the person opened it (Open with, a drop): open them.
+    never = str(site.outside / "never-opened.txt").replace("\\", "/")
+    (site.outside / "never-opened.txt").write_text("private\n", encoding="utf-8")
+    refused = plain(rust_store.call("read_project_file", "ext:" + never))[1]
+    assert refused["ok"] is False and refused["error"].startswith("Only a file you opened in Ducky"), refused
+    opened = [alone, other, str(site.outside).replace("\\", "/"), str(site.island / "Content" / "game.verse"), "relative.txt"]
+    assert rust_store.request("/__rs/os/enqueue", {"paths": opened, "links": []})[0] == 200
     digest = [row["path"] for row in site.same("list_project_files")["entries"]]
     digest += [row["path"] for row in site.same("list_workspace_roots")]
     paths = [
