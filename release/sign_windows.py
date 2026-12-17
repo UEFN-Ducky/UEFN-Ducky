@@ -317,6 +317,15 @@ def timestamp_url() -> str:
 # ---------------------------------------------------------------------------
 
 
+# The password travels in an env var, never on a command line (`signtool /p` shows it to
+# every process on the PC). Importing again is harmless: the store keeps one copy.
+_PFX_IMPORT = r"""
+$ErrorActionPreference = 'Stop'
+$pw = if ($env:DUCKY_PROBE_PW) { ConvertTo-SecureString $env:DUCKY_PROBE_PW -AsPlainText -Force } else { New-Object System.Security.SecureString }
+(Import-PfxCertificate -FilePath $env:DUCKY_PROBE_PFX -CertStoreLocation Cert:\CurrentUser\My -Password $pw).Thumbprint
+"""
+
+
 def _pfx_args() -> list[str]:
     pfx = _env("DUCKY_WINDOWS_PFX")
     if not pfx:
@@ -327,7 +336,19 @@ def _pfx_args() -> list[str]:
     password = os.environ.get("DUCKY_WINDOWS_PFX_PASSWORD")
     if password is None:
         raise SystemExit("DUCKY_WINDOWS_PFX_PASSWORD is required when using DUCKY_WINDOWS_PFX")
-    return ["/f", str(path), "/p", password]
+    # ponytail: the certificate stays in the user's store after signing; remove it there by hand.
+    proc = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", _PFX_IMPORT],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "DUCKY_PROBE_PFX": str(path), "DUCKY_PROBE_PW": password},
+        timeout=60,
+    )
+    lines = (proc.stdout or "").strip().splitlines()
+    thumb = lines[-1].strip() if lines else ""
+    if proc.returncode or not re.fullmatch(r"[0-9A-Fa-f]{40}", thumb):
+        raise SystemExit("Could not load DUCKY_WINDOWS_PFX into the user certificate store (wrong password?)")
+    return ["/sha1", thumb, "/s", "My"]
 
 
 def _azure_args(metadata_file: Path) -> list[str]:
@@ -471,9 +492,11 @@ def _probe_pfx(path: Path, password: str) -> dict:
         return {"error": reason.strip() or "could not open it"}
 
 
-def _run_quiet(cmd: list[str], timeout: float = 60) -> subprocess.CompletedProcess[str] | None:
+def _run_quiet(
+    cmd: list[str], timeout: float = 60, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str] | None:
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
     except (OSError, subprocess.TimeoutExpired):
         return None
 
@@ -481,11 +504,15 @@ def _run_quiet(cmd: list[str], timeout: float = 60) -> subprocess.CompletedProce
 def _file_version(path: Path) -> tuple[int, ...]:
     # The numeric parts: signtool's FileVersion *string* is "4.00 (WinBuild...)"
     # while its real version is 10.0.26100.x.
+    # The path goes in an env var: a ' in it would end a quoted PowerShell string.
     script = (
-        f"$v = (Get-Item -LiteralPath '{path}').VersionInfo; "
+        "$v = (Get-Item -LiteralPath $env:DUCKY_PROBE_FILE).VersionInfo; "
         "'{0}.{1}.{2}.{3}' -f $v.FileMajorPart, $v.FileMinorPart, $v.FileBuildPart, $v.FilePrivatePart"
     )
-    proc = _run_quiet(["powershell", "-NoProfile", "-NonInteractive", "-Command", script])
+    proc = _run_quiet(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+        env={**os.environ, "DUCKY_PROBE_FILE": str(path)},
+    )
     text = ((proc.stdout if proc else "") or "").strip()
     try:
         return tuple(int(n) for n in text.split("."))

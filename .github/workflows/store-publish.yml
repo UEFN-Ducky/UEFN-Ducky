@@ -8,7 +8,8 @@
 # uninstaller, Ducky Setup host) and upload, one job each (windows-tests, windows-build,
 # publish) so the tests run beside every build. Signing runs inside publish_app
 # through release/sign_windows.py, with Azure Artifact Signing when the Azure
-# secrets are set; without them the release is unsigned (plain Inno Setup).
+# secrets are set. Without them a stable release stops (--require-sign at build, and the
+# upload refuses an unsigned build); dry runs and beta still build unsigned.
 # Secrets stay with the job that needs them: only windows-build can sign, only publish
 # holds the Store API key, and the jobs that run tests hold neither.
 #
@@ -681,9 +682,12 @@ jobs:
         shell: bash
         env:
           SET_VERSION: ${{ inputs.set_version }}
+          # A stable release must be signed: fail here, before the long build, not at upload.
+          REQUIRE_SIGN: ${{ (inputs.channel || 'stable') == 'stable' && !inputs.dry_run }}
         run: |
           extra=()
           if [ -n "${SET_VERSION}" ]; then extra+=(--set-version "${SET_VERSION}"); fi
+          if [ "${REQUIRE_SIGN}" = "true" ]; then extra+=(--require-sign); fi
           .venv/Scripts/python -u release/publish_app.py --phase build "${extra[@]}"
 
       # A Windows build of another version would put Windows users on the wrong update.

@@ -175,6 +175,16 @@ def preflight_store_signing_key() -> str:
     return key
 
 
+def refuse_unsigned_stable(built: dict, channel: str, *, allow_unsigned: bool) -> None:
+    """Every client installs a stable release: it ships signed unless someone said otherwise."""
+    if channel == "stable" and built.get("signed") != "yes" and not allow_unsigned:
+        raise SystemExit(
+            "Refusing a stable upload: the build step was not signed (its signing setup was off or "
+            "expired). Fix signing (py release/sign_windows.py --check) and build again, or pass "
+            "--allow-unsigned to ship it unsigned on purpose."
+        )
+
+
 def preflight_signing(*, require: bool) -> None:
     """Before the tests and the version bump: a signing setup that would fail
     (or is missing under --require-sign) should not cost a whole build to find out."""
@@ -1681,6 +1691,11 @@ def main() -> None:
         help="Fail if Authenticode signing is not configured",
     )
     parser.add_argument(
+        "--allow-unsigned",
+        action="store_true",
+        help="Let --phase upload publish an unsigned build on the stable channel",
+    )
+    parser.add_argument(
         "--build-only",
         action="store_true",
         help="Bump/build Setup.exe and stop (CI Azure sign, then --no-bump --exe)",
@@ -1777,6 +1792,7 @@ def main() -> None:
     elif phase == "upload":
         _require_tested()
         built = _require_phase("built", "build")
+        refuse_unsigned_stable(built, args.channel, allow_unsigned=args.allow_unsigned)
     else:
         run_security_gate()
         run_regression_tests()
@@ -1838,7 +1854,7 @@ def main() -> None:
 
     if phase == "build":
         exe_path = find_setup_exe(version, None)
-        _record_phase("built", version=version, exe=str(exe_path))
+        _record_phase("built", version=version, exe=str(exe_path), signed="yes" if _signing_on() else "no")
         print(f"BUILT={version} {exe_path}")
         return
 
@@ -1869,7 +1885,9 @@ def main() -> None:
         # build (1.2.544's second upload moved onto one): nobody built or tested that commit,
         # and recording it had the next release skip its tests and reuse the old Setup.
         if _only_the_version_differs(str(built.get("sha"))):
-            _record_phase("built", version=str(built.get("version")), exe=str(built.get("exe")))
+            _record_phase(
+                "built", version=str(built.get("version")), exe=str(built.get("exe")), signed=str(built.get("signed"))
+            )
             _record_tested()
         else:
             print("main moved during the release: this commit holds changes the build does not, "
