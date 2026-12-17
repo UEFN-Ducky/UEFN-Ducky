@@ -363,7 +363,15 @@ fn c05_ducky_worktree(s: &Sbx) -> Case {
     assert!(set.as_ref().is_ok_and(|v| v.get("error").is_none()), "the apps budget for the build: {set:?}");
     let repo = ducky_repo();
     let wt = s.worktree(&repo, "ducky");
-    let out = s.run(&format!("cd {}/native_launcher && cargo test -p backend --lib -- sandbox::policy", sh(&wt.path)), 3600);
+    // A line a minute while cargo builds: the backend crate compiles silently for over 10
+    // minutes on an Intel Mac runner, and a terminal whose chat isn't running closes after
+    // 600 s of quiet (`should_close_idle`), which ended the shell mid-build (exit 130).
+    // `(exit $code)` hands cargo's code on without ending the terminal's shell.
+    let build = format!(
+        "cd {}/native_launcher && {{ (while sleep 60; do echo c05: still building; done) & beat=$!; cargo test -p backend --lib -- sandbox::policy; code=$?; kill $beat 2>/dev/null; (exit $code); }}",
+        sh(&wt.path)
+    );
+    let out = s.run(&build, 3600);
     let output = text(&out);
     if !ran_ok(&out) {
         // Ducky's Rust copy brings no C linker, and the person's own tools are outside the walls.
