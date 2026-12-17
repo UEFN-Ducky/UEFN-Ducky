@@ -389,7 +389,11 @@ fn target(root: &Path, rel: &str) -> Result<PathBuf, Value> {
         return Err(refused("refused_root"));
     }
     let path = resolve_rel(root, &raw).ok_or_else(|| refused("not_found"))?;
-    if PROTECTED.contains(&raw.split('/').next().unwrap_or_default()) {
+    // NTFS ignores case and drops a part's trailing dots and spaces: `CREDENTIALS.DAT`,
+    // `snapshots.` and `mcp.json ` all name protected files, so no such spelling passes.
+    let top = raw.split('/').next().unwrap_or_default();
+    let odd_part = raw.split('/').any(|part| part != part.trim_end_matches(['.', ' ']));
+    if odd_part || PROTECTED.iter().any(|name| name.eq_ignore_ascii_case(top)) {
         return Err(refused("protected"));
     }
     if path.exists() { Ok(path) } else { Err(refused("not_found")) }
@@ -535,6 +539,22 @@ mod tests {
         assert_eq!(delete(&root, "tool_spills"), json!({"ok": true, "removed": 1, "error": null}));
         assert_eq!(delete_project(&root, "p"), 1);
         assert!(!root.join("tool_spills").exists() && root.join("snapshots").join("ducky-1.db").is_file() && !root.join("chats/projects/p").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_protected_name_is_refused_however_it_is_spelled() {
+        let root = scratch("spelled");
+        for file in ["credentials.dat", "mcp.json", "ducky.db", "snapshots/ducky-1.db", "old-cache/x.txt"] {
+            fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+            fs::write(root.join(file), "12345").unwrap();
+        }
+        for spelled in ["Snapshots", "CREDENTIALS.DAT", "credentials.dat.", "mcp.json ", "ducky.db ", "Snapshots./ducky-1.db", "old-cache/x.txt."] {
+            assert_eq!(delete(&root, spelled), refused("protected"), "{spelled:?}");
+            assert_eq!(clear(&root, spelled), refused("protected"), "{spelled:?}");
+        }
+        assert!(["credentials.dat", "mcp.json", "ducky.db", "snapshots/ducky-1.db"].iter().all(|f| root.join(f).is_file()));
+        assert_eq!(delete(&root, "old-cache"), json!({"ok": true, "removed": 1, "error": null}));
         fs::remove_dir_all(&root).unwrap();
     }
 }
