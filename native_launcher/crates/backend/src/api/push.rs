@@ -90,6 +90,12 @@ impl Push {
 
     /// The events after `since`, waiting up to `wait` for the first one.
     pub async fn poll(&self, since: u64, wait: Duration) -> Page {
+        // The page read past this server's head: the backend restarted. Answer at once with
+        // the head (the page's next poll starts there) and a reload, instead of waiting out the
+        // poll and losing what came meanwhile.
+        if since > self.head() {
+            return Page { cursor: self.head(), events: vec![json!({"type": "remote_resync", "reason": "backend_restarted"})] };
+        }
         let mut seq = self.seq.subscribe();
         let _ = tokio::time::timeout(wait, seq.wait_for(|head| *head > since)).await;
         let backlog = self.backlog.lock().unwrap_or_else(|e| e.into_inner());
@@ -178,6 +184,20 @@ mod tests {
         assert_eq!(push.poll(0, NOW).await.events.len(), 3);
         assert_eq!(push.poll(2, NOW).await.events.len(), 3);
         assert_eq!(push.poll(5, NOW).await.events.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_window_ahead_of_a_restarted_backend_is_answered_at_once() {
+        let push = Push::default();
+        push.publish([json!({"n": 1}), json!({"n": 2})]);
+        let started = std::time::Instant::now();
+        let page = push.poll(900, Duration::from_secs(20)).await;
+        assert!(started.elapsed() < Duration::from_secs(1), "no 20 s wait");
+        assert_eq!(page.cursor, 2);
+        assert_eq!(page.events, [json!({"type": "remote_resync", "reason": "backend_restarted"})]);
+        // The page polls again from the head and gets what comes next.
+        push.publish([json!({"n": 3})]);
+        assert_eq!(push.poll(page.cursor, NOW).await.events, [json!({"n": 3})]);
     }
 
     #[tokio::test]
