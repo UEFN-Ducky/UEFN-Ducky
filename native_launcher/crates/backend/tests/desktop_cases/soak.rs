@@ -870,15 +870,14 @@ impl Ducky {
             if r.answer == Answer::Ok { Ok(r.value) } else { Err(r.text) }
         };
         let required = engine_required();
-        if engine_gate(false, &status, UP).unwrap_or_else(|why| panic!("{why}")).is_some() {
-            // No VM in this data folder yet: set it up as the Sandbox tab's click does, then ask again.
-            let vm_start = || panel_call(ducky.port, &ducky.data, "sandbox_vm_start", &json!({}), UP);
-            if let Err(why) = bring_up_vm(vm_start, VM_UP, Duration::from_secs(10)) {
-                if required {
-                    panic!("{REQUIRE_ENGINE} is set and {why}");
-                }
-                return Err(why);
+        // This run's backend brings the VM up itself, as the Sandbox tab's click does: a VM
+        // only another process set up mounts that process's folder (`vm_up_once`).
+        let vm_start = || panel_call(ducky.port, &ducky.data, "sandbox_vm_start", &json!({}), UP);
+        if let Err(why) = vm_up_once(vm_start) {
+            if required {
+                panic!("{REQUIRE_ENGINE} is set and {why}");
             }
+            return Err(why);
         }
         match engine_gate(required, status, UP).unwrap_or_else(|why| panic!("{why}")) {
             None => Ok(ducky),

@@ -150,6 +150,41 @@ pub fn bring_up_vm(mut start: impl FnMut() -> Result<Value, String>, limit: Dura
     }
 }
 
+/// Once per test run, this run's own backend brings the VM up (`sandbox_vm_start`, waiting as
+/// [`bring_up_vm`]). A VM another process set up (CI's `walls_live` set-up step runs in its own
+/// process and data folder) has that process's sandboxes folder at `/ducky/data`: a run here
+/// then failed `statfs /ducky/data/<sandbox>/work`, and an image a build here had just
+/// verified was "not on this PC". The start mounts this backend's folder and writes this data
+/// folder's machine files. Once is enough with a prepared data folder (`WALLS_LIVE_DATA`),
+/// which every case's backend shares; without one each case has its own folder and starts it.
+pub fn vm_up_once(start: impl FnMut() -> Result<Value, String>) -> Result<(), String> {
+    static HERE: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    if shared_data().is_none() {
+        return bring_up_vm(start, VM_UP, Duration::from_secs(10));
+    }
+    once(&HERE, start)
+}
+
+/// [`vm_up_once`] over its cell: the first caller brings the VM up, the others wait for and
+/// get the same answer, never a second start.
+fn once(cell: &std::sync::OnceLock<Result<(), String>>, start: impl FnMut() -> Result<Value, String>) -> Result<(), String> {
+    cell.get_or_init(|| bring_up_vm(start, VM_UP, Duration::from_secs(10))).clone()
+}
+
+#[test]
+fn the_vm_is_brought_up_once_per_run() {
+    let cell = std::sync::OnceLock::new();
+    let mut asked = 0;
+    assert_eq!(once(&cell, || { asked += 1; Ok(json!({"ok": true})) }), Ok(()));
+    assert_eq!(once(&cell, || panic!("a second case never starts it again")), Ok(()));
+    assert_eq!(asked, 1);
+    // A refusal is kept too: every later case reads the same reason, none retries.
+    let refused = std::sync::OnceLock::new();
+    let why = once(&refused, || Ok(json!({"ok": false, "code": "unsupported", "error": "no WSL"}))).unwrap_err();
+    assert!(why.ends_with("no WSL"), "{why}");
+    assert_eq!(once(&refused, || panic!("not asked again")), Err(why));
+}
+
 #[test]
 fn a_prepared_data_folder_wins_over_the_cases_own() {
     let own = PathBuf::from("/run/ducky/local");

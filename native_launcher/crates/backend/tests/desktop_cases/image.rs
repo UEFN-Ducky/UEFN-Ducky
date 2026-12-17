@@ -766,6 +766,10 @@ impl Ducky {
             std::thread::sleep(Duration::from_secs(10));
             open = chat.call("sandbox_status", json!({}), CALL).ok();
         }
+        // Images read as available from a VM any process set up; this run's backend starts it
+        // itself once, so its builds, lookups and `/ducky/data` mount are this data folder's.
+        let (port, data) = (self.port(), self.app_data());
+        vm_up_once(|| panel_call(port, &data, "sandbox_vm_start", &json!({}), UP)).unwrap_or_else(|why| panic!("{case}: {why}"));
         let work = open.value["work"].as_str().map(PathBuf::from).or_else(|| self.sandbox_work(&chat)).unwrap_or_else(|| panic!("sandbox_open named no work folder: {}", open.text));
         Some(Sandbox { conv, work })
     }
