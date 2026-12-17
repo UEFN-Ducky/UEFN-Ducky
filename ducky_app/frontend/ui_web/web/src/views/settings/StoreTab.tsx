@@ -94,6 +94,19 @@ const STORE_MUTATION_TIMEOUT_MS = 30_000;
  */
 const PLUGINS_CHANGED_DEBOUNCE_MS = 300;
 
+/** A file's bytes as base64, read natively: a byte-by-byte string froze the window on a big zip. */
+export function fileToBase64(file: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const url = String(reader.result || "");
+      resolve(url.slice(url.indexOf(",") + 1));
+    };
+    reader.onerror = () => reject(reader.error ?? new Error("Couldn't read the file."));
+    reader.readAsDataURL(file);
+  });
+}
+
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
@@ -704,6 +717,8 @@ export function StoreTab() {
     return subscribePluginTrustRequest(runTrustPrompt);
   }, [runTrustPrompt]);
 
+  // The plugin the uninstall dialog shows now: a late label answer for another one is dropped.
+  const uninstallSlug = useRef("");
   const openUninstall = async (item: DuckyOSStoreItemDto) => {
     const api = getApi();
     const slug = item.slug || "";
@@ -714,12 +729,14 @@ export function StoreTab() {
     setEraseData(false);
     setUninstallLabels([]);
     setUninstallItem(item);
+    uninstallSlug.current = slug;
     if (!isSkill && typeof api.get_uefn_plugin_secret_labels === "function") {
       try {
         const info = await api.get_uefn_plugin_secret_labels(slug);
+        if (uninstallSlug.current !== slug) return;
         if (info.ok !== false) setUninstallLabels(Array.isArray(info.labels) ? info.labels : []);
       } catch {
-        setUninstallLabels([]);
+        if (uninstallSlug.current === slug) setUninstallLabels([]);
       }
     }
   };
@@ -783,11 +800,7 @@ export function StoreTab() {
     setActionBusySlug("__local__", true);
     setError("");
     try {
-      const buf = await file.arrayBuffer();
-      const bytes = new Uint8Array(buf);
-      let binary = "";
-      for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]!);
-      const b64 = btoa(binary);
+      const b64 = await fileToBase64(file);
       const result = await api.install_uefn_plugin_bytes(b64, "local");
       if (result.ok) {
         await refreshCatalog();
