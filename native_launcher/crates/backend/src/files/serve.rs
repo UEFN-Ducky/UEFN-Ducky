@@ -225,6 +225,9 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + 
 }
 
 async fn serve(State(api): State<Arc<Api>>, headers: HeaderMap, uri: Uri) -> Response {
+    if !crate::api::router::may_read_files(&headers) {
+        return (StatusCode::FORBIDDEN, "forbidden").into_response();
+    }
     let raw_rel = uri.path().trim_start_matches('/').to_string();
     let rel = unquote(&raw_rel);
     answer(&api, &headers, &rel, &raw_rel).await.unwrap_or_else(not_found).into_response()
@@ -286,8 +289,9 @@ async fn answer(api: &Arc<Api>, headers: &HeaderMap, rel: &str, raw_rel: &str) -
     if let Some(found) = MODEL_FILES.captures(raw_rel) {
         let (dir, name) = (found[1].to_string(), found[2].to_string());
         let path = crate::api::project_files::with_resolver(api, move |resolve| crate::files::media::resolve_model_file(&dir, &name, resolve)).await.ok()?.ok()?;
-        let data = read(&path).await?;
-        return Some(Reply::new(StatusCode::OK).header(header::CONTENT_TYPE, mime(&path)).header(header::CACHE_CONTROL, "no-cache").header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*").bytes(data));
+        // Streamed (a 500 MB FBX), and same-origin only: the page's viewer is its one reader.
+        let reply = file_range(&path, headers, false).await?;
+        return Some(reply.header(header::CONTENT_TYPE, mime(&path)).header(header::CACHE_CONTROL, "no-cache"));
     }
     if rel.to_lowercase().starts_with("plugin-ui/") {
         return Some(plugin_ui(api, headers, rel).await);
@@ -477,6 +481,27 @@ mod tests {
         assert_eq!(parse_range(Some("bytes=-0"), 100), Err(()));
         assert_eq!(parse_range(Some("bytes=x-"), 100), Ok(None));
         assert_eq!(parse_range(Some("items=0-1"), 100), Ok(None));
+    }
+
+    #[tokio::test]
+    async fn a_range_request_streams_its_part() {
+        let path = std::env::temp_dir().join(format!("ducky-serve-range-{}.bin", std::process::id()));
+        std::fs::write(&path, vec![7u8; 100]).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, "bytes=10-19".parse().unwrap());
+        let reply = file_range(&path, &headers, false).await.unwrap();
+        assert_eq!(reply.status, StatusCode::PARTIAL_CONTENT);
+        assert!(reply.headers.iter().any(|(n, v)| *n == header::CONTENT_RANGE && v == "bytes 10-19/100"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn model_files_stream_and_send_no_cors_header() {
+        let source = include_str!("serve.rs");
+        let code = &source[..source.find("\nmod tests {").unwrap()];
+        let branch = &code[code.find("MODEL_FILES.captures(raw_rel)").unwrap()..code.find("starts_with(\"plugin-ui/\")").unwrap()];
+        assert!(branch.contains("file_range(") && !branch.contains("ACCESS_CONTROL_ALLOW_ORIGIN"), "{branch}");
+        assert!(code.contains("if !crate::api::router::may_read_files(&headers)"), "every file route checks its caller");
     }
 
     #[test]

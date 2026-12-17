@@ -280,6 +280,16 @@ fn trusted_with(headers: &HeaderMap, secret: Option<&str>) -> bool {
     carries_secret(headers, secret) && same_origin(headers)
 }
 
+/// The page's file routes (`files::serve`): this PC's Host, or the secret (the UI port adds
+/// it to a signed-in phone's request). A DNS-rebinding page names its own Host and has none.
+pub(crate) fn may_read_files(headers: &HeaderMap) -> bool {
+    may_read_files_with(headers, LOCAL_SECRET.get().map(String::as_str))
+}
+
+fn may_read_files_with(headers: &HeaderMap, secret: Option<&str>) -> bool {
+    host_is_local(headers) || (secret.is_some() && carries_secret(headers, secret))
+}
+
 impl Reach {
     fn name(self) -> &'static str {
         match self {
@@ -664,6 +674,15 @@ mod tests {
         assert!(!trusted_with(&headers(&evil), s), "another site's page");
         let own = [("x-ducky-local-secret", "s3cret"), ("host", "127.0.0.1:8765"), ("origin", "http://127.0.0.1:8765")];
         assert!(trusted_with(&headers(&own), s), "the page itself");
+    }
+
+    #[test]
+    fn files_answer_this_pcs_host_or_the_secret() {
+        let s = Some("s3cret");
+        assert!(may_read_files_with(&headers(&[("host", "127.0.0.1:8765")]), s));
+        assert!(!may_read_files_with(&headers(&[("host", "evil.example:8765")]), s), "a rebinding page");
+        assert!(!may_read_files_with(&headers(&[("host", "evil.example:8765")]), None));
+        assert!(may_read_files_with(&headers(&[("host", "pc.example"), ("x-ducky-local-secret", "s3cret")]), s), "a phone the UI port vouched for");
     }
 
     #[test]
