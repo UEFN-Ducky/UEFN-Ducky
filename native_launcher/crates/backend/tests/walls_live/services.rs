@@ -561,6 +561,8 @@ pub struct Fixture {
     clusters: bool,
     pub root: DataRoot,
     _serial: MutexGuard<'static, ()>,
+    /// The set-up VM, shared: never beside a case about its lifecycle (`guests::shared`).
+    _vm: std::sync::RwLockReadGuard<'static, ()>,
 }
 
 impl Fixture {
@@ -568,10 +570,11 @@ impl Fixture {
     pub fn start(label: &str) -> Option<Self> {
         support::host_or_skip(ANY_HOST)?;
         let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let vm = crate::guests::shared();
         let _ = support::sweep_abandoned(Duration::from_secs(24 * 3600));
         let root = DataRoot::new(label).expect("a data root");
         let backend = Backend::start(&root).unwrap_or_else(|why| panic!("walls-live: {why}"));
-        Some(Self { backend, chats: Vec::new(), clusters: false, root, _serial: serial })
+        Some(Self { backend, chats: Vec::new(), clusters: false, root, _serial: serial, _vm: vm })
     }
 
     /// [`Fixture::start`] for a case that starts containers: on Linux, where this version has

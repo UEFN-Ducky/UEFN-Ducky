@@ -89,16 +89,31 @@ const IMAGE_BUILD: Duration = Duration::from_secs(15 * 60);
 
 // ------------------------------------------------------------------ fixtures
 
-/// Cases that need the guest to go idle take this for writing; the rest share it.
+/// The set-up VM, for every case in this binary that uses it: cases whose subject is the VM's
+/// own lifecycle (an idle stop, a killed backend's VM, a lease) take it for writing and run
+/// alone; every other case on that VM (`guests::`, `services::` fixtures, `caps::` container
+/// cases, `tools::` cases on the shared data folder) shares it. A case running beside an idle
+/// case kept the VM up, so its idle stop never came (CI round 13, vm-fallback-x64).
 /// ponytail: in-process only; other test binaries using the VM at the same time can
 /// still keep it awake, so the final test runs the idle cases' step on its own.
 static GUEST: RwLock<()> = RwLock::new(());
 
-fn shared() -> RwLockReadGuard<'static, ()> {
+pub(crate) fn shared() -> RwLockReadGuard<'static, ()> {
     GUEST.read().unwrap_or_else(|p| p.into_inner())
 }
-fn alone() -> RwLockWriteGuard<'static, ()> {
+pub(crate) fn alone() -> RwLockWriteGuard<'static, ()> {
     GUEST.write().unwrap_or_else(|p| p.into_inner())
+}
+
+#[test]
+fn a_vm_lifecycle_case_waits_for_every_case_on_the_vm_and_they_for_it() {
+    let one = shared();
+    let two = shared();
+    assert!(GUEST.try_write().is_err(), "a lifecycle case started beside a case on the VM");
+    drop((one, two));
+    let only = alone();
+    assert!(GUEST.try_read().is_err(), "a case on the VM started beside a lifecycle case");
+    drop(only);
 }
 
 /// The product's engine, or `None` on a PC where Ducky's Linux VM was never set up.

@@ -437,6 +437,8 @@ fn live(name: &str, pools: &[Pool], scenario: Scenario) {
     // against the VM that was set up, or says why it cannot run here. With native walls it
     // needs that VM just the same: a fresh root has none, and setting one up outlasts the case.
     let mut shared = false;
+    // On the set-up VM beside other cases, never beside one about its lifecycle.
+    let _vm = pools.contains(&Pool::Containers).then(crate::guests::shared);
     if pools == [Pool::Containers] {
         let Some(placed) = crate::can::place_vm_case(&format!("caps::{name}"), &root) else { return };
         match container_case_data(placed, crate::can::vm_data()) {

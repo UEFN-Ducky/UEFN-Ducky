@@ -1597,6 +1597,13 @@ fn isolated(opts: &Opts, body: fn(&Sbx) -> Case) {
             None => eprintln!("walls-live: {}: WALLS_LIVE_DATA names no data folder with a Linux VM; the case runs in its own root, where it finds none", test_path(opts.name)),
         }
     }
+    // The set-up VM (`guests::shared`): a case about its own lifecycle (idle stop, a killed
+    // backend's VM) runs alone, through every phase; a case on it shares it with the others.
+    let (_alone, _shared) = match (VM_SUBJECT.contains(&opts.name), vm_data.is_some()) {
+        (true, _) => (Some(crate::guests::alone()), None),
+        (false, true) => (None, Some(crate::guests::shared())),
+        (false, false) => (None, None),
+    };
     for phase in &opts.phases {
         let mut cmd = child_command(&root, opts, phase.name);
         if let Some(data) = &vm_data {
