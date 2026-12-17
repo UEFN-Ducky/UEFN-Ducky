@@ -251,8 +251,12 @@ pub fn sandbox_limits(host: &dyn LimitsHost, budgets: Budgets, level: CapsLevel,
     if args.get("conv_id").is_some() {
         return fail("untrusted_caller", "sandbox_limits acts on this chat only.");
     }
+    // A client that sends every argument (the Bridge's Python tool: `name=""`, `memory_mb=0`,
+    // `cpus=0.0`) asks for no change: that is the read, as `{}` is on /mcp (S9.23 rerun 4).
+    let unset = |key: &str| args.get(key).is_none_or(|v| v.is_null() || v.as_f64() == Some(0.0));
     let name = match args.get("name") {
         None | Some(Value::Null) => return read(host, budgets, level),
+        Some(Value::String(s)) if s.is_empty() && unset("memory_mb") && unset("cpus") => return read(host, budgets, level),
         Some(Value::String(s)) if !s.is_empty() => s.as_str(),
         _ => return fail("bad_argument", "name must be one of this chat's rows."),
     };
@@ -440,6 +444,10 @@ mod tests {
         let f = fake();
         let all = sandbox_limits(&f, BUDGETS, TOTAL, &json!({}));
         assert_eq!(all["caps"], "total");
+        // Every argument at its empty value (the Bridge's call) is the same read.
+        assert_eq!(sandbox_limits(&f, BUDGETS, TOTAL, &json!({"name": "", "memory_mb": 0, "cpus": 0.0, "force": false})), all);
+        // An empty name with a change still names the problem.
+        assert_eq!(sandbox_limits(&f, BUDGETS, TOTAL, &json!({"name": "", "memory_mb": 512}))["code"], "bad_argument");
         assert_eq!(all["budgets"]["clusters"], json!({"memory_mb": 4096, "cpus": 2}));
         assert_eq!(all["rows"][0], json!({"name": "shop/db", "memory_mb": 1024, "cpus": 1.0, "held_by": "os"}));
         assert_eq!(sandbox_limits(&f, BUDGETS, TOTAL, &json!({"name": "shop/db"}))["row"]["name"], "shop/db");

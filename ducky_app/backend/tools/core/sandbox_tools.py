@@ -284,12 +284,13 @@ def sandbox_inspect_service(name: str, pretty: bool = False) -> str:
 
 
 @mcp.tool()
-def sandbox_job_status(id: str, pretty: bool = False) -> str:  # noqa: A002 - the contract's argument name
+def sandbox_job_status(id: int | str, pretty: bool = False) -> str:  # noqa: A002 - the contract's argument name
     """A build, pull, setup or service action job of this chat: phase, progress, failure_code,
     changed resources and a recovery hint. Ask again after a timeout or reconnect: the job
     keeps going and is never started twice.
     Refuses jobs this chat didn't start."""
-    return tool_json(_forward("job_status", id=id), pretty=pretty)
+    # The job number as /mcp takes it: 4 or "4" (a create's answer gives a number).
+    return tool_json(_forward("job_status", id=str(id)), pretty=pretty)
 
 
 @mcp.tool()

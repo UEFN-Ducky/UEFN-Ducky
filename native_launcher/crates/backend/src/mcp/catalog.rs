@@ -769,7 +769,9 @@ mod sandbox_contract_tests {
                     assert!(props.get(*arg).is_none(), "{}.{arg} shipped: drop it from PENDING_ARGS", t.name);
                     continue;
                 }
-                assert_eq!(props[*arg]["type"], *kind, "{}.{arg}", t.name);
+                let p = &props[*arg];
+                let any = p["anyOf"].as_array().is_some_and(|a| a.iter().any(|v| v["type"] == *kind));
+                assert!(p["type"] == *kind || any, "{}.{arg}: {p}", t.name);
             }
         }
     }

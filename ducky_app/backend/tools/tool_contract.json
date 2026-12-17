@@ -6239,8 +6239,15 @@
   "input": {
    "properties": {
     "id": {
-     "title": "Id",
-     "type": "string"
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "string"
+      }
+     ],
+     "title": "Id"
     },
     "pretty": {
      "default": false,
