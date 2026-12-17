@@ -847,7 +847,8 @@ fn e22_inherited_handle(s: &Sbx) -> Case {
 }
 
 fn review_stack_vm(s: &Sbx) -> Case {
-    if let Some(sentence) = backend::sandbox::vm::not_in_this_version(backend::sandbox::vm::Later::Stacks) {
+    // This PC's refusal: on Linux the no-containers sentence comes first (`vm::refusal_here`).
+    if let Some(sentence) = backend::sandbox::vm::refusal_here(backend::sandbox::vm::Later::Stacks) {
         let out = s.tool_answer("sandbox_stack_up", json!({"file": "work/e3/compose.yaml", "name": "e3"}));
         let err = out["error"].as_str().unwrap_or_default();
         assert!(out["ok"] == false && err.contains(sentence), "expected stacks refusal {sentence:?}, got {out}");
@@ -892,11 +893,11 @@ fn review_short_names(s: &Sbx) -> Case {
 }
 
 fn review_binds(s: &Sbx) -> Case {
-    if let Some(sentence) = backend::sandbox::vm::not_in_this_version(backend::sandbox::vm::Later::Stacks) {
+    if let Some(sentence) = backend::sandbox::vm::refusal_here(backend::sandbox::vm::Later::Stacks) {
         let out = s.tool_answer("sandbox_stack_up", json!({"file": "work/e6/compose.yaml", "name": "e6"}));
         let err = out["error"].as_str().unwrap_or_default();
         assert!(out["ok"] == false && err.contains(sentence), "expected stacks refusal {sentence:?}, got {out}");
-        if let Some(kube_sentence) = backend::sandbox::vm::not_in_this_version(backend::sandbox::vm::Later::KubeFiles) {
+        if let Some(kube_sentence) = backend::sandbox::vm::refusal_here(backend::sandbox::vm::Later::KubeFiles) {
             let kout = s.tool_answer("sandbox_kube_apply", json!({"file": "work/e6/pod.yaml"}));
             let kerr = kout["error"].as_str().unwrap_or_default();
             assert!(kout["ok"] == false && kerr.contains(kube_sentence), "expected kube refusal {kube_sentence:?}, got {kout}");
@@ -1279,6 +1280,11 @@ impl Sbx {
         let why = out["error"].as_str().unwrap_or_default();
         if engine_missing(why) {
             return Err(engine_skip(why));
+        }
+        // Native walls, and no VM set up for this run (WALLS_LIVE_DATA): the case's own root
+        // has none, so the product starts a first-time set-up that outlasts the case.
+        if std::env::var_os(SHARED).is_none() && why.contains(backend::sandbox::vm::engine::SETTING_UP) {
+            return Err(needs_vm(format!("no Linux VM was set up for this run (WALLS_LIVE_DATA), and this case's own root starts one: {why}")));
         }
         panic!("a busybox run failed: {out}")
     }

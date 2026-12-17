@@ -416,7 +416,12 @@ jobs:
           EXPECT_LEVEL: ${{ matrix.expect_level }}
           # report_level writes its one JSON object here; the result row keeps it.
           LEVEL_FILE: ${{ github.workspace }}/walls-results/level.json
+          MODE: ${{ matrix.mode }}
         run: |
+          # VM jobs: every VM case uses the data folder VM set-up used (the product's own,
+          # app_data_dir), as Windows' vm-fallback jobs do; without it each case looked in a
+          # fresh root of its own and found no VM ("Linux VM is not ready").
+          [ "$MODE" != vm ] || export WALLS_LIVE_DATA="$HOME/Library/Application Support"
           bad=0
           run_set() {  # $1 = target, $2 = set name, the rest = cargo test arguments
             local t="$1" n="$2"; shift 2
