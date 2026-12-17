@@ -359,6 +359,33 @@ def test_hello_rejects_incompatible_key(monkeypatch, tmp_path) -> None:
         thread.join(timeout=6)
 
 
+def test_a_silent_or_oversized_client_is_dropped_before_its_hello(monkeypatch, tmp_path) -> None:
+    import struct
+
+    monkeypatch.setattr(shared_mcp, "_HELLO_TIMEOUT_S", 0.5)
+    mcp = FakeMcp()
+    thread = serve(mcp, monkeypatch, tmp_path)
+    try:
+        state = shared_mcp.wait_ready(8.0)
+        address = (str(state.get("host") or "127.0.0.1"), int(state.get("port") or 0))
+        silent = socket.create_connection(address, timeout=5)
+        silent.settimeout(5)
+        started = time.time()
+        assert silent.recv(1) == b"", "a silent client is closed by the server"
+        assert time.time() - started < 4
+        silent.close()
+        big = socket.create_connection(address, timeout=5)
+        big.settimeout(5)
+        big.sendall(struct.pack(">I", 1024 * 1024))  # a 1 MB frame before any hello
+        assert big.recv(1) == b"", "an oversized pre-hello frame is refused"
+        big.close()
+        with pytest.raises(RuntimeError):
+            shared_mcp.connect_and_hello(token="wrong", key=state["key"], identity={"run_id": "x"}, timeout_s=4, host=address[0], port=address[1])
+    finally:
+        shared_mcp.request_stop()
+        thread.join(timeout=6)
+
+
 def test_ready_plugins_skip_the_long_wait(monkeypatch) -> None:
     """A loaded plugin host returns the catalog without the 45s/20s waits."""
     waited: list[float] = []

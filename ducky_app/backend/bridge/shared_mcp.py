@@ -13,6 +13,7 @@ import asyncio
 import concurrent.futures
 import contextvars
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -37,6 +38,10 @@ _ENV = "UEFN_DUCKY_SHARED_MCP"
 SLOT_ENV = "UEFN_DUCKY_SHARED_MCP_SLOT"
 _STATE_NAME = "shared_mcp.json"
 _MAX_FRAME = 16 * 1024 * 1024
+# Before its hello a client is nobody: it gets a few seconds and a small frame (a silent
+# local process pinned a thread forever, or made this allocate 16 MB unauthenticated).
+_HELLO_TIMEOUT_S = 5.0
+_MAX_HELLO_FRAME = 64 * 1024
 # Ducky starts a new agent process every turn. A 3 s idle exit made almost every turn
 # start this server again (5-9 s: backend import + 1,000+ tool registrations), and
 # agents that wait only ~1 s for MCP servers came up with no Ducky tools. Nov 5 2026: 15 minutes
@@ -397,10 +402,10 @@ def _write_exact(sock: socket.socket, data: bytes) -> None:
     sock.sendall(data)
 
 
-def read_frame(sock: socket.socket) -> dict[str, Any]:
+def read_frame(sock: socket.socket, max_size: int = _MAX_FRAME) -> dict[str, Any]:
     header = _read_exact(sock, 4)
     (n,) = struct.unpack(">I", header)
-    if n > _MAX_FRAME:
+    if n > max_size:
         raise ValueError("frame too large")
     raw = _read_exact(sock, n)
     data = json.loads(raw.decode("utf-8"))
@@ -1052,8 +1057,13 @@ def _client_loop(mcp: Any, handle: int, token: str, key: dict[str, str], conn_id
                 seen = -1  # a concurrent registration: look again at once
 
     try:
-        hello = read_frame(handle)
-        if hello.get("op") != "hello" or str(hello.get("token") or "") != token:
+        handle.settimeout(_HELLO_TIMEOUT_S)
+        try:
+            hello = read_frame(handle, _MAX_HELLO_FRAME)
+        except ValueError:
+            return  # oversized or not an object: no hello at all
+        given = str(hello.get("token") or "").encode("utf-8")
+        if hello.get("op") != "hello" or not hmac.compare_digest(given, token.encode("utf-8")):
             write_frame(handle, {"op": "hello_reject", "reason": "auth"})
             return
         client_key = hello.get("key") if isinstance(hello.get("key"), dict) else {}

@@ -208,7 +208,10 @@ def install_bridge_plugin_gate(mcp: Any, *, timeout: float = _DEFAULT_TIMEOUT_S)
         return result
 
     async def call_tool_after_plugins(req: Any) -> Any:
-        await asyncio.to_thread(wait_until_plugins_loaded, timeout)
+        from backend.uefn_plugins.plugin_host.boot import plugins_ready
+
+        if not plugins_ready():  # loaded: no worker thread per call
+            await asyncio.to_thread(wait_until_plugins_loaded, timeout)
         # If the client listed tools before plugins finished, refresh cache once.
         name = ""
         try:
