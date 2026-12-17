@@ -9,6 +9,17 @@ import { createPortal } from "react-dom";
 const WORDS = ["Pick 1 to 5 stars", "Not good", "Okay", "Good", "Great", "Loved it"];
 export const SUGGESTION_MAX = 2000;
 
+/** The setup screens cover the header: this strip where it was still moves the window. */
+export function SetupDragBand() {
+  return (
+    <div
+      className="setup-wizard-drag drag-region"
+      aria-hidden
+      style={{ position: "absolute", top: 0, left: 0, right: 0, height: 40 }}
+    />
+  );
+}
+
 function Star({ on }: { on: boolean }) {
   return (
     <svg viewBox="0 0 24 24" width="32" height="32" aria-hidden>
@@ -48,8 +59,9 @@ export function SetupRatingModal({ onSubmit }: { onSubmit: (stars: number, sugge
   };
 
   return createPortal(
-    <div className="setup-wizard-backdrop no-drag">
-      <section className="setup-wizard setup-rating" role="dialog" aria-modal="true" aria-labelledby="setup-rating-title">
+    <div className="setup-wizard-backdrop">
+      <SetupDragBand />
+      <section className="setup-wizard setup-rating no-drag" role="dialog" aria-modal="true" aria-labelledby="setup-rating-title">
         <div className="setup-rating-body">
           <img className="setup-rating-duck" src="./OnlineMCPIcon.png" alt="" draggable={false} />
           <h2 id="setup-rating-title">How was getting started?</h2>

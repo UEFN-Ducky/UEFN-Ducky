@@ -168,6 +168,13 @@ describe("SetupWizard", () => {
     expect(props.onStep).toHaveBeenCalledWith("plugins");
   });
 
+  it("the top strip moves the window during setup; the card doesn't", async () => {
+    const { isWindowDragTarget } = await import("../utils/windowDrag");
+    wizard({ step: "plugins" });
+    expect(isWindowDragTarget(document.querySelector(".setup-wizard-drag"))).toBe(true);
+    expect(isWindowDragTarget(document.querySelector(".setup-wizard-top"))).toBe(false);
+  });
+
   it("has no close button on any step", () => {
     for (const step of ["plugins", "ai", "defaults"] as const) {
       wizard({ step });

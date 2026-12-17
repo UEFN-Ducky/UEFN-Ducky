@@ -6,6 +6,7 @@ import { runBridgeJob } from "../hooks/bridgeJobAsync";
  */
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { SetupDragBand } from "./SetupRatingModal";
 import { getApi } from "../hooks/usePanelApi";
 import { usePluginContributions, type PluginLlmProvider } from "../hooks/usePluginContributions";
 import { installPanelPushBus, subscribePanelPush } from "../hooks/usePanelPushBus";
@@ -1470,8 +1471,9 @@ export function SetupWizard(props: SetupWizardProps) {
   }
 
   return createPortal(
-    <div className="setup-wizard-backdrop no-drag">
-      <section className="setup-wizard" role="dialog" aria-modal="true" aria-labelledby="setup-wizard-title">
+    <div className="setup-wizard-backdrop">
+      <SetupDragBand />
+      <section className="setup-wizard no-drag" role="dialog" aria-modal="true" aria-labelledby="setup-wizard-title">
         <header className="setup-wizard-top">
           <StepDots step={step} />
         </header>
