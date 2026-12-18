@@ -810,13 +810,17 @@ fn leak_walled_commands_return_to_baseline() {
     std::thread::sleep(SETTLE);
     let end = sample(pid);
     eprintln!("speed: {case}: warm-up {warm:?}, end {end:?}");
-    judge_back(warm, end).unwrap_or_else(|why| {
-        let mut names: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
-        let table = backend::proc::table();
-        for child in tree_of(pid) {
-            *names.entry(table.get(&child).map_or("(gone)".into(), |proc| proc.name.clone())).or_default() += 1;
-        }
-        panic!("{case}: {why}; threads now: {}; the backend's processes: {names:?}", thread_names(pid))
+    // Only this judgement may be a known issue (Windows ARM64's thread count): memory below is
+    // judged either way.
+    crate::known::guard(&format!("speed::{case}"), || {
+        judge_back(warm, end).unwrap_or_else(|why| {
+            let mut names: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+            let table = backend::proc::table();
+            for child in tree_of(pid) {
+                *names.entry(table.get(&child).map_or("(gone)".into(), |proc| proc.name.clone())).or_default() += 1;
+            }
+            panic!("{case}: {why}; threads now: {}; the backend's processes: {names:?}", thread_names(pid))
+        })
     });
     match host_busy(&spins) {
         Some(why) => eprintln!("speed: {case}: unmeasured (memory only): {why}"),

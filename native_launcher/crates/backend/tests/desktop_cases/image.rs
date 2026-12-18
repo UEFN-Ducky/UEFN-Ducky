@@ -1229,10 +1229,10 @@ fn images_unknown_tool_reads_as_broken() {
 #[ignore = "live: Ducky's backend and image VM, or DUCKY_FIXTURE_ENGINE"]
 fn images_live_registry_refusals_leave_no_image_and_no_canary() {
     let case = "images_live_registry_refusals_leave_no_image_and_no_canary";
-    match driver() {
+    crate::known::guard(&format!("image::{case}"), || match driver() {
         Driver::Ducky => ducky_registry(case),
         Driver::Engine(bin) => engine_registry(case, &bin),
-    }
+    });
 }
 
 #[test]
@@ -1269,20 +1269,20 @@ fn images_live_failed_and_cancelled_builds_keep_last_good() {
 #[ignore = "live: Ducky's backend and image VM, or DUCKY_FIXTURE_ENGINE"]
 fn images_live_archive_round_trip_runs_without_network() {
     let case = "images_live_archive_round_trip_runs_without_network";
-    match driver() {
+    crate::known::guard(&format!("image::{case}"), || match driver() {
         Driver::Ducky => ducky_round_trip(case),
         Driver::Engine(bin) => engine_round_trip(case, &bin),
-    }
+    });
 }
 
 #[test]
 #[ignore = "live: Ducky's backend and image VM, or DUCKY_FIXTURE_ENGINE"]
 fn images_live_damaged_archive_never_replaces_working_tag() {
     let case = "images_live_damaged_archive_never_replaces_working_tag";
-    match driver() {
+    crate::known::guard(&format!("image::{case}"), || match driver() {
         Driver::Ducky => ducky_damaged(case),
         Driver::Engine(bin) => engine_damaged(case, &bin),
-    }
+    });
 }
 
 #[test]

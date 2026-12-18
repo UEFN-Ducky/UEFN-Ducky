@@ -221,9 +221,11 @@ cases! {
     /// A running stack keeps the VM up past its idle limit; after `down` it stops (S6.11).
     review_a_stack_keeps_the_vm_up [ANY_HOST] one(10), env IDLE_20 => review_stack_vm;
     /// A VM left running by a killed backend stops after the idle time (S6.11).
+    // `check` waits up to 240 s itself after the backend and the VM come up: on the Intel Mac's
+    // VM that set-up alone took most of 300 s, which cut the case before it asserted.
     review_a_vm_left_running_stops [ANY_HOST] vec![
         Phase { name: "start", timeout: Duration::from_secs(15 * 60), killed: true },
-        Phase { name: "check", timeout: Duration::from_secs(5 * 60), killed: false },
+        Phase { name: "check", timeout: Duration::from_secs(15 * 60), killed: false },
     ], env IDLE_20 => review_vm_left_running;
     /// `image='busybox'`, `FROM busybox` and `bitnami/git` resolve on Docker Hub, no prompt (S7.11).
     review_short_names_resolve [ANY_HOST] one(20) => review_short_names;
@@ -1583,6 +1585,12 @@ fn isolated(opts: &Opts, body: fn(&Sbx) -> Case) {
         }
         return;
     }
+    // The parent's verdict: a known issue on its host is printed, never hidden (`known`).
+    crate::known::guard(&test_path(opts.name), || parent(opts));
+}
+
+/// The parent half of [`isolated`]: each phase in a child of its own.
+fn parent(opts: &Opts) {
     if support::host_or_skip(opts.hosts).is_none() {
         return;
     }

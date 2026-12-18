@@ -284,9 +284,9 @@ jobs:
       matrix: ${{ fromJSON(needs.walls-select.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
     # The VM jobs build cold (48 to 56 min on Intel), set the VM up (35 min limit, the product's
-    # own Lima download included) and then run their sets: 150 minutes no longer holds that. GitHub allows a
-    # hosted job 360.
-    timeout-minutes: ${{ matrix.mode == 'vm' && 240 || 150 }}
+    # own Lima download included) and then run their sets: 150 minutes no longer holds that. At 240
+    # the Intel VM job was cut before its soak cases ran; GitHub allows a hosted job 360.
+    timeout-minutes: ${{ matrix.mode == 'vm' && 330 || 150 }}
     env:
       CANDIDATE_SHA: ${{ inputs.candidate_sha }}
       JOB_ID: ${{ matrix.id }}

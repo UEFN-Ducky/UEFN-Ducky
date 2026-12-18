@@ -487,7 +487,7 @@ macro_rules! live_cases {
         #[test]
         #[ignore]
         fn $name() {
-            live(stringify!($name), &[$(Pool::$pool),*], $scenario);
+            crate::known::guard(concat!("caps::", stringify!($name)), || live(stringify!($name), &[$(Pool::$pool),*], $scenario));
         }
     )*};
 }

@@ -16,6 +16,8 @@ mod service;
 mod soak;
 #[path = "walls_live/vm_teardown.rs"]
 mod vm_teardown;
+#[path = "walls_live/known.rs"]
+mod known;
 
 use serde_json::Value;
 use support::*;

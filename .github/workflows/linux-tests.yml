@@ -227,9 +227,11 @@ jobs:
               {"case": "native-22.04", "runner": "ubuntu-22.04", "target": "walls_live", "filters": "report_level escape tools speed::leak_",
                "ignored": True, "needs": "cgroup2", "heavy": False, "timeout": 30, "requires": "kernel>=5.13, unprivileged userns",
                "test_limit": 300},
+              # c05 builds Ducky's backend tests in a worktree: on this 2-core runner 300 s cut it
+              # mid-build (round 13), so it gets its own limit and the job room for it.
               {"case": "apparmor-24.04", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "report_level escape tools speed::leak_",
-               "ignored": True, "needs": "apparmor,cgroup2", "heavy": False, "timeout": 30, "requires": "kernel>=5.13, AppArmor>=3.0",
-               "userns_check": True, "test_limit": 300},
+               "ignored": True, "needs": "apparmor,cgroup2", "heavy": False, "timeout": 60, "requires": "kernel>=5.13, AppArmor>=3.0",
+               "userns_check": True, "test_limit": 300, "slow_tests": "tools::c05_ducky_tests_in_a_worktree=1800"},
               {"case": "native-24.04-arm", "runner": "ubuntu-24.04-arm", "target": "walls_live", "filters": "report_level escape tools speed::leak_",
                "ignored": True, "needs": "apparmor,cgroup2", "heavy": False, "timeout": 30, "requires": "aarch64, kernel>=5.13, AppArmor>=3.0",
                "userns_check": True, "test_limit": 300},
@@ -293,6 +295,11 @@ jobs:
               # cases build images, wait out the idle guest (600 s) and start clusters.
               c.setdefault("test_limit", 1500 if c["heavy"] else 900)
               assert 60 <= c["test_limit"] < c["timeout"] * 60, f"{n}: the per-test limit must fit inside the job's"
+              # name=seconds for a test that needs more than test_limit; it too fits inside the job.
+              c.setdefault("slow_tests", "")
+              for slow in c["slow_tests"].split():
+                  name, _, secs = slow.partition("=")
+                  assert name and secs.isdigit() and c["test_limit"] < int(secs) < c["timeout"] * 60, f"{n}: {slow} must be name=seconds above test_limit and inside the job"
               # sandbox-check --full needs the engine, which the probe proves before anything is built.
               assert not c["sandbox_check"] or "podman-rootless" in c["needs"], f"{n}: the sandbox check needs rootless Podman"
               words = c["filters"].split()
@@ -387,6 +394,7 @@ jobs:
       NATIVE_WALLS: ${{ matrix.native_walls }}
       SANDBOX_CHECK: ${{ matrix.sandbox_check }}
       TEST_LIMIT: ${{ matrix.test_limit }}
+      SLOW_TESTS: ${{ matrix.slow_tests }}
       REQUIRES: ${{ matrix.requires }}
       MAY_BE_UNSUPPORTED: ${{ matrix.may_be_unsupported }}
       DUCKY_WALLS_CASE: ${{ matrix.case }}
@@ -583,11 +591,13 @@ jobs:
           results="$RUNNER_TEMP/tests.tsv"; : > "$results"
           bad=0
           for t in "${tests[@]}"; do
-            echo "=== $t (limit $TEST_LIMIT s)"
+            limit=$TEST_LIMIT
+            for slow in $SLOW_TESTS; do [ "${slow%%=*}" = "$t" ] && limit=${slow#*=}; done
+            echo "=== $t (limit $limit s)"
             start=$SECONDS
             one="$RUNNER_TEMP/one-test.txt"; : > "$one"
             # shellcheck disable=SC2086
-            timeout -k 15 "$TEST_LIMIT" cargo test --manifest-path native_launcher/Cargo.toml -p backend $CARGO_SEL -- $LIBTEST_IGNORED --exact "$t" --nocapture --test-threads=1 > "$one" 2>&1 &
+            timeout -k 15 "$limit" cargo test --manifest-path native_launcher/Cargo.toml -p backend $CARGO_SEL -- $LIBTEST_IGNORED --exact "$t" --nocapture --test-threads=1 > "$one" 2>&1 &
             pid=$!
             # timeout leads its own process group: Cleanup kills the group if this step is cancelled.
             echo "$pid" >> "$RUNNER_TEMP/test-groups"
@@ -598,7 +608,7 @@ jobs:
             wait "$shown" 2>/dev/null || true
             case "$code" in
               0) if grep -q "not in this version on Linux" "$one"; then verdict="unsupported: not in this version on Linux"; else verdict=passed; fi ;;
-              124|137) verdict="timed out after $TEST_LIMIT s" ;;
+              124|137) verdict="timed out after $limit s" ;;
               *) verdict="failed (exit $code)" ;;
             esac
             printf '%s\t%s\t%s\n' "$t" "$verdict" "$((SECONDS - start))" >> "$results"
