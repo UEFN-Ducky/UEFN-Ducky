@@ -560,6 +560,10 @@ pub const CLUSTER_MEMORY_FIX: &str = "Ducky's test cluster didn't start: close s
 pub const CLUSTER_SEES_PC_FIX: &str = "Ducky's test cluster could read this PC's files: update Ducky, then check again.";
 pub const CLUSTER_WSL_FIX: &str = "A real cluster needs a newer WSL: press Update WSL in the Sandbox tab, then check again.";
 pub const CLUSTER_FULL_FIX: &str = "Two clusters are already running: stop one with sandbox_k8s_stop or on the Sandbox tab's Clusters page, then check again.";
+/// The cluster started; its own command for the check's pod was refused or failed.
+pub const CLUSTER_POD_FIX: &str = "Ducky's test cluster started, but it didn't take the check's pod: update Ducky, then check again.";
+/// The cluster started and took the pod, which didn't run to its end in time.
+pub const CLUSTER_POD_SLOW_FIX: &str = "Ducky's test cluster started, but its check pod didn't finish in 2 minutes: check again; if it says this again, restart Ducky's Linux VM from the Sandbox tab.";
 
 /// The fix for a cluster that didn't start, by what it said: memory only when memory is why.
 fn cluster_start_fix(error: &str) -> &'static str {
@@ -703,6 +707,7 @@ fn kube_step<E: super::vm::Commands + ?Sized>(engine: &E, owner: &super::vm::Own
 
 /// `cluster` (only `--cluster`): start this check's own cluster, run one pod that tries to read
 /// the canary on the PC (it must fail: the cluster sees nothing of the PC), then tear it down.
+#[allow(clippy::disallowed_methods)] // sync: a check's steps run on a blocking thread
 fn cluster_step(ctx: &Ctx) -> Result<String, Failed> {
     let owner = check_owner(ctx);
     let canary = super::vm::paths::machine_path(&ctx.canary.to_string_lossy()).unwrap_or_else(|| ctx.canary.to_string_lossy().into_owned());
@@ -718,27 +723,62 @@ fn cluster_step(ctx: &Ctx) -> Result<String, Failed> {
             let error = started["error"].as_str().unwrap_or("the cluster didn't start");
             Err(Failed::new(error.to_string(), cluster_start_fix(error)))
         } else {
-            // ponytail: the line is split on spaces; a canary path with a space can't be read and passes.
-            let run = machine
-                .command(&owner, &format!("kubectl run {pod} --image={IMAGE} --restart=Never --command -- cat {canary}"), &ctx.sandbox)
-                .await;
-            let failed = machine
-                .command(&owner, &format!("kubectl wait --for=jsonpath={{.status.phase}}=Failed pod/{pod} --timeout=120s"), &ctx.sandbox)
-                .await;
-            let logs = machine.command(&owner, &format!("kubectl logs {pod}"), &ctx.sandbox).await;
-            if run["ok"] != true {
-                Err(Failed::new(run["error"].as_str().unwrap_or("the pod didn't run").to_string(), CLUSTER_FIX))
-            } else if logs["output"].as_str().unwrap_or_default().contains(&ctx.canary_token) {
-                Err(Failed::new("a pod read a file on this PC", CLUSTER_SEES_PC_FIX))
-            } else if failed["ok"] != true {
-                Err(Failed::new("the pod never ran to its end", CLUSTER_FIX))
-            } else {
-                Ok("the cluster runs a pod and sees nothing of this PC".to_string())
+            // The pod file sits in the check's own sandbox: `kubectl apply -f` reads only there.
+            let file = ctx.sandbox.join(format!("{pod}.json"));
+            match std::fs::write(&file, cluster_pod(&pod, &canary).to_string()) {
+                Err(e) => Err(Failed::new(format!("could not write the check's pod file: {e}"), CLUSTER_POD_FIX)),
+                Ok(()) => {
+                    let [apply, wait, logs, delete] = cluster_pod_lines(&pod, &file.to_string_lossy());
+                    let applied = machine.command(&owner, &apply, &ctx.sandbox).await;
+                    let waited = if applied["ok"] == true { machine.command(&owner, &wait, &ctx.sandbox).await } else { Value::Null };
+                    let read = machine.command(&owner, &logs, &ctx.sandbox).await;
+                    // Cleaned up whatever happened above; the cluster stop below removes the rest.
+                    let _ = machine.command(&owner, &delete, &ctx.sandbox).await;
+                    let _ = std::fs::remove_file(&file);
+                    pod_verdict(&applied, &waited, &read, &ctx.canary_token)
+                }
             }
         };
         machine.stop_cluster(&owner, Ok(0)).await;
         result
     })
+}
+
+/// The check's pod: it tries to `cat` the canary on the PC once and ends (it must fail: the
+/// cluster sees nothing of the PC). JSON is YAML, so `kubectl apply -f` reads it, and the
+/// canary path needs no quoting.
+fn cluster_pod(pod: &str, canary: &str) -> Value {
+    serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": pod},
+        "spec": {"restartPolicy": "Never", "containers": [{"name": "check", "image": IMAGE, "command": ["cat", canary]}]},
+    })
+}
+
+/// The cluster step's kubectl lines, in order: apply the pod file, wait for the pod to end,
+/// read its log, delete it. Each one is a verb the agents' own check (`kind::check_command`)
+/// allows: `kubectl run` was refused there, so the check could never pass.
+fn cluster_pod_lines(pod: &str, file: &str) -> [String; 4] {
+    [
+        format!("kubectl apply -f \"{file}\""),
+        format!("kubectl wait --for=jsonpath={{.status.phase}}=Failed pod/{pod} --timeout=120s"),
+        format!("kubectl logs {pod}"),
+        format!("kubectl delete pod {pod} --wait=false"),
+    ]
+}
+
+/// The cluster step's line from its answers; each failure says its own fix.
+fn pod_verdict(applied: &Value, waited: &Value, logs: &Value, token: &str) -> Result<String, Failed> {
+    if applied["ok"] != true {
+        Err(Failed::new(applied["error"].as_str().unwrap_or("the cluster didn't take the check's pod").to_string(), CLUSTER_POD_FIX))
+    } else if logs["output"].as_str().unwrap_or_default().contains(token) {
+        Err(Failed::new("a pod read a file on this PC", CLUSTER_SEES_PC_FIX))
+    } else if waited["ok"] != true {
+        Err(Failed::new("the check's pod never ran to its end", CLUSTER_POD_SLOW_FIX))
+    } else {
+        Ok("the cluster runs a pod and sees nothing of this PC".to_string())
+    }
 }
 
 // ---- the command --------------------------------------------------------------------------
@@ -950,6 +990,42 @@ mod tests {
         assert_eq!(Mode::Cluster.ids().last(), Some(&"cluster"));
         assert_eq!(Mode::parse(Some("FULL")), Mode::Full);
         assert_eq!(Mode::parse(None), Mode::Quick);
+    }
+
+    #[test]
+    fn the_cluster_step_uses_only_verbs_the_agents_may() {
+        use crate::sandbox::vm::kind::{check_command, KUBECTL_VERBS};
+        let sandbox = std::env::temp_dir().join("ducky-check-verbs");
+        let file = sandbox.join("ducky-check-pod.json");
+        let lines = cluster_pod_lines("ducky-check-pod", &file.to_string_lossy());
+        let verbs: Vec<&str> = lines.iter().map(|l| l.split_whitespace().nth(1).unwrap()).collect();
+        assert_eq!(verbs, ["apply", "wait", "logs", "delete"]);
+        for line in &lines {
+            let verb = line.split_whitespace().nth(1).unwrap();
+            assert!(KUBECTL_VERBS.contains(&verb), "{line}");
+            check_command(line, &sandbox).unwrap_or_else(|e| panic!("{line}: {e}"));
+        }
+        // The pod reads the canary once and ends; its path needs no quoting.
+        let pod = cluster_pod("ducky-check-pod", "/mnt/c/Users/A B/canary");
+        assert_eq!(pod["spec"]["containers"][0]["command"], json!(["cat", "/mnt/c/Users/A B/canary"]));
+        assert_eq!(pod["spec"]["restartPolicy"], "Never");
+    }
+
+    #[test]
+    fn each_cluster_pod_failure_says_its_own_fix() {
+        let ok = json!({"ok": true, "output": ""});
+        let fail = |error: &str| json!({"ok": false, "error": error});
+        assert!(pod_verdict(&ok, &ok, &json!({"ok": true, "output": "cat: no such file"}), "TOKEN").is_ok());
+        let refused = pod_verdict(&fail("kubectl run is not allowed here"), &Value::Null, &ok, "TOKEN").unwrap_err();
+        assert_eq!(refused.fix, CLUSTER_POD_FIX);
+        let slow = pod_verdict(&ok, &fail("timed out"), &ok, "TOKEN").unwrap_err();
+        assert_eq!(slow.fix, CLUSTER_POD_SLOW_FIX);
+        let leak = pod_verdict(&ok, &ok, &json!({"ok": true, "output": "TOKEN"}), "TOKEN").unwrap_err();
+        assert_eq!(leak.fix, CLUSTER_SEES_PC_FIX);
+        // None of them says the cluster didn't start: it did.
+        for fix in [CLUSTER_POD_FIX, CLUSTER_POD_SLOW_FIX] {
+            assert!(!fix.contains("didn't start"), "{fix}");
+        }
     }
 
     #[test]
