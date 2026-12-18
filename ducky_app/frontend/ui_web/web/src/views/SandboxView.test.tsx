@@ -43,8 +43,12 @@ import {
   panelFetchLogs,
   panelTransport,
   rowsForPage,
+  fromWire,
+  engineIds,
 } from "./SandboxView";
 import type { ContainerSpec } from "./sandbox/RunImage";
+import type { NetworkRow } from "./sandbox/NetworksPage";
+import type { ProjectRow } from "./sandbox/ProjectList";
 import { readFileSync } from "node:fs";
 
 it("a Stop that answers its tab job is followed until it ends", async () => {
@@ -677,6 +681,72 @@ it("stacks and clusters left out: their pages show the sentence and offer no con
   expect(within(clusters).queryByRole("button")).toBeNull();
   expect(api.sandbox_compose_preview).not.toHaveBeenCalled();
   expect(api.sandbox_compose_apply).not.toHaveBeenCalled();
+});
+
+// ── The rows as `sandbox_rows` sends them: one `service` row per container, its project in `detail` ──
+
+const wire = (id: string, name: string, state: SandboxRow["state"], detail: Record<string, unknown>, conv_id = "c1"): SandboxRow =>
+  ({ ...fixtureRow({ id, kind: "service", name, conv_id, state, ports: undefined, image: undefined }), detail: JSON.stringify(detail) }) as SandboxRow;
+const SHOP = [
+  wire("ctr-web", "shop-web-1", "running", { project: "shop", service: "web", image: "node:22", ports: [8080], networks: ["shop_default"] }),
+  wire("ctr-api", "shop-api-1", "running", { project: "shop", service: "api", image: "python:3.12", ports: [], networks: ["shop_default", "ducky-net-team"] }),
+  wire("ctr-db", "shop-db-1", "stopped", { project: "shop", service: "db", image: "postgres:16", ports: [], networks: ["shop_default"] }),
+  wire("ctr-solo", "redis-1", "running", { image: "redis:7", ports: [6379], networks: ["podman"] }),
+  wire("ctr-other", "blog-web-1", "running", { project: "blog", service: "web", image: "nginx", networks: ["ducky-net-team"] }, "c2"),
+  wire("ctr-box", "ducky-box-c1", "running", { box: true }),
+];
+
+it("wire rows become one project over its containers, and networks list who is on them", () => {
+  const rows = fromWire(SHOP);
+  const shop = rows.find((r) => r.id === "stack:c1/shop")!;
+  expect(shop).toMatchObject({ kind: "stack", name: "shop", state: "running", ports: [8080], conv_id: "c1" });
+  expect(rows.filter((r) => r.parent_id === shop.id).map((r) => [r.name, r.kind, r.image, r.state])).toEqual([
+    ["web", "container", "node:22", "running"], ["api", "container", "python:3.12", "running"], ["db", "container", "postgres:16", "stopped"],
+  ]);
+  expect(rows.find((r) => r.id === "ctr-solo")).toMatchObject({ kind: "container", name: "redis-1", image: "redis:7", ports: [6379] });
+  expect(rows.find((r) => r.id === "ctr-box")?.kind).toBe("service");
+  expect(engineIds(rows, shop.id)).toEqual(["ctr-web", "ctr-api", "ctr-db"]);
+  expect(engineIds(rows, "ctr-solo")).toEqual(["ctr-solo"]);
+  // Podman's default bridge is no network row; a shared one lists both chats' containers.
+  expect(rows.filter((r) => r.kind === "network").map((r) => r.name).sort()).toEqual(["ducky-net-team", "shop_default"]);
+  const [team] = rowsForPage("networks", rows).filter((n) => n.id === "ducky-net-team") as NetworkRow[];
+  expect(team).toMatchObject({ kind: "shared", sandboxes: ["c1", "c2"], participants: [{ project: "shop", joined: true }, { project: "blog", joined: true }] });
+  expect(team.services.map((s) => `${s.project}/${s.name}`)).toEqual(["shop/api", "blog/web"]);
+  // The projects page: the stack with its containers' images and ports, and the lone container.
+  const projects = rowsForPage("stacks", rows) as ProjectRow[];
+  expect(projects.find((p) => p.id === shop.id)?.services?.map((s) => [s.name, s.image, s.endpoints])).toEqual([
+    ["web", "node:22", ["localhost:8080"]], ["api", "python:3.12", []], ["db", "postgres:16", []],
+  ]);
+  expect(projects.find((p) => p.id === "ctr-solo")).toMatchObject({ kind: "image", image: "redis:7", endpoints: ["localhost:6379"] });
+});
+
+it("a project's Stop and Remove act on each of its containers", async () => {
+  const rows = fromWire(SHOP);
+  const transport = panelTransport({
+    generation: () => 7, overview: () => null, rows: () => rows, open: vi.fn(), openByName: vi.fn(), goTo: vi.fn(), reload: vi.fn(),
+  });
+  const signal = new AbortController().signal;
+  api.sandbox_action.mockClear();
+  await transport.run("stacks", "stop", ["stack:c1/shop"], signal);
+  await transport.run("stacks", "remove", ["ctr-db"], signal);
+  expect(api.sandbox_action.mock.calls).toEqual([
+    ["ctr-web", "stop", 7], ["ctr-api", "stop", 7], ["ctr-db", "stop", 7], ["ctr-db", "delete", 7],
+  ]);
+});
+
+it("stacks offered: the Projects page lists the project and opens it to its containers", async () => {
+  api.sandbox_os_get.mockResolvedValue({ ...OS_INFO, choices: [], note: NO_OS, not_in_this_version: { os: NO_OS } });
+  api.sandbox_rows.mockResolvedValue({ ok: true, generation: 7, items: [...ROWS, ...SHOP], next_cursor: null });
+  render(<SandboxView widthPx={1200} />);
+  await screen.findByText("ducky-ui-dev");
+  fireEvent.click(screen.getByRole("tab", { name: "Projects" }));
+  expect(await screen.findByText("shop (3 containers)", {}, { timeout: 4000 })).toBeTruthy();
+  expect(screen.queryByText(NO_STACKS)).toBeNull();
+  const row = screen.getByTestId("project-stack:c1/shop"); // the fixture's own "shop" stack is listed too
+  fireEvent.click(within(row).getByRole("button", { name: "Expand shop" }));
+  const services = within(row).getByRole("list", { name: "shop services" });
+  expect(within(services).getAllByRole("listitem").map((li) => li.querySelector("span")?.textContent)).toEqual(["web", "api", "db"]);
+  expect(services.textContent).toContain("postgres:16");
 });
 
 it("compare sends the row's project", async () => {

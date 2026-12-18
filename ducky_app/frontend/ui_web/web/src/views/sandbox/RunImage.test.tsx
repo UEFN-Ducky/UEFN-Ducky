@@ -202,6 +202,22 @@ describe("RunImage", () => {
     expect(api.sandbox_container_create).not.toHaveBeenCalled();
   });
 
+  it("an image not on this PC yet: its platform is checked when it is pulled, and Run stays offered", async () => {
+    const unknown = preview({ image: null, cached: false, platform_known: false });
+    expect(gateActions(unknown, ALL_PERMS, ALL_SUPPORTS).run.enabled).toBe(true);
+    // An older backend that doesn't say still asks for a pull first.
+    expect(gateActions(preview({ image: null, cached: false }), ALL_PERMS, ALL_SUPPORTS).run.enabled).toBe(false);
+    mount(fakeApi(unknown));
+    expect(await screen.findByText(/Its platform is checked when the image is pulled/)).toBeTruthy();
+    expect(button("Run").disabled).toBe(false);
+  });
+
+  it("a stored image's platform says nothing about a pull", async () => {
+    mount(fakeApi(preview({ platform_known: true })));
+    await ready();
+    expect(screen.queryByText(/checked when the image is pulled/)).toBeNull();
+  });
+
   it("retries a name collision with the suggested name", async () => {
     const api = fakeApi();
     api.sandbox_container_create.mockResolvedValueOnce({

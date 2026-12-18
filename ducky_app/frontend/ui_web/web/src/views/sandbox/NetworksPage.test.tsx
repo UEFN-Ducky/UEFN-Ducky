@@ -61,6 +61,17 @@ const pick = (name: RegExp | string) =>
 
 const runs = (t: ReturnType<typeof createFakeTransport>) => t.calls.filter((c) => c.kind === "run");
 
+describe("NetworksPage members", () => {
+  it("lists the sandboxes and containers on each network", async () => {
+    await mount([
+      { id: "ducky-net-team", name: "ducky-net-team", kind: "shared", sandboxes: ["c1", "c2"], participants: [{ project: "shop", joined: true }, { project: "blog", joined: true }], services: [api, blogWeb] },
+      { id: "empty", name: "empty", kind: "project", participants: [], services: [] },
+    ]);
+    expect(screen.getByTestId("members-ducky-net-team").textContent).toBe("ducky-net-team · sandboxes: c1, c2 · containers: api (shop), web (blog)");
+    expect(screen.getByTestId("members-empty").textContent).toBe("empty · containers: none");
+  });
+});
+
 describe("NetworksPage", () => {
   it("shows the published web service opening locally and api/db as project only", async () => {
     await mount(fixture());

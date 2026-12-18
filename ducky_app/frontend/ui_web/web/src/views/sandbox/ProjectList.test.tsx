@@ -282,6 +282,48 @@ describe("bulk", () => {
   });
 });
 
+describe("a project and its containers", () => {
+  const shop: ProjectRow = {
+    id: "stack:c1/shop", name: "shop", kind: "compose", state: "running",
+    services: [
+      { id: "ctr-web", name: "web", state: "running", image: "node:22", endpoints: ["localhost:8080"] },
+      { id: "ctr-api", name: "api", state: "running", image: "python:3.12" },
+      { id: "ctr-db", name: "db", state: "stopped", image: "postgres:16" },
+    ],
+  };
+
+  it("is one row with its container count that opens to each container's name, state, image and ports", async () => {
+    mount(transportWith([shop, { id: "ctr-solo", name: "redis-1", kind: "image", state: "running", image: "redis:7" }]));
+    await flush();
+    expect(screen.getByText("shop (3 containers)")).toBeTruthy();
+    expect(screen.getByText("redis:7")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Expand shop" }));
+    const web = screen.getByTestId("service-ctr-web").textContent!;
+    for (const part of ["web", "running", "node:22", "localhost:8080"]) expect(web).toContain(part);
+    expect(screen.getByTestId("service-ctr-db").textContent).toContain("postgres:16");
+  });
+
+  it("Start, Stop and Restart go to the project or to one container; Remove asks first", async () => {
+    const t = transportWith([shop]);
+    mount(t);
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "Expand shop" }));
+    const detail = screen.getByTestId("project-stack:c1/shop");
+    fireEvent.click(within(detail).getAllByRole("button", { name: "Restart" })[0]);
+    fireEvent.click(screen.getByRole("button", { name: "Stop api" }));
+    fireEvent.click(screen.getByRole("button", { name: "Logs of db" }));
+    await flush();
+    expect(runs(t)).toEqual([["restart", ["stack:c1/shop"]], ["stop", ["ctr-api"]], ["logs", ["ctr-db"]]]);
+    fireEvent.click(screen.getByRole("button", { name: "Remove db" }));
+    const dialog = screen.getByRole("dialog", { name: "Remove preview" });
+    expect(dialog.textContent).toContain("db");
+    expect(runs(t)).toHaveLength(3);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
+    await flush();
+    expect(runs(t).at(-1)).toEqual(["remove", ["ctr-db"]]);
+  });
+});
+
 describe("create", () => {
   it("shows target, setup size and availability before a download", async () => {
     const t = transportWith([]);

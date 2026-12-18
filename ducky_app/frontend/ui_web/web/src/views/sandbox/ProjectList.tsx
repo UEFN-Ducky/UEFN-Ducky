@@ -14,6 +14,7 @@ export interface ProjectService {
   state: ProjectState;
   health?: "healthy" | "unhealthy" | "starting";
   endpoints?: readonly string[];
+  image?: string;
 }
 
 export interface ProjectRow extends SandboxRow {
@@ -26,6 +27,8 @@ export interface ProjectRow extends SandboxRow {
   health?: "healthy" | "unhealthy" | "starting";
   /** "localhost:8080" style; searched by port. */
   endpoints?: readonly string[];
+  /** A lone container's image. */
+  image?: string;
   cpuPct?: number;
   memMb?: number;
   services?: readonly ProjectService[];
@@ -63,6 +66,8 @@ export const PROJECT_COMMANDS = {
   refresh: "refresh",
   start: "start",
   stop: "stop",
+  restart: "restart",
+  remove: "remove",
   resume: "resume",
   clear: "clear",
   deleteVolumes: "delete-volumes",
@@ -87,6 +92,19 @@ const CREATE = [
   { id: PROJECT_COMMANDS.build, label: "Build from Dockerfile" },
   { id: PROJECT_COMMANDS.compose, label: "Open Compose project" },
 ] as const;
+
+/** Start, Stop, Restart and Remove for a project (all its containers) or one container. */
+const LIFECYCLE = [
+  { id: PROJECT_COMMANDS.start, label: "Start" },
+  { id: PROJECT_COMMANDS.stop, label: "Stop" },
+  { id: PROJECT_COMMANDS.restart, label: "Restart" },
+] as const;
+
+/** "shop (3 containers)" for a Compose project; a lone container's own name. */
+export function projectTitle(r: ProjectRow): string {
+  const n = r.services?.length ?? 0;
+  return r.kind === "compose" ? `${r.name} (${n} container${n === 1 ? "" : "s"})` : r.name;
+}
 
 /** Deep link the Apps menu opens: the Sandbox tab's Projects page with one project focused. */
 export function projectDeepLink(projectId: string): string {
@@ -386,8 +404,9 @@ export default function ProjectList(props: ProjectListProps) {
                   >
                     {open ? "▾" : "▸"}
                   </button>
-                  <span className={c("name")}>{r.name}</span>
+                  <span className={c("name")}>{projectTitle(r)}</span>
                   <span className={cx(c("state"), c(`state-${r.state}`))}>{pending ? `${pending}…` : r.state}</span>
+                  {r.image && <span className={c("image")}>{r.image}</span>}
                   {r.health && <span className={c("health")}>{r.health}</span>}
                   {r.ownerChat && <span className={c("chat")}>{r.ownerChat}</span>}
                   {r.endpoints?.map((e) => (
@@ -421,6 +440,18 @@ export default function ProjectList(props: ProjectListProps) {
                 {open && (
                   <div className={c("detail")}>
                     <div className={c("actions")}>
+                      {LIFECYCLE.map((a) => (
+                        <button key={a.id} type="button" disabled={!!pending} onClick={() => run(a.id, r.id)}>
+                          {a.label}
+                        </button>
+                      ))}
+                      <button type="button" className={c("danger")} disabled={!!pending}
+                        onClick={() => {
+                          openModal();
+                          setBulk({ cmd: PROJECT_COMMANDS.remove, label: "Remove", ids: [r.id] });
+                        }}>
+                        Remove
+                      </button>
                       <button type="button" onClick={() => run(PROJECT_COMMANDS.stats, r.id)}>Stats</button>
                       <button type="button" onClick={() => run(PROJECT_COMMANDS.logs, r.id)}>Logs</button>
                       <button type="button" onClick={() => run(PROJECT_COMMANDS.terminal, r.id)}>Terminal</button>
@@ -429,15 +460,33 @@ export default function ProjectList(props: ProjectListProps) {
                     {r.services && r.services.length > 0 ? (
                       <ul className={c("services")} aria-label={`${r.name} services`}>
                         {r.services.map((s) => (
-                          <li key={s.id}>
+                          <li key={s.id} data-testid={`service-${s.id}`}>
                             <span className={c("name")}>{s.name}</span>
                             <span className={cx(c("state"), c(`state-${s.state}`))}>{s.state}</span>
                             {s.health && <span className={c("health")}>{s.health}</span>}
+                            {s.image && <span className={c("image")}>{s.image}</span>}
                             {s.endpoints?.map((e) => (
                               <span key={e} className={c("endpoint")}>
                                 {e}
                               </span>
                             ))}
+                            <span className={c("actions")}>
+                              {LIFECYCLE.map((a) => (
+                                <button key={a.id} type="button" aria-label={`${a.label} ${s.name}`} onClick={() => run(a.id, s.id)}>
+                                  {a.label}
+                                </button>
+                              ))}
+                              <button type="button" aria-label={`Logs of ${s.name}`} onClick={() => run(PROJECT_COMMANDS.logs, s.id)}>
+                                Logs
+                              </button>
+                              <button type="button" className={c("danger")} aria-label={`Remove ${s.name}`}
+                                onClick={() => {
+                                  openModal();
+                                  setBulk({ cmd: PROJECT_COMMANDS.remove, label: "Remove", ids: [s.id] });
+                                }}>
+                                Remove
+                              </button>
+                            </span>
                           </li>
                         ))}
                       </ul>
@@ -459,7 +508,7 @@ export default function ProjectList(props: ProjectListProps) {
           </p>
           <ul data-testid="bulk-scope">
             {bulk.ids.map((id) => (
-              <li key={id}>{rows.find((r) => r.id === id)?.name ?? id}</li>
+              <li key={id}>{rows.find((r) => r.id === id)?.name ?? rows.flatMap((r) => r.services ?? []).find((s) => s.id === id)?.name ?? id}</li>
             ))}
           </ul>
           {bulk.cmd === PROJECT_COMMANDS.clear && <p>Data volumes are kept. Delete them separately with Delete data volumes.</p>}

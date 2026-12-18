@@ -37,6 +37,8 @@ export interface NetworkRow extends SandboxRow {
   kind: "project" | "shared";
   participants: Participant[];
   services: NetService[];
+  /** Chats whose sandboxes have a container on it. */
+  sandboxes?: string[];
 }
 
 /** Commands this page sends. Join/leave rowIds are `[networkId, project]`; publish is `[serviceId, port]`; logs is `[serviceId]`. */
@@ -247,6 +249,19 @@ export default function NetworksPage(p: SandboxPageProps) {
               <button type="button" tabIndex={-1} onClick={() => focusService(b.id)}>
                 {label(b, dupes)}
               </button>
+            </li>
+          ))}
+        </ul>
+      </section>
+
+      <section aria-label="Who is on each network" className={styles.shared}>
+        <h3>Members</h3>
+        <ul>
+          {rows.map((n) => (
+            <li key={n.id} data-testid={`members-${n.id}`}>
+              <strong>{n.name}</strong>
+              {n.sandboxes?.length ? <span> · sandboxes: {n.sandboxes.join(", ")}</span> : null}
+              <span> · containers: {n.services.length ? n.services.map((s) => `${s.name} (${s.project})`).join(", ") : "none"}</span>
             </li>
           ))}
         </ul>

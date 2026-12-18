@@ -174,6 +174,99 @@ const fmtMb = (mb: number) => (mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const selectionKey = (s: Selection) => (s ? (s.kind === "row" ? `row:${s.id}` : s.key) : "");
 
+// ── Wire rows: `sandbox_rows` lists each container as a `service` row; what it belongs to is in `detail` ──
+
+/** Id prefix of a project row the tab makes from its containers (no engine row has it). */
+export const STACK_ID = "stack:";
+
+/** A container on a network, as the network's row lists it. */
+export interface NetMember {
+  id: string;
+  conv_id: string;
+  container: string;
+  /** Its compose project; '' for a lone container. */
+  project: string;
+  /** Its compose service; the container's name for a lone one. */
+  name: string;
+  running: boolean;
+  ports: number[];
+}
+export type NetMemberRow = SandboxRow & { members?: NetMember[] };
+
+interface WireDetail {
+  project?: string;
+  service?: string;
+  pod?: string;
+  cluster?: string;
+  box?: boolean;
+  infra?: boolean;
+  image?: string;
+  ports?: number[];
+  networks?: string[];
+}
+
+/** Podman's default bridge: every lone container is on it, so it says nothing about who talks to whom. */
+const DEFAULT_NET = "podman";
+
+/** The rows as the tab shows them: a compose project is one `stack` row over its `container` rows
+ *  (named by service, with image and ports), and each network is a row listing its members.
+ *  Ducky's own box, a pod's or a cluster's containers stay as sent. */
+export function fromWire(items: readonly SandboxRow[]): SandboxRow[] {
+  const out: SandboxRow[] = [];
+  const stacks = new Map<string, SandboxRow>();
+  const nets = new Map<string, NetMember[]>();
+  for (const r of items) {
+    const raw = (r as { detail?: unknown }).detail;
+    if (r.kind !== "service" || typeof raw !== "string") {
+      out.push(r);
+      continue;
+    }
+    let d: WireDetail = {};
+    try {
+      d = (JSON.parse(raw) as WireDetail | null) ?? {};
+    } catch {
+      // ponytail: unreadable detail; the row shows as a lone container.
+    }
+    if (d.box || d.infra || d.pod || d.cluster) {
+      out.push(r);
+      continue;
+    }
+    const ports = d.ports ?? [];
+    const row: SandboxRow = { ...r, kind: "container", image: d.image || undefined, ports };
+    if (d.project) {
+      const id = `${STACK_ID}${r.conv_id ?? ""}/${d.project}`;
+      const stack = stacks.get(id) ?? { ...r, id, kind: "stack", name: d.project, project: d.project, image: undefined, ports: [], meter: null };
+      stack.ports = [...new Set([...(stack.ports ?? []), ...ports])].sort((a, b) => a - b);
+      if (r.state === "running") stack.state = "running";
+      stacks.set(id, stack);
+      Object.assign(row, { parent_id: id, project: d.project, name: d.service || r.name });
+    }
+    out.push(row);
+    for (const net of d.networks ?? []) {
+      if (net === DEFAULT_NET) continue;
+      nets.set(net, [...(nets.get(net) ?? []), {
+        id: r.id, conv_id: r.conv_id ?? "", container: r.name, project: d.project ?? "", name: row.name, running: r.state === "running", ports,
+      }]);
+    }
+  }
+  out.push(...stacks.values());
+  for (const [name, members] of nets) {
+    const convs = [...new Set(members.map((m) => m.conv_id))];
+    const first = items.find((r) => r.id === members[0].id)!;
+    const net: NetMemberRow = {
+      id: name, kind: "network", name, state: "running", budget: first.budget, updated: first.updated, stale: first.stale,
+      conv_id: convs.length === 1 ? convs[0] : undefined, members,
+    };
+    out.push(net);
+  }
+  return out;
+}
+
+/** The engine rows `id` stands for: a project row is its containers. */
+export function engineIds(rows: readonly SandboxRow[], id: string): string[] {
+  return id.startsWith(STACK_ID) ? rows.filter((r) => r.parent_id === id).map((r) => r.id) : [id];
+}
+
 /** A group per sandbox (also one with no rows); networks become 'shared' tags, stack services nest. */
 export function groupSandboxRows(rows: readonly SandboxRow[]): SandboxGroup[] {
   const groups = new Map<string, SandboxGroup>();
@@ -191,7 +284,12 @@ export function groupSandboxRows(rows: readonly SandboxRow[]): SandboxGroup[] {
     if (r.kind === "sandbox") {
       g.sandbox = r;
       g.title = r.name;
-    } else if (r.kind === "network") g.shared.push(r.name);
+    } else if (r.kind === "network") {
+      const members = (r as NetMemberRow).members;
+      // A network several sandboxes share is a tag on each of them.
+      if (members && !r.conv_id) for (const c of new Set(members.map((m) => m.conv_id))) get(c).shared.push(r.name);
+      else g.shared.push(r.name);
+    }
     else {
       const parent = r.parent_id ? byId.get(r.parent_id) : undefined;
       if (parent && parent.kind !== "sandbox") g.services.set(parent.id, [...(g.services.get(parent.id) ?? []), r]);
@@ -519,7 +617,7 @@ async function fetchAllRows(): Promise<{ all: SandboxRow[]; gen: number }> {
     if (!reply.next_cursor) break;
     cursor = reply.next_cursor;
   }
-  return { all, gen };
+  return { all: fromWire(all), gen };
 }
 
 const projectState = (r: SandboxRow): ProjectState =>
@@ -542,21 +640,32 @@ export function rowsForPage(page: SandboxPageId, all: readonly SandboxRow[]): Sa
           kind: r.kind === "stack" ? "compose" : "image",
           ownerChatId: r.conv_id,
           state: projectState(r),
+          image: r.kind === "stack" ? undefined : r.image,
           endpoints: r.ports?.map((p) => `localhost:${p}`),
           cpuPct: r.meter?.cpu_percent,
           memMb: r.meter?.memory_mb,
-          services: all.filter((s) => s.parent_id === r.id).map((s) => ({ id: s.id, name: s.name, state: projectState(s) })),
+          services: all.filter((s) => s.parent_id === r.id).map((s) => ({
+            id: s.id, name: s.name, state: projectState(s), image: s.image, endpoints: s.ports?.map((p) => `localhost:${p}`),
+          })),
           lastSeen: new Date(r.updated * 1000).toISOString(),
           stale: r.stale,
         }));
     case "networks":
-      return all.filter((r) => r.kind === "network").map((r): NetworkRow => ({
-        id: r.id,
-        name: r.name,
-        kind: r.conv_id ? "project" : "shared",
-        participants: r.project ? [{ project: r.project, joined: true }] : [],
-        services: [],
-      }));
+      return all.filter((r) => r.kind === "network").map((r): NetworkRow => {
+        const members = (r as NetMemberRow).members ?? [];
+        const projects = [...new Set(members.map((m) => m.project || m.container))];
+        return {
+          id: r.id,
+          name: r.name,
+          kind: r.conv_id && !r.name.startsWith("ducky-net-") ? "project" : "shared",
+          participants: members.length ? projects.map((project) => ({ project, joined: true })) : r.project ? [{ project: r.project, joined: true }] : [],
+          sandboxes: [...new Set(members.map((m) => m.conv_id).filter(Boolean))],
+          services: members.map((m) => ({
+            id: m.id, project: m.project || m.container, name: m.name, aliases: [], containerPort: null, hostPort: m.ports[0] ?? null,
+            owner: m.running ? m.container : null, state: m.running ? "reachable" : "last_known", dependsOn: [],
+          })),
+        };
+      });
     case "clusters":
       return all.filter((r) => r.kind === "cluster");
     default:
@@ -590,7 +699,8 @@ export function panelTransport(env: ShellEnv): SandboxTransport {
     async run(_page, commandId, rowIds) {
       const gen = env.generation();
       const each = async (call: (id: string) => Promise<unknown>) => {
-        for (const r of await Promise.all(rowIds.map(call))) if (refused(r)) throw new CallError({ error: r.error ?? "Refused", fix: r.fix });
+        const ids = rowIds.flatMap((id) => engineIds(env.rows(), id));
+        for (const r of await Promise.all(ids.map(call))) if (refused(r)) throw new CallError({ error: r.error ?? "Refused", fix: r.fix });
       };
       switch (commandId) {
         case "refresh":
@@ -601,6 +711,8 @@ export function panelTransport(env: ShellEnv): SandboxTransport {
         case "stop":
         case "restart":
           return each((id) => panelCall("sandbox_action", id, commandId, gen));
+        case "remove":
+          return each((id) => panelCall("sandbox_action", id, "delete", gen));
         case IMAGE_REMOVE_COMMAND:
           return each((id) => panelCall("sandbox_image_remove", id));
         case "logs":
@@ -1149,7 +1261,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
       generation.current = got.gen;
       setTick((t) => t + 1);
       setOverview(ov);
-      setRows(got.all);
+      setRows(fromWire(got.all));
       setApps(appList?.ok ? appList.apps ?? [] : []);
       setLoadFailure(null);
     } catch (e) {
@@ -1297,16 +1409,21 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
     row?.focus();
   }, [selection]);
 
+  /** `sandbox_action` on a row; a project row acts on each of its containers, settled together. */
+  const rowAction = (r: SandboxRow, action: "start" | "stop" | "delete") => {
+    if (!r.id.startsWith(STACK_ID)) return getApi()?.sandbox_action?.(r.id, action, generation.current);
+    return Promise.allSettled(engineIds(rows ?? [], r.id).map((id) => Promise.resolve(getApi()?.sandbox_action?.(id, action, generation.current))));
+  };
   const stopRow = (r: SandboxRow) =>
     act(r.id, `Stop ${r.name}`, () =>
       r.kind === "app"
         ? getApi()?.sandbox_stop_program?.(r.conv_id ?? "", appOf(r)?.pid)
-        : getApi()?.sandbox_action?.(r.id, "stop", generation.current));
+        : rowAction(r, "stop"));
   const startRow = (r: SandboxRow) =>
     act(r.id, `${r.kind === "app" ? "Run" : "Start"} ${r.name}`, () =>
       r.kind === "app"
         ? getApi()?.sandbox_relaunch?.(r.conv_id ?? "", r.name)
-        : getApi()?.sandbox_action?.(r.id, "start", generation.current));
+        : rowAction(r, "start"));
   // The row is captured when the dialog opens: a refresh while it is open never changes its target.
   const removeRow = async (r: SandboxRow) => {
     const ok = await confirmFromHost({
@@ -1315,7 +1432,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
       confirmLabel: "Remove",
       danger: true,
     }).catch(() => false);
-    if (ok) await act(r.id, `Remove ${r.name}`, () => getApi()?.sandbox_action?.(r.id, "delete", generation.current));
+    if (ok) await act(r.id, `Remove ${r.name}`, () => rowAction(r, "delete"));
   };
   const openRow = (port: number) =>
     void getApi()?.plugin_call?.("browser", "open_page", { url: `localhost:${port}`, front: true });

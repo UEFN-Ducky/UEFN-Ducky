@@ -52,6 +52,8 @@ export interface ImagePreview {
   registry: RegistryReach;
   host_platform: string;
   platform_ok: boolean;
+  /** false = nothing stored to read it from: the run pulls the image and checks its platform then. */
+  platform_known?: boolean;
   connection?: RegistryConnection | null;
 }
 
@@ -292,7 +294,7 @@ export function gateActions(
                 `Built for ${preview.image?.platform ?? "another platform"}; this PC runs ${preview.host_platform}. ` +
                   "Ducky doesn't emulate other CPUs: pick a tag built for this one.",
               )
-            : !local
+            : !local && preview.platform_known !== false
               ? no("Not on this PC yet: pull or import it first.")
               : ok,
   };
@@ -594,6 +596,8 @@ export function RunImage(props: RunImageProps) {
   if (preview && img && !img.has_shell)
     notes.push({ warn: false, text: "No shell inside: it runs its packaged command directly, so terminals and shell commands won't open." });
   if (preview && !preview.platform_ok) notes.push({ warn: true, text: gates.run.reason ?? "" });
+  if (preview?.platform_known === false)
+    notes.push({ warn: false, text: "Its platform is checked when the image is pulled: Run pulls it first." });
   if (preview?.registry === "offline" && preview.cached)
     notes.push({ warn: false, text: "The registry isn't answering; Run uses the copy already on this PC." });
 
