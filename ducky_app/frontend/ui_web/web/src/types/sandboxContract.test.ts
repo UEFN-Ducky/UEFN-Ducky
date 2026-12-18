@@ -186,7 +186,9 @@ describe("the keys the view reads", () => {
     expect(view).toMatch(/\.conv_id\b/);
     // Without vm the bar said "not set up" while the VM ran.
     expect(overviewRs).toMatch(/\("vm"\.to_string\(\), vm_info\(/);
-    expect(view).toMatch(/vm: overview\.vm/);
+    // The bar gets the VM through containersCounted, which hands ov.vm on (running blank until counted).
+    expect(view).toMatch(/vm: containersCounted\(overview\)/);
+    expect(view).toMatch(/return ov\.vm && counts\?\.service === null \? \{ \.\.\.ov\.vm, running: undefined \} : ov\.vm;/);
   });
 });
 
