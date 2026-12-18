@@ -9,13 +9,10 @@ metadata:
 
 ## Not in this version of Ducky
 
-Compose stacks (`sandbox_stack_up`, `sandbox_stack_down`, `sandbox_stack_logs`), Kubernetes files
-(`sandbox_kube_apply`), the real cluster (`sandbox_k8s_start`, `sandbox_k8s`, `sandbox_k8s_load`,
-`sandbox_k8s_stop`) and a Linux OS for the sandbox are left out of this version. Those tools are
-not offered, and a call answers one sentence. Today: one saved server from an image (the first
-row below), or one command in an image with `sandbox_run(command, image)`. For several services,
-run each as its own saved server. The parts below about stacks, Kubernetes and clusters describe
-the version that brings them back.
+Choosing a Linux OS for the sandbox is left out of this version: the sandbox runs as this PC's
+own OS. For one Linux command, run it in an image with `sandbox_run(command, image)`. Stacks,
+Kubernetes files and the cluster below work on Windows and macOS; on Linux no container runs yet,
+and those tools answer one sentence.
 
 ## Pick the smallest thing that works
 

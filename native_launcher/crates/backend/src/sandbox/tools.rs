@@ -1275,6 +1275,14 @@ mod tests {
         }
         let listed: Vec<String> = crate::tools::catalog().iter().filter_map(|row| row["name"].as_str().map(String::from)).collect();
         assert!(CONTAINER_TOOLS.iter().all(|name| listed.iter().any(|l| l == name)), "{listed:?}");
+        // Each with its contract's own description and schema, never a "not in this version" one.
+        for name in CONTAINER_TOOLS {
+            let row = rows.iter().find(|row| row["name"] == name).unwrap();
+            assert_eq!(row["description"], crate::tools::CONTRACT[name]["description"], "{name}");
+            assert_eq!(row["inputSchema"], crate::tools::CONTRACT[name]["input"], "{name}");
+            assert!(super::description_now(name).is_none(), "{name}");
+            assert!(!row["description"].as_str().unwrap_or_default().contains("not in this version"), "{name}");
+        }
         // sandbox_os stays for the way back, and no longer says a Linux OS can be chosen.
         let os = rows.iter().find(|row| row["name"] == "sandbox_os").expect("sandbox_os");
         let text = os["description"].as_str().unwrap();
