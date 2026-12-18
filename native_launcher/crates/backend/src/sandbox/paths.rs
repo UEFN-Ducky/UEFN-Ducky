@@ -897,8 +897,19 @@ fn node_options(preload: &Path, theirs: Option<&str>) -> String {
     }
 }
 
-/// Cargo's rustflags for the arm64 toolchain's target in a walled sandbox ([`sandbox_env_with`]).
-pub const GNULLVM_RUSTFLAGS: (&str, &str) = ("CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_RUSTFLAGS", "-C link-arg=-no-canonical-prefixes");
+/// The arm64 toolchain's target flags in a walled sandbox ([`sandbox_env_with`]): llvm-mingw's
+/// clang starts its cc1 child (itself) and `ld.lld` from its own folder resolved to the real
+/// path, and a walled program can start a tool through the tools letter only, never by its real
+/// path ("clang-23.exe: Permission denied", "ld.lld: Permission denied", S9.9 ARM64). With
+/// `-no-canonical-prefixes` clang keeps the letter: for rustc's links, and for the C and C++
+/// that build scripts compile through cc-rs (which reads these before `CFLAGS`/`CXXFLAGS`).
+// ponytail: not covered: clang called by hand or by cmake; a wrapper clang if those matter.
+// A person's `RUSTFLAGS` (cargo takes one source) or target-named `CFLAGS_…` replace these.
+pub const GNULLVM_ENV: [(&str, &str); 3] = [
+    ("CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_RUSTFLAGS", "-C link-arg=-no-canonical-prefixes"),
+    ("CFLAGS_aarch64_pc_windows_gnullvm", "-no-canonical-prefixes"),
+    ("CXXFLAGS_aarch64_pc_windows_gnullvm", "-no-canonical-prefixes"),
+];
 
 /// [`sandbox_env_on`] with node's preload file given (`None`: no `NODE_OPTIONS` is added).
 fn sandbox_env_with(sandbox: &Path, extra: &Map<String, Value>, letters: Option<Letters>, preload: Option<&Path>) -> BTreeMap<String, String> {
@@ -957,16 +968,12 @@ fn sandbox_env_with(sandbox: &Path, extra: &Map<String, Value>, letters: Option<
         // so nothing is ever installed from inside: no auto-install, and the home stays closed.
         ("RUSTUP_TOOLCHAIN", super::runtimes::rust_toolchain(super::runtimes::this_arch()).to_string()),
         ("RUSTUP_AUTO_INSTALL", "0".to_string()),
-        // The arm64 toolchain links through llvm-mingw's clang, which starts `ld.lld` from its
-        // own folder resolved to the real path. A walled program can start a tool through the
-        // tools letter only, never by its real path ("ld.lld: Permission denied", S9.9 ARM64),
-        // so clang keeps the letter. A `RUSTFLAGS` the person sets replaces it (cargo takes one).
-        (GNULLVM_RUSTFLAGS.0, GNULLVM_RUSTFLAGS.1.to_string()),
         ("UV_PYTHON_INSTALL_DIR", t("uv-python")),
         ("CARGO_TARGET_DIR", cargo_target),
     ] {
         env.insert(key.into(), value);
     }
+    env.extend(GNULLVM_ENV.iter().map(|(key, value)| (key.to_string(), value.to_string())));
     let path: Vec<String> = tool_bins()
         .iter()
         .map(|bin| on(Path::new(bin)).to_string_lossy().into_owned())
@@ -1242,6 +1249,9 @@ pub(super) mod tests {
         assert_eq!(env["RUSTUP_AUTO_INSTALL"], "0");
         // clang links by the tools letter, never by the real path a walled start is refused.
         assert_eq!(env["CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_RUSTFLAGS"], "-C link-arg=-no-canonical-prefixes");
+        // …and so does the C and C++ cc-rs compiles for build scripts (cc1 is clang itself).
+        assert_eq!(env["CFLAGS_aarch64_pc_windows_gnullvm"], "-no-canonical-prefixes");
+        assert_eq!(env["CXXFLAGS_aarch64_pc_windows_gnullvm"], "-no-canonical-prefixes");
         assert_eq!(env["UV_PYTHON_INSTALL_DIR"], PathBuf::from(r"T:\").join("uv-python").to_string_lossy());
         assert_eq!(env["CARGO_TARGET_DIR"], s.join("temp").join("cargo-target").to_string_lossy());
         assert_eq!(env["MY_SETTING"], "on", "the caller's values stay");
