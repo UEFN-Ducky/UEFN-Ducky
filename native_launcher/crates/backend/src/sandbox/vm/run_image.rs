@@ -26,6 +26,7 @@ pub const STOPPED_BY_YOU: &str = "Stopped by you.";
 pub const MEMORY_CAP: &str = "Stopped: container hit its memory cap.";
 /// Containers [`stop`] ended, so their run answers [`STOPPED_BY_YOU`].
 static STOPPED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+const MAX_STOPPED: usize = 256;
 const MAX_NAME: usize = 255;
 
 /// `^[a-z0-9][a-z0-9._/:@-]{0,254}$`: a name never starts with `-`, so it can't be an option.
@@ -256,7 +257,14 @@ fn oom_killed(engine: &dyn Engine, owner: &OwnerKey, name: &str) -> bool {
 /// `sandbox_stop` on a running image run: its answer says it was stopped, never a memory cap.
 /// True when the container is gone.
 pub fn stop(engine: &dyn Engine, owner: &OwnerKey, name: &str) -> bool {
-    STOPPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(name.to_string());
+    {
+        let mut stopped = STOPPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A stop whose run never comes back to read it stays; past this many the oldest goes.
+        if stopped.len() >= MAX_STOPPED {
+            stopped.remove(0);
+        }
+        stopped.push(name.to_string());
+    }
     match rm(engine, owner, name, &format!("rm-{name}")) {
         Some(Gone::Removed) => true,
         // Not made yet (the run is still resolving, waking or waiting for a job place): its

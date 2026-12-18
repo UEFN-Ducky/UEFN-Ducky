@@ -584,25 +584,48 @@ struct Slot {
 /// Runs by `OperationKey`: the same key twice runs once and both callers get its answer.
 #[derive(Default)]
 struct Jobs {
-    slots: Mutex<HashMap<OperationKey, Arc<Slot>>>,
+    slots: Mutex<Slots>,
 }
 
-/// Finished answers kept for repeated keys.
-// ponytail: the oldest answers go in bulk past this; an LRU if callers repeat keys long after.
-const KEPT_ANSWERS: usize = 4096;
+/// Running jobs by key, and finished answers kept, oldest first, for a repeated key.
+#[derive(Default)]
+struct Slots {
+    by_key: HashMap<OperationKey, Arc<Slot>>,
+    finished: std::collections::VecDeque<(OperationKey, usize)>,
+    bytes: usize,
+}
+
+/// Finished answers kept for a repeated key: a retry comes soon after, so the newest few are
+/// enough. Kept answers hold their whole output (an inventory `ps` is kilobytes): unbounded
+/// in a long session they were the backend's steady growth (S9.26 soak, ~32 KiB per
+/// image-run start/stop), so both the count and the bytes are capped.
+// ponytail: oldest out first; a key repeated after this many others runs again.
+const KEPT_ANSWERS: usize = 256;
+const KEPT_BYTES: usize = 256 << 10;
+
+impl Slots {
+    /// `op` finished with `out`: keep it, and let the oldest go past the caps (the newest stays).
+    fn finished(&mut self, op: &OperationKey, out: &VmResult<JobResult>) {
+        let size = op.0.len() + out.as_ref().map_or(0, |r| r.stdout.len() + r.stderr.len());
+        self.finished.push_back((op.clone(), size));
+        self.bytes += size;
+        while self.finished.len() > 1 && (self.finished.len() > KEPT_ANSWERS || self.bytes > KEPT_BYTES) {
+            let Some((old, size)) = self.finished.pop_front() else { break };
+            self.bytes -= size;
+            self.by_key.remove(&old);
+        }
+    }
+}
 
 impl Jobs {
     fn once(&self, op: &OperationKey, work: impl FnOnce(&Cancel) -> VmResult<JobResult>) -> VmResult<JobResult> {
         let (slot, mine) = {
             let mut slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
-            match slots.get(op) {
+            match slots.by_key.get(op) {
                 Some(slot) => (Arc::clone(slot), false),
                 None => {
-                    if slots.len() >= KEPT_ANSWERS {
-                        slots.retain(|_, s| s.answer.lock().map(|a| a.is_none()).unwrap_or(false));
-                    }
                     let slot = Arc::new(Slot::default());
-                    slots.insert(op.clone(), Arc::clone(&slot));
+                    slots.by_key.insert(op.clone(), Arc::clone(&slot));
                     (slot, true)
                 }
             }
@@ -611,6 +634,7 @@ impl Jobs {
             let out = work(&slot.cancel);
             *slot.answer.lock().unwrap_or_else(|p| p.into_inner()) = Some(out.clone());
             slot.done.notify_all();
+            self.slots.lock().unwrap_or_else(|p| p.into_inner()).finished(op, &out);
             return out;
         }
         let mut answer = slot.answer.lock().unwrap_or_else(|p| p.into_inner());
@@ -621,7 +645,7 @@ impl Jobs {
     }
 
     fn cancel(&self, op: &OperationKey, reason: CancelReason) -> VmResult<()> {
-        let slot = self.slots.lock().unwrap_or_else(|p| p.into_inner()).get(op).cloned();
+        let slot = self.slots.lock().unwrap_or_else(|p| p.into_inner()).by_key.get(op).cloned();
         let slot = slot.ok_or_else(|| VmError::NotFound { name: format!("operation {}", op.0) })?;
         slot.cancel.set(reason);
         Ok(())
@@ -2550,6 +2574,34 @@ mod tests {
         assert_eq!(answers[0], answers[1]);
         assert_eq!(vm.run(&op, &owner(), &podman_job(&["ps"])), answers[0]);
         assert_eq!(client.calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn kept_answers_stay_under_their_count_and_byte_caps() {
+        let jobs = Jobs::default();
+        let answer = |n: usize| Ok(JobResult { exit_code: 0, stdout: vec![b'x'; n], stderr: Vec::new() });
+        // Many more small answers than the count cap: the newest stay, replayed; the oldest run again.
+        for i in 0..KEPT_ANSWERS * 3 {
+            jobs.once(&OperationKey(format!("k{i}")), |_| answer(10)).unwrap();
+        }
+        let kept = |jobs: &Jobs| {
+            let s = jobs.slots.lock().unwrap();
+            assert_eq!(s.by_key.len(), s.finished.len(), "every kept answer is listed once");
+            (s.finished.len(), s.bytes)
+        };
+        assert_eq!(kept(&jobs).0, KEPT_ANSWERS);
+        let last = OperationKey(format!("k{}", KEPT_ANSWERS * 3 - 1));
+        assert_eq!(jobs.once(&last, |_| panic!("a recent key replays")).unwrap().stdout.len(), 10);
+        let mut again = false;
+        jobs.once(&OperationKey("k0".into()), |_| { again = true; answer(10) }).unwrap();
+        assert!(again, "an old key runs again");
+        // Big answers: the bytes cap holds well before the count cap; a lone huge one is still kept.
+        for i in 0..50 {
+            jobs.once(&OperationKey(format!("big{i}")), |_| answer(32 << 10)).unwrap();
+            assert!(kept(&jobs).1 <= KEPT_BYTES, "after {i}: {:?}", kept(&jobs));
+        }
+        jobs.once(&OperationKey("huge".into()), |_| answer(KEPT_BYTES * 2)).unwrap();
+        assert_eq!(kept(&jobs).0, 1, "only the newest stays");
     }
 
     #[test]
