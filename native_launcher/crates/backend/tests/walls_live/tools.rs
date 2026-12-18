@@ -1851,9 +1851,10 @@ mod plain {
 
     #[test]
     fn a_windows_arm64_runner_keeps_data_roots_outside_the_profile() {
-        let (runner, temp) = (PathBuf::from(r"D:\a\_temp"), PathBuf::from(r"C:\Users\RUNNER~1\AppData\Local\Temp"));
-        let pick = |given: Option<&str>, arm64| support::pick_base(given.map(PathBuf::from), Some(runner.clone()), arm64, temp.clone());
-        assert_eq!(pick(None, true), runner.join("ducky-walls-live"), "llvm-mingw's clang must reach ld.lld");
+        let (data, temp) = (PathBuf::from(r"C:\ProgramData"), PathBuf::from(r"C:\Users\RUNNER~1\AppData\Local\Temp"));
+        let pick = |given: Option<&str>, arm64| support::pick_base(given.map(PathBuf::from), Some(data.clone()), arm64, temp.clone());
+        assert_eq!(pick(None, true), data.join("ducky-walls-live"), "llvm-mingw's clang must reach ld.lld");
+        assert!(!pick(None, true).starts_with(r"D:\a\_temp"), "no path resolves under RUNNER_TEMP inside the walls");
         assert_eq!(pick(None, false), temp.join("ducky-walls-live"), "other runners keep their layout");
         assert_eq!(pick(Some(r"E:\scratch"), true), PathBuf::from(r"E:\scratch"), "WALLS_LIVE_BASE still wins");
         assert_eq!(support::pick_base(None, Some("relative".into()), true, temp.clone()), temp.join("ducky-walls-live"));

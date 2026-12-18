@@ -51,21 +51,23 @@ fn unique(prefix: &str) -> String {
 /// The folder every data root lives in. `WALLS_LIVE_BASE` moves it (CI scratch disks).
 pub fn base_dir() -> PathBuf {
     let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
-    pick_base(var("WALLS_LIVE_BASE"), var("RUNNER_TEMP"), cfg!(all(windows, target_arch = "aarch64")), std::env::temp_dir())
+    pick_base(var("WALLS_LIVE_BASE"), var("ProgramData"), cfg!(all(windows, target_arch = "aarch64")), std::env::temp_dir())
 }
 
-/// [`base_dir`] from its inputs. On a Windows ARM64 runner the default is `RUNNER_TEMP`
-/// (`D:\a\_temp`), outside the profile: there `%TEMP%` is `C:\Users\RUNNER~1\…`, the walls
-/// deny the profile by its full name, and llvm-mingw's clang resolves its own folder to that
-/// full name before starting `ld.lld`, so a tools folder under the profile answered
-/// "ld.lld: Permission denied". The product keeps tools in `%ProgramData%`, outside it.
+/// [`base_dir`] from its inputs. On Windows ARM64 the default is `%ProgramData%\ducky-walls-live`,
+/// beside where the product keeps its own root (`%ProgramData%\UEFN-Ducky-<SID>`), never in it:
+/// - `%TEMP%` is under the profile, which the walls deny by its full name, and llvm-mingw's
+///   clang resolves its own folder to that name before starting `ld.lld` ("Permission denied").
+/// - `RUNNER_TEMP` (`D:\a\_temp`) failed every path resolution inside the walls on the runner
+///   (cargo canonicalize, node realpath, git's cwd: "Access is denied"), while the same
+///   layout resolves under `%ProgramData%` (checked inside MXC with realpath and git status).
 // ponytail: ARM64 only (the one runner whose Rust links through llvm-mingw); every Windows
 // runner if another tool resolves its own folder.
-pub fn pick_base(given: Option<PathBuf>, runner_temp: Option<PathBuf>, windows_arm64: bool, temp: PathBuf) -> PathBuf {
+pub fn pick_base(given: Option<PathBuf>, program_data: Option<PathBuf>, windows_arm64: bool, temp: PathBuf) -> PathBuf {
     let absolute = |p: &PathBuf| p.is_absolute();
     given
         .filter(absolute)
-        .or_else(|| runner_temp.filter(absolute).filter(|_| windows_arm64).map(|t| t.join("ducky-walls-live")))
+        .or_else(|| program_data.filter(absolute).filter(|_| windows_arm64).map(|p| p.join("ducky-walls-live")))
         .unwrap_or_else(|| temp.join("ducky-walls-live"))
 }
 
