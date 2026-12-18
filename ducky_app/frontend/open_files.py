@@ -44,7 +44,8 @@ def _outside_key(path: str | Path) -> str:
         resolved = Path(path).resolve()
     except (OSError, RuntimeError, ValueError):
         resolved = Path(path)
-    return str(resolved).replace("\\", "/").lower()
+    # Case folds only where the file system does (Windows): on Linux `opened.txt` is another file.
+    return os.path.normcase(str(resolved)).replace("\\", "/")
 
 
 def allow_outside(paths: list[str]) -> None:

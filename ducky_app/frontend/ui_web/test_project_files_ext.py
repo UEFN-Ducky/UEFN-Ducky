@@ -3,6 +3,8 @@ without requiring a project or a workspace-folder gate."""
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 import frontend.ui_web.project_files as pf
@@ -101,7 +103,13 @@ def test_only_an_opened_file_reads_from_outside(tmp_path, real_outside_gate):
         read_project_file(_ext(opened))
     open_files.enqueue_open_paths([str(opened)])
     assert read_project_file(_ext(opened))["content"] == "o"
-    assert read_project_file(_ext(str(opened).lower()))["content"] == "o"  # the page lowercases ext: paths
+    if os.name == "nt":
+        assert read_project_file(_ext(str(opened).lower()))["content"] == "o"  # the page lowercases ext: paths
+    else:
+        # A case-sensitive file system: another case is another file, never let through.
+        (tmp_path / "opened.txt").write_text("s", encoding="utf-8")
+        with pytest.raises(ValueError, match="Only a file you opened in Ducky"):
+            read_project_file(_ext(tmp_path / "opened.txt"))
     with pytest.raises(ValueError, match="Only a file you opened in Ducky"):
         write_external_file(_ext(other), "y")
     assert other.read_text(encoding="utf-8") == "x"
