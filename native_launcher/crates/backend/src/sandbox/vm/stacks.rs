@@ -938,30 +938,46 @@ fn runner_after_download<T>(runner: impl Fn() -> Result<T, String>, download: im
 /// The Compose preview's answer while docker-compose is on its way (the page asks again).
 pub const FETCHING_COMPOSE: &str = "Ducky is getting docker-compose for its VM (the first time only, about a minute). Preview again shortly.";
 
-/// One download at a time for the preview, and the reason the last one failed (said once).
-static FETCH: std::sync::Mutex<(bool, Option<String>)> = std::sync::Mutex::new((false, None));
+/// The preview's first-time set-up: running, done once (this process), and the reason the
+/// last one failed (said once).
+struct Fetch {
+    running: bool,
+    ready: bool,
+    failed: Option<String>,
+}
+static FETCH: std::sync::Mutex<Fetch> = std::sync::Mutex::new(Fetch { running: false, ready: false, failed: None });
 
 /// [`live_runner`] for the Sandbox tab's Compose preview: never wakes the VM and never waits
-/// on a download (a panel call ends at 30 s, a first download takes longer). A running VM
-/// without docker-compose yet starts the same pinned, hash-checked download
-/// [`live_runner_downloading`] makes, on its own thread, and answers [`FETCHING_COMPOSE`]
-/// until it lands; a download that failed is the next answer, with its own reason. Blocking.
+/// on a first set-up (a panel call ends at 30 s). The first time, docker-compose is downloaded
+/// (pinned, hash-checked, as [`live_runner_downloading`] does) and its route made: on Windows
+/// that installs the Linux binary in the machine, longer than a panel call. That runs on its
+/// own thread and the page is told [`FETCHING_COMPOSE`] until a runner came back once; a
+/// failed set-up is the next answer, with its own reason. A VM that isn't up answers at once.
+/// Blocking.
 pub fn live_runner_fetching(chat: &str) -> Result<Live, String> {
-    let found = live_runner(chat);
-    if !matches!(&found, Err(why) if why == NO_COMPOSE) {
-        return found;
+    if super::engine::started().is_none() {
+        return Err(NO_VM.to_string());
     }
     let mut fetch = FETCH.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(failed) = fetch.1.take() {
+    if fetch.ready {
+        drop(fetch);
+        let found = live_runner(chat);
+        if !matches!(&found, Err(why) if why == NO_COMPOSE) {
+            return found;
+        }
+        fetch = FETCH.lock().unwrap_or_else(|e| e.into_inner());
+        fetch.ready = false;
+    }
+    if let Some(failed) = fetch.failed.take() {
         return Err(failed);
     }
-    if !fetch.0 {
-        fetch.0 = true;
+    if !fetch.running {
+        fetch.running = true;
         let chat = chat.to_string();
         std::thread::spawn(move || {
             let got = runner_after_download(|| live_runner(&chat).map(|_| ()), |linux| block_on(compose::ensure_pinned(linux))?);
             let mut fetch = FETCH.lock().unwrap_or_else(|e| e.into_inner());
-            *fetch = (false, got.err().filter(|why| !vm_away(why)));
+            *fetch = Fetch { running: false, ready: got.is_ok(), failed: got.err() };
         });
     }
     Err(FETCHING_COMPOSE.to_string())
@@ -1199,6 +1215,12 @@ mod production_tests {
         assert!(body.contains("runner_after_download(") && body.contains("ensure_pinned") && !body.contains("wake"), "{body}");
         // The download runs on its own thread; the call answers at once (the panel route ends at 30 s).
         assert!(body.contains("std::thread::spawn(") && body.contains("Err(FETCHING_COMPOSE.to_string())"), "{body}");
+        // The first route (on Windows it installs compose in the machine) runs only on that
+        // thread: the call looks itself only once a runner came back.
+        let on_call = &body[..body.find("std::thread::spawn(").unwrap()];
+        assert_eq!(on_call.matches("live_runner(chat)").count(), 1, "{body}");
+        assert!(on_call.find("if fetch.ready").unwrap() < on_call.find("live_runner(chat)").unwrap() && body.contains("ready: got.is_ok()"), "{body}");
+        assert!(body.contains("engine::started().is_none()"), "a VM that isn't up answers at once");
         assert!(include_str!("../panel.rs").contains("error == stacks::FETCHING_COMPOSE"));
         assert!(vm_away(NO_VM) && vm_away(VM_STOPPED) && !vm_away(NO_COMPOSE));
         assert!(include_str!("../panel.rs").contains("stacks::live_runner_fetching(&chat)"));

@@ -201,9 +201,10 @@ fn target(ctx: &Ctx, row: &str) -> Result<Target, Value> {
     Ok(Target { rec, id, info, mounts })
 }
 
-/// The caller's saved container under `row` (its name or id): the engine's own inspect must
-/// carry `ducky.chat` = the caller's chat and a `ducky.container` name, the labels only
-/// `containers::create` sets (`RESERVED_LABEL` refuses them from anyone else).
+/// The caller's saved container or stack service under `row` (its name or id): the engine's
+/// own inspect must carry `ducky.chat` = the caller's chat and either a `ducky.container`
+/// name (`containers::create`) or a compose service (`stacks` labels every service). Only
+/// Ducky sets `ducky.*`: `RESERVED_LABEL` and `stack_check` refuse them from anyone else.
 fn saved_target(ctx: &Ctx, row: &str) -> Result<Target, Value> {
     const NOT_OURS: &str = "read-only: not created by Ducky for this chat";
     if ctx.engine.state() != EngineState::Ready {
@@ -218,13 +219,15 @@ fn saved_target(ctx: &Ctx, row: &str) -> Result<Target, Value> {
     let label = |k: &str| labels.and_then(|l| l.get(k)).and_then(Value::as_str).unwrap_or("");
     let id = info.get("Id").and_then(Value::as_str).unwrap_or("").to_string();
     let name = info.get("Name").and_then(Value::as_str).map(|n| n.trim_start_matches('/')).unwrap_or("").to_string();
-    if label("ducky.chat") != ctx.caller.chat || label("ducky.container").is_empty() || id.is_empty() || (row != name && row != id) {
+    let display = Some(label("ducky.container")).filter(|d| !d.is_empty()).or_else(|| Some(label("com.docker.compose.service")).filter(|s| !s.is_empty() && !label("com.docker.compose.project").is_empty()));
+    let Some(display) = display.map(str::to_string) else { return Err(unavailable(NOT_OURS)) };
+    if label("ducky.chat") != ctx.caller.chat || id.is_empty() || (row != name && row != id) {
         return Err(unavailable(NOT_OURS));
     }
     let rec = Record {
         owner: ctx.caller.clone(),
         kind: Kind::Box,
-        display: label("ducky.container").to_string(),
+        display,
         name,
         token: String::new(),
         id: Some(id.clone()),
@@ -940,6 +943,12 @@ mod tests {
         assert!(summary(&ctx!(index, other, fake, w), ID)["unavailable"].as_str().unwrap().starts_with("read-only"));
         fake.info.as_mut().unwrap()["Config"]["Labels"] = json!({"ducky.chat": "chat-1"});
         assert!(summary(&ctx!(index, owner, fake, w), ID)["unavailable"].as_str().unwrap().starts_with("read-only"));
+        // A stack's service (Ducky labels every service with its chat): the chat's own, never another's.
+        fake.info.as_mut().unwrap()["Config"]["Labels"] = json!({"ducky.chat": "chat-1", "com.docker.compose.project": "ducky-ab12-shop", "com.docker.compose.service": "api"});
+        assert_eq!(summary(&ctx!(index, owner, fake, w), ID)["image"], "ghcr.io/me/server:1", "a service of the chat's stack");
+        assert!(summary(&ctx!(index, other, fake, w), ID)["unavailable"].as_str().unwrap().starts_with("read-only"), "another chat's service");
+        fake.info.as_mut().unwrap()["Config"]["Labels"] = json!({"ducky.chat": "chat-1", "com.docker.compose.service": "api"});
+        assert!(summary(&ctx!(index, owner, fake, w), ID)["unavailable"].as_str().unwrap().starts_with("read-only"), "a service with no project");
         assert!(summary(&ctx!(index, owner, fake, w), "deadbeef")["unavailable"].as_str().unwrap().starts_with("read-only"));
         // A sleeping engine is never woken for it.
         fake.state = EngineState::Sleeping;

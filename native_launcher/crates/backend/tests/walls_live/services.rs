@@ -1589,12 +1589,15 @@ fn files_stacks_service_row_terminal_and_inspect() {
     let id = row_where(&sb, "the running service's row", &stack, |r| !kind_of(r).contains("stack") && name_of(r).contains("api-a") && state_of(r).contains("run"));
     // What a container row's Terminal and Inspect tabs call, with the tab's arguments.
     sb.panel("sandbox_shell", json!([id]), CALL).done();
-    let inspect = sb.panel("sandbox_inspect", json!([id]), CALL).done();
-    assert!(inspect.value["inspection"].is_object(), "sandbox_inspect gave no inspection: {}", inspect.text);
+    // The Inspect pane's summary is its fields (a refusal is `{unavailable}`), with no `ok`.
+    let inspect = sb.panel("sandbox_inspect", json!([id]), CALL).ok();
+    let summary = &inspect.value;
+    assert!(summary.get("unavailable").is_none(), "sandbox_inspect refused the chat's own service: {}", inspect.text);
+    assert!(summary["image"].as_str().is_some_and(|i| i.contains("busybox")) && summary["running"] == true, "sandbox_inspect gave no summary of the running service: {}", inspect.text);
     let processes = wait_until("httpd in the process list", READY, || Some(sb.panel("sandbox_processes", json!([id, "", sb.chat.conv]), CALL).done()).filter(|p| p.text.contains("httpd")));
     assert!(!processes.text.is_empty());
-    let files = sb.panel("sandbox_files", json!([id, "/www"]), CALL).done();
-    assert!(files.text.contains("index.html"), "the service's /www does not list index.html: {}", files.text);
+    let files = sb.panel("sandbox_files", json!([id, "/www"]), CALL).ok();
+    assert!(files.value["kind"] == "dir" && files.text.contains("index.html"), "the service's /www does not list index.html: {}", files.text);
 }
 
 // ---------------------------------------------------------------------------------------
