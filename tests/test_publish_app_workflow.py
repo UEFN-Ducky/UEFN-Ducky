@@ -305,19 +305,26 @@ def test_windows_install_check_bounds_the_smoke_and_keeps_its_logs():
 
 
 def test_the_linux_vm_fallback_case_asks_for_what_the_product_uses():
-    """On Linux the engine is rootless Podman: a runner without KVM must not end the case as
-    unsupported for a thing the product never touches."""
+    """Linux has no containers in this version: the VM fallback and every other container row
+    are refused by design (listed, never run, never passed), a native row proves the refusal,
+    and no row may ask for a container need again. The sandbox check step stays wired for a
+    row with the engine."""
     import yaml
 
     doc = yaml.safe_load((ROOT / ".github" / "workflows" / "linux-tests.yml").read_text(encoding="utf-8"))
     plan = next(s for s in doc["jobs"]["walls-plan"]["steps"] if s.get("id") == "plan")["run"]
-    row = re.search(r'\{"case": "vm-fallback".*?\}', plan, re.S).group(0)
-    assert '"needs": "podman-rootless,cgroup2"' in row
-    assert "kvm" not in row and "qemu" not in row
+    assert not re.search(r'\{"case": "vm-fallback"', plan)
+    refused = plan[plan.index("REFUSED = {"):plan.index("CONTAINER_WORDS")]
+    for case in ("vm-fallback", "podman-rootless", "desktop-fixture", "rootless-cluster"):
+        assert f'"{case}": ' in refused, case
+    assert 'CONTAINER_NEEDS = {"kvm", "podman-rootless", "delegation"}' in plan
+    assert 'REFUSAL_CASE = "containers_are_refused_on_linux"' in plan
+    assert 'assert n not in REFUSED' in plan and 'assert not CONTAINER_NEEDS & set(c["needs"].split(","))' in plan
+    # The check needs the engine: no Linux row may set it while containers are refused.
+    assert 'assert not c["sandbox_check"] or "podman-rootless" in c["needs"]' in plan
 
-    # The candidate's own sandbox-check --full is part of the case: after the tests, before
-    # Cleanup, time-limited, in a throwaway app data folder Cleanup removes.
-    assert '"sandbox_check": True' in row
+    # The candidate's own sandbox-check --full: after the tests, before Cleanup, time-limited,
+    # in a throwaway app data folder Cleanup removes.
     steps = doc["jobs"]["walls"]["steps"]
     names = [s.get("name") for s in steps]
     assert names.index("Tests") < names.index("Sandbox check") < names.index("Cleanup")
@@ -422,11 +429,17 @@ def test_linux_walls_show_each_failure_at_once_and_name_leftovers():
     tests = steps["Tests"]["run"]
     assert "set -o pipefail" in tests
     line = next(l for l in tests.splitlines() if "cargo test" in l)
-    assert 'timeout -k 15 "$TEST_LIMIT" cargo test' in line  # every test has a limit
+    assert 'timeout -k 15 "$limit" cargo test' in line  # every test has a limit
+    # The row's limit, or a longer one named in slow_tests for that one test.
+    assert "limit=$TEST_LIMIT\n" in tests and 'for slow in $SLOW_TESTS; do [ "${slow%%=*}" = "$t" ] && limit=${slow#*=}; done' in tests
+    assert tests.index("limit=$TEST_LIMIT") < tests.index("for slow in $SLOW_TESTS") < tests.index(line)
     assert '--exact "$t"' in line and "--nocapture" in line  # one test, output as it happens
     assert "$FILTERS" not in line  # never the whole selection in one invocation
-    assert 'verdict="timed out after $TEST_LIMIT s"' in tests and "unsupported" not in tests
-    assert tests.index("timed out after") < tests.index('>> "$results"') < tests.index("done")  # recorded test by test
+    assert 'verdict="timed out after $limit s"' in tests
+    # Unsupported only for a clean exit that says it is not in this version on Linux; never a pass.
+    assert tests.count("unsupported") == 1
+    assert '0) if grep -q "not in this version on Linux" "$one"; then verdict="unsupported: not in this version on Linux"; else verdict=passed; fi ;;' in tests
+    assert tests.index("timed out after") < tests.index('>> "$results"') < tests.index("\ndone\n")  # recorded test by test (the loop's own done)
     assert 'timeout -k 15 "$TEST_LIMIT" cargo test' in steps["AppArmor userns levels"]["run"]
 
     cleanup = steps["Cleanup"]["run"]
@@ -489,7 +502,8 @@ def test_linux_walls_read_three_apparmor_states_and_install_the_starter_as_the_p
     plan = next(s for s in doc["jobs"]["walls-plan"]["steps"] if s.get("id") == "plan")["run"]
     rows = {m.group(1): m.group(0) for m in re.finditer(r'\{"case": "([a-z0-9.-]+)".*?\}', plan, re.S)}
     wanted = {case for case, row in rows.items() if '"native_walls": True' in row}
-    assert wanted == {"podman-rootless", "desktop-fixture", "memcg-fallback", "rootless-cluster"}
+    # The container rows are refused on Linux in this version (no row runs them).
+    assert wanted == {"memcg-fallback"}
     for case in wanted:
         assert '"runner": "ubuntu-24.04"' in rows[case] and "apparmor" in rows[case], case
 
@@ -528,7 +542,7 @@ def test_windows_sandbox_check_runs_where_the_vm_cases_ran_and_prints_its_report
     tests, check, cleanup = by["Tests"]["run"], by["Sandbox check"], by["Cleanup"]["run"]
     run = check["run"]
     # One data folder: the stacks and kube cases share the runner's own, the check overrides nothing.
-    assert 'case "$CASE" in vm-fallback-*|fixtures-*) export WALLS_LIVE_DATA="$LOCALAPPDATA" DUCKY_FIXTURE_DATA="$LOCALAPPDATA" ;; esac' in tests
+    assert 'case "$CASE" in cluster-*|vm-fallback-*|fixtures-*) export WALLS_LIVE_DATA="$LOCALAPPDATA" DUCKY_FIXTURE_DATA="$LOCALAPPDATA" ;; esac' in tests
     assert tests.index("WALLS_LIVE_DATA=") < tests.index("cargo test")
     assert "LOCALAPPDATA=" not in run and "LOCALAPPDATA=" not in tests.replace('WALLS_LIVE_DATA="$LOCALAPPDATA"', "")
     assert "LOCALAPPDATA" not in cleanup and "wsl.exe --shutdown" in cleanup  # Cleanup stops the VM, after the check
