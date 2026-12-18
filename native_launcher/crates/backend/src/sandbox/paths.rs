@@ -897,6 +897,9 @@ fn node_options(preload: &Path, theirs: Option<&str>) -> String {
     }
 }
 
+/// Cargo's rustflags for the arm64 toolchain's target in a walled sandbox ([`sandbox_env_with`]).
+pub const GNULLVM_RUSTFLAGS: (&str, &str) = ("CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_RUSTFLAGS", "-C link-arg=-no-canonical-prefixes");
+
 /// [`sandbox_env_on`] with node's preload file given (`None`: no `NODE_OPTIONS` is added).
 fn sandbox_env_with(sandbox: &Path, extra: &Map<String, Value>, letters: Option<Letters>, preload: Option<&Path>) -> BTreeMap<String, String> {
     let Some(letters) = letters else { return sandbox_env(sandbox, extra) };
@@ -954,6 +957,11 @@ fn sandbox_env_with(sandbox: &Path, extra: &Map<String, Value>, letters: Option<
         // so nothing is ever installed from inside: no auto-install, and the home stays closed.
         ("RUSTUP_TOOLCHAIN", super::runtimes::rust_toolchain(super::runtimes::this_arch()).to_string()),
         ("RUSTUP_AUTO_INSTALL", "0".to_string()),
+        // The arm64 toolchain links through llvm-mingw's clang, which starts `ld.lld` from its
+        // own folder resolved to the real path. A walled program can start a tool through the
+        // tools letter only, never by its real path ("ld.lld: Permission denied", S9.9 ARM64),
+        // so clang keeps the letter. A `RUSTFLAGS` the person sets replaces it (cargo takes one).
+        (GNULLVM_RUSTFLAGS.0, GNULLVM_RUSTFLAGS.1.to_string()),
         ("UV_PYTHON_INSTALL_DIR", t("uv-python")),
         ("CARGO_TARGET_DIR", cargo_target),
     ] {
@@ -1232,6 +1240,8 @@ pub(super) mod tests {
         assert_eq!(env["RUSTUP_TOOLCHAIN"], super::super::runtimes::rust_toolchain(super::super::runtimes::this_arch()));
         assert!(env["RUSTUP_TOOLCHAIN"].ends_with("-pc-windows-gnu") || env["RUSTUP_TOOLCHAIN"].ends_with("-pc-windows-gnullvm"), "never msvc");
         assert_eq!(env["RUSTUP_AUTO_INSTALL"], "0");
+        // clang links by the tools letter, never by the real path a walled start is refused.
+        assert_eq!(env["CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_RUSTFLAGS"], "-C link-arg=-no-canonical-prefixes");
         assert_eq!(env["UV_PYTHON_INSTALL_DIR"], PathBuf::from(r"T:\").join("uv-python").to_string_lossy());
         assert_eq!(env["CARGO_TARGET_DIR"], s.join("temp").join("cargo-target").to_string_lossy());
         assert_eq!(env["MY_SETTING"], "on", "the caller's values stay");
