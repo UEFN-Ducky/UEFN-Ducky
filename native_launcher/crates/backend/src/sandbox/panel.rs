@@ -3583,6 +3583,9 @@ mod tests {
         fn compose(&self, _: &[String], _: Option<&[u8]>, _: u64) -> Result<String, String> {
             Ok(String::new())
         }
+        fn volume_create(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+            Ok(())
+        }
     }
 
     fn job(id: u64, chat: &str, resource: &str, state: JobState) -> Job {

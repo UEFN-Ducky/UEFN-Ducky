@@ -224,6 +224,9 @@ pub trait Runner {
     fn resolve(&self, file: &Path, project: &str) -> Result<String, String>;
     /// Ducky's own compose run at Podman's API (S7.5), `stdin` being the checked copy.
     fn compose(&self, args: &[String], stdin: Option<&[u8]>, seconds: u64) -> Result<String, String>;
+    /// `podman volume create --ignore` with Ducky's owner labels: a named volume the checked
+    /// copy names as `external`, made before `up` (an existing one is kept as it is).
+    fn volume_create(&self, name: &str, chat: &str, stack: &str) -> Result<(), String>;
 }
 
 /// The real runner for one sandbox: S7.5's route and Ducky's environment.
@@ -249,6 +252,9 @@ impl Runner for Live {
     fn compose(&self, args: &[String], stdin: Option<&[u8]>, seconds: u64) -> Result<String, String> {
         let invocation = compose::compose(&self.route, &self.base_env, "", args);
         run_blocking(&mut std_command(&invocation), stdin.map_or(Input::Nothing, |bytes| Input::Bytes(bytes.to_vec())), seconds)
+    }
+    fn volume_create(&self, name: &str, chat: &str, stack: &str) -> Result<(), String> {
+        super::podman_quiet(&volume_create_args(name, chat, stack))
     }
 }
 
@@ -439,6 +445,20 @@ fn attach_owner(model: &mut Value, chat: &str) {
         }
         service["labels"]["ducky.chat"] = json!(chat);
     }
+}
+
+/// `podman volume create` for a stack's named volume, labelled with its chat and stack.
+pub fn volume_create_args(name: &str, chat: &str, stack: &str) -> Vec<String> {
+    vec!["volume".into(), "create".into(), "--ignore".into(), "--label".into(), format!("ducky.chat={chat}"), "--label".into(), format!("ducky.stack={stack}"), name.into()]
+}
+
+/// The engine volumes [`attach_volumes`] named in the checked copy: compose won't make an
+/// `external` volume, so each is made before `up`.
+fn external_volumes(model: &Value) -> Vec<String> {
+    model.get("volumes").and_then(Value::as_object).into_iter().flatten()
+        .filter(|(_, def)| def["external"] == true)
+        .filter_map(|(_, def)| def["name"].as_str().filter(|n| n.starts_with("ducky-vol-")).map(String::from))
+        .collect()
 }
 
 /// Each named volume becomes S7.15's stable engine volume, so `down` and a new `up` keep it.
@@ -668,6 +688,13 @@ fn apply(ctx: &Ctx, name: &str, project: &str, revision: &str) -> Value {
     }
     if let Err(why) = ctx.volumes.declare(&me.chat, name, volumes::Kind::Volume, &pending.decls, ctx.now_s()) {
         return failed(&why, "volumes_refused");
+    }
+    // `external` in the checked copy: compose uses them but never makes them (L1b: every
+    // stack with a named volume failed `up` with "external volume … not found").
+    for volume in external_volumes(&model) {
+        if let Err(why) = ctx.runner.volume_create(&volume, &me.chat, name) {
+            return failed(&format!("Making the stack's volume {volume} failed: {why}"), "volume_failed");
+        }
     }
     let args: Vec<String> = ["-p", project, "-f", "-", "up", "-d", "--no-build", "--pull", "never", "--remove-orphans"].map(str::to_string).to_vec();
     if let Err(why) = ctx.runner.compose(&args, Some(checked.as_bytes()), UP_SECONDS) {
@@ -1174,6 +1201,9 @@ mod production_tests {
             self.0.lock().unwrap().push(args.to_vec());
             Ok(String::new())
         }
+        fn volume_create(&self, _name: &str, _chat: &str, _stack: &str) -> Result<(), String> {
+            Ok(())
+        }
     }
 
     #[test]
@@ -1243,6 +1273,10 @@ mod tests {
         fn compose(&self, args: &[String], stdin: Option<&[u8]>, _seconds: u64) -> Result<String, String> {
             self.calls.lock().unwrap().push((args.to_vec(), stdin.map(<[u8]>::to_vec)));
             Ok(if args.iter().any(|a| a == "ps") { self.ps.clone() } else if args.iter().any(|a| a == "logs") { self.logs.clone() } else { String::new() })
+        }
+        fn volume_create(&self, name: &str, chat: &str, stack: &str) -> Result<(), String> {
+            self.calls.lock().unwrap().push((volume_create_args(name, chat, stack), None));
+            Ok(())
         }
     }
 
@@ -1354,6 +1388,23 @@ mod tests {
         assert_eq!(cleared["removed"], json!(["stack shop (3 containers)"]), "{cleared}");
         assert!(w.stacks.mine(CHAT).is_empty());
         assert_eq!(w.stacks.mine("chat-b").len(), 1, "chat-b's stack stays");
+    }
+
+    #[test]
+    fn each_named_volume_is_made_with_its_owner_before_up() {
+        let w = world("volume");
+        let r = runner();
+        assert_eq!(up(&w, &r)["ok"], true);
+        let calls = r.calls();
+        let engine = volumes::engine_name(&VolumeKey { chat: CHAT.into(), project: "shop".into(), name: "data".into() });
+        let made = calls.iter().position(|(args, _)| *args == volume_create_args(&engine, CHAT, "shop")).expect("the volume is made");
+        let ran = calls.iter().position(|(args, _)| args.contains(&"up".to_string())).unwrap();
+        assert!(made < ran, "made before up: {calls:?}");
+        // The checked copy names it external, so compose uses that one and makes none itself.
+        let ran: Value = serde_json::from_slice(calls[ran].1.as_ref().unwrap()).unwrap();
+        assert_eq!(ran["volumes"]["data"], json!({"external": true, "name": engine}));
+        assert!(volume_create_args(&engine, CHAT, "shop").windows(2).any(|p| p == ["--label".to_string(), format!("ducky.chat={CHAT}")]));
+        assert_eq!(external_volumes(&json!({"volumes": {"x": {"external": true, "name": "someone-elses"}}})), Vec::<String>::new(), "only Ducky's own names");
     }
 
     /// A stack that binds `work/<folder>` (compose's resolved, absolute spelling).

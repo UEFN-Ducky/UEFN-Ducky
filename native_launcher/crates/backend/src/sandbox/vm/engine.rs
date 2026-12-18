@@ -2262,6 +2262,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_stack_call_holds_the_machine_while_its_containers_stop() {
+        let (e, fake) = engine(Duration::ZERO, Duration::from_secs(10));
+        assert_eq!(e.ensure_ready(), Ok(()));
+        // `down` in progress: the stack's container is stopping, so it no longer holds.
+        *fake.ps.lock().unwrap() = r#"[{"Names":["web-1"],"State":"stopping","Labels":{"com.docker.compose.project":"shop"}}]"#.into();
+        let call = e.hold();
+        assert!(!e.stop_if_idle(later(3600)), "the stack call holds the machine");
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 0);
+        drop(call);
+        assert!(e.stop_if_idle(later(3600) + Duration::from_secs(601)), "an idle time after the call it stops");
+        // Every stack tool goes through the one `stack_call`, and it takes the hold.
+        let tools = include_str!("../tools.rs");
+        let call = &tools[tools.find("pub(crate) fn stack_call(").unwrap()..tools.find("async fn stack_tool(").unwrap()];
+        let (held, ran) = (call.find("engine.hold()").expect("stack_call holds the VM"), call.find("f(&ctx)").unwrap());
+        assert!(held < ran);
+    }
+
+    #[test]
     fn held_by_reads_each_container_kind() {
         let none = HashSet::new();
         let (born, run) = (1000, "77-live");
