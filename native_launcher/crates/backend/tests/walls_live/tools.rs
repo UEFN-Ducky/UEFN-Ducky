@@ -876,7 +876,13 @@ fn review_vm_left_running(s: &Sbx) -> Case {
     // What the app does at start-up: look for a machine an earlier run left up (S6.11).
     backend::sandbox::vm::idle::check_left_running_soon();
     let stopped = s.poll(Duration::from_secs(240), || (backend::sandbox::vm::idle::health_snapshot()["state"] == "stopped").then_some(()));
-    assert!(stopped.is_some(), "the VM a killed backend left running never stopped: {}", backend::sandbox::vm::idle::health_snapshot());
+    // On a failure: Ducky's containers (names, state, StartedAt, labels) and why each holds the VM.
+    assert!(
+        stopped.is_some(),
+        "the VM a killed backend left running never stopped: {}\nidle stop sees: {}",
+        backend::sandbox::vm::idle::health_snapshot(),
+        backend::sandbox::vm::engine::global().idle_report()
+    );
     Ok(())
 }
 

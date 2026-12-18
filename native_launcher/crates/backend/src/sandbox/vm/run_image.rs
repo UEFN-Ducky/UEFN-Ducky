@@ -129,7 +129,10 @@ pub fn run_args(name: &str, chat: &str, caps: Caps, work: &Path, image_id: &str,
     let on_pc = work.to_string_lossy().into_owned();
     let (label, mount) = (format!("ducky.chat={chat}"), format!("{}:/work", super::paths::machine_path(&on_pc).unwrap_or(on_pc)));
     // No `--rm`: an ended run is inspected (`OOMKilled`) before [`run_named`] removes it.
-    let mut args: Vec<String> = ["run", "--name", name, "--label", label.as_str(), "--pull=never"].map(String::from).into();
+    // `ducky.run`: this backend's run, so a later run knows the container as a gone backend's
+    // orphan and the idle stop doesn't keep the VM up for it (`engine::held_by`).
+    let run = format!("{}={}", super::engine::RUN_LABEL, super::engine::run_id());
+    let mut args: Vec<String> = ["run", "--name", name, "--label", label.as_str(), "--label", run.as_str(), "--pull=never"].map(String::from).into();
     args.extend(limit_flags(caps.level, caps.memory_mb, caps.cpus, PIDS_LIMIT));
     args.extend(["--security-opt", "no-new-privileges", "-v", mount.as_str(), "-w", "/work", image_id, "sh", "-c", command].map(String::from));
     args
@@ -439,6 +442,7 @@ pub(crate) mod tests {
         let mount = &args[args.iter().position(|a| a == "-v").unwrap() + 1];
         assert_eq!(mount, &format!("{}:/work", Path::new("/sandboxes/chat-1/work").display()));
         assert!(!args.iter().any(|a| a == "--rm"), "kept until its end is read: {args:?}");
+        assert!(args.contains(&format!("ducky.run={}", super::super::engine::run_id())), "labelled with this backend's run: {args:?}");
         for want in ["--pull=never", "--memory=1024m", "--cpus=2", "--pids-limit=2048", "no-new-privileges", "ducky.chat=Chat-1_x"] {
             assert!(args.iter().any(|a| a.contains(want)), "{want} in {args:?}");
         }

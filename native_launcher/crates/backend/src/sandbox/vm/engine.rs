@@ -532,13 +532,49 @@ pub fn adopt(ids: &[String]) {
 // take a container started right after `born` for an older one. Label containers with the
 // run's id if that ever shows.
 pub fn holding_containers(ps_json: &str, born: u64, adopted: &HashSet<String>) -> usize {
+    held_by(ps_json, born, run_id(), adopted).len()
+}
+
+/// The label an image run carries with [`run_id`]: whose run started it.
+pub const RUN_LABEL: &str = "ducky.run";
+
+/// This process's run of Ducky (pid and first-use time): unique per backend process, so a
+/// container labelled with another id was started by a backend that is gone. `born` can't
+/// tell that in a process that reached for the VM before the other backend started its
+/// container (S9 `review_a_vm_left_running_stops`: walls_live's own long-lived process).
+pub fn run_id() -> &'static str {
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(|| {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        format!("{}-{nanos:x}", std::process::id())
+    })
+}
+
+/// Each running container that keeps the machine up, with why (name, reason). Adopted ones
+/// hold; one labelled [`RUN_LABEL`] holds only when it is this run's; an unlabelled one goes
+/// by its start time, and an unreadable start time holds (unknown is not orphaned).
+pub fn held_by(ps_json: &str, born: u64, run: &str, adopted: &HashSet<String>) -> Vec<(String, &'static str)> {
     working(ps_json)
         .iter()
-        .filter(|c| {
-            let started = started_at(&c["StartedAt"]).unwrap_or(0);
-            started == 0 || started >= born || c["Id"].as_str().is_some_and(|id| adopted.contains(id))
+        .filter_map(|c| {
+            let name = c["Names"].as_array().and_then(|n| n.first()).and_then(Value::as_str).unwrap_or("?").to_string();
+            let why = if c["Id"].as_str().is_some_and(|id| adopted.contains(id)) {
+                "adopted by a chat of this run"
+            } else if let Some(owner) = c["Labels"][RUN_LABEL].as_str() {
+                if owner != run {
+                    return None; // another backend's run, and that backend is gone
+                }
+                "started by this run"
+            } else {
+                match started_at(&c["StartedAt"]).unwrap_or(0) {
+                    0 => "its start time is unknown",
+                    started if started >= born => "started after this run reached for the VM",
+                    _ => return None,
+                }
+            };
+            Some((name, why))
         })
-        .count()
+        .collect()
 }
 
 /// A container's `StartedAt` in unix seconds, as Podman writes it: a number (seconds, or
@@ -1251,11 +1287,30 @@ impl VmEngine {
         }
         // A failed `ps` (machine already gone) is no reason to keep it up.
         let adopted = ADOPTED.lock().unwrap_or_else(|p| p.into_inner()).clone().unwrap_or_default();
-        if self.driver.containers().is_ok_and(|ps| holding_containers(&ps, born(), &adopted) > 0) {
-            self.idle.touch(now);
-            return false;
+        if let Ok(ps) = self.driver.containers() {
+            let held = held_by(&ps, born(), run_id(), &adopted);
+            if !held.is_empty() {
+                tracing::info!(target: "sandbox_vm", ?held, "idle stop: the VM stays up for these containers");
+                self.idle.touch(now);
+                return false;
+            }
         }
         self.stop_if(|idle| idle.due(now))
+    }
+
+    /// What the idle stop sees now, for a failure message: the running containers, this
+    /// run's `born` and id, and which of them hold the machine and why. Never starts it.
+    pub fn idle_report(&self) -> Value {
+        let adopted = ADOPTED.lock().unwrap_or_else(|p| p.into_inner()).clone().unwrap_or_default();
+        let ps = self.driver.containers();
+        let held = ps.as_deref().map(|ps| held_by(ps, born(), run_id(), &adopted)).unwrap_or_default();
+        let rows: Value = ps.as_deref().ok().and_then(|ps| serde_json::from_str(ps).ok()).unwrap_or(Value::Null);
+        let ducky: Vec<Value> = rows.as_array().into_iter().flatten()
+            .filter(|c| c["Names"].as_array().into_iter().flatten().any(|n| n.as_str().is_some_and(|n| n.starts_with("ducky-"))))
+            .map(|c| serde_json::json!({"names": c["Names"], "state": c["State"], "started_at": c["StartedAt"], "labels": c["Labels"]}))
+            .collect();
+        serde_json::json!({"born": born(), "run": run_id(), "held": held, "containers": ducky,
+            "idle_due": self.idle.due(Instant::now()), "ps_error": ps.err().map(|e| e.to_string())})
     }
 
     /// A machine an earlier run left running gets the idle timer. Only when Ducky's Podman or
@@ -2169,6 +2224,37 @@ pub(crate) mod tests {
         *fake.ps.lock().unwrap() = "[]".into();
         assert!(e.stop_if_idle(later(1202)));
         assert_eq!((fake.ps_asked.load(Ordering::SeqCst), fake.stops.load(Ordering::SeqCst)), (2, 1));
+    }
+
+    #[test]
+    fn a_crashed_backends_labelled_run_is_an_orphan_whatever_its_start_time() {
+        let row = |run: &str, started: u64| format!(r#"[{{"Id":"c1","Names":["ducky-chat-1-run-1"],"State":"running","StartedAt":{started},"Labels":{{"ducky.run":"{run}"}}}}]"#);
+        let none = HashSet::new();
+        // Started after this process reached for the VM (walls_live's long-lived process), by
+        // another backend that was killed: an orphan, so the idle stop ends it with the machine.
+        assert!(held_by(&row("4242-dead", 2000), 1000, "77-live", &none).is_empty());
+        // This run's own image run holds, started before or after `born`.
+        assert_eq!(held_by(&row("77-live", 2000), 1000, "77-live", &none), [("ducky-chat-1-run-1".to_string(), "started by this run")]);
+        assert_eq!(held_by(&row("77-live", 10), 1000, "77-live", &none).len(), 1);
+        // Adopted on purpose (Recovery): held even with another run's label.
+        assert_eq!(held_by(&row("4242-dead", 10), 1000, "77-live", &HashSet::from(["c1".to_string()])).len(), 1);
+        // Unlabelled (saved containers, stacks): the start-time rule as before.
+        let plain = r#"[{"Id":"c2","Names":["ducky-x"],"State":"running","StartedAt":2000}]"#;
+        assert_eq!(held_by(plain, 1000, "77-live", &none).len(), 1);
+        assert!(held_by(plain, 3000, "77-live", &none).is_empty());
+        assert!(run_id().starts_with(&format!("{}-", std::process::id())));
+
+        // The engine: another run's container no longer keeps the machine up.
+        let (e, fake) = engine(Duration::ZERO, Duration::from_secs(10));
+        assert_eq!(e.ensure_ready(), Ok(()));
+        *fake.ps.lock().unwrap() = row("4242-dead", born() + 5);
+        assert!(e.stop_if_idle(later(601)), "a gone backend's run: the idle stop ends it");
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
+        let (e, fake) = engine(Duration::ZERO, Duration::from_secs(10));
+        assert_eq!(e.ensure_ready(), Ok(()));
+        *fake.ps.lock().unwrap() = row(run_id(), born() + 5);
+        assert!(!e.stop_if_idle(later(601)), "this run's own keeps it up");
+        assert_eq!(e.idle_report()["held"][0][1], "started by this run");
     }
 
     #[test]
