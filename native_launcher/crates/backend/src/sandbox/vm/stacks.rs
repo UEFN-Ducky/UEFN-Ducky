@@ -273,6 +273,8 @@ struct Pending {
     decls: Value,
     /// What `strip_limits` took out, for the watchdog (S8.31).
     watched: Value,
+    /// The binds' real host paths at the check: read again before `up` (a link made since).
+    binds: Vec<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -560,8 +562,8 @@ fn check(ctx: &Ctx, file: &str, name: &str, project: &str) -> Value {
         Err(why) => return failed(&format!("The compose file didn't resolve: {why}"), "invalid_file"),
     };
     let joined = networks::remembered(ctx.sandbox);
-    let mut checked = match stack_check::check_compose(&model, ctx.sandbox, &joined) {
-        Ok(checked) => checked,
+    let (mut checked, binds) = match stack_check::check_compose(&model, ctx.sandbox, &joined).and_then(|checked| Ok((checked, stack_check::host_binds(&model, ctx.sandbox)?))) {
+        Ok(both) => both,
         Err(why) => return failed(&why, "not_allowed"),
     };
     if let Err(why) = pin_images(&mut checked) {
@@ -587,7 +589,7 @@ fn check(ctx: &Ctx, file: &str, name: &str, project: &str) -> Value {
     };
     let services = service_names(&checked);
     let stack = Stack { chat: ctx.me.chat.clone(), name: name.into(), project: project.into(), digest, file: file.trim().into(), services: services.clone() };
-    ctx.stacks.hold(&revision, Pending { stack, decls, watched: watched.clone() });
+    ctx.stacks.hold(&revision, Pending { stack, decls, watched: watched.clone(), binds });
     json!({
         "ok": true, "stack": name, "revision": revision, "expires_ms": preview["expires_ms"], "services": services,
         "watched_limits": watched, "next": format!("sandbox_stack_up(file, name, revision=\"{revision}\")"),
@@ -608,6 +610,10 @@ fn apply(ctx: &Ctx, name: &str, project: &str, revision: &str) -> Value {
         Ok(text) => text,
         Err(why) => return failed(&why, "checked_copy_changed"),
     };
+    // The sandbox's own code can put a link where a checked bind was since the preview.
+    if let Err(why) = stack_check::still_inside(&pending.binds, ctx.sandbox) {
+        return failed(&why, "not_allowed");
+    }
     if let Err(why) = ctx.volumes.declare(&me.chat, name, volumes::Kind::Volume, &pending.decls, ctx.now_s()) {
         return failed(&why, "volumes_refused");
     }
@@ -1235,6 +1241,38 @@ mod tests {
         assert_eq!(first["ok"], true, "{first}");
         let revision = first["revision"].as_str().unwrap().to_string();
         stack_up(&ctx(w, r, CapsLevel::Total), "work/compose.yaml", "shop", &revision)
+    }
+
+    /// A stack that binds `work/<folder>` (compose's resolved, absolute spelling).
+    fn binding(w: &World, folder: &str) -> FakeRunner {
+        let source = w.sandbox.join("work").join(folder).to_string_lossy().into_owned();
+        let model = json!({"name": project_name(CHAT, "shop"), "services": {"web": {"image": "nginx:1.27", "volumes": [{"type": "bind", "source": source, "target": "/x"}]}}});
+        FakeRunner { resolved: model.to_string(), ..FakeRunner::default() }
+    }
+
+    #[test]
+    fn a_link_put_where_a_checked_bind_was_is_refused_at_confirm() {
+        let w = world("relink");
+        let away = std::env::temp_dir().join(format!("ducky-stacks-away-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&away).unwrap();
+        // A plain folder inside the sandbox passes both calls.
+        std::fs::create_dir_all(w.sandbox.join("work").join("data")).unwrap();
+        let plain = binding(&w, "data");
+        assert_eq!(up(&w, &plain)["ok"], true);
+        // The check passes (`late` doesn't exist yet), then the sandbox's code links it outside.
+        let r = binding(&w, "late");
+        let first = stack_up(&ctx(&w, &r, CapsLevel::Total), "work/compose.yaml", "shop", "");
+        assert_eq!(first["ok"], true, "{first}");
+        crate::sandbox::paths::tests::link_folder(&away, &w.sandbox.join("work").join("late"));
+        let confirm = stack_up(&ctx(&w, &r, CapsLevel::Total), "work/compose.yaml", "shop", first["revision"].as_str().unwrap());
+        assert_eq!(confirm["code"], "not_allowed", "{confirm}");
+        assert!(confirm["error"].as_str().unwrap().starts_with("volume outside the sandbox"), "{confirm}");
+        assert!(r.calls().is_empty(), "nothing ran");
+        // A link there before the check is refused at the check.
+        let again = stack_up(&ctx(&w, &r, CapsLevel::Total), "work/compose.yaml", "shop", "");
+        assert_eq!(again["code"], "not_allowed", "{again}");
+        let _ = std::fs::remove_dir(w.sandbox.join("work").join("late"));
+        let _ = std::fs::remove_dir_all(&away);
     }
 
     #[test]

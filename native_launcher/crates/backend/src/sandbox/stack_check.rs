@@ -241,6 +241,23 @@ pub fn check_compose(model: &Value, root: &Path, joined: &[String]) -> Result<Va
     Ok(out)
 }
 
+/// The real host path of every bind in a resolved (unchecked) compose model, each checked by
+/// [`inside`]: what the confirming call checks again with [`still_inside`].
+pub fn host_binds(model: &Value, root: &Path) -> Result<Vec<String>, String> {
+    let services = model.get("services").and_then(Value::as_object).into_iter().flatten();
+    let volumes = services.flat_map(|(_, service)| service.get("volumes").and_then(Value::as_array).into_iter().flatten());
+    volumes
+        .filter(|volume| volume.get("type").and_then(Value::as_str) == Some("bind"))
+        .map(|volume| inside(volume.get("source").and_then(Value::as_str).unwrap_or_default(), root, "volume"))
+        .collect()
+}
+
+/// The paths [`host_binds`] gave at the check, read again now: a link made there since (a
+/// junction or symlink that leaves `root`) is refused, so it is never mounted.
+pub fn still_inside(paths: &[String], root: &Path) -> Result<(), String> {
+    paths.iter().try_for_each(|path| inside(path, root, "volume").map(drop))
+}
+
 /// Every `hostPath.path` in a Kubernetes document (or a list of them), checked and translated.
 pub fn check_kube(doc: &Value, root: &Path) -> Result<Value, String> {
     fn walk(node: &mut Value, root: &Path) -> Result<(), String> {
@@ -357,6 +374,27 @@ mod tests {
             assert!(check_kube(&guest_text, &root).is_err());
         }
         let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&away);
+    }
+
+    #[test]
+    fn a_bind_is_read_again_and_a_link_made_since_is_refused() {
+        let root = sandbox("again");
+        let away = std::env::temp_dir().join(format!("ducky-stack-away-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&away).unwrap();
+        let (data, later) = (root.join("work").join("data"), root.join("work").join("later"));
+        let model = json!({"services": {"web": {"volumes": [
+            {"type": "bind", "source": data.to_string_lossy(), "target": "/d"},
+            {"type": "bind", "source": later.to_string_lossy(), "target": "/l"},
+            {"type": "volume", "source": "orders", "target": "/db"}]}}});
+        let binds = host_binds(&model, &root).unwrap();
+        assert_eq!(binds.len(), 2, "binds only: {binds:?}");
+        assert_eq!(still_inside(&binds, &root), Ok(()), "a plain folder and a missing one stay inside");
+        crate::sandbox::paths::tests::link_folder(&away, &later);
+        assert!(still_inside(&binds, &root).unwrap_err().starts_with("volume outside the sandbox"));
+        assert!(host_binds(&model, &root).is_err(), "and the check refuses it too");
+        let _ = std::fs::remove_dir(&later);
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&away);
     }
