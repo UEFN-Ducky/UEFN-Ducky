@@ -724,6 +724,29 @@ impl Drop for Fixture {
             }
             let _ = chat.call("sandbox_clear", json!({}), Duration::from_secs(300));
         }
+        // A stack's named volume outlives its clear (`ducky-vol-walls-*.orders`): each goes the
+        // way a person removes it, the Volumes page's remove, so `--remove-sandbox-vm` isn't
+        // refused over saved data afterwards. A removal that fails is said and fails the case.
+        let app_data = shared_data().map(|d| d.join("UEFN-Ducky")).unwrap_or_else(|| self.root.app_data());
+        let mut left = Vec::new();
+        for chat in &self.chats {
+            // ponytail: at most 16 volumes per chat; a case makes one.
+            for _ in 0..16 {
+                let page = chat.panel(&app_data, "sandbox_volumes", json!({}), CALL);
+                let mine = page.value["volumes"].as_array().into_iter().flatten().find(|v| v["owner"]["conv_id"] == chat.conv.as_str()).cloned();
+                let Some(v) = mine else { break };
+                let args = json!({"volume_id": v["id"], "identity": v["identity"], "generation": page.value["generation"]});
+                let gone = chat.panel(&app_data, "sandbox_volume_remove", args, CALL);
+                if gone.value["ok"] != true {
+                    left.push(format!("{} ({}): {}", v["identity"], chat.conv, gone.text));
+                    break;
+                }
+            }
+        }
+        if !left.is_empty() {
+            eprintln!("walls-live: volumes left behind: {}", left.join("; "));
+            assert!(std::thread::panicking(), "walls-live: the Volumes page's remove failed: {}", left.join("; "));
+        }
         // Rootless Podman on Linux keeps its storage in this root (XDG), with files owned by
         // mapped ids the test can't delete: the engine resets only this root's storage.
         if cfg!(target_os = "linux") && shared_data().is_none() {

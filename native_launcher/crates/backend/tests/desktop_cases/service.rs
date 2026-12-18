@@ -859,9 +859,10 @@ impl Backend {
         cmd.env("XDG_DATA_HOME", &local).env("XDG_CONFIG_HOME", &roaming).env("XDG_CACHE_HOME", tmp.join("cache")).env("TMP", &tmp).env("TEMP", &tmp).env("TMPDIR", &tmp);
         // A prepared data folder (engine and images set up once), as walls_live's WALLS_LIVE_DATA.
         let mut data = local.join("UEFN-Ducky");
-        if let Some(shared) = std::env::var_os("DUCKY_FIXTURE_DATA").filter(|d| Path::new(d).is_dir()) {
+        let shared = std::env::var_os("DUCKY_FIXTURE_DATA").map(std::path::PathBuf::from).filter(|d| d.is_dir()).or_else(shared_data);
+        if let Some(shared) = shared {
             cmd.env("LOCALAPPDATA", &shared).env("XDG_DATA_HOME", &shared);
-            data = Path::new(&shared).join("UEFN-Ducky");
+            data = shared.join("UEFN-Ducky");
         }
         cmd.args(["--port", "0"]).env("DUCKY_MCP_PUBLISH", "off").env("DUCKY_WORKFLOW_SCHEDULER", "off").current_dir(root);
         cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::inherit());
@@ -1004,6 +1005,12 @@ impl DuckyProject {
         allow_everything(backend.port, &backend.data, &mcp.conv).unwrap_or_else(|why| panic!("desktop-cases: {why}"));
         let open = mcp.ok("sandbox_open", serde_json::json!({}), UP);
         let work = open["work"].as_str().map(std::path::PathBuf::from).unwrap_or_else(|| panic!("sandbox_open named no work folder: {open}"));
+        // This run's backend brings the VM up itself, as the Sandbox tab's click does (and the
+        // soak cases): a fresh root has none, and one another process set up mounts its folder.
+        if let Err(why) = vm_up_once(|| panel_call(backend.port, &backend.data, "sandbox_vm_start", &serde_json::json!({}), UP)) {
+            assert!(!engine_required(), "desktop-cases: {REQUIRE_ENGINE} is set and {why}");
+            return Err(why);
+        }
         let status = || mcp.call("sandbox_open", serde_json::json!({}), STATUS);
         if let Some(why) = engine_gate(engine_required(), status, UP).unwrap_or_else(|why| panic!("desktop-cases: {why}")) {
             return Err(why);

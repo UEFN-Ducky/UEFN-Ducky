@@ -1154,6 +1154,14 @@ impl Live {
 
     /// Whether Ducky has an engine, asked once before the first engine call (see [`engine_gate`]).
     fn engine(&self) -> R<Option<String>> {
+        // This run's backend brings the VM up itself, as the Sandbox tab's click does: a fresh
+        // root has none, so every live case read "not installed" without it.
+        if let Err(why) = vm_up_once(|| panel_call(self.backend.port, &app_data(&self.root), "sandbox_vm_start", &json!({}), UP)) {
+            if engine_required() {
+                return Err(format!("{REQUIRE_ENGINE} is set and {why}"));
+            }
+            return Ok(Some(why));
+        }
         engine_gate(engine_required(), || self.chat.call("sandbox_open", json!({}), STATUS), UP)
     }
 
