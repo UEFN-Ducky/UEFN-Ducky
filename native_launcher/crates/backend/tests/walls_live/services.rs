@@ -590,7 +590,16 @@ impl Sandbox {
     /// The Compose page's new project: a preview of `file`, then apply with that preview's token.
     pub fn compose_apply(&self, file: &str) -> Reply {
         let conv = &self.chat.conv;
-        let preview = self.panel("sandbox_compose_preview", json!([{"files": [file], "profiles": [], "chat_id": conv}, conv]), UP).done();
+        // A VM's first preview fetches docker-compose in the background and answers
+        // `setting_up`; the page previews again, and so does the case (for up to 5 minutes).
+        let ask = || self.panel("sandbox_compose_preview", json!([{"files": [file], "profiles": [], "chat_id": conv}, conv]), UP);
+        let deadline = std::time::Instant::now() + Duration::from_secs(300);
+        let mut preview = ask();
+        while preview.value["code"] == "setting_up" && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_secs(5));
+            preview = ask();
+        }
+        let preview = preview.done();
         let token = preview.value["token"].as_str().unwrap_or_else(|| panic!("the preview gave no token: {}", preview.text)).to_string();
         self.panel("sandbox_compose_apply", json!([token, conv]), UP).done()
     }

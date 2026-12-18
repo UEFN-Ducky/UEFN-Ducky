@@ -197,7 +197,8 @@ pub const NO_VM: &str = "Ducky's Linux VM is not connected yet; container shells
 #[derive(Clone, Copy)]
 pub struct ContainerLink {
     pub rows: fn() -> Vec<crate::sandbox::vm::logs::ContainerRow>,
-    pub podman: fn() -> Result<(String, Vec<(String, String)>), String>,
+    /// Podman's program and first arguments (`limactl shell <vm> podman` on macOS), and its environment.
+    pub podman: fn() -> Result<(Vec<String>, Vec<(String, String)>), String>,
     pub shell_of: fn(container: &str) -> Result<Option<&'static str>, String>,
     pub hold: fn() -> Option<Box<dyn std::any::Any + Send>>,
 }
@@ -248,9 +249,9 @@ pub fn shell_target(
     }
 }
 
-/// `podman exec -it <container> <shell>`.
-pub fn container_argv(podman: &str, container: &str, shell: &str) -> Vec<String> {
-    [podman, "exec", "-it", container, shell].iter().map(|s| s.to_string()).collect()
+/// `podman exec -it <container> <shell>` (`podman` = its program and first arguments).
+pub fn container_argv(podman: &[String], container: &str, shell: &str) -> Vec<String> {
+    podman.iter().map(String::as_str).chain(["exec", "-it", container, shell]).map(str::to_string).collect()
 }
 
 /// Said once when a walled `bash` on Windows starts as PowerShell.
@@ -1771,8 +1772,11 @@ mod tests {
         assert_eq!(shell_target("chat-1", "shop", "api", &rows(), None, "/w"), Ok(ShellTarget::Container("shop-api-1".into())));
         assert_eq!(shell_target("chat-1", "cache", "", &rows(), None, "/w"), Ok(ShellTarget::Container("ducky-redis".into())));
         assert_eq!(shell_target("chat-1", "shop", "db", &rows(), None, "/w").unwrap_err(), START_IT_FIRST);
-        assert_eq!(container_argv("podman", "shop-api-1", "bash"), words(&["podman", "exec", "-it", "shop-api-1", "bash"]));
-        assert_eq!(container_argv("/opt/podman", "ducky-redis", "sh")[4], "sh");
+        assert_eq!(container_argv(&words(&["podman"]), "shop-api-1", "bash"), words(&["podman", "exec", "-it", "shop-api-1", "bash"]));
+        assert_eq!(container_argv(&words(&["/opt/podman"]), "ducky-redis", "sh")[4], "sh");
+        // macOS: Podman runs inside the VM, through limactl.
+        let mac = words(&["limactl", "shell", "ducky-1", "podman"]);
+        assert_eq!(container_argv(&mac, "web", "sh"), words(&["limactl", "shell", "ducky-1", "podman", "exec", "-it", "web", "sh"]));
     }
 
     #[test]

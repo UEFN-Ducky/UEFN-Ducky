@@ -1796,9 +1796,45 @@ pub(crate) fn connect_for_check() {
     walls::level::connect_vm(vm_req);
 }
 
+/// A row's Terminal (S8.16): the chats' container rows (`rows::container_rows`), Podman in
+/// Ducky's VM (its program and first arguments: `limactl shell <vm> podman` on macOS), the
+/// shell a container has, and a hold that keeps the VM up while the shell is open. Nothing
+/// here starts the VM: with none started, a container shell answers `NO_VM`.
+fn container_link() -> crate::terminals::manager::ContainerLink {
+    use crate::terminals::manager::{ContainerLink, NO_VM};
+    use vm::engine::{self, Paths};
+    fn podman_cmd() -> Result<engine::EngineCmd, String> {
+        let e = engine::started().ok_or(NO_VM)?;
+        Ok(engine::podman(e.os(), &Paths::this_ducky(), e.machine()))
+    }
+    ContainerLink {
+        rows: || inventory::shared().map(|inv| rows::container_rows(&inv)).unwrap_or_default(),
+        podman: || {
+            let cmd = podman_cmd()?;
+            let argv = std::iter::once(cmd.program.to_string_lossy().into_owned()).chain(cmd.first_args).collect();
+            Ok((argv, cmd.env))
+        },
+        // bash when the image has it, else sh; neither (a distroless image) is `None`.
+        #[allow(clippy::disallowed_methods)] // the terminal manager calls it in spawn_blocking
+        shell_of: |container| {
+            let out = podman_cmd()?.command(&["exec", container, "sh", "-c", "command -v bash || command -v sh"]).output().map_err(|e| e.to_string())?;
+            let found = String::from_utf8_lossy(&out.stdout);
+            Ok(match found.lines().next().map(str::trim) {
+                Some(path) if path.ends_with("/bash") => Some("bash"),
+                Some(path) if path.ends_with("/sh") => Some("sh"),
+                _ => None,
+            })
+        },
+        hold: || engine::started().map(|e| Box::new(e.hold()) as Box<dyn std::any::Any + Send>),
+    }
+}
+
 fn connect_hooks(api: &Arc<Api>) {
     // Programs, MCP servers, terminals, the relay and git get the walls (else `NO_RULES`).
     walls::connect();
+    // A row's Terminal reaches the chat's containers (never connected before: every
+    // container shell answered "No app or container named …").
+    crate::terminals::manager::connect_containers(container_link());
     // The watchdog gets its host and programs wake it (S8.31); reads the saved budgets.
     resource_control::connect_monitor(Arc::clone(api));
     // The PC check's real steps.
@@ -3046,6 +3082,19 @@ mod tests {
     #[test]
     fn connect_hooks_connects_the_row_actions() {
         assert!(body_of("fn connect_hooks(").contains("panel::connect_row_actions(row_actions)"));
+    }
+
+    #[test]
+    fn connect_hooks_connects_the_container_shells() {
+        assert!(body_of("fn connect_hooks(").contains("crate::terminals::manager::connect_containers(container_link())"));
+        let link = container_link();
+        // The rows come from the one inventory, and no started VM is NO_VM, never a start.
+        assert!(body_of("fn container_link(").contains("rows::container_rows(&inv)"));
+        if vm::engine::started().is_none() {
+            assert_eq!((link.podman)().unwrap_err(), crate::terminals::manager::NO_VM);
+            assert_eq!((link.shell_of)("c").unwrap_err(), crate::terminals::manager::NO_VM);
+            assert!((link.hold)().is_none());
+        }
     }
 
     #[test]

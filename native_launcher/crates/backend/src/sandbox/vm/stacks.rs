@@ -935,11 +935,36 @@ fn runner_after_download<T>(runner: impl Fn() -> Result<T, String>, download: im
     runner()
 }
 
-/// [`live_runner`] for the Sandbox tab's Compose preview: never wakes the VM, but a running VM
-/// without docker-compose yet gets it, the same pinned, hash-checked download
-/// [`live_runner_downloading`] makes. Blocking.
+/// The Compose preview's answer while docker-compose is on its way (the page asks again).
+pub const FETCHING_COMPOSE: &str = "Ducky is getting docker-compose for its VM (the first time only, about a minute). Preview again shortly.";
+
+/// One download at a time for the preview, and the reason the last one failed (said once).
+static FETCH: std::sync::Mutex<(bool, Option<String>)> = std::sync::Mutex::new((false, None));
+
+/// [`live_runner`] for the Sandbox tab's Compose preview: never wakes the VM and never waits
+/// on a download (a panel call ends at 30 s, a first download takes longer). A running VM
+/// without docker-compose yet starts the same pinned, hash-checked download
+/// [`live_runner_downloading`] makes, on its own thread, and answers [`FETCHING_COMPOSE`]
+/// until it lands; a download that failed is the next answer, with its own reason. Blocking.
 pub fn live_runner_fetching(chat: &str) -> Result<Live, String> {
-    runner_after_download(|| live_runner(chat), |linux| block_on(compose::ensure_pinned(linux))?)
+    let found = live_runner(chat);
+    if !matches!(&found, Err(why) if why == NO_COMPOSE) {
+        return found;
+    }
+    let mut fetch = FETCH.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(failed) = fetch.1.take() {
+        return Err(failed);
+    }
+    if !fetch.0 {
+        fetch.0 = true;
+        let chat = chat.to_string();
+        std::thread::spawn(move || {
+            let got = runner_after_download(|| live_runner(&chat).map(|_| ()), |linux| block_on(compose::ensure_pinned(linux))?);
+            let mut fetch = FETCH.lock().unwrap_or_else(|e| e.into_inner());
+            *fetch = (false, got.err().filter(|why| !vm_away(why)));
+        });
+    }
+    Err(FETCHING_COMPOSE.to_string())
 }
 
 /// The VM isn't there to look at (not started in this run, or stopped): the one state where
@@ -1172,6 +1197,9 @@ mod production_tests {
         let source = include_str!("stacks.rs");
         let body = &source[source.find("pub fn live_runner_fetching(").unwrap()..source.find("pub fn vm_away(").unwrap()];
         assert!(body.contains("runner_after_download(") && body.contains("ensure_pinned") && !body.contains("wake"), "{body}");
+        // The download runs on its own thread; the call answers at once (the panel route ends at 30 s).
+        assert!(body.contains("std::thread::spawn(") && body.contains("Err(FETCHING_COMPOSE.to_string())"), "{body}");
+        assert!(include_str!("../panel.rs").contains("error == stacks::FETCHING_COMPOSE"));
         assert!(vm_away(NO_VM) && vm_away(VM_STOPPED) && !vm_away(NO_COMPOSE));
         assert!(include_str!("../panel.rs").contains("stacks::live_runner_fetching(&chat)"));
     }

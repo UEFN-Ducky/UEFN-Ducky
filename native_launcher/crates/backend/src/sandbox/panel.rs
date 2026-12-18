@@ -1440,10 +1440,11 @@ fn compose_preview_live(args: &Fields) -> Value {
         Err(error) => return refusal("invalid", error, None),
     };
     // Reads state only: a sleeping VM stays asleep and the preview answers `disconnected`.
-    // A running VM without docker-compose yet gets it (`live_runner_fetching`), as the first
-    // sandbox_stack_up does: the tab's first preview no longer refuses.
+    // A running VM without docker-compose yet gets it (`live_runner_fetching`, in the
+    // background), as the first sandbox_stack_up does: the page is told to preview again.
     let runner = match stacks::live_runner_fetching(&chat) {
         Ok(runner) => runner,
+        Err(error) if error == stacks::FETCHING_COMPOSE => return refusal("setting_up", error, None),
         Err(error) if stacks::vm_away(&error) => return refusal("disconnected", error, Some("Start Ducky's VM from the Sandbox tab, then preview again.")),
         Err(error) => return refusal("unavailable", error, None),
     };
