@@ -406,3 +406,20 @@ pub fn require_host(allowed: &[Host]) -> Result<Host, String> {
 pub fn host_or_skip(allowed: &[Host]) -> Option<Host> {
     require_host(allowed).map_err(|why| eprintln!("{why}")).ok()
 }
+
+/// `sandbox_stack_up` is two calls: without `revision` it only checks the file and answers
+/// `{"ok":true,"revision":…}`; the same call with that revision starts the stack. `call` sends
+/// one call and gives back its answer, `json` reads that answer's JSON. A check that is not ok
+/// (a refusal, a broken call) is the answer: nothing was started.
+#[track_caller]
+pub fn stack_up<R>(file: &str, name: &str, mut call: impl FnMut(serde_json::Value) -> R, json: impl Fn(&R) -> &serde_json::Value) -> R {
+    let checked = call(serde_json::json!({"file": file, "name": name}));
+    if json(&checked)["ok"] != true {
+        return checked;
+    }
+    let revision = match json(&checked)["revision"].as_str() {
+        Some(revision) => revision.to_string(),
+        None => panic!("sandbox_stack_up checked {file} but gave no revision: {}", json(&checked)),
+    };
+    call(serde_json::json!({"file": file, "name": name, "revision": revision}))
+}

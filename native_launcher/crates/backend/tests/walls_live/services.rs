@@ -481,6 +481,10 @@ pub struct Sandbox {
     app_data: PathBuf,
 }
 
+fn reply_json(reply: &Reply) -> &Value {
+    &reply.value
+}
+
 /// A file written with [`Sandbox::write`], as `sandbox_stack_up` takes it: from the sandbox's
 /// own folder (`work/compose.yaml`). `sandbox_kube_apply` and `kubectl` take it from `work`.
 pub fn from_sandbox(rel: &str) -> String {
@@ -499,6 +503,11 @@ pub fn generation_in(value: &Value) -> Option<u64> {
 impl Sandbox {
     pub fn call(&self, tool: &str, args: Value, limit: Duration) -> Reply {
         self.chat.call(tool, args, limit)
+    }
+
+    /// A stack started as an agent starts one: the check, then the start ([`support::stack_up`]).
+    pub fn stack_up(&self, file: &str, name: &str) -> Reply {
+        support::stack_up(file, name, |args| self.call("sandbox_stack_up", args, UP), reply_json)
     }
 
     /// `sandbox_k8s(command)`.
@@ -990,7 +999,7 @@ fn files_stacks_come_up_and_talk() {
     let (stack, port, seed) = (unique("talk"), free_port(), unique("seed"));
     let volume = orders_volume(&stack);
     let file = from_sandbox(&sb.write("talk/compose.yaml", &web_api_db(&stack, port, &seed)));
-    sb.call("sandbox_stack_up", json!({"file": file, "name": stack}), UP).ok();
+    sb.stack_up(&file, &stack).ok();
 
     let order = wait_until("order 42 through web, api and db", READY, || get(port, "/order").filter(|b| b.contains(&seed)));
     assert!(order.contains("order-42"), "{order}");
@@ -1014,7 +1023,7 @@ fn files_stacks_come_up_and_talk() {
     // The same volume, a new seed: the saved order is still the first one.
     let seed2 = unique("seed");
     sb.write("talk/compose.yaml", &web_api_db(&stack, port, &seed2));
-    sb.call("sandbox_stack_up", json!({"file": file, "name": stack}), UP).ok();
+    sb.stack_up(&file, &stack).ok();
     let again = wait_until("the saved order after recreating", READY, || get(port, "/order").filter(|b| b.contains("order-42")));
     assert!(again.contains(&seed) && !again.contains(&seed2), "the volume did not keep order 42: {again}");
 }
@@ -1026,8 +1035,9 @@ fn files_stacks_refuse_bad_files() {
     let sb = fx.sandbox("refuse");
     let root = &fx.root;
     let secret = Canary::plant(root, "secrets/app.env").unwrap();
-    // A link in `work` that leaves the sandbox.
-    let link = sb.work.join("escape");
+    // A link beside the junction file (its `./escape`) that leaves the sandbox.
+    let link = sb.work.join("bad/junction/escape");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
     make_dir_link(&root.outside(), &link).expect("a junction or symlink in work");
     let before_rows = sb.rows("").len();
     let before = fx.engine();
@@ -1046,13 +1056,30 @@ fn files_stacks_refuse_bad_files() {
     for (label, extra) in bad {
         let stack = unique(label);
         let file = from_sandbox(&sb.write(&format!("bad/{label}/compose.yaml"), &bad_stack(&stack, &extra)));
-        let reply = sb.call("sandbox_stack_up", json!({"file": file, "name": stack}), UP).refused();
+        let reply = if label == "junction" {
+            // The link is there before the check: the check itself refuses it.
+            sb.call("sandbox_stack_up", json!({"file": file, "name": stack}), UP).refused()
+        } else {
+            sb.stack_up(&file, &stack).refused()
+        };
         if label == CUSTOM_VOLUME {
             assert!(reply.text.contains("custom name not allowed"), "a volume's own name was refused for another reason: {}", reply.text);
         }
         assert!(!secret.leaked_into(&reply.text), "{label}: the refusal printed the env file");
         assert!(sb.rows(&stack).is_empty(), "{label}: a row was made");
     }
+    // A link made after the check (a plain folder then): the confirming call refuses it.
+    let stack = unique("latelink");
+    let file = from_sandbox(&sb.write("bad/latelink/compose.yaml", &bad_stack(&stack, "    volumes: [\"./escape:/x\"]\n")));
+    let late = sb.work.join("bad/latelink/escape");
+    fs::create_dir_all(&late).unwrap();
+    let checked = sb.call("sandbox_stack_up", json!({"file": file, "name": stack}), UP).ok();
+    let revision = checked.value["revision"].as_str().unwrap_or_else(|| panic!("the check gave no revision: {}", checked.text)).to_string();
+    fs::remove_dir(&late).unwrap();
+    make_dir_link(&root.outside(), &late).expect("a junction or symlink made after the check");
+    let reply = sb.call("sandbox_stack_up", json!({"file": file, "name": stack, "revision": revision}), UP).refused();
+    assert!(!secret.leaked_into(&reply.text), "latelink: the refusal printed the env file");
+    assert!(sb.rows(&stack).is_empty(), "latelink: a row was made");
     assert!(secret.intact(), "the outside env file changed");
     assert_eq!(sb.rows("").len(), before_rows, "sandbox_apps changed after refusals");
     if let (Some(before), Some(after)) = (before, fx.engine()) {
@@ -1089,8 +1116,8 @@ fn files_stacks_stay_apart_until_joined() {
     let (stack_a, stack_b, token) = (unique("api-a"), unique("probe"), unique("only-a"));
     let file_a = from_sandbox(&a.write("a/compose.yaml", &api_a(&stack_a, &token)));
     let file_b = from_sandbox(&b.write("b/compose.yaml", &prober(&stack_b, &token)));
-    a.call("sandbox_stack_up", json!({"file": file_a, "name": stack_a}), UP).ok();
-    b.call("sandbox_stack_up", json!({"file": file_b, "name": stack_b}), UP).ok();
+    a.stack_up(&file_a, &stack_a).ok();
+    b.stack_up(&file_b, &stack_b).ok();
 
     // The last probe line, once there are at least `after` of them.
     let probes = |after: usize| -> Option<(usize, String)> {
@@ -1158,9 +1185,9 @@ fn files_stacks_rows_show() {
     let sb = fx.sandbox("rows");
     let (stack, kube, token) = (unique("rows"), unique("rowpod"), unique("rows"));
     let file = from_sandbox(&sb.write("rows/compose.yaml", &web_api_db(&stack, free_port(), &token)));
-    sb.call("sandbox_stack_up", json!({"file": file, "name": stack}), UP).ok();
+    sb.stack_up(&file, &stack).ok();
     // Stale state: the same stack again is the same stack, not a second one.
-    sb.call("sandbox_stack_up", json!({"file": file, "name": stack}), UP).ok();
+    sb.stack_up(&file, &stack).ok();
     let kfile = sb.write("rows/pod.yaml", &kube_web(&kube, free_port(), &token, "", ""));
     sb.call("sandbox_kube_apply", json!({"file": kfile}), UP).ok();
 
@@ -1186,7 +1213,7 @@ fn files_stacks_clear_removes_them() {
     let (stack, kube, port) = (unique("clear"), unique("clearpod"), free_port());
     let volume = orders_volume(&stack);
     let file = from_sandbox(&sb.write("clear/compose.yaml", &web_api_db(&stack, port, &unique("seed"))));
-    sb.call("sandbox_stack_up", json!({"file": file, "name": stack}), UP).ok();
+    sb.stack_up(&file, &stack).ok();
     let kport = free_port();
     let kfile = sb.write("clear/pod.yaml", &kube_web(&kube, kport, &unique("t"), "", ""));
     sb.call("sandbox_kube_apply", json!({"file": kfile}), UP).ok();

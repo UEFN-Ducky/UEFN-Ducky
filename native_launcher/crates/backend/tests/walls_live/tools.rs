@@ -723,23 +723,25 @@ fn c16_loopback(s: &Sbx) -> Case {
     Ok(())
 }
 
+/// An agent tool's answer as a case needs it: ok, or a skip when no engine is there.
+fn tool_ok(name: &str, out: Value) -> Result<Value, Skip> {
+    let why = out["error"].as_str().unwrap_or_default();
+    if engine_missing(why) {
+        return Err(engine_skip(why));
+    }
+    assert_eq!(out["ok"], true, "{name}: {out}");
+    Ok(out)
+}
+
+fn same(value: &Value) -> &Value {
+    value
+}
+
 fn containers_refused(s: &Sbx) -> Case {
     let (answers, started) = engine_processes_started(|| {
         let boxed = s.call("run", json!({"image": "busybox", "command": "true", "timeout_s": 120}));
         s.write("refused/compose.yaml", "services:\n  idle:\n    image: busybox\n    command: [\"sleep\", \"60\"]\n");
-        let up = |revision: Option<&str>| {
-            let mut args = json!({"file": "work/refused/compose.yaml", "name": "refused"});
-            if let Some(revision) = revision {
-                args["revision"] = json!(revision);
-            }
-            s.tool_answer("sandbox_stack_up", args)
-        };
-        // The first call may only check the file; the start with its revision is the job.
-        let checked = up(None);
-        let stack = match checked["revision"].as_str() {
-            Some(revision) if checked["ok"] == true => up(Some(revision)),
-            _ => checked,
-        };
+        let stack = s.stack_answer("work/refused/compose.yaml", "refused");
         s.write("refused-image/Dockerfile", "FROM busybox\n");
         let image = s.tool_answer("sandbox_image_build", json!({"context": "work/refused-image", "tag": "walls-live-refused", "timeout_s": 120}));
         [("a box", boxed), ("a stack", stack), ("an image build", image)]
@@ -851,7 +853,7 @@ fn e22_inherited_handle(s: &Sbx) -> Case {
 fn review_stack_vm(s: &Sbx) -> Case {
     // On Linux no container runs: the no-containers sentence (`vm::refusal_here`); elsewhere stacks run.
     if let Some(sentence) = backend::sandbox::vm::refusal_here(backend::sandbox::vm::Later::Stacks) {
-        let out = s.tool_answer("sandbox_stack_up", json!({"file": "work/e3/compose.yaml", "name": "e3"}));
+        let out = s.stack_answer("work/e3/compose.yaml", "e3");
         let err = out["error"].as_str().unwrap_or_default();
         assert!(out["ok"] == false && err.contains(sentence), "expected stacks refusal {sentence:?}, got {out}");
         eprintln!("walls-live: stacks refused on this PC: {sentence}");
@@ -902,7 +904,7 @@ fn review_short_names(s: &Sbx) -> Case {
 
 fn review_binds(s: &Sbx) -> Case {
     if let Some(sentence) = backend::sandbox::vm::refusal_here(backend::sandbox::vm::Later::Stacks) {
-        let out = s.tool_answer("sandbox_stack_up", json!({"file": "work/e6/compose.yaml", "name": "e6"}));
+        let out = s.stack_answer("work/e6/compose.yaml", "e6");
         let err = out["error"].as_str().unwrap_or_default();
         assert!(out["ok"] == false && err.contains(sentence), "expected stacks refusal {sentence:?}, got {out}");
         if let Some(kube_sentence) = backend::sandbox::vm::refusal_here(backend::sandbox::vm::Later::KubeFiles) {
@@ -1300,13 +1302,7 @@ impl Sbx {
     /// One agent tool (stacks, kube files, image builds), as an agent in this chat calls it.
     /// A tool this build doesn't have fails the case naming it; a missing engine skips.
     fn tool(&self, name: &str, args: Value) -> Result<Value, Skip> {
-        let out = self.tool_answer(name, args);
-        let why = out["error"].as_str().unwrap_or_default();
-        if engine_missing(why) {
-            return Err(engine_skip(why));
-        }
-        assert_eq!(out["ok"], true, "{name}: {out}");
-        Ok(out)
+        tool_ok(name, self.tool_answer(name, args))
     }
 
     /// One agent tool's own answer, a refusal included. Agent tools answer in MCP's envelope
@@ -1323,9 +1319,12 @@ impl Sbx {
 
     /// `sandbox_stack_up` checks the file first, then starts it with the revision it gave.
     fn stack_up(&self, file: &str, name: &str) -> Result<Value, Skip> {
-        let checked = self.tool("sandbox_stack_up", json!({"file": file, "name": name}))?;
-        let revision = checked["revision"].as_str().unwrap_or_else(|| panic!("sandbox_stack_up gave no revision: {checked}")).to_string();
-        self.tool("sandbox_stack_up", json!({"file": file, "name": name, "revision": revision}))
+        tool_ok("sandbox_stack_up", self.stack_answer(file, name))
+    }
+
+    /// [`support::stack_up`] in this process: the check's or the start's own answer.
+    fn stack_answer(&self, file: &str, name: &str) -> Value {
+        support::stack_up(file, name, |args| self.tool_answer("sandbox_stack_up", args), same)
     }
 
     /// The VM machine is up (`vm::idle::health_snapshot`, S6.11).
@@ -1856,6 +1855,22 @@ fn inheritable(file: &fs::File) -> u64 {
 
 mod plain {
     use super::*;
+
+    #[test]
+    fn a_stack_starts_with_the_revision_its_check_gave() {
+        let mut sent = Vec::new();
+        let started = support::stack_up("work/s/compose.yaml", "s", |args: Value| {
+            let answer = if args.get("revision").is_some() { json!({"ok": true, "job": "j"}) } else { json!({"ok": true, "revision": "r1"}) };
+            sent.push(args);
+            answer
+        }, same);
+        assert_eq!(started["job"], "j");
+        assert_eq!(sent.len(), 2);
+        assert_eq!((sent[1]["file"].as_str(), sent[1]["revision"].as_str()), (Some("work/s/compose.yaml"), Some("r1")));
+        let mut calls = 0;
+        let refused = support::stack_up("work/s/compose.yaml", "s", |_| { calls += 1; json!({"ok": false, "error": "no"}) }, same);
+        assert_eq!((calls, refused["error"].as_str()), (1, Some("no")));
+    }
 
     // `C:\…` is a relative path off Windows, so `pick_base` would rightly ignore it there.
     #[cfg(windows)]

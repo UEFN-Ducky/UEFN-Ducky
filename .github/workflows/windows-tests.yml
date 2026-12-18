@@ -3,6 +3,8 @@
 # the panel's vitest. The summary compares the pass count with today's baseline.
 # suite=walls runs only the sandbox-wall jobs (final test phase), pinned to one commit on main:
 #   gh workflow run windows-tests.yml -f suite=walls -f commit=<40-char sha> [-f wsl=true]
+# suite=cluster runs only the Kubernetes cluster cases (cluster-x64, WSL updated first):
+#   gh workflow run windows-tests.yml -f suite=cluster -f commit=<40-char sha>
 # The release calls the same jobs:
 #   uses: ./.github/workflows/windows-tests.yml
 #   with: { suite: walls, commit: <sha>, wsl: true }
@@ -15,11 +17,11 @@ on:
   workflow_dispatch:
     inputs:
       suite:
-        description: "app = pytest, vitest and perf budgets; walls = the sandbox-wall jobs only"
+        description: "app = pytest, vitest and perf budgets; walls = the sandbox-wall jobs only; cluster = the cluster cases only"
         required: false
         default: app
         type: choice
-        options: [app, walls]
+        options: [app, walls, cluster]
       commit:
         description: "walls: the candidate commit on main (full 40-character sha) every walls job tests"
         required: false
@@ -33,7 +35,7 @@ on:
   workflow_call:
     inputs:
       suite:
-        description: "app = pytest, vitest and perf budgets; walls = the sandbox-wall jobs only"
+        description: "app = pytest, vitest and perf budgets; walls = the sandbox-wall jobs only; cluster = the cluster cases only"
         required: false
         default: app
         type: string
@@ -51,7 +53,7 @@ on:
 # An app run replaces the older app run on the same ref. A walls run is grouped by its own
 # run id (a call's run id is the caller's): a release never cancels or is cancelled by another run.
 concurrency:
-  group: windows-tests-${{ github.ref }}-${{ inputs.suite }}-${{ inputs.suite == 'walls' && github.run_id || 'latest' }}
+  group: windows-tests-${{ github.ref }}-${{ inputs.suite }}-${{ inputs.suite != 'app' && github.run_id || 'latest' }}
   cancel-in-progress: true
 
 permissions:
@@ -70,7 +72,8 @@ env:
   # (build 17763); Ducky's Linux VM fallback needs WSL 2.0.0 or newer.
   WALLS_MIN_WINDOWS_BUILD: "17763"
   WALLS_MIN_WSL: "2.0.0"
-  # Every walls case. The preflight plans from it (cap "wsl" only with wsl=true) and the summary
+  # Every walls case. The preflight plans from it (cap "wsl" only with wsl=true; suite=cluster
+  # plans the cluster-* cases alone, whatever wsl says) and the summary
   # expects a result for each planned one. sandbox_check: the case also runs the candidate's
   # `Ducky-Backend sandbox-check --full` after its tests. Native cases include the leak set (speed::leak_);
   # the speed budgets (speed::speed_) stay out: shared runners are too noisy for them.
@@ -88,7 +91,8 @@ env:
     {"case": "refusal-arm64", "runner": "windows-11-arm", "arch": "arm64", "cap": "appcontainer", "required": false, "timeout": 60, "target": "walls_live", "filter": "refused_or_vm"},
     {"case": "vm-fallback-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 180, "target": "walls_live", "sandbox_check": true, "filter": "vm refused_or_vm images stacks kube caps::container_ caps::budget_"},
     {"case": "vm-fallback-arm64", "runner": "windows-11-arm", "arch": "arm64", "cap": "wsl", "required": false, "timeout": 180, "target": "walls_live", "sandbox_check": true, "filter": "vm refused_or_vm images stacks kube caps::container_ caps::budget_"},
-    {"case": "fixtures-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 240, "target": "desktop_cases", "filter": "project_ data_ images_ soak_"}
+    {"case": "fixtures-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 240, "target": "desktop_cases", "filter": "project_ data_ images_ soak_"},
+    {"case": "cluster-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 240, "target": "walls_live", "filter": "k8s"}
     ]
 
 jobs:
@@ -98,7 +102,7 @@ jobs:
   # the workflow or is a required check.
   perf-budgets:
     name: perf-budgets
-    if: ${{ inputs.suite != 'walls' }}
+    if: ${{ inputs.suite == 'app' }}
     runs-on: windows-latest
     timeout-minutes: 60
     continue-on-error: true
@@ -160,7 +164,7 @@ jobs:
 
   windows-tests:
     name: windows-tests
-    if: ${{ inputs.suite != 'walls' }}
+    if: ${{ inputs.suite == 'app' }}
     runs-on: windows-latest
     # A cold Ducky-Backend build is ~23 min and pytest ~28 min: 60 cut the rerun off.
     timeout-minutes: 90
@@ -312,7 +316,7 @@ jobs:
   # minute is spent: runner labels, non-empty filters, the leak set, commit pinning, cleanup.
   walls-preflight:
     name: walls preflight
-    if: ${{ inputs.suite == 'walls' }}
+    if: ${{ inputs.suite == 'walls' || inputs.suite == 'cluster' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -337,11 +341,17 @@ jobs:
         shell: python
         env:
           WSL: ${{ inputs.wsl }}
+          SUITE: ${{ inputs.suite }}
         run: |
           import json
           import os
 
-          planned = [c for c in json.loads(os.environ["WALLS_MATRIX"]) if c["cap"] != "wsl" or os.environ["WSL"] == "true"]
+          def picked(c):
+              if os.environ["SUITE"] == "cluster":
+                  return c["case"].startswith("cluster-")
+              return c["cap"] != "wsl" or os.environ["WSL"] == "true"
+
+          planned = [c for c in json.loads(os.environ["WALLS_MATRIX"]) if picked(c)]
           print("\n".join(c["case"] for c in planned))
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               fh.write(f"cases={json.dumps(planned)}\n")
@@ -372,7 +382,7 @@ jobs:
           OPEN = "${{ '${{' }}"
           PIN = OPEN + " needs.walls-preflight.outputs.commit }}"
           ALWAYS = OPEN + " always() }}"
-          APP_IF = OPEN + " inputs.suite != 'walls' }}"
+          APP_IF = OPEN + " inputs.suite == 'app' }}"
           SELF = "Validate the Windows workflow definitions"
           errors = []
 
@@ -412,10 +422,16 @@ jobs:
                                        for n, j in jobs.items() if n.startswith("walls-")})
           need("github.event_name" not in walls_text, "walls jobs: never depend on how they were started")
           plan = next((s for s in jobs.get("walls-preflight", {}).get("steps", []) if s.get("name") == "Plan cases"), {})
-          need(plan.get("env", {}).get("WSL") == OPEN + " inputs.wsl }}", "Plan cases: reads only the wsl input")
+          need(plan.get("env", {}) == {"WSL": OPEN + " inputs.wsl }}", "SUITE": OPEN + " inputs.suite }}"}, "Plan cases: reads only the wsl and suite inputs")
+          need(ins["workflow_dispatch"]["suite"].get("options") == ["app", "walls", "cluster"], "windows-tests: suite is app, walls or cluster")
           for wsl in (False, True):
               planned = [c["case"] for c in cases if c["cap"] != "wsl" or wsl]
-              need(len(planned) == (7 if wsl else 4), f"wsl={wsl}: plans {len(planned)} cases")
+              need(len(planned) == (8 if wsl else 4), f"wsl={wsl}: plans {len(planned)} cases")
+          # suite=cluster: the cluster cases alone, each a WSL case (WSL 2 setup runs wsl --update first).
+          clusters = [c for c in cases if c["case"].startswith("cluster-")]
+          need([c["case"] for c in clusters] == ["cluster-x64"], f"suite=cluster plans cluster-x64 alone (has {[c['case'] for c in clusters]})")
+          for c in clusters:
+              need(c["cap"] == "wsl" and c["required"] is False and str(c.get("filter")).split() == ["k8s"], f"{c['case']}: a WSL case, never required, filter k8s")
 
           # Filter words: each one the candidate's harness accepts (a CI word or a MANIFEST prefix).
           src = Path(os.environ["WALLS_LIVE_RS"]).read_text(encoding="utf-8")
@@ -475,7 +491,7 @@ jobs:
               if not name.startswith("walls-"):
                   need(cond == APP_IF, f"{name}: if is exactly {APP_IF} (a walls call never starts it)")
                   continue
-              need("inputs.suite == 'walls'" in cond, f"{name}: runs only when the walls suite is picked")
+              need("inputs.suite == 'walls'" in cond and "inputs.suite == 'cluster'" in cond, f"{name}: runs only when the walls or cluster suite is picked")
               need(job.get("timeout-minutes"), f"{name}: has a timeout")
               if name in ("walls-preflight", "walls-summary"):
                   continue
@@ -557,7 +573,7 @@ jobs:
   walls-windows:
     name: walls ${{ matrix.case }}
     needs: [walls-preflight]
-    if: ${{ inputs.suite == 'walls' }}
+    if: ${{ inputs.suite == 'walls' || inputs.suite == 'cluster' }}
     strategy:
       fail-fast: false
       matrix:
@@ -752,7 +768,7 @@ jobs:
           # cases' backends use it too instead of a root per case, so Sandbox check finds their VM.
           # The fixture cases' backends read the same folder from WALLS_LIVE_DATA (data_, images_)
           # and DUCKY_FIXTURE_DATA (project_), or they would look for a VM in a folder per case.
-          case "$CASE" in vm-fallback-*|fixtures-*) export WALLS_LIVE_DATA="$LOCALAPPDATA" DUCKY_FIXTURE_DATA="$LOCALAPPDATA" ;; esac
+          case "$CASE" in cluster-*|vm-fallback-*|fixtures-*) export WALLS_LIVE_DATA="$LOCALAPPDATA" DUCKY_FIXTURE_DATA="$LOCALAPPDATA" ;; esac
           set +e  # the counts below are written even when cargo fails
           # shellcheck disable=SC2086 — FILTER is a list of filter words
           cargo test --manifest-path native_launcher/Cargo.toml -p backend --test "$TARGET" -- $FILTER --include-ignored 2>&1 | tee "$out"
@@ -969,7 +985,7 @@ jobs:
   walls-summary:
     name: walls summary
     needs: [walls-preflight, walls-windows]
-    if: ${{ always() && inputs.suite == 'walls' }}
+    if: ${{ always() && (inputs.suite == 'walls' || inputs.suite == 'cluster') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -979,6 +995,7 @@ jobs:
         shell: python
         env:
           WSL: ${{ inputs.wsl }}
+          SUITE: ${{ inputs.suite }}
           COMMIT: ${{ needs.walls-preflight.outputs.commit }}
         run: |
           import json
@@ -987,10 +1004,14 @@ jobs:
           from pathlib import Path
 
           wsl = os.environ["WSL"] == "true"
+          cluster_only = os.environ["SUITE"] == "cluster"
           rows, bad = [], []
           for case in json.loads(os.environ["WALLS_MATRIX"]):
               name = case["case"]
-              if case["cap"] == "wsl" and not wsl:
+              if cluster_only and not name.startswith("cluster-"):
+                  rows.append((name, "disabled", "suite=cluster", 0))
+                  continue
+              if not cluster_only and case["cap"] == "wsl" and not wsl:
                   rows.append((name, "disabled", "wsl input off", 0))
                   continue
               f = Path("results") / f"walls-{name}" / "result.json"

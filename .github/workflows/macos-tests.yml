@@ -250,7 +250,8 @@ jobs:
           if groups is None:
               errors.append(f"unknown walls selection {walls!r}")
               groups = set()
-          chosen = [e for e in ALL if groups and (e["group"] in groups or e["group"] == "always")]
+          # walls=cluster runs the cluster job alone (one dispatch proves the cluster, nothing else).
+          chosen = [e for e in ALL if groups and (e["group"] in groups or (e["group"] == "always" and walls != "cluster"))]
           if not chosen:
               errors.append("the selection picks no job")
 
