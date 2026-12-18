@@ -121,4 +121,13 @@ describe("ImagesPage", () => {
     render(<ImagesPage {...props({ commands: [] })} />);
     expect(screen.queryByRole("button", { name: /Delete/ })).toBeNull();
   });
+
+  it("an image not measured shows — for size and age, never 0 MB", () => {
+    const unmeasured = ROWS.map((r) => ({ ...r, size_mb: null, created: 0 }));
+    render(<ImagesPage {...props({ rows: unmeasured })} />);
+    const a = within(row("img-1"));
+    expect(a.getAllByText("—").length).toBe(2);
+    expect(screen.queryByText("0 MB")).toBeNull();
+    expect(screen.getByRole("heading").textContent).toBe("Images · 2");
+  });
 });

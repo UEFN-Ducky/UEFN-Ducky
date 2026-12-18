@@ -9,8 +9,9 @@ import styles from "./ImagesPage.module.css";
 
 export interface SandboxImageRow extends SandboxRow {
   name: string;
-  size_mb: number;
-  /** Unix seconds the image was built or pulled. */
+  /** null: not measured (shown as "—", never "0 MB"). */
+  size_mb: number | null;
+  /** Unix seconds the image was built or pulled; 0 = unknown. */
   created: number;
   /** The chat that built it; none = shared. */
   conv_id?: string;
@@ -27,7 +28,10 @@ export interface SandboxImageRow extends SandboxRow {
 export const IMAGE_REMOVE_COMMAND = "image_remove"; // sandbox_image_remove
 export const VM_START_COMMAND = "vm_start";
 
+const sizeText = (mb: number | null) => (mb ? formatSize(mb) : "—");
+
 export function formatAge(created: number, nowMs: number = Date.now()): string {
+  if (!(created > 0)) return "—";
   const s = Math.max(0, Math.floor(nowMs / 1000 - created));
   if (s < 60) return "just now";
   if (s < 3600) return `${Math.floor(s / 60)} min`;
@@ -78,7 +82,7 @@ export function ImagesPage(p: SandboxPageProps) {
     <div className={styles.page} data-narrow={String(p.narrow)}>
       <h3 className={styles.heading}>
         Images · {images.length}
-        {images.length ? ` · ${formatSize(totalMb)}` : ""}
+        {totalMb > 0 ? ` · ${formatSize(totalMb)}` : ""}
       </h3>
 
       {p.load === "loading" && images.length > 0 && (
@@ -131,7 +135,7 @@ export function ImagesPage(p: SandboxPageProps) {
               return (
                 <tr key={r.id} data-row={r.id} data-stale={r.stale ? "true" : undefined}>
                   <td data-label="Name">{r.name}</td>
-                  <td data-label="Size">{formatSize(r.size_mb)}</td>
+                  <td data-label="Size">{sizeText(r.size_mb)}</td>
                   <td data-label="Age">{formatAge(r.created)}</td>
                   <td data-label="Chat">{chatLabel(r)}</td>
                   <td data-label="In use">{users.length ? `yes · ${users.join(", ")}` : "no"}</td>
@@ -173,7 +177,7 @@ export function ImagesPage(p: SandboxPageProps) {
           onCancel={close}
           onConfirm={() => void remove(asking)}
         >
-          This frees {formatSize(asking.size_mb)}. A sandbox that needs it builds or pulls it again.
+          {asking.size_mb ? `This frees ${formatSize(asking.size_mb)}. ` : ""}A sandbox that needs it builds or pulls it again.
         </ConfirmBox>
       )}
     </div>

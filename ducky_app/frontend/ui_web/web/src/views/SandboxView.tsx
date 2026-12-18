@@ -200,7 +200,7 @@ export interface NetMember {
   dependsOn: string[];
 }
 /** A row as the tab keeps it: a container's or project's health, a network's members. */
-export type NetMemberRow = SandboxRow & { members?: NetMember[]; health?: Health };
+export type NetMemberRow = SandboxRow & { members?: NetMember[]; health?: Health; container?: string };
 
 interface WireDetail {
   project?: string;
@@ -275,7 +275,7 @@ export function fromWire(wire: readonly SandboxRow[]): SandboxRow[] {
       stack.ports = [...new Set([...(stack.ports ?? []), ...ports])].sort((a, b) => a - b);
       if (r.state === "running") stack.state = "running";
       stacks.set(id, stack);
-      Object.assign(row, { parent_id: id, project: d.project, name: d.service || r.name });
+      Object.assign(row, { parent_id: id, project: d.project, name: d.service || r.name, container: r.name });
     }
     out.push(row);
     for (const net of d.networks ?? []) {
@@ -591,6 +591,26 @@ const checkApi: CheckApi = {
 };
 
 const panelMetrics: MetricsFetch = (rowIds, since, range) => panelCall("sandbox_metrics", rowIds, since, range);
+
+/** `sandbox_metrics`' figures now: one per measured row (by meter name and chat), the VM and the PC. */
+export interface MetricsNow {
+  rows?: { name: string; sandbox: string; cpu_percent: number; memory_mb: number }[];
+  vm?: { memory_mb: number } | null;
+  pc?: { free_mb: number } | null;
+  at_ms?: number;
+}
+
+/** The rows with their meters from `sandbox_metrics`: wire rows carry none, so every row read
+ *  "CPU — · —" and the totals "Sandboxes: —". A row the meter didn't measure keeps none. */
+export function withMeters(rows: readonly SandboxRow[], now: MetricsNow | null): SandboxRow[] {
+  const byKey = new Map((now?.rows ?? []).map((m) => [`${m.sandbox}\n${m.name}`, m]));
+  const at = Math.floor((now?.at_ms ?? Date.now()) / 1000);
+  return rows.map((r) => {
+    // A stack's container is listed by its service; the meter names it by container.
+    const m = byKey.get(`${r.conv_id ?? ""}\n${(r as NetMemberRow).container ?? r.name}`);
+    return m ? { ...r, stale: false, meter: { memory_mb: m.memory_mb, cpu_percent: m.cpu_percent, at } } : r;
+  });
+}
 const panelPods: PodsFetch = async (rowId) => (await unwrap<{ pods: PodFigure[] }>(panelCall("sandbox_pods", rowId))).pods;
 const panelRules = (convId: string) => unwrap<SandboxRules>(panelCall("sandbox_rules", convId));
 const panelSetBudget: SetBudget = (patch) => panelCall("sandbox_set_budget", patch);
@@ -601,7 +621,7 @@ async function activityUnwrap<T>(p: Promise<unknown>): Promise<T> {
   if (refused(r)) throw activityError(r);
   return r as T;
 }
-function toActivityJob(j: SandboxJob): ActivityJob {
+export function toActivityJob(j: SandboxJob): ActivityJob {
   const phase = j.state === "queued" ? "queued" : j.state === "running" ? "active" : "finished";
   return {
     id: j.id,
@@ -687,6 +707,15 @@ async function fetchAllRows(): Promise<{ all: SandboxRow[]; gen: number }> {
   return { all: fromWire(all), gen };
 }
 
+function imageDetail(r: SandboxRow): { size_mb?: unknown; created?: unknown } {
+  const raw = (r as { detail?: unknown }).detail;
+  try {
+    return typeof raw === "string" ? ((JSON.parse(raw) as object | null) ?? {}) : {};
+  } catch {
+    return {};
+  }
+}
+
 const projectState = (r: SandboxRow): ProjectState =>
   r.state === "running" || r.state === "starting" || r.state === "failed" ? r.state : "stopped";
 
@@ -695,9 +724,14 @@ export function rowsForPage(page: SandboxPageId, all: readonly SandboxRow[]): Sa
   const byId = new Map(all.map((r) => [r.id, r]));
   switch (page) {
     case "images":
-      return all.filter((r) => r.kind === "image").map((r): SandboxImageRow => ({
-        id: r.id, name: r.name, size_mb: r.meter?.disk_mb ?? 0, created: r.updated, conv_id: r.conv_id, stale: r.stale, updated: r.updated,
-      }));
+      // `sandbox_rows` sends an image's size and build time in its `detail` (podman's own answer), never a meter.
+      return all.filter((r) => r.kind === "image").map((r): SandboxImageRow => {
+        const d = imageDetail(r);
+        return {
+          id: r.id, name: r.name, size_mb: typeof d.size_mb === "number" && d.size_mb > 0 ? d.size_mb : null,
+          created: typeof d.created === "number" && d.created > 0 ? d.created : 0, conv_id: r.conv_id, stale: r.stale, updated: r.updated,
+        };
+      });
     case "stacks":
       return all
         .filter((r) => r.kind === "stack" || (r.kind === "container" && (!r.parent_id || byId.get(r.parent_id)?.kind === "sandbox")))
@@ -771,9 +805,13 @@ export function panelTransport(env: ShellEnv): SandboxTransport {
     },
     async run(_page, commandId, rowIds) {
       const gen = env.generation();
+      // A Start / Stop / Restart answers its tab job at once: follow it to its end, then list
+      // again, so the row shows its new state then and not at the next poll (over 20 s).
       const each = async (call: (id: string) => Promise<unknown>) => {
         if (rowIds.some((id) => id.startsWith(`${STACK_ID}/`))) throw new CallError({ error: NO_PROJECT_CHAT });
-        for (const r of await Promise.all(rowIds.map(call))) if (refused(r)) throw new CallError({ error: r.error ?? "Refused", fix: r.fix });
+        const ended = await Promise.all(rowIds.map(async (id) => followTabJob(await call(id), (job) => panelCall("sandbox_job", job))));
+        env.reload();
+        for (const r of ended) if (refused(r)) throw new CallError({ error: r.error ?? "Refused", fix: r.fix });
       };
       switch (commandId) {
         case "refresh":
@@ -1095,7 +1133,19 @@ function buildPageMounts(env: ShellEnv): SandboxPageMount[] {
   }
   function BudgetsPage() {
     const [limitsOpen, setLimitsOpen] = useState(false);
+    const [now, setNow] = useState<MetricsNow | null>(null);
     const ov = env.overview();
+    useEffect(() => {
+      let live = true;
+      const ask = () =>
+        void panelCall<MetricsNow & { ok?: boolean }>("sandbox_metrics", [], 0, "").then((r) => live && r?.ok !== false && setNow(r), () => undefined);
+      ask();
+      const stop = setVisibleInterval(ask, POLL_MS);
+      return () => {
+        live = false;
+        stop();
+      };
+    }, []);
     return (
       <Suspense fallback={<p className="sandbox-tab__muted" role="status">Loading…</p>}>
         <button type="button" className="sandbox-tab__back" aria-expanded={limitsOpen} disabled={!ov}
@@ -1104,8 +1154,8 @@ function buildPageMounts(env: ShellEnv): SandboxPageMount[] {
           <LimitsPopover info={{ os: ov.os, budgets: ov.budgets, idle_stop_minutes: 0 }} setBudget={panelSetBudget}
             onClose={() => setLimitsOpen(false)} />
         ) : null}
-        <StatsPane rows={env.rows().filter((r) => r.kind !== "sandbox")} os={ov?.os} metrics={panelMetrics} pods={panelPods}
-          onSelect={(id) => env.open(id, "stats")} />
+        <StatsPane rows={withMeters(env.rows().filter((r) => r.kind !== "sandbox"), now)} os={ov?.os} metrics={panelMetrics} pods={panelPods}
+          vmMemoryMb={now?.vm?.memory_mb ?? null} pcFreeMb={now?.pc?.free_mb ?? null} onSelect={(id) => env.open(id, "stats")} />
       </Suspense>
     );
   }

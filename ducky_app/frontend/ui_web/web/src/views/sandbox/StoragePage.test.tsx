@@ -91,6 +91,21 @@ it("shows host free space, VM disk and each store part, explaining shared layers
   expect(u.getByText(/not added to it/)).toBeTruthy();
 });
 
+it("a figure the backend never measured shows —, and a preview not measured yet says so", async () => {
+  const api = fakeApi(preview([item({ size_mb: 0, unique_mb: 0, last_used: 0 })], { measured_at: null, stale: true }));
+  // As `storage_usage_answer` sends it: unmeasured figures are 0 and named in `unknown`.
+  api.storage_usage.mockResolvedValue({ ok: true, generation: 1, usage: usage({ host_total_mb: 0, cache_mb: 0 }), unknown: ["host_total_mb", "cache_mb"] });
+  show(api);
+  const u = within(screen.getByRole("region", { name: "Disk usage" }));
+  expect(await u.findByText("50.0 GB")).toBeTruthy(); // free, with no "of 0 MB"
+  expect(u.getByText("Cache").nextElementSibling?.textContent).toBe("—");
+  const c = await cleanupRegion();
+  expect(await c.findByText(/Sizes are not measured yet/)).toBeTruthy();
+  expect(c.queryByText(/days ago/)).toBeNull();
+  expect(c.getByText(/size not measured/)).toBeTruthy();
+  expect(screen.queryByText(/of 0 MB|frees 0 MB/)).toBeNull();
+});
+
 it("overlapping layers: the total counts only what each image frees on its own", async () => {
   const a = item({ id: "img-a", kind: "image", label: "node:20", size_mb: 1000, unique_mb: 300 });
   const b = item({ id: "img-b", kind: "image", label: "node:22", size_mb: 1000, unique_mb: 400 });

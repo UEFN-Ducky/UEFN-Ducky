@@ -983,16 +983,22 @@ pub fn staging_dir() -> PathBuf {
 /// Free bytes on the disk that holds `path` (or its nearest existing folder). Unknown is
 /// `u64::MAX`: the copy's own error then stands.
 pub fn disk_free(path: &Path) -> u64 {
+    disk_space(path).0
+}
+
+/// Free and total bytes on the disk that holds `path` (or its nearest existing folder); each
+/// unknown one is `u64::MAX`.
+pub fn disk_space(path: &Path) -> (u64, u64) {
     let dir = path.ancestors().find(|p| p.is_dir()).unwrap_or(Path::new("."));
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
         let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
-        let mut free = 0u64;
-        // SAFETY: `wide` is NUL-terminated and outlives the call; the other outputs are optional.
-        let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
-        if ok != 0 { free } else { u64::MAX }
+        let (mut free, mut total) = (0u64, 0u64);
+        // SAFETY: `wide` is NUL-terminated and outlives the call; the last output is optional.
+        let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, std::ptr::null_mut()) };
+        if ok != 0 { (free, total) } else { (u64::MAX, u64::MAX) }
     }
     #[cfg(not(windows))]
     {
@@ -1002,9 +1008,16 @@ pub fn disk_free(path: &Path) -> u64 {
             .arg(dir)
             .output()
             .ok()
-            .and_then(|o| String::from_utf8_lossy(&o.stdout).lines().nth(1).and_then(|l| l.split_whitespace().nth(3)?.parse::<u64>().ok()))
-            .map_or(u64::MAX, |kb| kb * 1024)
+            .map_or((u64::MAX, u64::MAX), |o| df_space(&String::from_utf8_lossy(&o.stdout)))
     }
+}
+
+/// `df -Pk`'s second line: available and total 1024-byte blocks, as bytes (`u64::MAX` unread).
+#[cfg_attr(windows, allow(dead_code))]
+fn df_space(out: &str) -> (u64, u64) {
+    let cols: Vec<&str> = out.lines().nth(1).map(|l| l.split_whitespace().collect()).unwrap_or_default();
+    let kb = |i: usize| cols.get(i).and_then(|c| c.parse::<u64>().ok()).map_or(u64::MAX, |kb| kb * 1024);
+    (kb(3), kb(1))
 }
 
 /// What a `transfer` service job runs (the job runner already did the engine's start check).
@@ -1384,6 +1397,16 @@ mod tests {
         assert_eq!(split_ref("docker.io/library/App_X:1.0@sha256:ab"), ("app_x".into(), "1.0".into()));
         assert_eq!(split_ref("localhost:5000/x"), ("x".into(), "latest".into()));
         assert_eq!(split_ref("../..:"), ("imported".into(), "latest".into()));
+    }
+
+    #[test]
+    fn df_gives_free_and_total() {
+        let out = "Filesystem     1024-blocks      Used Available Capacity Mounted on\n/dev/sdc        1055762868 140000000 862000000      14% /\n";
+        assert_eq!(df_space(out), (862_000_000 * 1024, 1_055_762_868 * 1024));
+        assert_eq!(df_space(""), (u64::MAX, u64::MAX));
+        // This PC's own disk answers both, the total the larger.
+        let (free, total) = disk_space(&std::env::temp_dir());
+        assert!(total != u64::MAX && free <= total, "{free} {total}");
     }
 
     /// Scripted Podman: keeps images by name; `load` checks the stream as Podman would read it.

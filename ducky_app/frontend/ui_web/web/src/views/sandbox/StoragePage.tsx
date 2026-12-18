@@ -40,8 +40,8 @@ export interface CleanupPreview {
   /** Pass back to apply; a stale one is refused item by item. */
   preview_id: string;
   items: CleanupItem[];
-  /** Unix seconds the sizes were measured. */
-  measured_at: number;
+  /** Unix seconds the sizes were measured; null before the first measure. */
+  measured_at: number | null;
   /** True when sizes may be out of date (engine was busy or offline). */
   stale: boolean;
 }
@@ -63,7 +63,8 @@ export interface CleanupResult {
 
 /** sandbox_storage_preview / sandbox_storage_apply once Ducky-Backend serves them; tests pass fakes. */
 export interface StorageApi extends VolumesApi {
-  storage_usage(): Promise<SandboxReply<{ usage: StorageUsage }>>;
+  /** `unknown` names each usage figure never measured (sent as 0). */
+  storage_usage(): Promise<SandboxReply<{ usage: StorageUsage; unknown?: string[] }>>;
   storage_preview(): Promise<SandboxReply<{ preview: CleanupPreview }>>;
   /** Removes only the named preview items; the backend re-checks each one. */
   storage_apply(preview_id: string, ids: string[]): Promise<SandboxReply<{ result: CleanupResult }>>;
@@ -83,6 +84,7 @@ const KIND: Record<CleanupKind, string> = {
 };
 
 function age(t: number, now: number): string {
+  if (!(t > 0)) return "at an unknown time";
   const d = Math.round(Math.max(0, now - t) / 86400);
   return d < 1 ? "today" : `${d} days ago`;
 }
@@ -108,6 +110,13 @@ interface Props {
 
 export function StoragePage({ api, pollMs, now = () => Date.now() / 1000 }: Props) {
   const [usage, setUsage] = useState<StorageUsage | null>(null);
+  const [unknown, setUnknown] = useState<ReadonlySet<string>>(new Set());
+  const takeUsage = (u: { usage: StorageUsage; unknown?: string[] }) => {
+    setUsage(u.usage);
+    setUnknown(new Set(u.unknown ?? []));
+  };
+  /** A figure the backend never measured: "—", never "0 MB". */
+  const fig = (key: keyof StorageUsage) => (unknown.has(key) ? "—" : mb(Number(usage?.[key] ?? 0)));
   const [preview, setPreview] = useState<CleanupPreview | null>(null);
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [confirmed, setConfirmed] = useState(false);
@@ -118,7 +127,7 @@ export function StoragePage({ api, pollMs, now = () => Date.now() / 1000 }: Prop
 
   const load = useCallback(async () => {
     const [u, p] = await Promise.all([api.storage_usage(), api.storage_preview()]);
-    if (u.ok) setUsage(u.usage);
+    if (u.ok) takeUsage(u);
     else setMsg(u.error);
     if (p.ok) {
       setPreview(p.preview);
@@ -151,7 +160,7 @@ export function StoragePage({ api, pollMs, now = () => Date.now() / 1000 }: Prop
     setResult(r.result);
     setPicked(new Set());
     const u = await api.storage_usage();
-    if (u.ok) setUsage(u.usage);
+    if (u.ok) takeUsage(u);
   }
 
   const t = now();
@@ -177,7 +186,8 @@ export function StoragePage({ api, pollMs, now = () => Date.now() / 1000 }: Prop
             <dl className={styles.usage}>
               <dt>Free on this PC</dt>
               <dd>
-                {mb(usage.host_free_mb)} of {mb(usage.host_total_mb)}
+                {fig("host_free_mb")}
+                {unknown.has("host_total_mb") || !usage.host_total_mb ? "" : ` of ${mb(usage.host_total_mb)}`}
               </dd>
               {usage.vm_allocated_mb !== null && (
                 <>
@@ -186,15 +196,15 @@ export function StoragePage({ api, pollMs, now = () => Date.now() / 1000 }: Prop
                 </>
               )}
               <dt>Active data</dt>
-              <dd>{mb(usage.active_data_mb)}</dd>
+              <dd>{fig("active_data_mb")}</dd>
               <dt>Image layers</dt>
-              <dd>{mb(usage.image_layers_mb)}</dd>
+              <dd>{fig("image_layers_mb")}</dd>
               <dt>Cache</dt>
-              <dd>{mb(usage.cache_mb)}</dd>
+              <dd>{fig("cache_mb")}</dd>
               <dt>Backups</dt>
-              <dd>{mb(usage.backups_mb)}</dd>
+              <dd>{fig("backups_mb")}</dd>
             </dl>
-            {usage.shared_layers_mb > 0 && (
+            {usage.shared_layers_mb > 0 && !unknown.has("shared_layers_mb") && (
               <p className={styles.muted}>
                 {mb(usage.shared_layers_mb)} of image layers are shared between images and counted once.
               </p>
@@ -211,7 +221,7 @@ export function StoragePage({ api, pollMs, now = () => Date.now() / 1000 }: Prop
         <p className={styles.muted}>Volumes, your source files and backups are never offered here.</p>
         {preview?.stale && (
           <p className={styles.warn}>
-            Sizes measured {age(preview.measured_at, t)} may be out of date.{" "}
+            {preview.measured_at ? `Sizes measured ${age(preview.measured_at, t)} may be out of date.` : "Sizes are not measured yet."}{" "}
             <button type="button" onClick={() => void load()}>
               Measure again
             </button>
@@ -228,8 +238,9 @@ export function StoragePage({ api, pollMs, now = () => Date.now() / 1000 }: Prop
                     <input type="checkbox" checked={picked.has(i.id)} onChange={() => toggle(i.id)} /> {KIND[i.kind]}: {i.label}
                   </label>{" "}
                   <span className={styles.muted}>
-                    frees {mb(i.unique_mb)}
-                    {i.unique_mb < i.size_mb ? ` of ${mb(i.size_mb)} (rest shared)` : ""} · used {age(i.last_used, t)}
+                    {i.size_mb > 0 ? `frees ${mb(i.unique_mb)}` : "size not measured"}
+                    {i.size_mb > 0 && i.unique_mb < i.size_mb ? ` of ${mb(i.size_mb)} (rest shared)` : ""}
+                    {i.last_used > 0 ? ` · used ${age(i.last_used, t)}` : ""}
                   </span>
                 </li>
               ))}
@@ -258,7 +269,7 @@ export function StoragePage({ api, pollMs, now = () => Date.now() / 1000 }: Prop
                 disabled={chosen.length === 0 || preview?.stale}
                 onChange={(e) => setConfirmed(e.target.checked)}
               />{" "}
-              Remove {chosen.length} item{chosen.length === 1 ? "" : "s"}, about {mb(total)}
+              Remove {chosen.length} item{chosen.length === 1 ? "" : "s"}{total > 0 ? `, about ${mb(total)}` : ""}
             </label>
             <button type="button" disabled={!confirmed || busy || chosen.length === 0 || preview?.stale} onClick={() => void apply()}>
               Clean up

@@ -89,7 +89,9 @@ pub fn add_native_apps(out: &mut Value, running_apps: usize) {
 }
 
 /// The actions every row offers while the engine runs; a stopped one starts, deletes and inspects.
-const SUPPORTS_RUNNING: [&str; 10] = ["start", "stop", "restart", "delete", "preview", "terminal", "inspect", "backup", "restore", "transfer"];
+/// `pull` too: without it Run image said "This PC's container engine can't pull images" on an
+/// engine that had just pulled two.
+const SUPPORTS_RUNNING: [&str; 11] = ["start", "stop", "restart", "delete", "pull", "preview", "terminal", "inspect", "backup", "restore", "transfer"];
 const SUPPORTS_STOPPED: [&str; 3] = ["start", "delete", "inspect"];
 /// The panel is a local caller ([`super::panel`] refuses a remote one first): it may do all of it.
 const PERMISSIONS: [&str; 8] = ["view", "act", "settings", "terminal", "transfer", "backup", "restore", "recover"];
@@ -373,6 +375,7 @@ mod tests {
             assert!(answer.contains_key(*key), "the overview lacks `{key}`: {answer:?}");
         }
         assert!(answer["supports"].as_array().unwrap().iter().any(|a| a == "terminal"));
+        assert!(answer["supports"].as_array().unwrap().iter().any(|a| a == "pull"), "a running engine pulls");
         let stopped = contract("stopped", 0, "none", &[]);
         assert_eq!(stopped["supports"], json!(["start", "delete", "inspect"]), "a stopped engine still answers a list");
         assert_eq!(answer["budgets"][0], json!({"kind": "containers", "auto": true, "memory_mb": 4096, "cpus": 4}));

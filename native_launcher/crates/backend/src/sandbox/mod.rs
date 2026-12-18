@@ -1833,7 +1833,7 @@ const TAB_JOBS_KEPT: usize = 64;
 /// Run `work` as tab job `key` and answer `{ok, job}` at once. That job still running (a double
 /// click) is answered again, never run twice; a finished one runs again.
 fn tab_job(key: String, work: Box<dyn FnOnce() -> Value + Send>) -> Value {
-    let job = json!({"id": key, "state": "running"});
+    let job = json!({"id": key, "state": "running", "started": compose_preview::now_secs(), "ended": null});
     {
         let mut jobs = locked(&TAB_JOBS);
         if let Some((_, running)) = jobs.iter().find(|(id, job)| *id == key && job["state"] == "running") {
@@ -1851,6 +1851,7 @@ fn tab_job(key: String, work: Box<dyn FnOnce() -> Value + Send>) -> Value {
         let mut jobs = locked(&TAB_JOBS);
         if let Some((_, job)) = jobs.iter_mut().find(|(id, _)| *id == key) {
             job["state"] = json!(if out["ok"] == true { "done" } else { "failed" });
+            job["ended"] = json!(compose_preview::now_secs());
             job["error"] = out["error"].clone();
             job["result"] = out;
         }
@@ -1861,6 +1862,11 @@ fn tab_job(key: String, work: Box<dyn FnOnce() -> Value + Send>) -> Value {
 /// A tab job by its id (`sandbox_job`), or None for any other job id.
 pub(crate) fn tab_job_status(id: &str) -> Option<Value> {
     locked(&TAB_JOBS).iter().find(|(key, _)| key == id).map(|(_, job)| job.clone())
+}
+
+/// Every kept tab job, oldest first: the Activity page lists them with the journal's.
+pub(crate) fn tab_jobs_kept() -> Vec<Value> {
+    locked(&TAB_JOBS).iter().map(|(_, job)| job.clone()).collect()
 }
 
 fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory>, engine: Option<&dyn vm::Engine>, defer: Defer) -> Value {

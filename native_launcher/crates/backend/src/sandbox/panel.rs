@@ -493,7 +493,7 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
                     // `""`: the tab named no chat, so every chat's jobs.
                     let list = |chat: &str| if chat.is_empty() { ops.list_all() } else { ops.list(chat) };
                     match name {
-                        "sandbox_jobs" => jobs_answer(&args, &rows, &list),
+                        "sandbox_jobs" => jobs_answer_with(&args, &rows, &list, &crate::sandbox::tab_jobs_kept()),
                         // A backup settles in its own call and keeps no journal entry: its id finds its manifest.
                         // The tab's own Start / Stop / Restart run as tab jobs (`tab-…` ids).
                         "sandbox_job" if crate::sandbox::tab_job_status(&pick(&args, "job_id")).is_some() => {
@@ -577,12 +577,12 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
                         Some(disk) => storage::inventory(&disk, &cache, None),
                         None => storage::inventory(&CachedOnly, &cache, None),
                     };
-                    storage_usage_answer(inv, image_archive::disk_free(&data))
+                    storage_usage_answer(inv, image_archive::disk_space(&data))
                 };
                 match STORAGE_USAGE.answer(STORAGE_WAIT, measure) {
                     Some(fresh) => fresh,
                     // Still measuring: the figures last written to the cache, said to be old.
-                    None => stale(storage_usage_answer(storage::inventory(&CachedOnly, &storage::usage_cache_path(), None), image_archive::disk_free(&crate::app_data_dir()))),
+                    None => stale(storage_usage_answer(storage::inventory(&CachedOnly, &storage::usage_cache_path(), None), image_archive::disk_space(&crate::app_data_dir()))),
                 }
             })
             .await
@@ -1553,14 +1553,53 @@ fn no_job(args: &Fields) -> Value {
 }
 
 /// `sandbox_jobs(cursor, limit)`: `SandboxPage<SandboxJob>`, newest first.
+#[cfg(test)]
 fn jobs_answer(args: &Fields, rows: &[Row], list: JobList) -> Value {
-    let mut all: Vec<Job> = tab_jobs(args, list);
-    all.sort_by(|a, b| b.id.cmp(&a.id));
+    jobs_answer_with(args, rows, list, &[])
+}
+
+/// [`jobs_answer`] with the tab's own Start / Stop / Restart jobs (`tab_job`) first, newest
+/// first: they ran outside the journal, so Activity said "No jobs yet" after a stack Stop.
+fn jobs_answer_with(args: &Fields, rows: &[Row], list: JobList, tab: &[Value]) -> Value {
+    let chat = asking_chat(args);
+    let mut all: Vec<Value> = tab.iter().rev().filter_map(|job| tab_job_item(job, rows, &chat)).collect();
+    let mut journal: Vec<Job> = tab_jobs(args, list);
+    journal.sort_by(|a, b| b.id.cmp(&a.id));
+    all.extend(journal.iter().map(|job| page_job(job, rows)));
     let from = pick(args, "cursor").parse::<usize>().unwrap_or(0).min(all.len());
     let limit = args.get("limit").and_then(Value::as_u64).map_or(100, |l| l.clamp(1, 500) as usize);
     let to = (from + limit).min(all.len());
-    let items: Vec<Value> = all[from..to].iter().map(|job| page_job(job, rows)).collect();
-    json!({"ok": true, "items": items, "next_cursor": (to < all.len()).then(|| to.to_string())})
+    json!({"ok": true, "items": all[from..to].to_vec(), "next_cursor": (to < all.len()).then(|| to.to_string())})
+}
+
+/// One tab job (`tab-sandbox_action-<action>-<row id>-<generation>`) as `SandboxJob`; with an
+/// asking chat, only a job on one of its rows (a project row names its chat).
+fn tab_job_item(job: &Value, rows: &[Row], chat: &str) -> Option<Value> {
+    let id = job["id"].as_str()?;
+    let (action, rest) = id.strip_prefix("tab-sandbox_action-")?.split_once('-')?;
+    let target = rest.rsplit_once('-').map_or(rest, |(target, _)| target);
+    let owner = match target.strip_prefix("stack:") {
+        Some(stack) => stack.split_once('/').map(|(owner, _)| owner.to_string()),
+        None => rows.iter().find(|r| r.id == target).map(|r| r.owner_chat.clone()),
+    };
+    if !chat.is_empty() && owner.as_deref() != Some(chat) {
+        return None;
+    }
+    let resource = target.strip_prefix("stack:").and_then(|s| s.split_once('/')).map(|(_, project)| project.to_string())
+        .or_else(|| rows.iter().find(|r| r.id == target).map(|r| r.name.clone()))
+        .unwrap_or_else(|| target.to_string());
+    Some(json!({
+        "id": id,
+        "row_id": target,
+        "action": action,
+        "kind": format!("tab {action}"),
+        "resource": resource,
+        "state": job["state"],
+        "started": job["started"].as_u64().unwrap_or(0),
+        "ended": job["ended"],
+        "error": job["error"],
+        "lines": [],
+    }))
 }
 
 /// `sandbox_job(job_id)`: `{job}` (VolumesPage's `VolumeJob` reads the same fields).
@@ -2305,8 +2344,8 @@ const MIB: u64 = 1024 * 1024;
 /// `sandbox_storage_usage`: `StorageUsage` from the last measured inventory (`live` false
 /// when read from the cache) and this PC's free space. A figure never measured is 0 and
 /// named in `unknown`.
-fn storage_usage_answer(inv: Option<storage::Inventory>, host_free: u64) -> Value {
-    let mut unknown: Vec<&str> = vec!["host_total_mb"];
+fn storage_usage_answer(inv: Option<storage::Inventory>, (host_free, host_total): (u64, u64)) -> Value {
+    let mut unknown: Vec<&str> = Vec::new();
     let mut mb = |name: &'static str, bytes: Option<u64>| match bytes {
         Some(b) => b / MIB,
         None => {
@@ -2320,7 +2359,7 @@ fn storage_usage_answer(inv: Option<storage::Inventory>, host_free: u64) -> Valu
     let cache = get(|i| Some(i.build_cache? + i.artifacts?));
     let usage = json!({
         "host_free_mb": if host_free == u64::MAX { mb("host_free_mb", None) } else { host_free / MIB },
-        "host_total_mb": 0,
+        "host_total_mb": if host_total == u64::MAX { mb("host_total_mb", None) } else { host_total / MIB },
         "vm_allocated_mb": get(|i| i.usage.allocation).map(|b| b / MIB),
         "active_data_mb": mb("active_data_mb", get(|i| i.volumes)),
         "image_layers_mb": mb("image_layers_mb", layers),
@@ -3639,6 +3678,30 @@ mod tests {
         assert!(include_str!("panel.rs").contains("if chat.is_empty() { ops.list_all() } else { ops.list(chat) }"));
     }
 
+    #[test]
+    fn the_tabs_own_start_and_stop_are_listed_first() {
+        let rows = [container("web", "chat-a", "running"), container("api", "chat-b", "running")];
+        let web = &rows[0].id;
+        let tab = [
+            json!({"id": "tab-sandbox_action-stop-stack:chat-a/shop-7", "state": "done", "started": 100, "ended": 130, "error": null}),
+            json!({"id": format!("tab-sandbox_action-start-{web}-8"), "state": "running", "started": 140, "ended": null, "error": null}),
+            json!({"id": "tab-sandbox_action-restart-stack:chat-b/blog-9", "state": "failed", "started": 150, "ended": 160, "error": "no"}),
+        ];
+        let all = jobs_answer_with(&Fields::new(), &rows, &journal, &tab);
+        let items = all["items"].as_array().unwrap();
+        assert_eq!(items.len(), 8, "3 tab jobs and 5 journal jobs: {all}");
+        assert_eq!((&items[0]["action"], &items[0]["resource"], &items[0]["state"]), (&json!("restart"), &json!("blog"), &json!("failed")));
+        assert_eq!((&items[1]["action"], &items[1]["row_id"], &items[1]["started"]), (&json!("start"), &json!(web), &json!(140)));
+        assert_eq!((&items[2]["row_id"], &items[2]["resource"], &items[2]["ended"]), (&json!("stack:chat-a/shop"), &json!("shop"), &json!(130)));
+        assert_eq!(items[3]["id"], "9", "the journal follows");
+        // A chat sees only its own tab jobs.
+        let a = jobs_answer_with(&fields(&[("chat_id", json!("chat-a"))]), &rows, &journal, &tab);
+        let actions: Vec<&str> = a["items"].as_array().unwrap().iter().take(2).filter_map(|j| j["action"].as_str()).collect();
+        assert_eq!(actions, ["start", "stop"], "{a}");
+        // Anything that isn't a tab action's job is left out.
+        assert!(tab_job_item(&json!({"id": "tab-sandbox_image_remove--x-1"}), &rows, "").is_none());
+    }
+
     #[tokio::test]
     async fn a_remote_caller_cannot_cancel_a_job() {
         static RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -4053,15 +4116,19 @@ mod tests {
         std::fs::write(&cache, json!({"machine_allocation": 64 * MIB, "private_layers": 300 * MIB, "shared_layers": 100 * MIB, "volumes": 50 * MIB, "measured_at": 1.0}).to_string()).unwrap();
         // FakeDisk::items panics when asleep: the inventory must come from the cache.
         let inv = storage::inventory(&FakeDisk::with(false, &["a"]), &cache, None);
-        let out = storage_usage_answer(inv, 10 * 1024 * MIB);
+        let out = storage_usage_answer(inv, (10 * 1024 * MIB, 200 * 1024 * MIB));
         assert_eq!(out["live"], false, "{out}");
         assert_eq!(out["usage"]["image_layers_mb"], 400);
         assert_eq!(out["usage"]["shared_layers_mb"], 100);
         assert_eq!(out["usage"]["active_data_mb"], 50);
         assert_eq!(out["usage"]["host_free_mb"], 10 * 1024);
+        // The disk's real size: never "of 0 MB".
+        assert_eq!(out["usage"]["host_total_mb"], 200 * 1024);
+        assert!(!out["unknown"].as_array().unwrap().contains(&json!("host_total_mb")), "{out}");
         assert!(out["unknown"].as_array().unwrap().contains(&json!("cache_mb")), "never-measured figures are named: {out}");
         assert!(body_of("builtin").contains("storage::inventory(&CachedOnly,"), "production reads the cache only");
-        let none = storage_usage_answer(None, u64::MAX);
+        let none = storage_usage_answer(None, (u64::MAX, u64::MAX));
+        assert!(none["unknown"].as_array().unwrap().contains(&json!("host_total_mb")), "an unread disk is named: {none}");
         assert!(none["note"].is_string(), "{none}");
         let _ = std::fs::remove_dir_all(&dir);
     }

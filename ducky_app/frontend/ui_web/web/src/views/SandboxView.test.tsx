@@ -26,6 +26,7 @@ const api = vi.hoisted(() => ({
   sandbox_kube_action: vi.fn(async () => ({ ok: true })),
   sandbox_service_action: vi.fn(async () => ({ ok: true })),
   sandbox_processes: vi.fn(async () => ({ ok: true, items: [], next_cursor: null })),
+  sandbox_job: vi.fn(),
   plugin_call: vi.fn(),
 }));
 const confirm = vi.hoisted(() => vi.fn(async () => true));
@@ -53,7 +54,10 @@ import {
   kubeChats,
   makeInspectApi,
   NO_ROW_CHAT,
+  withMeters,
+  toActivityJob,
 } from "./SandboxView";
+import { totalsText } from "./sandbox/StatsPane";
 import ClustersPage, { NO_KUBE_CHAT, panelKubeApi } from "./sandbox/KubernetesPane";
 import { EMPTY_ROW_STATE } from "./sandbox/pageContract";
 import { NO_PROJECT_CHAT } from "./sandbox/ProjectList";
@@ -529,8 +533,13 @@ it("the transport maps page rows and commands to the backend", async () => {
   const transport = panelTransport({
     generation: () => 7, overview: () => null, rows: () => ROWS, open, openByName: vi.fn(), goTo: vi.fn(), reload: vi.fn(),
   });
-  const images = rowsForPage("images", [fixtureRow({ id: "img-1", kind: "image", name: "node:22", meter: { memory_mb: 0, cpu_percent: 0, at: 1, disk_mb: 180 } })]);
-  expect(images).toEqual([expect.objectContaining({ id: "img-1", name: "node:22", size_mb: 180 })]);
+  // As `sandbox_rows` sends an image (`overview::parse_images`): size and build time in `detail`, no meter.
+  const wireImage = { ...fixtureRow({ id: "img-1", kind: "image", name: "node:22" }), meter: undefined, detail: JSON.stringify({ size_mb: 180, created: 1_700_000_000, conv_id: "", own: false, names: ["node:22"] }) } as SandboxRow;
+  const images = rowsForPage("images", [wireImage, { ...wireImage, id: "img-2", detail: JSON.stringify({ size_mb: 0, created: 0 }) } as SandboxRow]);
+  expect(images).toEqual([
+    expect.objectContaining({ id: "img-1", name: "node:22", size_mb: 180, created: 1_700_000_000 }),
+    expect.objectContaining({ id: "img-2", size_mb: null, created: 0 }), // not measured: "—", never "0 MB"
+  ]);
   const projects = rowsForPage("stacks", ROWS) as Array<{ id: string; services?: { id: string }[] }>;
   expect(projects.find((p) => p.id === "stack-1")?.services?.map((s) => s.id)).toEqual(["svc-1"]);
 
@@ -920,4 +929,50 @@ it("compare sends the row's project", async () => {
   project = "shop-b";
   await recovery.compare("db", new AbortController().signal);
   expect(api.sandbox_change_compare).toHaveBeenLastCalledWith("shop-b", "db");
+});
+
+// ── R5: figures the tab showed wrong ──
+
+it("Use and limits: each row gets its meter from sandbox_metrics, so nothing reads CPU — · —", () => {
+  // As `sandbox_rows` sends them: no meter.
+  const rows = fromWire([wire("ctr-web", "shop-web-1", "running", { project: "shop", service: "web" }, "c1"), wire("ctr-api", "api", "running", {}, "c2")])
+    .map((r) => ({ ...r, meter: undefined }));
+  // As `metrics_answer` serialises `stats::Snapshot`: rows by meter name and chat, the VM, the PC.
+  const now = {
+    at_ms: 1_797_000_000_000,
+    rows: [
+      { name: "shop", kind: "stack", sandbox: "c1", cpu_percent: 12.5, memory_mb: 300 },
+      { name: "shop-web-1", kind: "container", sandbox: "c1", cpu_percent: 12.5, memory_mb: 300 },
+      { name: "api", kind: "container", sandbox: "c2", cpu_percent: 1, memory_mb: 80 },
+    ],
+    vm: { memory_mb: 1946 },
+    pc: { free_mb: 9421 },
+  };
+  const metered = withMeters(rows, now);
+  expect(metered.find((r) => r.id === "ctr-api")?.meter).toEqual({ memory_mb: 80, cpu_percent: 1, at: 1_797_000_000 });
+  expect(metered.find((r) => r.kind === "stack")?.meter?.memory_mb).toBe(300);
+  // The stack's container (listed as "web") gets its own container's figure.
+  expect(metered.find((r) => r.id === "ctr-web")).toMatchObject({ name: "web", meter: { memory_mb: 300, cpu_percent: 12.5 } });
+  expect(totalsText({ rows: metered, os: "windows", vmMemoryMb: now.vm.memory_mb, pcFreeMb: now.pc.free_mb })).toBe(
+    "Sandboxes: 380 MB, 14% CPU · Linux VM (shared with your own WSL) 1.9 GB · PC 9.2 GB free",
+  );
+  // A row the meter didn't measure keeps no meter ("—"), never a zero.
+  expect(withMeters(rows, null).every((r) => r.meter === undefined)).toBe(true);
+});
+
+it("Activity: a tab job the backend lists shows its action, times and outcome", () => {
+  const job = toActivityJob({ id: "tab-sandbox_action-stop-stack:c1/shop-7", row_id: "stack:c1/shop", action: "stop", state: "done", started: 100, ended: 130 } as never);
+  expect(job).toMatchObject({ kind: "stop", label: "stop", phase: "finished", outcome: "ok", startedAt: 100_000, endedAt: 130_000 });
+});
+
+it("a project Start from the Projects page follows its job and lists again when it ends", async () => {
+  const reload = vi.fn();
+  const transport = panelTransport({
+    generation: () => 7, overview: () => null, rows: () => fromWire(SHOP), open: vi.fn(), openByName: vi.fn(), goTo: vi.fn(), reload,
+  });
+  api.sandbox_action.mockResolvedValueOnce({ ok: true, generation: 7, job: { id: "tab-sandbox_action-start-stack:c1/shop-7", state: "running" } } as never);
+  api.sandbox_job.mockResolvedValueOnce({ ok: true, job: { id: "tab-sandbox_action-start-stack:c1/shop-7", state: "done", result: { ok: true } } });
+  await transport.run("stacks", "start", ["stack:c1/shop"], new AbortController().signal);
+  expect(api.sandbox_job).toHaveBeenCalledWith("tab-sandbox_action-start-stack:c1/shop-7");
+  expect(reload).toHaveBeenCalledTimes(1);
 });
