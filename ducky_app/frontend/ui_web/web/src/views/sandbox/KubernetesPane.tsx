@@ -147,11 +147,15 @@ function meterText(m: SandboxMeter | null | undefined): string {
 
 const POD_BAD = new Set(["failed", "crashloop"]);
 
-/** Panel methods not yet in PanelApi's type; the backend serves them under these names. */
+/** Panel methods not yet in PanelApi's type. Arguments bind by position, `chat_id` last
+ *  (`project=''`, `chat_id=''` / `action`, `args`, `generation`, `chat_id=''`). */
 interface KubePanelMethods {
-  sandbox_kube_overview?: (args: { project: string; chat_id: string }) => Promise<unknown>;
-  sandbox_kube_action?: KubeApi["action"];
+  sandbox_kube_overview?: (project: string, chatId: string) => Promise<unknown>;
+  sandbox_kube_action?: (action: KubeAction, args: KubeActionArgs & { chat_id: string }, generation: number, chatId: string) => Promise<unknown>;
 }
+
+/** Why the Clusters page has no cluster or actions: no chat owns what it would show. */
+export const NO_KUBE_CHAT = "Pick a row or open the Sandbox tab from a chat: a cluster belongs to one chat.";
 
 const disconnected = { ok: false as const, code: "disconnected" as const, error: "Ducky's backend is not answering" };
 
@@ -225,15 +229,20 @@ export function fromKubeWire(w: KubeWire): SandboxReply<{ overview: KubeOverview
 
 export function panelKubeApi(chatId = ""): KubeApi {
   const api = () => getApi() as unknown as KubePanelMethods | null;
+  const noChat = { ok: false as const, code: "invalid" as const, error: NO_KUBE_CHAT };
   return {
-    // ponytail: an object, so `chat_id` reaches the backend once the contract lists it.
     overview: async (project) => {
-      const r = await api()?.sandbox_kube_overview?.({ project: project ?? "", chat_id: chatId });
+      if (!chatId) return noChat;
+      const r = await api()?.sandbox_kube_overview?.(project ?? "", chatId);
       if (!r) return disconnected;
       const w = r as KubeWire & { overview?: KubeOverview };
       return w.overview ? (w as unknown as SandboxReply<{ overview: KubeOverview }>) : fromKubeWire(w);
     },
-    action: (a, args, g) => api()?.sandbox_kube_action?.(a, args, g) ?? Promise.resolve(disconnected),
+    action: async (a, args, g) => {
+      if (!chatId) return noChat;
+      const r = await api()?.sandbox_kube_action?.(a, { ...args, chat_id: chatId }, g, chatId);
+      return (r ?? disconnected) as SandboxReply<{ job?: SandboxJob; lines?: SandboxLogLine[] }>;
+    },
   };
 }
 
@@ -597,8 +606,25 @@ function RefusalNote({ r }: { r: Refusal }) {
   );
 }
 
-/** The "clusters" slot's page: the shell imports this lazily when the tab opens. */
-export default function ClustersPage({ narrow, captureFocus, chatId = "" }: SandboxPageProps & { chatId?: string }) {
+function ChatCluster({ chatId, narrow, captureFocus }: { chatId: string; narrow?: boolean; captureFocus?(): () => void }) {
   const api = useMemo(() => panelKubeApi(chatId), [chatId]);
   return <KubernetesPane api={api} narrow={narrow} captureFocus={captureFocus} />;
+}
+
+/** The "clusters" slot's page: the shell imports this lazily when the tab opens. One pane per chat:
+ *  the selected row's or the tab's chat, else each chat that has a cluster or Kubernetes rows. */
+export default function ClustersPage({ narrow, captureFocus, chatId = "", chatIds = [] }: SandboxPageProps & { chatId?: string; chatIds?: readonly string[] }) {
+  const chats = chatId ? [chatId] : [...new Set(chatIds.filter(Boolean))];
+  if (!chats.length) return <section className={styles.pane} aria-label="Kubernetes"><p className={styles.muted} role="status">{NO_KUBE_CHAT}</p></section>;
+  if (chats.length === 1) return <ChatCluster chatId={chats[0]} narrow={narrow} captureFocus={captureFocus} />;
+  return (
+    <>
+      {chats.map((c) => (
+        <section key={c} aria-label={`Chat ${c}`}>
+          <h4>Chat {c}</h4>
+          <ChatCluster chatId={c} narrow={narrow} captureFocus={captureFocus} />
+        </section>
+      ))}
+    </>
+  );
 }

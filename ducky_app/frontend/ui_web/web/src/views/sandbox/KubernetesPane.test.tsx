@@ -56,7 +56,8 @@ it("no cluster shows the Start state; a refusal or an unsupported PC says why", 
 it("the panel call names the chat and the project", async () => {
   panel.sandbox_kube_overview.mockResolvedValue(RUNNING);
   const r = await panelKubeApi("c1").overview("shop");
-  expect(panel.sandbox_kube_overview).toHaveBeenCalledWith({ project: "shop", chat_id: "c1" });
+  // By position, chat last: one object would bind whole to `project` and send no chat.
+  expect(panel.sandbox_kube_overview).toHaveBeenCalledWith("shop", "c1");
   expect(r.ok && r.overview.workloads[0].pods[0].containers?.length).toBe(2);
 });
 

@@ -485,12 +485,43 @@ export function makeComposeApi(chat: () => string): ComposeApi {
       return r;
     },
     services: async () => (await unwrap<{ services: ServiceState[] }>(panelCall("sandbox_compose_services"))).services,
+    // The project's chat goes last (`service`, `action`, `chat_id=''`): the backend refuses a change with no chat.
     async serviceAction(service, action) {
-      const r = await panelCall<ActionResult | SandboxRefusal>("sandbox_service_action", service, action);
+      const chatId = chat();
+      if (!chatId) throw noChat();
+      const r = await panelCall<ActionResult | SandboxRefusal>("sandbox_service_action", service, action, chatId);
       if (isRefusal(r)) throw new CallError(r);
       return r;
     },
   };
+}
+
+/** Why a row's processes aren't read: its chat isn't known. */
+export const NO_ROW_CHAT = "This row's chat isn't known, so Ducky can't read inside it from here.";
+
+/** Details' Inspect API for one row: `sandbox_processes` carries the row's chat last (`row_id`, `cursor=''`, `chat_id=''`). */
+export function makeInspectApi(chatId: string): InspectApi {
+  return {
+    ...inspectApi,
+    processes: (rowId, cursor) =>
+      chatId ? unwrap(panelCall("sandbox_processes", rowId, cursor ?? "", chatId)) : Promise.reject(new CallError({ error: NO_ROW_CHAT })),
+  };
+}
+
+/** Chats with a cluster or Kubernetes rows: a cluster row, or a container of a pod or a cluster. */
+export function kubeChats(rows: readonly SandboxRow[]): string[] {
+  const kube = (r: SandboxRow) => {
+    if (r.kind === "cluster") return true;
+    const raw = (r as { detail?: unknown }).detail;
+    if (typeof raw !== "string") return false;
+    try {
+      const d = JSON.parse(raw) as WireDetail | null;
+      return !!(d?.pod || d?.cluster);
+    } catch {
+      return false;
+    }
+  };
+  return [...new Set(rows.filter(kube).map((r) => r.conv_id ?? "").filter(Boolean))];
 }
 
 const inspectApi: InspectApi = {
@@ -1102,11 +1133,11 @@ function buildPageMounts(env: ShellEnv): SandboxPageMount[] {
       props: (ctx) => ctx,
     }),
     definePage<SandboxPageProps>({ id: "networks", title: "Networks", load: () => import("./sandbox/NetworksPage"), props: (ctx) => ctx }),
-    definePage<SandboxPageProps & { chatId?: string }>({
+    definePage<SandboxPageProps & { chatId?: string; chatIds?: readonly string[] }>({
       id: "clusters",
       title: "Clusters",
       load: async () => ({ default: laterOr(["cluster", "kube"], (await import("./sandbox/KubernetesPane")).default) }),
-      props: (ctx) => ({ ...ctx, chatId: env.chatId() }),
+      props: (ctx) => ({ ...ctx, chatId: env.chatId(), chatIds: kubeChats(env.rows()) }),
     }),
     definePage<SandboxPageProps>({ id: "budgets", title: "Use and limits", load: async () => ({ default: BudgetsPage }), props: (ctx) => ctx }),
     definePage<BuildsPageProps>({
@@ -1138,6 +1169,8 @@ function PaneDetail({ target, tab, wall, tick, services }: {
   services: readonly SandboxRow[];
 }) {
   const row = target.kind === "row" ? target.row : target.group.sandbox;
+  const rowChat = row?.conv_id ?? "";
+  const inspect = useMemo(() => makeInspectApi(rowChat), [rowChat]);
   if (!row) return <DefaultDetail target={target} tab={tab} />;
   const name = row.name;
   let body: ReactNode;
@@ -1151,7 +1184,7 @@ function PaneDetail({ target, tab, wall, tick, services }: {
   } else if (tab === "stats") {
     body = <StatsPage row={row} services={services} metrics={panelMetrics} pods={panelPods} tick={tick} />;
   } else {
-    body = <DetailsPane row={row} fetchRules={panelRules} inspect={row.kind === "container" ? inspectApi : undefined} />;
+    body = <DetailsPane row={row} fetchRules={panelRules} inspect={row.kind === "container" ? inspect : undefined} />;
   }
   return (
     <PageBoundary name={`${name}'s ${tab}`}>

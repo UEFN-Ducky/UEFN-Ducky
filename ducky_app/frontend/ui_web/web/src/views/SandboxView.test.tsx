@@ -22,6 +22,10 @@ const api = vi.hoisted(() => ({
   sandbox_compose_services: vi.fn(async () => ({ ok: true, services: [] })),
   sandbox_os_get: vi.fn(),
   sandbox_os_set: vi.fn(),
+  sandbox_kube_overview: vi.fn(async () => ({ ok: true, state: "none", cluster: null, workloads: [] })),
+  sandbox_kube_action: vi.fn(async () => ({ ok: true })),
+  sandbox_service_action: vi.fn(async () => ({ ok: true })),
+  sandbox_processes: vi.fn(async () => ({ ok: true, items: [], next_cursor: null })),
   plugin_call: vi.fn(),
 }));
 const confirm = vi.hoisted(() => vi.fn(async () => true));
@@ -46,7 +50,12 @@ import {
   fromWire,
   rollUpHealth,
   containersCounted,
+  kubeChats,
+  makeInspectApi,
+  NO_ROW_CHAT,
 } from "./SandboxView";
+import ClustersPage, { NO_KUBE_CHAT, panelKubeApi } from "./sandbox/KubernetesPane";
+import { EMPTY_ROW_STATE } from "./sandbox/pageContract";
 import { NO_PROJECT_CHAT } from "./sandbox/ProjectList";
 import { vmStateText } from "./sandbox/EngineBar";
 import { clock } from "./sandbox/ActivityPane";
@@ -839,6 +848,68 @@ it("the engine bar counts containers only once they are listed", () => {
 it("a job time that is not a number shows no time instead of throwing", () => {
   expect(clock(Number.NaN)).toBe("");
   expect(clock(0)).toBe("00:00:00");
+});
+
+// ── Each call carries the chat that owns its row, project or cluster, last (`chat_id=''`) ──
+
+it("cluster calls carry the cluster's chat; no chat sends nothing", async () => {
+  api.sandbox_kube_overview.mockClear();
+  api.sandbox_kube_action.mockClear();
+  const kube = panelKubeApi("c1");
+  await kube.overview();
+  await kube.action("cluster_start", { target: "k1" }, 3);
+  expect(api.sandbox_kube_overview.mock.calls).toEqual([["", "c1"]]);
+  expect(api.sandbox_kube_action.mock.calls).toEqual([["cluster_start", { target: "k1", chat_id: "c1" }, 3, "c1"]]);
+  const none = panelKubeApi("");
+  expect(await none.overview()).toMatchObject({ ok: false, error: NO_KUBE_CHAT });
+  expect(await none.action("cluster_start", {}, 3)).toMatchObject({ ok: false, error: NO_KUBE_CHAT });
+  expect(api.sandbox_kube_overview).toHaveBeenCalledTimes(1);
+  expect(api.sandbox_kube_action).toHaveBeenCalledTimes(1);
+});
+
+const clustersProps = { id: "clusters" as const, rows: [], load: "ready" as const, rowState: EMPTY_ROW_STATE, onSelect: () => {}, commands: [],
+  runCommand: async () => {}, narrow: false, captureFocus: () => () => {} };
+
+it("two chats with clusters make two overview calls; the selected chat makes one; none says why", async () => {
+  api.sandbox_kube_overview.mockClear();
+  render(<ClustersPage {...clustersProps} chatIds={["c1", "c2", "c1", ""]} />);
+  await waitFor(() => expect(api.sandbox_kube_overview.mock.calls).toEqual([["", "c1"], ["", "c2"]]));
+  cleanup();
+  api.sandbox_kube_overview.mockClear();
+  render(<ClustersPage {...clustersProps} chatId="c2" chatIds={["c1", "c2"]} />);
+  await waitFor(() => expect(api.sandbox_kube_overview.mock.calls).toEqual([["", "c2"]]));
+  cleanup();
+  api.sandbox_kube_overview.mockClear();
+  render(<ClustersPage {...clustersProps} chatIds={[]} />);
+  expect(screen.getByRole("status").textContent).toBe(NO_KUBE_CHAT);
+  expect(api.sandbox_kube_overview).not.toHaveBeenCalled();
+});
+
+it("the chats with Kubernetes are those with a cluster row or a pod's or cluster's container", () => {
+  const rows = fromWire([
+    { ...fixtureRow({ id: "k1", kind: "cluster", name: "dev", conv_id: "c1" }) },
+    wire("pod-web", "web-pod", "running", { pod: "web" }, "c2"),
+    wire("plain", "redis-1", "running", { image: "redis:7" }, "c3"),
+    wire("orphan", "node", "running", { cluster: "x" }, ""),
+  ]);
+  expect(kubeChats(rows)).toEqual(["c1", "c2"]);
+});
+
+it("a service action carries the project's chat; Restart sends restart; no chat sends nothing", async () => {
+  api.sandbox_service_action.mockClear();
+  await makeComposeApi(() => "c1").serviceAction("web", "restart");
+  expect(api.sandbox_service_action.mock.calls).toEqual([["web", "restart", "c1"]]);
+  await expect(makeComposeApi(() => "").serviceAction("web", "stop")).rejects.toThrow(NO_CHAT_FOR_COMPOSE);
+  expect(api.sandbox_service_action).toHaveBeenCalledTimes(1);
+});
+
+it("Details reads a row's processes with its chat; no chat reads nothing", async () => {
+  api.sandbox_processes.mockClear();
+  const signal = new AbortController().signal;
+  await makeInspectApi("c1").processes("ctr-web", "", signal);
+  expect(api.sandbox_processes.mock.calls).toEqual([["ctr-web", "", "c1"]]);
+  await expect(makeInspectApi("").processes("ctr-web", "", signal)).rejects.toThrow(NO_ROW_CHAT);
+  expect(api.sandbox_processes).toHaveBeenCalledTimes(1);
 });
 
 it("compare sends the row's project", async () => {
