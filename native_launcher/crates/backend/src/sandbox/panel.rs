@@ -1804,10 +1804,11 @@ fn cancel_build(args: &Fields, rows: &[Row], history: BuildHistory, cancel: Opti
 
 use crate::sandbox::vm::networks::{self, Member};
 
-/// The tab's row `generation`: the newest inventory listing the rows came from.
-// ponytail: the highest snapshot revision; per-row generations if the page ever sends them.
+/// The tab's row `generation`: the number `sandbox_rows` answered (`rows::generation`, the
+/// newest change to the rows). The snapshots' revision moved on every listing, so a
+/// network join or clear was refused as stale while stacks ran.
 fn rows_generation(inv: Option<&Inventory>) -> u64 {
-    inv.map(|inv| inv.snapshots().iter().map(|s| s.revision).max().unwrap_or(0)).unwrap_or(0)
+    crate::sandbox::rows::generation(inv)
 }
 
 fn stale_rows() -> Value {
@@ -4503,6 +4504,23 @@ mod tests {
         // No engine on this PC: the same empty state.
         let none = recovery_answer(&vm::orphans_with(None, &vm::RecoveryBook::default(), 100, 200));
         assert_eq!(none["recovery"]["needed"], false, "{none}");
+    }
+
+    #[test]
+    fn a_network_or_clear_click_checks_the_number_the_rows_page_answered() {
+        let (inv, _, _) = crate::sandbox::inventory::tests::setup(crate::sandbox::vm::EngineState::Ready, 1);
+        let _watch = inv.watch();
+        inv.tick();
+        let shown = crate::sandbox::rows::rows(&inv, "", 0, "")["generation"].as_u64().expect("the rows answer their generation");
+        // Listings that find the same rows (the timer's, a read's) leave the tab's number current:
+        // running stacks refreshed the rows all the time, and every join was refused as stale.
+        for _ in 0..3 {
+            inv.invalidate(None);
+            for kind in inv.kinds() {
+                inv.refresh(&kind);
+            }
+        }
+        assert_eq!(rows_generation(Some(&inv)), shown);
     }
 
     #[test]

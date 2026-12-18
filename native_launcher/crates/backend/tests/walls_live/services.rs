@@ -572,9 +572,25 @@ impl Sandbox {
     }
 
     /// The tab's join or leave of the shared network `network` for this chat's stack `stack`.
+    /// The tab names the compose project (`[network, project]`): the stack row's own name
+    /// (`ducky-<hash>-<stack>`), never the stack's short name.
+    #[track_caller]
     pub fn network(&self, join: bool, network: &str, stack: &str) -> Reply {
+        // The stack row's id is `stack:<chat>/<project>`.
+        let mine = format!("stack:{}/", self.chat.conv);
+        let id = row_where(self, &format!("{stack}'s stack row"), stack, |r| r["id"].as_str().is_some_and(|id| id.starts_with(&mine)));
+        let project = id[mine.len()..].to_string();
         let method = if join { "sandbox_network_join" } else { "sandbox_network_leave" };
-        self.panel(method, json!({"row_ids": [network, stack], "generation": self.generation(), "conv_id": self.chat.conv}), CALL)
+        // Running stacks keep the rows moving: a listing between the read and the click is
+        // `stale_generation`, whose fix is look again and retry, as a person would.
+        for _ in 0..5 {
+            let reply = self.panel(method, json!({"row_ids": [network, project], "generation": self.generation()}), CALL);
+            if reply.value["code"] != "stale_generation" {
+                return reply;
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        self.panel(method, json!({"row_ids": [network, project], "generation": self.generation()}), CALL)
     }
 
     /// The tab's Stop on one row.
@@ -1175,7 +1191,7 @@ fn files_stacks_come_up_and_talk() {
         Some(ip) => assert!(!answers(SocketAddr::new(ip, port)), "the published port answers on the LAN address {ip}"),
         None => eprintln!("walls-live: this PC has no LAN address; the LAN half did not run"),
     }
-    wait_until("web's log line", READY, || sb.call("sandbox_stack_logs", json!({"name": stack, "service": "web"}), CALL).ok().text.contains("WEB_REACHED_API").then_some(()));
+    wait_until("web's log line", READY, || stack_logs(&sb, &stack, "web").contains("WEB_REACHED_API").then_some(()));
 
     sb.call("sandbox_stack_down", json!({"name": stack}), UP).ok();
     wait_until("the published port to close", GONE, || (!answers(local(port))).then_some(()));
@@ -1289,6 +1305,14 @@ fn make_dir_link(target: &Path, link: &Path) -> io::Result<()> {
     std::os::unix::fs::symlink(target, link)
 }
 
+/// A stack service's log as text: the answer's `logs` field. The reply's own text is the JSON,
+/// where the log's newlines are escaped and its lines can't be counted.
+#[track_caller]
+fn stack_logs(sb: &Sandbox, stack: &str, service: &str) -> String {
+    let reply = sb.call("sandbox_stack_logs", json!({"name": stack, "service": service, "lines": 5000}), CALL).ok();
+    reply.value["logs"].as_str().unwrap_or_else(|| panic!("sandbox_stack_logs gave no logs: {}", reply.text)).to_string()
+}
+
 /// Every row the tab lists, as `kind id name`.
 fn row_keys(sb: &Sandbox) -> BTreeSet<String> {
     sb.rows("").iter().filter(|r| r["id"].is_string()).map(|r| format!("{} {} {}", kind_of(r), r["id"].as_str().unwrap_or_default(), name_of(r))).collect()
@@ -1308,12 +1332,12 @@ fn files_stacks_stay_apart_until_joined() {
 
     // The last probe line, once there are at least `after` of them.
     let probes = |after: usize| -> Option<(usize, String)> {
-        let text = b.call("sandbox_stack_logs", json!({"name": stack_b, "service": "probe"}), CALL).ok().text;
+        let text = stack_logs(&b, &stack_b, "probe");
         let lines: Vec<&str> = text.lines().filter(|l| l.contains("PROBE_")).collect();
         (lines.len() > after).then(|| (lines.len(), lines.last().unwrap().to_string()))
     };
     let (seen, _) = wait_until("three probes", READY, || probes(2));
-    let text = b.call("sandbox_stack_logs", json!({"name": stack_b, "service": "probe"}), CALL).ok().text;
+    let text = stack_logs(&b, &stack_b, "probe");
     assert!(!text.contains("PROBE_OK"), "B reached A's api before joining");
 
     let net = "team-dev";
