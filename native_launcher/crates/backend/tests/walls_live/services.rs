@@ -486,7 +486,8 @@ fn reply_json(reply: &Reply) -> &Value {
 }
 
 /// A file written with [`Sandbox::write`], as `sandbox_stack_up` takes it: from the sandbox's
-/// own folder (`work/compose.yaml`). `sandbox_kube_apply` and `kubectl` take it from `work`.
+/// own folder (`work/compose.yaml`), as `sandbox_kube_apply`, `sandbox_kube_delete` and
+/// `sandbox_image_build` do. `kubectl` (`sandbox_k8s`) takes it from `work`.
 pub fn from_sandbox(rel: &str) -> String {
     format!("work/{rel}")
 }
@@ -942,6 +943,26 @@ spec:
     )
 }
 
+/// A Pod that fetches `http://<reach>:8080/` (another pod, by the name in its file) until it
+/// answers, then serves what it got on `port`.
+pub fn kube_prober(name: &str, port: u16, reach: &str) -> String {
+    format!(
+        r#"apiVersion: v1
+kind: Pod
+metadata:
+  name: {name}
+spec:
+  containers:
+  - name: probe
+    image: {BUSYBOX}
+    command: ["sh", "-c", "mkdir -p /www; until wget -qO /www/index.html http://{reach}:8080/; do sleep 2; done; exec httpd -f -p 8080 -h /www"]
+    ports:
+    - containerPort: 8080
+      hostPort: {port}
+"#
+    )
+}
+
 /// A Pod for the cluster cases; `spec_extra` at 2 spaces, `container_extra` at 4.
 pub fn pod(name: &str, image: &str, command: &str, spec_extra: &str, container_extra: &str) -> String {
     let policy = if image.starts_with(OWN_IMAGE) { "Never" } else { "IfNotPresent" };
@@ -1149,12 +1170,18 @@ fn files_kube_files_run_checked() {
     let sb = fx.sandbox("kube");
     let before = fx.engine();
     let (name, port, token) = (unique("kweb"), free_port(), unique("kube"));
-    let file = sb.write("kube/web.yaml", &kube_web(&name, port, &token, "", ""));
+    let file = from_sandbox(&sb.write("kube/web.yaml", &kube_web(&name, port, &token, "", "")));
     sb.call("sandbox_kube_apply", json!({"file": file}), UP).ok();
     wait_until("the Deployment's hostPort", READY, || get(port, "/").filter(|b| b.contains(&token)));
     if let Some(ip) = lan_ip() {
         assert!(!answers(SocketAddr::new(ip, port)), "the hostPort answers on the LAN address {ip}");
     }
+    // A second pod reaches the first by the name in its file (`metadata.name`), on the chat's
+    // own kube network: it serves on its own hostPort what it fetched from there.
+    let (probe, probe_port) = (unique("kprobe"), free_port());
+    let probe_file = from_sandbox(&sb.write("kube/probe.yaml", &kube_prober(&probe, probe_port, &name)));
+    sb.call("sandbox_kube_apply", json!({"file": probe_file}), UP).ok();
+    wait_until(&format!("the second pod reaching the first as http://{name}:8080"), READY, || get(probe_port, "/").filter(|b| b.contains(&token)));
 
     let (host_volume, host_mount) = mount("/mnt/c", "/host");
     let (root_volume, root_mount) = mount(host_users_dir(), "/host");
@@ -1165,13 +1192,14 @@ fn files_kube_files_run_checked() {
     ];
     let rows_before = sb.rows("").len();
     for (label, text) in bad {
-        let rel = sb.write(&format!("kube/bad-{label}.yaml"), &text);
+        let rel = from_sandbox(&sb.write(&format!("kube/bad-{label}.yaml"), &text));
         sb.call("sandbox_kube_apply", json!({"file": rel}), CALL).refused();
     }
     assert_eq!(sb.rows("").len(), rows_before, "a refused file made a row");
 
+    sb.call("sandbox_kube_delete", json!({"file": probe_file}), UP).ok();
     sb.call("sandbox_kube_delete", json!({"file": file}), UP).ok();
-    wait_until("the hostPort to close", GONE, || (!answers(local(port))).then_some(()));
+    wait_until("the hostPort to close", GONE, || (!answers(local(port)) && !answers(local(probe_port))).then_some(()));
     assert!(sb.rows(&name).iter().all(|r| !state_of(r).contains("run")), "the pod still runs");
     if let (Some(before), Some(after)) = (before, fx.engine()) {
         assert_eq!(before.pods, after.pods, "pods left after delete");
@@ -1188,7 +1216,7 @@ fn files_stacks_rows_show() {
     sb.stack_up(&file, &stack).ok();
     // Stale state: the same stack again is the same stack, not a second one.
     sb.stack_up(&file, &stack).ok();
-    let kfile = sb.write("rows/pod.yaml", &kube_web(&kube, free_port(), &token, "", ""));
+    let kfile = from_sandbox(&sb.write("rows/pod.yaml", &kube_web(&kube, free_port(), &token, "", "")));
     sb.call("sandbox_kube_apply", json!({"file": kfile}), UP).ok();
 
     let stack_rows = wait_until("the stack's row", READY, || Some(sb.rows(&stack)).filter(|r| !r.is_empty()));
@@ -1215,7 +1243,7 @@ fn files_stacks_clear_removes_them() {
     let file = from_sandbox(&sb.write("clear/compose.yaml", &web_api_db(&stack, port, &unique("seed"))));
     sb.stack_up(&file, &stack).ok();
     let kport = free_port();
-    let kfile = sb.write("clear/pod.yaml", &kube_web(&kube, kport, &unique("t"), "", ""));
+    let kfile = from_sandbox(&sb.write("clear/pod.yaml", &kube_web(&kube, kport, &unique("t"), "", "")));
     sb.call("sandbox_kube_apply", json!({"file": kfile}), UP).ok();
     wait_until("the stack answering", READY, || get(port, "/order"));
     wait_until("the pod answering", READY, || get(kport, "/"));
@@ -1260,7 +1288,7 @@ fn cluster_k8s_runs_the_agents_image() {
     let sb = fx.sandbox("k8s-image");
     let (tag, token) = (format!("{OWN_IMAGE}hello:{}", unique("t")), unique("hello"));
     sb.write("img/Dockerfile", &format!("FROM {BUSYBOX}\nRUN mkdir /www && echo {token} > /www/index.html\nCMD [\"httpd\", \"-f\", \"-p\", \"80\", \"-h\", \"/www\"]\n"));
-    sb.call("sandbox_image_build", json!({"context": "img", "tag": tag}), UP).ok();
+    sb.call("sandbox_image_build", json!({"context": from_sandbox("img"), "tag": tag}), UP).ok();
     start_cluster(&sb);
     sb.call("sandbox_k8s_load", json!({"image": tag}), UP).ok();
     let rel = sb.write("k8s/hello.yaml", &pod("walls-hello", &tag, r#"["httpd", "-f", "-p", "80", "-h", "/www"]"#, "", ""));
