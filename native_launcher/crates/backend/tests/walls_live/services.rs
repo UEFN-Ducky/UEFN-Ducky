@@ -587,6 +587,26 @@ impl Sandbox {
         self.panel("sandbox_action", json!([row_id, action, self.generation()]), UP)
     }
 
+    /// [`Self::act`], then its job to its end ([`Self::wait_job`]): the next button never races a
+    /// job still running (a restart's start brought web back after a stop sent meanwhile).
+    #[track_caller]
+    pub fn act_done(&self, row_id: &str, action: &str) {
+        let reply = self.act(row_id, action).done();
+        self.wait_job(&reply, &format!("{action} on {row_id}"));
+    }
+
+    /// The job an answer started (`job.id`), read from `sandbox_jobs` until it ends; it must end
+    /// `done`, else the case fails with the job's own words. An answer with no job: nothing to wait.
+    #[track_caller]
+    pub fn wait_job(&self, reply: &Reply, what: &str) {
+        let Some(id) = reply.value["job"]["id"].as_str().map(String::from) else { return };
+        let ended = wait_until(&format!("{what}: job {id} ending"), UP, || {
+            let jobs = self.panel("sandbox_jobs", json!(["", 100]), CALL).done().value["items"].as_array().cloned().unwrap_or_default();
+            jobs.into_iter().find(|j| j["id"] == id.as_str()).filter(|j| !matches!(j["state"].as_str(), Some("running" | "queued" | "pending")))
+        });
+        assert_eq!(ended["state"], "done", "{what}: job {id} did not end done: {ended}");
+    }
+
     /// The Compose page's new project: a preview of `file`, then apply with that preview's token.
     pub fn compose_apply(&self, file: &str) -> Reply {
         let conv = &self.chat.conv;
@@ -948,10 +968,11 @@ fn host_users_dir() -> &'static str {
     }
 }
 
-/// The physical name of `stack`'s `orders` volume: compose's own default, the only name the
-/// product allows (`stack_check`: only Ducky assigns physical names).
-pub fn orders_volume(stack: &str) -> String {
-    format!("{stack}_orders")
+/// The engine name of `chat`'s `stack`'s `orders` volume: Ducky assigns every physical name,
+/// `ducky-vol-<chat>.<stack>.orders` (`sandbox::volumes::engine_name`).
+pub fn orders_volume(chat: &str, stack: &str) -> String {
+    let chat: String = chat.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' }).collect();
+    format!("ducky-vol-{chat}.{stack}.orders")
 }
 
 /// web -> api -> db, a named volume holding order 42, `web` published on `port`.
@@ -1142,7 +1163,7 @@ fn files_stacks_come_up_and_talk() {
     let Some(mut fx) = Fixture::start_containers("stacks-talk") else { return };
     let sb = fx.sandbox("talk");
     let (stack, port, seed) = (unique("talk"), free_port(), unique("seed"));
-    let volume = orders_volume(&stack);
+    let volume = orders_volume(&sb.chat.conv, &stack);
     let file = from_sandbox(&sb.write("talk/compose.yaml", &web_api_db(&stack, port, &seed)));
     sb.stack_up(&file, &stack).ok();
 
@@ -1391,7 +1412,7 @@ fn files_stacks_clear_removes_them() {
     let sb = fx.sandbox("clear");
     let before = fx.engine();
     let (stack, kube, port) = (unique("clear"), unique("clearpod"), free_port());
-    let volume = orders_volume(&stack);
+    let volume = orders_volume(&sb.chat.conv, &stack);
     let file = from_sandbox(&sb.write("clear/compose.yaml", &web_api_db(&stack, port, &unique("seed"))));
     sb.stack_up(&file, &stack).ok();
     let kport = free_port();
@@ -1402,9 +1423,17 @@ fn files_stacks_clear_removes_them() {
 
     sb.call("sandbox_clear", json!({}), Duration::from_secs(300)).ok();
     wait_until("the ports to close", GONE, || (!answers(local(port)) && !answers(local(kport))).then_some(()));
-    let sb = fx.sandbox("clear-after");
-    assert!(sb.rows(&stack).iter().chain(sb.rows(&kube).iter()).all(|r| !state_of(r).contains("run")), "a cleared stack or pod still runs");
-    assert!(!sb.rows(&volume).is_empty(), "the retained volume {volume} is no longer tracked");
+    let other = fx.sandbox("clear-after");
+    assert!(other.rows(&stack).iter().chain(other.rows(&kube).iter()).all(|r| !state_of(r).contains("run")), "a cleared stack or pod still runs");
+    // The Volumes page, as the tab reads it: the kept volume is still there, owned by its chat
+    // only, though that chat has no rows left.
+    let page = sb.panel("sandbox_volumes", json!({}), CALL).ok().value["volumes"].as_array().cloned().unwrap_or_default();
+    let kept: Vec<&Value> = page.iter().filter(|v| v["id"] == volume.as_str()).collect();
+    assert!(
+        kept.len() == 1 && kept[0]["owner"]["conv_id"] == sb.chat.conv.as_str() && kept[0]["retained"] == true,
+        "the retained volume {volume} is no longer tracked for its chat: {page:?}"
+    );
+    assert!(page.iter().all(|v| v["id"] != volume.as_str() || v["owner"]["conv_id"] != other.chat.conv.as_str()), "another chat owns {volume}");
     if let (Some(before), Some(after)) = (before, fx.engine()) {
         assert_eq!(before.containers, after.containers, "disposable containers left");
         assert_eq!(before.pods, after.pods, "disposable pods left");
@@ -1431,23 +1460,23 @@ fn files_stacks_row_actions_start_restart_delete() {
 
     // One service's row: that service's own compose job.
     let web = row_where(&sb, "web's row", &stack, |r| !kind_of(r).contains("stack") && !kind_of(r).contains("volume") && name_of(r).contains("web"));
-    sb.act(&web, "stop").done();
+    sb.act_done(&web, "stop");
     down("web stopped from its row");
-    sb.act(&web, "start").done();
+    sb.act_done(&web, "start");
     up("web started from its row");
-    sb.act(&web, "restart").done();
+    sb.act_done(&web, "restart");
     up("web after a restart from its row");
 
     // The whole stack's row.
     let whole = row_where(&sb, "the stack's row", &stack, |r| kind_of(r).contains("stack"));
     assert!(whole.starts_with("stack:"), "the stack's row id is not stack:<chat>/<project>: {whole}");
-    sb.act(&whole, "stop").done();
+    sb.act_done(&whole, "stop");
     down("the stack stopped from its row");
-    sb.act(&whole, "start").done();
+    sb.act_done(&whole, "start");
     up("the stack started from its row");
-    sb.act(&whole, "restart").done();
+    sb.act_done(&whole, "restart");
     up("the stack after a restart from its row");
-    sb.act(&whole, "delete").done();
+    sb.act_done(&whole, "delete");
     down("the stack deleted from its row");
     wait_until("the stack's rows gone", GONE, || rows_gone(&sb, &stack).then_some(()));
     no_container(&fx, &stack);
@@ -1519,10 +1548,12 @@ fn files_stacks_run_image_create_then_start() {
     let (name, port, token) = (unique("made"), free_port(), unique("made"));
     let serve = format!("mkdir -p /www; echo {token} > /www/index.html; exec httpd -f -p 80 -h /www");
     let spec = json!({"name": name, "image": BUSYBOX, "command": ["sh", "-c", serve], "ports": [{"guest_port": 80, "host_port": port}], "chat_id": conv});
-    sb.panel("sandbox_container_create", json!([spec, sb.generation()]), UP).done();
+    let made = sb.panel("sandbox_container_create", json!([spec, sb.generation()]), UP).done();
+    // A VM wake and a pull take minutes: the create's job, then its row.
+    sb.wait_job(&made, "the create");
     // The Run image page reads the new row back as kind `container`.
     let id = row_where(&sb, "the created row", &name, |r| kind_of(r) == "container");
-    sb.act(&id, "start").done();
+    sb.act_done(&id, "start");
     wait_until("the created container answering", READY, || get(port, "/").filter(|b| b.contains(&token)));
     sb.act(&id, "delete").done();
     wait_until("its port to close", GONE, || (!answers(local(port))).then_some(()));
@@ -1992,7 +2023,7 @@ mod offline {
         // The volume keeps compose's default name (the product refuses any other), and a stack
         // file is named from the sandbox's folder.
         assert!(good.ends_with("volumes:\n  orders:\n") && good.matches("name:").count() == 1, "only the stack is named: {good}");
-        assert_eq!((orders_volume("shop"), from_sandbox("talk/compose.yaml")), ("shop_orders".to_string(), "work/talk/compose.yaml".to_string()));
+        assert_eq!((orders_volume("Walls-Talk_1", "shop"), from_sandbox("talk/compose.yaml")), ("ducky-vol-walls-talk-1.shop.orders".to_string(), "work/talk/compose.yaml".to_string()));
         // A panel answer: the method's own result decides; a missing method is no refusal.
         let ok = Reply::from_panel("sandbox_rows", 200, r#"{"ok":true,"result":{"ok":true,"items":[{"id":"r1","name":"shop-web"}],"generation":7}}"#);
         assert_eq!((ok.answer, ok.value["items"][0]["id"].as_str()), (Answer::Ok, Some("r1")));

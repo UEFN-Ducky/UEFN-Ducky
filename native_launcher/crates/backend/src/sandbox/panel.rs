@@ -1134,6 +1134,9 @@ fn container_spec(page: &Value) -> Result<crate::sandbox::containers::Spec, Stri
         (command, args) => Some(command.unwrap_or_default().into_iter().chain(args.unwrap_or_default()).collect()),
     };
     let list = |key: &str| page[key].as_array().cloned().unwrap_or_default();
+    // No limit named: an image run's own caps (the containers budget, at most
+    // `DEFAULT_MEMORY_MB`), never none: a create with no limits was refused as 0 MB.
+    let room = crate::sandbox::resource_control::budgets().containers;
     Ok(Spec {
         name: page["name"].as_str().unwrap_or_default().to_string(),
         image: page["image"].as_str().unwrap_or_default().to_string(),
@@ -1141,8 +1144,8 @@ fn container_spec(page: &Value) -> Result<crate::sandbox::containers::Spec, Stri
         ports: list("ports").iter().map(|p| Port { container: p["guest_port"].as_u64().unwrap_or(0) as u16, host: p["host_port"].as_u64().unwrap_or(0) as u16 }).collect(),
         data: list("volumes").iter().map(|v| Data { name: v["name"].as_str().unwrap_or_default().into(), target: v["guest"].as_str().unwrap_or_default().into() }).collect(),
         env: page["env"].as_object().map(|env| env.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()).unwrap_or_default(),
-        memory_mb: page["limits"]["memory_mb"].as_u64().unwrap_or(0),
-        cpus: page["limits"]["cpus"].as_f64().unwrap_or(0.0),
+        memory_mb: page["limits"]["memory_mb"].as_u64().filter(|mb| *mb > 0).unwrap_or_else(|| room.memory_mb.min(crate::sandbox::containers::DEFAULT_MEMORY_MB)),
+        cpus: page["limits"]["cpus"].as_f64().filter(|c| *c > 0.0).unwrap_or_else(|| f64::from(room.cpus)),
         ..Spec::default()
     })
 }
@@ -2623,7 +2626,9 @@ fn volumes_answer(name: &str, args: &Fields, inv: Option<&Inventory>) -> Value {
     let rows: Vec<Row> = inv.map(|inv| inv.snapshots().into_iter().flat_map(|s| s.rows).collect()).unwrap_or_default();
     let mut chats: Vec<String> = match asking_chat(args) {
         chat if !chat.is_empty() => vec![chat],
-        _ => rows.iter().map(|r| r.owner_chat.clone()).filter(|c| !c.is_empty()).collect(),
+        // Chats with rows, and chats whose only trace is kept data: a cleared chat has no
+        // rows, and its volumes must stay on the page to be removed.
+        _ => rows.iter().map(|r| r.owner_chat.clone()).chain(containers::volume_owners()).filter(|c| !c.is_empty()).collect(),
     };
     chats.sort();
     chats.dedup();
@@ -3408,6 +3413,13 @@ mod tests {
         assert_eq!(spec.command, Some(vec!["-g".to_string(), "daemon off;".to_string()]));
         assert_eq!((spec.ports[0].container, spec.ports[0].host), (80, 0));
         assert_eq!(spec.data[0].target, "/data");
+        // No limits named (or 0): an image run's caps, never a refused 0 MB.
+        let room = crate::sandbox::resource_control::budgets().containers;
+        for limits in [json!(null), json!({"memory_mb": 0, "cpus": 0})] {
+            let bare = container_spec(&json!({"image": "nginx:1", "name": "web", "limits": limits})).unwrap();
+            assert_eq!((bare.memory_mb, bare.cpus), (room.memory_mb.min(crate::sandbox::containers::DEFAULT_MEMORY_MB), f64::from(room.cpus)));
+            assert!(bare.memory_mb >= 64 && bare.cpus > 0.0);
+        }
         let no_chat = create_answer(&fields(&[("spec", page)]));
         assert_eq!(no_chat["code"], "invalid", "a create without its chat starts nothing: {no_chat}");
         assert!(body_of("create_answer").contains("create_job(crate::sandbox::project_services::operations(),"), "the tab's create is a job in the one journal");

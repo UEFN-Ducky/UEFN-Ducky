@@ -719,6 +719,11 @@ fn live_volumes() -> Result<&'static Volumes, String> {
     once(&VOLUMES, || Volumes::open(volumes_path()))
 }
 
+/// Every chat owning a volume in the live index; none when it can't be opened.
+pub fn volume_owners() -> Vec<String> {
+    live_volumes().map(Volumes::chats).unwrap_or_default()
+}
+
 fn now_s() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }

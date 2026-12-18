@@ -498,6 +498,14 @@ impl Volumes {
         self.lock().volumes.values().filter(|v| v.key.chat == chat).cloned().collect()
     }
 
+    /// Every chat that owns a volume, attached or retained (a cleared chat's kept data too).
+    pub fn chats(&self) -> Vec<String> {
+        let mut chats: Vec<String> = self.lock().volumes.values().map(|v| v.key.chat.clone()).collect();
+        chats.sort();
+        chats.dedup();
+        chats
+    }
+
     /// Whether automatic pruning may touch `project`: never while it holds named data or a
     /// live mount. Pruning never deletes volumes either way.
     pub fn prunable(&self, chat: &str, project: &str) -> bool {
@@ -667,6 +675,10 @@ mod tests {
         let vols = Volumes::open(&path).unwrap();
         let kept = vols.list(CHAT);
         assert_eq!((kept.len(), kept[0].state), (1, State::Retained));
+        // The Volumes page finds a cleared chat (no rows left) through its kept data.
+        vols.declare("chat-2", "blog", Kind::Volume, &db(), 3).unwrap();
+        vols.declare("chat-2", "shop", Kind::Volume, &db(), 3).unwrap();
+        assert_eq!(vols.chats(), vec![CHAT.to_string(), "chat-2".to_string()]);
         std::fs::write(&path, "not json").unwrap();
         assert!(Volumes::open(&path).is_err(), "a broken index never starts empty");
         std::fs::remove_file(&path).unwrap();
