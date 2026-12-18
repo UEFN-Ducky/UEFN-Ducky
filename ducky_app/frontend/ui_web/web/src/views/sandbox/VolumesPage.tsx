@@ -86,7 +86,7 @@ const LIFECYCLE: Record<BindLifecycle, string> = {
 
 const DONE = new Set(["done", "failed", "cancelled"]);
 
-const when = (t: number) => new Date(t * 1000).toLocaleString();
+const when = (t: number) => (t > 0 ? new Date(t * 1000).toLocaleString() : "an unknown time");
 const mb = (n: number) => (n >= 1024 ? `${(n / 1024).toFixed(1)} GB` : `${Math.round(n)} MB`);
 
 function age(t: number, now: number): string {

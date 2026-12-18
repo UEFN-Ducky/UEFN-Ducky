@@ -241,7 +241,8 @@ export default function DetailsPane({ row, details, sandbox, rules: given, fetch
         {image && <Field label="Image">{image}</Field>}
         {ports && <Field label="Ports">{ports}</Field>}
         {d.started ? <Field label="Started">{when(d.started)}</Field> : null}
-        <Field label="Memory and CPU">{usageText(row)}</Field>
+        {/* A row that never had a meter (a stack's: the backend measures it on the Stats page only) shows none. */}
+        {row.meter !== undefined && <Field label="Memory and CPU">{usageText(row)}</Field>}
       </dl>
       {sandbox && (
         <section className={styles.section} aria-label="Sandbox">

@@ -85,7 +85,8 @@ function plural(n: number, word: string): string {
 export function vmStateText(vm: SandboxVmInfo): string {
   switch (vm.state) {
     case "running":
-      return `running · ${plural(vm.running?.length ?? 0, "container")}`;
+      // No list yet is not zero: the first open said "0 containers" before the rows came.
+      return vm.running ? `running · ${plural(vm.running.length, "container")}` : "running · counting containers…";
     case "setting_up":
       return `setting up: ${vm.setup_step || "preparing"}`;
     case "unavailable":

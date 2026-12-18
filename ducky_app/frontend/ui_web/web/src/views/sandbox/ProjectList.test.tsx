@@ -75,6 +75,17 @@ function direct(over: Partial<ProjectListProps>) {
 
 const runs = (t: FakeTransport) => t.calls.filter((c) => c.kind === "run").map((c) => [c.commandId, [...(c.rowIds ?? [])]]);
 
+it("a Compose project with no chat has its actions off, with the reason", () => {
+  direct({ rows: [{ id: "stack:/shop", name: "shop", kind: "compose", ownerChatId: "", state: "running", services: [] }] });
+  fireEvent.click(screen.getByRole("button", { name: "Expand shop" }));
+  for (const name of ["Start", "Stop", "Restart", "Remove"]) {
+    const b = screen.getByRole("button", { name }) as HTMLButtonElement;
+    expect(b.disabled).toBe(true);
+    expect(b.title).toMatch(/chat isn't known/);
+  }
+  expect(screen.getByTestId("no-chat-stack:/shop").textContent).toMatch(/chat isn't known/);
+});
+
 describe("helpers", () => {
   it("deep link round-trips and ignores other pages", () => {
     expect(projectFromHash(projectDeepLink("my app"))).toBe("my app");
@@ -284,7 +295,7 @@ describe("bulk", () => {
 
 describe("a project and its containers", () => {
   const shop: ProjectRow = {
-    id: "stack:c1/shop", name: "shop", kind: "compose", state: "running",
+    id: "stack:c1/shop", name: "shop", kind: "compose", ownerChatId: "c1", state: "running",
     services: [
       { id: "ctr-web", name: "web", state: "running", image: "node:22", endpoints: ["localhost:8080"] },
       { id: "ctr-api", name: "api", state: "running", image: "python:3.12" },

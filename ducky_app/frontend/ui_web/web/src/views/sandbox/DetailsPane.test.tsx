@@ -148,6 +148,12 @@ describe("DetailsPane", () => {
     expect(screen.getByTestId("walls-badge").textContent).toBe("No walls");
   });
 
+  it("a row with no meter at all (a stack's, as the backend lists it) shows no Memory and CPU line", () => {
+    render(<DetailsPane row={fixtureRow({ meter: undefined })} rules={null} />);
+    expect(screen.queryByText("Memory and CPU")).toBeNull();
+    expect(screen.queryByText("unavailable")).toBeNull();
+  });
+
   it("has no Inspect tab for an app row", () => {
     const inspect = {
       summary: vi.fn(),

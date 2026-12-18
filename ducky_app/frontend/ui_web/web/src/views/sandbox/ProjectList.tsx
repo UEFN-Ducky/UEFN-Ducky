@@ -100,6 +100,9 @@ const LIFECYCLE = [
   { id: PROJECT_COMMANDS.restart, label: "Restart" },
 ] as const;
 
+/** Why a Compose project with no owner chat has no Start, Stop, Restart or Remove: its id would name no chat. */
+export const NO_PROJECT_CHAT = "This project's chat isn't known, so Ducky can't start, stop or remove it from here.";
+
 /** "shop (3 containers)" for a Compose project; a lone container's own name. */
 export function projectTitle(r: ProjectRow): string {
   const n = r.services?.length ?? 0;
@@ -377,6 +380,7 @@ export default function ProjectList(props: ProjectListProps) {
             const open = expanded.has(r.id);
             const pending = rowState.pending.get(r.id);
             const problem = isProblem(r);
+            const noChat = r.kind === "compose" && !r.ownerChatId;
             return (
               <li
                 key={r.id}
@@ -441,11 +445,12 @@ export default function ProjectList(props: ProjectListProps) {
                   <div className={c("detail")}>
                     <div className={c("actions")}>
                       {LIFECYCLE.map((a) => (
-                        <button key={a.id} type="button" disabled={!!pending} onClick={() => run(a.id, r.id)}>
+                        <button key={a.id} type="button" disabled={!!pending || noChat} title={noChat ? NO_PROJECT_CHAT : undefined}
+                          onClick={() => run(a.id, r.id)}>
                           {a.label}
                         </button>
                       ))}
-                      <button type="button" className={c("danger")} disabled={!!pending}
+                      <button type="button" className={c("danger")} disabled={!!pending || noChat} title={noChat ? NO_PROJECT_CHAT : undefined}
                         onClick={() => {
                           openModal();
                           setBulk({ cmd: PROJECT_COMMANDS.remove, label: "Remove", ids: [r.id] });
@@ -457,6 +462,7 @@ export default function ProjectList(props: ProjectListProps) {
                       <button type="button" onClick={() => run(PROJECT_COMMANDS.terminal, r.id)}>Terminal</button>
                       <button type="button" onClick={() => run(PROJECT_COMMANDS.details, r.id)}>Details</button>
                     </div>
+                    {noChat && <p className={c("note")} data-testid={`no-chat-${r.id}`}>{NO_PROJECT_CHAT}</p>}
                     {r.services && r.services.length > 0 ? (
                       <ul className={c("services")} aria-label={`${r.name} services`}>
                         {r.services.map((s) => (

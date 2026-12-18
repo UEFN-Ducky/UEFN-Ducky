@@ -74,7 +74,7 @@ import type { InspectApi } from "./sandbox/InspectPane";
 import type { SetBudget } from "./sandbox/LimitsPopover";
 import type { LogsReply, LogsRequest, LogsRowKind } from "./sandbox/LogsPane";
 import { NETWORK_COMMANDS, type NetworkRow } from "./sandbox/NetworksPage";
-import { PROJECT_COMMANDS, type ProjectRow, type ProjectState } from "./sandbox/ProjectList";
+import { NO_PROJECT_CHAT, PROJECT_COMMANDS, type ProjectRow, type ProjectState } from "./sandbox/ProjectList";
 import type { CreateRefusal, RunImageApi, RunImageProps } from "./sandbox/RunImage";
 import type { MetricsFetch, PodFigure, PodsFetch } from "./sandbox/StatsPane";
 import type { StorageApi } from "./sandbox/StoragePage";
@@ -226,10 +226,28 @@ export function rollUpHealth(health: readonly (Health | undefined)[]): Health | 
 /** Podman's default bridge: every lone container is on it, so it says nothing about who talks to whom. */
 const DEFAULT_NET = "podman";
 
+/** A wire row as the tab keeps it. `sandbox_rows` sends `last_seen_ms`, never `updated` (a page that
+ *  dated it threw "Invalid time value"), and `stale` is its list's age: a row the engine says runs
+ *  is live, whatever that age. */
+export function wireRow(r: SandboxRow): SandboxRow {
+  const ms = (r as { last_seen_ms?: unknown }).last_seen_ms;
+  const updated = Number.isFinite(r.updated) ? r.updated : typeof ms === "number" && Number.isFinite(ms) ? ms / 1000 : 0;
+  return { ...r, updated, stale: !!r.stale && !isRunning(r) };
+}
+
+/** The engine bar's VM. Until the containers are first listed (`counts.service` is null) its
+ *  running list is empty, not zero: the bar says it is counting instead of "0 containers". */
+export function containersCounted(ov: SandboxOverview): SandboxOverview["vm"] {
+  const counts = (ov as { counts?: Record<string, number | null> }).counts;
+  return ov.vm && counts?.service === null ? { ...ov.vm, running: undefined } : ov.vm;
+}
+
+
 /** The rows as the tab shows them: a compose project is one `stack` row over its `container` rows
  *  (named by service, with image and ports), and each network is a row listing its members.
  *  Ducky's own box, a pod's or a cluster's containers stay as sent. */
-export function fromWire(items: readonly SandboxRow[]): SandboxRow[] {
+export function fromWire(wire: readonly SandboxRow[]): SandboxRow[] {
+  const items = wire.map(wireRow);
   const out: SandboxRow[] = [];
   const stacks = new Map<string, SandboxRow>();
   const nets = new Map<string, NetMember[]>();
@@ -253,7 +271,7 @@ export function fromWire(items: readonly SandboxRow[]): SandboxRow[] {
     const row: NetMemberRow = { ...r, kind: "container", image: d.image || undefined, ports, health: d.health ?? undefined };
     if (d.project) {
       const id = `${STACK_ID}${r.conv_id ?? ""}/${d.project}`;
-      const stack = stacks.get(id) ?? { ...r, id, kind: "stack", name: d.project, project: d.project, image: undefined, ports: [], meter: null };
+      const stack = stacks.get(id) ?? { ...r, id, kind: "stack", name: d.project, project: d.project, image: undefined, ports: [], meter: undefined };
       stack.ports = [...new Set([...(stack.ports ?? []), ...ports])].sort((a, b) => a - b);
       if (r.state === "running") stack.state = "running";
       stacks.set(id, stack);
@@ -666,7 +684,7 @@ export function rowsForPage(page: SandboxPageId, all: readonly SandboxRow[]): Sa
           services: all.filter((s) => s.parent_id === r.id).map((s) => ({
             id: s.id, name: s.name, state: projectState(s), health: (s as NetMemberRow).health, image: s.image, endpoints: s.ports?.map((p) => `localhost:${p}`),
           })),
-          lastSeen: new Date(r.updated * 1000).toISOString(),
+          lastSeen: r.updated > 0 ? new Date(r.updated * 1000).toISOString() : undefined,
           stale: r.stale,
         }));
     case "networks": {
@@ -723,6 +741,7 @@ export function panelTransport(env: ShellEnv): SandboxTransport {
     async run(_page, commandId, rowIds) {
       const gen = env.generation();
       const each = async (call: (id: string) => Promise<unknown>) => {
+        if (rowIds.some((id) => id.startsWith(`${STACK_ID}/`))) throw new CallError({ error: NO_PROJECT_CHAT });
         for (const r of await Promise.all(rowIds.map(call))) if (refused(r)) throw new CallError({ error: r.error ?? "Refused", fix: r.fix });
       };
       switch (commandId) {
@@ -1671,7 +1690,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
       data-layout={layout}>
       <PageBoundary name="The engine bar">
         <Suspense fallback={null}>
-          <EngineBar overview={overview ? { os: overview.os, vm: overview.vm } : null} captureFocus={captureFocusReturn} checks={checkApi}
+          <EngineBar overview={overview ? { os: overview.os, vm: containersCounted(overview) } : null} captureFocus={captureFocusReturn} checks={checkApi}
             actions={{
               removeVm: () => unwrap(panelCall("sandbox_vm_remove")),
               turnOnWsl: () => unwrap(panelCall("walls_enable_wsl")),

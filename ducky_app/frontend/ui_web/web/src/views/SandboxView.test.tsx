@@ -45,7 +45,11 @@ import {
   rowsForPage,
   fromWire,
   rollUpHealth,
+  containersCounted,
 } from "./SandboxView";
+import { NO_PROJECT_CHAT } from "./sandbox/ProjectList";
+import { vmStateText } from "./sandbox/EngineBar";
+import { clock } from "./sandbox/ActivityPane";
 import type { ContainerSpec } from "./sandbox/RunImage";
 import type { NetworkRow } from "./sandbox/NetworksPage";
 import type { ProjectRow } from "./sandbox/ProjectList";
@@ -766,6 +770,75 @@ it("stacks offered: the Projects page lists the project and opens it to its cont
   const services = within(row).getByRole("list", { name: "shop services" });
   expect(within(services).getAllByRole("listitem").map((li) => li.querySelector("span")?.textContent)).toEqual(["web", "api", "db"]);
   expect(services.textContent).toContain("postgres:16");
+});
+
+// ── A row exactly as `rows::rows_with` sends it: no `updated`, `budget` or `meter`; `stale` is its list's age ──
+
+const real = (id: string, name: string, state: string, detail: Record<string, unknown>, conv_id = "c1", extra: Record<string, unknown> = {}) =>
+  ({ id, kind: "service", name, owner_chat: conv_id, conv_id, state, engine_state: state, detail: JSON.stringify(detail), stale: true,
+    last_seen_ms: null, actions: [], ...extra }) as unknown as SandboxRow;
+const REAL_SHOP = [
+  real("r-web", "shop-web-1", "running", { project: "shop", service: "web", image: "nginx", ports: [8080], networks: ["shop_default"] }),
+  real("r-api", "shop-api-1", "running", { project: "shop", service: "api", image: "node:22", networks: ["shop_default"] }),
+  real("r-db", "shop-db-1", "running", { project: "shop", service: "db", image: "postgres:16", networks: ["shop_default"] }),
+];
+
+it("real rows with no time field list on every page without a date error", () => {
+  const rows = fromWire(REAL_SHOP);
+  for (const page of ["stacks", "networks", "images", "clusters", "overview"] as const) expect(() => rowsForPage(page, rows)).not.toThrow();
+  const [shop] = rowsForPage("stacks", rows) as ProjectRow[];
+  expect(shop).toMatchObject({ name: "shop", state: "running", lastSeen: undefined });
+  expect(shop.services).toHaveLength(3);
+  // last_seen_ms, when sent, dates the row.
+  const seen = fromWire([real("r-x", "x", "saved", {}, "c1", { kind: "container", last_seen_ms: 1_797_000_000_000 })]);
+  expect(seen[0].updated).toBe(1_797_000_000);
+});
+
+it("the Projects page lists real rows: no Invalid time value, and a running project is not 'not live'", async () => {
+  api.sandbox_os_get.mockResolvedValue({ ...OS_INFO, choices: [], note: NO_OS, not_in_this_version: { os: NO_OS } });
+  api.sandbox_rows.mockResolvedValue({ ok: true, generation: 7, items: REAL_SHOP, next_cursor: null });
+  render(<SandboxView widthPx={1200} />);
+  fireEvent.click(await screen.findByRole("tab", { name: "Projects" }));
+  const row = await screen.findByTestId("project-stack:c1/shop", {}, { timeout: 4000 });
+  expect(row.textContent).toContain("shop (3 containers)running");
+  expect(row.textContent).not.toContain("last seen");
+  expect(document.body.textContent).not.toMatch(/Invalid time value|Engine error/);
+});
+
+it("a running row is live; a saved one keeps its stale mark", () => {
+  const [running, saved] = fromWire([
+    real("a", "a", "running", {}, "c1", { kind: "container" }),
+    real("b", "b", "saved", {}, "c1", { kind: "container" }),
+  ]);
+  expect([running.stale, saved.stale]).toEqual([false, true]);
+});
+
+it("a project with no chat never sends stack:/<project>", async () => {
+  const rows = fromWire([real("r-web", "shop-web-1", "running", { project: "shop", service: "web" }, "")]);
+  const [shop] = rowsForPage("stacks", rows) as ProjectRow[];
+  expect(shop).toMatchObject({ id: "stack:/shop", ownerChatId: "" });
+  const transport = panelTransport({
+    generation: () => 7, overview: () => null, rows: () => rows, open: vi.fn(), openByName: vi.fn(), goTo: vi.fn(), reload: vi.fn(),
+    chatId: () => "", project: () => "",
+  });
+  api.sandbox_action.mockClear();
+  for (const cmd of ["start", "stop", "restart", "remove"]) {
+    await expect(transport.run("stacks", cmd, [shop.id], new AbortController().signal)).rejects.toThrow(NO_PROJECT_CHAT);
+  }
+  expect(api.sandbox_action).not.toHaveBeenCalled();
+});
+
+it("the engine bar counts containers only once they are listed", () => {
+  const ov = (counts: Record<string, number | null>, running: string[]) =>
+    ({ os: "windows", vm: { state: "running", running }, counts }) as unknown as Parameters<typeof containersCounted>[0];
+  expect(vmStateText(containersCounted(ov({ service: null }, []))!)).toBe("running · counting containers…");
+  expect(vmStateText(containersCounted(ov({ service: 0 }, []))!)).toBe("running · 0 containers");
+  expect(vmStateText(containersCounted(ov({ service: 3 }, ["a", "b"]))!)).toBe("running · 2 containers");
+});
+
+it("a job time that is not a number shows no time instead of throwing", () => {
+  expect(clock(Number.NaN)).toBe("");
+  expect(clock(0)).toBe("00:00:00");
 });
 
 it("compare sends the row's project", async () => {

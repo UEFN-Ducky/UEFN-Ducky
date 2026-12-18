@@ -324,9 +324,9 @@ function specText(s: RecoverySpec): string {
   return redact(`${s.image} · ${s.memory_mb} MB · ${s.cpus} CPU`).text;
 }
 
-function clock(ms: number): string {
-  const d = new Date(ms);
-  return d.toISOString().slice(11, 19);
+export function clock(ms: number): string {
+  // A job with no time (NaN) shows none: toISOString throws "Invalid time value".
+  return Number.isFinite(ms) ? new Date(ms).toISOString().slice(11, 19) : "";
 }
 
 // ---------------------------------------------------------------------------
