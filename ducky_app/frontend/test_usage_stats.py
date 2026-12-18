@@ -586,7 +586,9 @@ def test_a_failed_turn_carries_the_app_version_and_a_fixed_list_reason(monkeypat
     ("LLM request timed out after 120s (still waiting on the first token)", "timeout"),
     ("400 INVALID_ARGUMENT. {'error': {'code': 400, 'message': 'property is not defined'}}", "bad_request"),
     ("IncompleteRead(0 bytes read)", "network"),
-    ("API Error: 500 {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Internal server error\"}}", "server_error"),
+    ("API Error: 500 {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Internal server error\"}}", "http_500"),
+    # The CLI's bare fallback and an empty detail (Dec 16 2026: 77 of 79 read "other").
+    ("claude_code error", "no_text"), ("", "no_text"), ("request failed with status code 502", "http_502"),
     ("Ducky stopped this turn: it was stuck on \"login check\" for 120s before the agent started. Send your message again.", "stuck_start"),
 ])
 def test_a_gateways_own_start_up_failure_has_its_own_reason_word(detail, want) -> None:

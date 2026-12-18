@@ -522,8 +522,8 @@ _NO_RULES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
                  r"|old_(text|string)|appears \d+ times|must be"),
         ("busy", r"editor busy|is busy|still (running|building)|wait for the current|popup|dialog"),
         ("timeout", r"timed out|timeout"),
-        ("missing", r"not found|no such|unknown tool|does not exist|no step"),
-        ("rule", r"\brefused\b|\bnever\b|not allowed|not an allowed|was not in the last|stop: this exact call"),
+        ("missing", r"not found|no such|unknown tool|does not exist|no step|no section"),
+        ("rule", r"\brefused\b|\bnever\b|not allowed|not an allowed|was not in the last|stop: this exact call|denied for this ducky"),
     )
 )
 
@@ -560,17 +560,19 @@ _TURN_REASONS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
         ("plan", r"payment required|plan does not include|no usage left|used your ducky ai"),
         ("rate_limit", r"\b429\b|rate.?limit|usage limit"),
         ("model_not_found", r"model was not found|model .{0,40}not (found|available)"),
-        ("http", r"\bhttp (?P<code>[1-5]\d\d)\b"),
+        ("http", r"\b(?:http|api error:?|status(?: code)?:?) ?(?P<code>[1-5]\d\d)\b"),
         ("sdk_request", r"sdk request failed"),
         # runner.py: a setup step (login check, prompt build) that never finished.
         ("stuck_start", r"stuck on .{0,80}before the agent started"),
         # agent_turns.state._push_agent_stopped's own words when the turn gave no detail.
         ("no_detail", r"agent (errored|timed out) before finishing"),
+        # The runner's fallback when the CLI ended without a word: `<agent_id> <reason>`.
+        ("no_text", r"^\s*[a-z0-9_-]+ (error|timeout|failed)\s*$"),
     )
 )
 TURN_REASONS = ("fc_mismatch", "tool_restart", "mcp_connect", "cli_exit", "session_resume", "context_full", "network", "auth", "empty",
                 "no_model", "sdk_setup", "plan", "rate_limit", "model_not_found", "http", "sdk_request",
-                "stuck_start", "no_detail", "exc", *(k for k in ERROR_KINDS if k not in ("auth", "rate_limit", "other")),
+                "stuck_start", "no_detail", "no_text", "exc", *(k for k in ERROR_KINDS if k not in ("auth", "rate_limit", "other")),
                 "other")
 
 
@@ -585,6 +587,8 @@ def turn_reason(detail: str) -> str:
     """A failed turn's end detail as one TURN_REASONS word; cli_exit and http carry their number
     (cli_exit_<code>, http_<status>)."""
     text = (detail or "").lower()
+    if not text.strip():
+        return "no_text"
     for reason, rule in _TURN_REASONS:
         m = rule.search(text)
         if m:
