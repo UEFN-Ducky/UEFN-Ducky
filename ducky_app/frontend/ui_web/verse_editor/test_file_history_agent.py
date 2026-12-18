@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -97,7 +98,11 @@ def test_record_agent_write_is_a_deprecated_shim(root: str) -> None:
     assert newest["source"] == "agent" and newest["run_id"] == ""
 
 
-@pytest.mark.parametrize("rel", ["../../outside.verse", "C:/Windows/evil.verse", "/etc/evil.verse"])
+# `C:/...` is an absolute path only on Windows; elsewhere it is a folder named `C:` inside the project.
+_DRIVE = pytest.mark.skipif(os.name != "nt", reason="a drive letter is absolute only on Windows")
+
+
+@pytest.mark.parametrize("rel", ["../../outside.verse", pytest.param("C:/Windows/evil.verse", marks=_DRIVE), "/etc/evil.verse"])
 def test_history_paths_never_leave_the_project_history_folder(root: str, rel: str) -> None:
     with pytest.raises(ValueError, match="inside the project"):
         file_history._entries_dir(rel, root)  # noqa: SLF001
