@@ -165,13 +165,20 @@ pub fn marked_args(mut args: Vec<String>, marker: &str) -> Vec<String> {
     args
 }
 
-/// The podman job that kills, inside the VM, each process whose root's `/etc/hosts` names
-/// `marker`: that build's `RUN` step only, never another build or Podman's service. The
-/// killed step fails the build, so nothing is committed or tagged. Windows runs it over
-/// `podman machine ssh` (its podman is a remote client); elsewhere `podman unshare` runs it
-/// where the containers are (Linux's host, macOS's Lima VM).
+/// The podman job that stops, inside the VM, that one build: first the `podman build` that
+/// runs it there (its command line holds `--add-host=<marker>:`), so it starts no further step,
+/// then each process whose root's `/etc/hosts` names `marker` (its `RUN` steps). Never another
+/// build or Podman's service. The killed step fails the build, so nothing is committed or
+/// tagged. On macOS `limactl shell … podman build` runs the build client in the VM, and
+/// stopping the job on the Mac left it running: it finished the build later and cached the
+/// step (a 20 s timeout then came back Ok from cache). Over Windows' remote API the client is
+/// on the PC and only the steps are in the VM. The script spells the marker apart
+/// (`$m`), so its own command line never matches. Windows runs it over `podman machine ssh`;
+/// elsewhere `podman unshare` runs it where the containers are (Linux's host, macOS's Lima VM).
 pub fn stop_args(os: super::engine::Os, machine: &str, marker: &str) -> Vec<String> {
-    let script = format!(r#"for f in /proc/[0-9]*/root/etc/hosts; do grep -qswF {marker} "$f" || continue; p=${{f#/proc/}}; kill -KILL "${{p%%/*}}" 2>/dev/null; done; true"#);
+    let script = format!(
+        r#"m={marker}; for p in /proc/[0-9]*; do n=${{p#/proc/}}; [ "$n" = "$$" ] && continue; grep -qaF -- "--add-host=$m:" "$p/cmdline" 2>/dev/null && kill -KILL "$n" 2>/dev/null; done; for f in /proc/[0-9]*/root/etc/hosts; do grep -qswF "$m" "$f" || continue; p=${{f#/proc/}}; kill -KILL "${{p%%/*}}" 2>/dev/null; done; true"#
+    );
     match os {
         super::engine::Os::Windows => vec!["machine".into(), "ssh".into(), machine.into(), script],
         _ => vec!["unshare".into(), "sh".into(), "-c".into(), script],
@@ -909,13 +916,18 @@ mod tests {
         use super::super::engine::Os;
         let mark = marker(&owner(), 7);
         assert_eq!(mark, "ducky-build-b2e65e88-7");
-        let script = r#"for f in /proc/[0-9]*/root/etc/hosts; do grep -qswF ducky-build-b2e65e88-7 "$f" || continue; p=${f#/proc/}; kill -KILL "${p%%/*}" 2>/dev/null; done; true"#;
+        let script = r#"m=ducky-build-b2e65e88-7; for p in /proc/[0-9]*; do n=${p#/proc/}; [ "$n" = "$$" ] && continue; grep -qaF -- "--add-host=$m:" "$p/cmdline" 2>/dev/null && kill -KILL "$n" 2>/dev/null; done; for f in /proc/[0-9]*/root/etc/hosts; do grep -qswF "$m" "$f" || continue; p=${f#/proc/}; kill -KILL "${p%%/*}" 2>/dev/null; done; true"#;
         assert_eq!(stop_args(Os::Windows, "uefn-ducky-1a2b", &mark), ["machine", "ssh", "uefn-ducky-1a2b", script]);
         for os in [Os::Linux, Os::MacOs] {
             assert_eq!(stop_args(os, "", &mark), ["unshare", "sh", "-c", script]);
         }
         // `-w`: build 7's marker never matches build 71's host line; no service or other kill.
         assert!(script.contains("-qswF") && !script.contains("pkill") && !script.contains("system service"));
+        // The build's own client goes first (no further step starts), then its steps; the
+        // script's own command line never holds the build's `--add-host` value whole.
+        let (client, steps) = (script.find("/cmdline").expect("the client is stopped"), script.find("/etc/hosts").unwrap());
+        assert!(client < steps, "{script}");
+        assert!(!script.contains(&format!("--add-host={mark}:")), "the stop job would kill itself");
         assert_eq!(marked_args(vec!["build".into(), "ctx".into()], &mark), ["build", "--add-host=ducky-build-b2e65e88-7:127.0.0.9", "ctx"]);
     }
 
