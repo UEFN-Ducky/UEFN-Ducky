@@ -1479,7 +1479,11 @@ fn files_stacks_compose_page_apply_and_service_actions() {
     let file = from_sandbox(&sb.write("page/compose.yaml", &web_api_db(&stack, port, &seed)));
     let applied = sb.compose_apply(&file);
     // Each service's job ends done (its own detail when not), before the port is asked.
-    let jobs: Vec<String> = applied.value["jobs"].as_array().into_iter().flatten().filter_map(|j| j["job"]["id"].as_str().or_else(|| j["id"].as_str()).map(String::from)).collect();
+    let jobs: Vec<String> = applied.value["jobs"].as_array().into_iter().flatten().filter_map(|j| {
+        // The apply answers each job's id as a number; the Activity page's rows as a string.
+        let id = if j["job"]["id"].is_null() { &j["id"] } else { &j["job"]["id"] };
+        id.as_str().map(String::from).or_else(|| id.as_u64().map(|n| n.to_string()))
+    }).collect();
     assert!(!jobs.is_empty(), "the apply started no job: {}", applied.text);
     for id in &jobs {
         let job = wait_until(&format!("apply job {id} to end"), UP, || {

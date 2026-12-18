@@ -344,7 +344,24 @@ pub fn checks() -> &'static dyn Checks {
 pub fn service_jobs(job: &JobSpec, owner: &OwnerKey) -> Result<Vec<JobSpec>, String> {
     // A unit test never writes this install's index; `jobs_recorded` takes a test's own.
     let recording = (!cfg!(test)).then(Recording::this_ducky);
+    if !cfg!(test) {
+        store_payload(job)?;
+    }
     jobs_recorded(job, owner, &super::containers::service_steps, recording.as_ref())
+}
+
+/// Writes the checked payload `submit` appended to the stack store, so the `-f` path
+/// [`jobs_recorded`] names exists when compose opens it. Its name must be the payload's own hash.
+fn store_payload(job: &JobSpec) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    let Some(payload) = job.args.get(2..).and_then(<[String]>::last).filter(|a| a.starts_with('{')) else { return Ok(()) };
+    let model: Value = serde_json::from_str(payload).map_err(|error| format!("the checked compose copy is not JSON: {error}"))?;
+    let stored = super::vm::stacks::production()?.store_checked(&model)?;
+    let named: String = Sha256::digest(payload.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    if stored != named {
+        return Err("the checked compose copy changed when it was stored; preview again".into());
+    }
+    Ok(())
 }
 
 /// The chat's container for `svc`: its full name as `sandbox_container_create` answered it
@@ -1205,6 +1222,14 @@ mod tests {
         let up = one(&["up", "db", payload], None);
         let f = up[0].args.iter().position(|a| a == "-f").expect("-f");
         assert!(up[0].args[f + 1].ends_with(".json") && !up[0].args.iter().any(|a| a.contains("postgres")));
+        // ...and the store files `submit`'s payload under that same name, so compose can open it.
+        let payload = json!({"name": "shop", "services": {"db": {"image": "postgres:17"}}}).to_string();
+        let named = one(&["up", "db", &payload], None)[0].args[f + 1].clone();
+        let dir = std::env::temp_dir().join(format!("ducky-checked-{}", std::process::id()));
+        let stacks = crate::sandbox::vm::stacks::Stacks::open(&dir).unwrap();
+        let stored = stacks.store_checked(&serde_json::from_str(&payload).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(named.ends_with(&format!("{stored}.json")), "the job opens {named}, the store wrote {stored}.json");
 
         // Verbs whose builder isn't podman arguments on main: refused, naming the verb.
         for args in [&["transfer", "img"][..], &["cluster-start", "kind"], &["create", "web"], &["build", "api"]] {
