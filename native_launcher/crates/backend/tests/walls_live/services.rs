@@ -61,6 +61,14 @@ pub const CASES: &[(&str, &str)] = &[
     ("cluster_k8s_helm_installs_a_chart", "S9.8"),
     ("cluster_k8s_stop_and_clear", "S9.8"),
     ("cluster_k8s_second_cluster_survives_a_stop", "S9.8"),
+    ("files_stacks_row_actions_start_restart_delete", "S9.7"),
+    ("files_stacks_image_run_row_is_one_shot", "S9.7"),
+    ("files_stacks_compose_page_apply_and_service_actions", "S9.7"),
+    ("files_stacks_run_image_create_then_start", "S9.7"),
+    ("files_stacks_activity_jobs_cancel_and_timeline", "S9.7"),
+    ("files_stacks_service_row_terminal_and_inspect", "S9.7"),
+    ("cluster_k8s_clusters_page_actions", "S9.8"),
+    ("cluster_k8s_survives_a_restart", "S9.8"),
 ];
 
 /// The filters that select these cases: the harness's per step, the workflows' by word.
@@ -301,6 +309,15 @@ impl Reply {
         assert!(!self.text.trim().is_empty(), "{} refused without a reason", self.tool);
         self
     }
+
+    /// [`Reply::ok`], and the answer itself says `ok: true`: a panel answer with no `ok` at
+    /// all passes `ok` and proves nothing.
+    #[track_caller]
+    pub fn done(self) -> Self {
+        let reply = self.ok();
+        assert_eq!(reply.value["ok"], true, "{} answered without ok: true: {}", reply.tool, reply.text);
+        reply
+    }
 }
 
 static RPC_ID: AtomicU64 = AtomicU64::new(1);
@@ -460,14 +477,22 @@ impl Backend {
     }
 }
 
-impl Drop for Backend {
-    fn drop(&mut self) {
+impl Backend {
+    /// Its normal stop (stdin closes), then a kill if it is still there after 10 s.
+    fn stop(&mut self) {
         drop(self.stdin.take());
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline && matches!(self.guard.0.try_wait(), Ok(None)) {
             std::thread::sleep(Duration::from_millis(100));
         }
-        // ChildGuard kills what is left.
+        let _ = self.guard.0.kill();
+        let _ = self.guard.0.wait();
+    }
+}
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -486,8 +511,8 @@ fn reply_json(reply: &Reply) -> &Value {
 }
 
 /// A file written with [`Sandbox::write`], as `sandbox_stack_up` takes it: from the sandbox's
-/// own folder (`work/compose.yaml`), as `sandbox_kube_apply`, `sandbox_kube_delete` and
-/// `sandbox_image_build` do. `kubectl` (`sandbox_k8s`) takes it from `work`.
+/// own folder (`work/compose.yaml`), as `sandbox_kube_apply`, `sandbox_kube_delete`,
+/// `sandbox_image_build` and `kubectl -f` in `sandbox_k8s` do.
 pub fn from_sandbox(rel: &str) -> String {
     format!("work/{rel}")
 }
@@ -555,6 +580,19 @@ impl Sandbox {
     /// The tab's Stop on one row.
     pub fn stop_row(&self, row_id: &Value) -> Reply {
         self.panel("sandbox_action", json!({"row_id": row_id, "action": "stop", "generation": self.generation()}), UP)
+    }
+
+    /// A row's button as the tab sends it: `sandbox_action(row_id, action, generation)`.
+    pub fn act(&self, row_id: &str, action: &str) -> Reply {
+        self.panel("sandbox_action", json!([row_id, action, self.generation()]), UP)
+    }
+
+    /// The Compose page's new project: a preview of `file`, then apply with that preview's token.
+    pub fn compose_apply(&self, file: &str) -> Reply {
+        let conv = &self.chat.conv;
+        let preview = self.panel("sandbox_compose_preview", json!([{"files": [file], "profiles": [], "chat_id": conv}, conv]), UP).done();
+        let token = preview.value["token"].as_str().unwrap_or_else(|| panic!("the preview gave no token: {}", preview.text)).to_string();
+        self.panel("sandbox_compose_apply", json!([token, conv]), UP).done()
     }
 }
 
@@ -663,6 +701,18 @@ impl Fixture {
     /// What the engine holds now, when a Podman can look.
     pub fn engine(&self) -> Option<Engine> {
         self.podman()?.state(&self.root)
+    }
+
+    /// Stops this fixture's backend and starts it again on the same data, as a restart of
+    /// Ducky does; every chat (and `sb`) talks to the new one.
+    pub fn restart_backend(&mut self, sb: &mut Sandbox) {
+        self.backend.stop();
+        self.backend = Backend::start(&self.root).unwrap_or_else(|why| panic!("walls-live: restart: {why}"));
+        for chat in &mut self.chats {
+            *chat = Chat::open(self.backend.port, &chat.conv).unwrap_or_else(|why| panic!("walls-live: reopen {}: {why}", chat.conv));
+            chat.allow_everything(&sb.app_data).unwrap_or_else(|why| panic!("walls-live: {}: {why}", chat.conv));
+        }
+        sb.chat = self.chats.iter().find(|c| c.conv == sb.chat.conv).cloned().expect("the sandbox's chat is the fixture's");
     }
 }
 
@@ -981,7 +1031,7 @@ fn mount(path: &str, at: &str) -> (String, String) {
 
 /// Applies `rel` and waits for the cluster to say pod `name` is ready.
 fn apply_and_wait(sb: &Sandbox, rel: &str, name: &str) {
-    sb.k8s(&format!("kubectl apply -f {rel}"), CALL).ok();
+    sb.k8s(&format!("kubectl apply -f {}", from_sandbox(rel)), CALL).ok();
     wait_until(&format!("pod {name} ready"), READY, || pod_ready(&sb.k8s(&format!("kubectl get pod {name} -o json"), CALL).out()).then_some(()));
 }
 
@@ -1004,6 +1054,32 @@ fn start_cluster(sb: &Sandbox) -> Duration {
 
 /// A start whose answer already says its job failed: the job's own detail. Waiting for a
 /// Ready node after that only ends in a timeout that hides the reason.
+/// A claim no pod uses: it holds the cluster's data across a stop or a restart.
+const CLAIM: &str = "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: walls-claim\nspec:\n  accessModes: [ReadWriteOnce]\n  resources:\n    requests: {storage: 16Mi}\n";
+
+/// The id of the first top-level row naming `needle` that `pick` takes, once there is one.
+fn row_where(sb: &Sandbox, what: &str, needle: &str, pick: impl Fn(&Value) -> bool) -> String {
+    wait_until(what, READY, || sb.rows(needle).into_iter().filter(|r| r["id"].is_string()).find(|r| pick(r)).and_then(|r| r["id"].as_str().map(String::from)))
+}
+
+/// No row naming `needle` but volumes (a stack's named volume outlives it).
+fn rows_gone(sb: &Sandbox, needle: &str) -> bool {
+    sb.rows(needle).iter().filter(|r| r["id"].is_string()).all(|r| kind_of(r).contains("volume"))
+}
+
+/// No engine container whose name holds `needle`, when a Podman can look.
+#[track_caller]
+fn no_container(fx: &Fixture, needle: &str) {
+    if let Some(engine) = fx.engine() {
+        assert!(!engine.containers.iter().any(|c| c.contains(needle)), "containers left for {needle}: {:?}", engine.containers);
+    }
+}
+
+/// A top-level row's name.
+fn name_of(row: &Value) -> &str {
+    row["name"].as_str().unwrap_or_default()
+}
+
 fn failed_job(answer: &Value) -> Option<String> {
     let job = &answer["job"];
     (job["state"] == "failed").then(|| ["detail", "error", "message"].iter().find_map(|key| job[*key].as_str()).map_or_else(|| job.to_string(), String::from))
@@ -1151,13 +1227,13 @@ fn files_stacks_stay_apart_until_joined() {
     assert!(!text.contains("PROBE_OK"), "B reached A's api before joining");
 
     let net = "team-dev";
-    a.network(true, net, &stack_a).ok();
-    b.network(true, net, &stack_b).ok();
+    a.network(true, net, &stack_a).done();
+    b.network(true, net, &stack_b).done();
     let (seen, _) = wait_until("B reaching A once both joined", READY, || probes(seen).filter(|(_, last)| last.contains("PROBE_OK")));
 
-    a.network(false, net, &stack_a).ok();
+    a.network(false, net, &stack_a).done();
     wait_until("B losing A once A left", READY, || probes(seen).filter(|(_, last)| last.contains("PROBE_FAIL")));
-    b.network(false, net, &stack_b).ok();
+    b.network(false, net, &stack_b).done();
     if let Some(engine) = fx.engine() {
         assert!(!engine.networks.contains(net), "{net} is still there after both left: {:?}", engine.networks);
     }
@@ -1227,7 +1303,7 @@ fn files_stacks_rows_show() {
 
     for (needle, rows) in [(&stack, stack_rows), (&kube, pod_rows)] {
         let row = rows.iter().find(|r| r["id"].is_string()).unwrap_or_else(|| panic!("no row with an id: {rows:?}"));
-        sb.stop_row(&row["id"]).ok();
+        sb.stop_row(&row["id"]).done();
         wait_until(&format!("{needle} stopped"), GONE, || sb.rows(needle).iter().all(|r| !state_of(r).contains("run")).then_some(()));
     }
 }
@@ -1259,6 +1335,151 @@ fn files_stacks_clear_removes_them() {
         assert_eq!(before.networks, after.networks, "private networks left");
         assert!(after.volumes.iter().any(|v| v.contains(&volume)), "the retained volume was removed");
     }
+}
+
+// The Sandbox tab's own buttons, each with the method and arguments the tab sends.
+
+#[test]
+#[ignore]
+fn files_stacks_row_actions_start_restart_delete() {
+    let Some(mut fx) = Fixture::start_containers("stacks-actions") else { return };
+    let sb = fx.sandbox("actions");
+    let (stack, port, seed) = (unique("acts"), free_port(), unique("seed"));
+    let file = from_sandbox(&sb.write("acts/compose.yaml", &web_api_db(&stack, port, &seed)));
+    sb.stack_up(&file, &stack).ok();
+    let up = |what: &str| {
+        wait_until(what, READY, || get(port, "/order").filter(|b| b.contains(&seed)));
+    };
+    let down = |what: &str| wait_until(what, GONE, || (!answers(local(port))).then_some(()));
+    up("the stack answering");
+
+    // One service's row: that service's own compose job.
+    let web = row_where(&sb, "web's row", &stack, |r| !kind_of(r).contains("stack") && !kind_of(r).contains("volume") && name_of(r).contains("web"));
+    sb.act(&web, "stop").done();
+    down("web stopped from its row");
+    sb.act(&web, "start").done();
+    up("web started from its row");
+    sb.act(&web, "restart").done();
+    up("web after a restart from its row");
+
+    // The whole stack's row.
+    let whole = row_where(&sb, "the stack's row", &stack, |r| kind_of(r).contains("stack"));
+    assert!(whole.starts_with("stack:"), "the stack's row id is not stack:<chat>/<project>: {whole}");
+    sb.act(&whole, "stop").done();
+    down("the stack stopped from its row");
+    sb.act(&whole, "start").done();
+    up("the stack started from its row");
+    sb.act(&whole, "restart").done();
+    up("the stack after a restart from its row");
+    sb.act(&whole, "delete").done();
+    down("the stack deleted from its row");
+    wait_until("the stack's rows gone", GONE, || rows_gone(&sb, &stack).then_some(()));
+    no_container(&fx, &stack);
+}
+
+#[test]
+#[ignore]
+fn files_stacks_image_run_row_is_one_shot() {
+    let Some(mut fx) = Fixture::start_containers("stacks-imagerun") else { return };
+    let sb = fx.sandbox("imagerun");
+    let conv = sb.chat.conv.clone();
+    sb.call("sandbox_run", json!({"command": "sleep 600", "image": BUSYBOX, "background": true}), UP).ok();
+    let id = row_where(&sb, "the image run's row", &conv, |r| name_of(r).contains("-run-"));
+    let name = sb.rows(&conv).iter().find(|r| r["id"] == id.as_str()).map(|r| name_of(r).to_string()).unwrap_or_default();
+    let again = sb.act(&id, "restart").refused();
+    assert!(again.text.contains("one-shot"), "a restart of an image run was refused for another reason: {}", again.text);
+    sb.act(&id, "delete").done();
+    wait_until("the image run's row gone", GONE, || sb.rows(&conv).iter().all(|r| r["id"] != id.as_str()).then_some(()));
+    no_container(&fx, &name);
+}
+
+#[test]
+#[ignore]
+fn files_stacks_compose_page_apply_and_service_actions() {
+    let Some(mut fx) = Fixture::start_containers("stacks-compose") else { return };
+    let sb = fx.sandbox("compose");
+    let conv = sb.chat.conv.clone();
+    let (stack, port, seed) = (unique("page"), free_port(), unique("seed"));
+    let file = from_sandbox(&sb.write("page/compose.yaml", &web_api_db(&stack, port, &seed)));
+    sb.compose_apply(&file);
+    let up = |what: &str| {
+        wait_until(what, READY, || get(port, "/order").filter(|b| b.contains(&seed)));
+    };
+    let down = |what: &str| wait_until(what, GONE, || (!answers(local(port))).then_some(()));
+    up("the applied project answering");
+    let rows = wait_until("the project's rows", READY, || Some(sb.rows(&stack)).filter(|r| r.iter().any(|r| kind_of(r).contains("stack"))));
+    let foreign: Vec<&Value> = rows.iter().filter(|r| r["id"].is_string() && !kind_of(r).contains("volume") && r["owner_chat"] != conv.as_str()).collect();
+    assert!(foreign.is_empty(), "rows of the project are not under its chat {conv}: {foreign:?}");
+
+    // The Compose page's service buttons: `sandbox_service_action(service, action)`.
+    sb.panel("sandbox_service_action", json!(["web", "stop"]), UP).done();
+    down("web stopped from the Compose page");
+    sb.panel("sandbox_service_action", json!(["web", "start"]), UP).done();
+    up("web started from the Compose page");
+    sb.panel("sandbox_service_action", json!(["web", "restart"]), UP).done();
+    up("web after a restart from the Compose page");
+}
+
+#[test]
+#[ignore]
+fn files_stacks_run_image_create_then_start() {
+    let Some(mut fx) = Fixture::start_containers("stacks-create") else { return };
+    let sb = fx.sandbox("create");
+    let conv = sb.chat.conv.clone();
+    let (name, port, token) = (unique("made"), free_port(), unique("made"));
+    let serve = format!("mkdir -p /www; echo {token} > /www/index.html; exec httpd -f -p 80 -h /www");
+    let spec = json!({"name": name, "image": BUSYBOX, "command": ["sh", "-c", serve], "ports": [{"guest_port": 80, "host_port": port}], "chat_id": conv});
+    sb.panel("sandbox_container_create", json!([spec, sb.generation()]), UP).done();
+    // The Run image page reads the new row back as kind `container`.
+    let id = row_where(&sb, "the created row", &name, |r| kind_of(r) == "container");
+    sb.act(&id, "start").done();
+    wait_until("the created container answering", READY, || get(port, "/").filter(|b| b.contains(&token)));
+    sb.act(&id, "delete").done();
+    wait_until("its port to close", GONE, || (!answers(local(port))).then_some(()));
+    wait_until("its row gone", GONE, || sb.rows(&name).iter().all(|r| r["id"] != id.as_str()).then_some(()));
+    no_container(&fx, &name);
+}
+
+#[test]
+#[ignore]
+fn files_stacks_activity_jobs_cancel_and_timeline() {
+    let Some(mut fx) = Fixture::start_containers("stacks-activity") else { return };
+    let sb = fx.sandbox("activity");
+    let conv = sb.chat.conv.clone();
+    let stack = unique("slow");
+    // A build that takes minutes: its job still runs when the Activity page looks.
+    sb.write("slow/slow/Dockerfile", &format!("FROM {BUSYBOX}\nRUN sleep 600\n"));
+    let file = from_sandbox(&sb.write("slow/compose.yaml", &format!("name: {stack}\nservices:\n  slow:\n    build: ./slow\n")));
+    sb.compose_apply(&file);
+
+    let ours = |j: &&Value| j.to_string().contains(&stack) || j.to_string().contains(&conv);
+    let jobs = || sb.panel("sandbox_jobs", json!(["", 100]), CALL).done().value["items"].as_array().cloned().unwrap_or_default();
+    let job = wait_until("the stack's job running in sandbox_jobs", READY, || jobs().iter().filter(ours).find(|j| j["state"] == "running").cloned());
+    let id = job["id"].as_str().unwrap_or_else(|| panic!("a job without an id: {job}")).to_string();
+    sb.panel("sandbox_job_cancel", json!([id]), CALL).done();
+    let ended = wait_until("the job no longer running", READY, || jobs().into_iter().find(|j| j["id"] == id.as_str()).filter(|j| j["state"] != "running"));
+    assert_ne!(ended["state"], "done", "a cancelled job ended done: {ended}");
+    let timeline = sb.panel("sandbox_timeline", json!([id, null]), CALL).done();
+    assert!(timeline.value["events"].as_array().is_some_and(|e| !e.is_empty()), "the job's timeline is empty: {}", timeline.text);
+}
+
+#[test]
+#[ignore]
+fn files_stacks_service_row_terminal_and_inspect() {
+    let Some(mut fx) = Fixture::start_containers("stacks-inspect") else { return };
+    let sb = fx.sandbox("inspect");
+    let (stack, token) = (unique("look"), unique("look"));
+    let file = from_sandbox(&sb.write("look/compose.yaml", &api_a(&stack, &token)));
+    sb.stack_up(&file, &stack).ok();
+    let id = row_where(&sb, "the running service's row", &stack, |r| !kind_of(r).contains("stack") && name_of(r).contains("api-a") && state_of(r).contains("run"));
+    // What a container row's Terminal and Inspect tabs call, with the tab's arguments.
+    sb.panel("sandbox_shell", json!([id]), CALL).done();
+    let inspect = sb.panel("sandbox_inspect", json!([id]), CALL).done();
+    assert!(inspect.value["inspection"].is_object(), "sandbox_inspect gave no inspection: {}", inspect.text);
+    let processes = wait_until("httpd in the process list", READY, || Some(sb.panel("sandbox_processes", json!([id, ""]), CALL).done()).filter(|p| p.text.contains("httpd")));
+    assert!(!processes.text.is_empty());
+    let files = sb.panel("sandbox_files", json!([id, "/www"]), CALL).done();
+    assert!(files.text.contains("index.html"), "the service's /www does not list index.html: {}", files.text);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1366,9 +1587,8 @@ fn cluster_k8s_stop_and_clear() {
     let Some(mut fx) = Fixture::start_cluster_case("k8s-stop", CLUSTER_MIN_GB) else { return };
     let sb = fx.sandbox("k8s-stop");
     start_cluster(&sb);
-    let claim = "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: walls-claim\nspec:\n  accessModes: [ReadWriteOnce]\n  resources:\n    requests: {storage: 16Mi}\n";
-    sb.write("k8s/claim.yaml", claim);
-    sb.k8s("kubectl apply -f k8s/claim.yaml", CALL).ok();
+    sb.write("k8s/claim.yaml", CLAIM);
+    sb.k8s("kubectl apply -f work/k8s/claim.yaml", CALL).ok();
     let uses = "  volumes:\n  - name: data\n    persistentVolumeClaim: {claimName: walls-claim}\n";
     let rel = sb.write("k8s/user.yaml", &pod("walls-user", BUSYBOX, SLEEP, uses, "    volumeMounts:\n    - {name: data, mountPath: /data}\n"));
     apply_and_wait(&sb, &rel, "walls-user");
@@ -1403,6 +1623,48 @@ fn cluster_k8s_second_cluster_survives_a_stop() {
     // ponytail: the idle machine's own stop is timed by the guests set (S9.3's idle limit);
     // here only that no cluster row is left running to hold it up.
     assert!(b.rows("").iter().filter(|r| kind_of(r).contains("cluster")).all(|r| !state_of(r).contains("run")), "a cluster row still runs");
+}
+
+#[test]
+#[ignore]
+fn cluster_k8s_clusters_page_actions() {
+    let Some(mut fx) = Fixture::start_cluster_case("k8s-page", CLUSTER_MIN_GB) else { return };
+    let sb = fx.sandbox("k8s-page");
+    let conv = sb.chat.conv.clone();
+    let (tag, token) = (format!("{OWN_IMAGE}page:{}", unique("t")), unique("page"));
+    sb.write("img/Dockerfile", &format!("FROM {BUSYBOX}\nRUN echo {token} > /token\n"));
+    sb.call("sandbox_image_build", json!({"context": from_sandbox("img"), "tag": tag}), UP).ok();
+    start_cluster(&sb);
+    // The Clusters page's buttons: `sandbox_kube_action(action, args, generation)` with the
+    // generation its overview gave.
+    let generation = generation_in(&sb.panel("sandbox_kube_overview", json!([conv]), CALL).value).unwrap_or(0);
+    let page = |action: &str, args: Value| sb.panel("sandbox_kube_action", json!([action, args, generation]), UP).done();
+    page("image_load", json!({"image": tag}));
+    let rel = sb.write("k8s/page.yaml", &pod("walls-page", &tag, r#"["sh", "-c", "cat /token; exec sleep 3600"]"#, "", ""));
+    page("apply", json!({"manifest": from_sandbox(&rel)}));
+    wait_until("the page's pod ready", READY, || pod_ready(&sb.k8s("kubectl get pod walls-page -o json", CALL).out()).then_some(()));
+    let logs = page("logs", json!({"target": "walls-page"}));
+    assert!(logs.text.contains(&token), "the page's logs do not show the pod's line: {}", logs.text);
+    page("cluster_remove", json!({}));
+    wait_until("kubectl no longer reaching the removed cluster", CLUSTER_UP, || (sb.k8s("kubectl get nodes -o json", CALL).answer != Answer::Ok).then_some(()));
+    assert!(sb.rows(&conv).iter().filter(|r| kind_of(r).contains("cluster")).all(|r| !state_of(r).contains("run")), "the removed cluster's row still runs");
+}
+
+#[test]
+#[ignore]
+fn cluster_k8s_survives_a_restart() {
+    let Some(mut fx) = Fixture::start_cluster_case("k8s-restart", CLUSTER_MIN_GB) else { return };
+    let mut sb = fx.sandbox("k8s-restart");
+    start_cluster(&sb);
+    sb.write("k8s/claim.yaml", CLAIM);
+    sb.k8s("kubectl apply -f work/k8s/claim.yaml", CALL).ok();
+    fx.restart_backend(&mut sb);
+    // The same chat asks again: its own cluster back, never a second one.
+    start_cluster(&sb);
+    let claims = sb.k8s("kubectl get pvc walls-claim -o name", CALL).ok().out();
+    assert!(claims.contains("walls-claim"), "the claim did not survive the restart: {claims}");
+    let clusters = sb.rows("").into_iter().filter(|r| r["id"].is_string() && kind_of(r).contains("cluster")).count();
+    assert_eq!(clusters, 1, "not one cluster row after the restart");
 }
 
 // ---------------------------------------------------------------------------------------
