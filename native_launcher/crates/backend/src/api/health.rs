@@ -77,6 +77,10 @@ const WORKER_BUSY_CPU: f64 = 0.5;
 const LOOK_LIMIT: Duration = Duration::from_secs(8);
 /// Folder sizes and the small files read for a report.
 const FILES_LIMIT: Duration = Duration::from_secs(3);
+/// The VM's part (`sandbox_vm`): its state and a `podman ps` in the machine, whose own limit
+/// is 60 s. `ducky_health` is a 30 s read: on the Intel Mac's 1-CPU VM a slow `ps` stopped the
+/// whole call ("did not answer within 30 s"). A VM that doesn't answer in time reads null.
+const VM_LIMIT: Duration = Duration::from_secs(10);
 /// Folder sizes are walked at most this often: tens of thousands of chat files take
 /// seconds on a busy disk.
 const STORAGE_TTL: Duration = Duration::from_secs(600);
@@ -926,7 +930,8 @@ async fn snapshot(api: Arc<Api>, args: Fields) -> Result<Value, String> {
             Err(failed) => json!({"error": failed}),
         };
     }
-    out["sandbox_idle"] = tokio::task::spawn_blocking(|| sandbox_idle(crate::sandbox::vm::idle::health_snapshot())).await.unwrap_or(Value::Null);
+    let vm = probe(VM_LIMIT, crate::sandbox::vm::idle::health_snapshot).await;
+    out["sandbox_idle"] = tokio::task::spawn_blocking(move || sandbox_idle(vm)).await.unwrap_or(Value::Null);
     let found = findings::findings(&out, now());
     out["findings"] = found.into();
     Ok(out)
@@ -1216,6 +1221,22 @@ pub fn check(what: &str, body: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_vm_that_does_not_answer_in_time_reads_null_and_holds_nothing_up() {
+        // Inside the tool's own limit, with room for the rest of the report.
+        assert!(VM_LIMIT.as_secs_f64() < crate::mcp::limits::QUICK_READ_LIMIT_S / 2.0);
+        let begun = Instant::now();
+        let vm: Value = probe(Duration::from_millis(100), || {
+            std::thread::sleep(Duration::from_secs(2));
+            json!({"state": "ready"})
+        })
+        .await;
+        assert!(vm.is_null() && begun.elapsed() < Duration::from_secs(1), "{vm} after {:?}", begun.elapsed());
+        // The idle part still carries its counters with an unknown VM.
+        let idle = sandbox_idle(vm);
+        assert!(idle["sandbox_vm"].is_null() && idle["sampler_ticks"].is_u64());
+    }
 
     #[test]
     fn the_idle_sources_are_in_the_snapshot_and_move_with_their_counters() {

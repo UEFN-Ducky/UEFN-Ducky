@@ -68,10 +68,13 @@ pub fn engine_tag() -> String {
 /// The walls cases' variable: set, this PC must have an engine, and a live case that finds
 /// none fails instead of saying unsupported.
 pub const REQUIRE_ENGINE: &str = "WALLS_LIVE_REQUIRE_VM";
-/// One engine question (`sandbox_open` on an open sandbox): a read, it answers at once.
+/// One engine question (`sandbox_open` on an open sandbox). The product sets it no limit, and
+/// asked right after the VM came up (`vm_up_once`) it waits on that machine: on the Intel
+/// Mac's 1-CPU VM all 16 data cases ended at 30 s ("no answer within 30 s"), so a slow answer
+/// is waited for; one that never comes still fails, named.
 /// Never `sandbox_status`: that is a panel method, and `/mcp` hands unknown names to the
 /// Python tool server, which a bare backend (CI) does not have (`server::DOWN`).
-pub const STATUS: Duration = Duration::from_secs(30);
+pub const STATUS: Duration = Duration::from_secs(5 * 60);
 
 pub fn engine_required() -> bool {
     std::env::var_os(REQUIRE_ENGINE).is_some()

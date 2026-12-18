@@ -219,7 +219,9 @@ cases! {
     /// E22: an inheritable handle to a file outside can't be read inside the walls (S2.10).
     review_inherited_handle [ANY_HOST] one(5) => e22_inherited_handle;
     /// A running stack keeps the VM up past its idle limit; after `down` it stops (S6.11).
-    review_a_stack_keeps_the_vm_up [ANY_HOST] one(10), env IDLE_20 => review_stack_vm;
+    // 20 minutes: on the Intel Mac's 1-CPU VM, set-up, `up` and the 75 s idle wait used all of
+    // 10 and the case was cut in its last check (the VM stopping after `down`).
+    review_a_stack_keeps_the_vm_up [ANY_HOST] one(20), env IDLE_20 => review_stack_vm;
     /// A VM left running by a killed backend stops after the idle time (S6.11).
     // `check` waits up to 240 s itself after the backend and the VM come up: on the Intel Mac's
     // VM that set-up alone took most of 300 s, which cut the case before it asserted.
@@ -1168,8 +1170,19 @@ impl Sbx {
         out
     }
 
+    /// A command run. While the product answers that the sandbox's box is still being set up
+    /// ("try again in a minute"), it is asked again, as that answer says, for up to
+    /// [`BOX_SET_UP`]: on the Mac's 1-CPU VM the first box takes minutes. Any other answer,
+    /// a refusal included, goes back to the case as it came.
     fn run(&self, command: &str, timeout_s: u64) -> Value {
-        self.call("run", json!({"command": command, "timeout_s": timeout_s}))
+        let begun = Instant::now();
+        loop {
+            let out = self.call("run", json!({"command": command, "timeout_s": timeout_s}));
+            if !box_setting_up(&out) || begun.elapsed() > BOX_SET_UP {
+                return out;
+            }
+            std::thread::sleep(Duration::from_secs(15));
+        }
     }
 
     /// Runs `command` and fails the case unless it exits 0; its output.
@@ -1742,6 +1755,15 @@ fn ran_ok(out: &Value) -> bool {
     out["ok"] == true && out["exit_code"] == 0
 }
 
+/// How long a run waits on "still setting up this sandbox's box" before its answer stands.
+const BOX_SET_UP: Duration = Duration::from_secs(10 * 60);
+
+/// The product's answer while a sandbox's box is set up in Ducky's Linux VM (`vm` box
+/// set-up); it says to try again, so it is never the case's verdict.
+fn box_setting_up(out: &Value) -> bool {
+    out["ok"] == false && out["error"].as_str().is_some_and(|e| e.contains("still setting up this sandbox's box"))
+}
+
 fn text(out: &Value) -> String {
     out["output_tail"].as_str().or_else(|| out["output"].as_str()).unwrap_or_default().to_string()
 }
@@ -1918,6 +1940,16 @@ mod plain {
         assert!(says_sh_limit(&json!({"ok": false, "shell": "sh", "shell_note": backend::terminals::manager::WALLED_SH}).to_string()));
         assert!(!says_sh_limit(r#"{"ok":false,"shell":"sh","output_tail":"mkdir: can't create directory: No such file or directory"}"#));
         assert!(!C11_PROGRAMS.contains(&"notepad.exe"), "notepad.exe is a Store stub on Windows 11");
+    }
+
+    #[test]
+    fn a_run_asks_again_only_while_the_box_is_set_up() {
+        // The product's own answer while the box is built: asked again, never the verdict.
+        assert!(box_setting_up(&json!({"ok": false, "error": backend::sandbox::vm::shell::SETTING_UP})));
+        // Anything else is the case's answer: a refusal, a failed or a finished run.
+        assert!(!box_setting_up(&json!({"ok": false, "error": "Reading outside the sandbox is refused"})));
+        assert!(!box_setting_up(&json!({"ok": true, "exit_code": 1, "output_tail": "still setting up this sandbox's box"})));
+        assert!(!box_setting_up(&json!({"ok": true, "exit_code": 0})));
     }
 
     fn transcript(code: Option<i32>, timed_out: bool, stdout: &str) -> Transcript {
