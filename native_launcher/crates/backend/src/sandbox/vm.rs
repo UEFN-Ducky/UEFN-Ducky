@@ -1792,21 +1792,23 @@ mod tests {
     async fn an_abandoned_lease_runs_out_and_the_idle_machine_is_stopped_once() {
         let (vm, fake) = running(Os::Windows);
         assert_eq!(vm.ready_with(no_block).await, Ok(()));
+        // `after` counts from now, a little after the engine's own stamps: the "not yet" checks
+        // keep a wide margin so a slow test machine never crosses the line (CI WSL took > 1 s).
         let after = |secs: u64| Instant::now() + Duration::from_secs(secs);
         // No lease at all: the idle time (10 minutes) stops it, once.
-        assert!(!vm.engine().stop_if_idle(after(599)));
+        assert!(!vm.engine().stop_if_idle(after(540)));
         assert!(vm.engine().stop_if_idle(after(601)));
         assert!(!vm.engine().stop_if_idle(after(1300)), "already stopped");
         assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
-        // Woken again; its holder takes a 5 s lease and goes away without giving it back.
+        // Woken again; its holder takes a 60 s lease and goes away without giving it back.
         *fake.state.lock().unwrap() = (true, true);
         assert_eq!(vm.ready_with(no_block).await, Ok(()));
-        let lease = vm.acquire_lease(&owner(), Duration::from_secs(5)).unwrap();
-        assert!(!vm.engine().stop_if_idle(after(4)), "an active lease keeps the machine");
-        assert!(!vm.engine().stop_if_idle(after(5 + 598)), "idle counts from the lease's end");
-        assert!(vm.engine().stop_if_idle(after(5 + 602)), "the lease ran out by itself");
+        let lease = vm.acquire_lease(&owner(), Duration::from_secs(60)).unwrap();
+        assert!(!vm.engine().stop_if_idle(after(30)), "an active lease keeps the machine");
+        assert!(!vm.engine().stop_if_idle(after(60 + 540)), "idle counts from the lease's end");
+        assert!(vm.engine().stop_if_idle(after(60 + 602)), "the lease ran out by itself");
         assert_eq!(fake.stops.load(Ordering::SeqCst), 2);
-        assert_eq!(vm.release_lease(&lease), Ok(()), "still inside its 5 s on the real clock");
+        assert_eq!(vm.release_lease(&lease), Ok(()), "still inside its 60 s on the real clock");
         // A lease that ran out is a stale id for its late holder.
         let gone = vm.acquire_lease(&owner(), Duration::ZERO).unwrap();
         assert_eq!(vm.release_lease(&gone), Err(VmError::NotFound { name: format!("lease {}", gone.generation.0) }));
