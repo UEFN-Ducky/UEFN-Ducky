@@ -213,6 +213,21 @@ impl Versions {
         ok
     }
 
+    /// `clear_starts`: `version` started fine, so its failed-start count goes back to zero.
+    /// A bad mark stays. Without this every hop onto a version (an old build's start hand-off,
+    /// an update switch) counted, and the third launch marked a healthy version bad: PCs on
+    /// 1.2.498 saw '1.2.549 isn't ready.' and stayed on the old build.
+    pub fn clear_starts(&self, version: &str) {
+        let mut boot = self.read_boot();
+        let mut row = Self::boot_row(&boot, version);
+        if !row.get("starts").is_some_and(truthy) {
+            return;
+        }
+        row.insert("starts".into(), json!(0));
+        boot.insert(version.to_string(), Value::Object(row));
+        let _ = write_json(&self.root.join(BOOT_FILE), &Value::Object(boot));
+    }
+
     /// `write_handover`: window state for the version this one switches to.
     pub fn write_handover(&self, state: &Value) -> std::io::Result<()> {
         let mut state = state.as_object().cloned().unwrap_or_default();
@@ -331,6 +346,23 @@ pub(crate) mod tests {
         versions.write_current("2.0.0", "", &installed); // bad: the install it is
         let current = read_json(&versions.root.join(CURRENT_FILE)).unwrap();
         assert_eq!((&current["version"], &current["dir"]), (&json!("1.0.0"), &json!(installed.to_string_lossy())));
+        let _ = fs::remove_dir_all(versions.root.parent().unwrap());
+    }
+
+    #[test]
+    fn a_version_that_started_fine_clears_its_count_and_a_bad_one_stays_bad() {
+        let versions = temp("clear");
+        versions.clear_starts("2.0.0"); // no row: nothing written
+        assert!(versions.read_boot().is_empty());
+        for _ in 0..3 {
+            assert!(versions.record_start("2.0.0") && versions.record_start("2.0.0"));
+            versions.clear_starts("2.0.0");
+            assert_eq!(versions.read_boot()["2.0.0"]["starts"], 0);
+        }
+        assert!(!versions.is_bad("2.0.0"), "launches that each started fine never make it bad");
+        assert!(versions.record_start("3.0.0") && versions.record_start("3.0.0") && !versions.record_start("3.0.0"));
+        versions.clear_starts("3.0.0");
+        assert!(versions.is_bad("3.0.0") && !versions.record_start("3.0.0"));
         let _ = fs::remove_dir_all(versions.root.parent().unwrap());
     }
 

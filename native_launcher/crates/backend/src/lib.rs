@@ -738,6 +738,10 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
             // read `Stages: launch 0.0s` with no heartbeat, so a start-up death and one hours
             // in looked the same. The window's first call adds `page_started` (panel.rs).
             let _ = tokio::task::spawn_blocking(|| api::reports::boot::stage("hello")).await;
+            // This version started: reset its failed-start count in versions/boot.json
+            // (Python's app_versions.clear_starts), or the next hops mark it bad.
+            let versions = api::update::versions::Versions::of(api.repos.data_dir());
+            let _ = tokio::task::spawn_blocking(move || versions.clear_starts(api::site::app_version())).await;
             tokio::spawn(api::reports::boot::run_heartbeat(|| crate::agent::turn::state::RUNS.running().len()));
             if sends {
                 api::usage_events::app_opened(&api, &before.end, &before.how, None).await;
