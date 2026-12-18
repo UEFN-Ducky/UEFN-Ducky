@@ -716,12 +716,41 @@ impl Fixture {
     }
 }
 
+/// Removes `chat`'s named volumes the way a person does, before the chat itself is cleared: its
+/// stacks go down (nothing mounts them then), then the Volumes page's remove for each one, asked
+/// for this chat (`conv_id`). A cleared chat's volumes outlive it and block
+/// `--remove-sandbox-vm` ("no verified recovery copy"). A volume that stays is printed with the
+/// product's answer, never hidden.
+fn remove_chat_volumes(chat: &Chat, app_data: &Path) {
+    let list = || chat.panel(app_data, "sandbox_volumes", json!({"conv_id": chat.conv}), CALL);
+    let first = list();
+    let vols = first.value["volumes"].as_array().cloned().unwrap_or_default();
+    let mut projects: Vec<String> = vols.iter().filter_map(|v| v["owner"]["project"].as_str().map(String::from)).collect();
+    projects.sort();
+    projects.dedup();
+    for project in &projects {
+        let _ = chat.call("sandbox_stack_down", json!({"name": project}), UP);
+    }
+    for _ in 0..vols.len() {
+        let page = list();
+        let Some(v) = page.value["volumes"].as_array().and_then(|a| a.first()).cloned() else { return };
+        let args = json!({"volume_id": v["id"], "identity": v["identity"], "generation": page.value["generation"], "conv_id": chat.conv});
+        let gone = chat.panel(app_data, "sandbox_volume_remove", args, CALL);
+        if gone.value["ok"] != true {
+            eprintln!("walls-live: {}: volume {} was NOT removed: {}", chat.conv, v["name"], gone.text);
+            return;
+        }
+    }
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
+        let app_data = shared_data().map(|d| d.join("UEFN-Ducky")).unwrap_or_else(|| self.root.app_data());
         for chat in &self.chats {
             if self.clusters {
                 let _ = chat.call("sandbox_k8s_stop", json!({"force": true}), CALL);
             }
+            remove_chat_volumes(chat, &app_data);
             let _ = chat.call("sandbox_clear", json!({}), Duration::from_secs(300));
         }
         // A stack's named volume outlives its clear (`ducky-vol-walls-*.orders`): each goes the
@@ -1468,7 +1497,17 @@ fn files_stacks_compose_page_apply_and_service_actions() {
     let conv = sb.chat.conv.clone();
     let (stack, port, seed) = (unique("page"), free_port(), unique("seed"));
     let file = from_sandbox(&sb.write("page/compose.yaml", &web_api_db(&stack, port, &seed)));
-    sb.compose_apply(&file);
+    let applied = sb.compose_apply(&file);
+    // Each service's job ends done (its own detail when not), before the port is asked.
+    let jobs: Vec<String> = applied.value["jobs"].as_array().into_iter().flatten().filter_map(|j| j["job"]["id"].as_str().or_else(|| j["id"].as_str()).map(String::from)).collect();
+    assert!(!jobs.is_empty(), "the apply started no job: {}", applied.text);
+    for id in &jobs {
+        let job = wait_until(&format!("apply job {id} to end"), UP, || {
+            let job = sb.panel("sandbox_job", json!([id]), CALL).done().value["job"].clone();
+            (!matches!(job["state"].as_str(), Some("running" | "queued"))).then_some(job)
+        });
+        assert_eq!(job["state"], "done", "apply job {id} did not end done: {job}");
+    }
     let up = |what: &str| {
         wait_until(what, READY, || get(port, "/order").filter(|b| b.contains(&seed)));
     };

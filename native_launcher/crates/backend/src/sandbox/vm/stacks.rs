@@ -935,6 +935,19 @@ fn runner_after_download<T>(runner: impl Fn() -> Result<T, String>, download: im
     runner()
 }
 
+/// [`live_runner`] for the Sandbox tab's Compose preview: never wakes the VM, but a running VM
+/// without docker-compose yet gets it, the same pinned, hash-checked download
+/// [`live_runner_downloading`] makes. Blocking.
+pub fn live_runner_fetching(chat: &str) -> Result<Live, String> {
+    runner_after_download(|| live_runner(chat), |linux| block_on(compose::ensure_pinned(linux))?)
+}
+
+/// The VM isn't there to look at (not started in this run, or stopped): the one state where
+/// "start Ducky's VM" is the fix.
+pub fn vm_away(error: &str) -> bool {
+    error == NO_VM || error == VM_STOPPED
+}
+
 /// [`live_runner`] for `sandbox_stack_up`, the one call that starts something: it wakes the
 /// VM as a job does ([`wake_vm`]) and downloads docker-compose (pinned and hash-checked,
 /// `compose::ensure_compose`), waiting for both. `live_runner` itself only looks: it told the
@@ -1152,6 +1165,15 @@ mod production_tests {
         assert_eq!(tools.matches("stacks::live_runner_downloading(").count(), 1);
         let up = &tools[tools.find("async fn sandbox_stack_up(").unwrap()..tools.find("async fn sandbox_stack_down(").unwrap()];
         assert!(up.contains("stack_tool(args, who, Some(what), true,"), "{up}");
+    }
+
+    #[test]
+    fn the_tabs_preview_fetches_compose_but_never_wakes() {
+        let source = include_str!("stacks.rs");
+        let body = &source[source.find("pub fn live_runner_fetching(").unwrap()..source.find("pub fn vm_away(").unwrap()];
+        assert!(body.contains("runner_after_download(") && body.contains("ensure_pinned") && !body.contains("wake"), "{body}");
+        assert!(vm_away(NO_VM) && vm_away(VM_STOPPED) && !vm_away(NO_COMPOSE));
+        assert!(include_str!("../panel.rs").contains("stacks::live_runner_fetching(&chat)"));
     }
 
     /// live_runner's facts take the sandbox's own level, the one place that decides it.

@@ -238,7 +238,8 @@ pub fn shell_target(
     if let Some(cwd) = app_cwd.filter(|_| service.is_empty()) {
         return Ok(ShellTarget::Folder(cwd));
     }
-    let named = |r: &&crate::sandbox::vm::logs::ContainerRow| r.name == name && (service.is_empty() || r.service == service);
+    // By its name or its container's (the tab's container row sends the container name).
+    let named = |r: &&crate::sandbox::vm::logs::ContainerRow| (r.name == name || r.container == name) && (service.is_empty() || r.service == service);
     match rows.iter().filter(named).find(|r| r.conv_id == conv_id) {
         Some(row) if !row.running => Err(START_IT_FIRST.into()),
         Some(row) => Ok(ShellTarget::Container(row.container.clone())),
@@ -1758,6 +1759,10 @@ mod tests {
         assert_eq!(shell_title("chat-1", "", ""), "sandbox:chat-1:");
         assert_eq!(shell_title("chat-1", "shop", "api"), "sandbox:chat-1:shop/api");
         assert_eq!(shell_target("chat-1", "nope", "", &rows(), None, "/sbx/work").unwrap_err(), "No app or container named 'nope' in this sandbox.");
+        // The tab's container row sends the container's name: found for its own chat only.
+        assert_eq!(shell_target("chat-1", "shop-api-1", "", &rows(), None, "/sbx/work"), Ok(ShellTarget::Container("shop-api-1".into())));
+        assert_eq!(shell_target("chat-1", "their-box", "", &rows(), None, "/sbx/work").unwrap_err(), super::OTHER_CHAT);
+        assert_eq!(shell_target("chat-1", "shop-db-1", "", &rows(), None, "/sbx/work").unwrap_err(), super::START_IT_FIRST);
     }
 
     #[test]

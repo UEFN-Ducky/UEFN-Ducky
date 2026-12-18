@@ -1933,6 +1933,9 @@ fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory
             let Some(row) = inv.snapshots().into_iter().flat_map(|s| s.rows).find(|r| r.id == target) else {
                 return refuse("not_found", format!("No row '{target}' in the Sandbox tab: refresh it."));
             };
+            if let Some(no) = one_shot(&action, &row.name) {
+                return no;
+            }
             // One container of a Kubernetes-file pod: the pod's own start, stop or restart.
             if let Some(pod) = pod_of(&row).filter(|_| matches!(action.as_str(), "start" | "stop" | "restart")) {
                 let id = format!("{}/{pod}", row.owner_chat);
@@ -2176,6 +2179,12 @@ fn stop_container_row(row: &inventory::Row, restart: bool) -> Value {
         out
     })
     .unwrap_or_else(|error| json!({"ok": false, "code": "disconnected", "error": error}))
+}
+
+/// Start or Restart on an image run, refused at once (never from a job that answers later): a
+/// run is one-shot, its Stop removes it.
+fn one_shot(action: &str, name: &str) -> Option<Value> {
+    (matches!(action, "start" | "restart") && vm::run_image::is_run_name(name)).then(|| json!({"ok": false, "code": "unsupported", "error": IMAGE_RUN_ONE_SHOT}))
 }
 
 /// What the tab says about an image run: why its row goes when it stops and offers no Start.
@@ -2861,6 +2870,19 @@ mod tests {
         let actions = body_of("fn row_actions_with(");
         assert_eq!(actions.matches("relist_shared();").count() + actions.matches("relist(&inv);").count() + actions.matches("relist(inv);").count(), 3, "stop/restart, start, delete");
         assert!(actions.contains("let current = rows::generation(Some(inv));") && actions.contains("seen != current"));
+    }
+
+    #[test]
+    fn an_image_runs_start_and_restart_are_refused_at_once() {
+        for action in ["start", "restart"] {
+            let no = one_shot(action, "ducky-chat-a-run-3").expect("refused");
+            assert_eq!((&no["ok"], &no["code"], &no["error"]), (&json!(false), &json!("unsupported"), &json!(IMAGE_RUN_ONE_SHOT)), "{action}");
+        }
+        assert!(one_shot("stop", "ducky-chat-a-run-3").is_none() && one_shot("delete", "ducky-chat-a-run-3").is_none());
+        assert!(one_shot("restart", "shop-web-1").is_none(), "only image runs");
+        // Answered before any job is deferred: the click itself says no.
+        let body = body_of("fn row_actions_with(");
+        assert!(body.find("one_shot(&action, &row.name)").unwrap() < body.find("stop_container_row(&row, restart)").unwrap());
     }
 
     #[test]

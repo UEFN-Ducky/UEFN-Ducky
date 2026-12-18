@@ -127,7 +127,11 @@ pub fn rows_with(inv: Option<&Inventory>, native: Vec<Snapshot>, cursor: &str, l
             let state = if s.live { r.state.as_str() } else { "saved" };
             let native = NATIVE_KINDS.contains(&r.kind.as_str());
             // Native rows have no engine buttons; Details (`sandbox_inspect`) reads them.
-            let acts = if native { Vec::new() } else { actions(s, &r.state) };
+            let mut acts = if native { Vec::new() } else { actions(s, &r.state) };
+            // An image run is one-shot (`sandbox_action` refuses these): no Start, no Restart.
+            if crate::sandbox::vm::run_image::is_run_name(&r.name) {
+                acts.retain(|a| !matches!(*a, "start" | "restart"));
+            }
             let mut item = json!({
                 // The view reads `conv_id`; `owner_chat` alone grouped every row under the
                 // open chat and lost Logs of another chat's container (S9.23 rerun 5).
@@ -564,6 +568,19 @@ mod tests {
         assert_eq!((owner("p0"), owner("p1")), ("chat-ab".to_string(), "chat-ab".to_string()));
         assert_eq!(owner("q1"), "", "a pod the record doesn't know stays nobody's");
         assert_eq!(owner("r1"), "chat-z", "a label is never overwritten");
+    }
+
+    #[test]
+    fn an_image_run_row_offers_no_start_or_restart() {
+        let (inv, probe, _) = setup(EngineState::Ready, 0);
+        let ps = r#"[{"Id":"r","Names":["ducky-chat-a-run-3"],"Image":"busybox","State":"running","Status":"Up 1 second","Labels":{"ducky.chat":"chat-a"}},
+                     {"Id":"p","Names":["plain"],"Image":"busybox","State":"running","Status":"Up 1 hour","Labels":{"ducky.chat":"chat-a"}}]"#;
+        *probe.rows.lock().unwrap() = parse_ps(ps).unwrap();
+        inv.refresh("service");
+        let page = rows_with(Some(&inv), Vec::new(), "", 100, "");
+        let acts = |name: &str| page["items"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap_or_else(|| panic!("no {name}: {page}"))["actions"].clone();
+        assert_eq!(acts("ducky-chat-a-run-3"), json!(["stop", "logs"]));
+        assert_eq!(acts("plain"), json!(["stop", "restart", "logs"]));
     }
 
     #[test]
