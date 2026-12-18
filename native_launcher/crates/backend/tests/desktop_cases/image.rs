@@ -918,6 +918,10 @@ impl Drop for Ducky {
         for chat in self.sessions.values() {
             let _ = chat.call("sandbox_clear", json!({}), Duration::from_secs(300));
         }
+        // The backend stops first; then a VM it made in this case's own folder goes too.
+        let app_data = self.app_data();
+        drop(self.backend.take());
+        crate::vm_teardown::remove_own_vm(&app_data, shared_data().as_deref());
         fail_if_left(&left);
     }
 }

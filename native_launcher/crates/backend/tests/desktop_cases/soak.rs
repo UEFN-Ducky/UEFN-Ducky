@@ -950,6 +950,8 @@ impl Drop for Ducky {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // A VM the backend made in this run's own folder goes too (a shared one stays).
+        crate::vm_teardown::remove_own_vm(&self.data, shared_data().as_deref());
         fail_if_left(&left);
     }
 }

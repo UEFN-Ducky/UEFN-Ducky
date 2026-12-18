@@ -14,6 +14,8 @@ mod image;
 mod service;
 #[path = "desktop_cases/soak.rs"]
 mod soak;
+#[path = "walls_live/vm_teardown.rs"]
+mod vm_teardown;
 
 use serde_json::Value;
 use support::*;

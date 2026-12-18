@@ -49,6 +49,8 @@ mod services;
 mod caps;
 #[path = "walls_live/speed.rs"]
 mod speed;
+#[path = "walls_live/vm_teardown.rs"]
+mod vm_teardown;
 
 use std::time::Duration;
 use support::{Host, ANY_HOST};

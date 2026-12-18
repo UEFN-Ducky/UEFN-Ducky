@@ -144,14 +144,23 @@ impl DataRoot {
 
     /// Removes this root now and reports why it could not.
     pub fn remove(mut self) -> io::Result<()> {
+        self.remove_own_vm();
         let path = std::mem::take(&mut self.path);
         remove_owned(&path)
+    }
+
+    /// The Linux VM a backend made in this root's own data folder goes with the root (a shared
+    /// `WALLS_LIVE_DATA` VM is elsewhere and stays).
+    fn remove_own_vm(&self) {
+        let shared = std::env::var_os("WALLS_LIVE_DATA").map(PathBuf::from);
+        crate::vm_teardown::remove_own_vm(&self.app_data(), shared.as_deref());
     }
 }
 
 impl Drop for DataRoot {
     fn drop(&mut self) {
         if !self.path.as_os_str().is_empty() {
+            self.remove_own_vm();
             let _ = remove_owned(&self.path);
         }
     }
