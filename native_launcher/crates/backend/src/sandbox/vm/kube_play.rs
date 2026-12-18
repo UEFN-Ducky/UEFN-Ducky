@@ -53,9 +53,25 @@ pub fn network(owner: &OwnerKey) -> String {
     format!("{}kube", prefix(owner))
 }
 
+/// The folder under Ducky's sandboxes folder that holds the checked copies on macOS. Not a
+/// chat id, so no list takes it for a sandbox; a walled program sees only its own sandbox.
+const CHECKED_IN_SANDBOXES: &str = ".ducky-kube-checked";
+
 /// Where the checked copies live: outside every sandbox.
 pub fn runtime_dir() -> PathBuf {
-    crate::app_data_dir().join("kube-checked")
+    runtime_dir_for(super::engine::Os::current(), &crate::app_data_dir(), &paths::root())
+}
+
+/// Where the Podman client that opens the copy (`kube play <file>`) sees it, at the same path.
+/// Windows' Podman is a remote client that reads the file on the PC, and Linux runs the PC's
+/// own Podman: Ducky's app data. macOS runs Podman inside Lima (`limactl shell … podman`),
+/// whose only mount is the sandboxes folder, at its own path: a copy in app data was not
+/// there (`open …/kube-checked/….yaml: no such file or directory`, every apply).
+fn runtime_dir_for(os: super::engine::Os, app_data: &Path, sandboxes: &Path) -> PathBuf {
+    match os {
+        super::engine::Os::MacOs => sandboxes.join(CHECKED_IN_SANDBOXES),
+        _ => app_data.join("kube-checked"),
+    }
 }
 
 /// Who played a checked copy: kube play labels nothing with the chat, so its pods' owner comes
@@ -119,7 +135,15 @@ fn play_text(checked: &str) -> Result<String, String> {
 fn write_private(path: &Path, text: &str) -> Result<(), String> {
     use std::io::Write;
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("Could not save the checked copy: {e}"))?;
+        let mut folder = std::fs::DirBuilder::new();
+        folder.recursive(true);
+        // Owner-only: on macOS the folder sits in the sandboxes folder the Lima machine mounts.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            folder.mode(0o700);
+        }
+        folder.create(dir).map_err(|e| format!("Could not save the checked copy: {e}"))?;
     }
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
@@ -490,6 +514,37 @@ kind: Pod\nmetadata:\n  name: l1kweb\nspec:\n  containers:\n  - name: web\n    i
         let removed = clear(&vm, &s.owner, &s.runtime).unwrap();
         assert_eq!(removed, [format!("{}web-pod", prefix(&s.owner))]);
         assert!(s.runtime.join("zzzzother-0000000000000000.yaml").exists(), "another chat's copy stays");
+    }
+
+    #[test]
+    fn the_checked_copy_is_where_the_podman_client_opens_it() {
+        use super::super::engine::Os;
+        let data = Path::new("/u/Library/Application Support/UEFN-Ducky");
+        let sandboxes = data.join("sandboxes");
+        // macOS: Lima mounts only the sandboxes folder, at its own path, so the path `kube play`
+        // and `kube down` are given is there in the machine. The folder is never a chat's.
+        let mac = runtime_dir_for(Os::MacOs, data, &sandboxes);
+        assert_eq!(mac, sandboxes.join(CHECKED_IN_SANDBOXES));
+        assert!(paths::is_inside(&mac, &sandboxes) && !mac.starts_with(data.join("kube-checked")));
+        assert!(!CHECKED_IN_SANDBOXES.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'), "a dot name no sandbox list matches");
+        // Windows (a remote client reading the file on the PC) and Linux (the PC's Podman): app data.
+        for os in [Os::Windows, Os::Linux] {
+            assert_eq!(runtime_dir_for(os, data, &sandboxes), data.join("kube-checked"), "{os:?}");
+        }
+        // A play and its down name the copy in that folder, not the person's file, on every OS.
+        let s = setup(WEB);
+        let runtime = s.root.join("sandboxes").join(CHECKED_IN_SANDBOXES);
+        let vm = Vm::default();
+        sandbox_kube_apply(&vm, &s.owner, &s.sandbox, &runtime, "work/kube/web.yaml", &|_| true).unwrap();
+        sandbox_kube_delete(&vm, &s.owner, &s.sandbox, &runtime, "work/kube/web.yaml").unwrap();
+        let given: Vec<String> = vm.jobs().into_iter().filter(|j| j[0] == "kube").map(|j| j.last().unwrap().clone()).collect();
+        assert_eq!(given.len(), 2, "one play, one down");
+        assert!(given.iter().all(|g| paths::is_inside(Path::new(g), &runtime)), "{given:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&runtime).unwrap().permissions().mode() & 0o777, 0o700, "owner-only folder");
+        }
     }
 
     #[test]

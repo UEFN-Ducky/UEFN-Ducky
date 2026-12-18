@@ -56,8 +56,9 @@ mod tests {
         for pc in [r"C:\Users\Ada\AppData\Local\UEFN-Ducky\kube-checked\ab12-00.yaml", &format!(r"{ROOT}\chat-1\work\app")] {
             assert_eq!(client_path(pc).as_deref(), Some(pc));
         }
-        // Linux: the PC's own podman. macOS: podman in the Lima machine, same spelling.
-        for unix in ["/home/me/.local/share/UEFN-Ducky/kube-checked/a.yaml", "/Users/me/Library/Application Support/UEFN-Ducky/kube-checked/a.yaml"] {
+        // Linux: the PC's own podman. macOS: podman in the Lima machine, same spelling (only
+        // the sandboxes folder is mounted there, so the copy lives in it: kube_play::runtime_dir).
+        for unix in ["/home/me/.local/share/UEFN-Ducky/kube-checked/a.yaml", "/Users/me/Library/Application Support/UEFN-Ducky/sandboxes/.ducky-kube-checked/a.yaml"] {
             assert_eq!(client_path(unix).as_deref(), Some(unix));
         }
         for none in [r"\\server\share\x", "//server/share", "C:rel", ""] {
