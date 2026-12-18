@@ -501,12 +501,19 @@ fn working(ps_json: &str) -> Vec<Value> {
     };
     list.into_iter()
         .filter(|c| c["State"].as_str().is_none_or(|s| s.eq_ignore_ascii_case("running")))
-        .filter(|c| {
-            let boxed = c["Labels"]["ducky.box"].as_str().is_some_and(|v| !v.is_empty());
-            let named = c["Names"].as_array().into_iter().flatten().any(|n| n.as_str().is_some_and(|n| n.starts_with("ducky-box")));
-            !boxed && !named
-        })
+        .filter(|c| !is_box(c))
         .collect()
+}
+
+/// A chat's idle box (`guest::run_args`): named `ducky-<chat>`, made from the `ducky-box:<hash>`
+/// image (its `ducky.image` label), newer ones labelled `ducky.box`. Only the first and last
+/// were checked, so a real box counted as work and the VM never went idle (S9
+/// `review_a_vm_left_running_stops`: the held row was `ducky-<chat>`, image `ducky-box:d664…`).
+fn is_box(c: &Value) -> bool {
+    let label = |key: &str| c["Labels"][key].as_str().unwrap_or_default();
+    !label("ducky.box").is_empty()
+        || label(super::guest::IMAGE_LABEL).starts_with("ducky-box")
+        || c["Names"].as_array().into_iter().flatten().any(|n| n.as_str().is_some_and(|n| n.starts_with("ducky-box")))
 }
 
 /// When this run of Ducky first reached for the VM (unix seconds). A container started
@@ -2224,6 +2231,28 @@ pub(crate) mod tests {
         *fake.ps.lock().unwrap() = "[]".into();
         assert!(e.stop_if_idle(later(1202)));
         assert_eq!((fake.ps_asked.load(Ordering::SeqCst), fake.stops.load(Ordering::SeqCst)), (2, 1));
+    }
+
+    #[test]
+    fn held_by_reads_each_container_kind() {
+        let none = HashSet::new();
+        let (born, run) = (1000, "77-live");
+        let held = |ps: &str| held_by(ps, born, run, &none);
+        // A chat's box exactly as `guest::run_args` makes it (the CI row that held the VM).
+        let real_box = r#"[{"Id":"b1","Names":["ducky-walls-live-chat"],"State":"running","StartedAt":2000,"Labels":{"ducky.chat":"walls-live-chat","ducky.image":"ducky-box:d66450a12fa0","ducky.mounts":"ae14","ducky.caps":"a320"}}]"#;
+        assert!(held(real_box).is_empty(), "an idle box never holds the VM");
+        let labelled_box = r#"[{"Id":"b2","Names":["ducky-chat"],"State":"running","StartedAt":2000,"Labels":{"ducky.box":"1"}}]"#;
+        assert!(held(labelled_box).is_empty());
+        // This run's image run holds; a gone backend's does not.
+        let run_row = |owner: &str| format!(r#"[{{"Id":"r1","Names":["ducky-chat-run-1"],"State":"running","StartedAt":2000,"Labels":{{"ducky.chat":"chat","ducky.run":"{owner}"}}}}]"#);
+        assert_eq!(held(&run_row(run)).len(), 1);
+        assert!(held(&run_row("9-gone")).is_empty());
+        // A saved container or a stack service (no run label): by its start time.
+        let saved = |started: u64| format!(r#"[{{"Id":"s1","Names":["ducky-chat-web"],"State":"running","StartedAt":{started},"Labels":{{"ducky.chat":"chat","ducky.container":"web"}}}}]"#);
+        assert_eq!(held(&saved(2000)).len(), 1, "this run's");
+        assert!(held(&saved(500)).is_empty(), "an earlier run's");
+        // Stopped containers never hold.
+        assert!(held(r#"[{"Id":"x","Names":["ducky-chat-run-2"],"State":"exited","StartedAt":2000}]"#).is_empty());
     }
 
     #[test]

@@ -101,6 +101,10 @@ pub fn run_args(spec: &BoxSpec, image: &str) -> Vec<String> {
         format!("{IMAGE_LABEL}={image}"),
         "--label".into(),
         format!("{CAPS_LABEL}={}", mounts_label(&limits)),
+        // What every reader takes for an idle box (`rows::parse_ps`, the idle stop): it waits
+        // for work and never keeps the VM up.
+        "--label".into(),
+        "ducky.box=1".into(),
         "--userns=keep-id".into(),
     ];
     args.extend(limits);
