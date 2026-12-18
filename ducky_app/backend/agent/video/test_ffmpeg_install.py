@@ -2,12 +2,17 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 import urllib.error
 import zipfile
+from pathlib import Path
 
 import pytest
 
 from backend.agent.video import ffmpeg_install as fi
+
+# The pinned download is a Windows build; elsewhere ffmpeg comes from the system (`_install_now`).
+windows_only = pytest.mark.skipif(os.name != "nt", reason="the pinned ffmpeg download is a Windows build")
 
 
 def _fake_zip(*, with_probe: bool = True) -> bytes:
@@ -48,6 +53,17 @@ def _reset_state():
     yield
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows downloads the pinned build")
+def test_elsewhere_the_system_ffmpeg_is_used_or_the_package_manager_named(monkeypatch):
+    monkeypatch.setattr(fi.shutil, "which", lambda name: None)
+    with pytest.raises(fi.FfmpegInstallError, match="package manager"):
+        fi.ensure_installed()
+    assert fi.status()["state"] == "error"
+    monkeypatch.setattr(fi.shutil, "which", lambda name: f"/usr/bin/{name}")
+    assert fi.binaries() == (Path("/usr/bin/ffmpeg"), Path("/usr/bin/ffprobe"))
+
+
+@windows_only
 def test_install_extracts_only_needed_files(monkeypatch):
     _serve(monkeypatch, _fake_zip())
     ffmpeg, ffprobe = fi.ensure_installed()
@@ -60,6 +76,7 @@ def test_install_extracts_only_needed_files(monkeypatch):
     assert not list(fi.tools_root().glob("*.part"))
 
 
+@windows_only
 def test_second_call_does_not_download_again(monkeypatch):
     calls = _serve(monkeypatch, _fake_zip())
     fi.ensure_installed()
@@ -67,6 +84,7 @@ def test_second_call_does_not_download_again(monkeypatch):
     assert len(calls) == 1
 
 
+@windows_only
 def test_checksum_mismatch_never_installs(monkeypatch):
     _serve(monkeypatch, _fake_zip(), sha="0" * 64)
     with pytest.raises(fi.FfmpegInstallError, match="corrupted"):
@@ -78,6 +96,7 @@ def test_checksum_mismatch_never_installs(monkeypatch):
     assert st["state"] == "error" and "corrupted" in st["error"]
 
 
+@windows_only
 def test_archive_without_ffprobe_is_rejected(monkeypatch):
     _serve(monkeypatch, _fake_zip(with_probe=False))
     with pytest.raises(fi.FfmpegInstallError, match="missing"):
@@ -85,6 +104,7 @@ def test_archive_without_ffprobe_is_rejected(monkeypatch):
     assert fi.binaries() is None
 
 
+@windows_only
 def test_404_says_update_the_app(monkeypatch):
     def gone(req, timeout=0):
         raise urllib.error.HTTPError(fi.FFMPEG_URL, 404, "Not Found", {}, None)
@@ -94,6 +114,7 @@ def test_404_says_update_the_app(monkeypatch):
         fi.ensure_installed()
 
 
+@windows_only
 def test_offline_says_check_connection(monkeypatch):
     def offline(req, timeout=0):
         raise urllib.error.URLError("no route")
@@ -103,6 +124,7 @@ def test_offline_says_check_connection(monkeypatch):
         fi.ensure_installed()
 
 
+@windows_only
 def test_remove_deletes_install(monkeypatch):
     _serve(monkeypatch, _fake_zip())
     fi.ensure_installed()
@@ -110,6 +132,7 @@ def test_remove_deletes_install(monkeypatch):
     assert fi.binaries() is None
 
 
+@windows_only
 def test_start_install_runs_in_background(monkeypatch):
     _serve(monkeypatch, _fake_zip())
     first = fi.start_install()
@@ -126,6 +149,7 @@ def _bundle(root):
     return d
 
 
+@windows_only
 def test_binaries_prefer_bundled(monkeypatch, tmp_path):
     d = _bundle(tmp_path)
     monkeypatch.setattr(fi, "packaged_data_root", lambda: tmp_path)
@@ -144,6 +168,7 @@ def test_bundled_dir_none_when_not_packaged_or_incomplete(monkeypatch, tmp_path)
     assert fi.bundled_dir() is None
 
 
+@windows_only
 def test_remove_never_touches_bundled(monkeypatch, tmp_path):
     d = _bundle(tmp_path)
     monkeypatch.setattr(fi, "packaged_data_root", lambda: tmp_path)
