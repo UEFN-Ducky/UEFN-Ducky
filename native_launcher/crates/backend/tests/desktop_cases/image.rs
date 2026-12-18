@@ -1643,7 +1643,10 @@ fn ducky_preview(case: &str) {
     assert_eq!(pulled["platform"], native, "{pulled}");
     assert!(pulled["source"].as_str().is_some_and(|s| s.contains(digest)), "the source isn't the pinned digest: {pulled}");
     let foreign = preview(&pinned(&lock, "PYTHON_IMAGE", Some(other_platform(native))).unwrap());
-    assert!(foreign.answer == Answer::Refused || foreign.value["preview"]["platform_ok"] == false, "an image for {} previews as runnable here: {}", other_platform(native), foreign.text);
+    // Not stored here, a foreign digest's platform is unknown until a run pulls it (the preview
+    // pulls nothing): the preview must say it doesn't know, never that it runs.
+    let p = &foreign.value["preview"];
+    assert!(foreign.answer == Answer::Refused || p["platform_ok"] == false || p["platform_known"] == false, "an image for {} previews as runnable here: {}", other_platform(native), foreign.text);
     assert!(!built["image"].is_null(), "sandbox_image_preview inspects nothing (preview.image is null): {built}");
 }
 

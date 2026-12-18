@@ -1016,7 +1016,7 @@ fn preview_answer(reg: &crate::sandbox::registry::Registry, args: &Fields) -> Va
         Err(why) => return refusal("invalid", why, None),
     };
     let r = Reference::parse(&image);
-    let mut preview = json!({"ref": asked, "image": null, "cached": false, "registry": if r.is_local() { "local_only" } else { "reachable" }, "host_platform": reg.platform, "platform_ok": true, "source": r.source(), "platform": reg.platform});
+    let mut preview = json!({"ref": asked, "image": null, "cached": false, "registry": if r.is_local() { "local_only" } else { "reachable" }, "host_platform": reg.platform, "platform_ok": true, "platform_known": false, "source": r.source(), "platform": reg.platform});
     // The store only (`Registry::peek`): asking the registry pulls the image.
     match reg.peek(&owner, &image) {
         Ok(resolved) => {
@@ -1027,7 +1027,7 @@ fn preview_answer(reg: &crate::sandbox::registry::Registry, args: &Fields) -> Va
             preview["digest"] = resolved.id.into();
         }
         Err(Unresolved::NotCached) => {
-            preview["note"] = format!("{image} isn't on this PC yet; running it pulls it.").into();
+            preview["note"] = format!("{image} isn't on this PC yet; running it pulls it, and its platform is checked then.").into();
         }
         Err(why @ Unresolved::NoGrant { .. }) => {
             preview["registry"] = "needs_login".into();
@@ -1039,9 +1039,12 @@ fn preview_answer(reg: &crate::sandbox::registry::Registry, args: &Fields) -> Va
 }
 
 /// A stored image's own platform is what runs: one that isn't this PC's previews as not
-/// runnable here (an arm64 digest read `platform_ok` on an amd64 PC).
+/// runnable here (an arm64 digest read `platform_ok` on an amd64 PC). Nothing stored: the
+/// platform is not known until a run pulls it (`platform_known: false`); the preview never
+/// pulls, so it does not claim one (the Mac VM had no copy of an arm64 digest and said ok).
 fn stored_platform(preview: &mut Value, host: &str) {
     if let Some(platform) = preview["image"]["platform"].as_str().map(String::from) {
+        preview["platform_known"] = true.into();
         preview["platform_ok"] = (platform == host).into();
         preview["platform"] = platform.into();
     }
@@ -3357,9 +3360,11 @@ mod tests {
         let mut native = json!({"platform": "linux/amd64", "platform_ok": true, "image": {"platform": "linux/amd64"}});
         stored_platform(&mut native, "linux/amd64");
         assert_eq!(native["platform_ok"], true);
-        let mut unknown = json!({"platform": "linux/amd64", "platform_ok": true, "image": null});
+        assert_eq!((&foreign["platform_known"], &native["platform_known"]), (&json!(true), &json!(true)), "read from the stored image");
+        let mut unknown = json!({"platform": "linux/amd64", "platform_ok": true, "platform_known": false, "image": null});
         stored_platform(&mut unknown, "linux/amd64");
-        assert_eq!(unknown["platform_ok"], true, "nothing stored: the registry's answer stands");
+        assert_eq!(unknown["platform_ok"], true, "nothing stored: Run stays offered (the run checks)");
+        assert_eq!(unknown["platform_known"], false, "nothing stored: the preview says it does not know the platform");
     }
 
     // ── image import and export ──
