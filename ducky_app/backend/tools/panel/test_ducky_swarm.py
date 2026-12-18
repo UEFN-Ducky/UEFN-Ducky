@@ -577,9 +577,11 @@ def test_from_plan_model_move_drop_and_mute_edits_change_the_plan(tmp_path):
     assert store.calls == [] and done["status"] == "started"
 
 
-def test_from_plan_seat_edits_set_profile_and_lane_and_unknown_edits_are_refused():
+def test_from_plan_seat_edits_set_profile_and_lane_and_unknown_edits_are_refused(tmp_path):
     # Nov 3 2026: {"seat", "profile", "paths"} came back "Not a plan edit, ignored" for every row.
-    api, store = _plan_api()
+    # A temp root: the confirm below writes .ducky/swarms there ("C:/proj" was a real C:\proj on
+    # Windows and a C:/proj folder in the checkout on Linux, whose git files then made lane warnings).
+    api, store = _plan_api(tmp_path)
     meshy = "C:/Users/me/GitHub/DuckyOS/plugins/plugin-meshy/**"
     out = sw.swarm_create("", None, from_plan=True, api=api, store=store, edits=[
         {"seat": "Widget", "profile": "reviewer", "paths": [meshy.replace("/", "\\")]},
@@ -592,7 +594,7 @@ def test_from_plan_seat_edits_set_profile_and_lane_and_unknown_edits_are_refused
     assert seats["API"]["profile"] == "tester"
     assert f"Files: `{meshy}`" in api.plan["nodes"][1]["body_markdown"]
     # Sent straight with confirm=true they still land before the build.
-    api2, store2 = _plan_api()
+    api2, store2 = _plan_api(tmp_path)
     sw.swarm_create("", None, from_plan=True, confirm=True, api=api2, store=store2,
                     edits=[{"seat": "Widget", "profile": "reviewer"}])
     assert "Ducky: reviewer" in api2.plan["nodes"][1]["body_markdown"]
