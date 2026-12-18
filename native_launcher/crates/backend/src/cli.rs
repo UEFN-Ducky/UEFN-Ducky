@@ -279,8 +279,9 @@ pub fn vm_removal(facts: &VmFacts) -> (crate::sandbox::vm::uninstall::Where, cra
     let mut blockers = Blockers::default();
     let mut name_of = |fact: &Result<Option<VmState>, String>, holds_data: bool| -> Option<String> {
         let vm = match fact {
-            Err(_) => {
+            Err(why) => {
                 blockers.identity_unsure = true;
+                blockers.no_answer |= why.starts_with(crate::sandbox::vm::uninstall::NO_ANSWER);
                 return None;
             }
             Ok(None) => return None,
@@ -315,20 +316,21 @@ pub fn vm_removal(facts: &VmFacts) -> (crate::sandbox::vm::uninstall::Where, cra
     (w, blockers)
 }
 
-/// Run an engine program and answer its stdout; no window, no stdin.
-fn read_program(program: &std::path::Path, args: &[&str], env: &[(String, String)]) -> Result<String, String> {
+/// How long one engine read of the removal may take: a hung WSL or Podman never hangs it.
+const READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Run an engine program and answer its stdout; no window, no stdin. Past `limit` it is
+/// killed and the error starts with `uninstall::NO_ANSWER`.
+fn read_program(program: &std::path::Path, args: &[&str], env: &[(String, String)], limit: std::time::Duration) -> Result<String, String> {
+    use crate::sandbox::vm::{engine, uninstall, VmError};
     let mut cmd = std::process::Command::new(program);
-    cmd.args(args).envs(env.iter().cloned()).stdin(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let out = cmd.output().map_err(|e| format!("{}: {e}", program.display()))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    } else {
-        Err(format!("{} {}: {}", program.display(), args.join(" "), String::from_utf8_lossy(&out.stderr).trim()))
+    cmd.args(args).envs(env.iter().cloned());
+    let shown = format!("{} {}", program.display(), args.join(" "));
+    match engine::run_limited(cmd, limit) {
+        Ok(ran) if ran.ok => Ok(ran.stdout),
+        Ok(ran) => Err(format!("{shown}: {}", ran.stderr.trim())),
+        Err(VmError::TimedOut { .. }) => Err(format!("{}{shown} took longer than {} s", uninstall::NO_ANSWER, limit.as_secs_f32())),
+        Err(error) => Err(format!("{shown}: {error}")),
     }
 }
 
@@ -372,7 +374,7 @@ fn inspect_running(json: &str) -> Result<bool, String> {
 fn podman_vm(podman: Option<&std::path::Path>, env: &[(String, String)], name: Result<Option<String>, String>) -> Result<Option<VmState>, String> {
     let Some(name) = name? else { return Ok(None) };
     let podman = podman.ok_or(crate::sandbox::vm::uninstall::PODMAN_MISSING)?;
-    let inspected = match read_program(podman, &["machine", "inspect", &name], env) {
+    let inspected = match read_program(podman, &["machine", "inspect", &name], env, READ_LIMIT) {
         // A kept name whose machine Podman says is gone is no machine, not an unread fact: a
         // copy whose VM start stopped half-way could never remove it (S9.23).
         Err(why) if machine_gone(&why) => return Ok(None),
@@ -381,8 +383,8 @@ fn podman_vm(podman: Option<&std::path::Path>, env: &[(String, String)], name: R
     let running = inspect_running(&inspected)?;
     let mut vm = VmState { name, running, containers: 0, volumes: Vec::new() };
     if running {
-        vm.containers = running_containers(&read_program(podman, &["--connection", &vm.name, "ps", "--format", "json"], env)?)?;
-        vm.volumes = ducky_volumes(&read_program(podman, &["--connection", &vm.name, "volume", "ls", "--format", "json"], env)?)?;
+        vm.containers = running_containers(&read_program(podman, &["--connection", &vm.name, "ps", "--format", "json"], env, READ_LIMIT)?)?;
+        vm.volumes = ducky_volumes(&read_program(podman, &["--connection", &vm.name, "volume", "ls", "--format", "json"], env, READ_LIMIT)?)?;
     }
     Ok(Some(vm))
 }
@@ -392,13 +394,13 @@ fn lima_vm(limactl: &std::path::Path, env: &[(String, String)], lima_home: &std:
     if !lima_home.join(name).is_dir() {
         return Ok(None);
     }
-    let listed = read_program(limactl, &["list", "--json", name], env)?;
+    let listed = read_program(limactl, &["list", "--json", name], env, READ_LIMIT)?;
     let row: serde_json::Value = serde_json::from_str(listed.lines().next().unwrap_or("").trim()).map_err(|e| format!("limactl list: {e}"))?;
     let running = row["status"].as_str().ok_or("limactl list: no status")?.eq_ignore_ascii_case("running");
     let mut vm = VmState { name: name.to_string(), running, containers: 0, volumes: Vec::new() };
     if running {
-        vm.containers = running_containers(&read_program(limactl, &["shell", name, "podman", "ps", "--format", "json"], env)?)?;
-        vm.volumes = ducky_volumes(&read_program(limactl, &["shell", name, "podman", "volume", "ls", "--format", "json"], env)?)?;
+        vm.containers = running_containers(&read_program(limactl, &["shell", name, "podman", "ps", "--format", "json"], env, READ_LIMIT)?)?;
+        vm.volumes = ducky_volumes(&read_program(limactl, &["shell", name, "podman", "volume", "ls", "--format", "json"], env, READ_LIMIT)?)?;
     }
     Ok(Some(vm))
 }
@@ -863,5 +865,44 @@ mod tests {
         std::fs::write(dir.join("name"), "uefn-ducky-1a2b3c4d\n").unwrap();
         assert_eq!(kept_name(&dir.join("name")), Ok(Some("uefn-ducky-1a2b3c4d".into())));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A program that never answers (Windows: `ping -n 30`; else `sleep 30`).
+    fn hanging() -> (PathBuf, Vec<&'static str>) {
+        if cfg!(windows) {
+            (PathBuf::from("ping"), vec!["-n", "30", "127.0.0.1"])
+        } else {
+            (PathBuf::from("sleep"), vec!["30"])
+        }
+    }
+
+    #[test]
+    fn a_read_that_never_answers_ends_at_its_limit_and_refuses_the_removal() {
+        let (program, args) = hanging();
+        let started = std::time::Instant::now();
+        let why = read_program(&program, &args, &[], std::time::Duration::from_millis(300)).unwrap_err();
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "killed at the limit, not waited out");
+        assert!(why.starts_with(uninstall::NO_ANSWER) && why.contains("took longer than 0.3 s"), "{why}");
+        // A timed-out volume read on a running VM that may hold saved data: refused, nothing runs.
+        let facts = win_facts(Err(why), Ok(None));
+        let (_, b) = vm_removal(&facts);
+        assert!(b.no_answer && b.identity_unsure);
+        let (got, ran) = removal(&facts);
+        assert_eq!(got.unwrap_err(), uninstall::NO_ANSWER_FIX);
+        assert!(ran.is_empty(), "never removes on an unknown answer: {ran:?}");
+        // Any other unread fact keeps its own refusal.
+        let (_, b) = vm_removal(&win_facts(Err("access denied".into()), Ok(None)));
+        assert!(b.identity_unsure && !b.no_answer);
+    }
+
+    #[test]
+    fn a_normal_read_answers_its_stdout_and_a_failed_one_its_error() {
+        let (program, args): (PathBuf, Vec<&str>) =
+            if cfg!(windows) { (PathBuf::from("cmd"), vec!["/c", "echo", "[]"]) } else { (PathBuf::from("sh"), vec!["-c", "echo []"]) };
+        assert_eq!(read_program(&program, &args, &[], READ_LIMIT).unwrap().trim(), "[]");
+        let (program, args): (PathBuf, Vec<&str>) =
+            if cfg!(windows) { (PathBuf::from("cmd"), vec!["/c", "exit", "3"]) } else { (PathBuf::from("sh"), vec!["-c", "exit 3"]) };
+        let why = read_program(&program, &args, &[], READ_LIMIT).unwrap_err();
+        assert!(!why.starts_with(uninstall::NO_ANSWER), "{why}");
     }
 }

@@ -94,10 +94,22 @@ pub struct Blockers {
     pub unrecovered: Vec<String>,
     /// The machine's identity could not be confirmed as Ducky's.
     pub identity_unsure: bool,
+    /// The engine didn't answer a read in time: what it holds is unknown.
+    pub no_answer: bool,
 }
+
+/// The start of a read's error when the engine ran past its time limit.
+pub const NO_ANSWER: &str = "Ducky's Linux VM didn't answer: ";
+
+/// The refusal for [`Blockers::no_answer`]: never removed on an unknown answer.
+pub const NO_ANSWER_FIX: &str =
+    "Ducky's Linux VM didn't answer, so Ducky can't check it for saved sandbox data and it stays. Restart the PC, then remove the sandbox VM again.";
 
 /// Why removal is refused now, or None when it may go.
 pub fn refusal(b: &Blockers) -> Option<String> {
+    if b.no_answer {
+        return Some(NO_ANSWER_FIX.into());
+    }
     if b.identity_unsure {
         return Some("Ducky can't confirm the sandbox VM is its own, so it stays.".into());
     }
