@@ -216,6 +216,18 @@ pub trait Host: Send + Sync {
     async fn limit_node(&self, node: &str, share: Budget) -> Result<(), String>;
     /// `podman start|stop <node>`: a kind node container in the cluster machine.
     async fn node(&self, verb: &str, node: &str) -> Result<(), String>;
+    /// `podman network rm <network>` in the cluster machine (never forced: a network a
+    /// container still uses is refused by Podman itself).
+    async fn network_rm(&self, network: &str) -> Result<(), String>;
+}
+
+/// The podman network kind puts every cluster's node on: two clusters share it.
+pub const KIND_NETWORK: &str = "kind";
+
+/// A create that failed because the `kind` network's DNS (aardvark-dns) still held port 53
+/// from a cluster deleted a moment before (`failed to bind udp listener on [...]:53`).
+fn stale_dns(error: &str) -> bool {
+    error.contains("aardvark") && error.contains(":53") && error.contains("Address already in use")
 }
 
 /// At most this many clusters run at once (the clusters' budget is 4 GB and 2 cores).
@@ -596,6 +608,18 @@ impl<H: Host> ClusterMachine<H> {
         }
     }
 
+    /// After a cluster is deleted, or before a create retries: the `kind` network goes when no
+    /// other Ducky cluster is in the machine, which ends its DNS (aardvark-dns) and frees port 53
+    /// on its address. Kind makes the network again on the next create. With another cluster
+    /// running the shared network is never touched; when the clusters can't be listed, neither.
+    async fn clear_kind_network(&self, except: &str, tools: &kind::Tools) {
+        let Ok(existing) = self.existing(tools).await else { return };
+        if existing.iter().any(|name| name.starts_with("ducky-") && name != except) {
+            return;
+        }
+        let _ = self.host.network_rm(KIND_NETWORK).await;
+    }
+
     /// Makes a cluster that wasn't in the machine before this call; a failure deletes only
     /// what this call made.
     async fn create_cluster(&self, cluster: &str, owner: &OwnerKey, tools: &kind::Tools) -> Value {
@@ -608,7 +632,15 @@ impl<H: Host> ClusterMachine<H> {
             .map(String::from)
             .chain(["--config".into(), config.to_string_lossy().into_owned(), "--kubeconfig".into(), kubeconfig.to_string_lossy().into_owned()])
             .collect();
-        let failed = match self.host.tool(&tools.kind, &args, CREATE_SECONDS).await {
+        let mut made = self.host.tool(&tools.kind, &args, CREATE_SECONDS).await;
+        if made.as_ref().is_err_and(|error| stale_dns(error)) {
+            // A cluster deleted a moment ago left the network's DNS on port 53: this call's own
+            // half cluster goes, then the stale network (only with no other cluster), then one retry.
+            let _ = self.host.tool(&tools.kind, &delete_args(cluster, &kubeconfig), DELETE_SECONDS).await;
+            self.clear_kind_network(cluster, tools).await;
+            made = self.host.tool(&tools.kind, &args, CREATE_SECONDS).await;
+        }
+        let failed = match made {
             Err(error) => Some(format!("Starting the cluster failed: {error}")),
             Ok(_) => self.cap(cluster).await.err().map(|why| format!("The new cluster couldn't be held to its memory share ({why}), so Ducky removed it rather than run it without a limit.")),
         };
@@ -752,6 +784,9 @@ impl<H: Host> ClusterMachine<H> {
         let _ = tokio::fs::remove_file(&kubeconfig).await;
         let _ = tokio::fs::remove_file(self.kube_dir.join(format!("{cluster}.kind.yaml"))).await;
         let _ = tokio::fs::remove_file(self.owner_file(&cluster)).await;
+        // The last cluster gone: its network (and the DNS on port 53) goes too, so a start right
+        // after doesn't find aardvark-dns still bound.
+        self.clear_kind_network(&cluster, &tools).await;
         if self.registry().remove(&cluster).is_some() {
             self.cluster_stopped();
         }
@@ -1169,6 +1204,15 @@ impl Host for RealHost {
         }
     }
 
+    async fn network_rm(&self, network: &str) -> Result<(), String> {
+        let args: Vec<String> = vec!["network".into(), "rm".into(), network.into()];
+        match self.driver()? {
+            Driver::Podman { .. } => self.podman(args, 60).await.map(|_| ()),
+            Driver::Linux => run(Path::new("podman"), &args, &rootless::linux_podman_env(&data_dir().join("containers.conf")), 60).await.map(|_| ()),
+            Driver::Lima { .. } => Err(unavailable(MAC_KIND)),
+        }
+    }
+
     async fn node(&self, verb: &str, node: &str) -> Result<(), String> {
         let args: Vec<String> = vec![verb.into(), node.into()];
         match self.driver()? {
@@ -1261,6 +1305,8 @@ mod tests {
         create_fails: bool,
         /// How many `limit_node` calls fail before one works.
         cap_fails: AtomicU32,
+        /// How many `kind create` calls fail on the stale aardvark-dns bind before one works.
+        dns_fails: AtomicU32,
     }
 
     impl Fake {
@@ -1291,6 +1337,10 @@ mod tests {
             }
             if args.starts_with(&["create".into(), "cluster".into()]) {
                 self.kind_clusters.lock().unwrap().push(named());
+                if self.dns_fails.load(Ordering::SeqCst) > 0 {
+                    self.dns_fails.fetch_sub(1, Ordering::SeqCst);
+                    return Err("ERROR: failed to create cluster: command \"podman run --network kind ...\" failed: netavark: aardvark-dns failed to start: Error from child process\nError starting server failed to bind udp listener on [fc00:f853:ccd:e793::1]:53: IO error: Address already in use (os error 98)".into());
+                }
                 if self.create_fails {
                     return Err("ERROR: failed to create cluster: node never became ready".into());
                 }
@@ -1328,6 +1378,10 @@ mod tests {
         }
         async fn node(&self, verb: &str, node: &str) -> Result<(), String> {
             self.calls.lock().unwrap().push(vec!["node".into(), verb.into(), node.into()]);
+            Ok(())
+        }
+        async fn network_rm(&self, network: &str) -> Result<(), String> {
+            self.calls.lock().unwrap().push(vec!["network".into(), "rm".into(), network.into()]);
             Ok(())
         }
         async fn tools(&self) -> Result<kind::Tools, String> {
@@ -1489,6 +1543,52 @@ mod tests {
         assert_eq!(after.clusters(), [(cluster_name(&owner("box-1")), owner("box-1"), true)]);
         assert_eq!(after.stop_cluster(&owner("box-1"), Ok(0)).await["ok"], true);
         assert!(after.clusters().is_empty(), "{:?}", after.clusters());
+    }
+
+    fn network_removals(fake: &Fake) -> usize {
+        fake.calls.lock().unwrap().iter().filter(|c| c[..2] == ["network", "rm"]).count()
+    }
+
+    #[tokio::test]
+    async fn a_start_right_after_a_stop_clears_the_stale_dns_and_retries_once() {
+        // Alone: this call's half cluster is deleted, the kind network goes, the retry works.
+        let fake = Arc::new(Fake { dns_fails: AtomicU32::new(1), ..Fake::default() });
+        let machine = ClusterMachine::with_dir(fake.clone(), scratch());
+        let answer = machine.start_cluster(&owner("box-1")).await;
+        assert_eq!(answer["ok"], true, "{answer}");
+        assert_eq!((kinds(&fake, "create").len(), kinds(&fake, "delete").len(), network_removals(&fake)), (2, 1, 1));
+        assert_eq!(*fake.kind_clusters.lock().unwrap(), [cluster_name(&owner("box-1"))]);
+        // Only once: a second bind failure is the answer, not a loop.
+        let fake = Arc::new(Fake { dns_fails: AtomicU32::new(2), ..Fake::default() });
+        let answer = ClusterMachine::with_dir(fake.clone(), scratch()).start_cluster(&owner("box-1")).await;
+        assert_eq!(answer["ok"], false);
+        assert!(answer["error"].as_str().unwrap().contains("Address already in use"), "{answer}");
+        assert_eq!(kinds(&fake, "create").len(), 2);
+        // Another cluster running: the shared network is never removed, and that cluster stays.
+        let (fake, dir) = (Arc::new(Fake::default()), scratch());
+        let machine = ClusterMachine::with_dir(fake.clone(), dir);
+        assert_eq!(machine.start_cluster(&owner("box-1")).await["ok"], true);
+        fake.dns_fails.store(1, Ordering::SeqCst);
+        assert_eq!(machine.start_cluster(&owner("box-2")).await["ok"], true);
+        assert_eq!(network_removals(&fake), 0, "box-1 still uses it");
+        let deleted: Vec<String> = kinds(&fake, "delete").iter().map(|c| c[4].clone()).collect();
+        assert_eq!(deleted, [cluster_name(&owner("box-2"))], "only the new name's half cluster");
+        assert!(fake.kind_clusters.lock().unwrap().contains(&cluster_name(&owner("box-1"))));
+    }
+
+    #[tokio::test]
+    async fn the_last_clusters_stop_takes_its_network_and_another_stop_leaves_it() {
+        let (fake, dir) = (Arc::new(Fake::default()), scratch());
+        let machine = ClusterMachine::with_dir(fake.clone(), dir);
+        for sandbox in ["box-1", "box-2"] {
+            assert_eq!(machine.start_cluster(&owner(sandbox)).await["ok"], true);
+        }
+        assert_eq!(machine.stop_cluster(&owner("box-1"), Ok(0)).await["ok"], true);
+        assert_eq!(network_removals(&fake), 0, "box-2 still runs on it");
+        assert_eq!(machine.stop_cluster(&owner("box-2"), Ok(0)).await["ok"], true);
+        assert_eq!(network_removals(&fake), 1, "the last one gone: the network and its DNS go");
+        assert!(stale_dns("aardvark-dns failed to start: failed to bind udp listener on [fc00::1]:53: IO error: Address already in use"));
+        assert!(!stale_dns("Address already in use: 127.0.0.1:6443"));
     }
 
     #[tokio::test]
