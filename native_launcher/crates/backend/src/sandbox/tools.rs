@@ -1061,7 +1061,6 @@ fn has_cluster(owner: &super::vm::OwnerKey) -> bool {
 /// `sandbox_k8s_start()`: a `cluster-start` job through `project_services::submit` (the tab's
 /// path); a PC that can't run clusters answers `cluster::refusal`'s sentence unchanged.
 async fn sandbox_k8s_start(args: Value, who: Value) -> Value {
-    use super::project_services::{self as ps, Change, Input, Verb};
     let (_, owner) = match cluster_owner(&args, &who) {
         Ok(it) => it,
         Err(no) => return reply(&args, &no),
@@ -1073,6 +1072,12 @@ async fn sandbox_k8s_start(args: Value, who: Value) -> Value {
     if !why.is_empty() {
         return refused(&args, why);
     }
+    reply(&args, &start_cluster_job(owner).await)
+}
+
+/// `owner`'s `cluster-start` job through `project_services::submit`.
+async fn start_cluster_job(owner: super::vm::OwnerKey) -> Value {
+    use super::project_services::{self as ps, Change, Input, Verb};
     let out = tokio::task::spawn_blocking(move || {
         let resource = cluster::cluster_name(&owner);
         let seen = ps::checks().generation(&owner, &resource)?;
@@ -1091,11 +1096,21 @@ async fn sandbox_k8s_start(args: Value, who: Value) -> Value {
         ps::submit(ps::operations(), ps::checks(), change)
     })
     .await;
-    reply(&args, &failed_job_is_not_ok(finished(out)))
+    failed_job_is_not_ok(finished(out))
 }
 
 /// The calls that need this chat's cluster to exist: no card for one that isn't there.
 async fn on_my_cluster(args: &Value, who: &Value, what: &str) -> Result<(super::vm::OwnerKey, std::path::PathBuf), Value> {
+    let (owner, sandbox) = own_cluster(args, who)?;
+    let why = approved(who, what, &cluster::cluster_name(&owner)).await;
+    if !why.is_empty() {
+        return Err(json!({"ok": false, "error": why}));
+    }
+    Ok((owner, sandbox))
+}
+
+/// This chat's cluster and sandbox folder, with every check but the Allow card.
+fn own_cluster(args: &Value, who: &Value) -> Result<(super::vm::OwnerKey, std::path::PathBuf), Value> {
     let (me, owner) = cluster_owner(args, who)?;
     if let Some(why) = super::vm::refusal_here(super::vm::Later::Cluster) {
         return Err(json!({"ok": false, "error": why}));
@@ -1103,10 +1118,6 @@ async fn on_my_cluster(args: &Value, who: &Value, what: &str) -> Result<(super::
     let sandbox = super::paths::sandbox_dir(&me.chat, false).map_err(|why| json!({"ok": false, "error": why}))?;
     if !has_cluster(&owner) {
         return Err(json!({"ok": false, "error": cluster::NO_CLUSTER}));
-    }
-    let why = approved(who, what, &cluster::cluster_name(&owner)).await;
-    if !why.is_empty() {
-        return Err(json!({"ok": false, "error": why}));
     }
     Ok((owner, sandbox))
 }
@@ -1132,15 +1143,86 @@ async fn sandbox_k8s_load(args: Value, who: Value) -> Value {
 /// `sandbox_k8s_stop()`: deletes this chat's disposable cluster, never while it keeps data
 /// (named volumes counted through `containers::with_live`; unknown keeps the cluster).
 async fn sandbox_k8s_stop(args: Value, who: Value) -> Value {
-    let (owner, sandbox) = match on_my_cluster(&args, &who, "Delete this sandbox's test cluster").await {
-        Ok(it) => it,
-        Err(no) => return reply(&args, &no),
-    };
+    match on_my_cluster(&args, &who, "Delete this sandbox's test cluster").await {
+        Ok((owner, sandbox)) => reply(&args, &stop_cluster(owner, sandbox).await),
+        Err(no) => reply(&args, &no),
+    }
+}
+
+/// Deletes `owner`'s cluster unless it keeps data (`cluster::stop_cluster`).
+async fn stop_cluster(owner: super::vm::OwnerKey, sandbox: std::path::PathBuf) -> Value {
     let (chat, project) = (owner.chat.clone(), owner.sandbox.clone());
     let retained = tokio::task::spawn_blocking(move || super::containers::with_live(&chat, &project, &sandbox, |live| live.volumes.list(&chat).len()))
         .await
         .unwrap_or_else(|_| Err("the volume list stopped unexpectedly".into()));
-    reply(&args, &cluster::MACHINE.stop_cluster(&owner, retained).await)
+    cluster::MACHINE.stop_cluster(&owner, retained).await
+}
+
+/// The Clusters page's actions (`KubernetesPane.tsx`), in the order it shows them.
+pub(crate) const TAB_KUBE_ACTIONS: [&str; 7] = ["cluster_start", "cluster_stop", "cluster_remove", "apply", "workload_stop", "image_load", "logs"];
+
+/// A Clusters page button for `chat` (`panel`'s `sandbox_kube_action`): the agent tools' own
+/// code and checks (`kind::check_command` included), without their Allow card: the person
+/// clicked it. `page` is the page's `{target, manifest, image}`. The cluster is the chat's own,
+/// keyed as the agent's start keyed it; a chat without one answers `not_found`.
+pub(crate) async fn tab_kube_action(chat: &str, action: &str, page: &Value) -> Value {
+    if !TAB_KUBE_ACTIONS.contains(&action) {
+        return json!({"ok": false, "code": "unsupported", "error": format!("The Clusters page's '{action}' isn't served here; nothing ran.")});
+    }
+    let owner = cluster::list().into_iter().map(|(_, owner, _)| owner).find(|owner| owner.chat == chat).unwrap_or_else(|| super::vm::OwnerKey::new(chat.to_string(), String::new()));
+    let who = json!({"conv_id": chat, "project_root": owner.sandbox});
+    if action == "cluster_start" {
+        if let Some(why) = super::vm::refusal_here(super::vm::Later::Cluster) {
+            return json!({"ok": false, "error": why});
+        }
+        return start_cluster_job(owner).await;
+    }
+    let (owner, sandbox) = match own_cluster(&json!({}), &who) {
+        Ok(it) => it,
+        Err(mut no) => {
+            if no["error"] == cluster::NO_CLUSTER {
+                no["code"] = json!("not_found");
+            }
+            return no;
+        }
+    };
+    let text = |key: &str| page[key].as_str().map(str::trim).unwrap_or_default().to_string();
+    let line = match action {
+        // ponytail: Stop and Remove both delete the disposable cluster, as sandbox_k8s_stop does; a
+        // stop that keeps the node needs its own cluster.rs call.
+        "cluster_stop" | "cluster_remove" => return stop_cluster(owner, sandbox).await,
+        "image_load" => return cluster::MACHINE.load_image(&owner, &text("image")).await,
+        "apply" => kube_line("apply", &text("manifest")),
+        _ => kube_line(action, &text("target")),
+    };
+    match line {
+        Ok(line) => with_lines(cluster::MACHINE.command(&owner, &line, &sandbox).await),
+        Err(why) => json!({"ok": false, "code": "invalid", "error": why}),
+    }
+}
+
+/// The kubectl line for a page id: a manifest path (from the sandbox folder), a workload
+/// `namespace/kind/name`, a pod `namespace/name` or a bare pod name.
+fn kube_line(action: &str, id: &str) -> Result<String, String> {
+    let parts: Vec<&str> = id.split('/').collect();
+    if id.is_empty() || id.chars().any(|c| c.is_whitespace() || c == '\'' || c == '"') || (action != "apply" && parts.iter().any(|p| p.is_empty())) {
+        return Err(format!("'{id}' is not something the Clusters page can {action}; nothing ran."));
+    }
+    match (action, parts.as_slice()) {
+        ("apply", _) => Ok(format!("kubectl apply -f {id}")),
+        ("workload_stop", [namespace, kind, name]) => Ok(format!("kubectl delete -n {namespace} {}/{name}", kind.to_ascii_lowercase())),
+        ("logs", [namespace, pod]) => Ok(format!("kubectl logs -n {namespace} {pod} --tail=500")),
+        ("logs", [pod]) => Ok(format!("kubectl logs {pod} --tail=500")),
+        _ => Err(format!("'{id}' is not a {} id; nothing ran.", if action == "logs" { "pod" } else { "workload" })),
+    }
+}
+
+/// A command's `output` as the page's `lines` too.
+fn with_lines(mut out: Value) -> Value {
+    if let Some(text) = out["output"].as_str() {
+        out["lines"] = json!(text.lines().collect::<Vec<_>>());
+    }
+    out
 }
 
 // ── the sandbox's OS (`vm::image::BOX_OSES`, `walls::level::choose_os`) ─────────────────────
@@ -1287,7 +1369,7 @@ mod tests {
         // In each gated entry point the gate comes right after the caller check (a spoofed
         // conv_id stays `untrusted_caller`) and before a folder, the card and any job.
         let tools = include_str!("tools.rs");
-        for (head, caller) in [("async fn kube(", "changer("), ("async fn stack_tool(", "changer("), ("async fn sandbox_k8s_start(", "cluster_owner("), ("async fn on_my_cluster(", "cluster_owner(")] {
+        for (head, caller) in [("async fn kube(", "changer("), ("async fn stack_tool(", "changer("), ("async fn sandbox_k8s_start(", "cluster_owner("), ("fn own_cluster(", "cluster_owner(")] {
             let text = body(tools, head);
             let gate = text.find("later(").or_else(|| text.find("refusal_here(")).or_else(|| text.find("not_in_this_version(")).unwrap_or_else(|| panic!("{head} is not gated"));
             assert!(text.find(caller).unwrap() < gate, "{head}: the caller is checked first");
@@ -1710,5 +1792,37 @@ mod tests {
     async fn a_call_without_a_chat_is_refused_before_any_card() {
         assert_eq!(super::approved(&json!({}), "Run a command", "echo").await, super::NO_CHAT);
         assert_eq!(super::checked(&json!({}), "Run a command", "git push").await, crate::sandbox::policy::refusal("git push"));
+    }
+    #[test]
+    fn the_clusters_page_ids_become_checked_kubectl_lines() {
+        use super::kube_line;
+        assert_eq!(kube_line("apply", "work/k8s/web.yaml").unwrap(), "kubectl apply -f work/k8s/web.yaml");
+        assert_eq!(kube_line("workload_stop", "default/Deployment/web").unwrap(), "kubectl delete -n default deployment/web");
+        assert_eq!(kube_line("logs", "default/web-1").unwrap(), "kubectl logs -n default web-1 --tail=500");
+        assert_eq!(kube_line("logs", "web-1").unwrap(), "kubectl logs web-1 --tail=500");
+        for (action, id) in [("apply", ""), ("apply", "a b.yaml"), ("apply", "x';rm"), ("logs", "a/b/c"), ("logs", "x/"), ("workload_stop", "default/web")] {
+            assert!(kube_line(action, id).is_err(), "{action} {id:?}");
+        }
+        // Each line still meets the agent's own check: a page id never deletes kept data.
+        let sandbox = std::env::temp_dir();
+        let claim = kube_line("workload_stop", "default/PersistentVolumeClaim/data").unwrap();
+        assert!(crate::sandbox::vm::kind::check_command(&claim, &sandbox).is_err(), "{claim}");
+        assert!(crate::sandbox::vm::kind::check_command(&kube_line("logs", "default/web-1").unwrap(), &sandbox).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_clusters_page_action_is_one_the_page_sends_on_the_chats_own_cluster() {
+        use super::{tab_kube_action, with_lines, TAB_KUBE_ACTIONS};
+        let out = tab_kube_action("chat-k3", "explode", &json!({})).await;
+        assert_eq!(out["code"], "unsupported", "{out}");
+        // A chat without a cluster: nothing of another chat's is found, nothing starts.
+        for action in TAB_KUBE_ACTIONS.into_iter().filter(|a| *a != "cluster_start") {
+            let out = tab_kube_action("chat-k3-none", action, &json!({"target": "default/web-1", "manifest": "work/a.yaml", "image": "web:1"})).await;
+            assert_eq!(out["ok"], false, "{action}: {out}");
+            if crate::sandbox::vm::refusal_here(crate::sandbox::vm::Later::Cluster).is_none() {
+                assert_eq!(out["code"], "not_found", "{action}: {out}");
+            }
+        }
+        assert_eq!(with_lines(json!({"ok": true, "output": "a\nb\n"}))["lines"], json!(["a", "b"]));
     }
 }

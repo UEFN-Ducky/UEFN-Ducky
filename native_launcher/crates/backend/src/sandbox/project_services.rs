@@ -97,6 +97,7 @@ pub enum Verb {
     Up,
     Down,
     Update,
+    Restart,
     ClusterStart,
 }
 
@@ -109,6 +110,7 @@ impl Verb {
             Verb::Up => "up",
             Verb::Down => "down",
             Verb::Update => "update",
+            Verb::Restart => "restart",
             Verb::ClusterStart => "cluster-start",
         }
     }

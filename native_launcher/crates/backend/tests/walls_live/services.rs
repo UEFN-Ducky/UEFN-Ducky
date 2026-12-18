@@ -1411,12 +1411,12 @@ fn files_stacks_compose_page_apply_and_service_actions() {
     let foreign: Vec<&Value> = rows.iter().filter(|r| r["id"].is_string() && !kind_of(r).contains("volume") && r["owner_chat"] != conv.as_str()).collect();
     assert!(foreign.is_empty(), "rows of the project are not under its chat {conv}: {foreign:?}");
 
-    // The Compose page's service buttons: `sandbox_service_action(service, action)`.
-    sb.panel("sandbox_service_action", json!(["web", "stop"]), UP).done();
+    // The Compose page's service buttons: `sandbox_service_action(service, action, chat_id)`.
+    sb.panel("sandbox_service_action", json!(["web", "stop", conv]), UP).done();
     down("web stopped from the Compose page");
-    sb.panel("sandbox_service_action", json!(["web", "start"]), UP).done();
+    sb.panel("sandbox_service_action", json!(["web", "start", conv]), UP).done();
     up("web started from the Compose page");
-    sb.panel("sandbox_service_action", json!(["web", "restart"]), UP).done();
+    sb.panel("sandbox_service_action", json!(["web", "restart", conv]), UP).done();
     up("web after a restart from the Compose page");
 }
 
@@ -1476,7 +1476,7 @@ fn files_stacks_service_row_terminal_and_inspect() {
     sb.panel("sandbox_shell", json!([id]), CALL).done();
     let inspect = sb.panel("sandbox_inspect", json!([id]), CALL).done();
     assert!(inspect.value["inspection"].is_object(), "sandbox_inspect gave no inspection: {}", inspect.text);
-    let processes = wait_until("httpd in the process list", READY, || Some(sb.panel("sandbox_processes", json!([id, ""]), CALL).done()).filter(|p| p.text.contains("httpd")));
+    let processes = wait_until("httpd in the process list", READY, || Some(sb.panel("sandbox_processes", json!([id, "", sb.chat.conv]), CALL).done()).filter(|p| p.text.contains("httpd")));
     assert!(!processes.text.is_empty());
     let files = sb.panel("sandbox_files", json!([id, "/www"]), CALL).done();
     assert!(files.text.contains("index.html"), "the service's /www does not list index.html: {}", files.text);
@@ -1635,10 +1635,13 @@ fn cluster_k8s_clusters_page_actions() {
     sb.write("img/Dockerfile", &format!("FROM {BUSYBOX}\nRUN echo {token} > /token\n"));
     sb.call("sandbox_image_build", json!({"context": from_sandbox("img"), "tag": tag}), UP).ok();
     start_cluster(&sb);
-    // The Clusters page's buttons: `sandbox_kube_action(action, args, generation)` with the
+    // The Clusters page's buttons: `sandbox_kube_action(action, args, generation, chat_id)` with the
     // generation its overview gave.
-    let generation = generation_in(&sb.panel("sandbox_kube_overview", json!([conv]), CALL).value).unwrap_or(0);
-    let page = |action: &str, args: Value| sb.panel("sandbox_kube_action", json!([action, args, generation]), UP).done();
+    let generation = generation_in(&sb.panel("sandbox_kube_overview", json!(["", conv]), CALL).value).unwrap_or(0);
+    let page = |action: &str, mut args: Value| {
+        args["chat_id"] = json!(conv);
+        sb.panel("sandbox_kube_action", json!([action, args, generation, conv]), UP).done()
+    };
     page("image_load", json!({"image": tag}));
     let rel = sb.write("k8s/page.yaml", &pod("walls-page", &tag, r#"["sh", "-c", "cat /token; exec sleep 3600"]"#, "", ""));
     page("apply", json!({"manifest": from_sandbox(&rel)}));

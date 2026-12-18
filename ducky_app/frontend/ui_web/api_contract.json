@@ -1634,10 +1634,12 @@
  "sandbox_kube_action": [
   "action",
   "args",
-  "generation"
+  "generation",
+  "chat_id=''"
  ],
  "sandbox_kube_overview": [
-  "project=''"
+  "project=''",
+  "chat_id=''"
  ],
  "sandbox_logs": [
   "row_id",
@@ -1676,7 +1678,8 @@
  ],
  "sandbox_processes": [
   "row_id",
-  "cursor=''"
+  "cursor=''",
+  "chat_id=''"
  ],
  "sandbox_recover": [
   "action",
@@ -1717,7 +1720,8 @@
  ],
  "sandbox_service_action": [
   "service",
-  "action"
+  "action",
+  "chat_id=''"
  ],
  "sandbox_service_publish": [
   "row_ids",

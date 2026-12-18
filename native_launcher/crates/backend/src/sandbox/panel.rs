@@ -183,14 +183,14 @@ catalog! {
     "sandbox_build_start" => Builds, Write, ["request"];
     "sandbox_build_cancel" => Builds, Write, ["job_id"];
     "sandbox_build_watch" => Builds, Read, ["job_id"];
-    "sandbox_kube_overview" => Kube, Read, ["project=''"];
-    "sandbox_kube_action" => Kube, Write, ["action", "args", "generation"];
+    "sandbox_kube_overview" => Kube, Read, ["project=''", "chat_id=''"];
+    "sandbox_kube_action" => Kube, Write, ["action", "args", "generation", "chat_id=''"];
     "sandbox_compose_preview" => Compose, Read, ["inputs", "chat_id=''"];
-    "sandbox_service_action" => Compose, Write, ["service", "action"];
+    "sandbox_service_action" => Compose, Write, ["service", "action", "chat_id=''"];
     "sandbox_compose_apply" => Compose, Write, ["token", "chat_id=''"];
     "sandbox_network_join" => Compose, Write, ["row_ids", "generation"];
     "sandbox_network_leave" => Compose, Write, ["row_ids", "generation"];
-    "sandbox_processes" => Inspect, Read, ["row_id", "cursor=''"];
+    "sandbox_processes" => Inspect, Read, ["row_id", "cursor=''", "chat_id=''"];
     "sandbox_clear" => Storage, Write, ["row_ids", "generation"];
     "sandbox_compose_services" => Compose, Read, [];
     "sandbox_service_publish" => Compose, Write, ["row_ids", "generation"];
@@ -623,7 +623,18 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
             }
             "sandbox_shell" => shell_answer(&api, inventory::shared(), &arg(&args, "row_id")).await,
             "sandbox_set_budget" => budget_answer(&api, args.get("patch").unwrap_or(&Value::Null)).await,
-            "sandbox_service_action" | "sandbox_build_start" | "sandbox_image_transfer" | "sandbox_kube_action" => match service_change(name, &args) {
+            // The Clusters page's buttons for the chat it names (`chat_id`, in the call or in its
+            // `args`): the agent tools' own code and checks (`tools::tab_kube_action`).
+            "sandbox_kube_action" => {
+                let chat = asking_chat(&args);
+                if chat.is_empty() {
+                    refusal("invalid", "sandbox_kube_action needs the chat whose cluster it acts on (chat_id); nothing ran.".into(), None)
+                } else {
+                    let page = args.get("args").cloned().unwrap_or(Value::Null);
+                    crate::sandbox::tools::tab_kube_action(&chat, &pick(&args, "action"), &page).await
+                }
+            }
+            "sandbox_service_action" | "sandbox_build_start" | "sandbox_image_transfer" => match service_change(name, &args) {
                 // The one checked path: no change starts around `submit`'s checks.
                 Ok(change) => {
                     use crate::sandbox::project_services;
@@ -981,9 +992,9 @@ fn service_change(name: &str, args: &Fields) -> Result<crate::sandbox::project_s
         ("sandbox_service_action", "stop") => (Verb::Down, pick(args, "service")),
         ("sandbox_service_action", "rebuild") => (Verb::Build, pick(args, "service")),
         ("sandbox_service_action", "update") => (Verb::Update, pick(args, "service")),
+        ("sandbox_service_action", "restart") => (Verb::Restart, pick(args, "service")),
         ("sandbox_build_start", _) => (Verb::Build, pick(args, "service")),
         ("sandbox_image_transfer", _) => (Verb::Transfer, transfer.as_ref().map(|(resource, _)| resource.clone()).unwrap_or_default()),
-        ("sandbox_kube_action", "start") => (Verb::ClusterStart, pick(args, "name")),
         _ => return Err(refusal("unsupported", format!("'{action}' from {name} is not available in this Ducky yet; nothing ran."), None)),
     };
     let chat = [pick(args, "chat_id"), pick(args, "conv_id")].into_iter().find(|c| !c.is_empty()).unwrap_or_default();
@@ -4839,6 +4850,41 @@ mod tests {
         fn cluster(&self) -> Result<(), String> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn the_compose_pages_restart_is_a_restart_job_for_the_chat_it_names() {
+        use crate::sandbox::project_services::Verb;
+        let args = fields(&[("service", json!("web")), ("action", json!("restart")), ("chat_id", json!("chat-a"))]);
+        let change = service_change("sandbox_service_action", &args).expect("a change");
+        assert_eq!((change.verb, change.verb.word()), (Verb::Restart, "restart"));
+        assert_eq!((change.owner.chat.as_str(), change.resource.as_str()), ("chat-a", "web"));
+        // `conv_id` names the chat too; with neither the click is refused before any job.
+        let by_conv = fields(&[("service", json!("web")), ("action", json!("stop")), ("conv_id", json!("chat-b"))]);
+        assert_eq!(service_change("sandbox_service_action", &by_conv).expect("a change").owner.chat, "chat-b");
+        assert_eq!(service_change("sandbox_service_action", &fields(&[("service", json!("web")), ("action", json!("restart"))])).unwrap_err()["code"], "invalid");
+    }
+
+    #[tokio::test]
+    async fn the_clusters_page_names_its_chat_and_an_action_the_page_sends() {
+        // The tab's own arguments, positional as the router binds them: `chat_id` is the fourth.
+        assert_eq!(find("sandbox_kube_action").map(|m| m.params), Some(&["action", "args", "generation", "chat_id=''"][..]));
+        for name in ["sandbox_kube_overview", "sandbox_service_action", "sandbox_processes"] {
+            assert!(find(name).is_some_and(|m| m.params.contains(&"chat_id=''")), "{name} takes chat_id");
+        }
+        let no_chat = call_in(&Services::builtin(), api(), "sandbox_kube_action", fields(&[("action", json!("apply")), ("args", json!({"manifest": "work/a.yaml"}))]), Caller::Local).await;
+        assert_eq!(no_chat["code"], "invalid", "{no_chat}");
+        let out = call_in(&Services::builtin(), api(), "sandbox_kube_action", fields(&[("action", json!("explode")), ("args", json!({"chat_id": "chat-a"}))]), Caller::Local).await;
+        assert_eq!(out["code"], "unsupported", "the chat may ride in the page's args: {out}");
+        assert!(service_change("sandbox_kube_action", &fields(&[("action", json!("start")), ("chat_id", json!("chat-a"))])).is_err(), "kube actions no longer go through service_change");
+    }
+
+    #[test]
+    fn a_job_with_no_row_yet_is_listed_when_the_tab_names_no_chat() {
+        // chat-c's job has no row (a stack still building): the tab, naming no chat, still sees it.
+        let listed = jobs_answer(&fields(&[("limit", json!(100))]), &[], &journal);
+        let ids: Vec<&str> = listed["items"].as_array().unwrap().iter().filter_map(|j| j["id"].as_str()).collect();
+        assert!(ids.contains(&"5") && ids.contains(&"9") && ids.contains(&"3"), "{listed}");
     }
 
     #[test]
