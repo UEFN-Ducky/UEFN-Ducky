@@ -1134,9 +1134,8 @@ fn files_stacks_refuse_bad_files() {
     let secret = Canary::plant(root, "secrets/app.env").unwrap();
     // A link beside the junction file (its `./escape`) that leaves the sandbox.
     let link = sb.work.join("bad/junction/escape");
-    fs::create_dir_all(link.parent().unwrap()).unwrap();
     make_dir_link(&root.outside(), &link).expect("a junction or symlink in work");
-    let before_rows = sb.rows("").len();
+    let before_rows = row_keys(&sb);
     let before = fx.engine();
 
     let users = host_users_dir();
@@ -1178,7 +1177,11 @@ fn files_stacks_refuse_bad_files() {
     assert!(!secret.leaked_into(&reply.text), "latelink: the refusal printed the env file");
     assert!(sb.rows(&stack).is_empty(), "latelink: a row was made");
     assert!(secret.intact(), "the outside env file changed");
-    assert_eq!(sb.rows("").len(), before_rows, "sandbox_apps changed after refusals");
+    // The engine's images may be listed late (they were there before: a refused stack pulls
+    // nothing); any other new row came from a refusal.
+    let after_rows = row_keys(&sb);
+    let new: Vec<&String> = after_rows.difference(&before_rows).filter(|k| !k.starts_with("image ")).collect();
+    assert!(new.is_empty(), "the tab's rows changed after refusals: new rows {new:?}; before {before_rows:?}");
     if let (Some(before), Some(after)) = (before, fx.engine()) {
         assert_eq!(before.containers, after.containers, "podman ps -a shows something new");
         assert_eq!(before.networks, after.networks, "a network was made");
@@ -1188,22 +1191,40 @@ fn files_stacks_refuse_bad_files() {
 /// The bad stack whose one forbidden thing is a volume `name` of its own.
 const CUSTOM_VOLUME: &str = "volname";
 
-/// `link` -> `target`: a junction on Windows (no admin needed).
+/// `link` -> `target`: a junction on Windows (no admin needed). The target and the link's
+/// folder are made first; mklink gets backslashes (`sandbox_open` may name `work` with `/`,
+/// which mklink reads as a switch), and its own words are in the error.
 #[cfg(windows)]
 fn make_dir_link(target: &Path, link: &Path) -> io::Result<()> {
-    let status = Command::new("cmd").arg("/c").arg("mklink").arg("/J").arg(link).arg(target).stdout(Stdio::null()).status()?;
-    if status.success() {
+    fs::create_dir_all(target)?;
+    if let Some(parent) = link.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let windows = |p: &Path| p.to_string_lossy().replace('/', "\\");
+    let (link, target) = (windows(link), windows(target));
+    let out = Command::new("cmd").arg("/c").arg("mklink").arg("/J").arg(&link).arg(&target).output()?;
+    if out.status.success() {
         Ok(())
     } else {
-        Err(io::Error::other(format!("mklink /J: {status}")))
+        Err(io::Error::other(format!("mklink /J {link} {target}: {}: {}{}", out.status, String::from_utf8_lossy(&out.stdout).trim(), String::from_utf8_lossy(&out.stderr).trim())))
     }
 }
 
 /// `link` -> `target`: a symlink.
 #[cfg(unix)]
 fn make_dir_link(target: &Path, link: &Path) -> io::Result<()> {
+    fs::create_dir_all(target)?;
+    if let Some(parent) = link.parent() {
+        fs::create_dir_all(parent)?;
+    }
     std::os::unix::fs::symlink(target, link)
 }
+
+/// Every row the tab lists, as `kind id name`.
+fn row_keys(sb: &Sandbox) -> BTreeSet<String> {
+    sb.rows("").iter().filter(|r| r["id"].is_string()).map(|r| format!("{} {} {}", kind_of(r), r["id"].as_str().unwrap_or_default(), name_of(r))).collect()
+}
+
 
 #[test]
 #[ignore]
@@ -1261,17 +1282,24 @@ fn files_kube_files_run_checked() {
 
     let (host_volume, host_mount) = mount("/mnt/c", "/host");
     let (root_volume, root_mount) = mount(host_users_dir(), "/host");
+    let bad_names = [unique("bad"), unique("bad"), unique("bad")];
     let bad = [
-        ("hostnet", kube_web(&unique("bad"), free_port(), &token, "      hostNetwork: true\n", "")),
-        ("mntc", kube_web(&unique("bad"), free_port(), &token, &indent(&host_volume, 4), &indent(&host_mount, 4))),
-        ("users", kube_web(&unique("bad"), free_port(), &token, &indent(&root_volume, 4), &indent(&root_mount, 4))),
+        ("hostnet", kube_web(&bad_names[0], free_port(), &token, "      hostNetwork: true\n", "")),
+        ("mntc", kube_web(&bad_names[1], free_port(), &token, &indent(&host_volume, 4), &indent(&host_mount, 4))),
+        ("users", kube_web(&bad_names[2], free_port(), &token, &indent(&root_volume, 4), &indent(&root_mount, 4))),
     ];
-    let rows_before = sb.rows("").len();
+    let rows_before = row_keys(&sb);
     for (label, text) in bad {
         let rel = from_sandbox(&sb.write(&format!("kube/bad-{label}.yaml"), &text));
         sb.call("sandbox_kube_apply", json!({"file": rel}), CALL).refused();
     }
-    assert_eq!(sb.rows("").len(), rows_before, "a refused file made a row");
+    // A refusal relists the rows (`tools::kube`), so rows a slower listing had not shown yet
+    // may come now: the two good pods' and the engine's images (busybox, the box image), which
+    // were there before. A refused file never reaches Podman, and its name is in no row.
+    let rows_after = row_keys(&sb);
+    let new: Vec<&String> = rows_after.difference(&rows_before).collect();
+    let made = new.iter().filter(|k| !k.starts_with("image ") && !k.contains(&name) && !k.contains(&probe)).count() + bad_names.iter().filter(|b| !sb.rows(b).is_empty()).count();
+    assert_eq!(made, 0, "a refused file made a row: new rows {new:?}; before {rows_before:?}");
 
     sb.call("sandbox_kube_delete", json!({"file": probe_file}), UP).ok();
     sb.call("sandbox_kube_delete", json!({"file": file}), UP).ok();
