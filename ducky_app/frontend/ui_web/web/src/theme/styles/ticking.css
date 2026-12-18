@@ -13,7 +13,10 @@
    `app-light` (global.css) still forces its coarser steps over all of them. */
 
 /* 0.45 s stretches */
-:root .aw-edge.is-live .aw-edge-glow { animation-timing-function: steps(9); }
+:root .aw-edge.is-live .aw-edge-glow,
+:root .dictation-strip--connecting .dictation-strip-bars > span,
+:root .dictation-strip--installing .dictation-strip-bars > span,
+:root .dictation-strip--transcribing .dictation-strip-bars > span { animation-timing-function: steps(9); }
 
 /* 0.5 s */
 :root .voice-btn--recording,
