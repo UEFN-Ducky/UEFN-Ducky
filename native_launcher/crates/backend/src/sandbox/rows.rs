@@ -572,7 +572,7 @@ mod tests {
 
     #[test]
     fn an_image_run_row_offers_no_start_or_restart() {
-        let (inv, probe, _) = setup(EngineState::Ready, 0);
+        let (inv, probe) = loaded(EngineState::Ready);
         let ps = r#"[{"Id":"r","Names":["ducky-chat-a-run-3"],"Image":"busybox","State":"running","Status":"Up 1 second","Labels":{"ducky.chat":"chat-a"}},
                      {"Id":"p","Names":["plain"],"Image":"busybox","State":"running","Status":"Up 1 hour","Labels":{"ducky.chat":"chat-a"}}]"#;
         *probe.rows.lock().unwrap() = parse_ps(ps).unwrap();
