@@ -145,8 +145,8 @@ describe("sandbox method list", () => {
   });
 
   it("names the Kubernetes pane's methods as the pane calls them", () => {
-    expect(SANDBOX_PANEL_METHODS.sandbox_kube_overview).toEqual(["project=''"]);
-    expect(SANDBOX_PANEL_METHODS.sandbox_kube_action).toEqual(["action", "args", "generation"]);
+    expect(SANDBOX_PANEL_METHODS.sandbox_kube_overview).toEqual(["project=''", "chat_id=''"]);
+    expect(SANDBOX_PANEL_METHODS.sandbox_kube_action).toEqual(["action", "args", "generation", "chat_id=''"]);
   });
 
   it("agrees with BuildsPage's own method list", () => {

@@ -37,8 +37,8 @@ export const SANDBOX_PANEL_METHODS = {
   sandbox_recovery: [],
   sandbox_recover: ["action", "generation"],
   // KubernetesPane (S8.45)
-  sandbox_kube_overview: ["project=''"],
-  sandbox_kube_action: ["action", "args", "generation"],
+  sandbox_kube_overview: ["project=''", "chat_id=''"],
+  sandbox_kube_action: ["action", "args", "generation", "chat_id=''"],
   // RunImage (S8.37)
   sandbox_image_preview: ["ref", "project"],
   sandbox_image_transfer: ["req"],
@@ -66,7 +66,7 @@ export const SANDBOX_PANEL_METHODS = {
   sandbox_timeline: ["job_id", "filter=None"],
   sandbox_diagnostic_preview: [],
   sandbox_compose_preview: ["inputs", "chat_id=''"],
-  sandbox_service_action: ["service", "action"],
+  sandbox_service_action: ["service", "action", "chat_id=''"],
   sandbox_files: ["row_id", "path"],
   sandbox_copy_out: ["row_id", "path", "dry_run=False"],
   sandbox_storage_preview: [],
@@ -89,7 +89,7 @@ export const SANDBOX_PANEL_METHODS = {
   sandbox_service_publish: ["row_ids", "generation"],
   sandbox_network_join: ["row_ids", "generation"],
   sandbox_network_leave: ["row_ids", "generation"],
-  sandbox_processes: ["row_id", "cursor=''"],
+  sandbox_processes: ["row_id", "cursor=''", "chat_id=''"],
   sandbox_clear: ["row_ids", "generation"],
   sandbox_os_get: ["chat_id=''"],
   sandbox_os_set: ["os", "chat_id=''"],

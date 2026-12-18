@@ -692,21 +692,22 @@ impl<H: Host> ClusterMachine<H> {
     pub async fn overview(&self, chat: &str) -> Value {
         // ponytail: one cluster per sandbox and the tab names no sandbox: the chat's first one.
         let Some(cluster) = self.registry().iter().find(|(_, owner)| owner.chat == chat).map(|(name, _)| name.clone()) else {
-            return json!({"ok": true, "state": "none", "cluster": null, "workloads": []});
+            return json!({"ok": true, "state": "none", "cluster": null, "workloads": [], "claims": []});
         };
         let tools = self.tools.lock().unwrap_or_else(|poison| poison.into_inner()).clone().filter(|_| self.is_up());
         let Some(tools) = tools else {
-            return json!({"ok": true, "state": "stopped", "cluster": cluster, "workloads": []});
+            return json!({"ok": true, "state": "stopped", "cluster": cluster, "workloads": [], "claims": []});
         };
         let kubeconfig = self.kubeconfig(&cluster).to_string_lossy().into_owned();
         let get = |what: &str| -> Vec<String> { ["get", what, "-A", "-o", "json", "--kubeconfig", kubeconfig.as_str()].map(String::from).into() };
         let pods = match self.host.tool(&tools.kubectl, &get("pods"), kind::COMMAND_TIMEOUT_SECS).await {
             Ok(pods) => pods,
-            Err(error) => return json!({"ok": false, "state": "unreachable", "cluster": cluster, "workloads": [], "error": error}),
+            Err(error) => return json!({"ok": false, "state": "unreachable", "cluster": cluster, "workloads": [], "claims": [], "error": error}),
         };
-        // Events only add detail: without them the pods still show.
+        // Events and claims only add detail: without them the pods still show.
         let events = self.host.tool(&tools.kubectl, &get("events"), kind::COMMAND_TIMEOUT_SECS).await.unwrap_or_default();
-        let mut out = overview_from(&pods, &events);
+        let claims = self.host.tool(&tools.kubectl, &get("pvc"), kind::COMMAND_TIMEOUT_SECS).await.unwrap_or_default();
+        let mut out = overview_from(&pods, &events, &claims);
         out["cluster"] = json!(cluster);
         out
     }
@@ -769,12 +770,16 @@ impl<H: Host> ClusterMachine<H> {
             return answer;
         }
         let kubeconfig = self.kubeconfig(&cluster);
-        let claims_args: Vec<String> = ["get", "pvc", "--all-namespaces", "-o", "name", "--kubeconfig"].into_iter().map(String::from).chain([kubeconfig.to_string_lossy().into_owned()]).collect();
-        match self.host.tool(&tools.kubectl, &claims_args, kind::COMMAND_TIMEOUT_SECS).await {
+        let claims_args: Vec<String> = ["get", "pvc", "--all-namespaces", "-o", "json", "--kubeconfig"].into_iter().map(String::from).chain([kubeconfig.to_string_lossy().into_owned()]).collect();
+        // Every namespace counts here (the kept-data rule), the cluster's own too.
+        match self.host.tool(&tools.kubectl, &claims_args, kind::COMMAND_TIMEOUT_SECS).await.and_then(|out| claims_from(&out, true)) {
             Err(error) => return refuse(format!("Ducky couldn't list the cluster's claims ({error}), so it stays.")),
-            Ok(out) if out.lines().any(|l| !l.trim().is_empty()) => {
-                let count = out.lines().filter(|l| !l.trim().is_empty()).count();
-                return refuse(format!("The cluster holds {count} PersistentVolumeClaim(s) with data; a person deletes those from the Sandbox tab first."));
+            Ok(claims) if !claims.is_empty() => {
+                return refuse(format!(
+                    "The cluster holds {} PersistentVolumeClaim(s) with data ({}); a person deletes those from the Sandbox tab first.",
+                    claims.len(),
+                    claim_names(&claims)
+                ));
             }
             Ok(_) => {}
         }
@@ -804,7 +809,47 @@ const POD_EVENTS: usize = 5;
 /// containers: [{name, state, reason, restarts}], events: [{type, reason, message, count}]}]}]}`.
 /// A pod's workload is its owner (a Deployment's ReplicaSet named without its hash), or the
 /// pod itself; its state is a waiting container's reason (`CrashLoopBackOff`) before the phase.
-pub fn overview_from(pods: &str, events: &str) -> Value {
+pub fn overview_from(pods: &str, events: &str, pvcs: &str) -> Value {
+    let mut out = workloads_from(pods, events);
+    out["claims"] = Value::Array(claims_from(pvcs, false).unwrap_or_default());
+    out
+}
+
+/// The claims in `kubectl get pvc -A -o json`: `{namespace, name, size}`, the size being the
+/// requested storage (left out when unknown). `with_system` keeps the cluster's own namespaces.
+/// Empty text is no claims; text that isn't that JSON is an error, never "none".
+pub fn claims_from(text: &str, with_system: bool) -> Result<Vec<Value>, String> {
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let list: Value = serde_json::from_str(text).map_err(|error| format!("unreadable claim list: {error}"))?;
+    let items = list["items"].as_array().ok_or("the claim list has no items")?;
+    Ok(items
+        .iter()
+        .filter_map(|claim| {
+            let (name, namespace) = (claim["metadata"]["name"].as_str()?, claim["metadata"]["namespace"].as_str().unwrap_or("default"));
+            if !with_system && SYSTEM_NAMESPACES.contains(&namespace) {
+                return None;
+            }
+            let mut row = json!({"namespace": namespace, "name": name});
+            if let Some(size) = claim["spec"]["resources"]["requests"]["storage"].as_str() {
+                row["size"] = json!(size);
+            }
+            Some(row)
+        })
+        .collect())
+}
+
+/// `ns/name` of the first five claims, then "and N more".
+fn claim_names(claims: &[Value]) -> String {
+    let mut names: Vec<String> = claims.iter().take(5).map(|c| format!("{}/{}", c["namespace"].as_str().unwrap_or(""), c["name"].as_str().unwrap_or(""))).collect();
+    if claims.len() > 5 {
+        names.push(format!("and {} more", claims.len() - 5));
+    }
+    names.join(", ")
+}
+
+fn workloads_from(pods: &str, events: &str) -> Value {
     let items = |text: &str| serde_json::from_str::<Value>(text).ok().and_then(|v| v["items"].as_array().cloned()).unwrap_or_default();
     let events = items(events);
     let mut workloads: BTreeMap<(String, String, String), Vec<Value>> = BTreeMap::new();
@@ -1676,9 +1721,22 @@ mod tests {
         {"involvedObject": {"kind": "Pod", "name": "other", "namespace": "default"}, "type": "Normal", "reason": "Scheduled", "message": "x", "count": 1}
     ]}"#;
 
+    const PVCS: &str = r#"{"items": [
+        {"metadata": {"name": "walls-data", "namespace": "default"}, "spec": {"resources": {"requests": {"storage": "1Gi"}}}},
+        {"metadata": {"name": "orders", "namespace": "shop"}, "spec": {}},
+        {"metadata": {"name": "cache", "namespace": "local-path-storage"}, "spec": {}}
+    ]}"#;
+
     #[test]
     fn the_overview_groups_pods_under_their_workload_with_containers_and_events() {
-        let out = overview_from(PODS, EVENTS);
+        let out = overview_from(PODS, EVENTS, PVCS);
+        // Kept claims, the cluster's own left out, the size when the claim asks for one.
+        assert_eq!(out["claims"], json!([{"namespace": "default", "name": "walls-data", "size": "1Gi"}, {"namespace": "shop", "name": "orders"}]));
+        assert_eq!(overview_from(PODS, EVENTS, "")["claims"], json!([]));
+        assert!(claims_from("persistentvolumeclaim/x", true).is_err(), "unreadable is not none");
+        assert_eq!(claims_from(PVCS, true).unwrap().len(), 3, "a stop counts the cluster's own claims too");
+        let seven: Vec<Value> = (0..7).map(|i| json!({"namespace": "d", "name": format!("c{i}")})).collect();
+        assert_eq!(claim_names(&seven), "d/c0, d/c1, d/c2, d/c3, d/c4, and 2 more");
         assert_eq!((&out["ok"], &out["state"]), (&json!(true), &json!("running")));
         let workloads = out["workloads"].as_array().unwrap();
         assert_eq!(workloads.len(), 2, "the system pod is left out: {out}");
@@ -1696,7 +1754,7 @@ mod tests {
         assert_eq!(job["pods"][0]["state"], "Pending");
         assert_eq!(job["pods"][0]["containers"], json!([{"name": "busybox", "state": "waiting", "reason": null, "restarts": 0}]));
         // Unreadable output: an empty running overview, never a panic.
-        assert_eq!(overview_from("not json", "")["workloads"], json!([]));
+        assert_eq!(overview_from("not json", "", "not json")["workloads"], json!([]));
     }
 
     #[tokio::test]
@@ -1705,7 +1763,7 @@ mod tests {
         let machine = ClusterMachine::with_dir(fake.clone(), scratch());
         let chat = owner("box-1").chat;
         // No cluster: an empty overview, nothing asked of the machine.
-        assert_eq!(machine.overview(&chat).await, json!({"ok": true, "state": "none", "cluster": null, "workloads": []}));
+        assert_eq!(machine.overview(&chat).await, json!({"ok": true, "state": "none", "cluster": null, "workloads": [], "claims": []}));
         assert_eq!(fake.touched(), 0);
         machine.start_cluster(&owner("box-1")).await;
         let cluster = cluster_name(&owner("box-1"));
@@ -1720,7 +1778,7 @@ mod tests {
         machine.stop().await.unwrap();
         let starts = fake.starts.load(Ordering::SeqCst);
         let calls = fake.calls.lock().unwrap().len();
-        assert_eq!(machine.overview(&chat).await, json!({"ok": true, "state": "stopped", "cluster": cluster, "workloads": []}));
+        assert_eq!(machine.overview(&chat).await, json!({"ok": true, "state": "stopped", "cluster": cluster, "workloads": [], "claims": []}));
         assert_eq!((fake.starts.load(Ordering::SeqCst), fake.calls.lock().unwrap().len()), (starts, calls), "a read never wakes the machine");
     }
 
@@ -1761,10 +1819,11 @@ mod tests {
 
     #[tokio::test]
     async fn retained_data_keeps_the_cluster() {
-        let cases: [(Result<usize, String>, &str, bool, &str); 4] = [
+        let cases: [(Result<usize, String>, &str, bool, &str); 5] = [
             (Ok(1), "", false, "keeps 1 named volume"),
             (Err("index unreadable".into()), "", false, "can't tell"),
-            (Ok(0), "persistentvolumeclaim/data-db-0\n", false, "holds 1 PersistentVolumeClaim"),
+            (Ok(0), r#"{"items": [{"metadata": {"name": "data-db-0", "namespace": "default"}}]}"#, false, "holds 1 PersistentVolumeClaim(s) with data (default/data-db-0)"),
+            (Ok(0), "persistentvolumeclaim/data-db-0", false, "couldn't list"),
             (Ok(0), "", true, "couldn't list"),
         ];
         for (retained, pvcs, pvc_fails, said) in cases {

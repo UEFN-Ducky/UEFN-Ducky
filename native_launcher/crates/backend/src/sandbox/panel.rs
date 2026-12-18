@@ -1050,7 +1050,7 @@ async fn kube_overview_answer(chat: &str) -> Value {
         return refusal("invalid", "'sandbox_kube_overview' needs the asking chat (chat_id); nothing ran.".into(), None);
     }
     if let Some(why) = crate::sandbox::vm::refusal_here(crate::sandbox::vm::Later::Cluster) {
-        return json!({"ok": true, "state": "unsupported", "reason": why, "cluster": null, "workloads": []});
+        return json!({"ok": true, "state": "unsupported", "reason": why, "cluster": null, "workloads": [], "claims": []});
     }
     crate::sandbox::vm::cluster::MACHINE.overview(chat).await
 }
