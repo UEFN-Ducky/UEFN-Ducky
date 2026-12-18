@@ -725,41 +725,12 @@ impl Fixture {
     }
 }
 
-/// Removes `chat`'s named volumes the way a person does, before the chat itself is cleared: its
-/// stacks go down (nothing mounts them then), then the Volumes page's remove for each one, asked
-/// for this chat (`conv_id`). A cleared chat's volumes outlive it and block
-/// `--remove-sandbox-vm` ("no verified recovery copy"). A volume that stays is printed with the
-/// product's answer, never hidden.
-fn remove_chat_volumes(chat: &Chat, app_data: &Path) {
-    let list = || chat.panel(app_data, "sandbox_volumes", json!({"conv_id": chat.conv}), CALL);
-    let first = list();
-    let vols = first.value["volumes"].as_array().cloned().unwrap_or_default();
-    let mut projects: Vec<String> = vols.iter().filter_map(|v| v["owner"]["project"].as_str().map(String::from)).collect();
-    projects.sort();
-    projects.dedup();
-    for project in &projects {
-        let _ = chat.call("sandbox_stack_down", json!({"name": project}), UP);
-    }
-    for _ in 0..vols.len() {
-        let page = list();
-        let Some(v) = page.value["volumes"].as_array().and_then(|a| a.first()).cloned() else { return };
-        let args = json!({"volume_id": v["id"], "identity": v["identity"], "generation": page.value["generation"], "conv_id": chat.conv});
-        let gone = chat.panel(app_data, "sandbox_volume_remove", args, CALL);
-        if gone.value["ok"] != true {
-            eprintln!("walls-live: {}: volume {} was NOT removed: {}", chat.conv, v["name"], gone.text);
-            return;
-        }
-    }
-}
-
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let app_data = shared_data().map(|d| d.join("UEFN-Ducky")).unwrap_or_else(|| self.root.app_data());
         for chat in &self.chats {
             if self.clusters {
                 let _ = chat.call("sandbox_k8s_stop", json!({"force": true}), CALL);
             }
-            remove_chat_volumes(chat, &app_data);
             let _ = chat.call("sandbox_clear", json!({}), Duration::from_secs(300));
         }
         // A stack's named volume outlives its clear (`ducky-vol-walls-*.orders`): each goes the
