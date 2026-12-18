@@ -453,7 +453,8 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
                 tokio::task::spawn_blocking(move || {
                     // Containers too (the watchdog's own list): a running service has a row.
                     let targets: Vec<stats::Target> = watchdog::app_rows().into_iter().chain(watchdog::pid_rows()).chain(inventory::watched()).map(|w| w.target).collect();
-                    metrics_answer(stats::meter(), &stats::Live, &targets, &args)
+                    let rows: Vec<Row> = inventory::shared().map(|inv| inv.snapshots().into_iter().flat_map(|s| s.rows).collect()).unwrap_or_default();
+                    metrics_answer(stats::meter(), &stats::Live, &targets, &rows, &args)
                 })
                 .await
                 .unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
@@ -763,10 +764,36 @@ async fn logs_answer(inv: Option<Arc<Inventory>>, args: &Fields) -> Value {
 
 const HISTORY_NOTE: &str = "kept in memory: it starts again when Ducky restarts";
 
-/// `sandbox_metrics(row_ids, since, range)`: today's figures; with a `range` (`10m`, `1h`,
-/// `24h`) also each named row's history over it. The same fields as `stats_tool::figures`,
-/// which `sandbox/mod.rs` doesn't compile yet.
-fn metrics_answer(meter: &crate::sandbox::stats::Meter, src: &dyn crate::sandbox::stats::Source, targets: &[crate::sandbox::stats::Target], args: &Fields) -> Value {
+/// The containers behind a row the tab names: a service row's own container, and for
+/// `stack:<chat>/<compose project>` every container of that project. Ducky's rows only, and
+/// with an asking chat (`chat`) only its own. None: not a container row.
+fn row_containers(rows: &[Row], id: &str, chat: &str) -> Option<Vec<String>> {
+    let allowed = |owner: &str| !owner.is_empty() && (chat.is_empty() || owner == chat);
+    let project = |r: &Row| serde_json::from_str::<Value>(&r.detail).ok().and_then(|d| d["project"].as_str().map(String::from)).unwrap_or_default();
+    if let Some((owner, wanted)) = id.strip_prefix(super::STACK_ROW).and_then(|rest| rest.split_once('/')) {
+        let mine = allowed(owner) && !wanted.is_empty();
+        return Some(rows.iter().filter(|r| mine && r.kind == "service" && r.owner_chat == owner && project(r) == wanted).map(|r| r.name.clone()).collect());
+    }
+    let row = rows.iter().find(|r| r.kind == "service" && r.id == id)?;
+    Some(if allowed(&row.owner_chat) { vec![row.name.clone()] } else { Vec::new() })
+}
+
+/// One tab line from `names`' points over `range`: summed per moment, `at` in seconds.
+fn summed_series(meter: &crate::sandbox::stats::Meter, names: &[String], range: crate::sandbox::stats::Range, now: std::time::Instant) -> Vec<Value> {
+    let mut by_at: std::collections::BTreeMap<u64, (f64, u64)> = std::collections::BTreeMap::new();
+    for point in names.iter().flat_map(|n| meter.history_range(n, range, now)) {
+        let at = by_at.entry(point.at_ms).or_default();
+        at.0 += point.cpu_percent;
+        at.1 += point.memory_mb;
+    }
+    by_at.into_iter().map(|(at_ms, (cpu, mb))| json!({"at": at_ms / 1000, "cpu_percent": (cpu * 10.0).round() / 10.0, "memory_mb": mb})).collect()
+}
+
+/// `sandbox_metrics(row_ids, since, range)`: today's figures, and `series` keyed by each asked
+/// row id (what the tab's Stats page reads): a service row its container, a stack row the sum
+/// of its containers, any other row the meter's own name. `range` (`10m`, `1h`, `24h`, default
+/// 10m) also fills `history` by name. An asking chat gets only its own rows.
+fn metrics_answer(meter: &crate::sandbox::stats::Meter, src: &dyn crate::sandbox::stats::Source, targets: &[crate::sandbox::stats::Target], rows: &[Row], args: &Fields) -> Value {
     use crate::sandbox::stats::Range;
     let word = arg(args, "range");
     let range = match word.trim() {
@@ -777,11 +804,26 @@ fn metrics_answer(meter: &crate::sandbox::stats::Meter, src: &dyn crate::sandbox
         },
     };
     let now = std::time::Instant::now();
-    let snap = meter.snapshot(src, targets, None, true, now);
+    let chat = asking_chat(args);
+    let mut snap = meter.snapshot(src, targets, None, true, now);
+    if !chat.is_empty() {
+        snap.rows.retain(|r| r.sandbox == chat);
+        snap.sandboxes.retain(|name, _| *name == chat);
+    }
     let mut out = serde_json::to_value(&snap).unwrap_or_else(|_| json!({}));
+    // A meter name an asking chat may read: one of its own rows.
+    let named = |id: &str| chat.is_empty() || snap.rows.iter().any(|r| r.name == id);
+    let ids: Vec<String> = args.get("row_ids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+    let series: Map<String, Value> = ids
+        .iter()
+        .map(|id| {
+            let names = row_containers(rows, id, &chat).unwrap_or_else(|| if named(id) { vec![id.clone()] } else { Vec::new() });
+            (id.clone(), json!(summed_series(meter, &names, range.unwrap_or(Range::TenMinutes), now)))
+        })
+        .collect();
+    out["series"] = Value::Object(series);
     if let Some(range) = range {
-        let ids = args.get("row_ids").and_then(Value::as_array).cloned().unwrap_or_default();
-        let history: Map<String, Value> = ids.iter().filter_map(Value::as_str).map(|id| (id.to_string(), json!(meter.history_range(id, range, now)))).collect();
+        let history: Map<String, Value> = ids.iter().filter(|id| named(id)).map(|id| (id.clone(), json!(meter.history_range(id, range, now)))).collect();
         out["history"] = Value::Object(history);
         out["range"] = json!(range.word());
         out["history_note"] = json!(HISTORY_NOTE);
@@ -3157,14 +3199,14 @@ mod tests {
         let (fake, meter) = (Fake::default(), Meter::default());
         set(&fake, &[p(10, 1, "node", 612, 0.0)]);
         let shop = [Target { name: "shop".into(), kind: "app".into(), sandbox: "s1".into(), measure: Measure::Tree(10), limit_mb: None }];
-        let today = metrics_answer(&meter, &fake, &shop, &fields(&[("row_ids", json!(["shop"]))]));
+        let today = metrics_answer(&meter, &fake, &shop, &[], &fields(&[("row_ids", json!(["shop"]))]));
         assert_eq!(today["ok"], true, "{today}");
         assert!(today.get("history").is_none(), "no range: today's answer only: {today}");
-        let day = metrics_answer(&meter, &fake, &shop, &fields(&[("row_ids", json!(["shop"])), ("range", json!("24h"))]));
+        let day = metrics_answer(&meter, &fake, &shop, &[], &fields(&[("row_ids", json!(["shop"])), ("range", json!("24h"))]));
         assert_eq!(day["range"], "24h", "{day}");
         assert!(day["history"]["shop"].is_array(), "{day}");
         assert_eq!(day["history_note"], HISTORY_NOTE);
-        let bad = metrics_answer(&meter, &fake, &shop, &fields(&[("range", json!("1w"))]));
+        let bad = metrics_answer(&meter, &fake, &shop, &[], &fields(&[("range", json!("1w"))]));
         assert_eq!(bad["code"], "invalid", "{bad}");
     }
 
@@ -3775,6 +3817,40 @@ mod tests {
         // `Measure::Containers` target (inventory's own test); both reads must ask for them.
         assert!(include_str!("panel.rs").contains(&["chain(watchdog::pid_rows())", ".chain(inventory::watched())"].concat()));
         assert!(include_str!("tools.rs").contains(&["rows.extend(super::super::inventory::", "watched());"].concat()));
+    }
+
+    #[test]
+    fn a_stack_row_and_its_service_rows_get_their_figures_and_another_chats_dont() {
+        use crate::sandbox::stats::{tests::Fake, Meter};
+        let ps = json!([
+            {"Id": "w1", "Names": ["ducky-aaaa1111-shop-web-1"], "State": "running", "Labels": {"ducky.chat": "chat-a", "com.docker.compose.project": "ducky-aaaa1111-shop"}},
+            {"Id": "d1", "Names": ["ducky-aaaa1111-shop-db-1"], "State": "running", "Labels": {"ducky.chat": "chat-a", "com.docker.compose.project": "ducky-aaaa1111-shop"}},
+            {"Id": "b1", "Names": ["ducky-bbbb2222-blog-web-1"], "State": "running", "Labels": {"ducky.chat": "chat-b", "com.docker.compose.project": "ducky-bbbb2222-blog"}},
+        ])
+        .to_string();
+        let rows = crate::sandbox::rows::parse_ps(&ps).unwrap();
+        let fake = Fake::default();
+        fake.ready.set(true);
+        let line = |name: &str, mb: u64| format!(r#"{{"Name":"{name}","CPUNano":0,"MemUsage":{},"MemLimit":0,"PIDs":1}}"#, mb * 1024 * 1024);
+        *fake.podman.borrow_mut() = [line("ducky-aaaa1111-shop-web-1", 300), line("ducky-aaaa1111-shop-db-1", 200), line("ducky-bbbb2222-blog-web-1", 700)].join("\n");
+        let meter = Meter::default();
+        let stack_a = "stack:chat-a/ducky-aaaa1111-shop";
+        let stack_b = "stack:chat-b/ducky-bbbb2222-blog";
+        let ask = |chat: &str| {
+            let mut args = vec![("row_ids", json!(["w1", "d1", "b1", stack_a, stack_b])), ("range", json!("10m"))];
+            if !chat.is_empty() {
+                args.push(("chat_id", json!(chat)));
+            }
+            metrics_answer(&meter, &fake, &[], &rows, &fields(&args))
+        };
+        let mb = |out: &Value, id: &str| out["series"][id].as_array().unwrap().iter().map(|p| p["memory_mb"].as_u64().unwrap()).collect::<Vec<_>>();
+        let tab = ask("");
+        assert_eq!((mb(&tab, "w1"), mb(&tab, "d1"), mb(&tab, stack_a), mb(&tab, stack_b)), (vec![300], vec![200], vec![500], vec![700]), "{tab}");
+        assert!(tab["series"]["w1"][0]["at"].as_u64().unwrap() > 1_000_000_000, "unix seconds");
+        // chat-a asking: its own rows only; chat-b's service and stack answer nothing.
+        let a = ask("chat-a");
+        assert_eq!((mb(&a, stack_a), mb(&a, "b1"), mb(&a, stack_b)), (vec![500], vec![], vec![]), "{a}");
+        assert!(a["history"].get("b1").is_none() && a["rows"].as_array().unwrap().is_empty(), "{a}");
     }
 
     #[test]

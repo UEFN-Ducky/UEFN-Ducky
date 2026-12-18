@@ -130,6 +130,10 @@ pub struct Snapshot {
     pub sandboxes: BTreeMap<String, Sums>,
     pub vm: Option<Vm>,
     pub pc: Pc,
+    /// Each measured container's own `(cpu_percent, memory_mb)` by container name, for the
+    /// tab's per-row charts ([`Meter::history`]). Never sent: a caller sees only its rows.
+    #[serde(skip)]
+    pub parts: BTreeMap<String, (f64, u64)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -297,6 +301,7 @@ impl Meter {
             label: label.into(),
         });
 
+        let parts = samples.iter().map(|(n, c)| (n.clone(), (round1(container_cpu.get(n).copied().unwrap_or(0.0)), c.mem / MB))).collect();
         let (total, free) = src.memory();
         let snap = Snapshot {
             at_ms: now_ms(),
@@ -305,6 +310,7 @@ impl Meter {
             sandboxes,
             vm,
             pc: Pc { total_mb: total / MB, free_mb: free / MB },
+            parts,
         };
         s.procs = Some((now, table));
         if measured {
@@ -357,6 +363,8 @@ impl Meter {
                     (r.cpu_percent, r.memory_mb)
                 } else if let Some(sum) = snap.sandboxes.get(name) {
                     (sum.cpu_percent, sum.memory_mb)
+                } else if let Some(part) = snap.parts.get(name) {
+                    *part
                 } else if name == "vm" {
                     snap.vm.as_ref().map(|vm| (vm.cpu_percent, vm.memory_mb))?
                 } else if name == "pc" {
@@ -387,6 +395,7 @@ impl State {
         let mut fresh: Vec<(String, Point)> = Vec::new();
         fresh.extend(snap.rows.iter().map(|r| (r.name.clone(), point(r.cpu_percent, r.memory_mb))));
         fresh.extend(snap.sandboxes.iter().map(|(name, s)| (name.clone(), point(s.cpu_percent, s.memory_mb))));
+        fresh.extend(snap.parts.iter().map(|(name, (cpu, mb))| (name.clone(), point(*cpu, *mb))));
         fresh.extend(snap.vm.as_ref().map(|vm| ("vm".to_string(), point(vm.cpu_percent, vm.memory_mb))));
         fresh.extend(budget.map(|b| ("budget".to_string(), point(0.0, b.memory_mb))));
         for (key, p) in fresh {
