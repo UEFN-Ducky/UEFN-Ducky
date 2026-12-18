@@ -521,6 +521,29 @@ pub fn parse_ps(text: &str) -> Vec<Value> {
 
 // ---------------------------------------------------------------- the tools
 
+/// A stack's images: which this VM doesn't have yet, and their pull. Through the registry
+/// port and rules `sandbox_run` and image builds use (allowed names, grants): `up` itself
+/// never pulls (`--pull never`).
+pub trait Images {
+    /// The images of `images` the VM's store lacks; an image no run may use is refused.
+    fn missing(&self, images: &[String]) -> Result<Vec<String>, String>;
+    /// Pulls every image of `images` the VM's store lacks.
+    fn pull(&self, images: &[String]) -> Result<(), String>;
+}
+
+/// Each service's image, once each, in the model's order.
+fn service_images(model: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for service in model.get("services").and_then(Value::as_object).into_iter().flatten().map(|(_, s)| s) {
+        if let Some(image) = service.get("image").and_then(Value::as_str).filter(|i| !i.is_empty()) {
+            if !out.iter().any(|seen| seen == image) {
+                out.push(image.to_string());
+            }
+        }
+    }
+    out
+}
+
 /// Everything one call needs, handed in by the tool's wiring.
 pub struct Ctx<'a> {
     pub me: &'a Caller,
@@ -530,6 +553,7 @@ pub struct Ctx<'a> {
     pub volumes: &'a Volumes,
     pub stacks: &'a Stacks,
     pub runner: &'a dyn Runner,
+    pub images: &'a dyn Images,
     pub caps: CapsLevel,
     /// S6.12's per-container cap, filled in at caps level `each`.
     pub cap_mb: u64,
@@ -586,6 +610,11 @@ fn check(ctx: &Ctx, file: &str, name: &str, project: &str) -> Value {
     if let Err(why) = pin_images(&mut checked) {
         return failed(&why, "needs_build");
     }
+    // Named in the preview; the confirming call pulls them before `up`.
+    let pulls = match ctx.images.missing(&service_images(&checked)) {
+        Ok(pulls) => pulls,
+        Err(why) => return failed(&why, "image_refused"),
+    };
     let decls = volume_decls(&checked);
     attach_volumes(&mut checked, &ctx.me.chat, name);
     attach_networks(&mut checked, &joined);
@@ -610,7 +639,7 @@ fn check(ctx: &Ctx, file: &str, name: &str, project: &str) -> Value {
     ctx.stacks.hold(&revision, Pending { stack, decls, watched: watched.clone(), binds });
     json!({
         "ok": true, "stack": name, "revision": revision, "expires_ms": preview["expires_ms"], "services": services,
-        "watched_limits": watched, "next": format!("sandbox_stack_up(file, name, revision=\"{revision}\")"),
+        "pulls": pulls, "watched_limits": watched, "next": format!("sandbox_stack_up(file, name, revision=\"{revision}\")"),
     })
 }
 
@@ -632,6 +661,11 @@ fn apply(ctx: &Ctx, name: &str, project: &str, revision: &str) -> Value {
     if let Err(why) = stack_check::still_inside(&pending.binds, ctx.sandbox) {
         return failed(&why, "not_allowed");
     }
+    let model: Value = serde_json::from_str(&checked).unwrap_or_default();
+    // `up` never pulls: an image the VM lacks (since the preview, too) is pulled first.
+    if let Err(why) = ctx.images.pull(&service_images(&model)) {
+        return failed(&why, "pull_failed");
+    }
     if let Err(why) = ctx.volumes.declare(&me.chat, name, volumes::Kind::Volume, &pending.decls, ctx.now_s()) {
         return failed(&why, "volumes_refused");
     }
@@ -639,7 +673,6 @@ fn apply(ctx: &Ctx, name: &str, project: &str, revision: &str) -> Value {
     if let Err(why) = ctx.runner.compose(&args, Some(checked.as_bytes()), UP_SECONDS) {
         return failed(&format!("docker-compose up failed: {why}"), "up_failed");
     }
-    let model: Value = serde_json::from_str(&checked).unwrap_or_default();
     for (service, volume) in mounts(&model) {
         let _ = ctx.volumes.mount(&me.chat, name, &volume, &format!("{project}-{service}"), name, ctx.now_s());
     }
@@ -680,22 +713,31 @@ pub fn stack_down(ctx: &Ctx, name: &str) -> Value {
 
 /// The Sandbox tab's project buttons on this chat's stack `which` (its compose project, as the
 /// rows' `detail.project` name it, or its stack name): `start`, `stop` and `restart` are one
-/// compose job for every service; `remove` (or `delete`) is [`stack_down`]. Another chat's
-/// project is not found.
-pub fn stack_action(ctx: &Ctx, which: &str, action: &str) -> Value {
+/// compose job for every service; `remove` (or `delete`) is [`stack_down`]. With `service` (a
+/// service row's own buttons) start, stop and restart are that one service's job. Another
+/// chat's project, or a service the stack doesn't have, is not found.
+pub fn stack_action(ctx: &Ctx, which: &str, action: &str, service: &str) -> Value {
     let which = which.trim();
     let Some(stack) = ctx.stacks.mine(&ctx.me.chat).into_iter().find(|s| s.project == which || s.name == which) else {
         return failed(&format!("No stack '{which}' in this chat."), "not_found");
     };
+    let service = service.trim();
+    if !service.is_empty() && !stack.services.iter().any(|s| s == service) {
+        return failed(&format!("The stack '{}' has no service '{service}'.", stack.name), "not_found");
+    }
     match action {
-        "remove" | "delete" => stack_down(ctx, &stack.name),
+        "remove" | "delete" if service.is_empty() => stack_down(ctx, &stack.name),
         "start" | "stop" | "restart" => {
-            let args: Vec<String> = ["-p", stack.project.as_str(), action].map(str::to_string).to_vec();
+            let mut args: Vec<String> = ["-p", stack.project.as_str(), action].map(str::to_string).to_vec();
+            if !service.is_empty() {
+                args.push(service.into());
+            }
             match ctx.runner.compose(&args, None, UP_SECONDS) {
-                Ok(_) => json!({"ok": true, "stack": stack.name, "project": stack.project, "action": action, "services": ps(ctx.runner, &stack.project).unwrap_or_default()}),
+                Ok(_) => json!({"ok": true, "stack": stack.name, "project": stack.project, "service": service, "action": action, "services": ps(ctx.runner, &stack.project).unwrap_or_default()}),
                 Err(why) => failed(&format!("docker-compose {action} failed: {why}"), &format!("{action}_failed")),
             }
         }
+        _ if !service.is_empty() => failed(&format!("One service of a stack can be started, stopped or restarted, not '{action}'."), "bad_request"),
         _ => failed(&format!("A stack can be started, stopped, restarted or removed, not '{action}'."), "bad_request"),
     }
 }
@@ -1210,7 +1252,30 @@ mod tests {
         }
     }
 
+    /// The registry side: `missing` is what the VM lacks, `refuse` an image no run may use.
+    #[derive(Default)]
+    struct FakeImages {
+        missing: Vec<String>,
+        refuse: Option<String>,
+        pull_fails: Option<String>,
+        pulled: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl Images for FakeImages {
+        fn missing(&self, images: &[String]) -> Result<Vec<String>, String> {
+            match &self.refuse {
+                Some(why) => Err(why.clone()),
+                None => Ok(images.iter().filter(|i| self.missing.contains(i)).cloned().collect()),
+            }
+        }
+        fn pull(&self, images: &[String]) -> Result<(), String> {
+            self.pulled.lock().unwrap().push(images.to_vec());
+            self.pull_fails.clone().map_or(Ok(()), Err)
+        }
+    }
+
     struct World {
+        images: FakeImages,
         sandbox: PathBuf,
         feed: FakeFeed,
         previews: Previews,
@@ -1229,6 +1294,7 @@ mod tests {
     fn world(tag: &str) -> World {
         let dir = scratch(tag);
         World {
+            images: FakeImages::default(),
             sandbox: dir.join("sandbox"),
             feed: FakeFeed(Mutex::new(Vec::new())),
             previews: Previews::default(),
@@ -1239,7 +1305,7 @@ mod tests {
     }
 
     fn ctx<'a>(w: &'a World, runner: &'a FakeRunner, caps: CapsLevel) -> Ctx<'a> {
-        Ctx { me: &w.me, sandbox: &w.sandbox, feed: &w.feed, previews: &w.previews, volumes: &w.volumes, stacks: &w.stacks, runner, caps, cap_mb: 512, now_ms: 1_000_000 }
+        Ctx { me: &w.me, sandbox: &w.sandbox, feed: &w.feed, previews: &w.previews, volumes: &w.volumes, stacks: &w.stacks, runner, images: &w.images, caps, cap_mb: 512, now_ms: 1_000_000 }
     }
 
     /// `config --format json` of a web, api and db stack.
@@ -1295,6 +1361,34 @@ mod tests {
         let source = w.sandbox.join("work").join(folder).to_string_lossy().into_owned();
         let model = json!({"name": project_name(CHAT, "shop"), "services": {"web": {"image": "nginx:1.27", "volumes": [{"type": "bind", "source": source, "target": "/x"}]}}});
         FakeRunner { resolved: model.to_string(), ..FakeRunner::default() }
+    }
+
+    #[test]
+    fn a_missing_image_is_named_at_the_check_and_pulled_before_up() {
+        let w = World { images: FakeImages { missing: vec!["postgres:16".into()], ..FakeImages::default() }, ..world("pull") };
+        let r = runner();
+        let first = stack_up(&ctx(&w, &r, CapsLevel::Total), "work/compose.yaml", "shop", "");
+        assert_eq!(first["pulls"], json!(["postgres:16"]), "{first}");
+        assert!(w.images.pulled.lock().unwrap().is_empty(), "the check pulls nothing");
+        let out = stack_up(&ctx(&w, &r, CapsLevel::Total), "work/compose.yaml", "shop", first["revision"].as_str().unwrap());
+        assert_eq!(out["ok"], true, "{out}");
+        let pulled = w.images.pulled.lock().unwrap().clone();
+        assert_eq!(pulled.len(), 1, "one pull, before up: {pulled:?}");
+        let mut got = pulled[0].clone();
+        got.sort();
+        assert_eq!(got, ["ducky-1234/api:latest", "nginx:1.27", "postgres:16"], "every service's image");
+        // An image no run may use: the check refuses, nothing is held or run.
+        let refused = World { images: FakeImages { refuse: Some("registry.example/private/x is private".into()), ..FakeImages::default() }, ..world("pull-refused") };
+        let r = runner();
+        let out = stack_up(&ctx(&refused, &r, CapsLevel::Total), "work/compose.yaml", "shop", "");
+        assert_eq!((&out["code"], &out["error"]), (&json!("image_refused"), &json!("registry.example/private/x is private")), "{out}");
+        // A pull that fails at confirm: no `up`.
+        let failing = World { images: FakeImages { pull_fails: Some("offline".into()), ..FakeImages::default() }, ..world("pull-fails") };
+        let r = runner();
+        let first = stack_up(&ctx(&failing, &r, CapsLevel::Total), "work/compose.yaml", "shop", "");
+        let out = stack_up(&ctx(&failing, &r, CapsLevel::Total), "work/compose.yaml", "shop", first["revision"].as_str().unwrap());
+        assert_eq!((&out["code"], &out["error"]), (&json!("pull_failed"), &json!("offline")), "{out}");
+        assert!(!r.calls().iter().any(|(args, _)| args.contains(&"up".to_string())), "no up after a failed pull");
     }
 
     #[test]
@@ -1512,21 +1606,34 @@ mod tests {
             let before = r.calls().len();
             // By the compose project the rows name, or by the stack's own name.
             for which in [project.as_str(), "shop"] {
-                let out = stack_action(&ctx(&w, &r, CapsLevel::Total), which, action);
+                let out = stack_action(&ctx(&w, &r, CapsLevel::Total), which, action, "");
                 assert_eq!((&out["ok"], &out["action"], &out["project"]), (&json!(true), &json!(action), &json!(project)), "{out}");
             }
             let jobs: Vec<Vec<String>> = r.calls()[before..].iter().map(|(args, _)| args.clone()).filter(|args| !args.contains(&"ps".to_string())).collect();
             assert_eq!(jobs, vec![vec!["-p".to_string(), project.clone(), action.into()]; 2], "one job per click for every service");
         }
-        assert_eq!(stack_action(&ctx(&w, &r, CapsLevel::Total), "shop", "pause")["code"], "bad_request");
+        assert_eq!(stack_action(&ctx(&w, &r, CapsLevel::Total), "shop", "pause", "")["code"], "bad_request");
+        // A service row's own buttons: that one service's job; one service is never removed alone.
+        let service = up(&w, &r)["services"][0].as_str().map(String::from).unwrap_or_else(|| w.stacks.get(CHAT, "shop").unwrap().services[0].clone());
+        for action in ["stop", "start", "restart"] {
+            let before = r.calls().len();
+            let out = stack_action(&ctx(&w, &r, CapsLevel::Total), &project, action, &service);
+            assert_eq!((&out["ok"], &out["service"]), (&json!(true), &json!(service)), "{out}");
+            let jobs: Vec<Vec<String>> = r.calls()[before..].iter().map(|(args, _)| args.clone()).filter(|args| !args.contains(&"ps".to_string())).collect();
+            assert_eq!(jobs, vec![vec!["-p".to_string(), project.clone(), action.into(), service.clone()]], "one job for that service");
+        }
+        let before = r.calls().len();
+        assert_eq!(stack_action(&ctx(&w, &r, CapsLevel::Total), &project, "stop", "nope")["code"], "not_found");
+        assert_eq!(stack_action(&ctx(&w, &r, CapsLevel::Total), &project, "remove", &service)["code"], "bad_request");
+        assert_eq!(r.calls().len(), before, "nothing ran");
         // Another chat asking for this chat's project: not found, nothing runs.
         let other = Caller { chat: "another-chat".into(), project: "p".into() };
         let theirs = Ctx { me: &other, ..ctx(&w, &r, CapsLevel::Total) };
         let before = r.calls().len();
-        assert_eq!(stack_action(&theirs, &project, "stop")["code"], "not_found");
+        assert_eq!(stack_action(&theirs, &project, "stop", "")["code"], "not_found");
         assert_eq!(r.calls().len(), before);
         // Remove is the stack's own down: named data kept, the stack forgotten.
-        let removed = stack_action(&ctx(&w, &r, CapsLevel::Total), &project, "remove");
+        let removed = stack_action(&ctx(&w, &r, CapsLevel::Total), &project, "remove", "");
         assert_eq!((&removed["ok"], &removed["kept_volumes"]), (&json!(true), &json!(["data"])), "{removed}");
         assert!(w.stacks.get(CHAT, "shop").is_none());
     }

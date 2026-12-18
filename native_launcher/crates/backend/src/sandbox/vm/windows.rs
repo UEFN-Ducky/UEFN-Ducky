@@ -207,8 +207,7 @@ async fn pc_addresses() -> Vec<IpAddr> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    #[cfg(windows)]
-    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    super::engine::no_window(command.as_std_mut());
     match tokio::time::timeout(Duration::from_secs(30), command.output()).await {
         // ponytail: `%zone` suffixes (link-local v6) don't parse and are skipped; containers can't route to them anyway
         Ok(Ok(out)) => String::from_utf8_lossy(&out.stdout).lines().filter_map(|line| line.trim().parse().ok()).collect(),
@@ -228,8 +227,7 @@ impl Podman {
         let mut command = tokio::process::Command::new(&self.exe);
         // stdin closed: a prompt podman would wait on gets end-of-input, never a hang.
         command.args(args).envs(call_env(&self.env, &self.name, args)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-        #[cfg(windows)]
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        super::engine::no_window(command.as_std_mut());
         let shown = args.iter().take(2).cloned().collect::<Vec<_>>().join(" ");
         match tokio::time::timeout(Duration::from_secs(seconds), command.output()).await {
             Ok(Ok(out)) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),

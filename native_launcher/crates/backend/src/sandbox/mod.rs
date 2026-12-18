@@ -1906,11 +1906,16 @@ fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory
         }
         _ => {
             if let Some(id) = target.strip_prefix(STACK_ROW) {
-                return stack_project_action(args, id, &action, op.0.clone(), defer, &owns_stack);
+                return stack_project_action(args, id, &action, "", op.0.clone(), defer, &owns_stack);
             }
             let Some(row) = inv.snapshots().into_iter().flat_map(|s| s.rows).find(|r| r.id == target) else {
                 return refuse("not_found", format!("No row '{target}' in the Sandbox tab: refresh it."));
             };
+            // One container of a stack: that service's own compose job, under the chat that owns it.
+            if let Some((project, service)) = stack_service(&row).filter(|_| matches!(action.as_str(), "start" | "stop" | "restart")) {
+                let id = format!("{}/{project}", row.owner_chat);
+                return stack_project_action(args, &id, &action, &service, op.0.clone(), defer, &owns_stack);
+            }
             if matches!(action.as_str(), "stop" | "restart") {
                 // A lone container is a `service` row in the inventory (`rows::parse_ps`): the
                 // chat's saved container behind it stops here (`podman stop`, never compose).
@@ -1960,9 +1965,10 @@ const STACK_ROW: &str = "stack:";
 
 /// `sandbox_action` on a project row: start, stop, restart or remove of that chat's whole
 /// compose project as one tab job (`vm::stacks::stack_action` through the agents' own
-/// `tools::stack_call`). A project the chat doesn't own, or another asking chat's, is not
-/// found, as an unknown container row is; on Linux no container runs.
-fn stack_project_action(args: &Fields, id: &str, action: &str, key: String, defer: Defer, owns: &dyn Fn(&str, &str) -> bool) -> Value {
+/// `tools::stack_call`); with `service`, that one service's start, stop or restart. A project
+/// the chat doesn't own, or another asking chat's, is not found, as an unknown container row
+/// is; on Linux no container runs.
+fn stack_project_action(args: &Fields, id: &str, action: &str, service: &str, key: String, defer: Defer, owns: &dyn Fn(&str, &str) -> bool) -> Value {
     let not_found = || json!({"ok": false, "code": "not_found", "error": format!("No row '{STACK_ROW}{id}' in the Sandbox tab: refresh it.")});
     let Some((chat, project)) = id.split_once('/').filter(|(chat, project)| !chat.is_empty() && !project.is_empty()) else {
         return not_found();
@@ -1974,17 +1980,26 @@ fn stack_project_action(args: &Fields, id: &str, action: &str, key: String, defe
     if let Some(why) = vm::refusal_here(vm::Later::Stacks) {
         return json!({"ok": false, "code": "unsupported", "error": why});
     }
-    let (chat, project, action) = (chat.to_string(), project.to_string(), action.to_string());
+    let (chat, project, action, service) = (chat.to_string(), project.to_string(), action.to_string(), service.to_string());
     defer(key, Box::new(move || {
         let sandbox = match paths::sandbox_dir(&chat, false) {
             Ok(dir) => dir,
             Err(why) => return json!({"ok": false, "code": "not_found", "error": why}),
         };
         let me = tools::agent_reads::Caller { chat, project: String::new() };
-        let out = tools::stack_call(&me, &sandbox, false, |ctx| vm::stacks::stack_action(ctx, &project, &action));
+        let out = tools::stack_call(&me, &sandbox, false, |ctx| vm::stacks::stack_action(ctx, &project, &action, &service));
         relist_shared();
         out
     }))
+}
+
+/// A stack's container row: its compose project and service (`rows::parse_ps` detail). Pods'
+/// and clusters' parts are not stack services.
+fn stack_service(row: &inventory::Row) -> Option<(String, String)> {
+    let detail: Value = serde_json::from_str(&row.detail).unwrap_or_default();
+    let field = |key: &str| detail[key].as_str().unwrap_or_default().to_string();
+    let (project, service) = (field("project"), field("service"));
+    (row.kind == "service" && !project.is_empty() && !service.is_empty() && field("pod").is_empty() && field("cluster").is_empty()).then_some((project, service))
 }
 
 /// Whether `chat` has the stack `project` up (by compose project or stack name).
@@ -2036,10 +2051,13 @@ fn stop_container_row(row: &inventory::Row, restart: bool) -> Value {
     let Ok(root) = paths::sandbox_dir(&row.owner_chat, false) else {
         return json!({"ok": false, "code": "not_found", "error": format!("The chat that owns '{}' has no sandbox now.", row.name)});
     };
-    let name = row.name.clone();
+    let (name, owner_chat) = (row.name.clone(), row.owner_chat.clone());
     containers::with_live(&row.owner_chat, "", &root, |ctx| {
         let saved = ctx.saved.list(ctx.chat).into_iter().find(|rec| rec.container == name || rec.spec.name == name).map(|rec| rec.spec.name);
         let Some(saved) = saved else {
+            if vm::run_image::is_run_name(&name) {
+                return stop_image_run(ctx.engine, &owner_chat, &name, restart);
+            }
             return json!({"ok": false, "code": "unsupported", "error": format!("'{name}' isn't one of this chat's saved containers, so Ducky can't stop it from here.")});
         };
         let asleep = !restart && vm_asleep(ctx.engine);
@@ -2050,6 +2068,29 @@ fn stop_container_row(row: &inventory::Row, restart: bool) -> Value {
         out
     })
     .unwrap_or_else(|error| json!({"ok": false, "code": "disconnected", "error": error}))
+}
+
+/// What the tab says about an image run: why its row goes when it stops and offers no Start.
+const IMAGE_RUN_ONE_SHOT: &str = "An image run is one-shot: stopping it removes its container, so there is nothing to start again. Run it again with sandbox_run.";
+
+/// The tab's Stop on an image run (`sandbox_run` with an image): the run is stopped and its
+/// container removed (`run_image::stop`, as `sandbox_stop` does), and its background run ends
+/// as stopped. Restart is refused: a run is one-shot by design.
+fn stop_image_run(engine: Option<&dyn vm::Engine>, owner_chat: &str, name: &str, restart: bool) -> Value {
+    if restart {
+        return json!({"ok": false, "code": "unsupported", "error": IMAGE_RUN_ONE_SHOT});
+    }
+    let Some(engine) = engine else {
+        return json!({"ok": false, "code": "disconnected", "error": "Ducky's Linux VM is not set up on this PC yet."});
+    };
+    if !vm::run_image::stop(engine, &vm::OwnerKey::new(owner_chat, owner_chat), name) {
+        return json!({"ok": false, "code": "stop_failed", "error": format!("Podman didn't remove '{name}'; it may still run. Try Stop again.")});
+    }
+    let session = locked(&BACKGROUND).iter().find(|(_, run)| run.conv_id == owner_chat && run.container.as_deref() == Some(name)).map(|(id, _)| id.clone());
+    if let Some(session) = session {
+        ended_by_stop(&session);
+    }
+    json!({"ok": true, "stopped": true, "removed": true, "container": name, "note": IMAGE_RUN_ONE_SHOT})
 }
 
 /// The VM's readiness from its engine's state, never waking it. No engine yet: not installed.
@@ -2195,6 +2236,23 @@ mod tests {
             assert!(!stoppable_here(&row("service", part.clone())), "{part}");
         }
         assert!(!stoppable_here(&row("cluster", json!({}))));
+        // An image run's row: stopped and removed, never restarted (one-shot by design).
+        let fake = vm::FakeEngine::ready();
+        let stopped = stop_image_run(Some(&fake), "chat-a", "ducky-chat-a-run-3", false);
+        assert_eq!((&stopped["ok"], &stopped["removed"], &stopped["note"]), (&json!(true), &json!(true), &json!(IMAGE_RUN_ONE_SHOT)), "{stopped}");
+        assert!(fake.executions() >= 1, "removed through run_image::stop");
+        assert_eq!(stop_image_run(Some(&fake), "chat-a", "ducky-chat-a-run-3", true)["code"], "unsupported");
+        assert_eq!(stop_image_run(None, "chat-a", "ducky-chat-a-run-3", false)["code"], "disconnected");
+        assert!(vm::run_image::is_run_name("ducky-chat-a-run-3"));
+        for not_run in ["ducky-chat-a-web", "ducky-chat-a-run-", "ducky-chat-a-run-x1", "web-run-3"] {
+            assert!(!vm::run_image::is_run_name(not_run), "{not_run}");
+        }
+        assert!(body_of("fn stop_container_row(").contains("stop_image_run(ctx.engine, &owner_chat, &name, restart)"));
+        // A stack's container: its project and service, for that service's own compose job.
+        assert_eq!(stack_service(&row("service", json!({"project": "ducky-a-shop", "service": "web"}))), Some(("ducky-a-shop".into(), "web".into())));
+        for not_stack in [row("service", json!({"project": "", "service": "web"})), row("service", json!({"project": "shop", "service": "web", "pod": "blog"})), row("container", json!({"project": "shop", "service": "web"}))] {
+            assert_eq!(stack_service(&not_stack), None, "{}", not_stack.detail);
+        }
         let body = include_str!("mod.rs");
         let at = body.find("if !stoppable_here(&row)").expect("the stop arm asks stoppable_here");
         assert!(body[at..].find("stop_container_row(&row, restart)").is_some_and(|i| i < 900), "the stop arm stops the saved container");
@@ -2872,7 +2930,7 @@ mod tests {
         let owns = |chat: &str, project: &str| owners.iter().any(|(p, c)| c == chat && p == project);
         let record: Defer = &|key: String, _work: Box<dyn FnOnce() -> Value + Send>| json!({"ok": true, "job": {"id": key}});
         let args = Fields::from_iter([("chat_id".to_string(), json!("acc2d4d4-l3"))]);
-        let out = stack_project_action(&args, &id, "stop", "k".into(), record, &owns);
+        let out = stack_project_action(&args, &id, "stop", "", "k".into(), record, &owns);
         assert_ne!(out["code"], "not_found", "{out}");
         // The agent's clear takes the chat's stacks and Kubernetes-file pods before the rest.
         let clear = body_of("async fn clear(api: &Arc<Api>, conv_id: &str)");
@@ -2892,7 +2950,7 @@ mod tests {
         let args = |chat: &str| Fields::from_iter([("chat_id".to_string(), json!(chat))]);
         let linux = vm::refusal_here(vm::Later::Stacks);
         for action in ["start", "stop", "restart", "remove"] {
-            let out = stack_project_action(&args("chat-a"), "chat-a/ducky-1234abcd-shop", action, format!("k-{action}"), record, &owns);
+            let out = stack_project_action(&args("chat-a"), "chat-a/ducky-1234abcd-shop", action, "", format!("k-{action}"), record, &owns);
             match linux {
                 Some(why) => assert_eq!((&out["code"], &out["error"]), (&json!("unsupported"), &json!(why)), "{out}"),
                 None => assert_eq!(out["job"]["id"], format!("k-{action}"), "{out}"),
@@ -2902,15 +2960,22 @@ mod tests {
         assert_eq!(made, if linux.is_some() { 0 } else { 4 }, "one job per click");
         // Another chat asking, a project the chat doesn't own, or a malformed id: not found, no job.
         for (asker, id) in [("chat-b", "chat-a/ducky-1234abcd-shop"), ("chat-a", "chat-a/someone-elses"), ("chat-a", "chat-a"), ("chat-a", "/x")] {
-            let out = stack_project_action(&args(asker), id, "stop", "k".into(), record, &owns);
+            let out = stack_project_action(&args(asker), id, "stop", "", "k".into(), record, &owns);
             assert_eq!(out["code"], "not_found", "{asker} {id}: {out}");
         }
         assert_eq!(keys.lock().unwrap().len(), made);
         // `sandbox_action` sends a `stack:` id here (after the VM check, like a row) and serves remove.
         let body = body_of("fn row_actions_with(");
-        assert!(body.contains("target.strip_prefix(STACK_ROW)") && body.contains("stack_project_action(args, id, &action, op.0.clone(), defer, &owns_stack)"));
+        assert!(body.contains("target.strip_prefix(STACK_ROW)") && body.contains("stack_project_action(args, id, &action, \"\", op.0.clone(), defer, &owns_stack)"));
+        // A stack's service row: its own start, stop and restart, before the lone-container stop.
+        let routed = body.find("stack_service(&row)").expect("service rows of a stack are routed");
+        assert!(routed < body.find("if !stoppable_here(&row)").unwrap() && body.contains("stack_project_action(args, &id, &action, &service, op.0.clone(), defer, &owns_stack)"));
+        let service = stack_project_action(&args("chat-a"), "chat-a/ducky-1234abcd-shop", "stop", "web", "k-web".into(), record, &owns);
+        if linux.is_none() {
+            assert_eq!(service["job"]["id"], "k-web", "{service}");
+        }
         assert!(body.contains("\"start\" | \"delete\" | \"remove\" | \"stop\" | \"restart\""));
-        assert!(body_of("fn stack_project_action(").contains("vm::stacks::stack_action(ctx, &project, &action)"), "the stack code's own path");
+        assert!(body_of("fn stack_project_action(").contains("vm::stacks::stack_action(ctx, &project, &action, &service)"), "the stack code's own path");
     }
 
     #[test]

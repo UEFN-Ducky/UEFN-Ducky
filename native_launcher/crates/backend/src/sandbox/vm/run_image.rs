@@ -115,6 +115,12 @@ pub fn container_name(owner: &OwnerKey, n: u64) -> String {
     format!("ducky-{}-run-{n}", chat_key(&owner.chat))
 }
 
+/// Whether `name` is an image run's container ([`container_name`]): one-shot, removed when
+/// it ends or is stopped, never started again.
+pub fn is_run_name(name: &str) -> bool {
+    name.starts_with("ducky-") && name.rsplit_once("-run-").is_some_and(|(_, n)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
+
 /// The caps a run asks the OS for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Caps {

@@ -930,6 +930,48 @@ async fn sandbox_kube_delete(args: Value, who: Value) -> Value {
 /// the containers' volumes (`containers::with_live`). A missing VM, runner or engine answers
 /// `disconnected` with its sentence. `download`: this call may fetch docker-compose first
 /// (only `sandbox_stack_up`). Blocks: call from `spawn_blocking`.
+/// A stack's images through the registry port `sandbox_run` and image builds use: the same
+/// names (`containers::run_name`: this chat's own builds stay local, another chat's are
+/// refused), grants and pulls. The engine's own Podman answers whether one is there, so it
+/// is woken first, as a run does.
+struct StackImages {
+    owner: super::vm::OwnerKey,
+    chat: String,
+}
+
+impl StackImages {
+    /// Each image as a run names it, resolved; `pull` pulls the ones not there. The missing ones.
+    fn each(&self, images: &[String], pull: bool) -> Result<Vec<String>, String> {
+        use super::vm::run_image::{image_ok, unresolved_message, Resolver};
+        if let Some(engine) = super::vm::production() {
+            engine.wake().map_err(|error| error.to_string())?;
+        }
+        let (resolver, hist) = (super::registry::shared(), builds::history(&self.chat));
+        let mut missing = Vec::new();
+        for image in images {
+            image_ok(image)?;
+            let full = super::containers::run_name(&self.owner, image, &hist)?;
+            let resolved = resolver.resolve(&self.owner, &full).map_err(|why| unresolved_message(image, &why))?;
+            if !resolved.cached {
+                if pull {
+                    resolver.pull(&self.owner, &full, &resolved, builds::BASE_PULL_TIMEOUT).map_err(|why| unresolved_message(image, &why))?;
+                }
+                missing.push(image.clone());
+            }
+        }
+        Ok(missing)
+    }
+}
+
+impl stacks::Images for StackImages {
+    fn missing(&self, images: &[String]) -> Result<Vec<String>, String> {
+        self.each(images, false)
+    }
+    fn pull(&self, images: &[String]) -> Result<(), String> {
+        self.each(images, true).map(|_| ())
+    }
+}
+
 pub(crate) fn stack_call(me: &agent_reads::Caller, sandbox: &std::path::Path, download: bool, f: impl FnOnce(&stacks::Ctx) -> Value) -> Value {
     let down = |why: String| agent_reads::failed(&why, "disconnected");
     let store = match stacks::production() {
@@ -942,6 +984,7 @@ pub(crate) fn stack_call(me: &agent_reads::Caller, sandbox: &std::path::Path, do
     };
     let Some(feed) = scoped_feed() else { return agent_reads::unsupported() };
     let cap_mb = super::resource_control::budgets().containers.memory_mb;
+    let images = StackImages { owner: agent_actions::owner(me), chat: me.chat.clone() };
     super::containers::with_live(&me.chat, &me.project, sandbox, |live| {
         let ctx = stacks::Ctx {
             me,
@@ -951,6 +994,7 @@ pub(crate) fn stack_call(me: &agent_reads::Caller, sandbox: &std::path::Path, do
             volumes: live.volumes,
             stacks: store,
             runner: &runner,
+            images: &images,
             caps: super::vm::caps_level(),
             cap_mb,
             now_ms: agent_reads::now_ms(),

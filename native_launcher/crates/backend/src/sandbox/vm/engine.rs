@@ -96,11 +96,24 @@ pub struct EngineCmd {
     pub env: Vec<(String, String)>,
 }
 
+/// Every engine program (podman.exe, wsl.exe, limactl, PowerShell) starts with no console
+/// window: `CREATE_NO_WINDOW` on Windows. A podman.exe started without it showed a console
+/// titled with its path during VM start.
+pub fn no_window(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
 impl EngineCmd {
-    /// A ready `Command` with `args` after the first ones. Inherits Ducky's environment;
-    /// adds only `env`.
+    /// A ready `Command` with `args` after the first ones, with no console window
+    /// ([`no_window`]), whoever starts it. Inherits Ducky's environment; adds only `env`.
     pub fn command<S: AsRef<str>>(&self, args: &[S]) -> Command {
         let mut cmd = Command::new(&self.program);
+        no_window(&mut cmd);
         cmd.args(&self.first_args).args(args.iter().map(AsRef::as_ref));
         for (k, v) in &self.env {
             cmd.env(k, v);
@@ -378,12 +391,7 @@ fn text_of(bytes: &[u8]) -> String {
 
 /// Run `cmd` with a time limit; past it the program is killed.
 pub fn run_limited(mut cmd: Command, limit: Duration) -> VmResult<Ran> {
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
+    no_window(&mut cmd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let program = cmd.get_program().to_string_lossy().into_owned();
     let child = cmd
         .spawn()
@@ -739,7 +747,7 @@ impl PodmanDriver {
 
     fn wsl(&self) -> Wsl {
         let mut cmd = Command::new("wsl.exe");
-        cmd.arg("--status");
+        no_window(&mut cmd).arg("--status");
         match run_limited(cmd, CALL_LIMIT) {
             Err(_) => Wsl::Missing,
             Ok(ran) => {
@@ -780,6 +788,7 @@ impl Driver for PodmanDriver {
             Os::Linux => return p,
             Os::MacOs => {
                 let mut sw = Command::new("sw_vers");
+                no_window(&mut sw);
                 sw.arg("-productVersion");
                 p.macos_major = run_limited(sw, CALL_LIMIT).ok().and_then(|r| r.stdout.trim().split('.').next()?.parse().ok());
                 if p.macos_major.is_some_and(|m| m < 13) {
@@ -834,7 +843,7 @@ impl Driver for PodmanDriver {
                     // A stop that hung or failed leaves WSL holding the machine's disk: end
                     // Ducky's own distro, never another one or all of WSL.
                     let mut wsl = Command::new("wsl.exe");
-                    wsl.args(own_distro_end_args(&self.machine));
+                    no_window(&mut wsl).args(own_distro_end_args(&self.machine));
                     match run_limited(wsl, CALL_LIMIT) {
                         Ok(Ran { ok: true, .. }) => Ok(()),
                         _ => Err(error),
@@ -1443,6 +1452,25 @@ pub fn started() -> Option<&'static Arc<VmEngine>> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn every_engine_program_starts_without_a_console_window() {
+        for (file, source) in [("engine.rs", include_str!("engine.rs")), ("windows.rs", include_str!("windows.rs"))] {
+            let code = &source[..source.find("#[cfg(test)]").unwrap()];
+            let lines: Vec<&str> = code.lines().collect();
+            for (i, line) in lines.iter().enumerate().filter(|(_, l)| l.contains("Command::new(") && !l.trim_start().starts_with("//")) {
+                let near = lines[i..(i + 8).min(lines.len())].join("\n");
+                assert!(near.contains("no_window("), "{file}:{}: a program started without no_window: {line}", i + 1);
+            }
+        }
+        // `EngineCmd::command` (every podman.exe and limactl, `image_archive`'s runner too) and
+        // `run_limited` (whatever it is handed) both apply it.
+        let body = include_str!("engine.rs");
+        let command = &body[body.find("pub fn command<S").unwrap()..];
+        assert!(command[..command.find("\n    }\n").unwrap()].contains("no_window(&mut cmd)"));
+        let run = &body[body.find("pub fn run_limited(").unwrap()..];
+        assert!(run[..run.find("\n}\n").unwrap()].contains("no_window(&mut cmd)"));
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
 
