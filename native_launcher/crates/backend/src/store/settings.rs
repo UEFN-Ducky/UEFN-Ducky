@@ -85,31 +85,32 @@ impl Settings {
         Ok(self.load_fields_versioned().await?.0)
     }
 
-    /// Write only the keys whose value differs from the rows the caller loaded (`origin`,
-    /// else the latest snapshot). A value equal to its default deletes the row. Returns
-    /// the keys written.
+    /// Write only the keys whose value differs from the rows the caller loaded (`origin`).
+    /// Without one (or one too old to remember) the rows are read in the write itself: this
+    /// side never revalidates its snapshots, so diffing against the latest one would skip a
+    /// value another process changed since. A value equal to its default deletes the row.
+    /// Returns the keys written.
     pub async fn save_fields(&self, new_values: Fields, defaults: Fields, origin: Option<u64>) -> Result<Vec<String>> {
-        let seen = {
-            let seen = self.seen();
-            let rows = origin.and_then(|id| seen.history.get(&id)).or_else(|| seen.history.values().next_back());
-            rows.cloned().unwrap_or_default()
-        };
-        let changed: Vec<String> = new_values
-            .iter()
-            .filter(|(name, value)| {
-                let before = seen.get(*name).or_else(|| defaults.get(*name)).unwrap_or(&Value::Null);
-                !LEGACY_DUCKY_KEYS.contains(&name.as_str()) && !py_eq(value, before)
-            })
-            .map(|(name, _)| name.clone())
-            .collect();
-        if changed.is_empty() {
-            return Ok(changed);
-        }
-        let names = changed.clone();
-        let rows = self
+        let loaded = origin.and_then(|id| self.seen().history.get(&id).cloned());
+        let (changed, rows) = self
             .store
             .writer
             .write("settings::save_fields", move |conn| {
+                let seen = match loaded {
+                    Some(rows) => rows,
+                    None => read_rows(conn)?,
+                };
+                let names: Vec<String> = new_values
+                    .iter()
+                    .filter(|(name, value)| {
+                        let before = seen.get(*name).or_else(|| defaults.get(*name)).unwrap_or(&Value::Null);
+                        !LEGACY_DUCKY_KEYS.contains(&name.as_str()) && !py_eq(value, before)
+                    })
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                if names.is_empty() {
+                    return Ok((names, None));
+                }
                 let now = now();
                 for name in &names {
                     let value = &new_values[name];
@@ -123,10 +124,12 @@ impl Settings {
                         )?;
                     }
                 }
-                read_rows(conn)
+                Ok((names, Some(read_rows(conn)?)))
             })
             .await?;
-        self.remember(rows);
+        if let Some(rows) = rows {
+            self.remember(rows);
+        }
         Ok(changed)
     }
 
@@ -160,5 +163,36 @@ impl Settings {
 
     pub async fn has_rows(&self) -> Result<bool> {
         self.store.readers.read(|conn| conn.prepare("SELECT 1 FROM settings LIMIT 1")?.exists([])).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    async fn a_save_without_origin_lands_after_another_process_changed_the_row() {
+        let dir = std::env::temp_dir().join(format!("ducky-settings-blind-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("ducky.db");
+        super::super::migrate::ensure(&db).unwrap();
+        let settings = Settings::new(Store::open(&db).unwrap());
+        let tour = Fields::from_iter([("first_run_setup".to_string(), json!("tour:0:chat-1"))]);
+        settings.save_fields(tour.clone(), Fields::new(), None).await.unwrap();
+        settings.load_fields().await.unwrap(); // this side last saw "tour:0:chat-1"
+        // The other backend sets it back; this side's snapshots never hear of it.
+        let other = rusqlite::Connection::open(&db).unwrap();
+        other.execute("UPDATE settings SET value='\"done\"' WHERE key='first_run_setup'", []).unwrap();
+        drop(other);
+        assert_eq!(settings.save_fields(tour, Fields::new(), None).await.unwrap(), vec!["first_run_setup".to_string()]);
+        assert_eq!(settings.load_fields().await.unwrap()["first_run_setup"], json!("tour:0:chat-1"));
+        // An unchanged value is still no write.
+        let again = Fields::from_iter([("first_run_setup".to_string(), json!("tour:0:chat-1"))]);
+        assert!(settings.save_fields(again, Fields::new(), None).await.unwrap().is_empty());
+        drop(settings);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
