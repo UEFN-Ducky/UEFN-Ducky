@@ -227,3 +227,58 @@ it("a disconnected backend shows the refusal instead of a page", async () => {
   render(<KubernetesPane api={api} />);
   expect((await screen.findByRole("alert")).textContent).toMatch(/not answering/);
 });
+
+// ── Kept claims: a person deletes them here (agents are refused) ──
+
+const HOLDS = "The cluster holds 1 PersistentVolumeClaim(s) with data; a person deletes those from the Sandbox tab first.";
+
+it("a listed claim is deleted only after the confirmation, then the overview refreshes", async () => {
+  const api = fakeApi(base({ mode: "cluster", cluster: cluster(), claims: [{ namespace: "default", name: "data-db-0", size: "1Gi" }] }));
+  render(<KubernetesPane api={api} />);
+  const claims = await screen.findByLabelText("Kept claims");
+  expect(claims.textContent).toContain("default/data-db-0");
+  expect(claims.textContent).toContain("1Gi");
+  fireEvent.click(within(claims).getByRole("button", { name: "Delete claim default/data-db-0…" }));
+  const dlg = screen.getByRole("dialog", { name: "Delete claim" });
+  expect(dlg.textContent).toContain("This deletes the data in default/data-db-0. It can't be undone.");
+  // Cancel is the focused default; nothing is sent yet.
+  expect(document.activeElement).toBe(within(dlg).getByRole("button", { name: "Cancel" }));
+  expect(api.action).not.toHaveBeenCalled();
+  fireEvent.click(within(dlg).getByRole("button", { name: "Delete data" }));
+  await waitFor(() => expect(api.action).toHaveBeenCalledWith("claim_delete", { target: "default/data-db-0" }, 1));
+  await waitFor(() => expect(api.overview).toHaveBeenCalledTimes(2));
+});
+
+it("cancelling the claim confirmation sends nothing", async () => {
+  const api = fakeApi(base({ mode: "cluster", cluster: cluster(), claims: [{ namespace: "default", name: "data-db-0" }] }));
+  render(<KubernetesPane api={api} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Delete claim default/data-db-0…" }));
+  fireEvent.click(within(screen.getByRole("dialog", { name: "Delete claim" })).getByRole("button", { name: "Cancel" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(api.action).not.toHaveBeenCalled();
+});
+
+it("a stop refused over claims shows the refusal with a way to delete the claim", async () => {
+  const api = fakeApi(base({ mode: "cluster", cluster: cluster() }), { ok: false, code: "invalid", error: HOLDS });
+  render(<KubernetesPane api={api} />);
+  expect(screen.queryByLabelText("Kept claims")).toBeNull();
+  fireEvent.click(await screen.findByRole("button", { name: "Stop cluster" }));
+  expect((await screen.findByRole("alert")).textContent).toContain("PersistentVolumeClaim");
+  const claims = screen.getByLabelText("Kept claims");
+  const del = within(claims).getByRole("button", { name: "Delete claim…" }) as HTMLButtonElement;
+  expect(del.disabled).toBe(true);
+  const input = within(claims).getByLabelText(/Claim \(namespace\/name\)/);
+  fireEvent.change(input, { target: { value: "x --all" } });
+  expect(del.disabled).toBe(true); // not a claim id
+  fireEvent.change(input, { target: { value: "default/data-db-0" } });
+  fireEvent.click(del);
+  expect(api.action).toHaveBeenCalledTimes(1); // only the stop so far
+  fireEvent.click(within(screen.getByRole("dialog", { name: "Delete claim" })).getByRole("button", { name: "Delete data" }));
+  await waitFor(() => expect(api.action).toHaveBeenLastCalledWith("claim_delete", { target: "default/data-db-0" }, 1));
+});
+
+it("claim_delete reaches the backend with the target and the chat last", async () => {
+  panel.sandbox_kube_action.mockResolvedValue({ ok: true });
+  await panelKubeApi("c1").action("claim_delete", { target: "default/data-db-0" }, 3);
+  expect(panel.sandbox_kube_action).toHaveBeenLastCalledWith("claim_delete", { target: "default/data-db-0", chat_id: "c1" }, 3, "c1");
+});

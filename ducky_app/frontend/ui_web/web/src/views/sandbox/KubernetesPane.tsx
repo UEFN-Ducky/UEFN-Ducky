@@ -28,7 +28,16 @@ export type KubeAction =
   | "apply"
   | "workload_stop"
   | "image_load"
-  | "logs";
+  | "logs"
+  | "claim_delete";
+
+/** A PersistentVolumeClaim: kept data an agent may not delete; a person does it here. */
+export interface KubeClaim {
+  namespace: string;
+  name: string;
+  /** e.g. "1Gi", when the backend says. */
+  size?: string;
+}
 
 export interface KubePod {
   id: string;
@@ -98,6 +107,8 @@ export interface KubeOverview {
   manifests: KubeManifest[];
   /** Local images that can be loaded into the cluster. */
   images: string[];
+  /** Kept claims, when the backend lists them. */
+  claims?: KubeClaim[];
 }
 
 export interface KubeActionArgs {
@@ -127,7 +138,16 @@ const ACTION_LABEL: Record<KubeAction, string> = {
   workload_stop: "Stop workload",
   image_load: "Load image",
   logs: "Logs",
+  claim_delete: "Delete claim",
 };
+
+/** The stop/remove refusal a cluster holding claims answers (`vm/cluster.rs` stop_cluster). */
+export const holdsClaims = (r: { error?: string } | null): boolean => !!r?.error && /PersistentVolumeClaim/.test(r.error);
+
+/** A claim id the backend takes: `namespace/name` (or `name` in `default`), Kubernetes' own characters. */
+export const CLAIM_ID = /^(?:[a-z0-9.-]{1,253}\/)?[a-z0-9.-]{1,253}$/;
+
+export const claimWarning = (name: string) => `This deletes the data in ${name}. It can't be undone.`;
 
 /** Budget room left for a new cluster, or the shortfall message. */
 export function budgetShortfall(o: KubeOverview): string | null {
@@ -182,6 +202,8 @@ export interface KubeWire {
       events?: { type?: string; reason?: string; message?: string; count?: number }[];
     }[];
   }[];
+  /** Not sent yet: the overview lists no claims (see `overview_from`). */
+  claims?: KubeClaim[];
 }
 
 /** A cluster's size by default (Clusters budget, automatic): the overview doesn't send one. */
@@ -223,6 +245,7 @@ export function fromKubeWire(w: KubeWire): SandboxReply<{ overview: KubeOverview
     })),
     manifests: [],
     images: [],
+    claims: w.claims ?? [],
   };
   return { ok: true, generation: w.generation ?? 0, overview } as SandboxReply<{ overview: KubeOverview }>;
 }
@@ -262,6 +285,7 @@ export function KubernetesPane({ api, project, narrow = false, onNavigate, captu
   const [refusal, setRefusal] = useState<Refusal | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<"start" | "remove" | null>(null);
+  const [claimAsk, setClaimAsk] = useState<string | null>(null);
   const [reviewed, setReviewed] = useState(false);
   const [logs, setLogs] = useState<{ pod: string; lines: SandboxLogLine[] } | null>(null);
   const [reload, setReload] = useState(0);
@@ -314,8 +338,13 @@ export function KubernetesPane({ api, project, narrow = false, onNavigate, captu
   };
   const closeConfirm = () => {
     setConfirm(null);
+    setClaimAsk(null);
     restoreFocus.current?.();
     restoreFocus.current = null;
+  };
+  const askClaim = (id: string) => {
+    restoreFocus.current = captureFocus?.() ?? null;
+    setClaimAsk(id);
   };
 
   const shortfall = useMemo(() => (ov ? budgetShortfall(ov) : null), [ov]);
@@ -457,6 +486,31 @@ export function KubernetesPane({ api, project, narrow = false, onNavigate, captu
         </div>
       )}
 
+      {!foreign && ((ov.claims?.length ?? 0) > 0 || holdsClaims(refusal)) && (
+        <Claims claims={ov.claims ?? []} busy={busy !== null} onDelete={askClaim} />
+      )}
+
+      {claimAsk && (
+        <div role="dialog" aria-label="Delete claim" className={styles.dialog}>
+          <p>{claimWarning(claimAsk)}</p>
+          {/* Cancel first and focused: the destructive button is never the default. */}
+          <button type="button" autoFocus onClick={closeConfirm}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            className={styles.bad}
+            onClick={() => {
+              const target = claimAsk;
+              closeConfirm();
+              void run("claim_delete", { target });
+            }}
+          >
+            Delete data
+          </button>
+        </div>
+      )}
+
       {!foreign && ov.manifests.length > 0 && (
         <div className={styles.block} aria-label="Manifests">
           <h4>Manifests</h4>
@@ -593,6 +647,41 @@ function Workloads({
           ))}
         </div>
       ))}
+    </div>
+  );
+}
+
+/** Kept claims with Delete; when the overview names none (a stop refused over claims), the
+ *  person types the claim the refusal is about. */
+function Claims({ claims, busy, onDelete }: { claims: KubeClaim[]; busy: boolean; onDelete(id: string): void }) {
+  const [typed, setTyped] = useState("");
+  const id = typed.trim();
+  return (
+    <div className={styles.block} aria-label="Kept claims">
+      <h4>Kept data (PersistentVolumeClaims)</h4>
+      <p className={styles.muted}>Agents can't delete these. Delete a claim's data here before the cluster stops.</p>
+      {claims.map((c) => (
+        <div key={`${c.namespace}/${c.name}`} className={styles.row}>
+          <code>
+            {c.namespace}/{c.name}
+          </code>
+          {c.size && <span>{c.size}</span>}
+          <button type="button" disabled={busy} aria-label={`Delete claim ${c.namespace}/${c.name}…`} onClick={() => onDelete(`${c.namespace}/${c.name}`)}>
+            Delete…
+          </button>
+        </div>
+      ))}
+      {claims.length === 0 && (
+        <div className={styles.row}>
+          <label>
+            Claim (namespace/name){" "}
+            <input value={typed} onChange={(e) => setTyped(e.target.value)} placeholder="default/data-db-0" spellCheck={false} />
+          </label>
+          <button type="button" disabled={busy || !CLAIM_ID.test(id)} onClick={() => onDelete(id)}>
+            Delete claim…
+          </button>
+        </div>
+      )}
     </div>
   );
 }
