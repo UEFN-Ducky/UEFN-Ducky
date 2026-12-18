@@ -6263,7 +6263,7 @@
   }
  },
  "sandbox_k8s": {
-  "description": "One checked kubectl or helm command against this chat's cluster, like\n'kubectl get pods' or 'helm install web ./chart'.\nRefuses another chat's cluster and anything but one kubectl or helm command.",
+  "description": "One checked kubectl or helm command against this chat's cluster, like\n'kubectl get pods' or 'helm install web ./chart'.\nRefuses another chat's cluster and anything but one kubectl or helm command.\nFiles: paths from the sandbox folder, like 'kubectl apply -f work/k8s/web.yaml'.",
   "input": {
    "properties": {
     "command": {

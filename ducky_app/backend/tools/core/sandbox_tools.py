@@ -437,7 +437,8 @@ def sandbox_k8s_start(pretty: bool = False) -> str:
 def sandbox_k8s(command: str, pretty: bool = False) -> str:
     """One checked kubectl or helm command against this chat's cluster, like
     'kubectl get pods' or 'helm install web ./chart'.
-    Refuses another chat's cluster and anything but one kubectl or helm command."""
+    Refuses another chat's cluster and anything but one kubectl or helm command.
+    Files: paths from the sandbox folder, like 'kubectl apply -f work/k8s/web.yaml'."""
     return _change(f"Run on this sandbox's cluster: {command}", command, "k8s", pretty, command=command)
 
 
