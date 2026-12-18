@@ -1857,6 +1857,8 @@ fn inheritable(file: &fs::File) -> u64 {
 mod plain {
     use super::*;
 
+    // `C:\…` is a relative path off Windows, so `pick_base` would rightly ignore it there.
+    #[cfg(windows)]
     #[test]
     fn a_windows_arm64_runner_keeps_data_roots_outside_the_profile() {
         let (data, temp) = (PathBuf::from(r"C:\ProgramData"), PathBuf::from(r"C:\Users\RUNNER~1\AppData\Local\Temp"));
