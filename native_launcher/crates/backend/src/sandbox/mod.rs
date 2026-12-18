@@ -1282,7 +1282,20 @@ async fn clear(api: &Arc<Api>, conv_id: &str) -> Result<Value, String> {
     }
     // Its stacks and Kubernetes-file pods run in the VM, not in the folder: they go too.
     let cid = conv_id.to_string();
-    let containers = blocking(move || clear_containers(&cid)).await.unwrap_or_else(|error| json!({"removed": [], "failed": [error]}));
+    let containers = blocking(move || {
+        let mut containers = clear_containers(&cid);
+        if containers["removed"].as_array().is_some_and(|r| !r.is_empty()) {
+            let left = settle_cleared(&cid);
+            if !left.is_empty() {
+                if let Some(failed) = containers["failed"].as_array_mut() {
+                    failed.push(json!(format!("still listed after the clear: {}", left.join(", "))));
+                }
+            }
+        }
+        containers
+    })
+    .await
+    .unwrap_or_else(|error| json!({"removed": [], "failed": [error]}));
     let mut answer = teardown::chat(Some(api), conv_id, teardown::Why::Clear).await;
     answer["removed"] = containers["removed"].clone();
     if containers["failed"].as_array().is_some_and(|f| !f.is_empty()) {
@@ -1914,9 +1927,17 @@ fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory
             if let Some(id) = target.strip_prefix(STACK_ROW) {
                 return stack_project_action(args, id, &action, "", op.0.clone(), defer, &owns_stack);
             }
+            if let Some(id) = target.strip_prefix(POD_ROW) {
+                return pod_action(args, id, &action, op.0.clone(), defer, &played_pods());
+            }
             let Some(row) = inv.snapshots().into_iter().flat_map(|s| s.rows).find(|r| r.id == target) else {
                 return refuse("not_found", format!("No row '{target}' in the Sandbox tab: refresh it."));
             };
+            // One container of a Kubernetes-file pod: the pod's own start, stop or restart.
+            if let Some(pod) = pod_of(&row).filter(|_| matches!(action.as_str(), "start" | "stop" | "restart")) {
+                let id = format!("{}/{pod}", row.owner_chat);
+                return pod_action(args, &id, &action, op.0.clone(), defer, &played_pods());
+            }
             // One container of a stack: that service's own compose job, under the chat that owns it.
             if let Some((project, service)) = stack_service(&row).filter(|_| matches!(action.as_str(), "start" | "stop" | "restart")) {
                 let id = format!("{}/{project}", row.owner_chat);
@@ -1968,6 +1989,87 @@ fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory
 
 /// The tab's project rows: `stack:<chat>/<compose project>` (the rows' `detail.project`).
 const STACK_ROW: &str = "stack:";
+/// The tab's Kubernetes-file pod rows: `pod:<chat>/<pod>` (`rows::chat_rows`).
+const POD_ROW: &str = "pod:";
+
+/// The pods the chats' Kubernetes files made, as `(pod, chat)`: Ducky's own record.
+fn played_pods() -> Vec<(String, String)> {
+    vm::kube_play::pod_owners(&vm::kube_play::runtime_dir())
+}
+
+/// The pod a container row belongs to (`rows::parse_ps` detail), when it has an owner.
+fn pod_of(row: &inventory::Row) -> Option<String> {
+    let detail: Value = serde_json::from_str(&row.detail).unwrap_or_default();
+    let pod = detail["pod"].as_str().unwrap_or_default();
+    (row.kind == "service" && !pod.is_empty() && !row.owner_chat.is_empty() && detail["infra"] != true).then(|| pod.to_string())
+}
+
+/// `sandbox_action` on a pod row: start, stop or restart of that chat's pod (`podman pod …`) as
+/// one tab job. The pod must be one this chat's played file made (`owners`, from
+/// `kube_play::pod_owners`), never guessed from its name; another chat's is not found.
+/// Taking it down is `sandbox_kube_delete`'s (its claims stay).
+fn pod_action(args: &Fields, id: &str, action: &str, key: String, defer: Defer, owners: &[(String, String)]) -> Value {
+    let not_found = || json!({"ok": false, "code": "not_found", "error": format!("No row '{POD_ROW}{id}' in the Sandbox tab: refresh it.")});
+    let Some((chat, pod)) = id.split_once('/').filter(|(chat, pod)| !chat.is_empty() && !pod.is_empty()) else {
+        return not_found();
+    };
+    let asking = [text(args, "chat_id"), text(args, "conv_id")].into_iter().find(|c| !c.is_empty());
+    if asking.is_some_and(|asking| asking != chat) || !owners.iter().any(|(p, c)| p == pod && c == chat) {
+        return not_found();
+    }
+    if !matches!(action, "start" | "stop" | "restart") {
+        return json!({"ok": false, "code": "unsupported", "error": "A Kubernetes-file pod is started, stopped or restarted here; sandbox_kube_delete takes it down (its claims stay)."});
+    }
+    let (chat, pod, action) = (chat.to_string(), pod.to_string(), action.to_string());
+    defer(key, Box::new(move || {
+        let Some(engine) = vm::production() else {
+            return json!({"ok": false, "code": "disconnected", "error": "Ducky's Linux VM is not set up on this PC yet."});
+        };
+        let job = vm::JobSpec { program: "podman".into(), args: pod_args(&action, &pod), cwd: None, env: Vec::new(), timeout: Duration::from_secs(120) };
+        let op = vm::OperationKey(format!("tab-pod-{action}-{pod}-{}", crate::api::uuid4()));
+        let out = match vm::Commands::run(&*engine, &op, &vm::OwnerKey::new(chat.clone(), String::new()), &job) {
+            Ok(ran) if ran.exit_code == 0 => json!({"ok": true, "pod": pod, "action": action}),
+            Ok(ran) => json!({"ok": false, "error": format!("podman pod {action} failed: {}", String::from_utf8_lossy(&ran.stderr).trim().chars().take(400).collect::<String>())}),
+            Err(error) => json!({"ok": false, "error": error.to_string()}),
+        };
+        relist_shared();
+        out
+    }))
+}
+
+fn pod_args(action: &str, pod: &str) -> Vec<String> {
+    vec!["pod".into(), action.into(), pod.into()]
+}
+
+/// After a clear: the rows are listed again until none of the chat's stack or pod containers
+/// is there (a bounded wait, `SETTLE`), so the tab never shows a cleared one as running. What
+/// is still listed then is named. Blocking; no VM: nothing to wait for.
+#[allow(clippy::disallowed_methods)] // sleeps on `clear`'s blocking thread only
+fn settle_cleared(conv_id: &str) -> Vec<String> {
+    const SETTLE: Duration = Duration::from_secs(30);
+    let Some(inv) = inventory::shared() else { return Vec::new() };
+    let started = std::time::Instant::now();
+    loop {
+        let left = cleared_left(&inv.refresh("service").map(|s| s.rows).unwrap_or_default(), conv_id);
+        if left.is_empty() || started.elapsed() >= SETTLE {
+            return left;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+/// The chat's stack and pod containers still in `rows` (a pod's infra container counts: it is
+/// part of the pod that should be gone).
+fn cleared_left(rows: &[inventory::Row], conv_id: &str) -> Vec<String> {
+    rows.iter()
+        .filter(|r| r.owner_chat == conv_id)
+        .filter(|r| {
+            let d: Value = serde_json::from_str(&r.detail).unwrap_or_default();
+            ["project", "pod"].iter().any(|k| !d[*k].as_str().unwrap_or_default().is_empty())
+        })
+        .map(|r| format!("{} ({})", r.name, r.state))
+        .collect()
+}
 
 /// `sandbox_action` on a project row: start, stop, restart or remove of that chat's whole
 /// compose project as one tab job (`vm::stacks::stack_action` through the agents' own
@@ -2943,6 +3045,37 @@ mod tests {
         assert!(clear.find("clear_containers(&cid)").unwrap() < clear.find("teardown::chat(").unwrap());
         let containers = body_of("fn clear_containers(");
         assert!(containers.contains("vm::stacks::clear_live(conv_id") && containers.contains("vm::kube_play::clear("), "the stack and kube code's own clears");
+    }
+
+    #[test]
+    fn a_pod_row_acts_on_its_chats_own_pod_and_a_clear_waits_for_its_containers() {
+        let keys = Mutex::new(Vec::<String>::new());
+        let record: Defer = &|key: String, _work: Box<dyn FnOnce() -> Value + Send>| {
+            keys.lock().unwrap().push(key.clone());
+            json!({"ok": true, "job": {"id": key, "state": "running"}})
+        };
+        let owners = [("ducky-ab-web-pod".to_string(), "chat-a".to_string())];
+        let args = |asker: &str| Fields::from_iter([("chat_id".to_string(), json!(asker))]);
+        let out = pod_action(&args("chat-a"), "chat-a/ducky-ab-web-pod", "stop", "k1".into(), record, &owners);
+        assert_eq!(out["ok"], true, "{out}");
+        // Another chat asking, a pod no file of the chat made, another chat's id, a malformed id.
+        for (asker, id) in [("chat-b", "chat-a/ducky-ab-web-pod"), ("chat-a", "chat-a/other-pod"), ("chat-b", "chat-b/ducky-ab-web-pod"), ("chat-a", "chat-a")] {
+            assert_eq!(pod_action(&args(asker), id, "stop", "k".into(), record, &owners)["code"], "not_found", "{asker} {id}");
+        }
+        assert_eq!(pod_action(&args("chat-a"), "chat-a/ducky-ab-web-pod", "remove", "k".into(), record, &owners)["code"], "unsupported");
+        assert_eq!(keys.lock().unwrap().len(), 1, "one job, only for the chat's own pod");
+        assert_eq!(pod_args("restart", "p"), ["pod", "restart", "p"]);
+        // A pod's container row is the pod's: owned and not the infra one.
+        let row = |owner: &str, detail: Value| inventory::Row { id: "x".into(), kind: "service".into(), name: "n".into(), owner_chat: owner.into(), state: "running".into(), detail: detail.to_string() };
+        assert_eq!(pod_of(&row("chat-a", json!({"pod": "p"}))), Some("p".to_string()));
+        assert_eq!(pod_of(&row("", json!({"pod": "p"}))), None, "nobody's pod is no one's to act on");
+        assert_eq!(pod_of(&row("chat-a", json!({"pod": "p", "infra": true}))), None);
+        assert!(body_of("fn row_actions_with(").contains("target.strip_prefix(POD_ROW)"));
+        // A clear waits for the chat's stack and pod containers, never another chat's or a lone one.
+        let rows = [row("chat-a", json!({"project": "shop"})), row("chat-a", json!({"pod": "p", "infra": true})), row("chat-a", json!({})), row("chat-b", json!({"project": "x"}))];
+        assert_eq!(cleared_left(&rows, "chat-a").len(), 2);
+        let clear = body_of("async fn clear(api: &Arc<Api>, conv_id: &str)");
+        assert!(clear.find("clear_containers(&cid)").unwrap() < clear.find("settle_cleared(&cid)").unwrap());
     }
 
     #[test]

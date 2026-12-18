@@ -58,6 +58,32 @@ pub fn runtime_dir() -> PathBuf {
     crate::app_data_dir().join("kube-checked")
 }
 
+/// Who played a checked copy: kube play labels nothing with the chat, so its pods' owner comes
+/// from Ducky's own record beside the copy, never from a name.
+fn owner_file(copy: &Path) -> PathBuf {
+    copy.with_extension("owner")
+}
+
+/// Every pod a chat's played file made, as `(pod, chat)`: the checked copies in `runtime` with
+/// their owner record. Reads files only.
+pub fn pod_owners(runtime: &Path) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(runtime).into_iter().flatten().flatten() {
+        let copy = entry.path();
+        if copy.extension().is_none_or(|ext| ext != "yaml") {
+            continue;
+        }
+        let (Ok(chat), Ok(text)) = (std::fs::read_to_string(owner_file(&copy)), std::fs::read_to_string(&copy)) else { continue };
+        let chat = chat.trim().to_string();
+        if chat.is_empty() {
+            continue;
+        }
+        let docs: Vec<Value> = text.split("\n---\n").filter_map(|d| serde_json::from_str(d.trim()).ok()).collect();
+        out.extend(pods_and_ports(&Value::Array(docs).to_string()).0.into_iter().map(|pod| (pod, chat.clone())));
+    }
+    out
+}
+
 /// FNV-1a: stable across builds, so a delete after an update finds the copy.
 fn fnv(text: &str) -> u64 {
     text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
@@ -212,6 +238,7 @@ pub fn sandbox_kube_apply<E: Commands + ?Sized>(
     let checked = check_kube(&text, sandbox, owner)?;
     let copy = runtime_file(runtime, owner, &source);
     write_private(&copy, &play_text(&checked)?)?;
+    write_private(&owner_file(&copy), &owner.chat)?;
     let net = network(owner);
     if podman(engine, owner, &["network", "exists", &net], STEP_TIMEOUT)? != 0 {
         podman(engine, owner, &["network", "create", &net], STEP_TIMEOUT)?;
@@ -247,6 +274,7 @@ fn down<E: Commands + ?Sized>(engine: &E, owner: &OwnerKey, copy: &Path) -> Resu
     let checked_text = std::fs::read_to_string(copy).map_err(|e| e.to_string())?;
     podman(engine, owner, &["kube", "down", &played(copy)?], STEP_TIMEOUT)?;
     let _ = std::fs::remove_file(copy);
+    let _ = std::fs::remove_file(owner_file(copy));
     // The copy is a multi-document file of JSON documents: read it back the same way.
     let docs: Vec<Value> = checked_text.split("\n---\n").filter_map(|d| serde_json::from_str(d.trim()).ok()).collect();
     let checked = Value::Array(docs).to_string();
@@ -351,6 +379,19 @@ kind: Deployment\nmetadata:\n  name: web\nspec:\n  template:\n    spec:\n      c
         assert!(answer["note"].as_str().unwrap().contains("sandbox_k8s_start"));
         let played = std::fs::read_to_string(&copy).unwrap();
         assert!(played.contains("\"hostIP\":\"127.0.0.1\"") && played.contains(&format!("{p}orders")));
+    }
+
+    #[test]
+    fn a_played_files_pods_belong_to_its_chat_until_it_goes_down() {
+        let s = setup(WEB);
+        let vm = Vm::default();
+        assert!(pod_owners(&s.runtime).is_empty());
+        sandbox_kube_apply(&vm, &s.owner, &s.sandbox, &s.runtime, "work/kube/web.yaml", &|_| true).unwrap();
+        let pod = format!("{}web-pod", prefix(&s.owner));
+        assert_eq!(pod_owners(&s.runtime), [(pod, s.owner.chat.clone())], "from Ducky's own record beside the copy");
+        sandbox_kube_delete(&vm, &s.owner, &s.sandbox, &s.runtime, "work/kube/web.yaml").unwrap();
+        assert!(pod_owners(&s.runtime).is_empty(), "down takes the record with the copy");
+        assert!(std::fs::read_dir(&s.runtime).unwrap().next().is_none(), "nothing left behind");
     }
 
     #[test]

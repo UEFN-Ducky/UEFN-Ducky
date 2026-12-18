@@ -178,7 +178,10 @@ impl Probe for PodmanProbe {
             let ran = RAN_BY.lock().map(|r| r.clone()).unwrap_or_default();
             super::overview::parse_images(&text).map(|rows| with_runners(rows, &ran))
         } else {
-            super::rows::parse_ps(&text).map(|rows| super::rows::with_stack_owners(rows, &vm::stacks::project_owners()))
+            super::rows::parse_ps(&text).map(|rows| {
+                let rows = super::rows::with_stack_owners(rows, &vm::stacks::project_owners());
+                super::rows::with_pod_owners(rows, &vm::kube_play::pod_owners(&vm::kube_play::runtime_dir()))
+            })
         }
     }
 }

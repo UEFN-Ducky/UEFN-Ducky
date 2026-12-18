@@ -116,7 +116,7 @@ pub fn rows_with(inv: Option<&Inventory>, native: Vec<Snapshot>, cursor: &str, l
     snaps.extend(native.into_iter().filter(|s| every || s.kind == kind));
     let limit = if limit == 0 { DEFAULT_LIMIT } else { limit.min(MAX_LIMIT) };
 
-    let mut all: Vec<(&Snapshot, &Row)> = snaps.iter().flat_map(|s| s.rows.iter().map(move |r| (s, r))).collect();
+    let mut all: Vec<(&Snapshot, &Row)> = snaps.iter().flat_map(|s| s.rows.iter().map(move |r| (s, r))).filter(|(_, r)| !is_infra(r)).collect();
     all.sort_by(|a, b| a.1.id.cmp(&b.1.id));
     let page: Vec<_> = all.iter().filter(|(_, r)| cursor.is_empty() || r.id.as_str() > cursor).take(limit + 1).collect();
     let more = page.len() > limit;
@@ -276,7 +276,31 @@ pub fn with_stack_owners(rows: Vec<Row>, owners: &[(String, String)]) -> Vec<Row
         .collect()
 }
 
+/// A Kubernetes-file pod's containers without `ducky.chat` (kube play sets none) get the chat
+/// that played the file, from Ducky's own record of what it played (`kube_play::pod_owners`:
+/// `(pod, chat)`). A labelled row, and a pod the record doesn't know, stay as they are.
+pub fn with_pod_owners(rows: Vec<Row>, owners: &[(String, String)]) -> Vec<Row> {
+    rows.into_iter()
+        .map(|mut row| {
+            if row.owner_chat.is_empty() {
+                let detail: Value = serde_json::from_str(&row.detail).unwrap_or_default();
+                let pod = detail["pod"].as_str().unwrap_or_default();
+                if let Some((_, chat)) = owners.iter().find(|(p, _)| !pod.is_empty() && p == pod) {
+                    row.owner_chat = chat.clone();
+                }
+            }
+            row
+        })
+        .collect()
+}
+
+/// A pod's infra container: Podman's own placeholder, never a row of the tab.
+fn is_infra(row: &Row) -> bool {
+    serde_json::from_str::<Value>(&row.detail).is_ok_and(|d| d["infra"] == true)
+}
+
 struct Part {
+    id: String,
     conv_id: String,
     kind: &'static str,
     group: String,
@@ -311,6 +335,7 @@ fn parts(rows: &[Row]) -> Vec<Part> {
                 ("container", r.name.clone(), String::new())
             };
             Some(Part {
+                id: r.id.clone(),
                 conv_id: r.owner_chat.clone(),
                 kind,
                 group,
@@ -357,8 +382,16 @@ pub fn chat_rows(inv: &Inventory) -> Vec<Value> {
                     .map(|p| json!({"name": p.service, "container": p.container, "image": p.image, "running": if snap.live { json!(p.running) } else { Value::Null }, "ports": p.ports}))
                     .collect()
             };
+            // The id the tab's buttons act on (`sandbox_action`): a stack's and a pod's own ids,
+            // a lone container's inventory row, a cluster's name.
+            let id = match kind {
+                "stack" => format!("stack:{conv_id}/{name}"),
+                "kube" => format!("pod:{conv_id}/{name}"),
+                "container" => parts[0].id.clone(),
+                _ => name.clone(),
+            };
             json!({
-                "conv_id": conv_id, "name": name, "kind": kind,
+                "id": id, "conv_id": conv_id, "name": name, "kind": kind,
                 "running": if snap.live { json!(up) } else { Value::Null },
                 "state": if !snap.live { "saved" } else if up { "running" } else { "stopped" },
                 // Published ports are bound to 127.0.0.1 in the VM and forwarded: all open.
@@ -502,6 +535,35 @@ mod tests {
         let lone = d("x");
         assert_eq!((&lone["health"], &lone["network_details"], &lone["depends_on"]), (&json!("unhealthy"), &json!([{"name": "podman", "aliases": ["api"]}]), &json!([])), "a lone container too");
         assert_eq!((&d("n")["health"], &d("n")["network_details"], &d("n")["container_ports"]), (&Value::Null, &json!([]), &json!([])));
+    }
+
+    #[test]
+    fn each_chat_row_carries_the_id_its_buttons_act_on_and_no_infra_container_is_a_row() {
+        let (inv, _) = loaded(EngineState::Ready);
+        let rows = chat_rows(&inv);
+        let id = |name: &str| find(&rows, name)["id"].as_str().unwrap().to_string();
+        assert_eq!(id("shop"), "stack:chat-a/shop");
+        assert_eq!(id("blog-pod"), "pod:chat-a/blog-pod");
+        assert_eq!(id("api"), "b1", "a lone container's inventory row, found by sandbox_action");
+        assert_eq!(id("dev"), "dev");
+        let listed = rows_with(Some(&inv), Vec::new(), "", 100, "");
+        let ids: Vec<&str> = listed["items"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert!(!ids.contains(&"c0") && ids.contains(&"c1"), "the pod's container, never its infra: {ids:?}");
+    }
+
+    #[test]
+    fn a_kube_files_pod_gets_the_chat_from_ducky_s_own_record() {
+        let ps = r#"[
+          {"Id":"p0","Names":["ducky-ab-web-pod-infra"],"State":"running","PodName":"ducky-ab-web-pod","IsInfra":true,"Labels":{}},
+          {"Id":"p1","Names":["ducky-ab-web-pod-web"],"State":"running","PodName":"ducky-ab-web-pod","Labels":{}},
+          {"Id":"q1","Names":["other-pod-x"],"State":"running","PodName":"other-pod","Labels":{}},
+          {"Id":"r1","Names":["ducky-ab-web-pod-z"],"State":"running","PodName":"ducky-ab-web-pod","Labels":{"ducky.chat":"chat-z"}}
+        ]"#;
+        let rows = with_pod_owners(parse_ps(ps).unwrap(), &[("ducky-ab-web-pod".into(), "chat-ab".into())]);
+        let owner = |id: &str| rows.iter().find(|r| r.id == id).unwrap().owner_chat.clone();
+        assert_eq!((owner("p0"), owner("p1")), ("chat-ab".to_string(), "chat-ab".to_string()));
+        assert_eq!(owner("q1"), "", "a pod the record doesn't know stays nobody's");
+        assert_eq!(owner("r1"), "chat-z", "a label is never overwritten");
     }
 
     #[test]
