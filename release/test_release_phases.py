@@ -366,7 +366,7 @@ def test_no_commit_uploads_without_committing_or_pushing(pa, phases, monkeypatch
 
     monkeypatch.setattr(pa, "find_setup_exe", reached)
     pa._record_tested()
-    pa._record_phase("built", version="1.2.3", exe="Setup.exe")
+    pa._record_phase("built", version="1.2.3", exe="Setup.exe", signed="yes")  # a stable upload refuses an unsigned build
     monkeypatch.setattr(sys, "argv", ["publish_app.py", "--phase", "upload", "--notes-from-git", "--no-commit"])
     with pytest.raises(_Reached):
         pa.main()
@@ -401,7 +401,7 @@ def test_a_rebase_onto_other_commits_is_not_recorded_as_built_or_tested(pa, phas
 
     monkeypatch.setattr(pa, "find_setup_exe", reached)
     pa._record_tested()
-    pa._record_phase("built", version="1.2.3", exe="Setup.exe")
+    pa._record_phase("built", version="1.2.3", exe="Setup.exe", signed="yes")  # a stable upload refuses an unsigned build
     monkeypatch.setattr(sys, "argv", ["publish_app.py", "--phase", "upload", "--notes-from-git"])
     with pytest.raises(_Reached):
         pa.main()
