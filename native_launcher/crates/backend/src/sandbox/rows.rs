@@ -258,6 +258,24 @@ pub fn parse_ps(text: &str) -> Result<Vec<Row>, String> {
         .collect())
 }
 
+/// A stack container without `ducky.chat` (one started before stacks were labelled) gets the
+/// chat the stack ledger records for its compose project (`owners`: `(project, chat)`). A
+/// labelled row, and a project the ledger doesn't know, stay as they are.
+pub fn with_stack_owners(rows: Vec<Row>, owners: &[(String, String)]) -> Vec<Row> {
+    rows.into_iter()
+        .map(|mut row| {
+            if row.owner_chat.is_empty() {
+                let detail: Value = serde_json::from_str(&row.detail).unwrap_or_default();
+                let project = detail["project"].as_str().unwrap_or_default();
+                if let Some((_, chat)) = owners.iter().find(|(p, _)| !project.is_empty() && p == project) {
+                    row.owner_chat = chat.clone();
+                }
+            }
+            row
+        })
+        .collect()
+}
+
 struct Part {
     conv_id: String,
     kind: &'static str,
@@ -502,6 +520,19 @@ mod tests {
         assert_eq!(api["container"], "api");
         assert_eq!(api["image"], "python:3.12");
         assert!(!rows.iter().any(|r| r.to_string().contains("hunter2")), "labels never leave");
+    }
+
+    #[test]
+    fn a_stack_container_belongs_to_the_chat_that_started_it() {
+        let ps = |project: &str, chat: &str| {
+            let labels = if chat.is_empty() { json!({"com.docker.compose.project": project, "com.docker.compose.service": "web"}) } else { json!({"com.docker.compose.project": project, "ducky.chat": chat}) };
+            json!({"Id": format!("{project}-{chat}"), "Names": [format!("{project}-web-1")], "State": "running", "Labels": labels})
+        };
+        let text = json!([ps("ducky-acc2d4d4-shop", ""), ps("ducky-bbbbbbbb-shop", "chat-b"), ps("someone-elses", "")]).to_string();
+        let owners = [("ducky-acc2d4d4-shop".to_string(), "acc2d4d4-l3-tab-test".to_string()), ("ducky-bbbbbbbb-shop".to_string(), "chat-x".to_string())];
+        let rows = with_stack_owners(parse_ps(&text).unwrap(), &owners);
+        // The ledger names the unlabelled one's chat; a label is never overwritten; an unknown project stays unowned.
+        assert_eq!(rows.iter().map(|r| r.owner_chat.as_str()).collect::<Vec<_>>(), ["acc2d4d4-l3-tab-test", "chat-b", ""]);
     }
 
     #[test]

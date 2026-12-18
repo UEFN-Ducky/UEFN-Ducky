@@ -361,6 +361,12 @@ impl Stacks {
         self.lock().up.values().filter(|stack| stack.chat == chat).cloned().collect()
     }
 
+    /// Every stack that is up as `(compose project, chat)`: who a stack's containers belong to,
+    /// from this ledger (never guessed from a name).
+    pub fn owners(&self) -> Vec<(String, String)> {
+        self.lock().up.values().map(|stack| (stack.project.clone(), stack.chat.clone())).collect()
+    }
+
     pub fn get(&self, chat: &str, name: &str) -> Option<Stack> {
         self.lock().up.get(&key(chat, name)).cloned()
     }
@@ -422,6 +428,17 @@ fn volume_decls(model: &Value) -> Value {
         out.insert(key.clone(), Value::Object(kept));
     }
     Value::Object(out)
+}
+
+/// Every service's containers carry `ducky.chat`, as Ducky's other containers do: the Sandbox
+/// tab lists them under their chat and its project actions and clear find them.
+fn attach_owner(model: &mut Value, chat: &str) {
+    for service in model.get_mut("services").and_then(Value::as_object_mut).into_iter().flat_map(|s| s.values_mut()) {
+        if !service["labels"].is_object() {
+            service["labels"] = json!({});
+        }
+        service["labels"]["ducky.chat"] = json!(chat);
+    }
 }
 
 /// Each named volume becomes S7.15's stable engine volume, so `down` and a new `up` keep it.
@@ -572,6 +589,7 @@ fn check(ctx: &Ctx, file: &str, name: &str, project: &str) -> Value {
     let decls = volume_decls(&checked);
     attach_volumes(&mut checked, &ctx.me.chat, name);
     attach_networks(&mut checked, &joined);
+    attach_owner(&mut checked, &ctx.me.chat);
     // S6.14b: at `watched` the engine refuses a capped container (S1.10); the watchdog holds them.
     let watched = if ctx.caps == CapsLevel::Watched {
         caps::strip_limits(&mut checked)
@@ -707,18 +725,25 @@ pub fn stack_logs(ctx: &Ctx, name: &str, service: &str, lines: u32) -> Value {
 /// their named volumes for the owner.
 pub fn clear(chat: &str, stacks: &Stacks, volumes: &Volumes, runner: &dyn Runner, now_s: u64) -> Value {
     let mut taken = Vec::new();
+    let mut removed = Vec::new();
     let mut failures = Vec::new();
     for stack in stacks.mine(chat).into_iter().filter(|stack| stack.chat == chat && stack.project == project_name(chat, &stack.name)) {
         match take_down(runner, &stack) {
             Ok(()) => {
                 let _ = stacks.forget(chat, &stack.name);
+                removed.push(format!("stack {} ({} containers)", stack.name, stack.services.len()));
                 taken.push(stack.name);
             }
             Err(why) => failures.push(json!({"stack": stack.name, "error": why})),
         }
     }
     let kept = volumes.clear(chat, now_s).unwrap_or_else(|why| json!({"error": why}));
-    json!({"ok": failures.is_empty(), "taken_down": taken, "failed": failures, "volumes": kept})
+    json!({"ok": failures.is_empty(), "taken_down": taken, "removed": removed, "failed": failures, "volumes": kept})
+}
+
+/// `(compose project, chat)` of every stack up, from the app's ledger; none without one.
+pub fn project_owners() -> Vec<(String, String)> {
+    production().map(Stacks::owners).unwrap_or_default()
 }
 
 /// The three tools' input schemas, for the tool contract and the catalog.
@@ -1241,6 +1266,28 @@ mod tests {
         assert_eq!(first["ok"], true, "{first}");
         let revision = first["revision"].as_str().unwrap().to_string();
         stack_up(&ctx(w, r, CapsLevel::Total), "work/compose.yaml", "shop", &revision)
+    }
+
+    #[test]
+    fn every_service_carries_its_chat_and_clear_takes_only_that_chats_stacks() {
+        let w = world("owner");
+        let r = runner();
+        assert_eq!(up(&w, &r)["ok"], true);
+        // The checked copy compose ran: each service labelled with the chat that started it.
+        let calls = r.calls();
+        let (_, stdin) = calls.iter().find(|(args, _)| args.contains(&"up".to_string())).unwrap();
+        let ran: Value = serde_json::from_slice(stdin.as_ref().unwrap()).unwrap();
+        for service in ["web", "api", "db"] {
+            assert_eq!(ran["services"][service]["labels"]["ducky.chat"], CHAT, "{service}");
+        }
+        assert!(w.stacks.owners().contains(&(project_name(CHAT, "shop"), CHAT.to_string())));
+        // Another chat's stack is never taken by this chat's clear.
+        let other = Stack { chat: "chat-b".into(), name: "shop".into(), project: project_name("chat-b", "shop"), digest: String::new(), file: String::new(), services: vec!["web".into()] };
+        w.stacks.record_up(other).unwrap();
+        let cleared = clear(CHAT, &w.stacks, &w.volumes, &r, 5);
+        assert_eq!(cleared["removed"], json!(["stack shop (3 containers)"]), "{cleared}");
+        assert!(w.stacks.mine(CHAT).is_empty());
+        assert_eq!(w.stacks.mine("chat-b").len(), 1, "chat-b's stack stays");
     }
 
     /// A stack that binds `work/<folder>` (compose's resolved, absolute spelling).

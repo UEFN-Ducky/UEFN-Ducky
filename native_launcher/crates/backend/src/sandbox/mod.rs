@@ -1280,7 +1280,14 @@ async fn clear(api: &Arc<Api>, conv_id: &str) -> Result<Value, String> {
     if !blocking(move || folder.is_dir()).await? && programs::of(conv_id).is_empty() {
         return Ok(json!({"ok": true, "worktrees_removed": [], "could_not_remove": []}));
     }
+    // Its stacks and Kubernetes-file pods run in the VM, not in the folder: they go too.
+    let cid = conv_id.to_string();
+    let containers = blocking(move || clear_containers(&cid)).await.unwrap_or_else(|error| json!({"removed": [], "failed": [error]}));
     let mut answer = teardown::chat(Some(api), conv_id, teardown::Why::Clear).await;
+    answer["removed"] = containers["removed"].clone();
+    if containers["failed"].as_array().is_some_and(|f| !f.is_empty()) {
+        answer["containers_failed"] = containers["failed"].clone();
+    }
     let failed = blocking(move || {
         let failed = paths::remove_tree(&sandbox);
         // Something outside Ducky still holds what stayed: gone to the person now, and the
@@ -1297,6 +1304,28 @@ async fn clear(api: &Arc<Api>, conv_id: &str) -> Result<Value, String> {
     Ok(answer)
 }
 
+
+/// `sandbox_clear`'s containers: the chat's stacks (`vm::stacks::clear_live`, named data kept by
+/// its rule) and the pods its Kubernetes files started (`vm::kube_play::clear`), only this
+/// chat's. No VM running: none of them runs and nothing is asked. Blocking.
+fn clear_containers(conv_id: &str) -> Value {
+    let Some(engine) = vm::production() else { return json!({"removed": [], "failed": []}) };
+    let (mut removed, mut failed) = (Vec::<Value>::new(), Vec::<Value>::new());
+    let root = paths::sandbox_dir(conv_id, false).unwrap_or_default();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    match containers::with_live(conv_id, "", &root, |ctx| vm::stacks::clear_live(conv_id, ctx.volumes, now)) {
+        Ok(stacks) => {
+            removed.extend(stacks["removed"].as_array().cloned().unwrap_or_default());
+            failed.extend(stacks["failed"].as_array().cloned().unwrap_or_default());
+        }
+        Err(error) => failed.push(json!(error)),
+    }
+    match vm::kube_play::clear(&*engine, &vm::OwnerKey::new(conv_id.to_string(), String::new()), &vm::kube_play::runtime_dir()) {
+        Ok(pods) => removed.extend(pods.into_iter().map(|pod| json!(format!("pod {pod}")))),
+        Err(error) => failed.push(json!(error)),
+    }
+    json!({"removed": removed, "failed": failed})
+}
 
 /// Ports sandbox programs own (one chat's, or every chat's): the ones they were given and the
 /// ones their process trees listen on.
@@ -2829,6 +2858,27 @@ mod tests {
     #[test]
     fn connect_hooks_connects_the_row_actions() {
         assert!(body_of("fn connect_hooks(").contains("panel::connect_row_actions(row_actions)"));
+    }
+
+    #[test]
+    fn a_stack_row_s_project_id_finds_its_action_and_clear_takes_the_chats_containers() {
+        // rows -> the tab's id `stack:<chat>/<project>` -> the project's action (L3 sent `stack:/…`).
+        let ps = json!([{"Id": "c1", "Names": ["ducky-acc2d4d4-shop-web-1"], "State": "running", "Labels": {"com.docker.compose.project": "ducky-acc2d4d4-shop"}}]).to_string();
+        let owners = [("ducky-acc2d4d4-shop".to_string(), "acc2d4d4-l3".to_string())];
+        let row = rows::with_stack_owners(rows::parse_ps(&ps).unwrap(), &owners).remove(0);
+        let detail: Value = serde_json::from_str(&row.detail).unwrap();
+        let id = format!("{}/{}", row.owner_chat, detail["project"].as_str().unwrap());
+        assert_eq!(id, "acc2d4d4-l3/ducky-acc2d4d4-shop");
+        let owns = |chat: &str, project: &str| owners.iter().any(|(p, c)| c == chat && p == project);
+        let record: Defer = &|key: String, _work: Box<dyn FnOnce() -> Value + Send>| json!({"ok": true, "job": {"id": key}});
+        let args = Fields::from_iter([("chat_id".to_string(), json!("acc2d4d4-l3"))]);
+        let out = stack_project_action(&args, &id, "stop", "k".into(), record, &owns);
+        assert_ne!(out["code"], "not_found", "{out}");
+        // The agent's clear takes the chat's stacks and Kubernetes-file pods before the rest.
+        let clear = body_of("async fn clear(api: &Arc<Api>, conv_id: &str)");
+        assert!(clear.find("clear_containers(&cid)").unwrap() < clear.find("teardown::chat(").unwrap());
+        let containers = body_of("fn clear_containers(");
+        assert!(containers.contains("vm::stacks::clear_live(conv_id") && containers.contains("vm::kube_play::clear("), "the stack and kube code's own clears");
     }
 
     #[test]
