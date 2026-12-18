@@ -658,9 +658,11 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
     assert '"reason": reason,' in row["run"]
     # Both VM rows get the set-up; the Intel VM jobs get the time for it.
     select = next(s for s in mac_doc["jobs"]["walls-select"]["steps"] if s.get("id") == "pick")["run"]
-    for job in ("vm-x64", "cluster-x64"):
-        assert re.search(rf'"id": "{job}".*?"mode": "vm"', select, re.S), job
-    assert mac_doc["jobs"]["walls"]["timeout-minutes"] == "${{ matrix.mode == 'vm' && 240 || 150 }}"
+    assert re.search(r'"id": "cluster-x64".*?"mode": "vm"', select, re.S)
+    assert '"group": "vm", "runner": vm_runner, "arch": "x64", "mode": "vm"' in select
+    for job in ("guests", "files", "projects", "images", "soak-cycles", "soak-idle"):
+        assert f'("vm-x64-{job}", ' in select, job
+    assert mac_doc["jobs"]["walls"]["timeout-minutes"] == "${{ matrix.timeout }}"
     # The CPU override under the name the product's set-up reads.
     product = (ROOT / "native_launcher/crates/backend/src/sandbox/vm/macos.rs").read_text(encoding="utf-8")
     assert 'CPU_OVERRIDE_ENV: &str = "DUCKY_TEST_VM_CPUS"' in product

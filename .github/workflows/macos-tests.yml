@@ -207,30 +207,44 @@ jobs:
           # sets = walls_live filters, desktop = desktop_cases filters, lib = crate=filter unit runs.
           # required: a runner that can't run the job fails it (unsupported never passes the gate).
           # Speed budgets (speed::speed_) stay out: shared runners are too noisy for them.
+          # timeout = the job's minutes (GitHub allows a hosted job 360).
           ALL = [
               {"id": "native-arm64", "group": "native", "runner": "macos-26", "arch": "arm64",
                "mode": "native", "sets": "report_level escape tools speed::leak_", "desktop": "",
                "lib": "", "expect_level": "Native(seatbelt)", "min_mem_gb": 0, "min_macos": 15,
-               "sandbox_check": False, "required": True},
+               "sandbox_check": False, "required": True, "timeout": 150},
               {"id": "native-x64", "group": "native", "runner": "macos-15-intel", "arch": "x64",
                "mode": "native", "sets": "report_level escape tools speed::leak_", "desktop": "",
                "lib": "", "expect_level": "Native(seatbelt)", "min_mem_gb": 0, "min_macos": 15,
-               "sandbox_check": False, "required": True},
+               "sandbox_check": False, "required": True, "timeout": 150},
               # The macOS-only unit tests run nowhere else in a release: in every selection.
               {"id": "lib-arm64", "group": "always", "runner": "macos-26", "arch": "arm64",
                "mode": "lib", "sets": "", "desktop": "", "lib": "backend=sandbox:: server=",
                "expect_level": "", "min_mem_gb": 0, "min_macos": 15,
-               "sandbox_check": False, "required": True},
-              {"id": "vm-x64", "group": "vm", "runner": vm_runner, "arch": "x64",
-               # caps:: alone would also pick caps::net::sockets_ (S9.29, a PC only).
-               "mode": "vm", "sets": "vm images stacks kube caps::container_ caps::budget_",
-               "desktop": "project_ data_ images_ soak_", "lib": "", "expect_level": "",
-               "min_mem_gb": 0, "min_macos": 13, "sandbox_check": True, "required": False},
-              # A second VM: only on a runner with 14 GB or more.
-              {"id": "cluster-x64", "group": "cluster", "runner": vm_runner, "arch": "x64",
-               "mode": "vm", "sets": "k8s", "desktop": "", "lib": "", "expect_level": "",
-               "min_mem_gb": 14, "min_macos": 13, "sandbox_check": False, "required": False},
+               "sandbox_check": False, "required": True, "timeout": 150},
           ]
+          # The Mac's Linux VM sets, one job each so none runs into its limit: every job builds
+          # (warm from the shared cache, about 50 min cold) and sets its own VM up (15 to 18 min)
+          # before its cases. Each filter is in exactly one job, as it was in the single vm-x64 row.
+          VM = [
+              # caps:: alone would also pick caps::net::sockets_ (S9.29, a PC only).
+              ("vm-x64-guests", "vm caps::container_ caps::budget_", "", True, 180),
+              ("vm-x64-files", "images stacks kube", "data_", False, 180),
+              ("vm-x64-projects", "", "project_", False, 180),
+              ("vm-x64-images", "", "images_", False, 180),
+              ("vm-x64-soak-cycles", "", "soak_live_restart_cycles_leave_no_orphans", False, 180),
+              # Idle for DUCKY_SOAK_MINUTES (120 by design; less is partial, never a pass).
+              ("vm-x64-soak-idle", "", "soak_live_idle_window_stays_flat", False, 240),
+          ]
+          ALL += [{"id": i, "group": "vm", "runner": vm_runner, "arch": "x64", "mode": "vm",
+                   "sets": sets, "desktop": desktop, "lib": "", "expect_level": "", "min_mem_gb": 0,
+                   "min_macos": 13, "sandbox_check": check, "required": False, "timeout": minutes}
+                  for i, sets, desktop, check, minutes in VM]
+          # A second VM: only on a runner with 14 GB or more.
+          ALL.append({"id": "cluster-x64", "group": "cluster", "runner": vm_runner, "arch": "x64",
+                      "mode": "vm", "sets": "k8s", "desktop": "", "lib": "", "expect_level": "",
+                      "min_mem_gb": 14, "min_macos": 13, "sandbox_check": False, "required": False,
+                      "timeout": 330})
           INTEL, ARM = {"macos-15-intel", "macos-15-large"}, {"macos-26"}
           for e in ALL:
               words = (e["sets"] + " " + e["desktop"] + " " + e["lib"]).split()
@@ -244,6 +258,16 @@ jobs:
                   errors.append(f"{e['id']}: {e['runner']} is not an Apple-silicon runner")
               if e["mode"] == "vm" and e["runner"] in ARM:
                   errors.append(f"{e['id']}: Apple-silicon runners can't run a VM inside a VM")
+              if not 0 < e["timeout"] <= 360:
+                  errors.append(f"{e['id']}: timeout {e['timeout']} is outside GitHub's 1 to 360 minutes")
+          # A filter in two jobs runs twice; one in none would be lost from the gate.
+          seen = {}
+          for e in ALL:
+              for w in (e["sets"] + " " + e["desktop"] + " " + e["lib"]).split():
+                  key = (e["mode"], e["arch"], w)
+                  if key in seen:
+                      errors.append(f"{e['id']}: filter {w} is already in {seen[key]}")
+                  seen[key] = e["id"]
 
           groups = {"native": {"native"}, "vm": {"vm"}, "cluster": {"cluster"},
                     "all": {"native", "vm", "cluster"}}.get(walls)
@@ -286,10 +310,9 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.walls-select.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
-    # The VM jobs build cold (48 to 56 min on Intel), set the VM up (35 min limit, the product's
-    # own Lima download included) and then run their sets: 150 minutes no longer holds that. At 240
-    # the Intel VM job was cut before its soak cases ran; GitHub allows a hosted job 360.
-    timeout-minutes: ${{ matrix.mode == 'vm' && 330 || 150 }}
+    # Each row's own minutes (walls-select): a VM job builds (48 to 56 min cold on Intel), sets
+    # the VM up (35 min limit, the product's own Lima download included) and runs its sets.
+    timeout-minutes: ${{ matrix.timeout }}
     env:
       CANDIDATE_SHA: ${{ inputs.candidate_sha }}
       JOB_ID: ${{ matrix.id }}
@@ -359,7 +382,8 @@ jobs:
         with: { toolchain: "${{ inputs.rust_toolchain }}" }
       - uses: Swatinem/rust-cache@v2
         if: ${{ steps.cap.outputs.ok == 'true' }}
-        with: { workspaces: native_launcher, cache-on-failure: true, key: "walls-${{ matrix.id }}" }
+        # The VM jobs build the same thing: one cache for all of them.
+        with: { workspaces: native_launcher, cache-on-failure: true, key: "walls-${{ matrix.mode == 'vm' && 'vm-x64' || matrix.id }}" }
 
       # No Lima is installed here: the product's set-up downloads its own pinned build into its
       # tools folder and never starts a limactl from PATH.
