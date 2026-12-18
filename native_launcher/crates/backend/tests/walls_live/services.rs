@@ -1519,7 +1519,7 @@ fn files_stacks_compose_page_apply_and_service_actions() {
             let job = sb.panel("sandbox_job", json!([id]), CALL).done().value["job"].clone();
             (!matches!(job["state"].as_str(), Some("running" | "queued"))).then_some(job)
         });
-        assert_eq!(job["state"], "done", "apply job {id} did not end done: {job}");
+        assert_eq!(job["state"], "done", "apply job {id} did not end done: {job}\nthe apply's answer (its stderr): {}", applied.text);
     }
     let up = |what: &str| {
         wait_until(what, READY, || get(port, "/order").filter(|b| b.contains(&seed)));

@@ -472,6 +472,25 @@ pub trait Client: Send + Sync {
     fn transfer(&self, owner: &OwnerKey, args: &[String], cancel: &AtomicBool) -> Result<Value, String> {
         super::image_archive::run_transfer(owner, args, cancel)
     }
+
+    /// A service job's `compose …` step (`project_services::service_jobs`). By default the
+    /// client's own run; the engine's client runs it where stacks run compose.
+    fn compose(&self, owner: &OwnerKey, args: &[String], env: &[(String, String)], timeout: Duration, cancel: &Cancel) -> VmResult<JobResult> {
+        let _ = owner;
+        self.run(args, env, timeout, cancel)
+    }
+}
+
+/// A `compose -p <project> [-f <file>] …` step as compose's own arguments (no `compose`) and
+/// its stdin: the file goes in as `-f -`, since compose may run inside the machine, where a PC
+/// path does not exist.
+fn compose_on_stdin(args: &[String]) -> VmResult<(Vec<String>, Option<Vec<u8>>)> {
+    let mut args = args.get(1..).unwrap_or_default().to_vec();
+    let Some(at) = args.iter().position(|a| a == "-f").filter(|at| *at + 1 < args.len()) else { return Ok((args, None)) };
+    #[allow(clippy::disallowed_methods)] // a small file, on the job's blocking thread
+    let bytes = std::fs::read(&args[at + 1]).map_err(|e| VmError::BadRequest { reason: format!("the checked compose copy can't be read ({e}); preview again") })?;
+    args[at + 1] = "-".into();
+    Ok((args, Some(bytes)))
 }
 
 /// Runs one future to its end on a thread of its own (callers here are blocking).
@@ -547,6 +566,19 @@ impl Client for EngineClient {
         }
         let status = stopped?;
         Ok(JobResult { exit_code: status.code().unwrap_or(-1), stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() })
+    }
+
+    /// `podman compose` on the PC only reaches the machine's pipe, which a Windows PC may not
+    /// answer; stacks' runner goes there or inside the machine (`compose::route_windows`).
+    fn compose(&self, owner: &OwnerKey, args: &[String], _env: &[(String, String)], timeout: Duration, _cancel: &Cancel) -> VmResult<JobResult> {
+        use stacks::Runner;
+        let (args, stdin) = compose_on_stdin(args)?;
+        let runner = stacks::live_runner(&owner.chat).map_err(|reason| VmError::Refused { reason, fix: "Preview the stack again, then apply.".into() })?;
+        // ponytail: a cancel waits for the compose run; its timeout still ends it.
+        Ok(match runner.compose(&args, stdin.as_deref(), timeout.as_secs().max(1)) {
+            Ok(out) => JobResult { exit_code: 0, stdout: out.into_bytes(), stderr: Vec::new() },
+            Err(why) => JobResult { exit_code: 1, stdout: Vec::new(), stderr: why.into_bytes() },
+        })
     }
 }
 
@@ -730,6 +762,14 @@ impl Vm {
         }
     }
 
+    /// A service job's compose step: [`Self::podman_job`]'s checks and room, then the client's compose.
+    fn compose_job(&self, owner: &OwnerKey, job: &JobSpec, cancel: &Cancel) -> VmResult<JobResult> {
+        job.validate()?;
+        fits_command_line(self.os, &job.args)?;
+        let _place = self.room.enter(JOBS_AT_ONCE, JOB_WAKE_WAIT, cancel)?;
+        self.client.compose(owner, &job.args, &job.env, job.timeout, cancel)
+    }
+
     /// `service transfer <service> …`: the archive path gets what follows the service name. A
     /// cancel or the job's timeout sets its stop flag.
     #[allow(clippy::disallowed_methods)] // sync: the sleep is on the transfer's own watcher thread
@@ -807,7 +847,7 @@ impl Vm {
             if step.program != "podman" {
                 return Err(VmError::BadRequest { reason: format!("a service step must be podman, not {:?}", step.program) });
             }
-            last = self.podman_job(step, cancel);
+            last = if step.args.first().is_some_and(|a| a == "compose") { self.compose_job(owner, step, cancel) } else { self.podman_job(step, cancel) };
             if !matches!(&last, Ok(r) if r.exit_code == 0) {
                 break;
             }
@@ -2485,6 +2525,21 @@ mod tests {
         *client.fail.lock().unwrap() = Some("build".into());
         assert_eq!(vm.run(&OperationKey("s2".into()), &owner(), &service).unwrap().exit_code, 1);
         assert_eq!(client.calls.lock().unwrap().len(), 3, "compose never ran after the failed build");
+    }
+
+    #[test]
+    fn a_compose_step_sends_its_checked_file_on_stdin() {
+        let strings = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let file = std::env::temp_dir().join(format!("ducky-compose-step-{}.json", std::process::id()));
+        std::fs::write(&file, b"{\"name\":\"page\"}").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let (args, stdin) = compose_on_stdin(&strings(&["compose", "-p", "ducky-1-page", "-f", &path, "up", "-d", "api"])).unwrap();
+        assert_eq!(args, strings(&["-p", "ducky-1-page", "-f", "-", "up", "-d", "api"]), "no PC path reaches compose");
+        assert_eq!(stdin.as_deref(), Some(&b"{\"name\":\"page\"}"[..]));
+        let _ = std::fs::remove_file(&file);
+        // A step with no file runs as is; a missing file is refused before anything runs.
+        assert_eq!(compose_on_stdin(&strings(&["compose", "-p", "p", "stop", "web"])).unwrap(), (strings(&["-p", "p", "stop", "web"]), None));
+        assert!(matches!(compose_on_stdin(&strings(&["compose", "-p", "p", "-f", &path, "up"])), Err(VmError::BadRequest { .. })));
     }
 
     #[test]
