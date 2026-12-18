@@ -2,14 +2,15 @@
 # and Intel (macos-15-intel), and the panel's vitest.
 # No retry: a test that fails here is fixed, never re-run until it passes.
 #
-# The sandbox walls checks (S9.4 native Seatbelt, S9.17 the Mac's Linux VM, its cluster set and
-# the S9.21/22/24/26 desktop project cases, the native leak cases and the macOS-only unit tests)
+# The sandbox walls checks (S9.4 native Seatbelt, S9.17 the Mac's Linux VM, the macOS cluster
+# refusal and the S9.21/22/24/26 desktop project cases, the native leak cases and the macOS-only
+# unit tests)
 # run only when `walls` is set and `candidate_sha` names the one commit under test: started by
 # hand, or called by the release (`workflow_call`). Each group is its own job and writes an
 # S9.27 result row; a runner that can't run a set records why instead of passing it.
 # Required hosts: macOS 15+ for the native and unit sets, macOS 13+ with nested virtualization
-# (kern.hv_support=1) for the VM sets (the product downloads its own pinned Lima), 14 GB or
-# more for the k8s set.
+# (kern.hv_support=1) for the VM sets (the product downloads its own pinned Lima). A real
+# cluster ships on Windows only in this version: on macOS the k8s set proves it is refused.
 name: macos-tests
 
 # Manual, PR or called by the release: a push to main starts nothing (each run costs CI credits).
@@ -19,7 +20,7 @@ on:
   workflow_call:
     inputs:
       walls:
-        description: "none, native, vm, cluster or all"
+        description: "none, native, vm or all"
         type: string
         default: none
       candidate_sha:
@@ -40,7 +41,7 @@ on:
         description: "Walls checks to run (final test phase only). none = the usual suite."
         type: choice
         default: none
-        options: [none, native, vm, cluster, all]
+        options: [none, native, vm, all]
       candidate_sha:
         description: "Full 40-character commit the walls checks test (required unless walls=none)"
         type: string
@@ -228,7 +229,8 @@ jobs:
           # before its cases. Each filter is in exactly one job, as it was in the single vm-x64 row.
           VM = [
               # caps:: alone would also pick caps::net::sockets_ (S9.29, a PC only).
-              ("vm-x64-guests", "vm caps::container_ caps::budget_", "", True, 180),
+              # k8s: on macOS the cluster cases end unsupported and one asserts the refusal.
+              ("vm-x64-guests", "vm caps::container_ caps::budget_ k8s", "", True, 180),
               ("vm-x64-files", "images stacks kube", "data_", False, 180),
               ("vm-x64-projects", "", "project_", False, 180),
               ("vm-x64-images", "", "images_", False, 180),
@@ -240,11 +242,6 @@ jobs:
                    "sets": sets, "desktop": desktop, "lib": "", "expect_level": "", "min_mem_gb": 0,
                    "min_macos": 13, "sandbox_check": check, "required": False, "timeout": minutes}
                   for i, sets, desktop, check, minutes in VM]
-          # A second VM: only on a runner with 14 GB or more.
-          ALL.append({"id": "cluster-x64", "group": "cluster", "runner": vm_runner, "arch": "x64",
-                      "mode": "vm", "sets": "k8s", "desktop": "", "lib": "", "expect_level": "",
-                      "min_mem_gb": 14, "min_macos": 13, "sandbox_check": False, "required": False,
-                      "timeout": 330})
           INTEL, ARM = {"macos-15-intel", "macos-15-large"}, {"macos-26"}
           for e in ALL:
               words = (e["sets"] + " " + e["desktop"] + " " + e["lib"]).split()
@@ -269,13 +266,11 @@ jobs:
                       errors.append(f"{e['id']}: filter {w} is already in {seen[key]}")
                   seen[key] = e["id"]
 
-          groups = {"native": {"native"}, "vm": {"vm"}, "cluster": {"cluster"},
-                    "all": {"native", "vm", "cluster"}}.get(walls)
+          groups = {"native": {"native"}, "vm": {"vm"}, "all": {"native", "vm"}}.get(walls)
           if groups is None:
               errors.append(f"unknown walls selection {walls!r}")
               groups = set()
-          # walls=cluster runs the cluster job alone (one dispatch proves the cluster, nothing else).
-          chosen = [e for e in ALL if groups and (e["group"] in groups or (e["group"] == "always" and walls != "cluster"))]
+          chosen = [e for e in ALL if groups and e["group"] in groups | {"always"}]
           if not chosen:
               errors.append("the selection picks no job")
 

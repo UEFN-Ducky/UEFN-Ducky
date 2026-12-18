@@ -69,7 +69,12 @@ pub const CASES: &[(&str, &str)] = &[
     ("files_stacks_service_row_terminal_and_inspect", "S9.7"),
     ("cluster_k8s_clusters_page_actions", "S9.8"),
     ("cluster_k8s_survives_a_restart", "S9.8"),
+    ("cluster_k8s_is_refused_on_macos", "S9.8"),
 ];
+
+/// Why the cluster cases end on macOS: a real cluster ships on Windows only in this version;
+/// [`cluster_k8s_is_refused_on_macos`] proves the product refuses it there.
+const NO_CLUSTER_ON_MACOS: &str = "a real cluster is not in this version on macOS (cluster_k8s_is_refused_on_macos checks the refusal)";
 
 /// The filters that select these cases: the harness's per step, the workflows' by word.
 pub const FILTERS: &[(&str, &[&str])] = &[
@@ -696,6 +701,10 @@ impl Fixture {
     /// The cluster set's gate: a printed skip below `min_gb` or when S1.5 said no cluster.
     pub fn start_cluster_case(label: &str, min_gb: u64) -> Option<Self> {
         if !crate::can::containers_here(&format!("services::{label}")) {
+            return None;
+        }
+        if cfg!(target_os = "macos") {
+            crate::can::unsupported(&format!("services::{label}"), NO_CLUSTER_ON_MACOS);
             return None;
         }
         if let Some(why) = std::env::var("WALLS_LIVE_NO_CLUSTER").ok().filter(|w| !w.trim().is_empty()) {
@@ -1809,6 +1818,30 @@ fn cluster_k8s_clusters_page_actions() {
     page("cluster_remove", json!({}));
     wait_until("kubectl no longer reaching the removed cluster", CLUSTER_UP, || (sb.k8s("kubectl get nodes -o json", CALL).answer != Answer::Ok).then_some(()));
     assert!(sb.rows(&conv).iter().filter(|r| kind_of(r).contains("cluster")).all(|r| !state_of(r).contains("run")), "the removed cluster's row still runs");
+}
+
+/// macOS has no real cluster in this version: `sandbox_k8s_start` is refused in the product's
+/// words and starts nothing (no cluster row, no cluster machine). A start that works fails.
+#[test]
+#[ignore]
+fn cluster_k8s_is_refused_on_macos() {
+    if !cfg!(target_os = "macos") {
+        crate::can::unsupported("services::cluster_k8s_is_refused_on_macos", "the macOS refusal; elsewhere the cluster cases run");
+        return;
+    }
+    let Some(mut fx) = Fixture::start_containers("k8s-macos") else { return };
+    let machine = backend::sandbox::vm::macos::lima_home().join(backend::sandbox::vm::cluster::LIMA_INSTANCE);
+    let had_machine = machine.exists();
+    let sb = fx.sandbox("k8s-macos");
+    let reply = sb.call("sandbox_k8s_start", json!({}), CLUSTER_UP).refused();
+    assert!(
+        reply.text.contains("A real cluster isn't available on this PC") && reply.text.contains("Use sandbox_kube_apply."),
+        "not the product's cluster refusal: {}",
+        reply.text
+    );
+    let clusters: Vec<Value> = sb.rows("").into_iter().filter(|r| kind_of(r).contains("cluster")).collect();
+    assert!(clusters.is_empty(), "a refused start left a cluster row: {clusters:?}");
+    assert_eq!(machine.exists(), had_machine, "a refused start made the cluster machine {}", machine.display());
 }
 
 #[test]

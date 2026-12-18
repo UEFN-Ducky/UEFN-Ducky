@@ -670,9 +670,14 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
     assert row["env"]["VM_SETUP_REASON"] == "${{ steps.vm_setup.outputs.reason }}"
     assert 'elif env.get("VM_SETUP") == "failure":' in row["run"] and 'outcome, cause = "fail", reason' in row["run"]
     assert '"reason": reason,' in row["run"]
-    # Both VM rows get the set-up; the Intel VM jobs get the time for it.
+    # Every VM job gets the set-up; the Intel VM jobs get the time for it.
     select = next(s for s in mac_doc["jobs"]["walls-select"]["steps"] if s.get("id") == "pick")["run"]
-    assert re.search(r'"id": "cluster-x64".*?"mode": "vm"', select, re.S)
+    # A real cluster ships on Windows only: no macOS cluster job, and the k8s set (the refusal
+    # case) runs in the guests job.
+    assert "cluster-x64" not in select and '"cluster"' not in select
+    assert '("vm-x64-guests", "vm caps::container_ caps::budget_ k8s", ' in select
+    mac_on = mac_doc.get("on") or mac_doc[True]  # YAML reads a bare `on` as True
+    assert mac_on["workflow_dispatch"]["inputs"]["walls"]["options"] == ["none", "native", "vm", "all"]
     assert '"group": "vm", "runner": vm_runner, "arch": "x64", "mode": "vm"' in select
     for job in ("guests", "files", "projects", "images", "soak-cycles", "soak-idle"):
         assert f'("vm-x64-{job}", ' in select, job
