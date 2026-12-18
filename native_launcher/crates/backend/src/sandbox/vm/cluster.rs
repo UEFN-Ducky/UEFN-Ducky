@@ -306,16 +306,22 @@ impl<H: Host> ClusterMachine<H> {
 
     /// S7.10 calls this when a cluster comes up on the machine.
     pub fn cluster_started(&self) {
-        let mut idle = self.idle.lock().unwrap_or_else(|poison| poison.into_inner());
-        idle.clusters += 1;
-        idle.since = Instant::now();
+        {
+            let mut idle = self.idle.lock().unwrap_or_else(|poison| poison.into_inner());
+            idle.clusters += 1;
+            idle.since = Instant::now();
+        }
+        super::super::inventory::clusters_changed();
     }
 
     /// S7.10 calls this when a cluster is deleted; the idle clock starts again.
     pub fn cluster_stopped(&self) {
-        let mut idle = self.idle.lock().unwrap_or_else(|poison| poison.into_inner());
-        idle.clusters = idle.clusters.saturating_sub(1);
-        idle.since = Instant::now();
+        {
+            let mut idle = self.idle.lock().unwrap_or_else(|poison| poison.into_inner());
+            idle.clusters = idle.clusters.saturating_sub(1);
+            idle.since = Instant::now();
+        }
+        super::super::inventory::clusters_changed();
     }
 
     /// The machine is up with no cluster and has been for [`IDLE_STOP`].
@@ -395,11 +401,45 @@ impl<H: Host> ClusterMachine<H> {
         self.clusters.lock().unwrap_or_else(|poison| poison.into_inner())
     }
 
-    /// Each registered cluster as (name, owner, running): reads the registry and the machine's
-    /// state only, so it never starts, ensures or runs anything.
+    /// Each cluster this install made as (name, owner, running): the registry, plus the owners
+    /// kept on disk for clusters from before a restart (not running until first use adopts
+    /// them). Reads memory and a few small files only: never starts, ensures or runs anything.
     pub fn clusters(&self) -> Vec<(String, OwnerKey, bool)> {
         let running = self.is_up();
-        self.registry().iter().map(|(name, owner)| (name.clone(), owner.clone(), running)).collect()
+        let mut out: Vec<(String, OwnerKey, bool)> = self.registry().iter().map(|(name, owner)| (name.clone(), owner.clone(), running)).collect();
+        for (name, owner) in self.kept_owners() {
+            if !out.iter().any(|(listed, ..)| *listed == name) {
+                out.push((name, owner, false));
+            }
+        }
+        out
+    }
+
+    /// Where `cluster`'s owner is kept, beside its kubeconfig: the registry is in memory only.
+    fn owner_file(&self, cluster: &str) -> PathBuf {
+        self.kube_dir.join(format!("{cluster}.owner.json"))
+    }
+
+    async fn keep_owner(&self, cluster: &str, owner: &OwnerKey) {
+        let _ = tokio::fs::write(self.owner_file(cluster), json!({"chat": owner.chat, "sandbox": owner.sandbox}).to_string()).await;
+    }
+
+    /// The owners kept on disk; a record whose name isn't `cluster_name(owner)` is ignored.
+    #[allow(clippy::disallowed_methods)] // a few small files, read by the inventory's blocking refresh
+    fn kept_owners(&self) -> Vec<(String, OwnerKey)> {
+        let Ok(entries) = std::fs::read_dir(&self.kube_dir) else { return Vec::new() };
+        let mut out: Vec<(String, OwnerKey)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let file = entry.file_name().to_string_lossy().into_owned();
+                let name = file.strip_suffix(".owner.json")?.to_string();
+                let kept: Value = serde_json::from_str(&std::fs::read_to_string(entry.path()).ok()?).ok()?;
+                let owner = OwnerKey::new(kept["chat"].as_str()?.to_string(), kept["sandbox"].as_str()?.to_string());
+                (cluster_name(&owner) == name).then_some((name, owner))
+            })
+            .collect();
+        out.sort();
+        out
     }
 
     /// This sandbox owns `cluster`: Ducky made it (registered, or its kubeconfig is in Ducky's
@@ -468,7 +508,7 @@ impl<H: Host> ClusterMachine<H> {
             // Held while it starts, so a third start can't race past the limit.
             running.insert(cluster.clone(), owner.clone());
         }
-        let answer = if adopt { self.adopt(&cluster, &tools).await } else { self.create_cluster(&cluster, &tools).await };
+        let answer = if adopt { self.adopt(&cluster, owner, &tools).await } else { self.create_cluster(&cluster, owner, &tools).await };
         if answer["ok"] == true {
             self.cluster_started();
         } else {
@@ -498,7 +538,7 @@ impl<H: Host> ClusterMachine<H> {
     /// A cluster that was in the machine before this call (a Ducky restart, a stopped machine):
     /// its node started, held to its share and Ready. Nothing of it is ever deleted here; a node
     /// that can't be capped is stopped again, never left running uncapped.
-    async fn adopt(&self, cluster: &str, tools: &kind::Tools) -> Value {
+    async fn adopt(&self, cluster: &str, owner: &OwnerKey, tools: &kind::Tools) -> Value {
         let node = format!("{cluster}-control-plane");
         let kubeconfig = self.kubeconfig(cluster);
         if !tokio::fs::metadata(&kubeconfig).await.is_ok_and(|meta| meta.is_file()) {
@@ -519,6 +559,7 @@ impl<H: Host> ClusterMachine<H> {
         if let Err(error) = self.host.tool(&tools.kubectl, &wait, CREATE_SECONDS).await {
             return json!({"ok": false, "error": format!("The cluster {cluster} started but its node isn't Ready: {error}")});
         }
+        self.keep_owner(cluster, owner).await;
         let mut answer = Self::started_answer(cluster);
         answer["adopted"] = json!(true);
         answer
@@ -534,10 +575,11 @@ impl<H: Host> ClusterMachine<H> {
         if !existing.iter().any(|n| n == cluster) {
             let _ = tokio::fs::remove_file(self.kubeconfig(cluster)).await;
             let _ = tokio::fs::remove_file(self.kube_dir.join(format!("{cluster}.kind.yaml"))).await;
+            let _ = tokio::fs::remove_file(self.owner_file(cluster)).await;
             return Err(json!({"ok": false, "error": NO_CLUSTER}));
         }
         self.registry().insert(cluster.to_string(), owner.clone());
-        let answer = self.adopt(cluster, tools).await;
+        let answer = self.adopt(cluster, owner, tools).await;
         if answer["ok"] == true {
             self.cluster_started();
             Ok(())
@@ -549,7 +591,7 @@ impl<H: Host> ClusterMachine<H> {
 
     /// Makes a cluster that wasn't in the machine before this call; a failure deletes only
     /// what this call made.
-    async fn create_cluster(&self, cluster: &str, tools: &kind::Tools) -> Value {
+    async fn create_cluster(&self, cluster: &str, owner: &OwnerKey, tools: &kind::Tools) -> Value {
         let (kubeconfig, config) = (self.kubeconfig(cluster), self.kube_dir.join(format!("{cluster}.kind.yaml")));
         if let Err(error) = tokio::fs::create_dir_all(&self.kube_dir).await.and(tokio::fs::write(&config, kind_config()).await) {
             return json!({"ok": false, "error": format!("could not write the cluster config: {error}")});
@@ -570,6 +612,7 @@ impl<H: Host> ClusterMachine<H> {
             let _ = tokio::fs::remove_file(&config).await;
             return json!({"ok": false, "error": error});
         }
+        self.keep_owner(cluster, owner).await;
         Self::started_answer(cluster)
     }
 
@@ -696,6 +739,7 @@ impl<H: Host> ClusterMachine<H> {
         }
         let _ = tokio::fs::remove_file(&kubeconfig).await;
         let _ = tokio::fs::remove_file(self.kube_dir.join(format!("{cluster}.kind.yaml"))).await;
+        let _ = tokio::fs::remove_file(self.owner_file(&cluster)).await;
         if self.registry().remove(&cluster).is_some() {
             self.cluster_stopped();
         }
@@ -1414,6 +1458,25 @@ mod tests {
         let fresh = ClusterMachine::with_dir(fake.clone(), dir.clone());
         assert_eq!(fresh.command(&owner("box-1"), "kubectl get pods", &sandbox).await["error"], NO_CLUSTER);
         assert!(!fresh.kubeconfig(&cluster_name(&owner("box-1"))).exists());
+    }
+
+    #[tokio::test]
+    async fn after_a_restart_the_cluster_is_listed_for_its_chat_without_touching_the_machine() {
+        let (fake, dir) = (Arc::new(Fake::default()), scratch());
+        ClusterMachine::with_dir(fake.clone(), dir.clone()).start_cluster(&owner("box-1")).await;
+        let (calls, touched) = (fake.calls.lock().unwrap().len(), fake.touched());
+        // Ducky restarts: nothing in memory, the cluster still in the machine.
+        let after = ClusterMachine::with_dir(fake.clone(), dir.clone());
+        assert_eq!(after.clusters(), [(cluster_name(&owner("box-1")), owner("box-1"), false)], "listed for its chat, not running until used");
+        assert_eq!((fake.calls.lock().unwrap().len(), fake.touched()), (calls, touched), "listing starts, runs and creates nothing");
+        // A record whose name isn't its owner's cluster name was not made for that owner.
+        std::fs::write(dir.join("ducky-x-00000000.owner.json"), r#"{"chat":"b852d893-a587-4e26","sandbox":"box-1"}"#).unwrap();
+        assert_eq!(after.clusters().len(), 1);
+        // Used again: adopted and listed once, running; stopped: no longer listed.
+        assert_eq!(after.start_cluster(&owner("box-1")).await["adopted"], true);
+        assert_eq!(after.clusters(), [(cluster_name(&owner("box-1")), owner("box-1"), true)]);
+        assert_eq!(after.stop_cluster(&owner("box-1"), Ok(0)).await["ok"], true);
+        assert!(after.clusters().is_empty(), "{:?}", after.clusters());
     }
 
     #[tokio::test]

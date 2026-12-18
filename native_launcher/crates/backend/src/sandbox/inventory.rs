@@ -213,6 +213,16 @@ pub fn services_changed() {
     }
 }
 
+/// A cluster came up, was adopted or was deleted: its rows are listed again now (the cluster
+/// rows are the registry's, so nothing in the engine is asked), else on the next tick.
+pub fn clusters_changed() {
+    if let Some(inv) = SHARED.get() {
+        if inv.refresh("cluster").is_none() {
+            inv.invalidate(Some("cluster"));
+        }
+    }
+}
+
 fn relist_services(inv: &Inventory) {
     if inv.refresh("service").is_none() {
         inv.invalidate(Some("service"));

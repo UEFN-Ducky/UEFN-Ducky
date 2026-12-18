@@ -559,6 +559,7 @@ pub const CLUSTER_FIX: &str = "Ducky's test cluster didn't start: restart Ducky'
 pub const CLUSTER_MEMORY_FIX: &str = "Ducky's test cluster didn't start: close some programs (it needs 4 GB of memory), then check again.";
 pub const CLUSTER_SEES_PC_FIX: &str = "Ducky's test cluster could read this PC's files: update Ducky, then check again.";
 pub const CLUSTER_WSL_FIX: &str = "A real cluster needs a newer WSL: press Update WSL in the Sandbox tab, then check again.";
+pub const CLUSTER_FULL_FIX: &str = "Two clusters are already running: stop one with sandbox_k8s_stop or on the Sandbox tab's Clusters page, then check again.";
 
 /// The fix for a cluster that didn't start, by what it said: memory only when memory is why.
 fn cluster_start_fix(error: &str) -> &'static str {
@@ -566,6 +567,8 @@ fn cluster_start_fix(error: &str) -> &'static str {
         CLUSTER_WSL_FIX
     } else if error.contains("can still see the PC's drives") {
         CLUSTER_SEES_PC_FIX
+    } else if error.contains("clusters are already running") {
+        CLUSTER_FULL_FIX
     } else if error.contains("memory") {
         CLUSTER_MEMORY_FIX
     } else {
@@ -960,6 +963,9 @@ mod tests {
         let drives = "A real cluster isn't available on this PC: the cluster machine uefn-ducky-1a2b-k8s can still see the PC's drives. Use sandbox_kube_apply.";
         assert_eq!(cluster_start_fix(drives), CLUSTER_SEES_PC_FIX);
         assert_eq!(cluster_start_fix(crate::sandbox::vm::cluster::SMALL_PC), CLUSTER_MEMORY_FIX);
+        let full = "2 clusters are already running (ducky-a-1, ducky-b-2). Stop one with sandbox_k8s_stop first.";
+        assert_eq!(cluster_start_fix(full), CLUSTER_FULL_FIX);
+        assert!(CLUSTER_FULL_FIX.contains("sandbox_k8s_stop") && CLUSTER_FULL_FIX.contains("Clusters page") && !CLUSTER_FULL_FIX.contains("restart"));
     }
 
     #[test]
