@@ -204,6 +204,21 @@ pub fn image_ran_by(image: &str, conv: &str) {
     }
 }
 
+/// An agent call changed the engine's containers outside the tab's own actions (a Kubernetes
+/// file played or taken down): list them again now, else on the next tick. Without it the
+/// rows kept a deleted pod as running until the timer came round.
+pub fn services_changed() {
+    if let Some(inv) = SHARED.get() {
+        relist_services(inv);
+    }
+}
+
+fn relist_services(inv: &Inventory) {
+    if inv.refresh("service").is_none() {
+        inv.invalidate(Some("service"));
+    }
+}
+
 /// Every name of an image row (`detail.names` from `parse_images`), else its one `name`.
 pub fn image_names(row: &Row) -> Vec<String> {
     let detail: serde_json::Value = serde_json::from_str(&row.detail).unwrap_or_default();
@@ -864,6 +879,15 @@ pub(crate) mod tests {
         let inv = Inventory::new(probe.clone(), KINDS, clock);
         inv.set_pace(None); // these tests drive `tick` themselves
         (inv, probe, t)
+    }
+
+    #[test]
+    fn a_pod_taken_down_leaves_the_rows_at_once() {
+        let (inv, probe, _) = setup(EngineState::Ready, 2);
+        assert_eq!(inv.refresh("service").unwrap().rows.len(), 2);
+        probe.rows.lock().unwrap().pop();
+        relist_services(&inv);
+        assert_eq!(inv.snapshot("service").unwrap().rows.len(), 1, "no wait for the next tick");
     }
 
     #[test]

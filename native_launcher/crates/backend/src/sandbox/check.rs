@@ -557,6 +557,12 @@ pub const KUBE_FIX: &str =
     "Ducky's Linux VM couldn't play a Kubernetes file: restart it from the Sandbox tab, then check again.";
 pub const CLUSTER_FIX: &str = "Ducky's test cluster didn't start: close some programs (it needs 4 GB of memory), then check again.";
 pub const CLUSTER_SEES_PC_FIX: &str = "Ducky's test cluster could read this PC's files: update Ducky, then check again.";
+pub const CLUSTER_WSL_FIX: &str = "A real cluster needs a newer WSL: press Update WSL in the Sandbox tab, then check again.";
+
+/// The fix for a cluster that didn't start, by what it said: an old WSL is no memory problem.
+fn cluster_start_fix(error: &str) -> &'static str {
+    if error.contains("needs WSL") || error.contains("WSL isn't ready") { CLUSTER_WSL_FIX } else { CLUSTER_FIX }
+}
 
 fn check_owner(ctx: &Ctx) -> super::vm::OwnerKey {
     let name = ctx.sandbox.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -697,7 +703,8 @@ fn cluster_step(ctx: &Ctx) -> Result<String, Failed> {
         let pod = format!("{CHECK_PREFIX}pod");
         let started = machine.start_cluster(&owner).await;
         let result = if started["ok"] != true {
-            Err(Failed::new(started["error"].as_str().unwrap_or("the cluster didn't start").to_string(), CLUSTER_FIX))
+            let error = started["error"].as_str().unwrap_or("the cluster didn't start");
+            Err(Failed::new(error.to_string(), cluster_start_fix(error)))
         } else {
             // ponytail: the line is split on spaces; a canary path with a space can't be read and passes.
             let run = machine
@@ -931,6 +938,15 @@ mod tests {
         assert_eq!(Mode::Cluster.ids().last(), Some(&"cluster"));
         assert_eq!(Mode::parse(Some("FULL")), Mode::Full);
         assert_eq!(Mode::parse(None), Mode::Quick);
+    }
+
+    #[test]
+    fn an_old_wsl_cluster_says_update_wsl_not_free_memory() {
+        let old = "A real cluster needs WSL 2.7.5 or later (this PC has 2.5.7). Update WSL in the Sandbox tab, or use sandbox_kube_apply.";
+        assert_eq!(cluster_start_fix(old), CLUSTER_WSL_FIX);
+        assert!(CLUSTER_WSL_FIX.contains("Update WSL") && !CLUSTER_WSL_FIX.contains("memory"));
+        assert_eq!(cluster_start_fix("A real cluster isn't available on this PC: WSL isn't ready"), CLUSTER_WSL_FIX);
+        assert_eq!(cluster_start_fix("the cluster didn't start"), CLUSTER_FIX);
     }
 
     #[test]

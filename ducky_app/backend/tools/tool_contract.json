@@ -6119,7 +6119,7 @@
   }
  },
  "sandbox_image_build": {
-  "description": "Build an image from a folder in this chat's sandbox in Ducky's Linux VM, with no network\nbeyond the base image pull. tag: lowercase name and optional :version; dockerfile defaults\nto the context's Dockerfile; timeout_s at most 6 hours (default 30 minutes).\nAsks first unless the chat allows sandbox commands.\nRefuses a context or dockerfile outside this chat's sandbox.",
+  "description": "Build an image from a folder in this chat's sandbox in Ducky's Linux VM, with no network\nbeyond the base image pull. tag: lowercase name and optional :version; dockerfile defaults\nto the context's Dockerfile; timeout_s at most 6 hours (default 30 minutes).\nAsks first unless the chat allows sandbox commands.\nRefuses a context or dockerfile outside this chat's sandbox.\ncontext and dockerfile: paths from the sandbox folder, like work/api.",
   "input": {
    "properties": {
     "context": {
@@ -6336,7 +6336,7 @@
   }
  },
  "sandbox_kube_apply": {
-  "description": "Run a Kubernetes file from this sandbox with podman kube play (Pod, Deployment,\nConfigMap, Secret, PersistentVolumeClaim); host ports open on 127.0.0.1 only. Not a\ncluster: one copy of each pod, no Service load balancing, no Ingress. For a real cluster\nuse sandbox_k8s_start. Asks first unless the chat allows sandbox commands. Checked first:\nhost network, PID, IPC, privileged, added capabilities and host folders outside the sandbox are refused.",
+  "description": "Run a Kubernetes file from this sandbox with podman kube play (Pod, Deployment,\nConfigMap, Secret, PersistentVolumeClaim); host ports open on 127.0.0.1 only. Not a\ncluster: one copy of each pod, no Service load balancing, no Ingress. For a real cluster\nuse sandbox_k8s_start. Asks first unless the chat allows sandbox commands. Checked first:\nhost network, PID, IPC, privileged, added capabilities and host folders outside the sandbox are refused.\nfile: a path from the sandbox folder, like work/k8s/web.yaml.",
   "input": {
    "properties": {
     "file": {
@@ -6357,7 +6357,7 @@
   }
  },
  "sandbox_kube_delete": {
-  "description": "Stop and remove what sandbox_kube_apply started from this file.\nRefuses a file outside this chat's sandbox; persistent volume claims are kept.",
+  "description": "Stop and remove what sandbox_kube_apply started from this file.\nRefuses a file outside this chat's sandbox; persistent volume claims are kept.\nfile: a path from the sandbox folder, like work/k8s/web.yaml.",
   "input": {
    "properties": {
     "file": {
@@ -6872,7 +6872,7 @@
   }
  },
  "sandbox_stack_up": {
-  "description": "Start a compose stack from a file in this chat's sandbox, on its own network. Leave\nrevision empty to check the file: the answer gives a revision and what would start; pass\nit back to start the stack. At most 4 stacks per chat.\nRefuses a file outside this chat's sandbox, a fifth stack, and Ask and Plan mode.",
+  "description": "Start a compose stack from a file in this chat's sandbox, on its own network. Leave\nrevision empty to check the file: the answer gives a revision and what would start; pass\nit back to start the stack. At most 4 stacks per chat.\nRefuses a file outside this chat's sandbox, a fifth stack, and Ask and Plan mode.\nfile: a path from the sandbox folder, like work/compose.yaml.",
   "input": {
    "properties": {
     "file": {

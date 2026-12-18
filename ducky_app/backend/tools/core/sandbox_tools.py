@@ -371,7 +371,8 @@ def sandbox_stack_up(file: str, name: str, revision: str = "", pretty: bool = Fa
     """Start a compose stack from a file in this chat's sandbox, on its own network. Leave
     revision empty to check the file: the answer gives a revision and what would start; pass
     it back to start the stack. At most 4 stacks per chat.
-    Refuses a file outside this chat's sandbox, a fifth stack, and Ask and Plan mode."""
+    Refuses a file outside this chat's sandbox, a fifth stack, and Ask and Plan mode.
+    file: a path from the sandbox folder, like work/compose.yaml."""
     return _change(f"Start the stack {name} from {file}", f"Revision: {revision}" if revision else "Checks the file first.",
                    "stack_up", pretty, file=file, name=name, revision=revision)
 
@@ -399,7 +400,8 @@ def sandbox_image_build(context: str, tag: str, dockerfile: str = "", timeout_s:
     beyond the base image pull. tag: lowercase name and optional :version; dockerfile defaults
     to the context's Dockerfile; timeout_s at most 6 hours (default 30 minutes).
     Asks first unless the chat allows sandbox commands.
-    Refuses a context or dockerfile outside this chat's sandbox."""
+    Refuses a context or dockerfile outside this chat's sandbox.
+    context and dockerfile: paths from the sandbox folder, like work/api."""
     return _change(f"Build the image {tag}", f"From {context}", "image_build", pretty, context=context, tag=tag,
                    dockerfile=dockerfile, timeout_s=float(timeout_s or 1800), no_cache=bool(no_cache))
 
@@ -410,14 +412,16 @@ def sandbox_kube_apply(file: str, pretty: bool = False) -> str:
     ConfigMap, Secret, PersistentVolumeClaim); host ports open on 127.0.0.1 only. Not a
     cluster: one copy of each pod, no Service load balancing, no Ingress. For a real cluster
     use sandbox_k8s_start. Asks first unless the chat allows sandbox commands. Checked first:
-    host network, PID, IPC, privileged, added capabilities and host folders outside the sandbox are refused."""
+    host network, PID, IPC, privileged, added capabilities and host folders outside the sandbox are refused.
+    file: a path from the sandbox folder, like work/k8s/web.yaml."""
     return _change(f"Run the Kubernetes file {file}", file, "kube_apply", pretty, file=file)
 
 
 @mcp.tool()
 def sandbox_kube_delete(file: str, pretty: bool = False) -> str:
     """Stop and remove what sandbox_kube_apply started from this file.
-    Refuses a file outside this chat's sandbox; persistent volume claims are kept."""
+    Refuses a file outside this chat's sandbox; persistent volume claims are kept.
+    file: a path from the sandbox folder, like work/k8s/web.yaml."""
     return _change(f"Stop what the Kubernetes file {file} started", file, "kube_delete", pretty, file=file)
 
 

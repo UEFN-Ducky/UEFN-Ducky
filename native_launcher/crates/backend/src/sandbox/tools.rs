@@ -903,11 +903,14 @@ async fn kube(args: Value, who: Value, apply: bool) -> Value {
     let out = tokio::task::spawn_blocking(move || {
         let engine = super::vm::production().ok_or_else(|| builds::NO_VM.to_string())?;
         let (owner, runtime) = (agent_actions::owner(&me), kube_play::runtime_dir());
-        if apply {
+        let done = if apply {
             kube_play::sandbox_kube_apply(&*engine, &owner, &sandbox, &runtime, &file, &kube_play::port_answers)
         } else {
             kube_play::sandbox_kube_delete(&*engine, &owner, &sandbox, &runtime, &file)
-        }
+        };
+        // The tab's rows show the pods that came or went now, not on the next tick.
+        super::inventory::services_changed();
+        done
     })
     .await;
     reply(&args, &finished(out))
