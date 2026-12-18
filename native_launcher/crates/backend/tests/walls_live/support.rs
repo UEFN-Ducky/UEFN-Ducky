@@ -50,7 +50,23 @@ fn unique(prefix: &str) -> String {
 
 /// The folder every data root lives in. `WALLS_LIVE_BASE` moves it (CI scratch disks).
 pub fn base_dir() -> PathBuf {
-    std::env::var_os("WALLS_LIVE_BASE").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| std::env::temp_dir().join("ducky-walls-live"))
+    let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    pick_base(var("WALLS_LIVE_BASE"), var("RUNNER_TEMP"), cfg!(all(windows, target_arch = "aarch64")), std::env::temp_dir())
+}
+
+/// [`base_dir`] from its inputs. On a Windows ARM64 runner the default is `RUNNER_TEMP`
+/// (`D:\a\_temp`), outside the profile: there `%TEMP%` is `C:\Users\RUNNER~1\…`, the walls
+/// deny the profile by its full name, and llvm-mingw's clang resolves its own folder to that
+/// full name before starting `ld.lld`, so a tools folder under the profile answered
+/// "ld.lld: Permission denied". The product keeps tools in `%ProgramData%`, outside it.
+// ponytail: ARM64 only (the one runner whose Rust links through llvm-mingw); every Windows
+// runner if another tool resolves its own folder.
+pub fn pick_base(given: Option<PathBuf>, runner_temp: Option<PathBuf>, windows_arm64: bool, temp: PathBuf) -> PathBuf {
+    let absolute = |p: &PathBuf| p.is_absolute();
+    given
+        .filter(absolute)
+        .or_else(|| runner_temp.filter(absolute).filter(|_| windows_arm64).map(|t| t.join("ducky-walls-live")))
+        .unwrap_or_else(|| temp.join("ducky-walls-live"))
 }
 
 /// One fixture's own folder. Dropping it removes it.
