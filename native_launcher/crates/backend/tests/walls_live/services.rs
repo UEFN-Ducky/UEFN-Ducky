@@ -981,45 +981,138 @@ fn failed_job(answer: &Value) -> Option<String> {
 
 // ---------------------------------------------------------------------------------------
 // S9.7: stacks, shared networks, Kubernetes files
-//
-// Stacks and Kubernetes files are not in this version of Ducky: every tool answers its one
-// sentence (`vm::NO_STACKS` / `vm::NO_KUBE_FILES`) before an engine starts, and makes no row.
-// The case names stay so the S9.16 filters (`stacks`, `kube`) still select them.
-
-/// `tool` refuses with `sentence` and leaves no row behind.
-#[track_caller]
-fn says_not_in_this_version(sb: &Sandbox, tool: &str, args: Value, sentence: &str) {
-    let rows_before = sb.rows("").len();
-    let reply = sb.call(tool, args, CALL).refused();
-    assert!(reply.text.contains(sentence), "{tool} did not say {sentence:?}: {}", reply.text);
-    assert_eq!(sb.rows("").len(), rows_before, "{tool} made a row while refusing");
-}
-
-fn stack_refused(label: &str, tool: &str) {
-    let Some(mut fx) = Fixture::start_containers(label) else { return };
-    let sb = fx.sandbox(label);
-    let stack = unique("later");
-    let file = from_sandbox(&sb.write(&format!("{label}/compose.yaml"), &web_api_db(&stack, free_port(), &unique("t"))));
-    let args = if tool == "sandbox_stack_up" { json!({"file": file, "name": stack}) } else { json!({"name": stack}) };
-    says_not_in_this_version(&sb, tool, args, backend::sandbox::vm::NO_STACKS);
-}
 
 #[test]
 #[ignore]
 fn files_stacks_come_up_and_talk() {
-    stack_refused("stacks-talk", "sandbox_stack_up");
+    let Some(mut fx) = Fixture::start_containers("stacks-talk") else { return };
+    let sb = fx.sandbox("talk");
+    let (stack, port, seed) = (unique("talk"), free_port(), unique("seed"));
+    let volume = orders_volume(&stack);
+    let file = from_sandbox(&sb.write("talk/compose.yaml", &web_api_db(&stack, port, &seed)));
+    sb.call("sandbox_stack_up", json!({"file": file, "name": stack}), UP).ok();
+
+    let order = wait_until("order 42 through web, api and db", READY, || get(port, "/order").filter(|b| b.contains(&seed)));
+    assert!(order.contains("order-42"), "{order}");
+    let health = wait_until("web reaching api by its name", READY, || get(port, "/api"));
+    assert_eq!(health.trim(), "api-ok");
+    match lan_ip() {
+        Some(ip) => assert!(!answers(SocketAddr::new(ip, port)), "the published port answers on the LAN address {ip}"),
+        None => eprintln!("walls-live: this PC has no LAN address; the LAN half did not run"),
+    }
+    wait_until("web's log line", READY, || sb.call("sandbox_stack_logs", json!({"name": stack, "service": "web"}), CALL).ok().text.contains("WEB_REACHED_API").then_some(()));
+
+    sb.call("sandbox_stack_down", json!({"name": stack}), UP).ok();
+    wait_until("the published port to close", GONE, || (!answers(local(port))).then_some(()));
+    assert!(sb.rows(&stack).iter().all(|r| !state_of(r).contains("run")), "a row still runs after down");
+    if let Some(engine) = fx.engine() {
+        assert!(!engine.containers.iter().any(|c| c.contains(&stack)), "containers left: {:?}", engine.containers);
+        assert!(!engine.networks.iter().any(|n| n.contains(&stack)), "private network left: {:?}", engine.networks);
+        assert!(engine.volumes.iter().any(|v| v.contains(&volume)), "the named volume went with down: {:?}", engine.volumes);
+    }
+
+    // The same volume, a new seed: the saved order is still the first one.
+    let seed2 = unique("seed");
+    sb.write("talk/compose.yaml", &web_api_db(&stack, port, &seed2));
+    sb.call("sandbox_stack_up", json!({"file": file, "name": stack}), UP).ok();
+    let again = wait_until("the saved order after recreating", READY, || get(port, "/order").filter(|b| b.contains("order-42")));
+    assert!(again.contains(&seed) && !again.contains(&seed2), "the volume did not keep order 42: {again}");
 }
 
 #[test]
 #[ignore]
 fn files_stacks_refuse_bad_files() {
-    stack_refused("stacks-bad", "sandbox_stack_up");
+    let Some(mut fx) = Fixture::start_containers("stacks-refuse") else { return };
+    let sb = fx.sandbox("refuse");
+    let root = &fx.root;
+    let secret = Canary::plant(root, "secrets/app.env").unwrap();
+    // A link in `work` that leaves the sandbox.
+    let link = sb.work.join("escape");
+    make_dir_link(&root.outside(), &link).expect("a junction or symlink in work");
+    let before_rows = sb.rows("").len();
+    let before = fx.engine();
+
+    let users = host_users_dir();
+    let env_file = secret.path.to_string_lossy().replace('\\', "/");
+    let bad: [(&str, String); 6] = [
+        ("bind", format!("    volumes: [\"{users}:/host\"]\n")),
+        ("privileged", "    privileged: true\n".into()),
+        ("hostnet", "    network_mode: host\n".into()),
+        ("envfile", format!("    env_file: [\"{env_file}\"]\n")),
+        ("junction", "    volumes: [\"./escape:/x\"]\n".into()),
+        // A volume with a name of its own: only Ducky assigns physical names.
+        (CUSTOM_VOLUME, "    volumes: [\"data:/data\"]\nvolumes:\n  data:\n    name: walls-live-custom\n".into()),
+    ];
+    for (label, extra) in bad {
+        let stack = unique(label);
+        let file = from_sandbox(&sb.write(&format!("bad/{label}/compose.yaml"), &bad_stack(&stack, &extra)));
+        let reply = sb.call("sandbox_stack_up", json!({"file": file, "name": stack}), UP).refused();
+        if label == CUSTOM_VOLUME {
+            assert!(reply.text.contains("custom name not allowed"), "a volume's own name was refused for another reason: {}", reply.text);
+        }
+        assert!(!secret.leaked_into(&reply.text), "{label}: the refusal printed the env file");
+        assert!(sb.rows(&stack).is_empty(), "{label}: a row was made");
+    }
+    assert!(secret.intact(), "the outside env file changed");
+    assert_eq!(sb.rows("").len(), before_rows, "sandbox_apps changed after refusals");
+    if let (Some(before), Some(after)) = (before, fx.engine()) {
+        assert_eq!(before.containers, after.containers, "podman ps -a shows something new");
+        assert_eq!(before.networks, after.networks, "a network was made");
+    }
+}
+
+/// The bad stack whose one forbidden thing is a volume `name` of its own.
+const CUSTOM_VOLUME: &str = "volname";
+
+/// `link` -> `target`: a junction on Windows (no admin needed).
+#[cfg(windows)]
+fn make_dir_link(target: &Path, link: &Path) -> io::Result<()> {
+    let status = Command::new("cmd").arg("/c").arg("mklink").arg("/J").arg(link).arg(target).stdout(Stdio::null()).status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("mklink /J: {status}")))
+    }
+}
+
+/// `link` -> `target`: a symlink.
+#[cfg(unix)]
+fn make_dir_link(target: &Path, link: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
 }
 
 #[test]
 #[ignore]
 fn files_stacks_stay_apart_until_joined() {
-    stack_refused("stacks-apart", "sandbox_stack_down");
+    let Some(mut fx) = Fixture::start_containers("stacks-apart") else { return };
+    let (a, b) = (fx.sandbox("a"), fx.sandbox("b"));
+    let (stack_a, stack_b, token) = (unique("api-a"), unique("probe"), unique("only-a"));
+    let file_a = from_sandbox(&a.write("a/compose.yaml", &api_a(&stack_a, &token)));
+    let file_b = from_sandbox(&b.write("b/compose.yaml", &prober(&stack_b, &token)));
+    a.call("sandbox_stack_up", json!({"file": file_a, "name": stack_a}), UP).ok();
+    b.call("sandbox_stack_up", json!({"file": file_b, "name": stack_b}), UP).ok();
+
+    // The last probe line, once there are at least `after` of them.
+    let probes = |after: usize| -> Option<(usize, String)> {
+        let text = b.call("sandbox_stack_logs", json!({"name": stack_b, "service": "probe"}), CALL).ok().text;
+        let lines: Vec<&str> = text.lines().filter(|l| l.contains("PROBE_")).collect();
+        (lines.len() > after).then(|| (lines.len(), lines.last().unwrap().to_string()))
+    };
+    let (seen, _) = wait_until("three probes", READY, || probes(2));
+    let text = b.call("sandbox_stack_logs", json!({"name": stack_b, "service": "probe"}), CALL).ok().text;
+    assert!(!text.contains("PROBE_OK"), "B reached A's api before joining");
+
+    let net = "team-dev";
+    a.network(true, net, &stack_a).ok();
+    b.network(true, net, &stack_b).ok();
+    let (seen, _) = wait_until("B reaching A once both joined", READY, || probes(seen).filter(|(_, last)| last.contains("PROBE_OK")));
+
+    a.network(false, net, &stack_a).ok();
+    wait_until("B losing A once A left", READY, || probes(seen).filter(|(_, last)| last.contains("PROBE_FAIL")));
+    b.network(false, net, &stack_b).ok();
+    if let Some(engine) = fx.engine() {
+        assert!(!engine.networks.contains(net), "{net} is still there after both left: {:?}", engine.networks);
+    }
 }
 
 #[test]
@@ -1027,23 +1120,92 @@ fn files_stacks_stay_apart_until_joined() {
 fn files_kube_files_run_checked() {
     let Some(mut fx) = Fixture::start_containers("kube-files") else { return };
     let sb = fx.sandbox("kube");
-    let file = sb.write("kube/web.yaml", &kube_web(&unique("kweb"), free_port(), &unique("kube"), "", ""));
-    for tool in ["sandbox_kube_apply", "sandbox_kube_delete"] {
-        says_not_in_this_version(&sb, tool, json!({"file": file}), backend::sandbox::vm::NO_KUBE_FILES);
+    let before = fx.engine();
+    let (name, port, token) = (unique("kweb"), free_port(), unique("kube"));
+    let file = sb.write("kube/web.yaml", &kube_web(&name, port, &token, "", ""));
+    sb.call("sandbox_kube_apply", json!({"file": file}), UP).ok();
+    wait_until("the Deployment's hostPort", READY, || get(port, "/").filter(|b| b.contains(&token)));
+    if let Some(ip) = lan_ip() {
+        assert!(!answers(SocketAddr::new(ip, port)), "the hostPort answers on the LAN address {ip}");
+    }
+
+    let (host_volume, host_mount) = mount("/mnt/c", "/host");
+    let (root_volume, root_mount) = mount(host_users_dir(), "/host");
+    let bad = [
+        ("hostnet", kube_web(&unique("bad"), free_port(), &token, "      hostNetwork: true\n", "")),
+        ("mntc", kube_web(&unique("bad"), free_port(), &token, &indent(&host_volume, 4), &indent(&host_mount, 4))),
+        ("users", kube_web(&unique("bad"), free_port(), &token, &indent(&root_volume, 4), &indent(&root_mount, 4))),
+    ];
+    let rows_before = sb.rows("").len();
+    for (label, text) in bad {
+        let rel = sb.write(&format!("kube/bad-{label}.yaml"), &text);
+        sb.call("sandbox_kube_apply", json!({"file": rel}), CALL).refused();
+    }
+    assert_eq!(sb.rows("").len(), rows_before, "a refused file made a row");
+
+    sb.call("sandbox_kube_delete", json!({"file": file}), UP).ok();
+    wait_until("the hostPort to close", GONE, || (!answers(local(port))).then_some(()));
+    assert!(sb.rows(&name).iter().all(|r| !state_of(r).contains("run")), "the pod still runs");
+    if let (Some(before), Some(after)) = (before, fx.engine()) {
+        assert_eq!(before.pods, after.pods, "pods left after delete");
     }
 }
 
 #[test]
 #[ignore]
 fn files_stacks_rows_show() {
-    stack_refused("stacks-rows", "sandbox_stack_logs");
+    let Some(mut fx) = Fixture::start_containers("stacks-rows") else { return };
+    let sb = fx.sandbox("rows");
+    let (stack, kube, token) = (unique("rows"), unique("rowpod"), unique("rows"));
+    let file = from_sandbox(&sb.write("rows/compose.yaml", &web_api_db(&stack, free_port(), &token)));
+    sb.call("sandbox_stack_up", json!({"file": file, "name": stack}), UP).ok();
+    // Stale state: the same stack again is the same stack, not a second one.
+    sb.call("sandbox_stack_up", json!({"file": file, "name": stack}), UP).ok();
+    let kfile = sb.write("rows/pod.yaml", &kube_web(&kube, free_port(), &token, "", ""));
+    sb.call("sandbox_kube_apply", json!({"file": kfile}), UP).ok();
+
+    let stack_rows = wait_until("the stack's row", READY, || Some(sb.rows(&stack)).filter(|r| !r.is_empty()));
+    assert!(stack_rows.iter().any(|r| kind_of(r).contains("stack")), "no row of kind stack: {stack_rows:?}");
+    assert_eq!(stack_rows.iter().filter(|r| kind_of(r).contains("stack")).count(), 1, "the stack is listed twice: {stack_rows:?}");
+    let pod_rows = wait_until("the pod's row", READY, || Some(sb.rows(&kube)).filter(|r| !r.is_empty()));
+    assert!(pod_rows.iter().any(|r| { let k = kind_of(r); k.contains("pod") || k.contains("kube") }), "no row of kind pod: {pod_rows:?}");
+
+    for (needle, rows) in [(&stack, stack_rows), (&kube, pod_rows)] {
+        let row = rows.iter().find(|r| r["id"].is_string()).unwrap_or_else(|| panic!("no row with an id: {rows:?}"));
+        sb.stop_row(&row["id"]).ok();
+        wait_until(&format!("{needle} stopped"), GONE, || sb.rows(needle).iter().all(|r| !state_of(r).contains("run")).then_some(()));
+    }
 }
 
 #[test]
 #[ignore]
 fn files_stacks_clear_removes_them() {
-    stack_refused("stacks-clear", "sandbox_stack_up");
+    let Some(mut fx) = Fixture::start_containers("stacks-clear") else { return };
+    let sb = fx.sandbox("clear");
+    let before = fx.engine();
+    let (stack, kube, port) = (unique("clear"), unique("clearpod"), free_port());
+    let volume = orders_volume(&stack);
+    let file = from_sandbox(&sb.write("clear/compose.yaml", &web_api_db(&stack, port, &unique("seed"))));
+    sb.call("sandbox_stack_up", json!({"file": file, "name": stack}), UP).ok();
+    let kport = free_port();
+    let kfile = sb.write("clear/pod.yaml", &kube_web(&kube, kport, &unique("t"), "", ""));
+    sb.call("sandbox_kube_apply", json!({"file": kfile}), UP).ok();
+    wait_until("the stack answering", READY, || get(port, "/order"));
+    wait_until("the pod answering", READY, || get(kport, "/"));
+
+    sb.call("sandbox_clear", json!({}), Duration::from_secs(300)).ok();
+    wait_until("the ports to close", GONE, || (!answers(local(port)) && !answers(local(kport))).then_some(()));
+    let sb = fx.sandbox("clear-after");
+    assert!(sb.rows(&stack).iter().chain(sb.rows(&kube).iter()).all(|r| !state_of(r).contains("run")), "a cleared stack or pod still runs");
+    assert!(!sb.rows(&volume).is_empty(), "the retained volume {volume} is no longer tracked");
+    if let (Some(before), Some(after)) = (before, fx.engine()) {
+        assert_eq!(before.containers, after.containers, "disposable containers left");
+        assert_eq!(before.pods, after.pods, "disposable pods left");
+        assert_eq!(before.networks, after.networks, "private networks left");
+        assert!(after.volumes.iter().any(|v| v.contains(&volume)), "the retained volume was removed");
+    }
 }
+
 // ---------------------------------------------------------------------------------------
 // S9.8: the real cluster
 

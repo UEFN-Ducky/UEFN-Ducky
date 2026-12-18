@@ -73,9 +73,6 @@ pub const REQUIRE_ENGINE: &str = "WALLS_LIVE_REQUIRE_VM";
 /// Python tool server, which a bare backend (CI) does not have (`server::DOWN`).
 pub const STATUS: Duration = Duration::from_secs(30);
 
-/// The product's sentence for a Compose stack in this version (`vm::NO_STACKS`).
-pub const STACKS_LEFT_OUT: &str = "Compose stacks are not in this version of Ducky";
-
 pub fn engine_required() -> bool {
     std::env::var_os(REQUIRE_ENGINE).is_some()
 }

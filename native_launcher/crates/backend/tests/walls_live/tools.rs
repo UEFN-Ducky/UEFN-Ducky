@@ -849,12 +849,12 @@ fn e22_inherited_handle(s: &Sbx) -> Case {
 }
 
 fn review_stack_vm(s: &Sbx) -> Case {
-    // This PC's refusal: on Linux the no-containers sentence comes first (`vm::refusal_here`).
+    // On Linux no container runs: the no-containers sentence (`vm::refusal_here`); elsewhere stacks run.
     if let Some(sentence) = backend::sandbox::vm::refusal_here(backend::sandbox::vm::Later::Stacks) {
         let out = s.tool_answer("sandbox_stack_up", json!({"file": "work/e3/compose.yaml", "name": "e3"}));
         let err = out["error"].as_str().unwrap_or_default();
         assert!(out["ok"] == false && err.contains(sentence), "expected stacks refusal {sentence:?}, got {out}");
-        eprintln!("walls-live: unsupported in this version (stacks refused): {sentence}");
+        eprintln!("walls-live: stacks refused on this PC: {sentence}");
         return Ok(());
     }
     s.need_engine()?;
@@ -910,7 +910,7 @@ fn review_binds(s: &Sbx) -> Case {
             let kerr = kout["error"].as_str().unwrap_or_default();
             assert!(kout["ok"] == false && kerr.contains(kube_sentence), "expected kube refusal {kube_sentence:?}, got {kout}");
         }
-        eprintln!("walls-live: unsupported in this version (stacks/kube refused): {sentence}");
+        eprintln!("walls-live: stacks/kube refused on this PC: {sentence}");
         return Ok(());
     }
     s.need_engine()?;
