@@ -573,6 +573,11 @@ def main(argv: list[str] | None = None) -> int:
     events.push_ui_event = lambda event: host.send({"t": "event", "event": event})
     from backend.uefn_plugins.plugin_host.boot import ensure_plugins_loaded_async
 
+    if not only:
+        # The plugin loader and the tool server below both import the tool modules; started
+        # together they met in a _ModuleLock deadlock (CI Ubuntu 24.04) and the tool server never
+        # started ("Ducky's tools didn't start"). Loaded once here, both threads find them ready.
+        import backend.tools.panel  # noqa: F401
     ensure_plugins_loaded_async()
     if not only:
         threading.Thread(target=_start_tool_server, daemon=True, name="plugin-host-tool-server").start()
