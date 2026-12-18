@@ -1033,17 +1033,11 @@ mod tests {
         let dir = root("owner");
         let ctx = ctx_in(&dir);
         let no_engine = super::super::vm::production().is_none();
-        // Stacks, Kubernetes files and the cluster are not in this version: they say so and pass.
-        for id in ["stack", "kube", "cluster"] {
-            if !cfg!(target_os = "linux") {
-                assert_eq!(production_probe(id, &ctx), Some(Ok(LATER_LINE.to_string())), "{id}");
-            }
-            assert_eq!(later_line(id), Some(Ok(LATER_LINE.to_string())));
-        }
-        for id in ["walls", "files", "local", "limits", "engine", "image", "cap"] {
+        // Every line is in this version: stacks, Kubernetes files and the cluster run their real step.
+        for id in ["walls", "files", "local", "limits", "engine", "image", "cap", "stack", "kube", "cluster"] {
             assert_eq!(later_line(id), None, "{id} is in this version");
         }
-        for id in ["nope", "image", "cap"] {
+        for id in ["nope", "image", "cap", "stack", "kube", "cluster"] {
             // On Linux the container lines have their own answer, engine or not.
             if id != "nope" && (!no_engine || cfg!(target_os = "linux")) {
                 continue;

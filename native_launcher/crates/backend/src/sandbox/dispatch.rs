@@ -340,11 +340,16 @@ mod tests {
         // A read: answered with no card (there is no window in tests, so a card would refuse).
         let out = super::super::call(&api, "os", &with_chat).await;
         assert_eq!(out["ok"], true, "{out}");
-        // Left out of this version: its one sentence, not `unknown sandbox call`.
+        // A stack tool reaches its handler, not `unknown sandbox call` (no window in tests: its
+        // card refuses; on Linux the no-containers sentence comes first).
         let mut stack = with_chat.clone();
         stack.insert("name".into(), json!("web"));
         let out = super::super::call(&api, "stack_down", &stack).await;
-        assert_eq!((&out["ok"], &out["error"]), (&json!(false), &json!(super::super::vm::refusal_here(super::super::vm::Later::Stacks))), "{out}");
+        let error = out["error"].as_str().unwrap_or_default();
+        assert!(!error.contains("unknown sandbox call") && !error.contains("not in this version"), "{out}");
+        if let Some(why) = super::super::vm::refusal_here(super::super::vm::Later::Stacks) {
+            assert_eq!(out["error"], why, "{out}");
+        }
     }
 
     #[test]

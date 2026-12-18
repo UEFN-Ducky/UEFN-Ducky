@@ -80,9 +80,10 @@ pub const NO_CONTAINERS_ON_LINUX: &str = "Containers are not available on Linux 
 /// Nothing the person can do on this PC.
 pub const NO_CONTAINERS_ON_LINUX_FIX: &str = "Nothing to set up on this PC: a later version of Ducky brings containers to Linux.";
 
-/// What this version of Ducky leaves out on every OS (the person's decision, Dec 14 2026):
-/// it ships the walls and running a command in an image. The code of these four stays; every
-/// entry point asks [`not_in_this_version`] first, before anything of Podman runs.
+/// Features one switch can leave out of a version. Every entry point asks [`refusal_here`]
+/// (or [`not_in_this_version`]) first, before anything of Podman runs. Since Dec 18 2026 only
+/// the box OS is left out; stacks, Kubernetes files and the cluster are in (but not on Linux,
+/// where no container runs: [`refusal_on`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Later {
     /// A sandbox that runs as a Linux box (`sandbox_os`, the tab's OS choice).
@@ -96,24 +97,24 @@ pub enum Later {
 }
 
 pub const NO_BOX_OS: &str = "Choosing a Linux OS for a sandbox is not in this version of Ducky. Run a command in an image instead: sandbox_run with image.";
+/// The sentences stacks and Kubernetes files answered while they were left out (Dec 14-18
+/// 2026). Nothing in the app answers them now; the live harness's refusal cases still name them.
+// ponytail: delete both once `tests/walls_live/services.rs` expects the real handlers.
 pub const NO_STACKS: &str = "Compose stacks are not in this version of Ducky. Run a command in an image instead: sandbox_run with image.";
 pub const NO_KUBE_FILES: &str = "Kubernetes files are not in this version of Ducky. Run a command in an image instead: sandbox_run with image.";
-pub const NO_CLUSTER: &str = "A Kubernetes cluster is not in this version of Ducky. Run a command in an image instead: sandbox_run with image.";
 /// A sandbox an earlier build set to a Linux box: refused with the way back, never run in a
 /// box and never on this PC without the person saying so.
 pub const SAVED_BOX_OS: &str = "Choosing a Linux OS for a sandbox is not in this version of Ducky, and this sandbox was set to one earlier. Nothing ran. Switch it back to this PC: sandbox_os with os=\"pc\", or the Sandbox tab.";
 
 pub const ALL_LATER: [Later; 4] = [Later::BoxOs, Later::Stacks, Later::KubeFiles, Later::Cluster];
 
-/// The one switch: `Some(sentence)` while this version leaves `what` out (all four today). A
-/// later version brings a feature back by answering `None` for it here.
+/// The one switch: `Some(sentence)` while this version leaves `what` out (the box OS today),
+/// `None` for what is in.
 pub fn not_in_this_version(what: Later) -> Option<&'static str> {
-    Some(match what {
-        Later::BoxOs => NO_BOX_OS,
-        Later::Stacks => NO_STACKS,
-        Later::KubeFiles => NO_KUBE_FILES,
-        Later::Cluster => NO_CLUSTER,
-    })
+    match what {
+        Later::BoxOs => Some(NO_BOX_OS),
+        Later::Stacks | Later::KubeFiles | Later::Cluster => None,
+    }
 }
 
 /// The refusal `os` answers for `what`: on Linux no container runs in this version, so every
@@ -1674,10 +1675,13 @@ mod tests {
     fn linux_refuses_every_container_feature_with_its_own_sentence_first() {
         for what in [Later::Stacks, Later::KubeFiles, Later::Cluster] {
             assert_eq!(refusal_on(Os::Linux, what), Some(NO_CONTAINERS_ON_LINUX), "{what:?}");
+            // In this version on Windows and macOS: nothing refuses, the handler runs.
+            assert_eq!(not_in_this_version(what), None, "{what:?}");
             for os in [Os::Windows, Os::MacOs] {
-                assert_eq!(refusal_on(os, what), not_in_this_version(what), "{os:?} {what:?}");
+                assert_eq!(refusal_on(os, what), None, "{os:?} {what:?}");
             }
         }
+        assert_eq!(ALL_LATER.into_iter().filter_map(not_in_this_version).collect::<Vec<_>>(), [NO_BOX_OS], "only the box OS is left out");
         // The OS choice is not a container job: its own sentence everywhere.
         for os in [Os::Linux, Os::Windows, Os::MacOs] {
             assert_eq!(refusal_on(os, Later::BoxOs), Some(NO_BOX_OS));

@@ -284,10 +284,10 @@ mod tests {
         for name in &listed {
             assert!(super::listing(name).is_some(), "{name} is not in tool_contract.json");
         }
-        // The list agents read is every one of them but the nine tools of what this version
-        // leaves out (`sandbox::tools::offered`): those stay in the table and the contract.
+        // The list agents read is every one of them: no tool's feature is left out of this
+        // version (`sandbox::tools::offered`; only the box OS is, and `sandbox_os` stays).
         let offered = listed.iter().filter(|name| crate::sandbox::tools::offered(name)).count();
-        assert_eq!(offered, listed.len() - 9);
+        assert_eq!(offered, listed.len());
         assert_eq!(super::catalog().len(), offered);
     }
 
