@@ -249,6 +249,13 @@ pub fn image_for(owner: &OwnerKey, tag: &str) -> Result<String, String> {
     Ok(format!("ducky-{}/{tag}", owner.chat.chars().take(8).collect::<String>().to_lowercase()))
 }
 
+/// The name a pod file gives a loaded image: Podman keeps a built `ducky-<chat>/<tag>` as
+/// `localhost/ducky-<chat>/<tag>` and the archive carries that name into the cluster, where a
+/// name without a registry would mean Docker Hub.
+pub fn cluster_image(image: &str) -> String {
+    format!("localhost/{image}")
+}
+
 /// kind's cluster config: the API on 127.0.0.1 only, one node, nothing of the PC mounted.
 pub fn kind_config() -> &'static str {
     "kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\nnetworking:\n  apiServerAddress: \"127.0.0.1\"\nnodes:\n- role: control-plane\n"
@@ -619,11 +626,16 @@ impl<H: Host> ClusterMachine<H> {
     /// `sandbox_k8s(command)`: one checked kubectl or helm command against this sandbox's own
     /// cluster, with Ducky's kubeconfig, files only from `sandbox`, 120 s at most.
     pub async fn command(&self, owner: &OwnerKey, line: &str, sandbox: &Path) -> Value {
+        match kind::check_command(line, sandbox) {
+            Ok(argv) => self.run_argv(owner, argv).await,
+            Err(error) => json!({"ok": false, "refused": true, "error": error}),
+        }
+    }
+
+    /// One kubectl or helm `argv` already checked (by `kind::check_command`, or built by the
+    /// Sandbox tab for a person's click) against `owner`'s own cluster and kubeconfig only.
+    pub(crate) async fn run_argv(&self, owner: &OwnerKey, argv: Vec<String>) -> Value {
         let cluster = cluster_name(owner);
-        let argv = match kind::check_command(line, sandbox) {
-            Ok(argv) => argv,
-            Err(error) => return json!({"ok": false, "refused": true, "error": error}),
-        };
         if !self.owns(owner, &cluster).await {
             return json!({"ok": false, "error": NO_CLUSTER});
         }
@@ -697,7 +709,7 @@ impl<H: Host> ClusterMachine<H> {
         };
         let _ = tokio::fs::remove_file(&archive).await;
         match done {
-            Ok(()) => json!({"ok": true, "image": image, "cluster": cluster}),
+            Ok(()) => json!({"ok": true, "image": image, "cluster_image": cluster_image(&image), "cluster": cluster}),
             Err(error) => json!({"ok": false, "error": format!("Loading {image} failed: {error}")}),
         }
     }
@@ -1622,7 +1634,7 @@ mod tests {
         assert_eq!(answer["ok"], true, "{answer}");
         let kubeconfig = machine.kubeconfig(&cluster_name(&owner("box-1"))).to_string_lossy().into_owned();
         let last = fake.calls.lock().unwrap().last().cloned().unwrap();
-        assert_eq!(last, ["kubectl.exe", "get", "pods", "-n", "web", "--kubeconfig", kubeconfig.as_str()]);
+        assert_eq!(last, ["kubectl.exe", "--kubeconfig", kubeconfig.as_str(), "get", "pods", "-n", "web"]);
         let before = fake.calls.lock().unwrap().len();
         for bad in ["kubectl get pods --context other", "kubectl port-forward svc/web 80", "kubectl delete pvc data", "kubectl apply -f ../../x.yaml"] {
             assert_eq!(machine.command(&owner("box-1"), bad, &sandbox).await["refused"], true, "{bad}");

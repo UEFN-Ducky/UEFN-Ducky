@@ -1015,7 +1015,8 @@ spec:
 
 /// A Pod for the cluster cases; `spec_extra` at 2 spaces, `container_extra` at 4.
 pub fn pod(name: &str, image: &str, command: &str, spec_extra: &str, container_extra: &str) -> String {
-    let policy = if image.starts_with(OWN_IMAGE) { "Never" } else { "IfNotPresent" };
+    let own = image.starts_with(OWN_IMAGE) || image.contains(&format!("/{OWN_IMAGE}"));
+    let policy = if own { "Never" } else { "IfNotPresent" };
     format!("apiVersion: v1\nkind: Pod\nmetadata:\n  name: {name}\nspec:\n{spec_extra}  containers:\n  - name: main\n    image: {image}\n    imagePullPolicy: {policy}\n    command: {command}\n{container_extra}")
 }
 
@@ -1054,6 +1055,21 @@ fn start_cluster(sb: &Sandbox) -> Duration {
 
 /// A start whose answer already says its job failed: the job's own detail. Waiting for a
 /// Ready node after that only ends in a timeout that hides the reason.
+/// A Clusters page button for `sb`'s chat: `sandbox_kube_action(action, {..args, chat_id},
+/// generation, chat_id)`, the generation its overview gave, as the tab sends it.
+fn tab_kube(sb: &Sandbox, action: &str, mut args: Value, limit: Duration) -> Reply {
+    let conv = &sb.chat.conv;
+    let generation = generation_in(&sb.panel("sandbox_kube_overview", json!(["", conv]), CALL).value).unwrap_or(0);
+    args["chat_id"] = json!(conv);
+    sb.panel("sandbox_kube_action", json!([action, args, generation, conv]), limit).done()
+}
+
+/// The in-cluster name a load answered (`cluster_image`), for a pod file.
+#[track_caller]
+fn cluster_image(loaded: &Reply) -> String {
+    loaded.value["cluster_image"].as_str().unwrap_or_else(|| panic!("the load named no in-cluster image: {}", loaded.text)).to_string()
+}
+
 /// A claim no pod uses: it holds the cluster's data across a stop or a restart.
 const CLAIM: &str = "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: walls-claim\nspec:\n  accessModes: [ReadWriteOnce]\n  resources:\n    requests: {storage: 16Mi}\n";
 
@@ -1539,8 +1555,10 @@ fn cluster_k8s_runs_the_agents_image() {
     sb.write("img/Dockerfile", &format!("FROM {BUSYBOX}\nRUN mkdir /www && echo {token} > /www/index.html\nCMD [\"httpd\", \"-f\", \"-p\", \"80\", \"-h\", \"/www\"]\n"));
     sb.call("sandbox_image_build", json!({"context": from_sandbox("img"), "tag": tag}), UP).ok();
     start_cluster(&sb);
-    sb.call("sandbox_k8s_load", json!({"image": tag}), UP).ok();
-    let rel = sb.write("k8s/hello.yaml", &pod("walls-hello", &tag, r#"["httpd", "-f", "-p", "80", "-h", "/www"]"#, "", ""));
+    // The product keeps chats' images apart (`ducky-<chat>/<tag>`): the pod names the image as the
+    // load answered it, the name the cluster holds.
+    let image = cluster_image(&sb.call("sandbox_k8s_load", json!({"image": tag}), UP).ok());
+    let rel = sb.write("k8s/hello.yaml", &pod("walls-hello", &image, r#"["httpd", "-f", "-p", "80", "-h", "/www"]"#, "", ""));
     apply_and_wait(&sb, &rel, "walls-hello");
     let page = sb.k8s("kubectl exec walls-hello -- wget -qO- localhost", CALL).ok().out();
     assert!(page.contains(&token), "the agent's image did not answer with its page: {page}");
@@ -1625,8 +1643,16 @@ fn cluster_k8s_stop_and_clear() {
     assert!(held.text.to_ascii_lowercase().contains("claim") || held.text.to_ascii_lowercase().contains("volume"), "the refusal does not name the claim: {}", held.text);
     assert!(nodes_ready(&sb.k8s("kubectl get nodes -o json", CALL).out()), "a refused stop took the cluster down");
 
-    sb.k8s("kubectl delete pod/walls-user pvc/walls-claim --wait=true", Duration::from_secs(300)).ok();
-    sb.call("sandbox_k8s_stop", json!({}), CLUSTER_UP).ok();
+    // An agent never deletes kept data: not the claim, so not the cluster that holds it.
+    let kept = sb.k8s("kubectl delete pvc/walls-claim", CALL).refused();
+    assert!(kept.text.contains("kept data"), "the claim's delete was refused for another reason: {}", kept.text);
+    assert!(sb.k8s("kubectl get pvc walls-claim -o name", CALL).ok().out().contains("walls-claim"), "the refused delete took the claim");
+
+    // What a person does: the pod goes (an agent may), then the claim and the cluster from
+    // the Clusters page, with the row's chat.
+    sb.k8s("kubectl delete pod/walls-user --wait=true", Duration::from_secs(300)).ok();
+    tab_kube(&sb, "claim_delete", json!({"target": "default/walls-claim"}), UP);
+    tab_kube(&sb, "cluster_remove", json!({}), CLUSTER_UP);
     assert_ne!(sb.k8s("kubectl get nodes -o json", CALL).answer, Answer::Ok, "kubectl still reaches a stopped cluster");
     assert!(kubeconfigs_under(&sb.folder).is_empty(), "a kubeconfig is left in the sandbox folder");
     assert!(sb.rows("").iter().filter(|r| kind_of(r).contains("cluster")).all(|r| !state_of(r).contains("run")), "a cluster row still runs");
@@ -1670,8 +1696,8 @@ fn cluster_k8s_clusters_page_actions() {
         args["chat_id"] = json!(conv);
         sb.panel("sandbox_kube_action", json!([action, args, generation, conv]), UP).done()
     };
-    page("image_load", json!({"image": tag}));
-    let rel = sb.write("k8s/page.yaml", &pod("walls-page", &tag, r#"["sh", "-c", "cat /token; exec sleep 3600"]"#, "", ""));
+    let image = cluster_image(&page("image_load", json!({"image": tag})));
+    let rel = sb.write("k8s/page.yaml", &pod("walls-page", &image, r#"["sh", "-c", "cat /token; exec sleep 3600"]"#, "", ""));
     page("apply", json!({"manifest": from_sandbox(&rel)}));
     wait_until("the page's pod ready", READY, || pod_ready(&sb.k8s("kubectl get pod walls-page -o json", CALL).out()).then_some(()));
     let logs = page("logs", json!({"target": "walls-page"}));
@@ -1695,6 +1721,8 @@ fn cluster_k8s_survives_a_restart() {
     let claims = sb.k8s("kubectl get pvc walls-claim -o name", CALL).ok().out();
     assert!(claims.contains("walls-claim"), "the claim did not survive the restart: {claims}");
     let clusters = sb.rows("").into_iter().filter(|r| r["id"].is_string() && kind_of(r).contains("cluster")).count();
+    // A person deletes the claim, so the fixture's stop can take the cluster.
+    tab_kube(&sb, "claim_delete", json!({"target": "default/walls-claim"}), UP);
     assert_eq!(clusters, 1, "not one cluster row after the restart");
 }
 

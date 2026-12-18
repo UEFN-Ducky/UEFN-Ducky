@@ -329,8 +329,10 @@ pub fn check_command(line: &str, sandbox: &Path) -> Result<Vec<String>, String> 
 
 /// The argv to run: the checked command with Ducky's kubeconfig added last.
 pub fn with_kubeconfig(mut argv: Vec<String>, kubeconfig: &Path) -> Vec<String> {
-    argv.push("--kubeconfig".into());
-    argv.push(kubeconfig.to_string_lossy().into_owned());
+    // Right after the tool, before the verb: kubectl and helm read global flags there, and at
+    // the end `kubectl exec pod -- sh` handed it to the pod's command, so kubectl itself read
+    // the PC's own ~/.kube/config (Docker Desktop's cluster).
+    argv.splice(1..1, ["--kubeconfig".to_string(), kubeconfig.to_string_lossy().into_owned()]);
     argv
 }
 
@@ -374,8 +376,29 @@ mod tests {
         assert_eq!(Path::new(&applied[3]), sandbox().join("k8s").join("app.yaml"), "made full: kubectl doesn't run in the sandbox");
         assert!(applied[4].starts_with("--filename=") && applied[4].ends_with("b.yaml") && applied[4].len() > "--filename=b.yaml".len());
         let argv = with_kubeconfig(check_command("kubectl get pods -n web", &sandbox()).unwrap(), Path::new("K"));
-        assert_eq!(argv, ["kubectl", "get", "pods", "-n", "web", "--kubeconfig", "K"]);
+        assert_eq!(argv, ["kubectl", "--kubeconfig", "K", "get", "pods", "-n", "web"]);
         assert_eq!(argv.iter().filter(|w| *w == "--kubeconfig").count(), 1);
+    }
+
+    #[test]
+    fn every_verb_talks_to_the_sandboxs_cluster_only() {
+        // The cluster's kubeconfig comes before the verb, so nothing after `--` (the pod's own
+        // command) can take it and kubectl never falls back to the PC's ~/.kube/config.
+        for line in ["kubectl get pods", "kubectl exec walls-mnt -- sh -c 'ls /host'", "kubectl logs walls-mnt --tail=5", "kubectl describe pod walls-mnt", "helm install web ./chart", "helm list"] {
+            let argv = with_kubeconfig(check_command(line, &sandbox()).unwrap(), Path::new("K"));
+            assert_eq!(&argv[1..3], ["--kubeconfig", "K"], "{line}: {argv:?}");
+            let end = argv.iter().position(|w| w == "--").unwrap_or(argv.len());
+            assert_eq!(argv[..end].iter().filter(|w| *w == "--kubeconfig").count(), 1, "{line}");
+        }
+        // Copying and forwarding stay refused, and so does pointing kubectl or helm elsewhere.
+        for line in ["kubectl cp walls-mnt:/etc/hosts h", "kubectl port-forward pod/walls-mnt 8080:80"] {
+            assert!(check_command(line, &sandbox()).is_err(), "{line}");
+        }
+        for flag in ["--kubeconfig /tmp/other", "--server https://127.0.0.1:6443", "--context docker-desktop"] {
+            for line in [format!("kubectl get pods {flag}"), format!("kubectl exec walls-mnt {flag} -- ls"), format!("helm list {flag}")] {
+                assert!(check_command(&line, &sandbox()).unwrap_err().contains("is not allowed"), "{line}");
+            }
+        }
     }
 
     #[test]

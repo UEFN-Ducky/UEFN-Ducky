@@ -874,7 +874,15 @@ async fn sandbox_image_build(args: Value, who: Value) -> Value {
         built
     })
     .await;
-    reply(&args, &finished(out))
+    reply(&args, &with_cluster_image(finished(out)))
+}
+
+/// A built image's answer names it as a cluster holds it once loaded (`cluster::cluster_image`).
+fn with_cluster_image(mut out: Value) -> Value {
+    if let Some(image) = out["image"].as_str().filter(|_| out["ok"] == true) {
+        out["cluster_image"] = json!(cluster::cluster_image(image));
+    }
+    out
 }
 
 /// `sandbox_kube_apply(file)` / `sandbox_kube_delete(file)` (`kube_play::TOOLS`): the file is
@@ -1162,7 +1170,8 @@ async fn stop_cluster(owner: super::vm::OwnerKey, sandbox: std::path::PathBuf) -
 }
 
 /// The Clusters page's actions (`KubernetesPane.tsx`), in the order it shows them.
-pub(crate) const TAB_KUBE_ACTIONS: [&str; 7] = ["cluster_start", "cluster_stop", "cluster_remove", "apply", "workload_stop", "image_load", "logs"];
+/// `claim_delete` is the person's only: an agent never deletes kept data (`kind::check_command`).
+pub(crate) const TAB_KUBE_ACTIONS: [&str; 8] = ["cluster_start", "cluster_stop", "cluster_remove", "apply", "workload_stop", "image_load", "logs", "claim_delete"];
 
 /// A Clusters page button for `chat` (`panel`'s `sandbox_kube_action`): the agent tools' own
 /// code and checks (`kind::check_command` included), without their Allow card: the person
@@ -1195,6 +1204,13 @@ pub(crate) async fn tab_kube_action(chat: &str, action: &str, page: &Value) -> V
         // stop that keeps the node needs its own cluster.rs call.
         "cluster_stop" | "cluster_remove" => return stop_cluster(owner, sandbox).await,
         "image_load" => return cluster::MACHINE.load_image(&owner, &text("image")).await,
+        // A person deletes a PersistentVolumeClaim's kept data here; the agent's kubectl may not.
+        "claim_delete" => {
+            return match claim_argv(&text("target")) {
+                Ok(argv) => with_lines(cluster::MACHINE.run_argv(&owner, argv).await),
+                Err(why) => json!({"ok": false, "code": "invalid", "error": why}),
+            }
+        }
         "apply" => kube_line("apply", &text("manifest")),
         _ => kube_line(action, &text("target")),
     };
@@ -1218,6 +1234,17 @@ fn kube_line(action: &str, id: &str) -> Result<String, String> {
         ("logs", [pod]) => Ok(format!("kubectl logs {pod} --tail=500")),
         _ => Err(format!("'{id}' is not a {} id; nothing ran.", if action == "logs" { "pod" } else { "workload" })),
     }
+}
+
+/// `kubectl delete pvc` for a claim id `namespace/name` (or `name` in `default`), built here,
+/// never from words the page sends: a namespace and a name of Kubernetes' own characters.
+fn claim_argv(id: &str) -> Result<Vec<String>, String> {
+    let (namespace, name) = id.split_once('/').unwrap_or(("default", id));
+    let fits = |part: &str| !part.is_empty() && part.len() <= 253 && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-.".contains(&b));
+    if !fits(namespace) || !fits(name) {
+        return Err(format!("'{id}' is not a claim id; nothing ran."));
+    }
+    Ok(["kubectl", "delete", "pvc", name, "-n", namespace, "--wait=true"].map(String::from).into())
 }
 
 /// A command's `output` as the page's `lines` too.
@@ -1811,6 +1838,26 @@ mod tests {
         let claim = kube_line("workload_stop", "default/PersistentVolumeClaim/data").unwrap();
         assert!(crate::sandbox::vm::kind::check_command(&claim, &sandbox).is_err(), "{claim}");
         assert!(crate::sandbox::vm::kind::check_command(&kube_line("logs", "default/web-1").unwrap(), &sandbox).is_ok());
+    }
+
+    #[test]
+    fn a_built_image_names_its_in_cluster_name() {
+        let out = super::with_cluster_image(json!({"ok": true, "image": "ducky-walls-k8/hello:1"}));
+        assert_eq!(out["cluster_image"], "localhost/ducky-walls-k8/hello:1");
+        assert!(super::with_cluster_image(json!({"ok": false, "error": "x"})).get("cluster_image").is_none());
+    }
+
+    #[test]
+    fn a_person_deletes_a_claim_by_its_id_only() {
+        use super::claim_argv;
+        assert_eq!(claim_argv("default/walls-claim").unwrap(), ["kubectl", "delete", "pvc", "walls-claim", "-n", "default", "--wait=true"]);
+        assert_eq!(claim_argv("walls-claim").unwrap()[3..6], ["walls-claim", "-n", "default"]);
+        for bad in ["", "a/", "/x", "x --all", "x;rm", "ns/a/b", "UPPER"] {
+            assert!(claim_argv(bad).is_err(), "{bad:?}");
+        }
+        // The agent's own kubectl still may not.
+        let sandbox = std::env::temp_dir();
+        assert!(crate::sandbox::vm::kind::check_command("kubectl delete pvc walls-claim", &sandbox).is_err());
     }
 
     #[tokio::test]
