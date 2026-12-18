@@ -26,7 +26,7 @@ def test_racing_threads_get_one_session_per_chat(monkeypatch) -> None:
     assert len({id(s) for s in got}) == 1
 
 
-def test_a_repeated_held_message_is_kept_and_a_person_s_runs_as_theirs(monkeypatch) -> None:
+def test_a_repeated_held_message_is_kept_once_and_a_person_s_runs_as_theirs(monkeypatch) -> None:
     import frontend.notifications as notifications
     from frontend.ui_web.agent_turns import routing
 
@@ -37,12 +37,13 @@ def test_a_repeated_held_message_is_kept_and_a_person_s_runs_as_theirs(monkeypat
     for _ in range(2):
         pending._hold_for_model(conv, "yes", "agent", None, "", None, "No model.", pushed.append)
     pending._hold_for_model(conv, "go on", "agent", None, "lead-1", "lead-1", "No model.", pushed.append)
-    assert pending.held_for_model("c9") == 3
+    # The same text delivered again while the chat waits is the same send: kept once.
+    assert pending.held_for_model("c9") == 2
 
     runs: list[tuple[str, bool]] = []
     monkeypatch.setattr(routing, "run_message", lambda cid, text, *a, **k: runs.append((text, k["queue_if_busy"])))
-    assert pending.release_held_for_model("c9") == 3
+    assert pending.release_held_for_model("c9") == 2
     deadline = time.monotonic() + 5
-    while len(runs) < 3 and time.monotonic() < deadline:
+    while len(runs) < 2 and time.monotonic() < deadline:
         time.sleep(0.01)
-    assert runs == [("yes", False), ("yes", False), ("go on", True)]
+    assert runs == [("yes", False), ("go on", True)]
