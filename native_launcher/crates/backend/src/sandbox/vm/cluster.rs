@@ -37,8 +37,8 @@ const INIT_SECONDS: u64 = 900;
 pub const SMALL_PC: &str = "A real cluster needs 8 GB of memory.";
 pub const WINDOWS_ARM64: &str = "A real cluster isn't available on Windows ARM64 yet. Use sandbox_kube_apply.";
 pub const SETTING_UP: &str = "Ducky is setting up the cluster machine. Try again in a minute.";
-const SHOWN: &str = "ducky-drives-shown";
-const HIDDEN: &str = "ducky-drives-hidden";
+/// Between the mount table and the listing of `/mnt/c` and `/Users` in the drive check.
+const LISTED: &str = "ducky-drives-listed";
 /// The kernel modules netavark's nftables bridge needs (S1.5: not autoloaded in WSL).
 const NFT_MODULES: &str = "nft_fib nft_fib_ipv4 nft_fib_inet";
 /// Root script: make and drop a bridge network the way kind does; prints `ducky-bridge-ok`.
@@ -122,6 +122,19 @@ pub fn hide_drives_script() -> String {
     )
 }
 
+/// `podman machine ssh <machine> [sudo] sh -c '<script>'`. ssh joins its arguments into one
+/// remote line, so the script travels as one quoted word: unquoted, only its first word ran
+/// under `sh -c` (as root) and the rest as the plain user, so `wsl.conf` was never written
+/// and the drives stayed mounted.
+pub fn podman_ssh_args(machine: &str, root: bool, script: &str) -> Vec<String> {
+    let mut args: Vec<String> = vec!["machine".into(), "ssh".into(), machine.into()];
+    if root {
+        args.push("sudo".into());
+    }
+    args.extend(["sh".into(), "-c".into(), wsl::quote(script)]);
+    args
+}
+
 /// `limactl start` for the macOS cluster VM: Lima's Podman template with every mount removed.
 pub fn lima_create_args(instance: &str) -> Vec<String> {
     vec![
@@ -137,18 +150,31 @@ pub fn lima_create_args(instance: &str) -> Vec<String> {
     ]
 }
 
-/// Prints [`SHOWN`] when any of the PC is visible in the machine: a drive under `/mnt`, a
-/// non-empty `/mnt/c` or `/Users`, or a host share (drvfs, 9p, virtiofs, sshfs) mounted.
+/// Prints the machine's mount table, [`LISTED`], then whatever `/mnt/c` and `/Users` hold;
+/// [`drives_hidden`] judges it.
 pub fn drive_check_script() -> String {
-    format!(
-        "if grep -qE '^[^ ]+ /mnt/[a-z] ' /proc/mounts || grep -qE ' (drvfs|9p|virtiofs|fuse\\.sshfs) ' /proc/mounts \
-         || [ -n \"$(ls -A /mnt/c 2>/dev/null)\" ] || [ -n \"$(ls -A /Users 2>/dev/null)\" ]; then echo {SHOWN}; else echo {HIDDEN}; fi"
-    )
+    format!("cat /proc/mounts; echo {LISTED}; for d in /mnt/c /Users; do ls -A \"$d\" 2>/dev/null; done; true")
 }
 
-/// The check passed only when it printed the hidden token (a failed check is not a pass).
+/// True only when the check ran to its end, `/mnt/c` and `/Users` hold nothing, and no mount
+/// shows the PC ([`shows_pc`]). A failed check is not a pass.
 pub fn drives_hidden(check: &Result<String, String>) -> bool {
-    check.as_ref().is_ok_and(|said| said.contains(HIDDEN) && !said.contains(SHOWN))
+    let Ok(said) = check else { return false };
+    let Some((mounts, listed)) = said.split_once(LISTED) else { return false };
+    listed.trim().is_empty() && !mounts.lines().any(shows_pc)
+}
+
+/// One `/proc/mounts` line that shows the PC: anything at `/mnt/<letter>`, a Windows drive
+/// (`drvfs`, or 9p with `aname=drvfs`), or any host share (9p, virtiofs, sshfs). The one
+/// exception is WSL's own read-only GPU driver share (`drivers /usr/lib/wsl/drivers 9p
+/// ro,…aname=drivers;`): every WSL 2 distro has it whatever wsl.conf says, it holds driver
+/// files only, and refusing it refused every cluster machine (WSL 3.0.5).
+fn shows_pc(line: &str) -> bool {
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    let [_, at, kind, opts, ..] = fields[..] else { return false };
+    let drive_letter = at.strip_prefix("/mnt/").is_some_and(|d| d.len() == 1 && d.as_bytes()[0].is_ascii_lowercase());
+    let wsl_drivers = at == "/usr/lib/wsl/drivers" && kind == "9p" && opts.split(',').any(|o| o == "ro") && opts.contains("aname=drivers;");
+    drive_letter || opts.contains("aname=drvfs") || (matches!(kind, "drvfs" | "9p" | "virtiofs" | "fuse.sshfs") && !wsl_drivers)
 }
 
 /// One platform's machine. Every call is the machine's own; the PC is never touched.
@@ -935,11 +961,7 @@ impl Host for RealHost {
         }
         inner.extend(["sh".into(), "-c".into(), script.into()]);
         match self.driver()? {
-            Driver::Podman { .. } => {
-                let mut args = self.machine("ssh");
-                args.extend(inner);
-                self.podman(args, 120).await
-            }
+            Driver::Podman { .. } => self.podman(podman_ssh_args(&self.name(), root, script), 120).await,
             Driver::Lima { .. } => {
                 let mut args = vec!["shell".to_string(), LIMA_INSTANCE.into()];
                 args.extend(inner);
@@ -1150,7 +1172,7 @@ mod tests {
         }
         async fn shell(&self, _root: bool, script: &str) -> Result<String, String> {
             assert_eq!(script, drive_check_script());
-            Ok(if self.shows_drives { format!("{SHOWN}\n") } else { format!("{HIDDEN}\n") })
+            Ok(if self.shows_drives { format!("{WSL_C}\n{LISTED}\n") } else { format!("{WSL_OWN}\n{LISTED}\n") })
         }
     }
 
@@ -1457,12 +1479,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(data);
     }
 
+    /// WSL 3.0.5's mounts in a distro with automount off (read on a real PC): its own driver
+    /// share and tmpfs folders, nothing of the PC.
+    const WSL_OWN: &str = "none /mnt/wsl tmpfs rw,relatime 0 0\n\
+        drivers /usr/lib/wsl/drivers 9p ro,nosuid,nodev,noatime,aname=drivers;fmask=222;dmask=222,cache=0x5,access=client,msize=65536,trans=fd,rfd=8,wfd=8 0 0\n\
+        none /mnt/wslg tmpfs rw,relatime 0 0\n\
+        /dev/sdd /mnt/wslg/distro ext4 ro,relatime,discard,errors=remount-ro,data=ordered 0 0";
+    /// The same PC's C: drive as automount mounts it.
+    const WSL_C: &str = "C:\\134 /mnt/c 9p rw,noatime,aname=drvfs;path=C:\\;uid=1000;gid=1000;symlinkroot=/mnt/,cache=0x5,access=client,msize=65536,trans=fd,rfd=6,wfd=6 0 0";
+
     #[test]
-    fn the_drive_check_needs_its_token() {
+    fn a_machine_script_travels_as_one_quoted_word() {
+        let script = hide_drives_script();
+        let args = podman_ssh_args("uefn-ducky-1a2b3c4d-k8s", true, &script);
+        assert_eq!(&args[..6], ["machine", "ssh", "uefn-ducky-1a2b3c4d-k8s", "sudo", "sh", "-c"]);
+        assert_eq!(args.len(), 7, "the whole script is one argument");
+        assert_eq!(args[6], wsl::quote(&script));
+        assert!(args[6].starts_with("'set -e; ") && args[6].ends_with("echo ducky-k8s-hidden'"), "{}", args[6]);
+        // The drive check's own quotes survive the remote shell.
+        let check = podman_ssh_args("m", false, &drive_check_script());
+        assert_eq!(&check[..5], ["machine", "ssh", "m", "sh", "-c"]);
+        assert_eq!(check[5], wsl::quote(&drive_check_script()));
+    }
+
+    #[test]
+    fn the_drive_check_passes_wsls_own_driver_share_and_refuses_any_drive() {
         let check = drive_check_script();
-        assert!(check.contains("/mnt/c") && check.contains("/Users") && check.contains("drvfs|9p|virtiofs"));
-        assert!(drives_hidden(&Ok(format!("{HIDDEN}\n"))));
-        assert!(!drives_hidden(&Ok(format!("{SHOWN}\n"))));
+        assert!(check.contains("/proc/mounts") && check.contains("/mnt/c /Users"));
+        let said = |mounts: &str, listed: &str| drives_hidden(&Ok(format!("{mounts}\n{LISTED}\n{listed}")));
+        assert!(said(WSL_OWN, ""), "WSL's own driver share is no drive");
+        assert!(!said(&format!("{WSL_OWN}\n{WSL_C}"), ""), "C: mounted");
+        for drive in [
+            "D: /mnt/d drvfs rw 0 0",
+            "x /data 9p rw,aname=drvfs;path=E:\\ 0 0",
+            "mount0 /Users virtiofs rw 0 0",
+            "share /home/me/pc 9p rw,trans=virtio 0 0",
+            "me@pc:/ /mnt/pc fuse.sshfs rw 0 0",
+            "drivers /usr/lib/wsl/drivers 9p rw,aname=drivers; 0 0",
+            "tmp /mnt/e tmpfs rw 0 0",
+        ] {
+            assert!(!said(&format!("{WSL_OWN}\n{drive}"), ""), "{drive}");
+        }
+        assert!(!said(WSL_OWN, "Windows\nUsers\n"), "something in /mnt/c or /Users");
+        assert!(!drives_hidden(&Ok(WSL_OWN.to_string())), "no marker: the check didn't finish");
         assert!(!drives_hidden(&Ok(String::new())));
         assert!(!drives_hidden(&Err("ssh: exit 255".into())));
     }

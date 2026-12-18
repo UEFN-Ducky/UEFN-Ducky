@@ -555,13 +555,22 @@ pub const STACK_FIX: &str =
     "Two containers on one network couldn't reach each other by name: restart Ducky's Linux VM from the Sandbox tab, then check again.";
 pub const KUBE_FIX: &str =
     "Ducky's Linux VM couldn't play a Kubernetes file: restart it from the Sandbox tab, then check again.";
-pub const CLUSTER_FIX: &str = "Ducky's test cluster didn't start: close some programs (it needs 4 GB of memory), then check again.";
+pub const CLUSTER_FIX: &str = "Ducky's test cluster didn't start: restart Ducky's Linux VM from the Sandbox tab, then check again.";
+pub const CLUSTER_MEMORY_FIX: &str = "Ducky's test cluster didn't start: close some programs (it needs 4 GB of memory), then check again.";
 pub const CLUSTER_SEES_PC_FIX: &str = "Ducky's test cluster could read this PC's files: update Ducky, then check again.";
 pub const CLUSTER_WSL_FIX: &str = "A real cluster needs a newer WSL: press Update WSL in the Sandbox tab, then check again.";
 
-/// The fix for a cluster that didn't start, by what it said: an old WSL is no memory problem.
+/// The fix for a cluster that didn't start, by what it said: memory only when memory is why.
 fn cluster_start_fix(error: &str) -> &'static str {
-    if error.contains("needs WSL") || error.contains("WSL isn't ready") { CLUSTER_WSL_FIX } else { CLUSTER_FIX }
+    if error.contains("needs WSL") || error.contains("WSL isn't ready") {
+        CLUSTER_WSL_FIX
+    } else if error.contains("can still see the PC's drives") {
+        CLUSTER_SEES_PC_FIX
+    } else if error.contains("memory") {
+        CLUSTER_MEMORY_FIX
+    } else {
+        CLUSTER_FIX
+    }
 }
 
 fn check_owner(ctx: &Ctx) -> super::vm::OwnerKey {
@@ -947,6 +956,10 @@ mod tests {
         assert!(CLUSTER_WSL_FIX.contains("Update WSL") && !CLUSTER_WSL_FIX.contains("memory"));
         assert_eq!(cluster_start_fix("A real cluster isn't available on this PC: WSL isn't ready"), CLUSTER_WSL_FIX);
         assert_eq!(cluster_start_fix("the cluster didn't start"), CLUSTER_FIX);
+        assert!(!CLUSTER_FIX.contains("memory"));
+        let drives = "A real cluster isn't available on this PC: the cluster machine uefn-ducky-1a2b-k8s can still see the PC's drives. Use sandbox_kube_apply.";
+        assert_eq!(cluster_start_fix(drives), CLUSTER_SEES_PC_FIX);
+        assert_eq!(cluster_start_fix(crate::sandbox::vm::cluster::SMALL_PC), CLUSTER_MEMORY_FIX);
     }
 
     #[test]
