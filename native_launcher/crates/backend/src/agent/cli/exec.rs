@@ -374,15 +374,16 @@ fn own_group(cmd: &mut Command, _new_group: bool) {
     unix::die_with_parent(cmd);
 }
 
+/// The child ends with the backend, however the backend ends (Windows: the backend's job).
 #[cfg(windows)]
-fn die_with_backend(child: &tokio::process::Child) {
+pub fn die_with_backend(child: &tokio::process::Child) {
     if let Some(handle) = child.raw_handle() {
         windows::join(handle);
     }
 }
 
 #[cfg(unix)]
-fn die_with_backend(_child: &tokio::process::Child) {}
+pub fn die_with_backend(_child: &tokio::process::Child) {}
 
 #[cfg(windows)]
 mod windows {

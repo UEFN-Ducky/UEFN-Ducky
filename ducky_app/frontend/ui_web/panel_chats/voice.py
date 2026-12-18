@@ -46,10 +46,10 @@ def voice_whisper_install(self) -> dict[str, Any]:
     return install()
 
 
-def voice_whisper_transcribe(self, b64_audio: str) -> dict[str, Any]:
+def voice_whisper_transcribe(self, b64_audio: str, lang: str = "", prompt: str = "") -> dict[str, Any]:
     from backend.voice.local_whisper import transcribe
 
-    return transcribe(b64_audio)
+    return transcribe(b64_audio, lang, prompt)
 
 
 def voice_transcribe_audio(self, b64_audio: str, mime: str = "audio/webm") -> dict[str, Any]:

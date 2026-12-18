@@ -46,6 +46,7 @@ import { openGatewaySetup } from "./GatewaySetupNotice";
 import { useMergedRef, useUiTarget } from "../ui-targets/registry";
 import { VoiceControls, type LiveVoiceUiHandlers } from "../voice/VoiceControls";
 import { VoiceOverlay } from "../voice/VoiceOverlay";
+import { DictationStrip } from "../voice/DictationStrip";
 import { SnipButton } from "./SnipButton";
 import { AttachMenuButton } from "./AttachMenuButton";
 import { ChatChangesButton, ChatChangesSlide } from "./ChatChangesDrawer";
@@ -1029,6 +1030,7 @@ export const ChatComposer = memo(function ChatComposer({
               })}
               className="chat-pane-textarea"
             />
+            <DictationStrip chatId={chat.id} />
           </div>
 
           <div className="chat-pane-input-toolbar" onContextMenu={(e) => composerMenu.open(e, null)}>

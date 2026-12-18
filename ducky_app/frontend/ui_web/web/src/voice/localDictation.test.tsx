@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { ConfirmModalProvider } from "../contexts/ConfirmModalContext";
-import { createBatchTranscriptionSession, localWhisperUsable } from "./transcriptionSession";
+import { _resetWhisperDeclined, createBatchTranscriptionSession, localWhisperUsable } from "./transcriptionSession";
 import { useDictation } from "./useDictation";
 import { _resetVoiceSettingsCache, saveVoiceSettings } from "./voiceSettings";
 
@@ -55,14 +55,27 @@ beforeEach(() => {
     return { ok: true, text: "Bonjour" };
   });
 });
-afterEach(() => { cleanup(); vi.restoreAllMocks(); _resetVoiceSettingsCache(); });
+afterEach(() => { cleanup(); vi.restoreAllMocks(); _resetVoiceSettingsCache(); _resetWhisperDeclined(); });
 
-it("leaves the default listen setting on system speech: no download offer", async () => {
+it("offers offline Whisper on the default listen setting; Later falls back and is not asked again", async () => {
   void saveVoiceSettings({ sttProvider: "" });
   renderDictate();
   await click(/^Dictate$/);
+  expect(screen.getByText("Install offline dictation?")).toBeTruthy();
+  await click(/^Later/);
+  expect(mock.job).not.toHaveBeenCalled();
+  expect(mock.microphone).not.toHaveBeenCalled();
+  await click(/^Dictate$/);
   expect(screen.queryByText("Install offline dictation?")).toBeNull();
-  expect(mock.job).not.toHaveBeenCalledWith("voice_whisper_install", expect.anything(), expect.anything());
+});
+
+it("uses offline Whisper by default once it is installed", async () => {
+  void saveVoiceSettings({ sttProvider: "" });
+  mock.installed = true;
+  const session = createBatchTranscriptionSession();
+  await session.start({ onFinal: mock.final });
+  expect(mock.microphone).toHaveBeenCalledOnce();
+  session.abort();
 });
 
 it("keeps Linux desktop dictation on its system backend", () => {
@@ -95,7 +108,8 @@ it("installs once, activates the mic and transcribes the final phrase on Stop", 
   await click(/^Dictate$/);
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(mock.microphone).toHaveBeenCalledTimes(2);
-  expect(mock.job).toHaveBeenCalledTimes(2);
+  // One install; the rest are live re-reads and the final pass.
+  expect(mock.job.mock.calls.filter(([method]) => method === "voice_whisper_install")).toHaveLength(1);
 });
 
 it("transcribes continuous speech within the native bridge limit and drains the remainder on Stop", async () => {
@@ -111,6 +125,35 @@ it("transcribes continuous speech within the native bridge limit and drains the 
     expect(name).toBe("voice_whisper_transcribe");
     expect(JSON.stringify(args).length).toBeLessThan(1024 * 1024 - 1024);
   }
+});
+
+const LOUD = new Float32Array(4096).fill(0.2); // 85 ms at 48 kHz
+const QUIET = new Float32Array(4096);
+
+it("shows live words while speaking", async () => {
+  mock.installed = true;
+  const interim = vi.fn();
+  const session = createBatchTranscriptionSession();
+  await session.start({ onInterim: interim, onFinal: mock.final });
+  for (let i = 0; i < 13; i++) mock.frame!(LOUD, 48_000); // > 1 s
+  await waitFor(() => expect(interim).toHaveBeenCalledWith("Bonjour"));
+  expect(mock.final).not.toHaveBeenCalled();
+  session.abort();
+});
+
+it("locks the detected language after 2 s and sends what was said as the prompt", async () => {
+  mock.installed = true;
+  mock.job.mockImplementation(async () => ({ ok: true, text: "Hola amigos", language: "spanish" }));
+  const session = createBatchTranscriptionSession();
+  await session.start({ onFinal: mock.final });
+  for (let i = 0; i < 30; i++) mock.frame!(LOUD, 48_000); // 2.6 s
+  for (let i = 0; i < 15; i++) mock.frame!(QUIET, 48_000); // 1.3 s pause ends the phrase
+  await waitFor(() => expect(mock.final).toHaveBeenCalledWith("Hola amigos"));
+  for (let i = 0; i < 5; i++) mock.frame!(LOUD, 48_000);
+  await session.stop();
+  const [, args] = mock.job.mock.calls.at(-1)!;
+  expect(args[1]).toBe("spanish");
+  expect(args[2]).toBe("Hola amigos");
 });
 
 it("keeps a failed installation retryable without opening the microphone", async () => {

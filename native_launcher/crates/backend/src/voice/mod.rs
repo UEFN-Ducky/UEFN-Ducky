@@ -125,7 +125,11 @@ async fn voice_win_tts_poll(_api: Arc<Api>, args: Fields) -> Result<Value, Strin
 }
 
 async fn voice_whisper_installed(_api: Arc<Api>, _args: Fields) -> Result<Value, String> {
-    Ok(json!(whisper::installed().await))
+    let ready = whisper::installed().await;
+    if ready && cfg!(windows) {
+        whisper::warm();
+    }
+    Ok(json!(ready))
 }
 
 async fn voice_whisper_install(_api: Arc<Api>, _args: Fields) -> Result<Value, String> {
@@ -133,7 +137,7 @@ async fn voice_whisper_install(_api: Arc<Api>, _args: Fields) -> Result<Value, S
 }
 
 async fn voice_whisper_transcribe(_api: Arc<Api>, args: Fields) -> Result<Value, String> {
-    Ok(whisper::transcribe(&text(&args, "b64_audio")).await)
+    Ok(whisper::transcribe(&text(&args, "b64_audio"), &text(&args, "lang"), &text(&args, "prompt")).await)
 }
 
 async fn voice_transcribe_audio(api: Arc<Api>, args: Fields) -> Result<Value, String> {

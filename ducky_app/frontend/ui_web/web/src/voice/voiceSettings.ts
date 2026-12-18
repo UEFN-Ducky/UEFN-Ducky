@@ -226,6 +226,47 @@ export function resolveVoiceModel(chatId?: string | null): string {
   return getChatVoiceModel(chatId || "") || cache.liveModel || "";
 }
 
+// Dictation language, kept on this device: "" = detect (then locked for the session).
+const DICTATION_LANG_KEY = "ducky.voice.dictationLanguage";
+
+/** Whisper's languages (whisper.cpp `g_lang`), by code. */
+export const WHISPER_LANGUAGES = (
+  "en zh de es ru ko fr ja pt tr pl ca nl ar sv it id hi fi vi he uk el ms cs ro da hu ta no th ur hr bg " +
+  "lt la mi ml cy sk te fa lv bn sr az sl kn et mk br eu is hy ne mn bs kk sq sw gl mr pa si km sn yo so " +
+  "af oc ka be tg sd gu am yi lo uz fo ht ps tk nn mt sa lb my bo tl mg as tt haw ln ha ba jw su yue"
+).split(" ");
+
+/** Picker options: Auto first, then every language by its name in the UI's language. */
+export function dictationLanguageOptions(locale?: string): { value: string; label: string }[] {
+  let names: Intl.DisplayNames | null = null;
+  try {
+    names = new Intl.DisplayNames(locale ? [locale] : undefined, { type: "language" });
+  } catch {
+    names = null;
+  }
+  const named = WHISPER_LANGUAGES.map((code) => ({ value: code, label: names?.of(code) || code }));
+  named.sort((a, b) => a.label.localeCompare(b.label));
+  return [{ value: "", label: "Auto-detect" }, ...named];
+}
+
+export function getDictationLanguage(): string {
+  try {
+    return (typeof localStorage !== "undefined" && localStorage.getItem(DICTATION_LANG_KEY)) || "";
+  } catch {
+    return "";
+  }
+}
+
+export function setDictationLanguage(code: string): void {
+  try {
+    if (code) localStorage.setItem(DICTATION_LANG_KEY, code);
+    else localStorage.removeItem(DICTATION_LANG_KEY);
+  } catch {
+    /* storage blocked: detection still works */
+  }
+  notify();
+}
+
 /** Test helper. */
 export function _resetVoiceSettingsCache(): void {
   cache = { ...DEFAULTS };

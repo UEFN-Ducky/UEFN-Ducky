@@ -1678,6 +1678,60 @@
   animation: none;
 }
 
+/* Dictation: level bars + what the mic is doing, under the textarea. */
+.dictation-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 12px 6px;
+  font-size: 12px;
+  color: var(--muted, var(--fg));
+  animation: voice-notice-in 0.16s ease-out;
+}
+
+.dictation-strip-bars {
+  --level: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 16px;
+}
+
+.dictation-strip-bars > span {
+  width: 3px;
+  height: 16px;
+  border-radius: 2px;
+  background: var(--accent, var(--blue));
+  transform: scaleY(calc(0.18 + var(--level) * var(--weight) * 0.82));
+  transition: transform 60ms linear;
+}
+
+.dictation-strip--listening .dictation-strip-label {
+  color: var(--fg);
+}
+
+/* No level while starting or writing: a soft wave says "busy". */
+.dictation-strip--connecting .dictation-strip-bars > span,
+.dictation-strip--installing .dictation-strip-bars > span,
+.dictation-strip--transcribing .dictation-strip-bars > span {
+  opacity: 0.6;
+  animation: dictation-wave 0.9s ease-in-out infinite;
+  animation-delay: calc(var(--i) * 0.12s);
+}
+
+@keyframes dictation-wave {
+  0%, 100% { transform: scaleY(0.2); }
+  50% { transform: scaleY(0.7); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dictation-strip,
+  .dictation-strip-bars > span {
+    animation: none !important;
+    transition: none;
+  }
+}
+
 /* Mic errors / tips: floats above the composer toolbar, clears itself. */
 .voice-notice {
   position: absolute;

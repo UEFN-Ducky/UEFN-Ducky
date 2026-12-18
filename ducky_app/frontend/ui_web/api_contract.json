@@ -2319,7 +2319,9 @@
  "voice_whisper_install": [],
  "voice_whisper_installed": [],
  "voice_whisper_transcribe": [
-  "b64_audio"
+  "b64_audio",
+  "lang=''",
+  "prompt=''"
  ],
  "voice_win_stt_cancel": [
   "session"

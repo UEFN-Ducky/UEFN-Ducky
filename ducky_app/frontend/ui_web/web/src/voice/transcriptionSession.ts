@@ -24,7 +24,7 @@ export { encodeWavPcm16, isTooShortRecording, resampleLinear } from "./pcmCaptur
 import { createLocalDictationSession } from "./localDictation";
 import { requestMicAccess } from "./micPermission";
 import { actionForCode, SpeechError, toSpeechError } from "./speechErrors";
-import { getVoiceSettings, normalizeSttProvider } from "./voiceSettings";
+import { getDictationLanguage, getVoiceSettings, normalizeSttProvider } from "./voiceSettings";
 
 export type TranscriptionHandlers = {
   onInterim?: (text: string) => void;
@@ -35,6 +35,8 @@ export type TranscriptionHandlers = {
   onStateChange?: (state: TranscriptionState) => void;
   /** Non-fatal heads-up, e.g. "No OpenAI key — using Windows speech". */
   onNotice?: (message: string) => void;
+  /** 0..1 mic loudness, per captured frame (engines that own the mic in this window). */
+  onLevel?: (level: number) => void;
 };
 
 export type TranscriptionState = "idle" | "connecting" | "installing" | "listening" | "transcribing" | "error";
@@ -160,8 +162,9 @@ export function prewarmSpeech(): void {
   })();
 }
 
+/** The picked dictation language, else the UI language (system engines need one). */
 function langTag(): string {
-  return (typeof navigator !== "undefined" && navigator.language) || "en-US";
+  return getDictationLanguage() || (typeof navigator !== "undefined" && navigator.language) || "en-US";
 }
 
 /** Max time stop() waits for the last words before giving up. */
@@ -937,12 +940,26 @@ function wrapSession(kind: "batch" | "streaming"): TranscriptionSession {
   };
 }
 
-/** Dictation — words land in the chat box; never sends. */
+/** "Later" on the offline download with Listen on its default: system speech until restart. */
+let whisperDeclined = false;
+
+export function _resetWhisperDeclined(): void {
+  whisperDeclined = false;
+}
+
+/**
+ * Dictation — words land in the chat box; never sends. Offline Whisper is the default on the
+ * Windows desktop (99 languages); system speech is the fallback.
+ */
 export function createBatchTranscriptionSession(): TranscriptionSession {
-  if (getVoiceSettings().sttProvider === "whisper" && localWhisperUsable()) {
-    return createLocalDictationSession();
-  }
-  return wrapSession("batch");
+  const pref = getVoiceSettings().sttProvider;
+  if (!localWhisperUsable() || (pref !== "whisper" && pref !== "")) return wrapSession("batch");
+  if (pref === "whisper") return createLocalDictationSession();
+  if (whisperDeclined) return wrapSession("batch");
+  return createLocalDictationSession(() => {
+    whisperDeclined = true;
+    return wrapSession("batch");
+  });
 }
 
 /** Live voice — continuous listening with end-of-turn finals. */

@@ -57,6 +57,8 @@ export function useDictation(opts: {
   onFinal: (text: string) => void;
   /** Recording began (true) / fully ended (false). */
   onSessionChange?: (active: boolean) => void;
+  /** 0..1 mic loudness while listening (an engine without levels: speech on = 0.6, off = 0). */
+  onLevel?: (level: number) => void;
   disabled?: boolean;
 }) {
   const sessionRef = useRef<TranscriptionSession | null>(null);
@@ -101,6 +103,15 @@ export function useDictation(opts: {
           setActive(false);
         },
         onNotice: (message) => show({ kind: "info", message }),
+        onLevel: (level) => {
+          if (sessionRef.current === session) optsRef.current.onLevel?.(level);
+        },
+        onSpeechStarted: () => {
+          if (sessionRef.current === session) optsRef.current.onLevel?.(0.6);
+        },
+        onSpeechStopped: () => {
+          if (sessionRef.current === session) optsRef.current.onLevel?.(0);
+        },
       });
     } catch (err) {
       if (sessionRef.current !== session) return;

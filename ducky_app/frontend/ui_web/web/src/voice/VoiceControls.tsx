@@ -15,6 +15,7 @@ import { holdAwake } from "./nativeKeepAlive";
 import { useIsLiveChat } from "./useLiveChatPresence";
 import { useLiveVoiceMode } from "./useLiveVoiceMode";
 import { VoiceOverlay } from "./VoiceOverlay";
+import { setDictationLevel, setDictationStatus } from "./DictationStrip";
 import { saveAudioSettings } from "./audioSettings";
 import { mapReadAlong } from "./TtsReadAlong";
 import { ttsEngine, type TtsProgress } from "./ttsEngine";
@@ -253,7 +254,14 @@ export function VoiceControls({
       if (active) beginComposerDraft();
       else endComposerDraft();
     },
+    onLevel: (level) => setDictationLevel(chatId, level),
   });
+
+  // The strip under the textarea follows this chat's dictation.
+  useEffect(() => {
+    setDictationStatus(chatId, dictation.status);
+    return () => setDictationStatus(chatId, "idle");
+  }, [chatId, dictation.status]);
 
   // Send, chat switch or hidden window: stop dictating and drop the draft unwritten,
   // so late words never land in the cleared box or another chat. Live voice keeps its own draft.
@@ -478,7 +486,7 @@ export function VoiceControls({
   return (
     <div className="voice-controls">
       {!live && dictation.status === "installing" && (
-        <div className="voice-notice voice-notice--info" role="status">Downloading Whisper Small Q8…</div>
+        <div className="voice-notice voice-notice--info" role="status">Downloading offline dictation (583 MB)…</div>
       )}
       {!live && dictation.notice ? (
         <VoiceNoticeToast notice={dictation.notice} onDismiss={dictation.dismissNotice} />

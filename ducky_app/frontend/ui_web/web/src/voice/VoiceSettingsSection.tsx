@@ -11,8 +11,11 @@ import { ttsEngine } from "./ttsEngine";
 import { useTtsVoiceOptions } from "./pluginVoices";
 import { localWhisperUsable, windowsSpeechUsable } from "./transcriptionSession";
 import {
+  dictationLanguageOptions,
+  getDictationLanguage,
   getVoiceSettings,
   loadVoiceSettings,
+  setDictationLanguage,
   normalizeReplyLength,
   normalizeSttProvider,
   REPLY_LENGTH_OPTIONS,
@@ -39,6 +42,8 @@ export function VoiceSettingsSection() {
   const [autoSend, setAutoSend] = useState(false);
   const [liveModel, setLiveModel] = useState("");
   const [replyLength, setReplyLength] = useState<ReplyLength>("short");
+  const [dictationLang, setDictationLang] = useState(getDictationLanguage);
+  const [langOptions] = useState(() => dictationLanguageOptions());
   const voices = useTtsVoiceOptions();
   const systemListen = windowsSpeechUsable() ? "Windows speech" : "Browser speech";
   const localDictation = localWhisperUsable();
@@ -183,7 +188,7 @@ export function VoiceSettingsSection() {
               options={[
                 { value: "", label: systemListen, hint: "Free, no extra key" },
                 ...(localDictation ? [
-                  { value: "whisper", label: "Offline Whisper (dictation)", hint: "99 languages, no internet — a 273 MB download on first use. Live voice keeps Windows speech." },
+                  { value: "whisper", label: "Offline Whisper (dictation)", hint: "99 languages, no internet — a 583 MB download on first use. Live voice keeps Windows speech." },
                 ] : []),
                 { value: "openai", label: "OpenAI", hint: "Fastest live words — needs an OpenAI key" },
               ]}
@@ -191,6 +196,23 @@ export function VoiceSettingsSection() {
                 const value = normalizeSttProvider(next);
                 setSttProvider(value);
                 void saveVoiceSettings({ sttProvider: value });
+              }}
+            />
+          </div>
+          <div className="voice-settings-row">
+            <label className="voice-settings-label" htmlFor="voice-dictation-language">
+              Dictation language
+            </label>
+            <ChoiceDropdown
+              id="voice-dictation-language"
+              aria-label="Dictation language"
+              mode="radio"
+              value={dictationLang}
+              options={langOptions}
+              onChange={(next) => {
+                const code = String(next || "");
+                setDictationLang(code);
+                setDictationLanguage(code);
               }}
             />
           </div>

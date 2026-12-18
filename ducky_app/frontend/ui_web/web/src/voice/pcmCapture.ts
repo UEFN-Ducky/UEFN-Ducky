@@ -105,6 +105,29 @@ export function concatFloat32(parts: Float32Array[]): Float32Array {
   return out;
 }
 
+/**
+ * Resample a whole phrase with the browser's band-limited resampler (no aliasing, unlike
+ * `resampleLinear`). Offline, so the live mic context keeps its device rate: forcing a rate on
+ * it silences MediaStreamSource in WebView2. Linear when OfflineAudioContext is missing.
+ */
+export async function resampleClean(input: Float32Array, fromRate: number, toRate: number): Promise<Float32Array> {
+  if (!input.length || fromRate === toRate) return input;
+  const Offline = typeof OfflineAudioContext === "undefined" ? null : OfflineAudioContext;
+  if (!Offline) return resampleLinear(input, fromRate, toRate);
+  try {
+    const ctx = new Offline(1, Math.max(1, Math.round((input.length * toRate) / fromRate)), toRate);
+    const buffer = ctx.createBuffer(1, input.length, fromRate);
+    buffer.getChannelData(0).set(input);
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.connect(ctx.destination);
+    source.start();
+    return (await ctx.startRendering()).getChannelData(0);
+  } catch {
+    return resampleLinear(input, fromRate, toRate);
+  }
+}
+
 export async function startPcmCapture(
   stream: MediaStream,
   onFrame: (input: Float32Array, sampleRate: number) => void,
