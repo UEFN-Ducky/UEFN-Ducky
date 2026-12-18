@@ -477,6 +477,31 @@ impl<H: Host> ClusterMachine<H> {
         }
     }
 
+    /// `sandbox_kube_overview`: the workloads of `chat`'s cluster, their pods and each pod's
+    /// containers. Reads only: a chat with no cluster answers `state: "none"`, a stopped
+    /// machine `state: "stopped"`, both with no workloads, and nothing is started or woken.
+    pub async fn overview(&self, chat: &str) -> Value {
+        // ponytail: one cluster per sandbox and the tab names no sandbox: the chat's first one.
+        let Some(cluster) = self.registry().iter().find(|(_, owner)| owner.chat == chat).map(|(name, _)| name.clone()) else {
+            return json!({"ok": true, "state": "none", "cluster": null, "workloads": []});
+        };
+        let tools = self.tools.lock().unwrap_or_else(|poison| poison.into_inner()).clone().filter(|_| self.is_up());
+        let Some(tools) = tools else {
+            return json!({"ok": true, "state": "stopped", "cluster": cluster, "workloads": []});
+        };
+        let kubeconfig = self.kubeconfig(&cluster).to_string_lossy().into_owned();
+        let get = |what: &str| -> Vec<String> { ["get", what, "-A", "-o", "json", "--kubeconfig", kubeconfig.as_str()].map(String::from).into() };
+        let pods = match self.host.tool(&tools.kubectl, &get("pods"), kind::COMMAND_TIMEOUT_SECS).await {
+            Ok(pods) => pods,
+            Err(error) => return json!({"ok": false, "state": "unreachable", "cluster": cluster, "workloads": [], "error": error}),
+        };
+        // Events only add detail: without them the pods still show.
+        let events = self.host.tool(&tools.kubectl, &get("events"), kind::COMMAND_TIMEOUT_SECS).await.unwrap_or_default();
+        let mut out = overview_from(&pods, &events);
+        out["cluster"] = json!(cluster);
+        out
+    }
+
     /// `sandbox_k8s_load(tag)`: this chat's built image into its cluster, through a temp
     /// archive outside every sandbox that is deleted afterwards.
     pub async fn load_image(&self, owner: &OwnerKey, tag: &str) -> Value {
@@ -547,6 +572,58 @@ impl<H: Host> ClusterMachine<H> {
         }
         json!({"ok": true, "deleted": cluster, "explain": STOP_EXPLAINED})
     }
+}
+
+/// Namespaces the cluster runs for itself: not the chat's workloads.
+const SYSTEM_NAMESPACES: [&str; 2] = ["kube-system", "local-path-storage"];
+/// Recent events kept per pod, newest first.
+const POD_EVENTS: usize = 5;
+
+/// The overview from `kubectl get pods -A -o json` and `kubectl get events -A -o json`:
+/// `{ok, state: "running", workloads: [{name, namespace, kind, pods: [{name, state, restarts,
+/// containers: [{name, state, reason, restarts}], events: [{type, reason, message, count}]}]}]}`.
+/// A pod's workload is its owner (a Deployment's ReplicaSet named without its hash), or the
+/// pod itself; its state is a waiting container's reason (`CrashLoopBackOff`) before the phase.
+pub fn overview_from(pods: &str, events: &str) -> Value {
+    let items = |text: &str| serde_json::from_str::<Value>(text).ok().and_then(|v| v["items"].as_array().cloned()).unwrap_or_default();
+    let events = items(events);
+    let mut workloads: BTreeMap<(String, String, String), Vec<Value>> = BTreeMap::new();
+    for pod in items(pods) {
+        let (name, namespace) = (pod["metadata"]["name"].as_str().unwrap_or_default(), pod["metadata"]["namespace"].as_str().unwrap_or("default"));
+        if name.is_empty() || SYSTEM_NAMESPACES.contains(&namespace) {
+            continue;
+        }
+        let statuses = pod["status"]["containerStatuses"].as_array().cloned().unwrap_or_default();
+        let containers: Vec<Value> = if statuses.is_empty() {
+            // Not scheduled or pulled yet: the spec's containers, all waiting.
+            pod["spec"]["containers"].as_array().into_iter().flatten().map(|c| json!({"name": c["name"], "state": "waiting", "reason": null, "restarts": 0})).collect()
+        } else {
+            statuses
+                .iter()
+                .map(|s| {
+                    let state = ["running", "waiting", "terminated"].into_iter().find(|k| s["state"].get(*k).is_some()).unwrap_or("unknown");
+                    json!({"name": s["name"], "state": state, "reason": s["state"][state]["reason"], "restarts": s["restartCount"].as_u64().unwrap_or(0)})
+                })
+                .collect()
+        };
+        let restarts: u64 = statuses.iter().filter_map(|s| s["restartCount"].as_u64()).sum();
+        let waiting = statuses.iter().find_map(|s| s["state"]["waiting"]["reason"].as_str());
+        let state = waiting.or_else(|| pod["status"]["phase"].as_str()).unwrap_or("Unknown");
+        let about = |e: &&Value| e["involvedObject"]["kind"] == "Pod" && e["involvedObject"]["name"] == name && e["involvedObject"]["namespace"] == namespace;
+        let recent: Vec<Value> = events.iter().filter(about).rev().take(POD_EVENTS).map(|e| json!({"type": e["type"], "reason": e["reason"], "message": e["message"], "count": e["count"]})).collect();
+        let owner = &pod["metadata"]["ownerReferences"][0];
+        let (kind, workload) = match (owner["kind"].as_str(), owner["name"].as_str()) {
+            (Some("ReplicaSet"), Some(rs)) => ("Deployment", rs.rsplit_once('-').map_or(rs, |(deployment, _)| deployment)),
+            (Some(kind), Some(owner)) => (kind, owner),
+            _ => ("Pod", name),
+        };
+        workloads
+            .entry((namespace.to_string(), workload.to_string(), kind.to_string()))
+            .or_default()
+            .push(json!({"name": name, "state": state, "restarts": restarts, "containers": containers, "events": recent}));
+    }
+    let workloads: Vec<Value> = workloads.into_iter().map(|((namespace, name, kind), pods)| json!({"name": name, "namespace": namespace, "kind": kind, "pods": pods})).collect();
+    json!({"ok": true, "state": "running", "workloads": workloads})
 }
 
 fn delete_args(cluster: &str, kubeconfig: &Path) -> Vec<String> {
@@ -983,6 +1060,9 @@ mod tests {
         rootless_refusal: Option<String>,
         pvcs: String,
         pvc_fails: bool,
+        /// What `kubectl get pods|events -A -o json` answers.
+        pods: String,
+        events: String,
         calls: Mutex<Vec<Vec<String>>>,
         saved: Mutex<Vec<PathBuf>>,
     }
@@ -1014,6 +1094,12 @@ mod tests {
             }
             if args.starts_with(&["get".into(), "pvc".into()]) {
                 return if self.pvc_fails { Err("connection refused".into()) } else { Ok(self.pvcs.clone()) };
+            }
+            if args.starts_with(&["get".into(), "pods".into()]) {
+                return Ok(self.pods.clone());
+            }
+            if args.starts_with(&["get".into(), "events".into()]) {
+                return Ok(self.events.clone());
             }
             Ok(String::new())
         }
@@ -1136,6 +1222,69 @@ mod tests {
         assert_eq!(fake.touched(), 0, "nothing downloaded, made or started");
         assert!(fake.calls.lock().unwrap().is_empty());
         assert!(machine.registry().is_empty(), "the slot is given back");
+    }
+
+    /// A Deployment's crash-looping pod, a lone pod not pulled yet, and a system pod.
+    const PODS: &str = r#"{"items": [
+        {"metadata": {"name": "web-7c9d5-x2k", "namespace": "default", "ownerReferences": [{"kind": "ReplicaSet", "name": "web-7c9d5"}]},
+         "status": {"phase": "Running", "containerStatuses": [
+            {"name": "nginx", "restartCount": 3, "state": {"waiting": {"reason": "CrashLoopBackOff"}}},
+            {"name": "sidecar", "restartCount": 0, "state": {"running": {"startedAt": "2026-12-18T10:00:00Z"}}}]}},
+        {"metadata": {"name": "job", "namespace": "default"}, "spec": {"containers": [{"name": "busybox"}]}, "status": {"phase": "Pending"}},
+        {"metadata": {"name": "coredns-1", "namespace": "kube-system"}, "status": {"phase": "Running"}}
+    ]}"#;
+    const EVENTS: &str = r#"{"items": [
+        {"involvedObject": {"kind": "Pod", "name": "web-7c9d5-x2k", "namespace": "default"}, "type": "Normal", "reason": "Pulled", "message": "pulled", "count": 1},
+        {"involvedObject": {"kind": "Pod", "name": "web-7c9d5-x2k", "namespace": "default"}, "type": "Warning", "reason": "BackOff", "message": "back-off restarting", "count": 4},
+        {"involvedObject": {"kind": "Pod", "name": "other", "namespace": "default"}, "type": "Normal", "reason": "Scheduled", "message": "x", "count": 1}
+    ]}"#;
+
+    #[test]
+    fn the_overview_groups_pods_under_their_workload_with_containers_and_events() {
+        let out = overview_from(PODS, EVENTS);
+        assert_eq!((&out["ok"], &out["state"]), (&json!(true), &json!("running")));
+        let workloads = out["workloads"].as_array().unwrap();
+        assert_eq!(workloads.len(), 2, "the system pod is left out: {out}");
+        let web = workloads.iter().find(|w| w["name"] == "web").expect("the Deployment, named without the ReplicaSet hash");
+        assert_eq!((&web["kind"], &web["namespace"]), (&json!("Deployment"), &json!("default")));
+        let pod = &web["pods"][0];
+        assert_eq!((&pod["name"], &pod["state"], &pod["restarts"]), (&json!("web-7c9d5-x2k"), &json!("CrashLoopBackOff"), &json!(3)));
+        assert_eq!(pod["containers"], json!([
+            {"name": "nginx", "state": "waiting", "reason": "CrashLoopBackOff", "restarts": 3},
+            {"name": "sidecar", "state": "running", "reason": null, "restarts": 0}
+        ]));
+        assert_eq!(pod["events"].as_array().unwrap().iter().map(|e| e["reason"].as_str().unwrap()).collect::<Vec<_>>(), ["BackOff", "Pulled"], "its own events, newest first");
+        let job = workloads.iter().find(|w| w["name"] == "job").unwrap();
+        assert_eq!(job["kind"], "Pod");
+        assert_eq!(job["pods"][0]["state"], "Pending");
+        assert_eq!(job["pods"][0]["containers"], json!([{"name": "busybox", "state": "waiting", "reason": null, "restarts": 0}]));
+        // Unreadable output: an empty running overview, never a panic.
+        assert_eq!(overview_from("not json", "")["workloads"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn the_overview_reads_only_and_says_none_or_stopped_without_a_running_cluster() {
+        let fake = Arc::new(Fake { pods: PODS.into(), events: EVENTS.into(), ..Fake::default() });
+        let machine = ClusterMachine::with_dir(fake.clone(), scratch());
+        let chat = owner("box-1").chat;
+        // No cluster: an empty overview, nothing asked of the machine.
+        assert_eq!(machine.overview(&chat).await, json!({"ok": true, "state": "none", "cluster": null, "workloads": []}));
+        assert_eq!(fake.touched(), 0);
+        machine.start_cluster(&owner("box-1")).await;
+        let cluster = cluster_name(&owner("box-1"));
+        let up = machine.overview(&chat).await;
+        assert_eq!((&up["state"], &up["cluster"]), (&json!("running"), &json!(cluster)));
+        assert_eq!(up["workloads"].as_array().unwrap().len(), 2, "{up}");
+        let kubeconfig = machine.kubeconfig(&cluster).to_string_lossy().into_owned();
+        assert!(fake.calls.lock().unwrap().iter().any(|c| c[1..] == ["get", "pods", "-A", "-o", "json", "--kubeconfig", kubeconfig.as_str()]), "its own cluster's kubeconfig");
+        // Another chat sees none of it.
+        assert_eq!(machine.overview("another-chat").await["state"], "none");
+        // A stopped machine: the cluster is named, no workloads, nothing started.
+        machine.stop().await.unwrap();
+        let starts = fake.starts.load(Ordering::SeqCst);
+        let calls = fake.calls.lock().unwrap().len();
+        assert_eq!(machine.overview(&chat).await, json!({"ok": true, "state": "stopped", "cluster": cluster, "workloads": []}));
+        assert_eq!((fake.starts.load(Ordering::SeqCst), fake.calls.lock().unwrap().len()), (starts, calls), "a read never wakes the machine");
     }
 
     #[tokio::test]

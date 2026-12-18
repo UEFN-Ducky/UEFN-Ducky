@@ -256,6 +256,7 @@ pub const SERVED: &[&str] = &[
     "sandbox_volume_remove",
     "sandbox_delete_volumes",
     "sandbox_kube_action",
+    "sandbox_kube_overview",
     "sandbox_inspect",
     "sandbox_files",
     "sandbox_copy_out",
@@ -296,7 +297,6 @@ pub const UNSERVED: &[(&str, &str)] = &[
     ("sandbox_transfer", "no PC-to-container file copy: inspect.rs only copies out (sandbox/inspect.rs)"),
     ("sandbox_restore", "no in-place restore in backup.rs (sandbox/backup.rs)"),
     ("sandbox_revisions", "no panel reader over saved revisions (sandbox/services.rs)"),
-    ("sandbox_kube_overview", "no cluster overview function (sandbox/vm/cluster.rs)"),
     ("sandbox_service_publish", "no loopback publish for a running service's port (sandbox/local_servers.rs or sandbox/vm/networks.rs)"),
     ("sandbox_set_limits", "no live per-row limits writer (sandbox/resource_control.rs)"),
 ];
@@ -681,6 +681,7 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
                 .await
                 .unwrap_or_else(|error| refusal("invalid", format!("'{name}' stopped: {error}"), None))
             }
+            "sandbox_kube_overview" => kube_overview_answer(&asking_chat(&args)).await,
             "sandbox_os_get" => tokio::task::spawn_blocking(move || {
                 let chat = asking_chat(&args);
                 let os = if chat.is_empty() { String::new() } else { level::chosen_os(&chat) };
@@ -987,6 +988,18 @@ fn registry_answer(reg: &crate::sandbox::registry::Registry, name: &str, args: &
         return out;
     }
     json!({"ok": true, "connection": connection})
+}
+
+/// `sandbox_kube_overview`: the asking chat's cluster (`vm::cluster::ClusterMachine::overview`).
+/// Reads only. On Linux no container runs: an empty overview that says why.
+async fn kube_overview_answer(chat: &str) -> Value {
+    if chat.is_empty() {
+        return refusal("invalid", "'sandbox_kube_overview' needs the asking chat (chat_id); nothing ran.".into(), None);
+    }
+    if let Some(why) = crate::sandbox::vm::refusal_here(crate::sandbox::vm::Later::Cluster) {
+        return json!({"ok": true, "state": "unsupported", "reason": why, "cluster": null, "workloads": []});
+    }
+    crate::sandbox::vm::cluster::MACHINE.overview(chat).await
 }
 
 /// The asking chat (`chat_id`, else `conv_id`), or "".
@@ -4167,6 +4180,18 @@ mod tests {
         assert_eq!(saved.borrow()["c1"], "");
         let no_chat = os_set_answer(&fields(&[("os", json!("ubuntu"))]), |_, _| panic!("saved without a chat"));
         assert_eq!(no_chat["code"], "invalid");
+    }
+
+    #[tokio::test]
+    async fn the_kube_overview_is_served_and_a_chat_without_a_cluster_gets_an_empty_one() {
+        assert!(SERVED.contains(&"sandbox_kube_overview") && !UNSERVED.iter().any(|(n, _)| *n == "sandbox_kube_overview"));
+        assert_eq!(find("sandbox_kube_overview").map(|m| m.access), Some(Access::Read));
+        let none = call(api(), "sandbox_kube_overview", Fields::new(), Caller::Local).await;
+        assert_eq!(none["code"], "invalid", "no chat: {none}");
+        let out = call(api(), "sandbox_kube_overview", fields(&[("chat_id", json!("panel-kube-overview-chat"))]), Caller::Local).await;
+        assert_eq!((&out["ok"], &out["workloads"]), (&json!(true), &json!([])), "{out}");
+        let want = if crate::sandbox::vm::refusal_here(crate::sandbox::vm::Later::Cluster).is_some() { "unsupported" } else { "none" };
+        assert_eq!(out["state"], want, "{out}");
     }
 
     #[tokio::test]

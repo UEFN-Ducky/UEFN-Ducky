@@ -172,16 +172,43 @@ fn label<'a>(labels: &'a Value, key: &str) -> &'a str {
     labels[key].as_str().unwrap_or_default()
 }
 
-/// A health check's answer from podman's status text: `Up 3 minutes (healthy)` → true,
-/// `(unhealthy)` → false, no check or still starting → None.
+/// A health check's answer from podman's status text, for compose and lone containers alike:
+/// `Up 3 minutes (healthy)` → `"healthy"`, `(unhealthy)` → `"unhealthy"`, `(starting)` or
+/// `(health: starting)` → `"starting"`, no check → null.
 fn health(status: &str) -> Value {
     if status.contains("(unhealthy)") {
-        json!(false)
+        json!("unhealthy")
     } else if status.contains("(healthy)") {
-        json!(true)
+        json!("healthy")
+    } else if status.contains("starting)") {
+        json!("starting")
     } else {
         Value::Null
     }
+}
+
+/// A container's networks for the tab: each with the names other containers on it reach this
+/// one by. Compose gives a service its service name and its container name; a lone container
+/// is reached by its name.
+// ponytail: derived from the labels `podman ps` already lists (it shows no aliases); an
+// inspect per row would name custom `aliases:` too, at one engine call each.
+fn network_details(c: &Value, name: &str, service: &str) -> Vec<Value> {
+    let aliases: Vec<&str> = if service.is_empty() { vec![name] } else { vec![service, name] };
+    c["Networks"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|network| json!({"name": network, "aliases": aliases})).collect()
+}
+
+/// The ports the container listens on inside (`container_port`), published or not.
+fn container_ports(c: &Value) -> Vec<u64> {
+    let mut ports: Vec<u64> = c["Ports"].as_array().into_iter().flatten().filter_map(|p| p["container_port"].as_u64()).filter(|p| *p > 0).collect();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
+/// The services this one starts after, from compose's `com.docker.compose.depends_on` label
+/// (`db:service_started:false,cache:service_healthy:true`).
+fn depends_on(labels: &Value) -> Vec<String> {
+    label(labels, "com.docker.compose.depends_on").split(',').filter_map(|d| d.split(':').next()).map(str::trim).filter(|d| !d.is_empty()).map(String::from).collect()
 }
 
 /// `podman ps -a --format json` as inventory rows (kind `service`). Only vetted fields
@@ -204,7 +231,9 @@ pub fn parse_ps(text: &str) -> Result<Vec<Row>, String> {
                 })
                 .collect();
             let cluster = [label(labels, "ducky.cluster"), label(labels, "io.x-k8s.kind.cluster")].into_iter().find(|s| !s.is_empty()).unwrap_or_default();
+            let service = label(labels, "com.docker.compose.service");
             let detail = json!({
+                "network_details": network_details(c, &name, service), "container_ports": container_ports(c), "depends_on": depends_on(labels),
                 "image": c["Image"], "pod": c["PodName"].as_str().unwrap_or_default(), "infra": c["IsInfra"].as_bool().unwrap_or(false),
                 "ports": ports, "networks": c["Networks"].as_array().cloned().unwrap_or_default(), "created": c["Created"].as_f64().unwrap_or(0.0),
                 "project": label(labels, "com.docker.compose.project"), "service": label(labels, "com.docker.compose.service"),
@@ -426,6 +455,35 @@ mod tests {
 
     fn find<'a>(rows: &'a [Value], name: &str) -> &'a Value {
         rows.iter().find(|r| r["name"] == name).unwrap_or_else(|| panic!("no row {name}"))
+    }
+
+    #[test]
+    fn a_service_row_carries_health_networks_with_aliases_container_ports_and_depends_on() {
+        let ps = r#"[
+          {"Id":"w","Names":["shop-web-1"],"Image":"nginx","State":"running","Status":"Up 2 minutes (healthy)",
+           "Labels":{"ducky.chat":"chat-a","com.docker.compose.project":"shop","com.docker.compose.service":"web",
+                     "com.docker.compose.depends_on":"api:service_started:false,db:service_healthy:true"},
+           "Ports":[{"host_ip":"127.0.0.1","container_port":80,"host_port":8080,"range":1,"protocol":"tcp"},{"container_port":443,"host_port":0,"range":1}],
+           "Networks":["shop_default","shop_back"]},
+          {"Id":"d","Names":["shop-db-1"],"Image":"postgres","State":"running","Status":"Up 3 seconds (health: starting)",
+           "Labels":{"ducky.chat":"chat-a","com.docker.compose.project":"shop","com.docker.compose.service":"db"},"Networks":["shop_back"]},
+          {"Id":"x","Names":["api"],"Image":"python","State":"running","Status":"Up 1 hour (unhealthy)","Labels":{"ducky.chat":"chat-a"},"Networks":["podman"]},
+          {"Id":"n","Names":["plain"],"Image":"busybox","State":"running","Status":"Up 1 hour","Labels":{"ducky.chat":"chat-a"}}
+        ]"#;
+        let rows = parse_ps(ps).unwrap();
+        let d = |id: &str| -> Value { serde_json::from_str(&rows.iter().find(|r| r.id == id).unwrap().detail).unwrap() };
+        let web = d("w");
+        assert_eq!(web["health"], "healthy");
+        assert_eq!(web["network_details"], json!([
+            {"name": "shop_default", "aliases": ["web", "shop-web-1"]},
+            {"name": "shop_back", "aliases": ["web", "shop-web-1"]}
+        ]));
+        assert_eq!(web["container_ports"], json!([80, 443]), "published or not");
+        assert_eq!(web["depends_on"], json!(["api", "db"]));
+        assert_eq!(d("d")["health"], "starting");
+        let lone = d("x");
+        assert_eq!((&lone["health"], &lone["network_details"], &lone["depends_on"]), (&json!("unhealthy"), &json!([{"name": "podman", "aliases": ["api"]}]), &json!([])), "a lone container too");
+        assert_eq!((&d("n")["health"], &d("n")["network_details"], &d("n")["container_ports"]), (&Value::Null, &json!([]), &json!([])));
     }
 
     #[test]

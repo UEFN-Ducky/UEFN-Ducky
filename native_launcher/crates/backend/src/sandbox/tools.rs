@@ -927,7 +927,7 @@ async fn sandbox_kube_delete(args: Value, who: Value) -> Value {
 /// the containers' volumes (`containers::with_live`). A missing VM, runner or engine answers
 /// `disconnected` with its sentence. `download`: this call may fetch docker-compose first
 /// (only `sandbox_stack_up`). Blocks: call from `spawn_blocking`.
-fn stack_call(me: &agent_reads::Caller, sandbox: &std::path::Path, download: bool, f: impl FnOnce(&stacks::Ctx) -> Value) -> Value {
+pub(crate) fn stack_call(me: &agent_reads::Caller, sandbox: &std::path::Path, download: bool, f: impl FnOnce(&stacks::Ctx) -> Value) -> Value {
     let down = |why: String| agent_reads::failed(&why, "disconnected");
     let store = match stacks::production() {
         Ok(store) => store,

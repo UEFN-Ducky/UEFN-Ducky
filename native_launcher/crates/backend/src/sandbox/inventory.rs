@@ -285,7 +285,12 @@ fn services_of(inv: &Inventory) -> Vec<super::resource_control::Service> {
                 row: r.name.clone(),
                 running,
                 restarting: snap.live && r.state == "restarting",
-                healthy: d["health"].as_bool(),
+                // `rows::parse_ps` says "healthy", "unhealthy", "starting" or null.
+                healthy: match d["health"].as_str() {
+                    Some("healthy") => Some(true),
+                    Some("unhealthy") => Some(false),
+                    _ => None,
+                },
                 up_secs: if running && started > 0 { now_s.saturating_sub(started) } else { 0 },
                 // A `ducky.revision` label when the owner set one, else the container id: a
                 // recreated container is a new revision.

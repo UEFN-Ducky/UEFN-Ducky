@@ -1838,7 +1838,7 @@ fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory
     let refuse = |code: &str, error: String| json!({"ok": false, "code": code, "error": error});
     let action = text(args, "action");
     let served = match name {
-        "sandbox_action" => matches!(action.as_str(), "start" | "delete" | "stop" | "restart"),
+        "sandbox_action" => matches!(action.as_str(), "start" | "delete" | "remove" | "stop" | "restart"),
         _ => matches!(name, "sandbox_image_remove" | "sandbox_vm_start" | "sandbox_vm_stop"),
     };
     if !served {
@@ -1876,6 +1876,9 @@ fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory
             actions::image_remove(inv, Some(engine), &vm::OwnerKey::new(owner.clone(), owner), &click, &target, force, &op)
         }
         _ => {
+            if let Some(id) = target.strip_prefix(STACK_ROW) {
+                return stack_project_action(args, id, &action, op.0.clone(), defer, &owns_stack);
+            }
             let Some(row) = inv.snapshots().into_iter().flat_map(|s| s.rows).find(|r| r.id == target) else {
                 return refuse("not_found", format!("No row '{target}' in the Sandbox tab: refresh it."));
             };
@@ -1921,6 +1924,43 @@ fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory
             out
         }
     }
+}
+
+/// The tab's project rows: `stack:<chat>/<compose project>` (the rows' `detail.project`).
+const STACK_ROW: &str = "stack:";
+
+/// `sandbox_action` on a project row: start, stop, restart or remove of that chat's whole
+/// compose project as one tab job (`vm::stacks::stack_action` through the agents' own
+/// `tools::stack_call`). A project the chat doesn't own, or another asking chat's, is not
+/// found, as an unknown container row is; on Linux no container runs.
+fn stack_project_action(args: &Fields, id: &str, action: &str, key: String, defer: Defer, owns: &dyn Fn(&str, &str) -> bool) -> Value {
+    let not_found = || json!({"ok": false, "code": "not_found", "error": format!("No row '{STACK_ROW}{id}' in the Sandbox tab: refresh it.")});
+    let Some((chat, project)) = id.split_once('/').filter(|(chat, project)| !chat.is_empty() && !project.is_empty()) else {
+        return not_found();
+    };
+    let asking = [text(args, "chat_id"), text(args, "conv_id")].into_iter().find(|c| !c.is_empty());
+    if asking.is_some_and(|asking| asking != chat) || !owns(chat, project) {
+        return not_found();
+    }
+    if let Some(why) = vm::refusal_here(vm::Later::Stacks) {
+        return json!({"ok": false, "code": "unsupported", "error": why});
+    }
+    let (chat, project, action) = (chat.to_string(), project.to_string(), action.to_string());
+    defer(key, Box::new(move || {
+        let sandbox = match paths::sandbox_dir(&chat, false) {
+            Ok(dir) => dir,
+            Err(why) => return json!({"ok": false, "code": "not_found", "error": why}),
+        };
+        let me = tools::agent_reads::Caller { chat, project: String::new() };
+        let out = tools::stack_call(&me, &sandbox, false, |ctx| vm::stacks::stack_action(ctx, &project, &action));
+        relist_shared();
+        out
+    }))
+}
+
+/// Whether `chat` has the stack `project` up (by compose project or stack name).
+fn owns_stack(chat: &str, project: &str) -> bool {
+    vm::stacks::production().is_ok_and(|store| store.mine(chat).iter().any(|s| s.project == project || s.name == project))
 }
 
 /// A tab action's key: the rows' generation as the backend has it now.
@@ -2789,6 +2829,38 @@ mod tests {
     #[test]
     fn connect_hooks_connects_the_row_actions() {
         assert!(body_of("fn connect_hooks(").contains("panel::connect_row_actions(row_actions)"));
+    }
+
+    #[test]
+    fn a_project_row_action_is_one_tab_job_and_another_chats_project_is_not_found() {
+        let keys = Mutex::new(Vec::<String>::new());
+        let record: Defer = &|key: String, _work: Box<dyn FnOnce() -> Value + Send>| {
+            keys.lock().unwrap().push(key.clone());
+            json!({"ok": true, "job": {"id": key, "state": "running"}})
+        };
+        let owns = |chat: &str, project: &str| chat == "chat-a" && project == "ducky-1234abcd-shop";
+        let args = |chat: &str| Fields::from_iter([("chat_id".to_string(), json!(chat))]);
+        let linux = vm::refusal_here(vm::Later::Stacks);
+        for action in ["start", "stop", "restart", "remove"] {
+            let out = stack_project_action(&args("chat-a"), "chat-a/ducky-1234abcd-shop", action, format!("k-{action}"), record, &owns);
+            match linux {
+                Some(why) => assert_eq!((&out["code"], &out["error"]), (&json!("unsupported"), &json!(why)), "{out}"),
+                None => assert_eq!(out["job"]["id"], format!("k-{action}"), "{out}"),
+            }
+        }
+        let made = keys.lock().unwrap().len();
+        assert_eq!(made, if linux.is_some() { 0 } else { 4 }, "one job per click");
+        // Another chat asking, a project the chat doesn't own, or a malformed id: not found, no job.
+        for (asker, id) in [("chat-b", "chat-a/ducky-1234abcd-shop"), ("chat-a", "chat-a/someone-elses"), ("chat-a", "chat-a"), ("chat-a", "/x")] {
+            let out = stack_project_action(&args(asker), id, "stop", "k".into(), record, &owns);
+            assert_eq!(out["code"], "not_found", "{asker} {id}: {out}");
+        }
+        assert_eq!(keys.lock().unwrap().len(), made);
+        // `sandbox_action` sends a `stack:` id here (after the VM check, like a row) and serves remove.
+        let body = body_of("fn row_actions_with(");
+        assert!(body.contains("target.strip_prefix(STACK_ROW)") && body.contains("stack_project_action(args, id, &action, op.0.clone(), defer, &owns_stack)"));
+        assert!(body.contains("\"start\" | \"delete\" | \"remove\" | \"stop\" | \"restart\""));
+        assert!(body_of("fn stack_project_action(").contains("vm::stacks::stack_action(ctx, &project, &action)"), "the stack code's own path");
     }
 
     #[test]

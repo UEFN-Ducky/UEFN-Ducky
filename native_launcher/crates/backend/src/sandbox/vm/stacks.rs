@@ -654,6 +654,28 @@ pub fn stack_down(ctx: &Ctx, name: &str) -> Value {
     json!({"ok": true, "stack": stack.name, "kept_volumes": kept})
 }
 
+/// The Sandbox tab's project buttons on this chat's stack `which` (its compose project, as the
+/// rows' `detail.project` name it, or its stack name): `start`, `stop` and `restart` are one
+/// compose job for every service; `remove` (or `delete`) is [`stack_down`]. Another chat's
+/// project is not found.
+pub fn stack_action(ctx: &Ctx, which: &str, action: &str) -> Value {
+    let which = which.trim();
+    let Some(stack) = ctx.stacks.mine(&ctx.me.chat).into_iter().find(|s| s.project == which || s.name == which) else {
+        return failed(&format!("No stack '{which}' in this chat."), "not_found");
+    };
+    match action {
+        "remove" | "delete" => stack_down(ctx, &stack.name),
+        "start" | "stop" | "restart" => {
+            let args: Vec<String> = ["-p", stack.project.as_str(), action].map(str::to_string).to_vec();
+            match ctx.runner.compose(&args, None, UP_SECONDS) {
+                Ok(_) => json!({"ok": true, "stack": stack.name, "project": stack.project, "action": action, "services": ps(ctx.runner, &stack.project).unwrap_or_default()}),
+                Err(why) => failed(&format!("docker-compose {action} failed: {why}"), &format!("{action}_failed")),
+            }
+        }
+        _ => failed(&format!("A stack can be started, stopped, restarted or removed, not '{action}'."), "bad_request"),
+    }
+}
+
 /// `sandbox_stack_logs(name, service="", lines=200)`: the last lines, cut at 20,000 characters.
 pub fn stack_logs(ctx: &Ctx, name: &str, service: &str, lines: u32) -> Value {
     let Some(stack) = ctx.stacks.get(&ctx.me.chat, name.trim()) else {
@@ -1393,6 +1415,35 @@ mod tests {
         assert_eq!(downs.len(), 1);
         assert!(!downs[0].iter().any(|a| a == "someone-elses-project" || a == "-v"));
         assert_eq!(w.volumes.access(CHAT, "shop", "data").unwrap().state, volumes::State::Retained);
+    }
+
+    #[test]
+    fn a_project_button_is_one_compose_job_and_another_chats_project_is_not_found() {
+        let w = world("action");
+        let r = runner();
+        assert_eq!(up(&w, &r)["ok"], true);
+        let project = project_name(CHAT, "shop");
+        for action in ["stop", "start", "restart"] {
+            let before = r.calls().len();
+            // By the compose project the rows name, or by the stack's own name.
+            for which in [project.as_str(), "shop"] {
+                let out = stack_action(&ctx(&w, &r, CapsLevel::Total), which, action);
+                assert_eq!((&out["ok"], &out["action"], &out["project"]), (&json!(true), &json!(action), &json!(project)), "{out}");
+            }
+            let jobs: Vec<Vec<String>> = r.calls()[before..].iter().map(|(args, _)| args.clone()).filter(|args| !args.contains(&"ps".to_string())).collect();
+            assert_eq!(jobs, vec![vec!["-p".to_string(), project.clone(), action.into()]; 2], "one job per click for every service");
+        }
+        assert_eq!(stack_action(&ctx(&w, &r, CapsLevel::Total), "shop", "pause")["code"], "bad_request");
+        // Another chat asking for this chat's project: not found, nothing runs.
+        let other = Caller { chat: "another-chat".into(), project: "p".into() };
+        let theirs = Ctx { me: &other, ..ctx(&w, &r, CapsLevel::Total) };
+        let before = r.calls().len();
+        assert_eq!(stack_action(&theirs, &project, "stop")["code"], "not_found");
+        assert_eq!(r.calls().len(), before);
+        // Remove is the stack's own down: named data kept, the stack forgotten.
+        let removed = stack_action(&ctx(&w, &r, CapsLevel::Total), &project, "remove");
+        assert_eq!((&removed["ok"], &removed["kept_volumes"]), (&json!(true), &json!(["data"])), "{removed}");
+        assert!(w.stacks.get(CHAT, "shop").is_none());
     }
 
     #[test]
