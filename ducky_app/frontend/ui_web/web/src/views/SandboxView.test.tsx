@@ -44,7 +44,7 @@ import {
   panelTransport,
   rowsForPage,
   fromWire,
-  engineIds,
+  rollUpHealth,
 } from "./SandboxView";
 import type { ContainerSpec } from "./sandbox/RunImage";
 import type { NetworkRow } from "./sandbox/NetworksPage";
@@ -688,9 +688,16 @@ it("stacks and clusters left out: their pages show the sentence and offer no con
 const wire = (id: string, name: string, state: SandboxRow["state"], detail: Record<string, unknown>, conv_id = "c1"): SandboxRow =>
   ({ ...fixtureRow({ id, kind: "service", name, conv_id, state, ports: undefined, image: undefined }), detail: JSON.stringify(detail) }) as SandboxRow;
 const SHOP = [
-  wire("ctr-web", "shop-web-1", "running", { project: "shop", service: "web", image: "node:22", ports: [8080], networks: ["shop_default"] }),
-  wire("ctr-api", "shop-api-1", "running", { project: "shop", service: "api", image: "python:3.12", ports: [], networks: ["shop_default", "ducky-net-team"] }),
-  wire("ctr-db", "shop-db-1", "stopped", { project: "shop", service: "db", image: "postgres:16", ports: [], networks: ["shop_default"] }),
+  wire("ctr-web", "shop-web-1", "running", {
+    project: "shop", service: "web", image: "node:22", ports: [8080], networks: ["shop_default"], health: "healthy",
+    network_details: [{ name: "shop_default", aliases: ["web", "shop-web-1"] }], container_ports: [80, 443], depends_on: ["api"],
+  }),
+  wire("ctr-api", "shop-api-1", "running", {
+    project: "shop", service: "api", image: "python:3.12", ports: [], networks: ["shop_default", "ducky-net-team"], health: "unhealthy",
+    network_details: [{ name: "shop_default", aliases: ["api", "shop-api-1"] }, { name: "ducky-net-team", aliases: ["api", "shop-api-1"] }],
+    container_ports: [3000], depends_on: ["db"],
+  }),
+  wire("ctr-db", "shop-db-1", "stopped", { project: "shop", service: "db", image: "postgres:16", ports: [], networks: ["shop_default"], health: null }),
   wire("ctr-solo", "redis-1", "running", { image: "redis:7", ports: [6379], networks: ["podman"] }),
   wire("ctr-other", "blog-web-1", "running", { project: "blog", service: "web", image: "nginx", networks: ["ducky-net-team"] }, "c2"),
   wire("ctr-box", "ducky-box-c1", "running", { box: true }),
@@ -705,22 +712,34 @@ it("wire rows become one project over its containers, and networks list who is o
   ]);
   expect(rows.find((r) => r.id === "ctr-solo")).toMatchObject({ kind: "container", name: "redis-1", image: "redis:7", ports: [6379] });
   expect(rows.find((r) => r.id === "ctr-box")?.kind).toBe("service");
-  expect(engineIds(rows, shop.id)).toEqual(["ctr-web", "ctr-api", "ctr-db"]);
-  expect(engineIds(rows, "ctr-solo")).toEqual(["ctr-solo"]);
   // Podman's default bridge is no network row; a shared one lists both chats' containers.
   expect(rows.filter((r) => r.kind === "network").map((r) => r.name).sort()).toEqual(["ducky-net-team", "shop_default"]);
   const [team] = rowsForPage("networks", rows).filter((n) => n.id === "ducky-net-team") as NetworkRow[];
   expect(team).toMatchObject({ kind: "shared", sandboxes: ["c1", "c2"], participants: [{ project: "shop", joined: true }, { project: "blog", joined: true }] });
   expect(team.services.map((s) => `${s.project}/${s.name}`)).toEqual(["shop/api", "blog/web"]);
+  // Aliases and container ports per member; depends_on becomes the dependency list (a service of the same project).
+  const [own] = rowsForPage("networks", rows).filter((n) => n.id === "shop_default") as NetworkRow[];
+  expect(own.services.map((s) => [s.name, s.aliases, s.containerPort, s.hostPort, s.dependsOn])).toEqual([
+    ["web", ["shop-web-1"], 80, 8080, ["ctr-api"]], ["api", ["shop-api-1"], 3000, null, ["ctr-db"]], ["db", [], null, null, []],
+  ]);
   // The projects page: the stack with its containers' images and ports, and the lone container.
   const projects = rowsForPage("stacks", rows) as ProjectRow[];
-  expect(projects.find((p) => p.id === shop.id)?.services?.map((s) => [s.name, s.image, s.endpoints])).toEqual([
-    ["web", "node:22", ["localhost:8080"]], ["api", "python:3.12", []], ["db", "postgres:16", []],
+  expect(projects.find((p) => p.id === shop.id)?.services?.map((s) => [s.name, s.image, s.endpoints, s.health])).toEqual([
+    ["web", "node:22", ["localhost:8080"], "healthy"], ["api", "python:3.12", [], "unhealthy"], ["db", "postgres:16", [], undefined],
   ]);
+  // Any unhealthy container makes the project unhealthy.
+  expect(projects.find((p) => p.id === shop.id)?.health).toBe("unhealthy");
   expect(projects.find((p) => p.id === "ctr-solo")).toMatchObject({ kind: "image", image: "redis:7", endpoints: ["localhost:6379"] });
 });
 
-it("a project's Stop and Remove act on each of its containers", async () => {
+it("a project's health rolls up: unhealthy, then starting, then healthy", () => {
+  expect(rollUpHealth(["healthy", undefined, "unhealthy", "starting"])).toBe("unhealthy");
+  expect(rollUpHealth(["healthy", "starting"])).toBe("starting");
+  expect(rollUpHealth(["healthy", undefined])).toBe("healthy");
+  expect(rollUpHealth([undefined])).toBeUndefined();
+});
+
+it("a project's Stop and Remove are one action on the project; a container's its own", async () => {
   const rows = fromWire(SHOP);
   const transport = panelTransport({
     generation: () => 7, overview: () => null, rows: () => rows, open: vi.fn(), openByName: vi.fn(), goTo: vi.fn(), reload: vi.fn(),
@@ -729,9 +748,8 @@ it("a project's Stop and Remove act on each of its containers", async () => {
   api.sandbox_action.mockClear();
   await transport.run("stacks", "stop", ["stack:c1/shop"], signal);
   await transport.run("stacks", "remove", ["ctr-db"], signal);
-  expect(api.sandbox_action.mock.calls).toEqual([
-    ["ctr-web", "stop", 7], ["ctr-api", "stop", 7], ["ctr-db", "stop", 7], ["ctr-db", "delete", 7],
-  ]);
+  await transport.run("stacks", "remove", ["stack:c1/shop"], signal);
+  expect(api.sandbox_action.mock.calls).toEqual([["stack:c1/shop", "stop", 7], ["ctr-db", "delete", 7], ["stack:c1/shop", "delete", 7]]);
 });
 
 it("stacks offered: the Projects page lists the project and opens it to its containers", async () => {
@@ -743,6 +761,7 @@ it("stacks offered: the Projects page lists the project and opens it to its cont
   expect(await screen.findByText("shop (3 containers)", {}, { timeout: 4000 })).toBeTruthy();
   expect(screen.queryByText(NO_STACKS)).toBeNull();
   const row = screen.getByTestId("project-stack:c1/shop"); // the fixture's own "shop" stack is listed too
+  expect(row.querySelector("div")?.textContent).toContain("shop (3 containers)runningunhealthy");
   fireEvent.click(within(row).getByRole("button", { name: "Expand shop" }));
   const services = within(row).getByRole("list", { name: "shop services" });
   expect(within(services).getAllByRole("listitem").map((li) => li.querySelector("span")?.textContent)).toEqual(["web", "api", "db"]);

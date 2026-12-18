@@ -1,9 +1,64 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { KubernetesPane, MAX_LOG_LINES, budgetShortfall, type KubeApi, type KubeOverview } from "./KubernetesPane";
+import { KubernetesPane, MAX_LOG_LINES, budgetShortfall, fromKubeWire, panelKubeApi, type KubeApi, type KubeOverview, type KubeWire } from "./KubernetesPane";
+
+const panel = vi.hoisted(() => ({ sandbox_kube_overview: vi.fn(), sandbox_kube_action: vi.fn() }));
+vi.mock("../../hooks/usePanelApi", () => ({ getApi: () => panel }));
 
 afterEach(cleanup);
+
+// ── The overview as the backend serves it (`sandbox_kube_overview`) ──
+
+const RUNNING: KubeWire = {
+  ok: true,
+  state: "running",
+  cluster: "ducky-c1",
+  workloads: [{
+    name: "web", namespace: "default", kind: "Deployment",
+    pods: [{
+      name: "web-7d9f-abc", state: "CrashLoopBackOff", restarts: 4,
+      containers: [{ name: "app", state: "waiting", reason: "CrashLoopBackOff", restarts: 4 }, { name: "sidecar", state: "running", restarts: 0 }],
+      events: [{ type: "Warning", reason: "BackOff", message: "restarting failed container" }, { type: "Normal", reason: "Pulled", message: "image pulled" }],
+    }],
+  }],
+};
+
+const wireApi = (w: KubeWire): KubeApi => ({ overview: async () => fromKubeWire(w), action: vi.fn() });
+
+it("a running cluster shows workloads, pods and each pod's containers", async () => {
+  render(<KubernetesPane api={wireApi(RUNNING)} />);
+  const pod = await screen.findByTestId("pod-default/web-7d9f-abc");
+  expect(pod.textContent).toContain("web-7d9f-abc: crashloop");
+  expect(pod.textContent).toContain("4 restarts");
+  expect(pod.textContent).toContain("BackOff: restarting failed container"); // the newest event
+  const containers = within(pod).getByRole("list", { name: "Containers of web-7d9f-abc" });
+  expect(within(containers).getAllByRole("listitem").map((li) => li.textContent)).toEqual([
+    "app: waiting (CrashLoopBackOff) · 4 restarts", "sidecar: running",
+  ]);
+  expect(screen.getByText("ducky-c1: running")).toBeTruthy();
+  expect(screen.getByText("Deployment/web")).toBeTruthy();
+});
+
+it("no cluster shows the Start state; a refusal or an unsupported PC says why", async () => {
+  render(<KubernetesPane api={wireApi({ ok: true, state: "none", cluster: null, workloads: [] })} />);
+  const start = (await screen.findByRole("button", { name: "Start a real cluster…" })) as HTMLButtonElement;
+  expect(start.disabled).toBe(false);
+  expect(screen.getByText("No workloads yet.")).toBeTruthy();
+  cleanup();
+  render(<KubernetesPane api={wireApi({ ok: true, state: "unsupported", reason: "Containers are not on Linux.", cluster: null, workloads: [] })} />);
+  expect((await screen.findByTestId("kube-start-block")).textContent).toBe("Containers are not on Linux.");
+  cleanup();
+  render(<KubernetesPane api={wireApi({ ok: false, state: "unreachable", error: "kubectl failed" })} />);
+  expect((await screen.findByRole("alert")).textContent).toContain("kubectl failed");
+});
+
+it("the panel call names the chat and the project", async () => {
+  panel.sandbox_kube_overview.mockResolvedValue(RUNNING);
+  const r = await panelKubeApi("c1").overview("shop");
+  expect(panel.sandbox_kube_overview).toHaveBeenCalledWith({ project: "shop", chat_id: "c1" });
+  expect(r.ok && r.overview.workloads[0].pods[0].containers?.length).toBe(2);
+});
 
 const base = (over: Partial<KubeOverview> = {}): KubeOverview => ({
   mode: "files",

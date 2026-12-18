@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import NetworksPage, {
   NETWORK_COMMANDS,
   aliasCollisions,
+  memberText,
   previewPort,
   statusLabel,
   type NetService,
@@ -67,7 +68,8 @@ describe("NetworksPage members", () => {
       { id: "ducky-net-team", name: "ducky-net-team", kind: "shared", sandboxes: ["c1", "c2"], participants: [{ project: "shop", joined: true }, { project: "blog", joined: true }], services: [api, blogWeb] },
       { id: "empty", name: "empty", kind: "project", participants: [], services: [] },
     ]);
-    expect(screen.getByTestId("members-ducky-net-team").textContent).toBe("ducky-net-team · sandboxes: c1, c2 · containers: api (shop), web (blog)");
+    expect(screen.getByTestId("members-ducky-net-team").textContent).toBe("ducky-net-team · sandboxes: c1, c2 · containers: api (shop, port 3000), web (blog, port 80)");
+    expect(memberText({ ...db, aliases: ["postgres", "shop-db-1"] })).toBe("db (shop, port 5432, also postgres, shop-db-1)");
     expect(screen.getByTestId("members-empty").textContent).toBe("empty · containers: none");
   });
 });

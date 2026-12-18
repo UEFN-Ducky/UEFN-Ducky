@@ -176,8 +176,10 @@ const selectionKey = (s: Selection) => (s ? (s.kind === "row" ? `row:${s.id}` : 
 
 // ── Wire rows: `sandbox_rows` lists each container as a `service` row; what it belongs to is in `detail` ──
 
-/** Id prefix of a project row the tab makes from its containers (no engine row has it). */
+/** Id prefix of a project row the tab makes from its containers; `sandbox_action` takes it as one compose job. */
 export const STACK_ID = "stack:";
+
+export type Health = "healthy" | "unhealthy" | "starting";
 
 /** A container on a network, as the network's row lists it. */
 export interface NetMember {
@@ -190,8 +192,15 @@ export interface NetMember {
   name: string;
   running: boolean;
   ports: number[];
+  /** Names other containers on this network reach it by. */
+  aliases: string[];
+  /** Ports it listens on inside, published or not. */
+  containerPorts: number[];
+  /** Compose services it starts after. */
+  dependsOn: string[];
 }
-export type NetMemberRow = SandboxRow & { members?: NetMember[] };
+/** A row as the tab keeps it: a container's or project's health, a network's members. */
+export type NetMemberRow = SandboxRow & { members?: NetMember[]; health?: Health };
 
 interface WireDetail {
   project?: string;
@@ -203,6 +212,15 @@ interface WireDetail {
   image?: string;
   ports?: number[];
   networks?: string[];
+  health?: Health | null;
+  network_details?: { name: string; aliases?: string[] }[];
+  container_ports?: number[];
+  depends_on?: string[];
+}
+
+/** A project's health from its containers': any unhealthy is unhealthy, then starting, then healthy. */
+export function rollUpHealth(health: readonly (Health | undefined)[]): Health | undefined {
+  return (["unhealthy", "starting", "healthy"] as const).find((h) => health.includes(h));
 }
 
 /** Podman's default bridge: every lone container is on it, so it says nothing about who talks to whom. */
@@ -232,7 +250,7 @@ export function fromWire(items: readonly SandboxRow[]): SandboxRow[] {
       continue;
     }
     const ports = d.ports ?? [];
-    const row: SandboxRow = { ...r, kind: "container", image: d.image || undefined, ports };
+    const row: NetMemberRow = { ...r, kind: "container", image: d.image || undefined, ports, health: d.health ?? undefined };
     if (d.project) {
       const id = `${STACK_ID}${r.conv_id ?? ""}/${d.project}`;
       const stack = stacks.get(id) ?? { ...r, id, kind: "stack", name: d.project, project: d.project, image: undefined, ports: [], meter: null };
@@ -244,12 +262,17 @@ export function fromWire(items: readonly SandboxRow[]): SandboxRow[] {
     out.push(row);
     for (const net of d.networks ?? []) {
       if (net === DEFAULT_NET) continue;
+      const aliases = d.network_details?.find((n) => n.name === net)?.aliases ?? [];
       nets.set(net, [...(nets.get(net) ?? []), {
         id: r.id, conv_id: r.conv_id ?? "", container: r.name, project: d.project ?? "", name: row.name, running: r.state === "running", ports,
+        aliases: aliases.filter((a) => a !== row.name), containerPorts: d.container_ports ?? [], dependsOn: d.depends_on ?? [],
       }]);
     }
   }
-  out.push(...stacks.values());
+  for (const stack of stacks.values()) {
+    const health = rollUpHealth(out.filter((c) => c.parent_id === stack.id).map((c) => (c as NetMemberRow).health));
+    out.push(health ? ({ ...stack, health } as NetMemberRow) : stack);
+  }
   for (const [name, members] of nets) {
     const convs = [...new Set(members.map((m) => m.conv_id))];
     const first = items.find((r) => r.id === members[0].id)!;
@@ -260,11 +283,6 @@ export function fromWire(items: readonly SandboxRow[]): SandboxRow[] {
     out.push(net);
   }
   return out;
-}
-
-/** The engine rows `id` stands for: a project row is its containers. */
-export function engineIds(rows: readonly SandboxRow[], id: string): string[] {
-  return id.startsWith(STACK_ID) ? rows.filter((r) => r.parent_id === id).map((r) => r.id) : [id];
 }
 
 /** A group per sandbox (also one with no rows); networks become 'shared' tags, stack services nest. */
@@ -640,17 +658,21 @@ export function rowsForPage(page: SandboxPageId, all: readonly SandboxRow[]): Sa
           kind: r.kind === "stack" ? "compose" : "image",
           ownerChatId: r.conv_id,
           state: projectState(r),
+          health: (r as NetMemberRow).health,
           image: r.kind === "stack" ? undefined : r.image,
           endpoints: r.ports?.map((p) => `localhost:${p}`),
           cpuPct: r.meter?.cpu_percent,
           memMb: r.meter?.memory_mb,
           services: all.filter((s) => s.parent_id === r.id).map((s) => ({
-            id: s.id, name: s.name, state: projectState(s), image: s.image, endpoints: s.ports?.map((p) => `localhost:${p}`),
+            id: s.id, name: s.name, state: projectState(s), health: (s as NetMemberRow).health, image: s.image, endpoints: s.ports?.map((p) => `localhost:${p}`),
           })),
           lastSeen: new Date(r.updated * 1000).toISOString(),
           stale: r.stale,
         }));
-    case "networks":
+    case "networks": {
+      // depends_on names a service of the same project, on whichever network it shares.
+      const every = all.flatMap((r) => (r as NetMemberRow).members ?? []);
+      const idOf = (project: string, name: string) => every.find((m) => m.project === project && m.name === name)?.id;
       return all.filter((r) => r.kind === "network").map((r): NetworkRow => {
         const members = (r as NetMemberRow).members ?? [];
         const projects = [...new Set(members.map((m) => m.project || m.container))];
@@ -661,11 +683,13 @@ export function rowsForPage(page: SandboxPageId, all: readonly SandboxRow[]): Sa
           participants: members.length ? projects.map((project) => ({ project, joined: true })) : r.project ? [{ project: r.project, joined: true }] : [],
           sandboxes: [...new Set(members.map((m) => m.conv_id).filter(Boolean))],
           services: members.map((m) => ({
-            id: m.id, project: m.project || m.container, name: m.name, aliases: [], containerPort: null, hostPort: m.ports[0] ?? null,
-            owner: m.running ? m.container : null, state: m.running ? "reachable" : "last_known", dependsOn: [],
+            id: m.id, project: m.project || m.container, name: m.name, aliases: m.aliases, containerPort: m.containerPorts[0] ?? null, hostPort: m.ports[0] ?? null,
+            owner: m.running ? m.container : null, state: m.running ? "reachable" : "last_known",
+            dependsOn: m.project ? m.dependsOn.map((d) => idOf(m.project, d)).filter((id): id is string => !!id) : [],
           })),
         };
       });
+    }
     case "clusters":
       return all.filter((r) => r.kind === "cluster");
     default:
@@ -699,8 +723,7 @@ export function panelTransport(env: ShellEnv): SandboxTransport {
     async run(_page, commandId, rowIds) {
       const gen = env.generation();
       const each = async (call: (id: string) => Promise<unknown>) => {
-        const ids = rowIds.flatMap((id) => engineIds(env.rows(), id));
-        for (const r of await Promise.all(ids.map(call))) if (refused(r)) throw new CallError({ error: r.error ?? "Refused", fix: r.fix });
+        for (const r of await Promise.all(rowIds.map(call))) if (refused(r)) throw new CallError({ error: r.error ?? "Refused", fix: r.fix });
       };
       switch (commandId) {
         case "refresh":
@@ -1060,11 +1083,11 @@ function buildPageMounts(env: ShellEnv): SandboxPageMount[] {
       props: (ctx) => ctx,
     }),
     definePage<SandboxPageProps>({ id: "networks", title: "Networks", load: () => import("./sandbox/NetworksPage"), props: (ctx) => ctx }),
-    definePage<SandboxPageProps>({
+    definePage<SandboxPageProps & { chatId?: string }>({
       id: "clusters",
       title: "Clusters",
       load: async () => ({ default: laterOr(["cluster", "kube"], (await import("./sandbox/KubernetesPane")).default) }),
-      props: (ctx) => ctx,
+      props: (ctx) => ({ ...ctx, chatId: env.chatId() }),
     }),
     definePage<SandboxPageProps>({ id: "budgets", title: "Use and limits", load: async () => ({ default: BudgetsPage }), props: (ctx) => ctx }),
     definePage<BuildsPageProps>({
@@ -1409,11 +1432,8 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
     row?.focus();
   }, [selection]);
 
-  /** `sandbox_action` on a row; a project row acts on each of its containers, settled together. */
-  const rowAction = (r: SandboxRow, action: "start" | "stop" | "delete") => {
-    if (!r.id.startsWith(STACK_ID)) return getApi()?.sandbox_action?.(r.id, action, generation.current);
-    return Promise.allSettled(engineIds(rows ?? [], r.id).map((id) => Promise.resolve(getApi()?.sandbox_action?.(id, action, generation.current))));
-  };
+  /** `sandbox_action` on a row; a project row (`stack:<chat>/<project>`) is one compose job. */
+  const rowAction = (r: SandboxRow, action: "start" | "stop" | "delete") => getApi()?.sandbox_action?.(r.id, action, generation.current);
   const stopRow = (r: SandboxRow) =>
     act(r.id, `Stop ${r.name}`, () =>
       r.kind === "app"

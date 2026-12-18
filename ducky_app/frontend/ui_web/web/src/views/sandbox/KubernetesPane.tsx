@@ -39,6 +39,16 @@ export interface KubePod {
   /** Newest last; the backend keeps a short tail. */
   events: string[];
   meter?: SandboxMeter | null;
+  containers?: KubeContainer[];
+}
+
+export interface KubeContainer {
+  name: string;
+  /** "running" | "waiting" | "terminated" */
+  state: string;
+  /** Why it waits or ended, e.g. CrashLoopBackOff. */
+  reason?: string;
+  restarts?: number;
 }
 
 export interface KubeWorkload {
@@ -139,16 +149,90 @@ const POD_BAD = new Set(["failed", "crashloop"]);
 
 /** Panel methods not yet in PanelApi's type; the backend serves them under these names. */
 interface KubePanelMethods {
-  sandbox_kube_overview?: KubeApi["overview"];
+  sandbox_kube_overview?: (args: { project: string; chat_id: string }) => Promise<unknown>;
   sandbox_kube_action?: KubeApi["action"];
 }
 
 const disconnected = { ok: false as const, code: "disconnected" as const, error: "Ducky's backend is not answering" };
 
-export function panelKubeApi(): KubeApi {
+/** `sandbox_kube_overview` as the backend answers it: the chat's cluster and what runs in it. */
+export interface KubeWire {
+  ok: boolean;
+  /** none | stopped | running | unsupported | unreachable */
+  state?: string;
+  cluster?: string | null;
+  reason?: string;
+  error?: string;
+  code?: SandboxErrorCode;
+  fix?: string;
+  generation?: number;
+  workloads?: {
+    name: string;
+    namespace: string;
+    kind: string;
+    pods: {
+      name: string;
+      state: string;
+      restarts: number;
+      containers?: KubeContainer[];
+      events?: { type?: string; reason?: string; message?: string; count?: number }[];
+    }[];
+  }[];
+}
+
+/** A cluster's size by default (Clusters budget, automatic): the overview doesn't send one. */
+const CLUSTER_SIZE = { memory_mb: 4096, cpus: 2 };
+
+const POD_STATE: Record<string, KubePod["state"]> = { Running: "running", Pending: "pending", Failed: "failed", Succeeded: "stopped", CrashLoopBackOff: "crashloop" };
+
+/** The backend's overview as the page's: a cluster it names is Ducky's own (it is found in Ducky's registry). */
+export function fromKubeWire(w: KubeWire): SandboxReply<{ overview: KubeOverview }> {
+  if (!w.ok) return { ok: false, code: w.code ?? "unavailable", error: w.error ?? "The cluster didn't answer.", fix: w.fix } as SandboxReply<{ overview: KubeOverview }>;
+  const running = w.state === "running";
+  const cluster: KubeCluster | null = w.cluster
+    ? { id: w.cluster, name: w.cluster, state: running ? "running" : "stopped", owned: true, ...CLUSTER_SIZE, meter: null, discards: [] }
+    : null;
+  const overview: KubeOverview = {
+    mode: cluster ? "cluster" : "files",
+    machine: w.state === "unsupported" ? "none" : "ready",
+    machine_fix: w.reason,
+    cluster,
+    required: CLUSTER_SIZE,
+    budget: { kind: "clusters", auto: true, ...CLUSTER_SIZE },
+    supports: running ? [] : ["cluster_start"],
+    unsupported: [],
+    workloads: (w.workloads ?? []).map((wl) => ({
+      id: `${wl.namespace}/${wl.kind}/${wl.name}`,
+      namespace: wl.namespace,
+      kind: wl.kind,
+      name: wl.name,
+      pods: wl.pods.map((p) => ({
+        id: `${wl.namespace}/${p.name}`,
+        name: p.name,
+        namespace: wl.namespace,
+        state: POD_STATE[p.state] ?? (p.state.toLowerCase() as KubePod["state"]),
+        restarts: p.restarts,
+        // The backend sends the newest first; the page shows the last as the newest.
+        events: (p.events ?? []).map((e) => [e.reason, e.message].filter(Boolean).join(": ")).reverse(),
+        containers: p.containers ?? [],
+      })),
+    })),
+    manifests: [],
+    images: [],
+  };
+  return { ok: true, generation: w.generation ?? 0, overview } as SandboxReply<{ overview: KubeOverview }>;
+}
+
+export function panelKubeApi(chatId = ""): KubeApi {
   const api = () => getApi() as unknown as KubePanelMethods | null;
   return {
-    overview: (project) => api()?.sandbox_kube_overview?.(project) ?? Promise.resolve(disconnected),
+    // ponytail: an object, so `chat_id` reaches the backend once the contract lists it.
+    overview: async (project) => {
+      const r = await api()?.sandbox_kube_overview?.({ project: project ?? "", chat_id: chatId });
+      if (!r) return disconnected;
+      const w = r as KubeWire & { overview?: KubeOverview };
+      return w.overview ? (w as unknown as SandboxReply<{ overview: KubeOverview }>) : fromKubeWire(w);
+    },
     action: (a, args, g) => api()?.sandbox_kube_action?.(a, args, g) ?? Promise.resolve(disconnected),
   };
 }
@@ -483,6 +567,17 @@ function Workloads({
                       Logs
                     </button>
                   )}
+                  {p.containers && p.containers.length > 0 && (
+                    <ul aria-label={`Containers of ${p.name}`}>
+                      {p.containers.map((c) => (
+                        <li key={c.name} className={c.state === "running" ? undefined : styles.bad}>
+                          {c.name}: {c.state}
+                          {c.reason ? ` (${c.reason})` : ""}
+                          {c.restarts ? ` · ${c.restarts} restarts` : ""}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                 </div>
               ))}
             </div>
@@ -503,7 +598,7 @@ function RefusalNote({ r }: { r: Refusal }) {
 }
 
 /** The "clusters" slot's page: the shell imports this lazily when the tab opens. */
-export default function ClustersPage({ narrow, captureFocus }: SandboxPageProps) {
-  const api = useMemo(panelKubeApi, []);
+export default function ClustersPage({ narrow, captureFocus, chatId = "" }: SandboxPageProps & { chatId?: string }) {
+  const api = useMemo(() => panelKubeApi(chatId), [chatId]);
   return <KubernetesPane api={api} narrow={narrow} captureFocus={captureFocus} />;
 }

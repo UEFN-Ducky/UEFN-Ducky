@@ -55,6 +55,12 @@ export function allServices(rows: readonly NetworkRow[]): NetService[] {
   return [...byId.values()];
 }
 
+/** "api (shop, port 3000, also db-1)": a member with the port it listens on and the other names it answers to. */
+export function memberText(s: NetService): string {
+  const extra = [s.project, s.containerPort != null ? `port ${s.containerPort}` : "", s.aliases.length ? `also ${s.aliases.join(", ")}` : ""];
+  return `${s.name} (${extra.filter(Boolean).join(", ")})`;
+}
+
 export function serviceUrl(s: NetService): string | null {
   return s.hostPort != null && s.probe !== "no_binding" ? `http://127.0.0.1:${s.hostPort}` : null;
 }
@@ -261,7 +267,7 @@ export default function NetworksPage(p: SandboxPageProps) {
             <li key={n.id} data-testid={`members-${n.id}`}>
               <strong>{n.name}</strong>
               {n.sandboxes?.length ? <span> · sandboxes: {n.sandboxes.join(", ")}</span> : null}
-              <span> · containers: {n.services.length ? n.services.map((s) => `${s.name} (${s.project})`).join(", ") : "none"}</span>
+              <span> · containers: {n.services.length ? n.services.map(memberText).join(", ") : "none"}</span>
             </li>
           ))}
         </ul>
