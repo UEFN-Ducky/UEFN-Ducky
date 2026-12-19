@@ -1,4 +1,5 @@
-"""OpenAI speech-to-text: batch Whisper REST + Realtime ephemeral client secret."""
+"""Speech-to-text for recorded audio: Ducky's offline Whisper or OpenAI, as Settings → Voice
+picks (the other one is the fallback); plus OpenAI Realtime's ephemeral client secret."""
 
 from __future__ import annotations
 
@@ -142,7 +143,67 @@ def _post_json(url: str, *, api_key: str, body: dict[str, Any], timeout: float =
     return payload
 
 
+_WAV_MIMES = frozenset({"audio/wav", "audio/x-wav", "audio/pcm"})
+
+
+def _openai_first() -> bool:
+    """Settings → Voice listen engine is OpenAI; anything else (system default, Whisper) tries offline first."""
+    try:
+        from frontend.settings import PanelSettings
+
+        return PanelSettings.load().voice_stt_provider == "openai"
+    except Exception:
+        return False
+
+
+def _offline_transcribe(b64_audio: str, setup: bool) -> dict[str, Any]:
+    """Ducky's own offline Whisper (Ducky-Backend serves it): 16 kHz mono WAV, no key, no account."""
+    try:
+        from backend.uefn_plugins.plugin_host import rust
+
+        if not rust.call("voice_whisper_installed", {}, timeout=15):
+            if not setup:
+                return {"ok": False, "code": "not_installed",
+                        "error": "Offline speech isn't set up yet: press the mic (Dictate) in a chat once."}
+            done = rust.call("voice_whisper_install", {}, timeout=None) or {}
+            if not done.get("ok"):
+                return {"ok": False, "error": str(done.get("error") or "Offline speech setup failed.")}
+        out = rust.call("voice_whisper_transcribe", {"b64_audio": b64_audio}, timeout=180)
+    except Exception as exc:  # no Ducky-Backend (tests, scripts) or it refused
+        return {"ok": False, "error": f"Offline speech: {exc}"}
+    return out if isinstance(out, dict) else {"ok": False, "error": "Offline speech gave no answer."}
+
+
 def transcribe_audio(
+    b64_audio: str,
+    mime: str = "audio/webm",
+    *,
+    model: str = _DEFAULT_MODEL,
+    setup_offline: bool = False,
+) -> dict[str, Any]:
+    """Words from a base64 audio blob with whatever engine this PC has: Settings → Voice's
+    choice first, the other as fallback. Offline Whisper takes WAV only; ``setup_offline``
+    lets it download itself (~580 MB, once) when nothing else worked."""
+    wav = (mime or "").split(";")[0].strip().lower() in _WAV_MIMES
+    tries = [lambda: _openai_transcribe(b64_audio, mime, model=model)]
+    if wav:
+        tries.insert(len(tries) if _openai_first() else 0, lambda: _offline_transcribe(b64_audio, False))
+    errors, missing = [], False
+    for attempt in tries:
+        out = attempt()
+        if out.get("ok"):
+            return out
+        missing = missing or out.get("code") == "not_installed"
+        errors.append(str(out.get("error") or "failed"))
+    if wav and setup_offline and missing:
+        out = _offline_transcribe(b64_audio, True)
+        if out.get("ok"):
+            return out
+        errors.append(str(out.get("error") or "failed"))
+    return {"ok": False, "error": " · ".join(dict.fromkeys(errors))}
+
+
+def _openai_transcribe(
     b64_audio: str,
     mime: str = "audio/webm",
     *,
