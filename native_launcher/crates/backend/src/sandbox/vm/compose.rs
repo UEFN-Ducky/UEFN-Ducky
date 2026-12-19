@@ -138,9 +138,17 @@ where
     let under = folder.clone();
     tokio::task::spawn_blocking(move || paths::private_base_first(&under)).await.map_err(|error| error.to_string())??;
     tokio::fs::create_dir_all(&folder).await.map_err(|error| format!("compose folder: {error}"))?;
-    let part = folder.join(format!("{}.part", spec.check));
+    // Its own name per call: `LOCK` holds one process only, and two Ducky processes on one app
+    // data shared `<check>.part`; one moved it while the other still wrote it (os error 2).
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let part = folder.join(format!("{}.{}-{}.part", spec.check, std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let installed = |target: PathBuf| async move { tokio::fs::metadata(&target).await.map(|meta| meta.is_file()).unwrap_or(false) };
     if let Err(error) = download(part.clone()).await {
         let _ = tokio::fs::remove_file(&part).await;
+        // Another process installed it meanwhile: hash-checked, the same file.
+        if installed(target.clone()).await {
+            return Ok(target);
+        }
         let host = spec.url.split('/').nth(2).unwrap_or(spec.url);
         return Err(format!("docker-compose {} could not be downloaded from {host}: {error}", spec.version));
     }
@@ -149,7 +157,13 @@ where
         use std::os::unix::fs::PermissionsExt;
         tokio::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755)).await.map_err(|error| error.to_string())?;
     }
-    tokio::fs::rename(&part, &target).await.map_err(|error| format!("compose install: {error}"))?;
+    if let Err(error) = tokio::fs::rename(&part, &target).await {
+        let _ = tokio::fs::remove_file(&part).await;
+        // Windows refuses to replace a file in use: the other process's copy stays and serves.
+        if !installed(target.clone()).await {
+            return Err(format!("compose install: {error}"));
+        }
+    }
     Ok(target)
 }
 
@@ -469,6 +483,41 @@ mod tests {
         // The real download keeps its pin and its hash check.
         let source = include_str!("compose.rs");
         assert!(source.contains("fetch::download(spec.url, &part, MAX_BYTES, spec.sha256, 1800.0)"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The download as `fetch::save_stream` makes it: `<part>.part`, then moved onto `part`.
+    async fn staged(part: PathBuf, gate: std::sync::Arc<tokio::sync::Barrier>) -> Result<(), String> {
+        let mut staging = part.clone().into_os_string();
+        staging.push(".part");
+        tokio::fs::write(&staging, b"compose").await.map_err(|e| e.to_string())?;
+        gate.wait().await;
+        tokio::fs::rename(&staging, &part).await.map_err(|e| e.to_string())
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    async fn two_first_downloads_at_once_both_end_with_the_binary() {
+        // The Windows CI runner: parallel Ducky processes on one app data shared one `.part`
+        // name; the second move found nothing ("cannot find the file specified").
+        let root = std::env::temp_dir().join(format!("ducky-compose-race-{}", crate::api::uuid4()));
+        let spec = row(Os::Linux, Arch::X64).unwrap();
+        let gate = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let (a, b) = tokio::join!(ensure_compose_in(&root, spec, |part| staged(part, gate.clone())), ensure_compose_in(&root, spec, |part| staged(part, gate.clone())));
+        let target = binary_in(&root, spec);
+        assert_eq!((a, b), (Ok(target.clone()), Ok(target.clone())));
+        assert_eq!(std::fs::read(&target).unwrap(), b"compose");
+        let left: Vec<_> = std::fs::read_dir(target.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, [target.file_name().unwrap().to_os_string()], "no part file stays");
+        // A download that fails because another process installed the binary meanwhile.
+        let _ = std::fs::remove_file(&target);
+        let other = target.clone();
+        let got = ensure_compose_in(&root, spec, |_| async move {
+            std::fs::write(&other, b"theirs").unwrap();
+            Err("The system cannot find the file specified. (os error 2)".to_string())
+        })
+        .await;
+        assert_eq!(got, Ok(target.clone()));
         let _ = std::fs::remove_dir_all(&root);
     }
 

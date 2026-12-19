@@ -586,12 +586,13 @@ impl Ctx<'_> {
     }
 }
 
-/// `file` (sandbox-relative) as a real path inside the sandbox.
+/// `file` (sandbox-relative) as a real path inside the sandbox, in its own case: a VM box
+/// reads it on Linux, where `norm`'s one case on Windows would name another file.
 fn inside_sandbox(sandbox: &Path, file: &str) -> Result<PathBuf, String> {
     let given = Path::new(file.trim());
     let bad = file.trim().is_empty() || given.is_absolute() || file.contains(':') || file.split(['/', '\\']).any(|part| part == "..");
-    let real = norm(&sandbox.join(given));
-    if bad || !real.starts_with(norm(sandbox)) {
+    let real = super::super::paths::resolved(&sandbox.join(given));
+    if bad || !super::super::paths::fold_case(&real).starts_with(norm(sandbox)) {
         return Err(format!("file must be a compose file inside this chat's sandbox, like work/compose.yaml: {file}"));
     }
     if !real.is_file() {
@@ -859,7 +860,7 @@ fn production_in(cell: &'static OnceLock<Stacks>, root: impl FnOnce() -> PathBuf
 pub const NO_VM: &str = "Ducky's Linux VM hasn't started in this Ducky run, so no stack can be reached. Start a container or stack first.";
 pub const VM_STOPPED: &str = "Ducky's Linux VM is stopped. Start a container or stack to wake it, then try again.";
 pub const VM_NOT_SET_UP: &str = "Ducky's Linux VM isn't set up on this PC. Set it up from the sandbox tab first.";
-pub const NO_BOX: &str = "This sandbox's VM box isn't ready yet; open a terminal in the sandbox once to create it.";
+pub const NO_BOX: &str = "This sandbox's VM box isn't running yet; sandbox_stack_up starts it.";
 pub const NO_COMPOSE: &str = "docker-compose isn't downloaded yet: it downloads with the first sandbox_stack_up.";
 
 /// What [`live_runner`] reads about this PC; read only, nothing is started or woken.
@@ -995,7 +996,36 @@ pub fn vm_away(error: &str) -> bool {
 /// call that starts a stack to "start a container or stack" first, and its pick refused a PC
 /// without the binary before the download could run. Blocking.
 pub fn live_runner_downloading(chat: &str) -> Result<Live, String> {
-    starting_runner(wake_vm, || live_runner(chat), |linux| block_on(compose::ensure_pinned(linux))?)
+    let on_vm = walls::level::level_for(chat) == walls::level::Level::Vm;
+    let ready = || box_ready(on_vm, || start_chat_box(chat), Instant::now() + BOX_WAIT, BOX_LOOK);
+    starting_runner(|| wake_vm().and_then(|()| ready()), || live_runner(chat), |linux| block_on(compose::ensure_pinned(linux))?)
+}
+
+/// How long `sandbox_stack_up` waits for its sandbox's box: its own `up` bound.
+const BOX_WAIT: Duration = Duration::from_secs(UP_SECONDS);
+const BOX_LOOK: Duration = Duration::from_secs(3);
+
+fn start_chat_box(chat: &str) -> Result<super::guest::BoxReady, String> {
+    super::start_box(chat, &super::super::paths::sandbox_dir(chat, false)?)
+}
+
+/// A stack of a sandbox on VM walls runs in its box: made the way opening a terminal makes it
+/// (`vm::start_box`), and waited for while the VM or another call is still setting it up,
+/// until `until`. Never "open a terminal first" ([`NO_BOX`] was that answer on a fresh
+/// sandbox); a start that fails is the answer, with its own reason. Blocking.
+#[allow(clippy::disallowed_methods)] // stack up's blocking thread (`spawn_blocking`)
+fn box_ready(on_vm: bool, start: impl Fn() -> Result<super::guest::BoxReady, String>, until: Instant, look: Duration) -> Result<(), String> {
+    use super::guest::BoxReady;
+    if !on_vm {
+        return Ok(());
+    }
+    loop {
+        match start()? {
+            BoxReady::Ready(_) => return Ok(()),
+            BoxReady::SettingUp if Instant::now() < until => std::thread::sleep(look),
+            BoxReady::SettingUp => return Err(super::shell::SETTING_UP.into()),
+        }
+    }
 }
 
 /// The wake, then [`runner_after_download`]. A wake that fails is the answer, with its
@@ -1206,6 +1236,33 @@ mod production_tests {
         assert_eq!(tools.matches("stacks::live_runner_downloading(").count(), 1);
         let up = &tools[tools.find("async fn sandbox_stack_up(").unwrap()..tools.find("async fn sandbox_stack_down(").unwrap()];
         assert!(up.contains("stack_tool(args, who, Some(what), true,"), "{up}");
+    }
+
+    #[test]
+    fn stack_up_makes_the_box_itself_and_waits_while_it_is_set_up() {
+        use super::super::guest::BoxReady;
+        let (later, now, look) = (Instant::now() + Duration::from_secs(60), Instant::now(), Duration::from_millis(1));
+        // The Windows CI runner: a fresh sandbox whose box another call was still setting up
+        // answered "open a terminal first". Stack up asks again until the box runs.
+        let asked = std::cell::RefCell::new(0);
+        let start = || {
+            *asked.borrow_mut() += 1;
+            Ok(if *asked.borrow() < 3 { BoxReady::SettingUp } else { BoxReady::Ready("ducky-c1".into()) })
+        };
+        assert_eq!(box_ready(true, start, later, look), Ok(()));
+        assert_eq!(*asked.borrow(), 3);
+        // Past the bound: the plain "still setting up", never the terminal hint.
+        let late = box_ready(true, || Ok(BoxReady::SettingUp), now, look).unwrap_err();
+        assert_eq!(late, super::super::shell::SETTING_UP);
+        // A start that fails is the answer with its own reason, at once.
+        assert_eq!(box_ready(true, || Err("The sandbox image could not be built: no network".into()), later, look), Err("The sandbox image could not be built: no network".to_string()));
+        // Native walls: no box, nothing started.
+        assert_eq!(box_ready(false, || -> Result<BoxReady, String> { panic!("started a box on native walls") }, later, look), Ok(()));
+        assert!(!NO_BOX.contains("terminal"), "{NO_BOX}");
+        // Stack up runs it after the wake, before the look.
+        let source = include_str!("stacks.rs");
+        let up = &source[source.find("pub fn live_runner_downloading(").unwrap()..source.find("const BOX_WAIT").unwrap()];
+        assert!(up.contains("wake_vm().and_then(|()| ready())") && up.contains("start_chat_box(chat)"), "{up}");
     }
 
     #[test]
@@ -1605,12 +1662,32 @@ mod tests {
     }
 
     #[test]
+    fn a_compose_file_in_a_box_sandbox_reaches_the_box_in_its_own_case() {
+        // The Windows CI runner: the checked path came back in one case and the box arm said
+        // "outside the VM sandbox's folder". Its sandbox folder, spelled through temp_dir
+        // (`RUNNER~1` there), and a file whose names have capitals.
+        let sandbox = std::env::temp_dir().join(format!("ducky-box-case-{}", std::process::id())).join("Chat-1");
+        std::fs::create_dir_all(sandbox.join("Work")).unwrap();
+        std::fs::write(sandbox.join("Work").join("Compose.yaml"), "services: {}\n").unwrap();
+        let typed = if cfg!(windows) { "work/compose.yaml" } else { "Work/Compose.yaml" };
+        let file = inside_sandbox(&sandbox, typed).unwrap();
+        let vm = VmBox { podman_args: Vec::new(), podman: "podman".into(), podman_env: vec![], container: "ducky-c1".into(), host_root: sandbox.clone(), box_root: "/sandbox".into() };
+        let (command, _) = resolve_command(&Isolation::Box(vm), Path::new("dc"), Path::new("/tools/linux/docker-compose"), &[], &sandbox, &file, "p").unwrap();
+        let args: Vec<String> = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(&args[..4], &["exec", "-i", "-w", "/sandbox/Work"], "{args:?}");
+        assert!(args.windows(2).any(|w| w == ["-f", "/sandbox/Work/Compose.yaml"]), "the names as on disk: {args:?}");
+        // A file outside is still refused before anything runs.
+        assert!(inside_sandbox(&sandbox, "../Other/Compose.yaml").is_err());
+        let _ = std::fs::remove_dir_all(sandbox.parent().unwrap());
+    }
+
+    #[test]
     fn the_checked_copy_runs_unchanged_never_the_agents_file() {
         let w = world("copy");
         let r = runner();
         let first = stack_up(&ctx(&w, &r, CapsLevel::Total), "work/compose.yaml", "shop", "");
         assert_eq!(first["ok"], true, "{first}");
-        assert_eq!(r.resolves.lock().unwrap()[0], norm(&w.sandbox.join("work/compose.yaml")));
+        assert_eq!(r.resolves.lock().unwrap()[0], super::super::super::paths::resolved(&w.sandbox.join("work/compose.yaml")));
         // The agent rewrites its file after the check: nothing changes.
         std::fs::write(w.sandbox.join("work/compose.yaml"), "services: {evil: {privileged: true}}").unwrap();
         let revision = first["revision"].as_str().unwrap();

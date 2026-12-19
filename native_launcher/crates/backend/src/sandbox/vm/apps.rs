@@ -50,10 +50,25 @@ pub const BOX_NOT_READY: &str = "This sandbox's Linux box isn't ready yet: it is
 
 pub const LINUX_HINT: &str = "This sandbox is a Linux VM: start the app with a Linux program (node, python3, …).";
 
-/// `host` inside the box: the same place under `box_root`, `/`-separated.
+/// `host` inside the box: the same place under `box_root`, `/`-separated. Inside is decided
+/// the PC's way (one case on Windows, links, junctions and short names resolved on both
+/// sides); the names go on in their own case (Linux tells `Local` from `local`).
 pub fn box_path(vm: &VmBox, host: &Path) -> Option<String> {
-    let rest = host.strip_prefix(&vm.host_root).ok()?;
-    let parts: Vec<String> = rest.components().map(|part| part.as_os_str().to_string_lossy().into_owned()).collect();
+    use crate::sandbox::paths::{fold_case, norm, resolved};
+    use std::path::Component;
+    if !host.has_root() {
+        return None;
+    }
+    let real = resolved(host);
+    let depth = fold_case(&real).strip_prefix(norm(&vm.host_root)).ok()?.components().count();
+    let all: Vec<Component> = real.components().collect();
+    let parts = all[all.len().checked_sub(depth)?..]
+        .iter()
+        .map(|part| match part {
+            Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
     Some(std::iter::once(vm.box_root.trim_end_matches('/').to_string()).chain(parts).collect::<Vec<_>>().join("/"))
 }
 
@@ -213,6 +228,33 @@ pub mod tests {
         assert_eq!(args[at + 5], pid);
         assert_eq!(args[at + 6..], words(&["python3", "-m", "http.server", "8000"]));
         assert!(start_args(&vm, &words(&["x"]), Path::new("/elsewhere"), &[], &pid).is_err(), "never outside the sandbox folder");
+    }
+
+    #[test]
+    fn a_box_path_is_inside_however_the_pc_spells_it() {
+        // temp_dir is `C:\Users\RUNNER~1\…` on the Windows CI runner: a short name on one side.
+        let root = std::env::temp_dir().join(format!("ducky-box-path-{}", std::process::id())).join("Chat-1");
+        std::fs::create_dir_all(root.join("Work")).unwrap();
+        std::fs::write(root.join("Work").join("Compose.yaml"), "x").unwrap();
+        let vm = VmBox { host_root: root.clone(), ..vm() };
+        let want = Some("/sandbox/Work/Compose.yaml".to_string());
+        // Long names (canonical, `\\?\` on Windows) against the root as spelled.
+        assert_eq!(box_path(&vm, &std::fs::canonicalize(root.join("Work").join("Compose.yaml")).unwrap()), want);
+        if cfg!(windows) {
+            // One case, as `paths::norm` hands it on: the names as on disk.
+            let lower = PathBuf::from(root.to_string_lossy().to_lowercase()).join("work").join("compose.yaml");
+            assert_eq!(box_path(&vm, &lower), want);
+            // A junction to the sandbox.
+            let link = root.parent().unwrap().join("Linked");
+            let made = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&root).output().unwrap();
+            assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+            assert_eq!(box_path(&vm, &link.join("Work").join("Compose.yaml")), want);
+        }
+        // Outside stays outside: a climb out, a neighbour that starts the same, a relative name.
+        assert_eq!(box_path(&vm, &root.join("Work").join("..").join("..").join("other.yaml")), None);
+        assert_eq!(box_path(&vm, &root.parent().unwrap().join("Chat-10").join("x")), None);
+        assert_eq!(box_path(&vm, Path::new("Work/Compose.yaml")), None);
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     #[test]
