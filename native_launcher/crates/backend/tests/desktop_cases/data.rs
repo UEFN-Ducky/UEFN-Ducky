@@ -1364,8 +1364,12 @@ impl Store for Live {
                 self.restart(store)
             }
             Life::Remove => {
+                // Remove finds the service's row by its compose project (`stacks::project_name`):
+                // this chat runs several stacks with the same service names.
+                let hash: String = Sha256::digest(self.chat.conv.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+                let project = format!("ducky-{}-{name}", &hash[..8]);
                 for service in ["web", "api", "db"] {
-                    self.panel("sandbox_service_action", json!({"service": service, "project": name, "action": "remove", "chat_id": self.chat.conv}))?;
+                    self.panel("sandbox_service_action", json!({"service": service, "project": project, "action": "remove", "chat_id": self.chat.conv}))?;
                 }
                 self.restart(store)
             }
