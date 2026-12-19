@@ -158,9 +158,11 @@ impl agent_reads::Feed for InventoryFeed {
             .into_iter()
             .flat_map(|snap| {
                 let seen = snap.last_seen_ms.unwrap_or(0);
-                snap.rows.into_iter().map(move |r| agent_reads::Resource {
-                    id: r.id, kind: r.kind, name: r.name, owner_chat: r.owner_chat, state: r.state, detail: r.detail,
-                    updated_ms: seen, ..Default::default()
+                snap.rows.into_iter().map(move |r| {
+                    // A service's health check as podman's status read it (`rows`: healthy,
+                    // unhealthy, starting); none when it has no check.
+                    let health = serde_json::from_str::<Value>(&r.detail).ok().and_then(|d| d["health"].as_str().map(String::from)).unwrap_or_default();
+                    agent_reads::Resource { id: r.id, kind: r.kind, name: r.name, owner_chat: r.owner_chat, state: r.state, detail: r.detail, health, updated_ms: seen, ..Default::default() }
                 })
             })
             .collect()
@@ -1801,6 +1803,29 @@ mod tests {
         let tools = include_str!("tools.rs");
         let call = &tools[tools.find("pub(crate) fn stack_call(").unwrap()..tools.find("async fn stack_tool(").unwrap()];
         assert!(call.contains("super::inventory::services_changed();"));
+    }
+
+    #[test]
+    fn an_agents_read_shows_a_services_health_check() {
+        use crate::sandbox::inventory::{Inventory, Probe, Row};
+        use crate::sandbox::vm::EngineState;
+        use std::sync::Arc;
+        struct Checked;
+        impl Probe for Checked {
+            fn state(&self) -> EngineState {
+                EngineState::Ready
+            }
+            fn list(&self, kind: &str) -> Result<Vec<Row>, String> {
+                let row = |name: &str, detail: &str| Row { id: name.into(), kind: kind.into(), name: name.into(), owner_chat: "chat-a".into(), state: "running".into(), detail: detail.into() };
+                Ok(vec![row("shop-db-1", r#"{"health":"healthy"}"#), row("shop-web-1", r#"{"health":null}"#)])
+            }
+        }
+        let inv = Inventory::new(Arc::new(Checked), &["service"], Arc::new(|| 1_000u64));
+        inv.refresh("service");
+        let me = super::agent_reads::Caller { chat: "chat-a".into(), project: "P".into() };
+        let out = super::agent_reads::inventory(&super::InventoryFeed(inv), &me, "service", "");
+        let health: Vec<&str> = out["items"].as_array().unwrap().iter().map(|i| i["health"].as_str().unwrap_or("?")).collect();
+        assert_eq!(health, ["healthy", ""], "{out}");
     }
 
     #[test]
