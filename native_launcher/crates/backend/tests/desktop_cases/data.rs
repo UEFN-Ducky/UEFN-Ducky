@@ -1270,13 +1270,15 @@ impl Live {
         v["id"].as_str().map(String::from).ok_or_else(|| format!("{store}: its volume has no id: {v}"))
     }
 
-    /// `sandbox_storage_preview` once Ducky has measured the VM's storage: a preview made
-    /// while it measures is empty and can't be applied (at most [`PREVIEW_WAIT`]).
+    /// `sandbox_storage_preview` once Ducky has measured the VM's storage: before the first
+    /// measurement ends it answers an empty preview with no id (at most [`PREVIEW_WAIT`]). A
+    /// later answer may say `stale` while a newer measurement runs; its id is still one apply
+    /// takes, so it is used.
     fn measured_preview(&self) -> R<Value> {
         let deadline = Instant::now() + PREVIEW_WAIT;
         loop {
             let preview = self.panel("sandbox_storage_preview", json!({}))?;
-            if preview["measuring"] != true && preview["stale"] != true {
+            if preview["preview"]["preview_id"].as_str().is_some_and(|id| !id.is_empty()) {
                 return Ok(preview);
             }
             if Instant::now() >= deadline {
@@ -1572,7 +1574,7 @@ impl Store for Live {
         // ponytail: the preview's own order is taken as oldest first; the newest `keep` stay.
         let mut ids: Vec<String> = offered.into_iter().filter(|id| before.contains(id)).collect();
         ids.truncate(ids.len().saturating_sub(keep));
-        self.panel("sandbox_storage_apply", json!({"preview_id": preview["preview_id"], "ids": ids}))?;
+        self.panel("sandbox_storage_apply", json!({"preview_id": preview["preview"]["preview_id"], "ids": ids}))?;
         let after = self.backups()?;
         Ok(before.into_iter().filter(|b| !after.contains(b)).collect())
     }
