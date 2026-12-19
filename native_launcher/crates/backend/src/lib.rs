@@ -411,9 +411,8 @@ fn rpc_leg(request_id: &str, result: Option<Value>) -> (StatusCode, Json<Value>)
 
 /// `POST /__panel_rpc` (`panel_httpd.py`): a tool asks the windows something (a question,
 /// a Show me, a list of targets). The request goes out as a `ui_rpc_request` event; a
-/// window answers through `ui_rpc_respond`, which wakes this leg.
-/// ponytail: Python also raises a desktop alert for a question (`_alert_question`); the
-/// alerts stay with Python's tray until notifications move.
+/// window answers through `ui_rpc_respond`, which wakes this leg. A question's desktop
+/// alert is raised by `ui_rpc::submit`.
 async fn panel_rpc(State(api): State<Arc<api::Api>>, headers: HeaderMap, body: Bytes) -> (StatusCode, Json<Value>) {
     use panel_rest::ui_rpc;
     if !api::router::trusted(&headers) {
@@ -665,18 +664,18 @@ fn stdout_writer() -> std::sync::mpsc::Sender<String> {
     tx
 }
 
-/// Rust's workflow scheduler runs when `DUCKY_WORKFLOW_SCHEDULER` is unset, empty or `rust`;
-/// `scheduler.py::python_schedules` is Python's half (only `python`).
+/// The workflow scheduler runs unless `DUCKY_WORKFLOW_SCHEDULER=off` (the tests). A `python`
+/// left from older setups runs it too: there is no Python scheduler to hand it to.
 fn rust_schedules(named: Option<&str>) -> bool {
-    matches!(named.map(str::trim).unwrap_or_default(), "" | "rust")
+    named.map(str::trim) != Some("off")
 }
 
 /// Whether this backend runs a background service the Python backend used to own (presence,
 /// usage sender, UEFN watch, app services, start sweep). This is the only backend now, so
 /// unset means on: nothing set these flags, and each service was silently off from
-/// 1.2.534. `<name>=rust` turns one on, any other value turns it off. Under the isolated
-/// tests a service runs only when the test opts in with `rust`, because each one calls the
-/// site or touches UEFN.
+/// 1.2.534. `<name>=off` turns one off; any other value (a `python` left from older setups
+/// too) keeps it on. Under the isolated tests a service runs only when the test opts in
+/// with `rust`, because each one calls the site or touches UEFN.
 pub fn owns_service(name: &str) -> bool {
     owns(std::env::var(name).ok().as_deref(), std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some())
 }
@@ -684,8 +683,8 @@ pub fn owns_service(name: &str) -> bool {
 fn owns(named: Option<&str>, isolated: bool) -> bool {
     match named.map(str::trim).unwrap_or_default() {
         "rust" => true,
-        "" => !isolated,
-        _ => false,
+        "off" => false,
+        _ => !isolated,
     }
 }
 
@@ -782,7 +781,6 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
         api::socket_watch::start(Arc::clone(&api));
     }
     // The team keeper's minute tick: members and leads left idle with open steps go on.
-    // `DUCKY_TEAM_KEEPER=python` hands it to Python's `team_keeper` (one keeper, never two).
     if owns_service("DUCKY_TEAM_KEEPER") {
         agent::teams::keep::start_ticker(Arc::clone(&api));
     }
@@ -790,8 +788,7 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
     if owns_service("DUCKY_APP_SERVICES") {
         app_services::start(Arc::clone(&api));
     }
-    // Two workflow schedulers would start each due workflow twice: Rust's runs by default,
-    // Python's only with `DUCKY_WORKFLOW_SCHEDULER=python` (`off`: neither, as in the parity tests).
+    // The workflow scheduler (`DUCKY_WORKFLOW_SCHEDULER=off`: none, as in the tests).
     if rust_schedules(std::env::var("DUCKY_WORKFLOW_SCHEDULER").ok().as_deref()) {
         workflows::scheduler::start_scheduler(Arc::clone(&api));
         SCHEDULER.store(true, Ordering::Relaxed);
@@ -977,15 +974,15 @@ mod tests {
     }
 
     #[test]
-    fn rust_schedules_by_default_and_steps_aside_for_python_or_off() {
-        for (named, rust) in [(None, true), (Some(""), true), (Some("rust"), true), (Some("python"), false), (Some("off"), false)] {
+    fn the_scheduler_runs_unless_turned_off() {
+        for (named, rust) in [(None, true), (Some(""), true), (Some("rust"), true), (Some("python"), true), (Some("off"), false)] {
             assert_eq!(rust_schedules(named), rust, "{named:?}");
         }
     }
 
     #[test]
     fn a_service_runs_unless_turned_off_or_in_the_isolated_tests() {
-        for (named, isolated, runs) in [(None, false, true), (Some(""), false, true), (Some("rust"), false, true), (Some("off"), false, false), (Some("python"), false, false), (None, true, false), (Some("rust"), true, true)] {
+        for (named, isolated, runs) in [(None, false, true), (Some(""), false, true), (Some("rust"), false, true), (Some("off"), false, false), (Some("python"), false, true), (None, true, false), (Some("python"), true, false), (Some("rust"), true, true)] {
             assert_eq!(owns(named, isolated), runs, "{named:?} {isolated}");
         }
     }

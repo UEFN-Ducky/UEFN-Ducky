@@ -17,7 +17,12 @@ from typing import Any
 import pytest
 
 from .sandbox_compat import NOT_IN_THIS_VERSION, NOW_DESCRIBED
-from .test_tools_contract import contract
+
+
+def contract() -> dict:
+    """``backend/tools/tool_contract.json``: the tools' names, descriptions and schemas."""
+    path = Path(__file__).resolve().parents[2] / "backend" / "tools" / "tool_contract.json"
+    return json.loads(path.read_text(encoding="utf-8"))
 
 RUST_TOOLS = ("workspace_read_file", "workspace_read_files", "workspace_git", "workspace_list_dir", "workspace_file_outline",
               "workspace_search", "workspace_find", "workspace_tree", "workspace_write_file", "workspace_edit_file",

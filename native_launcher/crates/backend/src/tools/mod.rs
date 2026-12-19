@@ -4,8 +4,8 @@
 //! [`catalog`] (the `tools/list` rows of the tools that run here) and [`run`] (one call's
 //! `CallToolResult` body, or `None`: not a Rust tool, so it passes through to Python).
 //! A tool's name, description and input schema are never written here: they come from
-//! `tool_contract.json`, the snapshot of the Python registry
-//! (`tests/parity/test_tools_contract.py` keeps it current), so both backends list the same.
+//! `tool_contract.json`, kept by hand: a new or changed tool is one row there and one Rust
+//! fn here (`a_contract_row_is_a_tool_agents_can_list` checks each row).
 //!
 //! The MCP server applies a call's gates before [`run`] (the chat's mode, strict
 //! protection's safe tools, the open-question wait, the first-tool name): the tools here
@@ -327,6 +327,23 @@ mod tests {
         assert!(unported.is_empty(), "{} of {} uefn tools run only in Python; port them or add to STILL_PYTHON: {unported:?}", unported.len(), python.len());
         let ported: Vec<&str> = STILL_PYTHON.iter().copied().filter(|n| rust.contains_key(n) || !python.iter().any(|p| p == n)).collect();
         assert!(ported.is_empty(), "ported or gone, take off STILL_PYTHON: {ported:?}");
+    }
+
+    #[test]
+    fn a_contract_row_is_a_tool_agents_can_list() {
+        assert!(super::CONTRACT.len() > 200, "tool_contract.json lost its rows");
+        let mut bad = Vec::new();
+        for (name, row) in super::CONTRACT.iter() {
+            let named = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            let described = row["description"].as_str().is_some_and(|text| !text.trim().is_empty());
+            let input = &row["input"];
+            let props = input["properties"].as_object();
+            let required = input["required"].as_array().is_none_or(|r| r.iter().all(|n| n.as_str().is_some_and(|n| props.is_some_and(|p| p.contains_key(n)))));
+            if !(named && described && input["type"] == "object" && props.is_some() && required) {
+                bad.push(name.as_str());
+            }
+        }
+        assert!(bad.is_empty(), "rows that are not a listable tool (name, description, object input, required in properties): {bad:?}");
     }
 
     #[test]

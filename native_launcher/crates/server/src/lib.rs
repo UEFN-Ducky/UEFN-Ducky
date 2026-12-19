@@ -186,9 +186,9 @@ pub fn is_rust(path: &str) -> bool {
     routed(RUST_PATHS, path) || switched(path)
 }
 
-/// True when the Rust backend answers this request. It answers a panel call from this PC
-/// only: a phone or the website (any other Host) is signed in with the Python backend,
-/// until this port owns the remote sign-in ([`Server::own_remote_auth`]).
+/// True when the Rust backend answers this request before any remote sign-in is known: a
+/// panel call from this PC only (a phone or the website passes this port's sign-in first,
+/// [`remote`]).
 pub fn goes_to_rust(head: &Head) -> bool {
     to_rust(RUST_PATHS, head, false)
 }

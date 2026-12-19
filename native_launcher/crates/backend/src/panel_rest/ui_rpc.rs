@@ -301,9 +301,41 @@ pub async fn submit(api: &Api, method: &str, params: &Map<String, Value>) -> Res
     broker.pending.push((request_id.clone(), Slot::new(conv_id, method, params.clone(), now_s())));
     if method == "ask_user" {
         save_questions(api, &broker, "").await?;
+        drop(broker);
+        alert_question(api, params).await;
     }
     let event = json!({"type": "ui_rpc_request", "request_id": request_id, "method": method, "params": params});
     Ok((request_id, event))
+}
+
+/// `_alert_question`: an agent asks the person something, so a desktop alert says so. A
+/// team member's question opens its lead's chat, where the person works with the team.
+async fn alert_question(api: &Api, params: &Map<String, Value>) {
+    let text = |key: &str| params.get(key).filter(|v| truthy(v)).map(pystr).unwrap_or_default().trim().to_string();
+    let conv_id = Some(text("lead_conv_id")).filter(|c| !c.is_empty()).unwrap_or_else(|| text("conv_id"));
+    let chat_title = if conv_id.is_empty() { String::new() } else { crate::agent::turn::agents::chat_meta(api, &conv_id).await.0 };
+    crate::notify::alert(api, question_alert(params, &conv_id, &chat_title));
+}
+
+fn question_alert(params: &Map<String, Value>, conv_id: &str, chat_title: &str) -> crate::notify::Alert {
+    let title = [chat_title, params.get("title").and_then(Value::as_str).unwrap_or_default()]
+        .into_iter()
+        .map(str::trim)
+        .find(|t| !t.is_empty())
+        .unwrap_or("UEFN Ducky")
+        .to_string();
+    let first = params.get("questions").and_then(Value::as_array).and_then(|q| q.first()).cloned().unwrap_or_default();
+    let asker = if truthy(params.get("lead_conv_id").unwrap_or(&Value::Null)) { params.get("author").and_then(|a| a["name"].as_str()).unwrap_or_default().trim() } else { "" };
+    let status = if asker.is_empty() { "Needs your answer.".to_string() } else { format!("{asker} needs your answer.") };
+    let found = !chat_title.is_empty();
+    crate::notify::Alert {
+        title,
+        status,
+        level: "ask".into(),
+        kind: if found { "chat".into() } else { String::new() },
+        target_id: if found { conv_id.to_string() } else { String::new() },
+        detail: first["prompt"].as_str().unwrap_or_default().to_string(),
+    }
 }
 
 /// Up to `timeout` for the answer: the answer, `{"error"}` for an unknown id, or `None`
@@ -523,6 +555,20 @@ pub async fn reset() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_question_alerts_with_its_chat_and_first_prompt() {
+        let params = as_object(&json!({"conv_id": "c1", "questions": [{"id": "go", "prompt": "Ship it?"}]}));
+        let alert = question_alert(&params, "c1", "Smash island");
+        assert_eq!((alert.title.as_str(), alert.status.as_str(), alert.level.as_str()), ("Smash island", "Needs your answer.", "ask"));
+        assert_eq!((alert.kind.as_str(), alert.target_id.as_str(), alert.detail.as_str()), ("chat", "c1", "Ship it?"));
+        // A team member asks through its lead's chat, by name.
+        let member = as_object(&json!({"conv_id": "m1", "lead_conv_id": "lead", "author": {"name": "Verse ducky"}, "questions": []}));
+        assert_eq!(question_alert(&member, "lead", "Team").status, "Verse ducky needs your answer.");
+        // A chat that is gone opens nothing.
+        let gone = question_alert(&params, "c1", "");
+        assert_eq!((gone.title.as_str(), gone.kind.as_str(), gone.target_id.as_str()), ("UEFN Ducky", "", ""));
+    }
 
     fn slot(questions: Value) -> Arc<Slot> {
         Slot::new("c".into(), "ask_user", as_object(&json!({"questions": questions})), 0.0)

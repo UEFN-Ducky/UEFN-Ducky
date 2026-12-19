@@ -2,9 +2,9 @@
 //! `ducky_remote` cookie, the sessions it opened, the check every request from another
 //! Host passes, and the Remote View viewers (`/__window_stream`), one at a time.
 //!
-//! The launcher's UI port owns all of it once [`crate::Server::own_remote_auth`] is called:
-//! then it signs remote browsers in itself and refuses the ones it did not, before any
-//! backend sees them. Until then the Python backend keeps its own copy (one owner, never two).
+//! The launcher's UI port owns all of it from the start (`Server::bind` keeps it in Ducky's
+//! data folder; [`crate::Server::own_remote_auth`] swaps it, as the tests do): it signs
+//! remote browsers in itself and refuses the ones it did not, before any backend sees them.
 //!
 //! An error never authorizes: an unreadable or unwritable secret, a bad cookie, a clock
 //! before 1970 each answer "no".

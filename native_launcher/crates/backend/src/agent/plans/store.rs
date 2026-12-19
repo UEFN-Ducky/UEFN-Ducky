@@ -660,7 +660,8 @@ mod tests {
         let first = hold(&path, Duration::ZERO).expect("free").expect("a lock file");
         assert!(hold(&path, Duration::from_millis(120)).is_none(), "a second holder waits, then is refused");
         drop(first);
-        assert!(hold(&path, Duration::ZERO).is_some_and(|held| held.is_some()));
+        // A process another test forks in parallel shares the lock until it execs: wait a beat.
+        assert!(hold(&path, Duration::from_secs(2)).is_some_and(|held| held.is_some()));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

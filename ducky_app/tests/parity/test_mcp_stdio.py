@@ -24,8 +24,8 @@ from .test_mcp_server import APP
 INIT = {"id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {},
                                                      "clientInfo": {"name": "test", "version": "1"}}}
 
-# Python's tool server answering what an agent sends it; a fresh process, as
-# test_tools_contract does: other tests add plugin and editor tools to the shared server.
+# Python's tool server answering what an agent sends it; a fresh process: other tests
+# add plugin and editor tools to the shared server.
 PYTHON = (
     "import json, sys\n"
     "import backend.tools\n"
