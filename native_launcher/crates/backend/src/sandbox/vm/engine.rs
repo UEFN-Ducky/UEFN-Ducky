@@ -1268,7 +1268,16 @@ impl VmEngine {
                     self.finish(&mut w, Err(err.clone()));
                     return Err(err);
                 }
-                _ if ran_one || after_set_up => {
+                // Only NotSetUp loops (each look starts another set-up); a Stopped read still starts it.
+                MachineState::NotSetUp if after_set_up => {
+                    let err = VmError::Refused {
+                        reason: "the sandbox VM did not come up (NotSetUp after setting it up)".into(),
+                        fix: "Try again; if it keeps failing, restart the PC.".into(),
+                    };
+                    self.finish(&mut w, Err(err.clone()));
+                    return Err(err);
+                }
+                _ if ran_one => {
                     let err = VmError::Refused {
                         reason: format!("the sandbox VM did not come up ({state:?} after setting it up)"),
                         fix: "Try again; if it keeps failing, restart the PC.".into(),
@@ -1940,6 +1949,20 @@ pub(crate) mod tests {
         fake.set_up_elsewhere.store(false, Ordering::SeqCst);
         assert_eq!(poll(&e), Ok(()));
         assert_eq!(fake.set_up.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_machine_stopped_right_after_its_set_up_is_started_not_refused() {
+        let (e, fake) = engine(Duration::from_millis(30), Duration::ZERO);
+        no_inventory(&e);
+        assert!(e.ensure_ready().is_err(), "busy: the set-up runs on");
+        while fake.set_up.load(Ordering::SeqCst) == 0 || e.work.lock().unwrap().job.is_some() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Stopped (idle stop, or `podman info` not answering yet) before anyone looked.
+        fake.state.lock().unwrap().1 = false;
+        assert_eq!(poll(&e), Ok(()));
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 1, "started, as before the guard");
     }
 
     #[test]

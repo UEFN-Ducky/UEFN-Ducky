@@ -1524,15 +1524,9 @@ impl Store for Live {
             (st.name.clone(), st.port)
         };
         if self.removed {
-            eprintln!("KNOWN ISSUE: a running backend never finishes VM set-up after another process removed its VM (restart Ducky)");
-            // An uninstall and a reinstall is a new process: the backend starts again first.
-            self.backend.stop();
-            self.backend = Backend::start(&self.root)?;
-            self.chat = Chat::open(self.backend.port, &self.chat.conv)?;
-            allow_everything(self.backend.port, &app_data(&self.root), &self.chat.conv)?;
-            self.work = open_sandbox(&self.chat)?;
-            // A first set-up answers `setting_up` (or outlasts the panel route's 30 s: 504) until
-            // it is done: asked again, bounded.
+            // The same running backend sets the VM up again after another process removed it (no
+            // restart). A first set-up answers `setting_up` (or outlasts the panel route's 30 s:
+            // 504) until it is done: asked again, bounded.
             let deadline = Instant::now() + UP;
             loop {
                 match self.panel("sandbox_vm_start", json!({})) {
