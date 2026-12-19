@@ -114,6 +114,8 @@ export interface KubeActionArgs {
   target?: string;
   manifest?: string;
   image?: string;
+  /** `logs`: one container of a pod with several; none reads the pod's default one. */
+  container?: string;
 }
 
 export interface KubeApi {
@@ -294,7 +296,7 @@ export function KubernetesPane({ api, project, narrow = false, onNavigate, captu
   const [confirm, setConfirm] = useState<"start" | "remove" | null>(null);
   const [claimAsk, setClaimAsk] = useState<string | null>(null);
   const [reviewed, setReviewed] = useState(false);
-  const [logs, setLogs] = useState<{ pod: string; lines: string[] } | null>(null);
+  const [logs, setLogs] = useState<{ pod: string; container?: string; lines: string[] } | null>(null);
   const [reload, setReload] = useState(0);
   const restoreFocus = useRef<(() => void) | null>(null);
 
@@ -327,7 +329,7 @@ export function KubernetesPane({ api, project, narrow = false, onNavigate, captu
           return;
         }
         setRefusal(null);
-        if (action === "logs") setLogs({ pod: args.target ?? "", lines: (r.lines ?? []).slice(-MAX_LOG_LINES) });
+        if (action === "logs") setLogs({ pod: args.target ?? "", container: args.container, lines: (r.lines ?? []).slice(-MAX_LOG_LINES) });
         else setReload((n) => n + 1);
       } catch (e) {
         setRefusal({ code: "disconnected", error: (e as Error).message });
@@ -577,6 +579,20 @@ export function KubernetesPane({ api, project, narrow = false, onNavigate, captu
 
       {logs && (
         <div className={styles.block} aria-label={`Logs for ${logs.pod}`}>
+          {(() => {
+            // A pod with several containers: pick which one's lines (`kubectl logs -c`).
+            const names = ov.workloads.flatMap((w) => w.pods).find((p) => p.id === logs.pod)?.containers?.map((c) => c.name) ?? [];
+            return names.length > 1 ? (
+              <label>
+                Container{" "}
+                <select value={logs.container ?? ""} disabled={busy !== null}
+                  onChange={(e) => void run("logs", { target: logs.pod, ...(e.target.value ? { container: e.target.value } : {}) })}>
+                  <option value="">Default</option>
+                  {names.map((n) => <option key={n} value={n}>{n}</option>)}
+                </select>
+              </label>
+            ) : null;
+          })()}
           <pre className={styles.logs}>{logs.lines.join("\n") || "No log lines"}</pre>
           <button type="button" onClick={() => setLogs(null)}>
             Close logs

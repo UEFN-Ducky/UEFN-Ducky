@@ -1209,6 +1209,16 @@ pub(crate) async fn tab_kube_action(chat: &str, action: &str, page: &Value) -> V
     if !TAB_KUBE_ACTIONS.contains(&action) {
         return json!({"ok": false, "code": "unsupported", "error": format!("The Clusters page's '{action}' isn't served here; nothing ran.")});
     }
+    // One container of a pod (the page's select): its own argv, checked before the cluster is
+    // looked up or any engine call. No container: the pod's default one, as before.
+    let field = |key: &str| page[key].as_str().map(str::trim).unwrap_or_default();
+    let one_container = match (action, field("container")) {
+        ("logs", container) if !container.is_empty() => match logs_argv(field("target"), container) {
+            Ok(argv) => Some(argv),
+            Err(why) => return json!({"ok": false, "code": "invalid", "error": why}),
+        },
+        _ => None,
+    };
     let owner = cluster::list().into_iter().map(|(_, owner, _)| owner).find(|owner| owner.chat == chat).unwrap_or_else(|| super::vm::OwnerKey::new(chat.to_string(), String::new()));
     let who = json!({"conv_id": chat, "project_root": owner.sandbox});
     if action == "cluster_start" {
@@ -1227,6 +1237,9 @@ pub(crate) async fn tab_kube_action(chat: &str, action: &str, page: &Value) -> V
         }
     };
     let text = |key: &str| page[key].as_str().map(str::trim).unwrap_or_default().to_string();
+    if let Some(argv) = one_container {
+        return with_lines(cluster::MACHINE.run_argv(&owner, argv).await);
+    }
     let line = match action {
         // ponytail: Stop and Remove both delete the disposable cluster, as sandbox_k8s_stop does; a
         // stop that keeps the node needs its own cluster.rs call.
@@ -1273,6 +1286,32 @@ fn claim_argv(id: &str) -> Result<Vec<String>, String> {
         return Err(format!("'{id}' is not a claim id; nothing ran."));
     }
     Ok(["kubectl", "delete", "pvc", name, "-n", namespace, "--wait=true"].map(String::from).into())
+}
+
+/// `kubectl logs` for one container of a pod `namespace/pod` (or `pod`), built here as argv:
+/// the namespace and pod in Kubernetes' own characters, the container a container name
+/// (lowercase letters, digits, `-`, at most 63, alphanumeric at both ends).
+fn logs_argv(target: &str, container: &str) -> Result<Vec<String>, String> {
+    let (namespace, pod) = match target.split_once('/') {
+        Some((namespace, pod)) => (Some(namespace), pod),
+        None => (None, target),
+    };
+    let fits = |part: &str| !part.is_empty() && part.len() <= 253 && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-.".contains(&b));
+    if !fits(pod) || namespace.is_some_and(|ns| !fits(ns)) {
+        return Err(format!("'{target}' is not a pod id; nothing ran."));
+    }
+    let alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    let bytes = container.as_bytes();
+    let named = !bytes.is_empty() && bytes.len() <= 63 && alnum(bytes[0]) && alnum(bytes[bytes.len() - 1]) && bytes.iter().all(|&b| alnum(b) || b == b'-');
+    if !named {
+        return Err(format!("'{container}' is not a container name; nothing ran."));
+    }
+    let mut argv: Vec<String> = vec!["kubectl".into(), "logs".into()];
+    if let Some(namespace) = namespace {
+        argv.extend(["-n".into(), namespace.into()]);
+    }
+    argv.extend([pod.into(), "-c".into(), container.into(), "--tail=500".into()]);
+    Ok(argv)
 }
 
 /// A command's `output` as the page's `lines` too.
@@ -1913,6 +1952,26 @@ mod tests {
         assert_eq!(super::approved(&json!({}), "Run a command", "echo").await, super::NO_CHAT);
         assert_eq!(super::checked(&json!({}), "Run a command", "git push").await, crate::sandbox::policy::refusal("git push"));
     }
+    #[test]
+    fn a_pods_container_logs_are_their_own_argv_and_a_bad_name_never_runs() {
+        use super::logs_argv;
+        assert_eq!(logs_argv("ns/pod", "sidecar").unwrap(), ["kubectl", "logs", "-n", "ns", "pod", "-c", "sidecar", "--tail=500"]);
+        assert_eq!(logs_argv("web-1", "web").unwrap(), ["kubectl", "logs", "web-1", "-c", "web", "--tail=500"]);
+        for container in ["a;b", "-x", "x-", "Web", "a b", &"a".repeat(64)] {
+            assert!(logs_argv("ns/pod", container).is_err(), "{container:?}");
+        }
+        assert!(logs_argv("ns/pod", &"a".repeat(63)).is_ok());
+        for target in ["", "a/", "/p", "ns/p;x", "a/b/c"] {
+            assert!(logs_argv(target, "web").is_err(), "{target:?}");
+        }
+        // Refused before the cluster is looked up: no chat has one here, yet the answer is the name's.
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let no = rt.block_on(super::tab_kube_action("chat-no-cluster", "logs", &json!({"target": "default/web", "container": "a;b"})));
+        assert_eq!((&no["code"], no["error"].as_str().is_some_and(|e| e.contains("not a container name"))), (&json!("invalid"), true), "{no}");
+        // No container: the pod's default container, today's checked line.
+        assert_eq!(super::kube_line("logs", "ns/pod").unwrap(), "kubectl logs -n ns pod --tail=500");
+    }
+
     #[test]
     fn the_clusters_page_ids_become_checked_kubectl_lines() {
         use super::kube_line;

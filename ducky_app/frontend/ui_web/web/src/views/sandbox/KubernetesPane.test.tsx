@@ -333,6 +333,31 @@ it("a pod's Logs shows the backend's lines as text, never blank lines", async ()
   expect(view.querySelector("pre")!.textContent!.split("\n")).toEqual(said);
 });
 
+it("a two-container pod's Logs offers each container and sends the chosen one; one container has no select", async () => {
+  // RUNNING's pod has `app` and `sidecar`.
+  panel.sandbox_kube_overview.mockResolvedValue({ ...RUNNING, generation: 2, claims: [] });
+  panel.sandbox_kube_action.mockResolvedValueOnce({ ok: true, lines: [] }).mockResolvedValueOnce({ ok: true, lines: ["tick 1", "tick 2"] });
+  render(<KubernetesPane api={panelKubeApi("c1")} />);
+  fireEvent.click(within(await screen.findByTestId("pod-default/web-7d9f-abc")).getByRole("button", { name: "Logs" }));
+  const view = await screen.findByLabelText("Logs for default/web-7d9f-abc");
+  expect(panel.sandbox_kube_action).toHaveBeenLastCalledWith("logs", { target: "default/web-7d9f-abc", chat_id: "c1" }, 2, "c1");
+  const select = within(view).getByLabelText(/Container/) as HTMLSelectElement;
+  expect([...select.options].map((o) => o.value)).toEqual(["", "app", "sidecar"]);
+  fireEvent.change(select, { target: { value: "sidecar" } });
+  await waitFor(() => expect(panel.sandbox_kube_action).toHaveBeenLastCalledWith("logs", { target: "default/web-7d9f-abc", container: "sidecar", chat_id: "c1" }, 2, "c1"));
+  expect((await screen.findByText(/tick 2/)).textContent).toBe("tick 1\ntick 2");
+  cleanup();
+
+  const one = { ...RUNNING, generation: 2, claims: [], workloads: [{ ...RUNNING.workloads![0], pods: [{ ...RUNNING.workloads![0].pods[0], containers: [{ name: "app", state: "running" }] }] }] };
+  panel.sandbox_kube_overview.mockResolvedValue(one);
+  panel.sandbox_kube_action.mockResolvedValue({ ok: true, lines: ["hi"] });
+  render(<KubernetesPane api={panelKubeApi("c1")} />);
+  fireEvent.click(within(await screen.findByTestId("pod-default/web-7d9f-abc")).getByRole("button", { name: "Logs" }));
+  const solo = await screen.findByLabelText("Logs for default/web-7d9f-abc");
+  expect(within(solo).queryByLabelText(/Container/)).toBeNull();
+  expect(panel.sandbox_kube_action).toHaveBeenLastCalledWith("logs", { target: "default/web-7d9f-abc", chat_id: "c1" }, 2, "c1");
+});
+
 it("claim_delete reaches the backend with the target and the chat last", async () => {
   panel.sandbox_kube_action.mockResolvedValue({ ok: true });
   await panelKubeApi("c1").action("claim_delete", { target: "default/data-db-0" }, 3);
