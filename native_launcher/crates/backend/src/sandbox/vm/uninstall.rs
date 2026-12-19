@@ -2,8 +2,8 @@
 //!
 //! `disk_usage` reads file sizes and, only when the machine already runs, `podman system df`:
 //! measuring never starts anything. `plan` lists what removal would do, only for Ducky's own
-//! machines (`ducky-<hash>`, `uefn-ducky-<id>-k8s`, Lima's `ducky-k8s`) and, on Linux, only
-//! IDs S6.17 verified as Ducky's. `refusal` says no while work runs or saved data has no
+//! machines (`ducky-<hash>`, `uefn-ducky-<id>-k8s`, Lima's `ducky-k8s` on macOS and Linux)
+//! and, on Linux, IDs S6.17 verified as Ducky's on the PC's own Podman (earlier builds). `refusal` says no while work runs or saved data has no
 //! verified recovery. The store and the recovery index are never in the plan.
 //!
 //! Callers: the panel's `sandbox_vm_remove` (the person's click), `ducky_self_care`'s storage
@@ -158,13 +158,13 @@ pub struct Where {
     pub podman: Option<PathBuf>,
     /// This Ducky's data root (`app_data_dir`).
     pub app_data: PathBuf,
-    /// macOS `LIMA_HOME` (`~/.ducky-lima`).
+    /// macOS and Linux `LIMA_HOME` (`~/.ducky-lima`).
     pub lima_home: PathBuf,
     /// Ducky's machine (`engine::machine_name`), when one was made.
     pub machine: Option<String>,
-    /// The cluster's machine (`cluster::machine_name` on Windows, `ducky-k8s` on macOS).
+    /// The cluster's machine (`cluster::machine_name` on Windows, `ducky-k8s` on macOS and Linux).
     pub k8s_machine: Option<String>,
-    /// Linux: what S6.17 verified as Ducky's (nothing else is touched).
+    /// Linux: what S6.17 verified as Ducky's on the PC's own Podman (nothing else is touched).
     pub owned: Vec<Owned>,
     /// Never deleted, nor any folder holding one: the store and the recovery index.
     pub keep: Vec<PathBuf>,
@@ -212,13 +212,12 @@ pub const SHARED_PROGRAM: &str =
 
 impl Where {
     /// The downloaded engine programs that are on disk: Podman's folder in the shared tools
-    /// folder (Windows) or Lima's (macOS). Never removed with the VM ([`SHARED_PROGRAM`]).
+    /// folder (Windows) or Lima's (macOS, Linux). Never removed with the VM ([`SHARED_PROGRAM`]).
     pub fn shared_programs(&self) -> Vec<PathBuf> {
         let folder = match self.os {
             // `<tools>/podman-<version>/usr/bin/podman.exe`: the folder right under the tools root.
             Os::Windows => self.podman.as_ref().and_then(|exe| exe.ancestors().find(|dir| dir.parent() == Some(self.tools_root.as_path()))).map(Path::to_path_buf),
-            Os::MacOs => Some(super::macos::lima_folder_in(&self.tools_root)),
-            Os::Linux => None,
+            Os::MacOs | Os::Linux => Some(super::macos::lima_folder_in(&self.tools_root)),
         };
         folder.into_iter().filter(|dir| dir.is_dir()).collect()
     }
@@ -227,8 +226,7 @@ impl Where {
     pub fn engine_folders(&self) -> Vec<PathBuf> {
         match self.os {
             Os::Windows => vec![windows_data(&self.app_data), self.app_data.join("vm").join("k8s")],
-            Os::MacOs => vec![self.lima_home.clone(), self.app_data.join("vm").join("k8s")],
-            Os::Linux => vec![self.app_data.join("vm").join("k8s")],
+            Os::MacOs | Os::Linux => vec![self.lima_home.clone(), self.app_data.join("vm").join("k8s")],
         }
     }
 
@@ -236,14 +234,14 @@ impl Where {
     pub fn machine_disk(&self) -> Vec<PathBuf> {
         match (self.os, &self.machine) {
             (Os::Windows, Some(_)) => vec![windows_data(&self.app_data)],
-            (Os::MacOs, Some(name)) => vec![self.lima_home.join(name)],
+            (Os::MacOs | Os::Linux, Some(name)) => vec![self.lima_home.join(name)],
             _ => Vec::new(),
         }
     }
 
     pub fn k8s_disk(&self) -> Vec<PathBuf> {
         match (self.os, &self.k8s_machine) {
-            (Os::MacOs, Some(name)) => vec![self.lima_home.join(name)],
+            (Os::MacOs | Os::Linux, Some(name)) => vec![self.lima_home.join(name)],
             (_, Some(_)) => vec![self.app_data.join("vm").join("k8s")],
             _ => Vec::new(),
         }
@@ -271,7 +269,7 @@ pub fn is_duckys_machine(name: &str) -> bool {
     windows || name.strip_prefix("ducky-").is_some_and(|h| h.len() == 12 && hex(h))
 }
 
-/// `uefn-ducky-<id>-k8s` (`cluster::machine_name`) or macOS's `ducky-k8s`.
+/// `uefn-ducky-<id>-k8s` (`cluster::machine_name`) or the Lima `ducky-k8s` (macOS, Linux).
 pub fn is_duckys_cluster(name: &str) -> bool {
     name == "ducky-k8s"
         || name
@@ -322,7 +320,7 @@ pub fn plan(w: &Where) -> Result<Vec<Step>, String> {
                 steps.push(Step::Run { program: podman()?, args: vec![s("machine"), s("rm"), s("-f"), name.clone()], env });
             }
         }
-        Os::MacOs => {
+        Os::MacOs | Os::Linux => {
             for name in w.machine.iter().chain(&w.k8s_machine) {
                 if !is_duckys_machine(name) && !is_duckys_cluster(name) {
                     return Err(format!("{name} is not Ducky's machine"));
@@ -330,24 +328,25 @@ pub fn plan(w: &Where) -> Result<Vec<Step>, String> {
                 steps.push(Step::Run { program: limactl.clone(), args: vec![s("delete"), s("-f"), name.clone()], env: lima_env.clone() });
             }
         }
-        Os::Linux => {
-            // No machine: only what S6.17 verified, containers before their images.
-            let mut owned = w.owned.clone();
-            owned.sort_by_key(|o| matches!(o, Owned::Image(_)));
-            for o in owned {
-                let (args, id) = match o {
-                    Owned::Container(id) => (vec![s("rm"), s("-f"), id.clone()], id),
-                    Owned::Image(id) => (vec![s("rmi"), s("-f"), id.clone()], id),
-                };
-                if !is_podman_id(&id) {
-                    return Err(format!("{id} is not a verified Podman ID"));
-                }
-                steps.push(Step::Run { program: PathBuf::from("podman"), args, env: Vec::new() });
+    }
+    if w.os == Os::Linux {
+        // Earlier builds' leftovers on the PC's own Podman: only what S6.17 verified,
+        // containers before their images.
+        let mut owned = w.owned.clone();
+        owned.sort_by_key(|o| matches!(o, Owned::Image(_)));
+        for o in owned {
+            let (args, id) = match o {
+                Owned::Container(id) => (vec![s("rm"), s("-f"), id.clone()], id),
+                Owned::Image(id) => (vec![s("rmi"), s("-f"), id.clone()], id),
+            };
+            if !is_podman_id(&id) {
+                return Err(format!("{id} is not a verified Podman ID"));
             }
+            steps.push(Step::Run { program: PathBuf::from("podman"), args, env: Vec::new() });
         }
     }
     for dir in w.engine_folders() {
-        let ours = under(&dir, &w.app_data) || (w.os == Os::MacOs && dir == w.lima_home && dir.ends_with(".ducky-lima"));
+        let ours = under(&dir, &w.app_data) || (w.os != Os::Windows && dir == w.lima_home && dir.ends_with(".ducky-lima"));
         if !ours {
             return Err(format!("{} is not one of Ducky's folders", dir.display()));
         }
@@ -534,10 +533,48 @@ mod tests {
         assert!(plan(&w).is_err());
     }
 
+    fn linux() -> Where {
+        Where {
+            os: Os::Linux,
+            tools_root: PathBuf::from("/t"),
+            podman: None,
+            app_data: PathBuf::from("/home/u/.local/share/UEFN-Ducky"),
+            lima_home: PathBuf::from("/home/u/.ducky-lima"),
+            machine: Some("ducky-0123456789ab".into()),
+            k8s_machine: Some("ducky-k8s".into()),
+            owned: Vec::new(),
+            keep: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn linux_removes_its_lima_vms_and_their_home_as_the_mac_does() {
+        let w = linux();
+        let steps = plan(&w).unwrap();
+        assert_eq!(args(&steps), ["delete -f ducky-0123456789ab", "delete -f ducky-k8s"]);
+        let Step::Run { program, env, .. } = &steps[0] else { panic!() };
+        assert_eq!(program, &super::super::macos::limactl_in(&w.tools_root), "Ducky's own limactl, never PATH's");
+        assert_eq!(env, &[("LIMA_HOME".to_string(), "/home/u/.ducky-lima".to_string())]);
+        assert_eq!(w.engine_folders(), [PathBuf::from("/home/u/.ducky-lima"), w.app_data.join("vm").join("k8s")]);
+        assert!(steps.contains(&Step::RemoveDir(PathBuf::from("/home/u/.ducky-lima"))));
+        assert_eq!(w.machine_disk(), [PathBuf::from("/home/u/.ducky-lima/ducky-0123456789ab")]);
+        assert_eq!(w.k8s_disk(), [PathBuf::from("/home/u/.ducky-lima/ducky-k8s")]);
+        // A foreign Lima instance is never deleted.
+        let mut other = linux();
+        other.machine = Some("default".into());
+        assert!(plan(&other).is_err());
+        // Lima's downloaded folder stays, said why.
+        let dir = std::env::temp_dir().join(format!("ducky-uninstall-linux-{}", std::process::id()));
+        let mut kept = linux();
+        kept.tools_root = dir.clone();
+        std::fs::create_dir_all(super::super::macos::lima_folder_in(&dir)).unwrap();
+        assert_eq!(kept.shared_programs(), [super::super::macos::lima_folder_in(&dir)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn only_verified_owned_ids_go() {
-        let mut w = win();
-        w.os = Os::Linux;
+        let mut w = linux();
         w.machine = None;
         w.k8s_machine = None;
         w.owned = vec![Owned::Image("abcdef0123456789".into()), Owned::Container("0123456789ab".into())];
@@ -547,7 +584,7 @@ mod tests {
             assert!(plan(&w).is_err(), "{bad}");
         }
         w.owned.clear();
-        assert_eq!(plan(&w).unwrap(), [Step::RemoveDir(PathBuf::from("C:/Ducky/data/vm/k8s"))], "no system podman call");
+        assert!(plan(&w).unwrap().iter().all(|s| matches!(s, Step::RemoveDir(_))), "no system podman call");
     }
 
     #[test]

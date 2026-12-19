@@ -21,6 +21,7 @@ pub mod idle;
 pub mod image;
 pub mod kind;
 pub mod kube_play;
+pub mod kvm;
 pub mod limits;
 pub mod linux_slice;
 pub mod logs;
@@ -70,20 +71,15 @@ fn safety_keys(os: Os) -> &'static [&'static str] {
     }
 }
 
-/// Why Linux has no containers in this version: there is no machine between a container and
-/// the PC, and rootless Podman's own network (slirp4netns, pasta) has no switch that closes
-/// the PC's network addresses. Seen live on Ubuntu 24.04, Podman 4.9.3, slirp4netns: the
-/// gateway `10.0.2.2` (the PC's loopback) was closed, the PC's address answered. Every
-/// container job (box, run-image, build, stack, kube, image pull or load) is refused with
-/// this sentence before anything of Podman starts; the native walls are not touched.
-pub const NO_CONTAINERS_ON_LINUX: &str = "Containers are not available on Linux in this version of Ducky: a container could reach servers this PC runs on its network address. Programs in a sandbox still run inside the walls.";
-/// Nothing the person can do on this PC.
-pub const NO_CONTAINERS_ON_LINUX_FIX: &str = "Nothing to set up on this PC: a later version of Ducky brings containers to Linux.";
+// Linux runs its containers in Ducky's Lima VM (QEMU with KVM, `vm::macos` and `vm::kvm`),
+// never on the PC's own Podman: rootless Podman's own network (slirp4netns, pasta) has no
+// switch that closes the PC's network addresses (seen live on Ubuntu 24.04, Podman 4.9.3:
+// the gateway `10.0.2.2` was closed, the PC's address answered). The VM's guest firewall
+// closes them, as on the Mac. A PC without KVM or QEMU is `cannot`, with the fix.
 
 /// Features one switch can leave out of a version. Every entry point asks [`refusal_here`]
 /// (or [`not_in_this_version`]) first, before anything of Podman runs. Since Dec 18 2026 only
-/// the box OS is left out; stacks, Kubernetes files and the cluster are in (but not on Linux,
-/// where no container runs: [`refusal_on`]).
+/// the box OS is left out; stacks, Kubernetes files and the cluster are in, on every OS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Later {
     /// A sandbox that runs as a Linux box (`sandbox_os`, the tab's OS choice).
@@ -117,13 +113,9 @@ pub fn not_in_this_version(what: Later) -> Option<&'static str> {
     }
 }
 
-/// The refusal `os` answers for `what`: on Linux no container runs in this version, so every
-/// container feature (stacks, Kubernetes files, the cluster) says [`NO_CONTAINERS_ON_LINUX`]
-/// first, as `run` with an image and an image build do. The OS choice keeps its own sentence.
-pub fn refusal_on(os: Os, what: Later) -> Option<&'static str> {
-    if os == Os::Linux && what != Later::BoxOs {
-        return Some(NO_CONTAINERS_ON_LINUX);
-    }
+/// The refusal `os` answers for `what`: the same on every OS now that Linux has its VM. A PC
+/// that can't run the VM is refused by the engine's state, with its own fix, never here.
+pub fn refusal_on(_os: Os, what: Later) -> Option<&'static str> {
     not_in_this_version(what)
 }
 
@@ -132,24 +124,16 @@ pub fn refusal_here(what: Later) -> Option<&'static str> {
     refusal_on(Os::current(), what)
 }
 
-fn no_containers_on_linux() -> VmError {
-    VmError::Refused { reason: NO_CONTAINERS_ON_LINUX.into(), fix: NO_CONTAINERS_ON_LINUX_FIX.into() }
-}
-
-/// `snapshot` as `os` reports it: on Linux always the state a PC that can't use the VM has
-/// (`cannot`, as Windows without virtualization) with the reason, whatever Podman is there.
-fn status_for(os: Os, mut snapshot: Value) -> Value {
-    if let (Os::Linux, Some(fields)) = (os, snapshot.as_object_mut()) {
-        fields.insert("state".into(), Value::from("cannot"));
-        fields.insert("reason".into(), Value::from(NO_CONTAINERS_ON_LINUX));
-        fields.insert("fix".into(), Value::from(NO_CONTAINERS_ON_LINUX_FIX));
-    }
-    snapshot
-}
-
 /// Windows' host block again, from a plain thread ([`Vm::host_gate`]).
 fn windows_reblock() -> Value {
     engine::block_limited(engine::START_LIMIT, windows::block_host_again()).unwrap_or_else(|e| windows::host_status(Err(e.to_string())))
+}
+
+/// A Lima VM's (macOS, Linux) host block, for a machine an earlier run left running: this run
+/// never blocked it, so its first job applies and reads back the rules ([`Vm::host_gate`]).
+fn lima_reblock() -> Value {
+    let machine = engine::machine_for(Os::current(), &engine::Paths::this_ducky());
+    engine::block_limited(engine::START_LIMIT, macos::block_host(&machine)).unwrap_or_else(|e| macos::host_status(Err(e.to_string())))
 }
 
 /// `engine::VmEngine` behind the engine interface: state and inventory read without waking
@@ -163,8 +147,8 @@ pub struct Vm {
     /// The last lease id, and each running lease's owner and end.
     leases: Mutex<(u64, HashMap<u64, (OwnerKey, Instant)>)>,
     safety: Mutex<Map<String, Value>>,
-    /// Asks a machine that has no `host_blocked` answer yet (Windows, left running by an
-    /// earlier run) to block the PC again. None where a start always answers, and in tests.
+    /// Asks a machine that has no `host_blocked` answer yet (left running by an earlier run)
+    /// to block the PC again: Windows' block or a Lima VM's. None in tests.
     reblock: Option<fn() -> Value>,
     /// Machine starts this run made: the boot key while the engine reports no boot id.
     boots: AtomicU64,
@@ -183,9 +167,7 @@ impl Vm {
         let mut vm = Vm::with_client(engine, os, Arc::new(EngineClient { os, machine }));
         let made = Arc::get_mut(&mut vm).expect("just made");
         made.claims = claims::Claims::at(crate::app_data_dir().join("sandbox-vm-image-owners.json"));
-        if os == Os::Windows {
-            made.reblock = Some(windows_reblock);
-        }
+        made.reblock = Some(if os == Os::Windows { windows_reblock } else { lima_reblock });
         vm
     }
 
@@ -233,10 +215,6 @@ impl Vm {
     }
 
     fn ensure_with(&self, ready: impl FnOnce(&Arc<VmEngine>) -> VmResult<()>) -> VmResult<bool> {
-        // Before the engine is asked for anything: on Linux nothing of Podman starts.
-        if self.os == Os::Linux {
-            return Err(no_containers_on_linux());
-        }
         let was_ready = self.engine.state() == EngineState::Ready;
         ready(&self.engine)?;
         if !was_ready {
@@ -249,7 +227,7 @@ impl Vm {
     /// block runs on its own thread and runtime, so any caller thread is fine.
     pub fn ready_blocking(&self) -> VmResult<()> {
         self.ensure()?;
-        self.block_mac_host();
+        self.block_lima_host();
         self.host_gate()
     }
 
@@ -265,11 +243,6 @@ impl Vm {
     /// A machine that can dial the PC is not ready: `host_blocked` false refuses, with the
     /// machine's own reason. A machine with no answer yet is asked once (`reblock`).
     fn host_gate(&self) -> VmResult<()> {
-        // Linux has no block at all: a container there reaches servers on the PC's network
-        // address, so every container job is refused (the person's decision, Dec 14 2026).
-        if self.os == Os::Linux {
-            return Err(no_containers_on_linux());
-        }
         let said = |key: &str| self.safety.lock().unwrap_or_else(|p| p.into_inner()).get(key).cloned();
         if said("host_blocked").is_none() {
             if let Some(reblock) = self.reblock {
@@ -284,7 +257,7 @@ impl Vm {
     }
 
     /// The engine's rule for a command: set up or start it when needed (one start for every
-    /// caller); the Mac's host block runs again only when this call started the machine.
+    /// caller); a Lima VM's host block runs again only when this call started the machine.
     /// A job waits for a start, a check or a stop in flight ([`JOB_WAKE_WAIT`] at most) and
     /// is not told to try again: its own timeout starts when its command does, after this.
     /// A cancelled job stops waiting; a wake that fails answers its reason.
@@ -294,7 +267,7 @@ impl Vm {
             return Err(VmError::Cancelled(reason));
         }
         if woke? {
-            self.block_mac_host();
+            self.block_lima_host();
         }
         self.host_gate()
     }
@@ -305,8 +278,9 @@ impl Vm {
         self.wake_for_job(&Cancel::default())
     }
 
-    fn block_mac_host(&self) {
-        if self.os == Os::MacOs {
+    /// A Lima VM's (macOS, Linux) host block, applied and read back in the guest.
+    fn block_lima_host(&self) {
+        if self.os.lima() {
             // The engine's own machine: the block goes into the instance set-up made.
             let machine = self.engine.machine().to_string();
             let answer = std::thread::spawn(move || {
@@ -344,11 +318,11 @@ impl Vm {
                 fields.insert(key.clone(), value.clone());
             }
         }
-        status_for(self.os, snapshot)
+        snapshot
     }
 
-    /// Get the machine ready (one start for every caller), then on a Mac re-apply the host
-    /// block through `block_host` and keep its answer for the status.
+    /// Get the machine ready (one start for every caller), then on a Lima VM (macOS, Linux)
+    /// re-apply the host block through `block_host` and keep its answer for the status.
     pub async fn ready_with<F, Fut>(self: &Arc<Self>, block_host: F) -> VmResult<()>
     where
         F: FnOnce() -> Fut,
@@ -358,7 +332,7 @@ impl Vm {
         tokio::task::spawn_blocking(move || me.ensure())
             .await
             .map_err(|e| VmError::Refused { reason: format!("the VM start was interrupted: {e}"), fix: "Try again.".into() })??;
-        if self.os == Os::MacOs {
+        if self.os.lima() {
             let answer = block_host().await;
             self.record_safety(&answer);
         }
@@ -942,7 +916,7 @@ pub fn production() -> Option<Box<dyn Engine>> {
     connected().map(|vm| Box::new(Arc::clone(vm)) as Box<dyn Engine>)
 }
 
-/// Wake the machine for work. On a Mac every ready re-applies the host block.
+/// Wake the machine for work. On a Lima VM (macOS, Linux) every ready re-applies the host block.
 pub async fn ready() -> VmResult<()> {
     let vm = vm();
     let machine = vm.engine.machine().to_string();
@@ -959,7 +933,7 @@ pub fn status() -> Value {
     let snapshot = idle::health_snapshot();
     match VM.get() {
         Some(vm) => vm.status_from(snapshot),
-        None => status_for(Os::current(), snapshot),
+        None => snapshot,
     }
 }
 
@@ -1015,8 +989,8 @@ fn caps_cache() -> &'static CapsCache {
 fn caps_host(os: Os) -> Host {
     match os {
         Os::Windows => Host::Windows,
-        Os::MacOs => Host::Mac,
-        Os::Linux => Host::Linux,
+        // Both run Ducky's Lima VM: its own memory holds the total.
+        Os::MacOs | Os::Linux => Host::Mac,
     }
 }
 
@@ -1743,12 +1717,11 @@ mod tests {
     }
 
     #[test]
-    fn linux_refuses_every_container_feature_with_its_own_sentence_first() {
+    fn every_os_runs_stacks_kube_files_and_the_cluster_in_its_vm() {
         for what in [Later::Stacks, Later::KubeFiles, Later::Cluster] {
-            assert_eq!(refusal_on(Os::Linux, what), Some(NO_CONTAINERS_ON_LINUX), "{what:?}");
-            // In this version on Windows and macOS: nothing refuses, the handler runs.
             assert_eq!(not_in_this_version(what), None, "{what:?}");
-            for os in [Os::Windows, Os::MacOs] {
+            // Linux too: its containers run in Ducky's Lima VM, so nothing refuses up front.
+            for os in [Os::Linux, Os::Windows, Os::MacOs] {
                 assert_eq!(refusal_on(os, what), None, "{os:?} {what:?}");
             }
         }
@@ -1772,7 +1745,7 @@ mod tests {
         }
         // The tab's start and the set-up check both go through it.
         let product = include_str!("mod.rs");
-        assert!(product.contains("actions::vm_start(linux, &click, || vm::vm().set_up_blocking())"));
+        assert!(product.contains("actions::vm_start(&click, || vm::vm().set_up_blocking())"));
     }
 
     fn job() -> JobSpec {
@@ -1910,21 +1883,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_macs_host_block_runs_on_every_ready() {
-        let (vm, _fake) = running(Os::MacOs);
-        let applied = Arc::new(AtomicU32::new(0));
-        for _ in 0..2 {
-            let applied = Arc::clone(&applied);
-            let block = || async move {
-                applied.fetch_add(1, Ordering::SeqCst);
-                json!({"host_blocked": true, "host_block": "the gateway and 2 of the Mac's own addresses are rejected"})
-            };
-            assert_eq!(vm.ready_with(block).await, Ok(()));
+    async fn a_lima_vms_host_block_runs_on_every_ready() {
+        // The Mac's and Linux's Lima VM alike.
+        for os in [Os::MacOs, Os::Linux] {
+            let (vm, _fake) = running(os);
+            let applied = Arc::new(AtomicU32::new(0));
+            for _ in 0..2 {
+                let applied = Arc::clone(&applied);
+                let block = || async move {
+                    applied.fetch_add(1, Ordering::SeqCst);
+                    json!({"host_blocked": true, "host_block": "the gateway and 2 of this computer's own addresses are rejected"})
+                };
+                assert_eq!(vm.ready_with(block).await, Ok(()), "{os:?}");
+            }
+            assert_eq!(applied.load(Ordering::SeqCst), 2, "{os:?}");
+            assert_eq!(vm.status_from(json!({"state": "ready"}))["host_blocked"], true, "{os:?}");
         }
-        assert_eq!(applied.load(Ordering::SeqCst), 2);
-        assert_eq!(vm.status_from(json!({"state": "ready"}))["host_blocked"], true);
 
-        // Other machines never run the Mac's block.
+        // Windows never runs the Lima block.
         let (win, _fake) = running(Os::Windows);
         let ran = Arc::new(AtomicU32::new(0));
         let counted = Arc::clone(&ran);
@@ -1956,7 +1932,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_machine_that_can_dial_the_pc_is_not_ready() {
-        for os in [Os::Windows, Os::MacOs] {
+        for os in [Os::Windows, Os::MacOs, Os::Linux] {
             let (vm, _fake) = running(os);
             assert_eq!(vm.wake_for_job(&Cancel::default()), Ok(()), "no answer yet and nobody to ask: as before");
             vm.record_safety(&json!({"host_blocked": false, "host_block": "the PC's addresses are not blocked from the VM: 0 of 8 rules are loaded"}));
@@ -1980,54 +1956,28 @@ mod tests {
     }
 
     #[test]
-    fn linux_refuses_every_container_job_and_starts_nothing() {
-        assert_eq!(
-            NO_CONTAINERS_ON_LINUX,
-            "Containers are not available on Linux in this version of Ducky: a container could reach servers this PC runs on its network address. Programs in a sandbox still run inside the walls."
-        );
-        let refused = Err(VmError::Refused { reason: NO_CONTAINERS_ON_LINUX.into(), fix: NO_CONTAINERS_ON_LINUX_FIX.into() });
-        // A machine that would be ready, were it asked: it never is.
-        let (vm, fake) = running(Os::Linux);
-        assert_eq!(vm.host_gate(), refused.clone());
-        assert_eq!(vm.wake_for_job(&Cancel::default()), refused.clone());
-        assert_eq!(vm.ready_blocking(), refused.clone());
-        // Each job kind goes through the one `run`: a box or run-image (`podman run`), a build,
-        // an image pull or load, a stack or kube step (`service …`), a cluster start, a transfer.
+    fn linux_runs_its_container_jobs_in_its_vm_once_the_pc_is_blocked() {
+        let (engine, fake) = engine::tests::engine(Duration::ZERO, Duration::from_secs(10));
+        *fake.state.lock().unwrap() = (true, true);
+        let client = Arc::new(FakeClient::default());
+        let vm = Vm::with_client(engine, Os::Linux, client.clone());
+        vm.record_safety(&json!({"host_blocked": true, "host_block": "the gateway 192.168.5.2 and 3 of this computer's own addresses are rejected"}));
+        assert_eq!(vm.host_gate(), Ok(()));
+        assert_eq!(vm.wake_for_job(&Cancel::default()), Ok(()));
+        // A job goes to the VM's client (`limactl shell <machine> podman`), not refused up front.
         let shared: Box<dyn Engine> = Box::new(Arc::clone(&vm));
-        let service = |args: &[&str]| JobSpec { program: "service".into(), ..podman_job(args) };
-        let jobs = [
-            podman_job(&["run", "-d", "alpine"]),
-            podman_job(&["build", "-t", "x", "."]),
-            podman_job(&["pull", "alpine"]),
-            podman_job(&["load", "-i", "x.tar"]),
-            podman_job(&["kube", "play", "x.yaml"]),
-            service(&["cluster-start", "dev"]),
-            service(&["transfer", "img"]),
-        ];
-        for (n, job) in jobs.iter().enumerate() {
-            let said = shared.run(&OperationKey(format!("linux-{n}")), &owner(), job).map(|_| ());
-            assert_eq!(said, refused.clone(), "{:?}", job.args);
-        }
-        assert_eq!(fake.starts.load(Ordering::SeqCst), 0, "nothing started");
-        assert_eq!(fake.set_up.load(Ordering::SeqCst), 0, "nothing set up or downloaded");
-        // The status: the state of a PC that can't use the VM, and why. Not an error field.
+        let ran = shared.run(&OperationKey("linux-run".into()), &owner(), &podman_job(&["run", "--rm", "alpine", "true"])).unwrap();
+        assert_eq!(ran.exit_code, 0);
+        assert_eq!(*client.calls.lock().unwrap(), [["run", "--rm", "alpine", "true"]]);
+        // The status is the machine's own, with its safety flags; no override.
         let status = vm.status_from(json!({"state": "ready", "containers": 0}));
-        assert_eq!((status["state"].clone(), status["reason"].clone(), status["fix"].clone()), (json!("cannot"), json!(NO_CONTAINERS_ON_LINUX), json!(NO_CONTAINERS_ON_LINUX_FIX)));
-        assert!(status.get("error").is_none() && status.get("host_blocked").is_none());
-        assert_eq!(status_for(Os::Linux, json!({"state": "not_set_up"}))["state"], "cannot", "with no Podman at all");
-        // The walls level never takes the engine on Linux: native walls or the fix, never `Vm`.
-        let req = req_from(Some(EngineState::Refused { reason: NO_CONTAINERS_ON_LINUX.into(), fix: NO_CONTAINERS_ON_LINUX_FIX.into() }));
-        assert!(!req.holds() && req.virtualization, "{req:?}");
-        // Windows and macOS answer as before: a ready machine runs its job, the status is untouched.
-        for os in [Os::Windows, Os::MacOs] {
-            let (vm, _fake) = running(os);
-            vm.record_safety(&json!({"host_blocked": true}));
-            assert_eq!(vm.host_gate(), Ok(()), "{os:?}");
-            let status = vm.status_from(json!({"state": "ready"}));
-            assert_eq!(status["state"], "ready", "{os:?}");
-            assert!(status.get("reason").is_none(), "{os:?}");
-            assert_eq!(status_for(os, json!({"state": "not_set_up"})), json!({"state": "not_set_up"}), "{os:?}");
-        }
+        assert_eq!((status["state"].clone(), status["host_blocked"].clone()), (json!("ready"), json!(true)));
+        assert!(status.get("reason").is_none() && status.get("fix").is_none());
+        // A PC without KVM: the engine's own refusal, read as virtualization off by the walls level.
+        let req = req_from(Some(EngineState::Refused { reason: kvm::KVM_MISSING.into(), fix: kvm::KVM_MISSING_FIX.into() }));
+        assert!(!req.holds() && !req.virtualization, "{req:?}");
+        let req = req_from(Some(EngineState::Refused { reason: kvm::KVM_NO_ACCESS.into(), fix: kvm::KVM_NO_ACCESS_FIX.into() }));
+        assert!(!req.holds() && req.virtualization, "group access is not the firmware: {req:?}");
     }
 
     // ---- the box starter

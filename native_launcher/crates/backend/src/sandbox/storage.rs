@@ -770,16 +770,15 @@ pub fn production_disk() -> Option<PodmanDisk> {
     let engine: Arc<dyn super::vm::Engine> = Arc::from(super::vm::production()?);
     let driver = super::vm::engine::PodmanDriver::for_this_ducky();
     let podman: Podman = Box::new(|args: &[&str]| super::vm::podman_quiet_output(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>()));
-    // Windows keeps the machine's `*.vhdx` under its private folder, macOS its Lima disks
-    // under `LIMA_HOME/<machine>`. Linux has no machine: there `podman` is the person's own,
-    // so its build cache and leftovers are not Ducky's.
-    let mac = cfg!(target_os = "macos");
-    let root = if mac { driver.paths.lima_home.join(&driver.machine) } else { super::vm::engine::windows_data(&driver.paths) };
-    let names: &'static [&'static str] = if mac { &["diffdisk", "basedisk"] } else { &[] };
+    // Windows keeps the machine's `*.vhdx` under its private folder, macOS and Linux their Lima
+    // disks under `LIMA_HOME/<machine>`. Every OS's machine is Ducky's own.
+    let lima = driver.os.lima();
+    let root = if lima { driver.paths.lima_home.join(&driver.machine) } else { super::vm::engine::windows_data(&driver.paths) };
+    let names: &'static [&'static str] = if lima { &["diffdisk", "basedisk"] } else { &[] };
     // ponytail: the disk's ceiling is not read (a WSL disk grows on demand); allocation stays unknown.
-    let machine_disk = Box::new(move || (None::<u64>, if cfg!(target_os = "linux") { None } else { disk_files_bytes(&root, &["vhdx"], names) }));
+    let machine_disk = Box::new(move || (None::<u64>, disk_files_bytes(&root, &["vhdx"], names)));
     let confirm = Recording { index: super::resources::index_path(), engine_id: driver.machine.clone() };
-    production_disk_from(Some(engine), podman, driver.machine, !cfg!(target_os = "linux"), machine_disk, Some(confirm))
+    production_disk_from(Some(engine), podman, driver.machine, true, machine_disk, Some(confirm))
 }
 
 #[cfg(test)]

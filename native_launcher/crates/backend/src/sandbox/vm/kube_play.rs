@@ -53,7 +53,7 @@ pub fn network(owner: &OwnerKey) -> String {
     format!("{}kube", prefix(owner))
 }
 
-/// The folder under Ducky's sandboxes folder that holds the checked copies on macOS. Not a
+/// The folder under Ducky's sandboxes folder that holds the checked copies on macOS and Linux. Not a
 /// chat id, so no list takes it for a sandbox; a walled program sees only its own sandbox.
 const CHECKED_IN_SANDBOXES: &str = ".ducky-kube-checked";
 
@@ -63,15 +63,12 @@ pub fn runtime_dir() -> PathBuf {
 }
 
 /// Where the Podman client that opens the copy (`kube play <file>`) sees it, at the same path.
-/// Windows' Podman is a remote client that reads the file on the PC, and Linux runs the PC's
-/// own Podman: Ducky's app data. macOS runs Podman inside Lima (`limactl shell … podman`),
-/// whose only mount is the sandboxes folder, at its own path: a copy in app data was not
-/// there (`open …/kube-checked/….yaml: no such file or directory`, every apply).
+/// Windows' Podman is a remote client that reads the file on the PC: Ducky's app data. macOS
+/// and Linux run Podman inside Lima (`limactl shell … podman`), whose only mount is the
+/// sandboxes folder, at its own path: a copy in app data was not there (`open
+/// …/kube-checked/….yaml: no such file or directory`, every apply on the Mac).
 fn runtime_dir_for(os: super::engine::Os, app_data: &Path, sandboxes: &Path) -> PathBuf {
-    match os {
-        super::engine::Os::MacOs => sandboxes.join(CHECKED_IN_SANDBOXES),
-        _ => app_data.join("kube-checked"),
-    }
+    if os.lima() { sandboxes.join(CHECKED_IN_SANDBOXES) } else { app_data.join("kube-checked") }
 }
 
 /// Who played a checked copy: kube play labels nothing with the chat, so its pods' owner comes
@@ -525,12 +522,11 @@ kind: Pod\nmetadata:\n  name: l1kweb\nspec:\n  containers:\n  - name: web\n    i
         // and `kube down` are given is there in the machine. The folder is never a chat's.
         let mac = runtime_dir_for(Os::MacOs, data, &sandboxes);
         assert_eq!(mac, sandboxes.join(CHECKED_IN_SANDBOXES));
+        assert_eq!(runtime_dir_for(Os::Linux, data, &sandboxes), mac, "Linux's Lima VM mounts the same one folder");
         assert!(paths::is_inside(&mac, &sandboxes) && !mac.starts_with(data.join("kube-checked")));
         assert!(!CHECKED_IN_SANDBOXES.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'), "a dot name no sandbox list matches");
-        // Windows (a remote client reading the file on the PC) and Linux (the PC's Podman): app data.
-        for os in [Os::Windows, Os::Linux] {
-            assert_eq!(runtime_dir_for(os, data, &sandboxes), data.join("kube-checked"), "{os:?}");
-        }
+        // Windows (a remote client reading the file on the PC): app data.
+        assert_eq!(runtime_dir_for(Os::Windows, data, &sandboxes), data.join("kube-checked"));
         // A play and its down name the copy in that folder, not the person's file, on every OS.
         let s = setup(WEB);
         let runtime = s.root.join("sandboxes").join(CHECKED_IN_SANDBOXES);

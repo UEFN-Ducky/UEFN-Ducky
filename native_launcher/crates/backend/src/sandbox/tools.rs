@@ -805,8 +805,7 @@ fn disconnected() -> Value {
     agent_reads::failed(builds::NO_VM, "disconnected")
 }
 
-/// The refusal for a feature this version leaves out (`vm::refusal_here`: on Linux the
-/// no-containers sentence comes first), answered
+/// The refusal for a feature this version leaves out (`vm::refusal_here`), answered
 /// right after the caller check (a spoofed `conv_id` is still `untrusted_caller`) and before
 /// a folder is read, a card is shown or anything of Podman runs. `None`: go on.
 fn later(args: &Value, what: super::vm::Later) -> Option<Value> {
@@ -1598,32 +1597,15 @@ mod tests {
     ];
 
     #[tokio::test]
-    async fn stacks_kube_files_and_the_cluster_reach_their_handlers_except_on_linux() {
-        use crate::sandbox::vm::{self, NO_BOX_OS, NO_CONTAINERS_ON_LINUX};
-        // Each of the nine is gated by its feature: on Windows and macOS the gate lets it through
-        // to its handler; on Linux no container runs, and that sentence comes first.
+    async fn stacks_kube_files_and_the_cluster_reach_their_handlers_on_every_os() {
+        use crate::sandbox::vm::{self, NO_BOX_OS};
+        // Each of the nine is gated by its feature, and the gate lets it through to its handler
+        // on every OS: Linux runs its containers in Ducky's Lima VM like the Mac.
         for name in CONTAINER_TOOLS {
             let what = super::feature_of(name).unwrap_or_else(|| panic!("{name} has no feature"));
             let gate = super::later(&json!({}), what);
-            if cfg!(target_os = "linux") {
-                let answer = said(gate.unwrap_or_else(|| panic!("{name} is not refused on Linux")));
-                assert_eq!(answer["error"], NO_CONTAINERS_ON_LINUX, "{name}");
-            } else {
-                assert!(gate.is_none(), "{name}: refused before its handler: {gate:?}");
-            }
+            assert!(gate.is_none(), "{name}: refused before its handler: {gate:?}");
             assert_eq!(vm::not_in_this_version(what), None, "{name} is in this version");
-        }
-        // On Linux the tools answer that sentence, with no app, engine or card asked for.
-        if cfg!(target_os = "linux") {
-            let who = json!({"conv_id": A_CHAT});
-            let stack = json!({"name": "shop", "file": "work/compose.yaml"});
-            for answer in [
-                said(super::sandbox_stack_up(stack.clone(), who.clone()).await),
-                said(super::sandbox_kube_apply(json!({"file": "work/pod.yaml"}), who.clone()).await),
-                said(super::sandbox_k8s_start(json!({}), who.clone()).await),
-            ] {
-                assert_eq!((&answer["ok"], &answer["error"]), (&json!(false), &json!(NO_CONTAINERS_ON_LINUX)), "{answer}");
-            }
         }
         // The OS choice: a Linux box is refused whatever its name, before the card; none is offered.
         let chat = json!({"conv_id": A_CHAT});

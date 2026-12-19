@@ -122,7 +122,7 @@ pub fn vm_processes(os: Os) -> (&'static [&'static str], &'static str) {
             &["qemu-system-aarch64", "qemu-system-x86_64", "vfkit", "krunkit", "limactl"],
             "Ducky's Linux VM",
         ),
-        // Native Podman: no VM.
-        Os::Linux => (&[], ""),
+        // Lima with QEMU.
+        Os::Linux => (&["qemu-system-aarch64", "qemu-system-x86_64", "limactl"], "Ducky's Linux VM"),
     }
 }

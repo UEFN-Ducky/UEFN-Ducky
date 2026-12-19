@@ -263,16 +263,6 @@ fn level_word() -> &'static str {
     }
 }
 
-/// What the engine line and every line that needs the engine say on Linux.
-pub const NOT_IN_THIS_VERSION: &str = "containers: not in this version of Ducky on Linux";
-
-/// On Linux containers are left out of this version (`vm::NO_CONTAINERS_ON_LINUX`): the engine
-/// line and the lines that need it say so and pass, and nothing of Podman runs. A PC is not
-/// broken for lacking what the version leaves out; the walls lines are not touched.
-fn linux_line(linux: bool, id: &str) -> Option<Result<String, Failed>> {
-    (linux && (id == "engine" || NEEDS_ENGINE.contains(&id))).then(|| Ok(NOT_IN_THIS_VERSION.to_string()))
-}
-
 /// What the stack, Kubernetes-file and cluster lines say on every OS while this version
 /// leaves them out.
 pub const LATER_LINE: &str = "not in this version of Ducky";
@@ -292,7 +282,7 @@ fn later_line(id: &str) -> Option<Result<String, Failed>> {
 
 /// One step on this PC. `None`: its owner has no public call on main yet (the honest fail).
 fn production_probe(id: &str, ctx: &Ctx) -> Option<Result<String, Failed>> {
-    if let Some(line) = linux_line(cfg!(target_os = "linux"), id).or_else(|| later_line(id)) {
+    if let Some(line) = later_line(id) {
         return Some(line);
     }
     match id {
@@ -519,13 +509,20 @@ fn limits_text() -> String {
     }
 }
 
-/// The engine's line; `None` = this PC never set the engine up (on Linux: no Podman). That is
-/// this PC's own reason with its fix, not a check the build lacks.
+/// The engine's line; `None` = this PC never set the engine up: a PC that can't run the VM
+/// (Linux without KVM or QEMU) says why with its fix, any other says to set it up. That is
+/// this PC's own reason, not a check the build lacks.
 fn engine_line(state: Option<super::vm::EngineState>) -> Result<String, Failed> {
+    engine_line_with(state, super::vm::kvm::host_refusal)
+}
+
+fn engine_line_with(state: Option<super::vm::EngineState>, cannot: impl FnOnce() -> Option<(String, String)>) -> Result<String, Failed> {
     match state {
         Some(state) => engine_step(state),
-        None if cfg!(target_os = "linux") => Err(Failed::new("podman is not installed", super::vm::engine::install_podman_fix(None))),
-        None => Err(Failed::new("Ducky's Linux VM isn't set up on this PC", ENGINE_SETUP_FIX)),
+        None => match cannot() {
+            Some((reason, fix)) => Err(Failed::new(reason, fix)),
+            None => Err(Failed::new("Ducky's Linux VM isn't set up on this PC", ENGINE_SETUP_FIX)),
+        },
     }
 }
 
@@ -1149,57 +1146,37 @@ mod tests {
             assert_eq!(later_line(id), None, "{id} is in this version");
         }
         for id in ["nope", "image", "cap", "stack", "kube", "cluster"] {
-            // On Linux the container lines have their own answer, engine or not.
-            if id != "nope" && (!no_engine || cfg!(target_os = "linux")) {
+            if id != "nope" && !no_engine {
                 continue;
             }
             assert!(production_probe(id, &ctx).is_none(), "{id} without an engine is an honest fail");
             assert_eq!(Real.step(id, &ctx).unwrap_err().fix, NOT_CONNECTED_FIX);
         }
-        if cfg!(target_os = "linux") {
-            assert_eq!(production_probe("image", &ctx), Some(Ok(NOT_IN_THIS_VERSION.to_string())));
-        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn on_linux_the_container_lines_say_not_in_this_version_and_pass() {
-        for id in ["engine", "image", "cap", "stack", "kube", "cluster"] {
-            assert_eq!(linux_line(true, id), Some(Ok(NOT_IN_THIS_VERSION.to_string())), "{id}");
-            assert_eq!(linux_line(false, id), None, "{id}: Windows and macOS run their own step");
-        }
-        // The native walls rows stay real steps on Linux.
-        for id in ["walls", "files", "local", "limits"] {
-            assert_eq!(linux_line(true, id), None, "{id}");
-        }
-        assert!(NOT_IN_THIS_VERSION.contains("not in this version"));
-        // A whole full check with those answers: every container line is ok, none is skipped.
-        struct Linux;
-        impl Runner for Linux {
-            fn step(&mut self, id: &str, _: &Ctx) -> Result<String, Failed> {
-                linux_line(true, id).unwrap_or_else(|| Ok(String::new()))
-            }
-            fn level(&self) -> String {
-                "native".into()
-            }
-        }
-        let dir = root("linux-lines");
-        let lines = run_in(&dir, Mode::Full, &mut Linux, |_| {});
-        assert!(lines.iter().all(|l| l.ok), "{lines:?}");
-        assert!(lines.iter().filter(|l| l.id == "engine" || NEEDS_ENGINE.contains(&l.id.as_str())).all(|l| l.text == NOT_IN_THIS_VERSION));
-        let _ = std::fs::remove_dir_all(dir);
+    fn linux_runs_the_container_lines_as_every_os_does() {
+        // No line answers for Linux up front any more: its VM's state decides, as on the Mac.
+        let source = include_str!("check.rs");
+        let product = &source[..source.find("\nmod tests {").unwrap()];
+        assert!(!product.contains("target_os = \"linux\""), "no Linux-only answer in the check");
+        let probe = &product[product.find("fn production_probe(").unwrap()..];
+        assert!(probe[..probe.find("match id {").unwrap()].contains("later_line(id)"));
     }
 
     #[test]
     fn a_pc_without_an_engine_names_its_reason() {
         let missing = engine_line(None).unwrap_err();
         assert_ne!(missing.fix, NOT_CONNECTED_FIX);
-        assert!(!missing.text.contains("not available") && !missing.fix.is_empty(), "{missing:?}");
-        if cfg!(target_os = "linux") {
-            assert!(missing.text.contains("podman") && missing.fix.contains("podman"), "{missing:?}");
-        } else {
-            assert_eq!((missing.text.as_str(), missing.fix.as_str()), ("Ducky's Linux VM isn't set up on this PC", ENGINE_SETUP_FIX));
-        }
+        assert!(!missing.fix.is_empty(), "{missing:?}");
+        assert!(!missing.text.contains("podman is not installed"), "the PC's own Podman is never the engine: {missing:?}");
+        let set_up = engine_line_with(None, || None).unwrap_err();
+        assert_eq!((set_up.text.as_str(), set_up.fix.as_str()), ("Ducky's Linux VM isn't set up on this PC", ENGINE_SETUP_FIX));
+        // A Linux PC without KVM: its own reason and fix, never "set it up".
+        use super::super::vm::kvm::{KVM_MISSING, KVM_MISSING_FIX};
+        let no_kvm = engine_line_with(None, || Some((KVM_MISSING.into(), KVM_MISSING_FIX.into()))).unwrap_err();
+        assert_eq!((no_kvm.text.as_str(), no_kvm.fix.as_str()), (KVM_MISSING, KVM_MISSING_FIX));
         assert!(engine_line(Some(super::super::vm::EngineState::Ready)).is_ok());
         // Through the connected probe, with or without an engine on this PC: always a real answer.
         let dir = root("noengine-line");

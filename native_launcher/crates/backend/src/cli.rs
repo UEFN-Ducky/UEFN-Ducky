@@ -590,7 +590,7 @@ fn remove_vm_with(
     (uninstall::remove_everything(&w, &blockers, run, remove_dir), lines)
 }
 
-/// A Lima instance (macOS), when its folder is there.
+/// A Lima instance (macOS, Linux), when its folder is there.
 fn lima_vm(limactl: &std::path::Path, env: &[(String, String)], lima_home: &std::path::Path, name: &str) -> Result<Option<VmState>, String> {
     if !lima_home.join(name).is_dir() {
         return Ok(None);
@@ -637,17 +637,16 @@ pub fn read_vm_facts() -> VmFacts {
             let main = podman_vm(podman.as_deref(), &env, kept_name(&crate::sandbox::vm::uninstall::windows_data(&app_data).join("machine-name")));
             (main, podman_vm(podman.as_deref(), &k8s_env, kept_name(&k8s.join("machine-name"))))
         }
-        Os::MacOs => {
+        // Ducky's Lima VMs: the engine's own and the cluster's.
+        Os::MacOs | Os::Linux => {
             let limactl = crate::sandbox::vm::macos::limactl_in(&tools_root);
             let env = vec![("LIMA_HOME".to_string(), s(&lima_home))];
-            #[cfg(target_os = "macos")]
+            #[cfg(unix)]
             let name = crate::sandbox::vm::engine::machine_name(&app_data);
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(unix))]
             let name = String::new();
             (lima_vm(&limactl, &env, &lima_home, &name), lima_vm(&limactl, &env, &lima_home, "ducky-k8s"))
         }
-        // No machine: the engine is the host's own Podman.
-        Os::Linux => (Ok(None), Ok(None)),
     };
     let wanted: Vec<String> = [&machine, &k8s_machine].into_iter().filter_map(|m| m.as_ref().ok().cloned().flatten()).flat_map(|vm| vm.volumes).collect();
     let backups = if wanted.is_empty() { Vec::new() } else { read_backups(&app_data.join(BACKUPS_DIR), &wanted) };

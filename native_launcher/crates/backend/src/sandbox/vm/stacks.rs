@@ -960,7 +960,8 @@ pub fn pick(facts: &Facts, guest: impl FnOnce() -> Guest) -> Result<Picked, Stri
         MachineState::Cannot { reason, fix } => return Err(format!("{reason} {fix}")),
     }
     let linux = downloaded(&facts.compose_root, ToolOs::Linux, facts.arch);
-    if facts.os == EngineOs::MacOs {
+    // macOS and Linux: compose and its containers run inside Ducky's Lima VM, whatever the walls.
+    if facts.os.lima() {
         let linux = linux?;
         return Ok(Picked { isolation: Isolation::Lima(guest()), pc_binary: linux.clone(), linux_binary: linux });
     }
@@ -1130,10 +1131,9 @@ pub fn live_runner(chat: &str) -> Result<Live, String> {
     let podman = super::engine::podman(os, &paths, &machine);
     let route = match os {
         EngineOs::Windows => block_on(async move { compose::route_windows(&podman.program, &podman.env, &machine).await })?,
-        EngineOs::Linux => block_on(async move { compose::route_linux(&podman.program, &podman.env).await })?,
-        EngineOs::MacOs => {
+        EngineOs::MacOs | EngineOs::Linux => {
             let home = paths.lima_home.clone();
-            block_on(async move { compose::route_macos(&lima, &home, &machine).await })?
+            block_on(async move { compose::route_lima(&lima, &home, &machine).await })?
         }
     }?;
     Ok(Live { route, base_env: std::env::vars().collect(), isolation: picked.isolation, sandbox, pc_binary: picked.pc_binary, linux_binary: picked.linux_binary })
@@ -1215,15 +1215,22 @@ mod production_tests {
         assert_eq!(pick(&facts(EngineOs::Windows, MachineState::Ready, native(), &empty), lima).unwrap_err(), NO_COMPOSE, "never downloads here");
         assert_eq!(pick(&facts(EngineOs::Windows, MachineState::Ready, walls::level::Level::Vm, &ready), lima).unwrap_err(), NO_BOX);
         let missing = walls::level::Level::Missing("Install bubblewrap.".into());
-        assert_eq!(pick(&facts(EngineOs::Linux, MachineState::Ready, missing, &ready), lima).unwrap_err(), "Install bubblewrap.");
+        assert_eq!(pick(&facts(EngineOs::Windows, MachineState::Ready, missing, &ready), lima).unwrap_err(), "Install bubblewrap.");
 
         let walls = pick(&facts(EngineOs::Windows, MachineState::Ready, native(), &ready), lima).unwrap();
         assert!(matches!(walls.isolation, Isolation::Walls));
         assert!(walls.pc_binary.ends_with("docker-compose.exe"));
-        let mac = pick(&facts(EngineOs::MacOs, MachineState::Ready, native(), &ready), lima).unwrap();
-        assert!(matches!(mac.isolation, Isolation::Lima(_)), "macOS resolves inside Lima");
+        // macOS and Linux resolve inside Lima, on native walls or a missing level alike: the
+        // stack's containers never run on the PC's own engine.
+        for os in [EngineOs::MacOs, EngineOs::Linux] {
+            for level in [native(), walls::level::Level::Missing("Install bubblewrap.".into())] {
+                let picked = pick(&facts(os, MachineState::Ready, level, &ready), lima).unwrap();
+                assert!(matches!(picked.isolation, Isolation::Lima(_)), "{os:?} resolves inside Lima");
+                assert!(picked.pc_binary.ends_with("docker-compose") && picked.linux_binary == picked.pc_binary);
+            }
+        }
         let vm = VmBox { podman_args: Vec::new(), podman: "podman".into(), podman_env: vec![], container: "ducky-c".into(), host_root: "/sb".into(), box_root: "/sandbox".into() };
-        let boxed = pick(&Facts { vm_box: Some(vm), ..facts(EngineOs::Linux, MachineState::Ready, walls::level::Level::Vm, &ready) }, lima).unwrap();
+        let boxed = pick(&Facts { vm_box: Some(vm), ..facts(EngineOs::Windows, MachineState::Ready, walls::level::Level::Vm, &ready) }, lima).unwrap();
         assert!(matches!(boxed.isolation, Isolation::Box(_)));
         assert!(boxed.linux_binary.ends_with("docker-compose"));
 
@@ -1372,7 +1379,7 @@ mod production_tests {
         assert!(matches!(picked.isolation, Isolation::Walls));
         // And a PC without native walls still boxes, as it did with level().
         let vm = VmBox { podman_args: Vec::new(), podman: "podman".into(), podman_env: vec![], container: "ducky-c2".into(), host_root: "/sb/c2".into(), box_root: "/sandbox".into() };
-        let boxed = pick(&Facts { vm_box: Some(vm), ..facts(EngineOs::Linux, MachineState::Ready, walls::level::Level::Vm, &ready) }, lima).unwrap();
+        let boxed = pick(&Facts { vm_box: Some(vm), ..facts(EngineOs::Windows, MachineState::Ready, walls::level::Level::Vm, &ready) }, lima).unwrap();
         assert!(matches!(boxed.isolation, Isolation::Box(_)));
         // One place decides: the level comes only from level_for, pick never reads it itself.
         let source = include_str!("stacks.rs");

@@ -244,7 +244,7 @@ pub fn windows_side(pipe_answered: bool) -> Side {
 /// A Linux VM compose runs inside.
 #[derive(Debug, Clone)]
 pub enum Guest {
-    /// macOS: Ducky's Lima instance.
+    /// macOS and Linux: Ducky's Lima instance.
     Lima { limactl: PathBuf, lima_home: PathBuf, instance: String },
     /// Windows: Ducky's Podman machine; `env` is podman's private profile (`windows::machine_env`).
     Machine { podman: PathBuf, env: Vec<(String, String)>, name: String },
@@ -405,15 +405,9 @@ pub async fn route_windows(podman: &Path, podman_env: &[(String, String)], machi
     }
 }
 
-/// Linux: the PC's binary at the rootless socket `podman info` names.
-pub async fn route_linux(podman: &Path, podman_env: &[(String, String)]) -> Result<Route, String> {
-    let info = run(podman, &["info".into(), "--format".into(), "json".into()], podman_env, None, 60).await?;
-    let docker_host = host_from_info(&info)?;
-    Ok(Route::Pc { binary: ensure_compose(pinned_for(Os::Linux)?).await?, docker_host })
-}
-
-/// macOS: the Linux binary inside Lima, at the guest's rootless socket.
-pub async fn route_macos(limactl: &Path, lima_home: &Path, instance: &str) -> Result<Route, String> {
+/// macOS and Linux: the Linux binary inside Ducky's Lima VM, at the guest's rootless socket.
+/// Never the PC's own Podman socket.
+pub async fn route_lima(limactl: &Path, lima_home: &Path, instance: &str) -> Result<Route, String> {
     let guest = Guest::Lima { limactl: limactl.to_path_buf(), lima_home: lima_home.to_path_buf(), instance: instance.to_string() };
     let docker_host = guest_socket(&guest).await?;
     install_in_guest(&guest).await?;

@@ -192,10 +192,7 @@ pub fn image_remove(inv: &Inventory, engine: Option<&dyn Engine>, owner: &OwnerK
 /// `sandbox_vm_start()`: `ensure` is the VM's `ready_blocking()`. While a set-up, start, check
 /// or stop is still running the code is `setting_up` (wait and ask again); `unsupported` is a
 /// PC that cannot run the VM as it is, with its fix; anything else is `unknown`.
-pub fn vm_start(linux: bool, _click: &LocalClick, ensure: impl FnOnce() -> VmResult<()>) -> Value {
-    if linux {
-        return fail("unsupported", control::NO_VM_ON_LINUX);
-    }
+pub fn vm_start(_click: &LocalClick, ensure: impl FnOnce() -> VmResult<()>) -> Value {
     match ensure() {
         Ok(()) => json!({"ok": true}),
         Err(VmError::Refused { reason, fix }) if fix == super::vm::engine::TRY_AGAIN => fail("setting_up", reason),
@@ -213,10 +210,10 @@ pub const STILL_STOPPING: &str = "The sandbox VM is still stopping; the tab show
 /// `sandbox_vm_stop()`: stops the machine (`stop`, on its own thread) and names the rows that
 /// were running. Answers within `wait` every time: a stop still going then is `stopping`, a
 /// failed one is `ok: false` with its reason, never a silent `ok`.
-pub fn vm_stop(inv: &Inventory, linux: bool, _click: &LocalClick, wait: std::time::Duration, stop: impl FnOnce() -> Result<(), String> + Send + 'static) -> Value {
+pub fn vm_stop(inv: &Inventory, _click: &LocalClick, wait: std::time::Duration, stop: impl FnOnce() -> Result<(), String> + Send + 'static) -> Value {
     let running: Vec<String> = chat_rows(inv).into_iter().filter(|r| r["running"] == true).filter_map(|r| r["name"].as_str().map(String::from)).collect();
     let mut still = false;
-    let ran = control::vm_stop(linux, running, || {
+    let ran = control::vm_stop(running, || {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("sandbox-vm-stop".into())
@@ -232,7 +229,7 @@ pub fn vm_stop(inv: &Inventory, linux: bool, _click: &LocalClick, wait: std::tim
     let answer = match ran {
         Ok(stopped) if still => json!({"ok": true, "stopping": true, "stopped": stopped, "note": STILL_STOPPING}),
         Ok(stopped) => json!({"ok": true, "stopped": stopped}),
-        Err(why) => fail(if linux { "unsupported" } else { "stop_failed" }, why),
+        Err(why) => fail("stop_failed", why),
     };
     inv.invalidate(None);
     answer
@@ -487,12 +484,18 @@ mod tests {
     #[test]
     fn stopping_the_vm_names_the_running_rows() {
         let inv = loaded();
-        let out = vm_stop(&inv, false, &click(), STOP_ANSWER, || Ok(()));
+        let out = vm_stop(&inv, &click(), STOP_ANSWER, || Ok(()));
         assert_eq!(out["stopped"], json!(["api", "blog-pod", "dev"]), "{out}");
         assert!(out.get("stopping").is_none(), "{out}");
-        assert_eq!(vm_stop(&inv, true, &click(), STOP_ANSWER, || Ok(()))["error"], control::NO_VM_ON_LINUX);
-        let on_linux = vm_start(true, &click(), || panic!("Linux has no machine to start"));
-        assert_eq!((on_linux["code"].as_str(), on_linux["error"].as_str()), (Some("unsupported"), Some(control::NO_VM_ON_LINUX)));
+    }
+
+    #[test]
+    fn a_linux_pc_without_kvm_is_told_its_fix_by_the_start() {
+        use crate::sandbox::vm::kvm::{KVM_MISSING, KVM_MISSING_FIX};
+        // Linux starts its Lima VM like any OS; a PC that can't is `unsupported` with the fix.
+        let no_kvm = vm_start(&click(), || Err(VmError::Refused { reason: KVM_MISSING.into(), fix: KVM_MISSING_FIX.into() }));
+        assert_eq!(no_kvm["code"], "unsupported", "{no_kvm}");
+        assert!(no_kvm["error"].as_str().unwrap().contains("/dev/kvm") && no_kvm["error"].as_str().unwrap().contains("BIOS/UEFI"), "{no_kvm}");
     }
 
     #[test]
@@ -500,13 +503,13 @@ mod tests {
         let inv = loaded();
         let wait = std::time::Duration::from_millis(50);
         let asked = std::time::Instant::now();
-        let slow = vm_stop(&inv, false, &click(), wait, || {
+        let slow = vm_stop(&inv, &click(), wait, || {
             std::thread::sleep(std::time::Duration::from_millis(600));
             Ok(())
         });
         assert!(asked.elapsed() < std::time::Duration::from_millis(500), "answered at its limit, not the stop's end");
         assert_eq!((slow["ok"].as_bool(), slow["stopping"].as_bool(), slow["note"].as_str()), (Some(true), Some(true), Some(STILL_STOPPING)), "{slow}");
-        let failed = vm_stop(&inv, false, &click(), STOP_ANSWER, || Err("Starting the sandbox VM. Try again shortly.".into()));
+        let failed = vm_stop(&inv, &click(), STOP_ANSWER, || Err("Starting the sandbox VM. Try again shortly.".into()));
         assert_eq!((failed["ok"].as_bool(), failed["code"].as_str()), (Some(false), Some("stop_failed")), "{failed}");
         assert!(failed["error"].as_str().unwrap().contains("Try again"));
     }
@@ -515,17 +518,17 @@ mod tests {
     fn starting_the_vm_tells_wait_from_never() {
         use crate::sandbox::vm::engine::{SETTING_UP, TRY_AGAIN};
         // Set-up still running: its own code and the words to wait, never "unsupported".
-        let busy = vm_start(false, &click(), || Err(VmError::Refused { reason: format!("{SETTING_UP} Now: downloading Podman."), fix: TRY_AGAIN.into() }));
+        let busy = vm_start(&click(), || Err(VmError::Refused { reason: format!("{SETTING_UP} Now: downloading Podman."), fix: TRY_AGAIN.into() }));
         assert_eq!(busy["code"], "setting_up", "{busy}");
         let said = busy["error"].as_str().unwrap();
         assert!(said.starts_with("Setting up the sandbox VM") && said.contains("Try again shortly") && said.contains("downloading Podman"), "{said}");
         // A PC without WSL: unsupported, with its fix.
-        let no_wsl = vm_start(false, &click(), || Err(VmError::Refused { reason: "This PC needs WSL for sandboxes".into(), fix: "Press Turn on WSL".into() }));
+        let no_wsl = vm_start(&click(), || Err(VmError::Refused { reason: "This PC needs WSL for sandboxes".into(), fix: "Press Turn on WSL".into() }));
         assert_eq!(no_wsl["code"], "unsupported", "{no_wsl}");
         assert!(no_wsl["error"].as_str().unwrap().contains("needs WSL") && no_wsl["error"].as_str().unwrap().contains("Turn on WSL"));
         // Neither of the two: not called unsupported.
-        assert_eq!(vm_start(false, &click(), || Err(VmError::TimedOut { after: std::time::Duration::from_secs(5) }))["code"], "unknown");
-        assert_eq!(vm_start(false, &click(), || Ok(())), json!({"ok": true}));
+        assert_eq!(vm_start(&click(), || Err(VmError::TimedOut { after: std::time::Duration::from_secs(5) }))["code"], "unknown");
+        assert_eq!(vm_start(&click(), || Ok(())), json!({"ok": true}));
     }
 
     /// Every answer is `{ok: bool}` plus a non-empty `error` string exactly when not ok.
@@ -547,8 +550,8 @@ mod tests {
                 answers.push(image_remove(&inv, engine, &owner, &click(), id, false, &op()));
             }
         }
-        answers.push(vm_start(false, &click(), || Ok(())));
-        answers.push(vm_stop(&inv, true, &click(), STOP_ANSWER, || Ok(())));
+        answers.push(vm_start(&click(), || Ok(())));
+        answers.push(vm_stop(&inv, &click(), STOP_ANSWER, || Err("busy".into())));
         assert!(answers.iter().any(|a| a["ok"] == true) && answers.iter().any(|a| a["ok"] == false));
         for a in answers {
             let ok = a["ok"].as_bool().unwrap_or_else(|| panic!("no ok: {a}"));

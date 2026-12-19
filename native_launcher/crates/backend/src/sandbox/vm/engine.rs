@@ -1,8 +1,9 @@
 //! The container engine behind Ducky's Linux VM: how Podman is called on each OS, which
 //! machine is Ducky's, what state it is in, and getting it ready one caller at a time.
 //!
-//! Windows runs Ducky's own Podman (`<tools_root>/podman/podman.exe`) with a WSL 2 machine,
-//! Linux the system's rootless `podman`, macOS Podman inside a Lima VM (`limactl shell`).
+//! Windows runs Ducky's own Podman (`<tools_root>/podman/podman.exe`) with a WSL 2 machine;
+//! macOS and Linux run Podman inside Ducky's Lima VM (`limactl shell`; `vz` on macOS, QEMU
+//! with KVM on Linux). No container ever runs on the PC's own Docker or Podman.
 //! Every engine command gets Ducky's own environment plus the engine's config folders,
 //! never a sandbox's: walled code never talks to the engine itself.
 //!
@@ -28,9 +29,9 @@ pub const CALL_LIMIT: Duration = Duration::from_secs(60);
 pub const START_LIMIT: Duration = Duration::from_secs(180);
 /// Time limit of setting the machine up (download, init).
 pub const SETUP_LIMIT: Duration = Duration::from_secs(900);
-/// macOS set-up: the Lima download, then `limactl start`'s own 1800 s (its first start
-/// downloads the guest image and installs Podman in it).
-const MAC_SETUP_LIMIT: Duration = Duration::from_secs(2400);
+/// macOS and Linux set-up: the Lima download, then `limactl start`'s own 1800 s (its first
+/// start downloads the guest image and installs Podman in it).
+const LIMA_SETUP_LIMIT: Duration = Duration::from_secs(2400);
 /// How long a caller waits for setup or start before it is told to come back.
 pub const PATIENCE: Duration = Duration::from_secs(10);
 /// How often a waiting caller looks whether it should go on waiting.
@@ -62,6 +63,11 @@ impl Os {
             Os::Linux
         }
     }
+
+    /// Ducky's machine is a Lima VM (`vm::macos`): macOS and Linux. Windows' is Podman's WSL machine.
+    pub fn lima(self) -> bool {
+        self != Os::Windows
+    }
 }
 
 /// Ducky's folders the engine lives in. Never a sandbox's.
@@ -71,8 +77,8 @@ pub struct Paths {
     pub tools_root: PathBuf,
     /// This Ducky's data root (`app_data_dir`): one machine per data root.
     pub app_data: PathBuf,
-    /// macOS `LIMA_HOME`: short (`~/.ducky-lima`, as `vm::macos::lima_home`) so Lima's
-    /// sockets fit macOS's 104 bytes.
+    /// macOS and Linux `LIMA_HOME`: short (`~/.ducky-lima`, as `vm::macos::lima_home`) so
+    /// Lima's sockets fit macOS's 104 bytes (Linux's 108).
     pub lima_home: PathBuf,
 }
 
@@ -81,7 +87,7 @@ impl Paths {
         Paths { tools_root: crate::sandbox::paths::tools_root(), app_data: crate::app_data_dir(), lima_home: super::macos::lima_home() }
     }
 
-    /// Ducky's own pinned `limactl`, where `macos::setup_macos` downloads it. Never PATH's.
+    /// Ducky's own pinned `limactl`, where `macos::setup_lima` downloads it. Never PATH's.
     fn limactl(&self) -> PathBuf {
         super::macos::limactl_in(&self.tools_root)
     }
@@ -151,7 +157,7 @@ fn windows_machine_tool(paths: &Paths) -> EngineCmd {
 }
 
 /// Ducky's machine name on `os`: Windows keeps the one `windows.rs` made for this install
-/// (`uefn-ducky-<id>`); Linux and macOS use [`machine_name`] of the data root.
+/// (`uefn-ducky-<id>`); Linux and macOS name their Lima VM [`machine_name`] of the data root.
 pub fn machine_for(os: Os, paths: &Paths) -> String {
     match os {
         Os::Windows => super::windows::machine_name(&windows_data(paths)),
@@ -168,8 +174,8 @@ pub fn podman(os: Os, paths: &Paths, machine: &str) -> EngineCmd {
             cmd.env.push(("CONTAINER_CONNECTION".into(), machine.into()));
             cmd
         }
-        Os::Linux => EngineCmd { program: PathBuf::from("podman"), first_args: Vec::new(), env: Vec::new() },
-        Os::MacOs => EngineCmd {
+        // Inside the Lima VM, never the PC's own `podman`.
+        Os::Linux | Os::MacOs => EngineCmd {
             program: paths.limactl(),
             first_args: vec!["shell".into(), machine.into(), "podman".into()],
             env: lima_env(paths),
@@ -181,18 +187,17 @@ fn lima_env(paths: &Paths) -> Vec<(String, String)> {
     vec![("LIMA_HOME".into(), path_str(&paths.lima_home))]
 }
 
-/// `limactl` itself (macOS machine list, start, stop).
+/// `limactl` itself (macOS and Linux machine list, start, stop).
 pub fn limactl(paths: &Paths) -> EngineCmd {
     EngineCmd { program: paths.limactl(), first_args: Vec::new(), env: lima_env(paths) }
 }
 
 /// The program that manages the machine: `podman machine ...` on Windows, `limactl ...` on
-/// macOS. Linux has no machine.
-fn machine_tool(os: Os, paths: &Paths, machine: &str) -> EngineCmd {
+/// macOS and Linux.
+fn machine_tool(os: Os, paths: &Paths) -> EngineCmd {
     match os {
-        Os::MacOs => limactl(paths),
+        Os::MacOs | Os::Linux => limactl(paths),
         Os::Windows => windows_machine_tool(paths),
-        Os::Linux => podman(os, paths, machine),
     }
 }
 
@@ -223,9 +228,9 @@ pub enum Wsl {
 /// Facts gathered by `Driver::probe`; `state_from` turns them into a state without I/O.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Probes {
-    /// Podman (Windows, Linux) or limactl (macOS) is there.
+    /// Podman (Windows) or Ducky's limactl (macOS, Linux) is there.
     pub tool: bool,
-    /// `podman machine list --format json` (Windows) or `limactl list --json` (macOS).
+    /// `podman machine list --format json` (Windows) or `limactl list --json` (macOS, Linux).
     pub machines: Option<String>,
     /// `podman info` answered.
     pub info_ok: bool,
@@ -235,6 +240,12 @@ pub struct Probes {
     pub macos_major: Option<u32>,
     /// `/etc/os-release`'s `ID` and `ID_LIKE` (Linux).
     pub distro: Option<String>,
+    /// `/dev/kvm` for this account (Linux). None: not looked at, so not usable.
+    pub kvm: Option<super::kvm::Kvm>,
+    /// The QEMU programs Lima needs that are not on PATH (Linux).
+    pub qemu_missing: Vec<String>,
+    /// This CPU is Arm (Linux: which QEMU the fix names).
+    pub arm: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -298,7 +309,7 @@ fn listed(os: Os, json: &str) -> Vec<Listed> {
     values
         .iter()
         .filter_map(|v| match os {
-            Os::MacOs => Some(Listed {
+            Os::MacOs | Os::Linux => Some(Listed {
                 name: text(v, "name")?,
                 running: text(v, "status").as_deref() == Some("Running"),
                 kind: Some("lima".into()),
@@ -326,9 +337,17 @@ pub fn state_from(os: Os, name: &str, probes: &Probes) -> MachineState {
             ),
             Some(Wsl::Ready) => machine_state(os, name, probes),
         },
-        // No containers on Linux in this version, whatever Podman the PC has: the same state
-        // as a Windows PC without virtualization, so nothing offers a set-up and no job starts.
-        Os::Linux => cannot(super::NO_CONTAINERS_ON_LINUX, super::NO_CONTAINERS_ON_LINUX_FIX),
+        // Lima with QEMU needs KVM and the PC's QEMU; without them nothing offers a set-up and
+        // no job starts. Never the PC's own Podman instead.
+        Os::Linux => {
+            use super::kvm::{self, Kvm};
+            match probes.kvm {
+                None | Some(Kvm::Missing) => cannot(kvm::KVM_MISSING, kvm::KVM_MISSING_FIX),
+                Some(Kvm::NoAccess) => cannot(kvm::KVM_NO_ACCESS, kvm::KVM_NO_ACCESS_FIX),
+                Some(Kvm::Ready) if !probes.qemu_missing.is_empty() => cannot(kvm::qemu_reason(&probes.qemu_missing), kvm::install_qemu_fix(probes.distro.as_deref(), probes.arm)),
+                Some(Kvm::Ready) => machine_state(os, name, probes),
+            }
+        }
         Os::MacOs => match probes.macos_major {
             Some(major) if major < 13 => cannot(
                 format!("macOS {major} is too old for the sandbox VM"),
@@ -348,9 +367,9 @@ fn machine_state(os: Os, name: &str, probes: &Probes) -> MachineState {
         return MachineState::NotSetUp;
     };
     // Full identity before reuse: same name and the kind Ducky makes.
-    let want = if os == Os::MacOs { "lima" } else { "wsl" };
+    let want = if os.lima() { "lima" } else { "wsl" };
     if ours.kind.as_deref().is_some_and(|k| !k.eq_ignore_ascii_case(want)) {
-        let rm = if os == Os::MacOs { format!("limactl delete {name}") } else { format!("podman machine rm {name}") };
+        let rm = if os.lima() { format!("limactl delete {name}") } else { format!("podman machine rm {name}") };
         return cannot(format!("a machine named {name} exists but is not Ducky's"), format!("Remove it ({rm}), then try again."));
     }
     if ours.running && probes.info_ok {
@@ -433,13 +452,11 @@ pub trait Driver: Send + Sync {
     fn stop(&self) -> VmResult<()>;
     /// `podman ps --format json`: the running containers.
     fn containers(&self) -> VmResult<String>;
-    /// False where the engine is the PC's own Podman (Linux): there is no machine, so nothing
-    /// is ever stopped or asleep.
+    /// False where there is no machine to stop or wake (test engines); every real OS has one.
     fn has_machine(&self) -> bool {
         true
     }
-    /// Ducky's Podman or Lima folder exists; on Linux, where the engine is the PC's own Podman,
-    /// `podman` is on PATH. A file check: never runs a program.
+    /// Ducky's Podman or Lima folder exists. A file check: never runs a program.
     fn set_up_before(&self) -> bool;
     /// A running machine shows this Ducky's sandboxes folder at `/ducky/data`. False sends it
     /// through [`Driver::start`] once, which mounts it: a machine another Ducky process started
@@ -448,7 +465,7 @@ pub trait Driver: Send + Sync {
         true
     }
     /// The pinned engine client and the machine as `upgrade::switch` drives it; None where
-    /// there is no client to move (Linux, macOS, or the pin not unpacked yet).
+    /// there is no client outside the machine (Linux, macOS) or the pin is not unpacked yet.
     fn upgrade_target(&self) -> Option<Upgrade<'_>> {
         None
     }
@@ -714,11 +731,18 @@ impl PodmanDriver {
         }
     }
 
-    /// `macos::setup_macos`: Lima downloaded first (pinned, hash-checked), then the machine
+    /// `macos::setup_lima`: Lima downloaded first (pinned, hash-checked), then the machine
     /// made from Ducky's own template (one mount: the sandboxes folder) and the host block.
-    fn mac_ready(&self) -> VmResult<()> {
-        let refused = |reason: String| VmError::Refused { reason, fix: "Try again; if it keeps failing, restart the Mac.".into() };
-        let answer = block_limited(MAC_SETUP_LIMIT, super::macos::setup_macos(&self.machine))?;
+    /// On Linux the probe's KVM and QEMU check runs first: a PC that can't run the VM is told
+    /// so with its fix, and nothing is downloaded or made.
+    fn lima_ready(&self) -> VmResult<()> {
+        if self.os == Os::Linux {
+            if let MachineState::Cannot { reason, fix } = state_from(self.os, &self.machine, &self.probe()) {
+                return Err(VmError::Refused { reason, fix });
+            }
+        }
+        let refused = |reason: String| VmError::Refused { reason, fix: "Try again; if it keeps failing, restart the computer.".into() };
+        let answer = block_limited(LIMA_SETUP_LIMIT, super::macos::setup_lima(&self.machine))?;
         super::record_safety(&answer);
         match answer["ok"] == true {
             true => Ok(()),
@@ -728,10 +752,10 @@ impl PodmanDriver {
 
     fn run_tool<S: AsRef<str>>(&self, args: &[S], limit: Duration) -> VmResult<Ran> {
         // Only set-up downloads Lima: every other call looks, and says so when it is not there.
-        if self.os == Os::MacOs && !self.paths.limactl().is_file() {
+        if self.os.lima() && !self.paths.limactl().is_file() {
             return Err(VmError::Refused { reason: super::macos::NOT_SET_UP.into(), fix: "Set the VM up from the sandbox tab.".into() });
         }
-        run_limited(machine_tool(self.os, &self.paths, &self.machine).command(args), limit)
+        run_limited(machine_tool(self.os, &self.paths).command(args), limit)
     }
 
     fn must(&self, what: &str, ran: VmResult<Ran>) -> VmResult<()> {
@@ -786,8 +810,21 @@ impl Driver for PodmanDriver {
                 }
                 p.machines = self.run_tool(&["machine", "list", "--format", "json"], CALL_LIMIT).ok().filter(|r| r.ok).map(|r| r.stdout);
             }
-            // Nothing of Podman runs on Linux in this version: the state needs no fact.
-            Os::Linux => return p,
+            // KVM and QEMU first (files only): without them no Lima call runs.
+            Os::Linux => {
+                p.arm = super::kvm::arm();
+                p.kvm = Some(super::kvm::kvm());
+                p.qemu_missing = super::kvm::qemu_missing(p.arm, std::env::var_os("PATH").as_deref());
+                p.distro = super::kvm::distro();
+                if p.kvm != Some(super::kvm::Kvm::Ready) || !p.qemu_missing.is_empty() {
+                    return p;
+                }
+                p.tool = self.paths.limactl().is_file();
+                if !p.tool {
+                    return p;
+                }
+                p.machines = self.run_tool(&["list", "--json"], CALL_LIMIT).ok().filter(|r| r.ok).map(|r| r.stdout);
+            }
             Os::MacOs => {
                 let mut sw = Command::new("sw_vers");
                 no_window(&mut sw);
@@ -814,22 +851,18 @@ impl Driver for PodmanDriver {
         if let Some(hook) = SET_UP_HOOK.get() {
             return hook(self.os, &self.paths, &self.machine, progress);
         }
-        if self.os != Os::Linux {
-            progress("making the machine");
-        }
+        progress("making the machine");
         match self.os {
-            Os::Linux => Ok(()),
             Os::Windows => self.windows_ready(),
-            Os::MacOs => self.mac_ready(),
+            Os::MacOs | Os::Linux => self.lima_ready(),
         }
     }
 
     fn start(&self) -> VmResult<()> {
         match self.os {
-            Os::Linux => Ok(()),
             // Its start also repairs the mount, host block, bridges and engine.
             Os::Windows => self.windows_ready(),
-            Os::MacOs => {
+            Os::MacOs | Os::Linux => {
                 let ran = self.run_tool(&["start", "--tty=false", &self.machine], START_LIMIT);
                 self.must("limactl start", ran)
             }
@@ -838,7 +871,6 @@ impl Driver for PodmanDriver {
 
     fn stop(&self) -> VmResult<()> {
         match self.os {
-            Os::Linux => Ok(()),
             Os::Windows => {
                 let ran = self.run_tool(&["machine", "stop", &self.machine], CALL_LIMIT);
                 self.must("podman machine stop", ran).or_else(|error| {
@@ -852,15 +884,11 @@ impl Driver for PodmanDriver {
                     }
                 })
             }
-            Os::MacOs => {
+            Os::MacOs | Os::Linux => {
                 let ran = self.run_tool(&["stop", &self.machine], CALL_LIMIT);
                 self.must("limactl stop", ran)
             }
         }
-    }
-
-    fn has_machine(&self) -> bool {
-        self.os != Os::Linux
     }
 
     // ponytail: asked once per run; a later remount by another process isn't noticed. A
@@ -890,7 +918,7 @@ impl Driver for PodmanDriver {
     }
 
     fn upgrade_target(&self) -> Option<Upgrade<'_>> {
-        // Only Windows runs a client outside the machine; Linux has no machine to move.
+        // Only Windows runs a client outside the machine.
         if self.os != Os::Windows {
             return None;
         }
@@ -918,11 +946,7 @@ impl Driver for PodmanDriver {
         match self.os {
             // `windows.rs`'s marker that its machine was made: a stat, no process.
             Os::Windows => super::windows::machine_exists(),
-            Os::MacOs => self.paths.lima_home.join(&self.machine).is_dir(),
-            // No machine and no folder of Ducky's: the engine is there when Podman is. A fresh
-            // process (after a restart, `sandbox-check`) knows it without having used it.
-            // ponytail: not cached: a few stats, and a Podman installed later is seen at once.
-            Os::Linux => linux_engine_on(std::env::var_os("PATH").as_deref()),
+            Os::MacOs | Os::Linux => self.paths.lima_home.join(&self.machine).is_dir(),
         }
     }
 }
@@ -931,12 +955,6 @@ impl Driver for PodmanDriver {
 /// names it): only that distro, never another one or all of WSL.
 pub fn own_distro_end_args(machine: &str) -> [String; 2] {
     ["--terminate".into(), format!("podman-{machine}")]
-}
-
-/// Linux: whether the engine (the PC's own `podman`) is on `path`, a PATH value. Only looks
-/// at files; whether it runs rootless is [`Driver::probe`]'s to say, with the fix.
-pub fn linux_engine_on(path: Option<&std::ffi::OsStr>) -> bool {
-    crate::sandbox::walls::bwrap::program_on_path("podman", path)
 }
 
 /// Ducky's Windows machine as `upgrade::switch` drives it.
@@ -1524,9 +1542,9 @@ pub(crate) mod tests {
         assert!(!win.env.iter().any(|(k, _)| k == "XDG_CONFIG_HOME"), "Podman ignores it on Windows");
         assert!(win.env.contains(&("CONTAINER_CONNECTION".into(), "uefn-ducky-1a2b3c4d".into())));
 
-        let linux = podman(Os::Linux, &p, "ducky-1");
-        assert_eq!(linux.program, PathBuf::from("podman"));
-        assert!(linux.first_args.is_empty() && linux.env.is_empty());
+        // Linux: inside Ducky's Lima VM, as on the Mac; never the PC's own `podman`.
+        assert_eq!(podman(Os::Linux, &p, "ducky-1"), podman(Os::MacOs, &p, "ducky-1"));
+        assert_eq!(machine_tool(Os::Linux, &p), limactl(&p));
 
         let mac = podman(Os::MacOs, &p, "ducky-1");
         assert_eq!(mac.program, p.tools_root.join(format!("lima-{}", super::super::macos::LIMA_VERSION)).join("bin").join("limactl"), "the folder the pinned download unpacks into");
@@ -1537,7 +1555,7 @@ pub(crate) mod tests {
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args, ["shell", "ducky-1", "podman", "ps", "--all"]);
         // `podman machine ...` must not name a connection.
-        assert!(!machine_tool(Os::Windows, &p, "uefn-ducky-1a2b3c4d").env.iter().any(|(k, _)| k == "CONTAINER_CONNECTION"));
+        assert!(!machine_tool(Os::Windows, &p).env.iter().any(|(k, _)| k == "CONTAINER_CONNECTION"));
     }
 
     #[test]
@@ -1585,7 +1603,7 @@ pub(crate) mod tests {
         assert_eq!(driver.machine, name);
         assert!(name.starts_with("uefn-ducky-"));
         let bin = exe.parent().unwrap();
-        let tool = machine_tool(Os::Windows, &p, &driver.machine);
+        let tool = machine_tool(Os::Windows, &p);
         assert_eq!(tool.program, exe);
         assert_eq!(tool.env, super::super::windows::machine_env(&data, bin));
         let run = podman(Os::Windows, &p, &driver.machine);
@@ -1607,36 +1625,32 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn on_linux_the_engine_is_known_when_podman_is_on_path() {
-        let dir = std::env::temp_dir().join(format!("ducky-engine-path-{}", std::process::id()));
-        let (bin, empty) = (dir.join("bin"), dir.join("empty"));
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::create_dir_all(&empty).unwrap();
-        assert!(!linux_engine_on(Some(bin.as_os_str())), "no podman there yet");
-        std::fs::write(bin.join("podman"), "#!/bin/sh\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert!(!linux_engine_on(Some(bin.as_os_str())), "a file that can't run is no engine");
-            std::fs::set_permissions(bin.join("podman"), std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        // Known from the files alone, anywhere on PATH: nothing ran, this process never used it.
-        let both = std::env::join_paths([&empty, &bin]).unwrap();
-        assert!(linux_engine_on(Some(both.as_os_str())));
-        // No Podman: not known, and the state keeps the reason and the fix callers show.
-        assert!(!linux_engine_on(Some(empty.as_os_str())));
-        assert!(!linux_engine_on(None));
-        assert!(matches!(state_from(Os::Linux, "x", &Probes::default()), MachineState::Cannot { reason, .. } if reason == super::super::NO_CONTAINERS_ON_LINUX));
-        // The Linux driver answers with that lookup on this process's PATH.
+    fn linux_and_macos_were_set_up_when_their_lima_vm_folder_is_there() {
+        let dir = std::env::temp_dir().join(format!("ducky-engine-lima-{}", crate::api::uuid4()));
         let mut p = paths();
-        assert_eq!(PodmanDriver::new(Os::Linux, p.clone()).set_up_before(), linux_engine_on(std::env::var_os("PATH").as_deref()));
-        // macOS is unchanged: its machine's folder under LIMA_HOME, whatever is on PATH.
         p.lima_home = dir.join("lima");
-        let mac = PodmanDriver::new(Os::MacOs, p.clone());
-        assert!(!mac.set_up_before());
-        std::fs::create_dir_all(p.lima_home.join(&mac.machine)).unwrap();
-        assert!(mac.set_up_before());
+        for os in [Os::Linux, Os::MacOs] {
+            // A Podman on PATH is no engine: only Ducky's own Lima VM folder counts.
+            let driver = PodmanDriver::new(os, p.clone());
+            assert!(!driver.set_up_before(), "{os:?}");
+            std::fs::create_dir_all(p.lima_home.join(&driver.machine)).unwrap();
+            assert!(driver.set_up_before(), "{os:?}");
+            let _ = std::fs::remove_dir_all(&p.lima_home);
+        }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linux_set_up_checks_kvm_and_qemu_before_anything_is_downloaded() {
+        let source = include_str!("engine.rs");
+        let body = &source[source.find("fn lima_ready(&self)").unwrap()..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        let check = body.find("state_from(self.os, &self.machine, &self.probe())").expect("the KVM and QEMU check");
+        assert!(check < body.find("setup_lima").unwrap(), "checked before Lima is downloaded");
+        // The probe looks at KVM and QEMU before any limactl call.
+        let probe = &source[source.find("impl Driver for PodmanDriver").unwrap()..];
+        let linux = &probe[probe.find("Os::Linux => {").unwrap()..probe.find("Os::MacOs => {").unwrap()];
+        assert!(linux.find("kvm::kvm()").unwrap() < linux.find("run_tool").unwrap());
     }
 
     #[test]
@@ -1677,22 +1691,26 @@ pub(crate) mod tests {
         let no_virt = Probes { wsl: Some(Wsl::VirtualizationOff), ..Probes::default() };
         assert!(matches!(state_from(Os::Windows, "ducky-1", &no_virt), MachineState::Cannot { fix, .. } if fix.contains("BIOS")));
 
-        // Linux: no containers in this version, with Podman or without, running or not.
-        let no_containers = MachineState::Cannot { reason: super::super::NO_CONTAINERS_ON_LINUX.into(), fix: super::super::NO_CONTAINERS_ON_LINUX_FIX.into() };
-        for probes in [
-            Probes::default(),
-            Probes { distro: Some("ubuntu debian".into()), ..Probes::default() },
-            Probes { tool: true, ..Probes::default() },
-            Probes { tool: true, info_ok: true, ..Probes::default() },
-        ] {
-            assert_eq!(state_from(Os::Linux, "x", &probes), no_containers, "{probes:?}");
+        // Linux: KVM first, then QEMU, then Ducky's Lima VM as on the Mac.
+        use super::super::kvm::{self, Kvm};
+        let no_kvm = MachineState::Cannot { reason: kvm::KVM_MISSING.into(), fix: kvm::KVM_MISSING_FIX.into() };
+        // A Podman on the PC changes nothing: no KVM is no VM, whatever else is there.
+        for probes in [Probes::default(), Probes { kvm: Some(Kvm::Missing), tool: true, info_ok: true, ..Probes::default() }] {
+            assert_eq!(state_from(Os::Linux, "x", &probes), no_kvm, "{probes:?}");
         }
-        assert!(matches!(no_containers.engine_state(), EngineState::Refused { .. }), "what a PC that can't use the VM reports");
-        // The Linux driver gathers no fact: it runs no `podman`.
-        assert_eq!(PodmanDriver::new(Os::Linux, paths()).probe(), Probes::default());
-        let source = include_str!("engine.rs");
-        let probe = &source[source.find("impl Driver for PodmanDriver").unwrap()..];
-        assert!(probe[..probe.find("Os::MacOs =>").unwrap()].contains("Os::Linux => return p,"));
+        assert!(matches!(no_kvm.engine_state(), EngineState::Refused { .. }), "what a PC that can't use the VM reports");
+        let closed = Probes { kvm: Some(Kvm::NoAccess), ..Probes::default() };
+        assert!(matches!(state_from(Os::Linux, "x", &closed), MachineState::Cannot { fix, .. } if fix.contains("usermod -aG kvm")));
+        let no_qemu = Probes { kvm: Some(Kvm::Ready), qemu_missing: vec!["qemu-system-x86_64".into()], distro: Some("ubuntu debian".into()), ..Probes::default() };
+        assert_eq!(
+            state_from(Os::Linux, "x", &no_qemu),
+            MachineState::Cannot { reason: kvm::qemu_reason(&no_qemu.qemu_missing), fix: kvm::install_qemu_fix(Some("ubuntu debian"), false) }
+        );
+        let ready = |machines: Option<&str>, info_ok| Probes { kvm: Some(Kvm::Ready), tool: true, machines: machines.map(String::from), info_ok, ..Probes::default() };
+        assert_eq!(state_from(Os::Linux, "ducky-1", &Probes { kvm: Some(Kvm::Ready), ..Probes::default() }), MachineState::NotSetUp, "no Lima yet");
+        assert_eq!(state_from(Os::Linux, "ducky-1", &ready(Some("{\"name\":\"ducky-1\",\"status\":\"Stopped\"}\n"), false)), MachineState::Stopped);
+        assert_eq!(state_from(Os::Linux, "ducky-1", &ready(Some("[{\"name\":\"ducky-1\",\"status\":\"Running\"}]"), true)), MachineState::Ready);
+        assert_eq!(state_from(Os::Linux, "ducky-1", &ready(Some("[{\"name\":\"other\",\"status\":\"Running\"}]"), true)), MachineState::NotSetUp);
 
         // macOS: below 13 cannot; limactl prints one object per line.
         let old = Probes { macos_major: Some(12), tool: true, ..Probes::default() };
@@ -1710,9 +1728,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn where_the_engine_is_the_pcs_own_podman_nothing_is_stopped() {
-        for (os, machine) in [(Os::Linux, false), (Os::Windows, true), (Os::MacOs, true)] {
-            assert_eq!(PodmanDriver { os, paths: Paths::this_ducky(), machine: "x".into() }.has_machine(), machine, "{os:?}");
+    fn where_the_engine_has_no_machine_nothing_is_stopped() {
+        // Every real OS has a machine now: Linux's is its Lima VM.
+        for os in [Os::Linux, Os::Windows, Os::MacOs] {
+            assert!(PodmanDriver { os, paths: Paths::this_ducky(), machine: "x".into() }.has_machine(), "{os:?}");
         }
         let (e, fake) = tests::engine(Duration::ZERO, Duration::from_secs(10));
         *fake.state.lock().unwrap() = (true, true);
@@ -2354,10 +2373,10 @@ pub(crate) mod tests {
         assert_eq!(fake.stops.load(Ordering::SeqCst), 0);
         drop(call);
         assert!(e.stop_if_idle(later(3600) + Duration::from_secs(601)), "an idle time after the call it stops");
-        // Every stack tool goes through the one `stack_call`, and it takes the hold.
+        // Every stack tool goes through `stack_call` (and its `stack_call_with`), and it takes the hold.
         let tools = include_str!("../tools.rs");
-        let call = &tools[tools.find("pub(crate) fn stack_call(").unwrap()..tools.find("async fn stack_tool(").unwrap()];
-        let (held, ran) = (call.find("engine.hold()").expect("stack_call holds the VM"), call.find("f(&ctx)").unwrap());
+        let call = &tools[tools.find("fn stack_call_with(").unwrap()..tools.find("async fn stack_tool(").unwrap()];
+        let (held, ran) = (call.find("engine.hold()").expect("stack_call holds the VM"), call.find("f(&ctx").unwrap());
         assert!(held < ran);
     }
 

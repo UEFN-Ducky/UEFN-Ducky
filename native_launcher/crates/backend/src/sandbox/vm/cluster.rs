@@ -1,8 +1,7 @@
 //! The real cluster's own machine (S7.9). kind runs privileged node containers, so it never
 //! shares a machine with the PC's drives: Windows gets a second, rootful Podman machine
-//! `<name>-k8s` with WSL automount and interop off; macOS a second Lima VM with no mounts;
-//! Linux the person's rootless Podman with nothing of the PC mounted (kind nodes get no
-//! extraMounts). Made on first cluster use, checked after every start (a WSL update could
+//! `<name>-k8s` with WSL automount and interop off; macOS and Linux a second Lima VM with no
+//! mounts (`vz` on macOS, QEMU with KVM on Linux), never the PC's own Podman. Made on first cluster use, checked after every start (a WSL update could
 //! turn automount back on), stopped after 10 idle minutes and with Ducky's shutdown.
 //! Images reach it only through `kind load image-archive` (S7.10). On macOS kind, kubectl and
 //! helm run inside the VM as root ([`guest_call`]); files cross by `limactl copy`, never a mount,
@@ -143,7 +142,7 @@ pub fn lima_create_args(instance: &str) -> Vec<String> {
         "start".into(),
         "--tty=false".into(),
         format!("--name={instance}"),
-        "--vm-type=vz".into(),
+        format!("--vm-type={}", super::macos::vm_type()),
         format!("--cpus={CPUS}"),
         format!("--memory={}", MEMORY_MB / 1024),
         format!("--disk={DISK_GB}"),
@@ -663,8 +662,7 @@ impl<H: Host> ClusterMachine<H> {
         if let Err(reason) = self.host.runs_kind() {
             return json!({"ok": false, "refused": true, "error": reason});
         }
-        // On Linux `ensure` asks the rootless check (`rootless::ready_then`) in `prepare`,
-        // before anything is downloaded or created.
+        // `ensure` asks the platform's checks in `prepare` before anything is downloaded or created.
         let tools = match self.ready_tools().await {
             Ok(tools) => tools,
             Err(answer) => return answer,
@@ -1158,8 +1156,8 @@ async fn wsl_version() -> Option<(u32, u32, u32)> {
 #[derive(Clone)]
 enum Driver {
     Podman { exe: PathBuf, env: Vec<(String, String)> },
+    /// macOS and Linux.
     Lima { limactl: PathBuf, home: PathBuf },
-    Linux,
 }
 
 /// The machine for this PC's OS.
@@ -1202,8 +1200,7 @@ impl RealHost {
     fn tool_env(&self) -> Result<Vec<(String, String)>, String> {
         let podman = match self.driver()? {
             Driver::Podman { env, .. } => container_env(&env, &self.connection()),
-            Driver::Linux => rootless::linux_podman_env(&data_dir().join("containers.conf")),
-            Driver::Lima { .. } => return Err("the Mac's cluster tools run inside its VM (guest_call), never on the Mac".into()),
+            Driver::Lima { .. } => return Err("the Lima cluster's tools run inside its VM (guest_call), never on the PC".into()),
         };
         let helm = crate::app_data_dir().join("k8s").join("helm");
         let mut env = rootless::kind_env(&podman);
@@ -1302,8 +1299,10 @@ impl Host for RealHost {
                 *self.name.lock().unwrap_or_else(|poison| poison.into_inner()) = name;
                 Driver::Podman { exe: bin.join("podman.exe"), env: podman_env(&data, &bin) }
             }
-            Some(Os::Macos) => {
-                // Only looks: Lima is downloaded by the VM's own set-up (`macos::setup_macos`).
+            // macOS and Linux: the second, mount-less Lima VM.
+            Some(Os::Macos | Os::Linux) => {
+                // Only looks: Lima is downloaded by the VM's own set-up (`macos::setup_lima`),
+                // which on Linux checked KVM and QEMU first.
                 let limactl = super::macos::limactl_in(&super::super::paths::tools_root());
                 if !tokio::fs::metadata(&limactl).await.is_ok_and(|meta| meta.is_file()) {
                     return Err(unavailable(super::macos::NOT_SET_UP));
@@ -1311,15 +1310,6 @@ impl Host for RealHost {
                 *self.name.lock().unwrap_or_else(|poison| poison.into_inner()) = LIMA_INSTANCE.into();
                 let home = super::macos::lima_home();
                 Driver::Lima { limactl, home }
-            }
-            Some(Os::Linux) => {
-                // The rootless check (the host's facts through `rootless::cluster_ready`, as
-                // `ready_then` runs it) comes first: nothing is downloaded or created before it.
-                tokio::task::spawn_blocking(rootless::linux_cluster_ready).await.map_err(|error| error.to_string())??;
-                #[allow(clippy::disallowed_methods)] // a blocking thread
-                tokio::task::spawn_blocking(|| rootless::write_containers_conf(&data_dir())).await.map_err(|error| error.to_string())?.map_err(|error| error.to_string())?;
-                *self.name.lock().unwrap_or_else(|poison| poison.into_inner()) = "rootless podman".into();
-                Driver::Linux
             }
             None => return Err(unavailable("this PC's OS or CPU has no cluster tools")),
         };
@@ -1343,7 +1333,6 @@ impl Host for RealHost {
         match self.driver() {
             Ok(Driver::Podman { .. }) => self.podman(self.machine("inspect"), 60).await.is_ok(),
             Ok(Driver::Lima { home, .. }) => tokio::fs::metadata(home.join(LIMA_INSTANCE).join("lima.yaml")).await.is_ok_and(|meta| meta.is_file()),
-            Ok(Driver::Linux) => true,
             Err(_) => false,
         }
     }
@@ -1363,7 +1352,6 @@ impl Host for RealHost {
                 self.limactl(lima_create_args(LIMA_INSTANCE), INIT_SECONDS * 2).await?;
                 self.guest_ready().await
             }
-            Driver::Linux => Ok(()),
         }
     }
 
@@ -1382,7 +1370,6 @@ impl Host for RealHost {
                 self.limactl(vec!["start".into(), "--tty=false".into(), LIMA_INSTANCE.into()], INIT_SECONDS).await?;
                 self.guest_ready().await
             }
-            Driver::Linux => Ok(()),
         }
     }
 
@@ -1390,7 +1377,6 @@ impl Host for RealHost {
         match self.driver()? {
             Driver::Podman { .. } => self.podman(self.machine("stop"), 180).await.map(|_| ()),
             Driver::Lima { .. } => self.limactl(vec!["stop".into(), LIMA_INSTANCE.into()], 180).await.map(|_| ()),
-            Driver::Linux => Ok(()),
         }
     }
 
@@ -1402,7 +1388,6 @@ impl Host for RealHost {
                 self.podman(args, 300).await.map(|_| ())
             }
             Driver::Lima { .. } => self.limactl(vec!["delete".into(), "-f".into(), LIMA_INSTANCE.into()], 300).await.map(|_| ()),
-            Driver::Linux => Ok(()),
         }
     }
 
@@ -1413,7 +1398,6 @@ impl Host for RealHost {
                 Ok(said) => Err(said.trim().chars().take(300).collect()),
                 Err(error) => Err(error),
             },
-            _ => Ok(()),
         }
     }
 
@@ -1421,12 +1405,7 @@ impl Host for RealHost {
         match self.driver()? {
             Driver::Podman { .. } => self.podman(podman_ssh_args(&self.name(), root, script), 120).await,
             Driver::Lima { .. } => self.in_guest(root, &["sh".into(), "-c".into(), script.into()], 120).await,
-            Driver::Linux => Err("the Linux cluster runs on the PC's own Podman; there is no machine shell".into()),
         }
-    }
-
-    fn has_own_machine(&self) -> bool {
-        !matches!(self.driver(), Ok(Driver::Linux))
     }
 
     async fn tool(&self, exe: &Path, args: &[String], seconds: u64) -> Result<String, String> {
@@ -1434,14 +1413,6 @@ impl Host for RealHost {
             return self.guest_tool(exe, args, seconds).await;
         }
         let env = self.tool_env()?;
-        if matches!(self.driver()?, Driver::Linux) && args.starts_with(&["create".to_string(), "cluster".to_string()]) {
-            // Rootless kind needs its own delegated scope (kind's rootless page).
-            let (program, mut wrapped) = rootless::kind_create(true, &args[2..]);
-            if let Some(slot) = wrapped.iter_mut().find(|word| *word == "kind") {
-                *slot = exe.to_string_lossy().into_owned();
-            }
-            return run(Path::new(&program), &wrapped, &env, seconds).await;
-        }
         run(exe, args, &env, seconds).await
     }
 
@@ -1455,12 +1426,11 @@ impl Host for RealHost {
                 let bin = exe.parent().map(Path::to_path_buf).unwrap_or_default();
                 run(&exe, &args, &container_env(&podman_env(&main, &bin), name.trim()), LOAD_SECONDS).await.map(|_| ())
             }
-            Driver::Linux => run(Path::new("podman"), &args, &rootless::linux_podman_env(&data_dir().join("containers.conf")), LOAD_SECONDS).await.map(|_| ()),
             Driver::Lima { .. } => {
                 // Built images live in Ducky's own VM: saved there, copied to `dest` on the Mac
                 // (outside every sandbox), and `kind load` copies that into the cluster VM.
                 // Neither VM gets a mount for it.
-                let vm = super::engine::machine_for(super::engine::Os::MacOs, &super::engine::Paths::this_ducky());
+                let vm = super::engine::machine_for(super::engine::Os::current(), &super::engine::Paths::this_ducky());
                 let (argv, copy, gone) = lima_save_args(&vm, image, dest, &crate::api::uuid4());
                 let saved = match self.limactl(argv, LOAD_SECONDS).await {
                     Ok(_) => self.limactl(copy, LOAD_SECONDS).await.map(|_| ()),
@@ -1476,7 +1446,6 @@ impl Host for RealHost {
         let args: Vec<String> = vec!["network".into(), "rm".into(), network.into()];
         match self.driver()? {
             Driver::Podman { .. } => self.podman(args, 60).await.map(|_| ()),
-            Driver::Linux => run(Path::new("podman"), &args, &rootless::linux_podman_env(&data_dir().join("containers.conf")), 60).await.map(|_| ()),
             Driver::Lima { .. } => self.in_guest(true, &guest_podman(&args), 60).await.map(|_| ()),
         }
     }
@@ -1485,7 +1454,6 @@ impl Host for RealHost {
         let args: Vec<String> = vec![verb.into(), node.into()];
         match self.driver()? {
             Driver::Podman { .. } => self.podman(args, 120).await.map(|_| ()),
-            Driver::Linux => run(Path::new("podman"), &args, &rootless::linux_podman_env(&data_dir().join("containers.conf")), 120).await.map(|_| ()),
             Driver::Lima { .. } => self.in_guest(true, &guest_podman(&args), 120).await.map(|_| ()),
         }
     }
@@ -1494,7 +1462,6 @@ impl Host for RealHost {
         let args = rootless::node_cap_args(node, share);
         match self.driver()? {
             Driver::Podman { .. } => self.podman(args, 60).await.map(|_| ()),
-            Driver::Linux => run(Path::new("podman"), &args, &rootless::linux_podman_env(&data_dir().join("containers.conf")), 60).await.map(|_| ()),
             Driver::Lima { .. } => self.in_guest(true, &guest_podman(&args), 60).await.map(|_| ()),
         }
     }
@@ -2181,6 +2148,8 @@ mod tests {
         let lima = lima_create_args(LIMA_INSTANCE);
         assert!(lima.contains(&"--mount-none".to_string()) && lima.contains(&"--memory=4".to_string()));
         assert!(!lima.iter().any(|arg| arg.starts_with("--mount=") || arg.starts_with("--set")));
+        // This computer's VM type: QEMU (with KVM) for Linux's cluster VM, vz for the Mac's.
+        assert!(lima.contains(&format!("--vm-type={}", super::super::macos::vm_type())));
         assert_ne!(LIMA_INSTANCE, "ducky", "never Ducky's own VM, which mounts the sandboxes folder");
         let data = std::env::temp_dir().join(format!("ducky-k8s-{}", crate::api::uuid4()));
         let name = machine_name(&data);

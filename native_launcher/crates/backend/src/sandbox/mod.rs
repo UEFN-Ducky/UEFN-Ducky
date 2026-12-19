@@ -1933,10 +1933,9 @@ fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory
         Ok(click) => click,
         Err(error) => return refuse("forbidden", error),
     };
-    let linux = cfg!(target_os = "linux");
     // Start is how the VM first comes up: it needs neither the inventory nor a running engine.
     if name == "sandbox_vm_start" {
-        return actions::vm_start(linux, &click, || vm::vm().set_up_blocking());
+        return actions::vm_start(&click, || vm::vm().set_up_blocking());
     }
     let (Some(inv), Some(engine)) = (inv, engine) else {
         return refuse("disconnected", "Ducky's Linux VM is not set up on this PC yet.".into());
@@ -1950,7 +1949,7 @@ fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory
     let op = tab_op(name, &action, &target, inv);
     match name {
         // The person's stop: whatever this run did with the machine, its failure said.
-        "sandbox_vm_stop" => actions::vm_stop(inv, linux, &click, actions::STOP_ANSWER, || {
+        "sandbox_vm_stop" => actions::vm_stop(inv, &click, actions::STOP_ANSWER, || {
             vm::engine::global().stop_for_person().map(|_| ()).map_err(|error| error.to_string())
         }),
         "sandbox_image_remove" => {

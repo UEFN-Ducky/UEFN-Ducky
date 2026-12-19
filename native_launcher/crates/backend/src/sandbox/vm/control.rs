@@ -7,7 +7,6 @@ use std::time::Duration;
 use super::JobSpec;
 
 pub const CLUSTER_START: &str = "Start a cluster with sandbox_k8s_start.";
-pub const NO_VM_ON_LINUX: &str = "Containers run directly on Linux: there is no VM.";
 pub const NO_MODEL: &str = "This stack's saved compose file is gone: bring the stack up again to recreate it.";
 
 fn job(program: &str, args: &[&str]) -> JobSpec {
@@ -69,21 +68,9 @@ pub fn image_matches(used: &str, name: &str, id: &str) -> bool {
         && (used == name || used == id || (used.len() >= 12 && id.starts_with(used)) || name.ends_with(&format!("/{used}")) || name.strip_prefix("docker.io/library/") == Some(used))
 }
 
-/// `sandbox_vm_start()`: Linux has no machine; elsewhere `ensure` is `vm::ensure_ready()`
-/// and its answer is passed on as `{ok, error?}`.
-pub fn vm_start(linux: bool, ensure: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
-    if linux {
-        return Err(NO_VM_ON_LINUX.into());
-    }
-    ensure()
-}
-
-/// `sandbox_vm_stop()`: stops the machine and answers the containers that were running in
-/// it (`running`, read before the stop).
-pub fn vm_stop(linux: bool, running: Vec<String>, stop: impl FnOnce() -> Result<(), String>) -> Result<Vec<String>, String> {
-    if linux {
-        return Err(NO_VM_ON_LINUX.into());
-    }
+/// `sandbox_vm_stop()`: stops the machine (every OS has one: Linux's is its Lima VM) and
+/// answers the containers that were running in it (`running`, read before the stop).
+pub fn vm_stop(running: Vec<String>, stop: impl FnOnce() -> Result<(), String>) -> Result<Vec<String>, String> {
     stop()?;
     Ok(running)
 }
@@ -138,12 +125,7 @@ mod tests {
     #[test]
     fn stopping_the_machine_names_what_it_stopped() {
         let names = vec!["shop".to_string(), "api".to_string()];
-        assert_eq!(vm_stop(false, names.clone(), || Ok(())).unwrap(), names);
-        assert_eq!(vm_stop(false, names.clone(), || Err("busy".into())).unwrap_err(), "busy");
-        let mut called = false;
-        assert_eq!(vm_stop(true, names, || { called = true; Ok(()) }).unwrap_err(), NO_VM_ON_LINUX);
-        assert_eq!(vm_start(true, || Ok(())).unwrap_err(), NO_VM_ON_LINUX);
-        assert!(vm_start(false, || Ok(())).is_ok());
-        assert!(!called, "Linux never runs a machine stop");
+        assert_eq!(vm_stop(names.clone(), || Ok(())).unwrap(), names);
+        assert_eq!(vm_stop(names, || Err("busy".into())).unwrap_err(), "busy");
     }
 }
