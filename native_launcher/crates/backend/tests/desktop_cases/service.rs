@@ -1153,7 +1153,11 @@ impl Drop for DuckyProject {
         // Only this chat's stack and sandbox; its backend and folder go after.
         let _ = self.mcp.call("sandbox_stack_down", serde_json::json!({"name": STACK}), UP);
         let _ = self.mcp.call("sandbox_clear", serde_json::json!({}), Duration::from_secs(300));
+        // A clear keeps the stack's named volume for its owner: the case removes it, as the
+        // person does on the Volumes page, or it blocks removing the Linux VM after the run.
+        let volumes = remove_volumes(&[self.mcp.conv.as_str()], |method, args| panel_call(self.backend.port, &self.backend.data, method, &args, CALL));
         fail_if_left(&left);
+        fail_if_volumes_left(&volumes);
     }
 }
 

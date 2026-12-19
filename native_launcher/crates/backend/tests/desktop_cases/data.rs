@@ -1873,20 +1873,11 @@ impl Drop for Live {
         for chat in &convs {
             let _ = chat.call("sandbox_clear", json!({}), Duration::from_secs(300));
         }
-        for chat in &convs {
-            // ponytail: at most 16 volumes per chat; a run makes four.
-            for _ in 0..16 {
-                let Ok((generation, mine)) = self.owned_volumes(&chat.conv) else { break };
-                let Some(v) = mine.first() else { break };
-                let gone = self.panel("sandbox_volume_remove", json!({"volume_id": v["id"], "identity": v["identity"], "generation": generation}));
-                if let Err(why) = gone {
-                    eprintln!("data-live: left {} ({}): {}", v["identity"], chat.conv, why);
-                    break;
-                }
-            }
-        }
+        // A case that removed the Linux VM took its volumes with it: nothing is left to remove.
+        let volumes = if self.removed { Vec::new() } else { remove_volumes(&ids, |method, args| self.panel(method, args)) };
         *self.untested.lock().unwrap_or_else(|p| p.into_inner()) = hit;
         fail_if_left(&left);
+        fail_if_volumes_left(&volumes);
     }
 }
 

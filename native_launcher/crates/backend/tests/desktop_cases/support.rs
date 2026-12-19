@@ -347,6 +347,44 @@ pub fn fail_if_left(left: &[String]) {
     }
 }
 
+/// A case's other clean-up rule: every volume its chats (`convs`) own is removed through the
+/// Volumes page, as the person removes one; what stays is named, so the case fails
+/// ([`fail_if_volumes_left`]). A page that doesn't answer is a leftover too, never "none".
+pub fn remove_volumes(convs: &[&str], mut panel: impl FnMut(&str, Value) -> Result<Value, String>) -> Vec<String> {
+    let mut left: Vec<String> = Vec::new();
+    let mut refused: Vec<String> = Vec::new();
+    // ponytail: at most 32 removals per case; a case makes a handful.
+    for _ in 0..32 {
+        let page = match panel("sandbox_volumes", json!({})) {
+            Ok(page) => page,
+            Err(why) => return [left, vec![format!("the Volumes page didn't answer: {why}")]].concat(),
+        };
+        let mine = page["volumes"].as_array().into_iter().flatten().filter(|v| convs.iter().any(|c| v["owner"]["conv_id"] == *c));
+        // The refused ones are in `left` already.
+        let Some(v) = mine.into_iter().find(|v| !refused.iter().any(|r| v["id"] == r.as_str())) else { return left };
+        if let Err(why) = panel("sandbox_volume_remove", json!({"volume_id": v["id"], "identity": v["identity"], "generation": page["generation"]})) {
+            let id = v["id"].as_str().unwrap_or_default().to_string();
+            left.push(format!("{id} ({}): {why}", v["owner"]["conv_id"]));
+            refused.push(id);
+        }
+    }
+    [left, vec!["more than 32 volumes; the rest were not removed".into()]].concat()
+}
+
+/// Fails the case whose clean-up left a volume ([`remove_volumes`]); a case already failing
+/// only prints it.
+pub fn fail_if_volumes_left(left: &[String]) {
+    if left.is_empty() {
+        return;
+    }
+    let failure = format!("this case left {} saved volume(s) its clean-up couldn't remove: {}", left.len(), left.join("; "));
+    if std::thread::panicking() {
+        eprintln!("{failure}");
+    } else {
+        panic!("{failure}");
+    }
+}
+
 pub fn platform_for(arch: &str) -> Option<&'static str> {
     match arch {
         "x86_64" => Some("linux/amd64"),

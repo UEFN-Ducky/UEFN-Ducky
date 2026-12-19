@@ -307,6 +307,31 @@ fn fixture_permanent_removal_needs_confirmation() {
 }
 
 #[test]
+fn fixture_clean_up_removes_its_chats_volumes_and_names_what_stays() {
+    use serde_json::json;
+    // Three volumes: two of this case's chat (one the page refuses), one of another chat.
+    let mut vols = vec![("v1", "mine"), ("v2", "mine"), ("v3", "theirs")];
+    let mut removed = Vec::new();
+    let left = remove_volumes(&["mine"], |method, args| match method {
+        "sandbox_volumes" => Ok(json!({"generation": vols.len(), "volumes": vols.iter().map(|(id, c)| json!({"id": id, "identity": id, "owner": {"conv_id": c}})).collect::<Vec<_>>()})),
+        _ if args["volume_id"] == "v2" => Err("in use".into()),
+        _ => {
+            assert_eq!(args["generation"], vols.len(), "the page's own generation");
+            vols.retain(|(id, _)| args["volume_id"] != *id);
+            removed.push(args["volume_id"].clone());
+            Ok(json!({"ok": true}))
+        }
+    });
+    assert_eq!(removed, [json!("v1")], "only this chat's, never another's");
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(left[0].starts_with("v2 (\"mine\"): in use"), "{left:?}");
+    // A page that doesn't answer is a leftover, never "nothing left".
+    let left = remove_volumes(&["mine"], |_, _| Err("HTTP 504".into()));
+    assert!(left[0].contains("didn't answer: HTTP 504"), "{left:?}");
+    assert!(remove_volumes(&["mine"], |_, _| Ok(json!({"generation": 0, "volumes": []}))).is_empty());
+}
+
+#[test]
 fn fixture_suites_cover_every_case_and_filters_match() {
     let cases = all_cases();
     let mut seen = std::collections::BTreeSet::new();

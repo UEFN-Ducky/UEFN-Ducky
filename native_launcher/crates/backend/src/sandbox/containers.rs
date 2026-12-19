@@ -741,7 +741,7 @@ fn live_saved() -> Result<&'static Saved, String> {
     once(&SAVED, || Saved::open(saved_path()))
 }
 
-fn live_volumes() -> Result<&'static Volumes, String> {
+pub(crate) fn live_volumes() -> Result<&'static Volumes, String> {
     static VOLUMES: OnceLock<Volumes> = OnceLock::new();
     once(&VOLUMES, || Volumes::open(volumes_path()))
 }

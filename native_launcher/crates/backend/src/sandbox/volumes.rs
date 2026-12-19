@@ -77,6 +77,10 @@ pub struct Volume {
     /// `container:<name>`) -> how. Indexes written before attaches existed read empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub attached_to: BTreeMap<String, Attach>,
+    /// Found in the engine with no record of its own ([`Volumes::adopt`]): its owner is read
+    /// from the volume's label or name, not from a stack that declared it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub found: bool,
 }
 
 /// How an attached target mounts a volume.
@@ -215,6 +219,39 @@ pub fn engine_name(key: &VolumeKey) -> String {
     format!("ducky-vol-{chat}.{}.{}", key.project, key.name)
 }
 
+/// One `ducky-vol-*` volume in the engine: its name, and the chat its `ducky.chat` label names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineVolume {
+    pub name: String,
+    pub chat: Option<String>,
+}
+
+/// Ducky's saved-data volumes in a `podman volume ls --format json` answer: the VM removal
+/// counts exactly these, and the Volumes page lists every one of them ([`Volumes::adopt`]).
+pub fn engine_volumes(json: &str) -> Result<Vec<EngineVolume>, String> {
+    let list: Vec<Value> = serde_json::from_str(json.trim()).map_err(|e| format!("podman volume ls: {e}"))?;
+    Ok(list
+        .iter()
+        .filter_map(|v| {
+            let name = v["Name"].as_str().filter(|n| n.starts_with("ducky-vol-"))?;
+            let chat = v["Labels"]["ducky.chat"].as_str().filter(|c| !c.trim().is_empty()).map(String::from);
+            Some(EngineVolume { name: name.into(), chat })
+        })
+        .collect())
+}
+
+/// The owner of an engine volume with no record: its `ducky.chat` label when the label names
+/// it, else the chat part of its name. None for a name Ducky never makes ([`engine_name`]).
+fn found_key(v: &EngineVolume) -> Option<VolumeKey> {
+    let mut parts = v.name.strip_prefix("ducky-vol-")?.split('.');
+    let (chat, project, name) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || chat.is_empty() || !PART.is_match(project) || !PART.is_match(name) {
+        return None;
+    }
+    let key = |chat: &str| VolumeKey { chat: chat.into(), project: project.into(), name: name.into() };
+    v.chat.as_deref().map(key).filter(|k| engine_name(k) == v.name).or_else(|| Some(key(chat)))
+}
+
 fn owner_ok(chat: &str, project: &str) -> Result<(), String> {
     if chat.trim().is_empty() {
         return Err("volume owner is unclear (no chat); access is blocked".into());
@@ -310,6 +347,30 @@ impl Volumes {
         Ok(forgotten)
     }
 
+    /// Records the engine volumes ([`engine_volumes`]) this index has no entry for as retained
+    /// data `found` in the engine, so the Volumes page lists every volume the VM removal counts
+    /// and a person exports or deletes it through the same confirmation. Answers the names added.
+    // ponytail: a name Ducky never makes (not `ducky-vol-<chat>.<project>.<name>`) is skipped; give it its own row if one turns up.
+    pub fn adopt(&self, found: &[EngineVolume], now: u64) -> Result<Vec<String>, String> {
+        let mut ix = self.lock();
+        let mut added = Vec::new();
+        for v in found {
+            let known = ix.volumes.contains_key(&v.name) || ix.links.contains_key(&v.name) || ix.resolved.values().any(|e| *e == v.name);
+            // Its key must name it: a cutover may resolve that key to another engine volume.
+            let Some(key) = found_key(v).filter(|key| !known && Self::current(&ix, key) == v.name) else { continue };
+            ix.volumes.insert(v.name.clone(), Volume {
+                key, kind: Kind::Volume, engine: v.name.clone(), generation: 1, revision: 1,
+                mounts: BTreeSet::new(), dependents: BTreeSet::new(), last_used: now, size: None, state: State::Retained,
+                attached_to: BTreeMap::new(), found: true,
+            });
+            added.push(v.name.clone());
+        }
+        if !added.is_empty() {
+            self.save(&ix)?;
+        }
+        Ok(added)
+    }
+
     /// Declare a stack's top-level `volumes:` map (or a set of claims). Each value may be empty
     /// or carry `labels` only: `external`, `name`, `driver`, `driver_opts` and anything else are
     /// refused, Ducky names and places project volumes itself. All or none. Returns
@@ -355,7 +416,7 @@ impl Volumes {
             let v = ix.volumes.entry(engine.clone()).or_insert_with(|| Volume {
                 key: key.clone(), kind, engine: engine.clone(), generation: 1, revision: 1,
                 mounts: BTreeSet::new(), dependents: BTreeSet::new(), last_used: now, size: None, state: State::Attached,
-                attached_to: BTreeMap::new(),
+                attached_to: BTreeMap::new(), found: false,
             });
             if v.state == State::Retained {
                 v.state = State::Attached;
@@ -539,7 +600,7 @@ impl Volumes {
         let copy = Volume {
             key, kind: src.kind, engine: copy_engine.into(), generation: 1, revision: 1,
             mounts: BTreeSet::new(), dependents: BTreeSet::new(), last_used: now, size: None, state: State::Retained,
-            attached_to: BTreeMap::new(),
+            attached_to: BTreeMap::new(), found: false,
         };
         ix.volumes.insert(copy_engine.into(), copy);
         ix.links.insert(copy_engine.into(), link);
@@ -922,6 +983,47 @@ mod tests {
         std::fs::write(&path, "not json").unwrap();
         assert_eq!(running.list("chat-2").len(), 1);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn engine_volumes_with_no_record_are_adopted_for_their_owner_and_delete_through_the_confirmation() {
+        let (vols, fake) = (Volumes::in_memory(), Fake::new());
+        let known = shop(&vols, &fake);
+        let listing = json!([
+            {"Name": known, "Labels": {"ducky.chat": CHAT}},
+            // Labelled with its chat: the label's own spelling owns it.
+            {"Name": "ducky-vol-chat-1.blog.data", "Labels": {"ducky.chat": CHAT}},
+            // No label: the chat part of its name.
+            {"Name": "ducky-vol-ducky-fx-9-0-ab.shop.data", "Labels": null},
+            // A label that doesn't name it is not believed.
+            {"Name": "ducky-vol-chat-3.shop.data", "Labels": {"ducky.chat": "chat-other"}},
+            {"Name": "ducky-vol-not-ours"},
+            {"Name": "theirs"},
+        ])
+        .to_string();
+        let found = engine_volumes(&listing).unwrap();
+        assert_eq!(found.len(), 5, "every ducky-vol-* volume, the removal's set: {found:?}");
+        let added = vols.adopt(&found, 7).unwrap();
+        assert_eq!(added, ["ducky-vol-chat-1.blog.data", "ducky-vol-ducky-fx-9-0-ab.shop.data", "ducky-vol-chat-3.shop.data"]);
+        assert!(vols.adopt(&found, 8).unwrap().is_empty(), "adopted once");
+        let blog = vols.list(CHAT).into_iter().find(|v| v.key.project == "blog").unwrap();
+        assert_eq!((blog.state, blog.found, blog.engine.as_str()), (State::Retained, true, "ducky-vol-chat-1.blog.data"));
+        assert!(!vols.access(CHAT, "shop", "db").unwrap().found, "a declared volume stays as it was");
+        assert_eq!(vols.list("ducky-fx-9-0-ab")[0].key.name, "data");
+        assert_eq!(vols.list("chat-3").len(), 1);
+        assert!(vols.list("chat-other").is_empty());
+        // Only the person deletes it, through the same two steps; an agent is refused.
+        assert!(vols.request_delete(Actor::Agent, "ducky-fx-9-0-ab", "shop", "data", 9).is_err());
+        let ok = vols.request_delete(Actor::LocalPerson, "ducky-fx-9-0-ab", "shop", "data", 9).unwrap();
+        fake.put("ducky-vol-ducky-fx-9-0-ab.shop.data", "rows");
+        vols.confirm_delete(Actor::LocalPerson, "ducky-fx-9-0-ab", &ok.token, &fake, 10).unwrap();
+        assert!(vols.list("ducky-fx-9-0-ab").is_empty() && fake.get("ducky-vol-ducky-fx-9-0-ab.shop.data").is_none());
+        // A name a cutover resolves elsewhere is not adopted over the declared one.
+        let cut = Volumes::in_memory();
+        cut.declare(CHAT, "shop", Kind::Volume, &db(), 1).unwrap();
+        cut.lock().resolved.insert(known.clone(), "ducky-vol-chat-1.shop.db-copy".into());
+        let stray = EngineVolume { name: "ducky-vol-chat-1.shop.db-copy".into(), chat: None };
+        assert!(cut.adopt(&[stray], 2).unwrap().is_empty(), "a cutover's copy is known");
     }
 
     #[test]

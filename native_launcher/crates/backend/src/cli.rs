@@ -433,10 +433,10 @@ fn running_containers(json: &str) -> Result<usize, String> {
     Ok(list.iter().filter(|c| c["State"].as_str().is_none_or(|s| s.eq_ignore_ascii_case("running"))).count())
 }
 
-/// Ducky's saved-data volumes in a `podman volume ls --format json` answer.
+/// Ducky's saved-data volumes in a `podman volume ls --format json` answer: the same set the
+/// Volumes page lists ([`crate::sandbox::volumes::engine_volumes`]).
 fn ducky_volumes(json: &str) -> Result<Vec<String>, String> {
-    let list: Vec<serde_json::Value> = serde_json::from_str(json.trim()).map_err(|e| format!("podman volume ls: {e}"))?;
-    Ok(list.iter().filter_map(|v| v["Name"].as_str()).filter(|n| n.starts_with("ducky-vol-")).map(String::from).collect())
+    Ok(crate::sandbox::volumes::engine_volumes(json)?.into_iter().map(|v| v.name).collect())
 }
 
 /// Whether a `podman machine inspect` answer says running.

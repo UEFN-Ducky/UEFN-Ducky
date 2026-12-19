@@ -2140,7 +2140,7 @@ fn clear_rows(rows: &[Row], asking: &str, ids: &[String], seen: Option<u64>, cur
 
 // ── the Volumes page: list, remove, the rows' delete ──────────────────────────────────
 
-use crate::sandbox::volumes::{Volume, VolumeEngine, Volumes};
+use crate::sandbox::volumes::{EngineVolume, Volume, VolumeEngine, Volumes};
 
 /// The page's `generation`: changes whenever any listed volume is re-attached or changed,
 /// so a click made on an older list is refused.
@@ -2159,7 +2159,8 @@ fn volume_info(v: &Volume) -> Value {
         "id": v.engine,
         "name": v.key.name,
         "identity": v.key.name,
-        "owner": {"project": v.key.project, "conv_id": v.key.chat, "chat_exists": v.state != crate::sandbox::volumes::State::Retained},
+        // `known` false: found in the engine with no record; its owner is read from its label or name.
+        "owner": {"project": v.key.project, "conv_id": v.key.chat, "chat_exists": v.state != crate::sandbox::volumes::State::Retained, "known": !v.found},
         "mounts": v.mounts.iter().map(|m| json!({"row_id": m, "name": m, "writing": true})).collect::<Vec<_>>(),
         "retained": v.state == crate::sandbox::volumes::State::Retained,
         "size_mb": v.size.unwrap_or(0) / (1024 * 1024),
@@ -2903,12 +2904,44 @@ impl VolumeEngine for PodmanVolumes {
     }
 }
 
+impl PodmanVolumes {
+    /// The engine's `ducky-vol-*` volumes, read as the VM removal reads them.
+    fn listing(&self) -> Result<Vec<EngineVolume>, String> {
+        use crate::sandbox::vm::engine::{self, Paths};
+        let e = engine::started().ok_or("the container engine is not running")?;
+        let cmd = engine::podman(e.os(), &Paths::this_ducky(), e.machine()).command(&["volume", "ls", "--format", "json"]);
+        let ran = engine::run_limited(cmd, std::time::Duration::from_secs(30)).map_err(|error| error.to_string())?;
+        if !ran.ok {
+            return Err(format!("podman volume ls failed: {}", ran.stderr.trim()));
+        }
+        crate::sandbox::volumes::engine_volumes(&ran.stdout)
+    }
+}
+
+/// The person's tab (no asking chat) first records the engine volumes the index has no entry
+/// for ([`Volumes::adopt`]), so it lists every volume that blocks removing the Linux VM. An
+/// agent's call adopts nothing and still sees only its own chat's volumes.
+fn adopt_for_tab(store: &Volumes, asking: &str, engine: impl FnOnce() -> Result<Vec<EngineVolume>, String>, now: u64) -> Vec<String> {
+    if !asking.is_empty() {
+        return Vec::new();
+    }
+    // An unread engine leaves the page as the index has it; the removal reads the engine itself.
+    engine().and_then(|found| store.adopt(&found, now)).unwrap_or_default()
+}
+
 /// The Volumes page's three calls on the ONE volume store (`containers::with_live` hands
 /// out the instance `containers.rs` opened). The chats: the asking one, else every chat with
 /// a row in the Sandbox tab.
 fn volumes_answer(name: &str, args: &Fields, inv: Option<&Inventory>) -> Value {
     use crate::sandbox::{containers, paths};
     let rows: Vec<Row> = inv.map(|inv| inv.snapshots().into_iter().flat_map(|s| s.rows).collect()).unwrap_or_default();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let online = PodmanVolumes.available();
+    if online {
+        if let Ok(store) = containers::live_volumes() {
+            adopt_for_tab(store, &asking_chat(args), || PodmanVolumes.listing(), now);
+        }
+    }
     let mut chats: Vec<String> = match asking_chat(args) {
         chat if !chat.is_empty() => vec![chat],
         // Chats with rows, and chats whose only trace is kept data: a cleared chat has no
@@ -2917,7 +2950,6 @@ fn volumes_answer(name: &str, args: &Fields, inv: Option<&Inventory>) -> Value {
     };
     chats.sort();
     chats.dedup();
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let Some(first) = chats.first().cloned() else {
         return if name == "sandbox_volumes" { json!({"ok": true, "generation": 0, "online": false, "at": now, "volumes": [], "binds": []}) } else { refusal("not_found", "No sandbox volumes on this PC.".into(), None) };
     };
@@ -2938,7 +2970,6 @@ fn volumes_answer(name: &str, args: &Fields, inv: Option<&Inventory>) -> Value {
             (r.owner_chat.clone(), detail["project"].as_str().map_or_else(|| r.owner_chat.clone(), String::from))
         })
         .collect();
-    let online = PodmanVolumes.available();
     let answer = containers::with_live(&first, &first, &root, |ctx| match name {
         "sandbox_volumes" => volumes_page(ctx.volumes, &chats, online, now),
         "sandbox_volume_remove" => remove_volume(ctx.volumes, &PodmanVolumes, &chats, args, now),
@@ -5405,6 +5436,28 @@ mod tests {
         assert_eq!(rows["code"], "stale_generation", "{rows}");
         assert_eq!(store.list("chat-a").len(), 1);
         assert!(engine.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_engine_volume_with_no_record_is_listed_for_the_tab_only_and_removed_as_any() {
+        let (store, _) = two_chats();
+        let stray = "ducky-vol-ducky-fx-504624-0-d1e1650.shop.data";
+        let engine = || crate::sandbox::volumes::engine_volumes(&json!([{"Name": stray, "Labels": null}]).to_string());
+        // An agent of another chat: nothing adopted, nothing more listed.
+        assert!(adopt_for_tab(&store, "chat-b", engine, 5).is_empty());
+        assert_eq!(volumes_page(&store, &store.chats(), true, 5)["volumes"].as_array().unwrap().len(), 2);
+        // The person's tab: listed, owner unknown, removed through the same name and generation.
+        assert_eq!(adopt_for_tab(&store, "", engine, 5), [stray]);
+        assert!(adopt_for_tab(&store, "", || Err("engine down".into()), 6).is_empty(), "an unread engine changes nothing");
+        let chats = store.chats();
+        let page = volumes_page(&store, &chats, true, 6);
+        let row = page["volumes"].as_array().unwrap().iter().find(|v| v["id"] == stray).cloned().unwrap_or_else(|| panic!("not listed: {page}"));
+        assert_eq!((row["owner"]["known"].as_bool(), row["owner"]["conv_id"].as_str(), row["identity"].as_str()), (Some(false), Some("ducky-fx-504624-0-d1e1650"), Some("data")));
+        assert_eq!(volumes_page(&store, &chat_a(), true, 6)["volumes"].as_array().unwrap().len(), 1, "chat-a's own page doesn't gain it");
+        let removes = Removes::default();
+        let out = remove_volume(&store, &removes, &chats, &remove_args(stray, "data", page["generation"].as_u64().unwrap()), 7);
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(*removes.0.lock().unwrap(), vec![stray.to_string()]);
     }
 
     /// An engine that answers nothing; [`Operations`] only needs one to exist.
