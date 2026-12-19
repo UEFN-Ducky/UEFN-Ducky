@@ -279,7 +279,7 @@ fn mask(table: &str, columns: &[String], cells: Vec<Value>, blobs: &[bool]) -> F
 /// `(columns, masked rows)` of `sql`.
 fn masked_rows(conn: &Connection, table: &str, sql: &str, params: impl rusqlite::Params) -> rusqlite::Result<(Vec<String>, Vec<Fields>)> {
     let mut query = conn.prepare(sql)?;
-    let columns: Vec<String> = query.column_names().into_iter().map(str::to_string).collect();
+    let columns: Vec<String> = query.column_names().map(str::to_string).collect();
     let width = columns.len();
     let mut rows = query.query(params)?;
     let mut out = Vec::new();

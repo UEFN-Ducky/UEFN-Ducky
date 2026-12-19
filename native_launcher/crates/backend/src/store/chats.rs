@@ -77,7 +77,7 @@ pub(super) fn text(r: &Row, name: &str) -> rusqlite::Result<String> {
 /// A folder row as Python's `dict(row)`: every selected column, its name opened.
 fn folder(r: &Row, who: &Who) -> rusqlite::Result<Value> {
     let mut out = Map::new();
-    for (i, name) in r.as_ref().column_names().into_iter().enumerate() {
+    for (i, name) in r.as_ref().column_names().enumerate() {
         out.insert(name.to_string(), cell(r.get_ref(i)?));
     }
     out.insert("name".into(), json!(opened(&text(r, "name")?, who)?));

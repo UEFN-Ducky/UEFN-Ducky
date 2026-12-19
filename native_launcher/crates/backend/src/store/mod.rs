@@ -95,7 +95,7 @@ pub(crate) fn record(r: &rusqlite::Row) -> rusqlite::Result<serde_json::Map<Stri
     use rusqlite::types::ValueRef;
     use serde_json::{json, Value};
     let mut out = serde_json::Map::new();
-    for (i, name) in r.as_ref().column_names().into_iter().enumerate() {
+    for (i, name) in r.as_ref().column_names().enumerate() {
         let value = match r.get_ref(i)? {
             ValueRef::Integer(n) => json!(n),
             ValueRef::Real(n) => json!(n),

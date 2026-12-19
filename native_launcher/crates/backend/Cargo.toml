@@ -25,7 +25,7 @@ serde = "1"
 # preserve_order: a JSON object keeps its keys in the order Python wrote them.
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 # bundled: one SQLite on every PC, built with FTS5 and JSON (chat and memory search need them).
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 # Sealed rows (store/seal.rs): the Linux/macOS cipher, and the text framing everywhere.
 aes-gcm = "0.10"
 base64 = "0.22"
@@ -70,7 +70,7 @@ image = { version = "0.25", default-features = false, features = ["bmp", "jpeg",
 # Text drawn on an image by a workflow node (workflows/nodes/images.rs).
 ab_glyph = "0.2"
 # The workflow PDF node's pages and pictures (workflows/nodes/pdf.rs).
-lopdf = "0.36"
+lopdf = "0.48"
 # The system save box of a skill-pack export (port_more/calls.rs).
 dialogs = { path = "../dialogs" }
 # Terminals run their shell on a ConPTY (Windows) or a pty: prompts, resize, Ctrl+C (terminals/session.rs).
