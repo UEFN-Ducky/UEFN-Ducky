@@ -8,7 +8,6 @@ import type {
   SandboxBudget,
   SandboxErrorCode,
   SandboxJob,
-  SandboxLogLine,
   SandboxMeter,
   SandboxReply,
   SandboxRowState,
@@ -123,7 +122,7 @@ export interface KubeApi {
     action: KubeAction,
     args: KubeActionArgs,
     generation: number,
-  ): Promise<SandboxReply<{ job?: SandboxJob; lines?: SandboxLogLine[] }>>;
+  ): Promise<SandboxReply<{ job?: SandboxJob; lines?: string[] }>>;
 }
 
 export type KubeNavigate = { kind: "limits"; budget: "clusters" } | { kind: "project"; project: string };
@@ -272,7 +271,7 @@ export function panelKubeApi(chatId = ""): KubeApi {
     action: async (a, args, g) => {
       if (!chatId) return noChat;
       const r = await api()?.sandbox_kube_action?.(a, { ...args, chat_id: chatId }, g, chatId);
-      return (r ?? disconnected) as SandboxReply<{ job?: SandboxJob; lines?: SandboxLogLine[] }>;
+      return (r ?? disconnected) as SandboxReply<{ job?: SandboxJob; lines?: string[] }>;
     },
   };
 }
@@ -295,7 +294,7 @@ export function KubernetesPane({ api, project, narrow = false, onNavigate, captu
   const [confirm, setConfirm] = useState<"start" | "remove" | null>(null);
   const [claimAsk, setClaimAsk] = useState<string | null>(null);
   const [reviewed, setReviewed] = useState(false);
-  const [logs, setLogs] = useState<{ pod: string; lines: SandboxLogLine[] } | null>(null);
+  const [logs, setLogs] = useState<{ pod: string; lines: string[] } | null>(null);
   const [reload, setReload] = useState(0);
   const restoreFocus = useRef<(() => void) | null>(null);
 
@@ -578,7 +577,7 @@ export function KubernetesPane({ api, project, narrow = false, onNavigate, captu
 
       {logs && (
         <div className={styles.block} aria-label={`Logs for ${logs.pod}`}>
-          <pre className={styles.logs}>{logs.lines.map((l) => l.text).join("\n") || "No log lines"}</pre>
+          <pre className={styles.logs}>{logs.lines.join("\n") || "No log lines"}</pre>
           <button type="button" onClick={() => setLogs(null)}>
             Close logs
           </button>

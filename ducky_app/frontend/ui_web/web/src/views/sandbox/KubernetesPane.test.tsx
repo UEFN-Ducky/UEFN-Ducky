@@ -150,7 +150,8 @@ it("insufficient budget: start is blocked and the budget link navigates", async 
 });
 
 it("working cluster: pods with costs, rollout, restarts, failure, bounded logs and project link", async () => {
-  const lines = Array.from({ length: MAX_LOG_LINES + 50 }, (_, i) => ({ at: i, stream: "stdout" as const, text: `line ${i}` }));
+  // As `sandbox_kube_action logs` answers (`tools.rs` with_lines): plain strings.
+  const lines = Array.from({ length: MAX_LOG_LINES + 50 }, (_, i) => `line ${i}`);
   const api = fakeApi(base({ mode: "cluster", cluster: cluster() }), { ok: true, generation: 1, lines });
   const nav = vi.fn();
   render(<KubernetesPane api={api} onNavigate={nav} />);
@@ -319,6 +320,17 @@ it("the wire's own supports list wins; a stopped cluster offers only Start", asy
   render(<KubernetesPane api={wireApi({ ok: true, state: "stopped", cluster: "ducky-c1", workloads: [] })} />);
   expect(await screen.findByRole("button", { name: "Start cluster" })).toBeTruthy();
   expect(screen.queryByRole("button", { name: /Stop|Remove|Load image|Start workload/ })).toBeNull();
+});
+
+it("a pod's Logs shows the backend's lines as text, never blank lines", async () => {
+  panel.sandbox_kube_overview.mockResolvedValue({ ...RUNNING, generation: 2, claims: [] });
+  const said = Array.from({ length: 20 }, () => "L6_TWO_SAYS_HI");
+  panel.sandbox_kube_action.mockResolvedValue({ ok: true, output: said.join("\n") + "\n", lines: said });
+  render(<KubernetesPane api={panelKubeApi("c1")} />);
+  const pod = await screen.findByTestId("pod-default/web-7d9f-abc");
+  fireEvent.click(within(pod).getByRole("button", { name: "Logs" }));
+  const view = await screen.findByLabelText("Logs for default/web-7d9f-abc");
+  expect(view.querySelector("pre")!.textContent!.split("\n")).toEqual(said);
 });
 
 it("claim_delete reaches the backend with the target and the chat last", async () => {
