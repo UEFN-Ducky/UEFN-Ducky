@@ -2015,13 +2015,22 @@ fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory
                     out
                 }));
             }
+            // Delete is a job too: `podman rm` and the relist after it took past the call's 30 s
+            // in macOS's VM (each engine call goes through `limactl shell`), so the tab heard
+            // "timed out" for a remove that went on and finished.
             // ponytail: no reader of the verified private compose / kube file on main yet, so a
             // stack or pod row answers `unsupported` from `start_job` / `remove_jobs`.
-            let model = |_: &str, _: &str| -> Option<String> { None };
-            let ctx = actions::Ctx { inv, engine: Some(engine), owner: &owner, model: &model };
-            let out = actions::remove_container(&ctx, &click, &row.owner_chat, &row.name, &|_| Err(CLUSTER_REMOVE.to_string()), &op);
-            relist(inv);
-            out
+            defer(op.0.clone(), Box::new(move || {
+                let (Some(inv), Some(engine)) = (inventory::shared(), vm::production()) else {
+                    return json!({"ok": false, "code": "disconnected", "error": "Ducky's Linux VM is not set up on this PC yet."});
+                };
+                let Ok(click) = wsl::LocalClick::from_panel(true) else { return json!({"ok": false, "code": "forbidden"}) };
+                let model = |_: &str, _: &str| -> Option<String> { None };
+                let ctx = actions::Ctx { inv: &inv, engine: Some(engine.as_ref()), owner: &owner, model: &model };
+                let out = actions::remove_container(&ctx, &click, &row.owner_chat, &row.name, &|_| Err(CLUSTER_REMOVE.to_string()), &op);
+                relist(&inv);
+                out
+            }))
         }
     }
 }
@@ -2961,6 +2970,23 @@ mod tests {
         assert_eq!(tab_job_status(&failed).unwrap()["error"], "no such container");
         // The tab's actions hand their slow work to the job; the panel's job read finds it.
         assert!(body_of("fn row_actions(").contains("&tab_job"));
+    }
+
+    #[test]
+    fn a_rows_delete_answers_a_job_at_once() {
+        let (inv, _, _) = crate::sandbox::inventory::tests::setup(vm::EngineState::Ready, 1);
+        let _watch = inv.watch();
+        inv.tick();
+        let engine = vm::FakeEngine::sleeping();
+        let deferred = std::sync::Mutex::new(Vec::new());
+        let held = |key: String, _work: Box<dyn FnOnce() -> Value + Send>| -> Value {
+            deferred.lock().unwrap().push(key.clone());
+            json!({"ok": true, "job": {"id": key, "state": "running"}})
+        };
+        let delete = Fields::from_iter([("action".to_string(), json!("delete")), ("row_id".to_string(), json!("svc-000"))]);
+        let answer = row_actions_with("sandbox_action", &delete, Some(&inv), Some(&engine as &dyn vm::Engine), &held);
+        assert_eq!(answer["job"]["state"], "running", "the remove runs as the tab's job, never on the 30 s call: {answer}");
+        assert_eq!(deferred.lock().unwrap().as_slice(), [tab_op("sandbox_action", "delete", "svc-000", &inv).0]);
     }
 
     #[test]

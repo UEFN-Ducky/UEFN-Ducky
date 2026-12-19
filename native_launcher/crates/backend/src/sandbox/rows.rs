@@ -215,7 +215,12 @@ fn depends_on(labels: &Value) -> Vec<String> {
     label(labels, "com.docker.compose.depends_on").split(',').filter_map(|d| d.split(':').next()).map(str::trim).filter(|d| !d.is_empty()).map(String::from).collect()
 }
 
-/// `podman ps -a --format json` as inventory rows (kind `service`). Only vetted fields
+/// The container listing [`parse_ps`] reads. `--pod`: Podman fills `PodName` only when asked
+/// (macOS's VM left it empty, so a Kubernetes file's pod listed as loose `service` rows with no
+/// chat and no pod row; Windows' Podman filled it anyway).
+pub const PS_ALL: [&str; 5] = ["ps", "-a", "--pod", "--format", "json"];
+
+/// `podman ps -a --pod --format json` as inventory rows (kind `service`). Only vetted fields
 /// go into `detail`: never environment, mounts or the full label set.
 pub fn parse_ps(text: &str) -> Result<Vec<Row>, String> {
     let list: Vec<Value> = serde_json::from_str(text).map_err(|e| format!("podman ps answered something unreadable: {e}"))?;
@@ -554,6 +559,12 @@ mod tests {
         let listed = rows_with(Some(&inv), Vec::new(), "", 100, "");
         let ids: Vec<&str> = listed["items"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
         assert!(!ids.contains(&"c0") && ids.contains(&"c1"), "the pod's container, never its infra: {ids:?}");
+    }
+
+    #[test]
+    fn the_listing_asks_podman_for_each_containers_pod() {
+        assert!(PS_ALL.contains(&"--pod"), "without --pod, Podman leaves PodName empty: {PS_ALL:?}");
+        assert!(PS_ALL.contains(&"-a") && PS_ALL.ends_with(&["--format", "json"]));
     }
 
     #[test]

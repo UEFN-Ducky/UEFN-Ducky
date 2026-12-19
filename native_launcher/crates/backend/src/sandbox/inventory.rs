@@ -156,7 +156,7 @@ impl Probe for PodmanProbe {
     }
     fn list(&self, kind: &str) -> Result<Vec<Row>, String> {
         let args: &[&str] = match kind {
-            "service" => &["ps", "-a", "--format", "json"],
+            "service" => &super::rows::PS_ALL,
             "image" => &["image", "ls", "--format", "json"],
             "cluster" => return Ok(self.clusters.map(cluster_rows).unwrap_or_default()),
             _ => return Ok(Vec::new()),

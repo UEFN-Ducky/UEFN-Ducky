@@ -486,6 +486,8 @@ const TIMED_OUT: &str = "timed out";
 const VM_NOT_UP: &str = "Ducky's Linux VM isn't running, so the image can't be checked or pulled. Run it again: a run wakes the VM.";
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(30);
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(600);
+/// The pause before a pull that read as offline is tried once more.
+const OFFLINE_RETRY: Duration = if cfg!(test) { Duration::ZERO } else { Duration::from_secs(5) };
 static AUTH_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// [`Client`] over Ducky's own Podman (`vm::engine`), built per call. Credentials travel in
@@ -511,13 +513,31 @@ impl PodmanClient {
         let mut args: Vec<String> = ["pull", "-q", "--tls-verify=true", "--platform", platform, "--authfile"].iter().map(|a| a.to_string()).collect();
         args.push(file.path_str());
         args.push(name.into());
-        match (self.run)(&args, timeout) {
-            Ok((true, _, _)) => {}
-            // Podman could not reach a machine that is not up: its failed dial is not the PC's network.
-            Ok((false, _, _)) if !(self.ready)() => return Err(PullError::Other(VM_NOT_UP.into())),
-            Ok((false, _, stderr)) => return Err(classify(&stderr, auth)),
-            Err(why) if why == TIMED_OUT => return Err(PullError::Interrupted),
-            Err(why) => return Err(PullError::Other(scrub(&why, auth))),
+        let mut retried = false;
+        loop {
+            match (self.run)(&args, timeout.saturating_sub(started.elapsed()).max(Duration::from_secs(5))) {
+                Ok((true, _, _)) => break,
+                // Podman could not reach a machine that is not up: its failed dial is not the PC's network.
+                Ok((false, _, _)) if !(self.ready)() => return Err(PullError::Other(VM_NOT_UP.into())),
+                Ok((false, _, stderr)) => {
+                    let error = classify(&stderr, auth);
+                    if error != PullError::Offline {
+                        return Err(error);
+                    }
+                    // Podman's own words: the answer the person gets ("offline") doesn't carry them.
+                    tracing::warn!("pull of {name} read as offline{}: {}", if retried { "" } else { ", trying once more" }, scrub(last_line(&stderr), auth));
+                    // One failed dial is not "offline": in macOS's VM a lookup timed out while another
+                    // pull of the same image went through (two parallel stack_ups). A PC that is
+                    // really offline fails the second try too, fast.
+                    if retried || started.elapsed() + OFFLINE_RETRY >= timeout {
+                        return Err(error);
+                    }
+                    retried = true;
+                    std::thread::sleep(OFFLINE_RETRY);
+                }
+                Err(why) if why == TIMED_OUT => return Err(PullError::Interrupted),
+                Err(why) => return Err(PullError::Other(scrub(&why, auth))),
+            }
         }
         drop(file);
         let left = timeout.saturating_sub(started.elapsed()).max(Duration::from_secs(5));
@@ -1281,6 +1301,23 @@ mod tests {
         assert_eq!(asleep.manifest(&r, "linux/amd64", None).err(), Some(PullError::Other(VM_NOT_UP.into())), "a stopped VM is not 'offline'");
         let up = PodmanClient::new(std::env::temp_dir(), refused(), Box::new(|| true));
         assert_eq!(up.manifest(&r, "linux/amd64", None).err(), Some(PullError::Offline));
+    }
+
+    #[test]
+    fn one_failed_dial_is_tried_again_before_it_reads_as_offline() {
+        let pulls = Arc::new(AtomicU64::new(0));
+        let seen = pulls.clone();
+        let flaky: Runner = Box::new(move |args, _| match args[0].as_str() {
+            "pull" if seen.fetch_add(1, Ordering::SeqCst) == 0 => {
+                Ok((false, String::new(), "Error: initializing source docker://busybox:1.36: pinging container registry registry-1.docker.io: Get \"https://registry-1.docker.io/v2/\": dial tcp: lookup registry-1.docker.io on 192.168.5.3:53: read udp: i/o timeout".into()))
+            }
+            "pull" => Ok((true, "sha256:1d\n".into(), String::new())),
+            _ => Ok((true, "sha256:b5 linux/amd64\n".into(), String::new())),
+        });
+        let client = PodmanClient::new(std::env::temp_dir(), flaky, Box::new(|| true));
+        let got = client.manifest(&Reference::parse("busybox:1.36"), "linux/amd64", None);
+        assert_eq!(got.map(|m| m.digest), Ok("sha256:b5".to_string()), "the second try pulled it");
+        assert_eq!(pulls.load(Ordering::SeqCst), 2);
     }
 
     #[test]

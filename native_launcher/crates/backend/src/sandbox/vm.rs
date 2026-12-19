@@ -1475,7 +1475,8 @@ fn orphan_rows(ps: &str, born: u64, settled: &HashSet<String>) -> Result<Vec<Orp
 /// any other state answers an empty listing that says why, and runs nothing.
 pub fn orphans_with(engine: Option<&dyn Engine>, book: &RecoveryBook, born: u64, now: u64) -> RecoveryState {
     let mut book = book.0.lock().unwrap_or_else(|p| p.into_inner());
-    let ps: Vec<String> = ["ps", "--format", "json"].map(String::from).to_vec();
+    // `--pod`: a pod's containers carry `PodName` only when asked (`rows::PS_ALL`).
+    let ps: Vec<String> = ["ps", "--pod", "--format", "json"].map(String::from).to_vec();
     let found = quiet_podman(engine, &ps).and_then(|out| orphan_rows(&String::from_utf8_lossy(&out), born, &book.settled));
     match found {
         Err(note) => RecoveryState { orphans: Vec::new(), generation: book.generation, note, at: now },
@@ -2955,7 +2956,7 @@ mod tests {
         // `api` started in this run, the lookalike has no `ducky.chat` label, the box and
         // the exited job are not rows left running.
         assert_eq!(names(&state), ["web", "shop", "blog-pod"]);
-        assert_eq!(engine.calls(), [["ps", "--format", "json"]]);
+        assert_eq!(engine.calls(), [["ps", "--pod", "--format", "json"]]);
 
         let out = state.to_json();
         assert_eq!(out["needed"], true);
