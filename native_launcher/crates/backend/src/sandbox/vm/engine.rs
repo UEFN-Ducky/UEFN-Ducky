@@ -703,6 +703,8 @@ impl PodmanDriver {
     /// runtime: the driver is called from plain threads.
     fn windows_ready(&self) -> VmResult<()> {
         let refused = |reason: String| VmError::Refused { reason, fix: "Try again; if it keeps failing, restart the PC.".into() };
+        // A removal outside this process took the name file: set up the machine this engine looks for.
+        super::windows::keep_name(&windows_data(&self.paths), &self.machine);
         let answer = block_limited(SETUP_LIMIT, super::windows::ensure_ready())?;
         // The VM status shows Windows' safety flags (drives hidden, host blocked, bridges), ready or not.
         super::record_safety(&answer);
@@ -1010,6 +1012,10 @@ struct Work {
     last: VmResult<()>,
     /// When a check last read the machine Ready; any job that ends clears it.
     ready_at: Option<Instant>,
+    /// A set-up ended Ok and no check has read the machine since. A check that still finds
+    /// it not set up refuses instead of starting another set-up: a set-up that makes a
+    /// machine the engine can't see never loops in `setting_up`.
+    set_up_unseen: bool,
 }
 
 /// A Ready read this recent stands for the next job and `state()`: a Windows probe (WSL status,
@@ -1043,7 +1049,7 @@ impl VmEngine {
             os,
             name: name.into(),
             driver,
-            work: Mutex::new(Work { job: None, round: 0, last: Ok(()), ready_at: None }),
+            work: Mutex::new(Work { job: None, round: 0, last: Ok(()), ready_at: None, set_up_unseen: false }),
             done: Condvar::new(),
             patience,
             idle: Arc::new(Idle::new(idle_after)),
@@ -1245,6 +1251,7 @@ impl VmEngine {
                 state = self.machine_state();
             }
             w = self.work.lock().unwrap_or_else(|p| p.into_inner());
+            let after_set_up = std::mem::take(&mut w.set_up_unseen);
             let job = match state {
                 // Running, but `/ducky/data` is another data root's: one start mounts this one.
                 MachineState::Ready if !ran_one && !self.driver.mounted_here() => Job::Starting,
@@ -1261,7 +1268,7 @@ impl VmEngine {
                     self.finish(&mut w, Err(err.clone()));
                     return Err(err);
                 }
-                _ if ran_one => {
+                _ if ran_one || after_set_up => {
                     let err = VmError::Refused {
                         reason: format!("the sandbox VM did not come up ({state:?} after setting it up)"),
                         fix: "Try again; if it keeps failing, restart the PC.".into(),
@@ -1288,6 +1295,7 @@ impl VmEngine {
                         me.inventory_awake();
                     }
                     let mut w = me.work.lock().unwrap_or_else(|p| p.into_inner());
+                    w.set_up_unseen = job == Job::SettingUp && out.is_ok();
                     me.finish(&mut w, out);
                 })
                 .map_err(|e| VmError::Refused { reason: format!("no thread to start the VM: {e}"), fix: "Try again.".into() })?;
@@ -1749,6 +1757,8 @@ pub(crate) mod tests {
         pub up_bad: Mutex<Vec<String>>,
         pub up_log: Mutex<Vec<String>>,
         pub switches: AtomicU32,
+        /// Set-up succeeds but the machine it made is not the one probed (the old stale name).
+        pub set_up_elsewhere: std::sync::atomic::AtomicBool,
     }
 
     /// The fake machine as `upgrade::switch` drives it.
@@ -1786,8 +1796,10 @@ pub(crate) mod tests {
             progress("downloading Podman");
             std::thread::sleep(self.slow);
             self.set_up.fetch_add(1, Ordering::SeqCst);
-            // Set-up leaves the machine running.
-            *self.state.lock().unwrap() = (true, true);
+            // Set-up leaves the machine running (or, `set_up_elsewhere`, makes one under another name).
+            if !self.set_up_elsewhere.load(Ordering::SeqCst) {
+                *self.state.lock().unwrap() = (true, true);
+            }
             Ok(())
         }
         fn start(&self) -> VmResult<()> {
@@ -1890,6 +1902,53 @@ pub(crate) mod tests {
 
     fn recorded(dir: &Path) -> String {
         upgrade::read_record(&upgrade::record_path(dir)).unwrap().current.version
+    }
+
+    /// Every caller waits until the job in flight ends (the tab polling `sandbox_vm_start`).
+    fn poll(e: &Arc<VmEngine>) -> VmResult<()> {
+        loop {
+            match e.ensure_ready() {
+                Err(VmError::Refused { fix, .. }) if fix == TRY_AGAIN => std::thread::sleep(Duration::from_millis(5)),
+                done => return done,
+            }
+        }
+    }
+
+    #[test]
+    fn a_machine_removed_outside_is_set_up_again_by_the_running_engine() {
+        let (e, fake) = engine(Duration::from_millis(30), Duration::ZERO);
+        no_inventory(&e);
+        *fake.state.lock().unwrap() = (true, true);
+        assert_eq!(e.ensure_ready(), Ok(()), "the machine this run remembers");
+        // Another process removed it: the next look finds nothing and sets it up from scratch.
+        *fake.state.lock().unwrap() = (false, false);
+        assert_eq!(poll(&e), Ok(()));
+        assert_eq!(fake.set_up.load(Ordering::SeqCst), 1, "one set-up, then Ready");
+        assert_eq!(e.machine_state(), MachineState::Ready);
+    }
+
+    #[test]
+    fn a_set_up_the_engine_cannot_see_refuses_instead_of_setting_up_forever() {
+        let (e, fake) = engine(Duration::from_millis(30), Duration::ZERO);
+        no_inventory(&e);
+        // The F17 loop: each set-up made a machine under a new name, the probe looked for the old one.
+        fake.set_up_elsewhere.store(true, Ordering::SeqCst);
+        let err = poll(&e).unwrap_err();
+        assert!(err.to_string().contains("did not come up"), "{err}");
+        assert_eq!(fake.set_up.load(Ordering::SeqCst), 1, "never a second set-up behind the caller's back");
+        // The refusal is one answer, not a lock: the next try sets up again.
+        fake.set_up_elsewhere.store(false, Ordering::SeqCst);
+        assert_eq!(poll(&e), Ok(()));
+        assert_eq!(fake.set_up.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn every_windows_set_up_keeps_the_engines_machine_name() {
+        let source = include_str!("engine.rs");
+        let ready = &source[source.find("fn windows_ready(&self)").unwrap()..];
+        let ready = &ready[..ready.find("\n    }\n").unwrap()];
+        let keep = ready.find("super::windows::keep_name(&windows_data(&self.paths), &self.machine);").expect("keep_name in windows_ready");
+        assert!(keep < ready.find("super::windows::ensure_ready()").unwrap(), "the name is kept before set-up runs");
     }
 
     #[test]

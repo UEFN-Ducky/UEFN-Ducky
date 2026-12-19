@@ -44,18 +44,42 @@ pub fn data_dir() -> PathBuf {
 #[allow(clippy::disallowed_methods)] // a small file, called from spawn_blocking or tests
 pub fn machine_name(data: &Path) -> String {
     let file = data.join(NAME);
-    let valid = |name: &str| name.starts_with("uefn-ducky-") && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-    if let Ok(kept) = std::fs::read_to_string(&file) {
-        let kept = kept.trim();
-        if valid(kept) {
-            return kept.to_string();
-        }
+    if let Some(kept) = kept_name(&file) {
+        return kept;
     }
     let id: String = crate::api::uuid4().chars().filter(char::is_ascii_hexdigit).take(8).collect::<String>().to_ascii_lowercase();
     let name = format!("uefn-ducky-{id}");
     let _ = std::fs::create_dir_all(data);
     let _ = std::fs::write(&file, &name);
     name
+}
+
+fn valid_name(name: &str) -> bool {
+    name.starts_with("uefn-ducky-") && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+#[allow(clippy::disallowed_methods)] // a small file
+fn kept_name(file: &Path) -> Option<String> {
+    let kept = std::fs::read_to_string(file).ok()?;
+    let kept = kept.trim();
+    valid_name(kept).then(|| kept.to_string())
+}
+
+/// Before a set-up or start: `data` keeps `name` (the machine this run of Ducky looks for)
+/// when it keeps no valid name. A removal by another process (`--remove-sandbox-vm`, an
+/// uninstall, the tab's own removal) deletes the whole folder, name too: `ensure_ready` then
+/// made a machine under a new name the running engine never looked for, and every look
+/// started another set-up (`setting_up … making the machine` until a restart).
+// ponytail: a different valid name written by another process while this one runs still
+// needs a restart; make the engine's name live if that ever shows.
+#[allow(clippy::disallowed_methods)] // a small file, called from the set-up thread or tests
+pub fn keep_name(data: &Path, name: &str) {
+    let file = data.join(NAME);
+    if kept_name(&file).is_some() || !valid_name(name) {
+        return;
+    }
+    let _ = std::fs::create_dir_all(data);
+    let _ = std::fs::write(&file, name);
 }
 
 /// `machine init` arguments: rootless (never `--rootful`), with the machine's own limits.
@@ -846,6 +870,23 @@ mod tests {
         std::fs::write(one.join(NAME), "Bad Name; rm").unwrap();
         assert!(machine_name(&one).starts_with("uefn-ducky-"));
         let _ = (std::fs::remove_dir_all(one), std::fs::remove_dir_all(two));
+    }
+
+    #[test]
+    fn a_folder_removed_outside_gets_the_remembered_name_back() {
+        let data = scratch();
+        let first = machine_name(&data);
+        // Another process removed the VM: the whole folder went, the name with it.
+        std::fs::remove_dir_all(&data).unwrap();
+        keep_name(&data, &first);
+        assert_eq!(machine_name(&data), first, "set-up makes the machine the engine looks for");
+        // A kept valid name is never overwritten; a bad remembered one is never written.
+        keep_name(&data, "uefn-ducky-other");
+        assert_eq!(machine_name(&data), first);
+        let fresh = scratch();
+        keep_name(&fresh, "Bad Name; rm");
+        assert!(!fresh.join(NAME).exists());
+        let _ = (std::fs::remove_dir_all(data), std::fs::remove_dir_all(fresh));
     }
 
     #[test]
