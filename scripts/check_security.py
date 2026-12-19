@@ -37,7 +37,7 @@ GITLEAKS_SHA256 = {
     "darwin_arm64.tar.gz": "b40ab0ae55c505963e365f271a8d3846efbc170aa17f2607f13df610a9aeb6a5",
 }
 # Same pin as security.yml's cargo-audit job.
-CARGO_AUDIT_VERSION = "0.21.2"
+CARGO_AUDIT_VERSION = "0.22.2"
 TOOLS = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()) / "UEFN-Ducky" / "tools"
 
 

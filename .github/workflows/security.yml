@@ -101,6 +101,6 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - name: Install cargo-audit (same pin as scripts/check_security.py)
-        run: cargo install cargo-audit --version 0.21.2 --locked
+        run: cargo install cargo-audit --version 0.22.2 --locked
       - name: Audit native_launcher/Cargo.lock
         run: cargo audit --file native_launcher/Cargo.lock

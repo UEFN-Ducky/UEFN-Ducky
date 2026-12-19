@@ -17,3 +17,9 @@
 3cde2b3b89bd86a9e98e7da2b7ad195ee77c3d9c:ducky_app/tests/parity/test_mcp_servers.py:generic-api-key:29
 # terminals/manager.rs test: RFC 6455's sample Sec-WebSocket-Key nonce ("the sample nonce").
 9c3fe6d0940d94c8264cef809a25597bfed4f0a9:native_launcher/crates/backend/src/terminals/manager.rs:generic-api-key:679
+# sandbox/events.rs test the_preview_carries_no_canaries: a made-up "ghp_CANARY…" string the
+# diagnostic preview must redact; never a real GitHub token.
+a0ef3daa5bbceb667f117559b75c33fd1348f24e:native_launcher/crates/backend/src/sandbox/events.rs:github-pat:475
+# Vendored mxc-sdk 1.2.0 (untouched crates.io source) test: a sequential hex sandbox id
+# ("0123456789abcdef…"), not a credential.
+d164d29d656439d4f62929793ca4359019851cdb:native_launcher/vendor/mxc-sdk/src/backends/nvx/crate_runtime.rs:generic-api-key:1425
