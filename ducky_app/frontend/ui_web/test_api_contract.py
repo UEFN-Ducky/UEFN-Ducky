@@ -71,38 +71,6 @@ def test_surface_matches_the_contract() -> None:
     assert sorted(set(gone) - rust_served()) == [], "gone from Python and not served by Rust"
 
 
-# The panel methods only Python serves. Port one to Rust, then take it off; a new method
-# must be served by Rust from the start.
-STILL_PYTHON_METHODS = frozenset({
-    # The Python window's lane (Mac, Linux, Windows' fallback window).
-    "begin_native_window_move", "begin_native_window_resize", "bind_tk_root", "bind_window",
-    "browser_clear_browsing_data", "browser_pane_close", "browser_pane_command", "browser_pane_hide_all",
-    "browser_pane_list", "browser_pane_navigate", "browser_pane_open", "browser_pane_set_bounds",
-    "browser_pane_snapshot", "browser_pane_state", "browser_runtime_info", "browser_site_security",
-    "capture_list_shield", "consume_dropped_file_paths", "get_window_bounds", "hide_window",
-    "is_window_maximized", "minimize_window", "native_capture_start", "native_capture_stop",
-    "native_menu_pick", "open_devtools", "pick_project_path", "set_window_bounds", "snip_screen",
-    "toggle_maximize", "uses_native_window_chrome", "window_box", "window_input",
-    # Windows speech to text.
-    "voice_open_windows_settings", "voice_win_stt_cancel", "voice_win_stt_poll", "voice_win_stt_prewarm",
-    "voice_win_stt_start", "voice_win_stt_stop",
-    # MCP config and plugin secrets.
-    "get_mcp_config", "set_mcp_config", "set_uefn_plugin_allowed_models", "set_uefn_plugin_secret",
-    "test_uefn_plugin_secret",
-    # Settings.
-    "test_key",
-})
-
-
-def test_every_method_is_served_by_rust_or_on_the_still_python_list() -> None:
-    served = rust_served()
-    contract = _contract()
-    unported = sorted(n for n in contract if n not in served and n not in STILL_PYTHON_METHODS)
-    assert unported == [], f"panel methods only Python serves; port them or add to STILL_PYTHON_METHODS: {unported}"
-    stale = sorted(n for n in STILL_PYTHON_METHODS if n in served or n not in contract)
-    assert stale == [], f"served by Rust or gone, take off STILL_PYTHON_METHODS: {stale}"
-
-
 def test_an_added_removed_or_changed_method_is_named() -> None:
     old = {"keep": ["a"], "gone": [], "edit": ["a"]}
     new = {"keep": ["a"], "edit": ["a", "b=1"], "fresh": []}

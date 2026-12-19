@@ -23,8 +23,7 @@ def _window_methods() -> set[str]:
     names: set[str] = set()
     for rel in _WINDOW_SOURCES:
         names |= set(re.findall(r'"([a-z][a-z0-9_]+)"', (_CRATES / rel).read_text(encoding="utf-8")))
-    router = (_CRATES / "crates" / "backend" / "src" / "api" / "router.rs").read_text(encoding="utf-8")
-    return names | set(re.findall(r'\("(\w+)", method\(\w+, Reach::Window\)\)', router))
+    return names
 
 
 def test_every_method_the_panel_calls_is_served(rust) -> None:

@@ -11,6 +11,7 @@
 //! the launcher's own pages over its pipe.
 
 pub mod focus;
+pub mod pick;
 pub mod shell;
 pub mod tabs;
 pub mod views;
@@ -67,6 +68,7 @@ pub fn methods() -> HashMap<&'static str, Method> {
         focus::restore_focus_windows => Anyone,
         focus::close_this_window => Anyone,
         focus::is_focus_window => Anyone,
+        pick::pick_project_path => Window,
     };
     let forwarded = shell! {
         window_spotlight_replay => Anyone,

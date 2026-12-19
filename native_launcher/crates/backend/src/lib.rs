@@ -619,14 +619,28 @@ async fn answer_launcher(api: Arc<api::Api>, mut calls: LauncherCalls, out: std:
         let (api, out) = (Arc::clone(&api), out.clone());
         tokio::spawn(async move {
             let name = call["name"].as_str().unwrap_or_default();
+            // A native dialog's answer goes to the pick that asked for it.
+            if name == DIALOG_RESULT {
+                port_window::pick::answer(&call["id"], call["args"].get(0).cloned().unwrap_or(Value::Null));
+                let _ = out.send(result_line(&call["id"], Ok(Value::Null)));
+                return;
+            }
             let answer = api.call_from_launcher(name, &call["args"]).await;
             let _ = out.send(result_line(&call["id"], answer));
         });
     }
 }
 
+/// The launcher's answer to a `dialog` event (`app/src/dialog.rs`).
+const DIALOG_RESULT: &str = "__dialog_result";
+
 /// The stdout line writer once [`serve`] runs (launcher events go out beside the results).
 static LAUNCHER_OUT: std::sync::OnceLock<std::sync::mpsc::Sender<String>> = std::sync::OnceLock::new();
+
+/// A launcher reads this backend's events (it was started by one).
+pub fn launcher_attached() -> bool {
+    LAUNCHER_OUT.get().is_some()
+}
 
 /// One `{"t":"event"}` line for the launcher (`window_open`, `window_js`, ...); dropped
 /// before [`serve`] runs.
@@ -1005,6 +1019,42 @@ mod tests {
         for (named, isolated, publish) in [(None, false, true), (Some(""), false, true), (Some("off"), false, false), (None, true, false)] {
             assert_eq!(publishes_mcp(named, isolated), publish, "{named:?} {isolated}");
         }
+    }
+
+    /// The panel methods (`api_contract.json`) only Python serves. Port one, then take it off.
+    /// `bind_tk_root` / `bind_window` were the deleted Python window's own wiring, never
+    /// called by the page (`test_no_orphan_methods.py` holds that).
+    const STILL_PYTHON_METHODS: &[&str] = &["bind_tk_root", "bind_window"];
+
+    /// Every panel method Rust answers: this backend's table, the UI port's routes, and the
+    /// launcher's own window and pane methods.
+    fn rust_served_methods() -> std::collections::HashSet<String> {
+        let quoted = regex::Regex::new(r#""(\w+)""#).unwrap();
+        let block = |text: &str, start: &str| -> Vec<String> {
+            let from = text.find(start).unwrap_or_else(|| panic!("no {start}"));
+            let body = &text[from..from + text[from..].find("];").unwrap()];
+            quoted.captures_iter(body).map(|c| c[1].to_string()).collect()
+        };
+        let mut served: std::collections::HashSet<String> = api::methods().keys().map(|n| n.to_string()).collect();
+        served.extend(include_str!("../../server/src/rust_methods.txt").split_whitespace().map(str::to_string));
+        let port = regex::Regex::new(r#""/__panel_api/(\w+)""#).unwrap();
+        served.extend(port.captures_iter(include_str!("../../server/src/lib.rs")).map(|c| c[1].to_string()));
+        served.extend(block(include_str!("../../shim/src/lib.rs"), "pub const WINDOW_NAMES"));
+        served.extend(block(include_str!("../../../app/src/browser_pane.rs"), "pub(super) const METHODS"));
+        served.extend(block(include_str!("../../../app/src/capture.rs"), "pub(super) const METHODS"));
+        served
+    }
+
+    #[test]
+    fn every_panel_method_is_served_by_rust_or_on_the_still_python_list() {
+        let contract: serde_json::Map<String, Value> = serde_json::from_str(include_str!("../../../../ducky_app/frontend/ui_web/api_contract.json")).unwrap();
+        assert!(contract.len() > 500, "found only {} panel methods", contract.len());
+        let served = rust_served_methods();
+        let mut unported: Vec<&str> = contract.keys().map(String::as_str).filter(|n| !served.contains(*n) && !STILL_PYTHON_METHODS.contains(n)).collect();
+        unported.sort_unstable();
+        assert!(unported.is_empty(), "{} of {} panel methods only Python serves; port them or add to STILL_PYTHON_METHODS: {unported:?}", unported.len(), contract.len());
+        let stale: Vec<&str> = STILL_PYTHON_METHODS.iter().copied().filter(|n| served.contains(*n) || !contract.contains_key(*n)).collect();
+        assert!(stale.is_empty(), "served by Rust or gone, take off STILL_PYTHON_METHODS: {stale:?}");
     }
 
     #[test]
