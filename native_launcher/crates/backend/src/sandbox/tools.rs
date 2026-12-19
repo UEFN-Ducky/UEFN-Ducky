@@ -158,7 +158,7 @@ impl agent_reads::Feed for InventoryFeed {
             .into_iter()
             .flat_map(|snap| {
                 let seen = snap.last_seen_ms.unwrap_or(0);
-                snap.rows.into_iter().map(move |r| {
+                snap.rows.into_iter().filter(|r| !super::rows::ducky_own(r)).map(move |r| {
                     // A service's health check as podman's status read it (`rows`: healthy,
                     // unhealthy, starting); none when it has no check.
                     let health = serde_json::from_str::<Value>(&r.detail).ok().and_then(|d| d["health"].as_str().map(String::from)).unwrap_or_default();
@@ -1803,6 +1803,53 @@ mod tests {
         assert!(!out.to_string().contains("their/db"));
         assert_eq!(super::agent_reads::inspect_service(&feed, &me, "their/db")["code"], "not_found");
         assert_eq!(probe.0.load(Ordering::SeqCst), 1, "reading the feed never probes");
+    }
+
+    #[test]
+    fn the_walls_box_coming_up_never_makes_a_preview_stale() {
+        use crate::sandbox::inventory::{Inventory, Probe, Row};
+        use crate::sandbox::vm::EngineState;
+        use std::sync::{Arc, Mutex};
+        struct Listing(Mutex<Vec<Row>>);
+        impl Probe for Listing {
+            fn state(&self) -> EngineState {
+                EngineState::Ready
+            }
+            fn list(&self, _kind: &str) -> Result<Vec<Row>, String> {
+                Ok(self.0.lock().unwrap().clone())
+            }
+        }
+        let row = |id: &str, name: &str, detail: serde_json::Value| Row { id: id.into(), kind: "service".into(), name: name.into(), owner_chat: "chat-a".into(), state: "running".into(), detail: detail.to_string() };
+        let listing = Arc::new(Listing(Mutex::new(vec![row("w", "shop-web-1", json!({"project": "shop"}))])));
+        let inv = Inventory::new(listing.clone(), &["service"], Arc::new(|| 1_000u64));
+        inv.refresh("service");
+        let feed = super::InventoryFeed(inv.clone());
+        let me = super::agent_reads::Caller { chat: "chat-a".into(), project: "P".into() };
+        let held = super::agent_actions::Previews::default();
+        let first = super::agent_actions::preview(&feed, &me, &held, "shop", "", &["work/compose.yaml".to_string()], 1_000);
+        let revision = first["revision"].as_str().unwrap_or_else(|| panic!("{first}")).to_string();
+        // The chat's box comes up (its first command in macOS's VM) and a pod's infra too, in
+        // a listing that orders the rows differently.
+        listing.0.lock().unwrap().insert(0, row("b", "ducky-chat-a", json!({"box": true})));
+        listing.0.lock().unwrap().push(row("i", "blog-pod-infra", json!({"infra": true})));
+        inv.refresh("service");
+        assert!(super::agent_actions::preflight(&feed, &me, &held, &revision, "create", 1_001).is_ok(), "Ducky's own containers are no neighbours");
+        let listed = super::agent_reads::inventory(&feed, &me, "all", "").to_string();
+        assert!(!listed.contains("ducky-chat-a") && !listed.contains("blog-pod-infra"), "{listed}");
+        // A real neighbour still does.
+        listing.0.lock().unwrap().push(row("x", "api", json!({})));
+        inv.refresh("service");
+        assert_eq!(super::agent_actions::preflight(&feed, &me, &held, &revision, "create", 1_002).unwrap_err()["code"], "preview_stale");
+    }
+
+    #[test]
+    fn the_tabs_rows_never_show_the_walls_box() {
+        use crate::sandbox::inventory::Row;
+        let row = |detail: serde_json::Value| Row { id: "b".into(), kind: "service".into(), name: "ducky-chat-a".into(), owner_chat: "chat-a".into(), state: "running".into(), detail: detail.to_string() };
+        assert!(crate::sandbox::rows::ducky_own(&row(json!({"box": true}))));
+        assert!(crate::sandbox::rows::ducky_own(&row(json!({"infra": true}))));
+        assert!(!crate::sandbox::rows::ducky_own(&row(json!({"box": false, "infra": false}))));
+        assert!(!crate::sandbox::rows::ducky_own(&Row { detail: String::new(), ..row(json!({})) }), "a row with no detail is a service");
     }
 
     #[test]

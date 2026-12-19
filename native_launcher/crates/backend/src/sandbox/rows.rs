@@ -116,7 +116,7 @@ pub fn rows_with(inv: Option<&Inventory>, native: Vec<Snapshot>, cursor: &str, l
     snaps.extend(native.into_iter().filter(|s| every || s.kind == kind));
     let limit = if limit == 0 { DEFAULT_LIMIT } else { limit.min(MAX_LIMIT) };
 
-    let mut all: Vec<(&Snapshot, &Row)> = snaps.iter().flat_map(|s| s.rows.iter().map(move |r| (s, r))).filter(|(_, r)| !is_infra(r)).collect();
+    let mut all: Vec<(&Snapshot, &Row)> = snaps.iter().flat_map(|s| s.rows.iter().map(move |r| (s, r))).filter(|(_, r)| !ducky_own(r)).collect();
     all.sort_by(|a, b| a.1.id.cmp(&b.1.id));
     let page: Vec<_> = all.iter().filter(|(_, r)| cursor.is_empty() || r.id.as_str() > cursor).take(limit + 1).collect();
     let more = page.len() > limit;
@@ -303,9 +303,12 @@ pub fn with_pod_owners(rows: Vec<Row>, owners: &[(String, String)]) -> Vec<Row> 
         .collect()
 }
 
-/// A pod's infra container: Podman's own placeholder, never a row of the tab.
-fn is_infra(row: &Row) -> bool {
-    serde_json::from_str::<Value>(&row.detail).is_ok_and(|d| d["infra"] == true)
+/// Ducky's or Podman's own container, never a row of the tab nor a service an agent sees: a
+/// pod's infra placeholder, or a sandbox's walls box (`ducky-<chat>`, the `sandbox` row
+/// stands for it). Counted as a service, the box that comes up with a chat's first command
+/// in macOS's VM moved every preview's neighbours: each stack start answered `preview_stale`.
+pub fn ducky_own(row: &Row) -> bool {
+    serde_json::from_str::<Value>(&row.detail).is_ok_and(|d| d["infra"] == true || d["box"] == true)
 }
 
 struct Part {
@@ -559,6 +562,7 @@ mod tests {
         let listed = rows_with(Some(&inv), Vec::new(), "", 100, "");
         let ids: Vec<&str> = listed["items"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
         assert!(!ids.contains(&"c0") && ids.contains(&"c1"), "the pod's container, never its infra: {ids:?}");
+        assert!(!ids.contains(&"e1"), "the sandbox row stands for its box: {ids:?}");
     }
 
     #[test]
