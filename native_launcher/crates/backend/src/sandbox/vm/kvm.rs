@@ -268,6 +268,23 @@ mod tests {
         // A container, in the VM.
         let out = vm.podman().command(&["run", "--rm", "docker.io/library/alpine:3.20", "echo", "in-the-vm"]).output().unwrap();
         assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("in-the-vm"), "{out:?}");
+        // Registry pulls through Ducky's runner: the auth file's bytes reach the guest over stdin.
+        // A made-up login reaches Docker Hub and is turned down there (not "file not accessible").
+        {
+            use crate::sandbox::registry::{Client as _, PodmanClient, PullError, Reference, Secret};
+            let client = PodmanClient::new(data.join("auth"), crate::sandbox::registry::podman_runner(), Box::new(|| true));
+            let r = Reference::parse("docker.io/library/busybox:1.36");
+            let public = client.manifest(&r, "linux/amd64", None).unwrap_or_else(|e| panic!("public pull: {e:?}"));
+            eprintln!("public pull: {} {}", public.digest, public.platform);
+            let login = client.manifest(&r, "linux/amd64", Some(&Secret::new("ducky-test:not-a-real-token")));
+            assert!(matches!(login, Ok(_) | Err(PullError::Denied)), "pull with a login: {login:?}");
+            eprintln!("pull with a login: {login:?}");
+            let left = limactl.command(&["shell", &machine, "sh", "-c", "ls -A \"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}\""]).output().unwrap();
+            let left = String::from_utf8_lossy(&left.stdout);
+            assert!(!left.contains("ducky-file-"), "a guest copy is left: {left}");
+            assert_eq!(std::fs::read_dir(data.join("auth")).map(|d| d.count()).unwrap_or(0), 0, "a PC copy is left");
+            eprintln!("guest runtime folder after the pulls: {}", left.split_whitespace().collect::<Vec<_>>().join(" "));
+        }
         // A server on every address of the PC: neither the guest nor a container reaches it.
         let server = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
         let port = server.local_addr().unwrap().port();

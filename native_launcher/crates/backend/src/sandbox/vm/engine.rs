@@ -183,6 +183,40 @@ pub fn podman(os: Os, paths: &Paths, machine: &str) -> EngineCmd {
     }
 }
 
+/// What stands for the guest's copy of a PC file in [`podman_with_host_file`]'s arguments.
+const GUEST_FILE: &str = "@DUCKY_GUEST_FILE@";
+
+/// The guest side of [`podman_with_host_file`]: copies stdin into a private file in the guest
+/// user's runtime folder (a tmpfs, 0600, the user rootless Podman runs as), runs Podman with
+/// that path in place of [`GUEST_FILE`], and removes the file when the call ends, failed or
+/// killed. A file a dropped ssh left behind is swept by the next call after an hour.
+const GUEST_FILE_SCRIPT: &str = r#"d="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+find "$d" -maxdepth 1 -name 'ducky-file-*' -mmin +60 -delete 2>/dev/null
+umask 077
+f=$(mktemp "$d/ducky-file-XXXXXX") || exit 125
+trap 'rm -f "$f"' EXIT
+trap 'exit 129' HUP INT TERM
+cat > "$f" || exit 125
+for a; do shift; [ "$a" = @DUCKY_GUEST_FILE@ ] && a="$f"; set -- "$@" "$a"; done
+podman "$@""#;
+
+/// A Podman call on `os` whose `flag` names a file on the PC: `(cmd, args, stdin)`. Linux's
+/// Podman runs in the Lima guest, whose one mount is the sandboxes folder (where a sandbox
+/// could read it), so the file's bytes go in over `limactl shell`'s stdin to
+/// [`GUEST_FILE_SCRIPT`]: no mount, and never argv, env or a log. Windows' remote client reads
+/// the PC's file itself, and macOS keeps its file under the mount (`registry::auth_dir`).
+#[allow(clippy::disallowed_methods)] // one small file, read whole
+pub fn podman_with_host_file(os: Os, paths: &Paths, machine: &str, args: &[String], flag: &str) -> std::io::Result<(EngineCmd, Vec<String>, Option<Vec<u8>>)> {
+    let mut cmd = podman(os, paths, machine);
+    let at = args.iter().position(|a| a == flag).map(|i| i + 1).filter(|&i| i < args.len() && os == Os::Linux);
+    let Some(at) = at else { return Ok((cmd, args.to_vec(), None)) };
+    let bytes = std::fs::read(&args[at])?;
+    cmd.first_args.pop(); // "podman": the script calls it
+    let mut out: Vec<String> = ["sh", "-c", GUEST_FILE_SCRIPT, "ducky"].map(String::from).to_vec();
+    out.extend(args.iter().enumerate().map(|(i, a)| if i == at { GUEST_FILE.to_string() } else { a.clone() }));
+    Ok((cmd, out, Some(bytes)))
+}
+
 fn lima_env(paths: &Paths) -> Vec<(String, String)> {
     vec![("LIMA_HOME".into(), path_str(&paths.lima_home))]
 }
@@ -1607,6 +1641,62 @@ pub(crate) mod tests {
 
     fn paths() -> Paths {
         Paths { tools_root: PathBuf::from("/d/tools/sandbox"), app_data: PathBuf::from("/d/data"), lima_home: PathBuf::from("/u/.ducky-lima") }
+    }
+
+    #[test]
+    fn a_linux_pc_file_goes_into_the_guest_over_stdin_never_argv() {
+        let dir = std::env::temp_dir().join(format!("ducky-guest-file-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = dir.join("auth.json");
+        std::fs::write(&host, "{\"auths\":{\"r\":{\"auth\":\"c2VjcmV0\"}}}").unwrap();
+        let args: Vec<String> = ["pull", "--authfile", &host.to_string_lossy(), "busybox"].map(String::from).to_vec();
+        let (cmd, out, stdin) = podman_with_host_file(Os::Linux, &paths(), "ducky-x", &args, "--authfile").unwrap();
+        assert_eq!(cmd.first_args, ["shell", "ducky-x"], "limactl shell runs the script, not podman");
+        assert_eq!(&out[..4], ["sh", "-c", GUEST_FILE_SCRIPT, "ducky"]);
+        assert_eq!(&out[4..], ["pull", "--authfile", GUEST_FILE, "busybox"]);
+        assert!(!out.iter().any(|a| a.contains(&*host.to_string_lossy()) || a.contains("c2VjcmV0")), "{out:?}");
+        assert_eq!(stdin.unwrap(), std::fs::read(&host).unwrap());
+        assert!(GUEST_FILE_SCRIPT.contains(&format!("= {GUEST_FILE} ]")));
+        // Windows' remote client and macOS (its file sits under the Lima mount): unchanged.
+        for os in [Os::Windows, Os::MacOs] {
+            let (cmd, out, stdin) = podman_with_host_file(os, &paths(), "ducky-x", &args, "--authfile").unwrap();
+            assert_eq!((cmd, out, stdin), (podman(os, &paths(), "ducky-x"), args.clone(), None), "{os:?}");
+        }
+        // A call that names no file (inspect) is plain podman on Linux too.
+        let plain: Vec<String> = ["image", "inspect", "busybox"].map(String::from).to_vec();
+        assert_eq!(podman_with_host_file(Os::Linux, &paths(), "ducky-x", &plain, "--authfile").unwrap().1, plain);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The guest script, run here with a fake `podman`: the file is there, private, while
+    /// Podman runs, carries the bytes from stdin, and is gone after success and failure.
+    #[cfg(unix)]
+    #[test]
+    fn the_guest_copy_is_private_while_podman_runs_and_gone_after_success_and_failure() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("ducky-guest-run-{}", crate::api::uuid4()));
+        let (bin, run) = (dir.join("bin"), dir.join("run"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&run).unwrap();
+        let fake = bin.join("podman");
+        let seen = dir.join("seen");
+        std::fs::write(&fake, format!("#!/bin/sh\nf=$2\nstat -c %a \"$f\" > '{0}'\ncat \"$f\" >> '{0}'\n[ \"$1\" = ok ]\n", seen.display())).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for (verb, succeeds) in [("ok", true), ("fail", false)] {
+            let mut child = std::process::Command::new("sh")
+                .args(["-c", GUEST_FILE_SCRIPT, "ducky", verb, GUEST_FILE])
+                .env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default()))
+                .env("XDG_RUNTIME_DIR", &run)
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(b"secret-bytes").unwrap();
+            assert_eq!(child.wait().unwrap().success(), succeeds, "{verb}: podman's own status");
+            assert_eq!(std::fs::read_to_string(&seen).unwrap(), "600\nsecret-bytes", "{verb}");
+            assert_eq!(std::fs::read_dir(&run).unwrap().count(), 0, "{verb}: the guest copy is removed");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

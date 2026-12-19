@@ -467,10 +467,11 @@ pub fn shared() -> &'static Registry {
 const AUTH_IN_SANDBOXES: &str = ".ducky-registry-auth";
 
 /// Where a pull's auth file is written: where the Podman that reads `--authfile` sees it, at
-/// the same path. Windows' Podman is a remote client that reads the file on the PC itself, and
-/// Linux runs the PC's own Podman: Ducky's app data. macOS runs Podman inside Lima (`limactl
-/// shell … podman`), whose only mount is the sandboxes folder, at its own path (`lima.yaml`):
-/// a file in app data was not there (`faccessat …/auth-…json: no such file`, every pull).
+/// the same path. Windows' Podman is a remote client that reads the file on the PC itself:
+/// Ducky's app data. Linux's Podman runs in its Lima guest, which gets the file's bytes over
+/// stdin for the call (`engine::podman_with_host_file`): app data too. macOS runs Podman inside
+/// Lima (`limactl shell … podman`), whose only mount is the sandboxes folder, at its own path
+/// (`lima.yaml`): a file in app data was not there (`faccessat …/auth-…json: no such file`).
 fn auth_dir(os: super::vm::engine::Os, app_data: &Path, sandboxes: &Path) -> PathBuf {
     match os {
         super::vm::engine::Os::MacOs => sandboxes.join(AUTH_IN_SANDBOXES),
@@ -699,14 +700,20 @@ fn engine_ready() -> bool {
 
 /// Ducky's Podman for this PC (`project_services::inspect_engine`'s command), with a deadline.
 // On macOS Podman runs inside Lima (`limactl shell`): the auth file sits where Lima mounts
-// ([`auth_dir`]).
-fn podman_runner() -> Runner {
+// ([`auth_dir`]). On Linux its bytes go into the guest over stdin.
+pub(crate) fn podman_runner() -> Runner {
     Box::new(|args: &[String], timeout: Duration| {
-        use std::io::Read as _;
+        use std::io::{Read as _, Write as _};
         use std::process::Stdio;
         let vm = super::vm::engine::global();
-        let cmd = super::vm::engine::podman(vm.os(), &super::vm::engine::Paths::this_ducky(), vm.machine());
-        let mut child = cmd.command(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+        let (cmd, args, file) = super::vm::engine::podman_with_host_file(vm.os(), &super::vm::engine::Paths::this_ducky(), vm.machine(), args, "--authfile")
+            .map_err(|e| format!("Ducky couldn't read the registry login file: {e}"))?;
+        let stdin = if file.is_some() { Stdio::piped() } else { Stdio::null() };
+        let mut child = cmd.command(&args).stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+        if let (Some(bytes), Some(mut pipe)) = (file, child.stdin.take()) {
+            // Closed when written: the guest's `cat` ends there.
+            std::thread::spawn(move || pipe.write_all(&bytes));
+        }
         let read = |mut pipe: Box<dyn std::io::Read + Send>| {
             std::thread::spawn(move || {
                 let mut text = String::new();
@@ -815,7 +822,8 @@ mod tests {
         let mac = auth_dir(Os::MacOs, data, &sandboxes);
         assert_eq!(mac, sandboxes.join(AUTH_IN_SANDBOXES));
         assert!(!AUTH_IN_SANDBOXES.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'), "a dot name no sandbox list matches");
-        // Windows (a remote client reading the file on the PC) and Linux (the PC's Podman): app data.
+        // Windows (a remote client reading the file on the PC) and Linux (its guest gets the
+        // bytes over stdin, `engine::podman_with_host_file`): app data.
         for os in [Os::Windows, Os::Linux] {
             assert_eq!(auth_dir(os, data, &sandboxes), data.join("sandbox").join("registry").join("auth"), "{os:?}");
         }
