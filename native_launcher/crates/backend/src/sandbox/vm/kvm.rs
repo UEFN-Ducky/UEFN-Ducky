@@ -252,7 +252,16 @@ mod tests {
         assert!(host_refusal().is_none(), "this PC can't run the VM: {:?}", host_refusal());
         let vm = super::super::vm();
         let started = std::time::Instant::now();
-        vm.set_up_blocking().unwrap_or_else(|e| panic!("set-up: {e}"));
+        // As the Sandbox tab does: asked again while the set-up says "try again shortly".
+        loop {
+            match vm.set_up_blocking() {
+                Ok(()) => break,
+                Err(super::super::VmError::Refused { fix, .. }) if fix == super::super::engine::TRY_AGAIN && started.elapsed() < std::time::Duration::from_secs(2700) => {
+                    std::thread::sleep(std::time::Duration::from_secs(10));
+                }
+                Err(e) => panic!("set-up after {:?}: {e}", started.elapsed()),
+            }
+        }
         eprintln!("set up in {:?}; status {}", started.elapsed(), super::super::status());
         let machine = vm.engine().machine().to_string();
         let limactl = super::super::engine::limactl(&super::super::engine::Paths::this_ducky());

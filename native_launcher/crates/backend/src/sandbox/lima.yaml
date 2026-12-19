@@ -16,7 +16,7 @@ mounts:
 - location: @SANDBOXES@
   writable: true
 networkOpts:
-  # The guest cannot reach the Mac's loopback services through host.lima.internal.
+  # The guest cannot reach the PC's loopback services through host.lima.internal.
   hostLoopback: false
 provision:
 - mode: system
@@ -31,9 +31,9 @@ provision:
       sleep 15
     done
     # host.lima.internal (192.168.5.2) is the PC's 127.0.0.1: closed again on every boot, in case
-    # hostLoopback above is ignored. On vz its port 53 stays open: Lima's DNS answers on the
-    # gateway itself (the guest's only nameserver), so closing it left the guest with no DNS. On
-    # qemu the nameserver is 192.168.5.3 and the gateway is closed whole.
+    # hostLoopback above is ignored (qemu has no such switch). On vz its port 53 stays open: Lima's
+    # DNS answers on the gateway itself (the guest's only nameserver), so closing it left the guest
+    # with no DNS.
     # This is the floor: once the VM is up, vm/macos.rs block_host also rejects the PC's own
     # addresses (chain DUCKY-HOST). Each ACCEPT is inserted after its REJECT, so it comes first.
     for chain in OUTPUT FORWARD; do
@@ -42,6 +42,13 @@ provision:
         for proto in udp tcp; do
           iptables -C $chain -d 192.168.5.2 -p $proto --dport 53 -j ACCEPT 2>/dev/null || iptables -I $chain 1 -d 192.168.5.2 -p $proto --dport 53 -j ACCEPT
         done
+      fi
+      # qemu's user network brings the host's SSH (Lima's own control) in from the gateway: only
+      # replies pass. Lima rewrites DNS to 192.168.5.3:53 onto a port of the gateway (its host
+      # resolver, seen live on Lima 2.3.1): only that DNS passes. A new connection to the PC stays refused.
+      if [ "@VMTYPE@" = qemu ]; then
+        iptables -C $chain -d 192.168.5.2 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || iptables -I $chain 1 -d 192.168.5.2 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+        iptables -C $chain -d 192.168.5.2 -m conntrack --ctorigdst 192.168.5.3 --ctorigdstport 53 -j ACCEPT 2>/dev/null || iptables -I $chain 1 -d 192.168.5.2 -m conntrack --ctorigdst 192.168.5.3 --ctorigdstport 53 -j ACCEPT
       fi
     done
     # Pulls resolve short names on docker.io only, never through a registry the person set up.

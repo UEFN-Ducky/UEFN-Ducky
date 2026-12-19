@@ -190,11 +190,16 @@ pub fn render(sandboxes: &Path, cpu_override: Option<&str>) -> String {
     render_as(vm_type(), sandboxes, cpu_override)
 }
 
+/// The template's `networkOpts` block: Lima takes `hostLoopback` for `vz` only ("not supported
+/// for vmType: qemu", seen live on Lima 2.3.1); on QEMU the guest firewall closes the gateway.
+const HOST_LOOPBACK: &str = "networkOpts:\n  # The guest cannot reach the PC's loopback services through host.lima.internal.\n  hostLoopback: false\n";
+
 /// [`TEMPLATE`] for `vm_type`, with the sandboxes folder as its one mount.
 pub fn render_as(vm_type: &str, sandboxes: &Path, cpu_override: Option<&str>) -> String {
     // A JSON string is a valid YAML double-quoted scalar: spaces and quotes stay safe.
     let location = Value::String(sandboxes.to_string_lossy().into_owned()).to_string();
-    TEMPLATE.replace("@SANDBOXES@", &location).replace("@CPUS@", &cpus(cpu_override).to_string()).replace("@VMTYPE@", vm_type)
+    let text = TEMPLATE.replace("@SANDBOXES@", &location).replace("@CPUS@", &cpus(cpu_override).to_string()).replace("@VMTYPE@", vm_type);
+    if vm_type == VZ { text } else { text.replace(HOST_LOOPBACK, "") }
 }
 
 /// Start (first time: download Lima, then create) Ducky's Lima VM `name`. macOS and Linux
@@ -215,14 +220,18 @@ pub async fn setup_lima(name: &str) -> Value {
     let folder = lima_folder_in(&tools);
     let (yaml, existing) = (home.join(format!("{name}.yaml")), home.join(name).join("lima.yaml"));
     let text = render(&paths::root(), std::env::var(CPU_OVERRIDE_ENV).ok().as_deref());
-    let (at, quarantined) = (yaml.clone(), folder.clone());
+    let (at, quarantined, sandboxes) = (yaml.clone(), folder.clone(), paths::root());
     #[allow(clippy::disallowed_methods)] // a blocking thread
     let prepared = tokio::task::spawn_blocking(move || {
         // Gatekeeper only asks about quarantined files; Ducky's own download has none, but clear it if present.
         if cfg!(target_os = "macos") {
             let _ = std::process::Command::new("/usr/bin/xattr").args(["-dr", "com.apple.quarantine"]).arg(&quarantined).stdin(Stdio::null()).output();
         }
-        std::fs::create_dir_all(at.parent().unwrap_or(Path::new("."))).and_then(|()| std::fs::write(&at, text)).map(|()| existing.is_file())
+        // The one mount must exist before `limactl start` (Lima warns, and the guest sees nothing).
+        std::fs::create_dir_all(&sandboxes)
+            .and_then(|()| std::fs::create_dir_all(at.parent().unwrap_or(Path::new("."))))
+            .and_then(|()| std::fs::write(&at, text))
+            .map(|()| existing.is_file())
     })
     .await
     .map_err(|error| error.to_string())
@@ -293,9 +302,9 @@ fn merge(into: &mut Value, from: Value) {
 
 /// `host.lima.internal`: Lima's user network maps it to the PC's 127.0.0.1. With `vmType: vz`
 /// it is also the guest's only nameserver (Lima's `cidata`: `SlirpDNS = GatewayIP` for VZ), so
-/// its port 53 stays open ([`DNS_PORT`]) and everything else to it is rejected. With QEMU the
-/// nameserver is [`GUEST_DNS`] and the gateway is closed whole: its port 53 would be the PC's
-/// own loopback DNS.
+/// its port 53 stays open ([`DNS_PORT`]) and everything else to it is rejected. A QEMU guest's
+/// nameserver is [`GUEST_DNS`], which Lima rewrites (DNAT) onto a random port of the gateway
+/// (its host resolver): that, and no other port, passes (`--ctorigdst`).
 pub const HOST_GATEWAY: &str = "192.168.5.2";
 /// Lima's DNS inside a QEMU guest: never blocked.
 pub const GUEST_DNS: &str = "192.168.5.3";
@@ -323,8 +332,9 @@ pub fn host_block_rules(addresses: &[std::net::IpAddr]) -> String {
 
 /// Root shell script for the guest: [`HOST_CHAIN`] (IPv4 and IPv6) is created once, hooked
 /// first into OUTPUT and FORWARD once, then flushed and refilled with REJECTs for the gateway
-/// and each of the PC's own addresses, so a changed list replaces the old one. Only a `vz`
-/// guest keeps the gateway's DNS open. Every rule is read back (`-C`) at the end: with
+/// and each of the PC's own addresses, so a changed list replaces the old one. A `vz` guest
+/// keeps the gateway's port 53 open; a QEMU guest passes only replies to Lima's own SSH and
+/// the DNS Lima rewrites from [`GUEST_DNS`] onto the gateway (seen live, Lima 2.3.1). Every rule is read back (`-C`) at the end: with
 /// `set -e` a rule that isn't there fails the script, so `host_blocked` is never true on a
 /// guest the rules did not reach.
 pub fn host_block_rules_for(vm_type: &str, addresses: &[std::net::IpAddr]) -> String {
@@ -342,6 +352,12 @@ pub fn host_block_rules_for(vm_type: &str, addresses: &[std::net::IpAddr]) -> St
         for proto in ["udp", "tcp"] {
             lines.push(format!("iptables -A {HOST_CHAIN} -d {HOST_GATEWAY} -p {proto} --dport {DNS_PORT} -j RETURN"));
         }
+    } else {
+        // QEMU's user network brings Lima's own SSH in from the gateway: its replies pass
+        // (without them the VM never comes up). Lima rewrites the guest's DNS to GUEST_DNS:53
+        // onto a port of the gateway: only that DNS passes. A new connection is refused.
+        lines.push(format!("iptables -A {HOST_CHAIN} -d {HOST_GATEWAY} -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN"));
+        lines.push(format!("iptables -A {HOST_CHAIN} -d {HOST_GATEWAY} -m conntrack --ctorigdst {GUEST_DNS} --ctorigdstport {DNS_PORT} -j RETURN"));
     }
     let mut rejects = vec![("iptables", HOST_GATEWAY.to_string())];
     for ip in blockable(addresses) {
@@ -529,10 +545,13 @@ mod tests {
         assert!(text.contains("\nvmType: qemu\n") && !text.contains("vmType: vz") && !text.contains('@'), "{text}");
         let mounts: Vec<&str> = text.lines().filter(|line| line.trim_start().starts_with("- location:")).collect();
         assert_eq!(mounts, ["- location: \"/home/a b/.local/share/UEFN-Ducky/sandboxes\""]);
-        assert!(text.contains("  hostLoopback: false\n"));
+        // Lima refuses `hostLoopback` on QEMU: the block is the vz guest's only.
+        assert!(!text.contains("networkOpts:") && !text.contains("hostLoopback: false"), "{text}");
         // The rest of the template is shared: one file for both.
         let vz = render_as(VZ, Path::new("/s"), None);
-        assert_eq!(render_as(QEMU, Path::new("/s"), None).replace("vmType: qemu", "vmType: vz").replace("[ \"qemu\" = vz ]", "[ \"vz\" = vz ]"), vz);
+        assert!(vz.contains(HOST_LOOPBACK));
+        let as_vz = render_as(QEMU, Path::new("/s"), None).replace("vmType: qemu", "vmType: vz").replace("[ \"qemu\" = vz ]", "[ \"vz\" = vz ]").replace("[ \"qemu\" = qemu ]", "[ \"vz\" = qemu ]");
+        assert_eq!(as_vz, vz.replace(HOST_LOOPBACK, ""));
     }
 
     #[test]
@@ -556,15 +575,23 @@ mod tests {
         assert!(text.find(accept).is_some_and(|at| at > text.find(reject).unwrap()), "{text}");
         assert!(text.contains("for chain in OUTPUT FORWARD; do") && text.contains("for proto in udp tcp; do"));
         assert!(text.contains("  hostLoopback: false\n"));
-        // The DNS hole is the vz guest's only: on QEMU the gateway's port 53 is the PC's own.
-        assert!(text.contains("if [ \"vz\" = vz ]; then"));
-        assert!(render_as(QEMU, Path::new("/s"), None).contains("if [ \"qemu\" = vz ]; then"));
+        // The port-53 hole is vz's; replies to Lima's SSH and its rewritten DNS are QEMU's.
+        assert!(text.contains("if [ \"vz\" = vz ]; then") && text.contains("if [ \"vz\" = qemu ]; then"));
+        let qemu = render_as(QEMU, Path::new("/s"), None);
+        assert!(qemu.contains("if [ \"qemu\" = vz ]; then") && qemu.contains("--ctorigdst 192.168.5.3 --ctorigdstport 53 -j ACCEPT"));
     }
 
     #[test]
     fn a_qemu_guest_closes_the_gateway_whole_and_every_rule_is_read_back() {
         let script = host_block_rules_for(QEMU, &ips(&["192.168.1.20", "2001:db8::20"]));
-        assert!(!script.contains("--dport 53"), "no DNS hole on QEMU: {script}");
+        assert!(!script.contains("--dport 53"), "no port hole on QEMU: {script}");
+        let dns = "iptables -A DUCKY-HOST -d 192.168.5.2 -m conntrack --ctorigdst 192.168.5.3 --ctorigdstport 53 -j RETURN";
+        assert!(script.find(dns).is_some_and(|at| at < script.find("iptables -A DUCKY-HOST -d 192.168.5.2 -j REJECT").unwrap()), "Lima's rewritten DNS passes: {script}");
+        // Replies to the host's own SSH pass, above the gateway's REJECT; vz has no such line.
+        let replies = "iptables -A DUCKY-HOST -d 192.168.5.2 -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN";
+        assert!(script.find(replies).is_some_and(|at| at < script.find("iptables -A DUCKY-HOST -d 192.168.5.2 -j REJECT").unwrap()), "{script}");
+        assert!(!host_block_rules(&[]).contains("conntrack"));
+        assert!(render_as(QEMU, Path::new("/s"), None).contains("if [ \"qemu\" = qemu ]; then"));
         for rule in ["iptables -A DUCKY-HOST -d 192.168.5.2 -j REJECT", "iptables -A DUCKY-HOST -d 192.168.1.20 -j REJECT", "ip6tables -A DUCKY-HOST -d 2001:db8::20 -j REJECT"] {
             assert!(script.contains(rule), "{rule}\n{script}");
             // Each rule is checked after every add: a missing one fails the script (set -e).
