@@ -1531,11 +1531,12 @@ impl Store for Live {
             self.chat = Chat::open(self.backend.port, &self.chat.conv)?;
             allow_everything(self.backend.port, &app_data(&self.root), &self.chat.conv)?;
             self.work = open_sandbox(&self.chat)?;
-            // A first set-up answers `setting_up` until it is done: asked again, bounded.
+            // A first set-up answers `setting_up` (or outlasts the panel route's 30 s: 504) until
+            // it is done: asked again, bounded.
             let deadline = Instant::now() + UP;
             loop {
                 match self.panel("sandbox_vm_start", json!({})) {
-                    Err(why) if why.contains("(setting_up)") && Instant::now() < deadline => std::thread::sleep(Duration::from_secs(10)),
+                    Err(why) if (why.contains("(setting_up)") || why.contains("HTTP 504")) && Instant::now() < deadline => std::thread::sleep(Duration::from_secs(10)),
                     started => {
                         started?;
                         break;
