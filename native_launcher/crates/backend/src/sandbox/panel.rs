@@ -2257,9 +2257,11 @@ fn find_volume<'a>(vols: &'a [Volume], id: &str) -> Result<&'a Volume, Value> {
     vols.iter().find(|v| v.engine == id).ok_or_else(|| refusal("not_found", format!("No volume '{id}' in the Sandbox tab."), None))
 }
 
-/// `sandbox_backup(row_id)`: `preflight` (writers must be stopped) then `export_volume` into
-/// the owner's backups folder, then `verify`. The owner is the volume's own, from the store.
-fn backup_answer(io: &dyn VolumeIo, vols: &[Volume], volume_id: &str, dir_of: &dyn Fn(&str) -> PathBuf, free_bytes: u64, forbidden: &[PathBuf], now: u64) -> Value {
+/// `sandbox_backup(row_id, label)`: `preflight` (writers must be stopped) then `export_volume`
+/// into the owner's backups folder, then `verify`. The owner is the volume's own, from the
+/// store. `protected` (the label `protected`) is written into the manifest.
+#[allow(clippy::too_many_arguments)]
+fn backup_answer(io: &dyn VolumeIo, vols: &[Volume], volume_id: &str, protected: bool, dir_of: &dyn Fn(&str) -> PathBuf, free_bytes: u64, forbidden: &[PathBuf], now: u64) -> Value {
     use backup::{Consistency, Limits, Source};
     let v = match find_volume(vols, volume_id) {
         Ok(v) => v,
@@ -2269,7 +2271,10 @@ fn backup_answer(io: &dyn VolumeIo, vols: &[Volume], volume_id: &str, dir_of: &d
     let source = Source { chat: v.key.chat.clone(), project: v.key.project.clone(), name: v.key.name.clone(), engine: v.engine.clone() };
     let dir = dir_of(&v.key.chat);
     let made = backup::preflight(io, &source, v.size.unwrap_or(0), free_bytes, &dir, forbidden, Consistency::WritersStopped)
-        .and_then(|pf| backup::export_volume(io, &pf, &id, now, &Limits::default(), &mut |_| {}, &std::sync::atomic::AtomicBool::new(false)))
+        .and_then(|mut pf| {
+            pf.protected = protected;
+            backup::export_volume(io, &pf, &id, now, &Limits::default(), &mut |_| {}, &std::sync::atomic::AtomicBool::new(false))
+        })
         .and_then(|made| backup::verify(&made.manifest_path, &Limits::default()))
         .map(|made| json!({"integrity": "pass", "backup": made.summary()}));
     settled(&id, "backup", now, made)
@@ -2289,7 +2294,8 @@ fn backups_answer(vols: &[Volume], volume_id: &str, cursor: &str, dir_of: &dyn F
         .iter()
         .map(|(path, m)| {
             let check = backup::verify(path, &backup::Limits::default());
-            json!({"id": backup_id(m), "row_id": volume_id, "created": m.created, "size_mb": m.archive_bytes / (1024 * 1024), "label": null, "verified": check.is_ok(), "error": check.err()})
+            let label = if m.protected { json!("protected") } else { Value::Null };
+            json!({"id": backup_id(m), "row_id": volume_id, "created": m.created, "size_mb": m.archive_bytes / (1024 * 1024), "label": label, "protected": m.protected, "verified": check.is_ok(), "error": check.err()})
         })
         .collect();
     json!({"ok": true, "items": items, "next_cursor": (to < all.len()).then(|| to.to_string())})
@@ -2387,7 +2393,9 @@ fn backups_live(name: &str, args: &Fields, inv: Option<&Inventory>) -> Value {
             let row = pick(args, "row_id");
             let chat = vols.iter().find(|v| v.engine == row).map_or(first.clone(), |v| v.key.chat.clone());
             let dir = backups_dir(&chat);
-            return backup_answer(&io, &vols, &row, &backups_dir, image_archive::disk_free(&dir), &[paths::root()], now);
+            // The page's one word for it (the tab sends none): a protected backup.
+            let protected = pick(args, "label").trim().eq_ignore_ascii_case("protected");
+            return backup_answer(&io, &vols, &row, protected, &backups_dir, image_archive::disk_free(&dir), &[paths::root()], now);
         }
         restore_answer(&io, ctx.volumes, &vols, args, volumes_generation(&vols), &backups_dir, now)
     });
@@ -4062,13 +4070,21 @@ mod tests {
         let base = scratch("backups");
         let dir_of = |chat: &str| base.join(chat);
         let vols = store.list("chat-a");
-        let made = backup_answer(&io, &vols, &engine, &dir_of, u64::MAX, &[], 100);
+        let made = backup_answer(&io, &vols, &engine, false, &dir_of, u64::MAX, &[], 100);
         assert_eq!(made["job"]["state"], "done", "{made}");
         assert_eq!(made["job"]["integrity"], "pass");
         let listed = backups_answer(&vols, &engine, "", &dir_of);
         assert_eq!(listed["items"].as_array().map(Vec::len), Some(1), "{listed}");
         assert_eq!(listed["items"][0]["verified"], true);
-        assert_eq!(listed["items"][0]["id"], made["job"]["id"]);
+        assert_eq!((&listed["items"][0]["protected"], &listed["items"][0]["label"]), (&json!(false), &Value::Null));
+        // A protected one: its manifest says so, the list says so, and it still verifies.
+        let kept = backup_answer(&io, &vols, &engine, true, &dir_of, u64::MAX, &[], 101);
+        let manifest: Value = serde_json::from_slice(&std::fs::read(kept["job"]["backup"]["manifest"].as_str().unwrap()).unwrap()).unwrap();
+        assert_eq!(manifest["protected"], true, "{manifest}");
+        let listed = backups_answer(&vols, &engine, "", &dir_of);
+        assert_eq!((&listed["items"][0]["protected"], &listed["items"][0]["label"], &listed["items"][0]["verified"]), (&json!(true), &json!("protected"), &json!(true)), "newest first: {listed}");
+        assert_eq!(listed["items"][1]["protected"], false);
+        assert_eq!((&listed["items"][0]["id"], &listed["items"][1]["id"]), (&kept["job"]["id"], &made["job"]["id"]));
         assert!(include_str!("panel.rs").contains(&["backup::export_volume(io, &pf, ", "&id"].concat()));
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -4194,7 +4210,7 @@ mod tests {
         let (store, io, engine) = shop_db();
         let base = scratch("backup-jobs");
         let dir_of = |chat: &str| base.join(chat);
-        let made = backup_answer(&io, &store.list("chat-a"), &engine, &dir_of, u64::MAX, &[], 100);
+        let made = backup_answer(&io, &store.list("chat-a"), &engine, false, &dir_of, u64::MAX, &[], 100);
         let id = made["job"]["id"].as_str().unwrap().to_string();
         for asking in [vec![], vec![("chat_id", json!("chat-a"))]] {
             let mut args: Vec<(&str, Value)> = asking.clone();
@@ -4215,7 +4231,7 @@ mod tests {
         let base = scratch("restore");
         let dir_of = |chat: &str| base.join(chat);
         let vols = store.list("chat-a");
-        let made = backup_answer(&io, &vols, &engine, &dir_of, u64::MAX, &[], 100);
+        let made = backup_answer(&io, &vols, &engine, false, &dir_of, u64::MAX, &[], 100);
         let id = made["job"]["id"].as_str().unwrap().to_string();
         let current = volumes_generation(&vols);
         let stale = restore_answer(&io, &store, &vols, &fields(&[("backup_id", json!(id)), ("target_project", json!("shop")), ("generation", json!(current + 1))]), current, &dir_of, 101);
@@ -4236,7 +4252,7 @@ mod tests {
         let base = scratch(tag);
         let dir_of = |chat: &str| base.join(chat);
         let vols = store.list("chat-a");
-        let made = backup_answer(&io, &vols, &engine, &dir_of, u64::MAX, &[], 100);
+        let made = backup_answer(&io, &vols, &engine, false, &dir_of, u64::MAX, &[], 100);
         let id = made["job"]["id"].as_str().unwrap().to_string();
         let current = volumes_generation(&vols);
         let out = restore_answer(&io, &store, &vols, &fields(&[("backup_id", json!(id)), ("target_project", json!("shop")), ("generation", json!(current))]), current, &dir_of, 101);
@@ -4297,7 +4313,7 @@ mod tests {
         let (store, io, engine) = shop_db();
         let base = scratch("cutover");
         let dir_of = |chat: &str| base.join(chat);
-        let made = backup_answer(&io, &store.list("chat-a"), &engine, &dir_of, u64::MAX, &[], 100);
+        let made = backup_answer(&io, &store.list("chat-a"), &engine, false, &dir_of, u64::MAX, &[], 100);
         let id = made["job"]["id"].as_str().unwrap().to_string();
         let vols = store.list("chat-a");
         let current = volumes_generation(&vols);

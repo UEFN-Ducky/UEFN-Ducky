@@ -83,6 +83,8 @@ pub struct Preflight {
     pub destination: PathBuf,
     pub consistency: Consistency,
     pub blockers: Vec<String>,
+    /// The person asked for a protected backup: its manifest says so ([`Manifest::protected`]).
+    pub protected: bool,
 }
 
 impl Preflight {
@@ -127,6 +129,10 @@ pub struct Manifest {
     pub archive_bytes: u64,
     pub sha256: String,
     pub entries: Vec<Entry>,
+    /// A protected backup: kept as the volume's recovery copy (`cli::read_backups`). Manifests
+    /// written before this field read false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub protected: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -186,7 +192,7 @@ pub fn preflight(io: &dyn VolumeIo, source: &Source, size_bytes: u64, free_bytes
     if let Some(root) = forbidden.iter().find(|root| inside(destination, root)) {
         blockers.push(format!("the destination is inside {} (VM, worktree or prune path); archives stay outside them", root.display()));
     }
-    Ok(Preflight { source: source.clone(), writers, needed_bytes, free_bytes, destination: destination.to_path_buf(), consistency, blockers })
+    Ok(Preflight { source: source.clone(), writers, needed_bytes, free_bytes, destination: destination.to_path_buf(), consistency, blockers, protected: false })
 }
 
 fn inside(child: &Path, root: &Path) -> bool {
@@ -315,7 +321,7 @@ pub fn export_volume(io: &dyn VolumeIo, pf: &Preflight, id: &str, created: u64, 
     let (bytes, sha256) = (sink.bytes, hex(&sink.hasher.finalize()));
 
     let scan = scan(&mut BufReader::new(File::open(&archive_part).map_err(|e| e.to_string())?), limits).map_err(|e| format!("the export is not a safe archive: {e}"))?;
-    let manifest = Manifest { format: FORMAT_VERSION, source: pf.source.clone(), created, archive: format!("{id}.tar"), archive_bytes: bytes, sha256, entries: scan };
+    let manifest = Manifest { format: FORMAT_VERSION, source: pf.source.clone(), created, archive: format!("{id}.tar"), archive_bytes: bytes, sha256, entries: scan, protected: pf.protected };
     let text = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
     let mut mf = private_new(&manifest_part).map_err(|e| explain("cannot create the manifest", e))?;
     mf.write_all(&text).and_then(|_| mf.sync_all()).map_err(|e| explain("cannot write the manifest", e))?;
@@ -1041,6 +1047,23 @@ mod tests {
     }
 
     // --- tests -------------------------------------------------------------------------
+
+    #[test]
+    fn a_protected_backup_says_so_and_an_old_manifest_reads_unprotected() {
+        let dir = TempDir::new("protected");
+        let io = Fake::with(SRC, shop_db());
+        let mut pf = plan(&io, &dir.0, Consistency::WritersStopped);
+        pf.protected = true;
+        let kept = export_volume(&io, &pf, "kept", 1, &Limits::default(), &mut |_| {}, &AtomicBool::new(false)).unwrap();
+        let text: Value = serde_json::from_slice(&fs::read(&kept.manifest_path).unwrap()).unwrap();
+        assert_eq!(text["protected"], true, "{text}");
+        assert!(verify(&kept.manifest_path, &Limits::default()).unwrap().manifest.protected, "reads back protected");
+        // A plain backup writes no field; an older manifest without it reads false and still verifies.
+        let plain = back_up(&io, &dir.0, "plain").unwrap();
+        let text: Value = serde_json::from_slice(&fs::read(&plain.manifest_path).unwrap()).unwrap();
+        assert!(text.get("protected").is_none(), "{text}");
+        assert!(!verify(&plain.manifest_path, &Limits::default()).unwrap().manifest.protected);
+    }
 
     #[test]
     fn restore_shop_db_into_a_copy_and_read_order_42() {
