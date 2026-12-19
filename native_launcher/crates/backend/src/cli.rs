@@ -467,6 +467,129 @@ fn podman_vm(podman: Option<&std::path::Path>, env: &[(String, String)], name: R
     Ok(Some(vm))
 }
 
+/// A registered WSL distro: its name and where its disk lives (`BasePath`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Distro {
+    pub name: String,
+    pub base: std::path::PathBuf,
+}
+
+/// The kept machine names Podman no longer knows (their facts read `Ok(None)`), on Windows.
+fn forgotten_machines(facts: &VmFacts) -> Vec<String> {
+    if !matches!(facts.os, crate::sandbox::vm::uninstall::Os::Windows) {
+        return Vec::new();
+    }
+    let files = [crate::sandbox::vm::uninstall::windows_data(&facts.app_data).join("machine-name"), facts.app_data.join("vm").join("k8s").join("machine-name")];
+    [&facts.machine, &facts.k8s_machine].into_iter().zip(files).filter(|(fact, _)| matches!(fact, Ok(None))).filter_map(|(_, file)| kept_name(&file).ok().flatten()).collect()
+}
+
+/// Whether Windows path `path` is `root` or under it: case and slash blind, `\\?\` dropped; a
+/// path with a `..` part is never inside.
+fn inside(path: &std::path::Path, root: &std::path::Path) -> bool {
+    let plain = |p: &std::path::Path| {
+        let s = p.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+        s.strip_prefix(r"\\?\").unwrap_or(&s).trim_end_matches('\\').to_string()
+    };
+    let (p, r) = (plain(path), plain(root));
+    !r.is_empty() && !p.split('\\').any(|part| part == "..") && (p == r || p.starts_with(&format!("{r}\\")))
+}
+
+/// The `podman-<machine>` distros still registered for `machines` (kept names Podman no longer
+/// knows). One inside `roots` (the folders the removal deletes) goes through `unregister`; any
+/// other is never touched and comes back in the second list. Err names the distro whose
+/// unregister failed: the folders then stay, never deleted under a registered distro.
+pub fn clear_leftover_distros(
+    machines: &[String],
+    registered: &[Distro],
+    roots: &[std::path::PathBuf],
+    mut unregister: impl FnMut(&str) -> Result<(), String>,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let (mut done, mut foreign) = (Vec::new(), Vec::new());
+    for machine in machines {
+        let want = format!("podman-{machine}");
+        for d in registered.iter().filter(|d| d.name.eq_ignore_ascii_case(&want)) {
+            if roots.iter().any(|root| inside(&d.base, root)) {
+                unregister(&d.name).map_err(|why| format!("WSL distro {} is still registered: {why}", d.name))?;
+                done.push(format!("WSL distro {}", d.name));
+            } else {
+                foreign.push(format!("WSL distro {} (at {}, not this copy of Ducky's)", d.name, d.base.display()));
+            }
+        }
+    }
+    Ok((done, foreign))
+}
+
+/// The WSL distros this user has registered (`HKCU\...\Lxss\{id}`: `DistributionName`,
+/// `BasePath`). A key it can't read is left out.
+/// ponytail: an unreadable Lxss key reads as nothing registered, as before this check.
+#[cfg(windows)]
+fn registered_distros() -> Vec<Distro> {
+    use windows_sys::Win32::System::Registry::{RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_SZ};
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Lxss");
+    let mut lxss: HKEY = std::ptr::null_mut();
+    // SAFETY: `key` ends in NUL and `lxss` takes the one handle, closed below.
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, key.as_ptr(), 0, KEY_READ, &mut lxss) } != 0 {
+        return Vec::new();
+    }
+    let text = |sub: &[u16], value: &str| -> Option<String> {
+        let value = wide(value);
+        let (mut buf, mut bytes) = (vec![0u16; 1024], 2048u32);
+        // SAFETY: `sub` and `value` end in NUL; `buf` holds `bytes` bytes.
+        let status = unsafe { RegGetValueW(lxss, sub.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut bytes) };
+        (status == 0).then(|| String::from_utf16_lossy(&buf[..(bytes as usize / 2).min(buf.len())]).trim_end_matches('\0').to_string())
+    };
+    let mut out = Vec::new();
+    for index in 0.. {
+        let (mut name, mut len) = ([0u16; 256], 256u32);
+        // SAFETY: `name` holds `len` characters; the other outputs are not asked for.
+        let status = unsafe { RegEnumKeyExW(lxss, index, name.as_mut_ptr(), &mut len, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
+        match status {
+            0 => {}
+            234 => continue, // ERROR_MORE_DATA: not a distro id
+            _ => break,      // ERROR_NO_MORE_ITEMS, or the key cannot be read
+        }
+        let sub: Vec<u16> = name[..len as usize].iter().copied().chain([0]).collect();
+        if let (Some(name), Some(base)) = (text(&sub, "DistributionName"), text(&sub, "BasePath")) {
+            out.push(Distro { name, base: base.into() });
+        }
+    }
+    // SAFETY: the handle opened above, closed once.
+    unsafe { RegCloseKey(lxss) };
+    out
+}
+
+#[cfg(not(windows))]
+fn registered_distros() -> Vec<Distro> {
+    Vec::new()
+}
+
+/// The removal: refusals first (unchanged), then the leftover distros of `forgotten` machines
+/// ([`clear_leftover_distros`]), then `remove_everything`. Answers the removal (Err: why it
+/// stayed) and the distro lines to print first.
+fn remove_vm_with(
+    facts: &VmFacts,
+    forgotten: &[String],
+    registered: &[Distro],
+    unregister: impl FnMut(&str) -> Result<(), String>,
+    run: impl FnMut(&std::path::Path, &[String], &[(String, String)]) -> Result<(), String>,
+    remove_dir: impl FnMut(&std::path::Path) -> std::io::Result<()>,
+) -> (Result<crate::sandbox::vm::uninstall::Removed, String>, Vec<String>) {
+    use crate::sandbox::vm::uninstall;
+    let (w, blockers) = vm_removal(facts);
+    let mut lines = Vec::new();
+    if uninstall::refusal(&blockers).is_none() {
+        match clear_leftover_distros(forgotten, registered, &w.engine_folders(), unregister) {
+            Err(why) => return (Err(format!("{why}. Its folders are kept while it is registered.")), vec![format!("failed: {why}")]),
+            Ok((done, foreign)) => {
+                lines.extend(done.into_iter().map(|d| format!("removed: {d}")));
+                lines.extend(foreign.into_iter().map(|f| format!("kept: {f}")));
+            }
+        }
+    }
+    (uninstall::remove_everything(&w, &blockers, run, remove_dir), lines)
+}
+
 /// A Lima instance (macOS), when its folder is there.
 fn lima_vm(limactl: &std::path::Path, env: &[(String, String)], lima_home: &std::path::Path, name: &str) -> Result<Option<VmState>, String> {
     if !lima_home.join(name).is_dir() {
@@ -541,8 +664,16 @@ fn remove_vm(_call: &SandboxCall) -> u8 {
             println!("Ducky couldn't read: {why}");
         }
     }
-    let (w, blockers) = vm_removal(&facts);
-    match uninstall::remove_everything(&w, &blockers, uninstall::run_program, |dir| std::fs::remove_dir_all(dir)) {
+    // On Windows "gone" is also no `podman-<machine>` distro left registered (a set-up that
+    // stopped half-way leaves one Podman no longer lists).
+    let forgotten = forgotten_machines(&facts);
+    let registered = if forgotten.is_empty() { Vec::new() } else { registered_distros() };
+    let unregister = |name: &str| read_program(&crate::sandbox::wsl::wsl_exe(), &["--unregister", name], &[], READ_LIMIT).map(drop);
+    let (got, lines) = remove_vm_with(&facts, &forgotten, &registered, unregister, uninstall::run_program, |dir| std::fs::remove_dir_all(dir));
+    for line in &lines {
+        println!("{line}");
+    }
+    match got {
         Err(why) => {
             println!("The sandbox VM stayed: {why}");
             1
@@ -878,6 +1009,105 @@ mod tests {
             },
         );
         (got, ran.into_inner())
+    }
+
+    const HALF_SET_UP: &str = "uefn-ducky-fce43af2";
+
+    /// Where Podman's WSL machine keeps its distro, under this install's profile.
+    fn own_dist() -> PathBuf {
+        uninstall::windows_data(&PathBuf::from("C:/D")).join(r"home\.local\share\containers\podman\machine\wsl\wsldist").join(HALF_SET_UP)
+    }
+
+    fn podman_distro(base: PathBuf) -> Distro {
+        Distro { name: format!("podman-{HALF_SET_UP}"), base }
+    }
+
+    /// `remove_vm_with` for a machine Podman forgot: the answer, the printed lines and
+    /// everything it did, in order (`unregister X`, programs, `rm` folders).
+    fn forgotten_removal(facts: &VmFacts, registered: &[Distro], unregister_ok: bool) -> (Result<uninstall::Removed, String>, Vec<String>, Vec<String>) {
+        let ran = std::cell::RefCell::new(Vec::new());
+        let (got, lines) = remove_vm_with(
+            facts,
+            &words(&[HALF_SET_UP]),
+            registered,
+            |name| {
+                ran.borrow_mut().push(format!("unregister {name}"));
+                if unregister_ok { Ok(()) } else { Err("Wsl/Service/E_ACCESSDENIED".into()) }
+            },
+            |p, a, _| {
+                ran.borrow_mut().push(format!("{} {}", p.display(), a.join(" ")));
+                Ok(())
+            },
+            |d| {
+                ran.borrow_mut().push(format!("rm {}", d.display()));
+                Ok(())
+            },
+        );
+        (got, lines, ran.into_inner())
+    }
+
+    #[test]
+    fn a_forgotten_machines_distro_inside_this_install_is_unregistered_before_its_folders_go() {
+        let facts = win_facts(Ok(None), Ok(None));
+        let (got, lines, ran) = forgotten_removal(&facts, &[podman_distro(own_dist())], true);
+        assert!(got.as_ref().is_ok_and(|r| r.ok()), "{got:?}");
+        assert_eq!(ran.first().map(String::as_str), Some("unregister podman-uefn-ducky-fce43af2"), "{ran:?}");
+        assert_eq!(ran.iter().filter(|r| r.starts_with("unregister")).count(), 1, "{ran:?}");
+        assert!(ran.iter().any(|r| r.starts_with("rm ")), "the folders still go: {ran:?}");
+        assert_eq!(lines, words(&["removed: WSL distro podman-uefn-ducky-fce43af2"]));
+        // The same, `\\?\`-prefixed, other case and slashes, as the registry may write it.
+        let raw = PathBuf::from(format!(r"\\?\{}", own_dist().to_string_lossy().replace('/', "\\").to_uppercase()));
+        assert_eq!(forgotten_removal(&facts, &[podman_distro(raw)], true).2.first().map(String::as_str), Some("unregister podman-uefn-ducky-fce43af2"));
+    }
+
+    #[test]
+    fn a_same_named_distro_elsewhere_is_never_touched_and_is_named() {
+        let facts = win_facts(Ok(None), Ok(None));
+        let escape = uninstall::windows_data(&PathBuf::from("C:/D")).join(r"..\..\..\Users\me\wsl").join(HALF_SET_UP);
+        for base in [PathBuf::from(r"D:\other-ducky\wsldist\uefn-ducky-fce43af2"), PathBuf::from("C:/Dx/vm/podman"), escape] {
+            let (got, lines, ran) = forgotten_removal(&facts, &[podman_distro(base.clone())], true);
+            assert!(!ran.iter().any(|r| r.starts_with("unregister")), "{base:?}: {ran:?}");
+            assert!(got.is_ok(), "{got:?}");
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].starts_with("kept: WSL distro podman-uefn-ducky-fce43af2 (at ") && lines[0].contains(&base.display().to_string()), "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_unregister_keeps_the_folders_and_names_the_distro() {
+        let (got, lines, ran) = forgotten_removal(&win_facts(Ok(None), Ok(None)), &[podman_distro(own_dist())], false);
+        let why = got.expect_err("a still-registered distro stops the removal");
+        assert!(why.contains("podman-uefn-ducky-fce43af2") && why.contains("E_ACCESSDENIED"), "{why}");
+        assert_eq!(ran, words(&["unregister podman-uefn-ducky-fce43af2"]), "nothing else ran, no folder went");
+        assert!(lines.iter().any(|l| l.starts_with("failed: WSL distro podman-uefn-ducky-fce43af2")), "{lines:?}");
+    }
+
+    #[test]
+    fn nothing_registered_removes_as_before_and_other_distros_are_ignored() {
+        let facts = win_facts(Ok(None), Ok(None));
+        let (before, before_ran) = removal(&facts);
+        let others = [Distro { name: "Ubuntu-24.04".into(), base: own_dist() }, Distro { name: "podman-machine-default".into(), base: own_dist() }];
+        for registered in [&[][..], &others[..]] {
+            let (got, lines, ran) = forgotten_removal(&facts, registered, true);
+            assert_eq!((got, lines, ran), (before.clone(), Vec::new(), before_ran.clone()));
+        }
+    }
+
+    #[test]
+    fn the_refusals_come_before_any_distro_is_touched() {
+        let busy = win_facts(Ok(None), vm("uefn-ducky-1a2b3c4d-k8s", true, 1, &[]));
+        let (got, lines, ran) = forgotten_removal(&busy, &[podman_distro(own_dist())], true);
+        assert!(got.as_ref().is_err_and(|why| why.contains("Sandbox work is running")), "{got:?}");
+        assert!(ran.is_empty() && lines.is_empty(), "{ran:?} {lines:?}");
+    }
+
+    #[test]
+    fn only_kept_names_podman_forgot_are_checked() {
+        // Off Windows, and for a machine Podman still lists, nothing is asked of WSL.
+        let mut mac = win_facts(Ok(None), Ok(None));
+        mac.os = Os::MacOs;
+        assert!(forgotten_machines(&mac).is_empty());
+        assert!(forgotten_machines(&win_facts(vm("uefn-ducky-1a2b3c4d", false, 0, &[]), Err("x".into()))).is_empty());
     }
 
     /// The panel (`sandbox::panel`) reads the same facts the CLI removal does.

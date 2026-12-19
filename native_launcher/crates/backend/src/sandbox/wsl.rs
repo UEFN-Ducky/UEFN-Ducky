@@ -96,7 +96,7 @@ fn decode(bytes: &[u8]) -> String {
     }
 }
 
-fn wsl_exe() -> std::path::PathBuf {
+pub(crate) fn wsl_exe() -> std::path::PathBuf {
     std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| r"C:\Windows".into()).join("System32").join("wsl.exe")
 }
 
