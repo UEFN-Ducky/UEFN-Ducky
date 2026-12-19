@@ -77,6 +77,8 @@ export interface ComposeApi {
   apply(token: string, onStage: (s: ApplyStage) => void): Promise<ApplyResult>;
   services(signal: AbortSignal): Promise<ServiceState[]>;
   serviceAction(service: string, action: ServiceAction): Promise<ActionResult>;
+  /** The chat's compose files (`sandbox_compose_files`); absent or failing, the typed field still works. */
+  files?(signal: AbortSignal): Promise<{ files: string[]; truncated: boolean }>;
 }
 
 export interface ComposeProjectProps {
@@ -116,12 +118,25 @@ export default function ComposeProject({ api, availableFiles, availableProfiles,
   // Files the person names: nothing lists a chat's compose files yet, so the list may be empty.
   const [typed, setTyped] = useState("");
   const [added, setAdded] = useState<string[]>([]);
-  const files = [...availableFiles, ...added.filter((f) => !availableFiles.includes(f))];
+  const [listed, setListed] = useState<{ files: string[]; truncated: boolean }>({ files: [], truncated: false });
+  const [refresh, setRefresh] = useState(0);
+  const files = [...new Set([...availableFiles, ...listed.files, ...added])];
   const typedFile = typed.trim();
 
   const key = inputsKey(inputs);
   const current = preview && preview.key === key ? preview.data : null;
   const stale = preview !== null && preview.key !== key;
+
+  useEffect(() => {
+    if (!api.files) return;
+    const ac = new AbortController();
+    // An older backend or a refusal: no list, the typed field stays.
+    api.files(ac.signal).then(
+      (l) => !ac.signal.aborted && setListed(l),
+      () => !ac.signal.aborted && setListed({ files: [], truncated: false }),
+    );
+    return () => ac.abort();
+  }, [api, refresh]);
 
   useEffect(() => {
     const ac = new AbortController();
@@ -196,6 +211,12 @@ export default function ComposeProject({ api, availableFiles, availableProfiles,
     <div className={styles.root}>
       <section aria-label="Compose inputs" className={styles.section}>
         <h3>Files</h3>
+        {api.files && (
+          <button type="button" onClick={() => setRefresh((n) => n + 1)}>
+            Refresh files
+          </button>
+        )}
+        {listed.truncated && <p role="status" className={styles.note}>The list is cut: more compose files are in this sandbox. Type a path to use one not listed.</p>}
         {files.map((f) => (
           <label key={f} className={styles.row}>
             <input type="checkbox" checked={inputs.files.includes(f)} onChange={() => setInputs((s) => ({ ...s, files: toggle(s.files, f) }))} />

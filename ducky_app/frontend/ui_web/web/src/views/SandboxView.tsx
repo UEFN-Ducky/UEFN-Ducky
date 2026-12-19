@@ -491,6 +491,13 @@ export function makeComposeApi(chat: () => string, waitMs = 3000): ComposeApi {
       return r.ok && "jobs" in r ? followApplyJobs(r.jobs, onStage, waitMs) : (r as ApplyResult);
     },
     services: async () => (await unwrap<{ services: ServiceState[] }>(panelCall("sandbox_compose_services"))).services,
+    // `sandbox_compose_files(chat_id)`: the chat's compose files under its sandbox, chat last (and only).
+    async files() {
+      const chatId = chat();
+      if (!chatId) throw noChat();
+      const r = await unwrap<{ files?: { path: string }[]; truncated?: boolean }>(panelCall("sandbox_compose_files", chatId));
+      return { files: (r.files ?? []).map((f) => f.path).filter(Boolean), truncated: !!r.truncated };
+    },
     // The project's chat goes last (`service`, `action`, `chat_id=''`): the backend refuses a change with no chat.
     async serviceAction(service, action) {
       const chatId = chat();

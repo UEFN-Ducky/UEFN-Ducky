@@ -5247,6 +5247,8 @@ export interface PanelApi {
   sandbox_delete_volumes?(row_ids: string[], generation: number): Promise<SandboxReply<object>>;
   sandbox_compose_apply?(token: string, chat_id?: string): Promise<SandboxAnswer<Record<string, unknown>>>;
   sandbox_compose_services?(): Promise<SandboxAnswer<Record<string, unknown>>>;
+  /** The chat's compose files, as paths from its sandbox folder (`work/page/compose.yaml`). */
+  sandbox_compose_files?(chat_id?: string): Promise<SandboxAnswer<{ files: { path: string }[]; truncated: boolean }>>;
   sandbox_service_publish?(row_ids: string[], generation: number): Promise<SandboxReply<object>>;
   sandbox_network_join?(row_ids: string[], generation: number): Promise<SandboxReply<object>>;
   sandbox_network_leave?(row_ids: string[], generation: number): Promise<SandboxReply<object>>;

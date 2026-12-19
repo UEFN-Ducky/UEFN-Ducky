@@ -20,6 +20,7 @@ const api = vi.hoisted(() => ({
   sandbox_compose_preview: vi.fn(async () => ({ ok: true, token: "tok-1", errors: [], services: [], conflicts: [], capacity: { memoryMb: 0, cpus: 0, fits: true } })),
   sandbox_compose_apply: vi.fn(async () => ({ ok: true })),
   sandbox_compose_services: vi.fn(async () => ({ ok: true, services: [] })),
+  sandbox_compose_files: vi.fn(async () => ({ ok: true, files: [], truncated: false })),
   sandbox_os_get: vi.fn(),
   sandbox_os_set: vi.fn(),
   sandbox_kube_overview: vi.fn(async () => ({ ok: true, state: "none", cluster: null, workloads: [] })),
@@ -662,6 +663,53 @@ it("the Compose pane takes a typed file, previews it and applies the preview's t
   expect(api.sandbox_compose_preview).toHaveBeenCalledWith({ files: ["work/page/compose.yaml"], profiles: [], chat_id: "c1" }, "c1");
   fireEvent.click(screen.getByRole("button", { name: "Apply" }));
   await waitFor(() => expect(api.sandbox_compose_apply).toHaveBeenCalledWith("tok-3", "c1"));
+});
+
+const openCompose = async () => {
+  render(<SandboxView widthPx={1200} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Details for Chat padding and bullets" }));
+  fireEvent.click(screen.getByRole("tab", { name: "Projects" }));
+  return screen.findByLabelText(/Compose file/, {}, { timeout: 4000 });
+};
+
+it("the Compose pane lists the chat's compose files; a ticked one is previewed; Refresh asks again", async () => {
+  api.sandbox_compose_files.mockResolvedValue({ ok: true, files: [{ path: "work/page/compose.yaml" }, { path: "work/shop/docker-compose.yml" }], truncated: false });
+  await openCompose();
+  const shop = (await screen.findByRole("checkbox", { name: "work/shop/docker-compose.yml" })) as HTMLInputElement;
+  expect(screen.getByRole("checkbox", { name: "work/page/compose.yaml" })).toBeTruthy();
+  expect(api.sandbox_compose_files.mock.calls).toEqual([["c1"]]);
+  expect(screen.queryByText(/The list is cut/)).toBeNull();
+  fireEvent.click(shop);
+  fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
+  await waitFor(() => expect(api.sandbox_compose_preview).toHaveBeenCalledWith({ files: ["work/shop/docker-compose.yml"], profiles: [], chat_id: "c1" }, "c1"));
+  fireEvent.click(screen.getByRole("button", { name: "Refresh files" }));
+  await waitFor(() => expect(api.sandbox_compose_files).toHaveBeenCalledTimes(2));
+});
+
+it("a cut list says so", async () => {
+  api.sandbox_compose_files.mockResolvedValue({ ok: true, files: [{ path: "work/a/compose.yaml" }], truncated: true });
+  await openCompose();
+  expect(await screen.findByText(/The list is cut/)).toBeTruthy();
+  expect(screen.getByRole("checkbox", { name: "work/a/compose.yaml" })).toBeTruthy();
+});
+
+it("a failed or unknown file list leaves the typed field working", async () => {
+  api.sandbox_compose_files.mockResolvedValue({ ok: false, code: "unsupported", error: "This Ducky can't do \"compose files\" yet." });
+  const field = await openCompose();
+  await waitFor(() => expect(api.sandbox_compose_files).toHaveBeenCalled());
+  expect(screen.queryByRole("alert")).toBeNull();
+  fireEvent.change(field, { target: { value: "work/page/compose.yaml" } });
+  fireEvent.click(screen.getByRole("button", { name: "Add file" }));
+  fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
+  await waitFor(() => expect(api.sandbox_compose_preview).toHaveBeenCalledWith({ files: ["work/page/compose.yaml"], profiles: [], chat_id: "c1" }, "c1"));
+});
+
+it("the file list carries the chat last and is never asked without one", async () => {
+  api.sandbox_compose_files.mockResolvedValueOnce({ ok: true, files: [{ path: "work/page/compose.yaml" }, { path: "" }], truncated: false });
+  expect(await makeComposeApi(() => "c1").files!(new AbortController().signal)).toEqual({ files: ["work/page/compose.yaml"], truncated: false });
+  expect(api.sandbox_compose_files).toHaveBeenLastCalledWith("c1");
+  await expect(makeComposeApi(() => "").files!(new AbortController().signal)).rejects.toThrow(NO_CHAT_FOR_COMPOSE);
+  expect(api.sandbox_compose_files).toHaveBeenCalledTimes(1);
 });
 
 it("no chat shows the pick-a-chat state and calls nothing", async () => {
