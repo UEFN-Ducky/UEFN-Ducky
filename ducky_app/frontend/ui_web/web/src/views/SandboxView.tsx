@@ -67,14 +67,14 @@ import {
 import { ActivityApiError, type ActivityApi, type ActivityJob, type RecoveryApi } from "./sandbox/ActivityPane";
 import type { BuildRecord, BuildsApi, BuildsPageProps } from "./sandbox/BuildsPage";
 import type { CheckApi } from "./sandbox/CheckDialog";
-import type { ActionResult, ApplyResult, ComposeApi, ComposeProjectProps, ServiceState } from "./sandbox/ComposeProject";
+import type { ActionResult, ApplyResult, ApplyStage, ComposeApi, ComposePreview, ComposeProjectProps, ServiceState } from "./sandbox/ComposeProject";
 import type { SandboxRules } from "./sandbox/DetailsPane";
 import { IMAGE_REMOVE_COMMAND, VM_START_COMMAND, type SandboxImageRow } from "./sandbox/ImagesPage";
 import type { InspectApi } from "./sandbox/InspectPane";
 import type { SetBudget } from "./sandbox/LimitsPopover";
 import type { LogsReply, LogsRequest, LogsRowKind } from "./sandbox/LogsPane";
 import { NETWORK_COMMANDS, type NetworkRow } from "./sandbox/NetworksPage";
-import { NO_PROJECT_CHAT, PROJECT_COMMANDS, type ProjectRow, type ProjectState } from "./sandbox/ProjectList";
+import { NO_PROJECT_CHAT, PROJECT_COMMANDS, type ProjectListProps, type ProjectRow, type ProjectSetup, type ProjectState } from "./sandbox/ProjectList";
 import type { CreateRefusal, RunImageApi, RunImageProps } from "./sandbox/RunImage";
 import type { MetricsFetch, PodFigure, PodsFetch } from "./sandbox/StatsPane";
 import type { StorageApi } from "./sandbox/StoragePage";
@@ -469,20 +469,26 @@ export const NO_CHAT_FOR_COMPOSE = "Pick a project, or open the Sandbox tab from
  * that chat's sandbox and refuses a preview without it. `chat_id` goes as the call's second argument
  * (the handler reads a top-level `chat_id`; it binds once the method table lists `chat_id=''`) and
  * inside `inputs` too. With no chat nothing is sent. */
-export function makeComposeApi(chat: () => string): ComposeApi {
+export function makeComposeApi(chat: () => string, waitMs = 3000): ComposeApi {
   const noChat = () => new CallError({ error: NO_CHAT_FOR_COMPOSE });
   return {
-    preview: (inputs) => {
-      const chatId = chat();
-      if (!chatId) return Promise.reject(noChat());
-      return unwrap(panelCall("sandbox_compose_preview", { ...inputs, chat_id: chatId }, chatId));
-    },
-    async apply(token) {
+    async preview(inputs, signal) {
       const chatId = chat();
       if (!chatId) throw noChat();
-      const r = await panelCall<ApplyResult | SandboxRefusal>("sandbox_compose_apply", token, chatId);
-      if (isRefusal(r)) throw new CallError(r);
-      return r;
+      // The first preview sets compose up in the machine and answers `setting_up` until it worked: ask again.
+      for (let i = 0; ; i++) {
+        const r = await panelCall<ComposePreview | SandboxRefusal>("sandbox_compose_preview", { ...inputs, chat_id: chatId }, chatId);
+        if (!(isRefusal(r) && (r.code as string) === "setting_up") || i >= SETUP_ASKS || signal?.aborted) return unwrap(Promise.resolve(r));
+        await sleep(waitMs, signal ?? new AbortController().signal);
+      }
+    },
+    async apply(token, onStage) {
+      const chatId = chat();
+      if (!chatId) throw noChat();
+      const r = await panelCall<ApplyResult | SandboxRefusal | ApplyJobs>("sandbox_compose_apply", token, chatId);
+      // A stale preview is `stale_generation` with `stale: true`: the page previews again.
+      if (isRefusal(r) && !(r as { stale?: boolean }).stale) throw new CallError(r);
+      return r.ok && "jobs" in r ? followApplyJobs(r.jobs, onStage, waitMs) : (r as ApplyResult);
     },
     services: async () => (await unwrap<{ services: ServiceState[] }>(panelCall("sandbox_compose_services"))).services,
     // The project's chat goes last (`service`, `action`, `chat_id=''`): the backend refuses a change with no chat.
@@ -494,6 +500,50 @@ export function makeComposeApi(chat: () => string): ComposeApi {
       return r;
     },
   };
+}
+
+/** Asks of a preview that answers `setting_up` (3 s apart: about 10 minutes, a first compose download). */
+const SETUP_ASKS = 200;
+
+/** `sandbox_compose_apply`'s answer: one journaled job per changed service (`project_services::answer`). */
+type ApplyJobs = { ok: true; jobs: { job: { id: number | string; resource: string; state: string } }[] };
+
+/** Follows each service's job with `sandbox_job` to its end, telling the page as each starts and ends.
+ *  The first that fails is the apply's failure. */
+async function followApplyJobs(jobs: ApplyJobs["jobs"], onStage: (s: ApplyStage) => void, waitMs: number): Promise<ApplyResult> {
+  for (const { job } of jobs) {
+    let state = job.state;
+    let error: string | undefined;
+    onStage({ service: job.resource, step: "start", status: "running" });
+    for (let i = 0; (state === "queued" || state === "running") && i < 600; i++) {
+      await new Promise((done) => setTimeout(done, waitMs));
+      const now = ((await panelCall<{ job?: { state?: string; error?: string } }>("sandbox_job", String(job.id)).catch(() => null))?.job);
+      if (now?.state) ({ state, error } = { state: now.state, error: now.error ?? undefined });
+    }
+    const ok = state === "done" || state === "succeeded";
+    onStage({ service: job.resource, step: "start", status: ok ? "done" : "failed" });
+    if (!ok) {
+      const message = state === "queued" || state === "running" ? "It is still running; the rows show it when it ends." : error || state;
+      return { ok: false, failure: { service: job.resource, message, irreversible: [] } };
+    }
+  }
+  return { ok: true };
+}
+
+/** Where the Projects page's create runs, from `sandbox_overview` (what the engine bar reads). */
+export function projectSetup(ov: SandboxOverview | null): ProjectSetup | undefined {
+  if (!ov) return undefined;
+  const vm = ov.vm;
+  if (!vm && ov.os === "linux") {
+    return (ov.supports ?? []).includes("start")
+      ? { target: "This PC (native walls)", sizeMb: 0, available: true }
+      : { target: "This PC (native walls)", sizeMb: 0, available: false, reason: "Containers aren't available on this PC in this version of Ducky." };
+  }
+  // ponytail: the overview has no download size; the first start shows its own progress.
+  if (!vm) return { target: "Ducky's Linux VM · not set up yet (set up on first use)", available: true };
+  if (vm.state === "unavailable") return { target: "Ducky's Linux VM", available: false, reason: [vm.reason, vm.fix].filter(Boolean).join(" ") || undefined };
+  const state = vm.state === "running" ? "ready" : vm.state === "setting_up" ? `setting up: ${vm.setup_step || "preparing"}` : vm.state;
+  return { target: `Ducky's Linux VM · ${state}`, sizeMb: vm.state === "setting_up" ? undefined : 0, available: true };
 }
 
 /** Why a row's processes aren't read: its chat isn't known. */
@@ -1110,7 +1160,7 @@ function buildPageMounts(env: ShellEnv): SandboxPageMount[] {
   // The chat Compose previews for: the selected project row's owner, else the tab's chat.
   let composeChat = "";
   const composeApi = makeComposeApi(() => composeChat); // one object: ComposeProject keys effects on it
-  function StacksPageWith(ProjectList: ComponentType<SandboxPageProps>, ComposeProject: ComponentType<ComposeProjectProps>) {
+  function StacksPageWith(ProjectList: ComponentType<ProjectListProps>, ComposeProject: ComponentType<ComposeProjectProps>) {
     return function StacksPage(ctx: SandboxPageProps) {
       const projectId = [...ctx.rowState.selected][0];
       const projectChat = projectId ? env.rows().find((r) => r.id === projectId)?.conv_id : undefined;
@@ -1118,7 +1168,7 @@ function buildPageMounts(env: ShellEnv): SandboxPageMount[] {
       const later = useLater();
       return (
         <>
-          <ProjectList {...ctx} />
+          <ProjectList {...ctx} setup={projectSetup(env.overview())} />
           {!later ? null : later.stacks ? (
             <LaterNotice said={[later.stacks]} />
           ) : composeChat ? (
@@ -1178,7 +1228,7 @@ function buildPageMounts(env: ShellEnv): SandboxPageMount[] {
       title: "Projects",
       load: async () => {
         const [list, compose] = await Promise.all([import("./sandbox/ProjectList"), import("./sandbox/ComposeProject")]);
-        return { default: StacksPageWith(list.default as ComponentType<SandboxPageProps>, compose.default) };
+        return { default: StacksPageWith(list.default, compose.default) };
       },
       props: (ctx) => ctx,
     }),

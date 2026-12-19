@@ -113,6 +113,11 @@ export default function ComposeProject({ api, availableFiles, availableProfiles,
   const [selected, setSelected] = useState<string>();
   const [busy, setBusy] = useState<string>();
   const [gen, setGen] = useState(0);
+  // Files the person names: nothing lists a chat's compose files yet, so the list may be empty.
+  const [typed, setTyped] = useState("");
+  const [added, setAdded] = useState<string[]>([]);
+  const files = [...availableFiles, ...added.filter((f) => !availableFiles.includes(f))];
+  const typedFile = typed.trim();
 
   const key = inputsKey(inputs);
   const current = preview && preview.key === key ? preview.data : null;
@@ -191,12 +196,29 @@ export default function ComposeProject({ api, availableFiles, availableProfiles,
     <div className={styles.root}>
       <section aria-label="Compose inputs" className={styles.section}>
         <h3>Files</h3>
-        {availableFiles.map((f) => (
+        {files.map((f) => (
           <label key={f} className={styles.row}>
             <input type="checkbox" checked={inputs.files.includes(f)} onChange={() => setInputs((s) => ({ ...s, files: toggle(s.files, f) }))} />
             {f}
           </label>
         ))}
+        <div className={styles.row}>
+          <label>
+            Compose file (path in the sandbox){" "}
+            <input value={typed} onChange={(e) => setTyped(e.target.value)} placeholder="work/compose.yaml" spellCheck={false} />
+          </label>
+          <button
+            type="button"
+            disabled={!typedFile || files.includes(typedFile)}
+            onClick={() => {
+              setAdded((a) => [...a, typedFile]);
+              setInputs((s) => ({ ...s, files: [...s.files, typedFile] }));
+              setTyped("");
+            }}
+          >
+            Add file
+          </button>
+        </div>
         {inputs.files.length > 1 && (
           <ol aria-label="Override order" className={styles.order}>
             {inputs.files.map((f, i) => (

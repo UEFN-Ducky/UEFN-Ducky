@@ -39,6 +39,7 @@ import {
   NO_CHAT_FOR_COMPOSE,
   NO_CHAT_FOR_CREATE,
   makeComposeApi,
+  projectSetup,
   SANDBOX_ROWS_PAGE,
   SandboxView,
   followTabJob,
@@ -601,6 +602,66 @@ it("compose apply sends the same chat", async () => {
   await compose.preview({ files: ["work/compose.yaml"], profiles: [] }, new AbortController().signal);
   expect(await compose.apply("tok-1", () => undefined)).toEqual({ ok: true });
   expect(api.sandbox_compose_apply).toHaveBeenCalledWith("tok-1", "c1");
+});
+
+it("the create dialog reads where it runs from the overview and enables Continue", async () => {
+  const ov = SANDBOX_FIXTURES.success.overview;
+  expect(projectSetup(null)).toBeUndefined();
+  expect(projectSetup({ ...ov, os: "windows", vm: { state: "unavailable", reason: "WSL is off.", fix: "Turn on WSL." } })).toEqual({ target: "Ducky's Linux VM", available: false, reason: "WSL is off. Turn on WSL." });
+  expect(projectSetup({ ...ov, os: "linux", vm: null, supports: [] })?.available).toBe(false);
+  expect(projectSetup({ ...ov, os: "windows", vm: null })).toMatchObject({ available: true, target: expect.stringMatching(/not set up yet/) });
+
+  api.sandbox_overview.mockResolvedValue({ ...ov, os: "windows", vm: { state: "running", running: [] } });
+  render(<SandboxView widthPx={1200} />);
+  await screen.findByText("ducky-ui-dev");
+  fireEvent.click(screen.getByRole("tab", { name: "Projects" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Open Compose project" }, { timeout: 4000 }));
+  const dlg = screen.getByRole("dialog", { name: "Open Compose project" });
+  expect(within(dlg).getByTestId("setup").textContent).toBe("Runs inDucky's Linux VM · readySetup downloadNothing to downloadAvailableYes");
+  expect((within(dlg).getByRole("button", { name: "Continue" }) as HTMLButtonElement).disabled).toBe(false);
+});
+
+it("a preview that is still setting up is asked again; an apply follows each service's job", async () => {
+  const preview = { ok: true, token: "tok-2", errors: [], services: [{ name: "web", change: "create", dependsOn: [], image: { to: "nginx:1.27" }, mounts: [], retainedData: [], exposure: [] }], conflicts: [], capacity: { memoryMb: 64, cpus: 1, fits: true } };
+  api.sandbox_compose_preview
+    .mockResolvedValueOnce({ ok: false, code: "setting_up", error: "Ducky is fetching docker-compose into its VM; preview again shortly." })
+    .mockResolvedValueOnce(preview);
+  api.sandbox_compose_apply.mockResolvedValueOnce({ ok: true, jobs: [{ job: { id: 9, resource: "web", state: "running" } }] });
+  api.sandbox_job.mockResolvedValueOnce({ ok: true, job: { state: "running" } }).mockResolvedValueOnce({ ok: true, job: { state: "done" } });
+  const compose = makeComposeApi(() => "c1", 0);
+  const inputs = { files: ["work/page/compose.yaml"], profiles: [] };
+  expect((await compose.preview(inputs, new AbortController().signal)).token).toBe("tok-2");
+  expect(api.sandbox_compose_preview).toHaveBeenCalledTimes(2);
+  const stages: unknown[] = [];
+  expect(await compose.apply("tok-2", (s) => stages.push(s))).toEqual({ ok: true });
+  expect(api.sandbox_compose_apply).toHaveBeenCalledWith("tok-2", "c1");
+  expect(api.sandbox_job.mock.calls).toEqual([["9"], ["9"]]);
+  expect(stages).toEqual([{ service: "web", step: "start", status: "running" }, { service: "web", step: "start", status: "done" }]);
+
+  // A failed job is the apply's failure; a stale preview passes through for the page to preview again.
+  api.sandbox_compose_apply.mockResolvedValueOnce({ ok: true, jobs: [{ job: { id: 10, resource: "web", state: "running" } }] });
+  api.sandbox_job.mockResolvedValueOnce({ ok: true, job: { state: "failed", error: "port 80 is taken" } });
+  expect(await compose.apply("tok-2", () => undefined)).toEqual({ ok: false, failure: { service: "web", message: "port 80 is taken", irreversible: [] } });
+  api.sandbox_compose_apply.mockResolvedValueOnce({ ok: false, code: "stale_generation", stale: true, error: "That preview is unknown or expired; nothing was started." });
+  expect(await compose.apply("tok-2", () => undefined)).toMatchObject({ ok: false, stale: true });
+});
+
+it("the Compose pane takes a typed file, previews it and applies the preview's token for the chat", async () => {
+  api.sandbox_compose_preview.mockResolvedValue({ ok: true, token: "tok-3", errors: [], conflicts: [], capacity: { memoryMb: 64, cpus: 1, fits: true },
+    services: [{ name: "web", change: "create", dependsOn: [], image: { to: "nginx:1.27" }, mounts: [], retainedData: [], exposure: [] }] });
+  api.sandbox_compose_apply.mockResolvedValue({ ok: true, jobs: [] });
+  render(<SandboxView widthPx={1200} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Details for Chat padding and bullets" }));
+  fireEvent.click(screen.getByRole("tab", { name: "Projects" }));
+  const field = await screen.findByLabelText(/Compose file/, {}, { timeout: 4000 });
+  fireEvent.change(field, { target: { value: "work/page/compose.yaml" } });
+  fireEvent.click(screen.getByRole("button", { name: "Add file" }));
+  expect((screen.getByRole("checkbox", { name: "work/page/compose.yaml" }) as HTMLInputElement).checked).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
+  expect((await screen.findByTestId("preview-web")).dataset.change).toBe("create");
+  expect(api.sandbox_compose_preview).toHaveBeenCalledWith({ files: ["work/page/compose.yaml"], profiles: [], chat_id: "c1" }, "c1");
+  fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+  await waitFor(() => expect(api.sandbox_compose_apply).toHaveBeenCalledWith("tok-3", "c1"));
 });
 
 it("no chat shows the pick-a-chat state and calls nothing", async () => {
