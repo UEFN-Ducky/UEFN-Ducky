@@ -373,6 +373,27 @@ pub fn vm_removal(facts: &VmFacts) -> (crate::sandbox::vm::uninstall::Where, cra
     (w, blockers)
 }
 
+/// The `ducky-vol-*` volumes whose machine a fully successful removal took: the machines in
+/// `facts` that were read running (only those list volumes). A removal with any failure
+/// answers none, so a volume whose machine may still be there keeps its record.
+pub fn removed_volumes(facts: &VmFacts, removed: &crate::sandbox::vm::uninstall::Removed) -> Vec<String> {
+    if !removed.ok() {
+        return Vec::new();
+    }
+    [&facts.machine, &facts.k8s_machine].into_iter().filter_map(|m| m.as_ref().ok().cloned().flatten()).flat_map(|vm| vm.volumes).collect()
+}
+
+/// After a removal: forget [`removed_volumes`] in the volume index (`containers::volumes_path`).
+/// A running backend reads the changed index again on its next use. Protected backups and
+/// their manifests are not touched.
+pub fn forget_removed_volumes(facts: &VmFacts, removed: &crate::sandbox::vm::uninstall::Removed) -> Result<Vec<String>, String> {
+    let gone = removed_volumes(facts, removed);
+    if gone.is_empty() {
+        return Ok(Vec::new());
+    }
+    crate::sandbox::volumes::Volumes::open(crate::sandbox::containers::volumes_path())?.forget(&gone)
+}
+
 /// How long one engine read of the removal may take: a hung WSL or Podman never hangs it.
 const READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -535,6 +556,10 @@ fn remove_vm(_call: &SandboxCall) -> u8 {
             }
             for line in &removed.kept {
                 println!("kept: {line}");
+            }
+            match forget_removed_volumes(&facts, &removed) {
+                Ok(gone) => gone.iter().for_each(|v| println!("forgot: {v}")),
+                Err(why) => println!("failed: forgetting the removed volumes: {why}"),
             }
             if removed.ok() {
                 0
@@ -961,6 +986,25 @@ mod tests {
         let a = read_backups(&root, &words(&["ducky-vol-chat1.db"])).into_iter().find(|b| b.archive.ends_with("a.tar")).unwrap();
         assert!(a.archive_present && !a.verified, "{a:?}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_a_fully_successful_removal_forgets_its_machines_volumes() {
+        let facts = win_facts(vm("ducky-0123456789ab", true, 0, &["ducky-vol-chat1.shop.db"]), vm("uefn-ducky-1a2b3c4d-k8s", false, 0, &[]));
+        let all = uninstall::Removed { done: words(&["machine"]), ..Default::default() };
+        assert_eq!(removed_volumes(&facts, &all), words(&["ducky-vol-chat1.shop.db"]), "machine A's volumes");
+        let part = uninstall::Removed { done: words(&["machine"]), failed: words(&["C:/D/vm/podman: busy"]), ..Default::default() };
+        assert!(removed_volumes(&facts, &part).is_empty(), "a failed removal forgets nothing");
+        // A machine that was not there (or unread) lists no volumes to forget.
+        assert!(removed_volumes(&win_facts(Ok(None), Err("unread".into())), &all).is_empty());
+        // Forgetting A's keeps every other record (B's).
+        let vols = crate::sandbox::volumes::Volumes::in_memory();
+        let decl = serde_json::json!({"db": {}});
+        let a = vols.declare("chat1", "shop", crate::sandbox::volumes::Kind::Volume, &decl, 1).unwrap()["db"].clone();
+        vols.declare("chat2", "blog", crate::sandbox::volumes::Kind::Volume, &decl, 1).unwrap();
+        assert_eq!(a, "ducky-vol-chat1.shop.db");
+        assert_eq!(vols.forget(&removed_volumes(&facts, &all)).unwrap(), vec![a]);
+        assert!(vols.list("chat1").is_empty() && vols.list("chat2").len() == 1);
     }
 
     #[test]

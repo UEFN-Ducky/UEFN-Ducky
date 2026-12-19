@@ -147,6 +147,13 @@ struct Index {
 pub struct Volumes {
     path: Option<PathBuf>,
     index: Mutex<Index>,
+    /// The file's modified time as this instance last read or wrote it: another process's
+    /// write (the VM removal forgetting its volumes) is read again on the next use.
+    seen: Mutex<Option<std::time::SystemTime>>,
+}
+
+fn modified(path: &std::path::Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 /// The engine name for a key: `ducky-vol-<chat>.<project>.<name>`. Parts never contain `.`,
@@ -182,7 +189,7 @@ fn scope(v: &Volume) -> Value {
 
 impl Volumes {
     pub fn in_memory() -> Self {
-        Self { path: None, index: Mutex::new(Index::default()) }
+        Self { path: None, index: Mutex::new(Index::default()), seen: Mutex::new(None) }
     }
 
     /// The index at `path` (its own file, outside any chat's sandbox). An unreadable index is
@@ -194,11 +201,28 @@ impl Volumes {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Index::default(),
             Err(e) => return Err(format!("volume index {}: {e}", path.display())),
         };
-        Ok(Self { path: Some(path), index: Mutex::new(index) })
+        let seen = Mutex::new(modified(&path));
+        Ok(Self { path: Some(path), index: Mutex::new(index), seen })
     }
 
+    /// The index, read again first when another process changed its file. An unreadable file
+    /// keeps what is in memory: a bad read never forgets retained data.
+    // ponytail: one stat per use, and a second write in the same mtime tick is missed until the next.
     fn lock(&self) -> MutexGuard<'_, Index> {
-        self.index.lock().unwrap_or_else(|e| e.into_inner())
+        let mut ix = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(path) = &self.path {
+            let now = modified(path);
+            let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+            if now.is_some() && now != *seen {
+                if let Some(fresh) = std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str::<Index>(&text).ok()) {
+                    let pending = std::mem::take(&mut ix.pending);
+                    *ix = fresh;
+                    ix.pending = pending;
+                }
+                *seen = now;
+            }
+        }
+        ix
     }
 
     fn save(&self, ix: &Index) -> Result<(), String> {
@@ -208,7 +232,31 @@ impl Volumes {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
-        std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, path)).map_err(|e| format!("volume index {}: {e}", path.display()))
+        std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, path)).map_err(|e| format!("volume index {}: {e}", path.display()))?;
+        *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = modified(path);
+        Ok(())
+    }
+
+    /// Forget the records of `engines`: volumes that lived in a machine the VM removal really
+    /// removed (`cli::forget_removed_volumes`). Their links and cutover entries go with them;
+    /// every other record stays. Answers the engine names forgotten.
+    pub fn forget(&self, engines: &[String]) -> Result<Vec<String>, String> {
+        let mut ix = self.lock();
+        let gone: Vec<String> = ix.volumes.iter().filter(|(_, v)| engines.contains(&v.engine)).map(|(k, _)| k.clone()).collect();
+        let mut forgotten = Vec::new();
+        for key in &gone {
+            if let Some(v) = ix.volumes.remove(key) {
+                forgotten.push(v.engine);
+            }
+        }
+        let links = ix.links.len();
+        ix.links.retain(|engine, _| !engines.contains(engine));
+        let resolved = ix.resolved.len();
+        ix.resolved.retain(|from, to| !engines.contains(from) && !engines.contains(to));
+        if !forgotten.is_empty() || ix.links.len() != links || ix.resolved.len() != resolved {
+            self.save(&ix)?;
+        }
+        Ok(forgotten)
     }
 
     /// Declare a stack's top-level `volumes:` map (or a set of claims). Each value may be empty
@@ -682,6 +730,29 @@ mod tests {
         std::fs::write(&path, "not json").unwrap();
         assert!(Volumes::open(&path).is_err(), "a broken index never starts empty");
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn forgotten_volumes_leave_the_listing_and_a_running_store_reads_that_again() {
+        let path = std::env::temp_dir().join(format!("ducky-volumes-forget-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let running = Volumes::open(&path).unwrap();
+        let a = running.declare(CHAT, "shop", Kind::Volume, &db(), 1).unwrap()["db"].clone();
+        let b = running.declare("chat-2", "blog", Kind::Volume, &db(), 1).unwrap()["db"].clone();
+        // Another process (the removal) forgets machine A's volume; B's stays.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let removal = Volumes::open(&path).unwrap();
+        assert_eq!(removal.forget(std::slice::from_ref(&a)).unwrap(), vec![a.clone()]);
+        assert!(removal.list(CHAT).is_empty() && removal.list("chat-2").len() == 1);
+        // The running backend no longer answers the forgotten record.
+        assert!(running.list(CHAT).is_empty(), "a running store reads the changed file again");
+        assert_eq!(running.list("chat-2")[0].engine, b);
+        // Nothing listed: nothing forgotten, nothing written.
+        assert!(running.forget(&["ducky-vol-nobody.x.y".to_string()]).unwrap().is_empty());
+        // A broken file never empties what a running store holds.
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(running.list("chat-2").len(), 1);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

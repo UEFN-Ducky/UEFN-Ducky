@@ -700,7 +700,7 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
             }
             // `builtin` is only reached by a local caller, and the name is no agent tool.
             "sandbox_vm_remove" => tokio::task::spawn_blocking(|| {
-                local_only(true, "remove the sandbox VM", || vm_remove_answer(&crate::cli::read_vm_facts(), crate::sandbox::vm::uninstall::run_program, remove_tree))
+                local_only(true, "remove the sandbox VM", || vm_remove_answer(&crate::cli::read_vm_facts(), crate::sandbox::vm::uninstall::run_program, remove_tree, crate::cli::forget_removed_volumes))
             })
             .await
             .unwrap_or_else(|error| refusal("unknown", error.to_string(), None)),
@@ -2438,12 +2438,21 @@ fn backups_live(name: &str, args: &Fields, inv: Option<&Inventory>) -> Value {
 /// `uninstall::remove_everything`). Saved volumes with no verified recovery copy, running
 /// work or an unconfirmed machine refuse it before anything runs; the page sends no
 /// confirmation that could override that.
-fn vm_remove_answer(facts: &crate::cli::VmFacts, run: impl FnMut(&Path, &[String], &[(String, String)]) -> Result<(), String>, remove_dir: impl FnMut(&Path) -> std::io::Result<()>) -> Value {
+fn vm_remove_answer(
+    facts: &crate::cli::VmFacts,
+    run: impl FnMut(&Path, &[String], &[(String, String)]) -> Result<(), String>,
+    remove_dir: impl FnMut(&Path) -> std::io::Result<()>,
+    forget: impl FnOnce(&crate::cli::VmFacts, &crate::sandbox::vm::uninstall::Removed) -> Result<Vec<String>, String>,
+) -> Value {
     use crate::sandbox::vm::uninstall;
     let (place, blockers) = crate::cli::vm_removal(facts);
     match uninstall::remove_everything(&place, &blockers, run, remove_dir) {
         Ok(removed) => {
             let mut out = removed.to_json();
+            // The removed machines' volumes leave the index (only after a removal with no failure).
+            if let Err(why) = forget(facts, &removed) {
+                out["forget_error"] = why.into();
+            }
             if !removed.ok() {
                 out["code"] = "conflict".into();
                 out["error"] = format!("Part of the sandbox VM stayed: {}", removed.failed.join("; ")).into();
@@ -4638,6 +4647,11 @@ mod tests {
         named_vm_facts("ducky-0123456789ab", running, volumes)
     }
 
+    /// A test removal never touches this PC's volume index.
+    fn no_forget(_: &crate::cli::VmFacts, _: &crate::sandbox::vm::uninstall::Removed) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+
     fn named_vm_facts(machine: &str, running: bool, volumes: &[&str]) -> crate::cli::VmFacts {
         let dir = std::env::temp_dir().join("ducky-panel-vm-remove");
         crate::cli::VmFacts {
@@ -4773,26 +4787,29 @@ mod tests {
 
     #[test]
     fn removal_with_kept_volumes_needs_the_confirmation() {
-        let out = vm_remove_answer(&vm_facts(true, &["shop_db"]), |_, _, _| panic!("nothing runs while data would be lost"), |_| panic!("no folder is deleted"));
+        let out = vm_remove_answer(&vm_facts(true, &["shop_db"]), |_, _, _| panic!("nothing runs while data would be lost"), |_| panic!("no folder is deleted"), no_forget);
         assert_eq!(out["code"], "conflict", "{out}");
         assert_eq!(out["error"], "1 volume with data would be lost: shop_db");
         assert_eq!(out["would_lose"], json!(["shop_db"]));
         // A stopped machine's data counts as unrecovered too: it isn't started to check.
-        let stopped = vm_remove_answer(&vm_facts(false, &[]), |_, _, _| panic!("nothing runs"), |_| panic!("nothing deleted"));
+        let stopped = vm_remove_answer(&vm_facts(false, &[]), |_, _, _| panic!("nothing runs"), |_| panic!("nothing deleted"), no_forget);
         assert_eq!(stopped["code"], "conflict", "{stopped}");
         // No data and nothing running: the removal's own steps run.
         let mut ran = 0;
         let out = vm_remove_answer(&vm_facts(true, &[]), |_, _, _| {
             ran += 1;
             Ok(())
-        }, |_| Ok(()));
+        }, |_| Ok(()), |_, removed| {
+            assert!(removed.ok(), "forgotten only after the removal: {removed:?}");
+            Ok(Vec::new())
+        });
         assert!(ran > 0 && out["ok"] == true, "{out}");
         // A machine whose name isn't one Ducky makes is never removed, with or without data.
         for volumes in [&[][..], &["shop_db"][..]] {
-            let out = vm_remove_answer(&named_vm_facts("ducky-1", true, volumes), |_, _, _| panic!("not Ducky's machine"), |_| panic!("nothing deleted"));
+            let out = vm_remove_answer(&named_vm_facts("ducky-1", true, volumes), |_, _, _| panic!("not Ducky's machine"), |_| panic!("nothing deleted"), no_forget);
             assert_eq!((out["ok"].clone(), out["code"].clone()), (json!(false), json!("conflict")), "{out}");
         }
-        let out = vm_remove_answer(&named_vm_facts("ducky-1", true, &[]), |_, _, _| panic!("not Ducky's machine"), |_| panic!("nothing deleted"));
+        let out = vm_remove_answer(&named_vm_facts("ducky-1", true, &[]), |_, _, _| panic!("not Ducky's machine"), |_| panic!("nothing deleted"), no_forget);
         assert_eq!(out["error"], "ducky-1 is not Ducky's machine");
     }
 
@@ -4806,7 +4823,7 @@ mod tests {
         // A local click reaches the removal with the facts the CLI reads; its refusals pass through.
         let arm = body_of("builtin");
         assert!(arm.contains("local_only(true, \"remove the sandbox VM\", || vm_remove_answer(&crate::cli::read_vm_facts(),"), "the arm is gated and reads the CLI's facts");
-        let stayed = local_only(true, "remove the sandbox VM", || vm_remove_answer(&vm_facts(true, &["shop_db"]), |_, _, _| panic!("nothing runs"), |_| panic!("nothing deleted")));
+        let stayed = local_only(true, "remove the sandbox VM", || vm_remove_answer(&vm_facts(true, &["shop_db"]), |_, _, _| panic!("nothing runs"), |_| panic!("nothing deleted"), no_forget));
         assert_eq!(stayed["error"], "1 volume with data would be lost: shop_db", "{stayed}");
         assert!(SERVED.contains(&"sandbox_vm_remove") && !UNSERVED.iter().any(|(name, _)| *name == "sandbox_vm_remove"));
     }

@@ -27,6 +27,10 @@ on:
         description: "Full 40-character commit the walls checks test"
         type: string
         default: ""
+      only:
+        description: "Space-separated job ids to run alone (empty = every job of walls)"
+        type: string
+        default: ""
       vm_runner:
         description: "macos-15-intel or macos-15-large"
         type: string
@@ -44,6 +48,10 @@ on:
         options: [none, native, vm, all]
       candidate_sha:
         description: "Full 40-character commit the walls checks test (required unless walls=none)"
+        type: string
+        default: ""
+      only:
+        description: "Space-separated job ids to run alone, like vm-x64-files vm-x64-projects (empty = every job of walls)"
         type: string
         default: ""
       vm_runner:
@@ -195,10 +203,12 @@ jobs:
           WALLS: ${{ inputs.walls }}
           SHA: ${{ inputs.candidate_sha }}
           VM_RUNNER: ${{ inputs.vm_runner }}
+          ONLY: ${{ inputs.only }}
         run: |
           import json, os, re, subprocess, sys
 
           walls, sha, vm_runner = os.environ["WALLS"], os.environ["SHA"].strip(), os.environ["VM_RUNNER"]
+          only = os.environ.get("ONLY", "").split()
           errors = []
           if not re.fullmatch(r"[0-9a-f]{40}", sha):
               errors.append(f"candidate_sha must be a full 40-character lowercase commit id, got {sha!r}")
@@ -271,16 +281,28 @@ jobs:
               errors.append(f"unknown walls selection {walls!r}")
               groups = set()
           chosen = [e for e in ALL if groups and e["group"] in groups | {"always"}]
+          # `only`: just these jobs of the walls selection (a rerun of the red ones); lib-arm64
+          # is then not forced in. Every other job is written down untested, as below.
+          if only:
+              in_walls = {e["id"] for e in chosen}
+              unknown = [i for i in only if i not in {e["id"] for e in ALL}]
+              outside = [i for i in only if i not in unknown and i not in in_walls]
+              if unknown:
+                  errors.append(f"only names no job: {' '.join(unknown)} (jobs: {' '.join(e['id'] for e in ALL)})")
+              if outside:
+                  errors.append(f"only names jobs walls={walls} doesn't run: {' '.join(outside)}")
+              chosen = [e for e in chosen if e["id"] in only]
           if not chosen:
               errors.append("the selection picks no job")
+          why = f"not selected (only={' '.join(only)})" if only else f"not selected (walls={walls})"
 
           disabled = [{"job": e["id"], "runner": e["runner"], "arch": e["arch"],
-                       "sets": [{"name": s, "outcome": "untested", "cause": f"not selected (walls={walls})"}
+                       "sets": [{"name": s, "outcome": "untested", "cause": why}
                                 for s in (e["sets"] + " " + e["desktop"] + " " + e["lib"]).split()]}
                       for e in ALL if e not in chosen]
           os.makedirs("walls-results", exist_ok=True)
           with open("walls-results/selection.json", "w", encoding="utf-8") as f:
-              json.dump({"schema": "ducky.ci-result/1", "walls": walls, "sha": sha,
+              json.dump({"schema": "ducky.ci-result/1", "walls": walls, "sha": sha, "only": only,
                          "chosen": [e["id"] for e in chosen], "disabled": disabled}, f, indent=2)
           for err in errors:
               print(f"::error::{err}")

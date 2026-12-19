@@ -678,6 +678,11 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
     assert '("vm-x64-guests", "vm caps::container_ caps::budget_ k8s", ' in select
     mac_on = mac_doc.get("on") or mac_doc[True]  # YAML reads a bare `on` as True
     assert mac_on["workflow_dispatch"]["inputs"]["walls"]["options"] == ["none", "native", "vm", "all"]
+    # `only` reruns single jobs; empty by default, and the release's call doesn't pass it.
+    for trigger in ("workflow_dispatch", "workflow_call"):
+        assert mac_on[trigger]["inputs"]["only"]["default"] == "", trigger
+    assert "only" not in _jobs()["walls-macos"]["with"]
+    assert 'only = os.environ.get("ONLY", "").split()' in select and "chosen = [e for e in chosen if e[\"id\"] in only]" in select
     assert '"group": "vm", "runner": vm_runner, "arch": "x64", "mode": "vm"' in select
     for job in ("guests", "files", "projects", "images", "soak-cycles", "soak-idle"):
         assert f'("vm-x64-{job}", ' in select, job
