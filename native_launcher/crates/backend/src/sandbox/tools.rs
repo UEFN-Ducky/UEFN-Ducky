@@ -1071,8 +1071,53 @@ async fn stack_tool(args: Value, who: Value, change: Option<String>, download: b
         }
     }
     let asked = args.clone();
-    let out = tokio::task::spawn_blocking(move || stack_call(&me, &sandbox, download, |ctx| f(ctx, &asked))).await;
+    let out = tokio::task::spawn_blocking(move || {
+        let chat = me.chat.clone();
+        let work = move || stack_call(&me, &sandbox, download, |ctx| f(ctx, &asked));
+        // Only `sandbox_stack_up` wakes the VM and downloads: the one that can outlast a call.
+        if download { capped_stack_call(&chat, STACK_UP_CAP, work) } else { work() }
+    })
+    .await;
     reply(&args, &out.unwrap_or_else(|_| agent_reads::failed("The stack tool stopped unexpectedly.", "internal")))
+}
+
+/// How long `sandbox_stack_up` holds its call: under the agents' 120 s tool wait. A VM wake
+/// on macOS (`stacks::wake_vm`) never came back in CI, so every call hung past 120 s and each
+/// retry stacked another waiting thread.
+const STACK_UP_CAP: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// What a stack call past its cap (or one asked while the chat's last is still going) answers.
+pub const STACK_STILL_RUNNING: &str = "The stack call is still running (Ducky's VM is waking or docker-compose is downloading); it goes on by itself. Call sandbox_stack_up again in a minute.";
+
+/// The chats with a stack call running now.
+static STACKS_IN_FLIGHT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// `chat`'s place in [`STACKS_IN_FLIGHT`], given back when its work ends (or panics).
+struct InFlight(String);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        STACKS_IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| c != &self.0);
+    }
+}
+
+/// `work` for `chat`, answered within `cap` (`project_services::within`): past it the call
+/// answers [`STACK_STILL_RUNNING`] and the work finishes on its own thread. While it runs, the
+/// chat's next stack call answers the same at once instead of starting a second wake.
+fn capped_stack_call(chat: &str, cap: std::time::Duration, work: impl FnOnce() -> Value + Send + 'static) -> Value {
+    let still = || agent_reads::failed(STACK_STILL_RUNNING, "busy");
+    let held = {
+        let mut busy = STACKS_IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        if busy.iter().any(|c| c == chat) {
+            return still();
+        }
+        busy.push(chat.to_string());
+        InFlight(chat.to_string())
+    };
+    super::project_services::within(cap, move || {
+        let _held = held;
+        work()
+    }, still)
 }
 
 /// `sandbox_stack_up(file, name, revision="")`.
@@ -1724,6 +1769,37 @@ mod tests {
     }
 
     #[test]
+    fn a_stack_call_that_never_ends_answers_in_its_cap_and_frees_the_next_call() {
+        use std::time::{Duration, Instant};
+        let chat = format!("chat-stuck-stack-{}", std::process::id());
+        let (release, stuck) = std::sync::mpsc::channel::<()>();
+        let began = Instant::now();
+        let out = super::capped_stack_call(&chat, Duration::from_millis(200), move || {
+            let _ = stuck.recv(); // a wake that never comes back, until the test lets it go
+            json!({"ok": true})
+        });
+        assert!(began.elapsed() < Duration::from_secs(5), "answered in the cap");
+        assert_eq!((&out["ok"], &out["code"]), (&json!(false), &json!("busy")), "{out}");
+        // The same chat's retry answers at once and starts nothing.
+        let again = super::capped_stack_call(&chat, Duration::from_secs(30), || panic!("a second wake started"));
+        assert_eq!(again["code"], "busy");
+        // Another chat's call (a sandbox_open, a stack) never waits on that job.
+        let other = super::capped_stack_call(&format!("{chat}-other"), Duration::from_secs(5), || json!({"ok": true, "opened": true}));
+        assert_eq!(other["opened"], true);
+        // When the stuck work ends, the chat's next call runs.
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let next = super::capped_stack_call(&chat, Duration::from_secs(5), || json!({"ok": true, "ran": true}));
+            if next["ran"] == true {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the chat stayed busy after its work ended: {next}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
     fn the_stack_tools_are_listed() {
         let tools = super::tools();
         for name in ["sandbox_stack_up", "sandbox_stack_down", "sandbox_stack_logs"] {
@@ -1852,7 +1928,7 @@ mod tests {
         for name in super::tools().keys() {
             assert!(crate::tools::listing(name).is_some(), "{name} is not in tool_contract.json");
         }
-        assert_eq!(super::tools().len(), 34);
+        assert_eq!(super::tools().len(), 36);
         assert!(super::planned_tools().is_empty());
     }
 

@@ -1982,7 +1982,11 @@ fn row_actions_with(name: &str, args: &Fields, inv: Option<&inventory::Inventory
                 let id = format!("{}/{project}", row.owner_chat);
                 return stack_project_action(args, &id, &action, &service, op.0.clone(), defer, &owns_stack);
             }
-            if matches!(action.as_str(), "stop" | "restart") {
+            // An image run's Delete is its Stop (`stop_image_run`: removed, and its background run
+            // ended). `remove_container` removed the container but left the run's record, so the
+            // tab still listed a "stopped" app for it (macOS walls-live, one-shot row).
+            let run_delete = matches!(action.as_str(), "delete" | "remove") && vm::run_image::is_run_name(&row.name);
+            if run_delete || matches!(action.as_str(), "stop" | "restart") {
                 // A lone container is a `service` row in the inventory (`rows::parse_ps`): the
                 // chat's saved container behind it stops here (`podman stop`, never compose).
                 // Stacks, pods and clusters stop through their own pages.
@@ -2970,6 +2974,30 @@ mod tests {
         assert_eq!(tab_job_status(&failed).unwrap()["error"], "no such container");
         // The tab's actions hand their slow work to the job; the panel's job read finds it.
         assert!(body_of("fn row_actions(").contains("&tab_job"));
+    }
+
+    #[test]
+    fn an_image_runs_delete_is_its_stop_and_ends_the_run() {
+        let (inv, probe, _) = crate::sandbox::inventory::tests::setup(vm::EngineState::Ready, 0);
+        let chat = format!("chat-run-delete-{}", std::process::id());
+        let ps = json!([{"Id": "run-1", "Names": [format!("ducky-{chat}-run-1")], "Image": "busybox", "State": "running", "Labels": {"ducky.chat": chat}}]);
+        *probe.rows.lock().unwrap() = rows::parse_ps(&ps.to_string()).unwrap();
+        inv.refresh("service");
+        let engine = vm::FakeEngine::ready();
+        let ran = std::sync::Mutex::new(None);
+        let now = |_key: String, work: Box<dyn FnOnce() -> Value + Send>| -> Value {
+            *ran.lock().unwrap() = Some(work());
+            json!({"ok": true})
+        };
+        let delete = Fields::from_iter([("action".to_string(), json!("delete")), ("row_id".to_string(), json!("run-1"))]);
+        row_actions_with("sandbox_action", &delete, Some(&inv), Some(&engine as &dyn vm::Engine), &now);
+        let out = ran.lock().unwrap().take().expect("the delete ran as a job");
+        // `stop_container_row`'s path: `stop_image_run`'s answer (removed, the run ended) where
+        // this PC has Ducky's VM, `containers::with_live`'s refusal where it has none; never
+        // `remove_container`'s (`"kept": "named volumes"`), which left the run's record behind.
+        let run_path = out["note"] == json!(IMAGE_RUN_ONE_SHOT) && out["removed"] == true;
+        assert!(run_path || out["error"] == json!(containers::NO_ENGINE), "{out}");
+        assert!(out.get("kept").is_none(), "{out}");
     }
 
     #[test]
