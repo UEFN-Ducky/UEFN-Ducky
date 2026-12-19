@@ -1265,13 +1265,21 @@ impl Live {
         self.stacks.iter().find(|(_, s)| s.name == project).map(|(k, _)| k.clone()).unwrap_or_else(|| project.to_string())
     }
 
+    /// The compose project Ducky runs `stack` of this run's chat as (`stacks::project_name`):
+    /// what the Compose page's services and a service's row name as their project.
+    fn compose_project(&self, stack: &str) -> String {
+        let hash: String = Sha256::digest(self.chat.conv.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        format!("ducky-{}-{stack}", &hash[..8])
+    }
+
     /// The `db` service's row of `store`, which backups are made from.
     fn db_row(&self, store: &str) -> R<String> {
-        let name = &self.stack(store)?.name;
+        let name = self.stack(store)?.name.clone();
+        let project = self.compose_project(&name);
         let services = self.panel("sandbox_compose_services", json!({}))?;
         // The page names the compose project: Ducky's `ducky-<chat hash>-<stack>`, or the stack itself.
-        let ours = |p: &str| p == name.as_str() || p.ends_with(&format!("-{name}"));
-        let row = services["services"].as_array().into_iter().flatten().find(|s| s["project"].as_str().is_some_and(&ours) && s["name"] == "db");
+        let ours = |p: &Value| *p == project.as_str() || *p == name.as_str();
+        let row = services["services"].as_array().into_iter().flatten().find(|s| ours(&s["project"]) && s["name"] == "db");
         row.and_then(|s| s["row"].as_str()).map(String::from).ok_or_else(|| format!("{store}: no db row in sandbox_compose_services"))
     }
 }
@@ -1366,10 +1374,9 @@ impl Store for Live {
                 self.restart(store)
             }
             Life::Remove => {
-                // Remove finds the service's row by its compose project (`stacks::project_name`):
-                // this chat runs several stacks with the same service names.
-                let hash: String = Sha256::digest(self.chat.conv.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
-                let project = format!("ducky-{}-{name}", &hash[..8]);
+                // Remove finds the service's row by its compose project: this chat runs several
+                // stacks with the same service names.
+                let project = self.compose_project(&name);
                 for service in ["web", "api", "db"] {
                     self.panel("sandbox_service_action", json!({"service": service, "project": project, "action": "remove", "chat_id": self.chat.conv}))?;
                 }
