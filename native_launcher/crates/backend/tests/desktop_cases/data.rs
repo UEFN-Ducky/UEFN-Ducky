@@ -1355,7 +1355,7 @@ impl Store for Live {
         match step {
             Life::StopStart => {
                 for action in ["stop", "start"] {
-                    self.panel("sandbox_service_action", json!({"service": format!("{name}/db"), "action": action}))?;
+                    self.panel("sandbox_service_action", json!({"service": format!("{name}/db"), "action": action, "chat_id": self.chat.conv}))?;
                 }
                 ready(self.stack(store)?.port, None).map(|_| ())
             }
@@ -1365,7 +1365,7 @@ impl Store for Live {
             }
             Life::Remove => {
                 for service in ["web", "api", "db"] {
-                    self.panel("sandbox_service_action", json!({"service": format!("{name}/{service}"), "action": "remove"}))?;
+                    self.panel("sandbox_service_action", json!({"service": format!("{name}/{service}"), "action": "remove", "chat_id": self.chat.conv}))?;
                 }
                 self.restart(store)
             }

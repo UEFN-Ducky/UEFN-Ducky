@@ -1074,8 +1074,9 @@ impl DuckyProject {
 
     /// The one row of `svc` in this chat's stack.
     fn row(&self, svc: &str) -> Result<Value, String> {
-        let needle = format!("-{STACK}-{svc}-");
-        let rows: Vec<Value> = self.rows().into_iter().filter(|r| r["name"].as_str().is_some_and(|n| n.contains(&needle))).collect();
+        // A stack's service row is `<stack>/<service>` (the inventory's name); a container's name carries `-<stack>-<service>-`.
+        let (row, needle) = (format!("{STACK}/{svc}"), format!("-{STACK}-{svc}-"));
+        let rows: Vec<Value> = self.rows().into_iter().filter(|r| r["name"].as_str().is_some_and(|n| n == row || n.contains(&needle))).collect();
         match &rows[..] {
             [one] => Ok(one.clone()),
             _ => Err(format!("{svc}: {} rows: {rows:?}", rows.len())),
