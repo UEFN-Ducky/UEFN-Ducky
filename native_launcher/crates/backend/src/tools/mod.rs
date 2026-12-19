@@ -279,8 +279,8 @@ mod tests {
     #[test]
     fn every_rust_tool_is_in_the_contract() {
         assert!(super::CONTRACT.contains_key("workspace_read_file"));
-        // project_memory_* are the memory server's tools, listed by it, not by the contract.
-        let listed: Vec<_> = super::table().into_keys().filter(|name| !name.starts_with("project_memory_")).collect();
+        // The memory tools are the `uefn` plugin's, listed by it, not by the contract.
+        let listed: Vec<_> = super::table().into_keys().filter(|name| !name.starts_with("project_memory_") && *name != "ducky_memory_overview").collect();
         for name in &listed {
             assert!(super::listing(name).is_some(), "{name} is not in tool_contract.json");
         }
@@ -289,6 +289,44 @@ mod tests {
         let offered = listed.iter().filter(|name| crate::sandbox::tools::offered(name)).count();
         assert_eq!(offered, listed.len());
         assert_eq!(super::catalog().len(), offered);
+    }
+
+    /// The `uefn` plugin tools whose only body is still Python's: a call passes through to the
+    /// Python tool server. Port one, then take it off this list.
+    const STILL_PYTHON: &[&str] = &[];
+
+    /// Every `@plugin_mcp_tool("uefn")` function under `ducky_app/backend/tools`.
+    fn python_uefn_tools() -> Vec<String> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../ducky_app/backend/tools");
+        let decorated = regex::Regex::new(r#"@plugin_mcp_tool\("uefn"[^\n]*\n(?:[ \t]*@[^\n]*\n)*[ \t]*(?:async[ \t]+)?def[ \t]+(\w+)"#).unwrap();
+        let (mut dirs, mut names) = (vec![root], Vec::new());
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                let file = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if file.ends_with(".py") && !file.starts_with("test_") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    names.extend(decorated.captures_iter(&text).map(|c| c[1].to_string()));
+                }
+            }
+        }
+        names.sort_unstable();
+        names
+    }
+
+    #[test]
+    fn every_python_uefn_tool_runs_in_rust_or_is_on_the_still_python_list() {
+        let python = python_uefn_tools();
+        assert!(python.len() > 100, "found only {} uefn tools: the scan is broken", python.len());
+        // Memory and Verse build tools are plugin tools that run in the main table.
+        let mut rust = super::uefn_tools();
+        rust.extend(super::table());
+        let unported: Vec<&str> = python.iter().map(String::as_str).filter(|n| !rust.contains_key(n) && !STILL_PYTHON.contains(n)).collect();
+        assert!(unported.is_empty(), "{} of {} uefn tools run only in Python; port them or add to STILL_PYTHON: {unported:?}", unported.len(), python.len());
+        let ported: Vec<&str> = STILL_PYTHON.iter().copied().filter(|n| rust.contains_key(n) || !python.iter().any(|p| p == n)).collect();
+        assert!(ported.is_empty(), "ported or gone, take off STILL_PYTHON: {ported:?}");
     }
 
     #[test]

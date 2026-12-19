@@ -71,6 +71,7 @@ pub fn tools() -> std::collections::HashMap<&'static str, Run> {
         tool!("ducky_archive_chats", archive_chats),
         tool!("ducky_list_archive", list_archive),
         tool!("ducky_list_projects", list_projects),
+        tool!("ducky_memory_overview", memory_overview),
     ])
 }
 
@@ -547,6 +548,45 @@ async fn list_projects(_args: &Value, _who: &Value) -> Out {
         project_rows(&known, &normalize(&root))
     });
     Ok(json!({"projects": rows.await.map_err(|stopped| stopped.to_string())?}))
+}
+
+const OVERVIEW_MAX_CHATS: usize = 20;
+const OVERVIEW_MAX_ENTRIES: usize = 30;
+
+/// `ducky_memory_overview`: every project's memory index (no bodies) and the newest chats.
+async fn memory_overview(args: &Value, who: &Value) -> Out {
+    let listed = list_projects(args, who).await?;
+    let store = crate::tools::core::REPOS.store().await.map_err(|e| e.0)?;
+    let mut projects = Vec::new();
+    for row in listed["projects"].as_array().into_iter().flatten() {
+        let path = pystr(&row["path"]);
+        let mut entry = json!({"name": row["name"], "path": path, "active": truthy(&row["active"])});
+        // A broken project must not sink the survey.
+        match crate::skills::memory::list_entries(store, &path).await {
+            Ok(entries) => {
+                let index: Vec<Value> = entries.iter().take(OVERVIEW_MAX_ENTRIES)
+                    .map(|e| json!({"name": e["name"], "description": e["description"], "updated": e["updated"]}))
+                    .collect();
+                entry["memory"] = json!({"count": entries.len(), "index": index});
+            }
+            Err(e) => entry["memory_error"] = json!(e),
+        }
+        projects.push(entry);
+    }
+    let mut out = json!({"projects": projects});
+    if args.get("include_chats").is_none_or(truthy) {
+        match list_conversations(app()?, fields([("folder_id", Value::Null)])).await {
+            Ok(rows) => {
+                let mut chats: Vec<Value> = rows.as_array().into_iter().flatten()
+                    .map(|c| json!({"id": c["id"], "title": c["title"], "updated": c["updated"]})).collect();
+                chats.sort_by(|a, b| b["updated"].as_f64().unwrap_or(0.0).total_cmp(&a["updated"].as_f64().unwrap_or(0.0)));
+                chats.truncate(OVERVIEW_MAX_CHATS);
+                out["chats"] = json!(chats);
+            }
+            Err(e) => out["chats_error"] = json!(e),
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
