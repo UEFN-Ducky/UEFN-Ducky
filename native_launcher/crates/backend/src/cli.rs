@@ -268,15 +268,70 @@ pub struct VmFacts {
     pub lima_home: std::path::PathBuf,
     pub machine: Result<Option<VmState>, String>,
     pub k8s_machine: Result<Option<VmState>, String>,
+    /// The backups of the running machines' `ducky-vol-*` volumes, from Ducky's backups folder.
+    pub backups: Vec<BackupFact>,
+}
+
+/// Ducky's volume backups folder under app data (`sandbox::panel`'s `backups_dir`: one folder
+/// per chat, a `<id>.manifest.json` beside each archive). The removal keeps it.
+pub const BACKUPS_DIR: &str = "sandbox-backups";
+
+/// One backup as a fresh process reads it from its manifest. `verified` is a fresh
+/// `backup::verify` (the archive read back against its manifest); `protected` is the manifest's
+/// own `"protected": true`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupFact {
+    /// The engine volume it came from (`ducky-vol-*`).
+    pub volume: String,
+    pub archive: std::path::PathBuf,
+    pub archive_present: bool,
+    pub verified: bool,
+    pub protected: bool,
+}
+
+/// The `volumes` with no recovery copy: a backup of that exact volume, verified, protected,
+/// its archive present, inside `backups_root` and outside every folder the removal deletes.
+/// Anything less leaves the volume unrecovered (data-loss prevention: when unsure, refuse).
+pub fn uncovered(volumes: &[String], backups: &[BackupFact], backups_root: &std::path::Path, removed: &[std::path::PathBuf]) -> Vec<String> {
+    let covers = |b: &BackupFact, volume: &str| {
+        b.volume == volume && b.verified && b.protected && b.archive_present && b.archive.starts_with(backups_root) && !removed.iter().any(|r| b.archive.starts_with(r))
+    };
+    volumes.iter().filter(|v| !backups.iter().any(|b| covers(b, v))).cloned().collect()
+}
+
+/// The backups in `root` (one folder per chat) of the `wanted` volumes. Reads files only; a
+/// manifest it can't read is skipped (its volume then stays unrecovered).
+#[allow(clippy::disallowed_methods)] // sync: the removal is a CLI process with no runtime
+pub fn read_backups(root: &std::path::Path, wanted: &[String]) -> Vec<BackupFact> {
+    use crate::sandbox::backup;
+    let manifests = std::fs::read_dir(root).into_iter().flatten().flatten().flat_map(|chat| std::fs::read_dir(chat.path()).into_iter().flatten().flatten().map(|e| e.path()));
+    manifests
+        .filter(|p| p.to_string_lossy().ends_with(".manifest.json"))
+        .filter_map(|path| {
+            let bytes = std::fs::read(&path).ok()?;
+            let raw: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+            let m: backup::Manifest = serde_json::from_slice(&bytes).ok()?;
+            if !wanted.contains(&m.source.engine) {
+                return None;
+            }
+            // The archive sits beside its manifest: a name with a path in it is not that.
+            let plain = !m.archive.is_empty() && !m.archive.contains(['/', '\\']) && m.archive != ".." && m.archive != ".";
+            let archive = path.parent()?.join(&m.archive);
+            let archive_present = plain && archive.is_file();
+            let verified = archive_present && backup::verify(&path, &backup::Limits::default()).is_ok();
+            Some(BackupFact { volume: m.source.engine, archive, archive_present, verified, protected: raw["protected"] == true })
+        })
+        .collect()
 }
 
 /// The removal's `Where` and `Blockers` from `facts`. Never guesses towards removing: an
 /// unread fact makes `identity_unsure`, a stopped machine's data counts as unrecovered (it
-/// isn't started to check), and with no recovery check connected in this process every
-/// `ducky-vol-*` volume is unrecovered (`engine::recovery_ok(None, …)`).
+/// isn't started to check), and a running machine's `ducky-vol-*` volume is unrecovered
+/// unless a verified, protected backup of it lies outside what the removal deletes ([`uncovered`]).
 pub fn vm_removal(facts: &VmFacts) -> (crate::sandbox::vm::uninstall::Where, crate::sandbox::vm::uninstall::Blockers) {
     use crate::sandbox::vm::uninstall::{Blockers, Where};
     let mut blockers = Blockers::default();
+    let mut volumes: Vec<String> = Vec::new();
     let mut name_of = |fact: &Result<Option<VmState>, String>, holds_data: bool| -> Option<String> {
         let vm = match fact {
             Err(why) => {
@@ -291,7 +346,7 @@ pub fn vm_removal(facts: &VmFacts) -> (crate::sandbox::vm::uninstall::Where, cra
             if vm.containers > 0 {
                 blockers.live.push(format!("{} running in {}", vm.containers, vm.name));
             }
-            blockers.unrecovered.extend(vm.volumes.iter().cloned());
+            volumes.extend(vm.volumes.iter().cloned());
         } else if holds_data {
             blockers.unrecovered.push(format!("data in the stopped {} (Ducky doesn't start it to check)", vm.name));
         }
@@ -311,8 +366,10 @@ pub fn vm_removal(facts: &VmFacts) -> (crate::sandbox::vm::uninstall::Where, cra
         // them, so nothing is removed by ID here; read them once S6.17 persists them.
         owned: Vec::new(),
         // The store and the recovery archives (`sandbox::backup` writes under `vm/backups`).
-        keep: vec![facts.app_data.join("ducky.db"), facts.app_data.join("vm").join("backups")],
+        keep: vec![facts.app_data.join("ducky.db"), facts.app_data.join("vm").join("backups"), facts.app_data.join(BACKUPS_DIR)],
     };
+    let removed: Vec<std::path::PathBuf> = w.engine_folders().into_iter().chain([w.tools_root.clone(), w.lima_home.clone()]).collect();
+    blockers.unrecovered.extend(uncovered(&volumes, &facts.backups, &facts.app_data.join(BACKUPS_DIR), &removed));
     (w, blockers)
 }
 
@@ -448,7 +505,9 @@ pub fn read_vm_facts() -> VmFacts {
         // No machine: the engine is the host's own Podman.
         Os::Linux => (Ok(None), Ok(None)),
     };
-    VmFacts { os, tools_root, podman, app_data, lima_home, machine, k8s_machine }
+    let wanted: Vec<String> = [&machine, &k8s_machine].into_iter().filter_map(|m| m.as_ref().ok().cloned().flatten()).flat_map(|vm| vm.volumes).collect();
+    let backups = if wanted.is_empty() { Vec::new() } else { read_backups(&app_data.join(BACKUPS_DIR), &wanted) };
+    VmFacts { os, tools_root, podman, app_data, lima_home, machine, k8s_machine, backups }
 }
 
 /// `--remove-sandbox-vm`: remove Ducky's sandbox VM unless something stands in the way. Prints
@@ -773,6 +832,7 @@ mod tests {
             lima_home: PathBuf::from("C:/u/.ducky-lima"),
             machine,
             k8s_machine,
+            backups: Vec::new(),
         }
     }
 
@@ -826,6 +886,83 @@ mod tests {
         assert_eq!(vm_removal(&win_facts(Ok(None), vm("uefn-ducky-1a2b3c4d-k8s", false, 0, &[]))).1, uninstall::Blockers::default());
     }
 
+    /// A backup of `volume` in chat-1's backups folder under `C:/D`, every check passing.
+    fn backup_of(volume: &str) -> BackupFact {
+        BackupFact { volume: volume.into(), archive: PathBuf::from("C:/D").join(BACKUPS_DIR).join("chat-1").join("b-1.tar"), archive_present: true, verified: true, protected: true }
+    }
+
+    /// The volumes `vm_removal` leaves unrecovered for one running, idle machine holding `volumes`.
+    fn unrecovered_with(volumes: &[&str], backups: Vec<BackupFact>) -> Vec<String> {
+        let mut facts = win_facts(vm("ducky-0123456789ab", true, 0, volumes), Ok(None));
+        facts.backups = backups;
+        vm_removal(&facts).1.unrecovered
+    }
+
+    #[test]
+    fn only_a_verified_protected_backup_kept_outside_the_removal_recovers_a_volume() {
+        let vol = "ducky-vol-chat1.db";
+        assert!(unrecovered_with(&[vol], vec![backup_of(vol)]).is_empty(), "verified, protected, present, kept: recovered");
+        let (got, _) = removal(&{
+            let mut f = win_facts(vm("ducky-0123456789ab", true, 0, &[vol]), Ok(None));
+            f.backups = vec![backup_of(vol)];
+            f
+        });
+        assert!(got.unwrap().ok(), "the removal goes ahead");
+        let worse: [(&str, fn(&mut BackupFact)); 6] = [
+            ("unverified", |b| b.verified = false),
+            ("unprotected", |b| b.protected = false),
+            ("archive missing", |b| b.archive_present = false),
+            ("another volume's", |b| b.volume = "ducky-vol-chat1.other".into()),
+            ("inside the VM's data", |b| b.archive = PathBuf::from("C:/D/vm/podman/b-1.tar")),
+            ("outside Ducky's backups", |b| b.archive = PathBuf::from("C:/elsewhere/b-1.tar")),
+        ];
+        for (what, make) in worse {
+            let mut b = backup_of(vol);
+            make(&mut b);
+            assert_eq!(unrecovered_with(&[vol], vec![b]), words(&[vol]), "{what} backup: refused");
+        }
+        assert_eq!(unrecovered_with(&[vol], Vec::new()), words(&[vol]), "no backup: refused");
+        // Two volumes, one covered: refused, naming only the other.
+        let other = "ducky-vol-chat1.cache";
+        assert_eq!(unrecovered_with(&[vol, other], vec![backup_of(vol)]), words(&[other]));
+        let (got, ran) = removal(&{
+            let mut f = win_facts(vm("ducky-0123456789ab", true, 0, &[vol, other]), Ok(None));
+            f.backups = vec![backup_of(vol)];
+            f
+        });
+        assert!(got.unwrap_err().contains(other) && ran.is_empty());
+    }
+
+    #[test]
+    fn a_backups_manifest_is_read_strictly() {
+        let root = std::env::temp_dir().join(format!("ducky-cli-backups-{}", std::process::id()));
+        let chat = root.join("chat-1");
+        std::fs::create_dir_all(&chat).unwrap();
+        let manifest = |archive: &str, engine: &str, protected: bool| {
+            let mut m = serde_json::json!({"format": 1, "source": {"chat": "chat-1", "project": "p", "name": "db", "engine": engine},
+                "created": 1, "archive": archive, "archive_bytes": 0, "sha256": "00", "entries": []});
+            if protected {
+                m["protected"] = true.into();
+            }
+            m.to_string()
+        };
+        std::fs::write(chat.join("a.manifest.json"), manifest("a.tar", "ducky-vol-chat1.db", true)).unwrap();
+        std::fs::write(chat.join("b.manifest.json"), manifest("../b.tar", "ducky-vol-chat1.db", true)).unwrap();
+        std::fs::write(chat.join("c.manifest.json"), manifest("c.tar", "ducky-vol-chat1.other", true)).unwrap();
+        std::fs::write(chat.join("d.manifest.json"), "not json").unwrap();
+        std::fs::write(root.join("b.tar"), "outside").unwrap();
+        let mut got = read_backups(&root, &words(&["ducky-vol-chat1.db"]));
+        got.sort_by(|a, b| a.archive.cmp(&b.archive));
+        // Only the wanted volume's; its archive missing (a) or named with a path (b) is never present or verified.
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got.iter().all(|b| b.volume == "ducky-vol-chat1.db" && b.protected && !b.archive_present && !b.verified), "{got:?}");
+        // A damaged archive beside its manifest is present but not verified.
+        std::fs::write(chat.join("a.tar"), "not the archive the manifest names").unwrap();
+        let a = read_backups(&root, &words(&["ducky-vol-chat1.db"])).into_iter().find(|b| b.archive.ends_with("a.tar")).unwrap();
+        assert!(a.archive_present && !a.verified, "{a:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn remove_vm_builds_where_from_this_pc() {
         // `volumes` holds Ducky's own only: `ducky_volumes` drops the rest when the facts are read.
@@ -835,7 +972,7 @@ mod tests {
         assert_eq!((w.os, &w.tools_root, &w.app_data, &w.lima_home), (Os::Windows, &facts.tools_root, &facts.app_data, &facts.lima_home));
         assert_eq!((w.machine.as_deref(), w.k8s_machine.as_deref()), (Some("ducky-0123456789ab"), Some("uefn-ducky-1a2b3c4d-k8s")));
         assert!(w.owned.is_empty());
-        assert_eq!(w.keep, vec![PathBuf::from("C:/D/ducky.db"), PathBuf::from("C:/D/vm/backups")]);
+        assert_eq!(w.keep, vec![PathBuf::from("C:/D/ducky.db"), PathBuf::from("C:/D/vm/backups"), PathBuf::from("C:/D").join(BACKUPS_DIR)]);
         let (got, ran) = removal(&facts);
         assert!(got.unwrap().ok());
         assert!(ran.iter().any(|r| r.ends_with("machine rm -f ducky-0123456789ab")) && ran.iter().any(|r| r.ends_with("machine rm -f uefn-ducky-1a2b3c4d-k8s")), "{ran:?}");

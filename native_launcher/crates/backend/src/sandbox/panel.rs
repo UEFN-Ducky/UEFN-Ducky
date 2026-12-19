@@ -4526,6 +4526,7 @@ mod tests {
             lima_home: dir.join("lima"),
             machine: Ok(Some(crate::cli::VmState { name: machine.into(), running, containers: 0, volumes: volumes.iter().map(|v| v.to_string()).collect() })),
             k8s_machine: Ok(None),
+            backups: Vec::new(),
         }
     }
 
