@@ -34,7 +34,8 @@ export interface VolumeInfo {
   name: string;
   /** Engine identity (volume id + creation time). Changes when a different volume takes the name. */
   identity: string;
-  owner: { person?: string; project?: string; conv_id?: string; chat_exists: boolean };
+  /** `known: false`: found in the Linux VM with no record of its chat or project. */
+  owner: { person?: string; project?: string; conv_id?: string; chat_exists: boolean; known?: boolean };
   mounts: VolumeMount[];
   /** Kept after its chat or project was removed. */
   retained: boolean;
@@ -349,6 +350,8 @@ function VolumeCard({ v, online, generation, api, pollMs, now, reload }: CardPro
 
   const b = v.latest_backup;
   const owner = [v.owner.person, v.owner.project].filter(Boolean).join(" · ") || "No owner";
+  const unknown = v.owner.known === false;
+  const unknownTip = `Found in the Linux VM without a record. You can export or delete it.${v.owner.conv_id ? ` Chat: ${v.owner.conv_id}` : ""}`;
 
   return (
     <article className={styles.card} aria-label={`Volume ${v.name}`} id={`volume-${v.id}`}>
@@ -360,8 +363,14 @@ function VolumeCard({ v, online, generation, api, pollMs, now, reload }: CardPro
       <dl className={styles.facts}>
         <dt>Owner</dt>
         <dd>
-          {owner}
-          {v.owner.conv_id && !v.owner.chat_exists && <span className={styles.warn}> (chat removed: data kept)</span>}
+          {unknown ? (
+            <span className={styles.muted} title={unknownTip}>
+              Owner unknown
+            </span>
+          ) : (
+            owner
+          )}
+          {!unknown && v.owner.conv_id && !v.owner.chat_exists && <span className={styles.warn}> (chat removed: data kept)</span>}
         </dd>
         <dt>Mounts</dt>
         <dd>

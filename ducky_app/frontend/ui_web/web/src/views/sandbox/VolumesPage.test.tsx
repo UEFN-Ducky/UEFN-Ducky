@@ -67,6 +67,30 @@ it("lists owner, mounts, size, backup age and verification; bind files apart wit
   expect(within(screen.getByRole("region", { name: "Data volumes" })).queryByText("Shop/src")).toBeNull();
 });
 
+it("labels a volume the VM has without a record 'Owner unknown', with Back up and Delete as on any row", async () => {
+  const api = fakeApi(
+    inv({
+      volumes: [
+        vol({ id: "v-found", name: "ducky-vol-abc.shop.data", owner: { project: "shop", conv_id: "abc", chat_exists: true, known: false } }),
+        vol(),
+      ],
+    }),
+  );
+  show(api);
+  const found = within(await card("ducky-vol-abc.shop.data"));
+  const label = found.getByText("Owner unknown");
+  expect(label.getAttribute("title")).toBe("Found in the Linux VM without a record. You can export or delete it. Chat: abc");
+  expect(found.queryByText("shop")).toBeNull();
+  expect(found.queryByText(/chat removed/)).toBeNull();
+  expect(found.getByRole("button", { name: "Back up" })).toHaveProperty("disabled", false);
+  expect(found.getByText("Delete this volume")).toBeTruthy();
+  expect(found.getByLabelText("Type ducky-vol-abc.shop.data to confirm")).toBeTruthy();
+  // A row with its record is unchanged.
+  const normal = within(await card("shop-db"));
+  expect(normal.getByText("Sam · Shop")).toBeTruthy();
+  expect(normal.queryByText("Owner unknown")).toBeNull();
+});
+
 it("keeps data whose chat is gone, listed under Kept data", async () => {
   const api = fakeApi(inv({ volumes: [vol({ retained: true, owner: { person: "Sam", project: "Shop", conv_id: "gone", chat_exists: false } })] }));
   show(api);
