@@ -1304,8 +1304,14 @@ impl Live {
         self.mark(Err(format!("untested: {key}: {call:?} has no adapter in data.rs yet")))
     }
 
+    /// A `sandbox_stack_up` answered `busy` is called again, as an agent is told ([`crate::busy`]).
     fn tool(&self, chat: &Chat, name: &str, args: Value, limit: Duration) -> R<Value> {
-        self.mark(chat.call(name, args, limit))
+        let out = if name == "sandbox_stack_up" {
+            crate::busy::again_while_busy(|| chat.call(name, args.clone(), limit), |out| out.as_ref().err().is_some_and(|why| crate::busy::says_busy(why)))
+        } else {
+            chat.call(name, args, limit)
+        };
+        self.mark(out)
     }
 
     fn panel(&self, method: &str, args: Value) -> R<Value> {
@@ -1635,8 +1641,16 @@ impl Store for Live {
             }
             self.removed = false;
         }
-        let generation = self.volumes()?["generation"].clone();
-        let restored = self.panel("sandbox_restore_copy", json!({"backup_id": backup, "target_project": target, "generation": generation, "chat_id": self.chat.conv}))?;
+        // As the page does when another chat changed the volumes since it loaded (cases running
+        // beside this one on the same data folder): read it again and restore with the new one.
+        let mut tries = 0;
+        let restored = loop {
+            let generation = self.volumes()?["generation"].clone();
+            match self.panel("sandbox_restore_copy", json!({"backup_id": backup, "target_project": target, "generation": generation, "chat_id": self.chat.conv})) {
+                Err(why) if why.contains("stale_generation") && tries < 5 => tries += 1,
+                other => break other?,
+            }
+        };
         // The answer is ok with the job inside: a refused restore is a failed job.
         self.settled(&restored, "sandbox_restore_copy")?;
         let file = self.write_stack(&self.work, &target, port, None)?;

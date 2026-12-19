@@ -72,6 +72,17 @@ pub fn box_path(vm: &VmBox, host: &Path) -> Option<String> {
     Some(std::iter::once(vm.box_root.trim_end_matches('/').to_string()).chain(parts).collect::<Vec<_>>().join("/"))
 }
 
+/// The PC path a box path (`/sandbox/…`) names: `box_path` backwards. Only plain names under
+/// `box_root`: `..`, `.` or a path elsewhere answers `None` (the caller's inside check refuses it).
+pub fn pc_path(vm: &VmBox, boxed: &str) -> Option<PathBuf> {
+    let root = vm.box_root.trim_end_matches('/');
+    let rest = boxed.strip_prefix(root)?;
+    if !rest.is_empty() && !rest.starts_with('/') {
+        return None;
+    }
+    rest.split('/').filter(|part| !part.is_empty()).try_fold(vm.host_root.clone(), |pc, part| (part != "." && part != ".." && !part.contains(['\\', ':'])).then(|| pc.join(part)))
+}
+
 /// The box's name for `program`: a sandbox path mapped into the box, any other path's bare
 /// name (`python.exe` → `python`) for the box's PATH to find. Windows-only programs refuse.
 pub fn box_program(vm: &VmBox, program: &str) -> Result<String, String> {
@@ -255,6 +266,18 @@ pub mod tests {
         assert_eq!(box_path(&vm, &root.parent().unwrap().join("Chat-10").join("x")), None);
         assert_eq!(box_path(&vm, Path::new("Work/Compose.yaml")), None);
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn a_box_path_names_its_pc_path_and_nothing_outside() {
+        let vm = vm();
+        let pc = |rest: &[&str]| Some(rest.iter().fold(vm.host_root.clone(), |p, r| p.join(r)));
+        assert_eq!(pc_path(&vm, "/sandbox/work/fx-main/api"), pc(&["work", "fx-main", "api"]));
+        assert_eq!(pc_path(&vm, "/sandbox"), pc(&[]));
+        assert_eq!(pc_path(&vm, "/sandbox/"), pc(&[]));
+        for outside in ["/sandbox/../chat-2/work", "/sandbox/work/../../etc", "/sandbox/./work", "/sandboxes/chat-2", "/etc/passwd", r"/sandbox/work/..\..\chat-2", "/sandbox/C:/x", "work/x"] {
+            assert_eq!(pc_path(&vm, outside), None, "{outside}");
+        }
     }
 
     #[test]

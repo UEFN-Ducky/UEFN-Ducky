@@ -939,7 +939,15 @@ impl Mcp {
     }
 
     /// Ok(answer) or Ok(Err(refusal)); a broken call (unknown tool, no answer) panics naming it.
+    /// A `sandbox_stack_up` answered `busy` is called again, as an agent is told ([`crate::busy`]).
     fn call(&self, tool: &str, args: Value, limit: Duration) -> Result<Value, String> {
+        if tool == "sandbox_stack_up" {
+            return crate::busy::again_while_busy(|| self.call_once(tool, args.clone(), limit), |out| out.as_ref().err().is_some_and(|why| crate::busy::says_busy(why)));
+        }
+        self.call_once(tool, args, limit)
+    }
+
+    fn call_once(&self, tool: &str, args: Value, limit: Duration) -> Result<Value, String> {
         let msg = serde_json::json!({"jsonrpc": "2.0", "id": RPC_ID.fetch_add(1, Ordering::Relaxed), "method": "tools/call", "params": {"name": tool, "arguments": args}});
         let answer = match rpc(self.port, Some(&self.session), None, &msg, limit) {
             Ok((rpc_answer, _)) => answer_of(&rpc_answer),

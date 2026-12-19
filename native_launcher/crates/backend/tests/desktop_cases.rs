@@ -18,6 +18,8 @@ mod soak;
 mod vm_teardown;
 #[path = "walls_live/known.rs"]
 mod known;
+#[path = "walls_live/busy.rs"]
+mod busy;
 
 use serde_json::Value;
 use support::*;

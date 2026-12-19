@@ -528,8 +528,12 @@ pub fn generation_in(value: &Value) -> Option<u64> {
 }
 
 impl Sandbox {
+    /// A `sandbox_stack_up` answered `busy` is called again, as an agent is told ([`crate::busy`]).
     pub fn call(&self, tool: &str, args: Value, limit: Duration) -> Reply {
-        self.chat.call(tool, args, limit)
+        if tool != "sandbox_stack_up" {
+            return self.chat.call(tool, args, limit);
+        }
+        crate::busy::again_while_busy(|| self.chat.call(tool, args.clone(), limit), |reply| crate::busy::says_busy(&reply.text))
     }
 
     /// A stack started as an agent starts one: the check, then the start ([`support::stack_up`]).

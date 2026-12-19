@@ -218,6 +218,39 @@ fn run_blocking(command: &mut Command, input: Input, seconds: u64) -> Result<Str
     if status.success() { Ok(stdout) } else { Err(tail_chars(stderr.trim(), 2_000)) }
 }
 
+/// A model the VM box resolved names its host folders the box's way (`/sandbox/…`): written
+/// back as the PC paths they are, so the inside check and the machine translation run on a PC
+/// path as they do for native walls, never a box path against the PC folder. A path that is no
+/// plain name under the box root stays as it is, and the check refuses it.
+fn pc_view(vm: &VmBox, text: &str) -> Result<String, String> {
+    let mut model: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    let back = |value: &mut Value| {
+        if let Some(pc) = value.as_str().and_then(|boxed| apps::pc_path(vm, boxed)) {
+            *value = Value::String(pc.to_string_lossy().into_owned());
+        }
+    };
+    for top in ["secrets", "configs"] {
+        for item in model.get_mut(top).and_then(Value::as_object_mut).into_iter().flat_map(|items| items.values_mut()) {
+            if let Some(file) = item.get_mut("file") {
+                back(file);
+            }
+        }
+    }
+    for service in model.get_mut("services").and_then(Value::as_object_mut).into_iter().flat_map(|services| services.values_mut()) {
+        if let Some(context) = service.get_mut("build").and_then(|build| build.get_mut("context")) {
+            back(context);
+        }
+        for volume in service.get_mut("volumes").and_then(Value::as_array_mut).into_iter().flatten() {
+            if volume.get("type").and_then(Value::as_str) == Some("bind") {
+                if let Some(source) = volume.get_mut("source") {
+                    back(source);
+                }
+            }
+        }
+    }
+    serde_json::to_string(&model).map_err(|error| error.to_string())
+}
+
 /// What stacks need from compose; a fake in tests.
 pub trait Runner {
     /// `config --format json` of `file` (a PC path) where only the sandbox is visible.
@@ -247,7 +280,10 @@ impl Runner for Live {
         let (mut resolved, stdin) = resolve_command(&self.isolation, &self.pc_binary, &self.linux_binary, &self.base_env, &self.sandbox, file, project)?;
         let out = run_blocking(&mut resolved, stdin.map_or(Input::Nothing, Input::File), CONFIG_SECONDS);
         drop(resolved);
-        out
+        match &self.isolation {
+            Isolation::Box(vm) => out.and_then(|text| pc_view(vm, &text)),
+            _ => out,
+        }
     }
     fn compose(&self, args: &[String], stdin: Option<&[u8]>, seconds: u64) -> Result<String, String> {
         let invocation = compose::compose(&self.route, &self.base_env, "", args);
@@ -1746,6 +1782,37 @@ mod tests {
         // A file outside is still refused before anything runs.
         assert!(inside_sandbox(&sandbox, "../Other/Compose.yaml").is_err());
         let _ = std::fs::remove_dir_all(sandbox.parent().unwrap());
+    }
+
+    #[test]
+    fn a_box_resolved_bind_is_checked_as_its_pc_path() {
+        // The box path (T1, 6 cases): `config` ran in the box, so its binds said
+        // `/sandbox/work/…`, and the inside check compared that with the PC folder.
+        let base = std::env::temp_dir().join(format!("ducky-box-bind-{}", std::process::id()));
+        let sandbox = base.join("chat-1");
+        std::fs::create_dir_all(sandbox.join("work").join("fx-main").join("api")).unwrap();
+        std::fs::create_dir_all(base.join("chat-2").join("work")).unwrap();
+        let vm = VmBox { podman_args: Vec::new(), podman: "podman".into(), podman_env: vec![], container: "ducky-c1".into(), host_root: sandbox.clone(), box_root: "/sandbox".into() };
+        let model = |source: &str| json!({"name": "p", "services": {"api": {"image": "busybox", "volumes": [{"type": "bind", "source": source, "target": "/data"}]}}});
+        let boxed = |source: &str| -> Value { serde_json::from_str(&pc_view(&vm, &model(source).to_string()).unwrap()).unwrap() };
+        let inside = boxed("/sandbox/work/fx-main/api");
+        let checked = stack_check::check_compose(&inside, &sandbox, &[]).expect("a bind inside the box sandbox is accepted");
+        let pc = sandbox.join("work").join("fx-main").join("api");
+        assert_eq!(checked["services"]["api"]["volumes"][0]["source"], crate::sandbox::vm::paths::machine_path(&norm(&pc).to_string_lossy()).unwrap(), "written as the machine sees the PC folder");
+        assert_eq!(checked["services"]["api"]["volumes"][0]["target"], "/data", "the container's side is untouched");
+        assert_eq!(stack_check::host_binds(&inside, &sandbox).unwrap(), vec![norm(&pc).to_string_lossy().into_owned()]);
+        // Still refused in the box's form: a climb out, a neighbour chat, a path elsewhere.
+        let neighbour = base.join("chat-2").join("work").to_string_lossy().into_owned();
+        for outside in ["/sandbox/../chat-2/work", "/sandbox/work/../../chat-2/work", "/etc", neighbour.as_str()] {
+            let err = stack_check::check_compose(&boxed(outside), &sandbox, &[]).unwrap_err();
+            assert!(err.starts_with("volume outside the sandbox"), "{outside}: {err}");
+        }
+        // A named volume and the container targets are left alone; a native model needs no view.
+        let named = json!({"name": "p", "services": {"api": {"image": "busybox", "volumes": [{"type": "volume", "source": "data", "target": "/sandbox/x"}]}}});
+        assert_eq!(serde_json::from_str::<Value>(&pc_view(&vm, &named.to_string()).unwrap()).unwrap(), named);
+        let native = model(&pc.to_string_lossy());
+        assert!(stack_check::check_compose(&native, &sandbox, &[]).is_ok(), "native walls resolve PC paths, checked as before");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
