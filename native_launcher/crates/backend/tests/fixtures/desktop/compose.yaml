@@ -31,7 +31,10 @@ services:
       retries: 15
   web:
     image: ${WEB_IMAGE:?}
-    volumes: ["./web/default.conf:/etc/nginx/conf.d/default.conf:ro"]
+    # A template: the entrypoint writes conf.d/default.conf with the container's resolvers.
+    volumes: ["./web/default.conf:/etc/nginx/templates/default.conf.template:ro"]
+    environment:
+      NGINX_ENTRYPOINT_LOCAL_RESOLVERS: "1"
     ports: ["127.0.0.1:${DUCKY_FIXTURE_PORT:?}:8080"]
     networks: [private, edge]
     depends_on:
