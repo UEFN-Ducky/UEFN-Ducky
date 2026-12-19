@@ -15,7 +15,7 @@ def _load(name: str) -> dict:
 
 def _parity_step() -> dict:
     steps = _load("store-publish.yml")["jobs"]["publish"]["steps"]
-    return next(s for s in steps if s.get("name") == "Windows and Linux are the same version")
+    return next(s for s in steps if s.get("name") == "The macOS files are this version")
 
 
 def test_parity_step_checks_both_mac_globs():
@@ -41,8 +41,6 @@ def test_parity_step_runs(tmp_path, names, ok):
     for n in names:
         (tmp_path / "dist" / "macos" / n).write_bytes(b"x")
     run = _parity_step()["run"]
-    # The Windows build half needs the real venv: stand in the built version.
-    run = run.split('VERSION="$built"', 1)[1]
     script = 'set -eo pipefail\nVERSION=2.31.0\n' + run
     # Script as bytes on stdin: Windows argv quoting eats single quotes, text mode adds \r.
     done = subprocess.run(["bash", "-s"], input=script.encode(), cwd=tmp_path, capture_output=True)
