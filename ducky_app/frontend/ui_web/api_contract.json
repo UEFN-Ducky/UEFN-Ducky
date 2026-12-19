@@ -1724,7 +1724,10 @@
  "sandbox_service_action": [
   "service",
   "action",
-  "chat_id=''"
+  "chat_id=''",
+  "project=''",
+  "request_id=''",
+  "generation=0"
  ],
  "sandbox_service_publish": [
   "row_ids",

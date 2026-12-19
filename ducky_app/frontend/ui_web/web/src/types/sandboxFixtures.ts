@@ -66,7 +66,7 @@ export const SANDBOX_PANEL_METHODS = {
   sandbox_timeline: ["job_id", "filter=None"],
   sandbox_diagnostic_preview: [],
   sandbox_compose_preview: ["inputs", "chat_id=''"],
-  sandbox_service_action: ["service", "action", "chat_id=''"],
+  sandbox_service_action: ["service", "action", "chat_id=''", "project=''", "request_id=''", "generation=0"],
   sandbox_files: ["row_id", "path"],
   sandbox_copy_out: ["row_id", "path", "dry_run=False"],
   sandbox_storage_preview: [],

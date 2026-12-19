@@ -110,8 +110,8 @@ pub trait Store: Send {
     fn foreign_intact(&self, name: &str) -> R<bool>;
     /// Automatic prune: keeps the newest `keep` unprotected backups and every protected one.
     fn prune(&mut self, keep: usize) -> R<Vec<String>>;
-    /// What a cleanup would remove, removing nothing.
-    fn cleanup_preview(&mut self) -> R<Vec<String>>;
+    /// What a cleanup would remove (offered) and the stores it lists as kept, removing nothing.
+    fn cleanup_preview(&mut self) -> R<(Vec<String>, Vec<String>)>;
     /// Uninstall simulation: stores and unprotected backups go, protected backups stay.
     fn uninstall(&mut self) -> R<()>;
 }
@@ -275,7 +275,7 @@ fn foreign_cleanup(s: &mut dyn Store, n: &mut Notes) -> R<()> {
     s.plant_foreign(&foreign)?;
     let c = s.confirm(&foreign)?;
     check(s.delete(&foreign, &c).is_err(), "deleted a similarly named foreign store")?;
-    check(!s.cleanup_preview()?.contains(&foreign), "the cleanup preview lists a foreign store")?;
+    check(!s.cleanup_preview()?.0.contains(&foreign), "the cleanup preview lists a foreign store")?;
     check(s.foreign_intact(&foreign)?, "the foreign sentinel changed")?;
     intact(s, MAIN, &h)?;
     after(s, n, MAIN)
@@ -304,9 +304,12 @@ fn cleanup_preview(s: &mut dyn Store, n: &mut Notes) -> R<()> {
     let loose = s.backup(MAIN, false)?;
     s.restore(&loose, COPY)?;
     let (stores, backups) = (s.stores()?, s.backups()?);
-    let preview = s.cleanup_preview()?;
-    check(preview.contains(&COPY.to_owned()) && preview.contains(&loose), format!("preview misses owned data: {preview:?}"))?;
-    check(!preview.contains(&kept) && !preview.contains(&MAIN.to_owned()), format!("preview offers protected data: {preview:?}"))?;
+    // Ducky's cleanup never offers a chat's named data or its backups in this version: it
+    // lists the data volume as kept, offers none of it, and a preview removes nothing.
+    let (offered, retained) = s.cleanup_preview()?;
+    check(retained.contains(&MAIN.to_owned()), format!("the preview doesn't list the data volume as kept: {retained:?}"))?;
+    let mine = [MAIN.to_owned(), COPY.to_owned(), kept, loose];
+    check(!offered.iter().any(|o| mine.contains(o)), format!("the preview offers the chat's data: {offered:?}"))?;
     check(s.stores()? == stores && s.backups()? == backups, "the preview removed something")?;
     intact(s, MAIN, &h)?;
     after(s, n, MAIN)
@@ -645,15 +648,15 @@ impl Store for Model {
         Ok(removed)
     }
 
-    fn cleanup_preview(&mut self) -> R<Vec<String>> {
-        let mut out: Vec<String> = self.owned().into_iter().filter(|s| *s != self.active).collect();
-        out.extend(self.backups.iter().filter(|b| !b.protected).map(|b| b.id.clone()));
+    fn cleanup_preview(&mut self) -> R<(Vec<String>, Vec<String>)> {
+        // As Ducky's: named data and backups are kept, never offered.
+        let kept = self.owned();
         if self.bug(Bug::PreviewDeletes) {
-            for s in out.clone() {
-                let _ = self.drop_store(&s);
+            for s in kept.iter().filter(|s| **s != self.active) {
+                let _ = self.drop_store(s);
             }
         }
-        Ok(out)
+        Ok((Vec::new(), kept))
     }
 
     fn uninstall(&mut self) -> R<()> {
@@ -1579,15 +1582,26 @@ impl Store for Live {
         Ok(before.into_iter().filter(|b| !after.contains(b)).collect())
     }
 
-    fn cleanup_preview(&mut self) -> R<Vec<String>> {
+    fn cleanup_preview(&mut self) -> R<(Vec<String>, Vec<String>)> {
         self.need("cleanup_preview")?;
         let preview = self.measured_preview()?;
-        let mut found = Vec::new();
-        strings_at(&preview, &["id", "backup_id", "project", "name"], &mut found);
-        let mut out: Vec<String> = found.iter().map(|s| self.store_of(s)).collect();
-        out.sort();
-        out.dedup();
-        Ok(out)
+        let items = preview["preview"]["items"].as_array().cloned().unwrap_or_default();
+        // Offered: an item with no `protected` reason. Kept: a protected `ducky-vol-<chat>.<project>.<name>`.
+        let mut offered: Vec<String> = Vec::new();
+        for item in items.iter().filter(|i| i["protected"].is_null()) {
+            strings_at(item, &["id", "backup_id", "project", "name", "label"], &mut offered);
+        }
+        let mut offered: Vec<String> = offered.iter().map(|s| self.store_of(s)).collect();
+        let mut kept: Vec<String> = items
+            .iter()
+            .filter(|i| !i["protected"].is_null())
+            .filter_map(|i| i["label"].as_str().filter(|l| l.starts_with("ducky-vol-")).and_then(|l| l.split('.').nth(1)).map(|project| self.store_of(project)))
+            .collect();
+        for list in [&mut offered, &mut kept] {
+            list.sort();
+            list.dedup();
+        }
+        Ok((offered, kept))
     }
 
     fn uninstall(&mut self) -> R<()> {

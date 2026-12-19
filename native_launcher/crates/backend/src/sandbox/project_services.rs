@@ -1565,6 +1565,21 @@ mod tests {
     }
 
     #[test]
+    fn two_projects_with_a_db_each_stop_their_own() {
+        // Each stack's checked copy (what with_ledger_copy appends) and its own compose project.
+        let main = r#"{"name":"fx-main","services":{"db":{"image":"python"}}}"#;
+        let copy = r#"{"name":"fx-copy","services":{"db":{"image":"python"}}}"#;
+        use crate::sandbox::vm::stacks::project_name;
+        let stop = |owner: &OwnerKey, payload: &str| service_jobs(&svc_job(&["stop", "db", payload], None, &[]), owner).unwrap().remove(0).args;
+        let (a, b) = (stop(&OwnerKey::new("chat-1", "fx-main"), main), stop(&OwnerKey::new("chat-1", "fx-copy"), copy));
+        assert_eq!(a[..3], ["compose", "-p", project_name("chat-1", "fx-main").as_str()], "{a:?}");
+        assert_eq!(b[..3], ["compose", "-p", project_name("chat-1", "fx-copy").as_str()], "{b:?}");
+        assert_eq!((&a[3], &b[3]), (&"-f".to_string(), &"-f".to_string()));
+        assert_ne!(a[4], b[4], "each project's own checked copy");
+        assert_eq!((&a[5..], &b[5..]), (&["stop".to_string(), "db".into()][..], &["stop".to_string(), "db".into()][..]));
+    }
+
+    #[test]
     fn an_agents_stop_reaches_only_its_owners_service() {
         let a = service_jobs(&svc_job(&["stop", "db"], None, &[]), &OwnerKey::new("chat-a", "shop")).unwrap();
         let b = service_jobs(&svc_job(&["stop", "db"], None, &[]), &OwnerKey::new("chat-b", "shop")).unwrap();

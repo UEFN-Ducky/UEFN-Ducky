@@ -5225,7 +5225,7 @@ export interface PanelApi {
   sandbox_timeline?(job_id: string, filter?: TimelineFilter): Promise<SandboxAnswer<TimelineReply>>;
   sandbox_diagnostic_preview?(): Promise<SandboxAnswer<DiagnosticPreview>>;
   sandbox_compose_preview?(inputs: ComposeInputs, chat_id?: string): Promise<SandboxAnswer<ComposePreview>>;
-  sandbox_service_action?(service: string, action: ServiceAction): Promise<ActionResult | SandboxRefusal>;
+  sandbox_service_action?(service: string, action: ServiceAction, chat_id?: string, project?: string, request_id?: string, generation?: number): Promise<ActionResult | SandboxRefusal>;
   sandbox_files?(row_id: string, path: string): Promise<SandboxAnswer<InspectDir | InspectFile>>;
   sandbox_copy_out?(row_id: string, path: string, dry_run?: boolean): Promise<SandboxAnswer<CopyResult>>;
   sandbox_storage_preview?: StorageApi["storage_preview"];

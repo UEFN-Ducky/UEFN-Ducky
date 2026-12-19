@@ -186,7 +186,7 @@ catalog! {
     "sandbox_kube_overview" => Kube, Read, ["project=''", "chat_id=''"];
     "sandbox_kube_action" => Kube, Write, ["action", "args", "generation", "chat_id=''"];
     "sandbox_compose_preview" => Compose, Read, ["inputs", "chat_id=''"];
-    "sandbox_service_action" => Compose, Write, ["service", "action", "chat_id=''"];
+    "sandbox_service_action" => Compose, Write, ["service", "action", "chat_id=''", "project=''", "request_id=''", "generation=0"];
     "sandbox_compose_apply" => Compose, Write, ["token", "chat_id=''"];
     "sandbox_network_join" => Compose, Write, ["row_ids", "generation"];
     "sandbox_network_leave" => Compose, Write, ["row_ids", "generation"];
@@ -650,7 +650,15 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
                     Err(no) => no,
                 }
             }
-            "sandbox_service_action" | "sandbox_build_start" | "sandbox_image_transfer" => match service_change(name, &args) {
+            "sandbox_service_action" | "sandbox_build_start" | "sandbox_image_transfer" => match service_change(name, &args).and_then(|change| {
+                // A stop or restart of a service its project doesn't run would "succeed" doing nothing.
+                let acts_on_one = matches!(change.verb, crate::sandbox::project_services::Verb::Stop | crate::sandbox::project_services::Verb::Restart);
+                let rows: Vec<Row> = if acts_on_one { inventory::shared().map(|inv| inv.snapshots().into_iter().flat_map(|s| s.rows).collect()).unwrap_or_default() } else { Vec::new() };
+                match acts_on_one.then(|| service_missing(&change, &rows)).flatten() {
+                    Some(missing) => Err(missing),
+                    None => Ok(change),
+                }
+            }) {
                 // The one checked path: no change starts around `submit`'s checks.
                 Ok(change) => {
                     use crate::sandbox::project_services;
@@ -1045,9 +1053,19 @@ fn service_change(name: &str, args: &Fields) -> Result<crate::sandbox::project_s
     if chat.is_empty() {
         return Err(refusal("invalid", format!("{name} needs the chat whose service it changes (chat_id)."), None));
     }
-    // The Compose page names the service only: the chat's applied project that runs it (the
-    // stack ledger), else the chat's own lone containers.
-    let project = Some(pick(args, "project")).filter(|p| !p.is_empty()).or_else(|| ledger_project(&chat, &resource)).unwrap_or_else(|| chat.clone());
+    // The project the page names (its stack name, or the compose project `ducky-<hash>-<stack>`);
+    // else the one applied project of the chat that runs the service (the stack ledger), else
+    // the chat's own lone containers. Two projects running it is never guessed between.
+    let given = pick(args, "project");
+    let project = if !given.is_empty() {
+        stack_of(&chat, &given)
+    } else {
+        match ledger_projects(&chat, &resource).as_slice() {
+            [] => chat.clone(),
+            [one] => one.clone(),
+            many => return Err(refusal("invalid", format!("'{resource}' runs in several of this chat's projects ({}); say which project. Nothing ran.", many.join(", ")), None)),
+        }
+    };
     // ponytail: no request id from the page = a fresh one, so a resend is a second job; the
     // page sends `request_id` to make retries land on the first.
     let request = Some(pick(args, "request_id")).filter(|r| !r.is_empty()).unwrap_or_else(crate::api::uuid4);
@@ -1080,7 +1098,7 @@ fn service_row(args: &Fields, rows: &[Row]) -> Result<String, Value> {
         .find(|r| {
             let detail: Value = serde_json::from_str(&r.detail).unwrap_or_default();
             let field = |key: &str| detail[key].as_str().unwrap_or_default().to_string();
-            r.kind == "service" && r.owner_chat == chat && (field("service") == service || r.name == service) && (project.is_empty() || field("project") == project)
+            r.kind == "service" && r.owner_chat == chat && (field("service") == service || r.name == service) && (project.is_empty() || in_project(&field("project"), &chat, &stack_of(&chat, &project)))
         })
         .map(|r| r.id.clone())
         .ok_or_else(|| refusal("not_found", format!("No service '{service}' of this chat in the Sandbox tab; nothing was removed."), Some("Refresh the rows, then remove it again.")))
@@ -1104,14 +1122,37 @@ fn submit_within(
     })
 }
 
-/// The name of `chat`'s applied compose project that runs `service`, from the stack ledger.
+/// The names of `chat`'s applied compose projects that run `service`, from the stack ledger.
 /// A unit test never reads this install's ledger.
-fn ledger_project(chat: &str, service: &str) -> Option<String> {
+fn ledger_projects(chat: &str, service: &str) -> Vec<String> {
     if cfg!(test) {
-        return None;
+        return Vec::new();
     }
-    let stacks = crate::sandbox::vm::stacks::production().ok()?;
-    stacks.mine(chat).into_iter().find(|s| s.services.iter().any(|n| n == service)).map(|s| s.name)
+    let Ok(stacks) = crate::sandbox::vm::stacks::production() else { return Vec::new() };
+    stacks.mine(chat).into_iter().filter(|s| s.services.iter().any(|n| n == service)).map(|s| s.name).collect()
+}
+
+/// The stack name of `project` as the page may send it: the stack name itself, or the compose
+/// project Ducky runs it as (`stacks::project_name`, `ducky-<hash>-<stack>`).
+fn stack_of(chat: &str, project: &str) -> String {
+    let prefix = crate::sandbox::vm::stacks::project_name(chat, "");
+    project.strip_prefix(prefix.as_str()).filter(|s| !s.is_empty()).unwrap_or(project).to_string()
+}
+
+/// A row's `detail.project` names `chat`'s stack `stack` (by its compose project or its own name).
+fn in_project(row_project: &str, chat: &str, stack: &str) -> bool {
+    row_project == stack || row_project == crate::sandbox::vm::stacks::project_name(chat, stack)
+}
+
+/// A stop or restart whose project runs no such service: the refusal, else None.
+fn service_missing(change: &crate::sandbox::project_services::Change, rows: &[Row]) -> Option<Value> {
+    let (chat, stack, service) = (&change.owner.chat, &change.owner.sandbox, &change.resource);
+    let found = rows.iter().any(|r| {
+        let detail: Value = serde_json::from_str(&r.detail).unwrap_or_default();
+        let field = |key: &str| detail[key].as_str().unwrap_or_default().to_string();
+        r.kind == "service" && r.owner_chat == *chat && (field("service") == *service || r.name == *service) && (stack == chat || in_project(&field("project"), chat, stack))
+    });
+    (!found).then(|| refusal("not_found", format!("Project '{stack}' of this chat runs no service '{service}'; nothing ran."), Some("Refresh the rows, then try again.")))
 }
 
 // ── the Images page: registry logins, image preview, new saved containers ───────────
@@ -5353,6 +5394,39 @@ mod tests {
         let builtin = body_of("builtin");
         assert!(builtin.contains("click.insert(\"action\".into(), json!(\"delete\"));") && builtin.contains("row_action(\"sandbox_action\", click)"), "remove is the row's delete");
         assert!(include_str!("mod.rs").contains("actions::remove_container(&ctx, &click, &row.owner_chat, &row.name"));
+    }
+
+    #[test]
+    fn a_stop_names_the_project_the_page_sent_and_matches_only_its_own_service() {
+        use crate::sandbox::vm::stacks::project_name;
+        // The panel route keeps the project (and request id, generation): it dropped them, so a
+        // stop of main's db fell back to the ledger's first stack running db, the copy's.
+        let sent = json!({"service": "db", "action": "stop", "project": "fx-main", "request_id": "r1", "generation": 3, "chat_id": "chat-a"});
+        let kept = crate::api::router::named("sandbox_service_action", Some(&sent)).unwrap();
+        assert_eq!((&kept["project"], &kept["request_id"], &kept["generation"]), (&json!("fx-main"), &json!("r1"), &json!(3)), "{kept:?}");
+        // The stack name and its compose project name the same stack.
+        let ask = |project: &str| service_change("sandbox_service_action", &fields(&[("service", json!("db")), ("action", json!("stop")), ("chat_id", json!("chat-a")), ("project", json!(project))])).unwrap();
+        assert_eq!(ask("fx-main").owner.sandbox, "fx-main");
+        assert_eq!(ask(&project_name("chat-a", "fx-main")).owner.sandbox, "fx-main");
+        assert_eq!(ask("fx-copy").owner.sandbox, "fx-copy");
+        // Two stacks of one chat run db: a stop matches only its own project's.
+        let row = |chat: &str, stack: &str| Row {
+            id: format!("{stack}-db"),
+            kind: "service".into(),
+            name: format!("{}-db-1", project_name(chat, stack)),
+            owner_chat: chat.into(),
+            state: "running".into(),
+            detail: json!({"project": project_name(chat, stack), "service": "db"}).to_string(),
+        };
+        let rows = [row("chat-a", "fx-main"), row("chat-a", "fx-copy"), row("chat-b", "fx-gone")];
+        assert!(service_missing(&ask("fx-main"), &rows).is_none());
+        assert!(service_missing(&ask("fx-copy"), &rows).is_none());
+        let gone = service_missing(&ask("fx-gone"), &rows).expect("another chat's db is not this chat's");
+        assert_eq!(gone["code"], "not_found", "{gone}");
+        assert!(gone["error"].as_str().unwrap().contains("'fx-gone'"), "{gone}");
+        assert!(service_missing(&ask("fx-other"), &rows).is_some(), "a project with no db: refused, never \"succeeded\"");
+        // The route checks stop and restart before submit.
+        assert!(body_of("builtin").contains("service_missing(&change, &rows)"));
     }
 
     #[test]
