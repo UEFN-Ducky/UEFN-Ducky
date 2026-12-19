@@ -1269,7 +1269,9 @@ impl Live {
     fn db_row(&self, store: &str) -> R<String> {
         let name = &self.stack(store)?.name;
         let services = self.panel("sandbox_compose_services", json!({}))?;
-        let row = services["services"].as_array().into_iter().flatten().find(|s| s["project"] == name.as_str() && s["name"] == "db");
+        // The page names the compose project: Ducky's `ducky-<chat hash>-<stack>`, or the stack itself.
+        let ours = |p: &str| p == name.as_str() || p.ends_with(&format!("-{name}"));
+        let row = services["services"].as_array().into_iter().flatten().find(|s| s["project"].as_str().is_some_and(&ours) && s["name"] == "db");
         row.and_then(|s| s["row"].as_str()).map(String::from).ok_or_else(|| format!("{store}: no db row in sandbox_compose_services"))
     }
 }
