@@ -22,8 +22,13 @@ provision:
   script: |
     #!/bin/bash
     set -eux -o pipefail
-    command -v podman >/dev/null 2>&1 || dnf -y install --best podman
-    command -v iptables >/dev/null 2>&1 || dnf -y install --best iptables-nft
+    # Lima still reports the VM up when this script fails, so each install retries a mirror
+    # hiccup and the probe below waits for both programs: no iptables, no VM.
+    for try in 1 2 3; do
+      { command -v podman >/dev/null 2>&1 || dnf -y install --best podman; } && { command -v iptables >/dev/null 2>&1 && command -v ip6tables >/dev/null 2>&1 || dnf -y install --best iptables-nft; } && break
+      [ "$try" = 3 ] && exit 1
+      sleep 15
+    done
     # host.lima.internal (192.168.5.2) is the Mac's 127.0.0.1: closed again on every boot, in case
     # hostLoopback above is ignored. Its port 53 stays open: with vmType vz Lima's DNS answers on
     # the gateway itself (the guest's only nameserver), so closing it left the guest with no DNS.
@@ -47,7 +52,7 @@ probes:
 - script: |
     #!/bin/bash
     set -eux -o pipefail
-    timeout 300s bash -c "until command -v podman >/dev/null 2>&1; do sleep 3; done"
+    timeout 300s bash -c "until command -v podman >/dev/null 2>&1 && [ -x /usr/sbin/iptables ] && [ -x /usr/sbin/ip6tables ]; do sleep 3; done"
   hint: See /var/log/cloud-init-output.log in the guest
 # Every forward lands on the Mac's 127.0.0.1, never another interface.
 portForwards:

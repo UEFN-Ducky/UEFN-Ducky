@@ -184,28 +184,58 @@ pub async fn setup_macos(name: &str) -> Value {
         Ok(exists) => exists,
         Err(error) => return json!({"ok": false, "error": format!("could not write the Lima template: {error}")}),
     };
-    let mut command = tokio::process::Command::new(&limactl);
-    command.env("LIMA_HOME", &home).arg("start").arg("--tty=false");
-    if exists {
-        command.arg(name);
-    } else {
-        command.arg(format!("--name={name}")).arg(&yaml);
+    let mut started = start_once(&limactl, &home, name, &yaml, exists).await;
+    if started.as_ref().is_err_and(|error| transient_start(error)) {
+        // One more try, as the Windows side retries its start: stop the half-started instance,
+        // then start it again (it exists now). A second failure is the answer.
+        stop_force(&limactl, &home, name).await;
+        let exists = tokio::fs::metadata(home.join(name).join("lima.yaml")).await.is_ok_and(|meta| meta.is_file());
+        started = start_once(&limactl, &home, name, &yaml, exists).await;
     }
-    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-    match tokio::time::timeout(Duration::from_secs(1800), command.output()).await {
-        Ok(Ok(out)) if out.status.success() => {
+    match started {
+        Ok(()) => {
             let mut answer = json!({"ok": true, "vm": "lima", "name": name, "lima_home": home.to_string_lossy(), "version": LIMA_VERSION});
             merge(&mut answer, block_host_with(&limactl, &home, name).await);
             answer
         }
+        Err(error) => json!({"ok": false, "error": error}),
+    }
+}
+
+/// One `limactl start` of `name` (from `yaml` the first time): Ok, or the error to show.
+async fn start_once(limactl: &Path, home: &Path, name: &str, yaml: &Path, exists: bool) -> Result<(), String> {
+    let mut command = tokio::process::Command::new(limactl);
+    command.env("LIMA_HOME", home).arg("start").arg("--tty=false");
+    if exists {
+        command.arg(name);
+    } else {
+        command.arg(format!("--name={name}")).arg(yaml);
+    }
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    match tokio::time::timeout(Duration::from_secs(1800), command.output()).await {
+        Ok(Ok(out)) if out.status.success() => Ok(()),
         Ok(Ok(out)) => {
             let said = String::from_utf8_lossy(&out.stderr);
             let said = said.trim();
-            json!({"ok": false, "error": format!("limactl start failed: {}", said.chars().skip(said.chars().count().saturating_sub(800)).collect::<String>())})
+            Err(format!("limactl start failed: {}", said.chars().skip(said.chars().count().saturating_sub(800)).collect::<String>()))
         }
-        Ok(Err(error)) => json!({"ok": false, "error": format!("limactl: {error}")}),
-        Err(_) => json!({"ok": false, "error": "limactl start took longer than 1800 s"}),
+        Ok(Err(error)) => Err(format!("limactl: {error}")),
+        Err(_) => Err("limactl start took longer than 1800 s".into()),
     }
+}
+
+/// A start that died before the guest answered: Lima's SSH over vsock never came up
+/// (`did not receive an event with the running status`). A bad setting fails at once and
+/// the same way twice, so only this one is tried again.
+pub fn transient_start(error: &str) -> bool {
+    ["did not receive an event with the `running` status", "to proxy for the vsock port"].iter().any(|said| error.contains(said))
+}
+
+/// `limactl stop --force name`, best effort: the retry's own start says whether it worked.
+async fn stop_force(limactl: &Path, home: &Path, name: &str) {
+    let mut command = tokio::process::Command::new(limactl);
+    command.env("LIMA_HOME", home).args(["stop", "--force", name]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+    let _ = tokio::time::timeout(Duration::from_secs(120), command.status()).await;
 }
 
 fn merge(into: &mut Value, from: Value) {
@@ -224,6 +254,8 @@ pub const GUEST_DNS: &str = "192.168.5.3";
 pub const DNS_PORT: u16 = 53;
 /// The guest chain holding every Mac address; flushed and refilled on each apply.
 pub const HOST_CHAIN: &str = "DUCKY-HOST";
+/// The host block's first step: iptables and ip6tables (Fedora's `iptables-nft`) are there.
+pub const INSTALL_IPTABLES: &str = "command -v iptables >/dev/null 2>&1 && command -v ip6tables >/dev/null 2>&1 || dnf -y install --best iptables-nft";
 
 /// The Mac's addresses worth blocking: no loopback (the port forwards land there, Mac side),
 /// no unspecified or multicast, never the guest's DNS; sorted and without repeats.
@@ -239,7 +271,9 @@ fn blockable(addresses: &[std::net::IpAddr]) -> Vec<std::net::IpAddr> {
 /// first into OUTPUT and FORWARD once, then flushed and refilled with REJECTs for the gateway
 /// and each of the Mac's own addresses, so a changed list replaces the old one.
 pub fn host_block_rules(addresses: &[std::net::IpAddr]) -> String {
-    let mut lines = vec!["set -e".to_string()];
+    // The guest image's provisioning installs iptables-nft; a VM made before that (or whose
+    // install failed) gets it here. No iptables after this, no rules: the apply fails.
+    let mut lines = vec!["set -e".to_string(), INSTALL_IPTABLES.to_string()];
     for table in ["iptables", "ip6tables"] {
         lines.push(format!("{table} -N {HOST_CHAIN} 2>/dev/null || true"));
         lines.push(format!("{table} -F {HOST_CHAIN}"));
@@ -423,6 +457,36 @@ mod tests {
         assert!(text.find(accept).is_some_and(|at| at > text.find(reject).unwrap()), "{text}");
         assert!(text.contains("for chain in OUTPUT FORWARD; do") && text.contains("for proto in udp tcp; do"));
         assert!(text.contains("  hostLoopback: false\n"));
+    }
+
+    #[test]
+    fn the_guest_always_has_iptables_before_any_rule() {
+        let text = render(Path::new("/s"), None);
+        // Provisioning retries its installs (Lima reports the VM up even when they failed) and
+        // the readiness probe waits for both programs, so a VM without them never starts.
+        assert!(text.contains("for try in 1 2 3; do") && text.contains("dnf -y install --best iptables-nft") && text.contains("[ \"$try\" = 3 ] && exit 1"));
+        let probe = text.lines().find(|line| line.contains("timeout 300s")).unwrap();
+        assert!(probe.contains("[ -x /usr/sbin/iptables ]") && probe.contains("[ -x /usr/sbin/ip6tables ]") && probe.contains("command -v podman"), "{probe}");
+        // The host block installs it itself before its first rule, and fails when it can't.
+        let script = host_block_rules(&ips(&["192.168.1.20"]));
+        let lines: Vec<&str> = script.lines().collect();
+        assert_eq!(lines[..2], ["set -e", INSTALL_IPTABLES]);
+        assert!(!INSTALL_IPTABLES.contains("|| true"));
+    }
+
+    #[test]
+    fn only_a_start_whose_guest_never_answered_is_tried_again() {
+        let vsock = "limactl start failed: 9 to proxy for the vsock port\"\ntime=\"2026-12-19T13:09:40Z\" level=fatal msg=\"did not receive an event with the `running` status\"";
+        assert!(transient_start(vsock));
+        assert!(!transient_start("level=info msg=\"( 1/6) SSH connection (essential)\"\nlevel=fatal msg=\"field `vmType` must be one of qemu, vz\""), "Lima's progress lines are no reason");
+        for setting in ["limactl start failed: field `vmType` must be one of qemu, vz", "limactl: No such file or directory", "limactl start took longer than 1800 s"] {
+            assert!(!transient_start(setting), "{setting}");
+        }
+        let me = include_str!("macos.rs").replace("\r\n", "\n");
+        let set_up = &me[me.find("pub async fn setup_macos").unwrap()..];
+        let set_up = &set_up[..set_up.find("\n}\n").unwrap()];
+        let (retry, stop) = (set_up.find("transient_start(error)").unwrap(), set_up.find("stop_force(").unwrap());
+        assert!(retry < stop && set_up.matches("start_once(").count() == 2, "one retry, after a forced stop");
     }
 
     fn ips(list: &[&str]) -> Vec<std::net::IpAddr> {

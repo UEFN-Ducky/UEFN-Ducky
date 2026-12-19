@@ -37,7 +37,9 @@ pub struct BoxOs {
     pub packages: &'static str,
 }
 
-const APT: &str = "apt-get update && apt-get install -y --no-install-recommends bash ca-certificates curl git netcat-openbsd procps && rm -rf /var/lib/apt/lists/*";
+/// A mirror hiccup is tried again: apt's own per-file retries, then the whole fetch up to
+/// three times, 15 s apart. The third failure ends the build with apt's error.
+const APT: &str = "for try in 1 2 3; do apt-get update -o Acquire::Retries=3 && apt-get install -o Acquire::Retries=3 -y --no-install-recommends bash ca-certificates curl git netcat-openbsd procps && break; [ $try = 3 ] && exit 1; sleep 15; done && rm -rf /var/lib/apt/lists/*";
 
 /// Digests read from Docker Hub on 2026-12-13 (OCI image index, x64 and ARM64).
 pub const BOX_OSES: &[BoxOs] = &[
@@ -354,9 +356,19 @@ fn job(
 /// Exit code plus the last line it printed (stderr first), for the error.
 fn run(engine: &dyn Commands, step: &str, program: &str, args: &[&str], timeout: Duration) -> Result<(i32, String), String> {
     let out = job(engine, step, program, args, timeout)?;
-    let last = |b: &[u8]| String::from_utf8_lossy(b).lines().map(str::trim).rfind(|l| !l.is_empty()).map(String::from);
-    let line = last(&out.stderr).or_else(|| last(&out.stdout)).unwrap_or_else(|| format!("exit code {}", out.exit_code));
-    Ok((out.exit_code, line))
+    Ok((out.exit_code, said(&out.stderr, &out.stdout, out.exit_code)))
+}
+
+/// The last line a job printed (stderr first). apt ends on `E: Unable to fetch some
+/// archives…`; the mirror and its error are on an earlier `Failed to fetch` line, added here.
+fn said(stderr: &[u8], stdout: &[u8], code: i32) -> String {
+    let (stderr, stdout) = (String::from_utf8_lossy(stderr), String::from_utf8_lossy(stdout));
+    let last = |text: &str| text.lines().map(str::trim).rfind(|l| !l.is_empty()).map(String::from);
+    let line = last(&stderr).or_else(|| last(&stdout)).unwrap_or_else(|| format!("exit code {code}"));
+    match stderr.lines().chain(stdout.lines()).map(str::trim).rfind(|l| l.contains("Failed to fetch")) {
+        Some(fetch) if fetch != line => format!("{line} ({fetch})"),
+        _ => line,
+    }
 }
 
 #[cfg(test)]
@@ -482,6 +494,21 @@ mod tests {
         assert_eq!(tag, tag_for(RECIPE));
         assert_ne!(tag, tag_for(&format!("{RECIPE}RUN true\n")));
         assert_eq!(tag_for("FROM x\nRUN y\n"), tag_for("FROM x\r\nRUN y\r\n"));
+    }
+
+    #[test]
+    fn apt_tries_a_failed_fetch_again_and_names_the_mirror() {
+        // Three whole tries 15 s apart, apt's own per-file retries inside, and the third failure fails the build.
+        assert!(APT.starts_with("for try in 1 2 3; do apt-get update -o Acquire::Retries=3 && apt-get install -o Acquire::Retries=3 "));
+        assert!(APT.contains("&& break; [ $try = 3 ] && exit 1; sleep 15; done && rm -rf /var/lib/apt/lists/*"));
+        assert!(RECIPE.contains(&format!("RUN {APT}\n")), "box.Containerfile runs the same line");
+        let stderr = b"Err:1 http://deb.debian.org/debian stable/main amd64 git amd64 1:2.47 503  Service Unavailable\nE: Failed to fetch http://deb.debian.org/debian/pool/main/g/git/git_2.47_amd64.deb  503  Service Unavailable\nE: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?\n";
+        assert_eq!(
+            said(stderr, b"", 100),
+            "E: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing? (E: Failed to fetch http://deb.debian.org/debian/pool/main/g/git/git_2.47_amd64.deb  503  Service Unavailable)"
+        );
+        assert_eq!(said(b"Error: temporary failure resolving 'deb.debian.org'\n", b"", 1), "Error: temporary failure resolving 'deb.debian.org'");
+        assert_eq!(said(b"", b"", 7), "exit code 7");
     }
 
     #[test]
