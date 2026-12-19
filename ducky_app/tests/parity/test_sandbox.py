@@ -7,6 +7,7 @@ from __future__ import annotations
 from typing import Any
 
 from .parity_harness import plain
+from .sandbox_compat import skip_without_walls
 
 _COMMANDS = (
     "", "git status", "git push", "git push origin HEAD:main", "GIT  PUSH --force", "git -C x status", "npm publish", "cargo publish",
@@ -67,6 +68,8 @@ def test_a_sandbox_opens_runs_reads_and_stops_the_same(rust_store, python) -> No
         opened = call("open")
         refused = call("run", command="git push origin HEAD:main")
         ran = call("run", command="echo parity-ok", timeout_s=60)
+        if backend is rust_store:
+            skip_without_walls(opened, ran)
         assert ran.get("ok") is True and "parity-ok" in str(ran.get("output_tail", "")), f"{backend.name}: {ran}"
         background = call("run", command="echo parity-bg", background=True)
         page = call("output", session_id=background.get("session_id", ""))
@@ -176,6 +179,8 @@ def test_fetch_clone_setup_and_mcp_refuse_the_same(rust_store, python) -> None:
         ):
             status, reply = plain(backend.call("sandbox_call", name, {"conv_id": conv, **args}))
             assert status == 200 and reply["ok"] is True, f"{backend.name} {name}{args}: {reply}"
+            if backend is rust_store:
+                skip_without_walls(reply["result"])
             replies.append(_same_shape(reply["result"]))
         status, cleared = plain(backend.call("sandbox_call", "clear", {"conv_id": conv}))
         assert status == 200, cleared

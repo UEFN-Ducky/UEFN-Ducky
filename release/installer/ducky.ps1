@@ -386,7 +386,11 @@ function Install-App {
     if (-not $hash) { throw "The Store feed has no installer hash. Download from https://uefnducky.org/download" }
     $dest = Join-Path $env:TEMP ("UEFN-Ducky-Setup-" + $version + ".exe")
     Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing
-    $got = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash
+    # .NET, not Get-FileHash: Windows PowerShell started from pwsh inherits pwsh's PSModulePath
+    # and then can't load Get-FileHash ("not recognized").
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $stream = [System.IO.File]::OpenRead($dest)
+    try { $got = [System.BitConverter]::ToString($sha.ComputeHash($stream)).Replace("-", "") } finally { $stream.Dispose(); $sha.Dispose() }
     if ($got.ToLowerInvariant() -ne $hash.ToLowerInvariant()) {
         Remove-Item -LiteralPath $dest -Force
         throw "Installer hash did not match the Store feed."

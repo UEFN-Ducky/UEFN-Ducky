@@ -26,6 +26,7 @@ from typing import Any, Callable
 import pytest
 
 from .parity_harness import plain, uefn_installed
+from .sandbox_compat import skip_without_walls
 
 APP = Path(__file__).resolve().parents[2]
 _GONE = "no-such-chat"
@@ -236,6 +237,7 @@ def test_answers_alike(fake, windowless_python, rust_host, method, args, guard, 
         pytest.skip(reason)
     theirs = _answer(windowless_python.call, method, args, ignore)
     ours = _answer(rust_host.call, method, args, ignore)
+    skip_without_walls(ours[1].get("result") if isinstance(ours[1], dict) else None)
     assert ours == theirs, f"{method}{args}: rust {ours} != python {theirs}"
 
 

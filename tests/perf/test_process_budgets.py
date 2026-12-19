@@ -484,6 +484,7 @@ class _Backend:
         )
         self.session: str | None = None
         self._ids = 0
+        self.token = ""  # an isolated backend never publishes /mcp: its hello hands over the token
         deadline, self.port = time.monotonic() + READY_TIMEOUT_S, 0
         while not self.port:
             if self.proc.poll() is not None or time.monotonic() > deadline:
@@ -491,16 +492,22 @@ class _Backend:
                 pytest.fail(f"the backend never said hello:\n{_tail(self.log)}")
             for line in _tail(self.log).splitlines():
                 if line.startswith("{") and '"hello"' in line:
-                    self.port = int(json.loads(line)["port"])
+                    hello = json.loads(line)
+                    self.port, self.token = int(hello["port"]), hello.get("mcp_token", "")
             time.sleep(0.2)
-        self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "perf", "version": "1"}})
+        try:
+            self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "perf", "version": "1"}})
+        except BaseException:
+            self.stop()  # the caller never gets a backend to stop: a leaked one fails a later test
+            raise
 
     def rpc(self, method: str, params: dict[str, Any], timeout: float = 120.0) -> dict[str, Any]:
         import json
         import urllib.request
 
         self._ids += 1
-        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+                   "X-Ducky-Mcp-Token": self.token}
         if self.session:
             headers["Mcp-Session-Id"] = self.session
         body = json.dumps({"jsonrpc": "2.0", "id": self._ids, "method": method, "params": params}).encode()

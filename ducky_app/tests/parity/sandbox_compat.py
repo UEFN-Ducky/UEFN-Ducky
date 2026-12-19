@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
 # Keys that differ by nature (folders, ids, clocks, sizes) or by platform (wording, the wall
 # a host uses, what holds a cap). Dropped at any depth before comparing.
 PLATFORM_FIELDS = frozenset({
@@ -125,6 +127,15 @@ CLEANUP = {"ok": True, "owner": "chat-1", "action": "clear", "cleared": True, "c
 def unsupported(capability: str) -> dict[str, Any]:
     """The one shape either backend answers when this host can't do ``capability``."""
     return {"ok": False, "code": "unsupported", "supported": False, "capability": capability, "error": "", "fix": ""}
+
+
+def skip_without_walls(*answers: Any) -> None:
+    """Rust runs nothing unwalled: on a host that can't start the walls (a CI runner without
+    PSEC or WSL) it refuses every sandbox call with ``refused_by: walls``, where Python runs it.
+    The walls jobs prove that refusal; parity can only compare where the walls start."""
+    for answer in answers:
+        if isinstance(answer, dict) and answer.get("refused_by") == "walls":
+            pytest.skip(f"this host can't start Rust's walls: {answer.get('error', '')}")
 
 
 def portable(value: Any, same_host: bool = False) -> Any:

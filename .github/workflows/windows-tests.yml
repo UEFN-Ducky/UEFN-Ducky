@@ -202,6 +202,8 @@ jobs:
           EXE: ${{ github.workspace }}/native_launcher/target/backend/Ducky-Backend.exe
         run: |
           cargo build --profile backend -p backend --bin Ducky-Backend --features parity-tests --example fake_verse_lsp --example fake_cli --manifest-path native_launcher/Cargo.toml
+          # parity/test_routes.py's port (DUCKY_PARITY_REQUIRED fails its "not built" skip).
+          cargo build -p server --example ui_port --manifest-path native_launcher/Cargo.toml
           test -f "$EXE" || { echo "::error::Ducky-Backend was not built at $EXE"; exit 1; }
           echo "DUCKY_BACKEND_EXE=$EXE" >> "$GITHUB_ENV"
 
