@@ -715,7 +715,7 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
     select = next(s for s in mac_doc["jobs"]["walls-select"]["steps"] if s.get("id") == "pick")["run"]
     # A real cluster ships on Windows only: no macOS cluster job, and the k8s set (the refusal
     # case) runs in the guests job.
-    assert "cluster-x64" not in select and '"cluster"' not in select
+    assert '"cluster-x64"' not in select and '"cluster"' not in select  # no such job; a comment may name it
     assert '("vm-x64-guests", "vm caps::container_ caps::budget_ k8s", ' in select
     mac_on = mac_doc.get("on") or mac_doc[True]  # YAML reads a bare `on` as True
     assert mac_on["workflow_dispatch"]["inputs"]["walls"]["options"] == ["none", "native", "vm", "all"]
