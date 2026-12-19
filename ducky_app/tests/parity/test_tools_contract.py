@@ -4,6 +4,9 @@ backend's tools are checked against the same file.
 
 A change on purpose: ``py -3 -m tests.parity.test_tools_contract`` (from ``ducky_app``)
 writes the file again; commit it with the change.
+
+New tools are Rust only: their rows are written into the file by hand and named in
+``RUST_ONLY``, so Python never registers them and a rewrite keeps their rows.
 """
 
 from __future__ import annotations
@@ -24,6 +27,12 @@ _DUMP = (
     "print(json.dumps({n: {'description': t.description or '', 'input': t.parameters}"
     " for n, t in sorted(tools.items())}, sort_keys=True))"
 )
+
+
+# Tools with no Python registration: the Rust backend is their only home.
+RUST_ONLY = frozenset({
+    "ducky_delete_plan", "ducky_delete_plan_template", "ducky_group_remove_member", "ducky_move_plan",
+})
 
 
 def registered() -> dict:
@@ -54,11 +63,21 @@ def write(tools: dict) -> None:
                         encoding="utf-8", newline="\n")
 
 
+def without_rust_only(tools: dict) -> dict:
+    return {name: tool for name, tool in tools.items() if name not in RUST_ONLY}
+
+
 def test_built_in_tools_match_the_contract() -> None:
-    diff = differences(contract(), registered())
+    diff = differences(without_rust_only(contract()), registered())
     assert not any(diff.values()), (
         f"built-in tools differ from tool_contract.json ({describe(diff)}); on purpose? "
         "run `py -3 -m tests.parity.test_tools_contract` and commit the file")
+
+
+def test_rust_only_tools_have_a_contract_row_and_no_python_one() -> None:
+    rows, python = contract(), registered()
+    assert sorted(RUST_ONLY - set(rows)) == [], "a RUST_ONLY tool has no row in tool_contract.json"
+    assert sorted(RUST_ONLY & set(python)) == [], "a RUST_ONLY tool is registered in Python too: drop one"
 
 
 def test_a_changed_schema_fails() -> None:
@@ -76,5 +95,6 @@ def test_a_changed_schema_fails() -> None:
 
 
 if __name__ == "__main__":
-    write(registered())
+    kept = {name: tool for name, tool in contract().items() if name in RUST_ONLY}
+    write({**registered(), **kept})
     print(f"wrote {CONTRACT}")

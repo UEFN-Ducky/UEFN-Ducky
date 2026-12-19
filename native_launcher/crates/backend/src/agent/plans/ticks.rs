@@ -11,7 +11,7 @@ use crate::store::pyjson::{dumps_ascii, truthy};
 pub const PAUSED_TICK_NOW: &str = "Plan paused — do not start or tick steps until the owner resumes it.";
 
 /// The tools that read or write plans: no tick reminder rides on them.
-pub const PLAN_CRUD_TOOLS: [&str; 13] = [
+pub const PLAN_CRUD_TOOLS: [&str; 16] = [
     "ducky_create_plan",
     "ducky_update_plan",
     "ducky_get_plan",
@@ -25,6 +25,9 @@ pub const PLAN_CRUD_TOOLS: [&str; 13] = [
     "ducky_create_plan_template",
     "ducky_update_plan_template",
     "ducky_instantiate_plan_template",
+    "ducky_delete_plan",
+    "ducky_move_plan",
+    "ducky_delete_plan_template",
 ];
 const TICK_SKIP: [&str; 6] = ["ducky_call_tool", "ducky_get_tools", "ducky_find_tools", "ducky_get_status", "ducky_ask_user", "ducky_permission_prompt"];
 

@@ -1,6 +1,7 @@
 //! The plan tools an agent calls (`ducky_panel_plans.py`, the plan and template tools of
-//! `ducky_panel.py`): read, create or update its plan, add, update, delete or move steps,
-//! and the plan templates, on `agent::plans` (its `save_plan` runs `after_save`).
+//! `ducky_panel.py`): read, create, update, delete or move its plan, add, update, delete or
+//! move steps, and the plan templates (found by id or title), on `agent::plans` (its
+//! `save_plan` runs `after_save`).
 //!
 //! ponytail: review advice (files near their size cap, `Read first:` memory names) is off,
 //! as in `agent::plans` (`NoAdvice`). A member's tick passes the tick gate
@@ -40,6 +41,9 @@ pub fn tools() -> HashMap<&'static str, Run> {
         ("ducky_create_plan_template", |args, _| Box::pin(ducky_create_plan_template(args))),
         ("ducky_update_plan_template", |args, _| Box::pin(ducky_update_plan_template(args))),
         ("ducky_instantiate_plan_template", |args, who| Box::pin(ducky_instantiate_plan_template(args, who))),
+        ("ducky_delete_plan", |args, who| Box::pin(ducky_delete_plan(args, who))),
+        ("ducky_move_plan", |args, who| Box::pin(ducky_move_plan(args, who))),
+        ("ducky_delete_plan_template", |args, who| Box::pin(ducky_delete_plan_template(args, who))),
     ])
 }
 
@@ -614,7 +618,11 @@ async fn ducky_get_plan_template(args: Value) -> Value {
         Ok(api) => api,
         Err(out) => return reply(&args, &out),
     };
-    let out = match store::load_template(api, &arg_str(&args, "template_id")).await {
+    let tid = match template_key(api, &arg_str(&args, "template_id")).await {
+        Ok(tid) => tid,
+        Err(err) => return reply(&args, &json!({"ok": false, "error": err})),
+    };
+    let out = match store::load_template(api, &tid).await {
         Ok(Some(doc)) => template_reply(Ok(doc)),
         Ok(None) => json!({"ok": false, "error": "template not found"}),
         Err(err) => json!({"ok": false, "error": err}),
@@ -638,7 +646,11 @@ async fn ducky_update_plan_template(args: Value) -> Value {
         Err(out) => return reply(&args, &out),
     };
     let nodes = list_arg(&args, "nodes");
-    let saved = store::update_template(api, &arg_str(&args, "template_id"), given(&args, "title"), given(&args, "overview"), given(&args, "body_markdown"), nodes.as_ref()).await;
+    let tid = match template_key(api, &arg_str(&args, "template_id")).await {
+        Ok(tid) => tid,
+        Err(err) => return reply(&args, &json!({"ok": false, "error": err})),
+    };
+    let saved = store::update_template(api, &tid, given(&args, "title"), given(&args, "overview"), given(&args, "body_markdown"), nodes.as_ref()).await;
     reply(&args, &template_reply(saved))
 }
 
@@ -652,7 +664,11 @@ async fn ducky_instantiate_plan_template(args: Value, who: Value) -> Value {
         return reply(&args, &json!({"ok": false, "error": NO_CHAT}));
     }
     let root = project_root(api).await;
-    let out = match store::instantiate_template(api, &arg_str(&args, "template_id"), &cid, &root).await {
+    let tid = match template_key(api, &arg_str(&args, "template_id")).await {
+        Ok(tid) => tid,
+        Err(err) => return reply(&args, &json!({"ok": false, "error": err})),
+    };
+    let out = match store::instantiate_template(api, &tid, &cid, &root).await {
         Ok(plan) => {
             store::push_plan_updated(api, &plan);
             whole_plan_reply(&Value::Object(plan), true)
@@ -662,9 +678,183 @@ async fn ducky_instantiate_plan_template(args: Value, who: Value) -> Value {
     reply(&args, &out)
 }
 
+/// The template a caller named: its id, else the one template with that title (any case).
+/// Several with the title are refused; none answers the name as given, for the store to
+/// say it is not found.
+async fn template_key(api: &Api, given: &str) -> Result<String, String> {
+    let given = given.trim();
+    if given.is_empty() || store::load_template(api, given).await?.is_some() {
+        return Ok(given.to_string());
+    }
+    Ok(pick_template(&store::list_templates(api).await?, given)?.unwrap_or_else(|| given.to_string()))
+}
+
+fn pick_template(rows: &[Value], title: &str) -> Result<Option<String>, String> {
+    let wanted = title.trim().to_lowercase();
+    let hits: Vec<String> = rows.iter().filter(|row| s(&row["title"]).trim().to_lowercase() == wanted).map(|row| s(&row["id"])).collect();
+    match hits.as_slice() {
+        [] => Ok(None),
+        [one] => Ok(Some(one.clone())),
+        many => Err(format!("Several templates are titled {}: {}. Pass one id.", repr(&json!(title.trim())), many.join(", "))),
+    }
+}
+
+/// A change to a chat's plan made from another chat asks the person first; the plan's own
+/// chat and the person don't.
+fn needs_card(owner: &str, caller: &str) -> bool {
+    !caller.is_empty() && caller != owner
+}
+
+async fn person_says_yes(api: &Api, caller: &str, owner: &str, prompt: &str, title: &str) -> bool {
+    !needs_card(owner, caller) || crate::api::chats::tools::confirm(api, caller, prompt, title).await
+}
+
+async fn ducky_delete_plan(args: Value, who: Value) -> Value {
+    let api = match app() {
+        Ok(api) => api,
+        Err(out) => return reply(&args, &out),
+    };
+    let cid = plan_chat(&args, &who);
+    if cid.is_empty() {
+        return reply(&args, &json!({"ok": false, "error": NO_CHAT}));
+    }
+    let root = project_root(api).await;
+    let title = match store::load_plan(api, &cid, &root).await {
+        Ok(Some(plan)) => s(plan.get("title").unwrap_or(&Value::Null)),
+        Ok(None) => return reply(&args, &json!({"ok": false, "error": format!("Chat {cid} has no plan.")})),
+        Err(err) => return reply(&args, &json!({"ok": false, "error": err})),
+    };
+    let prompt = format!("Delete chat {cid}'s plan “{title}”? This can't be undone.");
+    if !person_says_yes(api, &context(&who), &cid, &prompt, "Delete plan").await {
+        return reply(&args, &json!({"ok": false, "error": "The person said no: the plan was kept."}));
+    }
+    let out = match store::delete_plan(api, &cid, &root).await {
+        Ok(deleted) => {
+            // No plan in the event: the windows read the chat's plan again and find none.
+            api.publish(vec![json!({"type": "plan_updated", "conv_id": cid})]);
+            json!({"ok": true, "deleted": deleted, "chat_id": cid})
+        }
+        Err(err) => json!({"ok": false, "error": err}),
+    };
+    reply(&args, &out)
+}
+
+/// The plan as it is (statuses, notes, owners) on another chat; the source loses it unless
+/// `keep_source`.
+async fn ducky_move_plan(args: Value, who: Value) -> Value {
+    let api = match app() {
+        Ok(api) => api,
+        Err(out) => return reply(&args, &out),
+    };
+    let named = arg_str(&args, "from_chat_id").trim().to_string();
+    let from = if named.is_empty() { context(&who) } else { named };
+    let to = arg_str(&args, "to_chat_id").trim().to_string();
+    if from.is_empty() || to.is_empty() {
+        return reply(&args, &json!({"ok": false, "error": "from_chat_id and to_chat_id required"}));
+    }
+    if from == to {
+        return reply(&args, &json!({"ok": false, "error": "The plan is already on that chat."}));
+    }
+    let root = project_root(api).await;
+    let Some(mut plan) = (match store::load_plan(api, &from, &root).await {
+        Ok(plan) => plan,
+        Err(err) => return reply(&args, &json!({"ok": false, "error": err})),
+    }) else {
+        return reply(&args, &json!({"ok": false, "error": format!("Chat {from} has no plan.")}));
+    };
+    let existing = store::load_plan(api, &to, &root).await.ok().flatten();
+    if let Some(err) = move_refusal(existing.as_ref(), &to) {
+        return reply(&args, &json!({"ok": false, "error": err}));
+    }
+    if let Err(err) = team::refuse_if_on_team_plan(api, &to, &root).await {
+        return reply(&args, &json!({"ok": false, "error": err}));
+    }
+    let caller = context(&who);
+    let keep = arg_bool(&args, "keep_source");
+    let title = s(plan.get("title").unwrap_or(&Value::Null));
+    let prompt = format!("{} the plan “{title}” from chat {from} to chat {to}?", if keep { "Copy" } else { "Move" });
+    let owns_a_side = caller.is_empty() || caller == from || caller == to;
+    if !owns_a_side && !crate::api::chats::tools::confirm(api, &caller, &prompt, "Move plan").await {
+        return reply(&args, &json!({"ok": false, "error": "The person said no: nothing was moved."}));
+    }
+    plan.insert("chat_id".into(), json!(to));
+    let saved = match store::save_plan(api, plan, &root, &crate::agent::plans::hooks::Caller { conv_id: caller, ..Default::default() }).await {
+        Ok(saved) => saved,
+        Err(err) => return reply(&args, &json!({"ok": false, "error": err})),
+    };
+    store::push_plan_updated(api, &saved);
+    if !keep {
+        if let Err(err) = store::delete_plan(api, &from, &root).await {
+            return reply(&args, &json!({"ok": false, "error": format!("Copied to {to}, but the source plan stayed: {err}")}));
+        }
+        api.publish(vec![json!({"type": "plan_updated", "conv_id": from})]);
+    }
+    let saved = Value::Object(saved);
+    let steps = tree::progress(&saved)["total"].clone();
+    reply(&args, &json!({"ok": true, "moved_to": to, "from": from, "kept_source": keep, "steps": steps}))
+}
+
+/// A plan only lands on a chat with no open plan of its own.
+fn move_refusal(existing: Option<&Doc>, to: &str) -> Option<String> {
+    let status = existing?.get("status").map(s).unwrap_or_default();
+    (!matches!(status.as_str(), "archived" | "finished" | "completed")).then(|| {
+        format!("Chat {to} already has an open plan. Close it (ducky_update_plan status=\"finished\") or delete it (ducky_delete_plan) first.")
+    })
+}
+
+async fn ducky_delete_plan_template(args: Value, who: Value) -> Value {
+    let api = match app() {
+        Ok(api) => api,
+        Err(out) => return reply(&args, &out),
+    };
+    let tid = match template_key(api, &arg_str(&args, "template_id")).await {
+        Ok(tid) => tid,
+        Err(err) => return reply(&args, &json!({"ok": false, "error": err})),
+    };
+    let title = match store::load_template(api, &tid).await {
+        Ok(Some(doc)) => s(doc.get("title").unwrap_or(&Value::Null)),
+        Ok(None) => return reply(&args, &json!({"ok": false, "error": "template not found"})),
+        Err(err) => return reply(&args, &json!({"ok": false, "error": err})),
+    };
+    let caller = context(&who);
+    let asked = format!("Delete the plan template “{title}”? This can't be undone.");
+    if !caller.is_empty() && !crate::api::chats::tools::confirm(api, &caller, &asked, "Delete template").await {
+        return reply(&args, &json!({"ok": false, "error": "The person said no: the template was kept."}));
+    }
+    let out = match store::delete_template(api, &tid).await {
+        Ok(deleted) => json!({"ok": true, "deleted": deleted, "template_id": tid}),
+        Err(err) => json!({"ok": false, "error": err}),
+    };
+    reply(&args, &out)
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    #[test]
+    fn a_template_is_found_by_one_title_in_any_case() {
+        let rows = [json!({"id": "t1", "title": "Ducky OS"}), json!({"id": "t2", "title": "Rattle OS"}), json!({"id": "t3", "title": "rattle os"})];
+        assert_eq!(super::pick_template(&rows, " ducky os "), Ok(Some("t1".to_string())));
+        assert_eq!(super::pick_template(&rows, "Godsim"), Ok(None));
+        assert!(super::pick_template(&rows, "Rattle OS").unwrap_err().contains("t2, t3"));
+    }
+
+    #[test]
+    fn only_another_chat_asks_the_person() {
+        assert!(!super::needs_card("c", "c"), "its own plan");
+        assert!(!super::needs_card("c", ""), "the person");
+        assert!(super::needs_card("c", "other"));
+    }
+
+    #[test]
+    fn a_plan_moves_only_onto_a_chat_without_an_open_one() {
+        let open = json!({"status": "open"}).as_object().cloned().unwrap();
+        let done = json!({"status": "finished"}).as_object().cloned().unwrap();
+        assert!(super::move_refusal(None, "t").is_none());
+        assert!(super::move_refusal(Some(&done), "t").is_none());
+        assert!(super::move_refusal(Some(&open), "t").unwrap().contains("already has an open plan"));
+    }
 
     #[test]
     fn a_section_or_a_done_step_never_asks_the_tick_gate() {

@@ -4,7 +4,7 @@
 //!
 //! Ported: `ducky_group_members`, `ducky_group_get_lanes`, `ducky_group_set_lane`,
 //! `ducky_group_set_leader`, `ducky_group_stop`, `ducky_agent_send`, `ducky_agent_inbox`,
-//! `ducky_group_create`, `ducky_create_folder`, `ducky_group_add_member`, `ducky_group_invite`,
+//! `ducky_group_create`, `ducky_create_folder`, `ducky_group_add_member`, `ducky_group_remove_member`, `ducky_group_invite`,
 //! `ducky_team_status`, `ducky_team_lock`, `ducky_agent_list`, `ducky_agent_transcript`,
 //! `ducky_agent_stop`, `ducky_append_chat_message`, `ducky_send_chat_message`, `ducky_spawn_chat`,
 //! `ducky_recycle_member`, `ducky_finish_team`, `ducky_swarm_create` (a goal with its jobs, and
@@ -79,6 +79,7 @@ pub fn tools() -> HashMap<&'static str, Run> {
         tool!("ducky_group_create", group_create),
         tool!("ducky_create_folder", create_folder),
         tool!("ducky_group_add_member", group_add_member),
+        tool!("ducky_group_remove_member", group_remove_member),
         tool!("ducky_group_invite", group_invite),
         tool!("ducky_team_status", team_status),
         tool!("ducky_team_lock", team_lock),
@@ -381,6 +382,51 @@ async fn group_add_member(args: &Value, _who: &Value) -> Out {
         ("move_folder", args.get("move_folder").filter(|v| !v.is_null()).cloned().unwrap_or(json!(true))),
     ]);
     ok("group_add_member", crate::api::chats::group_add_member(app()?, sent).await?)
+}
+
+/// Who may take `member` off a group: the person (`me` empty), the member itself (leaving),
+/// or a leader of the group or of a group it is nested in.
+fn may_remove(me: &str, member: &str, leaders: &[String]) -> bool {
+    me.is_empty() || me == member || leaders.iter().any(|leader| leader == me)
+}
+
+/// `ducky_group_remove_member`: take a member off a group's roster and out of its folder.
+/// No member = the calling chat leaves; no group = the caller's own group.
+async fn group_remove_member(args: &Value, who: &Value) -> Out {
+    let api = app()?;
+    let me = caller(who);
+    let named = trimmed(args, "member_conv_id");
+    let member = if named.is_empty() { me.clone() } else { named };
+    if member.is_empty() {
+        return Err("member_conv_id required".into());
+    }
+    let given = trimmed(args, "group_id");
+    let hub = if given.is_empty() { own_group(&api, &member).await } else { resolve_group_hub_id(&api, &given, "").await? };
+    if hub.is_empty() || hub == member {
+        return Err("This chat is in no group. Pass group_id (a group hub id from ducky_group_members).".into());
+    }
+    let listed = seats::group_lane_authorities(Arc::clone(&api), fields([("group_id", json!(hub))])).await?;
+    let leaders: Vec<String> = listed.as_array().into_iter().flatten().map(pystr).collect();
+    if !may_remove(&me, &member, &leaders) {
+        let ask = leaders.first().map_or_else(|| "ask the person".to_string(), |lead| format!("ask its leader (chat {lead})"));
+        return Err(format!("Only the member itself, the group's leader or the person can take a member off a group: {ask}."));
+    }
+    let roster = ok("group_members", groups::group_members(Arc::clone(&api), fields([("group_id", json!(hub))])).await?)?;
+    let on_it = roster["group_members"].as_array().into_iter().flatten().any(|row| pystr(&row["member_conv_id"]) == member);
+    let filed = chat(&api, &member).await.is_some_and(|c| field(&c, "parent_conv_id") == hub);
+    if !on_it && !filed {
+        return Err(format!("Chat {member} is not a member of group {hub}."));
+    }
+    let was_leader = field(&roster, "leader_conv_id") == member;
+    let sent = fields([("group_id", json!(hub)), ("member_conv_id", json!(member))]);
+    let mut out = ok("group_remove", crate::api::chats::group_remove(Arc::clone(&api), sent).await?)?;
+    out["removed"] = json!(member);
+    out["group_id"] = json!(hub);
+    out["folder_id"] = json!(chat(&api, &member).await.map(|c| field(&c, "folder_id")).unwrap_or_default());
+    if was_leader {
+        out["note"] = json!("It led the group: the first member left leads it now (leader_conv_id).");
+    }
+    Ok(out)
 }
 
 /// `_resolve_group_hub_id(group_id, folder_id)`: a hub, a member's group, or a group
@@ -1272,6 +1318,15 @@ mod tests {
         assert_eq!(sender(" a ", &json!({"conv_id": "me"})), "a");
         assert_eq!(sender("", &json!({"conv_id": "me"})), "me");
         assert_eq!(sender("", &json!({})), "");
+    }
+
+    #[test]
+    fn a_member_leaves_itself_and_only_a_leader_or_the_person_removes_others() {
+        let leaders = ["lead".to_string(), "outer".to_string()];
+        assert!(may_remove("m", "m", &leaders), "leaving");
+        assert!(may_remove("", "m", &leaders), "the person");
+        assert!(may_remove("outer", "m", &leaders), "an outer group's leader");
+        assert!(!may_remove("stranger", "m", &leaders));
     }
 
     #[test]

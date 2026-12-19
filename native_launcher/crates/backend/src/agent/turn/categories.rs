@@ -119,14 +119,15 @@ const PANEL: &[&str] = &[
     "ducky_list_tasks", "ducky_create_task", "ducky_add_task_phase", "ducky_task_handoff", "ducky_verify_task", "ducky_create_plan",
     "ducky_update_plan", "ducky_get_plan", "ducky_list_plans", "ducky_plan_add_node", "ducky_plan_update_node", "ducky_plan_delete_node",
     "ducky_plan_move_node", "ducky_list_plan_templates", "ducky_get_plan_template", "ducky_create_plan_template",
-    "ducky_update_plan_template", "ducky_instantiate_plan_template", "ducky_settings_schema", "ducky_settings_get",
+    "ducky_update_plan_template", "ducky_instantiate_plan_template", "ducky_delete_plan", "ducky_move_plan",
+    "ducky_delete_plan_template", "ducky_settings_schema", "ducky_settings_get",
     "ducky_appearance_get", "ducky_skills_list_packs", "ducky_mcp_list_plugins", "ducky_profile_list", "ducky_profile_get",
     "ducky_plugin_list", "ducky_plugin_read_file", "ducky_plugin_reference", "ducky_plugin_errors", "ducky_verse_template_list",
     "ducky_verse_template_get", "ducky_find_tools",
     // delegation
     "ducky_list_duckies", "ducky_spawn_chat", "ducky_send_chat_message", "ducky_recycle_subagent", "ducky_recycle_member",
     "ducky_fresh_session", "ducky_compact_session", "ducky_read_chat", "ducky_group_create", "ducky_group_invite", "ducky_set_muted", "ducky_group_stop",
-    "ducky_group_members", "ducky_group_set_leader", "ducky_group_add_member", "ducky_agent_list", "ducky_agent_send", "ducky_agent_inbox",
+    "ducky_group_members", "ducky_group_set_leader", "ducky_group_add_member", "ducky_group_remove_member", "ducky_agent_list", "ducky_agent_send", "ducky_agent_inbox",
     "ducky_answer_question",
     // the Store
     "ducky_store_categories", "ducky_store_search", "ducky_store_get", "ducky_store_install", "ducky_store_update",

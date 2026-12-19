@@ -19,6 +19,10 @@ pub const HOST_DISK_TOOLS: &[&str] = &[
     "workspace_list_verse_errors", "workspace_open_verse_file", "workspace_compile_verse", "workspace_push_verse_changes", "skill_read_subskill",
     "skill_search", "uefn_skill", "search_verse_digest", "get_verse_api", "list_verse_digests", "list_verse_types", "list_verse_devices",
     "list_verse_modules",
+    // Project memory: every agent is told to save what it learns, so a coding agent's own
+    // tool list must carry them (they are the `uefn` plugin's tools).
+    "project_memory_list", "project_memory_get", "project_memory_save", "project_memory_append", "project_memory_delete",
+    "ducky_memory_overview",
 ];
 /// Arguments the server fills in itself.
 const HIDDEN_ARGS: &[&str] = &["pretty"];

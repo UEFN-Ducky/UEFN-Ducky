@@ -133,6 +133,10 @@ give each member its own plan before handing work over.
 - **Before you make a group,** look for one that already does this job
   (`ducky_list_chats`: groups and their `parent_conv_id`) and reuse it.
 - **When the job is done,** archive the whole group; its members and nested groups go with it.
+- **Leave a team:** `ducky_group_remove_member()` (no arguments) takes your chat off your
+  group's roster and out of its folder; then it can make a plan of its own. A leader removes
+  a member with `ducky_group_remove_member(group_id, member_conv_id)`. A leader that leaves
+  hands the group to the first member left.
 
 A member can run on an external coding agent: `ducky_spawn_chat(…,
 coding_agent="claude_code" | "codex" | "cursor")`, or automatically when the

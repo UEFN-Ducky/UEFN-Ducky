@@ -1257,6 +1257,46 @@
    "type": "object"
   }
  },
+ "ducky_delete_plan": {
+  "description": "Delete a chat's plan for good (default: your own chat's). Another chat's plan asks the\nperson first. To keep it listed, close it instead: ducky_update_plan(status=\"finished\").",
+  "input": {
+   "properties": {
+    "chat_id": {
+     "default": "",
+     "title": "Chat Id",
+     "type": "string"
+    },
+    "pretty": {
+     "default": false,
+     "title": "Pretty",
+     "type": "boolean"
+    }
+   },
+   "title": "ducky_delete_planArguments",
+   "type": "object"
+  }
+ },
+ "ducky_delete_plan_template": {
+  "description": "Delete a plan template for good, by its id or its title. Asks the person first; plans\nalready made from it keep their steps.",
+  "input": {
+   "properties": {
+    "pretty": {
+     "default": false,
+     "title": "Pretty",
+     "type": "boolean"
+    },
+    "template_id": {
+     "title": "Template Id",
+     "type": "string"
+    }
+   },
+   "required": [
+    "template_id"
+   ],
+   "title": "ducky_delete_plan_templateArguments",
+   "type": "object"
+  }
+ },
  "ducky_find": {
   "description": "Find the person's own things by name (projects, videos, pictures, cards, pages, files)\nin every plugin, only in copies they can open (Local and their teams). Call it FIRST when\nthe person names something they have (\"the promo\", \"my logo\") — before offering to make\nor pay for one. Each hit says which plugin and copy holds it and `open_with`: the plugin\ntool that opens it (call it via ducky_call_tool). `plugin` limits it to one plugin id.\n",
   "input": {
@@ -1708,6 +1748,30 @@
     "group_id"
    ],
    "title": "ducky_group_membersArguments",
+   "type": "object"
+  }
+ },
+ "ducky_group_remove_member": {
+  "description": "Take a member off a group: off its roster and out of its folder. No member_conv_id =\nyou leave your own group (then you can make a plan of your own); no group_id = the member's\ngroup. The member itself, the group's leader (or an outer group's) or the person may. A\nleader that leaves hands the group to the first member left.",
+  "input": {
+   "properties": {
+    "group_id": {
+     "default": "",
+     "title": "Group Id",
+     "type": "string"
+    },
+    "member_conv_id": {
+     "default": "",
+     "title": "Member Conv Id",
+     "type": "string"
+    },
+    "pretty": {
+     "default": false,
+     "title": "Pretty",
+     "type": "boolean"
+    }
+   },
+   "title": "ducky_group_remove_memberArguments",
    "type": "object"
   }
  },
@@ -2282,6 +2346,37 @@
     "folder_id"
    ],
    "title": "ducky_move_chatArguments",
+   "type": "object"
+  }
+ },
+ "ducky_move_plan": {
+  "description": "Move a plan to another chat as it is: statuses, notes and owners go with it.\nfrom_chat_id defaults to your own chat; keep_source=true copies it instead. The other chat\nmust have no open plan. Moving between two chats that are not yours asks the person first.",
+  "input": {
+   "properties": {
+    "from_chat_id": {
+     "default": "",
+     "title": "From Chat Id",
+     "type": "string"
+    },
+    "keep_source": {
+     "default": false,
+     "title": "Keep Source",
+     "type": "boolean"
+    },
+    "pretty": {
+     "default": false,
+     "title": "Pretty",
+     "type": "boolean"
+    },
+    "to_chat_id": {
+     "title": "To Chat Id",
+     "type": "string"
+    }
+   },
+   "required": [
+    "to_chat_id"
+   ],
+   "title": "ducky_move_planArguments",
    "type": "object"
   }
  },

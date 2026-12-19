@@ -243,7 +243,7 @@ many agents you can start.
 | `workspace_search` (`output_mode="files"` first), `workspace_file_outline`, `workspace_read_file` | The code a step will change: real file paths, function names, line numbers for **Files** and **Why**. |
 | `workspace_git` (`log`, `show`, `grep`, `blame`) | What already changed, and the code at a given commit (`show <ref>:<path>`) when your checkout is behind. |
 | `ducky_list_plans`, `ducky_get_plan` | A plan this chat or project already has: extend it, never start a second one. |
-| `ducky_list_plan_templates`, `ducky_instantiate_plan_template(template_id)` | A saved shape that fits (try `verify-loop`). |
+| `ducky_list_plan_templates`, `ducky_instantiate_plan_template(template_id)` | A saved shape that fits (try `verify-loop`). `template_id` takes the template's id or its exact title. |
 | `ducky_list_duckies` | Which profiles exist, before you name a **Ducky:** per section. A team never creates a profile. |
 | `ducky_ask_user` | The person's own decisions, all in ONE card (up to 8 questions), before the plan depends on them. |
 
@@ -257,7 +257,10 @@ many agents you can start.
 | `ducky_plan_move_node(node_id, parent_id, index)` | Reorder, or move a step to another section. |
 | `ducky_plan_delete_node(node_id)` | Remove a step and its children. Prefer `status="cancelled"` with the reason when the step was real work that is no longer needed. |
 | `ducky_update_plan` | The plan's own title, overview or body; `status="finished"` with `reason` closes it. Use the node tools for steps. |
+| `ducky_move_plan(to_chat_id, from_chat_id, keep_source)` | The plan is in the wrong chat: move it as it is (statuses, notes, owners). The target must have no open plan; `keep_source=true` copies. |
+| `ducky_delete_plan(chat_id)` | Remove a wrong or dead plan for good (another chat's asks the person). To keep it listed, close it with `ducky_update_plan(status="finished")` instead. |
 | `ducky_create_plan_template` | Save a shape worth reusing, only when the person asks. |
+| `ducky_delete_plan_template(template_id)` | An old template the person no longer wants (id or title; asks the person). |
 
 **Seating a team**
 

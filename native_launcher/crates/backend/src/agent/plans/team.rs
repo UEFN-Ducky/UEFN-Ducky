@@ -130,7 +130,7 @@ pub async fn refuse_if_on_team_plan(api: &Api, chat_id: &str, root: &str) -> Res
     let Some(team) = team_plan_for(api, chat_id, root).await? else { return Ok(()) };
     let lead = s(&team["chat_id"]);
     Err(format!(
-        "This chat is on its team's plan “{}” (coordinator chat {lead}). A team works in ONE plan, so don't make another. To split your step, add sub-steps under it there: ducky_plan_add_node(chat_id=\"{lead}\", parent_id=<your step id>, content=..., body_markdown=...). Work outside your steps: ask the coordinator to add a step for it.",
+        "This chat is on its team's plan “{}” (coordinator chat {lead}). A team works in ONE plan, so don't make another. To split your step, add sub-steps under it there: ducky_plan_add_node(chat_id=\"{lead}\", parent_id=<your step id>, content=..., body_markdown=...). Work outside your steps: ask the coordinator to add a step for it. Work that is not the team's: leave the team first (ducky_group_remove_member with no arguments), then make your own plan.",
         title_of(&team)
     ))
 }
