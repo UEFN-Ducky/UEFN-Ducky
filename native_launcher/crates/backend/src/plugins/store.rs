@@ -94,7 +94,7 @@ fn read_members(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
         if file.is_dir() {
             continue;
         }
-        let name = file.name().to_string();
+        let name = file.name().map_err(|error| format!("Invalid zip: {error}"))?.to_string();
         let mut payload = Vec::with_capacity(file.size() as usize);
         file.read_to_end(&mut payload).map_err(|error| format!("Corrupt zip entry {name}: Bad CRC-32 (refusing install): {error}"))?;
         out.push((name, payload));

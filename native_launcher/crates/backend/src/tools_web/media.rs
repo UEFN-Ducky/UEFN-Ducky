@@ -96,7 +96,7 @@ fn install_from(archive: &[u8]) -> Result<(), String> {
         let mut found = Vec::new();
         for i in 0..zip.len() {
             let mut member = zip.by_index(i).map_err(|_| "The ffmpeg download was corrupted.".to_string())?;
-            let Some(leaf) = wanted_member(member.name()) else { continue };
+            let Some(leaf) = wanted_member(&member.name().map_err(|_| "The ffmpeg download was corrupted.".to_string())?) else { continue };
             let mut bytes = Vec::new();
             member.read_to_end(&mut bytes).map_err(|_| "The ffmpeg download was corrupted.".to_string())?;
             std::fs::write(staging.join(&leaf), bytes).map_err(failed)?;

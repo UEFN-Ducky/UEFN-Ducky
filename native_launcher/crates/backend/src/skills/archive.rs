@@ -61,7 +61,7 @@ fn ref_name(entry: &str) -> Option<String> {
 /// `validate_skill_pack_archive`. `stem` names the pack when nothing inside does.
 pub fn validate(data: Vec<u8>, stem: &str) -> Result<Contents, String> {
     let mut zip = zip::ZipArchive::new(Cursor::new(data)).map_err(|_| "File is not a zip file".to_string())?;
-    let names: Vec<String> = (0..zip.len()).filter_map(|i| zip.by_index(i).ok().map(|f| f.name().to_string())).collect();
+    let names: Vec<String> = (0..zip.len()).filter_map(|i| zip.by_index(i).ok().and_then(|f| f.name().ok().map(|n| n.to_string()))).collect();
     let mut contents = Contents { pack_id: String::new(), label: String::new(), files: Vec::new(), export_meta: None, names, zip };
     if contents.names.iter().any(|n| n == EXPORT_META_FILE) {
         let raw = contents.bytes(EXPORT_META_FILE)?;

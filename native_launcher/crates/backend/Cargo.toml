@@ -52,7 +52,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 # The editor's verse-lsp (verse_editor/lsp.rs): the WebSocket handshake's hash, and
 # UEFN's Verse.vsix, which holds the program when no copy of it is found.
 sha1 = "0.10"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 # Ducky link's key agreement and the remote PCs' signed trust (ducky_link, panel_rest/remote_trust.rs).
 p256 = { version = "0.13", features = ["ecdsa", "ecdh", "pkcs8", "pem"] }
 # The Store's Ed25519 signature over an app update's manifest (api/update/sign.rs).

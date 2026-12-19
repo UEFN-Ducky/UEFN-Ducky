@@ -114,9 +114,9 @@ fn extract(archive: &Path, stage: &Path) -> Result<(), String> {
     let file = std::fs::File::open(archive).map_err(|error| error.to_string())?;
     let mut package = zip::ZipArchive::new(file).map_err(|error| error.to_string())?;
     let mut names: Vec<String> = REQUIRED.iter().filter(|name| **name != VAD).map(|name| name.to_string()).collect();
-    for entry in package.file_names() {
+    for entry in package.file_names().flatten() {
         if entry.starts_with("Release/ggml-cpu-") && entry.ends_with(".dll") {
-            let name = entry.rsplit('/').next().unwrap_or(entry).to_string();
+            let name = entry.rsplit('/').next().unwrap_or(&entry).to_string();
             if !names.contains(&name) {
                 names.push(name);
             }

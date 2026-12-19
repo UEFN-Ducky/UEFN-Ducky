@@ -649,7 +649,7 @@ fn unzip_into(archive: &Path, staged: &Path) -> Result<(), String> {
     for at in 0..package.len() {
         let entry = package.by_index(at).map_err(|error| error.to_string())?;
         if entry.enclosed_name().is_none() {
-            return Err(format!("unsafe path in the archive: {}", entry.name()));
+            return Err(format!("unsafe path in the archive: {}", entry.name().unwrap_or_default()));
         }
     }
     package.extract(staged).map_err(|error| error.to_string())
