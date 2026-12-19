@@ -1498,7 +1498,17 @@ impl Store for Live {
             (st.name.clone(), st.port)
         };
         if self.removed {
-            self.panel("sandbox_vm_start", json!({}))?;
+            // A first set-up answers `setting_up` until it is done: asked again, bounded.
+            let deadline = Instant::now() + UP;
+            loop {
+                match self.panel("sandbox_vm_start", json!({})) {
+                    Err(why) if why.contains("(setting_up)") && Instant::now() < deadline => std::thread::sleep(Duration::from_secs(10)),
+                    started => {
+                        started?;
+                        break;
+                    }
+                }
+            }
             self.removed = false;
         }
         let generation = self.volumes()?["generation"].clone();
