@@ -580,6 +580,9 @@ impl Operations {
         };
         note(&job.key, &job.owner, &job.resource, generation, &ended);
         self.release_temps(&job, &release);
+        // A service job (the Compose page's apply or a service button) changed containers: the
+        // rows and the agents' reads show it now. Outside the lock; a no-op before the inventory exists.
+        super::inventory::services_changed();
         job
     }
 

@@ -464,13 +464,30 @@ async fn sandbox_clear(args: Value, who: Value) -> Value {
 
 // The reads take scope from `who` only: a `conv_id` in the arguments is never looked at.
 async fn sandbox_inventory(args: Value, who: Value) -> Value {
+    fresh_services().await;
     let (kind, cursor) = (arg_str(&args, "kind"), arg_str(&args, "cursor"));
     reply(&args, &agent_reads::answer(&who, scoped_feed(), |feed, me| agent_reads::inventory(feed, me, &kind, &cursor)))
 }
 
 async fn sandbox_inspect_service(args: Value, who: Value) -> Value {
+    fresh_services().await;
     let name = arg_str(&args, "name");
     reply(&args, &agent_reads::answer(&who, scoped_feed(), |feed, me| agent_reads::inspect_service(feed, me, &name)))
+}
+
+/// An agent's read sees the services as they are without the tab open: a `service` shelf
+/// never listed, or stale (nothing lists it when no tab ticks), is listed once now. A
+/// sleeping engine isn't probed (`Inventory::refresh`). No loop, no timer.
+pub(crate) fn services_fresh(inv: &Inventory) {
+    if inv.snapshot("service").is_none_or(|s| s.stale) {
+        inv.refresh("service");
+    }
+}
+
+async fn fresh_services() {
+    if let Some(inv) = inventory::shared() {
+        let _ = tokio::task::spawn_blocking(move || services_fresh(&inv)).await;
+    }
 }
 
 /// A job id as a number or as its text; anything else is None.
@@ -1001,7 +1018,7 @@ pub(crate) fn stack_call(me: &agent_reads::Caller, sandbox: &std::path::Path, do
     let Some(feed) = scoped_feed() else { return agent_reads::unsupported() };
     let cap_mb = super::resource_control::budgets().containers.memory_mb;
     let images = StackImages { owner: agent_actions::owner(me), chat: me.chat.clone() };
-    super::containers::with_live(&me.chat, &me.project, sandbox, |live| {
+    let out = super::containers::with_live(&me.chat, &me.project, sandbox, |live| {
         let ctx = stacks::Ctx {
             me,
             sandbox,
@@ -1017,7 +1034,11 @@ pub(crate) fn stack_call(me: &agent_reads::Caller, sandbox: &std::path::Path, do
         };
         f(&ctx)
     })
-    .unwrap_or_else(down)
+    .unwrap_or_else(down);
+    // Every stack change (up, down, a project or service action) ends here: the rows and the
+    // agents' reads show it now, not when a tab next lists them.
+    super::inventory::services_changed();
+    out
 }
 
 /// A stack tool: the caller (a `conv_id` argument is `untrusted_caller`), the Allow card for
@@ -1741,6 +1762,45 @@ mod tests {
         assert!(!out.to_string().contains("their/db"));
         assert_eq!(super::agent_reads::inspect_service(&feed, &me, "their/db")["code"], "not_found");
         assert_eq!(probe.0.load(Ordering::SeqCst), 1, "reading the feed never probes");
+    }
+
+    #[test]
+    fn an_agents_read_lists_the_services_once_when_no_tab_did() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use crate::sandbox::inventory::{Inventory, Probe, Row};
+        use crate::sandbox::vm::EngineState;
+        struct Up(AtomicUsize, EngineState);
+        impl Probe for Up {
+            fn state(&self) -> EngineState {
+                self.1.clone()
+            }
+            fn list(&self, kind: &str) -> Result<Vec<Row>, String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let row = |name: &str, chat: &str| Row { id: name.into(), kind: kind.into(), name: name.into(), owner_chat: chat.into(), state: "running".into(), detail: String::new() };
+                Ok(vec![row("shop-db-1", "chat-a"), row("shop-api-1", "chat-a"), row("shop-web-1", "chat-a"), row("blog-web-1", "chat-b")])
+            }
+        }
+        // A stack just came up and no tab is open: nothing listed the services yet.
+        let probe = Arc::new(Up(AtomicUsize::new(0), EngineState::Ready));
+        let inv = Inventory::new(probe.clone(), &["service"], Arc::new(|| 1_000u64));
+        let me = super::agent_reads::Caller { chat: "chat-a".into(), project: "P".into() };
+        super::services_fresh(&inv);
+        let out = super::agent_reads::inventory(&super::InventoryFeed(inv.clone()), &me, "service", "");
+        assert_eq!(out["items"].as_array().unwrap().len(), 3, "its own three only: {out}");
+        assert!(!out.to_string().contains("blog-web-1"));
+        assert_eq!(super::agent_reads::inspect_service(&super::InventoryFeed(inv.clone()), &me, "shop-api-1")["ok"], true);
+        // Fresh now: the next read lists nothing again.
+        super::services_fresh(&inv);
+        assert_eq!(probe.0.load(Ordering::SeqCst), 1);
+        // A sleeping engine is never probed (nor woken) by a read.
+        let asleep = Arc::new(Up(AtomicUsize::new(0), EngineState::Sleeping));
+        super::services_fresh(&Inventory::new(asleep.clone(), &["service"], Arc::new(|| 1_000u64)));
+        assert_eq!(asleep.0.load(Ordering::SeqCst), 0);
+        // Every stack change relists through `stack_call`.
+        let tools = include_str!("tools.rs");
+        let call = &tools[tools.find("pub(crate) fn stack_call(").unwrap()..tools.find("async fn stack_tool(").unwrap()];
+        assert!(call.contains("super::inventory::services_changed();"));
     }
 
     #[test]

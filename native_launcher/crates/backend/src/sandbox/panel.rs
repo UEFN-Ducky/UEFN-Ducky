@@ -637,6 +637,19 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
                     crate::sandbox::tools::tab_kube_action(&chat, &pick(&args, "action"), &page).await
                 }
             }
+            // Remove: the row's own Delete for that service's container (its named volume stays).
+            "sandbox_service_action" if pick(&args, "action") == "remove" => {
+                let rows: Vec<Row> = inventory::shared().map(|inv| inv.snapshots().into_iter().flat_map(|s| s.rows).collect()).unwrap_or_default();
+                match service_row(&args, &rows) {
+                    Ok(row_id) => {
+                        let mut click = Fields::new();
+                        click.insert("row_id".into(), json!(row_id));
+                        click.insert("action".into(), json!("delete"));
+                        row_action("sandbox_action", click).await
+                    }
+                    Err(no) => no,
+                }
+            }
             "sandbox_service_action" | "sandbox_build_start" | "sandbox_image_transfer" => match service_change(name, &args) {
                 // The one checked path: no change starts around `submit`'s checks.
                 Ok(change) => {
@@ -1047,6 +1060,24 @@ fn service_change(name: &str, args: &Fields) -> Result<crate::sandbox::project_s
         last_good: None,
         temps: Vec::new(),
     })
+}
+
+/// The Compose page's service as the row its Remove deletes: the asking chat's container
+/// whose compose service (or own name) it is; `project` narrows it when the page sends one.
+fn service_row(args: &Fields, rows: &[Row]) -> Result<String, Value> {
+    let chat = [pick(args, "chat_id"), pick(args, "conv_id")].into_iter().find(|c| !c.is_empty()).unwrap_or_default();
+    if chat.is_empty() {
+        return Err(refusal("invalid", "sandbox_service_action needs the chat whose service it removes (chat_id).".into(), None));
+    }
+    let (service, project) = (pick(args, "service"), pick(args, "project"));
+    rows.iter()
+        .find(|r| {
+            let detail: Value = serde_json::from_str(&r.detail).unwrap_or_default();
+            let field = |key: &str| detail[key].as_str().unwrap_or_default().to_string();
+            r.kind == "service" && r.owner_chat == chat && (field("service") == service || r.name == service) && (project.is_empty() || field("project") == project)
+        })
+        .map(|r| r.id.clone())
+        .ok_or_else(|| refusal("not_found", format!("No service '{service}' of this chat in the Sandbox tab; nothing was removed."), Some("Refresh the rows, then remove it again.")))
 }
 
 /// The name of `chat`'s applied compose project that runs `service`, from the stack ledger.
@@ -5158,6 +5189,30 @@ mod tests {
         fn cluster(&self) -> Result<(), String> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn the_compose_pages_remove_deletes_that_services_row_of_its_own_chat() {
+        let row = |id: &str, chat: &str, project: &str, service: &str| Row {
+            id: id.into(),
+            kind: "service".into(),
+            name: format!("{project}-{service}-1"),
+            owner_chat: chat.into(),
+            state: "running".into(),
+            detail: json!({"project": project, "service": service}).to_string(),
+        };
+        let rows = [row("w1", "chat-a", "ducky-aaaa-shop", "web"), row("d1", "chat-a", "ducky-aaaa-shop", "db"), row("x1", "chat-b", "ducky-bbbb-shop", "db")];
+        let ask = |pairs: &[(&str, Value)]| service_row(&fields(pairs), &rows);
+        assert_eq!(ask(&[("service", json!("db")), ("chat_id", json!("chat-a"))]), Ok("d1".to_string()));
+        assert_eq!(ask(&[("service", json!("db")), ("conv_id", json!("chat-b"))]), Ok("x1".to_string()));
+        assert_eq!(ask(&[("service", json!("ducky-aaaa-shop-web-1")), ("chat_id", json!("chat-a"))]), Ok("w1".to_string()), "by its container name too");
+        assert_eq!(ask(&[("service", json!("web")), ("chat_id", json!("chat-b"))]).unwrap_err()["code"], "not_found", "never another chat's");
+        assert_eq!(ask(&[("service", json!("db")), ("chat_id", json!("chat-a")), ("project", json!("other"))]).unwrap_err()["code"], "not_found");
+        assert_eq!(ask(&[("service", json!("db"))]).unwrap_err()["code"], "invalid");
+        // The same code as the row's Delete: `remove_container` (container gone, volume kept).
+        let builtin = body_of("builtin");
+        assert!(builtin.contains("click.insert(\"action\".into(), json!(\"delete\"));") && builtin.contains("row_action(\"sandbox_action\", click)"), "remove is the row's delete");
+        assert!(include_str!("mod.rs").contains("actions::remove_container(&ctx, &click, &row.owner_chat, &row.name"));
     }
 
     #[test]
