@@ -2327,12 +2327,13 @@ fn backup_answer(io: &dyn VolumeIo, vols: &[Volume], volume_id: &str, protected:
 
 /// `sandbox_backups(row_id, cursor)`: `SandboxPage<SandboxBackup>`, newest first, each one
 /// re-checked with `verify` (`verified` false names a damaged or missing archive). A volume
-/// the store no longer lists, with no engine running (Ducky's VM removed), is read from the
-/// asking `chats`' own backups folders on disk: a protected backup outlives the VM.
-fn backups_answer(vols: &[Volume], chats: &[String], volume_id: &str, cursor: &str, dir_of: &dyn Fn(&str) -> PathBuf, engine_up: bool) -> Value {
+/// the store no longer lists (Ducky's VM was removed, and its records with it) is read from the
+/// asking `chats`' own backups folders on disk: a protected backup outlives the VM. A running
+/// backend may still believe in an engine another process removed, so this never asks it.
+fn backups_answer(vols: &[Volume], chats: &[String], volume_id: &str, cursor: &str, dir_of: &dyn Fn(&str) -> PathBuf) -> Value {
     let dirs: Vec<PathBuf> = match find_volume(vols, volume_id) {
         Ok(v) => vec![dir_of(&v.key.chat)],
-        Err(_) if !engine_up => chats.iter().map(|chat| dir_of(chat)).collect(),
+        Err(_) if !chats.is_empty() => chats.iter().map(|chat| dir_of(chat)).collect(),
         Err(refused) => return refused,
     };
     let mut all: Vec<(PathBuf, Manifest)> = dirs.iter().flat_map(|dir| backups_of(dir, volume_id)).collect();
@@ -2454,8 +2455,7 @@ fn backups_live(name: &str, args: &Fields, inv: Option<&Inventory>) -> Value {
     let answer = containers::with_live(&first, &first, &root, |ctx| {
         let vols = listed(ctx.volumes, &chats);
         if name == "sandbox_backups" {
-            let engine_up = crate::sandbox::vm::engine::started().is_some();
-            return backups_answer(&vols, &chats, &pick(args, "row_id"), &pick(args, "cursor"), &backups_dir, engine_up);
+            return backups_answer(&vols, &chats, &pick(args, "row_id"), &pick(args, "cursor"), &backups_dir);
         }
         if name == "sandbox_volume_cutover" {
             // The index only: no engine call. `builtin` is only reached by a local caller.
@@ -4157,7 +4157,7 @@ mod tests {
         let made = backup_answer(&io, &vols, &engine, false, &dir_of, u64::MAX, &[], 100);
         assert_eq!(made["job"]["state"], "done", "{made}");
         assert_eq!(made["job"]["integrity"], "pass");
-        let listed = backups_answer(&vols, &[], &engine, "", &dir_of, true);
+        let listed = backups_answer(&vols, &[], &engine, "", &dir_of);
         assert_eq!(listed["items"].as_array().map(Vec::len), Some(1), "{listed}");
         assert_eq!(listed["items"][0]["verified"], true);
         assert_eq!((&listed["items"][0]["protected"], &listed["items"][0]["label"]), (&json!(false), &Value::Null));
@@ -4165,7 +4165,7 @@ mod tests {
         let kept = backup_answer(&io, &vols, &engine, true, &dir_of, u64::MAX, &[], 101);
         let manifest: Value = serde_json::from_slice(&std::fs::read(kept["job"]["backup"]["manifest"].as_str().unwrap()).unwrap()).unwrap();
         assert_eq!(manifest["protected"], true, "{manifest}");
-        let listed = backups_answer(&vols, &[], &engine, "", &dir_of, true);
+        let listed = backups_answer(&vols, &[], &engine, "", &dir_of);
         assert_eq!((&listed["items"][0]["protected"], &listed["items"][0]["label"], &listed["items"][0]["verified"]), (&json!(true), &json!("protected"), &json!(true)), "newest first: {listed}");
         assert_eq!(listed["items"][1]["protected"], false);
         assert_eq!((&listed["items"][0]["id"], &listed["items"][1]["id"]), (&kept["job"]["id"], &made["job"]["id"]));
@@ -4174,7 +4174,7 @@ mod tests {
     }
 
     #[test]
-    fn backups_list_from_disk_once_the_engine_is_gone_for_the_asking_chat_only() {
+    fn backups_list_from_disk_once_the_volume_is_listed_no_more_for_the_asking_chat_only() {
         let (store, io, engine) = shop_db();
         let base = scratch("backups-gone");
         let dir_of = |chat: &str| base.join(chat);
@@ -4185,14 +4185,16 @@ mod tests {
         let theirs = backup_answer(&io, &vols, &engine, false, &|_: &str| base.join("chat-b"), u64::MAX, &[], 200);
         assert_eq!(theirs["job"]["state"], "done", "{theirs}");
         // The VM is gone: no engine and the store lists nothing.
-        let listed = backups_answer(&[], &["chat-a".to_string()], &engine, "", &dir_of, false);
+        let listed = backups_answer(&[], &["chat-a".to_string()], &engine, "", &dir_of);
         assert_eq!(listed["items"].as_array().map(Vec::len), Some(1), "{listed}");
         assert_eq!((&listed["items"][0]["id"], &listed["items"][0]["protected"], &listed["items"][0]["verified"]), (&kept["job"]["id"], &json!(true), &json!(true)), "{listed}");
         // The panel route keeps the asking chat (it dropped it, so a removed VM's chat was unknown).
         let kept = crate::api::router::named("sandbox_backups", Some(&json!({"row_id": engine, "chat_id": "chat-a"}))).unwrap();
         assert_eq!(kept["chat_id"], "chat-a", "{kept:?}");
-        // With an engine running, a volume the store doesn't list is still not found.
-        assert_eq!(backups_answer(&[], &["chat-a".to_string()], &engine, "", &dir_of, true)["code"], "not_found");
+        // No asking chat: a volume the store doesn't list is not found.
+        assert_eq!(backups_answer(&[], &[], &engine, "", &dir_of)["code"], "not_found");
+        // Another chat asking finds nothing of chat-a's.
+        assert_eq!(backups_answer(&[], &["chat-c".to_string()], &engine, "", &dir_of)["items"], json!([]));
         let _ = std::fs::remove_dir_all(&base);
     }
 
