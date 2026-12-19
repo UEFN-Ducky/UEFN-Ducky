@@ -1272,15 +1272,11 @@ impl Live {
         format!("ducky-{}-{stack}", &hash[..8])
     }
 
-    /// The `db` service's row of `store`, which backups are made from.
-    fn db_row(&self, store: &str) -> R<String> {
-        let name = self.stack(store)?.name.clone();
-        let project = self.compose_project(&name);
-        let services = self.panel("sandbox_compose_services", json!({}))?;
-        // The page names the compose project: Ducky's `ducky-<chat hash>-<stack>`, or the stack itself.
-        let ours = |p: &Value| *p == project.as_str() || *p == name.as_str();
-        let row = services["services"].as_array().into_iter().flatten().find(|s| ours(&s["project"]) && s["name"] == "db");
-        row.and_then(|s| s["row"].as_str()).map(String::from).ok_or_else(|| format!("{store}: no db row in sandbox_compose_services"))
+    /// `store`'s data volume as the Volumes page lists it: what `sandbox_backup(row_id)` and
+    /// `sandbox_backups(row_id)` take (a volume's engine id, never a container's row).
+    fn volume_row(&self, store: &str) -> R<String> {
+        let (_, v) = self.volume_of(store)?;
+        v["id"].as_str().map(String::from).ok_or_else(|| format!("{store}: its volume has no id: {v}"))
     }
 }
 
@@ -1396,7 +1392,7 @@ impl Store for Live {
 
     fn backup(&mut self, store: &str, protect: bool) -> R<String> {
         self.need("backup")?;
-        let row = self.db_row(store)?;
+        let row = self.volume_row(store)?;
         let made = self.panel("sandbox_backup", json!({"row_id": row, "label": if protect { "protected" } else { "" }}))?;
         let id = made["backup_id"].as_str().or_else(|| made["id"].as_str()).or_else(|| made["backup"]["id"].as_str());
         id.map(String::from).ok_or_else(|| format!("sandbox_backup named no backup: {made}"))
@@ -1404,7 +1400,7 @@ impl Store for Live {
 
     fn backups(&self) -> R<Vec<String>> {
         self.need("backups")?;
-        let row = self.db_row(MAIN)?;
+        let row = self.volume_row(MAIN)?;
         let page = self.panel("sandbox_backups", json!({"row_id": row}))?;
         let list = page["backups"].as_array().ok_or_else(|| format!("sandbox_backups listed no backups: {page}"))?;
         Ok(list.iter().filter_map(|b| b["id"].as_str().or_else(|| b["backup_id"].as_str())).map(String::from).collect())
