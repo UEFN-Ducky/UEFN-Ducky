@@ -219,12 +219,12 @@ jobs:
           # required: a runner that can't run the job fails it (unsupported never passes the gate).
           # Speed budgets (speed::speed_) stay out: shared runners are too noisy for them.
           # timeout = the job's minutes (GitHub allows a hosted job 360).
-          ALL = [
-              {"id": "native-arm64", "group": "native", "runner": "macos-26", "arch": "arm64",
+          SHORT = [
+              {"id": "native-x64", "group": "native", "runner": "macos-15-intel", "arch": "x64",
                "mode": "native", "sets": "report_level escape tools speed::leak_", "desktop": "",
                "lib": "", "expect_level": "Native(seatbelt)", "min_mem_gb": 0, "min_macos": 15,
                "sandbox_check": False, "required": True, "timeout": 150},
-              {"id": "native-x64", "group": "native", "runner": "macos-15-intel", "arch": "x64",
+              {"id": "native-arm64", "group": "native", "runner": "macos-26", "arch": "arm64",
                "mode": "native", "sets": "report_level escape tools speed::leak_", "desktop": "",
                "lib": "", "expect_level": "Native(seatbelt)", "min_mem_gb": 0, "min_macos": 15,
                "sandbox_check": False, "required": True, "timeout": 150},
@@ -237,21 +237,23 @@ jobs:
           # The Mac's Linux VM sets, one job each so none runs into its limit: every job builds
           # (warm from the shared cache, about 50 min cold) and sets its own VM up (15 to 18 min)
           # before its cases. Each filter is in exactly one job, as it was in the single vm-x64 row.
+          # Order matters: the account runs 5 Mac jobs at once and the matrix starts in this order,
+          # so the longest rows take the first slots (the 120-minute idle soak must never queue).
           VM = [
+              # Idle for DUCKY_SOAK_MINUTES (120 by design; less is partial, never a pass).
+              ("vm-x64-soak-idle", "", "soak_live_idle_window_stays_flat", False, 240),
               # caps:: alone would also pick caps::net::sockets_ (S9.29, a PC only).
               # k8s: the real cluster in the Mac's cluster VM (ducky-k8s), the same cases as cluster-x64.
               ("vm-x64-guests", "vm caps::container_ caps::budget_ k8s", "", True, 180),
               ("vm-x64-files", "images stacks kube", "data_", False, 180),
-              ("vm-x64-projects", "", "project_", False, 180),
               ("vm-x64-images", "", "images_", False, 180),
+              ("vm-x64-projects", "", "project_", False, 180),
               ("vm-x64-soak-cycles", "", "soak_live_restart_cycles_leave_no_orphans", False, 180),
-              # Idle for DUCKY_SOAK_MINUTES (120 by design; less is partial, never a pass).
-              ("vm-x64-soak-idle", "", "soak_live_idle_window_stays_flat", False, 240),
           ]
-          ALL += [{"id": i, "group": "vm", "runner": vm_runner, "arch": "x64", "mode": "vm",
-                   "sets": sets, "desktop": desktop, "lib": "", "expect_level": "", "min_mem_gb": 0,
-                   "min_macos": 13, "sandbox_check": check, "required": False, "timeout": minutes}
-                  for i, sets, desktop, check, minutes in VM]
+          ALL = [{"id": i, "group": "vm", "runner": vm_runner, "arch": "x64", "mode": "vm",
+                  "sets": sets, "desktop": desktop, "lib": "", "expect_level": "", "min_mem_gb": 0,
+                  "min_macos": 13, "sandbox_check": check, "required": False, "timeout": minutes}
+                 for i, sets, desktop, check, minutes in VM] + SHORT
           INTEL, ARM = {"macos-15-intel", "macos-15-large"}, {"macos-26"}
           for e in ALL:
               words = (e["sets"] + " " + e["desktop"] + " " + e["lib"]).split()

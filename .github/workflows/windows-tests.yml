@@ -91,7 +91,8 @@ env:
     {"case": "refusal-arm64", "runner": "windows-11-arm", "arch": "arm64", "cap": "appcontainer", "required": false, "timeout": 60, "target": "walls_live", "filter": "refused_or_vm"},
     {"case": "vm-fallback-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 180, "target": "walls_live", "sandbox_check": true, "filter": "vm refused_or_vm images stacks kube caps::container_ caps::budget_"},
     {"case": "vm-fallback-arm64", "runner": "windows-11-arm", "arch": "arm64", "cap": "wsl", "required": false, "timeout": 180, "target": "walls_live", "sandbox_check": true, "filter": "vm refused_or_vm images stacks kube caps::container_ caps::budget_"},
-    {"case": "fixtures-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 240, "target": "desktop_cases", "filter": "project_ data_ images_ soak_"},
+    {"case": "fixtures-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 240, "target": "desktop_cases", "filter": "project_ data_ images_"},
+    {"case": "soak-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 240, "target": "desktop_cases", "filter": "soak_"},
     {"case": "cluster-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 240, "target": "walls_live", "filter": "k8s"}
     ]
 
@@ -428,7 +429,7 @@ jobs:
           need(ins["workflow_dispatch"]["suite"].get("options") == ["app", "walls", "cluster"], "windows-tests: suite is app, walls or cluster")
           for wsl in (False, True):
               planned = [c["case"] for c in cases if c["cap"] != "wsl" or wsl]
-              need(len(planned) == (8 if wsl else 4), f"wsl={wsl}: plans {len(planned)} cases")
+              need(len(planned) == (9 if wsl else 4), f"wsl={wsl}: plans {len(planned)} cases")
           # suite=cluster: the cluster cases alone, each a WSL case (WSL 2 setup runs wsl --update first).
           clusters = [c for c in cases if c["case"].startswith("cluster-")]
           need([c["case"] for c in clusters] == ["cluster-x64"], f"suite=cluster plans cluster-x64 alone (has {[c['case'] for c in clusters]})")
@@ -486,7 +487,9 @@ jobs:
           # there; x64 native walls are proven on a Windows 11 PC outside CI. The refusal is required.
           need(by_case.get("native-x64", {}).get("required") is False, "native-x64: not required (windows-2025 has no native walls)")
           need(by_case.get("refusal-x64", {}).get("required") is True, "refusal-x64: stays required")
-          need("soak_" in str(next((c for c in cases if c["case"] == "fixtures-x64"), {}).get("filter")).split(), "fixtures-x64: keeps soak_")
+          # The 120-minute soak has its own row, so the fixture cases report without waiting for it.
+          need("soak_" in str(by_case.get("soak-x64", {}).get("filter")).split(), "soak-x64: keeps soak_")
+          need(not [c["case"] for c in cases if c["case"] != "soak-x64" and "soak_" in str(c.get("filter")).split()], "soak_ runs in soak-x64 only")
 
           for name, job in jobs.items():
               cond = str(job.get("if", ""))
@@ -516,10 +519,11 @@ jobs:
                        f"{name}: identity, capabilities, tests, cleanup, result run in that order")
                   need("steps.caps.outputs.supported == 'true'" in str(by["Tests"].get("if", "")), f"{name}: an unsupported runner runs no tests")
                   need(by["Cleanup"].get("if") == ALWAYS, f"{name}: cleanup always runs")
-                  # Every WSL case (VM fallback and fixtures) gets the VM set up first, in one data folder.
+                  # Every WSL case (VM fallback, fixtures and soak) gets the VM set up first, in one data folder.
                   for vm_step in ("VM build", "VM set-up"):
                       need(by.get(vm_step, {}).get("if") == OPEN + " steps.caps.outputs.supported == 'true' && matrix.cap == 'wsl' }}", f"{name}: {vm_step} runs for every WSL case")
                   need("vm-fallback-*|fixtures-*) export WALLS_LIVE_DATA=" in by["Tests"].get("run", ""), f"{name}: the WSL cases share the data folder the VM was set up in")
+                  need('soak-*) export WALLS_LIVE_DATA="$LOCALAPPDATA" DUCKY_FIXTURE_DATA="$LOCALAPPDATA"' in by["Tests"].get("run", ""), f"{name}: the soak case shares the VM's data folder too")
                   # The removal's real exit code: Ducky-Backend.exe is windowed, & would not wait for it.
                   clean = by["Cleanup"].get("run", "")
                   need("Start-Process $exe -ArgumentList '--remove-sandbox-vm'" in clean and "$p.ExitCode" in clean and "& $exe" not in clean, f"{name}: cleanup waits for --remove-sandbox-vm and reads its exit code")
@@ -678,7 +682,7 @@ jobs:
           workspaces: native_launcher
           key: walls-${{ matrix.arch }}
           cache-on-failure: true
-      # WSL cases (VM fallback and fixtures): no case sets Ducky's Linux VM up, so the product does it first, through
+      # WSL cases (VM fallback, fixtures and soak): no case sets Ducky's Linux VM up, so the product does it first, through
       # the live case that calls its own set-up (guests::setup_vm_on_a_fresh_machine), in the
       # runner's own data folder: the one the VM cases then use. The build is its own step so the
       # set-up's 35 minute limit times the set-up only (the case itself waits at most 25).
@@ -771,6 +775,8 @@ jobs:
           # The fixture cases' backends read the same folder from WALLS_LIVE_DATA (data_, images_)
           # and DUCKY_FIXTURE_DATA (project_), or they would look for a VM in a folder per case.
           case "$CASE" in cluster-*|vm-fallback-*|fixtures-*) export WALLS_LIVE_DATA="$LOCALAPPDATA" DUCKY_FIXTURE_DATA="$LOCALAPPDATA" ;; esac
+          # The soak row's backends (soak_) use the same folder as the fixture cases.
+          case "$CASE" in soak-*) export WALLS_LIVE_DATA="$LOCALAPPDATA" DUCKY_FIXTURE_DATA="$LOCALAPPDATA" ;; esac
           set +e  # the counts below are written even when cargo fails
           # shellcheck disable=SC2086 — FILTER is a list of filter words
           cargo test --manifest-path native_launcher/Cargo.toml -p backend --test "$TARGET" -- $FILTER --include-ignored 2>&1 | tee "$out"
