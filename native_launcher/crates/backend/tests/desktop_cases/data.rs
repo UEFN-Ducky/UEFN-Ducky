@@ -1073,6 +1073,11 @@ pub struct Live {
     lock: Value,
     platform: &'static str,
     untested: Untested,
+    /// Each store's volume id once the Volumes page listed it: a removed VM forgets the record,
+    /// and its backups are still asked for by that id.
+    seen: std::cell::RefCell<BTreeMap<String, String>>,
+    /// The VM was removed: the next restore sets it up again first, as a person's next click does.
+    removed: bool,
 }
 
 fn free_port() -> R<u16> {
@@ -1143,6 +1148,8 @@ impl Live {
             lock: lock(),
             platform,
             untested,
+            seen: Default::default(),
+            removed: false,
         })
     }
 
@@ -1269,8 +1276,14 @@ impl Live {
     /// `store`'s data volume as the Volumes page lists it: what `sandbox_backup(row_id)` and
     /// `sandbox_backups(row_id)` take (a volume's engine id, never a container's row).
     fn volume_row(&self, store: &str) -> R<String> {
-        let (_, v) = self.volume_of(store)?;
-        v["id"].as_str().map(String::from).ok_or_else(|| format!("{store}: its volume has no id: {v}"))
+        let listed = self.volume_of(store).and_then(|(_, v)| v["id"].as_str().map(String::from).ok_or_else(|| format!("{store}: its volume has no id: {v}")));
+        match listed {
+            Ok(id) => {
+                self.seen.borrow_mut().insert(store.into(), id.clone());
+                Ok(id)
+            }
+            Err(why) => self.seen.borrow().get(store).cloned().ok_or(why),
+        }
     }
 
     /// `sandbox_storage_preview` once Ducky has measured the VM's storage: before the first
@@ -1484,8 +1497,12 @@ impl Store for Live {
             let st = self.stack(into)?;
             (st.name.clone(), st.port)
         };
+        if self.removed {
+            self.panel("sandbox_vm_start", json!({}))?;
+            self.removed = false;
+        }
         let generation = self.volumes()?["generation"].clone();
-        let restored = self.panel("sandbox_restore_copy", json!({"backup_id": backup, "target_project": target, "generation": generation}))?;
+        let restored = self.panel("sandbox_restore_copy", json!({"backup_id": backup, "target_project": target, "generation": generation, "chat_id": self.chat.conv}))?;
         // The answer is ok with the job inside: a refused restore is a failed job.
         self.settled(&restored, "sandbox_restore_copy")?;
         let file = self.write_stack(&self.work, &target, port, None)?;
@@ -1613,7 +1630,9 @@ impl Store for Live {
         let exe = backend_exe().ok_or("no backend binary")?;
         let mut cmd = isolated(&exe, &self.root);
         cmd.arg("--remove-sandbox-vm");
-        run_limited(cmd, UP).map(|_| ())
+        run_limited(cmd, UP)?;
+        self.removed = true;
+        Ok(())
     }
 }
 

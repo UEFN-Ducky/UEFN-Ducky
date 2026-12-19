@@ -5193,7 +5193,7 @@ export interface PanelApi {
   sandbox_preview?(row_id: string): Promise<SandboxReply<{ preview: SandboxPreview }>>;
   sandbox_transfer?(row_id: string, direction: "in" | "out", host_path: string, guest_path: string): Promise<SandboxReply<{ job: SandboxJob }>>;
   sandbox_backup?(row_id: string, label?: string): Promise<SandboxReply<{ job: SandboxJob }>>;
-  sandbox_backups?(row_id: string, cursor?: string): Promise<SandboxReply<SandboxPage<SandboxBackup>>>;
+  sandbox_backups?(row_id: string, cursor?: string, chat_id?: string): Promise<SandboxReply<SandboxPage<SandboxBackup>>>;
   sandbox_restore?(backup_id: string, generation: number): Promise<SandboxReply<{ job: SandboxJob }>>;
   sandbox_inspect?(row_id: string): Promise<SandboxReply<{ inspection: SandboxInspection }>>;
   sandbox_jobs?(cursor?: string, limit?: number): Promise<SandboxReply<SandboxPage<SandboxJob>>>;

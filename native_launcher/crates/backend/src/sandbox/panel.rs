@@ -157,9 +157,9 @@ catalog! {
     "sandbox_preview" => Preview, Read, ["row_id"];
     "sandbox_transfer" => Transfer, Write, ["row_id", "direction", "host_path", "guest_path"];
     "sandbox_backup" => Backups, Write, ["row_id", "label=''"];
-    "sandbox_backups" => Backups, Read, ["row_id", "cursor=''"];
+    "sandbox_backups" => Backups, Read, ["row_id", "cursor=''", "chat_id=''"];
     "sandbox_restore" => Backups, Write, ["backup_id", "generation"];
-    "sandbox_restore_copy" => Backups, Write, ["backup_id", "target_project", "generation"];
+    "sandbox_restore_copy" => Backups, Write, ["backup_id", "target_project", "generation", "chat_id=''"];
     "sandbox_inspect" => Inspect, Read, ["row_id"];
     "sandbox_files" => Inspect, Read, ["row_id", "path"];
     "sandbox_copy_out" => Inspect, Write, ["row_id", "path", "dry_run=False"];
@@ -2238,18 +2238,22 @@ fn backup_id(m: &Manifest) -> String {
     m.archive.strip_suffix(".tar").unwrap_or(&m.archive).to_string()
 }
 
-/// `engine`'s backups in `dir` (their manifests), newest first.
+/// Every backup in `dir` (their manifests), unordered.
 #[allow(clippy::disallowed_methods)] // sync: the backup arms run inside spawn_blocking
-fn backups_of(dir: &Path, engine: &str) -> Vec<(PathBuf, Manifest)> {
-    let mut out: Vec<(PathBuf, Manifest)> = std::fs::read_dir(dir)
+fn all_backups(dir: &Path) -> Vec<(PathBuf, Manifest)> {
+    std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.to_string_lossy().ends_with(".manifest.json"))
         .filter_map(|p| Some((p.clone(), serde_json::from_slice::<Manifest>(&std::fs::read(&p).ok()?).ok()?)))
-        .filter(|(_, m)| m.source.engine == engine)
-        .collect();
+        .collect()
+}
+
+/// `engine`'s backups in `dir` (their manifests), newest first.
+fn backups_of(dir: &Path, engine: &str) -> Vec<(PathBuf, Manifest)> {
+    let mut out: Vec<(PathBuf, Manifest)> = all_backups(dir).into_iter().filter(|(_, m)| m.source.engine == engine).collect();
     out.sort_by(|a, b| b.1.created.cmp(&a.1.created).then(b.0.cmp(&a.0)));
     out
 }
@@ -2356,13 +2360,13 @@ fn restore_answer(io: &dyn VolumeIo, store: &Volumes, vols: &[Volume], args: &Fi
         return stale_volumes_for("restored", "restore");
     }
     let wanted = pick(args, "backup_id");
-    let mut chats: Vec<&str> = vols.iter().map(|v| v.key.chat.as_str()).collect();
+    // The listed volumes' chats and the asking chat: a removed VM's volumes are listed no more,
+    // and their protected backups still restore. Only each chat's own folder, its own backups.
+    let asking = asking_chat(args);
+    let mut chats: Vec<&str> = vols.iter().map(|v| v.key.chat.as_str()).chain(Some(asking.as_str()).filter(|c| !c.is_empty())).collect();
     chats.sort();
     chats.dedup();
-    let found = chats.iter().find_map(|chat| {
-        let dir = dir_of(chat);
-        vols.iter().filter(|v| v.key.chat == *chat).flat_map(|v| backups_of(&dir, &v.engine)).find(|(_, m)| backup_id(m) == wanted)
-    });
+    let found = chats.iter().find_map(|chat| all_backups(&dir_of(chat)).into_iter().find(|(_, m)| backup_id(m) == wanted && m.source.chat == *chat));
     let Some((manifest_path, manifest)) = found else {
         return refusal("not_found", format!("No backup '{wanted}' in the Sandbox tab."), None);
     };
@@ -4184,6 +4188,9 @@ mod tests {
         let listed = backups_answer(&[], &["chat-a".to_string()], &engine, "", &dir_of, false);
         assert_eq!(listed["items"].as_array().map(Vec::len), Some(1), "{listed}");
         assert_eq!((&listed["items"][0]["id"], &listed["items"][0]["protected"], &listed["items"][0]["verified"]), (&kept["job"]["id"], &json!(true), &json!(true)), "{listed}");
+        // The panel route keeps the asking chat (it dropped it, so a removed VM's chat was unknown).
+        let kept = crate::api::router::named("sandbox_backups", Some(&json!({"row_id": engine, "chat_id": "chat-a"}))).unwrap();
+        assert_eq!(kept["chat_id"], "chat-a", "{kept:?}");
         // With an engine running, a volume the store doesn't list is still not found.
         assert_eq!(backups_answer(&[], &["chat-a".to_string()], &engine, "", &dir_of, true)["code"], "not_found");
         let _ = std::fs::remove_dir_all(&base);
@@ -4375,6 +4382,28 @@ mod tests {
         // Another chat's view never finds chat-a's backup.
         let theirs = into("mine", &[], 0);
         assert_eq!(theirs["code"], "not_found", "{theirs}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_backup_is_found_in_the_asking_chats_folder_once_the_vm_and_its_record_are_gone() {
+        let (store, io, engine) = shop_db();
+        let base = scratch("restore-gone");
+        let dir_of = |chat: &str| base.join(chat);
+        let vols = store.list("chat-a");
+        let made = backup_answer(&io, &vols, &engine, true, &dir_of, u64::MAX, &[], 100);
+        let id = made["job"]["id"].as_str().unwrap().to_string();
+        // The VM was removed: no volume in the engine, no record in a fresh index.
+        io.data.lock().unwrap().remove(&engine);
+        let fresh = Volumes::in_memory();
+        let ask = |chat: &str| restore_answer(&io, &fresh, &[], &fields(&[("backup_id", json!(id)), ("target_project", json!("shop")), ("generation", json!(0)), ("chat_id", json!(chat))]), 0, &dir_of, 101);
+        assert_eq!(ask("chat-b")["code"], "not_found", "another chat's folder is never searched");
+        // Found through the asking chat's own folder (no volume lists it any more), and restored
+        // into another project's fresh volume as ever; never into the source's own name.
+        let out = restore_answer(&io, &fresh, &[], &fields(&[("backup_id", json!(id)), ("target_project", json!("shop-new")), ("generation", json!(0)), ("chat_id", json!("chat-a"))]), 0, &dir_of, 101);
+        assert_eq!(out["job"]["state"], "done", "{out}");
+        assert_ne!(out["job"]["copy_id"], engine.as_str());
+        assert_eq!(ask("chat-a")["job"]["state"], "failed", "into its own project: a copy that can't be registered without its source is taken back");
         let _ = std::fs::remove_dir_all(&base);
     }
 

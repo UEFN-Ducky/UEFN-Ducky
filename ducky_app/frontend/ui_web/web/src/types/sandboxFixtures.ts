@@ -29,7 +29,7 @@ export const SANDBOX_PANEL_METHODS = {
   sandbox_preview: ["row_id"],
   sandbox_transfer: ["row_id", "direction", "host_path", "guest_path"],
   sandbox_backup: ["row_id", "label=''"],
-  sandbox_backups: ["row_id", "cursor=''"],
+  sandbox_backups: ["row_id", "cursor=''", "chat_id=''"],
   sandbox_restore: ["backup_id", "generation"],
   sandbox_inspect: ["row_id"],
   sandbox_jobs: ["cursor=''", "limit=100"],
@@ -76,7 +76,7 @@ export const SANDBOX_PANEL_METHODS = {
   sandbox_pods: ["row_id"],
   sandbox_set_limits: ["row_id", "limits", "force=False"],
   sandbox_storage_usage: [],
-  sandbox_restore_copy: ["backup_id", "target_project", "generation"],
+  sandbox_restore_copy: ["backup_id", "target_project", "generation", "chat_id=''"],
   // The mounted tab's calls (panel.rs): VM, volumes, compose, networks, processes, clear.
   sandbox_vm_start: [],
   sandbox_vm_stop: [],

@@ -1529,7 +1529,8 @@
  ],
  "sandbox_backups": [
   "row_id",
-  "cursor=''"
+  "cursor=''",
+  "chat_id=''"
  ],
  "sandbox_build_cancel": [
   "job_id"
@@ -1707,7 +1708,8 @@
  "sandbox_restore_copy": [
   "backup_id",
   "target_project",
-  "generation"
+  "generation",
+  "chat_id=''"
  ],
  "sandbox_revisions": [
   "cursor=''",
