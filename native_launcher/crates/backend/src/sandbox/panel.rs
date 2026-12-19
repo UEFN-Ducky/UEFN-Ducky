@@ -2323,16 +2323,35 @@ fn restore_answer(io: &dyn VolumeIo, store: &Volumes, vols: &[Volume], args: &Fi
     };
     let src = &manifest.source;
     let project = Some(pick(args, "target_project")).filter(|p| !p.trim().is_empty()).unwrap_or_else(|| src.project.clone());
-    let copy = format!("{}-copy-{now}", src.engine);
+    let source = vols.iter().find(|v| v.engine == src.engine);
+    // Into another project: the very volume that project's stack mounts under the same name,
+    // only while it is new, so its stack reads the restored data. Into the source's own
+    // project: a copy beside it, for the cutover.
+    let into_other = project != src.project;
+    let copy = if into_other {
+        crate::sandbox::volumes::engine_name(&crate::sandbox::volumes::VolumeKey { chat: src.chat.clone(), project: project.clone(), name: src.name.clone() })
+    } else {
+        format!("{}-copy-{now}", src.engine)
+    };
     // The source volume's OWN generation (not the page's sum): what `register_restored` records.
-    let source_generation = vols.iter().find(|v| v.engine == src.engine).map_or(0, |v| v.generation);
-    let restored = backup::restore_copy(io, &manifest_path, &src.chat, &project, &copy, &backup::Limits::default(), &std::sync::atomic::AtomicBool::new(false));
-    let result = restored.and_then(|r| match store.register_restored(&r.engine, &src.engine, &src.chat, &project, source_generation, now) {
-        Ok(()) => Ok(json!({"integrity": "pass", "copy_id": r.engine, "entries": r.entries})),
-        Err(error) => {
-            // A copy the store doesn't know could never be switched to or listed: take it back.
-            let _ = io.remove(&r.engine);
-            Err(format!("The copy was restored but could not be recorded, so it was removed: {error}"))
+    let source_generation = source.map_or(0, |v| v.generation);
+    let kind = source.map_or(crate::sandbox::volumes::Kind::Volume, |v| v.kind);
+    // Ownership is the backup's own: its chat and project. Only the asking chat's volumes are
+    // listed (`job_chats`), so another chat's backup is never found above.
+    let restored = backup::restore_copy(io, &manifest_path, &src.chat, &src.project, &copy, &backup::Limits::default(), &std::sync::atomic::AtomicBool::new(false));
+    let result = restored.and_then(|r| {
+        let recorded = if into_other {
+            store.declare(&src.chat, &project, kind, &json!({ src.name.as_str(): null }), now).map(|_| ())
+        } else {
+            store.register_restored(&r.engine, &src.engine, &src.chat, &project, source_generation, now)
+        };
+        match recorded {
+            Ok(()) => Ok(json!({"integrity": "pass", "copy_id": r.engine, "project": project, "entries": r.entries})),
+            Err(error) => {
+                // A copy the store doesn't know could never be switched to or listed: take it back.
+                let _ = io.remove(&r.engine);
+                Err(format!("The copy was restored but could not be recorded, so it was removed: {error}"))
+            }
         }
     });
     settled(&format!("restore-{wanted}"), "restore", now, result)
@@ -4243,6 +4262,38 @@ mod tests {
         assert_eq!(*io.imports.lock().unwrap(), [copy.to_string()], "only the new copy is written");
         assert_eq!(io.data.lock().unwrap()[&engine], vec![0u8; 1024], "the source is untouched");
         assert_eq!(store.link(copy).map(|l| l.role), Some(crate::sandbox::volumes::Role::Restored), "the copy is registered");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_restore_into_another_project_is_the_volume_its_stack_mounts() {
+        use crate::sandbox::volumes::{engine_name, VolumeKey};
+        let (store, io, engine) = shop_db();
+        let base = scratch("restore-other");
+        let dir_of = |chat: &str| base.join(chat);
+        let vols = store.list("chat-a");
+        let made = backup_answer(&io, &vols, &engine, false, &dir_of, u64::MAX, &[], 100);
+        let id = made["job"]["id"].as_str().unwrap().to_string();
+        let current = volumes_generation(&vols);
+        let into = |project: &str, vols: &[Volume], current: u64| {
+            restore_answer(&io, &store, vols, &fields(&[("backup_id", json!(id)), ("target_project", json!(project)), ("generation", json!(current))]), current, &dir_of, 101)
+        };
+        let out = into("shop-copy", &vols, current);
+        assert_eq!(out["job"]["state"], "done", "{out}");
+        // The name `shop-copy`'s stack mounts for `shop_db` (`stacks::attach_volumes`), declared for it.
+        let mounted = engine_name(&VolumeKey { chat: "chat-a".into(), project: "shop-copy".into(), name: "shop_db".into() });
+        assert_eq!(out["job"]["copy_id"], mounted.as_str());
+        assert_eq!(store.access("chat-a", "shop-copy", "shop_db").map(|v| v.engine), Ok(mounted.clone()));
+        assert_eq!(*io.imports.lock().unwrap(), std::slice::from_ref(&mounted), "only the new volume is written");
+        assert_eq!(io.data.lock().unwrap()[&engine], vec![0u8; 1024], "the source's name and data are untouched");
+        // Not fresh any more: a second restore into it is refused and writes nothing.
+        let vols = store.list("chat-a");
+        let again = into("shop-copy", &vols, volumes_generation(&vols));
+        assert_eq!(again["job"]["state"], "failed", "{again}");
+        assert_eq!(io.imports.lock().unwrap().len(), 1);
+        // Another chat's view never finds chat-a's backup.
+        let theirs = into("mine", &[], 0);
+        assert_eq!(theirs["code"], "not_found", "{theirs}");
         let _ = std::fs::remove_dir_all(&base);
     }
 
