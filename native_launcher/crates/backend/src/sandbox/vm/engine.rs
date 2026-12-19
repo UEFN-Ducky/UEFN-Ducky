@@ -416,15 +416,7 @@ pub fn run_limited(mut cmd: Command, limit: Duration) -> VmResult<Ran> {
         .spawn()
         .map_err(|e| VmError::Refused { reason: format!("{program} did not start: {e}"), fix: "Try again; if it keeps failing, reinstall the sandbox VM.".into() })?;
     let mut child = KillOnDrop(child);
-    let drain = |pipe: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut p) = pipe {
-                let _ = p.read_to_end(&mut buf);
-            }
-            buf
-        })
-    };
+    let drain = Drained::read;
     let out = drain(child.0.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
     let err = drain(child.0.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
     let started = Instant::now();
@@ -436,9 +428,43 @@ pub fn run_limited(mut cmd: Command, limit: Duration) -> VmResult<Ran> {
             Err(e) => return Err(VmError::Refused { reason: format!("{program}: {e}"), fix: "Try again.".into() }),
         }
     };
-    let stdout = text_of(&out.join().unwrap_or_default());
-    let stderr = text_of(&err.join().unwrap_or_default());
+    // The program ended, but a process it left behind can hold its pipes open for good (`limactl`
+    // runs ssh with ControlPersist: a new ssh master keeps stderr). The pipes get the rest of
+    // the limit, then what they said so far is the answer: a call never outlives its limit.
+    let rest = limit.saturating_sub(started.elapsed()).max(WAIT_SLICE);
+    let stdout = text_of(&out.within(rest));
+    let stderr = text_of(&err.within(rest));
     Ok(Ran { ok: status.success(), stdout, stderr })
+}
+
+/// One pipe read on its own thread, chunk by chunk, so a reader still blocked gives up what it has.
+struct Drained {
+    said: Arc<Mutex<Vec<u8>>>,
+    ended: std::sync::mpsc::Receiver<()>,
+}
+
+impl Drained {
+    fn read(pipe: Option<Box<dyn Read + Send>>) -> Drained {
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let (tell, ended) = std::sync::mpsc::channel();
+        let into = Arc::clone(&said);
+        std::thread::spawn(move || {
+            if let Some(mut pipe) = pipe {
+                let mut chunk = [0u8; 8192];
+                while let Ok(n @ 1..) = pipe.read(&mut chunk) {
+                    into.lock().unwrap_or_else(|p| p.into_inner()).extend_from_slice(&chunk[..n]);
+                }
+            }
+            let _ = tell.send(());
+        });
+        Drained { said, ended }
+    }
+
+    /// Everything once the pipe closed, or what came within `wait`.
+    fn within(&self, wait: Duration) -> Vec<u8> {
+        let _ = self.ended.recv_timeout(wait);
+        self.said.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
 }
 
 // ---------------------------------------------------------------- driver
@@ -886,7 +912,11 @@ impl Driver for PodmanDriver {
             }
             Os::MacOs | Os::Linux => {
                 let ran = self.run_tool(&["stop", &self.machine], CALL_LIMIT);
-                self.must("limactl stop", ran)
+                // A half-started instance (its SSH never came up) won't stop politely.
+                self.must("limactl stop", ran).or_else(|_| {
+                    let ran = self.run_tool(&["stop", "--force", &self.machine], CALL_LIMIT);
+                    self.must("limactl stop --force", ran)
+                })
             }
         }
     }
@@ -1034,6 +1064,11 @@ struct Work {
     /// it not set up refuses instead of starting another set-up: a set-up that makes a
     /// machine the engine can't see never loops in `setting_up`.
     set_up_unseen: bool,
+    /// When the job in flight began.
+    since: Option<Instant>,
+    /// A start running longer than this is over (a start that never returns: the Mac's
+    /// `limactl start` whose SSH never came up). [`START_LIMIT`]; tests shorten it.
+    start_limit: Duration,
 }
 
 /// A Ready read this recent stands for the next job and `state()`: a Windows probe (WSL status,
@@ -1067,7 +1102,7 @@ impl VmEngine {
             os,
             name: name.into(),
             driver,
-            work: Mutex::new(Work { job: None, round: 0, last: Ok(()), ready_at: None, set_up_unseen: false }),
+            work: Mutex::new(Work { job: None, round: 0, last: Ok(()), ready_at: None, set_up_unseen: false, since: None, start_limit: START_LIMIT }),
             done: Condvar::new(),
             patience,
             idle: Arc::new(Idle::new(idle_after)),
@@ -1196,9 +1231,38 @@ impl VmEngine {
         self.idle.end_lease(id, now)
     }
 
+    /// The start in flight ran past [`Work::start_limit`] and never returned: it is over. Every
+    /// caller waiting on it hears this error now (not its own long wait), the half-started
+    /// machine is stopped (the slot says Stopping meanwhile), and the next call starts it
+    /// again. The stuck start's own end, if it ever comes, is ignored.
+    fn start_overdue(self: &Arc<Self>, w: &mut Work) -> VmError {
+        let err = VmError::Refused {
+            reason: format!("the sandbox VM did not start within {} s (its start never returned); it was stopped so the next try starts it fresh", w.start_limit.as_secs()),
+            fix: "Try again; if it keeps failing, restart the PC.".into(),
+        };
+        self.set_progress("");
+        w.round += 1;
+        w.last = Err(err.clone());
+        w.ready_at = None;
+        w.job = Some(Job::Stopping);
+        w.since = Some(Instant::now());
+        self.done.notify_all();
+        let (me, said) = (Arc::clone(self), err.clone());
+        let stopper = std::thread::Builder::new().name("sandbox-vm-stop".into()).spawn(move || {
+            let _ = me.driver.stop();
+            let mut w = me.work.lock().unwrap_or_else(|p| p.into_inner());
+            me.finish(&mut w, Err(said));
+        });
+        if stopper.is_err() {
+            self.finish(w, Err(err.clone()));
+        }
+        err
+    }
+
     fn finish(&self, w: &mut Work, last: VmResult<()>) {
         self.set_progress("");
         w.job = None;
+        w.since = None;
         w.round += 1;
         w.last = last;
         w.ready_at = None;
@@ -1241,6 +1305,9 @@ impl VmEngine {
         let mut w = self.work.lock().unwrap_or_else(|p| p.into_inner());
         loop {
             if let Some(job) = w.job {
+                if job == Job::Starting && w.since.is_some_and(|at| at.elapsed() >= w.start_limit) {
+                    return Err(self.start_overdue(&mut w));
+                }
                 let round = w.round;
                 let until = if job == Job::SettingUp { short } else { long };
                 let left = until.saturating_duration_since(Instant::now());
@@ -1307,6 +1374,8 @@ impl VmEngine {
                 MachineState::Stopped => Job::Starting,
             };
             w.job = Some(job);
+            w.since = Some(Instant::now());
+            let mine = w.round;
             let me = Arc::clone(self);
             std::thread::Builder::new()
                 .name("sandbox-vm-ready".into())
@@ -1316,12 +1385,21 @@ impl VmEngine {
                         Job::SettingUp => me.driver.set_up(&|step| me.set_progress(step)),
                         _ => me.driver.start(),
                     };
+                    if matches!(out, Err(VmError::TimedOut { .. })) && job == Job::Starting {
+                        // A start cut off at its limit leaves a half-started machine: stopped, so the next start is clean.
+                        let _ = me.driver.stop();
+                    }
+                    let mut w = me.work.lock().unwrap_or_else(|p| p.into_inner());
+                    // A start already called over ([`VmEngine::start_overdue`]) ends unheard: a
+                    // newer job may own the slot now.
+                    if w.round != mine {
+                        return;
+                    }
                     if out.is_ok() {
                         me.idle.touch(Instant::now());
                         me.inventory_restarted();
                         me.inventory_awake();
                     }
-                    let mut w = me.work.lock().unwrap_or_else(|p| p.into_inner());
                     w.set_up_unseen = job == Job::SettingUp && out.is_ok();
                     me.finish(&mut w, out);
                 })
@@ -1940,6 +2018,55 @@ pub(crate) mod tests {
                 done => return done,
             }
         }
+    }
+
+    #[test]
+    fn a_start_that_never_returns_ends_at_its_limit_and_the_next_call_starts_it_again() {
+        let (e, fake) = engine(Duration::ZERO, Duration::ZERO);
+        no_inventory(&e);
+        *fake.state.lock().unwrap() = (true, false);
+        // The CI Mac: a start that doesn't come back (here 3 s, far past its 300 ms limit).
+        *fake.slow_power.lock().unwrap() = Duration::from_secs(3);
+        e.work.lock().unwrap().start_limit = Duration::from_millis(300);
+        let asked = Instant::now();
+        let behind = {
+            let e = Arc::clone(&e);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                e.ensure_ready_for_job(Duration::from_secs(30), &|| true)
+            })
+        };
+        let err = e.ensure_ready_for_job(Duration::from_secs(30), &|| true).unwrap_err();
+        assert!(asked.elapsed() < Duration::from_secs(2), "the wake ends at its limit, not the start's end: {:?}", asked.elapsed());
+        assert!(err.to_string().contains("did not start within 0 s") && err.to_string().contains("stopped"), "{err}");
+        assert_eq!(behind.join().unwrap(), Err(err.clone()), "a call waiting behind the wake hears the same error at once");
+        assert!(asked.elapsed() < Duration::from_secs(2));
+        // A plain call meanwhile (`sandbox_open`'s look) answers at once: the stop is under way.
+        *fake.slow_power.lock().unwrap() = Duration::ZERO;
+        let looked = Instant::now();
+        let busy = e.ensure_ready();
+        assert!(looked.elapsed() < Duration::from_secs(1), "{:?}", looked.elapsed());
+        assert!(matches!(&busy, Err(VmError::Refused { fix, .. }) if fix == TRY_AGAIN), "busy (stopping, or already starting again), never stuck: {busy:?}");
+        // The next wake starts the machine fresh, after the half-started one was stopped.
+        assert_eq!(e.ensure_ready_for_job(Duration::from_secs(30), &|| true), Ok(()));
+        assert_eq!((fake.starts.load(Ordering::SeqCst), fake.stops.load(Ordering::SeqCst)), (2, 1));
+        // The stuck start's own late end changes nothing.
+        std::thread::sleep(Duration::from_millis(3200).saturating_sub(asked.elapsed()));
+        assert!(e.work.lock().unwrap().job.is_none());
+        assert_eq!(e.ensure_ready(), Ok(()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_leaves_its_pipes_open_still_answers_within_its_limit() {
+        // `limactl shell` making a new ssh ControlPersist master: the program ends, its pipes don't.
+        let mut cmd = Command::new("sh");
+        no_window(&mut cmd).args(["-c", "sleep 20 & echo started"]);
+        let asked = Instant::now();
+        let ran = run_limited(cmd, Duration::from_secs(2)).unwrap();
+        assert!(asked.elapsed() < Duration::from_secs(5), "{:?}", asked.elapsed());
+        assert!(ran.ok);
+        assert_eq!(ran.stdout.trim(), "started");
     }
 
     #[test]
