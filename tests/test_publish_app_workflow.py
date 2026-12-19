@@ -304,27 +304,55 @@ def test_windows_install_check_bounds_the_smoke_and_keeps_its_logs():
     assert "$ver" in summary and "the released app" in summary and "not the commit under test" in summary
 
 
-def test_the_linux_vm_fallback_case_asks_for_what_the_product_uses():
-    """Linux has no containers in this version: the VM fallback and every other container row
-    are refused by design (listed, never run, never passed), a native row proves the refusal,
-    and no row may ask for a container need again. The sandbox check step stays wired for a
-    row with the engine."""
+def test_the_linux_vm_rows_are_the_macs_vm_jobs_on_both_ubuntus():
+    """Containers on Linux run in Ducky's Linux VM (Lima on QEMU with KVM), as on the Mac: the
+    Mac's VM jobs, with the same filters, on Ubuntu 22.04 and 24.04, behind walls=vm or all,
+    `only` reruns single rows, and nothing is refused by design any more. The sandbox check
+    runs on the VM row that has the engine."""
     import yaml
 
     doc = yaml.safe_load((ROOT / ".github" / "workflows" / "linux-tests.yml").read_text(encoding="utf-8"))
     plan = next(s for s in doc["jobs"]["walls-plan"]["steps"] if s.get("id") == "plan")["run"]
-    assert not re.search(r'\{"case": "vm-fallback"', plan)
-    refused = plan[plan.index("REFUSED = {"):plan.index("CONTAINER_WORDS")]
-    for case in ("vm-fallback", "podman-rootless", "desktop-fixture", "rootless-cluster"):
-        assert f'"{case}": ' in refused, case
-    assert 'CONTAINER_NEEDS = {"kvm", "podman-rootless", "delegation"}' in plan
-    assert 'REFUSAL_CASE = "containers_are_refused_on_linux"' in plan
-    assert 'assert n not in REFUSED' in plan and 'assert not CONTAINER_NEEDS & set(c["needs"].split(","))' in plan
-    # The check needs the engine: no Linux row may set it while containers are refused.
-    assert 'assert not c["sandbox_check"] or "podman-rootless" in c["needs"]' in plan
+    for gone in ("REFUSED", "CONTAINER_WORDS", "CONTAINER_NEEDS", "containers_are_refused_on_linux"):
+        assert gone not in plan, gone
+    # Every filter of the Mac's VM jobs, in exactly one Linux VM row.
+    mac = yaml.safe_load((ROOT / ".github" / "workflows" / "macos-tests.yml").read_text(encoding="utf-8"))
+    select = next(s for s in mac["jobs"]["walls-select"]["steps"] if s.get("id") == "pick")["run"]
+    mac_words = sorted(w for sets, desktop in re.findall(r'\("vm-x64-[a-z-]+", "([^"]*)", "([^"]*)"', select) for w in (sets + " " + desktop).split())
+    rows = re.findall(r'\("([a-z-]+)", "(walls_live|desktop_cases)", "([^"]+)", (True|False), (\d+), (\d+)\)', plan)
+    assert len(rows) == 7 and mac_words
+    assert sorted(w for _, _, filters, *_ in rows for w in filters.split()) == mac_words
+    assert [name for name, _, _, check, *_ in rows if check == "True"] == ["guests"]  # the Mac's guests job runs the check too
+    for name, _, _, _, minutes, limit in rows:
+        assert int(limit) < int(minutes) * 60 <= 360 * 60, name
+    assert 'for version in ("22.04", "24.04"):' in plan and '"runner": f"ubuntu-{version}"' in plan
+    assert '"needs": "kvm", "heavy": False, "vm": True' in plan
+    assert 'assert c["vm"] == ("kvm" in c["needs"].split(","))' in plan
+    assert 'assert not c["sandbox_check"] or c["vm"]' in plan
+    assert '"vm": lambda c: c["vm"], "all": lambda c: True' in plan and 'not c["heavy"] and not c["vm"]' in plan
+    on = doc.get("on") or doc[True]  # YAML reads a bare `on` as True
+    assert on["workflow_dispatch"]["inputs"]["walls"]["options"] == ["none", "light", "heavy", "vm", "all"]
+    for trigger in ("workflow_dispatch", "workflow_call"):
+        assert on[trigger]["inputs"]["only"]["default"] == "", trigger
+    assert 'only = os.environ.get("ONLY", "").split()' in plan and 'chosen = [c for c in chosen if c["case"] in only]' in plan
+    assert "only" not in _jobs()["linux-tests"]["with"]  # the release runs every row
 
-    # The candidate's own sandbox-check --full: after the tests, before Cleanup, time-limited,
-    # in a throwaway app data folder Cleanup removes.
+    # A runner without a usable /dev/kvm is unsupported with that reason, and a VM row may not
+    # be: its verdict fails. The probe makes /dev/kvm usable, the build installs QEMU.
+    steps = {s.get("name"): s for s in doc["jobs"]["walls"]["steps"]}
+    probe = steps["Runner capabilities"]["run"]
+    assert 'miss "no /dev/kvm on this runner"' in probe and 'KERNEL=="kvm", GROUP="kvm", MODE="0666"' in probe
+    assert "udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm" in probe
+    assert "qemu-system-x86" in steps["Build packages"]["run"]
+    assert "may_be_unsupported" not in plan.split("VM = [", 1)[1].split("DISABLED", 1)[0]
+    assert 'echo "DUCKY_SANDBOX_WALLS=vm" >> "$GITHUB_ENV"' in steps["The VM switch"]["run"]
+    assert 'export WALLS_LIVE_DATA="${XDG_DATA_HOME:-$HOME/.local/share}"' in steps["Tests"]["run"]
+    # Rows not picked are listed untested in the summary, never as passed.
+    summary = next(s for s in doc["jobs"]["walls-summary"]["steps"] if s.get("name") == "Summary")["run"]
+    assert '| untested | | {why} |' in summary and 'bad.append(f"{case}: no result")' in summary
+
+    # The candidate's own sandbox-check --full: after the tests, before Cleanup, time-limited;
+    # a VM row checks the VM in the runner's own folder, any other row a throwaway one.
     steps = doc["jobs"]["walls"]["steps"]
     names = [s.get("name") for s in steps]
     assert names.index("Tests") < names.index("Sandbox check") < names.index("Cleanup")
@@ -333,7 +361,8 @@ def test_the_linux_vm_fallback_case_asks_for_what_the_product_uses():
     assert "matrix.sandbox_check" in check["if"] and "steps.probe.outputs.supported == 'true'" in check["if"]
     assert check["timeout-minutes"] <= 30 and "timeout 900" in check["run"]
     assert "Ducky-Backend sandbox-check --full" in check["run"]
-    assert 'LOCALAPPDATA="$DUCKY_WALLS_TMP/data"' in check["run"] and "XDG_DATA_HOME" not in check["run"]  # Podman's storage stays put
+    assert 'LOCALAPPDATA="$DUCKY_WALLS_TMP/data"' in check["run"] and "XDG_DATA_HOME" not in check["run"]
+    assert 'if [ "$VM" = true ]; then\n  timeout 900 native_launcher/target/debug/Ducky-Backend sandbox-check --full' in check["run"]
     assert 'must rm -rf "$DUCKY_WALLS_TMP"' in by["Cleanup"]["run"]
     # A failed or skipped check is a failed case with the check's reason; an unsupported
     # runner is the probe's to say, with its limitation, and is never a pass.
@@ -436,9 +465,9 @@ def test_linux_walls_show_each_failure_at_once_and_name_leftovers():
     assert '--exact "$t"' in line and "--nocapture" in line  # one test, output as it happens
     assert "$FILTERS" not in line  # never the whole selection in one invocation
     assert 'verdict="timed out after $limit s"' in tests
-    # Unsupported only for a clean exit that says it is not in this version on Linux; never a pass.
-    assert tests.count("unsupported") == 1
-    assert '0) if grep -q "not in this version on Linux" "$one"; then verdict="unsupported: not in this version on Linux"; else verdict=passed; fi ;;' in tests
+    # A clean exit passes; nothing reads a test's output as "not in this version" any more.
+    assert "unsupported" not in tests and "not in this version" not in tests
+    assert "0) verdict=passed ;;" in tests
     assert tests.index("timed out after") < tests.index('>> "$results"') < tests.index("\ndone\n")  # recorded test by test (the loop's own done)
     assert 'timeout -k 15 "$TEST_LIMIT" cargo test' in steps["AppArmor userns levels"]["run"]
 
@@ -502,7 +531,7 @@ def test_linux_walls_read_three_apparmor_states_and_install_the_starter_as_the_p
     plan = next(s for s in doc["jobs"]["walls-plan"]["steps"] if s.get("id") == "plan")["run"]
     rows = {m.group(1): m.group(0) for m in re.finditer(r'\{"case": "([a-z0-9.-]+)".*?\}', plan, re.S)}
     wanted = {case for case, row in rows.items() if '"native_walls": True' in row}
-    # The container rows are refused on Linux in this version (no row runs them).
+    # The VM rows run in Ducky's VM, not the native walls.
     assert wanted == {"memcg-fallback"}
     for case in wanted:
         assert '"runner": "ubuntu-24.04"' in rows[case] and "apparmor" in rows[case], case
@@ -618,9 +647,11 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
     command = "-p backend --test walls_live -- --ignored --exact guests::setup_vm_on_a_fresh_machine --nocapture"
     win_doc, win = steps_of("windows-tests.yml", "walls-windows")
     mac_doc, mac = steps_of("macos-tests.yml", "walls")
+    _, linux = steps_of("linux-tests.yml", "walls")
     for steps, build, first_set, vm_only, exe in (
         (win, "VM build", "Tests", "${{ steps.caps.outputs.supported == 'true' && matrix.cap == 'wsl' }}", "native_launcher\\target\\debug\\Ducky-Backend.exe"),
         (mac, "Build", "Test sets", "${{ steps.cap.outputs.ok == 'true' && matrix.mode == 'vm' }}", "native_launcher/target/backend/Ducky-Backend"),
+        (linux, "VM build", "Tests", "steps.probe.outputs.supported == 'true' && steps.list.outputs.listed != '0' && matrix.vm", "native_launcher/target/debug/Ducky-Backend"),
     ):
         names = [s.get("name") for s in steps]
         by = {s.get("name"): s for s in steps if s.get("name")}
@@ -663,6 +694,16 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
     assert "if ($env:SUPPORTED -ne 'true' -or $noWalls) { if ($env:REQUIRED -eq 'true') { 'failed' } else { 'unsupported' } }" in body
     summary = next(s for s in win_doc["jobs"]["walls-summary"]["steps"] if s.get("name") == "Summary")["run"]
     assert 'why = r.get("limitation") or r.get("reason") or ""' in summary
+
+    by = {s.get("name"): s for s in linux if s.get("name")}
+    assert by["VM build"]["if"] == by["VM set-up"]["if"]
+    result = by["Result"]
+    assert result["env"]["VM_SETUP"] == "${{ steps.vm_setup.outcome }}"
+    assert result["env"]["VM_SETUP_REASON"] == "${{ steps.vm_setup.outputs.reason }}"
+    assert 'elif e.get("VM_SETUP") == "failure":' in result["run"] and 'reason = "VM set-up failed: "' in result["run"]
+    cleanup = by["Cleanup"]["run"]
+    assert cleanup.index("--remove-sandbox-vm") < cleanup.index("pkill -f qemu-system")  # removed while its qemu still runs
+    assert '[ "$VM" = true ] && [ -e "$vm_data" ] && left="$left vm-data"' in cleanup
 
     by = {s.get("name"): s for s in mac if s.get("name")}
     row = by["Result row"]

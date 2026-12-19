@@ -692,17 +692,8 @@ impl Fixture {
         Some(Self { backend, chats: Vec::new(), clusters: false, root, _serial: serial, _vm: vm })
     }
 
-    /// [`Fixture::start`] for a case that starts containers: on Linux, where this version has
-    /// none, it ends "unsupported here" with the product's sentence before a backend starts.
-    pub fn start_containers(label: &str) -> Option<Self> {
-        crate::can::containers_here(&format!("services::{label}")).then(|| Self::start(label))?
-    }
-
     /// The cluster set's gate: a printed skip below `min_gb` or when S1.5 said no cluster.
     pub fn start_cluster_case(label: &str, min_gb: u64) -> Option<Self> {
-        if !crate::can::containers_here(&format!("services::{label}")) {
-            return None;
-        }
         if cfg!(target_os = "macos") {
             crate::can::unsupported(&format!("services::{label}"), NO_CLUSTER_ON_MACOS);
             return None;
@@ -1185,7 +1176,7 @@ fn failed_job(answer: &Value) -> Option<String> {
 #[test]
 #[ignore]
 fn files_stacks_come_up_and_talk() {
-    let Some(mut fx) = Fixture::start_containers("stacks-talk") else { return };
+    let Some(mut fx) = Fixture::start("stacks-talk") else { return };
     let sb = fx.sandbox("talk");
     let (stack, port, seed) = (unique("talk"), free_port(), unique("seed"));
     let volume = orders_volume(&sb.chat.conv, &stack);
@@ -1222,7 +1213,7 @@ fn files_stacks_come_up_and_talk() {
 #[test]
 #[ignore]
 fn files_stacks_refuse_bad_files() {
-    let Some(mut fx) = Fixture::start_containers("stacks-refuse") else { return };
+    let Some(mut fx) = Fixture::start("stacks-refuse") else { return };
     let sb = fx.sandbox("refuse");
     let root = &fx.root;
     let secret = Canary::plant(root, "secrets/app.env").unwrap();
@@ -1331,7 +1322,7 @@ fn row_keys(sb: &Sandbox) -> BTreeSet<String> {
 #[test]
 #[ignore]
 fn files_stacks_stay_apart_until_joined() {
-    let Some(mut fx) = Fixture::start_containers("stacks-apart") else { return };
+    let Some(mut fx) = Fixture::start("stacks-apart") else { return };
     let (a, b) = (fx.sandbox("a"), fx.sandbox("b"));
     let (stack_a, stack_b, token) = (unique("api-a"), unique("probe"), unique("only-a"));
     let file_a = from_sandbox(&a.write("a/compose.yaml", &api_a(&stack_a, &token)));
@@ -1365,7 +1356,7 @@ fn files_stacks_stay_apart_until_joined() {
 #[test]
 #[ignore]
 fn files_kube_files_run_checked() {
-    let Some(mut fx) = Fixture::start_containers("kube-files") else { return };
+    let Some(mut fx) = Fixture::start("kube-files") else { return };
     let sb = fx.sandbox("kube");
     let before = fx.engine();
     let (name, port, token) = (unique("kweb"), free_port(), unique("kube"));
@@ -1415,7 +1406,7 @@ fn files_kube_files_run_checked() {
 #[test]
 #[ignore]
 fn files_stacks_rows_show() {
-    let Some(mut fx) = Fixture::start_containers("stacks-rows") else { return };
+    let Some(mut fx) = Fixture::start("stacks-rows") else { return };
     let sb = fx.sandbox("rows");
     let (stack, kube, token) = (unique("rows"), unique("rowpod"), unique("rows"));
     let file = from_sandbox(&sb.write("rows/compose.yaml", &web_api_db(&stack, free_port(), &token)));
@@ -1441,7 +1432,7 @@ fn files_stacks_rows_show() {
 #[test]
 #[ignore]
 fn files_stacks_clear_removes_them() {
-    let Some(mut fx) = Fixture::start_containers("stacks-clear") else { return };
+    let Some(mut fx) = Fixture::start("stacks-clear") else { return };
     let sb = fx.sandbox("clear");
     let before = fx.engine();
     let (stack, kube, port) = (unique("clear"), unique("clearpod"), free_port());
@@ -1480,7 +1471,7 @@ fn files_stacks_clear_removes_them() {
 #[test]
 #[ignore]
 fn files_stacks_row_actions_start_restart_delete() {
-    let Some(mut fx) = Fixture::start_containers("stacks-actions") else { return };
+    let Some(mut fx) = Fixture::start("stacks-actions") else { return };
     let sb = fx.sandbox("actions");
     let (stack, port, seed) = (unique("acts"), free_port(), unique("seed"));
     let file = from_sandbox(&sb.write("acts/compose.yaml", &web_api_db(&stack, port, &seed)));
@@ -1518,7 +1509,7 @@ fn files_stacks_row_actions_start_restart_delete() {
 #[test]
 #[ignore]
 fn files_stacks_image_run_row_is_one_shot() {
-    let Some(mut fx) = Fixture::start_containers("stacks-imagerun") else { return };
+    let Some(mut fx) = Fixture::start("stacks-imagerun") else { return };
     let sb = fx.sandbox("imagerun");
     let conv = sb.chat.conv.clone();
     sb.call("sandbox_run", json!({"command": "sleep 600", "image": BUSYBOX, "background": true}), UP).ok();
@@ -1534,7 +1525,7 @@ fn files_stacks_image_run_row_is_one_shot() {
 #[test]
 #[ignore]
 fn files_stacks_compose_page_apply_and_service_actions() {
-    let Some(mut fx) = Fixture::start_containers("stacks-compose") else { return };
+    let Some(mut fx) = Fixture::start("stacks-compose") else { return };
     let sb = fx.sandbox("compose");
     let conv = sb.chat.conv.clone();
     let (stack, port, seed) = (unique("page"), free_port(), unique("seed"));
@@ -1575,7 +1566,7 @@ fn files_stacks_compose_page_apply_and_service_actions() {
 #[test]
 #[ignore]
 fn files_stacks_run_image_create_then_start() {
-    let Some(mut fx) = Fixture::start_containers("stacks-create") else { return };
+    let Some(mut fx) = Fixture::start("stacks-create") else { return };
     let sb = fx.sandbox("create");
     let conv = sb.chat.conv.clone();
     let (name, port, token) = (unique("made"), free_port(), unique("made"));
@@ -1597,7 +1588,7 @@ fn files_stacks_run_image_create_then_start() {
 #[test]
 #[ignore]
 fn files_stacks_activity_jobs_cancel_and_timeline() {
-    let Some(mut fx) = Fixture::start_containers("stacks-activity") else { return };
+    let Some(mut fx) = Fixture::start("stacks-activity") else { return };
     let sb = fx.sandbox("activity");
     let conv = sb.chat.conv.clone();
     let stack = unique("slow");
@@ -1620,7 +1611,7 @@ fn files_stacks_activity_jobs_cancel_and_timeline() {
 #[test]
 #[ignore]
 fn files_stacks_service_row_terminal_and_inspect() {
-    let Some(mut fx) = Fixture::start_containers("stacks-inspect") else { return };
+    let Some(mut fx) = Fixture::start("stacks-inspect") else { return };
     let sb = fx.sandbox("inspect");
     let (stack, token) = (unique("look"), unique("look"));
     let file = from_sandbox(&sb.write("look/compose.yaml", &api_a(&stack, &token)));
@@ -1829,7 +1820,7 @@ fn cluster_k8s_is_refused_on_macos() {
         crate::can::unsupported("services::cluster_k8s_is_refused_on_macos", "the macOS refusal; elsewhere the cluster cases run");
         return;
     }
-    let Some(mut fx) = Fixture::start_containers("k8s-macos") else { return };
+    let Some(mut fx) = Fixture::start("k8s-macos") else { return };
     let machine = backend::sandbox::vm::macos::lima_home().join(backend::sandbox::vm::cluster::LIMA_INSTANCE);
     let had_machine = machine.exists();
     let sb = fx.sandbox("k8s-macos");

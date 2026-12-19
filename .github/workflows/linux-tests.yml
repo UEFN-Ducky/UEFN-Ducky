@@ -2,9 +2,9 @@
 # under a virtual X display, with every shell the terminal supports, and the panel's vitest.
 # No retry: a test that fails here is fixed, never re-run until it passes.
 #
-# Sandbox walls (walls-plan, walls, walls-summary) run only when a manual run picks them
-# (`walls`: light | heavy | all) for one pinned `commit`: the final test phase. A PR, the
-# release's workflow_call and a default manual run leave `walls` at none and skip them.
+# Sandbox walls (walls-plan, walls, walls-summary) run only when a run picks them
+# (`walls`: light | heavy | vm | all, `only`: some of those rows alone) for one pinned
+# `commit`: the final test phase. A PR and a default manual run leave `walls` at none.
 #
 # Required host versions per case (each result file records what the runner really had):
 #   walls-interface   any Linux
@@ -12,10 +12,8 @@
 #   apparmor-24.04    kernel >= 5.13, AppArmor >= 3.0 restricting unprivileged userns
 #   native-24.04-arm  the same on aarch64 (ubuntu-24.04-arm)
 #   memcg-fallback    cgroup v2, memory controller withheld on purpose (watchdog holds the cap)
-# Linux has no containers in this version of Ducky: the container rows (podman-rootless,
-# desktop-fixture, vm-fallback, rootless-cluster, memcg-fallback's caps::container_ part) are
-# gone and the summary lists them as refused by design. The native rows prove the refusal
-# (tools::containers_are_refused_on_linux).
+#   vm-*-22.04/24.04  /dev/kvm usable by the runner user, QEMU (installed here); containers run
+#                     in Ducky's Linux VM (Lima on QEMU), which the product downloads itself
 name: linux-tests
 
 # Manual or PR only: a push to main starts nothing (each run costs CI credits). The release
@@ -27,10 +25,14 @@ on:
       walls:
         description: "Sandbox walls cases (final test phase only)"
         type: choice
-        options: [none, light, heavy, all]
+        options: [none, light, heavy, vm, all]
         default: none
       commit:
         description: "Full 40-char candidate commit the walls cases test"
+        type: string
+        default: ""
+      only:
+        description: "Space-separated rows to run alone, like vm-files-22.04 vm-data-24.04 (empty = every row of walls)"
         type: string
         default: ""
   workflow_call:
@@ -39,6 +41,9 @@ on:
         type: string
         default: none
       commit:
+        type: string
+        default: ""
+      only:
         type: string
         default: ""
 
@@ -202,7 +207,7 @@ jobs:
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       cases: ${{ steps.plan.outputs.cases }}
-      refused: ${{ steps.plan.outputs.refused }}
+      skipped: ${{ steps.plan.outputs.skipped }}
       commit: ${{ steps.plan.outputs.commit }}
     steps:
       - uses: actions/checkout@v5
@@ -218,6 +223,7 @@ jobs:
         env:
           SELECT: ${{ inputs.walls }}
           COMMIT: ${{ inputs.commit }}
+          ONLY: ${{ inputs.only }}
         run: |
           import json, os, re, subprocess
           from pathlib import Path
@@ -245,33 +251,42 @@ jobs:
               {"case": "native-24.04-arm", "runner": "ubuntu-24.04-arm", "target": "walls_live", "filters": "report_level escape tools speed::leak_",
                "ignored": True, "needs": "apparmor,cgroup2", "heavy": False, "timeout": 60, "requires": "aarch64, kernel>=5.13, AppArmor>=3.0",
                "userns_check": True, "test_limit": 300},
-              # The watchdog cases that start no container, by name (watchdog_shutdown_owned_only
-              # starts one, so on Linux it ends "not in this version on Linux").
+              # The watchdog cases that start no container, by name: this row has no VM.
               {"case": "memcg-fallback", "runner": "ubuntu-24.04", "target": "walls_live",
                "filters": "caps::watchdog_service_attribution caps::watchdog_low_priority_fallback caps::watchdog_history_retained",
                "ignored": True, "needs": "apparmor,cgroup2", "heavy": False, "timeout": 30, "requires": "cgroup v2", "no_memcg": "1",
                "native_walls": True},
           ]
+          # Ducky's Linux VM (Lima on QEMU with KVM): the Mac's VM jobs (macos-tests.yml vm-x64-*)
+          # on both Ubuntu versions, with the same filters, one job each so none runs into its
+          # limit. Every job builds, lets the product set the VM up (VM set-up, 35 minutes) and
+          # runs its set. A row has one test target here, so the Mac's vm-x64-files (walls_live
+          # images stacks kube + desktop_cases data_) is vm-files plus vm-data.
+          # (name, target, filters, sandbox_check, job minutes, seconds one test may take)
+          VM = [
+              # caps:: alone would also pick caps::net::sockets_ (S9.29, a PC only).
+              ("guests", "walls_live", "vm caps::container_ caps::budget_ k8s", True, 180, 1800),
+              ("files", "walls_live", "images stacks kube", False, 180, 1800),
+              ("data", "desktop_cases", "data_", False, 180, 1800),
+              ("projects", "desktop_cases", "project_", False, 180, 1800),
+              ("images", "desktop_cases", "images_", False, 180, 1800),
+              ("soak-cycles", "desktop_cases", "soak_live_restart_cycles_leave_no_orphans", False, 180, 9000),
+              # Idle for DUCKY_SOAK_MINUTES (120 by design; less is partial, never a pass).
+              ("soak-idle", "desktop_cases", "soak_live_idle_window_stays_flat", False, 240, 12600),
+          ]
+          for version in ("22.04", "24.04"):
+              CASES += [{"case": f"vm-{name}-{version}", "runner": f"ubuntu-{version}", "target": target, "filters": filters,
+                         "ignored": True, "needs": "kvm", "heavy": False, "vm": True, "timeout": minutes,
+                         "requires": "/dev/kvm usable by the runner user, QEMU; Ducky downloads its own pinned Lima",
+                         "sandbox_check": check, "test_limit": limit}
+                        for name, target, filters, check, minutes, limit in VM]
           # case -> reason. A disabled case shows in the summary as disabled, never as passed.
           DISABLED = {}
-          # Linux has no containers in this version of Ducky (vm::NO_CONTAINERS_ON_LINUX): every
-          # container job is refused with one sentence before anything of an engine starts. The
-          # rows that ran containers are gone; the summary lists each as refused by design, and
-          # tools::containers_are_refused_on_linux (in every native row) proves the refusal.
-          REFUSED = {
-              "podman-rootless": "images and stacks (walls_live: images stacks)",
-              "desktop-fixture": "the desktop fixture's live cases (desktop_cases: project_ data_ images_ soak_)",
-              "vm-fallback": "Ducky's Linux VM in place of native walls (walls_live: vm refused_or_vm)",
-              "rootless-cluster": "Kubernetes files and a real cluster (walls_live: kube k8s)",
-              "memcg-fallback/containers": "the container cap cases (walls_live: caps::container_)",
-          }
-          # Filters and needs that would run a container job: none may come back to a Linux row.
-          CONTAINER_WORDS = {"images", "stacks", "kube", "k8s", "vm", "refused_or_vm", "guests::", "services::", "caps::container_", "tools::os_"}
-          CONTAINER_NEEDS = {"kvm", "podman-rootless", "delegation"}
-          REFUSAL_CASE = "containers_are_refused_on_linux"
 
           select, commit = os.environ["SELECT"], os.environ["COMMIT"]
-          assert select in {"light", "heavy", "all"}, f"walls={select!r}: pick light, heavy or all"
+          only = os.environ.get("ONLY", "").split()
+          PICK = {"light": lambda c: not c["heavy"] and not c["vm"], "heavy": lambda c: c["heavy"], "vm": lambda c: c["vm"], "all": lambda c: True}
+          assert select in PICK, f"walls={select!r}: pick light, heavy, vm or all"
           assert re.fullmatch(r"[0-9a-f]{40}", commit), "commit must be a full 40-char lowercase sha"
           head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
           assert head == commit, f"checked out {head}, asked for {commit}"
@@ -285,11 +300,13 @@ jobs:
               assert c["target"] in TARGETS, f"{n}: unknown test target {c['target']}"
               assert c["filters"].split() and all(f.strip() for f in c["filters"].split()), f"{n}: empty test filter"
               assert set(filter(None, c["needs"].split(","))) <= NEEDS, f"{n}: unknown need"
-              assert 5 <= c["timeout"] <= 90, f"{n}: timeout out of range"
+              # GitHub allows a hosted job 360 minutes.
+              assert 5 <= c["timeout"] <= 360, f"{n}: timeout out of range"
               assert c["requires"].strip(), f"{n}: required host versions missing"
-              assert n not in REFUSED, f"{n}: containers are refused by design on Linux"
-              assert c["target"] != "desktop_cases" and not CONTAINER_WORDS & set(c["filters"].split()), f"{n}: a container filter on Linux"
-              assert not CONTAINER_NEEDS & set(c["needs"].split(",")), f"{n}: a container need on Linux"
+              c.setdefault("vm", False)
+              # A VM row needs KVM, and only a VM row asks for it: the probe makes /dev/kvm usable.
+              assert c["vm"] == ("kvm" in c["needs"].split(",")), f"{n}: a VM row needs kvm, and kvm is a VM row's"
+              assert c["vm"] or c["target"] != "desktop_cases", f"{n}: the desktop cases run in Ducky's VM"
               c.setdefault("no_memcg", "")
               c.setdefault("may_be_unsupported", False)
               c.setdefault("userns_check", False)
@@ -299,7 +316,7 @@ jobs:
               c.setdefault("native_walls", False)
               if c["native_walls"]:
                   assert "apparmor" in c["needs"] and c["runner"].startswith("ubuntu-24.04"), f"{n}: native_walls is the Ubuntu 24.04 AppArmor setup"
-                  assert not c["userns_check"] and n != "vm-fallback", f"{n}: native_walls does not fit this case"
+                  assert not c["userns_check"] and not c["vm"], f"{n}: native_walls does not fit this case"
               c.setdefault("sandbox_check", False)
               # Seconds one test may take before it is killed and reported as timed out. Heavy
               # cases build images, wait out the idle guest (600 s) and start clusters.
@@ -312,12 +329,11 @@ jobs:
               for slow in c["slow_tests"].split():
                   name, _, secs = slow.partition("=")
                   assert name and secs.isdigit() and c["test_limit"] < int(secs) < c["timeout"] * 60, f"{n}: {slow} must be name=seconds above test_limit and inside the job"
-              # sandbox-check --full needs the engine, which the probe proves before anything is built.
-              assert not c["sandbox_check"] or "podman-rootless" in c["needs"], f"{n}: the sandbox check needs rootless Podman"
+              # sandbox-check --full needs the engine: Ducky's VM, set up before the tests.
+              assert not c["sandbox_check"] or c["vm"], f"{n}: the sandbox check needs Ducky's Linux VM"
               words = c["filters"].split()
               if c["target"] == "walls_live" and "report_level" in words:
                   # S9.5: every native case runs the escape, tools and leak sets.
-                  # `tools` also selects the refusal case (checked against the harness below).
                   assert {"escape", "tools", "speed::leak_"} <= set(words), f"{n}: a native case needs escape tools speed::leak_"
               if c["userns_check"]:
                   assert "apparmor" in c["needs"] and "report_level" in words, f"{n}: the userns check needs AppArmor and report_level"
@@ -348,15 +364,22 @@ jobs:
                       assert "sockets" not in w, f"{c['case']}: connection-loop cases run on a PC only"
                       named = any(re.fullmatch(re.escape(p) + r"[a-z0-9_]+", w) for p in prefixes)
                       assert w in ci_words or w in prefixes or named, f"{c['case']}: {w!r} is not a CI word or manifest prefix"
-              tools = harness.with_name("walls_live") / "tools.rs"
-              assert re.search(rf"^\s*{REFUSAL_CASE} \[LINUX\]", tools.read_text(encoding="utf-8"), re.M), f"tools.rs: no Linux case {REFUSAL_CASE}"
           for name, why in DISABLED.items():
               assert name in names, f"disabled case {name} does not exist"
               assert why.strip(), f"disabled case {name} needs a reason"
 
-          wanted = {"light": [False], "heavy": [True], "all": [False, True]}[select]
-          chosen = [c for c in CASES if c["case"] not in DISABLED and c["heavy"] in wanted]
-          assert chosen, f"walls={select}: no case left (the heavy rows ran containers, refused by design on Linux): pick light or all"
+          chosen = [c for c in CASES if c["case"] not in DISABLED and PICK[select](c)]
+          assert chosen, f"walls={select}: no row left (no row is heavy today): pick light, vm or all"
+          # `only`: just these rows of the walls selection (a rerun of the red ones). Every other
+          # row is written down as not selected, so the summary never reads it as a pass.
+          if only:
+              unknown = [i for i in only if i not in names]
+              assert not unknown, f"only names no row: {' '.join(unknown)} (rows: {' '.join(names)})"
+              outside = [i for i in only if i not in {c['case'] for c in chosen}]
+              assert not outside, f"only names rows walls={select} doesn't run: {' '.join(outside)}"
+              chosen = [c for c in chosen if c["case"] in only]
+          why = f"not selected (only={' '.join(only)})" if only else f"not selected (walls={select})"
+          skipped = {c["case"]: why for c in CASES if c not in chosen and c["case"] not in DISABLED}
 
           wf = Path(".github/workflows")
           docs = {n: yaml.safe_load((wf / n).read_text(encoding="utf-8")) for n in ("linux-tests.yml", "linux-packages.yml")}
@@ -378,12 +401,12 @@ jobs:
               out.write(f"walls={select} at `{commit}`: {', '.join(c['case'] for c in chosen)}\n")
               for name, why in DISABLED.items():
                   out.write(f"- disabled `{name}`: {why}\n")
-              for name, what in REFUSED.items():
-                  out.write(f"- `{name}`: refused by design on Linux ({what})\n")
+              for name, what in skipped.items():
+                  out.write(f"- `{name}`: {what}\n")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"matrix={json.dumps({'include': chosen})}\n")
               out.write(f"cases={json.dumps([c['case'] for c in chosen])}\n")
-              out.write(f"refused={json.dumps(REFUSED)}\n")
+              out.write(f"skipped={json.dumps(skipped)}\n")
               out.write(f"commit={commit}\n")
 
   walls:
@@ -402,6 +425,7 @@ jobs:
       IGNORED: ${{ matrix.ignored }}
       NEEDS: ${{ matrix.needs }}
       HEAVY: ${{ matrix.heavy }}
+      VM: ${{ matrix.vm }}
       USERNS_CHECK: ${{ matrix.userns_check }}
       NATIVE_WALLS: ${{ matrix.native_walls }}
       SANDBOX_CHECK: ${{ matrix.sandbox_check }}
@@ -465,6 +489,12 @@ jobs:
           echo "limitation=$limitation" >> "$GITHUB_OUTPUT"
           [ "$supported" = true ] || echo "::warning::$CASE unsupported on ${{ matrix.runner }}: $limitation"
 
+      # VM rows: Ducky's Linux VM in place of native walls, as the Mac's VM jobs force it. No
+      # Lima is installed here: the product's set-up downloads its own pinned build.
+      - name: The VM switch
+        if: steps.probe.outputs.supported == 'true' && matrix.vm
+        run: echo "DUCKY_SANDBOX_WALLS=vm" >> "$GITHUB_ENV"
+
       - name: Build packages
         if: steps.probe.outputs.supported == 'true'
         run: |
@@ -501,6 +531,40 @@ jobs:
           n=$(grep -c ': test$' "$RUNNER_TEMP/list.txt" || true)
           echo "listed=$n" >> "$GITHUB_OUTPUT"
           [ "$n" -gt 0 ] || echo "::error::$CASE: '$FILTERS' in $TARGET lists no tests (missing case)"
+
+      # VM rows: the backend (Cleanup removes the VM with it) and the live cases are built here,
+      # so VM set-up's limit times the set-up only.
+      - name: VM build
+        id: vm_build
+        if: steps.probe.outputs.supported == 'true' && steps.list.outputs.listed != '0' && matrix.vm
+        run: |
+          cargo build --manifest-path native_launcher/Cargo.toml -p backend --bin Ducky-Backend
+          cargo test --manifest-path native_launcher/Cargo.toml -p backend --test walls_live --no-run
+
+      # No case sets Ducky's Linux VM up, so the product does it first, through the live case that
+      # calls its own set-up, in the data folder the VM cases then use (the runner's own). Failed:
+      # the product's own reason becomes the case's, and the tests are not run (they would all
+      # fail on the same line). The case itself waits at most 25 minutes.
+      - name: VM set-up
+        id: vm_setup
+        if: steps.probe.outputs.supported == 'true' && steps.list.outputs.listed != '0' && matrix.vm
+        timeout-minutes: 35
+        env:
+          WALLS_LIVE_SETUP_VM: "1"
+        run: |
+          set -o pipefail
+          out="$DUCKY_WALLS_TMP/vm-setup.log"
+          set +e
+          cargo test --manifest-path native_launcher/Cargo.toml -p backend --test walls_live -- --ignored --exact guests::setup_vm_on_a_fresh_machine --nocapture 2>&1 | tee "$out"
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -eq 0 ] && grep -q 'guests::setup_vm_on_a_fresh_machine: ready after' "$out"; then exit 0; fi
+          # The panic's own text: the line after libtest's "panicked at <file>:<line>".
+          reason=$(grep -A1 'panicked at' "$out" | sed -n 2p | tr -d '\r')
+          [ -n "$reason" ] || reason="cargo test exited $rc without the ready line"
+          echo "reason=$reason" >> "$GITHUB_OUTPUT"
+          echo "::error::$CASE: VM set-up failed: $reason"
+          exit 1
 
       # S9.5 userns, on a kernel with apparmor_restrict_unprivileged_userns=1: three states, each
       # read with report_level. No Ducky rule: Missing. Only the bwrap rule (a PC upgraded from an
@@ -591,14 +655,14 @@ jobs:
       # One test per invocation, its output not held back: a panic prints when it happens (libtest
       # shows captured output only after the last test, which a cancelled step never reaches). A
       # test past its limit is killed with its whole process group and named; the rest still run.
-      # tests.tsv (name, verdict, seconds) is written test by test, for Result. A container case
-      # the harness ended with "not in this version on Linux" is written as unsupported, with
-      # that reason: it did not pass.
+      # tests.tsv (name, verdict, seconds) is written test by test, for Result. VM rows run
+      # against the VM that VM set-up made, in the runner's own data folder (WALLS_LIVE_DATA).
       - name: Tests
         id: run
-        if: steps.probe.outputs.supported == 'true' && steps.list.outputs.listed != '0'
+        if: steps.probe.outputs.supported == 'true' && steps.list.outputs.listed != '0' && steps.vm_setup.outcome != 'failure'
         run: |
           set -o pipefail
+          [ "$VM" != true ] || export WALLS_LIVE_DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
           mapfile -t tests < <(grep ': test$' "$RUNNER_TEMP/list.txt" | sed 's/: test$//')
           results="$RUNNER_TEMP/tests.tsv"; : > "$results"
           bad=0
@@ -619,7 +683,7 @@ jobs:
             code=0; wait "$pid" || code=$?
             wait "$shown" 2>/dev/null || true
             case "$code" in
-              0) if grep -q "not in this version on Linux" "$one"; then verdict="unsupported: not in this version on Linux"; else verdict=passed; fi ;;
+              0) verdict=passed ;;
               124|137) verdict="timed out after $limit s" ;;
               *) verdict="failed (exit $code)" ;;
             esac
@@ -628,11 +692,10 @@ jobs:
           done
           [ "$bad" -eq 0 ] || { echo "::error::$CASE: $bad of ${#tests[@]} tests failed"; exit 1; }
 
-      # VM fallback case: the candidate's own whole-PC check after the tests, as windows-tests
-      # runs it (on Linux the engine is rootless Podman: there is no machine to set up first).
-      # Its app data is a throwaway folder Cleanup removes, through the tests' own redirect so
-      # Podman's storage stays where Cleanup empties it. A non-zero exit fails the case with
-      # the check's first FAIL line.
+      # The candidate's own whole-PC check after the tests, as windows-tests runs it. A VM row
+      # checks the VM that VM set-up made, in the runner's own data folder; any other row gets a
+      # throwaway folder Cleanup removes, through the tests' own redirect. A non-zero exit
+      # fails the case with the check's first FAIL line.
       - name: Sandbox check
         id: check
         if: ${{ !cancelled() && steps.probe.outputs.supported == 'true' && steps.list.outcome == 'success' && matrix.sandbox_check }}
@@ -646,8 +709,12 @@ jobs:
           fi
           mkdir -p "$DUCKY_WALLS_TMP/data" walls-result
           code=0
-          DUCKY_TESTS_ISOLATED_APPDATA=1 LOCALAPPDATA="$DUCKY_WALLS_TMP/data" timeout 900 \
-            native_launcher/target/debug/Ducky-Backend sandbox-check --full --out walls-result/sandbox-check.json 2>&1 | tee "$log" || code=$?
+          if [ "$VM" = true ]; then
+            timeout 900 native_launcher/target/debug/Ducky-Backend sandbox-check --full --out walls-result/sandbox-check.json 2>&1 | tee "$log" || code=$?
+          else
+            DUCKY_TESTS_ISOLATED_APPDATA=1 LOCALAPPDATA="$DUCKY_WALLS_TMP/data" timeout 900 \
+              native_launcher/target/debug/Ducky-Backend sandbox-check --full --out walls-result/sandbox-check.json 2>&1 | tee "$log" || code=$?
+          fi
           echo "exit=$code" >> "$GITHUB_OUTPUT"
           [ "$code" -eq 0 ] && exit 0
           [ "$code" -eq 124 ] && fail "sandbox-check --full did not end within 15 minutes"
@@ -657,6 +724,8 @@ jobs:
       - name: Cleanup
         id: cleanup
         if: always()
+        env:
+          VM_SETUP: ${{ steps.vm_setup.outcome }}
         run: |
           set +e
           bad=""
@@ -677,8 +746,23 @@ jobs:
             must podman network prune --force
             must podman volume prune --force
           fi
+          # What VM set-up made goes the product's own way (it knows its Lima home), before any
+          # qemu is killed. It prints what it removed; a non-zero exit's lines name what stayed.
+          vm_data="${XDG_DATA_HOME:-$HOME/.local/share}/UEFN-Ducky"
+          if [ "$VM_SETUP" = success ] || [ "$VM_SETUP" = failure ]; then
+            exe=native_launcher/target/debug/Ducky-Backend
+            if [ -x "$exe" ]; then
+              out=$("$exe" --remove-sandbox-vm 2>&1); code=$?
+              echo "--remove-sandbox-vm -> exit $code"; echo "$out"
+              [ "$code" -eq 0 ] || { echo "::error::$CASE cleanup: the sandbox VM was left (--remove-sandbox-vm exited $code)"; bad=1; }
+            else
+              echo "::error::$CASE cleanup: the sandbox VM was left ($exe was not built)"; bad=1
+            fi
+          fi
           pkill -f qemu-system; pkill -f Ducky-Backend
           must rm -rf "$DUCKY_WALLS_TMP"
+          # A VM row's data folder is the runner's own: a fresh runner, so only this job's.
+          [ "$VM" != true ] || must rm -rf "$vm_data"
           # Both of Ducky's rules and the namespace starter, as the package's removal does it.
           for rule in uefn-ducky-bwrap uefn-ducky-unshare; do
             if sudo aa-status 2>/dev/null | grep -w "$rule" > /dev/null; then must sudo apparmor_parser -R "build/linux/apparmor/$rule"; fi
@@ -698,6 +782,7 @@ jobs:
           procs Ducky-Backend && left="$left backend"
           [ -n "$(find /sys/fs/cgroup -maxdepth 6 -type d -name 'ducky*' 2>/dev/null)" ] && left="$left cgroups"
           [ -n "$DUCKY_WALLS_TMP" ] && [ -e "$DUCKY_WALLS_TMP" ] && left="$left tmp"
+          [ "$VM" = true ] && [ -e "$vm_data" ] && left="$left vm-data"
           [ -z "$left" ] || { echo "::error::$CASE left behind:$left"; bad=1; }
           [ -z "$bad" ] || exit 1
 
@@ -718,6 +803,8 @@ jobs:
           CHECK: ${{ steps.check.outcome }}
           CHECK_REASON: ${{ steps.check.outputs.reason }}
           CHECK_EXIT: ${{ steps.check.outputs.exit }}
+          VM_SETUP: ${{ steps.vm_setup.outcome }}
+          VM_SETUP_REASON: ${{ steps.vm_setup.outputs.reason }}
           CLEANUP: ${{ steps.cleanup.outcome }}
         run: |
           import datetime, json, os, platform, shutil, subprocess
@@ -746,6 +833,10 @@ jobs:
               reason = e.get("REASON") or "a step before the test list failed"
           elif not listed:
               status = "missing"
+          elif e.get("VM_SETUP") == "failure":
+              # Every test of the row failed for the product's own reason, not "untested".
+              status = "failed"
+              reason = "VM set-up failed: " + (e.get("VM_SETUP_REASON") or "no reason written (stopped at its 35 minute limit?)")
           else:
               status = {"success": "passed", "failure": "failed", "cancelled": "cancelled"}.get(e.get("RUN"), "failed")
           userns = e.get("USERNS") or "skipped"
@@ -779,6 +870,7 @@ jobs:
               "tests_unsupported": tests_unsupported,
               "userns_levels": {"success": "Missing then Native"}.get(userns, userns) if e.get("USERNS_CHECK") == "true" else None,
               "sandbox_check_exit": int(e["CHECK_EXIT"]) if e.get("CHECK_EXIT", "").isdigit() else None,
+              "vm_setup": e.get("VM_SETUP") or "not run",
               "cleanup": "ok" if e.get("CLEANUP") == "success" else "failed",
               "requires": e["REQUIRES"],
               "may_be_unsupported": e.get("MAY_BE_UNSUPPORTED") == "true",
@@ -842,7 +934,7 @@ jobs:
         shell: python
         env:
           CASES: ${{ needs.walls-plan.outputs.cases }}
-          REFUSED: ${{ needs.walls-plan.outputs.refused }}
+          SKIPPED: ${{ needs.walls-plan.outputs.skipped }}
           COMMIT: ${{ needs.walls-plan.outputs.commit }}
         run: |
           import json, os, sys
@@ -864,11 +956,11 @@ jobs:
               if r["status"] == "unsupported" and not r["may_be_unsupported"]:
                   bad.append(f"{case}: unsupported where it must run")
               skipped = r.get("tests_unsupported") or []
-              not_here = f", {len(skipped)} not in this version on Linux" if skipped else ""
+              not_here = f", {len(skipped)} unsupported here" if skipped else ""
               rows.append(f"| {case} | {r['status']}{why} ({r['tests_listed']} tests{not_here}) | {r['host']['os']} {r['host']['kernel']} | {r['limitation'] or ''} |")
-          # The container rows that no longer run: Linux has no containers in this version.
-          for case, what in json.loads(os.environ.get("REFUSED") or "{}").items():
-              rows.append(f"| {case} | refused by design on Linux | | {what} |")
+          # Rows this run did not pick (walls or only): untested, shown, never a pass.
+          for case, why in json.loads(os.environ.get("SKIPPED") or "{}").items():
+              rows.append(f"| {case} | untested | | {why} |")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
               out.write(f"### Sandbox walls at `{os.environ['COMMIT']}`\n\n| case | status | host | limitation |\n|---|---|---|---|\n")
               out.write("\n".join(rows) + "\n")

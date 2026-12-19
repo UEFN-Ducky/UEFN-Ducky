@@ -91,9 +91,7 @@ pub const STEPS: &[Step] = &[
     cases("S9.13", "The second review's checks on this PC", ANY_HOST, &["native::review::", "tools::review_"]),
     manual("S9.14", "Walk the coverage list before the release", "reads the coverage list; no cargo cases"),
     cases("S9.15", "Container cap and budget checks on this PC", ANY_HOST, &["caps::container_", "caps::budget_"]),
-    // Linux has no containers in this version: the first filter proves the refusal, and the
-    // container cases end "unsupported here: not in this version on Linux" (`can::containers_here`).
-    cases("S9.16", "Container refusal and memory checks on Linux in CI", &[Host::Linux], &["tools::containers_are_refused_on_linux", "guests::", "services::", "caps::container_", "caps::watchdog_"]),
+    cases("S9.16", "Linux's own VM, containers and memory checks on Linux in CI", &[Host::Linux], &["guests::", "services::", "caps::container_", "caps::watchdog_"]),
     cases("S9.17", "The Mac's Linux VM and containers on Intel in CI", &[Host::MacOs], &["guests::", "services::"]),
     cases("S9.18", "VM fallback on Windows without native walls in CI", &[Host::Windows], &["guests::", "services::files_"]),
     cases("S9.19", "Apple silicon hardware coverage", &[Host::MacOs], &["native::escape::", "tools::", "guests::"]),
@@ -124,7 +122,7 @@ pub const MANIFEST: &[Group] = &[
     group("native::escape::", ANY_HOST, "native walls (AppContainer, Seatbelt, Landlock)", "escape attempts E1–E20 and E23, a refused start, positives", 39, "its DataRoot; canaries checked intact"),
     group("native::local_servers::", ANY_HOST, "native walls + the local-servers grant", "PC servers closed by default, allowed per sandbox, secret required, agents can't allow", 5, "its DataRoot; the grant is forgotten"),
     group("native::review::", ANY_HOST, "native walls", "E21, E22: shared build folder, inherited handle", 3, "its DataRoot"),
-    group("tools::c", ANY_HOST, "native walls + sandbox tools in-process", "agent tools C1–C16 (C13 twice); on Linux, containers refused with the product's sentence", 18, "child clears its sandbox; parent removes the DataRoot"),
+    group("tools::c", ANY_HOST, "native walls + sandbox tools in-process", "agent tools C1–C16 (C13 twice)", 17, "child clears its sandbox; parent removes the DataRoot"),
     group("tools::review_", ANY_HOST, "native walls + sandbox tools in-process", "the second review's tool checks", 8, "child clears its sandbox; parent removes the DataRoot"),
     group("tools::os_", ANY_HOST, "Ducky's Linux VM + sandbox tools in-process", "a sandbox that runs as Ubuntu instead of this PC's OS", 5, "the case clears its OS choice; the sandbox's clear removes the box"),
     group("guests::vm_", ANY_HOST, "Ducky's Linux VM (vm::production)", "VM walls, transfers, timeouts, idle stop; Windows reach-back and drives", 12, "Owned: only the case's OwnerKey resources"),

@@ -21,8 +21,8 @@
 //!   `WALLS_LIVE_IMAGE_SEED` (argv, default `podman pull docker.io/library/busybox:latest`)
 //!   is the guest job that leaves an image owned by the case.
 //! - The machine's own safety answer ([`machine_status`]): Windows `vm::windows::ensure_ready`,
-//!   macOS `vm::ready`, both read back through `vm::status()` (`drives_hidden`,
-//!   `host_blocked`, `host_block`). Linux has none: the dialling alone decides.
+//!   macOS and Linux `vm::ready` (the same Lima machine), all read back through `vm::status()`
+//!   (`drives_hidden`, `host_blocked`, `host_block`).
 //! - A call the product doesn't make yet fails its case naming the call; it never skips
 //!   and never passes.
 //! - Binding the 0.0.0.0 canary may raise a firewall prompt on a PC that never ran this
@@ -125,9 +125,6 @@ fn live_engine() -> Option<Arc<dyn Engine>> {
 /// reason printed).
 fn guest_or_skip(case: &str) -> Option<Arc<dyn Engine>> {
     support::host_or_skip(hosts_for(case))?;
-    if !crate::can::containers_here(&format!("guests::{case}")) {
-        return None;
-    }
     let Some(engine) = live_engine() else {
         panic!("walls-live: guests::{case} needs a guest, and Ducky's Linux VM is not set up on this PC (vm::production() is None). Set it up in the Sandbox tab; only the refused_or_vm cases run without it");
     };
@@ -323,9 +320,9 @@ fn forced_by_env() -> bool {
 
 // ------------------------------------------------------------------ scenarios
 
-/// The job ran in a Linux container, not on this PC: `uname -s` is Linux (a VM on Windows
-/// and macOS) and Podman's `/run/.containerenv` is there (on Linux, rootless Podman shares
-/// the PC's kernel, so the container marker is the proof).
+/// The job ran in a Linux container in Ducky's VM, not on this PC: `uname -s` is Linux,
+/// Podman's `/run/.containerenv` is there, and on a Linux PC the guest's boot id is not the
+/// PC's own (a container straight on the PC's kernel would share it).
 fn check_guest_backend(o: &Owned) -> Result<String, String> {
     let script = "uname -s; cat /proc/sys/kernel/random/boot_id; test -f /run/.containerenv && echo CONTAINER";
     let out = String::from_utf8_lossy(&ok_out(o.sh("backend", &[], script, &[]))?).into_owned();
@@ -336,6 +333,10 @@ fn check_guest_backend(o: &Owned) -> Result<String, String> {
     }
     if boot.is_empty() {
         return Err("guest has no boot id".into());
+    }
+    let host_boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
+    if host_boot.trim() == boot {
+        return Err(format!("guest boot id {boot} is this PC's own: the job ran on the PC's kernel, not in Ducky's VM"));
     }
     if !lines.contains(&"CONTAINER") {
         return Err("no /run/.containerenv: the job did not run in a Podman container".into());
@@ -704,16 +705,12 @@ struct MachineStatus {
 fn status_flags(os: Os) -> &'static [&'static str] {
     match os {
         Os::Windows => &["drives_hidden", "host_blocked"],
-        Os::Mac => &["host_blocked"],
-        Os::Linux => &[],
+        Os::Mac | Os::Linux => &["host_blocked"],
     }
 }
 
 /// Reads `vm::status()` for `os`. A missing or non-boolean flag is a failure naming it.
 fn parse_status(os: Os, status: &Value) -> Result<MachineStatus, String> {
-    if os == Os::Linux {
-        return Err("Linux machines report no safety status (vm::status has no flags there)".into());
-    }
     let flag = |key: &str| status.get(key).and_then(Value::as_bool).ok_or_else(|| format!("vm::status() has no boolean `{key}`: {status}"));
     for key in status_flags(os) {
         flag(key)?;
@@ -739,8 +736,7 @@ fn machine_status() -> Result<MachineStatus, String> {
             }
             vm::record_safety(&answer);
         }
-        Os::Mac => rt.block_on(vm::ready()).map_err(|e| format!("vm::ready: {e}"))?,
-        Os::Linux => {}
+        Os::Mac | Os::Linux => rt.block_on(vm::ready()).map_err(|e| format!("vm::ready: {e}"))?,
     }
     parse_status(os, &vm::status())
 }
@@ -954,7 +950,7 @@ fn setup_vm_on_a_fresh_machine() {
         eprintln!("walls-live: skipped, guests::{case} sets Ducky's Linux VM up only with {SETUP_ENV}=1");
         return;
     }
-    if support::host_or_skip(hosts_for(case)).is_none() || !crate::can::containers_here(&format!("guests::{case}")) {
+    if support::host_or_skip(hosts_for(case)).is_none() {
         return;
     }
     let before = if live_engine().is_some() { "set up before" } else { "never set up" };
@@ -1094,7 +1090,7 @@ fn images_cleanup_removes_only_owned() {
 #[test]
 #[ignore]
 fn refused_or_vm_never_runs_unwalled() {
-    if support::host_or_skip(hosts_for("refused_or_vm_never_runs_unwalled")).is_none() || !crate::can::containers_here("guests::refused_or_vm_never_runs_unwalled") {
+    if support::host_or_skip(hosts_for("refused_or_vm_never_runs_unwalled")).is_none() {
         return;
     }
     let _g = shared();
@@ -1109,7 +1105,7 @@ fn refused_or_vm_never_runs_unwalled() {
 #[test]
 #[ignore]
 fn refused_or_vm_refusal_names_the_fix() {
-    if support::host_or_skip(hosts_for("refused_or_vm_refusal_names_the_fix")).is_none() || !crate::can::containers_here("guests::refused_or_vm_refusal_names_the_fix") {
+    if support::host_or_skip(hosts_for("refused_or_vm_refusal_names_the_fix")).is_none() {
         return;
     }
     let Some(engine) = live_engine() else {
@@ -1130,9 +1126,8 @@ fn vm_a_pc_server_on_all_addresses_is_not_reachable() {
     let case = "vm_a_pc_server_on_all_addresses_is_not_reachable";
     let Some(engine) = guest_or_skip(case) else { return };
     let _g = shared();
-    let os = Os::host().expect("walls-live: Ducky has walls on this OS");
-    // Where the machine reports its own block, it must say so first; Linux has none.
-    let blocked = if status_flags(os).is_empty() { Ok("no machine status on Linux; the dialling decides".to_string()) } else { require_host_blocked(machine_status()).map(|s| format!("{s:?}")) };
+    // The machine reports its own block: it must say so first, then the dialling decides.
+    let blocked = require_host_blocked(machine_status()).map(|s| format!("{s:?}"));
     let pc = find_pc_addresses();
     eprintln!("walls-live: the PC's addresses: {pc:?}");
     pass(case, blocked.and_then(|s| Ok(format!("{s}; {}", check_pc_server_unreachable(&Owned::new(&engine, "reach-back"), &pc)?))));
@@ -1279,7 +1274,9 @@ mod checks {
         let win = parse_status(Os::Windows, &json!({"state": "ready", "drives_hidden": true, "host_blocked": true, "bridges_ready": true})).unwrap();
         assert_eq!((win.drives_hidden, win.host_blocked), (Some(true), true));
         assert!(require_hidden(Ok(win.clone())).is_ok() && require_host_blocked(Ok(win)).is_ok());
-        assert!(parse_status(Os::Linux, &json!({})).is_err(), "Linux has no status to pass on");
+        // Linux runs the Mac's Lima machine: the same flag, the same failure when it is missing.
+        assert!(parse_status(Os::Linux, &json!({"host_blocked": true})).unwrap().host_blocked);
+        assert!(parse_status(Os::Linux, &json!({})).unwrap_err().contains("host_blocked"));
     }
 
     #[test]
