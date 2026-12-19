@@ -139,7 +139,8 @@ fn fixture_compose_has_one_localhost_endpoint_private_dns_and_named_volume() {
     assert!(c.contains("name: ${DUCKY_FIXTURE_NS:?}\n"), "the project is named for its run");
     assert!(c.contains("private: {internal: true}"));
     assert!(c.contains("DB_URL: http://db:7000") && read("web/default.conf").contains("http://api:8080/"), "services find each other by name");
-    assert!(c.contains("name: ${DUCKY_FIXTURE_NS:?}-data"), "the volume is named and owned by the run");
+    // Ducky refuses a custom volume name: compose's own `{project}_data`, which Ducky owns per chat and stack.
+    assert!(c.contains("\n  data: {}") && !c.contains("-data"), "the volume keeps compose's own name");
     assert_eq!(c.matches("healthcheck:").count(), 3, "db, api and web");
     assert!(c.contains("profiles: [\"seed\"]"));
     for f in COMPOSE_FILES {

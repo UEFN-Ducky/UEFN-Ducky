@@ -1798,7 +1798,7 @@ fn data_stacks_render_from_the_fixture() {
     let compose = read("compose.yaml");
     let seeded = render(&compose, &names[0], 4242, &lock, platform, true).unwrap();
     assert!(seeded.contains("\n  seed:\n") && !seeded.contains("profiles:"), "the first start runs the seed");
-    assert!(seeded.contains(&format!("name: {}-data", names[0])) && seeded.contains("127.0.0.1:4242:8080"));
+    assert!(seeded.contains("\n  data: {}") && !seeded.contains("-data") && seeded.contains("127.0.0.1:4242:8080"), "no custom volume name");
     assert!(seeded.contains(&pinned(&lock, "PYTHON_IMAGE", Some(platform)).unwrap()));
     let later = render(&compose.replace("\r\n", "\n").replace('\n', "\r\n"), &names[0], 4242, &lock, platform, false).unwrap();
     assert!(!later.contains("seed:") && later.contains("\nnetworks:\n") && later.contains("  web:\n"), "later starts never seed");

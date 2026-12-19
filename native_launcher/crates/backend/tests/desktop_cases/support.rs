@@ -499,7 +499,7 @@ impl Run {
         // ponytail: the port is free when picked, not held; the engine binding it later can race.
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let record = json!({"ns": ns, "revision": FIXTURE_REVISION, "lock": lock_hash(), "engine": engine_tag(),
-            "platform": native_platform(), "port": port, "volume": format!("{ns}-data"),
+            "platform": native_platform(), "port": port, "volume": format!("{ns}_data"),
             "service_ids": {}, "digests": {}, "restarts": {}, "profiles": [], "responses": {}, "data_hashes": {}});
         Run { ns, port, root, record }
     }

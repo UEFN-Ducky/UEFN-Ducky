@@ -53,5 +53,4 @@ networks:
   private: {internal: true}
   edge: {}
 volumes:
-  data:
-    name: ${DUCKY_FIXTURE_NS:?}-data
+  data: {}
