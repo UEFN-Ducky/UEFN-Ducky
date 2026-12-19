@@ -450,7 +450,8 @@ pub fn shared() -> &'static Registry {
     static SHARED: OnceLock<Registry> = OnceLock::new();
     SHARED.get_or_init(|| {
         let root = crate::app_data_dir().join("sandbox").join("registry");
-        let auth = auth_dir(super::vm::engine::Os::current(), &crate::app_data_dir(), &super::paths::root());
+        let auth = auth_dir(&crate::app_data_dir());
+        remove_old_auth(&super::paths::root());
         Registry::new(
             Box::new(PodmanClient::new(auth, podman_runner(), Box::new(engine_ready))),
             Box::new(OsVault::new(root.join("grants"))),
@@ -462,20 +463,26 @@ pub fn shared() -> &'static Registry {
 
 // ---------------------------------------------------------------- Podman as the client
 
-/// The folder under Ducky's sandboxes folder that holds a pull's auth file on macOS. Not a
-/// chat id, so no list takes it for a sandbox; a walled program sees only its own sandbox.
+/// The folder under Ducky's sandboxes folder where older Ducky builds wrote a macOS pull's auth
+/// file, on the one folder the Lima guest mounts. Removed once at start ([`remove_old_auth`]).
 const AUTH_IN_SANDBOXES: &str = ".ducky-registry-auth";
 
-/// Where a pull's auth file is written: where the Podman that reads `--authfile` sees it, at
-/// the same path. Windows' Podman is a remote client that reads the file on the PC itself:
-/// Ducky's app data. Linux's Podman runs in its Lima guest, which gets the file's bytes over
-/// stdin for the call (`engine::podman_with_host_file`): app data too. macOS runs Podman inside
-/// Lima (`limactl shell … podman`), whose only mount is the sandboxes folder, at its own path
-/// (`lima.yaml`): a file in app data was not there (`faccessat …/auth-…json: no such file`).
-fn auth_dir(os: super::vm::engine::Os, app_data: &Path, sandboxes: &Path) -> PathBuf {
-    match os {
-        super::vm::engine::Os::MacOs => sandboxes.join(AUTH_IN_SANDBOXES),
-        _ => app_data.join("sandbox").join("registry").join("auth"),
+/// Where a pull's auth file is written, on every OS: Ducky's app data, never the sandboxes
+/// mount. Windows' Podman is a remote client that reads the file on the PC itself; macOS and
+/// Linux run Podman in their Lima guest, which gets the file's bytes over stdin for the call
+/// (`engine::podman_with_host_file`).
+fn auth_dir(app_data: &Path) -> PathBuf {
+    app_data.join("sandbox").join("registry").join("auth")
+}
+
+/// Removes [`AUTH_IN_SANDBOXES`] and only it: an upgrade leaves no old credential file on the
+/// mount. A link there goes as a link (`remove_dir_all` never follows it).
+fn remove_old_auth(sandboxes: &Path) {
+    let old = sandboxes.join(AUTH_IN_SANDBOXES);
+    match std::fs::symlink_metadata(&old) {
+        Ok(meta) if meta.is_dir() => drop(std::fs::remove_dir_all(&old)),
+        Ok(_) => drop(std::fs::remove_file(&old)),
+        Err(_) => {}
     }
 }
 
@@ -699,8 +706,8 @@ fn engine_ready() -> bool {
 }
 
 /// Ducky's Podman for this PC (`project_services::inspect_engine`'s command), with a deadline.
-// On macOS Podman runs inside Lima (`limactl shell`): the auth file sits where Lima mounts
-// ([`auth_dir`]). On Linux its bytes go into the guest over stdin.
+// On macOS and Linux Podman runs inside Lima (`limactl shell`): the auth file's bytes go into
+// the guest over stdin.
 pub(crate) fn podman_runner() -> Runner {
     Box::new(|args: &[String], timeout: Duration| {
         use std::io::{Read as _, Write as _};
@@ -814,21 +821,24 @@ mod tests {
 
     #[test]
     fn the_auth_file_is_where_the_podman_that_reads_it_sees_it() {
-        use super::super::vm::engine::Os;
         let data = Path::new("/u/Library/Application Support/UEFN-Ducky");
-        let sandboxes = data.join("sandboxes");
-        // macOS: Lima mounts only the sandboxes folder, at its own path, so the file's path in
-        // the VM is the one `--authfile` names. Its folder is never a chat's.
-        let mac = auth_dir(Os::MacOs, data, &sandboxes);
-        assert_eq!(mac, sandboxes.join(AUTH_IN_SANDBOXES));
-        assert!(!AUTH_IN_SANDBOXES.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'), "a dot name no sandbox list matches");
-        // Windows (a remote client reading the file on the PC) and Linux (its guest gets the
-        // bytes over stdin, `engine::podman_with_host_file`): app data.
-        for os in [Os::Windows, Os::Linux] {
-            assert_eq!(auth_dir(os, data, &sandboxes), data.join("sandbox").join("registry").join("auth"), "{os:?}");
-        }
+        // Every OS: app data, never the sandboxes mount (macOS and Linux hand the bytes to their
+        // Lima guest over stdin, `engine::podman_with_host_file`; Windows' client reads the PC's).
+        assert_eq!(auth_dir(data), data.join("sandbox").join("registry").join("auth"));
+        assert!(!auth_dir(data).starts_with(data.join("sandboxes")));
+        // An older build's folder on the mount goes at start, and nothing else beside it.
+        let root = std::env::temp_dir().join(format!("ducky-old-auth-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(root.join(AUTH_IN_SANDBOXES)).unwrap();
+        std::fs::write(root.join(AUTH_IN_SANDBOXES).join("auth-1-0.json"), "{\"auths\":{}}").unwrap();
+        std::fs::create_dir_all(root.join("chat-1")).unwrap();
+        std::fs::write(root.join("chat-1").join("keep.txt"), "x").unwrap();
+        remove_old_auth(&root);
+        assert!(!root.join(AUTH_IN_SANDBOXES).exists(), "the old credential folder is gone");
+        assert!(root.join("chat-1").join("keep.txt").is_file(), "a sandbox beside it stays");
+        remove_old_auth(&root); // nothing there: no error
+        let _ = std::fs::remove_dir_all(&root);
         // The pull names the file it wrote, at the path where it was written; gone afterwards.
-        let dir = std::env::temp_dir().join(format!("ducky-auth-{}", crate::api::uuid4())).join(AUTH_IN_SANDBOXES);
+        let dir = std::env::temp_dir().join(format!("ducky-auth-{}", crate::api::uuid4())).join("auth");
         let (seen, file) = (Arc::new(Mutex::new(Vec::<String>::new())), Arc::new(Mutex::new(None)));
         let (s, f) = (Arc::clone(&seen), Arc::clone(&file));
         let client = PodmanClient::new(

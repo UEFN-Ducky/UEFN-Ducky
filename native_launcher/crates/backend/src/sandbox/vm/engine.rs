@@ -200,15 +200,15 @@ cat > "$f" || exit 125
 for a; do shift; [ "$a" = @DUCKY_GUEST_FILE@ ] && a="$f"; set -- "$@" "$a"; done
 podman "$@""#;
 
-/// A Podman call on `os` whose `flag` names a file on the PC: `(cmd, args, stdin)`. Linux's
-/// Podman runs in the Lima guest, whose one mount is the sandboxes folder (where a sandbox
-/// could read it), so the file's bytes go in over `limactl shell`'s stdin to
+/// A Podman call on `os` whose `flag` names a file on the PC: `(cmd, args, stdin)`. macOS's
+/// and Linux's Podman runs in the Lima guest, whose one mount is the sandboxes folder (no place
+/// for a credential), so the file's bytes go in over `limactl shell`'s stdin to
 /// [`GUEST_FILE_SCRIPT`]: no mount, and never argv, env or a log. Windows' remote client reads
-/// the PC's file itself, and macOS keeps its file under the mount (`registry::auth_dir`).
+/// the PC's file itself.
 #[allow(clippy::disallowed_methods)] // one small file, read whole
 pub fn podman_with_host_file(os: Os, paths: &Paths, machine: &str, args: &[String], flag: &str) -> std::io::Result<(EngineCmd, Vec<String>, Option<Vec<u8>>)> {
     let mut cmd = podman(os, paths, machine);
-    let at = args.iter().position(|a| a == flag).map(|i| i + 1).filter(|&i| i < args.len() && os == Os::Linux);
+    let at = args.iter().position(|a| a == flag).map(|i| i + 1).filter(|&i| i < args.len() && os.lima());
     let Some(at) = at else { return Ok((cmd, args.to_vec(), None)) };
     let bytes = std::fs::read(&args[at])?;
     cmd.first_args.pop(); // "podman": the script calls it
@@ -1644,27 +1644,27 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_linux_pc_file_goes_into_the_guest_over_stdin_never_argv() {
+    fn a_lima_pc_file_goes_into_the_guest_over_stdin_never_argv() {
         let dir = std::env::temp_dir().join(format!("ducky-guest-file-{}", crate::api::uuid4()));
         std::fs::create_dir_all(&dir).unwrap();
         let host = dir.join("auth.json");
         std::fs::write(&host, "{\"auths\":{\"r\":{\"auth\":\"c2VjcmV0\"}}}").unwrap();
         let args: Vec<String> = ["pull", "--authfile", &host.to_string_lossy(), "busybox"].map(String::from).to_vec();
-        let (cmd, out, stdin) = podman_with_host_file(Os::Linux, &paths(), "ducky-x", &args, "--authfile").unwrap();
-        assert_eq!(cmd.first_args, ["shell", "ducky-x"], "limactl shell runs the script, not podman");
-        assert_eq!(&out[..4], ["sh", "-c", GUEST_FILE_SCRIPT, "ducky"]);
-        assert_eq!(&out[4..], ["pull", "--authfile", GUEST_FILE, "busybox"]);
-        assert!(!out.iter().any(|a| a.contains(&*host.to_string_lossy()) || a.contains("c2VjcmV0")), "{out:?}");
-        assert_eq!(stdin.unwrap(), std::fs::read(&host).unwrap());
-        assert!(GUEST_FILE_SCRIPT.contains(&format!("= {GUEST_FILE} ]")));
-        // Windows' remote client and macOS (its file sits under the Lima mount): unchanged.
-        for os in [Os::Windows, Os::MacOs] {
+        for os in [Os::Linux, Os::MacOs] {
             let (cmd, out, stdin) = podman_with_host_file(os, &paths(), "ducky-x", &args, "--authfile").unwrap();
-            assert_eq!((cmd, out, stdin), (podman(os, &paths(), "ducky-x"), args.clone(), None), "{os:?}");
+            assert_eq!(cmd.first_args, ["shell", "ducky-x"], "{os:?}: limactl shell runs the script, not podman");
+            assert_eq!(&out[..4], ["sh", "-c", GUEST_FILE_SCRIPT, "ducky"], "{os:?}");
+            assert_eq!(&out[4..], ["pull", "--authfile", GUEST_FILE, "busybox"], "{os:?}");
+            assert!(!out.iter().any(|a| a.contains(&*host.to_string_lossy()) || a.contains("c2VjcmV0")), "{os:?}: {out:?}");
+            assert_eq!(stdin.unwrap(), std::fs::read(&host).unwrap(), "{os:?}");
+            // A call that names no file (inspect) is plain podman.
+            let plain: Vec<String> = ["image", "inspect", "busybox"].map(String::from).to_vec();
+            assert_eq!(podman_with_host_file(os, &paths(), "ducky-x", &plain, "--authfile").unwrap().1, plain, "{os:?}");
         }
-        // A call that names no file (inspect) is plain podman on Linux too.
-        let plain: Vec<String> = ["image", "inspect", "busybox"].map(String::from).to_vec();
-        assert_eq!(podman_with_host_file(Os::Linux, &paths(), "ducky-x", &plain, "--authfile").unwrap().1, plain);
+        assert!(GUEST_FILE_SCRIPT.contains(&format!("= {GUEST_FILE} ]")));
+        // Windows' remote client reads the PC's file: unchanged.
+        let (cmd, out, stdin) = podman_with_host_file(Os::Windows, &paths(), "ducky-x", &args, "--authfile").unwrap();
+        assert_eq!((cmd, out, stdin), (podman(Os::Windows, &paths(), "ducky-x"), args.clone(), None));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
