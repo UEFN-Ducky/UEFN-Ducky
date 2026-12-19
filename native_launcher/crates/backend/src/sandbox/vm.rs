@@ -826,10 +826,16 @@ impl Vm {
             }
             (other, _) => return Err(VmError::BadRequest { reason: format!("the VM runs podman and service jobs, not {other:?}") }),
         };
-        match self.engine.state() {
+        let state = self.engine.state();
+        match &state {
             EngineState::Stale => return Err(gate(&EngineState::Stale).unwrap_err()),
-            refused @ EngineState::Refused { .. } => return Err(gate(&refused).unwrap_err()),
+            refused @ EngineState::Refused { .. } => return Err(gate(refused).unwrap_err()),
             _ => {}
+        }
+        // The inventory's listing on a machine that is up is no use of it: no wake stamp and
+        // no hold, so a tab read every minute never keeps an idle VM up (S9 idle soak, Windows).
+        if state == EngineState::Ready && is_listing(job) {
+            return self.podman_job(job, cancel);
         }
         self.wake_for_job(cancel)?;
         let _held = self.engine.hold();
@@ -1250,8 +1256,28 @@ impl Vm {
     }
 }
 
+/// A read-only listing (`podman ps …`, `podman image ls …`), what the inventory asks.
+fn is_listing(job: &JobSpec) -> bool {
+    let args: Vec<&str> = job.args.iter().map(String::as_str).collect();
+    job.program == "podman" && matches!(args.as_slice(), ["ps", ..] | ["image", "ls", ..])
+}
+
 /// Where the sandbox folder sits inside a box.
 pub const BOX_ROOT: &str = "/sandbox";
+
+/// What a Windows program still needs once its environment was cleared: without `SystemRoot`
+/// podman.exe loads neither Winsock nor WMI ("Could not initialize Wbem components", "The
+/// requested service provider could not be loaded": the compose preview on a CI runner).
+/// Other systems have none of them, so nothing is added there.
+const SYSTEM_BASICS: [&str; 3] = ["SystemRoot", "windir", "SystemDrive"];
+
+fn system_basics(env: &[(String, String)], lookup: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    SYSTEM_BASICS
+        .iter()
+        .filter(|name| !env.iter().any(|(set, _)| set.eq_ignore_ascii_case(name)))
+        .filter_map(|name| lookup(name).map(|value| (name.to_string(), value)))
+        .collect()
+}
 
 /// [`box_for`] with everything passed in: a box only on VM walls (the sandbox's own level,
 /// `walls::level::level_for(chat)`: a sandbox set to Linux is on the VM even on a PC with
@@ -1271,6 +1297,10 @@ pub fn box_from(level: &super::walls::level::Level, sandbox: &Path, started: Res
         // `limactl shell …` runs with the box's cleared environment: it still needs `ssh` on
         // PATH and the account's home.
         env.extend(lima_basics(&macos::lima_home()));
+    } else {
+        // Every box call (`apps::podman`) clears the environment first.
+        let basics = system_basics(&env, |name| std::env::var(name).ok());
+        env.extend(basics);
     }
     Some(apps::VmBox { podman: podman.program, podman_args: podman.first_args, podman_env: env, container, host_root: sandbox.to_path_buf(), box_root: BOX_ROOT.into() })
 }
@@ -2214,7 +2244,7 @@ mod tests {
             Some(apps::VmBox {
                 podman: "C:/ducky/tools/podman/usr/bin/podman.exe".into(),
                 podman_args: Vec::new(),
-                podman_env: windows_podman().env,
+                podman_env: [windows_podman().env.clone(), system_basics(&windows_podman().env, |name| std::env::var(name).ok())].concat(),
                 container: "ducky-chat-1".into(),
                 host_root: sandbox.to_path_buf(),
                 box_root: "/sandbox".into(),
@@ -2234,6 +2264,51 @@ mod tests {
         let args: Vec<String> = run.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args, ["shell", "ducky", "podman", "exec", "ducky-chat-1", "true"]);
         assert_eq!(lima_basics(Path::new("/Users/r/.ducky-lima"))[1], ("HOME".to_string(), "/Users/r".to_string()));
+    }
+
+    #[test]
+    fn a_box_call_keeps_what_windows_needs_to_reach_the_machine() {
+        let pc = |name: &str| match name {
+            "SystemRoot" => Some(r"C:\Windows".to_string()),
+            "SystemDrive" => Some("C:".to_string()),
+            _ => None,
+        };
+        let env = windows_podman().env;
+        assert_eq!(system_basics(&env, pc), [("SystemRoot".to_string(), r"C:\Windows".to_string()), ("SystemDrive".to_string(), "C:".to_string())]);
+        // Already set (any case) is kept as is; a PC without them (macOS, Linux) adds nothing.
+        assert_eq!(system_basics(&[("SYSTEMROOT".into(), r"D:\Win".into())], pc), [("SystemDrive".to_string(), "C:".to_string())]);
+        assert!(system_basics(&env, |_| None).is_empty());
+        // The cleared box command carries them: podman.exe dials its machine's socket.
+        let found = box_from(&Level::Vm, Path::new("C:/ducky/sandboxes/chat-1"), Ok(BoxReady::Ready("ducky-chat-1".into())), Some(windows_podman())).unwrap();
+        let run = apps::podman(&found, &["exec".to_string()]);
+        let envs: Vec<(String, Option<String>)> = run.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))).collect();
+        if let Ok(root) = std::env::var("SystemRoot") {
+            assert!(envs.contains(&("SystemRoot".to_string(), Some(root))), "{envs:?}");
+        }
+        assert!(envs.contains(&("CONTAINER_CONNECTION".to_string(), Some("uefn-ducky-1".to_string()))));
+    }
+
+    #[test]
+    fn an_inventory_listing_never_restarts_the_idle_time() {
+        let (vm, fake) = running(Os::Windows);
+        assert_eq!(vm.ready_blocking(), Ok(()));
+        let used = Instant::now();
+        // A minute-by-minute tab read, after the last real use.
+        std::thread::sleep(Duration::from_millis(1200));
+        for (n, args) in [&crate::sandbox::rows::PS_ALL[..], &["image", "ls", "--format", "json"][..]].into_iter().enumerate() {
+            let listed = vm.run(&OperationKey(format!("inventory-ps-{n}")), &owner(), &podman_job(args)).unwrap();
+            assert_eq!(listed.exit_code, 0);
+        }
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 0);
+        assert!(vm.engine().stop_if_idle(used + Duration::from_millis(600_500)), "the idle time counts from the last use, not the listing");
+        // A real job still counts.
+        *fake.state.lock().unwrap() = (true, true);
+        assert_eq!(vm.ready_blocking(), Ok(()));
+        let used = Instant::now();
+        std::thread::sleep(Duration::from_millis(1200));
+        vm.run(&OperationKey("real-1".into()), &owner(), &podman_job(&["version"])).unwrap();
+        assert!(!vm.engine().stop_if_idle(used + Duration::from_millis(600_500)));
+        assert!(!is_listing(&podman_job(&["run", "-d", "alpine"])) && !is_listing(&JobSpec { program: "service".into(), ..podman_job(&["ps"]) }));
     }
 
     // ---- the walls level's VM check
