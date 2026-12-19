@@ -817,6 +817,7 @@ fn metrics_answer(meter: &crate::sandbox::stats::Meter, src: &dyn crate::sandbox
     let now = std::time::Instant::now();
     let chat = asking_chat(args);
     let mut snap = meter.snapshot(src, targets, None, true, now);
+    snap.rows.extend(service_rows(meter, &snap, targets));
     if !chat.is_empty() {
         snap.rows.retain(|r| r.sandbox == chat);
         snap.sandboxes.retain(|name, _| *name == chat);
@@ -840,6 +841,27 @@ fn metrics_answer(meter: &crate::sandbox::stats::Meter, src: &dyn crate::sandbox
         out["history_note"] = json!(HISTORY_NOTE);
     }
     ok(out)
+}
+
+/// A stack's services as meter rows: the meter measures a stack as one row and keeps each
+/// container's own figures apart, but the tab finds a service's meter by its container's
+/// name. Under the stack's chat; the chat's sums already count them.
+fn service_rows(meter: &crate::sandbox::stats::Meter, snap: &crate::sandbox::stats::Snapshot, targets: &[crate::sandbox::stats::Target]) -> Vec<crate::sandbox::stats::Row> {
+    use crate::sandbox::stats::{Measure, Row as MeterRow};
+    targets
+        .iter()
+        .filter(|t| t.kind == "stack")
+        .flat_map(|t| match &t.measure {
+            Measure::Containers(names) => names.iter().map(|n| (t.sandbox.clone(), n.clone())).collect(),
+            Measure::Tree(_) => Vec::new(),
+        })
+        .filter(|(_, name)| !snap.rows.iter().any(|r| r.name == *name))
+        .filter_map(|(sandbox, name)| {
+            let (cpu_percent, memory_mb) = *snap.parts.get(&name)?;
+            let peak_mb = meter.history(&name).iter().map(|p| p.memory_mb).max().unwrap_or(0).max(memory_mb);
+            Some(MeterRow { name, kind: "service".into(), sandbox, cpu_percent, memory_mb, limit_mb: None, peak_mb, pids: 0 })
+        })
+        .collect()
 }
 
 /// `sandbox_pods(row_id)`: a cluster row's pods, heaviest first. Starts nothing: a stopped
@@ -3973,6 +3995,34 @@ mod tests {
         let a = ask("chat-a");
         assert_eq!((mb(&a, stack_a), mb(&a, "b1"), mb(&a, stack_b)), (vec![500], vec![], vec![]), "{a}");
         assert!(a["history"].get("b1").is_none() && a["rows"].as_array().unwrap().is_empty(), "{a}");
+    }
+
+    #[test]
+    fn each_stack_service_gets_its_containers_meter_row() {
+        use crate::sandbox::stats::{tests::Fake, Measure, Meter, Target};
+        let fake = Fake::default();
+        fake.ready.set(true);
+        let line = |name: &str, mb: u64| format!(r#"{{"Name":"{name}","CPUNano":0,"MemUsage":{},"MemLimit":0,"PIDs":1}}"#, mb * 1024 * 1024);
+        *fake.podman.borrow_mut() = [line("shop-web-1", 300), line("shop-db-1", 200), line("blog-web-1", 700)].join("\n");
+        let stack = |name: &str, chat: &str, containers: &[&str]| Target {
+            name: name.into(),
+            kind: "stack".into(),
+            sandbox: chat.into(),
+            measure: Measure::Containers(containers.iter().map(|c| c.to_string()).collect()),
+            limit_mb: None,
+        };
+        let targets = [stack("shop", "chat-a", &["shop-web-1", "shop-db-1"]), stack("blog", "chat-b", &["blog-web-1"])];
+        let meter = Meter::default();
+        let ask = |args: &[(&str, Value)]| metrics_answer(&meter, &fake, &targets, &[], &fields(args));
+        let row = |out: &Value, name: &str| out["rows"].as_array().unwrap().iter().find(|r| r["name"] == name).cloned();
+        let tab = ask(&[]);
+        let web = row(&tab, "shop-web-1").unwrap_or_else(|| panic!("{tab}"));
+        assert_eq!((&web["sandbox"], &web["memory_mb"], &web["peak_mb"], &web["kind"]), (&json!("chat-a"), &json!(300), &json!(300), &json!("service")), "{tab}");
+        assert_eq!(row(&tab, "shop-db-1").unwrap()["memory_mb"], 200);
+        assert_eq!(row(&tab, "shop").unwrap()["memory_mb"], 500, "the stack's own row stays");
+        assert_eq!(tab["sandboxes"]["chat-a"]["memory_mb"], 500, "services aren't counted twice");
+        let a = ask(&[("chat_id", json!("chat-a"))]);
+        assert!(row(&a, "shop-web-1").is_some() && row(&a, "blog-web-1").is_none(), "{a}");
     }
 
     #[test]

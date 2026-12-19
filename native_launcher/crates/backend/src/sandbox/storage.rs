@@ -297,6 +297,7 @@ fn retain_reason(item: &Item, index: &Index, engine: &str, ducky_machine: bool, 
         return Some(format!("in use by {}", item.users.join(", ")));
     }
     match item.piece {
+        Piece::Image if super::vm::control::is_box_image(&item.name) => Some("Ducky's sandbox image".into()),
         Piece::Image => {
             let Some(rec) = index.get(&item.name) else { return Some("not made by Ducky".into()) };
             let ours = rec.owner.instance == index.instance
@@ -916,6 +917,7 @@ mod cleanup_tests {
         disk.put(item("vol", "ducky-vol-db", Piece::Volume, &[], Some(500)));
         disk.put(item("bak", "db-backup", Piece::Backup, &[], Some(300)));
         disk.put(item("pg", "postgres:16", Piece::Image, &[("pg", Some(80))], None));
+        disk.put(item("box", "localhost/ducky-box:3", Piece::Image, &[("box", Some(90))], None));
         let mut running = item("bc-1", "cache-1", Piece::BuildCache, &[], Some(40));
         running.done = false;
         disk.put(running);
@@ -928,11 +930,12 @@ mod cleanup_tests {
         let names: Vec<&str> = p.remove.iter().map(|(_, n, _)| n.as_str()).collect();
         assert_eq!(names, vec!["cache-2", "export.tar"]);
         assert_eq!(p.reclaim, Some(65));
-        assert_eq!(p.retained.len(), 5);
+        assert_eq!(p.retained.len(), 6);
         let why = |n: &str| p.retained.iter().find(|(x, _)| x == n).unwrap().1.clone();
         assert_eq!(why("ducky-vol-db"), "data volume");
         assert_eq!(why("db-backup"), "backup");
         assert_eq!(why("postgres:16"), "not made by Ducky");
+        assert_eq!(why("localhost/ducky-box:3"), "Ducky's sandbox image");
         assert_eq!(why("cache-1"), "build still running");
         assert_eq!(why("web-rollback"), "rollback target");
     }
