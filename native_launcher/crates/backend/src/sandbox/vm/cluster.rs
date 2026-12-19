@@ -4,7 +4,9 @@
 //! Linux the person's rootless Podman with nothing of the PC mounted (kind nodes get no
 //! extraMounts). Made on first cluster use, checked after every start (a WSL update could
 //! turn automount back on), stopped after 10 idle minutes and with Ducky's shutdown.
-//! Images reach it only through `kind load image-archive` (S7.10).
+//! Images reach it only through `kind load image-archive` (S7.10). On macOS kind, kubectl and
+//! helm run inside the VM as root ([`guest_call`]); files cross by `limactl copy`, never a mount,
+//! and the VM's firewall blocks the Mac's addresses before a cluster may start.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -148,6 +150,166 @@ pub fn lima_create_args(instance: &str) -> Vec<String> {
         "--mount-none".into(),
         "template:podman".into(),
     ]
+}
+
+// ---- the Mac's cluster VM: kind, kubectl and helm run inside it, as root ----
+//
+// The Mac has no Podman client, and the VM has no mounts, so nothing on the Mac can reach the
+// VM's Podman the way kind's provider wants. Instead every tool runs inside `ducky-k8s`
+// (`limactl shell … sudo`) against the rootful Podman of the VM's own template, and files cross
+// with `limactl copy` (ssh), never a mount: a kind config or image archive in, a kubeconfig out.
+
+/// Root's folder in the Mac's cluster VM: the Linux tools and every cluster's kubeconfig.
+pub const GUEST_ROOT: &str = "/var/lib/ducky-k8s";
+/// The guest user's staging folder for one call's files (`limactl copy` writes as that user).
+pub const GUEST_STAGE: &str = "/tmp/ducky-k8s-stage";
+/// What [`guest_tools_script`] prints when the three tools are in place.
+pub const GUEST_TOOLS_OK: &str = "ducky-k8s-tools-ok";
+
+fn guest_rows(arch: Arch) -> Result<Vec<&'static runtimes::Manifest>, String> {
+    kind::NAMES
+        .iter()
+        .map(|name| kind::TOOLS.iter().find(|row| row.name == *name && row.os == Os::Linux && row.arch == arch).ok_or_else(|| format!("{name} has no Linux build for this Mac's CPU")))
+        .collect()
+}
+
+fn guest_tool_path(row: &runtimes::Manifest) -> String {
+    format!("{GUEST_ROOT}/tools/{}/{}", row.folder, row.check)
+}
+
+/// kind, kubectl and helm as the VM runs them: the pinned Linux builds for the Mac's CPU.
+pub fn guest_tools(arch: Arch) -> Result<kind::Tools, String> {
+    let rows = guest_rows(arch)?;
+    Ok(kind::Tools { kind: guest_tool_path(rows[0]).into(), kubectl: guest_tool_path(rows[1]).into(), helm: guest_tool_path(rows[2]).into() })
+}
+
+/// Root script for the VM: each tool missing from [`GUEST_ROOT`] is downloaded from its pinned
+/// URL, refused unless its SHA-256 is the pinned one, then unpacked; prints [`GUEST_TOOLS_OK`].
+pub fn guest_tools_script(arch: Arch) -> Result<String, String> {
+    let mut lines = vec!["set -e".to_string(), "umask 022".to_string()];
+    for row in guest_rows(arch)? {
+        let dir = wsl::quote(&format!("{GUEST_ROOT}/tools/{}", row.folder));
+        let part = wsl::quote(&format!("{GUEST_ROOT}/tools/{}.part", row.folder));
+        let check = wsl::quote(row.check);
+        let unpack = match row.kind {
+            runtimes::Kind::File => format!("install -m 755 {part}/dl {part}/{check}"),
+            runtimes::Kind::Tar => format!("tar -xzf {part}/dl -C {part} && install -m 755 {part}/{}/{check} {part}/{check}", wsl::quote(row.strip)),
+            runtimes::Kind::Zip => return Err(format!("{} {} is a zip; the Mac's cluster VM unpacks tarballs only", row.name, row.version)),
+        };
+        lines.push(format!(
+            "if [ ! -x {dir}/{check} ]; then rm -rf {part}; mkdir -p {part}; curl -fsSL --retry 3 -o {part}/dl {url}; \
+             echo {sum} | sha256sum -c - >/dev/null || {{ echo {bad} >&2; exit 1; }}; {unpack}; \
+             rm -rf {dir}; mkdir -p {dir}; mv {part}/{check} {dir}/{check}; rm -rf {part}; fi",
+            url = wsl::quote(row.url),
+            sum = wsl::quote(&format!("{}  {GUEST_ROOT}/tools/{}.part/dl", row.sha256, row.folder)),
+            bad = wsl::quote(&format!("{} {}: the download is not the pinned build", row.name, row.version)),
+        ));
+    }
+    lines.push(format!("echo {GUEST_TOOLS_OK}"));
+    Ok(lines.join("\n"))
+}
+
+/// `limactl shell` of `argv` in `instance`, from `/` (never the Mac's working folder), as root
+/// when `root`. Lima quotes each word for the guest's shell itself.
+pub fn lima_shell_args(instance: &str, root: bool, argv: &[String]) -> Vec<String> {
+    let mut args: Vec<String> = vec!["shell".into(), "--workdir".into(), "/".into(), instance.into()];
+    if root {
+        args.push("sudo".into());
+    }
+    args.extend(argv.iter().cloned());
+    args
+}
+
+/// One kind, kubectl or helm call as the VM runs it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GuestCall {
+    /// The tool and its arguments, every Mac path swapped for its place in the VM.
+    pub argv: Vec<String>,
+    /// (Mac file or folder, VM folder it is copied into) before the call.
+    pub inputs: Vec<(PathBuf, String)>,
+    /// (VM file, staged copy the guest user may read, Mac file) after a call that worked.
+    pub outputs: Vec<(String, String, PathBuf)>,
+    /// VM files removed after a call that worked.
+    pub removes: Vec<String>,
+    /// This call's staging folder in the VM.
+    pub stage: String,
+}
+
+impl GuestCall {
+    /// Inputs or outputs pass through [`Self::stage`], which goes after the call.
+    pub fn staged(&self) -> bool {
+        !self.inputs.is_empty() || !self.outputs.is_empty()
+    }
+
+    /// Root script: the call, then (only when it worked) its outputs staged for the guest user
+    /// and its removals; exits with the tool's own status.
+    pub fn script(&self) -> String {
+        let quoted: Vec<String> = self.argv.iter().map(|word| wsl::quote(word)).collect();
+        let helm = |sub: &str| wsl::quote(&format!("{GUEST_ROOT}/helm/{sub}"));
+        let mut lines = vec![
+            format!("mkdir -p {} {} {} {}", wsl::quote(&format!("{GUEST_ROOT}/kube")), helm("cache"), helm("config"), helm("data")),
+            format!("export KIND_EXPERIMENTAL_PROVIDER=podman HELM_CACHE_HOME={} HELM_CONFIG_HOME={} HELM_DATA_HOME={}", helm("cache"), helm("config"), helm("data")),
+            "cd /".to_string(),
+            format!("{}; code=$?", quoted.join(" ")),
+        ];
+        let mut after: Vec<String> = Vec::new();
+        if !self.outputs.is_empty() {
+            after.push(format!("mkdir -p {}", wsl::quote(&format!("{}/out", self.stage))));
+        }
+        for (guest, staged, _) in &self.outputs {
+            let (guest, staged) = (wsl::quote(guest), wsl::quote(staged));
+            after.push(format!("cp {guest} {staged} && chown \"${{SUDO_UID:-0}}:${{SUDO_GID:-0}}\" {staged} && chmod 600 {staged}"));
+        }
+        for gone in &self.removes {
+            after.push(format!("rm -f {}", wsl::quote(gone)));
+        }
+        if !after.is_empty() {
+            lines.push(format!("if [ $code -eq 0 ]; then {}; fi", after.join("; ")));
+        }
+        lines.push("exit $code".to_string());
+        lines.join("\n")
+    }
+}
+
+/// `args` for `exe` (a VM path from [`guest_tools`]) as the VM runs them. A kubeconfig in
+/// `kube_dir` lives in the VM ([`GUEST_ROOT`]`/kube`): kind's create and export copy it back to
+/// the Mac, kind's delete removes it. Any other file in `kube_dir` (a kind config, an image
+/// archive) or in `sandboxes` (a checked `-f` file, a chart) is copied in for this call only.
+/// Everything else passes as given.
+pub fn guest_call(exe: &Path, args: &[String], kube_dir: &Path, sandboxes: &Path, id: &str) -> GuestCall {
+    let is_kind = exe.file_name().is_some_and(|name| name == "kind");
+    let verb = |a: &str, b: &str| is_kind && args.len() >= 2 && args[0] == a && args[1] == b;
+    let (writes, deletes) = (verb("create", "cluster") || verb("export", "kubeconfig"), verb("delete", "cluster"));
+    let mut call = GuestCall { stage: format!("{GUEST_STAGE}/{id}"), ..GuestCall::default() };
+    call.argv.push(exe.to_string_lossy().replace('\\', "/"));
+    for arg in args {
+        let (prefix, value) = match arg.split_once('=') {
+            Some((flag, value)) if flag.starts_with('-') => (format!("{flag}="), value),
+            _ => (String::new(), arg.as_str()),
+        };
+        let path = Path::new(value);
+        let in_kube = path.strip_prefix(kube_dir).ok().filter(|rel| !rel.as_os_str().is_empty());
+        let in_sandbox = path.strip_prefix(sandboxes).ok().filter(|rel| !rel.as_os_str().is_empty());
+        let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        let mapped = if in_kube.is_some() && name.ends_with(".kubeconfig") {
+            let guest = format!("{GUEST_ROOT}/kube/{name}");
+            if writes {
+                call.outputs.push((guest.clone(), format!("{}/out/{}", call.stage, call.outputs.len()), path.to_path_buf()));
+            }
+            if deletes {
+                call.removes.push(guest.clone());
+            }
+            guest
+        } else if in_kube.is_some() || in_sandbox.is_some() {
+            let folder = format!("{}/in/{}", call.stage, call.inputs.len());
+            call.inputs.push((path.to_path_buf(), folder.clone()));
+            format!("{folder}/{name}")
+        } else {
+            value.to_string()
+        };
+        call.argv.push(format!("{prefix}{mapped}"));
+    }
+    call
 }
 
 /// Prints the machine's mount table, [`LISTED`], then whatever `/mnt/c` and `/Users` hold;
@@ -1041,7 +1203,7 @@ impl RealHost {
         let podman = match self.driver()? {
             Driver::Podman { env, .. } => container_env(&env, &self.connection()),
             Driver::Linux => rootless::linux_podman_env(&data_dir().join("containers.conf")),
-            Driver::Lima { .. } => return Err(unavailable(MAC_KIND)),
+            Driver::Lima { .. } => return Err("the Mac's cluster tools run inside its VM (guest_call), never on the Mac".into()),
         };
         let helm = crate::app_data_dir().join("k8s").join("helm");
         let mut env = rootless::kind_env(&podman);
@@ -1053,6 +1215,58 @@ impl RealHost {
 
     fn machine(&self, verb: &str) -> Vec<String> {
         vec!["machine".into(), verb.into(), self.name()]
+    }
+
+    /// `argv` in the Mac's cluster VM (as root when `root`); Ok(stdout).
+    async fn in_guest(&self, root: bool, argv: &[String], seconds: u64) -> Result<String, String> {
+        self.limactl(lima_shell_args(LIMA_INSTANCE, root, argv), seconds).await
+    }
+
+    /// After every `limactl start` of the Mac's cluster VM: the Mac's addresses blocked in the
+    /// guest (no rules, no cluster: the VM is stopped again), then the Linux tools in place.
+    async fn guest_ready(&self) -> Result<(), String> {
+        let blocked = super::macos::block_host(LIMA_INSTANCE).await;
+        if blocked["host_blocked"] != true {
+            let _ = self.stop().await;
+            return Err(format!("the cluster VM's firewall could not be set, so it was stopped ({})", blocked["host_block"].as_str().unwrap_or("no reason given")));
+        }
+        let arch = Target::current().map(|t| t.arch).ok_or("this Mac's CPU is unknown")?;
+        let said = self.in_guest(true, &["sh".into(), "-c".into(), guest_tools_script(arch)?], INIT_SECONDS).await?;
+        if said.contains(GUEST_TOOLS_OK) {
+            Ok(())
+        } else {
+            Err(format!("kind, kubectl and helm were not set up in the cluster VM: {}", said.trim().chars().take(300).collect::<String>()))
+        }
+    }
+
+    /// kind, kubectl or helm inside the Mac's cluster VM ([`guest_call`]): inputs copied in,
+    /// the call as root, outputs copied back to the Mac, the staging folder removed.
+    async fn guest_tool(&self, exe: &Path, args: &[String], seconds: u64) -> Result<String, String> {
+        let call = guest_call(exe, args, &crate::app_data_dir().join("k8s"), &super::super::paths::root(), &crate::api::uuid4());
+        let done = async {
+            if !call.inputs.is_empty() {
+                let mut mkdir = vec!["mkdir".to_string(), "-p".to_string()];
+                mkdir.extend(call.inputs.iter().map(|(_, folder)| folder.clone()));
+                self.in_guest(false, &mkdir, 60).await?;
+                for (from, folder) in &call.inputs {
+                    let copy = vec!["copy".into(), "-r".into(), from.to_string_lossy().into_owned(), format!("{LIMA_INSTANCE}:{folder}/")];
+                    self.limactl(copy, LOAD_SECONDS).await?;
+                }
+            }
+            let out = self.in_guest(true, &["sh".into(), "-c".into(), call.script()], seconds).await?;
+            for (_, staged, to) in &call.outputs {
+                if let Some(parent) = to.parent() {
+                    let _ = tokio::fs::create_dir_all(parent).await;
+                }
+                self.limactl(vec!["copy".into(), format!("{LIMA_INSTANCE}:{staged}"), to.to_string_lossy().into_owned()], 120).await?;
+            }
+            Ok::<String, String>(out)
+        }
+        .await;
+        if call.staged() {
+            let _ = self.in_guest(true, &["rm".into(), "-rf".into(), call.stage.clone()], 60).await;
+        }
+        done
     }
 }
 
@@ -1114,7 +1328,11 @@ impl Host for RealHost {
     }
 
     async fn tools(&self) -> Result<kind::Tools, String> {
-        kind::ensure_tools().await
+        match self.driver()? {
+            // Set up in the VM after each start (`guest_ready`): nothing on the Mac.
+            Driver::Lima { .. } => guest_tools(Target::current().map(|t| t.arch).ok_or("this Mac's CPU is unknown")?),
+            _ => kind::ensure_tools().await,
+        }
     }
 
     fn name(&self) -> String {
@@ -1141,7 +1359,10 @@ impl Host for RealHost {
                 self.podman(self.machine("stop"), 180).await?;
                 self.start().await
             }
-            Driver::Lima { .. } => self.limactl(lima_create_args(LIMA_INSTANCE), INIT_SECONDS * 2).await.map(|_| ()),
+            Driver::Lima { .. } => {
+                self.limactl(lima_create_args(LIMA_INSTANCE), INIT_SECONDS * 2).await?;
+                self.guest_ready().await
+            }
             Driver::Linux => Ok(()),
         }
     }
@@ -1157,7 +1378,10 @@ impl Host for RealHost {
                 let _ = self.shell(true, &format!("modprobe -a {NFT_MODULES}")).await;
                 Ok(())
             }
-            Driver::Lima { .. } => self.limactl(vec!["start".into(), "--tty=false".into(), LIMA_INSTANCE.into()], INIT_SECONDS).await.map(|_| ()),
+            Driver::Lima { .. } => {
+                self.limactl(vec!["start".into(), "--tty=false".into(), LIMA_INSTANCE.into()], INIT_SECONDS).await?;
+                self.guest_ready().await
+            }
             Driver::Linux => Ok(()),
         }
     }
@@ -1184,7 +1408,7 @@ impl Host for RealHost {
 
     async fn bridge_check(&self) -> Result<(), String> {
         match self.driver()? {
-            Driver::Podman { .. } => match self.shell(true, BRIDGE_CHECK).await {
+            Driver::Podman { .. } | Driver::Lima { .. } => match self.shell(true, BRIDGE_CHECK).await {
                 Ok(said) if said.contains("ducky-bridge-ok") => Ok(()),
                 Ok(said) => Err(said.trim().chars().take(300).collect()),
                 Err(error) => Err(error),
@@ -1194,18 +1418,9 @@ impl Host for RealHost {
     }
 
     async fn shell(&self, root: bool, script: &str) -> Result<String, String> {
-        let mut inner: Vec<String> = Vec::new();
-        if root {
-            inner.push("sudo".into());
-        }
-        inner.extend(["sh".into(), "-c".into(), script.into()]);
         match self.driver()? {
             Driver::Podman { .. } => self.podman(podman_ssh_args(&self.name(), root, script), 120).await,
-            Driver::Lima { .. } => {
-                let mut args = vec!["shell".to_string(), LIMA_INSTANCE.into()];
-                args.extend(inner);
-                self.limactl(args, 120).await
-            }
+            Driver::Lima { .. } => self.in_guest(root, &["sh".into(), "-c".into(), script.into()], 120).await,
             Driver::Linux => Err("the Linux cluster runs on the PC's own Podman; there is no machine shell".into()),
         }
     }
@@ -1214,14 +1429,10 @@ impl Host for RealHost {
         !matches!(self.driver(), Ok(Driver::Linux))
     }
 
-    fn runs_kind(&self) -> Result<(), String> {
-        match Target::current().map(|t| t.os) {
-            Some(Os::Macos) => Err(unavailable(MAC_KIND)),
-            _ => Ok(()),
-        }
-    }
-
     async fn tool(&self, exe: &Path, args: &[String], seconds: u64) -> Result<String, String> {
+        if matches!(self.driver()?, Driver::Lima { .. }) {
+            return self.guest_tool(exe, args, seconds).await;
+        }
         let env = self.tool_env()?;
         if matches!(self.driver()?, Driver::Linux) && args.starts_with(&["create".to_string(), "cluster".to_string()]) {
             // Rootless kind needs its own delegated scope (kind's rootless page).
@@ -1245,7 +1456,19 @@ impl Host for RealHost {
                 run(&exe, &args, &container_env(&podman_env(&main, &bin), name.trim()), LOAD_SECONDS).await.map(|_| ())
             }
             Driver::Linux => run(Path::new("podman"), &args, &rootless::linux_podman_env(&data_dir().join("containers.conf")), LOAD_SECONDS).await.map(|_| ()),
-            Driver::Lima { .. } => Err(unavailable(MAC_KIND)),
+            Driver::Lima { .. } => {
+                // Built images live in Ducky's own VM: saved there, copied to `dest` on the Mac
+                // (outside every sandbox), and `kind load` copies that into the cluster VM.
+                // Neither VM gets a mount for it.
+                let vm = super::engine::machine_for(super::engine::Os::MacOs, &super::engine::Paths::this_ducky());
+                let (argv, copy, gone) = lima_save_args(&vm, image, dest, &crate::api::uuid4());
+                let saved = match self.limactl(argv, LOAD_SECONDS).await {
+                    Ok(_) => self.limactl(copy, LOAD_SECONDS).await.map(|_| ()),
+                    Err(error) => Err(error),
+                };
+                let _ = self.limactl(gone, 60).await;
+                saved
+            }
         }
     }
 
@@ -1254,7 +1477,7 @@ impl Host for RealHost {
         match self.driver()? {
             Driver::Podman { .. } => self.podman(args, 60).await.map(|_| ()),
             Driver::Linux => run(Path::new("podman"), &args, &rootless::linux_podman_env(&data_dir().join("containers.conf")), 60).await.map(|_| ()),
-            Driver::Lima { .. } => Err(unavailable(MAC_KIND)),
+            Driver::Lima { .. } => self.in_guest(true, &guest_podman(&args), 60).await.map(|_| ()),
         }
     }
 
@@ -1263,7 +1486,7 @@ impl Host for RealHost {
         match self.driver()? {
             Driver::Podman { .. } => self.podman(args, 120).await.map(|_| ()),
             Driver::Linux => run(Path::new("podman"), &args, &rootless::linux_podman_env(&data_dir().join("containers.conf")), 120).await.map(|_| ()),
-            Driver::Lima { .. } => Err(unavailable(MAC_KIND)),
+            Driver::Lima { .. } => self.in_guest(true, &guest_podman(&args), 120).await.map(|_| ()),
         }
     }
 
@@ -1272,14 +1495,27 @@ impl Host for RealHost {
         match self.driver()? {
             Driver::Podman { .. } => self.podman(args, 60).await.map(|_| ()),
             Driver::Linux => run(Path::new("podman"), &args, &rootless::linux_podman_env(&data_dir().join("containers.conf")), 60).await.map(|_| ()),
-            Driver::Lima { .. } => Err(unavailable(MAC_KIND)),
+            Driver::Lima { .. } => self.in_guest(true, &guest_podman(&args), 60).await.map(|_| ()),
         }
     }
 }
 
-/// ponytail: kind's Podman provider shells out to a `podman` client on the PC, and no Mac
-/// client is pinned yet; the Mac's VM is made and checked, the cluster waits for that pin.
-const MAC_KIND: &str = "kind on macOS needs Ducky's Podman client for the Mac, which isn't set up yet";
+/// `podman <args>` in the Mac's cluster VM (run as root: kind's nodes are rootful there).
+fn guest_podman(args: &[String]) -> Vec<String> {
+    std::iter::once("podman".to_string()).chain(args.iter().cloned()).collect()
+}
+
+/// The three `limactl` calls that hand `image` from Ducky's own VM `vm` to `dest` on the Mac:
+/// `podman save` into the VM's /tmp, `limactl copy` out, and the VM's copy removed.
+pub fn lima_save_args(vm: &str, image: &str, dest: &Path, id: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let tmp = format!("/tmp/ducky-load-{id}.tar");
+    let save: Vec<String> = ["podman", "save", "--format", "docker-archive", "-o", &tmp, image].map(String::from).into();
+    (
+        lima_shell_args(vm, false, &save),
+        vec!["copy".into(), format!("{vm}:{tmp}"), dest.to_string_lossy().into_owned()],
+        lima_shell_args(vm, false, &["rm".into(), "-f".into(), tmp]),
+    )
+}
 
 /// Ducky's one cluster machine.
 pub static MACHINE: LazyLock<ClusterMachine<RealHost>> = LazyLock::new(|| ClusterMachine::new(RealHost::new()));
@@ -2080,6 +2316,121 @@ mod tests {
         let answer = ClusterMachine::new(fake.clone()).ensure().await;
         assert_eq!((answer["ok"].clone(), answer["error"].clone()), (json!(false), json!(SMALL_PC)));
         assert_eq!(fake.tool_calls.load(Ordering::SeqCst) + fake.creates.load(Ordering::SeqCst), 0, "nothing downloaded or made");
+    }
+
+    #[test]
+    fn the_macs_cluster_tools_are_the_pinned_linux_builds_checked_in_the_vm() {
+        for arch in [Arch::X64, Arch::Arm64] {
+            let tools = guest_tools(arch).unwrap();
+            for (path, name) in [(&tools.kind, "kind"), (&tools.kubectl, "kubectl"), (&tools.helm, "helm")] {
+                let path = path.to_string_lossy();
+                assert!(path.starts_with(&format!("{GUEST_ROOT}/tools/")) && path.ends_with(&format!("/{name}")), "{path}");
+            }
+            let script = guest_tools_script(arch).unwrap();
+            for row in kind::TOOLS.iter().filter(|row| row.os == Os::Linux && row.arch == arch) {
+                assert!(script.contains(row.url) && script.contains(row.sha256), "{} {:?} is pinned", row.name, arch);
+            }
+            assert_eq!(script.matches("sha256sum -c -").count(), 3, "every download is hash-checked");
+            assert_eq!(script.matches("curl ").count(), 3);
+            assert!(!script.contains("darwin") && !script.contains("windows"), "only Linux builds run in the VM");
+            assert!(script.contains("tar -xzf") && script.starts_with("set -e") && script.ends_with(&format!("echo {GUEST_TOOLS_OK}")));
+        }
+    }
+
+    #[test]
+    fn a_guest_call_keeps_kubeconfigs_in_the_vm_and_copies_files_for_one_call() {
+        let (kube, boxes) = (Path::new("/d/data/k8s"), Path::new("/d/sandboxes"));
+        let tools = guest_tools(Arch::Arm64).unwrap();
+        let words = |list: &[&str]| -> Vec<String> { list.iter().map(|w| w.to_string()).collect() };
+        let at = |p: PathBuf| p.to_string_lossy().into_owned();
+        let (config, kubeconfig) = (at(kube.join("c1.kind.yaml")), at(kube.join("c1.kubeconfig")));
+        let stage = format!("{GUEST_STAGE}/id1");
+
+        // kind's create: the config goes in for this call, the kubeconfig is made in the VM and comes back.
+        let create = guest_call(&tools.kind, &words(&["create", "cluster", "--name", "c1", "--image", kind::NODE_IMAGE, "--config", &config, "--kubeconfig", &kubeconfig]), kube, boxes, "id1");
+        assert_eq!(create.argv[0], tools.kind.to_string_lossy());
+        assert_eq!(create.argv[6], kind::NODE_IMAGE, "other words pass as given");
+        assert_eq!(create.argv[8], format!("{stage}/in/0/c1.kind.yaml"));
+        assert_eq!(create.argv[10], format!("{GUEST_ROOT}/kube/c1.kubeconfig"));
+        assert_eq!(create.inputs, vec![(kube.join("c1.kind.yaml"), format!("{stage}/in/0"))]);
+        assert_eq!(create.outputs, vec![(format!("{GUEST_ROOT}/kube/c1.kubeconfig"), format!("{stage}/out/0"), kube.join("c1.kubeconfig"))]);
+        assert!(create.staged() && create.removes.is_empty());
+        let script = create.script();
+        assert!(script.contains("export KIND_EXPERIMENTAL_PROVIDER=podman") && script.contains(&format!("HELM_DATA_HOME='{GUEST_ROOT}/helm/data'")), "{script}");
+        assert!(script.contains(&format!("if [ $code -eq 0 ]; then mkdir -p '{stage}/out'; cp '{GUEST_ROOT}/kube/c1.kubeconfig' '{stage}/out/0'")), "{script}");
+        assert!(script.contains("chmod 600") && script.ends_with("exit $code"), "the tool's own status, the copy readable by the guest user only");
+
+        // kubectl with Ducky's kubeconfig and a checked sandbox file (both spellings of -f).
+        let file = at(boxes.join("box").join("work").join("a.yaml"));
+        let apply = guest_call(&tools.kubectl, &words(&["--kubeconfig", &kubeconfig, "apply", "-f", &file]), kube, boxes, "id1");
+        assert_eq!(apply.argv[2], format!("{GUEST_ROOT}/kube/c1.kubeconfig"));
+        assert_eq!(apply.argv[5], format!("{stage}/in/0/a.yaml"));
+        assert!(apply.outputs.is_empty() && apply.removes.is_empty(), "kubectl never copies a kubeconfig back");
+        let inline = guest_call(&tools.kubectl, &words(&["apply", &format!("-f={file}")]), kube, boxes, "id1");
+        assert_eq!(inline.argv[2], format!("-f={stage}/in/0/a.yaml"));
+        assert_eq!(inline.inputs.len(), 1);
+
+        // A plain command crosses nothing; a raw API path is no file.
+        let raw = guest_call(&tools.kubectl, &words(&["--kubeconfig", &kubeconfig, "get", "--raw", "/api/v1/namespaces"]), kube, boxes, "id1");
+        assert!(!raw.staged() && raw.argv[5] == "/api/v1/namespaces");
+        assert!(!raw.script().contains("if [ $code"), "nothing to do after it");
+
+        // kind's delete takes the VM's kubeconfig; the load's archive goes in.
+        let delete = guest_call(&tools.kind, &words(&["delete", "cluster", "--name", "c1", "--kubeconfig", &kubeconfig]), kube, boxes, "id1");
+        assert_eq!(delete.removes, vec![format!("{GUEST_ROOT}/kube/c1.kubeconfig")]);
+        assert!(!delete.staged());
+        let archive = at(kube.join("load").join("c1-x.tar"));
+        let load = guest_call(&tools.kind, &words(&["load", "image-archive", &archive, "--name", "c1"]), kube, boxes, "id1");
+        assert_eq!(load.inputs, vec![(kube.join("load").join("c1-x.tar"), format!("{stage}/in/0"))]);
+        assert_eq!(load.argv[3], format!("{stage}/in/0/c1-x.tar"));
+    }
+
+    #[test]
+    fn the_macs_cluster_calls_add_no_mount_and_never_refuse_as_unset() {
+        let argv: Vec<String> = ["podman", "stop", "n1"].map(String::from).into();
+        assert_eq!(lima_shell_args(LIMA_INSTANCE, true, &argv), ["shell", "--workdir", "/", "ducky-k8s", "sudo", "podman", "stop", "n1"]);
+        let (save, copy, gone) = lima_save_args("ducky-0123", "ducky-b852d893/web:1", Path::new("/d/data/k8s/load/c1-x.tar"), "id1");
+        assert_eq!(save, ["shell", "--workdir", "/", "ducky-0123", "podman", "save", "--format", "docker-archive", "-o", "/tmp/ducky-load-id1.tar", "ducky-b852d893/web:1"]);
+        assert_eq!(copy, ["copy".to_string(), "ducky-0123:/tmp/ducky-load-id1.tar".into(), Path::new("/d/data/k8s/load/c1-x.tar").to_string_lossy().into_owned()]);
+        assert_eq!(gone, ["shell", "--workdir", "/", "ducky-0123", "rm", "-f", "/tmp/ducky-load-id1.tar"]);
+        let source = code();
+        assert!(!source.contains(&["MAC", "_KIND"].concat()), "every Mac arm is built");
+        assert!(!source.contains("\"--mount=") && !source.contains("\"--set"), "neither VM gets a mount");
+        assert!(source.contains("super::macos::block_host(LIMA_INSTANCE)"), "the guest firewall comes before the cluster");
+    }
+
+    /// The real Lima arms against a stand-in `limactl` that logs its words.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_mac_arms_run_in_the_cluster_vm_through_limactl() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch();
+        let (fake, log) = (dir.join("limactl"), dir.join("log"));
+        std::fs::write(&fake, format!("#!/bin/sh\nprintf '%s|' \"$@\" >> '{}'\necho >> '{}'\n", log.display(), log.display())).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let host = RealHost { driver: Mutex::new(Some(Driver::Lima { limactl: fake, home: dir.join("lima") })), name: Mutex::new(LIMA_INSTANCE.into()) };
+        let lines = || std::fs::read_to_string(&log).unwrap_or_default().lines().map(String::from).collect::<Vec<_>>();
+        assert!(host.runs_kind().is_ok());
+        host.node("stop", "c1-control-plane").await.unwrap();
+        host.network_rm(KIND_NETWORK).await.unwrap();
+        host.limit_node("c1-control-plane", CLUSTER_SHARE).await.unwrap();
+        assert_eq!(
+            lines(),
+            [
+                "shell|--workdir|/|ducky-k8s|sudo|podman|stop|c1-control-plane|",
+                "shell|--workdir|/|ducky-k8s|sudo|podman|network|rm|kind|",
+                "shell|--workdir|/|ducky-k8s|sudo|podman|update|--memory|2048m|--cpus|1|c1-control-plane|",
+            ]
+        );
+        let tools = host.tools().await.unwrap();
+        assert!(tools.kubectl.starts_with(GUEST_ROOT));
+        let kubeconfig = crate::app_data_dir().join("k8s").join("c1.kubeconfig").to_string_lossy().into_owned();
+        host.tool(&tools.kubectl, &["--kubeconfig".into(), kubeconfig, "get".into(), "pods".into()], 30).await.unwrap();
+        let all = std::fs::read_to_string(&log).unwrap();
+        assert!(all.contains(&format!("shell|--workdir|/|ducky-k8s|sudo|sh|-c|mkdir -p '{GUEST_ROOT}/kube'")), "{all}");
+        assert!(all.contains(&format!("'{}' '--kubeconfig' '{GUEST_ROOT}/kube/c1.kubeconfig' 'get' 'pods'; code=$?", tools.kubectl.display())), "{all}");
+        assert!(!all.contains("copy|"), "a plain command copies nothing: {all}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

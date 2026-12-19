@@ -3,14 +3,14 @@
 # No retry: a test that fails here is fixed, never re-run until it passes.
 #
 # The sandbox walls checks (S9.4 native Seatbelt, S9.17 the Mac's Linux VM, the macOS cluster
-# refusal and the S9.21/22/24/26 desktop project cases, the native leak cases and the macOS-only
+# in its own VM and the S9.21/22/24/26 desktop project cases, the native leak cases and the macOS-only
 # unit tests)
 # run only when `walls` is set and `candidate_sha` names the one commit under test: started by
 # hand, or called by the release (`workflow_call`). Each group is its own job and writes an
 # S9.27 result row; a runner that can't run a set records why instead of passing it.
 # Required hosts: macOS 15+ for the native and unit sets, macOS 13+ with nested virtualization
-# (kern.hv_support=1) for the VM sets (the product downloads its own pinned Lima). A real
-# cluster ships on Windows only in this version: on macOS the k8s set proves it is refused.
+# (kern.hv_support=1) for the VM sets (the product downloads its own pinned Lima). On macOS
+# the k8s set runs the real cluster in its own Lima VM (ducky-k8s), as cluster-x64 does on Windows.
 name: macos-tests
 
 # Manual, PR or called by the release: a push to main starts nothing (each run costs CI credits).
@@ -239,7 +239,7 @@ jobs:
           # before its cases. Each filter is in exactly one job, as it was in the single vm-x64 row.
           VM = [
               # caps:: alone would also pick caps::net::sockets_ (S9.29, a PC only).
-              # k8s: on macOS the cluster cases end unsupported and one asserts the refusal.
+              # k8s: the real cluster in the Mac's cluster VM (ducky-k8s), the same cases as cluster-x64.
               ("vm-x64-guests", "vm caps::container_ caps::budget_ k8s", "", True, 180),
               ("vm-x64-files", "images stacks kube", "data_", False, 180),
               ("vm-x64-projects", "", "project_", False, 180),

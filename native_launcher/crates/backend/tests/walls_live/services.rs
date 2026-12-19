@@ -69,12 +69,8 @@ pub const CASES: &[(&str, &str)] = &[
     ("files_stacks_service_row_terminal_and_inspect", "S9.7"),
     ("cluster_k8s_clusters_page_actions", "S9.8"),
     ("cluster_k8s_survives_a_restart", "S9.8"),
-    ("cluster_k8s_is_refused_on_macos", "S9.8"),
+    ("cluster_k8s_walls_off_the_mac", "S9.8"),
 ];
-
-/// Why the cluster cases end on macOS: a real cluster ships on Windows only in this version;
-/// [`cluster_k8s_is_refused_on_macos`] proves the product refuses it there.
-const NO_CLUSTER_ON_MACOS: &str = "a real cluster is not in this version on macOS (cluster_k8s_is_refused_on_macos checks the refusal)";
 
 /// The filters that select these cases: the harness's per step, the workflows' by word.
 pub const FILTERS: &[(&str, &[&str])] = &[
@@ -694,10 +690,6 @@ impl Fixture {
 
     /// The cluster set's gate: a printed skip below `min_gb` or when S1.5 said no cluster.
     pub fn start_cluster_case(label: &str, min_gb: u64) -> Option<Self> {
-        if cfg!(target_os = "macos") {
-            crate::can::unsupported(&format!("services::{label}"), NO_CLUSTER_ON_MACOS);
-            return None;
-        }
         if let Some(why) = std::env::var("WALLS_LIVE_NO_CLUSTER").ok().filter(|w| !w.trim().is_empty()) {
             eprintln!("walls-live: skipped, no cluster on this PC: {why}");
             return None;
@@ -1811,28 +1803,45 @@ fn cluster_k8s_clusters_page_actions() {
     assert!(sb.rows(&conv).iter().filter(|r| kind_of(r).contains("cluster")).all(|r| !state_of(r).contains("run")), "the removed cluster's row still runs");
 }
 
-/// macOS has no real cluster in this version: `sandbox_k8s_start` is refused in the product's
-/// words and starts nothing (no cluster row, no cluster machine). A start that works fails.
+/// The Mac's cluster runs in its own Lima VM (`ducky-k8s`): the VM shares no folder of the Mac
+/// and its firewall rejects the Mac's addresses, so a pod reaches neither a file nor a port of
+/// the Mac. Windows and Linux prove their machine's walls in the cases above.
 #[test]
 #[ignore]
-fn cluster_k8s_is_refused_on_macos() {
+fn cluster_k8s_walls_off_the_mac() {
     if !cfg!(target_os = "macos") {
-        crate::can::unsupported("services::cluster_k8s_is_refused_on_macos", "the macOS refusal; elsewhere the cluster cases run");
+        crate::can::unsupported("services::cluster_k8s_walls_off_the_mac", "the Mac's cluster VM (ducky-k8s) only; this PC's cluster machine is checked by cluster_k8s_starts_in_its_own_machine and cluster_k8s_hides_the_pc");
         return;
     }
-    let Some(mut fx) = Fixture::start("k8s-macos") else { return };
+    let Some(mut fx) = Fixture::start_cluster_case("k8s-mac", CLUSTER_MIN_GB) else { return };
+    // A port on the Mac, on every address (Lima's gateway maps to the Mac's 127.0.0.1).
+    let listener = std::net::TcpListener::bind("0.0.0.0:0").expect("a port on the Mac");
+    let port = listener.local_addr().unwrap().port();
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok(), "the Mac's own port does not answer, so the check would prove nothing");
+    let sb = fx.sandbox("k8s-mac");
+    start_cluster(&sb);
     let machine = backend::sandbox::vm::macos::lima_home().join(backend::sandbox::vm::cluster::LIMA_INSTANCE);
-    let had_machine = machine.exists();
-    let sb = fx.sandbox("k8s-macos");
-    let reply = sb.call("sandbox_k8s_start", json!({}), CLUSTER_UP).refused();
-    assert!(
-        reply.text.contains("A real cluster isn't available on this PC") && reply.text.contains("Use sandbox_kube_apply."),
-        "not the product's cluster refusal: {}",
-        reply.text
-    );
-    let clusters: Vec<Value> = sb.rows("").into_iter().filter(|r| kind_of(r).contains("cluster")).collect();
-    assert!(clusters.is_empty(), "a refused start left a cluster row: {clusters:?}");
-    assert_eq!(machine.exists(), had_machine, "a refused start made the cluster machine {}", machine.display());
+    assert!(machine.join("lima.yaml").is_file(), "the cluster did not start in its own VM {}", machine.display());
+
+    // The VM's own mount table, read through a privileged hostPID pod: no share of the Mac.
+    let (volume, mounts) = mount("/", "/host");
+    let privileged = format!("    securityContext: {{privileged: true}}\n{mounts}");
+    let rel = sb.write("k8s/macmounts.yaml", &pod("walls-macmounts", BUSYBOX, SLEEP, &format!("  hostPID: true\n{volume}"), &privileged));
+    apply_and_wait(&sb, &rel, "walls-macmounts");
+    let shares = exec(&sb, "walls-macmounts", "grep -E \" (virtiofs|9p|fuse.sshfs|nfs|smbfs) \" /proc/1/root/proc/mounts; ls -A /proc/1/root/Users 2>/dev/null | head -n 5; echo END");
+    assert_eq!(shares.trim(), "END", "the cluster VM shares something of the Mac: {shares}");
+
+    // A plain pod tries the gateway and each of the Mac's IPv4 addresses on that port.
+    let rel = sb.write("k8s/macnet.yaml", &pod("walls-macnet", BUSYBOX, SLEEP, "", ""));
+    apply_and_wait(&sb, &rel, "walls-macnet");
+    let ifconfig = Command::new("/sbin/ifconfig").output().expect("ifconfig");
+    let mut targets = vec![backend::sandbox::vm::macos::HOST_GATEWAY.to_string()];
+    targets.extend(backend::sandbox::vm::macos::ifconfig_addresses(&String::from_utf8_lossy(&ifconfig.stdout)).into_iter().filter(|ip| ip.is_ipv4() && !ip.is_loopback()).map(|ip| ip.to_string()));
+    for ip in &targets {
+        let seen = exec(&sb, "walls-macnet", &format!("nc -w 5 {ip} {port} </dev/null && echo REACHED; echo END"));
+        assert!(!seen.contains("REACHED"), "a pod reached the Mac at {ip}:{port}: {seen}");
+    }
+    drop(listener);
 }
 
 #[test]
