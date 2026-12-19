@@ -277,6 +277,50 @@ it("a stop refused over claims shows the refusal with a way to delete the claim"
   await waitFor(() => expect(api.action).toHaveBeenLastCalledWith("claim_delete", { target: "default/data-db-0" }, 1));
 });
 
+it("a running cluster off the wire shows every action, and each click sends its method and positional arguments", async () => {
+  panel.sandbox_kube_overview.mockResolvedValue({ ...RUNNING, generation: 4, claims: [] });
+  panel.sandbox_kube_action.mockResolvedValue({ ok: true });
+  render(<KubernetesPane api={panelKubeApi("c1")} />);
+  const pod = await screen.findByTestId("pod-default/web-7d9f-abc");
+  const sent = () => panel.sandbox_kube_action.mock.calls.at(-1);
+  const click = async (button: HTMLElement) => {
+    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(button);
+  };
+
+  await click(screen.getByRole("button", { name: "Stop cluster" }));
+  await waitFor(() => expect(sent()).toEqual(["cluster_stop", { target: "ducky-c1", chat_id: "c1" }, 4, "c1"]));
+  await click(screen.getByRole("button", { name: "Stop workload" }));
+  await waitFor(() => expect(sent()).toEqual(["workload_stop", { target: "default/Deployment/web", chat_id: "c1" }, 4, "c1"]));
+  await click(within(pod).getByRole("button", { name: "Logs" }));
+  await waitFor(() => expect(sent()).toEqual(["logs", { target: "default/web-7d9f-abc", chat_id: "c1" }, 4, "c1"]));
+
+  const start = screen.getByRole("button", { name: "Start workload" }) as HTMLButtonElement;
+  fireEvent.change(screen.getByLabelText(/Manifest/), { target: { value: "k8s/a b.yaml" } });
+  expect(start.disabled).toBe(true); // the backend refuses a space too
+  fireEvent.change(screen.getByLabelText(/Manifest/), { target: { value: "k8s/web.yaml" } });
+  await click(start);
+  await waitFor(() => expect(sent()).toEqual(["apply", { manifest: "k8s/web.yaml", chat_id: "c1" }, 4, "c1"]));
+  fireEvent.change(screen.getByLabelText(/Image/), { target: { value: "shop-web:dev" } });
+  await click(screen.getByRole("button", { name: "Load image" }));
+  await waitFor(() => expect(sent()).toEqual(["image_load", { image: "shop-web:dev", chat_id: "c1" }, 4, "c1"]));
+
+  fireEvent.click(screen.getByRole("button", { name: "Remove cluster…" }));
+  const dlg = screen.getByRole("dialog", { name: "Remove cluster" });
+  fireEvent.click(within(dlg).getByRole("checkbox"));
+  fireEvent.click(within(dlg).getByRole("button", { name: "Remove" }));
+  await waitFor(() => expect(sent()).toEqual(["cluster_remove", { target: "ducky-c1", chat_id: "c1" }, 4, "c1"]));
+  expect(screen.queryByRole("button", { name: "Start a real cluster…" })).toBeNull();
+});
+
+it("the wire's own supports list wins; a stopped cluster offers only Start", async () => {
+  const own = fromKubeWire({ ...RUNNING, supports: ["logs"] });
+  expect(own.ok && own.overview.supports).toEqual(["logs"]);
+  render(<KubernetesPane api={wireApi({ ok: true, state: "stopped", cluster: "ducky-c1", workloads: [] })} />);
+  expect(await screen.findByRole("button", { name: "Start cluster" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /Stop|Remove|Load image|Start workload/ })).toBeNull();
+});
+
 it("claim_delete reaches the backend with the target and the chat last", async () => {
   panel.sandbox_kube_action.mockResolvedValue({ ok: true });
   await panelKubeApi("c1").action("claim_delete", { target: "default/data-db-0" }, 3);

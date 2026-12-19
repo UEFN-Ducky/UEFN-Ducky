@@ -894,6 +894,21 @@ it("two chats with clusters make two overview calls; the selected chat makes one
   expect(api.sandbox_kube_overview).not.toHaveBeenCalled();
 });
 
+it("with a chat's details open, the Clusters tab shows that chat's cluster page, and Sandboxes the details again", async () => {
+  api.sandbox_kube_overview.mockResolvedValue({ ok: true, state: "running", cluster: "ducky-c1", workloads: [], claims: [] });
+  render(<SandboxView widthPx={1200} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Details for Chat padding and bullets" }));
+  expect(screen.getByRole("region", { name: "Details for Chat padding and bullets" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("tab", { name: "Clusters" }));
+  const clusters = screen.getByRole("tabpanel", { name: "Clusters" });
+  expect(await within(clusters).findByText("ducky-c1: running", {}, { timeout: 4000 })).toBeTruthy();
+  expect(within(clusters).getByRole("button", { name: "Stop cluster" })).toBeTruthy();
+  expect(screen.queryByRole("region", { name: "Details for Chat padding and bullets" })).toBeNull();
+  expect(api.sandbox_kube_overview.mock.calls).toEqual([["", "c1"]]);
+  fireEvent.click(screen.getByRole("tab", { name: "Sandboxes" }));
+  expect(screen.getByRole("region", { name: "Details for Chat padding and bullets" })).toBeTruthy();
+});
+
 it("the chats with Kubernetes are those with a cluster row or a pod's or cluster's container", () => {
   const rows = fromWire([
     { ...fixtureRow({ id: "k1", kind: "cluster", name: "dev", conv_id: "c1" }) },

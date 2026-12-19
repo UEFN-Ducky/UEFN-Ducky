@@ -154,10 +154,10 @@ type Selection = { kind: "row"; id: string } | { kind: "group"; key: string } | 
 
 // Reopening the tab in the same session comes back to the same row (stable ids only).
 type PageTabId = SandboxPageId;
-let remembered: { selection: Selection; tab: SandboxDetailTab; page: PageTabId } = { selection: null, tab: "details", page: "overview" };
+let remembered: { selection: Selection; tab: SandboxDetailTab; page: PageTabId; paneHome: PageTabId } = { selection: null, tab: "details", page: "overview", paneHome: "overview" };
 /** Forget the remembered selection and page, and close the tab's shells (the shell calls it when the tab closes for good). */
 export function forgetSandboxSelection(): void {
-  remembered = { selection: null, tab: "details", page: "overview" };
+  remembered = { selection: null, tab: "details", page: "overview", paneHome: "overview" };
   void import("./sandbox/TerminalTab").then((m) => m.forgetSandboxShells(), () => undefined);
 }
 
@@ -1313,6 +1313,9 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
   const [selection, setSelection] = useState<Selection>(remembered.selection);
   const [tab, setTab] = useState<SandboxDetailTab>(remembered.tab);
   const [page, setPage] = useState<PageTabId>(remembered.page);
+  /** The page the details pane was opened on: it shows there only, so another page's tab shows that page
+   *  (the Clusters page for the selected row's chat, never the row's details in its place). */
+  const [paneHome, setPaneHome] = useState<PageTabId>(remembered.paneHome);
   const [showActivity, setShowActivity] = useState(false);
   /** Bumped by each poll (StatsPage asks history with it). */
   const [tick, setTick] = useState(0);
@@ -1342,8 +1345,8 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
     };
   }, []);
   useEffect(() => {
-    remembered = { selection, tab, page };
-  }, [selection, tab, page]);
+    remembered = { selection, tab, page, paneHome };
+  }, [selection, tab, page, paneHome]);
 
   useLayoutEffect(() => {
     const el = rootRef.current;
@@ -1452,6 +1455,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
     if (!targetId || !rows) return;
     returnTo.current = null; // nothing on screen opened it: Back goes to its row
     const hit = rows.find((r) => r.id === targetId);
+    setPaneHome(page);
     if (hit?.kind === "sandbox") setSelection({ kind: "group", key: `g:${hit.conv_id ?? ""}` });
     else {
       setSelection({ kind: "row", id: targetId });
@@ -1487,6 +1491,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
     };
     setSelection(s);
     setTab(t);
+    setPaneHome(page);
   };
   // Pages reach the shell through one stable env that reads the latest state.
   const live = useRef({ rows, overview, pick, load, target: null as SandboxTarget | null });
@@ -1705,7 +1710,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
 
   const failure = actionFailure ?? loadFailure;
   const paneName = target ? (target.kind === "row" ? target.row.name : target.group.title) : "";
-  const pane = selection ? (
+  const pane = selection && paneHome === page ? (
     <section className="sandbox-tab__pane" aria-label={target ? `Details for ${paneName}` : "Missing item"}
       onKeyDown={(e) => {
         if (e.key === "Escape") {

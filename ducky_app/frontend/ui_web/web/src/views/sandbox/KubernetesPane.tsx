@@ -202,9 +202,17 @@ export interface KubeWire {
       events?: { type?: string; reason?: string; message?: string; count?: number }[];
     }[];
   }[];
-  /** Not sent yet: the overview lists no claims (see `overview_from`). */
   claims?: KubeClaim[];
+  /** The page's actions, when the backend lists them; else `KUBE_RUNS` for the state. */
+  supports?: KubeAction[];
 }
+
+/** What `sandbox_kube_action` runs (`tools.rs` tab_kube_action) for a running cluster, and for one that isn't.
+ *  `claim_delete` shows with the claims, not through this list. */
+export const KUBE_RUNS: { running: KubeAction[]; idle: KubeAction[] } = {
+  running: ["cluster_stop", "cluster_remove", "apply", "workload_stop", "image_load", "logs"],
+  idle: ["cluster_start"],
+};
 
 /** A cluster's size by default (Clusters budget, automatic): the overview doesn't send one. */
 const CLUSTER_SIZE = { memory_mb: 4096, cpus: 2 };
@@ -225,7 +233,7 @@ export function fromKubeWire(w: KubeWire): SandboxReply<{ overview: KubeOverview
     cluster,
     required: CLUSTER_SIZE,
     budget: { kind: "clusters", auto: true, ...CLUSTER_SIZE },
-    supports: running ? [] : ["cluster_start"],
+    supports: w.supports ?? (running ? KUBE_RUNS.running : KUBE_RUNS.idle),
     unsupported: [],
     workloads: (w.workloads ?? []).map((wl) => ({
       id: `${wl.namespace}/${wl.kind}/${wl.name}`,
@@ -532,6 +540,16 @@ export function KubernetesPane({ api, project, narrow = false, onNavigate, captu
         </div>
       )}
 
+      {/* The overview lists no manifests or images: the person names one (a path from the sandbox folder, an image tag). */}
+      {real && can("apply") && ov.manifests.length === 0 && (
+        <Typed label="Manifest (path in the sandbox)" placeholder="k8s/web.yaml" button="Start workload" busy={busy !== null}
+          onGo={(manifest) => run("apply", { manifest })} />
+      )}
+      {real && can("image_load") && ov.images.length === 0 && (
+        <Typed label="Image (tag)" placeholder="shop-web:dev" button="Load image" busy={busy !== null}
+          onGo={(image) => run("image_load", { image })} />
+      )}
+
       {real && ov.images.length > 0 && can("image_load") && (
         <div className={styles.block} aria-label="Local images">
           <h4>Local images</h4>
@@ -682,6 +700,23 @@ function Claims({ claims, busy, onDelete }: { claims: KubeClaim[]; busy: boolean
           </button>
         </div>
       )}
+    </div>
+  );
+}
+
+/** One typed value and its button: no spaces or quotes (the backend refuses them too). */
+function Typed({ label, placeholder, button, busy, onGo }: { label: string; placeholder: string; button: string; busy: boolean; onGo(v: string): void }) {
+  const [typed, setTyped] = useState("");
+  const v = typed.trim();
+  return (
+    <div className={`${styles.block} ${styles.row}`}>
+      <label>
+        {label}{" "}
+        <input value={typed} onChange={(e) => setTyped(e.target.value)} placeholder={placeholder} spellCheck={false} />
+      </label>
+      <button type="button" disabled={busy || !v || /[\s'"]/.test(v)} onClick={() => onGo(v)}>
+        {button}
+      </button>
     </div>
   );
 }
