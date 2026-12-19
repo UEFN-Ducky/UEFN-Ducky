@@ -193,6 +193,7 @@ catalog! {
     "sandbox_processes" => Inspect, Read, ["row_id", "cursor=''", "chat_id=''"];
     "sandbox_clear" => Storage, Write, ["row_ids", "generation"];
     "sandbox_compose_services" => Compose, Read, [];
+    "sandbox_compose_files" => Compose, Read, ["chat_id=''"];
     "sandbox_service_publish" => Compose, Write, ["row_ids", "generation"];
     "sandbox_storage_usage" => Storage, Read, [];
     "sandbox_storage_preview" => Storage, Read, [];
@@ -228,6 +229,7 @@ pub const SERVED: &[&str] = &[
     "sandbox_registry_revoke",
     "sandbox_container_create",
     "sandbox_compose_services",
+    "sandbox_compose_files",
     "sandbox_compose_preview",
     "sandbox_compose_apply",
     // Served through `connect_row_actions`, which sandbox/mod.rs calls.
@@ -550,6 +552,7 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
                 .unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
             }
             // Both read and write revision files and run compose or queue jobs: off the async threads.
+            "sandbox_compose_files" => tokio::task::spawn_blocking(move || compose_files_live(&args)).await.unwrap_or_else(|error| refusal("unknown", error.to_string(), None)),
             "sandbox_compose_preview" => tokio::task::spawn_blocking(move || compose_preview_live(&args)).await.unwrap_or_else(|error| refusal("unknown", error.to_string(), None)),
             "sandbox_compose_apply" => tokio::task::spawn_blocking(move || compose_apply_live(&args)).await.unwrap_or_else(|error| refusal("unknown", error.to_string(), None)),
             "sandbox_service_publish" => {
@@ -1494,6 +1497,66 @@ fn compose_preview_live(args: &Fields) -> Value {
     preview_with(&chat, &root, &inputs, &compose_dir(), &KEPT, compose_preview::now_secs(), |file, project| stacks::Runner::resolve(&runner, file, project), |project| {
         live_facts(&chat, project, &facts_root)
     })
+}
+
+/// How deep and how many: a sandbox can hold a whole repo.
+const COMPOSE_FILES_DEPTH: usize = 6;
+const COMPOSE_FILES_MAX: usize = 200;
+/// Folders never searched: dependencies and build output, never a project's own file.
+const COMPOSE_FILES_SKIP: [&str; 3] = ["node_modules", ".git", "target"];
+
+/// `compose*.y(a)ml` or `docker-compose*.y(a)ml`, any case.
+fn is_compose_file(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    (n.starts_with("compose") || n.starts_with("docker-compose")) && (n.ends_with(".yml") || n.ends_with(".yaml"))
+}
+
+/// `sandbox_compose_files(chat_id)`: the compose files in `root`, as `/` paths from it (what
+/// the preview takes), sorted. Never follows a link or junction, and skips anything that
+/// resolves outside `root`. Reads folders only: no VM, no engine.
+#[allow(clippy::disallowed_methods)] // blocking already: it runs on the panel's blocking pool
+fn compose_file_list(root: &Path) -> Value {
+    use crate::sandbox::paths::norm;
+    let base = norm(root);
+    let (mut files, mut truncated) = (Vec::new(), false);
+    let mut dirs = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            let path = entry.path();
+            // A link or junction is never followed, wherever it points (Rust counts junctions as links).
+            if kind.is_symlink() || !norm(&path).starts_with(&base) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if kind.is_dir() {
+                if depth + 1 < COMPOSE_FILES_DEPTH && !COMPOSE_FILES_SKIP.contains(&name.as_str()) {
+                    dirs.push((path, depth + 1));
+                }
+            } else if kind.is_file() && is_compose_file(&name) {
+                if files.len() == COMPOSE_FILES_MAX {
+                    truncated = true;
+                    continue;
+                }
+                let rel = path.strip_prefix(root).unwrap_or(&path);
+                files.push(rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/"));
+            }
+        }
+    }
+    files.sort();
+    json!({"ok": true, "files": files.iter().map(|p| json!({"path": p})).collect::<Vec<_>>(), "truncated": truncated})
+}
+
+fn compose_files_live(args: &Fields) -> Value {
+    let chat = asking_chat(args);
+    if chat.is_empty() {
+        return json!({"ok": true, "files": [], "truncated": false, "reason": "The Compose page didn't say which chat it is, so no folder was read."});
+    }
+    match crate::sandbox::paths::sandbox_dir(&chat, false) {
+        Ok(root) => compose_file_list(&root),
+        Err(error) => refusal("invalid", error, None),
+    }
 }
 
 /// How long the Compose page's apply waits for its jobs: a build or pull runs for minutes and
@@ -3995,6 +4058,52 @@ mod tests {
         let a = ask("chat-a");
         assert_eq!((mb(&a, stack_a), mb(&a, "b1"), mb(&a, stack_b)), (vec![500], vec![], vec![]), "{a}");
         assert!(a["history"].get("b1").is_none() && a["rows"].as_array().unwrap().is_empty(), "{a}");
+    }
+
+    #[test]
+    fn compose_files_are_listed_nested_without_heavy_folders_or_links_out() {
+        let base = std::env::temp_dir().join(format!("ducky-compose-files-{}", crate::api::uuid4()));
+        let (mine, other) = (base.join("chat-a"), base.join("chat-b"));
+        let put = |path: PathBuf| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "services: {}\n").unwrap();
+        };
+        put(mine.join("work/page/compose.yaml"));
+        put(mine.join("work/shop/docker-compose.yml"));
+        put(mine.join("work/shop/Compose.override.YAML"));
+        put(mine.join("work/shop/notes.yaml"));
+        put(mine.join("work/app/node_modules/pkg/compose.yaml"));
+        put(mine.join("work/.git/compose.yaml"));
+        put(mine.join("work/app/target/compose.yml"));
+        put(mine.join("a/b/c/d/e/f/compose.yaml")); // depth 7: past the limit
+        put(other.join("work/secret/compose.yaml"));
+        // A link (a junction on Windows) to another chat's folder is never followed.
+        crate::sandbox::paths::tests::link_folder(&other.join("work"), &mine.join("work").join("out"));
+        let out = compose_file_list(&mine);
+        let paths: Vec<&str> = out["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
+        assert_eq!(paths, vec!["work/page/compose.yaml", "work/shop/Compose.override.YAML", "work/shop/docker-compose.yml"], "{out}");
+        assert_eq!(out["truncated"], false);
+        assert!(!out.to_string().contains("secret"), "another chat's file: {out}");
+        // No chat: an empty list and why.
+        let none = compose_files_live(&fields(&[]));
+        assert_eq!((&none["ok"], &none["files"]), (&json!(true), &json!([])), "{none}");
+        assert!(none["reason"].as_str().is_some_and(|r| !r.is_empty()));
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(mine.join("work").join("out"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn compose_files_stop_at_their_count() {
+        let base = std::env::temp_dir().join(format!("ducky-compose-many-{}", crate::api::uuid4()));
+        for i in 0..=COMPOSE_FILES_MAX {
+            let dir = base.join(format!("p{i:03}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("compose.yaml"), "").unwrap();
+        }
+        let out = compose_file_list(&base);
+        assert_eq!((out["files"].as_array().unwrap().len(), &out["truncated"]), (COMPOSE_FILES_MAX, &json!(true)));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

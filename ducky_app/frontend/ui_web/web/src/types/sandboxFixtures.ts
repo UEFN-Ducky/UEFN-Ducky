@@ -86,6 +86,7 @@ export const SANDBOX_PANEL_METHODS = {
   sandbox_delete_volumes: ["row_ids", "generation"],
   sandbox_compose_apply: ["token", "chat_id=''"],
   sandbox_compose_services: [],
+  sandbox_compose_files: ["chat_id=''"],
   sandbox_service_publish: ["row_ids", "generation"],
   sandbox_network_join: ["row_ids", "generation"],
   sandbox_network_leave: ["row_ids", "generation"],

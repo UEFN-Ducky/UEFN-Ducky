@@ -1581,6 +1581,9 @@
   "token",
   "chat_id=''"
  ],
+ "sandbox_compose_files": [
+  "chat_id=''"
+ ],
  "sandbox_compose_preview": [
   "inputs",
   "chat_id=''"

@@ -425,6 +425,7 @@ sandbox_check_result
 sandbox_checks
 sandbox_clear
 sandbox_compose_apply
+sandbox_compose_files
 sandbox_compose_preview
 sandbox_compose_services
 sandbox_container_create

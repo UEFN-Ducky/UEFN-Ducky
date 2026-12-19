@@ -75,6 +75,7 @@ CALLS: dict[str, tuple[Any, ...]] = {
     "sandbox_processes": (_NONE,),
     "sandbox_clear": ([], -1),
     "sandbox_compose_services": (),
+    "sandbox_compose_files": ("parity-chat",),
     "sandbox_service_publish": ([], -1),
     "sandbox_storage_usage": (),
     "sandbox_storage_preview": (),
