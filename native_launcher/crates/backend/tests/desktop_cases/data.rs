@@ -1278,6 +1278,24 @@ impl Live {
         let (_, v) = self.volume_of(store)?;
         v["id"].as_str().map(String::from).ok_or_else(|| format!("{store}: its volume has no id: {v}"))
     }
+
+    /// Waits for a panel answer's job to end (`job` or the answer itself; no state: it ended
+    /// inside the call). Ok only when it ended `done`.
+    fn settled(&self, answer: &Value, what: &str) -> R<()> {
+        let mut job = if answer["job"].is_object() { answer["job"].clone() } else { answer.clone() };
+        let id = job["id"].as_str().map(String::from).or_else(|| job["id"].as_u64().map(|n| n.to_string())).or_else(|| answer["job_id"].as_u64().map(|n| n.to_string()));
+        let deadline = Instant::now() + UP;
+        loop {
+            match job["state"].as_str().unwrap_or("done") {
+                "done" | "succeeded" => return Ok(()),
+                state @ ("failed" | "cancelled") => return Err(format!("{what}: the job ended {state}: {}", job["error"].as_str().unwrap_or_default())),
+                _ if Instant::now() >= deadline => return Err(format!("{what}: the job didn't end within {} s: {job}", UP.as_secs())),
+                _ => std::thread::sleep(Duration::from_secs(2)),
+            }
+            let id = id.clone().ok_or_else(|| format!("{what}: a running job with no id: {answer}"))?;
+            job = self.panel("sandbox_job", json!({"job_id": id}))?["job"].clone();
+        }
+    }
 }
 
 /// `GET /api/ready` until it answers (with `want`'s data hash, when given); its data hash.
@@ -1390,27 +1408,46 @@ impl Store for Live {
         }
     }
 
+    /// A backup as a person makes one: the product refuses a volume with a running writer, so
+    /// `db` is stopped first (its own service stop), the backup job must end `done`, and `db`
+    /// starts again for the rest of the case.
     fn backup(&mut self, store: &str, protect: bool) -> R<String> {
         self.need("backup")?;
         let row = self.volume_row(store)?;
-        let made = self.panel("sandbox_backup", json!({"row_id": row, "label": if protect { "protected" } else { "" }}))?;
-        let id = made["backup_id"].as_str().or_else(|| made["id"].as_str()).or_else(|| made["backup"]["id"].as_str());
-        id.map(String::from).ok_or_else(|| format!("sandbox_backup named no backup: {made}"))
+        let name = self.stack(store)?.name.clone();
+        let db = |action: &str| json!({"service": "db", "project": name, "action": action, "chat_id": self.chat.conv});
+        let stopped = self.panel("sandbox_service_action", db("stop"))?;
+        self.settled(&stopped, "stop db")?;
+        let made = self.panel("sandbox_backup", json!({"row_id": row, "label": if protect { "protected" } else { "" }}));
+        let id = made.and_then(|made| {
+            self.settled(&made, "sandbox_backup")?;
+            let id = made["job"]["id"].as_str().or_else(|| made["backup_id"].as_str()).or_else(|| made["id"].as_str()).or_else(|| made["backup"]["id"].as_str());
+            id.map(String::from).ok_or_else(|| format!("sandbox_backup named no backup: {made}"))
+        });
+        // `db` comes back whatever the backup said, so the case's next reads find it.
+        let started = self.panel("sandbox_service_action", db("start")).and_then(|s| self.settled(&s, "start db"));
+        let id = id?;
+        started?;
+        ready(self.stack(store)?.port, None)?;
+        Ok(id)
     }
+
 
     fn backups(&self) -> R<Vec<String>> {
         self.need("backups")?;
         let row = self.volume_row(MAIN)?;
         let page = self.panel("sandbox_backups", json!({"row_id": row}))?;
-        let list = page["backups"].as_array().ok_or_else(|| format!("sandbox_backups listed no backups: {page}"))?;
+        // The page's list is `items` (`backups` kept for an older answer).
+        let list = page["items"].as_array().or_else(|| page["backups"].as_array()).ok_or_else(|| format!("sandbox_backups listed no backups: {page}"))?;
         Ok(list.iter().filter_map(|b| b["id"].as_str().or_else(|| b["backup_id"].as_str())).map(String::from).collect())
     }
 
     fn corrupt(&mut self, backup: &str) -> R<()> {
         self.need("corrupt")?;
-        // Only this run's folder: with WALLS_LIVE_DATA the archives live elsewhere and stay untouched.
+        // Only this run's backend's data (its own folder, or the run's WALLS_LIVE_DATA root): the
+        // archives are where it keeps them.
         let mut found = Vec::new();
-        files_named(&self.root, backup, 12, &mut found);
+        files_named(&app_data(&self.root), backup, 12, &mut found);
         let path = found.into_iter().next();
         let path = self.mark(path.ok_or_else(|| format!("untested: corrupt: no archive named for {backup} in this run's folder")))?;
         let mut bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
@@ -1428,7 +1465,9 @@ impl Store for Live {
             (st.name.clone(), st.port)
         };
         let generation = self.volumes()?["generation"].clone();
-        self.panel("sandbox_restore_copy", json!({"backup_id": backup, "target_project": target, "generation": generation}))?;
+        let restored = self.panel("sandbox_restore_copy", json!({"backup_id": backup, "target_project": target, "generation": generation}))?;
+        // The answer is ok with the job inside: a refused restore is a failed job.
+        self.settled(&restored, "sandbox_restore_copy")?;
         let file = self.write_stack(&self.work, &target, port, None)?;
         self.up(&self.chat, &target, &file)?;
         ready(port, None)?;
@@ -1482,12 +1521,18 @@ impl Store for Live {
         self.need("delete")?;
         let generation: u64 = confirm.trim().parse().map_err(|_| format!("'{confirm}' is not a confirmation; nothing was deleted"))?;
         // Only this run's own volumes: a similarly named one in another chat is never asked for.
-        let (_, v) = self.volume_of(store)?;
+        let (current, v) = self.volume_of(store)?;
+        let mut generation = generation;
         if store != self.active {
             // The app stops a copy before deleting it; the active store keeps running, so the
             // product must refuse it as in use.
             let name = self.stack(store)?.name.clone();
             self.tool(&self.chat, "sandbox_stack_down", json!({"name": name}), UP)?;
+            // The stop itself moves the page's generation: a confirmation that was current
+            // before it is current after it; a stale one stays stale.
+            if current.as_u64() == Some(generation) {
+                generation = self.volumes()?["generation"].as_u64().unwrap_or(generation);
+            }
         }
         self.panel("sandbox_volume_remove", json!({"volume_id": v["id"], "identity": v["identity"], "generation": generation})).map(|_| ())
     }
@@ -1641,7 +1686,39 @@ pub fn product() -> Result<(Box<dyn Store>, Untested), Unavailable> {
     }
 }
 
+/// Live cases whose subject has no product call in this version: `(case, store method, the
+/// panel method it would need)`. They prove the method is absent and say so, never red, never a
+/// silent pass; when the product gains the call, the case fails and asks for the real check.
+pub const NOT_IN_THIS_VERSION: &[(&str, &str, &str)] = &[
+    ("data_concurrent_attach_is_refused", "attach", "sandbox_volume_attach"),
+    ("data_full_disk_migration_keeps_the_original", "migrate", "sandbox_migrate"),
+    ("data_interrupted_migration_keeps_the_original", "migrate", "sandbox_migrate"),
+    ("data_stale_leftover_is_recovered", "plant_stale", "sandbox_migrate"),
+];
+
+/// The line such a case prints.
+pub fn not_in_this_version_line(case: &str, method: &str) -> String {
+    format!("UNSUPPORTED: {case}: the product has no {method} (not in this version)")
+}
+
+/// Asks this build's backend for `method` as the Sandbox tab would: an unknown method is the
+/// one answer that lets the case say UNSUPPORTED.
+fn not_in_this_version(case: &str, key: &str, method: &str) {
+    assert!(need(key).is_err_and(|why| why.starts_with("untested:")), "{case}: {key} has a product call now: write its real check");
+    if backend_exe().is_none() {
+        panic!("{case} untested: no backend binary: run through `cargo test -p backend` or set WALLS_LIVE_BACKEND");
+    }
+    let live = Live::start(Untested::default()).unwrap_or_else(|why| panic!("{case}: the test backend did not start: {why}"));
+    match live.panel(method, json!({})) {
+        Err(why) if why.starts_with(&format!("untested: {method} is not a method")) => eprintln!("{}", not_in_this_version_line(case, method)),
+        other => panic!("{case}: {method} answered {other:?}: the product has this call now, so this case must check its real behaviour"),
+    }
+}
+
 fn live(case: &str, scenario: Scenario) {
+    if let Some((_, key, method)) = NOT_IN_THIS_VERSION.iter().find(|(c, ..)| *c == case) {
+        return not_in_this_version(case, key, method);
+    }
     let (store, untested) = match product() {
         Ok(s) => s,
         Err(Unavailable::Platform(why)) => return eprintln!("SKIP {case}: {why}"),
@@ -1734,6 +1811,18 @@ fn data_cases_are_discovered_and_every_filter_matches() {
     for bug in ALL_BUGS {
         assert!(CASES.iter().any(|c| c.2 == *bug), "{bug:?} has no case");
     }
+}
+
+#[test]
+fn data_a_case_with_no_product_call_says_unsupported() {
+    for (case, key, method) in NOT_IN_THIS_VERSION {
+        assert!(CASES.iter().any(|c| c.0 == *case), "{case} is no case");
+        assert!(need(key).is_err_and(|why| why.starts_with(&format!("untested: {key}: "))), "{key} has a product call: {case} must check it");
+        assert!(method.starts_with("sandbox_"));
+        assert_eq!(not_in_this_version_line(case, method), format!("UNSUPPORTED: {case}: the product has no {method} (not in this version)"));
+    }
+    // Every other case still drives the product.
+    assert_eq!(CASES.len() - NOT_IN_THIS_VERSION.len(), 12);
 }
 
 #[test]
