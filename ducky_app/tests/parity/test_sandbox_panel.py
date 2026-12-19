@@ -84,6 +84,8 @@ CALLS: dict[str, tuple[Any, ...]] = {
     "sandbox_volume_remove": (_NONE, "", -1),
     "sandbox_delete_volumes": ([], -1),
     "sandbox_volume_cutover": (_NONE, _NONE, -1),
+    "sandbox_volume_attach": (_NONE, _NONE),
+    "sandbox_volume_detach": (_NONE, _NONE),
     "sandbox_rules": ("parity-chat",),
     "sandbox_os_get": (),
     "sandbox_os_set": ("nope-os",),

@@ -425,6 +425,14 @@ pub const SANDBOX_TOOLS: &[SandboxTool] = &[
     SandboxTool { name: "sandbox_stack_logs", step: "S7.6", live: true, access: Access::Read, preview: NeedsPreview::Never,
         args: &[("name", "string", true), ("service", "string", false), ("lines", "integer", false)],
         streams: false, cancellable: false, timeout_s: 60, max_output_chars: 20_000 },
+    // `volumes::attach`: one of this chat's named volumes into another stack's service or a lone
+    // container of this chat; the target is recreated, so both are changes.
+    SandboxTool { name: "sandbox_volume_attach", step: "S9.30", live: true, access: Access::Mutate, preview: NeedsPreview::Never,
+        args: &[("volume", "string", true), ("target", "string", true), ("mode", "string", false), ("path", "string", false)],
+        streams: false, cancellable: false, timeout_s: 600, max_output_chars: 8_000 },
+    SandboxTool { name: "sandbox_volume_detach", step: "S9.30", live: true, access: Access::Mutate, preview: NeedsPreview::Never,
+        args: &[("volume", "string", true), ("target", "string", true)],
+        streams: false, cancellable: false, timeout_s: 600, max_output_chars: 8_000 },
     // `builds::parse`: context and dockerfile inside the sandbox, timeout_s up to 6 h (default 30 min).
     SandboxTool { name: "sandbox_image_build", step: "S7.2", live: true, access: Access::Mutate, preview: NeedsPreview::Never,
         args: &[("context", "string", true), ("tag", "string", true), ("dockerfile", "string", false), ("timeout_s", "number", false), ("no_cache", "boolean", false)],
@@ -460,7 +468,8 @@ pub const SANDBOX_OS_CHOICES: &[&str] = &["", "pc", "debian", "ubuntu", "fedora"
 /// The engine tools (stacks, builds, Kubernetes files, the cluster): all in `sandbox::tools::tools()`.
 pub const ENGINE_TOOLS: &[&str] = &[
     "sandbox_stack_up", "sandbox_stack_down", "sandbox_stack_logs", "sandbox_image_build", "sandbox_kube_apply",
-    "sandbox_kube_delete", "sandbox_k8s_start", "sandbox_k8s", "sandbox_k8s_load", "sandbox_k8s_stop",
+    "sandbox_kube_delete", "sandbox_k8s_start", "sandbox_k8s", "sandbox_k8s_load", "sandbox_k8s_stop", "sandbox_volume_attach",
+    "sandbox_volume_detach",
 ];
 
 /// Arguments agreed for a live tool and not in its contract yet: (tool, argument).
@@ -482,6 +491,8 @@ pub const REFUSES: &[(&str, &str)] = &[
     ("sandbox_stack_up", "Refuses a file outside this chat's sandbox, a fifth stack, and Ask and Plan mode."),
     ("sandbox_stack_down", "Refuses another chat's stack; named volumes keep their data."),
     ("sandbox_stack_logs", "Refuses another chat's stack; lines are bounded."),
+    ("sandbox_volume_attach", "Refuses another chat's volume or target, and a second read-write writer: stop the writers first."),
+    ("sandbox_volume_detach", "Refuses another chat's volume; never deletes data."),
     ("sandbox_image_build", "Refuses a context or dockerfile outside this chat's sandbox."),
     ("sandbox_kube_apply", "host network, PID, IPC, privileged, added capabilities and host folders outside the sandbox are refused"),
     ("sandbox_kube_delete", "Refuses a file outside this chat's sandbox; persistent volume claims are kept."),
@@ -634,6 +645,9 @@ pub const SANDBOX_REQUESTS: &[(&str, &str)] = &[
     ("sandbox_stack_up", r#"{"file": "work/compose.yaml", "name": "shop", "revision": "rev2"}"#),
     ("sandbox_stack_down", r#"{"name": "shop"}"#),
     ("sandbox_stack_logs", r#"{"name": "shop", "service": "api", "lines": 100}"#),
+    ("sandbox_volume_attach", r#"{"volume": "shop/db", "target": "report/api"}"#),
+    ("sandbox_volume_attach", r#"{"volume": "shop/db", "target": "backup-tool", "mode": "rw", "path": "/data"}"#),
+    ("sandbox_volume_detach", r#"{"volume": "shop/db", "target": "report/api"}"#),
     ("sandbox_image_build", r#"{"context": "work/api", "tag": "shop-api:2", "no_cache": true}"#),
     ("sandbox_kube_apply", r#"{"file": "work/k8s/shop.yaml"}"#),
     ("sandbox_kube_delete", r#"{"file": "work/k8s/shop.yaml"}"#),

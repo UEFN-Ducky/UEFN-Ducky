@@ -5244,6 +5244,8 @@ export interface PanelApi {
   sandbox_volumes?: VolumesApi["inventory"];
   sandbox_volume_cutover?: VolumesApi["cutover"];
   sandbox_volume_remove?: VolumesApi["remove"];
+  sandbox_volume_attach?: NonNullable<VolumesApi["attach"]>;
+  sandbox_volume_detach?: NonNullable<VolumesApi["detach"]>;
   sandbox_delete_volumes?(row_ids: string[], generation: number): Promise<SandboxReply<object>>;
   sandbox_compose_apply?(token: string, chat_id?: string): Promise<SandboxAnswer<Record<string, unknown>>>;
   sandbox_compose_services?(): Promise<SandboxAnswer<Record<string, unknown>>>;

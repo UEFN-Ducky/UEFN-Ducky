@@ -207,3 +207,56 @@ it("shows a refusal with its fix instead of an empty list", async () => {
   show(api);
   expect((await screen.findByRole("alert")).textContent).toBe("Ducky-Backend is not answering. Restart Ducky.");
 });
+
+function attachApi(first: VolumesInventory) {
+  return {
+    ...fakeApi(first),
+    attach: vi.fn(async () => ({ ok: true as const, generation: 4 })),
+    detach: vi.fn(async () => ({ ok: true as const, generation: 5 })),
+  };
+}
+
+it("attaches a volume to a target of its own chat, read-only unless asked, and shows where it is attached", async () => {
+  const api = attachApi(inv());
+  show(api);
+  const c = within(await card("shop-db"));
+  expect(c.getByText("Nowhere else")).toBeTruthy();
+  const button = c.getByRole("button", { name: "Attach" }) as HTMLButtonElement;
+  expect(button.disabled).toBe(true);
+  fireEvent.change(c.getByLabelText("Attach to"), { target: { value: " report/api " } });
+  fireEvent.change(c.getByLabelText("Attach mode"), { target: { value: "rw" } });
+  fireEvent.change(c.getByLabelText("Attach path"), { target: { value: "/data" } });
+  api.inventory.mockResolvedValueOnce({ ok: true, generation: 4, ...inv({ volumes: [vol({ attached_to: [{ target: "report/api", mode: "rw", path: "/data" }] })] }) });
+  fireEvent.click(button);
+  await waitFor(() => expect(api.attach).toHaveBeenCalledWith("v-shop", "report/api", "rw", "chat-1", "/data"));
+  expect(await c.findByText(/report\/api at/)).toBeTruthy();
+  expect(c.getAllByText(/\(read-write\)/).length).toBeGreaterThan(0);
+});
+
+it("detaches from one target and keeps the data; an attached volume can't be deleted", async () => {
+  const api = attachApi(inv({ volumes: [vol({ attached_to: [{ target: "container:tool", mode: "ro", path: "/mnt/Shop/shop-db" }] })] }));
+  show(api);
+  const c = within(await card("shop-db"));
+  expect(c.getByText(/Can't delete: attached to container:tool: detach it first/)).toBeTruthy();
+  fireEvent.click(c.getByRole("button", { name: "Detach from container:tool" }));
+  await waitFor(() => expect(api.detach).toHaveBeenCalledWith("v-shop", "container:tool", "chat-1"));
+  expect(await c.findByText(/Detached from container:tool\. shop-db and its data stay\./)).toBeTruthy();
+});
+
+it("shows the refusal when a second writer is attached, and offers no Attach on a Ducky without it", async () => {
+  const api = attachApi(inv());
+  api.attach.mockResolvedValueOnce({ ok: false, code: "conflict", error: "Shop/shop-db already has a writer (report/api); stop the writers first" } as never);
+  show(api);
+  const c = within(await card("shop-db"));
+  fireEvent.change(c.getByLabelText("Attach to"), { target: { value: "tool" } });
+  fireEvent.change(c.getByLabelText("Attach mode"), { target: { value: "rw" } });
+  fireEvent.click(c.getByRole("button", { name: "Attach" }));
+  expect((await c.findByRole("alert")).textContent).toMatch(/stop the writers first/);
+  cleanup();
+  show(fakeApi(inv()));
+  expect(within(await card("shop-db")).queryByRole("button", { name: "Attach" })).toBeNull();
+});
+
+it("deleteBlockers names an attach", () => {
+  expect(deleteBlockers(vol({ attached_to: [{ target: "report/api", mode: "ro", path: "/x" }] }), true)).toEqual(["attached to report/api: detach it first"]);
+});

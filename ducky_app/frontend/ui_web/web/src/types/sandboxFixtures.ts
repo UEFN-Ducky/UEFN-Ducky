@@ -83,6 +83,8 @@ export const SANDBOX_PANEL_METHODS = {
   sandbox_volumes: [],
   sandbox_volume_cutover: ["volume_id", "copy_id", "generation"],
   sandbox_volume_remove: ["volume_id", "identity", "generation"],
+  sandbox_volume_attach: ["volume", "target", "mode='ro'", "chat_id=''", "path=''"],
+  sandbox_volume_detach: ["volume", "target", "chat_id=''"],
   sandbox_delete_volumes: ["row_ids", "generation"],
   sandbox_compose_apply: ["token", "chat_id=''"],
   sandbox_compose_services: [],

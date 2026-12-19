@@ -602,6 +602,8 @@ const volumesApi: VolumesApi = {
   cancel: (jobId) => panelCall("sandbox_job_cancel", jobId),
   cutover: (volumeId, copyId, gen) => panelCall("sandbox_volume_cutover", volumeId, copyId, gen),
   remove: (volumeId, identity, gen) => panelCall("sandbox_volume_remove", volumeId, identity, gen),
+  attach: (volumeId, target, mode, chatId, path) => panelCall("sandbox_volume_attach", volumeId, target, mode, chatId, path),
+  detach: (volumeId, target, chatId) => panelCall("sandbox_volume_detach", volumeId, target, chatId),
 };
 
 const storageApi: StorageApi = {

@@ -483,7 +483,9 @@ sandbox_transfer
 sandbox_vm_remove
 sandbox_vm_start
 sandbox_vm_stop
+sandbox_volume_attach
 sandbox_volume_cutover
+sandbox_volume_detach
 sandbox_volume_remove
 sandbox_volumes
 save_agent_profile

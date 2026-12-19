@@ -20,6 +20,15 @@ export interface VolumeBackupInfo {
   verified: boolean | null;
 }
 
+/** Another stack's service or a lone container of the same chat that mounts the volume too. */
+export interface VolumeAttach {
+  /** `<stack>/<service>` or `container:<name>`. */
+  target: string;
+  mode: "ro" | "rw";
+  /** Where it appears inside the target. */
+  path: string;
+}
+
 export interface VolumeInfo {
   id: string;
   name: string;
@@ -33,6 +42,8 @@ export interface VolumeInfo {
   latest_backup?: VolumeBackupInfo | null;
   /** Stacks or files that still name this volume. */
   references?: string[];
+  /** Attached elsewhere in its chat (`sandbox_volume_attach`). */
+  attached_to?: VolumeAttach[];
 }
 
 export type BindLifecycle = "deleted_with_chat" | "kept_with_project" | "yours";
@@ -76,6 +87,10 @@ export interface VolumesApi {
   cutover(volume_id: string, copy_id: string, generation: number): Promise<SandboxReply<object>>;
   /** Refused by the backend when `identity` no longer matches. */
   remove(volume_id: string, identity: string, generation: number): Promise<SandboxReply<object>>;
+  /** Mounts the volume into another target of its own chat; absent = no Attach on this Ducky. */
+  attach?(volume_id: string, target: string, mode: "ro" | "rw", chat_id: string, path: string): Promise<SandboxReply<object>>;
+  /** Takes it off that target again; the data stays. */
+  detach?(volume_id: string, target: string, chat_id: string): Promise<SandboxReply<object>>;
 }
 
 const LIFECYCLE: Record<BindLifecycle, string> = {
@@ -110,6 +125,7 @@ export function deleteBlockers(v: VolumeInfo, online: boolean): string[] {
   if (!online) out.push("engine offline");
   if (v.latest_backup?.verified !== true) out.push("no verified backup");
   if (v.references?.length) out.push(`referenced by ${v.references.join(", ")}`);
+  if (v.attached_to?.length) out.push(`attached to ${v.attached_to.map((a) => a.target).join(", ")}: detach it first`);
   return out;
 }
 
@@ -217,6 +233,10 @@ function VolumeCard({ v, online, generation, api, pollMs, now, reload }: CardPro
   const [msg, setMsg] = useState("");
   const [target, setTarget] = useState(v.owner.project ?? "");
   const [typed, setTyped] = useState("");
+  const [attachTarget, setAttachTarget] = useState("");
+  const [attachMode, setAttachMode] = useState<"ro" | "rw">("ro");
+  const [attachPath, setAttachPath] = useState("");
+  const [busy, setBusy] = useState(false);
   const [confirmedFor, setConfirmedFor] = useState(v.identity);
   const alive = useRef(true);
   useEffect(() => () => void (alive.current = false), []);
@@ -294,6 +314,32 @@ function VolumeCard({ v, online, generation, api, pollMs, now, reload }: CardPro
     void reload();
   }
 
+  async function attach() {
+    if (!api.attach) return;
+    setBusy(true);
+    setMsg("");
+    const r = await api
+      .attach(v.id, attachTarget.trim(), attachMode, v.owner.conv_id ?? "", attachPath.trim())
+      .catch((e: unknown) => ({ ok: false as const, error: failed(e) }));
+    setBusy(false);
+    if (!r.ok) return setMsg(r.error);
+    setAttachTarget("");
+    setAttachPath("");
+    setMsg(`Attached to ${attachTarget.trim()} (${attachMode === "rw" ? "read-write" : "read-only"}).`);
+    void reload();
+  }
+
+  async function detach(target: string) {
+    if (!api.detach) return;
+    setBusy(true);
+    setMsg("");
+    const r = await api.detach(v.id, target, v.owner.conv_id ?? "").catch((e: unknown) => ({ ok: false as const, error: failed(e) }));
+    setBusy(false);
+    if (!r.ok) return setMsg(r.error);
+    setMsg(`Detached from ${target}. ${v.name} and its data stay.`);
+    void reload();
+  }
+
   async function remove() {
     const r = await api.remove(v.id, v.identity, generation).catch((e: unknown) => ({ ok: false as const, error: failed(e) }));
     setTyped("");
@@ -322,6 +368,25 @@ function VolumeCard({ v, online, generation, api, pollMs, now, reload }: CardPro
           {v.mounts.length === 0
             ? "Not mounted"
             : v.mounts.map((m) => `${m.name}${m.writing ? " (writing)" : ""}`).join(", ")}
+        </dd>
+        <dt>Attached to</dt>
+        <dd>
+          {!v.attached_to?.length ? (
+            "Nowhere else"
+          ) : (
+            <ul className={styles.binds}>
+              {v.attached_to.map((a) => (
+                <li key={a.target}>
+                  {a.target} at <code>{a.path}</code> ({a.mode === "rw" ? "read-write" : "read-only"}){" "}
+                  {api.detach && (
+                    <button type="button" disabled={busy || !online} onClick={() => void detach(a.target)} aria-label={`Detach from ${a.target}`}>
+                      Detach
+                    </button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
         </dd>
         <dt>Identity</dt>
         <dd>
@@ -360,6 +425,39 @@ function VolumeCard({ v, online, generation, api, pollMs, now, reload }: CardPro
         )}
       </div>
       {w.length > 0 && <p className={styles.warn}>Writing now: {w.join(", ")}. Stop them before backing up or switching.</p>}
+
+      {api.attach && !v.retained && (
+        <div className={styles.actions} aria-label={`Attach ${v.name}`}>
+          <label>
+            Attach to{" "}
+            <input
+              aria-label="Attach to"
+              placeholder="stack/service or container"
+              value={attachTarget}
+              onChange={(e) => setAttachTarget(e.target.value)}
+            />
+          </label>
+          <label>
+            Mode{" "}
+            <select aria-label="Attach mode" value={attachMode} onChange={(e) => setAttachMode(e.target.value as "ro" | "rw")}>
+              <option value="ro">Read-only</option>
+              <option value="rw">Read-write</option>
+            </select>
+          </label>
+          <label>
+            Path{" "}
+            <input
+              aria-label="Attach path"
+              placeholder={`/mnt/${v.owner.project ?? "project"}/${v.name}`}
+              value={attachPath}
+              onChange={(e) => setAttachPath(e.target.value)}
+            />
+          </label>
+          <button type="button" disabled={busy || !online || !attachTarget.trim()} onClick={() => void attach()}>
+            Attach
+          </button>
+        </div>
+      )}
 
       {job && (
         <div role="status" className={styles.job}>

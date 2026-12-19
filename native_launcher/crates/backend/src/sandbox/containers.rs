@@ -495,13 +495,28 @@ fn make(ctx: &Ctx, spec: &Spec, container: &str) -> Result<Spec, Problem> {
             volume_names.insert(d.name.clone(), ctx.volumes.mount(ctx.chat, ctx.project, &d.name, container, container, ctx.now)?);
         }
     }
-    let argv = create_args(&made, &service, &volume_names, container, ctx.chat, ctx.project, ctx.level);
+    let mut argv = create_args(&made, &service, &volume_names, container, ctx.chat, ctx.project, ctx.level);
+    // Volumes of the chat's stacks attached to this container (`volumes::attach`): every
+    // create reads them again, so a replace or a remount keeps them.
+    let at = argv.len() - 1 - made.command.as_ref().map_or(0, Vec::len);
+    argv.splice(at..at, attach_mounts(ctx.volumes, ctx.chat, &spec.name));
     let (code, output) = job(ctx, "create", argv, env, JOB_TIMEOUT)?;
     if code != 0 {
         unmount(ctx, &made, container);
         return Err(Problem::Refused(format!("{} was not created: {}", spec.name, output.trim())));
     }
     Ok(made)
+}
+
+/// `-v <engine>:<path>[:ro]` for each volume attached to the saved container `name`.
+pub fn attach_mounts(volumes: &Volumes, chat: &str, name: &str) -> Vec<String> {
+    let target = format!("container:{name}");
+    let mut out = Vec::new();
+    for (_, engine, how) in volumes.attachments(chat).into_iter().filter(|(t, _, _)| *t == target) {
+        let ro = if how.mode == super::volumes::Mode::Ro { ":ro" } else { "" };
+        out.extend(["-v".to_string(), format!("{engine}:{}{ro}", how.path)]);
+    }
+    out
 }
 
 fn unmount(ctx: &Ctx, spec: &Spec, container: &str) {
@@ -640,6 +655,18 @@ pub fn replace(ctx: &Ctx, new: &Spec) -> Result<Status, Problem> {
     if same(&rec.spec, new) {
         return Ok(inspect(ctx, &rec));
     }
+    recreate(ctx, rec, new)
+}
+
+/// The same definition in a new container, so its mounts match the volume index now (an
+/// attach or a detach): [`replace`]'s safe swap, the old container kept until the new one runs.
+pub fn remount(ctx: &Ctx, name: &str) -> Result<Status, Problem> {
+    let rec = record(ctx, name)?;
+    let spec = rec.spec.clone();
+    recreate(ctx, rec, &spec)
+}
+
+fn recreate(ctx: &Ctx, rec: Record, new: &Spec) -> Result<Status, Problem> {
     validate(new)?;
     run_image::ensure_ready(ctx.engine)?;
     let was_up = inspect(ctx, &rec).up();
@@ -722,6 +749,12 @@ fn live_volumes() -> Result<&'static Volumes, String> {
 /// Every chat owning a volume in the live index; none when it can't be opened.
 pub fn volume_owners() -> Vec<String> {
     live_volumes().map(Volumes::chats).unwrap_or_default()
+}
+
+/// The chat that owns the volume `engine` (its id) in the live index.
+pub fn volume_owner(engine: &str) -> Option<String> {
+    let vols = live_volumes().ok()?;
+    vols.chats().into_iter().find(|chat| vols.list(chat).iter().any(|v| v.engine == engine))
 }
 
 fn now_s() -> u64 {
@@ -1168,6 +1201,29 @@ mod tests {
         let rec = w.saved.get("chat-1", "web").unwrap();
         assert_eq!((rec.generation, rec.spec.memory_mb, rec.previous.unwrap().memory_mb), (2, 512, 256));
         assert!(p.engine.argvs().iter().any(|a| a[0] == "rm" && a[2] == "ducky-chat-1-web-1"));
+    }
+
+    #[test]
+    fn a_remount_puts_attached_volumes_on_a_new_container_and_a_detach_takes_them_off() {
+        use crate::sandbox::volumes::{Attach, Kind as VolKind, Mode};
+        let (w, p) = (world(), podman(EngineState::Ready, "", ""));
+        let c = ctx(&w, &p, CapsLevel::Total);
+        create(&c, &web()).unwrap();
+        start(&c, "web").unwrap();
+        let engine = w.volumes.declare("chat-1", "report", VolKind::Volume, &json!({"pages": null}), 1).unwrap()["pages"].clone();
+        w.volumes.attach("chat-1", "report/pages", "container:web", Attach { mode: Mode::Ro, path: "/mnt/report/pages".into() }, &[], 2).unwrap();
+        assert_eq!(remount(&c, "web"), Ok(Status::Running));
+        let argv = creates(&p).last().unwrap().clone();
+        let at = argv.iter().position(|a| *a == format!("{engine}:/mnt/report/pages:ro")).expect("mounted read-only");
+        assert_eq!(argv[at - 1], "-v");
+        assert!(at < argv.len() - 1, "before the image: {argv:?}");
+        let rec = w.saved.get("chat-1", "web").unwrap();
+        assert_eq!((rec.generation, rec.spec.memory_mb), (2, 256), "the same definition, a new container");
+        // Stop and start keep the container, so the mount stays; a detach and a remount drop it.
+        w.volumes.detach("chat-1", "report/pages", "container:web", 3).unwrap();
+        remount(&c, "web").unwrap();
+        assert!(!creates(&p).last().unwrap().iter().any(|a| a.starts_with(&engine)));
+        assert_eq!(attach_mounts(&w.volumes, "chat-1", "web"), Vec::<String>::new());
     }
 
     #[test]

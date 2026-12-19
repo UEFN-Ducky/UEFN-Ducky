@@ -123,6 +123,9 @@ describe("sandbox method list", () => {
 
   it("lists the mounted tab's methods with panel.rs's params", () => {
     expect(CONTRACT.sandbox_volume_remove).toEqual(["volume_id", "identity", "generation"]);
+    // New parameters bind after the chat: the tab calls by position.
+    expect(CONTRACT.sandbox_volume_attach).toEqual(["volume", "target", "mode='ro'", "chat_id=''", "path=''"]);
+    expect(CONTRACT.sandbox_volume_detach).toEqual(["volume", "target", "chat_id=''"]);
     for (const name of [
       "sandbox_vm_start", "sandbox_vm_stop", "sandbox_volumes", "sandbox_volume_cutover", "sandbox_volume_remove",
       "sandbox_delete_volumes", "sandbox_compose_apply", "sandbox_compose_services", "sandbox_service_publish",

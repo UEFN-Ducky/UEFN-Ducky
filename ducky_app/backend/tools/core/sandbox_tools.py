@@ -394,6 +394,27 @@ def sandbox_stack_logs(name: str, service: str = "", lines: int = 200, pretty: b
 
 
 @mcp.tool()
+def sandbox_volume_attach(volume: str, target: str, mode: str = "ro", path: str = "", pretty: bool = False) -> str:
+    """Mount one of this chat's named volumes into another of its stacks' services or a lone
+    container of this chat too; the target is recreated with it, and stop/start and stack
+    updates keep it. mode: ro (default) or rw; one writer at a time, readers beside it. path:
+    where it appears in the target (default /mnt/<project>/<volume>).
+    Refuses another chat's volume or target, and a second read-write writer: stop the writers first.
+    volume: <project>/<volume> or its id; target: <stack>/<service> or a container's name."""
+    return _change(f"Attach the volume {volume} to {target} ({mode or 'ro'})", path or "Default path.", "volume_attach", pretty,
+                   volume=volume, target=target, mode=mode, path=path)
+
+
+@mcp.tool()
+def sandbox_volume_detach(volume: str, target: str, pretty: bool = False) -> str:
+    """Take an attached volume off a target: the target is recreated without it, and the
+    volume and its data stay.
+    Refuses another chat's volume; never deletes data."""
+    return _change(f"Detach the volume {volume} from {target}", "Its data stays.", "volume_detach", pretty, volume=volume,
+                   target=target)
+
+
+@mcp.tool()
 def sandbox_image_build(context: str, tag: str, dockerfile: str = "", timeout_s: float = 1800, no_cache: bool = False,
                         pretty: bool = False) -> str:
     """Build an image from a folder in this chat's sandbox in Ducky's Linux VM, with no network

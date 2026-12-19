@@ -7056,6 +7056,68 @@
    "type": "object"
   }
  },
+ "sandbox_volume_attach": {
+  "description": "Mount one of this chat's named volumes into another of its stacks' services or a lone\ncontainer of this chat too; the target is recreated with it, and stop/start and stack\nupdates keep it. mode: ro (default) or rw; one writer at a time, readers beside it. path:\nwhere it appears in the target (default /mnt/<project>/<volume>).\nRefuses another chat's volume or target, and a second read-write writer: stop the writers first.\nvolume: <project>/<volume> or its id; target: <stack>/<service> or a container's name.",
+  "input": {
+   "properties": {
+    "mode": {
+     "default": "ro",
+     "title": "Mode",
+     "type": "string"
+    },
+    "path": {
+     "default": "",
+     "title": "Path",
+     "type": "string"
+    },
+    "pretty": {
+     "default": false,
+     "title": "Pretty",
+     "type": "boolean"
+    },
+    "target": {
+     "title": "Target",
+     "type": "string"
+    },
+    "volume": {
+     "title": "Volume",
+     "type": "string"
+    }
+   },
+   "required": [
+    "volume",
+    "target"
+   ],
+   "title": "sandbox_volume_attachArguments",
+   "type": "object"
+  }
+ },
+ "sandbox_volume_detach": {
+  "description": "Take an attached volume off a target: the target is recreated without it, and the\nvolume and its data stay.\nRefuses another chat's volume; never deletes data.",
+  "input": {
+   "properties": {
+    "pretty": {
+     "default": false,
+     "title": "Pretty",
+     "type": "boolean"
+    },
+    "target": {
+     "title": "Target",
+     "type": "string"
+    },
+    "volume": {
+     "title": "Volume",
+     "type": "string"
+    }
+   },
+   "required": [
+    "volume",
+    "target"
+   ],
+   "title": "sandbox_volume_detachArguments",
+   "type": "object"
+  }
+ },
  "sandbox_worktree": {
   "description": "A clean, detached git worktree of one of the person's projects at ``commit``, inside the\nsandbox: a build or test sees exactly that commit, never uncommitted work from other chats.\n``copy`` lists ignored files the build needs (relative paths, taken from the repo or from\n``copy_from``, another checkout of it). Removed when the sandbox is cleared. Asks first.\nCommit and rebase in the worktree; fetch and push from the project.",
   "input": {

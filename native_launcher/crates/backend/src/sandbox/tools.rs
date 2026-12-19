@@ -62,6 +62,8 @@ pub fn tools() -> HashMap<&'static str, Run> {
         sandbox_stack_up,
         sandbox_stack_down,
         sandbox_stack_logs,
+        sandbox_volume_attach,
+        sandbox_volume_detach,
         sandbox_k8s_start,
         sandbox_k8s,
         sandbox_k8s_load,
@@ -1005,6 +1007,11 @@ impl stacks::Images for StackImages {
 }
 
 pub(crate) fn stack_call(me: &agent_reads::Caller, sandbox: &std::path::Path, download: bool, f: impl FnOnce(&stacks::Ctx) -> Value) -> Value {
+    stack_call_with(me, sandbox, download, |ctx, _| f(ctx))
+}
+
+/// [`stack_call`], with the saved containers' context too (a volume attach recreates either).
+fn stack_call_with(me: &agent_reads::Caller, sandbox: &std::path::Path, download: bool, f: impl FnOnce(&stacks::Ctx, &super::containers::Ctx) -> Value) -> Value {
     let down = |why: String| agent_reads::failed(&why, "disconnected");
     let store = match stacks::production() {
         Ok(store) => store,
@@ -1034,7 +1041,7 @@ pub(crate) fn stack_call(me: &agent_reads::Caller, sandbox: &std::path::Path, do
             cap_mb,
             now_ms: agent_reads::now_ms(),
         };
-        f(&ctx)
+        f(&ctx, live)
     })
     .unwrap_or_else(down);
     // Every stack change (up, down, a project or service action) ends here: the rows and the
@@ -1078,6 +1085,124 @@ async fn sandbox_stack_up(args: Value, who: Value) -> Value {
 async fn sandbox_stack_down(args: Value, who: Value) -> Value {
     let what = format!("Take down the stack {}", arg_str(&args, "name"));
     stack_tool(args, who, Some(what), false, |ctx, a| stacks::stack_down(ctx, &arg_str(a, "name"))).await
+}
+
+// ── volume attach (`volumes::attach`): attach and detach are changes ──────────────────────────
+
+use super::volumes::attach::{self as volume_attach, Target};
+
+/// The chat's attach targets on the live engine: its stacks that are up (one service recreated
+/// through `stacks::reapply`) and its saved containers (`containers::remount`).
+struct LiveTargets<'a, 'b> {
+    stack: &'a stacks::Ctx<'b>,
+    live: &'a super::containers::Ctx<'b>,
+}
+
+impl volume_attach::Targets for LiveTargets<'_, '_> {
+    fn exists(&self, target: &Target) -> bool {
+        match target {
+            Target::Service { stack, service } => stacks::has_service(self.stack, stack, service),
+            Target::Container { name } => self.live.saved.get(&self.stack.me.chat, name).is_some(),
+        }
+    }
+
+    /// The backup's own writer check: running containers that mount the engine volume.
+    fn running(&self, engine: &str) -> Result<Vec<String>, String> {
+        let io = super::panel::podman_io().ok_or("the container engine is not running")?;
+        super::backup::VolumeIo::writers(&io, engine)
+    }
+
+    fn runs_as(&self, target: &Target, container: &str) -> bool {
+        match target {
+            Target::Service { stack, service } => {
+                let project = stacks::project_name(&self.stack.me.chat, stack);
+                container.starts_with(&format!("{project}-{service}-")) || container.starts_with(&format!("{project}_{service}_"))
+            }
+            Target::Container { name } => self.live.saved.get(&self.stack.me.chat, name).is_some_and(|rec| rec.container == container),
+        }
+    }
+
+    fn apply(&self, target: &Target) -> Result<(), String> {
+        match target {
+            Target::Service { stack, service } => stacks::reapply(self.stack, stack, service),
+            Target::Container { name } => {
+                let chat = self.stack.me.chat.as_str();
+                let rec = self.live.saved.get(chat, name).ok_or_else(|| format!("No saved container '{name}' in this chat."))?;
+                // Its data volumes are declared under the project it was made in.
+                let project = self.live.volumes.list(chat).into_iter().find(|v| v.mounts.contains(&rec.container)).map_or_else(|| chat.to_string(), |v| v.key.project);
+                let ctx = super::containers::Ctx { project: &project, ..*self.live };
+                super::containers::remount(&ctx, name).map(|_| ()).map_err(|problem| match problem {
+                    super::containers::Problem::Refused(why) => why,
+                    super::containers::Problem::Conflict { port, .. } => format!("port {port} is taken on this PC"),
+                })
+            }
+        }
+    }
+}
+
+/// One attach or detach for `me` (`volume`, `target`, and for an attach `mode` and `path`).
+/// Blocks: call from `spawn_blocking`.
+fn volume_change(me: &agent_reads::Caller, sandbox: &std::path::Path, attach: bool, args: &Value) -> Value {
+    let (volume, target) = (arg_str(args, "volume"), arg_str(args, "target"));
+    stack_call_with(me, sandbox, false, |ctx, live| {
+        let targets = LiveTargets { stack: ctx, live };
+        let now = ctx.now_ms / 1000;
+        if attach {
+            volume_attach::attach(ctx.volumes, &targets, &me.chat, &volume, &target, &arg_str(args, "mode"), &arg_str(args, "path"), now)
+        } else {
+            volume_attach::detach(ctx.volumes, &targets, &me.chat, &volume, &target, now)
+        }
+    })
+}
+
+async fn volume_tool(args: Value, who: Value, attach: bool) -> Value {
+    let me = match changer(&args, &who) {
+        Ok(me) => me,
+        Err(no) => return reply(&args, &no),
+    };
+    let sandbox = match super::paths::sandbox_dir(&me.chat, false) {
+        Ok(dir) => dir,
+        Err(why) => return refused(&args, why),
+    };
+    let (volume, target) = (arg_str(&args, "volume"), arg_str(&args, "target"));
+    let what = if attach {
+        let mode = if arg_str(&args, "mode").trim().is_empty() { "ro".to_string() } else { arg_str(&args, "mode") };
+        format!("Attach the volume {volume} to {target} ({mode})")
+    } else {
+        format!("Detach the volume {volume} from {target} (its data stays)")
+    };
+    let why = approved(&who, &what, &volume).await;
+    if !why.is_empty() {
+        return refused(&args, why);
+    }
+    let asked = args.clone();
+    let out = tokio::task::spawn_blocking(move || volume_change(&me, &sandbox, attach, &asked)).await;
+    reply(&args, &out.unwrap_or_else(|_| agent_reads::failed("The volume tool stopped unexpectedly.", "internal")))
+}
+
+/// `sandbox_volume_attach(volume, target, mode='ro', path='')`: one of this chat's named
+/// volumes into another stack's service or a lone container of this chat.
+async fn sandbox_volume_attach(args: Value, who: Value) -> Value {
+    volume_tool(args, who, true).await
+}
+
+/// `sandbox_volume_detach(volume, target)`: the target is recreated without it; data stays.
+async fn sandbox_volume_detach(args: Value, who: Value) -> Value {
+    volume_tool(args, who, false).await
+}
+
+/// The Volumes page's Attach / Detach for `chat` (`panel`'s `sandbox_volume_attach` /
+/// `sandbox_volume_detach`): the agent tools' own code and checks, without their Allow card
+/// (the person clicked it). Only `chat`'s own volumes and targets.
+pub(crate) async fn tab_volume_action(chat: &str, attach: bool, args: Value) -> Value {
+    let me = agent_reads::Caller { chat: chat.to_string(), project: chat.to_string() };
+    let sandbox = match super::paths::sandbox_dir(chat, false) {
+        Ok(dir) => dir,
+        Err(why) => return json!({"ok": false, "code": "invalid", "error": why}),
+    };
+    tokio::task::spawn_blocking(move || volume_change(&me, &sandbox, attach, &args))
+        .await
+        .unwrap_or_else(|_| json!({"ok": false, "code": "unknown", "error": "The volume action stopped unexpectedly."}))
 }
 
 // ── the chat's own kind cluster (`vm::cluster`): every call a change ──────────────────────────

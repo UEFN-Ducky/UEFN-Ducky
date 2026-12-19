@@ -8,8 +8,17 @@
 //! A restored copy ([`Volumes::register_restored`]) is retained data in the same index. A
 //! cutover ([`Volumes::cut_over`]) makes the declared volume resolve to the copy's engine
 //! volume and keeps the old engine volume as a retained rollback entry; nothing is deleted.
+//!
+//! An attach ([`Volumes::attach`]) records that another stack's service or a lone container
+//! of the SAME chat mounts the volume too, read-only or read-write; [`attach`] re-applies the
+//! record on every recreate. One writer at a time; detach never deletes data, and a volume
+//! attached elsewhere is not deleted until it is detached.
 
 #![allow(clippy::disallowed_methods)] // sync code only (no async fn here): async callers wrap it in spawn_blocking
+
+// ponytail: hung off this file so `sandbox/mod.rs` stays untouched; move to mod.rs when it next changes.
+#[path = "volume_attach.rs"]
+pub mod attach;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{BuildHasher, Hasher};
@@ -64,6 +73,48 @@ pub struct Volume {
     pub last_used: u64,
     pub size: Option<u64>,
     pub state: State,
+    /// Other targets of the owner's chat that mount it too: target id (`<stack>/<service>` or
+    /// `container:<name>`) -> how. Indexes written before attaches existed read empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub attached_to: BTreeMap<String, Attach>,
+}
+
+/// How an attached target mounts a volume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    Ro,
+    Rw,
+}
+
+impl Mode {
+    /// `ro` / `read-only` or `rw` / `read-write`; nothing given is read-only.
+    pub fn parse(text: &str) -> Result<Mode, String> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "" | "ro" | "read-only" | "readonly" => Ok(Mode::Ro),
+            "rw" | "read-write" | "readwrite" => Ok(Mode::Rw),
+            other => Err(format!("mode is 'ro' (read-only) or 'rw' (read-write), not {other:?}")),
+        }
+    }
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Mode::Ro => "ro",
+            Mode::Rw => "rw",
+        }
+    }
+}
+
+/// One attach: the mode and where in the target's containers the volume appears.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attach {
+    pub mode: Mode,
+    pub path: String,
+}
+
+/// An absolute path inside a container: not `/`, no `..`, no `:`.
+pub fn container_path_ok(path: &str) -> bool {
+    path.starts_with('/') && path != "/" && !path.contains(':') && !path.split('/').any(|part| part == "..")
 }
 
 /// A bind mount: plain sandbox files, gone when the sandbox folder is cleared.
@@ -304,6 +355,7 @@ impl Volumes {
             let v = ix.volumes.entry(engine.clone()).or_insert_with(|| Volume {
                 key: key.clone(), kind, engine: engine.clone(), generation: 1, revision: 1,
                 mounts: BTreeSet::new(), dependents: BTreeSet::new(), last_used: now, size: None, state: State::Attached,
+                attached_to: BTreeMap::new(),
             });
             if v.state == State::Retained {
                 v.state = State::Attached;
@@ -353,6 +405,111 @@ impl Volumes {
         }
     }
 
+    /// The asking chat's own volume by its id (engine name) or `<project>/<name>`. Another
+    /// chat's volume, a restored copy or a rollback volume answers exactly as an unknown one:
+    /// the answer never says whose it is.
+    fn resolve<'a>(ix: &'a Index, chat: &str, volume: &str) -> Result<&'a Volume, String> {
+        let volume = volume.trim();
+        // An id is echoed never: an engine name carries its owner's chat.
+        let unknown = || if volume.contains('/') { format!("No volume '{volume}' in this chat.") } else { "No volume with that id in this chat.".to_string() };
+        if chat.trim().is_empty() {
+            return Err("volume owner is unclear (no chat); access is blocked".into());
+        }
+        let by_id = ix.volumes.get(volume).filter(|v| v.key.chat == chat && !ix.links.contains_key(volume));
+        if let Some(v) = by_id {
+            return Ok(v);
+        }
+        let (project, name) = volume.split_once('/').ok_or_else(unknown)?;
+        if !PART.is_match(project) || !PART.is_match(name) {
+            return Err(unknown());
+        }
+        Self::find(ix, chat, project, name).map_err(|_| unknown())
+    }
+
+    /// The asking chat's own volume (see [`Self::resolve`]).
+    pub fn own(&self, chat: &str, volume: &str) -> Result<Volume, String> {
+        Self::resolve(&self.lock(), chat, volume).cloned()
+    }
+
+    /// Record that `target` (a target id of the same chat) mounts the chat's `volume`.
+    /// `writers` are the running containers that mount it now, readers and the target itself
+    /// already left out by the caller ([`attach::attach`]). A read-write attach is refused
+    /// while another target is attached read-write or anything else writes; a read-only one
+    /// is always allowed. The same attach again changes nothing. Answers the volume as saved.
+    pub fn attach(&self, chat: &str, volume: &str, target: &str, how: Attach, writers: &[String], now: u64) -> Result<Volume, String> {
+        if target.trim().is_empty() {
+            return Err("attach needs a target: <stack>/<service> or a container of this chat".into());
+        }
+        if !container_path_ok(&how.path) {
+            return Err(format!("path must be an absolute path in the container (not /, no .. or :): {}", how.path));
+        }
+        let mut ix = self.lock();
+        let v = Self::resolve(&ix, chat, volume)?;
+        if v.attached_to.get(target) == Some(&how) {
+            return Ok(v.clone());
+        }
+        if how.mode == Mode::Rw {
+            let mut others: Vec<String> = v.attached_to.iter().filter(|(t, a)| t.as_str() != target && a.mode == Mode::Rw).map(|(t, _)| t.clone()).collect();
+            others.extend(writers.iter().cloned());
+            if !others.is_empty() {
+                return Err(format!(
+                    "{}/{} already has a writer ({}); stop the writers first, or attach it read-only (mode='ro')",
+                    v.key.project, v.key.name, others.join(", ")
+                ));
+            }
+        }
+        let engine = v.engine.clone();
+        let v = ix.volumes.get_mut(&engine).expect("resolved");
+        v.attached_to.insert(target.to_string(), how);
+        v.revision += 1;
+        v.last_used = now;
+        let out = v.clone();
+        self.save(&ix)?;
+        Ok(out)
+    }
+
+    /// `target` no longer mounts the chat's `volume`: only the record goes, never data.
+    /// Answers the volume and the attach it had (`None`: it was not attached there).
+    pub fn detach(&self, chat: &str, volume: &str, target: &str, now: u64) -> Result<(Volume, Option<Attach>), String> {
+        let mut ix = self.lock();
+        let engine = Self::resolve(&ix, chat, volume)?.engine.clone();
+        let v = ix.volumes.get_mut(&engine).expect("resolved");
+        let had = v.attached_to.remove(target.trim());
+        if had.is_none() {
+            return Ok((v.clone(), None));
+        }
+        v.revision += 1;
+        v.last_used = now;
+        let out = v.clone();
+        self.save(&ix)?;
+        Ok((out, had))
+    }
+
+    /// Put an attach record back exactly (`None` removes it), with no checks: undoes an
+    /// [`Self::attach`] or [`Self::detach`] whose engine step failed.
+    pub fn restore_attach(&self, engine: &str, target: &str, how: Option<Attach>) -> Result<(), String> {
+        let mut ix = self.lock();
+        let Some(v) = ix.volumes.get_mut(engine) else { return Ok(()) };
+        match how {
+            Some(how) => v.attached_to.insert(target.to_string(), how),
+            None => v.attached_to.remove(target),
+        };
+        v.revision += 1;
+        self.save(&ix)
+    }
+
+    /// Every attach of `chat`'s volumes: (target id, engine volume, attach).
+    pub fn attachments(&self, chat: &str) -> Vec<(String, String, Attach)> {
+        let ix = self.lock();
+        let mut out = Vec::new();
+        for v in ix.volumes.values().filter(|v| v.key.chat == chat) {
+            for (target, how) in &v.attached_to {
+                out.push((target.clone(), v.engine.clone(), how.clone()));
+            }
+        }
+        out
+    }
+
     /// Why `engine` is kept, when it is a restored copy or a rollback volume.
     pub fn link(&self, engine: &str) -> Option<Link> {
         self.lock().links.get(engine).cloned()
@@ -382,6 +539,7 @@ impl Volumes {
         let copy = Volume {
             key, kind: src.kind, engine: copy_engine.into(), generation: 1, revision: 1,
             mounts: BTreeSet::new(), dependents: BTreeSet::new(), last_used: now, size: None, state: State::Retained,
+            attached_to: BTreeMap::new(),
         };
         ix.volumes.insert(copy_engine.into(), copy);
         ix.links.insert(copy_engine.into(), link);
@@ -411,6 +569,9 @@ impl Volumes {
         }
         if !cur.mounts.is_empty() || !cur.dependents.is_empty() {
             return Err(format!("{} is in use by {:?}; stop it first", cur.key.name, cur.mounts.iter().chain(&cur.dependents).collect::<Vec<_>>()));
+        }
+        if !cur.attached_to.is_empty() {
+            return Err(format!("{} is attached to {}; detach it first", cur.key.name, cur.attached_to.keys().cloned().collect::<Vec<_>>().join(", ")));
         }
         let (Some(copy), Some(link)) = (view.volumes.get(copy_id), view.links.get(copy_id)) else {
             return Err(format!("{copy_id} is not a registered restored copy"));
@@ -531,6 +692,8 @@ impl Volumes {
         for v in ix.volumes.values_mut().filter(|v| v.key.chat == chat) {
             v.mounts.clear();
             v.dependents.clear();
+            // The chat's stacks and containers are gone: so are their attaches (the data stays).
+            v.attached_to.clear();
             if v.state != State::Retained {
                 v.state = State::Retained;
                 v.revision += 1;
@@ -571,6 +734,9 @@ impl Volumes {
         if !v.mounts.is_empty() || !v.dependents.is_empty() {
             return Err(format!("{project}/{name} is in use by {:?}; stop it first", v.mounts.iter().chain(&v.dependents).collect::<Vec<_>>()));
         }
+        if !v.attached_to.is_empty() {
+            return Err(format!("{project}/{name} is attached to {}; detach it first", v.attached_to.keys().cloned().collect::<Vec<_>>().join(", ")));
+        }
         let pending = Pending { chat: chat.into(), engine: v.engine.clone(), generation: v.generation, revision: v.revision, expires: now + CONFIRM_SECS };
         let confirmation = Confirmation { token: String::new(), engine: v.engine.clone(), scope: scope(v), expires: pending.expires };
         let mut tok = token(now, ix.pending.len());
@@ -606,6 +772,9 @@ impl Volumes {
         }
         if !v.mounts.is_empty() || !v.dependents.is_empty() {
             return Err("the volume is in use; stop it first".into());
+        }
+        if !v.attached_to.is_empty() {
+            return Err("the volume is attached elsewhere; detach it first".into());
         }
         if !engine.available() {
             return Err("the container engine is not running; nothing was deleted".into());
@@ -928,6 +1097,101 @@ mod tests {
         // An index written before cutovers existed still opens.
         std::fs::write(&path, r#"{"volumes": {}, "binds": []}"#).unwrap();
         assert!(Volumes::open(&path).unwrap().list(CHAT).is_empty());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    fn how(mode: Mode) -> Attach {
+        Attach { mode, path: "/mnt/shop/db".into() }
+    }
+
+    #[test]
+    fn one_writer_and_any_readers_attach_and_detach_keeps_data() {
+        let (vols, fake) = (Volumes::in_memory(), Fake::new());
+        let engine = shop(&vols, &fake);
+        // By id or by <project>/<name>.
+        vols.attach(CHAT, &engine, "blog/api", how(Mode::Rw), &[], 2).unwrap();
+        let again = vols.attach(CHAT, "shop/db", "blog/api", how(Mode::Rw), &[], 3).unwrap();
+        assert_eq!(again.attached_to.len(), 1, "the same attach again changes nothing");
+        let second = vols.attach(CHAT, "shop/db", "container:tool", how(Mode::Rw), &[], 4).unwrap_err();
+        assert!(second.contains("stop the writers first") && second.contains("blog/api"), "{second}");
+        vols.attach(CHAT, "shop/db", "container:tool", how(Mode::Ro), &[], 5).unwrap();
+        // A running writer the caller saw (the owner's own stack) blocks a read-write attach too.
+        let running = vols.attach(CHAT, "shop/db", "report/web", how(Mode::Rw), &["shop-db-1".into()], 6).unwrap_err();
+        assert!(running.contains("shop-db-1"), "{running}");
+        let (v, had) = vols.detach(CHAT, "shop/db", "blog/api", 7).unwrap();
+        assert_eq!(had.map(|a| a.mode), Some(Mode::Rw));
+        assert_eq!(v.attached_to.keys().collect::<Vec<_>>(), ["container:tool"]);
+        assert_eq!(vols.detach(CHAT, "shop/db", "blog/api", 8).unwrap().1, None, "detaching twice is a no-op");
+        vols.attach(CHAT, "shop/db", "report/web", how(Mode::Rw), &[], 9).unwrap();
+        assert_eq!(fake.get(&engine).as_deref(), Some("orders:1,2,3"));
+        let mut listed: Vec<String> = vols.attachments(CHAT).into_iter().map(|(t, e, a)| format!("{t} {e} {}", a.mode.word())).collect();
+        listed.sort();
+        assert_eq!(listed, [format!("container:tool {engine} ro"), format!("report/web {engine} rw")]);
+    }
+
+    #[test]
+    fn another_chats_volume_reads_as_unknown_and_bad_input_is_refused() {
+        let (vols, fake) = (Volumes::in_memory(), Fake::new());
+        let engine = shop(&vols, &fake);
+        for (volume, said) in [(engine.as_str(), "No volume with that id in this chat.".to_string()), ("shop/db", "No volume 'shop/db' in this chat.".to_string())] {
+            let error = vols.attach("chat-2", volume, "blog/api", how(Mode::Ro), &[], 2).unwrap_err();
+            assert_eq!(error, said);
+            assert!(!error.contains(CHAT) && !error.contains("chat-1"), "the owner is never named: {error}");
+            assert_eq!(vols.detach("chat-2", volume, "blog/api", 2).unwrap_err(), said);
+        }
+        assert!(vols.attach(CHAT, "shop/nope", "blog/api", how(Mode::Ro), &[], 2).unwrap_err().contains("No volume"));
+        assert!(vols.attach(CHAT, "../x", "blog/api", how(Mode::Ro), &[], 2).unwrap_err().contains("No volume"));
+        assert!(vols.attach("", "shop/db", "blog/api", how(Mode::Ro), &[], 2).unwrap_err().contains("unclear"));
+        assert!(vols.attach(CHAT, "shop/db", "", how(Mode::Ro), &[], 2).unwrap_err().contains("target"));
+        for path in ["relative", "/", "/a/../b", "/a:b"] {
+            let bad = Attach { mode: Mode::Ro, path: path.into() };
+            assert!(vols.attach(CHAT, "shop/db", "blog/api", bad, &[], 2).unwrap_err().contains("path"), "{path}");
+        }
+        // A restored copy is kept data, not something to mount elsewhere.
+        fake.put("r-1", "orders:1");
+        vols.register_restored("r-1", &engine, CHAT, "shop", 1, 2).unwrap();
+        assert!(vols.attach(CHAT, "r-1", "blog/api", how(Mode::Ro), &[], 3).unwrap_err().contains("No volume"));
+        assert!(vols.attachments(CHAT).is_empty());
+        assert_eq!(Mode::parse("").unwrap(), Mode::Ro);
+        assert_eq!(Mode::parse("read-write").unwrap(), Mode::Rw);
+        assert!(Mode::parse("wx").is_err());
+    }
+
+    #[test]
+    fn an_attached_volume_is_not_deleted_or_switched_and_clear_drops_attaches() {
+        let (vols, fake) = (Volumes::in_memory(), Fake::new());
+        let engine = shop_with_copy(&vols, &fake);
+        vols.attach(CHAT, "shop/db", "blog/api", how(Mode::Ro), &[], 3).unwrap();
+        let refused = vols.request_delete(Actor::LocalPerson, CHAT, "shop", "db", 4).unwrap_err();
+        assert!(refused.contains("detach it first") && refused.contains("blog/api"), "{refused}");
+        assert!(vols.cut_over(&engine, "r-17", 1).unwrap_err().contains("detach it first"));
+        // A confirmation asked before the attach is stale after it.
+        vols.detach(CHAT, "shop/db", "blog/api", 5).unwrap();
+        let c = vols.request_delete(Actor::LocalPerson, CHAT, "shop", "db", 6).unwrap();
+        vols.attach(CHAT, "shop/db", "blog/api", how(Mode::Ro), &[], 7).unwrap();
+        assert!(vols.confirm_delete(Actor::LocalPerson, CHAT, &c.token, &fake, 8).is_err());
+        assert_eq!(fake.get(&engine).as_deref(), Some("orders:1,2,3"));
+        // Undo puts the record back exactly.
+        vols.restore_attach(&engine, "blog/api", None).unwrap();
+        assert!(vols.attachments(CHAT).is_empty());
+        vols.restore_attach(&engine, "blog/api", Some(how(Mode::Ro))).unwrap();
+        vols.clear(CHAT, 9).unwrap();
+        assert!(vols.attachments(CHAT).is_empty(), "a clear takes the chat's targets, so their attaches go");
+        assert_eq!(fake.get(&engine).as_deref(), Some("orders:1,2,3"));
+    }
+
+    #[test]
+    fn attaches_survive_reopening_the_index() {
+        let path = std::env::temp_dir().join(format!("ducky-volumes-attach-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let vols = Volumes::open(&path).unwrap();
+            vols.declare(CHAT, "shop", Kind::Volume, &db(), 1).unwrap();
+            vols.attach(CHAT, "shop/db", "blog/api", how(Mode::Rw), &[], 2).unwrap();
+        }
+        let vols = Volumes::open(&path).unwrap();
+        assert_eq!(vols.own(CHAT, "shop/db").unwrap().attached_to["blog/api"], how(Mode::Rw));
+        assert!(vols.attach(CHAT, "shop/db", "report/web", how(Mode::Rw), &[], 3).is_err(), "the writer is still recorded");
         std::fs::remove_file(&path).unwrap();
     }
 }

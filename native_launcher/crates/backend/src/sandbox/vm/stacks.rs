@@ -470,6 +470,43 @@ fn attach_volumes(model: &mut Value, chat: &str, stack: &str) {
     }
 }
 
+/// The compose key an attached volume is named by in a checked copy.
+const ATTACH_KEY: &str = "ducky-attach-";
+
+/// The chat's attaches to `stack`'s services: (service, engine volume, attach).
+pub fn stack_attachments(vols: &Volumes, chat: &str, stack: &str) -> Vec<(String, String, volumes::Attach)> {
+    let prefix = format!("{stack}/");
+    vols.attachments(chat).into_iter().filter_map(|(target, engine, how)| target.strip_prefix(&prefix).map(|service| (service.to_string(), engine, how))).collect()
+}
+
+/// The checked copy with exactly `attached` as extra mounts: earlier attach entries go, each
+/// attach becomes an `external` engine volume mounted into its service (read-only when it is).
+/// A service the model doesn't have is skipped.
+pub fn with_attachments(model: &mut Value, attached: &[(String, String, volumes::Attach)]) {
+    if let Some(defs) = model.get_mut("volumes").and_then(Value::as_object_mut) {
+        defs.retain(|key, _| !key.starts_with(ATTACH_KEY));
+    }
+    for service in model.get_mut("services").and_then(Value::as_object_mut).into_iter().flat_map(|s| s.values_mut()) {
+        if let Some(list) = service.get_mut("volumes").and_then(Value::as_array_mut) {
+            list.retain(|v| !v["source"].as_str().is_some_and(|s| s.starts_with(ATTACH_KEY)));
+        }
+    }
+    for (service, engine, how) in attached {
+        let Some(def) = model.get_mut("services").and_then(|s| s.get_mut(service.as_str())) else { continue };
+        let key = format!("{ATTACH_KEY}{}", &hex(&Sha256::digest(engine.as_bytes()))[..12]);
+        if !def["volumes"].is_array() {
+            def["volumes"] = json!([]);
+        }
+        if let Some(list) = def["volumes"].as_array_mut() {
+            list.push(json!({"type": "volume", "source": key, "target": how.path, "read_only": how.mode == volumes::Mode::Ro}));
+        }
+        if !model["volumes"].is_object() {
+            model["volumes"] = json!({});
+        }
+        model["volumes"][&key] = json!({"external": true, "name": engine});
+    }
+}
+
 /// The networks this sandbox joined (S7.7), external in the model and on every service.
 fn attach_networks(model: &mut Value, joined: &[String]) {
     if joined.is_empty() {
@@ -638,6 +675,8 @@ fn check(ctx: &Ctx, file: &str, name: &str, project: &str) -> Value {
     };
     let decls = volume_decls(&checked);
     attach_volumes(&mut checked, &ctx.me.chat, name);
+    // Volumes of the chat's other stacks attached to this one's services: kept across updates.
+    with_attachments(&mut checked, &stack_attachments(ctx.volumes, &ctx.me.chat, name));
     attach_networks(&mut checked, &joined);
     attach_owner(&mut checked, &ctx.me.chat);
     // S6.14b: at `watched` the engine refuses a capped container (S1.10); the watchdog holds them.
@@ -710,6 +749,27 @@ fn apply(ctx: &Ctx, name: &str, project: &str, revision: &str) -> Value {
     }
     let services = ps(ctx.runner, project).unwrap_or_default();
     json!({"ok": true, "stack": name, "revision": revision.trim(), "services": services, "watched_limits": pending.watched})
+}
+
+/// Whether this chat's stack `stack` is up with a service `service`.
+pub fn has_service(ctx: &Ctx, stack: &str, service: &str) -> bool {
+    ctx.stacks.get(&ctx.me.chat, stack).is_some_and(|s| s.services.iter().any(|x| x == service))
+}
+
+/// After an attach or detach: the stack's checked copy with the chat's attaches now, stored
+/// as a new checked copy, and only `service` recreated from it (`up --no-deps`), so the
+/// other services keep running. The ledger then points at the new copy: a later start, stop
+/// or `sandbox_stack_up` keeps the mounts.
+pub fn reapply(ctx: &Ctx, stack: &str, service: &str) -> Result<(), String> {
+    let me = ctx.me;
+    let up = ctx.stacks.get(&me.chat, stack).ok_or_else(|| format!("No stack '{stack}' in this chat."))?;
+    let mut model: Value = serde_json::from_str(&ctx.stacks.read_checked(&up.digest)?).map_err(|error| error.to_string())?;
+    with_attachments(&mut model, &stack_attachments(ctx.volumes, &me.chat, stack));
+    let digest = ctx.stacks.store_checked(&model)?;
+    let checked = ctx.stacks.read_checked(&digest)?;
+    let args: Vec<String> = ["-p", up.project.as_str(), "-f", "-", "up", "-d", "--no-build", "--pull", "never", "--no-deps", service].map(str::to_string).to_vec();
+    ctx.runner.compose(&args, Some(checked.as_bytes()), UP_SECONDS).map_err(|why| format!("docker-compose up failed: {why}"))?;
+    ctx.stacks.record_up(Stack { digest, ..up })
 }
 
 fn ps(runner: &dyn Runner, project: &str) -> Result<Vec<Value>, String> {
@@ -1933,5 +1993,48 @@ mod tests {
             assert!(catalog.contains(tool), "{tool} in the skill catalog");
         }
         assert!(policy.contains("sandbox_stack_up"), "the walls point agents at stacks");
+    }
+
+    /// The last `up` compose ran: its arguments and the model it read.
+    fn last_up(r: &FakeRunner) -> (Vec<String>, Value) {
+        let calls = r.calls();
+        let (args, stdin) = calls.iter().rev().find(|(args, _)| args.contains(&"up".to_string())).unwrap().clone();
+        (args, serde_json::from_slice(stdin.as_ref().unwrap()).unwrap())
+    }
+
+    #[test]
+    fn an_attach_recreates_only_its_service_and_outlives_an_update() {
+        let w = world("attach");
+        let r = runner();
+        assert_eq!(up(&w, &r)["ok"], true);
+        let before = w.stacks.get(CHAT, "shop").unwrap().digest;
+        // Another stack's volume, attached read-only to shop's api.
+        let engine = w.volumes.declare(CHAT, "report", volumes::Kind::Volume, &json!({"pages": null}), 1).unwrap()["pages"].clone();
+        let ro = volumes::Attach { mode: volumes::Mode::Ro, path: "/mnt/report/pages".into() };
+        w.volumes.attach(CHAT, "report/pages", "shop/api", ro, &[], 2).unwrap();
+        assert!(has_service(&ctx(&w, &r, CapsLevel::Total), "shop", "api"));
+        assert!(!has_service(&ctx(&w, &r, CapsLevel::Total), "shop", "nope"));
+        reapply(&ctx(&w, &r, CapsLevel::Total), "shop", "api").unwrap();
+        let (args, ran) = last_up(&r);
+        assert!(args.ends_with(&["--no-deps".to_string(), "api".to_string()]), "only api is recreated: {args:?}");
+        assert!(!args.contains(&"--remove-orphans".to_string()));
+        let mount = ran["services"]["api"]["volumes"].as_array().unwrap().iter().find(|v| v["target"] == "/mnt/report/pages").cloned().expect("api mounts it");
+        assert_eq!(mount["read_only"], true);
+        let key = mount["source"].as_str().unwrap().to_string();
+        assert_eq!(ran["volumes"][&key], json!({"external": true, "name": engine}));
+        assert_eq!(ran["volumes"]["data"]["name"], volumes::engine_name(&VolumeKey { chat: CHAT.into(), project: "shop".into(), name: "data".into() }), "its own volume stays");
+        assert!(!ran["services"]["web"].to_string().contains("/mnt/report/pages"), "web is untouched");
+        let after = w.stacks.get(CHAT, "shop").unwrap().digest;
+        assert_ne!(before, after, "the ledger points at the new checked copy (a later start keeps it)");
+        // An update through sandbox_stack_up keeps the attach.
+        assert_eq!(up(&w, &r)["ok"], true);
+        let (_, ran) = last_up(&r);
+        assert!(ran["services"]["api"]["volumes"].as_array().unwrap().iter().any(|v| v["target"] == "/mnt/report/pages"), "{ran}");
+        // Detached: the next recreate has no attach entries left.
+        w.volumes.detach(CHAT, "report/pages", "shop/api", 3).unwrap();
+        reapply(&ctx(&w, &r, CapsLevel::Total), "shop", "api").unwrap();
+        let (_, ran) = last_up(&r);
+        assert!(!ran.to_string().contains(ATTACH_KEY), "{ran}");
+        assert!(reapply(&ctx(&w, &r, CapsLevel::Total), "nope", "api").unwrap_err().contains("No stack"));
     }
 }

@@ -105,6 +105,8 @@ TOOL_DEFAULTS = {
     "sandbox_stack_up": (600, 12_000),
     "sandbox_stack_down": (300, 8_000),
     "sandbox_stack_logs": (60, 20_000),
+    "sandbox_volume_attach": (600, 8_000),
+    "sandbox_volume_detach": (600, 8_000),
     "sandbox_image_build": (1800, 12_000),
     "sandbox_kube_apply": (600, 12_000),
     "sandbox_kube_delete": (300, 8_000),

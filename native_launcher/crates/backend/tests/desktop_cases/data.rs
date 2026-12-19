@@ -100,8 +100,14 @@ pub trait Store: Send {
     fn plant_stale(&mut self, store: &str) -> R<()>;
     /// What the app does at start: removes this run's own leftovers.
     fn recover(&mut self) -> R<()>;
+    /// Mounts `store`'s volume into the target `who` (another stack of the chat): read-only when
+    /// `who` starts with `reader`, read-write otherwise.
     fn attach(&mut self, store: &str, who: &str) -> R<()>;
     fn detach(&mut self, store: &str, who: &str) -> R<()>;
+    /// The rows hash the target `who` reads through its attach of `store`.
+    fn read_attached(&self, store: &str, who: &str) -> R<String>;
+    /// Stops and starts the target `who`'s container.
+    fn restart_target(&mut self, who: &str) -> R<()>;
     /// The confirmation that deletes `store` now; any change makes it stale.
     fn confirm(&self, store: &str) -> R<String>;
     fn delete(&mut self, store: &str, confirm: &str) -> R<()>;
@@ -272,9 +278,33 @@ fn concurrent_attach(s: &mut dyn Store, n: &mut Notes) -> R<()> {
     let h = seeded(s, n)?;
     s.attach(MAIN, "writer-a")?;
     check(s.attach(MAIN, "writer-b").is_err(), "two writers attached to one store")?;
+    s.attach(MAIN, "reader-c").map_err(|e| format!("a reader beside one writer was refused: {e}"))?;
+    s.detach(MAIN, "reader-c")?;
     s.detach(MAIN, "writer-a")?;
     s.attach(MAIN, "writer-b")?;
     s.detach(MAIN, "writer-b")?;
+    intact(s, MAIN, &h)?;
+    after(s, n, MAIN)
+}
+
+/// Another stack of the chat reads the first one's rows through a read-only attach.
+fn attach_reads(s: &mut dyn Store, n: &mut Notes) -> R<()> {
+    let h = seeded(s, n)?;
+    s.attach(MAIN, "reader-peer")?;
+    check(s.read_attached(MAIN, "reader-peer")? == h, "the second stack doesn't read the first one's rows through the attach")?;
+    s.detach(MAIN, "reader-peer")?;
+    intact(s, MAIN, &h)?;
+    after(s, n, MAIN)
+}
+
+/// The attach outlives a stop and start of its target.
+fn attach_survives(s: &mut dyn Store, n: &mut Notes) -> R<()> {
+    let h = seeded(s, n)?;
+    s.attach(MAIN, "reader-peer")?;
+    check(s.read_attached(MAIN, "reader-peer")? == h, "the target doesn't read the attached rows")?;
+    s.restart_target("reader-peer")?;
+    check(s.read_attached(MAIN, "reader-peer").is_ok_and(|x| x == h), "a stop and start of the target dropped the attach")?;
+    s.detach(MAIN, "reader-peer")?;
     intact(s, MAIN, &h)?;
     after(s, n, MAIN)
 }
@@ -377,6 +407,8 @@ pub enum Bug {
     PreviewDeletes,
     UninstallDropsBackups,
     DeleteAll,
+    AttachSeesNothing,
+    RestartDropsAttach,
 }
 
 struct Backup {
@@ -393,7 +425,10 @@ pub struct Model {
     bug: Option<Bug>,
     gen: u64,
     active: String,
+    /// Store -> its one read-write attach.
     attached: BTreeMap<String, String>,
+    /// Every attach, readers too: target -> store.
+    mounts: BTreeMap<String, String>,
     backups: Vec<Backup>,
     /// Backups made so far: each one's id.
     made: u64,
@@ -407,7 +442,7 @@ impl Model {
         let run = Run::new();
         std::fs::create_dir_all(run.root.join("stores")).unwrap();
         std::fs::create_dir_all(run.root.join("backups")).unwrap();
-        Model { run, bug, gen: 0, active: MAIN.into(), attached: BTreeMap::new(), backups: vec![], made: 0 }
+        Model { run, bug, gen: 0, active: MAIN.into(), attached: BTreeMap::new(), mounts: BTreeMap::new(), backups: vec![], made: 0 }
     }
 
     fn bug(&self, b: Bug) -> bool {
@@ -493,6 +528,7 @@ impl Store for Model {
             Life::Remove => self.bug(Bug::RemoveDropsVolume),
             Life::Clear => {
                 self.attached.clear();
+                self.mounts.clear();
                 self.bug(Bug::ClearDropsVolume)
             }
         };
@@ -593,18 +629,43 @@ impl Store for Model {
     }
 
     fn attach(&mut self, store: &str, who: &str) -> R<()> {
-        if let Some(other) = self.attached.get(store).filter(|o| *o != who) {
-            if !self.bug(Bug::SharedAttach) {
-                return Err(format!("{store} is attached to {other}"));
+        self.rows(store)?;
+        if !who.starts_with("reader") {
+            if let Some(other) = self.attached.get(store).filter(|o| *o != who) {
+                if !self.bug(Bug::SharedAttach) {
+                    return Err(format!("{store} is attached to {other}"));
+                }
             }
+            self.attached.insert(store.into(), who.into());
         }
-        self.attached.insert(store.into(), who.into());
+        self.mounts.insert(who.into(), store.into());
         Ok(())
     }
 
     fn detach(&mut self, store: &str, who: &str) -> R<()> {
         if self.attached.get(store).is_some_and(|w| w == who) {
             self.attached.remove(store);
+        }
+        if self.mounts.get(who).is_some_and(|s| s == store) {
+            self.mounts.remove(who);
+        }
+        Ok(())
+    }
+
+    fn read_attached(&self, store: &str, who: &str) -> R<String> {
+        if self.mounts.get(who).is_none_or(|s| s != store) {
+            return Err(format!("{who} has no attach of {store}"));
+        }
+        if self.bug(Bug::AttachSeesNothing) {
+            return Ok(data_hash(&[]));
+        }
+        self.hash(store)
+    }
+
+    fn restart_target(&mut self, who: &str) -> R<()> {
+        if self.bug(Bug::RestartDropsAttach) {
+            self.mounts.remove(who);
+            self.attached.retain(|_, w| w != who);
         }
         Ok(())
     }
@@ -621,7 +682,7 @@ impl Store for Model {
         if store == self.active {
             return Err(format!("{store} is the active store"));
         }
-        if let Some(who) = self.attached.get(store) {
+        if let Some(who) = self.attached.get(store).or_else(|| self.mounts.iter().find(|(_, s)| *s == store).map(|(w, _)| w)) {
             return Err(format!("{store} is attached to {who}"));
         }
         if !self.dir(store).exists() {
@@ -684,6 +745,7 @@ impl Store for Model {
         }
         self.backups.retain(|b| !drop_all && b.protected);
         self.attached.clear();
+        self.mounts.clear();
         Ok(())
     }
 }
@@ -710,10 +772,8 @@ pub enum Call {
 /// Every [`Store`] method (keep in step with the trait).
 pub const STORE_METHODS: &[&str] = &[
     "insert", "checkpoint", "read", "hash", "stores", "life", "backup", "backups", "corrupt", "restore", "migrate", "plant_stale", "recover", "attach",
-    "detach", "confirm", "delete", "plant_foreign", "foreign_intact", "prune", "cleanup_preview", "uninstall",
+    "detach", "read_attached", "restart_target", "confirm", "delete", "plant_foreign", "foreign_intact", "prune", "cleanup_preview", "uninstall",
 ];
-
-const NO_ATTACH: &str = "a second writer on a named volume: no agent tool or panel method attaches one on main";
 
 /// The one product call behind each [`Store`] method (`life` per [`Life`] step).
 pub const PRODUCT_CALLS: &[(&str, Call)] = &[
@@ -733,8 +793,10 @@ pub const PRODUCT_CALLS: &[(&str, Call)] = &[
     ("migrate", Call::Missing("engine migration (S6.15): project_lifecycle::migrate has no agent tool or panel method on main")),
     ("plant_stale", Call::Missing("a half-done migration (S6.15): main publishes no leftover format to plant")),
     ("recover", Call::Panel("sandbox_recover")),
-    ("attach", Call::Missing(NO_ATTACH)),
-    ("detach", Call::Missing(NO_ATTACH)),
+    ("attach", Call::Tool("sandbox_volume_attach")),
+    ("detach", Call::Tool("sandbox_volume_detach")),
+    ("read_attached", Call::App("GET /api/ready on the target's stack, its db reading the attached volume")),
+    ("restart_target", Call::Panel("sandbox_service_action")),
     ("confirm", Call::Panel("sandbox_volumes")),
     ("delete", Call::Panel("sandbox_volume_remove")),
     ("plant_foreign", Call::Tool("sandbox_stack_up")),
@@ -1100,7 +1162,14 @@ pub struct Live {
     seen: std::cell::RefCell<BTreeMap<String, String>>,
     /// The VM was removed: the next restore sets it up again first, as a person's next click does.
     removed: bool,
+    /// Each attach target's own stack (`who` -> an unseeded fixture stack): its `db` gets the attach.
+    peers: BTreeMap<String, Stack>,
+    /// The read-write attaches now: while any is there the store's own `db` (its writer) is stopped.
+    writing: std::collections::BTreeSet<String>,
 }
+
+/// Where an attached store appears in the target's `db`.
+const ATTACH_PATH: &str = "/mnt/attached";
 
 fn free_port() -> R<u16> {
     std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).map_err(|e| e.to_string())
@@ -1172,7 +1241,34 @@ impl Live {
             untested,
             seen: Default::default(),
             removed: false,
+            peers: BTreeMap::new(),
+            writing: Default::default(),
         })
+    }
+
+    /// `who`'s target stack: a fixture stack of its own with no seed, started once.
+    fn peer(&mut self, who: &str) -> R<String> {
+        if let Some(p) = self.peers.get(who) {
+            return Ok(p.name.clone());
+        }
+        let st = Stack { name: stack_name(&self.run.ns, &format!("at-{who}")), port: free_port()?, seeded: true };
+        let file = self.write_stack(&self.work, &st.name, st.port, None)?;
+        self.up(&self.chat, &st.name, &file)?;
+        ready(st.port, None)?;
+        let name = st.name.clone();
+        self.peers.insert(who.into(), st);
+        Ok(name)
+    }
+
+    /// A start or stop of one stack's `db` (the Sandbox tab's service button), settled.
+    fn db_action(&self, stack: &str, action: &str) -> R<()> {
+        let answer = self.panel("sandbox_service_action", json!({"service": "db", "project": stack, "action": action, "chat_id": self.chat.conv}))?;
+        self.settled(&answer, &format!("{action} {stack}/db"))
+    }
+
+    fn attach_call(&self, volume: &str, peer: &str, rw: bool) -> R<Value> {
+        let args = json!({"volume": volume, "target": format!("{peer}/db"), "mode": if rw { "rw" } else { "ro" }, "path": ATTACH_PATH});
+        self.tool(&self.chat, "sandbox_volume_attach", args, UP)
     }
 
     /// Whether Ducky has an engine, asked once before the first engine call (see [`engine_gate`]).
@@ -1566,12 +1662,83 @@ impl Store for Live {
         self.panel("sandbox_recover", json!({"action": "clean_leftovers", "generation": generation})).map(|_| ())
     }
 
-    fn attach(&mut self, _store: &str, _who: &str) -> R<()> {
-        self.unmapped("attach")
+    /// A read-write attach as a person makes one: the product refuses a second writer, so the
+    /// store's own `db` is stopped first (and stays stopped while a writer is attached).
+    fn attach(&mut self, store: &str, who: &str) -> R<()> {
+        self.need("attach")?;
+        let rw = !who.starts_with("reader");
+        let peer = self.peer(who)?;
+        let volume = self.volume_row(store)?;
+        let own = self.stack(store)?.name.clone();
+        let stopped_here = rw && self.writing.is_empty();
+        if stopped_here {
+            self.db_action(&own, "stop")?;
+        }
+        // The stop's job can read ended before its container is down: asked again while the
+        // product still sees that writer (bounded), only for the first writer.
+        let deadline = Instant::now() + READY;
+        let out = loop {
+            match self.attach_call(&volume, &peer, rw) {
+                Err(why) if stopped_here && why.contains("stop the writers first") && Instant::now() < deadline => std::thread::sleep(Duration::from_secs(5)),
+                out => break out,
+            }
+        };
+        match out {
+            Ok(_) => {
+                if rw {
+                    self.writing.insert(who.into());
+                }
+                Ok(())
+            }
+            Err(why) => {
+                if stopped_here {
+                    let _ = self.db_action(&own, "start");
+                }
+                Err(why)
+            }
+        }
     }
 
-    fn detach(&mut self, _store: &str, _who: &str) -> R<()> {
-        self.unmapped("detach")
+    fn detach(&mut self, store: &str, who: &str) -> R<()> {
+        self.need("detach")?;
+        let Some(peer) = self.peers.get(who).map(|p| p.name.clone()) else { return Ok(()) };
+        let volume = self.volume_row(store)?;
+        self.tool(&self.chat, "sandbox_volume_detach", json!({"volume": volume, "target": format!("{peer}/db")}), UP)?;
+        if self.writing.remove(who) && self.writing.is_empty() {
+            let own = self.stack(store)?.name.clone();
+            self.db_action(&own, "start")?;
+            ready(self.stack(store)?.port, None)?;
+        }
+        Ok(())
+    }
+
+    /// The first read updates the target's stack (`sandbox_stack_up` again) so its `db` reads
+    /// the attached store's file; the update keeps the attach. Later reads change nothing. Its
+    /// app answers the rows hash.
+    fn read_attached(&self, store: &str, who: &str) -> R<String> {
+        self.need("read_attached")?;
+        self.stack(store)?;
+        let peer = self.peers.get(who).ok_or_else(|| format!("{who} has no target stack: attach first"))?;
+        let path = self.work.join(&peer.name).join("compose.yaml");
+        if std::fs::read_to_string(&path).is_ok_and(|t| t.contains("DB_PATH")) {
+            return ready(peer.port, None);
+        }
+        let file = self.write_stack(&self.work, &peer.name, peer.port, None)?;
+        let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        let db_command = "    command: [\"/app/db.py\"]\n";
+        check(text.contains(db_command), "compose.yaml's db has no command line to add DB_PATH under")?;
+        let reads = text.replacen(db_command, &format!("{db_command}    environment:\n      DB_PATH: {ATTACH_PATH}/orders.db\n"), 1);
+        std::fs::write(&path, reads).map_err(|e| e.to_string())?;
+        self.up(&self.chat, &peer.name, &file)?;
+        ready(peer.port, None)
+    }
+
+    fn restart_target(&mut self, who: &str) -> R<()> {
+        self.need("restart_target")?;
+        let peer = self.peers.get(who).map(|p| (p.name.clone(), p.port)).ok_or_else(|| format!("{who} has no target stack: attach first"))?;
+        self.db_action(&peer.0, "stop")?;
+        self.db_action(&peer.0, "start")?;
+        ready(peer.1, None).map(|_| ())
     }
 
     fn confirm(&self, _store: &str) -> R<String> {
@@ -1771,7 +1938,6 @@ pub fn product() -> Result<(Box<dyn Store>, Untested), Unavailable> {
 /// panel method it would need)`. They prove the method is absent and say so, never red, never a
 /// silent pass; when the product gains the call, the case fails and asks for the real check.
 pub const NOT_IN_THIS_VERSION: &[(&str, &str, &str)] = &[
-    ("data_concurrent_attach_is_refused", "attach", "sandbox_volume_attach"),
     ("data_full_disk_migration_keeps_the_original", "migrate", "sandbox_migrate"),
     ("data_interrupted_migration_keeps_the_original", "migrate", "sandbox_migrate"),
     ("data_stale_leftover_is_recovered", "plant_stale", "sandbox_migrate"),
@@ -1851,6 +2017,8 @@ cases! {
     data_stale_leftover_is_recovered => stale_state, Bug::KeepStale;
     data_stale_confirmation_is_refused => stale_confirmation, Bug::StaleToken;
     data_concurrent_attach_is_refused => concurrent_attach, Bug::SharedAttach;
+    data_attached_volume_reads_the_first_stacks_data => attach_reads, Bug::AttachSeesNothing;
+    data_attach_survives_target_stop_start => attach_survives, Bug::RestartDropsAttach;
     data_foreign_fixture_cleanup_is_refused => foreign_cleanup, Bug::CleanupByPrefix;
     data_prune_keeps_protected_backups => retention, Bug::PruneProtected;
     data_cleanup_preview_removes_nothing => cleanup_preview, Bug::PreviewDeletes;
@@ -1877,6 +2045,8 @@ const ALL_BUGS: &[Bug] = &[
     Bug::PreviewDeletes,
     Bug::UninstallDropsBackups,
     Bug::DeleteAll,
+    Bug::AttachSeesNothing,
+    Bug::RestartDropsAttach,
 ];
 
 #[test]
@@ -1903,7 +2073,7 @@ fn data_a_case_with_no_product_call_says_unsupported() {
         assert_eq!(not_in_this_version_line(case, method), format!("UNSUPPORTED: {case}: the product has no {method} (not in this version)"));
     }
     // Every other case still drives the product.
-    assert_eq!(CASES.len() - NOT_IN_THIS_VERSION.len(), 12);
+    assert_eq!(CASES.len() - NOT_IN_THIS_VERSION.len(), 15);
 }
 
 #[test]
@@ -1936,7 +2106,9 @@ fn data_every_store_method_maps_to_one_product_call() {
 
 #[test]
 fn data_a_missing_product_call_reads_as_untested() {
-    for key in ["migrate", "plant_stale", "attach", "detach"] {
+    assert_eq!(need("attach"), Ok(Call::Tool("sandbox_volume_attach")));
+    assert_eq!(need("detach"), Ok(Call::Tool("sandbox_volume_detach")));
+    for key in ["migrate", "plant_stale"] {
         let why = need(key).unwrap_err();
         assert!(why.starts_with(&format!("untested: {key}: ")), "{why}");
     }

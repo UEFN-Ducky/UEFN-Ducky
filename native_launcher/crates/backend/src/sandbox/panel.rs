@@ -202,6 +202,8 @@ catalog! {
     "sandbox_volume_remove" => Storage, Write, ["volume_id", "identity", "generation"];
     "sandbox_delete_volumes" => Storage, Write, ["row_ids", "generation"];
     "sandbox_volume_cutover" => Backups, Write, ["volume_id", "copy_id", "generation"];
+    "sandbox_volume_attach" => Storage, Write, ["volume", "target", "mode='ro'", "chat_id=''", "path=''"];
+    "sandbox_volume_detach" => Storage, Write, ["volume", "target", "chat_id=''"];
     "sandbox_rules" => Rules, Read, ["conv_id"];
     "sandbox_os_get" => Rules, Read, ["chat_id=''"];
     "sandbox_os_set" => Rules, Write, ["os", "chat_id=''"];
@@ -275,6 +277,8 @@ pub const SERVED: &[&str] = &[
     "sandbox_vm_remove",
     "sandbox_checks",
     "sandbox_volume_cutover",
+    "sandbox_volume_attach",
+    "sandbox_volume_detach",
     "sandbox_storage_preview",
     "sandbox_storage_apply",
     "sandbox_recovery",
@@ -468,6 +472,8 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
                     .await
                     .unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
             }
+            // The Volumes page's Attach / Detach: the agent tools' own code (`tools::tab_volume_action`).
+            "sandbox_volume_attach" | "sandbox_volume_detach" => volume_attach_answer(name, args).await,
             "sandbox_compose_services" => services_answer(inventory::services(), &asking_chat(&args)),
             "sandbox_build_history" | "sandbox_build_watch" | "sandbox_build_cancel" => {
                 let inv = inventory::shared();
@@ -2160,7 +2166,26 @@ fn volume_info(v: &Volume) -> Value {
         // `verified` null: listing never re-hashes; `sandbox_backups` verifies each one.
         "latest_backup": backups_of(&backups_dir(&v.key.chat), &v.engine).first().map(|(_, m)| json!({"id": backup_id(m), "created": m.created, "size_mb": m.archive_bytes / (1024 * 1024), "verified": null})),
         "references": v.dependents.iter().collect::<Vec<_>>(),
+        // Other stacks' services and lone containers of the same chat that mount it too.
+        "attached_to": crate::sandbox::volumes::attach::attached_rows(v),
     })
+}
+
+/// `sandbox_volume_attach(volume, target, mode, chat_id, path)` / `sandbox_volume_detach(volume,
+/// target, chat_id)`: for `chat_id`, else for the listed volume's own chat (the person at this
+/// PC acts for its owner). Only that chat's volumes and targets; data is never deleted.
+async fn volume_attach_answer(name: &str, args: Fields) -> Value {
+    let volume = pick(&args, "volume");
+    let mut chat = asking_chat(&args);
+    if chat.is_empty() {
+        let id = volume.clone();
+        chat = tokio::task::spawn_blocking(move || crate::sandbox::containers::volume_owner(&id)).await.ok().flatten().unwrap_or_default();
+    }
+    if chat.is_empty() {
+        return refusal("not_found", format!("No volume '{volume}' in the Sandbox tab; nothing was changed."), None);
+    }
+    let page = json!({"volume": volume, "target": pick(&args, "target"), "mode": pick(&args, "mode"), "path": pick(&args, "path")});
+    crate::sandbox::tools::tab_volume_action(&chat, name == "sandbox_volume_attach", page).await
 }
 
 /// `sandbox_volumes()`: `VolumesInventory` plus the `generation` later clicks send back.
@@ -2428,7 +2453,7 @@ fn cutover_answer(vols: &[Volume], args: &Fields, current: u64, apply: impl FnOn
 }
 
 /// Podman in Ducky's VM as `backup::VolumeIo`; `None` when no engine runs (nothing woken).
-fn podman_io() -> Option<backup::PodmanIo> {
+pub(crate) fn podman_io() -> Option<backup::PodmanIo> {
     use crate::sandbox::vm::engine::{self, Paths};
     let e = engine::started()?;
     let (os, machine) = (e.os(), e.machine().to_string());
@@ -3391,6 +3416,15 @@ mod tests {
 
     /// The seven `sandbox::methods()` keeps; everything else in the contract is this table's.
     const LEGACY: [&str; 7] = ["sandbox_apps", "sandbox_call", "sandbox_delete", "sandbox_open_folder", "sandbox_relaunch", "sandbox_status", "sandbox_stop_program"];
+
+    #[test]
+    fn volume_attach_and_detach_bind_new_parameters_after_the_chat() {
+        assert_eq!(find("sandbox_volume_attach").map(|m| (m.params, m.access)), Some((&["volume", "target", "mode='ro'", "chat_id=''", "path=''"][..], Access::Write)));
+        assert_eq!(find("sandbox_volume_detach").map(|m| m.params), Some(&["volume", "target", "chat_id=''"][..]));
+        assert!(SERVED.contains(&"sandbox_volume_attach") && SERVED.contains(&"sandbox_volume_detach"));
+        let src = include_str!("panel.rs");
+        assert!(src.contains("tools::tab_volume_action(&chat, name == \"sandbox_volume_attach\", page)"), "the page runs the agent tools' own code");
+    }
 
     #[test]
     fn compose_preview_and_apply_take_the_chat_as_a_second_argument() {
@@ -5353,7 +5387,7 @@ mod tests {
         let mut services = Services::empty();
         services.set(Service::Storage, spy);
         services.set(Service::Backups, spy);
-        for name in ["sandbox_volumes", "sandbox_volume_remove", "sandbox_delete_volumes", "sandbox_volume_cutover"] {
+        for name in ["sandbox_volumes", "sandbox_volume_remove", "sandbox_delete_volumes", "sandbox_volume_cutover", "sandbox_volume_attach", "sandbox_volume_detach"] {
             let out = call_in(&services, api(), name, remove_args("ducky-vol-x", "shop_db", 0), Caller::Remote).await;
             assert_eq!(out["code"], "forbidden", "{name}: {out}");
         }
