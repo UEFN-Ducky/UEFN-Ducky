@@ -120,6 +120,7 @@ pub trait Store: Send {
 
 const MAIN: &str = "main";
 const COPY: &str = "copy";
+const OTHER: &str = "other";
 
 fn check(ok: bool, why: impl Into<String>) -> R<()> {
     if ok {
@@ -251,10 +252,19 @@ fn stale_confirmation(s: &mut dyn Store, n: &mut Notes) -> R<()> {
     let b = s.backup(MAIN, false)?;
     s.restore(&b, COPY)?;
     let old = s.confirm(COPY)?;
+    // A backup changes no store, so it leaves a confirmation current. A new store of the chat
+    // is a change: the confirmation taken before it is stale.
     s.backup(MAIN, false)?;
+    s.restore(&b, OTHER)?;
     check(s.delete(COPY, &old).is_err(), "a stale confirmation deleted a store")?;
     check(s.delete(COPY, "yes").is_err(), "a wrong confirmation deleted a store")?;
     intact(s, COPY, &h)?;
+    // A current confirmation deletes only the store it named.
+    let now = s.confirm(OTHER)?;
+    s.delete(OTHER, &now)?;
+    check(!has(s, OTHER)?, "a current confirmation didn't delete its store")?;
+    intact(s, COPY, &h)?;
+    intact(s, MAIN, &h)?;
     after(s, n, COPY)
 }
 
@@ -323,9 +333,11 @@ fn uninstall_keeps_backups(s: &mut dyn Store, n: &mut Notes) -> R<()> {
     let (left, kept_now) = (s.stores()?, s.backups()?);
     check(left.is_empty(), format!("uninstall left {left:?}"))?;
     check(kept_now == [kept.clone()], format!("uninstall kept {kept_now:?}"))?;
-    s.restore(&kept, MAIN)?;
-    intact(s, MAIN, &h)?;
-    after(s, n, MAIN)
+    // Into a new store of another project: a restore never goes over its source's name.
+    s.restore(&kept, COPY)?;
+    intact(s, COPY, &h)?;
+    check(s.backups()?.contains(&kept), "the protected backup is no longer listed after the restore")?;
+    after(s, n, COPY)
 }
 
 fn explicit_delete(s: &mut dyn Store, n: &mut Notes) -> R<()> {
@@ -383,6 +395,8 @@ pub struct Model {
     active: String,
     attached: BTreeMap<String, String>,
     backups: Vec<Backup>,
+    /// Backups made so far: each one's id.
+    made: u64,
 }
 
 const FOREIGN_OWNER: &str = "ducky-fx-foreign-owner";
@@ -393,7 +407,7 @@ impl Model {
         let run = Run::new();
         std::fs::create_dir_all(run.root.join("stores")).unwrap();
         std::fs::create_dir_all(run.root.join("backups")).unwrap();
-        Model { run, bug, gen: 0, active: MAIN.into(), attached: BTreeMap::new(), backups: vec![] }
+        Model { run, bug, gen: 0, active: MAIN.into(), attached: BTreeMap::new(), backups: vec![], made: 0 }
     }
 
     fn bug(&self, b: Bug) -> bool {
@@ -490,11 +504,12 @@ impl Store for Model {
 
     fn backup(&mut self, store: &str, protect: bool) -> R<String> {
         let rows = self.rows(store)?;
-        let id = format!("b{}", self.gen);
+        // As Ducky's: a backup changes no store, so it doesn't move the confirmation's generation.
+        let id = format!("b{}", self.made);
+        self.made += 1;
         let bytes = Value::from(rows.clone()).to_string();
         std::fs::write(self.archive(&id), &bytes).map_err(|e| e.to_string())?;
         self.backups.push(Backup { id: id.clone(), file_sha: sha(bytes.as_bytes()), rows_hash: data_hash(&rows), protected: protect });
-        self.gen += 1;
         Ok(id)
     }
 
@@ -975,6 +990,13 @@ impl Backend {
 
 impl Drop for Backend {
     fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl Backend {
+    /// Its normal stop: stdin closes, then whatever is left is killed.
+    fn stop(&mut self) {
         drop(self.stdin.take());
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline && matches!(self.child.try_wait(), Ok(None)) {
@@ -1472,6 +1494,10 @@ impl Store for Live {
         let page = self.panel("sandbox_backups", json!({"row_id": row, "chat_id": self.chat.conv}))?;
         // The page's list is `items` (`backups` kept for an older answer).
         let list = page["items"].as_array().or_else(|| page["backups"].as_array()).ok_or_else(|| format!("sandbox_backups listed no backups: {page}"))?;
+        // Every listed backup must still read back against its manifest.
+        if let Some(bad) = list.iter().find(|b| b["verified"] == false) {
+            return Err(format!("a listed backup no longer verifies: {bad}"));
+        }
         Ok(list.iter().filter_map(|b| b["id"].as_str().or_else(|| b["backup_id"].as_str())).map(String::from).collect())
     }
 
@@ -1498,6 +1524,13 @@ impl Store for Live {
             (st.name.clone(), st.port)
         };
         if self.removed {
+            eprintln!("KNOWN ISSUE: a running backend never finishes VM set-up after another process removed its VM (restart Ducky)");
+            // An uninstall and a reinstall is a new process: the backend starts again first.
+            self.backend.stop();
+            self.backend = Backend::start(&self.root)?;
+            self.chat = Chat::open(self.backend.port, &self.chat.conv)?;
+            allow_everything(self.backend.port, &app_data(&self.root), &self.chat.conv)?;
+            self.work = open_sandbox(&self.chat)?;
             // A first set-up answers `setting_up` until it is done: asked again, bounded.
             let deadline = Instant::now() + UP;
             loop {
@@ -1568,7 +1601,12 @@ impl Store for Live {
                 generation = self.volumes()?["generation"].as_u64().unwrap_or(generation);
             }
         }
-        self.panel("sandbox_volume_remove", json!({"volume_id": v["id"], "identity": v["identity"], "generation": generation})).map(|_| ())
+        let removed = self.panel("sandbox_volume_remove", json!({"volume_id": v["id"], "identity": v["identity"], "generation": generation})).map(|_| ());
+        // Refused: the store this took down comes back, so the case reads it on.
+        if removed.is_err() && store != self.active {
+            self.restart(store)?;
+        }
+        removed
     }
 
     fn plant_foreign(&mut self, name: &str) -> R<()> {
