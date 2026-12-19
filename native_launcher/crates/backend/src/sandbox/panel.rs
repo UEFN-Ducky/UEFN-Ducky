@@ -654,9 +654,14 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
                 // The one checked path: no change starts around `submit`'s checks.
                 Ok(change) => {
                     use crate::sandbox::project_services;
-                    tokio::task::spawn_blocking(move || submit_answer(project_services::submit(project_services::operations(), project_services::checks(), change)))
-                        .await
-                        .unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
+                    let ops = project_services::operations;
+                    tokio::task::spawn_blocking(move || {
+                        submit_within(APPLY_WAIT, change, move |change| submit_answer(project_services::submit(ops(), project_services::checks(), change)), |chat, request| {
+                            project_services::started(ops(), chat, request)
+                        })
+                    })
+                    .await
+                    .unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
                 }
                 Err(refused) => refused,
             },
@@ -1027,7 +1032,8 @@ fn service_change(name: &str, args: &Fields) -> Result<crate::sandbox::project_s
     let transfer = if name == "sandbox_image_transfer" { Some(transfer_job(args)?) } else { None };
     let (verb, resource) = match (name, action.as_str()) {
         ("sandbox_service_action", "start") => (Verb::Up, pick(args, "service")),
-        ("sandbox_service_action", "stop") => (Verb::Down, pick(args, "service")),
+        // Stop keeps the container (compose `stop`); the page's Remove is the one that removes it.
+        ("sandbox_service_action", "stop") => (Verb::Stop, pick(args, "service")),
         ("sandbox_service_action", "rebuild") => (Verb::Build, pick(args, "service")),
         ("sandbox_service_action", "update") => (Verb::Update, pick(args, "service")),
         ("sandbox_service_action", "restart") => (Verb::Restart, pick(args, "service")),
@@ -1078,6 +1084,24 @@ fn service_row(args: &Fields, rows: &[Row]) -> Result<String, Value> {
         })
         .map(|r| r.id.clone())
         .ok_or_else(|| refusal("not_found", format!("No service '{service}' of this chat in the Sandbox tab; nothing was removed."), Some("Refresh the rows, then remove it again.")))
+}
+
+/// A service click's job, answered within `wait`: its own answer when it ends in time, else
+/// the request's job as it stands (`standing(chat, request)`), still running. A stop or build
+/// takes minutes and the panel route ends at 30 s; the Activity page follows the job.
+fn submit_within(
+    wait: std::time::Duration,
+    change: crate::sandbox::project_services::Change,
+    submit: impl FnOnce(crate::sandbox::project_services::Change) -> Value + Send + 'static,
+    standing: impl FnOnce(&str, &str) -> Vec<Value>,
+) -> Value {
+    let (chat, request) = (change.owner.chat.clone(), change.request.clone());
+    crate::sandbox::project_services::within(wait, move || submit(change), || {
+        let mut out = standing(&chat, &request).into_iter().next().unwrap_or_else(|| json!({"job": null}));
+        out["ok"] = true.into();
+        out["running"] = true.into();
+        out
+    })
 }
 
 /// The name of `chat`'s applied compose project that runs `service`, from the stack ledger.
@@ -5217,6 +5241,37 @@ mod tests {
     }
 
     #[test]
+    fn a_service_click_answers_within_its_cap_with_the_running_job() {
+        use std::time::{Duration, Instant};
+        let args = fields(&[("service", json!("db")), ("action", json!("stop")), ("chat_id", json!("chat-a")), ("request_id", json!("r9"))]);
+        let change = || service_change("sandbox_service_action", &args).expect("a change");
+        // A stop past the cap: the click answers the job as it stands, still running.
+        let asked = Instant::now();
+        let slow = submit_within(Duration::from_millis(100), change(), |_| { std::thread::sleep(Duration::from_secs(2)); json!({"ok": true, "job": {"state": "succeeded"}}) }, |chat, request| {
+            assert_eq!((chat, request), ("chat-a", "r9"), "the request's own job");
+            vec![json!({"job": {"id": 7, "resource": "db", "state": "running"}, "fallback": null})]
+        });
+        assert!(asked.elapsed() < Duration::from_secs(1), "waited for the job");
+        assert_eq!((&slow["ok"], &slow["running"], &slow["job"]["id"], &slow["job"]["state"]), (&json!(true), &json!(true), &json!(7), &json!("running")), "{slow}");
+        // Before the job is listed: still ok, no job yet.
+        let early = submit_within(Duration::from_millis(50), change(), |_| { std::thread::sleep(Duration::from_secs(1)); json!({}) }, |_, _| Vec::new());
+        assert_eq!((&early["ok"], &early["job"]), (&json!(true), &Value::Null), "{early}");
+        // Within the cap: the job's own answer.
+        let fast = submit_within(Duration::from_secs(5), change(), |_| json!({"ok": true, "job": {"state": "succeeded"}}), |_, _| panic!("not asked"));
+        assert_eq!(fast["job"]["state"], "succeeded");
+    }
+
+    #[test]
+    fn the_compose_pages_stop_keeps_the_container() {
+        use crate::sandbox::project_services::Verb;
+        let args = fields(&[("service", json!("db")), ("action", json!("stop")), ("chat_id", json!("chat-a"))]);
+        let change = service_change("sandbox_service_action", &args).expect("a change");
+        // `stop` is the job word `project_services` runs as compose `stop` (its own test), never `rm`.
+        assert_eq!((change.verb, change.verb.word()), (Verb::Stop, "stop"));
+        assert!(include_str!("project_services.rs").contains(r#"("stop", vec!["stop", "web"])"#));
+    }
+
+    #[test]
     fn the_compose_pages_restart_is_a_restart_job_for_the_chat_it_names() {
         use crate::sandbox::project_services::Verb;
         let args = fields(&[("service", json!("web")), ("action", json!("restart")), ("chat_id", json!("chat-a"))]);
@@ -5290,7 +5345,8 @@ mod tests {
     #[test]
     fn inspect_uses_the_shared_engine() {
         assert!(body_of("inspect_answer").contains("project_services::inspect_engine()"));
-        assert!(body_of("builtin").contains("project_services::submit(project_services::operations(), project_services::checks(), change)"), "service changes take the checked path");
+        assert!(body_of("builtin").contains("project_services::submit(ops(), project_services::checks(), change)"), "service changes take the checked path");
+        assert!(body_of("builtin").contains("submit_within(APPLY_WAIT, change,"), "and answer within the apply's cap");
         for name in ["sandbox_inspect", "sandbox_files", "sandbox_copy_out", "sandbox_service_action", "sandbox_kube_action"] {
             assert!(SERVED.contains(&name), "{name}");
         }

@@ -95,6 +95,8 @@ pub enum Verb {
     Pull,
     Transfer,
     Up,
+    /// Stops the service's container and keeps it (compose `stop`); [`Verb::Down`] removes it.
+    Stop,
     Down,
     Update,
     Restart,
@@ -108,6 +110,7 @@ impl Verb {
             Verb::Pull => "pull",
             Verb::Transfer => "transfer",
             Verb::Up => "up",
+            Verb::Stop => "stop",
             Verb::Down => "down",
             Verb::Update => "update",
             Verb::Restart => "restart",
