@@ -2281,13 +2281,17 @@ fn backup_answer(io: &dyn VolumeIo, vols: &[Volume], volume_id: &str, protected:
 }
 
 /// `sandbox_backups(row_id, cursor)`: `SandboxPage<SandboxBackup>`, newest first, each one
-/// re-checked with `verify` (`verified` false names a damaged or missing archive).
-fn backups_answer(vols: &[Volume], volume_id: &str, cursor: &str, dir_of: &dyn Fn(&str) -> PathBuf) -> Value {
-    let v = match find_volume(vols, volume_id) {
-        Ok(v) => v,
+/// re-checked with `verify` (`verified` false names a damaged or missing archive). A volume
+/// the store no longer lists, with no engine running (Ducky's VM removed), is read from the
+/// asking `chats`' own backups folders on disk: a protected backup outlives the VM.
+fn backups_answer(vols: &[Volume], chats: &[String], volume_id: &str, cursor: &str, dir_of: &dyn Fn(&str) -> PathBuf, engine_up: bool) -> Value {
+    let dirs: Vec<PathBuf> = match find_volume(vols, volume_id) {
+        Ok(v) => vec![dir_of(&v.key.chat)],
+        Err(_) if !engine_up => chats.iter().map(|chat| dir_of(chat)).collect(),
         Err(refused) => return refused,
     };
-    let all = backups_of(&dir_of(&v.key.chat), &v.engine);
+    let mut all: Vec<(PathBuf, Manifest)> = dirs.iter().flat_map(|dir| backups_of(dir, volume_id)).collect();
+    all.sort_by(|a, b| b.1.created.cmp(&a.1.created).then(b.0.cmp(&a.0)));
     let from = cursor.parse::<usize>().unwrap_or(0).min(all.len());
     let to = (from + 50).min(all.len());
     let items: Vec<Value> = all[from..to]
@@ -2388,7 +2392,13 @@ fn podman_io() -> Option<backup::PodmanIo> {
 fn backups_live(name: &str, args: &Fields, inv: Option<&Inventory>) -> Value {
     use crate::sandbox::{containers, image_archive, paths};
     let rows: Vec<Row> = inv.map(|inv| inv.snapshots().into_iter().flat_map(|s| s.rows).collect()).unwrap_or_default();
-    let chats = job_chats(args, &rows);
+    let mut chats = job_chats(args, &rows);
+    if chats.is_empty() {
+        // No rows (the VM is gone): the chats whose only trace is kept data, as the Volumes page lists them.
+        chats = containers::volume_owners().into_iter().filter(|c| !c.is_empty()).collect();
+        chats.sort();
+        chats.dedup();
+    }
     let Some(first) = chats.first().cloned() else { return refusal("not_found", "No sandbox volumes on this PC.".into(), None) };
     let root = match paths::sandbox_dir(&first, false) {
         Ok(dir) => dir,
@@ -2399,7 +2409,8 @@ fn backups_live(name: &str, args: &Fields, inv: Option<&Inventory>) -> Value {
     let answer = containers::with_live(&first, &first, &root, |ctx| {
         let vols = listed(ctx.volumes, &chats);
         if name == "sandbox_backups" {
-            return backups_answer(&vols, &pick(args, "row_id"), &pick(args, "cursor"), &backups_dir);
+            let engine_up = crate::sandbox::vm::engine::started().is_some();
+            return backups_answer(&vols, &chats, &pick(args, "row_id"), &pick(args, "cursor"), &backups_dir, engine_up);
         }
         if name == "sandbox_volume_cutover" {
             // The index only: no engine call. `builtin` is only reached by a local caller.
@@ -4092,7 +4103,7 @@ mod tests {
         let made = backup_answer(&io, &vols, &engine, false, &dir_of, u64::MAX, &[], 100);
         assert_eq!(made["job"]["state"], "done", "{made}");
         assert_eq!(made["job"]["integrity"], "pass");
-        let listed = backups_answer(&vols, &engine, "", &dir_of);
+        let listed = backups_answer(&vols, &[], &engine, "", &dir_of, true);
         assert_eq!(listed["items"].as_array().map(Vec::len), Some(1), "{listed}");
         assert_eq!(listed["items"][0]["verified"], true);
         assert_eq!((&listed["items"][0]["protected"], &listed["items"][0]["label"]), (&json!(false), &Value::Null));
@@ -4100,11 +4111,31 @@ mod tests {
         let kept = backup_answer(&io, &vols, &engine, true, &dir_of, u64::MAX, &[], 101);
         let manifest: Value = serde_json::from_slice(&std::fs::read(kept["job"]["backup"]["manifest"].as_str().unwrap()).unwrap()).unwrap();
         assert_eq!(manifest["protected"], true, "{manifest}");
-        let listed = backups_answer(&vols, &engine, "", &dir_of);
+        let listed = backups_answer(&vols, &[], &engine, "", &dir_of, true);
         assert_eq!((&listed["items"][0]["protected"], &listed["items"][0]["label"], &listed["items"][0]["verified"]), (&json!(true), &json!("protected"), &json!(true)), "newest first: {listed}");
         assert_eq!(listed["items"][1]["protected"], false);
         assert_eq!((&listed["items"][0]["id"], &listed["items"][1]["id"]), (&kept["job"]["id"], &made["job"]["id"]));
         assert!(include_str!("panel.rs").contains(&["backup::export_volume(io, &pf, ", "&id"].concat()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn backups_list_from_disk_once_the_engine_is_gone_for_the_asking_chat_only() {
+        let (store, io, engine) = shop_db();
+        let base = scratch("backups-gone");
+        let dir_of = |chat: &str| base.join(chat);
+        let vols = store.list("chat-a");
+        let kept = backup_answer(&io, &vols, &engine, true, &dir_of, u64::MAX, &[], 100);
+        assert_eq!(kept["job"]["state"], "done", "{kept}");
+        // Another chat's folder holds a backup claiming the same volume: never listed for chat-a.
+        let theirs = backup_answer(&io, &vols, &engine, false, &|_: &str| base.join("chat-b"), u64::MAX, &[], 200);
+        assert_eq!(theirs["job"]["state"], "done", "{theirs}");
+        // The VM is gone: no engine and the store lists nothing.
+        let listed = backups_answer(&[], &["chat-a".to_string()], &engine, "", &dir_of, false);
+        assert_eq!(listed["items"].as_array().map(Vec::len), Some(1), "{listed}");
+        assert_eq!((&listed["items"][0]["id"], &listed["items"][0]["protected"], &listed["items"][0]["verified"]), (&kept["job"]["id"], &json!(true), &json!(true)), "{listed}");
+        // With an engine running, a volume the store doesn't list is still not found.
+        assert_eq!(backups_answer(&[], &["chat-a".to_string()], &engine, "", &dir_of, true)["code"], "not_found");
         let _ = std::fs::remove_dir_all(&base);
     }
 

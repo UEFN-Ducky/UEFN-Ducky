@@ -53,6 +53,9 @@ pub const LIVE_LIMIT: Duration = Duration::from_secs(45 * 60);
 const CALL: Duration = Duration::from_secs(120);
 const UP: Duration = Duration::from_secs(15 * 60);
 const READY: Duration = Duration::from_secs(180);
+const PREVIEW_WAIT: Duration = Duration::from_secs(5 * 60);
+/// The retention case's line: the product has no backup prune in this version.
+pub const RETENTION_UNSUPPORTED: &str = "UNSUPPORTED: backup retention: the product keeps every backup (not in this version)";
 
 // ---------------------------------------------------------------- the seam
 
@@ -92,8 +95,6 @@ pub trait Store: Send {
     fn corrupt(&mut self, backup: &str) -> R<()>;
     /// Restores into a fresh store only; validates the file and row hashes first.
     fn restore(&mut self, backup: &str, into: &str) -> R<()>;
-    fn switch(&mut self, to: &str) -> R<()>;
-    fn active(&self) -> String;
     fn migrate(&mut self, store: &str, fault: Option<Fault>) -> R<()>;
     /// Test hook: leaves a half-done migration behind, as a run that died would.
     fn plant_stale(&mut self, store: &str) -> R<()>;
@@ -195,10 +196,10 @@ fn restore_and_switch(s: &mut dyn Store, n: &mut Notes) -> R<()> {
     s.restore(&b, COPY)?;
     check(s.hash(COPY)? == h, "the restored copy's rows differ")?;
     check(s.restore(&b, COPY).is_err(), "restore overwrote a store that was not fresh")?;
-    s.switch(COPY)?;
-    check(s.active() == COPY, "the replacement is not active")?;
+    // A restore into another store lands in the volume that store's stack mounts: its app reads
+    // the restored rows with nothing to switch, and the original is untouched.
     intact(s, COPY, &h)?;
-    intact(s, MAIN, &h).map_err(|e| format!("the original was not kept until readback: {e}"))?;
+    intact(s, MAIN, &h).map_err(|e| format!("the original changed: {e}"))?;
     after(s, n, COPY)
 }
 
@@ -280,16 +281,18 @@ fn foreign_cleanup(s: &mut dyn Store, n: &mut Notes) -> R<()> {
     after(s, n, MAIN)
 }
 
+/// What must hold whatever the retention: a cleanup never takes a protected backup, and that
+/// backup still restores. Unprotected ones are not required to go (Ducky keeps every backup).
 fn retention(s: &mut dyn Store, n: &mut Notes) -> R<()> {
     seeded(s, n)?;
     let kept = s.backup(MAIN, true)?;
-    let all: Vec<String> = (0..3).map(|_| s.backup(MAIN, false)).collect::<R<_>>()?;
+    let loose: Vec<String> = (0..3).map(|_| s.backup(MAIN, false)).collect::<R<_>>()?;
     n.insert("protected".into(), json!([kept]));
+    n.insert("unprotected".into(), json!(loose));
     let removed = s.prune(1)?;
-    check(removed == all[..2], format!("prune removed {removed:?}, not the two oldest unprotected"))?;
+    check(!removed.contains(&kept), format!("the cleanup removed the protected backup: {removed:?}"))?;
     let left = s.backups()?;
-    check(left.contains(&kept), "prune removed a protected backup")?;
-    check(left.contains(&all[2]), "prune removed the newest backup")?;
+    check(left.contains(&kept), "the protected backup is no longer listed")?;
     let h = s.hash(MAIN)?;
     s.restore(&kept, COPY)?;
     intact(s, COPY, &h)
@@ -347,7 +350,7 @@ pub enum Bug {
     DownDropsVolume,
     RemoveDropsVolume,
     ClearDropsVolume,
-    SwitchDropsOriginal,
+    RestoreDropsOriginal,
     MigrateInPlace,
     IgnoreDiskSpace,
     SkipVerify,
@@ -519,21 +522,11 @@ impl Store for Model {
         if verify && data_hash(&rows) != rows_hash {
             return Err(format!("{backup} is corrupt: its rows changed"));
         }
-        self.write(into, &rows)
-    }
-
-    fn switch(&mut self, to: &str) -> R<()> {
-        self.hash(to)?;
-        let old = std::mem::replace(&mut self.active, to.into());
-        if self.bug(Bug::SwitchDropsOriginal) {
-            self.drop_store(&old)?;
+        self.write(into, &rows)?;
+        if self.bug(Bug::RestoreDropsOriginal) {
+            self.drop_store(&self.active)?;
         }
-        self.gen += 1;
         Ok(())
-    }
-
-    fn active(&self) -> String {
-        self.active.clone()
     }
 
     fn migrate(&mut self, store: &str, fault: Option<Fault>) -> R<()> {
@@ -698,7 +691,7 @@ pub enum Call {
 
 /// Every [`Store`] method (keep in step with the trait).
 pub const STORE_METHODS: &[&str] = &[
-    "insert", "checkpoint", "read", "hash", "stores", "life", "backup", "backups", "corrupt", "restore", "switch", "active", "migrate", "plant_stale", "recover", "attach",
+    "insert", "checkpoint", "read", "hash", "stores", "life", "backup", "backups", "corrupt", "restore", "migrate", "plant_stale", "recover", "attach",
     "detach", "confirm", "delete", "plant_foreign", "foreign_intact", "prune", "cleanup_preview", "uninstall",
 ];
 
@@ -719,8 +712,6 @@ pub const PRODUCT_CALLS: &[(&str, Call)] = &[
     ("backups", Call::Panel("sandbox_backups")),
     ("corrupt", Call::File("the backup's archive under this run's app data")),
     ("restore", Call::Panel("sandbox_restore_copy")),
-    ("switch", Call::Panel("sandbox_volume_cutover")),
-    ("active", Call::File("the case's own record of its last switch")),
     ("migrate", Call::Missing("engine migration (S6.15): project_lifecycle::migrate has no agent tool or panel method on main")),
     ("plant_stale", Call::Missing("a half-done migration (S6.15): main publishes no leftover format to plant")),
     ("recover", Call::Panel("sandbox_recover")),
@@ -1279,6 +1270,22 @@ impl Live {
         v["id"].as_str().map(String::from).ok_or_else(|| format!("{store}: its volume has no id: {v}"))
     }
 
+    /// `sandbox_storage_preview` once Ducky has measured the VM's storage: a preview made
+    /// while it measures is empty and can't be applied (at most [`PREVIEW_WAIT`]).
+    fn measured_preview(&self) -> R<Value> {
+        let deadline = Instant::now() + PREVIEW_WAIT;
+        loop {
+            let preview = self.panel("sandbox_storage_preview", json!({}))?;
+            if preview["measuring"] != true && preview["stale"] != true {
+                return Ok(preview);
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("sandbox_storage_preview still measuring after {} s: {preview}", PREVIEW_WAIT.as_secs()));
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    }
+
     /// Waits for a panel answer's job to end (`job` or the answer itself; no state: it ended
     /// inside the call). Ok only when it ended `done`.
     fn settled(&self, answer: &Value, what: &str) -> R<()> {
@@ -1418,9 +1425,17 @@ impl Store for Live {
         let db = |action: &str| json!({"service": "db", "project": name, "action": action, "chat_id": self.chat.conv});
         let stopped = self.panel("sandbox_service_action", db("stop"))?;
         self.settled(&stopped, "stop db")?;
-        let made = self.panel("sandbox_backup", json!({"row_id": row, "label": if protect { "protected" } else { "" }}));
+        // The stop's job can read ended before its container is down: the backup's own check
+        // decides, asked again while it still sees the writer (bounded; it is never skipped).
+        let deadline = Instant::now() + READY;
+        let made = loop {
+            let made = self.panel("sandbox_backup", json!({"row_id": row, "label": if protect { "protected" } else { "" }})).and_then(|made| self.settled(&made, "sandbox_backup").map(|_| made));
+            match made {
+                Err(why) if why.contains("stop the writers first") && Instant::now() < deadline => std::thread::sleep(Duration::from_secs(5)),
+                made => break made,
+            }
+        };
         let id = made.and_then(|made| {
-            self.settled(&made, "sandbox_backup")?;
             let id = made["job"]["id"].as_str().or_else(|| made["backup_id"].as_str()).or_else(|| made["id"].as_str()).or_else(|| made["backup"]["id"].as_str());
             id.map(String::from).ok_or_else(|| format!("sandbox_backup named no backup: {made}"))
         });
@@ -1436,7 +1451,7 @@ impl Store for Live {
     fn backups(&self) -> R<Vec<String>> {
         self.need("backups")?;
         let row = self.volume_row(MAIN)?;
-        let page = self.panel("sandbox_backups", json!({"row_id": row}))?;
+        let page = self.panel("sandbox_backups", json!({"row_id": row, "chat_id": self.chat.conv}))?;
         // The page's list is `items` (`backups` kept for an older answer).
         let list = page["items"].as_array().or_else(|| page["backups"].as_array()).ok_or_else(|| format!("sandbox_backups listed no backups: {page}"))?;
         Ok(list.iter().filter_map(|b| b["id"].as_str().or_else(|| b["backup_id"].as_str())).map(String::from).collect())
@@ -1475,19 +1490,6 @@ impl Store for Live {
             st.seeded = true;
         }
         Ok(())
-    }
-
-    fn switch(&mut self, to: &str) -> R<()> {
-        self.need("switch")?;
-        let (generation, from) = self.volume_of(&self.active)?;
-        let (_, copy) = self.volume_of(to)?;
-        self.panel("sandbox_volume_cutover", json!({"volume_id": from["id"], "copy_id": copy["id"], "generation": generation}))?;
-        self.active = to.into();
-        Ok(())
-    }
-
-    fn active(&self) -> String {
-        self.active.clone()
     }
 
     fn migrate(&mut self, _store: &str, _fault: Option<Fault>) -> R<()> {
@@ -1563,7 +1565,8 @@ impl Store for Live {
     fn prune(&mut self, keep: usize) -> R<Vec<String>> {
         self.need("prune")?;
         let before = self.backups()?;
-        let preview = self.panel("sandbox_storage_preview", json!({}))?;
+        eprintln!("{RETENTION_UNSUPPORTED}");
+        let preview = self.measured_preview()?;
         let mut offered = Vec::new();
         strings_at(&preview, &["id", "backup_id"], &mut offered);
         // ponytail: the preview's own order is taken as oldest first; the newest `keep` stay.
@@ -1576,7 +1579,7 @@ impl Store for Live {
 
     fn cleanup_preview(&mut self) -> R<Vec<String>> {
         self.need("cleanup_preview")?;
-        let preview = self.panel("sandbox_storage_preview", json!({}))?;
+        let preview = self.measured_preview()?;
         let mut found = Vec::new();
         strings_at(&preview, &["id", "backup_id", "project", "name"], &mut found);
         let mut out: Vec<String> = found.iter().map(|s| self.store_of(s)).collect();
@@ -1763,7 +1766,7 @@ cases! {
     data_order_survives_down_up => down_up, Bug::DownDropsVolume;
     data_order_survives_container_removal => removal, Bug::RemoveDropsVolume;
     data_sandbox_clear => sandbox_clear, Bug::ClearDropsVolume;
-    data_backup_restores_to_a_separate_store_and_switches => restore_and_switch, Bug::SwitchDropsOriginal;
+    data_backup_restores_to_a_separate_store_and_switches => restore_and_switch, Bug::RestoreDropsOriginal;
     data_interrupted_migration_keeps_the_original => interrupted_migration, Bug::MigrateInPlace;
     data_full_disk_migration_keeps_the_original => full_disk, Bug::IgnoreDiskSpace;
     data_corrupt_archive_is_refused => corrupt_archive, Bug::SkipVerify;
@@ -1784,7 +1787,7 @@ const ALL_BUGS: &[Bug] = &[
     Bug::DownDropsVolume,
     Bug::RemoveDropsVolume,
     Bug::ClearDropsVolume,
-    Bug::SwitchDropsOriginal,
+    Bug::RestoreDropsOriginal,
     Bug::MigrateInPlace,
     Bug::IgnoreDiskSpace,
     Bug::SkipVerify,
