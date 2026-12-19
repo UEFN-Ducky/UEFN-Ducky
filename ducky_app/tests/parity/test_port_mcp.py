@@ -166,7 +166,18 @@ def test_save_mcp_server_connection(both, args) -> None:
 
 @pytest.mark.parametrize("sid", ["builtin_ducky", "nope"])
 def test_test_mcp_server(both, sid) -> None:
-    same(both, "test_mcp_server", sid)
+    """Python's body is gone and its golden froze the built-in count; a built-in group's Test
+    counts its rows in tool_contract.json now, Rust-only tools (no Python registration) included."""
+    from backend.agent.builtin_toolsets import builtin_group_for_tool
+
+    if sid != "builtin_ducky":
+        same(both, "test_mcp_server", sid)
+        return
+    same(both, "test_mcp_server", sid, ignore=("tool_count", "stages"))
+    contract = json.loads((Path(__file__).resolve().parents[2] / "backend/tools/tool_contract.json").read_text(encoding="utf-8"))
+    count = sum(1 for name in contract if builtin_group_for_tool(name) == "builtin_ducky")
+    status, reply = both[1].call("test_mcp_server", "builtin_ducky")
+    assert (status, reply["result"]) == (200, {"ok": True, "tool_count": count, "stages": [{"stage": "list_tools", "ok": True, "tool_count": count}]})
 
 
 def test_test_mcp_plugin(both) -> None:

@@ -185,6 +185,8 @@ WINDOW_ONLY: list[tuple[str, tuple]] = [
     ("voice_win_stt_poll", ("no-such-session", 0, 0)),
     ("voice_win_stt_stop", ("no-such-session",)),
     ("voice_win_stt_cancel", ("no-such-session",)),
+    # The launcher's folder dialog (port_window/pick.rs), asked over its pipe only.
+    ("pick_project_path", ()),
 ]
 
 KNOWN_GAPS: dict[str, str] = {}

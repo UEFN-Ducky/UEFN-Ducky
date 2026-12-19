@@ -505,14 +505,17 @@ def test_linux_walls_read_three_apparmor_states_and_install_the_starter_as_the_p
     # The reason of state 2 is Ducky's text (walls/linux.rs ALLOW_APPARMOR), not unshare's raw line.
     linux_rs = (ROOT / "native_launcher/crates/backend/src/sandbox/walls/linux.rs").read_text(encoding="utf-8")
     assert 'ALLOW_APPARMOR: &str = "Allow Ducky\'s sandbox rule (AppArmor)."' in linux_rs
-    # 1 and 2 are read with podman off the PATH (with it the level is Vm, which carries no
-    # reason); 3 is read on the runner's own PATH.
+    # 1 and 2 are read with podman off the PATH, 3 on the runner's own PATH.
     assert "PATH=$level_path WALLS_LIVE_EXPECT_LEVEL=$1 WALLS_LIVE_EXPECT_REASON=$2 " in run
     hidden = run.index('rm -f "$without/$n/podman"')
     assert hidden < run.index("if PATH=$level_path command -v podman; then") < states[0]
     assert "level_path=$PATH" not in run[:states[1]] and "level_path=$PATH" in third
+    # A podman on PATH is no engine: Linux containers run in Ducky's Lima VM (QEMU with KVM),
+    # which a PC without KVM and QEMU can't use, so the PC's podman never stands in for walls.
     engine_rs = (ROOT / "native_launcher/crates/backend/src/sandbox/vm/engine.rs").read_text(encoding="utf-8")
-    assert 'Os::Linux => linux_engine_on(std::env::var_os("PATH").as_deref())' in engine_rs
+    assert "Os::MacOs | Os::Linux => limactl(paths)," in engine_rs and "linux_engine_on" not in engine_rs
+    linux_state = engine_rs[engine_rs.index("        Os::Linux => {\n            use super::kvm::{self, Kvm};"):]
+    assert linux_state.index("kvm::KVM_MISSING") < linux_state.index("machine_state(os, name, probes)")
 
     # 3: the commands of the package's install script, same owner and mode.
     deb = (ROOT / "build/linux/deb/build_deb.sh").read_text(encoding="utf-8")
