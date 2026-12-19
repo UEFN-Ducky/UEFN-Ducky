@@ -108,6 +108,18 @@ mod tests {
         assert_eq!(int(Some(&json!("1.5"))), 0);
     }
 
+    /// Bytes ed25519-dalek 2 produced for a fixed key: signatures stay the same across
+    /// crate updates.
+    #[test]
+    fn a_fixed_key_signs_as_before() {
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let signer = SigningKey::from_bytes(&[7; 32]);
+        assert_eq!(hex(&signer.verifying_key().to_bytes()), "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c");
+        let signature = signer.sign(b"ducky").to_bytes();
+        assert_eq!(hex(&signature), "1e6cf3e1a37eb2018aed066f201376dc7e8b010075b42345eb358c2a4c88cffb670dd4ab5ddc1cc5856f218353055b5d5ae72d1844323dbde9db03433cf33f0e");
+        assert!(signer.verifying_key().verify(b"ducky", &Signature::from_bytes(&signature)).is_ok());
+    }
+
     #[test]
     fn a_signature_checks_out_only_for_its_record_and_key() {
         let signer = SigningKey::from_bytes(&[7; 32]);

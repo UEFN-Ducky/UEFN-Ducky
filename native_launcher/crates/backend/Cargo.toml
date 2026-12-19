@@ -41,7 +41,7 @@ flate2 = "1"
 caseless = "0.2"
 unicode-normalization = "0.1"
 # Sealed files (store/sealed_file.rs): the file's key is wrapped for an account's X25519 key.
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
 hkdf = "0.12"
 # The privacy scrubber's and the error kinds' rules are Python's patterns (api/privacy.rs).
 regex = "1"
@@ -54,9 +54,9 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 sha1 = "0.10"
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 # Ducky link's key agreement and the remote PCs' signed trust (ducky_link, panel_rest/remote_trust.rs).
-p256 = { version = "0.13", features = ["ecdsa", "ecdh", "pkcs8", "pem"] }
+p256 = { version = "0.14", features = ["ecdsa", "ecdh", "pkcs8", "pem"] }
 # The Store's Ed25519 signature over an app update's manifest (api/update/sign.rs).
-ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+ed25519-dalek = { version = "3", default-features = false }
 # The context meter counts tokens as each provider does (agent/turn/context.rs).
 tiktoken-rs = "0.7"
 # The search embedder's tokenizer.json (search/embedder.rs); onig: the regexes Python's runs.

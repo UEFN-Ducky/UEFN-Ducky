@@ -381,6 +381,16 @@ mod tests {
         }
     }
 
+    /// Bytes x25519-dalek 2 produced for fixed keys: sealed files keep opening across
+    /// crate updates.
+    #[test]
+    fn fixed_keys_agree_as_before() {
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let (a, b) = (StaticSecret::from([7u8; 32]), StaticSecret::from([9u8; 32]));
+        assert_eq!(hex(PublicKey::from(&a).as_bytes()), "13be4feaeaf204c7fd3358fc9c00721881d174278128227ec674f37f7fe97b6d");
+        assert_eq!(hex(a.diffie_hellman(&PublicKey::from(&b)).as_bytes()), "2ffe325b2a26611bf1911325d4a62b33749b8f350d0e88ba91e316acaae66554");
+    }
+
     #[test]
     fn a_wrapped_key_opens_only_for_its_account() {
         let (private, public) = keypair();

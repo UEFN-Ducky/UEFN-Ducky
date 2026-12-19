@@ -62,10 +62,23 @@ pub async fn pc_key(store: &Store) -> Result<SecretKey> {
             return Ok(key);
         }
     }
-    let key = SecretKey::random(&mut aes_gcm::aead::OsRng);
+    let key = new_key();
     let pem = key.to_pkcs8_pem(LineEnding::LF).map_err(|e| e.to_string())?;
     secrets::set_key(store, PC_KEY, &pem).await.map_err(|e| e.0)?;
     Ok(key)
+}
+
+/// A fresh random P-256 key. A 32-byte draw is a valid scalar unless it is zero or past
+/// the curve order (about 1 in 2^32): draw again then.
+fn new_key() -> SecretKey {
+    use aes_gcm::aead::rand_core::RngCore;
+    loop {
+        let mut raw = [0u8; 32];
+        aes_gcm::aead::OsRng.fill_bytes(&mut raw);
+        if let Ok(key) = SecretKey::from_slice(&raw) {
+            return key;
+        }
+    }
 }
 
 fn spki(public: &PublicKey) -> Vec<u8> {
@@ -358,9 +371,27 @@ mod tests {
     use super::*;
 
     fn key() -> (SecretKey, String) {
-        let key = SecretKey::random(&mut aes_gcm::aead::OsRng);
+        let key = new_key();
         let public = B64.encode(spki(&key.public_key()));
         (key, public)
+    }
+
+    /// Bytes p256 0.13 produced for a fixed key: the key file, the public key, the
+    /// signature and the link key stay the same across crate updates.
+    #[test]
+    fn a_fixed_key_signs_and_agrees_as_before() {
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let (mine, theirs) = (SecretKey::from_slice(&[7; 32]).unwrap(), SecretKey::from_slice(&[9; 32]).unwrap());
+        assert_eq!(
+            mine.to_pkcs8_pem(LineEnding::LF).unwrap().as_str(),
+            "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgBwcHBwcHBwcHBwcH\nBwcHBwcHBwcHBwcHBwcHBwcHBwehRANCAAQeGFMv1HVMAvMEHZx1zrM7g//YGsfO\nT+iCzLHJi8WJbqRsMRxOL/QN2Wo2U+bkVEXTLf5Ibs7XXHqQxqGIgcCj\n-----END PRIVATE KEY-----\n"
+        );
+        assert_eq!(hex(&spki(&mine.public_key())), "3059301306072a8648ce3d020106082a8648ce3d030107034200041e18532fd4754c02f3041d9c75ceb33b83ffd81ac7ce4fe882ccb1c98bc5896ea46c311c4e2ff40dd96a3653e6e45445d32dfe486eced75c7a90c6a18881c0a3");
+        let signature: Signature = SigningKey::from(mine.clone()).sign(b"ducky");
+        assert_eq!(hex(&signature.to_bytes()), "2ae10991251cd34507a0b412f8376e051cbabd3d7609edb092cb60afb6b0d77803b91ae30ff277038e7af9d1c7ee910c6f9f13cca6f0e5905eb7faed57adc1ca");
+        let shared = p256::ecdh::diffie_hellman(mine.to_nonzero_scalar(), theirs.public_key().as_affine());
+        assert_eq!(hex(shared.raw_secret_bytes()), "69d220c6ab7e6194927a8ca5da112e573c08dfccb743d3f7f76900484511feb5");
+        assert_eq!(SecretKey::from_pkcs8_pem(&mine.to_pkcs8_pem(LineEnding::LF).unwrap()).unwrap(), mine);
     }
 
     #[test]
