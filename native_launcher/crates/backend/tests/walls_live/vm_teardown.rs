@@ -13,9 +13,11 @@ use backend::sandbox::vm::uninstall::{windows_data, windows_machine_env, windows
 
 /// Whether the VM kept in `app_data` (a backend's `UEFN-Ducky` data folder) is this case's to
 /// remove: not one a shared `WALLS_LIVE_DATA` folder holds, and never the person's own
-/// (`person` is this test process's real `LOCALAPPDATA`).
+/// (`person` is this test process's real `LOCALAPPDATA`; their data folder is exactly
+/// `<person>/UEFN-Ducky`). A case folder under it (a target dir in a Ducky sandbox, as
+/// `.../UEFN-Ducky/sandboxes/<chat>/work/target/tmp/...`) is still the case's.
 pub fn owns(app_data: &Path, shared: Option<&Path>, person: Option<&Path>) -> bool {
-    !shared.is_some_and(|s| app_data.starts_with(s)) && !person.is_some_and(|p| app_data.starts_with(p))
+    !shared.is_some_and(|s| app_data.starts_with(s)) && person.is_none_or(|p| app_data != p.join("UEFN-Ducky"))
 }
 
 /// Removes the Podman machine Ducky made in `app_data` when [`owns`] says it is the case's:
@@ -65,6 +67,8 @@ fn a_case_removes_only_the_vm_it_made() {
     assert!(owns(case, Some(shared), Some(person)), "a shared folder elsewhere changes nothing");
     assert!(!owns(&shared.join("UEFN-Ducky"), Some(shared), Some(person)), "WALLS_LIVE_DATA's VM stays");
     assert!(!owns(&person.join("UEFN-Ducky"), None, Some(person)), "the person's own VM stays");
+    let in_sandbox = person.join("UEFN-Ducky/sandboxes/chat/work/target/tmp/desktop-fixture/fx/ducky/local/UEFN-Ducky");
+    assert!(owns(&in_sandbox, None, Some(person)), "a case folder inside a Ducky sandbox is the case's");
     // No machine made there: nothing runs, nothing is removed.
     remove_own_vm(&std::env::temp_dir().join("walls-live-no-vm-here"), None);
 }

@@ -29,6 +29,7 @@
 //! run's folder and `corrupt` refuses to touch them, so that case reads untested).
 
 use super::support::*;
+use backend::sandbox::vm::uninstall::windows_data;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -1875,10 +1876,68 @@ impl Drop for Live {
         }
         // A case that removed the Linux VM took its volumes with it: nothing is left to remove.
         let volumes = if self.removed { Vec::new() } else { remove_volumes(&ids, |method, args| self.panel(method, args)) };
+        let machine = self.remove_own_machine();
         *self.untested.lock().unwrap_or_else(|p| p.into_inner()) = hit;
         fail_if_left(&left);
         fail_if_volumes_left(&volumes);
+        if let Some(why) = machine.filter(|_| !std::thread::panicking()) {
+            panic!("{why}");
+        }
     }
+}
+
+impl Live {
+    /// The machine this run made in its own folder goes through the product's own removal
+    /// (`--remove-sandbox-vm`) while the backend still runs it and the folder that holds its
+    /// Podman is there: a stopped machine, or one whose Podman went with the folder, is one the
+    /// product rightly refuses. A machine still registered afterwards is the answer, naming it.
+    /// A shared `WALLS_LIVE_DATA` VM and the person's own are never touched.
+    // ponytail: Windows only (the machine is a WSL distro); add `limactl list -q` with the
+    // folder's LIMA_HOME when the live data cases run on a Mac.
+    fn remove_own_machine(&self) -> Option<String> {
+        let data = app_data(&self.root);
+        let person = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        if !cfg!(windows) || !crate::vm_teardown::owns(&data, shared_data().as_deref(), person.as_deref()) {
+            return None;
+        }
+        let name = std::fs::read_to_string(windows_data(&data).join("machine-name")).ok()?;
+        let machine = name.trim();
+        let removed = match backend_exe() {
+            Some(exe) => {
+                let mut cmd = isolated(&exe, &self.root);
+                cmd.arg("--remove-sandbox-vm");
+                run_limited(cmd, UP).map(|_| ())
+            }
+            None => Err("no backend binary".into()),
+        };
+        let distro = format!("podman-{machine}");
+        match wsl_distros() {
+            Ok(names) if !names.contains(&distro) => None,
+            Ok(_) => Some(format!("this run's machine {machine} is still registered after --remove-sandbox-vm: {}", removed.err().unwrap_or_else(|| "it answered ok".into()))),
+            Err(why) => Some(format!("can't tell whether this run's machine {machine} is gone: {why}")),
+        }
+    }
+}
+
+/// `wsl -l -q`: every registered distro (WSL writes UTF-16 unless `WSL_UTF8` is set).
+fn wsl_distros() -> R<Vec<String>> {
+    let out = Command::new("wsl.exe").args(["-l", "-q"]).env_remove("WSL_UTF8").stdin(Stdio::null()).output().map_err(|e| format!("wsl -l -q: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("wsl -l -q answered {}", out.status));
+    }
+    Ok(distro_names(&out.stdout))
+}
+
+fn distro_names(utf16: &[u8]) -> Vec<String> {
+    let wide: Vec<u16> = utf16.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    String::from_utf16_lossy(&wide).lines().map(|l| l.trim_matches(|c: char| c.is_whitespace() || c == '\0' || c == '\u{feff}').to_string()).filter(|l| !l.is_empty()).collect()
+}
+
+#[test]
+fn wsl_list_reads_each_distro_once() {
+    let text = "\u{feff}Ubuntu-24.04\r\npodman-uefn-ducky-e5102677\r\n\r\n";
+    let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    assert_eq!(distro_names(&bytes), ["Ubuntu-24.04", "podman-uefn-ducky-e5102677"]);
 }
 
 // ---------------------------------------------------------------- running a case
