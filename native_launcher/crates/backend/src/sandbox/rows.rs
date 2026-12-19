@@ -395,7 +395,8 @@ pub fn chat_rows(inv: &Inventory) -> Vec<Value> {
                 _ => name.clone(),
             };
             json!({
-                "id": id, "conv_id": conv_id, "name": name, "kind": kind,
+                // `owner_chat` as the Sandbox tab's rows name it: the same project, the same field.
+                "id": id, "conv_id": conv_id, "owner_chat": conv_id, "name": name, "kind": kind,
                 "running": if snap.live { json!(up) } else { Value::Null },
                 "state": if !snap.live { "saved" } else if up { "running" } else { "stopped" },
                 // Published ports are bound to 127.0.0.1 in the VM and forwarded: all open.
@@ -626,6 +627,7 @@ mod tests {
         assert_eq!(shop["open_ports"], shop["ports"]);
         assert_eq!(shop["networks"], json!(["shop_default"]));
         assert_eq!(shop["launched"], 1700000100.0);
+        assert_eq!((&shop["owner_chat"], &shop["conv_id"]), (&json!("chat-a"), &json!("chat-a")));
         let logs = container_rows(&inv);
         assert!(crate::sandbox::vm::logs::find(&logs, "chat-a", "stack", "shop", "db").is_ok());
     }

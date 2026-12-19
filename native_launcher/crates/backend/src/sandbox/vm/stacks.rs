@@ -438,7 +438,7 @@ fn volume_decls(model: &Value) -> Value {
 
 /// Every service's containers carry `ducky.chat`, as Ducky's other containers do: the Sandbox
 /// tab lists them under their chat and its project actions and clear find them.
-fn attach_owner(model: &mut Value, chat: &str) {
+pub(crate) fn attach_owner(model: &mut Value, chat: &str) {
     for service in model.get_mut("services").and_then(Value::as_object_mut).into_iter().flat_map(|s| s.values_mut()) {
         if !service["labels"].is_object() {
             service["labels"] = json!({});

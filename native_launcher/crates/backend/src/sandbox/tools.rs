@@ -795,7 +795,7 @@ fn later(args: &Value, what: super::vm::Later) -> Option<Value> {
 /// A base image never carries credentials (`user:token@registry/...`); a private base pulls
 /// with the grant the engine holds.
 // ponytail: no S7.18 base-image policy on main yet; call it here when it lands.
-fn bases_ok(bases: &[String]) -> Result<(), String> {
+pub(crate) fn bases_ok(bases: &[String]) -> Result<(), String> {
     match bases.iter().find(|b| b.split_once('@').is_some_and(|(before, _)| !before.contains('/') && before.contains(':'))) {
         Some(_) => Err("A base image can't carry credentials; connect the registry on the Sandbox tab's Images page.".into()),
         None => Ok(()),
@@ -969,6 +969,11 @@ impl StackImages {
         }
         Ok(missing)
     }
+}
+
+/// `owner`'s [`StackImages`]: the Compose page's service jobs pull through them too.
+pub(crate) fn stack_images(owner: &super::vm::OwnerKey) -> impl stacks::Images {
+    StackImages { owner: owner.clone(), chat: owner.chat.clone() }
 }
 
 impl stacks::Images for StackImages {

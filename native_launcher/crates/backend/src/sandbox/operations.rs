@@ -522,6 +522,7 @@ impl Operations {
             self.write(rec);
             let (key, owner, gen) = (rec.key.clone(), rec.owner.clone(), rec.generation);
             drop(g);
+            note(&key, &owner, &slot.1, gen, "started");
 
             let out = std::panic::catch_unwind(AssertUnwindSafe(|| match &action {
                 Action::Run(job) => self.engine.run(&key, &owner, job).map(Some),
@@ -567,9 +568,17 @@ impl Operations {
         rec.outcome = outcome;
         self.write(rec);
         let job = rec.snapshot();
+        let generation = rec.generation;
         self.prune(&mut g);
         self.turn.notify_all();
         drop(g);
+        let ended = match &job.state {
+            JobState::Succeeded => "done".to_string(),
+            JobState::Failed(why) | JobState::Uncertain(why) => format!("failed: {why}"),
+            JobState::Cancelled => "cancelled".to_string(),
+            other => format!("{other:?}").to_lowercase(),
+        };
+        note(&job.key, &job.owner, &job.resource, generation, &ended);
         self.release_temps(&job, &release);
         job
     }
@@ -744,6 +753,15 @@ fn decode(line: &str) -> Option<Rec> {
         cancel: false,
     })
 }
+/// A job's start or end on its service's timeline (`sandbox_timeline`): the engine's own
+/// events are about containers, and a build or pull cancelled before one exists left none.
+fn note(key: &OperationKey, owner: &OwnerKey, resource: &str, generation: Generation, what: &str) {
+    use super::events::{store, Draft, Kind};
+    let verb = key.0.split('/').next().unwrap_or_default();
+    let draft = Draft { service: resource.into(), kind: Kind::Operation, generation: generation.0, action: verb.into(), op_id: Some(key.0.clone()), detail: json!(format!("{verb} {what}")), ..Draft::default() };
+    store().append(&owner.chat, &owner.sandbox, draft);
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -1229,5 +1247,17 @@ mod tests {
         assert_eq!(ops.status(job.id, &owner()).unwrap(), Job { progress: Vec::new(), journal_error: None, ..job });
         assert_eq!(journal.load().unwrap().len(), 1);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_job_puts_its_start_and_end_on_its_services_timeline() {
+        use crate::sandbox::events::{store, Reader};
+        let engine = TestEngine::with(|_| {});
+        let ops = open(&engine, &Arc::new(MemJournal::default()), 2);
+        ops.start(run_req("up/t/shop/timeline-web@0", "timeline-web")).unwrap();
+        let o = owner();
+        let page = store().page(Reader::Ui, &o.chat, &o.sandbox, 0, 100).unwrap();
+        let said: Vec<String> = page.events.iter().filter(|e| e.draft.service == "timeline-web").filter_map(|e| e.draft.detail.as_str().map(String::from)).collect();
+        assert_eq!(said, ["up started", "up done"]);
     }
 }

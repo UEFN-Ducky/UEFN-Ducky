@@ -1001,7 +1001,9 @@ fn service_change(name: &str, args: &Fields) -> Result<crate::sandbox::project_s
     if chat.is_empty() {
         return Err(refusal("invalid", format!("{name} needs the chat whose service it changes (chat_id)."), None));
     }
-    let project = Some(pick(args, "project")).filter(|p| !p.is_empty()).unwrap_or_else(|| chat.clone());
+    // The Compose page names the service only: the chat's applied project that runs it (the
+    // stack ledger), else the chat's own lone containers.
+    let project = Some(pick(args, "project")).filter(|p| !p.is_empty()).or_else(|| ledger_project(&chat, &resource)).unwrap_or_else(|| chat.clone());
     // ponytail: no request id from the page = a fresh one, so a resend is a second job; the
     // page sends `request_id` to make retries land on the first.
     let request = Some(pick(args, "request_id")).filter(|r| !r.is_empty()).unwrap_or_else(crate::api::uuid4);
@@ -1020,6 +1022,16 @@ fn service_change(name: &str, args: &Fields) -> Result<crate::sandbox::project_s
         last_good: None,
         temps: Vec::new(),
     })
+}
+
+/// The name of `chat`'s applied compose project that runs `service`, from the stack ledger.
+/// A unit test never reads this install's ledger.
+fn ledger_project(chat: &str, service: &str) -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
+    let stacks = crate::sandbox::vm::stacks::production().ok()?;
+    stacks.mine(chat).into_iter().find(|s| s.services.iter().any(|n| n == service)).map(|s| s.name)
 }
 
 // ── the Images page: registry logins, image preview, new saved containers ───────────
@@ -1296,6 +1308,7 @@ fn compose_files(root: &Path, names: &[String]) -> Result<Vec<PathBuf>, Value> {
 /// then planned by `compose_preview::preview`. A clean preview's inputs are kept by its
 /// token (`token` in the answer) for apply.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::disallowed_methods)] // blocking already: it runs the compose resolve (the panel's blocking pool)
 fn preview_with(chat: &str, root: &Path, inputs: &Value, dir: &Path, store: &KeptStore, now: u64, resolve: impl FnOnce(&Path, &str) -> Result<String, String>, facts: impl FnOnce(&str) -> compose_preview::Facts) -> Value {
     let strings = |key: &str| -> Vec<String> { inputs.get(key).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect() };
     let files = match compose_files(root, &strings("files")) {
@@ -1303,7 +1316,10 @@ fn preview_with(chat: &str, root: &Path, inputs: &Value, dir: &Path, store: &Kep
         Err(refused) => return refused,
     };
     let profiles = strings("profiles");
-    let folder = files[0].parent().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    // The project is the file's own top-level `name:`, as compose names it, else its folder:
+    // the resolve's `-p` overrides `name:`, so the folder alone named every project after it.
+    let own_name = std::fs::read_to_string(&files[0]).ok().and_then(|text| serde_norway::from_str::<Value>(&text).ok()).and_then(|model| model["name"].as_str().map(String::from)).filter(|n| !n.is_empty());
+    let folder = own_name.unwrap_or_else(|| files[0].parent().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
     // ponytail: compose resolves the base file; override files are read and fingerprinted by preview, not merged into the model.
     let resolved: Value = match resolve(&files[0], &folder).and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string())) {
         Ok(model) => model,
@@ -1458,17 +1474,26 @@ fn compose_preview_live(args: &Fields) -> Value {
     })
 }
 
+/// How long the Compose page's apply waits for its jobs: a build or pull runs for minutes and
+/// the panel call ends at 30 s. Past it the apply answers the jobs started so far (running);
+/// they go on, and the Activity page follows them.
+const APPLY_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
 fn compose_apply_live(args: &Fields) -> Value {
     use crate::sandbox::project_services;
-    apply_with(
-        args,
-        &compose_dir(),
-        &KEPT,
-        compose_preview::now_secs(),
-        |kept| live_facts(&kept.chat, &kept.project, &kept.root),
-        |owner, service| project_services::Checks::generation(project_services::checks(), owner, service),
-        |change| project_services::submit(project_services::operations(), project_services::checks(), change),
-    )
+    let (owned, token, chat) = (args.clone(), pick(args, "token"), asking_chat(args));
+    let apply = move || {
+        apply_with(
+            &owned,
+            &compose_dir(),
+            &KEPT,
+            compose_preview::now_secs(),
+            |kept| live_facts(&kept.chat, &kept.project, &kept.root),
+            |owner, service| project_services::Checks::generation(project_services::checks(), owner, service),
+            |change| project_services::submit(project_services::operations(), project_services::checks(), change),
+        )
+    };
+    project_services::within(APPLY_WAIT, apply, || json!({"ok": true, "jobs": project_services::started(project_services::operations(), &chat, &token)}))
 }
 
 /// `sandbox_compose_services()`: `{services: ServiceState[]}` from the inventory's cache (no
@@ -1534,6 +1559,8 @@ fn page_job(job: &Job, rows: &[Row]) -> Value {
         "action": action,
         "kind": format!("service {action}"),
         "resource": job.resource,
+        // Every chat's jobs share the page when no chat asks: each names its own.
+        "chat": job.owner.chat,
         "state": state,
         "started": 0,
         "ended": null,
@@ -3689,6 +3716,7 @@ mod tests {
         let all = jobs_answer(&Fields::new(), &rows, &journal);
         assert_eq!(all["items"][0]["id"], "9", "{all}");
         assert_eq!(all["items"].as_array().unwrap().len(), 5);
+        assert!(all["items"].as_array().unwrap().iter().all(|j| j["chat"].as_str().is_some_and(|c| c.starts_with("chat-"))), "each job names its chat: {all}");
         let failed = job_answer(&fields(&[("job_id", json!("5"))]), &rows, &journal);
         assert_eq!((&failed["job"]["state"], &failed["job"]["error"]), (&json!("failed"), &json!("VM operation not available: run")), "{failed}");
         // The dispatch hands the tab every chat's jobs for `""`.
@@ -4797,6 +4825,23 @@ mod tests {
         }
         assert!(store.lock().unwrap().is_empty(), "nothing is kept");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_files_own_name_is_its_project_else_its_folder() {
+        let root = scratch("compose-name");
+        let folder = root.join("work").join("page");
+        std::fs::create_dir_all(&folder).unwrap();
+        for (text, want) in [("name: page-7\nservices: {}\n", "page-7"), ("services: {}\n", "page")] {
+            std::fs::write(folder.join("compose.yaml"), text).unwrap();
+            let mut asked = String::new();
+            preview_with("chat-a", &root, &json!({"files": ["work/page/compose.yaml"]}), &root, &KeptStore::default(), 1, |_, project| {
+                asked = project.to_string();
+                Err("stop here".into())
+            }, |_| panic!("no facts after a failed resolve"));
+            assert_eq!(asked, want, "{text}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

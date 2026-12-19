@@ -15,7 +15,7 @@
 #![allow(clippy::disallowed_methods)] // sync code only (no async fn here): async callers wrap it in spawn_blocking
 
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
@@ -183,7 +183,7 @@ pub fn submit(ops: &Operations, checks: &dyn Checks, change: Change) -> Result<V
     }
     let payload = match &change.input {
         Input::None => None,
-        Input::Compose { model, root, joined } => Some(check_compose(model, root, joined)?.to_string()),
+        Input::Compose { model, root, joined } => Some(compose_payload(model, root, joined, &change.owner)?),
         Input::Kube { yaml, dir } => Some(check_kube(yaml, dir, &change.owner)?),
     };
     if let Some(g) = grant {
@@ -199,6 +199,11 @@ pub fn submit(ops: &Operations, checks: &dyn Checks, change: Change) -> Result<V
         return Err(format!("{} changed since the preview (generation {} → {}); preview again", change.resource, change.seen.0, now.0));
     }
 
+    // The stack ledger, as `stack_up` keeps it: the agent's clear and the tab's project actions
+    // find the project (the page's apply wrote none, so a clear removed nothing).
+    if let (false, Input::Compose { .. }, Some(payload)) = (cfg!(test), &change.input, &payload) {
+        record_stack(&change.owner, payload)?;
+    }
     let mut args = vec![change.verb.word().to_string(), change.resource.clone()];
     args.extend(change.args.iter().cloned());
     args.extend(payload);
@@ -222,6 +227,57 @@ pub fn submit(ops: &Operations, checks: &dyn Checks, change: Change) -> Result<V
         _ => None,
     };
     Ok(answer(&first, fallback.as_ref(), grant))
+}
+
+/// The checked compose copy a job carries, made Ducky's as `stack_up` makes its own: every
+/// service carries its chat (`stacks::attach_owner`), so the tab lists its rows under that
+/// chat and a clear finds them; a `build:` service is named [`build_image`], which
+/// [`jobs_recorded`] builds before `up` (compose's own default name was never built).
+fn compose_payload(model: &Value, root: &Path, joined: &[String], owner: &OwnerKey) -> Result<String, String> {
+    let mut checked = check_compose(model, root, joined)?;
+    super::vm::stacks::attach_owner(&mut checked, &owner.chat);
+    for (name, service) in checked.get_mut("services").and_then(Value::as_object_mut).into_iter().flatten() {
+        if service.get("build").is_some_and(Value::is_object) {
+            service["image"] = json!(build_image(owner, name));
+            service["pull_policy"] = json!("never");
+        }
+    }
+    Ok(checked.to_string())
+}
+
+/// Where a compose service's build lands: the chat's own image name (`vm::build::image_name`),
+/// in Podman's local store, so `up --pull never` finds it.
+fn build_image(owner: &OwnerKey, service: &str) -> String {
+    format!("localhost/{}", super::vm::build::image_name(owner, service))
+}
+
+/// The owner's compose project in the stack ledger (`stacks::Stacks::record_up`).
+fn record_stack(owner: &OwnerKey, payload: &str) -> Result<(), String> {
+    use super::vm::stacks::{production, project_name, Stack};
+    let model: Value = serde_json::from_str(payload).map_err(|error| format!("the checked compose copy is not JSON: {error}"))?;
+    let stacks = production()?;
+    let services = model.get("services").and_then(Value::as_object).map(|s| s.keys().cloned().collect()).unwrap_or_default();
+    let stack = Stack { chat: owner.chat.clone(), name: owner.sandbox.clone(), project: project_name(&owner.chat, &owner.sandbox), digest: stacks.store_checked(&model)?, file: String::new(), services };
+    stacks.record_up(stack)
+}
+
+/// `work` on its own thread: its answer when it ends within `wait`, else `pending()` (the work
+/// goes on).
+pub fn within(wait: Duration, work: impl FnOnce() -> Value + Send + 'static, pending: impl FnOnce() -> Value) -> Value {
+    let (sent, got) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sent.send(work());
+    });
+    got.recv_timeout(wait).unwrap_or_else(|_| pending())
+}
+
+/// The jobs `chat`'s requests `{token}/<service>` started so far, as [`submit`] answers each.
+pub fn started(ops: &Operations, chat: &str, token: &str) -> Vec<Value> {
+    if token.is_empty() {
+        return Vec::new();
+    }
+    let mark = format!("/{token}/");
+    ops.list(chat).iter().filter(|j| j.key.0.contains(&mark) && !j.key.0.ends_with("#last-good")).map(|j| answer(j, None, None)).collect()
 }
 
 fn answer(first: &Job, fallback: Option<&Job>, grant: Option<&str>) -> Value {
@@ -344,10 +400,100 @@ pub fn checks() -> &'static dyn Checks {
 pub fn service_jobs(job: &JobSpec, owner: &OwnerKey) -> Result<Vec<JobSpec>, String> {
     // A unit test never writes this install's index; `jobs_recorded` takes a test's own.
     let recording = (!cfg!(test)).then(Recording::this_ducky);
+    let ledgered;
+    let job = if cfg!(test) { job } else {
+        ledgered = with_ledger_copy(job, owner);
+        &ledgered
+    };
     if !cfg!(test) {
         store_payload(job)?;
+        if let [verb, svc, rest @ ..] = job.args.as_slice() {
+            if verb == "up" || verb == "update" {
+                // `up --pull never` never fetches (and brings the service's dependencies up
+                // too): every image the project runs is pulled first, as `stack_up` pulls them.
+                super::vm::stacks::Images::pull(&super::tools::stack_images(owner), &run_images(rest.last()))?;
+                if let Some(build) = service_build(rest.last(), owner, svc) {
+                    ready_build(&build, owner)?;
+                }
+            }
+        }
     }
     jobs_recorded(job, owner, &super::containers::service_steps, recording.as_ref())
+}
+
+/// The verbs that act on a compose project's service through its compose copy.
+const PROJECT_VERBS: [&str; 7] = ["up", "update", "recover", "start", "stop", "restart", "down"];
+
+/// A Compose page button on a project's service carries no compose copy: the stack ledger's
+/// (the apply wrote it) is added, so compose acts on that project and not on a lone
+/// container of the same name.
+fn with_ledger_copy(job: &JobSpec, owner: &OwnerKey) -> JobSpec {
+    let mut job = job.clone();
+    let (verb, svc) = match job.args.as_slice() {
+        [verb, svc, rest @ ..] if PROJECT_VERBS.contains(&verb.as_str()) && !rest.last().is_some_and(|a| a.starts_with('{')) => (verb.clone(), svc.clone()),
+        _ => return job,
+    };
+    let Ok(stacks) = super::vm::stacks::production() else { return job };
+    let Some(stack) = stacks.mine(&owner.chat).into_iter().find(|s| s.name == owner.sandbox && s.services.contains(&svc)) else { return job };
+    match stacks.read_checked(&stack.digest) {
+        Ok(text) => job.args.push(text),
+        Err(why) => eprintln!("[sandbox] {verb} {svc}: the project's compose copy is gone ({why}); acting on the container alone"),
+    }
+    job
+}
+
+/// The images the checked copy `payload` runs, once each; a `build:` service's own image is
+/// built, never pulled.
+fn run_images(payload: Option<&String>) -> Vec<String> {
+    let model: Value = payload.and_then(|p| serde_json::from_str(p).ok()).unwrap_or_default();
+    let mut out: Vec<String> = Vec::new();
+    for service in model["services"].as_object().into_iter().flat_map(|s| s.values()).filter(|s| s.get("build").is_none()) {
+        if let Some(image) = service["image"].as_str().filter(|i| !i.is_empty() && !out.iter().any(|seen| seen == i)) {
+            out.push(image.to_string());
+        }
+    }
+    out
+}
+
+/// A `build:` service of the checked copy, as its build step needs it.
+struct ServiceBuild {
+    image: String,
+    context: PathBuf,
+    dockerfile: Option<PathBuf>,
+    /// `--target=` and `--build-arg=` flags, one word each.
+    flags: Vec<String>,
+}
+
+/// `svc`'s build in the checked copy `payload`, when it has one.
+fn service_build(payload: Option<&String>, owner: &OwnerKey, svc: &str) -> Option<ServiceBuild> {
+    let model: Value = serde_json::from_str(payload?).ok()?;
+    let service = &model["services"][svc];
+    let build = service["build"].as_object()?;
+    let context = PathBuf::from(build.get("context").and_then(Value::as_str).unwrap_or("."));
+    let dockerfile = build.get("dockerfile").and_then(Value::as_str).map(|file| context.join(file));
+    let mut flags: Vec<String> = build.get("target").and_then(Value::as_str).map(|t| format!("--target={t}")).into_iter().collect();
+    for (key, value) in build.get("args").and_then(Value::as_object).into_iter().flatten() {
+        if let Some(value) = value.as_str() {
+            flags.push(format!("--build-arg={key}={value}"));
+        }
+    }
+    let image = service["image"].as_str().map_or_else(|| build_image(owner, svc), String::from);
+    Some(ServiceBuild { image, context, dockerfile, flags })
+}
+
+/// What a service build needs before its steps run, as `sandbox_image_build` checks it: no link
+/// in the context leaves the chat's sandbox, the bases are allowed, and the ones the VM lacks
+/// are pulled through the registry's rules (`podman build --pull=never` never fetches).
+fn ready_build(build: &ServiceBuild, owner: &OwnerKey) -> Result<(), String> {
+    super::builds::links_stay_inside(&build.context, &owner.chat)?;
+    let file = build.dockerfile.clone().unwrap_or_else(|| {
+        let default = build.context.join("Containerfile");
+        if default.is_file() { default } else { build.context.join("Dockerfile") }
+    });
+    let text = std::fs::read_to_string(&file).map_err(|error| format!("{}: {error}", file.display()))?;
+    let bases = super::vm::build::base_images(&text);
+    super::tools::bases_ok(&bases)?;
+    super::builds::fetch_bases(registry::shared(), owner, &bases, &super::builds::history(&owner.chat))
 }
 
 /// Writes the checked payload `submit` appended to the stack store, so the `-f` path
@@ -420,30 +566,45 @@ fn jobs_recorded(job: &JobSpec, owner: &OwnerKey, image_steps: &ImageSteps<'_>, 
         tail.push(svc);
         compose(checked.as_deref(), &tail)
     };
+    let recorded = |args: Vec<String>| -> Vec<String> {
+        match recording.map(|recording| record_build(recording, owner, svc, args.clone())) {
+            Some(Ok((recorded, _))) => recorded,
+            // ponytail: a step list has no output of its own, so the reason goes to Ducky's log.
+            Some(Err(why)) => {
+                eprintln!("[sandbox] {svc}'s image is built unrecorded, so storage cleanup won't offer it: {why}");
+                args
+            }
+            None => args,
+        }
+    };
     let build = || -> Result<JobSpec, String> {
         if job.cwd.is_none() {
             return Err(format!("{verb} {svc}: a build needs the project folder as the job's cwd"));
         }
-        let mut args = build_args(&image_name(owner, svc), None, ".", rest.iter().any(|a| a == "--no-cache"));
-        if let Some(recording) = recording {
-            match record_build(recording, owner, svc, args.clone()) {
-                Ok((recorded, _)) => args = recorded,
-                // ponytail: a step list has no output of its own, so the reason goes to Ducky's log.
-                Err(why) => eprintln!("[sandbox] {svc}'s image is built unrecorded, so storage cleanup won't offer it: {why}"),
-            }
-        }
-        Ok(podman(args))
+        Ok(podman(recorded(build_args(&image_name(owner, svc), None, ".", rest.iter().any(|a| a == "--no-cache")))))
+    };
+    // A `build:` service of the checked copy: built into its image before `up` reads it.
+    let built = || -> Result<Option<JobSpec>, String> {
+        let Some(b) = service_build(rest.last(), owner, svc) else { return Ok(None) };
+        let seen = |path: &Path| super::vm::paths::client_path(&path.to_string_lossy()).ok_or_else(|| format!("Ducky's Linux VM can't see '{}'.", path.display()));
+        let dockerfile = b.dockerfile.as_deref().map(seen).transpose()?;
+        let mut args = build_args(&b.image, dockerfile.as_deref(), &seen(&b.context)?, false);
+        let at = args.len() - 1;
+        args.splice(at..at, b.flags);
+        Ok(Some(podman(recorded(args))))
     };
     Ok(match verb {
-        "up" => vec![podman(up(&[]))],
+        "up" => built()?.into_iter().chain([podman(up(&[]))]).collect(),
         "recover" => vec![podman(compose(None, &["up", "-d", "--no-build", "--pull", "never", svc]))],
-        "update" => vec![podman(up(&["--force-recreate", "--no-deps"]))],
+        "update" => built()?.into_iter().chain([podman(up(&["--force-recreate", "--no-deps"]))]).collect(),
         // One service is one container (`containers::service_container`): plain podman. `podman
         // compose` here ran the PC's own Docker Desktop docker-compose as Podman's external
         // provider (S9.23). A name is always this chat's own container.
+        // A compose project's service (its copy came along): compose acts on that project.
+        "start" | "stop" | "restart" if checked.is_some() => vec![podman(compose(checked.as_deref(), &[verb, svc]))],
         "start" | "stop" | "restart" => vec![podman(vec![verb.to_string(), own_container(owner, svc)])],
-        "down" if svc == owner.sandbox => vec![podman(compose(None, &["down", "--remove-orphans"]))],
-        "down" => vec![podman(compose(None, &["rm", "--stop", "--force", svc]))],
+        "down" if svc == owner.sandbox => vec![podman(compose(checked.as_deref(), &["down", "--remove-orphans"]))],
+        "down" => vec![podman(compose(checked.as_deref(), &["rm", "--stop", "--force", svc]))],
         "pull" => {
             let reference = rest.first().map_or(svc, String::as_str);
             image_ok(reference)?;
@@ -1284,6 +1445,94 @@ mod tests {
         let err = jobs_with(&svc_job(&["rebuild", "api", "--image", "shop/api:dev"], None, &[]), &shop(), &failing).unwrap_err();
         assert_eq!(err, "shop/api:dev isn't in the cache", "service_steps' error passes through unchanged");
         assert!(jobs_with(&svc_job(&["create", "api", "--image"], None, &[]), &shop(), &steps).is_err(), "no image named");
+    }
+
+    /// A checked copy for `shop`: `api` builds from `work/api` (target dev, one build arg),
+    /// `web` runs an image. Answers the payload and `api`'s context.
+    fn built_payload(tag: &str) -> (PathBuf, String, String) {
+        let root = std::env::temp_dir().join(format!("ducky-ps-{tag}-{}", std::process::id()));
+        let context = root.join("work").join("api");
+        std::fs::create_dir_all(&context).unwrap();
+        let context = context.to_string_lossy().into_owned();
+        let model = json!({"name": "shop", "services": {
+            "api": {"build": {"context": context, "dockerfile": "Dockerfile", "target": "dev", "args": {"MODE": "fast"}}},
+            "web": {"image": "nginx:1.27"},
+        }});
+        let payload = compose_payload(&model, &root, &[], &shop()).unwrap();
+        (root, payload, context)
+    }
+
+    #[test]
+    fn a_compose_change_labels_every_service_with_its_chat_and_names_a_build() {
+        let (root, payload, _) = built_payload("owner");
+        let model: Value = serde_json::from_str(&payload).unwrap();
+        for svc in ["api", "web"] {
+            assert_eq!(model["services"][svc]["labels"]["ducky.chat"], "chat-1", "{svc}: {model}");
+        }
+        assert_eq!(model["services"]["api"]["image"], build_image(&shop(), "api"));
+        assert!(build_image(&shop(), "api").starts_with("localhost/ducky-"), "the chat's own build name");
+        assert_eq!(model["services"]["api"]["pull_policy"], "never");
+        assert_eq!(model["services"]["web"]["image"], "nginx:1.27", "an image service keeps its image");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_up_pulls_every_image_the_project_runs_but_never_a_built_one() {
+        let (root, payload, _) = built_payload("pulls");
+        assert_eq!(run_images(Some(&payload)), ["nginx:1.27"], "api is built, web pulls");
+        assert!(run_images(None).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_projects_buttons_act_through_its_compose_copy() {
+        let (root, payload, _) = built_payload("buttons");
+        let asked = std::sync::Mutex::new(Vec::new());
+        let steps = fake_steps(&asked);
+        for (verb, tail) in [("start", vec!["start", "web"]), ("stop", vec!["stop", "web"]), ("restart", vec!["restart", "web"]), ("down", vec!["rm", "--stop", "--force", "web"])] {
+            let jobs = jobs_with(&svc_job(&[verb, "web", &payload], None, &[]), &shop(), &steps).unwrap();
+            let args = &jobs[0].args;
+            assert_eq!(args[..3], ["compose", "-p", p().as_str()], "{verb}: {args:?}");
+            assert_eq!(args[3], "-f", "{verb}: the project's copy");
+            assert_eq!(args[5..], tail, "{verb}");
+        }
+        assert_eq!(PROJECT_VERBS.len(), 7);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn work_past_its_wait_answers_what_stands_and_goes_on() {
+        let quick = within(Duration::from_secs(5), || json!("done"), || json!("pending"));
+        assert_eq!(quick, "done");
+        let (sent, got) = std::sync::mpsc::channel();
+        let slow = within(Duration::from_millis(50), move || {
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = sent.send(());
+            json!("done")
+        }, || json!("pending"));
+        assert_eq!(slow, "pending");
+        got.recv_timeout(Duration::from_secs(5)).expect("the work went on after the answer");
+    }
+
+    #[test]
+    fn a_build_service_is_built_before_its_up() {
+        let (root, payload, context) = built_payload("build");
+        let asked = std::sync::Mutex::new(Vec::new());
+        let steps = fake_steps(&asked);
+        let dockerfile = Path::new(&context).join("Dockerfile").to_string_lossy().into_owned();
+        let image = build_image(&shop(), "api");
+        let want = ["build", "--pull=never", "-t", image.as_str(), "-f", dockerfile.as_str(), "--target=dev", "--build-arg=MODE=fast", context.as_str()];
+        for verb in ["up", "update"] {
+            let jobs = jobs_with(&svc_job(&[verb, "api", &payload], None, &[]), &shop(), &steps).unwrap();
+            assert_eq!(jobs.len(), 2, "{verb}: build, then up");
+            assert_eq!(jobs[0].args.iter().map(String::as_str).collect::<Vec<_>>(), want, "{verb}");
+            assert!(jobs[1].args.iter().any(|a| a == "up") && jobs[1].args.iter().any(|a| a == "--no-build"), "{verb}: {:?}", jobs[1].args);
+        }
+        // An image service: its `up` alone, as before.
+        let jobs = jobs_with(&svc_job(&["up", "web", &payload], None, &[]), &shop(), &steps).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].args[0], "compose");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
