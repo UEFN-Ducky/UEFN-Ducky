@@ -11,6 +11,7 @@
 #   native-22.04      kernel >= 5.13 (Landlock), unprivileged user namespaces
 #   apparmor-24.04    kernel >= 5.13, AppArmor >= 3.0 restricting unprivileged userns
 #   native-24.04-arm  the same on aarch64 (ubuntu-24.04-arm)
+#                     the three native rows also need /dev/kvm: their tools set starts containers
 #   memcg-fallback    cgroup v2, memory controller withheld on purpose (watchdog holds the cap)
 #   vm-*-22.04/24.04  /dev/kvm usable by the runner user, QEMU (installed here); containers run
 #                     in Ducky's Linux VM (Lima on QEMU), which the product downloads itself
@@ -242,14 +243,17 @@ jobs:
               # The native rows: 300 s a case, so one case that hangs (round 5: no DNS) is killed
               # and reported alone instead of running the whole row into its cancel. c05 is the
               # exception (slow_tests below): 60 minutes a row leaves room for its 1800 s.
+              # kvm: the six tools::review_* engine cases (ENGINE_REVIEW in walls_live/tools.rs) start
+              # a container, which on Linux runs in Ducky's VM: without a usable /dev/kvm the product
+              # refuses them ("This account can't use KVM") instead of skipping for want of a set-up VM.
               {"case": "native-22.04", "runner": "ubuntu-22.04", "target": "walls_live", "filters": "report_level escape tools speed::leak_",
-               "ignored": True, "needs": "cgroup2", "heavy": False, "timeout": 60, "requires": "kernel>=5.13, unprivileged userns",
+               "ignored": True, "needs": "cgroup2,kvm", "heavy": False, "timeout": 60, "requires": "kernel>=5.13, unprivileged userns",
                "test_limit": 300},
               {"case": "apparmor-24.04", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "report_level escape tools speed::leak_",
-               "ignored": True, "needs": "apparmor,cgroup2", "heavy": False, "timeout": 60, "requires": "kernel>=5.13, AppArmor>=3.0",
+               "ignored": True, "needs": "apparmor,cgroup2,kvm", "heavy": False, "timeout": 60, "requires": "kernel>=5.13, AppArmor>=3.0",
                "userns_check": True, "test_limit": 300},
               {"case": "native-24.04-arm", "runner": "ubuntu-24.04-arm", "target": "walls_live", "filters": "report_level escape tools speed::leak_",
-               "ignored": True, "needs": "apparmor,cgroup2", "heavy": False, "timeout": 60, "requires": "aarch64, kernel>=5.13, AppArmor>=3.0",
+               "ignored": True, "needs": "apparmor,cgroup2,kvm", "heavy": False, "timeout": 60, "requires": "aarch64, kernel>=5.13, AppArmor>=3.0",
                "userns_check": True, "test_limit": 300},
               # The watchdog cases that start no container, by name: this row has no VM.
               {"case": "memcg-fallback", "runner": "ubuntu-24.04", "target": "walls_live",
@@ -304,8 +308,10 @@ jobs:
               assert 5 <= c["timeout"] <= 360, f"{n}: timeout out of range"
               assert c["requires"].strip(), f"{n}: required host versions missing"
               c.setdefault("vm", False)
-              # A VM row needs KVM, and only a VM row asks for it: the probe makes /dev/kvm usable.
-              assert c["vm"] == ("kvm" in c["needs"].split(",")), f"{n}: a VM row needs kvm, and kvm is a VM row's"
+              # A VM row needs KVM (the probe makes /dev/kvm usable); so does a row whose set starts
+              # a container (`tools`: the review engine cases), since Linux containers run in the VM.
+              assert not c["vm"] or "kvm" in c["needs"].split(","), f"{n}: a VM row needs kvm"
+              assert "tools" not in c["filters"].split() or "kvm" in c["needs"].split(","), f"{n}: the tools set starts containers, it needs kvm"
               assert c["vm"] or c["target"] != "desktop_cases", f"{n}: the desktop cases run in Ducky's VM"
               c.setdefault("no_memcg", "")
               c.setdefault("may_be_unsupported", False)
@@ -468,7 +474,11 @@ jobs:
                 if [ ! -e /dev/kvm ]; then miss "no /dev/kvm on this runner"; continue; fi
                 echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm-ci.rules
                 sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
-                [ -w /dev/kvm ] || miss "/dev/kvm is not writable for $(id -un)" ;;
+                # trigger only queues the event: wait for udev to apply the rule, and set the mode
+                # by hand where it has not (rounds lost this race on 24.04).
+                sudo udevadm settle --timeout=30
+                { [ -r /dev/kvm ] && [ -w /dev/kvm ]; } || sudo chmod 0666 /dev/kvm
+                { [ -r /dev/kvm ] && [ -w /dev/kvm ]; } || miss "/dev/kvm is not readable and writable for $(id -un)" ;;
               podman-rootless)
                 if ! command -v podman >/dev/null; then sudo apt-get update && sudo apt-get install -y podman uidmap slirp4netns; fi
                 command -v podman >/dev/null || { miss "podman could not be installed"; continue; }
@@ -502,7 +512,8 @@ jobs:
           sudo apt-get install -y pkg-config libwayland-dev libgtk-3-dev libwebkit2gtk-4.1-dev libxdo-dev
           # What the .deb depends on for native walls: MXC runs the first bwrap on PATH.
           sudo apt-get install -y bubblewrap slirp4netns uidmap iptables
-          if [[ ",$NEEDS," == *",kvm,"* ]]; then sudo apt-get install -y qemu-system-x86 qemu-utils; fi
+          # qemu-system-arm carries qemu-system-aarch64.
+          if [[ ",$NEEDS," == *",kvm,"* ]]; then sudo apt-get install -y "qemu-system-$([ "$(uname -m)" = aarch64 ] && echo arm || echo x86)" qemu-utils; fi
       - uses: dtolnay/rust-toolchain@master
         if: steps.probe.outputs.supported == 'true'
         with: { toolchain: "${{ env.RUST_TOOLCHAIN }}" }

@@ -327,7 +327,12 @@ def test_the_linux_vm_rows_are_the_macs_vm_jobs_on_both_ubuntus():
         assert int(limit) < int(minutes) * 60 <= 360 * 60, name
     assert 'for version in ("22.04", "24.04"):' in plan and '"runner": f"ubuntu-{version}"' in plan
     assert '"needs": "kvm", "heavy": False, "vm": True' in plan
-    assert 'assert c["vm"] == ("kvm" in c["needs"].split(","))' in plan
+    assert 'assert not c["vm"] or "kvm" in c["needs"].split(",")' in plan
+    # The tools set starts containers (the review engine cases): every row running it needs KVM too.
+    assert 'assert "tools" not in c["filters"].split() or "kvm" in c["needs"].split(",")' in plan
+    # udevadm trigger only queues the rule: the probe waits for it and sets the mode where it lost the race.
+    probe = next(s for s in doc["jobs"]["walls"]["steps"] if s.get("id") == "probe")["run"]
+    assert probe.index("udevadm trigger") < probe.index("udevadm settle --timeout=30") < probe.index("|| sudo chmod 0666 /dev/kvm") < probe.index("not readable and writable")
     assert 'assert not c["sandbox_check"] or c["vm"]' in plan
     assert '"vm": lambda c: c["vm"], "all": lambda c: True' in plan and 'not c["heavy"] and not c["vm"]' in plan
     on = doc.get("on") or doc[True]  # YAML reads a bare `on` as True
@@ -343,7 +348,8 @@ def test_the_linux_vm_rows_are_the_macs_vm_jobs_on_both_ubuntus():
     probe = steps["Runner capabilities"]["run"]
     assert 'miss "no /dev/kvm on this runner"' in probe and 'KERNEL=="kvm", GROUP="kvm", MODE="0666"' in probe
     assert "udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm" in probe
-    assert "qemu-system-x86" in steps["Build packages"]["run"]
+    # The runner's own QEMU: x86 on x64, qemu-system-arm (qemu-system-aarch64) on the arm row.
+    assert '"qemu-system-$([ "$(uname -m)" = aarch64 ] && echo arm || echo x86)" qemu-utils' in steps["Build packages"]["run"]
     assert "may_be_unsupported" not in plan.split("VM = [", 1)[1].split("DISABLED", 1)[0]
     assert 'echo "DUCKY_SANDBOX_WALLS=vm" >> "$GITHUB_ENV"' in steps["The VM switch"]["run"]
     assert 'export WALLS_LIVE_DATA="${XDG_DATA_HOME:-$HOME/.local/share}"' in steps["Tests"]["run"]
