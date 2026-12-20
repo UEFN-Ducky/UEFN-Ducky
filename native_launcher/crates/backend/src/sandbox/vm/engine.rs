@@ -1681,7 +1681,9 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&run).unwrap();
         let fake = bin.join("podman");
         let seen = dir.join("seen");
-        std::fs::write(&fake, format!("#!/bin/sh\nf=$2\nstat -c %a \"$f\" > '{0}'\ncat \"$f\" >> '{0}'\n[ \"$1\" = ok ]\n", seen.display())).unwrap();
+        // The mode as GNU `stat` (Linux) prints it, else as BSD `stat` (macOS) does.
+        let mode = "{ stat -c %a \"$f\" 2>/dev/null || stat -f %Lp \"$f\"; }";
+        std::fs::write(&fake, format!("#!/bin/sh\nf=$2\n{mode} > '{0}'\ncat \"$f\" >> '{0}'\n[ \"$1\" = ok ]\n", seen.display())).unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         for (verb, succeeds) in [("ok", true), ("fail", false)] {
             let mut child = std::process::Command::new("sh")
