@@ -178,16 +178,25 @@ def test_no_gate_job_may_fail_softly():
 
 
 def test_the_linux_gate_runs_native_walls_on_both_arches_with_tools():
-    """S9.5 in the release: x86_64 and aarch64 native cases with report_level escape tools and
-    the leak set, and the AppArmor userns check (Missing, then Native)."""
+    """S9.5 in the release: x86_64 and aarch64 native cases with report_level escape and the
+    leak set (tools on x64, where the runner has KVM), and the AppArmor userns check (Missing,
+    then Native)."""
     import yaml
 
     doc = yaml.safe_load((ROOT / ".github" / "workflows" / "linux-tests.yml").read_text(encoding="utf-8"))
     plan = next(s for s in doc["jobs"]["walls-plan"]["steps"] if s.get("id") == "plan")["run"]
     rows = {m.group(1): m.group(0) for m in re.finditer(r'\{"case": "([a-z0-9.-]+)".*?\}', plan, re.S)}
-    for case, runner in (("native-22.04", "ubuntu-22.04"), ("apparmor-24.04", "ubuntu-24.04"), ("native-24.04-arm", "ubuntu-24.04-arm")):
+    for case, runner in (("native-22.04", "ubuntu-22.04"), ("apparmor-24.04", "ubuntu-24.04")):
         assert f'"runner": "{runner}"' in rows[case], case
         assert '"filters": "report_level escape tools speed::leak_"' in rows[case], case
+        assert "kvm" in rows[case], case  # the tools set starts containers in Ducky's VM
+    # GitHub's hosted ARM runners have no /dev/kvm (no nested virtualization): the arm row runs
+    # every set that starts no container, needs no KVM, and still must run (never a skip).
+    arm = rows["native-24.04-arm"]
+    assert '"runner": "ubuntu-24.04-arm"' in arm
+    assert '"filters": "report_level escape speed::leak_"' in arm and '"needs": "apparmor,cgroup2"' in arm
+    assert 'no_kvm = c["runner"] == "ubuntu-24.04-arm"' in plan and 'assert no_kvm or "tools" in words' in plan
+    for case in ("native-22.04", "apparmor-24.04", "native-24.04-arm"):
         assert '"heavy": False' in rows[case] and "may_be_unsupported" not in rows[case], case  # must run in a release
     for case in ("apparmor-24.04", "native-24.04-arm"):
         assert '"userns_check": True' in rows[case], case

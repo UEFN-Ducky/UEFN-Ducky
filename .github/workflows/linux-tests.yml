@@ -10,8 +10,9 @@
 #   walls-interface   any Linux
 #   native-22.04      kernel >= 5.13 (Landlock), unprivileged user namespaces
 #   apparmor-24.04    kernel >= 5.13, AppArmor >= 3.0 restricting unprivileged userns
-#   native-24.04-arm  the same on aarch64 (ubuntu-24.04-arm)
-#                     the three native rows also need /dev/kvm: their tools set starts containers
+#   native-24.04-arm  the same on aarch64 (ubuntu-24.04-arm), without the tools set: GitHub's
+#                     hosted ARM runners have no /dev/kvm (no nested virtualization)
+#                     the two x64 native rows also need /dev/kvm: their tools set starts containers
 #   memcg-fallback    cgroup v2, memory controller withheld on purpose (watchdog holds the cap)
 #   vm-*-22.04/24.04  /dev/kvm usable by the runner user, QEMU (installed here); containers run
 #                     in Ducky's Linux VM (Lima on QEMU), which the product downloads itself
@@ -252,8 +253,11 @@ jobs:
               {"case": "apparmor-24.04", "runner": "ubuntu-24.04", "target": "walls_live", "filters": "report_level escape tools speed::leak_",
                "ignored": True, "needs": "apparmor,cgroup2,kvm", "heavy": False, "timeout": 60, "requires": "kernel>=5.13, AppArmor>=3.0",
                "userns_check": True, "test_limit": 300},
-              {"case": "native-24.04-arm", "runner": "ubuntu-24.04-arm", "target": "walls_live", "filters": "report_level escape tools speed::leak_",
-               "ignored": True, "needs": "apparmor,cgroup2,kvm", "heavy": False, "timeout": 60, "requires": "aarch64, kernel>=5.13, AppArmor>=3.0",
+              # No tools set here: GitHub's hosted ARM runners have no /dev/kvm (no nested
+              # virtualization), so Ducky's VM, where the review engine cases' containers run,
+              # can't start. The sets that start no container run as on x64.
+              {"case": "native-24.04-arm", "runner": "ubuntu-24.04-arm", "target": "walls_live", "filters": "report_level escape speed::leak_",
+               "ignored": True, "needs": "apparmor,cgroup2", "heavy": False, "timeout": 60, "requires": "aarch64, kernel>=5.13, AppArmor>=3.0",
                "userns_check": True, "test_limit": 300},
               # The watchdog cases that start no container, by name: this row has no VM.
               {"case": "memcg-fallback", "runner": "ubuntu-24.04", "target": "walls_live",
@@ -341,8 +345,14 @@ jobs:
               assert not c["sandbox_check"] or c["vm"], f"{n}: the sandbox check needs Ducky's Linux VM"
               words = c["filters"].split()
               if c["target"] == "walls_live" and "report_level" in words:
-                  # S9.5: every native case runs the escape, tools and leak sets.
-                  assert {"escape", "tools", "speed::leak_"} <= set(words), f"{n}: a native case needs escape tools speed::leak_"
+                  # S9.5: every native case runs the escape and leak sets, and the tools set where
+                  # the runner has KVM. GitHub's hosted ARM runner has none (no nested
+                  # virtualization): its row runs every set that starts no container, and only it
+                  # may leave tools out.
+                  assert {"escape", "speed::leak_"} <= set(words), f"{n}: a native case needs escape speed::leak_"
+                  no_kvm = c["runner"] == "ubuntu-24.04-arm"
+                  assert no_kvm or "tools" in words, f"{n}: a native case on an x64 runner needs the tools set"
+                  assert not no_kvm or "kvm" not in c["needs"].split(","), f"{n}: GitHub's hosted ARM runners have no /dev/kvm"
               if c["userns_check"]:
                   assert "apparmor" in c["needs"] and "report_level" in words, f"{n}: the userns check needs AppArmor and report_level"
           arches = {c["runner"].endswith("-arm") for c in CASES if "report_level" in c["filters"].split()}
