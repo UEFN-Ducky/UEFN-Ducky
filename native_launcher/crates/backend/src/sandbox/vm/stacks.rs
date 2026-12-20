@@ -773,7 +773,7 @@ fn apply(ctx: &Ctx, name: &str, project: &str, revision: &str) -> Value {
         }
     }
     let args: Vec<String> = ["-p", project, "-f", "-", "up", "-d", "--no-build", "--pull", "never", "--remove-orphans"].map(str::to_string).to_vec();
-    if let Err(why) = ctx.runner.compose(&args, Some(checked.as_bytes()), UP_SECONDS) {
+    if let Err(why) = up_once_more(ctx.runner, &args, checked.as_bytes(), std::time::Duration::from_secs(3)) {
         // A new stack that failed half way is recorded nowhere, so no tool could take its
         // containers down again, and they held its volume. Taken down here (data stays). A
         // stack that was already up keeps what still runs.
@@ -792,6 +792,20 @@ fn apply(ctx: &Ctx, name: &str, project: &str, revision: &str) -> Value {
     }
     let services = ps(ctx.runner, project).unwrap_or_default();
     json!({"ok": true, "stack": name, "revision": revision.trim(), "services": services, "watched_limits": pending.watched})
+}
+
+/// Compose `up`, asked once more after `wait` when the engine found no `/etc/resolv.conf`.
+/// WSL writes that file again while the machine runs, and for a moment it is not there: a
+/// container that starts then fails "failed to stat resolv.conf path ... no such file or
+/// directory". `up` is safe to repeat; any other failure is answered as it is.
+fn up_once_more(runner: &dyn Runner, args: &[String], checked: &[u8], wait: std::time::Duration) -> Result<String, String> {
+    match runner.compose(args, Some(checked), UP_SECONDS) {
+        Err(why) if why.contains("resolv.conf") && why.contains("no such file") => {
+            std::thread::sleep(wait);
+            runner.compose(args, Some(checked), UP_SECONDS)
+        }
+        out => out,
+    }
 }
 
 /// Whether this chat's stack `stack` is up with a service `service`.
@@ -1515,6 +1529,41 @@ mod tests {
         fn events(&self) -> Vec<Event> {
             Vec::new()
         }
+    }
+
+    #[test]
+    fn up_is_asked_once_more_only_when_the_engine_found_no_resolv_conf() {
+        struct Fails(Mutex<Vec<&'static str>>, Mutex<usize>);
+        impl Runner for Fails {
+            fn resolve(&self, _file: &Path, _project: &str) -> Result<String, String> {
+                Err("unused".into())
+            }
+            fn compose(&self, _args: &[String], _stdin: Option<&[u8]>, _seconds: u64) -> Result<String, String> {
+                *self.1.lock().unwrap() += 1;
+                let mut left = self.0.lock().unwrap();
+                if left.is_empty() {
+                    Ok("up".into())
+                } else {
+                    Err(left.remove(0).into())
+                }
+            }
+            fn volume_create(&self, _name: &str, _chat: &str, _stack: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        const GONE: &str = "Error response from daemon: failed to stat resolv.conf path: lstat /etc/resolv.conf: no such file or directory";
+        let none = std::time::Duration::ZERO;
+        let once = Fails(Mutex::new(vec![GONE]), Mutex::new(0));
+        assert_eq!(up_once_more(&once, &[], b"", none), Ok("up".into()));
+        assert_eq!(*once.1.lock().unwrap(), 2);
+        // Still gone the second time: that failure is the answer, never a third try.
+        let twice = Fails(Mutex::new(vec![GONE, GONE]), Mutex::new(0));
+        assert_eq!(up_once_more(&twice, &[], b"", none), Err(GONE.into()));
+        assert_eq!(*twice.1.lock().unwrap(), 2);
+        // Any other failure is answered at once.
+        let other = Fails(Mutex::new(vec!["bind: address already in use"]), Mutex::new(0));
+        assert!(up_once_more(&other, &[], b"", none).is_err());
+        assert_eq!(*other.1.lock().unwrap(), 1);
     }
 
     #[derive(Default)]
