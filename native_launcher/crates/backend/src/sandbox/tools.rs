@@ -1070,11 +1070,12 @@ async fn stack_tool(args: Value, who: Value, change: Option<String>, download: b
         }
     }
     let asked = args.clone();
+    let revision = arg_str(&args, "revision");
     let out = tokio::task::spawn_blocking(move || {
         let chat = me.chat.clone();
         let work = move || stack_call(&me, &sandbox, download, |ctx| f(ctx, &asked));
         // Only `sandbox_stack_up` wakes the VM and downloads: the one that can outlast a call.
-        if download { capped_stack_call(&chat, STACK_UP_CAP, work) } else { work() }
+        if download { capped_stack_call(&chat, &revision, STACK_UP_CAP, work) } else { work() }
     })
     .await;
     reply(&args, &out.unwrap_or_else(|_| agent_reads::failed("The stack tool stopped unexpectedly.", "internal")))
@@ -1100,23 +1101,88 @@ impl Drop for InFlight {
     }
 }
 
+/// A stack call that ran past its cap: its answer once it ended, for the chat's next call
+/// with the same revision.
+struct Ended {
+    chat: String,
+    revision: String,
+    at: std::time::Instant,
+    answer: Value,
+}
+
+/// The answers of stack calls that ended after their caller was told [`STACK_STILL_RUNNING`].
+static STACKS_ENDED: std::sync::Mutex<Vec<Ended>> = std::sync::Mutex::new(Vec::new());
+
+/// How long an ended call's answer waits for its retry: a preview's own lifetime.
+const ENDED_KEPT: std::time::Duration = std::time::Duration::from_millis(agent_actions::PREVIEW_TTL_MS);
+
+/// `chat`'s answer for `revision` from a call that ran past its cap, taken once.
+fn take_ended(chat: &str, revision: &str) -> Option<Value> {
+    let mut ended = STACKS_ENDED.lock().unwrap_or_else(|e| e.into_inner());
+    ended.retain(|e| e.at.elapsed() < ENDED_KEPT);
+    let at = ended.iter().position(|e| e.chat == chat && e.revision == revision)?;
+    Some(ended.remove(at).answer)
+}
+
+/// Where a capped call stands between its caller and its work.
+enum Handed {
+    Waiting,
+    /// The caller was told [`STACK_STILL_RUNNING`]: the work's answer goes to [`STACKS_ENDED`].
+    GaveUp,
+    /// The work ended in time (or just as the cap passed): the caller gets this.
+    Done(Value),
+}
+
 /// `work` for `chat`, answered within `cap` (`project_services::within`): past it the call
 /// answers [`STACK_STILL_RUNNING`] and the work finishes on its own thread. While it runs, the
 /// chat's next stack call answers the same at once instead of starting a second wake.
-fn capped_stack_call(chat: &str, cap: std::time::Duration, work: impl FnOnce() -> Value + Send + 'static) -> Value {
+///
+/// Once that work has ended, the chat's next call with the same `revision` answers the work's
+/// own result (Ok or its error). Running it again would answer `preview_stale`: the apply
+/// made the services itself, so the generations the preview was pinned to moved. Any other
+/// revision (or none) runs as asked, through `preflight`.
+fn capped_stack_call(chat: &str, revision: &str, cap: std::time::Duration, work: impl FnOnce() -> Value + Send + 'static) -> Value {
+    use std::sync::{Arc, Mutex};
     let still = || agent_reads::failed(STACK_STILL_RUNNING, "busy");
+    let revision = revision.trim().to_string();
     let held = {
         let mut busy = STACKS_IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
         if busy.iter().any(|c| c == chat) {
             return still();
         }
+        if let Some(answer) = Some(&revision).filter(|r| !r.is_empty()).and_then(|r| take_ended(chat, r)) {
+            return answer;
+        }
         busy.push(chat.to_string());
         InFlight(chat.to_string())
     };
-    super::project_services::within(cap, move || {
-        let _held = held;
-        work()
-    }, still)
+    let handed = Arc::new(Mutex::new(Handed::Waiting));
+    let theirs = handed.clone();
+    let owner = chat.to_string();
+    super::project_services::within(
+        cap,
+        move || {
+            // Dropped last: the answer is kept before the chat's next call may start.
+            let _held = held;
+            let answer = work();
+            let mut state = theirs.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*state, Handed::GaveUp) {
+                if !revision.is_empty() {
+                    STACKS_ENDED.lock().unwrap_or_else(|e| e.into_inner()).push(Ended { chat: owner, revision, at: std::time::Instant::now(), answer: answer.clone() });
+                }
+            } else {
+                *state = Handed::Done(answer.clone());
+            }
+            answer
+        },
+        || {
+            let mut state = handed.lock().unwrap_or_else(|e| e.into_inner());
+            match std::mem::replace(&mut *state, Handed::GaveUp) {
+                Handed::Done(answer) => answer,
+                _ => still(),
+            }
+        },
+    )
 }
 
 /// `sandbox_stack_up(file, name, revision="")`.
@@ -1756,29 +1822,128 @@ mod tests {
         let chat = format!("chat-stuck-stack-{}", std::process::id());
         let (release, stuck) = std::sync::mpsc::channel::<()>();
         let began = Instant::now();
-        let out = super::capped_stack_call(&chat, Duration::from_millis(200), move || {
+        let out = super::capped_stack_call(&chat, "", Duration::from_millis(200), move || {
             let _ = stuck.recv(); // a wake that never comes back, until the test lets it go
             json!({"ok": true})
         });
         assert!(began.elapsed() < Duration::from_secs(5), "answered in the cap");
         assert_eq!((&out["ok"], &out["code"]), (&json!(false), &json!("busy")), "{out}");
         // The same chat's retry answers at once and starts nothing.
-        let again = super::capped_stack_call(&chat, Duration::from_secs(30), || panic!("a second wake started"));
+        let again = super::capped_stack_call(&chat, "", Duration::from_secs(30), || panic!("a second wake started"));
         assert_eq!(again["code"], "busy");
         // Another chat's call (a sandbox_open, a stack) never waits on that job.
-        let other = super::capped_stack_call(&format!("{chat}-other"), Duration::from_secs(5), || json!({"ok": true, "opened": true}));
+        let other = super::capped_stack_call(&format!("{chat}-other"), "", Duration::from_secs(5), || json!({"ok": true, "opened": true}));
         assert_eq!(other["opened"], true);
         // When the stuck work ends, the chat's next call runs.
         release.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let next = super::capped_stack_call(&chat, Duration::from_secs(5), || json!({"ok": true, "ran": true}));
+            let next = super::capped_stack_call(&chat, "", Duration::from_secs(5), || json!({"ok": true, "ran": true}));
             if next["ran"] == true {
                 break;
             }
             assert!(Instant::now() < deadline, "the chat stayed busy after its work ended: {next}");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// An apply held past its cap by the test, then let go with `answer`; the chat's calls
+    /// answer `busy` until that work has ended.
+    fn outlasting_apply(chat: &str, revision: &str, answer: serde_json::Value) {
+        use std::time::{Duration, Instant};
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let out = super::capped_stack_call(chat, revision, Duration::from_millis(100), move || {
+            let _ = held.recv();
+            answer
+        });
+        assert_eq!(out["code"], "busy", "{out}");
+        assert_eq!(super::capped_stack_call(chat, revision, Duration::from_secs(5), || panic!("a second apply started"))["code"], "busy");
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while super::STACKS_IN_FLIGHT.lock().unwrap().iter().any(|c| c == chat) {
+            assert!(Instant::now() < deadline, "the apply never ended");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// What `sandbox_stack_up(revision)` would answer when run again now: its own apply
+    /// moved the generations the preview was pinned to.
+    fn stale_now() -> serde_json::Value {
+        super::agent_reads::failed("The service or one next to it changed since the preview; call sandbox_project_preview again.", "preview_stale")
+    }
+
+    #[test]
+    fn a_retry_after_an_apply_past_its_cap_answers_that_applys_result() {
+        use std::time::Duration;
+        let chat = format!("chat-late-ok-{}", std::process::id());
+        outlasting_apply(&chat, "rev-1", json!({"ok": true, "stack": "base", "revision": "rev-1"}));
+        let retry = super::capped_stack_call(&chat, " rev-1 ", Duration::from_secs(5), stale_now);
+        assert_eq!((&retry["ok"], &retry["stack"]), (&json!(true), &json!("base")), "{retry}");
+        // Answered once: the next call with it runs as asked.
+        assert_eq!(super::capped_stack_call(&chat, "rev-1", Duration::from_secs(5), stale_now)["code"], "preview_stale");
+        // Another chat never gets it.
+        let other = format!("{chat}-other");
+        outlasting_apply(&chat, "rev-2", json!({"ok": true}));
+        assert_eq!(super::capped_stack_call(&other, "rev-2", Duration::from_secs(5), stale_now)["code"], "preview_stale");
+        assert_eq!(super::capped_stack_call(&chat, "rev-2", Duration::from_secs(5), stale_now)["ok"], true);
+    }
+
+    #[test]
+    fn a_retry_after_a_failed_apply_past_its_cap_answers_its_error() {
+        use std::time::Duration;
+        let chat = format!("chat-late-fail-{}", std::process::id());
+        outlasting_apply(&chat, "rev-f", super::agent_reads::failed("docker-compose up failed: no space left", "up_failed"));
+        let retry = super::capped_stack_call(&chat, "rev-f", Duration::from_secs(5), stale_now);
+        assert_eq!((&retry["ok"], &retry["code"]), (&json!(false), &json!("up_failed")), "{retry}");
+        assert!(retry["error"].as_str().unwrap_or_default().contains("no space left"), "{retry}");
+    }
+
+    #[test]
+    fn an_apply_in_its_cap_keeps_nothing_and_another_change_still_makes_a_preview_stale() {
+        use crate::sandbox::inventory::{Inventory, Probe, Row};
+        use crate::sandbox::vm::EngineState;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        struct Listing(Mutex<Vec<Row>>);
+        impl Probe for Listing {
+            fn state(&self) -> EngineState {
+                EngineState::Ready
+            }
+            fn list(&self, _kind: &str) -> Result<Vec<Row>, String> {
+                Ok(self.0.lock().unwrap().clone())
+            }
+        }
+        let chat = format!("chat-late-other-{}", std::process::id());
+        let row = |id: &str, name: &str| Row { id: id.into(), kind: "service".into(), name: name.into(), owner_chat: chat.clone(), state: "running".into(), detail: "{}".into() };
+        let listing = Arc::new(Listing(Mutex::new(vec![row("w", "web")])));
+        let inv = Inventory::new(listing.clone(), &["service"], Arc::new(|| 1_000u64));
+        inv.refresh("service");
+        let feed = Arc::new(super::InventoryFeed(inv.clone()));
+        let me = super::agent_reads::Caller { chat: chat.clone(), project: "P".into() };
+        let held = Arc::new(super::agent_actions::Previews::default());
+        let base = super::agent_actions::preview(feed.as_ref(), &me, &held, "base", "", &["work/compose.yaml".to_string()], 1_000);
+        let base = base["revision"].as_str().unwrap_or_else(|| panic!("{base}")).to_string();
+        // The base apply outlasts its cap and makes its own service, which moves every
+        // preview's neighbours, its own included.
+        outlasting_apply(&chat, &base, json!({"ok": true, "stack": "base"}));
+        listing.0.lock().unwrap().push(row("b", "base"));
+        inv.refresh("service");
+        let blog = super::agent_actions::preview(feed.as_ref(), &me, &held, "blog", "", &["work/blog.yaml".to_string()], 1_001);
+        let blog = blog["revision"].as_str().unwrap_or_else(|| panic!("{blog}")).to_string();
+        // Someone else's change after the blog preview.
+        listing.0.lock().unwrap().push(row("x", "api"));
+        inv.refresh("service");
+        let apply = |revision: String| {
+            let (feed, me, held) = (feed.clone(), me.clone(), held.clone());
+            move || super::agent_actions::preflight(feed.as_ref(), &me, &held, &revision, "create", 1_002).map_or_else(|no| no, |_| json!({"ok": true}))
+        };
+        // The base retry answers its own apply; the blog revision is stale for a reason of
+        // its own and says so.
+        assert_eq!(super::capped_stack_call(&chat, &base, Duration::from_secs(5), apply(base.clone()))["ok"], true);
+        assert_eq!(super::capped_stack_call(&chat, &blog, Duration::from_secs(5), apply(blog.clone()))["code"], "preview_stale");
+        // An apply that ended in its cap leaves nothing behind for a later call.
+        assert_eq!(super::capped_stack_call(&chat, "rev-quick", Duration::from_secs(5), || json!({"ok": true}))["ok"], true);
+        assert_eq!(super::capped_stack_call(&chat, "rev-quick", Duration::from_secs(5), stale_now)["code"], "preview_stale");
     }
 
     #[test]
