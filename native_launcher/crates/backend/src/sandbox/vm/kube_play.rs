@@ -313,16 +313,24 @@ pub fn sandbox_kube_delete<E: Commands + ?Sized>(engine: &E, owner: &OwnerKey, s
     down(engine, owner, &copy)
 }
 
-/// `clear` (S7.3): every file this chat played goes down; claims stay (S7.15).
+/// `clear` (S7.3): every file this chat played goes down; claims stay (S7.15). Then the
+/// chat's own network ([`network`], made by the first apply) goes too: it outlived the clear
+/// (walls_live `files_stacks_clear_removes_them`). Never forced: Podman refuses while a
+/// container still uses it. A chat that played nothing asks the engine nothing.
 pub fn clear<E: Commands + ?Sized>(engine: &E, owner: &OwnerKey, runtime: &Path) -> Result<Vec<String>, String> {
     let mine = format!("{}-", short(owner));
-    let mut removed = Vec::new();
+    let (mut removed, mut played) = (Vec::new(), false);
     for entry in std::fs::read_dir(runtime).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with(&mine) && name.ends_with(".yaml") {
+            played = true;
             let answer = down(engine, owner, &entry.path())?;
             removed.extend(answer["removed"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)));
         }
+    }
+    if played {
+        // ponytail: a network another chat with the same short id still uses stays (Podman refuses), unreported.
+        let _ = podman(engine, owner, &["network", "rm", &network(owner)], STEP_TIMEOUT);
     }
     Ok(removed)
 }
@@ -458,6 +466,23 @@ kind: Pod\nmetadata:\n  name: l1kweb\nspec:\n  containers:\n  - name: web\n    i
         std::fs::write(&original, "kind: Pod\nmetadata:\n  name: other\nspec:\n  containers: []\n").unwrap();
         sandbox_kube_delete(&vm, &s.owner, &s.sandbox, &s.runtime, "work/kube/web.yaml").unwrap();
         assert_eq!(vm.jobs().last().unwrap(), &["kube", "down", given.to_string_lossy().as_ref()]);
+    }
+
+    #[test]
+    fn clear_downs_every_played_file_then_removes_the_chats_network() {
+        let s = setup(WEB);
+        let vm = Vm::default();
+        // Nothing played: the clear asks the engine nothing (a stopped VM stays asleep).
+        assert!(clear(&vm, &s.owner, &s.runtime).unwrap().is_empty());
+        assert!(vm.jobs().is_empty());
+        sandbox_kube_apply(&vm, &s.owner, &s.sandbox, &s.runtime, "work/kube/web.yaml", &|_| true).unwrap();
+        let before = vm.jobs().len();
+        let removed = clear(&vm, &s.owner, &s.runtime).unwrap();
+        assert_eq!(removed, [format!("{}web-pod", prefix(&s.owner))]);
+        let after: Vec<Vec<String>> = vm.jobs()[before..].to_vec();
+        assert_eq!(after.len(), 2, "{after:?}");
+        assert_eq!(after[0][..2], ["kube", "down"]);
+        assert_eq!(after[1], ["network", "rm", network(&s.owner).as_str()], "after the pods, never forced");
     }
 
     #[test]

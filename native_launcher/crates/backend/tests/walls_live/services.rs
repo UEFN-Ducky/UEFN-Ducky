@@ -1525,7 +1525,13 @@ fn files_stacks_clear_removes_them() {
     );
     assert!(page.iter().all(|v| v["id"] != volume.as_str() || v["owner"]["conv_id"] != other.chat.conv.as_str()), "another chat owns {volume}");
     if let (Some(before), Some(after)) = (before, fx.engine()) {
-        assert_eq!(before.containers, after.containers, "disposable containers left");
+        // `before` already holds this sandbox's own box (`ducky-<chat>`, started when it opened),
+        // which the clear must take; `after` holds the box of `other`, opened above to read the
+        // rows. Everything else is compared as it is.
+        let (cleared_box, other_box) = (format!("ducky-{}", sb.chat.conv), format!("ducky-{}", other.chat.conv));
+        assert!(!after.containers.contains(&cleared_box), "the cleared sandbox's box {cleared_box} is still there: {:?}", after.containers);
+        let without = |set: &std::collections::BTreeSet<String>, b: &str| set.iter().filter(|c| *c != b).cloned().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(without(&before.containers, &cleared_box), without(&after.containers, &other_box), "disposable containers left");
         assert_eq!(before.pods, after.pods, "disposable pods left");
         assert_eq!(before.networks, after.networks, "private networks left");
         assert!(after.volumes.iter().any(|v| v.contains(&volume)), "the retained volume was removed");
