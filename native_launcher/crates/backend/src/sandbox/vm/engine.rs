@@ -142,6 +142,9 @@ pub fn windows_data(paths: &Paths) -> PathBuf {
 const BRING_UP_WAIT: Duration = Duration::from_secs(15 * 60);
 /// Files in a machine's bring-up folder (`PodmanDriver::bring_up_dir`).
 const START_LOCK: &str = "start.lock";
+/// Held only while a bring-up runs (inside [`START_LOCK`], after its look found the machine
+/// not up for this folder): a holder of the start lock that only looks is no bring-up.
+const BRINGING_UP: &str = "bringing-up.lock";
 const BRING_UP_ANSWER: &str = "bring-up.json";
 
 /// Holds `dir/start.lock`; with it, whether another holder was waited for. Polls, so a caller
@@ -165,32 +168,46 @@ fn hold_start_lock(dir: &Path, wait: Duration) -> Option<(std::fs::File, bool)> 
     }
 }
 
+/// Another process is bringing the machine up now (it holds `dir/`[`BRINGING_UP`]). The
+/// machine may already answer (running, `podman info` ok) before that bring-up has mounted
+/// the folder again, and a box made in that gap fails `statfs /ducky/data/<sandbox>/…`.
+/// A holder of the start lock that is only looking ([`one_bring_up`]'s `up`) does not count:
+/// counting it sent every backend that read Ready into a start of its own, each looking under
+/// the lock in turn, so ready calls queued past their patience (`This sandbox's VM box isn't
+/// running yet`, stops refused, volumes left in use). Never waits.
+#[allow(clippy::disallowed_methods)] // a small file, from a driver thread
+fn bring_up_running(dir: &Path) -> bool {
+    let Ok(file) = std::fs::OpenOptions::new().append(true).read(true).open(dir.join(BRINGING_UP)) else { return false };
+    matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+}
+
+/// `dir/`[`BRINGING_UP`], held for the bring-up that follows. None when it can't be opened
+/// or another process holds it (a bring-up without the start lock): the bring-up runs anyway.
+#[allow(clippy::disallowed_methods)] // a small file, from a driver thread
+fn mark_bringing_up(dir: &Path) -> Option<std::fs::File> {
+    let _ = std::fs::create_dir_all(dir);
+    let file = std::fs::OpenOptions::new().create(true).append(true).read(true).open(dir.join(BRINGING_UP)).ok()?;
+    file.try_lock().ok().map(|()| file)
+}
+
 /// One bring-up of a machine at a time, across every process that uses it (the live tests'
 /// backends, a second Ducky window): several at once each remounted the folder, re-ran the
 /// guest firewall and restarted the engine under the others' new boxes (`statfs
 /// /ducky/data/<sandbox>/…: no such file`, on WSL and on Lima). After taking the lock it
 /// looks again (`up`: ready, with this Ducky's folder mounted): a bring-up another process
 /// just finished is not redone. True from the second return: it was reused.
-/// Another holder has `dir/start.lock` now: a bring-up is in flight. The machine may already
-/// answer (running, `podman info` ok) before that bring-up has mounted the folder again, and a
-/// box made in that gap fails `statfs /ducky/data/<sandbox>/…`. Never waits.
-#[allow(clippy::disallowed_methods)] // a small file, from a driver thread
-fn start_lock_taken(dir: &Path) -> bool {
-    let Ok(file) = std::fs::OpenOptions::new().append(true).read(true).open(dir.join(START_LOCK)) else { return false };
-    matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
-}
-
 fn one_bring_up(dir: &Path, wait: Duration, up: &dyn Fn() -> bool, bring_up: &dyn Fn() -> VmResult<()>) -> VmResult<bool> {
     let held = hold_start_lock(dir, wait);
     match &held {
-        None => tracing::warn!(target: "sandbox_vm", pid = std::process::id(), dir = %dir.display(), "bringing the VM up without the machine-wide start lock"),
+        None => eprintln!("sandbox_vm: pid {} brings the VM up without the machine-wide start lock ({})", std::process::id(), dir.display()),
         Some((_, waited)) => {
             if up() {
-                tracing::info!(target: "sandbox_vm", pid = std::process::id(), waited = *waited, "the VM is already up for this folder: nothing to bring up");
                 return Ok(true);
             }
+            eprintln!("sandbox_vm: pid {} brings the VM up (waited for another: {waited})", std::process::id());
         }
     }
+    let _bringing = mark_bringing_up(dir);
     bring_up().map(|()| false)
 }
 
@@ -227,26 +244,17 @@ fn note_user_in(slot: &Mutex<Option<std::fs::File>>, dir: &Path) {
     }
 }
 
-/// Another process holds a share of the machine. This process's own share is let go first
-/// (two handles conflict inside one process too); when another holds one, it is taken back,
-/// since this process stays a user of the machine it keeps up.
+/// Another process holds a share of the machine. Asked only by a stop (idle or shutdown), so
+/// this process's own share is let go first (two handles conflict inside one process too) and
+/// is not taken back: an idle process is no user, and holds a share again only when it uses
+/// the machine ([`note_user_in`]). Taking it back kept two idle processes holding the machine
+/// up for each other for good (vm-fallback-x64: `idle_due` true, nothing held, never stopped).
 fn others_use_in(slot: &Mutex<Option<std::fs::File>>, dir: &Path) -> bool {
     let mut mine = slot.lock().unwrap_or_else(|p| p.into_inner());
-    let had = mine.take().is_some();
+    drop(mine.take());
     let Some(probe) = open_users_lock(dir) else { return false };
-    match probe.try_lock() {
-        // Alone: the probe's lock goes with it, and this process holds no share until it uses
-        // the machine again.
-        Ok(()) => false,
-        Err(std::fs::TryLockError::WouldBlock) => {
-            drop(probe);
-            if had {
-                *mine = open_users_lock(dir).filter(|file| file.try_lock_shared().is_ok());
-            }
-            true
-        }
-        Err(_) => false,
-    }
+    // Alone: the probe's lock goes with it.
+    matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock))
 }
 
 
@@ -645,8 +653,9 @@ pub trait Driver: Send + Sync {
     fn others_use(&self) -> bool {
         false
     }
-    /// Another process is bringing the machine up (it holds the start lock): a Ready read is
-    /// not ready for work yet, since its folder may not be mounted again.
+    /// Another process is bringing the machine up (its bring-up runs, not just its look under
+    /// the start lock): a Ready read is not ready for work yet, since its folder may not be
+    /// mounted again.
     fn bringing_up_elsewhere(&self) -> bool {
         false
     }
@@ -1143,7 +1152,7 @@ impl Driver for PodmanDriver {
     }
 
     fn bringing_up_elsewhere(&self) -> bool {
-        start_lock_taken(&self.bring_up_dir())
+        bring_up_running(&self.bring_up_dir())
     }
 
     fn containers(&self) -> VmResult<String> {
@@ -1585,6 +1594,11 @@ impl VmEngine {
                 MachineState::NotSetUp => Job::SettingUp,
                 MachineState::Stopped => Job::Starting,
             };
+            // Who starts a machine that was down, for a start nobody expected (a soak's idle
+            // window). On stderr: the backend installs no `tracing` subscriber.
+            if state != MachineState::Ready {
+                eprintln!("sandbox_vm: pid {} the VM is brought up ({job:?} from {state:?}) by:\n{}", std::process::id(), std::backtrace::Backtrace::force_capture());
+            }
             w.job = Some(job);
             w.since = Some(Instant::now());
             let mine = w.round;
@@ -2485,6 +2499,45 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// vm-fallback-x64: a caller after the machine stopped again must bring it up, whatever an
+    /// earlier bring-up saved beside the lock; the saved answer gives safety flags only.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the test's own temp folder
+    fn a_saved_bring_up_never_stands_for_a_machine_that_is_down_now() {
+        let dir = lock_dir("saved");
+        save_bring_up(&dir, &serde_json::json!({"ok": true, "drives_hidden": true}));
+        let ran = AtomicU32::new(0);
+        let bring_up = || {
+            ran.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        assert_eq!(one_bring_up(&dir, Duration::ZERO, &|| false, &bring_up), Ok(false), "down now: brought up");
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        // `up_here` asks the machine first; the saved answer is read only once it is up.
+        let source = include_str!("engine.rs");
+        let body = &source[source.find("fn up_here(&self)").unwrap()..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        let asked = body.find("self.probe()").expect("asks the machine");
+        let saved = body.find("saved_bring_up(").expect("reads the saved flags");
+        assert!(asked < saved && body[asked..saved].contains("if up {"), "{body}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// vm-fallback-x64: reading a stopped machine's state starts nothing, sets nothing up and
+    /// never asks inside it for the mount.
+    #[test]
+    fn a_state_read_on_a_stopped_machine_runs_nothing_in_it() {
+        let (e, fake) = engine(Duration::ZERO, Duration::from_secs(10));
+        no_inventory(&e);
+        *fake.state.lock().unwrap() = (true, false);
+        fake.unmounted.store(true, Ordering::SeqCst);
+        for _ in 0..5 {
+            assert_eq!(e.state(), EngineState::Sleeping);
+        }
+        assert_eq!((fake.starts.load(Ordering::SeqCst), fake.set_up.load(Ordering::SeqCst)), (0, 0));
+        assert!(fake.unmounted.load(Ordering::SeqCst), "the mount was never asked about");
+    }
+
     #[test]
     fn every_os_brings_its_machine_up_through_the_one_lock() {
         let source = include_str!("engine.rs");
@@ -2511,10 +2564,16 @@ pub(crate) mod tests {
         note_user_in(&a, &dir);
         note_user_in(&b, &dir);
         assert!(others_use_in(&a, &dir), "b uses it");
-        assert!(a.lock().unwrap().is_some(), "a keeps its share: it stays a user");
-        assert!(others_use_in(&b, &dir), "a uses it");
-        drop(a.lock().unwrap().take());
+        assert!(a.lock().unwrap().is_none(), "a is idle: it holds no share for b to wait on");
+        // Both idle in turn: the second one's stop finds nobody and stops the machine.
         assert!(!others_use_in(&b, &dir), "a let go: b is alone");
+        // A use takes a share again.
+        note_user_in(&a, &dir);
+        note_user_in(&b, &dir);
+        assert!(others_use_in(&b, &dir), "a used it again: an owner alive holds the machine");
+        // A killed process's handle is closed by the OS, and its share with it.
+        drop(a.lock().unwrap().take());
+        assert!(!others_use_in(&b, &dir), "an owner that is gone holds nothing");
         let c = Mutex::new(None);
         assert!(!others_use_in(&c, &dir), "one that never used it asks too");
         let _ = std::fs::remove_dir_all(&dir);
@@ -2565,14 +2624,30 @@ pub(crate) mod tests {
 
     #[test]
     #[allow(clippy::disallowed_methods)] // the test's own temp folder
-    fn the_start_lock_reads_taken_only_while_another_holder_has_it() {
-        let dir = lock_dir("taken");
-        assert!(!start_lock_taken(&dir), "no lock file yet: nobody is bringing it up");
+    fn only_a_running_bring_up_reads_as_one_in_flight() {
+        use std::sync::atomic::AtomicBool;
+        let dir = lock_dir("running");
+        assert!(!bring_up_running(&dir), "no lock file yet: nobody is bringing it up");
         let (held, _) = hold_start_lock(&dir, Duration::ZERO).expect("a free lock is taken");
-        assert!(start_lock_taken(&dir), "held on another handle");
+        assert!(!bring_up_running(&dir), "a start-lock holder that only looks is no bring-up");
         drop(held);
-        assert!(!start_lock_taken(&dir), "let go");
-        assert!(hold_start_lock(&dir, Duration::ZERO).is_some(), "asking never keeps the lock");
+        let (looking, running) = (AtomicBool::new(true), AtomicBool::new(false));
+        // The look under the lock (found up): never a bring-up for the others.
+        let reused = one_bring_up(&dir, Duration::ZERO, &|| {
+            looking.store(bring_up_running(&dir), Ordering::SeqCst);
+            true
+        }, &|| unreachable!("up: nothing to bring up"));
+        assert_eq!(reused, Ok(true));
+        assert!(!looking.load(Ordering::SeqCst), "looking is not bringing up");
+        // The bring-up itself is seen from another handle, and let go after.
+        let fresh = one_bring_up(&dir, Duration::ZERO, &|| false, &|| {
+            running.store(bring_up_running(&dir), Ordering::SeqCst);
+            Ok(())
+        });
+        assert_eq!(fresh, Ok(false));
+        assert!(running.load(Ordering::SeqCst), "a running bring-up is seen");
+        assert!(!bring_up_running(&dir), "let go once it ended");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
