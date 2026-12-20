@@ -324,8 +324,9 @@ def _stand_in_listener() -> Any:
 
     With UEFN running the host's ``ping`` really connects to the listener port, and Windows
     refuses a closed port only after ~2 s of retries: 305 pings took past the 10-minute test
-    timeout. With UEFN closed the host refuses without a connect. Answering here makes each
-    call take the same short path either way, and never reaches the person's editor.
+    timeout. With UEFN closed (a CI runner) the host refuses without a connect, so the test
+    also sets ``UEFN_DUCKY_ALWAYS_PROBE_LISTENER``: each call then takes the same short path to
+    this server either way, and never reaches the person's editor.
     """
     import json
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -370,6 +371,9 @@ def test_plugin_host_tool_calls_leak_no_threads_or_sockets(tmp_path: Path) -> No
     env = _isolated(tmp_path, exe, UEFN_DUCKY_SHARED_MCP_SLOT="96")
     listener = _stand_in_listener()
     env["UEFN_DUCKY_PORT"] = env["UEFN_DUCKY_LISTENER_PORT"] = str(listener.server_port)
+    # Connect whether or not a UEFN process runs: on a runner with none the host refused every
+    # ping before it reached the stand-in (bridge/client.py, editor_presence.uefn_running).
+    env["UEFN_DUCKY_ALWAYS_PROBE_LISTENER"] = "1"
     log = tmp_path / "plugin-host.log"
     out = open(log, "wb")  # noqa: SIM115
     proc = subprocess.Popen(
