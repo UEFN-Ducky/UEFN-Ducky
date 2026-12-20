@@ -37,8 +37,10 @@ FILES = ("plugins/tools.rs", "plugins/ai_drafts.rs", "plugins/mcp_tools.rs", "pl
 def test_every_rust_tool_is_a_contract_tool():
     contract = json.loads(CONTRACT.read_text(encoding="utf-8"))
     names = [n for rel in FILES for n in _rust_tools(rel)]
-    assert len(names) == len(set(names)) == 47
-    assert [n for n in names if n not in contract] == []
+    assert len(names) == len(set(names)) == 48
+    # ducky_memory_overview runs in Rust (74e69ac74) but is the `uefn` plugin's tool, listed by it,
+    # not by the contract (as Rust's every_rust_tool_is_in_the_contract skips it).
+    assert [n for n in names if n not in contract and n != "ducky_memory_overview"] == []
     # Every plugin and MCP-settings tool of the contract runs in Rust.
     wanted = {n for n in contract if n.startswith(("ducky_plugin_", "ducky_mcp_", "ducky_storage_"))}
     wanted |= {"ducky_list_archive", "ducky_list_projects", "ducky_find", "ducky_generate_image"}

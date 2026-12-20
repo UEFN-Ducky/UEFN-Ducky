@@ -396,6 +396,9 @@ function Install-App {
         throw "Installer hash did not match the Store feed."
     }
     # The hash comes from the same feed: the publisher's signature is the check a feed can't fake.
+    # Started from pwsh, Windows PowerShell inherits pwsh's PSModulePath and can't load the
+    # Security module it finds there: load this PowerShell's own copy by path.
+    Import-Module (Join-Path $PSHOME "Modules\Microsoft.PowerShell.Security") -ErrorAction Stop
     $sig = Get-AuthenticodeSignature -LiteralPath $dest
     $signer = ""
     if ($sig.SignerCertificate) {
