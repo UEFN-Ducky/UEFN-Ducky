@@ -1782,6 +1782,8 @@ impl Store for Live {
         // Only this run's own volumes: a similarly named one in another chat is never asked for.
         let (current, v) = self.volume_of(store)?;
         let mut generation = generation;
+        // A confirmation that was current when this was called: the case's own, not a stale one.
+        let was_current = current.as_u64() == Some(generation);
         if store != self.active {
             // The app stops a copy before deleting it; the active store keeps running, so the
             // product must refuse it as in use.
@@ -1793,7 +1795,19 @@ impl Store for Live {
                 generation = self.volumes()?["generation"].as_u64().unwrap_or(generation);
             }
         }
-        let removed = self.panel("sandbox_volume_remove", json!({"volume_id": v["id"], "identity": v["identity"], "generation": generation})).map(|_| ());
+        // As the page does when another chat changed the volumes since it loaded (cases running
+        // beside this one on the same data folder): read it again and ask again. Only for a
+        // confirmation that was current; a stale or wrong one is sent once, as given.
+        let mut tries = 0;
+        let removed = loop {
+            match self.panel("sandbox_volume_remove", json!({"volume_id": v["id"], "identity": v["identity"], "generation": generation})) {
+                Err(why) if was_current && why.contains("stale_generation") && tries < 5 => {
+                    tries += 1;
+                    generation = self.volumes()?["generation"].as_u64().unwrap_or(generation);
+                }
+                other => break other.map(|_| ()),
+            }
+        };
         // Refused: the store this took down comes back, so the case reads it on.
         if removed.is_err() && store != self.active {
             self.restart(store)?;
