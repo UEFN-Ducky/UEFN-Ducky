@@ -244,9 +244,12 @@ jobs:
               # not run each round). Its evidence says partial: true. 120 minutes: a cold build (about
               # 50), VM set-up (15 to 18), the window and its warm-up.
               ("vm-x64-soak-idle", "", "soak_live_idle_window_stays_flat", False, 120),
+              # k8s: the real cluster in the Mac's cluster VM (ducky-k8s, 4 GB and 2 cores), the same
+              # cases as Windows' cluster-x64, in a row of its own: inside vm-x64-guests it ran after
+              # the guest sets with the sandbox VM still up, and the runner stopped answering.
+              ("vm-x64-cluster", "k8s", "", False, 180),
               # caps:: alone would also pick caps::net::sockets_ (S9.29, a PC only).
-              # k8s: the real cluster in the Mac's cluster VM (ducky-k8s), the same cases as cluster-x64.
-              ("vm-x64-guests", "vm caps::container_ caps::budget_ k8s", "", True, 180),
+              ("vm-x64-guests", "vm caps::container_ caps::budget_", "", True, 180),
               ("vm-x64-files", "images stacks kube", "data_", False, 180),
               ("vm-x64-images", "", "images_", False, 180),
               ("vm-x64-projects", "", "project_", False, 180),

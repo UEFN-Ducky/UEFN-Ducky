@@ -722,10 +722,10 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
     assert '"reason": reason,' in row["run"]
     # Every VM job gets the set-up; the Intel VM jobs get the time for it.
     select = next(s for s in mac_doc["jobs"]["walls-select"]["steps"] if s.get("id") == "pick")["run"]
-    # A real cluster ships on Windows only: no macOS cluster job, and the k8s set (the refusal
-    # case) runs in the guests job.
-    assert '"cluster-x64"' not in select and '"cluster"' not in select  # no such job; a comment may name it
-    assert '("vm-x64-guests", "vm caps::container_ caps::budget_ k8s", ' in select
+    # The Mac's real cluster (its own Lima VM) runs the k8s set in a row of its own, never beside
+    # the guest sets: together they took the runner down (run 50572508195).
+    assert '("vm-x64-cluster", "k8s", "", False, 180),' in select
+    assert '("vm-x64-guests", "vm caps::container_ caps::budget_", ' in select
     mac_on = mac_doc.get("on") or mac_doc[True]  # YAML reads a bare `on` as True
     assert mac_on["workflow_dispatch"]["inputs"]["walls"]["options"] == ["none", "native", "vm", "all"]
     # `only` reruns single jobs; empty by default, and the release's call doesn't pass it.
@@ -734,7 +734,7 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
     assert "only" not in _jobs()["walls-macos"]["with"]
     assert 'only = os.environ.get("ONLY", "").split()' in select and "chosen = [e for e in chosen if e[\"id\"] in only]" in select
     assert '"group": "vm", "runner": vm_runner, "arch": "x64", "mode": "vm"' in select
-    for job in ("guests", "files", "projects", "images", "soak-cycles", "soak-idle"):
+    for job in ("guests", "cluster", "files", "projects", "images", "soak-cycles", "soak-idle"):
         assert f'("vm-x64-{job}", ' in select, job
     assert mac_doc["jobs"]["walls"]["timeout-minutes"] == "${{ matrix.timeout }}"
     # The CPU override under the name the product's set-up reads.
