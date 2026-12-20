@@ -24,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{BuildHasher, Hasher};
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::ops::{Deref, DerefMut};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -202,9 +203,40 @@ struct Index {
 pub struct Volumes {
     path: Option<PathBuf>,
     index: Mutex<Index>,
-    /// The file's modified time as this instance last read or wrote it: another process's
-    /// write (the VM removal forgetting its volumes) is read again on the next use.
-    seen: Mutex<Option<std::time::SystemTime>>,
+    /// The file's modified time and length as this instance last read or wrote it: another
+    /// process's write (the VM removal forgetting its volumes) is read again on the next use.
+    seen: Mutex<(Option<std::time::SystemTime>, Option<u64>)>,
+}
+
+/// The index with every other process kept out of its file while it lives (`Volumes::lock`).
+struct Held<'a> {
+    ix: MutexGuard<'a, Index>,
+    _file: Option<std::fs::File>,
+}
+
+impl Deref for Held<'_> {
+    type Target = Index;
+    fn deref(&self) -> &Index {
+        &self.ix
+    }
+}
+
+impl DerefMut for Held<'_> {
+    fn deref_mut(&mut self) -> &mut Index {
+        &mut self.ix
+    }
+}
+
+/// `<index>.lock`, held exclusively. None when it can't be opened: the index still works for
+/// this process, as it did before there was a lock.
+#[allow(clippy::disallowed_methods)] // a small lock file; callers already do file IO here
+fn hold_index_lock(path: &std::path::Path) -> Option<std::fs::File> {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let file = std::fs::OpenOptions::new().create(true).append(true).read(true).open(path.with_extension("lock")).ok()?;
+    file.lock().ok()?;
+    Some(file)
 }
 
 fn modified(path: &std::path::Path) -> Option<std::time::SystemTime> {
@@ -277,7 +309,7 @@ fn scope(v: &Volume) -> Value {
 
 impl Volumes {
     pub fn in_memory() -> Self {
-        Self { path: None, index: Mutex::new(Index::default()), seen: Mutex::new(None) }
+        Self { path: None, index: Mutex::new(Index::default()), seen: Mutex::new((None, None)) }
     }
 
     /// The index at `path` (its own file, outside any chat's sandbox). An unreadable index is
@@ -289,28 +321,35 @@ impl Volumes {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Index::default(),
             Err(e) => return Err(format!("volume index {}: {e}", path.display())),
         };
-        let seen = Mutex::new(modified(&path));
+        let seen = Mutex::new((modified(&path), std::fs::metadata(&path).map(|m| m.len()).ok()));
         Ok(Self { path: Some(path), index: Mutex::new(index), seen })
     }
 
-    /// The index, read again first when another process changed its file. An unreadable file
-    /// keeps what is in memory: a bad read never forgets retained data.
-    // ponytail: one stat per use, and a second write in the same mtime tick is missed until the next.
-    fn lock(&self) -> MutexGuard<'_, Index> {
+    /// The index, held across processes until the guard drops, and read again first when
+    /// the file isn't the one this instance last read or wrote. Several Ducky processes can
+    /// share one index (one data root): without the lock each wrote back its own older copy
+    /// over the others' changes, so a cleared stack's mounts came back and a remove was
+    /// refused as in use. An unreadable file keeps what is in memory: a bad read never
+    /// forgets retained data.
+    fn lock(&self) -> Held<'_> {
         let mut ix = self.index.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(path) = &self.path {
-            let now = modified(path);
-            let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-            if now.is_some() && now != *seen {
-                if let Some(fresh) = std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str::<Index>(&text).ok()) {
-                    let pending = std::mem::take(&mut ix.pending);
-                    *ix = fresh;
-                    ix.pending = pending;
-                }
-                *seen = now;
+        let Some(path) = &self.path else { return Held { ix, _file: None } };
+        let file = hold_index_lock(path);
+        let now = modified(path);
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        // Under the lock no write is in flight, so the same time twice is the same file only
+        // when this instance wrote or read it; another process's write in the same tick is
+        // caught by the length.
+        let len = std::fs::metadata(path).map(|m| m.len()).ok();
+        if now.is_some() && (now != seen.0 || len != seen.1) {
+            if let Some(fresh) = std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str::<Index>(&text).ok()) {
+                let pending = std::mem::take(&mut ix.pending);
+                *ix = fresh;
+                ix.pending = pending;
             }
+            *seen = (now, len);
         }
-        ix
+        Held { ix, _file: file }
     }
 
     fn save(&self, ix: &Index) -> Result<(), String> {
@@ -321,7 +360,7 @@ impl Volumes {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
         std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, path)).map_err(|e| format!("volume index {}: {e}", path.display()))?;
-        *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = modified(path);
+        *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = (modified(path), std::fs::metadata(path).map(|m| m.len()).ok());
         Ok(())
     }
 
@@ -960,6 +999,32 @@ mod tests {
         std::fs::write(&path, "not json").unwrap();
         assert!(Volumes::open(&path).is_err(), "a broken index never starts empty");
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn two_processes_on_one_index_never_write_over_each_other() {
+        let path = std::env::temp_dir().join(format!("ducky-volumes-two-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        // Two backends over one data root: two stores on one file.
+        let (a, b) = (Volumes::open(&path).unwrap(), Volumes::open(&path).unwrap());
+        let mut held = a.lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let other = std::thread::spawn(move || {
+            b.declare(CHAT, "shop", Kind::Volume, &db(), 1).unwrap();
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(400)).is_err(), "b changed the index while a was changing it");
+        held.resolved.insert("a-was-here".into(), "a".into());
+        a.save(&held).unwrap();
+        drop(held);
+        other.join().unwrap();
+        // Both changes are in the file: b read a's write before it wrote its own.
+        let fresh = Volumes::open(&path).unwrap();
+        assert_eq!(fresh.list(CHAT).len(), 1, "b's volume is kept");
+        assert!(fresh.lock().resolved.contains_key("a-was-here"), "a's change is kept");
+        for f in [path.clone(), path.with_extension("lock")] {
+            let _ = std::fs::remove_file(f);
+        }
     }
 
     #[test]

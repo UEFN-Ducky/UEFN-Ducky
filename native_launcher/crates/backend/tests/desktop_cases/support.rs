@@ -347,14 +347,21 @@ pub fn fail_if_left(left: &[String]) {
     }
 }
 
+/// How many times one case's clean-up looks at the Volumes page again after a stale remove.
+pub const STALE_LOOKS: usize = 5;
+
 /// A case's other clean-up rule: every volume its chats (`convs`) own is removed through the
 /// Volumes page, as the person removes one; what stays is named, so the case fails
 /// ([`fail_if_volumes_left`]). A page that doesn't answer is a leftover too, never "none".
 pub fn remove_volumes(convs: &[&str], mut panel: impl FnMut(&str, Value) -> Result<Value, String>) -> Vec<String> {
     let mut left: Vec<String> = Vec::new();
     let mut refused: Vec<String> = Vec::new();
+    // The page's generation covers every listed volume, other cases' on a shared data root
+    // too: their changes make a remove stale, and the refusal says to look again, as the
+    // person does. Only a volume that stays stale after that many looks is left.
+    let mut stale = 0;
     // ponytail: at most 32 removals per case; a case makes a handful.
-    for _ in 0..32 {
+    for _ in 0..32 + STALE_LOOKS {
         let page = match panel("sandbox_volumes", json!({})) {
             Ok(page) => page,
             Err(why) => return [left, vec![format!("the Volumes page didn't answer: {why}")]].concat(),
@@ -363,6 +370,10 @@ pub fn remove_volumes(convs: &[&str], mut panel: impl FnMut(&str, Value) -> Resu
         // The refused ones are in `left` already.
         let Some(v) = mine.into_iter().find(|v| !refused.iter().any(|r| v["id"] == r.as_str())) else { return left };
         if let Err(why) = panel("sandbox_volume_remove", json!({"volume_id": v["id"], "identity": v["identity"], "generation": page["generation"]})) {
+            if why.contains("stale_generation") && stale < STALE_LOOKS {
+                stale += 1;
+                continue;
+            }
             let id = v["id"].as_str().unwrap_or_default().to_string();
             left.push(format!("{id} ({}): {why}", v["owner"]["conv_id"]));
             refused.push(id);

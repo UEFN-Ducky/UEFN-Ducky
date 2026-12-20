@@ -332,6 +332,33 @@ fn fixture_clean_up_removes_its_chats_volumes_and_names_what_stays() {
 }
 
 #[test]
+fn fixture_clean_up_looks_again_after_another_cases_change_made_it_stale() {
+    use serde_json::json;
+    // Another case's volume changes twice between this case's look and its remove.
+    let (mut generation, mut changes, mut removed) = (1, 2, false);
+    let left = remove_volumes(&["mine"], |method, args| match method {
+        "sandbox_volumes" => Ok(json!({"generation": generation, "volumes": if removed { json!([]) } else { json!([{"id": "v1", "identity": "v1", "owner": {"conv_id": "mine"}}]) }})),
+        _ if changes > 0 => {
+            changes -= 1;
+            generation += 1;
+            Err("sandbox_volume_remove refused (stale_generation): The volumes changed since the page loaded; nothing was deleted".into())
+        }
+        _ => {
+            assert_eq!(args["generation"], generation, "the page it looked at last");
+            removed = true;
+            Ok(json!({"ok": true}))
+        }
+    });
+    assert!(left.is_empty() && removed, "{left:?}");
+    // A page that is stale every time is still a leftover, named with its refusal.
+    let left = remove_volumes(&["mine"], |method, _| match method {
+        "sandbox_volumes" => Ok(json!({"generation": 1, "volumes": [{"id": "v1", "identity": "v1", "owner": {"conv_id": "mine"}}]})),
+        _ => Err("sandbox_volume_remove refused (stale_generation): changed".into()),
+    });
+    assert!(left.len() == 1 && left[0].contains("stale_generation"), "{left:?}");
+}
+
+#[test]
 fn fixture_suites_cover_every_case_and_filters_match() {
     let cases = all_cases();
     let mut seen = std::collections::BTreeSet::new();

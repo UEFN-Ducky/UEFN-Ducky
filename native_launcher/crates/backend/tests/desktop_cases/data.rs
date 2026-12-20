@@ -1528,8 +1528,11 @@ impl Store for Live {
         let name = self.stack(store)?.name.clone();
         match step {
             Life::StopStart => {
+                // Each job ends before the next step: a start still queued when the case goes
+                // on brings `db` back after the case's own clear.
                 for action in ["stop", "start"] {
-                    self.panel("sandbox_service_action", json!({"service": "db", "project": name, "action": action, "chat_id": self.chat.conv}))?;
+                    let answer = self.panel("sandbox_service_action", json!({"service": "db", "project": name, "action": action, "chat_id": self.chat.conv}))?;
+                    self.settled(&answer, &format!("{action} db"))?;
                 }
                 ready(self.stack(store)?.port, None).map(|_| ())
             }
@@ -2036,10 +2039,31 @@ fn not_in_this_version(case: &str, key: &str, method: &str) {
     }
 }
 
+/// On a shared data root (`WALLS_LIVE_DATA`) every live case runs on one VM, and a case that
+/// removes the VM (`--remove-sandbox-vm`) is rightly refused while the others' work runs on
+/// it ("Sandbox work is running (12 running …)", fixtures-x64): it runs alone, the others
+/// share the VM.
+static ONE_VM: std::sync::RwLock<()> = std::sync::RwLock::new(());
+const REMOVES_THE_VM: &[&str] = &["data_uninstall_keeps_protected_backups"];
+
+enum VmShare {
+    Alone(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>),
+    Shared(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>),
+}
+
+fn vm_share(case: &str) -> VmShare {
+    if REMOVES_THE_VM.contains(&case) {
+        VmShare::Alone(ONE_VM.write().unwrap_or_else(|p| p.into_inner()))
+    } else {
+        VmShare::Shared(ONE_VM.read().unwrap_or_else(|p| p.into_inner()))
+    }
+}
+
 fn live(case: &str, scenario: Scenario) {
     if let Some((_, key, method)) = NOT_IN_THIS_VERSION.iter().find(|(c, ..)| *c == case) {
         return not_in_this_version(case, key, method);
     }
+    let _vm = vm_share(case);
     let (store, untested) = match product() {
         Ok(s) => s,
         Err(Unavailable::Platform(why)) => return eprintln!("SKIP {case}: {why}"),
@@ -2101,6 +2125,17 @@ cases! {
 }
 
 // ---------------------------------------------------------------- the harness itself
+
+#[test]
+fn the_live_case_that_removes_the_vm_runs_alone() {
+    assert!(REMOVES_THE_VM.iter().all(|c| CASES.iter().any(|(name, ..)| name == c)), "{REMOVES_THE_VM:?} are live cases");
+    let shared = vm_share("data_sandbox_clear");
+    assert!(ONE_VM.try_write().is_err(), "the VM's removal waits for a case on it");
+    drop(shared);
+    let alone = vm_share("data_uninstall_keeps_protected_backups");
+    assert!(ONE_VM.try_read().is_err(), "a case on the VM waits for its removal");
+    drop(alone);
+}
 
 const ALL_BUGS: &[Bug] = &[
     Bug::StopLosesVolume,
