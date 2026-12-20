@@ -39,6 +39,16 @@ pub const FYI_MAX_WAIT_S: f64 = 300.0;
 /// ponytail: the newest ids are remembered for retries; a retry older than this many
 /// sends is queued again.
 const IDS_MAX: usize = 10_000;
+/// "Your background run ended" notices one chat keeps waiting. A chat that never takes its
+/// mail (a closed or idle one) would otherwise gather one per finished run for as long as
+/// Ducky runs; the oldest moves to the re-readable ring. Messages, reports and team notices
+/// are never dropped.
+pub const RUN_NOTICES_MAX: usize = 32;
+
+/// A run's "ended" notice (`sandbox::wake_chat`): a newer one supersedes it.
+fn run_notice(e: &Envelope) -> bool {
+    e.is_notice && e.sender_conv_id.starts_with("terminal:")
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Envelope {
@@ -134,7 +144,14 @@ impl State {
                 if !event["out"].is_null() {
                     self.remember(&e.id, event["out"].clone());
                 }
-                self.inbox.entry(e.receiver_conv_id.clone()).or_default().push(e);
+                let queue = self.inbox.entry(e.receiver_conv_id.clone()).or_default();
+                queue.push(e);
+                if queue.iter().filter(|e| run_notice(e)).count() > RUN_NOTICES_MAX {
+                    if let Some(oldest) = queue.iter().position(run_notice) {
+                        let old = queue.remove(oldest);
+                        self.push_ring(old);
+                    }
+                }
             }
             "ring" => self.push_ring(Envelope::from_json(&event["e"])),
             "id" => self.remember(&s(&event["id"]), event["out"].clone()),
@@ -691,6 +708,29 @@ mod tests {
         for me in &agents {
             assert!(broker.pending(me).await.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn run_notices_to_a_chat_that_never_takes_its_mail_stay_capped() {
+        let dir = temp();
+        let broker = Broker::open(dir.clone()).await.unwrap();
+        broker.send(&Teams::default(), msg("a", "b", "a real message"), 1.0).await.unwrap();
+        broker.notice("lead", "b", "a member's result", 1.5).await.unwrap();
+        for k in 0..(RUN_NOTICES_MAX * 3) {
+            broker.notice(&format!("terminal:t{k}"), "b", &format!("run {k} finished"), 2.0 + k as f64).await.unwrap();
+        }
+        let check = |waiting: Vec<Envelope>| {
+            assert_eq!(waiting.iter().filter(|e| run_notice(e)).count(), RUN_NOTICES_MAX);
+            assert_eq!((waiting[0].body.as_str(), waiting[1].body.as_str()), ("a real message", "a member's result"));
+            assert_eq!(waiting[2].body, format!("run {} finished", RUN_NOTICES_MAX * 2));
+            assert_eq!(waiting.last().unwrap().body, format!("run {} finished", RUN_NOTICES_MAX * 3 - 1));
+        };
+        check(broker.pending("b").await);
+        assert_eq!(broker.read_inbox("b").await.len(), RUN_NOTICES_MAX + 2 + RING_MAX);
+        drop(broker);
+        // The journal's replay keeps the same cap.
+        let broker = Broker::open(dir).await.unwrap();
+        check(broker.pending("b").await);
     }
 
     #[tokio::test]

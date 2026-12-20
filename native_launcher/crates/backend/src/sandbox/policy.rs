@@ -6,10 +6,20 @@
 
 use std::sync::LazyLock;
 
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
+
+/// The lazy DFA's cache per regex and per thread using it. The regex crate's default is
+/// 2 MiB, and each new command line adds states until it is reached: a long-running backend
+/// grew for hours. A full cache is cleared and reused (matching stays right, only slower).
+const SMALL_DFA_CACHE: usize = 64 * 1024;
+
+/// A regex for short inputs (one command line, an id, a tag) whose match cache stays small.
+pub(crate) fn small_regex(pattern: &str) -> Regex {
+    RegexBuilder::new(pattern).dfa_size_limit(SMALL_DFA_CACHE).build().expect("small regex")
+}
 
 static REFUSED: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
-    let rule = |pattern: &str, why: &'static str| (Regex::new(&format!("(?i){pattern}")).expect("sandbox refusal"), why);
+    let rule = |pattern: &str, why: &'static str| (small_regex(&format!("(?i){pattern}")), why);
     vec![
         rule(r"\b(runas|sudo|gsudo)\b|-Verb\s+RunAs", "Admin rights are never used in a sandbox."),
         rule(
@@ -50,7 +60,7 @@ pub const PUSH: &str =
 pub const LOGIN_HINT: &str = "Logins are not available inside the walls: fetch and push from the project.";
 
 static LOGIN_FAILURE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)could not read Username|Authentication failed|Permission denied \(publickey\)").expect("login failure"));
+    LazyLock::new(|| small_regex(r"(?i)could not read Username|Authentication failed|Permission denied \(publickey\)"));
 
 /// Why `command` never runs in a sandbox, or ''.
 pub fn refusal(command: &str) -> &'static str {
@@ -68,7 +78,22 @@ pub fn login_hint(output: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::refusal;
+    use super::{login_hint, refusal, LOGIN_HINT};
+
+    /// Thousands of different command lines overflow the small match cache many times over:
+    /// every answer stays the one a fresh regex gives.
+    #[test]
+    fn a_full_match_cache_still_answers_right() {
+        for n in 0..4000 {
+            let noise = format!("echo {n} {} && ls dir{n}/sub{} | wc -l", "x".repeat(n % 97), n * 7919);
+            assert_eq!(refusal(&noise), "", "{noise} refused");
+            assert_eq!(refusal(&format!("{noise}; docker ps")), super::CONTAINERS);
+            assert_eq!(refusal(&format!("{noise} && git push origin main")), super::PUSH);
+            assert!(!refusal(&format!("{noise} && winget install z{n}")).is_empty());
+        }
+        assert_eq!(login_hint("fatal: Authentication failed for x"), LOGIN_HINT);
+        assert_eq!(login_hint("Everything up-to-date"), "");
+    }
 
     // test_sandbox.py: test_system_changes_releases_and_pushes_are_refused
     #[test]

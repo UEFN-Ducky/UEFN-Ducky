@@ -36,7 +36,7 @@ const SHORT: usize = 8;
 /// Inspect, tag and version calls.
 const QUICK: Duration = Duration::from_secs(30);
 
-static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9._-]{0,62}(:[A-Za-z0-9._-]{1,62})?$").expect("tag"));
+static TAG: LazyLock<Regex> = LazyLock::new(|| crate::sandbox::policy::small_regex(r"^[a-z0-9][a-z0-9._-]{0,62}(:[A-Za-z0-9._-]{1,62})?$"));
 /// `STEP 2/5: RUN …`, or `[1/2] STEP 2/5: RUN …` in a multi-stage build.
 static STEP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:\[(\d+)/\d+\]\s+)?STEP\s+\d+/\d+:\s*(.*)$").expect("step"));
 static CACHED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^-->\s+Using cache\b").expect("cached"));

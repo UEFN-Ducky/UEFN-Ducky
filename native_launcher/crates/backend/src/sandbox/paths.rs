@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
-static CONV_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9._-]{1,80}$").expect("conv id"));
+static CONV_ID: LazyLock<Regex> = LazyLock::new(|| super::policy::small_regex(r"^[A-Za-z0-9._-]{1,80}$"));
 pub const SUBDIRS: [&str; 7] = ["work", "downloads", "logs", "home", "appdata/Local", "appdata/Roaming", "temp"];
 /// Unused this long (no file touched) and the sandbox is removed by `stale`.
 pub const PRUNE_AFTER_S: f64 = 14.0 * 24.0 * 3600.0;
