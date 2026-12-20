@@ -1178,9 +1178,12 @@ const ATTACH_PATH: &str = "/mnt/attached";
 /// by side, and the OS gives a just-freed port out again, so two stacks got the same one.
 fn free_port() -> R<u16> {
     static GIVEN: std::sync::Mutex<std::collections::BTreeSet<u16>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
-    for _ in 0..64 {
-        let port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).map_err(|e| e.to_string())?;
-        if GIVEN.lock().unwrap_or_else(|p| p.into_inner()).insert(port) {
+    // Above 61000: the stack's port is bound inside the Linux VM, whose own outgoing
+    // connections take ports up to 60999; one of those made `up` fail "address already in use".
+    for _ in 0..256 {
+        let any = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).map_err(|e| e.to_string())?;
+        let port = 61000 + any % 4500;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() && GIVEN.lock().unwrap_or_else(|p| p.into_inner()).insert(port) {
             return Ok(port);
         }
     }

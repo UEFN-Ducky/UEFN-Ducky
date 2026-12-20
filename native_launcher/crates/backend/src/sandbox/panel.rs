@@ -2448,6 +2448,11 @@ fn restore_answer(io: &dyn VolumeIo, store: &Volumes, vols: &[Volume], args: &Fi
     let mut chats: Vec<&str> = vols.iter().map(|v| v.key.chat.as_str()).chain(Some(asking.as_str()).filter(|c| !c.is_empty())).collect();
     chats.sort();
     chats.dedup();
+    // The asking chat's own folder first: a backup id is `<volume>-<seconds>`, so two chats that
+    // backed up in the same second share it, and the first chat by name was restored instead.
+    if let Some(at) = chats.iter().position(|chat| *chat == asking) {
+        chats[..=at].rotate_right(1);
+    }
     let found = chats.iter().find_map(|chat| all_backups(&dir_of(chat)).into_iter().find(|(_, m)| backup_id(m) == wanted && m.source.chat == *chat));
     let Some((manifest_path, manifest)) = found else {
         return refusal("not_found", format!("No backup '{wanted}' in the Sandbox tab."), None);
@@ -4521,6 +4526,33 @@ mod tests {
         // Another chat's view never finds chat-a's backup.
         let theirs = into("mine", &[], 0);
         assert_eq!(theirs["code"], "not_found", "{theirs}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_restore_takes_the_asking_chats_backup_when_another_chat_has_the_same_id() {
+        let (store, io, engine) = shop_db();
+        let base = scratch("restore-same-id");
+        let dir_of = |chat: &str| base.join(chat);
+        let mut vols = store.list("chat-a");
+        let made = backup_answer(&io, &vols, &engine, false, &dir_of, u64::MAX, &[], 100);
+        let id = made["job"]["id"].as_str().unwrap().to_string();
+        // Another chat, first by name, backed up a volume of the same name in the same second.
+        std::fs::create_dir_all(dir_of("chat-0")).unwrap();
+        std::fs::copy(dir_of("chat-a").join(format!("{id}.tar")), dir_of("chat-0").join(format!("{id}.tar"))).unwrap();
+        let mut theirs: Value = serde_json::from_slice(&std::fs::read(dir_of("chat-a").join(format!("{id}.manifest.json"))).unwrap()).unwrap();
+        theirs["source"]["chat"] = "chat-0".into();
+        std::fs::write(dir_of("chat-0").join(format!("{id}.manifest.json")), theirs.to_string()).unwrap();
+        // The person's tab lists both chats' volumes.
+        let mut other = vols[0].clone();
+        other.key.chat = "chat-0".into();
+        other.engine = format!("{}-theirs", other.engine);
+        vols.insert(0, other);
+        let current = volumes_generation(&vols);
+        let out = restore_answer(&io, &store, &vols, &fields(&[("backup_id", json!(id)), ("target_project", json!("shop-copy")), ("generation", json!(current)), ("chat_id", json!("chat-a"))]), current, &dir_of, 101);
+        assert_eq!(out["job"]["state"], "done", "{out}");
+        let copy = out["job"]["copy_id"].as_str().unwrap();
+        assert!(copy.contains("chat-a") && !copy.contains("chat-0"), "restored into the other chat: {copy}");
         let _ = std::fs::remove_dir_all(&base);
     }
 

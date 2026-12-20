@@ -774,6 +774,13 @@ fn apply(ctx: &Ctx, name: &str, project: &str, revision: &str) -> Value {
     }
     let args: Vec<String> = ["-p", project, "-f", "-", "up", "-d", "--no-build", "--pull", "never", "--remove-orphans"].map(str::to_string).to_vec();
     if let Err(why) = ctx.runner.compose(&args, Some(checked.as_bytes()), UP_SECONDS) {
+        // A new stack that failed half way is recorded nowhere, so no tool could take its
+        // containers down again, and they held its volume. Taken down here (data stays). A
+        // stack that was already up keeps what still runs.
+        if ctx.stacks.get(&me.chat, name).is_none() {
+            let down: Vec<String> = ["-p", project, "down", "--remove-orphans"].map(str::to_string).to_vec();
+            let _ = ctx.runner.compose(&down, None, QUICK_SECONDS);
+        }
         return failed(&format!("docker-compose up failed: {why}"), "up_failed");
     }
     for (service, volume) in mounts(&model) {
