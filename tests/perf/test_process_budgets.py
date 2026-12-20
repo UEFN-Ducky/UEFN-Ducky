@@ -287,13 +287,74 @@ def _closed_port() -> str:
         return str(sock.getsockname()[1])
 
 
+# Switches every nested MCP server off in the test's own ducky.db (Store → MCPs, the person's
+# own toggle), then prints what is still on. Epic's row is on by default and points at
+# 127.0.0.1:8000: with UEFN open the host would connect to the person's editor.
+_NO_NESTED_SERVERS = r"""
+from backend.mcp_plugins.store import get_enabled_plugin_ids, set_mcp_server_enabled
+for sid in get_enabled_plugin_ids():
+    set_mcp_server_enabled(sid, False)
+print("enabled:", ",".join(get_enabled_plugin_ids()))
+"""
+
+
 def _isolated(tmp_path: Path, exe: Path, **extra: str) -> dict[str, str]:
+    """A child env on *tmp_path*'s AppData that reaches nothing of the person's: closed app and
+    listener ports, and no nested MCP server (so no Epic MCP of an open editor)."""
     closed = _closed_port()
-    return _child_env(
+    env = _child_env(
         LOCALAPPDATA=str(tmp_path), DUCKY_TESTS_ISOLATED_APPDATA="1", DUCKY_BACKEND_EXE=str(exe),
         DUCKY_WORKFLOW_SCHEDULER="off", DUCKY_TEAM_NOTICES="off", UEFN_DUCKY_DOCUMENTS_DIR=str(tmp_path / "Documents"),
-        PORT=closed, UEFN_DUCKY_LISTENER_PORT=closed, **extra,
+        UEFN_DUCKY_PORT=closed, UEFN_DUCKY_LISTENER_PORT=closed, **extra,
     )
+    off = subprocess.run(
+        [PYTHON, "-c", _NO_NESTED_SERVERS], cwd=str(_DUCKY_APP), env=env, capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=READY_TIMEOUT_S, creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    lines = off.stdout.strip().splitlines()
+    assert off.returncode == 0 and lines and lines[-1] == "enabled:", (
+        f"nested MCP servers still on in the test's ducky.db:\n{off.stdout[-2000:]}\n{off.stderr[-2000:]}"
+    )
+    return env
+
+
+def _stand_in_listener() -> Any:
+    """A local HTTP server that answers every listener call at once (started; ``.server_port``,
+    ``.posts`` counts the POSTs it answered).
+
+    With UEFN running the host's ``ping`` really connects to the listener port, and Windows
+    refuses a closed port only after ~2 s of retries: 305 pings took past the 10-minute test
+    timeout. With UEFN closed the host refuses without a connect. Answering here makes each
+    call take the same short path either way, and never reaches the person's editor.
+    """
+    import json
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class _Answer(BaseHTTPRequestHandler):
+        def _reply(self, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802 — http.server's name; the listener's health
+            self._reply({"status": "ok", "busy": False, "queue_size": 0})
+
+        def do_POST(self) -> None:  # noqa: N802
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.server.posts += 1  # type: ignore[attr-defined]
+            self._reply({"success": True, "result": {"ok": True, "stand_in": True}})
+
+        def log_message(self, *_args: Any) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Answer)
+    server.daemon_threads = True
+    server.posts = 0  # type: ignore[attr-defined]
+    threading.Thread(target=server.serve_forever, daemon=True, name="stand-in-listener").start()
+    return server
 
 
 def test_plugin_host_tool_calls_leak_no_threads_or_sockets(tmp_path: Path) -> None:
@@ -307,6 +368,8 @@ def test_plugin_host_tool_calls_leak_no_threads_or_sockets(tmp_path: Path) -> No
     if exe is None:
         pytest.skip("Ducky-Backend is not built: its `migrate` makes the host's ducky.db")
     env = _isolated(tmp_path, exe, UEFN_DUCKY_SHARED_MCP_SLOT="96")
+    listener = _stand_in_listener()
+    env["UEFN_DUCKY_PORT"] = env["UEFN_DUCKY_LISTENER_PORT"] = str(listener.server_port)
     log = tmp_path / "plugin-host.log"
     out = open(log, "wb")  # noqa: SIM115
     proc = subprocess.Popen(
@@ -367,6 +430,11 @@ def test_plugin_host_tool_calls_leak_no_threads_or_sockets(tmp_path: Path) -> No
               f"{sockets_after} sockets (start {sockets}), {private_mb(proc.pid):.0f} MB private")
         assert threads_after <= threads + THREAD_GROWTH, f"threads {threads} -> {threads_after}"
         assert sockets_after <= sockets + SOCKET_GROWTH, f"sockets {sockets} -> {sockets_after}"
+        # The host caches ping replies, so most calls never POST: one is enough to show the port.
+        assert listener.posts > 0, "the host's pings went past the stand-in listener"
+        out.flush()
+        host_log = log.read_text(encoding="utf-8", errors="replace")
+        assert ":8000/mcp" not in host_log, f"the isolated host reached an editor's Epic MCP:\n{host_log[-2000:]}"
     finally:
         if sock is not None:
             try:
@@ -380,6 +448,8 @@ def test_plugin_host_tool_calls_leak_no_threads_or_sockets(tmp_path: Path) -> No
         if proc.stdin is not None:
             proc.stdin.close()
         out.close()
+        listener.shutdown()
+        listener.server_close()
 
 
 # ── the backend at rest uses next to no CPU ──────────────────────────────────────────────
