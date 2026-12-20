@@ -78,7 +78,11 @@ struct Inner {
 
 impl Inner {
     fn prune(&mut self) {
-        let now = Instant::now();
+        self.prune_at(Instant::now());
+    }
+
+    /// `prune` as of `now` (the tests pass one fixed time, so a loaded PC ages nothing out).
+    fn prune_at(&mut self, now: Instant) {
         self.cache.retain(|kept| kept.until > now);
         let mut total: usize = self.cache.iter().map(|kept| kept.bytes).sum();
         while !self.cache.is_empty() && (self.cache.len() > CACHE_MAX || total > CACHE_MAX_BYTES) {
@@ -87,13 +91,17 @@ impl Inner {
     }
 
     fn keep(&mut self, key: Key, value: Arc<Value>) {
+        self.keep_at(key, value, Instant::now());
+    }
+
+    fn keep_at(&mut self, key: Key, value: Arc<Value>, now: Instant) {
         self.cache.retain(|kept| kept.key != key);
         let bytes = push::size(&value) + key.1.len() + 128;
         if bytes > CACHE_MAX_BYTES / 4 {
             return;
         }
-        self.cache.push(Kept { key, until: Instant::now() + CACHE_TTL, value, bytes });
-        self.prune();
+        self.cache.push(Kept { key, until: now + CACHE_TTL, value, bytes });
+        self.prune_at(now);
     }
 }
 
@@ -330,14 +338,23 @@ mod tests {
 
     #[tokio::test]
     async fn the_cache_holds_64_answers_and_none_over_a_quarter_of_its_size() {
-        let (shared, runs) = (Arc::new(Shared::default()), Arc::new(AtomicUsize::new(0)));
-        for n in 0..CACHE_MAX + 6 {
-            shared.call("get_skill_info", &args(json!({"name": n})), counted(&runs, 0)).await.unwrap();
+        let shared = Arc::new(Shared::default());
+        // One fixed time for every answer: the count is the cap's, never the clock's (a loaded
+        // PC took over CACHE_TTL to fill it and aged 8 out).
+        let now = Instant::now();
+        let key = |n: usize| ("get_skill_info".to_string(), pyjson::sorted(&json!({"name": n})).to_string());
+        {
+            let mut inner = shared.inner();
+            for n in 0..CACHE_MAX + 6 {
+                inner.keep_at(key(n), Arc::new(json!(n)), now);
+            }
+            assert_eq!(inner.cache.len(), CACHE_MAX);
+            // The six oldest left, oldest first; the newest is still kept.
+            let kept: Vec<Key> = inner.cache.iter().map(|k| k.key.clone()).collect();
+            assert_eq!(kept, (6..CACHE_MAX + 6).map(key).collect::<Vec<_>>());
+            inner.keep_at(key(0), Arc::new(json!("again")), now);
+            assert_eq!((inner.cache.len(), inner.cache.first().map(|k| k.key.clone())), (CACHE_MAX, Some(key(7))), "a new one drops the oldest");
         }
-        assert_eq!(shared.inner().cache.len(), CACHE_MAX);
-        // The oldest left; the newest is still kept.
-        assert_eq!(*shared.call("get_skill_info", &args(json!({"name": 0})), counted(&runs, 0)).await.unwrap(), json!(71));
-        assert_eq!(*shared.call("get_skill_info", &args(json!({"name": 69})), counted(&runs, 0)).await.unwrap(), json!(70));
         let big = || async { Ok(json!("x".repeat(CACHE_MAX_BYTES / 4))) };
         shared.call("list_workflows", &Map::new(), big).await.unwrap();
         assert!(shared.inner().cache.iter().all(|kept| kept.key.0 != "list_workflows"));
