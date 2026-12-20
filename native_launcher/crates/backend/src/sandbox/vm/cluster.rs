@@ -137,13 +137,22 @@ pub fn podman_ssh_args(machine: &str, root: bool, script: &str) -> Vec<String> {
 }
 
 /// `limactl start` for the macOS cluster VM: Lima's Podman template with every mount removed.
+/// Its CPUs follow the sandbox VM's test override ([`super::macos::CPU_OVERRIDE_ENV`], 1 to
+/// [`CPUS`]): GitHub's Intel Macs boot a `vz` guest only with one CPU (Lima's own CI), and the
+/// cluster VM with two never came up there or ran kubeadm too slowly to answer one write.
 pub fn lima_create_args(instance: &str) -> Vec<String> {
+    lima_create_args_with(instance, std::env::var(super::macos::CPU_OVERRIDE_ENV).ok().as_deref())
+}
+
+/// [`lima_create_args`] with the override given.
+pub fn lima_create_args_with(instance: &str, cpu_override: Option<&str>) -> Vec<String> {
+    let cpus = cpu_override.and_then(|value| value.trim().parse::<u32>().ok()).filter(|count| (1..=CPUS).contains(count)).unwrap_or(CPUS);
     vec![
         "start".into(),
         "--tty=false".into(),
         format!("--name={instance}"),
         format!("--vm-type={}", super::macos::vm_type()),
-        format!("--cpus={CPUS}"),
+        format!("--cpus={cpus}"),
         format!("--memory={}", MEMORY_MB / 1024),
         format!("--disk={DISK_GB}"),
         "--mount-none".into(),
@@ -380,6 +389,12 @@ pub trait Host: Send + Sync {
     /// `podman network rm <network>` in the cluster machine (never forced: a network a
     /// container still uses is refused by Podman itself).
     async fn network_rm(&self, network: &str) -> Result<(), String>;
+}
+
+/// The ssh to a guest was dropped before any command ran (the guest still booting), as
+/// opposed to a command that ran and failed.
+fn ssh_dropped(reason: &str) -> bool {
+    ["kex_exchange_identification", "Connection reset by peer", "Connection closed by remote host", "Connection refused"].iter().any(|said| reason.contains(said))
 }
 
 /// The podman network kind puts every cluster's node on: two clusters share it.
@@ -1279,7 +1294,14 @@ impl RealHost {
     /// After every `limactl start` of the Mac's cluster VM: the Mac's addresses blocked in the
     /// guest (no rules, no cluster: the VM is stopped again), then the Linux tools in place.
     async fn guest_ready(&self) -> Result<(), String> {
-        let blocked = super::macos::block_host(LIMA_INSTANCE).await;
+        let mut blocked = super::macos::block_host(LIMA_INSTANCE).await;
+        // A guest that just booted can drop the first ssh (`kex_exchange_identification:
+        // Connection reset by peer`, Mac vm-x64-cluster): that step runs once more. A guest that
+        // refused the rules is never retried into passing.
+        if blocked["host_blocked"] != true && ssh_dropped(blocked["host_block"].as_str().unwrap_or_default()) {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            blocked = super::macos::block_host(LIMA_INSTANCE).await;
+        }
         if blocked["host_blocked"] != true {
             let _ = self.stop().await;
             return Err(format!("the cluster VM's firewall could not be set, so it was stopped ({})", blocked["host_block"].as_str().unwrap_or("no reason given")));
@@ -2235,6 +2257,15 @@ mod tests {
         assert!(script.contains("grep -v ' drvfs ' /etc/fstab") && script.ends_with("echo ducky-k8s-hidden"));
         let lima = lima_create_args(LIMA_INSTANCE);
         assert!(lima.contains(&"--mount-none".to_string()) && lima.contains(&"--memory=4".to_string()));
+        // GitHub's Intel Macs (DUCKY_TEST_VM_CPUS=1) boot a vz guest with one CPU only; anything
+        // else, or no override, keeps the cluster VM's two.
+        assert!(lima_create_args_with(LIMA_INSTANCE, Some("1")).contains(&"--cpus=1".to_string()));
+        for other in [None, Some(""), Some("0"), Some("3"), Some("two")] {
+            assert!(lima_create_args_with(LIMA_INSTANCE, other).contains(&"--cpus=2".to_string()), "{other:?}");
+        }
+        // Only a dropped ssh is tried once more, never rules the guest refused.
+        assert!(ssh_dropped("the guest firewall refused the rules: kex_exchange_identification: read: Connection reset by peer"));
+        assert!(!ssh_dropped("the guest firewall refused the rules: iptables: Bad rule (does a matching rule exist in that chain?)"));
         assert!(!lima.iter().any(|arg| arg.starts_with("--mount=") || arg.starts_with("--set")));
         // This computer's VM type: QEMU (with KVM) for Linux's cluster VM, vz for the Mac's.
         assert!(lima.contains(&format!("--vm-type={}", super::super::macos::vm_type())));
