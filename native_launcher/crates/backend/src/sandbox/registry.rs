@@ -549,16 +549,15 @@ impl PodmanClient {
         }
         drop(file);
         let left = timeout.saturating_sub(started.elapsed()).max(Duration::from_secs(5));
-        let out = self.inspect(name, "{{.Digest}} {{.Os}}/{{.Architecture}}", left).ok_or(PullError::Other(format!("{name} was pulled but can't be read back")))?;
+        // Podman's own words ride along: a read-back that misses says why, and a machine that
+        // stopped after the pull says that, not "pulled but can't be read back".
+        let out = self.inspect_why(name, "{{.Digest}} {{.Os}}/{{.Architecture}}", left).map_err(|why| {
+            if (self.ready)() { PullError::Other(format!("{name} was pulled but can't be read back ({})", scrub(&why, auth))) } else { PullError::Other(VM_NOT_UP.into()) }
+        })?;
         let (digest, platform) = out.split_once(' ').ok_or(PullError::Other(format!("{name}: unexpected answer from Podman")))?;
         Ok((digest.to_string(), platform.to_string()))
     }
 
-    fn inspect(&self, name: &str, format: &str, timeout: Duration) -> Option<String> {
-        self.inspect_why(name, format, timeout).ok()
-    }
-
-    /// [`PodmanClient::inspect`], or what Podman said when it found nothing.
     fn store_info(&self, r: &Reference) -> Option<Value> {
         // The layer digests, base first: a built image starts with its base's (S7.18 Inspect).
         let out = self.inspect_why(&r.source(), "{{.Id}}|{{.Os}}/{{.Architecture}}|{{.Size}}|{{range .RootFS.Layers}}{{.}} {{end}}", INSPECT_TIMEOUT).ok()?;
@@ -570,6 +569,7 @@ impl PodmanClient {
         Some(json!({"id": id, "platform": platform, "size": size, "layers": layers}))
     }
 
+    /// `podman image inspect --format <format> <name>`, or what Podman said when it found nothing.
     fn inspect_why(&self, name: &str, format: &str, timeout: Duration) -> Result<String, String> {
         let args: Vec<String> = ["image", "inspect", "--format", format, name].iter().map(|a| a.to_string()).collect();
         match (self.run)(&args, timeout) {
@@ -1309,6 +1309,24 @@ mod tests {
             Err(Unresolved::Failed(why)) => assert!(why.starts_with(&format!("{image} isn't on this PC: build it first. (")) && why.contains("image not known"), "{why}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_read_back_that_misses_says_why_and_a_stopped_vm_says_so() {
+        // vm-x64-guests (macOS): the pull went through, the VM stopped before the read-back, and
+        // the answer was a bare "was pulled but can't be read back" with Podman's words dropped.
+        let run = || -> Runner {
+            Box::new(|args, _| match args[0].as_str() {
+                "pull" => Ok((true, "abc\n".into(), String::new())),
+                _ => Ok((false, String::new(), "Error: cannot connect to Podman: ssh: connect to host 127.0.0.1 port 60022: Connection refused".into())),
+            })
+        };
+        let r = Reference::parse(API);
+        let up = PodmanClient::new(std::env::temp_dir(), run(), Box::new(|| true));
+        let Err(PullError::Other(why)) = up.manifest(&r, "linux/amd64", None) else { panic!("a read-back that missed was no error") };
+        assert!(why.contains("was pulled but can't be read back") && why.contains("Connection refused"), "{why}");
+        let stopped = PodmanClient::new(std::env::temp_dir(), run(), Box::new(|| false));
+        assert!(matches!(stopped.manifest(&r, "linux/amd64", None), Err(PullError::Other(why)) if why == VM_NOT_UP));
     }
 
     #[test]

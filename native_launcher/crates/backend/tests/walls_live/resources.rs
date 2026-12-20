@@ -424,6 +424,13 @@ pub const LIVE_CASES: &[&str] = &[
 
 // ---------------------------------------------------------------- live cases
 
+/// Container cases on the set-up VM's data folder share its one containers budget (a
+/// setting of that folder) and its one VM. Side by side they overwrote each other's budget
+/// (1.0 GB, then 0.5 GB 220 ms later), and one case's 1280 MB job, unlimited at caps level
+/// `watched`, starved the 2 GiB, 1-CPU VM: the other case's `sandbox_stop` had no answer for
+/// over 120 s (macOS vm-x64-guests, Dec 2026), where it takes 3 s alone. One at a time.
+static SHARED_VM_CASE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// One live case: own data root, the product, skips for pools this PC can't hold, and
 /// a shutdown on the way out (also when the scenario fails).
 fn live(name: &str, pools: &[Pool], scenario: Scenario) {
@@ -433,12 +440,15 @@ fn live(name: &str, pools: &[Pool], scenario: Scenario) {
     // against the VM that was set up, or says why it cannot run here. With native walls it
     // needs that VM just the same: a fresh root has none, and setting one up outlasts the case.
     let mut shared = false;
+    // Declared before the session: given back after its shutdown and budget reset.
+    let mut _one_at_a_time = None;
     // On the set-up VM beside other cases, never beside one about its lifecycle.
     let _vm = pools.contains(&Pool::Containers).then(crate::guests::shared);
     if pools == [Pool::Containers] {
         let Some(placed) = crate::can::place_vm_case(&format!("caps::{name}"), &root) else { return };
         match container_case_data(placed, crate::can::vm_data()) {
             Some(data) => {
+                _one_at_a_time = Some(SHARED_VM_CASE.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
                 eprintln!("walls-live: caps::{name}: running against the Linux VM set up in {}", data.display());
                 link::use_data(&root, &data).unwrap_or_else(|why| panic!("{name}: {why}"));
                 shared = true;

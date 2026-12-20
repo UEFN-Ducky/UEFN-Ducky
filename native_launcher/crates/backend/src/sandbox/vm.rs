@@ -857,6 +857,11 @@ impl Commands for Vm {
         self.wake_for_job(&Cancel::default())
     }
 
+    /// The idle stop's hold (`engine::VmEngine::hold`).
+    fn hold(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        Some(Box::new(self.engine.hold()))
+    }
+
     /// End that operation's run (its process is killed); a finished one stays as it ended.
     fn cancel(&self, op: &OperationKey, reason: CancelReason) -> VmResult<()> {
         self.jobs.cancel(op, reason)

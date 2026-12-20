@@ -195,6 +195,11 @@ pub fn run_named(engine: Option<&dyn Engine>, resolver: &dyn Resolver, req: &Req
         return Err(why.into());
     }
     let engine = ensure_ready(engine)?;
+    // Held from before the wake until the run is answered: the image check, the pull and its
+    // read-back are no job of the engine, so nothing else kept the machine up for them. On
+    // macOS a five-minute pull outlived the idle time, the VM stopped, and the read-back
+    // answered "was pulled but can't be read back" (vm-x64-guests, Dec 2026).
+    let _held = engine.hold();
     // The image check asks the engine's own Podman, and a stopped machine answers it with a
     // failed dial that reads as "offline": wake first, as the run's job would. Before the
     // clock starts: the wake is not the run's time.
@@ -351,7 +356,8 @@ fn take_stopped(name: &str) -> bool {
 pub(crate) mod tests {
     use super::super::{Capacity, Commands, Health, Installer, JobResult, Recovery, Services, Storage, VmResult};
     use super::*;
-    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Mutex};
 
     type Answer = Box<dyn Fn(&JobSpec) -> VmResult<JobResult> + Send + Sync>;
 
@@ -586,6 +592,77 @@ pub(crate) mod tests {
         assert_eq!(rm(&failed, &me, &name, "k"), None);
         let old = Recorder::with(EngineState::Ready, |_| Ok(JobResult { exit_code: 1, stdout: Vec::new(), stderr: b"Error: no such container x".to_vec() }));
         assert_eq!(rm(&old, &me, &name, "k"), Some(Gone::NeverMade));
+    }
+
+    /// An engine that counts the holds alive, as the idle stop counts them.
+    struct Holding {
+        inner: Recorder,
+        holds: Arc<AtomicUsize>,
+        /// The holds alive at each wake.
+        woke_held: Mutex<Vec<usize>>,
+    }
+
+    struct Guard(Arc<AtomicUsize>);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Commands for Holding {
+        fn run(&self, op: &OperationKey, owner: &OwnerKey, job: &JobSpec) -> VmResult<JobResult> {
+            self.inner.run(op, owner, job)
+        }
+        fn wake(&self) -> VmResult<()> {
+            self.woke_held.lock().unwrap().push(self.holds.load(Ordering::SeqCst));
+            Ok(())
+        }
+        fn hold(&self) -> Option<Box<dyn std::any::Any + Send>> {
+            self.holds.fetch_add(1, Ordering::SeqCst);
+            Some(Box::new(Guard(Arc::clone(&self.holds))))
+        }
+    }
+    impl Health for Holding {
+        fn state(&self) -> EngineState {
+            EngineState::Ready
+        }
+    }
+    impl Storage for Holding {}
+    impl Capacity for Holding {}
+    impl Services for Holding {}
+    impl Recovery for Holding {}
+    impl Installer for Holding {}
+
+    /// A registry whose image isn't cached; its pull (with the read-back) notes the holds alive.
+    struct PullSees {
+        holds: Arc<AtomicUsize>,
+        seen: Mutex<Vec<usize>>,
+    }
+
+    impl Resolver for PullSees {
+        fn resolve(&self, _owner: &OwnerKey, _image: &str) -> Result<Resolved, Unresolved> {
+            Ok(Resolved { id: "sha256:60b3536c".into(), cached: false })
+        }
+        fn pull(&self, _owner: &OwnerKey, _image: &str, _resolved: &Resolved, _timeout: Duration) -> Result<(), Unresolved> {
+            self.seen.lock().unwrap().push(self.holds.load(Ordering::SeqCst));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_run_holds_the_vm_from_its_wake_through_the_pull_and_read_back() {
+        // vm-x64-guests (macOS): wake, then a five-minute busybox pull that nothing held, the
+        // idle stop in between, and "was pulled but can't be read back".
+        let holds = Arc::new(AtomicUsize::new(0));
+        let engine = Holding { inner: Recorder::new(EngineState::Ready), holds: Arc::clone(&holds), woke_held: Mutex::default() };
+        let registry = PullSees { holds: Arc::clone(&holds), seen: Mutex::default() };
+        let out = run(Some(&engine), &registry, &req(&owner(), "busybox", "true")).unwrap();
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(*engine.woke_held.lock().unwrap(), [1], "held before the wake");
+        assert_eq!(*registry.seen.lock().unwrap(), [1], "held while it pulls and reads back");
+        assert_eq!(holds.load(Ordering::SeqCst), 0, "given back once the run is answered");
+        assert_eq!(engine.inner.argvs()[0][0], "run", "then the run's own job");
     }
 
     #[test]

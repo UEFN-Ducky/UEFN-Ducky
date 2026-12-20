@@ -191,6 +191,13 @@ pub trait Commands {
     fn wake(&self) -> VmResult<()> {
         Ok(())
     }
+    /// Keep the engine up while the guard lives, for work between a [`Commands::wake`] and its
+    /// job that is no job of this engine (an image pull and its read-back): nothing else holds
+    /// it then, and the idle stop may come in between. An engine with nothing to keep up gives
+    /// nothing.
+    fn hold(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        None
+    }
 }
 
 /// Health: read-only, never wakes a sleeping engine.
@@ -253,6 +260,9 @@ impl<T: Commands + ?Sized> Commands for std::sync::Arc<T> {
     }
     fn wake(&self) -> VmResult<()> {
         (**self).wake()
+    }
+    fn hold(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        (**self).hold()
     }
 }
 impl<T: Health + ?Sized> Health for std::sync::Arc<T> {
