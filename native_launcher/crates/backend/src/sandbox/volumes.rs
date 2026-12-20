@@ -391,9 +391,19 @@ impl Volumes {
     /// and a person exports or deletes it through the same confirmation. Answers the names added.
     // ponytail: a name Ducky never makes (not `ducky-vol-<chat>.<project>.<name>`) is skipped; give it its own row if one turns up.
     pub fn adopt(&self, found: &[EngineVolume], now: u64) -> Result<Vec<String>, String> {
+        self.adopt_listed(|| Ok(found.to_vec()), now)
+    }
+
+    /// [`Self::adopt`] with the engine read (`listing`) under the index lock. A delete holds
+    /// that lock through its engine call, so a listing read here never predates one: read
+    /// before the lock, another Ducky process's listing still named a volume a delete had
+    /// just removed, and its row came back for a volume the engine no longer had (the next
+    /// delete then failed "no such volume").
+    pub fn adopt_listed(&self, listing: impl FnOnce() -> Result<Vec<EngineVolume>, String>, now: u64) -> Result<Vec<String>, String> {
         let mut ix = self.lock();
+        let found = listing()?;
         let mut added = Vec::new();
-        for v in found {
+        for v in &found {
             let known = ix.volumes.contains_key(&v.name) || ix.links.contains_key(&v.name) || ix.resolved.values().any(|e| *e == v.name);
             // Its key must name it: a cutover may resolve that key to another engine volume.
             let Some(key) = found_key(v).filter(|key| !known && Self::current(&ix, key) == v.name) else { continue };
@@ -1071,6 +1081,11 @@ mod tests {
         let added = vols.adopt(&found, 7).unwrap();
         assert_eq!(added, ["ducky-vol-chat-1.blog.data", "ducky-vol-ducky-fx-9-0-ab.shop.data", "ducky-vol-chat-3.shop.data"]);
         assert!(vols.adopt(&found, 8).unwrap().is_empty(), "adopted once");
+        // The engine is read with the index held: a delete (which holds it through its engine
+        // call) can't land between the listing and the rows it adds.
+        let held = vols.adopt_listed(|| Ok(vec![if vols.index.try_lock().is_err() { found[0].clone() } else { EngineVolume { name: "ducky-vol-chat-9.unheld.data".into(), chat: None } }]), 8).unwrap();
+        assert!(held.is_empty(), "the listing ran outside the index lock: {held:?}");
+        assert!(vols.adopt_listed(|| Err("engine down".into()), 8).is_err(), "an unread engine adds nothing");
         let blog = vols.list(CHAT).into_iter().find(|v| v.key.project == "blog").unwrap();
         assert_eq!((blog.state, blog.found, blog.engine.as_str()), (State::Retained, true, "ducky-vol-chat-1.blog.data"));
         assert!(!vols.access(CHAT, "shop", "db").unwrap().found, "a declared volume stays as it was");

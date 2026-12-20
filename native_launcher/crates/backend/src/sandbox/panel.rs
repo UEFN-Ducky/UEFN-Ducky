@@ -2955,7 +2955,8 @@ fn adopt_for_tab(store: &Volumes, asking: &str, engine: impl FnOnce() -> Result<
         return Vec::new();
     }
     // An unread engine leaves the page as the index has it; the removal reads the engine itself.
-    engine().and_then(|found| store.adopt(&found, now)).unwrap_or_default()
+    // Read under the index lock: a listing from before another process's delete brought its row back.
+    store.adopt_listed(engine, now).unwrap_or_default()
 }
 
 /// The Volumes page's three calls on the ONE volume store (`containers::with_live` hands
