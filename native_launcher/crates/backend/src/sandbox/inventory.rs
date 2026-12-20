@@ -178,7 +178,11 @@ impl Probe for PodmanProbe {
             let ran = RAN_BY.lock().map(|r| r.clone()).unwrap_or_default();
             super::overview::parse_images(&text).map(|rows| with_runners(rows, &ran))
         } else {
-            super::rows::parse_ps(&text).map(|rows| {
+            super::rows::parse_ps(&text).map(|mut rows| {
+                // A stopped run's container that showed up after every `rm` its run sent goes
+                // now, and out of the listing with it (`run_image::reap_stopped`).
+                let reaped = vm::run_image::reap_stopped(self.engine.as_ref(), &self.owner, rows.iter().map(|r| r.name.as_str()));
+                rows.retain(|r| !reaped.contains(&r.name));
                 let rows = super::rows::with_stack_owners(rows, &vm::stacks::project_owners());
                 super::rows::with_pod_owners(rows, &vm::kube_play::pod_owners(&vm::kube_play::runtime_dir()))
             })

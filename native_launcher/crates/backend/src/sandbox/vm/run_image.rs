@@ -27,6 +27,12 @@ pub const MEMORY_CAP: &str = "Stopped: container hit its memory cap.";
 /// Containers [`stop`] ended, so their run answers [`STOPPED_BY_YOU`].
 static STOPPED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 const MAX_STOPPED: usize = 256;
+/// Run names [`stop`] ended. No run wants one again, so a container under one is removed
+/// whenever it shows up ([`reap_stopped`], on each inventory read), however late its create
+/// landed. The oldest goes past [`MAX_STOPPED`].
+static DEAD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// A fresh key for each reaping `rm` (a key answers once).
+static REAPS: AtomicU64 = AtomicU64::new(0);
 const MAX_NAME: usize = 255;
 
 /// `^[a-z0-9][a-z0-9._/:@-]{0,254}$`: a name never starts with `-`, so it can't be an option.
@@ -228,7 +234,24 @@ pub fn run_named(engine: Option<&dyn Engine>, resolver: &dyn Resolver, req: &Req
     if take_stopped(&name) {
         return Ok(stopped_first(name));
     }
-    match engine.run(&OperationKey(format!("run-image-{name}")), req.owner, &job) {
+    let ran = engine.run(&OperationKey(format!("run-image-{name}")), req.owner, &job);
+    // Stopped while its job ran and the job ended some other way than cancelled (its killed
+    // client answered an exit or an error): the stop's own `rm` already answered under
+    // `rm-<name>`, so `remove` here was that cached answer and never reached Podman (macOS
+    // soak: two `created` containers outlived a stop answered `stopped:true`). One `rm` under
+    // its own key now; a create landing later still is [`reap_stopped`]'s, at the next read.
+    if !matches!(ran, Err(VmError::Cancelled(_))) && is_dead(&name) && take_stopped(&name) {
+        let _ = rm(engine, req.owner, &name, &format!("rm-stopped-{name}"));
+        return Ok(match ran {
+            Ok(out) => {
+                let mut output = String::from_utf8_lossy(&out.stdout).into_owned();
+                output.push_str(&String::from_utf8_lossy(&out.stderr));
+                Outcome { container: name, image_id: resolved.id.clone(), output, exit_code: Some(out.exit_code), error: Some(STOPPED_BY_YOU.into()) }
+            }
+            Err(_) => stopped_first(name),
+        });
+    }
+    match ran {
         Err(VmError::Cancelled(_)) => {
             // [`stop`] cancelled it before its container was seen: one made late goes too.
             remove_late(engine, req.owner, &name);
@@ -276,6 +299,7 @@ pub fn stop(engine: &dyn Engine, owner: &OwnerKey, name: &str) -> bool {
         }
         stopped.push(name.to_string());
     }
+    mark_dead(name);
     match rm(engine, owner, name, &format!("rm-{name}")) {
         Some(Gone::Removed) => true,
         // Not made yet (the run is still resolving, waking or waiting for a job place): its
@@ -343,6 +367,38 @@ fn remove_late(engine: &dyn Engine, owner: &OwnerKey, name: &str) -> usize {
 
 fn rm_args(name: &str) -> Vec<String> {
     ["rm", "-f", "-t", "0", name].map(String::from).into()
+}
+
+fn mark_dead(name: &str) {
+    let mut dead = DEAD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !dead.iter().any(|n| n == name) {
+        if dead.len() >= MAX_STOPPED {
+            dead.remove(0);
+        }
+        dead.push(name.to_string());
+    }
+}
+
+fn is_dead(name: &str) -> bool {
+    DEAD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|n| n == name)
+}
+
+/// The containers among `listed` (an inventory's names) that runs [`stop`] ended, removed now:
+/// a create that landed after every `rm` the cancelled run sent is still caught here, at the
+/// next read. Returns the names removed (the read leaves them out); one that would not go
+/// stays listed and is tried again at the next read.
+pub fn reap_stopped<'a>(engine: &dyn Engine, owner: &OwnerKey, listed: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let dead: Vec<String> = listed.into_iter().filter(|n| is_dead(n)).map(String::from).collect();
+    let mut removed = Vec::new();
+    for name in dead {
+        let key = format!("rm-dead-{name}-{}", REAPS.fetch_add(1, Ordering::Relaxed));
+        // Gone either way (removed now, or by someone else since the listing).
+        if rm(engine, owner, &name, &key).is_some() {
+            DEAD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|n| *n != name);
+            removed.push(name);
+        }
+    }
+    removed
 }
 
 /// Whether [`stop`] ended `name`; read once.
@@ -575,6 +631,82 @@ pub(crate) mod tests {
         let there = Recorder::with(EngineState::Ready, move |_| said(0, &format!("{name}\n")));
         assert_eq!(remove_late(&there, &me, &out.container), 1);
         assert!(LATE_LOOKS.len() >= 3, "more than one look after the cancel");
+    }
+
+    /// A fake host with real containers: `ps` lists them, `rm -f` takes one and names it,
+    /// `run` answers through `run` (the client the stop kills).
+    fn host(containers: &Arc<Mutex<Vec<String>>>, chat: &str, run: impl Fn() -> VmResult<JobResult> + Send + Sync + 'static) -> Recorder {
+        let (there, chat) = (Arc::clone(containers), chat.to_string());
+        Recorder::with(EngineState::Ready, move |job| match job.args[0].as_str() {
+            "run" => run(),
+            "ps" => {
+                let rows: Vec<_> = there.lock().unwrap().iter().map(|n| serde_json::json!({"Id": format!("id-{n}"), "Names": [n], "Image": "alpine", "State": "created", "Status": "Created", "Labels": {"ducky.chat": chat}})).collect();
+                said(0, &serde_json::Value::Array(rows).to_string())
+            }
+            "rm" => {
+                let name = job.args.last().unwrap().clone();
+                let mut there = there.lock().unwrap();
+                let had = there.contains(&name);
+                there.retain(|n| *n != name);
+                said(0, &if had { format!("{name}\n") } else { String::new() })
+            }
+            _ => said(0, ""),
+        })
+    }
+
+    /// macOS soak (job 156149014548): `created` containers outlived a stop answered
+    /// `stopped:true`. However late the create lands, the next inventory read removes it.
+    #[test]
+    fn a_create_landing_after_every_rm_is_gone_at_the_next_inventory_read() {
+        use crate::sandbox::inventory::{PodmanProbe, Probe};
+        let me = owner();
+        let containers = Arc::new(Mutex::new(vec!["ducky-other-web".to_string()]));
+        let name = next_container_name(&me);
+        // The stop lands while the run's job is in the engine, its container not made yet: the
+        // stop's own rm finds nothing (another engine here), and the job is cancelled.
+        let stopping = name.clone();
+        let engine = Arc::new(host(&containers, &me.chat, move || {
+            assert!(stop(&Recorder::new(EngineState::Ready), &owner(), &stopping));
+            Err(VmError::Cancelled(super::super::CancelReason::ByCaller))
+        }));
+        let out = run_named(Some(engine.as_ref()), &Registry::public(), &req(&me, "alpine", "sleep 3600"), name.clone()).unwrap();
+        assert_eq!(out.error.as_deref(), Some(STOPPED_BY_YOU));
+        let rms = engine.argvs().iter().filter(|a| a[0] == "rm").count();
+        assert_eq!(rms, LATE_LOOKS.len(), "every late look ran and found nothing");
+        // Then the killed client's create lands, after every rm it sent.
+        containers.lock().unwrap().push(name.clone());
+        let probe = PodmanProbe::new(Arc::clone(&engine) as Arc<dyn Engine>, me.clone());
+        let listed: Vec<String> = probe.list("service").unwrap().into_iter().map(|r| r.name).collect();
+        assert!(!listed.contains(&name), "the read leaves it out: {listed:?}");
+        assert_eq!(*containers.lock().unwrap(), ["ducky-other-web"], "and the host has it no more; another container stays");
+        // Still gone at the next read, and nothing more is removed.
+        let again: Vec<String> = probe.list("service").unwrap().into_iter().map(|r| r.name).collect();
+        assert_eq!(again, ["ducky-other-web"]);
+        assert_eq!(engine.argvs().iter().filter(|a| a[0] == "rm").count(), rms + 1, "one reaping rm, under a key of its own");
+        assert!(engine.keys.lock().unwrap().iter().any(|k| k.starts_with(&format!("rm-dead-{name}-"))));
+        // A name no stop ended is never reaped.
+        assert!(reap_stopped(engine.as_ref(), &me, ["ducky-other-web"]).is_empty());
+    }
+
+    /// The killed client answered an exit, not a cancel: the run's removal was the stop's cached
+    /// `rm-<name>` answer and never reached Podman. Now it removes under its own key.
+    #[test]
+    fn a_stopped_run_whose_client_answers_an_exit_still_removes_its_container() {
+        let me = owner();
+        let containers = Arc::new(Mutex::new(Vec::new()));
+        let name = next_container_name(&me);
+        // The stop lands mid-run and finds nothing; the create lands while the client is
+        // killed, and the client answers 143.
+        let (stopping, landing) = (name.clone(), Arc::clone(&containers));
+        let engine = host(&containers, &me.chat, move || {
+            assert!(stop(&Recorder::new(EngineState::Ready), &owner(), &stopping));
+            landing.lock().unwrap().push(stopping.clone());
+            said(143, "")
+        });
+        let out = run_named(Some(&engine), &Registry::public(), &req(&me, "alpine", "sleep 3600"), name.clone()).unwrap();
+        assert_eq!((out.exit_code, out.error.as_deref()), (Some(143), Some(STOPPED_BY_YOU)));
+        assert!(containers.lock().unwrap().is_empty(), "removed: {:?}", engine.keys.lock().unwrap());
+        assert!(engine.keys.lock().unwrap().contains(&format!("rm-stopped-{name}")));
     }
 
     #[test]
