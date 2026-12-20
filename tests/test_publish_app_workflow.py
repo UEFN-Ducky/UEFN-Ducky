@@ -888,3 +888,41 @@ def test_linux_repo_writes_only_an_armored_uefn_ducky_gpg_at_the_root():
     assert "uefn-ducky.asc" not in run  # the Store's uds_linux_repo refuses any other root file
     assert 'gpg --batch --armor --export > "$repo/uefn-ducky.gpg"' in run
     assert 'cp "$GNUPGHOME/repo.asc" "$repo/uefn-ducky.gpg"' in run
+
+
+def test_linux_images_rows_get_a_secret_service_proven_before_their_tests():
+    """The images sets connect a private registry, whose credential the product keeps in the
+    Secret Service only. A hosted runner runs none, so those rows (and only those) start a
+    session bus with an unlocked GNOME Keyring, prove it with a throwaway value before any test,
+    report its own reason when it is missing, and stop it in Cleanup."""
+    import yaml
+
+    doc = yaml.safe_load((ROOT / ".github" / "workflows" / "linux-tests.yml").read_text(encoding="utf-8"))
+    plan = next(s for s in doc["jobs"]["walls-plan"]["steps"] if s.get("id") == "plan")["run"]
+    assert 'c.setdefault("secret_service", any(w.startswith("images") for w in c["filters"].split()))' in plan
+    assert '("images", "desktop_cases", "images_",' in plan and '("files", "walls_live", "images stacks kube",' in plan
+    job = doc["jobs"]["walls"]
+    assert job["env"]["SECRET_SERVICE"] == "${{ matrix.secret_service }}"
+    names = [s.get("name") for s in job["steps"]]
+    steps = {s.get("name"): s for s in job["steps"]}
+    keyring = steps["Secret Service"]
+    assert keyring["id"] == "keyring" and "matrix.secret_service" in keyring["if"]
+    assert names.index("Build packages") < names.index("Secret Service") < names.index("Tests")
+    run = keyring["run"]
+    assert "sudo apt-get install -y gnome-keyring dbus-x11 libsecret-tools" in run
+    # A headless keyring has no default collection (making one needs a prompt): an unlocked
+    # `login` keyring is laid down as the default before the daemon starts.
+    order = [run.index('eval "$(dbus-launch --sh-syntax)"'), run.index('>> "$GITHUB_ENV"'),
+             run.index('> "$keyrings/login.keyring"'), run.index('printf login > "$keyrings/default"'),
+             run.index("printf '' | gnome-keyring-daemon --unlock --components=secrets"),
+             run.index("secret-tool store"), run.index("secret-tool lookup"), run.index("secret-tool clear")]
+    assert order == sorted(order)
+    assert 'echo "reason=$1" >> "$GITHUB_OUTPUT"' in run
+    # A missing service is the row's set-up failing with its reason, not a test's.
+    result = steps["Result"]
+    assert result["env"]["KEYRING"] == "${{ steps.keyring.outcome }}"
+    assert '"Secret Service set-up failed: "' in result["run"]
+    cleanup = steps["Cleanup"]["run"]
+    assert "pkill -f gnome-keyring-daemon" in cleanup and 'kill "$DUCKY_CI_DBUS_PID"' in cleanup
+    assert 'procs gnome-keyring-daemon && left="$left keyring"' in cleanup
+    assert 'must rm -rf "${XDG_DATA_HOME:-$HOME/.local/share}/keyrings"' in cleanup

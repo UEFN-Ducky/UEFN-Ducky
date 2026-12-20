@@ -330,6 +330,11 @@ jobs:
                   assert "apparmor" in c["needs"] and c["runner"].startswith("ubuntu-24.04"), f"{n}: native_walls is the Ubuntu 24.04 AppArmor setup"
                   assert not c["userns_check"] and not c["vm"], f"{n}: native_walls does not fit this case"
               c.setdefault("sandbox_check", False)
+              # The images sets connect a private registry, whose credential the product keeps in
+              # the Secret Service only (org.freedesktop.secrets); a hosted runner runs none, so
+              # these rows get one (the Secret Service step) and no other row does.
+              c.setdefault("secret_service", any(w.startswith("images") for w in c["filters"].split()))
+              assert c["secret_service"] == any(w.startswith("images") for w in c["filters"].split()), f"{n}: the Secret Service is for the rows that run an images set"
               # Seconds one test may take before it is killed and reported as timed out. Heavy
               # cases build images, wait out the idle guest (600 s) and start clusters.
               c.setdefault("test_limit", 1500 if c["heavy"] else 900)
@@ -447,6 +452,7 @@ jobs:
       USERNS_CHECK: ${{ matrix.userns_check }}
       NATIVE_WALLS: ${{ matrix.native_walls }}
       SANDBOX_CHECK: ${{ matrix.sandbox_check }}
+      SECRET_SERVICE: ${{ matrix.secret_service }}
       TEST_LIMIT: ${{ matrix.test_limit }}
       SLOW_TESTS: ${{ matrix.slow_tests }}
       REQUIRES: ${{ matrix.requires }}
@@ -675,6 +681,45 @@ jobs:
             loaded "$rule" || { echo "::error::$CASE: $rule did not load"; exit 1; }
           done
 
+      # Rows that run an images set: a session D-Bus with an unlocked GNOME Keyring, so the
+      # product's credential store (the Secret Service, org.freedesktop.secrets) answers as on a
+      # desktop. A hosted runner runs none, and the product rightly refuses private registries
+      # without one: credentials are never kept anywhere else. The bus and the keyring stay up for
+      # the steps after (GITHUB_ENV); Cleanup stops them. A store and lookup of a throwaway value
+      # proves the service before any test starts, so a missing one fails here with its own reason.
+      - name: Secret Service
+        id: keyring
+        if: steps.probe.outputs.supported == 'true' && steps.list.outputs.listed != '0' && matrix.secret_service
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          fail() { echo "reason=$1" >> "$GITHUB_OUTPUT"; echo "::error::$CASE: $1"; exit 1; }
+          sudo apt-get install -y gnome-keyring dbus-x11 libsecret-tools
+          eval "$(dbus-launch --sh-syntax)"
+          echo "DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS" >> "$GITHUB_ENV"
+          echo "DUCKY_CI_DBUS_PID=$DBUS_SESSION_BUS_PID" >> "$GITHUB_ENV"
+          # A fresh headless keyring has no default collection, and making one needs a prompt
+          # nobody can answer (PromptDismissed). So the runner's own default keyring is laid down
+          # first: an unencrypted `login` keyring, which unlocks without a prompt when the
+          # product's client (keyring 3.6, get_collection) unlocks it before writing. A throwaway
+          # runner's store; Cleanup removes it.
+          keyrings="${XDG_DATA_HOME:-$HOME/.local/share}/keyrings"
+          [ ! -e "$keyrings" ] || fail "$keyrings already exists on this runner"
+          install -d -m700 "$keyrings"
+          printf '[keyring]\ndisplay-name=login\nctime=0\nmtime=0\nlock-on-idle=false\nlock-after=false\n' > "$keyrings/login.keyring"
+          printf login > "$keyrings/default"
+          chmod 600 "$keyrings/login.keyring" "$keyrings/default"
+          # Into a file, not $(...): the daemon forks and would hold a pipe open.
+          printf '' | gnome-keyring-daemon --unlock --components=secrets > "$RUNNER_TEMP/keyring.env"
+          gnome-keyring-daemon --start --components=secrets >> "$RUNNER_TEMP/keyring.env"
+          probe="ducky-ci-$RANDOM"
+          printf 'answers' | timeout 30 secret-tool store --label="Ducky CI probe" ducky-ci "$probe" \
+            || fail "the Secret Service took no value (secret-tool store); org.freedesktop.secrets does not answer"
+          [ "$(timeout 30 secret-tool lookup ducky-ci "$probe" || true)" = answers ] \
+            || fail "the Secret Service gave the probe value back wrong (secret-tool lookup)"
+          timeout 30 secret-tool clear ducky-ci "$probe"
+          echo "org.freedesktop.secrets answers on the session bus"
+
       # One test per invocation, its output not held back: a panic prints when it happens (libtest
       # shows captured output only after the last test, which a cancelled step never reaches). A
       # test past its limit is killed with its whole process group and named; the rest still run.
@@ -785,6 +830,10 @@ jobs:
             fi
           fi
           pkill -f qemu-system; pkill -f Ducky-Backend
+          # The Secret Service step's keyring and session bus (images rows only).
+          pkill -f gnome-keyring-daemon
+          [ -z "${DUCKY_CI_DBUS_PID:-}" ] || kill "$DUCKY_CI_DBUS_PID" 2>/dev/null
+          [ "$SECRET_SERVICE" != true ] || must rm -rf "${XDG_DATA_HOME:-$HOME/.local/share}/keyrings"
           must rm -rf "$DUCKY_WALLS_TMP"
           # A VM row's data folder is the runner's own: a fresh runner, so only this job's.
           [ "$VM" != true ] || must rm -rf "$vm_data"
@@ -805,6 +854,7 @@ jobs:
           # procs prints each survivor (pid, group, age, command line), so the leftover has a name.
           procs qemu-system && left="$left vm"
           procs Ducky-Backend && left="$left backend"
+          procs gnome-keyring-daemon && left="$left keyring"
           [ -n "$(find /sys/fs/cgroup -maxdepth 6 -type d -name 'ducky*' 2>/dev/null)" ] && left="$left cgroups"
           [ -n "$DUCKY_WALLS_TMP" ] && [ -e "$DUCKY_WALLS_TMP" ] && left="$left tmp"
           [ "$VM" = true ] && [ -e "$vm_data" ] && left="$left vm-data"
@@ -830,6 +880,8 @@ jobs:
           CHECK_EXIT: ${{ steps.check.outputs.exit }}
           VM_SETUP: ${{ steps.vm_setup.outcome }}
           VM_SETUP_REASON: ${{ steps.vm_setup.outputs.reason }}
+          KEYRING: ${{ steps.keyring.outcome }}
+          KEYRING_REASON: ${{ steps.keyring.outputs.reason }}
           CLEANUP: ${{ steps.cleanup.outcome }}
         run: |
           import datetime, json, os, platform, shutil, subprocess
@@ -862,6 +914,10 @@ jobs:
               # Every test of the row failed for the product's own reason, not "untested".
               status = "failed"
               reason = "VM set-up failed: " + (e.get("VM_SETUP_REASON") or "no reason written (stopped at its 35 minute limit?)")
+          elif e.get("KEYRING") == "failure":
+              # The row's set-up, not a test: no test ran.
+              status = "failed"
+              reason = "Secret Service set-up failed: " + (e.get("KEYRING_REASON") or "no reason written (stopped at its 5 minute limit?)")
           else:
               status = {"success": "passed", "failure": "failed", "cancelled": "cancelled"}.get(e.get("RUN"), "failed")
           userns = e.get("USERNS") or "skipped"
