@@ -1939,7 +1939,7 @@ fn wsl_distros() -> R<Vec<String>> {
 }
 
 fn distro_names(utf16: &[u8]) -> Vec<String> {
-    let wide: Vec<u16> = utf16.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let wide: Vec<u16> = utf16.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
     String::from_utf16_lossy(&wide).lines().map(|l| l.trim_matches(|c: char| c.is_whitespace() || c == '\0' || c == '\u{feff}').to_string()).filter(|l| !l.is_empty()).collect()
 }
 

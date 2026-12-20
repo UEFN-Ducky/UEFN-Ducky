@@ -17,6 +17,15 @@ use super::support::*;
 /// Every filter the harness runs; `soak_filters_each_match_cases` rejects a zero-test match.
 pub const FILTERS: &[&str] = &["soak_", "soak_judge_", "soak_idle_", "soak_store_", "soak_budget_", "soak_driver_", "soak_live_"];
 pub const CYCLES: usize = 50;
+/// The VM's kept job answers cap: mirrors the private `KEPT_ANSWERS` at `src/sandbox/vm.rs:610`.
+pub const KEPT_ANSWERS: usize = 256;
+/// Kept answers one restart cycle surely makes: per image run its `run-image-<name>` job and
+/// its stop's `rm` job, two runs a cycle (`ducky_cycles`). The inventory's `ps` jobs and an
+/// occasional `inspect` only fill the cap sooner.
+pub const ANSWERS_PER_CYCLE: usize = 4;
+/// Unjudged cycles first, so Ducky's bounded histories are full before judging starts:
+/// 256 / 4 = 64, plus 5. `DUCKY_SOAK_WARMUP` overrides it; fewer is partial, never a pass.
+pub const WARMUP: usize = KEPT_ANSWERS.div_ceil(ANSWERS_PER_CYCLE) + 5;
 /// First and last ten settled samples are compared.
 pub const WARM: usize = 10;
 /// Unexplained settled backend growth allowed after warmup.
@@ -614,7 +623,8 @@ fn soak_filters_each_match_cases() {
 //
 // Environment: `DUCKY_SOAK_BACKEND` (backend binary, default this build's), `DUCKY_SOAK_MINUTES`
 // (idle window, default 120; less is partial), `DUCKY_SOAK_CYCLES` (restart cycles, default
-// 50; fewer is partial), `DUCKY_SOAK_EVERY_S` (default 60),
+// 50; fewer is partial), `DUCKY_SOAK_WARMUP` (unjudged cycles before them, default `WARMUP`;
+// fewer is partial), `DUCKY_SOAK_EVERY_S` (default 60),
 // `DUCKY_SOAK_IDLE_MINUTES` (Ducky's idle stop, default 10), `DUCKY_SOAK_OUT` (evidence).
 
 const STEP: Duration = Duration::from_secs(300);
@@ -1110,11 +1120,17 @@ pub fn health_events(prev: &Value, now: &Value, t: Duration) -> Vec<(Duration, E
     out
 }
 
-fn ducky_cycles(d: Ducky, run: &Run, began: Instant) -> (Vec<Sample>, Vec<String>, u32) {
+/// The samples `judge` sees: those after the `warmup` cycles.
+pub fn judged(samples: &[Sample], warmup: usize) -> &[Sample] {
+    &samples[warmup.min(samples.len())..]
+}
+
+/// Every cycle's sample, warm-up first (`warmup` cycles exactly like the judged ones).
+fn ducky_cycles(d: Ducky, run: &Run, began: Instant, warmup: usize) -> (Vec<Sample>, Vec<String>, u32) {
     let image = warm(&d);
     let (mut samples, mut kept) = (Vec::new(), BTreeSet::new());
     // `DUCKY_SOAK_CYCLES`: a shorter local look (judged `TooShort` under 20, never a pass).
-    for i in 0..env_u64("DUCKY_SOAK_CYCLES", CYCLES as u64) as usize {
+    for i in 0..warmup + env_u64("DUCKY_SOAK_CYCLES", CYCLES as u64) as usize {
         // Create, then update: the new run is up before the old one goes, as a replace.
         let first = run_up(&d, &image);
         let second = run_up(&d, &image);
@@ -1290,20 +1306,23 @@ fn skipped(case: &str, why: &str) {
 fn soak_live_restart_cycles_leave_no_orphans() {
     let case = "soak_live_restart_cycles_leave_no_orphans";
     let (run, began) = (Run::new(), Instant::now());
-    let (driver, (samples, kept, pid)) = match driver() {
-        Driver::Ducky => ("ducky", {
+    let warmup = env_u64("DUCKY_SOAK_WARMUP", WARMUP as u64) as usize;
+    let (driver, warmup, (samples, kept, pid)) = match driver() {
+        Driver::Ducky => ("ducky", warmup, {
             let d = match Ducky::start(&run) {
                 Ok(d) => d,
                 Err(why) => return skipped(case, &why),
             };
-            let (s, k, pid) = ducky_cycles(d, &run, began);
+            let (s, k, pid) = ducky_cycles(d, &run, began, warmup);
             (s, k, Some(pid))
         }),
-        Driver::Engine(engine) => ("reference", (engine_cycles(&engine, &run, began), Vec::new(), backend_pid())),
+        // The raw engine keeps none of Ducky's histories: nothing to warm.
+        Driver::Engine(engine) => ("reference", 0, (engine_cycles(&engine, &run, began), Vec::new(), backend_pid())),
     };
     let keep: Vec<&str> = kept.iter().map(String::as_str).collect();
-    let findings = judge(&samples, &keep);
+    let findings = judge(judged(&samples, warmup), &keep);
     keep_evidence(case, &json!({"driver": driver, "seconds": began.elapsed().as_secs(), "backend_pid": pid, "cycles": CYCLES,
+        "warmup": warmup, "partial": driver == "ducky" && warmup < WARMUP,
         "kept": kept, "findings": format!("{findings:?}"), "samples": samples.iter().map(Sample::to_json).collect::<Vec<_>>(),
         "unmeasured": ["VM memory", "engine calls per refresh"]}));
     assert_eq!(findings, vec![], "{case} ({driver})");
@@ -1342,6 +1361,21 @@ fn soak_live_idle_window_stays_flat() {
 }
 
 // -- plain checks of the driver (no backend, no engine)
+
+#[test]
+fn soak_driver_judges_only_the_cycles_after_warmup() {
+    assert_eq!(WARMUP, 69, "256 kept answers / 4 a cycle, rounded up, plus 5");
+    let growing = |i: usize| Sample { backend_bytes: (200 << 20) + (i as u64) * (64 << 10), ..base(i) };
+    // Growing warm-up (histories filling), then flat judged cycles: clean.
+    let s: Vec<Sample> = (0..WARMUP + CYCLES).map(|i| if i < WARMUP { growing(i) } else { base(i) }).collect();
+    assert_eq!(judged(&s, WARMUP).len(), CYCLES);
+    assert_eq!(judge(judged(&s, WARMUP), &[]), vec![]);
+    // Flat warm-up, then growing judged cycles: still Monotonic.
+    let s: Vec<Sample> = (0..WARMUP + CYCLES).map(|i| if i < WARMUP { base(i) } else { growing(i) }).collect();
+    assert_eq!(judge(judged(&s, WARMUP), &[]), vec![Finding::Monotonic("backend memory")]);
+    // A warm-up longer than the run leaves nothing to judge: too short, never a pass.
+    assert_eq!(judged(&s, s.len() + 1).len(), 0);
+}
 
 #[test]
 fn soak_driver_defaults_to_ducky() {
