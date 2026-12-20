@@ -268,6 +268,14 @@ jobs:
                   "sets": sets, "desktop": desktop, "lib": "", "expect_level": "", "min_mem_gb": 0,
                   "min_macos": 13, "sandbox_check": check, "required": False, "timeout": minutes}
                  for i, sets, desktop, check, minutes in VM] + SHORT
+          # The standard hosted Intel runner (the one whose VM gets DUCKY_TEST_VM_CPUS=1) can't bring
+          # a cluster up inside the VM: kind never answered within the product's 600 s there, even
+          # with a one-CPU cluster VM (run 50657906580). On that runner only, the row's cases are
+          # skipped with this line; a larger runner or a real Mac still runs them.
+          STANDARD_VM_RUNNER = "macos-15-intel"
+          SKIP_ON_STANDARD = {"vm-x64-cluster": "Mac cluster cases - a cluster inside the VM does not start within 600 s on the standard GitHub Mac runner (run 50657906580); not tested on Mac"}
+          for e in ALL:
+              e["skip"] = SKIP_ON_STANDARD.get(e["id"], "") if e["mode"] == "vm" and e["runner"] == STANDARD_VM_RUNNER else ""
           INTEL, ARM = {"macos-15-intel", "macos-15-large"}, {"macos-26"}
           for e in ALL:
               words = (e["sets"] + " " + e["desktop"] + " " + e["lib"]).split()
@@ -426,10 +434,10 @@ jobs:
           fi
 
       - uses: dtolnay/rust-toolchain@master
-        if: ${{ steps.cap.outputs.ok == 'true' }}
+        if: ${{ steps.cap.outputs.ok == 'true' && matrix.skip == '' }}
         with: { toolchain: "${{ inputs.rust_toolchain }}" }
       - uses: Swatinem/rust-cache@v2
-        if: ${{ steps.cap.outputs.ok == 'true' }}
+        if: ${{ steps.cap.outputs.ok == 'true' && matrix.skip == '' }}
         # The VM jobs build the same thing: one cache for all of them.
         with: { workspaces: native_launcher, cache-on-failure: true, key: "walls-${{ matrix.mode == 'vm' && 'vm-x64' || matrix.id }}" }
 
@@ -443,9 +451,38 @@ jobs:
           echo "DUCKY_SANDBOX_WALLS=vm" >> "$GITHUB_ENV"
           echo "DUCKY_TEST_VM_CPUS=1" >> "$GITHUB_ENV"  # the name the product's set-up reads (vm/macos.rs)
 
+      # A row this runner can't run (walls-select's SKIP_ON_STANDARD): nothing is built or started.
+      # One plain SKIPPED line with the count of cases goes to the log and the job summary, and
+      # each set is written down as skipped, never as passed. The count is the #[ignore] cases
+      # of walls_live whose test path holds the filter, as libtest would match them.
+      - name: Skipped on this runner
+        if: ${{ steps.cap.outputs.ok == 'true' && matrix.skip != '' }}
+        env:
+          SETS: ${{ matrix.sets }}
+          SKIP: ${{ matrix.skip }}
+        run: |
+          total=0
+          for f in $SETS; do
+            n=$(awk -v w="$f" '
+              FNR == 1 { m = FILENAME; sub(/.*\//, "", m); sub(/\.rs$/, "", m); ign = 0 }
+              /^#\[ignore/ { ign = 1; next }
+              ign && /^fn / { name = $2; sub(/\(.*/, "", name); p = (m == "walls_live" ? name : m "::" name); if (index(p, w)) c++; ign = 0; next }
+              !/^#\[/ { ign = 0 }
+              END { print c + 0 }' native_launcher/crates/backend/tests/walls_live.rs native_launcher/crates/backend/tests/walls_live/*.rs)
+            # An empty match is never a skip either: the filter must still name cases.
+            [ "$n" -gt 0 ] || { echo "::error::$JOB_ID: filter $f matches no walls_live case"; exit 1; }
+            total=$((total + n))
+            printf '{"target":"walls_live","name":"%s","outcome":"skipped","tests_matched":%s,"passed":0,"failed":0,"skipped":%s,"cause":"SKIPPED: %s"}\n' \
+              "$f" "$n" "$n" "$SKIP" >> "$RESULTS/sets.jsonl"
+          done
+          line="SKIPPED: $SKIP · $total cases skipped (walls_live filters: $SETS)"
+          echo "$line"
+          echo "::notice::$line"
+          echo "$line" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Build
         id: build
-        if: ${{ steps.cap.outputs.ok == 'true' && matrix.mode != 'lib' }}
+        if: ${{ steps.cap.outputs.ok == 'true' && matrix.mode != 'lib' && matrix.skip == '' }}
         env:
           MODE: ${{ matrix.mode }}
         run: |
@@ -460,7 +497,7 @@ jobs:
       # same line). The case itself waits at most 25 minutes.
       - name: VM set-up
         id: vm_setup
-        if: ${{ steps.cap.outputs.ok == 'true' && matrix.mode == 'vm' }}
+        if: ${{ steps.cap.outputs.ok == 'true' && matrix.mode == 'vm' && matrix.skip == '' }}
         timeout-minutes: 35
         env:
           WALLS_LIVE_SETUP_VM: "1"
@@ -483,7 +520,7 @@ jobs:
       # with --nocapture: a failing case's panic is in the log when it happens, not after the
       # last case. Counts are read from libtest's own `test result:` lines only.
       - name: Test sets
-        if: ${{ steps.cap.outputs.ok == 'true' && steps.vm_setup.outcome != 'failure' }}
+        if: ${{ steps.cap.outputs.ok == 'true' && steps.vm_setup.outcome != 'failure' && matrix.skip == '' }}
         env:
           SETS: ${{ matrix.sets }}
           DESKTOP: ${{ matrix.desktop }}
@@ -631,6 +668,7 @@ jobs:
           CASES_MODE: ${{ matrix.cases }}
           VM_SETUP: ${{ steps.vm_setup.outcome }}
           VM_SETUP_REASON: ${{ steps.vm_setup.outputs.reason }}
+          SKIP: ${{ matrix.skip }}
           CAP_OK: ${{ steps.cap.outputs.ok }}
           LIMITATION: ${{ steps.cap.outputs.limitation }}
           OS_VERSION: ${{ steps.cap.outputs.os_version }}
@@ -696,6 +734,8 @@ jobs:
               "limits": {"host_mem_gb": env.get("MEM_GB"), "host_cpus": env.get("CPUS"),
                          "hv_support": env.get("HV"), "vm_cpus": env.get("DUCKY_TEST_VM_CPUS")},
               "vm_setup": env.get("VM_SETUP") or "not run", "reason": reason,
+              # Why this runner skipped the row's cases (its sets say skipped), None when it ran them.
+              "skipped": ("SKIPPED: " + env["SKIP"]) if env.get("SKIP") else None,
               "level": level,
               "sets": ran,
           }

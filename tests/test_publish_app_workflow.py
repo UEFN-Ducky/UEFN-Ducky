@@ -668,7 +668,7 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
     _, linux = steps_of("linux-tests.yml", "walls")
     for steps, build, first_set, vm_only, exe in (
         (win, "VM build", "Tests", "${{ steps.caps.outputs.supported == 'true' && matrix.cap == 'wsl' }}", "native_launcher\\target\\debug\\Ducky-Backend.exe"),
-        (mac, "Build", "Test sets", "${{ steps.cap.outputs.ok == 'true' && matrix.mode == 'vm' }}", "native_launcher/target/backend/Ducky-Backend"),
+        (mac, "Build", "Test sets", "${{ steps.cap.outputs.ok == 'true' && matrix.mode == 'vm' && matrix.skip == '' }}", "native_launcher/target/backend/Ducky-Backend"),
         (linux, "VM build", "Tests", "steps.probe.outputs.supported == 'true' && steps.list.outputs.listed != '0' && matrix.vm", "native_launcher/target/debug/Ducky-Backend"),
     ):
         names = [s.get("name") for s in steps]
@@ -734,6 +734,22 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
     # The Mac's real cluster (its own Lima VM) runs the k8s set in a row of its own, never beside
     # the guest sets: together they took the runner down (run 50572508195).
     assert '("vm-x64-cluster", "k8s", "", False, 180),' in select
+    # On the standard Intel runner only, the cluster row's cases are skipped with a plain line
+    # (a cluster never came up inside its VM there, run 50657906580); a larger runner runs them.
+    assert 'STANDARD_VM_RUNNER = "macos-15-intel"' in select
+    assert 'SKIP_ON_STANDARD = {"vm-x64-cluster": "Mac cluster cases - a cluster inside the VM does not start within 600 s on the standard GitHub Mac runner (run 50657906580); not tested on Mac"}' in select
+    assert 'e["skip"] = SKIP_ON_STANDARD.get(e["id"], "") if e["mode"] == "vm" and e["runner"] == STANDARD_VM_RUNNER else ""' in select
+    skip = by["Skipped on this runner"]
+    assert skip["if"] == "${{ steps.cap.outputs.ok == 'true' && matrix.skip != '' }}"
+    assert '"outcome":"skipped"' in skip["run"] and '"cause":"SKIPPED: %s"' in skip["run"]
+    assert 'line="SKIPPED: $SKIP · $total cases skipped' in skip["run"] and 'echo "$line" >> "$GITHUB_STEP_SUMMARY"' in skip["run"]
+    assert '[ "$n" -gt 0 ] ||' in skip["run"]  # a filter naming no case is never a skip
+    for name in ("Build", "VM set-up", "Test sets"):
+        assert "matrix.skip == ''" in by[name]["if"], name
+    assert "matrix.skip" not in by["The VM switch"]["if"]  # the same runner still gets its one CPU
+    assert row["env"]["SKIP"] == "${{ matrix.skip }}" and '"skipped": ("SKIPPED: " + env["SKIP"])' in row["run"]
+    summary = next(s for s in mac_doc["jobs"]["walls-summary"]["steps"] if s.get("name") == "Summarize")["run"]
+    assert 'bad = s["outcome"] in ("fail", "untested")' in summary  # skipped shows, never fails
     assert '("vm-x64-guests", "vm caps::container_ caps::budget_", ' in select
     mac_on = mac_doc.get("on") or mac_doc[True]  # YAML reads a bare `on` as True
     assert mac_on["workflow_dispatch"]["inputs"]["walls"]["options"] == ["none", "native", "vm", "all"]
