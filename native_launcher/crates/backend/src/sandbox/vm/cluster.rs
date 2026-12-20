@@ -452,13 +452,27 @@ pub struct ClusterMachine<H: Host> {
     clusters: Mutex<BTreeMap<String, OwnerKey>>,
     /// Kubeconfigs and kind configs: Ducky's data folder, never a sandbox.
     kube_dir: PathBuf,
+    /// The machine's start lock ([`start_lock`]): one cluster bring-up at a time.
+    start_lock: PathBuf,
+}
+
+/// How long a cluster start waits for another start on the same machine to finish.
+const START_WAIT: Duration = Duration::from_secs(CREATE_SECONDS * 2);
+
+/// Where every backend that uses the cluster machine `name` waits its turn to bring a cluster
+/// up: this user's temp folder, which every Ducky data folder on the PC shares (each live case
+/// has a data folder of its own, while the Mac's cluster VM is one per user).
+pub fn start_lock(name: &str) -> PathBuf {
+    std::env::temp_dir().join("uefn-ducky-cluster-starts").join(format!("{name}.lock"))
 }
 
 impl<H: Host> ClusterMachine<H> {
     pub fn new(host: H) -> Self {
-        Self::with_dir(host, crate::app_data_dir().join("k8s"))
+        let lock = start_lock(&host.name());
+        Self { start_lock: lock, ..Self::with_dir(host, crate::app_data_dir().join("k8s")) }
     }
 
+    /// A machine whose start lock is in `kube_dir` (tests: each has its own).
     pub fn with_dir(host: H, kube_dir: PathBuf) -> Self {
         Self {
             host,
@@ -466,7 +480,41 @@ impl<H: Host> ClusterMachine<H> {
             idle: Mutex::new(Idle { up: false, clusters: 0, since: Instant::now() }),
             tools: Mutex::new(None),
             clusters: Mutex::new(BTreeMap::new()),
+            start_lock: kube_dir.join("cluster-start.lock"),
             kube_dir,
+        }
+    }
+
+    /// This start's turn on the machine: the start lock, held while its cluster comes up. None
+    /// when the lock file can't be opened (the start goes on without it, as before); Err when
+    /// another start held it past [`START_WAIT`].
+    #[allow(clippy::disallowed_methods)] // one small file, opened in spawn_blocking
+    async fn start_turn(&self) -> Result<Option<std::fs::File>, String> {
+        let path = self.start_lock.clone();
+        let opened = tokio::task::spawn_blocking(move || {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            std::fs::OpenOptions::new().create(true).append(true).read(true).open(&path)
+        })
+        .await;
+        let Some(file) = opened.ok().and_then(Result::ok) else {
+            eprintln!("sandbox_k8s: pid {} starts a cluster without the machine's start lock ({})", std::process::id(), self.start_lock.display());
+            return Ok(None);
+        };
+        let deadline = Instant::now() + START_WAIT;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Some(file)),
+                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => tokio::time::sleep(Duration::from_millis(250)).await,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(format!("Another cluster on this machine was still starting after {} s, so this one waited and made nothing. Try sandbox_k8s_start again.", START_WAIT.as_secs()))
+                }
+                Err(std::fs::TryLockError::Error(error)) => {
+                    eprintln!("sandbox_k8s: pid {} starts a cluster without the machine's start lock ({error})", std::process::id());
+                    return Ok(None);
+                }
+            }
         }
     }
 
@@ -666,6 +714,15 @@ impl<H: Host> ClusterMachine<H> {
         let tools = match self.ready_tools().await {
             Ok(tools) => tools,
             Err(answer) => return answer,
+        };
+        // One bring-up per machine at a time, across every backend on this PC: four kind creates
+        // at once in the Mac's 2-core cluster VM all timed out in kubeadm init, the API server
+        // too slow for one write (Mac vm-x64-cluster, Dec 2026). Taken before the clusters are
+        // listed, so the limit below sees a cluster another backend just made; held until this
+        // one is up and capped (or gone).
+        let _turn = match self.start_turn().await {
+            Ok(turn) => turn,
+            Err(why) => return json!({"ok": false, "error": why}),
         };
         let existing = match self.existing(&tools).await {
             Ok(existing) => existing,
@@ -1555,6 +1612,10 @@ mod tests {
         cap_fails: AtomicU32,
         /// How many `kind create` calls fail on the stale aardvark-dns bind before one works.
         dns_fails: AtomicU32,
+        /// How long a `kind create` takes (ms), and how many ran at once at most.
+        create_ms: u64,
+        creating: AtomicU32,
+        most_creating: AtomicU32,
     }
 
     impl Fake {
@@ -1582,6 +1643,12 @@ mod tests {
             if args.starts_with(&["create".into(), "cluster".into()]) || args.starts_with(&["export".into(), "kubeconfig".into()]) {
                 let at = args.iter().position(|a| a == "--kubeconfig").unwrap() + 1;
                 std::fs::write(&args[at], "apiVersion: v1\n").unwrap();
+            }
+            if args.starts_with(&["create".into(), "cluster".into()]) && self.create_ms > 0 {
+                let now = self.creating.fetch_add(1, Ordering::SeqCst) + 1;
+                self.most_creating.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(self.create_ms)).await;
+                self.creating.fetch_sub(1, Ordering::SeqCst);
             }
             if args.starts_with(&["create".into(), "cluster".into()]) {
                 self.kind_clusters.lock().unwrap().push(named());
@@ -1715,6 +1782,27 @@ mod tests {
         let default = ClusterMachine::new(Arc::new(Fake::default())).kubeconfig("ducky-x");
         assert!(default.starts_with(crate::app_data_dir().join("k8s")));
         assert!(!super::super::super::paths::is_inside(&default, &super::super::super::paths::root()), "never in a sandbox");
+    }
+
+    #[tokio::test]
+    async fn two_backends_bring_their_clusters_up_one_at_a_time() {
+        // Mac vm-x64-cluster: each live case's backend started a kind cluster in the one cluster
+        // VM at the same moment, and every kubeadm init timed out.
+        let fake = Arc::new(Fake { create_ms: 150, ..Fake::default() });
+        let lock = scratch().join("cluster-start.lock");
+        let backend = || ClusterMachine { start_lock: lock.clone(), ..ClusterMachine::with_dir(fake.clone(), scratch()) };
+        let (a, b) = (backend(), backend());
+        let (first, second) = (owner("box-1"), owner("box-2"));
+        let (one, two) = tokio::join!(a.start_cluster(&first), b.start_cluster(&second));
+        assert_eq!((one["ok"].clone(), two["ok"].clone()), (json!(true), json!(true)), "{one} {two}");
+        assert_eq!(fake.most_creating.load(Ordering::SeqCst), 1, "one kind create at a time");
+        assert_eq!(kinds(&fake, "create").len(), 2);
+        // A third backend waits its turn, then sees both and is refused by the limit.
+        let third = backend().start_cluster(&owner("box-3")).await;
+        assert!(third["error"].as_str().unwrap_or_default().contains("Stop one with sandbox_k8s_stop"), "{third}");
+        assert_eq!(kinds(&fake, "create").len(), 2, "no third create");
+        // The production lock is one per machine name, outside any one data folder.
+        assert!(start_lock("ducky-k8s").starts_with(std::env::temp_dir()) && start_lock("ducky-k8s").ends_with("ducky-k8s.lock"));
     }
 
     #[tokio::test]
