@@ -798,7 +798,18 @@ pub fn service_container(owner: &OwnerKey, service: &str) -> String {
 /// registry when missing). The default spec: the image's own entry point, no ports, caps from
 /// the level. `rebuild` creates the new container before the old one goes, then renames it.
 pub fn service_steps(owner: &OwnerKey, project: &str, verb: &str, service: &str, image: &str) -> Result<Vec<Vec<String>>, String> {
-    steps_with(super::registry::shared(), super::vm::caps_level(), owner, project, verb, service, image)
+    let image = own_image(owner, image, &super::builds::history(&owner.chat))?;
+    steps_with(super::registry::shared(), super::vm::caps_level(), owner, project, verb, service, &image)
+}
+
+/// The image a service create or rebuild names, as [`run_name`] reads it: this chat's own
+/// build (its tag, `ducky-<short>/…` or `localhost/…`) is its local image and never asks a
+/// registry; another chat's is refused; any other name stays as asked, for the registry.
+/// Without this a rebuild from the project's own `app:r1` went to Docker Hub and came back
+/// "private, no access to docker.io" (walls vm-projects-24.04).
+fn own_image(owner: &OwnerKey, image: &str, hist: &super::builds::History) -> Result<String, String> {
+    let full = run_name(owner, image, hist)?;
+    Ok(if full.starts_with("localhost/") { full } else { image.to_string() })
 }
 
 fn steps_with(resolver: &dyn Resolver, level: CapsLevel, owner: &OwnerKey, project: &str, verb: &str, service: &str, image: &str) -> Result<Vec<Vec<String>>, String> {
@@ -1250,6 +1261,32 @@ mod tests {
         assert!(steps_with(&registry, CapsLevel::Total, &owner, "shop", "up", "api", "shop/api:dev").is_err());
         assert!(steps_with(&registry, CapsLevel::Total, &owner, "shop", "create", "-api", "shop/api:dev").is_err());
         assert!(steps_with(&registry, CapsLevel::Total, &owner, "shop", "create", "api", "--privileged").is_err());
+    }
+
+    #[test]
+    fn a_rebuild_from_the_chats_own_build_stays_local_and_a_private_remote_is_still_refused() {
+        use crate::sandbox::builds::{History, Record};
+        let owner = OwnerKey::new("b2e65e88-aaaa", "shop");
+        let hist = History { last_id: 1, records: vec![Record { target: "ducky-b2e65e88/app:r1".into(), result: "succeeded".into(), ..Record::default() }] };
+        // The project's own tag, in each spelling: its local image, never Docker Hub's.
+        for asked in ["app:r1", "ducky-b2e65e88/app:r1", "localhost/ducky-b2e65e88/app:r1"] {
+            assert_eq!(own_image(&owner, asked, &hist).unwrap(), "localhost/ducky-b2e65e88/app:r1", "{asked}");
+        }
+        let local = "localhost/ducky-b2e65e88/app:r1";
+        let registry = Registry { cached: vec![local], ..Registry::public() };
+        let steps = steps_with(&registry, CapsLevel::Watched, &owner, "shop", "rebuild", "api", &own_image(&owner, "app:r1", &hist).unwrap()).unwrap();
+        assert_eq!(steps[0].last().unwrap(), &format!("sha256:{}", local.len()), "run by its id: {:?}", steps[0]);
+        assert_eq!(*registry.pulls.lock().unwrap(), 0, "nothing pulled");
+        // Another chat's build is refused before any registry; other names stay as asked.
+        assert!(own_image(&owner, "ducky-0123abcd/app:r1", &hist).unwrap_err().contains("not one of this chat's images"));
+        assert_eq!(own_image(&owner, "private/api:1", &hist).unwrap(), "private/api:1");
+        assert_eq!(own_image(&owner, "shop/api:dev", &hist).unwrap(), "shop/api:dev");
+        // A remote private image without a grant is still refused as before.
+        let err = steps_with(&Registry::public(), CapsLevel::Watched, &owner, "shop", "rebuild", "api", &own_image(&owner, "private/api:1", &hist).unwrap()).unwrap_err();
+        assert!(err.contains("is private") && err.contains("Reconnect"), "{err}");
+        let source = include_str!("containers.rs");
+        let body = &source[source.find("pub fn service_steps(").unwrap()..];
+        assert!(body[..body.find("\n}\n").unwrap()].contains("own_image(owner, image, &super::builds::history(&owner.chat))"));
     }
 
     #[test]
