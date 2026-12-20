@@ -41,14 +41,29 @@ import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[4]
-MANIFEST = REPO / "native_launcher" / "Cargo.toml"
-WINDOWS_WORKFLOW = REPO / ".github" / "workflows" / "windows-tests.yml"
-LINUX_WORKFLOW = REPO / ".github" / "workflows" / "linux-tests.yml"
+
+
+def use_repo(repo: Path) -> None:
+    """The checkout whose code runs (`--repo`: an older commit for a red run); its workflows too."""
+    global REPO, MANIFEST, WINDOWS_WORKFLOW, LINUX_WORKFLOW
+    REPO = repo.resolve()
+    MANIFEST = REPO / "native_launcher" / "Cargo.toml"
+    WINDOWS_WORKFLOW = REPO / ".github" / "workflows" / "windows-tests.yml"
+    LINUX_WORKFLOW = REPO / ".github" / "workflows" / "linux-tests.yml"
+
+
+use_repo(REPO)
 RUNNER_CPUS = 4
 # GitHub's windows-2025 builds with the MSVC toolchain (dtolnay/rust-toolchain `stable` on Windows)
 # and the runner's Visual Studio Build Tools: link.exe, and rc.exe from a Windows SDK for the
 # vendored mxc-sdk's resources. A PC whose default is the GNU toolchain builds something else.
 WINDOWS_TOOLCHAIN = "+stable-x86_64-pc-windows-msvc"
+# A PC without them builds as this PC's seats do (project memory `sandbox-test-build-env`): the
+# GNU toolchain with a MinGW bin (dlltool, as, windres) and RC_PATH on a windres shim.
+GNU_TOOLCHAIN = "+stable-x86_64-pc-windows-gnu"
+MINGW_BINS = [Path.home() / "scoop" / "apps" / "mingw" / "current" / "bin"]
+# rc.exe's `/fo <out> <in>` as windres reads it (the seats' rc.cmd).
+RC_SHIM = '@echo off\r\nset "OUT=%~2"\r\nset "OUT=%OUT:~3%"\r\nwindres -O coff -i "%~3" -o "%OUT%"\r\n'
 
 # The Windows Tests step's exports, verbatim: a workflow that no longer has them is not the set-up
 # this script copies, and it refuses instead of running a different one.
@@ -171,10 +186,29 @@ def windows_build_tools() -> list[str]:
     return missing
 
 
+def windows_toolchain(root: Path, env: dict, dry: bool) -> tuple[str, str]:
+    """GitHub's MSVC when this PC has its build tools, else the GNU build the seats use here.
+    Returns the toolchain and what differs from the runner (empty when nothing does)."""
+    missing = windows_build_tools()
+    if not missing:
+        return WINDOWS_TOOLCHAIN, ""
+    mingw = next((b for b in MINGW_BINS if (b / "dlltool.exe").is_file() and (b / "windres.exe").is_file()), None)
+    if mingw is None:
+        raise SystemExit("this PC has neither the runner's MSVC build tools (" + "; ".join(missing) + ") nor a MinGW bin with dlltool and windres (scoop install mingw)")
+    shim = root / "tools" / "rc.cmd"
+    if not dry:
+        shim.parent.mkdir(parents=True, exist_ok=True)
+        shim.write_text(RC_SHIM, encoding="ascii")
+    cargo_bin = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")) / "bin"
+    env["PATH"] = os.pathsep.join([str(cargo_bin), str(mingw), env.get("PATH", "")])
+    env.update({"RC_PATH": str(shim), "CARGO_INCREMENTAL": "0"})
+    return GNU_TOOLCHAIN, f"built with the GNU toolchain and {mingw} (this PC lacks {'; '.join(missing)}); GitHub builds with MSVC"
+
+
 class Run:
-    def __init__(self, root: Path, env: dict, gate_gb: int, dry: bool):
+    def __init__(self, root: Path, env: dict, gate_gb: int, dry: bool, toolchain: str = ""):
         self.root, self.env, self.gate_gb, self.dry = root, env, gate_gb, dry
-        self.toolchain = [WINDOWS_TOOLCHAIN] if sys.platform == "win32" else []
+        self.toolchain = [toolchain] if toolchain else []
         self.results = root / "results"
         if not dry:
             self.results.mkdir(parents=True, exist_ok=True)
@@ -216,9 +250,6 @@ def summary(name: str, text: str) -> str:
 def windows_steps(args, root: Path) -> int:
     text = WINDOWS_WORKFLOW.read_text(encoding="utf-8")
     row = windows_row(text, args.row)
-    missing = windows_build_tools()
-    if missing and not args.dry_run:
-        raise SystemExit("this PC lacks the build tools GitHub's windows-2025 runner has, so it can't build what the row runs: " + "; ".join(missing))
     local, roaming = root / "AppData" / "Local", root / "AppData" / "Roaming"
     runner_temp = root / "runner-temp"
     for d in (local / "Temp", roaming, runner_temp / "walls-work", runner_temp / "walls-result"):
@@ -234,7 +265,12 @@ def windows_steps(args, root: Path) -> int:
         "COMMIT": subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO, capture_output=True, text=True).stdout.strip(),
     })
     env.pop("DUCKY_SANDBOX_WALLS", None)  # no Windows walls step sets it
-    run = Run(root, env, args.gate_gb, args.dry_run)
+    if args.target_dir:
+        env["CARGO_TARGET_DIR"] = str(args.target_dir)
+    toolchain, differs = windows_toolchain(root, env, args.dry_run)
+    if differs:
+        print(f"differs from the runner: {differs}", flush=True)
+    run = Run(root, env, args.gate_gb, args.dry_run, toolchain)
     m = ["--manifest-path", str(MANIFEST), "-p", "backend"]
     j = ["-j", str(RUNNER_CPUS)]
     report = []
@@ -285,6 +321,8 @@ def linux_steps(args, root: Path) -> int:
                 "DUCKY_WALLS_TMP": str(runner_temp / "ducky-walls"), "CASE": args.row, "DUCKY_WALLS_CASE": args.row, "TARGET": args.target})
     if vm:
         env["DUCKY_SANDBOX_WALLS"] = "vm"  # The VM switch
+    if args.target_dir:
+        env["CARGO_TARGET_DIR"] = str(args.target_dir)
     run = Run(root, env, args.gate_gb, args.dry_run)
     m = ["--manifest-path", str(MANIFEST), "-p", "backend"]
     j = ["-j", str(RUNNER_CPUS)]
@@ -319,7 +357,8 @@ def linux_steps(args, root: Path) -> int:
 def finish(run: Run, args, report: list[str], code: int) -> int:
     """The row's cleanup for what this root made, then the result."""
     if not args.keep and not args.dry_run:
-        exe = REPO / "native_launcher" / "target" / "debug" / ("Ducky-Backend.exe" if sys.platform == "win32" else "Ducky-Backend")
+        target = Path(run.env.get("CARGO_TARGET_DIR") or REPO / "native_launcher" / "target")
+        exe = target / "debug" / ("Ducky-Backend.exe" if sys.platform == "win32" else "Ducky-Backend")
         if not exe.is_file():
             run.cargo("cleanup-build", ["build", "-j", str(RUNNER_CPUS), "--manifest-path", str(MANIFEST), "-p", "backend", "--bin", "Ducky-Backend"])
         if exe.is_file():
@@ -351,9 +390,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--per-case-data", action="store_true", help="the old local mode: no shared data root for the case")
     ap.add_argument("--skip-setup", action="store_true", help="reuse the VM a --keep run set up in this root")
     ap.add_argument("--keep", action="store_true", help="leave the root and its VM")
+    ap.add_argument("--target-dir", type=Path, help="CARGO_TARGET_DIR (an already built one saves a cold build)")
+    ap.add_argument("--repo", type=Path, help="the checkout to run (default: the one this script is in)")
     ap.add_argument("--gate-gb", type=int, default=20, help="free commit needed before each cargo command (0 = off)")
     ap.add_argument("--dry-run", action="store_true", help="print the steps and variables only")
     args = ap.parse_args(argv)
+    if args.repo:
+        use_repo(args.repo)
     root = (args.root or Path.home() / "ducky-rows" / args.row).resolve()
     refuse_real_data(root)
     if not args.dry_run:
