@@ -226,7 +226,7 @@ pub fn run_named(engine: Option<&dyn Engine>, resolver: &dyn Resolver, req: &Req
     match engine.run(&OperationKey(format!("run-image-{name}")), req.owner, &job) {
         Err(VmError::Cancelled(_)) => {
             // [`stop`] cancelled it before its container was seen: one made late goes too.
-            let _ = rm(engine, req.owner, &name, &format!("rm-cancelled-{name}"));
+            remove_late(engine, req.owner, &name);
             take_stopped(&name);
             Ok(stopped_first(name))
         }
@@ -309,6 +309,31 @@ fn rm(engine: &dyn Engine, owner: &OwnerKey, name: &str, key: &str) -> Option<Go
     }
     let never = out.exit_code == 0 || String::from_utf8_lossy(&out.stderr).to_lowercase().contains("no such container");
     never.then_some(Gone::NeverMade)
+}
+
+/// The waits before each look for a container a cancelled run made late, about
+/// [`CLEANUP_TIMEOUT`] in all.
+const LATE_LOOKS: [Duration; 5] = if cfg!(test) {
+    [Duration::ZERO; 5]
+} else {
+    [Duration::ZERO, Duration::from_secs(1), Duration::from_secs(3), Duration::from_secs(8), Duration::from_secs(15)]
+};
+
+/// A run [`stop`] cancelled before its container was seen. Its `podman run` was killed, but a
+/// create it had already sent still lands in the VM after that, as a `created` container no
+/// run owns (macOS soak: four of them, each a run `sandbox_stop` had answered as removed).
+/// So the name is removed again over [`LATE_LOOKS`] until a removal takes something or the
+/// time is up. Each look has its own key: a key answers once. The number of `rm`s it ran.
+#[allow(clippy::disallowed_methods)] // sync: the cancelled run's own blocking thread
+fn remove_late(engine: &dyn Engine, owner: &OwnerKey, name: &str) -> usize {
+    for (i, wait) in LATE_LOOKS.iter().enumerate() {
+        std::thread::sleep(*wait);
+        let key = if i == 0 { format!("rm-cancelled-{name}") } else { format!("rm-cancelled-{name}-{i}") };
+        if rm(engine, owner, name, &key) == Some(Gone::Removed) {
+            return i + 1;
+        }
+    }
+    LATE_LOOKS.len()
 }
 
 fn rm_args(name: &str) -> Vec<String> {
@@ -517,7 +542,33 @@ pub(crate) mod tests {
         let out = run_named(Some(&engine), &Registry::public(), &req(&me, "alpine", "sleep 3600"), name.clone()).unwrap();
         assert_eq!((out.exit_code, out.error.as_deref()), (Some(137), Some(STOPPED_BY_YOU)));
         assert_eq!(engine.argvs().last().unwrap(), &rm_args(&name));
-        assert_eq!(engine.keys.lock().unwrap().last().unwrap(), &format!("rm-cancelled-{name}"), "its own key: `rm-<name>` already answered the stop");
+        // Nothing landed: every look ran, each under its own key (`rm-<name>` already answered the stop).
+        let keys: Vec<String> = engine.keys.lock().unwrap().iter().filter(|k| k.starts_with("rm-cancelled-")).cloned().collect();
+        assert_eq!(keys.len(), LATE_LOOKS.len());
+        assert_eq!(keys[0], format!("rm-cancelled-{name}"));
+        assert_eq!(keys.iter().collect::<std::collections::BTreeSet<_>>().len(), keys.len(), "{keys:?}");
+    }
+
+    /// macOS soak: the killed `podman run`'s create landed after the first removal looked.
+    #[test]
+    fn a_create_that_lands_after_the_cancel_is_still_removed() {
+        let me = owner();
+        let name = next_container_name(&me);
+        let looks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (seen, said_name) = (std::sync::Arc::clone(&looks), name.clone());
+        // The first two looks find nothing; the third finds the late `created` container and removes it.
+        let engine = Recorder::with(EngineState::Ready, move |job| match job.args[0].as_str() {
+            "run" => Err(VmError::Cancelled(super::super::CancelReason::ByCaller)),
+            "rm" if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2 => said(0, &format!("{said_name}\n")),
+            _ => said(0, ""),
+        });
+        let out = run_named(Some(&engine), &Registry::public(), &req(&me, "alpine", "sleep 3600"), name.clone()).unwrap();
+        assert_eq!(out.error.as_deref(), Some(STOPPED_BY_YOU));
+        assert_eq!(looks.load(std::sync::atomic::Ordering::SeqCst), 3, "it stops looking once the late container is gone");
+        // Called directly: a container already there goes at the first look.
+        let there = Recorder::with(EngineState::Ready, move |_| said(0, &format!("{name}\n")));
+        assert_eq!(remove_late(&there, &me, &out.container), 1);
+        assert!(LATE_LOOKS.len() >= 3, "more than one look after the cancel");
     }
 
     #[test]
