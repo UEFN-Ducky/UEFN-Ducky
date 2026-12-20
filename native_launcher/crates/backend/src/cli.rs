@@ -749,8 +749,22 @@ fn launcher_lines() -> (oneshot::Receiver<()>, crate::LauncherCalls) {
     (rx, calls)
 }
 
+/// glibc's malloc gives threads their own arenas (up to 8 per core) and each keeps what it
+/// frees. Tokio's blocking threads come and go, so a new one could land on a fresh arena: the
+/// backend's memory then crept up ~24 KB per sandbox run for hundreds of runs while its live
+/// heap stayed flat (Linux soak, 150 cycles). With two arenas it levels off after ~25 runs.
+/// Before any thread starts; macOS and Windows allocators don't work this way.
+fn few_malloc_arenas() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: a malloc tuning call, made before this process starts any thread.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+    }
+}
+
 /// Run the backend with `args` (argv without the program, and without `--backend`).
 pub fn run(args: Vec<String>) -> ExitCode {
+    few_malloc_arenas();
     let first = args.first().map(String::as_str);
     if first.is_some_and(is_sandbox_word) {
         return ExitCode::from(dispatch_sandbox(&args, sandbox_handler));
