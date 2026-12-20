@@ -287,6 +287,22 @@ fn under(path: &Path, root: &Path) -> bool {
     path.starts_with(root) && path != root
 }
 
+/// Lima instances in the shared `LIMA_HOME` that are not this Ducky's: `~/.ducky-lima` is one per
+/// account, and every Ducky data folder on the PC keeps its own `ducky-<hash>` VM there. Lima's
+/// own `_config` and the like start with `_`.
+fn other_lima_instances(w: &Where) -> Vec<String> {
+    let ours = |name: &str| w.machine.as_deref() == Some(name) || w.k8s_machine.as_deref() == Some(name);
+    let Ok(entries) = std::fs::read_dir(&w.lima_home) else { return Vec::new() };
+    let mut others: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| !name.starts_with('_') && !ours(name))
+        .collect();
+    others.sort();
+    others
+}
+
 /// What removing everything does here, in order: machines first, then their folders.
 /// Refuses a name or ID that isn't Ducky's and a folder that is not under Ducky's own roots
 /// or that holds the store or the recovery index.
@@ -353,6 +369,10 @@ pub fn plan(w: &Where) -> Result<Vec<Step>, String> {
         if w.keep.iter().any(|k| k.starts_with(&dir)) {
             return Err(format!("{} holds saved data, so it stays", dir.display()));
         }
+        // Another Ducky's VM lives in the shared Lima home: `limactl delete` took ours, the home stays.
+        if w.os != Os::Windows && dir == w.lima_home && !other_lima_instances(w).is_empty() {
+            continue;
+        }
         steps.push(Step::RemoveDir(dir));
     }
     Ok(steps)
@@ -408,6 +428,10 @@ pub fn remove_everything(
     }
     if out.ok() {
         out.kept = w.shared_programs().iter().map(|dir| format!("{}: {SHARED_PROGRAM}", dir.display())).collect();
+        let others = if w.os == Os::Windows { Vec::new() } else { other_lima_instances(w) };
+        if !others.is_empty() {
+            out.kept.push(format!("{}: another Ducky's VM is in it ({})", w.lima_home.display(), others.join(", ")));
+        }
     }
     Ok(out)
 }
@@ -531,6 +555,27 @@ mod tests {
         let mut w = mac();
         w.machine = Some("default".into());
         assert!(plan(&w).is_err());
+    }
+
+    #[test]
+    fn the_shared_lima_home_stays_while_another_duckys_vm_is_in_it() {
+        let root = std::env::temp_dir().join(format!("ducky-lima-shared-{}", std::process::id()));
+        let home = root.join(".ducky-lima");
+        let mut w = linux();
+        w.lima_home = home.clone();
+        for dir in ["_config", "ducky-0123456789ab", "ducky-k8s"] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        // Only our VMs and Lima's own folder: the home goes.
+        assert!(plan(&w).unwrap().contains(&Step::RemoveDir(home.clone())));
+        // Another data folder's VM: ours is deleted by limactl, the home and theirs stay.
+        std::fs::create_dir_all(home.join("ducky-aaaaaaaaaaaa")).unwrap();
+        let steps = plan(&w).unwrap();
+        assert_eq!(args(&steps), ["delete -f ducky-0123456789ab", "delete -f ducky-k8s"]);
+        assert!(!steps.contains(&Step::RemoveDir(home.clone())));
+        let out = remove_everything(&w, &Blockers::default(), |_, _, _| Ok(()), |_| Ok(())).unwrap();
+        assert!(out.kept.iter().any(|k| k.contains("another Ducky's VM is in it (ducky-aaaaaaaaaaaa)")), "{:?}", out.kept);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     fn linux() -> Where {
