@@ -2152,6 +2152,22 @@ fn listed(store: &Volumes, chats: &[String]) -> Vec<Volume> {
     chats.iter().flat_map(|chat| store.list(chat)).collect()
 }
 
+/// The chats the Volumes page lists, and so the set its `generation` sums: the asking one,
+/// else every chat with a row plus every chat whose only trace is kept data (`kept`: a cleared
+/// chat has no rows, and its volumes must stay on the page to be removed). The backup,
+/// restore and cutover checks use the same set, or a page with a cleared chat's volume on it
+/// sent a generation they never computed and every click was refused as stale.
+fn page_chats(asking: &str, rows: &[Row], kept: impl FnOnce() -> Vec<String>) -> Vec<String> {
+    let mut chats: Vec<String> = if asking.is_empty() {
+        rows.iter().map(|r| r.owner_chat.clone()).chain(kept()).filter(|c| !c.is_empty()).collect()
+    } else {
+        vec![asking.to_string()]
+    };
+    chats.sort();
+    chats.dedup();
+    chats
+}
+
 /// One `VolumeInfo` as `VolumesPage.tsx` reads it. `identity` is the volume's own name: the
 /// word a person types to remove it.
 fn volume_info(v: &Volume) -> Value {
@@ -2464,13 +2480,8 @@ pub(crate) fn podman_io() -> Option<backup::PodmanIo> {
 fn backups_live(name: &str, args: &Fields, inv: Option<&Inventory>) -> Value {
     use crate::sandbox::{containers, image_archive, paths};
     let rows: Vec<Row> = inv.map(|inv| inv.snapshots().into_iter().flat_map(|s| s.rows).collect()).unwrap_or_default();
-    let mut chats = job_chats(args, &rows);
-    if chats.is_empty() {
-        // No rows (the VM is gone): the chats whose only trace is kept data, as the Volumes page lists them.
-        chats = containers::volume_owners().into_iter().filter(|c| !c.is_empty()).collect();
-        chats.sort();
-        chats.dedup();
-    }
+    // The Volumes page's own chats, so the generation it showed is the one checked here.
+    let chats = page_chats(&asking_chat(args), &rows, containers::volume_owners);
     let Some(first) = chats.first().cloned() else { return refusal("not_found", "No sandbox volumes on this PC.".into(), None) };
     let root = match paths::sandbox_dir(&first, false) {
         Ok(dir) => dir,
@@ -2942,14 +2953,7 @@ fn volumes_answer(name: &str, args: &Fields, inv: Option<&Inventory>) -> Value {
             adopt_for_tab(store, &asking_chat(args), || PodmanVolumes.listing(), now);
         }
     }
-    let mut chats: Vec<String> = match asking_chat(args) {
-        chat if !chat.is_empty() => vec![chat],
-        // Chats with rows, and chats whose only trace is kept data: a cleared chat has no
-        // rows, and its volumes must stay on the page to be removed.
-        _ => rows.iter().map(|r| r.owner_chat.clone()).chain(containers::volume_owners()).filter(|c| !c.is_empty()).collect(),
-    };
-    chats.sort();
-    chats.dedup();
+    let chats = page_chats(&asking_chat(args), &rows, containers::volume_owners);
     let Some(first) = chats.first().cloned() else {
         return if name == "sandbox_volumes" { json!({"ok": true, "generation": 0, "online": false, "at": now, "volumes": [], "binds": []}) } else { refusal("not_found", "No sandbox volumes on this PC.".into(), None) };
     };
@@ -3592,6 +3596,34 @@ mod tests {
         assert_eq!(day["history_note"], HISTORY_NOTE);
         let bad = metrics_answer(&meter, &fake, &shop, &[], &fields(&[("range", json!("1w"))]));
         assert_eq!(bad["code"], "invalid", "{bad}");
+    }
+
+    #[test]
+    fn the_restore_checks_the_generation_over_the_chats_the_volumes_page_listed() {
+        use crate::sandbox::volumes::Kind;
+        let store = Volumes::in_memory();
+        store.declare("chat-a", "shop", Kind::Volume, &json!({"orders": null}), 1).unwrap();
+        // A cleared chat's kept volume: no row, still on the page to be removed.
+        store.declare("chat-b", "old", Kind::Volume, &json!({"data": null}), 1).unwrap();
+        let rows = [container("svc-a", "chat-a", "running")];
+        let kept = || vec!["chat-b".to_string()];
+        let page = volumes_page(&store, &page_chats("", &rows, kept), true, 2);
+        let checked = volumes_generation(&listed(&store, &page_chats("", &rows, kept)));
+        assert_eq!(page["generation"], json!(checked), "the tab sends the page's generation back unchanged: {page}");
+        // The old check summed the rows' chats only: never the page's number while a kept volume was listed.
+        let rows_only = volumes_generation(&listed(&store, &job_chats(&Fields::new(), &rows)));
+        assert_ne!(json!(rows_only), page["generation"], "{page}");
+        // An agent naming its chat gets that chat's page and check.
+        assert_eq!(page_chats("chat-a", &rows, kept), ["chat-a"]);
+        // Two listings of the same set, in another order or later, give the same generation.
+        let mut later = listed(&store, &page_chats("", &rows, kept));
+        later.reverse();
+        assert_eq!(volumes_generation(&later), checked);
+        let source = include_str!("panel.rs");
+        let body = |name: &str| source[source.find(name).unwrap()..].split("\n}\n").next().unwrap().to_string();
+        for f in ["fn backups_live(", "fn volumes_answer("] {
+            assert!(body(f).contains("page_chats(&asking_chat(args), &rows, containers::volume_owners)"), "{f} lists the page's chats");
+        }
     }
 
     fn cluster_row(state: &str) -> Row {

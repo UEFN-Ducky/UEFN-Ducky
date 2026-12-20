@@ -1626,6 +1626,7 @@ impl Store for Live {
             let st = self.stack(into)?;
             (st.name.clone(), st.port)
         };
+        let after_removal = self.removed;
         if self.removed {
             // The same running backend sets the VM up again after another process removed it (no
             // restart). A first set-up answers `setting_up` (or outlasts the panel route's 30 s:
@@ -1641,13 +1642,19 @@ impl Store for Live {
                 }
             }
             self.removed = false;
+            // The uninstall cleared the chat (its box went with it): its sandbox opens again.
+            self.work = open_sandbox(&self.chat)?;
         }
+        // As the Sandbox tab sends it: no chat, so the page's generation and the restore's check
+        // sum the same chats (a shared data folder lists other chats' kept volumes too). Right
+        // after a VM removal the page lists nothing and the backup is found through the asking chat.
+        let chat = if after_removal { self.chat.conv.as_str() } else { "" };
         // As the page does when another chat changed the volumes since it loaded (cases running
         // beside this one on the same data folder): read it again and restore with the new one.
         let mut tries = 0;
         let restored = loop {
             let generation = self.volumes()?["generation"].clone();
-            match self.panel("sandbox_restore_copy", json!({"backup_id": backup, "target_project": target, "generation": generation, "chat_id": self.chat.conv})) {
+            match self.panel("sandbox_restore_copy", json!({"backup_id": backup, "target_project": target, "generation": generation, "chat_id": chat})) {
                 Err(why) if why.contains("stale_generation") && tries < 5 => tries += 1,
                 other => break other?,
             }
@@ -1852,6 +1859,9 @@ impl Store for Live {
         for name in names {
             self.tool(&self.chat, "sandbox_stack_down", json!({"name": name}), UP)?;
         }
+        // A walled chat's box (`DUCKY_SANDBOX_WALLS=vm`) is running work too, and the removal
+        // rightly refuses while it runs: a person clears the chat first. Kept volumes stay.
+        self.tool(&self.chat, "sandbox_clear", json!({}), Duration::from_secs(300))?;
         let exe = backend_exe().ok_or("no backend binary")?;
         let mut cmd = isolated(&exe, &self.root);
         cmd.arg("--remove-sandbox-vm");
