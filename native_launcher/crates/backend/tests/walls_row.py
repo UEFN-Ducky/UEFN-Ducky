@@ -76,6 +76,9 @@ LINUX_EXPORTS = [
     '[ "$VM" != true ] || export WALLS_LIVE_DATA="${XDG_DATA_HOME:-$HOME/.local/share}"',
     'case "$CASE" in vm-soak-idle-*) export DUCKY_SOAK_MINUTES=30 ;; esac',
 ]
+# The person's own sandbox VMs on the dev PC: never emptied or removed from here.
+PERSON_VMS = {"uefn-ducky-304c23ac", "uefn-ducky-3e2da973"}
+VM_NAME = re.compile(r"\b(uefn-ducky-[0-9a-f]{8})\b")
 SETUP_CASE = "guests::setup_vm_on_a_fresh_machine"
 SETUP_READY = "guests::setup_vm_on_a_fresh_machine: ready after"
 # Variables of an earlier local run or the person's shell that would change what the case sees.
@@ -363,6 +366,18 @@ def finish(run: Run, args, report: list[str], code: int) -> int:
             run.cargo("cleanup-build", ["build", "-j", str(RUNNER_CPUS), "--manifest-path", str(MANIFEST), "-p", "backend", "--bin", "Ducky-Backend"])
         if exe.is_file():
             p = subprocess.run([str(exe), "--remove-sandbox-vm"], env=run.env, capture_output=True, text=True, timeout=600)
+            if p.returncode != 0 and sys.platform == "win32":
+                # A red case leaves its containers and test volumes behind, and the product keeps a
+                # VM with work or data in it. The runner is thrown away; here this root's own VM is
+                # emptied (the name the refusal gives, never the person's) and removed once more.
+                m = VM_NAME.search(p.stdout + p.stderr)
+                if m and m.group(1) not in PERSON_VMS:
+                    empty = subprocess.run(
+                        ["wsl.exe", "-d", "podman-" + m.group(1), "--", "sh", "-c", "podman rm -af -t 5; podman volume rm -af"],
+                        env={**run.env, "WSLENV": ""}, capture_output=True, text=True, timeout=600,
+                    )
+                    report.append(f"emptied {m.group(1)} (containers and volumes) -> exit {empty.returncode}")
+                    p = subprocess.run([str(exe), "--remove-sandbox-vm"], env=run.env, capture_output=True, text=True, timeout=600)
             report.append(f"--remove-sandbox-vm -> exit {p.returncode}: {' '.join((p.stdout + p.stderr).split())[:600]}")
             # The VM is gone: so is the root's data, all but this run's results.
             if p.returncode == 0:
