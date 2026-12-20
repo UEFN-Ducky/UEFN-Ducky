@@ -533,7 +533,9 @@ impl Operations {
                 // nothing: failed, with Podman's last words, never "succeeded".
                 Ok(Ok(Some(result))) if result.exit_code != 0 => {
                     let outcome = Outcome::from(result);
-                    let said = outcome.stderr.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("no message").to_string();
+                    // The line that says what failed: never a Go stack trace's last frame
+                    // (`runtime/asm_amd64.s:1771` hid kubeadm's reason on every Mac cluster start).
+                    let said = super::vm::said::telling_line(&outcome.stderr).unwrap_or("no message").to_string();
                     // A lost VM user session gets its fix, not conmon's or crun's words.
                     let said = if super::vm::windows::session_lost(&outcome.stderr) { super::vm::windows::SESSION_DOWN.to_string() } else { said };
                     (JobState::Failed(format!("exit code {}: {said}", outcome.exit_code)), Some(outcome))

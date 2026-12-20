@@ -34,6 +34,7 @@ pub mod paths;
 pub mod pod_stats;
 pub mod rootless;
 pub mod run_image;
+pub mod said; // a failed tool's error lines first, its Go stack trace left out
 pub mod shell; // sandbox terminals in the chat's box (S6.5)
 pub mod size;
 pub mod stacks;

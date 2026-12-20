@@ -1057,7 +1057,8 @@ fn delete_args(cluster: &str, kubeconfig: &Path) -> Vec<String> {
 
 // ---- the real machines ----
 
-/// Runs a program with its environment; Ok(stdout), else Err(the tail of what it said).
+/// Runs a program with its environment; Ok(stdout), else Err(what it said, its error lines
+/// first and any Go stack trace left out: [`super::said::telling`]).
 async fn run(exe: &Path, args: &[String], env: &[(String, String)], seconds: u64) -> Result<String, String> {
     let mut command = tokio::process::Command::new(exe);
     command.args(args).envs(env.iter().cloned()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
@@ -1069,8 +1070,7 @@ async fn run(exe: &Path, args: &[String], env: &[(String, String)], seconds: u64
         Ok(Ok(out)) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
         Ok(Ok(out)) => {
             let said = format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
-            let said = said.trim();
-            Err(format!("{shown}: {}", said.chars().skip(said.chars().count().saturating_sub(600)).collect::<String>()))
+            Err(format!("{shown}: {}", super::said::telling(&said, 600)))
         }
         Ok(Err(error)) => Err(format!("{shown}: {error}")),
         Err(_) => Err(format!("{shown} took longer than {seconds} s")),
