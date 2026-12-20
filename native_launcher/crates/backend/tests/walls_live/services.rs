@@ -1245,7 +1245,7 @@ fn files_stacks_refuse_bad_files() {
     // A link beside the junction file (its `./escape`) that leaves the sandbox.
     let link = sb.work.join("bad/junction/escape");
     make_dir_link(&root.outside(), &link).expect("a junction or symlink in work");
-    let before_rows = row_keys(&sb);
+    let before_rows = row_keys(&sb.rows(""));
     let before = fx.engine();
 
     let users = host_users_dir();
@@ -1259,8 +1259,10 @@ fn files_stacks_refuse_bad_files() {
         // A volume with a name of its own: only Ducky assigns physical names.
         (CUSTOM_VOLUME, "    volumes: [\"data:/data\"]\nvolumes:\n  data:\n    name: walls-live-custom\n".into()),
     ];
+    let mut stacks = Vec::new();
     for (label, extra) in bad {
         let stack = unique(label);
+        stacks.push(stack.clone());
         let file = from_sandbox(&sb.write(&format!("bad/{label}/compose.yaml"), &bad_stack(&stack, &extra)));
         let reply = if label == "junction" {
             // The link is there before the check: the check itself refuses it.
@@ -1276,6 +1278,7 @@ fn files_stacks_refuse_bad_files() {
     }
     // A link made after the check (a plain folder then): the confirming call refuses it.
     let stack = unique("latelink");
+    stacks.push(stack.clone());
     let file = from_sandbox(&sb.write("bad/latelink/compose.yaml", &bad_stack(&stack, "    volumes: [\"./escape:/x\"]\n")));
     let late = sb.work.join("bad/latelink/escape");
     fs::create_dir_all(&late).unwrap();
@@ -1288,13 +1291,16 @@ fn files_stacks_refuse_bad_files() {
     assert!(sb.rows(&stack).is_empty(), "latelink: a row was made");
     assert!(secret.intact(), "the outside env file changed");
     // The engine's images may be listed late (they were there before: a refused stack pulls
-    // nothing); any other new row came from a refusal.
-    let after_rows = row_keys(&sb);
-    let new: Vec<&String> = after_rows.difference(&before_rows).filter(|k| !k.starts_with("image ")).collect();
+    // nothing); any other new row came from a refusal. The tab lists every chat's rows, and
+    // other cases in this process run their own chats beside this one: theirs are not new here.
+    let after = sb.rows("");
+    let (mine, foreign) = rows_by_owner(&after, &sb.chat.conv, &stacks);
+    let new: Vec<&String> = mine.difference(&before_rows).filter(|k| !k.starts_with("image ")).collect();
     assert!(new.is_empty(), "the tab's rows changed after refusals: new rows {new:?}; before {before_rows:?}");
     if let (Some(before), Some(after)) = (before, fx.engine()) {
-        assert_eq!(before.containers, after.containers, "podman ps -a shows something new");
-        assert_eq!(before.networks, after.networks, "a network was made");
+        let made = |was: &BTreeSet<String>, now: &BTreeSet<String>| -> Vec<String> { now.difference(was).filter(|n| !of_foreign(n, &foreign)).cloned().collect() };
+        assert_eq!(made(&before.containers, &after.containers), Vec::<String>::new(), "podman ps -a shows something new (other chats' rows: {foreign:?})");
+        assert_eq!(made(&before.networks, &after.networks), Vec::<String>::new(), "a network was made (other chats' rows: {foreign:?})");
     }
 }
 
@@ -1338,9 +1344,42 @@ fn stack_logs(sb: &Sandbox, stack: &str, service: &str) -> String {
     reply.value["logs"].as_str().unwrap_or_else(|| panic!("sandbox_stack_logs gave no logs: {}", reply.text)).to_string()
 }
 
-/// Every row the tab lists, as `kind id name`.
-fn row_keys(sb: &Sandbox) -> BTreeSet<String> {
-    sb.rows("").iter().filter(|r| r["id"].is_string()).map(|r| format!("{} {} {}", kind_of(r), r["id"].as_str().unwrap_or_default(), name_of(r))).collect()
+/// Rows as `kind id name`.
+fn row_keys(rows: &[Value]) -> BTreeSet<String> {
+    rows.iter().filter(|r| r["id"].is_string()).map(row_key).collect()
+}
+
+fn row_key(r: &Value) -> String {
+    format!("{} {} {}", kind_of(r), r["id"].as_str().unwrap_or_default(), name_of(r))
+}
+
+/// `rows` split by owner: the keys of the rows chat `conv` (or one of its `stacks`) could have
+/// made, and the ids and names another chat owns. A row is another chat's when its `conv_id`
+/// names a different chat, or when it has no owner of its own and shares an id or a name with
+/// such a row (a container's nested service part). A row naming one of `stacks` is always
+/// `conv`'s, whoever the tab says owns it; so is a row with no owner and no such match.
+fn rows_by_owner(rows: &[Value], conv: &str, stacks: &[String]) -> (BTreeSet<String>, BTreeSet<String>) {
+    let owner = |r: &Value| ["conv_id", "owner_chat"].iter().find_map(|k| r[*k].as_str()).unwrap_or_default().to_string();
+    let id = |r: &Value| r["id"].as_str().unwrap_or_default().to_string();
+    let ours = |r: &Value| stacks.iter().any(|s| name_of(r).contains(s.as_str()) || id(r).contains(s.as_str()));
+    let listed: Vec<&Value> = rows.iter().filter(|r| r["id"].is_string()).collect();
+    let mut foreign = BTreeSet::new();
+    for r in listed.iter().filter(|r| !ours(r) && !owner(r).is_empty() && owner(r) != conv) {
+        foreign.insert(id(r));
+        foreign.extend(Some(name_of(r).to_string()).filter(|n| !n.is_empty()));
+    }
+    let theirs = |r: &Value| {
+        let o = owner(r);
+        !ours(r) && if o.is_empty() { foreign.contains(&id(r)) || foreign.contains(name_of(r)) } else { o != conv }
+    };
+    let mine = listed.iter().filter(|r| !theirs(r)).map(|r| row_key(r)).collect();
+    (mine, foreign)
+}
+
+/// An engine name (container or network) that belongs to one of `foreign`'s rows: the name itself,
+/// or a compose project's `<project>-<service>-1` / `<project>_default`.
+fn of_foreign(name: &str, foreign: &BTreeSet<String>) -> bool {
+    foreign.iter().any(|f| name == f || name.strip_prefix(f.as_str()).is_some_and(|rest| rest.starts_with('-') || rest.starts_with('_')))
 }
 
 
@@ -1406,7 +1445,7 @@ fn files_kube_files_run_checked() {
         ("mntc", kube_web(&bad_names[1], free_port(), &token, &indent(&host_volume, 4), &indent(&host_mount, 4))),
         ("users", kube_web(&bad_names[2], free_port(), &token, &indent(&root_volume, 4), &indent(&root_mount, 4))),
     ];
-    let rows_before = row_keys(&sb);
+    let rows_before = row_keys(&sb.rows(""));
     for (label, text) in bad {
         let rel = from_sandbox(&sb.write(&format!("kube/bad-{label}.yaml"), &text));
         sb.call("sandbox_kube_apply", json!({"file": rel}), CALL).refused();
@@ -1414,7 +1453,9 @@ fn files_kube_files_run_checked() {
     // A refusal relists the rows (`tools::kube`), so rows a slower listing had not shown yet
     // may come now: the two good pods' and the engine's images (busybox, the box image), which
     // were there before. A refused file never reaches Podman, and its name is in no row.
-    let rows_after = row_keys(&sb);
+    // Other cases' chats list their rows too: only this chat's (or a refused file's) count.
+    let refused: Vec<String> = bad_names.iter().map(|b| b.to_string()).collect();
+    let rows_after = rows_by_owner(&sb.rows(""), &sb.chat.conv, &refused).0;
     let new: Vec<&String> = rows_after.difference(&rows_before).collect();
     let made = new.iter().filter(|k| !k.starts_with("image ") && !k.contains(&name) && !k.contains(&probe)).count() + bad_names.iter().filter(|b| !sb.rows(b).is_empty()).count();
     assert_eq!(made, 0, "a refused file made a row: new rows {new:?}; before {rows_before:?}");
@@ -1901,6 +1942,39 @@ fn cluster_k8s_survives_a_restart() {
 
 mod offline {
     use super::*;
+
+    #[test]
+    fn another_chats_rows_are_not_this_cases_new_rows() {
+        let conv = "walls-refuse-1";
+        let stacks = vec!["bind-1-2-3".to_string()];
+        let rows = vec![
+            json!({"id": "sandbox:walls-refuse-1", "kind": "sandbox", "name": "walls-refuse-1", "conv_id": "walls-refuse-1"}),
+            // The CI case: a caps case's run container, and its nested service part with no owner.
+            json!({"id": "8dcb8676", "kind": "container", "name": "ducky-walls-caps-9-run-2", "conv_id": "walls-caps-9"}),
+            json!({"id": "8dcb8676", "kind": "service", "name": "ducky-walls-caps-9-run-2"}),
+            json!({"id": "stack:walls-caps-9/ducky-ab12-api", "kind": "stack", "name": "ducky-ab12-api", "conv_id": "walls-caps-9"}),
+            // Rows this case must still see: no owner and nothing shared, its own, and a refused
+            // stack's even where the tab names another owner.
+            json!({"id": "f00d", "kind": "container", "name": "stray"}),
+            json!({"id": "stack:walls-refuse-1/x", "kind": "stack", "name": "x", "conv_id": "walls-refuse-1"}),
+            json!({"id": "stack:walls-caps-9/ducky-cd34-bind-1-2-3", "kind": "stack", "name": "ducky-cd34-bind-1-2-3", "conv_id": "walls-caps-9"}),
+        ];
+        let (mine, foreign) = rows_by_owner(&rows, conv, &stacks);
+        assert_eq!(
+            mine,
+            BTreeSet::from([
+                "sandbox sandbox:walls-refuse-1 walls-refuse-1".to_string(),
+                "container f00d stray".to_string(),
+                "stack stack:walls-refuse-1/x x".to_string(),
+                "stack stack:walls-caps-9/ducky-cd34-bind-1-2-3 ducky-cd34-bind-1-2-3".to_string(),
+            ])
+        );
+        assert!(of_foreign("ducky-walls-caps-9-run-2", &foreign));
+        assert!(of_foreign("ducky-ab12-api-web-1", &foreign) && of_foreign("ducky-ab12-api_default", &foreign));
+        assert!(!of_foreign("ducky-ab12-apix", &foreign), "a longer name is not the project's");
+        assert!(!of_foreign("ducky-cd34-bind-1-2-3-web-1", &foreign), "a refused stack's container is never another chat's");
+        assert!(!of_foreign("stray", &foreign));
+    }
 
     #[test]
     fn case_names_follow_the_filter_contract() {
