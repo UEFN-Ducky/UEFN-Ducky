@@ -92,7 +92,7 @@ env:
     {"case": "vm-fallback-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 180, "target": "walls_live", "sandbox_check": true, "filter": "vm refused_or_vm images stacks kube caps::container_ caps::budget_"},
     {"case": "vm-fallback-arm64", "runner": "windows-11-arm", "arch": "arm64", "cap": "wsl", "required": false, "timeout": 180, "target": "walls_live", "sandbox_check": true, "filter": "vm refused_or_vm images stacks kube caps::container_ caps::budget_"},
     {"case": "fixtures-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 240, "target": "desktop_cases", "filter": "project_ data_ images_"},
-    {"case": "soak-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 240, "target": "desktop_cases", "filter": "soak_"},
+    {"case": "soak-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 180, "target": "desktop_cases", "filter": "soak_"},
     {"case": "cluster-x64", "runner": "windows-2025", "arch": "x64", "cap": "wsl", "required": false, "timeout": 240, "target": "walls_live", "filter": "k8s"}
     ]
 
@@ -775,8 +775,10 @@ jobs:
           # The fixture cases' backends read the same folder from WALLS_LIVE_DATA (data_, images_)
           # and DUCKY_FIXTURE_DATA (project_), or they would look for a VM in a folder per case.
           case "$CASE" in cluster-*|vm-fallback-*|fixtures-*) export WALLS_LIVE_DATA="$LOCALAPPDATA" DUCKY_FIXTURE_DATA="$LOCALAPPDATA" ;; esac
-          # The soak row's backends (soak_) use the same folder as the fixture cases.
-          case "$CASE" in soak-*) export WALLS_LIVE_DATA="$LOCALAPPDATA" DUCKY_FIXTURE_DATA="$LOCALAPPDATA" ;; esac
+          # The soak row's backends (soak_) use the same folder as the fixture cases. Its idle soak
+          # watches a 30-minute window, not its 120-minute default; the restart soak beside it reads
+          # no minutes and keeps its cycles, so the row keeps the 180 minutes that soak needs.
+          case "$CASE" in soak-*) export WALLS_LIVE_DATA="$LOCALAPPDATA" DUCKY_FIXTURE_DATA="$LOCALAPPDATA" DUCKY_SOAK_MINUTES=30 ;; esac
           set +e  # the counts below are written even when cargo fails
           # shellcheck disable=SC2086 — FILTER is a list of filter words
           cargo test --manifest-path native_launcher/Cargo.toml -p backend --test "$TARGET" -- $FILTER --include-ignored 2>&1 | tee "$out"

@@ -275,8 +275,10 @@ jobs:
               ("projects", "desktop_cases", "project_", False, 180, 1800),
               ("images", "desktop_cases", "images_", False, 180, 1800),
               ("soak-cycles", "desktop_cases", "soak_live_restart_cycles_leave_no_orphans", False, 180, 9000),
-              # Idle for DUCKY_SOAK_MINUTES (120 by design; less is partial, never a pass).
-              ("soak-idle", "desktop_cases", "soak_live_idle_window_stays_flat", False, 240, 12600),
+              # Idle for a 30-minute window (DUCKY_SOAK_MINUTES=30, set in Tests; the full 120 is not
+              # run each round). Its evidence says partial: true. 90 minutes: build, VM set-up, the
+              # window and its warm-up; one test may take 45 minutes.
+              ("soak-idle", "desktop_cases", "soak_live_idle_window_stays_flat", False, 90, 2700),
           ]
           for version in ("22.04", "24.04"):
               CASES += [{"case": f"vm-{name}-{version}", "runner": f"ubuntu-{version}", "target": target, "filters": filters,
@@ -674,6 +676,8 @@ jobs:
         run: |
           set -o pipefail
           [ "$VM" != true ] || export WALLS_LIVE_DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
+          # The idle soak's window: 30 minutes, not its 120-minute default (the restart soak reads no minutes).
+          case "$CASE" in vm-soak-idle-*) export DUCKY_SOAK_MINUTES=30 ;; esac
           mapfile -t tests < <(grep ': test$' "$RUNNER_TEMP/list.txt" | sed 's/: test$//')
           results="$RUNNER_TEMP/tests.tsv"; : > "$results"
           bad=0

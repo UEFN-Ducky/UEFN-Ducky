@@ -747,6 +747,41 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
     assert 'lima_in(&tools, || runtimes::setup_pinned("lima"))' in product
 
 
+def test_the_idle_soak_watches_a_30_minute_window_and_the_restart_soak_is_unchanged():
+    """The person's decision (2026-12-19): a 30-minute idle window each round, not 120. Only the
+    idle soak's row gets DUCKY_SOAK_MINUTES; the restart soak (cycles, warm-up) stays as it was."""
+    import json
+
+    import yaml
+
+    wf = ROOT / ".github" / "workflows"
+    product = (ROOT / "native_launcher/crates/backend/tests/desktop_cases/soak.rs").read_text(encoding="utf-8")
+    assert 'env_u64("DUCKY_SOAK_MINUTES", 120)' in product  # the setting the idle soak reads
+    restart = product.split("fn soak_live_restart_cycles_leave_no_orphans")[1].split("/// Stopped for `DUCKY_SOAK_MINUTES`")[0]
+    assert "DUCKY_SOAK_MINUTES" not in restart and "ducky_cycles(" in restart  # the restart soak never reads the window
+    assert "DUCKY_SOAK_CYCLES" not in "".join((wf / n).read_text(encoding="utf-8") for n in ("linux-tests.yml", "macos-tests.yml", "windows-tests.yml"))
+
+    linux = yaml.safe_load((wf / "linux-tests.yml").read_text(encoding="utf-8"))
+    plan = next(s for j in linux["jobs"].values() for s in j.get("steps", []) if s.get("name") == "Validate and plan")["run"]
+    assert '("soak-idle", "desktop_cases", "soak_live_idle_window_stays_flat", False, 90, 2700),' in plan
+    assert '("soak-cycles", "desktop_cases", "soak_live_restart_cycles_leave_no_orphans", False, 180, 9000),' in plan
+    tests = next(s for j in linux["jobs"].values() for s in j.get("steps", []) if s.get("id") == "run")["run"]
+    assert 'case "$CASE" in vm-soak-idle-*) export DUCKY_SOAK_MINUTES=30 ;; esac' in tests
+
+    mac = yaml.safe_load((wf / "macos-tests.yml").read_text(encoding="utf-8"))
+    pick = next(s for s in mac["jobs"]["walls-select"]["steps"] if s.get("id") == "pick")["run"]
+    assert '("vm-x64-soak-idle", "", "soak_live_idle_window_stays_flat", False, 120),' in pick
+    assert '("vm-x64-soak-cycles", "", "soak_live_restart_cycles_leave_no_orphans", False, 180),' in pick
+    sets = next(s for s in mac["jobs"]["walls"]["steps"] if s.get("name") == "Test sets")["run"]
+    assert '[ "$JOB_ID" != vm-x64-soak-idle ] || export DUCKY_SOAK_MINUTES=30' in sets
+
+    win = yaml.safe_load((wf / "windows-tests.yml").read_text(encoding="utf-8"))
+    soak = next(c for c in json.loads(win["env"]["WALLS_MATRIX"]) if c["case"] == "soak-x64")
+    assert soak["filter"] == "soak_" and soak["timeout"] == 180  # both soaks in one row: the restart soak's time
+    tests = next(s for s in win["jobs"]["walls-windows"]["steps"] if s.get("name") == "Tests")["run"]
+    assert 'soak-*) export WALLS_LIVE_DATA="$LOCALAPPDATA" DUCKY_FIXTURE_DATA="$LOCALAPPDATA" DUCKY_SOAK_MINUTES=30 ;;' in tests
+
+
 def test_sandbox_sh_builds_from_pinned_source_and_only_uploads_an_artifact():
     import yaml
 

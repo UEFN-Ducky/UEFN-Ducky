@@ -238,10 +238,12 @@ jobs:
           # (warm from the shared cache, about 50 min cold) and sets its own VM up (15 to 18 min)
           # before its cases. Each filter is in exactly one job, as it was in the single vm-x64 row.
           # Order matters: the account runs 5 Mac jobs at once and the matrix starts in this order,
-          # so the longest rows take the first slots (the 120-minute idle soak must never queue).
+          # so the longest rows take the first slots (the idle soak must never queue).
           VM = [
-              # Idle for DUCKY_SOAK_MINUTES (120 by design; less is partial, never a pass).
-              ("vm-x64-soak-idle", "", "soak_live_idle_window_stays_flat", False, 240),
+              # Idle for a 30-minute window (DUCKY_SOAK_MINUTES=30, set in Test sets; the full 120 is
+              # not run each round). Its evidence says partial: true. 120 minutes: a cold build (about
+              # 50), VM set-up (15 to 18), the window and its warm-up.
+              ("vm-x64-soak-idle", "", "soak_live_idle_window_stays_flat", False, 120),
               # caps:: alone would also pick caps::net::sockets_ (S9.29, a PC only).
               # k8s: the real cluster in the Mac's cluster VM (ducky-k8s), the same cases as cluster-x64.
               ("vm-x64-guests", "vm caps::container_ caps::budget_ k8s", "", True, 180),
@@ -468,6 +470,8 @@ jobs:
           # app_data_dir), as Windows' vm-fallback jobs do; without it each case looked in a
           # fresh root of its own and found no VM ("Linux VM is not ready").
           [ "$MODE" != vm ] || export WALLS_LIVE_DATA="$HOME/Library/Application Support"
+          # The idle soak's window: 30 minutes, not its 120-minute default (the restart soak reads no minutes).
+          [ "$JOB_ID" != vm-x64-soak-idle ] || export DUCKY_SOAK_MINUTES=30
           bad=0
           run_set() {  # $1 = target, $2 = set name, the rest = cargo test arguments
             local t="$1" n="$2"; shift 2
