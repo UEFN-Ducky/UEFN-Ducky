@@ -1653,6 +1653,11 @@ impl VmEngine {
         self.stop_if(|idle| idle.due(now))
     }
 
+    /// How long the idle watch waits before its next look ([`Idle::next_look`]).
+    pub fn next_idle_look(&self, now: Instant) -> Duration {
+        self.idle.next_look(now)
+    }
+
     /// What the idle stop sees now, for a failure message: the running containers, this
     /// run's `born` and id, and which of them hold the machine and why. Never starts it.
     pub fn idle_report(&self) -> Value {
@@ -1744,7 +1749,12 @@ impl VmEngine {
     /// The stop job (its `Job::Stopping` already set): the driver's stop, then the idle
     /// timer and the inventory told, and the job ended.
     fn run_stop(&self) -> VmResult<()> {
+        // When the stop was asked and how long it took: the idle soak judges the VM's exit
+        // against the last use, and a log without these could not tell a late ask from a slow stop.
+        let began = Instant::now();
+        tracing::info!(target: "sandbox_vm", pid = std::process::id(), "stopping the VM");
         let out = self.driver.stop();
+        tracing::info!(target: "sandbox_vm", pid = std::process::id(), took_s = began.elapsed().as_secs_f64(), ok = out.is_ok(), "the VM stop ended");
         if out.is_ok() {
             self.idle.mark_stopped();
             self.inventory_sleeping();

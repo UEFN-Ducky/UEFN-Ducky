@@ -1182,6 +1182,15 @@ pub fn clear_live(chat: &str, volumes: &Volumes, now_s: u64) -> Value {
 }
 
 fn clear_with<R: Runner>(chat: &str, stacks: Result<&Stacks, String>, runner: impl FnOnce() -> Result<R, String>, volumes: &Volumes, now_s: u64) -> Value {
+    // No stack of this chat's: nothing in the VM to take down, so no runner. Its box lookup
+    // starts a stopped VM (walls vm-soak-idle: the clear of a sandbox with no stack brought the
+    // VM up 31 minutes into an idle window).
+    if let Ok(stacks) = &stacks {
+        if !stacks.mine(chat).iter().any(|stack| stack.chat == chat && stack.project == project_name(chat, &stack.name)) {
+            let kept = volumes.clear(chat, now_s).unwrap_or_else(|why| json!({"error": why}));
+            return json!({"ok": true, "taken_down": [], "removed": [], "failed": [], "volumes": kept});
+        }
+    }
     match stacks.and_then(|stacks| runner().map(|runner| (stacks, runner))) {
         Ok((stacks, runner)) => clear(chat, stacks, volumes, &runner, now_s),
         Err(error) => json!({"ok": false, "code": "disconnected", "error": error}),
@@ -1460,6 +1469,23 @@ mod production_tests {
         assert!(stacks.get(chat, "shop").is_none());
         let source = include_str!("stacks.rs");
         assert!(source.contains("clear_with(chat, production(), || live_runner(chat), volumes, now_s)"));
+    }
+
+    /// walls vm-soak-idle: the clear of a sandbox with no stack built the live runner, whose box
+    /// lookup brought a stopped VM up 31 minutes into the idle window.
+    #[test]
+    fn a_clear_with_no_stack_never_builds_the_runner() {
+        let chat = "chat-no-stack";
+        let volumes = Volumes::in_memory();
+        let stacks = Stacks::open(temp("no-stack")).unwrap();
+        // Another chat's stack is not this chat's to take down.
+        stacks.record_up(Stack { chat: "chat-other".into(), name: "shop".into(), project: project_name("chat-other", "shop"), digest: String::new(), file: String::new(), services: vec!["db".into()] }).unwrap();
+        let done = clear_with::<Downs>(chat, Ok(&stacks), || panic!("the runner wakes the VM: never built for a clear with no stack"), &volumes, 5);
+        assert_eq!((&done["ok"], &done["taken_down"], &done["failed"]), (&json!(true), &json!([]), &json!([])), "{done}");
+        assert!(stacks.get("chat-other", "shop").is_some(), "the other chat's stack stays");
+        // With a stack of its own, the clear still needs the runner (and says so when it has none).
+        stacks.record_up(Stack { chat: chat.into(), name: "web".into(), project: project_name(chat, "web"), digest: String::new(), file: String::new(), services: vec!["web".into()] }).unwrap();
+        assert_eq!(clear_with::<Downs>(chat, Ok(&stacks), || Err(NO_VM.into()), &volumes, 6)["code"], "disconnected");
     }
 }
 

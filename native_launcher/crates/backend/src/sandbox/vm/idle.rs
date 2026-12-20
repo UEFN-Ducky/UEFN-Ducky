@@ -18,6 +18,9 @@ use super::engine::{self, Driver, PodmanDriver, VmEngine};
 pub const IDLE_AFTER: Duration = Duration::from_secs(10 * 60);
 /// How often the watch looks.
 pub const LOOK_EVERY: Duration = Duration::from_secs(30);
+/// The shortest wait between two looks, so a stop that can't happen yet (a job in flight) is
+/// never asked in a busy loop.
+pub const LOOK_AT_LEAST: Duration = Duration::from_secs(1);
 /// How long after start-up a machine left running is looked for.
 pub const LEFT_RUNNING_AFTER: Duration = Duration::from_secs(60);
 
@@ -112,6 +115,19 @@ impl Idle {
     pub fn mark_stopped(&self) {
         self.with(|c| c.used = false);
     }
+
+    /// How long the watch waits before its next look: [`LOOK_EVERY`], or only until the idle
+    /// time runs out when that is sooner. A plain 30 s look asked the stop up to 30 s after the
+    /// idle time (walls vm-soak-idle: the VM gone 685 s after the last stop, 660 s allowed).
+    pub fn next_look(&self, now: Instant) -> Duration {
+        self.with(|c| {
+            c.expire(now);
+            if !c.used || c.holds > 0 || !c.leases.is_empty() {
+                return LOOK_EVERY;
+            }
+            c.after.saturating_sub(now.saturating_duration_since(c.last_used)).clamp(LOOK_AT_LEAST, LOOK_EVERY)
+        })
+    }
 }
 
 /// Keeps the machine running while it lives; its drop counts as the last use.
@@ -127,11 +143,12 @@ impl Drop for Hold {
     }
 }
 
-/// Look every 30 s and stop `engine`'s machine once it has been idle long enough.
+/// Look at most every 30 s, and when the idle time runs out, and stop `engine`'s machine once
+/// it has been idle long enough ([`Idle::next_look`]).
 #[allow(clippy::disallowed_methods)] // the sleep is on its own thread
 pub fn watch(engine: Arc<VmEngine>) {
     let _ = std::thread::Builder::new().name("sandbox-vm-idle".into()).spawn(move || loop {
-        std::thread::sleep(LOOK_EVERY);
+        std::thread::sleep(engine.next_idle_look(Instant::now()));
         engine.stop_if_idle(Instant::now());
     });
 }
@@ -250,6 +267,38 @@ mod tests {
         idle.lease(4, at(9000));
         assert!(!idle.due(at(6000 + 600)), "the other lease still runs");
         assert!(idle.due(at(9000 + 600)));
+    }
+
+    /// walls vm-soak-idle (Linux, three runs at 685-688 s): a fixed 30 s look asked the stop up
+    /// to 30 s after the idle time. The look after the last use lands on the idle time itself.
+    #[test]
+    fn the_watch_looks_when_the_idle_time_runs_out_not_up_to_30_s_later() {
+        let idle = Arc::new(Idle::new(Duration::from_secs(600)));
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        assert_eq!(idle.next_look(at(0)), LOOK_EVERY, "never used: the usual look");
+        idle.touch(t0);
+        assert_eq!(idle.next_look(at(0)), LOOK_EVERY, "far from the idle time: the usual look");
+        assert_eq!(idle.next_look(at(585)), Duration::from_secs(15), "15 s left: it looks then");
+        assert!(!idle.due(at(585)) && idle.due(at(585) + idle.next_look(at(585))), "and then it is due");
+        // Every look from the last use lands at most a second past the idle time.
+        let mut t = at(0);
+        while !idle.due(t) {
+            t += idle.next_look(t);
+        }
+        assert!(t.saturating_duration_since(at(600)) <= LOOK_AT_LEAST, "due at {:?}", t - t0);
+        // Due but not stopped yet (a job in flight): never a busy loop.
+        assert_eq!(idle.next_look(at(700)), LOOK_AT_LEAST);
+        // Held, or a lease running: the usual look.
+        let hold = idle.hold();
+        assert_eq!(idle.next_look(at(700)), LOOK_EVERY);
+        drop(hold);
+        idle.lease(9, at(5000));
+        assert_eq!(idle.next_look(at(4000)), LOOK_EVERY);
+        // The watch sleeps for this look, not for a fixed 30 s.
+        let source = include_str!("idle.rs");
+        let watch = &source[source.find("pub fn watch(").unwrap()..source.find("static SETTING").unwrap()];
+        assert!(watch.contains("std::thread::sleep(engine.next_idle_look(Instant::now()))"), "{watch}");
     }
 
     #[test]

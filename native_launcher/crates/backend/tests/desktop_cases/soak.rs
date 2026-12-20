@@ -435,6 +435,26 @@ fn soak_idle_vm_exits_within_grace_plus_60s() {
 }
 
 #[test]
+fn soak_idle_exit_is_read_every_few_seconds_near_the_idle_time() {
+    let (grace, every) = (t(600), t(60));
+    assert_eq!(exit_watch_pause(t(100), true, grace, every), every, "far from the idle time: a sample a minute");
+    // The once-a-minute samples saw it up at about 623 s and gone at 684.8 s: reads from 570 s
+    // on see the exit within EXIT_LOOK of when it happened.
+    assert_eq!(exit_watch_pause(t(511), true, grace, every), EXIT_LOOK, "the next minute reaches the fine window");
+    assert_eq!(exit_watch_pause(t(623), true, grace, every), EXIT_LOOK);
+    assert_eq!(exit_watch_pause(t(640), false, grace, every), every, "gone: no more fine reads");
+    let mut at = t(0);
+    let exit = t(631);
+    while at < exit {
+        at += exit_watch_pause(at, true, grace, every);
+    }
+    assert!(at - exit <= EXIT_LOOK, "an exit at 631 s is seen by {at:?}");
+    // The judge and its 660 s stay as they are (`day`'s last stop is at 10 s).
+    assert!(idle_check(&day(vec![(t(642), Ev::VmExit)]), grace).is_ok());
+    assert!(idle_check(&day(vec![(t(680), Ev::VmExit)]), grace).unwrap_err().contains("deadline"));
+}
+
+#[test]
 fn soak_idle_late_or_missing_exit_is_refused() {
     let grace = t(300);
     assert!(idle_check(&day(vec![(t(371), Ev::VmExit)]), grace).unwrap_err().contains("deadline"));
@@ -1120,6 +1140,23 @@ pub fn health_events(prev: &Value, now: &Value, t: Duration) -> Vec<(Duration, E
     out
 }
 
+/// How often the VM's state is read once its exit is near.
+pub const EXIT_LOOK: Duration = Duration::from_secs(5);
+/// The fine reads start this long before the idle time runs out.
+pub const EXIT_LOOK_BEFORE: Duration = Duration::from_secs(30);
+
+/// How long to wait before the next health read: `every`, or [`EXIT_LOOK`] from
+/// [`EXIT_LOOK_BEFORE`] ahead of `grace` while the VM still runs, so its exit is timed within
+/// seconds, not at the next once-a-minute sample (walls vm-soak-idle: an exit seen only at
+/// 684.8 s, the sample before at about 623 s). After the exit: `every` again.
+pub fn exit_watch_pause(since_stop: Duration, vm_up: bool, grace: Duration, every: Duration) -> Duration {
+    if vm_up && since_stop + every >= grace.saturating_sub(EXIT_LOOK_BEFORE) {
+        EXIT_LOOK.min(every)
+    } else {
+        every
+    }
+}
+
 /// The samples `judge` sees: those after the `warmup` cycles.
 pub fn judged(samples: &[Sample], warmup: usize) -> &[Sample] {
     &samples[warmup.min(samples.len())..]
@@ -1167,6 +1204,8 @@ fn ducky_idle(d: Ducky, run: &Run, minutes: u64, every: Duration) -> IdleRun {
     events.push((began.elapsed(), Ev::Start(id.clone())));
     run_down(&d, &id);
     events.push((began.elapsed(), Ev::Stop(id.clone())));
+    let stopped = Instant::now();
+    let grace = Duration::from_secs(env_u64("DUCKY_SOAK_IDLE_MINUTES", 10) * 60);
     let mut prev = d.call("ducky_health", json!({}), CALL).ok().value;
     let missing = unmeasured(&prev);
     let (mut samples, mut kept) = (Vec::new(), BTreeSet::new());
@@ -1180,9 +1219,20 @@ fn ducky_idle(d: Ducky, run: &Run, minutes: u64, every: Duration) -> IdleRun {
         let now = d.call("ducky_health", json!({}), CALL).ok().value;
         events.extend(health_events(&prev, &now, began.elapsed()));
         prev = now;
-        std::thread::sleep(every);
+        // Until the next sample: near the idle time, the VM's state is read every few seconds.
+        let next = Instant::now() + every;
+        loop {
+            let left = next.saturating_duration_since(Instant::now());
+            let pause = exit_watch_pause(stopped.elapsed(), vm_running(&prev) == Some(true), grace, every).min(left);
+            std::thread::sleep(pause);
+            if Instant::now() >= next {
+                break;
+            }
+            let now = d.call("ducky_health", json!({}), CALL).ok().value;
+            events.extend(health_events(&prev, &now, began.elapsed()));
+            prev = now;
+        }
     }
-    let grace = Duration::from_secs(env_u64("DUCKY_SOAK_IDLE_MINUTES", 10) * 60);
     IdleRun { samples, kept: kept.into_iter().collect(), idle: idle_check(&events, grace), unmeasured: missing }
 }
 
