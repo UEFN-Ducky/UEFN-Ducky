@@ -317,12 +317,18 @@ pub fn sandbox_kube_delete<E: Commands + ?Sized>(engine: &E, owner: &OwnerKey, s
 /// chat's own network ([`network`], made by the first apply) goes too: it outlived the clear
 /// (walls_live `files_stacks_clear_removes_them`). Never forced: Podman refuses while a
 /// container still uses it. A chat that played nothing asks the engine nothing.
+///
+/// A copy is this chat's by its owner record ([`owner_file`]), never by its name: the name's
+/// `<short>` is the chat id's first characters, which two chats can share, and a clear by
+/// name downed the other chat's pods and deleted the copy it was about to play (walls_live on
+/// the Mac: every case's chat starts `walls-li`). A copy without a record is no one's to clear.
 pub fn clear<E: Commands + ?Sized>(engine: &E, owner: &OwnerKey, runtime: &Path) -> Result<Vec<String>, String> {
     let mine = format!("{}-", short(owner));
     let (mut removed, mut played) = (Vec::new(), false);
     for entry in std::fs::read_dir(runtime).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(&mine) && name.ends_with(".yaml") {
+        let owned = || std::fs::read_to_string(owner_file(&entry.path())).is_ok_and(|chat| chat.trim() == owner.chat);
+        if name.starts_with(&mine) && name.ends_with(".yaml") && owned() {
             played = true;
             let answer = down(engine, owner, &entry.path())?;
             removed.extend(answer["removed"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)));
@@ -536,6 +542,29 @@ kind: Pod\nmetadata:\n  name: l1kweb\nspec:\n  containers:\n  - name: web\n    i
         let removed = clear(&vm, &s.owner, &s.runtime).unwrap();
         assert_eq!(removed, [format!("{}web-pod", prefix(&s.owner))]);
         assert!(s.runtime.join("zzzzother-0000000000000000.yaml").exists(), "another chat's copy stays");
+    }
+
+    #[test]
+    fn clear_leaves_a_chat_with_the_same_short_id_alone() {
+        let s = setup(WEB);
+        let twin = OwnerKey::new("abcdef01-another-chat", "box");
+        assert_eq!(short(&twin), short(&s.owner), "the names alone can't tell them apart");
+        let other = s.root.join("other");
+        std::fs::create_dir_all(other.join("work").join("kube")).unwrap();
+        std::fs::write(other.join("work").join("kube").join("web.yaml"), WEB).unwrap();
+        let vm = Vm::default();
+        sandbox_kube_apply(&vm, &twin, &other, &s.runtime, "work/kube/web.yaml", &|_| true).unwrap();
+        let theirs = runtime_file(&s.runtime, &twin, &other.join("work").join("kube").join("web.yaml"));
+        // A copy with no owner record (as an older Ducky left it) is no one's to clear either.
+        let unrecorded = s.runtime.join(format!("{}-0000000000000000.yaml", short(&s.owner)));
+        std::fs::write(&unrecorded, "{}").unwrap();
+        let before = vm.jobs().len();
+        assert!(clear(&vm, &s.owner, &s.runtime).unwrap().is_empty());
+        assert_eq!(vm.jobs().len(), before, "nothing of the other chat went down");
+        assert!(theirs.is_file() && owner_file(&theirs).is_file() && unrecorded.is_file());
+        // The other chat's own clear still takes its file.
+        assert_eq!(clear(&vm, &twin, &s.runtime).unwrap(), [format!("{}web-pod", prefix(&twin))]);
+        assert!(!theirs.exists());
     }
 
     #[test]
