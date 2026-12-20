@@ -838,6 +838,13 @@ impl Vm {
                 self.claims.record(owner, &image)?;
             }
         }
+        if !matches!(&last, Ok(r) if r.exit_code == 0) {
+            // A rebuild that ended between its stop and its start left the service down: its
+            // undo runs past the cancel (a fresh one), each step whatever the last one answered.
+            for step in super::project_services::undo_jobs(job, owner) {
+                let _ = self.podman_job(&step, &Cancel::default());
+            }
+        }
         last
     }
 }

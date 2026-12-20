@@ -812,6 +812,17 @@ fn own_image(owner: &OwnerKey, image: &str, hist: &super::builds::History) -> Re
     Ok(if full.starts_with("localhost/") { full } else { image.to_string() })
 }
 
+/// The container a create or rebuild of `service` makes or replaces. A service of one of this
+/// chat's stacks is named by its container (`ducky-<chat hash>-shop-api-1`, what the rows and
+/// the preview carry): that container itself, whichever stack it is in (the caller's project
+/// is the sandbox, not the stack). Anything else is a lone service of the chat:
+/// `ducky-<chat>-<service>`. The rebuild put the chat's prefix in front of a stack container
+/// ("no container with name ducky-<chat>-ducky-7d4f8670-shop-api-1", walls vm-projects-24.04).
+fn target_container(owner: &OwnerKey, service: &str) -> String {
+    let stacks = super::vm::stacks::project_name(&owner.chat, "");
+    if service.starts_with(&stacks) && service.len() > stacks.len() { service.to_string() } else { service_container(owner, service) }
+}
+
 fn steps_with(resolver: &dyn Resolver, level: CapsLevel, owner: &OwnerKey, project: &str, verb: &str, service: &str, image: &str) -> Result<Vec<Vec<String>>, String> {
     if !matches!(verb, "create" | "rebuild") {
         return Err(format!("{verb} is a compose step, not one from an image (create or rebuild)"));
@@ -825,7 +836,7 @@ fn steps_with(resolver: &dyn Resolver, level: CapsLevel, owner: &OwnerKey, proje
         resolver.pull(owner, image, &resolved, PULL_TIMEOUT).map_err(|why| unresolved_message(image, &why))?;
     }
     let spec = Spec { name: service.into(), image: image.into(), image_id: resolved.id, memory_mb: DEFAULT_MEMORY_MB, cpus: 1.0, ..Spec::default() };
-    let name = service_container(owner, service);
+    let name = target_container(owner, service);
     let create = |container: &str| create_args(&spec, &json!({}), &BTreeMap::new(), container, &owner.chat, project, level);
     Ok(if verb == "create" {
         vec![create(&name), args(&["start", &name])]
@@ -833,6 +844,8 @@ fn steps_with(resolver: &dyn Resolver, level: CapsLevel, owner: &OwnerKey, proje
         let next = format!("{name}-next");
         let grace = STOP_GRACE_S.to_string();
         vec![
+            // A rebuild cancelled before its rename left `-next` behind: gone first, or this create meets the name.
+            args(&["rm", "-f", "--ignore", &next]),
             create(&next),
             args(&["stop", "--time", &grace, &name]),
             args(&["rm", "-f", &name]),
@@ -840,6 +853,18 @@ fn steps_with(resolver: &dyn Resolver, level: CapsLevel, owner: &OwnerKey, proje
             args(&["start", &name]),
         ]
     })
+}
+
+/// What puts `service` back after its rebuild ended early (cancelled or failed at any step), so
+/// the last good container runs and no `-next` is left as a second row. Each step may fail and
+/// the next still runs: the rename only works once the old container is gone (it was removed:
+/// the new one takes its name), the `rm` clears a `-next` the old one outlived, and the start
+/// brings up whichever now has the name (a no-op if it runs). The walls vm-projects row left
+/// `api-1` stopped and `api-1-next` created after a cancel between the stop and the rename.
+pub fn rebuild_undo(owner: &OwnerKey, service: &str) -> Vec<Vec<String>> {
+    let name = target_container(owner, service);
+    let next = format!("{name}-next");
+    vec![args(&["rename", &next, &name]), args(&["rm", "-f", "--ignore", &next]), args(&["start", &name])]
 }
 
 /// A saved-container call's answer: `{ok, name, state…}` or `{ok: false, error[, conflict]}`.
@@ -1275,7 +1300,8 @@ mod tests {
         let local = "localhost/ducky-b2e65e88/app:r1";
         let registry = Registry { cached: vec![local], ..Registry::public() };
         let steps = steps_with(&registry, CapsLevel::Watched, &owner, "shop", "rebuild", "api", &own_image(&owner, "app:r1", &hist).unwrap()).unwrap();
-        assert_eq!(steps[0].last().unwrap(), &format!("sha256:{}", local.len()), "run by its id: {:?}", steps[0]);
+        // steps[0] clears a cancelled rebuild's `-next`; steps[1] is the create.
+        assert_eq!(steps[1].last().unwrap(), &format!("sha256:{}", local.len()), "run by its id: {:?}", steps[1]);
         assert_eq!(*registry.pulls.lock().unwrap(), 0, "nothing pulled");
         // Another chat's build is refused before any registry; other names stay as asked.
         assert!(own_image(&owner, "ducky-0123abcd/app:r1", &hist).unwrap_err().contains("not one of this chat's images"));
@@ -1297,11 +1323,44 @@ mod tests {
     }
 
     #[test]
+    fn a_rebuild_of_a_stack_service_replaces_that_container_and_a_lone_one_keeps_its_name() {
+        let registry = Registry { cached: vec!["shop/api:v2"], ..Registry::public() };
+        // As project_services calls it: the project is the sandbox, the stack is `shop`.
+        let owner = OwnerKey::new("chat-1", "box-1");
+        let stack_api = format!("{}-api-1", crate::sandbox::vm::stacks::project_name("chat-1", "shop"));
+        let steps = steps_with(&registry, CapsLevel::Watched, &owner, "box-1", "rebuild", &stack_api, "shop/api:v2").unwrap();
+        assert_eq!(steps[0], ["rm", "-f", "--ignore", &format!("{stack_api}-next")], "a cancelled rebuild's leftover goes first");
+        assert!(steps.contains(&vec!["stop".to_string(), "--time".into(), STOP_GRACE_S.to_string(), stack_api.clone()]), "{steps:?}");
+        assert!(steps.contains(&vec!["rename".to_string(), format!("{stack_api}-next"), stack_api.clone()]), "{steps:?}");
+        assert!(!steps.iter().flatten().any(|a| a.contains("ducky-chat-1-ducky-")), "never the chat's prefix on a stack container: {steps:?}");
+        // A lone service keeps `ducky-<chat>-<service>`; another chat's stack container is never reached as is.
+        assert_eq!(target_container(&owner, "api"), "ducky-chat-1-api");
+        let other = format!("{}-api-1", crate::sandbox::vm::stacks::project_name("chat-2", "shop"));
+        assert_eq!(target_container(&owner, &other), format!("ducky-chat-1-{other}"));
+        let bare = crate::sandbox::vm::stacks::project_name("chat-1", "");
+        assert_eq!(target_container(&owner, &bare), format!("ducky-chat-1-{bare}"), "the bare prefix is no container");
+    }
+
+    #[test]
+    fn a_rebuild_ended_early_puts_back_the_container_that_has_the_name() {
+        let owner = OwnerKey::new("chat-1", "box-1");
+        let stack_api = format!("{}-api-1", crate::sandbox::vm::stacks::project_name("chat-1", "shop"));
+        let next = format!("{stack_api}-next");
+        let undo = rebuild_undo(&owner, &stack_api);
+        assert_eq!(undo, [vec!["rename".to_string(), next.clone(), stack_api.clone()], vec!["rm".into(), "-f".into(), "--ignore".into(), next], vec!["start".into(), stack_api.clone()]]);
+        // The same container the rebuild's steps act on, for a stack service and a lone one.
+        let steps = steps_with(&Registry { cached: vec!["shop/api:v2"], ..Registry::public() }, CapsLevel::Watched, &owner, "box-1", "rebuild", &stack_api, "shop/api:v2").unwrap();
+        assert_eq!(steps.last(), undo.last(), "the rebuild's own last step is the undo's start");
+        assert_eq!(rebuild_undo(&owner, "api")[2], ["start", "ducky-chat-1-api"]);
+    }
+
+    #[test]
     fn a_rebuild_keeps_the_old_container_until_the_new_one_exists() {
         let registry = Registry { cached: vec!["shop/api:v2"], ..Registry::public() };
         let owner = OwnerKey::new("chat-1", "chat-1");
         let steps = steps_with(&registry, CapsLevel::Watched, &owner, "shop", "rebuild", "api", "shop/api:v2").unwrap();
-        let at = |verb: &str| steps.iter().position(|s| s[0] == verb || (s[0] == "container" && s[1] == verb)).unwrap();
+        // The last of each: the first `rm` clears a cancelled rebuild's `-next`.
+        let at = |verb: &str| steps.iter().rposition(|s| s[0] == verb || (s[0] == "container" && s[1] == verb)).unwrap();
         assert!(at("create") < at("stop") && at("stop") < at("rm") && at("rm") < at("rename") && at("rename") < at("start"), "{steps:?}");
         assert!(steps[at("create")].iter().any(|a| a == "ducky-chat-1-api-next"));
         assert_eq!(steps[at("rename")], ["rename", "ducky-chat-1-api-next", "ducky-chat-1-api"]);

@@ -632,6 +632,19 @@ fn jobs_recorded(job: &JobSpec, owner: &OwnerKey, image_steps: &ImageSteps<'_>, 
     })
 }
 
+/// The steps that put a service back when its job ended early: a `rebuild --image`
+/// (`containers::rebuild_undo`, with the job's cwd, env and timeout). Every other verb has
+/// none: its steps never leave the service down between them.
+pub fn undo_jobs(job: &JobSpec, owner: &OwnerKey) -> Vec<JobSpec> {
+    match job.args.as_slice() {
+        [verb, svc, flag, ..] if job.program == "service" && verb == "rebuild" && flag == "--image" && NAME.is_match(svc) => super::containers::rebuild_undo(owner, svc)
+            .into_iter()
+            .map(|args| JobSpec { program: "podman".into(), args, cwd: job.cwd.clone(), env: job.env.clone(), timeout: job.timeout })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 // ---------------------------------------------------------------- read-only inspection
 
 /// A Podman call whose stdout is streamed. Production is [`CommandPodman`].
@@ -1577,6 +1590,21 @@ mod tests {
         assert_eq!((&a[3], &b[3]), (&"-f".to_string(), &"-f".to_string()));
         assert_ne!(a[4], b[4], "each project's own checked copy");
         assert_eq!((&a[5..], &b[5..]), (&["stop".to_string(), "db".into()][..], &["stop".to_string(), "db".into()][..]));
+    }
+
+    #[test]
+    fn only_an_image_rebuild_has_an_undo_and_it_keeps_the_jobs_cwd_and_env() {
+        let env = [("DUCKY_REGISTRY_GRANT", "g-secret-7")];
+        let undo = undo_jobs(&svc_job(&["rebuild", "api", "--image", "shop/api:2"], Some("/sandbox/work/shop"), &env), &shop());
+        let args: Vec<_> = undo.iter().map(|j| j.args.clone()).collect();
+        assert_eq!(args, crate::sandbox::containers::rebuild_undo(&shop(), "api"));
+        for j in &undo {
+            assert_eq!((j.program.as_str(), j.cwd.as_deref()), ("podman", Some("/sandbox/work/shop")));
+            assert_eq!(j.env, vec![("DUCKY_REGISTRY_GRANT".to_string(), "g-secret-7".to_string())]);
+        }
+        for args in [&["rebuild", "api", "--files", "Dockerfile"][..], &["create", "api", "--image", "shop/api:2"], &["stop", "api"], &["rebuild", "-x", "--image", "a"]] {
+            assert!(undo_jobs(&svc_job(args, None, &[]), &shop()).is_empty(), "{args:?}");
+        }
     }
 
     #[test]
