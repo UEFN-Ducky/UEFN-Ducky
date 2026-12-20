@@ -137,6 +137,66 @@ pub fn windows_data(paths: &Paths) -> PathBuf {
     paths.app_data.join("vm").join("podman")
 }
 
+/// Longest wait for another process's bring-up of the same machine (a first set-up took
+/// 150 s, S1.3).
+const BRING_UP_WAIT: Duration = Duration::from_secs(15 * 60);
+/// Files in a machine's bring-up folder (`PodmanDriver::bring_up_dir`).
+const START_LOCK: &str = "start.lock";
+const BRING_UP_ANSWER: &str = "bring-up.json";
+
+/// Holds `dir/start.lock`; with it, whether another holder was waited for. Polls, so a caller
+/// cut off by its own limit lets go. None: the file can't be opened, or another holder kept
+/// it for `wait`.
+#[allow(clippy::disallowed_methods)] // a small file, from a driver thread
+fn hold_start_lock(dir: &Path, wait: Duration) -> Option<(std::fs::File, bool)> {
+    let _ = std::fs::create_dir_all(dir);
+    let file = std::fs::OpenOptions::new().create(true).append(true).read(true).open(dir.join(START_LOCK)).ok()?;
+    let deadline = Instant::now() + wait;
+    let mut waited = false;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Some((file, waited)),
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                waited = true;
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// One bring-up of a machine at a time, across every process that uses it (the live tests'
+/// backends, a second Ducky window): several at once each remounted the folder, re-ran the
+/// guest firewall and restarted the engine under the others' new boxes (`statfs
+/// /ducky/data/<sandbox>/…: no such file`, on WSL and on Lima). After taking the lock it
+/// looks again (`up`: ready, with this Ducky's folder mounted): a bring-up another process
+/// just finished is not redone. True from the second return: it was reused.
+fn one_bring_up(dir: &Path, wait: Duration, up: &dyn Fn() -> bool, bring_up: &dyn Fn() -> VmResult<()>) -> VmResult<bool> {
+    let held = hold_start_lock(dir, wait);
+    match &held {
+        None => tracing::warn!(target: "sandbox_vm", pid = std::process::id(), dir = %dir.display(), "bringing the VM up without the machine-wide start lock"),
+        Some((_, waited)) => {
+            if up() {
+                tracing::info!(target: "sandbox_vm", pid = std::process::id(), waited = *waited, "the VM is already up for this folder: nothing to bring up");
+                return Ok(true);
+            }
+        }
+    }
+    bring_up().map(|()| false)
+}
+
+#[allow(clippy::disallowed_methods)] // a small file, from a driver thread
+fn save_bring_up(dir: &Path, answer: &serde_json::Value) {
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(dir.join(BRING_UP_ANSWER), answer.to_string());
+}
+
+#[allow(clippy::disallowed_methods)] // a small file, from a driver thread
+fn saved_bring_up(dir: &Path) -> Option<serde_json::Value> {
+    serde_json::from_str(&std::fs::read_to_string(dir.join(BRING_UP_ANSWER)).ok()?).ok()
+}
+
+
 /// `podman.exe` on Windows: the path `windows::ensure_ready` saved in `podman-exe`, else the
 /// tools folder's.
 #[allow(clippy::disallowed_methods)] // one small file
@@ -785,6 +845,7 @@ impl PodmanDriver {
         let answer = block_limited(SETUP_LIMIT, super::windows::ensure_ready())?;
         // The VM status shows Windows' safety flags (drives hidden, host blocked, bridges), ready or not.
         super::record_safety(&answer);
+        save_bring_up(&self.bring_up_dir(), &answer);
         match answer["ok"] == true {
             true => Ok(()),
             false => Err(refused(answer["error"].as_str().unwrap_or("Ducky's Podman machine did not come up").to_string())),
@@ -804,10 +865,43 @@ impl PodmanDriver {
         let refused = |reason: String| VmError::Refused { reason, fix: "Try again; if it keeps failing, restart the computer.".into() };
         let answer = block_limited(LIMA_SETUP_LIMIT, super::macos::setup_lima(&self.machine))?;
         super::record_safety(&answer);
+        save_bring_up(&self.bring_up_dir(), &answer);
         match answer["ok"] == true {
             true => Ok(()),
             false => Err(refused(answer["error"].as_str().unwrap_or("Ducky's Lima machine did not come up").to_string())),
         }
+    }
+
+    /// Where this machine's bring-up lock and last answer live: this Ducky's own data, so two
+    /// installs (two machines) never wait on each other.
+    fn bring_up_dir(&self) -> PathBuf {
+        self.paths.app_data.join("vm").join(format!("bring-up-{}", self.machine))
+    }
+
+    /// `/ducky/data` shows this Ducky's sandboxes folder inside rootless Podman (Windows: the
+    /// folder's mount marker). Lima mounts its one folder from the machine's own template.
+    fn folder_shown(&self) -> bool {
+        if self.os != Os::Windows {
+            return true;
+        }
+        // `windows::mount_data` writes this marker into the folder before mounting it, so the
+        // machine sees it only when `/ducky/data` is this folder.
+        let Some(marker) = super::super::wsl::mount_marker(&super::super::paths::root()) else { return true };
+        let Some(name) = marker.file_name().map(|n| n.to_string_lossy().into_owned()) else { return true };
+        let inside = format!("{}/{name}", super::paths::MACHINE_ROOT);
+        marker.is_file() && self.run_tool(&["machine", "ssh", self.machine.as_str(), "podman", "unshare", "test", "-e", inside.as_str()], CALL_LIMIT).is_ok_and(|ran| ran.ok)
+    }
+
+    /// Up for this Ducky: ready and its folder shown. Then the last bring-up's safety flags
+    /// (another process's, saved beside the lock) are this process's too.
+    fn up_here(&self) -> bool {
+        let up = state_from(self.os, &self.machine, &self.probe()) == MachineState::Ready && self.folder_shown();
+        if up {
+            if let Some(answer) = saved_bring_up(&self.bring_up_dir()) {
+                super::record_safety(&answer);
+            }
+        }
+        up
     }
 
     fn run_tool<S: AsRef<str>>(&self, args: &[S], limit: Duration) -> VmResult<Ran> {
@@ -912,21 +1006,23 @@ impl Driver for PodmanDriver {
             return hook(self.os, &self.paths, &self.machine, progress);
         }
         progress("making the machine");
-        match self.os {
+        let bring_up = || match self.os {
             Os::Windows => self.windows_ready(),
             Os::MacOs | Os::Linux => self.lima_ready(),
-        }
+        };
+        one_bring_up(&self.bring_up_dir(), BRING_UP_WAIT, &|| self.up_here(), &bring_up).map(drop)
     }
 
     fn start(&self) -> VmResult<()> {
-        match self.os {
+        let bring_up = || match self.os {
             // Its start also repairs the mount, host block, bridges and engine.
             Os::Windows => self.windows_ready(),
             Os::MacOs | Os::Linux => {
                 let ran = self.run_tool(&["start", "--tty=false", &self.machine], START_LIMIT);
                 self.must("limactl start", ran)
             }
-        }
+        };
+        one_bring_up(&self.bring_up_dir(), BRING_UP_WAIT, &|| self.up_here(), &bring_up).map(drop)
     }
 
     fn stop(&self) -> VmResult<()> {
@@ -962,15 +1058,14 @@ impl Driver for PodmanDriver {
         if self.os != Os::Windows || ASKED.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return true;
         }
-        // `windows::mount_data` writes this marker into the folder before mounting it, so the
-        // machine sees it only when `/ducky/data` is this folder.
-        let Some(marker) = super::super::wsl::mount_marker(&super::super::paths::root()) else { return true };
-        let Some(name) = marker.file_name().map(|n| n.to_string_lossy().into_owned()) else { return true };
-        if !marker.is_file() {
-            return false;
+        // Asked under the engine's own lock: never waits here. Several processes that each
+        // find another folder mounted meet at the start's machine-wide lock (`one_bring_up`),
+        // where all but the first find it mounted and do nothing.
+        let shown = self.folder_shown();
+        if !shown {
+            tracing::info!(target: "sandbox_vm", pid = std::process::id(), folder = %super::super::paths::root().display(), machine = %self.machine, "the VM shows another sandboxes folder at /ducky/data: one start mounts this one");
         }
-        let inside = format!("{}/{name}", super::paths::MACHINE_ROOT);
-        self.run_tool(&["machine", "ssh", self.machine.as_str(), "podman", "unshare", "test", "-e", inside.as_str()], CALL_LIMIT).is_ok_and(|ran| ran.ok)
+        shown
     }
 
     fn containers(&self) -> VmResult<String> {
@@ -2210,6 +2305,93 @@ pub(crate) mod tests {
         let ready = &ready[..ready.find("\n    }\n").unwrap()];
         let keep = ready.find("super::windows::keep_name(&windows_data(&self.paths), &self.machine);").expect("keep_name in windows_ready");
         assert!(keep < ready.find("super::windows::ensure_ready()").unwrap(), "the name is kept before set-up runs");
+    }
+
+    fn lock_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("ducky-bring-up-{tag}-{}", crate::api::uuid4()))
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the test's own temp folder
+    fn the_start_lock_makes_a_second_holder_wait_and_says_so() {
+        let dir = lock_dir("lock");
+        let (first, waited) = hold_start_lock(&dir, Duration::ZERO).expect("a free lock is taken");
+        assert!(!waited);
+        let started = Instant::now();
+        assert!(hold_start_lock(&dir, Duration::from_millis(500)).is_none(), "held by another: given up at the limit");
+        assert!(started.elapsed() >= Duration::from_millis(400));
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(first);
+        });
+        let (second, waited) = hold_start_lock(&dir, Duration::from_secs(10)).expect("taken once the first lets go");
+        assert!(waited, "it waited for the first");
+        release.join().unwrap();
+        drop(second);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two processes (here two threads, each with its own lock handle) find the VM down at the
+    /// same moment, as the live tests' backends do on WSL and on Lima: one brings it up, the
+    /// other waits and finds it up.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the test's own temp folder
+    fn two_callers_at_once_make_one_bring_up() {
+        let dir = lock_dir("two");
+        let up = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran = Arc::new(AtomicU32::new(0));
+        let both = Arc::new(std::sync::Barrier::new(2));
+        let callers: Vec<_> = (0..2)
+            .map(|_| {
+                let (dir, up, ran, both) = (dir.clone(), up.clone(), ran.clone(), both.clone());
+                std::thread::spawn(move || {
+                    both.wait();
+                    one_bring_up(&dir, Duration::from_secs(10), &|| up.load(Ordering::SeqCst), &|| {
+                        ran.fetch_add(1, Ordering::SeqCst);
+                        // Long enough that the other caller is already waiting on the lock.
+                        std::thread::sleep(Duration::from_millis(500));
+                        up.store(true, Ordering::SeqCst);
+                        Ok(())
+                    })
+                })
+            })
+            .collect();
+        let reused: Vec<bool> = callers.into_iter().map(|c| c.join().unwrap().unwrap()).collect();
+        assert_eq!(ran.load(Ordering::SeqCst), 1, "one bring-up for both");
+        assert_eq!(reused.iter().filter(|r| **r).count(), 1, "the second found it up: {reused:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the test's own temp folder
+    fn after_taking_the_lock_the_machine_is_looked_at_again() {
+        let dir = lock_dir("again");
+        let ran = AtomicU32::new(0);
+        let bring_up = || {
+            ran.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        // Already up for this folder (another process mounted it): nothing is redone.
+        assert_eq!(one_bring_up(&dir, Duration::ZERO, &|| true, &bring_up), Ok(true));
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+        // Down, or another folder mounted: one bring-up, and its failure is the answer.
+        assert_eq!(one_bring_up(&dir, Duration::ZERO, &|| false, &bring_up), Ok(false));
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        let failed = || Err(VmError::Refused { reason: "no".into(), fix: "again".into() });
+        assert!(one_bring_up(&dir, Duration::ZERO, &|| false, &failed).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_os_brings_its_machine_up_through_the_one_lock() {
+        let source = include_str!("engine.rs");
+        let driver = &source[source.find("impl Driver for PodmanDriver").unwrap()..];
+        for name in ["fn set_up(&self", "fn start(&self"] {
+            let body = &driver[driver.find(name).unwrap()..];
+            let body = &body[..body.find("\n    }\n").unwrap()];
+            assert!(body.contains("one_bring_up(&self.bring_up_dir(), BRING_UP_WAIT, &|| self.up_here(), &bring_up)"), "{name}: {body}");
+            assert!(body.contains("self.windows_ready()") && (body.contains("self.lima_ready()") || body.contains("limactl start")), "{name} covers Windows and Lima");
+        }
     }
 
     #[test]

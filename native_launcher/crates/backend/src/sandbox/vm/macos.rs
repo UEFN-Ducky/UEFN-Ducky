@@ -314,6 +314,10 @@ pub const DNS_PORT: u16 = 53;
 pub const HOST_CHAIN: &str = "DUCKY-HOST";
 /// The host block's first step: iptables and ip6tables (Fedora's `iptables-nft`) are there.
 pub const INSTALL_IPTABLES: &str = "command -v iptables >/dev/null 2>&1 && command -v ip6tables >/dev/null 2>&1 || dnf -y install --best iptables-nft";
+/// One apply at a time in the guest: every process that finds the VM ready re-applies the
+/// block, and two at once flushed each other's chain between a refill and its read-back
+/// (`ip6tables: Bad rule (does a matching rule exist in that chain?)`).
+pub const ONE_APPLY: &str = "exec 9>/run/ducky-host-block.lock; if command -v flock >/dev/null 2>&1; then flock -w 120 9; fi";
 
 /// The Mac's addresses worth blocking: no loopback (the port forwards land there, Mac side),
 /// no unspecified or multicast, never the guest's DNS; sorted and without repeats.
@@ -340,7 +344,7 @@ pub fn host_block_rules(addresses: &[std::net::IpAddr]) -> String {
 pub fn host_block_rules_for(vm_type: &str, addresses: &[std::net::IpAddr]) -> String {
     // The guest image's provisioning installs iptables-nft; a VM made before that (or whose
     // install failed) gets it here. No iptables after this, no rules: the apply fails.
-    let mut lines = vec!["set -e".to_string(), INSTALL_IPTABLES.to_string()];
+    let mut lines = vec!["set -e".to_string(), INSTALL_IPTABLES.to_string(), ONE_APPLY.to_string()];
     for table in ["iptables", "ip6tables"] {
         lines.push(format!("{table} -N {HOST_CHAIN} 2>/dev/null || true"));
         lines.push(format!("{table} -F {HOST_CHAIN}"));
@@ -622,6 +626,19 @@ mod tests {
         let lines: Vec<&str> = script.lines().collect();
         assert_eq!(lines[..2], ["set -e", INSTALL_IPTABLES]);
         assert!(!INSTALL_IPTABLES.contains("|| true"));
+    }
+
+    #[test]
+    fn two_applies_at_once_take_turns_in_the_guest() {
+        for vm in [VZ, QEMU] {
+            let script = host_block_rules_for(vm, &ips(&["192.168.1.20", "2001:db8::20"]));
+            let lines: Vec<&str> = script.lines().collect();
+            // The lock is taken before the first flush and held to the last read-back.
+            let lock = lines.iter().position(|l| *l == ONE_APPLY).expect("the apply lock");
+            let flush = lines.iter().position(|l| l.contains(&format!("-F {HOST_CHAIN}"))).unwrap();
+            assert!(lock < flush, "{script}");
+            assert!(ONE_APPLY.contains("flock -w 120 9") && !ONE_APPLY.contains("|| true"), "a lock that times out fails the apply");
+        }
     }
 
     #[test]
