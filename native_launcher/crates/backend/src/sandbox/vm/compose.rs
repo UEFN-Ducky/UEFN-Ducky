@@ -386,8 +386,15 @@ async fn install_in_guest(guest: &Guest) -> Result<(), String> {
         return Ok(());
     }
     let local = ensure_compose(pinned_for(Os::Linux)?).await?;
-    let install = format!(r#"f="{GUEST_BINARY}"; mkdir -p "${{f%/*}}" && cat > "$f.part" && chmod 755 "$f.part" && mv "$f.part" "$f""#);
+    let install = guest_install();
     in_guest(guest, &["sh", "-c", install.as_str()], Some(&local), 300).await.map(|_| ())
+}
+
+/// The guest's install of the binary on stdin: each shell writes its own `.part` (`$$`), then
+/// moves it over the binary. Several Ducky processes share one VM; with one `$f.part` for all,
+/// one moved it away while another still wrote it, and that one's `chmod` failed.
+fn guest_install() -> String {
+    format!(r#"f="{GUEST_BINARY}"; p="$f.$$.part"; mkdir -p "${{f%/*}}" && cat > "$p" && chmod 755 "$p" && mv -f "$p" "$f" || {{ rm -f "$p"; exit 1; }}"#)
 }
 
 /// Windows: the machine's pipe when it answers, else inside the machine.
@@ -607,6 +614,41 @@ mod tests {
     #[tokio::test]
     async fn a_missing_pipe_does_not_answer() {
         assert!(!pipe_answers(r"\\.\pipe\uefn-ducky-no-such-pipe-7f3a").await);
+    }
+
+    #[test]
+    fn each_guest_install_writes_its_own_part_file() {
+        let script = guest_install();
+        assert!(script.contains(r#"p="$f.$$.part""#) && script.contains(r#"mv -f "$p" "$f""#), "{script}");
+        assert!(!script.contains(r#""$f.part""#), "one shared .part for every process: {script}");
+    }
+
+    /// Two installs at once into one HOME, as two backends on one VM run them: both succeed,
+    /// the binary is whole and runnable, and no `.part` is left.
+    #[cfg(unix)]
+    #[test]
+    fn two_guest_installs_at_once_both_succeed() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = std::env::temp_dir().join(format!("ducky-compose-install-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let payload = home.join("payload");
+        std::fs::write(&payload, vec![b'x'; 4 << 20]).unwrap();
+        let installs: Vec<_> = (0..2)
+            .map(|_| {
+                std::process::Command::new("sh").args(["-c", &guest_install()]).env("HOME", &home).stdin(std::fs::File::open(&payload).unwrap()).spawn().unwrap()
+            })
+            .collect();
+        for mut install in installs {
+            assert!(install.wait().unwrap().success());
+        }
+        let dir = home.join(".local/share/uefn-ducky");
+        let binary = dir.join(GUEST_BINARY.rsplit('/').next().unwrap());
+        assert_eq!(std::fs::metadata(&binary).unwrap().len(), 4 << 20);
+        assert_eq!(std::fs::metadata(&binary).unwrap().permissions().mode() & 0o777, 0o755);
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".part")).collect();
+        assert!(left.is_empty(), "{left:?}");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

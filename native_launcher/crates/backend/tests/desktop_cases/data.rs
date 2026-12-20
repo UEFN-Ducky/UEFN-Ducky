@@ -970,9 +970,11 @@ impl Chat {
     fn call(&self, tool: &str, args: Value, limit: Duration) -> R<Value> {
         let msg = json!({"jsonrpc": "2.0", "id": RPC_ID.fetch_add(1, Ordering::Relaxed), "method": "tools/call", "params": {"name": tool, "arguments": args}});
         let out = rpc(self.port, Some(&self.session), None, &msg, limit).and_then(|(answer, _)| tool_answer(tool, &answer));
+        // A refusal is printed whole: its cause is often at the end (a compose error after
+        // its progress lines).
         eprintln!("data-live: {} {tool} -> {}", self.conv, match &out {
             Ok(v) => v.to_string().chars().take(400).collect::<String>(),
-            Err(e) => e.chars().take(400).collect(),
+            Err(e) => e.clone(),
         });
         out
     }
@@ -1172,8 +1174,17 @@ pub struct Live {
 /// Where an attached store appears in the target's `db`.
 const ATTACH_PATH: &str = "/mnt/attached";
 
+/// A port nothing listens on now, never one this process handed out before: the cases run side
+/// by side, and the OS gives a just-freed port out again, so two stacks got the same one.
 fn free_port() -> R<u16> {
-    std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).map_err(|e| e.to_string())
+    static GIVEN: std::sync::Mutex<std::collections::BTreeSet<u16>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    for _ in 0..64 {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).map_err(|e| e.to_string())?;
+        if GIVEN.lock().unwrap_or_else(|p| p.into_inner()).insert(port) {
+            return Ok(port);
+        }
+    }
+    Err("no loopback port this run hasn't handed out already".into())
 }
 
 fn open_sandbox(chat: &Chat) -> R<PathBuf> {
@@ -1184,21 +1195,6 @@ fn open_sandbox(chat: &Chat) -> R<PathBuf> {
 fn copy_file(from: &Path, to: &Path) -> R<()> {
     std::fs::create_dir_all(to.parent().unwrap()).map_err(|e| e.to_string())?;
     std::fs::copy(from, to).map(|_| ()).map_err(|e| format!("{}: {e}", from.display()))
-}
-
-/// The files under `dir` (to `depth`) whose name contains `needle`.
-fn files_named(dir: &Path, needle: &str, depth: usize, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for e in entries.flatten() {
-        let path = e.path();
-        if path.is_dir() {
-            if depth > 0 {
-                files_named(&path, needle, depth - 1, out);
-            }
-        } else if e.file_name().to_string_lossy().contains(needle) {
-            out.push(path);
-        }
-    }
 }
 
 /// Every string under `keys` anywhere in `v`.
@@ -1323,7 +1319,7 @@ impl Live {
         let out = http(self.backend.port, "POST", &format!("/__panel_api/{method}"), &headers, &json!({"args": args}).to_string(), UP).and_then(|(status, _, body)| panel_answer(method, status, &body));
         eprintln!("data-live: panel {method} -> {}", match &out {
             Ok(v) => v.to_string().chars().take(400).collect::<String>(),
-            Err(e) => e.chars().take(400).collect(),
+            Err(e) => e.clone(),
         });
         self.mark(out)
     }
@@ -1358,7 +1354,14 @@ impl Live {
     fn up(&self, chat: &Chat, name: &str, file: &str) -> R<()> {
         let checked = self.tool(chat, "sandbox_stack_up", json!({"file": file, "name": name}), CALL)?;
         let revision = checked["revision"].as_str().ok_or_else(|| format!("sandbox_stack_up gave no revision: {checked}"))?.to_string();
-        self.tool(chat, "sandbox_stack_up", json!({"file": file, "name": name, "revision": revision}), UP).map(|_| ())
+        let started = self.tool(chat, "sandbox_stack_up", json!({"file": file, "name": name, "revision": revision}), UP).map(|_| ());
+        if started.is_err() {
+            // A refused up can leave the containers compose already made, and they hold the
+            // stack's volume: taken down here, so the case's clean-up can remove it. The
+            // refusal is still the case's failure.
+            let _ = self.tool(chat, "sandbox_stack_down", json!({"name": name}), UP);
+        }
+        started
     }
 
     /// Brings `store`'s stack up again without its seed service.
@@ -1609,12 +1612,11 @@ impl Store for Live {
 
     fn corrupt(&mut self, backup: &str) -> R<()> {
         self.need("corrupt")?;
-        // Only this run's backend's data (its own folder, or the run's WALLS_LIVE_DATA root): the
-        // archives are where it keeps them.
-        let mut found = Vec::new();
-        files_named(&app_data(&self.root), backup, 12, &mut found);
-        let path = found.into_iter().next();
-        let path = self.mark(path.ok_or_else(|| format!("untested: corrupt: no archive named for {backup} in this run's folder")))?;
+        // Only this chat's own archive in Ducky's backups folder. On a shared data root other
+        // chats' backups sit beside it, and an id is `data-<seconds>`: two chats backed up in
+        // the same second share it, and a search by name corrupted the other case's archive.
+        let path = app_data(&self.root).join("sandbox-backups").join(&self.chat.conv).join(format!("{backup}.tar"));
+        let path = self.mark(Some(path).filter(|p| p.is_file()).ok_or_else(|| format!("untested: corrupt: no archive {backup}.tar in this chat's backups folder")))?;
         let mut bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
         let middle = bytes.len() / 2;
         let byte = bytes.get_mut(middle).ok_or_else(|| format!("{} is empty", path.display()))?;

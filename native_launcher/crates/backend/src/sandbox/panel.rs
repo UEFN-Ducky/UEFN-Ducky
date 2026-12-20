@@ -2160,10 +2160,31 @@ fn clear_rows(rows: &[Row], asking: &str, ids: &[String], seen: Option<u64>, cur
 
 use crate::sandbox::volumes::{EngineVolume, Volume, VolumeEngine, Volumes};
 
-/// The page's `generation`: changes whenever any listed volume is re-attached or changed,
-/// so a click made on an older list is refused.
+/// The page's `generation`: changes whenever any listed volume is re-attached, changed, added
+/// or removed, so a click made on an older list is refused. A digest of the listed volumes
+/// (engine name, generation, revision; in any order), never a sum: a sum went down when one
+/// volume was removed and up when another was made, so an old page's number came back and a
+/// stale confirmation deleted a store. 53 bits, so the page's JavaScript reads it exactly; an
+/// empty list is 0.
 fn volumes_generation(vols: &[Volume]) -> u64 {
-    vols.iter().fold(0u64, |sum, v| sum.wrapping_add(v.generation).wrapping_add(v.revision))
+    use sha2::{Digest, Sha256};
+    if vols.is_empty() {
+        return 0;
+    }
+    let mut rows: Vec<(&str, u64, u64)> = vols.iter().map(|v| (v.engine.as_str(), v.generation, v.revision)).collect();
+    rows.sort_unstable();
+    let mut hash = Sha256::new();
+    for (engine, generation, revision) in rows {
+        hash.update(engine.as_bytes());
+        hash.update([0]);
+        hash.update(generation.to_le_bytes());
+        hash.update(revision.to_le_bytes());
+    }
+    let digest = hash.finalize();
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&digest[..8]);
+    // Never 0: that is the empty page's number.
+    (u64::from_le_bytes(first) & ((1u64 << 53) - 1)).max(1)
 }
 
 fn listed(store: &Volumes, chats: &[String]) -> Vec<Volume> {
@@ -5474,6 +5495,28 @@ mod tests {
             assert_eq!(out["code"], "forbidden", "{name}: {out}");
         }
         assert!(!RAN.load(std::sync::atomic::Ordering::SeqCst), "no handler ran for a remote caller");
+    }
+
+    #[test]
+    fn an_old_pages_generation_never_comes_back() {
+        let (store, _) = two_chats();
+        let page = listed(&store, &store.chats());
+        let old = volumes_generation(&page);
+        assert!(old > 0 && old < 1 << 53, "{old}: a number the page's JavaScript reads exactly");
+        assert_eq!(volumes_generation(&[]), 0);
+        // One volume removed and another made with the same numbers: a sum came back to the
+        // old page's number, so its stale confirmation was taken as current.
+        let mut now = page.clone();
+        now[0].engine = format!("{}-new", now[0].engine);
+        assert_eq!(now.iter().map(|v| v.generation + v.revision).sum::<u64>(), page.iter().map(|v| v.generation + v.revision).sum::<u64>());
+        assert_ne!(volumes_generation(&now), old);
+        // Numbers moved between two volumes: also a change.
+        let mut moved = page.clone();
+        if moved.len() > 1 {
+            moved[0].generation += 1;
+            moved[1].generation -= 1;
+            assert_ne!(volumes_generation(&moved), old);
+        }
     }
 
     #[test]

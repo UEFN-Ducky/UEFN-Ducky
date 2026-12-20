@@ -214,6 +214,14 @@ fn private_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// A restore's own read-back file beside `archive`: one name per call (process and count), so
+/// two restores of one backup at once never remove each other's (with one name per backup,
+/// one's clean-up removed the file the other was about to read: os error 2).
+fn readback_temp(dir: &Path, archive: &str) -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    dir.join(format!("{archive}.{}-{}.readback.partial", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)))
+}
+
 fn private_new(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -430,7 +438,7 @@ fn fill_and_check(io: &dyn VolumeIo, backup: &Backup, new_engine: &str, limits: 
     // ponytail: read-back goes through a temp file next to the archive (needs the volume's
     // size free again); stream it through a pipe if that space matters.
     let dir = backup.archive.parent().unwrap_or(Path::new("."));
-    let temp = dir.join(format!("{}.readback.partial", backup.manifest.archive));
+    let temp = readback_temp(dir, &backup.manifest.archive);
     let _cleanup = Cleanup(vec![temp.clone()]);
     let _ = fs::remove_file(&temp);
     let mut sink = Sink { file: private_new(&temp).map_err(|e| explain("cannot create the read-back file", e))?, hasher: Sha256::new(), bytes: 0, limit: limits.max_archive_bytes, progress: &mut |_: u64| {}, cancel };
@@ -853,6 +861,18 @@ fn scan(input: &mut dyn Read, limits: &Limits) -> Result<Vec<Entry>, String> {
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn two_restores_of_one_backup_read_back_through_their_own_files() {
+        let dir = Path::new("C:/d/sandbox-backups/chat-1");
+        let (a, b) = (readback_temp(dir, "data-1797789880.tar"), readback_temp(dir, "data-1797789880.tar"));
+        assert_ne!(a, b, "one name for both: one's clean-up removes the other's read-back");
+        for temp in [&a, &b] {
+            assert_eq!(temp.parent(), Some(dir), "beside the archive");
+            let name = temp.file_name().unwrap().to_string_lossy();
+            assert!(name.starts_with("data-1797789880.tar.") && name.ends_with(".readback.partial"), "{name}");
+        }
+    }
 
     // --- a tiny tar writer ------------------------------------------------------------
 
