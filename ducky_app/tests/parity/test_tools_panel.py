@@ -161,6 +161,14 @@ def test_update_plan(project, rust_store, args) -> None:
     _both(rust_store, project, "ducky_update_plan", args)
 
 
+def _seed_templates() -> None:
+    """The two built-in templates, as listing seeds them: Rust finds a template by id or title
+    through its list (e085b590c), which seeds; Python's lookup by id alone doesn't."""
+    from backend.agent.coding_agents import plans
+
+    plans.list_templates()
+
+
 @pytest.mark.parametrize("name,args", [
     ("ducky_list_plan_templates", {}),
     ("ducky_get_plan_template", {"template_id": "verify-loop"}),
@@ -171,11 +179,14 @@ def test_update_plan(project, rust_store, args) -> None:
     ("ducky_update_plan_template", {"template_id": "nope", "title": "x"}),
 ])
 def test_plan_templates(project, rust_store, name, args) -> None:
+    _seed_templates()
+    _both(rust_store, project, name, args, chat=False)
     _both(rust_store, project, name, args, chat=False)
 
 
 @pytest.mark.parametrize("args", [{"template_id": "verify-loop"}, {"template_id": "nope"}])
 def test_instantiate_plan_template(project, rust_store, args) -> None:
+    _seed_templates()
     _both(rust_store, project, "ducky_instantiate_plan_template", args)
 
 

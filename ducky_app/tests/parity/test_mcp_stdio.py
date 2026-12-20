@@ -108,6 +108,10 @@ def both(tmp_path, monkeypatch):
     backend.close()
 
 
+# Agent tools only Rust runs (e085b590c): no Python registration to compare with.
+RUST_ONLY = {"ducky_delete_plan", "ducky_delete_plan_template", "ducky_group_remove_member", "ducky_move_plan"}
+
+
 def _text(result: dict[str, Any]) -> str:
     return "".join(block.get("text", "") for block in result.get("content", []))
 
@@ -129,7 +133,8 @@ def test_list_and_calls_match_python(both) -> None:
     assert len(py_rows) > 200
     assert not LEFT_OUT_TOOLS & set(rust_rows), "a tool this version leaves out is offered"
     py_rows = {name: row for name, row in py_rows.items() if name not in LEFT_OUT_TOOLS}
-    assert sorted(rust_rows) == sorted(py_rows)
+    assert sorted(set(rust_rows) - RUST_ONLY) == sorted(py_rows)
+    assert RUST_ONLY <= set(rust_rows)
     for name, row in py_rows.items():
         assert rust_rows[name]["inputSchema"] == row["inputSchema"], name
 
