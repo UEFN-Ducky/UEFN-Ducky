@@ -5,6 +5,10 @@
 # Sandbox walls (walls-plan, walls, walls-summary) run only when a run picks them
 # (`walls`: light | heavy | vm | all, `only`: some of those rows alone) for one pinned
 # `commit`: the final test phase. A PR and a default manual run leave `walls` at none.
+# `cases`: libtest name filters each picked row runs in place of its own, with the row's same
+# set-up (one failing case in minutes, not a whole row), e.g.
+#   gh workflow run linux-tests.yml -f walls=all -f commit=<sha> -f only=vm-projects-24.04 \
+#     -f cases=service::project_live_cancelled_update_keeps_last_good
 #
 # Required host versions per case (each result file records what the runner really had):
 #   walls-interface   any Linux
@@ -37,6 +41,10 @@ on:
         description: "Space-separated rows to run alone, like vm-files-22.04 vm-data-24.04 (empty = every row of walls)"
         type: string
         default: ""
+      cases:
+        description: "Space-separated test filters each picked row runs in place of its own, like tools::review_a_stack_keeps_the_vm_up (empty = the row's own)"
+        type: string
+        default: ""
   workflow_call:
     inputs:
       walls:
@@ -46,6 +54,9 @@ on:
         type: string
         default: ""
       only:
+        type: string
+        default: ""
+      cases:
         type: string
         default: ""
 
@@ -226,6 +237,7 @@ jobs:
           SELECT: ${{ inputs.walls }}
           COMMIT: ${{ inputs.commit }}
           ONLY: ${{ inputs.only }}
+          CASE_FILTERS: ${{ inputs.cases }}
         run: |
           import json, os, re, subprocess
           from pathlib import Path
@@ -401,6 +413,15 @@ jobs:
               outside = [i for i in only if i not in {c['case'] for c in chosen}]
               assert not outside, f"only names rows walls={select} doesn't run: {' '.join(outside)}"
               chosen = [c for c in chosen if c["case"] in only]
+          # `cases`: each picked row runs these filters in place of its own, with its same set-up
+          # (runner, needs, KVM probe, VM build and set-up, Secret Service, data folder, limits).
+          # Sandbox check is the row's whole-PC check, not a case: a short run skips it, so it ends
+          # when the cases end. A filter that lists no test in a row's target fails that row.
+          case_filters = os.environ.get("CASE_FILTERS", "").split()
+          if case_filters:
+              for c in chosen:
+                  c["filters"] = " ".join(case_filters)
+                  c["sandbox_check"] = False
           why = f"not selected (only={' '.join(only)})" if only else f"not selected (walls={select})"
           skipped = {c["case"]: why for c in CASES if c not in chosen and c["case"] not in DISABLED}
 
@@ -422,6 +443,8 @@ jobs:
 
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
               out.write(f"walls={select} at `{commit}`: {', '.join(c['case'] for c in chosen)}\n")
+              if case_filters:
+                  out.write(f"- cases (in place of each row's own filters): `{' '.join(case_filters)}`\n")
               for name, why in DISABLED.items():
                   out.write(f"- disabled `{name}`: {why}\n")
               for name, what in skipped.items():

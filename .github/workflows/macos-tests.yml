@@ -31,6 +31,10 @@ on:
         description: "Space-separated job ids to run alone (empty = every job of walls)"
         type: string
         default: ""
+      cases:
+        description: "Space-separated test filters each picked job runs in place of its own (empty = the job's own)"
+        type: string
+        default: ""
       vm_runner:
         description: "macos-15-intel or macos-15-large"
         type: string
@@ -52,6 +56,10 @@ on:
         default: ""
       only:
         description: "Space-separated job ids to run alone, like vm-x64-files vm-x64-projects (empty = every job of walls)"
+        type: string
+        default: ""
+      cases:
+        description: "Space-separated test filters each picked job runs in place of its own, like tools::review_a_stack_keeps_the_vm_up (empty = the job's own)"
         type: string
         default: ""
       vm_runner:
@@ -204,6 +212,7 @@ jobs:
           SHA: ${{ inputs.candidate_sha }}
           VM_RUNNER: ${{ inputs.vm_runner }}
           ONLY: ${{ inputs.only }}
+          CASES: ${{ inputs.cases }}
         run: |
           import json, os, re, subprocess, sys
 
@@ -299,6 +308,21 @@ jobs:
               if outside:
                   errors.append(f"only names jobs walls={walls} doesn't run: {' '.join(outside)}")
               chosen = [e for e in chosen if e["id"] in only]
+          # `cases`: each picked job runs these filters in place of its own, with its same set-up
+          # (runner, build, VM switch and set-up, data folder). A VM job's filters go to each
+          # target it has (walls_live, desktop_cases): a filter passes where it lists tests and
+          # fails if it lists none in any. A lib job runs them as backend unit filters.
+          # sandbox-check --full is the job's whole-PC check, not a case: a short run skips it.
+          cases = os.environ.get("CASES", "").split()
+          for e in ALL:
+              e["cases"] = False
+          if cases:
+              for e in chosen:
+                  e["sets"] = " ".join(cases) if e["sets"] else ""
+                  e["desktop"] = " ".join(cases) if e["desktop"] else ""
+                  e["lib"] = " ".join(f"backend={w}" for w in cases) if e["lib"] else ""
+                  e["sandbox_check"] = False
+                  e["cases"] = True
           if not chosen:
               errors.append("the selection picks no job")
           why = f"not selected (only={' '.join(only)})" if only else f"not selected (walls={walls})"
@@ -309,7 +333,7 @@ jobs:
                       for e in ALL if e not in chosen]
           os.makedirs("walls-results", exist_ok=True)
           with open("walls-results/selection.json", "w", encoding="utf-8") as f:
-              json.dump({"schema": "ducky.ci-result/1", "walls": walls, "sha": sha, "only": only,
+              json.dump({"schema": "ducky.ci-result/1", "walls": walls, "sha": sha, "only": only, "cases": cases,
                          "chosen": [e["id"] for e in chosen], "disabled": disabled}, f, indent=2)
           for err in errors:
               print(f"::error::{err}")
@@ -468,6 +492,7 @@ jobs:
           # report_level writes its one JSON object here; the result row keeps it.
           LEVEL_FILE: ${{ github.workspace }}/walls-results/level.json
           MODE: ${{ matrix.mode }}
+          CASES_MODE: ${{ matrix.cases }}
         run: |
           # VM jobs: every VM case uses the data folder VM set-up used (the product's own,
           # app_data_dir), as Windows' vm-fallback jobs do; without it each case looked in a
@@ -489,6 +514,11 @@ jobs:
             passed=$(grep -E '^test result:' "$log" | grep -Eo '[0-9]+ passed' | awk '{s+=$1} END {print s+0}')
             failed=$(grep -E '^test result:' "$log" | grep -Eo '[0-9]+ failed' | awk '{s+=$1} END {print s+0}')
             skipped=$(grep -cE '^(SKIP|skip)[: ]' "$log" || true)
+            # cases in a job with both targets: a filter whose tests are in the other target lists
+            # none here; the check after the loops fails one that listed tests in neither.
+            if [ "$CASES_MODE" = true ] && [ "$matched" -eq 0 ] && [ -n "$SETS" ] && [ -n "$DESKTOP" ]; then
+              echo "$2: no test in $1 (cases)"; return 0
+            fi
             outcome=pass; cause=""
             if [ "$matched" -eq 0 ]; then outcome=fail; cause="filter matched no test"
             elif [ "$code" -ne 0 ]; then outcome=fail; cause="cargo test exited $code"
@@ -514,6 +544,13 @@ jobs:
             c="${p%%=*}"; f="${p#*=}"
             if [ -n "$f" ]; then run_set "$c-lib" "$f" -p "$c" --lib -- "$f"; else run_set "$c-lib" all -p "$c" --lib; fi
           done
+          if [ "$CASES_MODE" = true ]; then
+            for f in $(printf '%s\n' $SETS $DESKTOP | sort -u); do
+              grep -qF "\"name\":\"$f\"" "$RESULTS/sets.jsonl" && continue
+              bad=1; echo "::error::cases $f: filter matched no test in $JOB_ID"
+              printf '{"target":"cases","name":"%s","outcome":"fail","tests_matched":0,"passed":0,"failed":0,"skipped":0,"cause":"filter matched no test"}\n' "$f" >> "$RESULTS/sets.jsonl"
+            done
+          fi
           exit $bad
 
       # Runs whenever the build succeeded, also after a failed test set; its exit is recorded.
@@ -591,6 +628,7 @@ jobs:
           REQUIRED: ${{ matrix.required }}
           CLEANUP: ${{ steps.clean.outcome }}
           SANDBOX_CHECK: ${{ matrix.sandbox_check }}
+          CASES_MODE: ${{ matrix.cases }}
           VM_SETUP: ${{ steps.vm_setup.outcome }}
           VM_SETUP_REASON: ${{ steps.vm_setup.outputs.reason }}
           CAP_OK: ${{ steps.cap.outputs.ok }}
@@ -624,6 +662,11 @@ jobs:
           if env["SANDBOX_CHECK"] == "true":
               expected.append(("sandbox-check", "full"))
           done = {(r["target"], r["name"]) for r in ran}
+          if env.get("CASES_MODE") == "true" and env["SETS"] and env["DESKTOP"]:
+              # cases in both targets: each filter is expected once, in whichever target listed it.
+              names = {r["name"] for r in ran}
+              expected = [(t, n) for t, n in expected if t not in ("walls_live", "desktop_cases")] + \
+                         [("cases", n) for n in dict.fromkeys(env["SETS"].split() + env["DESKTOP"].split()) if n not in names]
           reason = None
           if env.get("CAP_OK") == "false":
               outcome, cause = "unsupported", env["LIMITATION"]

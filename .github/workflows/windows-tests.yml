@@ -5,6 +5,10 @@
 #   gh workflow run windows-tests.yml -f suite=walls -f commit=<40-char sha> [-f wsl=true]
 # suite=cluster runs only the Kubernetes cluster cases (cluster-x64, WSL updated first):
 #   gh workflow run windows-tests.yml -f suite=cluster -f commit=<40-char sha>
+# One failing case on its own (minutes, not a whole round): `only` picks rows, `cases` puts
+# libtest name filters in place of each picked row's own, with the row's same set-up:
+#   gh workflow run windows-tests.yml -f suite=walls -f commit=<sha> -f wsl=true \
+#     -f only=vm-fallback-x64 -f cases=tools::review_a_stack_keeps_the_vm_up
 # The release calls the same jobs:
 #   uses: ./.github/workflows/windows-tests.yml
 #   with: { suite: walls, commit: <sha>, wsl: true }
@@ -32,6 +36,16 @@ on:
         required: false
         default: false
         type: boolean
+      only:
+        description: "walls: space-separated rows to run alone, like fixtures-x64 vm-fallback-x64 (empty = every row)"
+        required: false
+        default: ""
+        type: string
+      cases:
+        description: "walls: space-separated test filters each picked row runs in place of its own, like tools::review_a_stack_keeps_the_vm_up (empty = the row's own)"
+        required: false
+        default: ""
+        type: string
   workflow_call:
     inputs:
       suite:
@@ -49,6 +63,16 @@ on:
         required: false
         default: false
         type: boolean
+      only:
+        description: "walls: space-separated rows to run alone (empty = every row)"
+        required: false
+        default: ""
+        type: string
+      cases:
+        description: "walls: space-separated test filters each picked row runs in place of its own (empty = the row's own)"
+        required: false
+        default: ""
+        type: string
 
 # An app run replaces the older app run on the same ref. A walls run is grouped by its own
 # run id (a call's run id is the caller's): a release never cancels or is cancelled by another run.
@@ -345,17 +369,46 @@ jobs:
         env:
           WSL: ${{ inputs.wsl }}
           SUITE: ${{ inputs.suite }}
+          ONLY: ${{ inputs.only }}
+          CASES: ${{ inputs.cases }}
         run: |
           import json
           import os
+          import sys
 
           def picked(c):
               if os.environ["SUITE"] == "cluster":
                   return c["case"].startswith("cluster-")
               return c["cap"] != "wsl" or os.environ["WSL"] == "true"
 
-          planned = [c for c in json.loads(os.environ["WALLS_MATRIX"]) if picked(c)]
-          print("\n".join(c["case"] for c in planned))
+          rows = json.loads(os.environ["WALLS_MATRIX"])
+          planned = [c for c in rows if picked(c)]
+          only, cases = os.environ.get("ONLY", "").split(), os.environ.get("CASES", "").split()
+          errors = []
+          # `only`: just these rows of the suite (a rerun of the red ones). The summary shows the
+          # others as not selected, never as passed.
+          if only:
+              unknown = [i for i in only if i not in {c["case"] for c in rows}]
+              outside = [i for i in only if i not in unknown and i not in {c["case"] for c in planned}]
+              if unknown:
+                  errors.append(f"only names no row: {' '.join(unknown)} (rows: {' '.join(c['case'] for c in rows)})")
+              if outside:
+                  errors.append(f"only names rows this suite/wsl doesn't run: {' '.join(outside)}")
+              planned = [c for c in planned if c["case"] in only]
+          # `cases`: each picked row runs these filters in place of its own, with its same set-up
+          # (runner, WSL, VM build and set-up, data folder). Sandbox check is the row's own whole-PC
+          # check, not a case: a short run skips it, so it ends when the cases end.
+          if cases:
+              for c in planned:
+                  c["filter"] = " ".join(cases)
+                  c["sandbox_check"] = False
+          if not planned:
+              errors.append("the plan picks no row")
+          for e in errors:
+              print(f"::error::{e}")
+          if errors:
+              sys.exit(1)
+          print("\n".join(f"{c['case']}: {c['filter']}" for c in planned))
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               fh.write(f"cases={json.dumps(planned)}\n")
       # The filter words the harness accepts, read from the candidate (walls_live.rs CI_WORDS,
@@ -413,7 +466,10 @@ jobs:
           need("github.run_id" in str(wf.get("concurrency", {}).get("group", "")), "windows-tests: a walls run's concurrency group holds the run id")
           # A call and a dispatch take the same inputs with the same defaults...
           ins = {k: (on.get(k) or {}).get("inputs", {}) for k in ("workflow_dispatch", "workflow_call")}
-          need(set(ins["workflow_dispatch"]) == set(ins["workflow_call"]) == {"suite", "commit", "wsl"}, "windows-tests: call and dispatch take suite, commit, wsl")
+          need(set(ins["workflow_dispatch"]) == set(ins["workflow_call"]) == {"suite", "commit", "wsl", "only", "cases"}, "windows-tests: call and dispatch take suite, commit, wsl, only, cases")
+          # A release call passes neither: empty is every row with its own filters.
+          for key in ("only", "cases"):
+              need(ins["workflow_call"].get(key, {}).get("default") == "", f"input {key}: empty by default (a release runs every row whole)")
           for key in ins["workflow_call"]:
               d, c = ins["workflow_dispatch"].get(key, {}), ins["workflow_call"][key]
               need(d.get("default") == c.get("default"), f"input {key}: same default for call and dispatch")
@@ -425,7 +481,9 @@ jobs:
                                        for n, j in jobs.items() if n.startswith("walls-")})
           need("github.event_name" not in walls_text, "walls jobs: never depend on how they were started")
           plan = next((s for s in jobs.get("walls-preflight", {}).get("steps", []) if s.get("name") == "Plan cases"), {})
-          need(plan.get("env", {}) == {"WSL": OPEN + " inputs.wsl }}", "SUITE": OPEN + " inputs.suite }}"}, "Plan cases: reads only the wsl and suite inputs")
+          need(plan.get("env", {}) == {"WSL": OPEN + " inputs.wsl }}", "SUITE": OPEN + " inputs.suite }}",
+                                       "ONLY": OPEN + " inputs.only }}", "CASES": OPEN + " inputs.cases }}"},
+               "Plan cases: reads only the wsl, suite, only and cases inputs")
           need(ins["workflow_dispatch"]["suite"].get("options") == ["app", "walls", "cluster"], "windows-tests: suite is app, walls or cluster")
           for wsl in (False, True):
               planned = [c["case"] for c in cases if c["cap"] != "wsl" or wsl]
@@ -1007,6 +1065,7 @@ jobs:
           WSL: ${{ inputs.wsl }}
           SUITE: ${{ inputs.suite }}
           COMMIT: ${{ needs.walls-preflight.outputs.commit }}
+          PLANNED: ${{ needs.walls-preflight.outputs.cases }}
         run: |
           import json
           import os
@@ -1015,7 +1074,11 @@ jobs:
 
           wsl = os.environ["WSL"] == "true"
           cluster_only = os.environ["SUITE"] == "cluster"
+          # The preflight's plan: the rows `only` kept, each with the filters it really ran.
+          planned = {c["case"]: c for c in json.loads(os.environ.get("PLANNED") or "[]")}
           rows, bad = [], []
+          if not planned:
+              bad.append("preflight (planned no row)")
           for case in json.loads(os.environ["WALLS_MATRIX"]):
               name = case["case"]
               if cluster_only and not name.startswith("cluster-"):
@@ -1024,6 +1087,10 @@ jobs:
               if not cluster_only and case["cap"] == "wsl" and not wsl:
                   rows.append((name, "disabled", "wsl input off", 0))
                   continue
+              if planned and name not in planned:
+                  rows.append((name, "disabled", "not selected (only)", 0))
+                  continue
+              case = planned.get(name, case)
               f = Path("results") / f"walls-{name}" / "result.json"
               if not f.is_file():
                   rows.append((name, "missing", "no result (job skipped, cancelled or crashed)", 0))
