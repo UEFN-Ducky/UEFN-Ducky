@@ -642,6 +642,8 @@ impl Jobs {
             *slot.answer.lock().unwrap_or_else(|p| p.into_inner()) = Some(out.clone());
             slot.done.notify_all();
             self.slots.lock().unwrap_or_else(|p| p.into_inner()).finished(op, &out);
+            // The job's blocking thread, no lock held: free pages go back to the OS (Linux).
+            crate::cli::release_freed_memory();
             return out;
         }
         let mut answer = slot.answer.lock().unwrap_or_else(|p| p.into_inner());

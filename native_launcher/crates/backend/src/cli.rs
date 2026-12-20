@@ -762,6 +762,42 @@ fn few_malloc_arenas() {
     }
 }
 
+/// The last trim, in milliseconds since the first call (0 = never).
+static LAST_TRIM_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const TRIM_EVERY_MS: u64 = 1000;
+
+/// Whether a trim at `now_ms` may run: one per [`TRIM_EVERY_MS`], whoever asks first.
+fn trim_due(last: &std::sync::atomic::AtomicU64, now_ms: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let before = last.load(Relaxed);
+    if before != 0 && now_ms.saturating_sub(before) < TRIM_EVERY_MS {
+        return false;
+    }
+    last.compare_exchange(before, now_ms, Relaxed, Relaxed).is_ok()
+}
+
+/// glibc keeps what the backend frees at the top of its heaps and inside them: resident
+/// memory then only grows (the Linux restart soak: ~16 KiB per sandbox run with a flat live
+/// heap). `malloc_trim` hands those free pages back. Called when a sandbox job ends, on that
+/// job's own blocking thread, at most once a second. Gives whether it trimmed; a no-op off
+/// Linux with glibc, whose allocators give pages back on their own.
+pub fn release_freed_memory() -> bool {
+    static START: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+    if cfg!(not(all(target_os = "linux", target_env = "gnu"))) {
+        return false;
+    }
+    let now_ms = u64::try_from(START.elapsed().as_millis()).unwrap_or(u64::MAX).saturating_add(1);
+    if !trim_due(&LAST_TRIM_MS, now_ms) {
+        return false;
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim only walks the allocator's own free lists; any thread may call it.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+    true
+}
+
 /// Run the backend with `args` (argv without the program, and without `--backend`).
 pub fn run(args: Vec<String>) -> ExitCode {
     few_malloc_arenas();
@@ -874,6 +910,27 @@ async fn serve(port: u16) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn freed_memory_is_trimmed_at_most_once_a_second() {
+        let last = std::sync::atomic::AtomicU64::new(0);
+        assert!(trim_due(&last, 5));
+        assert!(!trim_due(&last, 500));
+        assert!(!trim_due(&last, 1004));
+        assert!(trim_due(&last, 1005));
+        assert!(!trim_due(&last, 1006));
+        assert!(trim_due(&last, 9000));
+    }
+
+    #[test]
+    fn trimming_runs_only_on_linux_glibc_and_never_twice_in_a_row() {
+        let (first, second) = (release_freed_memory(), release_freed_memory());
+        if cfg!(all(target_os = "linux", target_env = "gnu")) {
+            assert!(!(first && second), "two trims within a second");
+        } else {
+            assert!(!first && !second, "trimmed off Linux glibc");
+        }
+    }
 
     #[test]
     fn the_port_is_read_wherever_it_stands() {
