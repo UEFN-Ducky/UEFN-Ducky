@@ -454,6 +454,52 @@ fn soak_idle_exit_is_read_every_few_seconds_near_the_idle_time() {
     assert!(idle_check(&day(vec![(t(680), Ev::VmExit)]), grace).unwrap_err().contains("deadline"));
 }
 
+/// When the reads of an idle window first see the VM gone: reads from `first` on, `every`
+/// apart, each pausing as `pause(since_stop, vm_up)` says; the VM goes at `exit`.
+fn exit_seen(first: Duration, every: Duration, exit: Duration, pause: impl Fn(Duration, bool) -> Duration) -> Duration {
+    let mut at = first;
+    loop {
+        if at >= exit {
+            return at;
+        }
+        // The sample, then its pauses until the next one, as `ducky_idle` reads them.
+        let next = at + every;
+        while at < next {
+            at += pause(at, at < exit).min(next - at);
+            if at >= exit {
+                return at;
+            }
+        }
+    }
+}
+
+/// walls vm-soak-idle-22.04, job 156240046153: last stop 14:03:30.59, `ducky_health` read every
+/// 61.12 s (14:22:03.24, 14:23:04.36, …), so the reads after it land at 623.7 s and 684.8 s.
+/// An exit anywhere between was timed at 684.8 s: over the 660 s limit however early it was.
+#[test]
+fn soak_idle_the_github_timeline_times_an_exit_at_684_8_s_once_a_minute_and_within_seconds_now() {
+    let every = Duration::from_millis(61_120);
+    let last_read = Duration::from_millis(1_173_770); // 14:23:04.36 after 14:03:30.59
+    let first = last_read - every * 19;
+    assert!((first + every * 11).as_secs_f64() - 684.8 < 0.05, "the log's read at 684.8 s");
+    let grace = t(600);
+    // The case before 9b42c72b6: a read a minute, whatever the VM does.
+    let once_a_minute = |_: Duration, _: bool| every;
+    // The case now: every few seconds near the idle time while the VM still runs.
+    let near_exit = |since: Duration, up: bool| exit_watch_pause(since, up, grace, every);
+    let judged = |seen: Duration| idle_check(&[(t(0), Ev::Start("a".into())), (t(0), Ev::Stop("a".into())), (seen, Ev::VmExit)], grace);
+    for exit in [t(625), t(640), t(655)] {
+        let before = exit_seen(first, every, exit, once_a_minute);
+        assert!((before.as_secs_f64() - 684.8).abs() < 0.05, "{exit:?} was timed at {before:?}");
+        assert!(judged(before).unwrap_err().contains("deadline 660s"), "red: an exit at {exit:?} judged late");
+        let now = exit_seen(first, every, exit, near_exit);
+        assert!(now - exit <= EXIT_LOOK, "{exit:?} is now timed at {now:?}");
+        assert!(judged(now).is_ok(), "green: an exit at {exit:?} judged at {now:?}");
+    }
+    // A VM really later than the limit is still refused.
+    assert!(judged(exit_seen(first, every, t(670), near_exit)).is_err());
+}
+
 #[test]
 fn soak_idle_late_or_missing_exit_is_refused() {
     let grace = t(300);
