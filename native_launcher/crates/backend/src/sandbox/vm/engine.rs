@@ -1595,8 +1595,9 @@ impl VmEngine {
                 MachineState::Stopped => Job::Starting,
             };
             // Who starts a machine that was down, for a start nobody expected (a soak's idle
-            // window). On stderr: the backend installs no `tracing` subscriber.
-            if state != MachineState::Ready {
+            // window). On stderr: the backend installs no `tracing` subscriber. Never in unit
+            // tests: resolving a backtrace takes longer than their idle-timer margins.
+            if state != MachineState::Ready && !cfg!(test) {
                 eprintln!("sandbox_vm: pid {} the VM is brought up ({job:?} from {state:?}) by:\n{}", std::process::id(), std::backtrace::Backtrace::force_capture());
             }
             w.job = Some(job);
@@ -1781,7 +1782,13 @@ impl Health for VmEngine {
         self.machine_state().engine_state()
     }
 }
-impl Commands for VmEngine {}
+impl Commands for VmEngine {
+    // The port's hold is the idle hold: on an `Arc<VmEngine>` with `Commands` in scope,
+    // `engine.hold()` picks this method over the inherent one, and the default held nothing.
+    fn hold(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        Some(Box::new(self.idle.hold()))
+    }
+}
 impl Storage for VmEngine {}
 impl Capacity for VmEngine {}
 impl Services for VmEngine {}
@@ -2989,6 +2996,15 @@ pub(crate) mod tests {
         assert_eq!(fake.starts.load(Ordering::SeqCst), 0, "reading the state starts nothing");
         assert_eq!(e.ensure_ready(), Ok(()));
         assert_eq!((fake.set_up.load(Ordering::SeqCst), fake.starts.load(Ordering::SeqCst)), (0, 1));
+    }
+
+    #[test]
+    fn a_hold_through_the_engine_port_keeps_the_machine_up() {
+        let (e, _fake) = engine(Duration::ZERO, Duration::from_secs(10));
+        let held = Commands::hold(&e);
+        assert_eq!(e.idle.holds(), 1, "Arc<VmEngine>'s port hold is a real idle hold");
+        drop(held);
+        assert_eq!(e.idle.holds(), 0);
     }
 
     #[test]

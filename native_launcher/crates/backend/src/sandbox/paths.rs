@@ -16,6 +16,12 @@ static CONV_ID: LazyLock<Regex> = LazyLock::new(|| super::policy::small_regex(r"
 pub const SUBDIRS: [&str; 7] = ["work", "downloads", "logs", "home", "appdata/Local", "appdata/Roaming", "temp"];
 /// Unused this long (no file touched) and the sandbox is removed by `stale`.
 pub const PRUNE_AFTER_S: f64 = 14.0 * 24.0 * 3600.0;
+/// A sandbox whose chat this store has no row for is removed by `stale` only once it is also
+/// unused this long. Several Ducky processes can share one sandboxes folder with chat stores
+/// of their own (the live tests' backends, one per case): each one's first prune cleared the
+/// others' sandboxes in use, boxes, stacks and folders (`statfs /ducky/data/<sandbox>/…: no
+/// such file`). Deleting a chat removes its sandbox itself; this is only the backstop.
+pub const ORPHAN_AFTER_S: f64 = 3600.0;
 pub const SIZE_WARN_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 const TOUCH: &str = ".last_used";
 pub const NO_CHAT: &str = "A sandbox belongs to a chat, and no chat is open for this call.";
@@ -614,7 +620,8 @@ pub fn remove_tree(path: &Path) -> Vec<String> {
     failed
 }
 
-/// Chats whose sandbox is unused for `PRUNE_AFTER_S`, or whose chat was deleted. Leftover old
+/// Chats whose sandbox is unused for `PRUNE_AFTER_S`, or whose chat was deleted and whose
+/// sandbox is unused for [`ORPHAN_AFTER_S`]. Leftover old
 /// folders (Windows, the chat has a new one) are deleted here, in place: clearing them by chat
 /// id would take the chat's live sandbox.
 pub fn stale(now_s: f64, chat_exists: Option<&dyn Fn(&str) -> bool>) -> Vec<String> {
@@ -629,8 +636,9 @@ fn stale_in(roots: &[PathBuf], now_s: f64, chat_exists: Option<&dyn Fn(&str) -> 
             continue;
         }
         let id = row["conv_id"].as_str().unwrap_or_default().to_string();
-        let unused = now_s - row["last_used"].as_f64().unwrap_or_default() > PRUNE_AFTER_S;
-        if (chat_exists.is_some_and(|exists| !exists(&id)) || unused) && !out.contains(&id) {
+        let idle = now_s - row["last_used"].as_f64().unwrap_or_default();
+        let orphan = idle > ORPHAN_AFTER_S && chat_exists.is_some_and(|exists| !exists(&id));
+        if (orphan || idle > PRUNE_AFTER_S) && !out.contains(&id) {
             out.push(id);
         }
     }
@@ -1183,6 +1191,24 @@ pub(super) mod tests {
         assert!(remove_tree(&here).is_empty());
         assert!(!roots[1].join("c7").exists());
         assert!(!roots[0].join("c7").exists(), "nothing is made in the new root");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Another process's chat (unknown to this store) whose sandbox is in use stays; once it
+    /// is unused past the grace, or its delete was left half done, the prune takes it.
+    #[test]
+    fn a_sandbox_in_use_whose_chat_this_store_lacks_is_kept() {
+        let base = temp_base("orphan-grace");
+        let roots = [base.join("new"), base.join("old")];
+        sandbox_at(&roots[0].join("busy"), now() - 5.0);
+        sandbox_at(&roots[0].join("quiet"), now() - ORPHAN_AFTER_S - 60.0);
+        sandbox_at(&roots[0].join("mine"), now() - ORPHAN_AFTER_S - 60.0);
+        let known = |id: &str| id == "mine";
+        assert_eq!(stale_in(&roots, now(), Some(&known)), ["quiet"], "in use or known: kept");
+        mark_gone(&roots[0].join("busy"));
+        let mut got = stale_in(&roots, now(), Some(&known));
+        got.sort();
+        assert_eq!(got, ["busy", "quiet"], "a half-deleted one goes on the next round");
         let _ = std::fs::remove_dir_all(&base);
     }
 

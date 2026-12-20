@@ -1583,8 +1583,9 @@ async fn deleted_chats(api: &Arc<Api>) -> Vec<String> {
     gone
 }
 
-/// At most once an hour: sandboxes unused for two weeks, or whose chat was deleted (none
-/// with a running program, none that launched an app).
+/// At most once an hour: sandboxes unused for two weeks, or whose chat this store has no row
+/// for and unused for an hour (`paths::ORPHAN_AFTER_S`: another process's chat in use is
+/// never one), none with a running program, none that launched an app.
 async fn prune_now_and_then(api: &Arc<Api>) {
     {
         let mut last = locked(&LAST_PRUNE);
