@@ -21,9 +21,10 @@
 //! - `WALLS_LIVE_DATA`: a folder holding a prepared `UEFN-Ducky` data folder (S9.3's), used
 //!   as the backend's app data so Podman and its machine are set up once. Its owner removes
 //!   it; the cases clear only their own chats' sandboxes in it.
-//! - `WALLS_LIVE_PODMAN`: the Podman the cases use to look at the engine (default: the one
-//!   Ducky installed in the data folder, then `podman` on PATH). Without one the engine-side
-//!   halves print that they did not run; the product-side assertions still run.
+//! - `WALLS_LIVE_PODMAN`: the Podman the cases use to look at the engine (default: on Linux
+//!   and macOS the Podman inside Ducky's Lima VM, as the product calls it; else the one Ducky
+//!   installed in the data folder, then `podman` on PATH). Without one the engine-side halves
+//!   print that they did not run; the product-side assertions still run.
 //! - `WALLS_LIVE_NO_CLUSTER=<reason>`: S1.5 said no cluster here; the cluster set skips.
 //! - `WALLS_LIVE_HELM_CHART`: a mirror of the podinfo chart for offline runners.
 //!
@@ -727,9 +728,13 @@ impl Fixture {
     /// Podman pointed at this fixture's engine, to look without the product's help.
     pub fn podman(&self) -> Option<Podman> {
         let data = shared_data().map(|d| d.join("UEFN-Ducky")).unwrap_or_else(|| self.root.app_data());
-        let named = std::env::var_os("WALLS_LIVE_PODMAN").map(PathBuf::from);
-        let exe = named.or_else(|| find_file(&data, if cfg!(windows) { "podman.exe" } else { "podman" }, 7)).unwrap_or_else(|| PathBuf::from("podman"));
-        let podman = Podman { exe };
+        let named = std::env::var_os("WALLS_LIVE_PODMAN").map(PathBuf::from).map(Podman::plain);
+        // Linux and macOS: the Lima VM's Podman, never the PC's own. A runner's own `podman`
+        // (installed for the native cases) answered from its empty store: every volume of a
+        // stack read as gone after down and Clear, and "left" checks passed on nothing.
+        let podman = named.or_else(|| lima_podman(&data)).unwrap_or_else(|| {
+            Podman::plain(find_file(&data, if cfg!(windows) { "podman.exe" } else { "podman" }, 7).unwrap_or_else(|| PathBuf::from("podman")))
+        });
         match podman.run(&self.root, &["info", "--format", "{{.Host.OS}}"]) {
             Some(run) if run.ok() => Some(podman),
             _ => {
@@ -791,7 +796,7 @@ impl Drop for Fixture {
         // Rootless Podman on Linux keeps its storage in this root (XDG), with files owned by
         // mapped ids the test can't delete: the engine resets only this root's storage.
         if cfg!(target_os = "linux") && shared_data().is_none() {
-            if let Some(podman) = self.podman() {
+            if let Some(podman) = self.podman().filter(|p| !p.in_vm) {
                 let _ = podman.run(&self.root, &["system", "reset", "--force"]);
             }
         }
@@ -823,12 +828,36 @@ pub struct Engine {
 
 pub struct Podman {
     exe: PathBuf,
+    /// Before the caller's arguments: `shell <machine> podman` for the Lima VM's Podman.
+    first: Vec<String>,
+    env: Vec<(String, String)>,
+    /// The Lima VM's Podman (its storage is the VM's, never this root's).
+    in_vm: bool,
+}
+
+/// `podman` as the product calls it inside its Lima VM for the app data `data`
+/// (`vm::engine::podman`: `limactl shell <machine> podman` with `LIMA_HOME`), when Ducky's
+/// own `limactl` is there. None on Windows or before the VM was set up.
+fn lima_podman(data: &Path) -> Option<Podman> {
+    use backend::sandbox::vm::engine::{self, Os, Paths};
+    if cfg!(windows) {
+        return None;
+    }
+    let paths = Paths { tools_root: data.join("tools").join("sandbox"), app_data: data.to_path_buf(), lima_home: backend::sandbox::vm::macos::lima_home() };
+    let os = Os::current();
+    let cmd = engine::podman(os, &paths, &engine::machine_for(os, &paths));
+    let found = cmd.program.is_file();
+    found.then_some(Podman { exe: cmd.program, first: cmd.first_args, env: cmd.env, in_vm: true })
 }
 
 impl Podman {
+    fn plain(exe: PathBuf) -> Self {
+        Podman { exe, first: Vec::new(), env: Vec::new(), in_vm: false }
+    }
+
     pub fn run(&self, root: &DataRoot, args: &[&str]) -> Option<Transcript> {
         let mut cmd = root.command(&self.exe);
-        cmd.args(args);
+        cmd.args(&self.first).args(args).envs(self.env.iter().map(|(k, v)| (k, v)));
         if let Some(shared) = shared_data() {
             cmd.env("LOCALAPPDATA", &shared).env("XDG_DATA_HOME", &shared);
         }
@@ -2113,6 +2142,25 @@ mod offline {
         assert_eq!(failed_job(&json!({"ok": true, "job": {"state": "running"}})), None);
         assert_eq!(failed_job(&json!({"ok": true})), None);
         assert!(unique("A").starts_with("a-") && unique("x") != unique("x"));
+    }
+
+    #[test]
+    fn the_engine_is_read_inside_duckys_lima_vm_not_the_pcs_podman() {
+        if cfg!(windows) {
+            assert!(lima_podman(Path::new("C:/x/UEFN-Ducky")).is_none(), "Windows keeps its own client");
+            return;
+        }
+        let root = DataRoot::new("lima-podman").unwrap();
+        let data = root.app_data();
+        assert!(lima_podman(&data).is_none(), "no VM set up here: no Lima Podman");
+        let limactl = backend::sandbox::vm::macos::limactl_in(&data.join("tools").join("sandbox"));
+        fs::create_dir_all(limactl.parent().unwrap()).unwrap();
+        fs::write(&limactl, "").unwrap();
+        let p = lima_podman(&data).expect("Ducky's limactl is there");
+        let machine = backend::sandbox::vm::engine::machine_name(&data);
+        assert_eq!((&p.exe, &p.first), (&limactl, &vec!["shell".to_string(), machine, "podman".to_string()]), "the product's own machine and call");
+        assert!(p.in_vm && p.env.iter().any(|(k, v)| k == "LIMA_HOME" && !v.is_empty()));
+        assert!(!Podman::plain(PathBuf::from("podman")).in_vm, "PATH's podman is the PC's");
     }
 
     #[test]
