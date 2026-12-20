@@ -656,15 +656,17 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
                     Err(no) => no,
                 }
             }
-            "sandbox_service_action" | "sandbox_build_start" | "sandbox_image_transfer" => match service_change(name, &args).and_then(|change| {
+            "sandbox_service_action" | "sandbox_build_start" | "sandbox_image_transfer" => match match service_change(name, &args) {
                 // A stop or restart of a service its project doesn't run would "succeed" doing nothing.
-                let acts_on_one = matches!(change.verb, crate::sandbox::project_services::Verb::Stop | crate::sandbox::project_services::Verb::Restart);
-                let rows: Vec<Row> = if acts_on_one { inventory::shared().map(|inv| inv.snapshots().into_iter().flat_map(|s| s.rows).collect()).unwrap_or_default() } else { Vec::new() };
-                match acts_on_one.then(|| service_missing(&change, &rows)).flatten() {
-                    Some(missing) => Err(missing),
-                    None => Ok(change),
+                Ok(change) if matches!(change.verb, crate::sandbox::project_services::Verb::Stop | crate::sandbox::project_services::Verb::Restart) => {
+                    let cached: Vec<Row> = inventory::shared().map(|inv| inv.snapshots().into_iter().flat_map(|s| s.rows).collect()).unwrap_or_default();
+                    // A miss lists the services again (Podman, seconds through limactl): never on the async thread.
+                    tokio::task::spawn_blocking(move || service_present(change, &cached, || inventory::shared().and_then(|inv| inv.refresh("service")).map(|s| s.rows)))
+                        .await
+                        .unwrap_or_else(|error| Err(refusal("unknown", error.to_string(), None)))
                 }
-            }) {
+                other => other,
+            } {
                 // The one checked path: no change starts around `submit`'s checks.
                 Ok(change) => {
                     use crate::sandbox::project_services;
@@ -1148,6 +1150,22 @@ fn stack_of(chat: &str, project: &str) -> String {
 /// A row's `detail.project` names `chat`'s stack `stack` (by its compose project or its own name).
 fn in_project(row_project: &str, chat: &str, stack: &str) -> bool {
     row_project == stack || row_project == crate::sandbox::vm::stacks::project_name(chat, stack)
+}
+
+/// A stop or restart's check that its project runs the service: the cached rows first; a miss
+/// lists the services once more (`relist`) before it refuses. A listing taken before the
+/// service came up (the apply's last service, macOS run 50572508195: `web` up and answering,
+/// the cache still api and db) refused a stop of a running service.
+fn service_present(
+    change: crate::sandbox::project_services::Change,
+    cached: &[Row],
+    relist: impl FnOnce() -> Option<Vec<Row>>,
+) -> Result<crate::sandbox::project_services::Change, Value> {
+    let Some(missing) = service_missing(&change, cached) else { return Ok(change) };
+    match relist() {
+        Some(rows) if service_missing(&change, &rows).is_none() => Ok(change),
+        _ => Err(missing),
+    }
 }
 
 /// A stop or restart whose project runs no such service: the refusal, else None.
@@ -5575,8 +5593,25 @@ mod tests {
         assert_eq!(gone["code"], "not_found", "{gone}");
         assert!(gone["error"].as_str().unwrap().contains("'fx-gone'"), "{gone}");
         assert!(service_missing(&ask("fx-other"), &rows).is_some(), "a project with no db: refused, never \"succeeded\"");
-        // The route checks stop and restart before submit.
-        assert!(body_of("builtin").contains("service_missing(&change, &rows)"));
+        // The route checks stop and restart before submit, the cache first and then one relist.
+        assert!(body_of("builtin").contains("service_present(change, &cached, ||") && body_of("builtin").contains("inv.refresh(\"service\")"));
+        // A service the cached listing doesn't hold yet (just started): one relist finds it.
+        let web = |chat: &str, stack: &str| Row {
+            id: format!("{stack}-web"),
+            kind: "service".into(),
+            name: format!("{}-web-1", project_name(chat, stack)),
+            owner_chat: chat.into(),
+            state: "running".into(),
+            detail: json!({"project": project_name(chat, stack), "service": "web"}).to_string(),
+        };
+        let stop_web = || service_change("sandbox_service_action", &fields(&[("service", json!("web")), ("action", json!("stop")), ("chat_id", json!("chat-a")), ("project", json!("fx-main"))])).unwrap();
+        let stale = [row("chat-a", "fx-main")];
+        assert!(service_present(stop_web(), &stale, || Some(vec![row("chat-a", "fx-main"), web("chat-a", "fx-main")])).is_ok(), "the relist holds web");
+        assert!(service_present(stop_web(), &[web("chat-a", "fx-main")], || panic!("a hit never relists")).is_ok());
+        let still = service_present(stop_web(), &stale, || Some(stale.to_vec())).unwrap_err();
+        assert_eq!(still["code"], "not_found", "still missing after the relist: refused");
+        assert_eq!(service_present(stop_web(), &stale, || None).unwrap_err()["code"], "not_found", "no listing: refused");
+        assert!(service_present(stop_web(), &[web("chat-b", "fx-main")], || Some(vec![web("chat-b", "fx-main")])).is_err(), "another chat's web never counts");
     }
 
     #[test]
