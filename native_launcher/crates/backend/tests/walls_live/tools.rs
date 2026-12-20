@@ -788,7 +788,8 @@ fn review_stack_vm(s: &Sbx) -> Case {
     std::thread::sleep(Duration::from_secs(75)); // the 20 s idle limit and two 30 s idle looks
     assert!(s.vm_running(), "the VM stopped while a stack ran");
     s.tool("sandbox_stack_down", json!({"name": "e3"}))?;
-    assert!(s.poll(Duration::from_secs(120), || (!s.vm_running()).then_some(())).is_some(), "the VM stayed up after `down`");
+    let stopped = s.poll(Duration::from_secs(120), || (!s.vm_running()).then_some(()));
+    assert!(stopped.is_some(), "the VM stayed up after `down`\n{}", crate::guests::vm_holders());
     Ok(())
 }
 
@@ -806,9 +807,9 @@ fn review_vm_left_running(s: &Sbx) -> Case {
     // On a failure: Ducky's containers (names, state, StartedAt, labels) and why each holds the VM.
     assert!(
         stopped.is_some(),
-        "the VM a killed backend left running never stopped: {}\nidle stop sees: {}",
+        "the VM a killed backend left running never stopped: {}\n{}",
         backend::sandbox::vm::idle::health_snapshot(),
-        backend::sandbox::vm::engine::global().idle_report()
+        crate::guests::vm_holders()
     );
     Ok(())
 }
@@ -1539,8 +1540,10 @@ fn parent(opts: &Opts) {
     }
     // The set-up VM (`guests::shared`): a case about its own lifecycle (idle stop, a killed
     // backend's VM) runs alone, through every phase; a case on it shares it with the others.
+    // On the set-up VM it has it to itself across processes too (`guests::vm_to_itself`).
     let (_alone, _shared) = match (VM_SUBJECT.contains(&opts.name), vm_data.is_some()) {
-        (true, _) => (Some(crate::guests::alone()), None),
+        (true, true) => (Some(crate::guests::vm_to_itself(&test_path(opts.name))), None),
+        (true, false) => (Some(crate::guests::alone()), None),
         (false, true) => (None, Some(crate::guests::shared())),
         (false, false) => (None, None),
     };

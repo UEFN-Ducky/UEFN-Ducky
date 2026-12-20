@@ -105,6 +105,82 @@ pub(crate) fn alone() -> RwLockWriteGuard<'static, ()> {
     GUEST.write().unwrap_or_else(|p| p.into_inner())
 }
 
+/// How long a case that judges the VM's own stop waits for other processes to let it go.
+const OTHERS_GONE: Duration = Duration::from_secs(10 * 60);
+
+/// [`alone`], and the VM to itself across processes too, for a case that judges whether the
+/// VM stops or stays asleep. Since the product never stops a machine another Ducky process
+/// holds a share of (`users.lock` in its bring-up folder, `engine::others_use_in`), a share
+/// any other process still holds keeps the VM up whatever the case does: a backend or helper
+/// a finished case left running, or this test process itself, which keeps the share its
+/// earlier `guests::` cases took until its own 10-minute idle stop (vm-fallback-x64 round
+/// 50634293016: `review_a_stack_keeps_the_vm_up` judged `down` while a share was held).
+/// This process lets go of its own share first (`stop_now`: an idle stop's own first step,
+/// which also stops the VM when nobody else uses it; the case wakes it again), then waits up
+/// to [`OTHERS_GONE`] for every other share to go. Still held then: the case fails here,
+/// naming the lock and what the idle stop sees.
+pub(crate) fn vm_to_itself(case: &str) -> RwLockWriteGuard<'static, ()> {
+    let only = alone();
+    let Some(lock) = users_lock() else { return only };
+    if let Some(engine) = backend::sandbox::vm::engine::started() {
+        engine.stop_now();
+    }
+    let started = Instant::now();
+    while held_elsewhere(&lock) {
+        if started.elapsed() >= OTHERS_GONE {
+            panic!(
+                "walls-live: {case}: another process still holds a share of the VM ({}) after {OTHERS_GONE:?}, so whether the VM stops cannot be judged: a process a finished case left running, or a case beside this one\nidle stop sees: {}",
+                lock.display(),
+                backend::sandbox::vm::engine::global().idle_report()
+            );
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    }
+    if started.elapsed() > Duration::from_secs(5) {
+        eprintln!("walls-live: {case}: waited {:?} for other processes to let the VM go", started.elapsed());
+    }
+    only
+}
+
+/// This Ducky's machine's `users.lock`, where it has a machine to stop (none on Linux, whose
+/// engine is the PC's own Podman: never stopped, so nothing to judge or wait for).
+fn users_lock() -> Option<std::path::PathBuf> {
+    let driver = backend::sandbox::vm::engine::PodmanDriver::for_this_ducky();
+    if driver.os == backend::sandbox::vm::engine::Os::Linux {
+        return None;
+    }
+    Some(driver.paths.app_data.join("vm").join(format!("bring-up-{}", driver.machine)).join("users.lock"))
+}
+
+/// Another handle holds a share of `lock` (another process, or this one's own share: both
+/// conflict with an exclusive lock, as in the product's own check). No file: nobody does.
+pub(crate) fn held_elsewhere(lock: &Path) -> bool {
+    let Ok(probe) = std::fs::OpenOptions::new().read(true).append(true).open(lock) else { return false };
+    matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+}
+
+/// Who holds the VM, for a failure: what the idle stop sees and whether another process
+/// holds a share.
+pub(crate) fn vm_holders() -> String {
+    let shared = users_lock().map(|lock| format!("{}: {}", lock.display(), if held_elsewhere(&lock) { "a share is held" } else { "no share held" }));
+    format!("idle stop sees: {}\nusers.lock: {}", backend::sandbox::vm::engine::global().idle_report(), shared.unwrap_or_else(|| "none (no machine here)".into()))
+}
+
+#[test]
+fn a_share_another_handle_holds_is_seen_and_goes_with_it() {
+    let dir = std::env::temp_dir().join(format!("walls-live-users-lock-{}-{}", std::process::id(), nanos()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lock = dir.join("users.lock");
+    assert!(!held_elsewhere(&lock), "no file: nobody holds it");
+    let user = std::fs::OpenOptions::new().create(true).read(true).append(true).open(&lock).unwrap();
+    assert!(!held_elsewhere(&lock), "a file nobody locked is free");
+    user.try_lock_shared().unwrap();
+    assert!(held_elsewhere(&lock), "a held share is seen");
+    drop(user);
+    assert!(!held_elsewhere(&lock), "a share goes with its holder");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_vm_lifecycle_case_waits_for_every_case_on_the_vm_and_they_for_it() {
     let one = shared();
@@ -1044,16 +1120,18 @@ fn vm_bad_request_is_refused() {
 #[ignore]
 fn vm_idle_guest_shuts_down_and_reads_keep_it_asleep() {
     let Some(engine) = guest_or_skip("vm_idle_guest_shuts_down_and_reads_keep_it_asleep") else { return };
-    let _g = alone();
-    pass("vm_idle_guest_shuts_down_and_reads_keep_it_asleep", check_idle_shutdown(&Owned::new(&engine, "idle"), idle_limit()));
+    let _g = vm_to_itself("guests::vm_idle_guest_shuts_down_and_reads_keep_it_asleep");
+    let r = check_idle_shutdown(&Owned::new(&engine, "idle"), idle_limit());
+    pass("vm_idle_guest_shuts_down_and_reads_keep_it_asleep", r.map_err(|why| format!("{why}\n{}", vm_holders())));
 }
 
 #[test]
 #[ignore]
 fn vm_stale_lease_does_not_keep_the_guest_awake() {
     let Some(engine) = guest_or_skip("vm_stale_lease_does_not_keep_the_guest_awake") else { return };
-    let _g = alone();
-    pass("vm_stale_lease_does_not_keep_the_guest_awake", check_stale_lease(&Owned::new(&engine, "lease"), idle_limit()));
+    let _g = vm_to_itself("guests::vm_stale_lease_does_not_keep_the_guest_awake");
+    let r = check_stale_lease(&Owned::new(&engine, "lease"), idle_limit());
+    pass("vm_stale_lease_does_not_keep_the_guest_awake", r.map_err(|why| format!("{why}\n{}", vm_holders())));
 }
 
 #[test]
