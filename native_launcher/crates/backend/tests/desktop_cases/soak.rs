@@ -1299,11 +1299,21 @@ fn skipped(case: &str, why: &str) {
     unsupported(&format!("soak::{case}"), why);
 }
 
+/// The live cases share one machine, and the idle case judges the machine's own stop: another
+/// case's running containers hold that stop off (a stop under them would end them), so one
+/// live case runs at a time, whatever `--test-threads` says.
+static ONE_LIVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn one_live_case() -> std::sync::MutexGuard<'static, ()> {
+    ONE_LIVE.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 /// 50 create, update, stop and remove cycles with an interrupted start and a cancelled run
 /// every tenth, through Ducky's image runs (or the raw-engine reference).
 #[test]
 #[ignore = "soak: 50 cycles through Ducky"]
 fn soak_live_restart_cycles_leave_no_orphans() {
+    let _alone = one_live_case();
     let case = "soak_live_restart_cycles_leave_no_orphans";
     let (run, began) = (Run::new(), Instant::now());
     let warmup = env_u64("DUCKY_SOAK_WARMUP", WARMUP as u64) as usize;
@@ -1334,6 +1344,7 @@ fn soak_live_restart_cycles_leave_no_orphans() {
 #[test]
 #[ignore = "soak: two-hour idle window through Ducky"]
 fn soak_live_idle_window_stays_flat() {
+    let _alone = one_live_case();
     let case = "soak_live_idle_window_stays_flat";
     let (minutes, every) = (env_u64("DUCKY_SOAK_MINUTES", 120), Duration::from_secs(env_u64("DUCKY_SOAK_EVERY_S", 60).max(1)));
     let run = Run::new();
@@ -1361,6 +1372,20 @@ fn soak_live_idle_window_stays_flat() {
 }
 
 // -- plain checks of the driver (no backend, no engine)
+
+/// Run side by side, the cycles case kept the machine busy past the idle case's deadline
+/// (walls soak-x64: `VM still up after the last stop, deadline 660s`).
+#[test]
+fn soak_driver_runs_the_live_cases_one_at_a_time() {
+    let source = include_str!("soak.rs");
+    for case in ["fn soak_live_restart_cycles_leave_no_orphans() {", "fn soak_live_idle_window_stays_flat() {"] {
+        let body = &source[source.find(case).unwrap_or_else(|| panic!("{case}")) + case.len()..];
+        assert!(body.trim_start().starts_with("let _alone = one_live_case();"), "{case} takes the one-live-case lock first");
+    }
+    let first = one_live_case();
+    assert!(ONE_LIVE.try_lock().is_err(), "a second live case waits");
+    drop(first);
+}
 
 #[test]
 fn soak_driver_judges_only_the_cycles_after_warmup() {

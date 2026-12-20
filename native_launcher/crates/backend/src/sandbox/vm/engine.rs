@@ -171,6 +171,15 @@ fn hold_start_lock(dir: &Path, wait: Duration) -> Option<(std::fs::File, bool)> 
 /// /ducky/data/<sandbox>/…: no such file`, on WSL and on Lima). After taking the lock it
 /// looks again (`up`: ready, with this Ducky's folder mounted): a bring-up another process
 /// just finished is not redone. True from the second return: it was reused.
+/// Another holder has `dir/start.lock` now: a bring-up is in flight. The machine may already
+/// answer (running, `podman info` ok) before that bring-up has mounted the folder again, and a
+/// box made in that gap fails `statfs /ducky/data/<sandbox>/…`. Never waits.
+#[allow(clippy::disallowed_methods)] // a small file, from a driver thread
+fn start_lock_taken(dir: &Path) -> bool {
+    let Ok(file) = std::fs::OpenOptions::new().append(true).read(true).open(dir.join(START_LOCK)) else { return false };
+    matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+}
+
 fn one_bring_up(dir: &Path, wait: Duration, up: &dyn Fn() -> bool, bring_up: &dyn Fn() -> VmResult<()>) -> VmResult<bool> {
     let held = hold_start_lock(dir, wait);
     match &held {
@@ -194,6 +203,50 @@ fn save_bring_up(dir: &Path, answer: &serde_json::Value) {
 #[allow(clippy::disallowed_methods)] // a small file, from a driver thread
 fn saved_bring_up(dir: &Path) -> Option<serde_json::Value> {
     serde_json::from_str(&std::fs::read_to_string(dir.join(BRING_UP_ANSWER)).ok()?).ok()
+}
+
+/// Every process that reaches for a machine holds a shared lock on this file in its bring-up
+/// folder, so a process about to stop the machine (idle, app shutdown) sees whether another
+/// one still uses it.
+const USERS_LOCK: &str = "users.lock";
+
+/// This process's share of the machine's [`USERS_LOCK`].
+static USER: Mutex<Option<std::fs::File>> = Mutex::new(None);
+
+#[allow(clippy::disallowed_methods)] // a small file, from a driver thread
+fn open_users_lock(dir: &Path) -> Option<std::fs::File> {
+    let _ = std::fs::create_dir_all(dir);
+    std::fs::OpenOptions::new().create(true).append(true).read(true).open(dir.join(USERS_LOCK)).ok()
+}
+
+/// This process uses the machine: it holds its share (once; a share it already holds stays).
+fn note_user_in(slot: &Mutex<Option<std::fs::File>>, dir: &Path) {
+    let mut mine = slot.lock().unwrap_or_else(|p| p.into_inner());
+    if mine.is_none() {
+        *mine = open_users_lock(dir).filter(|file| file.try_lock_shared().is_ok());
+    }
+}
+
+/// Another process holds a share of the machine. This process's own share is let go first
+/// (two handles conflict inside one process too); when another holds one, it is taken back,
+/// since this process stays a user of the machine it keeps up.
+fn others_use_in(slot: &Mutex<Option<std::fs::File>>, dir: &Path) -> bool {
+    let mut mine = slot.lock().unwrap_or_else(|p| p.into_inner());
+    let had = mine.take().is_some();
+    let Some(probe) = open_users_lock(dir) else { return false };
+    match probe.try_lock() {
+        // Alone: the probe's lock goes with it, and this process holds no share until it uses
+        // the machine again.
+        Ok(()) => false,
+        Err(std::fs::TryLockError::WouldBlock) => {
+            drop(probe);
+            if had {
+                *mine = open_users_lock(dir).filter(|file| file.try_lock_shared().is_ok());
+            }
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 
@@ -583,6 +636,19 @@ pub trait Driver: Send + Sync {
     /// (its own data root) read Ready, and every run here failed `statfs /ducky/data/<sandbox>`.
     fn mounted_here(&self) -> bool {
         true
+    }
+    /// This process uses the machine (it asked for it ready).
+    fn note_user(&self) {}
+    /// Another Ducky process uses the machine too (the live tests' backends, a backend that is
+    /// taking over from one that is quitting): the idle and shutdown stops leave it up, since
+    /// a stop ends every box and stack in it.
+    fn others_use(&self) -> bool {
+        false
+    }
+    /// Another process is bringing the machine up (it holds the start lock): a Ready read is
+    /// not ready for work yet, since its folder may not be mounted again.
+    fn bringing_up_elsewhere(&self) -> bool {
+        false
     }
     /// The pinned engine client and the machine as `upgrade::switch` drives it; None where
     /// there is no client outside the machine (Linux, macOS) or the pin is not unpacked yet.
@@ -1068,6 +1134,18 @@ impl Driver for PodmanDriver {
         shown
     }
 
+    fn note_user(&self) {
+        note_user_in(&USER, &self.bring_up_dir());
+    }
+
+    fn others_use(&self) -> bool {
+        others_use_in(&USER, &self.bring_up_dir())
+    }
+
+    fn bringing_up_elsewhere(&self) -> bool {
+        start_lock_taken(&self.bring_up_dir())
+    }
+
     fn containers(&self) -> VmResult<String> {
         let cmd = podman(self.os, &self.paths, &self.machine).command(&["ps", "--format", "json"]);
         match run_limited(cmd, CALL_LIMIT)? {
@@ -1412,7 +1490,8 @@ impl VmEngine {
     /// answers its own reason.
     pub fn ensure_ready_for_job(self: &Arc<Self>, wake: Duration, go_on: &dyn Fn() -> bool) -> VmResult<()> {
         // Jobs only: a plain caller (the tab, a pin move) still looks every time.
-        if self.ready_lately() {
+        if self.ready_lately() && !self.driver.bringing_up_elsewhere() {
+            self.driver.note_user();
             self.idle.touch(Instant::now());
             self.inventory_awake();
             return Ok(());
@@ -1428,6 +1507,7 @@ impl VmEngine {
     }
 
     fn ready_within(self: &Arc<Self>, wake: Duration, go_on: &dyn Fn() -> bool) -> VmResult<()> {
+        self.driver.note_user();
         let started = Instant::now();
         let (short, long) = (started + self.patience, started + self.patience.max(wake));
         let mut ran_one = false;
@@ -1469,6 +1549,9 @@ impl VmEngine {
             let job = match state {
                 // Running, but `/ducky/data` is another data root's: one start mounts this one.
                 MachineState::Ready if !ran_one && !self.driver.mounted_here() => Job::Starting,
+                // Another process's bring-up is in flight: this start waits at its lock and then
+                // reuses it (`one_bring_up`), instead of a box made before the folder is back.
+                MachineState::Ready if !ran_one && self.driver.bringing_up_elsewhere() => Job::Starting,
                 MachineState::Ready => {
                     self.finish(&mut w, Ok(()));
                     w.ready_at = Some(Instant::now());
@@ -1606,6 +1689,12 @@ impl VmEngine {
         }
         let mut w = self.work.lock().unwrap_or_else(|p| p.into_inner());
         if w.job.is_some() || !should(&self.idle) {
+            return false;
+        }
+        if self.driver.others_use() {
+            tracing::info!(target: "sandbox_vm", pid = std::process::id(), "another Ducky process uses the VM: it stays up");
+            // Asked again one idle time later, as for a working container.
+            self.idle.touch(Instant::now());
             return false;
         }
         w.job = Some(Job::Stopping);
@@ -2026,6 +2115,11 @@ pub(crate) mod tests {
     pub(crate) struct FakeDriver {
         /// `mounted_here` answers false once (another data root's mount), then true.
         pub unmounted: std::sync::atomic::AtomicBool,
+        /// Another process uses the machine ([`Driver::others_use`]).
+        pub others: std::sync::atomic::AtomicBool,
+        /// Another process holds the start lock ([`Driver::bringing_up_elsewhere`]) for this
+        /// many more asks.
+        pub elsewhere: Mutex<u32>,
         pub set_up: AtomicU32,
         pub starts: AtomicU32,
         pub stops: AtomicU32,
@@ -2161,6 +2255,15 @@ pub(crate) mod tests {
         }
         fn mounted_here(&self) -> bool {
             !self.0.unmounted.swap(false, Ordering::SeqCst)
+        }
+        fn bringing_up_elsewhere(&self) -> bool {
+            let mut left = self.0.elsewhere.lock().unwrap();
+            let held = *left > 0;
+            *left = left.saturating_sub(1);
+            held
+        }
+        fn others_use(&self) -> bool {
+            self.0.others.load(Ordering::SeqCst)
         }
         fn upgrade_target(&self) -> Option<Upgrade<'_>> {
             self.0.upgrade_target()
@@ -2392,6 +2495,84 @@ pub(crate) mod tests {
             assert!(body.contains("one_bring_up(&self.bring_up_dir(), BRING_UP_WAIT, &|| self.up_here(), &bring_up)"), "{name}: {body}");
             assert!(body.contains("self.windows_ready()") && (body.contains("self.lima_ready()") || body.contains("limactl start")), "{name} covers Windows and Lima");
         }
+    }
+
+    /// Two processes (two handles here: a lock on two handles conflicts inside one process
+    /// too) share one machine, as the live tests' backends do.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the test's own temp folder
+    fn a_process_sees_another_that_uses_the_machine() {
+        let dir = lock_dir("users");
+        let (a, b) = (Mutex::new(None), Mutex::new(None));
+        note_user_in(&a, &dir);
+        assert!(!others_use_in(&a, &dir), "alone: nobody else");
+        assert!(a.lock().unwrap().is_none(), "alone: it let its share go before its stop");
+        note_user_in(&a, &dir);
+        note_user_in(&a, &dir);
+        note_user_in(&b, &dir);
+        assert!(others_use_in(&a, &dir), "b uses it");
+        assert!(a.lock().unwrap().is_some(), "a keeps its share: it stays a user");
+        assert!(others_use_in(&b, &dir), "a uses it");
+        drop(a.lock().unwrap().take());
+        assert!(!others_use_in(&b, &dir), "a let go: b is alone");
+        let c = Mutex::new(None);
+        assert!(!others_use_in(&c, &dir), "one that never used it asks too");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A backend that quits (or goes idle) while another backend's boxes and stacks run in the
+    /// machine leaves it up: its stop ended every case's box (`can only create exec sessions
+    /// on running containers`, "box isn't running yet"). Alone, it stops it as before.
+    #[test]
+    fn the_idle_and_shutdown_stops_leave_a_machine_another_process_uses() {
+        let (e, fake) = engine(Duration::ZERO, Duration::from_secs(10));
+        no_inventory(&e);
+        *fake.state.lock().unwrap() = (true, true);
+        assert_eq!(e.ensure_ready(), Ok(()));
+        fake.others.store(true, Ordering::SeqCst);
+        assert!(!e.stop_now(), "another process uses it: the shutdown stop leaves it up");
+        assert!(!e.stop_if_idle(Instant::now() + Duration::from_secs(3600)), "nor the idle stop");
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 0);
+        assert!(fake.state.lock().unwrap().1, "still running");
+        assert_eq!(e.stop_for_person(), Ok(true), "the person's stop is theirs to make");
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
+        *fake.state.lock().unwrap() = (true, true);
+        assert_eq!(e.ensure_ready(), Ok(()));
+        fake.others.store(false, Ordering::SeqCst);
+        assert!(e.stop_now(), "alone: the shutdown stop stops it");
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 2);
+    }
+
+    /// fixtures-x64: a backend whose check read the machine Ready while another backend was
+    /// still bringing it up made its box before the folder was mounted again (`statfs
+    /// /ducky/data/<sandbox>/logs: no such file`). It waits at the start lock instead.
+    #[test]
+    fn a_ready_read_during_another_process_s_bring_up_waits_for_it() {
+        let (e, fake) = engine(Duration::ZERO, Duration::from_secs(10));
+        no_inventory(&e);
+        *fake.state.lock().unwrap() = (true, true);
+        *fake.elsewhere.lock().unwrap() = 1;
+        assert_eq!(e.ensure_ready(), Ok(()));
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 1, "through the start, which waits at the lock");
+        // A job's fast path (a Ready read a moment ago) asks too.
+        assert_eq!(e.ensure_ready_for_job(Duration::ZERO, &|| true), Ok(()));
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 1, "no bring-up elsewhere: the fresh read stands");
+        // Held for both asks: the fast path's and the check's.
+        *fake.elsewhere.lock().unwrap() = 2;
+        assert_eq!(e.ensure_ready_for_job(Duration::ZERO, &|| true), Ok(()));
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 2, "a bring-up elsewhere beats the fresh read");
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the test's own temp folder
+    fn the_start_lock_reads_taken_only_while_another_holder_has_it() {
+        let dir = lock_dir("taken");
+        assert!(!start_lock_taken(&dir), "no lock file yet: nobody is bringing it up");
+        let (held, _) = hold_start_lock(&dir, Duration::ZERO).expect("a free lock is taken");
+        assert!(start_lock_taken(&dir), "held on another handle");
+        drop(held);
+        assert!(!start_lock_taken(&dir), "let go");
+        assert!(hold_start_lock(&dir, Duration::ZERO).is_some(), "asking never keeps the lock");
     }
 
     #[test]
