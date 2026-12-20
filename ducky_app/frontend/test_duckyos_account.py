@@ -1070,8 +1070,12 @@ def test_mailbox_polls_reuse_one_connection() -> None:
         server.server_close()
     assert results == [False] * 30
     who = f"asked by {sorted(set(asked))}, threads {sorted(set(callers))} x{len(callers)}, alive {sorted(t.name for t in threading.enumerate())}"
-    assert len(paths) == 30 and all(p.endswith("/collect/desktop-rpc-wait") for p in paths), who
-    assert len(connections) == 1, f"{len(connections)} connections for 30 polls"
+    # Exactly this test's 30 polls: a waiter an earlier test left alive may still ask once while
+    # it ends (its ask goes through the same patched collect, so it is named, not miscounted).
+    me = threading.current_thread().name
+    assert callers.count(me) == 30, who
+    assert len(paths) == len(callers) and all(p.endswith("/collect/desktop-rpc-wait") for p in paths), who
+    assert len(connections) == 1, f"{len(connections)} connections for 30 polls; {who}"
 
 
 def test_a_connection_the_site_closed_is_replaced_not_an_error() -> None:
