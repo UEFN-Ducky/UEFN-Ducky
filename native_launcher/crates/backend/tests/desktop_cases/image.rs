@@ -916,7 +916,7 @@ impl Drop for Ducky {
             let _ = self.revoke_registry(project, registry);
         }
         for chat in self.sessions.values() {
-            let _ = chat.call("sandbox_clear", json!({}), Duration::from_secs(300));
+            let _ = chat.call("sandbox_clear", json!({}), UP);
         }
         // The backend stops first; then a VM it made in this case's own folder goes too.
         let app_data = self.app_data();

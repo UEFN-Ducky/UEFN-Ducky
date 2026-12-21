@@ -1560,7 +1560,7 @@ impl Store for Live {
                 self.restart(store)
             }
             Life::Clear => {
-                self.tool(&self.chat, "sandbox_clear", json!({}), Duration::from_secs(300))?;
+                self.tool(&self.chat, "sandbox_clear", json!({}), UP)?;
                 self.work = open_sandbox(&self.chat)?;
                 let seeded: Vec<String> = self.stacks.iter().filter(|(_, s)| s.seeded).map(|(k, _)| k.clone()).collect();
                 for s in seeded {
@@ -1887,7 +1887,7 @@ impl Store for Live {
         }
         // A walled chat's box (`DUCKY_SANDBOX_WALLS=vm`) is running work too, and the removal
         // rightly refuses while it runs: a person clears the chat first. Kept volumes stay.
-        self.tool(&self.chat, "sandbox_clear", json!({}), Duration::from_secs(300))?;
+        self.tool(&self.chat, "sandbox_clear", json!({}), UP)?;
         let exe = backend_exe().ok_or("no backend binary")?;
         let mut cmd = isolated(&exe, &self.root);
         cmd.arg("--remove-sandbox-vm");
@@ -1908,7 +1908,7 @@ impl Drop for Live {
         let ids: Vec<&str> = convs.iter().map(|c| c.conv.as_str()).collect();
         let left = close_questions(&ids, |method, args| panel_call(self.backend.port, &app_data(&self.root), method, &args, CALL));
         for chat in &convs {
-            let _ = chat.call("sandbox_clear", json!({}), Duration::from_secs(300));
+            let _ = chat.call("sandbox_clear", json!({}), UP);
         }
         // A case that removed the Linux VM took its volumes with it: nothing is left to remove.
         let volumes = if self.removed { Vec::new() } else { remove_volumes(&ids, |method, args| self.panel(method, args)) };
