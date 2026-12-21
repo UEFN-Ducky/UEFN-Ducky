@@ -52,6 +52,92 @@ pub fn machine_ready() -> bool {
     engine::started().is_some_and(|e| e.ready_lately() || e.machine_state() == MachineState::Ready)
 }
 
+/// A look that may take long, answered within a limit: the look goes on on its own thread and
+/// a caller past the limit gets the last look's answer instead (None before any look ended).
+/// One look at a time; a caller that finds one in flight waits for it, never starts a second.
+pub struct Look {
+    last: std::sync::Mutex<Option<bool>>,
+    busy: std::sync::atomic::AtomicBool,
+}
+
+impl Look {
+    pub const fn new() -> Self {
+        Self { last: std::sync::Mutex::new(None), busy: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    fn last(&self) -> Option<bool> {
+        *self.last.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn within(&'static self, limit: Duration, look: impl FnOnce() -> bool + Send + 'static) -> Option<bool> {
+        use std::sync::atomic::Ordering;
+        if !self.busy.swap(true, Ordering::SeqCst) {
+            let started = std::thread::Builder::new().name("sandbox-vm-look".into()).spawn(move || {
+                let answer = look();
+                *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(answer);
+                self.busy.store(false, Ordering::SeqCst);
+            });
+            if started.is_err() {
+                self.busy.store(false, Ordering::SeqCst);
+                return self.last();
+            }
+        }
+        let end = std::time::Instant::now() + limit;
+        while self.busy.load(Ordering::SeqCst) && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        self.last()
+    }
+}
+
+/// How long a page waits for [`machine_ready_for_page`]'s look.
+pub const PAGE_LOOK: Duration = Duration::from_secs(8);
+
+/// [`machine_ready`] for a page's own call, which the backend cuts at 30 s. The look is up to
+/// three programs of 60 s each (the OS version, the machine list, the engine's info), and a
+/// busy engine answers them slowly: the Volumes page then ran past its 30 s again and again
+/// (HTTP 504) though nothing was wrong. Past [`PAGE_LOOK`] the page takes the last look's
+/// answer; the look itself goes on and the next load has it. False before any look ended.
+pub fn machine_ready_for_page() -> bool {
+    static LOOK: Look = Look::new();
+    let Some(e) = engine::started() else { return false };
+    if e.ready_lately() {
+        return true;
+    }
+    LOOK.within(PAGE_LOOK, move || e.machine_state() == MachineState::Ready).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod look_tests {
+    use super::*;
+
+    #[test]
+    fn a_slow_look_answers_within_the_limit_with_the_last_looks_answer() {
+        static LOOK: Look = Look::new();
+        let fast = Duration::from_millis(40);
+        assert_eq!(LOOK.within(Duration::from_secs(5), || true), Some(true), "a look inside the limit is the answer");
+        let slow = || {
+            std::thread::sleep(Duration::from_millis(400));
+            false
+        };
+        let asked = std::time::Instant::now();
+        assert_eq!(LOOK.within(fast, slow), Some(true), "past the limit: the last look's answer");
+        assert!(asked.elapsed() < Duration::from_millis(300), "{:?}", asked.elapsed());
+        // The slow look is still in flight: this caller waits for it and starts no second one.
+        assert_eq!(LOOK.within(Duration::from_secs(5), || panic!("a second look started")), Some(false));
+    }
+
+    #[test]
+    fn before_any_look_ended_there_is_no_answer() {
+        static LOOK: Look = Look::new();
+        let slow = || {
+            std::thread::sleep(Duration::from_millis(300));
+            true
+        };
+        assert_eq!(LOOK.within(Duration::from_millis(20), slow), None);
+    }
+}
+
 /// The one `podman stats` call; None when the engine was never made or the call failed.
 /// Callers check [`machine_ready`] first.
 pub fn read() -> Option<String> {

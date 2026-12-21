@@ -307,7 +307,10 @@ fn routes(api: Arc<api::Api>) -> Router {
     // code, a Verse build or push takes UEFN up to two minutes, and a video upload is up to
     // 200 MB (Settings → Videos) as base64: each sets its own limit, and is no slow call.
     let mut waits = Router::new().route("/__panel_events", get(api::router::events)).route("/__panel_rpc", post(panel_rpc).get(panel_rpc_leg));
-    for method in ["duckyos_login", "compile_verse_project", "push_verse_changes", "stage_video_attachment"] {
+    // Free storage removes images one engine command after another (each with its own limit)
+    // and reads the disk before and after: cut at 30 s on a slow engine, the person's click
+    // was answered "timed out" while the removal went on unseen.
+    for method in ["duckyos_login", "compile_verse_project", "push_verse_changes", "stage_video_attachment", "sandbox_storage_apply"] {
         let call = move |api: State<Arc<api::Api>>, headers: HeaderMap, body: Bytes| own_limit(api, method, headers, body);
         waits = waits.route(&format!("/__panel_api/{method}"), post(call));
     }

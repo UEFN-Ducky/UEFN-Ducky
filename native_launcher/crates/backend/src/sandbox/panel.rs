@@ -2947,7 +2947,8 @@ struct PodmanVolumes;
 
 impl VolumeEngine for PodmanVolumes {
     fn available(&self) -> bool {
-        crate::sandbox::vm::pod_stats::machine_ready()
+        // The page's own call: answered within its 30 s, never a long look at the machine.
+        crate::sandbox::vm::pod_stats::machine_ready_for_page()
     }
 
     fn remove(&self, engine_name: &str) -> Result<(), String> {
@@ -4539,6 +4540,8 @@ mod tests {
     fn the_volumes_page_stops_waiting_for_the_engine_well_inside_its_own_call() {
         // The page's call ends after 30 s; the read holds the index lock, so two pages in a row must fit.
         assert!(LISTING_LIMIT.as_secs() * 2 < 30, "{LISTING_LIMIT:?}");
+        // The look at the machine and the list together leave the page more than 10 s.
+        assert!((crate::sandbox::vm::pod_stats::PAGE_LOOK + LISTING_LIMIT).as_secs() < 20);
         let store = Volumes::in_memory();
         let slow = || Err::<Vec<EngineVolume>, String>("timed out after 8s".into());
         assert!(adopt_for_tab(&store, "", slow, 5).is_empty(), "a slow engine adds nothing and the page goes on");

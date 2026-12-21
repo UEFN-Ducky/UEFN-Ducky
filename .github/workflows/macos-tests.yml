@@ -280,14 +280,8 @@ jobs:
           # skipped with this line; a larger runner or a real Mac still runs them.
           STANDARD_VM_RUNNER = "macos-15-intel"
           SKIP_ON_STANDARD = {"vm-x64-cluster": "Mac cluster cases - a cluster inside the VM does not start within 600 s on the standard GitHub Mac runner (run 50657906580); not tested on Mac"}
-          # One case left out on that runner: free storage runs its engine commands inside one
-          # panel call, and the one-CPU VM takes longer than the 30 s a panel call gets (runs
-          # 50707081723 and 50743646519). It passes on Windows; not tested on Mac.
-          SKIP_CASE_ON_STANDARD = {"vm-x64-data-c": "data_prune_keeps_protected_backups"}
           for e in ALL:
-              standard = e["mode"] == "vm" and e["runner"] == STANDARD_VM_RUNNER
               e["skip"] = SKIP_ON_STANDARD.get(e["id"], "") if e["mode"] == "vm" and e["runner"] == STANDARD_VM_RUNNER else ""
-              e["skip_case"] = SKIP_CASE_ON_STANDARD.get(e["id"], "") if standard else ""
           INTEL, ARM = {"macos-15-intel", "macos-15-large"}, {"macos-26"}
           for e in ALL:
               words = (e["sets"] + " " + e["desktop"] + " " + e["lib"]).split()
@@ -542,12 +536,7 @@ jobs:
           LEVEL_FILE: ${{ github.workspace }}/walls-results/level.json
           MODE: ${{ matrix.mode }}
           CASES_MODE: ${{ matrix.cases }}
-          SKIP_CASE: ${{ matrix.skip_case }}
         run: |
-          if [ -n "$SKIP_CASE" ]; then
-            line="SKIPPED: $SKIP_CASE - free storage takes longer than a panel call's 30 s in the one-CPU VM of the standard GitHub Mac runner; not tested on Mac · 1 case skipped"
-            echo "$line"; echo "$line" >> "$GITHUB_STEP_SUMMARY"
-          fi
           # VM jobs: every VM case uses the data folder VM set-up used (the product's own,
           # app_data_dir), as Windows' vm-fallback jobs do; without it each case looked in a
           # fresh root of its own and found no VM ("Linux VM is not ready").
@@ -574,9 +563,7 @@ jobs:
               echo "$2: no test in $1 (cases)"; return 0
             fi
             outcome=pass; cause=""
-            # A filter whose only case is the one left out on this runner is skipped, not lost.
-            if [ "$matched" -eq 0 ] && [ -n "$SKIP_CASE" ] && [[ "data::live::$SKIP_CASE" == "$2"* ]]; then outcome=skipped; skipped=1; cause="SKIPPED: $SKIP_CASE"
-            elif [ "$matched" -eq 0 ]; then outcome=fail; cause="filter matched no test"
+            if [ "$matched" -eq 0 ]; then outcome=fail; cause="filter matched no test"
             elif [ "$code" -ne 0 ]; then outcome=fail; cause="cargo test exited $code"
             fi
             # The level is the file's `level` field (the product's own answer); its kind is the
@@ -589,14 +576,14 @@ jobs:
                 outcome=fail; cause="the detail line does not say level=$EXPECT_LEVEL"
               fi
             fi
-            [ "$outcome" != fail ] || { bad=1; echo "::error::$1 $2: $cause"; }
+            [ "$outcome" = pass ] || { bad=1; echo "::error::$1 $2: $cause"; }
             printf '{"target":"%s","name":"%s","outcome":"%s","tests_matched":%s,"passed":%s,"failed":%s,"skipped":%s,"cause":"%s"}\n' \
               "$1" "$2" "$outcome" "$matched" "$passed" "$failed" "$skipped" "$cause" >> "$RESULTS/sets.jsonl"
           }
           for f in $SETS; do run_set walls_live "$f" -p backend --test walls_live -- --ignored "$f" --nocapture; done
           # The data cases each bring a stack up in the one-CPU VM: side by side its calls time out
           # (run 50686611381: 15 of 18 on "HTTP 504: timed out after 30000 ms"), so they run one at a time.
-          for f in $DESKTOP; do one=; case "$f" in data*) one=--test-threads=1;; esac; run_set desktop_cases "$f" -p backend --test desktop_cases -- --ignored "$f" $one ${SKIP_CASE:+--skip "$SKIP_CASE"} --nocapture; done
+          for f in $DESKTOP; do one=; case "$f" in data*) one=--test-threads=1;; esac; run_set desktop_cases "$f" -p backend --test desktop_cases -- --ignored "$f" $one --nocapture; done
           # crate=filter; an empty filter runs the crate's whole lib suite.
           for p in $LIB; do
             c="${p%%=*}"; f="${p#*=}"

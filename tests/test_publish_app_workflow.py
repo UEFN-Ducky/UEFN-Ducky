@@ -768,10 +768,7 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
     assert "only" not in _jobs()["walls-macos"]["with"]
     assert 'only = os.environ.get("ONLY", "").split()' in select and "chosen = [e for e in chosen if e[\"id\"] in only]" in select
     assert '"group": "vm", "runner": vm_runner, "arch": "x64", "mode": "vm"' in select
-    # One case is left out on the standard runner, with its own SKIPPED line; the rest of its row runs.
-    assert 'SKIP_CASE_ON_STANDARD = {"vm-x64-data-c": "data_prune_keeps_protected_backups"}' in select
-    assert by["Test sets"]["env"]["SKIP_CASE"] == "${{ matrix.skip_case }}"
-    assert 'line="SKIPPED: $SKIP_CASE - ' in by["Test sets"]["run"] and '${SKIP_CASE:+--skip "$SKIP_CASE"} --nocapture; done' in by["Test sets"]["run"]
+    assert "SKIP_CASE" not in select and "SKIP_CASE" not in by["Test sets"]["run"]  # no single case is left out
     for job in ("guests", "cluster", "files", "data-a", "data-b", "data-c", "projects", "images", "soak-cycles", "soak-idle"):
         assert f'("vm-x64-{job}", ' in select, job
     assert mac_doc["jobs"]["walls"]["timeout-minutes"] == "${{ matrix.timeout }}"
