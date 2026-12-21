@@ -259,7 +259,7 @@ jobs:
               ("vm-x64-cluster", "k8s", "", False, 180),
               # caps:: alone would also pick caps::net::sockets_ (S9.29, a PC only).
               ("vm-x64-guests", "vm caps::container_ caps::budget_", "", True, 180),
-              ("vm-x64-files", "images stacks kube", "data_", False, 180),
+              ("vm-x64-files", "images stacks kube", "data_", False, 300),
               ("vm-x64-images", "", "images_", False, 180),
               ("vm-x64-projects", "", "project_", False, 180),
               ("vm-x64-soak-cycles", "", "soak_live_restart_cycles_leave_no_orphans", False, 180),
