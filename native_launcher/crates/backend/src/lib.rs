@@ -323,12 +323,21 @@ fn routes(api: Arc<api::Api>) -> Router {
         let call = move |api: State<Arc<api::Api>>, headers: HeaderMap, body: Bytes| own_limit(api, method, headers, body);
         waits = waits.route(&format!("/__panel_api/{method}"), post(call));
     }
+    // Every other Sandbox tab call may reach the VM's engine, where one command has a minute
+    // of its own and a call runs several: cut at 30 s on a slow engine, a click was answered
+    // "timed out" while its work went on unseen. They keep the guard, at the engine's scale.
+    let mut engine = Router::new();
+    for method in sandbox::panel::CATALOG.iter().map(|m| m.name).filter(|name| !own.contains(name)) {
+        let call = move |api: State<Arc<api::Api>>, headers: HeaderMap, body: Bytes| own_limit(api, method, headers, body);
+        engine = engine.route(&format!("/__panel_api/{method}"), post(call));
+    }
+    let engine = guard::wrap(engine.with_state(Arc::clone(&api)), SANDBOX_CALL_LIMIT);
     // The page's media and plugin files stream (a video plays for minutes): no call limit.
     // The page's boot report was only Python's log line.
     let files = files::serve::routes(Arc::clone(&api))
         .route("/__panel_boot", post(|| async { Json(json!({"ok": true})) }))
         .route("/__panel_open_files", post(open_files));
-    guard::wrap(routes, guard::CALL_LIMIT).merge(waits.with_state(api)).merge(files).merge(mcp)
+    guard::wrap(routes, guard::CALL_LIMIT).merge(engine).merge(waits.with_state(api)).merge(files).merge(mcp)
         // A message's files go inline as base64: axum's own 2 MB cap refused them. Big, not
         // unlimited: the largest is a 200 MB video (Settings → Videos), ~270 MB as base64,
         // and with no cap at all one request could take every byte of memory.
@@ -374,6 +383,10 @@ fn island_alert(title: &str, status: &str, detail: &str) {
         notify::alert(api, notify::Alert { title: title.into(), status: status.into(), detail: detail.into(), ..Default::default() });
     }
 }
+
+/// How long a Sandbox tab call may run: several engine commands, each with its own minute
+/// (`sandbox::vm::engine`), where [`guard::CALL_LIMIT`] is shorter than one of them.
+const SANDBOX_CALL_LIMIT: Duration = Duration::from_secs(5 * 60);
 
 async fn own_limit(api: State<Arc<api::Api>>, method: &str, headers: HeaderMap, body: Bytes) -> (StatusCode, Json<Value>) {
     api::router::call(api, Path(method.to_string()), headers, body).await
@@ -893,6 +906,29 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let reply = client.post(&url).header("content-type", "application/json").body(body).send().await.unwrap();
         assert_eq!(reply.status(), reqwest::StatusCode::OK);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_tab_call_is_answered_on_its_own_route_with_time_for_the_engine() {
+        // One engine command may take a minute and a machine look runs three: the 30 s every
+        // other route gets is shorter than one of them.
+        let command = crate::sandbox::vm::engine::CALL_LIMIT;
+        assert!(guard::CALL_LIMIT < command && SANDBOX_CALL_LIMIT >= command * 3);
+        let (api, dir) = api_in("sandbox-route");
+        let body = json!({"args": {}}).to_string();
+        // The method's own answer, asked without a route.
+        let (status, Json(direct)) = api::router::call(State(Arc::clone(&api)), Path("sandbox_checks".into()), local(), Bytes::from(body.clone())).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/__panel_api/sandbox_checks", listener.local_addr().unwrap());
+        // Building the routes panics if a tab method is routed twice.
+        tokio::spawn(async move { axum::serve(listener, routes(api)).await });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let reply = client.post(&url).header("content-type", "application/json").body(body).send().await.unwrap();
+        // The same answer through its route: a path no route serves answers no JSON at all.
+        assert_eq!(reply.status().as_u16(), status.as_u16());
+        let routed: Value = serde_json::from_str(&reply.text().await.unwrap()).expect("the method's JSON answer");
+        assert_eq!(routed.get("ok"), direct.get("ok"), "{routed} / {direct}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
