@@ -350,6 +350,38 @@ pub fn fail_if_left(left: &[String]) {
 /// How many times one case's clean-up looks at the Volumes page again after a stale remove.
 pub const STALE_LOOKS: usize = 5;
 
+/// A page load (a read) the backend cut at its 30 s (`HTTP 504`) is loaded again after a
+/// pause, as a person reloads it: in the one-CPU Mac test VM a load ran past the cut for
+/// minutes while the engine was busy, and an immediate reload only queued behind the first.
+pub fn page_again(load: impl FnMut() -> Result<Value, String>) -> Result<Value, String> {
+    page_again_after(load, std::time::Duration::from_secs(20))
+}
+
+fn page_again_after(mut load: impl FnMut() -> Result<Value, String>, pause: std::time::Duration) -> Result<Value, String> {
+    let mut out = load();
+    for _ in 0..8 {
+        if !out.as_ref().err().is_some_and(|why| why.contains("HTTP 504")) {
+            break;
+        }
+        std::thread::sleep(pause);
+        out = load();
+    }
+    out
+}
+
+#[test]
+fn a_cut_page_load_is_loaded_again_and_any_other_answer_stands() {
+    let none = std::time::Duration::ZERO;
+    let mut cut = 2;
+    let page = page_again_after(|| if cut > 0 { cut -= 1; Err("sandbox_volumes: HTTP 504: timed out after 30000 ms".into()) } else { Ok(json!({"generation": 4})) }, none);
+    assert_eq!(page.unwrap()["generation"], 4);
+    let mut loads = 0;
+    let refused = page_again_after(|| { loads += 1; Err("sandbox_volumes refused (invalid): no".into()) }, none);
+    assert!(refused.is_err() && loads == 1, "a refusal is the answer: {loads} loads");
+    let mut loads = 0;
+    assert!(page_again_after(|| { loads += 1; Err("HTTP 504".into()) }, none).is_err() && loads == 9, "{loads}");
+}
+
 /// A case's other clean-up rule: every volume its chats (`convs`) own is removed through the
 /// Volumes page, as the person removes one; what stays is named, so the case fails
 /// ([`fail_if_volumes_left`]). A page that doesn't answer is a leftover too, never "none".
@@ -362,7 +394,7 @@ pub fn remove_volumes(convs: &[&str], mut panel: impl FnMut(&str, Value) -> Resu
     let mut stale = 0;
     // ponytail: at most 32 removals per case; a case makes a handful.
     for _ in 0..32 + STALE_LOOKS {
-        let page = match panel("sandbox_volumes", json!({})) {
+        let page = match page_again(|| panel("sandbox_volumes", json!({}))) {
             Ok(page) => page,
             Err(why) => return [left, vec![format!("the Volumes page didn't answer: {why}")]].concat(),
         };

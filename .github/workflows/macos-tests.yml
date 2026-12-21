@@ -574,7 +574,9 @@ jobs:
               echo "$2: no test in $1 (cases)"; return 0
             fi
             outcome=pass; cause=""
-            if [ "$matched" -eq 0 ]; then outcome=fail; cause="filter matched no test"
+            # A filter whose only case is the one left out on this runner is skipped, not lost.
+            if [ "$matched" -eq 0 ] && [ -n "$SKIP_CASE" ] && [[ "data::live::$SKIP_CASE" == "$2"* ]]; then outcome=skipped; skipped=1; cause="SKIPPED: $SKIP_CASE"
+            elif [ "$matched" -eq 0 ]; then outcome=fail; cause="filter matched no test"
             elif [ "$code" -ne 0 ]; then outcome=fail; cause="cargo test exited $code"
             fi
             # The level is the file's `level` field (the product's own answer); its kind is the
@@ -587,7 +589,7 @@ jobs:
                 outcome=fail; cause="the detail line does not say level=$EXPECT_LEVEL"
               fi
             fi
-            [ "$outcome" = pass ] || { bad=1; echo "::error::$1 $2: $cause"; }
+            [ "$outcome" != fail ] || { bad=1; echo "::error::$1 $2: $cause"; }
             printf '{"target":"%s","name":"%s","outcome":"%s","tests_matched":%s,"passed":%s,"failed":%s,"skipped":%s,"cause":"%s"}\n' \
               "$1" "$2" "$outcome" "$matched" "$passed" "$failed" "$skipped" "$cause" >> "$RESULTS/sets.jsonl"
           }

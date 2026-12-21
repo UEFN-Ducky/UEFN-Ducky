@@ -1380,14 +1380,7 @@ impl Live {
     /// The Volumes page. It only reads, so a load the backend cut at its 30 s (HTTP 504: the
     /// engine looked at slowly, as in the one-CPU Mac test VM) is loaded again, as a person would.
     fn volumes(&self) -> R<Value> {
-        let mut out = self.panel("sandbox_volumes", json!({}));
-        for _ in 0..3 {
-            if !out.as_ref().err().is_some_and(|why| why.contains("HTTP 504")) {
-                break;
-            }
-            out = self.panel("sandbox_volumes", json!({}));
-        }
-        out
+        crate::support::page_again(|| self.panel("sandbox_volumes", json!({})))
     }
 
     /// This run's volume entries owned by `conv`, with the page's generation.
