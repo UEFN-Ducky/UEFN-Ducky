@@ -756,20 +756,22 @@ jobs:
           path: innoextract-bin
           key: innoextract-${{ env.INNOEXTRACT_SHA }}
 
+      # UCRT64, not MINGW64: MSYS2 no longer builds boost for MINGW64 (its recipe lists only
+      # ucrt64, clang64 and clangarm64), so MINGW64 has no mingw-w64-x86_64-boost to install.
       - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
         if: steps.innoextract.outputs.cache-hit != 'true'
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
             git
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-ninja
-            mingw-w64-x86_64-cmake
-            mingw-w64-x86_64-boost
-            mingw-w64-x86_64-zlib
-            mingw-w64-x86_64-bzip2
-            mingw-w64-x86_64-xz
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-boost
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-bzip2
+            mingw-w64-ucrt-x86_64-xz
 
       - name: Build innoextract
         if: steps.innoextract.outputs.cache-hit != 'true'
@@ -788,7 +790,7 @@ jobs:
           cmake --build . -j4 -- -k 0  # every error in one pass, not only the first
           mkdir -p ../../innoextract-bin
           cp innoextract.exe ../../innoextract-bin/
-          for dll in $(ldd innoextract.exe | grep mingw64 | awk '{print $3}'); do cp -v "$dll" ../../innoextract-bin/; done
+          for dll in $(ldd innoextract.exe | grep ucrt64 | awk '{print $3}'); do cp -v "$dll" ../../innoextract-bin/; done
 
       - name: innoextract runs
         shell: bash
