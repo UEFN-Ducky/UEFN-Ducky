@@ -55,21 +55,21 @@ pub fn machine_ready() -> bool {
 /// A look that may take long, answered within a limit: the look goes on on its own thread and
 /// a caller past the limit gets the last look's answer instead (None before any look ended).
 /// One look at a time; a caller that finds one in flight waits for it, never starts a second.
-pub struct Look {
-    last: std::sync::Mutex<Option<bool>>,
+pub struct Look<T = bool> {
+    last: std::sync::Mutex<Option<T>>,
     busy: std::sync::atomic::AtomicBool,
 }
 
-impl Look {
+impl<T: Clone + Send + 'static> Look<T> {
     pub const fn new() -> Self {
         Self { last: std::sync::Mutex::new(None), busy: std::sync::atomic::AtomicBool::new(false) }
     }
 
-    fn last(&self) -> Option<bool> {
-        *self.last.lock().unwrap_or_else(|e| e.into_inner())
+    fn last(&self) -> Option<T> {
+        self.last.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    pub fn within(&'static self, limit: Duration, look: impl FnOnce() -> bool + Send + 'static) -> Option<bool> {
+    pub fn within(&'static self, limit: Duration, look: impl FnOnce() -> T + Send + 'static) -> Option<T> {
         use std::sync::atomic::Ordering;
         if !self.busy.swap(true, Ordering::SeqCst) {
             let started = std::thread::Builder::new().name("sandbox-vm-look".into()).spawn(move || {

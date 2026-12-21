@@ -309,8 +309,17 @@ fn routes(api: Arc<api::Api>) -> Router {
     let mut waits = Router::new().route("/__panel_events", get(api::router::events)).route("/__panel_rpc", post(panel_rpc).get(panel_rpc_leg));
     // Free storage removes images one engine command after another (each with its own limit)
     // and reads the disk before and after: cut at 30 s on a slow engine, the person's click
-    // was answered "timed out" while the removal went on unseen.
-    for method in ["duckyos_login", "compile_verse_project", "push_verse_changes", "stage_video_attachment", "sandbox_storage_apply"] {
+    // was answered "timed out" while the removal went on unseen. A volume delete is the same:
+    // one engine command of up to 60 s per volume. A backup exports the whole volume and
+    // checks the archive, a restore reads it back, the backups list checks every archive, and
+    // an attach or detach restarts the target's service: all inside their own call.
+    #[rustfmt::skip]
+    let own = [
+        "duckyos_login", "compile_verse_project", "push_verse_changes", "stage_video_attachment",
+        "sandbox_storage_apply", "sandbox_volume_remove", "sandbox_delete_volumes",
+        "sandbox_backup", "sandbox_restore_copy", "sandbox_backups", "sandbox_volume_attach", "sandbox_volume_detach",
+    ];
+    for method in own {
         let call = move |api: State<Arc<api::Api>>, headers: HeaderMap, body: Bytes| own_limit(api, method, headers, body);
         waits = waits.route(&format!("/__panel_api/{method}"), post(call));
     }

@@ -1779,7 +1779,30 @@ impl Health for VmEngine {
         if self.ready_lately() {
             return EngineState::Ready;
         }
-        self.machine_state().engine_state()
+        self.state_looked().engine_state()
+    }
+}
+
+/// How long [`Health::state`] waits for a look at the machine before it answers with the last
+/// look's state.
+const STATE_LOOK: Duration = Duration::from_secs(8);
+
+impl VmEngine {
+    /// The machine's state for [`Health::state`]. The look is up to three programs of
+    /// [`CALL_LIMIT`] each, and a busy engine answers them slowly, while the tab's calls that
+    /// ask this are cut at 30 s: past [`STATE_LOOK`] the answer is the last look's state, and
+    /// the look goes on for the next caller. The first look of a run is waited out, as before.
+    /// ponytail: a machine stopped or started outside Ducky while a look is slow reads as it
+    /// was one look ago; the job that follows says so. Only this Ducky's own engine (the one
+    /// a thread can reach); any other looks directly.
+    fn state_looked(&self) -> MachineState {
+        static LOOK: super::pod_stats::Look<MachineState> = super::pod_stats::Look::new();
+        let Some(me) = started().filter(|global| std::ptr::eq(Arc::as_ptr(global), self)) else {
+            return self.machine_state();
+        };
+        LOOK.within(STATE_LOOK, move || me.machine_state())
+            .or_else(|| LOOK.within(CALL_LIMIT * 3, move || me.machine_state()))
+            .unwrap_or_else(|| self.machine_state())
     }
 }
 impl Commands for VmEngine {
