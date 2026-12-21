@@ -50,7 +50,9 @@ pub type Untested = Arc<Mutex<Vec<String>>>;
 pub const FILTERS: &[&str] = &["data::live::data_", "data::model::data_"];
 pub const MODEL_LIMIT: Duration = Duration::from_secs(30);
 /// One live case: brings stacks up in a fresh backend (an engine may set up on first use).
-pub const LIVE_LIMIT: Duration = Duration::from_secs(45 * 60);
+/// On macOS the test VM has one CPU (GitHub's Mac runner): a stack up takes minutes there, and
+/// the attach case, six stack ups, ran past 45 minutes on its own.
+pub const LIVE_LIMIT: Duration = Duration::from_secs(if cfg!(target_os = "macos") { 90 * 60 } else { 45 * 60 });
 const CALL: Duration = Duration::from_secs(120);
 const UP: Duration = Duration::from_secs(15 * 60);
 const READY: Duration = Duration::from_secs(180);
