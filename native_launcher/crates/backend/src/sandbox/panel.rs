@@ -2959,13 +2959,19 @@ impl VolumeEngine for PodmanVolumes {
     }
 }
 
+/// How long the Volumes page waits for the engine's volume list. The read holds the volume
+/// index lock ([`Volumes::adopt_listed`]) and the page's own call ends after 30 s: with a
+/// 30 s read a busy engine made the page time out (and every backup and stack up wait behind
+/// it) instead of showing the volumes the index already has.
+const LISTING_LIMIT: std::time::Duration = std::time::Duration::from_secs(8);
+
 impl PodmanVolumes {
     /// The engine's `ducky-vol-*` volumes, read as the VM removal reads them.
     fn listing(&self) -> Result<Vec<EngineVolume>, String> {
         use crate::sandbox::vm::engine::{self, Paths};
         let e = engine::started().ok_or("the container engine is not running")?;
         let cmd = engine::podman(e.os(), &Paths::this_ducky(), e.machine()).command(&["volume", "ls", "--format", "json"]);
-        let ran = engine::run_limited(cmd, std::time::Duration::from_secs(30)).map_err(|error| error.to_string())?;
+        let ran = engine::run_limited(cmd, LISTING_LIMIT).map_err(|error| error.to_string())?;
         if !ran.ok {
             return Err(format!("podman volume ls failed: {}", ran.stderr.trim()));
         }
@@ -4527,6 +4533,15 @@ mod tests {
         let theirs = into("mine", &[], 0);
         assert_eq!(theirs["code"], "not_found", "{theirs}");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_volumes_page_stops_waiting_for_the_engine_well_inside_its_own_call() {
+        // The page's call ends after 30 s; the read holds the index lock, so two pages in a row must fit.
+        assert!(LISTING_LIMIT.as_secs() * 2 < 30, "{LISTING_LIMIT:?}");
+        let store = Volumes::in_memory();
+        let slow = || Err::<Vec<EngineVolume>, String>("timed out after 8s".into());
+        assert!(adopt_for_tab(&store, "", slow, 5).is_empty(), "a slow engine adds nothing and the page goes on");
     }
 
     #[test]
