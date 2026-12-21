@@ -575,7 +575,9 @@ jobs:
               "$1" "$2" "$outcome" "$matched" "$passed" "$failed" "$skipped" "$cause" >> "$RESULTS/sets.jsonl"
           }
           for f in $SETS; do run_set walls_live "$f" -p backend --test walls_live -- --ignored "$f" --nocapture; done
-          for f in $DESKTOP; do run_set desktop_cases "$f" -p backend --test desktop_cases -- --ignored "$f" --nocapture; done
+          # The data cases each bring a stack up in the one-CPU VM: side by side its calls time out
+          # (run 50686611381: 15 of 18 on "HTTP 504: timed out after 30000 ms"), so they run one at a time.
+          for f in $DESKTOP; do one=; case "$f" in data*) one=--test-threads=1;; esac; run_set desktop_cases "$f" -p backend --test desktop_cases -- --ignored "$f" $one --nocapture; done
           # crate=filter; an empty filter runs the crate's whole lib suite.
           for p in $LIB; do
             c="${p%%=*}"; f="${p#*=}"
