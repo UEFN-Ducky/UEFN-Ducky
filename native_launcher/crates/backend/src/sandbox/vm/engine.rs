@@ -1510,7 +1510,7 @@ impl VmEngine {
 
     /// Nothing in flight and a check read Ready within [`READY_FRESH`]. Only a real check
     /// renews it, so a steady stream of jobs still looks again every few seconds.
-    fn ready_lately(&self) -> bool {
+    pub fn ready_lately(&self) -> bool {
         let w = self.work.lock().unwrap_or_else(|p| p.into_inner());
         w.job.is_none() && w.ready_at.is_some_and(|at| at.elapsed() < READY_FRESH)
     }

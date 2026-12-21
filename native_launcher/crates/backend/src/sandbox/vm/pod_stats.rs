@@ -45,9 +45,11 @@ pub fn parse(text: &str) -> Vec<Sample> {
 }
 
 /// True only when this run already made the engine and its machine is up. Never makes,
-/// sets up or starts anything.
+/// sets up or starts anything. A check that read Ready in the last few seconds stands: the
+/// look itself is two or three programs (seconds each, far more in a busy VM), and a page that
+/// looked again on every load ran past the 30 s its call gets.
 pub fn machine_ready() -> bool {
-    engine::started().is_some_and(|e| e.machine_state() == MachineState::Ready)
+    engine::started().is_some_and(|e| e.ready_lately() || e.machine_state() == MachineState::Ready)
 }
 
 /// The one `podman stats` call; None when the engine was never made or the call failed.
