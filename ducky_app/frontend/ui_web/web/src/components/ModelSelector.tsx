@@ -266,7 +266,7 @@ export function ModelSelector({
       // this through but still have to tell a coding agent from a provider.
       setCachedCodingAgents(res.agents || []);
     } catch {
-      setAgents([]);
+      // Keep the last list: opening the menu re-reads it, and one lost call must not empty it.
       setAgentsChecking(false);
     }
   }, []);
@@ -729,7 +729,8 @@ export function ModelSelector({
     onOpenChangeRef.current?.(true);
     histCountRef.current = 0;
     pushHist();
-    if (!agents.length) void loadAgents();
+    // Every open: a chat open for days kept the models it first loaded, without new ones.
+    void loadAgents();
     if (!catalogRows && !isModelsCatalogReady()) void loadModels();
   };
 

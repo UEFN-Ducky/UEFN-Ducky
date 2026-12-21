@@ -248,6 +248,29 @@ def test_an_invalidated_cache_reprobes_right_after_boot(monkeypatch) -> None:
         assert not (42.0 - base._detect_cache_at) < base._DETECT_TTL_SEC
 
 
+def test_a_change_during_a_probe_is_probed_again(monkeypatch) -> None:
+    """New models that land while the CLIs are probed were lost for 10 minutes: the running
+    probe published its older rows as fresh."""
+    started, release = threading.Event(), threading.Event()
+    _slow_adapter(monkeypatch, started, release)
+    monkeypatch.setattr(base, "_instant_detect_payload", lambda: {"agents": [{"id": "slow"}], "checking": True})
+    _reset_detect()
+    base.detect_all()
+    assert started.wait(5)
+    base.invalidate_detect_cache()
+    base.kick_detect_refresh()  # dropped: one is running
+    release.set()
+    _join_refreshes()
+    started.clear()
+    base.detect_all()
+    assert started.wait(5), "the change was never probed"
+    _join_refreshes()
+    started.clear()
+    base.detect_all()
+    _join_refreshes()
+    assert not started.is_set()  # once is enough
+
+
 def test_a_checking_agent_already_names_its_gateway(monkeypatch) -> None:
     """While its CLI probe runs, an agent shows under its gateway (setup, Settings → LLMs)."""
     from backend.uefn_plugins.plugin_host.testing import patch_host

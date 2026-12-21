@@ -378,6 +378,7 @@ _detect_cache: dict[str, Any] | None = None
 # 10 minutes of a Linux box's uptime, so a change in that window never re-probed.
 _NEVER = float("-inf")
 _detect_cache_at = _NEVER
+_detect_invalidations = 0
 _detect_refresh_lock = threading.Lock()
 _detect_refresh_inflight = False
 _detect_updated_hook: Any = None
@@ -439,9 +440,10 @@ def invalidate_detect_cache() -> None:
 
     Keeps the last payload so the picker does not block or flash Unavailable.
     """
-    global _detect_cache_at
+    global _detect_cache_at, _detect_invalidations
     with _detect_lock:
         _detect_cache_at = _NEVER
+        _detect_invalidations += 1
 
 
 def _instant_detect_payload() -> dict[str, Any]:
@@ -500,7 +502,9 @@ def kick_detect_refresh() -> None:
         _detect_refresh_inflight = True
 
     def _run() -> None:
-        global _detect_refresh_inflight
+        global _detect_refresh_inflight, _detect_cache_at
+        with _detect_lock:
+            seen = _detect_invalidations
         try:
             # Probe every adapter concurrently and publish each row as it lands.
             # One slow plugin (Codex fetching pricing pages) must not hold the
@@ -541,6 +545,11 @@ def kick_detect_refresh() -> None:
                 final = _detect_cache
             _save_detect(final)
         finally:
+            with _detect_lock:
+                # Something changed while this probe ran (a gateway's new models landed): its
+                # rows may predate that, so the next ask probes again.
+                if _detect_invalidations != seen:
+                    _detect_cache_at = _NEVER
             with _detect_refresh_lock:
                 _detect_refresh_inflight = False
             _notify_detect_updated()
