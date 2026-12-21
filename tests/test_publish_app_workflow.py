@@ -327,7 +327,16 @@ def test_the_linux_vm_rows_are_the_macs_vm_jobs_on_both_ubuntus():
     # Every filter of the Mac's VM jobs, in exactly one Linux VM row.
     mac = yaml.safe_load((ROOT / ".github" / "workflows" / "macos-tests.yml").read_text(encoding="utf-8"))
     select = next(s for s in mac["jobs"]["walls-select"]["steps"] if s.get("id") == "pick")["run"]
-    mac_words = sorted(w for sets, desktop in re.findall(r'\("vm-x64-[a-z-]+", "([^"]*)", "([^"]*)"', select) for w in (sets + " " + desktop).split())
+    mac_all = [w for sets, desktop in re.findall(r'\("vm-x64-[a-z-]+", "([^"]*)", "([^"]*)"', select) for w in (sets + " " + desktop).split()]
+    # The Mac runs the live data cases over three rows by name prefix (one row ran past its limit);
+    # together they are the Linux row's one `data_` filter, each case in exactly one of them.
+    data_prefixes = [w.removeprefix("data::live::") for w in mac_all if w.startswith("data::live::")]
+    data_src = (ROOT / "native_launcher/crates/backend/tests/desktop_cases/data.rs").read_text(encoding="utf-8")
+    data_cases = re.findall(r"^    (data_[a-z_]+) => ", data_src, re.M)
+    assert len(data_cases) >= 18 and data_prefixes
+    for case in data_cases:
+        assert sum(case.startswith(p) for p in data_prefixes) == 1, case
+    mac_words = sorted([w for w in mac_all if not w.startswith("data::live::")] + ["data_"])
     rows = re.findall(r'\("([a-z-]+)", "(walls_live|desktop_cases)", "([^"]+)", (True|False), (\d+), (\d+)\)', plan)
     assert len(rows) == 7 and mac_words
     assert sorted(w for _, _, filters, *_ in rows for w in filters.split()) == mac_words
@@ -759,7 +768,11 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
     assert "only" not in _jobs()["walls-macos"]["with"]
     assert 'only = os.environ.get("ONLY", "").split()' in select and "chosen = [e for e in chosen if e[\"id\"] in only]" in select
     assert '"group": "vm", "runner": vm_runner, "arch": "x64", "mode": "vm"' in select
-    for job in ("guests", "cluster", "files", "projects", "images", "soak-cycles", "soak-idle"):
+    # One case is left out on the standard runner, with its own SKIPPED line; the rest of its row runs.
+    assert 'SKIP_CASE_ON_STANDARD = {"vm-x64-data-c": "data_prune_keeps_protected_backups"}' in select
+    assert by["Test sets"]["env"]["SKIP_CASE"] == "${{ matrix.skip_case }}"
+    assert 'line="SKIPPED: $SKIP_CASE - ' in by["Test sets"]["run"] and '${SKIP_CASE:+--skip "$SKIP_CASE"} --nocapture; done' in by["Test sets"]["run"]
+    for job in ("guests", "cluster", "files", "data-a", "data-b", "data-c", "projects", "images", "soak-cycles", "soak-idle"):
         assert f'("vm-x64-{job}", ' in select, job
     assert mac_doc["jobs"]["walls"]["timeout-minutes"] == "${{ matrix.timeout }}"
     # The CPU override under the name the product's set-up reads.
