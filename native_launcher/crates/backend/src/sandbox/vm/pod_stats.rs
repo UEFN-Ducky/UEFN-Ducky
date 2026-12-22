@@ -118,31 +118,46 @@ pub fn machine_ready_for_page() -> bool {
 #[cfg(test)]
 mod look_tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A look that is slow until let go: no sleep a stalled PC could outlast.
+    fn wait_while(held: &AtomicBool) {
+        while held.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 
     #[test]
     fn a_slow_look_answers_within_the_limit_with_the_last_looks_answer() {
         static LOOK: Look = Look::new();
+        static HELD: AtomicBool = AtomicBool::new(true);
         let fast = Duration::from_millis(40);
-        assert_eq!(LOOK.within(Duration::from_secs(5), || true), Some(true), "a look inside the limit is the answer");
+        assert_eq!(LOOK.within(Duration::from_secs(60), || true), Some(true), "a look inside the limit is the answer");
         let slow = || {
-            std::thread::sleep(Duration::from_millis(400));
+            wait_while(&HELD);
             false
         };
-        let asked = std::time::Instant::now();
+        // It came back while the look is still held: the limit ended the wait, not the look.
         assert_eq!(LOOK.within(fast, slow), Some(true), "past the limit: the last look's answer");
-        assert!(asked.elapsed() < Duration::from_millis(300), "{:?}", asked.elapsed());
         // The slow look is still in flight: this caller waits for it and starts no second one.
-        assert_eq!(LOOK.within(Duration::from_secs(5), || panic!("a second look started")), Some(false));
+        let let_go = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(200));
+            HELD.store(false, Ordering::SeqCst);
+        });
+        assert_eq!(LOOK.within(Duration::from_secs(60), || panic!("a second look started")), Some(false));
+        let_go.join().unwrap();
     }
 
     #[test]
     fn before_any_look_ended_there_is_no_answer() {
         static LOOK: Look = Look::new();
+        static HELD: AtomicBool = AtomicBool::new(true);
         let slow = || {
-            std::thread::sleep(Duration::from_millis(300));
+            wait_while(&HELD);
             true
         };
         assert_eq!(LOOK.within(Duration::from_millis(20), slow), None);
+        HELD.store(false, Ordering::SeqCst);
     }
 }
 

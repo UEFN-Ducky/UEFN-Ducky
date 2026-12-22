@@ -1266,8 +1266,9 @@ const WSL_WATCH: &str = r#"
 $seen = @{}; $first = $true; $ours = '^(vmmem|wsl|podman|win-sshproxy|Ducky)'
 function Say($what) { Add-Content -LiteralPath $env:DUCKY_WSL_WATCH -Value ('{0} {1}' -f [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(), $what) }
 while ($true) {
-  $here = @{}
-  foreach ($p in Get-CimInstance Win32_Process) {
+  $here = @{}; $all = @(Get-CimInstance Win32_Process); $names = @{}
+  foreach ($p in $all) { $names[[string]$p.ProcessId] = $p.Name }
+  foreach ($p in $all) {
     $key = '{0}-{1}' -f $p.ProcessId, $p.CreationDate.Ticks
     $here[$key] = 1
     if ($seen.ContainsKey($key)) { continue }
@@ -1275,7 +1276,7 @@ while ($true) {
     if ($first) { continue }
     $line = ''
     if ($p.Name -match $ours) { $line = [string]$p.CommandLine; if ($line.Length -gt 300) { $line = '...' + $line.Substring($line.Length - 300) } }
-    Say ('ran {0} pid {1} parent {2} {3}' -f $p.Name, $p.ProcessId, $p.ParentProcessId, $line)
+    Say ('ran {0} pid {1} parent {2} ({3}) {4}' -f $p.Name, $p.ProcessId, $p.ParentProcessId, $names[[string]$p.ParentProcessId], $line)
   }
   foreach ($key in @($seen.Keys)) {
     if ($here.ContainsKey($key)) { continue }

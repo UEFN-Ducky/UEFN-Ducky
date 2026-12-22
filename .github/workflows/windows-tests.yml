@@ -698,7 +698,9 @@ jobs:
           head=$(git rev-parse HEAD)
           [ "$head" = "$COMMIT" ] || { echo "::error::checked out $head, not the candidate $COMMIT"; exit 1; }
       # WSL cases only: turn WSL 2 on first, as lima's CI does. A failure here becomes the
-      # case's recorded limitation, never hidden (the step itself always goes on).
+      # case's recorded limitation, never hidden (the step itself always goes on). The update asks
+      # GitHub for the newest WSL, which refuses a busy runner now and then (cluster-x64:
+      # `Wsl/UpdatePackage/HTTP_E_STATUS_FORBIDDEN`): it is asked again for up to 10 minutes.
       - name: WSL 2 setup
         id: wsl_setup
         if: ${{ matrix.cap == 'wsl' }}
@@ -707,10 +709,15 @@ jobs:
           $fail = @()
           foreach ($cmd in '--set-default-version 2', '--shutdown', '--update') {
             $wslArgs = $cmd -split ' '
-            $global:LASTEXITCODE = 0
-            try { $out = ((& wsl.exe @wslArgs 2>&1) | Out-String) -replace "`0", '' } catch { $out = $_.Exception.Message; $global:LASTEXITCODE = 1 }
-            $code = $LASTEXITCODE
-            "wsl $cmd -> exit $code"; $out
+            $tries = if ($cmd -eq '--update') { 6 } else { 1 }
+            for ($try = 1; $try -le $tries; $try++) {
+              $global:LASTEXITCODE = 0
+              try { $out = ((& wsl.exe @wslArgs 2>&1) | Out-String) -replace "`0", '' } catch { $out = $_.Exception.Message; $global:LASTEXITCODE = 1 }
+              $code = $LASTEXITCODE
+              "wsl $cmd -> exit $code"; $out
+              if ($code -eq 0 -or $try -eq $tries) { break }
+              Start-Sleep -Seconds 120
+            }
             if ($code -ne 0) {
               $first = ($out -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
               $fail += "wsl $cmd exited ${code}: $first"
@@ -718,6 +725,26 @@ jobs:
           }
           "limitation=$($fail -join '; ')" >> $env:GITHUB_OUTPUT
           exit 0
+      # GitHub's own runner agent (provjobd) runs `wsl -u root -e ls` in the default distro every
+      # half minute. With Ducky's VM the only distro, that started the VM again after its idle stop
+      # (soak-x64: `idle restart at 902.6280595s`). The soak row gets a small distro first, which
+      # stays the default: the agent's calls go there. Without it the row fails, never "unsupported".
+      - name: Default distro
+        if: ${{ matrix.case == 'soak-x64' && steps.wsl_setup.outputs.limitation == '' }}
+        shell: pwsh
+        env:
+          ROOTFS: https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.10-x86_64.tar.gz
+          ROOTFS_SHA256: d225c786541b5ae5ba006ef541701d9ecc7e732bd16317c08adfb93212345efa
+        run: |
+          $tar = "$env:RUNNER_TEMP\default-distro.tar.gz"
+          Invoke-WebRequest $env:ROOTFS -OutFile $tar -MaximumRetryCount 5 -RetryIntervalSec 20
+          $got = (Get-FileHash $tar -Algorithm SHA256).Hash
+          if ($got -ne $env:ROOTFS_SHA256) { "::error::the default distro's download has SHA-256 $got"; exit 1 }
+          $out = ((wsl.exe --import runner-default "$env:RUNNER_TEMP\default-distro" $tar --version 2 2>&1) | Out-String) -replace "`0", ''
+          if ($LASTEXITCODE -ne 0) { "::error::wsl --import exited ${LASTEXITCODE}: $out"; exit 1 }
+          (wsl.exe --list --verbose | Out-String) -replace "`0", ''
+          wsl.exe -u root -e ls
+          exit $LASTEXITCODE
       # What this runner can hold, before a minute is spent building: caps.json plus the
       # outputs supported (true/false) and limitation (the runner's real reason).
       - name: Capabilities
