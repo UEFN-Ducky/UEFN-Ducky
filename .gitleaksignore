@@ -23,3 +23,6 @@ a0ef3daa5bbceb667f117559b75c33fd1348f24e:native_launcher/crates/backend/src/sand
 # Vendored mxc-sdk 1.2.0 (untouched crates.io source) test: a sequential hex sandbox id
 # ("0123456789abcdef…"), not a credential.
 d164d29d656439d4f62929793ca4359019851cdb:native_launcher/vendor/mxc-sdk/src/backends/nvx/crate_runtime.rs:generic-api-key:1425
+# walls_live tools.rs test an_inherited_handle_leaks_only_when_it_reads_the_secret: a made-up
+# walls canary ("ducky-walls-canary-<pid>-<time>"), never a credential; the test now builds it at run time.
+85eb95f91df503ad3b7692f2dce2dd4d363a5c7b:native_launcher/crates/backend/tests/walls_live/tools.rs:generic-api-key:1808
