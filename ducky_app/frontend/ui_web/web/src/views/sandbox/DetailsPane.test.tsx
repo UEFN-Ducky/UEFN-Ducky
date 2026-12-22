@@ -114,6 +114,21 @@ describe("DetailsPane", () => {
     await waitFor(() => expect(fetchRules).toHaveBeenCalledTimes(2));
   });
 
+  it("has the person's Allow local servers switch where Windows' walls keep ports closed, and only there", async () => {
+    let open = false;
+    const fetchRules = vi.fn(async () => rules({ walls_backend: "processcontainer", network: { internet: true, home_network: false, this_pc: open } }));
+    render(<DetailsPane row={fixtureRow()} fetchRules={fetchRules} />);
+    const toggle = (await screen.findByRole("switch", { name: "Allow local servers" })) as HTMLInputElement;
+    expect(toggle.checked).toBe(false);
+    open = true;
+    cleanup();
+    render(<DetailsPane row={fixtureRow()} fetchRules={fetchRules} />);
+    expect(((await screen.findByRole("switch", { name: "Allow local servers" })) as HTMLInputElement).checked).toBe(true);
+    cleanup();
+    render(<DetailsPane row={fixtureRow()} rules={rules({ walls_backend: "seatbelt" })} />);
+    expect(screen.queryByRole("switch")).toBeNull();
+  });
+
   it("shows a read error instead of walls", async () => {
     const fetchRules = vi.fn(async () => {
       throw new Error("backend down");

@@ -34,6 +34,7 @@ import type {
   SandboxInspection,
   SandboxJob,
   SandboxLogLine,
+  SandboxLimits,
   SandboxOverview,
   SandboxPage,
   SandboxRefusal,
@@ -76,6 +77,7 @@ import type { InspectApi } from "./sandbox/InspectPane";
 import type { SetBudget, SetLimits } from "./sandbox/LimitsPopover";
 import type { LogsReply, LogsRequest, LogsRowKind } from "./sandbox/LogsPane";
 import { NETWORK_COMMANDS, type NetworkRow } from "./sandbox/NetworksPage";
+import { plainName } from "./sandbox/plainName";
 import { NO_PROJECT_CHAT, PROJECT_COMMANDS, type ProjectListProps, type ProjectRow, type ProjectSetup, type ProjectState } from "./sandbox/ProjectList";
 import type { CreateRefusal, RunImageApi, RunImageProps } from "./sandbox/RunImage";
 import type { MetricsFetch, PodFigure, PodsFetch } from "./sandbox/StatsPane";
@@ -218,6 +220,8 @@ export type NetMemberRow = SandboxRow & { members?: NetMember[]; health?: Health
 interface WireDetail {
   project?: string;
   service?: string;
+  /** The name its chat gave a lone container. */
+  given?: string;
   pod?: string;
   cluster?: string;
   box?: boolean;
@@ -281,14 +285,16 @@ export function fromWire(wire: readonly SandboxRow[]): SandboxRow[] {
       continue;
     }
     const ports = d.ports ?? [];
-    const row: NetMemberRow = { ...r, kind: "container", image: d.image || undefined, ports, health: d.health ?? undefined };
+    const row: NetMemberRow = {
+      ...r, kind: "container", name: d.given || plainName(r.name, r.conv_id), container: r.name, image: d.image || undefined, ports, health: d.health ?? undefined,
+    };
     if (d.project) {
       const id = `${STACK_ID}${r.conv_id ?? ""}/${d.project}`;
-      const stack = stacks.get(id) ?? { ...r, id, kind: "stack", name: d.project, project: d.project, image: undefined, ports: [], meter: undefined, limits: undefined };
+      const stack = stacks.get(id) ?? { ...r, id, kind: "stack", name: plainName(d.project, r.conv_id), project: d.project, image: undefined, ports: [], meter: undefined, limits: undefined };
       stack.ports = [...new Set([...(stack.ports ?? []), ...ports])].sort((a, b) => a - b);
       if (r.state === "running") stack.state = "running";
       stacks.set(id, stack);
-      Object.assign(row, { parent_id: id, project: d.project, name: d.service || r.name, container: r.name });
+      Object.assign(row, { parent_id: id, project: d.project, name: d.service || row.name });
     }
     out.push(row);
     for (const net of d.networks ?? []) {
@@ -308,13 +314,18 @@ export function fromWire(wire: readonly SandboxRow[]): SandboxRow[] {
     const convs = [...new Set(members.map((m) => m.conv_id))];
     const first = items.find((r) => r.id === members[0].id)!;
     const net: NetMemberRow = {
-      id: name, kind: "network", name, state: "running", budget: first.budget, updated: first.updated, stale: first.stale,
+      id: name, kind: "network", name: plainName(name), state: "running", budget: first.budget, updated: first.updated, stale: first.stale,
       conv_id: convs.length === 1 ? convs[0] : undefined, members,
     };
     out.push(net);
   }
   return out;
 }
+
+/** The title of a row's chat. A sandbox with no title yet is named by the chat's id, which says
+ *  nothing to a person: none then. */
+const chatTitle = (r: SandboxRow): string | undefined =>
+  r.chat_title || (r.kind === "sandbox" && r.name !== r.conv_id ? r.name : undefined);
 
 /** A group per sandbox (also one with no rows); networks become 'shared' tags, stack services nest. */
 export function groupSandboxRows(rows: readonly SandboxRow[]): SandboxGroup[] {
@@ -330,10 +341,8 @@ export function groupSandboxRows(rows: readonly SandboxRow[]): SandboxGroup[] {
   };
   for (const r of rows) {
     const g = get(r.conv_id ?? "");
-    if (r.kind === "sandbox") {
-      g.sandbox = r;
-      g.title = r.name;
-    } else if (r.kind === "network") {
+    if (r.conv_id) g.title = chatTitle(r) ?? g.title;
+    if (r.kind === "sandbox") g.sandbox = r; else if (r.kind === "network") {
       const members = (r as NetMemberRow).members;
       // A network several sandboxes share is a tag on each of them.
       if (members && !r.conv_id) for (const c of new Set(members.map((m) => m.conv_id))) get(c).shared.push(r.name);
@@ -403,6 +412,10 @@ function RowUse({ row, use, services }: { row: SandboxRow; use: Use | null; serv
 }
 
 const WALL_LABEL: Record<SandboxWall, string> = { native: "Walled", linux_vm: "Walled · Linux VM", none: "Not walled" };
+
+/** A sandbox's own walls, as its row names them (`walls_tag`). */
+const wallOf = (r?: SandboxRow): SandboxWall | undefined =>
+  r?.walls === "native" ? "native" : r?.walls === "vm" ? "linux_vm" : r?.walls === "off" || r?.walls === "none" ? "none" : undefined;
 
 /** The walls chip; pressing it opens the sandbox's details (what its walls allow). */
 function WallsBadge({ wall, title, onOpen }: { wall?: SandboxWall; title: string; onOpen: () => void }) {
@@ -702,7 +715,7 @@ export function makeRunImageApi(env: Pick<ShellEnv, "chatId" | "generation" | "r
     if (refused(r)) return r as CreateRefusal;
     const name = (r as { name?: string }).name ?? spec.name;
     const { all } = await fetchAllRows().catch(() => ({ all: [] as SandboxRow[] }));
-    const containers = all.filter((x) => x.kind === "container" && x.name === name);
+    const containers = all.filter((x) => x.kind === "container" && (x.name === name || (x as NetMemberRow).container === name));
     const row = containers.find((x) => x.conv_id === chat) ?? containers[0];
     const rowId = row?.id ?? "";
     env.reload(); // list again so the new row shows
@@ -724,6 +737,8 @@ const panelMetrics: MetricsFetch = (rowIds, since, range) => panelCall("sandbox_
 /** `sandbox_metrics`' figures now: one per measured row (by meter name and chat), the VM and the PC. */
 export interface MetricsNow {
   rows?: { name: string; sandbox: string; cpu_percent: number; memory_mb: number }[];
+  /** Every row's cap now, by the same names. */
+  limits?: ({ sandbox: string; name: string } & SandboxLimits)[];
   vm?: { memory_mb: number } | null;
   pc?: { free_mb: number } | null;
   at_ms?: number;
@@ -732,12 +747,22 @@ export interface MetricsNow {
 /** The rows with their meters from `sandbox_metrics`: wire rows carry none, so every row read
  *  "CPU — · —" and the totals "Sandboxes: —". A row the meter didn't measure keeps none. */
 export function withMeters(rows: readonly SandboxRow[], now: MetricsNow | null): SandboxRow[] {
-  const byKey = new Map((now?.rows ?? []).map((m) => [`${m.sandbox}\n${m.name}`, m]));
+  // An app's meter is named `<chat>/<app>`.
+  const key = (chat: string, name: string) => `${chat}\n${name.startsWith(`${chat}/`) ? name.slice(chat.length + 1) : name}`;
+  const meters = new Map((now?.rows ?? []).map((m) => [key(m.sandbox, m.name), m]));
+  const caps = new Map((now?.limits ?? []).map((c) => [key(c.sandbox, c.name), c]));
   const at = Math.floor((now?.at_ms ?? Date.now()) / 1000);
   return rows.map((r) => {
-    // A stack's container is listed by its service; the meter names it by container.
-    const m = byKey.get(`${r.conv_id ?? ""}\n${(r as NetMemberRow).container ?? r.name}`);
-    return m ? { ...r, stale: false, meter: { memory_mb: m.memory_mb, cpu_percent: m.cpu_percent, at } } : r;
+    // Read under the engine's own name: the row shows its service's, or a shorter one.
+    const k = key(r.conv_id ?? "", (r as NetMemberRow).container ?? (r.kind === "stack" && r.project ? r.project : r.name));
+    const m = meters.get(k);
+    const cap = r.kind === "sandbox" ? undefined : caps.get(k);
+    if (!m && !cap) return r;
+    return {
+      ...r,
+      ...(m ? { stale: false, meter: { ...r.meter, memory_mb: m.memory_mb, cpu_percent: m.cpu_percent, at } } : {}),
+      ...(cap ? { limits: { memory_mb: cap.memory_mb, cpus: cap.cpus, enforced_by: cap.enforced_by } } : {}),
+    };
   });
 }
 const panelPods: PodsFetch = async (rowId) => (await unwrap<{ pods: PodFigure[] }>(panelCall("sandbox_pods", rowId))).pods;
@@ -853,7 +878,7 @@ const projectState = (r: SandboxRow): ProjectState =>
 export function rowsForPage(page: SandboxPageId, all: readonly SandboxRow[]): SandboxContractRow[] {
   const byId = new Map(all.map((r) => [r.id, r]));
   // A chat is shown by its name, never its id.
-  const chats = new Map(all.filter((r) => r.kind === "sandbox" && r.conv_id).map((r) => [r.conv_id!, r.name]));
+  const chats = new Map(all.flatMap((r) => (r.conv_id && chatTitle(r) ? [[r.conv_id, chatTitle(r)!] as const] : [])));
   switch (page) {
     case "images":
       // `sandbox_rows` sends an image's size and build time in its `detail` (podman's own answer), never a meter.
@@ -863,7 +888,7 @@ export function rowsForPage(page: SandboxPageId, all: readonly SandboxRow[]): Sa
           id: r.id, name: r.name, size_mb: typeof d.size_mb === "number" && d.size_mb > 0 ? d.size_mb : null,
           created: typeof d.created === "number" && d.created > 0 ? d.created : 0, conv_id: r.conv_id, stale: r.stale, updated: r.updated,
           chat_title: chats.get(r.conv_id ?? ""),
-          in_use_by: all.filter((c) => c.kind === "container" && c.image === r.name).map((c) => (c.project ? `${c.project} › ${c.name}` : c.name)),
+          in_use_by: all.filter((c) => c.kind === "container" && c.image === r.name).map((c) => (c.project ? `${plainName(c.project, c.conv_id)} › ${c.name}` : c.name)),
         };
       });
     case "stacks":
@@ -928,7 +953,8 @@ function commandsFor(page: SandboxPageId, overview: SandboxOverview | null): San
         ...(overview && !engineUp(overview.engine) ? [{ id: VM_START_COMMAND, label: "Start the engine" }] : []),
       ];
     case "networks":
-      return Object.values(NETWORK_COMMANDS).map((id) => ({ id, label: id.replace(/_/g, " ") }));
+      // No publish: a running container's ports can't change, and no backend recreates one for it yet.
+      return [NETWORK_COMMANDS.join, NETWORK_COMMANDS.leave, NETWORK_COMMANDS.logs].map((id) => ({ id, label: id.replace(/_/g, " ") }));
     case "stacks":
       return Object.values(PROJECT_COMMANDS).map((id) => ({ id, label: id.replace(/-/g, " ") }));
     default:
@@ -979,7 +1005,7 @@ export function panelTransport(env: ShellEnv): SandboxTransport {
         case "open-compose":
           return env.goTo("stacks");
         default: {
-          // clear, delete-volumes, vm_start, network_join/leave, service_publish: the backend's own method.
+          // clear, delete-volumes, vm_start, network_join/leave: the backend's own method.
           const r = await panelCall(`sandbox_${commandId.replace(/-/g, "_")}`, rowIds, gen);
           if (refused(r)) throw new CallError({ error: r.error ?? "Refused", fix: r.fix });
         }
@@ -1651,7 +1677,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
     rows: () => live.current.rows ?? [],
     open: (rowId, t) => live.current.pick({ kind: "row", id: rowId }, t),
     openByName: (name, t) => {
-      const hit = (live.current.rows ?? []).find((r) => r.name === name && r.kind !== "sandbox");
+      const hit = (live.current.rows ?? []).find((r) => (r.name === name || (r as NetMemberRow).container === name) && r.kind !== "sandbox");
       if (hit) live.current.pick({ kind: "row", id: hit.id }, t);
     },
     goTo: (id) => setPage(id),
@@ -1723,7 +1749,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
   /** Clear deletes each sandbox's files, apps and containers; its named volumes are kept. */
   const clear = async (picked: SandboxGroup[]) => {
     const kept = picked.flatMap((g) => g.rows.filter((r) => r.kind === "volume").map((r) => r.name));
-    const mb = picked.reduce((n, g) => n + (g.sandbox?.meter?.disk_mb ?? 0), 0);
+    const mb = picked.reduce((n, g) => n + (g.sandbox?.disk_mb ?? 0), 0);
     const convs = picked.map((g) => g.convId).filter(Boolean);
     const ok = await confirmFromHost({
       title: picked.length === 1 ? `Clear ${picked[0].title}?` : `Clear ${picked.length} sandboxes?`,
@@ -1846,7 +1872,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
                   onClick={() => void openLimits()}>Limits</button>
               ) : (
                 <RowLimitsButton row={r} setLimits={panelSetLimits} className="sandbox-tab__limits"
-                  title={nested && r.project ? `${r.project} › ${r.name}` : r.name} />
+                  title={nested && r.project ? `${plainName(r.project, r.conv_id)} › ${r.name}` : r.name} />
               )}
             </Suspense>
           ) : null}
@@ -2103,7 +2129,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
             {groups.length && !shown.length ? <p className="sandbox-tab__muted" role="status">Nothing matches.</p> : null}
             {shown.map(({ g, visible, services }) => {
               const selected = selection?.kind === "group" && selection.key === g.key;
-              const size = g.sandbox?.meter?.disk_mb;
+              const size = g.sandbox?.disk_mb;
               const inUse = sumOf(g.rows.filter(isRunning).map((r) => useOf(r, g.services.get(r.id)))).memory_mb;
               const limit = shownCount[g.key] ?? SANDBOX_ROWS_PAGE;
               const left = visible.length - limit;
@@ -2117,7 +2143,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
                       ) : g.title}
                     </h3>
                     <span className="sandbox-tab__meta">
-                      <WallsBadge wall={overview?.wall} title={g.title} onOpen={() => pick({ kind: "group", key: g.key }, "details")} />
+                      <WallsBadge wall={wallOf(g.sandbox) ?? overview?.wall} title={g.title} onOpen={() => pick({ kind: "group", key: g.key }, "details")} />
                       {size || inUse ? <span>{[size ? fmtMb(size) : "", inUse ? `${fmtMb(inUse)} in use` : ""].filter(Boolean).join(" · ")}</span> : null}
                       {g.shared.map((name) => <span key={name} className="sandbox-tab__tag">shared: {name}</span>)}
                     </span>

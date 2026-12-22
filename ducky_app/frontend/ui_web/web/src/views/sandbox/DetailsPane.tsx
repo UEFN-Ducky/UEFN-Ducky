@@ -1,7 +1,8 @@
 // Details for the selected sandbox row (S8.20): how it was started, what it uses, and for a
 // sandbox, what its walls let it reach and what they last blocked. Env values are never drawn:
 // only `env_names` are. The rules are read fresh on every selection (a new worktree changes them).
-import { useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { LocalServersSwitch, canAllowLocal } from "../../components/SandboxSection";
 import type { SandboxRow, SandboxWall } from "../../types/panel";
 import { sandboxMeterMissing } from "../../types/sandboxFixtures";
 import styles from "./DetailsPane.module.css";
@@ -126,8 +127,10 @@ function useRules(row: SandboxRow | null, given: SandboxRules | null | undefined
     error: "",
     loading: false,
   });
+  const [asked, setAsked] = useState(0);
+  const reload = useCallback(() => setAsked((n) => n + 1), []);
   const convId = row?.conv_id ?? "";
-  const key = row ? `${row.id}:${row.updated}` : "";
+  const key = row ? `${row.id}:${row.updated}:${asked}` : "";
   useEffect(() => {
     if (given !== undefined || !fetchRules || !convId) {
       setState({ rules: null, error: "", loading: false });
@@ -142,10 +145,10 @@ function useRules(row: SandboxRow | null, given: SandboxRules | null | undefined
     );
     return () => ctl.abort();
   }, [key, convId, given, fetchRules]);
-  return given !== undefined ? { rules: given, error: "", loading: false } : state;
+  return { ...(given !== undefined ? { rules: given, error: "", loading: false } : state), reload };
 }
 
-function WallsSection({ rules }: { rules: SandboxRules }) {
+function WallsSection({ rules, convId, onChanged }: { rules: SandboxRules; convId: string; onChanged: () => void }) {
   const [showRead, setShowRead] = useState(false);
   const badgeClass = rules.walls === "none" ? styles.badgeNone : styles.badge;
   return (
@@ -194,6 +197,10 @@ function WallsSection({ rules }: { rules: SandboxRules }) {
           {text}
         </p>
       ))}
+      {/* What the refusals point the person to: Windows' walls keep a server in here closed until they allow it. */}
+      {convId && rules.walls === "native" && canAllowLocal({ walls: "native", walls_backend: rules.walls_backend }) ? (
+        <LocalServersSwitch convId={convId} on={rules.network.this_pc} onDone={onChanged} />
+      ) : null}
       <h4 className={styles.heading}>Last blocked</h4>
       {rules.blocked.length ? (
         <ul className={styles.list} aria-label="Last blocked">
@@ -213,7 +220,7 @@ function WallsSection({ rules }: { rules: SandboxRules }) {
 }
 
 export default function DetailsPane({ row, details, sandbox, rules: given, fetchRules, inspect, hidden }: DetailsPaneProps) {
-  const { rules, error, loading } = useRules(row, given, fetchRules);
+  const { rules, error, loading, reload } = useRules(row, given, fetchRules);
   if (!row) {
     return (
       <aside className={styles.pane} aria-label="Details">
@@ -262,7 +269,7 @@ export default function DetailsPane({ row, details, sandbox, rules: given, fetch
         </section>
       )}
       {rules ? (
-        <WallsSection rules={rules} />
+        <WallsSection rules={rules} convId={row.conv_id ?? ""} onChanged={reload} />
       ) : loading ? (
         <p className={styles.muted}>Reading the walls…</p>
       ) : error ? (

@@ -1354,7 +1354,6 @@ export interface SandboxMeter {
   cpu_percent: number;
   /** Unix seconds the meter was read. */
   at: number;
-  disk_mb?: number;
   net_in_kbps?: number;
   net_out_kbps?: number;
 }
@@ -1384,6 +1383,12 @@ export interface SandboxRow {
   parent_id?: string;
   limits?: SandboxLimits;
   meter?: SandboxMeter | null;
+  /** The title of the chat the row belongs to; absent when it has none. */
+  chat_title?: string;
+  /** A sandbox's size on disk; absent until it was measured once. */
+  disk_mb?: number;
+  /** A sandbox's or app's own walls. */
+  walls?: "native" | "vm" | "off" | "none";
 }
 
 export interface SandboxBudget {

@@ -54,6 +54,7 @@ import {
   panelTransport,
   rowsForPage,
   fromWire,
+  groupSandboxRows,
   rollUpHealth,
   containersCounted,
   kubeChats,
@@ -96,9 +97,9 @@ it("a tab job's follow-up stops once the tab closes", async () => {
 
 const sandboxCss = readFileSync("src/theme/styles/sandbox.css", "utf8"); // vitest runs in the web folder
 
-const meter = (memory_mb: number, disk_mb?: number) => ({ memory_mb, cpu_percent: 1, at: 1, ...(disk_mb ? { disk_mb } : {}) });
+const meter = (memory_mb: number) => ({ memory_mb, cpu_percent: 1, at: 1 });
 const ROWS: SandboxRow[] = [
-  fixtureRow({ id: "sb-1", kind: "sandbox", name: "Chat padding and bullets", conv_id: "c1", ports: [], image: undefined, meter: meter(0, 212) }),
+  fixtureRow({ id: "sb-1", kind: "sandbox", name: "Chat padding and bullets", conv_id: "c1", ports: [], image: undefined, meter: undefined, disk_mb: 212 }),
   fixtureRow({ id: "app-1", kind: "app", name: "ducky-ui-dev", conv_id: "c1", budget: "apps", ports: [63466], image: undefined, meter: meter(212) }),
   fixtureRow({ id: "stack-1", kind: "stack", name: "shop", conv_id: "c1", ports: [] }),
   fixtureRow({ id: "svc-1", kind: "container", name: "shop-db", conv_id: "c1", parent_id: "stack-1", state: "stopped", meter: null }),
@@ -1129,6 +1130,39 @@ it("Use and limits: each row gets its meter from sandbox_metrics, so nothing rea
   );
   // A row the meter didn't measure keeps no meter ("—"), never a zero.
   expect(withMeters(rows, null).every((r) => r.meter === undefined)).toBe(true);
+});
+
+it("rows read by the names their chat gave them, under the chat's title, with their use and caps", () => {
+  const chat = "b2e65e88-ecd9-49b7-9e34-e0d9a5c51312";
+  const app = { id: `app:${chat}/vite`, kind: "app", name: "vite", state: "running", conv_id: chat, chat_title: "Build shop API", updated: 1 } as never as SandboxRow;
+  const box = { id: `sandbox:${chat}`, kind: "sandbox", name: "Build shop API", state: "open", conv_id: chat, chat_title: "Build shop API", disk_mb: 2150, walls: "native", updated: 1 } as never as SandboxRow;
+  const rows = fromWire([
+    box, app,
+    wire("ctr-web", "ducky-7d4f8670-shop-web-1", "running", { project: "ducky-7d4f8670-shop", service: "web", networks: ["ducky-7d4f8670-shop_default"] }, chat),
+    wire("ctr-pg", `ducky-${chat}-postgres-test`, "running", {}, chat),
+  ]);
+  const name = (id: string) => rows.find((r) => r.id === id)?.name;
+  expect(rows.find((r) => r.kind === "stack")).toMatchObject({ name: "shop", project: "ducky-7d4f8670-shop" });
+  expect([name("ctr-web"), name("ctr-pg"), rows.find((r) => r.kind === "network")?.name]).toEqual(["web", "postgres-test", "shop_default"]);
+
+  const metered = withMeters(rows, {
+    rows: [
+      { name: `${chat}/vite`, sandbox: chat, cpu_percent: 4, memory_mb: 120 },
+      { name: "ducky-7d4f8670-shop", sandbox: chat, cpu_percent: 14, memory_mb: 1331 },
+      { name: `ducky-${chat}-postgres-test`, sandbox: chat, cpu_percent: 1, memory_mb: 60 },
+    ],
+    limits: [
+      { sandbox: chat, name: "vite", memory_mb: 4096, cpus: 4, enforced_by: "watchdog" },
+      { sandbox: chat, name: `ducky-${chat}-postgres-test`, memory_mb: 512, cpus: 1, enforced_by: "os" },
+    ],
+  });
+  const row = (id: string) => metered.find((r) => r.id === id);
+  expect(row(app.id)).toMatchObject({ meter: { memory_mb: 120 }, limits: { memory_mb: 4096, enforced_by: "watchdog" } });
+  expect(row("ctr-pg")).toMatchObject({ meter: { memory_mb: 60 }, limits: { memory_mb: 512, cpus: 1, enforced_by: "os" } });
+  expect(metered.find((r) => r.kind === "stack")?.meter?.memory_mb).toBe(1331);
+  expect(groupSandboxRows(metered).map((g) => [g.title, g.sandbox?.disk_mb])).toEqual([["Build shop API", 2150]]);
+  // No title yet: never the chat's id.
+  expect(groupSandboxRows([{ ...box, name: chat, chat_title: undefined }])[0].title).toBe("Chat sandbox");
 });
 
 it("Activity: a tab job the backend lists shows its action, times and outcome", () => {

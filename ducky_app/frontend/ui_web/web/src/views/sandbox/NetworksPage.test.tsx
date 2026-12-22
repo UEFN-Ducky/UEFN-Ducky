@@ -50,9 +50,11 @@ function fixture(sharedJoined = { shop: true, blog: false }): NetworkRow[] {
 
 const flush = () => act(async () => {});
 
-async function mount(rows: NetworkRow[], offline = false) {
+const ALL_COMMANDS = Object.values(NETWORK_COMMANDS).map((id) => ({ id, label: id }));
+
+async function mount(rows: NetworkRow[], offline = false, commands = ALL_COMMANDS) {
   const t = createFakeTransport({ rows: rows as unknown as FakeRow[], offline });
-  const r = render(<PageHarness page={NetworksPage} transport={t} id="networks" />);
+  const r = render(<PageHarness page={NetworksPage} transport={t} id="networks" commands={commands} />);
   await flush();
   return { t, ...r };
 }
@@ -202,6 +204,25 @@ describe("NetworksPage", () => {
     await flush();
     expect(runs(t).map((c) => [c.commandId, c.rowIds])).toEqual([[NETWORK_COMMANDS.publish, ["shop/api", "3001"]]]);
     expect(previewPort(db, rows)).toEqual({ port: 5432, wanted: 5432, takenBy: null });
+  });
+
+  it("offers no publish where the shell can't do it", async () => {
+    await mount(fixture(), false, ALL_COMMANDS.filter((c) => c.id !== NETWORK_COMMANDS.publish));
+    fireEvent.click(pick(/^api/));
+    expect(screen.getByRole("button", { name: "Logs" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Publish on localhost…" })).toBeNull();
+  });
+
+  it("shows a project by the name its chat gave it and still acts on the engine's", async () => {
+    const own = "ducky-7d4f8670-shop";
+    const { t } = await mount([
+      { id: "net-link", name: "link", kind: "shared", participants: [{ project: own, joined: true }, { project: "blog", joined: true }], services: [{ ...api, project: own }, blogWeb] },
+    ]);
+    expect(document.body.textContent).not.toContain(own);
+    fireEvent.click(screen.getByRole("button", { name: "Leave as shop…" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Leave" }));
+    await flush();
+    expect(runs(t).map((c) => c.rowIds)).toEqual([["net-link", own]]);
   });
 
   it("follows a changing mapping on the focused service", async () => {

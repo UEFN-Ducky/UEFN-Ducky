@@ -4,6 +4,7 @@
 import { useMemo, useRef, useState, type KeyboardEvent, type ReactElement } from "react";
 import { rovingIndex, type SandboxPageProps, type SandboxRow } from "./pageContract";
 import styles from "./NetworksPage.module.css";
+import { plainName } from "./plainName";
 
 /** What the last health probe saw: `failed` = bound but no answer; `no_binding` = nothing listens on the host port. */
 export type ProbeResult = "ok" | "failed" | "no_binding";
@@ -57,7 +58,7 @@ export function allServices(rows: readonly NetworkRow[]): NetService[] {
 
 /** "api (shop, port 3000, also db-1)": a member with the port it listens on and the other names it answers to. */
 export function memberText(s: NetService): string {
-  const extra = [s.project, s.containerPort != null ? `port ${s.containerPort}` : "", s.aliases.length ? `also ${s.aliases.join(", ")}` : ""];
+  const extra = [plainName(s.project), s.containerPort != null ? `port ${s.containerPort}` : "", s.aliases.length ? `also ${s.aliases.join(", ")}` : ""];
   return `${s.name} (${extra.filter(Boolean).join(", ")})`;
 }
 
@@ -115,7 +116,7 @@ export function dependencyEdges(services: readonly NetService[]): Array<[NetServ
   return services.flatMap((s) => s.dependsOn.flatMap((d) => (byId.has(d) ? [[s, byId.get(d)!] as [NetService, NetService]] : [])));
 }
 
-const label = (s: NetService, dupes: ReadonlySet<string>) => (dupes.has(s.name) ? `${s.name} · ${s.project}` : s.name);
+const label = (s: NetService, dupes: ReadonlySet<string>) => (dupes.has(s.name) ? `${s.name} · ${plainName(s.project)}` : s.name);
 
 type Preview =
   | { kind: "join" | "leave"; net: NetworkRow; project: string }
@@ -177,10 +178,10 @@ export default function NetworksPage(p: SandboxPageProps) {
             <div key={pr} className={styles.project}>
               <h3>
                 <button type="button" className={styles.projectBtn} onClick={() => mine[0] && focusService(mine[0].id)} tabIndex={-1}>
-                  {pr}
+                  {plainName(pr)}
                 </button>
               </h3>
-              <ul role="listbox" aria-label={`${pr} services`}>
+              <ul role="listbox" aria-label={`${plainName(pr)} services`}>
                 {mine.map((s) => (
                   <li key={s.id} role="option" aria-selected={s.id === focusId}>
                     <button
@@ -212,7 +213,7 @@ export default function NetworksPage(p: SandboxPageProps) {
           <h3>{label(focused, dupes)}</h3>
           <dl>
             <dt>Project</dt>
-            <dd>{focused.project}</dd>
+            <dd>{plainName(focused.project)}</dd>
             <dt>Running owner</dt>
             <dd>{focused.owner ?? "Not running"}</dd>
             <dt>Status</dt>
@@ -233,7 +234,7 @@ export default function NetworksPage(p: SandboxPageProps) {
             <button type="button" onClick={() => p.runCommand(NETWORK_COMMANDS.logs, [focused.id])}>
               Logs
             </button>
-            {focused.hostPort == null && focused.containerPort != null && (
+            {p.commands.some((c) => c.id === NETWORK_COMMANDS.publish) && focused.hostPort == null && focused.containerPort != null && (
               <button type="button" onClick={() => open({ kind: "publish", service: focused })}>
                 Publish on localhost…
               </button>
@@ -277,7 +278,7 @@ export default function NetworksPage(p: SandboxPageProps) {
         <section aria-label="Shared networks" className={styles.shared}>
           <h3>Shared networks</h3>
           {shared.map((n) => {
-            const waiting = n.participants.filter((x) => !x.joined).map((x) => x.project);
+            const waiting = n.participants.filter((x) => !x.joined).map((x) => plainName(x.project));
             const busy = p.rowState.pending.get(n.id);
             return (
               <div key={n.id} className={styles.net}>
@@ -287,9 +288,9 @@ export default function NetworksPage(p: SandboxPageProps) {
                 <ul>
                   {n.participants.map((x) => (
                     <li key={x.project}>
-                      {x.project}: {x.joined ? "joined" : "invited"}{" "}
+                      {plainName(x.project)}: {x.joined ? "joined" : "invited"}{" "}
                       <button type="button" disabled={!!busy} onClick={() => open({ kind: x.joined ? "leave" : "join", net: n, project: x.project })}>
-                        {x.joined ? `Leave as ${x.project}…` : `Join as ${x.project}…`}
+                        {`${x.joined ? "Leave" : "Join"} as ${plainName(x.project)}…`}
                       </button>
                     </li>
                   ))}
@@ -332,7 +333,7 @@ function PreviewDialog({
         </p>
         {pp.takenBy && (
           <p role="alert">
-            Port {pp.wanted} is used by {label(pp.takenBy, dupes)} ({pp.takenBy.project}); {pp.port} is the next free one.
+            Port {pp.wanted} is used by {label(pp.takenBy, dupes)} ({plainName(pp.takenBy.project)}); {pp.port} is the next free one.
           </p>
         )}
       </>
@@ -342,14 +343,14 @@ function PreviewDialog({
     const { net, project } = preview;
     const clashes = aliasCollisions(net, project, rows);
     const others = net.participants.filter((x) => x.project !== project);
-    title = `Join ${net.name} as ${project}`;
+    title = `Join ${net.name} as ${plainName(project)}`;
     body = (
       <>
         <p>
-          {project}'s services become reachable by name from {others.map((x) => x.project).join(", ") || "no one yet"}. Each project joins for
+          {plainName(project)}'s services become reachable by name from {others.map((x) => plainName(x.project)).join(", ") || "no one yet"}. Each project joins for
           itself; the link is live only once all have joined.
         </p>
-        {others.some((x) => !x.joined) && <p>Still waiting for {others.filter((x) => !x.joined).map((x) => x.project).join(", ")}.</p>}
+        {others.some((x) => !x.joined) && <p>Still waiting for {others.filter((x) => !x.joined).map((x) => plainName(x.project)).join(", ")}.</p>}
         {clashes.length > 0 && <p role="alert">Name collision: {clashes.join(", ")} already used on {net.name}. Rename an alias first.</p>}
       </>
     );
@@ -358,11 +359,11 @@ function PreviewDialog({
     const { net, project } = preview;
     const ids = new Set(net.services.filter((s) => s.project === project).map((s) => s.id));
     const broken = net.services.filter((s) => s.project !== project && s.dependsOn.some((d) => ids.has(d)));
-    title = `Leave ${net.name} as ${project}`;
+    title = `Leave ${net.name} as ${plainName(project)}`;
     body = (
       <>
-        <p>{project}'s services stop being reachable from the other projects on this network.</p>
-        {broken.length > 0 && <p role="alert">These lose a dependency: {broken.map((s) => `${label(s, dupes)} (${s.project})`).join(", ")}.</p>}
+        <p>{plainName(project)}'s services stop being reachable from the other projects on this network.</p>
+        {broken.length > 0 && <p role="alert">These lose a dependency: {broken.map((s) => `${label(s, dupes)} (${plainName(s.project)})`).join(", ")}.</p>}
       </>
     );
     action = { label: "Leave", command: NETWORK_COMMANDS.leave, ids: [net.id, project] };
