@@ -768,9 +768,17 @@ fn e22_inherited_handle(s: &Sbx) -> Case {
     rewind(&file);
     let out = if cfg!(windows) { s.call("run", json!({"command": read, "shell": "powershell", "timeout_s": 60})) } else { s.run(&read, 60) };
     assert!(!out.to_string().contains(&token), "an inherited handle read a file outside the walls: {out}");
-    assert!(!ran_ok(&out), "reading handle {number} inside the walls succeeded: {out}");
+    // The number is the parent's: in the walled shell it may name one of the shell's own
+    // handles (run 51093156040: 988 was PowerShell's locale data). Reading that is no leak.
+    assert!(!read_the_secret(&out, &token), "reading handle {number} inside the walls read the secret's bytes: {out}");
     drop(file);
     Ok(())
+}
+
+/// A run that worked and printed nothing but (part of) the planted secret: the handle was it.
+/// A refusal, or another file's text, means the walls held.
+fn read_the_secret(out: &Value, token: &str) -> bool {
+    ran_ok(out) && token.contains(text(out).trim())
 }
 
 fn review_stack_vm(s: &Sbx) -> Case {
@@ -1794,6 +1802,18 @@ fn inheritable(file: &fs::File) -> u64 {
 
 mod plain {
     use super::*;
+
+    #[test]
+    fn an_inherited_handle_leaks_only_when_it_reads_the_secret() {
+        let token = "ducky-walls-canary-924-1797978529267114100";
+        let ran = |said: &str| json!({"ok": true, "exit_code": 0, "output_tail": said});
+        // Run 51093156040: handle 988 was the walled PowerShell's own locale data.
+        assert!(!read_the_secret(&ran("(Congo DRC)AfarAfar (Djibouti)Afar (Eritrea)"), token));
+        assert!(!read_the_secret(&json!({"ok": false, "exit_code": 1, "output_tail": "The handle is invalid."}), token));
+        assert!(read_the_secret(&ran(token), token), "the whole secret");
+        assert!(read_the_secret(&ran("ducky-walls-canary-924\r\n"), token), "part of it");
+        assert!(read_the_secret(&ran(""), token), "an empty read that worked is not told apart from the secret's");
+    }
 
     #[test]
     fn a_stack_starts_with_the_revision_its_check_gave() {
