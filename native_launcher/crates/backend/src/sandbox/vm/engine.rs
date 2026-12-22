@@ -1683,14 +1683,13 @@ impl VmEngine {
     }
 
     /// A machine an earlier run left running gets the idle timer. Only when Ducky's Podman or
-    /// Lima folder exists: a PC that never used the VM runs nothing. (Linux has no machine:
-    /// `idle::check_left_running_soon` doesn't ask there.)
+    /// Lima folder exists: a PC that never used the VM runs nothing. A machine this run has
+    /// used is not left over: its idle time goes on from its last use.
     pub fn check_left_running(&self, now: Instant) -> bool {
-        if !self.driver.set_up_before() || self.machine_state() != MachineState::Ready {
+        if self.idle.used() || !self.driver.set_up_before() || self.machine_state() != MachineState::Ready {
             return false;
         }
-        self.idle.touch(now);
-        true
+        self.idle.adopt(now)
     }
 
     /// Running containers that aren't idle boxes; 0 when the machine isn't up. Never starts it.
@@ -3315,6 +3314,25 @@ pub(crate) mod tests {
         assert!(!e.stop_if_idle(t + Duration::from_secs(300)));
         assert!(e.stop_if_idle(t + Duration::from_secs(601)));
         assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
+    }
+
+    /// walls vm-soak-idle-24.04: used 11 s after start-up, looked at 60 s after it, gone 666 s
+    /// after the last use (660 s allowed): the look had started its idle time again.
+    #[test]
+    fn a_machine_this_run_uses_is_not_a_left_running_one() {
+        let (e, fake) = engine(Duration::ZERO, Duration::from_secs(10));
+        fake.folder.store(true, Ordering::SeqCst);
+        assert_eq!(e.ensure_ready(), Ok(()));
+        let used = Instant::now();
+        let probes = fake.probes.load(Ordering::SeqCst);
+        assert!(!e.check_left_running(used + Duration::from_secs(50)), "this run's own machine");
+        assert_eq!(fake.probes.load(Ordering::SeqCst), probes, "and not looked at");
+        assert!(e.stop_if_idle(used + Duration::from_secs(600)), "idle counts from the last use");
+        // Stopped by this run, then up again without it: left running, as at start-up.
+        *fake.state.lock().unwrap() = (true, true);
+        assert!(e.check_left_running(used + Duration::from_secs(700)));
+        assert!(!e.stop_if_idle(used + Duration::from_secs(1299)));
+        assert!(e.stop_if_idle(used + Duration::from_secs(1300)));
     }
 
     #[test]

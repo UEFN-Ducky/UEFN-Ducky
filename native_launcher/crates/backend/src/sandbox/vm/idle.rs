@@ -73,6 +73,19 @@ impl Idle {
         });
     }
 
+    /// Start the idle time at `now` for a machine this run has not used. False, and nothing
+    /// changed, when it has: a use while the machine was looked at counts from itself.
+    pub fn adopt(&self, now: Instant) -> bool {
+        self.with(|c| {
+            let left_over = !c.used;
+            if left_over {
+                c.used = true;
+                c.last_used = c.last_used.max(now);
+            }
+            left_over
+        })
+    }
+
     pub fn hold(self: &Arc<Self>) -> Hold {
         self.with(|c| c.holds += 1);
         Hold(Arc::clone(self))
@@ -268,6 +281,17 @@ mod tests {
         idle.lease(4, at(9000));
         assert!(!idle.due(at(6000 + 600)), "the other lease still runs");
         assert!(idle.due(at(9000 + 600)));
+    }
+
+    #[test]
+    fn only_a_machine_this_run_has_not_used_is_adopted() {
+        let idle = Arc::new(Idle::new(Duration::from_secs(600)));
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        assert!(idle.adopt(at(60)), "left running by an earlier run");
+        assert!(!idle.due(at(659)) && idle.due(at(660)));
+        assert!(!idle.adopt(at(100)), "now it is this run's");
+        assert!(idle.due(at(660)), "its idle time did not start again");
     }
 
     /// walls vm-soak-idle (Linux, three runs at 685-688 s): a fixed 30 s look asked the stop up
