@@ -563,6 +563,77 @@ pub fn limits_host(chat: &str) -> ChatLimits {
     ChatLimits { chat: chat.to_string(), apps: app_limit_rows, set_caps: programs::set_caps_of }
 }
 
+/// How long the caps the tab shows are kept: a container's own cap is read from its cgroup,
+/// one engine call each, and the tab asks every few seconds.
+const SHOWN_FOR: Duration = Duration::from_secs(60);
+/// A chat's shown caps: when they were read, for which rows, and the answer.
+type Shown = (Instant, Vec<String>, Vec<Value>);
+static SHOWN: LazyLock<Mutex<HashMap<String, Shown>>> = LazyLock::new(Mutex::default);
+
+/// One cap as the tab reads it (`SandboxLimits`), by the name its meter has.
+fn shown_cap(chat: &str, name: &str, memory_mb: u64, cpus: f64, by_os: bool) -> Value {
+    json!({"sandbox": chat, "name": name, "memory_mb": memory_mb, "cpus": cpus, "enforced_by": if by_os { "os" } else { "watchdog" }})
+}
+
+/// The tab's caps for these running apps, and for the containers and clusters of `chats`.
+/// Blocks; never wakes a sleeping machine.
+pub fn shown_caps(apps: &[Watched], chats: &HashSet<String>) -> Vec<Value> {
+    let budget = budgets().apps;
+    let mut out: Vec<Value> = apps
+        .iter()
+        .map(|w| {
+            let (chat, name) = (&w.target.sandbox, w.target.name.as_str());
+            let name = name.strip_prefix(&format!("{chat}/")).unwrap_or(name);
+            shown_cap(chat, name, w.target.limit_mb.unwrap_or(budget.memory_mb), w.cpus.unwrap_or(f64::from(budget.cpus)), w.held_by_os)
+        })
+        .collect();
+    for chat in chats {
+        let names: Vec<String> = super::inventory::limit_rows(chat).into_iter().filter_map(|r| r.container).collect();
+        out.extend(kept_shown(chat, names, Instant::now(), || {
+            let level = caps_level();
+            (sources().limit_rows)(chat)
+                .into_iter()
+                .map(|r| {
+                    // A service is listed by its container, a cluster by its own name.
+                    let name = r.container.as_deref().filter(|_| r.kind != RowKind::Cluster).unwrap_or(&r.name);
+                    shown_cap(chat, name, r.memory_mb, r.cpus, level != CapsLevel::Watched && r.held_by == HeldBy::Os)
+                })
+                .collect()
+        }));
+    }
+    out
+}
+
+/// `chat`'s kept answer while it is fresh and for the same containers, else `read` again.
+fn kept_shown(chat: &str, names: Vec<String>, now: Instant, read: impl FnOnce() -> Vec<Value>) -> Vec<Value> {
+    if names.is_empty() {
+        return Vec::new();
+    }
+    if let Some((at, had, caps)) = SHOWN.lock().unwrap_or_else(|p| p.into_inner()).get(chat) {
+        if *had == names && now.duration_since(*at) < SHOWN_FOR {
+            return caps.clone();
+        }
+    }
+    let caps = read();
+    SHOWN.lock().unwrap_or_else(|p| p.into_inner()).insert(chat.to_string(), (now, names, caps.clone()));
+    caps
+}
+
+/// The tab's `sandbox_set_limits`: one row of `chat`, by its own name or its container's.
+pub fn set_limits(chat: &str, name: &str, memory_mb: u64, cpus: f64, force: bool) -> Value {
+    let host = limits_host(chat);
+    let Some(row) = host.rows().into_iter().find(|r| r.name == name || r.container.as_deref() == Some(name)) else {
+        return json!({"ok": false, "code": "not_found", "error": format!("{name} isn't running, so it has no cap to change.")});
+    };
+    let mut out = limits::change(&host, budgets(), caps_level(), &row.name, memory_mb, cpus, force);
+    if out["code"] == "below_use" {
+        // The tab asks the person, then sends it again with `force`.
+        out["ask"] = format!("{name} uses {} MB now. A {memory_mb} MB cap can stop it. Set it anyway?", row.used_mb).into();
+    }
+    SHOWN.lock().unwrap_or_else(|p| p.into_inner()).remove(chat);
+    out
+}
+
 /// A chat's running apps; without a cap of its own an app's cap is the apps budget. Blocks.
 fn app_limit_rows(chat: &str) -> Vec<Row> {
     let apps = budgets().apps;
@@ -711,6 +782,38 @@ mod tests {
     use crate::sandbox::watchdog::{Action, Watchdog};
 
     const AUTO: Setting = Setting { memory_gb: 0.0, cores: 0 };
+
+    #[test]
+    fn the_tab_reads_an_apps_cap_by_its_own_name() {
+        let app = |limit_mb, cpus| Watched {
+            target: Target { name: "c1/ducky-ui-dev".into(), kind: "app".into(), sandbox: "c1".into(), measure: Measure::Tree(10), limit_mb },
+            kind: Kind::App,
+            cpus,
+            held_by_os: false,
+        };
+        let caps = shown_caps(&[app(Some(1024), Some(1.5))], &HashSet::new());
+        assert_eq!(caps, [json!({"sandbox": "c1", "name": "ducky-ui-dev", "memory_mb": 1024, "cpus": 1.5, "enforced_by": "watchdog"})]);
+        // Without a cap of its own it has the apps budget.
+        let budget = budgets().apps;
+        assert_eq!(shown_caps(&[app(None, None)], &HashSet::new())[0]["memory_mb"], budget.memory_mb);
+    }
+
+    #[test]
+    fn a_containers_shown_cap_is_read_once_a_minute() {
+        let reads = std::cell::Cell::new(0);
+        let read = |names: &[&str], at: Instant| {
+            kept_shown("shown-caps-test", names.iter().map(|n| n.to_string()).collect(), at, || {
+                reads.set(reads.get() + 1);
+                vec![json!(reads.get())]
+            })
+        };
+        let start = Instant::now();
+        assert_eq!(read(&["web"], start), [json!(1)]);
+        assert_eq!(read(&["web"], start + Duration::from_secs(59)), [json!(1)], "kept");
+        assert_eq!(read(&["web", "db"], start + Duration::from_secs(59)), [json!(2)], "a new container is read at once");
+        assert_eq!(read(&["web", "db"], start + Duration::from_secs(120)), [json!(3)], "and again after a minute");
+        assert!(read(&[], start).is_empty() && reads.get() == 3, "nothing listed, nothing asked");
+    }
 
     fn pc(gb: u64, vm_gb: Option<u64>, level: CapsLevel) -> State {
         let settings = SandboxSettings { containers: AUTO, clusters: AUTO, apps: AUTO, idle_stop: std::time::Duration::from_secs(600) };

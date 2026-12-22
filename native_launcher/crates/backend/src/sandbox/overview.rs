@@ -48,6 +48,15 @@ pub fn overview(inv: &Inventory) -> Value {
         ("apps", auto(state.settings.apps), budgets.apps),
     ];
     let mut out = contract(engine, rows, wall, &budgets.map(|(kind, auto, b)| (kind, auto, b.memory_mb, b.cpus)));
+    // The Limits dialog: each figure's own Automatic, and who holds the budget.
+    let held = super::resource_control::held_by_os(state.level);
+    let more = [(state.settings.containers, held.containers), (state.settings.clusters, held.clusters), (state.settings.apps, held.apps)];
+    for (row, (set, by_os)) in out.get_mut("budgets").and_then(Value::as_array_mut).into_iter().flatten().zip(more) {
+        row["auto_memory"] = json!(set.memory_gb == 0.0);
+        row["auto_cpus"] = json!(set.cores == 0);
+        row["enforced_by"] = json!(if by_os { "os" } else { "watchdog" });
+    }
+    out.insert("pc_memory_mb".into(), json!(state.pc_mb));
     out.extend([
         ("ok".to_string(), json!(true)),
         ("engine".to_string(), json!(engine)),
@@ -565,6 +574,13 @@ mod tests {
         let out = overview(&inv);
         assert_eq!(out["apps"], json!({"total": 5, "running": 5, "saved": 0}));
         assert_eq!(out["counts"]["service"], 5);
+        // The Limits dialog: an Automatic for each figure, who holds it, and this PC's memory.
+        for budget in out["budgets"].as_array().unwrap() {
+            assert!(budget["auto_memory"].is_boolean() && budget["auto_cpus"].is_boolean(), "{budget}");
+            assert!(matches!(budget["enforced_by"].as_str(), Some("os" | "watchdog")), "{budget}");
+        }
+        assert_eq!(out["budgets"][2]["enforced_by"], "watchdog", "no OS caps the sum of sandbox apps");
+        assert!(out["pc_memory_mb"].as_u64().unwrap() > 0);
         assert_eq!(out["vm"]["state"], "running");
         assert_eq!(out["vm"]["running"].as_array().map(Vec::len), Some(5));
         inv.set_engine(EngineState::Sleeping);

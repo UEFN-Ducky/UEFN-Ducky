@@ -786,7 +786,7 @@ fn pc_memory_mb() -> u64 {
 }
 
 /// WSL's real ceiling for the machine: the person's `.wslconfig` is read, never written.
-async fn wsl_ceiling() -> wsl::Ceiling {
+pub async fn wsl_ceiling() -> wsl::Ceiling {
     let threads = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1);
     let config = match std::env::var_os("USERPROFILE") {
         Some(home) => tokio::fs::read_to_string(PathBuf::from(home).join(".wslconfig")).await.ok(),

@@ -265,6 +265,8 @@ pub const SERVED: &[&str] = &[
     "sandbox_files",
     "sandbox_copy_out",
     "sandbox_set_budget",
+    "sandbox_set_limits",
+    "sandbox_stop_container",
     "sandbox_check",
     "sandbox_check_result",
     "sandbox_rules",
@@ -299,12 +301,10 @@ pub const UNSERVED: &[(&str, &str)] = &[
     ("sandbox_settings_get", "no panel arm over settings::load (sandbox/panel.rs over sandbox/settings.rs)"),
     ("sandbox_settings_set", "no whole-settings save with a generation check (sandbox/settings.rs)"),
     ("sandbox_terminals", "no per-row terminal list in terminals::manager (terminals/manager.rs)"),
-    ("sandbox_stop_container", "no panel adapter over containers::stop with the chat (sandbox/containers.rs)"),
     ("sandbox_transfer", "no PC-to-container file copy: inspect.rs only copies out (sandbox/inspect.rs)"),
     ("sandbox_restore", "no in-place restore in backup.rs (sandbox/backup.rs)"),
     ("sandbox_revisions", "no panel reader over saved revisions (sandbox/services.rs)"),
     ("sandbox_service_publish", "no loopback publish for a running service's port (sandbox/local_servers.rs or sandbox/vm/networks.rs)"),
-    ("sandbox_set_limits", "no live per-row limits writer (sandbox/resource_control.rs)"),
 ];
 
 pub fn find(name: &str) -> Option<&'static PanelMethod> {
@@ -437,9 +437,12 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
             "sandbox_overview" => {
                 // The same running programs `rows::native_rows` lists as `app` rows.
                 let running_apps = tokio::task::spawn_blocking(|| crate::sandbox::programs::all().into_iter().filter(|p| p.alive()).count()).await.unwrap_or(0);
+                // What Windows lets every Linux distro use together: the Limits dialog names it.
+                let ceiling = if cfg!(windows) { Some(crate::sandbox::vm::windows::wsl_ceiling().await.memory_mb) } else { None };
                 inventory::shared().map_or_else(no_engine, |inv| {
                     let mut out = overview::overview(&inv);
                     overview::add_native_apps(&mut out, running_apps);
+                    out["linux_ceiling_mb"] = json!(ceiling);
                     ok(out)
                 })
             }
@@ -455,12 +458,20 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
             }
             "sandbox_logs" => logs_answer(inventory::shared(), &args).await,
             "sandbox_metrics" => {
-                use crate::sandbox::{stats, watchdog};
+                use crate::sandbox::{resource_control, stats, watchdog};
                 tokio::task::spawn_blocking(move || {
                     // Containers too (the watchdog's own list): a running service has a row.
-                    let targets: Vec<stats::Target> = watchdog::app_rows().into_iter().chain(watchdog::pid_rows()).chain(inventory::watched()).map(|w| w.target).collect();
+                    let (apps, containers) = (watchdog::app_rows(), inventory::watched());
+                    // The tab's own ask (no row, no chat) also gets every row's cap.
+                    let all = args.get("row_ids").and_then(Value::as_array).is_none_or(Vec::is_empty) && asking_chat(&args).is_empty();
+                    let caps = all.then(|| resource_control::shown_caps(&apps, &containers.iter().map(|w| w.target.sandbox.clone()).collect()));
+                    let targets: Vec<stats::Target> = apps.into_iter().chain(watchdog::pid_rows()).chain(containers).map(|w| w.target).collect();
                     let rows: Vec<Row> = inventory::shared().map(|inv| inv.snapshots().into_iter().flat_map(|s| s.rows).collect()).unwrap_or_default();
-                    metrics_answer(stats::meter(), &stats::Live, &targets, &rows, &args)
+                    let mut out = metrics_answer(stats::meter(), &stats::Live, &targets, &rows, &args);
+                    if let Some(caps) = caps.filter(|_| out["ok"] == true) {
+                        out["limits"] = json!(caps);
+                    }
+                    out
                 })
                 .await
                 .unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
@@ -629,6 +640,25 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
                     crate::api::usage_events::sandbox_images(&api, word, answer["ok"] == true).await;
                 }
                 answer
+            }
+            // The Apps menu's Stop: the same stop as the tab's for that container, stack or pod.
+            "sandbox_stop_container" => {
+                let rows = inventory::shared().map(|inv| rows::container_rows(&inv)).unwrap_or_default();
+                let ids: Vec<Row> = inventory::shared().and_then(|inv| inv.snapshot("service")).map(|s| s.rows).unwrap_or_default();
+                match stop_target(&arg(&args, "conv_id"), &arg(&args, "name"), &rows, &ids) {
+                    Ok(row_id) => {
+                        let click = Fields::from_iter([("row_id".to_string(), json!(row_id)), ("action".to_string(), json!("stop"))]);
+                        row_action("sandbox_action", click).await
+                    }
+                    Err(no) => no,
+                }
+            }
+            // A row's Limits: the agents' own change (`vm::limits::change`) for the row's chat.
+            "sandbox_set_limits" => {
+                let inv = inventory::shared();
+                tokio::task::spawn_blocking(move || set_limits_answer(inv.as_deref(), &args, &crate::sandbox::resource_control::set_limits))
+                    .await
+                    .unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
             }
             "sandbox_shell" => shell_answer(&api, inventory::shared(), &arg(&args, "row_id")).await,
             "sandbox_set_budget" => budget_answer(&api, args.get("patch").unwrap_or(&Value::Null)).await,
@@ -1005,6 +1035,44 @@ fn shell_row(row_id: &str) -> (&str, &str) {
         Some(app) => app.split_once('/').unwrap_or((app, "")),
         None => (row_id, ""),
     }
+}
+
+/// What the Apps menu's Stop names (`conv_id`, `name`) as the row `sandbox_action` takes: the
+/// chat's stack or Kubernetes-file pod by its group, else its container.
+fn stop_target(chat: &str, name: &str, rows: &[crate::sandbox::vm::logs::ContainerRow], ids: &[Row]) -> Result<String, Value> {
+    let found = rows.iter().find(|r| !chat.is_empty() && r.conv_id == chat && (r.name == name || r.container == name));
+    let Some(row) = found else {
+        return Err(refusal("not_found", format!("Nothing named '{name}' runs in that chat's sandbox."), None));
+    };
+    match row.kind.as_str() {
+        "stack" => Ok(format!("stack:{chat}/{}", row.name)),
+        "kube" => Ok(format!("pod:{chat}/{}", row.name)),
+        "cluster" => Err(refusal("unsupported", "A cluster is stopped on the Sandbox tab's Clusters page.".into(), None)),
+        _ => ids
+            .iter()
+            .find(|r| r.owner_chat == chat && r.name == row.container)
+            .map(|r| r.id.clone())
+            .ok_or_else(|| refusal("not_found", format!("'{name}' is no longer listed."), None)),
+    }
+}
+
+/// `sandbox_set_limits(row_id, limits, force)`: the row's chat and name come from the inventory,
+/// or from the tab's own id of an app (`app:<chat>/<name>`), never from the caller's text alone.
+fn set_limits_answer(inv: Option<&Inventory>, args: &Fields, set: &dyn Fn(&str, &str, u64, f64, bool) -> Value) -> Value {
+    let row_id = arg(args, "row_id");
+    let (chat, name) = match inv.and_then(|inv| find_row(inv, &row_id)) {
+        Some(row) => (row.owner_chat, row.name),
+        None => match row_id.strip_prefix("app:").and_then(|id| id.split_once('/')) {
+            Some((chat, name)) => (chat.to_string(), name.to_string()),
+            None => return refusal("not_found", format!("No row '{row_id}' in the Sandbox tab: refresh it."), None),
+        },
+    };
+    let limits = args.get("limits").unwrap_or(&Value::Null);
+    let (memory_mb, cpus) = (limits["memory_mb"].as_u64().unwrap_or(0), limits["cpus"].as_f64().unwrap_or(0.0));
+    if memory_mb == 0 && cpus == 0.0 {
+        return refusal("invalid", "Give a memory cap in MB, a CPU cap in cores, or both.".into(), None);
+    }
+    set(&chat, &name, memory_mb, cpus, args.get("force").and_then(Value::as_bool).unwrap_or(false))
 }
 
 // ── service changes, Inspect and the budget ─────────────────────────────────────
@@ -4361,10 +4429,51 @@ mod tests {
     }
 
     #[test]
+    fn the_apps_menus_stop_names_the_row_the_tab_would_stop() {
+        use super::{stop_target, Row};
+        use crate::sandbox::vm::logs::ContainerRow;
+        let part = |chat: &str, kind: &str, name: &str, container: &str| ContainerRow { conv_id: chat.into(), kind: kind.into(), name: name.into(), container: container.into(), running: true, ..Default::default() };
+        let rows = [
+            part("c1", "stack", "shop", "shop-web-1"),
+            part("c1", "container", "ducky-c1-redis", "ducky-c1-redis"),
+            part("c1", "kube", "api-pod", "api-pod-web"),
+            part("c1", "cluster", "demo", "demo-control-plane"),
+            part("c2", "container", "theirs", "theirs"),
+        ];
+        let ids = [Row { id: "abc123".into(), kind: "service".into(), name: "ducky-c1-redis".into(), owner_chat: "c1".into(), ..Default::default() }];
+        assert_eq!(stop_target("c1", "shop", &rows, &ids).unwrap(), "stack:c1/shop");
+        assert_eq!(stop_target("c1", "ducky-c1-redis", &rows, &ids).unwrap(), "abc123");
+        assert_eq!(stop_target("c1", "api-pod", &rows, &ids).unwrap(), "pod:c1/api-pod");
+        assert_eq!(stop_target("c1", "demo", &rows, &ids).unwrap_err()["code"], "unsupported");
+        for (chat, name) in [("c1", "theirs"), ("", "theirs"), ("c1", "gone")] {
+            assert_eq!(stop_target(chat, name, &rows, &ids).unwrap_err()["code"], "not_found", "{chat}/{name}");
+        }
+    }
+
+    #[test]
+    fn a_rows_limits_reach_its_own_chat_and_name() {
+        use super::set_limits_answer;
+        let asked = std::cell::RefCell::new(Vec::new());
+        let set = |chat: &str, name: &str, mb: u64, cpus: f64, force: bool| {
+            asked.borrow_mut().push((chat.to_string(), name.to_string(), mb, cpus, force));
+            json!({"ok": true})
+        };
+        let args = |v: serde_json::Value| v.as_object().cloned().unwrap().into_iter().collect::<super::Fields>();
+        let ok = set_limits_answer(None, &args(json!({"row_id": "app:c1/ducky-ui-dev", "limits": {"memory_mb": 1024, "cpus": 1.5}, "force": true})), &set);
+        assert_eq!(ok["ok"], true);
+        assert_eq!(*asked.borrow(), [("c1".to_string(), "ducky-ui-dev".to_string(), 1024, 1.5, true)]);
+        // An unknown row, and a call with nothing to change, reach nothing.
+        assert_eq!(set_limits_answer(None, &args(json!({"row_id": "nope", "limits": {"memory_mb": 512}})), &set)["code"], "not_found");
+        assert_eq!(set_limits_answer(None, &args(json!({"row_id": "app:c1/x", "limits": {}})), &set)["code"], "invalid");
+        assert_eq!(asked.borrow().len(), 1);
+    }
+
+    #[test]
     fn metrics_and_stats_measure_the_chats_containers() {
         // `inventory::watched` turns each lone container, stack and cluster into a
         // `Measure::Containers` target (inventory's own test); both reads must ask for them.
-        assert!(include_str!("panel.rs").contains(&["chain(watchdog::pid_rows())", ".chain(inventory::watched())"].concat()));
+        assert!(include_str!("panel.rs").contains(&["(watchdog::app_rows(), ", "inventory::watched())"].concat()));
+        assert!(include_str!("panel.rs").contains(&["chain(watchdog::pid_rows())", ".chain(containers)"].concat()));
         assert!(include_str!("tools.rs").contains(&["rows.extend(super::super::inventory::", "watched());"].concat()));
     }
 
