@@ -181,7 +181,7 @@ pub fn quantize(a: &Img, most: usize) -> Res<Img> {
     }
     let net = color_quant::NeuQuant::new(10, most.max(64), &rgba.data);
     let mut out = rgba;
-    for p in out.data.chunks_exact_mut(4) {
+    for p in out.data.as_chunks_mut::<4>().0 {
         net.map_pixel(p);
     }
     Ok(out.convert(a.mode))

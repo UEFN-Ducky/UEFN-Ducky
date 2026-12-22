@@ -498,6 +498,17 @@ jobs:
           # VM jobs: the live cases are built here, so VM set-up's limit times the set-up only.
           [ "$MODE" != vm ] || cargo test --manifest-path native_launcher/Cargo.toml -p backend --test walls_live --no-run
 
+      # The VM's Fedora image, kept from the first job that got it, as linux-tests.yml does: Lima
+      # checks its digest either way. Saved right after the set-up, so the queued jobs find it.
+      - name: Kept VM image
+        id: vm_image
+        if: ${{ steps.cap.outputs.ok == 'true' && matrix.mode == 'vm' && matrix.skip == '' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/Library/Caches/lima
+          key: lima-image-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native_launcher/crates/backend/src/sandbox/vm/macos.rs') }}
+          restore-keys: lima-image-${{ runner.os }}-${{ runner.arch }}-
+
       # VM jobs: no case sets Ducky's Linux VM up, so the product does it first, through the live
       # case that calls its own set-up, in the data folder and environment the VM cases then use.
       # Failed: the product's own reason goes into the result row as "reason", every set of the
@@ -522,6 +533,13 @@ jobs:
           echo "reason=$reason" >> "$GITHUB_OUTPUT"
           echo "::error::VM set-up failed: $reason"
           exit 1
+
+      - name: Keep the VM image
+        if: ${{ steps.vm_setup.outcome == 'success' && steps.vm_image.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/Library/Caches/lima
+          key: ${{ steps.vm_image.outputs.cache-primary-key }}
 
       # Each filter runs alone so its count is its own. libtest prints `running N tests`; a filter
       # with no `running` line or N = 0 fails (an empty match is never a pass). The live sets run

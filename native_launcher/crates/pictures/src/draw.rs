@@ -138,8 +138,8 @@ pub fn polygon(at: &[(f64, f64)]) -> Spans {
             }
         }
         hits.sort_by(f64::total_cmp);
-        for pair in hits.chunks_exact(2) {
-            out.add(y, near(pair[0], true), near(pair[1], false));
+        for [from, to] in hits.as_chunks().0 {
+            out.add(y, near(*from, true), near(*to, false));
         }
     }
     out

@@ -1022,15 +1022,8 @@ def test_mailbox_polls_reuse_one_connection() -> None:
 
     from frontend import duckyos_account as acc
 
-    # Stopping a waiter thread an earlier test left running did not end the extra ask (31 for
-    # 30 polls on linux-tests): `asked` and `callers` name who sent each one when it fails.
-    acc.stop_rpc_waiter()
-    if acc._RPC_THREAD is not None:
-        acc._RPC_THREAD.join(timeout=10)
     connections: list[int] = []
     paths: list[str] = []
-    asked: list[tuple[str, str, str]] = []  # who the server heard: key, program, body
-    callers: list[str] = []  # which thread of this process asked
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -1040,9 +1033,8 @@ def test_mailbox_polls_reuse_one_connection() -> None:
             connections.append(1)
 
         def do_POST(self) -> None:
-            sent = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
             paths.append(self.path)
-            asked.append((str(self.headers.get("Authorization")), str(self.headers.get("User-Agent")), sent.decode("utf-8", "replace")))
             body = b'{"ok":true,"payload":{"pending":false}}'
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -1053,29 +1045,25 @@ def test_mailbox_polls_reuse_one_connection() -> None:
         def log_message(self, *args: object) -> None:
             pass
 
-    collect = acc._plugin_collect
+    # A thread an earlier test left running (the RAM alert's phone push, a mailbox waiter) also
+    # finds this server through the patched blob: only this test's own asks go out.
+    collect, me = acc._plugin_collect, threading.current_thread()
 
-    def named(*args: object, **kwargs: object) -> object:
-        callers.append(threading.current_thread().name)
-        return collect(*args, **kwargs)
+    def only_mine(*args: object, **kwargs: object) -> object:
+        return collect(*args, **kwargs) if threading.current_thread() is me else {}
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     blob = {"base_url": f"http://127.0.0.1:{server.server_port}", "device_key": "dky_v1_x"}
     try:
-        with patch.object(acc, "_load_blob", return_value=dict(blob)), patch.object(acc, "_plugin_collect", side_effect=named):
+        with patch.object(acc, "_load_blob", return_value=dict(blob)), patch.object(acc, "_plugin_collect", side_effect=only_mine):
             results = [acc._poll_desktop_rpc_once() for _ in range(30)]
     finally:
         server.shutdown()
         server.server_close()
     assert results == [False] * 30
-    who = f"asked by {sorted(set(asked))}, threads {sorted(set(callers))} x{len(callers)}, alive {sorted(t.name for t in threading.enumerate())}"
-    # Exactly this test's 30 polls: a waiter an earlier test left alive may still ask once while
-    # it ends (its ask goes through the same patched collect, so it is named, not miscounted).
-    me = threading.current_thread().name
-    assert callers.count(me) == 30, who
-    assert len(paths) == len(callers) and all(p.endswith("/collect/desktop-rpc-wait") for p in paths), who
-    assert len(connections) == 1, f"{len(connections)} connections for 30 polls; {who}"
+    assert len(paths) == 30 and all(p.endswith("/collect/desktop-rpc-wait") for p in paths), paths
+    assert len(connections) == 1, f"{len(connections)} connections for 30 polls"
 
 
 def test_a_connection_the_site_closed_is_replaced_not_an_error() -> None:

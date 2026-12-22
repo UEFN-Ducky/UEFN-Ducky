@@ -280,11 +280,11 @@ async fn start_once(limactl: &Path, home: &Path, name: &str, yaml: &Path, exists
     }
 }
 
-/// A start that died before the guest answered: Lima's SSH over vsock never came up
-/// (`did not receive an event with the running status`). A bad setting fails at once and
-/// the same way twice, so only this one is tried again.
+/// A start worth one more try: the guest never answered (Lima's SSH over vsock never came up,
+/// `did not receive an event with the running status`), or the network cut the VM image's
+/// download off. A bad setting fails at once and the same way twice, so it is not tried again.
 pub fn transient_start(error: &str) -> bool {
-    ["did not receive an event with the `running` status", "to proxy for the vsock port"].iter().any(|said| error.contains(said))
+    ["did not receive an event with the `running` status", "to proxy for the vsock port", "failed to download `"].iter().any(|said| error.contains(said))
 }
 
 /// `limactl stop --force name`, best effort: the retry's own start says whether it worked.
@@ -642,9 +642,11 @@ mod tests {
     }
 
     #[test]
-    fn only_a_start_whose_guest_never_answered_is_tried_again() {
+    fn only_a_silent_guest_or_a_cut_off_download_is_tried_again() {
         let vsock = "limactl start failed: 9 to proxy for the vsock port\"\ntime=\"2026-12-19T13:09:40Z\" level=fatal msg=\"did not receive an event with the `running` status\"";
         assert!(transient_start(vsock));
+        let cut_off = "limactl start failed: Downloading the image (Fedora.qcow2)\ntime=\"2026-12-22T04:51:32Z\" level=fatal msg=\"failed to download `https://download.fedoraproject.org/Fedora.qcow2`: unexpected EOF\"";
+        assert!(transient_start(cut_off));
         assert!(!transient_start("level=info msg=\"( 1/6) SSH connection (essential)\"\nlevel=fatal msg=\"field `vmType` must be one of qemu, vz\""), "Lima's progress lines are no reason");
         for setting in ["limactl start failed: field `vmType` must be one of qemu, vz", "limactl: No such file or directory", "limactl start took longer than 1800 s"] {
             assert!(!transient_start(setting), "{setting}");

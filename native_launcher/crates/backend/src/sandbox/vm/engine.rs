@@ -1024,6 +1024,12 @@ impl PodmanDriver {
     }
 }
 
+/// A look at the machine and its stop never overlap (Windows). `podman machine list` asks WSL
+/// whether the distro runs, then runs a command in it (`wsl -d <distro> sh`): a stop that ends
+/// between the two has that command boot the distro again, with nothing left to stop it
+/// (walls soak-x64: the VM back up a minute after its idle stop).
+static LOOKING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 impl Driver for PodmanDriver {
     fn probe(&self) -> Probes {
         let mut p = Probes::default();
@@ -1037,6 +1043,7 @@ impl Driver for PodmanDriver {
                 if !p.tool {
                     return p;
                 }
+                let _looking = LOOKING.read().unwrap_or_else(|p| p.into_inner());
                 p.machines = self.run_tool(&["machine", "list", "--format", "json"], CALL_LIMIT).ok().filter(|r| r.ok).map(|r| r.stdout);
             }
             // KVM and QEMU first (files only): without them no Lima call runs.
@@ -1103,6 +1110,7 @@ impl Driver for PodmanDriver {
     fn stop(&self) -> VmResult<()> {
         match self.os {
             Os::Windows => {
+                let _alone = LOOKING.write().unwrap_or_else(|p| p.into_inner());
                 let ran = self.run_tool(&["machine", "stop", &self.machine], CALL_LIMIT);
                 self.must("podman machine stop", ran).or_else(|error| {
                     // A stop that hung or failed leaves WSL holding the machine's disk: end
@@ -1769,10 +1777,21 @@ impl VmEngine {
     }
 }
 
+impl VmEngine {
+    /// This engine is stopping its machine right now.
+    pub fn stopping(&self) -> bool {
+        self.work.lock().is_ok_and(|w| w.job == Some(Job::Stopping))
+    }
+}
+
 impl Health for VmEngine {
     fn state(&self) -> EngineState {
-        if self.work.lock().map(|w| w.job == Some(Job::Starting) || w.job == Some(Job::SettingUp)).unwrap_or(false) {
-            return EngineState::Starting;
+        match self.work.lock().ok().and_then(|w| w.job) {
+            Some(Job::Starting | Job::SettingUp) => return EngineState::Starting,
+            // On its way to asleep, said without a look ([`LOOKING`]): a job waits the stop out,
+            // then wakes the machine.
+            Some(Job::Stopping) => return EngineState::Sleeping,
+            _ => {}
         }
         // Every job asks this first (the gate, the tab's checks, the inventory): one probe each
         // was 4-5 s on Windows.
@@ -2790,6 +2809,21 @@ pub(crate) mod tests {
         assert_eq!(e.stop_for_person(), Ok(true));
     }
 
+    /// WSL boots a stopped distro for `podman machine list`'s own command in it.
+    #[test]
+    fn a_look_and_a_stop_of_the_windows_machine_never_overlap() {
+        let source = include_str!("engine.rs").replace("\r\n", "\n");
+        let driver = &source[source.find("impl Driver for PodmanDriver {").unwrap()..];
+        for (lock, call) in [("LOOKING.read()", r#"&["machine", "list""#), ("LOOKING.write()", r#"&["machine", "stop""#)] {
+            let at = driver.find(lock).unwrap_or_else(|| panic!("{lock}"));
+            assert!(driver[at..].lines().nth(1).unwrap().contains(call), "{lock} is held for {call}");
+        }
+        // The lock itself: a stop waits for the look in flight, the next look for the stop.
+        let look = LOOKING.read().unwrap_or_else(|p| p.into_inner());
+        assert!(LOOKING.try_write().is_err(), "a stop waits for a look in flight");
+        drop(look);
+    }
+
     #[test]
     fn the_stop_fallback_ends_only_duckys_own_distro() {
         assert_eq!(own_distro_end_args("uefn-ducky-1a2b"), ["--terminate".to_string(), "podman-uefn-ducky-1a2b".to_string()]);
@@ -3024,6 +3058,9 @@ pub(crate) mod tests {
             assert!(asked.elapsed() < Duration::from_secs(5), "the stop never began");
             std::thread::sleep(Duration::from_millis(5));
         }
+        let looks = fake.probes.load(Ordering::SeqCst);
+        assert!(e.stopping() && e.state() == EngineState::Sleeping);
+        assert_eq!(fake.probes.load(Ordering::SeqCst), looks, "a look during the stop can boot the machine again");
         assert!(matches!(e.ensure_ready(), Err(VmError::Refused { reason, .. }) if reason == STOPPING), "a plain caller comes back");
         assert_eq!(e.ensure_ready_for_job(Duration::from_secs(20), &|| true), Ok(()), "never 'did not come up' after a stop");
         assert!(stopper.join().unwrap(), "the stop itself finished");

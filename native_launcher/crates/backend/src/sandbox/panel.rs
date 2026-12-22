@@ -4919,7 +4919,7 @@ mod tests {
             podman: Some(dir.join("podman.exe")),
             app_data: dir.join("data"),
             lima_home: dir.join("lima"),
-            machine: Ok(Some(crate::cli::VmState { name: machine.into(), running, containers: 0, volumes: volumes.iter().map(|v| v.to_string()).collect() })),
+            machine: Ok(Some(crate::cli::VmState { name: machine.into(), running, containers: 0, volumes: volumes.iter().map(|v| v.to_string()).collect(), no_disk: false })),
             k8s_machine: Ok(None),
             backups: Vec::new(),
         }

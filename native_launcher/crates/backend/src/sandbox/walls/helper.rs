@@ -73,16 +73,17 @@ fn front_pid(value: &str) -> i32 {
 
 /// Whether the run must end now: a stop signal, or (macOS) the helper's first process is gone.
 fn stopped() -> bool {
-    if STOP.load(Ordering::SeqCst) {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        let front = FRONT.load(Ordering::SeqCst);
-        if front != 0 && parent_gone(front, unsafe { getppid() }) {
-            return true;
-        }
-    }
+    STOP.load(Ordering::SeqCst) || front_gone()
+}
+
+#[cfg(unix)]
+fn front_gone() -> bool {
+    let front = FRONT.load(Ordering::SeqCst);
+    front != 0 && parent_gone(front, unsafe { getppid() })
+}
+
+#[cfg(not(unix))]
+fn front_gone() -> bool {
     false
 }
 

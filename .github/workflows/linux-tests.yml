@@ -595,6 +595,19 @@ jobs:
           cargo build --manifest-path native_launcher/Cargo.toml -p backend --bin Ducky-Backend
           cargo test --manifest-path native_launcher/Cargo.toml -p backend --test walls_live --no-run
 
+      # The VM's Fedora image, kept from the first job that got it: a dozen jobs that each fetch
+      # it from Fedora's mirrors lose one to a cut-off or crawling download. Lima checks the
+      # image's digest whether it was kept or fetched. Saved right after the set-up, not at the
+      # job's end, so the jobs still queued find it.
+      - name: Kept VM image
+        id: vm_image
+        if: steps.probe.outputs.supported == 'true' && contains(matrix.needs, 'kvm')
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/lima
+          key: lima-image-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native_launcher/crates/backend/src/sandbox/vm/macos.rs') }}
+          restore-keys: lima-image-${{ runner.os }}-${{ runner.arch }}-
+
       # No case sets Ducky's Linux VM up, so the product does it first, through the live case that
       # calls its own set-up, in the data folder the VM cases then use (the runner's own). Failed:
       # the product's own reason becomes the case's, and the tests are not run (they would all
@@ -619,6 +632,13 @@ jobs:
           echo "reason=$reason" >> "$GITHUB_OUTPUT"
           echo "::error::$CASE: VM set-up failed: $reason"
           exit 1
+
+      - name: Keep the VM image
+        if: steps.vm_setup.outcome == 'success' && steps.vm_image.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/lima
+          key: ${{ steps.vm_image.outputs.cache-primary-key }}
 
       # S9.5 userns, on a kernel with apparmor_restrict_unprivileged_userns=1: three states, each
       # read with report_level. No Ducky rule: Missing. Only the bwrap rule (a PC upgraded from an

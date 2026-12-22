@@ -798,6 +798,7 @@ fn apply(ctx: &Ctx, name: &str, project: &str, revision: &str) -> Value {
 /// WSL writes that file again while the machine runs, and for a moment it is not there: a
 /// container that starts then fails "failed to stat resolv.conf path ... no such file or
 /// directory". `up` is safe to repeat; any other failure is answered as it is.
+#[allow(clippy::disallowed_methods)] // stack up's blocking thread (`spawn_blocking`)
 fn up_once_more(runner: &dyn Runner, args: &[String], checked: &[u8], wait: std::time::Duration) -> Result<String, String> {
     match runner.compose(args, Some(checked), UP_SECONDS) {
         Err(why) if why.contains("resolv.conf") && why.contains("no such file") => {

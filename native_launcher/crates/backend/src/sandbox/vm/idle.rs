@@ -209,7 +209,8 @@ pub fn health_snapshot() -> Value {
 }
 
 fn snapshot_of(engine: &VmEngine) -> Value {
-    let state = engine.state();
+    // Jobs read a machine on its way down as asleep; here it is gone only once it is.
+    let state = if engine.stopping() { EngineState::Stopping } else { engine.state() };
     let containers = if state == EngineState::Ready { engine.working_containers() } else { 0 };
     json!({"state": state_name(&state), "containers": containers, "progress": engine.progress(), "engine_update": engine.engine_update()})
 }

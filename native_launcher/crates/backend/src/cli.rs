@@ -255,6 +255,8 @@ pub struct VmState {
     pub containers: usize,
     /// Ducky's saved-data volumes (`ducky-vol-*`).
     pub volumes: Vec<String>,
+    /// Its disk was never made (the first set-up stopped before that), so it holds no data.
+    pub no_disk: bool,
 }
 
 /// What a fresh process reads about this PC's sandbox VM. `Err` is a fact it couldn't read.
@@ -347,7 +349,7 @@ pub fn vm_removal(facts: &VmFacts) -> (crate::sandbox::vm::uninstall::Where, cra
                 blockers.live.push(format!("{} running in {}", vm.containers, vm.name));
             }
             volumes.extend(vm.volumes.iter().cloned());
-        } else if holds_data {
+        } else if holds_data && !vm.no_disk {
             blockers.unrecovered.push(format!("data in the stopped {} (Ducky doesn't start it to check)", vm.name));
         }
         Some(vm.name.clone())
@@ -459,7 +461,7 @@ fn podman_vm(podman: Option<&std::path::Path>, env: &[(String, String)], name: R
         inspected => inspected?,
     };
     let running = inspect_running(&inspected)?;
-    let mut vm = VmState { name, running, containers: 0, volumes: Vec::new() };
+    let mut vm = VmState { name, running, containers: 0, volumes: Vec::new(), no_disk: false };
     if running {
         vm.containers = running_containers(&read_program(podman, &["--connection", &vm.name, "ps", "--format", "json"], env, READ_LIMIT)?)?;
         vm.volumes = ducky_volumes(&read_program(podman, &["--connection", &vm.name, "volume", "ls", "--format", "json"], env, READ_LIMIT)?)?;
@@ -590,6 +592,17 @@ fn remove_vm_with(
     (uninstall::remove_everything(&w, &blockers, run, remove_dir), lines)
 }
 
+/// Lima's names for an instance's disks and the image they are made from (2.3.1's
+/// `pkg/limatype/filenames`, the older names too).
+const LIMA_DISKS: [&str; 5] = ["image", "disk", "iso", "basedisk", "diffdisk"];
+
+/// Whether the instance folder `dir` never got a disk: a set-up whose image download failed
+/// leaves only its settings. A folder that can't be read counts as having one.
+fn lima_has_no_disk(dir: &std::path::Path) -> bool {
+    let Ok(mut entries) = std::fs::read_dir(dir) else { return false };
+    entries.all(|entry| entry.is_ok_and(|e| !LIMA_DISKS.iter().any(|disk| e.file_name() == *disk)))
+}
+
 /// A Lima instance (macOS, Linux), when its folder is there.
 fn lima_vm(limactl: &std::path::Path, env: &[(String, String)], lima_home: &std::path::Path, name: &str) -> Result<Option<VmState>, String> {
     if !lima_home.join(name).is_dir() {
@@ -598,7 +611,8 @@ fn lima_vm(limactl: &std::path::Path, env: &[(String, String)], lima_home: &std:
     let listed = read_program(limactl, &["list", "--json", name], env, READ_LIMIT)?;
     let row: serde_json::Value = serde_json::from_str(listed.lines().next().unwrap_or("").trim()).map_err(|e| format!("limactl list: {e}"))?;
     let running = row["status"].as_str().ok_or("limactl list: no status")?.eq_ignore_ascii_case("running");
-    let mut vm = VmState { name: name.to_string(), running, containers: 0, volumes: Vec::new() };
+    let no_disk = !running && lima_has_no_disk(&lima_home.join(name));
+    let mut vm = VmState { name: name.to_string(), running, containers: 0, volumes: Vec::new(), no_disk };
     if running {
         vm.containers = running_containers(&read_program(limactl, &["shell", name, "podman", "ps", "--format", "json"], env, READ_LIMIT)?)?;
         vm.volumes = ducky_volumes(&read_program(limactl, &["shell", name, "podman", "volume", "ls", "--format", "json"], env, READ_LIMIT)?)?;
@@ -1046,7 +1060,33 @@ mod tests {
     use std::path::PathBuf;
 
     fn vm(name: &str, running: bool, containers: usize, volumes: &[&str]) -> Result<Option<VmState>, String> {
-        Ok(Some(VmState { name: name.into(), running, containers, volumes: words(volumes) }))
+        Ok(Some(VmState { name: name.into(), running, containers, volumes: words(volumes), no_disk: false }))
+    }
+
+    #[test]
+    fn a_set_up_that_never_made_its_disk_can_be_removed() {
+        let mut facts = win_facts(vm("ducky-0123456789ab", false, 0, &[]), Ok(None));
+        assert!(removal(&facts).0.unwrap_err().contains("no verified recovery copy"), "a stopped machine with a disk stays");
+        if let Ok(Some(machine)) = &mut facts.machine {
+            machine.no_disk = true;
+        }
+        let (got, ran) = removal(&facts);
+        assert!(got.is_ok_and(|r| r.ok()) && ran[0].ends_with("machine rm -f ducky-0123456789ab"), "{ran:?}");
+    }
+
+    #[test]
+    fn only_a_lima_folder_without_any_disk_counts_as_empty() {
+        let dir = std::env::temp_dir().join(format!("ducky-lima-no-disk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("lima.yaml"), "vmType: qemu").unwrap();
+        assert!(lima_has_no_disk(&dir), "settings only");
+        for disk in LIMA_DISKS {
+            std::fs::write(dir.join(disk), "").unwrap();
+            assert!(!lima_has_no_disk(&dir), "{disk}");
+            std::fs::remove_file(dir.join(disk)).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!lima_has_no_disk(&dir), "a folder it can't read is never called empty");
     }
 
     fn win_facts(machine: Result<Option<VmState>, String>, k8s_machine: Result<Option<VmState>, String>) -> VmFacts {

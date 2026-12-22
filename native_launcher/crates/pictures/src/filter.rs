@@ -18,7 +18,7 @@ fn blur_line<const N: usize>(line: &mut [u8], wide: &mut Vec<[u8; N]>, radius: f
     let ww = ((1u32 << 24) as f32 / (radius as f32 * 2.0 + 1.0)) as u32;
     let fw = ((1u32 << 24) - (r as u32 * 2 + 1) * ww) / 2;
     for _ in 0..passes {
-        let pixels = line.chunks_exact(N).map(|p| std::array::from_fn(|b| p[b]));
+        let pixels = line.as_chunks::<N>().0.iter().copied();
         let (first, last) = (std::array::from_fn(|b| line[b]), std::array::from_fn(|b| line[line.len() - N + b]));
         wide.clear();
         wide.extend(std::iter::repeat_n(first, r + 1).chain(pixels).chain(std::iter::repeat_n(last, r + 1)));
@@ -27,7 +27,7 @@ fn blur_line<const N: usize>(line: &mut [u8], wide: &mut Vec<[u8; N]>, radius: f
             acc.iter_mut().zip(p).for_each(|(a, v)| *a += *v as u32);
         }
         // Pixel i stands at i + r + 1 in `wide`; its window and the two pixels beside that.
-        for (i, d) in line.chunks_exact_mut(N).enumerate() {
+        for (i, d) in line.as_chunks_mut::<N>().0.iter_mut().enumerate() {
             let (left, leaving, coming) = (wide[i], wide[i + 1], wide[i + r * 2 + 2]);
             for b in 0..N {
                 let v = acc[b].wrapping_mul(ww).wrapping_add((left[b] as u32 + coming[b] as u32) * fw);

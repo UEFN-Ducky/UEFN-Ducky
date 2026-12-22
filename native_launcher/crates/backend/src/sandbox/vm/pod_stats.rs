@@ -61,6 +61,7 @@ pub struct Look<T = bool> {
 }
 
 impl<T: Clone + Send + 'static> Look<T> {
+    #[allow(clippy::new_without_default)] // const: every Look is a static, which Default can't make
     pub const fn new() -> Self {
         Self { last: std::sync::Mutex::new(None), busy: std::sync::atomic::AtomicBool::new(false) }
     }
@@ -69,6 +70,7 @@ impl<T: Clone + Send + 'static> Look<T> {
         self.last.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    #[allow(clippy::disallowed_methods)] // the caller's blocking thread (`spawn_blocking`)
     pub fn within(&'static self, limit: Duration, look: impl FnOnce() -> T + Send + 'static) -> Option<T> {
         use std::sync::atomic::Ordering;
         if !self.busy.swap(true, Ordering::SeqCst) {

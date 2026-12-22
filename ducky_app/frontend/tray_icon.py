@@ -137,7 +137,6 @@ def resolve_status_png_path(mode: ConnectionIcon) -> Path | None:
 def write_ico_from_png(dest: Path, png: Path) -> None:
     """Write multi-size ``.ico`` from a PNG source, preserving alpha transparency."""
     from PIL import Image
-    from PIL import IcoImagePlugin  # noqa: F401 — register ICO save without Image.init()
 
     src = open_png(png).convert("RGBA")
     images: list[Image.Image] = []

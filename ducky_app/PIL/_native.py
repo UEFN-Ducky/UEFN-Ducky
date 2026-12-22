@@ -41,7 +41,7 @@ def _from_source() -> Path:
     cargo = shutil.which("cargo")
     if cargo:
         done = subprocess.run([cargo, "build", "-p", "pictures", "--manifest-path", str(launcher / "Cargo.toml")],
-                              capture_output=True, text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         fresh = targets[0] / "debug" / LIB_NAME
         if done.returncode == 0 and fresh.is_file():
             return fresh

@@ -82,7 +82,7 @@ fn mode(args: &Value) -> Res<Mode> {
 
 fn run_draw(target: &mut Img, args: &Value) -> Res<()> {
     let flat = args["at"].as_array().map(|a| a.iter().filter_map(Value::as_f64).collect::<Vec<_>>()).unwrap_or_default();
-    let at: Vec<(f64, f64)> = flat.chunks_exact(2).map(|p| (p[0], p[1])).collect();
+    let at: Vec<(f64, f64)> = flat.as_chunks().0.iter().map(|&[x, y]| (x, y)).collect();
     let width = args["width"].as_i64();
     let edges = || nums::<4>(args, "at");
     let spans = match word(args, "shape")? {
@@ -391,7 +391,7 @@ pub unsafe extern "C" fn ducky_pictures_draw(
     let (img, at, ink) = unsafe { (&mut *picture, std::slice::from_raw_parts(at, at_len), slice(ink, ink_len)) };
     let width = (width >= 0).then_some(width);
     let work = || -> Res<()> {
-        let pairs = || at.chunks_exact(2).map(|p| (p[0], p[1])).collect::<Vec<_>>();
+        let pairs = || at.as_chunks().0.iter().map(|&[x, y]| (x, y)).collect::<Vec<_>>();
         let edges = || <[f64; 4]>::try_from(at).map_err(|e| e.to_string());
         let spans = match (shape, width) {
             (0, _) => draw::points(&pairs()),
