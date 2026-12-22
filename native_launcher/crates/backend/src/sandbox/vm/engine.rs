@@ -1924,29 +1924,47 @@ pub(crate) mod tests {
 
     /// A look that began with the machine up and ended after a stop finished is not the state:
     /// the next read waits for a look of this round and answers Stopped, never the old Ready.
+    /// The probe runs only when the test opens it (no timing: a slow runner can't reorder it).
     #[test]
     fn a_look_from_before_a_stop_is_never_the_state_after_it() {
         use std::sync::atomic::{AtomicBool, AtomicU64};
         static LOOK: super::super::pod_stats::Look<(u64, MachineState)> = super::super::pod_stats::Look::new();
         static ROUND: AtomicU64 = AtomicU64::new(0);
         static UP: AtomicBool = AtomicBool::new(true);
+        static OPEN: AtomicBool = AtomicBool::new(false);
+        static BEGUN: AtomicU32 = AtomicU32::new(0);
         let round = || ROUND.load(Ordering::SeqCst);
-        // Reads the machine when it begins, answers 200 ms later (a slow engine).
+        // Reads the machine when it begins, answers once the test opens it (a slow engine).
         let probe = || {
             let up = UP.load(Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(200));
+            BEGUN.fetch_add(1, Ordering::SeqCst);
+            while !OPEN.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             if up { MachineState::Ready } else { MachineState::Stopped }
+        };
+        let wait = |done: &dyn Fn() -> bool| {
+            let end = std::time::Instant::now() + Duration::from_secs(30);
+            while !done() {
+                assert!(std::time::Instant::now() < end, "the look never got there");
+                std::thread::sleep(Duration::from_millis(1));
+            }
         };
         let short = Duration::from_millis(20);
         assert_eq!(look_this_round(&LOOK, [short, short], round, probe), None, "no look has ended yet");
+        // That look has read the machine up (and its round) before the stop below.
+        wait(&|| BEGUN.load(Ordering::SeqCst) == 1);
         // The stop ends while that look still runs: its Ready is from the round before.
         UP.store(false, Ordering::SeqCst);
         ROUND.fetch_add(1, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(400));
+        OPEN.store(true, Ordering::SeqCst);
+        wait(&|| !LOOK.in_flight());
         assert_eq!(look_this_round(&LOOK, [short, Duration::from_secs(10)], round, probe), Some(MachineState::Stopped));
         // A look of this round stands as the last look while the next one is slow.
+        OPEN.store(false, Ordering::SeqCst);
         assert_eq!(look_this_round(&LOOK, [short, short], round, probe), Some(MachineState::Stopped));
-        std::thread::sleep(Duration::from_millis(400));
+        OPEN.store(true, Ordering::SeqCst);
+        wait(&|| !LOOK.in_flight());
     }
 
     #[test]

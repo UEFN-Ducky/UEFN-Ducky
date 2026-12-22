@@ -70,6 +70,12 @@ impl<T: Clone + Send + 'static> Look<T> {
         self.last.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// A look is running (its answer not stored yet).
+    #[cfg(test)]
+    pub(crate) fn in_flight(&self) -> bool {
+        self.busy.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     #[allow(clippy::disallowed_methods)] // the caller's blocking thread (`spawn_blocking`)
     pub fn within(&'static self, limit: Duration, look: impl FnOnce() -> T + Send + 'static) -> Option<T> {
         use std::sync::atomic::Ordering;
