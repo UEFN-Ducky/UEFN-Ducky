@@ -1291,6 +1291,32 @@ impl RealHost {
         self.limactl(lima_shell_args(LIMA_INSTANCE, root, argv), seconds).await
     }
 
+    /// `limactl start` of the cluster VM, made first when it isn't there. A guest that never
+    /// answered (or an image download cut off) is started once more, as the sandbox VM's set-up
+    /// does ([`super::macos::transient_start`]). A failed start is always stopped by force: left
+    /// half started, the next start took it for a running VM and hung in its shell (walls
+    /// vm-guests-22.04: one silent boot failed two clusters).
+    async fn lima_up(&self) -> Result<(), String> {
+        let mut again = false;
+        loop {
+            let (args, seconds) = if self.exists().await {
+                (vec!["start".into(), "--tty=false".into(), LIMA_INSTANCE.into()], INIT_SECONDS)
+            } else {
+                (lima_create_args(LIMA_INSTANCE), INIT_SECONDS * 2)
+            };
+            let Err(error) = self.limactl(args, seconds).await else { return Ok(()) };
+            let _ = self.lima_stop_force().await;
+            if again || !super::macos::transient_start(&error) {
+                return Err(error);
+            }
+            again = true;
+        }
+    }
+
+    async fn lima_stop_force(&self) -> Result<(), String> {
+        self.limactl(vec!["stop".into(), "--force".into(), LIMA_INSTANCE.into()], 120).await.map(|_| ())
+    }
+
     /// After every `limactl start` of the Mac's cluster VM: the Mac's addresses blocked in the
     /// guest (no rules, no cluster: the VM is stopped again), then the Linux tools in place.
     async fn guest_ready(&self) -> Result<(), String> {
@@ -1428,7 +1454,7 @@ impl Host for RealHost {
                 self.start().await
             }
             Driver::Lima { .. } => {
-                self.limactl(lima_create_args(LIMA_INSTANCE), INIT_SECONDS * 2).await?;
+                self.lima_up().await?;
                 self.guest_ready().await
             }
         }
@@ -1446,7 +1472,7 @@ impl Host for RealHost {
                 Ok(())
             }
             Driver::Lima { .. } => {
-                self.limactl(vec!["start".into(), "--tty=false".into(), LIMA_INSTANCE.into()], INIT_SECONDS).await?;
+                self.lima_up().await?;
                 self.guest_ready().await
             }
         }
@@ -1455,7 +1481,11 @@ impl Host for RealHost {
     async fn stop(&self) -> Result<(), String> {
         match self.driver()? {
             Driver::Podman { .. } => self.podman(self.machine("stop"), 180).await.map(|_| ()),
-            Driver::Lima { .. } => self.limactl(vec!["stop".into(), LIMA_INSTANCE.into()], 180).await.map(|_| ()),
+            // A guest that hangs won't stop politely.
+            Driver::Lima { .. } => match self.limactl(vec!["stop".into(), LIMA_INSTANCE.into()], 180).await {
+                Ok(_) => Ok(()),
+                Err(_) => self.lima_stop_force().await,
+            },
         }
     }
 
@@ -2518,6 +2548,59 @@ mod tests {
         assert!(all.contains(&format!("shell|--workdir|/|ducky-k8s|sudo|sh|-c|mkdir -p '{GUEST_ROOT}/kube'")), "{all}");
         assert!(all.contains(&format!("'{}' '--kubeconfig' '{GUEST_ROOT}/kube/c1.kubeconfig' 'get' 'pods'; code=$?", tools.kubectl.display())), "{all}");
         assert!(!all.contains("copy|"), "a plain command copies nothing: {all}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A stand-in `limactl` that logs its words; its first `start` makes the instance, says
+    /// `fatal` and fails, every later call works.
+    fn failing_once(dir: &Path, fatal: &str) -> (RealHost, PathBuf) {
+        let (log, tried, home) = (dir.join("log"), dir.join("tried"), dir.join("lima"));
+        let instance = home.join(LIMA_INSTANCE);
+        let (yaml, at) = (instance.join("lima.yaml"), |p: &Path| p.display().to_string());
+        std::fs::create_dir_all(&home).unwrap();
+        #[cfg(windows)]
+        let fake = {
+            let fake = dir.join("limactl.cmd");
+            let text = format!(
+                "@echo off\r\necho %*>>\"{}\"\r\nif not \"%~1\"==\"start\" exit /b 0\r\nif exist \"{tried}\" exit /b 0\r\necho x>\"{tried}\"\r\nmkdir \"{}\"\r\necho x>\"{}\"\r\necho {fatal} 1>&2\r\nexit /b 1\r\n",
+                at(&log), at(&instance), at(&yaml), tried = at(&tried)
+            );
+            std::fs::write(&fake, text).unwrap();
+            fake
+        };
+        #[cfg(unix)]
+        let fake = {
+            use std::os::unix::fs::PermissionsExt;
+            let fake = dir.join("limactl");
+            let text = format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\n[ \"$1\" = start ] || exit 0\n[ -f '{tried}' ] && exit 0\necho x > '{tried}'\nmkdir -p '{}'\necho x > '{}'\necho '{fatal}' >&2\nexit 1\n",
+                at(&log), at(&instance), at(&yaml), tried = at(&tried)
+            );
+            std::fs::write(&fake, text).unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            fake
+        };
+        (RealHost { driver: Mutex::new(Some(Driver::Lima { limactl: fake, home })), name: Mutex::new(LIMA_INSTANCE.into()) }, log)
+    }
+
+    #[tokio::test]
+    async fn a_cluster_vm_that_never_answered_is_stopped_and_started_once_more() {
+        let calls = |log: &Path| -> Vec<String> { std::fs::read_to_string(log).unwrap().lines().map(|l| l.replace('"', "").trim().to_string()).collect() };
+        let dir = scratch();
+        let (host, log) = failing_once(&dir, "level=fatal msg=did not receive an event with the `running` status");
+        host.lima_up().await.expect("the second start works");
+        let said = calls(&log);
+        assert_eq!(said.len(), 3, "{said:?}");
+        assert!(said[0].starts_with("start --tty=false --name=ducky-k8s"), "{said:?}");
+        assert_eq!(said[1..], ["stop --force ducky-k8s", "start --tty=false ducky-k8s"], "stopped first, and never made twice");
+        let _ = std::fs::remove_dir_all(dir);
+
+        // A bad setting is no reason to try again, but its half-started VM is not left either.
+        let dir = scratch();
+        let (host, log) = failing_once(&dir, "level=fatal msg=field vmType must be one of qemu, vz");
+        assert!(host.lima_up().await.unwrap_err().contains("must be one of"));
+        let said = calls(&log);
+        assert_eq!((said.len(), said[1].as_str()), (2, "stop --force ducky-k8s"), "{said:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
