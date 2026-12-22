@@ -52,7 +52,7 @@ it("lists a service a chat created with its logs two clicks away, and draws an u
   render(<SandboxAppsDropdown />);
   fireEvent.click(await screen.findByRole("button", { name: "Apps · 1 running" }));
   expect(screen.getByText("later")).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: "Logs of ducky-c1-web" }));
+  fireEvent.click(screen.getByRole("button", { name: "Logs of web" }));
   expect(openTab).toHaveBeenCalledWith({ conv_id: "c1", name: "ducky-c1-web", pane: "logs" });
 });
 
@@ -320,6 +320,14 @@ const shop = (over: Partial<Row> = {}): Row => ({
   picture: "", kind: "stack",
   services: [{ name: "web" }, { name: "api" }, { name: "db" }],
   ...over,
+});
+
+it("shows a stack by the name its chat gave it", async () => {
+  api.sandbox_apps.mockResolvedValue({ ok: true, apps: [shop({ name: "ducky-7d4f8670-shop" })] });
+  render(<SandboxAppsDropdown />);
+  fireEvent.click(await screen.findByRole("button", { name: "Apps · 1 running" }));
+  expect(await screen.findByRole("button", { name: "Stop shop" })).toBeTruthy();
+  expect(document.body.textContent).not.toContain("ducky-7d4f8670");
 });
 
 it("renders a stack row with its services", async () => {

@@ -392,6 +392,20 @@ function sortRows(rows: readonly SandboxRow[], by: Sort, use: (r: SandboxRow) =>
   });
 }
 
+/** The budgets with what their rows use now: `sandbox_overview` sends the caps alone. Nothing
+ *  measured yet (`groups` null): as sent. */
+export function budgetsInUse(budgets: SandboxOverview["budgets"], groups: readonly SandboxGroup[] | null): SandboxOverview["budgets"] {
+  if (!groups) return budgets;
+  const of: Record<string, number> = { containers: 0, clusters: 0, apps: 0 };
+  for (const g of groups) {
+    for (const r of g.rows.filter(isRunning)) {
+      const kind = r.kind === "cluster" ? "clusters" : r.kind === "app" ? "apps" : "containers";
+      of[kind] += useOf(r, g.services.get(r.id))?.memory_mb ?? 0;
+    }
+  }
+  return budgets?.map((b) => ({ ...b, used_memory_mb: b.used_memory_mb ?? Math.round(of[b.kind] ?? 0) }));
+}
+
 /** The rows the Sandboxes list shows of a sandbox. */
 const listed = (g: SandboxGroup) => g.rows.filter((r) => !OWN_PAGE.has(r.kind));
 
@@ -1699,7 +1713,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
   const openLimits = async () => {
     if (!overview) return;
     const settings = await Promise.resolve(getApi()?.get_settings?.()).catch(() => null);
-    if (mounted.current) setLimits(sandboxLimitsInfo(overview, settings));
+    if (mounted.current) setLimits(sandboxLimitsInfo({ ...overview, budgets: budgetsInUse(overview.budgets, now ? groups : null) }, settings));
   };
 
   const closePane = () => {

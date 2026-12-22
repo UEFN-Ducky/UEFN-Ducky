@@ -7,6 +7,7 @@ import { requestOpenSandboxTab } from "../navigation/openSandboxTab";
 import { popOrigin, useDropdownDismiss, useMenuPop } from "./DropdownPanel";
 import { Icons } from "../icons/Icons";
 import type { SandboxApp as PanelSandboxApp } from "../types/panel";
+import { plainName } from "../views/sandbox/plainName";
 import { LocalServersSwitch, WallsFixButton, canAllowLocal, wallsFix, type SandboxWallsInfo } from "./SandboxSection";
 
 /** What a row is (S8.7): an app a sandbox launched, or a container, compose stack, Kubernetes
@@ -36,6 +37,8 @@ interface ContainerApi {
 }
 
 const isApp = (a: SandboxApp) => !a.kind || a.kind === "app";
+/** What the row reads: an app's name is the agent's own, a container's has Ducky's `ducky-<chat>-` in front. */
+const shownName = (a: SandboxApp) => (isApp(a) ? a.name : plainName(a.name, a.conv_id));
 const CLUSTER_STOP = "Removing is the only way to stop a cluster.";
 /** Running and stoppable from the menu (a cluster can only be removed). */
 const canStop = (a: SandboxApp) => a.running && a.kind !== "cluster";
@@ -202,10 +205,10 @@ export function SandboxAppsDropdown() {
   };
   const remove = async (app: SandboxApp) => {
     const mates = apps.filter((a) => a.conv_id === app.conv_id && appId(a) !== appId(app));
-    const others = mates.map((a) => a.name);
+    const others = mates.map(shownName);
     // The header also renders outside the modal provider (focus view, tests): no dialog, no delete.
     const ok = await confirmFromHost({
-      title: `Delete ${app.name}?`,
+      title: `Delete ${shownName(app)}?`,
       message: `Stops it and deletes the sandbox it was built in${others.length ? ` (with ${others.join(", ")})` : ""}, with its local files.${keptNote([app, ...mates])} Your projects don't change.`,
       confirmLabel: "Delete",
       danger: true,
@@ -222,7 +225,7 @@ export function SandboxAppsDropdown() {
     const convs = [...new Set(picked.map((a) => a.conv_id))];
     const names = new Set(picked.map((a) => a.name));
     // A sandbox goes as a whole, so its other apps go with the ticked one.
-    const others = apps.filter((a) => convs.includes(a.conv_id) && !names.has(a.name)).map((a) => a.name);
+    const others = apps.filter((a) => convs.includes(a.conv_id) && !names.has(a.name)).map(shownName);
     const ok = await confirmFromHost({
       title: `Delete ${picked.length} app${picked.length === 1 ? "" : "s"}?`,
       message: `Stops ${picked.length === 1 ? "it" : "them"} and deletes the sandbox${convs.length === 1 ? "" : "es"} they were built in${others.length ? ` (with ${others.join(", ")})` : ""}, with their local files.${keptNote(apps.filter((a) => convs.includes(a.conv_id)))} Your projects don't change.`,
@@ -250,7 +253,7 @@ export function SandboxAppsDropdown() {
       for (const a of picked) {
         if (!canStop(a)) continue;
         const got = (await Promise.resolve(stopRow(a)).catch((e: Error) => ({ ok: false, error: e.message }))) as Reply;
-        if (got?.ok === false) bad.push(`${a.name}: ${got.error || "it failed"}`);
+        if (got?.ok === false) bad.push(`${shownName(a)}: ${got.error || "it failed"}`);
         void refresh();
       }
       if (bad.length) setProblem(`Couldn't stop ${bad.length}: ${bad.join("; ")}`);
@@ -361,7 +364,7 @@ export function SandboxAppsDropdown() {
             <div key={id}
               className={`terminal-header-item sandbox-app-row${app.running ? " is-running" : ""}${selected.has(id) ? " is-selected" : ""}${picked.length ? " is-selecting" : ""}`}>
               <input type="checkbox" className="sandbox-app-check" checked={selected.has(id)}
-                aria-label={`Select ${app.name}`}
+                aria-label={`Select ${shownName(app)}`}
                 onChange={(e) => toggle(id, (e.nativeEvent as MouseEvent).shiftKey)} />
               <button type="button" className="terminal-header-item-main" disabled={!port}
                 title={port ? `Open localhost:${port} in the Browser tab`
@@ -370,7 +373,7 @@ export function SandboxAppsDropdown() {
                 <AppIcon app={app} />
                 <span className="sandbox-app-text">
                   <span className="terminal-header-item-name">
-                    {app.name}
+                    {shownName(app)}
                     {app.walls === "vm" ? (
                       <span className="sandbox-app-tag is-vm" aria-label="Linux VM" title="Walled in Ducky's Linux VM">VM</span>
                     ) : app.walls === false ? (
@@ -392,12 +395,12 @@ export function SandboxAppsDropdown() {
                 </span>
               </button>
               <button type="button" className="terminal-header-item-close icon-btn no-drag" title="Logs: opens the Sandbox tab"
-                aria-label={`Logs of ${app.name}`} onClick={() => openInTab(app, "logs")}>
+                aria-label={`Logs of ${shownName(app)}`} onClick={() => openInTab(app, "logs")}>
                 <Icons.List />
               </button>
               {port ? (
                 <button type="button" className="terminal-header-item-close icon-btn no-drag" title="Open in your browser"
-                  aria-label={`Open ${app.name} in your browser`} onClick={() => openOutside(port)}>
+                  aria-label={`Open ${shownName(app)} in your browser`} onClick={() => openOutside(port)}>
                   <Icons.Globe />
                 </button>
               ) : null}
@@ -407,26 +410,26 @@ export function SandboxAppsDropdown() {
               ) : null}
               {isProject(app) ? (
                 <button type="button" className="terminal-header-item-close icon-btn no-drag" title="Open its project dashboard"
-                  aria-label={`Open project ${app.name}`} onClick={() => openInTab(app, "stacks")}>
+                  aria-label={`Open project ${shownName(app)}`} onClick={() => openInTab(app, "stacks")}>
                   <Icons.Layers />
                 </button>
               ) : null}
               {app.running ? (
                 <button type="button" className="terminal-header-item-close icon-btn no-drag"
                   title={app.kind === "cluster" ? CLUSTER_STOP : "Stop"}
-                  aria-label={`Stop ${app.name}`} disabled={busy === id || app.kind === "cluster"}
+                  aria-label={`Stop ${shownName(app)}`} disabled={busy === id || app.kind === "cluster"}
                   onClick={() => void act(id, () => stopRow(app))}>
                   <Icons.Stop />
                 </button>
               ) : isApp(app) ? (
                 <button type="button" className="terminal-header-item-close icon-btn no-drag" title="Run"
-                  aria-label={`Run ${app.name}`} disabled={busy === id}
+                  aria-label={`Run ${shownName(app)}`} disabled={busy === id}
                   onClick={() => void act(id, () => getApi()?.sandbox_relaunch?.(app.conv_id, app.name))}>
                   <Icons.Play />
                 </button>
               ) : null}
               <button type="button" className="terminal-header-item-close icon-btn no-drag" title="Delete"
-                aria-label={`Delete ${app.name}`} disabled={busy === `del-${app.conv_id}`}
+                aria-label={`Delete ${shownName(app)}`} disabled={busy === `del-${app.conv_id}`}
                 onClick={() => void remove(app)}>
                 <Icons.Trash />
               </button>

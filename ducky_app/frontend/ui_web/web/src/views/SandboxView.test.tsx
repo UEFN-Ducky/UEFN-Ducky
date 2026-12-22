@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { SandboxRow } from "../types/panel";
+import type { SandboxOverview, SandboxRow } from "../types/panel";
 import { SANDBOX_FIXTURES, fixtureRow } from "../types/sandboxFixtures";
 
 const api = vi.hoisted(() => ({
@@ -53,6 +53,7 @@ import {
   panelFetchLogs,
   panelTransport,
   rowsForPage,
+  budgetsInUse,
   fromWire,
   groupSandboxRows,
   rollUpHealth,
@@ -1161,6 +1162,10 @@ it("rows read by the names their chat gave them, under the chat's title, with th
   expect(row("ctr-pg")).toMatchObject({ meter: { memory_mb: 60 }, limits: { memory_mb: 512, cpus: 1, enforced_by: "os" } });
   expect(metered.find((r) => r.kind === "stack")?.meter?.memory_mb).toBe(1331);
   expect(groupSandboxRows(metered).map((g) => [g.title, g.sandbox?.disk_mb])).toEqual([["Build shop API", 2150]]);
+  // Limits says what each budget's rows use now; nothing measured yet says nothing.
+  const caps = [{ kind: "containers", auto: true, memory_mb: 4096, cpus: 4 }, { kind: "apps", auto: true, memory_mb: 8192, cpus: 8 }] as never as SandboxOverview["budgets"];
+  expect(budgetsInUse(caps, groupSandboxRows(metered)).map((b) => b.used_memory_mb)).toEqual([1331 + 60, 120]);
+  expect(budgetsInUse(caps, null)).toBe(caps);
   // No title yet: never the chat's id.
   expect(groupSandboxRows([{ ...box, name: chat, chat_title: undefined }])[0].title).toBe("Chat sandbox");
 });
