@@ -225,6 +225,7 @@ pub async fn block_host_again() -> Value {
 /// The PC's own addresses (every adapter, the WSL one included).
 async fn pc_addresses() -> Vec<IpAddr> {
     let mut command = tokio::process::Command::new(system32().join("WindowsPowerShell").join("v1.0").join("powershell.exe"));
+    super::engine::no_window(command.as_std_mut());
     command
         .args(["-NoProfile", "-NonInteractive", "-Command", "(Get-NetIPAddress).IPAddress"])
         // Its own modules, not PowerShell 7's, when Ducky was started from there.
@@ -233,7 +234,6 @@ async fn pc_addresses() -> Vec<IpAddr> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    super::engine::no_window(command.as_std_mut());
     match tokio::time::timeout(Duration::from_secs(30), command.output()).await {
         // ponytail: `%zone` suffixes (link-local v6) don't parse and are skipped; containers can't route to them anyway
         Ok(Ok(out)) => String::from_utf8_lossy(&out.stdout).lines().filter_map(|line| line.trim().parse().ok()).collect(),

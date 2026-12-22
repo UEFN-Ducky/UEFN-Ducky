@@ -1490,7 +1490,10 @@ fn files_stacks_rows_show() {
 
     for (needle, rows) in [(&stack, stack_rows), (&kube, pod_rows)] {
         let row = rows.iter().find(|r| r["id"].is_string()).unwrap_or_else(|| panic!("no row with an id: {rows:?}"));
-        sb.stop_row(&row["id"]).done();
+        // The stop is a job: three services' grace periods and a slow engine outlast `GONE`
+        // (over a minute on an Intel Mac), so the rows are judged from the job's end.
+        let stop = sb.stop_row(&row["id"]).done();
+        sb.wait_job(&stop, &format!("stopping {needle}"));
         wait_until(&format!("{needle} stopped"), GONE, || sb.rows(needle).iter().all(|r| !state_of(r).contains("run")).then_some(()));
     }
 }

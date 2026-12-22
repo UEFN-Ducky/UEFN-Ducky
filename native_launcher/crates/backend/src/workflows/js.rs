@@ -316,12 +316,16 @@ fn js_string(value: &Value) -> String {
     serde_json::to_string(&value.to_string()).unwrap_or_else(|_| "\"null\"".into())
 }
 
-/// What a failed engine call threw, as `Name: message` then its stack (or the thrown text).
+/// What a failed engine call threw.
 fn caught(ctx: &Ctx<'_>, error: rquickjs::Error) -> String {
     if !matches!(error, rquickjs::Error::Exception) {
         return error.to_string();
     }
-    let thrown = ctx.catch();
+    thrown_text(&ctx.catch())
+}
+
+/// A thrown value as `Name: message` then its stack (or the thrown text).
+fn thrown_text(thrown: &rquickjs::Value<'_>) -> String {
     if let Some(exception) = thrown.as_exception() {
         let name: String = exception.get("name").unwrap_or_else(|_| "Error".into());
         format!("{name}: {}\n{}", exception.message().unwrap_or_default(), exception.stack().unwrap_or_default())
@@ -332,9 +336,20 @@ fn caught(ctx: &Ctx<'_>, error: rquickjs::Error) -> String {
     }
 }
 
-/// The promise jobs `run` queued (its awaits), until none is left, Stop or the time limit.
-fn drain(ctx: &Ctx<'_>, cancel: &AtomicBool, timed_out: &AtomicBool) {
-    while !cancel.load(Ordering::SeqCst) && !timed_out.load(Ordering::SeqCst) && ctx.execute_pending_job() {}
+/// The promise jobs `run` queued (its awaits), until none is left, Stop or the time limit. A
+/// drain ends at the first job that throws, also when the interrupt handler ends one: the rest
+/// of the queue goes on unless the run is over. What the last such job threw: `run` may never
+/// settle after it (no memory left for its next step), and then that is why.
+fn drain(ctx: &Ctx<'_>, cancel: &AtomicBool, timed_out: &AtomicBool) -> Option<String> {
+    let mut why = None;
+    while !cancel.load(Ordering::SeqCst) && !timed_out.load(Ordering::SeqCst) {
+        match ctx.drain_jobs() {
+            Ok(()) => break,
+            // QuickJS throws null when there is no memory left to make the error itself.
+            Err(job) => why = job.into_value(ctx).ok().map(|thrown| if thrown.is_null() { "out of memory".into() } else { thrown_text(&thrown) }),
+        }
+    }
+    why
 }
 
 /// The runtime's thread: set it up, run the code, report the outcome (once).
@@ -391,8 +406,10 @@ fn work(code: String, setup: Settings, host: Box<dyn Host>, cancel: Arc<AtomicBo
             return Err(caught(&ctx, e));
         }
         ctx.eval::<(), _>("__ducky_go(); void 0").map_err(|e| caught(&ctx, e))?;
-        drain(&ctx, &cancel, &timed_out);
-        Ok::<Value, String>(Value::Null)
+        match drain(&ctx, &cancel, &timed_out) {
+            Some(why) if job.borrow().done.is_none() => Err(why),
+            _ => Ok::<Value, String>(Value::Null),
+        }
     });
     let job = job.borrow();
     let log = job.log_text();
@@ -593,6 +610,37 @@ mod tests {
         assert!(!out["error"]["message"].as_str().unwrap_or_default().is_empty(), "{out}");
         // The backend is still up: another run works.
         assert_eq!(go("export default async function run(input) { return { n: input.n }; }")["ok"], json!(true));
+    }
+
+    /// A loop that awaits queues one short job after another: Stop and the time limit end it
+    /// too, though the engine drains its queue in one call.
+    #[test]
+    fn an_endless_chain_of_awaits_ends_on_stop_and_at_the_limit() {
+        let setup = |timeout_s| Settings { input: json!({}), settings: json!({}), nodes: json!({}), run_info: json!({}), memory_mb: 32, timeout_s };
+        for code in [
+            "export default async function run() { while (true) await null; }",
+            "export default async function run() { const step = () => Promise.resolve().then(step); await step(); }",
+        ] {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let flag = cancel.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                flag.store(true, Ordering::SeqCst);
+            });
+            let started = Instant::now();
+            let out = run(code, setup(0), Box::new(Echo), cancel);
+            assert_eq!((out["ok"].clone(), out["stopped"].clone()), (json!(false), json!(true)), "{code}: {out}");
+            assert!(started.elapsed() < Duration::from_secs(10), "{code}: Stop took {:?}", started.elapsed());
+            let started = Instant::now();
+            let out = run(code, setup(1), Box::new(Echo), Arc::new(AtomicBool::new(false)));
+            assert!(started.elapsed() < Duration::from_secs(20), "{code}: the limit took {:?}", started.elapsed());
+            let said = out["error"]["message"].as_str().unwrap_or_default();
+            // The second one keeps every step's promise: it may reach the memory cap first.
+            assert!(said.starts_with("Timed out") || said.starts_with("Out of memory"), "{code}: {out}");
+        }
+        // A step that throws doesn't end the others.
+        let out = go("export default async function run() { let n = 0; Promise.reject(new Error('lost')); for (let i = 0; i < 3; i++) { await null; n++; } return { n }; }");
+        assert_eq!(out["value"], json!({"n": 3}), "{out}");
     }
 
     #[test]

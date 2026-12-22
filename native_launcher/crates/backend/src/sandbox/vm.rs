@@ -880,8 +880,9 @@ impl Recovery for Vm {}
 impl Installer for Vm {}
 
 /// How long a job waits for the machine to wake (a stop in flight, then the start) before it
-/// is told to try again. A wake took 52 to 75 s on a Windows PC (S9.3, Dec 2026).
-pub const JOB_WAKE_WAIT: Duration = Duration::from_secs(300);
+/// is told to try again. A wake took 52 to 75 s on a Windows PC and about 170 s on an Intel Mac
+/// (Dec 2026). Longer than a Lima start's own limit, so a failed start's reason is heard.
+pub const JOB_WAKE_WAIT: Duration = Duration::from_secs(420);
 
 static VM: OnceLock<Arc<Vm>> = OnceLock::new();
 

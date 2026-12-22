@@ -674,6 +674,19 @@ fn inside_sandbox(sandbox: &Path, file: &str) -> Result<PathBuf, String> {
     Ok(real)
 }
 
+/// What one `sandbox_stack_up` asks, to know its retry by: an apply by its revision, a check
+/// by the stack's name and the file as it is now. Empty when the file can't be read (the
+/// check refuses that at once, so there is nothing to retry).
+#[allow(clippy::disallowed_methods)] // one small file; callers use spawn_blocking
+pub fn asked_key(sandbox: &Path, file: &str, name: &str, revision: &str) -> String {
+    let revision = revision.trim();
+    if !revision.is_empty() {
+        return revision.to_string();
+    }
+    let Ok(text) = inside_sandbox(sandbox, file).and_then(|path| std::fs::read(path).map_err(|error| error.to_string())) else { return String::new() };
+    format!("check {} {} {}", name.trim(), file.trim(), hex(&Sha256::digest(&text)))
+}
+
 /// `sandbox_stack_up(file, name, revision="")`.
 pub fn stack_up(ctx: &Ctx, file: &str, name: &str, revision: &str) -> Value {
     let name = name.trim();

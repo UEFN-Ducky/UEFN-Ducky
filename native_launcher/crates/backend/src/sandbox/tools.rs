@@ -1070,12 +1070,14 @@ async fn stack_tool(args: Value, who: Value, change: Option<String>, download: b
         }
     }
     let asked = args.clone();
-    let revision = arg_str(&args, "revision");
     let out = tokio::task::spawn_blocking(move || {
-        let chat = me.chat.clone();
-        let work = move || stack_call(&me, &sandbox, download, |ctx| f(ctx, &asked));
         // Only `sandbox_stack_up` wakes the VM and downloads: the one that can outlast a call.
-        if download { capped_stack_call(&chat, &revision, STACK_UP_CAP, work) } else { work() }
+        if !download {
+            return stack_call(&me, &sandbox, false, |ctx| f(ctx, &asked));
+        }
+        let chat = me.chat.clone();
+        let key = stacks::asked_key(&sandbox, &arg_str(&asked, "file"), &arg_str(&asked, "name"), &arg_str(&asked, "revision"));
+        capped_stack_call(&chat, &key, STACK_UP_CAP, move || stack_call(&me, &sandbox, true, |ctx| f(ctx, &asked)))
     })
     .await;
     reply(&args, &out.unwrap_or_else(|_| agent_reads::failed("The stack tool stopped unexpectedly.", "internal")))
@@ -1102,10 +1104,10 @@ impl Drop for InFlight {
 }
 
 /// A stack call that ran past its cap: its answer once it ended, for the chat's next call
-/// with the same revision.
+/// that asks the same (`stacks::asked_key`).
 struct Ended {
     chat: String,
-    revision: String,
+    key: String,
     at: std::time::Instant,
     answer: Value,
 }
@@ -1116,11 +1118,13 @@ static STACKS_ENDED: std::sync::Mutex<Vec<Ended>> = std::sync::Mutex::new(Vec::n
 /// How long an ended call's answer waits for its retry: a preview's own lifetime.
 const ENDED_KEPT: std::time::Duration = std::time::Duration::from_millis(agent_actions::PREVIEW_TTL_MS);
 
-/// `chat`'s answer for `revision` from a call that ran past its cap, taken once.
-fn take_ended(chat: &str, revision: &str) -> Option<Value> {
+/// `chat`'s answer for `key` from a call that ran past its cap, taken once. A check's answer
+/// whose preview has run out is dropped: its revision could no longer be applied.
+fn take_ended(chat: &str, key: &str) -> Option<Value> {
+    let now = agent_reads::now_ms();
     let mut ended = STACKS_ENDED.lock().unwrap_or_else(|e| e.into_inner());
-    ended.retain(|e| e.at.elapsed() < ENDED_KEPT);
-    let at = ended.iter().position(|e| e.chat == chat && e.revision == revision)?;
+    ended.retain(|e| e.at.elapsed() < ENDED_KEPT && e.answer["expires_ms"].as_u64().is_none_or(|until| until > now));
+    let at = ended.iter().position(|e| e.chat == chat && e.key == key)?;
     Some(ended.remove(at).answer)
 }
 
@@ -1137,20 +1141,22 @@ enum Handed {
 /// answers [`STACK_STILL_RUNNING`] and the work finishes on its own thread. While it runs, the
 /// chat's next stack call answers the same at once instead of starting a second wake.
 ///
-/// Once that work has ended, the chat's next call with the same `revision` answers the work's
-/// own result (Ok or its error). Running it again would answer `preview_stale`: the apply
-/// made the services itself, so the generations the preview was pinned to moved. Any other
-/// revision (or none) runs as asked, through `preflight`.
-fn capped_stack_call(chat: &str, revision: &str, cap: std::time::Duration, work: impl FnOnce() -> Value + Send + 'static) -> Value {
+/// Once that work has ended, the chat's next call with the same `key` (`stacks::asked_key`)
+/// answers the work's own result (Ok or its error). An apply run again would answer
+/// `preview_stale`: it made the services itself, so the generations its preview was pinned to
+/// moved. A check run again outlasts the cap again: on a PC where it takes longer than `cap`,
+/// every retry started a new one and the stack never came up. Any other key (or none) runs
+/// as asked.
+fn capped_stack_call(chat: &str, key: &str, cap: std::time::Duration, work: impl FnOnce() -> Value + Send + 'static) -> Value {
     use std::sync::{Arc, Mutex};
     let still = || agent_reads::failed(STACK_STILL_RUNNING, "busy");
-    let revision = revision.trim().to_string();
+    let key = key.trim().to_string();
     let held = {
         let mut busy = STACKS_IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
         if busy.iter().any(|c| c == chat) {
             return still();
         }
-        if let Some(answer) = Some(&revision).filter(|r| !r.is_empty()).and_then(|r| take_ended(chat, r)) {
+        if let Some(answer) = Some(&key).filter(|k| !k.is_empty()).and_then(|k| take_ended(chat, k)) {
             return answer;
         }
         busy.push(chat.to_string());
@@ -1167,8 +1173,8 @@ fn capped_stack_call(chat: &str, revision: &str, cap: std::time::Duration, work:
             let answer = work();
             let mut state = theirs.lock().unwrap_or_else(|e| e.into_inner());
             if matches!(*state, Handed::GaveUp) {
-                if !revision.is_empty() {
-                    STACKS_ENDED.lock().unwrap_or_else(|e| e.into_inner()).push(Ended { chat: owner, revision, at: std::time::Instant::now(), answer: answer.clone() });
+                if !key.is_empty() {
+                    STACKS_ENDED.lock().unwrap_or_else(|e| e.into_inner()).push(Ended { chat: owner, key, at: std::time::Instant::now(), answer: answer.clone() });
                 }
             } else {
                 *state = Handed::Done(answer.clone());
@@ -1896,6 +1902,46 @@ mod tests {
         let retry = super::capped_stack_call(&chat, "rev-f", Duration::from_secs(5), stale_now);
         assert_eq!((&retry["ok"], &retry["code"]), (&json!(false), &json!("up_failed")), "{retry}");
         assert!(retry["error"].as_str().unwrap_or_default().contains("no space left"), "{retry}");
+    }
+
+    /// A check (no revision) that takes longer than the cap every time: its answer is kept for
+    /// the retry, so the stack comes up instead of being checked over and over. Seen on slow
+    /// Intel Macs with the stack already running: 100 s of checking, thrown away, begun again.
+    #[test]
+    fn a_retry_after_a_check_past_its_cap_answers_that_checks_result() {
+        use crate::sandbox::vm::stacks::asked_key;
+        use std::time::Duration;
+        let sandbox = std::env::temp_dir().join(format!("ducky-late-check-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(sandbox.join("work")).unwrap();
+        let file = sandbox.join("work/compose.yaml");
+        std::fs::write(&file, "services: {web: {image: a}}").unwrap();
+        let sandbox = crate::sandbox::paths::resolved(&sandbox);
+        let key = |name: &str| asked_key(&sandbox, "work/compose.yaml", name, "");
+        let chat = format!("chat-late-check-{}", std::process::id());
+        let until = super::agent_reads::now_ms() + 60_000;
+        let checked = json!({"ok": true, "revision": "rev-c", "expires_ms": until});
+        let ran = || json!({"ok": true, "ran": true});
+
+        outlasting_apply(&chat, &key("shop"), checked.clone());
+        let retry = super::capped_stack_call(&chat, &key("shop"), Duration::from_secs(5), || panic!("the check began again"));
+        assert_eq!(retry["revision"], "rev-c", "{retry}");
+        assert_eq!(super::capped_stack_call(&chat, &key("shop"), Duration::from_secs(5), ran)["ran"], true, "answered once");
+
+        // Another stack's name, or a file changed since, is another question.
+        outlasting_apply(&chat, &key("shop"), checked);
+        assert_eq!(super::capped_stack_call(&chat, &key("blog"), Duration::from_secs(5), ran)["ran"], true);
+        std::fs::write(&file, "services: {web: {image: b}}").unwrap();
+        assert_eq!(super::capped_stack_call(&chat, &key("shop"), Duration::from_secs(5), ran)["ran"], true);
+
+        // A preview that ran out while nobody asked is never handed over.
+        outlasting_apply(&chat, &key("shop"), json!({"ok": true, "revision": "old", "expires_ms": 1}));
+        assert_eq!(super::capped_stack_call(&chat, &key("shop"), Duration::from_secs(5), ran)["ran"], true);
+
+        // An apply asks by its revision; a file that isn't there keeps nothing.
+        assert_eq!(asked_key(&sandbox, "work/compose.yaml", "shop", " rev-1 "), "rev-1");
+        assert_eq!(asked_key(&sandbox, "work/none.yaml", "shop", ""), "");
+        assert_eq!(asked_key(&sandbox, "../compose.yaml", "shop", ""), "");
+        let _ = std::fs::remove_dir_all(&sandbox);
     }
 
     #[test]

@@ -108,6 +108,10 @@ pub trait Budgets {
     fn settable(&self) -> Settable {
         Settable { gb: (0, 64), cores: (0, 64) }
     }
+    /// Containers can run now: an engine that was asleep is awake once this returns.
+    fn awake(&mut self) -> Result<(), String> {
+        Ok(())
+    }
     /// Refused with the reason and the fix when the pool has no room.
     fn start(&mut self, job: &JobSpec, root: &DataRoot) -> Result<JobId, String>;
     fn outcome(&self, job: JobId) -> Outcome;
@@ -463,6 +467,11 @@ fn live(name: &str, pools: &[Pool], scenario: Scenario) {
             None if pool == Pool::Apps => panic!("{name}: nothing holds the apps budget on this PC (no PC without limits)"),
             None => return eprintln!("walls-live: skipped, this PC can't hold the {pool:?} budget"),
         }
+    }
+    // A job started on a sleeping VM answers at once and runs when the VM is up: minutes later on
+    // a slow Mac, past the whole time the watchdog gets to act.
+    if pools.contains(&Pool::Containers) {
+        session.0.awake().unwrap_or_else(|why| panic!("{name}: {why}"));
     }
     scenario(&mut *session.0, &root, &product).unwrap_or_else(|why| panic!("{name}: {why}"));
 }
@@ -1929,6 +1938,18 @@ pub mod link {
                 }
             };
             Settable { gb: range(mem), cores: range(cpu) }
+        }
+        fn awake(&mut self) -> Result<(), String> {
+            let began = Instant::now();
+            let session = self.link.background("Budgets::start(containers)", "true".into(), "busybox:1.36")?;
+            while self.link.run_alive("Budgets::outcome(containers)", &session).0 {
+                if began.elapsed() > backend::sandbox::vm::JOB_WAKE_WAIT + CALL {
+                    return Err(format!("a container that does nothing had not ended after {:?}", began.elapsed()));
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            eprintln!("walls-live: containers ran after {:?}", began.elapsed());
+            Ok(())
         }
         fn start(&mut self, job: &JobSpec, root: &DataRoot) -> Result<JobId, String> {
             let name = format!("{}-{}", job.service, self.jobs.len());

@@ -27,6 +27,17 @@ use super::upgrade;
 pub const CALL_LIMIT: Duration = Duration::from_secs(60);
 /// Time limit of starting the machine.
 pub const START_LIMIT: Duration = Duration::from_secs(180);
+/// The same for a Lima machine (macOS, Linux). A good start took close to 180 s on an Intel Mac
+/// with a one-CPU VM (Dec 2026), so [`START_LIMIT`] cut off starts that were about to end, and
+/// every retry with them.
+const LIMA_START_LIMIT: Duration = Duration::from_secs(360);
+
+fn start_limit(os: Os) -> Duration {
+    match os {
+        Os::Windows => START_LIMIT,
+        Os::MacOs | Os::Linux => LIMA_START_LIMIT,
+    }
+}
 /// Time limit of setting the machine up (download, init).
 pub const SETUP_LIMIT: Duration = Duration::from_secs(900);
 /// macOS and Linux set-up: the Lima download, then `limactl start`'s own 1800 s (its first
@@ -647,6 +658,9 @@ pub trait Driver: Send + Sync {
     }
     /// This process uses the machine (it asked for it ready).
     fn note_user(&self) {}
+    /// This process stopped the machine, so it uses it no more. A share kept past the stop held
+    /// the machine up for good once another Ducky process started it.
+    fn let_go(&self) {}
     /// Another Ducky process uses the machine too (the live tests' backends, a backend that is
     /// taking over from one that is quitting): the idle and shutdown stops leave it up, since
     /// a stop ends every box and stack in it.
@@ -1100,7 +1114,7 @@ impl Driver for PodmanDriver {
             // Its start also repairs the mount, host block, bridges and engine.
             Os::Windows => self.windows_ready(),
             Os::MacOs | Os::Linux => {
-                let ran = self.run_tool(&["start", "--tty=false", &self.machine], START_LIMIT);
+                let ran = self.run_tool(&["start", "--tty=false", &self.machine], LIMA_START_LIMIT);
                 self.must("limactl start", ran)
             }
         };
@@ -1153,6 +1167,10 @@ impl Driver for PodmanDriver {
 
     fn note_user(&self) {
         note_user_in(&USER, &self.bring_up_dir());
+    }
+
+    fn let_go(&self) {
+        drop(USER.lock().unwrap_or_else(|p| p.into_inner()).take());
     }
 
     fn others_use(&self) -> bool {
@@ -1291,7 +1309,7 @@ struct Work {
     /// When the job in flight began.
     since: Option<Instant>,
     /// A start running longer than this is over (a start that never returns: the Mac's
-    /// `limactl start` whose SSH never came up). [`START_LIMIT`]; tests shorten it.
+    /// `limactl start` whose SSH never came up). [`start_limit`]; tests shorten it.
     start_limit: Duration,
 }
 
@@ -1326,7 +1344,7 @@ impl VmEngine {
             os,
             name: name.into(),
             driver,
-            work: Mutex::new(Work { job: None, round: 0, last: Ok(()), ready_at: None, set_up_unseen: false, since: None, start_limit: START_LIMIT }),
+            work: Mutex::new(Work { job: None, round: 0, last: Ok(()), ready_at: None, set_up_unseen: false, since: None, start_limit: start_limit(os) }),
             done: Condvar::new(),
             patience,
             idle: Arc::new(Idle::new(idle_after)),
@@ -1474,6 +1492,7 @@ impl VmEngine {
         let (me, said) = (Arc::clone(self), err.clone());
         let stopper = std::thread::Builder::new().name("sandbox-vm-stop".into()).spawn(move || {
             let _ = me.driver.stop();
+            me.driver.let_go();
             let mut w = me.work.lock().unwrap_or_else(|p| p.into_inner());
             me.finish(&mut w, Err(said));
         });
@@ -1555,6 +1574,8 @@ impl VmEngine {
                 continue;
             }
             w.job = Some(Job::Checking);
+            // Again: a stop this caller waited out let the share go.
+            self.driver.note_user();
             drop(w);
             let mut state = self.machine_state();
             // A newly pinned client takes over before the machine starts (S6.15).
@@ -1629,6 +1650,9 @@ impl VmEngine {
                     // newer job may own the slot now.
                     if w.round != mine {
                         return;
+                    }
+                    if matches!(out, Err(VmError::TimedOut { .. })) && job == Job::Starting {
+                        me.driver.let_go();
                     }
                     if out.is_ok() {
                         me.idle.touch(Instant::now());
@@ -1765,6 +1789,7 @@ impl VmEngine {
         tracing::info!(target: "sandbox_vm", pid = std::process::id(), took_s = began.elapsed().as_secs_f64(), ok = out.is_ok(), "the VM stop ended");
         if out.is_ok() {
             self.idle.mark_stopped();
+            self.driver.let_go();
             self.inventory_sleeping();
         } else {
             // Try again one idle time later, not every look.
@@ -2236,6 +2261,8 @@ pub(crate) mod tests {
         pub unmounted: std::sync::atomic::AtomicBool,
         /// Another process uses the machine ([`Driver::others_use`]).
         pub others: std::sync::atomic::AtomicBool,
+        /// This process holds its share ([`Driver::note_user`]).
+        pub share: std::sync::atomic::AtomicBool,
         /// Another process holds the start lock ([`Driver::bringing_up_elsewhere`]) for this
         /// many more asks.
         pub elsewhere: Mutex<u32>,
@@ -2381,6 +2408,12 @@ pub(crate) mod tests {
             *left = left.saturating_sub(1);
             held
         }
+        fn note_user(&self) {
+            self.0.share.store(true, Ordering::SeqCst);
+        }
+        fn let_go(&self) {
+            self.0.share.store(false, Ordering::SeqCst);
+        }
         fn others_use(&self) -> bool {
             self.0.others.load(Ordering::SeqCst)
         }
@@ -2463,6 +2496,58 @@ pub(crate) mod tests {
         std::thread::sleep(Duration::from_millis(3200).saturating_sub(asked.elapsed()));
         assert!(e.work.lock().unwrap().job.is_none());
         assert_eq!(e.ensure_ready(), Ok(()));
+    }
+
+    /// A machine this process stopped is no longer its machine to use: a start called over kept
+    /// the share, and another Ducky's idle stop then waited on it for as long as this one ran.
+    #[test]
+    fn a_machine_stopped_here_leaves_no_share_and_the_next_use_takes_it_again() {
+        let (e, fake) = engine(Duration::ZERO, Duration::from_secs(5));
+        no_inventory(&e);
+        let share = || fake.share.load(Ordering::SeqCst);
+        let settled = || {
+            let until = Instant::now() + Duration::from_secs(5);
+            while e.work.lock().unwrap().job.is_some() {
+                assert!(Instant::now() < until, "the job never ended");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        *fake.state.lock().unwrap() = (true, false);
+        *fake.slow_power.lock().unwrap() = Duration::from_millis(600);
+        e.work.lock().unwrap().start_limit = Duration::from_millis(100);
+        assert!(e.ensure_ready_for_job(Duration::from_secs(5), &|| true).is_err(), "the start is called over");
+        // A caller that comes while the machine is being stopped waits, then uses it.
+        *fake.slow_power.lock().unwrap() = Duration::ZERO;
+        e.work.lock().unwrap().start_limit = Duration::from_secs(5);
+        settled();
+        assert!(!share(), "the overdue start's stop lets the share go");
+        assert_eq!(e.ensure_ready_for_job(Duration::from_secs(5), &|| true), Ok(()));
+        assert!(share(), "used again");
+        assert_eq!(e.stop_for_person(), Ok(true));
+        assert!(!share(), "the person's stop too");
+
+        // One that asks during the stop holds the share once it runs.
+        assert_eq!(e.ensure_ready_for_job(Duration::from_secs(5), &|| true), Ok(()));
+        *fake.slow_power.lock().unwrap() = Duration::from_millis(300);
+        let stopping = {
+            let e = Arc::clone(&e);
+            std::thread::spawn(move || e.stop_for_person())
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(e.ensure_ready_for_job(Duration::from_secs(5), &|| true), Ok(()));
+        assert_eq!(stopping.join().unwrap(), Ok(true));
+        assert!(share(), "the caller that waited the stop out uses the machine");
+    }
+
+    #[test]
+    fn a_lima_start_gets_twice_the_time_a_slow_mac_needs() {
+        assert_eq!(start_limit(Os::Windows), START_LIMIT);
+        for os in [Os::MacOs, Os::Linux] {
+            assert_eq!(start_limit(os), LIMA_START_LIMIT);
+        }
+        // A job waits the start out: told "still starting" before the start's own end, it would
+        // never hear why a start failed.
+        assert!(LIMA_START_LIMIT >= Duration::from_secs(2 * 170) && crate::sandbox::vm::JOB_WAKE_WAIT > LIMA_START_LIMIT);
     }
 
     #[cfg(unix)]
