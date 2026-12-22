@@ -453,15 +453,17 @@ pub async fn call(
         return refused(StatusCode::FORBIDDEN, "forbidden");
     }
     let method = method.trim().trim_matches('/').to_string();
+    // The name first: a body that is no JSON then tells a method served here (400) from one
+    // that is not (404) without running it (`test_no_orphan_methods.py`, on the shipped app).
+    let Some(found) = api.methods.get(method.as_str()) else {
+        return refused(StatusCode::NOT_FOUND, "method not allowed");
+    };
     let payload = match body.is_empty() {
         true => Value::Null,
         false => match serde_json::from_slice(&body) {
             Ok(payload) => payload,
             Err(_) => return refused(StatusCode::BAD_REQUEST, "bad request"),
         },
-    };
-    let Some(found) = api.methods.get(method.as_str()) else {
-        return refused(StatusCode::NOT_FOUND, "method not allowed");
     };
     if found.reach == Reach::Window || (found.reach == Reach::ThisPc && !host_is_local(&headers)) {
         return refused(StatusCode::FORBIDDEN, "method not allowed");
@@ -893,6 +895,14 @@ mod tests {
         assert_eq!(publish(State(Arc::clone(&api)), local(), one).await, StatusCode::NO_CONTENT);
         let Json(page) = events(State(Arc::clone(&api)), local(), "/__panel_events?since=1".parse().unwrap()).await.1;
         assert_eq!(page, json!({"cursor": 2, "events": [{"type": "chats_changed"}], "head": 2}));
+    }
+
+    #[tokio::test]
+    async fn a_body_that_is_no_json_tells_a_served_method_from_a_missing_one() {
+        let api = api();
+        let ask = |method: &str| call(State(Arc::clone(&api)), Path(method.to_string()), headers(&[("host", "localhost")]), Bytes::from("no json"));
+        assert_eq!(ask("list_workflows").await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(ask("no_such_method").await.0, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

@@ -256,6 +256,19 @@ fn stale_state(s: &mut dyn Store, n: &mut Notes) -> R<()> {
     after(s, n, MAIN)
 }
 
+/// Delete `store` as a person does: the page asks for a new confirmation when another chat's
+/// work changed the volumes after the last one (the cases run side by side on one engine).
+fn confirmed_delete(s: &mut dyn Store, store: &str) -> R<()> {
+    let mut tries = 0;
+    loop {
+        let now = s.confirm(store)?;
+        match s.delete(store, &now) {
+            Err(why) if why.contains("stale_generation") && tries < 5 => tries += 1,
+            other => return other,
+        }
+    }
+}
+
 fn stale_confirmation(s: &mut dyn Store, n: &mut Notes) -> R<()> {
     let h = seeded(s, n)?;
     let b = s.backup(MAIN, false)?;
@@ -269,8 +282,7 @@ fn stale_confirmation(s: &mut dyn Store, n: &mut Notes) -> R<()> {
     check(s.delete(COPY, "yes").is_err(), "a wrong confirmation deleted a store")?;
     intact(s, COPY, &h)?;
     // A current confirmation deletes only the store it named.
-    let now = s.confirm(OTHER)?;
-    s.delete(OTHER, &now)?;
+    confirmed_delete(s, OTHER)?;
     check(!has(s, OTHER)?, "a current confirmation didn't delete its store")?;
     intact(s, COPY, &h)?;
     intact(s, MAIN, &h)?;
@@ -381,8 +393,7 @@ fn explicit_delete(s: &mut dyn Store, n: &mut Notes) -> R<()> {
     s.plant_foreign(&foreign)?;
     let c = s.confirm(MAIN)?;
     check(s.delete(MAIN, &c).is_err(), "deleted the active store")?;
-    let c = s.confirm(COPY)?;
-    s.delete(COPY, &c)?;
+    confirmed_delete(s, COPY)?;
     check(!has(s, COPY)?, "the test copy is still there")?;
     check(s.foreign_intact(&foreign)?, "the foreign store changed")?;
     intact(s, MAIN, &h)?;
@@ -2062,24 +2073,11 @@ fn not_in_this_version(case: &str, key: &str, method: &str) {
     }
 }
 
-/// On a shared data root (`WALLS_LIVE_DATA`) every live case runs on one VM, and a case that
-/// removes the VM (`--remove-sandbox-vm`) is rightly refused while the others' work runs on
-/// it ("Sandbox work is running (12 running …)", fixtures-x64): it runs alone, the others
-/// share the VM.
-static ONE_VM: std::sync::RwLock<()> = std::sync::RwLock::new(());
+/// The live cases that remove the VM every live case shares (`support::vm_alone`).
 const REMOVES_THE_VM: &[&str] = &["data_uninstall_keeps_protected_backups"];
 
-enum VmShare {
-    Alone(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>),
-    Shared(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>),
-}
-
 fn vm_share(case: &str) -> VmShare {
-    if REMOVES_THE_VM.contains(&case) {
-        VmShare::Alone(ONE_VM.write().unwrap_or_else(|p| p.into_inner()))
-    } else {
-        VmShare::Shared(ONE_VM.read().unwrap_or_else(|p| p.into_inner()))
-    }
+    if REMOVES_THE_VM.contains(&case) { vm_alone() } else { vm_shared() }
 }
 
 fn live(case: &str, scenario: Scenario) {
@@ -2152,12 +2150,8 @@ cases! {
 #[test]
 fn the_live_case_that_removes_the_vm_runs_alone() {
     assert!(REMOVES_THE_VM.iter().all(|c| CASES.iter().any(|(name, ..)| name == c)), "{REMOVES_THE_VM:?} are live cases");
-    let shared = vm_share("data_sandbox_clear");
-    assert!(ONE_VM.try_write().is_err(), "the VM's removal waits for a case on it");
-    drop(shared);
-    let alone = vm_share("data_uninstall_keeps_protected_backups");
-    assert!(ONE_VM.try_read().is_err(), "a case on the VM waits for its removal");
-    drop(alone);
+    assert!(matches!(vm_share("data_sandbox_clear"), VmShare::Shared(_)));
+    assert!(matches!(vm_share("data_uninstall_keeps_protected_backups"), VmShare::Alone(_)));
 }
 
 const ALL_BUGS: &[Bug] = &[

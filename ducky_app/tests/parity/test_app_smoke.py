@@ -180,8 +180,10 @@ def test_tools_rust_leaves_to_python_answer(uefn_closed, app_env, rust_store) ->
     from .test_mcp_stdio import INIT, Stdio, _text
 
     _wait((app_env / "UEFN-Ducky" / "shared_mcp.json").is_file, 90, "the tool server")
-    status, reply = rust_store.request("/__rs/mcp/publish", {"origin": rust_store.origin})
-    assert status == 200 and reply["ok"] is True, reply
+    # As the app publishes its /mcp for stdio agents (mcp::server::publish). Under the tests' own
+    # data folder it does not, and the shipped app has no /__rs probe to ask it to.
+    state = {"url": f"{rust_store.origin}/mcp", "token": rust_store.mcp_token, "pid": rust_store.proc.pid}
+    (app_env / "UEFN-Ducky" / "rust_mcp.json").write_text(json.dumps(state), encoding="utf-8")
     agent = Stdio(backend_exe(), dict(os.environ))
     try:
         agent.ask(0, INIT["method"], INIT["params"])

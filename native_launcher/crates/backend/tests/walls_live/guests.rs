@@ -654,8 +654,30 @@ fn seed_image(o: &Owned) -> Result<ResourceRef, String> {
     let argv = std::env::var("WALLS_LIVE_IMAGE_SEED").unwrap_or_else(|_| "podman pull docker.io/library/busybox:latest".into());
     let argv: Vec<&str> = argv.split_whitespace().collect();
     let (program, args) = argv.split_first().ok_or("WALLS_LIVE_IMAGE_SEED is empty")?;
-    ok_out(o.run("seed", JobSpec { timeout: Duration::from_secs(600), ..job(program, args, JOB) }))?;
+    let mut tries = 0;
+    loop {
+        match ok_out(o.run("seed", JobSpec { timeout: Duration::from_secs(600), ..job(program, args, JOB) })) {
+            Err(why) if pull_lost_a_layer(&why) && tries < 3 => {
+                tries += 1;
+                eprintln!("walls-live: the seed pull lost a layer to a case beside it, pulled again ({tries}): {}", why.trim());
+            }
+            other => break other?,
+        }
+    };
     first_owned(o)
+}
+
+/// Podman's own race: the pull found a layer in the store that another case's image removal
+/// took before the pull committed (vm-fallback-x64, busybox). The next pull fetches it again.
+fn pull_lost_a_layer(why: &str) -> bool {
+    why.contains("committing the finished image") && why.contains("layer not known")
+}
+
+#[test]
+fn only_a_layer_lost_to_another_case_is_pulled_again() {
+    assert!(pull_lost_a_layer("guest job exited 125: Error: unable to copy from source docker://busybox:latest: committing the finished image: creating image \"62fb\": layer not known"));
+    assert!(!pull_lost_a_layer("guest job exited 125: Error: initializing source docker://busybox:latest: reading manifest latest: unauthorized"));
+    assert!(!pull_lost_a_layer("guest job exited 125: unexpected EOF"));
 }
 
 fn first_owned(o: &Owned) -> Result<ResourceRef, String> {

@@ -188,6 +188,36 @@ pub fn vm_up_once(start: impl FnMut() -> Result<Value, String>) -> Result<(), St
     once(&HERE, start)
 }
 
+/// On a shared data root (`WALLS_LIVE_DATA`) every live case of every file runs on one VM, and a
+/// case that removes the VM (`--remove-sandbox-vm`) is rightly refused while the others' work
+/// runs on it ("Sandbox work is running (12 running …)", fixtures-x64): it takes the VM alone,
+/// each other live case shares it for as long as it runs. One share a case: a second one beside
+/// a waiting removal would wait for it forever.
+static ONE_VM: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+pub enum VmShare {
+    Alone(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>),
+    Shared(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>),
+}
+
+pub fn vm_shared() -> VmShare {
+    VmShare::Shared(ONE_VM.read().unwrap_or_else(|p| p.into_inner()))
+}
+
+pub fn vm_alone() -> VmShare {
+    VmShare::Alone(ONE_VM.write().unwrap_or_else(|p| p.into_inner()))
+}
+
+#[test]
+fn a_case_that_removes_the_vm_waits_for_every_case_on_it_and_they_for_it() {
+    let shared = vm_shared();
+    assert!(ONE_VM.try_write().is_err(), "the VM's removal waits for a case on it");
+    drop(shared);
+    let alone = vm_alone();
+    assert!(ONE_VM.try_read().is_err(), "a case on the VM waits for its removal");
+    drop(alone);
+}
+
 /// [`vm_up_once`] over its cell: the first caller brings the VM up, the others wait for and
 /// get the same answer, never a second start.
 fn once(cell: &std::sync::OnceLock<Result<(), String>>, start: impl FnMut() -> Result<Value, String>) -> Result<(), String> {

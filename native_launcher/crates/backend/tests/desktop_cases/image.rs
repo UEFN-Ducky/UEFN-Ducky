@@ -712,6 +712,7 @@ struct Ducky {
     sessions: HashMap<String, Chat>,
     grants: Vec<(String, String)>,
     run: Run,
+    _vm: VmShare,
     _serial: MutexGuard<'static, ()>,
 }
 
@@ -722,9 +723,10 @@ impl Ducky {
             return None;
         }
         let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let vm = vm_shared();
         let run = Run::new();
         let backend = Backend::start(&run.root).unwrap_or_else(|why| panic!("{case}: Ducky's backend: {why}"));
-        Some(Ducky { backend: Some(backend), sessions: HashMap::new(), grants: Vec::new(), run, _serial: serial })
+        Some(Ducky { backend: Some(backend), sessions: HashMap::new(), grants: Vec::new(), run, _vm: vm, _serial: serial })
     }
 
     fn port(&self) -> u16 {
@@ -1627,10 +1629,12 @@ fn ducky_preview(case: &str) {
     let native = native_platform().unwrap();
     let preview = |r: &str| d.panel("sandbox_image_preview", json!({"ref": r, "project": sb.conv}));
 
-    let web = pinned(&lock, "WEB_IMAGE", Some(native)).unwrap();
-    let before = preview(&web).ok();
+    // An image no case ever runs: the data and project cases beside this one pull the web image
+    // into the same store.
+    let unused = pinned(&lock, "SHELLFREE_IMAGE", Some(native)).unwrap();
+    let before = preview(&unused).ok();
     assert_eq!(before.value["preview"]["cached"], false, "{}", before.text);
-    assert_eq!(preview(&web).ok().value["preview"]["cached"], false, "a preview pulled the image");
+    assert_eq!(preview(&unused).ok().value["preview"]["cached"], false, "a preview pulled the image");
 
     let ctx = d.context(&sb, "app", "previewed", None);
     let image = Ducky::image_of(&d.build(&sb, &ctx, "app:current", json!({})).ok());

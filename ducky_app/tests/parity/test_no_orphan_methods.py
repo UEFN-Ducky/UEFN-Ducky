@@ -27,10 +27,9 @@ def _window_methods() -> set[str]:
 
 
 def test_every_method_the_panel_calls_is_served(rust) -> None:
-    status, served = rust.request("/__rs/api/methods")
-    assert status == 200, served
+    assert not rust.serves("no_such_method")
     contract = json.loads(_CONTRACT.read_text(encoding="utf-8"))
-    missing = sorted(set(contract) - set(served) - _window_methods() - _PYTHON_WINDOW_ONLY)
+    missing = sorted(m for m in set(contract) - _window_methods() - _PYTHON_WINDOW_ONLY if not rust.serves(m))
     assert missing == [], f"{len(missing)} panel methods answer 404: {missing}"
 
 

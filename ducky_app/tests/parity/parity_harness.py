@@ -353,6 +353,17 @@ class RustBackend:
     def call(self, method: str, *args: Any) -> Answer:
         return self.request(f"/__panel_api/{method}", {"args": list(args)})
 
+    def serves(self, method: str) -> bool:
+        """Whether the page's own route answers ``method``, asked without running it: a body
+        that is no JSON is a 400 there, and a 404 for a name it lacks. The shipped app answers
+        this too, which has no ``/__rs`` test probes."""
+        from backend.uefn_plugins.plugin_host.events import local_secret_headers
+
+        resp = self._http.request("POST", f"/__panel_api/{method}", body=b"no json",
+                                  headers={"Content-Type": "application/json", **local_secret_headers()})
+        assert resp.status in (400, 404), (method, resp.status, resp.data[:300])
+        return resp.status == 400
+
     def store(self, repo: str, function: str, **args: Any) -> Any:
         """One repo function of the Rust store (``/__rs/store/<repo>/<function>``)."""
         status, reply = self.request(f"/__rs/store/{repo}/{function}", args)

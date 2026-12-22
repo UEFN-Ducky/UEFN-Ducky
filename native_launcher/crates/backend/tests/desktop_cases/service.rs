@@ -1329,12 +1329,12 @@ impl Project {
     /// architecture with no fixture images skips, and a PC where Ducky has no engine says
     /// unsupported (a failure when `WALLS_LIVE_REQUIRE_VM` is set); anything else missing on
     /// the Ducky side fails.
-    fn open(case: &str) -> Option<(std::sync::MutexGuard<'static, ()>, Project)> {
+    fn open(case: &str) -> Option<((std::sync::MutexGuard<'static, ()>, VmShare), Project)> {
         if native_platform().is_none() {
             eprintln!("{case}: skipped: no fixture images for {}", std::env::consts::ARCH);
             return None;
         }
-        let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let serial = (SERIAL.lock().unwrap_or_else(|e| e.into_inner()), vm_shared());
         let project = match driver(engine_var().as_deref()) {
             Driver::Ducky => match DuckyProject::open(None) {
                 Ok(p) => Project::Ducky(p),
