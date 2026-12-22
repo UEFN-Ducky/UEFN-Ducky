@@ -1792,18 +1792,38 @@ impl VmEngine {
     /// [`CALL_LIMIT`] each, and a busy engine answers them slowly, while the tab's calls that
     /// ask this are cut at 30 s: past [`STATE_LOOK`] the answer is the last look's state, and
     /// the look goes on for the next caller. The first look of a run is waited out, as before.
-    /// ponytail: a machine stopped or started outside Ducky while a look is slow reads as it
-    /// was one look ago; the job that follows says so. Only this Ducky's own engine (the one
-    /// a thread can reach); any other looks directly.
+    /// A look begun before this engine's last start or stop ended is never the answer
+    /// ([`look_this_round`]). ponytail: a machine stopped or started outside Ducky while a
+    /// look is slow reads as it was one look ago; the job that follows says so. Only this
+    /// Ducky's own engine (the one a thread can reach); any other looks directly.
     fn state_looked(&self) -> MachineState {
-        static LOOK: super::pod_stats::Look<MachineState> = super::pod_stats::Look::new();
+        static LOOK: super::pod_stats::Look<(u64, MachineState)> = super::pod_stats::Look::new();
         let Some(me) = started().filter(|global| std::ptr::eq(Arc::as_ptr(global), self)) else {
             return self.machine_state();
         };
-        LOOK.within(STATE_LOOK, move || me.machine_state())
-            .or_else(|| LOOK.within(CALL_LIMIT * 3, move || me.machine_state()))
+        look_this_round(&LOOK, [STATE_LOOK, CALL_LIMIT * 3], move || me.round(), move || me.machine_state())
             .unwrap_or_else(|| self.machine_state())
     }
+
+    /// How many jobs (starts, stops, checks) have ended: [`VmEngine::finish`] counts each.
+    fn round(&self) -> u64 {
+        self.work.lock().unwrap_or_else(|p| p.into_inner()).round
+    }
+}
+
+/// `look`'s answer within each limit in turn, kept only when no job ended since that look
+/// began (`round` unchanged). A look that began while the machine was up and ended after
+/// Ducky's own idle stop held Ready: answered later as the last look, the stopped machine
+/// read as started again (walls soak-x64: `idle restart at 714.6998976s`).
+fn look_this_round<T: Clone + Send + 'static>(
+    look: &'static super::pod_stats::Look<(u64, T)>,
+    limits: [Duration; 2],
+    round: impl Fn() -> u64 + Copy + Send + 'static,
+    probe: impl Fn() -> T + Copy + Send + 'static,
+) -> Option<T> {
+    let tagged = move || (round(), probe());
+    let current = |seen: Option<(u64, T)>| seen.filter(|(began, _)| *began == round()).map(|(_, answer)| answer);
+    current(look.within(limits[0], tagged)).or_else(|| current(look.within(limits[1], tagged)))
 }
 impl Commands for VmEngine {
     // The port's hold is the idle hold: on an `Arc<VmEngine>` with `Commands` in scope,
@@ -1858,6 +1878,33 @@ pub(crate) mod tests {
 
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// A look that began with the machine up and ended after a stop finished is not the state:
+    /// the next read waits for a look of this round and answers Stopped, never the old Ready.
+    #[test]
+    fn a_look_from_before_a_stop_is_never_the_state_after_it() {
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        static LOOK: super::super::pod_stats::Look<(u64, MachineState)> = super::super::pod_stats::Look::new();
+        static ROUND: AtomicU64 = AtomicU64::new(0);
+        static UP: AtomicBool = AtomicBool::new(true);
+        let round = || ROUND.load(Ordering::SeqCst);
+        // Reads the machine when it begins, answers 200 ms later (a slow engine).
+        let probe = || {
+            let up = UP.load(Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(200));
+            if up { MachineState::Ready } else { MachineState::Stopped }
+        };
+        let short = Duration::from_millis(20);
+        assert_eq!(look_this_round(&LOOK, [short, short], round, probe), None, "no look has ended yet");
+        // The stop ends while that look still runs: its Ready is from the round before.
+        UP.store(false, Ordering::SeqCst);
+        ROUND.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(look_this_round(&LOOK, [short, Duration::from_secs(10)], round, probe), Some(MachineState::Stopped));
+        // A look of this round stands as the last look while the next one is slow.
+        assert_eq!(look_this_round(&LOOK, [short, short], round, probe), Some(MachineState::Stopped));
+        std::thread::sleep(Duration::from_millis(400));
+    }
 
     #[test]
     fn the_ready_threads_wait_needs_no_runtime() {
