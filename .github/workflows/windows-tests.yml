@@ -21,11 +21,11 @@ on:
   workflow_dispatch:
     inputs:
       suite:
-        description: "app = pytest, vitest and perf budgets; walls = the sandbox-wall jobs only; cluster = the cluster cases only"
+        description: "app = pytest, vitest and perf budgets; walls = the sandbox-wall jobs only; cluster = the cluster cases only; rust = cargo test only"
         required: false
         default: app
         type: choice
-        options: [app, walls, cluster]
+        options: [app, walls, cluster, rust]
       commit:
         description: "walls: the candidate commit on main (full 40-character sha) every walls job tests"
         required: false
@@ -186,6 +186,21 @@ jobs:
           print(text)
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
               fh.write(text)
+
+  # The Rust workspace's tests alone, with the command a release ends its test phase with
+  # (publish_app run_cargo_tests): every failing test in one run, no hour of pytest before it.
+  rust-tests:
+    name: rust-tests
+    if: ${{ inputs.suite == 'rust' }}
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: native_launcher, cache-on-failure: true }
+      - name: cargo test
+        run: cargo test --no-fail-fast --manifest-path native_launcher/Cargo.toml
 
   windows-tests:
     name: windows-tests
@@ -441,6 +456,7 @@ jobs:
           PIN = OPEN + " needs.walls-preflight.outputs.commit }}"
           ALWAYS = OPEN + " always() }}"
           APP_IF = OPEN + " inputs.suite == 'app' }}"
+          RUST_IF = OPEN + " inputs.suite == 'rust' }}"
           SELF = "Validate the Windows workflow definitions"
           errors = []
 
@@ -486,7 +502,7 @@ jobs:
           need(plan.get("env", {}) == {"WSL": OPEN + " inputs.wsl }}", "SUITE": OPEN + " inputs.suite }}",
                                        "ONLY": OPEN + " inputs.only }}", "CASES": OPEN + " inputs.cases }}"},
                "Plan cases: reads only the wsl, suite, only and cases inputs")
-          need(ins["workflow_dispatch"]["suite"].get("options") == ["app", "walls", "cluster"], "windows-tests: suite is app, walls or cluster")
+          need(ins["workflow_dispatch"]["suite"].get("options") == ["app", "walls", "cluster", "rust"], "windows-tests: suite is app, walls, cluster or rust")
           for wsl in (False, True):
               planned = [c["case"] for c in cases if c["cap"] != "wsl" or wsl]
               need(len(planned) == (9 if wsl else 4), f"wsl={wsl}: plans {len(planned)} cases")
@@ -554,7 +570,8 @@ jobs:
           for name, job in jobs.items():
               cond = str(job.get("if", ""))
               if not name.startswith("walls-"):
-                  need(cond == APP_IF, f"{name}: if is exactly {APP_IF} (a walls call never starts it)")
+                  own = RUST_IF if name == "rust-tests" else APP_IF
+                  need(cond == own, f"{name}: if is exactly {own} (a walls call never starts it)")
                   continue
               need("inputs.suite == 'walls'" in cond and "inputs.suite == 'cluster'" in cond, f"{name}: runs only when the walls or cluster suite is picked")
               need(job.get("timeout-minutes"), f"{name}: has a timeout")

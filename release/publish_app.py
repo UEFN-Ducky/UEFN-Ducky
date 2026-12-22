@@ -1537,7 +1537,8 @@ def run_cargo_tests(manifest: Path | None = None) -> None:
     if lint.returncode != 0:
         raise SystemExit(f"cargo clippy found warnings (exit {lint.returncode}): fix them, a release ships none")
     print("=== cargo test (native launcher) ===")
-    proc = subprocess.run([cargo, "test", "--manifest-path", str(manifest)], cwd=str(ROOT))
+    # --no-fail-fast: one run names every failing test, not only the first crate's.
+    proc = subprocess.run([cargo, "test", "--no-fail-fast", "--manifest-path", str(manifest)], cwd=str(ROOT))
     if proc.returncode != 0:
         raise SystemExit(f"cargo test failed (exit {proc.returncode})")
 

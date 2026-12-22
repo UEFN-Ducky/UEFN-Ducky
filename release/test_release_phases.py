@@ -104,7 +104,7 @@ def test_cargo_test_runs_after_vitest_and_pytest(pa, tmp_path, monkeypatch) -> N
     pytest_run = next(i for i, c in enumerate(calls) if "pytest" in c and "-n" in c)
     cargo = next(i for i, c in enumerate(calls) if c[:2] == ["cargo", "test"])
     assert vitest < pytest_run < cargo
-    assert calls[cargo] == ["cargo", "test", "--manifest-path", str(manifest)]
+    assert calls[cargo] == ["cargo", "test", "--no-fail-fast", "--manifest-path", str(manifest)]
     # Any Rust warning fails the release, before the tests run.
     assert calls[cargo - 1] == ["cargo", "clippy", "--manifest-path", str(manifest), "--workspace", "--all-targets", "--", "-D", "warnings"]
 
