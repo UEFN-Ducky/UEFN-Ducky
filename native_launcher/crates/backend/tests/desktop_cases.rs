@@ -49,8 +49,9 @@ const SUITES: &[Suite] = &[
 ];
 
 /// `fn <prefix>…` names in a source file (for modules that keep no case list of their own).
+/// A name quoted in a string (a case that reads its own source) is no test.
 fn fns(src: &str, prefix: &str) -> Vec<String> {
-    src.split("fn ").skip(1).filter_map(|s| s.split('(').next()).filter(|n| n.starts_with(prefix) && !n.contains(char::is_whitespace)).map(str::to_owned).collect()
+    src.lines().filter_map(|line| line.split_once("fn ")).filter(|(before, _)| !before.contains('"')).filter_map(|(_, s)| s.split('(').next()).filter(|n| n.starts_with(prefix) && !n.contains(char::is_whitespace)).map(str::to_owned).collect()
 }
 
 /// Every test path in this binary as libtest names it: (path, is live/ignored).
@@ -325,9 +326,10 @@ fn fixture_clean_up_removes_its_chats_volumes_and_names_what_stays() {
     assert_eq!(removed, [json!("v1")], "only this chat's, never another's");
     assert_eq!(left.len(), 1, "{left:?}");
     assert!(left[0].starts_with("v2 (\"mine\"): in use"), "{left:?}");
-    // A page that doesn't answer is a leftover, never "nothing left".
-    let left = remove_volumes(&["mine"], |_, _| Err("HTTP 504".into()));
-    assert!(left[0].contains("didn't answer: HTTP 504"), "{left:?}");
+    // A page that doesn't answer is a leftover, never "nothing left" (a cut one, HTTP 504, is
+    // loaded again for minutes first: `page_again`'s own test).
+    let left = remove_volumes(&["mine"], |_, _| Err("connection refused".into()));
+    assert!(left[0].contains("didn't answer: connection refused"), "{left:?}");
     assert!(remove_volumes(&["mine"], |_, _| Ok(json!({"generation": 0, "volumes": []}))).is_empty());
 }
 

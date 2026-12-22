@@ -182,7 +182,7 @@ def test_print_next_version_is_alone_on_stdout(capsys):
         print("  warn: could not read store version (offline)")
         return "1.2.700"
 
-    pub.fetch_store_version, pub.read_version = noisy, lambda: "1.2.600"
+    pub.newest_store_version, pub.read_version = noisy, lambda: "1.2.600"
     pub.print_next_version("")
     out = capsys.readouterr()
     assert out.out == "1.2.701\n" and "warn" in out.err

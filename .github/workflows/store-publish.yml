@@ -13,19 +13,24 @@
 # Secrets stay with the job that needs them: only windows-build can sign, only publish
 # holds the Store API key, and the jobs that run tests hold neither.
 #
-# Linux ships in the same run: linux-build (ubuntu-22.04 x86_64 + arm64) freezes the
-# app at the version the Windows build step will make, packs AppImage/.deb/.rpm/Flatpak
-# and minisigns them; linux-repo builds the signed apt + dnf repos. publish only
-# starts once every job passed, so a Linux failure stops the release before anything uploads;
-# its upload step then registers Windows and Linux in one uds_app_release call.
+# Windows, Linux and macOS are three releases: a run with platforms=windows, linux or macos
+# tests, builds and publishes that system alone, at its own version, and never waits for or
+# touches the other two. platforms=linux,macos,windows is one release of all three.
+#
+# Linux: linux-build (ubuntu-22.04 x86_64 + arm64) freezes the app at the release version,
+# packs AppImage/.deb/.rpm/Flatpak and minisigns them; linux-repo builds the signed apt + dnf
+# repos. publish only starts once every job of its systems passed, so a failure stops that
+# release before anything uploads.
 # linux-bumps updates the AUR package and opens the Flathub PR after the release.
-# macOS ships in it too: macos-build (macos-26 arm64 + macos-15-intel x64) freezes the .app,
+# macOS: macos-build (macos-26 arm64 + macos-15-intel x64) freezes the .app,
 # Developer ID signs + notarizes it when the Apple secrets exist (else ad-hoc, still shipped),
 # and packs the DMG + uefn-ducky-update-<v>-macos-<arch>.zip. Only GitHub has Macs, so linux-packages builds them as well.
 # dry_run=true builds everything and uploads nothing (bumps print their diffs).
 # mode=linux-packages builds only the Linux, macOS and Windows arm64 files, for a release
 # whose Windows x64 side is built on a PC; mode=linux-bumps (linux_run = that run) follows it.
 name: Ducky Plugin Library Publish
+# release/github_builds.run_title: which run is which system's release.
+run-name: ${{ inputs.mode }} ${{ inputs.platforms }} ${{ inputs.set_version }}
 
 on:
   workflow_dispatch:
@@ -68,7 +73,7 @@ on:
         default: ""
         type: string
       platforms:
-        description: "Which builds run (linux, macos, windows): after a fix the release rebuilds only the one that failed"
+        description: "The systems this run is for: windows, linux or macos releases that one alone; linux,macos,windows releases all three together"
         required: false
         default: "linux,macos,windows"
         type: string
@@ -489,7 +494,7 @@ jobs:
   windows-tests:
     name: windows tests
     needs: linux-version
-    if: inputs.mode == 'release'
+    if: inputs.mode == 'release' && contains(inputs.platforms, 'windows')
     runs-on: windows-latest
     # A cold Rust build is ~25 min before the first test; rust-cache keeps later runs warm.
     timeout-minutes: 150
@@ -502,7 +507,7 @@ jobs:
 
       - uses: actions/setup-node@v5
         with:
-          node-version: "20"
+          node-version: "22"
 
       - uses: actions/setup-python@v5
         with:
@@ -548,7 +553,7 @@ jobs:
   # A failed, missing or cancelled walls case fails its job, so publish never starts.
   linux-tests:
     name: linux tests
-    if: inputs.mode == 'release'
+    if: inputs.mode == 'release' && contains(inputs.platforms, 'linux')
     uses: ./.github/workflows/linux-tests.yml
     with:
       walls: all
@@ -557,7 +562,7 @@ jobs:
   # Names start with "walls": release/github_builds.py maps only "<os> build" jobs to platforms.
   walls-macos:
     name: walls macos
-    if: inputs.mode == 'release'
+    if: inputs.mode == 'release' && contains(inputs.platforms, 'macos')
     permissions:
       contents: read
     uses: ./.github/workflows/macos-tests.yml
@@ -568,7 +573,7 @@ jobs:
 
   walls-windows:
     name: walls windows
-    if: inputs.mode == 'release'
+    if: inputs.mode == 'release' && contains(inputs.platforms, 'windows')
     permissions:
       contents: read
     uses: ./.github/workflows/windows-tests.yml
@@ -585,7 +590,7 @@ jobs:
   windows-build:
     name: windows build and sign (x64 + arm64 Setup)
     needs: [linux-version, windows-arm64]
-    if: inputs.mode == 'release'
+    if: inputs.mode == 'release' && contains(inputs.platforms, 'windows')
     runs-on: windows-latest
     timeout-minutes: 120
     permissions:
@@ -606,7 +611,7 @@ jobs:
 
       - uses: actions/setup-node@v5
         with:
-          node-version: "20"
+          node-version: "22"
 
       - uses: actions/setup-python@v5
         with:
@@ -742,7 +747,7 @@ jobs:
   # it starts with them: a build that breaks shows in minutes, not after the Windows build.
   innoextract-tool:
     name: innoextract (installer check tool)
-    if: inputs.mode == 'release'
+    if: inputs.mode == 'release' && contains(inputs.platforms, 'windows')
     runs-on: windows-latest
     timeout-minutes: 30
     env:
@@ -806,7 +811,7 @@ jobs:
   windows-installer-check:
     name: windows installer check
     needs: [linux-version, windows-build, innoextract-tool]
-    if: inputs.mode == 'release'
+    if: inputs.mode == 'release' && contains(inputs.platforms, 'windows')
     runs-on: windows-latest
     timeout-minutes: 60
     env:
@@ -848,7 +853,9 @@ jobs:
   publish:
     name: publish to the Store
     needs: [linux-version, linux-build, linux-flatpak, linux-repo, windows-arm64, macos-build, windows-tests, linux-tests, walls-macos, walls-windows, windows-build, windows-installer-check]
-    if: inputs.mode == 'release'
+    # The other systems' jobs are skipped, which alone would skip this one too; the first step
+    # then checks that every job of this release's systems ran and passed.
+    if: ${{ inputs.mode == 'release' && !failure() && !cancelled() }}
     runs-on: windows-latest
     timeout-minutes: 60
     env:
@@ -865,6 +872,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+
+      - name: Every job of this release's systems passed
+        shell: bash
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          PLATFORMS: ${{ inputs.platforms }}
+        run: python release/github_builds.py gate "$PLATFORMS"
 
       - name: Require Store API key
         shell: bash
@@ -895,32 +909,42 @@ jobs:
           EOF
 
       - uses: actions/download-artifact@v4
+        if: contains(inputs.platforms, 'windows')
         with:
           name: windows-dist
           path: dist
       - uses: actions/download-artifact@v4
+        if: contains(inputs.platforms, 'windows')
         with:
           name: windows-tested
           path: dist
       - uses: actions/download-artifact@v4
+        if: contains(inputs.platforms, 'macos')
         with:
           pattern: macos-dist-*
           path: dist/macos
           merge-multiple: true
       # publish_app's upload step registers dist/linux and publishes dist/linux-repo.
       - uses: actions/download-artifact@v4
+        if: contains(inputs.platforms, 'linux')
         with:
           pattern: linux-dist-*
           path: dist/linux
           merge-multiple: true
       - uses: actions/download-artifact@v4
+        if: contains(inputs.platforms, 'linux')
         with:
           name: linux-repo
           path: dist/linux-repo
 
+      - name: This checkout is the release version
+        shell: bash
+        run: python -c "import os, sys; sys.path.insert(0, 'release'); import publish_app as p; p.write_version(os.environ['VERSION'])"
+
       # The upload refuses unless the tests and the build passed on the commit checked out
       # here: their records come from those jobs, and the build's version is written back.
       - name: The tests and the build passed on this commit
+        if: contains(inputs.platforms, 'windows')
         shell: bash
         run: |
           mkdir -p "$LOCALAPPDATA/UEFN-Ducky"
@@ -929,7 +953,6 @@ jobs:
           import os, sys
           sys.path.insert(0, "release")
           import publish_app as p
-          p.write_version(os.environ["VERSION"])
           p._require_tested()
           built = p._require_phase("built", "build")
           if built.get("version") != os.environ["VERSION"]:
@@ -939,6 +962,7 @@ jobs:
 
       # A Mac file of another version would put Mac users on the wrong update.
       - name: The macOS files are this version
+        if: contains(inputs.platforms, 'macos')
         shell: bash
         run: |
           shopt -s nullglob
@@ -954,22 +978,28 @@ jobs:
       - name: Dry run (uploads nothing)
         if: inputs.dry_run
         shell: bash
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
         run: |
-          ls -la dist/*.exe dist/linux dist/macos
-          find dist/linux-repo -type f | sort
+          find dist -type f | sort
           python -c "import sys; sys.path.insert(0, 'release'); import publish_app as p; v = p.read_version(); print([(a['os'], a['arch'], a['package'], a['path'].name, a['sig'] and a['sig'].name) for a in p.linux_artifacts(v)]); print(sorted(p.linux_repo_files())); print([(a['os'], a['arch'], a['package'], a['path'].name) for a in p.macos_artifacts(v)])"
           v="$VERSION"
           shopt -s nullglob
           files=()
-          for glob in "dist/UEFN-Ducky-Setup-$v.exe" "dist/UEFN-Ducky-Setup-$v-arm64.exe" "dist/UEFN-Ducky-Update-$v.zip" \
-            "dist/macos/UEFN-Ducky-$v-macos-arm64.dmg" "dist/macos/UEFN-Ducky-$v-macos-x64.dmg" \
-            "dist/linux/UEFN-Ducky-$v-x86_64.AppImage" "dist/linux/UEFN-Ducky-$v-aarch64.AppImage" \
-            "dist/linux/*$v*.deb" "dist/linux/*$v*.rpm" "dist/linux/*$v*.flatpak"; do
+          want=()
+          case "$PLATFORMS" in *windows*)
+            want+=("dist/UEFN-Ducky-Setup-$v.exe" "dist/UEFN-Ducky-Setup-$v-arm64.exe" "dist/UEFN-Ducky-Update-$v.zip") ;; esac
+          case "$PLATFORMS" in *macos*)
+            want+=("dist/macos/UEFN-Ducky-$v-macos-arm64.dmg" "dist/macos/UEFN-Ducky-$v-macos-x64.dmg" "dist/macos/uefn-ducky-update-*") ;; esac
+          case "$PLATFORMS" in *linux*)
+            want+=("dist/linux/UEFN-Ducky-$v-x86_64.AppImage" "dist/linux/UEFN-Ducky-$v-aarch64.AppImage" \
+              "dist/linux/*$v*.deb" "dist/linux/*$v*.rpm" "dist/linux/*$v*.flatpak") ;; esac
+          for glob in "${want[@]}"; do
             hits=($glob)
             [ ${#hits[@]} -gt 0 ] || { echo "dry run: missing $glob"; exit 1; }
             files+=("${hits[@]}")
           done
-          sha256sum "${files[@]}" dist/macos/uefn-ducky-update-* | tee dist/SHA256SUMS.txt
+          sha256sum "${files[@]}" | tee dist/SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         if: inputs.dry_run
         with:
@@ -985,8 +1015,10 @@ jobs:
           NOTES: ${{ inputs.notes }}
           NOTES_ITEMS: ${{ inputs.notes_items }}
           CHANNEL: ${{ inputs.channel || 'stable' }}
+          PLATFORMS: ${{ inputs.platforms }}
         run: |
           extra=(--channel "${CHANNEL}" --no-commit)
+          case "$PLATFORMS" in windows|linux|macos) extra+=(--platform "$PLATFORMS") ;; esac
           if [ -n "${NOTES}" ]; then extra+=(--notes "${NOTES}"); fi
           # The notes written for this version on the PC that started the release (github_builds.notes_inputs).
           if [ -n "${NOTES_ITEMS}" ]; then
@@ -1002,7 +1034,7 @@ jobs:
   macos-bumps:
     name: Homebrew tap bump
     needs: [publish]
-    if: ${{ !cancelled() && inputs.channel == 'stable' && (inputs.mode == 'linux-bumps' || (inputs.mode == 'release' && needs.publish.result == 'success')) }}
+    if: ${{ !cancelled() && inputs.channel == 'stable' && (inputs.mode == 'linux-bumps' || (inputs.mode == 'release' && needs.publish.result == 'success' && contains(inputs.platforms, 'macos'))) }}
     runs-on: macos-26
     env:
       DRY_RUN: ${{ inputs.dry_run }}
@@ -1054,7 +1086,7 @@ jobs:
   linux-bumps:
     name: AUR + Flathub bumps
     needs: [publish]
-    if: ${{ !cancelled() && inputs.channel == 'stable' && (inputs.mode == 'linux-bumps' || (inputs.mode == 'release' && needs.publish.result == 'success')) }}
+    if: ${{ !cancelled() && inputs.channel == 'stable' && (inputs.mode == 'linux-bumps' || (inputs.mode == 'release' && needs.publish.result == 'success' && contains(inputs.platforms, 'linux'))) }}
     runs-on: ubuntu-22.04
     env:
       DRY_RUN: ${{ inputs.dry_run }}

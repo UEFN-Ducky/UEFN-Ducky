@@ -141,12 +141,72 @@ def test_publish_needs_the_walls_gate_on_three_systems():
     jobs = _jobs()
     publish = jobs["publish"]
     assert set(GATES) <= set(publish["needs"])
-    assert "always()" not in str(publish.get("if", "")) and "cancelled()" not in str(publish.get("if", ""))
+    assert "always()" not in str(publish.get("if", ""))
+    # The other systems' jobs are skipped in a one-system release, so publish runs past skipped
+    # jobs, never past a failed or cancelled one, and checks its own systems' jobs first.
+    assert publish["if"] == "${{ inputs.mode == 'release' && !failure() && !cancelled() }}"
+    named = [s.get("name") for s in publish["steps"] if s.get("name")]
+    assert named[0] == "Every job of this release's systems passed"
     for name, uses in GATES.items():
         job = jobs[name]
         assert job["uses"] == uses, name
-        assert job["if"] == "inputs.mode == 'release'", name  # a dry run is a release run too
+        system = {"linux-tests": "linux", "walls-macos": "macos", "walls-windows": "windows"}[name]
+        assert job["if"] == f"inputs.mode == 'release' && contains(inputs.platforms, '{system}')", name  # a dry run is a release run too
         assert "needs" not in job, name  # beside the builds, not after them
+
+
+def _builds():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("github_builds_gate", ROOT / "release" / "github_builds.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_each_system_releases_alone_and_only_when_its_own_jobs_passed():
+    import pytest
+
+    jobs, gb = _jobs(), _builds()
+    needs = [n for n in jobs["publish"]["needs"] if n != "linux-version"]
+    # Every job publish waits for belongs to exactly one system, and runs only for that one
+    # (linux-flatpak and linux-repo follow linux-build).
+    assert sorted(needs) == sorted(job for own in gb.RELEASE_JOBS.values() for job in own)
+    for system, own in gb.RELEASE_JOBS.items():
+        for name in own:
+            job = jobs[name]
+            assert f"contains(inputs.platforms, '{system}')" in job.get("if", "") or f"{system}-build" in job["needs"], name
+        passed = {"linux-version": {"result": "success"},
+                  **{name: {"result": "success" if name in own else "skipped"} for name in needs}}
+        gb.gate(system, passed)
+        for name in own:  # its own job skipped, failed or cancelled: nothing is published
+            for result in ("skipped", "failure", "cancelled"):
+                with pytest.raises(SystemExit, match=name):
+                    gb.gate(system, {**passed, name: {"result": result}})
+        with pytest.raises(SystemExit):  # all three together need all three
+            gb.gate(gb.ALL_PLATFORMS, passed)
+    for bad in ("", "linux,macos", "window"):
+        with pytest.raises(SystemExit, match="a release is for"):
+            gb.gate(bad, passed)
+
+
+def test_a_run_for_one_system_downloads_and_uploads_only_that_one():
+    import yaml
+
+    doc = yaml.safe_load((ROOT / ".github" / "workflows" / "store-publish.yml").read_text(encoding="utf-8"))
+    steps = doc["jobs"]["publish"]["steps"]
+    for step in steps:
+        if step.get("uses", "").startswith("actions/download-artifact"):
+            files = step["with"].get("name") or step["with"]["pattern"]
+            assert step["if"] == f"contains(inputs.platforms, '{files.split('-')[0]}')", files
+    upload = next(s for s in steps if s.get("name") == "Upload to the Store")
+    assert 'windows|linux|macos) extra+=(--platform "$PLATFORMS")' in upload["run"]
+    assert "platforms" in doc["concurrency"]["group"]  # one system's run never waits for another's
+    gb = _builds()
+    assert doc["run-name"] == "${{ inputs.mode }} ${{ inputs.platforms }} ${{ inputs.set_version }}"
+    assert gb.run_title("1.2.550", "macos") == "release macos 1.2.550"
+    assert gb.run_title("1.2.550") == "release linux,macos,windows 1.2.550"
+    assert doc[True]["workflow_dispatch"]["inputs"]["platforms"]["default"] == gb.ALL_PLATFORMS
 
 
 def test_the_release_passes_walls_all_to_each_os():

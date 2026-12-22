@@ -48,7 +48,9 @@ def test_green_without_apple_secrets():
 def test_macos_bumps_tap_and_skips_without_token():
     jobs = _doc()["jobs"]
     job = jobs["macos-bumps"]
-    assert job["if"] == jobs["linux-bumps"]["if"] and job["needs"] == ["publish"]
+    # Each bump follows its own system's release.
+    assert job["if"].replace("'macos'", "'linux'") == jobs["linux-bumps"]["if"] and job["needs"] == ["publish"]
+    assert "contains(inputs.platforms, 'macos')" in job["if"]
     assert job["runs-on"] == "macos-26"
     token, *rest = job["steps"]
     assert '-z "$HOMEBREW_TAP_TOKEN"' in token["run"] and "::warning::" in token["run"] and "SKIP=1" in token["run"]

@@ -4,11 +4,14 @@
     py -3 release/github_builds.py wait <version>    # wait; download them all, or name what failed
     py -3 release/github_builds.py cancel <version>  # the local tests failed: stop what still builds
 
-The whole release on GitHub (tests, every build, signing and the Store upload in one run):
+The whole release on GitHub (tests, builds, signing and the Store upload in one run). Windows,
+Linux and macOS are three releases, each its own run and version; <platform> names one
+(windows, linux, macos), and without it one run releases all three:
 
-    py -3 release/github_builds.py release-start <version>  # dispatch it for main's commit
-    py -3 release/github_builds.py release-wait <version>   # wait until it published, or name what failed
-    py -3 release/github_builds.py release-status <version> # one look: a line per job, then RESULT=
+    py -3 release/github_builds.py release-start <version> [platform]  # dispatch it for main's commit
+    py -3 release/github_builds.py release-wait <version> [platform]   # wait until it published, or name what failed
+    py -3 release/github_builds.py release-status <version> [platform] # one look: a line per job, then RESULT=
+    python release/github_builds.py gate <platforms>  # in the run's publish job: NEEDS says every job passed
 
 A platform that passed stays passed for the whole release: it is never built again. A failed
 one is built again only once a fix is on main (its run's commit is not main any more), and
@@ -105,9 +108,14 @@ def save(state: dict) -> None:
     STATE.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
 
 
-def run_ids() -> set[str]:
-    listed = gh("run", "list", "-w", "store-publish.yml", "-e", "workflow_dispatch", "-L", "20", "--json", "databaseId")
-    return {str(run["databaseId"]) for run in json.loads(listed)}
+def run_title(version: str, platform: str = "") -> str:
+    """store-publish.yml's run-name for a release: which run belongs to which system."""
+    return f"release {platform or ALL_PLATFORMS} {version}"
+
+
+def run_ids(title: str = "") -> set[str]:
+    listed = gh("run", "list", "-w", "store-publish.yml", "-e", "workflow_dispatch", "-L", "20", "--json", "databaseId,displayTitle")
+    return {str(run["databaseId"]) for run in json.loads(listed) if not title or run.get("displayTitle") == title}
 
 
 def start(version: str) -> None:
@@ -230,8 +238,15 @@ def cancel(version: str) -> None:
 
 # --- the whole release on GitHub (store-publish.yml, mode=release) -----------------------
 
-# "<run> <commit> <version>" of the release run this PC started last.
+# "<run> <commit> <version>" of the release run this PC started last, one file per platform.
 RELEASE_RUN = STATE.with_name("release-github-run")
+ALL_PLATFORMS = "linux,macos,windows"  # store-publish.yml's own default
+# The publish job's `needs` each system's release cannot go live without.
+RELEASE_JOBS = {
+    "windows": ("windows-tests", "walls-windows", "windows-arm64", "windows-build", "windows-installer-check"),
+    "linux": ("linux-tests", "linux-build", "linux-flatpak", "linux-repo"),
+    "macos": ("walls-macos", "macos-build"),
+}
 PUBLISH_JOB = "publish to the Store"
 # These run after the Store has the release: one failing is a warning, never a failed release.
 AFTER_PUBLISH = ("Homebrew tap bump", "AUR + Flathub bumps")
@@ -249,9 +264,29 @@ def release_result(jobs: list[dict], run_ended: bool = False) -> tuple[str, list
     return ("failed", ["the run ended without publishing"]) if run_ended else ("running", [])
 
 
-def last_release_run() -> tuple[str, str, str]:
+def gate(platforms: str, needs: dict) -> None:
+    """Stop the publish job unless every job of its systems ran and passed. The other systems'
+    jobs are skipped in this run, so a skipped one only counts for its own system."""
+    asked = {p.strip() for p in platforms.split(",") if p.strip()}
+    if asked != set(RELEASE_JOBS) and not (len(asked) == 1 and asked <= set(RELEASE_JOBS)):
+        raise SystemExit(f"a release is for windows, linux, macos or {ALL_PLATFORMS}, not {platforms!r}")
+    wanted = ["linux-version", *(job for p in sorted(asked) for job in RELEASE_JOBS[p])]
+    bad = [f"{job}: {needs.get(job, {}).get('result', 'missing')}" for job in wanted
+           if needs.get(job, {}).get("result") != "success"]
+    if bad:
+        raise SystemExit(f"nothing is published: {', '.join(bad)}")
+    print(f"{', '.join(sorted(asked))}: {len(wanted)} jobs passed")
+
+
+def release_run_file(platform: str = "") -> Path:
+    if platform and platform not in RELEASE_JOBS:
+        raise SystemExit(f"no platform {platform!r}: windows, linux or macos")
+    return RELEASE_RUN.with_name(f"{RELEASE_RUN.name}-{platform}") if platform else RELEASE_RUN
+
+
+def last_release_run(platform: str = "") -> tuple[str, str, str]:
     try:
-        run, sha, version = RELEASE_RUN.read_text(encoding="utf-8").split()
+        run, sha, version = release_run_file(platform).read_text(encoding="utf-8").split()
     except (OSError, ValueError):
         return "", "", ""
     return run, sha, version
@@ -304,15 +339,17 @@ def notes_inputs(version: str) -> list[str]:
     return ["-f", f"notes={notes}", "-f", f"notes_items={json.dumps(items)}"]
 
 
-def release_start(version: str) -> None:
-    """One release run per commit of main: a run still going or passed is kept, one that failed
-    on this same commit runs only its failed jobs again, and a new commit (the fix) gets a
-    new run after the old one is cancelled (both share one concurrency group)."""
+def release_start(version: str, platform: str = "") -> None:
+    """One release run per commit of main and platform: a run still going or passed is kept, one
+    that failed on this same commit runs only its failed jobs again, and a new commit (the fix)
+    gets a new run after the old one is cancelled (both share one concurrency group). Another
+    platform's run is never looked at."""
+    record = release_run_file(platform)
     main_sha = gh("api", "repos/{owner}/{repo}/commits/main", "--jq", ".sha").strip()
     warning = migration_warning(version, main_sha)
     if warning:
         print(warning)
-    run, sha, was = last_release_run()
+    run, sha, was = last_release_run(platform)
     if run and was == version:
         view = json.loads(gh("run", "view", run, "--json", "status,jobs"))
         result, _ = release_result(view["jobs"], view["status"] == "completed")
@@ -331,24 +368,27 @@ def release_start(version: str) -> None:
             return
     before = run_ids()
     gh("workflow", "run", "store-publish.yml", "--ref", "main", "-f", "mode=release",
-       "-f", f"set_version={version}", "-f", "channel=stable", *notes_inputs(version))
+       "-f", f"set_version={version}", "-f", "channel=stable",
+       "-f", f"platforms={platform or ALL_PLATFORMS}", *notes_inputs(version))
+    # Another platform's release may start in the same minute: this run is the one named for it.
+    title = run_title(version, platform)
     for _ in range(24):
         time.sleep(5)
-        new = run_ids() - before
+        new = {run_id for run_id in run_ids(title) if run_id not in before}
         if new:
             run = max(new, key=int)
             break
     else:
         raise SystemExit("GitHub started no store-publish run")
-    RELEASE_RUN.parent.mkdir(parents=True, exist_ok=True)
-    RELEASE_RUN.write_text(f"{run} {main_sha} {version}\n", encoding="utf-8")
-    print(f"release {version}: run {run} on {main_sha[:9]}")
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(f"{run} {main_sha} {version}\n", encoding="utf-8")
+    print(f"release {version}{f' ({platform})' if platform else ''}: run {run} on {main_sha[:9]}")
 
 
-def release_wait(version: str) -> int:
-    run, sha, was = last_release_run()
+def release_wait(version: str, platform: str = "") -> int:
+    run, sha, was = last_release_run(platform)
     if not run or was != version:
-        raise SystemExit(f"run `release-start {version}` first")
+        raise SystemExit(f"run `release-start {version} {platform}`".rstrip("` ") + "` first")
     seen: dict[str, str] = {}
     while True:
         try:
@@ -392,11 +432,11 @@ def job_lines(jobs: list[dict], now: float) -> list[str]:
     return out
 
 
-def release_status(version: str) -> int:
+def release_status(version: str, platform: str = "") -> int:
     """One look at the release run, for the workflow step that reports each job to the chat."""
-    run, _sha, was = last_release_run()
+    run, _sha, was = last_release_run(platform)
     if not run or was != version:
-        raise SystemExit(f"run `release-start {version}` first")
+        raise SystemExit(f"run `release-start {version} {platform}`".rstrip("` ") + "` first")
     view = json.loads(gh("run", "view", run, "--json", "status,jobs"))
     print("\n".join(job_lines(view["jobs"], time.time())))
     result, _bad = release_result(view["jobs"], view["status"] == "completed")
@@ -407,6 +447,10 @@ def release_status(version: str) -> int:
 if __name__ == "__main__":
     commands = {"start": start, "wait": wait, "cancel": cancel, "release-start": release_start,
                 "release-wait": release_wait, "release-status": release_status}
-    if len(sys.argv) != 3 or sys.argv[1] not in commands:
+    if len(sys.argv) == 3 and sys.argv[1] == "gate":
+        gate(sys.argv[2], json.loads(os.environ["NEEDS"]))
+        sys.exit(0)
+    named = len(sys.argv) == 4 and sys.argv[1].startswith("release-")
+    if not (len(sys.argv) == 3 or named) or sys.argv[1] not in commands:
         raise SystemExit(__doc__)
-    sys.exit(commands[sys.argv[1]](sys.argv[2]))
+    sys.exit(commands[sys.argv[1]](*sys.argv[2:]))

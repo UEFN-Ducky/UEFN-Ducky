@@ -200,6 +200,7 @@ class FakeSite:
         self.answer: tuple[int, dict[str, Any], bytes] = (200, {}, b"{}")
         self.paths: dict[str, Any] = {}
         self.calls: list[dict[str, Any]] = []
+        self.systems: list[Any] = []  # the system each app-version call named
         self.hold = threading.Event()  # cleared: a request waits before it is answered
         self.hold.set()
         fake = self
@@ -210,7 +211,10 @@ class FakeSite:
             def do_POST(self) -> None:  # noqa: N802 - the server's name for it
                 raw = self.rfile.read(int(self.headers.get("content-length") or 0))
                 sent = {name: self.headers.get(name) for name in _SENT if self.headers.get(name) is not None}
-                call = {"path": self.path, "headers": sent, "body": json.loads(raw or b"null")}
+                body = json.loads(raw or b"null")
+                if self.path.endswith("/collect/app-version") and isinstance(body, dict):
+                    fake.systems.append(body.pop("os", None))  # the goldens' feed calls named none
+                call = {"path": self.path, "headers": sent, "body": body}
                 fake.calls.append(call if self.command == "POST" else {"method": self.command, **call})
                 fake.hold.wait(30)
                 answer = fake.paths.get(self.path, fake.answer)

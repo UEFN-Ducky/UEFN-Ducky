@@ -409,12 +409,12 @@ def write_version(version: str) -> None:
     INIT_PY.write_text(text[: m.start(2)] + version + text[m.end(2) :], encoding="utf-8")
 
 
-def fetch_store_version(base: str) -> str | None:
-    """Public collect/app-version — no API key required."""
+def _store_feed(base: str, os_name: str = "") -> dict | None:
+    """Public collect/app-version — no API key required. ``os_name``: that system's own release."""
     url = base.rstrip("/") + "/api/v1/plugins/uefn-ducky-store/collect/app-version"
     req = urllib.request.Request(
         url,
-        data=b"{}",
+        data=json.dumps({"os": os_name} if os_name else {}).encode(),
         headers={
             "Accept": "application/json",
             "Content-Type": "application/json",
@@ -445,15 +445,31 @@ def fetch_store_version(base: str) -> str | None:
         payload = nested
     if best is None and isinstance(payload, dict):
         best = payload
-    if not best:
-        return None
-    ver = str(best.get("currentVersion") or best.get("version") or "").strip()
-    return ver or None
+    return best or None
+
+
+def fetch_store_version(base: str, os_name: str = "windows") -> str | None:
+    """The version ``os_name``'s apps see. Windows, Linux and macOS ship on their own."""
+    feed = _store_feed(base, os_name) or {}
+    return str(feed.get("currentVersion") or feed.get("version") or "").strip() or None
+
+
+def newest_store_version(base: str) -> str | None:
+    """The newest version any system has: the next release of any of them goes past it, so one
+    version number is never two different builds."""
+    feed = _store_feed(base) or {}
+    platforms = feed.get("platforms") if isinstance(feed.get("platforms"), dict) else {}
+    newest = None
+    for raw in (feed.get("currentVersion") or feed.get("version"), *platforms.values()):
+        with contextlib.suppress(ValueError):
+            if raw and (newest is None or parse_version_tuple(str(raw)) > parse_version_tuple(newest)):
+                newest = str(raw).strip()
+    return newest
 
 
 def sync_local_at_least_store(base: str) -> None:
     """If Store is ahead of local __version__, jump local up to Store before build bump."""
-    store = fetch_store_version(base)
+    store = newest_store_version(base)
     if not store:
         print("  store version: (unknown)")
         return
@@ -789,10 +805,8 @@ def release_assets(base: str, api_key: str, version: str, installer_url: str, sh
     signature, every macOS DMG / update zip, and the Windows arm64 Setup when there is one,
     uploaded here. ``[]`` without any of them (an x64-only release sends what it always did).
     Any failed upload raises before anything is registered."""
-    linux = linux_artifacts(version, folder)
-    mac = macos_artifacts(version, mac_folder)
     arm = arm64_setup_path(version)
-    if not linux and not mac and not arm.is_file():
+    if not linux_artifacts(version, folder) and not macos_artifacts(version, mac_folder) and not arm.is_file():
         return []
     assets = [{"os": "windows", "arch": "x64", "package": "setup",
                "url": installer_url, "sha256": sha256, "sig_url": ""}]
@@ -802,7 +816,12 @@ def release_assets(base: str, api_key: str, version: str, installer_url: str, sh
         assets.append({"os": "windows", "arch": "arm64", "package": "setup",
                        "url": _uploaded_url(upload_app_release(base, api_key, arm), arm, digest),
                        "sha256": digest, "sig_url": ""})
-    for art in linux:
+    return assets + _linux_assets(base, api_key, version, folder) + _macos_assets(base, api_key, version, mac_folder)
+
+
+def _linux_assets(base: str, api_key: str, version: str, folder: Path) -> list[dict]:
+    assets = []
+    for art in linux_artifacts(version, folder):
         path, sig = art["path"], art["sig"]
         digest = sha256_file(path)
         print(f"  uploading {path.name} ({path.stat().st_size} bytes)")
@@ -814,7 +833,12 @@ def release_assets(base: str, api_key: str, version: str, installer_url: str, sh
             print(f"  WARNING: {path.name} has no .sig beside it")
         assets.append({"os": "linux", "arch": art["arch"], "package": art["package"],
                        "url": url, "sha256": digest, "sig_url": sig_url})
-    for art in mac:
+    return assets
+
+
+def _macos_assets(base: str, api_key: str, version: str, folder: Path) -> list[dict]:
+    assets = []
+    for art in macos_artifacts(version, folder):
         path = art["path"]
         digest = sha256_file(path)
         print(f"  uploading {path.name} ({path.stat().st_size} bytes)")
@@ -917,6 +941,66 @@ def publish_linux_repo(base: str, api_key: str, version: str, folder: Path = LIN
 # uds_app_release's channels: beta has its own record, stable is what every client reads.
 RELEASE_CHANNELS = ("beta", "stable")
 
+# One release per system, each with its own version: `all` is the old one-for-everyone release.
+RELEASE_PLATFORMS = ("all", "windows", "linux", "macos")
+# What a system's release must carry: a file missing here would leave those PCs with no update.
+REQUIRED_ASSETS = {
+    "linux": {("x64", "appimage"), ("arm64", "appimage"), ("x64", "deb"), ("arm64", "deb"), ("x64", "rpm")},
+    "macos": {("arm64", "dmg"), ("x64", "dmg"), ("arm64", "app-zip"), ("x64", "app-zip")},
+}
+
+
+def require_store_with_platforms(base: str) -> None:
+    """A Store plugin from before the split replaces every system's files with this release's:
+    a Windows release would take the Linux and Mac downloads off the site."""
+    if not isinstance((_store_feed(base) or {}).get("platforms"), dict):
+        raise SystemExit("The Store can't release one system on its own yet: release uefn-ducky-store first.")
+
+
+def release_live(base: str, os_name: str, version: str, register, wait=time.sleep) -> None:
+    """Read a registered release back, and ``register()`` it again when the Store serves another
+    version: two systems publishing at the same moment write one Store record, and the later
+    write can put the earlier one's old version back."""
+    for _ in range(4):
+        wait(5)
+        if fetch_store_version(base, os_name) == version:
+            return
+        print(f"  {os_name} {version} is not what the Store serves yet: registering it again")
+        register()
+    raise SystemExit(f"the Store does not serve {os_name} {version} after 4 tries")
+
+
+def publish_platform(base: str, api_key: str, os_name: str, version: str, notes: str, items: list[dict],
+                     channel: str = "stable", linux: Path = LINUX_DIST, mac: Path = MACOS_DIST,
+                     repo: Path = LINUX_REPO) -> None:
+    """Release Linux or macOS alone: every file it needs is there and newer than that system's
+    live version, then upload, then register. The other systems keep the version they have."""
+    require_store_with_platforms(base)
+    found = linux_artifacts(version, linux) if os_name == "linux" else macos_artifacts(version, mac)
+    missing = REQUIRED_ASSETS[os_name] - {(a["arch"], a["package"]) for a in found}
+    if missing:
+        raise SystemExit(f"{os_name} {version} has no {', '.join('-'.join(m) for m in sorted(missing))}: nothing uploaded")
+    store = fetch_store_version(base, os_name)
+    if store and parse_version_tuple(version) <= parse_version_tuple(store):
+        raise SystemExit(f"Refusing publish: {version} is not newer than the Store's {os_name} {store}.")
+    if os_name == "linux":
+        assets = _linux_assets(base, api_key, version, linux)
+        publish_linux_repo(base, api_key, version, repo, channel=channel)
+    else:
+        assets = _macos_assets(base, api_key, version, mac)
+
+    def register() -> None:
+        result = mcp_call(base, api_key, "uds_app_release", {
+            "platform": os_name, "channel": channel, "version": version, "assets": assets, "notes": notes, "items": items})
+        released = result.get("payload") if isinstance(result.get("payload"), dict) else result
+        if released.get("ok") is not True or result.get("error"):
+            raise SystemExit(released.get("error") or result.get("error") or f"uds_app_release failed: {result}")
+
+    register()
+    if channel == "stable":
+        release_live(base, os_name, version, register)
+    print(f"ok — {os_name} apps will see {version}; it was {store or 'not released'}")
+
 
 def next_version(local: str, store: str | None, set_version: str = "") -> str:
     """The version the build step will make: ``set_version``, else one patch past the newer
@@ -937,7 +1021,7 @@ def print_next_version(set_version: str = "") -> None:
     """The version both platforms build, alone on stdout (store warnings go to stderr):
     store-publish.yml's linux-version job and the release workflow read it with $(...)."""
     with contextlib.redirect_stdout(sys.stderr):
-        store = None if set_version.strip() else fetch_store_version(
+        store = None if set_version.strip() else newest_store_version(
             assert_uefn_ducky_store_base(os.environ.get("DUCKYOS_BASE_URL") or DEFAULT_BASE))
     print(next_version(read_version(), store, set_version))
 
@@ -1652,6 +1736,22 @@ def run_regression_tests() -> None:
     print("regression tests ok")
 
 
+def commit_release_version(version: str) -> bool:
+    """Put a version GitHub published onto main (it can't push there itself), from a checkout of
+    main. Windows, Linux and macOS release on their own, so main may already hold this version
+    or a newer one: then there is nothing to commit, and never a step back."""
+    main_has = read_version()
+    if parse_version_tuple(version) <= parse_version_tuple(main_has):
+        print(f"main is at {main_has}: {version} needs no version commit")
+        return False
+    from commit_before_store import commit_and_push_before_publish
+
+    notes = notes_from_git()
+    write_version(version)
+    commit_and_push_before_publish(ROOT, notes or f"Release desktop {version}.")
+    return True
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, default=None, help="Skip build; publish this Setup exe")
@@ -1728,6 +1828,12 @@ def main() -> None:
         help="Store release record to write: stable (default; every client reads it and the apt/dnf "
         "repo swaps) or beta (a record no client reads since the Beta updates switch is gone)",
     )
+    parser.add_argument(
+        "--platform",
+        choices=RELEASE_PLATFORMS,
+        default="all",
+        help="With --phase upload: release one system alone, the others keep the version they have",
+    )
     args = parser.parse_args()
 
     if args.self_check:
@@ -1764,6 +1870,17 @@ def main() -> None:
         print(f"  What's new · {item['kind']}: {item['text']}")
 
     phase = args.phase
+    if args.platform != "all" and phase != "upload":
+        raise SystemExit("--platform goes with --phase upload.")
+    if args.platform in REQUIRED_ASSETS:
+        # Their tests and builds are jobs of the GitHub run (github_builds.gate), which has no
+        # Windows test or build record.
+        if not args.no_commit:
+            raise SystemExit(f"--platform {args.platform} runs on GitHub: it goes with --no-commit.")
+        _load_dotenv()
+        base, key = ensure_store_env()
+        publish_platform(base, key, args.platform, read_version(), args.notes or "", args.note_items, args.channel)
+        return
     if phase and (args.no_bump or args.exe is not None or args.build_only):
         raise SystemExit("--phase is the default release (bump, build, upload) in steps; "
                          "it does not pair with --no-bump, --exe or --build-only.")
@@ -1922,7 +2039,10 @@ def main() -> None:
             pass
 
     print(f"  channel: {args.channel}")
-    if args.channel == "stable":
+    windows_alone = args.platform == "windows"
+    if windows_alone:
+        require_store_with_platforms(base)
+    elif args.channel == "stable":
         linux_repo_files()  # refuse a bad Linux repo before the first upload, not after Windows is live
     uploaded = upload_app_release(base, key, exe_path)
     file_id = str(uploaded.get("fileId") or "")
@@ -1934,26 +2054,24 @@ def main() -> None:
     print(f"  uploaded fileId={file_id}")
     print(f"  installerUrl={installer_url}")
     update = upload_update_pack(base, key, version)
-    assets = release_assets(base, key, version, installer_url, digest)
-    publish_linux_repo(base, key, version, channel=args.channel)
+    none = ROOT / "dist" / "no-files"
+    assets = release_assets(base, key, version, installer_url, digest, *((none, none) if windows_alone else ()))
+    if not windows_alone:
+        publish_linux_repo(base, key, version, channel=args.channel)
 
-    result = mcp_call(
-        base,
-        key,
-        "uds_app_release",
-        {
-            "channel": args.channel,
-            "version": version,
-            "installerUrl": installer_url,
-            "sha256": digest,
-            "fileId": file_id,
-            "size": size,
-            "notes": args.notes or "",
-            "items": getattr(args, "note_items", []),
-            **({"update": update} if update else {}),
-            **({"assets": assets} if assets else {}),
-        },
-    )
+    release = {
+        "channel": args.channel,
+        "version": version,
+        "installerUrl": installer_url,
+        "sha256": digest,
+        "fileId": file_id,
+        "size": size,
+        "notes": args.notes or "",
+        "items": getattr(args, "note_items", []),
+        **({"update": update} if update else {}),
+        **({"assets": assets} if assets else {}),
+    }
+    result = mcp_call(base, key, "uds_app_release", release)
     print(json.dumps(result, indent=2))
     released = result.get("payload") if isinstance(result.get("payload"), dict) else result
     if released.get("ok") is False or result.get("error"):
@@ -1971,7 +2089,9 @@ def main() -> None:
             "WARNING: the Store kept no update pack (uefn-ducky-store older than 0.3.9?): "
             "installed copies of this version update with Setup."
         )
-    print(f"ok — {args.channel} desktop apps will see {version} via collect/app-version")
+    if windows_alone and args.channel == "stable":
+        release_live(base, "windows", version, lambda: mcp_call(base, key, "uds_app_release", release))
+    print(f"ok — {args.channel} {'Windows' if windows_alone else 'desktop'} apps will see {version} via collect/app-version")
     publish_panel_bundle(version)
 
 
