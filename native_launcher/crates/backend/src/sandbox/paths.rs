@@ -144,7 +144,13 @@ fn user_sid() -> Option<&'static str> {
 /// Inheritance off, full control for `sid` and SYSTEM only (no admin needed for the owner),
 /// then `sid` as the owner: what an elevated administrator creates belongs to
 /// `BUILTIN\Administrators`, and this folder must be the user's own.
+///
+/// Only for a folder made a moment ago. When the parent's access list lacks Windows'
+/// auto-inherit mark (GitHub's Windows Temp), `/inheritance:r` keeps the parent's entries as the
+/// folder's own, Administrators among them: `/reset` sets the mark first, so they do go.
 fn grant_owner_only(dir: &Path, sid: &str) -> Result<(), String> {
+    // Its failure is not the answer either: a folder that still lets others in is refused.
+    let _ = run(system32("icacls.exe").arg(dir).arg("/reset"));
     run(system32("icacls.exe").arg(dir).args(["/inheritance:r", "/grant:r", &format!("*{sid}:(OI)(CI)F"), &format!("*{SYSTEM_SID}:(OI)(CI)F")]))?;
     // Its failure is not the answer: `secure_base` reads the owner back and judges that.
     let _ = run(system32("icacls.exe").arg(dir).args(["/setowner", &format!("*{sid}")]));
@@ -1619,6 +1625,29 @@ pub(super) mod tests {
         let _ = std::fs::remove_dir_all(&base);
         assert!(answer.is_ok(), "{answer:?}; the folder reads {sddl:?}");
         assert!(!sddl.unwrap().starts_with("O:BA"), "the owner is the user, not Administrators");
+    }
+
+    /// A parent whose access list lacks Windows' auto-inherit mark (GitHub's Windows Temp) lets
+    /// Administrators in: the folder Ducky makes under it still lets in this user and SYSTEM only.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_made_under_a_parent_without_the_inherit_mark_is_this_users_own() {
+        let sid = user_sid().expect("this Windows user's SID");
+        let base = temp_base("acl-old-parent");
+        let script = format!(
+            "$s = New-Object System.Security.AccessControl.DirectorySecurity; \
+             $s.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{sid})'); \
+             [void][IO.Directory]::CreateDirectory('{}', $s)",
+            base.to_string_lossy().replace('\'', "''")
+        );
+        run(system32(r"WindowsPowerShell\v1.0\powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &script])).unwrap();
+        let parent = read_sddl(&base).unwrap();
+        let made = base.join("made");
+        let answer = secure_base(&made, sid, &sddl_short_name, &read_sddl, &grant_owner_only, BASE_READS);
+        let sddl = read_sddl(&made);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(parent.contains("D:P(") && parent.contains(";;;BA)"), "the parent has no inherit mark and lets Administrators in: {parent}");
+        assert!(answer.is_ok(), "{answer:?}; the folder reads {sddl:?}");
     }
 
     /// Records each step; `rename` really renames unless told to fail.

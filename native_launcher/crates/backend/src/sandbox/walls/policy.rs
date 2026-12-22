@@ -388,7 +388,10 @@ mod tests {
     fn mxc_answers_what_this_os_supports() {
         let support = mxc_sdk::v1::platform_support();
         if cfg!(windows) {
-            assert!(support.available_methods.iter().any(|m| m == "processcontainer"), "{support:?}");
+            // Windows Server 2025 has no PSEC, so no ProcessContainer: there the answer says why.
+            let listed = support.available_methods.iter().any(|m| m == "processcontainer");
+            let says_why = !support.is_supported && support.reason.as_deref().is_some_and(|why| why.contains("PSEC"));
+            assert!(listed || says_why, "{support:?}");
         }
     }
 }
