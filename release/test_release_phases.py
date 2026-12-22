@@ -9,6 +9,7 @@ upload refuses unless both passed on its commit. The test phase runs vitest, pyt
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
 import sys
 from pathlib import Path
@@ -107,6 +108,20 @@ def test_cargo_test_runs_after_vitest_and_pytest(pa, tmp_path, monkeypatch) -> N
     assert calls[cargo] == ["cargo", "test", "--no-fail-fast", "--manifest-path", str(manifest)]
     # Any Rust warning fails the release, before the tests run.
     assert calls[cargo - 1] == ["cargo", "clippy", "--manifest-path", str(manifest), "--workspace", "--all-targets", "--", "-D", "warnings"]
+
+
+def test_cargo_tests_start_the_plugin_host_with_this_python(pa, tmp_path, monkeypatch) -> None:
+    """GitHub's `py` has none of the app's packages: a test that found it started a dead host."""
+    manifest = _manifest(pa, tmp_path, monkeypatch)
+    envs: dict[str, dict] = {}
+    monkeypatch.setattr(pa.shutil, "which", lambda name: name)
+    monkeypatch.setattr(pa.subprocess, "run", lambda cmd, **kw: envs.update({cmd[1]: kw.get("env") or {}}) or _Done())
+    monkeypatch.delenv("PYTHON", raising=False)
+    pa.run_cargo_tests(manifest)
+    assert envs["test"]["PYTHON"] == sys.executable and envs["test"]["PATH"] == os.environ["PATH"]
+    monkeypatch.setenv("PYTHON", "mine")
+    pa.run_cargo_tests(manifest)
+    assert envs["test"]["PYTHON"] == "mine"
 
 
 def test_a_clippy_warning_fails_the_test_phase(pa, tmp_path, monkeypatch) -> None:

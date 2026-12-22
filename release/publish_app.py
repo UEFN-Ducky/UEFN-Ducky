@@ -1538,7 +1538,13 @@ def run_cargo_tests(manifest: Path | None = None) -> None:
         raise SystemExit(f"cargo clippy found warnings (exit {lint.returncode}): fix them, a release ships none")
     print("=== cargo test (native launcher) ===")
     # --no-fail-fast: one run names every failing test, not only the first crate's.
-    proc = subprocess.run([cargo, "test", "--no-fail-fast", "--manifest-path", str(manifest)], cwd=str(ROOT))
+    # PYTHON: the tests that start the plugin host need this Python's packages (the `py` they
+    # try next is GitHub's bare one).
+    proc = subprocess.run(
+        [cargo, "test", "--no-fail-fast", "--manifest-path", str(manifest)],
+        cwd=str(ROOT),
+        env={**os.environ, "PYTHON": os.environ.get("PYTHON") or sys.executable},
+    )
     if proc.returncode != 0:
         raise SystemExit(f"cargo test failed (exit {proc.returncode})")
 
