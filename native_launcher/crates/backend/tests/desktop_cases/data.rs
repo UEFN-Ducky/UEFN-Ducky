@@ -1630,9 +1630,8 @@ impl Store for Live {
 
     fn corrupt(&mut self, backup: &str) -> R<()> {
         self.need("corrupt")?;
-        // Only this chat's own archive in Ducky's backups folder. On a shared data root other
-        // chats' backups sit beside it, and an id is `data-<seconds>`: two chats backed up in
-        // the same second share it, and a search by name corrupted the other case's archive.
+        // Only this chat's own archive in Ducky's backups folder: on a shared data root other
+        // chats' backups sit beside it, and a search by name once corrupted another case's.
         let path = app_data(&self.root).join("sandbox-backups").join(&self.chat.conv).join(format!("{backup}.tar"));
         let path = self.mark(Some(path).filter(|p| p.is_file()).ok_or_else(|| format!("untested: corrupt: no archive {backup}.tar in this chat's backups folder")))?;
         let mut bytes = std::fs::read(&path).map_err(|e| e.to_string())?;

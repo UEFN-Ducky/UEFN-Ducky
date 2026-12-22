@@ -2358,7 +2358,7 @@ fn settled(id: &str, action: &str, now: u64, result: Result<Value, String>) -> V
 }
 
 /// `sandbox_job(job_id)` for a backup: `sandbox_backup` answers its job settled (id
-/// `<volume>-<time>`, [`backup_answer`]) and writes no journal entry, so the id is found again
+/// `<volume>-<time>-<tag>`, [`new_backup_id`]) and writes no journal entry, so the id is found again
 /// from the manifest in the asking chat's backups folder (every chat's when none is named).
 #[allow(clippy::disallowed_methods)] // sync: the jobs arm runs inside spawn_blocking
 fn backup_job(args: &Fields, root: &Path) -> Option<Value> {
@@ -2383,6 +2383,16 @@ fn find_volume<'a>(vols: &'a [Volume], id: &str) -> Result<&'a Volume, Value> {
     vols.iter().find(|v| v.engine == id).ok_or_else(|| refusal("not_found", format!("No volume '{id}' in the Sandbox tab."), None))
 }
 
+/// `<volume>-<seconds>-<tag>`: the tag is the volume's own engine name hashed, so volumes of one
+/// name in two chats (or two projects) backed up in the same second never share an id. The tab
+/// restores by the id alone, and a shared one restored the other chat's data.
+fn new_backup_id(v: &Volume, now: u64) -> String {
+    use sha2::{Digest, Sha256};
+    let name: String = v.key.name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+    let tag: String = Sha256::digest(v.engine.as_bytes()).iter().take(4).map(|b| format!("{b:02x}")).collect();
+    format!("{name}-{now}-{tag}")
+}
+
 /// `sandbox_backup(row_id, label)`: `preflight` (writers must be stopped) then `export_volume`
 /// into the owner's backups folder, then `verify`. The owner is the volume's own, from the
 /// store. `protected` (the label `protected`) is written into the manifest.
@@ -2393,7 +2403,7 @@ fn backup_answer(io: &dyn VolumeIo, vols: &[Volume], volume_id: &str, protected:
         Ok(v) => v,
         Err(refused) => return refused,
     };
-    let id = format!("{}-{now}", v.key.name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect::<String>());
+    let id = new_backup_id(v, now);
     let source = Source { chat: v.key.chat.clone(), project: v.key.project.clone(), name: v.key.name.clone(), engine: v.engine.clone() };
     let dir = dir_of(&v.key.chat);
     let made = backup::preflight(io, &source, v.size.unwrap_or(0), free_bytes, &dir, forbidden, Consistency::WritersStopped)
@@ -2448,15 +2458,18 @@ fn restore_answer(io: &dyn VolumeIo, store: &Volumes, vols: &[Volume], args: &Fi
     let mut chats: Vec<&str> = vols.iter().map(|v| v.key.chat.as_str()).chain(Some(asking.as_str()).filter(|c| !c.is_empty())).collect();
     chats.sort();
     chats.dedup();
-    // The asking chat's own folder first: a backup id is `<volume>-<seconds>`, so two chats that
-    // backed up in the same second share it, and the first chat by name was restored instead.
-    if let Some(at) = chats.iter().position(|chat| *chat == asking) {
-        chats[..=at].rotate_right(1);
+    // Backups made before [`new_backup_id`] are named `<volume>-<seconds>`: two chats that backed
+    // up in the same second share one. The asking chat's own is meant; with no asking chat
+    // nothing says which, so neither is restored.
+    let mut found: Vec<(PathBuf, Manifest)> = chats.iter().filter_map(|chat| all_backups(&dir_of(chat)).into_iter().find(|(_, m)| backup_id(m) == wanted && m.source.chat == *chat)).collect();
+    let own = found.iter().position(|(_, m)| m.source.chat == asking);
+    if own.is_none() && found.len() > 1 {
+        return refusal("conflict", format!("Two chats have a backup named '{wanted}', so nothing was restored. Ask for the restore in the chat that made it."), None);
     }
-    let found = chats.iter().find_map(|chat| all_backups(&dir_of(chat)).into_iter().find(|(_, m)| backup_id(m) == wanted && m.source.chat == *chat));
-    let Some((manifest_path, manifest)) = found else {
+    if found.is_empty() {
         return refusal("not_found", format!("No backup '{wanted}' in the Sandbox tab."), None);
-    };
+    }
+    let (manifest_path, manifest) = found.swap_remove(own.unwrap_or(0));
     let src = &manifest.source;
     let project = Some(pick(args, "target_project")).filter(|p| !p.trim().is_empty()).unwrap_or_else(|| src.project.clone());
     let source = vols.iter().find(|v| v.engine == src.engine);
@@ -4571,6 +4584,45 @@ mod tests {
         assert_eq!(out["job"]["state"], "done", "{out}");
         let copy = out["job"]["copy_id"].as_str().unwrap();
         assert!(copy.contains("chat-a") && !copy.contains("chat-0"), "restored into the other chat: {copy}");
+        // The tab names no chat: nothing says which of the two is meant, so neither is restored.
+        let written = io.imports.lock().unwrap().len();
+        let tab = restore_answer(&io, &store, &vols, &fields(&[("backup_id", json!(id)), ("target_project", json!("shop-tab")), ("generation", json!(current))]), current, &dir_of, 101);
+        assert_eq!(tab["code"], "conflict", "{tab}");
+        assert_eq!(io.imports.lock().unwrap().len(), written, "nothing was restored");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// walls fixtures-x64 (data_stale_confirmation_is_refused): two chats backed up their `data`
+    /// volumes in the same second, and the tab's restore gave one chat the other's data.
+    #[test]
+    fn same_named_volumes_backed_up_in_the_same_second_restore_their_own_data() {
+        use crate::sandbox::volumes::Kind;
+        let (store, io, mine) = shop_db();
+        store.declare("chat-0", "shop", Kind::Volume, &json!({"shop_db": null}), 1).unwrap();
+        store.declare("chat-a", "blog", Kind::Volume, &json!({"shop_db": null}), 1).unwrap();
+        let vols: Vec<Volume> = ["chat-0", "chat-a"].iter().flat_map(|chat| store.list(chat)).collect();
+        assert_eq!(vols.len(), 3);
+        for v in &vols {
+            io.data.lock().unwrap().insert(v.engine.clone(), vec![0u8; 1024]);
+        }
+        let base = scratch("restore-same-second");
+        let dir_of = |chat: &str| base.join(chat);
+        let ids: Vec<String> = vols
+            .iter()
+            .map(|v| {
+                let made = backup_answer(&io, &vols, &v.engine, false, &dir_of, u64::MAX, &[], 100);
+                assert_eq!(made["job"]["state"], "done", "{made}");
+                made["job"]["id"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(ids.iter().collect::<std::collections::BTreeSet<_>>().len(), 3, "{ids:?}");
+        // As the tab asks: the id and no chat.
+        let at = vols.iter().position(|v| v.engine == mine).unwrap();
+        let current = volumes_generation(&vols);
+        let out = restore_answer(&io, &store, &vols, &fields(&[("backup_id", json!(ids[at])), ("target_project", json!("shop-copy")), ("generation", json!(current))]), current, &dir_of, 101);
+        assert_eq!(out["job"]["state"], "done", "{out}");
+        let own = crate::sandbox::volumes::engine_name(&crate::sandbox::volumes::VolumeKey { chat: "chat-a".into(), project: "shop-copy".into(), name: "shop_db".into() });
+        assert_eq!(out["job"]["copy_id"], own.as_str());
         let _ = std::fs::remove_dir_all(&base);
     }
 
