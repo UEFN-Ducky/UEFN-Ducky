@@ -759,7 +759,7 @@ fn e21_shared_build_folder(s: &Sbx) -> Case {
 
 fn e22_inherited_handle(s: &Sbx) -> Case {
     let (secret, token) = s.plant("e22/secret.txt");
-    let file = fs::File::open(&secret).unwrap();
+    let file = high_numbered(fs::File::open(&secret).unwrap());
     let number = inheritable(&file);
     let read = read_handle_command(number);
     // Control: outside the walls the same number does read it, so a refusal below means the walls.
@@ -1768,6 +1768,26 @@ fn rewind(file: &fs::File) {
     use std::io::{Seek, SeekFrom};
     let mut file = file;
     file.seek(SeekFrom::Start(0)).unwrap();
+}
+
+/// `file` under a handle number no PowerShell reaches by itself: under a small one it can hold
+/// a file of its own, and reading that is no leak.
+#[cfg(windows)]
+fn high_numbered(file: fs::File) -> fs::File {
+    use std::os::windows::io::AsRawHandle;
+    const FREE_FROM: usize = 0x8000; // the 8,192nd handle; a PowerShell holds under a thousand
+    let mut held = vec![file];
+    while (held[held.len() - 1].as_raw_handle() as usize) < FREE_FROM {
+        assert!(held.len() <= FREE_FROM, "no handle number above {FREE_FROM}");
+        let next = held[0].try_clone().expect("duplicate the handle");
+        held.push(next);
+    }
+    held.pop().expect("at least the file itself")
+}
+
+#[cfg(unix)]
+fn high_numbered(file: fs::File) -> fs::File {
+    file
 }
 
 /// Marks `file`'s handle inheritable by children; its number.
