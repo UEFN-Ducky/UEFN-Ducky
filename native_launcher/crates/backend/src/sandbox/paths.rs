@@ -784,12 +784,24 @@ pub fn tool_bins() -> Vec<String> {
     out
 }
 
+/// Windows' own spelling is `Path` (Git Bash writes `PATH`), and a name there has no case: one
+/// entry, spelled `PATH`, as every reader here asks for it. With two, a program got the one
+/// without Ducky's tools.
+fn one_path_name(env: &mut BTreeMap<String, String>) {
+    while let Some(key) = env.keys().find(|key| *key != "PATH" && key.eq_ignore_ascii_case("PATH")).cloned() {
+        let path = env.remove(&key).unwrap_or_default();
+        env.entry("PATH".into()).or_insert(path);
+    }
+}
+
 /// This process's environment with every profile and cache folder pointed into `sandbox`.
 pub fn sandbox_env(sandbox: &Path, extra: &Map<String, Value>) -> BTreeMap<String, String> {
     // The person's secrets (tokens, keys, Ducky's own run ids and MCP bridges) never reach a
     // sandbox program (S2.7); what the caller passes in `extra` is added after, so it stays.
     let mut env = super::walls::environment::clean_env(std::env::vars(), &[]);
-    if !cfg!(windows) {
+    if cfg!(windows) {
+        one_path_name(&mut env);
+    } else {
         // Before `HOME` becomes the sandbox's: rustup looks for its toolchains under `HOME`.
         let real_home = env.get("HOME").map(PathBuf::from).unwrap_or_default();
         let set = env.get("RUSTUP_HOME").map(PathBuf::from);
@@ -858,7 +870,8 @@ pub fn sandbox_env(sandbox: &Path, extra: &Map<String, Value>) -> BTreeMap<Strin
     }
     for (key, value) in extra {
         if let (false, Value::String(value)) = (key.is_empty(), value) {
-            env.insert(key.clone(), value.clone());
+            let key = if cfg!(windows) && key.eq_ignore_ascii_case("PATH") { "PATH" } else { key };
+            env.insert(key.into(), value.clone());
         }
     }
     env
@@ -1629,6 +1642,25 @@ pub(super) mod tests {
         let _ = std::fs::remove_dir_all(&base);
         assert!(answer.is_ok(), "{answer:?}; the folder reads {sddl:?}");
         assert!(!sddl.unwrap().starts_with("O:BA"), "the owner is the user, not Administrators");
+    }
+
+    /// Opened from the Start menu, Ducky's variable is `Path`: a program named without its
+    /// folder read as "isn't on the sandbox's PATH" (GitHub's Windows, from PowerShell).
+    #[test]
+    fn the_sandbox_path_is_one_variable_however_windows_spells_it() {
+        let env = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<_, _>>();
+        let mut windows = env(&[("Path", r"C:\Windows"), ("PATHEXT", ".EXE"), ("TEMP", "t")]);
+        one_path_name(&mut windows);
+        assert_eq!(windows, env(&[("PATH", r"C:\Windows"), ("PATHEXT", ".EXE"), ("TEMP", "t")]));
+        let mut both = env(&[("PATH", "first"), ("Path", "second"), ("path", "third")]);
+        one_path_name(&mut both);
+        assert_eq!(both, env(&[("PATH", "first")]));
+        if cfg!(windows) {
+            let asked = Map::from_iter([("Path".to_string(), json!(r"C:\mine"))]);
+            let made = sandbox_env(&temp_base("path-name"), &asked);
+            let named: Vec<_> = made.iter().filter(|(key, _)| key.eq_ignore_ascii_case("PATH")).collect();
+            assert_eq!(named, [(&"PATH".to_string(), &r"C:\mine".to_string())], "the caller's own, once");
+        }
     }
 
     /// Started from PowerShell 7, Ducky has 7's module list. Windows PowerShell then finds 7's
