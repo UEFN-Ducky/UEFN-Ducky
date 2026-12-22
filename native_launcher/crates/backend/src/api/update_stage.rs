@@ -258,6 +258,9 @@ pub(super) async fn authenticode_ok(exe: &Path) -> bool {
     );
     let mut command = tokio::process::Command::new("powershell");
     command.args(["-NoProfile", "-NonInteractive", "-Command", &script]).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    // Started from PowerShell 7, Ducky has 7's module list, and with that one Windows PowerShell
+    // has no `Get-AuthenticodeSignature`: every update would read as unsigned.
+    command.env_remove("PSModulePath");
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let Ok(Ok(out)) = tokio::time::timeout(std::time::Duration::from_secs(60), command.output()).await else { return false };

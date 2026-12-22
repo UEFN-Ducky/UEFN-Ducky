@@ -118,10 +118,14 @@ fn hidden(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
 
 /// A Windows program by its full path under System32: the check that makes the sandbox
 /// folder private never takes `whoami`, `icacls` or PowerShell from PATH (a walled or
-/// trimmed PATH has no PowerShell, and a planted one would answer for the real one).
+/// trimmed PATH has no PowerShell, and a planted one would answer for the real one). Without
+/// the `PSModulePath` a Ducky started from PowerShell 7 has: with it, Windows PowerShell finds
+/// 7's modules first and has no `Get-Acl` (it makes its own list when there is none).
 fn system32(rel: &str) -> std::process::Command {
     let windows = std::env::var_os("SystemRoot").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    hidden(windows.join("System32").join(rel))
+    let mut command = hidden(windows.join("System32").join(rel));
+    command.env_remove("PSModulePath");
+    command
 }
 
 fn run(command: &mut std::process::Command) -> Result<String, String> {
@@ -1625,6 +1629,30 @@ pub(super) mod tests {
         let _ = std::fs::remove_dir_all(&base);
         assert!(answer.is_ok(), "{answer:?}; the folder reads {sddl:?}");
         assert!(!sddl.unwrap().starts_with("O:BA"), "the owner is the user, not Administrators");
+    }
+
+    /// Started from PowerShell 7, Ducky has 7's module list. Windows PowerShell then finds 7's
+    /// security module, can't load it and has no `Get-Acl`: every sandbox folder read as someone
+    /// else's, and every update as unsigned.
+    #[cfg(windows)]
+    #[test]
+    fn no_check_hands_windows_powershell_the_modules_of_powershell_7() {
+        let powershell = r"WindowsPowerShell\v1.0\powershell.exe";
+        let base = temp_base("acl-ps7");
+        let module = base.join("Microsoft.PowerShell.Security");
+        std::fs::create_dir_all(&module).unwrap();
+        std::fs::write(module.join("Microsoft.PowerShell.Security.psd1"), "@{ ModuleVersion = '7.0.0.0'; PowerShellVersion = '7.0'; CmdletsToExport = @('Get-Acl') }").unwrap();
+        let ask = ["-NoProfile", "-NonInteractive", "-Command", "(Get-Acl -LiteralPath $env:SystemRoot).Sddl"];
+        let with_seven = run(system32(powershell).env("PSModulePath", &base).args(ask));
+        let ours = run(system32(powershell).args(ask));
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(with_seven.as_ref().is_err_and(|error| error.contains("Get-Acl")), "the control: 7's modules take Get-Acl away: {with_seven:?}");
+        assert!(ours.as_ref().is_ok_and(|sddl| sddl.starts_with("O:")), "{ours:?}");
+        assert!(system32(powershell).get_envs().any(|(name, value)| name == "PSModulePath" && value.is_none()), "the list is never passed on");
+        for (file, source) in [("update_stage.rs", include_str!("../api/update_stage.rs")), ("vm/windows.rs", include_str!("vm/windows.rs"))] {
+            let from = source.find("powershell\")").or_else(|| source.find("powershell.exe\")")).unwrap_or_else(|| panic!("{file} starts Windows PowerShell"));
+            assert!(source[from..].chars().take(900).collect::<String>().contains("env_remove(\"PSModulePath\")"), "{file}: the list is never passed on");
+        }
     }
 
     /// A parent whose access list lacks Windows' auto-inherit mark (GitHub's Windows Temp) lets

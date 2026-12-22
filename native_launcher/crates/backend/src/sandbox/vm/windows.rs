@@ -227,6 +227,8 @@ async fn pc_addresses() -> Vec<IpAddr> {
     let mut command = tokio::process::Command::new(system32().join("WindowsPowerShell").join("v1.0").join("powershell.exe"));
     command
         .args(["-NoProfile", "-NonInteractive", "-Command", "(Get-NetIPAddress).IPAddress"])
+        // Its own modules, not PowerShell 7's, when Ducky was started from there.
+        .env_remove("PSModulePath")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
