@@ -510,6 +510,36 @@ def test_backend_failure_stops_the_build(tmp_path: Path) -> None:
     assert list(app.iterdir()) == []
 
 
+def test_the_picture_library_is_built_and_named_for_the_spec(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("DUCKY_PICTURES_LIB", "")
+    calls = []
+
+    def cargo(cmd, cwd=None):
+        calls.append(cmd)
+        out = Path(cmd[cmd.index("--target-dir") + 1]) / "backend"
+        out.mkdir(parents=True, exist_ok=True)
+        (out / be.PICTURES_LIB).write_bytes(b"lib")
+        return type("P", (), {"returncode": 0})()
+
+    built = be.build_pictures(tmp_path, cache_root=tmp_path / "c", cargo="cargo", run=cargo)
+    assert built.read_bytes() == b"lib" and be.os.environ["DUCKY_PICTURES_LIB"] == str(built)
+    assert calls[0][1:6] == ["build", "--profile", "backend", "-p", "pictures"]
+    failed = lambda cmd, cwd=None: type("P", (), {"returncode": 101})()  # noqa: E731
+    assert "rc=101" in _fails(be.build_pictures, tmp_path, cache_root=tmp_path / "d", cargo="cargo", run=failed)
+
+
+def test_every_build_packs_duckys_pictures_and_never_pillow() -> None:
+    text = Path(be.__file__).read_text(encoding="utf-8")
+    parts = [text.index(f"def {name}(") for name in ("main_linux", "mac_names", "main_macos", "main")]
+    linux, mac, win = text[parts[0]:parts[1]], text[parts[2]:parts[3]], text[parts[3]:]
+    for body in (linux, mac, win):
+        # Before the icon, which it draws, and before PyInstaller, whose spec packs it.
+        assert body.index("build_pictures(") < body.index("write_ico(ico_path)") < body.index('"PyInstaller"')
+    assert "_pictures_bins" in SPEC_TEXT and '"PIL._native" not in _pure_names' in SPEC_TEXT
+    wanted = (BUILD.parent / "requirements.txt").read_text(encoding="utf-8").lower().splitlines()
+    assert not [line for line in wanted if line.startswith(("pillow", "pystray"))]  # pystray installs Pillow
+
+
 def test_backend_is_placed_beside_the_app_on_every_platform() -> None:
     text = Path(be.__file__).read_text(encoding="utf-8")
     win = text[text.index("def main() -> int:"):]
@@ -604,6 +634,7 @@ def test_linux_build_folder_check(tmp_path: Path) -> None:
     app, bridge = be.linux_names(dev_build=False)
     assert "uefn-ducky" in be.missing_linux_files(tmp_path, app, bridge)
     for name in (app, bridge, be.LINUX_LAUNCHER, be.BACKEND_EXE, "_internal/libportaudio.so.2", "_internal/libXss.so.1",
+                 f"_internal/{be.PICTURES_LIB}",
                  *(f"_internal/models/search/{n}" for n in be.SEARCH_MODEL_FILES)):
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_bytes(b"x")
@@ -706,7 +737,7 @@ def test_spec_windows_parts_stay_on_for_windows() -> None:
     assert 'if not LINUX and not (_ffmpeg_bundle / ("ffmpeg" if MAC else "ffmpeg.exe")).is_file():' in SPEC_TEXT
     assert "if not LINUX and not MAC and not _pty_bins and not _pty_datas:" in SPEC_TEXT
     assert 'LINUX = sys.platform.startswith("linux")' in SPEC_TEXT
-    assert '"webview.platforms.edgechromium"' in SPEC_TEXT and '"pystray._win32"' in SPEC_TEXT
+    assert '"webview.platforms.edgechromium"' in SPEC_TEXT
 
 
 def test_browser_panes_are_bundled_on_mac_and_linux() -> None:
@@ -734,7 +765,7 @@ def test_browser_panes_are_bundled_on_mac_and_linux() -> None:
 def test_spec_mac_branch_bundles_a_cocoa_app() -> None:
     assert 'MAC = sys.platform == "darwin"' in SPEC_TEXT
     for name in ('"webview.platforms.cocoa"', '"objc"', '"WebKit"', '"AppKit"', '"PyObjCTools.AppHelper"',
-                 '"pystray._darwin"', "+ _mac_hidden", '_exe_kwargs["target_arch"] = platform.machine()',
+                 "+ _mac_hidden", '_exe_kwargs["target_arch"] = platform.machine()',
                  'name="UEFN Ducky.app"', 'MAC_DIR / "Info.plist.in"', "UEFN_DUCKY_BUILD_ICNS"):
         assert name in SPEC_TEXT, name
     assert "argv_emulation=False" in SPEC_TEXT
@@ -752,6 +783,7 @@ def test_macos_app_check(tmp_path: Path) -> None:
     names = ["Contents/MacOS/UEFN-Ducky", "Contents/MacOS/UEFN-Ducky-Bridge", f"Contents/MacOS/{be.BACKEND_EXE}",
              "Contents/Info.plist",
              "Contents/Frameworks/tools/ffmpeg/ffmpeg", "Contents/Frameworks/tools/ffmpeg/ffprobe",
+             f"Contents/Frameworks/{be.PICTURES_LIB}",
              *(f"Contents/Frameworks/models/search/{n}" for n in be.SEARCH_MODEL_FILES)]
     for name in names:
         (app / name).parent.mkdir(parents=True, exist_ok=True)

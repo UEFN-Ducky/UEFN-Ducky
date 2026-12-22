@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""App icon (PNG or ICO) -> ``.icns`` with Pillow, so it also runs on Windows (no iconutil).
+"""App icon (PNG or ICO) -> ``.icns`` with Ducky's picture library, so it also runs on Windows (no iconutil).
 
 Usage: py build/macos/make_icns.py [src] dest.icns   (src defaults to the panel's online PNG)
 """
@@ -9,15 +9,16 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+for _p in (Path(__file__).resolve().parents[2], Path(__file__).resolve().parents[2] / "ducky_app"):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
 
 def make_icns(src: Path, dest: Path) -> Path:
-    """Write ``dest``: Pillow's ICNS writer resizes one 1024 px image to every size (16 pt..512@2x)."""
+    """Write ``dest``: the ICNS writer resizes one 1024 px image to every size (16 pt..512@2x)."""
     from PIL import Image
 
-    img = Image.open(src)
-    if getattr(img, "format", "") == "ICO" and img.info.get("sizes"):
-        img.size = max(img.info["sizes"])  # biggest ICO frame
-    img = img.convert("RGBA")
+    img = Image.open(src).convert("RGBA")  # an ICO opens as its biggest picture
     side = max(img.size)
     square = Image.new("RGBA", (side, side), (0, 0, 0, 0))
     square.paste(img, ((side - img.width) // 2, (side - img.height) // 2))
@@ -28,10 +29,6 @@ def make_icns(src: Path, dest: Path) -> Path:
 
 
 def _default_src() -> Path:
-    root = Path(__file__).resolve().parents[2]
-    for p in (root, root / "ducky_app"):
-        if str(p) not in sys.path:
-            sys.path.insert(0, str(p))
     from frontend.tray_icon import resolve_status_png_path
 
     png = resolve_status_png_path("online")

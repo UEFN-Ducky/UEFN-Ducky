@@ -9,13 +9,12 @@ httpx==0.28.1
 tzdata>=2024.1
 # Verify HTTPS with the Windows cert store/chain engine (what Edge trusts), not OpenSSL's.
 truststore>=0.10
-# Control panel: hide to notification area (tray) on close (Windows).
-pystray>=0.19.5
 # Exact: Browser panes use pywebview internals (build/runtime_versions.py checks it).
 pywebview==6.2.1
 # Team plugin data is AES-256-GCM encrypted with each team's key (already shipped via pywebview/PyJWT).
 cryptography==50.0.2
-Pillow>=13.0.0
+# No Pillow: `PIL` is Ducky's own package (ducky_app/PIL + native_launcher/crates/pictures), and
+# a dependency that brings Pillow in would hide it.
 # Workflow document nodes (PDF text and images); pure Python.
 pypdf>=6.21.4
 # Workflow runs across processes (backend/automations/live_runs.py): which owners are still alive.

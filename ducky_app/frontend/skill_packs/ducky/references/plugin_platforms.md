@@ -44,6 +44,7 @@ A draft that works on Windows can still fail to even load on Linux. Check every 
 | Shipped shell scripts saved with CRLF | `bash` fails with `$'\r': command not found`. Save scripts with LF line endings. |
 | `os.kill(pid, signal.CTRL_C_EVENT)`, `taskkill` | `proc.terminate()` / `proc.kill()`. |
 | Replacing a file another process has open | Windows raises `PermissionError`, Linux allows it. Close the file before `os.replace`, and retry a few times on Windows. |
+| Pictures: `from PIL import Image` | Works on every platform, and is Ducky's own library, not Pillow: open/save (PNG, JPEG, WebP, GIF, BMP, ICO, TIFF, TGA), resize, transforms, filters, `ImageDraw`, text. No palettes, CMYK or `ImageMath`; a missing feature raises an error naming it. Text needs a font file you ship or one the computer has. |
 | `win32gui` windows, `PIL.ImageGrab`, `pyautogui` for the screen | Linux has X11 and Wayland, and Wayland allows no grabbing. Call Ducky's capture and window tools with `api.call_tool` (`ducky_find_tools("screenshot")`). |
 | Assuming UEFN runs on this PC | On Linux UEFN runs under Proton, or on a linked Windows PC. Reach it only through `api.listener` and the UEFN tools. |
 

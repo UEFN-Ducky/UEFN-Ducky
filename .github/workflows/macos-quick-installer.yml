@@ -18,7 +18,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
-      - run: python3 -m pip install --break-system-packages pillow
+      - run: cargo build -p pictures --manifest-path native_launcher/Cargo.toml  # draws the icon
       - run: bash build/macos/quick_installer/build.sh
       - name: Universal binary
         run: lipo -archs "dist/quick-installer/UEFN Ducky Installer.app/Contents/MacOS/UEFN Ducky Installer" | grep -q "x86_64 arm64"

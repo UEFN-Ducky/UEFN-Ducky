@@ -1569,6 +1569,10 @@ def build_test_backend(manifest: Path | None = None, run=subprocess.run) -> None
                cwd=str(ROOT), env=backend_test_env())
     if proc.returncode != 0:
         raise SystemExit(f"cargo build -p backend failed (exit {proc.returncode})")
+    # The native half of ducky_app/PIL, once here instead of in the first test to need it.
+    proc = run([cargo, "build", "-p", "pictures", "--manifest-path", str(manifest)], cwd=str(ROOT), env=backend_test_env())
+    if proc.returncode != 0:
+        raise SystemExit(f"cargo build -p pictures failed (exit {proc.returncode})")
     exe = manifest.parent / "target" / "backend" / "Ducky-Backend.exe"
     if os.name == "nt" and exe.is_file() and pe_subsystem(exe) != PE_WINDOWS_GUI:
         raise SystemExit(f"{exe} is a console EXE: every agent and IDE that starts it opens a black window")

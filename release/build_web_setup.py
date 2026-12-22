@@ -48,6 +48,8 @@ IMAGES = {
 
 
 def shrink_images(dest: Path) -> None:
+    if str(ROOT / "ducky_app") not in sys.path:
+        sys.path.insert(0, str(ROOT / "ducky_app"))  # Ducky's own PIL
     from PIL import Image
 
     if dest.exists():

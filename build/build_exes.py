@@ -599,6 +599,33 @@ def build_backend(
     return cached
 
 
+# Ducky's picture library: the native half of ducky_app/PIL, which the app and its plugins import.
+PICTURES_LIB = {"win32": "ducky_pictures.dll", "darwin": "libducky_pictures.dylib"}.get(sys.platform, "libducky_pictures.so")
+
+
+def build_pictures(src: Path, *, cache_root: Path | None = None, cargo: str | None = None, run=subprocess.run) -> Path:
+    """Build the picture library and name it in ``DUCKY_PICTURES_LIB``: this build draws its
+    icons with it and the spec packs it. Cargo itself skips an unchanged one."""
+    cargo = cargo or shutil.which("cargo")
+    if not cargo:
+        raise launcher_missing("cargo not found on PATH")
+    cache_root = cache_root or (linux_cache_root() if sys.platform.startswith("linux") else launcher_cache_root())
+    # Its own target folder: the launcher's cargo may be running beside this one.
+    target_dir = cache_root / "target-pictures"
+    cmd = [cargo, "build", "--profile", "backend", "-p", "pictures",
+           "--manifest-path", str(src / "Cargo.toml"), "--target-dir", str(target_dir)]
+    print(">", " ".join(cmd))
+    try:
+        proc = run(cmd, cwd=str(src))
+    except OSError as exc:
+        raise launcher_missing(f"cargo could not start ({exc})") from exc
+    built = target_dir / "backend" / PICTURES_LIB
+    if getattr(proc, "returncode", 1) != 0 or not built.is_file():
+        raise launcher_missing(f"cargo build -p pictures failed (rc={getattr(proc, 'returncode', '?')})")
+    os.environ["DUCKY_PICTURES_LIB"] = str(built)
+    return built
+
+
 def write_rust_notices(app_dir: Path) -> None:
     """``THIRD_PARTY_RUST.txt`` beside the programs (``build/rust_notices.py``): every Rust
     crate's licence text goes with every copy of the app. Cargo can't list them: the build stops."""
@@ -701,8 +728,9 @@ def build_linux_launcher(
 
 def missing_linux_files(app_dir: Path, app: str, bridge: str) -> list[str]:
     """What a Linux build folder must hold to start: both entry points, the launcher,
-    PortAudio for the microphone, libXss for tkinter and the search model."""
-    need = [app, bridge, LINUX_LAUNCHER, BACKEND_EXE, "_internal/libportaudio.so.2", "_internal/libXss.so.1"]
+    PortAudio for the microphone, libXss for tkinter, the picture library and the search model."""
+    need = [app, bridge, LINUX_LAUNCHER, BACKEND_EXE, "_internal/libportaudio.so.2", "_internal/libXss.so.1",
+            f"_internal/{PICTURES_LIB}"]
     missing = [name for name in need if not (app_dir / name).is_file()]
     # The window: PyGObject's extension and the WebKit2 typelib (pywebview's GTK backend).
     if not any((app_dir / "_internal" / "gi").glob("_gi*.so")):
@@ -771,6 +799,7 @@ def main_linux(args: argparse.Namespace) -> int:
         stamp.write_text(time.strftime("%Y-%m-%d %H:%M:%S"), encoding="utf-8")
 
     ducky_app = root / "ducky_app"
+    build_pictures(root / "native_launcher")
     from frontend.tray_icon import write_ico
 
     ico_path = here / "app_icon.ico"
@@ -839,9 +868,10 @@ def mac_names(*, dev_build: bool) -> tuple[str, str]:
 
 def missing_macos_files(app: Path, exe: str = "UEFN-Ducky", bridge: str = "UEFN-Ducky-Bridge") -> list[str]:
     """What the .app must hold to start: both executables, Info.plist, PyObjC (the Cocoa
-    window), ffmpeg and the search model."""
+    window), ffmpeg, the picture library and the search model."""
     need = [f"Contents/MacOS/{exe}", f"Contents/MacOS/{bridge}", f"Contents/MacOS/{BACKEND_EXE}", "Contents/Info.plist",
             "Contents/Frameworks/tools/ffmpeg/ffmpeg", "Contents/Frameworks/tools/ffmpeg/ffprobe",
+            f"Contents/Frameworks/{PICTURES_LIB}",
             *(f"Contents/Frameworks/models/search/{n}" for n in SEARCH_MODEL_FILES)]
     missing = [name for name in need if not (app / name).is_file()]
     # webview/platforms/cocoa.py lives in the PYZ; its compiled half is PyObjC's extension.
@@ -895,6 +925,7 @@ def main_macos(args: argparse.Namespace, run=subprocess.run) -> int:
         stamp.parent.mkdir(parents=True, exist_ok=True)
         stamp.write_text(time.strftime("%Y-%m-%d %H:%M:%S"), encoding="utf-8")
 
+    build_pictures(root / "native_launcher", run=run)
     from frontend.tray_icon import resolve_status_png_path, write_ico
     from make_icns import make_icns
 
@@ -1039,7 +1070,6 @@ def main() -> int:
     rust_pool = ThreadPoolExecutor(max_workers=1)
     rust = rust_pool.submit(_rust)
 
-    # Deps first: write_ico below needs Pillow, so this must run before it.
     # --upgrade: a ">=" floor already met by an old, vulnerable copy would otherwise ship.
     # PyInstaller is exact so every build freezes with the tested version.
     pip = [sys.executable, "-m", "pip", "install", "--upgrade", "pyinstaller==6.22.3", "-r", str(req)]
@@ -1062,6 +1092,8 @@ def main() -> int:
         s = str(p)
         if s not in sys.path:
             sys.path.insert(0, s)
+    with timed("cargo (picture library)"):
+        build_pictures(root / "native_launcher")
     ico_path = here / "app_icon.ico"
     try:
         from frontend.tray_icon import write_ico
@@ -1204,6 +1236,10 @@ def main() -> int:
     missing_model = missing_search_model_files(host)
     if missing_model:
         print(f"ERROR: search model files missing from _internal/models/search: {', '.join(missing_model)}", file=sys.stderr)
+        return 1
+
+    if not (host / "_internal" / PICTURES_LIB).is_file():
+        print(f"ERROR: the picture library is missing: _internal/{PICTURES_LIB}", file=sys.stderr)
         return 1
 
     missing_webview = missing_webview_dlls(host)

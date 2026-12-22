@@ -33,6 +33,16 @@ def _run(report: dict) -> None:
     assert isinstance(https_context(), truststore.SSLContext), "HTTPS is not verified by the OS store"
     report["tls"] = {"truststore": truststore.__version__}
 
+    # The picture library plugins import as PIL: its native half is a file of its own.
+    from io import BytesIO
+
+    from PIL import Image, _native
+
+    small = BytesIO()
+    Image.new("RGBA", (64, 64), "#ff8800").resize((8, 8), Image.Resampling.LANCZOS).save(small, "PNG")
+    assert Image.open(small).getpixel((4, 4)) == (255, 136, 0, 255), "the picture library reads back another color"
+    report["pictures"] = _native.lib_path().name
+
     from backend.uefn_plugins.plugin_host import sidecar
     from backend.uefn_plugins.plugin_host.boot import ensure_plugins_loaded
 

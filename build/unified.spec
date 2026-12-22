@@ -344,6 +344,14 @@ if not any("mini_racer" in str(entry[0]).lower() for entry in _v8_bins + _v8_dat
         "code nodes would fail in the frozen exe. Is mini-racer installed in the build env?"
     )
 
+# Ducky's picture library: ducky_app/PIL (the name plugins import) and its native half, which
+# build_exes.build_pictures compiled.
+_pictures_lib = Path(os.environ.get("DUCKY_PICTURES_LIB", "").strip() or ".")
+if not _pictures_lib.is_file():
+    raise RuntimeError("unified.spec: DUCKY_PICTURES_LIB missing - run via build_exes.py")
+_pictures_bins = [(str(_pictures_lib), ".")]
+_pictures_hidden = [f"PIL.{p.stem}" for p in sorted((DUCKY_APP / "PIL").glob("*.py")) if p.stem != "__init__"]
+
 # Linux only: the terminal's pty, keyring + D-Bus (secrets), X11, the microphone.
 _linux_bins, _linux_hidden, _linux_rth = [], [], []
 if LINUX:
@@ -384,7 +392,7 @@ if MAC:
         raise RuntimeError("unified.spec: PyObjC (objc, WebKit) is not installed: the macOS window would not open.")
     _mac_hidden = [
         "webview.platforms.cocoa", "objc", "Foundation", "AppKit", "WebKit", "Quartz", "Security",
-        "UniformTypeIdentifiers", "PyObjCTools", "PyObjCTools.AppHelper", "pystray._darwin",
+        "UniformTypeIdentifiers", "PyObjCTools", "PyObjCTools.AppHelper",
         "ptyprocess", "sounddevice", "_sounddevice", "keyring",
         # browser_overlay's browser panes: 1.2.530 started without it and died at import.
         "frontend.native_host.cocoa_panes",
@@ -397,7 +405,7 @@ if MAC:
 a = Analysis(
     [str(FRONTEND / "launcher.py")],
     pathex=[str(ROOT), str(DUCKY_APP)],
-    binaries=_tz_bins + _pty_bins + _v8_bins + _linux_bins,
+    binaries=_tz_bins + _pty_bins + _v8_bins + _pictures_bins + _linux_bins,
     datas=_datas + _runtime_datas + _tz_datas + _pty_datas + _v8_datas,
     hiddenimports=list(backend_hidden)
     + list(mcp_hidden)
@@ -411,6 +419,7 @@ a = Analysis(
     + collect_submodules("truststore")
     + _linux_hidden
     + _mac_hidden
+    + _pictures_hidden
     + [
         "frontend",
         "frontend.launcher",
@@ -439,15 +448,8 @@ a = Analysis(
         "anthropic",
         "openai",
         "google.genai",
-        "pystray",
-        "pystray._win32",
         "PIL",
-        "PIL.Image",
-        "PIL.ImageDraw",
-        # Workflow image / document nodes (backend/automations/imageops.py, pdfops.py).
-        "PIL.ImageFont",
-        "PIL.ImageOps",
-        "PIL.ImageColor",
+        # Workflow document nodes (backend/automations/pdfops.py).
         "pypdf",
         "toon_format",
         # Skill and tool search: imported lazily, so name them for the analysis.
@@ -523,7 +525,7 @@ if LINUX:
         dest = str(entry[0]).replace("\\", "/")
         if dest in _tk_keep:
             return False
-        # Top level only: system libraries land there; wheels keep their own (pillow.libs/...).
+        # Top level only: system libraries land there; wheels keep their own (numpy.libs/...).
         top = "/" not in dest and (dest.startswith(LINUX_HOST_LIBS) or dest in _webkit_libs)
         return top or dest.startswith(LINUX_HOST_DIRS)
 
@@ -579,6 +581,9 @@ if _missing_pure:
         "unified.spec: frozen build missing modules (panel would crash on boot): "
         + ", ".join(_missing_pure)
     )
+# Pillow in the builder's Python would answer to the same name: ours has PIL._native.
+if "PIL._native" not in _pure_names or any("_imaging" in _n for _n in _binary_names):
+    raise RuntimeError("unified.spec: the frozen PIL is Pillow, not ducky_app/PIL (pip uninstall pillow)")
 if "cryptography.hazmat.primitives.ciphers.aead" not in _pure_names:
     raise RuntimeError(
         "unified.spec: frozen build is missing cryptography.hazmat.primitives.ciphers.aead: "

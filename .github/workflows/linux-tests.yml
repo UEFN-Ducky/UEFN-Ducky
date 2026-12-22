@@ -127,6 +127,8 @@ jobs:
           EXE: ${{ github.workspace }}/native_launcher/target/backend/Ducky-Backend
         run: |
           cargo build --profile backend -p backend --bin Ducky-Backend --features parity-tests --manifest-path native_launcher/Cargo.toml
+          # The native half of ducky_app/PIL, once here instead of in the first test to need it.
+          cargo build -p pictures --manifest-path native_launcher/Cargo.toml
           test -f "$EXE" || { echo "::error::Ducky-Backend was not built at $EXE"; exit 1; }
           echo "DUCKY_BACKEND_EXE=$EXE" >> "$GITHUB_ENV"
 

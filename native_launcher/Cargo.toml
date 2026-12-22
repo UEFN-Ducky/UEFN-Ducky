@@ -18,6 +18,10 @@ publish = false
 [profile.dev.package.mxc-sdk]
 opt-level = 3
 
+# The same for the picture library: the Python tests and a run from source use the debug build.
+[profile.dev.package.pictures]
+opt-level = 3
+
 [profile.release]
 lto = true
 opt-level = "s"

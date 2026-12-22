@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds dist/UEFN-Ducky-Installer-macos.zip: the universal quick installer (macOS only, needs
-# Xcode's swiftc and Pillow for the icon). It always installs the Store's latest release, so
+# Xcode's swiftc, and cargo for the icon's picture library). It always installs the Store's latest release, so
 # it is rebuilt only when main.swift changes, not on every release.
 #   bash build/macos/quick_installer/build.sh [icon.png]
 set -euo pipefail
