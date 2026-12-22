@@ -1248,6 +1248,7 @@ impl RealHost {
     }
 
     async fn podman(&self, args: Vec<String>, seconds: u64) -> Result<String, String> {
+        let _held = super::docker_name::held_for(&args);
         match self.driver()? {
             Driver::Podman { exe, env } if args.first().map(String::as_str) == Some("machine") => run(&exe, &args, &env, seconds).await,
             Driver::Podman { exe, env } => run(&exe, &args, &container_env(&env, &self.connection()), seconds).await,

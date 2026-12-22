@@ -255,6 +255,7 @@ impl Podman {
         command.args(args).envs(call_env(&self.env, &self.name, args)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         super::engine::no_window(command.as_std_mut());
         let shown = args.iter().take(2).cloned().collect::<Vec<_>>().join(" ");
+        let _held = super::docker_name::held_for(args);
         match tokio::time::timeout(Duration::from_secs(seconds), command.output()).await {
             Ok(Ok(out)) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
             Ok(Ok(out)) => {

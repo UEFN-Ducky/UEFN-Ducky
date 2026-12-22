@@ -14,6 +14,7 @@ pub mod cluster;
 pub mod compose;
 pub mod contracts;
 pub mod control;
+pub mod docker_name; // Docker Desktop's pipe name, kept from Podman's helper
 pub mod engine;
 pub mod exit;
 pub mod guest;

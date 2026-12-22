@@ -1258,8 +1258,9 @@ impl upgrade::Machine for WinMachine<'_> {
     }
 
     fn start_with(&mut self, client: &upgrade::Client) -> Result<(), String> {
-        let cmd = self.driver.client_cmd(client).command(&super::windows::start_args(&self.driver.machine));
-        match run_limited(cmd, START_LIMIT) {
+        let args = super::windows::start_args(&self.driver.machine);
+        let _held = super::docker_name::held_for(&args);
+        match run_limited(self.driver.client_cmd(client).command(&args), START_LIMIT) {
             Ok(Ran { ok: true, .. }) => Ok(()),
             Ok(Ran { stderr, stdout, .. }) => Err(if stderr.trim().is_empty() { stdout } else { stderr }.trim().to_string()),
             Err(e) => Err(e.to_string()),
