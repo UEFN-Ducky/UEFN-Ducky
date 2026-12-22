@@ -489,7 +489,8 @@ def test_backend_builds_once_per_source_and_migration(tmp_path: Path) -> None:
     kw = dict(cache_root=tmp_path / "c", cargo="cargo", run=run)
     first = be.build_backend(src, app_version="1.2.3", **kw)
     assert first.read_bytes() == b"backend" and first.name == be.BACKEND_EXE
-    assert run.calls[0][1:6] == ["build", "--profile", "backend", "-p", "backend"]
+    # Only the backend bin: Ducky-Sandbox-Exec (Windows) would be a second fat-LTO link beside it.
+    assert run.calls[0][1:8] == ["build", "--profile", "backend", "-p", "backend", "--bin", "Ducky-Backend"]
     assert be.build_backend(src, app_version="1.2.3", **kw) == first and len(run.calls) == 1
     # A new schema step is built into the backend: a miss.
     mig = tmp_path / "ducky_app" / "backend" / "store" / "migrations"

@@ -560,7 +560,11 @@ def build_backend(
     run=subprocess.run,
 ) -> Path:
     """The cached ``Ducky-Backend`` for ``src`` (+ the migrations it builds in), running
-    ``cargo build --profile backend -p backend`` only on a miss."""
+    ``cargo build --profile backend -p backend --bin Ducky-Backend`` only on a miss.
+
+    ``--bin``: the package also holds ``Ducky-Sandbox-Exec`` (Windows only, built by
+    build_launcher). Without it cargo links both bins at once, two fat-LTO links of the whole
+    backend side by side, and the 16 GB arm64 runner runs out of memory and is shut down."""
     if not (src / "Cargo.toml").is_file():
         raise launcher_missing(f"no {src / 'Cargo.toml'}")
     cache_root = cache_root or (linux_cache_root() if sys.platform.startswith("linux") else launcher_cache_root())
@@ -573,7 +577,7 @@ def build_backend(
     if not cargo:
         raise launcher_missing("cargo not found on PATH")
     target_dir = cache_root / "target-backend"
-    cmd = [cargo, "build", "--profile", "backend", "-p", "backend",
+    cmd = [cargo, "build", "--profile", "backend", "-p", "backend", "--bin", Path(BACKEND_EXE).stem,
            "--manifest-path", str(src / "Cargo.toml"), "--target-dir", str(target_dir)]
     if target:
         cmd += ["--target", target]
