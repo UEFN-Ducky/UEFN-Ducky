@@ -1250,35 +1250,39 @@ fn idle_restart(events: &[(Duration, Ev)], grace: Duration) -> bool {
 }
 
 /// What ran on this PC while the idle soak watched its VM (Windows, where any program can boot a
-/// WSL distro and Ducky's own log says nothing of it): every new process and every change of the
-/// running distros, written by a hidden PowerShell until dropped.
+/// WSL distro and Ducky's own log says nothing of it): every new process, written by a hidden
+/// PowerShell until dropped. It never asks WSL anything: a watch that listed the running distros
+/// every second could itself keep the VM from doing what the soak looks for.
 struct WslWatch {
     child: Option<std::process::Child>,
     log: PathBuf,
 }
 
 /// It looks a few times a second; a distro takes longer than that to boot, so what booted it is
-/// still there. Command lines of WSL's and Ducky's own programs only.
+/// still there. Command lines and ends of WSL's and Ducky's own programs only (`vmmem…` is WSL's
+/// own VM). Each line starts with the clock in milliseconds.
 #[cfg(windows)]
 const WSL_WATCH: &str = r#"
-$env:WSL_UTF8 = '1'; $seen = @{}; $own = @{}; $own[[string]$PID] = 1; $last = 'none yet'; $n = 0; $first = $true
+$seen = @{}; $first = $true; $ours = '^(vmmem|wsl|podman|win-sshproxy|Ducky)'
+function Say($what) { Add-Content -LiteralPath $env:DUCKY_WSL_WATCH -Value ('{0} {1}' -f [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(), $what) }
 while ($true) {
-  $now = Get-Date -Format 'HH:mm:ss.fff'
+  $here = @{}
   foreach ($p in Get-CimInstance Win32_Process) {
     $key = '{0}-{1}' -f $p.ProcessId, $p.CreationDate.Ticks
+    $here[$key] = 1
     if ($seen.ContainsKey($key)) { continue }
-    $seen[$key] = 1
-    if ($own.ContainsKey([string]$p.ParentProcessId)) { $own[[string]$p.ProcessId] = 1; continue }
+    $seen[$key] = [string]$p.Name
     if ($first) { continue }
     $line = ''
-    if ($p.Name -match '^(wsl|podman|win-sshproxy|Ducky)') { $line = [string]$p.CommandLine; if ($line.Length -gt 300) { $line = '...' + $line.Substring($line.Length - 300) } }
-    Add-Content -LiteralPath $env:DUCKY_WSL_WATCH -Value ('{0} ran {1} pid {2} parent {3} {4}' -f $now, $p.Name, $p.ProcessId, $p.ParentProcessId, $line)
+    if ($p.Name -match $ours) { $line = [string]$p.CommandLine; if ($line.Length -gt 300) { $line = '...' + $line.Substring($line.Length - 300) } }
+    Say ('ran {0} pid {1} parent {2} {3}' -f $p.Name, $p.ProcessId, $p.ParentProcessId, $line)
+  }
+  foreach ($key in @($seen.Keys)) {
+    if ($here.ContainsKey($key)) { continue }
+    if ($seen[$key] -match $ours) { Say ('ended {0} pid {1}' -f $seen[$key], $key.Split('-')[0]) }
+    $seen.Remove($key)
   }
   $first = $false
-  if ($n++ % 3 -eq 0) {
-    $run = ((& wsl.exe -l --running --quiet) | Where-Object { $_ }) -join ','
-    if ($run -ne $last) { Add-Content -LiteralPath $env:DUCKY_WSL_WATCH -Value ('{0} running: {1}' -f $now, $run); $last = $run }
-  }
   Start-Sleep -Milliseconds 100
 }
 "#;
@@ -1300,8 +1304,8 @@ impl WslWatch {
         WslWatch { child, log }
     }
 
-    fn came_back(&self) -> String {
-        came_back(&std::fs::read_to_string(&self.log).unwrap_or_default())
+    fn came_back(&self, began_ms: u64, events: &[(Duration, Ev)]) -> String {
+        came_back(&std::fs::read_to_string(&self.log).unwrap_or_default(), began_ms, events)
     }
 }
 
@@ -1315,30 +1319,29 @@ impl Drop for WslWatch {
     }
 }
 
-/// The [`WslWatch`] lines around the last time a distro came back after one had gone, and every
-/// change of the running distros before it.
-pub fn came_back(log: &str) -> String {
-    const BEFORE: usize = 40;
-    let lines: Vec<&str> = log.lines().collect();
-    let up = |line: &str| line.split_once(" running: ").or(line.strip_suffix(" running:").map(|at| (at, ""))).map(|(_, names)| names.split(',').filter(|n| !n.trim().is_empty()).count());
-    let (mut last, mut gone, mut at) = (0, false, None);
-    for (i, now) in lines.iter().enumerate().filter_map(|(i, line)| Some((i, up(line)?))) {
-        gone |= now < last;
-        if gone && now > last {
-            at = Some(i);
-        }
-        last = now;
+/// The [`WslWatch`] lines from the VM's last stop (and the 20 s before Ducky said it was gone) to
+/// its comeback, each with its seconds after that stop. `events` count from `began_ms`.
+pub fn came_back(log: &str, began_ms: u64, events: &[(Duration, Ev)]) -> String {
+    const MOST: usize = 150;
+    let last = |wanted: Ev| events.iter().rev().find(|(_, ev)| *ev == wanted).map(|(at, _)| began_ms + at.as_millis() as u64);
+    let (Some(gone), Some(back)) = (last(Ev::VmExit), last(Ev::VmStart)) else { return "the VM did not come back".into() };
+    let seen = log.lines().filter_map(|line| {
+        let (at, what) = line.trim_start_matches('\u{feff}').split_once(' ')?;
+        let at: u64 = at.parse().ok()?;
+        (at + 20_000 >= gone && at <= back).then(|| format!("{:+.1} s {}", (at as f64 - gone as f64) / 1000.0, what.trim_end()))
+    });
+    let lines: Vec<String> = seen.collect();
+    if lines.is_empty() {
+        return "the watch saw no program start or end".into();
     }
-    let Some(at) = at else { return "no distro came back in the watch's log".into() };
-    let from = at.saturating_sub(BEFORE);
-    let changes = lines[..from].iter().filter(|line| up(line).is_some());
-    changes.chain(&lines[from..(at + 6).min(lines.len())]).copied().collect::<Vec<_>>().join("\n")
+    lines[lines.len().saturating_sub(MOST)..].join("\n")
 }
 
 fn ducky_idle(d: Ducky, run: &Run, minutes: u64, every: Duration) -> IdleRun {
     let image = warm(&d);
     let watch = WslWatch::start(run);
     let began = Instant::now();
+    let began_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
     let mut events = Vec::new();
     let id = run_up(&d, &image);
     events.push((began.elapsed(), Ev::Start(id.clone())));
@@ -1373,7 +1376,7 @@ fn ducky_idle(d: Ducky, run: &Run, minutes: u64, every: Duration) -> IdleRun {
             prev = now;
         }
     }
-    let booted_by = if idle_restart(&events, grace) { watch.came_back() } else { String::new() };
+    let booted_by = if idle_restart(&events, grace) { watch.came_back(began_ms, &events) } else { String::new() };
     IdleRun { samples, kept: kept.into_iter().collect(), idle: idle_check(&events, grace), unmeasured: missing, booted_by }
 }
 
@@ -1582,20 +1585,21 @@ fn soak_driver_runs_the_live_cases_one_at_a_time() {
     drop(first);
 }
 
-/// A VM that came back by itself is reported with what ran just before; the set-up's own stop
-/// and start before the last use is not taken for it when a later one follows.
+/// A VM that came back by itself is reported with every program that started or ended between
+/// its stop and its comeback.
 #[test]
 fn soak_driver_names_what_ran_before_the_vm_came_back() {
-    let log = "10:00:00.0 running: podman-a\n10:00:05.0 ran podman.exe pid 5 parent 1 machine stop a\n10:00:07.0 running: \n10:01:00.0 ran wsl.exe pid 9 parent 8 wsl -u root -d podman-a sh\n10:01:01.0 running: podman-a\n10:01:02.0 ran x.exe pid 10 parent 1 \n";
-    let said = came_back(log);
-    assert!(said.contains("wsl -u root -d podman-a sh") && said.ends_with("ran x.exe pid 10 parent 1 "), "{said}");
-    // Only the lines near the comeback, and the earlier changes of the running distros.
-    let filler: String = (0..100).map(|i| format!("10:00:30.{i} ran other.exe pid {i} parent 1 \n")).collect();
-    let long = came_back(&log.replace("10:01:00.0 ran", &format!("{filler}10:01:00.0 ran")));
-    assert!(long.lines().count() < 60 && long.starts_with("10:00:00.0 running: podman-a\n10:00:07.0 running:"), "{long}");
-    for quiet in ["", "10:00:00.0 running: podman-a\n10:00:07.0 running:\n"] {
-        assert_eq!(came_back(quiet), "no distro came back in the watch's log");
-    }
+    let began = 1_800_000_000_000u64;
+    let at = |s: u64, what: &str| format!("{} {what}\n", began + s * 1000);
+    let log = [at(100, "ran early.exe pid 4 parent 1 "), at(640, "ran podman.exe pid 5 parent 1 machine stop a"), at(700, "ran wsl.exe pid 9 parent 8 wsl -u root -d podman-a sh"), at(701, "ran vmmemWSL pid 11 parent 1 "), at(720, "ran late.exe pid 12 parent 1 ")].concat();
+    let events = [(t(8), Ev::Stop("a".into())), (t(650), Ev::VmExit), (t(714), Ev::VmStart)];
+    assert_eq!(came_back(&log, began, &events), "-10.0 s ran podman.exe pid 5 parent 1 machine stop a\n+50.0 s ran wsl.exe pid 9 parent 8 wsl -u root -d podman-a sh\n+51.0 s ran vmmemWSL pid 11 parent 1");
+    let busy: String = (0..400).map(|i| at(655, &format!("ran other.exe pid {i} parent 1 "))).collect();
+    assert_eq!(came_back(&(busy + &log), began, &events).lines().count(), 150, "the last lines before the comeback");
+    assert_eq!(came_back("", began, &events), "the watch saw no program start or end");
+    assert_eq!(came_back(&log, began, &events[..2]), "the VM did not come back");
+    #[cfg(windows)]
+    assert!(!WSL_WATCH.contains("wsl.exe"), "the watch never asks WSL: that alone can keep its VM up");
     // The soak ends there: a VM start with nothing to run, never the start of a job.
     let grace = Duration::from_secs(600);
     let mut events = vec![(t(0), Ev::Start("a".into())), (t(8), Ev::Stop("a".into())), (t(650), Ev::VmExit)];
