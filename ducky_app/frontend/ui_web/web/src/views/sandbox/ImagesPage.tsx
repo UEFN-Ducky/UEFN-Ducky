@@ -3,6 +3,7 @@
 // through the shell's `image_remove` command (sandbox_image_remove); a refusal
 // shows its reason. While the VM is stopped the rows are the last known list.
 import { useState } from "react";
+import { Icons } from "../../icons/Icons";
 import type { SandboxPageProps, SandboxRow } from "./pageContract";
 import { ConfirmBox, errorText, formatSize } from "./EngineBar";
 import styles from "./ImagesPage.module.css";
@@ -34,13 +35,22 @@ export function formatAge(created: number, nowMs: number = Date.now()): string {
   if (!(created > 0)) return "—";
   const s = Math.max(0, Math.floor(nowMs / 1000 - created));
   if (s < 60) return "just now";
-  if (s < 3600) return `${Math.floor(s / 60)} min`;
-  if (s < 86400) return `${Math.floor(s / 3600)} h`;
-  return `${Math.floor(s / 86400)} d`;
+  const ago = (n: number, unit: string) => `${n} ${unit}${n === 1 ? "" : "s"} ago`;
+  if (s < 3600) return ago(Math.floor(s / 60), "minute");
+  if (s < 86400) return ago(Math.floor(s / 3600), "hour");
+  return ago(Math.floor(s / 86400), "day");
 }
 
-function chatLabel(r: SandboxImageRow): string {
-  return r.chat_title || r.conv_id || "shared";
+const REGISTRIES: Record<string, string> = { "docker.io": "Docker Hub", "ghcr.io": "GitHub", "quay.io": "Quay", "mcr.microsoft.com": "Microsoft" };
+/** Ducky's own box image: built again when it is needed. */
+const isDuckys = (name: string) => /(^|\/)ducky-box(:|@|$)/.test(name);
+
+/** Where an image came from: the chat that built it, Ducky, or the registry it was pulled from. */
+export function imageFrom(r: Pick<SandboxImageRow, "name" | "chat_title" | "conv_id">): string {
+  if (isDuckys(r.name)) return "Ducky's own";
+  if (r.chat_title || r.conv_id) return r.chat_title || r.conv_id!;
+  const registry = REGISTRIES[r.name.split("/")[0]];
+  return registry ? `shared · ${registry}` : "shared";
 }
 
 export function ImagesPage(p: SandboxPageProps) {
@@ -80,7 +90,7 @@ export function ImagesPage(p: SandboxPageProps) {
 
   return (
     <div className={styles.page} data-narrow={String(p.narrow)}>
-      <h3 className={styles.heading}>
+      <h3 className={styles.hidden}>
         Images · {images.length}
         {totalMb > 0 ? ` · ${formatSize(totalMb)}` : ""}
       </h3>
@@ -117,11 +127,11 @@ export function ImagesPage(p: SandboxPageProps) {
         <table className={styles.table}>
           <thead>
             <tr>
-              <th scope="col">Name</th>
+              <th scope="col">Image</th>
               <th scope="col">Size</th>
-              <th scope="col">Age</th>
-              <th scope="col">Chat</th>
-              <th scope="col">In use</th>
+              <th scope="col">Built or pulled</th>
+              <th scope="col">From</th>
+              <th scope="col">In use by</th>
               {canDelete && <th scope="col">
                 <span className={styles.hidden}>Actions</span>
               </th>}
@@ -134,27 +144,31 @@ export function ImagesPage(p: SandboxPageProps) {
               const refusal = refusals[r.id];
               return (
                 <tr key={r.id} data-row={r.id} data-stale={r.stale ? "true" : undefined}>
-                  <td data-label="Name">{r.name}</td>
+                  <td data-label="Image">
+                    <span className={styles.name}>
+                      <span className="sandbox-tab__kind">{isDuckys(r.name) ? <Icons.Shield /> : <Icons.Layers />}</span>
+                      {r.name}
+                    </span>
+                  </td>
                   <td data-label="Size">{sizeText(r.size_mb)}</td>
-                  <td data-label="Age">{formatAge(r.created)}</td>
-                  <td data-label="Chat">{chatLabel(r)}</td>
-                  <td data-label="In use">{users.length ? `yes · ${users.join(", ")}` : "no"}</td>
+                  <td data-label="Built or pulled">{formatAge(r.created)}</td>
+                  <td data-label="From">{imageFrom(r)}</td>
+                  <td data-label="In use by" className={users.length ? styles.inUse : undefined}>{users.length ? users.join(", ") : "not in use"}</td>
                   {canDelete && (
-                    <td data-label="">
+                    <td data-label="" className={styles.act}>
                       {pending ? (
                         <span>{pending === IMAGE_REMOVE_COMMAND ? "deleting…" : `${pending}…`}</span>
                       ) : (
                         <button
                           type="button"
+                          className="icon-btn"
                           disabled={users.length > 0}
+                          title={users.length ? `Stays while ${users.join(", ")} uses it` : "Delete"}
                           aria-label={`Delete ${r.name}`}
                           onClick={() => ask(r)}
                         >
-                          Delete
+                          <Icons.Trash />
                         </button>
-                      )}
-                      {users.length > 0 && (
-                        <span className={styles.reason}>Stays while {users.join(", ")} uses it</span>
                       )}
                       {refusal && (
                         <span className={styles.error} role="alert">
@@ -168,6 +182,9 @@ export function ImagesPage(p: SandboxPageProps) {
             })}
           </tbody>
         </table>
+      )}
+      {images.length > 0 && (
+        <p className={styles.note}>An image in use stays until what runs on it is removed. Ducky's own image is built again when it is needed.</p>
       )}
 
       {asking && (

@@ -1,11 +1,167 @@
-.page { display: flex; flex-direction: column; gap: 16px; }
-.muted { color: var(--muted); }
-.warn { color: var(--amber); }
-.list { list-style: none; padding: 0; margin: 4px 0 8px; }
-.list li { padding: 2px 0; }
-.badge { border: 1px solid var(--border); border-radius: 999px; padding: 0 6px; margin-left: 6px; font-size: 0.85em; }
-.usage { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; margin: 4px 0; }
-.usage dt { color: var(--muted); }
-.usage dd { margin: 0; }
-.apply { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
-.result { margin-top: 8px; }
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--card);
+}
+
+.cardHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+}
+
+.right {
+  margin-left: auto;
+  color: var(--fg-dim);
+  font-size: 12px;
+}
+
+.right b {
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.muted {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.warn {
+  color: var(--amber);
+  font-size: 12px;
+}
+
+/* ── Disk usage: one bar, one figure per part ── */
+.bar {
+  display: flex;
+  gap: 2px;
+  height: 8px;
+  overflow: hidden;
+  border-radius: 4px;
+  background: var(--bg-elevated);
+}
+
+.bar i {
+  min-width: 2px;
+}
+
+.usage {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+  margin: 0;
+}
+
+.usage > div {
+  padding: 8px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.usage dt {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--fg-dim);
+  font-size: 12px;
+}
+
+.usage dt i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.usage dd {
+  margin: 2px 0 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.data {
+  background: var(--blue);
+}
+
+.layers {
+  background: var(--green);
+}
+
+.cache {
+  background: var(--purple);
+}
+
+.backups {
+  background: var(--amber);
+}
+
+/* ── Lists ── */
+.list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  padding: 8px 0;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.list label,
+.apply label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.list .muted {
+  margin-left: auto;
+}
+
+.badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--tab-active);
+  color: var(--fg-dim);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.safe {
+  background: var(--green-dim);
+  color: var(--green);
+}
+
+.risk {
+  background: var(--amber-dim);
+  color: var(--amber);
+}
+
+.apply {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px 12px;
+}
+
+.result {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}

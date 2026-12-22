@@ -60,7 +60,7 @@ const KIND_ICON: Record<Exclude<SandboxAppKind, "app">, typeof Icons.Box> = {
   container: Icons.Box,
   stack: Icons.Layers,
   kube: Icons.Helm,
-  cluster: Icons.Workflow,
+  cluster: Icons.Helm,
 };
 
 const MENU_WIDTH = 440;
@@ -298,7 +298,7 @@ export function SandboxAppsDropdown() {
           {!isRemote() ? (
             <button type="button" className="sandbox-apps-selection-btn sandbox-apps-open-tab"
               onClick={() => { requestOpenSandboxTab(); setOpen(false); }}>
-              Open Sandbox
+              <Icons.FullScreen /> Open Sandbox
             </button>
           ) : null}
         </div>
@@ -372,10 +372,15 @@ export function SandboxAppsDropdown() {
                   <span className="terminal-header-item-name">
                     {app.name}
                     {app.walls === "vm" ? (
-                      <span className="sandbox-app-tag" aria-label="Linux VM" title="Walled in Ducky's Linux VM">VM</span>
+                      <span className="sandbox-app-tag is-vm" aria-label="Linux VM" title="Walled in Ducky's Linux VM">VM</span>
                     ) : app.walls === false ? (
                       <span className="sandbox-app-tag is-warning" aria-label="Not walled" title={app.walls_why || "Not walled"}>
                         Not walled
+                      </span>
+                    ) : null}
+                    {app.networks?.length ? (
+                      <span className="sandbox-app-tag is-shared" title="This sandbox joined a shared network">
+                        shared: {app.networks.join(", ")}
                       </span>
                     ) : null}
                   </span>
@@ -383,13 +388,12 @@ export function SandboxAppsDropdown() {
                     {label ? `${label} · ` : ""}
                     {app.running ? `running${app.ports?.[0] ? ` · :${app.ports[0]}` : ""}` : "stopped"}
                     {app.chat ? ` · ${app.chat}` : ""}
-                    {app.networks?.length ? (
-                      <span className="sandbox-app-tag" title="This sandbox joined a shared network">
-                        shared: {app.networks.join(", ")}
-                      </span>
-                    ) : null}
                   </span>
                 </span>
+              </button>
+              <button type="button" className="terminal-header-item-close icon-btn no-drag" title="Logs: opens the Sandbox tab"
+                aria-label={`Logs of ${app.name}`} onClick={() => openInTab(app, "logs")}>
+                <Icons.List />
               </button>
               {port ? (
                 <button type="button" className="terminal-header-item-close icon-btn no-drag" title="Open in your browser"
@@ -401,10 +405,6 @@ export function SandboxAppsDropdown() {
                 <LocalServersSwitch convId={app.conv_id} on={!!app.local_servers} onDone={() => void refresh()}
                   onError={setProblem} />
               ) : null}
-              <button type="button" className="terminal-header-item-close icon-btn no-drag" title="Logs"
-                aria-label={`Logs of ${app.name}`} onClick={() => openInTab(app, "logs")}>
-                <Icons.List />
-              </button>
               {isProject(app) ? (
                 <button type="button" className="terminal-header-item-close icon-btn no-drag" title="Open its project dashboard"
                   aria-label={`Open project ${app.name}`} onClick={() => openInTab(app, "stacks")}>

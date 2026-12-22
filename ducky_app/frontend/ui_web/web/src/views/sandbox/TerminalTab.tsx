@@ -188,7 +188,9 @@ export function TerminalTab({
   return (
     <div className={styles.root}>
       <div className={styles.header}>
-        <span className={styles.title}>{title}</span>
+        <span className={styles.where}>
+          A shell inside {row.kind === "container" || row.kind === "service" ? <>the <b className={styles.title}>{title}</b> container</> : <b className={styles.title}>{title}</b>}
+        </span>
         {shellWall === "linux_vm" ? (
           <span className={styles.badge} title="This terminal runs in Ducky's Linux VM">
             Linux

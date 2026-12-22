@@ -4,7 +4,6 @@
 // No timer of its own: the shell's 5 s setVisibleInterval bumps `tick`, so a
 // hidden tab asks nothing. History is asked only while the Stats page is open.
 import { useEffect, useMemo, useState } from "react";
-import { RichChart } from "../../components/rich-content/RichChart";
 import type { SandboxMetricPoint, SandboxReply, SandboxRow } from "../../types/panel";
 import { sandboxMeterMissing } from "../../types/sandboxFixtures";
 import styles from "./StatsPane.module.css";
@@ -12,7 +11,7 @@ import styles from "./StatsPane.module.css";
 export type StatsSort = "name" | "memory" | "cpu";
 export type MeterTone = "ok" | "warn" | "high";
 export type StatsRange = "10m" | "1h" | "24h";
-export const RANGE_LABELS: Record<StatsRange, string> = { "10m": "10 min", "1h": "1 hour", "24h": "24 hours" };
+export const RANGE_LABELS: Record<StatsRange, string> = { "10m": "10 minutes", "1h": "1 hour", "24h": "24 hours" };
 export const RANGE_SECONDS: Record<StatsRange, number> = { "10m": 600, "1h": 3600, "24h": 86400 };
 /** `range` is the backend's `range`; `history_note` says how long history is kept. */
 export type MetricsFetch = (
@@ -25,13 +24,13 @@ export const HISTORY_SECONDS = RANGE_SECONDS["10m"];
 const DASH = "—";
 
 export function formatMb(mb: number): string {
-  return mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${Math.round(mb)} MB`;
+  return mb >= 1024 ? `${(mb / 1024).toFixed(1).replace(/\.0$/, "")} GB` : `${Math.round(mb)} MB`;
 }
 
-/** Amber from 80% of the cap, red from 95%. */
+/** Amber from 80% of the cap, red from 90%. */
 export function meterTone(usedMb: number, capMb: number): MeterTone {
   const f = usedMb / capMb;
-  return f >= 0.95 ? "high" : f >= 0.8 ? "warn" : "ok";
+  return f >= 0.9 ? "high" : f >= 0.8 ? "warn" : "ok";
 }
 
 interface Use {
@@ -139,15 +138,101 @@ export interface StatsPageProps {
   now?: () => number;
 }
 
-function peak(points: SandboxMetricPoint[][], key: keyof Use): number | null {
-  const all = points.flat().map((p) => p[key]);
-  return all.length ? Math.max(...all) : null;
+/** The highest total of all lines together, and when. Lines are read at the same moments, so the
+ *  last points line up. */
+export function peakOf(lines: readonly SandboxMetricPoint[][], key: keyof Use): { value: number; at: number } | null {
+  let top: { value: number; at: number } | null = null;
+  const longest = Math.max(0, ...lines.map((l) => l.length));
+  for (let back = 1; back <= longest; back++) {
+    const here = lines.map((l) => l[l.length - back]).filter((p): p is SandboxMetricPoint => !!p);
+    const value = here.reduce((n, p) => n + p[key], 0);
+    if (!top || value > top.value) top = { value, at: here[0].at };
+  }
+  return top;
 }
 
-const timeLabel = (at: number, range: StatsRange) => {
-  const t = new Date(at * 1000).toTimeString();
-  return range === "10m" ? t.slice(0, 8) : t.slice(0, 5);
-};
+const clock = (at: number) => new Date(at * 1000).toTimeString().slice(0, 5);
+
+/** A round top for an axis, a little above `most`, and its lines. */
+export function axis(most: number, least: number): number[] {
+  const want = Math.max(most, least);
+  const unit = 10 ** Math.floor(Math.log10(want));
+  const step = [0.1, 0.2, 0.25, 0.5, 1, 2, 2.5].map((s) => s * unit).find((s) => want / s <= 4) ?? unit * 2.5;
+  return Array.from({ length: Math.ceil(want / step) + 1 }, (_, i) => Math.round(i * step * 100) / 100);
+}
+
+export interface UseLine {
+  id: string;
+  name: string;
+  points: SandboxMetricPoint[];
+}
+const W = 620;
+const LEFT = 34;
+const RIGHT = 6;
+const FOOT = 16;
+const COLORS = 5;
+
+/** Memory or CPU over a range: one line per service, and the cap one of them is near. */
+function UseChart({ title, lines, field, height, least, from, to, cap }: {
+  title: string;
+  lines: readonly UseLine[];
+  field: keyof Use;
+  height: number;
+  /** The axis reaches at least this far. */
+  least: number;
+  from: number;
+  to: number;
+  cap?: { label: string; value: number };
+}) {
+  const most = Math.max(cap?.value ?? 0, ...lines.flatMap((l) => l.points.map((p) => p[field])));
+  const ticks = axis(most, least);
+  const top = ticks[ticks.length - 1];
+  const plot = height - FOOT - 4;
+  const x = (at: number) => LEFT + ((Math.min(to, Math.max(from, at)) - from) / (to - from)) * (W - LEFT - RIGHT);
+  const y = (v: number) => 4 + plot - (Math.min(v, top) / top) * plot;
+  const marks = [0, 1, 2, 3, 4, 5, 6].map((i) => from + ((to - from) * i) / 6);
+  return (
+    <figure className={styles.chart}>
+      <figcaption>
+        {title}
+        {lines.length > 1 ? lines.map((l, i) => (
+          <span key={l.id} className={styles.legend}><i className={styles[`c${i % COLORS}`]} />{l.name}</span>
+        )) : null}
+      </figcaption>
+      <svg viewBox={`0 0 ${W} ${height}`} role="img" aria-label={title}>
+        {ticks.map((t) => (
+          <g key={t}>
+            <line className={styles.grid} x1={LEFT} x2={W - RIGHT} y1={y(t)} y2={y(t)} />
+            <text x={LEFT - 6} y={y(t) + 3} textAnchor="end">{t}</text>
+          </g>
+        ))}
+        {marks.map((at, i) => (
+          <text key={i} x={x(at)} y={height - 3} textAnchor={i === 0 ? "start" : i === 6 ? "end" : "middle"}>{i === 6 ? "now" : clock(at)}</text>
+        ))}
+        {lines.map((l, i) => (
+          <polyline key={l.id} className={`${styles.line} ${styles[`c${(lines.length > 1 ? i : 1) % COLORS}`]}`}
+            points={l.points.filter((p) => p.at >= from).map((p) => `${x(p.at).toFixed(1)},${y(p[field]).toFixed(1)}`).join(" ")} />
+        ))}
+        {cap ? (<>
+          <line className={styles.capLine} x1={LEFT} x2={W - RIGHT} y1={y(cap.value)} y2={y(cap.value)} />
+          <text className={styles.capText} x={LEFT + 6} y={y(cap.value) - 4}>{cap.label}</text>
+        </>) : null}
+      </svg>
+    </figure>
+  );
+}
+
+/** The line closest to its memory cap, once it has been at half of it. */
+function nearCap(lines: readonly UseLine[], capOf: (id: string) => number | undefined) {
+  let near: { label: string; value: number; share: number } | undefined;
+  for (const l of lines) {
+    const value = capOf(l.id);
+    if (!value) continue;
+    const share = Math.max(0, ...l.points.map((p) => p.memory_mb)) / value;
+    if (share >= 0.5 && share > (near?.share ?? 0)) near = { label: `${lines.length > 1 ? `${l.name} ` : ""}cap ${formatMb(value)}`, value, share };
+  }
+  return near;
+}
 
 /** A cluster's pods; a failed read offers Retry. Asked on open and on each tick. */
 function PodTable({ rowId, pods, tick }: { rowId: string; pods: PodsFetch; tick: number }) {
@@ -234,7 +319,7 @@ export function StatsPage({ row, services, metrics, pods, tick = 0, now = () => 
   const switcher = (
     <fieldset className={styles.range} role="radiogroup" aria-label="Range">
       {(Object.keys(RANGE_LABELS) as StatsRange[]).map((r) => (
-        <label key={r}>
+        <label key={r} className={range === r ? styles.on : undefined}>
           <input type="radio" name={`stats-range-${row.id}`} value={r} checked={range === r} onChange={() => setRange(r)} />
           {RANGE_LABELS[r]}
         </label>
@@ -256,32 +341,26 @@ export function StatsPage({ row, services, metrics, pods, tick = 0, now = () => 
   const series = answer.series;
   const names = new Map((services ?? []).map((s) => [s.id, s.name]));
   const lines = ids.map((id) => ({ id, name: names.get(id) ?? row.name, points: series[id] ?? [] }));
-  const longest = lines.reduce((a, l) => (l.points.length > a.length ? l.points : a), [] as SandboxMetricPoint[]);
-  const labels = longest.map((p) => timeLabel(p.at, range));
-  const span = RANGE_LABELS[range].replace(/^10 min$/, "10 minutes");
-  const chart = (key: keyof Use, title: string, unit: string) => (
-    <RichChart
-      spec={{
-        type: "line",
-        title,
-        unit,
-        labels,
-        series: lines.map((l) => ({ name: lines.length > 1 ? l.name : undefined, data: l.points.map((p) => p[key]) })),
-      }}
-    />
-  );
-  const cap = row.limits;
-  const pm = peak(lines.map((l) => l.points), "memory_mb");
-  const pc = peak(lines.map((l) => l.points), "cpu_percent");
+  const to = Math.max(now(), ...lines.map((l) => l.points[l.points.length - 1]?.at ?? 0));
+  const from = to - RANGE_SECONDS[range];
+  const limitsOf = new Map([row, ...(services ?? [])].map((r) => [r.id, r.limits]));
+  const caps = lines.map((l) => ({ name: l.name, cap: limitsOf.get(l.id) })).filter((c) => c.cap);
+  const pm = peakOf(lines.map((l) => l.points), "memory_mb");
+  const pc = peakOf(lines.map((l) => l.points), "cpu_percent");
+  const chart = { lines, from, to };
   return (
     <div className={styles.stats} data-testid="stats-page">
-      {switcher}
-      <div className={styles.note}>
-        {`Peak ${pc == null ? DASH : `${Math.round(pc)}%`} CPU · ${pm == null ? DASH : formatMb(pm)}`}
-        {cap ? ` · cap ${cap.cpus} CPU${cap.cpus === 1 ? "" : "s"}, ${formatMb(cap.memory_mb)}` : ""}
+      <div className={styles.head}>
+        {switcher}
+        <span className={styles.note}>
+          {pm ? <>peak <b>{formatMb(pm.value)}</b> at {clock(pm.at)}</> : "nothing measured yet"}
+          {pc ? ` · ${Math.round(pc.value)}% CPU` : ""}
+          {caps.length ? ` · ${lines.length > 1 ? `caps: ${caps.map((c) => `${c.name} ${formatMb(c.cap!.memory_mb)}`).join(", ")}`
+            : `cap ${formatMb(caps[0].cap!.memory_mb)}, ${caps[0].cap!.cpus} core${caps[0].cap!.cpus === 1 ? "" : "s"}`}` : ""}
+        </span>
       </div>
-      {chart("cpu_percent", `CPU (last ${span})`, "%")}
-      {chart("memory_mb", `Memory (last ${span})`, "MB")}
+      <UseChart {...chart} title="Memory (MB)" field="memory_mb" height={150} least={100} cap={nearCap(lines, (id) => limitsOf.get(id)?.memory_mb)} />
+      <UseChart {...chart} title="CPU (%)" field="cpu_percent" height={110} least={100} />
       {answer.note ? <p className={styles.note} data-testid="history-note">{answer.note}</p> : null}
       {podTable}
     </div>

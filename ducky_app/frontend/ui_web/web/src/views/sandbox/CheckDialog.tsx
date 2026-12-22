@@ -29,6 +29,21 @@ export interface CheckApi {
   result(id: string): Promise<{ lines: CheckLine[]; done: boolean } | Refusal>;
 }
 
+/** The lines each check runs, in order, by the name the dialog gives them (`check.rs` QUICK, FULL, CLUSTER). */
+export const CHECK_NAMES: Record<string, string> = {
+  walls: "Walls",
+  files: "Your files",
+  local: "This PC",
+  limits: "Limits",
+  engine: "Linux VM",
+  image: "Docker image",
+  cap: "Memory cap",
+  stack: "Stack",
+  kube: "Kubernetes file",
+  cluster: "Real cluster",
+};
+const PLANNED: Record<CheckMode, number> = { quick: 4, full: 9, cluster: 10 };
+
 function isRefusal(r: unknown): r is Refusal {
   return !!r && typeof r === "object" && (r as { ok?: unknown }).ok === false;
 }
@@ -170,6 +185,7 @@ export function CheckDialog({ api, onClose, wsl, pollMs = 1000, copy }: CheckDia
   const [cluster, setCluster] = useState(false);
   const [lines, setLines] = useState<CheckLine[]>([]);
   const [running, setRunning] = useState(false);
+  const [mode, setMode] = useState<CheckMode | null>(null);
   const [done, setDone] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -184,6 +200,7 @@ export function CheckDialog({ api, onClose, wsl, pollMs = 1000, copy }: CheckDia
 
   const start = async (mode: CheckMode) => {
     const mine = ++run.current;
+    setMode(mode);
     setLines([]);
     setDone(false);
     setError(null);
@@ -222,55 +239,68 @@ export function CheckDialog({ api, onClose, wsl, pollMs = 1000, copy }: CheckDia
   };
 
   const failed = lines.filter((l) => !l.ok).length;
+  // What is still to come, so the whole check shows from the start.
+  const planned = running && mode ? Object.keys(CHECK_NAMES).slice(0, PLANNED[mode]) : [];
+  const waiting = planned.filter((id) => !lines.some((l) => l.id === id));
 
   return (
+    <div className={styles.shade} onMouseDown={(e) => void (e.target === e.currentTarget && onClose())}>
     <div
       role="dialog"
+      aria-modal="true"
       aria-label="Check this PC"
       className={styles.dialog}
       onKeyDown={(e) => {
         if (e.key === "Escape") onClose();
       }}
     >
-      <div className={styles.head}>
-        <strong>Check this PC</strong>
-        <button type="button" onClick={onClose}>
-          Close
-        </button>
-      </div>
-      <p className={styles.note}>
-        Runs in a throwaway sandbox: your own sandboxes and files are never touched.
-      </p>
+      <h2 className={styles.title}>Check this PC</h2>
       <div className={styles.controls}>
-        <button type="button" disabled={running} onClick={() => void start("quick")}>
-          Quick check
-        </button>
-        <button type="button" disabled={running} onClick={() => void start(cluster ? "cluster" : "full")}>
-          Full check
-        </button>
-        <label>
-          <input type="checkbox" checked={cluster} disabled={running} onChange={(e) => setCluster(e.target.checked)} />{" "}
+        <span className={styles.modes}>
+          <button type="button" autoFocus className={mode === "quick" ? styles.on : styles.mode} disabled={running} onClick={() => void start("quick")}>
+            Quick check
+          </button>
+          <button type="button" className={mode && mode !== "quick" ? styles.on : styles.mode} disabled={running} onClick={() => void start(cluster ? "cluster" : "full")}>
+            Full check
+          </button>
+        </span>
+        <label className={styles.option}>
+          <input type="checkbox" checked={cluster} disabled={running} onChange={(e) => setCluster(e.target.checked)} />
           also a real cluster
         </label>
+        {running && <span className={styles.progress}>{`${lines.length} of ${planned.length} done`}</span>}
+        {done && (
+          <span className={styles.progress} role="status">
+            {failed ? `${failed} of ${lines.length} failed.` : `All ${lines.length} passed.`}
+          </span>
+        )}
       </div>
 
-      {lines.length > 0 && (
+      {lines.length > 0 || waiting.length > 0 ? (
         <ul className={styles.lines} aria-label="Check results">
           {lines.map((l) => (
             <li key={l.id} data-line={l.id} data-ok={String(l.ok)}>
               <span className={l.ok ? styles.ok : styles.fail} aria-label={l.ok ? "ok" : "failed"}>
                 {l.ok ? "✓" : "✗"}
-              </span>{" "}
-              {l.text}
-              {!l.ok && l.fix && <span className={styles.fix}>{l.fix}</span>}
+              </span>
+              <b>{CHECK_NAMES[l.id] ?? l.id}</b>
+              <span className={styles.said}>
+                {l.text}
+                {!l.ok && l.fix && <span className={styles.fix}>{l.fix}</span>}
+              </span>
+            </li>
+          ))}
+          {waiting.map((id, i) => (
+            <li key={id} data-wait={id}>
+              <span className={i ? styles.wait : styles.now} aria-hidden="true">{i ? "·" : "◌"}</span>
+              <b className={i ? styles.wait : undefined}>{CHECK_NAMES[id]}</b>
+              <span className={styles.said}>{i ? "waiting" : "checking…"}</span>
             </li>
           ))}
         </ul>
-      )}
-      {running && <p className={styles.note}>Checking…</p>}
-      {done && (
-        <p className={styles.note} role="status">
-          {failed ? `${failed} of ${lines.length} failed.` : `All ${lines.length} passed.`}
+      ) : (
+        <p className={styles.note}>
+          Runs in a throwaway sandbox: your own sandboxes and files are never touched.
         </p>
       )}
       {error && (
@@ -278,13 +308,18 @@ export function CheckDialog({ api, onClose, wsl, pollMs = 1000, copy }: CheckDia
           {error}
         </p>
       )}
-      {lines.length > 0 && !running && (
-        <button type="button" onClick={() => void copyResults()}>
-          {copied ? "Copied" : "Copy results"}
-        </button>
-      )}
-
       {wsl && <WslCeiling {...wsl} />}
+      <div className={styles.foot}>
+        {lines.length > 0 && !running && (
+          <button type="button" className={styles.ghost} onClick={() => void copyResults()}>
+            {copied ? "Copied" : "Copy results"}
+          </button>
+        )}
+        <button type="button" onClick={onClose}>
+          Close
+        </button>
+      </div>
+    </div>
     </div>
   );
 }

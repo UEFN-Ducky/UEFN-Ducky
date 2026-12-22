@@ -2,7 +2,7 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EMPTY_ROW_STATE, type SandboxPageProps } from "./pageContract";
-import { IMAGE_REMOVE_COMMAND, ImagesPage, VM_START_COMMAND, formatAge, type SandboxImageRow } from "./ImagesPage";
+import { IMAGE_REMOVE_COMMAND, ImagesPage, VM_START_COMMAND, formatAge, imageFrom, type SandboxImageRow } from "./ImagesPage";
 
 afterEach(cleanup);
 
@@ -39,9 +39,18 @@ describe("ImagesPage", () => {
   it("formats ages", () => {
     const now = 1_000_000 * 1000;
     expect(formatAge(1_000_000 - 10, now)).toBe("just now");
-    expect(formatAge(1_000_000 - 600, now)).toBe("10 min");
-    expect(formatAge(1_000_000 - 7200, now)).toBe("2 h");
-    expect(formatAge(1_000_000 - 3 * 86400, now)).toBe("3 d");
+    expect(formatAge(1_000_000 - 600, now)).toBe("10 minutes ago");
+    expect(formatAge(1_000_000 - 7200, now)).toBe("2 hours ago");
+    expect(formatAge(1_000_000 - 3 * 86400, now)).toBe("3 days ago");
+    expect(formatAge(1_000_000 - 86400, now)).toBe("1 day ago");
+  });
+
+  it("says where an image came from", () => {
+    expect(imageFrom({ name: "docker.io/library/postgres:16" })).toBe("shared · Docker Hub");
+    expect(imageFrom({ name: "ghcr.io/org/app:1" })).toBe("shared · GitHub");
+    expect(imageFrom({ name: "localhost/thing:dev" })).toBe("shared");
+    expect(imageFrom({ name: "localhost/ducky-box:3fa91c0b77de" })).toBe("Ducky's own");
+    expect(imageFrom({ name: "shop-api:dev", conv_id: "c1", chat_title: "Shop checkout flow" })).toBe("Shop checkout flow");
   });
 
   it("lists images with size, chat and in use", () => {
@@ -50,14 +59,14 @@ describe("ImagesPage", () => {
     const a = within(row("img-1"));
     expect(a.getByText("ducky/node:22")).toBeTruthy();
     expect(a.getByText("1.1 GB")).toBeTruthy();
-    expect(a.getByText("2 d")).toBeTruthy();
+    expect(a.getByText("2 days ago")).toBeTruthy();
     expect(a.getByText("Build the site")).toBeTruthy();
-    expect(a.getByText("yes · web-1")).toBeTruthy();
+    expect(a.getByText("web-1")).toBeTruthy();
     const b = within(row("img-2"));
     expect(b.getByText("640 MB")).toBeTruthy();
-    expect(b.getByText("3 h")).toBeTruthy();
+    expect(b.getByText("3 hours ago")).toBeTruthy();
     expect(b.getByText("shared")).toBeTruthy();
-    expect(b.getByText("no")).toBeTruthy();
+    expect(b.getByText("not in use")).toBeTruthy();
   });
 
   it("deletes an image after the confirm", async () => {
@@ -86,7 +95,7 @@ describe("ImagesPage", () => {
     render(<ImagesPage {...props({ runCommand })} />);
     const inUse = screen.getByRole("button", { name: "Delete ducky/node:22" }) as HTMLButtonElement;
     expect(inUse.disabled).toBe(true);
-    expect(within(row("img-1")).getByText("Stays while web-1 uses it")).toBeTruthy();
+    expect(inUse.title).toBe("Stays while web-1 uses it");
     fireEvent.click(screen.getByRole("button", { name: "Delete ducky/python:3.12" }));
     await act(async () => {
       fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete" }));

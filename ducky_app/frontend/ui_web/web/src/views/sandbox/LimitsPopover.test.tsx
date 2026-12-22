@@ -6,7 +6,6 @@ import { ConfirmModalProvider } from "../../contexts/ConfirmModalContext";
 import * as nav from "../../navigation/openSandboxTab";
 import { fixtureRow } from "../../types/sandboxFixtures";
 import {
-  BudgetUse,
   LIMITS_PANE,
   LimitsPopover,
   RowLimitsButton,
@@ -38,15 +37,19 @@ const info = (over: Partial<LimitsInfo> = {}): LimitsInfo => ({
 
 describe("LimitsPopover", () => {
   it("shows use against the budget", () => {
-    const onOpen = vi.fn();
-    render(<BudgetUse usedMemoryMb={2150} budgetMemoryMb={8192} cpuPercent={14} cores={8} onOpen={onOpen} />);
-    expect(screen.getByTestId("budget-use").textContent).toContain("Memory 2.1 of 8 GB · CPU 14% of 8 cores");
-    expect(screen.getByRole("meter").getAttribute("aria-valuenow")).toBe("2150");
-    fireEvent.click(screen.getByText("Limits…"));
-    expect(onOpen).toHaveBeenCalled();
     wrap(<LimitsPopover info={info()} setBudget={okBudget()} onClose={() => {}} />);
-    expect(screen.getByTestId("group-containers").querySelector("legend")!.textContent).toBe("Containers 2.1 of 6 GB · held by Windows");
-    expect(screen.getByTestId("limits-total").textContent).toBe("At most 12 GB in total");
+    expect(screen.getByTestId("group-containers").querySelector("legend")!.textContent).toBe("Containersheld by Windows2.1 GB in use");
+    expect(screen.getByTestId("limits-total").textContent).toContain("At most 12 GB in total.");
+  });
+
+  it("names this PC's memory and what Windows lets Linux use, with its settings", () => {
+    const openWslSettings = vi.fn(async () => ({ ok: true }));
+    wrap(<LimitsPopover info={info({ pc_memory_mb: 32768, linux_ceiling_mb: 15974 })} setBudget={okBudget()} openWslSettings={openWslSettings} onClose={() => {}} />);
+    expect(screen.getByTestId("limits-total").textContent).toContain("At most 12 GB in total on this 32 GB PC.");
+    expect(screen.getByRole("dialog").textContent).toContain("Windows lets Linux use up to 15.6 GB on this PC.");
+    expect(screen.getByLabelText("Containers memory slider").getAttribute("max")).toBe("32");
+    fireEvent.click(screen.getByRole("button", { name: "Open WSL Settings" }));
+    expect(openWslSettings).toHaveBeenCalled();
   });
 
   it("saves the three budgets", async () => {
@@ -56,7 +59,7 @@ describe("LimitsPopover", () => {
     fireEvent.change(screen.getByLabelText("Containers memory slider"), { target: { value: "8" } });
     fireEvent.change(screen.getByLabelText("Apps and terminals cores"), { target: { value: "3" } });
     fireEvent.change(screen.getByLabelText("Idle minutes"), { target: { value: "20" } });
-    expect(screen.getByTestId("limits-total").textContent).toBe("At most 14 GB in total");
+    expect(screen.getByTestId("limits-total").textContent).toContain("At most 14 GB in total.");
     fireEvent.click(screen.getByText("Save"));
     await flush();
     expect(setBudget).toHaveBeenCalledWith({
@@ -74,11 +77,17 @@ describe("LimitsPopover", () => {
   it("Automatic sends 0", async () => {
     const setBudget = okBudget();
     wrap(<LimitsPopover info={info()} setBudget={setBudget} onClose={() => {}} />);
+    // Memory and cores have an Automatic each.
     fireEvent.click(screen.getByLabelText("Containers automatic"));
     expect((screen.getByLabelText("Containers memory GB") as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByLabelText("Containers cores") as HTMLInputElement).disabled).toBe(false);
     fireEvent.click(screen.getByText("Save"));
     await flush();
-    expect(setBudget.mock.calls[0][0]).toMatchObject({ sandbox_memory_budget_gb: 0, sandbox_cpu_budget: 0 });
+    expect(setBudget.mock.calls[0][0]).toMatchObject({ sandbox_memory_budget_gb: 0, sandbox_cpu_budget: 4 });
+    fireEvent.click(screen.getByLabelText("Containers cores automatic"));
+    fireEvent.click(screen.getByText("Save"));
+    await flush();
+    expect(setBudget.mock.calls[1][0]).toMatchObject({ sandbox_memory_budget_gb: 0, sandbox_cpu_budget: 0 });
   });
 
   it("says who holds each limit", () => {
@@ -91,13 +100,13 @@ describe("LimitsPopover", () => {
     );
     expect(screen.getByTestId("group-containers").textContent).toContain("held by Windows");
     expect(screen.getByTestId("group-clusters").textContent).toContain("held by Windows");
-    expect(screen.getByTestId("group-apps").textContent).toContain("held by Ducky, every 5 s");
+    expect(screen.getByTestId("group-apps").textContent).toContain("held by Ducky, checked every 5 s");
     expect(screen.getByTestId("caps-why").textContent).toBe("This Windows build can't cap a group of processes. Update Windows to 24H2.");
     cleanup();
     const linux = info({ os: "linux", level: "total", caps_why: { why: "x" } });
     linux.budgets[0].enforced_by = "watchdog";
     wrap(<LimitsPopover info={linux} setBudget={okBudget()} onClose={() => {}} />);
-    expect(screen.getByTestId("group-containers").textContent).toContain("held by Ducky, every 15 s");
+    expect(screen.getByTestId("group-containers").textContent).toContain("held by Ducky, checked every 15 s");
     expect(screen.getByTestId("group-clusters").textContent).toContain("held by Linux");
     expect(screen.queryByTestId("caps-why")).toBeNull();
   });

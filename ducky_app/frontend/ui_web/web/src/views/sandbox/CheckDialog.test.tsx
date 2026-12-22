@@ -1,5 +1,5 @@
 /** @vitest-environment jsdom */
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CheckDialog, WslCeiling, checkText, clampToCeiling, type CheckApi, type CheckLine } from "./CheckDialog";
 import { EngineBar } from "./EngineBar";
@@ -36,11 +36,23 @@ describe("CheckDialog", () => {
     expect(api.result).toHaveBeenCalledTimes(2);
     const list = screen.getByRole("list", { name: "Check results" });
     expect(within(list).getAllByRole("listitem").map((li) => li.textContent)).toEqual([
-      "✓ walls ok",
-      "✓ files ok",
-      "✓ local ok",
-      "✓ limits: held by Windows",
+      "✓Wallswalls ok",
+      "✓Your filesfiles ok",
+      "✓This PClocal ok",
+      "✓Limitslimits: held by Windows",
     ]);
+  });
+
+  it("shows what is still to come while it runs", async () => {
+    let next: (v: { lines: CheckLine[]; done: boolean }) => void = () => {};
+    const api = { start: vi.fn(async () => ({ id: "chk-1" })), result: vi.fn(() => new Promise<{ lines: CheckLine[]; done: boolean }>((r) => (next = r))) };
+    render(<CheckDialog api={api} onClose={vi.fn()} pollMs={0} />);
+    fireEvent.click(screen.getByRole("button", { name: "Full check" }));
+    await waitFor(() => expect(api.result).toHaveBeenCalledTimes(1));
+    next({ lines: QUICK.slice(0, 3), done: false });
+    expect(await screen.findByText("3 of 9 done")).toBeTruthy();
+    const waiting = [...document.querySelectorAll("li[data-wait]")].map((li) => li.textContent);
+    expect(waiting).toEqual(["◌Limitschecking…", "·Linux VMwaiting", "·Docker imagewaiting", "·Memory capwaiting", "·Stackwaiting", "·Kubernetes filewaiting"]);
   });
 
   it("shows a failed line with its fix", async () => {

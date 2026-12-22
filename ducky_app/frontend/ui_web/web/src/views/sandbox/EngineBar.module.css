@@ -1,38 +1,117 @@
+/* The engine bar at the bottom of the Sandbox tab. Its dialogs are placed in the tab
+   (`.sandbox-tab` is the positioned box), so the bar itself has no position. */
 .bar {
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
   gap: 6px;
-  padding: 8px 10px;
-  border-top: 1px solid var(--border, rgba(127, 127, 127, 0.3));
-  font-size: 0.92em;
+  padding: 8px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--panel-header);
+  color: var(--fg-dim);
+  font-size: 12px;
 }
 
 .line {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  gap: 6px 14px;
+  min-height: 29px;
+}
+
+.dot {
+  flex-shrink: 0;
+  width: 8px;
+  height: 8px;
+  margin-right: -4px;
+  border: 1.5px solid var(--muted);
+  border-radius: 50%;
+}
+
+.dot[data-state="running"] {
+  border-color: var(--green);
+  background: var(--green);
+}
+
+.dot[data-state="starting"],
+.dot[data-state="setting_up"],
+.dot[data-state="stopping"] {
+  border-color: var(--amber);
+  background: var(--amber);
+}
+
+.dot[data-state="unavailable"] {
+  border-color: var(--red);
+  background: var(--red);
+}
+
+.title,
+.use b {
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.use {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
   gap: 4px 12px;
 }
 
-.title {
-  font-weight: 600;
+.use meter {
+  width: 90px;
+}
+
+.held,
+.heldByDucky {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--blue-dim);
+  color: var(--blue);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.heldByDucky {
+  background: var(--amber-dim);
+  color: var(--amber);
 }
 
 .buttons {
   display: inline-flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 8px;
   margin-left: auto;
+}
+
+.buttons button {
+  padding: 5px 13px;
+  border-radius: 8px;
+}
+
+.ghost {
+  border: 1px solid var(--border-light);
+  background: none;
+  color: var(--fg-dim);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.ghost:hover:not(:disabled) {
+  background: var(--tab-hover);
+  color: var(--fg);
 }
 
 .progress {
   width: 100%;
-  height: 6px;
+  height: 4px;
+  accent-color: var(--accent);
 }
 
 .note {
-  margin: 0;
-  opacity: 0.8;
+  color: var(--muted);
 }
 
 .upgrade {
@@ -40,22 +119,43 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 10px;
-  color: var(--amber, inherit);
+  color: var(--amber);
 }
 
 .error {
-  margin: 0;
-  color: var(--red, inherit);
+  color: var(--red);
 }
 
+/* A confirm sits above the bar, over the page. The Images page shows the same box in its flow. */
 .confirm {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 10px;
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.3));
-  border-radius: 6px;
-  background: var(--bg-elev, transparent);
+  gap: 8px;
+  max-width: 440px;
+  padding: 14px 16px;
+  border: 1px solid var(--border-light);
+  border-radius: 12px;
+  background: var(--dropdown-bg);
+  box-shadow: 0 12px 40px var(--overlay);
+  color: var(--fg-dim);
+}
+
+.confirm > strong {
+  color: var(--fg);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.confirm .buttons {
+  justify-content: flex-end;
+  margin-top: 4px;
+}
+
+.bar > .confirm {
+  position: absolute;
+  right: 16px;
+  bottom: 58px;
+  z-index: 25;
 }
 
 .confirmBody ul {
@@ -64,5 +164,10 @@
 }
 
 .danger {
-  color: var(--red, inherit);
+  border: 0;
+  background: var(--red-dim);
+  color: var(--red);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
 }

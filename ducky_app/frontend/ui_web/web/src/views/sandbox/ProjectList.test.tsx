@@ -125,7 +125,7 @@ describe("page states", () => {
     t.flush();
     await flush();
     expect(screen.queryByText("Loading projects…")).toBeNull();
-    expect(screen.getByTestId("activity").textContent).toBe("4 projects · 1 running · 1 problems");
+    expect(screen.getByTestId("activity").textContent).toBe("4 projects · 1 running · 1 problem");
   });
 
   it("disconnected: shows the engine offline and never wakes it by listing", async () => {

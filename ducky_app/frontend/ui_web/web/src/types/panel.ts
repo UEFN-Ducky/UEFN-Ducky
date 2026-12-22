@@ -1328,7 +1328,10 @@ export interface SandboxPage<T> {
   next_cursor: string | null;
 }
 
-export type SandboxEngineState = "running" | "starting" | "stopped" | "disconnected" | "unavailable";
+/** `ready` … `absent` are the backend's words (`inventory::engine_word`). */
+export type SandboxEngineState =
+  | "ready" | "sleeping" | "stale" | "refused" | "absent"
+  | "running" | "starting" | "stopped" | "disconnected" | "unavailable";
 export type SandboxWall = "native" | "linux_vm" | "none";
 export type SandboxRowKind =
   | "sandbox"
@@ -1391,6 +1394,9 @@ export interface SandboxBudget {
   cpus: number;
   used_memory_mb?: number;
   used_cpus?: number;
+  /** Each figure's own Automatic; absent = both follow `auto`. */
+  auto_memory?: boolean;
+  auto_cpus?: boolean;
   /** Who holds this budget's cap (S6.14); absent = not known yet. */
   enforced_by?: SandboxLimits["enforced_by"];
 }
@@ -1402,6 +1408,10 @@ export interface SandboxOverview {
   os: "windows" | "macos" | "linux";
   /** Engine version, '' when stopped. */
   engine_version: string;
+  /** This PC's memory. */
+  pc_memory_mb?: number;
+  /** Windows: the most memory it lets all Linux distros use together. */
+  linux_ceiling_mb?: number | null;
   budgets: SandboxBudget[];
   rows: number;
   /** Operations this OS/engine supports; anything else answers `unsupported`. */

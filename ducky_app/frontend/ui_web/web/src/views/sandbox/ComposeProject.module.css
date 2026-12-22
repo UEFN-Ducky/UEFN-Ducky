@@ -1,20 +1,23 @@
 .root { display: flex; flex-direction: column; gap: 12px; color: var(--fg); }
-.section { display: flex; flex-direction: column; gap: 6px; }
-.row { display: flex; align-items: center; gap: 6px; }
+.section { display: flex; flex-direction: column; gap: 8px; padding: 14px 16px; border: 1px solid var(--border); border-radius: 10px; background: var(--card); }
+.row { display: flex; align-items: center; gap: 8px; }
 .order { margin: 0; padding-left: 20px; }
-.table { width: 100%; border-collapse: collapse; }
-.table th, .table td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--border, rgba(127, 127, 127, 0.3)); }
-.link { background: none; border: 0; padding: 0; color: var(--blue); text-decoration: underline; cursor: pointer; }
+.table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.table th, .table td { padding: 8px 10px; border-bottom: 1px solid var(--border-subtle); text-align: left; }
+.table th { color: var(--muted); font-size: 11.5px; font-weight: 400; }
+.link { padding: 0; border: 0; background: none; color: var(--blue); font: inherit; cursor: pointer; }
+.link:hover { text-decoration: underline; }
 .error { color: var(--red); }
 .warn { color: var(--amber); }
-.note { opacity: 0.8; margin: 0; }
-.services { list-style: none; margin: 0; padding: 0; }
-.services li { padding: 4px 6px; cursor: pointer; }
-.services li[aria-selected="true"] { background: var(--selection, rgba(127, 127, 127, 0.2)); }
-.controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.note { margin: 0; color: var(--muted); font-size: 12px; }
+.services { margin: 0; padding: 0; list-style: none; }
+.services li { padding: 6px 8px; border-radius: 8px; cursor: pointer; }
+.services li:hover { background: var(--tab-hover); }
+.services li[aria-selected="true"] { background: var(--tab-active); box-shadow: inset 2px 0 0 var(--accent); }
+.controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .create, .ready { color: var(--green); }
 .replace, .waiting, .running { color: var(--amber); }
 .remove, .unhealthy { color: var(--red); }
-.unchanged, .stopped { opacity: 0.7; }
+.unchanged, .stopped { color: var(--muted); }
 :global(.sandbox-root--narrow) .table thead { display: none; }
 :global(.sandbox-root--narrow) .table td { display: block; border: 0; }

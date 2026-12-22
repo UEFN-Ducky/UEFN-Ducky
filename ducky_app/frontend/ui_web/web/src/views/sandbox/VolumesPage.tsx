@@ -109,7 +109,8 @@ function age(t: number, now: number): string {
   const s = Math.max(0, now - t);
   if (s < 3600) return `${Math.round(s / 60)} min ago`;
   if (s < 86400) return `${Math.round(s / 3600)} h ago`;
-  return `${Math.round(s / 86400)} days ago`;
+  const d = Math.round(s / 86400);
+  return `${d} day${d === 1 ? "" : "s"} ago`;
 }
 
 function verification(b: VolumeBackupInfo | null | undefined): string {

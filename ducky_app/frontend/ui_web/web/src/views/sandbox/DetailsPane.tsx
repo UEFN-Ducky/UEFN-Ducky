@@ -116,7 +116,7 @@ function usageText(row: SandboxRow): string {
   const used = `${Math.round(row.meter.memory_mb)} MB · ${Math.round(row.meter.cpu_percent)}% CPU`;
   if (!row.limits) return used;
   const by = row.limits.enforced_by === "watchdog" ? "Ducky's watchdog" : "the OS";
-  return `${used} (cap ${row.limits.memory_mb} MB, ${row.limits.cpus} CPUs, held by ${by})`;
+  return `${used} (cap ${row.limits.memory_mb} MB, ${row.limits.cpus} core${row.limits.cpus === 1 ? "" : "s"}, held by ${by})`;
 }
 
 /** Fresh rules for the selected row: refetched on every selection or row update. */

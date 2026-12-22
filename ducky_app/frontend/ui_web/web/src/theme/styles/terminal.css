@@ -449,6 +449,7 @@
 }
 
 .sandbox-app-row {
+  position: relative;
   padding: 2px 4px 2px 0;
   font-size: 13px;
 }
@@ -503,13 +504,15 @@
   cursor: default;
 }
 
-/* Tick box: shows on hover, and on every row once something is ticked. */
+/* Tick box, on the icon's corner: shows on hover, and on every row once something is ticked. */
 .sandbox-app-check {
-  flex-shrink: 0;
-  align-self: center;
+  position: absolute;
+  top: 13px;
+  left: 15px;
+  z-index: 1;
   width: 14px;
   height: 14px;
-  margin: 0 0 0 10px;
+  margin: 0;
   accent-color: var(--accent);
   cursor: pointer;
   opacity: 0;
@@ -581,6 +584,21 @@
   font-size: 10px;
   font-weight: 500;
   vertical-align: middle;
+}
+
+.sandbox-app-tag.is-vm {
+  color: var(--blue);
+  border-color: color-mix(in srgb, var(--blue) 45%, var(--border));
+}
+
+.sandbox-app-tag.is-shared {
+  color: var(--purple);
+  border-color: color-mix(in srgb, var(--purple) 45%, var(--border));
+}
+
+.sandbox-apps-open-tab {
+  margin-left: auto;
+  font-weight: 500;
 }
 
 .sandbox-app-tag.is-warning {

@@ -62,9 +62,24 @@ export interface EngineBarActions {
   recover?: EngineAction;
 }
 
+/** What the VM's containers use now against their budget. */
+export interface EngineUse {
+  memory_mb: number;
+  cpu_percent: number;
+  budget_mb: number;
+  cores: number;
+  enforced_by?: "os" | "watchdog";
+}
+
+const HOLDER: Record<EngineBarOverview["os"], string> = { windows: "Windows", macos: "macOS", linux: "Linux" };
+const gb = (mb: number) => String(Math.round((mb / 1024) * 10) / 10);
+
 export interface EngineBarProps {
   overview: EngineBarOverview | null;
   actions: EngineBarActions;
+  use?: EngineUse | null;
+  /** Opens the budgets dialog: shows 'Limits…'. */
+  onLimits?: () => void;
   /** From SandboxPageProps: call on opening a confirm, call the result on close. */
   captureFocus?: () => () => void;
   /** sandbox_check / sandbox_check_result (S8.34): shows 'Check this PC'. */
@@ -148,7 +163,7 @@ export function ConfirmBox({ title, confirmLabel, children, onConfirm, onCancel 
 
 type Pending = "stop" | "remove" | "migrate" | null;
 
-export function EngineBar({ overview, actions, captureFocus, checks, wsl }: EngineBarProps) {
+export function EngineBar({ overview, actions, use, onLimits, captureFocus, checks, wsl }: EngineBarProps) {
   const [confirm, setConfirm] = useState<Pending>(null);
   const [checking, setChecking] = useState(false);
   const [restore, setRestore] = useState<null | (() => void)>(null);
@@ -191,36 +206,62 @@ export function EngineBar({ overview, actions, captureFocus, checks, wsl }: Engi
     .join(" · ");
   const upgrade = !linux && vm?.upgrade && vm.upgrade.state !== "done" ? vm.upgrade : null;
   const running = vm?.running ?? [];
+  const live = use && (linux || vm?.state === "running") ? use : null;
+  const full = live?.budget_mb ? Math.min(1, live.memory_mb / live.budget_mb) : 0;
 
   return (
     <section className={styles.bar} aria-label="Sandbox engine" data-os={os}>
       <div className={styles.line}>
+        <span className={styles.dot} data-state={linux ? "running" : vm?.state ?? "stopped"} aria-hidden="true" />
         <span className={styles.title}>{linux ? "Sandboxes · native walls" : "Sandbox VM"}</span>
         {!linux && vm && <span data-testid="vm-state">{vmStateText(vm)}</span>}
         {!linux && !vm && <span data-testid="vm-state">not set up</span>}
-        {sizes && (
+        {live && (
+          <span className={styles.use} data-testid="engine-use">
+            <span>Memory <b>{gb(live.memory_mb)}</b> of {gb(live.budget_mb)} GB</span>
+            <meter className={`sandbox-tab__meter${full >= 0.9 ? " is-high" : full >= 0.8 ? " is-warn" : ""}`} min={0} max={1} value={full}
+              aria-label="Memory budget" />
+            <span>CPU <b>{Math.round(live.cpu_percent)}%</b> of {live.cores} cores</span>
+            <span className={live.enforced_by === "watchdog" ? styles.heldByDucky : styles.held}>
+              held by {live.enforced_by === "watchdog" ? "Ducky" : HOLDER[os]}
+            </span>
+          </span>
+        )}
+        {sizes && !live && (
           <span data-testid="vm-sizes">
             {sizes}
             {lastKnown ? " (last known)" : ""}
           </span>
         )}
-        {totals && <span data-testid="sandbox-total">sandboxes {formatSize(totals.sandboxes_mb)}</span>}
-        {checks && (
-          <button
-            type="button"
-            onClick={() => {
-              setRestore(() => captureFocus?.() ?? null);
-              setChecking(true);
-            }}
-          >
-            Check this PC
-          </button>
-        )}
+        {totals && !live && <span data-testid="sandbox-total">sandboxes {formatSize(totals.sandboxes_mb)}</span>}
+        <span className={styles.buttons}>
+          {onLimits && (
+            <button type="button" className={styles.ghost} onClick={onLimits}>
+              Limits…
+            </button>
+          )}
+          {checks && (
+            <button
+              type="button"
+              className={styles.ghost}
+              onClick={() => {
+                setRestore(() => captureFocus?.() ?? null);
+                setChecking(true);
+              }}
+            >
+              Check this PC
+            </button>
+          )}
         {!linux && vm && (
-          <span className={styles.buttons}>
+          <>
+            {vm.state !== "setting_up" && vm.state !== "stopping" && actions.removeVm && (
+              <button type="button" className={styles.ghost} disabled={busy} onClick={() => open("remove")}>
+                Remove the sandbox VM…
+              </button>
+            )}
             {vm.state === "stopped" && actions.start && (
               <button type="button" disabled={busy} onClick={() => run(actions.start)}>
-                Start
+                {busy ? "Starting…" : "Start"}
               </button>
             )}
             {(vm.state === "running" || vm.state === "starting") && actions.stop && (
@@ -233,13 +274,9 @@ export function EngineBar({ overview, actions, captureFocus, checks, wsl }: Engi
                 Turn on WSL
               </button>
             )}
-            {vm.state !== "setting_up" && vm.state !== "stopping" && actions.removeVm && (
-              <button type="button" disabled={busy} onClick={() => open("remove")}>
-                Remove the sandbox VM…
-              </button>
-            )}
-          </span>
+          </>
         )}
+        </span>
       </div>
 
       {!linux && vm?.state === "setting_up" && vm.setup_percent != null && (

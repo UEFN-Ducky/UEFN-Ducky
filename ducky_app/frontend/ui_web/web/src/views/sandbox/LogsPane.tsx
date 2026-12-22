@@ -2,6 +2,7 @@
 // Loads the end on show, then asks for what is new once a second while the row
 // runs, the pane is visible and Follow is on. Text is rendered as text, never HTML.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Icons } from "../../icons/Icons";
 import type { SandboxLogLine } from "../../types/panel";
 import styles from "./LogsPane.module.css";
 
@@ -46,6 +47,13 @@ interface ViewLine {
   key: number;
   text: string;
   stream: SandboxLogLine["stream"] | "divider";
+}
+
+/** A line that says it is a warning or an error is drawn as one, whichever stream it came on. */
+export function logTone(text: string): "warn" | "error" | undefined {
+  const head = text.slice(0, 80);
+  if (/\b(error|fatal|panic|critical)\b/i.test(head)) return "error";
+  return /\bwarn(ing)?\b/i.test(head) ? "warn" : undefined;
 }
 
 const AT_END_SLACK_PX = 4;
@@ -195,8 +203,8 @@ export default function LogsPane({ rowId, kind, running, visible = true, service
     <section className={styles.pane} aria-label="Logs">
       <div className={styles.toolbar} role="toolbar" aria-label="Log controls">
         {kind === "stack" && services && services.length > 0 && (
-          <label className={styles.control}>
-            Service
+          <label className={styles.service}>
+            <span className={styles.hidden}>Service</span>
             <select value={service ?? ""} onChange={(e) => setService(e.target.value)}>
               {services.map((s) => (
                 <option key={s} value={s}>
@@ -206,28 +214,33 @@ export default function LogsPane({ rowId, kind, running, visible = true, service
             </select>
           </label>
         )}
+        <label className={styles.find}>
+          <Icons.Search />
+          <input
+            className={styles.filter}
+            type="search"
+            placeholder="Filter lines…"
+            aria-label="Filter lines"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+          />
+        </label>
+        <span className={styles.spacer} />
         {running && (
-          <label className={styles.control}>
+          <label className={`${styles.toggle} ${styles.follow}`}>
             <input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} />
+            <i aria-hidden="true" />
             Follow
           </label>
         )}
-        <input
-          className={styles.filter}
-          type="search"
-          placeholder="Filter"
-          aria-label="Filter lines"
-          value={filter}
-          onChange={(e) => setFilter(e.target.value)}
-        />
-        <label className={styles.control}>
+        <label className={styles.toggle}>
           <input type="checkbox" checked={wrap} onChange={(e) => setWrap(e.target.checked)} />
           Wrap
         </label>
-        <button type="button" onClick={onCopy}>
-          Copy
+        <button type="button" className={styles.toggle} onClick={onCopy}>
+          <Icons.Copy /> Copy
         </button>
-        <button type="button" onClick={() => setLines([])}>
+        <button type="button" className={styles.toggle} onClick={() => setLines([])}>
           Clear
         </button>
       </div>
@@ -251,6 +264,7 @@ export default function LogsPane({ rowId, kind, running, visible = true, service
               key={l.key}
               className={l.stream === "divider" ? styles.divider : l.stream === "stderr" ? styles.stderr : undefined}
               data-stream={l.stream}
+              data-tone={l.stream === "divider" ? undefined : logTone(l.text)}
             >
               {l.text}
               {"\n"}

@@ -72,7 +72,8 @@ export interface StorageApi extends VolumesApi {
 
 const mb = (n: number) => {
   const a = Math.abs(n);
-  return a >= 1024 ? `${(a / 1024).toFixed(1)} GB` : `${Math.round(a)} MB`;
+  if (a >= 1024 * 1000) return `${(a / 1024 / 1024).toFixed(1).replace(/\.0$/, "")} TB`;
+  return a >= 1024 ? `${(a / 1024).toFixed(1).replace(/\.0$/, "")} GB` : `${Math.round(a)} MB`;
 };
 
 const KIND: Record<CleanupKind, string> = {
@@ -86,7 +87,7 @@ const KIND: Record<CleanupKind, string> = {
 function age(t: number, now: number): string {
   if (!(t > 0)) return "at an unknown time";
   const d = Math.round(Math.max(0, now - t) / 86400);
-  return d < 1 ? "today" : `${d} days ago`;
+  return d < 1 ? "today" : d === 1 ? "yesterday" : `${d} days ago`;
 }
 
 /** Bytes freed by removing these items: shared layers are not counted. */
@@ -99,6 +100,14 @@ export function recoveryStatus(v: VolumeInfo): "safe" | "unverified" | "no_backu
   if (!v.latest_backup) return "no_backup";
   return v.latest_backup.verified === true ? "safe" : "unverified";
 }
+
+/** The parts of the disk bar, in order. */
+const PARTS = [
+  { key: "active_data_mb", label: "Active data", tone: "data" },
+  { key: "image_layers_mb", label: "Image layers", tone: "layers" },
+  { key: "cache_mb", label: "Cache", tone: "cache" },
+  { key: "backups_mb", label: "Backups", tone: "backups" },
+] as const satisfies readonly { key: keyof StorageUsage; label: string; tone: string }[];
 
 const STATUS_TEXT = { safe: "Verified backup", unverified: "Backup not verified", no_backup: "No backup" } as const;
 
@@ -177,32 +186,40 @@ export function StoragePage({ api, pollMs, now = () => Date.now() / 1000 }: Prop
 
   return (
     <div className={styles.page}>
-      <section aria-label="Disk usage">
-        <h3>Disk usage</h3>
+      <section aria-label="Disk usage" className={styles.card}>
+        <div className={styles.cardHead}>
+          <h3>Disk usage</h3>
+          {usage && (
+            <span className={styles.right}>
+              {usage.vm_allocated_mb !== null && (
+                <>
+                  Linux VM disk <b>{mb(usage.vm_allocated_mb)}</b> taken on this PC ·{" "}
+                </>
+              )}
+              Free on this PC <b>{fig("host_free_mb")}</b>
+              {unknown.has("host_total_mb") || !usage.host_total_mb ? "" : ` of ${mb(usage.host_total_mb)}`}
+            </span>
+          )}
+        </div>
         {!usage ? (
           <p>Loading…</p>
         ) : (
           <>
+            <div className={styles.bar} aria-hidden="true">
+              {PARTS.filter((x) => !unknown.has(x.key) && Number(usage[x.key]) > 0).map((x) => (
+                <i key={x.key} className={styles[x.tone]} style={{ flexGrow: Number(usage[x.key]) }} />
+              ))}
+            </div>
             <dl className={styles.usage}>
-              <dt>Free on this PC</dt>
-              <dd>
-                {fig("host_free_mb")}
-                {unknown.has("host_total_mb") || !usage.host_total_mb ? "" : ` of ${mb(usage.host_total_mb)}`}
-              </dd>
-              {usage.vm_allocated_mb !== null && (
-                <>
-                  <dt>Linux VM disk</dt>
-                  <dd>{mb(usage.vm_allocated_mb)} taken on this PC</dd>
-                </>
-              )}
-              <dt>Active data</dt>
-              <dd>{fig("active_data_mb")}</dd>
-              <dt>Image layers</dt>
-              <dd>{fig("image_layers_mb")}</dd>
-              <dt>Cache</dt>
-              <dd>{fig("cache_mb")}</dd>
-              <dt>Backups</dt>
-              <dd>{fig("backups_mb")}</dd>
+              {PARTS.map((x) => (
+                <div key={x.key}>
+                  <dt>
+                    <i className={styles[x.tone]} aria-hidden="true" />
+                    {x.label}
+                  </dt>
+                  <dd>{fig(x.key)}</dd>
+                </div>
+              ))}
             </dl>
             {usage.shared_layers_mb > 0 && !unknown.has("shared_layers_mb") && (
               <p className={styles.muted}>
@@ -216,7 +233,7 @@ export function StoragePage({ api, pollMs, now = () => Date.now() / 1000 }: Prop
         )}
       </section>
 
-      <section aria-label="Cleanup">
+      <section aria-label="Cleanup" className={styles.card}>
         <h3>Cleanup</h3>
         <p className={styles.muted}>Volumes, your source files and backups are never offered here.</p>
         {preview?.stale && (
@@ -235,7 +252,8 @@ export function StoragePage({ api, pollMs, now = () => Date.now() / 1000 }: Prop
               {list.map((i) => (
                 <li key={i.id}>
                   <label>
-                    <input type="checkbox" checked={picked.has(i.id)} onChange={() => toggle(i.id)} /> {KIND[i.kind]}: {i.label}
+                    <input type="checkbox" checked={picked.has(i.id)} onChange={() => toggle(i.id)} />
+                    <span className={styles.badge}>{KIND[i.kind]}</span> {i.label}
                   </label>{" "}
                   <span className={styles.muted}>
                     {i.size_mb > 0 ? `frees ${mb(i.unique_mb)}` : "size not measured"}
@@ -253,7 +271,7 @@ export function StoragePage({ api, pollMs, now = () => Date.now() / 1000 }: Prop
             <ul className={styles.list}>
               {guarded.map((i) => (
                 <li key={i.id}>
-                  {KIND[i.kind]}: {i.label} <span className={styles.badge}>{i.protected}</span>
+                  <span className={styles.badge}>{KIND[i.kind]}</span> {i.label} <span className={styles.muted}>{i.protected}</span>
                 </li>
               ))}
             </ul>
@@ -310,7 +328,7 @@ export function StoragePage({ api, pollMs, now = () => Date.now() / 1000 }: Prop
         {msg && <p role="alert">{msg}</p>}
       </section>
 
-      <section aria-label="Before you migrate">
+      <section aria-label="Before you migrate" className={styles.card}>
         <h3>Before you migrate</h3>
         {kept.length === 0 ? (
           <p className={styles.muted}>No kept data left behind.</p>
@@ -323,7 +341,7 @@ export function StoragePage({ api, pollMs, now = () => Date.now() / 1000 }: Prop
             <ul className={styles.list}>
               {kept.map((v) => (
                 <li key={v.id}>
-                  <a href={`#volume-${v.id}`}>{v.name}</a> <span className={styles.badge}>{STATUS_TEXT[recoveryStatus(v)]}</span>
+                  <a href={`#volume-${v.id}`}>{v.name}</a> <span className={`${styles.badge} ${recoveryStatus(v) === "safe" ? styles.safe : styles.risk}`}>{STATUS_TEXT[recoveryStatus(v)]}</span>
                 </li>
               ))}
             </ul>

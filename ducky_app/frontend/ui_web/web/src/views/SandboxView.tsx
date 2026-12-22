@@ -26,6 +26,7 @@ import { confirmFromHost } from "../contexts/ConfirmModalContext";
 import { getApi } from "../hooks/usePanelApi";
 import { Icons } from "../icons/Icons";
 import { requestOpenChatTab } from "../navigation/openChatReference";
+import { sandboxLimitsInfo } from "../navigation/openSandboxTab";
 import { setVisibleInterval } from "../utils/visibleInterval";
 import type {
   SandboxApp,
@@ -67,11 +68,12 @@ import {
 import { ActivityApiError, type ActivityApi, type ActivityJob, type RecoveryApi } from "./sandbox/ActivityPane";
 import type { BuildRecord, BuildsApi, BuildsPageProps } from "./sandbox/BuildsPage";
 import type { CheckApi } from "./sandbox/CheckDialog";
+import type { SandboxTotals } from "./sandbox/EngineBar";
 import type { ActionResult, ApplyResult, ApplyStage, ComposeApi, ComposePreview, ComposeProjectProps, ServiceState } from "./sandbox/ComposeProject";
 import type { SandboxRules } from "./sandbox/DetailsPane";
 import { IMAGE_REMOVE_COMMAND, VM_START_COMMAND, type SandboxImageRow } from "./sandbox/ImagesPage";
 import type { InspectApi } from "./sandbox/InspectPane";
-import type { SetBudget } from "./sandbox/LimitsPopover";
+import type { SetBudget, SetLimits } from "./sandbox/LimitsPopover";
 import type { LogsReply, LogsRequest, LogsRowKind } from "./sandbox/LogsPane";
 import { NETWORK_COMMANDS, type NetworkRow } from "./sandbox/NetworksPage";
 import { NO_PROJECT_CHAT, PROJECT_COMMANDS, type ProjectListProps, type ProjectRow, type ProjectSetup, type ProjectState } from "./sandbox/ProjectList";
@@ -104,17 +106,25 @@ const DETAIL_TABS = [
 export type SandboxDetailTab = (typeof DETAIL_TABS)[number]["id"];
 
 const KIND_ICON: Record<SandboxRowKind, keyof typeof Icons> = {
-  sandbox: "Box",
+  sandbox: "Shield",
   container: "Box",
-  stack: "Grid",
+  stack: "Layers",
   network: "Share",
   volume: "Archive",
-  image: "Image",
-  cluster: "Share",
-  app: "Globe",
+  image: "Layers",
+  cluster: "Helm",
+  app: "Box",
   terminal: "Terminal",
   service: "Box",
 };
+/** Kinds with a page of their own (Images, Volumes, Networks): the Sandboxes list leaves them out. */
+const OWN_PAGE = new Set<SandboxRowKind>(["image", "volume", "network"]);
+/** A stack leads its sandbox, then what runs beside it. */
+const KIND_ORDER: readonly SandboxRowKind[] = ["stack", "cluster", "container", "service", "app", "terminal"];
+/** Pages that stand in the header's switch; the rest are under its More. */
+const PAGES_IN_SWITCH = 2;
+const SORTS = ["name", "memory", "cpu"] as const;
+type Sort = (typeof SORTS)[number];
 /** What each kind can do; a button a kind doesn't have is left out. A service is a container. */
 const LIFECYCLE = new Set<SandboxRowKind>(["app", "container", "service", "stack", "cluster"]);
 const REMOVABLE = new Set<SandboxRowKind>(["container", "service", "stack", "cluster", "volume", "image"]);
@@ -170,7 +180,10 @@ class CallError extends Error {
 }
 
 const isRunning = (r: SandboxRow) => r.state === "running" || r.state === "starting";
-const fmtMb = (mb: number) => (mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${Math.round(mb)} MB`);
+const fmtMb = (mb: number) => (mb >= 1024 ? `${(mb / 1024).toFixed(1).replace(/\.0$/, "")} GB` : `${Math.round(mb)} MB`);
+/** Use against a cap, in few words: "471 MB of 512", "96 MB of 4 GB", "1.3 GB of 4 GB". */
+const fmtOf = (mb: number, cap: number) =>
+  `${fmtMb(mb)} of ${cap >= 2048 || mb >= 1024 ? fmtMb(cap) : Math.round(cap).toLocaleString("en-US")}`;
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const selectionKey = (s: Selection) => (s ? (s.kind === "row" ? `row:${s.id}` : s.key) : "");
 
@@ -271,7 +284,7 @@ export function fromWire(wire: readonly SandboxRow[]): SandboxRow[] {
     const row: NetMemberRow = { ...r, kind: "container", image: d.image || undefined, ports, health: d.health ?? undefined };
     if (d.project) {
       const id = `${STACK_ID}${r.conv_id ?? ""}/${d.project}`;
-      const stack = stacks.get(id) ?? { ...r, id, kind: "stack", name: d.project, project: d.project, image: undefined, ports: [], meter: undefined };
+      const stack = stacks.get(id) ?? { ...r, id, kind: "stack", name: d.project, project: d.project, image: undefined, ports: [], meter: undefined, limits: undefined };
       stack.ports = [...new Set([...(stack.ports ?? []), ...ports])].sort((a, b) => a - b);
       if (r.state === "running") stack.state = "running";
       stacks.set(id, stack);
@@ -324,7 +337,8 @@ export function groupSandboxRows(rows: readonly SandboxRow[]): SandboxGroup[] {
       const members = (r as NetMemberRow).members;
       // A network several sandboxes share is a tag on each of them.
       if (members && !r.conv_id) for (const c of new Set(members.map((m) => m.conv_id))) get(c).shared.push(r.name);
-      else g.shared.push(r.name);
+      // A stack's own network is nobody else's: no tag.
+      else if (!members) g.shared.push(r.name);
     }
     else {
       const parent = r.parent_id ? byId.get(r.parent_id) : undefined;
@@ -335,18 +349,68 @@ export function groupSandboxRows(rows: readonly SandboxRow[]): SandboxGroup[] {
   return [...groups.values()];
 }
 
-function rowLine(r: SandboxRow, app?: SandboxApp): string {
-  const parts: string[] = [r.state];
+/** The row's second line: "stack · 3 services · running · :8080". */
+function rowLine(r: SandboxRow, app?: SandboxApp, services = 0): string {
+  const parts: string[] = r.kind === "container" || r.kind === "service" ? [] : [r.kind];
+  if (services) parts.push(plural(services, "service"));
+  parts.push(r.state);
   const port = r.ports?.[0] ?? app?.ports[0];
   if (isRunning(r) && port) parts.push(`:${port}`);
-  if (isRunning(r) && r.meter) parts.push(fmtMb(r.meter.memory_mb));
   if (r.stale) parts.push("not live");
   return parts.join(" · ");
 }
 
-function WallsBadge({ wall }: { wall: SandboxWall }) {
-  const label = wall === "native" ? "Walled" : wall === "linux_vm" ? "Walled · Linux VM" : "Not walled";
-  return <span className={`sandbox-tab__walls is-${wall}`}>{label}</span>;
+interface Use {
+  memory_mb: number;
+  cpu_percent: number;
+}
+/** What a row uses now: its own meter, else its services' together; null = not measured. */
+function useOf(r: SandboxRow, services: readonly SandboxRow[] = []): Use | null {
+  if (r.meter && !r.stale) return r.meter;
+  const live = services.filter((s) => s.meter && !s.stale).map((s) => s.meter!);
+  if (!live.length) return null;
+  return { memory_mb: live.reduce((n, m) => n + m.memory_mb, 0), cpu_percent: live.reduce((n, m) => n + m.cpu_percent, 0) };
+}
+const sumOf = (uses: (Use | null)[]): Use =>
+  uses.reduce<Use>((a, u) => ({ memory_mb: a.memory_mb + (u?.memory_mb ?? 0), cpu_percent: a.cpu_percent + (u?.cpu_percent ?? 0) }), { memory_mb: 0, cpu_percent: 0 });
+
+function sortRows(rows: readonly SandboxRow[], by: Sort, use: (r: SandboxRow) => Use | null): SandboxRow[] {
+  const rank = (r: SandboxRow) => (KIND_ORDER.indexOf(r.kind) + KIND_ORDER.length + 1) % (KIND_ORDER.length + 1);
+  return rows.slice().sort((a, b) => {
+    if (by === "name") return rank(a) - rank(b) || Number(isRunning(b)) - Number(isRunning(a));
+    const key = by === "memory" ? "memory_mb" : "cpu_percent";
+    return (use(b)?.[key] ?? -1) - (use(a)?.[key] ?? -1);
+  });
+}
+
+/** The rows the Sandboxes list shows of a sandbox. */
+const listed = (g: SandboxGroup) => g.rows.filter((r) => !OWN_PAGE.has(r.kind));
+
+/** A row's use against its cap with a thin bar: "CPU 6% · 471 MB of 512". A stack has no cap of
+ *  its own: its bar is against its services' caps together. */
+function RowUse({ row, use, services }: { row: SandboxRow; use: Use | null; services: readonly SandboxRow[] }) {
+  if (!use) return <span className="sandbox-tab__use">—</span>;
+  const own = row.limits?.memory_mb;
+  const cap = own ?? services.reduce((n, s) => n + (s.limits?.memory_mb ?? 0), 0);
+  const full = cap ? Math.min(1, use.memory_mb / cap) : 0;
+  return (
+    <span className="sandbox-tab__use">
+      <span>{`CPU ${Math.round(use.cpu_percent)}% · ${own ? fmtOf(use.memory_mb, own) : fmtMb(use.memory_mb)}`}</span>
+      <meter className={`sandbox-tab__meter${full >= 0.9 ? " is-high" : full >= 0.8 ? " is-warn" : ""}`} min={0} max={1} value={full}
+        aria-label={`Memory of ${row.name}`} />
+    </span>
+  );
+}
+
+const WALL_LABEL: Record<SandboxWall, string> = { native: "Walled", linux_vm: "Walled · Linux VM", none: "Not walled" };
+
+/** The walls chip; pressing it opens the sandbox's details (what its walls allow). */
+function WallsBadge({ wall, title, onOpen }: { wall?: SandboxWall; title: string; onOpen: () => void }) {
+  return (
+    <button type="button" className={`sandbox-tab__walls is-${wall ?? "none"}`} title="Details" aria-label={`Details for ${title}`} onClick={onOpen}>
+      <Icons.Shield /> {wall ? WALL_LABEL[wall] ?? "Not walled" : "Details"}
+    </button>
+  );
 }
 
 function KindIcon({ kind }: { kind: SandboxRowKind }) {
@@ -357,6 +421,12 @@ function KindIcon({ kind }: { kind: SandboxRowKind }) {
       <Icon />
     </span>
   );
+}
+
+const TAB_ICON: Record<SandboxDetailTab, keyof typeof Icons> = { logs: "List", terminal: "Terminal", stats: "Chart", details: "Shield" };
+function TabIcon({ id }: { id: SandboxDetailTab }) {
+  const Icon = Icons[TAB_ICON[id]];
+  return <Icon />;
 }
 
 function DefaultDetail({ target, tab }: { target: SandboxTarget; tab: SandboxDetailTab }) {
@@ -673,6 +743,7 @@ export function withMeters(rows: readonly SandboxRow[], now: MetricsNow | null):
 const panelPods: PodsFetch = async (rowId) => (await unwrap<{ pods: PodFigure[] }>(panelCall("sandbox_pods", rowId))).pods;
 const panelRules = (convId: string) => unwrap<SandboxRules>(panelCall("sandbox_rules", convId));
 const panelSetBudget: SetBudget = (patch) => panelCall("sandbox_set_budget", patch);
+const panelSetLimits: SetLimits = (rowId, limits, force = false) => panelCall("sandbox_set_limits", rowId, limits, force);
 
 const activityError = (r: Refused) => new ActivityApiError(r.code === "disconnected" ? "offline" : r.code === "not_found" ? "not_found" : "failed", r.error ?? "Failed");
 async function activityUnwrap<T>(p: Promise<unknown>): Promise<T> {
@@ -781,6 +852,8 @@ const projectState = (r: SandboxRow): ProjectState =>
 /** The saved rows in each page's own row shape. */
 export function rowsForPage(page: SandboxPageId, all: readonly SandboxRow[]): SandboxContractRow[] {
   const byId = new Map(all.map((r) => [r.id, r]));
+  // A chat is shown by its name, never its id.
+  const chats = new Map(all.filter((r) => r.kind === "sandbox" && r.conv_id).map((r) => [r.conv_id!, r.name]));
   switch (page) {
     case "images":
       // `sandbox_rows` sends an image's size and build time in its `detail` (podman's own answer), never a meter.
@@ -789,6 +862,8 @@ export function rowsForPage(page: SandboxPageId, all: readonly SandboxRow[]): Sa
         return {
           id: r.id, name: r.name, size_mb: typeof d.size_mb === "number" && d.size_mb > 0 ? d.size_mb : null,
           created: typeof d.created === "number" && d.created > 0 ? d.created : 0, conv_id: r.conv_id, stale: r.stale, updated: r.updated,
+          chat_title: chats.get(r.conv_id ?? ""),
+          in_use_by: all.filter((c) => c.kind === "container" && c.image === r.name).map((c) => (c.project ? `${c.project} › ${c.name}` : c.name)),
         };
       });
     case "stacks":
@@ -799,6 +874,7 @@ export function rowsForPage(page: SandboxPageId, all: readonly SandboxRow[]): Sa
           name: r.name,
           kind: r.kind === "stack" ? "compose" : "image",
           ownerChatId: r.conv_id,
+          ownerChat: chats.get(r.conv_id ?? ""),
           state: projectState(r),
           health: (r as NetMemberRow).health,
           image: r.kind === "stack" ? undefined : r.image,
@@ -823,7 +899,7 @@ export function rowsForPage(page: SandboxPageId, all: readonly SandboxRow[]): Sa
           name: r.name,
           kind: r.conv_id && !r.name.startsWith("ducky-net-") ? "project" : "shared",
           participants: members.length ? projects.map((project) => ({ project, joined: true })) : r.project ? [{ project: r.project, joined: true }] : [],
-          sandboxes: [...new Set(members.map((m) => m.conv_id).filter(Boolean))],
+          sandboxes: [...new Set(members.map((m) => m.conv_id).filter(Boolean))].map((id) => chats.get(id) ?? id),
           services: members.map((m) => ({
             id: m.id, project: m.project || m.container, name: m.name, aliases: m.aliases, containerPort: m.containerPorts[0] ?? null, hostPort: m.ports[0] ?? null,
             owner: m.running ? m.container : null, state: m.running ? "reachable" : "last_known",
@@ -839,13 +915,17 @@ export function rowsForPage(page: SandboxPageId, all: readonly SandboxRow[]): Sa
   }
 }
 
+/** The backend's word for a running engine is "ready" (`inventory::engine_word`): asking for "running"
+ *  alone offered Start on an engine that runs. */
+const engineUp = (engine: SandboxOverview["engine"]) => engine === "ready" || engine === "running";
+
 /** The commands each page offers; the transport maps them to the backend. */
 function commandsFor(page: SandboxPageId, overview: SandboxOverview | null): SandboxCommand[] {
   switch (page) {
     case "images":
       return [
         { id: IMAGE_REMOVE_COMMAND, label: "Delete", destructive: true, needsSelection: true },
-        ...(overview && overview.engine !== "running" ? [{ id: VM_START_COMMAND, label: "Start the engine" }] : []),
+        ...(overview && !engineUp(overview.engine) ? [{ id: VM_START_COMMAND, label: "Start the engine" }] : []),
       ];
     case "networks":
       return Object.values(NETWORK_COMMANDS).map((id) => ({ id, label: id.replace(/_/g, " ") }));
@@ -934,9 +1014,11 @@ interface PageHostProps {
   narrow: boolean;
   /** Rises when the shell's saved rows change or it reconnects: the page lists again. */
   revision: number;
+  /** The header's search: only rows whose name has it. */
+  query: string;
 }
 
-function PageHost({ mount, transport, overview, narrow, revision }: PageHostProps) {
+function PageHost({ mount, transport, overview, narrow, revision, query }: PageHostProps) {
   const [Page, setPage] = useState<ComponentType<SandboxPageContext> | null>(null);
   const [loadError, setLoadError] = useState("");
   const [rows, setRows] = useState<readonly SandboxContractRow[]>([]);
@@ -999,10 +1081,11 @@ function PageHost({ mount, transport, overview, narrow, revision }: PageHostProp
     );
   }
   if (!Page) return <p className="sandbox-tab__muted" role="status">Loading {mount.title}…</p>;
+  const found = query ? rows.filter((r) => String((r as { name?: string }).name ?? "").toLowerCase().includes(query)) : rows;
   return (
     <div className={pageClass(mount.id)}>
       <PageBoundary name={mount.title}>
-        <Page id={mount.id} rows={rows} load={load} error={error} rowState={rowState} onSelect={onSelect}
+        <Page id={mount.id} rows={found} load={load} error={error} rowState={rowState} onSelect={onSelect}
           commands={commandsFor(mount.id, overview)} runCommand={runCommand} narrow={narrow}
           captureFocus={captureFocusReturn} transport={transport} />
       </PageBoundary>
@@ -1020,6 +1103,7 @@ const StatsPane = lazy(() => import("./sandbox/StatsPane"));
 const EngineBar = lazy(() => import("./sandbox/EngineBar"));
 const ActivityPane = lazy(() => import("./sandbox/ActivityPane"));
 const LimitsPopover = lazy(() => import("./sandbox/LimitsPopover").then((m) => ({ default: m.LimitsPopover })));
+const RowLimitsButton = lazy(() => import("./sandbox/LimitsPopover").then((m) => ({ default: m.RowLimitsButton })));
 
 // Ducky's own containers are `service` rows: without it the menu offered Logs the pane refused.
 const LOG_KINDS = new Set<SandboxRowKind>(["app", "container", "service", "stack"]);
@@ -1191,7 +1275,6 @@ function buildPageMounts(env: ShellEnv): SandboxPageMount[] {
     };
   }
   function BudgetsPage() {
-    const [limitsOpen, setLimitsOpen] = useState(false);
     const [now, setNow] = useState<MetricsNow | null>(null);
     const ov = env.overview();
     useEffect(() => {
@@ -1207,13 +1290,7 @@ function buildPageMounts(env: ShellEnv): SandboxPageMount[] {
     }, []);
     return (
       <Suspense fallback={<p className="sandbox-tab__muted" role="status">Loading…</p>}>
-        <button type="button" className="sandbox-tab__back" aria-expanded={limitsOpen} disabled={!ov}
-          onClick={() => setLimitsOpen((o) => !o)}>Limits</button>
-        {limitsOpen && ov ? (
-          <LimitsPopover info={{ os: ov.os, budgets: ov.budgets, idle_stop_minutes: 0 }} setBudget={panelSetBudget}
-            onClose={() => setLimitsOpen(false)} />
-        ) : null}
-        <StatsPane rows={withMeters(env.rows().filter((r) => r.kind !== "sandbox"), now)} os={ov?.os} metrics={panelMetrics} pods={panelPods}
+        <StatsPane rows={withMeters(env.rows().filter((r) => LIFECYCLE.has(r.kind)), now)} os={ov?.os} metrics={panelMetrics} pods={panelPods}
           vmMemoryMb={now?.vm?.memory_mb ?? null} pcFreeMb={now?.pc?.free_mb ?? null} onSelect={(id) => env.open(id, "stats")} />
       </Suspense>
     );
@@ -1367,7 +1444,13 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
   const [ticked, setTicked] = useState<ReadonlySet<string>>(new Set());
-  const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
+  /** Stacks whose services are folded away; a stack shows them until then. */
+  const [folded, setFolded] = useState<ReadonlySet<string>>(new Set());
+  const [sort, setSort] = useState<Sort>("name");
+  /** What runs uses now (`sandbox_metrics`), asked with each poll. */
+  const [now, setNow] = useState<MetricsNow | null>(null);
+  const [morePages, setMorePages] = useState(false);
+  const [limits, setLimits] = useState<ReturnType<typeof sandboxLimitsInfo> | null>(null);
   const [shownCount, setShownCount] = useState<Readonly<Record<string, number>>>({});
   const [selection, setSelection] = useState<Selection>(remembered.selection);
   const [tab, setTab] = useState<SandboxDetailTab>(remembered.tab);
@@ -1387,6 +1470,8 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
   const seq = useRef(0);
   const mounted = useRef(true);
   const rootRef = useRef<HTMLDivElement>(null);
+  /** The list's own scroller: the header and the engine bar stay put. */
+  const listRef = useRef<HTMLDivElement>(null);
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   /** Where to go back to when the pane closes: the opener, its row, and the list's scroll. */
   const returnTo = useRef<{ el: Element | null; rowId?: string; scroll: number } | null>(null);
@@ -1421,6 +1506,11 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
   const load = useCallback(async () => {
     const n = ++seq.current;
     const api = getApi();
+    // Beside the rows, never before them: a slow meter doesn't hold up the list.
+    void panelCall<MetricsNow & { ok?: boolean }>("sandbox_metrics", [], 0, "").then(
+      (m) => void (mounted.current && m && m.ok !== false && setNow(m)),
+      () => undefined,
+    );
     try {
       if (!api?.sandbox_rows) throw new CallError({ error: "This Ducky can't list sandboxes yet.", fix: "Update Ducky." });
       const [ov, got, appList] = await Promise.all([
@@ -1500,7 +1590,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
     [load],
   );
 
-  const groups = useMemo(() => groupSandboxRows(rows ?? []), [rows]);
+  const groups = useMemo(() => groupSandboxRows(withMeters(rows ?? [], now)), [rows, now]);
   const allRows = useMemo(() => groups.flatMap((g) => [...g.rows, ...[...g.services.values()].flat()]), [groups]);
   const appOf = (r: SandboxRow) => apps.find((a) => a.conv_id === r.conv_id && a.name === r.name);
   // An older backend's overview had no `supports`: no list means no action, never a crash.
@@ -1518,7 +1608,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
     if (hit?.kind === "sandbox") setSelection({ kind: "group", key: `g:${hit.conv_id ?? ""}` });
     else {
       setSelection({ kind: "row", id: targetId });
-      if (hit?.parent_id) setOpen((s) => new Set(s).add(hit.parent_id!));
+      if (hit?.parent_id) setFolded((s) => new Set([...s].filter((id) => id !== hit.parent_id)));
     }
     if (targetPane) setTab(targetPane);
     // Only when the target changes or first loads, never on every poll.
@@ -1546,7 +1636,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
     returnTo.current = {
       el: document.activeElement,
       rowId: s?.kind === "row" ? s.id : undefined,
-      scroll: rootRef.current?.scrollTop ?? 0,
+      scroll: listRef.current?.scrollTop ?? 0,
     };
     setSelection(s);
     setTab(t);
@@ -1579,6 +1669,13 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
   const transport = useMemo(() => panelTransport(env), [env]);
   const activityApi = useMemo(() => makeActivityApi(() => generation.current, env.project), [env]);
 
+  /** The budgets dialog; the idle minutes come from the app's settings. */
+  const openLimits = async () => {
+    if (!overview) return;
+    const settings = await Promise.resolve(getApi()?.get_settings?.()).catch(() => null);
+    if (mounted.current) setLimits(sandboxLimitsInfo(overview, settings));
+  };
+
   const closePane = () => {
     if (!returnTo.current && selection?.kind === "row") returnTo.current = { el: null, rowId: selection.id, scroll: 0 };
     restorePending.current = true;
@@ -1591,7 +1688,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
     const back = returnTo.current;
     const root = rootRef.current;
     if (!back || !root) return;
-    root.scrollTop = back.scroll;
+    if (listRef.current) listRef.current.scrollTop = back.scroll;
     const el = back.el as HTMLElement | null;
     if (el?.isConnected && root.contains(el)) return el.focus();
     const row = [...root.querySelectorAll<HTMLElement>("[data-row-id]")].find((x) => x.dataset.rowId === back.rowId);
@@ -1659,17 +1756,17 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
     .map((g) => {
       const titleHit = !!q && g.title.toLowerCase().includes(q);
       const services = new Map<string, SandboxRow[]>();
-      const visible = g.rows.filter((r) => {
+      const visible = sortRows(listed(g), sort, (r) => useOf(r, g.services.get(r.id))).filter((r) => {
         const own = stateOk(r) && (!q || titleHit || textHit(r));
         // A stack stays when one of its services matches; it then opens to show it.
         const svc = (g.services.get(r.id) ?? []).filter((s) => !narrowing || (stateOk(s) && (!q || titleHit || textHit(s) || textHit(r))));
         services.set(r.id, svc);
         return own || (narrowing && svc.length > 0);
       });
-      return { g, visible, services, keep: visible.length > 0 || (filter === "all" && (!q || titleHit)) };
+      return { g, visible, services, keep: visible.length > 0 || (filter === "all" && !!(g.convId || g.sandbox) && (!q || titleHit)) };
     })
     .filter((x) => x.keep);
-  const topRows = groups.flatMap((g) => g.rows);
+  const topRows = groups.flatMap(listed);
   const runningCount = topRows.filter(isRunning).length;
   const counts: Record<Filter, number> = { all: topRows.length, running: runningCount, stopped: topRows.length - runningCount };
   // Only what is on screen: a filter never hides a sandbox a bulk clear would take.
@@ -1682,8 +1779,8 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
       else next.add(key);
       return next;
     });
-  const toggleOpen = (id: string) =>
-    setOpen((s) => {
+  const toggleFolded = (id: string) =>
+    setFolded((s) => {
       const next = new Set(s);
       if (next.has(id)) next.delete(id);
       else next.add(id);
@@ -1712,9 +1809,10 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
   const renderRow = (r: SandboxRow, services: readonly SandboxRow[], nested = false): ReactNode => {
     const app = r.kind === "app" ? appOf(r) : undefined;
     const port = isRunning(r) ? r.ports?.[0] ?? app?.ports[0] : undefined;
-    const expanded = open.has(r.id) || (narrowing && services.length > 0);
+    const expanded = !folded.has(r.id) || (narrowing && services.length > 0);
     const selected = selection?.kind === "row" && selection.id === r.id;
     const off = busy === r.id || busy === "bulk";
+    const use = isRunning(r) ? useOf(r, services) : null;
     const secondary: RowAction[] = [];
     if (port) secondary.push({ label: `Open ${r.name}`, title: `Open localhost:${port}`, icon: <Icons.Globe />, run: () => openRow(port) });
     if (HAS_LOGS.has(r.kind)) secondary.push({ label: `Logs for ${r.name}`, title: "Logs", icon: <Icons.List />, run: () => pick({ kind: "row", id: r.id }, "logs") });
@@ -1728,18 +1826,30 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
         <div className="sandbox-tab__row-line">
           {r.kind === "stack" ? (
             <button type="button" className="icon-btn sandbox-tab__disclose" aria-expanded={expanded}
-              aria-label={`${expanded ? "Hide" : "Show"} services of ${r.name}`} onClick={() => toggleOpen(r.id)}>
+              aria-label={`${expanded ? "Hide" : "Show"} services of ${r.name}`} onClick={() => toggleFolded(r.id)}>
               {expanded ? <Icons.ChevronDown /> : <Icons.ChevronRight />}
             </button>
           ) : null}
           <button type="button" className="sandbox-tab__row-main" data-row-id={r.id}
             onClick={() => pick({ kind: "row", id: r.id }, "details")}>
-            <KindIcon kind={r.kind} />
+            {nested ? <span className="sandbox-tab__dot" title={r.state} /> : <KindIcon kind={r.kind} />}
             <span className="sandbox-tab__text">
               <span className="sandbox-tab__name">{r.name}</span>
-              <span className="sandbox-tab__sub">{rowLine(r, app)}</span>
+              <span className="sandbox-tab__sub">{nested && isRunning(r) ? (port ? `:${port}` : "") : rowLine(r, app, services.length)}</span>
             </span>
+            {isRunning(r) ? <RowUse row={r} use={use} services={services} /> : null}
           </button>
+          {isRunning(r) && LIFECYCLE.has(r.kind) ? (
+            <Suspense fallback={null}>
+              {r.kind === "stack" ? (
+                <button type="button" className="sandbox-tab__limits" aria-label={`Limits for ${r.name}`} disabled={!overview}
+                  onClick={() => void openLimits()}>Limits</button>
+              ) : (
+                <RowLimitsButton row={r} setLimits={panelSetLimits} className="sandbox-tab__limits"
+                  title={nested && r.project ? `${r.project} › ${r.name}` : r.name} />
+              )}
+            </Suspense>
+          ) : null}
           <span className="sandbox-tab__actions">
             {LIFECYCLE.has(r.kind) && isRunning(r) && (r.kind === "app" || supports("stop")) ? (
               <button type="button" className="icon-btn" title="Stop" aria-label={`Stop ${r.name}`} disabled={off}
@@ -1769,6 +1879,20 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
 
   const failure = actionFailure ?? loadFailure;
   const paneName = target ? (target.kind === "row" ? target.row.name : target.group.title) : "";
+  const paneRow = target?.kind === "row" ? target.row : undefined;
+  const paneServices = paneRow ? groups.flatMap((g) => g.services.get(paneRow.id) ?? []) : [];
+  const paneStack = paneRow?.parent_id ? allRows.find((r) => r.id === paneRow.parent_id && r.kind === "stack") : undefined;
+  const paneApp = paneRow?.kind === "app" ? appOf(paneRow) : undefined;
+  const panePort = paneRow && isRunning(paneRow) ? paneRow.ports?.[0] ?? paneApp?.ports[0] : undefined;
+  const paneUse = paneRow ? (isRunning(paneRow) ? useOf(paneRow, paneServices) : null) : sumOf((target?.kind === "group" ? target.group.rows : []).map((r) => useOf(r, target?.kind === "group" ? target.group.services.get(r.id) : [])));
+  const paneFacts = [
+    panePort ? `:${panePort}` : "",
+    paneServices.length ? plural(paneServices.length, "service") : "",
+    target?.kind === "group" ? plural(listed(target.group).length, "app") : "",
+    paneUse?.memory_mb ? fmtMb(paneUse.memory_mb) : "",
+    paneUse?.memory_mb ? `${Math.round(paneUse.cpu_percent)}% CPU` : "",
+  ].filter(Boolean).join(" · ");
+  const paneBusy = !!paneRow && (busy === paneRow.id || busy === "bulk");
   const pane = selection && paneHome === page ? (
     <section className="sandbox-tab__pane" aria-label={target ? `Details for ${paneName}` : "Missing item"}
       onKeyDown={(e) => {
@@ -1783,24 +1907,48 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
             <Icons.ChevronLeft /> Back to the list
           </button>
         ) : null}
-        {target ? (
+        {target ? (<>
+          <KindIcon kind={paneRow?.kind ?? "sandbox"} />
+          <h3 className="sandbox-tab__pane-title">
+            {paneStack ? <>{paneStack.name} <span className="sandbox-tab__crumb">›</span> </> : null}{paneName}
+          </h3>
+          {paneRow ? <span className={`sandbox-tab__chip${isRunning(paneRow) ? " is-running" : paneRow.state === "failed" ? " is-failed" : ""}`}>{paneRow.state}</span> : null}
+          <span className="sandbox-tab__pane-facts">{paneFacts}</span>
+        </>) : null}
+        <span className="sandbox-tab__pane-actions">
+          {panePort ? (
+            <button type="button" className="sandbox-tab__btn" onClick={() => openRow(panePort)}><Icons.Globe /> Open</button>
+          ) : null}
+          {paneRow && LIFECYCLE.has(paneRow.kind) && isRunning(paneRow) && (paneRow.kind === "app" || supports("stop")) ? (
+            <button type="button" className="sandbox-tab__btn" disabled={paneBusy} onClick={() => void stopRow(paneRow)}><Icons.Stop /> Stop</button>
+          ) : null}
+          {paneRow && LIFECYCLE.has(paneRow.kind) && !isRunning(paneRow) && (paneRow.kind === "app" || supports("start")) ? (
+            <button type="button" className="sandbox-tab__btn" disabled={paneBusy} onClick={() => void startRow(paneRow)}>
+              <Icons.Play /> {paneRow.kind === "app" ? "Run" : "Start"}
+            </button>
+          ) : null}
+          {paneRow && REMOVABLE.has(paneRow.kind) && !paneStack && supports("delete") ? (
+            <button type="button" className="sandbox-tab__btn is-danger" disabled={paneBusy} onClick={() => void removeRow(paneRow)}><Icons.Trash /> Remove</button>
+          ) : null}
+          {narrow ? null : (
+            <button type="button" className="icon-btn" aria-label="Close details" onClick={closePane}>
+              <Icons.Close />
+            </button>
+          )}
+        </span>
+      </div>
+      {target ? (
           <div role="tablist" aria-label="Detail views" className="sandbox-tab__pane-tabs">
             {DETAIL_TABS.map((t, i) => (
               <button key={t.id} ref={(el) => void (tabRefs.current[i] = el)} type="button" role="tab"
                 id={`sandbox-tab-${t.id}`} aria-selected={tab === t.id} aria-controls="sandbox-tab-panel"
                 tabIndex={tab === t.id ? 0 : -1} className={`sandbox-tab__pane-tab${tab === t.id ? " is-active" : ""}`}
                 onClick={() => setTab(t.id)} onKeyDown={(e) => onTabKey(e, i)}>
-                {t.label}
+                <TabIcon id={t.id} /> {t.label}
               </button>
             ))}
           </div>
-        ) : null}
-        {narrow ? null : (
-          <button type="button" className="icon-btn" aria-label="Close details" onClick={closePane}>
-            <Icons.Close />
-          </button>
-        )}
-      </div>
+      ) : null}
       {target ? (
         <div role="tabpanel" id="sandbox-tab-panel" aria-labelledby={`sandbox-tab-${tab}`} className="sandbox-tab__pane-body">
           {env.chatId() ? (
@@ -1809,7 +1957,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
           ) : null}
           {detail?.(target, tab, detailSignal.signal) ?? (
             <PaneDetail key={`${selKey}:${tab}`} target={target} tab={tab} wall={overview?.wall} tick={tick}
-              services={target.kind === "row" ? groups.flatMap((g) => g.services.get(target.row.id) ?? []) : []} />
+              services={paneServices} />
           )}
         </div>
       ) : (
@@ -1822,46 +1970,75 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
   // Narrow: the list and the pane take turns.
   const showList = !(narrow && pane);
   const onOverview = page === "overview";
-  const pageTabs: { id: PageTabId; title: string }[] = [{ id: "overview", title: "Sandboxes" }, ...mounts];
+  // Sandboxes and Images stand in the switch; every other page sits under its More.
+  const pageTabs: { id: PageTabId; title: string; count?: number }[] = [
+    { id: "overview", title: "Sandboxes", count: groups.filter((g) => g.convId).length },
+    { id: "images", title: "Images", count: (rows ?? []).filter((r) => r.kind === "image").length },
+    ...mounts.filter((m) => m.id !== "images").map((m) => ({ id: m.id, title: m.title })),
+  ];
   const mount = mounts.find((m) => m.id === page);
+  const underMore = pageTabs.slice(PAGES_IN_SWITCH).find((p) => p.id === page);
   const onPageKey = (e: KeyboardEvent, index: number) => {
     const next = rovingIndex(e.key, index, pageTabs.length);
     if (next === null) return;
     e.preventDefault();
     setPage(pageTabs[next].id);
+    setMorePages(next >= PAGES_IN_SWITCH);
+    // A page under More is drawn once its menu is open.
+    requestAnimationFrame(() => pageTabRefs.current[next]?.focus());
     pageTabRefs.current[next]?.focus();
   };
+  const pageTab = (p: (typeof pageTabs)[number], i: number) => (
+    <button key={p.id} ref={(el) => void (pageTabRefs.current[i] = el)} type="button" role="tab"
+      id={`sandbox-page-${p.id}`} aria-selected={page === p.id} aria-controls="sandbox-page-panel" aria-label={p.title}
+      tabIndex={page === p.id ? 0 : -1} className={`sandbox-tab__page-tab${page === p.id ? " is-active" : ""}`}
+      onClick={() => {
+        setPage(p.id);
+        setMorePages(false);
+      }} onKeyDown={(e) => onPageKey(e, i)}>
+      {p.title}{p.count ? <span className="sandbox-tab__count">{p.count}</span> : null}
+    </button>
+  );
+  const running = topRows.filter(isRunning);
+  const useNow = (r: SandboxRow) => useOf(r, groups.flatMap((g) => g.services.get(r.id) ?? []));
+  const total = sumOf(running.map(useNow));
+  const appsMb = sumOf(running.filter((r) => r.kind === "app").map(useNow)).memory_mb;
+  const containersNow = sumOf(running.filter((r) => r.kind !== "app" && r.kind !== "cluster").map(useNow));
+  const budget = overview?.budgets?.find((b) => b.kind === "containers");
 
   return (
     <div ref={rootRef} className={`${SANDBOX_ROOT_CLASS} sandbox-tab${narrow ? ` ${SANDBOX_ROOT_CLASS}--narrow` : ""}`}
       data-layout={layout}>
-      <PageBoundary name="The engine bar">
-        <Suspense fallback={null}>
-          <EngineBar overview={overview ? { os: overview.os, vm: containersCounted(overview) } : null} captureFocus={captureFocusReturn} checks={checkApi}
-            actions={{
-              removeVm: () => unwrap(panelCall("sandbox_vm_remove")),
-              turnOnWsl: () => unwrap(panelCall("walls_enable_wsl")),
-              recover: () => unwrap(panelCall("sandbox_recover", "adopt", generation.current)),
-            }} />
-        </Suspense>
-      </PageBoundary>
       {showList ? (
+      <div className="sandbox-tab__top">
+        <h2 className="sandbox-tab__title"><Icons.Grid /> Sandbox</h2>
         <div role="tablist" aria-label="Sandbox pages" className="sandbox-tab__pages">
-          {pageTabs.map((p, i) => (
-            <button key={p.id} ref={(el) => void (pageTabRefs.current[i] = el)} type="button" role="tab"
-              id={`sandbox-page-${p.id}`} aria-selected={page === p.id} aria-controls="sandbox-page-panel"
-              tabIndex={page === p.id ? 0 : -1} className={`sandbox-tab__page-tab${page === p.id ? " is-active" : ""}`}
-              onClick={() => setPage(p.id)} onKeyDown={(e) => onPageKey(e, i)}>
-              {p.title}
+          {pageTabs.slice(0, PAGES_IN_SWITCH).map(pageTab)}
+          <span className={`sandbox-tab__more-pages${morePages ? " is-open" : ""}`} role="presentation"
+            onBlur={(e) => void (!e.currentTarget.contains(e.relatedTarget) && setMorePages(false))}
+            onKeyDown={(e) => void (e.key === "Escape" && setMorePages(false))}>
+            <button type="button" className={`sandbox-tab__page-tab${underMore ? " is-active" : ""}`} aria-expanded={morePages}
+              aria-label={underMore ? `${underMore.title}, more pages` : "More pages"} onClick={() => setMorePages((o) => !o)}>
+              {underMore?.title ?? "More"} <Icons.ChevronDown />
             </button>
-          ))}
+            <span className="sandbox-tab__more-list" role="presentation">
+              {pageTabs.slice(PAGES_IN_SWITCH).map((p, i) => pageTab(p, i + PAGES_IN_SWITCH))}
+            </span>
+          </span>
         </div>
-      ) : null}
-      {showList && onOverview ? (
-        <div className="sandbox-tab__toolbar">
-          <input className="sandbox-tab__search" type="search" placeholder="Search sandboxes, apps or images…" value={query}
-            aria-label="Search sandboxes" onChange={(e) => setQuery(e.target.value)} />
+        {onOverview || page === "images" ? (
+          <label className="sandbox-tab__field">
+            <Icons.Search />
+            <input className="sandbox-tab__search" type="search" placeholder="Search apps, chats or images…" value={query}
+              aria-label="Search sandboxes" onChange={(e) => setQuery(e.target.value)} />
+          </label>
+        ) : null}
+        {onOverview ? (
           <div className="sandbox-tab__filters" role="group" aria-label="Filter rows">
+            <button type="button" className="sandbox-tab__filter" title="Change the order"
+              onClick={() => setSort((s) => SORTS[(SORTS.indexOf(s) + 1) % SORTS.length])}>
+              Sort: {sort === "cpu" ? "CPU" : sort}
+            </button>
             {FILTERS.map((f) => (
               <button key={f.id} type="button" aria-pressed={filter === f.id}
                 className={`sandbox-tab__filter${filter === f.id ? " is-active" : ""}`} onClick={() => setFilter(f.id)}>
@@ -1869,6 +2046,19 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
               </button>
             ))}
           </div>
+        ) : null}
+      </div>
+      ) : null}
+      {showList && onOverview && (total.memory_mb || now?.vm || now?.pc) ? (
+        <p className="sandbox-tab__totals" aria-label="What sandboxes use">
+          <span>Sandboxes use <b>{fmtMb(total.memory_mb)}</b> and <b>{Math.round(total.cpu_percent)}% CPU</b></span>
+          {now?.vm ? <span>Linux VM <b>{fmtMb(now.vm.memory_mb)}</b>{overview?.os === "windows" ? " (shared with your own WSL)" : ""}</span> : null}
+          {appsMb ? <span>apps on this PC <b>{fmtMb(appsMb)}</b></span> : null}
+          {now?.pc ? <span>PC <b>{fmtMb(now.pc.free_mb)} free</b></span> : null}
+        </p>
+      ) : null}
+      {showList && onOverview && picked.length ? (
+        <div className="sandbox-tab__toolbar">
           {picked.length ? (
             <div className="sandbox-tab__selection" role="toolbar" aria-label="Selected sandboxes">
               <span>{picked.length} selected</span>
@@ -1899,11 +2089,11 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
         </div>
       ) : null}
 
-      <div className="sandbox-tab__body">
+      <div className={`sandbox-tab__body${onOverview ? " is-overview" : ""}${pane ? " has-pane" : ""}`}>
         {showList ? (
-          <div role="tabpanel" id="sandbox-page-panel" aria-labelledby={`sandbox-page-${page}`} className="sandbox-tab__page">
+          <div ref={listRef} role="tabpanel" id="sandbox-page-panel" aria-labelledby={`sandbox-page-${page}`} className="sandbox-tab__page">
           {mount ? (
-            <PageHost mount={mount} transport={transport} overview={overview} narrow={narrow} revision={revision} />
+            <PageHost mount={mount} transport={transport} overview={overview} narrow={narrow} revision={revision} query={page === "images" ? q : ""} />
           ) : (<>
           <div className="sandbox-tab__list" onKeyDown={onListKey}>
             {rows === null && !loadFailure ? <p className="sandbox-tab__muted" role="status">Loading sandboxes…</p> : null}
@@ -1914,13 +2104,12 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
             {shown.map(({ g, visible, services }) => {
               const selected = selection?.kind === "group" && selection.key === g.key;
               const size = g.sandbox?.meter?.disk_mb;
+              const inUse = sumOf(g.rows.filter(isRunning).map((r) => useOf(r, g.services.get(r.id)))).memory_mb;
               const limit = shownCount[g.key] ?? SANDBOX_ROWS_PAGE;
               const left = visible.length - limit;
               return (
                 <section key={g.key} className={`sandbox-tab__group${selected ? " is-selected" : ""}`} aria-label={g.title}>
                   <header className="sandbox-tab__group-head">
-                    <input type="checkbox" className="sandbox-tab__tick" checked={ticked.has(g.key)}
-                      aria-label={`Select ${g.title}`} onChange={() => toggleTick(g.key)} />
                     <h3 className="sandbox-tab__group-title">
                       {g.convId ? (
                         <button type="button" className="sandbox-tab__chat-link" title="Open the chat"
@@ -1928,13 +2117,13 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
                       ) : g.title}
                     </h3>
                     <span className="sandbox-tab__meta">
-                      {overview ? <WallsBadge wall={overview.wall} /> : null}
-                      {size ? <span>{fmtMb(size)}</span> : null}
+                      <WallsBadge wall={overview?.wall} title={g.title} onOpen={() => pick({ kind: "group", key: g.key }, "details")} />
+                      {size || inUse ? <span>{[size ? fmtMb(size) : "", inUse ? `${fmtMb(inUse)} in use` : ""].filter(Boolean).join(" · ")}</span> : null}
                       {g.shared.map((name) => <span key={name} className="sandbox-tab__tag">shared: {name}</span>)}
                     </span>
                     <span className="sandbox-tab__actions">
-                      <button type="button" className="icon-btn" title="Details" aria-label={`Details for ${g.title}`}
-                        onClick={() => pick({ kind: "group", key: g.key }, "details")}><Icons.List /></button>
+                      <input type="checkbox" className={`sandbox-tab__tick${ticked.size ? " is-on" : ""}`} checked={ticked.has(g.key)} title="Select"
+                        aria-label={`Select ${g.title}`} onChange={() => toggleTick(g.key)} />
                       {g.convId ? (<>
                         <button type="button" className="icon-btn" title="Terminal" aria-label={`Terminal for ${g.title}`}
                           onClick={() => pick({ kind: "group", key: g.key }, "terminal")}><Icons.Terminal /></button>
@@ -1942,7 +2131,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
                           onClick={() => void act(g.key, "Open folder", () => getApi()?.sandbox_open_folder?.(g.convId))}>
                           <Icons.Folder />
                         </button>
-                        <button type="button" className="icon-btn is-danger" title="Clear" aria-label={`Clear ${g.title}`}
+                        <button type="button" className="icon-btn" title="Clear" aria-label={`Clear ${g.title}`}
                           disabled={busy === "bulk"} onClick={() => void clear([g])}><Icons.Trash /></button>
                       </>) : null}
                     </span>
@@ -1952,7 +2141,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
                       {visible.slice(0, limit).map((r) => renderRow(r, services.get(r.id) ?? []))}
                     </ul>
                   ) : (
-                    <p className="sandbox-tab__muted sandbox-tab__empty">Nothing runs here.</p>
+                    <p className="sandbox-tab__muted sandbox-tab__empty">Nothing running{g.sandbox?.project ? ` · ${g.sandbox.project}` : ""}</p>
                   )}
                   {left > 0 ? (
                     <button type="button" className="sandbox-tab__more-rows"
@@ -1964,7 +2153,7 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
               );
             })}
           </div>
-          <button type="button" className="sandbox-tab__back" aria-expanded={showActivity}
+          <button type="button" className="sandbox-tab__more-rows" aria-expanded={showActivity}
             onClick={() => setShowActivity((s) => !s)}>{showActivity ? "Hide activity" : "Show activity"}</button>
           {showActivity ? (
             <PageBoundary name="Activity">
@@ -1976,8 +2165,33 @@ export function SandboxView({ route, detail, widthPx }: SandboxViewProps) {
           </>)}
           </div>
         ) : null}
-        {pane}
+        {pane ?? (onOverview && layout === "split" && groups.length ? (
+          <p className="sandbox-tab__pane is-empty">Pick an app to see its logs, terminal, use and details.</p>
+        ) : null)}
       </div>
+      <PageBoundary name="The engine bar">
+        <Suspense fallback={null}>
+          <EngineBar overview={overview ? { os: overview.os, vm: containersCounted(overview), totals: (overview as { totals?: SandboxTotals | null }).totals } : null}
+            captureFocus={captureFocusReturn} checks={checkApi}
+            use={budget ? { memory_mb: containersNow.memory_mb, cpu_percent: containersNow.cpu_percent, budget_mb: budget.memory_mb, cores: budget.cpus, enforced_by: budget.enforced_by } : null}
+            onLimits={overview?.budgets?.length ? () => void openLimits() : undefined}
+            actions={{
+              start: () => unwrap(panelCall("sandbox_vm_start")).finally(() => void load()),
+              stop: () => unwrap(panelCall("sandbox_vm_stop")).finally(() => void load()),
+              removeVm: () => unwrap(panelCall("sandbox_vm_remove")),
+              turnOnWsl: () => unwrap(panelCall("walls_enable_wsl")),
+              recover: () => unwrap(panelCall("sandbox_recover", "adopt", generation.current)),
+            }} />
+        </Suspense>
+      </PageBoundary>
+      {limits ? (
+        <Suspense fallback={null}>
+          <LimitsPopover info={limits} setBudget={panelSetBudget} openWslSettings={() => panelCall("wsl_open_settings")} onClose={() => {
+            setLimits(null);
+            void load();
+          }} />
+        </Suspense>
+      ) : null}
     </div>
   );
 }

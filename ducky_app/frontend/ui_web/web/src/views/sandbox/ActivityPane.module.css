@@ -1,9 +1,10 @@
 .pane {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
   min-width: 0;
-  font-size: inherit;
+  padding: 0 12px 14px;
+  font-size: 12.5px;
 }
 
 .header {
@@ -24,35 +25,43 @@
 }
 
 .muted {
-  color: var(--muted, var(--fg));
-  opacity: 0.75;
+  color: var(--muted);
+  font-size: 12px;
 }
 
 .banner,
 .note,
 .notice {
-  padding: 6px 8px;
-  border-radius: 6px;
-  border: 1px solid var(--border, currentColor);
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
 }
 
 .banner {
-  border-color: var(--amber);
+  border-color: transparent;
+  background: var(--amber-dim);
+  color: var(--amber);
 }
 
 .notice {
   display: flex;
   gap: 8px;
   align-items: center;
-  border-color: var(--red);
+  border-color: transparent;
+  background: var(--red-dim);
+  color: var(--red);
 }
 
 .link {
-  background: none;
-  border: none;
   padding: 0;
+  border: 0;
+  background: none;
   color: var(--blue);
+  font: inherit;
   cursor: pointer;
+}
+
+.link:hover {
   text-decoration: underline;
 }
 
@@ -69,18 +78,19 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 4px 8px;
-  border-radius: 6px;
+  padding: 6px 8px;
+  border-radius: 8px;
   cursor: pointer;
   flex-wrap: wrap;
 }
 
 .row:hover {
-  background: var(--hover, rgba(127, 127, 127, 0.1));
+  background: var(--tab-hover);
 }
 
 .selected {
-  outline: 1px solid var(--blue);
+  background: var(--tab-active);
+  box-shadow: inset 2px 0 0 var(--accent);
 }
 
 .stale {
@@ -126,8 +136,10 @@
 }
 
 .detail {
-  border-top: 1px solid var(--border, rgba(127, 127, 127, 0.3));
-  padding-top: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--card);
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -145,7 +157,8 @@
 }
 
 .code {
-  font-family: var(--mono, monospace);
+  font-family: var(--font-mono);
+  font-size: 12px;
 }
 
 .recovery {
@@ -165,7 +178,7 @@
   padding: 0;
   max-height: 240px;
   overflow: auto;
-  font-family: var(--mono, monospace);
+  font: 12px/1.6 var(--font-mono);
 }
 
 .event {
@@ -208,8 +221,13 @@
 
 .pre {
   max-height: 200px;
-  overflow: auto;
   margin: 0;
+  padding: 10px 12px;
+  overflow: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg);
+  font: 12px/1.6 var(--font-mono);
   white-space: pre-wrap;
   word-break: break-word;
 }

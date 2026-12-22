@@ -90,5 +90,7 @@ export function sandboxLimitsInfo(overview: SandboxOverview, settings: unknown) 
     os: overview.os,
     budgets: overview.budgets,
     idle_stop_minutes: Number.isFinite(idle) && idle > 0 ? idle : 10,
+    ...(overview.pc_memory_mb ? { pc_memory_mb: overview.pc_memory_mb } : {}),
+    ...(overview.linux_ceiling_mb ? { linux_ceiling_mb: overview.linux_ceiling_mb } : {}),
   };
 }

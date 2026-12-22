@@ -275,7 +275,7 @@ export default function ProjectList(props: ProjectListProps) {
         </span>
         {load === "ready" && (
           <span className={c("activity")} data-testid="activity">
-            {rows.length} projects · {running} running · {problems} problems
+            {rows.length} project{rows.length === 1 ? "" : "s"} · {running} running · {problems} problem{problems === 1 ? "" : "s"}
           </span>
         )}
         <div className={c("create")} role="toolbar" aria-label="New project">

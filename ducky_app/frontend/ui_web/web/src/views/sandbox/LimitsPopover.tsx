@@ -5,7 +5,7 @@ import { useState } from "react";
 import { useConfirmModal } from "../../contexts/ConfirmModalContext";
 import { requestOpenSandboxTab } from "../../navigation/openSandboxTab";
 import type { SandboxBudget, SandboxBudgetKind, SandboxLimits, SandboxReply, SandboxRow } from "../../types/panel";
-import { formatMb, meterTone } from "./StatsPane";
+import { formatMb } from "./StatsPane";
 import styles from "./LimitsPopover.module.css";
 
 /** The pane name Settings › App data opens the Sandbox tab with. */
@@ -52,50 +52,25 @@ export interface LimitsInfo {
   caps_why?: { why: string; fix?: string };
   /** macOS: the Linux VM's memory today. */
   vm_memory_mb?: number;
+  /** This PC's memory. */
+  pc_memory_mb?: number;
+  /** Windows: the most memory it lets all Linux distros use together. */
+  linux_ceiling_mb?: number | null;
 }
 
 const OS_NAME: Record<SandboxOs, string> = { windows: "Windows", linux: "Linux", macos: "macOS" };
 
 /** 'held by Windows', or Ducky's watchdog with its check interval. */
 export function heldByText(kind: SandboxBudgetKind, os: SandboxOs, by: BudgetGroup["enforced_by"]): string {
-  if (by === "watchdog") return `held by Ducky, every ${kind === "apps" ? 5 : 15} s`;
+  if (by === "watchdog") return `held by Ducky, checked every ${kind === "apps" ? 5 : 15} s`;
   return `held by ${OS_NAME[os]}`;
 }
 
 const gb = (mb: number) => Math.round((mb / 1024) * 10) / 10;
 
-/** The engine bar's use line: 'Memory 2.1 of 8 GB · CPU 14% of 8 cores', a bar and 'Limits…'. */
-export function BudgetUse({
-  usedMemoryMb,
-  budgetMemoryMb,
-  cpuPercent,
-  cores,
-  onOpen,
-}: {
-  usedMemoryMb: number | null;
-  budgetMemoryMb: number;
-  cpuPercent: number | null;
-  cores: number;
-  onOpen(): void;
-}) {
-  const mem = usedMemoryMb == null ? "—" : String(gb(usedMemoryMb));
-  const cpu = cpuPercent == null ? "—" : `${Math.round(cpuPercent)}%`;
-  const tone = usedMemoryMb == null ? "ok" : meterTone(usedMemoryMb, budgetMemoryMb);
-  return (
-    <span className={styles.use} data-testid="budget-use">
-      <span>{`Memory ${mem} of ${gb(budgetMemoryMb)} GB · CPU ${cpu} of ${cores} cores`}</span>
-      {usedMemoryMb != null ? (
-        <span className={styles.bar} role="meter" aria-label="Memory budget" aria-valuemin={0} aria-valuemax={budgetMemoryMb} aria-valuenow={usedMemoryMb}>
-          <span className={`${styles.fill} ${styles[tone]}`} style={{ width: `${Math.min(100, (usedMemoryMb / budgetMemoryMb) * 100)}%` }} />
-        </span>
-      ) : null}
-      <button type="button" className="settings-btn" onClick={onOpen}>Limits…</button>
-    </span>
-  );
-}
-
 interface Draft {
-  auto: boolean;
+  autoMemory: boolean;
+  autoCores: boolean;
   gb: number;
   cores: number;
 }
@@ -105,15 +80,52 @@ export interface LimitsPopoverProps {
   setBudget: SetBudget;
   /** S6.13's `resize_vm` (macOS). */
   resizeVm?(memoryMb: number): Promise<SandboxReply<object>>;
+  /** `wsl_open_settings` (Windows). */
+  openWslSettings?(): Promise<unknown>;
   onClose(): void;
 }
 
-/** The budgets popover: three groups, idle minutes, their total, Save. */
-export function LimitsPopover({ info, setBudget, resizeVm, onClose }: LimitsPopoverProps) {
+/** One figure of a budget: slider, number and its own Automatic. */
+function Figure({ label, name, unit, value, max, step, auto, onValue, onAuto, autoLabel }: {
+  label: string;
+  /** The start of each input's accessible name. */
+  name: string;
+  unit: string;
+  value: number;
+  max: number;
+  step: number;
+  auto: boolean;
+  autoLabel: string;
+  onValue(n: number): void;
+  onAuto(on: boolean): void;
+}) {
+  const min = step;
+  return (
+    <div className={styles.figure}>
+      <span>{label}</span>
+      <input type="range" min={min} max={max} step={step} value={value} disabled={auto} aria-label={`${name} slider`}
+        onChange={(e) => onValue(Number(e.target.value))} />
+      <span className={styles.number}>
+        <input type="number" min={min} max={max} step={step} value={value} disabled={auto} aria-label={unit ? `${name} ${unit}` : name}
+          onChange={(e) => onValue(Number(e.target.value))} />
+        {unit}
+      </span>
+      <label className={styles.auto}>
+        <input type="checkbox" checked={auto} aria-label={autoLabel} onChange={(e) => onAuto(e.target.checked)} />
+        Automatic
+      </label>
+    </div>
+  );
+}
+
+/** The budgets dialog: three groups, idle minutes, their total, Save. */
+export function LimitsPopover({ info, setBudget, resizeVm, openWslSettings, onClose }: LimitsPopoverProps) {
   const { confirm } = useConfirmModal();
   const groups = ORDER.map((k) => info.budgets.find((b) => b.kind === k)).filter((b): b is BudgetGroup => !!b);
   const [drafts, setDrafts] = useState<Record<string, Draft>>(() =>
-    Object.fromEntries(groups.map((b) => [b.kind, { auto: b.auto, gb: gb(b.memory_mb), cores: b.cpus }])),
+    Object.fromEntries(groups.map((b) => [b.kind, {
+      autoMemory: b.auto_memory ?? b.auto, autoCores: b.auto_cpus ?? b.auto, gb: gb(b.memory_mb), cores: b.cpus,
+    }])),
   );
   const [idle, setIdle] = useState(info.idle_stop_minutes);
   const [resize, setResize] = useState(false);
@@ -129,7 +141,7 @@ export function LimitsPopover({ info, setBudget, resizeVm, onClose }: LimitsPopo
   const save = async () => {
     const lowered = groups.filter((b) => {
       const d = drafts[b.kind];
-      return !d.auto && b.used_memory_mb != null && b.used_memory_mb > d.gb * 1024;
+      return !d.autoMemory && b.used_memory_mb != null && b.used_memory_mb > d.gb * 1024;
     });
     if (lowered.length) {
       const message = lowered
@@ -140,8 +152,8 @@ export function LimitsPopover({ info, setBudget, resizeVm, onClose }: LimitsPopo
     const patch: BudgetPatch = { [IDLE_FIELD]: idle };
     for (const b of groups) {
       const d = drafts[b.kind];
-      patch[BUDGET_FIELDS[b.kind].memory] = d.auto ? 0 : d.gb;
-      patch[BUDGET_FIELDS[b.kind].cpus] = d.auto ? 0 : d.cores;
+      patch[BUDGET_FIELDS[b.kind].memory] = d.autoMemory ? 0 : d.gb;
+      patch[BUDGET_FIELDS[b.kind].cpus] = d.autoCores ? 0 : d.cores;
     }
     setBusy(true);
     setError("");
@@ -160,41 +172,50 @@ export function LimitsPopover({ info, setBudget, resizeVm, onClose }: LimitsPopo
     }
   };
 
+  // A slider that reaches the PC's own memory, never past it once that is known.
+  const maxGb = info.pc_memory_mb ? Math.max(1, Math.floor(info.pc_memory_mb / 1024)) : 64;
+  const maxCores = 64;
+
   return (
-    <div className={styles.popover} role="dialog" aria-label="Sandbox limits">
+    <div className={styles.shade} onMouseDown={(e) => void (e.target === e.currentTarget && onClose())}>
+    <div className={styles.dialog} role="dialog" aria-modal="true" aria-label="Sandbox limits"
+      onKeyDown={(e) => void (e.key === "Escape" && onClose())}>
+      <h2 className={styles.title}>Limits</h2>
       {groups.map((b) => {
         const d = drafts[b.kind];
         const label = GROUP_LABELS[b.kind];
         return (
           <fieldset key={b.kind} className={styles.group} data-testid={`group-${b.kind}`}>
             <legend>
-              {`${label} ${b.used_memory_mb != null ? `${gb(b.used_memory_mb)} of ` : ""}${gb(b.memory_mb)} GB · ${heldByText(b.kind, info.os, b.enforced_by)}`}
+              {label}
+              <span className={b.enforced_by === "watchdog" ? styles.heldByDucky : styles.held}>{heldByText(b.kind, info.os, b.enforced_by)}</span>
+              {b.used_memory_mb != null ? <span className={styles.used}>{`${formatMb(b.used_memory_mb)} in use`}</span> : null}
             </legend>
-            <label className={styles.row}>
-              Memory (GB)
-              <input type="number" min={0.5} max={64} step={0.5} value={d.gb} disabled={d.auto} aria-label={`${label} memory GB`}
-                onChange={(e) => edit(b.kind, { gb: Number(e.target.value) })} />
-              <input type="range" min={0.5} max={64} step={0.5} value={d.gb} disabled={d.auto} aria-label={`${label} memory slider`}
-                onChange={(e) => edit(b.kind, { gb: Number(e.target.value) })} />
-            </label>
-            <label className={styles.row}>
-              Cores
-              <input type="number" min={1} max={64} step={1} value={d.cores} disabled={d.auto} aria-label={`${label} cores`}
-                onChange={(e) => edit(b.kind, { cores: Number(e.target.value) })} />
-            </label>
-            <label className={styles.row}>
-              <input type="checkbox" checked={d.auto} aria-label={`${label} automatic`} onChange={(e) => edit(b.kind, { auto: e.target.checked })} />
-              Automatic
-            </label>
+            <Figure label="Memory" name={`${label} memory`} unit="GB" value={d.gb} max={Math.max(maxGb, d.gb)} step={0.5} auto={d.autoMemory} autoLabel={`${label} automatic`}
+              onValue={(n) => edit(b.kind, { gb: n })} onAuto={(on) => edit(b.kind, { autoMemory: on })} />
+            <Figure label="Cores" name={`${label} cores`} unit="" value={d.cores} max={maxCores} step={1} auto={d.autoCores} autoLabel={`${label} cores automatic`}
+              onValue={(n) => edit(b.kind, { cores: n })} onAuto={(on) => edit(b.kind, { autoCores: on })} />
           </fieldset>
         );
       })}
+      <div className={styles.group}>
       <label className={styles.row}>
         Stop the Linux VM after
         <input type="number" min={1} max={240} value={idle} aria-label="Idle minutes" onChange={(e) => setIdle(Number(e.target.value))} />
         idle minutes
       </label>
-      <p className={styles.note} data-testid="limits-total">{`At most ${Math.round(total * 10) / 10} GB in total`}</p>
+      <p className={styles.note} data-testid="limits-total">
+        At most <b>{Math.round(total * 10) / 10} GB</b> in total{info.pc_memory_mb ? ` on this ${Math.round(info.pc_memory_mb / 1024)} GB PC` : ""}.
+        {" "}Automatic: a quarter of the PC's memory (2 to 8 GB) and half its cores.
+      </p>
+      {info.linux_ceiling_mb ? (
+        <p className={styles.note}>
+          Windows lets Linux use up to <b>{formatMb(info.linux_ceiling_mb)}</b> on this PC.{" "}
+          {openWslSettings ? (
+            <button type="button" className={styles.link} onClick={() => void openWslSettings()}>Open WSL Settings</button>
+          ) : null}
+        </p>
+      ) : null}
       {info.level && info.level !== "total" && info.caps_why ? (
         <p className={styles.note} data-testid="caps-why">
           {info.caps_why.why}
@@ -208,16 +229,24 @@ export function LimitsPopover({ info, setBudget, resizeVm, onClose }: LimitsPopo
         </label>
       ) : null}
       {error ? <p className={styles.error} role="alert">{error}</p> : null}
-      <div className={styles.actions}>
-        <button type="button" className="settings-btn" onClick={onClose}>Cancel</button>
-        <button type="button" className="settings-btn" disabled={busy} onClick={() => void save()}>Save</button>
       </div>
+      <div className={styles.actions}>
+        <button type="button" className={styles.ghost} onClick={onClose}>Cancel</button>
+        <button type="button" className={styles.primary} disabled={busy} onClick={() => void save()}>Save</button>
+      </div>
+    </div>
     </div>
   );
 }
 
 /** A row's 'Limits' button: memory and CPU caps for one app, container, service or cluster. */
-export function RowLimitsButton({ row, setLimits }: { row: SandboxRow; setLimits: SetLimits }) {
+export function RowLimitsButton({ row, setLimits, title = row.name, className = "settings-btn" }: {
+  row: SandboxRow;
+  setLimits: SetLimits;
+  /** What the popover is for, e.g. "shop › api". */
+  title?: string;
+  className?: string;
+}) {
   const { confirm } = useConfirmModal();
   const [open, setOpen] = useState(false);
   const [memory, setMemory] = useState(row.limits?.memory_mb ?? 512);
@@ -245,20 +274,25 @@ export function RowLimitsButton({ row, setLimits }: { row: SandboxRow; setLimits
 
   return (
     <span className={styles.anchor}>
-      <button type="button" className="settings-btn" aria-expanded={open} onClick={() => setOpen((o) => !o)}>Limits</button>
+      <button type="button" className={className} aria-expanded={open} onClick={() => setOpen((o) => !o)}>Limits</button>
       {open ? (
-        <div className={styles.popover} role="dialog" aria-label={`Limits for ${row.name}`}>
-          <label className={styles.row}>
-            Memory cap (MB)
-            <input type="number" min={64} step={64} value={memory} onChange={(e) => setMemory(Number(e.target.value))} />
+        <div className={styles.popover} role="dialog" aria-label={`Limits for ${row.name}`}
+          onKeyDown={(e) => void (e.key === "Escape" && setOpen(false))}>
+          <h3 className={styles.popTitle}>Limits for {title}</h3>
+          <label className={styles.cap}>
+            <span>Memory cap</span>
+            <input type="number" min={64} step={64} value={memory} aria-label="Memory cap (MB)" onChange={(e) => setMemory(Number(e.target.value))} />
+            <span>MB</span>
           </label>
-          <label className={styles.row}>
-            CPU cap
-            <input type="number" min={0.25} step={0.25} value={cpus} onChange={(e) => setCpus(Number(e.target.value))} />
+          <label className={styles.cap}>
+            <span>CPU cap</span>
+            <input type="number" min={0.25} step={0.25} value={cpus} aria-label="CPU cap" onChange={(e) => setCpus(Number(e.target.value))} />
+            <span>cores</span>
           </label>
+          <p className={styles.note}>{row.meter ? `Uses ${formatMb(row.meter.memory_mb)} now · applies at once` : "Applies at once"}</p>
           {error ? <p className={styles.error} role="alert">{error}</p> : null}
           <div className={styles.actions}>
-            <button type="button" className="settings-btn" disabled={busy} onClick={() => void apply()}>Apply</button>
+            <button type="button" className={styles.primary} disabled={busy} onClick={() => void apply()}>Apply</button>
           </div>
         </div>
       ) : null}

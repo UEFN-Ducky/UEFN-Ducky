@@ -85,8 +85,8 @@ afterEach(() => {
 it("shows host free space, VM disk and each store part, explaining shared layers", async () => {
   show(fakeApi(preview([])));
   const u = within(screen.getByRole("region", { name: "Disk usage" }));
-  expect(await u.findByText("50.0 GB of 500.0 GB")).toBeTruthy();
-  expect(u.getByText("20.0 GB taken on this PC")).toBeTruthy();
+  expect(await u.findByText("50 GB")).toBeTruthy();
+  expect(screen.getByRole("region", { name: "Disk usage" }).textContent).toContain("Linux VM disk 20 GB taken on this PC · Free on this PC 50 GB of 500 GB");
   expect(u.getByText(/512 MB of image layers are shared between images and counted once/)).toBeTruthy();
   expect(u.getByText(/not added to it/)).toBeTruthy();
 });
@@ -97,7 +97,7 @@ it("a figure the backend never measured shows —, and a preview not measured ye
   api.storage_usage.mockResolvedValue({ ok: true, generation: 1, usage: usage({ host_total_mb: 0, cache_mb: 0 }), unknown: ["host_total_mb", "cache_mb"] });
   show(api);
   const u = within(screen.getByRole("region", { name: "Disk usage" }));
-  expect(await u.findByText("50.0 GB")).toBeTruthy(); // free, with no "of 0 MB"
+  expect(await u.findByText("50 GB")).toBeTruthy(); // free, with no "of 0 MB"
   expect(u.getByText("Cache").nextElementSibling?.textContent).toBe("—");
   const c = await cleanupRegion();
   expect(await c.findByText(/Sizes are not measured yet/)).toBeTruthy();
@@ -163,7 +163,7 @@ it("needs a fresh confirmation; changing the selection clears it", async () => {
   expect(btn.disabled).toBe(true);
   fireEvent.click(c.getByLabelText("Confirm cleanup"));
   expect(btn.disabled).toBe(false);
-  fireEvent.click(c.getByLabelText(/Build cache: Build cache/));
+  fireEvent.click(c.getByLabelText(/Build cache Build cache/));
   expect(btn.disabled).toBe(true);
   expect(api.storage_apply).not.toHaveBeenCalled();
 });
@@ -192,11 +192,11 @@ it("partial cleanup: shows each outcome, measured deltas and a refreshed preview
   fireEvent.click(c.getByRole("button", { name: "Clean up" }));
   await waitFor(() => expect(api.storage_apply).toHaveBeenCalledWith("p1", ["cache", "img", "ctr"]));
   const r = within(await c.findByRole("status"));
-  expect(r.getByText("Package downloads: removed, 2.0 GB freed")).toBeTruthy();
+  expect(r.getByText("Package downloads: removed, 2 GB freed")).toBeTruthy();
   expect(r.getByText("old-img: failed: in use")).toBeTruthy();
   expect(r.getByText("old-ctr: changed since the preview, skipped")).toBeTruthy();
   // Different host and guest deltas: the store shrank, the PC's free space did not change.
-  expect(r.getByText("Sandbox store: −2.0 GB · This PC: +0 MB free")).toBeTruthy();
+  expect(r.getByText("Sandbox store: −2 GB · This PC: +0 MB free")).toBeTruthy();
   expect(r.getByText(/VM disk keeps its size on this PC/)).toBeTruthy();
   fireEvent.click(r.getByRole("button", { name: "Refresh the preview" }));
   await waitFor(() => expect(api.storage_preview).toHaveBeenCalledTimes(2));
@@ -214,7 +214,7 @@ it("matching host and store deltas need no VM note", async () => {
   fireEvent.click(await c.findByLabelText(/Package downloads/));
   fireEvent.click(c.getByLabelText("Confirm cleanup"));
   fireEvent.click(c.getByRole("button", { name: "Clean up" }));
-  expect(await c.findByText("Sandbox store: −2.0 GB · This PC: +2.0 GB free")).toBeTruthy();
+  expect(await c.findByText("Sandbox store: −2 GB · This PC: +2 GB free")).toBeTruthy();
   expect(c.queryByText(/VM disk keeps its size/)).toBeNull();
   expect(c.queryByRole("button", { name: "Refresh the preview" })).toBeNull();
 });

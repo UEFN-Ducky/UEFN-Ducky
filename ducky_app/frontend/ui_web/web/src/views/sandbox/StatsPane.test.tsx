@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SandboxMetricPoint, SandboxRow } from "../../types/panel";
 import { fixtureRow } from "../../types/sandboxFixtures";
-import StatsPane, { HISTORY_SECONDS, meterTone, type MetricsFetch, type PodsFetch } from "./StatsPane";
+import StatsPane, { HISTORY_SECONDS, axis, meterTone, peakOf, type MetricsFetch, type PodsFetch } from "./StatsPane";
 
 afterEach(cleanup);
 
@@ -48,14 +48,14 @@ describe("StatsPane", () => {
   it("colours a row near its cap", () => {
     expect(meterTone(400, 512)).toBe("ok");
     expect(meterTone(410, 512)).toBe("warn");
-    expect(meterTone(487, 512)).toBe("high");
+    expect(meterTone(461, 512)).toBe("high");
     render(<StatsPane rows={[row("calm", 100), row("warm", 420), row("hot", 490, 3, { ports: [3000] })]} />);
     expect(screen.getByTestId("meter-calm").dataset.tone).toBe("ok");
     expect(screen.getByTestId("meter-warm").dataset.tone).toBe("warn");
     expect(screen.getByTestId("meter-hot").dataset.tone).toBe("high");
     expect(screen.getByTestId("meter-hot").textContent).toBe("running · :3000 · CPU 3% · 490 MB of 512 MB");
-    // 471 of 512 is 92%: amber, red only from 95%.
-    expect(meterTone(471, 512)).toBe("warn");
+    // 471 of 512 is 92%: red from 90%.
+    expect(meterTone(471, 512)).toBe("high");
   });
 
   it("sorts by memory", () => {
@@ -79,7 +79,7 @@ describe("StatsPane", () => {
     // The sandbox header shows its children's sums.
     expect(screen.getByTestId("meter-box").textContent).toContain("CPU 14% · 2.1 GB");
     render(<StatsPane rows={[row("x", 100)]} os="linux" vmMemoryMb={1024} />);
-    expect(screen.getAllByTestId("stats-totals")[1].textContent).toBe("Sandboxes: 100 MB, 1% CPU · Linux VM 1.0 GB");
+    expect(screen.getAllByTestId("stats-totals")[1].textContent).toBe("Sandboxes: 100 MB, 1% CPU · Linux VM 1 GB");
   });
 
   it("draws two charts for the selected row", async () => {
@@ -89,11 +89,29 @@ describe("StatsPane", () => {
     );
     await flush();
     const page = screen.getByTestId("stats-page");
-    expect(page.querySelectorAll("figure.rich-chart")).toHaveLength(2);
-    expect(page.textContent).toContain("CPU (last 10 minutes)");
-    expect(page.textContent).toContain("Memory (last 10 minutes)");
-    expect(page.textContent).toContain("Peak 13% CPU · 203 MB · cap 1 CPU, 512 MB");
-    expect(container.querySelectorAll("polyline, path").length).toBeGreaterThan(0);
+    expect(within(page).getByRole("img", { name: "Memory (MB)" })).toBeTruthy();
+    expect(within(page).getByRole("img", { name: "CPU (%)" })).toBeTruthy();
+    expect(page.textContent).toMatch(/peak 203 MB at \d\d:\d\d · 13% CPU · cap 512 MB, 1 core/);
+    expect(container.querySelectorAll("polyline")).toHaveLength(2);
+    // Under half of its cap: no cap line.
+    expect(page.textContent).not.toContain("cap 512 MBcap");
+  });
+
+  it("draws the cap a service is near, and the peak of a stack together", async () => {
+    const rows = [row("shop", null, 0, { kind: "stack", limits: undefined }), row("api", 5, 1, { parent_id: "shop" }), row("db", 6, 1, { parent_id: "shop" })];
+    const metrics = fakeMetrics({ api: points(3, 400), db: points(3, 50) });
+    render(<StatsPane rows={rows} selectedId="shop" detailPage="stats" metrics={metrics} now={() => NOW} />);
+    await flush();
+    const memory = within(screen.getByTestId("stats-page")).getByRole("img", { name: "Memory (MB)" });
+    expect(memory.textContent).toContain("api cap 512 MB");
+    expect(screen.getByTestId("stats-page").textContent).toContain("caps: api 512 MB, db 512 MB");
+    expect(peakOf([points(3, 400), points(3, 50)], "memory_mb")?.value).toBe(454);
+  });
+
+  it("rounds an axis a little above what it shows", () => {
+    expect(axis(512, 100)).toEqual([0, 200, 400, 600]);
+    expect(axis(3, 100)).toEqual([0, 25, 50, 75, 100]);
+    expect(axis(1500, 100)).toEqual([0, 500, 1000, 1500]);
   });
 
   it("draws one line per service for a stack", async () => {
@@ -102,8 +120,8 @@ describe("StatsPane", () => {
     render(<StatsPane rows={rows} selectedId="shop" detailPage="stats" metrics={metrics} now={() => NOW} />);
     await flush();
     expect(metrics).toHaveBeenCalledWith(["api", "db"], NOW - HISTORY_SECONDS, "10m");
-    expect(screen.getAllByText("api", { selector: ".rich-chart-legend-item" })).toHaveLength(2);
-    expect(screen.getAllByText("db", { selector: ".rich-chart-legend-item" })).toHaveLength(2);
+    expect(screen.getAllByText("api", { selector: "figcaption span" })).toHaveLength(2);
+    expect(screen.getAllByText("db", { selector: "figcaption span" })).toHaveLength(2);
   });
 
   it("asks for history only on the Stats page", async () => {
@@ -136,7 +154,7 @@ describe("StatsPane", () => {
     fireEvent.click(screen.getByLabelText("24 hours"));
     await flush();
     expect(metrics).toHaveBeenLastCalledWith(["api"], NOW - 86400, "24h");
-    expect(screen.getByTestId("stats-page").textContent).toContain("Memory (last 24 hours)");
+    expect((screen.getByLabelText("24 hours") as HTMLInputElement).checked).toBe(true);
     fireEvent.click(screen.getByLabelText("1 hour"));
     await flush();
     expect(metrics).toHaveBeenLastCalledWith(["api"], NOW - 3600, "1h");
@@ -167,8 +185,8 @@ describe("StatsPane", () => {
     await act(async () => waiting[1]({ ok: true, generation: 1, series: { api: points(2, 1400) } }));
     await act(async () => waiting[0]({ ok: true, generation: 1, series: { api: points(2, 100) } }));
     const page = screen.getByTestId("stats-page");
-    expect(page.textContent).toContain("Memory (last 24 hours)");
-    expect(page.textContent).toContain("Peak 11% CPU · 1.4 GB");
+    expect((screen.getByLabelText("24 hours") as HTMLInputElement).checked).toBe(true);
+    expect(page.textContent).toMatch(/peak 1\.4 GB at \d\d:\d\d · 11% CPU/);
   });
 
   it("lists a cluster's pods", async () => {

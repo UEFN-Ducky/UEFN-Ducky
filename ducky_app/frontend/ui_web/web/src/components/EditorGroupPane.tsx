@@ -100,7 +100,9 @@ function SandboxTabPane() {
   return (
     <Suspense fallback={<p className="aw-empty-hint">Loading sandboxes…</p>}>
       <SandboxView route={route} />
-      {limits ? <LimitsPopover info={limits} setBudget={setBudget} onClose={() => setLimits(null)} /> : null}
+      {limits ? (
+        <LimitsPopover info={limits} setBudget={setBudget} openWslSettings={async () => getApi()?.wsl_open_settings?.()} onClose={() => setLimits(null)} />
+      ) : null}
     </Suspense>
   );
 }

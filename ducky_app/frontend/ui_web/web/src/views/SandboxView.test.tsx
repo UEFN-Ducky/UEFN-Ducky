@@ -28,12 +28,15 @@ const api = vi.hoisted(() => ({
   sandbox_service_action: vi.fn(async () => ({ ok: true })),
   sandbox_processes: vi.fn(async () => ({ ok: true, items: [], next_cursor: null })),
   sandbox_job: vi.fn(),
+  sandbox_vm_start: vi.fn(async () => ({ ok: true })),
+  sandbox_vm_stop: vi.fn(async () => ({ ok: true })),
+  get_settings: vi.fn(async () => ({ sandbox_idle_stop_minutes: 20 })),
   plugin_call: vi.fn(),
 }));
 const confirm = vi.hoisted(() => vi.fn(async () => true));
 const openChat = vi.hoisted(() => vi.fn(() => true));
 vi.mock("../hooks/usePanelApi", () => ({ getApi: () => api }));
-vi.mock("../contexts/ConfirmModalContext", () => ({ confirmFromHost: confirm }));
+vi.mock("../contexts/ConfirmModalContext", () => ({ confirmFromHost: confirm, useConfirmModal: () => ({ confirm }) }));
 vi.mock("../navigation/openChatReference", () => ({ requestOpenChatTab: openChat }));
 
 import {
@@ -131,16 +134,17 @@ it("lists a group per sandbox, also one without rows", async () => {
   render(<SandboxView />);
   const group = await screen.findByRole("region", { name: "Chat padding and bullets" });
   expect(within(group).getByText("Walled")).toBeTruthy();
-  expect(within(group).getByText("212 MB")).toBeTruthy();
+  // Its size on disk, and what its running rows use together.
+  expect(within(group).getByText("212 MB · 524 MB in use")).toBeTruthy();
   expect(within(group).getByText("shared: shopnet")).toBeTruthy();
-  expect(within(group).getByText("running · :63466 · 212 MB")).toBeTruthy();
-  // A volume has no lifecycle or logs: only Remove.
-  expect(screen.getByRole("button", { name: "Remove pgdata" })).toBeTruthy();
-  expect(screen.queryByRole("button", { name: "Stop pgdata" })).toBeNull();
-  expect(screen.queryByRole("button", { name: "Logs for pgdata" })).toBeNull();
+  expect(within(group).getByText("app · running · :63466")).toBeTruthy();
+  expect(within(group).getByText("stack · 1 service · running")).toBeTruthy();
+  expect(within(group).getByText("CPU 1% · 212 MB of 2 GB")).toBeTruthy();
+  // Volumes, images and networks have pages of their own.
+  expect(screen.queryByText("pgdata")).toBeNull();
 
   const empty = screen.getByRole("region", { name: "Empty chat" });
-  expect(within(empty).getByText("Nothing runs here.")).toBeTruthy();
+  expect(within(empty).getByText("Nothing running · Demo")).toBeTruthy();
 
   fireEvent.click(within(group).getByRole("button", { name: "Chat padding and bullets" }));
   expect(openChat).toHaveBeenCalledWith("c1", "Chat padding and bullets");
@@ -198,7 +202,9 @@ it("stops an app and a stack with their own methods", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Stop shop" }));
   expect(api.sandbox_action).toHaveBeenCalledWith("stack-1", "stop", 7);
 
-  // A stack opens to its services.
+  // A stack shows its services until it is folded.
+  expect(screen.getByText("shop-db")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Hide services of shop" }));
   expect(screen.queryByText("shop-db")).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Show services of shop" }));
   expect(screen.getByText("shop-db")).toBeTruthy();
@@ -208,15 +214,16 @@ it("filters and searches", async () => {
   render(<SandboxView />);
   await screen.findByText("ducky-ui-dev");
   expect(screen.getByRole("button", { name: "Running 2" })).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: "Stopped 1" }));
-  expect(screen.getByText("pgdata")).toBeTruthy();
+  // The stack stays for its one stopped service.
+  fireEvent.click(screen.getByRole("button", { name: "Stopped 0" }));
+  expect(screen.getByText("shop-db")).toBeTruthy();
   expect(screen.queryByText("ducky-ui-dev")).toBeNull();
   expect(screen.queryByRole("region", { name: "Empty chat" })).toBeNull();
 
-  fireEvent.click(screen.getByRole("button", { name: "All 3" }));
+  fireEvent.click(screen.getByRole("button", { name: "All 2" }));
   fireEvent.change(screen.getByLabelText("Search sandboxes"), { target: { value: "ducky" } });
   expect(screen.getByText("ducky-ui-dev")).toBeTruthy();
-  expect(screen.queryByText("pgdata")).toBeNull();
+  expect(screen.queryByText("shop-db")).toBeNull();
   expect(screen.queryByRole("region", { name: "Empty chat" })).toBeNull();
 });
 
@@ -291,7 +298,7 @@ const flush = () => act(() => vi.advanceTimersByTimeAsync(0));
 it("keyboard only: finds a stopped service, opens its logs and returns to the same row", async () => {
   render(<SandboxView widthPx={1200} />);
   await screen.findByText("ducky-ui-dev");
-  fireEvent.click(screen.getByRole("button", { name: "Stopped 1" }));
+  fireEvent.click(screen.getByRole("button", { name: "Stopped 0" }));
   fireEvent.change(screen.getByLabelText("Search sandboxes"), { target: { value: "shop-db" } });
   // The stack opens by itself to show the matching service.
   expect(screen.getByRole("button", { name: "Hide services of shop" }).getAttribute("aria-expanded")).toBe("true");
@@ -310,11 +317,12 @@ it("arrow keys move between rows and focus stays on the same row after a refresh
   render(<SandboxView widthPx={1200} />);
   await flush();
   const rowButton = (name: string) => screen.getByText(name).closest("button") as HTMLElement;
-  rowButton("ducky-ui-dev").focus();
+  // The stack leads, then its service, then the app.
+  rowButton("shop").focus();
   fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
-  expect(document.activeElement).toBe(rowButton("shop"));
+  expect(document.activeElement).toBe(rowButton("shop-db"));
   fireEvent.keyDown(document.activeElement!, { key: "End" });
-  expect(document.activeElement).toBe(rowButton("pgdata"));
+  expect(document.activeElement).toBe(rowButton("ducky-ui-dev"));
   rowButton("shop").focus();
   // The next poll lists the rows in another order: focus stays on 'shop'.
   api.sandbox_rows.mockResolvedValue({ ok: true, generation: 8, items: [...ROWS].reverse(), next_cursor: null });
@@ -490,13 +498,52 @@ it("at 200% zoom and narrow the page strip stays and arrows move between pages",
   const first = screen.getByRole("tab", { name: "Sandboxes" });
   first.focus();
   fireEvent.keyDown(first, { key: "ArrowRight" });
+  const images = screen.getByRole("tab", { name: "Images" });
+  expect(document.activeElement).toBe(images);
+  // The next page is under More, which opens for it and closes again on the way back.
+  const more = screen.getByRole("button", { name: "More pages" });
+  expect(more.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.keyDown(images, { key: "ArrowRight" });
   const runImage = screen.getByRole("tab", { name: "Run image" });
+  expect(screen.getByRole("button", { name: "Run image, more pages" }).getAttribute("aria-expanded")).toBe("true");
   expect(document.activeElement).toBe(runImage);
   expect(runImage.getAttribute("aria-selected")).toBe("true");
   fireEvent.keyDown(runImage, { key: "End" });
   expect(screen.getByRole("tab", { name: "Storage" }).getAttribute("aria-selected")).toBe("true");
   fireEvent.keyDown(screen.getByRole("tab", { name: "Storage" }), { key: "Home" });
   expect(screen.getByText("ducky-ui-dev")).toBeTruthy();
+});
+
+it("names chats and users of an image, and offers no Start on an engine that runs", async () => {
+  const rows = fromWire([
+    fixtureRow({ id: "sb-1", kind: "sandbox", name: "Shop checkout flow", conv_id: "c1", image: undefined }),
+    fixtureRow({ id: "img", kind: "image", name: "shop-api:dev", conv_id: "c1" }),
+    { ...fixtureRow({ id: "s1", kind: "service", name: "shop-api-1", conv_id: "c1" }), detail: JSON.stringify({ project: "shop", service: "api", image: "shop-api:dev" }) } as SandboxRow,
+  ]);
+  expect(rowsForPage("images", rows)[0]).toMatchObject({ chat_title: "Shop checkout flow", in_use_by: ["shop › api"] });
+  // The backend's word for a running engine is "ready".
+  api.sandbox_overview.mockResolvedValue({ ...SANDBOX_FIXTURES.success.overview, engine: "ready" } as never);
+  api.sandbox_rows.mockResolvedValue({ ok: true, generation: 7, next_cursor: null, items: [fixtureRow({ id: "img", kind: "image", name: "shop-api:dev", conv_id: "c1", stale: true, state: "stopped" })] });
+  render(<SandboxView widthPx={1200} />);
+  fireEvent.click(await screen.findByRole("tab", { name: "Images" }));
+  expect(await screen.findByText("shop-api:dev")).toBeTruthy();
+  expect(within(screen.getByRole("tabpanel", { name: "Images" })).queryByRole("button", { name: "Start" })).toBeNull();
+  // The header's search narrows the images too.
+  fireEvent.change(screen.getByLabelText("Search sandboxes"), { target: { value: "postgres" } });
+  expect(screen.queryByText("shop-api:dev")).toBeNull();
+});
+
+it("the engine bar starts and stops the VM and opens the budgets with the saved idle minutes", async () => {
+  const vm = { state: "stopped" };
+  api.sandbox_overview.mockResolvedValue({ ...SANDBOX_FIXTURES.success.overview, vm } as never);
+  render(<SandboxView widthPx={1200} />);
+  const bar = await screen.findByRole("region", { name: "Sandbox engine" });
+  fireEvent.click(within(bar).getByRole("button", { name: "Start" }));
+  await waitFor(() => expect(api.sandbox_vm_start).toHaveBeenCalledTimes(1));
+  fireEvent.click(within(bar).getByRole("button", { name: "Limits…" }));
+  const dialog = await screen.findByRole("dialog", { name: "Sandbox limits" });
+  // It read 0 before: saving a budget then turned the idle stop off.
+  expect((within(dialog).getByLabelText("Idle minutes") as HTMLInputElement).value).toBe("20");
 });
 
 it("keeps the newly chosen target when an action on another row ends", async () => {
