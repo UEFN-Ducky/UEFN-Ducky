@@ -486,8 +486,23 @@ impl Relays {
     }
 }
 
-/// A local port forwarding to `conv_id`'s sandbox `port` (VM boxes), or why there is none.
+/// The local port that answers for `conv_id`'s sandbox `port`: the port itself when one of
+/// the chat's containers publishes it (Ducky's VM forwards those to this PC's loopback, whatever
+/// walls the chat's own programs have), else its programs' ([`program`]).
 pub async fn ensure(conv_id: &str, port: u16) -> Result<u16, String> {
+    if super::published_ports(conv_id, false).await.contains(&port) {
+        return Ok(port);
+    }
+    match program(conv_id, port).await {
+        Ok(open) => Ok(open),
+        // A container started a moment ago may not be listed yet: look once more before refusing.
+        Err(_) if super::published_ports(conv_id, true).await.contains(&port) => Ok(port),
+        Err(why) => Err(why),
+    }
+}
+
+/// A local port forwarding to `conv_id`'s program's `port` (VM boxes), or why there is none.
+async fn program(conv_id: &str, port: u16) -> Result<u16, String> {
     // The walls first: a sandbox whose loopback nothing reaches answers that fix for every port,
     // also when the port lookup misses its program (S9.9 ARM64: a vite deeper in the walled tree).
     let way = way(walls_of(conv_id)?, cfg!(windows))?;
@@ -777,9 +792,16 @@ pub(super) mod tests {
         assert!(NO_NATIVE_RELAY.starts_with("This sandbox's servers can't be reached from outside its walls on Windows."));
         // The walls answer before the port lookup: a port the lookup misses still gets the fix.
         let source = include_str!("relay.rs");
-        let body = &source[source.find("pub async fn ensure(").unwrap()..];
-        let body = &body[..body.find("\n}\n").unwrap()];
+        let body_of = |start: &str| {
+            let body = &source[source.find(start).unwrap()..];
+            &body[..body.find("\n}\n").unwrap()]
+        };
+        let body = body_of("async fn program(");
         assert!(body.find("way(walls_of(conv_id)?").unwrap() < body.find("owned_ports(conv_id)").unwrap(), "{body}");
+        // A container's published port never meets the programs' walls (`sandbox_http` on 18080
+        // answered "can't be reached" for a stack this PC's own browser opened).
+        let body = body_of("pub async fn ensure(");
+        assert!(body.find("published_ports(conv_id, false)").unwrap() < body.find("program(conv_id, port)").unwrap(), "{body}");
         // "No relay yet" starts the same everywhere, so a caller can tell it from a failure.
         assert!(way(Walls::Native { loopback_open: false }, true).unwrap_err().starts_with(NO_RELAY_YET));
         // Off Windows a closed loopback (Linux's own network) is relayed into the namespace.

@@ -105,6 +105,14 @@ fn chars(text: &str, n: usize) -> &str {
     text.char_indices().nth(n).map_or(text, |(i, _)| &text[..i])
 }
 
+/// Git runs inside a sandbox's walls there, which hold Ducky's own tools, never the PC's Git.
+const NO_SANDBOX_GIT: &str = "Git isn't set up for sandboxes on this PC yet: call sandbox_setup(runtime='git') once, then try again.";
+
+/// The walls' helper answered instead of git: it has no such program (`walls::helper`).
+fn no_git_in_the_walls(code: i32, err: &str) -> bool {
+    code == 125 && err.starts_with("sandbox walls: can't start") && err.contains("not found")
+}
+
 async fn git(access: Access, args: Value) -> Result<String, String> {
     // Git objects, history and external diff helpers bypass path rules.
     if access.strict() {
@@ -166,6 +174,9 @@ async fn git(access: Access, args: Value) -> Result<String, String> {
     let out = String::from_utf8_lossy(&output.stdout).into_owned();
     let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
     let code = output.status.code().unwrap_or(-1);
+    if no_git_in_the_walls(code, &err) {
+        return Err(NO_SANDBOX_GIT.into());
+    }
     let cut = if out.chars().count() > GIT_OUTPUT_CHARS { "Output cut at 60000 characters: narrow it (a path, -n, --stat)." } else { "" };
     if args.get("format").map(pystr).unwrap_or_else(|| "text".into()).trim().to_lowercase() == "json" {
         let mut payload = Map::new();
@@ -211,6 +222,14 @@ mod tests {
         assert_eq!(super::named_path("C:/repo/a.txt").as_deref(), Some("C:/repo/a.txt"), "a drive letter is no revision");
         assert_eq!(super::named_path("--stat"), None);
         assert_eq!(super::named_path("HEAD:"), None);
+    }
+
+    #[test]
+    fn a_sandbox_without_git_names_the_setup_that_brings_it() {
+        assert!(super::no_git_in_the_walls(125, "sandbox walls: can't start git: program not found"));
+        assert!(!super::no_git_in_the_walls(128, "fatal: not a git repository"));
+        assert!(!super::no_git_in_the_walls(125, "sandbox walls: the rules file is gone"), "another reason stays as it is said");
+        assert!(super::NO_SANDBOX_GIT.contains("sandbox_setup(runtime='git')"));
     }
 
     fn refused(command: &str, args: &[&str]) -> String {

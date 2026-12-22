@@ -899,7 +899,9 @@ pub fn sandbox_env_on(sandbox: &Path, extra: &Map<String, Value>, letters: Optio
     sandbox_env_with(sandbox, extra, letters, preload.as_deref())
 }
 
-/// What every node inside the Windows walls loads first: a recursive `mkdir` refused with
+/// What every node inside the Windows walls loads first. Windows' own realpath answers the
+/// folder behind a drive letter, which the walls deny (Vite's first build failed on it): the
+/// answer is put back on the letter. And a recursive `mkdir` refused with
 /// EPERM is tried again. Inside the walls a folder another thread is creating at that moment
 /// answers EPERM for a few milliseconds (unwalled Windows answers ENOENT or EEXIST, which
 /// node handles), and `npm install` then fails on its first scoped package.
@@ -1440,9 +1442,16 @@ pub(super) mod tests {
         for name in ["fs.mkdirSync = ", "fs.mkdir = ", "fs.promises.mkdir = "] {
             assert_eq!(NODE_PRELOAD.matches(name).count(), 1, "{name}");
         }
-        // Nothing else of fs is replaced, and it reads no file and no variable.
-        assert!(NODE_PRELOAD.split("fs.").skip(1).all(|rest| rest.starts_with("mkdir") || rest.starts_with("promises")));
-        assert!(!NODE_PRELOAD.contains("process.env") && !NODE_PRELOAD.contains("readFile"));
+        // Windows' own realpath leaves the letters (Vite: `Cannot read directory "C:/"`): its answer
+        // is put back on them, in all three forms.
+        for name in ["fs.realpathSync.native = ", "fs.realpath.native = ", "fs.promises.realpath = "] {
+            assert_eq!(NODE_PRELOAD.matches(name).count(), 1, "{name}");
+        }
+        // Nothing else of fs is replaced, it reads no file, and of the environment only the two
+        // variables that name a letter.
+        assert!(NODE_PRELOAD.split("fs.").skip(1).all(|rest| ["mkdir", "promises", "realpath"].iter().any(|known| rest.starts_with(known))));
+        assert!(NODE_PRELOAD.split("process.env.").skip(1).all(|rest| rest.starts_with("HOMEDRIVE") || rest.starts_with("CARGO_TARGET_DIR")));
+        assert!(!NODE_PRELOAD.contains("readFile"));
     }
 
     #[test]

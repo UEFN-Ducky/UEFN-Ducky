@@ -737,7 +737,7 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
     _, linux = steps_of("linux-tests.yml", "walls")
     for steps, build, first_set, vm_only, exe in (
         (win, "VM build", "Tests", "${{ steps.caps.outputs.supported == 'true' && matrix.cap == 'wsl' }}", "native_launcher\\target\\debug\\Ducky-Backend.exe"),
-        (mac, "Build", "Test sets", "${{ steps.cap.outputs.ok == 'true' && matrix.mode == 'vm' && matrix.skip == '' }}", "native_launcher/target/backend/Ducky-Backend"),
+        (mac, "Build", "Test sets", "${{ steps.cap.outputs.ok == 'true' && matrix.mode == 'vm' && matrix.skip == '' }}", "native_launcher/target/debug/Ducky-Backend"),
         (linux, "VM build", "Tests", "steps.probe.outputs.supported == 'true' && steps.list.outputs.listed != '0' && matrix.vm", "native_launcher/target/debug/Ducky-Backend"),
     ):
         names = [s.get("name") for s in steps]
@@ -865,8 +865,8 @@ def test_the_idle_soak_watches_a_30_minute_window_and_the_restart_soak_is_unchan
 
     mac = yaml.safe_load((wf / "macos-tests.yml").read_text(encoding="utf-8"))
     pick = next(s for s in mac["jobs"]["walls-select"]["steps"] if s.get("id") == "pick")["run"]
-    assert '("vm-x64-soak-idle", "", "soak_live_idle_window_stays_flat", False, 120),' in pick
-    assert '("vm-x64-soak-cycles", "", "soak_live_restart_cycles_leave_no_orphans", False, 180),' in pick
+    assert '("vm-x64-soak-idle", "", "soak_live_idle_window_stays_flat", False, 180),' in pick
+    assert '("vm-x64-soak-cycles", "", "soak_live_restart_cycles_leave_no_orphans", False, 300),' in pick
     sets = next(s for s in mac["jobs"]["walls"]["steps"] if s.get("name") == "Test sets")["run"]
     assert '[ "$JOB_ID" != vm-x64-soak-idle ] || export DUCKY_SOAK_MINUTES=30' in sets
 

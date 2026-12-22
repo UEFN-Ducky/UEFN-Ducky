@@ -428,6 +428,35 @@ fn limit(args: &Fields, default: usize) -> usize {
     args.get("limit").and_then(Value::as_u64).map_or(default, |n| n as usize)
 }
 
+/// The sandboxes' sizes on disk, as the tab shows them (`overview::Sizes::shown`).
+static TAB_SIZES: std::sync::LazyLock<Arc<crate::sandbox::overview::Sizes>> = std::sync::LazyLock::new(crate::sandbox::overview::Sizes::production);
+
+/// The chats a page of rows belongs to, once each.
+fn row_chats(out: &Value) -> Vec<String> {
+    let chats: std::collections::BTreeSet<&str> = out["items"].as_array().into_iter().flatten().filter_map(|r| r["owner_chat"].as_str()).filter(|c| !c.is_empty()).collect();
+    chats.into_iter().map(String::from).collect()
+}
+
+/// Each row says its chat's title (a sandbox was listed by its chat's id), and a sandbox its
+/// size on disk once that was measured.
+fn name_rows(out: &mut Value, titles: &std::collections::HashMap<String, String>, size: &dyn Fn(&str) -> Option<u64>) {
+    for row in out["items"].as_array_mut().into_iter().flatten() {
+        let chat = row["owner_chat"].as_str().unwrap_or_default().to_string();
+        let title = titles.get(&chat).filter(|title| !title.trim().is_empty());
+        if let Some(title) = title {
+            row["chat_title"] = json!(title);
+        }
+        if row["kind"] == "sandbox" {
+            if let Some(title) = title {
+                row["name"] = json!(title);
+            }
+            if let Some(bytes) = size(&chat) {
+                row["disk_mb"] = json!((bytes as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0);
+            }
+        }
+    }
+}
+
 /// Serves [`SERVED`]; the rest of the catalog answers [`unsupported`]. Only reached by a
 /// local caller ([`call_in`] refuses a remote one first).
 fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
@@ -453,7 +482,14 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
                 if inv.is_none() && native.iter().all(|s| s.rows.is_empty()) {
                     no_engine()
                 } else {
-                    ok(rows::rows_with(inv.as_deref(), native, &arg(&args, "cursor"), limit(&args, 100), &arg(&args, "kind")))
+                    let mut out = ok(rows::rows_with(inv.as_deref(), native, &arg(&args, "cursor"), limit(&args, 100), &arg(&args, "kind")));
+                    let mut titles = std::collections::HashMap::new();
+                    for chat in row_chats(&out) {
+                        let title = crate::sandbox::chat_title(&api, &chat).await;
+                        titles.insert(chat, title);
+                    }
+                    name_rows(&mut out, &titles, &|chat| TAB_SIZES.shown(chat));
+                    out
                 }
             }
             "sandbox_logs" => logs_answer(inventory::shared(), &args).await,
@@ -1933,7 +1969,7 @@ fn cancel_job(args: &Fields, rows: &[Row], list: JobList, cancel: impl FnOnce(u6
 }
 
 /// `events::Event.at` (`%Y-%m-%dT%H:%M:%SZ`) in ms since 1970.
-fn utc_ms(at: &str) -> u64 {
+pub(crate) fn utc_ms(at: &str) -> u64 {
     let n = |r: std::ops::Range<usize>| at.get(r).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
     let (y, m, d) = (n(0..4), n(5..7), n(8..10));
     let (y, m) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
@@ -1971,16 +2007,12 @@ fn timeline_answer(args: &Fields, list: JobList, events: &dyn Fn(&str, &str) -> 
         .filter(|e| e.draft.service == service)
         .map(|e| {
             let d = &e.draft;
-            let (kind, text) = match d.kind {
-                Kind::Lifecycle => ("state", d.action.clone()),
-                Kind::Health => ("state", if d.ok == Some(true) { "healthy" } else { "unhealthy" }.to_string()),
-                Kind::Exit => ("state", format!("exited with code {}{}", d.exit_code.unwrap_or(-1), if d.oom_confirmed { " (out of memory)" } else { "" })),
-                Kind::Limit => ("stats", format!("memory cap {} MB", d.mb.unwrap_or(0))),
-                Kind::Stats => ("stats", format!("peak {} MB", d.mb.unwrap_or(0))),
-                Kind::Build => ("stage", format!("runs build {}", d.build.clone().unwrap_or_default())),
-                Kind::Operation => ("stage", d.detail.as_str().map(String::from).unwrap_or_else(|| d.action.clone())),
+            let kind = match d.kind {
+                Kind::Lifecycle | Kind::Health | Kind::Exit => "state",
+                Kind::Limit | Kind::Stats => "stats",
+                Kind::Build | Kind::Operation => "stage",
             };
-            (utc_ms(&e.at), e.seq, json!({"at": utc_ms(&e.at), "kind": kind, "text": text, "service": d.service}))
+            (utc_ms(&e.at), e.seq, json!({"at": utc_ms(&e.at), "kind": kind, "text": d.said(), "service": d.service}))
         })
         .filter(|(at, _, _)| *at >= since)
         .collect();
@@ -5338,6 +5370,23 @@ mod tests {
         assert_eq!(out["checks"][0]["status"], "pass");
         assert_eq!(out["checks"][1]["status"], "fail");
         assert_eq!(out["checks"][1]["fix"], "install them");
+    }
+
+    #[test]
+    fn a_row_says_its_chats_title_and_a_sandbox_its_size() {
+        use crate::sandbox::rows;
+        let native = rows::native_snapshots(vec![rows::sandbox_row("chat-a", "native"), rows::sandbox_row("chat-b", "off"), rows::app_row("chat-a", "vite", 7, 120.0, "native")]);
+        let mut out = rows::rows_with(None, native, "", 100, "");
+        assert_eq!(row_chats(&out), ["chat-a", "chat-b"], "one title read per chat");
+        let titles = std::collections::HashMap::from([("chat-a".to_string(), "Build shop API".to_string()), ("chat-b".to_string(), String::new())]);
+        name_rows(&mut out, &titles, &|chat| (chat == "chat-a").then_some(5 * 1024 * 1024));
+        let row = |id: &str| out["items"].as_array().unwrap().iter().find(|r| r["id"] == id).unwrap().clone();
+        let shop = row("sandbox:chat-a");
+        assert_eq!((&shop["name"], &shop["chat_title"], &shop["disk_mb"]), (&json!("Build shop API"), &json!("Build shop API"), &json!(5.0)));
+        let untitled = row("sandbox:chat-b");
+        assert!(untitled.get("chat_title").is_none() && untitled.get("disk_mb").is_none(), "nothing made up: {untitled}");
+        let app = row("app:chat-a/vite");
+        assert_eq!((&app["name"], &app["chat_title"]), (&json!("vite"), &json!("Build shop API")), "an app keeps its own name");
     }
 
     #[test]

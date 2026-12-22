@@ -532,7 +532,55 @@ fn container_for(chat: &str, name: &str, generation: u64) -> String {
 }
 
 fn record(ctx: &Ctx, name: &str) -> Result<Record, Problem> {
-    ctx.saved.get(ctx.chat, name).ok_or_else(|| Problem::Refused(format!("No saved container '{name}' in this chat.")))
+    known(ctx, name).ok_or_else(|| Problem::Refused(format!("No saved container '{name}' in this chat.")))
+}
+
+/// The chat's container `name` (the name it was given, or its container's): its saved record, or
+/// one an agent's `sandbox_container_create` made (`ducky-<chat>-<name>`, no record of its own),
+/// as the engine last listed it. Without it the tab's Stop and Restart and a volume attach
+/// refused every such container.
+pub fn known(ctx: &Ctx, name: &str) -> Option<Record> {
+    if let Some(rec) = ctx.saved.list(ctx.chat).into_iter().find(|rec| rec.container == name && service_name(ctx.chat, name) != Some(&rec.spec.name)) {
+        return Some(rec);
+    }
+    let name = service_name(ctx.chat, name).unwrap_or(name);
+    let container = service_container(&OwnerKey::new(ctx.chat, ctx.project), name);
+    let listed = listed_image(ctx.chat, &container);
+    known_from(ctx.saved.get(ctx.chat, name), name, container, listed)
+}
+
+/// [`known`] from its parts. A record of that same container keeps its settings and takes the
+/// image listed now: an agent's rebuild moves it to another image without telling the record.
+fn known_from(saved: Option<Record>, name: &str, container: String, listed: Option<String>) -> Option<Record> {
+    match (saved, listed) {
+        (Some(mut rec), Some(image)) if rec.container == container && rec.spec.image != image => {
+            rec.spec = Spec { image, image_id: String::new(), ..rec.spec };
+            Some(rec)
+        }
+        (Some(rec), _) => Some(rec),
+        (None, Some(image)) => {
+            let spec = Spec { name: name.into(), image, memory_mb: DEFAULT_MEMORY_MB, cpus: 1.0, ..Spec::default() };
+            Some(Record { spec, previous: None, container, generation: 1, stopped: false })
+        }
+        (None, None) => None,
+    }
+}
+
+/// The image `chat`'s `container` runs, from the shared inventory's rows (saved ones too).
+fn listed_image(chat: &str, container: &str) -> Option<String> {
+    // An image run is one-shot, never a container to keep. A unit test reads its own records,
+    // never this install's inventory.
+    if cfg!(test) || run_image::is_run_name(container) {
+        return None;
+    }
+    let row = super::inventory::shared()?.snapshot("service")?.rows.into_iter().find(|r| r.owner_chat == chat && r.name == container)?;
+    let detail: Value = serde_json::from_str(&row.detail).ok()?;
+    detail["image"].as_str().filter(|image| !image.is_empty()).map(String::from)
+}
+
+/// The service a container name of `chat` stands for (`ducky-<chat>-web` is `web`).
+pub fn service_name<'a>(chat: &str, container: &'a str) -> Option<&'a str> {
+    container.strip_prefix(&service_container(&OwnerKey::new(chat, ""), "")).filter(|name| !name.is_empty())
 }
 
 /// The container's state, read once. A VM that isn't running is never woken to answer.
@@ -819,15 +867,23 @@ fn own_image(owner: &OwnerKey, image: &str, hist: &super::builds::History) -> Re
 /// `ducky-<chat>-<service>`. The rebuild put the chat's prefix in front of a stack container
 /// ("no container with name ducky-<chat>-ducky-7d4f8670-shop-api-1", walls vm-projects-24.04).
 fn target_container(owner: &OwnerKey, service: &str) -> String {
+    if of_a_stack(owner, service) || service_name(&owner.chat, service).is_some() { service.to_string() } else { service_container(owner, service) }
+}
+
+/// Whether `service` is a container of one of the chat's stacks.
+fn of_a_stack(owner: &OwnerKey, service: &str) -> bool {
     let stacks = super::vm::stacks::project_name(&owner.chat, "");
-    if service.starts_with(&stacks) && service.len() > stacks.len() { service.to_string() } else { service_container(owner, service) }
+    service.starts_with(&stacks) && service.len() > stacks.len()
 }
 
 fn steps_with(resolver: &dyn Resolver, level: CapsLevel, owner: &OwnerKey, project: &str, verb: &str, service: &str, image: &str) -> Result<Vec<Vec<String>>, String> {
     if !matches!(verb, "create" | "rebuild") {
         return Err(format!("{verb} is a compose step, not one from an image (create or rebuild)"));
     }
-    if !ident_ok(service, 40) {
+    // The rows name a lone service by its container (`ducky-<chat>-web`): the name is what is
+    // left of it. With the chat's id in it no such name ever passed the limit.
+    let bare = service_name(&owner.chat, service).unwrap_or(service);
+    if !ident_ok(bare, if of_a_stack(owner, service) { 128 } else { 40 }) {
         return Err(format!("Not a service name: {service}"));
     }
     run_image::image_ok(image)?;
@@ -835,7 +891,7 @@ fn steps_with(resolver: &dyn Resolver, level: CapsLevel, owner: &OwnerKey, proje
     if !resolved.cached {
         resolver.pull(owner, image, &resolved, PULL_TIMEOUT).map_err(|why| unresolved_message(image, &why))?;
     }
-    let spec = Spec { name: service.into(), image: image.into(), image_id: resolved.id, memory_mb: DEFAULT_MEMORY_MB, cpus: 1.0, ..Spec::default() };
+    let spec = Spec { name: bare.into(), image: image.into(), image_id: resolved.id, memory_mb: DEFAULT_MEMORY_MB, cpus: 1.0, ..Spec::default() };
     let name = target_container(owner, service);
     let create = |container: &str| create_args(&spec, &json!({}), &BTreeMap::new(), container, &owner.chat, project, level);
     Ok(if verb == "create" {
@@ -1339,6 +1395,44 @@ mod tests {
         assert_eq!(target_container(&owner, &other), format!("ducky-chat-1-{other}"));
         let bare = crate::sandbox::vm::stacks::project_name("chat-1", "");
         assert_eq!(target_container(&owner, &bare), format!("ducky-chat-1-{bare}"), "the bare prefix is no container");
+    }
+
+    #[test]
+    fn a_lone_service_is_rebuilt_by_the_name_its_row_has() {
+        // The rows name it by its container, with the chat's whole id: longer than a service name may be.
+        let owner = OwnerKey::new("b2e65e88-ecd9-49b7-9e34-e0d9a5c51312", "box-1");
+        let row = service_container(&owner, "web");
+        assert!(row.len() > 40);
+        let registry = Registry { cached: vec!["shop/api:v2"], ..Registry::public() };
+        let by = |name: &str| steps_with(&registry, CapsLevel::Watched, &owner, "box-1", "rebuild", name, "shop/api:v2").unwrap();
+        assert_eq!(by(&row), by("web"), "one container, whichever name was given");
+        assert_eq!(by(&row).last().unwrap(), &["start".to_string(), row.clone()]);
+        assert_eq!(service_name(&owner.chat, &row), Some("web"));
+        assert_eq!(service_name("another-chat", &row), None);
+        assert!(steps_with(&registry, CapsLevel::Watched, &owner, "box-1", "create", &"x".repeat(41), "shop/api:v2").is_err());
+    }
+
+    #[test]
+    fn a_container_an_agent_made_is_known_without_a_record() {
+        let container = || "ducky-chat-1-web".to_string();
+        let made = known_from(None, "web", container(), Some("nginx:1".into())).unwrap();
+        assert_eq!((made.spec.name.as_str(), made.spec.image.as_str(), made.container.as_str(), made.spec.memory_mb), ("web", "nginx:1", "ducky-chat-1-web", DEFAULT_MEMORY_MB));
+        validate(&made.spec).expect("a definition a remount can create again");
+        // Its record (a Stop writes one) keeps its settings and follows an agent's rebuild.
+        let stopped = Record { stopped: true, ..made.clone() };
+        let moved = known_from(Some(stopped), "web", container(), Some("nginx:2".into())).unwrap();
+        assert_eq!((moved.spec.image.as_str(), moved.stopped), ("nginx:2", true));
+        // A container the tab made has a name of its own: another one's listing never changes it.
+        let tabs = Record { container: "ducky-chat-1-web-1".into(), ..made };
+        assert_eq!(known_from(Some(tabs.clone()), "web", container(), Some("nginx:9".into())), Some(tabs));
+        assert_eq!(known_from(None, "web", container(), None), None);
+        // A record is found by its container's name too (the rows and the baseline name it so).
+        let (w, p) = (world(), podman(EngineState::Ready, "", ""));
+        let c = ctx(&w, &p, CapsLevel::Total);
+        create(&c, &web()).unwrap();
+        assert_eq!(known(&c, "ducky-chat-1-web-1").map(|rec| rec.spec.name).as_deref(), Some("web"));
+        assert_eq!(known(&c, "web").map(|rec| rec.container).as_deref(), Some("ducky-chat-1-web-1"));
+        assert_eq!(known(&c, "nobody"), None);
     }
 
     #[test]

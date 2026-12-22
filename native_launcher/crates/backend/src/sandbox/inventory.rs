@@ -859,6 +859,12 @@ pub(crate) mod tests {
                 restart_during: Mutex::new(None),
             })
         }
+        /// A running engine that lists `rows`.
+        pub(crate) fn listing(rows: Vec<Row>) -> Arc<Self> {
+            let probe = Self::new(EngineState::Ready, 0);
+            *probe.rows.lock().unwrap() = rows;
+            probe
+        }
         pub(crate) fn calls(&self) -> usize {
             self.calls.load(Ordering::SeqCst)
         }

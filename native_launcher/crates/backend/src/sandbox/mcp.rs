@@ -278,9 +278,24 @@ fn lies_in(exe: &Path, sandbox: &Path) -> bool {
     paths::norm(folder).join(name).starts_with(paths::norm(sandbox))
 }
 
-/// Where a stdio server may start, or why it may not.
+/// A bare name (`node`, `uvx`) that is no file of the work folder: the runtime `sandbox_launch`
+/// starts for the same name, looked up on the sandbox's own PATH.
 #[allow(clippy::disallowed_methods)] // called in spawn_blocking
-fn stdio_target(sandbox: &Path, conv_id: &str, command: &str, cwd: &str) -> Result<(PathBuf, PathBuf), String> {
+fn on_the_path(sandbox: &Path, command: &str, path: &str) -> Option<PathBuf> {
+    let bare = !command.contains(['/', '\\', ':']) && !sandbox.join("work").join(command).is_file();
+    bare.then(|| crate::terminals::shells::which_in(command, std::ffi::OsStr::new(path))).flatten()
+}
+
+/// Where a stdio server may start, or why it may not. `path`: the sandbox's own PATH.
+#[allow(clippy::disallowed_methods)] // called in spawn_blocking
+fn stdio_target(sandbox: &Path, conv_id: &str, command: &str, cwd: &str, path: &str) -> Result<(PathBuf, PathBuf), String> {
+    if let Some(exe) = on_the_path(sandbox, command, path) {
+        let workdir = if cwd.is_empty() { sandbox.join("work") } else { PathBuf::from(cwd) };
+        if !paths::is_sandbox_path(&workdir, conv_id) {
+            return Err("cwd must be inside this chat's sandbox.".into());
+        }
+        return Ok((exe, workdir));
+    }
     let mut exe = PathBuf::from(command);
     if !exe.is_absolute() {
         exe = sandbox.join("work").join(exe);
@@ -328,10 +343,10 @@ pub async fn call(api: &Arc<Api>, conv_id: &str, command: &str, args: Vec<String
         let (walls, vm) = (mcp_session::walls(), mcp_session::vm_for());
         let tag = crate::api::uuid4();
         let target = tokio::task::spawn_blocking(move || -> Result<_, String> {
-            let (exe, workdir) = stdio_target(&box_dir, &cid, &cmd, &dir)?;
             // The helper keeps the variables the caller passed; the rest stays out.
             let env_keep: Vec<String> = env.keys().cloned().collect();
             let run_env = paths::sandbox_env(&box_dir, &env);
+            let (exe, workdir) = stdio_target(&box_dir, &cid, &cmd, &dir, run_env.get("PATH").map_or("", String::as_str))?;
             if let Some(vm) = vm(&box_dir) {
                 // In the VM box only the caller's variables travel: host paths mean nothing there.
                 let pass: Vec<(String, String)> = env_keep.iter().filter_map(|name| run_env.get(name).map(|value| (name.clone(), value.clone()))).collect();
@@ -411,9 +426,30 @@ mod tests {
     fn a_missing_program_is_named_missing() {
         let sandbox = paths::root().join("chat-mcp-1");
         let missing = sandbox.join("work").join("dist").join("UEFN-Ducky-Bridge.exe");
-        let said = stdio_target(&sandbox, "chat-mcp-1", &missing.to_string_lossy(), "").unwrap_err();
+        let said = stdio_target(&sandbox, "chat-mcp-1", &missing.to_string_lossy(), "", "").unwrap_err();
         assert_eq!(said, format!("No program at {}.", missing.to_string_lossy()));
-        assert_eq!(stdio_target(&sandbox, "chat-mcp-1", "dist/x.exe", "").unwrap_err(), format!("No program at {}.", sandbox.join("work").join("dist/x.exe").to_string_lossy()));
+        assert_eq!(stdio_target(&sandbox, "chat-mcp-1", "dist/x.exe", "", "").unwrap_err(), format!("No program at {}.", sandbox.join("work").join("dist/x.exe").to_string_lossy()));
+    }
+
+    #[test]
+    fn a_runtime_is_found_by_its_bare_name_as_a_launch_finds_it() {
+        let base = std::env::temp_dir().join(format!("ducky-mcp-path-{}", crate::api::uuid4()));
+        let (sandbox, tools) = (base.join("box"), base.join("tools"));
+        std::fs::create_dir_all(sandbox.join("work")).unwrap();
+        std::fs::create_dir_all(&tools).unwrap();
+        let file = |name: &str| if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+        let node = tools.join(file("node"));
+        std::fs::write(&node, "").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&node, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let path = tools.to_string_lossy().into_owned();
+        assert_eq!(on_the_path(&sandbox, "node", &path).map(|p| paths::norm(&p)), Some(paths::norm(&node)));
+        // Never for a path, and the sandbox's own program of that name wins.
+        assert_eq!(on_the_path(&sandbox, "tools/node", &path), None);
+        std::fs::write(sandbox.join("work").join("node"), "").unwrap();
+        assert_eq!(on_the_path(&sandbox, "node", &path), None);
+        assert_eq!(on_the_path(&sandbox, "nowhere", &path), None);
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

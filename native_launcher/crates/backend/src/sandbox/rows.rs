@@ -246,6 +246,8 @@ pub fn parse_ps(text: &str) -> Result<Vec<Row>, String> {
                 "image": c["Image"], "pod": c["PodName"].as_str().unwrap_or_default(), "infra": c["IsInfra"].as_bool().unwrap_or(false),
                 "ports": ports, "networks": c["Networks"].as_array().cloned().unwrap_or_default(), "created": c["Created"].as_f64().unwrap_or(0.0),
                 "project": label(labels, "com.docker.compose.project"), "service": label(labels, "com.docker.compose.service"),
+                // The name its chat gave a lone container (its own has the chat in front and may count up).
+                "given": label(labels, "ducky.container"),
                 "cluster": cluster, "box": !label(labels, "ducky.box").is_empty() || name.starts_with("ducky-box"),
                 // For the baseline (`inventory::services`): health from the status text, restarts,
                 // start time, a revision label and config-hash labels (never env or other labels).
@@ -416,6 +418,23 @@ pub fn chat_rows(inv: &Inventory) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+/// The ports of this PC that `chat`'s running containers publish (`""`: every chat's), from a
+/// current listing only. A pod's are on its infra container too; Ducky's own box is nobody's.
+pub fn published_ports(inv: &Inventory, chat: &str) -> Vec<u16> {
+    let Some(snap) = inv.snapshot("service").filter(|snap| snap.live) else { return Vec::new() };
+    let mut ports: Vec<u16> = snap
+        .rows
+        .iter()
+        .filter(|r| r.state == "running" && !r.owner_chat.is_empty() && (chat.is_empty() || r.owner_chat == chat))
+        .filter_map(|r| serde_json::from_str::<Value>(&r.detail).ok())
+        .filter(|d| d["box"] != true)
+        .flat_map(|d| d["ports"].as_array().into_iter().flatten().filter_map(|p| p.as_u64().and_then(|n| u16::try_from(n).ok())).collect::<Vec<_>>())
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
 }
 
 /// The same rows per container, for the Logs pane (`vm::logs::find`).

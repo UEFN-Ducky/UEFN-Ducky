@@ -91,8 +91,28 @@ pub struct Draft {
     pub detail: Value,
 }
 
-#[derive(Clone, Debug, Serialize)]
+impl Draft {
+    /// The event in words: what its caller wrote, else what its fields say.
+    pub fn said(&self) -> String {
+        if let Some(text) = self.detail.as_str().or_else(|| self.detail["message"].as_str()).filter(|text| !text.trim().is_empty()) {
+            return text.to_string();
+        }
+        match self.kind {
+            Kind::Lifecycle | Kind::Operation => self.action.clone(),
+            Kind::Health => if self.ok == Some(true) { "healthy" } else { "unhealthy" }.to_string(),
+            Kind::Exit => format!("exited with code {}{}", self.exit_code.unwrap_or(-1), if self.oom_confirmed { " (out of memory)" } else { "" }),
+            Kind::Limit => format!("memory cap {} MB", self.mb.unwrap_or(0)),
+            Kind::Stats => format!("peak {} MB", self.mb.unwrap_or(0)),
+            Kind::Build => format!("runs build {}", self.build.clone().unwrap_or_default()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Event {
+    /// Its place among every project's events (`seq` counts one project's).
+    #[serde(skip)]
+    pub order: u64,
     pub seq: u64,
     /// UTC, `%Y-%m-%dT%H:%M:%SZ`.
     pub at: String,
@@ -154,19 +174,20 @@ impl Store {
     /// All recorded events shaped for `sandbox_events` (`agent_reads::Feed::events`).
     pub fn agent_events(&self) -> Vec<crate::sandbox::tools::agent_reads::Event> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let now = crate::sandbox::tools::agent_reads::now_ms();
         let mut out = Vec::new();
         for ((owner, _), ring) in &inner.rings {
             for e in &ring.events {
-                let message = e.draft.detail["message"].as_str().unwrap_or_default().to_string();
+                let kind = serde_json::to_value(e.draft.kind).ok().and_then(|k| k.as_str().map(String::from)).unwrap_or_default();
                 out.push(crate::sandbox::tools::agent_reads::Event {
-                    seq: e.seq,
-                    at_ms: now,
+                    // A chat has more than one project here: their own numbers would mix up a
+                    // reader that pages by the last one it saw.
+                    seq: e.order,
+                    at_ms: crate::sandbox::panel::utc_ms(&e.at),
                     owner_chat: owner.clone(),
                     project: String::new(),
                     name: e.draft.service.clone(),
-                    kind: e.draft.action.clone(),
-                    message,
+                    kind: if e.draft.action.is_empty() { kind } else { e.draft.action.clone() },
+                    message: e.draft.said(),
                 });
             }
         }
@@ -197,7 +218,7 @@ impl Store {
         }
         ring.last_seq += 1;
         let seq = ring.last_seq;
-        ring.events.push_back(Event { seq, at: crate::skills::memory::iso_now(), draft });
+        ring.events.push_back(Event { order: tick, seq, at: crate::skills::memory::iso_now(), draft });
         while ring.events.len() > MAX_EVENTS {
             if let Some(span) = ring.events.pop_front().and_then(|e| e.draft.span) {
                 ring.spans.remove(&span);
@@ -465,6 +486,21 @@ mod tests {
         store.append("a", "p", Draft { ok: Some(true), ..ev("web", Kind::Health) });
         assert_eq!(store.diagnose(Reader::Ui, "a", "p", "web").unwrap()["state"], "ok");
         assert_eq!(store.diagnose(Reader::Ui, "a", "p", "nope").unwrap()["state"], "unknown");
+    }
+
+    #[test]
+    fn an_agent_reads_every_event_in_words_and_in_order() {
+        let store = Store::default();
+        store.append("a", "p", Draft { action: "restart".into(), detail: json!("restart started"), ..ev("api", Kind::Operation) });
+        store.append("a", "a", Draft { action: "build".into(), detail: json!({"message": "build done"}), ..ev("web:1", Kind::Build) });
+        store.append("a", "p", Draft { exit_code: Some(137), oom_confirmed: true, ..ev("api", Kind::Exit) });
+        let mut seen = store.agent_events();
+        seen.sort_by_key(|e| e.seq);
+        let said: Vec<(&str, &str, &str)> = seen.iter().map(|e| (e.name.as_str(), e.kind.as_str(), e.message.as_str())).collect();
+        assert_eq!(said, [("api", "restart", "restart started"), ("web:1", "build", "build done"), ("api", "exit", "exited with code 137 (out of memory)")]);
+        assert_eq!(seen.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 2, 3], "one number for the whole chat, so `since` misses none");
+        let now = crate::sandbox::tools::agent_reads::now_ms();
+        assert!(seen.iter().all(|e| now.saturating_sub(e.at_ms) < 60_000), "when it happened");
     }
 
     #[test]

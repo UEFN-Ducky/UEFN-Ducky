@@ -240,7 +240,7 @@ fn ask(request: Request, what: String) -> Planned {
 pub fn plan_create(ops: &Operations, feed: &dyn Feed, me: &Caller, held: &Previews, revision: &str, now: u64) -> Planned {
     let key = format!("agent:{}", revision.trim());
     if let Some(job) = existing(ops, me, &key) {
-        return Planned::Done(job_view(&job));
+        return Planned::Done(action_view(&job));
     }
     match preflight(feed, me, held, revision, "create", now) {
         Err(why) => Planned::Done(why),
@@ -263,7 +263,7 @@ pub fn plan_service_action(ops: &Operations, feed: &dyn Feed, me: &Caller, held:
         }
         let key = format!("agent:{}", revision.trim());
         if let Some(job) = existing(ops, me, &key) {
-            return Planned::Done(job_view(&job));
+            return Planned::Done(action_view(&job));
         }
         return match preflight(feed, me, held, revision, "rebuild", now) {
             Err(why) => Planned::Done(why),
@@ -301,13 +301,42 @@ pub fn submit(ops: Arc<Operations>, request: Request, wait: Duration) -> Value {
         let _ = tx.send(runner.start(request));
     });
     match rx.recv_timeout(wait) {
-        Ok(Ok(job)) => job_view(&job),
+        Ok(Ok(job)) => action_view(&job),
         Ok(Err(e)) => op_failed(&e),
         Err(_) => match ops.list(&chat).into_iter().find(|j| j.key == key && j.owner == who) {
-            Some(job) => job_view(&job),
+            Some(job) => action_view(&job),
             None => json!({"ok": true, "phase": "submitted", "note": "Call again with the same arguments to see the job."}),
         },
     }
+}
+
+/// The job an action answers with: one that already ended failed is not ok, with why. A stop
+/// of a container Podman didn't know answered `ok: true` next to `state: failed`.
+fn action_view(job: &Job) -> Value {
+    let mut out = job_view(job);
+    if let JobState::Failed(why) | JobState::Uncertain(why) = &job.state {
+        out["ok"] = json!(false);
+        out["code"] = out["failure_code"].clone();
+        out["error"] = json!(why);
+    }
+    out
+}
+
+/// What `sandbox_image_build` is asked for a service made from `files` (relative to the
+/// sandbox's work folder): the folder of its Dockerfile (or Containerfile) is the context, the
+/// service's name the tag.
+pub fn files_build(service: &str, files: &[String]) -> Result<Value, Value> {
+    let is_recipe = |file: &&String| {
+        let name = file.rsplit(['/', '\\']).next().unwrap_or_default().to_lowercase();
+        matches!(name.as_str(), "dockerfile" | "containerfile") || name.starts_with("dockerfile.") || name.ends_with(".dockerfile")
+    };
+    let Some(recipe) = files.iter().find(is_recipe) else {
+        return Err(bad("files needs a Dockerfile (or Containerfile) to build the service from; give one, or an image."));
+    };
+    let recipe = recipe.replace('\\', "/");
+    let recipe = if recipe.starts_with("work/") { recipe } else { format!("work/{recipe}") };
+    let context = recipe.rsplit_once('/').map_or("work", |(folder, _)| folder);
+    Ok(json!({"context": context, "dockerfile": recipe, "tag": service.to_lowercase().replace('/', "-")}))
 }
 
 /// The owner keys the caller's own jobs carry: the chat in its project ([`owner`]), and the
@@ -412,7 +441,7 @@ pub fn schemas() -> Value {
         "sandbox_project_preview": {"type": "object", "required": ["service"], "properties": {
             "service": text("The service to create or rebuild."),
             "image": text("An image reference (name:tag or name@sha256:...). Give this or files."),
-            "files": {"type": "array", "maxItems": MAX_FILES, "items": {"type": "string"}, "description": "Project-relative files the service is built from."},
+            "files": {"type": "array", "maxItems": MAX_FILES, "items": {"type": "string"}, "description": "The files the service is built from, relative to the sandbox's work folder, its Dockerfile among them. Its folder is built into an image first."},
             "pretty": {"type": "boolean"},
         }},
         "sandbox_container_create": {"type": "object", "required": ["revision"], "properties": {
@@ -580,6 +609,38 @@ mod tests {
         for state in [JobState::Queued, JobState::Running, JobState::Succeeded, JobState::Uncertain("look".into())] {
             assert_eq!(job_view(&job(state.clone()))["changed_resources"], json!(["probe"]), "{state:?}");
         }
+    }
+
+    #[test]
+    fn an_action_whose_job_failed_is_not_ok() {
+        use crate::sandbox::operations::Kind;
+        let job = |state: JobState| Job {
+            id: 1,
+            key: OperationKey("agent:stop:api:0".into()),
+            owner: OwnerKey::new("chat-a", "shop"),
+            resource: "api".into(),
+            generation: Generation(0),
+            kind: Kind::Run,
+            state,
+            outcome: None,
+            progress: vec![],
+            journal_error: None,
+        };
+        let out = action_view(&job(JobState::Failed("exit code 125: no container with name \"api\"".into())));
+        assert_eq!((&out["ok"], &out["code"], &out["state"]), (&json!(false), &json!("failed"), &json!("failed")), "{out}");
+        assert!(out["error"].as_str().unwrap().contains("no container"), "{out}");
+        for state in [JobState::Queued, JobState::Running, JobState::Succeeded] {
+            assert_eq!(action_view(&job(state.clone()))["ok"], true, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn a_service_from_files_builds_its_dockerfiles_folder() {
+        let files = |list: &[&str]| list.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+        assert_eq!(files_build("Shop/api", &files(&["api/app.py", "api/Dockerfile"])).unwrap(), json!({"context": "work/api", "dockerfile": "work/api/Dockerfile", "tag": "shop-api"}));
+        assert_eq!(files_build("web", &files(&["work/web/Containerfile"])).unwrap()["context"], "work/web");
+        assert_eq!(files_build("web", &files(&["Dockerfile"])).unwrap()["context"], "work");
+        assert_eq!(files_build("web", &files(&["web/app.py"])).unwrap_err()["code"], "bad_request");
     }
 
     #[test]

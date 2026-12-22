@@ -216,7 +216,7 @@ fn allow_local<'a>(_api: &'a Arc<Api>, conv_id: &'a str, _args: &'a Fields) -> A
 }
 
 fn ports<'a>(_api: &'a Arc<Api>, conv_id: &'a str, _args: &'a Fields) -> Answer<'a> {
-    Box::pin(async move { Ok(json!({"ok": true, "ports": super::owned_ports(conv_id).await})) })
+    Box::pin(async move { Ok(json!({"ok": true, "ports": super::served_ports(conv_id).await})) })
 }
 
 fn http<'a>(_api: &'a Arc<Api>, conv_id: &'a str, args: &'a Fields) -> Answer<'a> {
@@ -244,7 +244,7 @@ fn setup<'a>(_api: &'a Arc<Api>, conv_id: &'a str, args: &'a Fields) -> Answer<'
 fn mcp_call<'a>(api: &'a Arc<Api>, conv_id: &'a str, args: &'a Fields) -> Answer<'a> {
     Box::pin(async move {
         let calls = args.get("calls").and_then(Value::as_array).cloned().unwrap_or_default();
-        let owned = if text(args, "url").is_empty() { Vec::new() } else { super::owned_ports(conv_id).await };
+        let owned = if text(args, "url").is_empty() { Vec::new() } else { super::served_ports(conv_id).await };
         Ok(mcp::call(api, conv_id, &text(args, "command"), strings(args.get("args")), &text(args, "url"), calls, truthy(args, "list_tools"), object(args, "env"), &text(args, "cwd"), number(args, "timeout_s", 300.0), &owned).await)
     })
 }

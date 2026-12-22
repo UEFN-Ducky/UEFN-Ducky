@@ -17,6 +17,9 @@ use serde_json::{json, Value};
 pub mod agent_reads;
 #[path = "agent_actions.rs"]
 pub mod agent_actions;
+#[path = "agent_feed.rs"]
+pub mod agent_feed;
+pub use agent_feed::InventoryFeed;
 // The skill's examples (sandbox_projects.md) checked against these tools' schemas (S8.48).
 #[cfg(test)]
 #[path = "projects_skill_tests.rs"]
@@ -148,33 +151,6 @@ pub fn action_tools() -> HashMap<&'static str, Run> {
 // ponytail: kept empty because `mcp::catalog`'s tests still name it; its owner drops it with the `live` flip.
 pub fn planned_tools() -> HashMap<&'static str, Run> {
     HashMap::new()
-}
-
-/// The shared inventory (S6.19b) as the reads' feed: its cached rows only, never a probe.
-pub struct InventoryFeed(pub Arc<Inventory>);
-
-impl agent_reads::Feed for InventoryFeed {
-    fn resources(&self) -> Vec<agent_reads::Resource> {
-        self.0
-            .snapshots()
-            .into_iter()
-            .flat_map(|snap| {
-                let seen = snap.last_seen_ms.unwrap_or(0);
-                snap.rows.into_iter().filter(|r| !super::rows::ducky_own(r)).map(move |r| {
-                    // A service's health check as podman's status read it (`rows`: healthy,
-                    // unhealthy, starting); none when it has no check.
-                    let health = serde_json::from_str::<Value>(&r.detail).ok().and_then(|d| d["health"].as_str().map(String::from)).unwrap_or_default();
-                    agent_reads::Resource { id: r.id, kind: r.kind, name: r.name, owner_chat: r.owner_chat, state: r.state, detail: r.detail, health, updated_ms: seen, ..Default::default() }
-                })
-            })
-            .collect()
-    }
-    fn jobs(&self) -> Vec<agent_reads::Job> {
-        Vec::new()
-    }
-    fn events(&self) -> Vec<agent_reads::Event> {
-        super::events::store().agent_events()
-    }
 }
 
 /// What the scoped tools read: a feed a service connected, else the shared inventory; `None`
@@ -468,29 +444,57 @@ async fn sandbox_clear(args: Value, who: Value) -> Value {
 
 // The reads take scope from `who` only: a `conv_id` in the arguments is never looked at.
 async fn sandbox_inventory(args: Value, who: Value) -> Value {
-    fresh_services().await;
     let (kind, cursor) = (arg_str(&args, "kind"), arg_str(&args, "cursor"));
+    fresh(shelves_of(&kind)).await;
     reply(&args, &agent_reads::answer(&who, scoped_feed(), |feed, me| agent_reads::inventory(feed, me, &kind, &cursor)))
 }
 
 async fn sandbox_inspect_service(args: Value, who: Value) -> Value {
-    fresh_services().await;
-    let name = arg_str(&args, "name");
-    reply(&args, &agent_reads::answer(&who, scoped_feed(), |feed, me| agent_reads::inspect_service(feed, me, &name)))
+    fresh(&["service"]).await;
+    let asked = arg_str(&args, "name");
+    let row = my_container(&who, &asked);
+    let name = row.as_ref().map_or(asked, |row| row.name.clone());
+    let mut out = agent_reads::answer(&who, scoped_feed(), |feed, me| agent_reads::inspect_service(feed, me, &name));
+    if let Some(row) = row.filter(|_| out["ok"] == true) {
+        let lines = tokio::task::spawn_blocking(move || super::vm::production().map(|engine| agent_feed::last_lines(engine.as_ref(), &row.owner_chat, &row.name)).unwrap_or_default());
+        out["log_excerpt"] = json!(agent_reads::excerpt(&lines.await.unwrap_or_default()));
+    }
+    reply(&args, &out)
 }
 
-/// An agent's read sees the services as they are without the tab open: a `service` shelf
-/// never listed, or stale (nothing lists it when no tab ticks), is listed once now. A
-/// sleeping engine isn't probed (`Inventory::refresh`). No loop, no timer.
-pub(crate) fn services_fresh(inv: &Inventory) {
-    if inv.snapshot("service").is_none_or(|s| s.stale) {
-        inv.refresh("service");
+/// The calling chat's container an agent names (`agent_feed::container`).
+fn my_container(who: &Value, asked: &str) -> Option<inventory::Row> {
+    let me = agent_reads::caller(who)?;
+    agent_feed::container(&*inventory::shared()?, &me.chat, asked)
+}
+
+/// The engine listings a read of `kind` needs: stacks and networks are made from the services.
+fn shelves_of(kind: &str) -> &'static [&'static str] {
+    match kind.trim() {
+        "" | "all" => &["service", "image", "cluster"],
+        "image" => &["image"],
+        "cluster" => &["cluster"],
+        "volume" => &[],
+        _ => &["service"],
     }
 }
 
-async fn fresh_services() {
-    if let Some(inv) = inventory::shared() {
-        let _ = tokio::task::spawn_blocking(move || services_fresh(&inv)).await;
+/// An agent's read sees the engine as it is without the tab open: a shelf never listed, or
+/// stale (nothing lists it when no tab ticks), is listed once now. A sleeping engine isn't
+/// probed (`Inventory::refresh`). No loop, no timer.
+pub(crate) fn shelf_fresh(inv: &Inventory, kind: &str) {
+    if inv.snapshot(kind).is_none_or(|s| s.stale) {
+        inv.refresh(kind);
+    }
+}
+
+pub(crate) fn services_fresh(inv: &Inventory) {
+    shelf_fresh(inv, "service");
+}
+
+async fn fresh(kinds: &'static [&'static str]) {
+    if let Some(inv) = inventory::shared().filter(|_| !kinds.is_empty()) {
+        let _ = tokio::task::spawn_blocking(move || kinds.iter().for_each(|kind| shelf_fresh(&inv, kind))).await;
     }
 }
 
@@ -509,8 +513,17 @@ async fn sandbox_job_status(args: Value, who: Value) -> Value {
 }
 
 async fn sandbox_project_preview(args: Value, who: Value) -> Value {
-    let (service, image) = (arg_str(&args, "service"), arg_str(&args, "image"));
+    let (asked, image) = (arg_str(&args, "service"), arg_str(&args, "image"));
+    fresh(&["service"]).await;
+    // A service that exists is a rebuild, whichever of its names was given. A stack's service only
+    // by its stack (`shop/web`): a bare `web` may be a new service next to it.
+    let there = my_container(&who, &asked).filter(|row| super::part_of(row).is_none() || row.name == asked.trim() || asked.contains('/'));
+    let service = there.map_or(asked, |row| row.name);
     let files: Vec<String> = list(&args, "files").iter().map(pystr).collect();
+    // Said now, not after the Allow card of the create: these files hold nothing to build from.
+    if let Some(Err(no)) = (!files.is_empty()).then(|| agent_actions::files_build(&service, &files)) {
+        return reply(&args, &no);
+    }
     let now = agent_reads::now_ms();
     reply(&args, &agent_reads::answer(&who, scoped_feed(), |feed, me| agent_actions::preview(feed, me, agent_actions::previews(), &service, &image, &files, now)))
 }
@@ -522,9 +535,59 @@ async fn sandbox_container_create(args: Value, who: Value) -> Value {
 }
 
 async fn sandbox_service_action(args: Value, who: Value) -> Value {
-    let (name, action, revision) = (arg_str(&args, "name"), arg_str(&args, "action"), arg_str(&args, "revision"));
+    let (asked, action, revision) = (arg_str(&args, "name"), arg_str(&args, "action"), arg_str(&args, "revision"));
+    fresh(&["service"]).await;
+    let row = my_container(&who, &asked);
+    if let Some(out) = part_action(&args, &who, row.as_ref(), &action).await {
+        return reply(&args, &out);
+    }
+    let name = row.map_or(asked, |row| row.name);
     let now = agent_reads::now_ms();
     acted(&args, &who, |ops, feed, me| agent_actions::plan_service_action(ops, feed, me, agent_actions::previews(), &name, &action, &revision, now)).await
+}
+
+/// Start, stop, restart or recover of a stack's service or a Kubernetes-file pod's container:
+/// its own compose or pod command, as the tab's buttons run it (`super::part_action`). As a
+/// lone container it was asked for by a name this chat never made ("no such container").
+/// `None`: not such a part (or an action [`agent_actions`] answers), go on.
+async fn part_action(args: &Value, who: &Value, row: Option<&inventory::Row>, action: &str) -> Option<Value> {
+    let row = row.filter(|row| super::part_of(row).is_some())?.clone();
+    // Compose and pods have no "recover": bringing the stopped one up again is their start.
+    let action: &'static str = match action.trim() {
+        "recover" | "start" => "start",
+        "stop" => "stop",
+        "restart" => "restart",
+        _ => return None,
+    };
+    if args.get("conv_id").is_some() {
+        return Some(agent_reads::failed("This tool acts on this chat only.", "untrusted_caller"));
+    }
+    let what = format!("{}{} {}", action[..1].to_uppercase(), &action[1..], row.name);
+    let why = approved(who, &what, &row.name).await;
+    if !why.is_empty() {
+        return Some(json!({"ok": false, "error": why}));
+    }
+    let (name, chat) = (row.name.clone(), row.owner_chat.clone());
+    let out = tokio::task::spawn_blocking(move || super::part_action(&row, action)).await;
+    let mut out = out.unwrap_or_else(|_| agent_reads::failed("The action stopped unexpectedly.", "internal"));
+    noted(&chat, &name, super::events::Kind::Lifecycle, action, &out);
+    if out["ok"] == true {
+        out["changed_resources"] = json!([name]);
+    }
+    Some(out)
+}
+
+/// What a tool did to `name`, on the chat's own timeline (`sandbox_events`): the engine's
+/// events are about single containers, so a build, a stack or a cap change left no line.
+fn noted(chat: &str, name: &str, kind: super::events::Kind, action: &str, out: &Value) {
+    let ok = out["ok"] == true;
+    let message = if ok {
+        format!("{action} done")
+    } else {
+        format!("{action} failed: {}", out["error"].as_str().unwrap_or("no reason given").chars().take(300).collect::<String>())
+    };
+    let draft = super::events::Draft { service: name.into(), kind, action: action.into(), ok: Some(ok), detail: json!({"message": message}), ..Default::default() };
+    super::events::store().append(chat, chat, draft);
 }
 
 async fn sandbox_job_cancel(args: Value, who: Value) -> Value {
@@ -552,8 +615,29 @@ async fn acted(args: &Value, who: &Value, plan: impl FnOnce(&Operations, &dyn ag
     if !why.is_empty() {
         return refused(args, why);
     }
+    let request = match from_files(&me, request).await {
+        Ok(request) => request,
+        Err(out) => return reply(args, &out),
+    };
     let out = tokio::task::spawn_blocking(move || agent_actions::submit(ops, request, agent_actions::SUBMIT_WAIT)).await;
     reply(args, &out.unwrap_or_else(|_| agent_reads::failed("The action stopped unexpectedly; sandbox_job_status shows where it got to.", "internal")))
+}
+
+/// A create or rebuild from the sandbox's files: the image is built first, exactly as
+/// `sandbox_image_build` builds it, and the service is then made from that image. The job's own
+/// build step needs a project folder these jobs don't carry, so it refused every time.
+async fn from_files(me: &agent_reads::Caller, mut request: super::operations::Request) -> Result<super::operations::Request, Value> {
+    let super::operations::Action::Run(spec) = &mut request.action else { return Ok(request) };
+    let (verb, service, build) = match spec.args.as_slice() {
+        [verb, service, flag, files @ ..] if flag == "--files" => (verb.clone(), service.clone(), agent_actions::files_build(service, files)?),
+        _ => return Ok(request),
+    };
+    let (owner, asked) = (me.clone(), build);
+    let out = finished(tokio::task::spawn_blocking(move || image_build_now(&owner, &asked)).await);
+    noted(&me.chat, &service, super::events::Kind::Build, "build", &out);
+    let Some(image) = out["image"].as_str().filter(|_| out["ok"] == true) else { return Err(out) };
+    spec.args = vec![verb, service, "--image".into(), image.to_string()];
+    Ok(request)
 }
 
 async fn sandbox_events(args: Value, who: Value) -> Value {
@@ -785,7 +869,12 @@ async fn sandbox_limits(args: Value, who: Value) -> Value {
     let Some(me) = agent_reads::caller(&who) else { return reply(&args, &no_chat()) };
     let asked = args.clone();
     let out = tokio::task::spawn_blocking(move || {
-        super::vm::limits::sandbox_limits(&rc::limits_host(&me.chat), rc::budgets(), rc::caps_level(), &asked)
+        let out = super::vm::limits::sandbox_limits(&rc::limits_host(&me.chat), rc::budgets(), rc::caps_level(), &asked);
+        // A read leaves no line; a change (or one refused) does.
+        if ["memory_mb", "cpus"].iter().any(|cap| asked.get(*cap).is_some_and(|v| !v.is_null())) {
+            noted(&me.chat, &arg_str(&asked, "name"), super::events::Kind::Limit, "limits", &out);
+        }
+        out
     })
     .await;
     reply(&args, &out.unwrap_or_else(|_| agent_reads::failed("Changing caps stopped unexpectedly.", "internal")))
@@ -871,30 +960,33 @@ async fn sandbox_image_build(args: Value, who: Value) -> Value {
     if !why.is_empty() {
         return refused(&args, why);
     }
-    let asked = args.clone();
-    let out = tokio::task::spawn_blocking(move || {
-        let engine = super::vm::production();
-        // The context and Containerfile are read by Podman's client, which packs and sends them.
-        let to_box = |p: &std::path::Path| super::vm::paths::client_path(&p.to_string_lossy());
-        let owner = agent_actions::owner(&me);
-        // Permitted, then pulled when missing: the build itself never pulls (`--pull=never`).
-        let bases = |bases: &[String]| {
-            bases_ok(bases)?;
-            // The pull asks the engine's own Podman: wake it first, as a run does.
-            if let Some(engine) = engine.as_deref() {
-                engine.wake().map_err(|error| error.to_string())?;
-            }
-            builds::fetch_bases(super::registry::shared(), &owner, bases, &builds::history(&me.chat))
-        };
-        let built = builds::image_build(engine.as_deref(), &owner, &me.chat, &asked, &to_box, &bases);
-        // The new image is listed with this chat at once, as after a run (`image_ran_by`).
-        if let Some(image) = built.as_ref().ok().and_then(|answer| answer["image"].as_str()) {
-            super::inventory::image_ran_by(image, &me.chat);
+    let (asked, chat, tag) = (args.clone(), me.chat.clone(), req.tag.clone());
+    let out = finished(tokio::task::spawn_blocking(move || image_build_now(&me, &asked)).await);
+    noted(&chat, &tag, super::events::Kind::Build, "build", &out);
+    reply(&args, &with_cluster_image(out))
+}
+
+/// The build itself, for `me` (`args`: `sandbox_image_build`'s own). Blocking.
+fn image_build_now(me: &agent_reads::Caller, args: &Value) -> Result<Value, String> {
+    let engine = super::vm::production();
+    // The context and Containerfile are read by Podman's client, which packs and sends them.
+    let to_box = |p: &std::path::Path| super::vm::paths::client_path(&p.to_string_lossy());
+    let owner = agent_actions::owner(me);
+    // Permitted, then pulled when missing: the build itself never pulls (`--pull=never`).
+    let bases = |bases: &[String]| {
+        bases_ok(bases)?;
+        // The pull asks the engine's own Podman: wake it first, as a run does.
+        if let Some(engine) = engine.as_deref() {
+            engine.wake().map_err(|error| error.to_string())?;
         }
-        built
-    })
-    .await;
-    reply(&args, &with_cluster_image(finished(out)))
+        builds::fetch_bases(super::registry::shared(), &owner, bases, &builds::history(&me.chat))
+    };
+    let built = builds::image_build(engine.as_deref(), &owner, &me.chat, args, &to_box, &bases);
+    // The new image is listed with this chat at once, as after a run (`image_ran_by`).
+    if let Some(image) = built.as_ref().ok().and_then(|answer| answer["image"].as_str()) {
+        super::inventory::image_ran_by(image, &me.chat);
+    }
+    built
 }
 
 /// A built image's answer names it as a cluster holds it once loaded (`cluster::cluster_image`).
@@ -928,6 +1020,7 @@ async fn kube(args: Value, who: Value, apply: bool) -> Value {
     if !why.is_empty() {
         return refused(&args, why);
     }
+    let (chat, played) = (me.chat.clone(), file.clone());
     let out = tokio::task::spawn_blocking(move || {
         let engine = super::vm::production().ok_or_else(|| builds::NO_VM.to_string())?;
         let (owner, runtime) = (agent_actions::owner(&me), kube_play::runtime_dir());
@@ -941,7 +1034,9 @@ async fn kube(args: Value, who: Value, apply: bool) -> Value {
         done
     })
     .await;
-    reply(&args, &finished(out))
+    let out = finished(out);
+    noted(&chat, &played, super::events::Kind::Lifecycle, if apply { "apply" } else { "delete" }, &out);
+    reply(&args, &out)
 }
 
 async fn sandbox_kube_apply(args: Value, who: Value) -> Value {
@@ -1194,13 +1289,26 @@ fn capped_stack_call(chat: &str, key: &str, cap: std::time::Duration, work: impl
 /// `sandbox_stack_up(file, name, revision="")`.
 async fn sandbox_stack_up(args: Value, who: Value) -> Value {
     let what = format!("Start the stack {} from {}", arg_str(&args, "name"), arg_str(&args, "file"));
-    stack_tool(args, who, Some(what), true, |ctx, a| stacks::stack_up(ctx, &arg_str(a, "file"), &arg_str(a, "name"), &arg_str(a, "revision"))).await
+    stack_tool(args, who, Some(what), true, |ctx, a| {
+        let out = stacks::stack_up(ctx, &arg_str(a, "file"), &arg_str(a, "name"), &arg_str(a, "revision"));
+        // The check (no revision) starts nothing: no line.
+        if !arg_str(a, "revision").trim().is_empty() {
+            noted(&ctx.me.chat, &arg_str(a, "name"), super::events::Kind::Lifecycle, "up", &out);
+        }
+        out
+    })
+    .await
 }
 
 /// `sandbox_stack_down(name)`: named volumes keep their data.
 async fn sandbox_stack_down(args: Value, who: Value) -> Value {
     let what = format!("Take down the stack {}", arg_str(&args, "name"));
-    stack_tool(args, who, Some(what), false, |ctx, a| stacks::stack_down(ctx, &arg_str(a, "name"))).await
+    stack_tool(args, who, Some(what), false, |ctx, a| {
+        let out = stacks::stack_down(ctx, &arg_str(a, "name"));
+        noted(&ctx.me.chat, &arg_str(a, "name"), super::events::Kind::Lifecycle, "down", &out);
+        out
+    })
+    .await
 }
 
 // ── volume attach (`volumes::attach`): attach and detach are changes ──────────────────────────
@@ -1218,7 +1326,7 @@ impl volume_attach::Targets for LiveTargets<'_, '_> {
     fn exists(&self, target: &Target) -> bool {
         match target {
             Target::Service { stack, service } => stacks::has_service(self.stack, stack, service),
-            Target::Container { name } => self.live.saved.get(&self.stack.me.chat, name).is_some(),
+            Target::Container { name } => super::containers::known(self.live, name).is_some(),
         }
     }
 
@@ -1234,7 +1342,7 @@ impl volume_attach::Targets for LiveTargets<'_, '_> {
                 let project = stacks::project_name(&self.stack.me.chat, stack);
                 container.starts_with(&format!("{project}-{service}-")) || container.starts_with(&format!("{project}_{service}_"))
             }
-            Target::Container { name } => self.live.saved.get(&self.stack.me.chat, name).is_some_and(|rec| rec.container == container),
+            Target::Container { name } => super::containers::known(self.live, name).is_some_and(|rec| rec.container == container),
         }
     }
 
@@ -1243,7 +1351,7 @@ impl volume_attach::Targets for LiveTargets<'_, '_> {
             Target::Service { stack, service } => stacks::reapply(self.stack, stack, service),
             Target::Container { name } => {
                 let chat = self.stack.me.chat.as_str();
-                let rec = self.live.saved.get(chat, name).ok_or_else(|| format!("No saved container '{name}' in this chat."))?;
+                let rec = super::containers::known(self.live, name).ok_or_else(|| format!("No saved container '{name}' in this chat."))?;
                 // Its data volumes are declared under the project it was made in.
                 let project = self.live.volumes.list(chat).into_iter().find(|v| v.mounts.contains(&rec.container)).map_or_else(|| chat.to_string(), |v| v.key.project);
                 let ctx = super::containers::Ctx { project: &project, ..*self.live };
@@ -1291,9 +1399,11 @@ async fn volume_tool(args: Value, who: Value, attach: bool) -> Value {
     if !why.is_empty() {
         return refused(&args, why);
     }
-    let asked = args.clone();
+    let (asked, chat) = (args.clone(), me.chat.clone());
     let out = tokio::task::spawn_blocking(move || volume_change(&me, &sandbox, attach, &asked)).await;
-    reply(&args, &out.unwrap_or_else(|_| agent_reads::failed("The volume tool stopped unexpectedly.", "internal")))
+    let out = out.unwrap_or_else(|_| agent_reads::failed("The volume tool stopped unexpectedly.", "internal"));
+    noted(&chat, &volume, super::events::Kind::Lifecycle, if attach { "attach" } else { "detach" }, &out);
+    reply(&args, &out)
 }
 
 /// `sandbox_volume_attach(volume, target, mode='ro', path='')`: one of this chat's named
@@ -1754,8 +1864,12 @@ mod tests {
     #[test]
     fn a_finished_build_refreshes_the_image_listing() {
         let source = include_str!("tools.rs");
-        let body = &source[source.find("async fn sandbox_image_build(").unwrap()..];
-        let body = &body[..body.find("\n}\n").unwrap()];
+        let body_of = |start: &str| {
+            let body = &source[source.find(start).unwrap()..];
+            &body[..body.find("\n}\n").unwrap()]
+        };
+        assert!(body_of("async fn sandbox_image_build(").contains("image_build_now(&me, &asked)"));
+        let body = body_of("fn image_build_now(");
         let built = body.find("builds::image_build(").unwrap();
         assert!(body[built..].contains("super::inventory::image_ran_by(image, &me.chat)"), "the listing looks again after the build");
     }

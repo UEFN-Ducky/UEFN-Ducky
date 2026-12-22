@@ -758,11 +758,22 @@ fn decode(line: &str) -> Option<Rec> {
         cancel: false,
     })
 }
+
+/// The action a job's key names: `up/<chat>/shop/web@0` is `up`, an agent's
+/// `agent:restart:api:3` is `restart`, and its `agent:<revision>` a change it previewed.
+fn verb_of(key: &str) -> &str {
+    let head = key.split('/').next().unwrap_or_default();
+    match key.strip_prefix("agent:") {
+        Some(rest) => rest.split_once(':').map_or("change", |(verb, _)| verb),
+        None => head,
+    }
+}
+
 /// A job's start or end on its service's timeline (`sandbox_timeline`): the engine's own
 /// events are about containers, and a build or pull cancelled before one exists left none.
 fn note(key: &OperationKey, owner: &OwnerKey, resource: &str, generation: Generation, what: &str) {
     use super::events::{store, Draft, Kind};
-    let verb = key.0.split('/').next().unwrap_or_default();
+    let verb = verb_of(&key.0);
     let draft = Draft { service: resource.into(), kind: Kind::Operation, generation: generation.0, action: verb.into(), op_id: Some(key.0.clone()), detail: json!(format!("{verb} {what}")), ..Draft::default() };
     store().append(&owner.chat, &owner.sandbox, draft);
 }
@@ -1252,6 +1263,13 @@ mod tests {
         assert_eq!(ops.status(job.id, &owner()).unwrap(), Job { progress: Vec::new(), journal_error: None, ..job });
         assert_eq!(journal.load().unwrap().len(), 1);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_jobs_action_reads_from_its_key() {
+        assert_eq!(verb_of("up/t/shop/web@0"), "up");
+        assert_eq!(verb_of("agent:restart:ducky-chat-web:0#2"), "restart");
+        assert_eq!(verb_of("agent:0f3a9c"), "change");
     }
 
     #[test]

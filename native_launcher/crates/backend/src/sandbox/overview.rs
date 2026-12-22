@@ -135,6 +135,8 @@ fn contract(engine: &str, rows: usize, wall: &str, budgets: &[(&str, bool, u64, 
 
 /// Sizes are fresh this long; older ones answer null and are measured again.
 pub const SIZE_TTL_MS: u64 = 30_000;
+/// A size the tab shows is measured again after this long.
+pub const SHOWN_TTL_MS: u64 = 10 * 60_000;
 const WARN_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
 fn mb(bytes: u64) -> f64 {
@@ -173,12 +175,30 @@ impl Sizes {
     /// The size if measured in the last [`SIZE_TTL_MS`], else None (and it gets measured).
     pub fn get(self: &Arc<Self>, conv_id: &str) -> Option<u64> {
         let now = (self.clock)();
-        let mut s = self.lock();
+        let s = self.lock();
         if let Some((at, bytes)) = s.known.get(conv_id) {
             if now.saturating_sub(*at) < SIZE_TTL_MS {
                 return Some(*bytes);
             }
         }
+        self.measure_soon(s, conv_id);
+        None
+    }
+
+    /// The last size measured, however old (None: never). One older than [`SHOWN_TTL_MS`] is
+    /// measured again meanwhile: the tab lists every sandbox every few seconds, and a walk over
+    /// each folder that often would keep the disk busy.
+    pub fn shown(self: &Arc<Self>, conv_id: &str) -> Option<u64> {
+        let now = (self.clock)();
+        let s = self.lock();
+        let last = s.known.get(conv_id).copied();
+        if last.is_none_or(|(at, _)| now.saturating_sub(at) >= SHOWN_TTL_MS) {
+            self.measure_soon(s, conv_id);
+        }
+        last.map(|(_, bytes)| bytes)
+    }
+
+    fn measure_soon(self: &Arc<Self>, mut s: MutexGuard<'_, SizeState>, conv_id: &str) {
         if !s.queue.iter().any(|q| q == conv_id) {
             s.queue.push_back(conv_id.to_string());
         }
@@ -187,7 +207,6 @@ impl Sizes {
             let me = self.clone();
             std::thread::spawn(move || me.drain());
         }
-        None
     }
 
     fn drain(&self) {

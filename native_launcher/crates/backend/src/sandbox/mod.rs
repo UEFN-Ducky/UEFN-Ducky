@@ -1144,11 +1144,8 @@ async fn launch(conv_id: &str, program: &str, args: Vec<String>, cwd: &str, name
     let tail = blocking(move || programs::read_tail(&log, 1500)).await.unwrap_or_default();
     let mut out = json!({"ok": alive, "pid": prog.pid, "name": prog.name, "ports": prog.ports, "log": prog.log.to_string_lossy(), "output": tail});
     if alive {
-        out["next"] = json!(
-            "sandbox_look(pid) shows its windows, output and listening ports (capture=true for a picture); a web app: \
-             ducky_call_tool('browser_open', {'url': 'localhost:<port>'}), then browser_look / browser_type / browser_click / \
-             browser_capture (width=375 for a phone) the same way; sandbox_http / sandbox_mcp talk to it."
-        );
+        let closed = matches!(relay::walls_of(conv_id), Ok(relay::Walls::Native { loopback_open: false }));
+        out["next"] = json!(if cfg!(windows) && closed { NEXT_CLOSED } else { NEXT_OPEN });
     } else {
         let code = prog.exit_code();
         let tail_text = out["output"].as_str().unwrap_or_default().to_string();
@@ -1177,6 +1174,16 @@ async fn launch(conv_id: &str, program: &str, args: Vec<String>, cwd: &str, name
     }
     Ok(out)
 }
+
+/// What a launch that runs says to do next, where the sandbox's ports can be opened.
+const NEXT_OPEN: &str = "sandbox_look(pid) shows its windows, output and listening ports (capture=true for a picture); a web app: \
+    ducky_call_tool('browser_open', {'url': 'localhost:<port>'}), then browser_look / browser_type / browser_click / \
+    browser_capture (width=375 for a phone) the same way; sandbox_http / sandbox_mcp talk to it.";
+/// The same inside Windows' walls, whose ports nothing outside can open until the person allows it.
+const NEXT_CLOSED: &str = "sandbox_look(pid) shows its windows, output and listening ports (capture=true for a picture). \
+    A web server here can't be opened from outside its walls on Windows. To open one: run it in a container \
+    (sandbox_stack_up with a published port), which browser_open and sandbox_http reach, or the person turns on \
+    Allow local servers for this sandbox (Sandbox tab, weaker walls) and you launch it again.";
 
 /// A launch that ended within its first second: the exit code and last words say why (inside
 /// the walls that is the helper's or the OS's reason when the program never ran).
@@ -1352,6 +1359,34 @@ async fn owned_ports(conv_id: &str) -> Vec<i64> {
     let (procs, listening) = blocking(table_and_ports(progs.clone())).await.unwrap_or_default();
     let trees: Vec<i64> = progs.iter().flat_map(|prog| prog.tree(&procs)).collect();
     ports_owned(given, &trees, &listening)
+}
+
+/// The ports of this PC the chat's running containers publish (`rows::published_ports`), from
+/// the shared inventory, listed again when it is stale, or now with `list` (never woken).
+async fn published_ports(conv_id: &str, list: bool) -> Vec<u16> {
+    let cid = conv_id.to_string();
+    blocking(move || {
+        let Some(inv) = inventory::shared() else { return Vec::new() };
+        if list {
+            inv.refresh("service");
+        } else {
+            tools::services_fresh(&inv);
+        }
+        rows::published_ports(&inv, &cid)
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Every port a page or a call may open for the chat: its programs' and its containers'.
+async fn served_ports(conv_id: &str) -> Vec<i64> {
+    let mut ports = owned_ports(conv_id).await;
+    for port in published_ports(conv_id, false).await.into_iter().map(i64::from) {
+        if !ports.contains(&port) {
+            ports.push(port);
+        }
+    }
+    ports
 }
 
 /// What the processes `trees` listen on, the `given` ones first: a port Ducky handed out that
@@ -2162,6 +2197,29 @@ fn stack_service(row: &inventory::Row) -> Option<(String, String)> {
     (row.kind == "service" && !project.is_empty() && !service.is_empty() && field("pod").is_empty() && field("cluster").is_empty()).then_some((project, service))
 }
 
+/// What a container row is a part of: a Kubernetes-file pod or a stack's service. `None`: a
+/// container of its own (or a cluster's node).
+enum Part {
+    Pod(String),
+    Service { project: String, service: String },
+}
+
+fn part_of(row: &inventory::Row) -> Option<Part> {
+    pod_of(row).map(Part::Pod).or_else(|| stack_service(row).map(|(project, service)| Part::Service { project, service }))
+}
+
+/// Start, stop or restart of a stack's service or a pod's container for the chat that owns it
+/// (the agents' `sandbox_service_action`): the tab's own [`pod_action`] and
+/// [`stack_project_action`], run here and answered when done. Blocking.
+fn part_action(row: &inventory::Row, action: &str) -> Value {
+    let (args, now) = (Fields::new(), |_: String, work: Box<dyn FnOnce() -> Value + Send>| work());
+    match part_of(row) {
+        Some(Part::Pod(pod)) => pod_action(&args, &format!("{}/{pod}", row.owner_chat), action, String::new(), &now, &played_pods()),
+        Some(Part::Service { project, service }) => stack_project_action(&args, &format!("{}/{project}", row.owner_chat), action, &service, String::new(), &now, &owns_stack),
+        None => json!({"ok": false, "code": "unsupported", "error": format!("{} is a container of its own.", row.name)}),
+    }
+}
+
 /// Whether `chat` has the stack `project` up (by compose project or stack name).
 fn owns_stack(chat: &str, project: &str) -> bool {
     vm::stacks::production().is_ok_and(|store| store.mine(chat).iter().any(|s| s.project == project || s.name == project))
@@ -2213,7 +2271,8 @@ fn stop_container_row(row: &inventory::Row, restart: bool) -> Value {
     };
     let (name, owner_chat) = (row.name.clone(), row.owner_chat.clone());
     containers::with_live(&row.owner_chat, "", &root, |ctx| {
-        let saved = ctx.saved.list(ctx.chat).into_iter().find(|rec| rec.container == name || rec.spec.name == name).map(|rec| rec.spec.name);
+        // An image run is never a saved container: its name reads like a service's (`run-3`).
+        let saved = if vm::run_image::is_run_name(&name) { None } else { containers::known(ctx, &name).map(|rec| rec.spec.name) };
         let Some(saved) = saved else {
             if vm::run_image::is_run_name(&name) {
                 return stop_image_run(ctx.engine, &owner_chat, &name, restart);

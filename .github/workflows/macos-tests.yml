@@ -493,12 +493,12 @@ jobs:
       - name: Build
         id: build
         if: ${{ steps.cap.outputs.ok == 'true' && matrix.mode != 'lib' && matrix.skip == '' }}
-        env:
-          MODE: ${{ matrix.mode }}
         run: |
-          cargo build --profile backend -p backend --bin Ducky-Backend --features parity-tests --manifest-path native_launcher/Cargo.toml
-          # VM jobs: the live cases are built here, so VM set-up's limit times the set-up only.
-          [ "$MODE" != vm ] || cargo test --manifest-path native_launcher/Cargo.toml -p backend --test walls_live --no-run
+          # The test build is all a row needs: the live cases (built here, so VM set-up's limit times
+          # the set-up only) and the Ducky-Backend they start, which also answers `sandbox-check` and
+          # removes the VM, as on Linux. The optimized build took up to an hour of every row on the
+          # Intel runners, and nothing but those two steps used it.
+          cargo test --manifest-path native_launcher/Cargo.toml -p backend --test walls_live --no-run
 
       # The VM's Fedora image, kept from the first job that got it, as linux-tests.yml does: Lima
       # checks its digest either way. Saved right after the set-up, so the queued jobs find it.
@@ -625,7 +625,7 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.sandbox_check }}
         run: |
           # The backend binary the Build step made answers `sandbox-check` itself, as on Linux.
-          exe="native_launcher/target/backend/Ducky-Backend"
+          exe="native_launcher/target/debug/Ducky-Backend"
           if [ ! -x "$exe" ]; then
             echo '{"target":"sandbox-check","name":"full","outcome":"fail","tests_matched":0,"passed":0,"failed":1,"skipped":0,"cause":"Ducky-Backend not built"}' >> "$RESULTS/sets.jsonl"
             echo "::error::$exe was not built"; exit 1
@@ -661,7 +661,7 @@ jobs:
                 "$lima_bin" shell "$vm" podman stop --all --time 10 || true
               done
             fi
-            exe="native_launcher/target/backend/Ducky-Backend"
+            exe="native_launcher/target/debug/Ducky-Backend"
             if [ -x "$exe" ]; then
               set +e; out="$("$exe" --remove-sandbox-vm 2>&1)"; code=$?; set -e
               echo "--remove-sandbox-vm -> exit $code"; echo "$out"

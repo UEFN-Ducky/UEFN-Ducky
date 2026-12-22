@@ -598,12 +598,15 @@ fn jobs_recorded(job: &JobSpec, owner: &OwnerKey, image_steps: &ImageSteps<'_>, 
     };
     Ok(match verb {
         "up" => built()?.into_iter().chain([podman(up(&[]))]).collect(),
-        "recover" => vec![podman(compose(None, &["up", "-d", "--no-build", "--pull", "never", svc]))],
         "update" => built()?.into_iter().chain([podman(up(&["--force-recreate", "--no-deps"]))]).collect(),
         // One service is one container (`containers::service_container`): plain podman. `podman
         // compose` here ran the PC's own Docker Desktop docker-compose as Podman's external
         // provider (S9.23). A name is always this chat's own container.
         // A compose project's service (its copy came along): compose acts on that project.
+        // Recover: a project's service comes up from its copy; a lone container has no compose
+        // file, so it is started again.
+        "recover" if checked.is_some() => vec![podman(up(&[]))],
+        "recover" => vec![podman(vec!["start".to_string(), own_container(owner, svc)])],
         "start" | "stop" | "restart" if checked.is_some() => vec![podman(compose(checked.as_deref(), &[verb, svc]))],
         "start" | "stop" | "restart" => vec![podman(vec![verb.to_string(), own_container(owner, svc)])],
         "down" if svc == owner.sandbox => vec![podman(compose(checked.as_deref(), &["down", "--remove-orphans"]))],
@@ -1374,7 +1377,7 @@ mod tests {
             (one(&["start", "db"], None), vec![vec!["start".into(), "ducky-chat-1-db".into()]]),
             (one(&["stop", "db"], None), vec![vec!["stop".into(), "ducky-chat-1-db".into()]]),
             (one(&["restart", "ducky-chat-1-web"], None), vec![vec!["restart".into(), "ducky-chat-1-web".into()]]),
-            (one(&["recover", "db"], None), vec![compose(&["up", "-d", "--no-build", "--pull", "never", "db"])]),
+            (one(&["recover", "db"], None), vec![vec!["start".into(), "ducky-chat-1-db".into()]]),
             (one(&["update", "api"], None), vec![compose(&["up", "-d", "--no-build", "--pull", "never", "--force-recreate", "--no-deps", "api"])]),
             (one(&["down", "api"], None), vec![compose(&["rm", "--stop", "--force", "api"])]),
             (one(&["down", "shop"], None), vec![compose(&["down", "--remove-orphans"])]),

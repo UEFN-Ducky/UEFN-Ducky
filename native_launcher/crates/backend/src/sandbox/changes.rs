@@ -315,7 +315,7 @@ mod tests {
     fn at(seq: u64, kind: Kind, f: impl FnOnce(&mut Draft)) -> Event {
         let mut draft = Draft { service: "api".into(), kind, generation: seq, ..Draft::default() };
         f(&mut draft);
-        Event { seq, at: String::new(), draft }
+        Event { seq, draft, ..Event::default() }
     }
 
     fn snap(image: &str, memory_mb: u64, cpu_pct: f64) -> Snapshot {

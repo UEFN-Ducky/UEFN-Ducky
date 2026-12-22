@@ -746,7 +746,7 @@ fn write_image(owner: &str, project: &str, service: &str, image: &str) -> Result
         if !matches!(ctx.engine.map(|e| e.state()), Some(EngineState::Ready)) {
             return Err("engine_unavailable: the sandbox VM is asleep; start it, then apply again.".to_string());
         }
-        let rec = ctx.saved.get(owner, service).ok_or_else(|| format!("not_found: no saved container '{service}' in this chat (a stack service changes through its compose file)."))?;
+        let rec = containers::known(ctx, service).ok_or_else(|| format!("not_found: no saved container '{service}' in this chat (a stack service changes through its compose file)."))?;
         let new = containers::Spec { image: image.to_string(), image_id: String::new(), ..rec.spec };
         containers::replace(ctx, &new).map(|_| ()).map_err(|p| match p {
             containers::Problem::Refused(why) => format!("refused: {why}"),

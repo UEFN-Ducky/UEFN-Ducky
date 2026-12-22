@@ -1110,9 +1110,10 @@ fn inventory_rows(v: &Value, out: &mut Vec<Value>) {
 }
 
 /// One sample from Ducky's own inventory and the backend process; volumes are the kept items.
+/// The containers only: a run leaves its image on purpose, and `all` lists that too.
 /// ponytail: the inventory's first page; a soak's two runs fit in it.
 fn ducky_sample(d: &Ducky, root: &Path, at: Duration) -> (Sample, Vec<String>) {
-    let inv = d.call("sandbox_inventory", json!({}), CALL).ok();
+    let inv = d.call("sandbox_inventory", json!({"kind": "service"}), CALL).ok();
     let mut rows = Vec::new();
     inventory_rows(&inv.value, &mut rows);
     let (backend_bytes, handles, threads) = backend_counts(d.pid());
