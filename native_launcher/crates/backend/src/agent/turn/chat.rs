@@ -434,6 +434,10 @@ async fn turn_body(
 
     let bound = model.for_chat(&conv, conv_id);
     let model = bound.as_deref().unwrap_or(model);
+    // A capture tool's picture goes only to a model listed as seeing pictures.
+    let sighted = run::Sighted(model);
+    let models = super::pricing::Models::load(api).await;
+    let model: &dyn Model = if super::capabilities::supports_vision(&models, &cfg.provider, &cfg.model) { &sighted } else { model };
     // The steps completed before this turn, read before it starts: read at its first tick's
     // tool_start instead, a tool that finishes first counted its own tick as done before.
     let done_before = tick_claim::completed_steps(api, conv_id, "").await;

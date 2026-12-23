@@ -70,6 +70,38 @@ pub trait Model: Send + Sync {
     fn for_chat(&self, _conv: &Value, _conv_id: &str) -> Option<Box<dyn Model>> {
         None
     }
+
+    /// Whether a capture tool's picture is worth sending: a model that can't see pays for
+    /// the bytes and reads nothing.
+    fn sees_pictures(&self) -> bool {
+        false
+    }
+}
+
+/// `model`, known to see pictures (`capabilities::supports_vision`).
+pub struct Sighted<'a>(pub &'a dyn Model);
+
+impl Model for Sighted<'_> {
+    fn stream(&self, request: StepRequest, cancel: Cancel) -> mpsc::Receiver<StreamEvent> {
+        self.0.stream(request, cancel)
+    }
+
+    fn sees_pictures(&self) -> bool {
+        true
+    }
+}
+
+/// A capture tool's PNGs as the person's message the next step carries (providers take
+/// pictures on a user message only); None when the call left none to read.
+async fn capture_message(tool: &str, data: &str) -> Option<ProviderMessage> {
+    if !super::media::is_capture_tool(tool) {
+        return None;
+    }
+    let (tool, data) = (tool.to_string(), Value::String(data.to_string()));
+    let pictures = tokio::task::spawn_blocking(move || super::media::capture_attachments(&tool, &data)).await.ok()?;
+    let name = pictures.first()?["name"].as_str().unwrap_or("capture.png").to_string();
+    let text = format!("[capture attached: {name} — image follows; use tool result path for file work]");
+    Some(ProviderMessage { attachments: pictures, ..ProviderMessage::new("user", text) })
 }
 
 /// The chat's approval mode for one call (`permission_prompt.ducky_tool_gate`).
@@ -400,6 +432,9 @@ pub async fn run_turn(cfg: &TurnConfig, input: TurnInput, model: &dyn Model, too
 
     let mut executed = Executed::default();
     let mut asked = AskedAlready::default();
+    // Pictures the last step's capture tools took: sent with the next request only, so a
+    // long turn doesn't pay for them on every step after.
+    let mut pictures: Vec<ProviderMessage> = Vec::new();
     let mut step: i64 = 0;
     let mut blocked_steps = 0;
     let began = std::time::Instant::now();
@@ -415,6 +450,7 @@ pub async fn run_turn(cfg: &TurnConfig, input: TurnInput, model: &dyn Model, too
         let mut step_usage = zero_usage();
 
         let mut messages = t.messages.clone();
+        messages.append(&mut pictures);
         let live = with_naming_rule(&tail, &input.naming_rule);
         if !live.is_empty() {
             messages.push(ProviderMessage::new("user", format!("{LIVE_CONTEXT_PREFIX}\n{live}")));
@@ -628,8 +664,9 @@ pub async fn run_turn(cfg: &TurnConfig, input: TurnInput, model: &dyn Model, too
                 // No answer: stop the run instead of asking the model to guess.
                 return t.cancelled().await;
             }
-            // ponytail: a capture tool's picture rides to the next step in Python
-            // (capture_vision); here it waits for the attachment port.
+            if result.ok && model.sees_pictures() {
+                pictures.extend(capture_message(&call_name, &result.data).await);
+            }
         }
 
         blocked_steps = if guarded.len() == total_calls { blocked_steps + 1 } else { 0 };
@@ -642,5 +679,69 @@ pub async fn run_turn(cfg: &TurnConfig, input: TurnInput, model: &dyn Model, too
         }
         t.assistant_text.clear();
         step += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::turn::{ScriptedModel, ScriptedTools};
+
+    fn call(id: &str, name: &str) -> Value {
+        json!([{"kind": "tool_calls", "tool_calls": [{"id": id, "name": name, "arguments": {}}]}])
+    }
+
+    /// A PNG on disk, and a script where `tool` answers with its path, then `ping` runs,
+    /// then the model answers.
+    fn script(tool: &str) -> (ScriptedModel, ScriptedTools, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ducky-capture-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("shot.png");
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.extend([0u8; 32]);
+        std::fs::write(&png, bytes).unwrap();
+        let answer = json!({"ok": true, "path": png.to_string_lossy()}).to_string();
+        let tools = ScriptedTools::from_json(&json!({"results": {tool: [{"ok": true, "data": answer}]}}));
+        let model = ScriptedModel::from_json(&json!([call("a", tool), call("b", "ping"), [{"kind": "done", "text": "seen"}]]));
+        (model, tools, dir)
+    }
+
+    /// The pictures each request of a turn on `model` carried.
+    async fn pictures_per_request(model: &dyn Model, scripted: &ScriptedModel, tools: &ScriptedTools) -> Vec<usize> {
+        let (out, mut events) = mpsc::channel(64);
+        let (_stop, cancel) = Cancel::new();
+        let cfg = TurnConfig { provider: "fake".into(), model: "m".into(), fmt: None };
+        let input = TurnInput { user_text: "look".into(), ..TurnInput::default() };
+        let drain = async { while events.recv().await.is_some() {} };
+        tokio::join!(run_turn(&cfg, input, model, tools, cancel, out), drain);
+        let requests = scripted.requests.lock().unwrap();
+        requests.iter().map(|r| r.messages.iter().map(|m| m.attachments.len()).sum()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_captures_picture_rides_with_the_next_request_only() {
+        let (scripted, tools, dir) = script("take_high_res_screenshot");
+        assert_eq!(pictures_per_request(&Sighted(&scripted), &scripted, &tools).await, [0, 1, 0]);
+        let requests = scripted.requests.lock().unwrap();
+        let carrier = requests[1].messages.iter().find(|m| !m.attachments.is_empty()).unwrap();
+        assert_eq!(carrier.role, "user");
+        assert!(carrier.content.starts_with("[capture attached: shot.png"), "{}", carrier.content);
+        assert_eq!((carrier.attachments[0]["kind"].as_str(), carrier.attachments[0]["mime"].as_str()), (Some("image"), Some("image/png")));
+        drop(requests);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_model_that_cannot_see_gets_the_text_only() {
+        let (scripted, tools, dir) = script("take_high_res_screenshot");
+        assert_eq!(pictures_per_request(&scripted, &scripted, &tools).await, [0, 0, 0]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_tool_that_takes_no_pictures_sends_none() {
+        let (scripted, tools, dir) = script("spawn_actor");
+        assert_eq!(pictures_per_request(&Sighted(&scripted), &scripted, &tools).await, [0, 0, 0]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
