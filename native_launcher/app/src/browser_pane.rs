@@ -18,9 +18,8 @@
 //!
 //! Privacy, always on: Edge's Strict tracking prevention, requests to the ad / tracker hosts in
 //! `browser_blocklist.txt` answered 403 before they leave (never YouTube, Google sign-in or
-//! bot checks: [`NEVER_BLOCK`]), tracking parameters (`utm_*`, `fbclid`...) cut from page
-//! addresses, `Sec-GPC: 1` on every request, WebRTC kept off local IPs, SmartScreen on,
-//! autofill and password saving off.
+//! bot checks), tracking parameters (`utm_*`, `fbclid`...) cut from page addresses, `Sec-GPC: 1`
+//! on every request, WebRTC kept off local IPs, SmartScreen on, autofill and password saving off.
 //! The Browser's shield button turns blocking off for one site: `browser_pane_command(_, "shield",
 //! {off: [hosts]})` sets those sites for every pane (pages on them load ads and trackers).
 //!
@@ -29,25 +28,23 @@
 //! `browser_pane_command` also takes `devtools` (one DevTools method on the page) and `behind`
 //! (keep drawing while the tab is off screen).
 //!
-//! A child of `ui`: page calls come in through [`call`], answers go out through `ui`.
+//! A child of `ui`: page calls come in through [`call`], answers go out through `ui`. This file
+//! holds the panes, their place on screen and their events; its children each hold one part:
+//! [`environment`] the profile and the browser's flags, [`guard`] what a page may load and
+//! reach, [`shield`] ads and trackers, [`logins`] what sites leave on this PC, [`info`] the
+//! padlock and the trust panel.
 
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use backend::api::account::vault;
 use base64::Engine;
 use serde_json::{json, Value};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
-    take_pwstr, AddScriptToExecuteOnDocumentCreatedCompletedHandler, CallDevToolsProtocolMethodCompletedHandler, CapturePreviewCompletedHandler, ClearBrowsingDataCompletedHandler,
-    CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler, ExecuteScriptCompletedHandler,
-    GetCookiesCompletedHandler, HistoryChangedEventHandler, NavigationCompletedEventHandler,
-    NavigationStartingEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler,
-    ServerCertificateErrorDetectedEventHandler, SourceChangedEventHandler, WebResourceRequestedEventHandler,
+    take_pwstr, CapturePreviewCompletedHandler, DocumentTitleChangedEventHandler, ExecuteScriptCompletedHandler,
+    HistoryChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler, NewWindowRequestedEventHandler,
+    ProcessFailedEventHandler, ServerCertificateErrorDetectedEventHandler, SourceChangedEventHandler,
 };
 use windows::core::{w, Interface, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
@@ -57,27 +54,23 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-pub(super) const SELF_EMBED: &str = "Cannot navigate to the app's own UI (self-embed blocked)";
-const PRIVATE_FAILED: &str = "The Browser couldn't start a private session. Update WebView2 and try again.";
-const LOCKED_NOTE: &str = "Saved logins stayed locked";
-const INIT_FAILED: &str = "WebView2 runtime failed to initialize";
-const VITE_PORT: u16 = 5173;
-const PROFILE_FOLDER: &str = "webview2_browser_private";
-const CDP_ENV: &str = "UEFN_DUCKY_BROWSER_CDP";
-/// WebRTC may use the public address only: a page can't read the PC's local network IPs.
-const WEBRTC_ARG: &str = "--force-webrtc-ip-handling-policy=default_public_interface_only";
-/// Ad, tracker and malvertising hosts, one per line (`#` comments); subdomains are blocked too.
-const BLOCKLIST: &str = include_str!("browser_blocklist.txt");
-/// Never blocked, whatever the list says: video, sign-in and the bot checks sites need.
-const NEVER_BLOCK: &[&str] = &[
-    "youtube.com", "youtu.be", "youtube-nocookie.com", "googlevideo.com", "ytimg.com", "ggpht.com",
-    "accounts.google.com", "gstatic.com", "recaptcha.net", "challenges.cloudflare.com", "hcaptcha.com",
-];
-/// Query keys that only track the click (cut from page addresses), besides every `utm_*`.
-const TRACKING_PARAMS: &[&str] = &[
-    "fbclid", "gclid", "dclid", "gbraid", "wbraid", "msclkid", "yclid", "twclid", "ttclid", "igshid",
-    "mc_cid", "mc_eid", "_hsenc", "_hsmi", "mkt_tok", "oly_enc_id", "oly_anon_id", "vero_id",
-];
+#[path = "browser_env.rs"]
+mod environment;
+#[path = "browser_guard.rs"]
+mod guard;
+#[path = "browser_info.rs"]
+mod info;
+#[path = "browser_logins.rs"]
+mod logins;
+#[path = "browser_shield.rs"]
+mod shield;
+
+use environment::{create_controller, start_env, INIT_FAILED, PRIVATE_FAILED};
+use guard::{devtools, is_allowed_url, is_app_ui_url, SELF_EMBED};
+use info::{connection_kind, runtime_info, site_security};
+use logins::clear_browsing_data;
+use shield::{clean_tracking, shield_hosts};
+
 const HOST_CLASS: PCWSTR = w!("DuckyBrowserPane");
 /// A page whose renderer died is reloaded at most this often: one that dies on load must not spin.
 const RELOAD_GAP: Duration = Duration::from_secs(3);
@@ -177,85 +170,6 @@ pub(super) fn to_open_port(url: &str, pairs: &[(u16, u16)]) -> String {
     format!("{head}://{host_text}:{open}{}", &rest[end..])
 }
 
-/// `host` and every domain above it (`a.b.com`, `b.com`, `com`).
-fn suffixes(host: &str) -> impl Iterator<Item = &str> {
-    std::iter::successors(Some(host), |h| h.split_once('.').map(|(_, rest)| rest))
-}
-
-/// A request to `host` is an ad or a tracker: it is on [`BLOCKLIST`] (itself or a domain
-/// above it) and nothing on [`NEVER_BLOCK`] covers it.
-pub(super) fn blocked_host(host: &str) -> bool {
-    static LIST: OnceLock<HashSet<&'static str>> = OnceLock::new();
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    if host.is_empty() || suffixes(&host).any(|h| NEVER_BLOCK.contains(&h)) {
-        return false;
-    }
-    let list = LIST.get_or_init(|| {
-        BLOCKLIST.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect()
-    });
-    let listed = suffixes(&host).any(|h| list.contains(h));
-    listed
-}
-
-/// The page at `page_url` is on a site the person turned the blocker off for.
-pub(super) fn site_off(page_url: &str, off: &HashSet<String>) -> bool {
-    let host = url_parts(page_url).map(|(_, h, _)| h).unwrap_or_default();
-    let on_list = !host.is_empty() && suffixes(&host).any(|h| off.contains(h));
-    on_list
-}
-
-/// The `shield` command's `{off: [hosts]}`: bare lowercase hosts, no `www.`, at most 500.
-pub(super) fn shield_hosts(arg: Option<&Value>) -> HashSet<String> {
-    let list = arg.and_then(|a| a.get("off")).and_then(Value::as_array);
-    list.into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
-        .map(|h| h.strip_prefix("www.").map(str::to_string).unwrap_or(h))
-        .filter(|h| !h.is_empty() && !h.contains(['/', ':', ' ']))
-        .take(500)
-        .collect()
-}
-
-/// `url` without its tracking parameters, or None when it has none.
-pub(super) fn clean_tracking(url: &str) -> Option<String> {
-    let (head, frag) = url.split_once('#').map_or((url, None), |(h, f)| (h, Some(f)));
-    let (base, query) = head.split_once('?')?;
-    let tracking = |kv: &&str| {
-        let key = kv.split('=').next().unwrap_or("").to_ascii_lowercase();
-        key.starts_with("utm_") || TRACKING_PARAMS.contains(&key.as_str())
-    };
-    if !query.split('&').any(|kv| tracking(&kv)) {
-        return None;
-    }
-    let kept: Vec<&str> = query.split('&').filter(|kv| !tracking(kv)).collect();
-    let mut out = base.to_string();
-    if !kept.is_empty() {
-        out = format!("{out}?{}", kept.join("&"));
-    }
-    if let Some(f) = frag {
-        out = format!("{out}#{f}");
-    }
-    Some(out)
-}
-
-/// `url` is Ducky's own UI (`ui_port`, or the Vite dev server): a pane showing it would
-/// show the app inside itself.
-pub(super) fn is_app_ui_url(url: &str, ui_port: u16) -> bool {
-    match url_parts(url) {
-        Some((_, host, port)) => {
-            matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") && (port == ui_port || port == VITE_PORT)
-        }
-        None => false,
-    }
-}
-
-/// Only http(s) and about:, never Ducky's own UI: a hostile page can't reach local content.
-pub(super) fn is_allowed_url(url: &str, ui_port: u16) -> bool {
-    let low = url.trim().to_ascii_lowercase();
-    (low.starts_with("http://") || low.starts_with("https://") || low.starts_with("about:")) && !is_app_ui_url(url, ui_port)
-}
-
 /// An absurd CSS → pixel scale (bounds reported mid-resize) is taken as 1: a bad one would
 /// shrink the pane every frame.
 pub(super) fn sane_scale(sx: f64, sy: f64) -> (f64, f64) {
@@ -344,67 +258,9 @@ pub(super) fn failed_kind(kind: i32) -> Failed {
     }
 }
 
-fn connection_kind(url: &str, cert_error: &str) -> &'static str {
-    let u = url.trim().to_ascii_lowercase();
-    if !cert_error.is_empty() {
-        "cert_error"
-    } else if u.starts_with("https://") {
-        "secure"
-    } else if u.starts_with("http://") {
-        "not_secure"
-    } else {
-        "neutral"
-    }
-}
-
 /// A Browser tab's own panes: its id, or `<tab>::<page tab>` for the tabs inside it.
 pub(super) fn owned(app_tab: &str, pane_id: &str) -> bool {
     pane_id == app_tab || pane_id.strip_prefix(app_tab).is_some_and(|rest| rest.starts_with("::"))
-}
-
-/// `browser_clear_browsing_data` kinds: what WebView2 clears, and the profile folders a
-/// wipe on disk removes. None for an unknown kind.
-fn clear_kinds(kind: &str) -> Option<(COREWEBVIEW2_BROWSING_DATA_KINDS, &'static [&'static str])> {
-    const CACHE: &[&str] = &["Cache", "Code Cache", "GPUCache", "Service Worker", "GrShaderCache", "ShaderCache"];
-    const COOKIES: &[&str] = &["Cookies", "Cookies-journal", "Network"];
-    const HISTORY: &[&str] = &["History", "History-journal", "Visited Links", "Top Sites", "Top Sites-journal"];
-    const ALL: &[&str] = &[
-        "Cache", "Code Cache", "GPUCache", "Service Worker", "GrShaderCache", "ShaderCache", "Cookies",
-        "Cookies-journal", "Network", "History", "History-journal", "Visited Links", "Top Sites", "Top Sites-journal",
-    ];
-    let or = |a: COREWEBVIEW2_BROWSING_DATA_KINDS, b: COREWEBVIEW2_BROWSING_DATA_KINDS| COREWEBVIEW2_BROWSING_DATA_KINDS(a.0 | b.0);
-    Some(match kind {
-        "all" => (COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_PROFILE, ALL),
-        "cache" => (or(COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE, COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE), CACHE),
-        "cookies" => (COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES, COOKIES),
-        "history" => (
-            or(COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY, COREWEBVIEW2_BROWSING_DATA_KINDS_DOWNLOAD_HISTORY),
-            HISTORY,
-        ),
-        _ => return None,
-    })
-}
-
-/// The padlock's words for a connection kind: (headline, detail, certificate).
-fn security_words<'a>(kind: &str, cert_error: &'a str, cert_status: &'a str) -> (&'a str, &'a str, &'a str) {
-    match kind {
-        "secure" => (
-            "Connection is secure",
-            "Your information (for example passwords or credit cards) is private when it is sent to this site.",
-            "Certificate is valid",
-        ),
-        "not_secure" => (
-            "Your connection to this site is not secure",
-            "You should not enter any sensitive information on this site (for example, passwords or credit cards), because it could be stolen by attackers.",
-            "No certificate (HTTP)",
-        ),
-        "cert_error" => (
-            "Your connection is not private",
-            if cert_error.is_empty() { "Attackers might be trying to steal your information from this site." } else { cert_error },
-            if cert_status.is_empty() { "Certificate error" } else { cert_status },
-        ),
-        _ => ("Connection", "This page does not use a standard web connection.", "—"),
-    }
 }
 
 /// `CoreWebView2WebErrorStatus` names (.NET's, as the Python pane reported them).
@@ -895,33 +751,6 @@ fn command(call_id: &str, pid: &str, cmd: &str, arg: Option<&Value>) -> Option<V
     Some(json!({"ok": true}))
 }
 
-/// One DevTools method on the pane's page (`{method, params}`), over the control's own
-/// channel, so remote debugging stays off. The caller (`launcher_panes.py`) lets only fixed
-/// methods through, on pages agents may use. None: answered when the page has.
-fn devtools(call_id: &str, wv: &ICoreWebView2, arg: Option<&Value>) -> Option<Value> {
-    let method = arg.and_then(|a| a.get("method")).and_then(Value::as_str).unwrap_or_default();
-    if method.is_empty() {
-        return Some(json!({"ok": false, "error": "devtools needs {method, params}"}));
-    }
-    let params = arg.and_then(|a| a.get("params")).filter(|p| p.is_object()).map_or_else(|| "{}".to_string(), |p| p.to_string());
-    let key = call_id.to_string();
-    let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |res: windows::core::Result<()>, reply: String| {
-        let answer = match res {
-            Err(e) => json!({"ok": false, "error": e.message()}),
-            Ok(()) => match serde_json::from_str::<Value>(&reply) {
-                Ok(v) if v.is_object() => json!({"ok": true, "reply": v}),
-                _ => json!({"ok": false, "error": "the page sent back something that isn't JSON"}),
-            },
-        };
-        super::answer(&key, Ok(answer));
-        Ok(())
-    }));
-    match unsafe { wv.CallDevToolsProtocolMethod(&HSTRING::from(method), &HSTRING::from(params), &done) } {
-        Ok(()) => None,
-        Err(e) => Some(json!({"ok": false, "error": format!("could not start {method}: {}", e.message())})),
-    }
-}
-
 /// Keep a pane drawing for `seconds` while its tab is off screen, for an agent that reads,
 /// clicks or pictures it: under the app's own page, so nothing moves for the person. A hidden
 /// WebView2 stops drawing (scripts wait on a frame, video pauses, pictures come back blank).
@@ -1087,34 +916,6 @@ fn apply(id: &str) {
 
 // --- WebView2: one environment, a controller per pane ---------------------------------------
 
-/// The folder this run's panes use: the saved-logins profile, or the InPrivate one.
-fn profile_dir() -> PathBuf {
-    if with(|p| p.saved == Some(true)) {
-        return vault::profile_dir("saved");
-    }
-    let dir = super::app_data().join(PROFILE_FOLDER);
-    let _ = std::fs::create_dir_all(&dir);
-    dir
-}
-
-/// How this run keeps logins: (saved profile, note). `keep` asks `unlock` (Windows Hello:
-/// "" or why it stayed locked); without it, logins an old Ducky left unlocked are deleted.
-fn pick_profile(keep: bool, unlock: impl FnOnce() -> String, forget: impl FnOnce()) -> (bool, String) {
-    if !keep {
-        forget();
-        return (false, String::new());
-    }
-    match unlock() {
-        why if why.is_empty() => (true, String::new()),
-        why => (false, format!("{LOCKED_NOTE} ({why}). This run keeps logins in memory only.")),
-    }
-}
-
-/// Remote debugging for chrome-devtools-mcp, off by default (it makes Cloudflare loop).
-fn cdp_enabled() -> bool {
-    std::env::var(CDP_ENV).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-}
-
 fn start(id: &str) {
     let env = with(|p| {
         if let Some(x) = p.get(id) {
@@ -1133,92 +934,6 @@ fn start(id: &str) {
     });
     if first {
         start_env();
-    }
-}
-
-/// Decide (once a run) how logins are kept, then start the environment. Hello's prompt and
-/// the vault's file work run on their own thread, never the UI thread.
-fn start_env() {
-    let (keep, saved) = with(|p| (p.keep, p.saved));
-    if saved.is_some() {
-        return start_env_now();
-    }
-    let wake = super::wake_hwnd();
-    let hwnd = super::window_of("main").map_or(0, |(h, _)| h.0 as isize);
-    std::thread::spawn(move || {
-        let (saved, note) = pick_profile(keep, || vault::unlock(hwnd), vault::forget_unlocked_logins);
-        super::capture::on_ui_from(wake, move || {
-            with(|p| {
-                p.saved = Some(saved);
-                p.note = note;
-            });
-            start_env_now();
-        });
-    });
-}
-
-fn start_env_now() {
-    let options = CoreWebView2EnvironmentOptions::default();
-    let mut args = WEBRTC_ARG.to_string();
-    if cdp_enabled() {
-        // port 0: the OS picks one; DevToolsActivePort is written under EBWebView.
-        args.push_str(" --remote-debugging-port=0");
-    }
-    unsafe { options.set_additional_browser_arguments(args) };
-    let options: ICoreWebView2EnvironmentOptions = options.into();
-    let done = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
-        |res: windows::core::Result<()>, env: Option<ICoreWebView2Environment>| {
-            on_env(res.ok().and(env));
-            Ok(())
-        },
-    ));
-    let dir = HSTRING::from(profile_dir().as_os_str());
-    if unsafe { CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &dir, &options, &done) }.is_err() {
-        on_env(None);
-    }
-}
-
-fn on_env(env: Option<ICoreWebView2Environment>) {
-    let waiting = with(|p| {
-        p.env_starting = false;
-        p.env = env.clone();
-        std::mem::take(&mut p.waiting)
-    });
-    for id in waiting {
-        match &env {
-            Some(e) => create_controller(&id, e),
-            None => {
-                let gen = with(|p| p.get(&id).map(|x| x.gen));
-                if let Some(gen) = gen {
-                    fail(&id, gen, INIT_FAILED);
-                }
-            }
-        }
-    }
-}
-
-fn create_controller(id: &str, env: &ICoreWebView2Environment) {
-    let Some((host, gen)) = with(|p| p.get(id).filter(|x| x.controller.is_none()).map(|x| (x.host, x.gen))) else {
-        return;
-    };
-    let saved = with(|p| p.saved == Some(true));
-    let started = (|| unsafe {
-        // InPrivate unless this run unlocked the saved profile: a pane that kept its logins
-        // anywhere else would write them to disk unsealed.
-        let env10 = env.cast::<ICoreWebView2Environment10>()?;
-        let opts = env10.CreateCoreWebView2ControllerOptions()?;
-        opts.SetIsInPrivateModeEnabled(!saved)?;
-        let key = id.to_string();
-        let done = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
-            move |res: windows::core::Result<()>, ctrl: Option<ICoreWebView2Controller>| {
-                on_controller(&key, gen, res.ok().and(ctrl));
-                Ok(())
-            },
-        ));
-        env10.CreateCoreWebView2ControllerWithOptions(host, &opts, &done)
-    })();
-    if started.is_err() {
-        fail(id, gen, PRIVATE_FAILED);
     }
 }
 
@@ -1337,67 +1052,12 @@ unsafe fn wire(id: &str, gen: u64, ctrl: &ICoreWebView2Controller) -> windows::c
     if read_bool(|b| profile.IsInPrivateModeEnabled(b)) == saved {
         return Ok(None);
     }
-    if let Ok(p3) = profile.cast::<ICoreWebView2Profile3>() {
-        let _ = p3.SetPreferredTrackingPreventionLevel(COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_STRICT);
-    }
     if let Ok(c2) = ctrl.cast::<ICoreWebView2Controller2>() {
         let _ = c2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR { A: 255, R: 16, G: 16, B: 16 });
     }
-    let settings = webview.Settings()?;
-    settings.SetAreHostObjectsAllowed(false)?;
-    settings.SetIsWebMessageEnabled(false)?;
-    // WebView2 gives this page chrome.webview too, so a Ducky page shown here (a sandbox test
-    // copy) took itself for the desktop window and waited forever for its bridge (Dec 13 2026).
-    let marked = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
-    let _ = webview.AddScriptToExecuteOnDocumentCreated(w!("window.__duckyBrowserTab = true;"), &marked);
-    if let Ok(s4) = settings.cast::<ICoreWebView2Settings4>() {
-        let _ = s4.SetIsPasswordAutosaveEnabled(false);
-        let _ = s4.SetIsGeneralAutofillEnabled(false);
-    }
-    if let Ok(s8) = settings.cast::<ICoreWebView2Settings8>() {
-        let _ = s8.SetIsReputationCheckingRequired(true);
-    }
+    guard::lock_down(&webview)?;
+    shield::watch(id, gen, &webview, &profile)?;
     let mut token = Default::default();
-    // Every request of the page and its frames passes the blocker.
-    match webview.cast::<ICoreWebView2_22>() {
-        Ok(w22) => w22.AddWebResourceRequestedFilterWithRequestSourceKinds(
-            w!("*"),
-            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-            COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
-        )?,
-        Err(_) => webview.AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?,
-    }
-    let key = id.to_string();
-    let requested = WebResourceRequestedEventHandler::create(Box::new(
-        move |_, args: Option<ICoreWebView2WebResourceRequestedEventArgs>| {
-            let Some(a) = args else { return Ok(()) };
-            let req = a.Request()?;
-            let host = url_parts(&read_pwstr(|p| req.Uri(p))).map(|(_, h, _)| h).unwrap_or_default();
-            let blocked = blocked_host(&host).then(|| {
-                with(|s| {
-                    let page = s.live(&key, gen).map(|x| x.url.clone()).unwrap_or_default();
-                    if site_off(&page, &s.shield_off) {
-                        return None;
-                    }
-                    if let Some(x) = s.live(&key, gen) {
-                        x.blocked += 1;
-                    }
-                    Some(s.env.clone())
-                })
-            });
-            if let Some(Some(env)) = blocked {
-                if let Some(env) = env {
-                    a.SetResponse(&env.CreateWebResourceResponse(None, 403, w!("Blocked"), w!(""))?)?;
-                }
-                return Ok(());
-            }
-            if let Ok(headers) = req.Headers() {
-                let _ = headers.SetHeader(w!("Sec-GPC"), w!("1"));
-            }
-            Ok(())
-        },
-    ));
-    webview.add_WebResourceRequested(&requested, &mut token)?;
     let key = id.to_string();
     let source = SourceChangedEventHandler::create(Box::new(move |sender: Option<ICoreWebView2>, _| {
         if let Some(wv) = sender {
@@ -1603,267 +1263,6 @@ fn read_stream(stream: &IStream) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// `kind` = all | cache | cookies | history. With a pane open WebView2 clears it (never the
-/// live folder on disk: that froze the app); with none, the profile folders are wiped.
-fn clear_browsing_data(call_id: &str, kind: &str) -> Option<Value> {
-    let Some((kinds, names)) = clear_kinds(kind) else {
-        return Some(json!({"ok": false, "error": format!("unknown kinds: '{kind}'")}));
-    };
-    let ready = with(|p| p.list.iter().find(|x| x.ready).and_then(|x| x.webview.clone()));
-    if let Some(wv) = ready {
-        let profile = unsafe { wv.cast::<ICoreWebView2_13>().and_then(|w| w.Profile()).and_then(|p| p.cast::<ICoreWebView2Profile2>()) };
-        let Ok(profile) = profile else {
-            return Some(json!({"ok": false, "error": "ClearBrowsingDataAsync unavailable", "kinds": kind, "via": "webview2"}));
-        };
-        let (key, k) = (call_id.to_string(), kind.to_string());
-        let done = ClearBrowsingDataCompletedHandler::create(Box::new(move |res: windows::core::Result<()>| {
-            let answer = match res {
-                Ok(()) => json!({"ok": true, "via": "webview2", "kinds": k}),
-                Err(e) => json!({"ok": false, "error": e.message(), "kinds": k, "via": "webview2"}),
-            };
-            super::answer(&key, Ok(answer));
-            Ok(())
-        }));
-        return match unsafe { profile.ClearBrowsingData(kinds, &done) } {
-            Ok(()) => None,
-            Err(e) => Some(json!({"ok": false, "error": e.message(), "kinds": kind, "via": "webview2"})),
-        };
-    }
-    let dir = profile_dir();
-    let busy = with(|p| !p.list.is_empty() || p.env.is_some() || p.env_starting);
-    if busy || dir.join("EBWebView").join("DevToolsActivePort").is_file() {
-        return Some(json!({
-            "ok": false,
-            "error": "close all Browser tabs first (profile still locked) — disk wipe while WebView2 runs freezes the app",
-            "kinds": kind,
-        }));
-    }
-    Some(wipe(&dir.join("EBWebView"), kind, names))
-}
-
-fn wipe(eb: &Path, kind: &str, names: &[&str]) -> Value {
-    let (mut removed, mut errors) = (Vec::<String>::new(), Vec::<String>::new());
-    let profiles = std::fs::read_dir(eb).map(|r| r.flatten().map(|e| e.path()).collect::<Vec<_>>()).unwrap_or_default();
-    for profile in profiles {
-        let hidden = profile.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'));
-        if !profile.is_dir() || hidden {
-            continue;
-        }
-        for name in names {
-            let path = profile.join(name);
-            let done = if path.is_dir() {
-                std::fs::remove_dir_all(&path)
-            } else if path.is_file() {
-                std::fs::remove_file(&path)
-            } else {
-                continue;
-            };
-            match done {
-                Ok(()) => removed.push(path.to_string_lossy().into_owned()),
-                Err(e) => errors.push(format!("{}: {e}", path.display())),
-            }
-        }
-    }
-    json!({"ok": errors.is_empty() || !removed.is_empty(), "via": "disk", "kinds": kind, "removed": removed, "errors": errors})
-}
-
-/// The DevTools port the profile's browser wrote, when remote debugging is on.
-fn cdp_info() -> Value {
-    let ud = profile_dir();
-    let eb = ud.join("EBWebView");
-    let text = std::fs::read_to_string(eb.join("DevToolsActivePort")).unwrap_or_default();
-    let mut lines = text.trim().lines();
-    let port = lines.next().and_then(|l| l.trim().parse::<u16>().ok());
-    let path = lines.next().map(|l| l.trim().to_string());
-    let enabled = cdp_enabled();
-    let eb_s = eb.to_string_lossy().into_owned();
-    json!({
-        "user_data_dir": ud.to_string_lossy(),
-        "ebwebview_dir": eb_s,
-        "devtools_port": port,
-        "devtools_path": path,
-        "cdp_enabled": enabled,
-        "chrome_devtools_mcp_args": if enabled { json!(["--autoConnect", format!("--user-data-dir={eb_s}")]) } else { json!([]) },
-        "hint": if enabled { Value::Null } else { json!("CDP off (Cloudflare-safe). Set UEFN_DUCKY_BROWSER_CDP=1, then restart the app.") },
-    })
-}
-
-/// The engine, its version and the pane protections, for the Browser's trust panel.
-fn runtime_info() -> Value {
-    let (env, wv, started, saved, note) = with(|p| {
-        let wv = p.list.iter().find(|x| x.ready).and_then(|x| x.webview.clone());
-        (p.env.clone(), wv, p.env.is_some() || p.env_starting || !p.list.is_empty(), p.saved, p.note.clone())
-    });
-    let mut version = env.map(|e| read_pwstr(|p| unsafe { e.BrowserVersionString(p) })).unwrap_or_default();
-    if version.is_empty() {
-        version = read_pwstr(|p| unsafe { GetAvailableCoreWebView2BrowserVersionString(PCWSTR::null(), p) });
-    }
-    let agent = wv
-        .and_then(|w| unsafe { w.Settings() }.ok())
-        .and_then(|s| s.cast::<ICoreWebView2Settings2>().ok())
-        .map(|s| read_pwstr(|p| unsafe { s.UserAgent(p) }))
-        .unwrap_or_default();
-    let major = version.split('.').next().unwrap_or("").trim().to_string();
-    let cdp = cdp_enabled();
-    let mut protections = vec![
-        "Isolated WebView2 profile (not system Chrome)",
-        "Host objects disabled in the visited page",
-        "WebMessage bridge disabled (page cannot call the app)",
-        "App UI self-embed / Droste navigations blocked",
-        "Bad TLS certificates cancelled (not auto-trusted)",
-        "Only http(s) and about: navigations allowed",
-        "Password saving and autofill off",
-        "Strict tracking prevention (Edge's highest level)",
-        "Ad and tracker hosts blocked before they load (YouTube, Google sign-in and bot checks never)",
-        "Tracking parameters (utm_*, fbclid, gclid...) cut from page addresses",
-        "Global Privacy Control (Sec-GPC: 1) sent: sites are told not to sell or share your data",
-        "WebRTC can't reveal your local network IPs",
-        "SmartScreen checks pages and downloads for phishing and malware",
-        if saved == Some(true) {
-            "Logins saved, sealed with Windows Hello while Ducky is closed"
-        } else {
-            "Logins kept in memory only (InPrivate), nothing written to disk"
-        },
-        "Plugin scripts and captures only on sandbox localhost pages, YouTube and sites you let agents use",
-    ];
-    protections.push(if cdp {
-        "Remote debugging ON — Cloudflare / bot checks may fail; disable enableCdp for normal browsing"
-    } else {
-        "Remote debugging OFF (default) — closer to real Chrome for Cloudflare checks"
-    });
-    let mut out = cdp_info();
-    let extra = json!({
-        "ok": true,
-        "engine": "WebView2 (Chromium)",
-        "browser_version": version,
-        "chrome_major": major,
-        "user_agent": agent,
-        "secure_profile": true,
-        "isolation": "Separate UserDataFolder — not your system Chrome profile",
-        "https_only_nav": false,
-        "self_embed_blocked": true,
-        "host_objects": false,
-        "web_message": false,
-        "cdp_enabled": cdp,
-        "logins": match (started, saved) {
-            (_, Some(true)) => "saved",
-            (true, _) => "memory",
-            _ => "not started",
-        },
-        "logins_note": note,
-        "protections": protections,
-    });
-    if let (Some(o), Value::Object(e)) = (out.as_object_mut(), extra) {
-        o.extend(e);
-    }
-    out
-}
-
-/// `pick_pane_id`: `wanted` itself, else a page tab inside the Browser tab it names; with
-/// nothing wanted, the pane on screen, else any.
-fn pick_pane(wanted: &str) -> Option<String> {
-    with(|p| {
-        if !wanted.is_empty() {
-            if p.get(wanted).is_some() {
-                return Some(wanted.to_string());
-            }
-            let pool: Vec<&Pane> = p.list.iter().filter(|x| owned(wanted, &x.id)).collect();
-            // A pane that is not open never borrows a sibling's padlock.
-            return pool.iter().find(|x| x.visible && x.css[2] > 0.0).or(pool.first()).map(|x| x.id.clone());
-        }
-        p.list.iter().find(|x| x.visible && x.css[2] > 0.0).or(p.list.first()).map(|x| x.id.clone())
-    })
-}
-
-/// The padlock: connection, certificate and the page's cookies. None: answered once
-/// WebView2 has listed the cookies.
-fn site_security(call_id: &str, wanted: &str) -> Option<Value> {
-    let runtime = runtime_info();
-    let protections = runtime["protections"].clone();
-    let Some(pid) = pick_pane(wanted) else {
-        let error = if wanted.is_empty() { "no browser pane open".to_string() } else { format!("pane not open: {wanted}") };
-        return Some(json!({"ok": false, "error": error, "runtime": runtime}));
-    };
-    let (url, title, cert_error, cert_status, wv) = with(|p| {
-        let x = p.get(&pid)?;
-        Some((x.url.clone(), x.title.clone(), x.cert_error.clone(), x.cert_error_status.clone(), x.webview.clone().filter(|_| x.ready)))
-    })?;
-    let Some(wv) = wv else {
-        let site = json!({
-            "url": url, "title": title, "connection": connection_kind(&url, &cert_error),
-            "headline": "Connection", "detail": "Browser pane is still starting…", "certificate": "—",
-            "cookies": [], "cookie_count": 0, "is_playing_audio": false, "is_muted": false,
-            "host": "", "scheme": "", "cert_error": cert_error, "cert_error_status": cert_status, "cookie_error": "",
-        });
-        return Some(json!({"ok": true, "pane_id": pid, "site": site, "runtime": runtime, "protections": protections}));
-    };
-    let live_url = read_pwstr(|p| unsafe { wv.Source(p) });
-    let url = if live_url.is_empty() { url } else { live_url };
-    let live_title = read_pwstr(|p| unsafe { wv.DocumentTitle(p) });
-    let title = if live_title.is_empty() { title } else { live_title };
-    let w8 = wv.cast::<ICoreWebView2_8>().ok();
-    let playing = w8.as_ref().is_some_and(|w| read_bool(|b| unsafe { w.IsDocumentPlayingAudio(b) }));
-    let muted = w8.as_ref().is_some_and(|w| read_bool(|b| unsafe { w.IsMuted(b) }));
-    let kind = connection_kind(&url, &cert_error);
-    let (headline, detail, certificate) = security_words(kind, &cert_error, &cert_status);
-    let (scheme, host) = url_parts(&url).map(|(s, h, _)| (s, h)).unwrap_or_default();
-    let site = json!({
-        "url": url, "title": title, "host": host, "scheme": scheme, "connection": kind,
-        "headline": headline, "detail": detail, "certificate": certificate,
-        "cert_error": cert_error, "cert_error_status": cert_status,
-        "cookies": [], "cookie_count": 0, "cookie_error": "",
-        "is_playing_audio": playing, "is_muted": muted,
-    });
-    let answer = move |site: Value| json!({"ok": true, "pane_id": pid, "site": site, "runtime": runtime, "protections": protections});
-    let manager = wv.cast::<ICoreWebView2_2>().and_then(|w| unsafe { w.CookieManager() });
-    let (Ok(manager), false) = (manager, url.is_empty()) else {
-        return Some(answer(site));
-    };
-    // The handler answers in every case: a GetCookies that fails to start calls it here.
-    let key = call_id.to_string();
-    let done = GetCookiesCompletedHandler::create(Box::new(
-        move |res: windows::core::Result<()>, list: Option<ICoreWebView2CookieList>| {
-            let mut site = site;
-            match res.and_then(|_| list.ok_or_else(|| windows::core::Error::from(E_POINTER))) {
-                Ok(list) => {
-                    let rows = cookie_rows(&list);
-                    site["cookie_count"] = json!(rows.len());
-                    site["cookies"] = Value::Array(rows);
-                }
-                Err(e) => site["cookie_error"] = json!(e.message()),
-            }
-            super::answer(&key, Ok(answer(site)));
-            Ok(())
-        },
-    ));
-    if let Err(e) = unsafe { manager.GetCookies(&HSTRING::from(url.as_str()), &done) } {
-        unsafe {
-            let _ = done.Invoke(e.code(), None);
-        }
-    }
-    None
-}
-
-fn cookie_rows(list: &ICoreWebView2CookieList) -> Vec<Value> {
-    let mut count = 0u32;
-    if unsafe { list.Count(&mut count) }.is_err() {
-        return Vec::new();
-    }
-    (0..count)
-        .filter_map(|i| unsafe { list.GetValueAtIndex(i) }.ok())
-        .map(|c| unsafe {
-            json!({
-                "name": read_pwstr(|p| c.Name(p)),
-                "domain": read_pwstr(|p| c.Domain(p)),
-                "path": read_pwstr(|p| c.Path(p)),
-                "secure": read_bool(|b| c.IsSecure(b)),
-                "http_only": read_bool(|b| c.IsHttpOnly(b)),
-                "session": read_bool(|b| c.IsSession(b)),
-            })
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1891,51 +1290,6 @@ mod tests {
     }
 
     #[test]
-    fn saved_logins_only_after_hello_unlocks_them() {
-        let mut forgot = false;
-        assert_eq!(pick_profile(false, || panic!("never asks Hello"), || forgot = true), (false, String::new()));
-        assert!(forgot, "memory mode deletes logins an old Ducky left unlocked");
-        assert_eq!(pick_profile(true, String::new, || panic!("keeps the saved profile")), (true, String::new()));
-        let (saved, note) = pick_profile(true, || "cancelled".into(), || panic!("keeps the saved profile"));
-        assert!(!saved && note.starts_with(LOCKED_NOTE) && note.contains("cancelled"));
-    }
-
-    #[test]
-    fn ads_and_trackers_are_blocked_never_youtube_or_sign_in() {
-        for host in ["doubleclick.net", "googleads.g.doubleclick.net", "WWW.Google-Analytics.com.", "cdn.taboola.com", "bat.bing.com"] {
-            assert!(blocked_host(host), "{host} is blocked");
-        }
-        for host in ["www.youtube.com", "rr3---sn-abc.googlevideo.com", "i.ytimg.com", "accounts.google.com", "www.google.com",
-            "bing.com", "fullstory.com", "github.com", "", "com"] {
-            assert!(!blocked_host(host), "{host} loads");
-        }
-        // A name that only starts like YouTube is still the ad host it is.
-        assert!(blocked_host("youtube.com.doubleclick.net"));
-        assert!(BLOCKLIST.lines().all(|l| l == l.trim() && !l.contains("://")), "one bare host per line");
-    }
-
-    #[test]
-    fn the_shield_turns_blocking_off_for_listed_sites_only() {
-        let off = shield_hosts(Some(&json!({"off": [" WWW.News.com ", "shop.example.org.", "", "a/b", "x:1", 5]})));
-        assert_eq!(off, HashSet::from(["news.com".to_string(), "shop.example.org".to_string()]));
-        assert!(site_off("https://www.news.com/story", &off));
-        assert!(site_off("https://shop.example.org/", &off));
-        assert!(!site_off("https://example.org/", &off), "a parent of a listed site stays protected");
-        assert!(!site_off("https://notnews.com/", &off));
-        assert!(!site_off("about:blank", &off));
-        assert!(shield_hosts(None).is_empty() && shield_hosts(Some(&json!({"off": "x"}))).is_empty());
-    }
-
-    #[test]
-    fn tracking_parameters_are_cut_from_addresses() {
-        assert_eq!(clean_tracking("https://x.com/a?utm_source=y&id=2&fbclid=z#top").as_deref(), Some("https://x.com/a?id=2#top"));
-        assert_eq!(clean_tracking("https://x.com/a?UTM_Medium=1&gclid=2").as_deref(), Some("https://x.com/a"));
-        assert_eq!(clean_tracking("https://x.com/a?id=2&utmost=1"), None);
-        assert_eq!(clean_tracking("https://x.com/a#utm_source=y"), None);
-        assert_eq!(clean_tracking("https://www.youtube.com/watch?v=abc"), None);
-    }
-
-    #[test]
     fn urls_normalize_like_the_python_pane() {
         assert_eq!(normalize_url("  example.com "), "https://example.com");
         assert_eq!(normalize_url("HTTP://x.y"), "HTTP://x.y");
@@ -1943,28 +1297,6 @@ mod tests {
         assert_eq!(normalize_url("two words.com"), "");
         assert_eq!(normalize_url("localhost"), "");
         assert_eq!(normalize_url(""), "");
-    }
-
-    #[test]
-    fn ducky_own_ui_is_never_shown_in_a_pane() {
-        assert!(is_app_ui_url("http://127.0.0.1:4199/", 4199));
-        assert!(is_app_ui_url("http://localhost:5173/x", 4199));
-        assert!(is_app_ui_url("http://[::1]:4199", 4199));
-        assert!(is_app_ui_url("http://user@LOCALHOST:4199", 4199));
-        assert!(!is_app_ui_url("http://127.0.0.1:8080/", 4199));
-        assert!(!is_app_ui_url("https://example.com:4199/", 4199));
-        assert!(!is_app_ui_url("http://127.0.0.1:99999/", 4199));
-        assert!(!is_app_ui_url("about:blank", 4199));
-        assert!(is_app_ui_url("http://127.0.0.1/", 80));
-    }
-
-    #[test]
-    fn only_web_and_about_pages_are_allowed() {
-        assert!(is_allowed_url("https://example.com", 4199));
-        assert!(is_allowed_url("about:blank", 4199));
-        assert!(!is_allowed_url("file:///C:/x", 4199));
-        assert!(!is_allowed_url("javascript:alert(1)", 4199));
-        assert!(!is_allowed_url("http://localhost:4199/", 4199));
     }
 
     #[test]
@@ -2016,40 +1348,6 @@ mod tests {
         assert!(owned("b1", "b1::p2"));
         assert!(!owned("b1", "b10"));
         assert!(!owned("b1", "b1:p2"));
-    }
-
-    #[test]
-    fn connection_and_padlock_words() {
-        assert_eq!(connection_kind("https://a.b", ""), "secure");
-        assert_eq!(connection_kind("http://a.b", ""), "not_secure");
-        assert_eq!(connection_kind("about:blank", ""), "neutral");
-        assert_eq!(connection_kind("https://a.b", "bad"), "cert_error");
-        assert_eq!(security_words("cert_error", "", "").2, "Certificate error");
-        assert_eq!(security_words("cert_error", "x", "CertificateExpired").1, "x");
-        assert_eq!(security_words("neutral", "", "").2, "—");
-    }
-
-    #[test]
-    fn clear_kinds_are_webview2_flags() {
-        assert_eq!(clear_kinds("cookies").unwrap().0, COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES);
-        assert!(clear_kinds("all").unwrap().1.contains(&"Network"));
-        assert!(clear_kinds("everything").is_none());
-    }
-
-    #[test]
-    fn a_disk_wipe_removes_only_the_kind_s_folders() {
-        let eb = std::env::temp_dir().join(format!("ducky-pane-wipe-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&eb);
-        std::fs::create_dir_all(eb.join("Default").join("Cache")).unwrap();
-        std::fs::write(eb.join("Default").join("History"), b"h").unwrap();
-        std::fs::create_dir_all(eb.join(".hidden").join("Cache")).unwrap();
-        let out = wipe(&eb, "cache", clear_kinds("cache").unwrap().1);
-        assert_eq!(out["ok"], json!(true));
-        assert_eq!(out["removed"].as_array().unwrap().len(), 1);
-        assert!(!eb.join("Default").join("Cache").exists());
-        assert!(eb.join("Default").join("History").exists());
-        assert!(eb.join(".hidden").join("Cache").exists());
-        let _ = std::fs::remove_dir_all(&eb);
     }
 
     #[test]
