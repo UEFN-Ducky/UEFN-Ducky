@@ -35,6 +35,8 @@ const GROUP_TIMEOUT_S: f64 = 180.0;
 /// A send that waits as the chat's next turn because the turn that runs is another AI's
 /// ([`other_ai`]); "queued" is one the running turn may take.
 const QUEUED_NEXT: &str = "queued_next";
+/// [`run_message`]'s answer for a send its files or pictures can't go with, then why.
+const REFUSED: &str = "refused:";
 
 /// The parity probe's provider: set, every turn streams from it with no tools.
 static FAKE_PROVIDER: Mutex<Option<String>> = Mutex::new(None);
@@ -263,6 +265,22 @@ async fn saved_paths(api: &Api, conv_id: &str, attachments: &[Value]) -> Option<
     Some(rows.iter().map(|row| folder.join(pystr(&row["path"])).to_string_lossy().into_owned()).collect())
 }
 
+/// Why this send's files and pictures can't go to the chat's model, checked before anything
+/// is saved (`prepare_outgoing_user_message`). None when they fit, or while no model is
+/// picked: a send held for a model is checked when it runs.
+async fn refused_attachments(api: &Api, doc: &Map<String, Value>, model: &str, attachments: &[Value]) -> Result<Option<String>, String> {
+    let model = turn_model(if model.trim().is_empty() { &field(doc, "model") } else { model });
+    if model.is_empty() || attachments.is_empty() {
+        return Ok(None);
+    }
+    let fields = super::conversations::settings(api).await?;
+    let policy = crate::files::ignore::IgnorePolicy::from_settings(&fields, Vec::new())?;
+    let provider = field(doc, "provider");
+    let limits = crate::agent_host::attachments::send_limits(&Models::load(api).await, &fields, &provider, &model, &agent_id(&field(doc, "coding_agent")));
+    let count = |text: &str| crate::agent::turn::context::count_tokens(text, &model, &provider);
+    Ok(crate::agent_host::attachments::refuse_send(attachments, &limits, &policy, &count).err())
+}
+
 /// The person's text with the files they sent, for a steer: the agent opens them itself.
 fn with_files(text: &str, paths: &[String]) -> String {
     let list: Vec<String> = paths.iter().map(|path| format!("- {path}")).collect();
@@ -462,6 +480,14 @@ async fn run_message(api: &Arc<Api>, conv_id: &str, text: &str, mode: &str, mode
         error(api, conv_id, "Conversation not found");
         return Ok(String::new());
     };
+    // Before the send is queued or saved: a refused one keeps nothing of it, so the person
+    // can change the model or the files and send it again.
+    if !resume {
+        if let Some(why) = refused_attachments(api, &doc, model, &attachments).await? {
+            error(api, conv_id, &why);
+            return Ok(format!("{REFUSED}{why}"));
+        }
+    }
     RUNS.resume_by_person(conv_id);
     crate::agent::teams::deliver::person_wrote(conv_id);
     // A chat the person writes to never waits in the seat queue: this send starts it.
@@ -589,6 +615,8 @@ pub(super) async fn send_message(api: Arc<Api>, args: Map<String, Value>) -> Res
         return Ok(json!({"run_id": run_id}));
     }
     Ok(match run_message(&api, &cid, &text, &mode, &model, attachments, false).await?.as_str() {
+        // The window puts the text and its attachments back in the box.
+        refused if refused.starts_with(REFUSED) => json!({"run_id": "", "refused": &refused[REFUSED.len()..]}),
         HELD_FOR_MODEL => json!({"run_id": "", "held_for_model": "1"}),
         "queued" => json!({"ok": true, "queued": true, "note": "Sent — the agent takes it at its next step"}),
         QUEUED_NEXT => json!({"ok": true, "queued": true, "note": "Sent — it runs on the AI you picked when this turn ends"}),
@@ -884,6 +912,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A chat on `model` with the gateways' list and the settings a send reads, in its own store.
+    async fn chat_on(model: &str, agent: &str, settings: Value) -> (Arc<Api>, String, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ducky-send-fit-{}", uuid4()));
+        let api = Arc::new(Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new()));
+        let store = api.repos.store().await.unwrap();
+        let listed = json!({"openai": [
+            {"id": "blind", "supports_tools": true},
+            {"id": "eyes", "supports_vision": true, "supports_tools": true},
+            {"id": "small", "supports_vision": true, "context_limit": 1_000},
+        ]});
+        kv::set_doc(store, "cache_docs", "models_cache".into(), listed).await.unwrap();
+        api.repos.settings().await.unwrap().save_fields(settings.as_object().cloned().unwrap_or_default(), Map::new(), None).await.unwrap();
+        let conv = format!("fit-{}", uuid4());
+        let doc = json!({"id": conv, "title": "fit", "model": model, "coding_agent": agent, "provider": "openai"});
+        save(&api, "p-fit", doc.as_object().cloned().unwrap(), Some(Vec::new())).await.unwrap();
+        (api, conv, dir)
+    }
+
+    async fn send(api: &Arc<Api>, conv: &str, attachments: Value) -> Value {
+        let args = json!({"conv_id": conv, "text": "look at this", "mode": "agent", "attachments": attachments});
+        send_message(Arc::clone(api), args.as_object().cloned().unwrap()).await.unwrap()
+    }
+
+    /// Refused before it was queued or saved: no turn, no row in the chat.
+    async fn nothing_kept(api: &Arc<Api>, conv: &str) {
+        assert!(!RUNS.is_running(conv));
+        let (_, doc) = load(api, conv, true).await.unwrap().unwrap();
+        assert!(doc.get("messages").and_then(Value::as_array).is_none_or(Vec::is_empty));
+    }
+
+    const PICTURE: &str = "aGk=";
+
+    #[tokio::test]
+    async fn a_picture_sent_to_a_model_that_cannot_see_is_refused_up_front() {
+        let (api, conv, dir) = chat_on("blind", "ducky", json!({})).await;
+        let picture = json!([{"kind": "image", "name": "shot.png", "data_base64": PICTURE}]);
+        let out = send(&api, &conv, picture.clone()).await;
+        assert_eq!(out, json!({"run_id": "", "refused": "Model 'blind' does not support images — pick a vision model or remove images."}));
+        nothing_kept(&api, &conv).await;
+        // Claude Code and Codex open the picture themselves, as they did before.
+        let (_, doc) = load(&api, &conv, false).await.unwrap().unwrap();
+        let mut codex = doc.clone();
+        codex.insert("coding_agent".into(), json!("codex"));
+        assert_eq!(refused_attachments(&api, &codex, "", picture.as_array().unwrap()).await.unwrap(), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn an_agent_started_member_turn_holds_its_slot_until_its_run_ends() {
         use crate::api::health::admission;
@@ -901,6 +976,32 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(!admission::holds(&conv), "the run's end frees the slot");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_max_images_per_message_setting_caps_a_send() {
+        let (api, conv, dir) = chat_on("eyes", "ducky", json!({"max_images_per_message": 2})).await;
+        let three: Vec<Value> = (0..3).map(|i| json!({"kind": "image", "name": format!("{i}.png"), "data_base64": PICTURE})).collect();
+        assert_eq!(send(&api, &conv, json!(three)).await["refused"], "At most 2 images per message");
+        nothing_kept(&api, &conv).await;
+        let (_, doc) = load(&api, &conv, false).await.unwrap().unwrap();
+        assert_eq!(refused_attachments(&api, &doc, "", &three[..2]).await.unwrap(), None, "two fit");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_file_too_big_for_a_model_that_cannot_read_in_parts_is_refused_with_its_size() {
+        let (api, conv, dir) = chat_on("small", "ducky", json!({})).await;
+        let big = json!([{"kind": "file", "name": "notes.md", "text": "word ".repeat(20_000)}]);
+        let why = send(&api, &conv, big.clone()).await["refused"].as_str().unwrap_or_default().to_string();
+        assert!(why.starts_with("notes.md is about ") && why.ends_with("small holds 1,000 tokens, so the files in one message can use about 750. Pick a model with a bigger context window, or attach less."), "{why}");
+        nothing_kept(&api, &conv).await;
+        // A model with Ducky's read tools takes it: the file goes by its saved path.
+        let (_, doc) = load(&api, &conv, false).await.unwrap().unwrap();
+        let mut reader = doc.clone();
+        reader.insert("model".into(), json!("blind"));
+        assert_eq!(refused_attachments(&api, &reader, "", big.as_array().unwrap()).await.unwrap(), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 

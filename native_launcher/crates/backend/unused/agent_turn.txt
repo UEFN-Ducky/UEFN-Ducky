@@ -68,13 +68,10 @@ agent/turn/lanes.rs::stop_payload | test: the parity probe only; mcp/gates.rs ad
 agent/turn/media.rs::anthropic_user_content | host: the gateway builds a message's picture and video blocks in the plugin host (backend/agent/multimodal_content.py, exported by backend/plugin_api.py)
 agent/turn/media.rs::blocks | host: helper of the content builders (backend/agent/multimodal_content.py)
 agent/turn/media.rs::gemini_user_parts | host: the gateway builds a message's picture and video parts in the plugin host (backend/agent/multimodal_content.py, exported by backend/plugin_api.py)
-agent/turn/media.rs::media_attachments | old: files/media.rs::for_model gives a step only the pictures and videos it can send
 agent/turn/media.rs::mmss | host: helper of the content builders (backend/agent/multimodal_content.py)
 agent/turn/media.rs::omitted_note | host: helper of the content builders (backend/agent/multimodal_content.py)
 agent/turn/media.rs::openai_user_content | host: the gateway builds a message's picture and video blocks in the plugin host (backend/agent/multimodal_content.py, exported by backend/plugin_api.py)
 agent/turn/media.rs::probe | test: the parity probe only
-agent/turn/media.rs::readable_copy_needed | lost: an attached bundled or minified file gets no readable copy to read in parts (files/media.rs says so: not made yet); part of the file budget in agent_host/attachments.rs::budget (old: backend/agent/attached_files.py)
-agent/turn/media.rs::readable_copy_path | lost: part of readable_copy_needed
 agent/turn/media.rs::transcript_text | host: helper of the content builders (backend/agent/multimodal_content.py)
 agent/turn/media.rs::video_frames | host: helper of the content builders (backend/agent/multimodal_content.py)
 agent/turn/media.rs::video_note | host: helper of the content builders (backend/agent/multimodal_content.py)
@@ -117,17 +114,8 @@ agent/turn/video.rs::GEMINI_INLINE_BUDGET | lost: part of apply_media_budget
 agent/turn/video.rs::GEMINI_INLINE_MAX_BYTES | lost: part of apply_media_budget
 agent/turn/video.rs::apply_media_budget | lost: a chat's older videos are no longer cut to frames or left out of each request: every step sends all of them, so a chat with several videos grows past the provider's limits and fails; an upload is still capped at staging (panel_misc/video.rs) (old: backend/agent/runner.py, building each step's messages)
 agent/turn/video.rs::gemini_inline_mime | lost: part of apply_media_budget
-agent/turn/video.rs::media_limits | lost: Settings → Videos "Max images per message" is no longer applied to a send ("At most N images per message"); with agent_host/attachments.rs::parse_all (old: backend/agent/attachments.py parse_attachment_dicts, from the send)
-agent_host/attachments.rs::FILE_SHARE_OF_CONTEXT | lost: part of budget
-agent_host/attachments.rs::MAX_IMAGE_BYTES | old: files/media.rs::persist_message_attachments refuses an image over 20 MB
-agent_host/attachments.rs::budget | lost: an attached file is pasted whole whatever its size (chat.rs::person_turn passes no window): a big file is no longer saved and read in parts, and a model that can't read in parts no longer refuses it up front with its size; the provider fails instead (old: backend/agent/attachments.py file_text_budget / check_file_text_fits, from the send)
-agent_host/attachments.rs::commas | lost: part of fits
-agent_host/attachments.rs::fits | lost: part of budget (the "about N tokens … pick a model with a bigger context window" refusal)
 agent_host/attachments.rs::merge_file_text | old: attachments.rs::add_file_blocks joins the files into the message (chat.rs::person_turn)
-agent_host/attachments.rs::parse_all | lost: the "At most N images per message" cap; see agent/turn/video.rs::media_limits
-agent_host/attachments.rs::parse_one | old: files/media.rs::persist_message_attachments parses and checks a message's attachments
 agent_host/attachments.rs::probe | test: the parity probe only
-agent_host/attachments.rs::py_repr | old: part of parse_one (files/media.rs names the file with pyjson::repr)
 agent_host/batching.rs::has_pending | test: the parity probe and tests; the app's loop stops on Live::is_idle
 agent_host/batching.rs::probe | test: the parity probe only
 agent_host/context_memory.rs::probe | test: the parity probe only

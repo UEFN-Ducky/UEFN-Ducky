@@ -120,13 +120,16 @@ fn image_bytes(att: &Value, name: &str, policy: &IgnorePolicy) -> Result<Option<
 /// Answers the stored rows and the names of the pictures that could not be saved (the
 /// message goes out without them); a denied name, a video whose upload is gone or that
 /// can't be copied fails it, so no video is dropped without a word.
-/// ponytail: the readable copy of a bundled/minified file (`attached_files`) is not made yet.
 pub fn persist_message_attachments(conv_id: &str, message_ts: f64, attachments: &[Value], policy: &IgnorePolicy) -> Result<(Vec<Value>, Vec<String>), String> {
+    persist_attachments_in(&conversations_dir().join(conv_id), message_ts, attachments, policy)
+}
+
+/// [`persist_message_attachments`] into the chat's folder `conv_path`.
+fn persist_attachments_in(conv_path: &Path, message_ts: f64, attachments: &[Value], policy: &IgnorePolicy) -> Result<(Vec<Value>, Vec<String>), String> {
     let (mut rows, mut failed) = (Vec::new(), Vec::new());
     if attachments.is_empty() {
         return Ok((rows, failed));
     }
-    let conv_path = conversations_dir().join(conv_id);
     let att_dir = conv_path.join("attachments");
     policy.require(&att_dir)?;
     std::fs::create_dir_all(&att_dir).map_err(|e| e.to_string())?;
@@ -173,7 +176,16 @@ pub fn persist_message_attachments(conv_id: &str, message_ts: f64, attachments: 
             let text = s(att, "text");
             std::fs::write(&full, &text).map_err(|e| e.to_string())?;
             let mime = if mime.is_empty() { "text/plain".to_string() } else { mime };
-            rows.push(json!({"kind": "file", "name": name, "mime": mime, "path": format!("attachments/{filename}"), "size_bytes": text.len()}));
+            let mut row = json!({"kind": "file", "name": name, "mime": mime, "path": format!("attachments/{filename}"), "size_bytes": text.len()});
+            // A bundle or a minified file: a copy without its embedded data and with its lines
+            // wrapped, so an agent can read it a few hundred lines at a time.
+            if crate::agent::turn::media::readable_copy_needed(&text) {
+                let readable = crate::agent::turn::media::readable_copy_path(&full);
+                policy.require(&readable)?;
+                std::fs::write(&readable, crate::agent::turn::media::readable_text(&text)).map_err(|e| e.to_string())?;
+                row["readable_path"] = json!(format!("attachments/{}", name_of(&readable.to_string_lossy())));
+            }
+            rows.push(row);
         }
     }
     Ok((rows, failed))
@@ -421,4 +433,24 @@ pub fn resolve_model_file(dir_token: &str, name_token: &str, resolve: &dyn Fn(&s
         return Err("Path escapes model directory".into());
     }
     Ok(target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_minified_file_sent_in_a_message_gets_a_readable_copy_beside_it() {
+        let conv = std::env::temp_dir().join(format!("ducky-readable-{}", crate::api::uuid4()));
+        let policy = IgnorePolicy::new(vec![], vec![], false);
+        let bundle = format!("var a={};\n", "1,".repeat(1500));
+        let sent = [json!({"kind": "file", "name": "app.min.js", "text": bundle}), json!({"kind": "file", "name": "notes.txt", "text": "short\nlines"})];
+        let (rows, failed) = persist_attachments_in(&conv, 1.0, &sent, &policy).unwrap();
+        assert!(failed.is_empty());
+        assert_eq!(rows[0]["readable_path"], "attachments/1000_0_app.min.js.readable.txt");
+        let copy = std::fs::read_to_string(conv.join("attachments").join("1000_0_app.min.js.readable.txt")).unwrap();
+        assert!(copy.lines().all(|line| line.chars().count() <= 1000) && copy.len() >= bundle.len());
+        assert!(rows[1].get("readable_path").is_none(), "a plain file needs no copy");
+        let _ = std::fs::remove_dir_all(conv);
+    }
 }

@@ -8,9 +8,11 @@
 //! to nothing. Add them when a Rust send path takes raw attachments.
 
 use base64::Engine;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
-use crate::agent::turn::media::{file_block, inline_token_budget};
+use crate::agent::turn::media::{file_block, inline_token_budget, media_attachments};
+use crate::agent::turn::pricing::{Gateways, Models};
+use crate::agent::turn::{capabilities, video};
 use crate::files::ignore::IgnorePolicy;
 use crate::store::pyjson::{int, pystr, truthy};
 
@@ -154,6 +156,74 @@ pub fn fits(attachments: &[Value], total_tokens: i64, model: &str, context_token
     ))
 }
 
+/// What a person's send has to fit: the model its turn runs on, as the gateways listed it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SendLimits {
+    pub model: String,
+    /// A coding agent (Claude Code, Codex, ...) opens pictures and files itself: its model's
+    /// vision is not Ducky's to check, and it always has the tools to read a file in parts.
+    pub external: bool,
+    /// Settings → Videos "Max images per message", within what the provider takes.
+    pub max_images: usize,
+    /// The model is in the gateways' list; what it can do is unknown otherwise.
+    pub listed: bool,
+    pub vision: bool,
+    /// The model's window as its API reported it; 0 when it never did.
+    pub context_tokens: i64,
+    /// The turn can read a saved file in parts, so no file is too big for it.
+    pub in_parts: bool,
+    /// File text one message pastes whole; a bigger file goes by its saved path (0: whole).
+    pub inline_tokens: i64,
+}
+
+/// The limits of a send to `model` on `provider` (the chat's recorded one) with `coding_agent`
+/// ("ducky" or "" for Ducky's own turn). `settings` are the panel's settings fields.
+pub fn send_limits(models: &Models, settings: &Map<String, Value>, provider: &str, model: &str, coding_agent: &str) -> SendLimits {
+    let agent = coding_agent.trim().to_lowercase();
+    let external = !agent.is_empty() && agent != "ducky";
+    let setting = |key: &str| settings.get(key).cloned().unwrap_or(Value::Null);
+    let agent_provider = s(&setting("agent_provider")).trim().to_lowercase();
+    let mut resolved = models.resolve_provider(model, provider, &Gateways::default());
+    if resolved.is_empty() {
+        resolved = if provider.trim().is_empty() { agent_provider.clone() } else { provider.trim().to_lowercase() };
+    }
+    let files = crate::panel_misc::video::file_text_budget(models, &agent_provider, provider, model, &agent);
+    let image_max = video::request_image_max(&resolved, models.info(&resolved, model).and_then(|row| row["max_images"].as_i64()));
+    let (_, _, max_images) = video::media_limits(&setting("video_max_mb"), &setting("video_frames_per_video"), &setting("max_images_per_message"), image_max);
+    SendLimits {
+        model: model.trim().to_string(),
+        external,
+        max_images: max_images.max(0) as usize,
+        listed: capabilities::model_in_cache(models, &resolved, model),
+        vision: capabilities::supports_vision(models, &resolved, model),
+        context_tokens: int(&files["context_tokens"]),
+        in_parts: int(&files["file_max_tokens"]) == 0,
+        inline_tokens: int(&files["file_inline_tokens"]),
+    }
+}
+
+/// `prepare_outgoing_user_message`'s refusals, before anything is saved or sent: more
+/// pictures than one message may carry, files too big for a model that can't read them in
+/// parts, pictures for a model that can't see them. `count_tokens` counts a file's text for
+/// the model; it runs only when a file could be too big.
+pub fn refuse_send(raw: &[Value], limits: &SendLimits, policy: &IgnorePolicy, count_tokens: &dyn Fn(&str) -> i64) -> Result<(), String> {
+    let parsed = parse_all(raw, true, limits.max_images, policy)?;
+    if !limits.in_parts {
+        let total: i64 = parsed.iter().filter(|a| a["kind"] == "file" && truthy(&a["text"])).map(|a| count_tokens(&s(&a["text"]))).sum();
+        fits(&parsed, total, &limits.model, limits.context_tokens, limits.in_parts)?;
+    }
+    if limits.external || media_attachments(&parsed).is_empty() {
+        return Ok(());
+    }
+    if !limits.listed {
+        return Err("Model capabilities unknown — reload models in settings.".into());
+    }
+    if !limits.vision {
+        return Err(format!("Model {} does not support images — pick a vision model or remove images.", py_repr(&limits.model)));
+    }
+    Ok(())
+}
+
 /// `add_file_blocks`: each file whole when it fits `inline_budget`, else by its saved path.
 /// `stored` are the saved file rows in the files' order (`path` / `readable_path` under
 /// `conv_dir`); each gets `sent` ("whole" / "parts").
@@ -239,5 +309,43 @@ mod tests {
         assert!(fits(&files, 200_000, "m", 200_000, true).is_ok());
         let why = fits(&files, 160_000, "m", 200_000, false).unwrap_err();
         assert_eq!(why, "a.txt is about 160,000 tokens. m holds 200,000 tokens, so the files in one message can use about 150,000. Pick a model with a bigger context window, or attach less.");
+    }
+
+    fn listed() -> Models {
+        Models::from_doc(&json!({"openai": [
+            {"id": "blind", "supports_tools": true},
+            {"id": "eyes", "supports_vision": true, "supports_tools": true, "context_limit": 200_000},
+            {"id": "small", "context_limit": 1_000},
+        ]}))
+    }
+
+    #[test]
+    fn a_send_takes_its_limits_from_the_listed_model_and_the_setting() {
+        let settings = json!({"max_images_per_message": 3}).as_object().cloned().unwrap();
+        let eyes = send_limits(&listed(), &settings, "openai", "eyes", "ducky");
+        assert_eq!((eyes.max_images, eyes.listed, eyes.vision, eyes.in_parts, eyes.inline_tokens), (3, true, true, true, 8_000));
+        let small = send_limits(&listed(), &Map::new(), "openai", "small", "");
+        assert_eq!((small.max_images, small.context_tokens, small.in_parts, small.external), (500, 1_000, false, false));
+        assert!(send_limits(&listed(), &Map::new(), "openai", "small", "codex").in_parts, "a coding agent reads files in parts");
+    }
+
+    #[test]
+    fn a_send_is_refused_for_too_many_pictures_a_too_big_file_or_a_blind_model() {
+        let picture = json!({"kind": "image", "name": "shot.png", "data_base64": "aGk="});
+        let words = |_: &str| 5_000;
+        let mut limits = send_limits(&listed(), &Map::new(), "openai", "blind", "ducky");
+        let why = refuse_send(std::slice::from_ref(&picture), &limits, &open(), &words).unwrap_err();
+        assert_eq!(why, "Model 'blind' does not support images — pick a vision model or remove images.");
+        limits.external = true;
+        assert!(refuse_send(std::slice::from_ref(&picture), &limits, &open(), &words).is_ok(), "a coding agent sends its own pictures");
+        limits.max_images = 1;
+        assert_eq!(refuse_send(&[picture.clone(), picture.clone()], &limits, &open(), &words).unwrap_err(), "At most 1 images per message");
+        let unknown = send_limits(&listed(), &Map::new(), "openai", "gone", "ducky");
+        assert!(refuse_send(&[picture], &unknown, &open(), &words).unwrap_err().starts_with("Model capabilities unknown"));
+        let file = json!({"kind": "file", "name": "big.js", "text": "x"});
+        let small = send_limits(&listed(), &Map::new(), "openai", "small", "ducky");
+        assert!(refuse_send(std::slice::from_ref(&file), &small, &open(), &words).unwrap_err().starts_with("big.js is about 5,000 tokens. small holds 1,000 tokens"));
+        let counted = |_: &str| -> i64 { panic!("a model that reads in parts never counts") };
+        assert!(refuse_send(&[file], &limits, &open(), &counted).is_ok());
     }
 }
