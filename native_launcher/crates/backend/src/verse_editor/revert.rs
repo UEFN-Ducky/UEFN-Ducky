@@ -18,7 +18,6 @@ use serde_json::{json, Value};
 use super::workflow;
 use crate::api::Api;
 use crate::bridge::listener::BridgeError;
-use crate::bridge::save_first;
 use crate::files::editor::Editor;
 use crate::files::paths::island_root;
 
@@ -33,7 +32,8 @@ pub async fn compile_verse_now(api: &Arc<Api>) -> Result<Value, String> {
     if !workflow::connected() {
         return Err(NOT_CONNECTED.into());
     }
-    let built = save_first::around("compileProject", workflow::request(api, "compileProject", json!({}), workflow::LIMIT)).await?;
+    // The request saves first and presses the Save prompt itself.
+    let built = workflow::request(api, "compileProject", json!({}), workflow::LIMIT).await?;
     workflow::after_build().await;
     Ok(built)
 }

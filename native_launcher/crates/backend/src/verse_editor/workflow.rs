@@ -3,9 +3,10 @@
 //! connection for the whole app; a connection UEFN dropped is made again by the next
 //! connect.
 //!
-//! ponytail: a build or push here does not save UEFN's unsaved packages first nor press
-//! its "Save Content" prompt, as Python does through the UEFN listener and its popup
-//! tools. Those arrive with the listener bridge; until then these calls stay Python's.
+//! A build or push saves UEFN's unsaved packages first through the UEFN listener and
+//! presses its "Save Content" prompt while it runs ([`request`]), whoever asked for it:
+//! the editor's buttons, a revert and the agents' tools alike. Otherwise it builds on old
+//! content, or waits behind the prompt until it times out.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -20,6 +21,8 @@ use tokio::task::AbortHandle;
 
 use super::lsp;
 use crate::api::Api;
+use crate::bridge::listener::listener;
+use crate::bridge::save_first;
 use crate::store::pyjson::{dumps_ascii, int, pystr, truthy};
 
 const PORT: u16 = 1962;
@@ -217,10 +220,78 @@ pub async fn after_build() {
     lsp::stop("").await;
 }
 
-/// Ask the server for `command` and wait for its answer.
+/// The commands that build or push the project UEFN has open.
+fn builds(command: &str) -> bool {
+    matches!(command, "compileProject" | "pushChanges")
+}
+
+/// How saving UEFN's open changes before a build or push went.
+#[derive(Debug, PartialEq)]
+enum Saved {
+    Done,
+    /// Nothing to ask: UEFN or its listener isn't up, or its level was opened past Verse
+    /// errors (saving it would break its devices). The build runs as it always did.
+    Not,
+    Failed(String),
+}
+
+/// `_presave_dirty_packages`, with how it went. Asked only because a build or push was.
+async fn save_open_changes() -> Saved {
+    if save_first::verse_skip_active().await {
+        return Saved::Not;
+    }
+    let client = listener();
+    if client.health(0.5).await.is_none() {
+        return Saved::Not;
+    }
+    match client.send("", "save_all_dirty", &json!({"content": true, "maps": true}), 30.0).await {
+        Ok(_) => Saved::Done,
+        Err(failed) => Saved::Failed(failed.message().to_string()),
+    }
+}
+
+/// `save` first, then `work` whatever the save came to; a save that failed is named.
+async fn saved_first<S, W, T>(save: S, work: W) -> (T, Option<String>)
+where
+    S: std::future::Future<Output = Saved>,
+    W: std::future::Future<Output = T>,
+{
+    let note = match save.await {
+        Saved::Failed(why) => Some(format!("UEFN's open changes were not saved first ({why}), so this ran on what UEFN had saved before.")),
+        Saved::Done | Saved::Not => None,
+    };
+    (work.await, note)
+}
+
+/// The answer, with the failed save said in it: a build's answer gets `save_first`, a push's
+/// message and an error get the words at their end.
+fn with_note(out: Result<Value, String>, note: Option<String>) -> Result<Value, String> {
+    let Some(note) = note else { return out };
+    match out {
+        Ok(Value::Object(mut built)) => {
+            built.insert("save_first".into(), json!(note));
+            Ok(Value::Object(built))
+        }
+        Ok(Value::String(said)) => Ok(Value::String(format!("{said} {note}"))),
+        Ok(other) => Ok(other),
+        Err(why) => Err(format!("{why}. {note}")),
+    }
+}
+
+/// Ask the server for `command` and wait for its answer. A build or push saves UEFN's
+/// open changes first and has its Save prompt pressed while it runs; with no connection
+/// it is refused at once, as before, and nothing is saved.
+pub async fn request(api: &Api, command: &str, params: Value, limit: Duration) -> Result<Value, String> {
+    if !builds(command) || !connected() {
+        return ask(api, command, params, limit).await;
+    }
+    let (out, note) = saved_first(save_open_changes(), save_first::with_save_watchdog(ask(api, command, params, limit))).await;
+    with_note(out, note)
+}
+
 /// ponytail: a connection that drops, or an answer with neither a result nor an error,
 /// is told at once; Python waits out its two minutes first.
-pub async fn request(api: &Api, command: &str, params: Value, limit: Duration) -> Result<Value, String> {
+async fn ask(api: &Api, command: &str, params: Value, limit: Duration) -> Result<Value, String> {
     let (told, answer) = oneshot::channel();
     let (writer, number, seq) = {
         let mut client = client();
@@ -262,5 +333,40 @@ mod tests {
         assert_eq!(take(&mut raw), None);
         raw.extend(b",2]");
         assert_eq!((take(&mut raw), take(&mut raw), raw.len()), (Some(b"[1,2]".to_vec()), None, 0));
+    }
+
+    /// A stand-in listener's save and a stand-in socket's build, writing down their order.
+    async fn run(saved: Saved, answer: Result<Value, String>) -> (Vec<&'static str>, Result<Value, String>) {
+        let order = Mutex::new(Vec::new());
+        let save = async {
+            order.lock().unwrap().push("save");
+            saved
+        };
+        let build = async {
+            order.lock().unwrap().push("build");
+            answer
+        };
+        let (out, note) = saved_first(save, build).await;
+        (order.into_inner().unwrap(), with_note(out, note))
+    }
+
+    #[tokio::test]
+    async fn a_build_or_push_saves_first_and_a_failed_save_still_builds_and_is_named() {
+        let built = json!({"numErrors": 0});
+        assert_eq!(run(Saved::Done, Ok(built.clone())).await, (vec!["save", "build"], Ok(built.clone())));
+        // No UEFN listener: the build answers as it always did.
+        assert_eq!(run(Saved::Not, Ok(built.clone())).await, (vec!["save", "build"], Ok(built)));
+
+        let (order, out) = run(Saved::Failed("timed out".into()), Ok(json!({"numErrors": 2}))).await;
+        let out = out.unwrap();
+        assert_eq!((order, out["numErrors"].clone()), (vec!["save", "build"], json!(2)));
+        assert!(out["save_first"].as_str().unwrap().contains("not saved first (timed out)"));
+        let (_, pushed) = run(Saved::Failed("no".into()), Ok(json!("Pushed."))).await;
+        assert!(pushed.unwrap().as_str().unwrap().starts_with("Pushed. UEFN's open changes were not saved first (no)"));
+        let (_, refused) = run(Saved::Failed("no".into()), Err("Verse workflow request timed out: compileProject".into())).await;
+        let refused = refused.unwrap_err();
+        assert!(refused.contains("timed out") && refused.contains("not saved first (no)"));
+
+        assert!(builds("compileProject") && builds("pushChanges") && !builds("getStatus"));
     }
 }
