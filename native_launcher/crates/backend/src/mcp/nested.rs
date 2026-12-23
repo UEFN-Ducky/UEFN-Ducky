@@ -188,6 +188,9 @@ pub struct NestedPool {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     /// Per chat, the last Epic call that failed ([`Repeat`]).
     repeats: Mutex<HashMap<String, Repeat>>,
+    /// Heavy Epic calls sent, and those that answered: the gateway's own marks are off in tests.
+    #[cfg(test)]
+    heavy_marks: [std::sync::atomic::AtomicUsize; 2],
 }
 
 /// The last Epic call a chat saw fail: what it asked, what Epic said, how many times in a row.
@@ -216,7 +219,7 @@ pub async fn as_chat<F: std::future::Future>(conv_id: String, fut: F) -> F::Outp
     CHAT.scope(conv_id, fut).await
 }
 
-fn current_chat() -> String {
+pub(crate) fn current_chat() -> String {
     CHAT.try_with(String::clone).unwrap_or_default()
 }
 
@@ -238,7 +241,32 @@ enum Failure {
 impl NestedPool {
     pub fn new() -> NestedPool {
         let http = reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs_f64(HTTP_CONNECT_TIMEOUT_S)).build().unwrap_or_default();
-        NestedPool { http, sessions: Mutex::default(), repeats: Mutex::default() }
+        NestedPool {
+            http,
+            sessions: Mutex::default(),
+            repeats: Mutex::default(),
+            #[cfg(test)]
+            heavy_marks: Default::default(),
+        }
+    }
+
+    /// A heavy Epic call is about to go out: UEFN's memory baseline is read on its own task.
+    fn before_heavy(&self, heavy: bool) {
+        #[cfg(test)]
+        if heavy {
+            self.heavy_marks[0].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        crate::bridge::gateway::note_heavy(heavy);
+    }
+
+    /// A heavy Epic call answered: UEFN's idle memory is given back on its own task, after the
+    /// answer, so the answer never waits for it.
+    fn after_heavy(&self, heavy_answered: bool) {
+        #[cfg(test)]
+        if heavy_answered {
+            self.heavy_marks[1].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        crate::bridge::gateway::after_heavy(heavy_answered);
     }
 
     /// One more failure of `call` with `error` in `chat`: how many times in a row it failed
@@ -409,6 +437,8 @@ impl NestedPool {
         }
         // An instance-array write is cleared first (`epic_array_set`); one deadline for all steps.
         let sequence = if epic { super::epic_array_set::expand_epic_call(tool, &arguments) } else { vec![arguments.clone()] };
+        let heavy = epic && crate::bridge::gateway::epic_tool_heavy(tool, &arguments);
+        self.before_heavy(heavy);
         let begun = std::time::Instant::now();
         let steps = async {
             let mut answer = Err(Failure::Late);
@@ -440,6 +470,7 @@ impl NestedPool {
         if uefn_call {
             note_epic_answer(matches!(answer, Err(Failure::Late)));
         }
+        self.after_heavy(heavy && matches!(&answer, Ok(result) if result["isError"] != true));
         match answer {
             Err(Failure::Late) if uefn_call => {
                 // The editor's work goes on; the agent hears why it was not waited for.
@@ -620,8 +651,9 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
-    /// A fake Epic MCP that fails every `tools/call` the same way, and counts them.
-    async fn failing_epic() -> (NestedPool, String, Arc<std::sync::atomic::AtomicUsize>) {
+    /// A fake Epic MCP that answers every `tools/call` the same way (an error when `fails`),
+    /// and counts them.
+    async fn fake_epic(fails: bool) -> (NestedPool, String, Arc<std::sync::atomic::AtomicUsize>) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let seen = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&seen);
@@ -633,7 +665,8 @@ mod tests {
                     if body["method"] == "tools/call" {
                         counter.fetch_add(1, Ordering::SeqCst);
                     }
-                    axum::Json(json!({"jsonrpc": "2.0", "id": body["id"], "result": {"content": [{"type": "text", "text": "Failed to spawn the actor"}], "isError": true}}))
+                    let said = if fails { "Failed to spawn the actor" } else { "done" };
+                    axum::Json(json!({"jsonrpc": "2.0", "id": body["id"], "result": {"content": [{"type": "text", "text": said}], "isError": fails}}))
                 }
             }),
         );
@@ -650,7 +683,7 @@ mod tests {
     #[tokio::test]
     async fn the_third_same_epic_failure_says_so_and_every_call_still_reaches_epic() {
         use std::sync::atomic::Ordering;
-        let (pool, url, seen) = failing_epic().await;
+        let (pool, url, seen) = fake_epic(true).await;
         let pool = &pool;
         let call = move |args: Value, chat: &'static str| {
             let url = url.clone();
@@ -676,6 +709,24 @@ mod tests {
         assert!(!call(moved, "chat-a").await.contains("This exact call"));
         assert!(!call(spawn, "chat-a").await.contains("This exact call"), "the old call starts over too");
         assert_eq!(seen.load(Ordering::SeqCst), 9);
+    }
+
+    #[tokio::test]
+    async fn a_heavy_epic_call_marks_once_and_a_light_one_never() {
+        use crate::bridge::gateway::epic_tool_heavy;
+        let marks = |pool: &NestedPool| pool.heavy_marks.each_ref().map(|n| n.load(std::sync::atomic::Ordering::SeqCst));
+        let build = json!({"toolset_name": "VerseToolset", "tool_name": "Build", "arguments": {}});
+        let light = json!({"toolset_name": "Actors", "tool_name": "GetName", "arguments": {}});
+        assert!(epic_tool_heavy("call_tool", &build) && !epic_tool_heavy("call_tool", &light));
+        let (pool, url, _) = fake_epic(false).await;
+        pool.call_tool(EPIC_MCP_SERVER_ID, &url, "call_tool", &build, false, None).await.unwrap();
+        assert_eq!(marks(&pool), [1, 1], "marked before it went out and after it answered");
+        pool.call_tool(EPIC_MCP_SERVER_ID, &url, "call_tool", &light, false, None).await.unwrap();
+        assert_eq!(marks(&pool), [1, 1], "a light call marks nothing");
+        // A heavy call Epic refused frees nothing.
+        let (pool, url, _) = fake_epic(true).await;
+        pool.call_tool(EPIC_MCP_SERVER_ID, &url, "call_tool", &build, false, None).await.unwrap_err();
+        assert_eq!(marks(&pool), [1, 0]);
     }
 
     #[test]

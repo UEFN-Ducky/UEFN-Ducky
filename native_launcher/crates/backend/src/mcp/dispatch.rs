@@ -592,6 +592,12 @@ fn with_note(data: String, note: &str) -> String {
     }
 }
 
+/// `work` runs as the calling chat's: Epic failures are counted per chat, not across them.
+/// A direct `unreal__*` call comes here too, through `ducky_call_tool`.
+async fn in_chat<F: std::future::Future>(who: &Value, work: F) -> F::Output {
+    nested::as_chat(who["conv_id"].as_str().unwrap_or_default().trim().to_string(), work).await
+}
+
 /// The answer `ducky_call_tool` gives for the tool's result.
 async fn shaped(result: Value, ran: &str, note: &str, pretty: bool) -> Value {
     let body = nested::content_text(&result["content"]);
@@ -703,7 +709,7 @@ async fn call_with(tools: Tools, args: Value, who: Value, send: ListenerSend) ->
         }
     }
     let started = Instant::now();
-    let result = work.await;
+    let result = in_chat(&who, work).await;
     if let Some(api) = api {
         gates::after(api, &ran, &a, &who, &result, started, false).await;
         gates::mark_inner_counted();
@@ -863,6 +869,14 @@ mod tests {
         assert_eq!(flat_args(Some(&own), json!({"params": {"a": 1}, "pretty": true})), json!({"params": {"a": 1}, "pretty": true}));
         // Other arguments beside params: sent as they came.
         assert_eq!(flat_args(Some(&row), json!({"params": {"a": 1}, "days": 2})), json!({"params": {"a": 1}, "days": 2}));
+    }
+
+    #[tokio::test]
+    async fn each_chat_runs_its_tool_as_itself() {
+        let mine = in_chat(&json!({"conv_id": "chat-a"}), async { nested::current_chat() }).await;
+        let theirs = in_chat(&json!({"conv_id": "chat-b"}), async { nested::current_chat() }).await;
+        assert_eq!((mine.as_str(), theirs.as_str()), ("chat-a", "chat-b"));
+        assert_eq!(in_chat(&json!({}), async { nested::current_chat() }).await, "", "no chat named, no chat");
     }
 
     #[test]
