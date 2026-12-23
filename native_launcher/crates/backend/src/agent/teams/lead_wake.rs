@@ -9,7 +9,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{LazyLock, Mutex};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::agent::turn::keeper::{moves, open_leaves, PERSON};
 use crate::store::pyjson::pystr;
@@ -18,6 +18,8 @@ pub const IDLE_S: f64 = 120.0;
 const MAX_WAIT_S: f64 = 3600.0;
 const PARK_AFTER: u32 = 3;
 pub const STALL_S: f64 = 20.0 * 60.0;
+/// The keeper's tick (`keep.rs` runs [`Leads::tick`] this often).
+const TICK_S: f64 = 60.0;
 
 pub fn wake_text(open_steps: i64, minutes: i64) -> String {
     format!("[Ducky keeper] Nothing in your plan can move on its own: {open_steps} open steps and no agent running for {minutes} minutes. Decide in this turn: give open work an owner (a sub plan assigned to a member), add what a blocked member needs as a point for whoever can give it (with `after`), or ask the person with ducky_ask_user if only they can decide. Ducky starts the members itself: don't message them.")
@@ -81,6 +83,11 @@ pub struct Leads {
 
 pub static LEADS: LazyLock<Mutex<Leads>> = LazyLock::new(Mutex::default);
 
+/// The app keeper's state for this lead now ([`Leads::status`]).
+pub fn keeper_status(lead: &str) -> Value {
+    LEADS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).status(lead, crate::store::now())
+}
+
 fn count(plan: &Value, key: &str) -> i64 {
     plan["progress"][key].as_i64().unwrap_or(0)
 }
@@ -123,6 +130,18 @@ impl Leads {
     /// No plan is kept: every lead's clocks start over when one is.
     pub fn clear(&mut self) {
         self.teams.clear();
+    }
+
+    /// `team_keeper.status`, the Plan bar's keeper pill: `off` (not kept: no team, paused,
+    /// finished), `parked` (woken enough, waits for the plan to change), `waiting` (the team
+    /// or a long job works: a tick just reset its quiet clock) or `watching`.
+    pub fn status(&self, lead: &str, now: f64) -> Value {
+        let Some(st) = self.teams.get(lead.trim()) else { return json!({"state": "off"}) };
+        if st.wakes >= PARK_AFTER {
+            return json!({"state": "parked"});
+        }
+        let busy = now - st.quiet_since < TICK_S * 1.5;
+        json!({"state": if busy { "waiting" } else { "watching" }, "next_wake": st.next_wake.max(st.quiet_since + IDLE_S)})
     }
 
     /// One check over the kept plans. `lead_told` / `person_told` are the member keeper's.
@@ -299,6 +318,20 @@ mod tests {
         assert!(woke(&acts)[0].contains("working for 20 minutes and no plan step has finished (1 of 2 done)"));
         assert!(acts.iter().any(|a| matches!(a, Act::Tell(_, _))));
         assert!(run(&mut leads, &p, 1300.0, &["m"]).is_empty());
+    }
+
+    #[test]
+    fn the_plan_bar_pill_reads_off_waiting_watching_then_parked() {
+        let (mut leads, p) = (Leads::default(), plan(""));
+        assert_eq!(leads.status("lead", 0.0)["state"], "off");
+        run(&mut leads, &p, 0.0, &["m"]);
+        assert_eq!(leads.status("lead", 30.0)["state"], "waiting");
+        let watching = leads.status(" lead ", 100.0);
+        assert_eq!((watching["state"].as_str(), watching["next_wake"].as_f64()), (Some("watching"), Some(IDLE_S)));
+        for now in [130.0, 400.0, 1000.0] {
+            run(&mut leads, &p, now, &[]);
+        }
+        assert_eq!(leads.status("lead", 1100.0)["state"], "parked");
     }
 
     #[test]

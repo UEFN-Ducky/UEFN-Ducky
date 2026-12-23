@@ -142,9 +142,34 @@ pub(super) async fn clear_chat_context_summary(api: Arc<Api>, args: Fields) -> O
     Ok(json!({"ok": true, "cleared": true}))
 }
 
-/// `team_keeper.status`.
-/// ponytail: the lead's wake/park clock (`tick`) is Python's alone; the Rust keeper only
-/// starts members, so every lead reads `off` here until that clock moves over.
-pub(super) async fn team_keeper_status(_api: Arc<Api>, _args: Fields) -> Out {
-    Ok(json!({"state": "off"}))
+/// `team_keeper.status(chat_id)`: the app keeper's wake/park clock for this lead
+/// (`agent::teams::lead_wake`), so the Plan bar's pill shows while a team is kept.
+pub(super) async fn team_keeper_status(_api: Arc<Api>, args: Fields) -> Out {
+    Ok(keeper_pill(&args))
+}
+
+fn keeper_pill(args: &Fields) -> Value {
+    let lead = args.get("chat_id").map(s).unwrap_or_default();
+    crate::agent::teams::lead_wake::keeper_status(&lead)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeSet, HashMap};
+
+    use super::*;
+    use crate::agent::teams::lead_wake::{Seen, LEADS};
+
+    #[test]
+    fn a_kept_lead_shows_the_keeper_pill_and_an_unkept_one_reads_off() {
+        let lead = "keeper-pill-lead";
+        let plan = json!({"chat_id": lead, "progress": {"pending": 1}, "nodes": [{"id": "a", "content": "Open", "status": "pending"}]});
+        let (none, members) = (BTreeSet::new(), HashMap::new());
+        let seen = Seen { busy: &none, movable: &none, jobs: &none, members: &members, blocked: &HashMap::new(), orphaned: &|_| false, stopped: &|_| false, said_blocked: &|_| None };
+        LEADS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).tick(&[plan], crate::store::now(), &seen, &HashMap::new(), &mut HashMap::new());
+        let ask = |chat: &str| keeper_pill(&Fields::from_iter([("chat_id".to_string(), json!(chat))]));
+        assert_eq!(ask(lead)["state"], "waiting");
+        assert_eq!(ask("not-kept")["state"], "off");
+        LEADS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).forget(lead);
+    }
 }

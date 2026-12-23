@@ -23,7 +23,7 @@ use serde_json::{json, Map, Value};
 
 use super::seat_accounts;
 use super::swarm::{self, walk_groups, walk_seats};
-use super::swarm_preview::{build_preview, parse_agents, questions_for, steps_of, Agents, Answers, DETAILS, DONE_LINE, SUGGESTED_DETAIL, SUGGESTED_MAX_AGENTS, SUGGESTED_PER_GROUP};
+use super::swarm_preview::{build_preview, parse_agents, price_estimate, questions_for, steps_of, Agents, Answers, DETAILS, DONE_LINE, SUGGESTED_DETAIL, SUGGESTED_MAX_AGENTS, SUGGESTED_PER_GROUP};
 use super::swarm_routing::route;
 use super::tools::{app, caller, field, project_root, resolve_ducky_profile, save_doc, Out};
 use crate::agent::plans::store::load_plan;
@@ -1338,11 +1338,25 @@ fn int(v: &Value) -> i64 {
     v.as_i64().or_else(|| v.as_str().and_then(|t| t.trim().parse().ok())).unwrap_or(0)
 }
 
+/// `settle_models`: a job still on its kind's suggested model takes the lead's own when this
+/// PC can't run the suggestion (a kind's usual model is a Claude name; a person with only a
+/// Gemini key has nothing that runs it). A model the person or the lead picked is never
+/// changed: a bad pick still errors at the build.
+fn settle_models(jobs: &mut [Value], mine: &str, can_run: impl Fn(&str) -> bool) {
+    if mine.trim().is_empty() {
+        return;
+    }
+    for job in jobs {
+        let suggested = pystr(&job["suggested_model"]).trim().to_string();
+        if truthy(&job["model"]) || suggested.is_empty() || suggested == mine || can_run(&suggested) {
+            continue;
+        }
+        job["suggested_model"] = json!(mine);
+    }
+}
+
 /// `swarm_create` for a goal: needs_answers (with the questions and the suggested answers'
 /// preview), needs_confirm (the preview), or the build.
-// ponytail: no `settle_models`: Python swaps a suggested model this PC can't run for the
-// lead's, and the model catalog that knows that is the plugin host's; the seat's spawn
-// refuses a model it can't run instead.
 async fn from_goal(args: &Value, who: &Value) -> Out {
     let goal = s(&args["goal"]).trim().to_string();
     if goal.is_empty() {
@@ -1351,14 +1365,23 @@ async fn from_goal(args: &Value, who: &Value) -> Out {
     let api = app()?;
     let lead = caller(who);
     let mine = if lead.is_empty() { String::new() } else { lead_model(&api, &lead).await };
-    let picks = crate::api::settings::load(&api).await.ok().map(|st| st.get("swarm_job_models").clone());
+    let settings = crate::api::settings::load(&api).await.ok();
+    let picks = settings.as_ref().map(|st| st.get("swarm_job_models").clone());
     let profiles = crate::api::chats::for_teams::list_agent_profiles_available(&api).await.ok();
-    let routed = normalize_jobs(&args["jobs"], picks.as_ref(), profiles.as_deref(), &mine);
+    let mut routed = normalize_jobs(&args["jobs"], picks.as_ref(), profiles.as_deref(), &mine);
+    if !mine.is_empty() && settings.is_some() {
+        let runnable = super::seats::runnable(&api, &lead, settings.as_ref()).await;
+        settle_models(&mut routed, &mine, |model| runnable.can_run(model));
+    }
     if routed.is_empty() {
         return Err("jobs is required: [{name, purpose, task, steps[], paths[], kind?, model?}]".into());
     }
     let (max_agents, per_group, detail) = (int(&args["max_agents"]), int(&args["per_group"]), int(&args["detail"]));
     let edits = list(&args["edits"]);
+    // The card's cost: each seat's model priced from the models the gateways last listed.
+    let models = crate::agent::turn::pricing::Models::load(&api).await;
+    let gateways = crate::agent::turn::pricing::Gateways::default();
+    let price = |model: &str| models.prices(model, &models.infer_provider(model, &gateways));
     let questions = questions_for(&routed, &args["agents"], max_agents, per_group, detail);
     if !questions.is_empty() {
         // The card shows the suggested answers' preview; the agent still asks the questions.
@@ -1369,7 +1392,8 @@ async fn from_goal(args: &Value, who: &Value) -> Out {
             per_group: if per_group > 0 { per_group } else { SUGGESTED_PER_GROUP },
             detail: if DETAILS.iter().any(|(d, _)| *d == detail) { detail } else { SUGGESTED_DETAIL },
         };
-        let draft = build_preview(&goal, &routed, &ask, &edits, "")?;
+        let mut draft = build_preview(&goal, &routed, &ask, &edits, "")?;
+        price_estimate(&mut draft, &price);
         let routes: Vec<Value> = routed.iter().map(|j| json!({"job": j["name"], "kind": j["kind"], "profile": j["profile"], "suggested_model": j["suggested_model"]})).collect();
         let mut out = card("needs_answers", &draft);
         out["questions"] = json!(questions);
@@ -1377,7 +1401,8 @@ async fn from_goal(args: &Value, who: &Value) -> Out {
         out["routes"] = json!(routes);
         return Ok(out);
     }
-    let preview = build_preview(&goal, &routed, &Answers { agents: &args["agents"], max_agents, per_group, detail }, &edits, "")?;
+    let mut preview = build_preview(&goal, &routed, &Answers { agents: &args["agents"], max_agents, per_group, detail }, &edits, "")?;
+    price_estimate(&mut preview, &price);
     if !arg_bool(args, "confirm") {
         let mut out = card("needs_confirm", &preview);
         out["next"] = json!("Show the person this preview. Build: same call with confirm=true. Change: same call with another detail (1-4) or edits=[{drop}, {rename, to}, {seat, model}, {mute}|{unmute}] (keep earlier edits).");
@@ -1421,6 +1446,18 @@ pub(super) async fn swarm_create(args: &Value, who: &Value) -> Out {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_suggested_model_this_pc_cant_run_becomes_the_leads_and_a_picked_one_stays() {
+        let job = |suggested: &str, picked: &str| json!({"name": "j", "suggested_model": suggested, "model": picked});
+        let mut jobs = vec![job("claude_code:opus", ""), job("gemini:pro", ""), job("claude_code:opus", "claude_code:opus"), job("", "")];
+        settle_models(&mut jobs, "gemini:pro", |model| model.starts_with("gemini:"));
+        let got: Vec<String> = jobs.iter().map(|j| pystr(&j["suggested_model"])).collect();
+        assert_eq!(got, ["gemini:pro", "gemini:pro", "claude_code:opus", ""]);
+        let mut alone = vec![job("claude_code:opus", "")];
+        settle_models(&mut alone, "", |_| false);
+        assert_eq!(alone[0]["suggested_model"], "claude_code:opus", "no lead model: nothing to swap to");
+    }
 
     #[test]
     fn the_dash_c_repo_is_a_host_path_the_box_maps() {

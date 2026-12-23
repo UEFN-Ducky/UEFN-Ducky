@@ -15,7 +15,7 @@ pub mod video;
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Path, State};
 use axum::routing::post;
@@ -285,33 +285,25 @@ fn selected(out: &Value) -> Vec<String> {
     out["answers"][QUESTION_ID]["selected"].as_array().into_iter().flatten().map(pystr).collect()
 }
 
-/// `_ask_web_access`: allow, once, deny, or a short error.
-/// ponytail: the card shows in the asking chat only; a team member's card reaching its
-/// lead's chat (`_show_in_lead_chat`) comes with `ducky_ask_user`'s own port.
+/// `_ask_web_access`: allow, once, deny, or a short error. Asked through `ducky_ask_user`'s
+/// own path ([`crate::tools::panel::ask::ask`]): a team member's card also shows in its
+/// lead's chat with the member's name, since a card in a member chat nobody has open stops
+/// the team. That path waits for the real answer and keeps an allow or deny on the chat.
 async fn ask_web_access(conv_id: &str) -> String {
     let Some(api) = APP.get().or_else(crate::bridge::island_host::app) else { return ASK_FAILED.into() };
-    let mut params = Map::new();
-    params.insert("questions".into(), json!([question()]));
-    if !conv_id.is_empty() {
-        params.insert("conv_id".into(), json!(conv_id));
-    }
-    let Ok((rid, event)) = crate::panel_rest::ui_rpc::submit(api, "ask_user", &params).await else { return ASK_FAILED.into() };
-    api.publish(vec![event]);
-    // As `ducky_ask_user`: wait for the real answer (it ends with an answer, Stop, or the
-    // chat moving past it).
-    let out = loop {
-        if let Some(out) = crate::panel_rest::ui_rpc::wait(&rid, Duration::from_secs(30)).await {
-            break out;
-        }
-    };
+    let out = crate::tools::panel::ask::ask(api, vec![question()], "", conv_id).await;
+    web_answer(&out)
+}
+
+/// The web card's answer as allow, once, deny, or a short error.
+fn web_answer(out: &Value) -> String {
     if !out.is_object() {
         return ASK_FAILED.into();
     }
     if truthy(&out["error"]) {
         return pystr(&out["error"]);
     }
-    remember_web_permission(conv_id, &out).await;
-    let picked = selected(&out);
+    let picked = selected(out);
     for choice in ["allow", "once", "deny"] {
         if picked.iter().any(|s| s == choice) {
             return choice.into();
@@ -345,4 +337,30 @@ pub async fn allow_web_for(conv_id: &str) {
     conv.insert("web_access_allowed".into(), json!(true));
     conv.insert("web_access_denied".into(), json!(false));
     let _ = ctx.save().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_web_card_is_asked_through_ducky_ask_user_so_a_members_card_reaches_its_lead() {
+        // The lead copy, member badge and lead wake live in `ask::ask`; a direct
+        // `ui_rpc::submit` here would show the card in the member's chat only.
+        let source = include_str!("mod.rs");
+        let body = source.split("async fn ask_web_access").nth(1).and_then(|rest| rest.split("\nfn web_answer").next()).unwrap_or_default();
+        assert!(body.contains("crate::tools::panel::ask::ask(api, vec![question()]"), "ask_web_access must go through ducky_ask_user's path");
+        assert!(!body.contains("ui_rpc::submit"));
+    }
+
+    #[test]
+    fn the_web_cards_answer_reads_as_allow_once_deny_or_the_error() {
+        let pick = |ids: &[&str]| json!({"answers": {QUESTION_ID: {"selected": ids}}});
+        assert_eq!(web_answer(&pick(&["once"])), "once");
+        assert_eq!(web_answer(&pick(&["deny"])), "deny");
+        assert_eq!(web_answer(&pick(&["allow", "once"])), "allow");
+        assert_eq!(web_answer(&pick(&[])), NEEDS_PERMISSION);
+        assert_eq!(web_answer(&json!({"error": "No window is open"})), "No window is open");
+        assert_eq!(web_answer(&Value::Null), ASK_FAILED);
+    }
 }

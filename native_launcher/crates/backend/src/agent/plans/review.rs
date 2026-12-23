@@ -13,6 +13,8 @@ const TITLE_MAX: usize = 100;
 const REVIEW_MAX: usize = 8;
 const THIN_MIN: usize = 200;
 const NEAR_CAP: usize = 100;
+/// `suggest_entries`' default: at most this many memory entries per step.
+const READ_FIRST_MAX: usize = 3;
 
 fn re(pattern: &str) -> Regex {
     Regex::new(pattern).expect("a review pattern")
@@ -149,8 +151,7 @@ pub trait Advice {
     fn near_cap(&self, _paths: &[String]) -> Vec<(String, usize, usize)> {
         Vec::new()
     }
-    /// ponytail: `suggest_read_first` reads the plan's project memory, which stays in
-    /// Python; until memory moves this gives no suggestions.
+    /// `suggest_read_first`: the plan's project-memory entries that fit a step.
     fn read_first(&self, _text: &str) -> Vec<String> {
         Vec::new()
     }
@@ -164,6 +165,21 @@ pub struct SizeCaps<'a>(pub &'a Path);
 impl Advice for SizeCaps<'_> {
     fn near_cap(&self, paths: &[String]) -> Vec<(String, usize, usize)> {
         near_size_cap(paths, self.0)
+    }
+}
+
+/// Review with the plan project's memory index (`skills::memory::list_entries`, loaded by
+/// the caller: review itself never waits on the store) and, when given, the size caps.
+pub struct ReviewAdvice<'a> {
+    pub entries: &'a [Value],
+    pub caps: Option<&'a Path>,
+}
+impl Advice for ReviewAdvice<'_> {
+    fn near_cap(&self, paths: &[String]) -> Vec<(String, usize, usize)> {
+        self.caps.map(|root| near_size_cap(paths, root)).unwrap_or_default()
+    }
+    fn read_first(&self, text: &str) -> Vec<String> {
+        crate::skills::memory::suggest_entries(self.entries, text, READ_FIRST_MAX).into_iter().filter(|n| !n.trim().is_empty()).collect()
     }
 }
 
@@ -335,5 +351,23 @@ mod tests {
         assert!(!inside("src/b.rs", &["src/a/**".into()]));
         assert_eq!(files("x **Files:** `a.py`, `dir/`, `word`, `./b/c.rs` y"), Some(vec!["a.py".into(), "dir/".into(), "b/c.rs".into()]));
         assert!(PLAN_PROTOCOL.starts_with("Followable `nodes`"));
+    }
+
+    #[test]
+    fn a_team_step_is_told_which_project_memory_notes_to_read_first() {
+        let body = GOOD.replace("it breaks", "the spawn pads drop players");
+        let plan = json!({"nodes": [{"id": "A", "content": "A", "status": "pending", "assignee": "m1", "body_markdown": "Owns. **Files:** `src/a.rs`",
+            "children": [{"id": "a1", "content": "Fix spawn pads", "status": "pending", "body_markdown": body, "children": []}]}]});
+        let entries = [
+            json!({"name": "spawns", "description": "Spawn pads and teams", "subs": []}),
+            json!({"name": "shop", "description": "Shop prices", "subs": []}),
+        ];
+        let hint = "Add `Read first: spawns`";
+        let said = |advice: &dyn Advice| plan_review(&plan, advice).iter().any(|r| r["issue"] == hint);
+        assert!(said(&ReviewAdvice { entries: &entries, caps: None }));
+        assert!(!said(&NoAdvice));
+        let read = json!({"nodes": [{"id": "A", "content": "A", "status": "pending", "assignee": "m1", "body_markdown": "Owns. **Files:** `src/a.rs`",
+            "children": [{"id": "a1", "content": "Fix spawn pads", "status": "pending", "body_markdown": format!("{body} Read first: spawns"), "children": []}]}]});
+        assert!(!plan_review(&read, &ReviewAdvice { entries: &entries, caps: None }).iter().any(|r| r["issue"] == hint), "already says it");
     }
 }

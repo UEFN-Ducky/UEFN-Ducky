@@ -28,6 +28,11 @@ const PROSE_KINDS: &[&str] = &["writing", "narrative", "research", "concept", "v
 
 const TOKENS_PER_STEP: i64 = 150_000; // ponytail: one baseline for every step; tune it from real swarm runs
 const MINUTES_PER_STEP: i64 = 10;
+/// The share of a step's tokens that is output; the rest is input, mostly cache reads in an
+/// agent loop.
+const OUTPUT_SHARE: f64 = 0.05;
+/// A seat model's `agent:` head that is not part of the priced model id (`_AGENT_PREFIXES`).
+const AGENT_PREFIXES: [&str; 4] = ["claude", "codex", "ducky", "cursor"];
 
 const CODE_KINDS: &[&str] = &["developer", "app"];
 const INTEGRATOR: &str = "Integrator";
@@ -529,9 +534,8 @@ fn finish_steps(seats: &[Value], deps: &HashMap<String, Vec<String>>) -> HashMap
 }
 
 /// `{seats: {name: {tokens, minutes, cost_usd}}, total: {tokens, minutes, cost_usd, text}}`.
-/// Seat minutes = its own steps; total minutes = the longest chain through `after`.
-// ponytail: cost_usd is always null: the model price table is Python's
-// (`backend.agent.model_pricing`); the card shows tokens and minutes without it.
+/// Seat minutes = its own steps; total minutes = the longest chain through `after`. The
+/// prices come after, from [`price_estimate`]: building the preview stays plain work.
 fn estimate(seats: &[Value]) -> Value {
     let mut out = Map::new();
     let mut tokens = 0;
@@ -543,6 +547,46 @@ fn estimate(seats: &[Value]) -> Value {
     let minutes = finish_steps(seats, &step_deps(seats, &HashMap::new())).into_values().max().unwrap_or(0) * MINUTES_PER_STEP;
     let text = format!("~{:.1}M tokens · ~{minutes} min", tokens as f64 / 1e6);
     json!({"seats": out, "total": {"tokens": tokens, "minutes": minutes, "cost_usd": null, "text": text}})
+}
+
+/// A model's (input, cached input, output, cache write) USD per 1M tokens, None when unknown.
+pub(crate) type Price<'a> = &'a dyn Fn(&str) -> Option<(f64, f64, f64, f64)>;
+
+/// The model id a seat's price is looked up by (`_price`): an agent's head dropped.
+fn priced_id(model: &str) -> &str {
+    match model.split_once(':') {
+        Some((head, rest)) if AGENT_PREFIXES.contains(&head.to_lowercase().as_str()) => rest,
+        _ => model,
+    }
+}
+
+fn cents(usd: f64) -> f64 {
+    (usd * 100.0).round() / 100.0
+}
+
+/// The estimate's `cost_usd` per seat and in total, priced by each seat's model, and the
+/// total's text with it (`~$1.23`). A seat whose model has no price keeps `null`.
+pub(crate) fn price_estimate(preview: &mut Value, price: Price) {
+    if !preview["estimate"].is_object() {
+        return;
+    }
+    let mut costs = Vec::new();
+    for seat in preview_seats(slice(&preview["tree"])) {
+        let name = s(&seat["name"]);
+        let Some(row) = preview["estimate"]["seats"].get_mut(&name) else { continue };
+        let tokens = row["tokens"].as_i64().unwrap_or(0) as f64;
+        let cost = price(priced_id(s(&seat["model"]).trim())).map(|(_, cached, out, _)| cents((tokens * (1.0 - OUTPUT_SHARE) * cached + tokens * OUTPUT_SHARE * out) / 1e6));
+        row["cost_usd"] = json!(cost);
+        costs.extend(cost);
+    }
+    let total = (!costs.is_empty()).then(|| cents(costs.iter().sum()));
+    let base = s(&preview["estimate"]["total"]["text"]).split(" · ~$").next().unwrap_or_default().to_string();
+    let text = match total {
+        Some(cost) => format!("{base} · ~${cost:.2}"),
+        None => base,
+    };
+    preview["estimate"]["total"]["cost_usd"] = json!(total);
+    preview["estimate"]["total"]["text"] = json!(text);
 }
 
 // --------------------------------------------------------------------------- the Integrator
@@ -946,6 +990,22 @@ pub(crate) fn build_preview(goal: &str, jobs: &[Value], ask: &Answers, edits: &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_teams_preview_shows_what_its_seats_cost_when_their_models_have_a_price() {
+        let seat = |name: &str, model: &str| json!({"name": name, "model": model, "paths": [], "sub_plan": {"steps": [{"content": "a"}, {"content": "b"}]}});
+        let tree = json!([seat("Coder", "claude:sonnet"), seat("Local", "ollama:llama")]);
+        let mut preview = json!({"tree": tree.clone(), "estimate": estimate(&preview_seats(slice(&tree)))});
+        let price = |model: &str| (model == "sonnet").then_some((3.0, 0.3, 15.0, 3.75));
+        price_estimate(&mut preview, &price);
+        // 300k tokens: 95% cached input at $0.30/M, 5% output at $15/M.
+        assert_eq!(preview["estimate"]["seats"]["Coder"]["cost_usd"], json!(0.31));
+        assert!(preview["estimate"]["seats"]["Local"]["cost_usd"].is_null());
+        assert_eq!(preview["estimate"]["total"]["cost_usd"], json!(0.31));
+        assert!(preview["estimate"]["total"]["text"].as_str().unwrap_or_default().ends_with(" · ~$0.31"));
+        price_estimate(&mut preview, &price);
+        assert_eq!(preview["estimate"]["total"]["text"].as_str().unwrap_or_default().matches("~$").count(), 1, "priced twice, said once");
+    }
 
     fn job(name: &str, kind: &str, steps: &[&str]) -> Value {
         json!({"name": name, "purpose": "", "task": "", "kind": kind, "profile": "developer", "suggested_model": "", "model": "",

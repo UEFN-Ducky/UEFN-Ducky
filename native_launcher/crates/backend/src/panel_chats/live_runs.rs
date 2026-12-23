@@ -2,9 +2,11 @@
 //! agent of the one live run, so a disk edit it makes (Claude Code's Edit) is pinned to
 //! that ducky and not to "You".
 //!
-//! ponytail: one live writer, used only while it is the only run. With two or more live,
-//! a disk edit can't be pinned to one and stays unattributed. Upgrade: map run id → writer
-//! and match by the files each run touches.
+//! ponytail: one live writer, used only while it is the only run. With two or more live (a
+//! team), a disk edit can't be pinned to one, and the file watcher books it as the person's
+//! ("You"). The live watcher is Python's (`human_watch._watch_writer`, see `files/watch.rs`);
+//! this copy is reached by the parity probe only. Upgrade both together: map run id → writer
+//! and match an edit by the files each run's turn reports (`TurnFileChanges`).
 //!
 //! The run ids a chat page shows as live are `agent/turn/state.rs::live_run_ids`; this
 //! keeps its own set, fed by the runner's start and end (`add` / `discard`).

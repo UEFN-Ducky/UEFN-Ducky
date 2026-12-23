@@ -284,6 +284,37 @@ fn refuse_paid(live: &Live, result: Resolved, allowed: &[String], lead_provider:
     Err(Refusal { code: "api_key_blocked", message, requested: c.selection.clone(), from_default: false })
 }
 
+/// What this PC can seat an agent on (`swarm_routing.can_run`): the plugin hosts' catalog,
+/// the API keys the person opened to agents and the key the lead itself runs on.
+pub(super) struct Runnable {
+    live: Live,
+    allowed: Vec<String>,
+    lead_provider: String,
+}
+
+impl Runnable {
+    /// A coding agent or a provider offers `model`, and it is no API key closed to agents.
+    /// With no plugin host answering nothing is known, so every model counts (the seat's
+    /// spawn reports a bad one), as Python's "unresolvable here".
+    pub(super) fn can_run(&self, model: &str) -> bool {
+        let catalog = &self.live.catalog;
+        if catalog.coding_agents.is_empty() && catalog.api_backends.is_empty() {
+            return true;
+        }
+        let resolved = models::resolve_model_strict(catalog, &json!([model]), "");
+        refuse_paid(&self.live, resolved, &self.allowed, &self.lead_provider).is_ok()
+    }
+}
+
+/// [`Runnable`] for a team led by `lead` ("" = the person), with Settings as loaded.
+pub(super) async fn runnable(api: &Api, lead: &str, settings: Option<&crate::api::settings::Loaded>) -> Runnable {
+    let live = live().await;
+    let allowed = settings.map(agent_keys).unwrap_or_default();
+    let lead_chat = if lead.is_empty() { None } else { chat(api, lead).await };
+    let lead_provider = chat_api_provider(&live, lead_chat.as_ref());
+    Runnable { live, allowed, lead_provider }
+}
+
 /// `_agent_api_key_refusal`: why an agent may not run work in this chat ("" = it may).
 async fn agent_key_refusal(api: &Api, live: &Live, conv_id: &str, allowed: &[String], lead_provider: &str) -> String {
     let Some(conv) = chat(api, conv_id).await else { return String::new() };
@@ -806,6 +837,18 @@ mod tests {
         assert!(leader_agent_ok(&live, &err("claude_code:haiku", "Model gone"), &leader).is_none());
         assert!(leader_agent_ok(&live, &err("codex:opus", "Coding agent"), &leader).is_none());
         assert!(leader_agent_ok(&live, &err("opus", "Coding agent"), &leader).is_none());
+    }
+
+    #[test]
+    fn a_model_this_pc_cant_run_or_may_not_pay_for_is_not_runnable() {
+        let runnable = |allowed: &[&str]| Runnable { live: live(), allowed: allowed.iter().map(|a| a.to_string()).collect(), lead_provider: String::new() };
+        assert!(runnable(&[]).can_run("claude_code:opus"));
+        assert!(!runnable(&[]).can_run("claude_code:haiku"), "not advertised by the agent");
+        assert!(!runnable(&[]).can_run("sonnet"), "nobody offers it");
+        assert!(!runnable(&[]).can_run("openai:gpt"), "a per-token key closed to agents");
+        assert!(runnable(&["openai"]).can_run("openai:gpt"));
+        let unknown = Runnable { live: Live::default(), allowed: Vec::new(), lead_provider: String::new() };
+        assert!(unknown.can_run("sonnet"), "no plugin host: the spawn reports it");
     }
 
     #[test]

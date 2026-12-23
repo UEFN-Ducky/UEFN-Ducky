@@ -85,7 +85,7 @@ impl Models {
     }
 
     /// `price_for_model`: (input, cached input, output, cache write) per 1M tokens.
-    fn prices(&self, model: &str, provider: &str) -> Option<(f64, f64, f64, f64)> {
+    pub fn prices(&self, model: &str, provider: &str) -> Option<(f64, f64, f64, f64)> {
         let row = self.info(provider, model)?;
         let (input, output) = (price(row, "price_in")?, price(row, "price_out")?);
         Some((input, price(row, "price_cached_in").unwrap_or(input), output, price(row, "price_cache_write").unwrap_or(0.0)))

@@ -16,6 +16,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -24,7 +25,7 @@ use super::{broker, edit_agent, groups, orchestrator, seat_accounts, seats, send
 use crate::agent::plans::store::load_plan;
 use crate::agent::plans::team::{chat, team_plan_for};
 use crate::agent::turn::agents;
-use crate::agent::turn::state::RUNS;
+use crate::agent::turn::state::{Runs, RUNS};
 use crate::api::Api;
 use crate::bridge::island_host;
 use crate::store::chat_messages::Save;
@@ -42,6 +43,8 @@ points (ducky_plan_add_node / ducky_plan_update_node); Ducky hands the change to
 when its current turn ends. To stop one, use ducky_agent_stop. Then end your turn and wait.";
 
 const MAX_MESSAGE_CHARS: usize = 8000;
+/// How long the person's send waits for the turn it replaces to end (a coding agent gets 15 s).
+const REPLACE_WAIT: Duration = Duration::from_secs(20);
 
 pub(super) type Out = Result<Value, String>;
 
@@ -916,6 +919,15 @@ fn run(conv_id: &str, text: &str, mode: &str, parent: &str) -> &'static str {
     agents::start_message(conv_id, text, parent, agents::chat_turn(conv_id, mode))
 }
 
+/// The person's own send (no calling chat) replaces a busy chat's turn, as Python's
+/// `queue_if_busy=bool(me)`; another agent's message waits for it, so no agent cuts a
+/// member's work short. A turn that has not ended within `wait` gets the message right after.
+async fn replace_for_person(runs: &Arc<Runs>, me: &str, conv_id: &str, wait: Duration) {
+    if me.is_empty() && runs.cancel(conv_id, false) {
+        let _ = runs.wait_for_idle(conv_id, wait).await;
+    }
+}
+
 fn mode_of(args: &Value) -> String {
     Some(arg_str(args, "mode").to_lowercase()).filter(|m| !m.is_empty()).unwrap_or_else(|| "agent".into())
 }
@@ -962,9 +974,8 @@ async fn send_chat_message(args: &Value, who: &Value) -> Out {
     let text = from_another_ducky(&api, &conv_id, &text, &me).await;
     store_context_limit(&api, &conv_id, &arg_str(args, "context_limit")).await?;
     let mode = mode_of(args);
-    // ponytail: a busy chat always gets the message after its turn; Python lets the
-    // person's own send (no calling chat) replace the running turn instead.
     if args.get("wait_for_reply").is_none_or(truthy) {
+        replace_for_person(&RUNS, &me, &conv_id, REPLACE_WAIT).await;
         // The wait ends; the agent does not: a long task never dies for outlasting it.
         let wait = number(args, "timeout_sec", 180.0).clamp(5.0, 600.0);
         let outcome = run_and_wait(&api, &conv_id, &text, &mode, "", wait, false, Vec::new()).await;
@@ -1349,6 +1360,18 @@ fn pystr_or(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_persons_own_send_replaces_a_busy_turn_and_an_agents_waits_for_it() {
+        let runs = Arc::new(Runs::default());
+        runs.start("busy", "r1", |cancel| async move { cancel.wait().await }).unwrap();
+        replace_for_person(&runs, "lead-chat", "busy", Duration::from_millis(50)).await;
+        assert!(runs.is_running("busy"), "another agent's message never stops the turn");
+        replace_for_person(&runs, "", "busy", Duration::from_secs(5)).await;
+        assert!(!runs.is_running("busy"), "the person's send ended the running turn first");
+        replace_for_person(&runs, "", "idle", Duration::from_millis(50)).await;
+        assert!(!runs.is_running("idle"));
+    }
 
     #[test]
     fn a_long_message_is_cut_with_an_ellipsis() {

@@ -105,10 +105,9 @@ fn profile_model(profile: Option<&Value>) -> String {
 }
 
 /// The model a job of `kind` runs on: `swarm_job_models[kind]`, else the template profile's
-/// own model, else ''.
-// ponytail: Python also drops a pick on a pay-per-token key agents may not use
-// (`_agent_may_use`); the model catalog that knows the keys is the plugin host's, not here
-// yet, so the seat's own spawn refuses it instead.
+/// own model, else ''. Routing stays plain work on its inputs: a pick on a pay-per-token key
+/// agents may not use (Python's `_agent_may_use`) is swapped for the lead's model afterwards
+/// by `swarm_create::settle_models`, which asks the catalog (`seats::Runnable::can_run`).
 fn job_model(kind: &str, profile: Option<&Value>, picks: &Value) -> String {
     let pick = picks.get(kind.trim().to_lowercase()).filter(|v| truthy(v)).map(|v| pystr(v).trim().to_string()).unwrap_or_default();
     if pick.is_empty() { profile_model(profile) } else { pick }
@@ -120,9 +119,8 @@ fn job_model(kind: &str, profile: Option<&Value>, picks: &Value) -> String {
 /// specialist profile runs on Developer and keeps its own name and model. `profiles` (the
 /// available ducky profiles) lets a missing specialist fall back to Developer; `picks` is
 /// Settings' `swarm_job_models` (None: no settings, as Python's `settings=None`).
-// ponytail: Python's `can_run` swaps a suggested model this PC can't run for `lead_model`;
-// without the catalog every suggested model counts as runnable, so `lead_model` only fills a
-// kind with no suggestion. Add the check when the model catalog is Rust's.
+// `lead_model` fills a kind with no suggestion here; a suggestion this PC can't run takes it
+// in `swarm_create::settle_models` (Python's `can_run`), once the catalog has answered.
 pub(super) fn route(text: &str, kind: &str, picks: Option<&Value>, profiles: Option<&[Value]>, lead_model: &str) -> Value {
     let explicit = kind.trim().to_lowercase();
     let (row, mut why) = if explicit.is_empty() {
