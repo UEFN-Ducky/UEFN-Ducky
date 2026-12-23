@@ -22,9 +22,9 @@ use webview2_com::{
     WebResourceRequestedEventHandler,
 };
 use window::recover::{self, Failed};
-use windows::core::{w, Interface, HSTRING, PWSTR};
+use windows::core::{w, Interface, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::UI::Shell::ExtractIconW;
+use windows::Win32::UI::Shell::{ExtractIconW, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::page::{Action, Bridge};
@@ -152,6 +152,24 @@ fn error_box(text: &str) {
     unsafe {
         let _ = MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(TITLE), MB_OK | MB_ICONERROR);
     }
+}
+
+/// The same dialog as a question: true when the person chose Yes. Never asks unattended.
+fn ask_box(text: &str) -> bool {
+    if crate::env_is(NO_DIALOGS_ENV, "1") {
+        eprintln!("{text}");
+        return false;
+    }
+    unsafe { MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(TITLE), MB_YESNO | MB_ICONERROR) == IDYES }
+}
+
+/// The failed start's dialog text, and whether it offers WebView2's download page (exit 20,
+/// with the version this PC has when it is only too old). Every other code as before.
+fn fallback_text(code: u8, reason: &str, error: &str, webview2_found: Option<&str>) -> (String, bool) {
+    if code == crate::exit::WEBVIEW2_MISSING {
+        return (window::webview2_missing_message(webview2_found), true);
+    }
+    (format!("UEFN Ducky could not start ({reason}).\n\n{error}"), false)
 }
 
 pub struct UiHost {
@@ -423,7 +441,18 @@ impl Host for UiHost {
         if !ran && roll_back_update() {
             return;
         }
-        error_box(&format!("UEFN Ducky could not start ({reason}).\n\n{error}"));
+        let found = if code == crate::exit::WEBVIEW2_MISSING { window::webview2_version() } else { None };
+        let (text, offers_download) = fallback_text(code, &reason, error, found.as_deref());
+        if !offers_download {
+            return error_box(&text);
+        }
+        if ask_box(&text) {
+            with(|u| u.record.stage("webview2_download_opened"));
+            unsafe {
+                let page = HSTRING::from(window::WEBVIEW2_DOWNLOAD_PAGE);
+                let _ = ShellExecuteW(None, w!("open"), &page, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+            }
+        }
     }
 
     fn finish(&mut self, code: u8, error: &str) {
@@ -971,6 +1000,18 @@ mod tests {
         assert!(!super::panes::call("js-1", "get_settings", &[]));
         assert!(!super::capture::call("js-1", "get_settings", &[]));
         assert!(super::panes::METHODS.contains(&"browser_pane_set_bounds"));
+    }
+
+    #[test]
+    fn exit_20_names_webview2_and_its_page_other_codes_are_unchanged() {
+        let (text, offers) = super::fallback_text(20, "webview2_missing", "WebView2 missing or too old", None);
+        assert!(offers);
+        assert!(text.contains("WebView2 Runtime") && text.contains(window::WEBVIEW2_DOWNLOAD_PAGE), "{text}");
+        let (old, _) = super::fallback_text(20, "webview2_missing", "", Some("80.0.361.48"));
+        assert!(old.contains("version 80.0.361.48"), "{old}");
+        let (text, offers) = super::fallback_text(23, "no_hello", "the backend never said hello", None);
+        assert!(!offers);
+        assert_eq!(text, "UEFN Ducky could not start (no_hello).\n\nthe backend never said hello");
     }
 
     #[test]

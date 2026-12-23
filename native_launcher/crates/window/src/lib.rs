@@ -30,6 +30,41 @@ pub fn check_webview2() -> Result<String, i32> {
     }
 }
 
+/// Microsoft's WebView2 page with the Evergreen installer (`frontend/webview2_runtime.py`).
+pub const WEBVIEW2_DOWNLOAD_PAGE: &str = "https://developer.microsoft.com/microsoft-edge/webview2/";
+
+/// The message for exit 20, in the old window's words: what is missing, where to get it,
+/// and the question whether to open that page. `found`: the version this PC has (too old);
+/// None: it has none.
+pub fn webview2_missing_message(found: Option<&str>) -> String {
+    let what = match found.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => format!("this PC has an old one (version {v}; Ducky needs {MIN_WEBVIEW2_VERSION} or newer)"),
+        None => "this PC doesn't have it. Tools that remove Microsoft Edge take it out too".to_string(),
+    };
+    format!(
+        "UEFN Ducky needs Microsoft's free WebView2 Runtime to show its window, and {what}.\n\n\
+         Get the Evergreen installer from Microsoft: {WEBVIEW2_DOWNLOAD_PAGE}\n\
+         Install it, then start UEFN Ducky again. Your chats and settings are kept.\n\n\
+         Open the download page now?"
+    )
+}
+
+#[cfg(test)]
+mod message_tests {
+    use super::*;
+
+    #[test]
+    fn missing_webview2_says_what_to_install_and_where() {
+        let none = webview2_missing_message(None);
+        assert!(none.contains("WebView2 Runtime") && none.contains(WEBVIEW2_DOWNLOAD_PAGE), "{none}");
+        assert!(none.contains("doesn't have it") && none.ends_with("Open the download page now?"));
+        let old = webview2_missing_message(Some("80.0.361.48"));
+        assert!(old.contains("version 80.0.361.48") && old.contains(MIN_WEBVIEW2_VERSION), "{old}");
+        assert!(!old.contains("doesn't have it"));
+        assert_eq!(webview2_missing_message(Some("  ")), none);
+    }
+}
+
 /// What a failed WebView2 process means for a launcher window, and the word it is counted
 /// under. Until Dec 2026 the main window had no handler: a dead page stayed blank, where the
 /// Python window (`webview_recover.py`) had reloaded or rebuilt it.
