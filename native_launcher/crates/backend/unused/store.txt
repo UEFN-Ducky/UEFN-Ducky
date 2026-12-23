@@ -18,56 +18,23 @@
 #   later  kept on purpose (say for what)
 #   ?      nobody has looked yet; the check fails while one is left
 
-search/hints.rs::KEYWORD_RANK | ?
-search/hints.rs::LEAD | ?
-search/hints.rs::MAX_CHARS | ?
-search/hints.rs::MEANING_ALONE | ?
-search/hints.rs::MEANING_WITH_KEYWORD | ?
-search/hints.rs::MIN_TEXT | ?
-search/hints.rs::QUERY_CHARS | ?
-search/hints.rs::TEAMWORK | ?
-search/hints.rs::context | ?
-search/hints.rs::duckies_named | ?
-search/hints.rs::focus | ?
-search/hints.rs::label | ?
-search/hints.rs::relevant | ?
-search/hints.rs::sentences | ?
-search/hints.rs::skill_hint | ?
-search/indexer.rs::pack_sources_from_dirs | ?
-search/indexer.rs::pause | ?
-search/mod.rs::probe | ?
-search/mod.rs::routes | ?
-search/mod.rs::strings | ?
-signing/mod.rs::AUDIENCE_FIELD | ?
-signing/mod.rs::DEFAULT_STORE_BASE | ?
-signing/mod.rs::License | ?
-signing/mod.rs::NOT_LICENSED | ?
-signing/mod.rs::SIGNED_FIELDS | ?
-signing/mod.rs::SIG_FILENAME | ?
-signing/mod.rs::installed_record_ok | ?
-signing/mod.rs::probe | ?
-signing/mod.rs::read_installed_record | ?
-signing/mod.rs::record_from_download | ?
-signing/mod.rs::release_key_problem | ?
-signing/mod.rs::routes | ?
-signing/mod.rs::signed_for | ?
-signing/mod.rs::store_base_url | ?
-signing/mod.rs::store_signed_slugs | ?
-signing/mod.rs::text_of | ?
-signing/mod.rs::verify_download | ?
-signing/mod.rs::verify_installed_record | ?
-signing/mod.rs::verify_signature | ?
-signing/mod.rs::write_installed_record | ?
-skills/memory.rs::suggest_entries | ?
-skills/mod.rs::probe | ?
-skills/mod.rs::routes | ?
-skills/selection.rs::default_subskills_for_pack | ?
-skills/selection.rs::to_value | ?
-skills/tools.rs::runs_here | ?
-sources/known.rs::islands_needing_setup | ?
-sources/mod.rs::list_plugin_projects | ?
-sources/mod.rs::probe | ?
-sources/mod.rs::routes | ?
+search/hints.rs | host: the turn's skill hint is made by backend/search/hints.py skill_hint, called from backend/agent/coding_agents/runner.py:1142 in the plugin host and handed to the Rust runner in its setup ("skill_hint"); only search/mod.rs probe reaches this port
+search/indexer.rs::pack_sources_from_dirs | test: explicit packs for tests and the eval runner
+search/indexer.rs::pause | test: nothing paused indexing in the old app either (no Python caller of indexer.pause); only tests
+search/mod.rs::probe | test
+search/mod.rs::routes | test
+search/mod.rs::strings | test: used only by probe
+signing/mod.rs | host: the plugin host checks every Store install with backend/uefn_plugins/signing.py (store.py:1143 verify_download, store.py:1310 write_installed_record, spaces.py:196 installed_record_ok) and a compiled plugin's licence at load; probe and routes are the parity tests'
+skills/memory.rs::suggest_entries | lost: a team member's task no longer names the project-memory notes that fit its work, nor the team's team-workflow/ notes; every Team::memory_names in agent/turn/keeper.rs and agent/teams/keep.rs returns nothing; old app: frontend/ui_web/team_keeper.py:796 (read-first list); a coding agent's per-message memory line is the host's (backend/agent/coding_agents/mcp_inject.py memory_hint)
+skills/mod.rs::probe | test
+skills/mod.rs::routes | test
+skills/selection.rs::default_subskills_for_pack | test: no caller in the old app either (backend/skills/selection.py:107); only parity tests
+skills/selection.rs::to_value | test: only tests print a selection whole
+skills/tools.rs::runs_here | old: every skills tool runs in this backend now, so the router no longer asks
+sources/known.rs::islands_needing_setup | old: no caller in the old app either (frontend/ui_web/known_projects.py:195); nothing to port
+sources/mod.rs::list_plugin_projects | old: the old window's known_projects.py; the plugins' project tabs come from sources/project.rs on each source's answer
+sources/mod.rs::probe | test
+sources/mod.rs::routes | test
 store/account_rows.rs::PARKED | host: backend/uefn_plugins/scopes.py _claim_legacy (account_rows.claim) claims the rows from before accounts on the plugin host's first account_id()
 store/account_rows.rs::UNCLAIMED_ROWS | host: backend/uefn_plugins/scopes.py _claim_legacy (account_rows.claim)
 store/account_rows.rs::claim | host: backend/uefn_plugins/scopes.py _claim_legacy calls account_rows.claim; nothing in Rust claims them
