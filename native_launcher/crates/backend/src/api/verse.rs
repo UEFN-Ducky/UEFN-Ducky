@@ -196,19 +196,18 @@ pub async fn get_verse_workflow_status(_api: Arc<Api>, _args: Fields) -> Result<
     Ok(workflow::status())
 }
 
-/// Build Verse: the build's own answer, and the scan of the island started after it.
+/// Build Verse: the build's own answer (an agent's build of the island that is running is
+/// joined), and the scan of the island started after it.
 pub async fn compile_verse_project(api: Arc<Api>, _args: Fields) -> Result<Value, String> {
     if !workflow::connected() {
         return Err("Not connected to Verse Workflow Server — open project in UEFN".into());
     }
-    let Value::Object(mut built) = workflow::request(&api, "compileProject", json!({}), workflow::LIMIT).await? else {
+    let (place, _) = named(&api, &Fields::new()).await?;
+    let built = tokio::time::timeout(workflow::LIMIT, island_build(&api, &place, false)).await;
+    let built = built.unwrap_or_else(|_| Err("Verse workflow request timed out: compileProject".into()))?;
+    let Value::Object(mut built) = built else {
         return Err("Unexpected compileProject result".into());
     };
-    if let Ok((place, _)) = named(&api, &Fields::new()).await {
-        if !place.root.is_empty() {
-            record_compile(&place.root, int(&built.get("numErrors").cloned().unwrap_or(Value::Null)));
-        }
-    }
     workflow::after_build().await;
     built.insert("diagnostics_scan".into(), scan_verse_diagnostics(Arc::clone(&api), Fields::new()).await?);
     Ok(Value::Object(built))
@@ -266,7 +265,162 @@ fn scan_budget(elapsed: std::time::Duration) -> std::time::Duration {
 }
 
 const STILL_BUILDING: &str = "UEFN is still building Verse (over 2 min). Do not build again now: wait about 30 s, then call \
-                              workspace_list_verse_errors, or workspace_compile_verse once more.";
+                              workspace_list_verse_errors, or workspace_compile_verse once more (it waits for this build and gets its result).";
+/// How long Ducky keeps waiting for UEFN's answer to a build it asked for, past the
+/// caller's own [`workflow::LIMIT`]: a later call joins that build instead of starting one.
+const FLIGHT_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// A build Ducky asked UEFN for, kept until UEFN answers.
+struct Flight {
+    id: u64,
+    started: std::time::SystemTime,
+    done: tokio::sync::watch::Receiver<Option<Out>>,
+}
+
+/// Island root to the build of it that is running.
+static FLIGHTS: std::sync::Mutex<Option<HashMap<String, Flight>>> = std::sync::Mutex::new(None);
+static FLIGHT_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The running build of `root`, with when it began; else (no time) a new one from `build`.
+/// The build runs on its own: a caller that stops waiting leaves it running.
+fn join_or_start<B, F>(root: &str, build: B) -> (Option<std::time::SystemTime>, tokio::sync::watch::Receiver<Option<Out>>)
+where
+    B: FnOnce() -> F,
+    F: std::future::Future<Output = Out> + Send + 'static,
+{
+    let mut flights = FLIGHTS.lock().unwrap_or_else(|e| e.into_inner());
+    let flights = flights.get_or_insert_with(HashMap::new);
+    // One whose task died has nobody left to answer: it is never joined.
+    if let Some(flight) = flights.get(root).filter(|flight| flight.done.has_changed().is_ok()) {
+        return (Some(flight.started), flight.done.clone());
+    }
+    let (told, done) = tokio::sync::watch::channel(None);
+    let id = FLIGHT_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    flights.insert(root.to_string(), Flight { id, started: std::time::SystemTime::now(), done: done.clone() });
+    let (key, work) = (root.to_string(), build());
+    tokio::spawn(async move {
+        let out = work.await;
+        // Gone before its answer is told: a caller that wakes up for the next build starts it.
+        let mut flights = FLIGHTS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(flights) = flights.as_mut().filter(|f| f.get(&key).is_some_and(|flight| flight.id == id)) {
+            flights.remove(&key);
+        }
+        drop(flights);
+        let _ = told.send(Some(out));
+    });
+    (None, done)
+}
+
+async fn answer_of(mut done: tokio::sync::watch::Receiver<Option<Out>>) -> Out {
+    loop {
+        let now = done.borrow().clone();
+        if let Some(out) = now {
+            return out;
+        }
+        if done.changed().await.is_err() {
+            let last = done.borrow().clone();
+            return last.unwrap_or_else(|| Err("the Verse build stopped without an answer".into()));
+        }
+    }
+}
+
+/// UEFN's answer to a build of `root`. A build of it that is already running is joined
+/// (never refused, never started twice); a different island builds at once. A call whose
+/// Verse files changed after the running build began (`changed`) waits for it to end and
+/// gets the next build, one for all such calls.
+async fn joined_build<B, F, C, G>(root: &str, build: B, changed: C) -> Out
+where
+    B: Fn() -> F,
+    F: std::future::Future<Output = Out> + Send + 'static,
+    C: FnOnce(std::time::SystemTime) -> G,
+    G: std::future::Future<Output = bool>,
+{
+    let (running, done) = join_or_start(root, &build);
+    let missed = match running {
+        Some(began) => changed(began).await,
+        None => false,
+    };
+    let out = answer_of(done).await;
+    if !missed {
+        return out;
+    }
+    let (_, next) = join_or_start(root, &build);
+    answer_of(next).await
+}
+
+/// The Verse build of `place`'s island: the running one's answer, else a new one's.
+/// `agent`: an agent asked for it (its builds are counted, the person's are not).
+async fn island_build(api: &Arc<Api>, place: &Place, agent: bool) -> Out {
+    let build = || build_verse(Arc::clone(api), place.root.clone(), agent);
+    let changed = |since: std::time::SystemTime| {
+        let (root, folder) = (place.root.clone(), place.folder);
+        async move { !folder && blocking(move || verse_changed_since(Path::new(&root), since)).await.unwrap_or(false) }
+    };
+    joined_build(&place.root, build, changed).await
+}
+
+/// The build itself: UEFN's unsaved packages first (it would answer with a Save prompt
+/// instead), then its answer, however long the callers wait. Counted and kept here, once:
+/// several calls can wait for one build, and one can end with nobody waiting.
+async fn build_verse(api: Arc<Api>, root: String, agent: bool) -> Out {
+    let (began, clock) = (std::time::SystemTime::now(), std::time::Instant::now());
+    crate::bridge::save_first::presave_dirty_packages().await;
+    let out = workflow::request(&api, "compileProject", json!({}), FLIGHT_LIMIT).await;
+    if let Ok(result) = &out {
+        let errors = int(&result["numErrors"]);
+        if agent {
+            count_build(if errors != 0 { "errors" } else { "ok" }, clock.elapsed());
+        }
+        if !root.is_empty() && result.is_object() {
+            record_compile(&root, began, errors);
+        }
+    }
+    out
+}
+
+/// How long the running build of `root` has been going.
+fn building_for(root: &str) -> Option<std::time::Duration> {
+    let flights = FLIGHTS.lock().unwrap_or_else(|e| e.into_inner());
+    let started = flights.as_ref()?.get(root)?.started;
+    started.elapsed().ok()
+}
+
+/// A Verse source of the island (never UEFN's own digests) written after `since`. Blocking.
+#[allow(clippy::disallowed_methods)]
+fn verse_changed_since(root: &Path, since: std::time::SystemTime) -> bool {
+    const SKIP: [&str; 8] = ["intermediate", "saved", "digests", ".git", ".urc", "node_modules", "__externalactors__", "__externalobjects__"];
+    if root.as_os_str().is_empty() {
+        return false;
+    }
+    let mut todo = vec![root.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() {
+                if !SKIP.contains(&name.as_str()) {
+                    todo.push(entry.path());
+                }
+                continue;
+            }
+            let newer = || entry.metadata().and_then(|m| m.modified()).is_ok_and(|at| at > since);
+            if name.ends_with(".verse") && !name.ends_with(".digest.verse") && newer() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn still_building(root: &str) -> Value {
+    let mut said = json!({"status": "still_building", "next": STILL_BUILDING});
+    if let Some(running) = building_for(root) {
+        said["building_for_s"] = json!(running.as_secs());
+    }
+    said
+}
+
 /// The whole `workspace_compile_verse` call answers within this: its connect, the unsaved
 /// packages' save, `after_build`, `sync` and `stale_now` had no bound of their own, and
 /// Dec 11 2026 saw 7 builds run past 5 min. UEFN's own build goes on after it.
@@ -292,12 +446,13 @@ async fn within_limit<F: std::future::Future<Output = Out>>(limit: std::time::Du
     }
 }
 
-/// Island root to (seconds of its last real UEFN build, its error count).
+/// Island root to (when its last real UEFN build began, in seconds; its error count).
 static LAST_COMPILE: std::sync::Mutex<Option<HashMap<String, (f64, i64)>>> = std::sync::Mutex::new(None);
 
-fn record_compile(root: &str, errors: i64) {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or_default();
-    LAST_COMPILE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(root.to_string(), (now, errors));
+/// From its start, not its end: a file saved while UEFN builds may not be in that build.
+fn record_compile(root: &str, began: std::time::SystemTime, errors: i64) {
+    let began = began.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or_default();
+    LAST_COMPILE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(root.to_string(), (began, errors));
 }
 
 fn last_clean_build_ns(root: &str) -> Option<i64> {
@@ -544,22 +699,22 @@ async fn compile_verse_steps(_args: &Value, who: &Value, step: &std::sync::Mutex
         ));
     }
     let started = std::time::Instant::now();
+    let (place, _) = agent_place(&api, who).await?;
     at(step, "build");
-    let build = workflow::request(&api, "compileProject", json!({}), workflow::LIMIT);
-    let result = match crate::bridge::save_first::around("compileProject", build).await {
-        Ok(result) => result,
-        Err(failed) if failed.contains("timed out") => {
-            count_build("still_building", started.elapsed());
-            return Ok(json!({"status": "still_building", "next": STILL_BUILDING}));
+    // UEFN's prompts are pressed only while an agent's call waits. The build goes on after
+    // that, but what UEFN shows by then is the person's to answer.
+    let waited = crate::bridge::save_first::with_save_watchdog(tokio::time::timeout(workflow::LIMIT, island_build(&api, &place, true)));
+    let result = match Box::pin(waited).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(failed)) if !failed.contains("timed out") => {
+            return Err(format!("{failed}. UEFN may be behind a popup: call uefn_popups, press its button with uefn_popup_press(hwnd, n), then build again."))
         }
-        Err(failed) => return Err(format!("{failed}. UEFN may be behind a popup: call uefn_popups, press its button with uefn_popup_press(hwnd, n), then build again.")),
+        _ => {
+            count_build("still_building", started.elapsed());
+            return Ok(still_building(&place.root));
+        }
     };
     let errors = int(&result["numErrors"]);
-    count_build(if errors != 0 { "errors" } else { "ok" }, started.elapsed());
-    let (place, _) = agent_place(&api, who).await?;
-    if !place.root.is_empty() && result.is_object() {
-        record_compile(&place.root, errors);
-    }
     at(step, "after_build");
     workflow::after_build().await;
     let mut scan_said = json!({});
@@ -657,6 +812,7 @@ pub async fn save_verse_file_cache(api: Arc<Api>, args: Fields) -> Result<Value,
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)] // the tests lay out an island and let time pass
 mod tests {
     use std::time::Duration;
 
@@ -705,5 +861,132 @@ mod tests {
         assert_eq!(quick, json!({"ok": true}));
         // The tool's own answer comes first; the MCP limit is the backstop.
         assert!(super::COMPILE_WHOLE.as_secs_f64() < crate::mcp::limits::VERSE_CALL_LIMIT_S);
+    }
+
+    type Counter = std::sync::Arc<std::sync::atomic::AtomicUsize>;
+    type Build = std::pin::Pin<Box<dyn std::future::Future<Output = super::Out> + Send>>;
+
+    /// A stand-in for UEFN's build: counts each time it is asked, answers after `ms`.
+    fn uefn(calls: &Counter, ms: u64) -> impl Fn() -> Build {
+        let calls = std::sync::Arc::clone(calls);
+        move || {
+            let calls = std::sync::Arc::clone(&calls);
+            Box::pin(async move {
+                let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                Ok(serde_json::json!({"build": n, "numErrors": 0}))
+            })
+        }
+    }
+
+    async fn never(_since: std::time::SystemTime) -> bool {
+        false
+    }
+
+    #[tokio::test]
+    async fn two_calls_during_one_build_reach_uefn_once_and_both_get_its_result() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let calls = Counter::default();
+        let build = uefn(&calls, 100);
+        let (first, second) = tokio::join!(super::joined_build("join-two", &build, never), super::joined_build("join-two", &build, never));
+        assert_eq!(calls.load(SeqCst), 1);
+        assert_eq!(first.unwrap(), serde_json::json!({"build": 1, "numErrors": 0}));
+        assert_eq!(second.unwrap(), serde_json::json!({"build": 1, "numErrors": 0}));
+        assert!(super::building_for("join-two").is_none());
+
+        // A caller that stops waiting leaves the build running: the next call joins it.
+        let late = Counter::default();
+        let build = uefn(&late, 150);
+        assert!(tokio::time::timeout(Duration::from_millis(20), super::joined_build("join-late", &build, never)).await.is_err());
+        assert!(super::building_for("join-late").is_some());
+        assert_eq!(super::joined_build("join-late", &build, never).await.unwrap()["build"], 1);
+        assert_eq!(late.load(SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_different_island_builds_at_once() {
+        let calls = Counter::default();
+        let build = uefn(&calls, 200);
+        let started = std::time::Instant::now();
+        let (one, two) = tokio::join!(super::joined_build("island-one", &build, never), super::joined_build("island-two", &build, never));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_ne!(one.unwrap()["build"], two.unwrap()["build"]);
+        assert!(started.elapsed() < Duration::from_millis(390), "the second island waited for the first");
+    }
+
+    #[tokio::test]
+    async fn an_edit_during_a_build_is_built_once_more_and_only_for_the_calls_after_it() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = std::env::temp_dir().join(format!("ducky-verse-join-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Content")).unwrap();
+        std::fs::write(dir.join("Content/game.verse"), "a").unwrap();
+        let root = dir.to_string_lossy().into_owned();
+        let changed = |since: std::time::SystemTime| {
+            let root = root.clone();
+            async move { super::verse_changed_since(std::path::Path::new(&root), since) }
+        };
+        let calls = Counter::default();
+        let build = uefn(&calls, 200);
+        let (island, build) = (root.as_str(), &build);
+        let call_after = |wait: u64| async move {
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            super::joined_build(island, build, changed).await
+        };
+        let edit = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            std::fs::write(dir.join("Content/game.verse"), "b").unwrap();
+        };
+        let (first, second, third, ()) = tokio::join!(call_after(0), call_after(110), call_after(130), edit);
+        assert_eq!(calls.load(SeqCst), 2, "the running build, then one for both later calls");
+        assert_eq!(first.unwrap()["build"], 1, "its files were saved before the build began");
+        assert_eq!(second.unwrap()["build"], 2);
+        assert_eq!(third.unwrap()["build"], 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn died() -> super::Out {
+        panic!("this build dies on purpose")
+    }
+
+    /// Joined for good, it would leave the island without a build until a restart.
+    #[tokio::test]
+    async fn a_build_that_died_is_not_joined_again() {
+        assert!(super::joined_build("join-dead", died, never).await.is_err());
+        let calls = Counter::default();
+        assert_eq!(super::joined_build("join-dead", uefn(&calls, 1), never).await.unwrap()["build"], 1);
+    }
+
+    /// A file saved while UEFN builds may not be in that build: its clean result must not
+    /// clear the file's errors.
+    #[test]
+    fn a_build_counts_from_its_start() {
+        let began = std::time::SystemTime::now();
+        super::record_compile("counts-from-start", began, 0);
+        let began_ns = began.duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as i64;
+        // The time is kept in seconds as a float: right to a few hundred ns.
+        assert!((super::last_clean_build_ns("counts-from-start").unwrap() - began_ns).abs() < 10_000);
+        super::record_compile("counts-from-start", began, 2);
+        assert_eq!(super::last_clean_build_ns("counts-from-start"), None);
+    }
+
+    #[test]
+    fn only_verse_sources_written_after_the_start_count_as_changed() {
+        let dir = std::env::temp_dir().join(format!("ducky-verse-changed-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Content")).unwrap();
+        std::fs::create_dir_all(dir.join("Digests/BuiltIn/Fortnite")).unwrap();
+        std::fs::write(dir.join("Content/old.verse"), "a").unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        let since = std::time::SystemTime::now();
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!super::verse_changed_since(&dir, since));
+        // UEFN rewrites its digests on every build; those are not the person's edits.
+        std::fs::write(dir.join("Content/Assets.digest.verse"), "d").unwrap();
+        std::fs::write(dir.join("Digests/BuiltIn/Fortnite/Fortnite.digest.verse"), "d").unwrap();
+        std::fs::write(dir.join("Content/notes.txt"), "n").unwrap();
+        assert!(!super::verse_changed_since(&dir, since));
+        std::fs::write(dir.join("Content/new.verse"), "b").unwrap();
+        assert!(super::verse_changed_since(&dir, since));
+        assert!(!super::verse_changed_since(std::path::Path::new(""), since));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
