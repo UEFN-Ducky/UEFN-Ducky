@@ -1064,15 +1064,17 @@ impl Sbx {
             let kv = backend::tools::panel::permission::Kv::open().await;
             backend::tools::panel::permission::allow_sandbox(&kv, &conv);
         });
-        if let Some(secs) = std::env::var(IDLE_ENV).ok().and_then(|s| s.parse().ok()) {
-            backend::sandbox::vm::idle::apply_setting(Duration::from_secs(secs));
-        }
         let mut s = Sbx { rt, api: backend_api, conv, root, dir: PathBuf::new(), work: PathBuf::new(), phase: phase.into() };
         let opened = s.call("open", json!({}));
         assert_eq!(opened["ok"], true, "open: {opened}");
         s.dir = PathBuf::from(opened["path"].as_str().unwrap());
         s.work = PathBuf::from(opened["work"].as_str().unwrap());
         s.assert_walled();
+        // Last: `start_up` applies the saved idle time (10 minutes) from its own tasks. Set right
+        // after it, this one was sometimes overwritten and the VM rightly stayed up.
+        if let Some(secs) = std::env::var(IDLE_ENV).ok().and_then(|s| s.parse().ok()) {
+            backend::sandbox::vm::idle::apply_setting(Duration::from_secs(secs));
+        }
         s
     }
 

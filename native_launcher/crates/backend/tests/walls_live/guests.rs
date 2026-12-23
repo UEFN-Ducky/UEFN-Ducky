@@ -163,7 +163,8 @@ pub(crate) fn held_elsewhere(lock: &Path) -> bool {
 /// holds a share.
 pub(crate) fn vm_holders() -> String {
     let shared = users_lock().map(|lock| format!("{}: {}", lock.display(), if held_elsewhere(&lock) { "a share is held" } else { "no share held" }));
-    format!("idle stop sees: {}\nusers.lock: {}", backend::sandbox::vm::engine::global().idle_report(), shared.unwrap_or_else(|| "none (no machine here)".into()))
+    let idle = backend::sandbox::vm::idle::setting().as_secs();
+    format!("idle time: {idle} s\nidle stop sees: {}\nusers.lock: {}", backend::sandbox::vm::engine::global().idle_report(), shared.unwrap_or_else(|| "none (no machine here)".into()))
 }
 
 #[test]

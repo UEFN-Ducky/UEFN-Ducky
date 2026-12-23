@@ -552,7 +552,14 @@ pub fn connect_monitor(api: Arc<Api>) {
     programs::connect_watchdog(watchdog::wake);
     super::panel::connect_changes(change_hooks());
     if let Ok(rt) = tokio::runtime::Handle::try_current() {
-        rt.spawn(async move { budget_changed(&api).await });
+        // The watchdog's numbers only. `apply_saved_budgets` puts the saved settings to work at
+        // start-up; a second writer here landed its older idle time on one saved meanwhile.
+        rt.spawn(async move {
+            match settings::load(&api).await {
+                Ok(saved) => apply(saved),
+                Err(e) => tracing::warn!("sandbox budgets: settings unreadable at start-up: {e}"),
+            }
+        });
     }
 }
 
@@ -963,6 +970,15 @@ mod tests {
         assert_eq!(idle::setting(), Duration::from_secs(30 * 60), "the saved idle time counts without a restart");
         idle::apply_setting(idle::IDLE_AFTER);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn start_up_puts_the_saved_idle_time_to_work_in_one_place_only() {
+        let source = include_str!("resource_control.rs");
+        let body = &source[source.find("pub fn connect_monitor(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("apply(saved)"), "the watchdog gets the saved budgets");
+        assert!(!body.contains("budget_changed(") && !body.contains("take_effect"), "only `apply_saved_budgets` writes the idle time at start-up, and it leaves a newer one");
     }
 
     #[test]

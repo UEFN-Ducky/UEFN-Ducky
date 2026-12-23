@@ -47,6 +47,8 @@ pub struct Sample {
     pub processes: u64,
     pub handles: u64,
     pub threads: u64,
+    /// The threads by name (evidence only, not judged): says which one a count more is.
+    pub thread_names: String,
     pub disk_bytes: u64,
     /// Measured cache: excluded from disk growth.
     pub cache_bytes: u64,
@@ -66,7 +68,7 @@ impl Sample {
 
     fn to_json(&self) -> Value {
         json!({"at_s": self.at.as_secs_f64(), "backend": self.backend_bytes, "vm": self.vm_bytes, "cores": self.cores,
-            "processes": self.processes, "handles": self.handles, "threads": self.threads, "disk": self.disk_bytes,
+            "processes": self.processes, "handles": self.handles, "threads": self.threads, "thread_names": self.thread_names, "disk": self.disk_bytes,
             "cache": self.cache_bytes, "retained": self.retained_bytes, "owned": self.owned, "vm_running": self.vm_running,
             "stops_s": self.stops_s})
     }
@@ -1116,8 +1118,8 @@ fn ducky_sample(d: &Ducky, root: &Path, at: Duration) -> (Sample, Vec<String>) {
     let inv = d.call("sandbox_inventory", json!({"kind": "service"}), CALL).ok();
     let mut rows = Vec::new();
     inventory_rows(&inv.value, &mut rows);
-    let (backend_bytes, handles, threads) = backend_counts(d.pid());
-    let mut s = Sample { at, backend_bytes, handles, threads, disk_bytes: dir_bytes(root), ..Sample::default() };
+    let (backend_bytes, handles, threads, thread_names) = backend_counts(d.pid());
+    let mut s = Sample { at, backend_bytes, handles, threads, thread_names, disk_bytes: dir_bytes(root), ..Sample::default() };
     let mut kept = Vec::new();
     for r in &rows {
         let kind = r["kind"].as_str().unwrap_or_default();
@@ -1419,22 +1421,86 @@ impl Drop for Down<'_> {
 }
 
 /// ponytail: per-OS process probes, no new dependency; macOS reports no handle count.
-fn backend_counts(pid: u32) -> (u64, u64, u64) {
+fn backend_counts(pid: u32) -> (u64, u64, u64, String) {
     let num = |s: &str| s.trim().parse::<u64>().unwrap_or_default();
     if cfg!(windows) {
-        let ps = format!("$p=Get-Process -Id {pid}; \"$($p.PrivateMemorySize64) $($p.HandleCount) $($p.Threads.Count)\"");
+        let ps = format!("$p=Get-Process -Id {pid}; \"$($p.PrivateMemorySize64) $($p.HandleCount) $($p.Threads.Count) $($p.Threads.Id)\"");
         let out = run_for(Command::new("powershell").args(["-NoProfile", "-Command", &ps]), Duration::from_secs(30));
         let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
         let v: Vec<u64> = text.split_whitespace().map(num).collect();
-        return (v.first().copied().unwrap_or_default(), v.get(1).copied().unwrap_or_default(), v.get(2).copied().unwrap_or_default());
+        let names = by_name(v.iter().skip(3).map(|id| thread_name(*id as u32)));
+        return (v.first().copied().unwrap_or_default(), v.get(1).copied().unwrap_or_default(), v.get(2).copied().unwrap_or_default(), names);
     }
     if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
         let field = |k: &str| status.lines().find(|l| l.starts_with(k)).map_or(0, |l| num(l[k.len()..].trim_end_matches("kB")));
         let fds = std::fs::read_dir(format!("/proc/{pid}/fd")).map_or(0, |d| d.count() as u64);
-        return (field("VmRSS:") << 10, fds, field("Threads:"));
+        let tasks = std::fs::read_dir(format!("/proc/{pid}/task")).into_iter().flatten().flatten();
+        let names = by_name(tasks.map(|t| std::fs::read_to_string(t.path().join("comm")).unwrap_or_default().trim().to_string()));
+        return (field("VmRSS:") << 10, fds, field("Threads:"), names);
     }
     let out = run_for(Command::new("ps").args(["-o", "rss=", "-p", &pid.to_string()]), Duration::from_secs(30));
-    (out.map_or(0, |o| num(&String::from_utf8_lossy(&o.stdout)) << 10), 0, 0)
+    (out.map_or(0, |o| num(&String::from_utf8_lossy(&o.stdout)) << 10), 0, 0, String::new())
+}
+
+/// `tokio-rt-worker x9, sandbox-vm-idle x1`: each name once, with how many threads have it.
+fn by_name(names: impl Iterator<Item = String>) -> String {
+    let mut counts = std::collections::BTreeMap::<String, u32>::new();
+    for name in names {
+        *counts.entry(if name.is_empty() { "(no name)".into() } else { name }).or_default() += 1;
+    }
+    counts.iter().map(|(name, n)| format!("{name} x{n}")).collect::<Vec<_>>().join(", ")
+}
+
+/// The name a thread was spawned with: Rust gives it to Windows as the thread's description.
+#[cfg(windows)]
+fn thread_name(id: u32) -> String {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+    use windows_sys::Win32::System::Threading::{GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+    // SAFETY: the handle is checked before use and closed once; the text is a string Windows
+    // ends with 0, copied before it is freed.
+    unsafe {
+        let thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, id);
+        if thread.is_null() {
+            return "(ended)".into();
+        }
+        let mut text = std::ptr::null_mut();
+        let got = GetThreadDescription(thread, &mut text);
+        CloseHandle(thread);
+        if got < 0 || text.is_null() {
+            return String::new();
+        }
+        let mut len = 0;
+        while *text.add(len) != 0 {
+            len += 1;
+        }
+        let name = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+        LocalFree(text.cast());
+        name
+    }
+}
+
+#[cfg(not(windows))]
+fn thread_name(_id: u32) -> String {
+    String::new() // read from /proc by the caller
+}
+
+#[test]
+fn soak_driver_counts_threads_by_name() {
+    assert_eq!(by_name(["b", "a", "", "b"].into_iter().map(String::from)), "(no name) x1, a x1, b x2");
+    if cfg!(target_os = "macos") {
+        return; // no thread list there
+    }
+    let (stop, wait) = std::sync::mpsc::channel::<()>();
+    let (up, ready) = std::sync::mpsc::channel();
+    let held = std::thread::Builder::new().name("soak-named".into()).spawn(move || {
+        up.send(()).unwrap();
+        let _ = wait.recv();
+    }).unwrap();
+    ready.recv().unwrap();
+    let (_, _, threads, names) = backend_counts(std::process::id());
+    drop(stop);
+    held.join().unwrap();
+    assert!(threads > 1 && names.contains("soak-named x1"), "{threads}: {names}");
 }
 
 fn engine_sample(engine: &str, run: &Run, pid: Option<u32>, at: Duration) -> Sample {
@@ -1446,8 +1512,8 @@ fn engine_sample(engine: &str, run: &Run, pid: Option<u32>, at: Duration) -> Sam
     let containers = ids(&["ps", "-q", "--filter", &label]);
     let mut owned = ids(&["ps", "-a", "-q", "--filter", &label]);
     owned.extend(ids(&["volume", "ls", "-q", "--filter", &label]));
-    let (backend_bytes, handles, threads) = pid.map_or((0, 0, 0), backend_counts);
-    Sample { at, backend_bytes, handles, threads, processes: containers.len() as u64, owned,
+    let (backend_bytes, handles, threads, thread_names) = pid.map_or((0, 0, 0, String::new()), backend_counts);
+    Sample { at, backend_bytes, handles, threads, thread_names, processes: containers.len() as u64, owned,
         disk_bytes: dir_bytes(&run.root), ..Sample::default() }
 }
 
@@ -1538,7 +1604,11 @@ fn soak_live_restart_cycles_leave_no_orphans() {
         "warmup": warmup, "partial": driver == "ducky" && warmup < WARMUP,
         "kept": kept, "findings": format!("{findings:?}"), "samples": samples.iter().map(Sample::to_json).collect::<Vec<_>>(),
         "unmeasured": ["VM memory", "engine calls per refresh"]}));
-    assert_eq!(findings, vec![], "{case} ({driver})");
+    // Straight to stderr, past the test's capture: a pass shows how close it was too.
+    let counts: Vec<String> = judged(&samples, warmup).iter().map(|s| s.threads.to_string()).collect();
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("soak: threads per judged cycle: {}\n", counts.join(" ")).as_bytes());
+    let names: Vec<String> = judged(&samples, warmup).iter().map(|s| format!("{:.0} s: {} ({})", s.at.as_secs_f64(), s.threads, s.thread_names)).collect();
+    assert_eq!(findings, vec![], "{case} ({driver})\nthreads per judged cycle:\n{}", names.join("\n"));
 }
 
 /// Stopped for `DUCKY_SOAK_MINUTES` (default 120; less is partial), sampled every
