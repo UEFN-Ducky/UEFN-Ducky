@@ -171,13 +171,15 @@ def _builds():
     return mod
 
 
-def _gh(text: str, build: str, tests_run: str = "", mode: str = "release", ran: set[str] | None = None):
+def _gh(text: str, build: str, tests_run: str = "", mode: str = "release", ran: set[str] | None = None,
+        results: tuple[str, ...] = ("success", "skipped")):
     """One of store-publish.yml's own expressions, worked out as GitHub does for a run's inputs.
-    ``ran``: the jobs that ran and passed, for ``needs.<job>.result``."""
+    ``ran``: the jobs that ran and passed, for ``needs.<job>.result``; ``results``: ``needs.*.result``."""
     import json
 
     expr = re.sub(r"\s+", " ", text.strip()).removeprefix("${{").removesuffix("}}").strip()
     expr = re.sub(r"needs\.([\w-]+)\.result", lambda m: "'success'" if m.group(1) in (ran or set()) else "'skipped'", expr)
+    expr = expr.replace("needs.*.result", repr(results))
     texts = re.findall(r"'[^']*'", expr)
     expr = re.sub(r"'[^']*'", "\0", expr)  # never rewrite inside a string
     for old, new in (("!=", "\1"), ("!", " not "), ("\1", "!="), ("&&", " and "), ("||", " or "), ("inputs.dry_run", "False"),
@@ -240,6 +242,26 @@ def test_each_build_releases_alone_and_only_when_its_own_jobs_passed():
     # The other modes still build every system and chip.
     assert _runs(gb.ALL_PLATFORMS, mode="linux-packages") == {"linux-version", "linux-build", "linux-flatpak", "linux-repo", "windows-arm64", "macos-build"}
     assert _runs(gb.ALL_PLATFORMS, mode="macos-packages") == {"linux-version", "macos-build"}
+
+
+def test_a_dropped_test_never_says_all_tests_passed():
+    """GitHub cancels a job it finds no machine for, and neither failure() nor cancelled() sees it:
+    1.2.553's Mac ARM run said "all tests passed" with two tests that never ran."""
+    cond = _jobs()["tests-passed"]["if"]
+    assert _gh(cond, "macos-x64") is True
+    assert _gh(cond, "macos-x64", results=("success", "cancelled", "skipped")) is False
+
+
+def test_a_release_download_that_hangs_ends_before_its_job():
+    import yaml
+
+    lists = yaml.safe_load((ROOT / ".github" / "workflows" / "linux-repo.yml").read_text(encoding="utf-8"))["jobs"]["publish"]
+    for job in (_jobs()["publish"], lists):
+        downloads = [s for s in job["steps"] if s.get("uses", "").startswith("actions/download-artifact")]
+        assert downloads and all(s["timeout-minutes"] < job["timeout-minutes"] / 2 for s in downloads)
+    first, again = (s for s in lists["steps"] if s.get("uses", "").startswith("actions/download-artifact"))
+    assert first["continue-on-error"] is True and again["if"] == f"steps.{first['id']}.outcome != 'success'"
+    assert first["with"] == again["with"] and "continue-on-error" not in again
 
 
 def test_a_release_builds_and_tests_on_its_own_chip():

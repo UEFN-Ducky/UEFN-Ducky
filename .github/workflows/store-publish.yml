@@ -593,11 +593,12 @@ jobs:
           TESTS_RUN: ${{ inputs.tests_run }}
         run: python -u release/github_builds.py intel-tests "$PLATFORMS"
 
-  # What intel-tests reads: one job that ran only when every test of this run passed.
+  # What intel-tests reads: one job that ran only when every test of this run passed. A test
+  # GitHub found no machine for makes its workflow "cancelled", which failure() doesn't count.
   tests-passed:
     name: all tests passed
     needs: [linux-version, windows-tests, linux-tests, walls-macos, walls-windows]
-    if: ${{ inputs.mode == 'release' && !failure() && !cancelled() }}
+    if: ${{ inputs.mode == 'release' && !failure() && !cancelled() && !contains(needs.*.result, 'cancelled') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -944,24 +945,29 @@ jobs:
           print("The Store took the API key.")
           EOF
 
+      # A download can hang without an error; the limit ends it long before the job's own.
       - uses: actions/download-artifact@v4
         if: contains(inputs.platforms, 'windows')
+        timeout-minutes: 15
         with:
           name: windows-dist
           path: dist
       - uses: actions/download-artifact@v4
         if: inputs.platforms == 'windows-x64'
+        timeout-minutes: 15
         with:
           name: windows-tested
           path: dist
       - uses: actions/download-artifact@v4
         if: contains(inputs.platforms, 'macos')
+        timeout-minutes: 15
         with:
           pattern: macos-dist-*
           path: dist/macos
           merge-multiple: true
       - uses: actions/download-artifact@v4
         if: contains(inputs.platforms, 'linux')
+        timeout-minutes: 15
         with:
           pattern: linux-dist-*
           path: dist/linux
