@@ -1,10 +1,10 @@
 //! Show me on a window (`window_spotlight.prepare_window_show`): find the window each step
 //! names, pin each box to its nearest corner, and save the first box drawn on a capture for
-//! the agent. The overlay itself is the window process's `window_show`; this only builds the
-//! message it gets.
+//! the agent. The launcher draws the overlay (its `spotlight` event, [`begin`]) and answers
+//! through `__spotlight_closed`.
 
 use regex::RegexBuilder;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use super::{Hwnd, Win};
 use crate::sandbox::capture::{png, Picture};
@@ -13,6 +13,68 @@ use crate::store::pyjson::repr;
 const MIN_PX: f64 = 8.0;
 const RING: [u8; 3] = [124, 92, 255];
 pub const WAYLAND_NOTE: &str = "Wayland does not let an app draw over other apps' windows, so the desktop spotlight is off here. Ducky can only highlight controls inside its own window.";
+/// The answer on a Mac or Linux: no launcher there draws on other programs yet.
+pub const WINDOWS_ONLY: &str = "The desktop spotlight only works on Windows so far.";
+/// How long a spotlight stays up when nobody closes it: as long as `ducky_ui_show` waits.
+pub const TIME_LIMIT_MS: u64 = 900_000;
+
+/// The launcher's `spotlight` event for request `request_id` (`params` as
+/// [`prepare_window_show`] built them, with `wait`), or the answer when nothing can draw
+/// it. `windows`: this is Windows; `attached`: a launcher reads this backend's events.
+pub fn launch(request_id: &str, params: &Map<String, Value>, windows: bool, attached: bool) -> Result<Value, Value> {
+    if !windows {
+        return Err(json!({"ok": false, "error": WINDOWS_ONLY}));
+    }
+    if !params.get("steps").and_then(Value::as_array).is_some_and(|steps| !steps.is_empty()) {
+        return Err(json!({"ok": false, "error": "nothing to show"}));
+    }
+    if !attached {
+        return Err(json!({"ok": false, "error": "panel not open"}));
+    }
+    let mut data = params.clone();
+    data.insert("id".into(), request_id.into());
+    data.entry("ttl_ms").or_insert(TIME_LIMIT_MS.into());
+    Ok(Value::Object(data))
+}
+
+/// Put the spotlight for `request_id` up: None once the launcher has it (it answers that id
+/// through `__spotlight_closed`), else the answer at once.
+pub fn begin(request_id: &str, params: &Map<String, Value>) -> Option<Value> {
+    match launch(request_id, params, cfg!(windows), launcher::attached()) {
+        Ok(data) => {
+            launcher::send(data);
+            None
+        }
+        Err(answer) => Some(answer),
+    }
+}
+
+#[cfg(not(test))]
+mod launcher {
+    pub fn attached() -> bool {
+        crate::launcher_attached()
+    }
+    pub fn send(data: serde_json::Value) {
+        crate::launcher_event("spotlight", data);
+    }
+}
+
+/// A test's launcher: every spotlight event lands in [`launcher::SENT`] (this thread's).
+#[cfg(test)]
+pub mod launcher {
+    use std::cell::RefCell;
+
+    thread_local! {
+        pub static SENT: RefCell<Vec<serde_json::Value>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub fn attached() -> bool {
+        true
+    }
+    pub fn send(data: serde_json::Value) {
+        SENT.with(|sent| sent.borrow_mut().push(data));
+    }
+}
 
 /// What the spotlight reads from the desktop. [`prepare_window_show`] uses the real one.
 pub trait Desk {
@@ -329,6 +391,18 @@ mod tests {
         for (x, y) in [(24, 25), (50, 30), (76, 37), (50, 38), (29, 29)] {
             assert_eq!(at(x, y), vec![10, 10, 10], "({x}, {y})");
         }
+    }
+
+    #[test]
+    fn the_launcher_gets_the_steps_with_an_id_and_a_time_limit() {
+        let params = json!({"hwnd": 11, "window": "Notepad", "steps": [{"hwnd": 11}], "wait": true}).as_object().cloned().unwrap();
+        let data = launch("r1", &params, true, true).unwrap();
+        assert_eq!(data, json!({"hwnd": 11, "window": "Notepad", "steps": [{"hwnd": 11}], "wait": true, "id": "r1", "ttl_ms": TIME_LIMIT_MS}));
+        // A Mac or Linux answers in plain words at once: nothing waits for a drawing.
+        assert_eq!(launch("r1", &params, false, true), Err(json!({"ok": false, "error": WINDOWS_ONLY})));
+        assert_eq!(launch("r1", &params, true, false), Err(json!({"ok": false, "error": "panel not open"})));
+        let empty = json!({"steps": []}).as_object().cloned().unwrap();
+        assert_eq!(launch("r1", &empty, true, true), Err(json!({"ok": false, "error": "nothing to show"})));
     }
 
     #[test]

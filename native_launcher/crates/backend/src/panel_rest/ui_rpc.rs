@@ -6,6 +6,8 @@
 //! through `ui_rpc_respond` ([`respond`]), which wakes the caller's [`wait`]. Requests that
 //! show something go to the window the person last used ([`mark_active`], [`ack`]); when
 //! it does not take one in time every window gets it and the first to [`claim`] runs it.
+//! A desktop spotlight ([`window_show`]) is drawn by the launcher, not a window: its request
+//! waits here the same way and the launcher's `__spotlight_closed` answers it.
 //!
 //! An `ask_user` question is never swept and survives a restart: the open ones are kept in
 //! ducky.db's `meta` row `ui_rpc:questions`, as Python keeps them, until a real answer, a
@@ -36,6 +38,8 @@ const QUESTIONS_KEY: &str = "ui_rpc:questions";
 const DELETED_CHAT: &str = "deleted_chat:";
 /// How long after its last leg a caller still counts as waiting (the gap between legs).
 const CALLER_GAP: Duration = Duration::from_secs(5);
+/// The launcher's answer to a desktop spotlight: `[request_id, result]`.
+pub const SPOTLIGHT_CLOSED: &str = "__spotlight_closed";
 
 /// Counts a caller inside [`wait`]; leaving (or being dropped) stamps the slot.
 struct Waiting(Arc<Slot>);
@@ -547,6 +551,58 @@ pub async fn pending_questions(api: &Api) -> Result<Value, String> {
     Ok(open.map(|(rid, slot)| json!({"type": "ui_rpc_request", "request_id": rid, "method": slot.method, "params": slot.params})).collect())
 }
 
+/// Register a `window_show` and hand it to the launcher; an answer it can give at once (no
+/// launcher, not Windows) is in the slot already.
+async fn open_window_show(api: &Api, params: &Map<String, Value>) -> Result<String, String> {
+    let (request_id, _event) = submit(api, "window_show", params).await?;
+    if let Some(answer) = crate::tools_window::spotlight::begin(&request_id, params) {
+        respond(api, &request_id, &answer, "").await?;
+    }
+    Ok(request_id)
+}
+
+/// `/__panel_rpc`'s `window_show` (`panel_httpd`): the launcher draws the spotlight, and this
+/// leg answers `{result}`, or `{pending, request_id}` for the caller to ask again with
+/// `GET ?id=`.
+pub async fn window_show(api: &Api, params: &Map<String, Value>, leg: Duration) -> Value {
+    let request_id = match open_window_show(api, params).await {
+        Ok(request_id) => request_id,
+        Err(error) => return json!({"result": {"error": error}}),
+    };
+    match wait(&request_id, leg).await {
+        Some(result) => json!({"result": result}),
+        None => json!({"pending": true, "request_id": request_id}),
+    }
+}
+
+/// `window_show` for a caller in this process: the launcher's answer within `budget`, else
+/// `{"error": "timeout"}` as `panel_rpc` gives it.
+pub async fn window_show_until(api: &Api, params: &Map<String, Value>, budget: Duration) -> Value {
+    let request_id = match open_window_show(api, params).await {
+        Ok(request_id) => request_id,
+        Err(error) => return json!({"error": error}),
+    };
+    match wait(&request_id, budget).await {
+        Some(result) => result,
+        None => {
+            cancel(&request_id).await;
+            json!({"error": "timeout", "timed_out": true})
+        }
+    }
+}
+
+/// The launcher's call `name` with `args`: true when it was its spotlight answer, which then
+/// went to the request waiting on it (an id nobody waits on any more is dropped).
+pub async fn spotlight_answer(api: &Api, name: &str, args: &Value) -> bool {
+    if name != SPOTLIGHT_CLOSED {
+        return false;
+    }
+    let request_id = args.get(0).map(pystr).unwrap_or_default();
+    let result = args.get(1).cloned().unwrap_or_else(|| json!({}));
+    let _ = respond(api, request_id.trim(), &result, "").await;
+    true
+}
+
 /// Tests: forget every request and read the kept questions again on the next call.
 pub async fn reset() {
     *BROKER.lock().await = Broker::default();
@@ -601,6 +657,56 @@ mod tests {
         let out = wait(&rid, Duration::from_secs(1)).await.unwrap();
         assert_eq!((out["ok"].clone(), out["cancelled"].clone()), (json!(false), json!(true)));
         assert!(pending_question(&api, "cancel-me").await.unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn test_api() -> (crate::api::Api, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ducky-spot-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        (crate::api::Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), std::collections::HashMap::new()), dir)
+    }
+
+    fn sent() -> Vec<Value> {
+        crate::tools_window::spotlight::launcher::SENT.with(|s| s.borrow_mut().drain(..).collect())
+    }
+
+    #[tokio::test]
+    async fn a_spotlight_goes_to_the_launcher_and_its_answer_ends_the_wait() {
+        let (api, dir) = test_api();
+        let _ = sent();
+        let params = as_object(&json!({"hwnd": 5, "window": "Notepad", "steps": [{"hwnd": 5}], "wait": true}));
+        let leg = window_show(&api, &params, Duration::from_millis(20)).await;
+        if cfg!(windows) {
+            // Nobody answered within the leg: the caller asks again with this id.
+            assert_eq!(leg["pending"], true);
+            let rid = leg["request_id"].as_str().unwrap().to_string();
+            let events = sent();
+            assert_eq!(events.len(), 1);
+            assert_eq!((events[0]["id"].as_str(), events[0]["window"].as_str()), (Some(rid.as_str()), Some("Notepad")));
+            assert!(!spotlight_answer(&api, "__dialog_result", &json!([rid, {}])).await, "another call is not the spotlight's");
+            let closed = json!({"ok": true, "shown": true, "hwnd": 5, "window": "Notepad", "step": 1, "steps": 1, "reason": "done"});
+            assert!(spotlight_answer(&api, SPOTLIGHT_CLOSED, &json!([rid, closed])).await);
+            assert_eq!(wait(&rid, Duration::from_secs(1)).await, Some(closed));
+            // A late second answer finds nobody and changes nothing.
+            assert!(spotlight_answer(&api, SPOTLIGHT_CLOSED, &json!([rid, {"shown": false}])).await);
+        } else {
+            assert_eq!(leg, json!({"result": {"ok": false, "error": crate::tools_window::spotlight::WINDOWS_ONLY}}));
+            assert!(sent().is_empty(), "no launcher event where nothing draws it");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_spotlight_nobody_answers_times_out_as_panel_rpc_does() {
+        let (api, dir) = test_api();
+        let params = as_object(&json!({"steps": [{"hwnd": 5}]}));
+        let out = window_show_until(&api, &params, Duration::from_millis(20)).await;
+        if cfg!(windows) {
+            assert_eq!(out, json!({"error": "timeout", "timed_out": true}));
+        } else {
+            assert_eq!(out["error"], crate::tools_window::spotlight::WINDOWS_ONLY);
+        }
+        let _ = sent();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

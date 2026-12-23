@@ -5,8 +5,8 @@
 //! One call goes to Python ([`runs_here`]):
 //! - `ducky_ui_show` with a `box` (a desktop spotlight on another program's window), until
 //!   [`set_window_prepare`] is given `tools_window::spotlight::prepare_window_show`.
-//!   Hand-off: `tools/mod.rs` `table()` makes that call once lib.rs declares `tools_window`.
-//!   The overlay itself is drawn by the window process (Ducky-Backend's `/__panel_rpc` relays `window_show` to it).
+//!   The launcher draws that overlay: the request waits in the broker
+//!   ([`ui_rpc::window_show_until`]) for the launcher's answer.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -356,48 +356,15 @@ fn finish_show(out: Value, count: usize) -> Value {
     Value::Object(out)
 }
 
-/// One leg's answer. Err(true): the socket timed out (the app may have taken it);
-/// Err(false): nobody there.
-async fn rpc_answer(sent: reqwest::RequestBuilder) -> Result<Value, bool> {
-    let reply = sent.send().await.map_err(|e| e.is_timeout())?;
-    let raw = reply.text().await.map_err(|e| e.is_timeout())?;
-    if raw.is_empty() { Ok(json!({})) } else { serde_json::from_str(&raw).map_err(|_| false) }
-}
-
-/// `panel_rpc` to the window process, as Python's `backend/panel/rpc.py` asks it: `POST`
-/// `/__panel_rpc` on the listener port (the launcher keeps `window_show` on Python's
-/// broker), then `GET ?id=` while it answers `{pending}`, within `budget`.
-async fn window_rpc(params: Value, budget: Duration) -> Value {
-    let port = crate::workflows::nodes::files::page_port(&crate::app_data_dir()) + 1;
-    let url = format!("http://127.0.0.1:{port}/__panel_rpc");
-    let deadline = Instant::now() + budget.max(Duration::from_secs(1));
-    let round = |left: Duration| (left + Duration::from_secs(2)).min(Duration::from_secs(45));
-    let client = reqwest::Client::new();
-    let body = json!({"method": "window_show", "params": params}).to_string();
-    let first = crate::send_secret(client.post(&url)).header("Content-Type", "application/json").body(body).timeout(round(budget));
-    let mut resp = match rpc_answer(first).await {
-        Ok(resp) => resp,
-        Err(true) => return json!({"error": "panel not open", "timed_out": true}),
-        Err(false) => return json!({"error": "panel not open"}),
-    };
-    while truthy(&resp["pending"]) {
-        let rid = arg_str(&resp, "request_id");
-        let left = deadline.saturating_duration_since(Instant::now());
-        if rid.is_empty() || left.is_zero() {
-            return json!({"error": "timeout", "timed_out": true});
-        }
-        let id: String = rid.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { char::from(b).to_string() } else { format!("%{b:02X}") }).collect();
-        resp = match rpc_answer(crate::send_secret(client.get(format!("{url}?id={id}"))).timeout(round(left))).await {
-            Ok(resp) => resp,
-            Err(true) => json!({"pending": true, "request_id": rid}),
-            Err(false) => return json!({"error": "panel not open"}),
-        };
-    }
-    if resp["result"].is_object() { resp["result"].clone() } else { resp }
-}
-
 /// `_show_on_window`: every step carries a fraction `box`.
 async fn show_on_window(plan: Vec<Value>, window: &str, wait: bool, conv_id: &str, prepare: Prepare) -> Value {
+    match app() {
+        Ok(api) => show_on_window_with(api, plan, window, wait, conv_id, prepare).await,
+        Err(out) => finish_show(out, plan.len()),
+    }
+}
+
+async fn show_on_window_with(api: &Api, plan: Vec<Value>, window: &str, wait: bool, conv_id: &str, prepare: Prepare) -> Value {
     let count = plan.len();
     let spec = Some(window.trim()).filter(|s| !s.is_empty()).unwrap_or("uefn").to_string();
     let conv_id = conv_id.to_string();
@@ -407,7 +374,7 @@ async fn show_on_window(plan: Vec<Value>, window: &str, wait: bool, conv_id: &st
     }
     let mut rpc = prepared["rpc"].as_object().cloned().unwrap_or_default();
     rpc.insert("wait".into(), wait.into());
-    let out = window_rpc(Value::Object(rpc), if wait { SHOW_CLOSE } else { BUDGET }).await;
+    let out = ui_rpc::window_show_until(api, &rpc, if wait { SHOW_CLOSE } else { BUDGET }).await;
     let Value::Object(out) = out else { return finish_show(json!({"error": "spotlight failed"}), count) };
     if out.get("error").is_some_and(truthy) {
         return finish_show(Value::Object(out), count);
@@ -478,6 +445,29 @@ async fn ducky_ui_show(args: Value, who: Value) -> Value {
         Some(picture) => json!({"content": [body["content"][0], picture], "isError": false}),
         None => body,
     }
+}
+
+/// `window_spotlight_replay` (`panel_api_window.py`): the chat card's Show again plays a
+/// window Show me once more and does not wait for its Close.
+pub async fn window_spotlight_replay(_api: std::sync::Arc<Api>, args: Map<String, Value>) -> Result<Value, String> {
+    Ok(show(&replay_args(&args), "", PREPARE.get().copied()).await)
+}
+
+/// The card's saved call as `show` reads it: `steps` and `box` only when they have the right
+/// shape, `click` only when it is `true`, never a wait.
+fn replay_args(raw: &Map<String, Value>) -> Value {
+    let text = |key: &str| raw.get(key).filter(|v| truthy(v)).map(crate::store::pyjson::pystr).unwrap_or_default();
+    let mut args = json!({
+        "target": text("target"), "title": text("title"), "body": text("body"), "window": text("window"),
+        "click": raw.get("click") == Some(&Value::Bool(true)), "wait": false,
+    });
+    if let Some(steps) = raw.get("steps").filter(|s| s.is_array()) {
+        args["steps"] = steps.clone();
+    }
+    if let Some(found) = raw.get("box").filter(|b| b.is_object()) {
+        args["box"] = found.clone();
+    }
+    args
 }
 
 async fn ducky_walkthrough_run(args: Value) -> Value {
@@ -564,7 +554,7 @@ mod tests {
     /// other way would get the guard's 401 once it is on.
     #[test]
     fn backend_calls_to_its_own_ports_carry_the_secret() {
-        for (name, source, calls) in [("tools/panel/ui.rs", include_str!("ui.rs"), 3), ("port_window/shell.rs", include_str!("../../port_window/shell.rs"), 1)] {
+        for (name, source, calls) in [("tools/panel/ui.rs", include_str!("ui.rs"), 1), ("port_window/shell.rs", include_str!("../../port_window/shell.rs"), 1)] {
             let code: String = source.split("#[cfg(test)]").next().unwrap_or_default().to_string();
             let wrapped = code.matches("crate::send_secret(").count();
             let built = code.matches(".post(").count() + code.matches(".get(format!(").count();
@@ -630,6 +620,60 @@ mod tests {
         assert_eq!(super::show(&mixed, "", Some(refused as super::Prepare)).await, json!({"error": "a Show me is either inside the app or on a window, not both"}));
         let boxed = json!({"box": {"x": 0, "y": 0, "w": 1, "h": 1}, "title": "t", "window": "nope"});
         assert_eq!(super::show(&boxed, "", Some(refused as super::Prepare)).await, json!({"error": "no window matching 'nope'", "shown": false, "reason": "no window matching 'nope'"}));
+    }
+
+    fn notepad(_: &[serde_json::Value], _: &str, _: &str) -> serde_json::Value {
+        json!({"rpc": {"hwnd": 5, "window": "Notepad", "steps": [{"title": "Save", "body": "", "click": false, "hwnd": 5, "anchor": {}}]},
+               "preview": {"path": "/x/spotlight.png", "capture_path": "/x/spotlight.png", "media_url": "u"}})
+    }
+
+    /// The tool hands the prepared steps to the launcher (never to its own port, which went in
+    /// a circle) and merges the launcher's answer with the capture.
+    #[tokio::test]
+    async fn a_window_show_is_drawn_by_the_launcher_and_answers_with_the_capture() {
+        use crate::panel_rest::ui_rpc;
+        use crate::tools_window::spotlight::launcher::SENT;
+        let dir = std::env::temp_dir().join(format!("ducky-show-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let api = crate::api::Api::new(std::sync::Arc::new(crate::store::http::Repos::new(dir.clone())), std::collections::HashMap::new());
+        SENT.with(|s| s.borrow_mut().clear());
+        let plan = vec![json!({"box": {"x": 0, "y": 0, "w": 0.5, "h": 0.5}, "title": "Save", "body": "", "window": "notepad"})];
+        let launcher = async {
+            for _ in 0..1000 {
+                let event = SENT.with(|s| s.borrow_mut().pop());
+                if let Some(event) = event {
+                    assert_eq!((event["hwnd"].clone(), event["wait"].clone(), event["steps"][0]["title"].clone()), (json!(5), json!(true), json!("Save")));
+                    let closed = json!({"ok": true, "shown": true, "hwnd": 5, "window": "Notepad", "step": 1, "steps": 1, "reason": "done"});
+                    assert!(ui_rpc::spotlight_answer(&api, ui_rpc::SPOTLIGHT_CLOSED, &json!([event["id"], closed])).await);
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            false
+        };
+        if cfg!(windows) {
+            let (out, answered) = tokio::join!(super::show_on_window_with(&api, plan, "", true, "", notepad), launcher);
+            assert!(answered, "the launcher got the spotlight");
+            assert_eq!(out, json!({"path": "/x/spotlight.png", "capture_path": "/x/spotlight.png", "media_url": "u",
+                                   "ok": true, "shown": true, "hwnd": 5, "window": "Notepad", "step": 1, "steps": 1, "reason": "done"}));
+        } else {
+            let out = super::show_on_window_with(&api, plan, "", true, "", notepad).await;
+            let note = crate::tools_window::spotlight::WINDOWS_ONLY;
+            assert_eq!(out, json!({"ok": false, "error": note, "shown": false, "reason": note}));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn show_again_plays_the_saved_call_without_waiting() {
+        let saved = json!({"target": "", "title": "Play", "body": 3, "window": "uefn", "click": "yes", "wait": true,
+                           "box": {"x": 0, "y": 0, "w": 0.1, "h": 0.1}, "steps": "nope"});
+        let args = super::replay_args(saved.as_object().unwrap());
+        assert_eq!(args, json!({"target": "", "title": "Play", "body": "3", "window": "uefn", "click": false, "wait": false,
+                                "box": {"x": 0, "y": 0, "w": 0.1, "h": 0.1}}));
+        let steps = json!({"steps": [{"box": {}, "title": "t"}], "click": true});
+        let args = super::replay_args(steps.as_object().unwrap());
+        assert_eq!((args["steps"].clone(), args["click"].clone(), args.get("box")), (json!([{"box": {}, "title": "t"}]), json!(true), None));
     }
 
     #[test]
