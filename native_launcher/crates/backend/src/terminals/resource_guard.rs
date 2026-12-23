@@ -328,9 +328,21 @@ mod sys {
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
         fn CloseHandle(handle: Handle) -> i32;
         fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
+        #[cfg(test)]
+        fn IsProcessInJob(process: Handle, job: Handle, result: *mut i32) -> i32;
+    }
+
+    #[cfg(test)]
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtResumeProcess(process: Handle) -> i32;
     }
 
     const LIMIT_PRIORITY_CLASS: u32 = 0x0020;
+    /// A program started with `CREATE_BREAKAWAY_FROM_JOB` (detached helpers, installers, release
+    /// scripts) may leave the job; without it Windows refuses that start ("Access is denied").
+    /// Never the silent form (0x1000): a program that doesn't ask stays under the cap.
+    const LIMIT_BREAKAWAY_OK: u32 = 0x0800;
     const LIMIT_JOB_MEMORY: u32 = 0x0200;
     const EXTENDED_LIMIT_INFORMATION: u32 = 9;
     pub const BELOW_NORMAL: u32 = 0x4000;
@@ -351,7 +363,11 @@ mod sys {
         pub fn new() -> Option<Job> {
             // SAFETY: a nameless job with default security; the handle is owned by the `Job`.
             let handle = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
-            (!handle.is_null()).then(|| Job { handle: handle as isize, change: Mutex::new(()) })
+            if handle.is_null() {
+                return None;
+            }
+            let job = Job { handle: handle as isize, change: Mutex::new(()) };
+            job.change(|_| ()).then_some(job)
         }
 
         fn limits(&self) -> Extended {
@@ -366,6 +382,7 @@ mod sys {
             let _one = self.change.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut info = self.limits();
             edit(&mut info);
+            info.basic.limit_flags |= LIMIT_BREAKAWAY_OK;
             // SAFETY: `info` is the struct the class names, its size passed with it.
             unsafe { SetInformationJobObject(self.handle as Handle, EXTENDED_LIMIT_INFORMATION, (&mut info as *mut Extended).cast(), std::mem::size_of::<Extended>() as u32) != 0 }
         }
@@ -416,6 +433,42 @@ mod sys {
                 CloseHandle(process);
                 joined
             }
+        }
+
+        #[cfg(test)]
+        pub fn breakaway_ok(&self) -> bool {
+            self.limits().basic.limit_flags & LIMIT_BREAKAWAY_OK != 0
+        }
+
+        /// Whether `pid` is in this job; `None` when it can't be asked.
+        #[cfg(test)]
+        pub fn holds(&self, pid: u32) -> Option<bool> {
+            // SAFETY: a handle opened here and closed here; `result` outlives the call.
+            unsafe {
+                let process = OpenProcess(0x1000, 0, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+                if process.is_null() {
+                    return None;
+                }
+                let mut result = 0;
+                let asked = IsProcessInJob(process, self.handle as Handle, &mut result) != 0;
+                CloseHandle(process);
+                asked.then_some(result != 0)
+            }
+        }
+    }
+
+    /// Let a process started suspended run.
+    #[cfg(test)]
+    pub fn resume(pid: u32) -> bool {
+        // SAFETY: a handle opened here and closed here.
+        unsafe {
+            let process = OpenProcess(0x0800, 0, pid); // PROCESS_SUSPEND_RESUME
+            if process.is_null() {
+                return false;
+            }
+            let resumed = NtResumeProcess(process) >= 0;
+            CloseHandle(process);
+            resumed
         }
     }
 
@@ -564,5 +617,60 @@ mod tests {
         let _ = child.wait();
         drop(guard);
         assert!(!live().iter().any(|live| live.shell_pid == i64::from(child.id())), "gone with its terminal");
+    }
+
+    /// Run inside the job: starts `ping` twice, with and without `CREATE_BREAKAWAY_FROM_JOB`,
+    /// and prints each child's pid (or `error <code>` when Windows refused the start).
+    #[cfg(windows)]
+    const SPAWN_TWO: &str = r#"Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class Spawn {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct SI { public int cb; public IntPtr reserved, desktop, title; public int x, y, xs, ys, xc, yc, fill, flags; public short show, reserved2; public IntPtr reserved3, input, output, error; }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PI { public IntPtr process, thread; public int pid, tid; }
+    [DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CreateProcessW(string app, string line, IntPtr pa, IntPtr ta, bool inherit, int flags, IntPtr env, string dir, ref SI si, out PI pi);
+    public static string Run(int flags) {
+        var si = new SI(); si.cb = Marshal.SizeOf(si); PI pi;
+        if (!CreateProcessW(null, "ping -n 30 127.0.0.1", IntPtr.Zero, IntPtr.Zero, false, flags | 0x08000000, IntPtr.Zero, null, ref si, out pi)) { return "error " + Marshal.GetLastWin32Error(); }
+        return pi.pid.ToString();
+    }
+}
+'@
+[Spawn]::Run(0x01000000)
+[Spawn]::Run(0)
+"#;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_program_that_asks_to_leave_an_agents_job_may_and_one_that_does_not_stays() {
+        use std::io::{BufRead, BufReader};
+        use std::os::windows::process::CommandExt;
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let job = sys::Job::new().expect("a job");
+        assert!(job.breakaway_ok(), "set when the job is made");
+        assert!(job.set_memory(512) && job.set_priority(sys::BELOW_NORMAL));
+        assert!(job.breakaway_ok(), "kept through a cap and a priority change");
+        // In the job before it runs a line, as an agent's shell is.
+        let mut shell = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", SPAWN_TWO])
+            .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("powershell");
+        assert!(job.adopt_pid(shell.id()) && sys::resume(shell.id()));
+        let lines: Vec<String> = BufReader::new(shell.stdout.take().unwrap()).lines().map_while(Result::ok).filter(|line| !line.trim().is_empty()).take(2).collect();
+        let pid = |line: &String| line.trim().parse::<u32>().unwrap_or_else(|_| panic!("{lines:?}"));
+        let (left, stayed) = (pid(&lines[0]), pid(&lines[1]));
+        assert_eq!(job.holds(left), Some(false), "it asked to leave the job, and did");
+        assert_eq!(job.holds(stayed), Some(true), "it did not ask: it stays under the cap");
+        for kid in [left, stayed] {
+            crate::proc::terminate(i64::from(kid), "PING.EXE");
+        }
+        let _ = shell.kill();
+        let _ = shell.wait();
     }
 }
