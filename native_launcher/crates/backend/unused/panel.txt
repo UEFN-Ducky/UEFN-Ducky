@@ -51,32 +51,32 @@ panel_chats/send.rs::probe_rewind | test
 panel_chats/send.rs::set_fake_provider | test: the parity test routes (lib.rs) and tests/video_attachments.rs
 panel_chats/steer.rs::replay | test
 panel_chats/visible.rs::shown | later: for hidden chats to get one status line a second through agent_host/batching.rs::Batcher; today every chat's events go to the window live (agent::turn::push), so nothing is missing, only unthrottled
-panel_misc/mod.rs::routes | ?
-panel_misc/pacer.rs::frame_json | ?
-panel_misc/pacer.rs::probe | ?
-panel_misc/pacer.rs::visible | ?
-panel_misc/uefn_watch.rs::probe | ?
-panel_misc/ws.rs::PROBES | ?
-panel_misc/ws.rs::probe | ?
-panel_misc/ws.rs::push_status | ?
-panel_rest/editor_tools.rs::probe | ?
-panel_rest/mailbox.rs::probe | ?
-panel_rest/mailbox.rs::waiting | ?
-panel_rest/mod.rs::routes | ?
-panel_rest/move_pc.rs::probe | ?
-panel_rest/os.rs::mark_crash_reload | ?
-panel_rest/os.rs::opened | ?
-panel_rest/os.rs::probe | ?
-panel_rest/panel.rs::probe | ?
-panel_rest/presence.rs::is_online | ?
-panel_rest/presence.rs::poke | ?
-panel_rest/remote.rs::probe | ?
-panel_rest/remote_trust.rs::reset | ?
-panel_rest/ui_rpc.rs::reset | ?
-panel_rest/ui_rpc.rs::wait_for_answers | ?
-port_automations/mod.rs::routes | ?
-port_models/mod.rs::FORWARDED | ?
-port_window/mod.rs::routes | ?
-port_window/tabs.rs::probe | ?
-port_window/tabs.rs::report | ?
-port_window/tabs.rs::report_at | ?
+panel_misc/mod.rs::routes | test
+panel_misc/pacer.rs::frame_json | test: only the pacer's parity probe prints frames
+panel_misc/pacer.rs::probe | test
+panel_misc/pacer.rs::visible | old: a getter nothing reads; the terminal bridge drives visibility through Pacer::set_visible (panel_misc/ws.rs::Bridge::set_visible); to be deleted
+panel_misc/uefn_watch.rs::probe | test
+panel_misc/ws.rs::PROBES | test
+panel_misc/ws.rs::probe | test
+panel_misc/ws.rs::push_status | old: the tab's status frames go through the pacer (Shared::send_frames) and output_loop sends the exit frame, which is what terminal/manager.py's push_status calls did; to be deleted
+panel_rest/editor_tools.rs::probe | test
+panel_rest/mailbox.rs::probe | test
+panel_rest/mailbox.rs::waiting | old: a getter with no Python twin and no reader; mailbox::start and mailbox::stop check the waiter themselves; to be deleted
+panel_rest/mod.rs::routes | test
+panel_rest/move_pc.rs::probe | test
+panel_rest/os.rs::mark_crash_reload | lost: after the window's page crashes, or reloads to free memory, the person's open tabs and chats don't come back (get_restore_tabs always answers []). Old callers: webview_recover.py::_mark_crash_reload and webview_memory.py (via panel_api.py::mark_crash_reload)
+panel_rest/os.rs::opened | test: what the tests saw opened
+panel_rest/os.rs::probe | test
+panel_rest/panel.rs::probe | test
+panel_rest/presence.rs::is_online | test: only its own test reads it; the site decides who is online (Python's remote_link/presence.py::is_online was tests-only too)
+panel_rest/presence.rs::poke | later: to beat at once when what the beat reports changes (remote access, island, UEFN); the beat still runs on its interval, and Python's PresenceBeat.poke had no caller either
+panel_rest/remote.rs::probe | test
+panel_rest/remote_trust.rs::reset | test: only the remote probe (panel_rest/remote.rs) clears it
+panel_rest/ui_rpc.rs::reset | test: only the panel probe (panel_rest/panel.rs) clears it
+panel_rest/ui_rpc.rs::wait_for_answers | old: mcp/gates.rs::wait_for_answers and agent/turn/questions.rs::wait_for_answers hold a tool until the person answers; to be deleted
+port_automations/mod.rs::routes | test
+port_models/mod.rs::FORWARDED | test: only its test checks the table; methods() lists the same names in its forwarded! macro
+port_window/mod.rs::routes | test
+port_window/tabs.rs::probe | test
+port_window/tabs.rs::report | lost: one tab per chat or file across the main window and its focus windows; no window's tabs reach the registry (panel_rest/os.rs::report_open_tabs keeps them for crash restore only), so a claim goes stale after 30 s and the same chat or file opens a second tab in another window. Old caller: panel_api_window.py::report_open_tabs (tab_registry.report_open_tabs)
+port_window/tabs.rs::report_at | lost: the window tab report (see report)
