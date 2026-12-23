@@ -67,6 +67,39 @@ fn round1(value: f64) -> f64 {
 
 /// `root` and everything it started (a reused parent pid never counts).
 pub fn tree(procs: &Table, root: i64) -> Vec<i64> {
+    walk(procs, root, |_| true)
+}
+
+/// The programs people work in that Ducky can open for them, by the start of their name in
+/// lower case, and the game and launcher UEFN opens.
+const THE_PERSONS: [&str; 13] = [
+    "unrealeditor",
+    "fortniteclient",
+    "fortnitelauncher",
+    "epicgameslauncher",
+    "afterfx",
+    "adobe premiere pro",
+    "adobe media encoder",
+    "photoshop",
+    "illustrator",
+    "blender",
+    "unity",
+    "godot",
+    "robloxstudio",
+];
+
+/// [`tree`] of a Ducky process, for what Ducky itself uses: a program the person works in is
+/// theirs, and what it started too, though Ducky opened it (Dec 2026: with UEFN opened from
+/// Ducky, Ducky "used 38.9 GB", nearly all of it UEFN's and Fortnite's).
+pub fn own_tree(procs: &Table, root: i64) -> Vec<i64> {
+    walk(procs, root, |proc| {
+        let name = proc.name.to_lowercase();
+        !THE_PERSONS.iter().any(|theirs| name.starts_with(theirs))
+    })
+}
+
+/// `root` and what it started, going only into the programs `ours` says yes to.
+fn walk(procs: &Table, root: i64, ours: impl Fn(&Proc) -> bool) -> Vec<i64> {
     let mut kids: HashMap<i64, Vec<i64>> = HashMap::new();
     for proc in procs.values().filter(|proc| proc.pid != proc.ppid) {
         kids.entry(proc.ppid).or_default().push(proc.pid);
@@ -79,7 +112,7 @@ pub fn tree(procs: &Table, root: i64) -> Vec<i64> {
         }
         out.push(pid);
         let started = procs[&pid].started;
-        stack.extend(kids.get(&pid).into_iter().flatten().filter(|kid| procs[kid].started >= started));
+        stack.extend(kids.get(&pid).into_iter().flatten().filter(|kid| procs[kid].started >= started && ours(&procs[kid])));
     }
     out
 }
@@ -590,6 +623,28 @@ mod tests {
         assert_eq!(tree(&procs, 10), [10, 11, 12]);
         assert_eq!(tree(&procs, 404), Vec::<i64>::new());
         assert!(orphan(&procs, 14) && orphan(&procs, 13) && !orphan(&procs, 11) && !orphan(&procs, 404));
+    }
+
+    #[test]
+    fn a_program_the_person_works_in_is_never_duckys_own() {
+        let named = |pid: i64, ppid: i64, name: &str| (pid, Proc { pid, ppid, name: name.into(), started: 100.0 + pid as f64, ..Proc::default() });
+        let procs: Table = [
+            named(10, 1, "UEFN-Ducky.exe"),
+            named(11, 10, "UEFN-Ducky.exe"),
+            named(12, 11, "UnrealEditorFortnite-Win64-Shipping.exe"),
+            named(13, 12, "FortniteClient-Win64-Shipping.exe"),
+            named(14, 12, "UnrealCEFSubProcess.exe"),
+            named(15, 11, "claude.exe"),
+            named(16, 15, "node.exe"),
+            named(17, 11, "blender.exe"),
+        ]
+        .into();
+        let sorted = |mut pids: Vec<i64>| {
+            pids.sort_unstable();
+            pids
+        };
+        assert_eq!(sorted(own_tree(&procs, 10)), [10, 11, 15, 16], "UEFN, its game and its helper, and Blender are the person's");
+        assert_eq!(sorted(tree(&procs, 10)), [10, 11, 12, 13, 14, 15, 16, 17], "stopping a tree still finds all of it");
     }
 
     #[test]

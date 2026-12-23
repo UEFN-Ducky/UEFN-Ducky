@@ -277,11 +277,12 @@ struct Told {
     own_workers: HashMap<i64, String>,
 }
 
-/// Everything Ducky holds (`ducky_footprint`): `me`'s process tree plus Ducky's other
-/// processes (shared tool servers), in parts (MB of private memory). Command lines are
-/// asked only for Python children (plugin workers).
+/// Everything Ducky holds (`ducky_footprint`): `me`'s own process tree (never UEFN or another
+/// program it opened for the person) plus Ducky's other processes (shared tool servers), in
+/// parts (MB of private memory). Command lines are asked only for Python children (plugin
+/// workers).
 fn footprint(procs: &Table, me: i64, told: &Told, cmdline: &dyn Fn(i64) -> Asked) -> Value {
-    let tree = proc::tree(procs, me);
+    let tree = proc::own_tree(procs, me);
     let mine: HashSet<i64> = tree.iter().copied().collect();
     let others = procs.values().filter(|proc| ducky_named(proc) && !mine.contains(&proc.pid)).map(|proc| proc.pid);
     let pids: Vec<i64> = tree.iter().copied().chain(others).collect();
@@ -655,7 +656,7 @@ fn process_parts(procs: &Table, cpu: &HashMap<i64, f64>, memory: (u64, u64), own
     });
     // name -> (count, memory_mb, cpu_percent), in the order the names came.
     let mut helpers: Vec<(String, i64, f64, f64)> = Vec::new();
-    for pid in proc::tree(procs, me_pid).into_iter().skip(1) {
+    for pid in proc::own_tree(procs, me_pid).into_iter().skip(1) {
         let proc = &procs[&pid];
         let (size, busy) = (mb(proc.rss as f64), used(pid));
         match helpers.iter_mut().find(|slot| slot.0 == proc.name) {
@@ -1313,6 +1314,24 @@ mod tests {
         let cmdline = |pid: i64| (if pid == 11 { args(&["UEFN-Ducky.exe", "--plugin-host"]) } else { args(&["x", "mcp"]) }, String::new());
         let host = plugin_host_part(&procs, 10, &cmdline, &established);
         assert_eq!(host, json!({"pids": [11], "threads": 600, "tcp": 2}));
+    }
+
+    #[test]
+    fn uefn_opened_from_ducky_is_in_its_own_section_and_not_in_duckys_total() {
+        let gb = 1024.0 * 1024.0 * 1024.0;
+        let mut procs = table_of(&json!([
+            {"pid": 10, "ppid": 1, "name": "UEFN-Ducky.exe"},
+            {"pid": 11, "ppid": 10, "name": "UEFN-Ducky.exe"},
+            {"pid": 12, "ppid": 11, "name": "UnrealEditorFortnite-Win64-Shipping.exe"},
+            {"pid": 13, "ppid": 12, "name": "FortniteClient-Win64-Shipping.exe"},
+            {"pid": 14, "ppid": 11, "name": "claude.exe"},
+        ]));
+        for (pid, size) in [(10, 0.25), (11, 0.5), (12, 24.0), (13, 12.0), (14, 0.25)] {
+            procs.get_mut(&pid).unwrap().private = (size * gb) as u64;
+        }
+        let total = footprint(&procs, 10, &Told { idle: true, ..Told::default() }, &|_| Asked::default());
+        assert_eq!((total["total_mb"].clone(), total["parts"]["agents"].clone()), (json!(1024.0), json!(256.0)), "{total}");
+        assert_eq!(total["big_idle_processes"].as_array().unwrap().len(), 1, "the backend, never UEFN: {total}");
     }
 
     #[test]

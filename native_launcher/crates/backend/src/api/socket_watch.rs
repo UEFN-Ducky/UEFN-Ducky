@@ -124,7 +124,7 @@ pub fn start(api: Arc<Api>) {
                 let me = i64::from(std::process::id());
                 // The launcher's tree is the whole of this Ducky; alone, this backend's own.
                 let root = procs.get(&me).map(|p| p.ppid).filter(|ppid| procs.contains_key(ppid)).unwrap_or(me);
-                let ours: Vec<i64> = crate::proc::tree(&procs, root);
+                let ours: Vec<i64> = crate::proc::own_tree(&procs, root);
                 let skip: HashSet<i64> = crate::sandbox::watchdog::watched_pids(&procs);
                 let names: HashMap<i64, String> = procs.iter().map(|(pid, p)| (*pid, p.name.clone())).collect();
                 // This backend starts the plugin host (plugins/sidecar.rs); the Python backend is

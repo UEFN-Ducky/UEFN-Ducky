@@ -181,7 +181,7 @@ pub fn page_error_line(raw: &str) -> String {
     let first = ROOTED.replace_all(&first, "$1");
     let words: Vec<&str> = first
         .split_whitespace()
-        .map(|word| if word.contains(['/', '\\']) { word.rsplit(|c| c == '/' || c == '\\').find(|part| !part.is_empty()).unwrap_or_default() } else { word })
+        .map(|word| if word.contains(['/', '\\']) { word.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or_default() } else { word })
         .filter(|word| !word.is_empty())
         .collect();
     head(&scrub_report(&words.join(" ")), 200).to_string()
@@ -855,7 +855,7 @@ pub(crate) fn window_of(procs: &crate::proc::Table, pid: i64) -> Option<i64> {
 }
 
 /// `process_census`: what else held memory at a beat. `agents_mb` / `agents_n`: every
-/// process Ducky started and theirs but WebView2; `top_other`: the biggest programs
+/// process of Ducky's own (`proc::own_tree`) but WebView2; `top_other`: the biggest programs
 /// outside Ducky, summed by name, `[name, MB]` (kept on this PC; only a report the
 /// person sends names them).
 pub fn census(procs: &crate::proc::Table, root: i64, mine: &[i64], launcher: Option<i64>) -> Fields {
@@ -903,7 +903,7 @@ pub fn memory_sample(agents: Option<usize>) -> Fields {
         beat.insert("threads".into(), json!(own.threads));
         beat.insert("handles".into(), json!(own.handles));
         let launcher = window_of(&procs, me);
-        let mine = crate::proc::tree(&procs, launcher.unwrap_or(me));
+        let mine = crate::proc::own_tree(&procs, launcher.unwrap_or(me));
         let webview: u64 = mine.iter().filter_map(|pid| procs.get(pid)).filter(|p| is_webview(&p.name)).map(|p| p.private).sum();
         beat.insert("webview_gb".into(), json!(round(webview as f64 / GB, 2)));
         beat.insert("webview_mb".into(), json!(round(webview as f64 / MB, 1)));
@@ -1013,7 +1013,7 @@ pub fn check(what: &str, given: &Value) -> Value {
         "census" => {
             let procs = crate::api::health::table_of(&given["procs"]);
             let root = crate::store::pyjson::int(&given["root"]);
-            let mine = crate::proc::tree(&procs, root);
+            let mine = crate::proc::own_tree(&procs, root);
             Value::Object(census(&procs, root, &mine, given["launcher"].as_i64()))
         }
         _ => build_report(previous, native, restarted, &dumps, given["ended"].as_f64()).unwrap_or(Value::Null),

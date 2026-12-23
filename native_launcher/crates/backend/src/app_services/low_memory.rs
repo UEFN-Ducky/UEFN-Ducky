@@ -167,13 +167,13 @@ fn program_name(name: &str) -> String {
     bare.to_string()
 }
 
-/// The `n` programs holding the most private memory, `(name, GB)`. Ducky and everything it
-/// started (the window, agent CLIs, the bridge) are one [`DUCKY_LABEL`] row; other programs
-/// are summed by name.
+/// The `n` programs holding the most private memory, `(name, GB)`. Ducky and what runs for it
+/// (the window, agent CLIs, the bridge) are one [`DUCKY_LABEL`] row; other programs are summed
+/// by name, UEFN too when it was opened from Ducky.
 pub fn biggest(procs: &Table, me: i64, n: usize) -> Vec<(String, f64)> {
     // The window, not the backend: its WebView2 is the backend's sibling.
     let root = window_of(procs, me).unwrap_or(me);
-    let mine: HashSet<i64> = crate::proc::tree(procs, root).into_iter().collect();
+    let mine: HashSet<i64> = crate::proc::own_tree(procs, root).into_iter().collect();
     let mut order: Vec<(String, u64)> = Vec::new();
     let mut at: HashMap<String, usize> = HashMap::new();
     let mut add = |name: String, size: u64| match at.get(&name) {
@@ -316,7 +316,7 @@ pub fn gpu_info(raw: &GpuRaw, procs: &Table, me: i64, top: usize) -> Option<Valu
         return None;
     }
     let mine: HashSet<i64> =
-        if raw.per_pid.is_empty() { HashSet::new() } else { crate::proc::tree(procs, window_of(procs, me).unwrap_or(me)).into_iter().collect() };
+        if raw.per_pid.is_empty() { HashSet::new() } else { crate::proc::own_tree(procs, window_of(procs, me).unwrap_or(me)).into_iter().collect() };
     let ducky: u64 = raw.per_pid.iter().filter(|(pid, _)| mine.contains(pid)).map(|(_, size)| size).sum();
     let mut order: Vec<(String, u64)> = Vec::new();
     for (pid, size) in &raw.per_pid {
@@ -342,11 +342,6 @@ pub fn gpu_info(raw: &GpuRaw, procs: &Table, me: i64, top: usize) -> Option<Valu
 /// How full the card is (0..1) in a [`gpu_info`] answer.
 pub fn gpu_share(info: &Value) -> Option<f64> {
     info.get("share").and_then(Value::as_f64)
-}
-
-/// True when the card is [`GPU_FULL_SHARE`] full.
-pub fn gpu_full(info: Option<&Value>) -> bool {
-    info.and_then(gpu_share).is_some_and(|share| share >= GPU_FULL_SHARE)
 }
 
 /// (title, body), the body under 160 characters: "UEFN 7.1 of 8 GB dedicated (Ducky 0.1 GB).
@@ -792,6 +787,17 @@ mod tests {
     }
 
     #[test]
+    fn uefn_opened_from_ducky_is_named_itself_not_ducky() {
+        let mut procs = pc_table();
+        procs.get_mut(&20).unwrap().ppid = ME;
+        assert!(crate::proc::tree(&procs, ME).contains(&20), "Ducky started it");
+        assert_eq!(names(&biggest(&procs, ME, 3)), NAMES);
+        // Its graphics memory too.
+        let raw = GpuRaw { name: "GPU".into(), dedicated: (8.0 * GB) as u64, budget: (7.0 * GB) as u64, used: None, per_pid: vec![(20, (6.0 * GB) as u64), (9001, GB as u64)] };
+        assert_eq!(gpu_info(&raw, &procs, ME, 3).unwrap()["ducky_gb"], json!(1.0));
+    }
+
+    #[test]
     fn the_window_and_backend_under_one_name_still_count_the_webview2() {
         // Since 1.2.54x the window and its backend are both `UEFN-Ducky.exe`.
         let mut procs = pc_table();
@@ -998,7 +1004,7 @@ mod tests {
         // 9002 is Ducky's own WebView2; 9001 belongs to another app and never counts as Ducky.
         assert_eq!(info["ducky_gb"].as_f64(), Some(0.1));
         assert_eq!(info["top"], json!([{"name": "UnrealEditorFortnite", "gb": 7.1}, {"name": "msedgewebview2", "gb": 0.3}]));
-        assert!(gpu_full(Some(&info)));
+        assert!(gpu_share(&info).unwrap() >= GPU_FULL_SHARE);
     }
 
     #[test]
@@ -1008,7 +1014,6 @@ mod tests {
         assert_eq!(gpu_info(&raw, &gpu_table(), ME, 3).and_then(|info| info["used_gb"].as_f64()), Some(7.4), "summed from the programs");
         raw.per_pid.clear();
         assert_eq!(gpu_info(&raw, &gpu_table(), ME, 3), None);
-        assert!(!gpu_full(None));
         let mut spell = GpuSpell::default();
         assert!(!spell.check(0.0, None));
     }
@@ -1016,7 +1021,7 @@ mod tests {
     #[test]
     fn a_card_with_room_gives_nothing() {
         let info = info(3.0);
-        assert!(!gpu_full(Some(&info)));
+        assert!(gpu_share(&info).unwrap() < GPU_FULL_SHARE);
         assert!(!GpuSpell::default().check(0.0, gpu_share(&info)));
     }
 
