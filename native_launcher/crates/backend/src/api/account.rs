@@ -20,8 +20,9 @@ pub mod tools;
 pub mod vault;
 
 use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -79,6 +80,12 @@ pub(super) async fn save_login(api: &Api, mut login: Value) -> Result<(), String
         if let Some(api) = api.handle().filter(|_| !quiet) {
             settle_later(api);
         }
+        if new_device_key(&before, &login) {
+            caps_gate().signed_in();
+            if let Some(api) = api.handle() {
+                send_tool_list(api);
+            }
+        }
     }
     if was != now {
         // The launcher first: the windows open the new account's Browser pages on the next line.
@@ -127,6 +134,99 @@ async fn fetch_data_key(api: &Api, who: &account::Account) -> Result<(), String>
         sealed_file::write_whole(&copy, dumps(&json!({"account": id, "wrapped": BASE64.encode(wrapped)})).as_bytes())
     });
     kept.await.map_err(|stopped| stopped.to_string())?.map_err(failed)
+}
+
+/// A sign-in, or a new device key for this PC: the account's site has no tool list from it.
+fn new_device_key(before: &Value, login: &Value) -> bool {
+    truthy(&login["device_key"]) && before["device_key"] != login["device_key"]
+}
+
+static CAPS_GATE: Mutex<crate::mcp::catalog::CapsGate> = Mutex::new(crate::mcp::catalog::CapsGate::new());
+
+/// When the site last got this PC's tool list.
+fn caps_gate() -> std::sync::MutexGuard<'static, crate::mcp::catalog::CapsGate> {
+    CAPS_GATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A send runs now; another change during it is sent by the same task after.
+static CAPS_BUSY: AtomicBool = AtomicBool::new(false);
+static CAPS_AGAIN: AtomicBool = AtomicBool::new(false);
+
+/// `publish_agent_catalog`: this PC's tool list to the account's site, whose per-tool
+/// switches for agents are made from it. After a sign-in and when the plugin host's
+/// plugins change; only while signed in, only a changed list, a minute apart at most
+/// ([`crate::mcp::catalog::CapsGate`]). Off the caller, and a site that is away changes
+/// nothing here. Isolated tests opt in with `DUCKY_TESTS_ACCOUNT_SETTLE`: it calls the site.
+pub fn send_tool_list(api: Arc<Api>) {
+    if std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some() && std::env::var_os("DUCKY_TESTS_ACCOUNT_SETTLE").is_none() {
+        return;
+    }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+    CAPS_AGAIN.store(true, SeqCst);
+    if CAPS_BUSY.swap(true, SeqCst) {
+        return;
+    }
+    runtime.spawn(async move {
+        loop {
+            while CAPS_AGAIN.swap(false, SeqCst) {
+                send_tool_list_now(&api).await;
+            }
+            CAPS_BUSY.store(false, SeqCst);
+            // A change that came between the last pass and the flag going down.
+            if !CAPS_AGAIN.load(SeqCst) || CAPS_BUSY.swap(true, SeqCst) {
+                return;
+            }
+        }
+    });
+}
+
+async fn send_tool_list_now(api: &Arc<Api>) {
+    use crate::mcp::catalog::CapsSend;
+    loop {
+        let Ok(login) = stored(api).await else { return };
+        let signed_in = truthy(&login["device_key"]);
+        if !signed_in {
+            return;
+        }
+        let caps = local_tool_list(api).await;
+        let decision = caps_gate().decide(signed_in, &caps, Instant::now());
+        let print = match decision {
+            CapsSend::Skip => return,
+            CapsSend::After(wait) => {
+                tokio::time::sleep(wait).await;
+                continue; // the list, and who is signed in, may differ by then
+            }
+            CapsSend::Now(print) => print,
+        };
+        let call = Collect { plugin: "uefn-ducky", event: "agent-caps-catalog", unavailable_code: "auth_unavailable", error_code: "agent_caps_failed", allow_anonymous: false, timeout: Duration::from_secs(20), retries: 0 };
+        let sent = collect(api, call, &json!({"catalog": caps, "appVersion": super::site::app_version()})).await;
+        caps_gate().tried(print, sent.is_ok(), Instant::now());
+        return;
+    }
+}
+
+/// `build_caps_catalog` over what this process already has: the app's own tools, and the
+/// plugin host's only while it runs (a host is never started for this). Nested MCP servers
+/// are left out: listing them calls each one, and Epic's UEFN server can be one of them.
+async fn local_tool_list(api: &Arc<Api>) -> Value {
+    let mut tools = crate::tools::offered();
+    let listed = crate::api::plugin_store::list_uefn_plugins(Arc::clone(api), Fields::new()).await.ok();
+    let mut desktop = crate::port_mcp::Desktop { installed: listed.and_then(|v| v["plugins"].as_array().cloned()).unwrap_or_default(), ..Default::default() };
+    if let Some(pool) = crate::plugins::pool().filter(|_| crate::plugins::host_running()) {
+        let contrib = crate::plugins::panel_methods::contributions().await;
+        desktop.ready = contrib["ok"] == true;
+        desktop.agent_tools = contrib["agent_tools"].as_object().cloned().unwrap_or_default();
+        for row in pool.list_tools().await {
+            if let (Some(pid), Some(name)) = (row["plugin"].as_str().filter(|p| !p.is_empty()), row["name"].as_str()) {
+                desktop.registered.entry(pid.to_string()).or_default().insert(name.to_string());
+            }
+            tools.push(row);
+        }
+    }
+    let installed = desktop.tool_group_rows();
+    let mut groups = desktop.agent_tool_rows(&api.repos.data_dir().join("uefn_plugins"));
+    groups.extend(installed.iter().cloned());
+    crate::mcp::catalog::caps_catalog(&crate::mcp::catalog::caps_full(&tools, groups), &installed)
 }
 
 /// One sealing pass for the account signed in now (`account_rows.seal_pending`).
@@ -532,6 +632,17 @@ mod tests {
         let (told, sites) = (change.find("tell_launcher(&account::account_id_for(&now))").unwrap(), change.find("browser_sites::account_changed(api.handle())").unwrap());
         assert!(told < sites, "the account first, then its sites");
         assert!(body("pub fn settle_at_start(").contains("browser_sites::tell_launcher(&api).await"));
+    }
+
+    #[test]
+    fn a_sign_in_or_a_new_device_key_sends_the_tool_list() {
+        assert!(new_device_key(&json!({}), &json!({"device_key": "dky_v1_a"})));
+        assert!(new_device_key(&json!({"device_key": "dky_v1_a"}), &json!({"device_key": "dky_v1_b"})));
+        // The same key saved again (a refreshed name, new roles) sends nothing.
+        assert!(!new_device_key(&json!({"device_key": "dky_v1_a"}), &json!({"device_key": "dky_v1_a", "email": "e"})));
+        // Signed out, or a website session alone: the site's switches are not this PC's.
+        assert!(!new_device_key(&json!({"device_key": "dky_v1_a"}), &json!({})));
+        assert!(!new_device_key(&json!({}), &json!({"session_value": "s"})));
     }
 
     #[test]

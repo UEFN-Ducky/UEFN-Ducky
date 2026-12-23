@@ -74,6 +74,9 @@ pub async fn start(api: &Arc<Api>, cmd: sidecar::HostCommand, now: bool) {
                 crate::api::usage_events::turn_tool(&run_id, failed);
             }
             panel_methods::host_event(&event);  // before the window hears it and re-reads
+            if host_plugins_changed(&event) {
+                crate::api::account::send_tool_list(Arc::clone(&api));
+            }
             api.push.publish([event]);
         }
     });
@@ -99,6 +102,12 @@ fn host_tool_count(event: &Value) -> Option<(String, bool)> {
         }
         _ => None,
     }
+}
+
+/// A host's plugins were installed, removed, turned on or off, or loaded: the account's
+/// site may need this PC's new tool list.
+fn host_plugins_changed(event: &Value) -> bool {
+    event["type"] == "uefn_plugins_changed"
 }
 
 /// Stop the plugin hosts as the backend stops: their processes end with it.
@@ -761,6 +770,14 @@ mod tests {
         let close = &close[..close.find("\n}\n").expect("end of close")];
         let (flush, stop) = (close.find("flush_team_sync(pool).await").expect("flush"), close.find("stop();").expect("stop"));
         assert!(flush < stop, "the flush comes first: {close}");
+    }
+
+    #[test]
+    fn a_plugin_change_from_a_host_sends_the_tool_list() {
+        assert!(host_plugins_changed(&json!({"type": "uefn_plugins_changed", "plugin_id": "voxy"})));
+        for other in [json!({"type": "tool", "run_id": "r"}), json!({"type": "agent_stopped"}), json!({})] {
+            assert!(!host_plugins_changed(&other), "{other}");
+        }
     }
 
     #[test]

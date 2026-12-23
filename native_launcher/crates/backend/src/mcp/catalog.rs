@@ -310,6 +310,86 @@ pub fn caps_catalog(full: &Value, installed: &[Value]) -> Value {
     json!({"categories": slim})
 }
 
+/// [`caps_catalog`]'s `full` from tools already in hand (rows with `name`, `description`,
+/// `inputSchema`), grouped as the Settings tab groups them; `groups` name each desktop
+/// plugin's tools.
+pub fn caps_full(tools: &[Value], groups: Vec<Value>) -> Value {
+    let mut by_name = Map::new();
+    let mut matches = Vec::new();
+    for tool in tools.iter().filter(|t| t.is_object()) {
+        let name = pystr(&tool["name"]);
+        if name.trim().is_empty() || by_name.contains_key(&name) {
+            continue;
+        }
+        matches.push(json!({"name": name}));
+        by_name.insert(name, tool.clone());
+    }
+    catalog_from_tools(&json!({"matches": matches}), &by_name, &Plugins { groups, ..Default::default() })
+}
+
+/// The site keeps one copy of each PC's tool list for its per-tool switches: it gets a new
+/// one only when the list changed, and never twice within this.
+pub const CAPS_GAP: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What the account site last got: the list's fingerprint (none after a sign-in, so the
+/// new account gets it) and when it was tried.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CapsGate {
+    print: Option<u64>,
+    at: Option<std::time::Instant>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum CapsSend {
+    Skip,
+    /// Send it, and call [`CapsGate::tried`] with this fingerprint.
+    Now(u64),
+    /// It changed, but the last try was under [`CAPS_GAP`] ago.
+    After(std::time::Duration),
+}
+
+impl CapsGate {
+    /// Nothing sent yet (a `static`'s start).
+    pub const fn new() -> CapsGate {
+        CapsGate { print: None, at: None }
+    }
+
+    /// A new sign-in: its account has none of this PC's list yet.
+    pub fn signed_in(&mut self) {
+        self.print = None;
+    }
+
+    pub fn decide(&self, signed_in: bool, caps: &Value, now: std::time::Instant) -> CapsSend {
+        if !signed_in || caps["categories"].as_array().is_none_or(Vec::is_empty) {
+            return CapsSend::Skip;
+        }
+        let print = caps_print(caps);
+        if self.print == Some(print) {
+            return CapsSend::Skip;
+        }
+        match self.at.map(|at| (at + CAPS_GAP).saturating_duration_since(now)) {
+            Some(wait) if !wait.is_zero() => CapsSend::After(wait),
+            _ => CapsSend::Now(print),
+        }
+    }
+
+    /// A try at `now`. A site that refused or was away keeps the old fingerprint: the next
+    /// change sends again, a minute on at the earliest.
+    pub fn tried(&mut self, print: u64, delivered: bool, now: std::time::Instant) {
+        if delivered {
+            self.print = Some(print);
+        }
+        self.at = Some(now);
+    }
+}
+
+fn caps_print(caps: &Value) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    caps.to_string().hash(&mut hasher);
+    hasher.finish()
+}
+
 // ---- sandbox agent tools: the agreed shape -------------------------------------------------
 //
 // The tools the sandbox steps add (S3.9, S8.25-26, S8.46-47, S8.52), agreed before they are
@@ -990,5 +1070,79 @@ mod tests {
         let out = diagnostics_report(Some(Observed { complete: true, ..Observed::default() }), "nope", "agent");
         assert_eq!(out["servers"][0]["status"], "missing");
         assert_eq!(diagnostics_report(None, "nope", "agent")["servers"][0]["status"], "unknown");
+    }
+
+    fn tool(name: &str) -> Value {
+        json!({"name": name, "description": format!("{name} does a thing"), "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}}})
+    }
+
+    fn voxy(enabled: bool) -> Value {
+        json!({"id": "voxy", "label": "Voxy", "enabled": enabled, "path": "/plugins/voxy", "tool_names": ["voxy_make"]})
+    }
+
+    fn caps_with(plugin: Option<Value>) -> Value {
+        let mut tools = vec![tool("workspace_read_file"), tool("web_search")];
+        let groups: Vec<Value> = plugin.into_iter().collect();
+        // Only a plugin that is on has its tools in the live list; the merge adds the rest.
+        if groups.iter().any(|g| g["enabled"] == true) {
+            tools.push(tool("voxy_make"));
+        }
+        caps_catalog(&caps_full(&tools, groups.clone()), &groups)
+    }
+
+    fn names(caps: &Value) -> Vec<String> {
+        caps["categories"].as_array().into_iter().flatten().flat_map(|c| c["tools"].as_array().cloned().unwrap_or_default()).map(|t| pystr(&t["name"])).collect()
+    }
+
+    #[test]
+    fn the_sites_tool_list_has_names_and_descriptions_only() {
+        let caps = caps_with(Some(voxy(true)));
+        let mut listed = names(&caps);
+        listed.sort();
+        assert_eq!(listed, ["voxy_make", "web_search", "workspace_read_file"]);
+        let text = caps.to_string();
+        // No schema, no plugin folder, no switch state leaves the PC.
+        for kept_here in ["inputSchema", "/plugins/voxy", "\"enabled\"", "\"path\""] {
+            assert!(!text.contains(kept_here), "{kept_here} in {text}");
+        }
+        let one = &caps["categories"][0]["tools"][0];
+        assert_eq!(one.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()), Some(vec!["name".to_string(), "description".to_string(), "destructive".to_string()]));
+        // A plugin turned off still lists its tools, so the site can switch them ahead.
+        assert!(names(&caps_with(Some(voxy(false)))).contains(&"voxy_make".to_string()));
+    }
+
+    #[test]
+    fn a_sign_in_sends_the_list_once_and_the_same_list_never_twice() {
+        let start = std::time::Instant::now();
+        let caps = caps_with(None);
+        let mut gate = CapsGate::default();
+        gate.signed_in();
+        let CapsSend::Now(print) = gate.decide(true, &caps, start) else { panic!("a sign-in sends the list") };
+        gate.tried(print, true, start);
+        assert_eq!(gate.decide(true, &caps, start), CapsSend::Skip);
+        assert_eq!(gate.decide(true, &caps, start + CAPS_GAP * 10), CapsSend::Skip);
+        // Signed out, or nothing to send: nothing goes.
+        assert_eq!(CapsGate::default().decide(false, &caps, start), CapsSend::Skip);
+        assert_eq!(CapsGate::default().decide(true, &json!({"categories": []}), start), CapsSend::Skip);
+        // Another sign-in on this PC: its account gets the same list too.
+        gate.signed_in();
+        assert!(matches!(gate.decide(true, &caps, start + CAPS_GAP), CapsSend::Now(_)));
+    }
+
+    #[test]
+    fn a_plugin_turned_on_sends_the_new_list_a_minute_apart_at_most() {
+        let start = std::time::Instant::now();
+        let mut gate = CapsGate::default();
+        let before = caps_with(None);
+        let CapsSend::Now(print) = gate.decide(true, &before, start) else { panic!("first list") };
+        gate.tried(print, true, start);
+        let after = caps_with(Some(voxy(true)));
+        let soon = start + std::time::Duration::from_secs(20);
+        assert_eq!(gate.decide(true, &after, soon), CapsSend::After(std::time::Duration::from_secs(40)));
+        let CapsSend::Now(next) = gate.decide(true, &after, start + CAPS_GAP) else { panic!("the new list goes") };
+        assert_ne!(next, print);
+        // A site that is away keeps what it had: the list is tried again on the next pass.
+        gate.tried(next, false, start + CAPS_GAP);
+        assert!(matches!(gate.decide(true, &after, start + CAPS_GAP * 2), CapsSend::Now(_)));
     }
 }

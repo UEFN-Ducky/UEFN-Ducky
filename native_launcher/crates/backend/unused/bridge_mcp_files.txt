@@ -99,7 +99,6 @@ mcp/catalog.rs::Target | test: the sandbox tool contract; ownership is checked i
 mcp/catalog.rs::UNSCOPED_ARGS | test: the sandbox tool contract (no_unscoped_tool_or_argument_is_listed)
 mcp/catalog.rs::UNSCOPED_NAMES | test: the sandbox tool contract (no_unscoped_tool_or_argument_is_listed)
 mcp/catalog.rs::bound | test: the sandbox tool contract (answers_are_redacted_and_bounded)
-mcp/catalog.rs::caps_catalog | lost: the site's agent-tool switches no longer get this PC's tool list; nothing sends it at sign-in or when a plugin is turned on or off (only the parity test route reaches it)
 mcp/catalog.rs::gate | test: the sandbox permission matrix, as the contract tests hold it; the same rules run inside the tools (see Access)
 mcp/catalog.rs::given | test: the sandbox tool contract (see Access)
 mcp/catalog.rs::is_read_call | test: the sandbox tool contract; Ask and Plan are held by toolsets' blocks
