@@ -1119,20 +1119,16 @@ fn set_limits_answer(inv: Option<&Inventory>, args: &Fields, set: &dyn Fn(&str, 
 
 // ── service changes, Inspect and the budget ─────────────────────────────────────
 
-/// `sandbox_set_budget(patch)`: saves, then sizes boxes made from now on by the saved
-/// containers row (`vm::apply_containers_budget` otherwise runs only at start-up).
+/// `sandbox_set_budget(patch)`: saves; the save itself puts the saved rows and idle time to
+/// work (`settings::take_effect`), so boxes made from now on get the new size.
 async fn budget_answer(api: &Api, patch: &Value) -> Value {
-    use crate::sandbox::{settings, vm};
+    use crate::sandbox::settings;
     let out = match settings::set_budget(api, patch).await {
         Ok(out) => out,
         Err(error) => return refusal("unknown", error, None),
     };
     if let Some(error) = out.get("error").and_then(Value::as_str) {
         return refusal("invalid", error.to_string(), None);
-    }
-    match settings::load(api).await {
-        Ok(saved) => vm::apply_containers_budget(saved.containers),
-        Err(error) => return refusal("unknown", format!("Saved, but the box size was not updated: {error}"), None),
     }
     ok(out)
 }
@@ -6020,9 +6016,11 @@ mod tests {
     #[test]
     fn a_saved_budget_reaches_the_vm() {
         let body = body_of("budget_answer");
-        let saved = body.find("settings::set_budget(").expect("saves");
-        let applied = body.find("vm::apply_containers_budget(saved.containers)").expect("applies the saved containers row");
-        assert!(saved < applied, "applied before it was saved");
+        assert!(body.contains("settings::set_budget("), "saves");
+        assert!(!body.contains("apply_containers_budget"), "applied once, by the save, not a second time here");
+        let settings = include_str!("settings.rs");
+        let set = &settings[settings.find("pub async fn set_budget(").expect("set_budget")..];
+        assert!(set[..set.find("\n}\n").expect("end of fn")].contains("take_effect(&saved)"), "the save applies the saved containers row");
         assert!(body_of("builtin").contains("budget_answer("), "sandbox_set_budget goes through budget_answer");
     }
 

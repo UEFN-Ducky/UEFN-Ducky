@@ -80,19 +80,16 @@ sandbox/vm/engine.rs::holding_containers | old: stop_if_idle calls held_by itsel
 sandbox/vm/engine.rs::idle_report | test: only engine.rs's tests read it
 sandbox/vm/engine.rs::install_podman_fix | old: Linux runs Ducky's Lima VM, not the PC's Podman; a missing QEMU names kvm::install_qemu_fix
 sandbox/vm/engine.rs::lease | old: see contracts.rs::Lease
-sandbox/vm/engine.rs::set_idle_time | lost: Settings' idle time never reaches the engine (only idle::apply_setting calls it); already the step "Sandbox settings take effect"
 sandbox/vm/engine.rs::set_set_up_hook | old: the built-in set-up runs per OS (windows::ensure_ready, macos); nothing replaces it
 sandbox/vm/engine.rs::stop_now | lost: see idle.rs::at_shutdown
 sandbox/vm/exit.rs::kind | old: resource_control.rs names sandbox.cap_hit's kind itself
 sandbox/vm/exit.rs::logs_with_reason | later: for sandbox_stack_logs, to say first that a service ended on memory; stacks came in on Dec 18 2026 without it (image runs say it: run_image.rs MEMORY_CAP; watchdog stops: watchdog::sentence)
 sandbox/vm/exit.rs::mark_row | later: the stack rows' ended "memory", with exit.rs::logs_with_reason
 sandbox/vm/exit.rs::with_reason | old: run_image.rs answers MEMORY_CAP itself
-sandbox/vm/idle.rs::apply_setting | lost: Settings' idle stop minutes are never applied (the VM always stops after the default 10); already the step "Sandbox settings take effect"
 sandbox/vm/idle.rs::at_shutdown | lost: closing Ducky leaves its Linux VM running (2 GB on Windows) until the next start adopts it 60 s in; idle.rs's head promises "the app's shutdown stops it too", but nothing ever called it (no caller in the history)
 sandbox/vm/idle.rs::end_lease | old: see contracts.rs::Lease
 sandbox/vm/idle.rs::holds | old: nothing reads the count; Idle::due and Idle::next_look read the holds themselves
 sandbox/vm/idle.rs::lease | old: see contracts.rs::Lease
-sandbox/vm/idle.rs::set_after | lost: only idle::apply_setting reaches it; already the step "Sandbox settings take effect"
 sandbox/vm/image.rs::RECIPE | test: only image.rs's tests read box.Containerfile; recipe_for writes each OS's recipe
 sandbox/vm/image.rs::box_image | test: only tests ask for Debian's tag; box_image_for does the job
 sandbox/vm/kube_play.rs::TOOLS | old: mcp/catalog.rs's SandboxTool entries carry the names and descriptions
@@ -113,7 +110,6 @@ sandbox/vm/names.rs::SETUP_TIMEOUT | old: only names::setup_job uses it
 sandbox/vm/names.rs::qualify_images | lost: a compose stack or Kubernetes file can name another chat's built image (ducky-<chat>/<tag>) and run it: stack_check::check_compose and project_services::compose_payload never look at image:, while one-off runs refuse it (containers.rs -> names::qualify); never connected since stacks and kube files came in on Dec 18 2026
 sandbox/vm/names.rs::setup_job | old: Windows runs names::setup_script through its own Podman::sh; the Mac and Linux get the registries file from lima.yaml's provision
 sandbox/vm/networks.rs::allow_prompt | old: the person's click in the tab is the Allow (panel.rs network_answer)
-sandbox/vm/networks.rs::join_remembered | lost: a stack started after a join is not put on the chat's shared networks; already the step "Sandbox settings take effect"
 sandbox/vm/networks.rs::leave_all | lost: clearing a chat leaves its seats in the shared networks' ledger (networks.json), so other chats still list it on the network; teardown::chat never calls it
 sandbox/vm/networks.rs::status | old: network_view.rs shows each shared network with its members
 sandbox/vm/networks.rs::verified | lost: a stack may name as external any shared network the sandbox's own manifest remembers: vm/stacks.rs passes networks::remembered as joined, never verified (manifest AND ledger seat), so a copied manifest or a stale seat counts as membership

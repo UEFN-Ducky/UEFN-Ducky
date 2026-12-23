@@ -157,10 +157,15 @@ pub fn set_vm_memory(mb: u64) {
     watchdog::wake();
 }
 
-/// After `sandbox_set_budget` saved: read the settings again and hold what runs to them.
+/// After any save of a sandbox field (`sandbox_set_budget` or the settings tool): read the
+/// settings again, then the VM idle time and the box and cluster rows count, and what runs is
+/// held to them.
 pub async fn budget_changed(api: &Api) {
     match settings::load(api).await {
-        Ok(s) => apply(s),
+        Ok(s) => {
+            settings::take_effect(&s);
+            apply(s)
+        }
         Err(e) => tracing::warn!("sandbox budgets: settings unreadable, keeping the last ones: {e}"),
     }
 }
@@ -929,6 +934,22 @@ mod tests {
         let refused = settings::set_budget(&api, &serde_json::json!({"sandbox_cpu_budget": 65})).await.unwrap();
         assert!(refused.get("error").is_some(), "{refused}");
         assert_eq!(now().settings.containers, Setting { memory_gb: 7.0, cores: 7 }, "a refused patch changes nothing that is kept");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_save_through_the_settings_tool_changes_the_idle_time() {
+        use crate::sandbox::vm::idle;
+        let _one = KEPT.lock().await;
+        let dir = std::env::temp_dir().join(format!("ducky-idle-save-{}-{}", std::process::id(), crate::sandbox::paths::now() as u64));
+        let api = Api::new(std::sync::Arc::new(crate::store::http::Repos::new(dir.clone())), std::collections::HashMap::new());
+        idle::apply_setting(idle::IDLE_AFTER);
+        let mut after = serde_json::Map::new();
+        after.insert("sandbox_idle_stop_minutes".into(), serde_json::json!(30));
+        // The settings tool's own write, not `sandbox_set_budget`.
+        crate::tools::panel::settings_schema::save(&api, &after).await.unwrap();
+        assert_eq!(idle::setting(), Duration::from_secs(30 * 60), "the saved idle time counts without a restart");
+        idle::apply_setting(idle::IDLE_AFTER);
         let _ = std::fs::remove_dir_all(dir);
     }
 

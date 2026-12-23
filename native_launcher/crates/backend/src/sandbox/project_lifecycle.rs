@@ -1,4 +1,4 @@
-//! Clear, down, prune, engine removal and migration over a project's retained data
+//! Clear, down, prune and migration over a project's retained data
 //! (storage-link). Clearing a chat never erases saved project data implicitly.
 //!
 //! - Every engine removal is an [`Operations`] `Delete` job keyed by the caller's request id:
@@ -6,8 +6,8 @@
 //!   is never replayed (a new request id deletes again).
 //! - Named volumes are never removed here. `clear` moves them to the owner's retained list
 //!   before anything is removed, `down` keeps them attached, `prune` refuses a project that
-//!   holds any, and engine removal and migration need a verified backup kept outside the
-//!   engine's folders. Permanent deletion stays `Volumes::request_delete` / `confirm_delete`
+//!   holds any, and migration needs a verified backup kept outside the engine's folders (an
+//!   engine removal is refused by `cli::vm_removal`). Permanent deletion stays `Volumes::request_delete` / `confirm_delete`
 //!   (a local person only); nothing here calls it.
 //! - Only the inventory kinds a change touched are invalidated. Another chat's things are
 //!   skipped without being named; anything still referenced elsewhere is kept.
@@ -22,7 +22,7 @@ use super::backup::{self, Cutover, Limits, VolumeIo};
 use super::cleanup::Holds;
 use super::operations::{Action, Job, JobState, Operations, Request};
 use super::vm::{OperationKey, ResourceRef};
-use super::volumes::{Volume, Volumes};
+use super::volumes::Volumes;
 
 /// Removal order: users before what they use. Kinds after `Image` hold data and are kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -197,19 +197,6 @@ impl Store<'_> {
 fn inside(child: &Path, root: &Path) -> bool {
     let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     child.starts_with(root) || canon(child).starts_with(canon(root))
-}
-
-/// An engine removal or rebuild may go ahead only when every named volume has a backup
-/// that verifies and is kept outside the engine's folders.
-pub fn engine_removal(store: &Store, volumes: &[Volume], manifests: &[PathBuf]) -> Result<(), String> {
-    let resolved: BTreeSet<String> = manifests
-        .iter()
-        .filter(|m| store.separate(m).is_ok())
-        .filter_map(|m| backup::verify(m, &store.limits).ok())
-        .map(|b| b.manifest.source.engine)
-        .collect();
-    let held: Vec<String> = volumes.iter().map(|v| v.engine.clone()).collect();
-    backup::guard_engine_removal(&held, &resolved)
 }
 
 /// One service moving to a restored copy of its volume on the new engine.
@@ -610,25 +597,13 @@ mod tests {
     }
 
     #[test]
-    fn engine_removal_needs_a_verified_backup_outside_the_engine() {
-        let (store_dir, engine_dir, io) = (Dir::new("store"), Dir::new("engine"), io());
-        let vols = declared();
-        let held = vols.list("chat-1");
+    fn a_backup_inside_the_engine_is_never_a_migration_source() {
+        let (engine_dir, io) = (Dir::new("engine"), io());
         let engine_dirs = [engine_dir.0.clone()];
         let store = Store { io: &io, engine_dirs: &engine_dirs, limits: Limits::default() };
-
-        assert!(engine_removal(&store, &held, &[]).is_err(), "no backup: refused");
         let inside = back_up(&io, &engine_dir.0);
-        assert!(engine_removal(&store, &held, std::slice::from_ref(&inside)).is_err(), "a backup inside the engine goes with it");
         assert!(migrate(&store, &inside, &switch(), &mut mapped(), |_| Ok(()), &AtomicBool::new(false)).unwrap_err().contains("separate store"));
-
-        let outside = back_up(&io, &store_dir.0);
-        engine_removal(&store, &held, std::slice::from_ref(&outside)).unwrap();
-        // A damaged backup no longer counts.
-        let archive = outside.with_file_name("b1.tar");
-        let mut bytes = std::fs::read(&archive).unwrap();
-        bytes.truncate(bytes.len() / 2);
-        std::fs::write(&archive, bytes).unwrap();
-        assert!(engine_removal(&store, &held, &[outside]).is_err());
+        // The engine's removal is judged by `cli::vm_removal`, not here.
+        assert!(!include_str!("project_lifecycle.rs").contains(&["pub fn engine", "_removal("].concat()));
     }
 }

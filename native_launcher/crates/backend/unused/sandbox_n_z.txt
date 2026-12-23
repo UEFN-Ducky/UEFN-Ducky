@@ -46,7 +46,6 @@ sandbox/programs.rs::tree_sockets | old: the socket guard is watchdog.rs over_so
 sandbox/project_lifecycle.rs | old: clear, down and prune are done by vm/stacks.rs clear and stack_down (volumes kept, never -v), cleanup.rs clear and mod.rs prune_now_and_then (through clear); engine removal by vm/uninstall.rs with volumes.rs forget
 sandbox/project_services.rs::Kube | old: Kubernetes files are applied by vm/kube_play.rs sandbox_kube_apply (tools.rs sandbox_kube_apply), not through submit
 sandbox/project_services.rs::Pull | test: only tests submit a Pull; images are pulled inside the up job (vm::stacks::Images::pull) and by sandbox_run with image
-sandbox/project_services.rs::set_clusters_budget | lost: the clusters budget in Sandbox settings never reaches the cluster jobs (already a step: "Sandbox settings take effect")
 sandbox/registry.rs::ENV | old: the VM's registries file is written by its provision script (vm/names.rs REGISTRIES_CONF)
 sandbox/registry.rs::FILE | old: the VM's registries file is written by its provision script (vm/names.rs REGISTRIES_CONF)
 sandbox/registry.rs::Offline | test: Policy::Offline, only tests set it; production uses Policy::IfMissing
