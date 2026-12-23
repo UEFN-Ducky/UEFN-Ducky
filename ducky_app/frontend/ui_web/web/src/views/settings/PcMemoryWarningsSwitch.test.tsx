@@ -15,7 +15,7 @@ vi.mock("../../hooks/onApiReady", () => ({
   },
 }));
 
-import { PcMemoryWarningsSwitch } from "./AddToUefnTab";
+import { PcMemoryWarningsSwitch } from "./PcSwitches";
 
 const box = () => screen.getByLabelText("PC memory warnings") as HTMLInputElement;
 

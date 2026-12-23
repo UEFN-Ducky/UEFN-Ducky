@@ -15,7 +15,7 @@ vi.mock("../../hooks/onApiReady", () => ({
   },
 }));
 
-import { StartWithWindowsSwitch } from "./AddToUefnTab";
+import { StartWithWindowsSwitch } from "./PcSwitches";
 
 const box = () => screen.getByLabelText("Start with Windows") as HTMLInputElement;
 
