@@ -4,6 +4,7 @@
 //! Ducky never run. Epic UEFN MCP (:8000) is up by then and can turn Python on for the open
 //! project, or run the listener's boot in the open editor.
 
+use std::future::Future;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use super::listener::listener;
+use crate::api::usage::words::kind_of;
 use crate::api::{Api, Method, Reach};
 use crate::mcp::nested::{pool, EPIC_MCP_DEFAULT_URL, EPIC_MCP_SERVER_ID};
 
@@ -20,26 +22,60 @@ const PYTHON_SWITCH: [&str; 2] = ["IsPythonReadyForMainProject", "EnablePythonFo
 const EPIC_CALL_TIMEOUT_S: f64 = 20.0;
 /// A cold or Verse-building editor can take well past 20 s to answer health after the boot.
 pub const BOOT_WAIT: Duration = Duration::from_secs(60);
-const SESSION_RETRY: Duration = Duration::from_secs(2);
+/// UEFN opening another island can take several seconds to give Epic's MCP a new session,
+/// longer than one 2 s wait. One reconnect gets these waits once for all its calls, so it
+/// adds at most 17 s.
+const SESSION_RETRIES: [Duration; 3] = [Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(10)];
 const HEALTH_TIMEOUT_S: f64 = 1.0;
 
 const LAUNCH_HINT: &str = "In UEFN: Tools → Execute Python Script → %LOCALAPPDATA%/UEFN-Ducky/listener/launch_listener.py, or restart UEFN.";
 
 static RETURN_VALUE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"returnValue\\?"\s*:\s*(true|false)"#).expect("return value"));
 
+/// What is left of one reconnect's waits for a dead Epic session.
+struct Ladder {
+    /// The next wait last.
+    waits: Vec<Duration>,
+}
+
+impl Ladder {
+    fn new(waits: &[Duration]) -> Self {
+        Ladder { waits: waits.iter().rev().copied().collect() }
+    }
+
+    fn take_wait(&mut self) -> Option<Duration> {
+        self.waits.pop()
+    }
+}
+
+/// Run `call` again after each wait left on `ladder` while Epic's session is dead (`forget`
+/// drops the dead one first). Any other answer, good or bad, is the answer: a call that may
+/// have run is never sent twice.
+async fn retry_dead_session<C, F>(ladder: &mut Ladder, mut forget: impl FnMut(), mut call: C) -> Result<String, String>
+where
+    C: FnMut() -> F,
+    F: Future<Output = Result<String, String>>,
+{
+    loop {
+        match call().await {
+            Err(e) if kind_of(&e) == "session_dead" => {
+                forget();
+                let Some(wait) = ladder.take_wait() else { return Err(e) };
+                tokio::time::sleep(wait).await;
+            }
+            done => return done,
+        }
+    }
+}
+
 /// `_call_epic_tool`: Epic's `call_tool` on the live toolset that has `tool` and `with`. A
 /// pooled session can be dead while Epic answers TCP (UEFN switched island under it): drop it
-/// and try once more.
-async fn call_epic(url: &str, tool: &str, with: &[&str], arguments: Value) -> Result<String, String> {
+/// and try again after the waits left on `ladder`.
+async fn call_epic(url: &str, tool: &str, with: &[&str], arguments: Value, ladder: &mut Ladder) -> Result<String, String> {
     let with: Vec<&str> = with.iter().copied().filter(|t| *t != tool).collect();
     let args = json!({"tool_name": tool, "ducky_with": with, "arguments": arguments});
-    match pool().call_tool(EPIC_MCP_SERVER_ID, url, "call_tool", &args, true, Some(EPIC_CALL_TIMEOUT_S)).await {
-        Err(e) if crate::api::usage::words::kind_of(&e) == "session_dead" => {}
-        done => return done,
-    }
-    pool().forget(EPIC_MCP_SERVER_ID);
-    tokio::time::sleep(SESSION_RETRY).await;
-    pool().call_tool(EPIC_MCP_SERVER_ID, url, "call_tool", &args, true, Some(EPIC_CALL_TIMEOUT_S)).await
+    let call = || pool().call_tool(EPIC_MCP_SERVER_ID, url, "call_tool", &args, true, Some(EPIC_CALL_TIMEOUT_S));
+    retry_dead_session(ladder, || pool().forget(EPIC_MCP_SERVER_ID), call).await
 }
 
 /// A stand-in Epic MCP answers on its port.
@@ -66,22 +102,52 @@ pub fn boot_script(listener_dir: &str, fresh: bool) -> String {
     )
 }
 
-/// `_start_listener_in_editor`: run the boot in the open editor and wait for health. `""` when
-/// it started, `refused: <kind>` when Epic refused the script, `no_health` when it stays quiet
-/// even after a second boot that replaces a listener that runs but never answers.
-async fn start_in_editor(url: &str, boot_wait: Duration) -> String {
+/// Which step of a reconnect failed (`python_check`, `python_enable`, `boot_refused`,
+/// `no_health`, `reload`) and why in one word: Epic's own `fail` word when Epic answered with
+/// an error, else the kind of the error's text.
+#[derive(Debug, Clone, PartialEq)]
+struct Failed {
+    step: &'static str,
+    reason: String,
+}
+
+impl Failed {
+    fn new(step: &'static str, error: &str) -> Self {
+        let epic = crate::mcp::gates::fail_of(error);
+        let reason = if epic.is_empty() { kind_of(error).to_string() } else { epic };
+        Failed { step, reason }
+    }
+
+    /// The listener never answered health: nothing refused, so there is no reason word.
+    fn quiet() -> Self {
+        Failed { step: "no_health", reason: String::new() }
+    }
+
+    /// `step` or `step: reason`, for the person's message.
+    fn named(&self) -> String {
+        if self.reason.is_empty() { self.step.to_string() } else { format!("{}: {}", self.step, self.reason) }
+    }
+
+    fn result(&self, action: &str, message: String) -> Value {
+        json!({"ok": false, "action": action, "step": self.step, "reason": self.reason, "message": message})
+    }
+}
+
+/// `_start_listener_in_editor`: run the boot in the open editor and wait for health.
+/// `boot_refused` when Epic refused the script, `no_health` when it stays quiet even after a
+/// second boot that replaces a listener that runs but never answers.
+async fn start_in_editor(url: &str, boot_wait: Duration, ladder: &mut Ladder) -> Result<(), Failed> {
     let dir = crate::app_data_dir().join("listener");
     for (fresh, wait) in [(false, boot_wait), (true, boot_wait / 2)] {
         let script = json!({"script": {"content": boot_script(&dir.to_string_lossy(), fresh), "language": "Python"}});
-        if call_epic(url, "execute_python", &[], script).await.is_err() {
-            // Python names the exception's type; a tool's refusal there is a RuntimeError.
-            return "refused: RuntimeError".into();
+        if let Err(e) = call_epic(url, "execute_python", &[], script, ladder).await {
+            return Err(Failed::new("boot_refused", &e));
         }
         // At least one ping per boot: a boot that is up at once (or a zero wait) is not no_health.
         let deadline = Instant::now() + wait;
         loop {
             if listener().ping_port(listener().port(), HEALTH_TIMEOUT_S).await {
-                return String::new();
+                return Ok(());
             }
             if Instant::now() >= deadline {
                 break;
@@ -89,7 +155,7 @@ async fn start_in_editor(url: &str, boot_wait: Duration) -> String {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
-    "no_health".into()
+    Err(Failed::quiet())
 }
 
 fn started() -> Value {
@@ -99,7 +165,7 @@ fn started() -> Value {
 /// `revive_listener`: reload the listener when it answers, else turn Python on in UEFN through
 /// Epic MCP at `epic_url`. `reload_if_online=false` (the automatic restart) leaves a listener
 /// that answers alone. `action`: reloaded | already_online | python_enabled | listener_started
-/// | python_already_on | uefn_offline | failed.
+/// | python_already_on | uefn_offline | failed. A failure also says its `step` and `reason`.
 pub async fn revive(epic_url: &str, reload_if_online: bool, boot_wait: Duration) -> Value {
     let client = listener();
     if client.ping_port(client.port(), HEALTH_TIMEOUT_S).await {
@@ -108,7 +174,10 @@ pub async fn revive(epic_url: &str, reload_if_online: bool, boot_wait: Duration)
         }
         return match client.send("", "reload_listener", &json!({}), 120.0).await {
             Ok(_) => json!({"ok": true, "action": "reloaded", "message": "Listener restarted."}),
-            Err(e) => json!({"ok": false, "action": "failed", "message": format!("Listener restart failed: {}", e.message())}),
+            Err(e) => {
+                let said = e.message().to_string();
+                Failed::new("reload", &said).result("failed", format!("Listener restart failed: {said}"))
+            }
         };
     }
     // Epic's own address means UEFN's MCP as the probe finds it now: never Unreal Editor's or
@@ -120,40 +189,50 @@ pub async fn revive(epic_url: &str, reload_if_online: bool, boot_wait: Duration)
     };
     // Fortnite updates wipe the EditorToolset hook: put it back before Python starts.
     let _ = tokio::task::spawn_blocking(|| (super::deploy::install_toolset_boot().ok(), super::deploy::install_user_init().ok())).await;
+    // A person or a tool call waits on this reconnect; the automatic restart runs with nobody
+    // waiting, so it asks UEFN again only once.
+    let mut ladder = Ladder::new(if reload_if_online { &SESSION_RETRIES[..] } else { &SESSION_RETRIES[..1] });
     // ponytail: no `_port_held_by_uefn` (stale_socket) yet; it comes with a port-owner lookup.
     let tried = async {
-        let text = call_epic(epic_url, "IsPythonReadyForMainProject", &PYTHON_SWITCH, json!({})).await?;
+        let text = call_epic(epic_url, "IsPythonReadyForMainProject", &PYTHON_SWITCH, json!({}), &mut ladder).await.map_err(|e| (Failed::new("python_check", &e), e))?;
         let enabled = RETURN_VALUE.captures(&text).map(|m| &m[1] == "true");
         if enabled == Some(true) {
-            let why = start_in_editor(epic_url, boot_wait).await;
-            if why.is_empty() {
-                return Ok(started());
-            }
-            let step = why.split(':').next().unwrap_or_default().to_string();
-            let message = format!("Python is on in UEFN but the listener did not start ({why}). {LAUNCH_HINT}");
-            return Ok(json!({"ok": false, "action": "python_already_on", "step": step, "message": message}));
+            return Ok(match start_in_editor(epic_url, boot_wait, &mut ladder).await {
+                Ok(()) => started(),
+                Err(why) => {
+                    let message = format!("Python is on in UEFN but the listener did not start ({}). {LAUNCH_HINT}", why.named());
+                    why.result("python_already_on", message)
+                }
+            });
         }
-        call_epic(epic_url, "EnablePythonForMainProject", &PYTHON_SWITCH, json!({})).await?;
-        Ok::<Value, String>(json!({"ok": true, "action": "python_enabled", "message": "Python enabled in UEFN — the listener starts in a few seconds."}))
+        call_epic(epic_url, "EnablePythonForMainProject", &PYTHON_SWITCH, json!({}), &mut ladder).await.map_err(|e| (Failed::new("python_enable", &e), e))?;
+        Ok::<Value, (Failed, String)>(json!({"ok": true, "action": "python_enabled", "message": "Python enabled in UEFN — the listener starts in a few seconds."}))
     };
-    match tried.await {
+    let outcome = tried.await;
+    match outcome {
         Ok(done) => done,
         // UEFN at its project browser has no "main project": both calls say Python is not
         // ready while Python runs and the listener can start.
-        Err(e) => {
-            if start_in_editor(epic_url, boot_wait).await.is_empty() {
-                return started();
+        Err((first, e)) => match start_in_editor(epic_url, boot_wait, &mut ladder).await {
+            Ok(()) => started(),
+            // The boot is the last try, so its step is the one filed; the Python step stays beside it.
+            Err(last) => {
+                let message = format!("Could not enable Python in UEFN: {e}. The listener did not start either ({}). {LAUNCH_HINT}", last.named());
+                let mut out = last.result("failed", message);
+                out["first_step"] = first.step.into();
+                out["first_reason"] = first.reason.into();
+                out
             }
-            json!({"ok": false, "action": "failed", "message": format!("Could not enable Python in UEFN: {e}. {LAUNCH_HINT}")})
-        }
+        },
     }
 }
 
-/// `error_source`: the error code naming how a revive ended (`listener_restart.stale_socket`).
+/// `error_source`: the error code naming how a revive ended, at which step and why
+/// (`listener_revive.failed.boot_refused.not_found`).
 pub fn error_source(prefix: &str, result: &Value) -> String {
     let action = result["action"].as_str().filter(|a| !a.is_empty()).unwrap_or("failed");
-    let step = result["step"].as_str().filter(|s| !s.is_empty()).map(|s| format!(".{s}")).unwrap_or_default();
-    format!("{prefix}.{action}{step}")
+    let part = |key: &str| result[key].as_str().filter(|s| !s.is_empty()).map(|s| format!(".{s}")).unwrap_or_default();
+    format!("{prefix}.{action}{}{}", part("step"), part("reason"))
 }
 
 /// The panel's Restart listener: a failure is filed under the step that failed.
@@ -175,11 +254,88 @@ pub fn methods() -> Vec<(&'static str, Method)> {
 mod tests {
     use super::*;
 
+    /// What the pool says when Epic answers TCP but its MCP session is gone.
+    const DEAD: &str = "Nested MCP 'unreal' session unavailable for tool 'call_tool': closed. The server may answer TCP";
+
+    /// Epic's error answer as the pool hands it on, with Epic's own `fail` word.
+    fn epic_refused(fail: &str) -> String {
+        json!({"ok": false, "fail": fail, "error": "unreal call_tool failed: x"}).to_string()
+    }
+
     #[test]
     fn the_error_code_names_the_step() {
         let out = json!({"ok": false, "action": "python_already_on", "step": "no_health"});
         assert_eq!(error_source("listener_restart", &out), "listener_restart.python_already_on.no_health");
         assert_eq!(error_source("listener_revive", &json!({"ok": false})), "listener_revive.failed");
+    }
+
+    #[test]
+    fn each_failed_step_is_named_in_the_error_code_with_its_reason() {
+        let cases = [
+            (Failed::new("python_check", DEAD), "listener_revive.failed.python_check.session_dead"),
+            (Failed::new("python_enable", &epic_refused("busy")), "listener_revive.failed.python_enable.busy"),
+            // Epic's own word, not the kind of its text (which reads as "other").
+            (Failed::new("boot_refused", &epic_refused("not_found")), "listener_revive.failed.boot_refused.not_found"),
+            (Failed::new("reload", "timed out waiting for the listener"), "listener_revive.failed.reload.timeout"),
+            (Failed::quiet(), "listener_revive.failed.no_health"),
+        ];
+        for (failed, code) in cases {
+            let out = failed.result("failed", String::new());
+            assert_eq!(out["ok"], false);
+            assert_eq!(error_source("listener_revive", &out), code);
+        }
+        assert_eq!(Failed::new("boot_refused", &epic_refused("args")).named(), "boot_refused: args");
+        assert_eq!(Failed::quiet().named(), "no_health");
+    }
+
+    #[test]
+    fn a_dead_session_waits_2_then_5_then_10_seconds() {
+        let mut ladder = Ladder::new(&SESSION_RETRIES);
+        let waits: Vec<u64> = std::iter::from_fn(|| ladder.take_wait()).map(|w| w.as_secs()).collect();
+        assert_eq!(waits, [2, 5, 10]);
+        // The waits are shared by the whole reconnect, so it still ends in about a minute and a half.
+        assert_eq!(SESSION_RETRIES.iter().sum::<Duration>(), Duration::from_secs(17));
+    }
+
+    #[tokio::test]
+    async fn a_session_that_comes_back_on_the_third_try_succeeds() {
+        let mut ladder = Ladder::new(&[Duration::ZERO; 3]);
+        let (mut calls, mut forgotten) = (0, 0);
+        let answer = retry_dead_session(
+            &mut ladder,
+            || forgotten += 1,
+            || {
+                calls += 1;
+                let up = calls == 3;
+                async move { if up { Ok("done".to_string()) } else { Err(DEAD.to_string()) } }
+            },
+        )
+        .await;
+        assert_eq!(answer, Ok("done".to_string()));
+        assert_eq!((calls, forgotten), (3, 2), "each dead session is dropped before the next try");
+        // One wait is left for the rest of the reconnect; after it a dead session is the answer.
+        let mut tries = 0;
+        let answer = retry_dead_session(&mut ladder, || {}, || {
+            tries += 1;
+            async { Err::<String, String>(DEAD.to_string()) }
+        })
+        .await;
+        assert_eq!((answer, tries), (Err(DEAD.to_string()), 2));
+    }
+
+    #[tokio::test]
+    async fn only_a_dead_session_is_tried_again() {
+        let mut ladder = Ladder::new(&SESSION_RETRIES);
+        let refused = epic_refused("args");
+        let mut tries = 0;
+        let answer = retry_dead_session(&mut ladder, || {}, || {
+            tries += 1;
+            let said = refused.clone();
+            async move { Err::<String, String>(said) }
+        })
+        .await;
+        assert_eq!((answer, tries), (Err(refused.clone()), 1));
+        assert_eq!(ladder.waits.len(), 3, "no wait was used");
     }
 
     #[test]
