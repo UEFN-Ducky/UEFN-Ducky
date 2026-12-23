@@ -127,6 +127,12 @@ pub fn validate(name: &str, raw: &Fields) -> Option<Fields> {
     Some(out)
 }
 
+/// Whether `word` is one of the words event `name` takes for `prop`. [`validate`] drops any
+/// other word, so a caller with a word of its own asks here first and says it another way.
+pub fn knows(name: &str, prop: &str, word: &str) -> bool {
+    LIST["events"][name][prop].as_array().is_some_and(|rule| rule.iter().skip(1).any(|known| known == word))
+}
+
 async fn enabled(api: &Api) -> bool {
     load(api).await.is_ok_and(|settings| truthy(settings.get("usage_stats")))
 }

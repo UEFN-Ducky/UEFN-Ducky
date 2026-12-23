@@ -91,16 +91,20 @@ WHERE = ("agent", "ui", "bridge", "uefn", "store", "sync", "workflow", "other")
 ERROR_KINDS = ("session_dead", "busy", "timeout", "offline", "rate_limit", "auth", "too_long", "bad_picture",
                "bad_request", "server_error", "memory", "permission", "not_found", "crash", "port_blocked",
                "other")
-# boot_report stages (webview_app._boot_trace names); a run's last one is sent with app_unclean_exit.
+# boot_report stages (webview_app._boot_trace names; the Rust backend's are launch, hello and
+# page_started); a run's last one is sent with app_unclean_exit.
 BOOT_STAGES = ("launch", "handoff", "handoff_exit", "reclaim_claim", "webview_import_patches",
-               "import_panel_api", "db_backup", "panel_api_init", "http_server", "create_window",
+               "import_panel_api", "db_backup", "panel_api_init", "http_server", "hello", "create_window",
                "ready_for_webview_start", "window_shown", "page_started", "other")
 # Why a tool call failed: run_agent_command's "fail" word, refused = answered {"ok": false} / "ERROR".
 TOOL_FAILS = ("exit_nonzero", "busy", "not_approved", "timeout", "not_found", "refused", "error")
 # What a refused or failed call's answer was about (tool.call no; no_kind reads it on the PC,
 # the answer never leaves). "refused" alone covered a path outside the project, a plan step
 # that is not there and UEFN being closed alike (Nov 2026: 380 unreal__call_tool refusals).
-NO_KINDS = ("folder", "missing", "args", "offline", "busy", "big", "lane", "rule", "timeout", "other")
+# editor_error: Epic's tool ran and failed inside UEFN (epic_fail_word in mcp/nested.rs).
+# script_error: UEFN ran the agent's Python and the script itself raised.
+NO_KINDS = ("folder", "missing", "args", "offline", "busy", "big", "lane", "rule", "timeout", "editor_error",
+            "script_error", "other")
 # What a turn waited on during its longest silence (turn.wait why; StallNotice.waits).
 WAIT_WHY = ("start", "model", "tool", "compacting", "compacting_idle", "other")
 # How the launch before this one ended (app.ended how; boot_report.previous_how).
@@ -194,7 +198,9 @@ EVENTS: dict[str, dict[str, Any]] = {
                   # Failed calls only: exit_code (ran, exited non-zero), refused (a rule said no), error.
                   "why": ("exit_code", "refused", "error"),
                   # Refused and failed calls only: what the tool's "no" was about.
-                  "no": NO_KINDS},
+                  "no": NO_KINDS,
+                  # Failed unreal__call_tool calls only: Epic's tool that failed (addtoscenefromclass).
+                  "inner": ("slug",)},
     # One per coding-agent turn: chat.turn has the turn's length, nothing said how long the
     # person looked at a chat doing nothing (Nov 21 2026: a minute of compacting, unseen).
     "turn.wait": {"provider": PROVIDERS, "first": ("bucket", WAIT_S, "first_s"),
@@ -205,9 +211,10 @@ EVENTS: dict[str, dict[str, Any]] = {
     "plugin.remove": {"plugin_id": ("slug",)},
     "feature.open": {"tab": TABS},
     # at: the Ducky function an uncaught exception came from (backend.bridge.revive._run).
-    # stage, uptime: app_unclean_exit only (the dead run's last boot stage and how long it ran).
+    # stage, uptime, how: app_unclean_exit only (the dead run's last boot stage, how long it ran
+    # and how it ended).
     "error.code": {"code": ("slug",), "where": WHERE, "kind": ERROR_KINDS, "version": ("version",), "at": ("slug",),
-                   "stage": BOOT_STAGES, "uptime": ("bucket", DIED_AFTER_S, "uptime_s"),
+                   "stage": BOOT_STAGES, "uptime": ("bucket", DIED_AFTER_S, "uptime_s"), "how": APP_ENDS,
                    # agent_crash only: whether the reply had started streaming.
                    "first_token": ("y", "n"),
                    # net_fail update_check only: the session's first check or a later one.

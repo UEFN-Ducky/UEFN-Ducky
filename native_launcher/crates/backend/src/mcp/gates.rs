@@ -274,6 +274,9 @@ pub(crate) fn fail_of(text: &str) -> String {
 /// The `tool.call` count's props (`_usage_tool_done` + `usage_stats.tool_done`). A refusal or
 /// an error says what it was about in one `no` word (`usage_events::no_kind`), as Python's
 /// `said` does: without it ducky_call_tool's own refusals were 300 a day with no reason.
+/// A tool's own `fail` word that the usage list doesn't hold would be dropped with the reason
+/// in it (1.2.551: every Epic `args` and `editor_error`): it counts as `error` or `refused`,
+/// and `no` says what it was about.
 /// ponytail: no `cmd` or `skill.used`: no tool in the table answers with them; the run's
 /// tool/fail counters are the agent runner's.
 pub fn tool_call_props(name: &str, conv_id: &str, result: &Value, seconds: f64, timed_out: bool) -> Map<String, Value> {
@@ -285,27 +288,29 @@ pub fn tool_call_props(name: &str, conv_id: &str, result: &Value, seconds: f64, 
     if !ok {
         let text = first_text(result);
         let low = text.chars().take(500).collect::<String>().to_lowercase();
+        let word = fail_of(&text);
+        let knows = |prop: &str| crate::api::usage::knows("tool.call", prop, &word);
         let fail = if timed_out {
-            "timeout".to_string()
+            "timeout"
+        } else if knows("fail") {
+            word.as_str()
+        } else if !word.is_empty() {
+            if truthy(&result["isError"]) { "error" } else { "refused" }
+        } else if low.contains("command failed (exit code") {
+            "exit_nonzero"
+        } else if refused(result) || low.contains("refused") || low.contains("belongs to") {
+            "refused"
         } else {
-            let word = fail_of(&text);
-            if !word.is_empty() {
-                word
-            } else if low.contains("command failed (exit code") {
-                "exit_nonzero".into()
-            } else if refused(result) || low.contains("refused") || low.contains("belongs to") {
-                "refused".into()
-            } else {
-                "error".into()
-            }
+            "error"
         };
-        let why = match fail.as_str() {
+        let why = match fail {
             "exit_nonzero" => "exit_code",
             "refused" => "refused",
             _ => "error",
         };
-        if ["refused", "error"].contains(&fail.as_str()) && !text.is_empty() {
-            props.insert("no".into(), json!(crate::api::usage_events::no_kind(&text)));
+        if ["refused", "error"].contains(&fail) && !text.is_empty() {
+            let no = if knows("no") { word.as_str() } else { crate::api::usage_events::no_kind(&text) };
+            props.insert("no".into(), json!(no));
         }
         props.insert("fail".into(), json!(fail));
         props.insert("why".into(), json!(why));
@@ -328,8 +333,18 @@ pub async fn after(api: &Api, name: &str, arguments: &Value, identity: &Value, r
     if !timed_out {
         crate::agent::turn::evidence::record_result(&crate::app_data_dir(), &scope, name, arguments, result).await;
     }
-    let props = tool_call_props(name, &scope.0, result, started.elapsed().as_secs_f64(), timed_out);
+    let mut props = tool_call_props(name, &scope.0, result, started.elapsed().as_secs_f64(), timed_out);
+    if let Some(inner) = failed_epic_tool(name, arguments, &props) {
+        props.insert("inner".into(), json!(inner));
+    }
     crate::api::usage::track(api, "tool.call", &props).await;
+}
+
+/// Epic's tool inside a failed `unreal__call_tool`: without it 346 failures a day (Dec 22 2026)
+/// all read as the one wrapper.
+fn failed_epic_tool(name: &str, arguments: &Value, props: &Map<String, Value>) -> Option<String> {
+    let args = arguments.as_object().filter(|_| name == "unreal__call_tool" && props["ok"] == false)?;
+    Some(super::epic_catalog::split_call(args).1.to_lowercase()).filter(|tool| !tool.is_empty())
 }
 
 tokio::task_local! {
@@ -499,8 +514,8 @@ mod tests {
         assert!(refused(&text("{\"ok\": false, \"error\": \"x\"}", false)));
         assert!(refused(&text("ERROR: nope", false)));
         assert!(!refused(&text("ERRORS listed", false)) && !refused(&text("{\"ok\": true}", false)));
-        let props = tool_call_props("workspace_edit_file", "", &text("{\"ok\": false, \"fail\": \"no_match\"}", false), 0.5, false);
-        assert_eq!((props["ok"].clone(), props["fail"].clone(), props["why"].clone()), (json!(false), json!("no_match"), json!("error")));
+        let props = tool_call_props("ducky_terminal_run", "", &text("{\"ok\": false, \"fail\": \"not_approved\"}", false), 0.5, false);
+        assert_eq!((props["ok"].clone(), props["fail"].clone(), props["why"].clone()), (json!(false), json!("not_approved"), json!("error")));
         let props = tool_call_props("t", "c1", &text("fine", false), 0.1, false);
         assert!(props["ok"] == true && !props.contains_key("fail"));
         // A refusal or an error says what it was about; a fail word of its own needs no `no`.
@@ -512,6 +527,47 @@ mod tests {
         assert!(unknown["fail"] == "not_found" && !unknown.contains_key("no"));
         assert!(!tool_call_props("t", "c1", &text("boom", true), 0.1, false).contains_key("after_fail"));
         assert_eq!(tool_call_props("t", "c1", &text("boom", true), 0.1, false)["after_fail"], "yes");
+    }
+
+    /// 1.2.551 sent `fail: args` and `fail: editor_error`, which the usage list doesn't hold:
+    /// both were dropped, and with them every reason of a failed Epic call. Whatever word a
+    /// tool uses, the row that leaves says how the call failed and what it was about.
+    #[test]
+    fn no_fail_word_is_lost_on_the_way_out() {
+        let sent = |word: &str, said: &str, err: bool| {
+            let answer = json!({"ok": false, "fail": word, "error": said}).to_string();
+            let props = tool_call_props("t", "", &json!({"content": [{"type": "text", "text": answer}], "isError": err}), 0.1, false);
+            crate::api::usage::validate("tool.call", &props).expect("a listed event")
+        };
+        let epic = sent("args", "unreal-mcp call_tool failed: Invalid argument", true);
+        assert_eq!((epic["fail"].as_str(), epic["no"].as_str()), (Some("error"), Some("args")));
+        let editor = sent("editor_error", "unreal-mcp call_tool failed: Failed to spawn the actor", true);
+        assert_eq!((editor["fail"].as_str(), editor["no"].as_str()), (Some("error"), Some("editor_error")));
+        let folder = sent("outside_sandbox", "C:/x is outside the allowed folders", false);
+        assert_eq!((folder["fail"].as_str(), folder["no"].as_str()), (Some("refused"), Some("folder")));
+        for word in ["installed_app", "foreign_files", "no_match", "a_word_nobody_listed", "busy", "not_found", "timeout", "exit_nonzero"] {
+            for err in [true, false] {
+                let row = sent(word, "x", err);
+                let fail = row.get("fail").and_then(Value::as_str).unwrap_or_else(|| panic!("{word}: the row lost its fail word"));
+                assert!(!["error", "refused"].contains(&fail) || row.contains_key("no"), "{word}: nothing says what it was about");
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_epic_call_names_epics_tool() {
+        let failed = Map::from_iter([("ok".to_string(), json!(false))]);
+        let worked = Map::from_iter([("ok".to_string(), json!(true))]);
+        let split = json!({"toolset_name": "LevelToolset", "tool_name": "AddToSceneFromClass"});
+        assert_eq!(failed_epic_tool("unreal__call_tool", &split, &failed).as_deref(), Some("addtoscenefromclass"));
+        let joined = json!({"tool_name": "EditorToolset.LevelToolset.AddToSceneFromClass"});
+        assert_eq!(failed_epic_tool("unreal__call_tool", &joined, &failed).as_deref(), Some("addtoscenefromclass"));
+        assert_eq!(failed_epic_tool("unreal__call_tool", &split, &worked), None, "only a failure names it");
+        assert_eq!(failed_epic_tool("unreal__call_tool", &json!({}), &failed), None);
+        assert_eq!(failed_epic_tool("workspace_read_file", &split, &failed), None);
+        let mut row = failed;
+        row.insert("inner".into(), json!("addtoscenefromclass"));
+        assert_eq!(crate::api::usage::validate("tool.call", &row).unwrap()["inner"], "addtoscenefromclass");
     }
 
     #[tokio::test]

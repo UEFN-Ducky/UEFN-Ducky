@@ -590,7 +590,12 @@
     "lane",
     "rule",
     "timeout",
+    "editor_error",
+    "script_error",
     "other"
+   ],
+   "inner": [
+    "slug"
    ]
   },
   "turn.wait": {
@@ -779,6 +784,7 @@
     "db_backup",
     "panel_api_init",
     "http_server",
+    "hello",
     "create_window",
     "ready_for_webview_start",
     "window_shown",
@@ -814,6 +820,21 @@
       "more"
      ]
     ]
+   ],
+   "how": [
+    "enum",
+    "closed",
+    "handoff",
+    "stopped",
+    "restart",
+    "signout",
+    "launcher",
+    "running",
+    "starting",
+    "native",
+    "fatal",
+    "stuck",
+    "alive"
    ],
    "first_token": [
     "enum",

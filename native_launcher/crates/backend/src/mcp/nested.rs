@@ -482,6 +482,11 @@ mod tests {
         // The count reads it as the call's fail word.
         let said = py_dumps(&[("ok", json!(false)), ("fail", json!(epic_fail_word("Toolset 'X' not found"))), ("error", json!("x"))]);
         assert_eq!(super::super::gates::fail_of(&said), "not_found");
+        // Each word is one the usage list takes, as the failure or as what it was about.
+        for text in ["Toolset 'X' not found", "Invalid argument", "The editor is busy", "Failed to spawn the actor"] {
+            let word = epic_fail_word(text);
+            assert!(["fail", "no"].iter().any(|prop| crate::api::usage::knows("tool.call", prop, word)), "{word} is on no usage list");
+        }
     }
 
     #[test]
