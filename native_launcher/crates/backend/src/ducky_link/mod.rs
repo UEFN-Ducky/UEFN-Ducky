@@ -414,21 +414,69 @@ pub async fn ducky_link_rtc_connect(api: Arc<Api>, args: Fields) -> Result<Value
     Ok(result)
 }
 
-/// Open another of your UEFN Duckies in its own window here (at `chat_id`).
-/// ponytail: the window is the window crate's: this checks the ask and sends it an
-/// `open_remote_ducky` push (Python's `open_remote_ducky`).
-pub async fn ducky_link_open(api: Arc<Api>, args: Fields) -> Result<Value, String> {
-    let key = arg(&args, "key_id").trim().to_string();
+/// `urllib.parse.quote(text, safe='')`, as `remote_ducky_window.remote_ducky_url` quotes.
+fn quote(text: &str) -> String {
+    let keep = |byte: u8| byte.is_ascii_alphanumeric() || b"_.-~".contains(&byte);
+    text.bytes().map(|byte| if keep(byte) { (byte as char).to_string() } else { format!("%{byte:02X}") }).collect()
+}
+
+/// The window showing UEFN Ducky `key`: one per PC, so a second open brings the same one forward.
+fn remote_wid(key: &str) -> String {
+    format!("ducky-{key}")
+}
+
+/// That window's page: this build under `/remote-ducky/` (its Service Worker scope stays
+/// there), told which Ducky to reach and, with `chat`, which of its chats to open.
+fn remote_url(port: u16, key: &str, name: &str, chat: &str) -> String {
+    let mut url = format!("http://127.0.0.1:{port}/remote-ducky/?direct=ducky&to={}&name={}", quote(key), quote(name));
+    if !chat.is_empty() {
+        url.push_str(&format!("&chat={}", quote(chat)));
+    }
+    url
+}
+
+/// What `ducky_link_open` asks: the Ducky's key, its name for the title (64 characters at
+/// most) and the chat, or the refusal.
+fn open_ask(args: &Fields) -> Result<(String, String, String), Value> {
+    let key = arg(args, "key_id").trim().to_string();
     if !key_id_ok(&key) {
-        return Ok(refuse("Pick one of your UEFN Duckies."));
+        return Err(refuse("Pick one of your UEFN Duckies."));
     }
-    let chat = arg(&args, "chat_id").trim().to_string();
+    let chat = arg(args, "chat_id").trim().to_string();
     if !chat.is_empty() && !plain_id(&chat, 128, b"_.:-") {
-        return Ok(refuse("That isn't one of its chats."));
+        return Err(refuse("That isn't one of its chats."));
     }
-    let name = arg(&args, "name").trim().to_string();
+    let name = arg(args, "name").trim().to_string();
     let label: String = (if name.is_empty() { "UEFN Ducky".to_string() } else { name }).chars().take(64).collect();
-    api.publish(vec![json!({"type": "open_remote_ducky", "key_id": key, "name": label, "chat_id": chat})]);
+    Ok((key, label, chat))
+}
+
+/// The launcher events that open the window for `key`, or bring it forward when it is open.
+/// With `chat` an open window is also sent there: the launcher only raises a window it has,
+/// and the page reconnects on the new address.
+fn open_events(port: u16, key: &str, name: &str, chat: &str) -> Vec<(&'static str, Value)> {
+    let (wid, url) = (remote_wid(key), remote_url(port, key, name, chat));
+    let mut events = vec![
+        ("window_open", json!({"wid": wid, "url": url, "title": format!("{name} · UEFN Ducky"), "w": 1280, "h": 820})),
+        ("window_raise", json!({"wid": wid})),
+    ];
+    if !chat.is_empty() {
+        let to = Value::String(url).to_string();
+        events.push(("window_js", json!({"wid": wid, "js": format!("if(location.href!=={to})location.replace({to})")})));
+    }
+    events
+}
+
+/// Open another of your UEFN Duckies in its own window here (at `chat_id`).
+pub async fn ducky_link_open(_api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    let (key, name, chat) = match open_ask(&args) {
+        Ok(ask) => ask,
+        Err(refused) => return Ok(refused),
+    };
+    let port = crate::api::project_files::panel_port(&crate::app_data_dir());
+    for (event, data) in open_events(port, &key, &name, &chat) {
+        crate::launcher_event(event, data);
+    }
     Ok(json!({"ok": true}))
 }
 
@@ -503,6 +551,48 @@ mod tests {
         assert_eq!(open_sealed(&linked, &[], Some(&[1u8; 32]), &ask).unwrap(), json!(1));
         assert_eq!(open_sealed(&json!({"sealed": "%%"}), &adk, None, &ask).unwrap_err(), "not a sealed message");
         assert_eq!(open_sealed(&json!("x"), &adk, None, &ask).unwrap_err(), "not a sealed message");
+    }
+
+    #[test]
+    fn the_window_address_quotes_names_with_spaces_and_accents() {
+        let events = open_events(4199, "key-1", "Zoë's PC 2", "c:1");
+        let (event, open) = &events[0];
+        assert_eq!(*event, "window_open");
+        assert_eq!(open["url"], "http://127.0.0.1:4199/remote-ducky/?direct=ducky&to=key-1&name=Zo%C3%AB%27s%20PC%202&chat=c%3A1");
+        assert_eq!(open["title"], "Zoë's PC 2 · UEFN Ducky");
+        assert_eq!((open["w"].as_i64(), open["h"].as_i64()), (Some(1280), Some(820)));
+        assert_eq!(events[1], ("window_raise", json!({"wid": "ducky-key-1"})));
+        // An open window is sent to that chat.
+        let (event, js) = &events[2];
+        assert_eq!(*event, "window_js");
+        assert!(js["js"].as_str().is_some_and(|js| js.contains("location.replace(\"http://127.0.0.1:4199/remote-ducky/?direct=ducky&to=key-1&name=Zo%C3%AB%27s%20PC%202&chat=c%3A1\")")), "{js}");
+        // Without a chat no chat in the address, and nothing sent to the page.
+        let plain = open_events(4199, "key-1", "PC", "");
+        assert_eq!(plain.len(), 2);
+        assert_eq!(plain[0].1["url"], "http://127.0.0.1:4199/remote-ducky/?direct=ducky&to=key-1&name=PC");
+    }
+
+    #[test]
+    fn the_same_pc_twice_is_one_window() {
+        let wid = |key: &str| open_events(1, key, "PC", "")[0].1["wid"].clone();
+        assert_eq!(wid("key-1"), "ducky-key-1");
+        assert_eq!(wid("key-1"), open_events(1, "key-1", "Renamed", "c1")[0].1["wid"]);
+        assert_ne!(wid("key-1"), wid("key-2"));
+    }
+
+    #[test]
+    fn a_bad_key_or_chat_is_refused_and_opens_nothing() {
+        let ask = |key: &str, chat: &str, name: &str| open_ask(&Fields::from_iter([("key_id".into(), json!(key)), ("chat_id".into(), json!(chat)), ("name".into(), json!(name))]));
+        assert_eq!(ask("a b", "", "PC").unwrap_err()["error"], "Pick one of your UEFN Duckies.");
+        assert_eq!(ask("", "", "PC").unwrap_err()["ok"], false);
+        assert_eq!(ask("key-1", "c/1", "PC").unwrap_err()["error"], "That isn't one of its chats.");
+        assert_eq!(ask("key-1", "", "").unwrap(), ("key-1".into(), "UEFN Ducky".into(), String::new()));
+        assert_eq!(ask("key-1", "c:1", &"é".repeat(70)).unwrap().1.chars().count(), 64);
+        // The method sends what it checked to the launcher, not a push nobody hears.
+        let source = include_str!("mod.rs");
+        let open = &source[source.find("pub async fn ducky_link_open").expect("the method")..];
+        let open = &open[..open.find("\n}\n").expect("its end")];
+        assert!(open.contains("open_ask(&args)") && open.contains("crate::launcher_event(event, data)") && !open.contains("publish"), "{open}");
     }
 
     #[test]

@@ -517,5 +517,12 @@ fn the_window_shows_another_ducky_from_the_same_build() {
     let root = fixtures().join("ui");
     assert_eq!(resolve_static(&root, "/remote-ducky/"), Some(root.join("index.html")));
     assert_eq!(resolve_static(&root, "/remote-ducky/assets/a.js"), Some(root.join("assets/a.js")));
+    // The window's whole address: its query never reaches the file lookup.
+    let head = parse_head(b"GET /remote-ducky/?direct=ducky&to=key-1&name=Zo%C3%AB%20PC&chat=c%3A1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+    assert!(!is_backend(&head), "the page is a file of this build");
+    assert_eq!(resolve_static(&root, &head.path), Some(root.join("index.html")));
+    assert_eq!(resolve_static(&root, "/remote-ducky"), Some(root.join("index.html")));
+    // Its worker is registered beside the page, so its scope stays under /remote-ducky/.
+    assert_eq!(resolve_static(&root, "/remote-ducky/sw.js"), Some(root.join("sw.js")));
     assert!(server::is_rust("/plugin-ui/forge/index.html") && server::is_rust("/chat-attachments/c1/a.png"));
 }
