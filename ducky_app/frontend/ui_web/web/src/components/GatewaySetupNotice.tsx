@@ -21,7 +21,7 @@ import { reportFirstRunSetup } from "../walkthrough/firstRunSetup";
 import { ensurePopularPlugins, markStarterPluginToursCompleted } from "../walkthrough/starterLlmGateways";
 import { resumeFirstRunTour, saveFirstRunProgress, welcomeAfterSetup } from "../walkthrough/welcomeDucky";
 import { markTourCompleted } from "../walkthrough/WalkthroughService";
-import { SetupRatingModal } from "./SetupRatingModal";
+import { SetupRatingModal, WHY_LABELS, type SetupRatingWhy } from "./SetupRatingModal";
 import { SetupWizard, type InstallRow, type SetupStep } from "./SetupWizard";
 import "./gateway-setup.css";
 
@@ -301,12 +301,13 @@ export function GatewaySetupNotice() {
     setRating(true);
   }, []);
 
-  const rated = useCallback((stars: number, suggestion = "") => {
-    usageTrack("setup.rating", { stars: String(stars) });
-    // A typed suggestion goes the way Settings > Feedback sends; never holds up the welcome.
-    if (suggestion) {
+  const rated = useCallback((stars: number, suggestion = "", why?: SetupRatingWhy) => {
+    usageTrack("setup.rating", why ? { stars: String(stars), why } : { stars: String(stars) });
+    // A pick or a typed suggestion goes the way Settings > Feedback sends; never holds up the welcome.
+    if (suggestion || why) {
+      const head = `Setup rating: ${stars}/5${why ? ` (${WHY_LABELS[why]})` : ""}`;
       void getApi()
-        ?.submit_feedback?.({ message: `Setup rating: ${stars}/5\n\n${suggestion}` })
+        ?.submit_feedback?.({ message: suggestion ? `${head}\n\n${suggestion}` : head })
         ?.catch(() => {});
     }
     setRating(false);

@@ -1,13 +1,27 @@
 /**
  * Shown once, right after the first-run setup is finished: "How was getting started?" with
- * 1–5 stars. Picking a star opens an optional suggestions box below it. Submit (enabled once a
- * star is picked) is the only way on, and it hands over to the welcome ducky.
+ * 1–5 stars. Picking a star opens an optional suggestions box below it; under 5 stars it also
+ * asks what could be better, with quick picks (optional too). Submit (enabled once a star is
+ * picked) is the only way on, and it hands over to the welcome ducky.
  */
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
 
 const WORDS = ["Pick 1 to 5 stars", "Not good", "Okay", "Good", "Great", "Loved it"];
 export const SUGGESTION_MAX = 2000;
+
+/** The `why` words `setup.rating` accepts; a word not on the counter's list is dropped. */
+export type SetupRatingWhy = "ai" | "slow" | "steps" | "broke" | "other";
+
+export const WHY_LABELS: Record<SetupRatingWhy, string> = {
+  ai: "connecting an AI",
+  slow: "slow",
+  steps: "too many steps",
+  broke: "something broke",
+  other: "other",
+};
+
+const WHY_ORDER: SetupRatingWhy[] = ["ai", "slow", "steps", "broke", "other"];
 
 /** The setup screens cover the header: this strip where it was still moves the window. */
 export function SetupDragBand() {
@@ -31,14 +45,21 @@ function Star({ on }: { on: boolean }) {
   );
 }
 
-export function SetupRatingModal({ onSubmit }: { onSubmit: (stars: number, suggestion: string) => void }) {
+export function SetupRatingModal({
+  onSubmit,
+}: {
+  onSubmit: (stars: number, suggestion: string, why?: SetupRatingWhy) => void;
+}) {
   const [stars, setStars] = useState(0);
   const [hover, setHover] = useState(0);
   const [suggestion, setSuggestion] = useState("");
+  const [why, setWhy] = useState<SetupRatingWhy | null>(null);
   const group = useRef<HTMLDivElement>(null);
   const more = useRef<HTMLDivElement>(null);
   const shown = hover || stars;
   const picked = stars > 0;
+  // A free word like "lag" can't be acted on; a pick says where to look. Full marks asks nothing.
+  const askWhy = picked && stars < 5;
 
   useEffect(() => {
     group.current?.querySelector<HTMLButtonElement>("button")?.focus();
@@ -96,6 +117,31 @@ export function SetupRatingModal({ onSubmit }: { onSubmit: (stars: number, sugge
           </p>
           {picked && (
             <div ref={more} className="setup-rating-more">
+              {askWhy && (
+                <div className="setup-rating-why">
+                  <p id="setup-rating-why-title">
+                    What could be better? <span className="setup-rating-optional">Optional</span>
+                  </p>
+                  <div
+                    className="setup-rating-why-picks"
+                    role="group"
+                    aria-labelledby="setup-rating-why-title"
+                    style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 12 }}
+                  >
+                    {WHY_ORDER.map((w) => (
+                      <button
+                        key={w}
+                        type="button"
+                        className={why === w ? "setup-wizard-btn setup-rating-why-pick is-primary" : "setup-wizard-btn setup-rating-why-pick"}
+                        aria-pressed={why === w}
+                        onClick={() => setWhy(why === w ? null : w)}
+                      >
+                        {WHY_LABELS[w][0]!.toUpperCase() + WHY_LABELS[w].slice(1)}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
               <label htmlFor="setup-rating-suggestion">
                 Any suggestions? <span className="setup-rating-optional">Optional</span>
               </label>
@@ -118,7 +164,7 @@ export function SetupRatingModal({ onSubmit }: { onSubmit: (stars: number, sugge
             className="setup-wizard-btn is-primary"
             disabled={!picked}
             title={picked ? undefined : "Pick 1 to 5 stars first"}
-            onClick={() => picked && onSubmit(stars, suggestion.trim())}
+            onClick={() => picked && onSubmit(stars, suggestion.trim(), (askWhy && why) || undefined)}
           >
             Submit
           </button>

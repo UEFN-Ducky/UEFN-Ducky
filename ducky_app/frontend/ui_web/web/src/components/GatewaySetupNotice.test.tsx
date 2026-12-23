@@ -16,6 +16,7 @@ const fake = vi.hoisted(() => {
     resumeFirstRunTour: vi.fn(),
     saveFirstRunProgress: vi.fn(),
     submitFeedback: vi.fn(() => Promise.resolve({ ok: true })),
+    usageTrack: vi.fn(() => Promise.resolve({ ok: true })),
   };
 });
 
@@ -33,6 +34,7 @@ vi.mock("../hooks/usePanelApi", () => ({
     get_settings: () => Promise.resolve({}),
     get_ide_statuses: () => Promise.resolve({}),
     submit_feedback: fake.submitFeedback,
+    usage_track: fake.usageTrack,
   }),
 }));
 vi.mock("../hooks/usePanelPushBus", () => ({
@@ -158,6 +160,47 @@ describe("GatewaySetupNotice", () => {
     fireEvent.click(screen.getByRole("radio", { name: "5 stars" }));
     fireEvent.click(screen.getByRole("button", { name: "Submit" }));
     expect(fake.welcomeAfterSetup).toHaveBeenCalledOnce();
+  });
+
+  it("asks what could be better under 5 stars and sends the pick with the rating", async () => {
+    fake.status.mockResolvedValue({ pending_first_run: true, setup_step: "rating", gateway_ids: ["openai"], plugins: BUNDLE });
+    render(<GatewaySetupNotice />);
+    fireEvent.click(await screen.findByRole("radio", { name: "2 stars" }));
+    expect(screen.getByText(/What could be better\?/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Slow" }));
+    expect(screen.getByRole("button", { name: "Slow" }).getAttribute("aria-pressed")).toBe("true");
+    // The text box stays next to the picks.
+    expect(screen.getByLabelText(/Any suggestions/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+    expect(fake.usageTrack).toHaveBeenCalledWith("setup.rating", { stars: "2", why: "slow" });
+    expect(fake.submitFeedback).toHaveBeenCalledWith({ message: "Setup rating: 2/5 (slow)" });
+    expect(fake.welcomeAfterSetup).toHaveBeenCalledOnce();
+  });
+
+  it("a pick is optional: Submit under 5 stars without one sends just the stars", async () => {
+    fake.status.mockResolvedValue({ pending_first_run: true, setup_step: "rating", gateway_ids: ["openai"], plugins: BUNDLE });
+    render(<GatewaySetupNotice />);
+    fireEvent.click(await screen.findByRole("radio", { name: "3 stars" }));
+    fireEvent.click(screen.getByRole("button", { name: "Something broke" }));
+    fireEvent.click(screen.getByRole("button", { name: "Something broke" }));
+    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+    expect(fake.usageTrack).toHaveBeenCalledWith("setup.rating", { stars: "3" });
+    expect(fake.submitFeedback).not.toHaveBeenCalled();
+    expect(fake.welcomeAfterSetup).toHaveBeenCalledOnce();
+  });
+
+  it("5 stars asks nothing more and sends no reason", async () => {
+    fake.status.mockResolvedValue({ pending_first_run: true, setup_step: "rating", gateway_ids: ["openai"], plugins: BUNDLE });
+    render(<GatewaySetupNotice />);
+    fireEvent.click(await screen.findByRole("radio", { name: "2 stars" }));
+    fireEvent.click(screen.getByRole("button", { name: "Too many steps" }));
+    // Raised to full marks: the question and the earlier pick go away.
+    fireEvent.click(screen.getByRole("radio", { name: "5 stars" }));
+    expect(screen.queryByText(/What could be better\?/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Slow" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+    expect(fake.usageTrack).toHaveBeenCalledWith("setup.rating", { stars: "5" });
+    expect(fake.submitFeedback).not.toHaveBeenCalled();
   });
 
   it("resumes the first-run tour in the welcome ducky instead of any setup", async () => {
