@@ -767,13 +767,22 @@ impl Volumes {
         self.save(&ix)
     }
 
-    /// Measured size of a volume, when the engine reports one.
-    pub fn record_size(&self, engine: &str, bytes: u64) -> Result<(), String> {
+    /// Sizes the engine measured, by engine volume name (`storage::volume_sizes`). A volume
+    /// the measurement left out keeps its last size, or none: unknown is never 0, so a
+    /// backup's space check can tell "empty" from "not measured". Answers how many changed.
+    pub fn record_sizes(&self, measured: &BTreeMap<String, u64>) -> Result<usize, String> {
         let mut ix = self.lock();
-        if let Some(v) = ix.volumes.get_mut(engine) {
-            v.size = Some(bytes);
+        let mut changed = 0;
+        for (engine, bytes) in measured {
+            if let Some(v) = ix.volumes.get_mut(engine).filter(|v| v.size != Some(*bytes)) {
+                v.size = Some(*bytes);
+                changed += 1;
+            }
         }
-        self.save(&ix)
+        if changed > 0 {
+            self.save(&ix)?;
+        }
+        Ok(changed)
     }
 
     /// A bind mount from the sandbox folder: listed separately because clearing the folder
@@ -975,6 +984,20 @@ mod tests {
         let v = vols.access(CHAT, "shop", "db").unwrap();
         assert_eq!((v.generation, v.state), (2, State::Attached));
         assert_eq!(fake.get(&engine).as_deref(), Some("orders:1,2,3"));
+    }
+
+    #[test]
+    fn a_measured_size_is_kept_and_an_unmeasured_volume_stays_unknown() {
+        let (vols, fake) = (Volumes::in_memory(), Fake::new());
+        let engine = shop(&vols, &fake);
+        vols.declare(CHAT, "blog", Kind::Volume, &db(), 1).unwrap();
+        let measured = BTreeMap::from([(engine.clone(), 5_000_000), ("ducky-vol-elsewhere.x.y".to_string(), 7)]);
+        assert_eq!(vols.record_sizes(&measured), Ok(1), "only indexed volumes take a size");
+        assert_eq!(vols.access(CHAT, "shop", "db").unwrap().size, Some(5_000_000));
+        assert_eq!(vols.access(CHAT, "blog", "db").unwrap().size, None, "not measured: no size, never 0");
+        assert_eq!(vols.record_sizes(&measured), Ok(0), "the same size again writes nothing");
+        assert_eq!(vols.record_sizes(&BTreeMap::new()), Ok(0));
+        assert_eq!(vols.access(CHAT, "shop", "db").unwrap().size, Some(5_000_000), "a measurement that left it out keeps the last size");
     }
 
     #[test]

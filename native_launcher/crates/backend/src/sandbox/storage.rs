@@ -781,6 +781,65 @@ pub fn production_disk() -> Option<PodmanDisk> {
     production_disk_from(Some(engine), podman, driver.machine, true, machine_disk, Some(confirm))
 }
 
+// ---------------------------------------------------------------- volume sizes
+
+/// Bytes of one `system df -v` size ("0B", "12.29kB", "1.073GB"): decimal units, as Podman
+/// prints them. None for anything else.
+fn human_bytes(text: &str) -> Option<u64> {
+    let at = text.find(|c: char| c.is_ascii_alphabetic())?;
+    let (number, unit) = text.split_at(at);
+    let number: f64 = number.parse().ok()?;
+    let scale = match unit {
+        "B" => 1.0,
+        "kB" | "KB" => 1e3,
+        "MB" => 1e6,
+        "GB" => 1e9,
+        "TB" => 1e12,
+        "PB" => 1e15,
+        _ => return None,
+    };
+    (number.is_finite() && number >= 0.0).then(|| (number * scale).round() as u64)
+}
+
+/// Each volume's size by engine volume name, from `podman system df -v`'s "Local Volumes"
+/// table: no JSON Podman prints has a size per volume (`-v` refuses `--format json`). A row
+/// that can't be read is left out, so its volume stays unmeasured instead of 0.
+pub fn volume_sizes(table: &str) -> BTreeMap<String, u64> {
+    let mut out = BTreeMap::new();
+    let mut lines = table.lines().skip_while(|l| !l.trim_start().starts_with("Local Volumes space usage")).skip(1).skip_while(|l| l.trim().is_empty());
+    if !lines.next().is_some_and(|header| header.trim_start().starts_with("VOLUME NAME")) {
+        return out;
+    }
+    for line in lines.take_while(|l| !l.trim().is_empty()) {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if let [name, _, .., size] = words.as_slice() {
+            if let Some(bytes) = human_bytes(size) {
+                out.insert(name.to_string(), bytes);
+            }
+        }
+    }
+    out
+}
+
+/// Measures every volume with `podman` (one `system df -v`, which changes nothing) and saves
+/// the sizes in `store`. Answers how many records changed. It walks every volume's files, so
+/// it is slow on big ones: only the inventory's timer thread calls it, never a page's answer.
+pub fn record_volume_sizes(podman: &dyn Fn(&[&str]) -> Result<Vec<u8>, String>, store: &super::volumes::Volumes) -> Result<usize, String> {
+    let table = podman(&["system", "df", "-v"])?;
+    store.record_sizes(&volume_sizes(&String::from_utf8_lossy(&table)))
+}
+
+/// [`record_volume_sizes`] over Ducky's Podman and the live volume index, only while the
+/// engine is already running: [`production_disk`] is None otherwise, so a stopped machine
+/// is never started to measure.
+pub fn measure_volume_sizes() {
+    let Some(disk) = production_disk() else { return };
+    let Ok(store) = super::containers::live_volumes() else { return };
+    if let Err(why) = record_volume_sizes(&*disk.podman, store) {
+        tracing::debug!(%why, "volume sizes were not measured");
+    }
+}
+
 #[cfg(test)]
 mod cleanup_tests {
     use super::*;
@@ -1291,6 +1350,49 @@ mod tests {
         record(&path, "chat-a", &measure(&[vec![("big".into(), half)], vec![("big".into(), half)]], 1.0)).unwrap();
         assert_eq!(fields(&path, "chat-a", 0)["size_warning"], false, "a shared layer is not counted twice");
         assert_eq!(fields(&path, "chat-a", half)["size_warning"], true);
+    }
+
+    #[test]
+    fn volume_sizes_come_from_the_volumes_table_and_an_unreadable_row_stays_unmeasured() {
+        let table = "Images space usage:\n\n\
+            REPOSITORY                  TAG   IMAGE ID  CREATED     SIZE   SHARED SIZE  UNIQUE SIZE  CONTAINERS\n\
+            docker.io/library/postgres  16    abc123    2 days ago  450MB  0B           450MB        1\n\n\
+            Containers space usage:\n\n\
+            CONTAINER ID  IMAGE  COMMAND  LOCAL VOLUMES  SIZE  CREATED  STATUS  NAMES\n\n\
+            Local Volumes space usage:\n\n\
+            VOLUME NAME                   LINKS  SIZE\n\
+            ducky-vol-chat-1.shop.db      1      1.5GB\n\
+            ducky-vol-chat-1.shop.cache   0      12.29kB\n\
+            ducky-vol-chat-1.blog.data    0      0B\n\
+            ducky-vol-chat-1.odd.data     0      lots\n";
+        let sizes = volume_sizes(table);
+        assert_eq!(sizes.get("ducky-vol-chat-1.shop.db"), Some(&1_500_000_000));
+        assert_eq!(sizes.get("ducky-vol-chat-1.shop.cache"), Some(&12_290));
+        assert_eq!(sizes.get("ducky-vol-chat-1.blog.data"), Some(&0), "a measured empty volume is 0");
+        assert_eq!(sizes.get("ducky-vol-chat-1.odd.data"), None, "an unreadable size stays unmeasured");
+        assert!(!sizes.contains_key("docker.io/library/postgres"), "image rows are not volumes");
+        assert!(volume_sizes("Error: the machine is not running").is_empty());
+        assert!(volume_sizes("Local Volumes space usage:\n\nVOLUME NAME  LINKS  SIZE\n").is_empty());
+    }
+
+    #[test]
+    fn measured_sizes_reach_the_volume_index_and_a_failed_read_keeps_the_last() {
+        use crate::sandbox::volumes::{Kind, Volumes};
+        let vols = Volumes::in_memory();
+        let engine = vols.declare("chat-1", "shop", Kind::Volume, &serde_json::json!({"db": null}), 1).unwrap()["db"].clone();
+        let asked = Mutex::new(Vec::new());
+        let changed = record_volume_sizes(
+            &|args: &[&str]| -> Result<Vec<u8>, String> {
+                asked.lock().unwrap().push(args.join(" "));
+                Ok(format!("Local Volumes space usage:\n\nVOLUME NAME  LINKS  SIZE\n{engine}  1  2MB\n").into_bytes())
+            },
+            &vols,
+        );
+        assert_eq!(changed, Ok(1));
+        assert_eq!(vols.access("chat-1", "shop", "db").unwrap().size, Some(2_000_000));
+        assert_eq!(*asked.lock().unwrap(), ["system df -v"], "one read, nothing changed in the engine");
+        assert!(record_volume_sizes(&|_: &[&str]| -> Result<Vec<u8>, String> { Err("the machine is not running".to_string()) }, &vols).is_err());
+        assert_eq!(vols.access("chat-1", "shop", "db").unwrap().size, Some(2_000_000), "a failed read keeps the last size");
     }
 
     #[test]

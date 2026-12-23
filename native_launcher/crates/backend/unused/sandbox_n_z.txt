@@ -143,4 +143,3 @@ sandbox/volumes.rs::in_memory | test: an index with no file, for tests
 sandbox/volumes.rs::link | later: why a volume is kept (a restored copy or a rollback); the Volumes page doesn't show it yet
 sandbox/volumes.rs::prunable | old: automatic pruning goes through clear (mod.rs prune_now_and_then), which keeps every named volume
 sandbox/volumes.rs::record_bind | later: lists bind-mounted sandbox folders a clear deletes; nothing records them, so a clear's deleted_bind_mounts is always empty
-sandbox/volumes.rs::record_size | lost: every volume shows 0 MB on the Volumes page and a backup's space check counts it as 0 bytes, because no measured size is ever saved (panel.rs volume_info size_mb, backup::preflight)

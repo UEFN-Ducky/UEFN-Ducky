@@ -44,6 +44,12 @@ pub static ENGINE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// The timer loop ticks about this often while watched.
 pub const LOOP_PACE_MS: u64 = 1_000;
 
+/// How often the timer measures volume sizes: `system df -v` walks every volume's files.
+pub const VOLUME_SIZES_EVERY_MS: u64 = 10 * 60_000;
+
+/// What the timer runs to measure volume sizes ([`Inventory::set_sizer`]).
+pub type Sizer = Arc<dyn Fn() + Send + Sync>;
+
 /// The resource kinds the dashboard lists, one batch each.
 pub const KINDS: &[&str] = &["service", "stack", "volume", "image", "network", "cluster"];
 
@@ -284,7 +290,14 @@ fn shared_in(slot: &std::sync::OnceLock<Arc<Inventory>>, engine: impl FnOnce() -
     let engine: Arc<dyn vm::Engine> = Arc::from(engine()?);
     // The install-wide owner `vm::guest` uses for its own podman calls.
     let probe = Arc::new(PodmanProbe::new(engine, vm::OwnerKey::new("ducky", "box")).with_clusters(vm::cluster::list));
-    Some(slot.get_or_init(|| Inventory::new(probe, KINDS, system_clock())).clone())
+    Some(
+        slot.get_or_init(|| {
+            let inv = Inventory::new(probe, KINDS, system_clock());
+            inv.set_sizer(Arc::new(super::storage::measure_volume_sizes));
+            inv
+        })
+        .clone(),
+    )
 }
 
 /// Every owned service as the shared inventory last listed it, for the baseline monitor
@@ -502,6 +515,12 @@ struct State {
     loops_started: usize,
     /// Time between the loop's ticks; None runs no loop (tests drive `tick` themselves).
     pace_ms: Option<u64>,
+    /// Measures volume sizes; None measures nothing.
+    sizer: Option<Sizer>,
+    /// A measurement is running on its own thread.
+    sizing: bool,
+    /// When the last measurement started.
+    sized_ms: Option<u64>,
 }
 
 impl State {
@@ -553,6 +572,9 @@ impl Inventory {
                 looping: false,
                 loops_started: 0,
                 pace_ms: Some(LOOP_PACE_MS),
+                sizer: None,
+                sizing: false,
+                sized_ms: None,
             }),
             done: Condvar::new(),
         })
@@ -755,6 +777,32 @@ impl Inventory {
         self.lock().pace_ms = pace.map(|d| d.as_millis() as u64);
     }
 
+    /// What the timer runs every [`VOLUME_SIZES_EVERY_MS`] while watched and the engine is
+    /// awake, so the Volumes page and a backup's space check read a measured size.
+    pub fn set_sizer(&self, sizer: Sizer) {
+        self.lock().sizer = Some(sizer);
+    }
+
+    /// Starts a measurement on its own thread: `system df -v` can take long on big volumes,
+    /// and the timer (and every read waiting on a listing) must not wait for it.
+    fn size_volumes(&self, now: u64) {
+        let sizer = {
+            let mut s = self.lock();
+            let Some(sizer) = s.sizer.clone().filter(|_| !s.sizing) else { return };
+            s.sizing = true;
+            s.sized_ms = Some(now);
+            sizer
+        };
+        let weak = self.me.clone();
+        std::thread::spawn(move || {
+            // A panic in the measurement must not leave `sizing` set for good.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&*sizer));
+            if let Some(inv) = weak.upgrade() {
+                inv.lock().sizing = false;
+            }
+        });
+    }
+
     /// One plain thread calling `tick` about every `pace_ms` while watched; it ends when
     /// nobody watches (checked and cleared under one lock, so a touch never finds a dying loop).
     fn ensure_loop(&self) {
@@ -791,13 +839,14 @@ impl Inventory {
     /// The timer. Lists the kinds that need it and returns how many it listed.
     pub fn tick(&self) -> usize {
         let now = (self.clock)();
-        let due: Vec<String> = {
+        let (due, size_due): (Vec<String>, bool) = {
             let s = self.lock();
             if !s.watched(now) {
                 return 0; // closed menu and tab: the cache answers
             }
             let polling = !s.events_live;
-            s.shelves
+            let due = s
+                .shelves
                 .iter()
                 .filter(|(_, sh)| {
                     !sh.busy
@@ -806,16 +855,23 @@ impl Inventory {
                             || (polling && sh.last_try_ms.is_none_or(|t| now.saturating_sub(t) >= INTERVAL_MS)))
                 })
                 .map(|(k, _)| k.clone())
-                .collect()
+                .collect();
+            let size_due = s.sizer.is_some() && !s.sizing && s.sized_ms.is_none_or(|t| now.saturating_sub(t) >= VOLUME_SIZES_EVERY_MS);
+            (due, size_due)
         };
-        if due.is_empty() {
+        if due.is_empty() && !size_due {
             return 0;
         }
-        SAMPLER_TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !due.is_empty() {
+            SAMPLER_TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let engine = self.probe.state();
         self.set_engine(engine.clone());
         if !awake(&engine) {
             return 0; // never wake a sleeping engine on a timer
+        }
+        if size_due {
+            self.size_volumes(now);
         }
         due.iter().filter(|k| self.refresh(k).is_some()).count()
     }
@@ -968,6 +1024,35 @@ pub(crate) mod tests {
         let (ticks_after, calls_after) = read();
         assert!(ticks_after > ticks, "sampler_ticks");
         assert!(calls_after >= calls + KINDS.len() as u64, "engine_calls");
+    }
+
+    #[test]
+    fn the_timer_measures_volume_sizes_only_while_watched_and_awake_and_not_again_too_soon() {
+        let (inv, probe, t) = setup(EngineState::Ready, 1);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counted = runs.clone();
+        inv.set_sizer(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }));
+        inv.tick();
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "nobody watches: nothing measured");
+        let _v = inv.watch();
+        *probe.engine.lock().unwrap() = EngineState::Sleeping;
+        inv.tick();
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "a sleeping engine is never woken to measure");
+        *probe.engine.lock().unwrap() = EngineState::Ready;
+        assert_eq!(inv.tick(), KINDS.len(), "the listing is not held up by the measurement");
+        assert!(wait_until(|| runs.load(Ordering::SeqCst) == 1), "measured once the engine is awake");
+        assert!(wait_until(|| !inv.lock().sizing), "the measurement's thread finished");
+        t.fetch_add(INTERVAL_MS, Ordering::SeqCst);
+        inv.tick();
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "not again inside its own interval");
+        t.fetch_add(VOLUME_SIZES_EVERY_MS, Ordering::SeqCst);
+        inv.tick();
+        assert!(wait_until(|| runs.load(Ordering::SeqCst) == 2), "measured again after it");
     }
 
     /// A test inventory whose loop ticks every 5 ms of real time (the fake clock stays put).
@@ -1279,6 +1364,7 @@ pub(crate) mod tests {
         let inv = shared_in(&slot, || Some(Box::new(vm::FakeEngine::sleeping()) as Box<dyn vm::Engine>)).unwrap();
         let snap = inv.snapshot("service").unwrap();
         assert!(!snap.known && snap.revision == 0 && snap.last_seen_ms.is_none());
+        assert!(inv.lock().sizer.is_some(), "the shared inventory measures volume sizes on its timer");
     }
 
     #[test]
