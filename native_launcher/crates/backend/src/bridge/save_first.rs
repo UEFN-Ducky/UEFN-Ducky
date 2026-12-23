@@ -45,6 +45,33 @@ pub async fn verse_skip_active() -> bool {
     true
 }
 
+/// Run in UEFN: the open level closed without saving and loaded from disk, so its Verse
+/// devices find their classes again.
+const RELOAD_LEVEL: &str = r#"
+world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
+path = world.get_path_name().split(".")[0] if world else ""
+result = {"level": path, "loaded": bool(path and level_sub.load_level(path))}
+"#;
+
+/// `uefn_popups.reload_level_after_clean_build`: Verse builds clean again, so a level that
+/// was opened past its Verse errors is loaded from disk and saving works again. None when
+/// nothing was skipped; `{loaded: false, error}` leaves saving off.
+pub async fn reload_level_after_clean_build(chat: &str) -> Option<Value> {
+    if !verse_skip_active().await {
+        return None;
+    }
+    let failed = |why: &str| Some(json!({"loaded": false, "error": why.chars().take(300).collect::<String>()}));
+    let out = match listener().send(chat, "execute_python", &json!({"code": RELOAD_LEVEL}), 120.0).await {
+        Ok(out) => out,
+        Err(error) => return failed(error.message()),
+    };
+    if out["result"]["loaded"] == true {
+        let _ = tokio::fs::remove_file(crate::app_data_dir().join(SKIP_FILE)).await;
+        return Some(out["result"].clone());
+    }
+    failed(out["stderr"].as_str().filter(|said| !said.trim().is_empty()).unwrap_or("load_level returned false"))
+}
+
 /// Save every dirty package through the listener when it answers its health check within
 /// 0.5 s. Best-effort: offline or a failed save leaves the watchdog to press the prompt.
 pub async fn presave_dirty_packages() {

@@ -250,8 +250,7 @@ pub async fn urc_push(_api: Arc<Api>, _args: Fields) -> Result<Value, String> {
 // ------------------------------------------------------------------ the agents' Verse tools
 // (`backend/tools/verse/verse_diagnostics.py`)
 //
-// ponytail: a build answers when it ends or fails (no popup / still-building answers,
-// no compile hints, verse stats or level reload after a clean build).
+// ponytail: a build answers when it ends or fails; Python also answers "a popup holds it".
 
 const OFFLINE_SCAN_NOTE: &str = "Offline LSP scan. It does NOT detect effect (no_rollback/transacts), module-access, or ambiguous-identifier \
                                  errors. Run workspace_compile_verse before wire_*/set_verse_editable/set_npc_definition_behavior.";
@@ -521,6 +520,17 @@ fn count_build(result: &str, took: std::time::Duration) {
     uefn_events::send(uefn_events::verse_build(result, took.as_secs_f64()));
 }
 
+/// What a failed build says about itself: a fix for each error code (`compile_hints`), and
+/// the codes and files `ducky_get_errors` sums up (`verse_stats`). Only a file an error names
+/// counts: the answer lists the whole project.
+fn build_errors(said: &str) -> (Vec<Value>, Value, Value) {
+    static FILE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"([\w\-./\\]+\.verse)\([\d, ]+\)\s*:\s*Script error").expect("a fixed pattern"));
+    let hints = crate::tools::verse::compile_hints::hints_for(said);
+    let codes: Fields = hints.iter().map(|hint| (pystr(&hint["code"]), hint["count"].clone())).collect();
+    let files: std::collections::BTreeSet<&str> = FILE.captures_iter(said).filter_map(|found| found.get(1)).map(|file| file.as_str()).filter(|file| !file.to_lowercase().contains("digest")).collect();
+    (hints, codes.into(), json!(files))
+}
+
 async fn compile_verse_steps(_args: &Value, who: &Value, step: &std::sync::Mutex<&'static str>) -> Out {
     if let Some(away) = crate::panel_rest::editor_tools::uefn_on_pc() {
         return Ok(away);
@@ -569,15 +579,22 @@ async fn compile_verse_steps(_args: &Value, who: &Value, step: &std::sync::Mutex
     }
     let mut payload = json!({"compile": result, "diagnostics": scan_said});
     if errors != 0 {
+        let (hints, codes, files) = build_errors(&format!("{payload}\n{}", pystr(&workflow::status()["last_log"])));
+        crate::tools_ext::verse_stats::record_compile(&codes, &files).await;
+        payload["hints"] = hints.into();
         payload["next"] = json!("Load skill_read_subskill('verse','compile_errors'), fix each reported line, rebuild.");
         return Ok(payload);
+    }
+    let chat = who["conv_id"].as_str().unwrap_or_default();
+    at(step, "level reload");
+    if let Some(reloaded) = crate::bridge::save_first::reload_level_after_clean_build(chat).await {
+        payload["level_reloaded"] = reloaded;
     }
     let mount = if place.root.is_empty() { String::new() } else { crate::panel_rest::editor_tools::mount_name(&place.root) };
     let name = mount.trim().trim_matches(['/', '\\']).to_string();
     let directory = if name.is_empty() { "/_Verse".to_string() } else { format!("/{name}/_Verse") };
     let params = json!({"directory": directory, "recursive": true, "limit": 40, "fields": ["path"]});
     at(step, "classes");
-    let chat = who["conv_id"].as_str().unwrap_or_default();
     payload["verse_classes"] = match crate::bridge::listener::listener().send(chat, "search_assets", &params, 15.0).await {
         Ok(found) => Some(found["assets"].clone()).filter(truthy).unwrap_or(json!([])),
         Err(failed) => json!({"unavailable": failed.message().chars().take(160).collect::<String>(), "directory": directory}),
@@ -642,6 +659,21 @@ pub async fn save_verse_file_cache(api: Arc<Api>, args: Fields) -> Result<Value,
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+
+    #[test]
+    fn a_failed_build_names_the_fix_and_only_the_files_with_errors() {
+        use serde_json::json;
+        // As UEFN answers it, beside the scan's list of every file.
+        let said = json!({
+            "compile": {"numErrors": 3, "messages": ["Content/Verse/HUD/score.verse(12,4, 12,9) : Script error 3506: Unknown identifier",
+                        "Content/Verse/HUD/score.verse(20,1, 20,2) : Script error 3506: Unknown identifier",
+                        "Content/Assets.digest.verse(1,1, 1,2) : Script error 9002: missing"]},
+            "diagnostics": {"files": [{"path": "content/verse/player.verse", "errors": 0}]},
+        });
+        let (hints, codes, files) = super::build_errors(&said.to_string());
+        assert_eq!((codes, files), (json!({"3506": 2, "9002": 1}), json!(["Content/Verse/HUD/score.verse"])));
+        assert!(hints[0]["hint"].as_str().unwrap().starts_with("Unknown identifier/member: search_verse_digest"), "{hints:?}");
+    }
 
     #[test]
     fn a_compile_answers_within_its_budget() {

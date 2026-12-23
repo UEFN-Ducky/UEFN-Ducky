@@ -25,6 +25,7 @@ class FakeListener:
 
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
+        self.answers: dict[str, Any] = {}  # a command's own result, for a test that needs one
         self.current = ""
         self.release = threading.Event()
         fake = self
@@ -54,7 +55,8 @@ class FakeListener:
                 if command == "fail_cmd":
                     return self._send(200, {"success": False, "error": "boom", "traceback": "Traceback: line 1"})
                 count = sum(1 for c in fake.calls if c.get("command") == command)
-                self._send(200, {"success": True, "result": {"command": command, "params": params, "count": count}})
+                said = fake.answers.get(command, {"command": command, "params": params, "count": count})
+                self._send(200, {"success": True, "result": said})
 
             def log_message(self, *args: Any) -> None:
                 pass

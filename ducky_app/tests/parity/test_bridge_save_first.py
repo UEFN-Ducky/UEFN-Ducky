@@ -8,6 +8,7 @@ presses a window on this PC (Python's watchdog is not run, Rust's is off under t
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -23,6 +24,13 @@ class PythonSaveFirst(PythonBridge):
             workflow._presave_dirty_packages()
 
 
+    def reload(self, port: int) -> dict | None:
+        from backend.tools.core import uefn_popups
+
+        self.client.set_port_override(port)
+        return uefn_popups.reload_level_after_clean_build()
+
+
 class RustSaveFirst:
     def __init__(self, backend) -> None:
         self.backend = backend
@@ -30,6 +38,11 @@ class RustSaveFirst:
     def around(self, port: int, command: str) -> None:
         status, reply = self.backend.request("/__rs/bridge/save_first", {"port": port, "command": command})
         assert status == 200 and reply == {"ran": True}, reply
+
+    def reload(self, port: int) -> dict | None:
+        status, reply = self.backend.request("/__rs/bridge/save_first", {"port": port, "reload": True})
+        assert status == 200, reply
+        return reply["reloaded"]
 
     def close(self) -> None:
         self.backend.close()
@@ -70,9 +83,27 @@ def test_no_listener_still_builds(side) -> None:
     side.around(_free_port(), "compileProject")  # no answer to the health check: nothing sent, no error
 
 
-def test_a_level_opened_past_verse_errors_is_not_saved(side, listener, tmp_path) -> None:
+def _opened_past_verse_errors(tmp_path) -> Path:
     skip = tmp_path / "UEFN-Ducky" / "uefn_verse_skip.json"
     skip.parent.mkdir(parents=True, exist_ok=True)
     skip.write_text(json.dumps({"at": 1}), encoding="utf-8")  # no recorded UEFN: the skip holds
+    return skip
+
+
+def test_a_level_opened_past_verse_errors_is_not_saved(side, listener, tmp_path) -> None:
+    _opened_past_verse_errors(tmp_path)
     side.around(listener.port, "compileProject")
     assert listener.calls == []
+
+
+def test_a_clean_build_reloads_that_level_and_saving_works_again(side, listener, tmp_path) -> None:
+    assert side.reload(listener.port) is None and listener.calls == []  # nothing was skipped
+    skip = _opened_past_verse_errors(tmp_path)
+    listener.answers["execute_python"] = {"result": {"level": "/Isle/Isle", "loaded": False}, "stdout": "", "stderr": "no such level"}
+    assert side.reload(listener.port) == {"loaded": False, "error": "no such level"}
+    assert skip.exists()  # still not safe to save
+    listener.answers["execute_python"] = {"result": {"level": "/Isle/Isle", "loaded": True}, "stdout": "", "stderr": ""}
+    assert side.reload(listener.port) == {"level": "/Isle/Isle", "loaded": True}
+    assert "level_sub.load_level(path)" in listener.calls[-1]["params"]["code"]
+    side.around(listener.port, "compileProject")
+    assert _saves(listener)[-1] == ("save_all_dirty", {"content": True, "maps": True})

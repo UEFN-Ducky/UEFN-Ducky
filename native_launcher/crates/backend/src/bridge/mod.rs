@@ -65,10 +65,14 @@ pub fn routes(api: Arc<Api>) -> Router {
         let taken = gateway::try_lease(body["chat"].as_str().unwrap_or_default(), body["op"].as_str().unwrap_or_default()).await;
         Json(json!({"taken": taken, "holder": gateway::lease_holder().await}))
     };
-    // A build or push's save-first step, with `work` standing in for the workflow request.
+    // A build or push's save-first step, with `work` standing in for the workflow request; or
+    // (`reload`) what a clean build does for a level opened past its Verse errors.
     let save_first = |Json(body): Json<Value>| async move {
         if let Some(port) = body["port"].as_u64().and_then(|p| u16::try_from(p).ok()) {
             listener::listener().set_port(port);
+        }
+        if body["reload"] == true {
+            return Json(json!({"reloaded": save_first::reload_level_after_clean_build("").await}));
         }
         let ran = save_first::around(body["command"].as_str().unwrap_or_default(), async { true }).await;
         Json(json!({"ran": ran}))
