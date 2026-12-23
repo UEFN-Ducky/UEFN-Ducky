@@ -18,85 +18,39 @@
 #   later  kept on purpose (say for what)
 #   ?      nobody has looked yet; the check fails while one is left
 
-panel_chats/context_limit.rs::DEFAULT_SHARE | ?
-panel_chats/context_limit.rs::FALLBACK_TOKENS | ?
-panel_chats/context_limit.rs::HANDOFF_SHARE | ?
-panel_chats/context_limit.rs::STEP | ?
-panel_chats/context_limit.rs::TABLE | ?
-panel_chats/context_limit.rs::TOKENS | ?
-panel_chats/context_limit.rs::base_key | ?
-panel_chats/context_limit.rs::clear_request | ?
-panel_chats/context_limit.rs::commas | ?
-panel_chats/context_limit.rs::default_limit | ?
-panel_chats/context_limit.rs::fresh_base | ?
-panel_chats/context_limit.rs::fresh_key | ?
-panel_chats/context_limit.rs::handoff_prompt | ?
-panel_chats/context_limit.rs::measure_base_next | ?
-panel_chats/context_limit.rs::over_limit | ?
-panel_chats/context_limit.rs::parse_tokens | ?
-panel_chats/context_limit.rs::requested_handoff | ?
-panel_chats/context_limit.rs::resolve_limit | ?
-panel_chats/context_limit.rs::step_limit | ?
-panel_chats/context_limit.rs::text | ?
-panel_chats/conversations.rs::set_fake_catalog | ?
-panel_chats/errors.rs::replay | ?
-panel_chats/file_range.rs::MAX_RANGE_CHUNK | ?
-panel_chats/file_range.rs::parse_range | ?
-panel_chats/file_range.rs::plan | ?
-panel_chats/file_range.rs::py_int | ?
-panel_chats/file_range.rs::spec | ?
-panel_chats/live_runs.rs::GRACE_S | ?
-panel_chats/live_runs.rs::LIVE | ?
-panel_chats/live_runs.rs::Writers | ?
-panel_chats/live_runs.rs::add | ?
-panel_chats/live_runs.rs::add_live_run_id | ?
-panel_chats/live_runs.rs::discard | ?
-panel_chats/live_runs.rs::discard_live_run_id | ?
-panel_chats/live_runs.rs::live | ?
-panel_chats/live_runs.rs::recent | ?
-panel_chats/live_runs.rs::recent_agent_writer | ?
-panel_chats/live_runs.rs::replay | ?
-panel_chats/live_runs.rs::set_live_writer | ?
-panel_chats/live_runs.rs::set_writer | ?
-panel_chats/mod.rs::probe | ?
-panel_chats/mod.rs::routes | ?
-panel_chats/permissions.rs::probe | ?
-panel_chats/saves.rs::heal_usage_orphaned_turns_for_project | ?
-panel_chats/seat_queue.rs::Drain | ?
-panel_chats/seat_queue.rs::ENDED_OK | ?
-panel_chats/seat_queue.rs::Fake | ?
-panel_chats/seat_queue.rs::LAG_HOLD_MS | ?
-panel_chats/seat_queue.rs::Line | ?
-panel_chats/seat_queue.rs::NO_CAP | ?
-panel_chats/seat_queue.rs::STALE_S | ?
-panel_chats/seat_queue.rs::START_FAILED | ?
-panel_chats/seat_queue.rs::Slots | ?
-panel_chats/seat_queue.rs::WAVE_GAP_S | ?
-panel_chats/seat_queue.rs::WAVE_SIZE | ?
-panel_chats/seat_queue.rs::and | ?
-panel_chats/seat_queue.rs::drain | ?
-panel_chats/seat_queue.rs::drop_seat | ?
-panel_chats/seat_queue.rs::is_busy | ?
-panel_chats/seat_queue.rs::is_starting | ?
-panel_chats/seat_queue.rs::lag_sample | ?
-panel_chats/seat_queue.rs::lagging | ?
-panel_chats/seat_queue.rs::limit | ?
-panel_chats/seat_queue.rs::next_wave | ?
-panel_chats/seat_queue.rs::on_turn_end | ?
-panel_chats/seat_queue.rs::pc_limit | ?
-panel_chats/seat_queue.rs::replay | ?
-panel_chats/seat_queue.rs::request | ?
-panel_chats/seat_queue.rs::room | ?
-panel_chats/seat_queue.rs::run | ?
-panel_chats/seat_queue.rs::running | ?
-panel_chats/seat_queue.rs::set_run_at_once | ?
-panel_chats/seat_queue.rs::start_failed | ?
-panel_chats/seat_queue.rs::started | ?
-panel_chats/seat_queue.rs::status | ?
-panel_chats/send.rs::probe_rewind | ?
-panel_chats/send.rs::set_fake_provider | ?
-panel_chats/steer.rs::replay | ?
-panel_chats/visible.rs::shown | ?
+panel_chats/context_limit.rs::DEFAULT_SHARE | lost: the chat size limit (setting `context_limit_tokens`, a chat's own limit, a step's `Context: 200k` line) starts no team member fresh any more; only the 300K/500K/700K checkpoints ask. Old caller: team_keeper.py::_wake_member (cl.over_limit)
+panel_chats/context_limit.rs::FALLBACK_TOKENS | lost: part of the chat size limit (see DEFAULT_SHARE)
+panel_chats/context_limit.rs::HANDOFF_SHARE | lost: the handoff budget a member gets when the size limit starts it fresh (see DEFAULT_SHARE)
+panel_chats/context_limit.rs::STEP | lost: reads a step's `Context: 200k` line for the size limit (see DEFAULT_SHARE)
+panel_chats/context_limit.rs::TABLE | host: the `fresh_session:` / `fresh_base:` rows are read by the plugin host's runner (coding_agents/session_refresh.py::take_agent_request, through frontend/ui_web/context_limit.py)
+panel_chats/context_limit.rs::TOKENS | lost: reads `200k` / `1.5m` for the size limit (see DEFAULT_SHARE)
+panel_chats/context_limit.rs::base_key | host: coding_agents/session_refresh.py::take_agent_request (measure_base_next in frontend/ui_web/context_limit.py)
+panel_chats/context_limit.rs::clear_request | host: coding_agents/session_refresh.py::take_agent_request uses up the `ducky_fresh_session` request
+panel_chats/context_limit.rs::commas | lost: prints the handoff budget for the size limit (see DEFAULT_SHARE)
+panel_chats/context_limit.rs::default_limit | lost: the setting / 95% of the model's window for the size limit (see DEFAULT_SHARE)
+panel_chats/context_limit.rs::fresh_base | lost: only the size limit's check measures growth past a fresh session's base (see DEFAULT_SHARE)
+panel_chats/context_limit.rs::fresh_key | host: coding_agents/session_refresh.py::take_agent_request reads the `ducky_fresh_session` request
+panel_chats/context_limit.rs::handoff_prompt | lost: the "your context is full" handoff ask a member got before the size limit started it fresh (see DEFAULT_SHARE)
+panel_chats/context_limit.rs::measure_base_next | host: coding_agents/session_refresh.py::take_agent_request records the fresh base after a requested fresh start
+panel_chats/context_limit.rs::over_limit | lost: the size limit check itself (see DEFAULT_SHARE); team_keeper.py::_wake_member called it before each member's wake
+panel_chats/context_limit.rs::parse_tokens | lost: reads the limit for the size limit check (see DEFAULT_SHARE)
+panel_chats/context_limit.rs::requested_handoff | host: coding_agents/session_refresh.py::take_agent_request turns a `ducky_fresh_session` request into the next turn's fresh start
+panel_chats/context_limit.rs::resolve_limit | lost: picks step, chat, setting or window for the size limit (see DEFAULT_SHARE)
+panel_chats/context_limit.rs::step_limit | lost: a step's `Context:` line for the size limit (see DEFAULT_SHARE)
+panel_chats/context_limit.rs::text | lost: only the size limit's readers use it (see DEFAULT_SHARE)
+panel_chats/conversations.rs::set_fake_catalog | test: the parity test routes' stand-in model list
+panel_chats/errors.rs::replay | test
+panel_chats/file_range.rs | old: files/serve.rs (parse_range, file_range, MAX_RANGE_CHUNK) serves byte ranges so a video can seek; to be deleted
+panel_chats/live_runs.rs::replay | test
+panel_chats/mod.rs::probe | test
+panel_chats/mod.rs::routes | test
+panel_chats/permissions.rs::probe | test
+panel_chats/saves.rs::heal_usage_orphaned_turns_for_project | old: saves.rs::heal_at_boot (called from api/account.rs) heals every project's dead turns at start; to be deleted
+panel_chats/seat_queue.rs | lost: a team's seats no longer start in waves, and the PC seat cap and the card's "Run at once" do nothing: every seat starts at once. Old caller: team_keeper.py::_enqueue (seat_queue.py). Already a step: "Start a team's seats in waves"
+panel_chats/send.rs::probe_rewind | test
+panel_chats/send.rs::set_fake_provider | test: the parity test routes (lib.rs) and tests/video_attachments.rs
+panel_chats/steer.rs::replay | test
+panel_chats/visible.rs::shown | later: for hidden chats to get one status line a second through agent_host/batching.rs::Batcher; today every chat's events go to the window live (agent::turn::push), so nothing is missing, only unthrottled
 panel_misc/mod.rs::routes | ?
 panel_misc/pacer.rs::frame_json | ?
 panel_misc/pacer.rs::probe | ?
