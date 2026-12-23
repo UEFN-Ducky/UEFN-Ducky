@@ -18,126 +18,126 @@
 #   later  kept on purpose (say for what)
 #   ?      nobody has looked yet; the check fails while one is left
 
-agent/turn/agents.rs::TWIN | ?
-agent/turn/agents.rs::chat_probe | ?
-agent/turn/agents.rs::confirm | ?
-agent/turn/agents.rs::hub_json | ?
-agent/turn/agents.rs::member_hub_probe | ?
-agent/turn/agents.rs::probe | ?
-agent/turn/agents.rs::said_yes | ?
-agent/turn/agents.rs::start_chat_and_wait | ?
-agent/turn/agents.rs::twin_title | ?
-agent/turn/agents.rs::yes_no_params | ?
-agent/turn/blocks.rs::clear_tool_index_cache | ?
-agent/turn/blocks.rs::list | ?
-agent/turn/blocks.rs::nested_mcp_plan_tool_names | ?
-agent/turn/blocks.rs::owner_from | ?
-agent/turn/blocks.rs::plugin_destructive_tool_names | ?
-agent/turn/blocks.rs::probe | ?
-agent/turn/capabilities.rs::allow_destructive_execution | ?
-agent/turn/capabilities.rs::probe | ?
-agent/turn/capabilities.rs::supports_batch_complete | ?
-agent/turn/capabilities.rs::supports_vision | ?
-agent/turn/capabilities.rs::supports_web_search | ?
-agent/turn/categories.rs::TESTER_PROFILE_TOOLS | ?
-agent/turn/categories.rs::VERSE_API | ?
-agent/turn/categories.rs::effective_builtin_group_ids | ?
-agent/turn/categories.rs::is_tester_profile | ?
-agent/turn/categories.rs::probe | ?
-agent/turn/categories.rs::profile_detail_text | ?
-agent/turn/chat.rs::probe | ?
-agent/turn/chat.rs::run_chat_turn | ?
-agent/turn/context.rs::last_user_message | ?
-agent/turn/extras.rs::DEFAULT_MIN_CHARS | ?
-agent/turn/extras.rs::dedupe_exact_blocks | ?
-agent/turn/extras.rs::ensure_thinking_menu | ?
-agent/turn/extras.rs::level_id | ?
-agent/turn/extras.rs::normalize_thinking_effort | ?
-agent/turn/extras.rs::probe | ?
-agent/turn/extras.rs::split_blocks | ?
-agent/turn/extras.rs::validate_mode | ?
-agent/turn/history.rs::last_user_payload | ?
-agent/turn/keeper.rs::Scripted | ?
-agent/turn/keeper.rs::listed | ?
-agent/turn/keeper.rs::probe | ?
-agent/turn/keeper.rs::start_members | ?
-agent/turn/lanes.rs::DIGITS | ?
-agent/turn/lanes.rs::Ended | ?
-agent/turn/lanes.rs::LANES | ?
-agent/turn/lanes.rs::QUOTED | ?
-agent/turn/lanes.rs::STOP_TEXT | ?
-agent/turn/lanes.rs::STOP_THRESHOLD | ?
-agent/turn/lanes.rs::WS | ?
-agent/turn/lanes.rs::await_cancellable | ?
-agent/turn/lanes.rs::in_lane | ?
-agent/turn/lanes.rs::normalize_error | ?
-agent/turn/lanes.rs::note_failure | ?
-agent/turn/lanes.rs::note_success | ?
-agent/turn/lanes.rs::probe | ?
-agent/turn/lanes.rs::reset_all | ?
-agent/turn/lanes.rs::should_stop | ?
-agent/turn/lanes.rs::stop_payload | ?
-agent/turn/lanes.rs::streak_key | ?
-agent/turn/media.rs::CAPTURE_TOOLS | ?
-agent/turn/media.rs::MAX_VISION_BYTES | ?
-agent/turn/media.rs::anthropic_user_content | ?
-agent/turn/media.rs::b64 | ?
-agent/turn/media.rs::blocks | ?
-agent/turn/media.rs::capture_attachments | ?
-agent/turn/media.rs::gemini_user_parts | ?
-agent/turn/media.rs::is_capture_tool | ?
-agent/turn/media.rs::media_attachments | ?
-agent/turn/media.rs::mmss | ?
-agent/turn/media.rs::omitted_note | ?
-agent/turn/media.rs::openai_user_content | ?
-agent/turn/media.rs::probe | ?
-agent/turn/media.rs::readable_copy_needed | ?
-agent/turn/media.rs::readable_copy_path | ?
-agent/turn/media.rs::result_object | ?
-agent/turn/media.rs::s | ?
-agent/turn/media.rs::transcript_text | ?
-agent/turn/media.rs::video_frames | ?
-agent/turn/media.rs::video_note | ?
-agent/turn/mod.rs::ScriptedModel | ?
-agent/turn/mod.rs::ScriptedTools | ?
-agent/turn/mod.rs::confirm_probe | ?
-agent/turn/mod.rs::fmt_of | ?
-agent/turn/mod.rs::from_json | ?
-agent/turn/mod.rs::input_of | ?
-agent/turn/mod.rs::new | ?
-agent/turn/mod.rs::plain | ?
-agent/turn/mod.rs::probe | ?
-agent/turn/mod.rs::question_probe | ?
-agent/turn/mod.rs::routes | ?
-agent/turn/mod.rs::scripted_turn | ?
-agent/turn/mod.rs::text | ?
-agent/turn/mod.rs::turn_events | ?
-agent/turn/questions.rs::STOPPED | ?
-agent/turn/questions.rs::answer_of | ?
-agent/turn/questions.rs::ask | ?
-agent/turn/questions.rs::drop_for_conv | ?
-agent/turn/questions.rs::drop_one | ?
-agent/turn/questions.rs::forget | ?
-agent/turn/questions.rs::has_open | ?
-agent/turn/questions.rs::is_answer | ?
-agent/turn/questions.rs::now | ?
-agent/turn/questions.rs::pending_questions | ?
-agent/turn/questions.rs::respond | ?
-agent/turn/questions.rs::wait | ?
-agent/turn/questions.rs::wait_for_answers | ?
-agent/turn/questions.rs::with_free_text | ?
-agent/turn/run.rs::Ask | ?
-agent/turn/toolsets.rs::NATIVE_READ_TOOLS | ?
-agent/turn/toolsets.rs::PERMISSION_PROMPT_TOOL | ?
-agent/turn/toolsets.rs::mode_permission_answer | ?
-agent/turn/toolsets.rs::selection_context_text | ?
-agent/turn/toolsets.rs::tools_used_in_history | ?
-agent/turn/video.rs::AUTO_FRAMES_CAP | ?
-agent/turn/video.rs::GEMINI_INLINE_BUDGET | ?
-agent/turn/video.rs::GEMINI_INLINE_MAX_BYTES | ?
-agent/turn/video.rs::apply_media_budget | ?
-agent/turn/video.rs::gemini_inline_mime | ?
-agent/turn/video.rs::media_limits | ?
+agent/turn/agents.rs::TWIN | old: ducky_recycle_member keeps the same chat and gives it a fresh session (agent/teams/tools.rs::recycle_member), so no "(v2)" twin is named
+agent/turn/agents.rs::chat_probe | test: the parity probe only
+agent/turn/agents.rs::confirm | old: api/chats/tools.rs::confirm asks the Yes/No card on the windows' question broker
+agent/turn/agents.rs::hub_json | test: the parity probe only
+agent/turn/agents.rs::member_hub_probe | test: the parity probe only
+agent/turn/agents.rs::probe | test: the parity probe only
+agent/turn/agents.rs::said_yes | old: api/chats/tools.rs::said_yes reads the card's answer
+agent/turn/agents.rs::start_chat_and_wait | test: only chat_probe; teams wait with agent/teams/tools.rs::run_and_wait
+agent/turn/agents.rs::twin_title | old: ducky_recycle_member keeps the same chat and gives it a fresh session (agent/teams/tools.rs::recycle_member), so no "(v2)" twin is named
+agent/turn/agents.rs::yes_no_params | old: api/chats/tools.rs::confirm builds the Yes/No question itself
+agent/turn/blocks.rs::clear_tool_index_cache | test: the parity probe only
+agent/turn/blocks.rs::list | test: the parity probe only
+agent/turn/blocks.rs::nested_mcp_plan_tool_names | old: port_mcp/mod.rs builds the plan set from registry::plan_tools
+agent/turn/blocks.rs::owner_from | test: the parity probe only
+agent/turn/blocks.rs::plugin_destructive_tool_names | old: port_mcp/mod.rs builds the destructive set from registry::destructive_tools
+agent/turn/blocks.rs::probe | test: the parity probe only
+agent/turn/capabilities.rs::allow_destructive_execution | old: approval cards are the tool server's (tools/panel/permission.rs, tools/panel/ask.rs)
+agent/turn/capabilities.rs::probe | test: the parity probe only
+agent/turn/capabilities.rs::supports_batch_complete | host: translation and voice summaries pick their backend in the plugin host (backend/tools/integrations/translation_service.py, backend/voice/summary.py, frontend/ui_web/plugin_host_api.py)
+agent/turn/capabilities.rs::supports_vision | lost: pictures sent to a model that can't see them are no longer refused up front with "pick a vision model"; the API fails instead (old: backend/agent/attachments.py prepare_outgoing_user_message, from the send in agent_turns/routing.py)
+agent/turn/capabilities.rs::supports_web_search | test: the parity probe only (Python's had no caller outside tests either)
+agent/turn/categories.rs::TESTER_PROFILE_TOOLS | test: only is_tester_profile, itself test-only (Python's is_tester_conv had no caller outside tests)
+agent/turn/categories.rs::VERSE_API | old: toolsets::PLAN_TOOLS and mcp/gates.rs::ASK_READ_TOOLS list these Verse API tools
+agent/turn/categories.rs::effective_builtin_group_ids | old: tools/groups.rs applies the chat's builtin_toolsets (else the global groups), as port_mcp/mod.rs does for the panel
+agent/turn/categories.rs::is_tester_profile | test: the parity probe only (Python's is_tester_conv had no caller outside tests)
+agent/turn/categories.rs::probe | test: the parity probe only
+agent/turn/categories.rs::profile_detail_text | old: guards::profile_details
+agent/turn/chat.rs::probe | test: the parity probe only
+agent/turn/chat.rs::run_chat_turn | test: only the probe and tests; Ducky's own turn runs in run_chat_turn_with, from panel_chats/send.rs
+agent/turn/context.rs::last_user_message | old: it fed Python's message-based tool pick; toolsets::select_tools sends a fixed floor and the rest come through ducky_get_tools
+agent/turn/extras.rs::DEFAULT_MIN_CHARS | lost: part of dedupe_exact_blocks
+agent/turn/extras.rs::dedupe_exact_blocks | lost: the setting prompt_dedupe_exact_blocks is still in Settings but does nothing: a block pasted twice in a message is sent twice (old: agent_turns/routing.py, the send)
+agent/turn/extras.rs::ensure_thinking_menu | host: gateways' thinking menus come from the plugin host (backend/plugin_api.py exports backend/agent/thinking_effort.py)
+agent/turn/extras.rs::level_id | host: part of ensure_thinking_menu (backend/agent/thinking_effort.py)
+agent/turn/extras.rs::normalize_thinking_effort | old: panel_chats/conversations.rs::thinking_effort
+agent/turn/extras.rs::probe | test: the parity probe only
+agent/turn/extras.rs::split_blocks | lost: part of dedupe_exact_blocks
+agent/turn/extras.rs::validate_mode | old: toolsets::mode_tool_block_reason and mcp/gates.rs::mode_block_reason refuse an unknown mode
+agent/turn/history.rs::last_user_payload | old: chat.rs::last_user_text finds the message a resume goes on from
+agent/turn/keeper.rs::Scripted | test: the parity probe only
+agent/turn/keeper.rs::listed | test: the parity probe only
+agent/turn/keeper.rs::probe | test: the parity probe only
+agent/turn/keeper.rs::start_members | test: only agent/teams/keep.rs::probe; the keeper's tick calls dispatch_members itself (agent/teams/keep.rs::keep)
+agent/turn/lanes.rs::DIGITS | lost: part of the hammer guard (note_failure)
+agent/turn/lanes.rs::Ended | old: run.rs ends a running tool on Stop (TOOL_STOPPED) and mcp/limits.rs times calls out
+agent/turn/lanes.rs::LANES | host: a plugin's tool calls run in its plugin host (plugins::sidecar), not in lanes here
+agent/turn/lanes.rs::QUOTED | lost: part of the hammer guard (note_failure)
+agent/turn/lanes.rs::STOP_TEXT | lost: part of the hammer guard (note_failure)
+agent/turn/lanes.rs::STOP_THRESHOLD | lost: part of the hammer guard (note_failure)
+agent/turn/lanes.rs::WS | lost: part of the hammer guard (note_failure)
+agent/turn/lanes.rs::await_cancellable | old: run.rs ends a running tool on Stop (TOOL_STOPPED) and mcp/limits.rs times calls out
+agent/turn/lanes.rs::in_lane | host: a plugin's tool calls run in its plugin host (plugins::sidecar), not in lanes here
+agent/turn/lanes.rs::normalize_error | lost: part of the hammer guard (note_failure)
+agent/turn/lanes.rs::note_failure | lost: an agent that keeps calling a tool that fails the same way (other arguments each time) is no longer told STOP with the tool's schema after the third failure; guard.rs only stops exact repeats in Ducky's own turn (old: backend/agent/tools.py, every tool call)
+agent/turn/lanes.rs::note_success | lost: part of the hammer guard (note_failure)
+agent/turn/lanes.rs::probe | test: the parity probe only
+agent/turn/lanes.rs::reset_all | lost: part of the hammer guard (note_failure)
+agent/turn/lanes.rs::should_stop | lost: part of the hammer guard (note_failure)
+agent/turn/lanes.rs::stop_payload | lost: part of the hammer guard (note_failure)
+agent/turn/lanes.rs::streak_key | lost: part of the hammer guard (note_failure)
+agent/turn/media.rs::CAPTURE_TOOLS | lost: part of capture_attachments
+agent/turn/media.rs::MAX_VISION_BYTES | lost: part of capture_attachments
+agent/turn/media.rs::anthropic_user_content | host: the gateway builds a message's picture and video blocks in the plugin host (backend/agent/multimodal_content.py, exported by backend/plugin_api.py)
+agent/turn/media.rs::b64 | host: helper of the content builders (backend/agent/multimodal_content.py)
+agent/turn/media.rs::blocks | host: helper of the content builders (backend/agent/multimodal_content.py)
+agent/turn/media.rs::capture_attachments | lost: Ducky's own AI no longer sees the pictures its tools make (a screenshot or capture goes back as text only); already a step: "Show Ducky's own AI the pictures its tools make" (old: backend/agent/capture_vision.py, after each tool call in backend/agent/runner.py)
+agent/turn/media.rs::gemini_user_parts | host: the gateway builds a message's picture and video parts in the plugin host (backend/agent/multimodal_content.py, exported by backend/plugin_api.py)
+agent/turn/media.rs::is_capture_tool | lost: part of capture_attachments
+agent/turn/media.rs::media_attachments | old: files/media.rs::for_model gives a step only the pictures and videos it can send
+agent/turn/media.rs::mmss | host: helper of the content builders (backend/agent/multimodal_content.py)
+agent/turn/media.rs::omitted_note | host: helper of the content builders (backend/agent/multimodal_content.py)
+agent/turn/media.rs::openai_user_content | host: the gateway builds a message's picture and video blocks in the plugin host (backend/agent/multimodal_content.py, exported by backend/plugin_api.py)
+agent/turn/media.rs::probe | test: the parity probe only
+agent/turn/media.rs::readable_copy_needed | lost: an attached bundled or minified file gets no readable copy to read in parts (files/media.rs says so: not made yet); part of the file budget in agent_host/attachments.rs::budget (old: backend/agent/attached_files.py)
+agent/turn/media.rs::readable_copy_path | lost: part of readable_copy_needed
+agent/turn/media.rs::result_object | lost: part of capture_attachments
+agent/turn/media.rs::s | host: helper of the content builders (backend/agent/multimodal_content.py)
+agent/turn/media.rs::transcript_text | host: helper of the content builders (backend/agent/multimodal_content.py)
+agent/turn/media.rs::video_frames | host: helper of the content builders (backend/agent/multimodal_content.py)
+agent/turn/media.rs::video_note | host: helper of the content builders (backend/agent/multimodal_content.py)
+agent/turn/mod.rs::ScriptedModel | test: the parity probe's scripted model
+agent/turn/mod.rs::ScriptedTools | test: the parity probe's scripted tools
+agent/turn/mod.rs::confirm_probe | test: the parity probe only
+agent/turn/mod.rs::fmt_of | test: the parity probe only
+agent/turn/mod.rs::from_json | test: the parity probe only
+agent/turn/mod.rs::input_of | test: the parity probe only
+agent/turn/mod.rs::new | test: the parity probe only
+agent/turn/mod.rs::plain | test: the parity probe only
+agent/turn/mod.rs::probe | test: the parity probe only
+agent/turn/mod.rs::question_probe | test: the parity probe only
+agent/turn/mod.rs::routes | test: the parity test routes
+agent/turn/mod.rs::scripted_turn | test: the parity probe only
+agent/turn/mod.rs::text | test: the parity probe only
+agent/turn/mod.rs::turn_events | test: the parity probe only
+agent/turn/questions.rs::STOPPED | old: tools/panel/ask.rs asks on the windows' question broker (panel_rest/ui_rpc.rs), kept in ducky.db
+agent/turn/questions.rs::answer_of | old: tools/panel/ask.rs asks on the windows' question broker (panel_rest/ui_rpc.rs), kept in ducky.db
+agent/turn/questions.rs::ask | old: tools/panel/ask.rs asks on the windows' question broker (panel_rest/ui_rpc.rs), kept in ducky.db
+agent/turn/questions.rs::drop_for_conv | old: tools/panel/ask.rs asks on the windows' question broker (panel_rest/ui_rpc.rs), kept in ducky.db
+agent/turn/questions.rs::drop_one | old: tools/panel/ask.rs asks on the windows' question broker (panel_rest/ui_rpc.rs), kept in ducky.db
+agent/turn/questions.rs::forget | old: tools/panel/ask.rs asks on the windows' question broker (panel_rest/ui_rpc.rs), kept in ducky.db
+agent/turn/questions.rs::has_open | old: tools/panel/ask.rs asks on the windows' question broker (panel_rest/ui_rpc.rs), kept in ducky.db
+agent/turn/questions.rs::is_answer | old: tools/panel/ask.rs asks on the windows' question broker (panel_rest/ui_rpc.rs), kept in ducky.db
+agent/turn/questions.rs::now | old: tools/panel/ask.rs asks on the windows' question broker (panel_rest/ui_rpc.rs), kept in ducky.db
+agent/turn/questions.rs::pending_questions | old: tools/panel/ask.rs asks on the windows' question broker (panel_rest/ui_rpc.rs), kept in ducky.db
+agent/turn/questions.rs::respond | old: tools/panel/ask.rs asks on the windows' question broker (panel_rest/ui_rpc.rs), kept in ducky.db
+agent/turn/questions.rs::wait | old: tools/panel/ask.rs asks on the windows' question broker (panel_rest/ui_rpc.rs), kept in ducky.db
+agent/turn/questions.rs::wait_for_answers | old: mcp/gates.rs::before waits for the chat's open question before a write
+agent/turn/questions.rs::with_free_text | old: tools/panel/ask.rs asks on the windows' question broker (panel_rest/ui_rpc.rs), kept in ducky.db
+agent/turn/run.rs::Ask | old: Ducky's own turn runs its tools through the tool server (chat.rs::McpTools), whose approval cards are tools/panel/permission.rs's; no tool gives the turn an Ask gate
+agent/turn/toolsets.rs::NATIVE_READ_TOOLS | lost: part of mode_permission_answer
+agent/turn/toolsets.rs::PERMISSION_PROMPT_TOOL | lost: part of mode_permission_answer
+agent/turn/toolsets.rs::mode_permission_answer | lost: a Claude Code chat in Ask or Plan mode no longer has its permission prompts answered from the mode (its reads allowed, a change refused with the reason); the prompt tool itself is refused as "not a verified read" by mcp/gates.rs::mode_block_reason (old: backend/bridge/shared_mcp.py and backend/server.py, each tools/call)
+agent/turn/toolsets.rs::selection_context_text | old: toolsets::select_tools sends a fixed floor; other tools come through ducky_get_tools and the tool index
+agent/turn/toolsets.rs::tools_used_in_history | old: toolsets::select_tools sends a fixed floor; other tools come through ducky_get_tools and the tool index
+agent/turn/video.rs::AUTO_FRAMES_CAP | old: panel_misc/video.rs keeps its own AUTO_FRAMES_CAP for Settings → Videos
+agent/turn/video.rs::GEMINI_INLINE_BUDGET | lost: part of apply_media_budget
+agent/turn/video.rs::GEMINI_INLINE_MAX_BYTES | lost: part of apply_media_budget
+agent/turn/video.rs::apply_media_budget | lost: a chat's older videos are no longer cut to frames or left out of each request: every step sends all of them, so a chat with several videos grows past the provider's limits and fails; an upload is still capped at staging (panel_misc/video.rs) (old: backend/agent/runner.py, building each step's messages)
+agent/turn/video.rs::gemini_inline_mime | lost: part of apply_media_budget
+agent/turn/video.rs::media_limits | lost: Settings → Videos "Max images per message" is no longer applied to a send ("At most N images per message"); with agent_host/attachments.rs::parse_all (old: backend/agent/attachments.py parse_attachment_dicts, from the send)
 agent_host/attachments.rs::FILE_SHARE_OF_CONTEXT | ?
 agent_host/attachments.rs::MAX_IMAGE_BYTES | ?
 agent_host/attachments.rs::budget | ?
