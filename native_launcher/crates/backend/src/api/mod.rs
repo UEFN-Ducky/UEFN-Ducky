@@ -120,6 +120,7 @@ fn area_methods() -> HashMap<&'static str, Method> {
 
 fn own_methods() -> HashMap<&'static str, Method> {
     use app_info::{file_drop, fonts, picker};
+    use crate::panel_rest::os;
     macro_rules! table {
         ($($module:ident :: $name:ident => $reach:ident,)*) => {
             HashMap::from([$((stringify!($name), Method { run: |api, args| Box::pin($module::$name(api, args)), reach: Reach::$reach }),)*])
@@ -184,6 +185,8 @@ fn own_methods() -> HashMap<&'static str, Method> {
         fonts::cache_font => Anyone,
         // The launcher's drop: real paths from this PC's window copied into the project.
         file_drop::file_drop_import => Window,
+        // The launcher, just before it reloads a crashed page: that page gets its tabs back.
+        os::window_crash_reload => Window,
         // Python lets any caller queue it; the next picker answers with these files, so only this PC.
         picker::queue_file_pick => ThisPc,
         account::duckyos_get_status => Anyone,
@@ -237,10 +240,11 @@ fn own_methods() -> HashMap<&'static str, Method> {
 mod tests {
     #[test]
     fn every_method_here_is_in_the_contract() {
-        // Rust-only: the workflow runner's own call (agent_host::play) and the plugin host's
-        // `get_editor_state`; PanelApi has no such methods, so api_contract.json (generated
-        // from PanelApi) can't list them.
-        const RUST_ONLY: [&str; 2] = ["workflow_uefn_step", "get_editor_state"];
+        // Rust-only: the workflow runner's own call (agent_host::play), the plugin host's
+        // `get_editor_state` and the launcher's crash reload (Python's window called
+        // `mark_crash_reload` in its own process); PanelApi has no such methods, so
+        // api_contract.json (generated from PanelApi) can't list them.
+        const RUST_ONLY: [&str; 3] = ["workflow_uefn_step", "get_editor_state", "window_crash_reload"];
         for name in super::methods().keys().filter(|name| !RUST_ONLY.contains(name)) {
             assert!(super::router::in_contract(name), "{name} is not in api_contract.json");
         }

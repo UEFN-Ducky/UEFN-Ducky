@@ -63,7 +63,6 @@ panel_rest/mailbox.rs::probe | test
 panel_rest/mailbox.rs::waiting | old: a getter with no Python twin and no reader; mailbox::start and mailbox::stop check the waiter themselves; to be deleted
 panel_rest/mod.rs::routes | test
 panel_rest/move_pc.rs::probe | test
-panel_rest/os.rs::mark_crash_reload | lost: after the window's page crashes, or reloads to free memory, the person's open tabs and chats don't come back (get_restore_tabs always answers []). Old callers: webview_recover.py::_mark_crash_reload and webview_memory.py (via panel_api.py::mark_crash_reload)
 panel_rest/os.rs::opened | test: what the tests saw opened
 panel_rest/os.rs::probe | test
 panel_rest/panel.rs::probe | test
@@ -77,5 +76,3 @@ port_automations/mod.rs::routes | test
 port_models/mod.rs::FORWARDED | test: only its test checks the table; methods() lists the same names in its forwarded! macro
 port_window/mod.rs::routes | test
 port_window/tabs.rs::probe | test
-port_window/tabs.rs::report | lost: one tab per chat or file across the main window and its focus windows; no window's tabs reach the registry (panel_rest/os.rs::report_open_tabs keeps them for crash restore only), so a claim goes stale after 30 s and the same chat or file opens a second tab in another window. Old caller: panel_api_window.py::report_open_tabs (tab_registry.report_open_tabs)
-port_window/tabs.rs::report_at | lost: the window tab report (see report)

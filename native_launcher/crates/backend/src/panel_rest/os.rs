@@ -8,8 +8,8 @@
 //!
 //! ponytail: a remote browser session never reaches this backend (`router::caller_ok`),
 //! so `open_external_url` always opens on this PC (Python pushes `open_url` to a remote
-//! session instead). The tab report keeps only what a crash reload needs; the window's
-//! `tab_registry` claims stay with the window.
+//! session instead). The tab report feeds both the crash reload's list and the windows' tab
+//! registry (`port_window::tabs`), as Python's `report_open_tabs` did.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -244,7 +244,18 @@ fn window_id(args: &Fields) -> String {
 
 pub async fn report_open_tabs(_api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let tabs: Vec<String> = args.get("tab_ids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).filter(|t| !t.is_empty()).map(String::from).collect();
-    kept().last_tabs.insert(window_id(&args), tabs);
+    let window = window_id(&args);
+    // The window's 10 s heartbeat keeps its tabs its own: without it a claim went stale after
+    // 30 s and the same chat or file opened a second tab in another window.
+    crate::port_window::tabs::report(&window, &tabs);
+    kept().last_tabs.insert(window, tabs);
+    Ok(Value::Null)
+}
+
+/// The launcher, over its pipe, just before it reloads a page that crashed or ran out of
+/// memory: that page's next `get_restore_tabs` gets the tabs it had open.
+pub async fn window_crash_reload(_api: Arc<Api>, _args: Fields) -> Result<Value, String> {
+    mark_crash_reload();
     Ok(Value::Null)
 }
 
@@ -290,5 +301,50 @@ pub async fn probe(api: &Arc<Api>, what: &str, body: &Value) -> Value {
             Value::Null
         }
         _ => json!({"ok": false, "error": format!("unknown probe {what}")}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::port_window::tabs;
+
+    fn api() -> Arc<Api> {
+        Api::new(Arc::new(crate::store::http::Repos::new(std::env::temp_dir().join("ducky-os-tabs"))), HashMap::new())
+    }
+
+    fn args(value: Value) -> Fields {
+        value.as_object().cloned().unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn after_a_crash_reload_the_window_gets_its_tabs_back_once() {
+        let api = api();
+        let open = json!({"window_id": "crash-reload-win", "tab_ids": ["chat:a", "file:Content/b.verse", ""]});
+        report_open_tabs(Arc::clone(&api), args(open)).await.unwrap();
+        let restore = || get_restore_tabs(Arc::clone(&api), args(json!({"window_id": "crash-reload-win"})));
+        assert_eq!(restore().await.unwrap(), json!([]), "a normal load reopens nothing");
+        // Through the method table, as the launcher's pipe calls it.
+        let methods = crate::api::methods();
+        let reload = methods.get("window_crash_reload").expect("the launcher's method");
+        assert!(reload.reach == crate::api::Reach::Window, "only the launcher's own pipe reaches it");
+        (reload.run)(Arc::clone(&api), Fields::new()).await.unwrap();
+        assert_eq!(restore().await.unwrap(), json!(["chat:a", "file:Content/b.verse"]));
+        assert_eq!(restore().await.unwrap(), json!([]), "once");
+    }
+
+    #[tokio::test]
+    async fn a_chat_open_in_a_focus_window_stays_its_own_after_30_s() {
+        let api = api();
+        let (tab, focus) = ("chat:os-tabs-owner", "focus-os-tabs-owner");
+        tabs::claim(tab, focus);
+        // 31 s later, with only the window's own heartbeat report in between.
+        tabs::backdate(focus, 31.0);
+        assert_eq!(tabs::find_owner(tab, "main"), "", "a claim alone goes stale");
+        tabs::claim(tab, focus);
+        tabs::backdate(focus, 31.0);
+        report_open_tabs(Arc::clone(&api), args(json!({"window_id": focus, "tab_ids": [tab]}))).await.unwrap();
+        assert_eq!(tabs::find_owner(tab, "main"), focus, "the main window raises the focus window, never a second tab");
+        tabs::drop_window(focus);
     }
 }

@@ -79,6 +79,14 @@ pub fn find_owner(tab_id: &str, exclude: &str) -> String {
     owners.first().map(|wid| wid.to_string()).unwrap_or_default()
 }
 
+/// A test's clock: `window_id`'s last report `seconds` older, as if no report came since.
+#[cfg(test)]
+pub(crate) fn backdate(window_id: &str, seconds: f64) {
+    if let Some((at, _)) = registry().window_tabs.get_mut(window_id) {
+        *at -= seconds;
+    }
+}
+
 /// `drop_window`: a closed window owns nothing.
 pub fn drop_window(window_id: &str) {
     let mut reg = registry();
