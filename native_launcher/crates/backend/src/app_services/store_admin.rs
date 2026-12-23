@@ -18,6 +18,7 @@ use crate::api::Api;
 use crate::store::pyjson::{dumps, int, pystr, truthy};
 use crate::store::sealed_file::{is_sealed_file, sealed_for};
 use crate::store::sealed_files::Files;
+use crate::store::migrate::RESTORE_PENDING_NAME;
 use crate::store::{backups, kv, ledger, migrate, now, Store};
 
 type Fields = Map<String, Value>;
@@ -77,7 +78,6 @@ const STORES: [&str; 17] = [
     "diagnostics", "digests", "automations",
 ];
 
-const RESTORE_PENDING_NAME: &str = "ducky.db.restore-pending";
 const SNAPSHOT_FINGERPRINT_KEY: &str = "snapshot_fingerprint";
 const DOTS: &str = "••••••••";
 
@@ -332,8 +332,10 @@ fn vacuum(path: PathBuf) -> rusqlite::Result<Value> {
     Ok(json!({"ok": true, "before": before, "after": fs::metadata(&path).map_or(0, |meta| meta.len())}))
 }
 
-/// `stage_restore`: put a snapshot beside the database; the next start swaps it in.
-async fn stage_restore(api: &Api, store: &Store, name: &str) -> Result<Value, String> {
+/// `stage_restore`: put a snapshot beside the database; the next start swaps it in
+/// (`migrate::ensure`). A plain one needs no open store: the person restores a backup
+/// exactly when ducky.db won't open.
+async fn stage_restore(api: &Api, name: &str) -> Result<Value, String> {
     let root = api.repos.data_dir().to_path_buf();
     let file = Path::new(name).file_name().map(|file| file.to_string_lossy().into_owned()).unwrap_or_default();
     let src = root.join("snapshots").join(&file);
@@ -347,6 +349,7 @@ async fn stage_restore(api: &Api, store: &Store, name: &str) -> Result<Value, St
     };
     // A sealed copy is opened to the pending file first, then checked there.
     if owner.is_some() {
+        let store = api.repos.store().await.map_err(|e| e.0)?;
         let who = api.repos.who().await.map_err(|e| e.0)?;
         let files = Files { store, root: &root };
         if let Err(error) = files.open_to(src.clone(), pending.clone(), None, &who).await {
@@ -354,6 +357,7 @@ async fn stage_restore(api: &Api, store: &Store, name: &str) -> Result<Value, St
         }
     }
     let staged = pending.clone();
+    let from = file.clone();
     let checked = blocking(move || -> rusqlite::Result<String> {
         let checked = if owner.is_some() { &staged } else { &src };
         let result: String = Connection::open_with_flags(checked, OpenFlags::SQLITE_OPEN_READ_ONLY)?.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
@@ -363,10 +367,12 @@ async fn stage_restore(api: &Api, store: &Store, name: &str) -> Result<Value, St
         if owner.is_none() {
             fs::copy(&src, &staged).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
         }
+        let conn = Connection::open(&staged)?;
         if let Some(owner) = &owner {
-            let conn = Connection::open(&staged)?;
             conn.execute("INSERT OR REPLACE INTO meta(key, value, updated) VALUES ('rows_claimed_by', ?1, ?2)", (owner, now()))?;
         }
+        // The start that swaps it in names the snapshot on the Database tab.
+        conn.execute("INSERT OR REPLACE INTO meta(key, value, updated) VALUES (?1, ?2, ?3)", (migrate::RESTORE_FROM_KEY, &from, now()))?;
         Ok(result)
     })
     .await?
@@ -376,6 +382,13 @@ async fn stage_restore(api: &Api, store: &Store, name: &str) -> Result<Value, St
         return Ok(json!({"ok": false, "error": format!("snapshot fails integrity_check: {checked}")}));
     }
     Ok(json!({"ok": true, "staged": file, "restart_required": true}))
+}
+
+fn cancel_restore(root: &Path) -> Value {
+    match fs::remove_file(root.join(RESTORE_PENDING_NAME)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => failed(error),
+        _ => json!({"ok": true}),
+    }
 }
 
 fn delete_snapshot(root: &Path, name: &str) -> Value {
@@ -471,6 +484,17 @@ fn retire_legacy(root: &Path) -> Value {
 
 async fn run(api: &Arc<Api>, name: &str, arg: &str) -> Result<Value, String> {
     let root = api.repos.data_dir().to_path_buf();
+    // Folder work first: these answer while ducky.db can't open, which is when they are needed.
+    match name {
+        "restore" => return stage_restore(api, arg).await,
+        "cancel_restore" => return blocking(move || cancel_restore(&root)).await,
+        "delete_snapshot" => {
+            let arg = arg.to_string();
+            return blocking(move || delete_snapshot(&root, &arg)).await;
+        }
+        "retire_legacy" => return blocking(move || retire_legacy(&root)).await,
+        _ => {}
+    }
     let store = api.repos.store().await.map_err(|e| e.0)?;
     Ok(match name {
         "check" => check(store).await?,
@@ -480,19 +504,9 @@ async fn run(api: &Arc<Api>, name: &str, arg: &str) -> Result<Value, String> {
             kv::meta_set(store, SNAPSHOT_FINGERPRINT_KEY.into(), dumps(&named)).await.map_err(|e| e.0)?;
             json!({"ok": true, "snapshot": named["name"]})
         }
-        "restore" => stage_restore(api, store, arg).await?,
-        "cancel_restore" => {
-            let _ = fs::remove_file(root.join(RESTORE_PENDING_NAME));
-            json!({"ok": true})
-        }
-        "delete_snapshot" => {
-            let arg = arg.to_string();
-            blocking(move || delete_snapshot(&root, &arg)).await?
-        }
         "clear_table" => clear_table(api, store, arg).await?,
         "export_table" => export_table(api, store, arg).await?,
         "sweep_blobs" => json!({"ok": true, "removed": ledger::sweep_blobs(store).await.map_err(|e| e.0)?}),
-        "retire_legacy" => blocking(move || retire_legacy(&root)).await?,
         "import_now" => json!({"ok": true, "reports": crate::api::maintenance::import_legacy_stores(api).await?}),
         "optimize" => {
             store
@@ -516,4 +530,54 @@ async fn run(api: &Arc<Api>, name: &str, arg: &str) -> Result<Value, String> {
 pub async fn store_action(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let said = |key: &str| args.get(key).filter(|value| truthy(value)).map(pystr).unwrap_or_default();
     Ok(run(&api, &said("action"), &said("arg")).await.unwrap_or_else(|error| json!({"ok": false, "error": if error.starts_with("Error: ") { error } else { format!("Error: {error}") }})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::http::Repos;
+
+    fn act(action: &str, arg: &str) -> Fields {
+        Fields::from_iter([("action".to_string(), json!(action)), ("arg".to_string(), json!(arg))])
+    }
+
+    #[tokio::test]
+    async fn a_backup_is_staged_cancelled_and_put_in_place_while_the_database_cannot_open() {
+        let dir = std::env::temp_dir().join(format!("ducky-store-admin-{}", crate::api::uuid4()));
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("ducky.db");
+        migrate::ensure(&db).unwrap();
+        let snapshot = {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute("INSERT INTO meta(key, value, updated) VALUES ('which', 'backup', 0)", []).unwrap();
+            let snapshot = migrate::vacuum_into(&conn, &dir, "-daily").unwrap();
+            // Only a newer app opens the file now: this one is locked out of it.
+            conn.pragma_update(None, "user_version", migrate::head() + 1).unwrap();
+            snapshot
+        };
+        let name = snapshot.file_name().unwrap().to_string_lossy().into_owned();
+        let pending = dir.join(RESTORE_PENDING_NAME);
+        let api = Api::new(Arc::new(Repos::new(dir.clone())), Default::default());
+        assert!(api.repos.store().await.is_err());
+
+        let staged = store_action(Arc::clone(&api), act("restore", &name)).await.unwrap();
+        assert!(staged["ok"] == true && pending.is_file(), "{staged}");
+        let overview = store_overview(Arc::clone(&api), Fields::new()).await.unwrap();
+        assert!(overview["restore_pending"] == true && overview["snapshots"][0]["name"] == name.as_str(), "{overview}");
+        assert!(overview["error"].as_str().is_some_and(|error| error.contains("newer")), "{overview}");
+        let cancelled = store_action(Arc::clone(&api), act("cancel_restore", "")).await.unwrap();
+        assert!(cancelled["ok"] == true && !pending.exists(), "{cancelled}");
+        assert_eq!(store_action(Arc::clone(&api), act("cancel_restore", "")).await.unwrap()["ok"], true, "nothing staged is not a failure");
+
+        // Staged again: the next open puts it in place and names it on the tab.
+        assert_eq!(store_action(Arc::clone(&api), act("restore", &name)).await.unwrap()["ok"], true);
+        let store = api.repos.store().await.unwrap();
+        let which: String = store.readers.read(|conn| conn.query_row("SELECT value FROM meta WHERE key='which'", [], |row| row.get(0))).await.unwrap();
+        assert_eq!(which, "backup");
+        let overview = store_overview(Arc::clone(&api), Fields::new()).await.unwrap();
+        assert!(overview["last_restore"].as_str().is_some_and(|note| note.starts_with(&format!("{name}: restored as asked"))), "{overview}");
+        assert!(overview["restore_pending"] == false && overview["error"] == "", "{overview}");
+        drop(api);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -8,7 +8,7 @@ use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 use super::pyjson::dumps;
@@ -18,7 +18,10 @@ use super::{conn, now, Error, Result};
 pub const MIGRATIONS: &[(i64, &str)] = include!(concat!(env!("OUT_DIR"), "/migrations.rs"));
 
 const OPEN_LOCK_NAME: &str = "ducky.db.open-lock";
-const RESTORE_PENDING_NAME: &str = "ducky.db.restore-pending";
+/// Settings → Database → Restore puts the chosen backup here; the next open swaps it in.
+pub const RESTORE_PENDING_NAME: &str = "ducky.db.restore-pending";
+/// Meta row the Database tab writes into a staged backup: the snapshot it came from.
+pub const RESTORE_FROM_KEY: &str = "restore_staged_from";
 pub const VACUUM_PENDING_NAME: &str = "ducky.db.vacuum-pending";
 pub const VACUUM_MAX_FAILURES: i64 = 3;
 pub(crate) const SNAPSHOT_DIR_NAME: &str = "snapshots";
@@ -234,18 +237,21 @@ pub fn upgrade(path: &Path, to: i64) -> Result<i64> {
 pub fn ensure(path: &Path) -> Result<i64> {
     let folder = path.parent().ok_or_else(|| Error("the database has no folder".into()))?;
     let _lock = open_lock(folder, OPEN_LOCK_WAIT)?;
-    // ponytail: a staged restore is still swapped in by the Python backend's first open
-    // (db.py::_apply_pending_restore); opening the file here would hold the one it replaces.
-    if folder.join(RESTORE_PENDING_NAME).is_file() {
-        return Err(Error("a restore of ducky.db is waiting for the app to apply it".into()));
+    // Before anything here opens ducky.db: a handle of this process would hold the file it replaces.
+    let staged = apply_pending_restore(path);
+    let marker = folder.join(CHECK_FAILED_NAME);
+    if matches!(staged, Staged::Restored(_)) {
+        // That failed check was of the file just replaced.
+        let _ = fs::remove_file(&marker);
     }
     request_vacuum_if_sparse(path);
     vacuum_if_requested(path);
-    let marker = folder.join(CHECK_FAILED_NAME);
     let damaged = if path.is_file() && check_due(path, &marker) { damage(path)? } else { None };
     let Some(why) = damaged else {
         let _ = fs::remove_file(&marker);
-        return upgrade(path, head());
+        let version = upgrade(path, head())?;
+        note_staged(path, staged);
+        return Ok(version);
     };
     // `db.open_checked`: the newest snapshot in its place, brought to this schema and
     // checked in full.
@@ -375,6 +381,129 @@ fn restore_snapshot(path: &Path) -> Result<PathBuf> {
         let _ = fs::rename(corrupt, original);
     }
     Err(Error("ducky.db failed its integrity check and no snapshot here can be opened".into()))
+}
+
+/// What an open did with a backup the Database tab staged.
+#[derive(Debug, PartialEq)]
+enum Staged {
+    Nothing,
+    /// Another process holds ducky.db, or a move failed: still staged for a later start.
+    Waiting,
+    /// In place; the name the replaced file is kept under (none when there was no file).
+    Restored(Option<String>),
+    /// Not usable: the name it was moved aside to, and why.
+    SetAside(String, String),
+}
+
+/// A local time stamp for the names of kept files (`time.strftime` in Python).
+fn stamp() -> String {
+    let local = Connection::open_in_memory().and_then(|conn| conn.query_row("SELECT strftime('%Y%m%d-%H%M%S', 'now', 'localtime')", [], |row| row.get(0)));
+    local.unwrap_or_else(|_| format!("{:.0}", now()))
+}
+
+/// `base`, or `base-2`, `base-3`…: the first name in `folder` that neither a file nor its
+/// WAL or SHM uses, so nothing kept from an earlier swap is overwritten.
+fn free_name(folder: &Path, base: &str) -> PathBuf {
+    let taken = |name: &str| ["", "-wal", "-shm"].iter().any(|suffix| folder.join(format!("{name}{suffix}")).exists());
+    let name = (1..).map(|n: u32| if n == 1 { base.to_string() } else { format!("{base}-{n}") }).find(|name| !taken(name)).unwrap_or_else(|| base.to_string());
+    folder.join(name)
+}
+
+/// `db._apply_pending_restore`: the staged backup in place of ducky.db. Never an error: an
+/// open that can't swap opens the current file, so a bad backup never locks anyone out.
+fn apply_pending_restore(path: &Path) -> Staged {
+    let Some(folder) = path.parent() else { return Staged::Nothing };
+    let pending = folder.join(RESTORE_PENDING_NAME);
+    if !pending.is_file() {
+        return Staged::Nothing;
+    }
+    let unusable = if !snapshot_passes(&pending) {
+        Some("it fails its integrity check".to_string())
+    } else {
+        schema_of(&pending).filter(|&version| version > head()).map(|version| format!("it is at schema {version}, newer than this app's {}", head()))
+    };
+    if let Some(why) = unusable {
+        let aside = free_name(folder, &format!("ducky.db.restore-failed-{}", stamp()));
+        if let Err(err) = replace_retrying(&pending, &aside) {
+            eprintln!("the staged ducky.db backup is unusable ({why}) and could not be moved aside: {err}");
+            return Staged::Waiting;
+        }
+        eprintln!("the staged ducky.db backup is unusable ({why}); kept as {}", aside.display());
+        return Staged::SetAside(aside.file_name().unwrap_or_default().to_string_lossy().into_owned(), why);
+    }
+    // Never swapped under another process: its open handle would keep writing the old file.
+    if held_elsewhere(path) {
+        eprintln!("a staged ducky.db restore waits for a start with no other process holding the file");
+        return Staged::Waiting;
+    }
+    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let kept = free_name(folder, &format!("{name}.replaced-{}", stamp()));
+    match swap_in_restore(path, &pending, &kept) {
+        Ok(had_file) => Staged::Restored(had_file.then(|| kept.file_name().unwrap_or_default().to_string_lossy().into_owned())),
+        Err(err) => {
+            eprintln!("staged ducky.db restore could not be applied yet: {err}");
+            Staged::Waiting
+        }
+    }
+}
+
+/// `db._swap_in_restore`, all or nothing: ducky.db, then its WAL and SHM, moved to `kept`,
+/// then the staged file renamed into place. The WAL travels with its file (an app killed
+/// before a checkpoint keeps its latest commits there), and SQLite drops a WAL it finds
+/// beside a missing file: so when any step fails, everything moved is put back. True when
+/// there was a file to keep.
+fn swap_in_restore(path: &Path, pending: &Path, kept: &Path) -> std::io::Result<bool> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let kept_name = kept.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let swapped = (|| {
+        for suffix in ["", "-wal", "-shm"] {
+            let src = path.with_file_name(format!("{name}{suffix}"));
+            if src.exists() {
+                let dst = kept.with_file_name(format!("{kept_name}{suffix}"));
+                replace_retrying(&src, &dst)?;
+                moved.push((src, dst));
+            }
+        }
+        replace_retrying(pending, path)
+    })();
+    match swapped {
+        Ok(()) => Ok(!moved.is_empty()),
+        Err(err) => {
+            for (src, dst) in moved.into_iter().rev() {
+                if let Err(back) = replace_retrying(&dst, &src) {
+                    eprintln!("could not put {} back after a failed restore swap: {back}", src.display());
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+/// The Database tab's `last_restore` line for what this open did with a staged backup.
+fn note_staged(path: &Path, staged: Staged) {
+    if matches!(staged, Staged::Nothing | Staged::Waiting) {
+        return;
+    }
+    let written = (|| -> rusqlite::Result<()> {
+        let conn = Connection::open(path)?;
+        conn.busy_timeout(conn::BUSY_TIMEOUT)?;
+        let note = match staged {
+            Staged::Nothing | Staged::Waiting => return Ok(()),
+            Staged::Restored(kept) => {
+                let from = conn.query_row("SELECT value FROM meta WHERE key=?1", [RESTORE_FROM_KEY], |row| row.get::<_, String>(0)).optional()?;
+                conn.execute("DELETE FROM meta WHERE key=?1", [RESTORE_FROM_KEY])?;
+                let kept = kept.map_or("there was no ducky.db to keep".to_string(), |kept| format!("the file it replaced is kept as {kept}"));
+                format!("{}: restored as asked; {kept}", from.unwrap_or_else(|| "the staged backup".into()))
+            }
+            Staged::SetAside(aside, why) => format!("the staged backup was not restored ({why}); it is kept as {aside} and ducky.db is unchanged"),
+        };
+        conn.execute("INSERT OR REPLACE INTO meta(key, value, updated) VALUES (?1, ?2, ?3)", (LAST_RESTORE_KEY, note, now()))?;
+        Ok(())
+    })();
+    if let Err(err) = written {
+        eprintln!("could not note the staged restore for the Database tab: {err}");
+    }
 }
 
 /// The snapshot opens read-only and passes the full check: only such a copy replaces ducky.db.
@@ -633,12 +762,108 @@ mod tests {
         open_lock(&dir.0, Duration::ZERO).unwrap();
     }
 
+    /// A database whose meta row `which` says `backup`, staged the way the Database tab
+    /// stages one, and the live file changed to say `current` since.
+    fn staged_backup(dir: &Dir) {
+        ensure(&dir.db()).unwrap();
+        let conn = Connection::open(dir.db()).unwrap();
+        conn.execute("INSERT INTO meta(key, value, updated) VALUES ('which', 'backup', 0)", []).unwrap();
+        let snapshot = vacuum_into(&conn, &dir.0, "-daily").unwrap();
+        conn.execute("UPDATE meta SET value='current' WHERE key='which'", []).unwrap();
+        drop(conn);
+        let pending = dir.0.join(RESTORE_PENDING_NAME);
+        fs::copy(&snapshot, &pending).unwrap();
+        let staged = Connection::open(&pending).unwrap();
+        staged.execute("INSERT INTO meta(key, value, updated) VALUES (?1, ?2, 0)", (RESTORE_FROM_KEY, snapshot.file_name().unwrap().to_string_lossy())).unwrap();
+    }
+
+    fn meta(path: &Path, key: &str) -> Option<String> {
+        Connection::open(path).unwrap().query_row("SELECT value FROM meta WHERE key=?1", [key], |row| row.get(0)).optional().unwrap()
+    }
+
+    /// The files in the test's folder whose names start with `prefix`.
+    fn named(dir: &Dir, prefix: &str) -> Vec<PathBuf> {
+        fs::read_dir(&dir.0).unwrap().flatten().map(|entry| entry.path()).filter(|path| path.file_name().unwrap().to_string_lossy().starts_with(prefix)).collect()
+    }
+
     #[test]
-    fn a_staged_restore_is_left_to_the_app() {
+    fn a_staged_backup_is_put_in_place_at_the_next_open_and_the_file_it_replaces_is_kept() {
         let dir = Dir::new("restore");
-        fs::write(dir.0.join(RESTORE_PENDING_NAME), b"").unwrap();
-        assert!(ensure(&dir.db()).unwrap_err().0.contains("restore"));
-        assert!(!dir.db().exists());
+        staged_backup(&dir);
+        assert_eq!(ensure(&dir.db()), Ok(head()));
+        assert_eq!(meta(&dir.db(), "which").as_deref(), Some("backup"));
+        assert!(!dir.0.join(RESTORE_PENDING_NAME).exists());
+        let note = meta(&dir.db(), LAST_RESTORE_KEY).unwrap();
+        assert!(note.contains("-daily.db: restored as asked") && note.contains("kept as ducky.db.replaced-"), "{note}");
+        assert_eq!(meta(&dir.db(), RESTORE_FROM_KEY), None);
+        // The replaced file is whole, with what it held when it was set aside.
+        let sidecar = |path: &PathBuf| ["-wal", "-shm"].iter().any(|suffix| path.to_string_lossy().ends_with(suffix));
+        let kept: Vec<PathBuf> = named(&dir, "ducky.db.replaced-").into_iter().filter(|path| !sidecar(path)).collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(meta(&kept[0], "which").as_deref(), Some("current"));
+        // Nothing staged: the next open leaves the file alone.
+        assert_eq!(ensure(&dir.db()), Ok(head()));
+        assert_eq!(meta(&dir.db(), "which").as_deref(), Some("backup"));
+    }
+
+    #[test]
+    fn a_held_file_opens_as_it_is_and_its_backup_stays_staged() {
+        let dir = Dir::new("restore-held");
+        staged_backup(&dir);
+        if cfg!(windows) {
+            let held = Connection::open(dir.db()).unwrap();
+            held.query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get::<_, i64>(0)).unwrap();
+            assert_eq!(ensure(&dir.db()), Ok(head()));
+            assert!(dir.0.join(RESTORE_PENDING_NAME).is_file(), "kept for a later start");
+            assert_eq!(meta(&dir.db(), "which").as_deref(), Some("current"));
+            assert!(named(&dir, "ducky.db.replaced-").is_empty());
+            drop(held);
+        }
+        assert_eq!(ensure(&dir.db()), Ok(head()));
+        assert_eq!(meta(&dir.db(), "which").as_deref(), Some("backup"));
+    }
+
+    #[test]
+    fn a_damaged_or_newer_staged_backup_is_set_aside_and_the_current_file_opens() {
+        let dir = Dir::new("restore-damaged");
+        staged_backup(&dir);
+        let pending = dir.0.join(RESTORE_PENDING_NAME);
+        let garbage = b"not a database at all".repeat(200);
+        fs::write(&pending, &garbage).unwrap();
+        assert_eq!(ensure(&dir.db()), Ok(head()));
+        assert_eq!(meta(&dir.db(), "which").as_deref(), Some("current"));
+        assert!(!pending.exists());
+        let aside = named(&dir, "ducky.db.restore-failed-");
+        assert!(aside.len() == 1 && fs::read(&aside[0]).unwrap() == garbage, "{aside:?}");
+        let note = meta(&dir.db(), LAST_RESTORE_KEY).unwrap();
+        assert!(note.contains("not restored (it fails its integrity check)") && note.contains("ducky.db is unchanged"), "{note}");
+        // One written by a newer app would refuse the open: set aside too, never a lockout.
+        let newer = vacuum_into(&Connection::open(dir.db()).unwrap(), &dir.0, "-newer").unwrap();
+        fs::copy(&newer, &pending).unwrap();
+        Connection::open(&pending).unwrap().pragma_update(None, "user_version", head() + 1).unwrap();
+        assert_eq!(ensure(&dir.db()), Ok(head()));
+        assert!(!pending.exists() && named(&dir, "ducky.db.restore-failed-").len() == 2);
+        assert!(meta(&dir.db(), LAST_RESTORE_KEY).unwrap().contains("newer than this app's"));
+    }
+
+    #[test]
+    fn a_failed_move_puts_every_file_back_and_keeps_the_backup_staged() {
+        let dir = Dir::new("restore-undo");
+        let pending = dir.0.join(RESTORE_PENDING_NAME);
+        fs::write(dir.db(), b"the live file").unwrap();
+        fs::write(dir.0.join("ducky.db-wal"), b"its latest commits").unwrap();
+        fs::write(&pending, b"the backup").unwrap();
+        // The WAL's new name is taken by a folder with something in it: that move fails.
+        let kept = dir.0.join("ducky.db.replaced-x");
+        fs::create_dir_all(dir.0.join("ducky.db.replaced-x-wal")).unwrap();
+        fs::write(dir.0.join("ducky.db.replaced-x-wal").join("in-the-way"), b"").unwrap();
+        assert!(swap_in_restore(&dir.db(), &pending, &kept).is_err());
+        assert_eq!(fs::read(dir.db()).unwrap(), b"the live file");
+        assert_eq!(fs::read(dir.0.join("ducky.db-wal")).unwrap(), b"its latest commits");
+        assert_eq!(fs::read(&pending).unwrap(), b"the backup");
+        assert!(!kept.exists());
+        // The names of kept files never reuse one taken by an earlier swap.
+        assert_eq!(free_name(&dir.0, "ducky.db.replaced-x"), dir.0.join("ducky.db.replaced-x-2"));
     }
 
     #[test]
