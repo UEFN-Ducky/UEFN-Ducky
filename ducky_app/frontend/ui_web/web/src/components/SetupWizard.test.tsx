@@ -744,6 +744,31 @@ describe("SetupWizard", () => {
     expect(screen.getByRole("button", { name: /^Ducky Auto/ }).textContent).not.toContain("Claude"); // no plan, no tag
   });
 
+  it("Ducky Auto alone is not connected: it says to connect an AI and asks for no key", async () => {
+    const AUTO = { ...OPENAI, id: "ducky_auto", label: "Ducky Auto", secret_key: "", plugin_id: "ducky-auto", order: 1 };
+    fake.providers = [AUTO, OPENAI];
+    fake.api.list_coding_agents.mockResolvedValue({ agents: [] });
+    // It needs no key, so the app answers that it has one.
+    fake.api.get_key_status.mockResolvedValue({ ducky_auto: true });
+    const first = wizard({ step: "ai" });
+    expect(first).toBeTruthy();
+    const auto = await screen.findByRole("button", { name: /^Ducky Auto/ });
+    await waitFor(() => expect(screen.getByRole("button", { name: /^OpenAI/ }).getAttribute("aria-expanded")).toBe("true"));
+    expect(screen.getByLabelText("Ducky Auto: Not connected")).toBeTruthy();
+    fireEvent.click(auto);
+    expect(await screen.findByText(/picks among your other AIs and has none of its own/)).toBeTruthy();
+    expect(screen.queryByLabelText("Ducky Auto API key")).toBeNull();
+  });
+
+  it("Ducky Auto is connected beside an AI it can pick", async () => {
+    const AUTO = { ...OPENAI, id: "ducky_auto", label: "Ducky Auto", secret_key: "", plugin_id: "ducky-auto", order: 1 };
+    fake.providers = [AUTO, OPENAI];
+    fake.api.list_coding_agents.mockResolvedValue({ agents: [] });
+    fake.api.get_key_status.mockResolvedValue({ ducky_auto: true, openai: true });
+    wizard({ step: "ai" });
+    expect(await screen.findByLabelText("Ducky Auto: Connected")).toBeTruthy();
+  });
+
   it("Connect on a Claude Code that is already there goes to the code box without saying Installing", async () => {
     fake.providers = [ANTHROPIC];
     fake.api.list_coding_agents.mockResolvedValue({ agents: [{ ...AGENTS[1]!, available: false, logged_in: null }] });
@@ -834,6 +859,11 @@ describe("aiResults (Connect AI at Finish)", () => {
     expect(installReason({ available: false, status: "Installing Claude Code CLI…" })).toBe("");
     expect(installReason({ available: true, status: "ok" })).toBe("");
     expect(installReason(undefined)).toBe("");
+  });
+
+  it("never counts Ducky Auto as an AI of its own", () => {
+    const auto = { ...provider("ducky-auto"), id: "ducky_auto", secret_key: "" };
+    expect(aiResults([auto], { ducky_auto: true }, () => [], false)).toEqual([{ provider: "ducky_ai", state: "none" }]);
   });
 
   it("reports Ducky AI as not connected when the PC isn't signed in", () => {

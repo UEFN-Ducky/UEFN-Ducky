@@ -168,6 +168,15 @@ describe("chatRunReducer — turn completion", () => {
     expect(texts(live).at(-1)).toContain("Done.");
   });
 
+  it("assistant_done shows the pictures the turn's tools made, also with no words", () => {
+    const picture = { kind: "image", name: "gen_1.png", mime: "image/png", generated: "gen_1.png" } as never;
+    const start = [{ type: "send", text: "draw" } as const, { type: "sendAccepted", runId: "r1" } as const];
+    const said = run(initialRunState, ...start, ev({ type: "text_delta", text: "Here." }), ev({ type: "assistant_done", attachments: [picture] }));
+    expect(said.messages.at(-1)).toMatchObject({ role: "assistant", text: "Here.", attachments: [picture] });
+    const quiet = run(initialRunState, ...start, ev({ type: "assistant_done", attachments: [picture] }));
+    expect(quiet.messages.at(-1)).toMatchObject({ role: "assistant", attachments: [picture] });
+  });
+
   it("assistant_done with nothing buffered commits no row", () => {
     const s = run(
       initialRunState,

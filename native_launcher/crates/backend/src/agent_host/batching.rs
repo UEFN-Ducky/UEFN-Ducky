@@ -309,9 +309,10 @@ impl Held {
             if same_run && (kind == "text_delta" || kind == "thinking") && s(last.get("type")) == kind {
                 let text = s(event.get("text"));
                 self.bytes += text.len();
-                let joined = s(last.get("text")) + &text;
-                if let Some(map) = last.as_object_mut() {
-                    map.insert("text".into(), json!(joined));
+                // Added in place: a long hidden reply is not copied again for each word.
+                match last.get_mut("text") {
+                    Some(Value::String(so_far)) => so_far.push_str(&text),
+                    _ => last["text"] = json!(text),
                 }
                 return;
             }

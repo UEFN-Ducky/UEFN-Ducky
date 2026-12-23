@@ -21,6 +21,7 @@ import {
   subPlanProgress, sumProgress,
 } from "./GroupMemberStrip";
 import { resetRosterStore } from "./team/rosterStore";
+import { applySeatQueue, resetSeatQueueForTests } from "../hooks/seatQueue";
 
 const plan = (): ChatPlan => ({
   id: "team-plan", chat_id: "lead", title: "Faster tools", todos: [],
@@ -56,7 +57,7 @@ const member = (name: string, node_id: string | null | "none", plan_id = "team-p
 });
 
 afterEach(() => {
-  cleanup(); vi.clearAllMocks(); localStorage.clear(); running.ids = new Set(); resetRosterStore();
+  cleanup(); vi.clearAllMocks(); localStorage.clear(); running.ids = new Set(); resetRosterStore(); resetSeatQueueForTests();
   _resetTeamProgressCacheForTests();
   // clearAllMocks keeps implementations: a bar value set in one test must not leak into the next.
   api.plan_progress.mockReset();
@@ -223,6 +224,19 @@ describe("team bar progress", () => {
     const stop = await screen.findByRole("button", { name: "Stop Art" });
     expect((stop as HTMLButtonElement).disabled).toBe(true);
     expect(stop.getAttribute("title")).toBe("Nothing in Art is running");
+  });
+
+  it("a member waiting its turn to start says so, not Idle", async () => {
+    const rows = [member("Searcher", "sp-search")];
+    api.group_members.mockResolvedValue({ ok: true, members: rows });
+    api.get_plan.mockResolvedValue({ ok: true, plan: plan(), progress: {} });
+    render(<GroupMemberStrip groupId="group" members={rows} onMembersChange={() => {}} onOpenMember={() => {}} />);
+    openTeam();
+    await screen.findByText("Idle");
+    act(() => applySeatQueue({ waiting_seats: ["searcher"] }));
+    expect(screen.getByText("Waiting to start")).toBeTruthy();
+    act(() => applySeatQueue({}));
+    expect(screen.getByText("Idle")).toBeTruthy();
   });
 
   it("shows no progress for an assignment into a different plan", async () => {

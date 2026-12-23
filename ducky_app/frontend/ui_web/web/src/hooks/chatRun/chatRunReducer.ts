@@ -612,7 +612,9 @@ function applyAgentEvent(current: RunState, event: AgentEvent): RunState {
       // Group orchestrator may push the full reply on the event without prior
       // text_delta (or after a missed delta) — prefer stream, fall back to event.text.
       const answer = state.stream.trim() || (event.text ?? "").trim();
-      if (!answer && !state.thinking.trim()) {
+      // Pictures the turn's tools made show on its reply at once, as its saved row has them.
+      const pictures = event.attachments?.length ? { attachments: event.attachments } : {};
+      if (!answer && !state.thinking.trim() && !event.attachments?.length) {
         return reset(state, {
           stream: "",
           thinking: "",
@@ -631,6 +633,7 @@ function applyAgentEvent(current: RunState, event: AgentEvent): RunState {
         thinking: state.thinking || undefined,
         ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
         ...(event.author ? { author: event.author } : {}),
+        ...pictures,
       };
       return reset(state, {
         messages: [...state.messages, row],

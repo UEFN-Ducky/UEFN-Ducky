@@ -593,9 +593,38 @@ fn inspect(ctx: &Ctx, rec: &Record) -> Status {
         }
     }
     match job(ctx, "inspect", args(&["container", "inspect", "--format", "{{json .State}}", &rec.container]), Vec::new(), JOB_TIMEOUT) {
-        Ok((0, text)) => parse_state(&text, rec.stopped),
+        Ok((0, text)) => {
+            let status = parse_state(&text, rec.stopped);
+            note_end(ctx.chat, rec, &text, &status);
+            status
+        }
         _ => Status::Missing,
     }
+}
+
+/// A container that failed by itself leaves one row on its chat's timeline, so Diagnose can
+/// say why (`oom` is the engine's own word). One per end: its time is the row's span, so
+/// asking again adds none. A stop someone asked for and a clean exit leave none.
+fn note_end(chat: &str, rec: &Record, state: &str, status: &Status) {
+    use super::events::{reason_in, store, Draft, Kind};
+    let Status::Exited { code, oom, error, .. } = status else { return };
+    if *code == 0 && !oom {
+        return;
+    }
+    let state: Value = serde_json::from_str(state.trim()).unwrap_or_default();
+    let draft = Draft {
+        service: rec.spec.name.clone(),
+        kind: Kind::Exit,
+        generation: rec.generation,
+        action: "exited".into(),
+        span: Some(format!("exit:{}:{}", rec.container, state["FinishedAt"].as_str().unwrap_or_default())),
+        reason: reason_in(error),
+        exit_code: Some(*code),
+        oom_confirmed: *oom,
+        detail: if error.is_empty() { Value::Null } else { json!({"message": format!("exited with code {code}: {error}")}) },
+        ..Draft::default()
+    };
+    store().append(chat, chat, draft);
 }
 
 /// Save a new container and create it (not started). The same spec again converges.
@@ -1193,6 +1222,34 @@ mod tests {
         assert_eq!(status(&c, "web"), Ok(Status::Exited { code: 137, signal: Some(9), oom: true, error: String::new() }));
         *p.state.lock().unwrap() = running("unhealthy");
         assert_eq!(status(&c, "web"), Ok(Status::Unhealthy));
+    }
+
+    #[test]
+    fn a_container_that_failed_by_itself_leaves_one_row_with_its_reason() {
+        use crate::sandbox::events::{store, Reader};
+        let chat = "container-ended-chat";
+        let (w, p) = (world(), podman(EngineState::Ready, "", ""));
+        let c = Ctx { chat, ..ctx(&w, &p, CapsLevel::Total) };
+        create(&c, &web()).unwrap();
+        start(&c, "web").unwrap();
+        let ends = |at: &str, code: i64, oom: bool| *p.state.lock().unwrap() = json!({"Status": "exited", "ExitCode": code, "OOMKilled": oom, "FinishedAt": at}).to_string();
+        let rows = || store().agent_events().into_iter().filter(|e| e.owner_chat == chat && e.kind == "exited").count();
+        ends("2026-12-23T03:00:00Z", 137, true);
+        status(&c, "web").unwrap();
+        status(&c, "web").unwrap();
+        assert_eq!(rows(), 1, "asked twice, ended once");
+        let d = store().diagnose(Reader::Ui, chat, chat, "web").unwrap();
+        assert_eq!((d["reason"].as_str(), d["exit_code"].as_i64()), (Some("out_of_memory"), Some(137)), "{d}");
+        ends("2026-12-23T03:05:00Z", 1, false);
+        status(&c, "web").unwrap();
+        assert_eq!(rows(), 2, "a second end is its own row");
+        // A clean exit and a stop someone asked for are no failure to explain.
+        ends("2026-12-23T03:06:00Z", 0, false);
+        status(&c, "web").unwrap();
+        stop(&c, "web").unwrap();
+        ends("2026-12-23T03:07:00Z", 137, false);
+        status(&c, "web").unwrap();
+        assert_eq!(rows(), 2);
     }
 
     #[test]

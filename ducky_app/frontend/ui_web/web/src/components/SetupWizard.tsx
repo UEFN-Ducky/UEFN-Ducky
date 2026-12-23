@@ -509,6 +509,9 @@ const IDE_BY_PLUGIN: Record<string, { kind: string; label: string }> = {
 /** The Account plugin's provider: Ducky AI, connected by signing this PC in, not by a key. */
 const DUCKY_AI_PLUGIN = "account";
 
+/** Ducky Auto: it picks among the other AIs and has none of its own, so it works only beside one. */
+const PICKS_AMONG_OTHERS = "ducky_auto";
+
 /** A gateway plugin as the anonymous counts name its AI. */
 const AI_NAME: Record<string, string> = { anthropic: "claude", openai: "codex", google: "gemini", cursor: "cursor", ollama: "ollama" };
 
@@ -524,7 +527,7 @@ export function aiResults(
   agentsFor: (p: PluginLlmProvider) => CodingAgentDto[],
   duckyAi: boolean,
 ): AiResult[] {
-  const out: AiResult[] = providers.map((p) => {
+  const out: AiResult[] = providers.filter((p) => p.id !== PICKS_AMONG_OTHERS).map((p) => {
     const agents = agentsFor(p);
     const states = agents.map(agentConnection);
     const provider = AI_NAME[p.plugin_id.toLowerCase()] || "other";
@@ -593,10 +596,17 @@ function useConnections() {
     const hook = contrib.ide_hookups?.find((h) => (h.plugin_id || "").toLowerCase() === pid);
     return hook ? { kind: hook.kind, label: hook.label || IDE_BY_PLUGIN[pid]?.label || hook.kind } : IDE_BY_PLUGIN[pid];
   };
-  const isConnected = (p: PluginLlmProvider) => !!keySaved[p.secret_key || p.id] || agentsFor(p).some(isConnectedAgent);
   // Agents from a gateway that adds no provider row of its own still get a row.
   const shown = new Set([...providers.map((p) => p.plugin_id.toLowerCase()), DUCKY_AI_PLUGIN]);
   const otherAgents = [...byPlugin.entries()].filter(([pid]) => !shown.has(pid)).flatMap(([, list]) => list);
+  const hasItsOwn = (p: PluginLlmProvider) => !!keySaved[p.secret_key || p.id] || agentsFor(p).some(isConnectedAgent);
+  // Ducky Auto alone read "Connected" on a new PC, and the first message had no AI to go to
+  // (Dec 23 2026).
+  const anAi =
+    !!account.logged_in ||
+    otherAgents.some(isConnectedAgent) ||
+    providers.some((p) => p.id !== PICKS_AMONG_OTHERS && hasItsOwn(p));
+  const isConnected = (p: PluginLlmProvider) => (p.id === PICKS_AMONG_OTHERS ? anAi : hasItsOwn(p));
   const connectedNames = [
     ...(account.logged_in ? ["Ducky AI"] : []),
     ...providers.filter(isConnected).map((p) => p.label),
@@ -998,8 +1008,18 @@ function ProviderRow({
         </span>
       </button>
       <RowBody open={open}>
-          {keyFirst ? keyWay : planWay}
-          {keyFirst ? planWay : keyWay}
+        {provider.id === PICKS_AMONG_OTHERS ? (
+          <p className="setup-wizard-key-status">
+            {connected
+              ? `${provider.label} picks one of the AIs you connected for each step of a chat. It needs no key.`
+              : `${provider.label} picks among your other AIs and has none of its own. Connect one here, and it works too.`}
+          </p>
+        ) : (
+          <>
+            {keyFirst ? keyWay : planWay}
+            {keyFirst ? planWay : keyWay}
+          </>
+        )}
       </RowBody>
     </li>
   );
@@ -1157,7 +1177,7 @@ function AiStep({ onInstallStep }: { onInstallStep: () => void }) {
   const nothingInstalled =
     cliAgents.length > 0 &&
     cliAgents.every((a) => agentConnection(a) === "missing") &&
-    !Object.values(keySaved).some(Boolean);
+    !Object.entries(keySaved).some(([id, saved]) => saved && id !== PICKS_AMONG_OTHERS);
   // Start with Ducky AI open while there is no provider (or nothing installed), else the first
   // provider that still needs connecting, one with a plan to sign in to first: a key-only row
   // (Ducky Auto) opening first read as a box you must fill in (Setup, Dec 23 2026).
@@ -1170,7 +1190,7 @@ function AiStep({ onInstallStep }: { onInstallStep: () => void }) {
     }
     if (!agentsLoaded) return;
     firstOpen.current = true;
-    const needs = providers.filter((p) => !isConnected(p));
+    const needs = providers.filter((p) => p.id !== PICKS_AMONG_OTHERS && !isConnected(p));
     const withPlan =
       needs.find((p) => agentsFor(p).some((a) => agentConnection(a) !== "missing")) ||
       needs.find((p) => agentsFor(p).length > 0);

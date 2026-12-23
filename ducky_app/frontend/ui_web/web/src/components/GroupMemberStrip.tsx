@@ -8,6 +8,7 @@ import { requestReloadDuckies } from "../hooks/useChatsChanged";
 import { getApi } from "../hooks/usePanelApi";
 import { useRunningAgents } from "../hooks/useRunningAgents";
 import { useWaitingChatIds } from "../hooks/waitingChats";
+import { useWaitingSeats } from "../hooks/seatQueue";
 import { WaitingMarker } from "./WaitingMarker";
 import { fitMenuToScreen } from "./DropdownPanel";
 import { requestOpenSettings } from "../navigation/openSettingsTab";
@@ -232,6 +233,7 @@ export function GroupMemberStrip({
   const catalog = useDuckyCatalogOptional();
   const labelFor = catalog?.labelFor ?? ((id?: string | null) => id || "Ducky");
   const waitingIds = useWaitingChatIds();
+  const seatsInLine = useWaitingSeats();
   const runningIds = useRunningAgents();
   const [profiles, setProfiles] = useState<AgentProfileDto[]>([]);
   const [open, setOpen] = useState(() => readOpen(groupId));
@@ -711,6 +713,7 @@ export function GroupMemberStrip({
     }
     if (waitingIds.has(node.id)) return { label: "Waiting", cls: "waiting" };
     if (runningIds.has(node.id)) return { label: "Running", cls: "running" };
+    if (seatsInLine.has(node.id)) return { label: "Waiting to start", cls: "idle" };
     return { label: "Idle", cls: "idle" };
   };
 

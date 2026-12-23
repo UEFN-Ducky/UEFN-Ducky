@@ -2541,6 +2541,8 @@ export interface AgentEvent {
   status?: LinkedAgentStatus;
   /** Group voice: which ducky just finished speaking this turn. */
   author?: MessageAuthorDto;
+  /** assistant_done: the pictures the turn's tools made. */
+  attachments?: MessageAttachmentDto[];
   folder_id?: string;
   input_tokens?: number;
   plan?: ChatPlan;
