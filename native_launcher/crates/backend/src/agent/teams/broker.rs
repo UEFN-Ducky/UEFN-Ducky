@@ -9,12 +9,10 @@
 //!
 //! A member's report that a lead takes ([`Broker::ack`]) stays unanswered until the lead
 //! writes to that member or changes that member's part of the plan
-//! ([`Broker::acknowledge_reports`]); [`Broker::redeliver_reports`] queues them again.
+//! ([`Broker::acknowledge_reports`]); [`Broker::retry_reports`], on the keeper's minute
+//! tick, queues them again and gives them up after [`REPORT_TRIES`] tries.
 //!
 //! Every queued mail kicks its receiver ([`super::deliver::kick`]).
-//!
-//! ponytail: the 30 s report timer and the owner's notice after three redeliveries are
-//! not here; [`Broker::redeliver_reports`] is called by nothing yet.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -44,6 +42,10 @@ const IDS_MAX: usize = 10_000;
 /// Ducky runs; the oldest moves to the re-readable ring. Messages, reports and team notices
 /// are never dropped.
 pub const RUN_NOTICES_MAX: usize = 32;
+/// A report the lead took waits this long for its action before it goes out again.
+pub const REPORT_RETRY_S: f64 = 30.0;
+/// Redeliveries of one report; after the last the owner is told once and it is given up.
+pub const REPORT_TRIES: u64 = 3;
 
 /// A run's "ended" notice (`sandbox::wake_chat`): a newer one supersedes it.
 fn run_notice(e: &Envelope) -> bool {
@@ -71,6 +73,12 @@ pub struct Envelope {
 struct Report {
     envelope: Envelope,
     redeliveries: u64,
+    /// When the lead last took it.
+    taken_at: f64,
+}
+
+fn report_row(r: &Report) -> Value {
+    json!({"response_id": r.envelope.response_id, "from": r.envelope.sender_conv_id, "body": r.envelope.body, "redeliveries": r.redeliveries})
 }
 
 fn s(v: &Value) -> String {
@@ -157,6 +165,7 @@ impl State {
             "id" => self.remember(&s(&event["id"]), event["out"].clone()),
             "ack" => {
                 let receiver = s(&event["receiver"]);
+                let at = event["at"].as_f64().unwrap_or_default();
                 let ids: Vec<String> = event["ids"].as_array().into_iter().flatten().map(s).collect();
                 let queue = self.inbox.entry(receiver).or_default();
                 let (done, kept): (Vec<_>, Vec<_>) = std::mem::take(queue).into_iter().partition(|e| ids.contains(&e.id));
@@ -164,7 +173,7 @@ impl State {
                 for e in done {
                     // Taken by the lead: the report waits for the lead's action.
                     if e.is_report {
-                        self.take_report(e.clone());
+                        self.take_report(e.clone(), at);
                     }
                     self.push_ring(e);
                 }
@@ -172,7 +181,20 @@ impl State {
             "report" => {
                 let e = Envelope::from_json(&event["e"]);
                 let n = event["n"].as_u64().unwrap_or_default();
-                self.reports.entry(e.receiver_conv_id.clone()).or_default().push(Report { envelope: e, redeliveries: n });
+                let taken_at = event["at"].as_f64().unwrap_or_default();
+                self.reports.entry(e.receiver_conv_id.clone()).or_default().push(Report { envelope: e, redeliveries: n, taken_at });
+            }
+            "report_done" => {
+                let (lead, rid) = (s(&event["lead"]), s(&event["rid"]));
+                if let Some(kept) = self.reports.get_mut(&lead) {
+                    kept.retain(|r| r.envelope.response_id != rid);
+                    if kept.is_empty() {
+                        self.reports.remove(&lead);
+                    }
+                }
+                if let Some(queue) = self.inbox.get_mut(&lead) {
+                    queue.retain(|e| !(e.redelivery && e.response_id == rid));
+                }
             }
             "ack_reports" => {
                 let (lead, member) = (s(&event["lead"]), s(&event["member"]));
@@ -223,12 +245,15 @@ impl State {
     }
 
     /// A taken report: a new one is remembered, a redelivered one counts once more.
-    fn take_report(&mut self, e: Envelope) {
+    fn take_report(&mut self, e: Envelope, at: f64) {
         let kept = self.reports.entry(e.receiver_conv_id.clone()).or_default();
         match kept.iter_mut().find(|r| r.envelope.response_id == e.response_id) {
-            Some(r) if e.redelivery => r.redeliveries += 1,
+            Some(r) if e.redelivery => {
+                r.redeliveries += 1;
+                r.taken_at = at;
+            }
             Some(_) => {}
-            None => kept.push(Report { envelope: e, redeliveries: 0 }),
+            None => kept.push(Report { envelope: e, redeliveries: 0, taken_at: at }),
         }
     }
 
@@ -264,7 +289,7 @@ impl State {
         }
         lines.extend(self.id_order.iter().map(|id| json!({"op": "id", "id": id, "out": self.ids[id]})));
         lines.extend(self.ring.values().flatten().map(|e| json!({"op": "ring", "e": e.to_json()})));
-        lines.extend(self.reports.values().flatten().map(|r| json!({"op": "report", "e": r.envelope.to_json(), "n": r.redeliveries})));
+        lines.extend(self.reports.values().flatten().map(|r| json!({"op": "report", "e": r.envelope.to_json(), "n": r.redeliveries, "at": r.taken_at})));
         lines.extend(self.inbox.values().flatten().map(|e| json!({"op": "enqueue", "e": e.to_json(), "out": null})));
         lines
     }
@@ -565,12 +590,17 @@ impl Broker {
     /// The receiver has the mail: it leaves the inbox for the re-readable ring. Unknown
     /// or already acknowledged ids change nothing.
     pub async fn ack(&self, receiver: &str, ids: &[String]) -> Result<(), String> {
+        self.ack_at(receiver, ids, crate::store::now()).await
+    }
+
+    /// [`Broker::ack`] at `now`: a report taken then waits [`REPORT_RETRY_S`] from it.
+    pub async fn ack_at(&self, receiver: &str, ids: &[String], now: f64) -> Result<(), String> {
         let mut state = self.state.lock().await;
         let known: Vec<&String> = ids.iter().filter(|id| state.inbox.get(receiver).is_some_and(|q| q.iter().any(|e| &e.id == *id))).collect();
         if known.is_empty() {
             return Ok(());
         }
-        let event = json!({"op": "ack", "receiver": receiver, "ids": known});
+        let event = json!({"op": "ack", "receiver": receiver, "ids": known, "at": now});
         self.commit(&mut state, vec![event]).await
     }
 
@@ -585,8 +615,7 @@ impl Broker {
     /// `unanswered_reports`: the reports `lead` took and has not acted on.
     pub async fn unanswered_reports(&self, lead: &str) -> Vec<Value> {
         let state = self.state.lock().await;
-        let row = |r: &Report| json!({"response_id": r.envelope.response_id, "from": r.envelope.sender_conv_id, "body": r.envelope.body, "redeliveries": r.redeliveries});
-        state.reports.get(lead).into_iter().flatten().map(row).collect()
+        state.reports.get(lead).into_iter().flatten().map(report_row).collect()
     }
 
     /// `acknowledge_reports`: `lead` acted on what `member` reported.
@@ -598,28 +627,44 @@ impl Broker {
         self.commit(&mut state, vec![json!({"op": "ack_reports", "lead": lead, "member": member})]).await
     }
 
-    /// `_retry_reports`' queueing: each unanswered report not already waiting goes back in
-    /// `lead`'s inbox. Gives how many were queued.
-    pub async fn redeliver_reports(&self, lead: &str, now: f64) -> Result<usize, String> {
+    /// `_retry_reports` for every lead with reports, skipping each one `busy` names (a turn
+    /// running, waiting for its seat, or stopped by the person): it is never interrupted.
+    /// A report taken [`REPORT_RETRY_S`] ago and not acted on goes back in the inbox; one
+    /// already redelivered [`REPORT_TRIES`] times is given up instead. Gives, per lead, the
+    /// reports given up now, for the owner's one notice; the journal keeps the count, so a
+    /// restart never adds a try.
+    pub async fn retry_reports(&self, now: f64, busy: impl Fn(&str) -> bool) -> Result<Vec<(String, Vec<Value>)>, String> {
         let mut state = self.state.lock().await;
-        let queued: Vec<String> = state.inbox.get(lead).into_iter().flatten().filter(|e| e.redelivery).map(|e| e.response_id.clone()).collect();
-        let again: Vec<Value> = state.reports.get(lead).into_iter().flatten().filter(|r| !queued.contains(&r.envelope.response_id)).map(|r| {
-            let e = Envelope { id: new_id(12), enqueued_at: now, is_report: true, redelivery: true, is_notice: false, fyi: false, ..r.envelope.clone() };
-            json!({"op": "enqueue", "e": e.to_json(), "out": null})
-        }).collect();
-        let n = again.len();
-        if n > 0 {
-            self.commit(&mut state, again).await?;
+        let (mut events, mut given_up) = (Vec::new(), Vec::new());
+        let mut leads: Vec<String> = state.reports.keys().filter(|lead| !busy(lead.as_str())).cloned().collect();
+        leads.sort();
+        for lead in leads {
+            let queued: Vec<String> = state.inbox.get(&lead).into_iter().flatten().filter(|e| e.redelivery).map(|e| e.response_id.clone()).collect();
+            let mut spent = Vec::new();
+            for r in state.reports.get(&lead).into_iter().flatten().filter(|r| !queued.contains(&r.envelope.response_id)) {
+                if r.redeliveries >= REPORT_TRIES {
+                    events.push(json!({"op": "report_done", "lead": lead, "rid": r.envelope.response_id}));
+                    spent.push(report_row(r));
+                } else if now - r.taken_at >= REPORT_RETRY_S {
+                    let e = Envelope { id: new_id(12), enqueued_at: now, is_report: true, redelivery: true, is_notice: false, fyi: false, ..r.envelope.clone() };
+                    events.push(json!({"op": "enqueue", "e": e.to_json(), "out": null}));
+                }
+            }
+            if !spent.is_empty() {
+                given_up.push((lead, spent));
+            }
         }
-        Ok(n)
+        if !events.is_empty() {
+            self.commit(&mut state, events).await?;
+        }
+        Ok(given_up)
     }
 
     /// `stats`: the mail waiting, the open requests and the reports not acted on.
     pub async fn stats(&self) -> Value {
         let state = self.state.lock().await;
         let queued: serde_json::Map<String, Value> = state.inbox.iter().filter(|(_, q)| !q.is_empty()).map(|(k, q)| (k.clone(), json!(q.len()))).collect();
-        let report = |r: &Report| json!({"response_id": r.envelope.response_id, "from": r.envelope.sender_conv_id, "body": r.envelope.body, "redeliveries": r.redeliveries});
-        let reports: serde_json::Map<String, Value> = state.reports.iter().map(|(lead, rs)| (lead.clone(), rs.iter().map(report).collect())).collect();
+        let reports: serde_json::Map<String, Value> = state.reports.iter().map(|(lead, rs)| (lead.clone(), rs.iter().map(report_row).collect())).collect();
         let threads: Vec<Value> = state.threads.iter().map(Thread::to_json).collect();
         json!({"unanswered_reports": reports, "held": {}, "stopped": [], "cooldowns": {}, "queued": queued, "open_threads": threads})
     }
@@ -820,13 +865,14 @@ mod tests {
         broker.send(&team, Send { response_id: &rid, ..msg("m1", "lead", "built") }, 2.0).await.unwrap();
         let mail: Vec<String> = broker.pending("lead").await.iter().map(|e| e.id.clone()).collect();
         assert!(broker.pending("lead").await[0].is_report);
-        broker.ack("lead", &mail).await.unwrap();
+        broker.ack_at("lead", &mail, 2.0).await.unwrap();
         assert_eq!(broker.unanswered_reports("lead").await, vec![json!({"response_id": rid, "from": "m1", "body": "built", "redeliveries": 0})]);
         // Queued once, however often the timer fires; taking it again counts it.
-        assert_eq!(broker.redeliver_reports("lead", 30.0).await.unwrap(), 1);
-        assert_eq!(broker.redeliver_reports("lead", 60.0).await.unwrap(), 0);
+        broker.retry_reports(32.0, |_| false).await.unwrap();
+        broker.retry_reports(62.0, |_| false).await.unwrap();
         let again: Vec<String> = broker.pending("lead").await.iter().map(|e| e.id.clone()).collect();
-        broker.ack("lead", &again).await.unwrap();
+        assert_eq!(again.len(), 1);
+        broker.ack_at("lead", &again, 63.0).await.unwrap();
         drop(broker);
         let broker = Broker::open(dir).await.unwrap();
         assert_eq!(broker.unanswered_reports("lead").await[0]["redeliveries"], 1);
@@ -835,6 +881,73 @@ mod tests {
         assert_eq!(answer["queued_for"], "m1");
         assert!(broker.unanswered_reports("lead").await.is_empty());
         broker.acknowledge_reports("lead", "m1").await.unwrap();
+    }
+
+    async fn take(broker: &Broker, lead: &str, at: f64) {
+        let ids: Vec<String> = broker.pending(lead).await.iter().map(|e| e.id.clone()).collect();
+        broker.ack_at(lead, &ids, at).await.unwrap();
+    }
+
+    /// The lead `lead` asked `m1`, and m1's answer (a report) is in the lead's inbox.
+    async fn reported(broker: &Broker, team: &Teams) -> String {
+        let ask = broker.send(team, Send { expect_reply: true, ..msg("lead", "m1", "build it") }, 1.0).await.unwrap();
+        let rid = ask["response_id"].as_str().unwrap().to_string();
+        broker.send(team, Send { response_id: &rid, ..msg("m1", "lead", "built") }, 2.0).await.unwrap();
+        assert!(broker.pending("lead").await[0].is_report);
+        rid
+    }
+
+    #[tokio::test]
+    async fn an_ignored_report_goes_out_again_three_times_then_the_owner_is_told_once() {
+        let dir = temp();
+        let mut broker = Broker::open(dir.clone()).await.unwrap();
+        let team = Teams::from_chats(&[json!({"id": "g", "is_group": true, "leader_conv_id": "lead", "group_members": [{"member_conv_id": "m1"}]})]);
+        let rid = reported(&broker, &team).await;
+        take(&broker, "lead", 10.0).await;
+        let idle = |_: &str| false;
+        // Too soon after the lead took it, and never while the lead works.
+        assert!(broker.retry_reports(20.0, idle).await.unwrap().is_empty());
+        assert!(broker.retry_reports(500.0, |lead| lead == "lead").await.unwrap().is_empty());
+        assert!(broker.pending("lead").await.is_empty());
+        let mut at = 40.0;
+        for round in 1..=REPORT_TRIES {
+            assert!(broker.retry_reports(at, idle).await.unwrap().is_empty());
+            let again = broker.pending("lead").await;
+            assert_eq!(again.len(), 1, "round {round}");
+            assert!(again[0].redelivery && again[0].is_report && again[0].response_id == rid);
+            // Queued once, however often the tick comes before the lead takes it.
+            broker.retry_reports(at + 60.0, idle).await.unwrap();
+            assert_eq!(broker.pending("lead").await.len(), 1);
+            take(&broker, "lead", at + 61.0).await;
+            assert_eq!(broker.unanswered_reports("lead").await[0]["redeliveries"], round);
+            if round == 2 {
+                // A restart keeps the count and when it was taken.
+                drop(broker);
+                broker = Broker::open(dir.clone()).await.unwrap();
+                assert!(broker.retry_reports(at + 62.0, idle).await.unwrap().is_empty());
+                assert!(broker.pending("lead").await.is_empty(), "taken 1 s ago: not due yet");
+            }
+            at += 100.0;
+        }
+        let told = broker.retry_reports(at, idle).await.unwrap();
+        assert_eq!(told, vec![("lead".to_string(), vec![json!({"response_id": rid, "from": "m1", "body": "built", "redeliveries": 3})])]);
+        assert!(broker.pending("lead").await.is_empty() && broker.unanswered_reports("lead").await.is_empty());
+        assert!(broker.retry_reports(at + 1000.0, idle).await.unwrap().is_empty(), "one notice, no fourth try");
+        drop(broker);
+        let broker = Broker::open(dir).await.unwrap();
+        assert!(broker.retry_reports(at + 2000.0, idle).await.unwrap().is_empty());
+        assert!(broker.pending("lead").await.is_empty() && broker.unanswered_reports("lead").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_report_the_lead_acted_on_is_not_sent_again() {
+        let broker = Broker::open(temp()).await.unwrap();
+        let team = Teams::from_chats(&[json!({"id": "g", "is_group": true, "leader_conv_id": "lead", "group_members": [{"member_conv_id": "m1"}]})]);
+        reported(&broker, &team).await;
+        take(&broker, "lead", 10.0).await;
+        broker.send(&team, msg("lead", "m1", "next: test it"), 20.0).await.unwrap();
+        assert!(broker.retry_reports(1000.0, |_| false).await.unwrap().is_empty());
+        assert!(broker.pending("lead").await.is_empty() && broker.unanswered_reports("lead").await.is_empty());
     }
 
     #[tokio::test]

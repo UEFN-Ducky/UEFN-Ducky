@@ -324,8 +324,46 @@ pub async fn keep(api: &Api) {
     }
 }
 
+/// A chat as the person knows it: its ducky's name, else its title, else its id.
+fn chat_name(chats: &[Value], id: &str) -> String {
+    let chat = chats.iter().find(|c| s(&c["id"]) == id).cloned().unwrap_or_default();
+    [s(&chat["ducky_name"]), s(&chat["title"])].into_iter().map(|n| n.trim().to_string()).find(|n| !n.is_empty()).unwrap_or_else(|| id.into())
+}
+
+/// The owner's one notice for reports the lead never acted on (`_owner_report_notice`).
+fn given_up_status(reports: &[Value], chats: &[Value]) -> String {
+    let names: Vec<String> = reports.iter().map(|r| format!("{} ({})", chat_name(chats, &s(&r["from"])), s(&r["response_id"]))).collect();
+    format!("These reports were sent again {} times and nothing was done with them: {}", broker::REPORT_TRIES, names.join("; "))
+}
+
+/// Reports a lead took and left unanswered go out again (`_retry_reports`); a lead that
+/// works, waits for its seat or was stopped is left alone. Reports given up after their
+/// last try tell the owner once.
+async fn retry_reports(api: &Api) {
+    let Ok(mail) = broker::shared(api).await else { return };
+    let waiting: BTreeSet<String> = crate::panel_chats::seat_queue::waiting_seats().into_iter().collect();
+    let busy = |lead: &str| RUNS.is_running(lead) || waiting.contains(lead) || RUNS.stopped_by_person(lead);
+    let Ok(given_up) = mail.retry_reports(crate::store::now(), busy).await else { return };
+    if given_up.is_empty() {
+        return;
+    }
+    let chats = all_chats(api).await;
+    for (lead, reports) in given_up {
+        let alert = crate::notify::Alert {
+            title: chat_name(&chats, &lead),
+            status: given_up_status(&reports, &chats),
+            level: "info".into(),
+            kind: "chat".into(),
+            target_id: lead,
+            detail: String::new(),
+        };
+        crate::notify::alert(api, alert);
+    }
+}
+
 /// The keeper's tick, once per backend (`team_keeper.start`): every [`TICK_S`] a pass over
-/// the kept plans, so a member or lead left idle is picked up even when nothing else happens.
+/// the kept plans, so a member or lead left idle is picked up even when nothing else happens,
+/// and the reports leads left unanswered go out again.
 pub fn start_ticker(api: Arc<Api>) {
     if TICKING.swap(true, Ordering::SeqCst) {
         return;
@@ -338,6 +376,7 @@ pub fn start_ticker(api: Arc<Api>) {
         loop {
             tick.tick().await;
             let Some(api) = api.upgrade() else { break };
+            retry_reports(&api).await;
             keep(&api).await;
         }
     });
@@ -393,6 +432,13 @@ mod tests {
         assert_eq!(got, BTreeSet::from(["lead", "g", "gl", "m"].map(String::from)));
         // A dormant plan stays kept while one of these chats runs.
         assert!(!got.is_disjoint(&BTreeSet::from(["gl".to_string()])));
+    }
+
+    #[test]
+    fn the_owner_reads_who_reported_what_was_given_up() {
+        let chats = [json!({"id": "m1", "ducky_name": " Builder "}), json!({"id": "m2", "title": "Tests"})];
+        let reports = [json!({"from": "m1", "response_id": "r1"}), json!({"from": "m2", "response_id": "r2"}), json!({"from": "gone", "response_id": "r3"})];
+        assert_eq!(given_up_status(&reports, &chats), "These reports were sent again 3 times and nothing was done with them: Builder (r1); Tests (r2); gone (r3)");
     }
 
     #[test]

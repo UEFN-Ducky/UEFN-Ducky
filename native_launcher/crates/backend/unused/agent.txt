@@ -92,7 +92,6 @@ agent/providers/wait.rs::last_progress | lost a local Ollama chat no longer show
 agent/providers/wait.rs::ollama_prompt_eval_fraction | lost the Ollama prompt progress line (see last_progress)
 agent/providers/wait.rs::ollama_wait_status | lost the Ollama prompt progress line (see last_progress)
 agent/providers/wrapper.rs | host providers/__init__.py _UsageTrackingProvider.stream_turn (retry after 2, 5, 12 s, the account switch on quota, the usage row), which make_provider wraps every gateway in for sidecar.py _gateway_stream
-agent/teams/broker.rs::redeliver_reports | lost a member's report the lead read but did not act on is never sent to the lead again, not after 30 s and not after a restart (the journal keeps it, nothing queues it), and the owner gets no notice after three tries; the old app's backend/agent/a2a_broker.py _schedule_reports/_retry_reports did it every 30 s
 agent/teams/group_turn.rs::ANNOUNCED | lost after a Ducky-model member's own turn (a message, an assignment, the person asking it directly), the team's group chat no longer gets the note of who asked what and what it answered; coding-agent members still post it (coding_agents/runner.py), the old app also did it for Ducky members at turn end (frontend/ui_web/agent_turns/state.py announce_private_member_talk)
 agent/teams/group_turn.rs::ANNOUNCING | lost the member note in the group chat (see ANNOUNCED)
 agent/teams/group_turn.rs::FENCE_LINE | lost the member note in the group chat (see ANNOUNCED)
