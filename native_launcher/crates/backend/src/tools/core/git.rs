@@ -86,6 +86,20 @@ fn host_paths(git_args: &[String]) -> Vec<usize> {
     git_args.iter().enumerate().skip(4).filter(|(_, a)| std::path::Path::new(a.as_str()).is_absolute()).map(|(i, _)| i).collect()
 }
 
+/// Whether `args[at]` is text git looks for, no file: what follows log's `-S`, `-G`, `--grep` and
+/// the like, or grep's `-e`; without `-e` or `-f`, grep's first argument that is no option.
+/// `std::process` would read as a file's hidden stream (`.env::$DATA`), which is refused.
+fn is_search_text(cmd: &str, args: &[String], at: usize) -> bool {
+    let short = |arg: &str, flag: char| arg.starts_with('-') && !arg.starts_with("--") && arg.contains(flag);
+    let before = at.checked_sub(1).map_or("", |i| args[i].as_str());
+    match cmd {
+        "grep" if args.iter().any(|a| short(a, 'e') || short(a, 'f')) => short(before, 'e') && before.ends_with('e'),
+        "grep" => args.iter().position(|a| !a.starts_with('-')) == Some(at),
+        "log" | "show" | "diff" | "shortlog" => ["-S", "-G", "--grep", "--author", "--committer"].contains(&before),
+        _ => false,
+    }
+}
+
 /// The file an argument names: `<rev>:<path>`'s path, else the argument itself when it is no
 /// option. A drive letter (`C:`) is no revision.
 fn named_path(arg: &str) -> Option<String> {
@@ -135,12 +149,14 @@ async fn git(access: Access, args: Value) -> Result<String, String> {
     let git_args = git_argv(&cmd, &argv);
     // In a sandbox folder the walled code owns .git/config and the hooks: git runs inside the
     // walls there (a VM sandbox's in its box), or not at all (the fix is the answer).
+    let cmd_name = cmd.clone();
     let resolved = tokio::task::spawn_blocking(move || {
         let cwd = access.resolve(&path)?;
         let cwd = if cwd.is_file() { cwd.parent().map(|p| p.to_path_buf()).unwrap_or(cwd) } else { cwd };
         // The AI ignore rules hold for git too: `git show HEAD:<file>` or a pathspec naming an
         // ignored file is refused as the read tools refuse it.
-        if let Some(named) = argv.iter().filter_map(|arg| named_path(arg)).find(|rel| access.writer.ignore.denied(&cwd.join(rel))) {
+        let mut files = (0..argv.len()).filter(|at| !is_search_text(&cmd_name, &argv, *at)).filter_map(|at| named_path(&argv[at]));
+        if let Some(named) = files.find(|rel| access.writer.ignore.denied(&cwd.join(rel))) {
             return Err(format!("AI_FILE_PROTECTION: {named} is on the AI ignore list, so git may not read it either."));
         }
         let probe: Vec<String> = SAFE_CONFIG.iter().chain(&["config", "--local", "--includes", "--get-regexp", FILTER_KEYS]).map(|a| a.to_string()).collect();
@@ -222,6 +238,21 @@ mod tests {
         assert_eq!(super::named_path("C:/repo/a.txt").as_deref(), Some("C:/repo/a.txt"), "a drive letter is no revision");
         assert_eq!(super::named_path("--stat"), None);
         assert_eq!(super::named_path("HEAD:"), None);
+    }
+
+    #[test]
+    fn the_text_git_looks_for_is_no_file_but_every_path_is() {
+        let files = |cmd: &str, args: &[&str]| -> Vec<String> {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            (0..args.len()).filter(|at| !super::is_search_text(cmd, &args, *at)).filter_map(|at| super::named_path(&args[at])).collect()
+        };
+        assert_eq!(files("grep", &["-n", "std::process::Command", "--", ".env"]), [".env"]);
+        assert_eq!(files("grep", &["-n", "-e", "a::b", "-ie", "c::d", ".env"]), [".env"]);
+        assert_eq!(files("grep", &["-f", ".env", "src"]), [".env", "src"], "a file of patterns is a file");
+        assert_eq!(files("grep", &["-C", "2", "text", ".env"]), ["text", ".env"]);
+        assert_eq!(files("log", &["-S", "a::b::c", "--grep", "x::y", "--", ".env"]), [".env"]);
+        assert_eq!(files("blame", &["-S", ".env", "a.rs"]), [".env", "a.rs"], "blame's -S is a file");
+        assert_eq!(files("show", &["HEAD:.env"]), [".env"]);
     }
 
     #[test]
