@@ -651,7 +651,7 @@ async fn agent_list(args: &Value, who: &Value) -> Out {
             continue;
         }
         let approval = cards.iter().find(|card| card["conv_id"] == id.as_str() || card["lead_conv_id"] == id.as_str());
-        let state = agents::agent_state(store, api.repos.data_dir(), &id, approval).await;
+        let state = agents::agent_state(&api, &id, approval).await;
         states.insert(id, state);
     }
     let rows = agent_rows(&every, &counts, &me, &states, |id| RUNS.parent_of(id));
