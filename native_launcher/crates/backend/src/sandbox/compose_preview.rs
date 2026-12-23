@@ -79,6 +79,8 @@ pub struct Problem {
     pub file: Option<String>,
     pub field: Option<String>,
     pub message: String,
+    /// 1-based line in `file` that holds `field`; None when it can't be found there.
+    pub line: Option<usize>,
 }
 
 #[derive(Serialize, Debug, Clone)]
@@ -89,6 +91,8 @@ pub struct ServicePlan {
     pub mounts: Vec<String>,
     pub networks: Vec<String>,
     pub depends_on: Vec<String>,
+    /// The image reference it runs; None for a build without a tag or a stopped service.
+    pub image: Option<String>,
     #[serde(skip)]
     pub hash: String,
     #[serde(skip)]
@@ -174,11 +178,90 @@ fn fingerprint(req: &Request) -> Result<String, String> {
 
 struct Source {
     name: String,
+    text: String,
     doc: Value,
 }
 
 fn problem(kind: &'static str, service: Option<&str>, file: Option<String>, field: Option<&str>, message: String) -> Problem {
-    Problem { kind, service: service.map(str::to_string), file, field: field.map(str::to_string), message }
+    Problem { kind, service: service.map(str::to_string), file, field: field.map(str::to_string), message, line: None }
+}
+
+/// The 1-based line of the deepest key of `path` that the text holds, block-style YAML
+/// read by indentation; a number is the n-th `- ` item of a list. None when the first key
+/// isn't there. A flow value (`[a, b]`, `{a: 1}`) stops at the key that holds it.
+pub fn line_of(text: &str, path: &[&str]) -> Option<usize> {
+    let lines: Vec<&str> = text.lines().collect();
+    let (mut found, mut from, mut parent, mut after_item) = (None, 0usize, -1i64, false);
+    for key in path.iter().filter(|k| !k.is_empty()) {
+        let index = key.parse::<usize>().ok();
+        let (mut child, mut items, mut hit) = (None, 0usize, None);
+        for (i, line) in lines.iter().enumerate().skip(from) {
+            let body = line.trim_start();
+            if body.is_empty() || body.starts_with('#') {
+                continue;
+            }
+            let indent = (line.len() - body.len()) as i64;
+            let item = body == "-" || body.starts_with("- ");
+            match index {
+                Some(n) => {
+                    // A list may sit at its own key's depth.
+                    if indent < parent || (indent == parent && !item) {
+                        break;
+                    }
+                    if !item || indent != *child.get_or_insert(indent) {
+                        continue;
+                    }
+                    if items == n {
+                        hit = Some((i, indent));
+                        break;
+                    }
+                    items += 1;
+                }
+                None => {
+                    // The next `- ` at the item's own depth is its sibling, not more of it.
+                    if item && indent <= parent && !(after_item && i == from) {
+                        break;
+                    }
+                    let content = if item { body[1..].trim_start() } else { body };
+                    let depth = indent + (body.len() - content.len()) as i64;
+                    if depth <= parent {
+                        break;
+                    }
+                    if depth != *child.get_or_insert(depth) {
+                        continue;
+                    }
+                    if [format!("{key}:"), format!("\"{key}\":"), format!("'{key}':")].iter().any(|k| content.starts_with(k.as_str())) {
+                        hit = Some((i, depth));
+                        break;
+                    }
+                }
+            }
+        }
+        let Some((i, depth)) = hit else { break };
+        found = Some(i + 1);
+        // A list item's own keys may start on its `- ` line.
+        (from, parent, after_item) = if index.is_some() { (i, depth, true) } else { (i + 1, depth, false) };
+    }
+    found
+}
+
+/// The line a YAML reader's error names ("... at line 3 column 5").
+fn error_line(error: &str) -> Option<usize> {
+    error.split("at line ").nth(1)?.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
+/// Gives each problem that names a file the line of its field there.
+fn place(problems: &mut [Problem], sources: &[Source]) {
+    for p in problems.iter_mut().filter(|p| p.line.is_none()) {
+        let Some(source) = sources.iter().find(|s| Some(&s.name) == p.file.as_ref()) else { continue };
+        let field = p.field.as_deref().unwrap_or_default();
+        let mut path: Vec<&str> = match p.service.as_deref() {
+            Some(service) if !field.starts_with("services.") => vec!["services", service],
+            _ => vec![],
+        };
+        path.extend(field.split('.'));
+        p.line = line_of(&source.text, &path);
+    }
 }
 
 fn read_sources(req: &Request, problems: &mut Vec<Problem>) -> Vec<Source> {
@@ -199,8 +282,13 @@ fn read_sources(req: &Request, problems: &mut Vec<Problem>) -> Vec<Source> {
             }
         };
         match serde_norway::from_str::<Value>(&text) {
-            Ok(doc) => out.push(Source { name, doc }),
-            Err(error) => problems.push(problem("invalid", None, Some(name), None, format!("not valid YAML: {error}"))),
+            Ok(doc) => out.push(Source { name, text, doc }),
+            Err(error) => {
+                let error = error.to_string();
+                let mut bad = problem("invalid", None, Some(name), None, format!("not valid YAML: {error}"));
+                bad.line = error_line(&error);
+                problems.push(bad);
+            }
         }
     }
     out
@@ -299,7 +387,7 @@ fn policy_problem(error: &str, service: Option<&str>, sources: &[Source]) -> Pro
     };
     let file = field.as_deref().and_then(|f| locate(sources, service, f));
     let message = if echo.contains(&head) { error.to_string() } else { head.to_string() };
-    Problem { kind, service: service.map(str::to_string), file, field, message }
+    Problem { kind, service: service.map(str::to_string), file, field, message, line: None }
 }
 
 fn mem_mb(value: &Value) -> u64 {
@@ -472,10 +560,10 @@ pub fn preview(req: &Request, facts: &Facts, dir: &Path, now: u64) -> Preview {
             need_mb += service.get("mem_limit").map(mem_mb).unwrap_or(0);
             need_cpus += service.get("cpus").and_then(|c| c.as_f64().or_else(|| c.as_str()?.parse().ok())).unwrap_or(0.0);
         }
-        plans.push(ServicePlan { name: name.to_string(), action, mounts, networks, depends_on, hash, image_id });
+        plans.push(ServicePlan { name: name.to_string(), action, mounts, networks, depends_on, image: image.map(String::from), hash, image_id });
     }
     for name in facts.current.keys().filter(|n| !services.contains_key(*n)) {
-        plans.push(ServicePlan { name: name.clone(), action: "stop", mounts: vec![], networks: vec![], depends_on: vec![], hash: String::new(), image_id: None });
+        plans.push(ServicePlan { name: name.clone(), action: "stop", mounts: vec![], networks: vec![], depends_on: vec![], image: None, hash: String::new(), image_id: None });
     }
 
     for (need, free, what) in [(need_mb, facts.free_memory_mb, "memory"), (pull_mb, facts.free_disk_mb, "disk")] {
@@ -499,6 +587,7 @@ pub fn preview(req: &Request, facts: &Facts, dir: &Path, now: u64) -> Preview {
         .map(|(key, _)| format!("{} {key}", if facts.volumes.contains(key) { "retain" } else { "create" }))
         .collect();
 
+    place(&mut problems, &sources);
     let mut preview = Preview {
         id: None, owner: req.owner.to_string(), project, expires_at: now + PREVIEW_SECONDS, ok: false,
         problems, pending, services: plans, outage, volumes, ports,
@@ -520,7 +609,10 @@ pub fn preview(req: &Request, facts: &Facts, dir: &Path, now: u64) -> Preview {
             preview.id = Some(id);
             preview.ok = true;
         }
-        Err(error) => preview.problems.push(policy_problem(&error, None, &sources)),
+        Err(error) => {
+            preview.problems.push(policy_problem(&error, None, &sources));
+            place(&mut preview.problems, &sources);
+        }
     }
     preview
 }
@@ -669,6 +761,7 @@ volumes:
         let db = p.services.iter().find(|s| s.name == "db").unwrap();
         assert_eq!(db.mounts, ["volume orders -> /var/lib/postgresql/data"]);
         assert_eq!(p.services.iter().find(|s| s.name == "web").unwrap().depends_on, ["api"]);
+        assert_eq!(db.image.as_deref(), Some("postgres:16"), "the plan names the image each service runs");
         let shown = result(&p).to_string();
         assert!(!shown.contains("s3cret-value") && !shown.contains("grüß"), "{shown}");
         assert!(shop.dir.join(format!("{}.json", p.id.as_ref().unwrap())).exists());
@@ -706,6 +799,7 @@ volumes:
         let port = p.problems.iter().find(|x| x.kind == "port").expect("port problem");
         assert_eq!(port.service.as_deref(), Some("web"));
         assert_eq!(port.file.as_deref(), Some("work/my shöp app/compose.yaml"));
+        assert_eq!(port.line, Some(5), "the web service's ports line");
         assert!(port.message.contains(&shop.port.to_string()));
         untouched(&shop, &p);
 
@@ -724,8 +818,28 @@ volumes:
         let p = run(&shop, &facts(), "chat-1");
         assert_eq!(p.problems, [Problem {
             kind: "invalid", service: Some("api".into()), file: Some("work/my shöp app/compose.yaml".into()),
-            field: Some("services.api.environment.DB_PASSWORD".into()), message: "missing value for DB_PASSWORD".into(),
+            field: Some("services.api.environment.DB_PASSWORD".into()), message: "missing value for DB_PASSWORD".into(), line: Some(11),
         }], "defaults (API_TAG) and $$ escapes are fine");
+        untouched(&shop, &p);
+    }
+
+    #[test]
+    fn a_problem_points_at_the_line_of_its_field_and_list_items_count_by_dash() {
+        let text = "services:\n  web:\n    ports:\n    - \"80:80\"\n    - target: 443\n      published: 8443\n  api:\n    image: x\n";
+        assert_eq!(line_of(text, &["services", "web", "ports", "1", "published"]), Some(6));
+        assert_eq!(line_of(text, &["services", "web", "ports", "1", "target"]), Some(5), "a key on its own `- ` line");
+        assert_eq!(line_of(text, &["services", "api", "image"]), Some(8), "a key of the same name under web is not api's");
+        assert_eq!(line_of(text, &["services", "web", "ports", "0", "target"]), Some(4), "item 0 has no target: its own line, never item 1's");
+        assert_eq!(line_of(text, &["services", "db"]), Some(1), "a missing service stops at the deepest key found");
+        assert_eq!(line_of(text, &["volumes"]), None);
+        assert_eq!(error_line("did not find expected key at line 3 column 5"), Some(3));
+        assert_eq!(error_line("unexpected end of stream"), None);
+
+        let shop = make("bad-yaml");
+        std::fs::write(&shop.files[1], "services:\n  api:\n  image: [\n").unwrap();
+        let p = run(&shop, &facts(), "chat-1");
+        let bad = p.problems.iter().find(|x| x.message.starts_with("not valid YAML")).expect("yaml problem");
+        assert!(bad.line.is_some_and(|l| l >= 3), "the reader's own line: {bad:?}");
         untouched(&shop, &p);
     }
 
@@ -739,6 +853,7 @@ volumes:
         let p = run(&shop, &facts(), "chat-1");
         let api = p.problems.iter().find(|x| x.service.as_deref() == Some("api")).unwrap();
         assert_eq!((api.kind, api.field.as_deref(), api.file.as_deref()), ("unsupported", Some("privileged"), Some("work/my shöp app/override.yaml")));
+        assert_eq!(api.line, Some(3), "the override's privileged line");
         let db = p.problems.iter().find(|x| x.service.as_deref() == Some("db")).unwrap();
         assert_eq!((db.kind, db.field.as_deref()), ("blocked", Some("volumes")));
         assert!(!db.message.contains(&outside), "{}", db.message);

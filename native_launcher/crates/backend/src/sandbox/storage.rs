@@ -347,6 +347,28 @@ pub struct Preview {
     /// Store bytes the removal should free: layers no kept image holds, once each.
     /// None when a size is unknown.
     pub reclaim: Option<u64>,
+    /// Item name -> what it is and takes, for every item removed or kept.
+    pub sizes: BTreeMap<String, Footprint>,
+}
+
+/// One previewed item's kind and size. None = not measured.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Footprint {
+    pub piece: Piece,
+    /// Its layers once each, or its own size.
+    pub bytes: Option<u64>,
+    /// What removing it alone frees: its layers no other listed image holds.
+    pub unique: Option<u64>,
+}
+
+fn footprint(item: &Item, every_layer: &BTreeMap<&str, (Option<u64>, usize)>) -> Footprint {
+    if item.piece != Piece::Image {
+        return Footprint { piece: item.piece, bytes: item.bytes, unique: item.bytes };
+    }
+    let own = layer_map(std::iter::once(item));
+    let bytes = sum(own.values().map(|(b, _)| *b));
+    let unique = sum(own.iter().filter(|(d, _)| every_layer.get(*d).is_none_or(|(_, n)| *n <= 1)).map(|(_, (b, _))| *b));
+    Footprint { piece: item.piece, bytes, unique }
 }
 
 impl Preview {
@@ -397,6 +419,8 @@ pub fn preview_cleanup(disk: &dyn Disk, index: &Index, protect: &BTreeMap<String
         freed_layers.iter().filter(|(d, _)| !kept_layers.contains_key(*d)).map(|(_, (b, _))| *b)
             .chain(going.iter().filter(|i| i.piece != Piece::Image).map(|i| i.bytes)),
     );
+    let every_layer = layer_map(items.iter().filter(|i| i.piece == Piece::Image));
+    let sizes = items.iter().map(|i| (i.name.clone(), footprint(i, &every_layer))).collect();
     let mut h = Sha256::new();
     h.update(engine.as_bytes());
     for (id, _, fp) in &remove {
@@ -405,7 +429,7 @@ pub fn preview_cleanup(disk: &dyn Disk, index: &Index, protect: &BTreeMap<String
     }
     h.update(SEQ.fetch_add(1, Ordering::Relaxed).to_le_bytes());
     let id = h.finalize().iter().take(12).map(|b| format!("{b:02x}")).collect();
-    let preview = Preview { id, engine, expires: now() + PREVIEW_TTL, remove, retained, reclaim };
+    let preview = Preview { id, engine, expires: now() + PREVIEW_TTL, remove, retained, reclaim, sizes };
     lock(&PREVIEWS).insert(preview.id.clone(), preview.clone());
     Ok(preview)
 }
@@ -1064,6 +1088,21 @@ mod cleanup_tests {
         let done = apply_cleanup(Actor::LocalPerson, &p.id, &disk, &Index::load(&path).unwrap(), &BTreeMap::new()).unwrap();
         assert_eq!(done.removed, vec!["cache".to_string()]);
         assert_eq!((done.store_freed, done.host_freed), (None, None));
+    }
+
+    #[test]
+    fn each_previewed_item_carries_its_kind_its_size_and_what_it_alone_frees() {
+        let (path, _) = setup("sizes");
+        let disk = Fake::new();
+        disk.put(item("i1", "one", Piece::Image, &[("shared", Some(10)), ("own", Some(5))], None));
+        disk.put(item("i2", "two", Piece::Image, &[("shared", Some(10))], None));
+        disk.put(item("c", "cache", Piece::BuildCache, &[], Some(7)));
+        disk.put(item("u", "unsized", Piece::Artifact, &[], None));
+        let p = preview_cleanup(&disk, &Index::load(&path).unwrap(), &BTreeMap::new()).unwrap();
+        assert_eq!(p.sizes["one"], Footprint { piece: Piece::Image, bytes: Some(15), unique: Some(5) }, "the shared layer is two's too");
+        assert_eq!(p.sizes["cache"], Footprint { piece: Piece::BuildCache, bytes: Some(7), unique: Some(7) });
+        assert_eq!(p.sizes["unsized"].bytes, None, "an unmeasured item stays unmeasured");
+        assert_eq!(p.sizes.len(), 4, "kept items are sized too");
     }
 
     #[test]

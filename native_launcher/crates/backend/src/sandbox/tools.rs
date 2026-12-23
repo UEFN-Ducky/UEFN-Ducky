@@ -660,12 +660,12 @@ mod live_stats {
     use super::super::{stats, stats_tool, watchdog};
     use super::{agent_reads, no_chat, reply, scoped_feed};
 
-    /// This chat's watched rows as the meter's targets: its running apps and its handed-off
-    /// pids. Another chat's rows never reach the meter. Blocks (the program list).
-    // ponytail: the watchdog host's own rows (terminal commands, containers) are private to
-    // `watchdog.rs`; add them when it has a public reader.
+    /// This chat's watched rows as the meter's targets: its apps, handed-off pids, terminal
+    /// commands, containers, stacks and clusters. Another chat's rows never reach the meter;
+    /// a row two lists hold is measured once.
     pub fn my_targets(rows: Vec<watchdog::Watched>, chat: &str) -> Vec<stats::Target> {
-        rows.into_iter().filter(|w| w.target.sandbox == chat).map(|w| w.target).collect()
+        let mut seen = std::collections::HashSet::new();
+        rows.into_iter().filter(|w| w.target.sandbox == chat && seen.insert(w.target.name.clone())).map(|w| w.target).collect()
     }
 
     /// One of this chat's clusters by name or id; another chat's reads as missing.
@@ -737,9 +737,8 @@ mod live_stats {
                 Some((kubectl, kubeconfig)) => pod_stats::pods(kubectl, kubeconfig, name).map_err(|e| e.to_string()),
                 None => Err("kubectl isn't set up for this cluster".to_string()),
             };
-            let mut rows = watchdog::app_rows();
-            rows.extend(watchdog::pid_rows());
-            // The chat's containers too (the watchdog's own list, cache only).
+            let mut rows = watchdog::rows_now();
+            // The chat's containers from the inventory cache too, for a host that lists none.
             rows.extend(super::super::inventory::watched());
             let targets = my_targets(rows, &me.chat);
             let mut wait = stats_tool::real_wait;
@@ -796,8 +795,10 @@ mod live_stats {
                 cpus: None,
                 held_by_os: false,
             };
-            let mine = my_targets(vec![row("chat-a/api", "chat-a"), row("chat-b/db", "chat-b")], "chat-a");
-            assert_eq!(mine.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["chat-a/api"]);
+            let mine = my_targets(vec![row("chat-a/api", "chat-a"), row("chat-b/db", "chat-b"), row("chat-a/api", "chat-a")], "chat-a");
+            assert_eq!(mine.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["chat-a/api"], "once, though the watchdog and the inventory both hold it");
+            // Split so this line isn't the match: the live read takes the watchdog's own rows.
+            assert!(include_str!("tools.rs").contains(concat!("let mut rows = watchdog::", "rows_now();")), "terminal commands included");
         }
 
         #[test]

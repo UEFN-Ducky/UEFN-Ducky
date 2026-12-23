@@ -465,6 +465,23 @@ pub fn pid_rows() -> Vec<Watched> {
         .collect()
 }
 
+/// Every row the watchdog watches now, as its host lists them: terminal commands, stacks
+/// and clusters too. Before the wiring hands a host in: the apps and handed-off pids.
+pub fn rows_now() -> Vec<Watched> {
+    rows_of(HOST.get().map(|host| &**host as &dyn Host))
+}
+
+fn rows_of(host: Option<&dyn Host>) -> Vec<Watched> {
+    match host {
+        Some(host) => host.rows(),
+        None => {
+            let mut rows = app_rows();
+            rows.extend(pid_rows());
+            rows
+        }
+    }
+}
+
 /// Every pid of `rows` (apps' walled pids too).
 pub fn rows_pids(rows: &[Watched], procs: &proc::Table) -> HashSet<i64> {
     rows.iter().flat_map(|w| row_pids(w, procs)).collect()
@@ -948,6 +965,13 @@ mod tests {
         assert_eq!(rows_pids(&[row], &procs), HashSet::from([4242, 4243]));
         drop(guard);
         assert!(pid_rows().iter().all(|w| w.target.name != "s9/mcp"));
+    }
+
+    #[test]
+    fn the_rows_read_now_are_the_hosts_own_terminal_rows_included() {
+        let host = fake("s1/term", Kind::Terminal, 1, Vec::new());
+        let rows = rows_of(Some(&*host as &dyn Host));
+        assert_eq!(rows.iter().map(|w| (w.target.name.as_str(), w.kind)).collect::<Vec<_>>(), [("s1/term", Kind::Terminal)]);
     }
 
     #[test]

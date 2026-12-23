@@ -1382,7 +1382,8 @@ fn stored_platform(preview: &mut Value, host: &str) {
 /// The page's `ContainerSpec` as a saved container's [`Spec`](crate::sandbox::containers::Spec).
 fn container_spec(page: &Value) -> Result<crate::sandbox::containers::Spec, String> {
     use crate::sandbox::containers::{Data, Port, Spec};
-    // ponytail: approved mounts need the mount-id-to-folder table; refused until it is on main.
+    // ponytail: no table maps a page's mount id to a folder (and no page lists approved
+    // folders yet), so a spec naming one is refused rather than mounted blind.
     if page["mounts"].as_array().is_some_and(|m| !m.is_empty()) {
         return Err("Approved folders can't be mounted into a new container in this Ducky yet; remove them and try again.".into());
     }
@@ -1595,8 +1596,8 @@ fn page_preview(preview: &compose_preview::Preview) -> Value {
         match p.kind {
             "port" => conflicts.push(p.message.clone()),
             "shortfall" => short.push(p.message.clone()),
-            // ponytail: problems carry no line number; 0 until compose_preview locates lines.
-            _ => errors.push(json!({"file": p.file.clone().unwrap_or_default(), "line": 0, "field": p.field.clone().or_else(|| p.service.clone()).unwrap_or_default(), "message": p.message})),
+            // 0 = the line wasn't found (the page shows the file alone).
+            _ => errors.push(json!({"file": p.file.clone().unwrap_or_default(), "line": p.line.unwrap_or(0), "field": p.field.clone().or_else(|| p.service.clone()).unwrap_or_default(), "message": p.message})),
         }
     }
     conflicts.extend(preview.outage.iter().map(|s| format!("{s} is interrupted while its dependency changes")));
@@ -1611,8 +1612,8 @@ fn page_preview(preview: &compose_preview::Preview) -> Value {
                 "name": s.name,
                 "change": if s.action == "stop" { "remove" } else { s.action },
                 "dependsOn": s.depends_on,
-                // ponytail: no image from/to in the plan yet.
-                "image": {},
+                // ponytail: no `from` yet: the running copy is known by image id only, not by name.
+                "image": s.image.as_ref().map_or(json!({}), |to| json!({"to": to})),
                 "mounts": s.mounts,
                 "retainedData": kept,
                 "exposure": exposure,
@@ -2110,7 +2111,7 @@ fn build_history_answer(args: &Fields, rows: &[Row], history: BuildHistory) -> V
 }
 
 /// `sandbox_build_watch(job_id)`: `{build}` as builds.rs last recorded it.
-// ponytail: builds.rs records a build at its start and end only, so a running build shows no new lines until it ends.
+// ponytail: `vm::build` hands its output back only once podman exits, so a running build shows no new lines until it ends.
 fn build_watch_answer(args: &Fields, rows: &[Row], history: BuildHistory) -> Value {
     match find_build(args, rows, history) {
         Ok(record) => json!({"ok": true, "build": page_build(&record)}),
@@ -2969,9 +2970,23 @@ fn storage_preview_answer(disk: &dyn Disk, index: &crate::sandbox::resources::In
         let excess = all.len().saturating_sub(8);
         all.drain(..excess);
     }
-    // ponytail: storage::Preview keeps names only, so kind and sizes per item are not known here.
-    let mut items: Vec<Value> = preview.remove.iter().map(|(id, name, _)| json!({"id": id, "kind": "cache", "label": name, "size_mb": 0, "unique_mb": 0, "last_used": 0})).collect();
-    items.extend(preview.retained.iter().map(|(name, why)| json!({"id": format!("kept:{name}"), "kind": "cache", "label": name, "size_mb": 0, "unique_mb": 0, "last_used": 0, "protected": why})));
+    // An unmeasured size goes out as 0, which the page shows as "size not measured".
+    let item = |id: String, name: &str| {
+        let size = preview.sizes.get(name);
+        let kind = match size.map(|s| s.piece) {
+            Some(storage::Piece::Image) => "image",
+            Some(storage::Piece::BuildCache) => "build_cache",
+            _ => "cache",
+        };
+        let mb = |b: Option<u64>| b.map_or(0, |b| b / MIB);
+        json!({"id": id, "kind": kind, "label": name, "size_mb": mb(size.and_then(|s| s.bytes)), "unique_mb": mb(size.and_then(|s| s.unique)), "last_used": 0})
+    };
+    let mut items: Vec<Value> = preview.remove.iter().map(|(id, name, _)| item(id.clone(), name.as_str())).collect();
+    items.extend(preview.retained.iter().map(|(name, why)| {
+        let mut kept = item(format!("kept:{name}"), name.as_str());
+        kept["protected"] = why.as_str().into();
+        kept
+    }));
     json!({"ok": true, "preview": {"preview_id": preview.id, "items": items, "measured_at": crate::sandbox::compose_preview::now_secs(), "stale": false}, "reclaimable_mb": preview.reclaim.map(|b| b / MIB)})
 }
 
@@ -5004,6 +5019,8 @@ mod tests {
         let id = preview["preview"]["preview_id"].as_str().unwrap_or_else(|| panic!("{preview}")).to_string();
         let offered: Vec<&str> = preview["preview"]["items"].as_array().unwrap().iter().filter(|i| i.get("protected").is_none()).filter_map(|i| i["id"].as_str()).collect();
         assert_eq!(offered, ["a", "b"], "{preview}");
+        assert_eq!(preview["preview"]["items"][0]["size_mb"], 1, "each leftover's own measured size, never 0: {preview}");
+        assert_eq!(preview["preview"]["items"][0]["unique_mb"], 1, "{preview}");
         let out = storage_apply_answer(&fields(&[("preview_id", json!(id)), ("ids", json!(["a"]))]), &disk, &index, &kept);
         assert_eq!(out["ok"], true, "{out}");
         assert_eq!(*disk.removed.lock().unwrap(), ["a"], "only the picked id goes");
@@ -5601,14 +5618,17 @@ mod tests {
     #[test]
     fn the_preview_answer_has_the_pages_field_names() {
         use compose_preview::{Preview, Problem, ServicePlan};
-        let plan = |name: &str, action: &'static str| ServicePlan { name: name.into(), action, mounts: vec!["data".into()], networks: vec![], depends_on: vec!["db".into()], hash: String::new(), image_id: None };
+        let plan = |name: &str, action: &'static str| ServicePlan { name: name.into(), action, mounts: vec!["data".into()], networks: vec![], depends_on: vec!["db".into()], image: Some(format!("shop/{name}:2")), hash: String::new(), image_id: None };
         let preview = Preview {
             id: Some("p1".into()),
             owner: "chat-a".into(),
             project: "shop".into(),
             expires_at: 9,
             ok: true,
-            problems: vec![Problem { kind: "port", service: Some("web".into()), file: None, field: None, message: "8080 is taken".into() }],
+            problems: vec![
+                Problem { kind: "port", service: Some("web".into()), file: None, field: None, message: "8080 is taken".into(), line: None },
+                Problem { kind: "invalid", service: Some("web".into()), file: Some("compose.yaml".into()), field: Some("image".into()), message: "no image and no build".into(), line: Some(7) },
+            ],
             pending: vec![],
             services: vec![plan("web", "replace"), plan("old", "stop")],
             outage: vec![],
@@ -5624,10 +5644,12 @@ mod tests {
         }
         assert_eq!(out["token"], "p1");
         assert_eq!(out["services"][0]["change"], "replace", "the page reads change, not action");
+        assert_eq!(out["services"][0]["image"], json!({"to": "shop/web:2"}), "the image the service will run");
         assert_eq!(out["services"][1]["change"], "remove");
         assert_eq!(out["services"][0]["exposure"], json!(["127.0.0.1:8080 -> web:80"]));
         assert_eq!(out["services"][0]["retainedData"], json!(["data"]));
         assert_eq!(out["conflicts"], json!(["8080 is taken"]));
+        assert_eq!((out["errors"][0]["file"].as_str(), out["errors"][0]["line"].as_u64()), (Some("compose.yaml"), Some(7)), "the problem's own line: {out}");
         assert!(out.get("action").is_none() && out["services"][0].get("action").is_none());
     }
 
