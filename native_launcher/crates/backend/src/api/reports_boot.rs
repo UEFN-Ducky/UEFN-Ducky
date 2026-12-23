@@ -58,10 +58,10 @@ static CRASHED_TOP: LazyLock<Regex> = LazyLock::new(|| {
 
 /// This run's record has one writer at a time: each reads it, changes it and writes it
 /// whole. Holds the stages named before [`begin`] wrote it (reading a crash's dumps can
-/// take it longer than the page takes to start).
-static RECORD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// take it longer than the page takes to start), each with its note.
+static RECORD: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
-fn record_lock() -> std::sync::MutexGuard<'static, Vec<String>> {
+fn record_lock() -> std::sync::MutexGuard<'static, Vec<(String, String)>> {
     RECORD.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -149,6 +149,36 @@ fn stage_rows(stages: Option<&Value>) -> Vec<(String, f64)> {
 
 fn stage_list(rows: &[(String, f64)]) -> String {
     rows[rows.len().saturating_sub(25)..].iter().map(|(name, at)| format!("{name} {at:.1}s")).collect::<Vec<_>>().join(", ")
+}
+
+/// The run's own stages for the report: a stage written with a note (`page_error`'s
+/// message) prints it after its time, so a blank window says what the page hit.
+fn run_stage_list(stages: Option<&Value>) -> String {
+    let rows = stages.and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let listed: Vec<String> = rows
+        .iter()
+        .filter_map(|row| {
+            let row = row.as_array().filter(|row| row.len() >= 2)?;
+            let (name, at) = (pystr(row.first()?), num(&row[1])?);
+            Some(match row.get(2).and_then(Value::as_str).filter(|note| !note.is_empty()) {
+                Some(note) => format!("{name} {at:.1}s: {note}"),
+                None => format!("{name} {at:.1}s"),
+            })
+        })
+        .collect();
+    listed[listed.len().saturating_sub(25)..].join(", ")
+}
+
+/// The page's error report as a stage note: its first line, each path or URL cut to its
+/// file name (a folder path can hold the person's name), at most 200 characters.
+pub fn page_error_line(raw: &str) -> String {
+    let first = raw.trim().lines().next().unwrap_or_default();
+    let words: Vec<&str> = first
+        .split_whitespace()
+        .map(|word| if word.contains(['/', '\\']) { word.rsplit(|c| c == '/' || c == '\\').find(|part| !part.is_empty()).unwrap_or_default() } else { word })
+        .filter(|word| !word.is_empty())
+        .collect();
+    head(&scrub_report(&words.join(" ")), 200).to_string()
 }
 
 /// `_own_launcher`: the launcher's part is about this run: its backend is this process, or it
@@ -430,7 +460,7 @@ pub fn build_report(previous: &Fields, native: &str, restarted: bool, dumps: &[V
         what.clone(),
         format!("App {} | {} | Python {}", field("version"), field("os"), field("python")),
         format!("Started {}", if started != 0.0 { local("%Y-%m-%d %H:%M:%S", started) } else { "?".to_string() }),
-        format!("Stages: {}", stage_list(&stages)),
+        format!("Stages: {}", run_stage_list(previous.get("stages"))),
     ];
     for line in [launcher_line(previous), permissions_line(previous.get("permissions"))] {
         if !line.is_empty() {
@@ -738,8 +768,8 @@ pub fn begin(version: &str) -> Before {
         record.insert("launcher".into(), launcher);
     }
     let mut early = record_lock();
-    for name in early.drain(..) {
-        add_stage(&mut record, &name);
+    for (name, note) in early.drain(..) {
+        add_stage(&mut record, &name, &note);
     }
     write_record(&record);
     before
@@ -921,19 +951,24 @@ pub async fn run_heartbeat(agents: impl Fn() -> usize + Send + 'static) {
 
 /// `stage`: one startup stage, seconds since the run started, the last 60 kept.
 pub fn stage(name: &str) {
+    stage_note(name, "");
+}
+
+/// [`stage`] with a short note the report prints after the stage's time (`[name, s, note]`).
+pub fn stage_note(name: &str, note: &str) {
     let mut early = record_lock();
     let Some(mut record) = own_record() else {
-        early.push(name.to_string());
+        early.push((name.to_string(), note.to_string()));
         return;
     };
-    add_stage(&mut record, name);
+    add_stage(&mut record, name, note);
     write_record(&record);
 }
 
-fn add_stage(record: &mut Fields, name: &str) {
+fn add_stage(record: &mut Fields, name: &str, note: &str) {
     let offset = now() - num_or_0(record, "started");
     let mut stages = record.get("stages").and_then(Value::as_array).cloned().unwrap_or_default();
-    stages.push(json!([name, round(offset, 2)]));
+    stages.push(if note.is_empty() { json!([name, round(offset, 2)]) } else { json!([name, round(offset, 2), note]) });
     let cut = stages.len().saturating_sub(STAGES_KEPT);
     record.insert("stages".into(), stages.split_off(cut).into());
 }
@@ -1005,6 +1040,36 @@ mod tests {
         assert!(!heartbeat(Some(0)), "a run that closed beats no more");
         DIR.with(|at| *at.borrow_mut() = None);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_page_error_is_kept_in_the_record_and_printed_with_its_stage() {
+        let dir = std::env::temp_dir().join(format!("ducky-boot-page-error-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        DIR.with(|at| *at.borrow_mut() = Some(dir.clone()));
+        begin("1.2.3");
+        stage("hello");
+        stage_note("page_error", &page_error_line("boot.js: Cannot read properties of undefined\n    at f (index.js:1)"));
+        let record = own_record().expect("this run's record");
+        let rows = record["stages"].as_array().unwrap();
+        let error = rows.iter().find(|row| row[0] == "page_error").expect("the page's error is a stage");
+        assert_eq!(error[2], "boot.js: Cannot read properties of undefined", "its first line only");
+        assert!(rows.iter().filter(|row| row[0] == "hello").all(|row| row.as_array().unwrap().len() == 2), "a plain stage carries no note");
+        // The window stayed blank and the run then died: the report says what the page hit.
+        let body = build_report(&record, "", false, &[], None).unwrap();
+        let log = body["error_log"].as_str().unwrap();
+        let listed = log.lines().find(|line| line.starts_with("Stages: ")).unwrap_or_default();
+        assert!(listed.contains(", page_error ") && listed.ends_with("s: boot.js: Cannot read properties of undefined"), "{log}");
+        DIR.with(|at| *at.borrow_mut() = None);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_page_error_keeps_file_names_and_drops_folders() {
+        assert_eq!(page_error_line("Could not load http://127.0.0.1:4199/assets/index-x.js"), "Could not load index-x.js");
+        assert_eq!(page_error_line("Failed at C:\\Users\\someone\\AppData\\app\\boot.js:3:9 now"), "Failed at boot.js:3:9 now");
+        assert_eq!(page_error_line(&"x".repeat(500)).chars().count(), 200);
+        assert_eq!(page_error_line("  \n"), "");
     }
 
     #[test]

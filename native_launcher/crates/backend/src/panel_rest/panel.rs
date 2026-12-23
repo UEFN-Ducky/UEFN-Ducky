@@ -4,6 +4,8 @@
 //! `notify_activity` is in [`crate::notify`] and the crash-reload tabs in [`super::os`].
 //! ponytail: the listener status stays with Python until the bridge's status fetch moves.
 
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -46,15 +48,47 @@ pub async fn ui_rpc_claim(_api: Arc<Api>, args: Fields) -> Result<Value, String>
     Ok(ui_rpc::claim(&arg(&args, "request_id")).await.into())
 }
 
-/// The run's `page_started` boot stage was written.
-static PAGE_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How long after `hello` a page that said nothing is written down as `page_missing`.
+pub const PAGE_LIMIT: Duration = Duration::from_secs(120);
+
+/// What the run's page has said about its start, so each boot stage is written once.
+struct PageWatch {
+    started: AtomicBool,
+    failed: AtomicBool,
+    missing: AtomicBool,
+}
+
+impl PageWatch {
+    const fn new() -> Self {
+        Self { started: AtomicBool::new(false), failed: AtomicBool::new(false), missing: AtomicBool::new(false) }
+    }
+
+    /// True the first time the page says it started.
+    fn start(&self) -> bool {
+        !self.started.swap(true, Ordering::SeqCst)
+    }
+
+    /// True for the page's first error, while it has not started (as `boot_report.page_error`:
+    /// what a page hits after its start is no start-up error).
+    fn fail(&self) -> bool {
+        !self.started.load(Ordering::SeqCst) && !self.failed.swap(true, Ordering::SeqCst)
+    }
+
+    /// After `limit`: true once when the page said nothing at all by then.
+    async fn silent_after(&self, limit: impl Future<Output = ()>) -> bool {
+        limit.await;
+        !self.started.load(Ordering::SeqCst) && !self.failed.load(Ordering::SeqCst) && !self.missing.swap(true, Ordering::SeqCst)
+    }
+}
+
+static PAGE: PageWatch = PageWatch::new();
 
 /// The window's page ran its main script (`boot_report.page_started`): the run's
 /// `page_started` stage, once, and on Linux and macOS the mark that keeps a version an
 /// update just swapped in. Said by the page itself, never read from a click or the focus:
 /// an update that finishes behind other windows has neither.
 pub async fn page_started(api: &Arc<Api>) {
-    let first = !PAGE_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst);
+    let first = PAGE.start();
     let versions = api.repos.data_dir().join("versions");
     let _ = tokio::task::spawn_blocking(move || {
         crate::api::update::unix::confirm_swap(&versions, crate::api::site::app_version());
@@ -63,6 +97,25 @@ pub async fn page_started(api: &Arc<Api>) {
         }
     })
     .await;
+}
+
+/// The page's script failed before it started (`boot.js`): its first line goes into the
+/// run's record as `page_error`, so a window that stayed blank says why in the crash
+/// report. Never the update's mark: only a page that started keeps a swapped-in version.
+pub async fn page_error(message: &str) {
+    if !PAGE.fail() {
+        return;
+    }
+    let note = crate::api::reports::boot::page_error_line(message);
+    let _ = tokio::task::spawn_blocking(move || crate::api::reports::boot::stage_note("page_error", &note)).await;
+}
+
+/// Started with the run: a page that said nothing within `limit` is written down as
+/// `page_missing`, once. It only writes the record; the window is left as it is.
+pub async fn watch_for_page(limit: impl Future<Output = ()>) {
+    if PAGE.silent_after(limit).await {
+        let _ = tokio::task::spawn_blocking(|| crate::api::reports::boot::stage("page_missing")).await;
+    }
 }
 
 /// This window is the one the person is using, or it is closing.
@@ -137,6 +190,32 @@ pub async fn probe(api: &Arc<Api>, what: &str, body: &Value) -> Value {
 mod tests {
     use super::*;
     use crate::api::reports::boot::window_memory;
+
+    #[tokio::test]
+    async fn an_error_before_the_start_is_kept_once_and_a_good_start_is_no_error() {
+        let page = PageWatch::new();
+        assert!(page.fail(), "the first error is written");
+        assert!(!page.fail(), "a second one is not");
+        assert!(page.start(), "a later good report still writes page_started");
+        assert!(!page.start());
+        assert!(!page.silent_after(std::future::ready(())).await, "the page spoke: nothing is missing");
+        let good = PageWatch::new();
+        assert!(good.start());
+        assert!(!good.fail(), "an error after the start is no start-up error");
+    }
+
+    #[tokio::test]
+    async fn a_page_silent_past_the_limit_is_written_down_once() {
+        // The limit is the future given: ready at once, no waiting.
+        let page = PageWatch::new();
+        assert!(page.silent_after(std::future::ready(())).await);
+        assert!(!page.silent_after(std::future::ready(())).await, "once");
+        // A limit that never ends never writes anything.
+        let waiting = PageWatch::new();
+        let never = tokio::time::timeout(Duration::from_millis(20), waiting.silent_after(std::future::pending())).await;
+        assert!(never.is_err());
+        assert_eq!(PAGE_LIMIT, Duration::from_secs(120));
+    }
 
     #[tokio::test]
     async fn the_windows_memory_entry_reaches_the_report_and_a_stall_does_not() {

@@ -356,8 +356,12 @@ async fn test_route_guard(req: axum::extract::Request, next: axum::middleware::N
 /// before it could. The page does nothing with the answer.
 async fn page_boot(State(api): State<Arc<api::Api>>, headers: HeaderMap, body: Bytes) -> Json<Value> {
     let said: Value = serde_json::from_slice(&body).unwrap_or_default();
-    if said["started"] == true && api::router::trusted(&headers) && from_this_pc(&headers) {
-        panel_rest::panel::page_started(&api).await;
+    if api::router::trusted(&headers) && from_this_pc(&headers) {
+        if said["started"] == true {
+            panel_rest::panel::page_started(&api).await;
+        } else if let Some(error) = said["error"].as_str().filter(|error| !error.trim().is_empty()) {
+            panel_rest::panel::page_error(error).await;
+        }
     }
     Json(json!({"ok": true}))
 }
@@ -783,6 +787,8 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
             // read `Stages: launch 0.0s` with no heartbeat, so a start-up death and one hours
             // in looked the same. The page itself adds `page_started` ([`page_boot`]).
             let _ = tokio::task::spawn_blocking(|| api::reports::boot::stage("hello")).await;
+            // A window that stays blank and never reports leaves `page_missing` in the record.
+            tokio::spawn(panel_rest::panel::watch_for_page(tokio::time::sleep(panel_rest::panel::PAGE_LIMIT)));
             // This version started: reset its failed-start count in versions/boot.json
             // (Python's app_versions.clear_starts), or the next hops mark it bad.
             let versions = api::update::versions::Versions::of(api.repos.data_dir());
