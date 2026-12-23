@@ -123,6 +123,11 @@ async fn save_mcp_images_to(content: &Value, prefix: &str, dir: &std::path::Path
         let uri = block.get("_meta").or_else(|| block.get("meta")).and_then(|m| m["uri"].as_str()).map(str::trim).unwrap_or_default().to_string();
         saved.push((path.to_string_lossy().replace('\\', "/"), uri));
     }
+    if !saved.is_empty() {
+        // Only the newest stay, as with screenshots: Canvas pictures alone filled the folder.
+        let dir = dir.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || crate::files::media::prune_captures(&dir, crate::files::media::KEEP_TOOL_CAPTURES)).await;
+    }
     saved
 }
 

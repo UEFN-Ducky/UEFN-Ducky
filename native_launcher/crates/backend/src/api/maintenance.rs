@@ -10,7 +10,8 @@
 //! (`store::migrate::ensure`), so the sweep never runs on a broken file.
 //! The sweep at start (`start_appdata_maintenance_async`) runs here when the launcher says
 //! so ([`sweep_at_start`]): two backends sweeping would check and copy the database
-//! twice. Its sealing pass is `account::settle_at_start`'s.
+//! twice. Its sealing pass is `account::settle_at_start`'s. Before it, what only a start
+//! can clear goes ([`tidy_at_start`]).
 
 mod disk;
 mod sweep;
@@ -221,10 +222,28 @@ pub fn sweep_at_start(api: Arc<Api>) {
         return;
     }
     tokio::spawn(async move {
+        tidy_at_start(&api).await;
         if let Err(failed) = appdata_sweep(api, Fields::new()).await {
             eprintln!("AppData maintenance failed: {failed}");
         }
     });
+}
+
+/// What the old window cleared at each start and nothing cleared since 1.2.534, so the
+/// folders only grew: the undo trash of earlier runs (`purge_undo_trash`: nothing in it can
+/// be restored), all but the newest tool pictures (`_prune_old_captures`) and all but the
+/// newest sessions' performance reports (`_prune_old_session_docs`). What went, by name.
+pub(crate) async fn tidy_at_start(api: &Api) -> Value {
+    let Ok(store) = api.repos.store().await else { return json!({}) };
+    let opened: Vec<String> = projects::opened_rows(store).await.unwrap_or_default().into_iter().map(|(path, _opened)| path).collect();
+    let files = on_disk(api, move |root| {
+        let trash = crate::files::project_ops::purge_stale_trash(root, &opened);
+        let pictures = crate::files::media::prune_captures(&root.join("tool_captures"), crate::files::media::KEEP_TOOL_CAPTURES);
+        (trash, pictures)
+    });
+    let (trash, pictures) = files.await.unwrap_or_default();
+    let reports = super::reports::perf::prune_sessions(store).await;
+    json!({"undo_trash": trash, "tool_pictures": pictures, "perf_reports": reports})
 }
 
 /// `maintain_appdata`: the sweep, run now. The files of an older Ducky are imported first:
@@ -301,6 +320,56 @@ mod tests {
         assert_eq!(chats::list_all_conversations(Arc::clone(&api), Fields::new()).await, Ok(json!([])));
         assert!(chats::list_folders(Arc::clone(&api), Fields::new()).await.is_ok());
         assert!(picture.is_file(), "the picture stays where it is");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The old window cleared these at each start; from 1.2.534 nothing did, so they only grew.
+    #[tokio::test]
+    async fn a_start_clears_earlier_runs_undo_trash_old_tool_pictures_and_old_perf_reports() {
+        let (api, dir) = api_in("tidy");
+        let app = dir.join("app");
+        let store = api.repos.store().await.unwrap();
+        let open = |slug: &str, path: &Path, kind: &str| projects::Open { slug: slug.into(), path: path.to_string_lossy().into_owned(), name: slug.into(), when: None, kind: kind.into() };
+        // An island Ducky has opened and a folder project's trash under app data, both left by an earlier run.
+        let (island, repo) = (dir.join("Isle"), dir.join("Repo"));
+        let island_trash = island.join(".undo-trash").join("tok1").join("old.verse");
+        let folder_trash = app.join("tmp").join("undo-trash").join("Repo_1234").join("tok2").join("old.txt");
+        for file in [&island_trash, &folder_trash, &island.join("Content").join("kept.verse")] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "x").unwrap();
+        }
+        std::fs::write(island.join("Isle.uefnproject"), "{}").unwrap();
+        // A folder project's own folder of that name is the person's: never touched.
+        std::fs::create_dir_all(repo.join(".undo-trash").join("mine")).unwrap();
+        projects::touch(store, open("Isle_1", &island, "uefn")).await.unwrap();
+        projects::touch(store, open("Repo_1234", &repo, "folder")).await.unwrap();
+        // More tool pictures than are kept (the oldest first) and a file that is no picture.
+        let captures = app.join("tool_captures");
+        std::fs::create_dir_all(&captures).unwrap();
+        let keep = crate::files::media::KEEP_TOOL_CAPTURES;
+        for n in 0..keep + 3 {
+            let picture = captures.join(format!("shot_{n:03}.{}", if n % 2 == 0 { "png" } else { "jpg" }));
+            std::fs::write(&picture, "x").unwrap();
+            let saved = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + n as u64);
+            std::fs::File::options().write(true).open(&picture).unwrap().set_modified(saved).unwrap();
+        }
+        std::fs::write(captures.join("notes.json"), "{}").unwrap();
+        // More sessions' performance reports than are kept.
+        for n in 0..14 {
+            crate::store::kv::set_doc(store, "cache_docs", format!("perf_report:session-{n:04}"), json!({"n": n})).await.unwrap();
+        }
+
+        assert_eq!(tidy_at_start(&api).await, json!({"undo_trash": 2, "tool_pictures": 3, "perf_reports": 4}));
+        assert!(!island.join(".undo-trash").exists() && !app.join("tmp").join("undo-trash").exists());
+        assert!(island.join("Content").join("kept.verse").is_file() && repo.join(".undo-trash").join("mine").is_dir());
+        for (name, kept) in [("shot_000.png", false), ("shot_001.jpg", false), ("shot_002.png", false), ("shot_003.jpg", true), ("notes.json", true)] {
+            assert_eq!(captures.join(name).is_file(), kept, "{name}");
+        }
+        assert_eq!(std::fs::read_dir(&captures).unwrap().count(), keep + 1);
+        let reports = crate::store::kv::list_docs(store, "cache_docs", "perf_report:session-".into()).await.unwrap();
+        assert_eq!((reports.len(), reports.keys().next().map(String::as_str)), (10, Some("perf_report:session-0004")));
+        // The next start finds nothing to do.
+        assert_eq!(tidy_at_start(&api).await, json!({"undo_trash": 0, "tool_pictures": 0, "perf_reports": 0}));
         let _ = std::fs::remove_dir_all(dir);
     }
 

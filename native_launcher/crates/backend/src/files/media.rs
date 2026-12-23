@@ -339,6 +339,29 @@ pub fn tool_captures_dir() -> PathBuf {
     crate::app_data_dir().join("tool_captures")
 }
 
+/// The tool pictures kept (`tool_captures._MAX_KEEP`).
+pub const KEEP_TOOL_CAPTURES: usize = 40;
+const PICTURE_SUFFIXES: [&str; 5] = ["png", "jpg", "jpeg", "webp", "gif"];
+
+/// `_prune_old_captures`: keep the newest `keep` pictures straight inside `dir`, whoever
+/// saved them (a screenshot, an MCP server's image); how many went. Its subfolders and any
+/// other file stay.
+pub fn prune_captures(dir: &Path, keep: usize) -> usize {
+    let Ok(read) = std::fs::read_dir(dir) else { return 0 };
+    let is_picture = |path: &Path| path.extension().is_some_and(|ext| PICTURE_SUFFIXES.contains(&ext.to_string_lossy().to_lowercase().as_str()));
+    let mut pictures: Vec<(SystemTime, PathBuf)> = read
+        .flatten()
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok().filter(|meta| meta.is_file())?;
+            Some((meta.modified().ok()?, entry.path()))
+        })
+        .filter(|(_, path)| is_picture(path))
+        .collect();
+    pictures.sort();
+    let extra = pictures.len().saturating_sub(keep);
+    pictures.into_iter().take(extra).filter(|(_, path)| std::fs::remove_file(path).is_ok()).count()
+}
+
 /// `resolve_tool_capture_path`: the picture behind `/tool-captures/<name>`.
 pub fn resolve_tool_capture(filename: &str) -> Result<PathBuf, String> {
     let name = name_of(filename);

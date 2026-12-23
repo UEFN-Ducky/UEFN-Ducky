@@ -26,7 +26,7 @@ pub const TRASH_DIR_NAME: &str = ".undo-trash";
 pub const DEFAULT_VERSE_FILE: &str = "using { /Verse.org/Simulation }\n\n";
 
 /// One deleted entry Ctrl+Z can bring back. In memory, as in Python: a restart forgets
-/// it, and [`Ops::purge_undo_trash`] clears what is left.
+/// it, and [`purge_stale_trash`] clears what is left.
 struct Trashed {
     orig: PathBuf,
     trash: PathBuf,
@@ -36,6 +36,46 @@ struct Trashed {
 static TRASH: LazyLock<Mutex<HashMap<String, Trashed>>> = LazyLock::new(Default::default);
 
 type Answer = Result<Value, String>;
+
+/// `purge_undo_trash`, for every project: a trashed entry no token of this run restores
+/// can never come back (the tokens of an earlier run went with it), so it goes. The folder
+/// projects' trash is under `data_dir`, an island's beside its Content; `opened` are the
+/// projects Ducky has opened. An entry deleted in this run stays. How many went. Blocking.
+#[allow(clippy::disallowed_methods)]
+pub fn purge_stale_trash(data_dir: &Path, opened: &[String]) -> usize {
+    let mut trashes = vec![data_dir.join("tmp").join("undo-trash")];
+    let islands = opened.iter().map(|path| island_root(Path::new(path))).filter(|island| crate::api::project_paths::has_uefnproject(island));
+    trashes.extend(islands.map(|island| island.join(TRASH_DIR_NAME)));
+    let live: Vec<PathBuf> = TRASH.lock().unwrap_or_else(|e| e.into_inner()).values().map(|kept| kept.trash.clone()).collect();
+    let mut removed = 0;
+    // A trash holds one folder per delete (its token); the folder projects' has one level more.
+    let mut slots: Vec<PathBuf> = Vec::new();
+    for (index, trash) in trashes.iter().enumerate() {
+        for entry in std::fs::read_dir(trash).into_iter().flatten().flatten() {
+            if index == 0 {
+                slots.extend(std::fs::read_dir(entry.path()).into_iter().flatten().flatten().map(|slot| slot.path()));
+            } else {
+                slots.push(entry.path());
+            }
+        }
+    }
+    let in_use = |slot: &Path| {
+        let slot = real_path(slot);
+        live.iter().any(|kept| real_path(kept).starts_with(&slot))
+    };
+    for slot in slots.into_iter().filter(|slot| !in_use(slot)) {
+        Writer::remove_scratch(&slot);
+        removed += usize::from(!slot.exists());
+    }
+    // The folders left empty go too (a non-empty one holds this run's deletes).
+    for trash in &trashes {
+        for project in std::fs::read_dir(trash).into_iter().flatten().flatten() {
+            Writer::remove_empty_scratch(&project.path());
+        }
+        Writer::remove_empty_scratch(trash);
+    }
+    removed
+}
 
 fn clean(rel: &str) -> String {
     rel.trim().replace('\\', "/").trim_matches('/').to_string()
@@ -473,12 +513,6 @@ impl<'a> Ops<'a> {
         Ok(json!({"path": rel}))
     }
 
-    /// `purge_undo_trash`: at startup nothing in the trash can be restored any more.
-    pub fn purge_undo_trash(&self) {
-        TRASH.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        Writer::remove_scratch(&self.trash_root());
-    }
-
     /// `write_project_file`: the editor's save; an `ext:` file is saved where it is.
     pub fn write_project_file(&self, rel: &str, content: &str) -> Answer {
         if starts(rel, "ext:") { self.write_external(rel, content) } else { self.save(rel, content) }
@@ -561,6 +595,33 @@ mod tests {
         assert_eq!(fs::read_to_string(root.join("Content/b.txt")).unwrap(), "hi");
         assert!(ops.restore(gone["trash_token"].as_str().unwrap()).is_err());
         assert_eq!(ops.delete("/").unwrap_err(), "Cannot change the project folder itself.");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_purge_drops_an_earlier_runs_trash_and_keeps_what_this_run_can_restore() {
+        let root = island("purge");
+        fs::write(root.join("Content/b.txt"), "hi").unwrap();
+        let w = writer(&root);
+        let ops = Ops::new(&w, false, None);
+        // Left by a run before this one: no token restores it.
+        let stale = root.join(TRASH_DIR_NAME).join("an-earlier-run").join("old.txt");
+        fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        fs::write(&stale, "old").unwrap();
+        let gone = ops.delete("Content/b.txt").unwrap();
+        let (data, opened) = (root.with_extension("data"), [root.to_string_lossy().into_owned()]);
+        assert_eq!(purge_stale_trash(&data, &opened), 1);
+        assert!(!stale.exists() && root.join(TRASH_DIR_NAME).is_dir(), "this run's delete stays");
+        assert_eq!(ops.restore(gone["trash_token"].as_str().unwrap()).unwrap()["path"], "Content/b.txt");
+        assert_eq!(fs::read_to_string(root.join("Content/b.txt")).unwrap(), "hi");
+        // Nothing is left to keep: the empty trash goes, and a folder that is no island's is never looked at.
+        fs::remove_file(root.join("purge.uefnproject")).unwrap();
+        fs::create_dir_all(root.join(TRASH_DIR_NAME).join("theirs")).unwrap();
+        assert_eq!(purge_stale_trash(&data, &opened), 0);
+        assert!(root.join(TRASH_DIR_NAME).join("theirs").is_dir());
+        fs::write(root.join("purge.uefnproject"), "{}").unwrap();
+        assert_eq!(purge_stale_trash(&data, &opened), 1);
+        assert!(!root.join(TRASH_DIR_NAME).exists());
         let _ = fs::remove_dir_all(&root);
     }
 

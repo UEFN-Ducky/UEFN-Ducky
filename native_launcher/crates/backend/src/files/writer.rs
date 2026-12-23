@@ -858,6 +858,12 @@ impl Writer {
         let _ = fs::remove_dir_all(dir);
     }
 
+    /// A scratch folder that holds nothing any more, removed; one with entries stays.
+    #[allow(clippy::disallowed_methods)]
+    pub(super) fn remove_empty_scratch(dir: &Path) {
+        let _ = fs::remove_dir(dir);
+    }
+
     fn journal_and_notify(&self, record: &WriteRecord, result: &mut WriteResult) {
         let target = if record.abs_path.as_os_str().is_empty() { &record.project_root } else { &record.abs_path };
         if is_sandbox_path(target, "") {

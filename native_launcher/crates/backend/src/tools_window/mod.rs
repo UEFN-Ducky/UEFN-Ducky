@@ -253,7 +253,6 @@ fn tool_capture_url(port: i64, name: &str, secret: Option<&str>) -> String {
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod live {
     use std::collections::HashMap;
-    use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use base64::Engine;
@@ -269,7 +268,6 @@ mod live {
     const POPUPS_S: f64 = 20.0;
     const POPUPS_LATE: &str = "UEFN's windows did not answer within 20 s: its editor thread is busy. Try uefn_window_list, then uefn_window_capture on the popup.";
     const POPUP_CAPTURE_S: f64 = 6.0;
-    const KEEP_TOOL_CAPTURES: usize = 40;
 
     pub fn table() -> HashMap<&'static str, Run> {
         HashMap::from([
@@ -309,17 +307,6 @@ mod live {
         crate::api::uuid4().replace('-', "").chars().take(8).collect()
     }
 
-    #[allow(clippy::disallowed_methods)] // inside spawn_blocking, as save_capture
-    fn prune(dir: &Path, keep: usize) {
-        let Ok(read) = std::fs::read_dir(dir) else { return };
-        let mut files: Vec<(SystemTime, PathBuf)> = read.flatten().filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).filter(|(_, p)| p.extension().is_some_and(|x| x == "png")).collect();
-        files.sort();
-        let extra = files.len().saturating_sub(keep);
-        for (_, path) in files.into_iter().take(extra) {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-
     /// `save_capture_for_agents`, else `save_tool_capture_png` (no chat bound to the call).
     #[allow(clippy::disallowed_methods)] // every caller runs it inside spawn_blocking
     pub(super) fn save_capture(bytes: &[u8], prefix: &str, conv_id: &str) -> Result<Value, String> {
@@ -336,7 +323,7 @@ mod live {
         let path = dir.join(&name);
         std::fs::write(&path, bytes).map_err(|e| format!("Screenshot was not saved: {e}"))?;
         if conv_id.is_empty() {
-            prune(&dir, KEEP_TOOL_CAPTURES);
+            crate::files::media::prune_captures(&dir, crate::files::media::KEEP_TOOL_CAPTURES);
         }
         let path = path.to_string_lossy().into_owned();
         Ok(json!({"ok": true, "path": path, "filename": name, "conv_id": conv_id, "media_url": url,

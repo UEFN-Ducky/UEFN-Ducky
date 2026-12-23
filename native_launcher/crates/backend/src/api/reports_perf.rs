@@ -308,9 +308,9 @@ pub async fn tick(store: &Store) {
     }
 }
 
-/// `_prune_old_session_docs`: keep the newest sessions' report docs; once at start.
-pub async fn prune_sessions(store: &Store) {
-    let _ = kv::prune_docs(store, "cache_docs", "perf_report:session-".into(), MAX_SESSIONS).await;
+/// `_prune_old_session_docs`: keep the newest sessions' report docs; once at start. How many went.
+pub async fn prune_sessions(store: &Store) -> usize {
+    kv::prune_docs(store, "cache_docs", "perf_report:session-".into(), MAX_SESSIONS).await.unwrap_or(0)
 }
 
 #[cfg(test)]
