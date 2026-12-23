@@ -3,7 +3,8 @@
 //!
 //! The catalog is every built-in tool (`tools::CONTRACT`, Python's and Rust's alike), each
 //! Store plugin's tools (the plugin sidecars) and each enabled nested MCP server's tools
-//! (HTTP and stdio) as `{prefix}__{tool}`, listed when a call asks.
+//! (HTTP and stdio) as `{prefix}__{tool}`, listed when a call asks, then each UEFN listener
+//! command no tool covers, from the manifest kept from the listener's last answer.
 //!
 //! A call runs where its tool lives: the Rust tool table, a plugin sidecar or a nested
 //! server, each behind the gates a direct call passes (`gates::before_with` / `after`); the
@@ -11,7 +12,9 @@
 //! the Rust table does not have yet is a direct call on the Python tool server, which
 //! applies its own gates.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,6 +25,8 @@ use sha2::{Digest, Sha256};
 use super::nested::{self, EPIC_MCP_SERVER_ID};
 use super::passthrough::Upstream;
 use super::{gates, server};
+use crate::bridge::dynamic_tools;
+use crate::bridge::listener::{listener, BridgeError, REQUEST_TIMEOUT_S};
 use crate::agent::turn::toolsets::{mode_tool_block_reason, resolve_invented_tool_name, Catalog, EXCLUDED_TOOLS};
 use crate::store::pyjson::{pystr, sorted, truthy};
 use crate::tools::core::spill::inline_or_spill;
@@ -77,6 +82,34 @@ enum Home {
     Nested { server: String, url: String, tool: String },
     /// A stdio nested server, run by [`super::stdio::pool`]; `block` is its connection.
     Stdio { server: String, block: Value, tool: String },
+    /// A UEFN listener command with no tool of its own; `params` are its manifest row's.
+    Listener { params: Value },
+}
+
+/// One listener command's answer, as `Listener::send_as` gives it.
+type Sending = Pin<Box<dyn Future<Output = Result<Value, BridgeError>> + Send>>;
+/// How a listener command reaches UEFN: (caller, command, params).
+type ListenerSend = fn(Value, String, Value) -> Sending;
+
+fn to_listener(who: Value, command: String, params: Value) -> Sending {
+    Box::pin(async move { listener().send_as(&who, &command, &params, REQUEST_TIMEOUT_S).await })
+}
+
+/// Each kept listener command that no tool already has: a real tool of the same name wins.
+fn add_kept_commands(tools: &mut Tools, manifest: &[Value]) {
+    let existing: HashSet<String> = tools.homes.keys().cloned().collect();
+    for row in dynamic_tools::listings(manifest, &existing) {
+        let name = pystr(&row["name"]);
+        let params = manifest.iter().find(|cmd| pystr(&cmd["name"]) == name).map(|cmd| cmd["params"].clone()).unwrap_or(Value::Null);
+        tools.add(row, Home::Listener { params });
+    }
+}
+
+async fn listener_call(command: String, args: Value, params: Value, who: Value, send: ListenerSend) -> Value {
+    let sent = command.clone();
+    let answer = dynamic_tools::call_through(&command, &args, &params, move |asked| send(who, sent, asked)).await;
+    // The preflight commands never get here: they run on the Python tool server.
+    answer.unwrap_or_else(|| failed(&format!("{command} runs on Ducky's tool server, not here")))
 }
 
 /// The catalog: rows in order, and where each runs.
@@ -208,6 +241,12 @@ pub async fn is_nested_tool(name: &str) -> bool {
     runs_nested(&gather().await, name)
 }
 
+/// Whether `name` is a kept UEFN listener command that no tool covers: `tools/list` shows it,
+/// and the Python tool server knows it only while it runs.
+pub async fn is_listener_tool(name: &str) -> bool {
+    matches!(gather().await.homes.get(name), Some(Home::Listener { .. }))
+}
+
 async fn gather() -> Tools {
     let mut tools = Tools::default();
     for row in crate::tools::offered() {
@@ -253,6 +292,9 @@ async fn gather() -> Tools {
             tools.add(row, Home::Stdio { server: server.clone(), block: block.clone(), tool: stdio_tool(&prefix, &name) });
         }
     }
+    // The kept manifest only: listing never asks UEFN.
+    let kept = dynamic_tools::kept_manifest().await.unwrap_or_default();
+    add_kept_commands(&mut tools, &kept);
     tools
 }
 
@@ -551,10 +593,14 @@ async fn shaped(result: Value, ran: &str, note: &str, pretty: bool) -> Value {
 }
 
 pub async fn ducky_call_tool(args: Value, who: Value) -> Value {
+    call_with(gather().await, args, who, to_listener).await
+}
+
+/// [`ducky_call_tool`] over a gathered catalog; `send` is how a listener command reaches UEFN.
+async fn call_with(tools: Tools, args: Value, who: Value, send: ListenerSend) -> Value {
     let pretty = arg_bool(&args, "pretty");
     let mut tool_name = arg_str(&args, "name").trim().to_string();
     let mut arguments = args.get("arguments").cloned().unwrap_or(Value::Null);
-    let tools = gather().await;
     let catalog = tools.catalog();
     let mode = mode_of(&who).await;
     if mode != "agent" {
@@ -624,6 +670,9 @@ pub async fn ducky_call_tool(args: Value, who: Value) -> Value {
         Home::Plugin => Some(Box::pin(plugin_call(ran.clone(), a.clone())) as Called),
         Home::Nested { server, url, tool } => Some(Box::pin(nested_call(server, url, tool, a.clone())) as Called),
         Home::Stdio { server, block, tool } => Some(Box::pin(stdio_call(server, block, tool, a.clone())) as Called),
+        // The build-and-retry preflight is Python's: those pass through below.
+        Home::Listener { .. } if dynamic_tools::PREFLIGHT_COMMANDS.contains(&ran.as_str()) => None,
+        Home::Listener { params } => Some(Box::pin(listener_call(ran.clone(), a.clone(), params, who.clone(), send)) as Called),
     };
     let Some(work) = work else { return shaped(python_call(&ran, &a, &who).await, &ran, &note, pretty).await };
     let api = crate::bridge::island_host::app();
@@ -737,6 +786,48 @@ mod tests {
         assert_eq!(no_kind(&format!("Error executing tool {CALL}: {EMPTY_NAME}")), "args");
         assert_eq!(no_kind(&format!("Error executing tool {CALL}: {}", excluded("shutdown"))), "rule");
         assert_eq!(no_kind(&mode_blocked("blocked in Plan mode: tool is not a verified read operation")), "rule");
+    }
+
+    /// What the stand-in listener was sent: (caller, command, params).
+    static SENT: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+
+    fn stand_in(who: Value, command: String, params: Value) -> Sending {
+        Box::pin(async move {
+            SENT.lock().unwrap().push(json!([who["conv_id"], command, params]));
+            Ok(json!({"made": params["path"]}))
+        })
+    }
+
+    fn with_kept_commands() -> Tools {
+        let mut tools = Tools::default();
+        tools.add(json!({"name": "workspace_find", "description": "finds files"}), Home::Builtin);
+        let kept = [
+            json!({"name": "make_thing", "doc": "Makes a thing.", "params": [{"name": "path"}]}),
+            json!({"name": "workspace_find", "doc": "the listener's own copy"}),
+        ];
+        add_kept_commands(&mut tools, &kept);
+        tools
+    }
+
+    #[tokio::test]
+    async fn a_kept_listener_command_is_found_and_called_through_ducky_call_tool() {
+        let tools = with_kept_commands();
+        assert!(matches!(tools.homes.get("workspace_find"), Some(Home::Builtin)), "a real tool with the same name wins");
+        assert!(ranked(&tools, &tools.catalog(), "make_thing").first().is_some_and(|n| n == "make_thing"), "ducky_get_tools finds it");
+        let asked = json!({"name": "make_thing", "arguments": {"params": {"path": "/Game/A"}}});
+        let out = call_with(tools, asked, json!({"conv_id": "chat-1"}), stand_in).await;
+        let said: Value = serde_json::from_str(&nested::content_text(&out["content"])).unwrap();
+        assert_eq!(said, json!({"made": "/Game/A"}), "{out}");
+        let sent: Vec<Value> = SENT.lock().unwrap().iter().filter(|s| s[1] == "make_thing").cloned().collect();
+        assert_eq!(sent, vec![json!(["chat-1", "make_thing", {"path": "/Game/A"}])]);
+    }
+
+    #[tokio::test]
+    async fn a_name_neither_a_tool_nor_a_kept_command_is_still_unknown() {
+        let out = call_with(with_kept_commands(), json!({"name": "zzqx_vortle", "arguments": {}}), json!({}), stand_in).await;
+        let said: Value = serde_json::from_str(&nested::content_text(&out["content"])).unwrap();
+        assert_eq!((said["error"].as_str(), said["fail"].as_str()), (Some("Unknown tool: zzqx_vortle"), Some("not_found")));
+        assert!(SENT.lock().unwrap().iter().all(|s| s[1] != "zzqx_vortle"), "nothing was sent to UEFN");
     }
 
     #[test]

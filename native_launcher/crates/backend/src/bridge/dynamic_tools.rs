@@ -213,11 +213,20 @@ pub fn listings(manifest: &[Value], existing: &HashSet<String>) -> Vec<Value> {
 /// `manifest_params` (the manifest row's) name the keys in the hint for arguments put
 /// beside `params`.
 pub async fn call(identity: &Value, command: &str, args: &Value, manifest_params: &Value) -> Option<Value> {
+    call_through(command, args, manifest_params, |params| async move { listener().send_as(identity, command, &params, super::listener::REQUEST_TIMEOUT_S).await }).await
+}
+
+/// [`call`] with the listener's send given: `send(params)` answers as `Listener::send_as`.
+pub async fn call_through<F, Fut>(command: &str, args: &Value, manifest_params: &Value, send: F) -> Option<Value>
+where
+    F: FnOnce(Value) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, BridgeError>>,
+{
     if PREFLIGHT_COMMANDS.contains(&command) {
         return None;
     }
     let params = if args["params"].is_object() { args["params"].clone() } else { json!({}) };
-    Some(match listener().send_as(identity, command, &params, super::listener::REQUEST_TIMEOUT_S).await {
+    Some(match send(params).await {
         Ok(result) => text(tool_json(&result, arg_bool(args, "pretty"))),
         Err(BridgeError::Failed(msg)) if msg.contains("required positional argument") => {
             // Arguments passed beside `params` never reach the command.
