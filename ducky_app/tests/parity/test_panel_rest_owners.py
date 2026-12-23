@@ -238,7 +238,9 @@ _NO_PARITY_TEST = set(
     "plugin_scope_activity plugin_scope_ask plugin_scope_break plugin_scope_choices plugin_scope_history plugin_scope_lock "
     "plugin_scope_mode plugin_scope_pull plugin_scope_push plugin_scope_resolve plugin_scope_restore plugin_scope_save_unsent "
     "plugin_scope_status plugin_scope_sync plugin_scope_unlock plugin_team_overview plugin_data_copy_to_space "
-    "plugin_data_open_web list_plugin_references space_reset_settle".split()
+    "plugin_data_open_web list_plugin_references space_reset_settle "
+    # Ducky's own window alone may call these: Python refuses, `browser_sites.rs` has their tests.
+    "browser_site_ask browser_site_remove browser_sites_list".split()
 )
 # ponytail: pure reads and checks that could have a parity test and have none yet; each
 # owner's next parity file names its method here out.
