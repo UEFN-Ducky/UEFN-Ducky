@@ -246,6 +246,7 @@ fn fake_backend_entry() {
 }
 
 /// As `update_switch.rs` starts the new version: on its own, outliving this backend.
+#[allow(clippy::zombie_processes)] // never waited for: this backend exits first
 fn start_next_ducky() {
     use std::process::{Command, Stdio};
     let mut next = Command::new(std::env::current_exe().unwrap());
