@@ -480,10 +480,10 @@ pub(crate) async fn compress_chat(api: Arc<Api>, args: Map<String, Value>) -> Ou
     compress_doc(&api, doc, &meter.settings, window, use_llm).await
 }
 
-/// [`compress_chat`] on a loaded chat.
-/// ponytail: no `_maybe_extract_durable` (project-memory notes from the digest) yet.
+/// [`compress_chat`] on a loaded chat. The digest's lasting notes go to the open project's
+/// memory too (`_maybe_extract_durable`): folded away, they would leave the chat for good.
 async fn compress_doc(api: &Api, mut doc: Map<String, Value>, settings: &Map<String, Value>, window: Option<i64>, use_llm: bool) -> Out {
-    use crate::agent_host::context_memory::{compress, summary_model, Summary};
+    use crate::agent_host::context_memory::{compress, save_durable, summary_model, Summary};
     let messages = messages(&doc);
     let keep = keep_last_messages(field(settings, "memory_keep_last_messages"));
     let prior = Summary { text: s(field(&doc, "context_summary")), through: int(field(&doc, "context_summary_through")), tokens: int(field(&doc, "context_summary_tokens")) };
@@ -494,7 +494,13 @@ async fn compress_doc(api: &Api, mut doc: Map<String, Value>, settings: &Map<Str
         doc.insert("context_summary".into(), json!(summary.text));
         doc.insert("context_summary_through".into(), json!(summary.through));
         doc.insert("context_summary_tokens".into(), json!(summary.tokens));
+        let who = s(field(&doc, "ducky_name"));
         save_doc(api, doc, None, false).await?;
+        let root = s(field(settings, "uefn_project_root")).trim().to_string();
+        if let Ok(store) = api.repos.store().await {
+            // Notes are a bonus on top of the saved summary: a failed save never fails the shortening.
+            let _ = save_durable(store, &summary.text, &who, &root).await;
+        }
     }
     Ok(answer)
 }
@@ -850,6 +856,34 @@ mod tests {
         assert_eq!(sent.len(), 1 + 45 - through as usize);
         assert!(pystr(&sent[0]["content"]).contains(&summary));
         assert_eq!(sent[1], rows[through as usize]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_shortened_chats_lasting_notes_reach_its_projects_memory_once() {
+        use crate::agent_host::context_memory::{durable_entry, save_durable};
+        let dir = std::env::temp_dir().join(format!("ducky-notes-{}", crate::api::uuid4()));
+        let root = dir.join("Isle");
+        std::fs::create_dir_all(root.join("Content")).unwrap();
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), std::collections::HashMap::new());
+        let mut rows: Vec<Value> = (0..30).map(|n| json!({"role": if n % 2 == 0 { "user" } else { "assistant" }, "content": format!("m{n}")})).collect();
+        rows[1] = json!({"role": "assistant", "content": "Settled:\n- Always place devices from the Content Drawer path\n- Never scale Fortnite devices\n- nothing to keep here"});
+        let doc = json!({"id": "conv-notes", "title": "t", "ducky_name": "Verse Coder", "updated": 1.0}).as_object().cloned().unwrap();
+        save_doc(&api, doc, Some(rows), false).await.unwrap();
+        let settings = Map::from_iter([("uefn_project_root".to_string(), json!(root.to_string_lossy()))]);
+        let store = api.repos.store().await.unwrap();
+        let notes = || async {
+            let entry = crate::skills::memory::read_entry(store, &durable_entry("Verse Coder").unwrap(), &root.to_string_lossy()).await.unwrap();
+            entry.map(|e| pystr(&e["content"])).unwrap_or_default()
+        };
+        compress_doc(&api, load(&api, "conv-notes").await.unwrap(), &settings, None, false).await.unwrap();
+        let first = notes().await;
+        assert!(first.contains("- Always place devices from the Content Drawer path") && first.contains("- Never scale Fortnite devices"), "{first}");
+        assert!(!first.contains("nothing to keep"), "{first}");
+        compress_doc(&api, load(&api, "conv-notes").await.unwrap(), &settings, None, false).await.unwrap();
+        let again = notes().await;
+        assert_eq!(again.matches("Never scale Fortnite devices").count(), 1, "no second copy: {again}");
+        assert_eq!(save_durable(store, "- Always use this path", "Verse Coder", "").await, Ok(0), "a chat outside any project saves nothing");
         let _ = std::fs::remove_dir_all(dir);
     }
 

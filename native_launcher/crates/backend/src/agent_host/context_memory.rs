@@ -205,6 +205,37 @@ pub fn durable_bullets(digest: &str) -> Vec<String> {
         .collect()
 }
 
+/// The project memory entry a ducky's lasting notes go to. Python named it
+/// `agent/<ducky>/session-notes`, which memory refuses (one nesting level only), so its
+/// save failed quietly; this is the same place one level up.
+pub fn durable_entry(ducky_name: &str) -> Result<String, String> {
+    let who = crate::skills::memory::slugify_entry_name(ducky_name)?.replace('/', "-");
+    Ok(format!("agent/{who}-session-notes"))
+}
+
+/// `_maybe_extract_durable`: the digest's lasting notes ([`durable_bullets`]) added to the
+/// ducky's [`durable_entry`] in `project_root`'s memory, each note once however often the
+/// chat is shortened. No ducky name, no project or no note: nothing. Answers how many it added.
+pub async fn save_durable(store: &crate::store::Store, digest: &str, ducky_name: &str, project_root: &str) -> Result<usize, String> {
+    use crate::skills::memory::{append_entry, read_entry};
+    let who = ducky_name.trim();
+    if who.is_empty() || project_root.trim().is_empty() {
+        return Ok(0);
+    }
+    let notes = durable_bullets(digest);
+    if notes.is_empty() {
+        return Ok(0);
+    }
+    let name = durable_entry(who)?;
+    let kept = read_entry(store, &name, project_root).await?.map(|e| pystr(&e["content"])).unwrap_or_default();
+    let new: Vec<String> = notes.into_iter().filter(|note| !kept.lines().any(|line| line.trim() == note.as_str())).collect();
+    if new.is_empty() {
+        return Ok(0);
+    }
+    append_entry(store, &name, &new.join("\n"), who, &format!("Durable notes auto-extracted for {who}"), project_root).await?;
+    Ok(new.len())
+}
+
 /// A chat's summary state, as saved on it.
 pub struct Summary {
     pub text: String,
@@ -299,5 +330,12 @@ mod tests {
         assert_eq!(format_for_llm(&m, 30), format!("{}\n…[truncated]", head(&format_for_llm(&m, usize::MAX), 10)));
         assert_eq!(fold_chunks(&m).len(), 1);
         assert_eq!(durable_bullets("- always use paths\n* nope\n-x path"), vec!["- always use paths"]);
+    }
+
+    #[test]
+    fn a_duckys_notes_entry_is_one_level_deep() {
+        assert_eq!(durable_entry("Verse Coder").unwrap(), "agent/verse-coder-session-notes");
+        assert!(crate::skills::memory::slugify_entry_name(&durable_entry("a/b").unwrap()).is_ok());
+        assert!(durable_entry("  ").is_err());
     }
 }

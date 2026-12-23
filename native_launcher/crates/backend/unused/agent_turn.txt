@@ -139,7 +139,6 @@ agent_host/attachments.rs::probe | test: the parity probe only
 agent_host/attachments.rs::py_repr | old: part of parse_one (files/media.rs names the file with pyjson::repr)
 agent_host/batching.rs::has_pending | test: the parity probe and tests; the app's loop stops on Live::is_idle
 agent_host/batching.rs::probe | test: the parity probe only
-agent_host/context_memory.rs::durable_bullets | lost: when a chat's history is compressed, its lasting notes (conventions, paths, always/never rules) are no longer saved to project memory under agent/<ducky>/session-notes (old: backend/agent/context_memory.py compress_conversation → _maybe_extract_durable)
 agent_host/context_memory.rs::probe | test: the parity probe only
 agent_host/mod.rs::routes | test: the parity test routes
 agent_host/play.rs::PLAY_TYPES | old: workflows/runner/steps.rs keeps its own PLAY_TYPES
