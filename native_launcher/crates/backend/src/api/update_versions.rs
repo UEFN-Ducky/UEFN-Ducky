@@ -273,8 +273,24 @@ pub const UNINSTALLER_EXE: &str = "Uninstall UEFN Ducky.exe";
 /// The programs Setup puts in the install folder, which updates never rewrite (they only add
 /// version folders): the starter that shortcuts, the Run key and `uefn-ducky://` open, its
 /// older name, the backend and the uninstaller. PCs set up with 1.2.544 kept starting its
-/// unsigned starter. `true`: copied in even when the install has none.
-const INSTALL_FILES: [(&str, bool); 4] = [(APP_EXE, false), ("Ducky-Launcher.exe", false), ("Ducky-Backend.exe", false), (UNINSTALLER_EXE, true)];
+/// unsigned starter. `true`: copied in even when the install has none (a starter an
+/// antivirus took comes back, or the next start from a shortcut fails).
+const INSTALL_FILES: [(&str, bool); 4] = [(APP_EXE, true), ("Ducky-Launcher.exe", false), ("Ducky-Backend.exe", false), (UNINSTALLER_EXE, true)];
+
+/// `install_health`'s folder in the app data folder: `install_health.json` (the install's
+/// programs as the last ready start saw them, and the problem already told), its log, and
+/// `good/Ducky-Launcher.exe` (the last root launcher that was a whole program).
+const HEALTH_DIR: &str = "launcher";
+const HEALTH_STATE: &str = "install_health.json";
+const HEALTH_LOG: &str = "install_health.log";
+const HEALTH_LOG_MAX: u64 = 256 * 1024;
+const LAUNCHER_EXE: &str = "Ducky-Launcher.exe";
+/// `install_health.FILES`: the root programs whose fingerprints are recorded.
+const HEALTH_FILES: [&str; 3] = [LAUNCHER_EXE, APP_EXE, "UEFN-Ducky-Bridge.exe"];
+const DAMAGED: &str = "Some installed files are damaged.";
+const REPAIR: &str = "Run the latest UEFN Ducky Setup from uefnducky.org again to repair the installation. Your chats and settings are kept.";
+/// The notice waits this long, so the window that shows it is up (Python told at ready).
+const NOTICE_DELAY_S: u64 = 30;
 
 /// Setup's uninstall entry, as `app_info::install` reads it (`MyAppId` of
 /// `release/installer/UEFN-Ducky.iss` plus Inno's `_is1`). NEVER change.
@@ -292,21 +308,181 @@ pub fn refresh_install() {
         return;
     }
     let refreshed = std::panic::catch_unwind(|| {
-        let versions = Versions::of(&crate::app_data_dir());
+        let app_data = crate::app_data_dir();
+        let versions = Versions::of(&app_data);
         let own = std::env::current_exe().ok()?.parent()?.to_path_buf();
-        let info = crate::api::app_info::install::info(&versions.root);
+        let info = installed_info(crate::api::app_info::install::info(&versions.root));
         let install = targets(&own, &info, &versions)?;
-        let replaced = refresh_folder(&own, &install, &publisher_signed);
-        // Per-user installs only: the PC's entry and Program Files need administrator rights.
-        let user = info.get("install_scope").and_then(Value::as_str) == Some("user");
-        let registered = user && register_uninstaller(&install, info.get("uninstall_command").and_then(Value::as_str).unwrap_or_default(), write_uninstall_string);
-        Some((install, replaced, registered))
+        let done = refresh_at(&own, &install, &info, &app_data.join(HEALTH_DIR), &publisher_signed, &mut write_uninstall_string, &mut tell_damaged);
+        Some((install, done))
     });
-    if let Ok(Some((install, replaced, registered))) = refreshed {
-        if !replaced.is_empty() || registered {
-            eprintln!("install refresh: {} replaced {replaced:?}, uninstaller registered: {registered}", install.display());
+    if let Ok(Some((install, Refreshed { replaced, registered, told }))) = refreshed {
+        if !replaced.is_empty() || registered || told.is_some() {
+            eprintln!("install refresh: {} replaced {replaced:?}, uninstaller registered: {registered}, told: {told:?}", install.display());
         }
     }
+}
+
+/// What [`refresh_at`] did.
+#[derive(Debug, Default, PartialEq)]
+struct Refreshed {
+    replaced: Vec<&'static str>,
+    registered: bool,
+    /// The damage the person was told of this time (`stub_missing`, `stub_broken`).
+    told: Option<&'static str>,
+}
+
+/// [`refresh_install`] on folders: refresh `install` from `own`, point the Apps list at its
+/// uninstaller, then look after the install (the refresh often repairs the starter, so this
+/// comes last). `health`: [`HEALTH_DIR`].
+fn refresh_at(own: &Path, install: &Path, info: &Value, health: &Path, signed: &dyn Fn(&Path) -> bool, write: &mut dyn FnMut(&str) -> bool, notice: &mut dyn FnMut(&'static str)) -> Refreshed {
+    let replaced = refresh_folder(own, install, signed);
+    // Per-user installs only: the PC's entry and Program Files need administrator rights.
+    let user = info.get("install_scope").and_then(Value::as_str) == Some("user");
+    let registered = user && register_uninstaller(install, info.get("uninstall_command").and_then(Value::as_str).unwrap_or_default(), write);
+    let told = look_after(install, health, &replaced, notice);
+    Refreshed { replaced, registered, told }
+}
+
+/// `install::info` reads a copy whose install has no starter as portable (the starter is how
+/// it knows the install): the registered folder still counts then, so its loss is told.
+#[cfg(windows)]
+fn installed_info(mut info: Value) -> Value {
+    if info.get("installed") != Some(&Value::Bool(true)) {
+        if let Some(location) = crate::api::app_info::install::location().filter(|location| location.is_dir() && !location.join(APP_EXE).exists()) {
+            info["installed"] = true.into();
+            info["install_location"] = location.to_string_lossy().to_string().into();
+        }
+    }
+    info
+}
+
+#[cfg(not(windows))]
+fn installed_info(info: Value) -> Value {
+    info
+}
+
+/// `install_health.exe_ok`: `MZ`, a `PE` header, and every section's bytes inside the file.
+/// A zero-filled or cut-short EXE (Windows: "This app can't run on your PC") is false.
+fn exe_ok(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(file) = fs::File::open(path) else { return false };
+    let Ok(size) = file.metadata().map(|meta| meta.len()) else { return false };
+    let mut head = Vec::new();
+    if file.take(64 * 1024).read_to_end(&mut head).is_err() || head.len() < 64 || !head.starts_with(b"MZ") {
+        return false;
+    }
+    // Little-endian `n` bytes at `from`; 0 past the end.
+    let at = |from: usize, n: usize| head.get(from..from + n).map_or(0, |bytes| bytes.iter().rev().fold(0u64, |sum, byte| (sum << 8) | u64::from(*byte)));
+    let pe = at(60, 4) as usize;
+    if pe + 24 > head.len() || &head[pe..pe + 4] != b"PE\0\0" {
+        return false;
+    }
+    let sections = at(pe + 6, 2) as usize;
+    let table = pe + 24 + at(pe + 20, 2) as usize;
+    if sections == 0 || table + 40 * sections > head.len() {
+        return false;
+    }
+    let end = (0..sections).map(|n| table + 40 * n).filter(|row| at(row + 16, 4) > 0).map(|row| at(row + 16, 4) + at(row + 20, 4)).max().unwrap_or(0);
+    0 < end && end <= size
+}
+
+/// `install_health.fingerprint`: size, mtime, the first 4 KB's hash, whole program or not,
+/// a zero-filled head; null when the file is not there.
+fn fingerprint(path: &Path) -> Value {
+    use sha1::{Digest, Sha1};
+    use std::io::Read;
+    let Ok(meta) = fs::metadata(path) else { return Value::Null };
+    let mut head = Vec::new();
+    if fs::File::open(path).and_then(|file| file.take(4096).read_to_end(&mut head)).is_err() {
+        return Value::Null;
+    }
+    let mtime = meta.modified().ok().and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0.0, |at| (at.as_secs_f64() * 1000.0).round() / 1000.0);
+    let sha: String = Sha1::digest(&head).iter().map(|byte| format!("{byte:02x}")).collect();
+    json!({"size": meta.len(), "mtime": mtime, "head_sha1": sha, "ok": exe_ok(path), "zeros": !head.is_empty() && head.iter().all(|byte| *byte == 0)})
+}
+
+/// `install_health.stub_broken`, and a missing starter too: the problem's key (one notice
+/// per key), None when the starter is a whole program.
+fn starter_problem(install: &Path) -> Option<String> {
+    let starter = install.join(APP_EXE);
+    if !starter.exists() {
+        return Some("missing".into());
+    }
+    if exe_ok(&starter) {
+        return None;
+    }
+    let print = fingerprint(&starter);
+    Some(format!("broken:{}:{}", print["size"], print["head_sha1"].as_str().unwrap_or_default()))
+}
+
+/// `install_health._log`: one JSON line, the log moved to `.1` past [`HEALTH_LOG_MAX`].
+fn health_log(health: &Path, mut row: Value) {
+    use std::io::Write;
+    let path = health.join(HEALTH_LOG);
+    if fs::create_dir_all(health).is_err() {
+        return;
+    }
+    if fs::metadata(&path).is_ok_and(|meta| meta.len() > HEALTH_LOG_MAX) {
+        let _ = fs::rename(&path, health.join(format!("{HEALTH_LOG}.1")));
+    }
+    row["at"] = json!(now());
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(file, "{row}");
+    }
+}
+
+/// `install_health.keep_good_copy`: the root launcher, when it is a whole program and differs.
+fn keep_good_copy(install: &Path, health: &Path) -> bool {
+    let (src, good) = (install.join(LAUNCHER_EXE), health.join("good").join(LAUNCHER_EXE));
+    let Ok(data) = fs::read(&src) else { return false };
+    if !exe_ok(&src) || fs::read(&good).is_ok_and(|kept| kept == data) || fs::create_dir_all(health.join("good")).is_err() {
+        return false;
+    }
+    swap_in(&data, &good, &good.with_file_name(format!("{LAUNCHER_EXE}.old"))).is_ok()
+}
+
+/// `install_health.after_ready` and `record("ready")`: log what the refresh replaced, keep
+/// the good launcher, record the root programs, and tell of a missing or broken starter (only
+/// Setup can put it back) once per problem: the same damage at the next start says nothing,
+/// a healthy starter forgets it. Returns what was told.
+fn look_after(install: &Path, health: &Path, replaced: &[&str], notice: &mut dyn FnMut(&'static str)) -> Option<&'static str> {
+    let root = install.to_string_lossy().to_string();
+    let state = read_json(&health.join(HEALTH_STATE)).unwrap_or_default();
+    let same_root = state.get("root").and_then(Value::as_str) == Some(root.as_str());
+    let noticed = state.get("noticed").and_then(Value::as_str).filter(|_| same_root).unwrap_or_default().to_string();
+    if !replaced.is_empty() {
+        health_log(health, json!({"event": "refreshed", "files": replaced}));
+    }
+    keep_good_copy(install, health);
+    let problem = starter_problem(install);
+    let told = match &problem {
+        Some(key) if *key != noticed => {
+            let event = if key == "missing" { "stub_missing" } else { "stub_broken" };
+            health_log(health, json!({"event": event, "starter": fingerprint(&install.join(APP_EXE))}));
+            notice(event);
+            Some(event)
+        }
+        _ => None,
+    };
+    let files: Map<String, Value> = HEALTH_FILES.iter().map(|name| (name.to_string(), fingerprint(&install.join(name)))).collect();
+    let body = json!({"root": root, "files": files, "by": "ready", "at": now(), "pid": std::process::id(), "noticed": problem.unwrap_or_default()});
+    let _ = write_json(&health.join(HEALTH_STATE), &body);
+    told
+}
+
+/// The notice (`notifications.alert` in Python) and its `error.code` count, on the app's
+/// runtime once the window is up. Without the app (a CLI run) nothing is said.
+fn tell_damaged(event: &'static str) {
+    let (Some(api), Ok(runtime)) = (crate::bridge::island_host::app(), tokio::runtime::Handle::try_current()) else { return };
+    let api = std::sync::Arc::clone(api);
+    let (code, kind) = if event == "stub_missing" { ("install_stub_missing", "not_found") } else { ("install_stub_broken", "crash") };
+    runtime.spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(NOTICE_DELAY_S)).await;
+        let notice = crate::notify::Alert { title: "UEFN Ducky".into(), status: DAMAGED.into(), level: "error".into(), detail: REPAIR.into(), ..Default::default() };
+        crate::notify::alert(&api, notice);
+        crate::api::usage_events::error(&api, code, DAMAGED, "install", kind).await;
+    });
 }
 
 /// The install folder to refresh from `own` (the folder this program runs from), or None:
@@ -715,5 +891,121 @@ pub(crate) mod tests {
         assert!(subject_is_publisher("CN=Mindful Path Company, O=Mindful Path Company, C=US"));
         assert!(!subject_is_publisher("CN=Evil, O=Mindful Path Company") && !subject_is_publisher("INVALID NotSigned") && !subject_is_publisher(""));
         refresh_install(); // under the tests: returns at once, nothing read or written
+    }
+
+    /// The smallest whole Windows program `exe_ok` accepts: `MZ`, the PE header at 64, one
+    /// section whose bytes (200..216) are in the file. `tag` makes two programs differ.
+    fn program(tag: u8) -> Vec<u8> {
+        let mut exe = vec![0u8; 216];
+        exe[..2].copy_from_slice(b"MZ");
+        exe[60] = 64;
+        exe[64..68].copy_from_slice(b"PE\0\0");
+        exe[70] = 1; // one section; no optional header, so the table starts at 88
+        exe[104] = 16; // its raw size
+        exe[108] = 200; // where its bytes start
+        exe[215] = tag;
+        exe
+    }
+
+    #[test]
+    fn a_whole_program_is_told_from_a_zeroed_or_cut_short_one() {
+        let versions = temp("exe-ok");
+        let file = versions.root.join("x.exe");
+        fs::write(&file, program(1)).unwrap();
+        assert!(exe_ok(&file));
+        assert_eq!(fingerprint(&file)["ok"], true);
+        fs::write(&file, &program(1)[..210]).unwrap(); // the section runs past the end
+        assert!(!exe_ok(&file));
+        fs::write(&file, [0u8; 216]).unwrap();
+        assert!(!exe_ok(&file) && fingerprint(&file)["zeros"] == true);
+        fs::write(&file, b"MZ").unwrap();
+        assert!(!exe_ok(&file) && !exe_ok(&versions.root.join("gone.exe")));
+        assert!(fingerprint(&versions.root.join("gone.exe")).is_null());
+        let _ = fs::remove_dir_all(versions.root.parent().unwrap());
+    }
+
+    /// An install of whole programs and its health folder.
+    fn healthy_install(name: &str) -> (Versions, PathBuf, PathBuf) {
+        let versions = temp(name);
+        let (install, health) = (versions.root.parent().unwrap().join("Install"), versions.root.parent().unwrap().join(HEALTH_DIR));
+        fs::create_dir_all(&install).unwrap();
+        fs::write(install.join(APP_EXE), program(1)).unwrap();
+        fs::write(install.join(LAUNCHER_EXE), program(2)).unwrap();
+        (versions, install, health)
+    }
+
+    fn look(install: &Path, health: &Path) -> (Option<&'static str>, Vec<&'static str>) {
+        let mut said = Vec::new();
+        let told = look_after(install, health, &[], &mut |event| said.push(event));
+        (told, said)
+    }
+
+    #[test]
+    fn a_healthy_starter_says_nothing_and_its_programs_are_recorded() {
+        let (versions, install, health) = healthy_install("healthy");
+        assert_eq!(look(&install, &health), (None, vec![]));
+        assert_eq!(look(&install, &health), (None, vec![]));
+        let state = read_json(&health.join(HEALTH_STATE)).unwrap();
+        assert_eq!((&state["root"], &state["by"], &state["noticed"]), (&json!(install.to_string_lossy()), &json!("ready"), &json!("")));
+        assert_eq!(state["files"][APP_EXE]["ok"], true);
+        assert!(state["files"]["UEFN-Ducky-Bridge.exe"].is_null());
+        assert_eq!(fs::read(health.join("good").join(LAUNCHER_EXE)).unwrap(), program(2), "the good launcher is kept");
+        assert!(!health.join(HEALTH_LOG).exists(), "nothing to log");
+        let _ = fs::remove_dir_all(versions.root.parent().unwrap());
+    }
+
+    #[test]
+    fn a_missing_and_a_broken_starter_each_tell_once() {
+        let (versions, install, health) = healthy_install("damaged");
+        fs::remove_file(install.join(APP_EXE)).unwrap(); // an antivirus took it
+        assert_eq!(look(&install, &health), (Some("stub_missing"), vec!["stub_missing"]));
+        assert_eq!(look(&install, &health), (None, vec![]), "the second start with the same problem");
+        fs::write(install.join(APP_EXE), [0u8; 4096]).unwrap(); // zero-filled
+        assert_eq!(look(&install, &health), (Some("stub_broken"), vec!["stub_broken"]));
+        assert_eq!(look(&install, &health), (None, vec![]));
+        fs::write(install.join(APP_EXE), b"MZ cut short").unwrap(); // broken another way: a new problem
+        assert_eq!(look(&install, &health), (Some("stub_broken"), vec!["stub_broken"]));
+        // Healthy again forgets the problem: the same loss later is told again.
+        fs::write(install.join(APP_EXE), program(1)).unwrap();
+        assert_eq!(look(&install, &health), (None, vec![]));
+        fs::remove_file(install.join(APP_EXE)).unwrap();
+        assert_eq!(look(&install, &health).0, Some("stub_missing"));
+        let log = fs::read_to_string(health.join(HEALTH_LOG)).unwrap();
+        let events: Vec<String> = log.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()["event"].as_str().unwrap().to_string()).collect();
+        assert_eq!(events, ["stub_missing", "stub_broken", "stub_broken", "stub_missing"]);
+        // Another install folder: what was told for the old one doesn't count.
+        let state = read_json(&health.join(HEALTH_STATE)).unwrap();
+        assert_eq!(state["noticed"], "missing");
+        let other = versions.root.parent().unwrap().join("Other");
+        fs::create_dir_all(&other).unwrap();
+        assert_eq!(look(&other, &health).0, Some("stub_missing"));
+        let _ = fs::remove_dir_all(versions.root.parent().unwrap());
+    }
+
+    /// The caller: the refresh runs first and the health check after it, so a starter the
+    /// refresh can put back is never told, and one it can't is told once.
+    #[test]
+    fn the_refresh_looks_after_the_install_it_refreshed() {
+        let (versions, own, install) = install_pair("refresh-health");
+        let health = versions.root.parent().unwrap().join(HEALTH_DIR);
+        fs::write(own.join(APP_EXE), program(3)).unwrap();
+        fs::remove_file(install.join(APP_EXE)).unwrap();
+        let info = installed(&install);
+        let run = |signed: bool| {
+            let mut said = Vec::new();
+            let done = refresh_at(&own, &install, &info, &health, &|_| signed, &mut |_| true, &mut |event| said.push(event));
+            (done, said)
+        };
+        // Unsigned: nothing can be copied, the missing starter is told once.
+        let (done, said) = run(false);
+        assert_eq!((done.told, said), (Some("stub_missing"), vec!["stub_missing"]));
+        assert!(done.replaced.is_empty() && !done.registered, "no uninstaller in the install yet");
+        assert_eq!(run(false).1, Vec::<&str>::new());
+        // Signed: the refresh puts the starter back, so the check finds it whole.
+        let (done, said) = run(true);
+        assert!(done.replaced.contains(&APP_EXE) && done.registered && done.told.is_none() && said.is_empty(), "{done:?}");
+        assert_eq!(fs::read(install.join(APP_EXE)).unwrap(), program(3));
+        assert!(fs::read_to_string(health.join(HEALTH_LOG)).unwrap().contains("\"refreshed\""));
+        let _ = fs::remove_dir_all(versions.root.parent().unwrap());
     }
 }
