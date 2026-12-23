@@ -18,163 +18,130 @@
 #   later  kept on purpose (say for what)
 #   ?      nobody has looked yet; the check fails while one is left
 
-sandbox/network_view.rs::Binding | ?
-sandbox/network_view.rs::Conflict | ?
-sandbox/network_view.rs::LOOPBACK | ?
-sandbox/network_view.rs::Probe | ?
-sandbox/network_view.rs::Stack | ?
-sandbox/network_view.rs::apply_offer | ?
-sandbox/network_view.rs::bound | ?
-sandbox/network_view.rs::explain | ?
-sandbox/network_view.rs::members | ?
-sandbox/network_view.rs::port_conflicts | ?
-sandbox/network_view.rs::port_number | ?
-sandbox/network_view.rs::published | ?
-sandbox/network_view.rs::recheck | ?
-sandbox/network_view.rs::service_networks | ?
-sandbox/network_view.rs::services | ?
-sandbox/network_view.rs::targets | ?
-sandbox/operations.rs::Delete | ?
-sandbox/operations.rs::MAX_LINE | ?
-sandbox/operations.rs::MAX_PROGRESS_LINES | ?
-sandbox/operations.rs::refresh | ?
-sandbox/operations.rs::report | ?
-sandbox/overview.rs::Inputs | ?
-sandbox/overview.rs::SIZE_TTL_MS | ?
-sandbox/overview.rs::VmFigures | ?
-sandbox/overview.rs::WARN_BYTES | ?
-sandbox/overview.rs::get | ?
-sandbox/overview.rs::sandbox_overview | ?
-sandbox/overview.rs::with_figures | ?
-sandbox/panel.rs::SERVED | ?
-sandbox/panel.rs::SERVED_ELSEWHERE | ?
-sandbox/panel.rs::UNSERVED | ?
-sandbox/panel.rs::connect | ?
-sandbox/panel.rs::empty | ?
-sandbox/panel.rs::params | ?
-sandbox/panel.rs::set | ?
-sandbox/paths.rs::leftover_dir | ?
-sandbox/programs.rs::letters | ?
-sandbox/programs.rs::look_up_in_box | ?
-sandbox/programs.rs::memory_mb | ?
-sandbox/programs.rs::tree_sockets | ?
-sandbox/project_lifecycle.rs::Kind | ?
-sandbox/project_lifecycle.rs::Lifecycle | ?
-sandbox/project_lifecycle.rs::Report | ?
-sandbox/project_lifecycle.rs::Store | ?
-sandbox/project_lifecycle.rs::Switch | ?
-sandbox/project_lifecycle.rs::Thing | ?
-sandbox/project_lifecycle.rs::clear | ?
-sandbox/project_lifecycle.rs::disposable | ?
-sandbox/project_lifecycle.rs::down | ?
-sandbox/project_lifecycle.rs::engine_removal | ?
-sandbox/project_lifecycle.rs::file | ?
-sandbox/project_lifecycle.rs::inside | ?
-sandbox/project_lifecycle.rs::migrate | ?
-sandbox/project_lifecycle.rs::prune | ?
-sandbox/project_lifecycle.rs::remove | ?
-sandbox/project_lifecycle.rs::rollback | ?
-sandbox/project_lifecycle.rs::separate | ?
-sandbox/project_lifecycle.rs::to_json | ?
-sandbox/project_lifecycle.rs::word | ?
-sandbox/project_services.rs::Kube | ?
-sandbox/project_services.rs::Pull | ?
-sandbox/project_services.rs::set_clusters_budget | ?
-sandbox/registry.rs::ENV | ?
-sandbox/registry.rs::FILE | ?
-sandbox/registry.rs::Offline | ?
-sandbox/registry.rs::Refresh | ?
-sandbox/registry.rs::connect | ?
-sandbox/registry.rs::linux_env | ?
-sandbox/registry.rs::revoke | ?
-sandbox/relay.rs::count | ?
-sandbox/resource_control.rs::capacity | ?
-sandbox/resource_control.rs::connect_sources | ?
-sandbox/resource_control.rs::set_vm_memory | ?
-sandbox/resources.rs::Inventory | ?
-sandbox/resources.rs::PROJECTS | ?
-sandbox/resources.rs::Row | ?
-sandbox/resources.rs::check | ?
-sandbox/resources.rs::forget | ?
-sandbox/resources.rs::of | ?
-sandbox/resources.rs::project_lock | ?
-sandbox/resources.rs::reconcile | ?
-sandbox/resources.rs::remove | ?
-sandbox/rows.rs::CLUSTER_STOP | ?
-sandbox/rows.rs::VM_STOPPED | ?
-sandbox/rows.rs::rows | ?
-sandbox/rows.rs::stop_container | ?
-sandbox/rows.rs::stop_job | ?
-sandbox/rules.rs::Traced | ?
-sandbox/rules.rs::can_trace | ?
-sandbox/rules.rs::traced | ?
-sandbox/runtimes.rs::SH_LICENSE | ?
-sandbox/runtimes.rs::SH_SOURCE | ?
-sandbox/runtimes.rs::unzip | ?
-sandbox/services.rs::Action | ?
-sandbox/services.rs::Change | ?
-sandbox/services.rs::Compose | ?
-sandbox/services.rs::Failure | ?
-sandbox/services.rs::LOG_CHARS | ?
-sandbox/services.rs::LOG_LINES | ?
-sandbox/services.rs::POLL_SECONDS | ?
-sandbox/services.rs::Previous | ?
-sandbox/services.rs::Rollout | ?
-sandbox/services.rs::STEP_SECONDS | ?
-sandbox/services.rs::ServiceState | ?
-sandbox/services.rs::Target | ?
-sandbox/services.rs::act | ?
-sandbox/services.rs::apply | ?
-sandbox/services.rs::begin | ?
-sandbox/services.rs::changes | ?
-sandbox/services.rs::changes_dir | ?
-sandbox/services.rs::failure | ?
-sandbox/services.rs::finish | ?
-sandbox/services.rs::first_line | ?
-sandbox/services.rs::has_probe | ?
-sandbox/services.rs::list | ?
-sandbox/services.rs::logs | ?
-sandbox/services.rs::named_volumes | ?
-sandbox/services.rs::need | ?
-sandbox/services.rs::open_change | ?
-sandbox/services.rs::order | ?
-sandbox/services.rs::read_all | ?
-sandbox/services.rs::reconcile | ?
-sandbox/services.rs::rollback | ?
-sandbox/services.rs::row | ?
-sandbox/services.rs::rows | ?
-sandbox/services.rs::run | ?
-sandbox/services.rs::settle | ?
-sandbox/services.rs::st | ?
-sandbox/services.rs::up | ?
-sandbox/services.rs::wait_ready | ?
-sandbox/stats_tool.rs::figures | ?
-sandbox/storage.rs::Agent | ?
-sandbox/storage.rs::FILE | ?
-sandbox/storage.rs::Measured | ?
-sandbox/storage.rs::Remote | ?
-sandbox/storage.rs::VERSION | ?
-sandbox/storage.rs::fields | ?
-sandbox/storage.rs::forget | ?
-sandbox/storage.rs::last | ?
-sandbox/storage.rs::load | ?
-sandbox/storage.rs::mb | ?
-sandbox/storage.rs::measure | ?
-sandbox/storage.rs::record | ?
-sandbox/storage.rs::store_path | ?
-sandbox/storage.rs::to_json | ?
-sandbox/storage.rs::unique_bytes | ?
-sandbox/storage.rs::write | ?
-sandbox/teardown.rs::Cancel | ?
-sandbox/tools.rs::planned_tools | ?
-sandbox/tools.rs::skips_card | ?
-sandbox/volumes.rs::Agent | ?
-sandbox/volumes.rs::Bulk | ?
-sandbox/volumes.rs::Prune | ?
-sandbox/volumes.rs::Uninstall | ?
-sandbox/volumes.rs::adopt | ?
-sandbox/volumes.rs::in_memory | ?
-sandbox/volumes.rs::link | ?
-sandbox/volumes.rs::prunable | ?
-sandbox/volumes.rs::record_bind | ?
-sandbox/volumes.rs::record_size | ?
+sandbox/network_view.rs | later: the "why can't my frontend reach its API" view (DNS names, loopback URLs, explain, a free-port offer) never got a tool or a tab page; port conflicts before an apply are named by compose_preview.rs (ports_taken), without a free-port offer
+sandbox/operations.rs::Delete | old: only project_lifecycle.rs and tests build a Delete job; removals run as row actions (panel.rs row_action) and through cleanup.rs / vm/stacks.rs clear
+sandbox/operations.rs::MAX_LINE | later: belongs to report (job progress lines), which nothing calls yet
+sandbox/operations.rs::MAX_PROGRESS_LINES | later: belongs to report (job progress lines), which nothing calls yet
+sandbox/operations.rs::refresh | later: a manual "look again" for one uncertain job; Operations::open already reconciles every unfinished job at start, and the tab has no such button
+sandbox/operations.rs::report | later: text progress lines for a live job; the tab shows the job's progress fraction instead (ActivityPane.tsx)
+sandbox/overview.rs::Inputs | old: the tab's sandbox_overview is answered by overview::overview + add_native_apps (panel.rs builtin), the rows by sandbox_rows
+sandbox/overview.rs::SIZE_TTL_MS | old: part of the unused sandbox_overview builder; overview::overview + sandbox_rows answer the tab
+sandbox/overview.rs::VmFigures | old: part of the unused sandbox_overview builder; overview::overview + sandbox_rows answer the tab
+sandbox/overview.rs::WARN_BYTES | old: part of the unused sandbox_overview builder; the size warning is paths::SIZE_WARN_BYTES
+sandbox/overview.rs::get | old: Sizes::get, read only by the unused sandbox_overview builder
+sandbox/overview.rs::sandbox_overview | old: only tests call it (inventory.rs test); panel.rs builtin answers the tab with overview::overview + add_native_apps
+sandbox/overview.rs::with_figures | old: part of the unused sandbox_overview builder; row figures come with sandbox_rows
+sandbox/panel.rs::SERVED | test: only the panel's catalog-coverage test reads it (the tab calls nothing that is unserved)
+sandbox/panel.rs::SERVED_ELSEWHERE | test: only the panel's catalog-coverage test reads it
+sandbox/panel.rs::UNSERVED | test: only the panel's catalog-coverage test reads it; none of its 7 names is called by the tab (views/, components/, navigation/)
+sandbox/panel.rs::connect | old: every family starts on builtin() (CONNECTED) and no owner swaps its handler
+sandbox/panel.rs::empty | test: an all-unconnected Services for tests; production starts on builtin()
+sandbox/panel.rs::params | test: only the contract tests compare PanelMethod.params with api_contract.json
+sandbox/panel.rs::set | old: Services::set, reached only through connect, which nobody calls
+sandbox/paths.rs::leftover_dir | old: paths::list marks such rows "leftover" and handles them there (paths.rs:644); clear and prune use sandbox_dir_in_place (os: Windows layout only)
+sandbox/programs.rs::letters | test: Program::letters, only tests read a program's drive letters
+sandbox/programs.rs::look_up_in_box | later: for a Linux-box sandbox's launch; choosing a Linux box OS is not in this version (vm::Later::BoxOs)
+sandbox/programs.rs::memory_mb | test: #[cfg(test)] read-back of a job object's memory cap
+sandbox/programs.rs::tree_sockets | old: the socket guard is watchdog.rs over_socket_cap / socket_stops with programs::SOCKET_CAP
+sandbox/project_lifecycle.rs | old: clear, down and prune are done by vm/stacks.rs clear and stack_down (volumes kept, never -v), cleanup.rs clear and mod.rs prune_now_and_then (through clear); engine removal by vm/uninstall.rs with volumes.rs forget
+sandbox/project_services.rs::Kube | old: Kubernetes files are applied by vm/kube_play.rs sandbox_kube_apply (tools.rs sandbox_kube_apply), not through submit
+sandbox/project_services.rs::Pull | test: only tests submit a Pull; images are pulled inside the up job (vm::stacks::Images::pull) and by sandbox_run with image
+sandbox/project_services.rs::set_clusters_budget | lost: the clusters budget in Sandbox settings never reaches the cluster jobs (already a step: "Sandbox settings take effect")
+sandbox/registry.rs::ENV | old: the VM's registries file is written by its provision script (vm/names.rs REGISTRIES_CONF)
+sandbox/registry.rs::FILE | old: the VM's registries file is written by its provision script (vm/names.rs REGISTRIES_CONF)
+sandbox/registry.rs::Offline | test: Policy::Offline, only tests set it; production uses Policy::IfMissing
+sandbox/registry.rs::Refresh | test: Policy::Refresh, only tests set it; production uses Policy::IfMissing
+sandbox/registry.rs::connect | old: the Images page's sandbox_registry_connect signs in per registry (registry.rs sign-in next to it), not per repository
+sandbox/registry.rs::linux_env | old: the VM's registries file is written by its provision script (vm/names.rs REGISTRIES_CONF)
+sandbox/registry.rs::revoke | old: sandbox_registry_revoke signs out per registry (registry.rs sign-out next to it), not per repository
+sandbox/relay.rs::count | test: only the relay tests count a chat's forwards
+sandbox/resource_control.rs::capacity | old: the Limits dialog reads its budgets from overview::overview (resource_control::budgets, held_by_os)
+sandbox/resource_control.rs::connect_sources | test: overrides DEFAULT_SOURCES for tests; production uses the defaults
+sandbox/resource_control.rs::set_vm_memory | lost: the containers and clusters budgets are never held under the Linux VM's real memory (vm_mb stays unknown, within_vm never clamps), so the Limits dialog can promise more memory than the VM has; nothing ever fed it (the guest look in vm/pod_stats.rs was meant to)
+sandbox/resources.rs::Inventory | old: the tab's rows and owners come from sandbox/inventory.rs; image cleanup reads resources::Index through storage.rs retain_reason
+sandbox/resources.rs::PROJECTS | old: belongs to project_lock and remove; removals run as row actions (panel.rs row_action) and Operations jobs
+sandbox/resources.rs::Row | old: the tab's rows come from sandbox/inventory.rs and rows.rs rows_with
+sandbox/resources.rs::check | old: removals are checked against the chat's own inventory rows (panel.rs row_action, stop_target)
+sandbox/resources.rs::forget | old: Index::forget, reached only from the unused resources::remove
+sandbox/resources.rs::of | old: Row::of, reached only from the unused reconcile
+sandbox/resources.rs::project_lock | old: one job per resource at a time is Operations' rule (operations.rs)
+sandbox/resources.rs::reconcile | old: sandbox/inventory.rs lists the engine for the tab; Index records are made by builds and stacks
+sandbox/resources.rs::remove | old: removals run as row actions (panel.rs row_action) and Operations jobs
+sandbox/rows.rs::CLUSTER_STOP | old: belongs to stop_job; the tab's stop goes through panel.rs row_action
+sandbox/rows.rs::VM_STOPPED | old: belongs to stop_container; the tab's stop goes through panel.rs row_action
+sandbox/rows.rs::rows | old: rows_with answers sandbox_rows (with this PC's own sandboxes and apps)
+sandbox/rows.rs::stop_container | old: panel.rs sandbox_stop_container picks the row with stop_target and stops it through row_action("sandbox_action")
+sandbox/rows.rs::stop_job | old: panel.rs sandbox_stop_container stops through row_action("sandbox_action")
+sandbox/rules.rs::Traced | old: the run path turns tracing on itself (mod.rs: trace + rules::DENIALS_ENV, walls/denials.rs report_in and add_to_answer)
+sandbox/rules.rs::can_trace | old: the run path decides tracing itself (mod.rs, walls/denials.rs add_to_answer(fields, None) where walls can't tell)
+sandbox/rules.rs::traced | old: the run path sets trace and the report file itself (mod.rs, walls/denials.rs report_in)
+sandbox/runtimes.rs::SH_LICENSE | later: for the app's third-party notices (busybox-w32's GPL-2.0 licence); nothing reads it yet
+sandbox/runtimes.rs::SH_SOURCE | later: for the app's third-party notices (the source of this busybox-w32 build); nothing reads it yet
+sandbox/runtimes.rs::unzip | old: runtime installs unpack with unzip_into (runtimes.rs)
+sandbox/services.rs::Action | old: service changes go through project_services.rs submit with its Verb (Up, Stop, Build, Update, Restart)
+sandbox/services.rs::Change | later: the change record for an asked-for rollback; a failed update or build falls back to the last good image on its own (project_services.rs last_good), and the panel answers "rollback" with unsupported
+sandbox/services.rs::Compose | old: compose calls run as Operations jobs from project_services.rs and vm/stacks.rs Runner
+sandbox/services.rs::Failure | old: a failed service is the job's failure in project_services.rs / vm/stacks.rs
+sandbox/services.rs::LOG_CHARS | old: belongs to the unused rollout; sandbox_stack_logs reads logs (vm/stacks.rs)
+sandbox/services.rs::LOG_LINES | old: belongs to the unused rollout; sandbox_stack_logs reads logs (vm/stacks.rs)
+sandbox/services.rs::POLL_SECONDS | old: belongs to the unused wait_ready; compose up honours depends_on conditions itself
+sandbox/services.rs::Previous | later: the previous image and spec for an asked-for rollback; failures fall back on their own (project_services.rs last_good)
+sandbox/services.rs::Rollout | old: a change's outcome is its Operations job (project_services.rs submit)
+sandbox/services.rs::STEP_SECONDS | old: belongs to the unused rollout; job timeouts are project_services.rs JOB_TIMEOUT
+sandbox/services.rs::ServiceState | old: service states come from the inventory rows (vm/stacks.rs ps rows)
+sandbox/services.rs::Target | old: the compose project a change runs in is built by project_services.rs / vm/stacks.rs
+sandbox/services.rs::act | old: one-service start, stop, restart, rebuild and update are project_services.rs submit verbs (--no-deps)
+sandbox/services.rs::apply | old: a stack's start is vm/stacks.rs stack_up (compose up -d, dependency order by compose)
+sandbox/services.rs::begin | later: records a change for an asked-for rollback; failures fall back on their own (project_services.rs last_good)
+sandbox/services.rs::changes | later: lists recorded changes for an asked-for rollback, which nothing offers yet
+sandbox/services.rs::changes_dir | later: where rollback change records live; nothing writes them yet
+sandbox/services.rs::failure | old: a failed service is the job's failure in project_services.rs / vm/stacks.rs
+sandbox/services.rs::finish | later: closes a change record for an asked-for rollback, which nothing offers yet
+sandbox/services.rs::first_line | old: belongs to the unused rollout
+sandbox/services.rs::has_probe | old: belongs to the unused wait_ready; compose up honours healthcheck conditions itself
+sandbox/services.rs::list | test: Revision listing is only read by tests; the panel's sandbox_revisions is UNSERVED and the tab never calls it
+sandbox/services.rs::logs | old: belongs to the unused rollout; sandbox_stack_logs reads logs (vm/stacks.rs)
+sandbox/services.rs::named_volumes | old: named volumes are kept by vm/stacks.rs (never -v) and volumes.rs
+sandbox/services.rs::need | old: belongs to the unused wait_ready; compose up honours depends_on conditions itself
+sandbox/services.rs::open_change | later: reads a change record for an asked-for rollback, which nothing offers yet
+sandbox/services.rs::order | old: compose up orders services by depends_on itself (vm/stacks.rs stack_up)
+sandbox/services.rs::read_all | test: reached only from list, which only tests read
+sandbox/services.rs::reconcile | old: an interrupted job is reconciled by Operations::open (operations.rs) before a retry
+sandbox/services.rs::rollback | later: an asked-for rollback to the previous image; a failed update or build falls back on its own (project_services.rs last_good) and the panel answers "rollback" with unsupported
+sandbox/services.rs::row | old: belongs to the unused rollout; service rows come from the inventory
+sandbox/services.rs::rows | old: belongs to the unused rollout; service rows come from the inventory
+sandbox/services.rs::run | old: compose calls run as Operations jobs (project_services.rs, vm/stacks.rs Runner)
+sandbox/services.rs::settle | later: clears a recorded change for an asked-for rollback, which nothing offers yet
+sandbox/services.rs::st | old: belongs to the unused rollout
+sandbox/services.rs::up | old: compose up runs from project_services.rs submit and vm/stacks.rs stack_up
+sandbox/services.rs::wait_ready | old: compose up honours depends_on and healthcheck conditions itself (vm/stacks.rs stack_up)
+sandbox/stats_tool.rs::figures | old: the sandbox_stats tool answers with stats_tool::sandbox_stats (tools.rs)
+sandbox/storage.rs::Agent | test: storage::Actor::Agent, only the panel's test passes it (to be refused)
+sandbox/storage.rs::FILE | later: the lock for the per-chat image sizes file, which nothing measures yet
+sandbox/storage.rs::Measured | later: per-chat image sizes for sandbox_open and status; the tab shows a per-PC images total instead (overview.rs images_mb)
+sandbox/storage.rs::Remote | later: storage::Actor::Remote, so a cleanup from off this PC is refused; no remote caller reaches apply_cleanup yet
+sandbox/storage.rs::VERSION | later: the per-chat image sizes file's version; nothing measures yet
+sandbox/storage.rs::fields | later: per-chat images_mb for sandbox_open and status (its size warning counts only the work folder today)
+sandbox/storage.rs::forget | later: forgets a chat's image sizes; nothing measures yet
+sandbox/storage.rs::last | later: reads a chat's image sizes; nothing measures yet
+sandbox/storage.rs::load | later: reads the image sizes file; nothing measures yet
+sandbox/storage.rs::mb | later: belongs to fields, which nothing calls yet
+sandbox/storage.rs::measure | later: per-chat image sizes; nothing measures yet
+sandbox/storage.rs::record | later: saves a chat's image sizes; nothing measures yet
+sandbox/storage.rs::store_path | later: the per-chat image sizes file; nothing measures yet
+sandbox/storage.rs::to_json | old: the panel builds the tab's cleanup answers itself (panel.rs sandbox_storage_preview / sandbox_storage_apply)
+sandbox/storage.rs::unique_bytes | later: belongs to the per-chat image sizes, which nothing measures yet
+sandbox/storage.rs::write | later: writes the image sizes file; nothing measures yet
+sandbox/teardown.rs::Cancel | old: a cancelled turn closes its terminals through terminals::manager close_for_turn_end (agent/turn/state.rs)
+sandbox/tools.rs::planned_tools | test: kept empty because mcp/catalog.rs's tests still name it
+sandbox/tools.rs::skips_card | test: only the probe route (mod.rs probe_async "skips_card") calls it; the agent tools skip the card in ask_to_run
+sandbox/volumes.rs::Agent | test: volumes::Actor::Agent, only tests pass it (to be refused)
+sandbox/volumes.rs::Bulk | test: volumes::Actor::Bulk, only tests pass it (to be refused)
+sandbox/volumes.rs::Prune | test: volumes::Actor::Prune, only tests pass it (to be refused)
+sandbox/volumes.rs::Uninstall | test: volumes::Actor::Uninstall, only tests pass it (to be refused)
+sandbox/volumes.rs::adopt | old: the Volumes page adopts through adopt_listed, with the engine read under the index lock (panel.rs)
+sandbox/volumes.rs::in_memory | test: an index with no file, for tests
+sandbox/volumes.rs::link | later: why a volume is kept (a restored copy or a rollback); the Volumes page doesn't show it yet
+sandbox/volumes.rs::prunable | old: automatic pruning goes through clear (mod.rs prune_now_and_then), which keeps every named volume
+sandbox/volumes.rs::record_bind | later: lists bind-mounted sandbox folders a clear deletes; nothing records them, so a clear's deleted_bind_mounts is always empty
+sandbox/volumes.rs::record_size | lost: every volume shows 0 MB on the Volumes page and a backup's space check counts it as 0 bytes, because no measured size is ever saved (panel.rs volume_info size_mb, backup::preflight)
