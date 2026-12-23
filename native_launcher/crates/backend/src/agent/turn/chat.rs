@@ -562,7 +562,7 @@ async fn turn_body(
                         let mut row = live.after_tool(rec);
                         row["run_id"] = json!(run_id);
                         let _ = chats.upsert_run_message(who.clone(), conv_id.to_string(), run_id.to_string(), row, now(), None).await;
-                        tools.file_edit(&rec.name, &rec.arguments, &rec.result)
+                        tools.file_edit(&rec.name, &rec.arguments, &rec.result).await
                     }
                     ("text_delta", _) => {
                         live.text(&event.text);
@@ -724,17 +724,90 @@ pub struct McpTools {
     /// The turn's own mode: Plan and Ask refuse every call that is not a read ([`Tools::blocked`]).
     mode: String,
     catalog: super::toolsets::Catalog,
+    api: Arc<Api>,
+    edits: FileEdits,
+}
+
+/// A write call's file edit, by the call (its tool and arguments): the file's text read
+/// before the call ran, then the edit once worked out, which the saved block and the push
+/// both show.
+#[derive(Default)]
+pub struct FileEdits(std::sync::Mutex<std::collections::HashMap<String, Edit>>);
+
+enum Edit {
+    Before(Option<String>),
+    Done(Option<Value>),
+}
+
+/// Calls nobody asked about twice (the push is skipped when the window is gone) go once
+/// the map holds this many.
+const MAX_EDITS: usize = 64;
+
+impl FileEdits {
+    fn held(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, Edit>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn keep(&self, key: String, edit: Edit) {
+        let mut held = self.held();
+        if held.len() >= MAX_EDITS {
+            held.clear();
+        }
+        held.insert(key, edit);
+    }
+
+    /// Before a call runs: what its file holds now, for a write tool.
+    pub async fn before(&self, api: &Arc<Api>, name: &str, arguments: &Value) {
+        let (tool, args) = effective_call(name, arguments);
+        if crate::verse_editor::agent_sync::is_write_tool(&tool) {
+            let before = crate::verse_editor::agent_sync::before_write(api, &tool, &args).await;
+            self.keep(edit_key(&tool, &args), Edit::Before(before));
+        }
+    }
+
+    /// After it ran: its file edit, worked out once; None for a failed call or one that is
+    /// no write.
+    pub async fn after(&self, api: &Arc<Api>, name: &str, arguments: &Value, result: &Value) -> Option<Value> {
+        let (tool, args) = effective_call(name, arguments);
+        if result["ok"] != true || !crate::verse_editor::agent_sync::is_write_tool(&tool) {
+            return None;
+        }
+        let key = edit_key(&tool, &args);
+        let held = self.held().remove(&key);
+        let before = match held {
+            Some(Edit::Done(edit)) => return edit,
+            Some(Edit::Before(before)) => before,
+            None => None,
+        };
+        let edit = crate::verse_editor::agent_sync::file_edit_for_call(api, &tool, &args, result, before).await;
+        self.keep(key, Edit::Done(edit.clone()));
+        edit
+    }
+}
+
+/// The tool a call runs and its arguments, `ducky_call_tool` judged by the tool it wraps.
+fn effective_call(name: &str, arguments: &Value) -> (String, Value) {
+    let args = match (name, arguments.get("arguments")) {
+        ("ducky_call_tool", Some(nested @ Value::Object(_))) => nested.clone(),
+        _ if arguments.is_object() => arguments.clone(),
+        _ => json!({}),
+    };
+    (super::guard::effective_name(name, arguments), args)
+}
+
+fn edit_key(tool: &str, args: &Value) -> String {
+    format!("{tool}\n{args}")
 }
 
 impl McpTools {
     /// The session and its tool list; None when the tool server can't be reached.
     pub async fn open(api: Arc<Api>, conv_id: &str, run_id: &str, mode: &str) -> Option<(McpTools, Vec<Value>)> {
         let identity = json!({"conv_id": conv_id, "run_id": run_id, "coding_agent": "ducky"});
-        let session = crate::mcp::server::Session::open(identity, None, Some(api)).await.ok()?;
+        let session = crate::mcp::server::Session::open(identity, None, Some(Arc::clone(&api))).await.ok()?;
         let list = session.handle(json!({"jsonrpc": "2.0", "id": 0, "method": "tools/list", "params": {}})).await?;
         let defs = list["result"]["tools"].as_array().cloned().unwrap_or_default();
         let catalog = defs.iter().filter_map(|d| Some((d["name"].as_str()?.to_string(), d.clone()))).collect();
-        Some((McpTools { session, mode: mode.to_string(), catalog }, defs))
+        Some((McpTools { session, mode: mode.to_string(), catalog, api, edits: FileEdits::default() }, defs))
     }
 }
 
@@ -765,6 +838,8 @@ pub fn mcp_result(answer: &Value, duration_ms: i64) -> ToolResult {
 impl Tools for McpTools {
     fn execute<'a>(&'a self, name: &'a str, arguments: &'a Value, _cancel: Cancel) -> BoxFuture<'a, ToolResult> {
         Box::pin(async move {
+            // Before the clock starts: the read is the row's, not the tool's.
+            self.edits.before(&self.api, name, arguments).await;
             let started = Instant::now();
             let call = json!({"jsonrpc": "2.0", "id": crate::api::uuid4(), "method": "tools/call", "params": {"name": name, "arguments": arguments}});
             let answer = self.session.handle(call).await.unwrap_or_default();
@@ -774,6 +849,10 @@ impl Tools for McpTools {
 
     fn blocked(&self, name: &str, arguments: &Value) -> String {
         turn_block_reason(&self.mode, &self.catalog, name, arguments)
+    }
+
+    fn file_edit<'a>(&'a self, name: &'a str, arguments: &'a Value, result: &'a Value) -> BoxFuture<'a, Option<Value>> {
+        Box::pin(self.edits.after(&self.api, name, arguments, result))
     }
 
     /// The server's `initialize` instructions, the prompt's MCP block.
@@ -1198,6 +1277,63 @@ mod tests {
         let fields = Map::from_iter([("uefn_project_root".to_string(), json!(root.to_string_lossy()))]);
         api.repos.settings().await.unwrap().save_fields(fields, Map::new(), None).await.unwrap();
         root
+    }
+
+    /// A tool host that writes its file for real, its file edits kept as [`McpTools`] keeps them.
+    struct Writing {
+        api: Arc<Api>,
+        file: std::path::PathBuf,
+        edits: FileEdits,
+    }
+    impl Tools for Writing {
+        fn execute<'a>(&'a self, name: &'a str, arguments: &'a Value, _cancel: Cancel) -> BoxFuture<'a, ToolResult> {
+            Box::pin(async move {
+                self.edits.before(&self.api, name, arguments).await;
+                if name == "workspace_write_file" {
+                    std::fs::write(&self.file, arguments["content"].as_str().unwrap_or_default()).unwrap();
+                }
+                ToolResult { ok: true, data: "done".into(), ..ToolResult::default() }
+            })
+        }
+
+        fn file_edit<'a>(&'a self, name: &'a str, arguments: &'a Value, result: &'a Value) -> BoxFuture<'a, Option<Value>> {
+            Box::pin(self.edits.after(&self.api, name, arguments, result))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_write_shows_its_before_and_after_and_a_read_shows_none() {
+        let (api, dir) = chat_api("c-edit").await;
+        let root = with_island(&api, &dir).await;
+        std::fs::write(root.join("Isle.uefnproject"), "{}").unwrap();
+        let file = root.join("Content").join("a.verse");
+        std::fs::write(&file, "1\n2\n").unwrap();
+        let calls = json!([{"kind": "tool_calls", "tool_calls": [
+            {"id": "w", "name": "workspace_write_file", "arguments": {"relative_path": "Content/a.verse", "content": "1\nthree\n"}},
+            {"id": "r", "name": "workspace_read_file", "arguments": {"relative_path": "Content/a.verse"}},
+        ]}]);
+        let tools = Writing { api: Arc::clone(&api), file: file.clone(), edits: FileEdits::default() };
+        let pushes = pushes_of(&api, "c-edit", json!([calls, [{"kind": "done", "text": "ok"}]]), &tools, false).await;
+        let done = of_type(&pushes, "tool_done");
+        let pushed = |id: &str| done.iter().find(|p| p["tool"]["id"] == id).map(|p| p["tool"].clone()).unwrap();
+        let edit = pushed("w")["fileEdit"].clone();
+        assert_eq!((edit["before"].as_str(), edit["after"].as_str()), (Some("1\n2\n"), Some("1\nthree\n")), "{pushes:?}");
+        assert_eq!((edit["linesAdded"].as_i64(), edit["linesRemoved"].as_i64()), (Some(1), Some(1)));
+        assert!(pushed("r").get("fileEdit").is_none());
+        // The saved row has the same edit, worked out once for both.
+        let rows = conv(&api, "c-edit").await["messages"].clone();
+        let saved = rows.as_array().unwrap().iter().flat_map(|m| m["blocks"].as_array().cloned().unwrap_or_default()).find(|b| b["id"] == "w").unwrap();
+        assert_eq!(saved["file_edit"], edit);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_has_no_file_edit() {
+        let (api, dir) = chat_api("c-failed").await;
+        let edits = FileEdits::default();
+        let args = json!({"relative_path": "Content/a.verse", "content": "x\n"});
+        assert_eq!(edits.after(&api, "workspace_write_file", &args, &json!({"ok": false, "data": "refused"})).await, None);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Ticks the chat's step `s1` for real when the model calls `ducky_plan_update_node`.

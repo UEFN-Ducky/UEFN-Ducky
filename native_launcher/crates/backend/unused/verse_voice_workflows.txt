@@ -18,8 +18,7 @@
 #   later  kept on purpose (say for what)
 #   ?      nobody has looked yet; the check fails while one is left
 
-verse_editor/agent_sync.rs::CREATE_TOOLS | lost: only build_file_edit_meta reads it (see that line)
-verse_editor/agent_sync.rs::build_file_edit_meta | lost: in a chat run by Ducky's own agent (an API key model), a tool row that wrote a file shows no before/after diff and no +/- line counts; the old app built it per call (backend/agent/runner.py, frontend/ui_web/agent_turns/run.py, chat_rows.py), the Rust turn asks Tools::file_edit and McpTools never answers it
+verse_editor/agent_sync.rs::build_file_edit_meta | test: only the parity probe and file_edit_meta_for_stream; Ducky's own agent's rows get theirs from file_edit_for_call (agent/turn/chat.rs FileEdits)
 verse_editor/agent_sync.rs::clear | test: only the parity probe's "clear" empties the cache
 verse_editor/agent_sync.rs::clear_state | test: only the parity probe's "clear" and "clear_state"
 verse_editor/agent_sync.rs::file_edit_meta_for_stream | host: coding agents' rows get their file edit from Python's own copy, backend/plugin_api.py file_edit_meta_for_stream (called by the agent plugins' adapters, e.g. claude_code_adapter.py, codex_adapter.py)

@@ -443,6 +443,38 @@ async fn parse_write_content(api: &Arc<Api>, args: &Value, result: &Value) -> (S
 /// `build_file_edit_meta`: a write tool's file edit for its row (`path`, `before`,
 /// `after`, `linesAdded`, `linesRemoved`, `kind`); null for any other tool.
 pub async fn build_file_edit_meta(api: &Arc<Api>, tool: &str, args: &Value, result: &Value) -> Value {
+    file_edit_meta(api, tool, args, result, None).await
+}
+
+/// The text of the file a write call names, read before the call runs: "" when the file
+/// is not there yet, None for any other tool or a file that can't be read. Ducky's own
+/// write results don't carry the old text, and once the write shows in the editor the
+/// cache holds the new one, so a row's before comes from here.
+pub async fn before_write(api: &Arc<Api>, tool: &str, args: &Value) -> Option<String> {
+    if !is_write_tool(tool) {
+        return None;
+    }
+    let path = coerce_project_path(api, &named_path(args)).await;
+    if path.is_empty() {
+        return None;
+    }
+    let full = project_files::resolve_file_path(api, path.clone()).await.ok()?;
+    if !tokio::fs::try_exists(&full).await.unwrap_or(false) {
+        return Some(String::new());
+    }
+    let mut fields = Fields::new();
+    fields.insert("relative_path".into(), path.into());
+    let read = project_files::read_project_file(Arc::clone(api), fields).await.ok()?;
+    read["content"].as_str().map(str::to_string)
+}
+
+/// A finished call's file edit for its row, `before` (from [`before_write`]) winning over
+/// the cache and the history; None for a call that wrote no file.
+pub async fn file_edit_for_call(api: &Arc<Api>, tool: &str, args: &Value, result: &Value, before: Option<String>) -> Option<Value> {
+    Some(file_edit_meta(api, tool, args, result, before).await).filter(truthy)
+}
+
+async fn file_edit_meta(api: &Arc<Api>, tool: &str, args: &Value, result: &Value, known_before: Option<String>) -> Value {
     let tool = normalize_workspace_tool_name(tool);
     if !WRITE_TOOLS.contains(&tool.as_str()) {
         return Value::Null;
@@ -466,18 +498,25 @@ pub async fn build_file_edit_meta(api: &Arc<Api>, tool: &str, args: &Value, resu
             new_content = read;
         }
     }
-    let mut before = first_text(&data, &["before_content"]);
-    if before.is_empty() {
-        before = hint.unwrap_or_default();
-    }
-    if before.is_empty() {
-        if let Some(cached) = cached_before {
-            before = cached;
+    let before = match known_before {
+        // Read before the call ran: "" is a file the call created.
+        Some(before) => before,
+        None => {
+            let mut before = first_text(&data, &["before_content"]);
+            if before.is_empty() {
+                before = hint.unwrap_or_default();
+            }
+            if before.is_empty() {
+                if let Some(cached) = cached_before {
+                    before = cached;
+                }
+            }
+            if before.is_empty() {
+                before = before_from_history(api, &path).await;
+            }
+            before
         }
-    }
-    if before.is_empty() {
-        before = before_from_history(api, &path).await;
-    }
+    };
     let (mut added, mut removed) = (int(&data["lines_added"]), int(&data["lines_removed"]));
     if added == 0 && removed == 0 && before != new_content {
         let (old_lines, new_lines) = (splitlines(&before, false), splitlines(&new_content, false));
@@ -683,5 +722,45 @@ mod tests {
         // One file over the limit stays: the newest is always kept.
         cache.set("huge", &"x".repeat(MAX_CHARS + 1));
         assert!(cache.get("huge").is_some() && cache.get("big2").is_none());
+    }
+
+    fn scratch_api() -> (Arc<Api>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ducky-file-edit-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        (Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new()), dir)
+    }
+
+    #[tokio::test]
+    async fn a_write_with_its_text_from_before_gives_both_texts_and_the_counts() {
+        let (api, dir) = scratch_api();
+        let path = format!("Content/edit-{}.verse", crate::api::uuid4());
+        // The editor's cache already holds the new text, as it does once the write is shown.
+        seed_cache(&path, "1\nthree\n");
+        let args = json!({"relative_path": path, "content": "1\nthree\n"});
+        let edit = file_edit_for_call(&api, "mcp__uefn__workspace_write_file", &args, &json!({"ok": true, "data": "written"}), Some("1\n2\n".into())).await.unwrap();
+        assert_eq!((edit["before"].as_str(), edit["after"].as_str()), (Some("1\n2\n"), Some("1\nthree\n")));
+        assert_eq!((edit["linesAdded"].as_i64(), edit["linesRemoved"].as_i64(), edit["kind"].as_str()), (Some(1), Some(1), Some("write")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_file_that_was_not_there_before_counts_every_line_as_added() {
+        let (api, dir) = scratch_api();
+        let path = format!("Content/new-{}.verse", crate::api::uuid4());
+        seed_cache(&path, "a\nb\n");
+        let args = json!({"path": path, "content": "a\nb\n"});
+        let edit = file_edit_for_call(&api, "Write", &args, &json!({"ok": true, "data": "ok"}), Some(String::new())).await.unwrap();
+        assert_eq!(edit["before"], "");
+        assert_eq!((edit["linesAdded"].as_i64(), edit["linesRemoved"].as_i64(), edit["kind"].as_str()), (Some(2), Some(0), Some("create")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_read_has_no_file_edit_and_no_text_from_before() {
+        let (api, dir) = scratch_api();
+        let args = json!({"relative_path": "Content/a.verse"});
+        assert_eq!(file_edit_for_call(&api, "workspace_read_file", &args, &json!({"ok": true, "data": "text"}), None).await, None);
+        assert_eq!(before_write(&api, "workspace_read_file", &args).await, None);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

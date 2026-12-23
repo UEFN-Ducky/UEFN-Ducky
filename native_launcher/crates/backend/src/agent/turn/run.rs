@@ -174,8 +174,9 @@ pub trait Tools: Send + Sync {
     }
 
     /// The Verse editor's note of a file a call changed (`agent_sync.build_file_edit_meta`).
-    fn file_edit(&self, _name: &str, _arguments: &Value, _result: &Value) -> Option<Value> {
-        None
+    /// Asked twice per finished call, for its saved block and for its push.
+    fn file_edit<'a>(&'a self, _name: &'a str, _arguments: &'a Value, _result: &'a Value) -> BoxFuture<'a, Option<Value>> {
+        Box::pin(async { None })
     }
 
     /// The tokens of what the model reads back (`count_tool_llm_tokens`).
@@ -341,7 +342,7 @@ impl Turn<'_> {
         self.emit(AgentEvent { partial_message, ..AgentEvent::new("error", "Cancelled") }).await;
     }
 
-    fn block_of(&self, rec: &ToolRecord) -> Value {
+    async fn block_of(&self, rec: &ToolRecord) -> Value {
         let display_name = guard::effective_name(&rec.name, &rec.arguments);
         let display_args = match (rec.name.as_str(), rec.arguments.get("arguments")) {
             ("ducky_call_tool", Some(nested @ Value::Object(_))) => nested.clone(),
@@ -358,7 +359,7 @@ impl Turn<'_> {
             block["llm_tokens"] = json!(rec.llm_tokens);
         }
         let args = if display_args.is_object() { display_args } else { json!({}) };
-        if let Some(file_edit) = self.tools.file_edit(&display_name, &args, &rec.result).filter(crate::store::pyjson::truthy) {
+        if let Some(file_edit) = self.tools.file_edit(&display_name, &args, &rec.result).await.filter(crate::store::pyjson::truthy) {
             block["file_edit"] = file_edit;
         }
         block
@@ -368,7 +369,8 @@ impl Turn<'_> {
     async fn finish(&mut self, mut rec: ToolRecord, llm_content: String) {
         rec.llm_tokens = self.tools.count_tokens(&llm_content);
         rec.llm_content = llm_content.clone();
-        self.blocks.push(self.block_of(&rec));
+        let block = self.block_of(&rec).await;
+        self.blocks.push(block);
         self.messages.push(ProviderMessage::tool(&rec.id, llm_content));
         self.emit(AgentEvent { tool: Some(rec), ..AgentEvent::new("tool_end", "") }).await;
     }
@@ -736,6 +738,48 @@ mod tests {
         let (scripted, tools, dir) = script("take_high_res_screenshot");
         assert_eq!(pictures_per_request(&scripted, &scripted, &tools).await, [0, 0, 0]);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Every call works; a write's file edit is the one its tool host works out.
+    struct Writes;
+    impl Tools for Writes {
+        fn execute<'a>(&'a self, _name: &'a str, _arguments: &'a Value, _cancel: Cancel) -> BoxFuture<'a, ToolResult> {
+            Box::pin(async { ToolResult { ok: true, data: "done".into(), ..ToolResult::default() } })
+        }
+
+        fn file_edit<'a>(&'a self, name: &'a str, arguments: &'a Value, _result: &'a Value) -> BoxFuture<'a, Option<Value>> {
+            Box::pin(async move {
+                (name == "workspace_write_file").then(|| json!({"path": arguments["relative_path"], "before": "a\n", "after": "b\n", "linesAdded": 1, "linesRemoved": 1, "kind": "write"}))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_saved_write_block_carries_its_file_edit_and_a_read_none() {
+        let calls = json!([{"kind": "tool_calls", "tool_calls": [
+            {"id": "w", "name": "workspace_write_file", "arguments": {"relative_path": "Content/a.verse", "content": "b\n"}},
+            {"id": "r", "name": "workspace_read_file", "arguments": {"relative_path": "Content/a.verse"}},
+        ]}]);
+        let model = ScriptedModel::from_json(&json!([calls, [{"kind": "done", "text": "ok"}]]));
+        let (out, mut events) = mpsc::channel(64);
+        let (_stop, cancel) = Cancel::new();
+        let cfg = TurnConfig { provider: "fake".into(), model: "m".into(), fmt: None };
+        let input = TurnInput { user_text: "write".into(), ..TurnInput::default() };
+        let mut done = None;
+        let drain = async {
+            while let Some(event) = events.recv().await {
+                if event.kind == "done" {
+                    done = event.assistant_message;
+                }
+            }
+        };
+        tokio::join!(run_turn(&cfg, input, &model, &Writes, cancel, out), drain);
+        let blocks = done.expect("the turn ends with its reply")["blocks"].as_array().cloned().unwrap_or_default();
+        let block = |id: &str| blocks.iter().find(|b| b["type"] == "tool_call" && b["id"] == id).cloned().unwrap();
+        let write = block("w");
+        assert_eq!((write["file_edit"]["before"].as_str(), write["file_edit"]["after"].as_str()), (Some("a\n"), Some("b\n")));
+        assert_eq!((write["file_edit"]["linesAdded"].as_i64(), write["file_edit"]["linesRemoved"].as_i64()), (Some(1), Some(1)));
+        assert!(block("r").get("file_edit").is_none());
     }
 
     #[tokio::test]
