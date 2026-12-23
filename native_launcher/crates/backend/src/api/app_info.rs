@@ -82,8 +82,8 @@ async fn asked(api: &Api, mut timeout: Duration, tries: u64) -> Result<Fed, Opti
         headers.insert(name, HeaderValue::from_str(value).map_err(|error| unusable(error.to_string()))?);
     }
     let answered = |raw: &str, fallback| Ok(Fed { payload: notes::feed_payload(raw), fallback, stage: "" });
-    // Windows, Linux and macOS ship on their own: the feed answers this system's version.
-    let ask = json!({"os": std::env::consts::OS}).to_string();
+    // Every system and chip ships on its own: the feed answers this build's version.
+    let ask = json!({"os": std::env::consts::OS, "arch": super::update::feed_arch()}).to_string();
     for attempt in 1..=tries {
         let failure = match send(Method::POST, url.clone(), headers.clone(), Some(ask.clone()), timeout).await {
             Ok(answer) if (200..300).contains(&answer.status) => return answered(&answer.raw, ""),

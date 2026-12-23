@@ -5,6 +5,7 @@ feed and must send the same request, give the same answer and keep the same copy
 from __future__ import annotations
 
 import json
+import platform
 import socket
 import sys
 import threading
@@ -94,8 +95,9 @@ def test_patch_notes_are_fetched_once_per_version(app):
     (call,) = calls
     assert call["path"] == _FEED and call["body"] == {} and call["headers"]["origin"] == app.site.url
     assert call["headers"]["user-agent"] == f"UEFN-Ducky/{NOW}" and "authorization" not in call["headers"]
-    # Windows, Linux and macOS ship on their own: the app asks for its own system's version.
-    assert app.site.systems[-1] == {"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux")
+    # Every system and chip ships on its own: the app asks for its own build's version.
+    chip = "x64" if platform.machine().lower() in ("amd64", "x86_64") else "arm64"
+    assert app.site.systems[-1] == ({"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux"), chip)
 
     # The copy answers while it is the running version's; an older version's is replaced.
     kept = {"version": NOW, "versions": [_row(NOW, "Kept")]}

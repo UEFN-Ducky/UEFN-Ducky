@@ -230,15 +230,25 @@ fn os_name() -> &'static str {
     if cfg!(windows) { "windows" } else { std::env::consts::OS }
 }
 
+/// A CPU's name as the feed spells it.
+fn chip(machine: &str) -> String {
+    match machine.to_lowercase().as_str() {
+        "x86_64" | "amd64" | "x64" => "x64".to_string(),
+        "aarch64" | "arm64" => "arm64".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// The chip whose file this copy updates with, as `pick_asset` is asked for it: a Windows copy
+/// moves to the PC's own CPU, any other stays on the build it is.
+pub(super) fn feed_arch() -> String {
+    chip(if cfg!(windows) { native_machine() } else { std::env::consts::ARCH })
+}
+
 /// `pick_asset`: the feed's `assets` row for an OS, CPU and install kind. Windows falls
 /// back to the old top-level installer fields (always the x64 Setup).
 fn pick_asset(payload: &Fields, os: &str, machine: &str, kind: &str) -> Option<Fields> {
-    let machine = machine.to_lowercase();
-    let arch = match machine.as_str() {
-        "x86_64" | "amd64" | "x64" => "x64",
-        "aarch64" | "arm64" => "arm64",
-        other => other,
-    };
+    let arch = chip(machine);
     let package = match kind {
         "installer" => "setup",
         "app" => "app-zip",
@@ -247,11 +257,11 @@ fn pick_asset(payload: &Fields, os: &str, machine: &str, kind: &str) -> Option<F
     };
     let rows = payload.get("assets").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     let is = |row: &Fields, key: &str, word: &str| row.get(key).and_then(Value::as_str) == Some(word);
-    if let Some(row) = rows.iter().filter_map(Value::as_object).find(|row| is(row, "os", os) && is(row, "arch", arch) && is(row, "package", package)) {
+    if let Some(row) = rows.iter().filter_map(Value::as_object).find(|row| is(row, "os", os) && is(row, "arch", &arch) && is(row, "package", package)) {
         return Some(row.clone());
     }
     let url = either(payload.get("installerUrl"), payload.get("installer_url"));
-    let old = (os, package, arch) == ("windows", "setup", "x64") && truthy(&url);
+    let old = (os, package, arch.as_str()) == ("windows", "setup", "x64") && truthy(&url);
     let sha256 = either(payload.get("installerSha256"), payload.get("sha256"));
     old.then(|| json!({"os": "windows", "arch": "x64", "package": "setup", "url": url, "sha256": sha256, "sig_url": null}).as_object().cloned().unwrap_or_default())
 }
@@ -662,6 +672,9 @@ mod tests {
             "installerSha256": "",
             "sha256": "abc",
         }));
+        // The feed is asked for one of the two chips it knows, spelled its way.
+        assert!(["x64", "arm64"].contains(&feed_arch().as_str()));
+        assert_eq!((chip("AMD64"), chip("aarch64"), chip("riscv64")), ("x64".into(), "arm64".into(), "riscv64".into()));
         assert_eq!(pick_asset(&feed, "windows", "ARM64", "installer").unwrap()["url"], "/arm.exe");
         assert_eq!(pick_asset(&feed, "linux", "x86_64", "appimage").unwrap()["url"], "a.AppImage");
         let old = pick_asset(&feed, "windows", "AMD64", "installer").unwrap();
