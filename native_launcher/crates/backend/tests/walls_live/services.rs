@@ -218,8 +218,19 @@ pub fn answers(addr: SocketAddr) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_secs(2)).is_ok()
 }
 
+/// A loopback port nothing listens on now, never one handed out before. Above 61000: a stack's
+/// or pod's port is bound inside the Linux VM, whose own outgoing connections take ports up to
+/// 60999; one of those made `up` fail "address already in use" (run 51193081151).
 pub fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).expect("a free loopback port")
+    static GIVEN: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+    for _ in 0..256 {
+        let any = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).expect("a free loopback port");
+        let port = 61000 + any % 4500;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() && GIVEN.lock().unwrap_or_else(|p| p.into_inner()).insert(port) {
+            return port;
+        }
+    }
+    panic!("no loopback port this run hasn't handed out already");
 }
 
 /// This PC's address on its network, if it has one (no packet is sent).
