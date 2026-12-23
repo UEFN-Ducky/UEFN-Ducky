@@ -134,29 +134,29 @@ sandbox/vm/windows.rs::engine_unreachable | old: container commands go through v
 sandbox/vm/windows.rs::podman_cmd | old: see windows.rs::engine_unreachable
 sandbox/vm/windows.rs::setup_windows | old: windows::ensure_ready under its own name
 sandbox/vm/windows.rs::with_live_engine | old: see windows.rs::engine_unreachable
-sandbox/walls.rs::GitGrant | ?
-sandbox/walls.rs::NO_VM_BOX | ?
-sandbox/walls.rs::Probe | ?
-sandbox/walls.rs::reassert | ?
-sandbox/walls.rs::select | ?
-sandbox/walls/bwrap.rs::bundled | ?
-sandbox/walls/bwrap.rs::bwrap_dir | ?
-sandbox/walls/bwrap.rs::mxc_path | ?
-sandbox/walls/bwrap.rs::on_path | ?
-sandbox/walls/bwrap.rs::path_first | ?
-sandbox/walls/denials.rs::HINT | ?
-sandbox/walls/denials.rs::hint | ?
-sandbox/walls/drives.rs::path | ?
-sandbox/walls/drives.rs::root | ?
-sandbox/walls/level.rs::add_walls | ?
-sandbox/walls/level.rs::level_async | ?
-sandbox/walls/level.rs::walls_fields | ?
-sandbox/walls/linux.rs::DISPLAY_SOCKETS | ?
-sandbox/walls/macos.rs::macos_supported | ?
-sandbox/walls/macos.rs::seatbelt | ?
-sandbox/walls/policy.rs::policy_for | ?
-sandbox/walls/quote.rs::command_line | ?
-sandbox/walls/windows.rs::win_rules | ?
-sandbox/walls/wrapper.rs::letters | ?
-sandbox/walls/wrapper.rs::wrapped_for | ?
-sandbox/walls/wrapper.rs::wrapper_for | ?
+sandbox/walls.rs::GitGrant | old: the git rule (the worktree read-write, the shared .git read-only but for what a commit needs) is walls/git.rs::git_paths, which gitops.rs adds to every OS's Policy
+sandbox/walls.rs::NO_VM_BOX | old: launchers::route is its only reader and has no caller; a VM level with no box is refused on each path itself (walls/git_command.rs's own NO_VM_BOX for git, wrapper::choose's IN_THE_VM for apps and MCP servers, vm::NO_ENGINE from vm::start_box)
+sandbox/walls.rs::Probe | old: walls/level.rs::level_in picks the level from the native self-test and the VM's requirements
+sandbox/walls.rs::reassert | old: walls.rs::wrapper_on passes REASSERT's values (LOCALAPPDATA, TEMP, TMP) as DUCKY_WALLS_SET_* and walls/helper.rs sets them again inside the walls
+sandbox/walls.rs::select | old: walls/level.rs::level_in has the same rule (native first, the VM only when it is ready, else Missing with the fix), and every launch reads that level
+sandbox/walls/bwrap.rs::bundled | os: Linux (walls/helper.rs::bundled_bwrap_first under cfg(target_os = "linux"); walls.rs::host_probe under cfg(not(target_os = "windows")))
+sandbox/walls/bwrap.rs::bwrap_dir | os: Linux (walls/helper.rs::bundled_bwrap_first; walls.rs::host_probe off Windows)
+sandbox/walls/bwrap.rs::mxc_path | os: Linux (walls/helper.rs::bundled_bwrap_first under cfg(target_os = "linux"))
+sandbox/walls/bwrap.rs::on_path | os: Linux (walls/helper.rs::bundled_bwrap_first under cfg(target_os = "linux"))
+sandbox/walls/bwrap.rs::path_first | os: Linux (bwrap::mxc_path, reached from walls/helper.rs::bundled_bwrap_first)
+sandbox/walls/denials.rs::HINT | lost: see walls/denials.rs::hint
+sandbox/walls/denials.rs::hint | lost: a walled run that fails saying "Access is denied" or "Permission denied" is not told to run it again with trace=true to see what the walls blocked; sandbox_run's answer (mod.rs's add_login_hint, add_trust_hint, loopback_hint) never adds it, and nothing called it since it came in on Dec 13 2026 (6da562dfe)
+sandbox/walls/drives.rs::path | old: drives::spell writes a path on the lease's letter; Lease::letter is what callers read
+sandbox/walls/drives.rs::root | old: see walls/drives.rs::path
+sandbox/walls/level.rs::add_walls | old: mod.rs writes walls, walls_backend and walls_why into status and open_sandbox itself
+sandbox/walls/level.rs::level_async | old: callers run level() in spawn_blocking themselves (mod.rs's test asserts nothing calls level_async)
+sandbox/walls/level.rs::walls_fields | old: see walls/level.rs::add_walls
+sandbox/walls/linux.rs::DISPLAY_SOCKETS | test: only linux.rs's test that no X11 or Wayland socket is bound reads it (the Linux rules never bind them)
+sandbox/walls/macos.rs::macos_supported | old: walls.rs::backend_verdict refuses with macos::NEEDS_MACOS_15 when MXC lists no Seatbelt backend on a Mac
+sandbox/walls/macos.rs::seatbelt | old: walls/policy.rs::containment_for sets the same Seatbelt block (nested pty, no keychain, no GUI)
+sandbox/walls/policy.rs::policy_for | old: Native::probe and Native::wrap are reached only through walls::adapter_for, then build the request with policy::request; an OS with no adapter is refused there
+sandbox/walls/quote.rs::command_line | old: walls/policy.rs::request calls quote::command_line_for with the request's own OS
+sandbox/walls/windows.rs::win_rules | old: walls.rs::rules_on builds Windows' rules with windows::win_rules_on and the leased letters (only tests call win_rules)
+sandbox/walls/wrapper.rs::letters | old: Walled::letters; launchers read walls::Held::letters
+sandbox/walls/wrapper.rs::wrapped_for | test: only mcp.rs's and wrapper.rs's tests; every real start takes wrapper::for_path or for_launch, the same wrapper::choose (Off as is, Native walled, Vm IN_THE_VM, Missing refused) with the leased letters
+sandbox/walls/wrapper.rs::wrapper_for | old: see walls/wrapper.rs::wrapped_for
