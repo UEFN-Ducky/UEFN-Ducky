@@ -404,6 +404,13 @@ pub fn note_heavy(heavy: bool) {
     });
 }
 
+/// The `uefn.memory` count of one free: how much UEFN grew since its baseline and what the
+/// trim gave back, from the numbers the free already has. None when no trim ran, so a
+/// skipped free counts nothing and each trim counts once.
+fn memory_count(freed: Option<(f64, f64)>) -> Option<uefn_events::Event> {
+    freed.map(|(grown, freed)| uefn_events::memory(Some(grown), freed))
+}
+
 /// `_after_heavy`: a heavy call answered. The free, and the `uefn.memory` count of it, run on
 /// their own task after the answer went back, so they never delay or change it.
 pub fn after_heavy(heavy: bool) {
@@ -414,8 +421,8 @@ pub fn after_heavy(heavy: bool) {
     tokio::spawn(async move {
         let limit = growth_limit_gb().await;
         let freed = tokio::task::spawn_blocking(move || free_after_heavy(true, &dir, limit, now(), &ThisPc, &FREEING)).await.ok().flatten();
-        if let Some((grown, freed)) = freed {
-            uefn_events::send(uefn_events::memory(Some(grown), freed));
+        if let Some(event) = memory_count(freed) {
+            uefn_events::send(event);
         }
     });
 }
@@ -474,11 +481,13 @@ mod tests {
     struct StandIn {
         private_gb: std::sync::Mutex<f64>,
         trims: std::sync::atomic::AtomicUsize,
+        /// Windows refuses the trim.
+        refuses: AtomicBool,
     }
 
     impl StandIn {
         fn new(private_gb: f64) -> StandIn {
-            StandIn { private_gb: std::sync::Mutex::new(private_gb), trims: Default::default() }
+            StandIn { private_gb: std::sync::Mutex::new(private_gb), trims: Default::default(), refuses: AtomicBool::new(false) }
         }
         fn grow_to(&self, gb: f64) {
             *self.private_gb.lock().unwrap() = gb;
@@ -497,6 +506,9 @@ mod tests {
             Some(((if self.trims() > 0 { 2.0 } else { 8.0 }) * GB) as u64)
         }
         fn trim(&self, _pid: i64) -> bool {
+            if self.refuses.load(Ordering::SeqCst) {
+                return false;
+            }
             self.trims.fetch_add(1, Ordering::SeqCst);
             true
         }
@@ -557,6 +569,38 @@ mod tests {
         let running = AtomicBool::new(true);
         assert!(free_after_heavy(true, &dir, 4.0, 300.0, &uefn, &running).is_none());
         assert_eq!(uefn.trims(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_trim_counts_once_with_how_much_uefn_grew_and_gave_back() {
+        let (dir, uefn, busy) = (scratch(), StandIn::new(1.0), AtomicBool::new(false));
+        let count = |now: f64| memory_count(free_after_heavy(true, &dir, 4.0, now, &uefn, &busy));
+        assert!(count(100.0).is_none(), "anchoring the baseline trims nothing and counts nothing");
+        uefn.grow_to(6.0);
+        let (name, fields, with_release) = count(200.0).expect("a trim that ran counts");
+        assert_eq!((name, with_release), ("uefn.memory", true));
+        // Grown 5 GB since the baseline; the working set went from 8 GB to 2 GB.
+        assert_eq!((fields["grown_gb"].as_f64(), fields["freed_gb"].as_f64()), (Some(5.0), Some(6.0)));
+        let row = crate::api::usage::validate(name, &fields).expect("a listed event");
+        assert!(row.contains_key("grown") && row.contains_key("freed"), "no number is dropped on the way out: {row:?}");
+        assert!(count(200.0 + FREE_GAP_S - 1.0).is_none(), "a free skipped inside the gap counts nothing");
+        assert_eq!(uefn.trims(), 1, "one trim, one count");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_skipped_or_refused_trim_counts_nothing() {
+        let (dir, uefn, busy) = (scratch(), StandIn::new(1.0), AtomicBool::new(false));
+        assert!(memory_count(free_after_heavy(true, &dir, 4.0, 100.0, &uefn, &busy)).is_none());
+        uefn.grow_to(9.0);
+        assert!(memory_count(free_after_heavy(false, &dir, 4.0, 200.0, &uefn, &busy)).is_none(), "a light call");
+        uefn.refuses.store(true, Ordering::SeqCst);
+        assert!(memory_count(free_after_heavy(true, &dir, 4.0, 300.0, &uefn, &busy)).is_none(), "Windows said no");
+        assert!(!dir.join(FREED_FILE).exists(), "a refused trim leaves no note, so the next heavy call tries again");
+        uefn.refuses.store(false, Ordering::SeqCst);
+        assert!(memory_count(free_after_heavy(true, &dir, 4.0, 301.0, &uefn, &busy)).is_some());
+        assert_eq!(uefn.trims(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

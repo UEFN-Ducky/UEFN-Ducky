@@ -54,7 +54,6 @@ api/usage_events.rs::probe | test: the parity tests' way in
 app_services/agent_crash_log.rs::read_crashes | test: only tests read the log back (agent/turn/chat.rs a_crash_is_logged_with_its_timing); the old app showed it nowhere either (only backend/store/test_phase4.py read it); crashes are still recorded (agent/turn/chat.rs:484)
 app_services/mod.rs::probe | test: the parity tests' way in
 app_services/mod.rs::routes | test: the parity tests' routes
-app_services/uefn_events.rs::memory | lost: the site never gets uefn.memory (how much UEFN grew since its island loaded and what freeing memory got back, per UEFN release); the old app sent it from backend/bridge/editor_gateway.py:377
 app_services/uefn_events.rs::shown | test: only the parity probe (app_services/mod.rs "event") shows events
 ducky_link/mod.rs::key_arg | test: only probe reads it
 ducky_link/mod.rs::probe | test: the parity tests' way in
