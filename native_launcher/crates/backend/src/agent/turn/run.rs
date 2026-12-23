@@ -14,6 +14,7 @@ use serde_json::{json, Map, Value};
 use tokio::sync::{mpsc, watch};
 
 pub use crate::agent::providers::events::{Event as StreamEvent, Kind};
+use crate::agent::providers::wait::{self, PromptWait};
 
 use super::format::{self, Fmt};
 use super::guard::{self, AskedAlready, Executed};
@@ -312,6 +313,34 @@ async fn next_event(events: &mut mpsc::Receiver<StreamEvent>, cancel: &Cancel, t
     }
 }
 
+/// `next_event` while a local Ollama reads the prompt: its progress goes to `out` as
+/// `Waiting… 69%`, asked at most once a second and only until the next event.
+async fn next_event_reading(
+    events: &mut mpsc::Receiver<StreamEvent>,
+    cancel: &Cancel,
+    timeout: Duration,
+    got_event: bool,
+    waiting: &mut PromptWait,
+    out: &mpsc::Sender<AgentEvent>,
+) -> Option<StreamEvent> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut ask = tokio::time::interval_at(tokio::time::Instant::now() + wait::OLLAMA_POLL, wait::OLLAMA_POLL);
+    ask.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.wait() => return Some(StreamEvent::error("Cancelled")),
+            event = events.recv() => return event,
+            _ = tokio::time::sleep_until(deadline) => return Some(StreamEvent::error(&stalled(timeout, got_event))),
+            _ = ask.tick() => {
+                if let Some((text, percent)) = waiting.poll().await {
+                    let _ = out.send(AgentEvent { percent: Some(percent), ..AgentEvent::new("status", text) }).await;
+                }
+            }
+        }
+    }
+}
+
 struct Turn<'a> {
     cfg: &'a TurnConfig,
     tools: &'a dyn Tools,
@@ -399,6 +428,19 @@ impl Turn<'_> {
 
 /// One turn, its events sent to `out` as they happen; it ends with a `done` or an `error`.
 pub async fn run_turn(cfg: &TurnConfig, input: TurnInput, model: &dyn Model, tools: &dyn Tools, cancel: Cancel, out: mpsc::Sender<AgentEvent>) {
+    run_turn_reading(cfg, input, model, tools, cancel, out, &wait::ollama_log_root()).await;
+}
+
+/// `run_turn`, with Ollama's log read under `ollama_logs` while a step waits.
+async fn run_turn_reading(
+    cfg: &TurnConfig,
+    input: TurnInput,
+    model: &dyn Model,
+    tools: &dyn Tools,
+    cancel: Cancel,
+    out: mpsc::Sender<AgentEvent>,
+    ollama_logs: &str,
+) {
     let fmt = cfg.fmt.unwrap_or(Fmt::Toon);
     let mut t = Turn {
         cfg,
@@ -430,7 +472,8 @@ pub async fn run_turn(cfg: &TurnConfig, input: TurnInput, model: &dyn Model, too
     }
     let stub_tools: Vec<&str> = input.stub_tools.iter().map(String::as_str).collect();
     t.messages = history::to_provider(&history, &stub_tools, fmt);
-    let timeout = if t.cfg.provider.trim().eq_ignore_ascii_case("ollama") { OLLAMA_STREAM_TIMEOUT } else { STREAM_TIMEOUT };
+    let local_ollama = t.cfg.provider.trim().eq_ignore_ascii_case("ollama");
+    let timeout = if local_ollama { OLLAMA_STREAM_TIMEOUT } else { STREAM_TIMEOUT };
 
     let mut executed = Executed::default();
     let mut asked = AskedAlready::default();
@@ -458,10 +501,21 @@ pub async fn run_turn(cfg: &TurnConfig, input: TurnInput, model: &dyn Model, too
             messages.push(ProviderMessage::new("user", format!("{LIVE_CONTEXT_PREFIX}\n{live}")));
         }
         let request = StepRequest { system: input.system.clone(), messages, tools: input.tools.clone() };
+        // Before the request goes, so the progress it starts is this step's.
+        let mut reading = if local_ollama { PromptWait::start(ollama_logs, step + 1).await } else { None };
         let mut events = model.stream(request, cancel.clone());
         let mut got_event = false;
-        while let Some(event) = next_event(&mut events, &cancel, timeout, got_event).await {
+        loop {
+            let next = match reading.as_mut() {
+                Some(waiting) => next_event_reading(&mut events, &cancel, timeout, got_event, waiting, &out).await,
+                None => next_event(&mut events, &cancel, timeout, got_event).await,
+            };
+            let Some(event) = next else { break };
             got_event = true;
+            // The model's own statuses (a retry, its own progress) keep the asking on.
+            if event.kind != Kind::Status {
+                reading = None;
+            }
             if t.stopped() {
                 return t.cancelled().await;
             }
@@ -787,5 +841,95 @@ mod tests {
         let (scripted, tools, dir) = script("spawn_actor");
         assert_eq!(pictures_per_request(&Sighted(&scripted), &scripted, &tools).await, [0, 0, 0]);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn append_log(logs: &std::path::Path, line: &str) {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(logs.join("Ollama").join("server.log")).unwrap();
+        writeln!(file, "{line}").unwrap();
+    }
+
+    /// A stand-in local model: writes `before` into Ollama's log as the step starts, takes
+    /// `first_ms` to say its first word, writes `after`, takes `then_ms` more, and is done.
+    struct Reading {
+        logs: std::path::PathBuf,
+        before: Vec<&'static str>,
+        first_ms: u64,
+        after: Vec<&'static str>,
+        then_ms: u64,
+    }
+
+    impl Reading {
+        fn new(before: Vec<&'static str>, first_ms: u64, after: Vec<&'static str>, then_ms: u64) -> Reading {
+            let logs = std::env::temp_dir().join(format!("ducky-ollama-turn-{}", crate::api::uuid4()));
+            std::fs::create_dir_all(logs.join("Ollama")).unwrap();
+            Reading { logs, before, first_ms, after, then_ms }
+        }
+    }
+
+    impl Model for Reading {
+        fn stream(&self, _request: StepRequest, _cancel: Cancel) -> mpsc::Receiver<StreamEvent> {
+            let (tx, rx) = mpsc::channel(8);
+            let (logs, before, after, first_ms, then_ms) = (self.logs.clone(), self.before.clone(), self.after.clone(), self.first_ms, self.then_ms);
+            tokio::spawn(async move {
+                for line in before {
+                    append_log(&logs, line);
+                }
+                tokio::time::sleep(Duration::from_millis(first_ms)).await;
+                let _ = tx.send(StreamEvent { text: "hi".into(), ..StreamEvent::new(Kind::TextDelta) }).await;
+                for line in after {
+                    append_log(&logs, line);
+                }
+                tokio::time::sleep(Duration::from_millis(then_ms)).await;
+                let _ = tx.send(StreamEvent::new(Kind::Done)).await;
+            });
+            rx
+        }
+    }
+
+    /// The status lines a one-step turn on `provider` showed.
+    async fn statuses(provider: &str, model: &Reading) -> Vec<(String, Option<f64>)> {
+        let (out, mut events) = mpsc::channel(64);
+        let (_stop, cancel) = Cancel::new();
+        let cfg = TurnConfig { provider: provider.into(), model: "m".into(), fmt: None };
+        let input = TurnInput { user_text: "hi".into(), ..TurnInput::default() };
+        let tools = ScriptedTools::from_json(&json!({}));
+        let logs = model.logs.to_string_lossy().to_string();
+        let seen = async {
+            let mut seen = Vec::new();
+            while let Some(event) = events.recv().await {
+                if event.kind == "status" {
+                    seen.push((event.text, event.percent));
+                }
+            }
+            seen
+        };
+        let ((), seen) = tokio::join!(run_turn_reading(&cfg, input, model, &tools, cancel, out, &logs), seen);
+        let _ = std::fs::remove_dir_all(&model.logs);
+        seen
+    }
+
+    #[tokio::test]
+    async fn a_local_model_reading_the_prompt_shows_how_far_it_has_got() {
+        let model = Reading::new(vec!["msg=\"prompt eval\" progress=0.69"], 2600, vec![], 0);
+        append_log(&model.logs, "msg=\"prompt eval\" progress=1.00");
+        let seen = statuses("ollama", &model).await;
+        assert!(seen.contains(&("Waiting… 69% · step 1".to_string(), Some(69.0))), "{seen:?}");
+        assert!(!seen.iter().any(|(text, _)| text.contains("100%")), "the last prompt's progress is not this one's: {seen:?}");
+    }
+
+    #[tokio::test]
+    async fn the_first_word_ends_the_asking() {
+        let model = Reading::new(vec![], 0, vec!["msg=\"prompt eval\" progress=0.85"], 2600);
+        let seen = statuses("ollama", &model).await;
+        assert!(!seen.iter().any(|(text, _)| text.starts_with("Waiting")), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn another_provider_never_reads_ollamas_log() {
+        let model = Reading::new(vec!["msg=\"prompt eval\" progress=0.69"], 2600, vec![], 0);
+        let seen = statuses("openai", &model).await;
+        assert!(!seen.iter().any(|(text, _)| text.starts_with("Waiting")), "{seen:?}");
+        assert_eq!(seen, [("Thinking… step 1".to_string(), None)]);
     }
 }

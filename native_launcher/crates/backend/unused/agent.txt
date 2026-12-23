@@ -88,9 +88,8 @@ agent/providers/usage_log.rs::log_call | host provider_usage_log.py log_call
 agent/providers/usage_log.rs::log_gateway_usage | host provider_usage_log.py log_gateway_usage
 agent/providers/wait.rs::clamp_percent | host providers/wait_status.py clamp_percent, through plugin_api.py
 agent/providers/wait.rs::format_wait_status | host providers/wait_status.py format_wait_status, through plugin_api.py
-agent/providers/wait.rs::last_progress | lost a local Ollama chat no longer shows how far it has read the prompt ("Waiting… 69%") at each step; the old app showed it in backend/agent/runner.py's step loop (ollama_progress.ollama_wait_status)
-agent/providers/wait.rs::ollama_prompt_eval_fraction | lost the Ollama prompt progress line (see last_progress)
-agent/providers/wait.rs::ollama_wait_status | lost the Ollama prompt progress line (see last_progress)
+agent/providers/wait.rs::ollama_prompt_eval_fraction | test only ollama_wait_status reads it, for the parity probe /__rs/providers/ollama
+agent/providers/wait.rs::ollama_wait_status | test only the parity probe /__rs/providers/ollama (providers/mod.rs probe) calls it; a turn shows the progress through PromptWait in agent/turn/run.rs
 agent/providers/wrapper.rs | host providers/__init__.py _UsageTrackingProvider.stream_turn (retry after 2, 5, 12 s, the account switch on quota, the usage row), which make_provider wraps every gateway in for sidecar.py _gateway_stream
 agent/teams/group_turn.rs::ANNOUNCED | lost after a Ducky-model member's own turn (a message, an assignment, the person asking it directly), the team's group chat no longer gets the note of who asked what and what it answered; coding-agent members still post it (coding_agents/runner.py), the old app also did it for Ducky members at turn end (frontend/ui_web/agent_turns/state.py announce_private_member_talk)
 agent/teams/group_turn.rs::ANNOUNCING | lost the member note in the group chat (see ANNOUNCED)
