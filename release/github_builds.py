@@ -363,9 +363,10 @@ def release_start(version: str, platform: str = "") -> None:
     whatever version or commit is asked for: the workflow started again after this PC restarted
     must never cancel it (`gh run cancel` it first to release a newer commit). One that failed on
     main's commit runs only its failed jobs again, and a new commit (the fix) gets a new run
-    after the old one is cancelled (both share one concurrency group). Jobs GitHub
-    had no machine for need no fix: they run again on the run's own commit, wherever main is by
-    now. Another platform's run is never looked at."""
+    after the old one is cancelled (both share one concurrency group). Jobs GitHub had no
+    machine for need no fix: they run again on the run's own commit, wherever main is by now,
+    and only once its other jobs have ended (GitHub reruns no job of a run still going, and a
+    cancel throws hours of tests away). Another platform's run is never looked at."""
     record = release_run_file(platform)
     main_sha = gh("api", "repos/{owner}/{repo}/commits/main", "--jq", ".sha").strip()
     run, sha, was = last_release_run(platform)
@@ -374,15 +375,19 @@ def release_start(version: str, platform: str = "") -> None:
     if run and result == "running":
         print(f"release {was}: run {run} on {sha[:9]} is still going and nothing failed, following it")
         return
+    # Asked before the cancel below, which marks the rows still running as cancelled too.
+    starved = bool(run) and result == "failed" and only_lacked_machines(view["jobs"])
+    going = [job["name"] for job in view["jobs"] if not job.get("conclusion")]
+    if starved and going:
+        print(f"release {was}: GitHub had no machine for a job of run {run}. It runs again once these end: {', '.join(going)}")
+        return
     warning = migration_warning(version, main_sha)
     if warning:
         print(warning)
-    if run and was == version:
+    if run and (was == version or starved):
         if sha == main_sha and result == "ok":
             print(f"release {version}: keeping run {run} ({result})")
             return
-        # Asked before the cancel below, which marks the rows still running as cancelled too.
-        starved = result == "failed" and only_lacked_machines(view["jobs"])
         if view["status"] != "completed":
             subprocess.run(["gh", "run", "cancel", run], cwd=ROOT, capture_output=True, text=True, encoding="utf-8")
             for _ in range(60):  # a rerun and a new run both wait for the cancel to land
@@ -392,7 +397,7 @@ def release_start(version: str, platform: str = "") -> None:
         if sha == main_sha or starved:
             gh("run", "rerun", run, "--failed")
             why = "GitHub had no machine for a job of" if starved else "no fix on main since"
-            print(f"release {version}: {why} run {run}, running its failed jobs again on {sha[:9]}")
+            print(f"release {was}: {why} run {run}, running its failed jobs again on {sha[:9]}")
             return
     before = run_ids()
     gh("workflow", "run", "store-publish.yml", "--ref", "main", "-f", "mode=release",
@@ -461,13 +466,16 @@ def job_lines(jobs: list[dict], now: float) -> list[str]:
 
 
 def release_status(version: str, platform: str = "") -> int:
-    """One look at the release run, for the workflow step that reports each job to the chat."""
+    """One look at the release run, for the workflow step that reports each job to the chat.
+    ONLY_NO_MACHINE: nothing needs a fix, release-start runs those jobs again."""
     run, _sha, was = last_release_run(platform)
     if not run or was != version:
         raise SystemExit(f"run `release-start {version} {platform}`".rstrip("` ") + "` first")
     view = json.loads(gh("run", "view", run, "--json", "status,jobs"))
     print("\n".join(job_lines(view["jobs"], time.time())))
     result, _bad = release_result(view["jobs"], view["status"] == "completed")
+    if result == "failed" and only_lacked_machines(view["jobs"]):
+        print("ONLY_NO_MACHINE")
     print(f"RESULT={result} run={run} version={version}")
     return 0
 

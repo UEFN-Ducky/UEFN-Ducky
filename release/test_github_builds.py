@@ -155,9 +155,10 @@ def start_after(monkeypatch, tmp_path, jobs: list[dict], version: str = "1.2.552
     return did
 
 
-def test_a_job_github_had_no_machine_for_runs_again_alone(monkeypatch, tmp_path) -> None:
+def test_a_job_github_had_no_machine_for_runs_again_alone(monkeypatch, tmp_path, capsys) -> None:
     """Dec 22 2026: one Mac row waited 2 h 45 min for a machine GitHub never had. Main had moved
-    meanwhile (another system's version commit), so all of macOS started over."""
+    meanwhile (another system's version commit), so all of macOS started over. That evening the
+    arm64 build lost its machine twice, and each time four tests still running were cancelled."""
     starved = {**job("walls · native-arm64", conclusion="cancelled"), "databaseId": 7, "steps": []}
     passed = {**job("walls · vm-x64"), "databaseId": 1, "steps": [{}]}
     running = {**job("walls · lib-arm64", "in_progress", ""), "databaseId": 2, "steps": [{}]}
@@ -165,8 +166,19 @@ def test_a_job_github_had_no_machine_for_runs_again_alone(monkeypatch, tmp_path)
     broken = {**job("macos build (arm64)", conclusion="failure"), "databaseId": 4, "steps": [{}]}
     by_hand = {**job("walls · native-x64", conclusion="cancelled"), "databaseId": 5, "steps": []}
 
-    assert start_after(monkeypatch, tmp_path, [passed, running, starved]) == ["cancel", "rerun 9 --failed"]
-    assert start_after(monkeypatch, tmp_path, [passed, starved, summary]) == ["cancel", "rerun 9 --failed"]
+    assert start_after(monkeypatch, tmp_path, [passed, running, starved]) == []
+    assert "runs again once these end: walls · lib-arm64" in capsys.readouterr().out
+    for version in ("1.2.552", "1.2.553"):  # the workflow started again asks for the next version
+        assert start_after(monkeypatch, tmp_path, [passed, starved, summary], version) == ["cancel", "rerun 9 --failed"]
+        assert gb.last_release_run("macos") == ("9", "old", "1.2.552")
+    capsys.readouterr()
+    # The workflow's step reads this off release-status: wait and run it again, no fixer ducky.
+    for jobs, told in (([passed, running, starved], True), ([passed, starved, broken], False), ([passed, running], False)):
+        start_after(monkeypatch, tmp_path, jobs)
+        gb.release_run_file("macos").write_text("9 old 1.2.552\n", encoding="utf-8")
+        capsys.readouterr()
+        gb.release_status("1.2.552", "macos")
+        assert ("ONLY_NO_MACHINE" in capsys.readouterr().out.splitlines()) is told
     # A real failure beside it, or a job someone cancelled: main's new commit gets a new run.
     assert start_after(monkeypatch, tmp_path, [passed, starved, broken]) == ["cancel", "dispatch"]
     assert start_after(monkeypatch, tmp_path, [passed, by_hand]) == ["cancel", "dispatch"]
