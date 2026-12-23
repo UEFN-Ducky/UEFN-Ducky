@@ -447,6 +447,21 @@ namespace DuckySetup.Tests
                 && Stats.FailCode(1, "uac_declined") == "exit_1.uac_declined", "exit_1: the engine log's UAC No");
             Check(Stats.ReasonText("uac_declined") == Stats.UacDeclinedText && Stats.UacDeclinedText.Contains("No") && Stats.ReasonText("disk_full") == "", "UAC No is said on screen");
 
+            // FinishInstall: a No read from the host log on exit 1 or 2 gets its own text on screen.
+            const string uacHostLog = "System.ComponentModel.Win32Exception (1223): The operation was canceled by the user.";
+            foreach (var exit in new[] { 1, 2 })
+            {
+                var no = Stats.EndReason(exit, false, "2026-12-23 09:00:00.100   Log closed.", () => uacHostLog);
+                Check(no == "uac_declined" && Stats.FailText(no) == Stats.UacDeclinedText, "exit " + exit + ": a No shows its own text");
+            }
+            var locked = Stats.EndReason(4, false, "DeleteFile failed; code 32.", () => throw new Exception("not read"));
+            Check(locked == "file_in_use" && Stats.FailText(locked) == Stats.InstallFailedText, "another failure shows the general text");
+            Check(Stats.FailText(Stats.EndReason(4, false, "Something odd.", () => uacHostLog)) == Stats.InstallFailedText,
+                "exit 4 doesn't read the host log");
+            Check(Stats.EndReason(0, false, "x", () => throw new Exception("not read")) == ""
+                && Stats.EndReason(1, true, "", () => throw new Exception("not read")) == "", "success and cancel have no reason");
+            Check(Stats.EndReason(2, false, "", () => "") == "no_log" && Stats.EndReason(5, false, "", () => "") == "unknown", "exit 2 with no logs, and an exit with none to read");
+
             // Downloads paused: a feed that clears after 2 checks goes on with the install.
             var answers = new Queue<StoreRelease>(new[] { new StoreRelease { Paused = true }, new StoreRelease { Version = "1.2.488" } });
             var pauseWaits = new List<int>();

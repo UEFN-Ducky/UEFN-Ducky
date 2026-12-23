@@ -122,6 +122,31 @@ namespace DuckySetup
         // Words for the person for a reason that is theirs to fix, "" for the rest.
         public static string ReasonText(string? reason) => reason == "uac_declined" ? UacDeclinedText : "";
 
+        // The error screen's text when an install try failed.
+        public const string InstallFailedText = "Installer did not finish. If Windows asked for permission, choose Yes and try again.";
+
+        public static string FailText(string? reason)
+        {
+            var own = ReasonText(reason);
+            return own.Length > 0 ? own : InstallFailedText;
+        }
+
+        // Why an engine run ended, as FinishInstall reports it ("" for success or a cancel).
+        // hostLog is read only when the engine log names nothing and the exit code is 1, or 2:
+        // a No to Windows' permission question can end the engine with either.
+        public static string EndReason(int code, bool cancelled, string engineLog, Func<string> hostLog)
+        {
+            if (code == 0 || cancelled)
+                return "";
+            var reason = FailReason(engineLog);
+            if ((code == 1 || code == 2) && reason.Length == 0)
+                reason = ExitOneReason(engineLog, hostLog());
+            // Never a bare exit_N: name the log's last line when no rule knows it.
+            if (reason.Length == 0)
+                reason = UnknownReason(engineLog);
+            return reason;
+        }
+
         // Lines Inno writes at the end of every log, failed or not: "Log closed." was the
         // reason of 5 failures on Nov 26 2026. A message box's header, and its answer, too.
         static readonly string[] ClosingLines =

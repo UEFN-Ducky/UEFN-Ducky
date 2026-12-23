@@ -322,12 +322,7 @@ namespace DuckySetup
             PostProgress();
             _running = null;
             var engineLog = code == 0 || _cancelled ? "" : Engine.ReadLogTail();
-            var reason = Stats.FailReason(engineLog);
-            if (code == 1 && !_cancelled && reason.Length == 0)
-                reason = Stats.ExitOneReason(engineLog, Engine.ReadHostLog(_installStarted));
-            // Never a bare exit_N: name the log's last line when no rule knows it.
-            if (code != 0 && !_cancelled && reason.Length == 0)
-                reason = Stats.UnknownReason(engineLog);
+            var reason = Stats.EndReason(code, _cancelled, engineLog, () => Engine.ReadHostLog(_installStarted));
             // A running UEFN Ducky the engine could not close kept a file locked: close it, try once more.
             if (Stats.RetryLockedFile(reason, _retried) && _lastArgs != null)
             {
@@ -354,7 +349,7 @@ namespace DuckySetup
                 {
                     type = "installDone",
                     ok = false,
-                    error = "Installer did not finish. If Windows asked for permission, choose Yes and try again.",
+                    error = Stats.FailText(reason),
                 });
         }
 
