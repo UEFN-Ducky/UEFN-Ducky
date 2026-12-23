@@ -16,6 +16,8 @@ use regex::{Regex, RegexBuilder};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::api::Api;
+use crate::store::duckies::Who;
+use crate::store::sealed_files::Files;
 use crate::tools_web::text::unquote;
 
 /// Every response of the page's server carries it (`panel_httpd` `end_headers`): `/ducky`
@@ -219,6 +221,26 @@ async fn may_open(api: &Api, conv_id: &str) -> bool {
     }
 }
 
+/// `_open_if_sealed`: after a sign-in the background pass may not have reached this chat
+/// yet, so its sealed picture opens at the first look. Plain files ask nothing more.
+async fn open_for_signed_in(api: &Api, path: &Path) {
+    let sealed = {
+        let path = path.to_path_buf();
+        blocking(move || Ok(crate::store::sealed_file::is_sealed_file(&path))).await
+    };
+    if !matches!(sealed, Ok(true)) {
+        return;
+    }
+    let (Ok(store), Ok(who)) = (api.repos.store().await, api.repos.who().await) else { return };
+    open_sealed(&Files { store, root: api.repos.data_dir() }, path, &who).await;
+}
+
+/// A file that can't open (another account's, its key not here yet) is served as it is
+/// on disk, as before.
+async fn open_sealed(files: &Files<'_>, path: &Path, who: &Who) {
+    let _ = files.open_if_sealed(path.to_path_buf(), who).await;
+}
+
 /// A sync resolver run off the async workers.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
     tokio::task::spawn_blocking(work).await.map_err(|stopped| stopped.to_string())?
@@ -254,6 +276,7 @@ async fn answer(api: &Arc<Api>, headers: &HeaderMap, rel: &str, raw_rel: &str) -
         let (conv, name) = (found[1].to_string(), found[2].to_string());
         let open = may_open(api, &conv).await;
         let path = blocking(move || crate::files::media::resolve_chat_attachment(&conv, &name, open)).await.ok()?;
+        open_for_signed_in(api, &path).await;
         let reply = file_range(&path, headers, true).await?;
         return Some(reply.header(header::CONTENT_TYPE, mime(&path)).header(header::CACHE_CONTROL, "private, max-age=3600"));
     }
@@ -502,6 +525,43 @@ mod tests {
         let branch = &code[code.find("MODEL_FILES.captures(raw_rel)").unwrap()..code.find("starts_with(\"plugin-ui/\")").unwrap()];
         assert!(branch.contains("file_range(") && !branch.contains("ACCESS_CONTROL_ALLOW_ORIGIN"), "{branch}");
         assert!(code.contains("if !crate::api::router::may_read_files(&headers)"), "every file route checks its caller");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    async fn a_sealed_picture_of_the_signed_in_account_is_served_on_the_first_request() {
+        const PICTURE: &[u8] = b"\x89PNG a picture";
+        let dir = std::env::temp_dir().join(format!("ducky-serve-sealed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("chat")).unwrap();
+        let db = dir.join("ducky.db");
+        crate::store::migrate::ensure(&db).unwrap();
+        let store = crate::store::Store::open(&db).unwrap();
+        let files = Files { store: &store, root: &dir };
+        let alice = Who { id: "serve-sealed-alice".into(), entropy: b"alice".to_vec() };
+        let bob = Who { id: "serve-sealed-bob".into(), entropy: b"bob".to_vec() };
+        files.ensure_keypair(&alice).await.unwrap();
+        files.ensure_keypair(&bob).await.unwrap();
+        let (mine, other) = (dir.join("chat").join("mine.png"), dir.join("chat").join("other.png"));
+        for (path, owner) in [(&mine, &alice), (&other, &bob)] {
+            std::fs::write(path, PICTURE).unwrap();
+            assert!(files.seal_file(path.clone(), owner.id.clone()).await.unwrap());
+        }
+
+        for (path, served) in [(&mine, true), (&other, false)] {
+            open_sealed(&files, path, &alice).await;
+            let reply = file_range(path, &HeaderMap::new(), true).await.unwrap();
+            assert_eq!(reply.status, StatusCode::OK);
+            let body = axum::body::to_bytes(reply.body, usize::MAX).await.unwrap();
+            assert_eq!(body.as_ref() == PICTURE, served, "{}", path.display());
+        }
+
+        let source = include_str!("serve.rs");
+        let code = &source[..source.find("\nmod tests {").unwrap()];
+        let branch = &code[code.find("CHAT_ATTACHMENT.captures(rel)").unwrap()..code.find("WORKFLOW_MEDIA.captures(rel)").unwrap()];
+        let (opens, streams) = (branch.find("open_for_signed_in(api, &path).await"), branch.find("file_range("));
+        assert!(opens.is_some() && opens < streams, "the attachment opens before it streams: {branch}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

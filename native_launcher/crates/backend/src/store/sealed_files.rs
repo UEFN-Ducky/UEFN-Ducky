@@ -36,6 +36,9 @@ const KEYS_FILE: &str = "account_file_keys.json";
 
 /// One pass over the chat attachments at a time.
 static ARRANGING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// One first-look opening at a time: a page asks for a chat's pictures together, and the
+/// requests after the first find their file already open instead of opening the folder again.
+static OPENING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// (public key, private key sealed for the account), both as stored.
 type Pair = (String, String);
@@ -237,6 +240,29 @@ impl Files<'_> {
         self.open_in(folder, &Who { id: LOCAL.to_string(), entropy: seal::account_entropy(None) }).await
     }
 
+    /// The first look at chat attachment `path` (`conversation_attachments._open_if_sealed`):
+    /// its owner is signed in again but the background pass has not reached this chat yet,
+    /// so the chat's files sealed for `who` open now, and those sealed for this PC's
+    /// signed-out owner (the caller checked that the chat is `who`'s). Another account's
+    /// file stays sealed. True when `path` is plain afterwards.
+    pub async fn open_if_sealed(&self, path: PathBuf, who: &Who) -> Result<bool> {
+        let sealed = |path: PathBuf| blocking(move || Ok(file::is_sealed_file(&path)));
+        if !sealed(path.clone()).await? {
+            return Ok(true);
+        }
+        let _one = OPENING.lock().await;
+        if !sealed(path.clone()).await? {
+            return Ok(true);
+        }
+        let Some(folder) = path.parent().map(Path::to_path_buf) else { return Ok(false) };
+        // A key that is not here yet leaves the file locked for now; the next look tries again.
+        let _ = self.open_chat_folder(folder.clone(), &who.id, who).await;
+        if who.id != LOCAL {
+            let _ = self.open_local_folder(folder).await;
+        }
+        Ok(!sealed(path).await?)
+    }
+
     async fn set_arranged(&self, account: Option<String>) -> Result<()> {
         self.store
             .writer
@@ -315,5 +341,71 @@ impl Files<'_> {
         }
         let counts = [("attachments_opened", opened), ("attachments_sealed", sealed), ("attachments_left", left)];
         Ok(counts.into_iter().filter(|(_, n)| *n > 0).map(|(name, n)| (name.to_string(), json!(n))).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PICTURE: &[u8] = b"\x89PNG a picture";
+
+    /// A store and a chat folder holding `names`, each a picture, in a temp folder.
+    #[allow(clippy::disallowed_methods)]
+    fn chat(name: &str, names: &[&str]) -> (PathBuf, Store, Vec<PathBuf>) {
+        let dir = std::env::temp_dir().join(format!("ducky-sealed-files-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("chat")).unwrap();
+        let db = dir.join("ducky.db");
+        super::super::migrate::ensure(&db).unwrap();
+        let paths: Vec<PathBuf> = names.iter().map(|n| dir.join("chat").join(n)).collect();
+        for path in &paths {
+            std::fs::write(path, PICTURE).unwrap();
+        }
+        (dir.clone(), Store::open(&db).unwrap(), paths)
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    async fn the_first_look_at_a_sealed_picture_opens_its_chat_for_the_signed_in_owner_only() {
+        let (dir, store, paths) = chat("first-look", &["mine.png", "beside.png", "other.png"]);
+        let files = Files { store: &store, root: &dir };
+        let alice = Who { id: "first-look-alice".into(), entropy: b"alice".to_vec() };
+        let bob = Who { id: "first-look-bob".into(), entropy: b"bob".to_vec() };
+        files.ensure_keypair(&alice).await.unwrap();
+        files.ensure_keypair(&bob).await.unwrap();
+        let (mine, beside, other) = (&paths[0], &paths[1], &paths[2]);
+        assert!(files.seal_file(mine.clone(), alice.id.clone()).await.unwrap());
+        assert!(files.seal_file(beside.clone(), alice.id.clone()).await.unwrap());
+        assert!(files.seal_file(other.clone(), bob.id.clone()).await.unwrap());
+
+        assert!(files.open_if_sealed(mine.clone(), &alice).await.unwrap());
+        assert_eq!(std::fs::read(mine).unwrap(), PICTURE);
+        assert!(!file::is_sealed_file(beside), "the rest of the chat opens with it");
+
+        assert!(!files.open_if_sealed(other.clone(), &alice).await.unwrap());
+        assert_eq!(file::sealed_for(other).as_deref(), Some(bob.id.as_str()), "another account's file stays sealed");
+        assert_ne!(std::fs::read(other).unwrap(), PICTURE);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    async fn two_looks_at_once_both_find_the_picture_open() {
+        let (dir, store, paths) = chat("two-looks", &["a.png", "b.png"]);
+        let files = Files { store: &store, root: &dir };
+        let alice = Who { id: "two-looks-alice".into(), entropy: b"alice".to_vec() };
+        files.ensure_keypair(&alice).await.unwrap();
+        for path in &paths {
+            assert!(files.seal_file(path.clone(), alice.id.clone()).await.unwrap());
+        }
+        let (a, b) = tokio::join!(files.open_if_sealed(paths[0].clone(), &alice), files.open_if_sealed(paths[1].clone(), &alice));
+        assert!(a.unwrap() && b.unwrap());
+        for path in &paths {
+            assert_eq!(std::fs::read(path).unwrap(), PICTURE);
+        }
+        // A plain file answers at once.
+        assert!(files.open_if_sealed(paths[0].clone(), &alice).await.unwrap());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

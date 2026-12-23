@@ -138,7 +138,6 @@ store/projects.rs::has_rows | test: the Python importers asked it; only parity t
 store/projects.rs::kind_for | old: projects::kinds reads every project's kind at once
 store/projects.rs::replace_recent | old: the importer adds an older app's list below the newer ones with projects::add_older
 store/sealed_file.rs::read_sealed | test: reached only by sealed_files.rs read_bytes, which only tests use
-store/sealed_files.rs::open_chat_folder | lost: back in an account, a chat's pictures and files show broken until the background pass reaches them; files/serve.rs never opens a sealed file; old app: frontend/ui_web/conversation_attachments.py _open_if_sealed (:303) opened the chat's folder at the first read
 store/sealed_files.rs::open_file | test: arrange_chat_files opens files through sealed_file.rs open_to; only tests use this
 store/sealed_files.rs::read_bytes | test: only tests use it
 store/sealed_files.rs::seal_file | old: arrange_chat_files seals with sealed_file.rs seal_file directly (store/seal_pending.rs at sign-in and start)
