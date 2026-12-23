@@ -92,6 +92,8 @@ namespace DuckySetup
         public static string FailReason(string? log)
         {
             var t = (log ?? "").ToLowerInvariant();
+            if (IsUacDeclined(t))
+                return "uac_declined";
             if (t.Contains("being used by another process") || t.Contains("code 32.") || t.Contains("restartmanager found an application")
                 || Regex.IsMatch(t, @"\berror 32\b"))
                 return "file_in_use";
@@ -104,13 +106,43 @@ namespace DuckySetup
             return "";
         }
 
-        // The log's last line, as "unknown_<text>", when FailReason knows none of it: a bare
+        // Someone answered No to Windows' permission question (UAC): ERROR_CANCELLED, 1223.
+        public static bool IsUacDeclined(string? log)
+        {
+            var t = (log ?? "").ToLowerInvariant();
+            return t.Contains("canceled by the user") || t.Contains("cancelled by the user")
+                || t.Contains("code 1223.") || Regex.IsMatch(t, @"\berror 1223\b") || t.Contains("(1223)");
+        }
+
+        // What the error screen says for uac_declined: the install didn't break, it was refused.
+        public const string UacDeclinedText =
+            "Windows asked for permission to install UEFN Ducky, and the answer was No, so nothing was installed. "
+            + "Click Try again and choose Yes, or install it just for you.";
+
+        // Words for the person for a reason that is theirs to fix, "" for the rest.
+        public static string ReasonText(string? reason) => reason == "uac_declined" ? UacDeclinedText : "";
+
+        // Lines Inno writes at the end of every log, failed or not: "Log closed." was the
+        // reason of 5 failures on Nov 26 2026. A message box's header, and its answer, too.
+        static readonly string[] ClosingLines =
+        {
+            "log closed", "deinitializing setup", "user chose ", "defaulting to ", "message box (",
+            "need to restart windows", "rolling back changes", "starting the uninstallation process",
+            "uninstallation process succeeded", "exit code",
+        };
+
+        // A log line without its timestamp ("2026-11-06 10:12:33.120   ..."), lower case.
+        static string Untimed(string line) => Regex.Replace(line.Trim().ToLowerInvariant(), @"^[\d\-:. ]+", "");
+
+        static bool Closing(string untimed) => ClosingLines.Any(c => untimed.StartsWith(c, StringComparison.Ordinal));
+
+        // The log's last real line, as "unknown_<text>", when FailReason knows none of it: a bare
         // exit_4 told us nothing. 32 characters, so exit_4.unknown_... stays within 48.
         public static string UnknownReason(string? log)
         {
-            var line = (log ?? "").Replace("\r", "").Split('\n').Select(l => l.Trim()).LastOrDefault(l => l.Length > 0) ?? "";
-            // Inno log lines start with a timestamp: "2026-11-06 10:12:33.120   ...".
-            var text = Regex.Replace(Regex.Replace(line.ToLowerInvariant(), @"^[\d\-:. ]+", ""), @"[^a-z0-9]+", "_").Trim('_');
+            var line = (log ?? "").Replace("\r", "").Split('\n').Select(Untimed)
+                .LastOrDefault(l => Regex.IsMatch(l, "[a-z0-9]") && !Closing(l)) ?? "";
+            var text = Regex.Replace(line, @"[^a-z0-9]+", "_").Trim('_');
             return text.Length == 0 ? "unknown" : "unknown_" + (text.Length > 32 ? text.Substring(0, 32).TrimEnd('_') : text);
         }
 
@@ -185,6 +217,9 @@ namespace DuckySetup
             var host = HostFailReason(hostLog);
             if (host.Length > 0)
                 return host;
+            var engine = FailReason(engineLog);
+            if (engine.Length > 0)
+                return engine;
             return engineLog.Trim().Length == 0 ? "no_log" : "";
         }
 

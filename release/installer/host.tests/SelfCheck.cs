@@ -422,6 +422,31 @@ namespace DuckySetup.Tests
             Check(unknown == "unknown_exception_something_odd_broke_he" && Stats.FailCode(4, unknown).Length <= 48, "exit_4: unknown_ last line, fits usage_events");
             Check(Stats.UnknownReason("") == "unknown" && Stats.UnknownReason(null) == "unknown" && Stats.UnknownReason("12:00:01.5 ") == "unknown", "exit_4: empty log");
 
+            // Nov 26 2026: 5 failures were named "Log closed.", the last line of every Inno log.
+            var innoEnd = string.Join("\r\n", new[]
+            {
+                "2026-11-26 18:40:02.511   Extracting temporary file: C:\\Users\\a\\AppData\\Local\\Temp\\is-ABC.tmp\\x.dll",
+                "2026-11-26 18:40:02.902   Exception message:",
+                "2026-11-26 18:40:02.902   Defaulting to OK for suppressed message box (OK):",
+                "                          Internal error: Expected uninstall log file not found",
+                "2026-11-26 18:40:02.910   Rolling back changes.",
+                "2026-11-26 18:40:02.950   Deinitializing Setup.",
+                "2026-11-26 18:40:02.981   Log closed.",
+                "",
+            });
+            Check(Stats.UnknownReason(innoEnd) == "unknown_internal_error_expected_uninstal", "exit_4: the reason is the line before the closing ones");
+            Check(Stats.UnknownReason("2026-11-26 18:40:02.950   Deinitializing Setup.\r\n2026-11-26 18:40:02.981   Log closed.") == "unknown"
+                && Stats.UnknownReason("Message box (OK):\r\nThe disk is not ready.\r\nUser chose OK.\r\nLog closed.") == "unknown_the_disk_is_not_ready", "exit_4: only closing lines, and a message box's text");
+
+            // A No to Windows' permission question has its own name and its own words on screen.
+            Check(Stats.FailReason("System.ComponentModel.Win32Exception (1223): The operation was canceled by the user.") == "uac_declined"
+                && Stats.HostFailReason("System.ComponentModel.Win32Exception (1223): The operation was canceled by the user.") == "uac_declined"
+                && Stats.FailReason("ShellExecuteEx failed; code 1223.") == "uac_declined"
+                && Stats.FailReason("error 12234") == "", "UAC No is uac_declined");
+            Check(Stats.ExitOneReason("2026-11-26 18:40:02.902   ShellExecuteEx failed; code 1223.\r\nLog closed.", "") == "uac_declined"
+                && Stats.FailCode(1, "uac_declined") == "exit_1.uac_declined", "exit_1: the engine log's UAC No");
+            Check(Stats.ReasonText("uac_declined") == Stats.UacDeclinedText && Stats.UacDeclinedText.Contains("No") && Stats.ReasonText("disk_full") == "", "UAC No is said on screen");
+
             // Downloads paused: a feed that clears after 2 checks goes on with the install.
             var answers = new Queue<StoreRelease>(new[] { new StoreRelease { Paused = true }, new StoreRelease { Version = "1.2.488" } });
             var pauseWaits = new List<int>();
