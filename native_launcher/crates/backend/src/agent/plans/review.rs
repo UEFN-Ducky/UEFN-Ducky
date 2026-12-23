@@ -168,18 +168,12 @@ impl Advice for SizeCaps<'_> {
     }
 }
 
-/// Review with the plan project's memory index (`skills::memory::list_entries`, loaded by
-/// the caller: review itself never waits on the store) and, when given, the size caps.
-pub struct ReviewAdvice<'a> {
-    pub entries: &'a [Value],
-    pub caps: Option<&'a Path>,
-}
-impl Advice for ReviewAdvice<'_> {
-    fn near_cap(&self, paths: &[String]) -> Vec<(String, usize, usize)> {
-        self.caps.map(|root| near_size_cap(paths, root)).unwrap_or_default()
-    }
+/// Review with the project's memory index (`skills::memory::list_entries`), loaded by the
+/// caller: review itself never waits on the store.
+pub struct MemoryAdvice<'a>(pub &'a [Value]);
+impl Advice for MemoryAdvice<'_> {
     fn read_first(&self, text: &str) -> Vec<String> {
-        crate::skills::memory::suggest_entries(self.entries, text, READ_FIRST_MAX).into_iter().filter(|n| !n.trim().is_empty()).collect()
+        crate::skills::memory::suggest_entries(self.0, text, READ_FIRST_MAX)
     }
 }
 
@@ -364,10 +358,10 @@ mod tests {
         ];
         let hint = "Add `Read first: spawns`";
         let said = |advice: &dyn Advice| plan_review(&plan, advice).iter().any(|r| r["issue"] == hint);
-        assert!(said(&ReviewAdvice { entries: &entries, caps: None }));
+        assert!(said(&MemoryAdvice(&entries)));
         assert!(!said(&NoAdvice));
         let read = json!({"nodes": [{"id": "A", "content": "A", "status": "pending", "assignee": "m1", "body_markdown": "Owns. **Files:** `src/a.rs`",
             "children": [{"id": "a1", "content": "Fix spawn pads", "status": "pending", "body_markdown": format!("{body} Read first: spawns"), "children": []}]}]});
-        assert!(!plan_review(&read, &ReviewAdvice { entries: &entries, caps: None }).iter().any(|r| r["issue"] == hint), "already says it");
+        assert!(!plan_review(&read, &MemoryAdvice(&entries)).iter().any(|r| r["issue"] == hint), "already says it");
     }
 }

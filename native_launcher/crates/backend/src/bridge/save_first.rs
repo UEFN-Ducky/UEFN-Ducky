@@ -81,25 +81,26 @@ pub async fn reload_level_after_clean_build(chat: &str) -> Option<Value> {
 
 /// Save every dirty package through the listener when it answers its health check within
 /// 0.5 s. Best-effort: offline or a failed save leaves the watchdog to press the prompt.
-pub async fn presave_dirty_packages() {
+/// Some: what to say about a save that failed.
+pub async fn presave_dirty_packages() -> Option<String> {
     if verse_skip_active().await {
-        return;
+        return None;
     }
     let client = listener();
-    if client.health(0.5).await.is_none() {
-        return;
-    }
-    let _ = client.send("", "save_all_dirty", &json!({"content": true, "maps": true}), 30.0).await;
+    client.health(0.5).await?;
+    let failed = client.send("", "save_all_dirty", &json!({"content": true, "maps": true}), 30.0).await.err()?;
+    Some(format!("UEFN's open changes were not saved first ({}), so this ran on what UEFN had saved before.", failed.message()))
 }
 
 /// `workflow::request`'s wrapper: a `compileProject` or `pushChanges` saves first and is
-/// watched for the Save prompt; every other command runs as it is.
-pub async fn around<F: Future>(command: &str, work: F) -> F::Output {
+/// watched for the Save prompt; every other command runs as it is. With the work's answer:
+/// [`presave_dirty_packages`]' words when that save failed.
+pub async fn around<F: Future>(command: &str, work: F) -> (F::Output, Option<String>) {
     if !matches!(command, "compileProject" | "pushChanges") {
-        return work.await;
+        return (work.await, None);
     }
-    presave_dirty_packages().await;
-    with_save_watchdog(work).await
+    let unsaved = presave_dirty_packages().await;
+    (with_save_watchdog(work).await, unsaved)
 }
 
 /// Run `work`, pressing what UEFN puts up meanwhile: a Save prompt, then a message box with

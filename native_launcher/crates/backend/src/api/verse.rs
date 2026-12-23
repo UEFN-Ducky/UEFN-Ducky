@@ -203,8 +203,9 @@ pub async fn compile_verse_project(api: Arc<Api>, _args: Fields) -> Result<Value
         return Err("Not connected to Verse Workflow Server — open project in UEFN".into());
     }
     let (place, _) = named(&api, &Fields::new()).await?;
-    let built = tokio::time::timeout(workflow::LIMIT, island_build(&api, &place, false)).await;
-    let built = built.unwrap_or_else(|_| Err("Verse workflow request timed out: compileProject".into()))?;
+    // UEFN's Save prompt is pressed only while the person waits here (as in `compile_verse_steps`).
+    let waited = crate::bridge::save_first::with_save_watchdog(tokio::time::timeout(workflow::LIMIT, island_build(&api, &place, false)));
+    let built = Box::pin(waited).await.unwrap_or_else(|_| Err("Verse workflow request timed out: compileProject".into()))?;
     let Value::Object(mut built) = built else {
         return Err("Unexpected compileProject result".into());
     };
@@ -364,8 +365,7 @@ async fn island_build(api: &Arc<Api>, place: &Place, agent: bool) -> Out {
 /// several calls can wait for one build, and one can end with nobody waiting.
 async fn build_verse(api: Arc<Api>, root: String, agent: bool) -> Out {
     let (began, clock) = (std::time::SystemTime::now(), std::time::Instant::now());
-    crate::bridge::save_first::presave_dirty_packages().await;
-    let out = workflow::request(&api, "compileProject", json!({}), FLIGHT_LIMIT).await;
+    let out = workflow::build(&api, FLIGHT_LIMIT).await;
     if let Ok(result) = &out {
         let errors = int(&result["numErrors"]);
         if agent {

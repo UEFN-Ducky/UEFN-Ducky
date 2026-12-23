@@ -372,7 +372,6 @@ mod tests {
         assert_eq!(bundle_of(&json!({"kind": "bundle", "workflows": []})), Err("A folder template needs at least one workflow.".into()));
         let one = bundle_of(&json!({"name": "T", "workflows": [{"name": "w"}]})).unwrap().unwrap();
         assert_eq!(one["root"], "T");
-        assert_eq!(one["root"], "T");
     }
 
     /// What a host answers for a Meshy plugin that adds one template, and one with no plugin.

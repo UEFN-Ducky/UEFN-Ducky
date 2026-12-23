@@ -74,8 +74,8 @@ pub fn routes(api: Arc<Api>) -> Router {
         if body["reload"] == true {
             return Json(json!({"reloaded": save_first::reload_level_after_clean_build("").await}));
         }
-        let ran = save_first::around(body["command"].as_str().unwrap_or_default(), async { true }).await;
-        Json(json!({"ran": ran}))
+        let (ran, unsaved) = save_first::around(body["command"].as_str().unwrap_or_default(), async { true }).await;
+        Json(unsaved.map_or_else(|| json!({"ran": ran}), |why| json!({"ran": ran, "unsaved": why})))
     };
     // The island watch's host and the lock guard: `uefn_running` stands for the process check.
     let island = move |Json(body): Json<Value>| async move {

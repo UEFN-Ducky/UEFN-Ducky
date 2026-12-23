@@ -37,7 +37,7 @@ agent/cli/tick_claim.rs::probe | test the parity probe
 agent/mod.rs::routes | test the parity probe routes, built only with DUCKY_TESTS_ISOLATED_APPDATA
 agent/plans/mod.rs::probe | test the parity probe
 agent/plans/mod.rs::routes | test the parity probe route
-agent/plans/review.rs::CAPS | later the "add a Split: step first" size-cap advice, switched off on purpose (tools/panel/plans.rs: review advice is off, NoAdvice); SizeCaps turns it back on for plans in Ducky's own repo
+agent/plans/review.rs::CAPS | later the "add a Split: step first" size-cap advice, switched off on purpose (tools/panel/plans.rs: it only knows Ducky's own repo); SizeCaps turns it back on for plans there
 agent/plans/review.rs::MAX_LINES | later the size-cap advice, off on purpose (see CAPS)
 agent/plans/review.rs::NEAR_CAP | later the size-cap advice, off on purpose (see CAPS)
 agent/plans/review.rs::SizeCaps | later the size-cap advice, off on purpose (see CAPS)

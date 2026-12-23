@@ -3,8 +3,8 @@
 //! move steps, and the plan templates (found by id or title), on `agent::plans` (its
 //! `save_plan` runs `after_save`).
 //!
-//! ponytail: review advice (files near their size cap, `Read first:` memory names) is off,
-//! as in `agent::plans` (`NoAdvice`). A member's tick passes the tick gate
+//! ponytail: the review's advice on files near their size cap is off: it only knows Ducky's
+//! own repo (`review::SizeCaps`). A member's tick passes the tick gate
 //! (`files::tick_gate`) first; a new plan may carry a swarm suggestion
 //! (`agent::teams::swarm_create::suggest_swarm`). The window's active chat (`get_active_conv_id`) is not a caller here: a call names its
 //! chat or carries its identity.
@@ -14,7 +14,7 @@ use std::path::Path;
 
 use serde_json::{json, Map, Value};
 
-use crate::agent::plans::review::{with_plan_review, NoAdvice};
+use crate::agent::plans::review::{with_plan_review, MemoryAdvice};
 use crate::agent::plans::rules::{self, Actor, NodeEdit};
 use crate::agent::plans::tree::{self, s, Doc};
 use crate::agent::plans::{store, team, ticks};
@@ -119,6 +119,13 @@ pub(super) async fn project_root(api: &Api) -> String {
         Ok(settings) => s(settings.get("uefn_project_root")).trim().to_string(),
         Err(_) => String::new(),
     }
+}
+
+/// The project's memory index, for the review's `Read first:` advice; empty when it can't
+/// be read.
+async fn memory_index(api: &Api, root: &str) -> Vec<Value> {
+    let Ok(store) = api.repos.store().await else { return Vec::new() };
+    crate::skills::memory::list_entries(store, root).await.unwrap_or_default()
 }
 
 /// A string argument that was sent (None when missing or null).
@@ -323,9 +330,10 @@ async fn ducky_plan_add_node(args: Value, who: Value) -> Value {
         Ok(plan) => plan,
         Err(err) => return reply(&args, &json!({"ok": false, "error": err})),
     };
+    let memory = memory_index(api, &root).await;
     let out = finish(api, plan, |plan| {
         let added = tree::flatten(tree::nodes_of(plan)).into_iter().rev().find(|n| n["content"] == json!(content));
-        with_plan_review(edit_result(plan, added), plan, &NoAdvice)
+        with_plan_review(edit_result(plan, added), plan, &MemoryAdvice(&memory))
     }, &cid)
     .await;
     reply(&args, &out)
@@ -395,10 +403,11 @@ async fn ducky_plan_update_node(args: Value, who: Value) -> Value {
     let node_id = arg_str(&args, "node_id");
     let status = arg_str(&args, "status");
     let reviewed = given(&args, "content").is_some() || given(&args, "kind").is_some() || sent(&args, "after").is_some() || sent(&args, "assignee").is_some();
+    let memory = if reviewed { memory_index(api, &root).await } else { Vec::new() };
     let out = finish(api, plan, |plan| {
         let mut result = edit_result(plan, find(plan, &node_id));
         if reviewed {
-            result = with_plan_review(result, plan, &NoAdvice);
+            result = with_plan_review(result, plan, &MemoryAdvice(&memory));
         }
         let closed = if status == "completed" || status == "cancelled" { sections_closed_by(plan, &node_id) } else { Vec::new() };
         if !closed.is_empty() {
@@ -536,7 +545,7 @@ async fn ducky_create_plan(args: Value, who: Value) -> Value {
         out["swarm_suggestion"] = suggestion;
     }
     let out = with_tick(api, out, &plan, &cid).await;
-    reply(&args, &with_plan_review(out, &plan, &NoAdvice))
+    reply(&args, &with_plan_review(out, &plan, &MemoryAdvice(&memory_index(api, &root).await)))
 }
 
 async fn ducky_update_plan(args: Value, who: Value) -> Value {
@@ -575,7 +584,7 @@ async fn ducky_update_plan(args: Value, who: Value) -> Value {
     }
     let mut out = with_tick(api, out, &plan, &cid).await;
     if nodes.is_some() {
-        out = with_plan_review(out, &plan, &NoAdvice);
+        out = with_plan_review(out, &plan, &MemoryAdvice(&memory_index(api, &root).await));
     }
     reply(&args, &out)
 }

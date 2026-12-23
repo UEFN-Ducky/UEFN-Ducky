@@ -15,7 +15,7 @@
 mod artifacts;
 pub mod code;
 pub mod live_runs;
-mod media;
+pub(crate) mod media;
 mod seat;
 pub mod steps;
 
