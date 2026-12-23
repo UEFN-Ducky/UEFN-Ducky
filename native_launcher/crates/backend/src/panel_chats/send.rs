@@ -403,6 +403,8 @@ async fn turns(api: Arc<Api>, conv_id: String, mut mode: String, first: Option<(
     let reason = if cancel.is_set() { "cancelled" } else { "done" };
     tokio::spawn(async move {
         RUNS.wait_for_idle(&conv_id, std::time::Duration::from_secs(30)).await;
+        // A member turn's slot ends with its run: the seat line counts running seats from it.
+        crate::api::health::admission::release(&conv_id);
         // A stopped run takes no next turn, and a coding agent's stays busy until its agent
         // has ended. What came for the chat in those seconds starts it again now, as it did
         // while a stopped chat read idle at once (Dec 10 2026).
@@ -428,9 +430,25 @@ fn run_waiting(api: Arc<Api>, conv_id: String, mode: String) {
 }
 
 /// An agent's, a workflow's or the keeper's start of a chat (`start_chat`): the same run as a
-/// person's send. `first` is the message and the files on it.
+/// person's send. `first` is the message and the files on it. A team member's turn takes its
+/// slot, and starts with the PC's memory when that is short ([`with_memory_note`]).
 pub async fn agent_turns(api: Arc<Api>, conv_id: String, mode: String, (first, attachments): (String, Vec<Value>), cancel: Cancel) {
+    let first = with_memory_note(&api, &conv_id, first).await;
     turns(api, conv_id, mode, Some((first, TurnExtras { attachments, ..TurnExtras::default() })), cancel).await;
+}
+
+/// A member's agent-started turn under the memory line: its task starts with the free memory
+/// and the biggest programs, so it keeps its work light, and the windows hear the warning once
+/// per spell. It never waits and is never refused.
+async fn with_memory_note(api: &Api, conv_id: &str, first: String) -> String {
+    let (task, warning) = crate::api::health::admission::start_note(api, conv_id, "agent").await;
+    if let Some(warning) = warning {
+        api.publish(vec![warning]);
+    }
+    match task {
+        Some(task) => format!("{task}\n\n{first}"),
+        None => first,
+    }
 }
 
 /// `run_message` for a person's send: the run id, "queued" (the chat runs), HELD_FOR_MODEL
@@ -842,6 +860,43 @@ mod tests {
         assert_eq!((next, spent), (vec!["and also this".to_string()], false));
         let mut none = false;
         assert!(after_turn(&conv, "agent", false, &mut none).is_empty() && !none, "no ask, nothing to run");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_member_turn_starts_with_the_memory_words_only_when_memory_is_short() {
+        use crate::api::health::admission;
+        let dir = std::env::temp_dir().join(format!("ducky-send-memory-{}", uuid4()));
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        let (low, roomy) = (format!("member-low-{}", uuid4()), format!("member-roomy-{}", uuid4()));
+        admission::pretend(&low, "member", 0.4, 16.0);
+        admission::pretend(&roomy, "member", 50.0, 64.0);
+        let said = with_memory_note(&api, &low, "Do your point.".into()).await;
+        assert!(said.starts_with("[Ducky] Low RAM: 0.4 GB of 16 GB free."), "{said}");
+        assert!(said.ends_with("\n\nDo your point."), "the task itself follows the words");
+        assert_eq!(with_memory_note(&api, &roomy, "Do your point.".into()).await, "Do your point.");
+        admission::release(&low);
+        admission::release(&roomy);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_agent_started_member_turn_holds_its_slot_until_its_run_ends() {
+        use crate::api::health::admission;
+        let dir = std::env::temp_dir().join(format!("ducky-send-slot-{}", uuid4()));
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        let conv = format!("member-slot-{}", uuid4());
+        admission::pretend(&conv, "member", 0.4, 16.0);
+        // Stopped before it starts: the run takes its slot, runs no turn, and ends.
+        let (stop, cancel) = Cancel::new();
+        stop.send(true).unwrap();
+        agent_turns(Arc::clone(&api), conv.clone(), "agent".into(), ("Do your point.".into(), Vec::new()), cancel).await;
+        assert!(admission::holds(&conv), "the seat line counts the member's turn");
+        let deadline = std::time::Instant::now() + Duration::from_secs(40);
+        while admission::holds(&conv) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!admission::holds(&conv), "the run's end frees the slot");
         let _ = std::fs::remove_dir_all(dir);
     }
 

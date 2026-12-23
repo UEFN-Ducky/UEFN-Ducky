@@ -10,8 +10,8 @@
 //! The app's one line ([`start_seat`]): the keeper's wake of a team seat asks it, a run's end
 //! ([`seat_turn_ended`]) and its own timer (the next wave, the lag watch) drain it, and the
 //! card's "Run at once" sets its cap ([`set_cap`]). A chat the person writes to never waits
-//! here. Its slots are the seats it started, each held until its turn ends (Hand-off:
-//! `api/health_admission.rs` — a `pub fn held() -> Vec<String>` of its member slots).
+//! here. Its slots are the seats it started, each held until its turn ends, and every member
+//! turn admission holds (`api/health_admission.rs`), wherever it started.
 //!
 //! ponytail: no `restart` yet: a dead host's seat needs the keeper's `run_message`.
 
@@ -273,25 +273,36 @@ impl Line {
 const WATCH_MS: u64 = 500;
 const DRAIN_EVERY: u32 = 10;
 
-/// The app's slots until admission's own has a Rust twin: the seats this line started, each
-/// held until its turn ends; a seat's agent runs while its chat runs a turn.
+/// The app's slots: the seats this line started, each held until its turn ends, and the member
+/// turns admission holds; a seat's agent runs while its chat runs a turn.
 struct Started {
     held: BTreeSet<String>,
     runs: fn(&str) -> bool,
+    /// The member turns admission holds, and freeing one of them.
+    admitted: fn() -> Vec<String>,
+    free: fn(&str),
 }
 
 impl Default for Started {
     fn default() -> Self {
-        Started { held: BTreeSet::new(), runs: |conv| crate::agent::turn::state::RUNS.is_running(conv) }
+        Started {
+            held: BTreeSet::new(),
+            runs: |conv| crate::agent::turn::state::RUNS.is_running(conv),
+            admitted: crate::api::health::admission::held,
+            free: crate::api::health::admission::release,
+        }
     }
 }
 
 impl Slots for Started {
     fn held(&self) -> Vec<String> {
-        self.held.iter().cloned().collect()
+        let mut held = self.held.clone();
+        held.extend((self.admitted)());
+        held.into_iter().collect()
     }
     fn release(&mut self, conv: &str) {
         self.held.remove(conv);
+        (self.free)(conv);
     }
     fn agent_running(&self, conv: &str) -> bool {
         (self.runs)(conv)
@@ -773,7 +784,7 @@ mod tests {
     }
 
     fn running_queue() -> Mutex<Queue> {
-        Mutex::new(Queue { slots: Started { held: BTreeSet::new(), runs: |_| true }, ..Queue::default() })
+        Mutex::new(Queue { slots: Started { held: BTreeSet::new(), runs: |_| true, admitted: Vec::new, free: |_| {} }, ..Queue::default() })
     }
 
     #[test]
@@ -794,6 +805,39 @@ mod tests {
         let want: Vec<(String, String)> = [("a", "task a"), ("a", "more"), ("b", "task b2")].iter().map(|(c, t)| (c.to_string(), t.to_string())).collect();
         assert_eq!(seen.starts, want);
         assert!(lock(&queue).line.waiting_seats().is_empty());
+    }
+
+    #[test]
+    fn the_line_counts_member_turns_admission_holds_toward_its_cap() {
+        // Two member turns started elsewhere (an agent_send delivery) already run.
+        let queue = Mutex::new(Queue {
+            slots: Started { held: BTreeSet::new(), runs: |_| true, admitted: || vec!["m1".to_string(), "m2".to_string()], free: |_| {} },
+            ..Queue::default()
+        });
+        let mut seen = Seen::default();
+        {
+            let mut guard = lock(&queue);
+            let q = &mut *guard;
+            q.line.set_run_at_once(Some(3), &mut q.slots, 0.0);
+            assert_eq!(q.line.status(&mut q.slots, 0.0, 4)["running"], 2);
+        }
+        assert_eq!(ask(&queue, "a", "task a", 0.0, &mut seen), "started");
+        assert_eq!(ask(&queue, "b", "task b", 0.0, &mut seen), "queued", "the cap counts the two as running");
+    }
+
+    #[tokio::test]
+    async fn the_apps_slots_are_admissions_member_slots() {
+        use crate::api::health::admission;
+        let dir = std::env::temp_dir().join(format!("ducky-seat-slots-{}", crate::api::uuid4()));
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        let conv = format!("member-seat-{}", crate::api::uuid4());
+        admission::pretend(&conv, "member", 50.0, 64.0);
+        admission::start_note(&api, &conv, "agent").await;
+        let mut slots = Started::default();
+        assert!(slots.held().contains(&conv), "a member turn admission holds is a running seat");
+        slots.release(&conv); // a stale slot the line frees is freed in admission too
+        assert!(!admission::holds(&conv) && !slots.held().contains(&conv));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

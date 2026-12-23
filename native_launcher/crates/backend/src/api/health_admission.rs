@@ -5,7 +5,12 @@
 //! seat queue counts running member turns from it. When free RAM is under the warning line
 //! (`agent_min_free_ram_gb`, default 15% of the PC's RAM kept between 1.5 and 6 GB; env
 //! `UEFN_DUCKY_AGENT_MIN_FREE_RAM_GB` wins), one warning naming the biggest memory users
-//! goes out; the next only after memory recovered above the line and dropped again.
+//! goes out; the next only after memory recovered above the line and dropped again. Every
+//! member turn that starts under the line also starts with those words ([`start_note`]), so
+//! it keeps its work light; nobody waits and nothing is refused.
+//!
+//! Free memory and the biggest programs are `app_services::low_memory`'s: one measurement,
+//! from the OS, never from UEFN.
 //!
 //! ponytail: the warning leaves out `low_memory.uefn_growth_line` (UEFN's growth since its
 //! island loaded): the editor gateway that measures it is not here yet.
@@ -18,6 +23,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::Api;
+use crate::app_services::low_memory;
 use crate::proc;
 
 pub const START_FREE_GB: f64 = 6.0;
@@ -25,16 +31,16 @@ pub const MIN_START_FREE_GB: f64 = 1.5;
 pub const START_FREE_SHARE: f64 = 0.15;
 const FLOOR_EVERY: Duration = Duration::from_secs(10);
 const ROLE_TTL: Duration = Duration::from_secs(10);
-const GB: f64 = 1024.0 * 1024.0 * 1024.0;
-pub const DUCKY_LABEL: &str = "UEFN Ducky + agents";
-/// Windows' own memory accounting, not programs the person can close.
-const NOT_PROGRAMS: [&str; 6] = ["system", "registry", "memory compression", "secure system", "idle", "system idle process"];
+pub const DUCKY_LABEL: &str = low_memory::DUCKY_LABEL;
 
 static RUNNING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
 static ROLES: LazyLock<Mutex<HashMap<String, (Instant, &'static str)>>> = LazyLock::new(Mutex::default);
 static FLOOR: Mutex<Option<(Instant, f64)>> = Mutex::new(None);
 /// A warning went out and memory has not recovered since.
 static WARNED: AtomicBool = AtomicBool::new(false);
+/// Tests' stand-in memory readings `(free, total)` GB, by chat: never the real PC's.
+#[cfg(test)]
+static PRETEND_RAM: LazyLock<Mutex<HashMap<String, (f64, f64)>>> = LazyLock::new(Mutex::default);
 
 fn running() -> std::sync::MutexGuard<'static, HashSet<String>> {
     RUNNING.lock().unwrap_or_else(|e| e.into_inner())
@@ -47,16 +53,32 @@ fn round(value: f64, places: i32) -> f64 {
 
 /// Physical memory free now, in GB; infinite when it can't be read (never warn on a guess).
 pub fn free_memory_gb() -> f64 {
-    match proc::memory() {
-        (0, _) => f64::INFINITY,
-        (_, free) => free as f64 / GB,
-    }
+    low_memory::ram_gb().map_or(f64::INFINITY, |(free, _)| free)
 }
 
 /// ponytail: the PC's usable RAM (GlobalMemoryStatusEx), a little under Python's
 /// installed RAM (GetPhysicallyInstalledSystemMemory); the default line moves by a few MB.
 fn total_memory_gb() -> f64 {
-    proc::memory().0 as f64 / GB
+    low_memory::ram_gb().map_or(0.0, |(_, total)| total)
+}
+
+/// `(free, total, stand_in)` GB for a turn of `conv`: a test's stand-in, else the PC's. A
+/// stand-in leaves the one-per-spell warning alone: its own test steps through it.
+#[cfg_attr(not(test), allow(unused_variables))]
+fn ram(conv: &str) -> (f64, f64, bool) {
+    #[cfg(test)]
+    if let Some((free, total)) = PRETEND_RAM.lock().unwrap_or_else(|e| e.into_inner()).get(conv).copied() {
+        return (free, total, true);
+    }
+    let (free, total) = low_memory::ram_gb().unwrap_or((f64::INFINITY, 0.0));
+    (free, total, false)
+}
+
+/// Tests: `conv` has this team role and its turns see this much memory.
+#[cfg(test)]
+pub(crate) fn pretend(conv: &str, role: &'static str, free_gb: f64, total_gb: f64) {
+    ROLES.lock().unwrap_or_else(|e| e.into_inner()).insert(conv.to_string(), (Instant::now(), role));
+    PRETEND_RAM.lock().unwrap_or_else(|e| e.into_inner()).insert(conv.to_string(), (free_gb, total_gb));
 }
 
 /// 15% of the PC's RAM, at least 1.5 GB and at most 6 GB (8 GB → 1.5, 16 → 2.4, 32 → 4.8).
@@ -103,25 +125,49 @@ async fn counts(api: &Api, conv_id: &str, source: &str) -> bool {
     !matches!(source, "person" | "stop" | "answer") && matches!(role(api, conv_id).await, "sub_lead" | "member")
 }
 
-/// Always true: the turn starts now. A member turn takes a slot (`release` frees it), and
-/// under the warning line one warning goes to `push`.
-pub async fn may_start(api: &Api, conv_id: &str, source: &str, push: Option<&(dyn Fn(Value) + Sync)>) -> bool {
+/// A turn starts (`admission.may_start`): a member's or sub-lead's agent-started turn takes
+/// its slot, and while free memory is under the warning line it answers the words that
+/// turn's task starts with (every such turn) and the windows' warning (once per spell).
+/// Never holds or refuses the turn.
+pub async fn start_note(api: &Api, conv_id: &str, source: &str) -> (Option<String>, Option<Value>) {
     if !counts(api, conv_id, source).await {
-        return true;
+        return (None, None);
     }
     running().insert(conv_id.to_string());
-    if let Some(push) = push {
-        let (free, floor) = (free_memory_gb(), min_free_gb(api).await);
-        if let Some(warning) = warning(conv_id, free, floor, total_memory_gb(), || biggest(5)) {
-            push(warning);
+    let floor = min_free_gb(api).await;
+    let conv = conv_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        let (free, total, stand_in) = ram(&conv);
+        if free >= floor {
+            if !stand_in {
+                WARNED.store(false, Ordering::SeqCst);
+            }
+            return (None, None);
         }
-    }
-    true
+        let top = biggest(5);
+        let task = task_words(&describe(free, total, &top));
+        let event = if stand_in { None } else { warning(&conv, free, floor, total, move || top) };
+        (Some(task), event)
+    })
+    .await
+    .unwrap_or((None, None))
+}
+
+/// The words a member's task starts with while memory is short.
+pub fn task_words(said: &str) -> String {
+    format!("[Ducky] {said} Keep this turn light on memory: no big builds, test runs or extra programs unless your task needs them.")
 }
 
 /// The chat holds a member slot (it must `release` it when its turn ends).
 pub fn holds(conv_id: &str) -> bool {
     running().contains(conv_id)
+}
+
+/// Every chat holding a member slot: the seat line counts its running seats from them.
+pub fn held() -> Vec<String> {
+    let mut held: Vec<String> = running().iter().cloned().collect();
+    held.sort();
+    held
 }
 
 /// The chat's turn ended (or never started): free its slot.
@@ -135,45 +181,17 @@ pub fn snapshot() -> Value {
 }
 
 /// `low_memory.biggest`: the `n` programs holding the most private memory (`[{name, gb}]`);
-/// Ducky's whole process tree is one row, other programs are summed by name without ".exe".
+/// Ducky's whole process tree is one row, other programs are summed by name. Blocks.
 pub fn biggest(n: usize) -> Vec<Value> {
-    let procs = proc::table();
-    let mine: HashSet<i64> = proc::tree(&procs, i64::from(std::process::id())).into_iter().collect();
-    let (mut by_name, mut order, mut ducky): (HashMap<String, u64>, Vec<String>, u64) = Default::default();
-    let mut add = |name: String, size: u64| {
-        if !by_name.contains_key(&name) {
-            order.push(name.clone());
-        }
-        *by_name.entry(name).or_default() += size;
-    };
-    for (pid, process) in &procs {
-        if mine.contains(pid) {
-            ducky += process.private;
-        } else if !process.name.is_empty() && !NOT_PROGRAMS.contains(&process.name.to_lowercase().as_str()) {
-            let name = &process.name;
-            let cut = name.len().checked_sub(4).filter(|at| name.is_char_boundary(*at) && name[*at..].eq_ignore_ascii_case(".exe"));
-            add(name[..cut.unwrap_or(name.len())].to_string(), process.private);
-        }
-    }
-    if ducky > 0 {
-        add(DUCKY_LABEL.to_string(), ducky);
-    }
-    order.sort_by(|a, b| by_name[b].cmp(&by_name[a]));
-    order.into_iter().take(n).map(|name| {
-        let gb = round(by_name[&name] as f64 / GB, 1);
-        json!({"name": name, "gb": gb})
-    }).collect()
+    let rows = low_memory::biggest(&proc::table(), i64::from(std::process::id()), n);
+    rows.into_iter().map(|(name, gb)| json!({"name": name, "gb": gb})).collect()
 }
 
 /// `low_memory.describe` without the freed and falling parts: "Low RAM: 0.6 GB of 16 GB
 /// free. Biggest users: chrome 6.2 GB, …."
 pub fn describe(free: f64, total: f64, rows: &[Value]) -> String {
-    let mut text = if total > 0.0 { format!("Low RAM: {free:.1} GB of {total:.0} GB free.") } else { format!("Low RAM: {free:.1} GB free.") };
-    if !rows.is_empty() {
-        let names: Vec<String> = rows.iter().map(|row| format!("{} {} GB", row["name"].as_str().unwrap_or_default(), row["gb"].as_f64().unwrap_or_default())).collect();
-        text.push_str(&format!(" Biggest users: {}.", names.join(", ")));
-    }
-    text
+    let rows: Vec<(String, f64)> = rows.iter().map(|row| (row["name"].as_str().unwrap_or_default().to_string(), row["gb"].as_f64().unwrap_or_default())).collect();
+    low_memory::describe(free, Some(total).filter(|total| *total > 0.0), false, &rows)
 }
 
 /// `_warn_if_low`: the one warning of a low-memory spell, None outside one or once sent.
@@ -208,5 +226,45 @@ mod tests {
         assert!(warning("c", 0.5, 6.0, 0.0, Vec::new).unwrap()["text"] == "Low RAM: 0.5 GB free. Agent turns still start (warning line 6 GB).");
         release("x");
         assert!(!holds("x"));
+    }
+
+    fn test_api(name: &str) -> (std::sync::Arc<Api>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ducky-admission-{name}-{}", crate::api::uuid4()));
+        (Api::new(std::sync::Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new()), dir)
+    }
+
+    #[tokio::test]
+    async fn a_member_turn_under_the_line_starts_with_the_words_and_holds_its_slot() {
+        let (api, dir) = test_api("low");
+        let conv = format!("member-low-{}", crate::api::uuid4());
+        pretend(&conv, "member", 0.4, 16.0);
+        let (task, _) = start_note(&api, &conv, "agent").await;
+        let task = task.expect("the words");
+        assert!(task.starts_with("[Ducky] Low RAM: 0.4 GB of 16 GB free."), "{task}");
+        assert!(task.ends_with("unless your task needs them."));
+        assert!(holds(&conv) && held().contains(&conv), "the seat line counts it");
+        // A second member turn in the same spell still gets the words.
+        assert!(start_note(&api, &conv, "agent").await.0.is_some());
+        release(&conv);
+        assert!(!held().contains(&conv));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn enough_memory_a_persons_send_or_a_solo_chat_adds_nothing() {
+        let (api, dir) = test_api("enough");
+        let roomy = format!("member-roomy-{}", crate::api::uuid4());
+        pretend(&roomy, "member", 50.0, 64.0);
+        assert_eq!(start_note(&api, &roomy, "agent").await, (None, None));
+        assert!(holds(&roomy), "a member turn holds its slot with any memory");
+        release(&roomy);
+        let person = format!("member-person-{}", crate::api::uuid4());
+        pretend(&person, "member", 0.4, 16.0);
+        assert_eq!(start_note(&api, &person, "person").await, (None, None));
+        let solo = format!("solo-{}", crate::api::uuid4());
+        pretend(&solo, "solo", 0.4, 16.0);
+        assert_eq!(start_note(&api, &solo, "agent").await, (None, None));
+        assert!(!holds(&person) && !holds(&solo));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

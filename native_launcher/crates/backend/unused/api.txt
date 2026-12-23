@@ -29,7 +29,9 @@ api/health.rs::by_pid | test: only check (the parity route /__rs/health/<what>) 
 api/health.rs::check | test: the parity tests' way in
 api/health.rs::strings | test: only check reaches it
 api/health.rs::table_of | test: only check reaches it
-api/health_admission.rs | lost: when free RAM drops under the warning line, a team member's turn starts with no "Low RAM: x GB of y GB free. Biggest users: ..." warning, and the seat queue's Slots has no member-slot count (panel_chats/seat_queue.rs Hand-off); the old app called admission.may_start / holds / release from frontend/ui_web/agent_turns/pending.py:102-103 and :361, and seat_queue.py:187-195, :309, :366
+api/health_admission.rs::free_memory_gb | later: only snapshot reads it
+api/health_admission.rs::holds | test: only tests ask it
+api/health_admission.rs::snapshot | later: the tray's and health report's member-turn count and free RAM (Python's admission.snapshot)
 api/reports.rs::check | test: the parity tests' way in
 api/reports_boot.rs::check | test: the parity tests' way in
 api/reports_minidump.rs::check | test: the parity tests' way in

@@ -124,6 +124,15 @@ pub fn warn_below_gb(total: Option<f64>) -> f64 {
     WARN_GB.max(total.unwrap_or(0.0) * WARN_SHARE)
 }
 
+/// The PC's `(free, total)` memory in GB from the OS; None when it can't be read. The one RAM
+/// reading: a team member's turn start (`api/health_admission.rs`) uses it too.
+pub fn ram_gb() -> Option<(f64, f64)> {
+    match crate::proc::memory() {
+        (0, _) => None,
+        (total, free) => Some((free as f64 / GB, total as f64 / GB)),
+    }
+}
+
 /// The usage event's bucket for `free` GB.
 pub fn free_bucket(free: f64) -> &'static str {
     FREE_BUCKETS.iter().find(|(bound, _)| free < *bound).map_or("4gb_plus", |(_, label)| *label)
