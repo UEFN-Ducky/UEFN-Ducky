@@ -266,6 +266,205 @@ impl Versions {
     }
 }
 
+/// The uninstaller Setup puts beside the app (`release/installer/host/Uninstall.cs`), the
+/// program Windows' Apps list runs.
+pub const UNINSTALLER_EXE: &str = "Uninstall UEFN Ducky.exe";
+
+/// The programs Setup puts in the install folder, which updates never rewrite (they only add
+/// version folders): the starter that shortcuts, the Run key and `uefn-ducky://` open, its
+/// older name, the backend and the uninstaller. PCs set up with 1.2.544 kept starting its
+/// unsigned starter. `true`: copied in even when the install has none.
+const INSTALL_FILES: [(&str, bool); 4] = [(APP_EXE, false), ("Ducky-Launcher.exe", false), ("Ducky-Backend.exe", false), (UNINSTALLER_EXE, true)];
+
+/// Setup's uninstall entry, as `app_info::install` reads it (`MyAppId` of
+/// `release/installer/UEFN-Ducky.iss` plus Inno's `_is1`). NEVER change.
+#[cfg(windows)]
+const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{EAD694ED-E221-40B0-909B-AFFD7F683C9E}_is1";
+
+/// `refresh_root_launcher` and `uninstaller_link.ensure`, for every program the install
+/// folder starts: once this version started well, the install's starter, launcher, backend
+/// and uninstaller become this version's signed ones, and the Apps list's Uninstall points
+/// at that uninstaller. Blocking, never panics, never fails; does nothing in a test, a
+/// sandbox copy, or a copy that doesn't run from the installed versions folder.
+pub fn refresh_install() {
+    let sandboxed = std::env::var_os("DUCKY_SANDBOX").is_some_and(|set| !set.is_empty());
+    if cfg!(test) || !cfg!(windows) || sandboxed || std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some() {
+        return;
+    }
+    let refreshed = std::panic::catch_unwind(|| {
+        let versions = Versions::of(&crate::app_data_dir());
+        let own = std::env::current_exe().ok()?.parent()?.to_path_buf();
+        let info = crate::api::app_info::install::info(&versions.root);
+        let install = targets(&own, &info, &versions)?;
+        let replaced = refresh_folder(&own, &install, &publisher_signed);
+        // Per-user installs only: the PC's entry and Program Files need administrator rights.
+        let user = info.get("install_scope").and_then(Value::as_str) == Some("user");
+        let registered = user && register_uninstaller(&install, info.get("uninstall_command").and_then(Value::as_str).unwrap_or_default(), write_uninstall_string);
+        Some((install, replaced, registered))
+    });
+    if let Ok(Some((install, replaced, registered))) = refreshed {
+        if !replaced.is_empty() || registered {
+            eprintln!("install refresh: {} replaced {replaced:?}, uninstaller registered: {registered}", install.display());
+        }
+    }
+}
+
+/// The install folder to refresh from `own` (the folder this program runs from), or None:
+/// only an install Setup made, only from a ready version in the installed versions folder,
+/// and only between two folders of the newer layout (`host/` beside the starter; an older
+/// install's root `UEFN-Ducky.exe` is the Python app, which the launcher can't replace).
+fn targets(own: &Path, info: &Value, versions: &Versions) -> Option<PathBuf> {
+    if info.get("installed") != Some(&Value::Bool(true)) {
+        return None;
+    }
+    let location = info.get("install_location").and_then(Value::as_str).map(str::trim).filter(|location| !location.is_empty())?;
+    let (install, own, root) = (Path::new(location).canonicalize().ok()?, own.canonicalize().ok()?, versions.root.canonicalize().ok()?);
+    let a_version = versions.ready_versions().iter().any(|(_, folder)| folder.canonicalize().is_ok_and(|folder| folder == own));
+    let layout = |folder: &Path| folder.join("host").is_dir();
+    (a_version && install != own && !install.starts_with(&root) && layout(&install) && layout(&own)).then(|| PathBuf::from(location))
+}
+
+/// Replace each of [`INSTALL_FILES`] in `install` that differs from `own`'s, when `own`'s is
+/// a Windows program and `signed`. Returns the names replaced; a failure leaves that file as
+/// it was (a folder that can't be written keeps every file).
+fn refresh_folder(own: &Path, install: &Path, signed: &dyn Fn(&Path) -> bool) -> Vec<&'static str> {
+    let mut done = Vec::new();
+    for (name, add) in INSTALL_FILES {
+        let (src, dst, old) = (own.join(name), install.join(name), install.join(format!("{name}.old")));
+        let _ = fs::remove_file(&old); // set aside by the last refresh while it ran
+        if !src.is_file() || (!add && !dst.is_file()) {
+            continue;
+        }
+        let Ok(data) = fs::read(&src) else { continue };
+        if !data.starts_with(b"MZ") || fs::read(&dst).is_ok_and(|now| now == data) || !signed(&src) {
+            continue;
+        }
+        match swap_in(&data, &dst, &old) {
+            Ok(()) => done.push(name),
+            Err(error) => eprintln!("install refresh: could not replace {}: {error}", dst.display()),
+        }
+    }
+    done
+}
+
+/// Never writes over `dst` in place (a half-copied starter and Ducky won't start): the bytes
+/// go to this process's own name, are flushed and read back, and only then take the name. A
+/// running EXE can be renamed but not replaced, so it moves aside to `old` first, and comes
+/// back when the swap fails.
+fn swap_in(data: &[u8], dst: &Path, old: &Path) -> std::io::Result<()> {
+    let tmp = dst.with_file_name(format!("{}.{}.new", dst.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
+    let swapped = copy_then_rename(data, &tmp, dst, old);
+    if swapped.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    swapped
+}
+
+fn copy_then_rename(data: &[u8], tmp: &Path, dst: &Path, old: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    {
+        let mut file = fs::File::create(tmp)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+    }
+    if fs::read(tmp)? != data {
+        return Err(std::io::Error::other("the copy does not match"));
+    }
+    match fs::rename(tmp, dst) {
+        Ok(()) => Ok(()),
+        Err(_) if dst.exists() => {
+            fs::rename(dst, old)?;
+            fs::rename(tmp, dst).map_err(|error| {
+                let _ = fs::rename(old, dst);
+                error
+            })
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Point the Apps list's Uninstall at the install's uninstaller when it names anything else;
+/// `write` sets the entry's `UninstallString`. True when it was written.
+fn register_uninstaller(install: &Path, current: &str, write: impl FnOnce(&str) -> bool) -> bool {
+    let uninstaller = install.join(UNINSTALLER_EXE);
+    let command = format!("\"{}\"", uninstaller.display());
+    uninstaller.is_file() && current.trim() != command && write(&command)
+}
+
+/// Setup's per-user entry gets `command` as its `UninstallString`; an entry that isn't there
+/// stays away. Inno's quiet uninstall command is left alone, so scripted uninstalls never
+/// see a window.
+#[cfg(windows)]
+fn write_uninstall_string(command: &str) -> bool {
+    use windows_sys::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ};
+
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (key, name, data) = (wide(UNINSTALL_KEY), wide("UninstallString"), wide(command));
+    let mut opened: HKEY = std::ptr::null_mut();
+    // SAFETY: `key` ends in NUL and `opened` takes the one handle, closed below.
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, key.as_ptr(), 0, KEY_SET_VALUE, &mut opened) } != 0 {
+        return false;
+    }
+    // SAFETY: `name` and `data` end in NUL; `data` holds the byte count given.
+    let status = unsafe { RegSetValueExW(opened, name.as_ptr(), 0, REG_SZ, data.as_ptr().cast(), (data.len() * 2) as u32) };
+    // SAFETY: the handle opened above, closed once.
+    unsafe { RegCloseKey(opened) };
+    status == 0
+}
+
+#[cfg(not(windows))]
+fn write_uninstall_string(_command: &str) -> bool {
+    false
+}
+
+/// `stage::authenticode_ok`, asked without a runtime: this runs on a blocking thread.
+#[cfg(windows)]
+fn publisher_signed(exe: &Path) -> bool {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let script = format!(
+        "$s = Get-AuthenticodeSignature -LiteralPath '{}'; if ($s.Status -eq 'Valid') {{ $s.SignerCertificate.Subject }} else {{ 'INVALID ' + $s.Status }}",
+        exe.to_string_lossy().replace('\'', "''")
+    );
+    let mut command = Command::new("powershell");
+    // Without PSModulePath: started from PowerShell 7, Windows PowerShell has no Get-AuthenticodeSignature.
+    command.args(["-NoProfile", "-NonInteractive", "-Command", &script]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).env_remove("PSModulePath").creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let Ok(mut child) = command.spawn() else { return false };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+    let mut out = String::new();
+    child.stdout.take().is_some_and(|mut pipe| pipe.read_to_string(&mut out).is_ok()) && subject_is_publisher(out.trim())
+}
+
+#[cfg(not(windows))]
+fn publisher_signed(_exe: &Path) -> bool {
+    false
+}
+
+/// `stage::signer_is_publisher`: a valid signature whose subject's CN is exactly the publisher.
+#[cfg(any(windows, test))]
+fn subject_is_publisher(subject: &str) -> bool {
+    !subject.starts_with("INVALID")
+        && subject
+            .split(',')
+            .map(str::trim)
+            .find_map(|part| part.strip_prefix("CN=").or_else(|| part.strip_prefix("cn=")))
+            .is_some_and(|cn| cn.trim_matches('"').eq_ignore_ascii_case(super::stage::SIGNER))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -375,5 +574,146 @@ pub(crate) mod tests {
         assert!(versions.take_handover_chats().is_empty(), "read once");
         assert_eq!(read_json(&versions.root.join(HANDOVER_FILE)).unwrap()["hidden"], true);
         let _ = fs::remove_dir_all(versions.root.parent().unwrap());
+    }
+
+    /// A version folder and an install folder of the newer layout: `host/` beside the
+    /// programs. The version's programs are `new`, the install's `old` (each a Windows program).
+    fn install_pair(name: &str) -> (Versions, PathBuf, PathBuf) {
+        let versions = temp(name);
+        let (own, install) = (versions.stable(), versions.root.parent().unwrap().join("Install"));
+        ready(&own, "1.2.553");
+        for folder in [&own, &install] {
+            fs::create_dir_all(folder.join("host")).unwrap();
+        }
+        for (file, _) in INSTALL_FILES {
+            fs::write(own.join(file), format!("MZ new {file}")).unwrap();
+        }
+        for file in [APP_EXE, "Ducky-Launcher.exe", "Ducky-Backend.exe"] {
+            fs::write(install.join(file), format!("MZ old {file}")).unwrap();
+        }
+        (versions, own, install)
+    }
+
+    fn installed(install: &Path) -> Value {
+        json!({"installed": true, "install_location": install.to_string_lossy(), "install_scope": "user", "uninstall_command": "\"C:\\Old\\unins000.exe\""})
+    }
+
+    #[test]
+    fn an_old_install_gets_the_new_signed_programs_and_its_uninstaller() {
+        let (versions, own, install) = install_pair("refresh");
+        fs::write(install.join("Ducky-Launcher.exe.old"), b"MZ set aside last time").unwrap();
+        let done = refresh_folder(&own, &install, &|_| true);
+        assert_eq!(done, [APP_EXE, "Ducky-Launcher.exe", "Ducky-Backend.exe", UNINSTALLER_EXE]);
+        for (file, _) in INSTALL_FILES {
+            assert_eq!(fs::read(install.join(file)).unwrap(), fs::read(own.join(file)).unwrap(), "{file}");
+        }
+        assert!(!install.join("Ducky-Launcher.exe.old").exists(), "the last refresh's leftover goes");
+        let leftovers: Vec<_> = fs::read_dir(&install).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.ends_with(".new") || n.ends_with(".old")).collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        assert!(refresh_folder(&own, &install, &|_| true).is_empty(), "the same files again: nothing to do");
+        let _ = fs::remove_dir_all(versions.root.parent().unwrap());
+    }
+
+    #[test]
+    fn unsigned_or_not_a_program_or_missing_in_the_install_is_left_alone() {
+        let (versions, own, install) = install_pair("unsigned");
+        assert!(refresh_folder(&own, &install, &|_| false).is_empty());
+        assert_eq!(fs::read(install.join(APP_EXE)).unwrap(), b"MZ old UEFN-Ducky.exe");
+        assert!(!install.join(UNINSTALLER_EXE).exists());
+        // Signed, but the starter is no Windows program and the install never had a launcher.
+        fs::write(own.join(APP_EXE), b"not a program").unwrap();
+        fs::remove_file(install.join("Ducky-Launcher.exe")).unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let done = refresh_folder(&own, &install, &|exe| {
+            asked.borrow_mut().push(exe.file_name().unwrap().to_string_lossy().to_string());
+            true
+        });
+        assert_eq!(done, ["Ducky-Backend.exe", UNINSTALLER_EXE]);
+        assert_eq!(*asked.borrow(), ["Ducky-Backend.exe", UNINSTALLER_EXE], "the signature is asked only of files to copy");
+        assert_eq!(fs::read(install.join(APP_EXE)).unwrap(), b"MZ old UEFN-Ducky.exe");
+        assert!(!install.join("Ducky-Launcher.exe").exists());
+        let _ = fs::remove_dir_all(versions.root.parent().unwrap());
+    }
+
+    #[test]
+    fn a_failed_copy_leaves_the_old_program_working() {
+        let (versions, own, install) = install_pair("failed");
+        // The starter's copy can't be made (a folder holds its name): that one stays as it was.
+        let blocked = install.join(format!("{APP_EXE}.{}.new", std::process::id()));
+        fs::create_dir_all(&blocked).unwrap();
+        let done = refresh_folder(&own, &install, &|_| true);
+        assert!(!done.contains(&APP_EXE), "{done:?}");
+        assert_eq!(fs::read(install.join(APP_EXE)).unwrap(), b"MZ old UEFN-Ducky.exe");
+        assert!(done.contains(&"Ducky-Backend.exe"), "the others still refresh: {done:?}");
+        assert!(!install.join(format!("{APP_EXE}.old")).exists());
+        let _ = fs::remove_dir_all(versions.root.parent().unwrap());
+    }
+
+    /// A file nobody may rename or write (share mode 0): the swap fails, the old program keeps
+    /// its name and bytes, and no copy is left behind.
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_program_keeps_its_name_and_bytes() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (versions, own, install) = install_pair("locked");
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(install.join(APP_EXE)).unwrap();
+        let done = refresh_folder(&own, &install, &|_| true);
+        drop(held);
+        assert!(!done.contains(&APP_EXE), "{done:?}");
+        assert_eq!(fs::read(install.join(APP_EXE)).unwrap(), b"MZ old UEFN-Ducky.exe");
+        assert!(!install.join(format!("{APP_EXE}.{}.new", std::process::id())).exists() && !install.join(format!("{APP_EXE}.old")).exists());
+        let _ = fs::remove_dir_all(versions.root.parent().unwrap());
+    }
+
+    #[test]
+    fn only_a_ready_installed_version_refreshes_the_install() {
+        let (versions, own, install) = install_pair("targets");
+        assert_eq!(targets(&own, &installed(&install), &versions), Some(install.clone()));
+        // Portable, or the registry names no folder.
+        assert_eq!(targets(&own, &json!({"installed": false, "install_location": install.to_string_lossy()}), &versions), None);
+        assert_eq!(targets(&own, &json!({"installed": true, "install_location": " "}), &versions), None);
+        // A copy outside the versions folder (a test or sandbox build, a portable copy).
+        let elsewhere = versions.root.parent().unwrap().join("Downloads");
+        ready(&elsewhere, "1.2.553");
+        fs::create_dir_all(elsewhere.join("host")).unwrap();
+        assert_eq!(targets(&elsewhere, &installed(&install), &versions), None);
+        // The install itself, or a folder inside the versions folder.
+        assert_eq!(targets(&own, &installed(&own), &versions), None);
+        assert_eq!(targets(&install, &installed(&install), &versions), None);
+        // An older install (no host/), and a version that is not ready.
+        fs::remove_dir_all(install.join("host")).unwrap();
+        assert_eq!(targets(&own, &installed(&install), &versions), None);
+        fs::create_dir_all(install.join("host")).unwrap();
+        fs::remove_file(own.join(READY_MARKER)).unwrap();
+        assert_eq!(targets(&own, &installed(&install), &versions), None);
+        let _ = fs::remove_dir_all(versions.root.parent().unwrap());
+    }
+
+    #[test]
+    fn the_apps_list_points_at_the_install_uninstaller() {
+        let (versions, _, install) = install_pair("uninstaller");
+        let mut written = Vec::new();
+        assert!(!register_uninstaller(&install, "", |c| {
+            written.push(c.to_string());
+            true
+        }));
+        assert!(written.is_empty(), "no uninstaller in the install: the entry stays");
+        fs::write(install.join(UNINSTALLER_EXE), b"MZ").unwrap();
+        let command = format!("\"{}\"", install.join(UNINSTALLER_EXE).display());
+        assert!(register_uninstaller(&install, "\"C:\\Old\\unins000.exe\"", |c| {
+            written.push(c.to_string());
+            true
+        }));
+        assert_eq!(written, [command.clone()]);
+        assert!(!register_uninstaller(&install, &format!(" {command} "), |_| panic!("already pointed there")));
+        assert!(!register_uninstaller(&install, "", |_| false), "a write that failed says so");
+        let _ = fs::remove_dir_all(versions.root.parent().unwrap());
+    }
+
+    #[test]
+    fn only_the_publisher_signs_and_a_test_never_touches_the_install() {
+        assert!(subject_is_publisher("CN=Mindful Path Company, O=Mindful Path Company, C=US"));
+        assert!(!subject_is_publisher("CN=Evil, O=Mindful Path Company") && !subject_is_publisher("INVALID NotSigned") && !subject_is_publisher(""));
+        refresh_install(); // under the tests: returns at once, nothing read or written
     }
 }
