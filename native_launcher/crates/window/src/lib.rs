@@ -29,3 +29,132 @@ pub fn check_webview2() -> Result<String, i32> {
         _ => Err(EXIT_WEBVIEW2),
     }
 }
+
+/// What a failed WebView2 process means for a launcher window, and the word it is counted
+/// under. Until Dec 2026 the main window had no handler: a dead page stayed blank, where the
+/// Python window (`webview_recover.py`) had reloaded or rebuilt it.
+pub mod recover {
+    use std::time::{Duration, Instant};
+
+    /// `COREWEBVIEW2_PROCESS_FAILED_KIND` values the rule reads.
+    pub const BROWSER_EXITED: i32 = 0;
+    pub const RENDER_EXITED: i32 = 1;
+    pub const RENDER_UNRESPONSIVE: i32 = 2;
+    pub const GPU_EXITED: i32 = 6;
+
+    /// At most this many reloads in [`RELOAD_WINDOW`]: a page that dies on load must not loop.
+    pub const MAX_RELOADS: usize = 3;
+    pub const RELOAD_WINDOW: Duration = Duration::from_secs(5 * 60);
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Failed {
+        /// The GPU, a frame's renderer, utility and helper processes: WebView2 starts them
+        /// again by itself, and the page lives on.
+        Ignore,
+        /// The page's renderer died or hung: the page is blank until it loads again.
+        Reload,
+        /// The browser process died: the control is closed for good; only a new one helps.
+        Rebuild,
+    }
+
+    pub fn failed_kind(kind: i32) -> Failed {
+        match kind {
+            BROWSER_EXITED => Failed::Rebuild,
+            RENDER_EXITED | RENDER_UNRESPONSIVE => Failed::Reload,
+            _ => Failed::Ignore,
+        }
+    }
+
+    /// The process's exit code as a short word, as `webview_recover.exit_reason` names it
+    /// (`oom`, `killed`, else `x0517a7ed`); `unknown` without one.
+    pub fn exit_name(exit: Option<u32>) -> String {
+        let Some(code) = exit else { return "unknown".into() };
+        match code {
+            0xE000_0008 => "oom",
+            0xC000_0005 => "access_violation",
+            0xC000_0409 => "fast_fail",
+            0xC000_0374 => "heap_corruption",
+            0xC000_001D => "illegal_instruction",
+            0x8000_0003 => "breakpoint",
+            0xC000_00FD => "stack_overflow",
+            0xC000_0017 => "no_memory",
+            // DBG_TERMINATE_PROCESS: another program ended it (Task Manager, antivirus, logoff).
+            0x4001_0004 => "killed",
+            _ => return format!("x{code:08x}"),
+        }
+        .into()
+    }
+
+    /// `webview_<browser|render|gpu>_exit_<reason>` for the launch record; None for the
+    /// processes nobody counts. A hung page has no exit code: its reason is `hung`.
+    pub fn counter(kind: i32, exit: Option<u32>) -> Option<String> {
+        let what = match kind {
+            BROWSER_EXITED => "browser",
+            RENDER_EXITED | RENDER_UNRESPONSIVE => "render",
+            GPU_EXITED => "gpu",
+            _ => return None,
+        };
+        let why = if kind == RENDER_UNRESPONSIVE { "hung".to_string() } else { exit_name(exit) };
+        Some(format!("webview_{what}_exit_{why}"))
+    }
+
+    /// The reloads of the last [`RELOAD_WINDOW`].
+    #[derive(Debug, Default)]
+    pub struct ReloadBudget {
+        at: Vec<Instant>,
+    }
+
+    impl ReloadBudget {
+        /// May the page reload `now`? Yes counts it.
+        pub fn allow(&mut self, now: Instant) -> bool {
+            self.at.retain(|t| now.saturating_duration_since(*t) < RELOAD_WINDOW);
+            if self.at.len() >= MAX_RELOADS {
+                return false;
+            }
+            self.at.push(now);
+            true
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn each_kind_gets_its_rule() {
+            assert_eq!(failed_kind(BROWSER_EXITED), Failed::Rebuild);
+            assert_eq!(failed_kind(RENDER_EXITED), Failed::Reload);
+            assert_eq!(failed_kind(RENDER_UNRESPONSIVE), Failed::Reload);
+            // The Dec 17 report: the GPU process died; WebView2 starts it again itself.
+            assert_eq!(failed_kind(GPU_EXITED), Failed::Ignore);
+            for other in [3, 4, 5, 7, 8, 9, -1] {
+                assert_eq!(failed_kind(other), Failed::Ignore, "{other}");
+            }
+        }
+
+        #[test]
+        fn counter_words_name_the_process_and_why() {
+            assert_eq!(counter(GPU_EXITED, Some(0x0517_A7ED)).as_deref(), Some("webview_gpu_exit_x0517a7ed"));
+            assert_eq!(counter(RENDER_EXITED, Some(0xC000_0005)).as_deref(), Some("webview_render_exit_access_violation"));
+            assert_eq!(counter(RENDER_UNRESPONSIVE, None).as_deref(), Some("webview_render_exit_hung"));
+            assert_eq!(counter(BROWSER_EXITED, Some(0xE000_0008)).as_deref(), Some("webview_browser_exit_oom"));
+            assert_eq!(counter(BROWSER_EXITED, Some(0x4001_0004)).as_deref(), Some("webview_browser_exit_killed"));
+            assert_eq!(counter(BROWSER_EXITED, None).as_deref(), Some("webview_browser_exit_unknown"));
+            assert_eq!(counter(4, Some(1)), None);
+        }
+
+        #[test]
+        fn at_most_three_reloads_in_five_minutes() {
+            let t0 = Instant::now();
+            let mut b = ReloadBudget::default();
+            assert!(b.allow(t0));
+            assert!(b.allow(t0 + Duration::from_secs(1)));
+            assert!(b.allow(t0 + Duration::from_secs(2)));
+            assert!(!b.allow(t0 + Duration::from_secs(3)), "the fourth in 5 minutes waits");
+            assert!(!b.allow(t0 + Duration::from_secs(299)));
+            // Five minutes after the first, one slot is free again.
+            assert!(b.allow(t0 + RELOAD_WINDOW));
+            assert!(!b.allow(t0 + RELOAD_WINDOW), "and only one");
+        }
+    }
+}

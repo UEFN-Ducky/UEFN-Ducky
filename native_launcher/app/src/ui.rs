@@ -18,9 +18,10 @@ use supervisor::{StartError, Step, Supervisor};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
     take_pwstr, AddScriptToExecuteOnDocumentCreatedCompletedHandler, NavigationCompletedEventHandler,
-    NavigationStartingEventHandler, WebMessageReceivedEventHandler,
+    NavigationStartingEventHandler, ProcessFailedEventHandler, WebMessageReceivedEventHandler,
 };
-use windows::core::{HSTRING, PWSTR};
+use window::recover::{self, Failed};
+use windows::core::{Interface, HSTRING, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::Shell::ExtractIconW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -95,6 +96,8 @@ struct Ui {
     /// On an update start, ducky.db's schema before this version's backend ran: the rollback
     /// refuses once it moved on (`rollback::db_moved`).
     schema_before: Option<i64>,
+    /// The main page's reloads after its renderer died or hung (`recover::MAX_RELOADS`).
+    reloads: recover::ReloadBudget,
 }
 
 thread_local! {
@@ -186,6 +189,7 @@ impl UiHost {
                 extras: Default::default(),
                 hidden_told: None,
                 schema_before: None,
+                reloads: Default::default(),
             })
         });
         UiHost { args, lock: None }
@@ -705,6 +709,21 @@ fn on_page_host(webview: ICoreWebView2) -> windows::core::Result<()> {
             Ok(())
         }));
         webview.add_NavigationCompleted(&nav, &mut token)?;
+        let died = ProcessFailedEventHandler::create(Box::new(
+            |sender: Option<ICoreWebView2>, args: Option<ICoreWebView2ProcessFailedEventArgs>| {
+                let Some(a) = args else { return Ok(()) };
+                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                a.ProcessFailedKind(&mut kind)?;
+                // WebView2 1.0.1072+ says how the process ended.
+                let exit = a.cast::<ICoreWebView2ProcessFailedEventArgs2>().ok().and_then(|a2| {
+                    let mut code = 0i32;
+                    a2.ExitCode(&mut code).ok().map(|()| code as u32)
+                });
+                on_process_failed(kind.0, exit, sender);
+                Ok(())
+            },
+        ));
+        webview.add_ProcessFailed(&died, &mut token)?;
     }
     let splash = with(|u| {
         u.webview = Some(webview);
@@ -719,6 +738,35 @@ fn on_page_host(webview: ICoreWebView2) -> windows::core::Result<()> {
     }
     navigate_when_ready();
     Ok(())
+}
+
+/// A WebView2 process of the main window died or hung (`recover::failed_kind`): counted in
+/// the launch record, then the page reloads (at most `recover::MAX_RELOADS` in five
+/// minutes) or, the browser gone, the window gets a new WebView2.
+fn on_process_failed(kind: i32, exit: Option<u32>, sender: Option<ICoreWebView2>) {
+    let rule = recover::failed_kind(kind);
+    let reload = with(|u| {
+        if let Some(word) = recover::counter(kind, exit) {
+            u.record.stage(&word);
+        }
+        let due = rule == Failed::Reload && u.reloads.allow(Instant::now());
+        if rule == Failed::Reload && !due {
+            u.record.stage("webview_reload_limit");
+        }
+        due
+    })
+    .unwrap_or(false);
+    match rule {
+        Failed::Ignore => {}
+        Failed::Reload => {
+            if let (true, Some(wv)) = (reload, sender) {
+                unsafe {
+                    let _ = wv.Reload();
+                }
+            }
+        }
+        Failed::Rebuild => {}
+    }
 }
 
 /// The shim, page calls and the Back-to-about:blank guard on a window's WebView2: the
