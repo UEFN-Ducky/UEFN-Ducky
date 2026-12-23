@@ -6,11 +6,17 @@
 //!
 //! A read never fetches: `get_listener_status` returns the last status at once, and only a
 //! refresh fetches, in the background. Many refreshes at once start one fetch; a refresh
-//! during a fetch runs one more. Each result reaches the window as a `listener_status` push.
+//! during a fetch runs one more. The header reads the status again on its own timer.
+//!
+//! The plugins' rows (Blender, Adobe…, the team's people) are added at each read, never kept
+//! in the UEFN status: the last rows at once, asked again from the plugin hosts behind it.
 
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
@@ -49,15 +55,112 @@ fn version() -> String {
     std::env::var("UEFN_DUCKY_APP_VERSION").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| crate::api::site::app_version().into())
 }
 
-/// `attach_plugin_connections`' rows, empty when no plugin added any.
-/// ponytail: plugin rows (Blender, Adobe…, the team's people) come with the plugin host's port.
-fn with_plugin_rows(mut status: Value) -> Value {
-    for key in ["plugin_connections", "plugin_people"] {
-        if status.get(key).is_none() {
-            status[key] = json!([]);
+/// The plugin host's op that answers `attach_plugin_connections`' two lists.
+pub const PLUGIN_ROWS_OP: &str = "plugin_connections";
+/// While somebody reads, the hosts are asked at most this often (`_CONNECTION_CACHE_TTL_S`
+/// keeps each plugin's own probe as long).
+const PLUGIN_ROWS_EVERY: Duration = Duration::from_secs(30);
+/// A host that doesn't answer in this long keeps its last rows.
+const PLUGIN_ROWS_WAIT: Duration = Duration::from_secs(5);
+
+/// One host's answer, on its way.
+type Asked = Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
+
+/// Each plugin host's last rows, and when they were last asked for.
+#[derive(Default)]
+struct PluginRows {
+    /// (host: "" for the shared one, else its plugin; Connections rows; Online sections), in
+    /// the order the hosts first answered.
+    hosts: Vec<(String, Vec<Value>, Vec<Value>)>,
+    asked: Option<Instant>,
+    asking: bool,
+}
+
+impl PluginRows {
+    /// A host's answer replaces its rows; one that failed or timed out keeps its last.
+    fn keep(&mut self, host: &str, answer: Result<Value, String>) {
+        let Ok(answer) = answer else { return };
+        let list = |key: &str| answer[key].as_array().cloned().unwrap_or_default();
+        let row = (host.to_string(), list("plugin_connections"), list("plugin_people"));
+        match self.hosts.iter_mut().find(|(at, _, _)| at == host) {
+            Some(slot) => *slot = row,
+            None => self.hosts.push(row),
         }
     }
+
+    /// Every host's rows, joined.
+    fn joined(&self) -> (Value, Value) {
+        let connections: Vec<Value> = self.hosts.iter().flat_map(|(_, rows, _)| rows.iter().cloned()).collect();
+        let people: Vec<Value> = self.hosts.iter().flat_map(|(_, _, sections)| sections.iter().cloned()).collect();
+        (Value::Array(connections), Value::Array(people))
+    }
+
+    /// Whether to ask now: never beside a running ask, and at most every [`PLUGIN_ROWS_EVERY`].
+    fn start_ask(&mut self, now: Instant) -> bool {
+        if self.asking || self.asked.is_some_and(|at| now.saturating_duration_since(at) < PLUGIN_ROWS_EVERY) {
+            return false;
+        }
+        self.asking = true;
+        self.asked = Some(now);
+        true
+    }
+}
+
+type Rows = Arc<Mutex<PluginRows>>;
+
+static PLUGIN_ROWS: LazyLock<Rows> = LazyLock::new(Rows::default);
+
+fn held(rows: &Rows) -> MutexGuard<'_, PluginRows> {
+    rows.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `status` with the plugins' rows as they were last heard (empty before any answer); the
+/// hosts are asked again behind this read when it is time. Never waits, never asks UEFN.
+pub(crate) fn with_plugin_rows(status: Value) -> Value {
+    ask_behind(&PLUGIN_ROWS, pool_asks);
+    rows_into(&PLUGIN_ROWS, status)
+}
+
+fn rows_into(rows: &Rows, mut status: Value) -> Value {
+    let (connections, people) = held(rows).joined();
+    if status.is_object() {
+        status["plugin_connections"] = connections;
+        status["plugin_people"] = people;
+    }
     status
+}
+
+/// Ask every host `asks` gives, each on its own: one that hangs holds only its own rows.
+fn ask_behind(rows: &Rows, asks: impl FnOnce() -> Vec<(String, Asked)>) {
+    if tokio::runtime::Handle::try_current().is_err() || !held(rows).start_ask(Instant::now()) {
+        return;
+    }
+    let (asks, rows) = (asks(), Arc::clone(rows));
+    tokio::spawn(async move {
+        let each: Vec<_> = asks
+            .into_iter()
+            .map(|(host, ask)| {
+                let rows = Arc::clone(&rows);
+                tokio::spawn(async move {
+                    let answer = ask.await;
+                    held(&rows).keep(&host, answer);
+                })
+            })
+            .collect();
+        for one in each {
+            let _ = one.await;
+        }
+        held(&rows).asking = false;
+    });
+}
+
+/// The plugin hosts that run now: the shared one and each isolated plugin's. A host that
+/// isn't running is never started for this; its last rows stand.
+fn pool_asks() -> Vec<(String, Asked)> {
+    let Some(pool) = crate::plugins::pool() else { return Vec::new() };
+    let hosts = std::iter::once((String::new(), Arc::clone(&pool.shared))).chain(pool.own.iter().map(|(id, host)| (id.clone(), Arc::clone(host))));
+    // `request`, not `call`: asking for rows is no use of the host, so it still idles out.
+    hosts.filter(|(_, host)| host.running()).map(|(id, host)| (id, Box::pin(async move { host.request(PLUGIN_ROWS_OP, json!({}), PLUGIN_ROWS_WAIT).await }) as Asked)).collect()
 }
 
 /// Nothing checked UEFN yet: not "Offline".
@@ -300,19 +403,18 @@ pub fn refresh(api: Arc<Api>, epic_url: &'static str) {
     tokio::spawn(async move {
         loop {
             let root = settings_root(&api).await;
-            let result = with_plugin_rows(fetch(&root, epic_url).await);
+            let result = fetch(&root, epic_url).await;
             sweep_inits(&api, &root).await;
             crate::panel_rest::presence::note_listener_online(result["online"] == true);
             let mode = if result["wedged"] == true { "wedged" } else if result["online"] == true { "online" } else { "offline" };
             crate::api::usage_events::uefn_mode(&api, mode, result["uefn_running"].as_bool()).await;
             let again = {
                 let mut c = cache();
-                c.value = Some(result.clone());
+                c.value = Some(result);
                 let again = std::mem::take(&mut c.again);
                 c.inflight = again;
                 again
             };
-            api.publish(vec![json!({"type": "listener_status", "status": result})]);
             if !again {
                 return;
             }
@@ -368,9 +470,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_status_names_the_apps_version_and_empty_plugin_rows() {
-        let status = with_plugin_rows(json!({"version": crate::api::site::app_version(), "plugin_connections": [1]}));
-        assert_eq!((&status["plugin_connections"], &status["plugin_people"]), (&json!([1]), &json!([])));
+    fn the_status_names_the_apps_version_and_empty_plugin_rows_before_any_host_answered() {
+        let status = rows_into(&Rows::default(), json!({"version": crate::api::site::app_version(), "plugin_connections": [1]}));
+        assert_eq!((&status["plugin_connections"], &status["plugin_people"]), (&json!([]), &json!([])), "never a row kept in the UEFN status");
         assert_ne!(crate::api::site::app_version(), env!("CARGO_PKG_VERSION"));
         if std::env::var("UEFN_DUCKY_APP_VERSION").is_err() {
             assert_eq!(version(), crate::api::site::app_version());
@@ -414,6 +516,86 @@ mod tests {
         assert!(unreal.unreal && unreal.mount.is_empty() && !unreal.python);
         assert!(!selected_project("  ").unreal);
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    fn answer(connections: Value, people: Value) -> Result<Value, String> {
+        Ok(json!({"plugin_connections": connections, "plugin_people": people}))
+    }
+
+    fn ready(host: &str, said: Result<Value, String>) -> (String, Asked) {
+        (host.to_string(), Box::pin(async move { said }))
+    }
+
+    /// Until `done` holds or 2 s pass.
+    async fn until(rows: &Rows, done: impl Fn(&PluginRows) -> bool) {
+        let waited = tokio::time::timeout(Duration::from_secs(2), async {
+            while !done(&*held(rows)) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        waited.await.expect("the hosts' answers arrive");
+    }
+
+    #[test]
+    fn rows_from_two_hosts_are_joined_and_a_failed_answer_keeps_the_last() {
+        let rows = Rows::default();
+        let blender = json!({"id": "blender", "label": "Blender MCP", "online": true, "detail": "Connected · localhost:9876"});
+        let adobe = json!({"id": "adobe", "label": "Photoshop", "online": false});
+        let team = json!({"id": "team", "label": "Team", "people": [{"id": "a", "name": "Ana", "online": true}]});
+        held(&rows).keep("", answer(json!([blender]), json!([team])));
+        held(&rows).keep("adobe", answer(json!([adobe]), json!([])));
+        let status = rows_into(&rows, json!({"online": true}));
+        assert_eq!(status["plugin_connections"], json!([blender, adobe]));
+        assert_eq!(status["plugin_people"], json!([team]));
+        assert_eq!(status["online"], true);
+        held(&rows).keep("adobe", Err("the plugin host did not answer plugin_connections in 5 s".into()));
+        assert_eq!(rows_into(&rows, json!({}))["plugin_connections"], json!([blender, adobe]), "its last rows stand");
+        held(&rows).keep("adobe", answer(json!([]), json!([])));
+        assert_eq!(rows_into(&rows, json!({}))["plugin_connections"], json!([blender]), "an answer with none clears them");
+    }
+
+    #[tokio::test]
+    async fn a_host_that_fails_or_hangs_doesnt_hold_the_status_back() {
+        let rows = Rows::default();
+        let blender = json!({"id": "blender", "online": true});
+        let stuck: (String, Asked) = ("stuck".into(), Box::pin(std::future::pending()));
+        let asks = vec![stuck, ready("broken", Err("the plugin host stopped".into())), ready("", answer(json!([blender]), json!([])))];
+        let started = Instant::now();
+        ask_behind(&rows, move || asks);
+        let first = rows_into(&rows, json!({"online": false}));
+        assert!(started.elapsed() < Duration::from_millis(200), "the read waits on no host");
+        assert_eq!(first["plugin_connections"], json!([]), "nothing heard yet: empty");
+        until(&rows, |r| !r.hosts.is_empty()).await;
+        assert_eq!(rows_into(&rows, json!({}))["plugin_connections"], json!([blender]), "the answering host's rows, beside the stuck one");
+        assert!(held(&rows).asking, "the stuck host still holds its own ask");
+        let mut asked_again = false;
+        ask_behind(&rows, || {
+            asked_again = true;
+            Vec::new()
+        });
+        assert!(!asked_again, "no second ask beside a running one");
+    }
+
+    #[tokio::test]
+    async fn blender_opened_later_shows_at_the_next_read() {
+        let rows = Rows::default();
+        ask_behind(&rows, || vec![ready("", answer(json!([]), json!([])))]);
+        until(&rows, |r| !r.asking).await;
+        assert_eq!(rows_into(&rows, json!({}))["plugin_connections"], json!([]));
+        // Within 30 s the hosts are not asked again.
+        let mut asked = false;
+        ask_behind(&rows, || {
+            asked = true;
+            Vec::new()
+        });
+        assert!(!asked, "at most every 30 s");
+        // Blender is opened; the next read past the 30 s asks, and the read after it shows it.
+        held(&rows).asked = Instant::now().checked_sub(PLUGIN_ROWS_EVERY);
+        let blender = json!({"id": "blender", "online": true, "detail": "Connected · localhost:9876"});
+        let said = blender.clone();
+        ask_behind(&rows, move || vec![ready("", answer(json!([said]), json!([])))]);
+        until(&rows, |r| !r.asking).await;
+        assert_eq!(rows_into(&rows, json!({}))["plugin_connections"], json!([blender]));
     }
 
     #[test]

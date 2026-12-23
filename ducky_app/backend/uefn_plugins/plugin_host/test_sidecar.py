@@ -57,6 +57,30 @@ def test_only_and_skip_filter_what_loads(monkeypatch) -> None:
     assert sidecar._ids(["--plugin-host", "--only", "Blender, unity"], "--only") == {"blender", "unity"}
 
 
+def test_plugin_connections_answers_the_rows_and_people_of_services(monkeypatch) -> None:
+    from backend.uefn_plugins.plugin_host import services
+
+    # Cleared for this test and filled back after it.
+    saved = [dict(kept) for kept in (services._CONNECTION_PROBES, services._CONNECTION_CACHE, services._PEOPLE_PROVIDERS, services._PEOPLE_CACHE)]
+    monkeypatch.setattr(services, "is_plugin_enabled", lambda pid: True)
+    try:
+        for kept in (services._CONNECTION_PROBES, services._CONNECTION_CACHE, services._PEOPLE_PROVIDERS, services._PEOPLE_CACHE):
+            kept.clear()
+        services.register_connection_probe("blender", lambda: {"online": True, "detail": "Connected · localhost:9876"}, label="Blender MCP")
+        services.register_people_provider("team", lambda: [{"id": "u1", "name": "Ana", "online": True}], label="Team")
+        got = sidecar.handlers(set(), set())["plugin_connections"]({})
+        assert got == {
+            "plugin_connections": services.plugin_connection_rows(),
+            "plugin_people": services.plugin_people_sections(),
+        }
+        assert got["plugin_connections"][0]["detail"] == "Connected · localhost:9876"
+        assert got["plugin_people"] == [{"id": "team", "label": "Team", "people": [{"id": "u1", "name": "Ana", "detail": "", "online": True}]}]
+    finally:
+        for kept, was in zip((services._CONNECTION_PROBES, services._CONNECTION_CACHE, services._PEOPLE_PROVIDERS, services._PEOPLE_CACHE), saved):
+            kept.clear()
+            kept.update(was)
+
+
 def test_skills_dirs_are_the_gateways_registered_folders(monkeypatch) -> None:
     from backend.uefn_plugins.plugin_host import gateways
 

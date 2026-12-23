@@ -263,8 +263,8 @@ async fn projects(api: &Api) -> Result<(Value, Vec<Value>), String> {
 async fn get_status(_args: &Value, _who: &Value) -> Out {
     let api = app()?;
     let root = selected(&settings_of(&api).await);
-    let mut result = status::fetch(&root, &epic_url()).await;
-    result["plugin_connections"] = json!([]);
+    // The plugins' rows as the header has them (`ducky_panel.py` attached them too).
+    let mut result = status::with_plugin_rows(status::fetch(&root, &epic_url()).await);
     let updates = island_watch::for_agents(&api).await;
     if truthy(&updates) {
         result["island_updates"] = updates;

@@ -600,7 +600,17 @@ def handlers(only: set[str], skip: set[str]) -> dict[str, Handler]:
         "model_catalog": _model_catalog,
         "memory_report": _memory_report,
         "team_sync_flush": _team_sync_flush,
+        "plugin_connections": _plugin_connections,
     }
+
+
+def _plugin_connections(_req: dict[str, Any]) -> dict[str, Any]:
+    """The header's plugin rows from this host's plugins: Connections and the Online tab's
+    people (``bridge/status.rs`` joins every host's)."""
+    from backend.uefn_plugins.plugin_host.services import attach_plugin_connections
+
+    rows = attach_plugin_connections({})
+    return {"plugin_connections": rows["plugin_connections"], "plugin_people": rows["plugin_people"]}
 
 
 def _team_sync_flush(req: dict[str, Any]) -> dict[str, Any]:
