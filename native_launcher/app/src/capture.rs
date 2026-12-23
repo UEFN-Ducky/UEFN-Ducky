@@ -10,9 +10,11 @@
 //! most; a frame due while one waits is skipped and the rate adapts (`Capturer`).
 //!
 //! ponytail: GDI BitBlt only, no DXGI Desktop Duplication (~20 ms a 1080p frame, under
-//! 50 fps); add DXGI when a phone stream needs more. The trackpad pointer overlay
-//! (`trackpad_cursor.nudge`) is not drawn. A snip with no chat id is not saved to disk
-//! (Python fell back to the active chat, which the launcher does not know).
+//! 50 fps); add DXGI when a phone stream needs more.
+//! Not here yet: the pointer Python drew where the phone's finger is (`trackpad_cursor.nudge`),
+//! so a phone driving this PC by touch sees no pointer follow it. And a snip with no chat id
+//! is not saved as a file (Python fell back to the active chat, which the launcher does not
+//! know): the picture still reaches the composer, but no copy lands in a chat's attachments.
 //! Win32 is bound by hand, as `tools_window/win.rs` does: more `windows` features would
 //! rebuild that crate for one module.
 #![allow(non_snake_case)]
@@ -1014,6 +1016,11 @@ fn handle_event(view: &str, ev: &Value) {
                 send_key(vk, down);
             }
         }
+        // A viewer started watching this window (`window_stream` pins it first): bring it
+        // forward, as Python's `set_window_topmost` did.
+        "raise" if hwnd != 0 && !screen => {
+            bring_to_front(hwnd);
+        }
         _ => {}
     }
 }
@@ -1622,6 +1629,15 @@ mod tests {
         assert_eq!(event_of(Some(&json!({"type": "text"})))["type"], "text");
         assert_eq!(event_of(None), json!({}));
         assert_eq!(event_of(Some(&json!("not json"))), Value::Null);
+    }
+
+    #[test]
+    fn a_watched_window_is_brought_forward_when_the_stream_asks() {
+        let source = include_str!("capture.rs");
+        let events = &source[source.find("fn handle_event(").expect("the events")..];
+        let events = &events[..events.find("\n}\n").expect("their end")];
+        let arm = &events[events.find("\"raise\" if hwnd != 0 && !screen =>").expect("the raise arm")..];
+        assert!(arm[..arm.find('}').expect("its end")].contains("bring_to_front(hwnd)"), "{arm}");
     }
 
     #[test]

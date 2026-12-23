@@ -361,8 +361,9 @@ async fn dispatch(api: &Arc<Api>, method: &str, args: &Value) -> Value {
     if let Some(out) = crate::app_services::ducky_sync::answer(api, method, args).await {
         return answer(out);
     }
-    // ponytail: `uefn_ci_check` has no Rust method yet; it answers NOT_HERE until its area
-    // registers it.
+    // Not here yet: `uefn_ci_check` (a ping, a Verse build and a screenshot: Python's
+    // `ci_probe.uefn_check`). Only the Mac test runner's `--remote-uefn-probe` asks it, through
+    // this link, and no workflow runs that probe now; asked, this Ducky answers NOT_HERE.
     let Some(found) = PANEL.get(method) else { return refuse(NOT_HERE) };
     match (found.run)(Arc::clone(api), args.as_object().cloned().unwrap_or_default()).await {
         Ok(result) => json!({"ok": true, "result": result}),

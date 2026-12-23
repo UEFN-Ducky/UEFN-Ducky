@@ -50,6 +50,7 @@ pub(crate) fn serve(client: &mut TcpStream, raw: &[u8], auth: &remote::Auth, rus
     let viewer = auth.add_viewer(client.try_clone()?);
     let hwnd = view.parse::<isize>().unwrap_or(0);
     pin(hwnd, true);
+    ask_raise(hwnd, &view, INPUT.get().copied());
     let session = session_id();
     SESSIONS.lock().unwrap_or_else(|e| e.into_inner()).insert(session.clone(), client.try_clone()?);
     let _ = frames(client, &view, &session, rust);
@@ -152,9 +153,17 @@ fn frame(first: u8, payload: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Once pinned, the watched window is also brought forward, as Python's `set_window_topmost`
+/// did, through the launcher's input lane: it raises only a window that isn't Ducky's own, isn't
+/// in front already and wasn't raised in the last few seconds.
+fn ask_raise(hwnd: isize, view: &str, input: Option<Input>) {
+    if let Some(input) = input.filter(|_| hwnd > 0) {
+        input(view.to_string(), json!({"type": "raise"}));
+    }
+}
+
 /// `set_window_topmost`: pin (or unpin) the watched window above all others, never one of
-/// Ducky's own. ponytail: no raise to the foreground after pinning (Python's
-/// `_raise_window`); the viewer's first click raises it.
+/// Ducky's own.
 #[cfg(windows)]
 fn pin(hwnd: isize, on: bool) {
     #[link(name = "user32")]
@@ -207,6 +216,25 @@ mod tests {
         out.write_all(&masked).unwrap();
         assert_eq!(read_frame(&mut inn).unwrap(), (0x1, b"hi!".to_vec()));
         assert_eq!(frame(0x8A, b"p"), vec![0x8A, 1, b'p']);
+    }
+
+    static ASKED: Mutex<Vec<(String, Value)>> = Mutex::new(Vec::new());
+
+    fn record(view: String, event: Value) {
+        ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((view, event));
+    }
+
+    #[test]
+    fn a_pinned_window_is_brought_forward() {
+        ask_raise(4242, "4242", Some(record as Input));
+        // The desktop, a monitor, or no launcher lane yet: nothing to raise.
+        ask_raise(0, "desktop", Some(record as Input));
+        ask_raise(4242, "4242", None);
+        let asked = ASKED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(asked, vec![("4242".to_string(), json!({"type": "raise"}))]);
+        let source = include_str!("window_stream.rs");
+        let serve = &source[source.find("pub(crate) fn serve(").expect("serve")..];
+        assert!(serve.contains("pin(hwnd, true);\n    ask_raise(hwnd, &view, INPUT.get().copied());"), "the stream asks once it pins");
     }
 
     #[test]
