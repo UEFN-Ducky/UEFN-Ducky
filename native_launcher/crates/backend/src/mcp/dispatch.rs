@@ -192,6 +192,26 @@ async fn stdio_servers() -> Vec<(String, Value, Value)> {
     out
 }
 
+/// The arguments a nested tool gets, flat: a call shaped for the old `(params, pretty)` proxy
+/// (`{"params": {...}}`) is opened up, unless the tool has a `params` argument of its own;
+/// `pretty` goes unless it has that one. `row` is the tool's catalog row.
+fn flat_args(row: Option<&Value>, args: Value) -> Value {
+    let own = row.and_then(|r| r["inputSchema"]["properties"].as_object());
+    let has = |key: &str| own.is_some_and(|p| p.contains_key(key));
+    let Value::Object(mut map) = args else { return args };
+    if !has("pretty") {
+        map.remove("pretty");
+    }
+    if !has("params") && map.len() == 1 {
+        match map.get("params") {
+            Some(Value::Object(inner)) => return Value::Object(inner.clone()),
+            Some(Value::Null) => return json!({}),
+            _ => {}
+        }
+    }
+    Value::Object(map)
+}
+
 /// A stdio row's own tool name: `{prefix}__` taken off.
 fn stdio_tool(prefix: &str, name: &str) -> String {
     name.strip_prefix(&format!("{prefix}__")).filter(|_| !prefix.is_empty()).unwrap_or(name).to_string()
@@ -668,8 +688,8 @@ async fn call_with(tools: Tools, args: Value, who: Value, send: ListenerSend) ->
     let work: Option<Called> = match home {
         Home::Builtin => crate::tools::run(&ran, &a, &who),
         Home::Plugin => Some(Box::pin(plugin_call(ran.clone(), a.clone())) as Called),
-        Home::Nested { server, url, tool } => Some(Box::pin(nested_call(server, url, tool, a.clone())) as Called),
-        Home::Stdio { server, block, tool } => Some(Box::pin(stdio_call(server, block, tool, a.clone())) as Called),
+        Home::Nested { server, url, tool } => Some(Box::pin(nested_call(server, url, tool, flat_args(tools.row(&ran), a.clone()))) as Called),
+        Home::Stdio { server, block, tool } => Some(Box::pin(stdio_call(server, block, tool, flat_args(tools.row(&ran), a.clone()))) as Called),
         // The build-and-retry preflight is Python's: those pass through below.
         Home::Listener { .. } if dynamic_tools::PREFLIGHT_COMMANDS.contains(&ran.as_str()) => None,
         Home::Listener { params } => Some(Box::pin(listener_call(ran.clone(), a.clone(), params, who.clone(), send)) as Called),
@@ -828,6 +848,21 @@ mod tests {
         let said: Value = serde_json::from_str(&nested::content_text(&out["content"])).unwrap();
         assert_eq!((said["error"].as_str(), said["fail"].as_str()), (Some("Unknown tool: zzqx_vortle"), Some("not_found")));
         assert!(SENT.lock().unwrap().iter().all(|s| s[1] != "zzqx_vortle"), "nothing was sent to UEFN");
+    }
+
+    #[test]
+    fn a_nested_call_reaches_its_server_flat_whether_sent_flat_or_wrapped() {
+        let row = json!({"name": "site__report", "inputSchema": {"type": "object", "properties": {"days": {"type": "integer"}}}});
+        let flat = flat_args(Some(&row), json!({"days": 1}));
+        assert_eq!(flat, json!({"days": 1}));
+        assert_eq!(flat_args(Some(&row), json!({"params": {"days": 1}})), flat, "the old proxy's shape");
+        assert_eq!(flat_args(Some(&row), json!({"params": {"days": 1}, "pretty": true})), flat, "its pretty too");
+        assert_eq!(flat_args(Some(&row), json!({"params": null})), json!({}));
+        // A tool whose own argument is called params keeps it.
+        let own = json!({"name": "s__q", "inputSchema": {"type": "object", "properties": {"params": {"type": "object"}, "pretty": {"type": "boolean"}}}});
+        assert_eq!(flat_args(Some(&own), json!({"params": {"a": 1}, "pretty": true})), json!({"params": {"a": 1}, "pretty": true}));
+        // Other arguments beside params: sent as they came.
+        assert_eq!(flat_args(Some(&row), json!({"params": {"a": 1}, "days": 2})), json!({"params": {"a": 1}, "days": 2}));
     }
 
     #[test]

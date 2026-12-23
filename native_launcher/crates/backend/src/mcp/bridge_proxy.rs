@@ -30,22 +30,57 @@ pub fn listed_tools(tools: Vec<Value>, hidden: &HashSet<String>) -> Vec<Value> {
     tools.into_iter().filter(|t| !registry::parse_plugin_tool(t["name"].as_str().unwrap_or_default()).is_some_and(|(sid, _)| hidden.contains(&sid))).collect()
 }
 
+/// Past this many levels a schema is too deep for some clients: the `params` wrapper stands in.
+const MAX_SCHEMA_DEPTH: usize = 24;
+
+fn depth(node: &Value) -> usize {
+    match node {
+        Value::Object(map) => 1 + map.values().map(depth).max().unwrap_or(0),
+        Value::Array(items) => 1 + items.iter().map(depth).max().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// The nested tool's own arguments as a client takes them: an object at the top (`type`
+/// added when only `properties` say so). None when it isn't one or is too deep.
+fn own_schema(schema: &Value) -> Option<Value> {
+    let map = schema.as_object()?;
+    let has_props = map.get("properties").is_some_and(Value::is_object);
+    match map.get("type") {
+        None if !has_props => return None,
+        Some(kind) if kind != "object" => return None,
+        _ => {}
+    }
+    if depth(schema) > MAX_SCHEMA_DEPTH {
+        return None;
+    }
+    let mut out = map.clone();
+    out.insert("type".into(), json!("object"));
+    if !has_props {
+        out.insert("properties".into(), json!({}));
+    }
+    Some(Value::Object(out))
+}
+
 /// A proxied tool's `tools/list` row: its nested description (else its name), annotations
-/// and `_meta`, and the `(params, pretty)` input every proxy takes.
+/// and `_meta`, and the server's own arguments. A schema a client could refuse gets the
+/// `(params, pretty)` input instead, so one odd tool never fails the whole list; a call
+/// sent either way reaches the server flat (`dispatch::flat_args`).
 pub fn proxy_row(tool: &Value) -> Value {
     let name = tool["name"].as_str().unwrap_or_default();
     let description = tool["description"].as_str().filter(|d| !d.is_empty()).unwrap_or(name).trim();
+    let wrapper = json!({
+        "properties": {
+            "params": {"anyOf": [{"additionalProperties": true, "type": "object"}, {"type": "null"}], "default": null, "title": "Params"},
+            "pretty": {"default": false, "title": "Pretty", "type": "boolean"},
+        },
+        "title": "_toolArguments",
+        "type": "object",
+    });
     let mut row = json!({
         "name": name,
         "description": if description.is_empty() { name } else { description },
-        "inputSchema": {
-            "properties": {
-                "params": {"anyOf": [{"additionalProperties": true, "type": "object"}, {"type": "null"}], "default": null, "title": "Params"},
-                "pretty": {"default": false, "title": "Pretty", "type": "boolean"},
-            },
-            "title": "_toolArguments",
-            "type": "object",
-        },
+        "inputSchema": own_schema(&tool["inputSchema"]).unwrap_or(wrapper),
     });
     for key in ["annotations", "_meta"] {
         if let Some(v) = tool.get(key).filter(|v| !v.is_null()) {
@@ -102,5 +137,33 @@ mod tests {
         assert_eq!(proxy_row(&json!({"name": "unity__b", "description": " "}))["description"], "unity__b");
         assert_eq!(normalize_server_id(" My Server "), Ok("my_server".into()));
         assert!(normalize_server_id("1x").is_err());
+    }
+
+    #[test]
+    fn a_nested_tool_is_listed_with_its_own_arguments() {
+        let tool = json!({"name": "site__report", "description": "A report.", "inputSchema": {
+            "type": "object", "required": ["days"], "properties": {"days": {"type": "integer", "title": "Days"}, "site": {"type": "string"}},
+        }});
+        let listed = super::super::plugin_gate::listed(vec![proxy_row(&tool)], &HashSet::new(), false);
+        let schema = &listed["tools"][0]["inputSchema"];
+        assert_eq!(schema, &json!({"type": "object", "required": ["days"], "properties": {"days": {"type": "integer"}, "site": {"type": "string"}}}));
+        assert!(schema["properties"].get("params").is_none(), "no params wrapper: {schema}");
+        // Only properties: still an object.
+        let bare = proxy_row(&json!({"name": "s__a", "inputSchema": {"properties": {"x": {"type": "string"}}}}));
+        assert_eq!(bare["inputSchema"]["type"], "object");
+    }
+
+    #[test]
+    fn a_schema_a_client_could_refuse_falls_back_to_params() {
+        let wrapped = |schema: Value| proxy_row(&json!({"name": "s__a", "inputSchema": schema}))["inputSchema"]["properties"].get("params").is_some();
+        assert!(wrapped(Value::Null), "none at all");
+        assert!(wrapped(json!({"type": "string"})), "not an object");
+        assert!(wrapped(json!({})), "neither type nor properties");
+        let mut deep = json!({"type": "string"});
+        for _ in 0..MAX_SCHEMA_DEPTH {
+            deep = json!({"type": "object", "properties": {"x": deep}});
+        }
+        assert!(wrapped(deep), "too deep");
+        assert!(!wrapped(json!({"type": "object"})), "no arguments at all is fine");
     }
 }
