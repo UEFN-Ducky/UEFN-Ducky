@@ -499,20 +499,22 @@ mod tests {
     #[test]
     #[allow(clippy::disallowed_methods)]
     fn a_burst_of_saves_is_one_row_and_pipeline_writes_none() {
-        let (root, (counts, runs)) = on_an_island("burst", |l, r| {
+        let (_, (counts, runs, ids)) = on_an_island("burst", |l, r| {
             let mut watch = HumanWatch::default();
             assert_eq!(watch.tick(l, r).unwrap(), 0); // the first scan only seeds the index
             for n in 0..5000 {
                 std::fs::write(r.join("Content/Verse/a.verse"), format!("save {n}\n")).unwrap();
             }
             let counts = [watch.tick(l, r).unwrap(), watch.tick(l, r).unwrap(), watch.tick(l, r).unwrap()];
-            (counts, l.list_runs(r, "", &[], 50, None, false).unwrap())
+            // Read while the island is there: once it is deleted no `.uefnproject` is found.
+            let ids = (project_id(r), project_id(&r.join("Content")));
+            (counts, l.list_runs(r, "", &[], 50, None, false).unwrap(), ids)
         });
         assert_eq!(counts, [0, 1, 0]);
         let human = runs.iter().find(|run| run["run_id"].as_str().is_some_and(|id| id.starts_with("human:"))).unwrap();
         let entries = human["entries"].as_array().unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!((entries[0]["path"].clone(), entries[0]["tool"].clone(), entries[0]["lines_added"].clone()), (json!("Content/Verse/a.verse"), json!("external"), json!(1)));
-        assert_eq!(project_id(&root), project_id(&root.join("Content")));
+        assert_eq!(ids.0, ids.1);
     }
 }

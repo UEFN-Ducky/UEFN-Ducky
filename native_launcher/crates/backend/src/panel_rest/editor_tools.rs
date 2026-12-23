@@ -1115,7 +1115,8 @@ mod tests {
         let missing = proton_launch(&home, "/nowhere").unwrap_err();
         assert!(missing.starts_with("Unreal Editor for Fortnite not found in a Heroic or Steam/Proton prefix."), "{missing}");
 
-        let heroic = home.join(".config/heroic");
+        // Heroic's Flatpak folder: under `home` whatever `XDG_CONFIG_HOME` the runner sets.
+        let heroic = home.join(".var/app/com.heroicgameslauncher.hgl/config/heroic");
         let install = home.join("Games").join("Fortnite");
         let editor = install.join("Engine").join("Binaries").join("Win64").join("UnrealEditorFortnite.exe");
         std::fs::create_dir_all(editor.parent().unwrap()).unwrap();
