@@ -520,16 +520,24 @@ def kind_of(message: str) -> str:
 _NO_RULES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     (word, re.compile(pattern))
     for word, pattern in (
+        # The plan tools' own refusals first: they quote step and plan titles, which read as anything.
+        ("busy", r"another seat is saving|database is locked"),
+        ("offline", r"plugin checks on your files could not run"),
+        ("rule", r"team works in one plan|team's plan “|open steps in \d+ plans|already has an open plan|can't rewrite chat"
+                 r"|sub plan itself takes notes|within your own sub plan|nested subplans are unfinished|its own sub-steps"
+                 r"|under itself or|waits for `|has no steps\. add|the person said no|can't tick: plugin checks|kept in files here"),
         ("big", r"exceeds maximum allowed tokens|too (large|big|long)"),
         ("folder", r"outside (the )?(allowed|open)|read-only here"),
         ("lane", r"belongs to|another ducky|locked by|is locked"),
         ("offline", r"listener is not running|not (running|connected|reachable)|unreachable|unavailable"
                     r"|connection (failed|refused)|is (closed|not open)"),
         ("args", r"missing required|required parameter|field required|validation error|invalid|parameter error"
-                 r"|old_(text|string)|appears \d+ times|must be"),
+                 r"|old_(text|string)|appears \d+ times|must (be|identify)"
+                 r"|\b(\w*ids?|content|title|name|path|query|message|nodes) (is |are )?required|not an integer|pass one id"
+                 r"|already on that chat"),
         ("busy", r"editor busy|is busy|still (running|building)|wait for the current|popup|dialog"),
         ("timeout", r"timed out|timeout"),
-        ("missing", r"not found|no such|unknown tool|does not exist|no step|no section"),
+        ("missing", r"not found|no such|unknown tool|does not exist|no step|no section|has no plan\b"),
         ("rule", r"\brefused\b|\bnever\b|not allowed|not an allowed|was not in the last|stop: this exact call|denied for this ducky"),
     )
 )

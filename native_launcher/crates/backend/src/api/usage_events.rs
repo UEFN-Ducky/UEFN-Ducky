@@ -146,14 +146,18 @@ pub fn model_family(model: &str, provider: &str) -> &'static str {
 
 static NO_RULES: LazyLock<Vec<(&str, Regex)>> = LazyLock::new(|| {
     rules(&[
+        // The plan tools' own refusals first: they quote step and plan titles, which read as anything.
+        ("busy", r"another seat is saving|database is locked"),
+        ("offline", r"plugin checks on your files could not run"),
+        ("rule", r"team works in one plan|team's plan “|open steps in \d+ plans|already has an open plan|can't rewrite chat|sub plan itself takes notes|within your own sub plan|nested subplans are unfinished|its own sub-steps|under itself or|waits for `|has no steps\. add|the person said no|can't tick: plugin checks|kept in files here"),
         ("big", r"exceeds maximum allowed tokens|too (large|big|long)"),
         ("folder", r"outside (the )?(allowed|open)|read-only here"),
         ("lane", r"belongs to|another ducky|locked by|is locked"),
         ("offline", r"listener is not running|not (running|connected|reachable)|unreachable|unavailable|connection (failed|refused)|is (closed|not open)"),
-        ("args", r"missing required|required parameter|field required|validation error|invalid|parameter error|old_(text|string)|appears \d+ times|must be"),
+        ("args", r"missing required|required parameter|field required|validation error|invalid|parameter error|old_(text|string)|appears \d+ times|must (be|identify)|\b(\w*ids?|content|title|name|path|query|message|nodes) (is |are )?required|not an integer|pass one id|already on that chat"),
         ("busy", r"editor busy|is busy|still (running|building)|wait for the current|popup|dialog"),
         ("timeout", r"timed out|timeout"),
-        ("missing", r"not found|no such|unknown tool|does not exist|no step|no section"),
+        ("missing", r"not found|no such|unknown tool|does not exist|no step|no section|has no plan\b"),
         ("rule", r"\brefused\b|\bnever\b|not allowed|not an allowed|was not in the last|stop: this exact call|denied for this ducky"),
     ])
 });
@@ -1367,6 +1371,38 @@ mod tests {
         assert_eq!((cmd_kind(&json!("cargo test -p backend")), cmd_kind(&json!("  git status")), cmd_kind(&json!("py -3 x.py")), cmd_kind(&Value::Null)), ("test", "git", "script", "other"));
         assert_eq!((provider_of("claude_code", ""), provider_of("", "openai"), provider_of("", ""), provider_of("ducky", "x")), ("claude", "codex", "ducky_ai", "other"));
         assert_eq!((model_family("gpt-5", ""), model_family("", "google"), model_family("llama", "")), ("gpt", "gemini", "other"));
+    }
+
+    /// Every refusal of the plan tools has its word (20 a day read 'other', a team rule and a
+    /// bug alike). Read from their own code, so a new refusal without a word fails here.
+    #[test]
+    fn every_plan_refusal_says_what_it_was_about() {
+        let sources = [
+            include_str!("../agent/plans/rules.rs"),
+            include_str!("../agent/plans/store.rs"),
+            include_str!("../agent/plans/team.rs"),
+            include_str!("../tools/panel/plans.rs"),
+        ];
+        let refusal = Regex::new(r#"(?s)(?:Err\(|ok_or\(|"error": |BUSY: &str = |NO_CHAT: &str = |Some\()(?:format!\()?\s*"((?:[^"\\]|\\.)+)""#).unwrap();
+        let joined = Regex::new(r"\\\n\s*").unwrap();
+        let mut read = 0;
+        for code in sources.map(|source| source.split("#[cfg(test)]").next().unwrap().replace('\r', "")) {
+            for found in refusal.captures_iter(&code) {
+                let said = joined.replace_all(&found[1], "").replace("\\\"", "\"").replace("{}", "`x`");
+                // A crash of ours, and a move that worked but for its last step.
+                if said.ends_with("panicked") || said.starts_with("Copied to") || !said.contains(' ') {
+                    continue;
+                }
+                read += 1;
+                assert_ne!(no_kind(&json!({"ok": false, "error": said}).to_string()), "other", "{said}");
+            }
+        }
+        assert!(read > 25, "only {read} refusals read: did their code change shape?");
+        // A title in the refusal never decides the word.
+        let waits = "step `b` waits for `a` Editor busy: timed out, not found (pending). Nothing to do or report until they finish";
+        assert_eq!((no_kind(waits), no_kind("This chat has no plan of its own: it works in its team's plan “Fix timeouts” (coordinator chat c)")), ("rule", "rule"));
+        assert_eq!((no_kind("Chat c has open steps in 2 plans: “A”; “B”"), no_kind("another seat is saving this plan right now: send the same edit again")), ("rule", "busy"));
+        assert_eq!((no_kind("Step 2.1 belongs to Ann's sub plan: ask your lead"), no_kind("index: not an integer"), no_kind("Chat c has no plan.")), ("lane", "args", "missing"));
     }
 
     #[test]
