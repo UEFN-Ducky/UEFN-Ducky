@@ -4,12 +4,14 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { SandboxOverview, SandboxRow } from "../types/panel";
 import { SANDBOX_FIXTURES, fixtureRow } from "../types/sandboxFixtures";
 
+// Replies a test swaps for its own shape (`jobs`, `code`, `files`…): typed as any reply, not the default's.
+type Reply = Record<string, unknown>;
 const api = vi.hoisted(() => ({
   sandbox_overview: vi.fn(),
   sandbox_rows: vi.fn(),
   sandbox_apps: vi.fn(),
   sandbox_action: vi.fn(async () => ({ ok: true, generation: 7, job: {} })),
-  sandbox_stop_program: vi.fn(async () => ({ ok: true })),
+  sandbox_stop_program: vi.fn(async (): Promise<Reply> => ({ ok: true })),
   sandbox_relaunch: vi.fn(async () => ({ ok: true })),
   sandbox_delete: vi.fn(async () => ({ ok: true })),
   sandbox_open_folder: vi.fn(async () => ({ ok: true })),
@@ -17,13 +19,13 @@ const api = vi.hoisted(() => ({
   sandbox_image_remove: vi.fn(async () => ({ ok: true })),
   sandbox_container_create: vi.fn(),
   sandbox_change_compare: vi.fn(async () => ({ ok: true, rows: [] })),
-  sandbox_compose_preview: vi.fn(async () => ({ ok: true, token: "tok-1", errors: [], services: [], conflicts: [], capacity: { memoryMb: 0, cpus: 0, fits: true } })),
-  sandbox_compose_apply: vi.fn(async () => ({ ok: true })),
+  sandbox_compose_preview: vi.fn(async (): Promise<Reply> => ({ ok: true, token: "tok-1", errors: [], services: [], conflicts: [], capacity: { memoryMb: 0, cpus: 0, fits: true } })),
+  sandbox_compose_apply: vi.fn(async (): Promise<Reply> => ({ ok: true })),
   sandbox_compose_services: vi.fn(async () => ({ ok: true, services: [] })),
-  sandbox_compose_files: vi.fn(async () => ({ ok: true, files: [], truncated: false })),
+  sandbox_compose_files: vi.fn(async (): Promise<Reply> => ({ ok: true, files: [], truncated: false })),
   sandbox_os_get: vi.fn(),
   sandbox_os_set: vi.fn(),
-  sandbox_kube_overview: vi.fn(async () => ({ ok: true, state: "none", cluster: null, workloads: [] })),
+  sandbox_kube_overview: vi.fn(async (): Promise<Reply> => ({ ok: true, state: "none", cluster: null, workloads: [] })),
   sandbox_kube_action: vi.fn(async () => ({ ok: true })),
   sandbox_service_action: vi.fn(async () => ({ ok: true })),
   sandbox_processes: vi.fn(async () => ({ ok: true, items: [], next_cursor: null })),
@@ -550,7 +552,7 @@ it("the engine bar starts and stops the VM and opens the budgets with the saved 
 });
 
 it("keeps the newly chosen target when an action on another row ends", async () => {
-  let done: (v: unknown) => void = () => {};
+  let done: (v: Reply) => void = () => {};
   api.sandbox_stop_program.mockImplementationOnce(() => new Promise((r) => (done = r)));
   render(<SandboxView widthPx={1200} />);
   fireEvent.click(await screen.findByRole("button", { name: "Stop ducky-ui-dev" }));
@@ -583,7 +585,7 @@ it("stale data: a stale reply shows with Retry, and a newer generation makes the
 it("the transport maps page rows and commands to the backend", async () => {
   const open = vi.fn();
   const transport = panelTransport({
-    generation: () => 7, overview: () => null, rows: () => ROWS, open, openByName: vi.fn(), goTo: vi.fn(), reload: vi.fn(),
+    generation: () => 7, overview: () => null, rows: () => ROWS, open, openByName: vi.fn(), goTo: vi.fn(), reload: vi.fn(), chatId: () => "", project: () => "",
   });
   // As `sandbox_rows` sends an image (`overview::parse_images`): size and build time in `detail`, no meter.
   const wireImage = { ...fixtureRow({ id: "img-1", kind: "image", name: "node:22" }), meter: undefined, detail: JSON.stringify({ size_mb: 180, created: 1_700_000_000, conv_id: "", own: false, names: ["node:22"] }) } as SandboxRow;
@@ -656,7 +658,7 @@ it("compose apply sends the same chat", async () => {
 });
 
 it("the create dialog reads where it runs from the overview and enables Continue", async () => {
-  const ov = SANDBOX_FIXTURES.success.overview;
+  const ov = SANDBOX_FIXTURES.success.overview as SandboxOverview;
   expect(projectSetup(null)).toBeUndefined();
   expect(projectSetup({ ...ov, os: "windows", vm: { state: "unavailable", reason: "WSL is off.", fix: "Turn on WSL." } })).toEqual({ target: "Ducky's Linux VM", available: false, reason: "WSL is off. Turn on WSL." });
   expect(projectSetup({ ...ov, os: "linux", vm: null, supports: [] })?.available).toBe(false);
@@ -923,7 +925,7 @@ it("a project's health rolls up: unhealthy, then starting, then healthy", () => 
 it("a project's Stop and Remove are one action on the project; a container's its own", async () => {
   const rows = fromWire(SHOP);
   const transport = panelTransport({
-    generation: () => 7, overview: () => null, rows: () => rows, open: vi.fn(), openByName: vi.fn(), goTo: vi.fn(), reload: vi.fn(),
+    generation: () => 7, overview: () => null, rows: () => rows, open: vi.fn(), openByName: vi.fn(), goTo: vi.fn(), reload: vi.fn(), chatId: () => "", project: () => "",
   });
   const signal = new AbortController().signal;
   api.sandbox_action.mockClear();
@@ -1187,7 +1189,7 @@ it("Activity: a tab job the backend lists shows its action, times and outcome", 
 it("a project Start from the Projects page follows its job and lists again when it ends", async () => {
   const reload = vi.fn();
   const transport = panelTransport({
-    generation: () => 7, overview: () => null, rows: () => fromWire(SHOP), open: vi.fn(), openByName: vi.fn(), goTo: vi.fn(), reload,
+    generation: () => 7, overview: () => null, rows: () => fromWire(SHOP), open: vi.fn(), openByName: vi.fn(), goTo: vi.fn(), reload, chatId: () => "", project: () => "",
   });
   api.sandbox_action.mockResolvedValueOnce({ ok: true, generation: 7, job: { id: "tab-sandbox_action-start-stack:c1/shop-7", state: "running" } } as never);
   api.sandbox_job.mockResolvedValueOnce({ ok: true, job: { id: "tab-sandbox_action-start-stack:c1/shop-7", state: "done", result: { ok: true } } });

@@ -76,7 +76,7 @@ function direct(over: Partial<ProjectListProps>) {
 const runs = (t: FakeTransport) => t.calls.filter((c) => c.kind === "run").map((c) => [c.commandId, [...(c.rowIds ?? [])]]);
 
 it("a Compose project with no chat has its actions off, with the reason", () => {
-  direct({ rows: [{ id: "stack:/shop", name: "shop", kind: "compose", ownerChatId: "", state: "running", services: [] }] });
+  direct({ rows: [{ id: "stack:/shop", name: "shop", kind: "compose", ownerChatId: "", state: "running", services: [] } as ProjectRow] });
   fireEvent.click(screen.getByRole("button", { name: "Expand shop" }));
   for (const name of ["Start", "Stop", "Restart", "Remove"]) {
     const b = screen.getByRole("button", { name }) as HTMLButtonElement;

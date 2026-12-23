@@ -82,7 +82,7 @@ describe("preview", () => {
     fireEvent.click(screen.getByLabelText("compose.override.yml"));
     fireEvent.click(screen.getByLabelText("Move compose.override.yml up"));
     await click("Preview changes");
-    expect(api.preview.mock.calls[0][0].files).toEqual(["compose.override.yml", "compose.yml"]);
+    expect(vi.mocked(api.preview).mock.calls[0][0].files).toEqual(["compose.override.yml", "compose.yml"]);
   });
 
   it("links an invalid field to its source and blocks apply", async () => {
@@ -171,7 +171,7 @@ describe("apply", () => {
     await click("Apply");
     await click("Retry");
     expect(api.apply).toHaveBeenCalledTimes(2);
-    expect(api.apply.mock.calls[1][0]).toBe("t1");
+    expect(vi.mocked(api.apply).mock.calls[1][0]).toBe("t1");
     expect(screen.queryByRole("alert", { name: "Update failed" })).toBeNull();
   });
 });

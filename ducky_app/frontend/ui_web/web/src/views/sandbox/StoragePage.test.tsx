@@ -94,7 +94,7 @@ it("shows host free space, VM disk and each store part, explaining shared layers
 it("a figure the backend never measured shows —, and a preview not measured yet says so", async () => {
   const api = fakeApi(preview([item({ size_mb: 0, unique_mb: 0, last_used: 0 })], { measured_at: null, stale: true }));
   // As `storage_usage_answer` sends it: unmeasured figures are 0 and named in `unknown`.
-  api.storage_usage.mockResolvedValue({ ok: true, generation: 1, usage: usage({ host_total_mb: 0, cache_mb: 0 }), unknown: ["host_total_mb", "cache_mb"] });
+  vi.mocked(api.storage_usage).mockResolvedValue({ ok: true, generation: 1, usage: usage({ host_total_mb: 0, cache_mb: 0 }), unknown: ["host_total_mb", "cache_mb"] });
   show(api);
   const u = within(screen.getByRole("region", { name: "Disk usage" }));
   expect(await u.findByText("50 GB")).toBeTruthy(); // free, with no "of 0 MB"
@@ -149,7 +149,7 @@ it("stale estimates: apply waits for a fresh measurement", async () => {
   fireEvent.click(c.getByLabelText(/Package downloads/));
   expect((c.getByLabelText("Confirm cleanup") as HTMLInputElement).disabled).toBe(true);
   expect((c.getByRole("button", { name: "Clean up" }) as HTMLButtonElement).disabled).toBe(true);
-  api.storage_preview.mockResolvedValueOnce({ ok: true, generation: 2, preview: preview([item({})]) });
+  vi.mocked(api.storage_preview).mockResolvedValueOnce({ ok: true, generation: 2, preview: preview([item({})]) });
   fireEvent.click(c.getByRole("button", { name: "Measure again" }));
   await waitFor(() => expect(c.queryByText(/may be out of date/)).toBeNull());
 });
@@ -184,7 +184,7 @@ it("partial cleanup: shows each outcome, measured deltas and a refreshed preview
     store_delta_mb: -2048,
     host_free_delta_mb: 0,
   };
-  api.storage_apply.mockResolvedValue({ ok: true, generation: 2, result });
+  vi.mocked(api.storage_apply).mockResolvedValue({ ok: true, generation: 2, result });
   show(api);
   const c = await cleanupRegion();
   for (const l of [/Package downloads/, /old-img/, /old-ctr/]) fireEvent.click(await c.findByLabelText(l));
@@ -204,7 +204,7 @@ it("partial cleanup: shows each outcome, measured deltas and a refreshed preview
 
 it("matching host and store deltas need no VM note", async () => {
   const api = fakeApi(preview([item({})]));
-  api.storage_apply.mockResolvedValue({
+  vi.mocked(api.storage_apply).mockResolvedValue({
     ok: true,
     generation: 2,
     result: { outcomes: [{ id: "cache", state: "removed", freed_mb: 2048 }], store_delta_mb: -2048, host_free_delta_mb: 2048 },

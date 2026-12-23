@@ -159,12 +159,12 @@ it("ten page tabs cost one layout read a frame, and only the one on screen is tr
   rect = { ...rect, x: 60 };
   await frames(20);
   expect(sent()).toBe(11); // the page on screen follows; the hidden ones aren't sent
-  expect(api.browser_pane_set_bounds.mock.calls.at(-1)?.[0]).toBe(`${tab}::t0`);
+  expect((api.browser_pane_set_bounds.mock.calls.at(-1) as unknown[] | undefined)?.[0]).toBe(`${tab}::t0`);
 
   await bounds("t0", false);
   await frames(20);
   expect(sent()).toBe(12); // hiding it tells the launcher once
-  expect(api.browser_pane_set_bounds.mock.calls.at(-1)?.[7]).toBe(false);
+  expect((api.browser_pane_set_bounds.mock.calls.at(-1) as unknown[] | undefined)?.[7]).toBe(false);
 
   reads = 0;
   await frames(20);

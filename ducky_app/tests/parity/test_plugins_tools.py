@@ -469,7 +469,7 @@ def test_generate_image_answers_and_refuses_as_the_python_tool(makers):
     assert pm.generate_image("a duck") == _python_image(prompt="a duck")
     assert pm.generate_image("  ") == _python_image(prompt="  ")
     rust = (BACKEND / "plugins/general_tools.rs").read_text(encoding="utf-8")
-    assert '"Say what the picture shows (prompt)."' in rust and '("conv_id", json!(pystr(&who["conv_id"]).trim()))' in rust
+    assert '"Say what the picture shows (prompt)."' in rust and '("conv_id", json!(arg_str(who, "conv_id").trim()))' in rust
 
 
 def test_a_plugin_panel_is_looked_up_as_ducky_ui_navigate_does(monkeypatch):

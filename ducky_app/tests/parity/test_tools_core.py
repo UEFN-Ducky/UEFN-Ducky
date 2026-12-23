@@ -601,7 +601,16 @@ def test_a_file_outside_the_projects_asks_the_person_instead_of_refusing(project
     try:
         free = call("workspace_read_file", {"path": path}, conv_id="lend-all")
         assert not free["isError"] and first_text(free).endswith("from elsewhere\n"), free
-        system = call("workspace_read_file", {"path": str(Path(os.environ.get("WINDIR", "/")) / "win.ini")}, conv_id="lend-all")
+        # Windows: its system folder. Elsewhere `/win.ini` doesn't exist and a missing `/x` reads
+        # as project-relative, so a real file in a hidden folder (never lent on any OS) stands in,
+        # beside `outside` rather than in it: the read above lent `outside` to this chat.
+        if os.environ.get("WINDIR"):
+            never = Path(os.environ["WINDIR"]) / "win.ini"
+        else:
+            never = tmp_path_factory.mktemp("hidden") / ".private" / "key.txt"
+            never.parent.mkdir()
+            never.write_text("secret\n", encoding="utf-8")
+        system = call("workspace_read_file", {"path": str(never)}, conv_id="lend-all")
         assert system["isError"] and "Ducky never opens system, app-data, hidden or whole-user folders." in first_text(system)
     finally:
         kv.delete_doc("workspace_state", "agent_allow:lend-all")

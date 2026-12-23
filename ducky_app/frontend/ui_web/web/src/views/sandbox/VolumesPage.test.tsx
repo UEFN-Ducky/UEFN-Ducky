@@ -132,14 +132,14 @@ it("restores a verified backup as a copy into a new project, then switches only 
 
 it("a failed restore or failed integrity check offers no cutover and says the original is untouched", async () => {
   const api = fakeApi(inv());
-  api.job.mockResolvedValueOnce({ ok: true, generation: 3, job: job({ state: "failed", error: "disk full" }) });
+  vi.mocked(api.job).mockResolvedValueOnce({ ok: true, generation: 3, job: job({ state: "failed", error: "disk full" }) });
   show(api);
   const c = within(await card("shop-db"));
   fireEvent.click(c.getByRole("button", { name: "Restore as copy" }));
   expect(await c.findByText(/Restore failed: disk full\. shop-db is untouched/)).toBeTruthy();
   expect(c.queryByRole("button", { name: "Switch to the copy" })).toBeNull();
 
-  api.job.mockResolvedValueOnce({ ok: true, generation: 3, job: job({ state: "done", integrity: "fail", copy_id: "v-bad" }) });
+  vi.mocked(api.job).mockResolvedValueOnce({ ok: true, generation: 3, job: job({ state: "done", integrity: "fail", copy_id: "v-bad" }) });
   fireEvent.click(c.getByRole("button", { name: "Restore as copy" }));
   expect(await c.findByText(/failed its integrity check/)).toBeTruthy();
   expect(c.queryByRole("button", { name: "Switch to the copy" })).toBeNull();
@@ -148,7 +148,7 @@ it("a failed restore or failed integrity check offers no cutover and says the or
 it("cancels a running restore", async () => {
   const api = fakeApi(inv());
   let release!: () => void;
-  api.job.mockImplementationOnce(
+  vi.mocked(api.job).mockImplementationOnce(
     () => new Promise((r) => (release = () => r({ ok: true, generation: 3, job: job({ state: "cancelled" }) }))),
   );
   show(api);
@@ -162,7 +162,7 @@ it("cancels a running restore", async () => {
 
 it("a job poll that fails lets go of the job, so the buttons work again", async () => {
   const api = fakeApi(inv());
-  api.job.mockRejectedValueOnce(new Error("connection reset"));
+  vi.mocked(api.job).mockRejectedValueOnce(new Error("connection reset"));
   show(api);
   const c = within(await card("shop-db"));
   fireEvent.click(c.getByRole("button", { name: "Restore as copy" }));
@@ -199,7 +199,7 @@ it("a changed identity clears the typed confirmation", async () => {
   show(api);
   const c = within(await card("shop-db"));
   fireEvent.change(c.getByLabelText("Type shop-db to confirm"), { target: { value: "shop-db" } });
-  api.inventory.mockResolvedValueOnce({ ok: true, generation: 4, ...inv({ volumes: [vol({ identity: "vol-2@1797000000" })] }) });
+  vi.mocked(api.inventory).mockResolvedValueOnce({ ok: true, generation: 4, ...inv({ volumes: [vol({ identity: "vol-2@1797000000" })] }) });
   fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
   expect(await c.findByText(/This volume changed since you looked/)).toBeTruthy();
   expect((c.getByLabelText("Type shop-db to confirm") as HTMLInputElement).value).toBe("");
@@ -211,7 +211,7 @@ it("a newly attached volume appears and can't be deleted while mounted", async (
   const api = fakeApi(inv());
   show(api);
   await card("shop-db");
-  api.inventory.mockResolvedValueOnce({
+  vi.mocked(api.inventory).mockResolvedValueOnce({
     ok: true,
     generation: 4,
     ...inv({ volumes: [vol(), vol({ id: "v-new", name: "cache-db", identity: "vol-9@1", mounts: [{ row_id: "r2", name: "api", writing: true }] })] }),
@@ -235,7 +235,7 @@ it("deleteBlockers names each reason: mounted, offline, unverified, referenced",
 
 it("shows a refusal with its fix instead of an empty list", async () => {
   const api = fakeApi(inv());
-  api.inventory.mockResolvedValueOnce({ ok: false, code: "disconnected", error: "Ducky-Backend is not answering.", fix: "Restart Ducky." });
+  vi.mocked(api.inventory).mockResolvedValueOnce({ ok: false, code: "disconnected", error: "Ducky-Backend is not answering.", fix: "Restart Ducky." });
   show(api);
   expect((await screen.findByRole("alert")).textContent).toBe("Ducky-Backend is not answering. Restart Ducky.");
 });
@@ -258,7 +258,7 @@ it("attaches a volume to a target of its own chat, read-only unless asked, and s
   fireEvent.change(c.getByLabelText("Attach to"), { target: { value: " report/api " } });
   fireEvent.change(c.getByLabelText("Attach mode"), { target: { value: "rw" } });
   fireEvent.change(c.getByLabelText("Attach path"), { target: { value: "/data" } });
-  api.inventory.mockResolvedValueOnce({ ok: true, generation: 4, ...inv({ volumes: [vol({ attached_to: [{ target: "report/api", mode: "rw", path: "/data" }] })] }) });
+  vi.mocked(api.inventory).mockResolvedValueOnce({ ok: true, generation: 4, ...inv({ volumes: [vol({ attached_to: [{ target: "report/api", mode: "rw", path: "/data" }] })] }) });
   fireEvent.click(button);
   await waitFor(() => expect(api.attach).toHaveBeenCalledWith("v-shop", "report/api", "rw", "chat-1", "/data"));
   expect(await c.findByText(/report\/api at/)).toBeTruthy();
