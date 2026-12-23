@@ -47,7 +47,8 @@ pub const CODE_TYPE: &str = "code.js";
 const LOCKED_REASON: &str = "Waiting for your account's data key. Read-only until you're back online.";
 pub const NO_PERMISSION: &str = "This account can't change these workflows.";
 pub const SHARED_REFUSAL: &str = "Custom code runs in Local workflows for now.";
-const AMBIGUOUS: &str = "More than one copy on this PC has this workflow's id, so it isn't clear which one you mean. Restart UEFN Ducky and try again.";
+const AMBIGUOUS: &str = "More than one shared space on this PC has a workflow with this id, so it isn't clear which one you mean.";
+const SPLIT_NOW: &str = "This PC's Local copy of this workflow now has its own id, so it is no longer mixed up with the shared space's copy. Choose the one you meant and try again.";
 const NO_HOST: &str = "The plugin host is not running, so shared spaces can't change right now.";
 /// Space states whose workflows are locked on this PC (not listed, never run).
 const UNLISTED: [&str; 2] = ["unavailable", "lost"];
@@ -240,7 +241,103 @@ async fn space_scopes(s: &Store, local: &Scope) -> Result<Vec<(Scope, bool)>, St
 pub async fn owners(api: &Api) -> Result<Vec<Scope>, String> {
     let (s, local) = (store(api).await?, scope(api).await?);
     let spaces = space_scopes(s, &local).await?;
+    split_forks_once(&api.repos.data_dir().to_string_lossy(), s, &local, &spaces).await;
     Ok(std::iter::once(local).chain(spaces.into_iter().filter(|(_, listed)| *listed).map(|(scope, _)| scope)).collect())
+}
+
+/// Data folder and account whose forked ids were split in this process.
+static SPLIT: tokio::sync::Mutex<std::collections::BTreeSet<String>> = tokio::sync::Mutex::const_new(std::collections::BTreeSet::new());
+
+/// [`split_forks`] once per process per account, before anything lists workflows. While
+/// the account is locked nothing can be sealed, so the next call tries again; a split that
+/// fails is tried again too, and never keeps the list from opening.
+async fn split_forks_once(place: &str, s: &Store, local: &Scope, spaces: &[(Scope, bool)]) {
+    if local.entropy.is_none() {
+        return;
+    }
+    let key = format!("{place}\n{}", local.account);
+    let mut done = SPLIT.lock().await;
+    if done.contains(&key) {
+        return;
+    }
+    let spaces: Vec<&Scope> = spaces.iter().map(|(scope, _)| scope).collect();
+    match split_forks(s, local, &spaces).await {
+        Ok(_) => {
+            done.insert(key);
+        }
+        Err(why) => eprintln!("giving this PC's copies of shared workflows their own ids failed: {why}"),
+    }
+}
+
+/// `owned._split_forks`: older builds saved a space's workflow into Local under the
+/// space's id, so one id named two workflows and Delete or a move by id was refused for
+/// good. Each such Local copy gets a fresh id (the space's copy keeps its own). The new ids.
+async fn split_forks(s: &Store, local: &Scope, spaces: &[&Scope]) -> Result<Vec<String>, String> {
+    let mut made = Vec::new();
+    if spaces.is_empty() || local.entropy.is_none() {
+        return Ok(made);
+    }
+    for row in plugin_data::rows(s, local.item(""), false).await.map_err(failed)? {
+        let wid = text(row.get("key"));
+        if wid == FOLDERS_KEY || row.get("deleted").is_some_and(truthy) {
+            continue;
+        }
+        let mut in_a_space = false;
+        for space in spaces {
+            in_a_space |= plugin_data::get(s, space.item(&wid)).await.map_err(failed)?.is_some_and(|r| !r.get("deleted").is_some_and(truthy));
+        }
+        if in_a_space {
+            made.extend(split(s, local, &wid).await?);
+        }
+    }
+    Ok(made)
+}
+
+/// `owned._split`: this PC's Local copy of `workflow_id` under a new id. Its saved
+/// versions, run log, last run, "Run on this PC" and Custom code approvals come along.
+async fn split(s: &Store, local: &Scope, workflow_id: &str) -> Result<Option<String>, String> {
+    let Some(mut doc) = find(s, local, workflow_id).await? else { return Ok(None) };
+    let new_id = uuid4();
+    doc.insert("id".into(), json!(new_id));
+    let raw = encode_doc(&body(&doc));
+    let sha256 = sha256_hex(&raw);
+    let plain = String::from_utf8(raw).map_err(|e| e.to_string())?;
+    let landed = plugin_data::Write { value: Some(local.seal(&plain)?), size: plain.len() as i64, sha256, ..Default::default() };
+    let (old_item, new_item, old_id, made) = (local.item(workflow_id), local.item(&new_id), workflow_id.to_string(), new_id.clone());
+    // One write: a split that fails leaves the copy as it was, never both or neither.
+    s.writer
+        .write("workflows::split_fork", move |conn| {
+            plugin_data::upsert_in(conn, &new_item, &landed)?;
+            plugin_data::delete_row_in(conn, &old_item)?;
+            automations::copy_versions_in(conn, &old_id, &made)
+        })
+        .await
+        .map_err(failed)?;
+    // The run log is kept per id on this PC, so both copies keep what ran.
+    let old = runtime::runtime_get(s, local.account.clone(), workflow_id.to_string()).await.map_err(failed)?;
+    let (runs, last_run, run_here) = (text(old.get("runs")), float(&old["last_run"]).unwrap_or(0.0), truthy(&old["run_here"]));
+    if !runs.is_empty() || last_run != 0.0 || run_here {
+        put_runtime(s, local, &new_id, json!({"runs": runs, "last_run": last_run, "run_here": run_here})).await?;
+    }
+    if let Some(approved) = crate::store::kv::get_doc(s, APPROVALS, format!("code_approval:{workflow_id}")).await.map_err(failed)? {
+        crate::store::kv::set_doc(s, APPROVALS, format!("code_approval:{new_id}"), approved).await.map_err(failed)?;
+    }
+    eprintln!("workflow {workflow_id}: this PC's Local copy of a space's workflow now has its own id, {new_id}");
+    Ok(Some(new_id))
+}
+
+/// An action by an id that more than one owner holds: a Local copy among them gets its
+/// own id at once and the windows relist, so choosing it again reaches the copy meant.
+async fn untangle(api: &Api, s: &Store, owners: &[Scope]) -> String {
+    let spaces: Vec<&Scope> = owners.iter().filter(|o| o.shared()).collect();
+    match split_forks(s, &owners[0], &spaces).await {
+        Ok(made) if !made.is_empty() => {
+            announce(api);
+            SPLIT_NOW.to_string()
+        }
+        Ok(_) => AMBIGUOUS.to_string(),
+        Err(why) => why,
+    }
 }
 
 /// `owned.held_unlisted`: why a left-out space that still holds this id refuses a save
@@ -791,7 +888,7 @@ pub async fn delete_workflow(api: Arc<Api>, args: Fields) -> Result<Value, Strin
         let (s, owners) = (store(&api).await?, owners(&api).await?);
         let held = holders(s, &owners, &wid).await?;
         if held.len() > 1 {
-            return Err(AMBIGUOUS.to_string());
+            return Err(untangle(&api, s, &owners).await);
         }
         let Some(&i) = held.first() else { return Ok(false) };
         let scope = &owners[i];
@@ -829,7 +926,7 @@ pub async fn copy_workflow(api: Arc<Api>, args: Fields) -> Result<Value, String>
         let (s, owners) = (store(&api).await?, owners(&api).await?);
         let held = holders(s, &owners, &wid).await?;
         if moving && held.len() > 1 {
-            return Err(AMBIGUOUS.to_string());
+            return Err(untangle(&api, s, &owners).await);
         }
         let Some((src, doc)) = find_in(s, &owners, &wid, "").await? else { return Ok(None) };
         let dst = owner_index(s, &owners, &owner).await?;
@@ -1424,6 +1521,67 @@ mod tests {
             let code = json!({"nodes": [{"id": "c", "type": CODE_TYPE, "config": {}}], "edges": []});
             assert!(has_code(&code) && !has_code(&json!({"nodes": []})));
             assert_eq!(with_code(code, Value::Null, true).await.unwrap_err(), SHARED_REFUSAL);
+        });
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_local_copy_under_a_space_id_gets_its_own_id_and_deletes_alone() {
+        let dir = std::env::temp_dir().join(format!("ducky-forks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("ducky.db");
+        crate::store::migrate::ensure(&db).unwrap();
+        let s = Store::open(&db).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let sync = json!({"label": "Team", "state": "ok", "synced_at": 5.0}).as_object().cloned().unwrap();
+            plugin_data::sync_put(&s, "acc".into(), "team1".into(), sync).await.unwrap();
+            runtime::meta_put(&s, "acc".into(), "team1".into(), true, String::new()).await.unwrap();
+            let local = Scope::local("acc".into(), Some(b"adk:test".to_vec()));
+            let spaces = space_scopes(&s, &local).await.unwrap();
+            let doc = |name: &str| json!({"id": "wf1", "name": name}).as_object().cloned().unwrap();
+            // An older build saved the space's workflow into Local under the space's id.
+            let mine = doc("Mine");
+            write(&s, &local, &mine, &[&mine]).await.unwrap();
+            plant(&s, &spaces[0].0, &doc("Team's")).await;
+            let log = local.seal(&dumps(&json!([{"run": "r1"}]))).unwrap();
+            put_runtime(&s, &local, "wf1", json!({"runs": log, "last_run": 5.0, "run_here": true})).await.unwrap();
+            approve_code_held(&s, "wf1", "c", "sha1", "person").await.unwrap();
+
+            split_forks_once("forks-test", &s, &local, &spaces).await;
+            let owners: Vec<Scope> = std::iter::once(local).chain(spaces.into_iter().map(|(scope, _)| scope)).collect();
+            // Listed as two workflows, each under its own id.
+            let (mine, theirs) = (docs(&s, &owners[0]).await.unwrap(), docs(&s, &owners[1]).await.unwrap());
+            assert_eq!((mine.len(), theirs.len()), (1, 1));
+            let new_id = text(mine[0].get("id"));
+            assert!(new_id != "wf1" && valid_doc_key(&new_id));
+            assert_eq!((mine[0]["name"].clone(), theirs[0]["id"].clone()), (json!("Mine"), json!("wf1")));
+            assert_eq!(holders(&s, &owners, "wf1").await.unwrap(), [1]);
+            assert_eq!(holders(&s, &owners, &new_id).await.unwrap(), [0]);
+            // Its History, run log and code approvals came along; the space's copy keeps its own.
+            assert_eq!(automations::version_rows(&s, new_id.clone()).await.unwrap().len(), 1);
+            assert_eq!(automations::version_rows(&s, "wf1".into()).await.unwrap().len(), 1);
+            assert_eq!(runs(&s, &owners[0], &new_id).await.unwrap(), [json!({"run": "r1"})]);
+            let st = state(&s, &owners[0], &new_id).await.unwrap();
+            assert_eq!((float(&st["last_run"]), truthy(&st["run_here"])), (Some(5.0), true));
+            let approved = crate::store::kv::get_doc(&s, APPROVALS, format!("code_approval:{new_id}")).await.unwrap();
+            assert!(approved.is_some_and(|d| d["c"].get("sha1").is_some()));
+            // The Local copy deletes alone; the space's stays.
+            assert!(remove_doc(&s, &owners[0], &new_id).await.unwrap());
+            assert_eq!(find(&s, &owners[1], "wf1").await.unwrap().unwrap()["name"], "Team's");
+            assert_eq!(holders(&s, &owners, "wf1").await.unwrap(), [1]);
+
+            // Pulled into both since: once per process, so only an action by that id splits it now.
+            write(&s, &owners[0], &doc("Pulled"), &[]).await.unwrap();
+            split_forks_once("forks-test", &s, &owners[0], &[]).await;
+            assert_eq!(holders(&s, &owners, "wf1").await.unwrap(), [0, 1]);
+            let shared: Vec<&Scope> = owners.iter().filter(|o| o.shared()).collect();
+            assert_eq!(split_forks(&s, &owners[0], &shared).await.unwrap().len(), 1);
+            assert_eq!(holders(&s, &owners, "wf1").await.unwrap(), [1]);
+            assert!(split_forks(&s, &owners[0], &shared).await.unwrap().is_empty());
         });
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
