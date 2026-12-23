@@ -128,11 +128,12 @@ def test_a_cancelled_build_is_dispatched_again_on_the_same_commit() -> None:
 
 
 def start_after(monkeypatch, tmp_path, jobs: list[dict], version: str = "1.2.552", build: str = "macos-x64",
-                intel: tuple[str, str, list[dict]] | None = None, took: str = "", intel_after: int = 0) -> list[str]:
+                intel: tuple[str, str, list[dict]] | None = None, took: str = "", intel_after: int = 0,
+                compare: dict[str, str] | None = None) -> list[str]:
     """What release-start asks GitHub for when `build`'s last run, 1.2.552 on commit `old`, has
     these jobs and main is at `new`. `intel`: the Intel release's (run, commit, jobs), there from
     the start or after `intel_after` waits; `took`: the Intel run whose test results the last run
-    was given."""
+    was given. `compare`: GitHub's answer per `<commit>...<commit>`."""
     import json
 
     did: list[str] = []
@@ -142,6 +143,8 @@ def start_after(monkeypatch, tmp_path, jobs: list[dict], version: str = "1.2.552
         if args[0] == "api":
             if "/check-runs/7/" in args[1]:
                 return "The job was not acquired by Runner of type hosted even after multiple attempts\n"
+            if "/compare/" in args[1]:
+                return (compare or {}).get(args[1].rsplit("/", 1)[1], "diverged\nother.py\n")
             return "new\n" if args[1].endswith("/commits/main") else ""
         if args[:2] == ("run", "view"):
             if intel and args[2] == intel[0]:
@@ -254,6 +257,17 @@ def test_an_arm_release_takes_the_intel_tests_of_the_same_commit(monkeypatch, tm
     assert start_after(monkeypatch, tmp_path, [built, waits], build=arm, intel=("5", "old", running), took="5") == ["cancel", "rerun 9 --failed"]
     # Intel's fix landed and runs on main's commit: this release starts over on it.
     assert start_after(monkeypatch, tmp_path, [built, waits], build=arm, intel=("6", "new", running), took="5") == ["dispatch tests_run=6"]
+    # Main moved past Intel's fix. Dec 23 2026, found in a rehearsal: another build had committed its
+    # version there, the commits never matched and the ARM release waited for ever.
+    version_only = {"fix...new": f"ahead\n{gb.VERSION_FILE}\n"}
+    stuck = {"build": arm, "took": "5"}
+    assert start_after(monkeypatch, tmp_path, [built, waits], intel=("6", "fix", running), compare=version_only, **stuck) == ["dispatch tests_run=6"]
+    # With other code on main as well, this release runs every test itself.
+    more = {"fix...new": f"ahead\n{gb.VERSION_FILE}\nducky_app/x.py\n"}
+    assert start_after(monkeypatch, tmp_path, [built, waits], intel=("6", "fix", running), compare=more, **stuck) == ["dispatch"]
+    # The fix failed too: still Intel's to mend.
+    for changed in (version_only, more):
+        assert start_after(monkeypatch, tmp_path, [built, waits], intel=("6", "fix", red), compare=changed, **stuck) == []
     # A failure of its own beside it is this release's to fix.
     broken = {**job("walls · native-arm64", conclusion="failure"), "databaseId": 6, "steps": [{}]}
     assert gb.no_fix_reason([built, waits, broken]) == "" and gb.no_fix_reason([built, waits]) == gb.NO_INTEL_TESTS
@@ -294,6 +308,9 @@ def test_the_intel_tests_job_waits_for_that_commits_run(monkeypatch) -> None:
     run(going, going, {"status": "in_progress", "jobs": [job(gb.TESTS_JOB), job("publish to the Store", "queued", "")]})
     with pytest.raises(SystemExit, match="did not all pass"):
         run(going, {"status": "completed", "jobs": [job("linux tests", conclusion="failure"), job(gb.TESTS_JOB, conclusion="skipped")]})
+    # Only a version commit in between: the same code. Anything else is not.
+    monkeypatch.setattr(gb, "same_code", lambda tested, commit: (tested, commit) in (("abc", "abc"), ("old", "abc")))
+    run({"status": "in_progress", "jobs": [job(gb.TESTS_JOB)]}, sha="old")
     for wrong in ({"title": "release macos-x64 1.2.553"}, {"title": "release linux-arm64 1.2.553"}, {"sha": "def"}):
         with pytest.raises(SystemExit, match="not linux-x64's release of abc"):
             run(going, **wrong)

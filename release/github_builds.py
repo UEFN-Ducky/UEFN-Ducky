@@ -337,9 +337,18 @@ def intel_name(platform: str) -> str:
     return platform.removesuffix("-arm64") + "-x64"
 
 
+def same_code(tested: str, commit: str) -> bool:
+    """`commit` is the tested one, or follows it with nothing but the version file changed: each
+    build that publishes commits its version onto main while the others still run."""
+    if tested == commit:
+        return True
+    said = gh("api", f"repos/{{owner}}/{{repo}}/compare/{tested}...{commit}", "--jq", ".status, .files[].filename").split()
+    return said[:1] == ["ahead"] and set(said[1:]) <= {VERSION_FILE}
+
+
 def intel_tests(platform: str, run: str, commit: str) -> None:
     """In an ARM release's run: wait until the Intel release `run` passed all its tests, on this
-    very commit. That run ending without them ends this wait too (`no_fix_reason`)."""
+    very code. That run ending without them ends this wait too (`no_fix_reason`)."""
     one_build(platform, run)
     while True:
         try:
@@ -348,7 +357,7 @@ def intel_tests(platform: str, run: str, commit: str) -> None:
             print(f"run {run}: GitHub did not answer ({err}), asking again", flush=True)
             time.sleep(60)
             continue
-        if view["headSha"] != commit or not view["displayTitle"].startswith(f"release {intel_name(platform)} "):
+        if not same_code(view["headSha"], commit) or not view["displayTitle"].startswith(f"release {intel_name(platform)} "):
             raise SystemExit(f"run {run} is {view['displayTitle']!r} on {view['headSha'][:9]}, not {intel_name(platform)}'s release of {commit[:9]}")
         if any(j["name"] == TESTS_JOB and j.get("conclusion") == "success" for j in view["jobs"]):
             print(f"every test of run {run} passed on {commit[:9]}")
@@ -421,11 +430,11 @@ def notes_inputs(version: str) -> list[str]:
 
 def intel_run(platform: str, commit: str) -> str:
     """The Intel release run whose test results an ARM release of `commit` can take: this PC
-    started it, on that commit, and nothing failed in it. Else ''."""
+    started it, on that code, and nothing failed in it. Else ''."""
     if not platform.endswith("-arm64"):
         return ""
     run, sha, _version = last_release_run(intel_name(platform))
-    if not run or sha != commit:
+    if not run or not same_code(sha, commit):
         return ""
     view = json.loads(gh("run", "view", run, "--json", "status,jobs"))
     failed = release_result(view["jobs"], view["status"] == "completed", intel_name(platform))[0] == "failed"
@@ -452,7 +461,7 @@ def release_start(version: str, platform: str) -> None:
     (`no_fix_reason`) runs its failed jobs again on its own commit, wherever main is by now, and
     only once its other jobs have ended (GitHub reruns no job of a run still going, and a cancel
     throws hours of tests away). An ARM release started while the Intel one of the same commit is
-    there takes its test results; when those failed it waits for Intel's fix. No other build's
+    there takes its test results; when those failed it waits for Intel's fix, then starts over. No other build's
     run is ever touched."""
     record = release_run_file(platform)
     main_sha = gh("api", "repos/{owner}/{repo}/commits/main", "--jq", ".sha").strip()
@@ -474,10 +483,13 @@ def release_start(version: str, platform: str) -> None:
     took = record.with_name(f"{record.name}.tests")
     new_tests = False
     if reason == NO_INTEL_TESTS and intel_run(platform, sha) != (took.read_text(encoding="utf-8").strip() if took.is_file() else None):
-        if not tests:
+        theirs = last_release_run(intel_name(platform))[1]
+        if not tests and (theirs == sha or not intel_run(platform, theirs)):
             print(f"release {was}: {reason}, waiting for its fix")
             return
-        new_tests = True  # Intel's fix has a run of its own on main's commit: so does this one
+        # Intel's fix has a run of its own: so does this one. Main may be past that fix by now;
+        # then this run tests everything itself rather than wait for a match that never comes.
+        new_tests = True
     warning = migration_warning(version, main_sha)
     if warning:
         print(warning)
