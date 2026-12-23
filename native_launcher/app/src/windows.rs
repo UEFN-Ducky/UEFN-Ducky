@@ -95,7 +95,7 @@ fn open_extra(wid: &str, data: &Value) {
     if !with(|u| u.extras.wants_new(wid, alive)).unwrap_or(false) {
         return raise_extra(wid);
     }
-    let Some(url) = data.get("url").and_then(Value::as_str).map(str::to_string) else {
+    let Some(url) = data.get("url").and_then(Value::as_str).map(|url| crate::start::own_page(url, super::ui_port())) else {
         return;
     };
     let title = data.get("title").and_then(Value::as_str).unwrap_or(TITLE).to_string();

@@ -129,6 +129,17 @@ pub fn blocks_navigation(navigated: bool, uri: &str) -> bool {
     navigated && uri.trim().to_ascii_lowercase().starts_with("about:blank")
 }
 
+/// A focus window's page on `port`, the one this window's own page has. The backend only knows
+/// the usual port, which the last Ducky may still hold (`Server::bind_ui`): a focus window
+/// opened there got that Ducky's page and "unauthorized" for every plugin in it (Dec 2026).
+pub fn own_page(url: &str, port: u16) -> String {
+    let page = url.strip_prefix("http://127.0.0.1:").map(|rest| rest.trim_start_matches(|c: char| c.is_ascii_digit()));
+    match page.filter(|page| port != 0 && page.starts_with("/?focus=")) {
+        Some(page) => format!("http://127.0.0.1:{port}{page}"),
+        None => url.to_string(),
+    }
+}
+
 /// The panel's built web UI for a backend EXE, as `webview_app._web_root` finds it: the
 /// PyInstaller `_internal` folder (`host/_internal` once the Python app moved there), a flat
 /// (Nuitka) layout, or a source checkout.
@@ -522,6 +533,19 @@ mod tests {
         assert!(blocks_navigation(true, "about:blank"));
         assert!(blocks_navigation(true, "About:Blank#x"));
         assert!(!blocks_navigation(true, "http://127.0.0.1:4199/"));
+    }
+
+    #[test]
+    fn a_focus_window_opens_on_this_duckys_own_port() {
+        let usual = "http://127.0.0.1:4199/?focus=plugin%3Abrowser%3Abrowser&title=Browser&wid=focus-abb7f7ffb4f0";
+        // The last Ducky still holds 4199, so this one's page is on another port.
+        assert_eq!(own_page(usual, 61933), usual.replace("4199", "61933"));
+        assert_eq!(own_page(usual, 4199), usual);
+        // No port known yet, or a page that is not Ducky's: as it came.
+        assert_eq!(own_page(usual, 0), usual);
+        for other in ["http://127.0.0.1:8080/", "https://uefnducky.org/?focus=x"] {
+            assert_eq!(own_page(other, 61933), other);
+        }
     }
 
     #[test]

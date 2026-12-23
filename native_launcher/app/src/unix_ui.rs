@@ -253,7 +253,8 @@ impl App {
         if self.extras.contains_key(wid) {
             return self.raise_extra(wid);
         }
-        let Some(url) = data.get("url").and_then(Value::as_str) else {
+        let port = UI_PORT.get().copied().unwrap_or(0);
+        let Some(url) = data.get("url").and_then(Value::as_str).map(|url| start::own_page(url, port)) else {
             return;
         };
         let title = data.get("title").and_then(Value::as_str).unwrap_or(TITLE);
@@ -268,7 +269,7 @@ impl App {
         let Ok(window) = builder.build(target) else {
             return;
         };
-        if let Ok(webview) = build_webview(&window, url, Some(wid.to_string()), self.proxy.clone()) {
+        if let Ok(webview) = build_webview(&window, &url, Some(wid.to_string()), self.proxy.clone()) {
             self.extras.insert(wid.to_string(), Extra { window, webview });
         }
     }
