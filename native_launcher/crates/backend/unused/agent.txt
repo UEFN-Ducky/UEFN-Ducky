@@ -34,112 +34,78 @@ agent/cli/shared.rs | host coding_agents/cli_shared.py (finalize_cli_turn, the t
 agent/cli/stall.rs | host coding_agents/stall_notice.py: runner.py run_coding_agent_message wraps every agent's turn in StallNotice (stuck setup stops the turn and says so)
 agent/cli/tick_claim.rs::is_tick_tool | old agent/turn/chat.rs reads the done-before steps before the turn starts (completed_steps), not at the first tick call
 agent/cli/tick_claim.rs::probe | test the parity probe
-agent/mod.rs::routes | ?
-agent/plans/mod.rs::probe | ?
-agent/plans/mod.rs::routes | ?
-agent/plans/review.rs::CAPS | ?
-agent/plans/review.rs::MAX_LINES | ?
-agent/plans/review.rs::NEAR_CAP | ?
-agent/plans/review.rs::SizeCaps | ?
-agent/plans/review.rs::near_size_cap | ?
-agent/plans/rules.rs::plan_structure_locked | ?
-agent/plans/ticks.rs::PLAN_CRUD_TOOLS | ?
-agent/plans/ticks.rs::TICK_SKIP | ?
-agent/plans/ticks.rs::skips_tick | ?
-agent/providers/accounts.rs::EXHAUSTED_S | ?
-agent/providers/accounts.rs::account_for_key | ?
-agent/providers/accounts.rs::base_url | ?
-agent/providers/accounts.rs::base_url_for_key | ?
-agent/providers/accounts.rs::keyed | ?
-agent/providers/accounts.rs::mark_exhausted | ?
-agent/providers/accounts.rs::pick | ?
-agent/providers/accounts.rs::with_keys_first | ?
-agent/providers/cache.rs::LIVE_CONTEXT_PREFIX | ?
-agent/providers/cache.rs::LOOKBACK_BLOCKS | ?
-agent/providers/cache.rs::MID_OFFSET | ?
-agent/providers/cache.rs::Payload | ?
-agent/providers/cache.rs::anthropic_messages_with_cache | ?
-agent/providers/cache.rs::anthropic_system_blocks | ?
-agent/providers/cache.rs::anthropic_tools_with_cache | ?
-agent/providers/cache.rs::cache_control | ?
-agent/providers/cache.rs::coords | ?
-agent/providers/cache.rs::count | ?
-agent/providers/cache.rs::extended_ttl_enabled | ?
-agent/providers/cache.rs::is_live_context | ?
-agent/providers/cache.rs::mark | ?
-agent/providers/cache.rs::markers_enabled | ?
-agent/providers/cache.rs::offers | ?
-agent/providers/cache.rs::on | ?
-agent/providers/cache.rs::openai_system_messages | ?
-agent/providers/cache.rs::parse_anthropic_usage | ?
-agent/providers/cache.rs::parse_gemini_usage | ?
-agent/providers/cache.rs::parse_openai_usage | ?
-agent/providers/cache.rs::plugin_of | ?
-agent/providers/cache.rs::pref | ?
-agent/providers/cache.rs::usage | ?
-agent/providers/events.rs::is_output | ?
-agent/providers/events.rs::status | ?
-agent/providers/mod.rs::cache_probe | ?
-agent/providers/mod.rs::probe | ?
-agent/providers/mod.rs::replay | ?
-agent/providers/mod.rs::routes | ?
-agent/providers/mod.rs::usage_log_probe | ?
-agent/providers/models.rs::to_json | ?
-agent/providers/thinking.rs::CLOSE | ?
-agent/providers/thinking.rs::OPEN | ?
-agent/providers/thinking.rs::Part | ?
-agent/providers/thinking.rs::ThinkSplitter | ?
-agent/providers/thinking.rs::feed | ?
-agent/providers/thinking.rs::flush | ?
-agent/providers/thinking.rs::part | ?
-agent/providers/thinking.rs::partial_suffix_len | ?
-agent/providers/thinking.rs::reasoning_from_delta | ?
-agent/providers/usage_log.rs::Attribution | ?
-agent/providers/usage_log.rs::current | ?
-agent/providers/usage_log.rs::entry | ?
-agent/providers/usage_log.rs::gateway_call | ?
-agent/providers/usage_log.rs::log_call | ?
-agent/providers/usage_log.rs::log_gateway_usage | ?
-agent/providers/usage_log.rs::with_context | ?
-agent/providers/wait.rs::clamp_percent | ?
-agent/providers/wait.rs::format_wait_status | ?
-agent/providers/wait.rs::last_progress | ?
-agent/providers/wait.rs::ollama_prompt_eval_fraction | ?
-agent/providers/wait.rs::ollama_wait_status | ?
-agent/providers/wrapper.rs::Gateway | ?
-agent/providers/wrapper.rs::Handoff | ?
-agent/providers/wrapper.rs::Outcome | ?
-agent/providers/wrapper.rs::QUOTA | ?
-agent/providers/wrapper.rs::RETRY_AFTER | ?
-agent/providers/wrapper.rs::RETRY_DELAYS | ?
-agent/providers/wrapper.rs::RETRY_STATUS | ?
-agent/providers/wrapper.rs::Replay | ?
-agent/providers/wrapper.rs::Step | ?
-agent/providers/wrapper.rs::Turn | ?
-agent/providers/wrapper.rs::is_quota | ?
-agent/providers/wrapper.rs::new | ?
-agent/providers/wrapper.rs::quota | ?
-agent/providers/wrapper.rs::retry_delay | ?
-agent/providers/wrapper.rs::run | ?
-agent/providers/wrapper.rs::steps_from_json | ?
-agent/providers/wrapper.rs::switch | ?
-agent/providers/wrapper.rs::to_json | ?
-agent/providers/wrapper.rs::transient | ?
-agent/providers/wrapper.rs::wait | ?
-agent/teams/broker.rs::redeliver_reports | ?
-agent/teams/group_turn.rs::ANNOUNCED | ?
-agent/teams/group_turn.rs::ANNOUNCING | ?
-agent/teams/group_turn.rs::FENCE_LINE | ?
-agent/teams/group_turn.rs::Fake | ?
-agent/teams/group_turn.rs::SENDER_LINE | ?
-agent/teams/group_turn.rs::announce_private_member_talk | ?
-agent/teams/group_turn.rs::events_since | ?
-agent/teams/group_turn.rs::is_group_turn_prompt | ?
-agent/teams/group_turn.rs::message_plain_text | ?
-agent/teams/group_turn.rs::probe | ?
-agent/teams/group_turn.rs::take_late | ?
-agent/teams/group_turn.rs::turn_origin | ?
-agent/teams/hubs.rs::probe | ?
-agent/teams/keep.rs::probe | ?
-agent/teams/mod.rs::routes | ?
-agent/teams/orchestrator.rs::team_role | ?
+agent/mod.rs::routes | test the parity probe routes, built only with DUCKY_TESTS_ISOLATED_APPDATA
+agent/plans/mod.rs::probe | test the parity probe
+agent/plans/mod.rs::routes | test the parity probe route
+agent/plans/review.rs::CAPS | later the "add a Split: step first" size-cap advice, switched off on purpose (tools/panel/plans.rs: review advice is off, NoAdvice); SizeCaps turns it back on for plans in Ducky's own repo
+agent/plans/review.rs::MAX_LINES | later the size-cap advice, off on purpose (see CAPS)
+agent/plans/review.rs::NEAR_CAP | later the size-cap advice, off on purpose (see CAPS)
+agent/plans/review.rs::SizeCaps | later the size-cap advice, off on purpose (see CAPS)
+agent/plans/review.rs::near_size_cap | later the size-cap advice, off on purpose (see CAPS)
+agent/plans/rules.rs::plan_structure_locked | test only tests read it, in the old app too (plan_edit_rules.py: a flag, never a refusal)
+agent/plans/ticks.rs::PLAN_CRUD_TOOLS | lost agents no longer get the "[PLAN TICK] check off now" reminder on the results of their changing tool calls, only on plan tool replies, so finished steps stay unticked; the old app added it to every tool result (backend/agent/tools.py _with_plan_tick_nudge, plans.py format_plan_tick_nudge_for_tool)
+agent/plans/ticks.rs::TICK_SKIP | lost the tick reminder on tool results (see PLAN_CRUD_TOOLS)
+agent/plans/ticks.rs::skips_tick | lost the tick reminder on tool results (see PLAN_CRUD_TOOLS)
+agent/providers/accounts.rs | host backend/agent/accounts.py on the same accounts.json and secrets rows: make_provider's build() passes base_url_for_key to the gateway, and _UsageTrackingProvider._switch_account runs mark_exhausted then pick_account, which skips an exhausted key (plugin_host/sidecar.py _gateway_stream)
+agent/providers/cache.rs::LIVE_CONTEXT_PREFIX | lost Ducky's own AI turns are sent with no prompt-cache markers, so every turn costs full price: the sidecar calls stream_turn without cache= and the Anthropic plugin marks nothing without it; the old app built the payload (backend/agent/prompt_cache.py) and passed it in backend/agent/runner.py stream (cache=cache)
+agent/providers/cache.rs::LOOKBACK_BLOCKS | lost prompt caching for Ducky's own AI (see LIVE_CONTEXT_PREFIX)
+agent/providers/cache.rs::MID_OFFSET | lost prompt caching for Ducky's own AI (see LIVE_CONTEXT_PREFIX)
+agent/providers/cache.rs::Payload | lost prompt caching for Ducky's own AI (see LIVE_CONTEXT_PREFIX)
+agent/providers/cache.rs::anthropic_messages_with_cache | lost prompt caching for Ducky's own AI (see LIVE_CONTEXT_PREFIX); the Python copy in cache_utils.py is what the Anthropic plugin calls
+agent/providers/cache.rs::anthropic_system_blocks | lost prompt caching for Ducky's own AI (see LIVE_CONTEXT_PREFIX)
+agent/providers/cache.rs::anthropic_tools_with_cache | lost prompt caching for Ducky's own AI (see LIVE_CONTEXT_PREFIX)
+agent/providers/cache.rs::cache_control | lost prompt caching for Ducky's own AI (see LIVE_CONTEXT_PREFIX)
+agent/providers/cache.rs::coords | lost prompt caching for Ducky's own AI (see LIVE_CONTEXT_PREFIX)
+agent/providers/cache.rs::count | lost prompt caching for Ducky's own AI (see LIVE_CONTEXT_PREFIX)
+agent/providers/cache.rs::extended_ttl_enabled | lost prompt caching for Ducky's own AI, the 1 h cache setting included (see LIVE_CONTEXT_PREFIX)
+agent/providers/cache.rs::is_live_context | lost prompt caching for Ducky's own AI (see LIVE_CONTEXT_PREFIX)
+agent/providers/cache.rs::mark | lost prompt caching for Ducky's own AI (see LIVE_CONTEXT_PREFIX)
+agent/providers/cache.rs::markers_enabled | lost prompt caching for Ducky's own AI: the gateway's promptCaching setting is read by nothing (see LIVE_CONTEXT_PREFIX)
+agent/providers/cache.rs::offers | lost prompt caching for Ducky's own AI (see LIVE_CONTEXT_PREFIX)
+agent/providers/cache.rs::on | lost prompt caching for Ducky's own AI (see LIVE_CONTEXT_PREFIX)
+agent/providers/cache.rs::openai_system_messages | lost prompt caching for Ducky's own AI (see LIVE_CONTEXT_PREFIX)
+agent/providers/cache.rs::plugin_of | lost prompt caching for Ducky's own AI (see LIVE_CONTEXT_PREFIX)
+agent/providers/cache.rs::pref | lost prompt caching for Ducky's own AI (see LIVE_CONTEXT_PREFIX)
+agent/providers/cache.rs::parse_anthropic_usage | host providers/cache_utils.py parse_anthropic_usage, which the gateway plugins call through plugin_api.py
+agent/providers/cache.rs::parse_gemini_usage | host providers/cache_utils.py parse_gemini_usage, through plugin_api.py
+agent/providers/cache.rs::parse_openai_usage | host providers/cache_utils.py parse_openai_usage, through plugin_api.py
+agent/providers/cache.rs::usage | host providers/cache_utils.py, the usage counts the gateway plugins parse
+agent/providers/events.rs::is_output | host providers/__init__.py _OUTPUT_KINDS in _UsageTrackingProvider.stream_turn; only the Rust wrapper used it
+agent/providers/events.rs::status | host providers/__init__.py: the retry status event of _UsageTrackingProvider.stream_turn
+agent/providers/mod.rs::cache_probe | test the parity probe
+agent/providers/mod.rs::probe | test the parity probe
+agent/providers/mod.rs::replay | test the parity probe
+agent/providers/mod.rs::routes | test the parity probe route
+agent/providers/mod.rs::usage_log_probe | test the parity probe
+agent/providers/models.rs::to_json | test only the providers probe's models answer
+agent/providers/thinking.rs | host providers/thinking.py (ThinkSplitter, reasoning_from_delta), which the gateway plugins call through plugin_api.py
+agent/providers/usage_log.rs::Attribution | lost the usage pages no longer count Ducky's own AI calls under their chat and ducky: the sidecar's _UsageTrackingProvider._log writes them with no conv_id, agent or ducky name, and nothing binds the usage context; the old app bound it per call (backend/agent/runner.py stream, bind_usage_context)
+agent/providers/usage_log.rs::current | lost who an AI call is billed to (see Attribution)
+agent/providers/usage_log.rs::with_context | lost who an AI call is billed to (see Attribution)
+agent/providers/usage_log.rs::entry | host frontend/ui_web/provider_usage_log.py log_call writes the same usage_calls row, from the sidecar (through store/http.rs usage insert)
+agent/providers/usage_log.rs::gateway_call | host provider_usage_log.py log_gateway_usage, called by providers/__init__.py _UsageTrackingProvider._log
+agent/providers/usage_log.rs::log_call | host provider_usage_log.py log_call
+agent/providers/usage_log.rs::log_gateway_usage | host provider_usage_log.py log_gateway_usage
+agent/providers/wait.rs::clamp_percent | host providers/wait_status.py clamp_percent, through plugin_api.py
+agent/providers/wait.rs::format_wait_status | host providers/wait_status.py format_wait_status, through plugin_api.py
+agent/providers/wait.rs::last_progress | lost a local Ollama chat no longer shows how far it has read the prompt ("Waiting… 69%") at each step; the old app showed it in backend/agent/runner.py's step loop (ollama_progress.ollama_wait_status)
+agent/providers/wait.rs::ollama_prompt_eval_fraction | lost the Ollama prompt progress line (see last_progress)
+agent/providers/wait.rs::ollama_wait_status | lost the Ollama prompt progress line (see last_progress)
+agent/providers/wrapper.rs | host providers/__init__.py _UsageTrackingProvider.stream_turn (retry after 2, 5, 12 s, the account switch on quota, the usage row), which make_provider wraps every gateway in for sidecar.py _gateway_stream
+agent/teams/broker.rs::redeliver_reports | lost a member's report the lead read but did not act on is never sent to the lead again, not after 30 s and not after a restart (the journal keeps it, nothing queues it), and the owner gets no notice after three tries; the old app's backend/agent/a2a_broker.py _schedule_reports/_retry_reports did it every 30 s
+agent/teams/group_turn.rs::ANNOUNCED | lost after a Ducky-model member's own turn (a message, an assignment, the person asking it directly), the team's group chat no longer gets the note of who asked what and what it answered; coding-agent members still post it (coding_agents/runner.py), the old app also did it for Ducky members at turn end (frontend/ui_web/agent_turns/state.py announce_private_member_talk)
+agent/teams/group_turn.rs::ANNOUNCING | lost the member note in the group chat (see ANNOUNCED)
+agent/teams/group_turn.rs::FENCE_LINE | lost the member note in the group chat (see ANNOUNCED)
+agent/teams/group_turn.rs::SENDER_LINE | lost the member note in the group chat (see ANNOUNCED)
+agent/teams/group_turn.rs::announce_private_member_talk | lost the member note in the group chat (see ANNOUNCED); its one caller is the uncalled agent/cli/runner/checkpoint.rs
+agent/teams/group_turn.rs::is_group_turn_prompt | lost the member note in the group chat (see ANNOUNCED)
+agent/teams/group_turn.rs::message_plain_text | lost the member note in the group chat (see ANNOUNCED)
+agent/teams/group_turn.rs::take_late | lost a member's answer to a group message that came after the group stopped waiting is never posted to the group chat, for any member (group turns run here, so the Python host's _group_turns stays empty); the old app posted it (group_orchestrator.py _take_late_group_turn)
+agent/teams/group_turn.rs::turn_origin | lost the member note in the group chat (see ANNOUNCED)
+agent/teams/group_turn.rs::Fake | test the group-turn probe's stand-in members
+agent/teams/group_turn.rs::events_since | test the group-turn probe
+agent/teams/group_turn.rs::probe | test the group-turn probe
+agent/teams/hubs.rs::probe | test the parity probe
+agent/teams/keep.rs::probe | test the parity probe
+agent/teams/mod.rs::routes | test the parity probe routes
+agent/teams/orchestrator.rs::team_role | host coding_agents/session_refresh.py _team_chat; its one caller is the uncalled agent/cli/session_refresh.rs team_chat
