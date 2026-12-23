@@ -168,48 +168,31 @@ const ADAPTERS: &[(&str, &[Manifest])] = &[
     ("", &super::vm::macos::MANIFESTS),
     ("compose", &super::vm::compose::MANIFESTS),
     ("k8s", &super::vm::kind::TOOLS),
-    ("sh", &SH),
     ("", &RUSTUP_INIT),
     ("", &LLVM_MINGW),
 ];
 
-/// busybox-w32's `sh`, the POSIX shell of a walled Windows sandbox: Git Bash's msys2 runtime
-/// dies at start inside the walls, busybox-w32 passed 7 of 7 console checks there. Windows
-/// only (macOS and Linux have their own shells), downloaded on first use by
-/// `setup_pinned("sh")`. Unicode builds made by Ducky (`.github/workflows/sandbox-sh.yml`) from
-/// rmyorston/busybox-w32 at `5f09fb446adf81d005f0aad9dc47eca19ac3b74c` (FRP-6354) and served
-/// from the Store's public files, the only source; hashed 2026-12-14. The folder is not the
-/// publisher build's `sh-1.39.0`, so a PC that holds that file downloads this one.
-pub const SH: [Manifest; 2] = [
-    Manifest {
-        name: "sh",
-        version: "1.39.0",
-        os: Os::Windows,
-        arch: Arch::X64,
-        kind: Kind::File,
-        url: "https://uefnducky.org/api/v1/files/01a27516-3040-7043-aaa2-6aaf674543bb/content",
-        sha256: "addc086410fd451a3cc2223df5b45215bdbee2637775867246bd2511e5ec4343",
-        folder: SH_FOLDER,
-        strip: "",
-        check: "busybox64.exe",
-    },
-    Manifest {
-        name: "sh",
-        version: "1.39.0",
-        os: Os::Windows,
-        arch: Arch::Arm64,
-        kind: Kind::File,
-        url: "https://uefnducky.org/api/v1/files/01a27516-3657-7eb2-86da-d5aab4ee36d1/content",
-        sha256: "2a25c9ae2c9e557c296e3fb90a967ad88eaebde14d6c4b95f605da0f48ff5619",
-        folder: SH_FOLDER,
-        strip: "",
-        check: "busybox64.exe",
-    },
-];
-const SH_FOLDER: &str = "sh-1.39.0-ducky1";
+/// The tools folder Ducky once downloaded an unsigned busybox-w32 `sh` into, for walled bash on
+/// Windows. Antivirus machine-learning flagged it as a trojan (Defender: Trojan:Win32/
+/// Bearfoos.B!ml), so it was dropped: nothing downloads it, and [`remove_old_sh`] deletes what
+/// a PC still holds. Never bring an unsigned POSIX shell back; walled bash is PowerShell.
+const OLD_SH: &str = "sh";
+
+/// Deletes the old busybox folder ([`OLD_SH`]) under the tools folder. Call from `spawn_blocking`.
+pub fn remove_old_sh() {
+    remove_old_sh_in(&paths::tools_root());
+}
+
+#[allow(clippy::disallowed_methods)] // called in spawn_blocking
+fn remove_old_sh_in(root: &Path) {
+    let old = root.join(OLD_SH);
+    if old.exists() {
+        let _ = std::fs::remove_dir_all(old);
+    }
+}
+
 /// Ducky's own copies, tried before a manifest's own `url`: `(that url, the copy's url)`.
-/// Empty: the walled `sh` is Ducky's own build and the Store is its only source, so there is
-/// no publisher link to mirror. A copy is a file in the Store's public storage, served at
+/// Empty: every runtime comes from its publisher. A copy is a file in the Store's public storage, served at
 /// `https://uefnducky.org/api/v1/files/<id>/content`. Every source is checked against the
 /// manifest's one pinned SHA-256: a copy can never serve other bytes.
 const STORE_FIRST: &[(&str, &str)] = &[];
@@ -249,32 +232,12 @@ where
     Err(format!("no source gave the pinned file ({})", failed.join("; ")))
 }
 
-/// For the app's third-party notices: busybox-w32's licence and the source of this exact build.
-pub const SH_LICENSE: &str = "GPL-2.0-only";
-pub const SH_SOURCE: &str = "https://uefnducky.org/api/v1/files/01a27516-3cb7-7843-977c-60440e4da6c1/content";
-
 #[allow(clippy::disallowed_methods)] // called in spawn_blocking
 fn sha256_of(file: &Path) -> Option<String> {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     std::io::copy(&mut std::fs::File::open(file).ok()?, &mut hasher).ok()?;
     Some(hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
-}
-
-/// The pinned shell for `target` under `base`, only when its bytes still hash to the pin.
-fn walled_sh_in(list: &[Manifest], base: &Path, target: Option<Target>) -> Option<PathBuf> {
-    let target = target?;
-    let spec = list.iter().find(|spec| spec.os == target.os && spec.arch == target.arch)?;
-    let exe = base.join(spec.folder).join(spec.check);
-    (sha256_of(&exe)?.eq_ignore_ascii_case(spec.sha256)).then_some(exe)
-}
-
-/// The installed, hash-checked busybox-w32 for this CPU, or None. Never downloads (that is
-/// `setup_pinned("sh")`) and never looks on PATH. Only run it inside the walls. Call from
-/// `spawn_blocking`.
-pub fn walled_sh() -> Option<PathBuf> {
-    let (base, list) = group_of("sh")?;
-    walled_sh_in(list, &base, Target::current())
 }
 
 /// rustup's installer, gnu-style host builds: the walls have no Visual Studio linker, so the
@@ -1103,7 +1066,7 @@ mod tests {
         let mut names: Vec<&str> = manifests().filter(|spec| spec.os == Os::Windows).map(|spec| spec.name).collect();
         names.sort_unstable();
         names.dedup();
-        for name in ["node", "uv", "git", "rustup-init", "sh", "podman", "compose", "kubectl", "helm"] {
+        for name in ["node", "uv", "git", "rustup-init", "podman", "compose", "kubectl", "helm"] {
             assert!(names.contains(&name), "{name} is a Windows tool");
         }
         for name in names {
@@ -1182,7 +1145,6 @@ mod tests {
         let pin = |name: &str| PORTABLE.iter().find(|spec| spec.name == name).unwrap().version;
         for text in notices {
             let tools = [
-                ("busybox-w32", SH[0].version),
                 ("MinGit", pin("git")),
                 ("rustup-init", RUSTUP_INIT[0].version),
                 ("Node.js", pin("node")),
@@ -1193,40 +1155,25 @@ mod tests {
                 assert!(text.contains(tool) && text.contains(version), "{tool} {version}: bump the notices with the pin");
             }
             assert!(text.contains(&format!("CPython {PYTHON_VERSION}")), "the Python version uv installs");
-            assert!(text.contains(SH_SOURCE) && text.contains(SH_LICENSE));
+            assert!(!text.to_lowercase().contains("busybox"), "Ducky downloads no busybox");
         }
     }
 
     #[test]
-    fn the_walled_shell_is_registered_for_windows_only() {
-        let (base, list) = group_of("sh").unwrap();
-        assert!(base.ends_with("sh"));
-        assert_eq!(list.len(), 2);
-        for spec in list {
-            assert!(pinned(spec) && spec.kind == Kind::File && spec.os == Os::Windows && spec.check == "busybox64.exe", "{spec:?}");
-            assert!(store_file(spec.url), "{}", spec.url);
-            assert_eq!(spec.folder, SH_FOLDER);
-            assert_ne!(spec.folder, "sh-1.39.0", "the publisher build's folder is never reused");
+    fn no_busybox_is_ever_downloaded_and_the_old_one_is_removed() {
+        for spec in manifests() {
+            assert!(spec.name != "sh" && !spec.check.to_lowercase().contains("busybox") && !spec.url.to_lowercase().contains("busybox"), "{spec:?}");
         }
-        assert_ne!(list[0].url, list[1].url);
-        assert!(store_file(SH_SOURCE) && SH.iter().all(|spec| spec.url != SH_SOURCE));
-        assert!(list.iter().any(|spec| spec.arch == Arch::X64) && list.iter().any(|spec| spec.arch == Arch::Arm64));
-        assert_ne!(list[0].sha256, list[1].sha256);
+        assert!(group_of("sh").is_none(), "no sh runtime to set up");
+        // A PC that still holds the old download: the whole folder goes, the rest stays.
         let dir = scratch();
-        for os in [Os::Macos, Os::Linux] {
-            for arch in [Arch::X64, Arch::Arm64] {
-                assert!(select_in(list, "sh", Some(Target { os, arch }), &dir).is_err());
-                assert_eq!(walled_sh_in(list, &dir, Some(Target { os, arch })), None);
-            }
-        }
-        assert_eq!((SH_LICENSE, SH_SOURCE.starts_with("https://")), ("GPL-2.0-only", true));
+        put(&dir.join("sh/sh-1.39.0-ducky1/busybox64.exe"), "old");
+        put(&dir.join("node-24.21.0/node.exe"), "node");
+        remove_old_sh_in(&dir);
+        assert!(!dir.join("sh").exists());
+        assert!(dir.join("node-24.21.0/node.exe").is_file());
+        remove_old_sh_in(&dir);
         let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// A file on the Store's public files route, with no query, user or fragment (no token).
-    fn store_file(url: &str) -> bool {
-        let id = url.strip_prefix("https://uefnducky.org/api/v1/files/").and_then(|rest| rest.strip_suffix("/content"));
-        id.is_some_and(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
     }
 
     /// sha256("x")
@@ -1302,47 +1249,16 @@ mod tests {
     }
 
     #[test]
-    fn only_the_walled_shell_has_a_copy_on_ducky_s_store() {
+    fn every_runtime_keeps_its_one_publisher_source() {
+        let first = manifests().next().unwrap();
         // With a copy: it goes first, the publisher stays the fallback.
-        let table = [(SH[0].url, STORE), ("https://example.test/other", "https://uefnducky.org/api/v1/files/f2/content")];
-        assert_eq!(sources_in(&table, &SH[0]), [STORE, SH[0].url]);
-        assert_eq!(sources_in(&table, &SH[1]), [SH[1].url], "another CPU's copy is never taken");
-        // The shipped table is empty: the shell's own link is the Store, nothing is mirrored.
+        let table = [(first.url, STORE), ("https://example.test/other", "https://uefnducky.org/api/v1/files/f2/content")];
+        assert_eq!(sources_in(&table, first), [STORE, first.url]);
+        // The shipped table is empty: nothing is mirrored.
         assert!(STORE_FIRST.is_empty());
-        for spec in &SH {
-            assert!(store_file(spec.url) && !spec.url.contains(['?', '@', '#']), "{}", spec.url);
-            assert_eq!(sources_in(STORE_FIRST, spec), [spec.url], "one source");
-        }
-        // node, uv, git and every other runtime keep their one publisher source.
-        for spec in manifests().filter(|spec| spec.name != "sh") {
+        for spec in manifests() {
             assert_eq!(sources_in(STORE_FIRST, spec), [spec.url], "{}", spec.name);
         }
-    }
-
-    #[test]
-    fn a_wrong_hash_is_never_the_walled_shell() {
-        let dir = scratch();
-        // sha256("x")
-        let list = [Manifest { name: "sh", version: "1.39.0", os: Os::Windows, arch: Arch::X64, kind: Kind::File, url: "https://example.test/sh.exe", sha256: "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881", folder: "sh-1.39.0", strip: "", check: "busybox64.exe" }];
-        let exe = dir.join("sh-1.39.0/busybox64.exe");
-        put(&exe, "y");
-        assert_eq!(walled_sh_in(&list, &dir, WIN_X64), None);
-        put(&exe, "x");
-        assert_eq!(walled_sh_in(&list, &dir, WIN_X64), Some(exe.clone()));
-        let arm = Some(Target { os: Os::Windows, arch: Arch::Arm64 });
-        assert_eq!(walled_sh_in(&list, &dir, arm), None, "another CPU's pin never matches");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn walled_sh_is_none_until_it_is_installed() {
-        let dir = scratch();
-        for target in [WIN_X64, Some(Target { os: Os::Windows, arch: Arch::Arm64 }), None] {
-            assert_eq!(walled_sh_in(&SH, &dir, target), None);
-        }
-        put(&dir.join("busybox64.exe"), "on PATH somewhere");
-        assert_eq!(walled_sh_in(&SH, &dir, WIN_X64), None);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     const TARGETS: [Target; 6] = [
@@ -1396,7 +1312,7 @@ mod tests {
                 }
                 other => panic!("{arch:?}: {other:?}"),
             }
-            for windows_only in ["node", "uv", "git", "podman", "sh"] {
+            for windows_only in ["node", "uv", "git", "podman"] {
                 assert_eq!(select_in(manifests(), windows_only, mac, &dir).unwrap_err(), format!("{windows_only} has no build for macos"));
             }
         }

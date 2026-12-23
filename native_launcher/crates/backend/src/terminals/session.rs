@@ -135,8 +135,8 @@ const AGENT_ENV: [(&str, &str); 4] = [("GIT_PAGER", "cat"), ("GH_PAGER", "cat"),
 /// Git for Windows runs node, python2.7 and a few others through winpty in a terminal named
 /// xterm; on a ConPTY winpty outlives its program, waiting on input (Oct 31 2026: every
 /// `node ...` an agent ran waited out its timeout). Only aliases to winpty go.
-/// Only bash reads the loop (`eval`, behind `BASH_VERSION`): a walled sandbox's `bash` is
-/// busybox sh, which ends on its bash-only `${BASH_ALIASES[…]}` ("bad substitution").
+/// Only bash reads the loop (`eval`, behind `BASH_VERSION`): a plain POSIX sh ends on its
+/// bash-only `${BASH_ALIASES[…]}` ("bad substitution").
 const DROP_WINPTY: &str =
     "[ -z \"$BASH_VERSION\" ] || eval 'for __d in node ipython php php5 psql python2.7 winget; do [[ ${BASH_ALIASES[$__d]} == winpty\\ * ]] && unalias \"$__d\"; done; unset __d'";
 /// A new terminal's size until its tab says its own.
@@ -183,9 +183,8 @@ pub fn sh_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\"'\"'"))
 }
 
-/// The shell a terminal really runs: a walled `bash` on Windows starts the pinned busybox as
-/// `<busybox> sh -i` (`manager::walled_shell`) and is `sh`; its reuse and `terminal_list` said
-/// `bash` while its first answer said `sh` (S9.12).
+/// The shell a terminal really runs: a `bash` started as `<program> sh ...` is `sh`; its reuse
+/// and `terminal_list` said `bash` while its first answer said `sh` (S9.12).
 pub fn shown_shell(label: &str, argv: &[String]) -> String {
     if label == "bash" && argv.get(1).is_some_and(|word| word == "sh") {
         return "sh".into();
@@ -749,10 +748,9 @@ mod tests {
     }
 
     #[test]
-    fn a_walled_bash_that_runs_busybox_sh_is_named_sh() {
+    fn a_bash_that_runs_sh_is_named_sh() {
         let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let (label, argv) = super::super::manager::walled_shell("bash", Some(std::path::PathBuf::from(r"C:\Ducky\tools\busybox.exe")));
-        assert_eq!(shown_shell(&label, &argv.unwrap()), "sh");
+        assert_eq!(shown_shell("bash", &words(&["/usr/bin/env", "sh", "-i"])), "sh");
         assert_eq!(shown_shell("bash", &words(&["/bin/bash", "--noprofile", "--norc"])), "bash");
         assert_eq!(shown_shell("bash", &words(&[r"C:\Program Files\Git\bin\bash.exe", "--login"])), "bash");
         assert_eq!(shown_shell("powershell", &words(&["powershell.exe", "-NoLogo"])), "powershell");
@@ -787,9 +785,6 @@ mod tests {
         busy.extend(named_procs(&[(40, 30, "python.exe", 12.0)]));
         assert_eq!(real_shell_pid(&busy, 10), 30);
         assert_eq!(stop_left_running_roots(&busy, 10, None), vec![40]);
-        // A walled busybox sh that is one program by two names is still found.
-        let sh = named_procs(&[(10, 1, helper, 10.0), (20, 10, helper, 10.1), (30, 20, "busybox64.exe", 10.2)]);
-        assert_eq!(real_shell_pid(&sh, 10), 30);
         // Only the helper is stepped through: a plain shell's one command is not taken for the shell.
         let plain = named_procs(&[(50, 1, "powershell.exe", 10.0), (52, 50, "python.exe", 12.0)]);
         assert_eq!(real_shell_pid(&plain, 50), 50);

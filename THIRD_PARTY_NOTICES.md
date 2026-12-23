@@ -66,19 +66,6 @@ lands under `%LOCALAPPDATA%\UEFN-Ducky\tools\sandbox\`.
 - **Source:** https://www.python.org · builds from https://github.com/astral-sh/python-build-standalone
 - Downloaded on first use; not part of the installer.
 
-### busybox-w32 (a walled Windows sandbox's `sh`; Windows x64 and arm64)
-- **Version:** 1.39.0, build FRP-6354-g5f09fb446 (x64 and arm64 Unicode builds)
-- **License:** GPL-2.0-only (BusyBox's `LICENSE`: version 2 is the only version it may be
-  distributed under)
-- **Built by Ducky:** `.github/workflows/sandbox-sh.yml` builds both files from
-  https://github.com/rmyorston/busybox-w32 at commit
-  `5f09fb446adf81d005f0aad9dc47eca19ac3b74c`, and Ducky serves them from its own Store
-  (uefnducky.org). BusyBox itself: https://busybox.net
-- **Source:** https://uefnducky.org/api/v1/files/01a27516-3cb7-7843-977c-60440e4da6c1/content
-  (the exact source archive of this build, `.tar.gz`, SHA-256
-  `b076d55e4aca74d57d4e77c2ca77abc94dd4926f424fa752889414e1b68f6ebc`)
-- Downloaded on first use; not part of the installer.
-
 ### MinGit (Git for Windows)
 - **Version:** 2.56.0.2 (`MinGit-2.56.0.2-64-bit.zip`; Windows x64)
 - **License:** GPL-2.0-only (Git's `COPYING`); the archive carries the licences of the

@@ -46,7 +46,7 @@ INTENTIONAL = {
     "swept": "Clear: the walls' leftovers in the sandbox were swept; Python has no walls.",
     "sweep_error": "Clear: why the sweep failed; Python has no walls.",
     "not_in_this_version": "Open: the features this version leaves out (vm::not_in_this_version); Rust only.",
-    "shell": "Run: the shell that ran the command (busybox sh under Windows walls); Rust only.",
+    "shell": "Run: the shell that ran the command (PowerShell under Windows walls); Rust only.",
 }
 
 # Tools whose feature this version leaves out (Rust ``sandbox::tools::offered``): they stay in

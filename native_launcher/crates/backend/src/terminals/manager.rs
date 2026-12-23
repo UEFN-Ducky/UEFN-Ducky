@@ -257,103 +257,21 @@ pub fn container_argv(podman: &[String], container: &str, shell: &str) -> Vec<St
 /// Said once when a walled `bash` on Windows starts as PowerShell.
 pub const GIT_BASH_WALLED: &str = "Git Bash can't run inside the sandbox walls: this terminal is PowerShell.";
 
-/// Windows, walled: Git Bash's msys2 programs die at start inside the walls (0xC0000142),
-/// so `bash` becomes `<posix_sh> sh -i` when a walled POSIX sh is installed, else
-/// PowerShell. Answers `(label, argv)`; `argv` `None` = resolve `label` as usual.
-pub fn walled_shell(requested: &str, posix_sh: Option<PathBuf>) -> (String, Option<Vec<String>>) {
-    if requested != "bash" {
-        return (requested.to_string(), None);
-    }
-    match posix_sh {
-        Some(sh) => ("bash".into(), Some(vec![sh.to_string_lossy().into_owned(), "sh".into(), "-i".into()])),
-        None => ("powershell".into(), None),
-    }
+/// Windows, walled: Git Bash's msys2 programs die at start inside the walls (0xC0000142), and
+/// Ducky ships no POSIX shell of its own there (an unsigned one is what antivirus calls a
+/// trojan), so `bash` becomes PowerShell.
+pub fn walled_shell(requested: &str) -> String {
+    if requested == "bash" { "powershell".into() } else { requested.to_string() }
 }
-
-/// What the walled busybox `sh` reads when it starts (`$ENV`). Git for Windows 2.55 and later
-/// does its work and then ends with 0xC0000008 inside the Windows walls whenever its output is
-/// the terminal (the walls turn on strict handle checks); through a pipe it ends as it should.
-// ponytail: covers commands typed into the walled sh (sandbox_run, the person's terminal); git
-// started on the terminal from PowerShell or from a script's own shell still ends with that
-// code. Drop this when a pinned MinGit passes a walled `git --version` on a terminal.
-pub const WALLED_SH_RC: &str = "git() { ( set -o pipefail; command git \"$@\" | cat ); }\n";
-
-/// [`WALLED_SH_RC`] written beside the pinned `sh` (in Ducky's tools folder, read-only inside the
-/// walls); its path for `ENV`, with `/`. `None` when it can't be written: the shell starts without.
-#[allow(clippy::disallowed_methods)] // sync: called on a blocking thread
-fn walled_sh_rc(sh: &Path) -> Option<String> {
-    let rc = sh.parent()?.join("ducky-sh-rc");
-    if std::fs::read_to_string(&rc).ok().as_deref() != Some(WALLED_SH_RC) {
-        std::fs::write(&rc, WALLED_SH_RC).ok()?;
-    }
-    Some(rc.to_string_lossy().replace('\\', "/"))
-}
-
-/// Said when a walled `bash` on Windows runs in the pinned busybox `sh`.
-/// busybox `sh` has no long-path support: past 260 characters `mkdir`, `cat` and redirects
-/// fail ("No such file or directory"), while PowerShell and `cmd` on the same letter work.
-pub const WALLED_SH: &str = "Git Bash can't run inside the sandbox walls: this terminal is busybox sh, so bash-only syntax may fail. Paths past 260 characters need shell=\"powershell\" or a shorter folder.";
-/// How long a first use waits for the pinned `sh` download.
-const SH_DOWNLOAD_LIMIT: Duration = Duration::from_secs(60);
-/// One `sh` download at a time: a second caller waits for it, then finds it installed.
-static SH_DOWNLOAD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Only a walled `bash` on Windows changes shell; unwalled and macOS/Linux keep Git Bash / bash.
 pub fn needs_walled_sh(windows: bool, label: &str, walled: bool) -> bool {
     windows && walled && label == "bash"
 }
 
-/// The pinned `sh`: `installed()` first; else `fetch()` once (callers queue on `lock`, so the
-/// second finds the first's install), within `limit`. `Err` = why there is none.
-pub async fn pinned_sh_with<F, Fut>(lock: &tokio::sync::Mutex<()>, installed: impl Fn() -> Option<PathBuf>, fetch: F, limit: Duration) -> Result<PathBuf, String>
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Value>,
-{
-    if let Some(sh) = installed() {
-        return Ok(sh);
-    }
-    let _one = lock.lock().await;
-    if let Some(sh) = installed() {
-        return Ok(sh);
-    }
-    let got = tokio::time::timeout(limit, fetch()).await.map_err(|_| format!("the busybox sh download took longer than {} s", limit.as_secs()))?;
-    if got["ok"] != true {
-        return Err(got["error"].as_str().unwrap_or("the busybox sh download failed").to_string());
-    }
-    installed().ok_or_else(|| "busybox sh was downloaded but did not pass its check".to_string())
-}
-
-/// The installed, hash-checked busybox-w32 (`runtimes::walled_sh`, never PATH), downloaded on
-/// first use.
-async fn pinned_sh() -> Result<PathBuf, String> {
-    // ponytail: walled_sh() is a stat and a hash check of one small exe, run inline here.
-    let got = pinned_sh_with(&SH_DOWNLOAD, crate::sandbox::runtimes::walled_sh, || crate::sandbox::runtimes::setup_pinned("sh"), SH_DOWNLOAD_LIMIT).await;
-    got.map_err(|why| from_site(&why, crate::sandbox::runtimes::SH.first().map_or("", |spec| spec.url)))
-}
-
-/// Whether a walled `bash` on Windows has its `sh` (set up on first use); `Err` = why not.
-/// For a caller that must refuse before it starts anything (`sandbox_run`).
-pub async fn walled_sh_ready() -> Result<(), String> {
-    pinned_sh().await.map(drop)
-}
-
-/// Why there is no `sh`, with the site it comes from: a refusal must say where the download failed.
-fn from_site(why: &str, url: &str) -> String {
-    if url.is_empty() || why.contains(url) { why.to_string() } else { format!("{why} (from {url})") }
-}
-
-/// What the answer adds for a walled `bash`: the shell that ran (`sh`) or PowerShell and why.
-pub fn walled_shell_extra(sh: bool, why: Option<&str>) -> Value {
-    if sh {
-        return json!({"shell": "sh", "shell_note": WALLED_SH});
-    }
-    let note = match why {
-        Some(why) => format!("{GIT_BASH_WALLED} busybox sh is not available: {why}"),
-        None => GIT_BASH_WALLED.to_string(),
-    };
-    // `shell_missing`: why there is no `sh`, for a caller that must refuse instead (`sandbox_run`).
-    json!({"shell": "powershell", "shell_note": note, "shell_missing": why.unwrap_or("busybox sh is not installed")})
+/// What the answer adds for a walled `bash` on Windows: it is PowerShell, and why.
+pub fn walled_shell_extra() -> Value {
+    json!({"shell": "powershell", "shell_note": GIT_BASH_WALLED})
 }
 
 /// Whether a terminal in `workdir` would start inside native walls (cheap: path + level).
@@ -794,24 +712,17 @@ impl Manager {
         // (S3.3). `Err` here is a refusal with the fix, never a reason to try another shell.
         // Never Git's bash.exe inside the walls on Windows (S3.3).
         let mut shell_note = None;
-        let mut walled_argv0 = None;
         let (folder, label) = (workdir.clone(), shell_norm.clone());
         let walled = shell_norm == "bash" && tokio::task::spawn_blocking(move || needs_walled_sh(cfg!(windows), &label, walls_hold(Path::new(&folder)))).await.unwrap_or(false);
         if walled {
-            let (sh, why) = match pinned_sh().await {
-                Ok(sh) => (Some(sh), None),
-                Err(why) => (None, Some(why)),
-            };
-            let (label, argv) = walled_shell(&shell_norm, sh);
-            fallback = argv.is_none();
-            shell_note = Some(walled_shell_extra(argv.is_some(), why.as_deref()));
-            (shell_norm, walled_argv0) = (label, argv);
+            fallback = true;
+            shell_note = Some(walled_shell_extra());
+            shell_norm = walled_shell(&shell_norm);
         }
         let start = |label: String| {
-            let (extra, folder, fixed) = (env.to_vec(), workdir.clone(), walled_argv0.clone());
+            let (extra, folder) = (env.to_vec(), workdir.clone());
             async move {
                 let started = tokio::task::spawn_blocking(move || {
-                    let mut extra = extra;
                     if let Some(vm) = vm_start(&label, &extra, Path::new(&folder), WALLS.get().copied()) {
                         let (argv, client) = vm.map_err(|why| (true, why))?;
                         // The client's own env (its connection); the box gets only the `-e` ones.
@@ -819,14 +730,7 @@ impl Manager {
                         env.extend(client);
                         return Ok(Launch { argv, env, walled: true, held: None, cwd: None });
                     }
-                    let argv = match fixed.filter(|_| label == "bash") {
-                        Some(argv) => {
-                            // In the caller's env, so the walls keep it for the shell.
-                            extra.extend(walled_sh_rc(Path::new(&argv[0])).map(|rc| ("ENV".to_string(), rc)));
-                            argv
-                        }
-                        None => shells::resolve_shell(&label, agent).map_err(|error| (false, error))?,
-                    };
+                    let argv = shells::resolve_shell(&label, agent).map_err(|error| (false, error))?;
                     let mut env = path_env::env_with_fresh_path(None);
                     env.extend(extra.iter().cloned());
                     walled_launch(argv, env, &extra, Path::new(&folder), WALLS.get().copied()).map_err(|why| (true, why))
@@ -1965,14 +1869,22 @@ mod tests {
     }
 
     #[test]
-    fn walled_bash_on_windows_is_never_git_bash() {
-        use super::{walled_shell, GIT_BASH_WALLED};
-        assert_eq!(walled_shell("bash", None), ("powershell".to_string(), None));
-        let (label, argv) = walled_shell("bash", Some(PathBuf::from(r"C:\Ducky\tools\busybox.exe")));
-        assert_eq!(label, "bash");
-        assert_eq!(argv.unwrap(), words(&[r"C:\Ducky\tools\busybox.exe", "sh", "-i"]));
-        assert_eq!(walled_shell("powershell", None), ("powershell".to_string(), None));
+    fn walled_bash_on_windows_is_powershell() {
+        use super::{walled_shell, walled_shell_extra, GIT_BASH_WALLED};
+        assert_eq!(walled_shell("bash"), "powershell");
+        assert_eq!(walled_shell("powershell"), "powershell");
         assert!(GIT_BASH_WALLED.contains("PowerShell"));
+        let extra = walled_shell_extra();
+        assert_eq!((extra["shell"].as_str(), extra["shell_note"].as_str()), (Some("powershell"), Some(GIT_BASH_WALLED)));
+        assert!(extra.get("shell_missing").is_none(), "nothing is missing: nothing is downloaded");
+        assert!(super::needs_walled_sh(true, "bash", true));
+        assert!(!super::needs_walled_sh(true, "powershell", true));
+        // The terminal start sets up no shell of its own: no download, no busybox.
+        let src = include_str!("manager.rs");
+        let code = &src[..src.find("\nmod tests {").unwrap()];
+        for gone in ["setup_pinned(\"sh\")", "walled_sh()", "busybox"] {
+            assert!(!code.contains(gone), "{gone}");
+        }
     }
 
     #[test]
@@ -2033,82 +1945,6 @@ mod tests {
     }
 
     #[test]
-    fn the_walled_sh_reads_a_git_that_writes_through_a_pipe() {
-        use crate::terminals::manager::{walled_sh_rc, WALLED_SH_RC};
-        let dir = std::env::temp_dir().join(format!("ducky-sh-rc-{}-{}", std::process::id(), crate::sandbox::paths::now() as u64));
-        std::fs::create_dir_all(&dir).unwrap();
-        let rc = walled_sh_rc(&dir.join("busybox.exe")).expect("written beside sh");
-        assert!(!rc.contains('\\') && rc.ends_with("/ducky-sh-rc"), "{rc}");
-        assert_eq!(std::fs::read_to_string(&rc).unwrap(), WALLED_SH_RC);
-        // git's own exit code comes back, and only `git` is wrapped.
-        assert!(WALLED_SH_RC.contains("pipefail") && WALLED_SH_RC.contains("command git \"$@\" | cat"));
-        assert_eq!(walled_sh_rc(Path::new("")), None, "no folder: the shell starts without it");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    // ---- S3.3b: walled bash on Windows runs in the pinned busybox sh ----
-
-    #[tokio::test]
-    async fn walled_bash_on_windows_uses_the_pinned_shell() {
-        let lock = tokio::sync::Mutex::new(());
-        let exe = PathBuf::from(r"C:\Ducky\tools\busybox-w32\busybox.exe");
-        let got = super::pinned_sh_with(&lock, || Some(exe.clone()), || -> std::future::Ready<serde_json::Value> { panic!("installed: never downloads") }, std::time::Duration::from_secs(60)).await;
-        assert_eq!(got.as_ref(), Ok(&exe));
-        let (label, argv) = super::walled_shell("bash", got.ok());
-        assert_eq!(label, "bash", "commands keep the POSIX marker line");
-        assert_eq!(argv.unwrap(), words(&[r"C:\Ducky\tools\busybox-w32\busybox.exe", "sh", "-i"]), "-i, never -l (which changes to HOME)");
-        assert!(super::needs_walled_sh(true, "bash", true));
-        assert!(!super::needs_walled_sh(true, "powershell", true), "a PowerShell request never waits on the download");
-    }
-
-    #[tokio::test]
-    async fn a_failed_download_falls_back_to_powershell_and_says_why() {
-        let lock = tokio::sync::Mutex::new(());
-        let offline = || std::future::ready(serde_json::json!({"ok": false, "error": "no internet"}));
-        let why = super::pinned_sh_with(&lock, || None, offline, std::time::Duration::from_secs(60)).await.unwrap_err();
-        assert_eq!(why, "no internet");
-        let slow = || async {
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            serde_json::json!({"ok": true})
-        };
-        let late = super::pinned_sh_with(&lock, || None, slow, std::time::Duration::from_millis(20)).await.unwrap_err();
-        assert!(late.contains("longer than"), "{late}");
-        let (label, argv) = super::walled_shell("bash", None);
-        assert_eq!((label.as_str(), argv), ("powershell", None));
-        let extra = super::walled_shell_extra(false, Some(&why));
-        assert_eq!(extra["shell"], "powershell");
-        let note = extra["shell_note"].as_str().unwrap();
-        assert!(note.starts_with(super::GIT_BASH_WALLED) && note.ends_with("no internet"), "{note}");
-        // The reason alone, for a caller that refuses instead of running in PowerShell; with the site.
-        assert_eq!(extra["shell_missing"], "no internet");
-        assert_eq!(super::from_site("Setting up sh failed: http 403", "https://example.org/sh.exe"), "Setting up sh failed: http 403 (from https://example.org/sh.exe)");
-        assert_eq!(super::from_site("no answer from https://example.org/sh.exe", "https://example.org/sh.exe"), "no answer from https://example.org/sh.exe", "never twice");
-        assert!(super::walled_shell_extra(true, None).get("shell_missing").is_none(), "sh ran: nothing is missing");
-        // Nothing remembers a failed download: every start asks `installed`, then fetches again.
-        let again = super::pinned_sh_with(&lock, || None, offline, std::time::Duration::from_secs(60)).await.unwrap_err();
-        assert_eq!(again, "no internet");
-    }
-
-    #[tokio::test]
-    async fn the_download_starts_once_for_two_callers() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-        static FETCHES: AtomicUsize = AtomicUsize::new(0);
-        static INSTALLED: AtomicBool = AtomicBool::new(false);
-        let installed = || INSTALLED.load(Ordering::SeqCst).then(|| PathBuf::from("busybox.exe"));
-        let fetch = || async {
-            FETCHES.fetch_add(1, Ordering::SeqCst);
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            INSTALLED.store(true, Ordering::SeqCst);
-            serde_json::json!({"ok": true})
-        };
-        let limit = std::time::Duration::from_secs(60);
-        let (a, b) = tokio::join!(super::pinned_sh_with(&LOCK, installed, fetch, limit), super::pinned_sh_with(&LOCK, installed, fetch, limit));
-        assert_eq!((a.unwrap(), b.unwrap()), (PathBuf::from("busybox.exe"), PathBuf::from("busybox.exe")));
-        assert_eq!(FETCHES.load(Ordering::SeqCst), 1, "one download for both");
-    }
-
-    #[test]
     fn an_unwalled_bash_is_still_git_bash() {
         assert!(!super::needs_walled_sh(true, "bash", false), "unwalled Windows keeps Git Bash");
         assert!(!super::needs_walled_sh(false, "bash", true), "macOS/Linux keep their bash");
@@ -2116,14 +1952,6 @@ mod tests {
         let shell = words(&[r"C:\Program Files\Git\bin\bash.exe", "--login", "-i"]);
         let (argv, _, walled) = walled_argv(shell.clone(), Vec::new(), &[], &std::env::temp_dir(), None).unwrap();
         assert_eq!((argv, walled), (shell, false));
-    }
-
-    #[test]
-    fn the_answer_names_sh() {
-        let extra = super::walled_shell_extra(true, None);
-        assert_eq!(extra["shell"], "sh");
-        assert!(extra["shell_note"].as_str().unwrap().contains("bash-only syntax may fail"));
-        assert_eq!(super::walled_shell_extra(false, None)["shell_note"], super::GIT_BASH_WALLED);
     }
 
     #[test]

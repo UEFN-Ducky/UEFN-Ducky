@@ -5,7 +5,7 @@
 //!
 //! | step | filter | runs |
 //! |---|---|---|
-//! | S9.9 | `tools::c` | C1–C14 (`c01_` … `c14_`, C13 twice), plus `c15_` walled `sh` and `c16_` closed loopback (Windows) |
+//! | S9.9 | `tools::c` | C1–C14 (`c01_` … `c14_`, C13 twice), plus `c15_` walled bash is PowerShell and `c16_` closed loopback (Windows) |
 //! | S9.13 | `tools::review_` | E21, E22 and the six review checks |
 //! | OS17 | `tools::os_` | a sandbox set to run as Ubuntu (needs Ducky's Linux VM) |
 //!
@@ -29,7 +29,10 @@
 //! person's `.rustup`), and the sandbox runs on its drive letter.
 //!
 //! Outcomes: a child printing `WALLS_LIVE_SKIP: <why>` (optional software or a platform
-//! capability missing) is an explicit skip, shown in the output. A timeout, a child that
+//! capability missing) is an explicit skip, shown in the output. Inside Windows' native walls
+//! a bash command is refused (PowerShell only, no POSIX shell is shipped there), so a case
+//! written in bash skips there with that refusal ([`Sbx::run`]).
+//! A timeout, a child that
 //! ran no case or more than one, or a failed assertion is a failure.
 #![allow(clippy::disallowed_methods)] // a test: blocking file and process calls are the point
 
@@ -103,12 +106,6 @@ fn vm_skip(required: bool, why: String) -> Result<Skip, String> {
 fn needs_vm(why: String) -> Skip {
     vm_skip(std::env::var(REQUIRE_VM).is_ok_and(|v| v == "1"), why).unwrap_or_else(|failure| panic!("{failure}"))
 }
-
-/// Set in a child: the folder, outside every data root, that keeps the one downloaded walled
-/// `sh` for all cases ([`sh_cache`]).
-const SH_CACHE: &str = "WALLS_LIVE_SH_CACHE";
-/// In the cache folder: one line per real download, so a run's downloads can be counted.
-const SH_DOWNLOADS: &str = "downloads.log";
 
 /// A test knob: the VM idle time the child applies (`vm::idle::apply_setting`, S6.11).
 /// Settings' own `sandbox_idle_stop_minutes` is at least a minute; the review asks 20 s.
@@ -205,8 +202,9 @@ cases! {
     /// C14: `sandbox_run(trace=true)` on a denied read names the denied folder. A short name:
     /// the walls stamp 50 characters into the report file's name, and it must stay under 260.
     c14_trace_denied [ANY_HOST] one(5) => c14_trace;
-    /// S3.3b: walled bash on Windows is the pinned busybox `sh`; Git Bash never starts walled.
-    c15_walled_bash_is_sh_on_windows [WINDOWS] one(5) => c15_walled_sh;
+    /// S3.3b: walled bash on Windows is refused for PowerShell; Git Bash never starts walled,
+    /// and no POSIX shell is downloaded for it.
+    c15_walled_bash_is_powershell_on_windows [WINDOWS] one(5) => c15_walled_bash;
     /// S3.13b: with loopback closed, `cargo fetch` and `curl` pass or name "Allow local servers".
     c16_closed_loopback_names_the_fix [WINDOWS] one(20) => c16_loopback;
 
@@ -633,18 +631,7 @@ fn c13_long_path(s: &Sbx) -> Case {
     }
     let deep = format!("{rel}/deep.txt");
     let made = s.run(&format!("mkdir -p {rel} && echo walls-live-deep > {deep} && cat {deep}"), 120);
-    if ran_ok(&made) {
-        assert!(text(&made).contains("walls-live-deep"), "{made}");
-    } else {
-        // Windows' walled sh (busybox) stops at 260 characters. The product's promise: its
-        // answer says so and names the shell that works, and that shell makes the path.
-        assert!(cfg!(windows) && made["shell"] == "sh", "a long path failed in a shell that has no such limit: {made}");
-        let command = format!("New-Item -ItemType Directory -Force -Path '{rel}' | Out-Null; Set-Content -Path '{deep}' -Value walls-live-deep; Get-Content -Path '{deep}'");
-        let ps = s.call("run", json!({"command": command, "shell": "powershell", "timeout_s": 120}));
-        assert!(ran_ok(&ps) && text(&ps).contains("walls-live-deep"), "PowerShell, the shell the product names for long paths, did not make it either: {ps}");
-        assert!(says_sh_limit(&made.to_string()), "PowerShell made the long path, but the walled sh's failed answer names neither the 260-character limit nor the shell that works: {made}");
-        eprintln!("C13: the walled sh said its 260-character limit; PowerShell made the path");
-    }
+    assert!(ran_ok(&made) && text(&made).contains("walls-live-deep"), "{made}");
     let file = s.work.join(&rel).join("deep.txt");
     assert!(room + rel.len() >= 300 && file.is_file(), "{}", file.display());
     Ok(())
@@ -662,11 +649,6 @@ fn missing_build_tool(output: &str) -> Option<String> {
         }
     }
     None
-}
-
-/// An answer that says the walled sh's path limit and the shell that has none.
-fn says_sh_limit(answer: &str) -> bool {
-    answer.contains("260 characters") && answer.contains("powershell")
 }
 
 /// A traced run's answer says these walls can't tell what they blocked: the product's note,
@@ -698,14 +680,17 @@ fn c14_trace(s: &Sbx) -> Case {
     Ok(())
 }
 
-fn c15_walled_sh(s: &Sbx) -> Case {
-    let out = s.run("ls && echo shell=$0", 120);
-    assert!(ran_ok(&out), "walled bash did not answer: {out}");
-    let named = text(&out).lines().rev().find_map(|l| l.trim().strip_prefix("shell=").map(str::to_string)).unwrap_or_default();
-    assert!(named.ends_with("sh") && !named.contains("bash"), "walled bash ran {named:?}, not the pinned sh: {out}");
-    if let Some(shell) = out.get("shell") {
-        assert_eq!(shell, "sh", "{out}");
-    }
+fn c15_walled_bash(s: &Sbx) -> Case {
+    // Asked for in bash (the default): refused with the product's words, nothing run.
+    let bash = s.call("run", json!({"command": "ls", "timeout_s": 120}));
+    let said = bash["error"].as_str().unwrap_or_default();
+    assert!(!ran_ok(&bash) && said.starts_with(backend::sandbox::NO_WALLED_SH) && said.contains("shell=\"powershell\""), "walled bash was not refused for PowerShell: {bash}");
+    // The same command in PowerShell runs.
+    let ps = s.call("run", json!({"command": "Get-ChildItem | Out-Null; 'walls-live-c15'", "shell": "powershell", "timeout_s": 120}));
+    assert!(ran_ok(&ps) && text(&ps).contains("walls-live-c15") && ps["shell"] == "powershell", "{ps}");
+    // No POSIX shell was set up for it.
+    let old = backend::sandbox::paths::tools_root().join("sh");
+    assert!(!old.exists(), "a shell folder appeared in the tools folder: {}", old.display());
     Ok(())
 }
 
@@ -1069,7 +1054,6 @@ impl Sbx {
         // it runs, programs and terminals start with no walls at all. Inside the runtime, so
         // its background part (saved budgets, the dashboard's reads) starts too.
         rt.block_on(async { backend::sandbox::start_up(&backend_api) });
-        shared_sh(&rt);
         let conv: String = format!("walls-live-{name}").chars().take(80).collect();
         // The agent tools reach the backend through the installed app; this chat allows
         // sandbox work, as "Allow sandbox" would, so no card waits for a person.
@@ -1108,6 +1092,9 @@ impl Sbx {
         let begun = Instant::now();
         loop {
             let out = self.call("run", json!({"command": command, "timeout_s": timeout_s}));
+            if let Some(why) = powershell_only(&out) {
+                skip_now(&format!("this case is written in bash, and {why}"));
+            }
             if !box_setting_up(&out) || begun.elapsed() > BOX_SET_UP {
                 return out;
             }
@@ -1353,100 +1340,21 @@ fn helper_words(args: &[String]) -> Option<&[String]> {
     (args.get(1).map(String::as_str) == Some(backend::sandbox::walls::wrapper::HELPER)).then(|| &args[2..])
 }
 
-// ── one walled sh for every case ───────────────────────────────────────────
+// ── bash inside Windows' walls ───────────────────────────────────────────────
 
-/// Where the cases keep the one downloaded walled `sh` (the parent's side): `WALLS_LIVE_SH_CACHE`,
-/// else a folder beside the data roots. Every case has a fresh data root, so without it every
-/// case downloads the shell again, and the site refuses a PC that asks that often.
-fn sh_cache() -> PathBuf {
-    std::env::var_os(SH_CACHE).map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| std::env::temp_dir().join("ducky-walls-live-tools"))
+/// The product's refusal of a bash command inside Windows' native walls, when `out` is one.
+fn powershell_only(out: &Value) -> Option<String> {
+    let said = out["error"].as_str().unwrap_or_default();
+    (out["ok"] == false && said.starts_with(backend::sandbox::NO_WALLED_SH)).then(|| said.to_string())
 }
 
-/// Copies the cached shell's files to where the product looks (`<base>/<folder>/<file>`); what it wrote.
-fn place_cached(cache: &Path, base: &Path) -> Vec<PathBuf> {
-    let mut placed = Vec::new();
-    for folder in fs::read_dir(cache).into_iter().flatten().flatten().filter(|e| e.path().is_dir()) {
-        for file in fs::read_dir(folder.path()).into_iter().flatten().flatten().filter(|e| e.path().is_file()) {
-            let to = base.join(folder.file_name()).join(file.file_name());
-            if fs::create_dir_all(to.parent().unwrap()).is_ok() && fs::copy(file.path(), &to).is_ok() {
-                placed.push(to);
-            }
-        }
-    }
-    placed
-}
-
-/// In the cache folder: the file whose lock lets one child at a time set the shell up.
-const SH_LOCK: &str = "set-up.lock";
-
-/// The cross-process lock for the shell's set-up, held until the returned file is dropped.
-fn sh_setup_lock(cache: &Path) -> std::io::Result<fs::File> {
-    let file = open_sh_lock(cache)?;
-    file.lock()?;
-    Ok(file)
-}
-
-fn open_sh_lock(cache: &Path) -> std::io::Result<fs::File> {
-    fs::create_dir_all(cache)?;
-    fs::OpenOptions::new().create(true).write(true).truncate(false).open(cache.join(SH_LOCK))
-}
-
-/// Keeps the product's installed `sh` (under `base`) for the next cases, and notes the download.
-fn keep_sh(sh: &Path, base: &Path, cache: &Path, note: &str) -> std::io::Result<()> {
+/// Ends this child as an explicit skip (`SKIP`), from inside a case.
+fn skip_now(why: &str) -> ! {
     use std::io::Write;
-    let keep = cache.join(sh.strip_prefix(base).map_err(std::io::Error::other)?);
-    fs::create_dir_all(keep.parent().unwrap())?;
-    // A temp name first: a case killed mid-copy must not leave half a shell under the real name.
-    let part = keep.with_extension(format!("part-{}", std::process::id()));
-    fs::copy(sh, &part)?;
-    fs::rename(&part, &keep)?;
-    writeln!(fs::OpenOptions::new().create(true).append(true).open(cache.join(SH_DOWNLOADS))?, "{note}")
+    println!("{SKIP} {why}");
+    let _ = std::io::stdout().flush();
+    std::process::exit(0);
 }
-
-/// Windows with native walls: the pinned busybox `sh` is in this child's tools folder before
-/// the case starts. From the cache when it holds one that passes the product's own hash check
-/// (`runtimes::walled_sh`), else downloaded the product's way (`setup_pinned`) and kept. A
-/// refused download fails the case here, naming the site: without `sh` the product starts
-/// walled `bash` as PowerShell and every command fails on its syntax.
-fn shared_sh(rt: &tokio::runtime::Runtime) {
-    use backend::sandbox::{runtimes, walls::level};
-    if !cfg!(windows) || !matches!(level::level(), level::Level::Native(_)) {
-        return;
-    }
-    let Some((base, list)) = runtimes::group_of("sh") else { return };
-    if runtimes::walled_sh().is_some() {
-        return;
-    }
-    let cache = PathBuf::from(std::env::var_os(SH_CACHE).expect("a child without its sh cache"));
-    // One child at a time from here on: children that share a data folder (the set-up VM's)
-    // share its tools folder, and the product's set-up is one-at-a-time within a process only.
-    let _one = sh_setup_lock(&cache).unwrap_or_else(|why| panic!("the sh set-up lock in {}: {why}", cache.display()));
-    if runtimes::walled_sh().is_some() {
-        eprintln!("walls-live: sh set up by another case while this one waited");
-        return;
-    }
-    let placed = place_cached(&cache, &base);
-    if runtimes::walled_sh().is_some() {
-        eprintln!("walls-live: sh from the cache {}", cache.display());
-        return;
-    }
-    // Not this build's pin (or half a file): out of the way, so the product installs its own.
-    for file in placed {
-        let _ = fs::remove_file(file);
-    }
-    let got = rt.block_on(runtimes::setup_pinned("sh"));
-    let site = list.first().map_or("", |spec| spec.url);
-    let Some(sh) = runtimes::walled_sh().filter(|_| got["ok"] == true) else {
-        panic!("{NO_SH} {site}: {}. Put a copy in {} (as <folder>/<file>, e.g. sh-1.39.0-ducky1/busybox64.exe) to run without the site.", got["error"].as_str().unwrap_or("it did not pass its hash check"), cache.display());
-    };
-    eprintln!("walls-live: sh downloaded from {site}");
-    if let Err(why) = keep_sh(&sh, &base, &cache, &format!("{} pid {} {site}", backend::sandbox::paths::now(), std::process::id())) {
-        eprintln!("walls-live: the downloaded sh was not kept in {} ({why}); the next case downloads it again", cache.display());
-    }
-}
-
-/// A case that needs the walled `sh` and can't get it starts its one failure line with this.
-const NO_SH: &str = "WALLS_LIVE_NO_SH: the walled sh (busybox) is not installed and could not be downloaded from";
 
 /// Tells the parent a killed phase is ready, then waits to be killed.
 fn ready() -> ! {
@@ -1579,7 +1487,7 @@ fn parent(opts: &Opts) {
 /// This test binary again, running only `opts.name`, at home in `root`.
 fn child_command(root: &DataRoot, opts: &Opts, phase: &str) -> Command {
     let mut cmd = root.command(std::env::current_exe().unwrap());
-    cmd.args(["--ignored", "--exact", &test_path(opts.name), "--nocapture", "--test-threads=1"]).env(CHILD, phase).env(ROOT, root.path()).env(SH_CACHE, sh_cache());
+    cmd.args(["--ignored", "--exact", &test_path(opts.name), "--nocapture", "--test-threads=1"]).env(CHILD, phase).env(ROOT, root.path());
     let mut local = root.path().join("local");
     if let Some(dir) = opts.appdata {
         local = local.join(dir);
@@ -1867,21 +1775,6 @@ mod plain {
     }
 
     #[test]
-    fn one_child_at_a_time_sets_the_shell_up() {
-        let cache = std::env::temp_dir().join(format!("ducky-walls-live-sh-lock-{}", std::process::id()));
-        let held = sh_setup_lock(&cache).unwrap();
-        // A second child (its own handle) cannot take it while the first holds it.
-        let second = open_sh_lock(&cache).unwrap();
-        assert!(matches!(second.try_lock(), Err(fs::TryLockError::WouldBlock)), "two children held the set-up lock at once");
-        drop(held);
-        second.try_lock().expect("free once the first child is done");
-        drop(second);
-        // The lock is a file, so the cache's shell folders are still all `place_cached` copies.
-        assert!(place_cached(&cache, &cache.join("tools")).is_empty());
-        let _ = fs::remove_dir_all(&cache);
-    }
-
-    #[test]
     fn a_missing_build_tool_is_named_and_any_other_build_error_is_not() {
         let linker = "   Compiling backend v0.1.0\nerror: linker `x86_64-w64-mingw32-gcc` not found\n  |\n  = note: program not found\n";
         assert_eq!(missing_build_tool(linker).as_deref(), Some("no C linker inside the walls (x86_64-w64-mingw32-gcc)"));
@@ -1894,10 +1787,11 @@ mod plain {
     }
 
     #[test]
-    fn the_walled_sh_limit_is_read_from_the_products_own_words() {
-        assert!(says_sh_limit(backend::terminals::manager::WALLED_SH), "the product's note no longer names the limit and PowerShell");
-        assert!(says_sh_limit(&json!({"ok": false, "shell": "sh", "shell_note": backend::terminals::manager::WALLED_SH}).to_string()));
-        assert!(!says_sh_limit(r#"{"ok":false,"shell":"sh","output_tail":"mkdir: can't create directory: No such file or directory"}"#));
+    fn a_bash_case_inside_windows_walls_is_read_from_the_products_own_refusal() {
+        let refused = json!({"ok": false, "error": format!("{}: there is no bash or sh there.", backend::sandbox::NO_WALLED_SH)});
+        assert!(powershell_only(&refused).is_some_and(|why| why.starts_with(backend::sandbox::NO_WALLED_SH)));
+        assert_eq!(powershell_only(&json!({"ok": false, "error": "Command failed (exit code 1)."})), None, "a real failure stays a failure");
+        assert_eq!(powershell_only(&json!({"ok": true, "exit_code": 0})), None);
         assert!(!C11_PROGRAMS.contains(&"notepad.exe"), "notepad.exe is a Store stub on Windows 11");
     }
 
@@ -2040,28 +1934,6 @@ mod plain {
         // The child holds the backend's hooks: a source check, since connecting is per process.
         let me = include_str!("tools.rs");
         assert!(me.contains("backend::sandbox::start_up(&backend_api)"), "Sbx::open must connect the walls");
-    }
-
-    #[test]
-    fn the_shared_sh_is_kept_once_and_placed_where_the_product_looks() {
-        let root = DataRoot::new("sh-cache").unwrap();
-        let (base, cache, next) = (root.path().join("a/tools/sh"), root.path().join("cache"), root.path().join("b/tools/sh"));
-        let sh = base.join("sh-1.39.0").join("busybox64.exe");
-        fs::create_dir_all(sh.parent().unwrap()).unwrap();
-        fs::write(&sh, b"walls-live-sh").unwrap();
-        keep_sh(&sh, &base, &cache, "first").unwrap();
-        assert_eq!(fs::read_to_string(cache.join(SH_DOWNLOADS)).unwrap(), "first\n", "one line per download");
-        // The next case's root gets the same bytes at the same place; the log is not a shell.
-        let placed = place_cached(&cache, &next);
-        assert_eq!(placed, [next.join("sh-1.39.0").join("busybox64.exe")]);
-        assert_eq!(fs::read(&placed[0]).unwrap(), b"walls-live-sh");
-        assert!(place_cached(&root.path().join("no-cache"), &next).is_empty(), "no cache: nothing placed");
-        assert!(keep_sh(&cache.join("x.exe"), &base, &cache, "outside").is_err(), "only the product's own install is kept");
-        // The pin itself is the product's: this harness names no site and no hash.
-        let me = include_str!("tools.rs");
-        let (site, pin) = (backend::sandbox::runtimes::SH[0].url, backend::sandbox::runtimes::SH[0].sha256);
-        assert!(!me.contains(site) && !me.contains(pin), "the site and the hash come from the product's manifest");
-        assert!(sh_cache().is_absolute() && !sh_cache().starts_with(root.path()));
     }
 
     #[test]

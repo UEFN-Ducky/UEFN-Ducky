@@ -877,46 +877,15 @@ def test_the_idle_soak_watches_a_30_minute_window_and_the_restart_soak_is_unchan
     assert 'soak-*) export WALLS_LIVE_DATA="$LOCALAPPDATA" DUCKY_FIXTURE_DATA="$LOCALAPPDATA" DUCKY_SOAK_MINUTES=30 ;;' in tests
 
 
-def test_sandbox_sh_builds_from_pinned_source_and_only_uploads_an_artifact():
-    import yaml
-
-    name = ".github/workflows/sandbox-sh.yml"
-    text = (ROOT / name).read_text(encoding="utf-8")
-    doc = yaml.safe_load(text)
-    on = doc.get("on") or doc[True]  # YAML reads a bare `on` as True
-    assert set(on) == {"workflow_dispatch", "push"}  # no schedule
-    assert on["push"]["paths"] == [name]
-    assert doc["permissions"] == {"contents": "read"}
-    (job,) = doc["jobs"].values()
-    assert job["runs-on"] == "ubuntu-24.04" and "permissions" not in job
-
-    env = doc["env"]
-    commit = env["SRC_COMMIT"]
-    assert re.fullmatch(r"[0-9a-f]{40}", commit)
-    short = re.fullmatch(r"busybox-w32-FRP-\d+-g([0-9a-f]+)", env["SRC_NAME"]).group(1)
-    assert commit.startswith(short)
+def test_no_busybox_is_built_shipped_or_named():
+    # Ducky once built an unsigned busybox-w32 for walled bash on Windows; antivirus
+    # machine-learning flagged it as a trojan, so it was dropped. Nothing may bring it back.
+    assert not (ROOT / ".github/workflows/sandbox-sh.yml").exists()
+    for workflow in (ROOT / ".github/workflows").glob("*.yml"):
+        text = workflow.read_text(encoding="utf-8").lower()
+        assert "busybox-w32" not in text and "busybox64" not in text, workflow.name
     for notice in ("THIRD_PARTY_NOTICES.md", "release/portable/THIRD_PARTY_NOTICES.txt"):
-        said = (ROOT / notice).read_text(encoding="utf-8")
-        assert commit in said and "busybox-w32" in said and "GPL-2.0-only" in said, notice
-
-    steps = job["steps"]
-    run = "\n".join(s.get("run", "") for s in steps)
-    # The checkout is checked against the pin before anything is built.
-    assert '[ "$got" != "$SRC_COMMIT" ]' in run and run.index("rev-parse HEAD") < run.index("make ")
-    # One download, checked against its pinned hash before it is unpacked.
-    assert run.count("curl ") == 1 and '"$LLVM_MINGW_URL"' in run
-    assert re.fullmatch(r"[0-9a-f]{64}", env["LLVM_MINGW_SHA256"]) and env["LLVM_MINGW_URL"].startswith("https://github.com/mstorsjo/llvm-mingw/releases/download/")
-    assert run.index("sha256sum -c -") < run.index("tar -xJf llvm-mingw.tar.xz")
-    assert "frippery" not in text  # never someone else's binaries
-    for config, exe in (("mingw64u_defconfig", "busybox64u.exe"), ("mingw64a_defconfig", "busybox64a.exe")):
-        assert f"build {exe} {config}" in run
-    assert "SOURCE_DATE_EPOCH" in run and "bytes sha256" in run
-
-    # One artifact (both files and the source tarball), and nothing leaves any other way.
-    uses = [s["uses"] for s in steps if "uses" in s]
-    assert uses == ["actions/upload-artifact@v4"]
-    assert steps[-1]["with"]["path"] == "out/" and '"out/$SRC_NAME.tar.gz"' in run
-    assert "secrets." not in text and "gh release" not in text and "store-publish" not in text
+        assert "busybox" not in (ROOT / notice).read_text(encoding="utf-8").lower(), notice
 
 
 def test_windows_native_case_reads_the_walls_level_first_and_ends_unsupported_without_walls():

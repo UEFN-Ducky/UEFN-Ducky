@@ -397,40 +397,6 @@ fn add_hint(answer: &mut Value, hint: &str) {
     answer["hint"] = json!(if had.is_empty() { hint.to_string() } else if had.contains(hint) { had } else { format!("{had} {hint}") });
 }
 
-/// Said when a walled `sh` command on Windows failed and named a path busybox can't reach.
-pub const SH_PATH_LIMIT: &str = "busybox sh has no long-path support: paths past 260 characters need shell=\"powershell\" or a shorter folder.";
-/// Without long-path support Windows refuses a folder whose full path passes 248 characters
-/// and a file past 260; a failed command naming a path this long gets the hint.
-const SH_PATH_MAX: usize = 248;
-
-/// The longest path `text` names, a relative one counted in full from `cwd`. Web addresses
-/// are not paths.
-// ponytail: words are split at spaces and quotes, so a path holding a space counts in parts.
-fn longest_path(text: &str, cwd: &str) -> usize {
-    text.split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '`' | ';' | '&' | '|' | '<' | '>' | '(' | ')' | '='))
-        .filter(|word| word.contains(['/', '\\']) && !word.contains("://"))
-        .map(|word| {
-            let length = word.chars().count();
-            let absolute = word.starts_with(['/', '\\']) || word.chars().nth(1) == Some(':');
-            if absolute { length } else { cwd.chars().count() + 1 + length }
-        })
-        .max()
-        .unwrap_or(0)
-}
-
-/// [`SH_PATH_LIMIT`] for a failed busybox `sh` command inside Windows' native walls whose
-/// command or output names a path past the limit. Read from this answer alone, so the first
-/// and every later command of a terminal says it; a command that worked says nothing.
-fn add_sh_limit_hint(answer: &mut Value, native_windows: bool, cwd: &str, command: &str) {
-    if !native_windows || answer["shell"] != "sh" || answer["ok"] != false {
-        return;
-    }
-    let said = format!("{command}\n{}\n{}", crate::store::pyjson::pystr(&answer["output_tail"]), crate::store::pyjson::pystr(&answer["output"]));
-    if longest_path(&said, cwd) >= SH_PATH_MAX {
-        add_hint(answer, SH_PATH_LIMIT);
-    }
-}
-
 /// The loopback hint (S3.13b) for a walled command's answer, from its output and error.
 /// Text only: it never switches local servers on and never raises an Allow card.
 fn loopback_hint(conv_id: &str, answer: &mut Value) {
@@ -466,8 +432,9 @@ fn took(secs: f64) -> String {
     if secs >= 60 { format!("{} m {} s", secs / 60, secs % 60) } else { format!("{secs} s") }
 }
 
-/// The start of [`wrong_shell`]'s refusal.
-pub const NO_WALLED_SH: &str = "Inside the sandbox walls on Windows a bash command runs in busybox sh, and that is not installed";
+/// The start of [`no_sh_refusal`]. Git Bash dies inside the Windows walls, and Ducky ships no
+/// POSIX shell of its own there: an unsigned one is what antivirus calls a trojan.
+pub const NO_WALLED_SH: &str = "Inside the sandbox walls on Windows commands run in PowerShell only";
 /// A traced run is waited for: its report is read when it ends.
 pub const TRACE_WAITS: &str = "trace=true needs a run that is waited for: leave background off.";
 /// A traced run whose walls wrote no report.
@@ -481,32 +448,28 @@ fn traced_timeout() -> Value {
 }
 
 /// A command asked for in bash whose terminal came up as PowerShell inside Windows' native
-/// walls (no `sh`: its download failed): the refusal. It is never run in the other shell.
+/// walls: the refusal. It is never run in the other shell.
 fn wrong_shell(asked: &str, opened: &Value, native_windows: bool) -> Option<String> {
     if !native_windows || crate::terminals::shells::shell_label(asked) != "bash" || opened["shell"] != "powershell" {
         return None;
     }
-    Some(no_sh_refusal(opened["shell_missing"].as_str().unwrap_or("its download has not succeeded yet")))
+    Some(no_sh_refusal())
 }
 
-/// The refusal for a bash command with no `sh`; `why` is the set-up's own reason.
-fn no_sh_refusal(why: &str) -> String {
-    format!("{NO_WALLED_SH}: {why}. Nothing was run. Ducky tries the download again on the next run; a PowerShell command runs now with shell=\"powershell\".")
+/// The refusal for a bash command inside Windows' native walls.
+fn no_sh_refusal() -> String {
+    format!("{NO_WALLED_SH}: there is no bash or sh there. Nothing was run; send it again with shell=\"powershell\".")
 }
 
-/// A bash command inside Windows' native walls whose `sh` can't be set up: the refusal, asked
-/// for before any terminal starts, so every run answers the same and nothing is started.
-async fn no_sh<Fut: std::future::Future<Output = Result<(), String>>>(asked: &str, native_windows: bool, ready: impl FnOnce() -> Fut) -> Option<String> {
-    if !native_windows || crate::terminals::shells::shell_label(asked) != "bash" {
-        return None;
-    }
-    ready().await.err().map(|why| no_sh_refusal(&why))
+/// A bash command inside Windows' native walls: the refusal, before any terminal starts, so
+/// every run answers the same and nothing is started.
+fn no_sh(asked: &str, native_windows: bool) -> Option<String> {
+    (native_windows && crate::terminals::shells::shell_label(asked) == "bash").then(no_sh_refusal)
 }
 
-/// The shell a run's terminal really is: walled `bash` on Windows is busybox `sh`.
-fn ran_shell(opened: &Value, native_windows: bool) -> String {
-    let label = opened["shell"].as_str().unwrap_or_default();
-    if native_windows && label == "bash" { "sh".into() } else { label.into() }
+/// The shell a run's terminal really is.
+fn ran_shell(opened: &Value) -> String {
+    opened["shell"].as_str().unwrap_or_default().into()
 }
 
 /// The report MXC wrote for `report`. It stamps a run id into the name
@@ -536,13 +499,11 @@ async fn traced_run(conv_id: &str, sandbox: &Path, command: &str, shell: &str, t
     let label = crate::terminals::shells::shell_label(shell);
     let (cid, dir, cmd, env, powershell) = (conv_id.to_string(), sandbox.to_path_buf(), command.to_string(), env.to_vec(), label == "powershell");
     let prepared = blocking(move || {
-        let argv: Vec<String> = if powershell {
-            let quiet = format!("{} {cmd}", crate::terminals::session::PS_QUIET);
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", quiet.as_str()].map(String::from).to_vec()
-        } else {
-            let sh = runtimes::walled_sh().ok_or_else(|| format!("{NO_WALLED_SH}. Run the command once without trace (that downloads it), then again with trace=true."))?;
-            vec![sh.to_string_lossy().into_owned(), "sh".into(), "-c".into(), cmd]
-        };
+        if !powershell {
+            return Err(no_sh_refusal());
+        }
+        let quiet = format!("{} {cmd}", crate::terminals::session::PS_QUIET);
+        let argv: Vec<String> = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", quiet.as_str()].map(String::from).to_vec();
         let report = walls::denials::report_in(&dir, (paths::now() * 1000.0) as u64);
         std::fs::create_dir_all(dir.join("logs")).map_err(|error| error.to_string())?;
         let work = dir.join("work");
@@ -586,7 +547,7 @@ async fn traced_run(conv_id: &str, sandbox: &Path, command: &str, shell: &str, t
             answer
         }
     };
-    answer["shell"] = json!(if powershell { "powershell" } else { "sh" });
+    answer["shell"] = json!("powershell");
     // The walls write the report as their process ends: a moment for it to land.
     let mut found = None;
     for _ in 0..25 {
@@ -635,9 +596,9 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
         Ok(letter) => letter,
         Err(error) => return Ok(fail(error)),
     };
-    // Windows' native walls: the one place a trace can tell, and where bash is busybox sh.
+    // Windows' native walls: the one place a trace can tell, and PowerShell only.
     let native_windows = letter.is_some();
-    if let Some(refusal) = no_sh(shell, native_windows, crate::terminals::manager::walled_sh_ready).await {
+    if let Some(refusal) = no_sh(shell, native_windows) {
         return Ok(fail(refusal));
     }
     if trace && native_windows {
@@ -667,7 +628,6 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
         start_background(api, &sandbox, conv_id, command, shell, timeout, &changed, letter).await
     } else {
         let (mut session, mut result, mut ran) = (String::new(), Value::Null, String::new());
-        let mut ran_in = work.clone();
         for reuse in [true, false] {
             let opened = MANAGER.spawn(api, shell, &work, "sandbox", true, conv_id, reuse, false, true, &changed).await;
             session = opened["session_id"].as_str().unwrap_or_default().to_string();
@@ -678,11 +638,10 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
                 MANAGER.kill(api, &session, true);
                 return Ok(fail(refusal));
             }
-            ran = ran_shell(&opened, native_windows);
+            ran = ran_shell(&opened);
             // Back to the folder the shell started in: walled on Windows that is `work` on the
             // sandbox's drive letter, and the real path would take the run off the letter.
             let started_in = opened["cwd"].as_str().filter(|cwd| !cwd.is_empty()).unwrap_or(&work);
-            ran_in = started_in.to_string();
             let run = start_line(opened["reused"] == true, crate::terminals::manager::in_vm_box(conv_id), shell, started_in, command);
             result = MANAGER.run_agent_command(api, &session, &run, "sandbox_run", conv_id, false, true, 120.0, timeout, true, 0.0).await;
             result = stop_leftovers(&session, result).await;
@@ -703,7 +662,6 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
         add_login_hint(&mut out);
         add_trust_hint(&mut out);
         loopback_hint(conv_id, &mut out);
-        add_sh_limit_hint(&mut out, native_windows, &ran_in, command);
         out
     };
     // Asked for a trace where the walls can't tell (not Windows' native walls): said so.
@@ -750,7 +708,7 @@ async fn start_background(api: &Arc<Api>, sandbox: &Path, conv_id: &str, command
         MANAGER.kill(api, &session, true);
         return fail(refusal);
     }
-    let ran = ran_shell(&opened, letter.is_some());
+    let ran = ran_shell(&opened);
     {
         let mut runs = locked(&BACKGROUND);
         runs.push((session.clone(), Background { conv_id: conv_id.into(), started: Instant::now(), result: None, output_full: String::new(), container: None }));
@@ -1632,6 +1590,8 @@ async fn prune_now_and_then(api: &Arc<Api>) {
     let busy: Vec<String> = programs::all().iter().map(|prog| prog.conv_id.clone()).collect();
     let gone = deleted_chats(api).await;
     let stale = blocking(move || {
+        // The busybox sh an older Ducky downloaded: antivirus flags it, nothing uses it now.
+        runtimes::remove_old_sh();
         let exists = |id: &str| !gone.iter().any(|g| g == id);
         paths::stale(paths::now(), Some(&exists))
             .into_iter()
@@ -2540,18 +2500,18 @@ mod tests {
     }
 
     #[test]
-    fn a_bash_command_without_sh_is_refused_never_run_in_powershell() {
-        let fell_back = json!({"ok": true, "session_id": "s1", "shell": "powershell", "shell_missing": "Setting up sh failed: http 403 (from https://example.org/sh.exe)"});
+    fn a_bash_command_inside_windows_walls_is_refused_never_run_in_powershell() {
+        let fell_back = json!({"ok": true, "session_id": "s1", "shell": "powershell"});
         for asked in ["bash", "", "sh"] {
             let refusal = wrong_shell(asked, &fell_back, true).unwrap_or_else(|| panic!("{asked:?} ran in PowerShell"));
             assert!(refusal.starts_with(NO_WALLED_SH), "{refusal}");
-            for part in ["http 403", "https://example.org/sh.exe", "Nothing was run", "again on the next run", "shell=\"powershell\""] {
+            for part in ["Nothing was run", "shell=\"powershell\""] {
                 assert!(refusal.contains(part), "{part}: {refusal}");
             }
+            assert!(!refusal.contains("download"), "nothing is downloaded: {refusal}");
         }
-        // A reused terminal carries no reason: still refused.
-        assert!(wrong_shell("bash", &json!({"shell": "powershell", "reused": true}), true).unwrap().contains("has not succeeded yet"));
-        // Asked for in PowerShell, sh came up, or no native Windows walls: runs as before.
+        assert!(wrong_shell("bash", &json!({"shell": "powershell", "reused": true}), true).is_some());
+        // Asked for in PowerShell, or no native Windows walls: runs as before.
         assert_eq!(wrong_shell("powershell", &fell_back, true), None);
         assert_eq!(wrong_shell("bash", &json!({"shell": "sh"}), true), None);
         assert_eq!(wrong_shell("bash", &json!({"shell": "bash"}), true), None);
@@ -2567,24 +2527,18 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn two_runs_without_sh_answer_the_same_refusal_and_start_nothing() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let asked = AtomicUsize::new(0);
-        let failing = || {
-            asked.fetch_add(1, Ordering::SeqCst);
-            std::future::ready(Err::<(), String>("Setting up sh failed: http 403 (from https://example.org/sh.exe)".into()))
-        };
-        let first = no_sh("bash", true, failing).await.expect("refused");
-        let second = no_sh("", true, failing).await.expect("refused again");
+    #[test]
+    fn two_bash_runs_inside_windows_walls_answer_the_same_refusal_and_start_nothing() {
+        let first = no_sh("bash", true).expect("refused");
+        let second = no_sh("", true).expect("refused again");
         assert_eq!(first, second, "the same words on every try");
-        assert!(first.starts_with(NO_WALLED_SH) && first.contains("http 403") && first.contains("Nothing was run"), "{first}");
-        assert_eq!(asked.load(Ordering::SeqCst), 2, "nothing remembers the failure: each run asks again");
-        // With sh, in PowerShell, or outside Windows' native walls: no refusal, and the last two never ask.
-        assert_eq!(no_sh("bash", true, || std::future::ready(Ok(()))).await, None);
-        let never = || -> std::future::Ready<Result<(), String>> { panic!("sh is not needed here") };
-        assert_eq!(no_sh("powershell", true, never).await, None);
-        assert_eq!(no_sh("bash", false, never).await, None);
+        assert!(first.starts_with(NO_WALLED_SH) && first.contains("Nothing was run"), "{first}");
+        // In PowerShell, or outside Windows' native walls: no refusal.
+        assert_eq!(no_sh("powershell", true), None);
+        assert_eq!(no_sh("bash", false), None);
+        // Ducky downloads no shell for it: the run path never sets one up.
+        let run = body_of("async fn run_command(");
+        assert!(!run.contains("walled_sh") && !body_of("async fn traced_run(").contains("walled_sh"), "{run}");
     }
 
     #[test]
@@ -2603,58 +2557,10 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_walled_sh_command_with_a_long_path_names_the_limit_every_time() {
-        let rel = format!("c13{}", "/walls-live-long-segment-0123456789".repeat(9));
-        let command = format!("mkdir -p {rel} && echo x > {rel}/deep.txt");
-        let failed = |shell: &str| json!({"ok": false, "output_tail": format!("mkdir: can't create directory '{rel}': No such file or directory"), "exit_code": 1, "fail": "exit_nonzero", "error": "Command failed (exit code 1).", "shell": shell});
-        // The first command of a terminal and a later one: nothing is remembered, both say it.
-        for _ in 0..2 {
-            let mut answer = failed("sh");
-            add_sh_limit_hint(&mut answer, true, r"E:\work", &command);
-            assert_eq!(answer["hint"], SH_PATH_LIMIT);
-            add_sh_limit_hint(&mut answer, true, r"E:\work", &command);
-            assert_eq!(answer["hint"], SH_PATH_LIMIT, "said once in one answer");
-        }
-        assert!(SH_PATH_LIMIT.contains("260 characters") && SH_PATH_LIMIT.contains("shell=\"powershell\""));
-        // The path may be named by the output alone, in full.
-        let deep = format!(r"E:\work\{}", "d".repeat(250));
-        let mut answer = json!({"ok": false, "output_tail": format!("cat: can't open '{deep}': No such file or directory"), "shell": "sh"});
-        add_sh_limit_hint(&mut answer, true, r"E:\work", "cat \"$f\"");
-        assert_eq!(answer["hint"], SH_PATH_LIMIT);
-        // It joins a hint already there.
-        let mut answer = failed("sh");
-        answer["hint"] = json!("first");
-        add_sh_limit_hint(&mut answer, true, r"E:\work", &command);
-        assert_eq!(answer["hint"], format!("first {SH_PATH_LIMIT}"));
-        // Nothing new: a command that worked, a short path, another shell, no native Windows
-        // walls, a long web address.
-        let quiet = |mut answer: Value, native: bool, command: &str| {
-            add_sh_limit_hint(&mut answer, native, r"E:\work", command);
-            answer.get("hint").cloned()
-        };
-        assert_eq!(quiet(json!({"ok": true, "output_tail": "", "shell": "sh"}), true, &command), None);
-        assert_eq!(quiet(json!({"ok": false, "output_tail": "mkdir: can't create directory 'a/b': Permission denied", "shell": "sh"}), true, "mkdir a/b"), None);
-        assert_eq!(quiet(failed("powershell"), true, &command), None);
-        assert_eq!(quiet(failed("sh"), false, &command), None);
-        assert_eq!(quiet(failed("bash"), false, &command), None);
-        let address = format!("curl -f https://example.org/{}", "a/".repeat(200));
-        assert_eq!(quiet(json!({"ok": false, "output_tail": "curl: (22) 404", "shell": "sh"}), true, &address), None);
-        // 247 characters in full is still a folder Windows makes; 248 is not.
-        assert_eq!(longest_path(&format!("mkdir {}", "x/".repeat(120)), r"E:\work"), 248);
-        assert_eq!(longest_path("mkdir a/b", r"E:\work"), 11);
-        assert_eq!(longest_path("echo hello", r"E:\work"), 0, "no path named");
-        // The waited run adds it after the other hints, from the folder the shell started in.
-        let run = body_of("async fn run_command(");
-        assert!(run.contains("add_sh_limit_hint(&mut out, native_windows, &ran_in, command);"), "{run}");
-    }
-
-    #[test]
     fn a_run_names_the_shell_that_ran_it() {
-        assert_eq!(ran_shell(&json!({"shell": "bash"}), true), "sh", "walled bash on Windows is busybox sh (a reused terminal says bash)");
-        assert_eq!(ran_shell(&json!({"shell": "sh"}), true), "sh");
-        assert_eq!(ran_shell(&json!({"shell": "powershell"}), true), "powershell");
-        assert_eq!(ran_shell(&json!({"shell": "bash"}), false), "bash");
-        assert_eq!(ran_shell(&json!({"shell": "zsh"}), false), "zsh");
+        assert_eq!(ran_shell(&json!({"shell": "powershell"})), "powershell");
+        assert_eq!(ran_shell(&json!({"shell": "bash"})), "bash");
+        assert_eq!(ran_shell(&json!({"shell": "zsh"})), "zsh");
         let run = body_of("async fn run_command(");
         assert!(run.contains("out.insert(\"shell\".into(), json!(ran))"), "{run}");
         assert!(body_of("async fn start_background(").contains("\"shell\": ran"));
