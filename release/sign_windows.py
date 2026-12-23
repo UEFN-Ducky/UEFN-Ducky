@@ -462,7 +462,7 @@ def verify_batch(paths: list[Path], *, signtool: Path) -> None:
     subprocess.run([str(signtool), "verify", "/pa", *(str(p) for p in paths)], check=True)
     want = _env("DUCKY_SIGNING_PROFILE_EKU")
     if want:
-        found = signature_statuses(paths)
+        found = {paths[0]: signature_info(paths[0])} if len(paths) == 1 else signature_statuses(paths)
         for path in paths:
             info = found.get(path) or {}
             eku = info.get("eku") or []

@@ -324,7 +324,9 @@ def test_signed_build_signs_app_exes_engine_and_ships_custom_host(pub, tmp_path,
     built = next(i for i, (c, _) in enumerate(calls) if "-Web" in c)
     assert calls[built][0][calls[built][0].index("-Out") + 1] == str(uninstaller)
     assert built < next(i for i, (c, _) in enumerate(calls) if c[1].endswith("sign_windows.py"))
-    assert signs[0][2:] == ["--require", str(app / "UEFN-Ducky-Bridge.exe"), str(app / "UEFN-Ducky.exe"), str(uninstaller)]
+    # ... and every other program file of the build that is not validly signed (--unsigned-in).
+    assert signs[0][2:] == ["--require", str(app / "UEFN-Ducky-Bridge.exe"), str(app / "UEFN-Ducky.exe"), str(uninstaller),
+                            "--unsigned-in", str(app)]
     assert signs[1][-1] == str(tmp_path / "dist" / "Setup-engine.exe")
     assert signs[2][-1] == str(tmp_path / "dist" / "UEFN-Ducky-Setup-1.2.3.exe")
     assert all("--require" in s for s in signs)

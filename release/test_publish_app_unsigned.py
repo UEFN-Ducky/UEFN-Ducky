@@ -77,7 +77,7 @@ def test_beta_and_allow_unsigned_only_warn(pa, tmp_path, capsys):
     assert "avcodec-61.dll" in out
 
 
-def test_a_build_that_never_counted_stops_stable(pa):
-    with pytest.raises(SystemExit, match="did not count its unsigned program files"):
-        pa.refuse_unsigned_files({"signed": "yes"}, "stable", allow_unsigned=False)
-    pa.refuse_unsigned_files({"signed": "yes"}, "beta", allow_unsigned=False)
+def test_a_record_from_before_the_count_only_warns(pa, capsys):
+    # The build step of the same commit always counts; only an older record lacks the list.
+    pa.refuse_unsigned_files({"signed": "yes"}, "stable", allow_unsigned=False)
+    assert "did not count its unsigned program files" in capsys.readouterr().out

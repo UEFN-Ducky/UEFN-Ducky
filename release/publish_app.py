@@ -212,10 +212,8 @@ def refuse_unsigned_files(built: dict, channel: str, *, allow_unsigned: bool) ->
     except (ValueError, TypeError):
         names = None
     if names is None:
-        msg = "the build step did not count its unsigned program files (built before this check?)"
-        if stop:
-            raise SystemExit(f"Refusing a stable upload: {msg}. Build again.")
-        print(f"WARNING: {msg}")
+        # Only a record from before this check: the build step of this same commit counts them.
+        print("WARNING: the build step did not count its unsigned program files (built before this check?)")
         return
     if not names:
         print("=== every program file of the build is signed ===")

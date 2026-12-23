@@ -1,0 +1,184 @@
+# Signs a compiled Store plugin's Windows zips (their .pyd, and any .dll / .exe inside) with the
+# app's own Authenticode signing, then gives the zips back as the artifact signed-plugin-zips.
+# Manual only (workflow_dispatch), never on push / PR / cron.
+#
+# Plugins build in their own repos (release.yml there, through UEFN-Ducky/plugin-build), but
+# Azure Artifact Signing trusts only this repo's main branch: that is why this job lives here.
+# It signs exactly as store-publish.yml's windows-build does (same Azure sign-in, same client
+# tools, release/sign_windows.py) and asks for no other rights.
+#
+# Two jobs keep the secrets apart: fetch downloads the plugin run's zips and holds no signing
+# secret; sign holds the Azure sign-in, never runs anything from the zips (it unpacks them,
+# runs signtool on their program files and packs them again in the same order) and uploads
+# the result. The Store checksums the zip it is sent, so these signed zips are what gets
+# published.
+#
+# Caller ("Release a desktop Store plugin"): dispatch with the plugin repo, the id of its
+# release run and a request id, find this run by its name (run-name below), wait for it, then
+#   gh run download <this run> -n signed-plugin-zips
+# and publish those zips instead of the unsigned ones.
+name: Sign a Store plugin
+run-name: sign-plugin ${{ inputs.repository }} ${{ inputs.run_id }} ${{ inputs.request }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: "the plugin's repo (owner/name), owned by this repo's owner"
+        type: string
+        required: true
+      run_id:
+        description: "the id of that repo's release run that built the zips"
+        type: string
+        required: true
+      artifacts:
+        description: "which of that run's artifacts to sign (a gh run download -p pattern)"
+        type: string
+        default: "*"
+      request:
+        description: "the caller's id for this signing (the run's name)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  fetch:
+    name: fetch the plugin zips
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download the release run's zips
+        shell: bash
+        env:
+          REPO: ${{ inputs.repository }}
+          RUN_ID: ${{ inputs.run_id }}
+          PATTERN: ${{ inputs.artifacts }}
+          OWNER: ${{ github.repository_owner }}
+          # Reading another repo's artifacts needs a token for it: a read-only one (Actions:
+          # read on the plugin repos) in PLUGIN_ARTIFACTS_TOKEN, else this run's own token.
+          GH_TOKEN: ${{ secrets.PLUGIN_ARTIFACTS_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || [ "${REPO%%/*}" != "$OWNER" ]; then
+            echo "repository must be one of $OWNER's repos (owner/name), not '$REPO'"; exit 1
+          fi
+          if ! [[ "$RUN_ID" =~ ^[0-9]+$ ]]; then echo "run_id must be a number, not '$RUN_ID'"; exit 1; fi
+          gh run download "$RUN_ID" -R "$REPO" -p "$PATTERN" -D downloaded
+          mkdir -p zips
+          while IFS= read -r -d '' zip; do
+            name="$(basename "$zip")"
+            if [ -e "zips/$name" ]; then echo "two artifacts hold $name"; exit 1; fi
+            mv "$zip" "zips/$name"
+          done < <(find downloaded -type f -name '*.ducky-plugin.zip' -print0)
+          count="$(find zips -type f | wc -l)"
+          if [ "$count" -eq 0 ]; then echo "run $RUN_ID of $REPO has no .ducky-plugin.zip"; exit 1; fi
+          ls -l zips
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugin-zips-unsigned
+          path: zips/*.ducky-plugin.zip
+          if-no-files-found: error
+          compression-level: 0  # zips: already packed
+          retention-days: 3
+
+  sign:
+    name: sign the plugin zips
+    needs: [fetch]
+    # Azure trusts this repo's main branch alone; a run from any other ref never asks it.
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write  # the Azure sign-in (OIDC), as in store-publish.yml's windows-build
+    env:
+      PYTHONUTF8: "1"
+      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      AZURE_TRUSTED_SIGNING_ACCOUNT: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT }}
+      AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+      AZURE_CERT_PROFILE_NAME: ${{ secrets.AZURE_CERT_PROFILE_NAME }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      # The Artifact Signing dlib runs on the .NET runtime.
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      # Unlike a dry-run release, a plugin is never given back unsigned.
+      - name: Sign with Artifact Signing
+        shell: bash
+        run: |
+          if [ -n "${AZURE_CLIENT_ID}" ] && [ -n "${AZURE_TENANT_ID}" ] \
+            && [ -n "${AZURE_TRUSTED_SIGNING_ENDPOINT}" ] && [ -n "${AZURE_TRUSTED_SIGNING_ACCOUNT}" ] \
+            && [ -n "${AZURE_CERT_PROFILE_NAME}" ]; then
+            echo "DUCKY_SIGN_PROVIDER=azure" >> "$GITHUB_ENV"
+            echo "DUCKY_AZURE_AUTH=cli" >> "$GITHUB_ENV"
+          else
+            echo "Azure Artifact Signing secrets are not set: nothing can be signed."; exit 1
+          fi
+
+      - name: Azure login
+        uses: azure/login@7184910d9eb2b1c5e48f7073824a90609bb9b6d6 # v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          allow-no-subscriptions: true
+
+      - uses: nuget/setup-nuget@d105a947828025cd7a980103c35ba2bfae586d0f # v2
+
+      - name: Artifact Signing client tools (dlib + signtool)
+        shell: pwsh
+        run: |
+          $tools = Join-Path $env:RUNNER_TEMP "artifact-signing"
+          nuget install Microsoft.ArtifactSigning.Client -x -OutputDirectory $tools -NonInteractive
+          nuget install Microsoft.Windows.SDK.BuildTools -x -OutputDirectory $tools -NonInteractive
+          $dlib = Get-ChildItem $tools -Recurse -Filter Azure.CodeSigning.Dlib.dll |
+            Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1
+          $signtool = Get-ChildItem (Join-Path $tools "Microsoft.Windows.SDK.BuildTools") -Recurse -Filter signtool.exe |
+            Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $dlib -or -not $signtool) { throw "Artifact Signing client tools did not install" }
+          "DUCKY_AZURE_DLIB=$($dlib.FullName)" >> $env:GITHUB_ENV
+          "DUCKY_SIGNTOOL=$($signtool.FullName)" >> $env:GITHUB_ENV
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: plugin-zips-unsigned
+          path: unsigned
+
+      - name: Sign the program files inside each zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=()
+          for zip in unsigned/*.ducky-plugin.zip; do args+=(--plugin-zip "$zip"); done
+          python -u release/sign_windows.py "${args[@]}" --out signed
+
+      # A zip whose program files Windows does not all accept as signed is never given back.
+      - name: Every program file in the signed zips is signed
+        shell: pwsh
+        run: |
+          foreach ($zip in Get-ChildItem signed -Filter *.ducky-plugin.zip) {
+            $dir = Join-Path $env:RUNNER_TEMP ("check-" + $zip.BaseName)
+            Expand-Archive -LiteralPath $zip.FullName -DestinationPath $dir -Force
+            python -u release/sign_windows.py --list-unsigned $dir
+            if ($LASTEXITCODE -ne 0) { throw "$($zip.Name) still holds unsigned program files" }
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-plugin-zips
+          path: signed/*.ducky-plugin.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
