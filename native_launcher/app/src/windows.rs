@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use serde_json::{json, Value};
 use shim::NativeOp;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
-use webview2_com::{take_pwstr, ContextMenuRequestedEventHandler, ExecuteScriptCompletedHandler, WebResourceRequestedEventHandler};
+use webview2_com::{take_pwstr, ContextMenuRequestedEventHandler, ExecuteScriptCompletedHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler};
 use windows::core::{w, Interface, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -113,6 +113,7 @@ fn open_extra(wid: &str, data: &Value) {
             if let Some(wv) = window::win::webview(hwnd) {
                 let _ = send_local_secret(&wv);
                 let _ = hook_page(&wv, Some(key.clone()));
+                let _ = hook_drops(&wv, Some(key.clone()));
                 with(|u| u.extras.by_wid.get_mut(&key).map(|e| e.webview = Some(wv.clone())));
                 unsafe {
                     let _ = wv.Navigate(&HSTRING::from(url));
@@ -383,11 +384,63 @@ pub(super) fn native_op(op: NativeOp, h: Option<HWND>) -> Value {
                 });
                 json!({"ok": opened})
             }
-            // ponytail: WebView2's FilesDropped paths are not kept here yet, so a panel drop
-            // gets no real paths (as the Python backend answered behind this launcher).
-            NativeOp::DroppedFiles { .. } => json!({"ok": true, "files": []}),
+            NativeOp::DroppedFiles { names } => {
+                let taken = DROPPED.with(|d| shim::take_dropped(&mut d.borrow_mut(), &names));
+                json!({"ok": true, "files": taken.iter().map(|p| shim::dropped_file_ref(p)).collect::<Vec<_>>()})
+            }
         }
     }
+}
+
+thread_local! {
+    /// The last drop's real paths no panel has taken yet (`consume_dropped_file_paths`).
+    static DROPPED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Files dropped from Explorer on a window's page (`wid` None: the main one). `shim.js`
+/// posts `{"t":"drop","id"}` with the dropped `File` objects; their real paths become a
+/// `file_drop_import` call under that id (copied into the tree's folder, opened in the
+/// editor, or nothing on the chat), whose answer `shim.js` turns into the page's event.
+/// `hook_page`'s own handler sees the same message and leaves it (not a call).
+fn hook_drops(webview: &ICoreWebView2, wid: Option<String>) -> windows::core::Result<()> {
+    let handler = WebMessageReceivedEventHandler::create(Box::new(move |_, args: Option<ICoreWebView2WebMessageReceivedEventArgs>| {
+        let Some(a) = args else {
+            return Ok(());
+        };
+        let mut p = PWSTR::null();
+        if unsafe { a.TryGetWebMessageAsString(&mut p) }.is_err() {
+            return Ok(());
+        }
+        let Some(id) = shim::drop_message_id(&take_pwstr(p)) else {
+            return Ok(());
+        };
+        let paths = dropped_paths(&a);
+        DROPPED.with(|d| *d.borrow_mut() = paths.clone());
+        super::on_page_message(wid.as_deref(), &shim::drop_call_message(&id, &paths));
+        Ok(())
+    }));
+    let mut token = Default::default();
+    unsafe { webview.add_WebMessageReceived(&handler, &mut token) }
+}
+
+/// The paths of the `File` objects posted with a message (`postMessageWithAdditionalObjects`);
+/// none on a WebView2 too old to post them.
+fn dropped_paths(args: &ICoreWebView2WebMessageReceivedEventArgs) -> Vec<String> {
+    let Ok(objects) = args.cast::<ICoreWebView2WebMessageReceivedEventArgs2>().and_then(|a| unsafe { a.AdditionalObjects() }) else {
+        return Vec::new();
+    };
+    let mut count = 0u32;
+    if unsafe { objects.Count(&mut count) }.is_err() {
+        return Vec::new();
+    }
+    (0..count)
+        .filter_map(|i| {
+            let file = unsafe { objects.GetValueAtIndex(i) }.ok()?.cast::<ICoreWebView2File>().ok()?;
+            let mut p = PWSTR::null();
+            unsafe { file.Path(&mut p) }.ok()?;
+            Some(take_pwstr(p)).filter(|path| !path.is_empty())
+        })
+        .collect()
 }
 
 pub(super) fn create_msg_window() -> windows::core::Result<HWND> {
@@ -423,6 +476,7 @@ pub(super) fn create_main() -> windows::core::Result<HWND> {
         on_painted: Some(Box::new(|_ok, hwnd| {
             if let Some(wv) = window::win::webview(hwnd) {
                 let _ = send_local_secret(&wv);
+                let _ = hook_drops(&wv, None);
                 let _ = on_page_host(wv);
             }
         })),

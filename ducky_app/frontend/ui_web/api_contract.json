@@ -559,6 +559,9 @@
   "owner",
   "path"
  ],
+ "file_drop_import": [
+  "paths"
+ ],
  "fingerprint_project_dirs": [
   "relative_paths"
  ],

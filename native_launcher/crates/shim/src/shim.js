@@ -94,6 +94,37 @@
     call(mapped[0], mapped[1]).catch(function () {});
   };
 
+  // Files dropped from Explorer or the file manager: only the launcher sees their real
+  // paths (WebView2 reads them from the File objects posted with the message; Mac and Linux
+  // from the window's own drop). It answers this id as a file_drop_import call: copied into
+  // the tree folder the drag was over, opened in the editor, or nothing (the chat attached
+  // them). Capture phase: posted before any page handler, after the dragover that set the
+  // folder.
+  function droppedFiles(files) {
+    var id = "js-" + ++seq;
+    var text = JSON.stringify({ t: "drop", id: id });
+    new Promise(function (resolve, reject) {
+      pending.set(id, { resolve: resolve, reject: reject });
+      try {
+        if (typeof host.postMessageWithAdditionalObjects === "function") host.postMessageWithAdditionalObjects(text, files);
+        else host.postMessage(text);
+      } catch (err) {
+        pending.delete(id);
+        reject(err);
+      }
+    }).then(function (out) {
+      if (!out || typeof out !== "object") return;
+      var name = out.action === "imported" ? "ducky:project-files-imported" : out.action === "open_external" ? "ducky:external-files-open" : "";
+      if (!name) return;
+      var detail = out.action === "imported" ? { paths: out.paths || [], errors: out.errors || [] } : { paths: out.paths || [] };
+      window.dispatchEvent(new CustomEvent(name, { detail: detail }));
+    }, function () {});
+  }
+  window.addEventListener("drop", function (ev) {
+    var list = ev.dataTransfer && ev.dataTransfer.files;
+    if (list && list.length) droppedFiles(Array.prototype.slice.call(list));
+  }, true);
+
   function ready() { window.dispatchEvent(new CustomEvent("pywebviewready")); }
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", ready, { once: true });

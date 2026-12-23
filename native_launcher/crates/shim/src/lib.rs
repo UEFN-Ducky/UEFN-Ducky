@@ -200,6 +200,32 @@ pub fn take_dropped(pending: &mut Vec<String>, names: &[String]) -> Vec<String> 
     out
 }
 
+/// The backend method a drop becomes: it copies into the tree's folder, opens on the editor,
+/// or does nothing on the chat (`api::app_info::file_drop`).
+pub const DROP_IMPORT: &str = "file_drop_import";
+
+/// The id of `shim.js`'s `{"t":"drop","id"}` message, posted on every DOM drop of files
+/// (on Windows with the `File` objects, whose real paths only the launcher can read). `None`
+/// for any other message.
+pub fn drop_message_id(text: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    let v = match v {
+        Value::String(inner) => serde_json::from_str(&inner).ok()?,
+        other => other,
+    };
+    if v.get("t").and_then(Value::as_str) != Some("drop") {
+        return None;
+    }
+    v.get("id").and_then(Value::as_str).filter(|id| id.starts_with(PAGE_ID_PREFIX)).map(String::from)
+}
+
+/// The page call a drop becomes, as `shim.js` would post it: [`DROP_IMPORT`] with the
+/// dropped `paths`, under the drop's own id, so its answer settles the drop in `shim.js`
+/// and it fires `ducky:project-files-imported` or `ducky:external-files-open`.
+pub fn drop_call_message(id: &str, paths: &[String]) -> String {
+    json!({"t": "call", "id": id, "name": DROP_IMPORT, "args": [paths]}).to_string()
+}
+
 /// The contract `call` line for the backend (no trailing newline).
 pub fn backend_call_line(call: &PageCall) -> String {
     json!({"t": "call", "id": call.id, "name": call.name, "args": call.args}).to_string()
@@ -360,6 +386,33 @@ mod tests {
         assert_eq!(pending, vec!["/x/b.txt".to_string()]);
         assert_eq!(take_dropped(&mut pending, &[]), vec!["/x/b.txt".to_string()]);
         assert_eq!(dropped_file_ref("C:\\d\\m.GLB"), json!({"kind": "mesh", "path": "C:\\d\\m.GLB", "name": "m.GLB"}));
+    }
+
+    #[test]
+    fn a_drop_becomes_the_import_call_under_its_own_id() {
+        assert_eq!(drop_message_id(r#"{"t":"drop","id":"js-21"}"#).as_deref(), Some("js-21"));
+        let wrapped = serde_json::to_string(r#"{"t":"drop","id":"js-22"}"#).unwrap();
+        assert_eq!(drop_message_id(&wrapped).as_deref(), Some("js-22"));
+        for other in [r#"{"t":"call","id":"js-1","name":"x"}"#, r#"{"t":"drop","id":"launcher-1"}"#, r#"{"t":"drop"}"#, "nope"] {
+            assert_eq!(drop_message_id(other), None, "{other}");
+        }
+        // The page's bridge ignores the drop message itself: only the launcher acts on it.
+        assert!(matches!(route_message(r#"{"t":"drop","id":"js-21"}"#), Err(ShimError::BadMessage(_))));
+
+        let paths = vec!["C:\\in\\a.png".to_string(), "/home/me/b.txt".to_string()];
+        let call = drop_call_message("js-21", &paths);
+        let r = route_message(&call).unwrap();
+        let Route::Backend { id, line } = r else { panic!("not backend") };
+        assert_eq!(id, "js-21");
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v, json!({"t": "call", "id": "js-21", "name": "file_drop_import", "args": [["C:\\in\\a.png", "/home/me/b.txt"]]}));
+    }
+
+    #[test]
+    fn the_shim_posts_drops_and_fires_the_page_events() {
+        assert!(SHIM_JS.contains("postMessageWithAdditionalObjects"));
+        assert!(SHIM_JS.contains("t: \"drop\""));
+        assert!(SHIM_JS.contains("ducky:project-files-imported") && SHIM_JS.contains("ducky:external-files-open"));
     }
 
     #[test]

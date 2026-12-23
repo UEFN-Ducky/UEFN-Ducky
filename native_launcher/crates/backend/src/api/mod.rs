@@ -119,7 +119,7 @@ fn area_methods() -> HashMap<&'static str, Method> {
 }
 
 fn own_methods() -> HashMap<&'static str, Method> {
-    use app_info::{fonts, picker};
+    use app_info::{file_drop, fonts, picker};
     macro_rules! table {
         ($($module:ident :: $name:ident => $reach:ident,)*) => {
             HashMap::from([$((stringify!($name), Method { run: |api, args| Box::pin($module::$name(api, args)), reach: Reach::$reach }),)*])
@@ -182,6 +182,8 @@ fn own_methods() -> HashMap<&'static str, Method> {
         update::cancel_update => Anyone,
         update::launch_uninstall => ThisPc,
         fonts::cache_font => Anyone,
+        // The launcher's drop: real paths from this PC's window copied into the project.
+        file_drop::file_drop_import => Window,
         // Python lets any caller queue it; the next picker answers with these files, so only this PC.
         picker::queue_file_pick => ThisPc,
         account::duckyos_get_status => Anyone,

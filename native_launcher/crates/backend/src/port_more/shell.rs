@@ -6,7 +6,7 @@
 //! tests (`/__rs/os/opened`), so parity compares what would have opened.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use serde_json::{json, Value};
 
@@ -165,16 +165,14 @@ pub(super) async fn get_project_info(api: Arc<Api>, _args: Fields) -> Out {
     .map_err(|e| e.to_string())
 }
 
-/// The folder an OS file drag is over in the sidebar ("" = none).
-static DROP_TARGET: Mutex<String> = Mutex::new(String::new());
-
-pub(super) async fn set_import_drop_target(_api: Arc<Api>, args: Fields) -> Out {
-    *DROP_TARGET.lock().unwrap_or_else(PoisonError::into_inner) = text(&args, "dest_parent_relative").trim().to_string();
-    Ok(Value::Null)
+/// The folder an OS file drag is over in the sidebar ("" = none): the one target the
+/// launcher's drop reads back (`api::app_info::file_drop`).
+pub(super) async fn set_import_drop_target(api: Arc<Api>, args: Fields) -> Out {
+    crate::api::app_info::file_drop::set_import_drop_target(api, args).await
 }
 
-pub(super) async fn read_import_drop_target(_api: Arc<Api>, _args: Fields) -> Out {
-    Ok(json!(*DROP_TARGET.lock().unwrap_or_else(PoisonError::into_inner)))
+pub(super) async fn read_import_drop_target(api: Arc<Api>, args: Fields) -> Out {
+    crate::api::app_info::file_drop::read_import_drop_target(api, args).await
 }
 
 /// `starter_llm_onboard_pending`: a seeded install is done; a used one is grandfathered

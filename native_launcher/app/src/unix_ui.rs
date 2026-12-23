@@ -48,7 +48,7 @@ enum UserEvent {
     Started(Result<Hello, StartError>),
     /// A later line or end from the backend.
     Step(Step),
-    /// Files dropped on the window, for `consume_dropped_file_paths`.
+    /// Files dropped on the window: for the page's drop and `consume_dropped_file_paths`.
     Dropped(Vec<PathBuf>),
 }
 
@@ -221,6 +221,8 @@ struct App {
     proxy: EventLoopProxy<UserEvent>,
     /// Dropped file paths no panel has taken yet.
     dropped: Vec<String>,
+    /// The last native drop's paths, until the page's own drop (`shim.js`) takes them.
+    drop_paths: Option<Vec<String>>,
     /// Set when the loop should end: the exit code.
     end: Option<u8>,
     /// Why the start failed, for the error dialog.
@@ -415,6 +417,7 @@ impl App {
     fn on_user(&mut self, e: UserEvent, target: &EventLoopWindowTarget<UserEvent>) {
         match e {
             UserEvent::Page(wid, text) => {
+                let text = page_text(text, &mut self.drop_paths);
                 let actions = self.bridge.on_page_message_from(wid.as_deref(), &text);
                 self.run_actions(actions);
             }
@@ -444,11 +447,25 @@ impl App {
             UserEvent::Step(Step::Exited) => self.end = Some(exit::OK),
             UserEvent::Step(Step::Fatal(e)) => self.end = Some(start::contract_code(e.code)),
             UserEvent::Step(_) => {}
-            UserEvent::Dropped(paths) => {
-                // ponytail: kept until a panel asks; a drop no panel claims stays until the next.
-                self.dropped = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-            }
+            UserEvent::Dropped(paths) => self.on_native_drop(paths),
         }
+    }
+
+    /// The window's own drop comes before the page's DOM drop: its paths wait for that.
+    /// ponytail: kept for panels until one asks; a drop no panel claims stays until the next.
+    fn on_native_drop(&mut self, paths: Vec<PathBuf>) {
+        self.dropped = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        self.drop_paths = Some(self.dropped.clone());
+    }
+}
+
+/// A page message as the bridge takes it: `shim.js`'s drop becomes the `file_drop_import`
+/// call with the native drop's paths, used up (none: a drop the window never saw, which
+/// then does nothing), as `windows.rs` `hook_drops` does.
+fn page_text(text: String, drop_paths: &mut Option<Vec<String>>) -> String {
+    match shim::drop_message_id(&text) {
+        Some(id) => shim::drop_call_message(&id, &drop_paths.take().unwrap_or_default()),
+        None => text,
     }
 }
 
@@ -482,7 +499,8 @@ fn build_webview(window: &Window, url: &str, wid: Option<String>, proxy: EventLo
         .with_ipc_handler(move |req: wry::http::Request<String>| {
             let _ = proxy.send_event(UserEvent::Page(wid.clone(), req.into_body()));
         })
-        // false: the page still gets its DOM drop; the paths wait for `consume_dropped_file_paths`.
+        // false: the page still gets its DOM drop; the paths wait for it (`page_text`) and
+        // for `consume_dropped_file_paths`.
         .with_drag_drop_handler(move |e| {
             if let wry::DragDropEvent::Drop { paths, .. } = e {
                 let _ = drops.send_event(UserEvent::Dropped(paths));
@@ -566,6 +584,7 @@ fn run_window(args: &[OsString]) -> Result<u8, String> {
         extras: HashMap::new(),
         proxy: event_loop.create_proxy(),
         dropped: Vec::new(),
+        drop_paths: None,
         end: None,
         failed: None,
     };
@@ -601,6 +620,20 @@ mod tests {
     fn pop_out_bounds_follow_focus_windows_py() {
         assert_eq!(extra_bounds(&json!({"w": 800, "h": 600, "x": 10, "y": 20})), ((800.0, 600.0), Some((10.0, 20.0))));
         assert_eq!(extra_bounds(&json!({"x": null, "y": 5})), ((720.0, 520.0), None));
+    }
+
+    #[test]
+    fn the_pages_drop_takes_the_native_drops_paths_once() {
+        let mut pending = Some(vec!["/home/me/a.png".to_string()]);
+        let call: Value = serde_json::from_str(&page_text(r#"{"t":"drop","id":"js-4"}"#.into(), &mut pending)).unwrap();
+        assert_eq!(call, json!({"t": "call", "id": "js-4", "name": "file_drop_import", "args": [["/home/me/a.png"]]}));
+        assert_eq!(pending, None);
+        // A second drop the window never saw: no paths, so it does nothing.
+        let call: Value = serde_json::from_str(&page_text(r#"{"t":"drop","id":"js-5"}"#.into(), &mut pending)).unwrap();
+        assert_eq!(call["args"], json!([[]]));
+        // Any other message passes as it came.
+        let other = r#"{"t":"call","id":"js-6","name":"get_version","args":[]}"#.to_string();
+        assert_eq!(page_text(other.clone(), &mut pending), other);
     }
 
     #[test]
