@@ -60,6 +60,36 @@ pub fn dedupe_exact_blocks(text: &str, min_chars: usize) -> String {
     kept.iter().map(|b| b.as_str()).collect::<Vec<_>>().join("\n\n")
 }
 
+/// Settings' `prompt_dedupe_exact_blocks`: a turn sends each long block of a message once.
+pub fn dedupe_on(fields: &Map<String, Value>) -> bool {
+    fields.get("prompt_dedupe_exact_blocks").is_some_and(truthy)
+}
+
+/// What a turn sends with the setting on (the send in `routing.py`): the person's messages in
+/// `history` with each exact block of [`DEFAULT_MIN_CHARS`] or more once. Only the copy the
+/// model gets: the saved rows keep what the person wrote.
+pub fn dedupe_history(history: Vec<Value>) -> Vec<Value> {
+    let once = |text: &str| dedupe_exact_blocks(text, DEFAULT_MIN_CHARS);
+    history
+        .into_iter()
+        .map(|mut row| {
+            if row["role"] != "user" {
+                return row;
+            }
+            if let Some(text) = row["content"].as_str().map(once) {
+                row["content"] = json!(text);
+            } else if let Some(parts) = row.get_mut("content").and_then(Value::as_array_mut) {
+                for part in parts.iter_mut().filter(|p| p["type"] == "text") {
+                    if let Some(text) = part["text"].as_str().map(once) {
+                        part["text"] = json!(text);
+                    }
+                }
+            }
+            row
+        })
+        .collect()
+}
+
 /// `provider_wants_local_slim`: Ollama, and gateways whose registration asks for
 /// `slim_prompt=True` or has `cache_mode` "local".
 pub fn provider_wants_local_slim(provider: &str, registration: Option<&Value>) -> bool {
@@ -151,6 +181,25 @@ mod tests {
         let fenced = format!("```\n{}\n```", "x".repeat(80));
         assert_eq!(dedupe_exact_blocks(&format!("{fenced}\n\n{fenced}"), 80), fenced);
         assert_eq!(dedupe_exact_blocks(&format!("{big}\r\n\r\n{big}"), 80), big);
+    }
+
+    #[test]
+    fn the_setting_dedupes_only_the_persons_messages() {
+        assert!(dedupe_on(&Map::from_iter([("prompt_dedupe_exact_blocks".to_string(), json!(true))])));
+        assert!(!dedupe_on(&Map::from_iter([("prompt_dedupe_exact_blocks".to_string(), json!(false))])));
+        assert!(!dedupe_on(&Map::new()));
+        let big = "B".repeat(90);
+        let twice = format!("{big}\n\n{big}");
+        let rows = vec![
+            json!({"role": "user", "content": twice}),
+            json!({"role": "user", "content": [{"type": "text", "text": twice}, {"type": "image", "text": twice}]}),
+            json!({"role": "assistant", "content": twice}),
+        ];
+        let out = dedupe_history(rows);
+        assert_eq!(out[0]["content"], json!(big));
+        assert_eq!(out[1]["content"][0]["text"], json!(big));
+        assert_eq!(out[1]["content"][1]["text"], json!(twice), "only text parts");
+        assert_eq!(out[2]["content"], json!(twice), "the model's own replies are sent as they are");
     }
 
     #[test]

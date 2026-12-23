@@ -418,6 +418,14 @@ async fn turn_body(
     let full = history;
     let history = super::meter::compacted(&full, &summary, through, conv_id);
     let history = with_model_attachments(conv_id, history, &fields).await;
+    // Settings' "dedupe exact blocks": a long block pasted twice is sent once, on this turn and
+    // every later one. The saved rows (above) keep what the person wrote.
+    let (user_text, user_content, history) = if super::extras::dedupe_on(&fields) {
+        let once = |text: &str| super::extras::dedupe_exact_blocks(text, super::extras::DEFAULT_MIN_CHARS);
+        (once(&user_text), once(&user_content), super::extras::dedupe_history(history))
+    } else {
+        (user_text, user_content, history)
+    };
 
     let system = system_prompt(api, &conv, conv_id, mode, &fields, tools, tool_defs).await;
     let cfg = TurnConfig { provider: text_of(&conv["provider"]), model: text_of(&conv["model"]), fmt: None };
@@ -572,7 +580,8 @@ async fn turn_body(
         tokio::join!(turn, save);
         let Some((summary, through)) = retry_with else { break };
         shortened = true;
-        input.history = with_model_attachments(conv_id, super::meter::compacted(&full, &summary, through, conv_id), &fields).await;
+        let history = with_model_attachments(conv_id, super::meter::compacted(&full, &summary, through, conv_id), &fields).await;
+        input.history = if super::extras::dedupe_on(&fields) { super::extras::dedupe_history(history) } else { history };
     }
     evidence::reset(&scope);
     Ok(())
@@ -1075,6 +1084,50 @@ mod tests {
         assert!(last(conv(&api, "c-resume").await).ends_with("after 1 tool call; no files written. Resuming in 60 s."));
         pushes_of(&api, "c-resume", steps(), &tools, false).await;
         assert!(last(conv(&api, "c-resume").await).ends_with("Press Resume to continue."), "once per chat per 10 min");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A model that keeps what each step sends, then answers as `ScriptedModel`.
+    struct Recorder(super::super::ScriptedModel, std::sync::Mutex<Vec<String>>);
+    impl Model for Recorder {
+        fn stream(&self, request: StepRequest, cancel: Cancel) -> mpsc::Receiver<StreamEvent> {
+            self.1.lock().unwrap().push(serde_json::to_string(&request.messages).unwrap_or_default());
+            self.0.stream(request, cancel)
+        }
+    }
+
+    /// What the model got for one turn of `text` on chat `id`, with `dedupe` set in Settings.
+    async fn sent_with_dedupe(id: &str, dedupe: bool, text: &str, earlier: Vec<Value>) -> (String, Value, std::path::PathBuf) {
+        let (api, dir) = chat_api(id).await;
+        let fields = Map::from_iter([("prompt_dedupe_exact_blocks".to_string(), json!(dedupe)), ("memory_auto_compress".to_string(), json!(false))]);
+        api.repos.settings().await.unwrap().save_fields(fields, Map::new(), None).await.unwrap();
+        let doc = json!({"id": id, "title": "t", "provider": "fake", "model": "m", "updated": 1.0});
+        super::super::chat_tools::save_doc(&api, doc.as_object().cloned().unwrap(), Some(earlier), false).await.unwrap();
+        let model = Recorder(super::super::ScriptedModel::from_json(&json!([[{"kind": "done", "text": "ok"}]])), std::sync::Mutex::new(Vec::new()));
+        let (_stop, cancel) = Cancel::new();
+        run_chat_turn(&api, id, &format!("run-{id}"), "agent", text, &model, &NoTools, &[], cancel, &|_: &AgentEvent, _: Option<&Value>| {}).await.unwrap();
+        let sent = model.1.into_inner().unwrap().join("\n");
+        (sent, conv(&api, id).await, dir)
+    }
+
+    #[tokio::test]
+    async fn the_dedupe_setting_sends_a_block_pasted_twice_once() {
+        let big = "P".repeat(120);
+        let twice = format!("{big}\n\n{big}");
+        let earlier = || vec![json!({"role": "user", "content": twice}), json!({"role": "assistant", "content": "seen"})];
+        // On: the new message and the earlier one each carry the block once.
+        let (sent, doc, dir) = sent_with_dedupe("c-dedupe-on", true, &twice, earlier()).await;
+        assert!(!sent.is_empty(), "the model was called");
+        assert_eq!(sent.matches(big.as_str()).count(), 2, "{sent}");
+        // The saved chat keeps what the person wrote.
+        let rows = doc["messages"].as_array().unwrap();
+        assert_eq!(rows[0]["content"], json!(twice));
+        let new_row = rows.iter().rev().find(|m| m["role"] == "user").unwrap();
+        assert_eq!((new_row["content"].clone(), new_row["text"].clone()), (json!(twice), json!(twice)));
+        let _ = std::fs::remove_dir_all(dir);
+        // Off: both go out as written, twice each.
+        let (sent, _, dir) = sent_with_dedupe("c-dedupe-off", false, &twice, earlier()).await;
+        assert_eq!(sent.matches(big.as_str()).count(), 4, "{sent}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
