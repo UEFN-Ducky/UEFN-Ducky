@@ -16,6 +16,16 @@ use crate::mcp::nested::epic_call_limit;
 
 /// Any other call still running this long is recorded, and keeps running.
 pub const STUCK_REPORT_S: f64 = 120.0;
+/// Tools whose healthy run takes longer than [`STUCK_REPORT_S`]: they count as stuck only past
+/// this. Only the count changes; each call keeps its own limit. Dec 22 2026: 9 Verse builds
+/// (up to 165 s) and a UEFN restart (180 s) were counted as hangs.
+/// ponytail: `ducky_publish_private_version` and `sandbox_clear` join once a normal run is timed.
+pub const NORMAL_TIME_S: &[(&str, f64)] = &[
+    ("workspace_compile_verse", 240.0),
+    ("workspace_push_verse_changes", 240.0),
+    ("ducky_restart_uefn", 300.0),
+    ("ducky_launch_uefn", 300.0),
+];
 /// An Epic UEFN call answers at its own deadline: its first check waits that long plus this.
 pub const EPIC_GRACE_S: f64 = 15.0;
 const KEEP_DAYS_S: f64 = 30.0 * 86400.0;
@@ -31,7 +41,8 @@ pub fn first_check(inner: &str, limit: Option<f64>, arguments: &Value) -> f64 {
         let args = if args.is_object() { args.clone() } else { json!({}) };
         return epic_call_limit(crate::bridge::gateway::epic_tool_heavy(tool, &args)) + EPIC_GRACE_S;
     }
-    limit.map_or(STUCK_REPORT_S, |limit| limit.min(STUCK_REPORT_S))
+    let normal = NORMAL_TIME_S.iter().find(|(tool, _)| *tool == inner).map_or(STUCK_REPORT_S, |(_, seconds)| *seconds);
+    limit.map_or(normal, |limit| limit.min(normal))
 }
 
 fn field(identity: &Value, key: &str) -> String {
@@ -101,6 +112,25 @@ mod tests {
         assert_eq!(first_check("x", Some(900.0), &json!({})), STUCK_REPORT_S);
         let epic = first_check("unreal__call_tool", None, &json!({"name": "unreal__call_tool", "arguments": {}}));
         assert!(epic >= crate::mcp::nested::EPIC_CALL_LIMIT_S + EPIC_GRACE_S);
+    }
+
+    #[test]
+    fn a_slow_tool_counts_as_stuck_only_after_its_normal_time() {
+        for build in ["workspace_compile_verse", "workspace_push_verse_changes"] {
+            assert_eq!(first_check(build, Some(240.0), &json!({})), 240.0);
+            assert_eq!(first_check(build, None, &json!({})), 240.0);
+        }
+        for start in ["ducky_restart_uefn", "ducky_launch_uefn"] {
+            assert_eq!(first_check(start, None, &json!({})), 300.0);
+            assert_eq!(first_check(start, Some(900.0), &json!({})), 300.0);
+        }
+        // No call gets a new limit: a shorter one of its own still ends it there.
+        assert_eq!(first_check("ducky_restart_uefn", Some(200.0), &json!({})), 200.0);
+        // Every other tool keeps the two-minute check.
+        for other in ["ducky_publish_private_version", "sandbox_clear", "run_workflow", "x"] {
+            assert_eq!(first_check(other, None, &json!({})), STUCK_REPORT_S);
+            assert_eq!(first_check(other, Some(900.0), &json!({})), STUCK_REPORT_S);
+        }
     }
 
     #[test]
