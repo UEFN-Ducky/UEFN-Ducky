@@ -186,6 +186,38 @@ async fn configured_headers(server: &str) -> Vec<(String, String)> {
 pub struct NestedPool {
     http: reqwest::Client,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+    /// Per chat, the last Epic call that failed ([`Repeat`]).
+    repeats: Mutex<HashMap<String, Repeat>>,
+}
+
+/// The last Epic call a chat saw fail: what it asked, what Epic said, how many times in a row.
+/// Dec 22 2026: 346 Epic calls failed, most of them the same call sent again within a second.
+#[derive(Default)]
+struct Repeat {
+    call: String,
+    error: String,
+    times: u32,
+}
+
+/// From this many identical failures in a row, Epic's answer gets [`repeat_line`].
+pub const REPEAT_WARN_AT: u32 = 3;
+
+fn repeat_line(times: u32) -> String {
+    format!("This exact call has failed {times} times. Change the arguments, or look for a popup with uefn_popups.")
+}
+
+tokio::task_local! {
+    /// The chat whose tool call this is, for [`Repeat`]: unset, every caller shares one record.
+    static CHAT: String;
+}
+
+/// `fut` runs as `conv_id`'s call: its Epic failures are counted for that chat alone.
+pub async fn as_chat<F: std::future::Future>(conv_id: String, fut: F) -> F::Output {
+    CHAT.scope(conv_id, fut).await
+}
+
+fn current_chat() -> String {
+    CHAT.try_with(String::clone).unwrap_or_default()
 }
 
 static POOL: LazyLock<NestedPool> = LazyLock::new(NestedPool::new);
@@ -206,7 +238,34 @@ enum Failure {
 impl NestedPool {
     pub fn new() -> NestedPool {
         let http = reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs_f64(HTTP_CONNECT_TIMEOUT_S)).build().unwrap_or_default();
-        NestedPool { http, sessions: Mutex::default() }
+        NestedPool { http, sessions: Mutex::default(), repeats: Mutex::default() }
+    }
+
+    /// One more failure of `call` with `error` in `chat`: how many times in a row it failed
+    /// that way. Another call or another error starts over at 1.
+    fn failed_again(&self, chat: &str, call: &str, error: &str) -> u32 {
+        let mut all = self.repeats.lock().unwrap_or_else(|e| e.into_inner());
+        let row = all.entry(chat.to_string()).or_default();
+        if row.call == call && row.error == error {
+            row.times += 1;
+        } else {
+            *row = Repeat { call: call.to_string(), error: error.to_string(), times: 1 };
+        }
+        row.times
+    }
+
+    /// An Epic call in `chat` answered: its failure record is gone.
+    fn answered(&self, chat: &str) {
+        self.repeats.lock().unwrap_or_else(|e| e.into_inner()).remove(chat);
+    }
+
+    /// `said`, plus [`repeat_line`] when this is the same failure a third time or more. The call
+    /// already went to Epic: only its answer gets the line.
+    fn noted(&self, chat: &str, call: &str, error: &str, said: String) -> String {
+        match self.failed_again(chat, call, error) {
+            times if times >= REPEAT_WARN_AT => format!("{said}\n{}", repeat_line(times)),
+            _ => said,
+        }
     }
 
     /// One JSON-RPC request (or a notification when `id` is null) and its answer.
@@ -330,6 +389,8 @@ impl NestedPool {
     /// `uefn`: the server is Epic's MCP in UEFN (not Unreal Editor). `deadline`: a test's own limit.
     pub async fn call_tool(&self, server: &str, url: &str, tool: &str, arguments: &Value, uefn: bool, deadline: Option<f64>) -> Result<String, String> {
         let epic = server == EPIC_MCP_SERVER_ID;
+        // What the agent asked, as it asked it: the same text again is the same call.
+        let (chat, asked_call) = (current_chat(), format!("{tool} {arguments}"));
         let session = self.session(server, url).await.map_err(|detail| {
             format!(
                 "Nested MCP '{server}' session unavailable for tool '{tool}': {detail}. The server may answer TCP but have a \
@@ -442,15 +503,21 @@ impl NestedPool {
                 if epic && epic_not_found(&text) {
                     let trimmed: String = text.trim().chars().take(4000).collect();
                     let close = if live_call { super::epic_catalog::resolve(self.live_epic_catalog(&session).await.as_ref(), &arguments).1 } else { vec![] };
-                    return Err(if close.is_empty() { format!("Epic MCP: {trimmed}") } else { format!("Epic MCP: {trimmed}\nHint: Closest live tools: {}.", close.join(", ")) });
+                    let said = if close.is_empty() { format!("Epic MCP: {trimmed}") } else { format!("Epic MCP: {trimmed}\nHint: Closest live tools: {}.", close.join(", ")) };
+                    return Err(self.noted(&chat, &asked_call, &trimmed, said));
                 }
                 if result["isError"] == true {
                     let trimmed: String = text.trim().chars().take(4000).collect();
                     let said = format!("{server} {tool} failed: {trimmed}");
+                    if !epic {
+                        return Err(said);
+                    }
+                    let said = self.noted(&chat, &asked_call, &trimmed, said);
                     // Epic's reason as a `fail` word, so the failed-call count can tell them apart.
-                    return Err(if epic { py_dumps(&[("ok", json!(false)), ("fail", json!(epic_fail_word(&trimmed))), ("error", json!(said))]) } else { said });
+                    return Err(py_dumps(&[("ok", json!(false)), ("fail", json!(epic_fail_word(&trimmed))), ("error", json!(said))]));
                 }
                 if epic {
+                    self.answered(&chat);
                     // How big a discovery answer was, and answers that read as success but aren't.
                     uefn_events::answer(tool, &text).into_iter().for_each(uefn_events::send);
                 }
@@ -551,6 +618,77 @@ mod tests {
         let bytes = tokio::fs::read(&saved[0].0).await.unwrap();
         assert_eq!(bytes, b"\x89PNG\r\n\x1a\n");
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A fake Epic MCP that fails every `tools/call` the same way, and counts them.
+    async fn failing_epic() -> (NestedPool, String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let seen = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&seen);
+        let app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let counter = Arc::clone(&counter);
+                async move {
+                    if body["method"] == "tools/call" {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                    axum::Json(json!({"jsonrpc": "2.0", "id": body["id"], "result": {"content": [{"type": "text", "text": "Failed to spawn the actor"}], "isError": true}}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let pool = NestedPool::new();
+        // The session is already open: no initialize, no configured headers read.
+        let session = Session { url: url.clone(), headers: Vec::new(), id: Mutex::new(None), catalog: Mutex::new(None) };
+        pool.sessions.lock().unwrap().insert(EPIC_MCP_SERVER_ID.to_string(), Arc::new(session));
+        (pool, url, seen)
+    }
+
+    #[tokio::test]
+    async fn the_third_same_epic_failure_says_so_and_every_call_still_reaches_epic() {
+        use std::sync::atomic::Ordering;
+        let (pool, url, seen) = failing_epic().await;
+        let pool = &pool;
+        let call = move |args: Value, chat: &'static str| {
+            let url = url.clone();
+            async move { as_chat(chat.to_string(), pool.call_tool(EPIC_MCP_SERVER_ID, &url, "call_tool", &args, false, None)).await.unwrap_err() }
+        };
+        let spawn = json!({"toolset_name": "Actors", "tool_name": "Spawn", "arguments": {"x": 1}});
+        let mut answers = Vec::new();
+        for _ in 0..5 {
+            answers.push(call(spawn.clone(), "chat-a").await);
+        }
+        assert_eq!(seen.load(Ordering::SeqCst), 5, "Epic sees every call");
+        for (n, answer) in answers.iter().enumerate() {
+            assert_eq!(answer.contains("This exact call has failed"), n >= 2, "answer {}: {answer}", n + 1);
+            assert_eq!(super::super::gates::fail_of(answer), "editor_error", "the answer stays Epic's JSON");
+        }
+        assert!(answers[2].contains("failed 3 times. Change the arguments, or look for a popup with uefn_popups."));
+        assert!(answers[4].contains("failed 5 times"));
+        // Another chat has its own count.
+        assert!(!call(spawn.clone(), "chat-b").await.contains("This exact call"));
+        // Changed arguments start over.
+        let moved = json!({"toolset_name": "Actors", "tool_name": "Spawn", "arguments": {"x": 2}});
+        assert!(!call(moved.clone(), "chat-a").await.contains("This exact call"));
+        assert!(!call(moved, "chat-a").await.contains("This exact call"));
+        assert!(!call(spawn, "chat-a").await.contains("This exact call"), "the old call starts over too");
+        assert_eq!(seen.load(Ordering::SeqCst), 9);
+    }
+
+    #[test]
+    fn a_success_or_another_error_clears_the_repeat_count() {
+        let pool = NestedPool::new();
+        let said = |pool: &NestedPool| pool.noted("c", "call_tool {}", "boom", "failed: boom".into());
+        assert_eq!(said(&pool), "failed: boom");
+        assert_eq!(said(&pool), "failed: boom");
+        assert_eq!(said(&pool), format!("failed: boom\n{}", repeat_line(3)));
+        pool.answered("c");
+        assert_eq!(said(&pool), "failed: boom", "a success forgets it");
+        assert_eq!(pool.failed_again("c", "call_tool {}", "boom"), 2);
+        assert_eq!(pool.failed_again("c", "call_tool {}", "other"), 1, "another error starts over");
     }
 
     #[test]
