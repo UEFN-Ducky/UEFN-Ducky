@@ -24,7 +24,7 @@ use super::fetch::{Fail, Plan};
 use super::stage::{prune, stage, Job};
 use super::swap::{self, idle_reasons, next_check, settle_after, work_reasons, Busy, CHECK_AFTER_START_S, IDLE_TICK_S};
 use super::versions::{is_ready, Versions, APP_EXE};
-use super::{allowed, check, set, update_base, STATE};
+use super::{allowed, check, download_word, refused, set, stopped, update_base, wait_word, STATE};
 use crate::agent::turn::state::RUNS;
 use crate::api::site::app_version;
 use crate::api::Api;
@@ -250,6 +250,10 @@ async fn relaunch(api: &Arc<Api>, seam: &dyn Seam, exe: &Path, version: Option<&
     let webview = std::env::var(WEBVIEW_ARGS_ENV).ok();
     let start = launch(exe, &versions, version.map(|_| app_version()), hidden, std::process::id(), webview.as_deref(), &launcher);
     if !seam.start(&start) {
+        if let Some(version) = version {
+            refused(false);
+            stopped(api, "update_switch.refused.start_failed", version).await;
+        }
         let api = Arc::clone(api);
         tokio::spawn(async move { continue_chats(&api, chats).await });
         return json!({"ok": false, "error": format!("{} could not be started.", version.unwrap_or(app_version()))});
@@ -265,15 +269,53 @@ async fn relaunch(api: &Arc<Api>, seam: &dyn Seam, exe: &Path, version: Option<&
     json!({"ok": true})
 }
 
+/// Why `switch_target` refused a version.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Refused {
+    /// Its folder isn't there or isn't complete.
+    NotReady,
+    /// It was rolled back from (its backend missed the hello) or failed to start too often.
+    MarkedBad,
+    /// It failed to start before; this refusal marks it bad.
+    FailedStarts,
+}
+
+impl Refused {
+    /// `update_switch.refused.<word>`.
+    pub fn word(self) -> &'static str {
+        match self {
+            Refused::NotReady => "not_ready",
+            Refused::MarkedBad => "marked_bad",
+            Refused::FailedStarts => "failed_starts",
+        }
+    }
+
+    /// The version can't be used again: the update row offers the web Setup.
+    pub fn bad(self) -> bool {
+        self != Refused::NotReady
+    }
+
+    /// What the update row says.
+    pub fn message(self, version: &str) -> String {
+        match self {
+            Refused::NotReady | Refused::MarkedBad => format!("{version} isn't ready."),
+            Refused::FailedStarts => format!("{version} didn't start before."),
+        }
+    }
+}
+
 /// `switch`'s checks: `version`'s folder when it is ready, not bad, and has not failed
 /// to start too often (that start is counted). Blocking.
-pub fn switch_target(versions: &Versions, version: &str) -> Result<PathBuf, String> {
+pub fn switch_target(versions: &Versions, version: &str) -> Result<PathBuf, Refused> {
     let folder = versions.version_dir(version);
-    if !is_ready(&folder) || versions.is_bad(version) {
-        return Err(format!("{version} isn't ready."));
+    if versions.is_bad(version) {
+        return Err(Refused::MarkedBad);
+    }
+    if !is_ready(&folder) {
+        return Err(Refused::NotReady);
     }
     if !versions.record_start(version) {
-        return Err(format!("{version} didn't start before."));
+        return Err(Refused::FailedStarts);
     }
     Ok(folder.join(APP_EXE))
 }
@@ -282,13 +324,16 @@ pub fn switch_target(versions: &Versions, version: &str) -> Result<PathBuf, Stri
 pub async fn switch(api: &Arc<Api>, seam: &dyn Seam, version: &str) -> Value {
     let (versions, wanted) = (versions(api), version.to_string());
     #[allow(clippy::disallowed_methods)] // inside spawn_blocking
-    let target = tokio::task::spawn_blocking(move || switch_target(&versions, &wanted)).await.unwrap_or_else(|error| Err(error.to_string()));
+    let target = tokio::task::spawn_blocking(move || switch_target(&versions, &wanted)).await.unwrap_or(Err(Refused::NotReady));
     match target {
         Ok(exe) => relaunch(api, seam, &exe, Some(version)).await,
-        Err(error) => {
-            if error.ends_with("didn't start before.") {
+        Err(why) => {
+            let error = why.message(version);
+            if why == Refused::FailedStarts {
                 set("failed", None, error.trim_end_matches('.').to_string());
             }
+            refused(why.bad());
+            stopped(api, &format!("update_switch.refused.{}", why.word()), version).await;
             json!({"ok": false, "error": error})
         }
     }
@@ -314,9 +359,12 @@ pub async fn apply_now(api: &Arc<Api>, seam: &dyn Seam) -> Value {
     };
     let windows = swap::fresh(now());
     let reasons = work_reasons(&busy(api, &windows).await.0, &windows);
+    if let (Some(first), "ready", false) = (reasons.first(), phase, version.is_empty()) {
+        stopped(api, &format!("update_switch.postponed.{}", wait_word(first)), &version).await;
+    }
     match apply_gate(phase, &version, reasons) {
         Ok(version) => switch(api, seam, &version).await,
-        Err(refused) => refused,
+        Err(gate) => gate,
     }
 }
 
@@ -333,6 +381,8 @@ pub async fn check_and_stage(api: &Arc<Api>) -> bool {
     let version = pystr(&update["version"]).trim().to_string();
     // A version rolled back from (its backend missed the hello) is never fetched again.
     if versions.is_bad(&version) {
+        refused(true);
+        stopped(api, "update_switch.refused.marked_bad", &version).await;
         return false;
     }
     set("downloading", Some(version.clone()), String::new());
@@ -354,6 +404,7 @@ pub async fn check_and_stage(api: &Arc<Api>) -> bool {
         }
         Err(error) => {
             eprintln!("update {version} did not download: {error}");
+            stopped(api, &format!("update_download.{}", download_word(&error)), &version).await;
             // A try that moved the download forward resumes in a few minutes: only tries
             // that got nothing count toward bringing back Setup.
             super::failed(Some(error));
@@ -417,8 +468,13 @@ async fn run(api: Arc<Api>) {
             let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
             (state.phase, state.version.clone())
         };
-        if phase == "ready" && !version.is_empty() && waiting_for(&api).await.is_empty() {
-            switch(&api, &Real, &version).await;
+        if phase == "ready" && !version.is_empty() {
+            match waiting_for(&api).await.first() {
+                None => {
+                    switch(&api, &Real, &version).await;
+                }
+                Some(first) => stopped(&api, &format!("update_switch.postponed.{}", wait_word(first)), &version).await,
+            }
         }
         let before = Instant::now();
         if !rest(IDLE_TICK_S).await {
@@ -479,13 +535,24 @@ mod tests {
     #[test]
     fn a_version_not_ready_bad_or_that_failed_to_start_is_refused() {
         let versions = temp("switch");
-        assert_eq!(switch_target(&versions, "2.0.0").unwrap_err(), "2.0.0 isn't ready.");
+        assert_eq!(switch_target(&versions, "2.0.0").unwrap_err(), Refused::NotReady);
         ready(&versions.next(), "2.0.0");
         assert_eq!(switch_target(&versions, "2.0.0").unwrap(), versions.next().join(APP_EXE));
         assert!(switch_target(&versions, "2.0.0").is_ok(), "a second start that never reached ready");
-        assert_eq!(switch_target(&versions, "2.0.0").unwrap_err(), "2.0.0 didn't start before.");
-        assert_eq!(switch_target(&versions, "2.0.0").unwrap_err(), "2.0.0 isn't ready.", "now it is bad");
+        assert_eq!(switch_target(&versions, "2.0.0").unwrap_err(), Refused::FailedStarts);
+        assert_eq!(switch_target(&versions, "2.0.0").unwrap_err(), Refused::MarkedBad, "now it is bad");
         let _ = std::fs::remove_dir_all(versions.root.parent().unwrap());
+    }
+
+    #[test]
+    fn a_refusal_says_the_same_words_and_names_its_why() {
+        assert_eq!(Refused::NotReady.message("2.0.0"), "2.0.0 isn't ready.");
+        assert_eq!(Refused::MarkedBad.message("2.0.0"), "2.0.0 isn't ready.");
+        assert_eq!(Refused::FailedStarts.message("2.0.0"), "2.0.0 didn't start before.");
+        let words: Vec<&str> = [Refused::NotReady, Refused::MarkedBad, Refused::FailedStarts].iter().map(|why| why.word()).collect();
+        assert_eq!(words, ["not_ready", "marked_bad", "failed_starts"]);
+        // Only a version that can't be used again offers the web Setup at once.
+        assert!(!Refused::NotReady.bad() && Refused::MarkedBad.bad() && Refused::FailedStarts.bad());
     }
 
     #[test]

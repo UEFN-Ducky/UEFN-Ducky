@@ -50,6 +50,8 @@ const NOT_RUNNING_AFTER: Duration = Duration::from_secs(5 * 60);
 const UPDATED_NOTE: Duration = Duration::from_secs(10 * 60);
 const SWITCHED_FROM: &str = "UEFN_DUCKY_SWITCHED_FROM";
 const META_RECOVERED: &str = "usage.update_check_recovered";
+/// Failed tries in a row (a download or a switch) before the update row offers the web Setup.
+pub const OFFER_SETUP_AFTER: u32 = 3;
 
 /// The update row: `off` until the updater starts or a check ran here, then `checking`,
 /// `idle`, `downloading`, `ready`, `failed` and `switching`.
@@ -61,9 +63,16 @@ struct State {
     total: u64,
     /// Downloads in a row that got nothing.
     failures: u32,
+    /// Tries in a row that ended without an update: a failed download or a refused switch.
+    tries: u32,
+    /// The version it tried to switch to is marked bad.
+    bad: bool,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { phase: "off", version: String::new(), error: String::new(), done: 0, total: 0, failures: 0 });
+static STATE: Mutex<State> = Mutex::new(State { phase: "off", version: String::new(), error: String::new(), done: 0, total: 0, failures: 0, tries: 0, bad: false });
+/// The update stops already counted this run, as `code@version`: a switch that waits is
+/// asked again every few seconds.
+static STOPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// When this backend started (`serve` reads it first).
 pub static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
 /// This session's first `update.check` was counted.
@@ -89,23 +98,110 @@ fn progress(done: u64, total: u64) {
     (state.done, state.total) = (done, total);
 }
 
-/// A download ended: `None` it worked, else why it stopped. A try that moved the download
-/// forward does not count toward bringing back Setup.
-fn failed(error: Option<String>) {
-    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    match error {
-        None => state.failures = 0,
-        Some(error) => {
+/// How one try at updating ended.
+enum Ended {
+    /// The new version is downloaded and ready.
+    Staged,
+    /// The download stopped, with why.
+    DownloadFailed(String),
+    /// The switch was refused; `bad` when its version is marked bad.
+    Refused { bad: bool },
+}
+
+/// `ended` on the update row: a try that moved the download forward does not count toward
+/// bringing back Setup, every try that ended without an update counts toward the web Setup
+/// offer, and one that worked clears both.
+fn record(state: &mut State, ended: Ended) {
+    match ended {
+        Ended::Staged => (state.failures, state.tries, state.bad) = (0, 0, false),
+        Ended::DownloadFailed(error) => {
             state.failures += u32::from(state.done == 0);
+            state.tries += 1;
             state.phase = "failed";
             state.error = error;
         }
+        Ended::Refused { bad } => {
+            state.tries += 1;
+            state.bad |= bad;
+        }
+    }
+}
+
+/// A download ended: `None` it worked, else why it stopped.
+fn failed(error: Option<String>) {
+    let ended = error.map_or(Ended::Staged, Ended::DownloadFailed);
+    record(&mut STATE.lock().unwrap_or_else(|e| e.into_inner()), ended);
+}
+
+/// A switch was refused: one more failed try (`bad`: its version is marked bad).
+fn refused(bad: bool) {
+    record(&mut STATE.lock().unwrap_or_else(|e| e.into_inner()), Ended::Refused { bad });
+}
+
+/// `update_download.<why>`: what a download's error reads as. The disk ran full, the
+/// update didn't check out (its signature, hashes or file list), or anything else.
+pub fn download_word(error: &str) -> &'static str {
+    const FULL: [&str; 6] = ["not enough space", "no space left", "disk full", "disk is full", "(os error 112)", "(os error 28)"];
+    const CHECK: [&str; 6] = ["signature", "did not match its hash", "is not signed by", "file list", "unknown packing", "the update has no "];
+    let lower = error.to_lowercase();
+    match () {
+        _ if FULL.iter().any(|word| lower.contains(word)) => "disk_full",
+        _ if CHECK.iter().any(|word| lower.contains(word)) => "check_failed",
+        _ => "failed",
+    }
+}
+
+/// `update_switch.postponed.<why>`: the first of `idle_reasons`' reasons as one word.
+pub fn wait_word(reason: &str) -> &'static str {
+    let reason = reason.to_lowercase();
+    let has = |word: &str| reason.contains(word);
+    match () {
+        _ if has("team chat") => "team_chat",
+        _ if has("starting soon") || has("scheduled") => "scheduled",
+        _ if has("workflow") => "workflow",
+        _ if has("terminal") => "terminal",
+        _ if has("unsaved") => "unsaved",
+        _ if has("chat") => "chat",
+        _ if has("phone or another pc") => "remote",
+        _ if has("not answering") => "window",
+        _ if has("using ducky") => "in_use",
+        _ => "other",
+    }
+}
+
+/// The `error.code` row of an update that stopped: `code` is `update_download.<why>`,
+/// `update_switch.postponed.<why>` or `update_switch.refused.<why>`, `version` the one
+/// this PC runs now.
+pub fn stop_row(code: &str) -> Fields {
+    let kind = if code.starts_with("update_switch.postponed.") { "busy" } else { "other" };
+    let row = json!({"code": code, "where": "other", "kind": kind, "version": app_version()});
+    row.as_object().cloned().unwrap_or_default()
+}
+
+/// True the first time this run that `code` stopped the update to `target`.
+fn first_stop(code: &str, target: &str) -> bool {
+    let key = format!("{code}@{target}");
+    let mut counted = STOPS.lock().unwrap_or_else(|e| e.into_inner());
+    if counted.contains(&key) {
+        return false;
+    }
+    counted.push(key);
+    true
+}
+
+/// Count where the update to `target` stopped: one row per ending and version a run.
+/// A finished update is counted at the next start (`update.installed`).
+pub async fn stopped(api: &Api, code: &str, target: &str) {
+    if first_stop(code, target) {
+        track(api, "error.code", &stop_row(code)).await;
     }
 }
 
 /// `update_swap.status`: a start that came from a switch says so for a while.
 fn shown(state: &State, switched_from: &str, up: Duration) -> Value {
-    let mut out = json!({"phase": state.phase, "version": state.version, "done": state.done, "total": state.total, "error": state.error, "failures": state.failures});
+    // `offer_setup`: updating keeps failing here, so the row offers the web Setup.
+    let offer = state.tries >= OFFER_SETUP_AFTER || state.bad;
+    let mut out = json!({"phase": state.phase, "version": state.version, "done": state.done, "total": state.total, "error": state.error, "failures": state.failures, "offer_setup": offer});
     if !switched_from.is_empty() && ["off", "idle", "checking"].contains(&state.phase) && up < UPDATED_NOTE {
         out["phase"] = "updated".into();
         out["version"] = app_version().into();
@@ -644,12 +740,58 @@ mod tests {
 
     #[test]
     fn a_start_from_a_switch_says_updated_for_ten_minutes() {
-        let state = |phase| State { phase, version: "9.9.9".to_string(), error: String::new(), done: 0, total: 0, failures: 0 };
-        let plain = json!({"phase": "idle", "version": "9.9.9", "done": 0, "total": 0, "error": "", "failures": 0});
+        let state = |phase| State { phase, version: "9.9.9".to_string(), error: String::new(), done: 0, total: 0, failures: 0, tries: 0, bad: false };
+        let plain = json!({"phase": "idle", "version": "9.9.9", "done": 0, "total": 0, "error": "", "failures": 0, "offer_setup": false});
         assert_eq!(shown(&state("idle"), "", Duration::ZERO), plain);
         assert_eq!(shown(&state("idle"), "1.0.0", UPDATED_NOTE), plain);
         let updated = shown(&state("off"), "1.0.0", Duration::from_secs(5));
         assert_eq!((&updated["phase"], &updated["version"], &updated["previous"]), (&json!("updated"), &json!(app_version()), &json!("1.0.0")));
+    }
+
+    #[test]
+    fn three_failed_tries_or_a_bad_version_offer_the_web_setup_and_one_success_clears_it() {
+        let mut state = State { phase: "idle", version: "2.0.0".to_string(), error: String::new(), done: 0, total: 0, failures: 0, tries: 0, bad: false };
+        let offered = |state: &State| shown(state, "", UPDATED_NOTE)["offer_setup"] == true;
+        for _ in 1..OFFER_SETUP_AFTER {
+            record(&mut state, Ended::DownloadFailed("HTTP Error 503".into()));
+            assert!(!offered(&state), "not yet after {} tries", state.tries);
+        }
+        record(&mut state, Ended::Refused { bad: false });
+        assert!(offered(&state) && state.tries == OFFER_SETUP_AFTER);
+        record(&mut state, Ended::Staged);
+        assert!(!offered(&state) && state.tries == 0 && state.failures == 0);
+        record(&mut state, Ended::Refused { bad: true });
+        assert!(offered(&state), "a version marked bad offers it at once");
+        record(&mut state, Ended::Staged);
+        assert!(!offered(&state));
+    }
+
+    #[test]
+    fn each_way_an_update_stops_is_one_error_code_row() {
+        assert_eq!(download_word("There is not enough space on the disk. (os error 112)"), "disk_full");
+        assert_eq!(download_word("No space left on device (os error 28)"), "disk_full");
+        assert_eq!(download_word("the update's signature did not check out"), "check_failed");
+        assert_eq!(download_word("app/x.dll did not match its hash"), "check_failed");
+        assert_eq!(download_word("HTTP Error 404"), "failed");
+        assert_eq!(wait_word("2 team chats running"), "team_chat");
+        assert_eq!(wait_word("Nightly chat sweep starting soon"), "scheduled");
+        assert_eq!(wait_word("1 chat running"), "chat");
+        assert_eq!(wait_word("you, using Ducky"), "in_use");
+        assert_eq!(wait_word("a phone or another PC connected"), "remote");
+        assert_eq!(wait_word("Building the island"), "other");
+
+        let codes = ["update_download.failed", "update_download.check_failed", "update_download.disk_full", "update_switch.postponed.in_use", "update_switch.refused.marked_bad", "update_switch.refused.start_failed"];
+        for code in codes {
+            let row = stop_row(code);
+            // The Store's list keeps every word of it: the code is any slug.
+            let kept = super::super::usage::validate("error.code", &row).expect("a listed event");
+            assert_eq!((&kept["code"], &kept["where"]), (&json!(code), &json!("other")), "{kept:?}");
+            assert_eq!(kept["kind"], if code.contains("postponed") { "busy" } else { "other" });
+            assert_eq!(row["version"], app_version());
+            assert!(first_stop(code, "test-9.9.9"), "{code}: its first ending sends a row");
+            assert!(!first_stop(code, "test-9.9.9"), "{code}: the same ending again sends none");
+        }
+        assert!(first_stop("update_download.failed", "test-9.9.10"), "another version is another row");
     }
 
     #[test]

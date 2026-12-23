@@ -17,10 +17,13 @@ import {
 import { useUiTarget } from "../../ui-targets/registry";
 import { noteAppUpdateStatus, noteAutoUpdateStatus } from "../../hooks/useAppUpdateBadge";
 import { openWhatsNew } from "../../components/WhatsNewHost";
+import { UEFN_DUCKY_DOWNLOAD_PAGE } from "../../components/ErrorBoundary";
 import { GeneralSectionHeader } from "./GeneralSectionHeader";
 import { formatPatchDate } from "./store/storeData";
 
 type AppActionPhase = "idle" | "checking" | "uninstalling";
+/** The backend's `offer_setup`: three tries in a row failed, or the new version is marked bad. */
+type AutoUpdateOffer = AutoUpdateStatus & { offer_setup?: boolean };
 /** Result of the last manual update check. */
 type CheckResult = "idle" | "latest" | "no_release" | "update" | "error" | "paused";
 
@@ -142,6 +145,8 @@ export function AppSection() {
     };
   }, []);
   const autoOn = Boolean(auto && auto.phase !== "off");
+  // Updating keeps failing on this PC: the web Setup from the download page does work.
+  const offerSetup = Boolean((auto as AutoUpdateOffer | null)?.offer_setup);
 
   useEffect(() => {
     if (updateState.stage === "error" && updateState.error) {
@@ -240,6 +245,10 @@ export function AppSection() {
     setErrorText(null);
     const result = await api.apply_auto_update_now().catch(() => null);
     if (result && !result.ok) setErrorText(result.error || "The update could not start.");
+  };
+
+  const openDownloadPage = () => {
+    void getApi()?.open_external_url?.(status?.download_url || UEFN_DUCKY_DOWNLOAD_PAGE);
   };
 
   const handleNetworkTest = async () => {
@@ -434,6 +443,17 @@ export function AppSection() {
             )}
           </div>
           <p className="general-tab-update-progress-label">{updateProgressLabel(updateState)}</p>
+        </div>
+      ) : null}
+      {offerSetup && !updating ? (
+        <div className="general-tab-section-note" role="status">
+          <p>
+            Ducky couldn&apos;t update itself. Get the new version from the download page: your chats and
+            settings stay.
+          </p>
+          <button type="button" className="settings-btn general-tab-btn-update" onClick={openDownloadPage}>
+            Get the new version
+          </button>
         </div>
       ) : null}
       {errorText && !updating ? (

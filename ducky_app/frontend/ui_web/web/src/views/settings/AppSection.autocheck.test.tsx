@@ -14,6 +14,7 @@ const api = {
   apply_auto_update_now: vi.fn(),
 };
 vi.mock("../../hooks/usePanelApi", () => ({ getApi: () => api }));
+vi.mock("../../components/ErrorBoundary", () => ({ UEFN_DUCKY_DOWNLOAD_PAGE: "https://uefnducky.org/download" }));
 vi.mock("../../update/appUpdate", () => ({
   getAppUpdateState: () => ({ active: false, stage: "idle" }),
   subscribeAppUpdate: () => () => {},
@@ -33,5 +34,7 @@ describe("Settings → General → App Info", () => {
     expect(api.get_app_update_status).toHaveBeenCalledTimes(1);
     expect(startAppUpdate).not.toHaveBeenCalled();
     expect(api.apply_auto_update_now).not.toHaveBeenCalled();
+    // An update that is only available offers no web Setup: that is for updating that keeps failing.
+    expect(screen.queryByRole("button", { name: "Get the new version" })).toBeNull();
   });
 });
