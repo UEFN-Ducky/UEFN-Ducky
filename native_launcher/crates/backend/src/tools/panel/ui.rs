@@ -451,9 +451,10 @@ pub async fn window_spotlight_replay(_api: std::sync::Arc<Api>, args: Map<String
     Ok(show(&replay_args(&args), "", PREPARE.get().copied()).await)
 }
 
-/// The card's saved call as `show` reads it: `steps` and `box` only when they have the right
-/// shape, `click` only when it is `true`, never a wait.
-fn replay_args(raw: &Map<String, Value>) -> Value {
+/// The card's saved call (the method's one parameter, `args`) as `show` reads it: `steps` and
+/// `box` only when they have the right shape, `click` only when it is `true`, never a wait.
+fn replay_args(sent: &Map<String, Value>) -> Value {
+    let raw = params(sent.get("args").cloned().unwrap_or_default());
     let text = |key: &str| raw.get(key).filter(|v| truthy(v)).map(crate::store::pyjson::pystr).unwrap_or_default();
     let mut args = json!({
         "target": text("target"), "title": text("title"), "body": text("body"), "window": text("window"),
@@ -659,13 +660,15 @@ mod tests {
 
     #[test]
     fn show_again_plays_the_saved_call_without_waiting() {
+        // As the page's call arrives: one saved call, under its parameter's name.
+        let sent = |saved: serde_json::Value| crate::api::router::named("window_spotlight_replay", Some(&json!([saved]))).unwrap();
         let saved = json!({"target": "", "title": "Play", "body": 3, "window": "uefn", "click": "yes", "wait": true,
                            "box": {"x": 0, "y": 0, "w": 0.1, "h": 0.1}, "steps": "nope"});
-        let args = super::replay_args(saved.as_object().unwrap());
+        let args = super::replay_args(&sent(saved));
         assert_eq!(args, json!({"target": "", "title": "Play", "body": "3", "window": "uefn", "click": false, "wait": false,
                                 "box": {"x": 0, "y": 0, "w": 0.1, "h": 0.1}}));
         let steps = json!({"steps": [{"box": {}, "title": "t"}], "click": true});
-        let args = super::replay_args(steps.as_object().unwrap());
+        let args = super::replay_args(&sent(steps));
         assert_eq!((args["steps"].clone(), args["click"].clone(), args.get("box")), (json!([{"box": {}, "title": "t"}]), json!(true), None));
     }
 

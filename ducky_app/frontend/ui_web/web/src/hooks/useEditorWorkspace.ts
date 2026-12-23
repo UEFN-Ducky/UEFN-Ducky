@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ChatTab, EditorTab, EditorLayoutState, EditorWorkspaceSnapshot, FocusWindowSnapshot } from "../types/panel";
 import { changesTabId, isLegacyWorkflowsTabId, workflowsTabId } from "../types/panel";
 import { getApi } from "./usePanelApi";
@@ -253,6 +253,8 @@ export function useEditorWorkspace({
   initLayoutState,
 }: UseEditorWorkspaceOptions) {
   const isRestoringRef = useRef(false);
+  // The saved tabs are in (or could not be read): what opens a tab without the person may do so.
+  const [restored, setRestored] = useState(() => _restoredWorkspaceSlug === projectSlug);
   const restoreGenerationRef = useRef(0);
   const stateRef = useRef({ openTabs, layout });
   const allChatsRef = useRef(allChats);
@@ -326,7 +328,10 @@ export function useEditorWorkspace({
   useEffect(() => {
     if (!foldersLoaded) return;
     // foldersLoaded flaps false→true on every sidebar refresh; only restore once per project.
-    if (_restoredWorkspaceSlug === projectSlug) return;
+    if (_restoredWorkspaceSlug === projectSlug) {
+      setRestored(true);
+      return;
+    }
 
     const previousSlug = _restoredWorkspaceSlug;
     const switchingProject = previousSlug != null && previousSlug !== projectSlug;
@@ -371,6 +376,7 @@ export function useEditorWorkspace({
         const opened = switchingProject ? [] : stateRef.current.openTabs;
         const applyFromDisk = opened.every((t) => t.kind === "settings");
         settled = true;
+        setRestored(true);
         if (!applyFromDisk) return;
 
         const next = withOpenedTabs(validated, opened);
@@ -404,6 +410,7 @@ export function useEditorWorkspace({
       } catch (error) {
         if (!cancelled) {
           console.error("[workspace] restore failed", error);
+          setRestored(true);
           if (_restoredWorkspaceSlug === projectSlug) _restoredWorkspaceSlug = previousSlug;
         }
       } finally {
@@ -426,5 +433,5 @@ export function useEditorWorkspace({
     };
   }, [projectSlug, foldersLoaded, initLayoutState]);
 
-  return { flushBeforeSwitch };
+  return { flushBeforeSwitch, restored };
 }

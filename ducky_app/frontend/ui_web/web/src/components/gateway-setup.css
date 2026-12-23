@@ -5,8 +5,9 @@
   pointer-events: none;
 }
 
+/* Below the top bar: its right end holds the window's own buttons. */
 .gateway-setup--corner {
-  top: 16px;
+  top: calc(var(--app-header-height) + 8px);
   right: 16px;
   width: min(360px, calc(100vw - 32px));
 }

@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -219,6 +221,20 @@ describe("GatewaySetupNotice", () => {
     expect(fake.reportFirstRunSetup).toHaveBeenLastCalledWith(true);
     await act(async () => resumed());
     await waitFor(() => expect(fake.reportFirstRunSetup).toHaveBeenLastCalledWith(false));
+  });
+
+  it("shows nothing when no status came back (another PC that isn't reached)", async () => {
+    fake.status.mockResolvedValue(undefined);
+    render(<GatewaySetupNotice />);
+    await waitFor(() => expect(fake.reportFirstRunSetup).toHaveBeenCalledWith(false));
+    expect(screen.queryByText("Finish setting up Ducky")).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("keeps the corner card off the top bar, where the window's own buttons are", () => {
+    const css = readFileSync(join(__dirname, "gateway-setup.css"), "utf-8");
+    const corner = css.slice(css.indexOf(".gateway-setup--corner {")).split("}", 1)[0];
+    expect(corner).toContain("top: calc(var(--app-header-height) + ");
   });
 
   it("lets an existing install through: corner card, no setup, no hold; reopened, it still can't close", async () => {

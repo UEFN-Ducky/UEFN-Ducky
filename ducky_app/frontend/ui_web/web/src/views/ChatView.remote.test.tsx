@@ -27,3 +27,12 @@ describe("remote conversation events", () => {
     expect(src).not.toContain("expandFolder");
   });
 });
+
+it("nothing opens a tab by itself before the saved tabs are in: one that did kept them away", () => {
+  const src = readFileSync(resolve(process.cwd(), "src/views/ChatView.tsx"), "utf8");
+  for (const opener of ["registerOpenChatReference", "registerOpenProjectFile"]) {
+    expect(src.match(new RegExp(`${opener}\\(`, "g")), opener).toHaveLength(1);
+    expect(src).toContain(`useEffect(() => (restored ? ${opener}(`);
+  }
+  expect(src).toContain("if (!restored || !api?.consume_pending_open_files) return;");
+});

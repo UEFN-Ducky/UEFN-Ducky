@@ -770,7 +770,24 @@ async fn stop_or_signal(stop: impl Future<Output = ()>, signals: impl Future<Out
     }
 }
 
-/// Serve until `stop` resolves; requests in flight finish first.
+/// How long requests still in flight may hold up a close. Every window keeps one open that waits
+/// up to 20 s for the next event (`api::push::POLL_WAIT`), and the launcher ends this process 5 s
+/// after its bye: everything after the last request has to fit in there.
+const IN_FLIGHT: Duration = Duration::from_secs(1);
+
+/// `served` to its end, or until `most` after `stopped`.
+async fn finish_requests(served: impl Future<Output = io::Result<()>>, stopped: tokio::sync::oneshot::Receiver<()>, most: Duration) -> io::Result<()> {
+    let late = async {
+        let _ = stopped.await;
+        tokio::time::sleep(most).await;
+    };
+    tokio::select! {
+        ended = served => ended,
+        () = late => Ok(()),
+    }
+}
+
+/// Serve until `stop` resolves; requests in flight finish first, for [`IN_FLIGHT`] at most.
 pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send + 'static, calls: LauncherCalls) -> io::Result<()> {
     // The local-secret guard, before any request can be answered: every call must carry the
     // launcher's secret, on every OS. Set once; never logged or handed to a child.
@@ -918,7 +935,13 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
     // and the AppData sweep once the launcher names Rust's.
     api::account::settle_at_start(Arc::clone(&api));
     api::maintenance::sweep_at_start(Arc::clone(&api));
-    let served = axum::serve(listener, routes(api)).with_graceful_shutdown(stop).await;
+    let (stopping, stopped) = tokio::sync::oneshot::channel();
+    let stop = async move {
+        stop.await;
+        let _ = stopping.send(());
+    };
+    let served = async { axum::serve(listener, routes(api)).with_graceful_shutdown(stop).await };
+    let served = finish_requests(served, stopped, IN_FLIGHT).await;
     // Stopped on purpose: the next start must not read this run as a crash. Said first: the
     // launcher ends a backend that is still closing 5 s after its bye.
     api::reports::boot::mark("closed", "");
@@ -1436,6 +1459,40 @@ mod tests {
         assert!(listening < exit && exit < serve.find("spawn_blocking(sandbox::shut_down)").expect("the letters go anyway"));
     }
 
+    /// A window's wait for events held every close until the launcher ended the backend: nothing
+    /// after it ran. A request that is nearly done still gets its answer.
+    #[tokio::test]
+    async fn an_open_wait_for_events_never_holds_a_close_up() {
+        use std::time::Instant;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let waits = |ms: u64| get(move || async move { tokio::time::sleep(Duration::from_millis(ms)).await });
+        let app = Router::new().route("/events", waits(60_000)).route("/save", waits(300));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let (stop, asked) = tokio::sync::oneshot::channel::<()>();
+        let (stopping, stopped) = tokio::sync::oneshot::channel();
+        let stop_seen = async move {
+            let _ = asked.await;
+            let _ = stopping.send(());
+        };
+        let served = async { axum::serve(listener, app).with_graceful_shutdown(stop_seen).await };
+        let served = tokio::spawn(finish_requests(served, stopped, IN_FLIGHT));
+        let ask = |path: &'static str| async move {
+            let mut wire = tokio::net::TcpStream::connect(at).await.unwrap();
+            wire.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            wire
+        };
+        let (_open, mut save) = (ask("/events").await, ask("/save").await);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let began = Instant::now();
+        stop.send(()).unwrap();
+        served.await.unwrap().unwrap();
+        assert!(began.elapsed() < Duration::from_secs(3), "{:?}", began.elapsed());
+        let mut answer = String::new();
+        save.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    }
+
     /// The launcher ends a backend 5 s after its bye: a close that was still working then read as
     /// a crash at the next start, and team changes that waited were never sent.
     #[test]
@@ -1444,6 +1501,7 @@ mod tests {
         let code = &source[..source.find("\nmod tests {").expect("the tests module")];
         let serve = &code[code.find("pub async fn serve(").expect("serve")..];
         let end = &serve[serve.find("axum::serve(listener").expect("serve listens")..];
+        assert!(end.contains("finish_requests(served, stopped, IN_FLIGHT)"), "no open request holds it up");
         let closed = end.find("boot::mark(\"closed\", \"\")").expect("the run is marked closed");
         assert!(closed < end.find("sandbox::shutdown()").expect("the sandbox"), "before anything that can take long");
         assert!(end.contains("tokio::join!(programs, plugins::close());") && !end.contains("plugins::stop()"));

@@ -205,21 +205,16 @@ export function GatewaySetupNotice() {
   }, []);
 
   const refresh = useCallback(() => {
+    // Stay hidden when status can't be read; the Welcome tour must not wait on it.
+    const unread = () => {
+      if (decided.current) return;
+      decided.current = true;
+      reportFirstRunSetup(false);
+    };
     onApiReady((api) => {
-      if (!api.starter_setup_status) {
-        if (!decided.current) {
-          decided.current = true;
-          reportFirstRunSetup(false);
-        }
-        return;
-      }
-      void api.starter_setup_status().then(applyStatus).catch(() => {
-        // Stay hidden when status can't be read; the Welcome tour must not wait on it.
-        if (!decided.current) {
-          decided.current = true;
-          reportFirstRunSetup(false);
-        }
-      });
+      if (!api.starter_setup_status) return unread();
+      // No status at all: a PC that isn't reached answers undefined, which is not "no AI plugin".
+      void api.starter_setup_status().then((status) => (status ? applyStatus(status) : unread())).catch(unread);
     });
   }, [applyStatus]);
 

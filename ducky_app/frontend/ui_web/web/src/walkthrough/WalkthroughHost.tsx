@@ -6,6 +6,7 @@
 import { useEffect, useRef, useState } from "react";
 import { usePluginContributions } from "../hooks/usePluginContributions";
 import { installAgentEventBus, subscribeAgentEvents } from "../hooks/useAgentEventBus";
+import { isDirectMode } from "../remote/directTransport";
 import { registerBuiltinTours } from "./builtinTours";
 import { installWalkthroughPersistence, whenWalkthroughHydrated } from "./persistence";
 import {
@@ -78,9 +79,11 @@ export function WalkthroughHost() {
   }, [contrib]);
 
   // First open starts Welcome even with no island. A failed start stays
-  // unarmed so the next attempt can retry.
+  // unarmed so the next attempt can retry. Never where this page shows a Ducky on another PC:
+  // that one had its first open there, and while it isn't reached every tour reads as not done
+  // (the tour then lay over the window's own title bar).
   useEffect(() => {
-    if (shellArmed.current) return;
+    if (shellArmed.current || isDirectMode()) return;
     let cancelled = false;
     void (async () => {
       await whenWalkthroughHydrated();

@@ -102,6 +102,28 @@ it("Settings that opened by itself joins the saved tabs; a tab the person opened
   expect(second.initLayoutState).not.toHaveBeenCalled();
 });
 
+it("says when the saved tabs are in, so a clicked notification's chat opens after them and keeps none away", async () => {
+  const { _resetWorkspaceSyncForTests } = await import("./useEditorWorkspace");
+  _resetWorkspaceSyncForTests();
+  const { result, rerender, initLayoutState } = render(`by-click-${Math.random()}`, false);
+  await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+  expect(result.current.restored).toBe(false);
+  rerender({ foldersLoaded: true, openTabs: [] });
+  expect(result.current.restored).toBe(false);
+  await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+  expect(initLayoutState).toHaveBeenCalledTimes(1);
+  expect(result.current.restored).toBe(true);
+
+  // Saved tabs that can't be read never lock the page.
+  _resetWorkspaceSyncForTests();
+  api.get_editor_workspace.mockRejectedValue(new Error("locked"));
+  const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+  const broken = render(`broken-${Math.random()}`, true);
+  await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+  expect(broken.result.current.restored).toBe(true);
+  quiet.mockRestore();
+});
+
 it("a saved Settings tab is not opened twice, and with nothing saved Settings stays alone", async () => {
   const { withOpenedTabs } = await import("./useEditorWorkspace");
   const settings: EditorTab = { id: "settings:main", kind: "settings", name: "Settings" };

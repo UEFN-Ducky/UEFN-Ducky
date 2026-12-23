@@ -386,11 +386,6 @@ function ChatViewBody({ layoutMode, sidebarRefresh, projectSlug, projectPath }: 
   );
 
   useEffect(() => registerOpenDuckyProfileTab(openDuckyProfileTab), [openDuckyProfileTab]);
-  useEffect(
-    () => registerOpenChatReference((chat) => openChatTab(chat)),
-    [openChatTab],
-  );
-  useEffect(() => registerOpenProjectFile((path, name) => openFileTab(path, name)), [openFileTab]);
 
   // Keep pop-out ducky-profile tabs titled / closed when the library changes.
   useEffect(() => {
@@ -564,20 +559,6 @@ function ChatViewBody({ layoutMode, sidebarRefresh, projectSlug, projectPath }: 
     };
     window.addEventListener("ducky:external-files-open", onOpenExternal);
     return () => window.removeEventListener("ducky:external-files-open", onOpenExternal);
-  }, [openExternalFileTab]);
-
-  // Cold start: Open-with / ``UEFN-Ducky.exe path`` queued paths before React mounted.
-  useEffect(() => {
-    const api = getApi();
-    if (!api?.consume_pending_open_files) return;
-    api.consume_pending_open_files().then(
-      (paths) => {
-        (paths ?? []).forEach((p, i) => {
-          if (typeof p === "string" && p) openExternalFileTab(p, { activate: i === 0 });
-        });
-      },
-      (e) => console.warn("[ChatView] pending open files", e),
-    );
   }, [openExternalFileTab]);
 
   // Tester dock "Create test": open the new Tester chat + draft without freezing the bridge.
@@ -816,7 +797,7 @@ function ChatViewBody({ layoutMode, sidebarRefresh, projectSlug, projectPath }: 
     [openTabs, parkedTabs, killTerminalTab, confirm],
   );
 
-  const { flushBeforeSwitch } = useEditorWorkspace({
+  const { flushBeforeSwitch, restored } = useEditorWorkspace({
     projectSlug,
     allChats,
     foldersLoaded,
@@ -826,6 +807,25 @@ function ChatViewBody({ layoutMode, sidebarRefresh, projectSlug, projectPath }: 
   });
 
   useRegisterEditorWorkspaceFlush(flushBeforeSwitch);
+
+  // What opens a tab by itself waits for the saved tabs: one opened before them (the chat of the
+  // notification whose click made this window, the file Ducky was started with) kept every saved
+  // tab away. Callers of the first two try again until they are there.
+  useEffect(() => (restored ? registerOpenChatReference((chat) => openChatTab(chat)) : undefined), [restored, openChatTab]);
+  useEffect(() => (restored ? registerOpenProjectFile((path, name) => openFileTab(path, name)) : undefined), [restored, openFileTab]);
+  // Cold start: Open-with / ``UEFN-Ducky.exe path`` queued paths before React mounted.
+  useEffect(() => {
+    const api = getApi();
+    if (!restored || !api?.consume_pending_open_files) return;
+    api.consume_pending_open_files().then(
+      (paths) => {
+        (paths ?? []).forEach((p, i) => {
+          if (typeof p === "string" && p) openExternalFileTab(p, { activate: i === 0 });
+        });
+      },
+      (e) => console.warn("[ChatView] pending open files", e),
+    );
+  }, [restored, openExternalFileTab]);
 
   const handleNewTerminal = useCallback(async () => {
     if (!getTerminalsEnabled()) return;
