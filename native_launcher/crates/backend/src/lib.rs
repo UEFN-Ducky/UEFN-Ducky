@@ -855,6 +855,15 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
             }
         });
     }
+    // No plugin panel is open yet: rows a crash left would tell a plugin its panel is open.
+    if owns_service("DUCKY_PRESENCE_RESET") {
+        let api = Arc::clone(&api);
+        tokio::spawn(async move {
+            if let Ok(store) = api.repos.store().await {
+                let _ = plugins::panel_presence::forget_all(store).await;
+            }
+        });
+    }
     let closing = Arc::clone(&api);
     // The UEFN watch revives a crashed UEFN.
     if owns_service("DUCKY_UEFN_WATCH") {
@@ -1157,16 +1166,17 @@ mod tests {
         }
         // The install refresh writes the install folder and the shell entries the registry:
         // gated like the others (off above under the tests, on in the installed app).
-        for name in ["DUCKY_INSTALL_REFRESH", "DUCKY_SHELL_ENTRIES"] {
+        for name in ["DUCKY_INSTALL_REFRESH", "DUCKY_SHELL_ENTRIES", "DUCKY_PRESENCE_RESET"] {
             assert!(SERVICES.contains(&name), "{name}");
         }
     }
 
     /// Every background service `serve` starts, by its flag.
-    const SERVICES: [&str; 11] = [
+    const SERVICES: [&str; 12] = [
         "DUCKY_USAGE_SENDER",
         "DUCKY_INSTALL_REFRESH",
         "DUCKY_SHARED_MCP_START",
+        "DUCKY_PRESENCE_RESET",
         "DUCKY_UEFN_WATCH",
         "DUCKY_POPUP_GUARD",
         "DUCKY_EDIT_WATCH",
