@@ -19,7 +19,6 @@ use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
     take_pwstr, AddScriptToExecuteOnDocumentCreatedCompletedHandler, NavigationCompletedEventHandler,
     NavigationStartingEventHandler, ProcessFailedEventHandler, WebMessageReceivedEventHandler,
-    WebResourceRequestedEventHandler,
 };
 use window::recover::{self, Failed};
 use windows::core::{w, Interface, HSTRING, PCWSTR, PWSTR};
@@ -822,21 +821,6 @@ fn on_page_host(webview: ICoreWebView2) -> windows::core::Result<()> {
             Ok(())
         }));
         webview.add_NavigationCompleted(&nav, &mut token)?;
-        let died = ProcessFailedEventHandler::create(Box::new(
-            |sender: Option<ICoreWebView2>, args: Option<ICoreWebView2ProcessFailedEventArgs>| {
-                let Some(a) = args else { return Ok(()) };
-                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
-                a.ProcessFailedKind(&mut kind)?;
-                // WebView2 1.0.1072+ says how the process ended.
-                let exit = a.cast::<ICoreWebView2ProcessFailedEventArgs2>().ok().and_then(|a2| {
-                    let mut code = 0i32;
-                    a2.ExitCode(&mut code).ok().map(|()| code as u32)
-                });
-                on_process_failed(kind.0, exit, sender);
-                Ok(())
-            },
-        ));
-        webview.add_ProcessFailed(&died, &mut token)?;
     }
     let splash = with(|u| {
         // The control is there: `window` → `webview_ready` is WebView2's own start-up time
@@ -856,24 +840,28 @@ fn on_page_host(webview: ICoreWebView2) -> windows::core::Result<()> {
     Ok(())
 }
 
-/// A WebView2 process of the main window died or hung (`recover::failed_kind`): counted in
-/// the launch record, then the page reloads (at most `recover::MAX_RELOADS` in five
-/// minutes) or, the browser gone, the window gets a new WebView2.
-fn on_process_failed(kind: i32, exit: Option<u32>, sender: Option<ICoreWebView2>) {
+/// A WebView2 process behind a window died or hung (`recover::failed_kind`): the main
+/// window (`wid` None) or pop-out `wid`. Counted in the launch record, then that page
+/// reloads (at most `recover::MAX_RELOADS` in five minutes, per window), or, the browser
+/// gone, every window gets a new WebView2 ([`rebuild_windows`]).
+fn on_process_failed(wid: Option<&str>, kind: i32, exit: Option<u32>, sender: Option<ICoreWebView2>) {
     let rule = recover::failed_kind(kind);
     if let Some(word) = recover::counter(kind, exit) {
         with(|u| u.record.stage(&word));
     }
     let due = match rule {
         Failed::Ignore => false,
-        Failed::Reload => with(|u| {
-            let due = u.reloads.allow(Instant::now());
+        Failed::Reload => {
+            let due = match wid {
+                None => with(|u| u.reloads.allow(Instant::now())).unwrap_or(false),
+                Some(w) => wins::extra_reload_due(w),
+            };
             if !due {
-                u.record.stage("webview_reload_limit");
+                with(|u| u.record.stage("webview_reload_limit"));
             }
             due
-        })
-        .unwrap_or(false),
+        }
+        // Every control of the browser reports its death: only the first one rebuilds.
         Failed::Rebuild => begin_rebuild(),
     };
     for step in crash_steps(rule, due) {
@@ -886,8 +874,8 @@ fn on_process_failed(kind: i32, exit: Option<u32>, sender: Option<ICoreWebView2>
                     }
                 }
             }
-            CrashStep::Rebuild => unsafe {
-                SetTimer(None, 0, REBUILD_AFTER_MS, Some(rebuild_main));
+            CrashStep::RebuildAll => unsafe {
+                SetTimer(None, 0, REBUILD_AFTER_MS, Some(rebuild_windows));
             },
         }
     }
@@ -904,17 +892,25 @@ const WINDOW_CRASH_RELOAD: &str = "window_crash_reload";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CrashStep {
     TellBackend,
+    /// The window whose page died or hung reloads; no other window.
     Reload,
-    Rebuild,
+    /// Every window ([`rebuild_targets`]) gets a new control after `REBUILD_AFTER_MS`.
+    RebuildAll,
 }
 
-/// `due`: the reload is within its budget, or the rebuild was not already under way.
+/// `due`: the window's reload is within its own budget, or no rebuild was under way yet.
 fn crash_steps(rule: Failed, due: bool) -> Vec<CrashStep> {
     match (rule, due) {
         (Failed::Reload, true) => vec![CrashStep::TellBackend, CrashStep::Reload],
-        (Failed::Rebuild, true) => vec![CrashStep::TellBackend, CrashStep::Rebuild],
+        (Failed::Rebuild, true) => vec![CrashStep::TellBackend, CrashStep::RebuildAll],
         _ => Vec::new(),
     }
+}
+
+/// The windows a dead browser rebuilds: the main one when there is one (and Ducky is not
+/// ending), and every pop-out still open. A pop-out the person closed is not made again.
+fn rebuild_targets<'a>(main: bool, popouts: impl IntoIterator<Item = (&'a str, bool)>) -> (bool, Vec<&'a str>) {
+    (main, popouts.into_iter().filter(|(_, open)| *open).map(|(wid, _)| wid).collect())
 }
 
 /// `window_crash_reload` to the backend over the supervisor's stdin, as the page's own window
@@ -933,75 +929,49 @@ fn tell_crash_reload() {
 
 /// The browser behind the main window died: its control is dead for good. The page state
 /// goes back to before the first page; the caller makes a new control after `REBUILD_AFTER_MS`
-/// ([`CrashStep::Rebuild`]). Only the window: the backend and a running agent turn go on, and
-/// the page that loads again finds them. False: a rebuild is under way, or Ducky is ending.
+/// ([`CrashStep::RebuildAll`]). Only the windows: the backend and a running agent turn go on, and
+/// the page that loads again finds them. False: a rebuild is under way, Ducky is ending, or
+/// there is no window to rebuild.
 fn begin_rebuild() -> bool {
     with(|u| {
-        if u.rebuilding || u.main.is_none() || u.end.is_some() {
+        if u.rebuilding || u.end.is_some() || (u.main.is_none() && u.extras.is_empty()) {
             return false;
         }
         u.rebuilding = true;
-        u.webview = None;
-        u.page_host_ready = false;
-        u.navigated = false;
+        if u.main.is_some() {
+            u.webview = None;
+            u.page_host_ready = false;
+            u.navigated = false;
+        }
         u.record.stage("webview_rebuild");
         true
     })
     .unwrap_or(false)
 }
 
-unsafe extern "system" fn rebuild_main(_: HWND, _: u32, id: usize, _: u32) {
+/// `REBUILD_AFTER_MS` after the browser died: a new control for the main window (hooked as
+/// its first one, `wins::hook_main_control`) and for every pop-out still open
+/// (`wins::rebuild_extra`, its own hook and page). Nothing is shown: a hidden or minimized
+/// window stays as it is.
+unsafe extern "system" fn rebuild_windows(_: HWND, _: u32, id: usize, _: u32) {
     let _ = KillTimer(None, id);
     let main = with(|u| {
         u.rebuilding = false;
         u.main.filter(|_| u.end.is_none())
     })
-    .flatten();
-    let Some(hwnd) = main.filter(|h| IsWindow(Some(*h)).as_bool()) else { return };
-    // As the first control's hook (`create_main`): the secret, then the page host.
-    let hook: Box<dyn FnOnce(bool, HWND)> = Box::new(|_ok, hwnd| {
-        if let Some(wv) = window::win::webview(hwnd) {
-            let _ = add_local_secret(&wv);
-            let _ = on_page_host(wv);
-        }
-    });
-    let done = window::win::rebuild(hwnd, "about:blank", hook);
-    with(|u| u.record.stage(if done.is_ok() { "webview_rebuilt" } else { "webview_rebuild_failed" }));
-}
-
-/// The local secret on a rebuilt page's own requests, the filter `windows.rs`'s
-/// `send_local_secret` puts on the first control (S2.5); that one is private to the window
-/// code. Keep the two the same.
-fn add_local_secret(webview: &ICoreWebView2) -> windows::core::Result<()> {
-    let secret = HSTRING::from(server::local_secret());
-    unsafe {
-        for filter in [w!("http://127.0.0.1:*"), w!("http://localhost:*")] {
-            webview.AddWebResourceRequestedFilter(filter, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
-        }
-        let requested = WebResourceRequestedEventHandler::create(Box::new(
-            move |_, args: Option<ICoreWebView2WebResourceRequestedEventArgs>| {
-                let Some(a) = args else { return Ok(()) };
-                let req = a.Request()?;
-                let mut uri = PWSTR::null();
-                req.Uri(&mut uri)?;
-                if own_origin(&take_pwstr(uri), ui_port()) {
-                    req.Headers()?.SetHeader(&HSTRING::from(server::SECRET_HEADER), &secret)?;
-                }
-                Ok(())
-            },
-        ));
-        let mut token = Default::default();
-        webview.add_WebResourceRequested(&requested, &mut token)?;
+    .flatten()
+    .filter(|h| IsWindow(Some(*h)).as_bool());
+    let ending = with(|u| u.end.is_some()).unwrap_or(true);
+    let popouts = if ending { Vec::new() } else { wins::popouts() };
+    let (main_too, extras) = rebuild_targets(main.is_some(), popouts.iter().map(|(w, open)| (w.as_str(), *open)));
+    let mut failed = false;
+    if let (true, Some(hwnd)) = (main_too, main) {
+        failed |= window::win::rebuild(hwnd, "about:blank", Box::new(|_ok, hwnd| wins::hook_main_control(hwnd))).is_err();
     }
-    Ok(())
-}
-
-/// `url` is on this PC's UI port (0: not known yet, so nothing is), as `windows.rs` reads it.
-fn own_origin(url: &str, port: u16) -> bool {
-    let rest = ["http://127.0.0.1:", "http://localhost:"]
-        .iter()
-        .find_map(|p| url.get(..p.len()).filter(|h| h.eq_ignore_ascii_case(p)).map(|_| &url[p.len()..]));
-    port != 0 && rest.is_some_and(|r| r.split(['/', '?', '#']).next() == Some(port.to_string().as_str()))
+    for wid in extras {
+        failed |= !wins::rebuild_extra(wid);
+    }
+    with(|u| u.record.stage(if failed { "webview_rebuild_failed" } else { "webview_rebuilt" }));
 }
 
 /// The shim, page calls and the Back-to-about:blank guard on a window's WebView2: the
@@ -1038,6 +1008,23 @@ fn hook_page(webview: &ICoreWebView2, wid: Option<String>) -> windows::core::Res
             },
         ));
         webview.add_NavigationStarting(&starting, &mut token)?;
+        // Every window's page, the main one's and each pop-out's, comes back after a crash.
+        let died_wid = wid.clone();
+        let died = ProcessFailedEventHandler::create(Box::new(
+            move |sender: Option<ICoreWebView2>, args: Option<ICoreWebView2ProcessFailedEventArgs>| {
+                let Some(a) = args else { return Ok(()) };
+                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                a.ProcessFailedKind(&mut kind)?;
+                // WebView2 1.0.1072+ says how the process ended.
+                let exit = a.cast::<ICoreWebView2ProcessFailedEventArgs2>().ok().and_then(|a2| {
+                    let mut code = 0i32;
+                    a2.ExitCode(&mut code).ok().map(|()| code as u32)
+                });
+                on_process_failed(died_wid.as_deref(), kind.0, exit, sender);
+                Ok(())
+            },
+        ));
+        webview.add_ProcessFailed(&died, &mut token)?;
     }
     // A dev run (debug port set) keeps the browser menu, as the Python window does.
     let dev = window::debug_port_from_env(std::env::var(window::config::DEBUG_PORT_ENV).ok().as_deref()).is_some();
@@ -1125,23 +1112,89 @@ mod tests {
         assert!(super::panes::METHODS.contains(&"browser_pane_set_bounds"));
     }
 
+    use super::{crash_steps, rebuild_targets, CrashStep};
+    use window::recover::{self, Failed};
+
     #[test]
-    fn the_backend_hears_of_a_crash_once_and_before_the_reload() {
-        use super::{crash_steps, CrashStep};
-        use window::recover::Failed;
-        assert_eq!(crash_steps(Failed::Reload, true), [CrashStep::TellBackend, CrashStep::Reload]);
-        assert_eq!(crash_steps(Failed::Rebuild, true), [CrashStep::TellBackend, CrashStep::Rebuild]);
-        for steps in [crash_steps(Failed::Reload, true), crash_steps(Failed::Rebuild, true)] {
-            assert_eq!(steps.iter().filter(|s| **s == CrashStep::TellBackend).count(), 1);
-            assert_eq!(steps[0], CrashStep::TellBackend, "told before the page loads again");
-        }
-        // Nothing reloads (over the budget, a rebuild under way, a GPU process that WebView2
-        // starts again itself): the backend is told nothing.
-        assert!(crash_steps(Failed::Reload, false).is_empty());
-        assert!(crash_steps(Failed::Rebuild, false).is_empty());
-        assert!(crash_steps(Failed::Ignore, true).is_empty());
-        assert!(crash_steps(Failed::Ignore, false).is_empty());
+    fn a_dead_page_reloads_its_window_after_telling_the_backend() {
+        let steps = crash_steps(recover::failed_kind(recover::RENDER_EXITED), true);
+        assert_eq!(steps, [CrashStep::TellBackend, CrashStep::Reload]);
         assert_eq!(super::WINDOW_CRASH_RELOAD, "window_crash_reload");
+    }
+
+    #[test]
+    fn a_hung_page_reloads_its_window_after_telling_the_backend() {
+        let steps = crash_steps(recover::failed_kind(recover::RENDER_UNRESPONSIVE), true);
+        assert_eq!(steps, [CrashStep::TellBackend, CrashStep::Reload]);
+    }
+
+    #[test]
+    fn a_page_over_its_reload_budget_stays_and_nobody_is_told() {
+        assert!(crash_steps(Failed::Reload, false).is_empty());
+    }
+
+    #[test]
+    fn one_windows_crashes_never_use_up_another_windows_reloads() {
+        // The main window (`Ui.reloads`) and each pop-out (`Extra.reloads`) have their own.
+        let (mut main, mut popout) = (recover::ReloadBudget::default(), recover::ReloadBudget::default());
+        let now = std::time::Instant::now();
+        for _ in 0..recover::MAX_RELOADS {
+            assert!(popout.allow(now));
+        }
+        assert!(!popout.allow(now));
+        assert!(main.allow(now), "the main window still reloads");
+    }
+
+    #[test]
+    fn a_dead_gpu_or_helper_process_changes_nothing() {
+        assert!(crash_steps(recover::failed_kind(recover::GPU_EXITED), true).is_empty());
+        assert!(crash_steps(Failed::Ignore, false).is_empty());
+    }
+
+    #[test]
+    fn a_dead_browser_tells_the_backend_once_then_rebuilds_every_window() {
+        assert_eq!(crash_steps(recover::failed_kind(recover::BROWSER_EXITED), true), [CrashStep::TellBackend, CrashStep::RebuildAll]);
+        // Each control of that browser reports it: the ones after the first find the
+        // rebuild under way and do nothing, so the backend hears of it once.
+        assert!(crash_steps(Failed::Rebuild, false).is_empty());
+    }
+
+    #[test]
+    fn a_rebuild_takes_the_main_window_and_the_open_pop_outs() {
+        let popouts = [("focus-1", true), ("plan-2", false), ("chat-3", true)];
+        assert_eq!(rebuild_targets(true, popouts), (true, vec!["focus-1", "chat-3"]));
+        // No main window (started to the tray, or Ducky is ending): only the pop-outs.
+        assert_eq!(rebuild_targets(false, popouts), (false, vec!["focus-1", "chat-3"]));
+        assert_eq!(rebuild_targets(false, Vec::<(&str, bool)>::new()), (false, vec![]));
+    }
+
+    /// The text of the function starting at `start`, up to its closing brace at column 0.
+    fn body<'a>(src: &'a str, start: &str) -> &'a str {
+        let at = src.find(start).unwrap_or_else(|| panic!("{start} not found"));
+        let rest = &src[at..];
+        &rest[..rest.find("\n}\n").expect("closing brace")]
+    }
+
+    #[test]
+    fn the_first_and_a_rebuilt_control_get_the_same_hooks() {
+        let ui = include_str!("ui.rs");
+        let wins = include_str!("windows.rs");
+        // Main window: one hook (secret, drops, page host) for both paths.
+        assert!(body(wins, "pub(super) fn create_main()").contains("hook_main_control(hwnd)"));
+        assert!(body(ui, "unsafe extern \"system\" fn rebuild_windows(").contains("wins::hook_main_control(hwnd)"));
+        let hook = body(wins, "pub(super) fn hook_main_control(");
+        for part in ["send_local_secret(", "hook_drops(", "on_page_host("] {
+            assert!(hook.contains(part), "{part}");
+        }
+        // Pop-outs: their first control and a rebuilt one, through `hook_extra`.
+        assert!(body(wins, "fn open_extra(").contains("hook_extra(&key, page, hwnd)"));
+        assert!(body(wins, "pub(super) fn rebuild_extra(").contains("hook_extra(&key, url, hwnd)"));
+        // The crash handler is in `hook_page`, which every window's hook runs.
+        assert!(body(ui, "fn hook_page(").contains("add_ProcessFailed"));
+        assert!(body(wins, "fn hook_extra(").contains("hook_page("));
+        // The copy of the secret filter is gone: windows.rs has the one.
+        assert!(!ui.contains(concat!("fn add_", "local_secret")));
+        assert!(!ui.contains(concat!("fn own_", "origin")));
     }
 
     #[test]
@@ -1179,15 +1232,4 @@ mod tests {
         assert!(!offers);
         assert_eq!(text, "UEFN Ducky could not start (no_hello).\n\nthe backend never said hello");
     }
-
-    #[test]
-    fn a_rebuilt_page_sends_the_secret_only_to_its_own_port() {
-        assert!(super::own_origin("http://127.0.0.1:4200/api/x", 4200));
-        assert!(super::own_origin("HTTP://localhost:4200?a", 4200));
-        assert!(!super::own_origin("http://127.0.0.1:42001/", 4200));
-        assert!(!super::own_origin("http://127.0.0.1:4201/", 4200));
-        assert!(!super::own_origin("https://example.com:4200/", 4200));
-        assert!(!super::own_origin("http://127.0.0.1:4200/", 0), "port not known yet");
-    }
-
 }

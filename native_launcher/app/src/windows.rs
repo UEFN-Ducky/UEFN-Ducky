@@ -27,6 +27,11 @@ pub(super) struct Extra {
     pub(super) hwnd: HWND,
     /// Set once its about:blank loaded and the shim is in.
     pub(super) webview: Option<ICoreWebView2>,
+    /// The page it shows: loaded again when its WebView2 is rebuilt.
+    pub(super) url: String,
+    /// This window's own reloads after its page died or hung: another window's crashes
+    /// never use them up.
+    pub(super) reloads: window::recover::ReloadBudget,
 }
 
 /// The pop-out windows by the backend's window id.
@@ -59,6 +64,53 @@ impl Registry {
 
     pub(super) fn get(&self, wid: &str) -> Option<&Extra> {
         self.by_wid.get(wid)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.by_wid.is_empty()
+    }
+}
+
+/// May pop-out `wid`'s page reload now (its own `ReloadBudget`)? No for a window gone.
+pub(super) fn extra_reload_due(wid: &str) -> bool {
+    let now = std::time::Instant::now();
+    with(|u| u.extras.by_wid.get_mut(wid).map(|e| e.reloads.allow(now))).flatten().unwrap_or(false)
+}
+
+/// Every pop-out by id, and whether its window is still open.
+pub(super) fn popouts() -> Vec<(String, bool)> {
+    let all: Vec<(String, HWND)> =
+        with(|u| u.extras.by_wid.iter().map(|(w, e)| (w.clone(), e.hwnd)).collect()).unwrap_or_default();
+    all.into_iter().map(|(w, h)| (w, unsafe { IsWindow(Some(h)).as_bool() })).collect()
+}
+
+/// WebView2's browser died: pop-out `wid` gets a new control on its page, hooked as its
+/// first one was ([`hook_extra`]). Never shows the window: a hidden one stays hidden.
+pub(super) fn rebuild_extra(wid: &str) -> bool {
+    let Some((hwnd, url)) = with(|u| {
+        u.extras.by_wid.get_mut(wid).map(|e| {
+            e.webview = None;
+            (e.hwnd, e.url.clone())
+        })
+    })
+    .flatten() else {
+        return false;
+    };
+    let key = wid.to_string();
+    window::win::rebuild(hwnd, "about:blank", Box::new(move |_ok, hwnd| hook_extra(&key, url, hwnd))).is_ok()
+}
+
+/// A pop-out's control finished about:blank: the secret, the shim and page calls (with the
+/// crash handler), file drops, then its page.
+fn hook_extra(wid: &str, url: String, hwnd: HWND) {
+    if let Some(wv) = window::win::webview(hwnd) {
+        let _ = send_local_secret(&wv);
+        let _ = hook_page(&wv, Some(wid.to_string()));
+        let _ = hook_drops(&wv, Some(wid.to_string()));
+        with(|u| u.extras.by_wid.get_mut(wid).map(|e| e.webview = Some(wv.clone())));
+        unsafe {
+            let _ = wv.Navigate(&HSTRING::from(url));
+        }
     }
 }
 
@@ -100,6 +152,7 @@ fn open_extra(wid: &str, data: &Value) {
     };
     let title = data.get("title").and_then(Value::as_str).unwrap_or(TITLE).to_string();
     let key = wid.to_string();
+    let page = url.clone();
     let opts = window::win::WindowOptions {
         title,
         width: bounds::DEFAULT_WIDTH,
@@ -109,17 +162,7 @@ fn open_extra(wid: &str, data: &Value) {
         url: "about:blank".into(),
         debug_port: window::debug_port_from_env(std::env::var(window::config::DEBUG_PORT_ENV).ok().as_deref()),
         hit: Default::default(),
-        on_painted: Some(Box::new(move |_ok, hwnd| {
-            if let Some(wv) = window::win::webview(hwnd) {
-                let _ = send_local_secret(&wv);
-                let _ = hook_page(&wv, Some(key.clone()));
-                let _ = hook_drops(&wv, Some(key.clone()));
-                with(|u| u.extras.by_wid.get_mut(&key).map(|e| e.webview = Some(wv.clone())));
-                unsafe {
-                    let _ = wv.Navigate(&HSTRING::from(url));
-                }
-            }
-        })),
+        on_painted: Some(Box::new(move |_ok, hwnd| hook_extra(&key, page, hwnd))),
         on_webview_error: None,
         quit_on_close: false,
     };
@@ -140,7 +183,7 @@ fn open_extra(wid: &str, data: &Value) {
             let _ = SetPropW(hwnd, w!("DuckyPopoutWid"), Some(HANDLE(mark as *mut _)));
         }
     }
-    with(|u| u.extras.insert(wid, Extra { hwnd, webview: None }));
+    with(|u| u.extras.insert(wid, Extra { hwnd, webview: None, url, reloads: Default::default() }));
 }
 
 fn raise_extra(wid: &str) {
@@ -473,13 +516,7 @@ pub(super) fn create_main() -> windows::core::Result<HWND> {
         url: "about:blank".into(),
         debug_port: window::debug_port_from_env(std::env::var(window::config::DEBUG_PORT_ENV).ok().as_deref()),
         hit: Default::default(),
-        on_painted: Some(Box::new(|_ok, hwnd| {
-            if let Some(wv) = window::win::webview(hwnd) {
-                let _ = send_local_secret(&wv);
-                let _ = hook_drops(&wv, None);
-                let _ = on_page_host(wv);
-            }
-        })),
+        on_painted: Some(Box::new(|_ok, hwnd| hook_main_control(hwnd))),
         on_webview_error: None,
         quit_on_close: true,
     };
@@ -499,6 +536,17 @@ pub(super) fn create_main() -> windows::core::Result<HWND> {
         });
     }
     Ok(hwnd)
+}
+
+/// The main window's control finished about:blank: the secret, file drops, then the page
+/// host (shim, page calls, crash handler, the page). The first control (`create_main`) and a
+/// rebuilt one (`ui::rebuild_windows`) both come here, so a rebuilt window has all of it.
+pub(super) fn hook_main_control(hwnd: HWND) {
+    if let Some(wv) = window::win::webview(hwnd) {
+        let _ = send_local_secret(&wv);
+        let _ = hook_drops(&wv, None);
+        let _ = on_page_host(wv);
+    }
 }
 
 /// Every request the page makes to Ducky's own origin (the UI port) carries the local
@@ -756,7 +804,7 @@ mod tests {
     use super::*;
 
     fn extra(n: usize) -> Extra {
-        Extra { hwnd: HWND(n as _), webview: None }
+        Extra { hwnd: HWND(n as _), webview: None, url: String::new(), reloads: Default::default() }
     }
 
     #[test]
