@@ -57,6 +57,8 @@ enum UserEvent {
     Signal,
     /// A click on one of Ducky's desktop notifications.
     ToastClick(crate::unix_notify::Click),
+    /// A file dialog's answer for the backend: its call id and pywebview's value.
+    DialogAnswer(String, Value),
     /// A pick in the tray icon's menu, or a click on the icon.
     #[cfg(target_os = "linux")]
     Tray(tray::MenuAction),
@@ -497,9 +499,13 @@ impl App {
                 }
             }
             "dialog" => {
-                if let Some((id, value)) = crate::dialog::answer(&data, |req| dialogs::show(0, req)) {
-                    self.send_call(id, "__dialog_result".into(), vec![value]);
-                }
+                // A picker waits for the person: on the window's thread it would freeze the window.
+                let answers = std::sync::Mutex::new(self.proxy.clone());
+                let _ = std::thread::Builder::new().name("dialog".into()).spawn(move || {
+                    if let Some((id, value)) = crate::dialog::answer(&data, |req| dialogs::show(0, req)) {
+                        let _ = answers.lock().unwrap_or_else(|e| e.into_inner()).send_event(UserEvent::DialogAnswer(id, value));
+                    }
+                });
             }
             // A focus window's page hook (`window.__uefnFocusTabOpen(...)`), or the main page's.
             "window_js" => {
@@ -579,6 +585,9 @@ impl App {
                 self.quit();
             }
             UserEvent::ToastClick(click) => self.on_toast_click(click),
+            UserEvent::DialogAnswer(id, value) => {
+                self.send_call(id, "__dialog_result".into(), vec![value]);
+            }
             #[cfg(target_os = "linux")]
             UserEvent::Tray(tray::MenuAction::Open) => self.show_main(),
             #[cfg(target_os = "linux")]
@@ -908,6 +917,18 @@ mod tests {
         let (up, told) = (click.find("self.show_main()").expect("the window comes up"), click.find("\"__toast_clicked\"").expect("the backend is told"));
         assert!(up < told, "the window comes up first");
         assert!(code.contains("UserEvent::ToastClick(click) => self.on_toast_click(click)"));
+    }
+
+    #[test]
+    fn a_file_dialog_never_waits_on_the_windows_thread() {
+        let src = include_str!("unix_ui.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        let arm = &code[code.find("\"dialog\" => {").expect("the dialog arm")..];
+        let arm = &arm[..arm.find("\n            }\n").unwrap()];
+        let (thread, shown) = (arm.find("std::thread::Builder::new()").expect("its own thread"), arm.find("dialogs::show(").expect("the dialog"));
+        assert!(thread < shown, "the dialog runs on its own thread");
+        assert!(arm.contains("UserEvent::DialogAnswer(id, value)") && !arm.contains("self.send_call("), "the answer comes back through the loop");
+        assert!(code.contains("UserEvent::DialogAnswer(id, value) => {\n                self.send_call(id, \"__dialog_result\".into(), vec![value]);"));
     }
 
     #[test]

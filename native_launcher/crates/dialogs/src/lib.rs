@@ -14,6 +14,8 @@ use serde_json::{json, Value};
 mod win;
 #[cfg(target_os = "linux")]
 pub mod portal;
+// Plain `osascript` calls: built everywhere, so its arguments are tested on every system.
+pub mod mac;
 
 /// pywebview's `FileDialog` values (`OPEN_DIALOG=10`, `FOLDER_DIALOG=20`, `SAVE_DIALOG=30`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,9 +184,16 @@ pub fn show(_owner_hwnd: isize, req: &DialogRequest) -> Result<Option<Vec<String
     Ok(portal::show_with(req, portal::portal))
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+/// macOS: the system's pickers through `osascript`, in front of Ducky. `owner_hwnd` has no
+/// meaning here. Blocks until the person picks or cancels: call it off the window's thread.
+#[cfg(target_os = "macos")]
+pub fn show(_owner_hwnd: isize, req: &DialogRequest) -> Result<Option<Vec<String>>, String> {
+    mac::show(req)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn show(_owner_hwnd: isize, _req: &DialogRequest) -> Result<Option<Vec<String>>, String> {
-    Err("native dialogs are Windows and Linux only".into())
+    Err("native dialogs are Windows, Linux and macOS only".into())
 }
 
 /// `show` then `result_value`: the value to send back where pywebview's return went.
