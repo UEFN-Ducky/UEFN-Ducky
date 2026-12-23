@@ -329,20 +329,26 @@ fn saved_on(value: &Value) -> bool {
     value.is_null() || truthy(value)
 }
 
-/// At start-up (`_register_shell_integrations`): the `uefn-ducky://` link names this install
-/// and the sign-in entry follows the saved setting. Only the installed Ducky writes either;
-/// any other copy changes nothing. Never fails.
+/// `_register_shell_integrations` for the installed Ducky: the `uefn-ducky://` link, Ducky
+/// under Open with, then the sign-in entry (`on`: None leaves it as it is). Blocking.
+fn register_all(installed: &autostart::Installed, on: Option<bool>, reg: &dyn autostart::Hkcu, places: Option<&autostart::Places>) {
+    autostart::register_link(installed, reg, places);
+    autostart::register_open_with(installed, reg);
+    if let Some(on) = on {
+        autostart::apply_sign_in(installed, on, reg, places);
+    }
+}
+
+/// At start-up (`_register_shell_integrations`): the `uefn-ducky://` link and Open with name
+/// this install and the sign-in entry follows the saved setting. Only the installed Ducky
+/// writes them; any other copy changes nothing. Never fails.
 pub async fn register_at_start(api: &Arc<Api>) {
     // Unreadable settings leave the sign-in entry as it is; the link is written anyway.
     let on = crate::api::settings::load(api).await.ok().map(|s| saved_on(s.get("start_with_windows")));
     let versions = api.repos.data_dir().join("versions");
     let _ = tokio::task::spawn_blocking(move || {
         let Some(installed) = installed_here(&versions) else { return };
-        let (reg, places) = (autostart::system_registry(), autostart::Places::from_env());
-        autostart::register_link(&installed, reg, places.as_ref());
-        if let Some(on) = on {
-            autostart::apply_sign_in(&installed, on, reg, places.as_ref());
-        }
+        register_all(&installed, on, autostart::system_registry(), autostart::Places::from_env().as_ref());
     })
     .await;
 }
@@ -387,6 +393,55 @@ mod tests {
     fn start_with_windows_is_on_until_turned_off() {
         assert!(saved_on(&Value::Null) && saved_on(&json!(true)));
         assert!(!saved_on(&json!(false)) && !saved_on(&json!("")));
+    }
+
+    /// HKCU in memory, every write logged.
+    #[derive(Default)]
+    struct FakeHkcu {
+        values: std::cell::RefCell<std::collections::BTreeMap<(String, String), String>>,
+        writes: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl autostart::Hkcu for FakeHkcu {
+        fn get(&self, key: &str, name: &str) -> Option<String> {
+            self.values.borrow().get(&(key.to_string(), name.to_string())).cloned()
+        }
+        fn set(&self, key: &str, name: &str, data: &str) -> bool {
+            self.writes.borrow_mut().push(format!("{key} {name}"));
+            self.values.borrow_mut().insert((key.into(), name.into()), data.into());
+            true
+        }
+        fn remove(&self, key: &str, name: &str) -> bool {
+            self.writes.borrow_mut().push(format!("remove {key} {name}"));
+            self.values.borrow_mut().remove(&(key.to_string(), name.to_string()));
+            true
+        }
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // a plain test thread, no async worker
+    fn a_start_offers_ducky_under_open_with_once() {
+        let root = std::env::temp_dir().join(format!("ducky-agent-settings-install-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("UEFN-Ducky.exe"), b"MZ").unwrap();
+        let installed = autostart::Installed::find(&autostart::Host { os: "windows", install_location: Some(root.as_path()), ..autostart::Host::default() }).unwrap();
+        let reg = FakeHkcu::default();
+        register_all(&installed, Some(true), &reg, None);
+        let app = r"Software\Classes\Applications\UEFN-Ducky.exe";
+        for (key, name) in [(app.to_string(), "FriendlyAppName"), (format!(r"{app}\SupportedTypes"), ".*"), (format!(r"{app}\shell\open\command"), ""), (r"Software\Classes\*\OpenWithList\UEFN-Ducky.exe".to_string(), "")] {
+            assert!(autostart::Hkcu::get(&reg, &key, name).is_some(), "Open with: {key} {name}");
+        }
+        assert!(autostart::Hkcu::get(&reg, r"Software\Classes\uefn-ducky\shell\open\command", "").is_some(), "the link");
+        assert!(autostart::Hkcu::get(&reg, autostart::RUN_KEY, autostart::VALUE_NAME).is_some_and(|run| run.ends_with(" --background")), "the sign-in entry");
+        // The next start finds everything in place and writes nothing.
+        let first = reg.writes.borrow().len();
+        register_all(&installed, Some(true), &reg, None);
+        assert_eq!(reg.writes.borrow().len(), first);
+        // Unreadable settings leave the sign-in entry alone; Open with is still offered.
+        let fresh = FakeHkcu::default();
+        register_all(&installed, None, &fresh, None);
+        assert!(autostart::Hkcu::get(&fresh, app, "FriendlyAppName").is_some() && autostart::Hkcu::get(&fresh, autostart::RUN_KEY, autostart::VALUE_NAME).is_none());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

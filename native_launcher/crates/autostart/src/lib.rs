@@ -436,9 +436,44 @@ pub fn url_protocol_values(stub: &Path) -> [(String, &'static str, String); 4] {
     ]
 }
 
-/// Each value written only when it differs; true when all of them now match.
+/// Each value written only when it differs; true when all of them now match. Only ever
+/// sets: nothing another program wrote is removed.
+fn write_values(reg: &dyn Hkcu, values: &[(String, &'static str, String)]) -> bool {
+    values.iter().fold(true, |all, (key, name, data)| (reg.get(key, name).as_deref() == Some(data.as_str()) || reg.set(key, name, data)) && all)
+}
+
 fn register_url_protocol(reg: &dyn Hkcu, stub: &Path) -> bool {
-    url_protocol_values(stub).iter().fold(true, |all, (key, name, data)| (reg.get(key, name).as_deref() == Some(data.as_str()) || reg.set(key, name, data)) && all)
+    write_values(reg, &url_protocol_values(stub))
+}
+
+/// `register_windows_open_with`'s values, VS Code's `Applications\Code.exe` pattern: Ducky
+/// is offered under Open with for every file type and never made the default for one (no
+/// `.ext` key, no `UserChoice`). The key keeps `UEFN-Ducky.exe`'s name; only the command
+/// may start the launcher.
+pub fn open_with_values(stub: &Path) -> [(String, &'static str, String); 5] {
+    let exe_name = stub.file_name().map_or_else(|| APP_EXE.to_string(), |name| name.to_string_lossy().into_owned());
+    let app_key = format!(r"Software\Classes\Applications\{exe_name}");
+    let command = format!("\"{}\" \"%1\"", start_exe(stub).display());
+    [
+        (app_key.clone(), "FriendlyAppName", "UEFN Ducky".to_string()),
+        (format!(r"{app_key}\DefaultIcon"), "", stub.display().to_string()),
+        // `.*` = offered for every extension.
+        (format!(r"{app_key}\SupportedTypes"), ".*", String::new()),
+        (format!(r"{app_key}\shell\open\command"), "", command),
+        // The classic Open with list of the `*` file class.
+        (format!(r"Software\Classes\*\OpenWithList\{exe_name}"), "", String::new()),
+    ]
+}
+
+/// Ducky under Open with (`register_windows_open_with`). Blocking. True when it is in place.
+/// The Context-menu "Open with UEFN Ducky" verb stays Setup's (`UEFN-Ducky.iss`).
+pub fn register_open_with(installed: &Installed, reg: &dyn Hkcu) -> bool {
+    match installed.target() {
+        Target::Windows(stub) => write_values(reg, &open_with_values(stub)),
+        // The old app registered nothing here: Linux file managers read the menu entry
+        // (`register_link`), macOS the bundle's Info.plist.
+        Target::Linux { .. } | Target::Mac(_) => true,
+    }
 }
 
 /// `xdg-mime default uefn-ducky.desktop x-scheme-handler/uefn-ducky`, not waited on
@@ -784,6 +819,46 @@ mod tests {
         assert_eq!(desktop_exec_quote("/home/a b/Ducky.AppImage"), "\"/home/a b/Ducky.AppImage\"");
         assert_eq!(desktop_exec_quote("/x/$y\"z"), "\"/x/\\$y\\\"z\"");
         assert_eq!(desktop_exec_quote(""), "\"\"");
+    }
+
+    #[test]
+    fn open_with_offers_ducky_under_the_old_names() {
+        let scratch = Scratch::new("open-with");
+        let (stub, installed) = windows_install(&scratch);
+        let reg = FakeHkcu::default();
+        // Another program's entry in the same list, and its own default for .verse.
+        let other = r"Software\Classes\*\OpenWithList\Code.exe";
+        reg.put(other, "", "");
+        reg.put(r"Software\Classes\.verse", "", "VSCode.verse");
+        assert!(register_open_with(&installed, &reg));
+        let app = r"Software\Classes\Applications\UEFN-Ducky.exe";
+        assert_eq!(reg.value(app, "FriendlyAppName"), Some("UEFN Ducky".into()));
+        assert_eq!(reg.value(&format!(r"{app}\DefaultIcon"), ""), Some(stub.display().to_string()));
+        assert_eq!(reg.value(&format!(r"{app}\SupportedTypes"), ".*"), Some(String::new()));
+        assert_eq!(reg.value(&format!(r"{app}\shell\open\command"), ""), Some(format!("\"{}\" \"%1\"", stub.display())));
+        assert_eq!(reg.value(r"Software\Classes\*\OpenWithList\UEFN-Ducky.exe", ""), Some(String::new()));
+        // Only offered: the other program's entries are untouched, nothing was removed.
+        assert_eq!(reg.value(other, ""), Some(String::new()));
+        assert_eq!(reg.value(r"Software\Classes\.verse", ""), Some("VSCode.verse".into()));
+        assert!(reg.log.borrow().iter().all(|entry| entry.starts_with("set ")));
+        assert_eq!(reg.log.borrow().len(), 5);
+        // A second start writes nothing.
+        assert!(register_open_with(&installed, &reg));
+        assert_eq!(reg.log.borrow().len(), 5);
+        // A whole launcher next to the stub is what the command starts; the key keeps the stub's name.
+        let launcher = scratch.file("Programs/UEFN Ducky/Ducky-Launcher.exe", b"MZ");
+        assert!(register_open_with(&installed, &reg));
+        assert_eq!(reg.value(&format!(r"{app}\shell\open\command"), ""), Some(format!("\"{}\" \"%1\"", launcher.display())));
+        assert_eq!(reg.log.borrow().len(), 6);
+    }
+
+    #[test]
+    fn open_with_writes_nothing_off_windows() {
+        let reg = FakeHkcu::default();
+        let deb = Installed::find(&Host { os: "linux", install_kind: Some("deb"), ..Host::default() }).unwrap();
+        let mac = Installed::find(&Host { os: "macos", install_kind: Some("app"), exe: Some(Path::new("/Applications/UEFN Ducky.app/Contents/MacOS/Ducky-Backend")), ..Host::default() }).unwrap();
+        assert!(register_open_with(&deb, &reg) && register_open_with(&mac, &reg));
+        assert!(reg.log.borrow().is_empty());
     }
 
     #[test]

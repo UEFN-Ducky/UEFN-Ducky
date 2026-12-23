@@ -41,6 +41,27 @@ fn link_equals_python() {
 }
 
 #[test]
+fn open_with_equals_python() {
+    let src = read("../../../ducky_app/frontend/open_files.py");
+    // `register_windows_open_with`'s keys and names, as `open_with_values` writes them.
+    for python in [r#"app_key = rf"Software\Classes\Applications\{exe_name}""#, r#""FriendlyAppName", 0, winreg.REG_SZ, "UEFN Ducky""#, r#"rf"{app_key}\DefaultIcon""#, r#"rf"{app_key}\SupportedTypes""#, r#"".*", 0, winreg.REG_SZ, """#, r#"rf"{app_key}\shell\open\command""#, r#"rf"Software\Classes\*\OpenWithList\{exe_name}""#] {
+        assert!(src.contains(python), "open_files.py no longer has {python}");
+    }
+    let values = autostart::open_with_values(std::path::Path::new(r"C:\Programs\UEFN Ducky\UEFN-Ducky.exe"));
+    let names: Vec<(&str, &str)> = values.iter().map(|(key, name, _)| (key.as_str(), *name)).collect();
+    assert_eq!(
+        names,
+        [
+            (r"Software\Classes\Applications\UEFN-Ducky.exe", "FriendlyAppName"),
+            (r"Software\Classes\Applications\UEFN-Ducky.exe\DefaultIcon", ""),
+            (r"Software\Classes\Applications\UEFN-Ducky.exe\SupportedTypes", ".*"),
+            (r"Software\Classes\Applications\UEFN-Ducky.exe\shell\open\command", ""),
+            (r"Software\Classes\*\OpenWithList\UEFN-Ducky.exe", ""),
+        ]
+    );
+}
+
+#[test]
 fn the_registry_is_written_in_one_place_only() {
     let src = crate_source();
     for call in ["RegSetValueExW(", "RegDeleteKeyValueW(", "RegCreateKeyExW("] {
@@ -49,6 +70,11 @@ fn the_registry_is_written_in_one_place_only() {
     // No reg.exe writes, and no other Windows call that changes the registry.
     for banned in ["\"add\"", "\"delete\"", "RegDeleteValueW(", "RegSetKeyValueW(", "RegDeleteTreeW("] {
         assert!(!src.contains(banned), "autostart crate contains {banned}");
+    }
+    // Ducky is only offered: never a file type's default program (`HKCU\Software\Classes\.ext`,
+    // Explorer's `UserChoice`).
+    for banned in [r"Classes\.", r"\UserChoice", "FileExts"] {
+        assert!(!src.contains(banned), "autostart crate names {banned}");
     }
 }
 
@@ -59,7 +85,8 @@ fn every_write_needs_the_install() {
     assert!(src.contains("pub struct Installed(Target);"));
     assert_eq!(src.matches("Some(Installed(").count(), 1);
     assert!(src.contains("pub fn apply_sign_in(installed: &Installed,") && src.contains("pub fn register_link(installed: &Installed,"));
-    for inner in ["fn apply_run(", "fn register_url_protocol(", "fn put_file(", "fn link("] {
+    assert!(src.contains("pub fn register_open_with(installed: &Installed,"));
+    for inner in ["fn apply_run(", "fn register_url_protocol(", "fn write_values(", "fn put_file(", "fn link("] {
         assert!(src.contains(inner) && !src.contains(&format!("pub {inner}")), "{inner} must stay private");
     }
 }
