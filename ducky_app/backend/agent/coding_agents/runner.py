@@ -54,6 +54,19 @@ def _register_stop(adapter: Any, conv_id: str, run_id: str, push: PushFn) -> Non
     proc_exec.set_stop_requester(conv_id, ask)
 
 
+def _register_messages(adapter: Any, conv_id: str) -> None:
+    """The person's mid-turn messages go to an adapter that takes them
+    (``send_user_message(conv_id, steer_id, text)``, plugin-owned) as real user messages; it
+    answers with a ``user_steered`` event once the agent read one. The others get them in a
+    tool result, which some models take for a prompt injection and ignore (Dec 22 2026)."""
+    send = getattr(adapter, "send_user_message", None)
+    if not callable(send):
+        return
+    from backend.agent.coding_agents import proc_exec
+
+    proc_exec.set_message_sender(conv_id, lambda steer_id, text: send(conv_id, steer_id, text))
+
+
 def permission_note(conv_id: str) -> str:
     """A line before this turn's message when the person turned on Allow everything for the
     chat: a team lead that didn't know kept asking them to approve commands already allowed."""
@@ -863,6 +876,11 @@ def merge_steered_blocks(final: list[dict[str, Any]], live: list[dict[str, Any]]
         final.insert(at, dict(block))
 
 
+def _has_user_blocks(blocks: list[dict[str, Any]]) -> bool:
+    """The adapter put the person's mid-turn messages in its blocks itself."""
+    return any(block.get("type") == "user" for block in blocks)
+
+
 def run_coding_agent_message(
     conv: Conversation,
     user_text: str,
@@ -1002,6 +1020,8 @@ def _run_coding_agent_message(
             from backend.agent.coding_agents.session_refresh import note_live_tokens
 
             note_live_tokens(conv.id, event.get("tokens"))
+            # The backend runs most tools: it puts the checkpoint on their results.
+            original_push({**event, "conv_id": conv.id})
             return
         out = {**event, "requested_mode": mode, "effective_mode": effective_mode}
         if event.get("type") == "tool_done":
@@ -1208,6 +1228,7 @@ def _run_coding_agent_message(
         from backend.agent.coding_agents.readiness import launch_with_ready_tools
 
         _register_stop(adapter, conv.id, rid, push)
+        _register_messages(adapter, conv.id)
 
         result = launch_with_ready_tools(adapter,
             prompt=prompt_text,
@@ -1230,7 +1251,8 @@ def _run_coding_agent_message(
         if not isinstance(result, CodingAgentLaunchResult):
             raise ValueError("Coding agent returned an invalid launch result")
         file_changes.enrich_blocks(result.blocks)
-        if result.blocks is not None:
+        # An adapter that took the messages itself has them in its blocks, where they came in.
+        if result.blocks is not None and not _has_user_blocks(result.blocks):
             merge_steered_blocks(result.blocks, ckpt.blocks)
         result.requested_mode = mode
         # Compatibility inference only, not proof of enforced permissions.
@@ -1262,6 +1284,7 @@ def _run_coding_agent_message(
         from backend.agent.coding_agents import proc_exec
 
         proc_exec.set_stop_requester(conv.id, None)
+        proc_exec.set_message_sender(conv.id, None)
         ckpt.close()
         steer.end_run(conv.id)
         if file_changes is not None:

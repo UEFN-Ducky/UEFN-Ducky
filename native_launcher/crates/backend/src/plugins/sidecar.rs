@@ -522,6 +522,11 @@ pub(crate) mod tests {
                                     json!({"id": turn["id"], "ok": true, "result": {}})
                                 }
                                 Some("list_tools") => json!({"id": row["id"], "ok": true, "result": [{"name": format!("tool_{run}"), "plugin": "p"}]}),
+                                // An agent that takes every message of the person's but "refuse".
+                                Some("steer") => {
+                                    let sent: Vec<&Value> = row["messages"].as_array().into_iter().flatten().filter(|m| m["text"] != "refuse").map(|m| &m["steer_id"]).collect();
+                                    json!({"id": row["id"], "ok": true, "result": {"sent": sent}})
+                                }
                                 Some("boom") => json!({"id": row["id"], "ok": false, "error": "it broke"}),
                                 Some("status") => {
                                     let busy = working || !holders.is_empty();

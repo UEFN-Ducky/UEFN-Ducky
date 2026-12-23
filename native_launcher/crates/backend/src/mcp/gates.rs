@@ -529,9 +529,13 @@ fn leave_note(conv_id: &str, note: String) {
 /// already says are not said twice.
 fn add_text(result: &mut Value, text: String) {
     let blocks = result["content"].as_array().into_iter().flatten();
-    if blocks.filter_map(|b| b["text"].as_str()).any(|said| said.contains(text.as_str())) {
-        return;
+    if !blocks.filter_map(|b| b["text"].as_str()).any(|said| said.contains(text.as_str())) {
+        push_text(result, text);
     }
+}
+
+/// The person's words always go on, whatever the answer already says.
+fn push_text(result: &mut Value, text: String) {
     let block = json!({"type": "text", "text": text});
     match result["content"].as_array_mut() {
         Some(content) => content.push(block),
@@ -581,32 +585,30 @@ const STEER_NOTE: &str = "[The person just sent this while you were working. It 
      or cancels earlier work only where it says so. Do what it asks, then finish everything \
      else they asked for earlier in this turn. Keep the turn going unless it asks you to stop.]\n";
 
-/// The person's messages sent into this chat's running turn, added to this tool's result
-/// (`server.ProtectedFastMCP` does it for Python's tools; the Rust ones never did, so a
-/// queued message waited for the turn's end). Each shows as their bubble once attached.
-/// The words left for this chat after the call (STOP, the tick line) come first, on this one
-/// answer.
-pub fn with_steer(api: &Api, identity: &Value, mut result: Value) -> Value {
+/// The person's messages sent into this chat's running turn, handed over at this tool's end:
+/// as real user messages to an agent that takes them (`steer::hand_over`), else added to this
+/// tool's result (`server.ProtectedFastMCP` does it for Python's tools; the Rust ones never
+/// did, so a queued message waited for the turn's end). Each shows as their bubble then.
+/// The words left for this chat after the call (STOP, the tick line) and a context checkpoint
+/// the turn just crossed come first, on this one answer.
+pub async fn with_steer(api: &Api, identity: &Value, mut result: Value) -> Value {
     use crate::panel_chats::steer::STEER;
     let conv_id = field(identity, "conv_id");
     if conv_id.is_empty() {
         return result;
     }
-    let left = NOTES.lock().unwrap_or_else(|e| e.into_inner()).remove(&conv_id).unwrap_or_default();
-    for words in left {
+    let mut left = NOTES.lock().unwrap_or_else(|e| e.into_inner()).remove(&conv_id).unwrap_or_default();
+    left.push(crate::panel_chats::context_checkpoint::for_tool_result(api, &conv_id).await);
+    for words in left.into_iter().filter(|words| !words.is_empty()) {
         add_text(&mut result, words);
     }
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
-    let shown = {
-        let mut inbox = STEER.lock().unwrap_or_else(|e| e.into_inner());
-        let lease = inbox.take(&conv_id, now, crate::api::uuid4());
-        let texts: Vec<&str> = lease["texts"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-        if texts.is_empty() {
-            return result;
-        }
-        add_text(&mut result, format!("{STEER_NOTE}{}", texts.join("\n\n")));
-        inbox.ack(&conv_id, lease["lease_id"].as_str().unwrap_or_default())
-    };
+    let lease = crate::panel_chats::steer::hand_over(&conv_id).await;
+    let texts: Vec<&str> = lease["texts"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if texts.is_empty() {
+        return result;
+    }
+    push_text(&mut result, format!("{STEER_NOTE}{}", texts.join("\n\n")));
+    let shown = STEER.lock().unwrap_or_else(|e| e.into_inner()).ack(&conv_id, lease["lease_id"].as_str().unwrap_or_default());
     api.publish(shown);
     result
 }
@@ -615,22 +617,22 @@ pub fn with_steer(api: &Api, identity: &Value, mut result: Value) -> Value {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_queued_message_rides_on_the_next_rust_tool_result() {
+    #[tokio::test]
+    async fn a_queued_message_rides_on_the_next_rust_tool_result() {
         use crate::panel_chats::steer::STEER;
         let dir = std::env::temp_dir().join(format!("ducky-steer-{}", crate::api::uuid4()));
         let api = Api::new(std::sync::Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
         let conv = format!("steer-{}", crate::api::uuid4());
         let identity = json!({"conv_id": conv});
         let plain = json!({"content": [{"type": "text", "text": "ok"}]});
-        assert_eq!(with_steer(&api, &identity, plain.clone()), plain, "nothing queued");
+        assert_eq!(with_steer(&api, &identity, plain.clone()).await, plain, "nothing queued");
         STEER.lock().unwrap().post(&conv, "s1", "use blue", true, 0.0);
-        let out = with_steer(&api, &identity, plain.clone());
+        let out = with_steer(&api, &identity, plain.clone()).await;
         let content = out["content"].as_array().unwrap();
         assert_eq!(content.len(), 2);
         assert!(content[1]["text"].as_str().unwrap().ends_with("use blue"));
         assert!(STEER.lock().unwrap().was_delivered(&conv, "s1"));
-        assert_eq!(with_steer(&api, &identity, plain.clone()), plain, "attached once");
+        assert_eq!(with_steer(&api, &identity, plain.clone()).await, plain, "attached once");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -898,7 +900,7 @@ mod tests {
         let identity = json!({"conv_id": conv});
         let result = json!({"content": [{"type": "text", "text": said}], "isError": failed});
         finish(api, name, &args, &identity, &result, 0.1, false).await;
-        let out = with_steer(api, &identity, result);
+        let out = with_steer(api, &identity, result).await;
         out["content"].as_array().unwrap().iter().map(|block| pystr(&block["text"])).collect()
     }
 

@@ -289,14 +289,36 @@ fn with_files(text: &str, paths: &[String]) -> String {
     if text.trim().is_empty() { files } else { format!("{}\n\n{files}", text.trim()) }
 }
 
-/// What waited for the turn that just ended, as the next turns: the agents' messages and
-/// the person's texts the turn did not take as a steer (one turn), then each send with files.
-fn next_turns(conv_id: &str, mode: &str) -> Vec<(String, String, TurnExtras)> {
-    let (agents, sends) = RUNS.take_pending(conv_id);
+/// One turn to run: its text, its mode and what comes with it.
+type Turn = (String, String, TurnExtras);
+
+/// What waited for the turn that just ended, as the next turns: the person's own words
+/// ([`person_turns`]), and only when there are none the agents' messages. Dec 22 2026: a
+/// message sent right after a Stop ran behind ten old background notes, which the agent
+/// worked through for 20 minutes without ever seeing it.
+fn next_turns(conv_id: &str, mode: &str) -> Vec<Turn> {
+    let person = person_turns(conv_id, mode);
+    if !person.is_empty() {
+        return person; // the agents' messages wait in RUNS for the turn after
+    }
+    let agents = RUNS.take_agent_messages(conv_id);
+    agents.map(|text| (text, mode.to_string(), TurnExtras::default())).into_iter().collect()
+}
+
+/// The person's sends that wait: the texts the turn did not take as a steer (one turn),
+/// then each send with files.
+fn person_turns(conv_id: &str, mode: &str) -> Vec<Turn> {
+    let sends = RUNS.take_person_sends(conv_id);
     let queued = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).remove(conv_id).unwrap_or_default();
-    let steer = STEER.lock().unwrap_or_else(|e| e.into_inner());
-    let mut texts: Vec<String> = agents.into_iter().collect();
-    texts.extend(queued.into_iter().filter(|(sid, _)| !steer.was_delivered(conv_id, sid)).map(|(_, text)| text));
+    let mut steer = STEER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut texts = Vec::new();
+    for (sid, text) in queued {
+        if !steer.was_delivered(conv_id, &sid) {
+            // It runs as a turn now: that turn's first tool call must not hand it over again.
+            steer.post(conv_id, &sid, "", true, now());
+            texts.push(text);
+        }
+    }
     let mut out = Vec::new();
     if !texts.is_empty() {
         out.push((texts.join("\n\n"), mode.to_string(), TurnExtras::default()));
@@ -330,7 +352,7 @@ async fn asked_smaller_session(api: &Api, conv_id: &str, since: f64) -> bool {
 /// What runs after a turn: what waited for it ([`next_turns`]), else one carry-on turn when
 /// it asked for a smaller session. Nothing else starts that next turn, so the person's
 /// request sat until they wrote again (Dec 11 2026).
-fn after_turn(conv_id: &str, mode: &str, asked: bool, carried_on: &mut bool) -> Vec<(String, String, TurnExtras)> {
+fn after_turn(conv_id: &str, mode: &str, asked: bool, carried_on: &mut bool) -> Vec<Turn> {
     let waiting = next_turns(conv_id, mode);
     if !waiting.is_empty() || !asked || *carried_on {
         return waiting;
@@ -396,14 +418,9 @@ async fn one_turn(api: &Arc<Api>, conv_id: &str, mode: &str, text: &str, extras:
     String::new()
 }
 
-/// The chat's run: its turn, then whatever came in meanwhile, until a Stop or nothing waits.
-/// Once the chat is idle, its senders and its team hear the run ended. With no `first`
-/// ([`run_waiting`]) the run is for what waits.
-async fn turns(api: Arc<Api>, conv_id: String, mut mode: String, first: Option<(String, TurnExtras)>, cancel: Cancel) {
-    let mut queue = match first {
-        Some((text, extras)) => vec![(text, mode.clone(), extras)],
-        None => next_turns(&conv_id, &mode),
-    };
+/// The chat's run: the turns in `queue`, then whatever came in meanwhile, until a Stop or
+/// nothing waits. Once the chat is idle, its senders and its team hear the run ended.
+async fn turns(api: Arc<Api>, conv_id: String, mut mode: String, mut queue: Vec<Turn>, cancel: Cancel) {
     if queue.is_empty() {
         return; // another run took what waited
     }
@@ -449,7 +466,12 @@ async fn turns(api: Arc<Api>, conv_id: String, mut mode: String, first: Option<(
 /// (someone started it meanwhile) takes it after its own turn instead.
 fn run_waiting(api: Arc<Api>, conv_id: String, mode: String) {
     let (cid, run_id) = (conv_id.clone(), uuid4());
-    let _ = RUNS.start(&cid, &run_id, move |cancel| -> BoxFuture<'static, ()> { Box::pin(turns(api, conv_id, mode, None, cancel)) });
+    let _ = RUNS.start(&cid, &run_id, move |cancel| -> BoxFuture<'static, ()> {
+        Box::pin(async move {
+            let queue = next_turns(&conv_id, &mode);
+            turns(api, conv_id, mode, queue, cancel).await;
+        })
+    });
 }
 
 /// An agent's, a workflow's or the keeper's start of a chat (`start_chat`): the same run as a
@@ -457,7 +479,21 @@ fn run_waiting(api: Arc<Api>, conv_id: String, mode: String) {
 /// slot, and starts with the PC's memory when that is short ([`with_memory_note`]).
 pub async fn agent_turns(api: Arc<Api>, conv_id: String, mode: String, (first, attachments): (String, Vec<Value>), cancel: Cancel) {
     let first = with_memory_note(&api, &conv_id, first).await;
-    turns(api, conv_id, mode, Some((first, TurnExtras { attachments, ..TurnExtras::default() })), cancel).await;
+    let queue = agent_start(&conv_id, &mode, first, attachments);
+    turns(api, conv_id, mode, queue, cancel).await;
+}
+
+/// The turns of a run an agent's message starts: a send of the person's that waits for the
+/// chat goes before it (the notes a stopped chat had waiting start it before its own wake does).
+fn agent_start(conv_id: &str, mode: &str, first: String, attachments: Vec<Value>) -> Vec<Turn> {
+    let mut queue = person_turns(conv_id, mode);
+    if queue.is_empty() || !attachments.is_empty() {
+        // Files go only with a turn of their own: what waits in RUNS is text.
+        queue.push((first, mode.to_string(), TurnExtras { attachments, ..TurnExtras::default() }));
+    } else {
+        RUNS.queue_pending(conv_id, &first);
+    }
+    queue
 }
 
 /// A member's agent-started turn under the memory line: its task starts with the free memory
@@ -536,7 +572,7 @@ async fn run_message(api: &Arc<Api>, conv_id: &str, text: &str, mode: &str, mode
     let extras = TurnExtras { resume, attachments: if resume { Vec::new() } else { attachments.clone() } };
     let run_id = uuid4();
     let (api2, cid, mode2, first) = (Arc::clone(api), conv_id.to_string(), if mode.is_empty() { "agent".to_string() } else { mode.to_lowercase() }, text.clone());
-    match RUNS.start(conv_id, &run_id, move |cancel| turns(api2, cid, mode2, Some((first, extras)), cancel)) {
+    match RUNS.start(conv_id, &run_id, move |cancel| turns(api2, cid, mode2.clone(), vec![(first, mode2, extras)], cancel)) {
         Ok(()) => Ok(run_id),
         Err(_) => {
             let other = other_ai(conv_id, &field(&doc, "model"), &field(&doc, "coding_agent")).await;
@@ -834,6 +870,43 @@ mod tests {
         assert!(RUNS.take_woken(&conv));
         let waiting: Vec<(String, String)> = next_turns(&conv, "agent").into_iter().map(|(text, mode, _)| (text, mode)).collect();
         assert_eq!(waiting, vec![("after the stop".to_string(), "plan".to_string())]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_persons_message_runs_before_what_agents_and_background_runs_left() {
+        let dir = std::env::temp_dir().join(format!("ducky-send-first-{}", uuid4()));
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        let conv = format!("first-{}", uuid4());
+        let texts = |turns: Vec<Turn>| turns.into_iter().map(|(text, _, _)| text).collect::<Vec<_>>();
+        RUNS.start(&conv, "r", |cancel| async move {
+            cancel.wait().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        })
+        .unwrap();
+        RUNS.cancel(&conv, true);
+        // A stopped turn still ending: background notes land, then the person writes.
+        RUNS.queue_pending(&conv, "[Background] tests finished");
+        assert_eq!(queue_person_send(&api, &conv, "how long until it is done?", "agent", Vec::new(), false).await, "queued");
+        assert!(RUNS.wait_for_idle(&conv, Duration::from_secs(5)).await);
+        // A note's own start of the chat, faster than the chat's wake, gives way too.
+        assert_eq!(texts(agent_start(&conv, "agent", "[Background] build finished".into(), Vec::new())), vec!["how long until it is done?"]);
+        assert_eq!(texts(next_turns(&conv, "agent")), vec!["[Background] tests finished\n\n[Background] build finished"]);
+        assert_eq!(texts(agent_start(&conv, "agent", "mail".into(), Vec::new())), vec!["mail"], "nobody waits: it runs");
+        // A workflow's message keeps its pictures: it runs in the same run, after the person's.
+        RUNS.queue_person_send(&conv, "look here first", "agent", Vec::new());
+        let queue = agent_start(&conv, "agent", "describe it".into(), vec![json!({"kind": "image", "name": "shot.png"})]);
+        assert_eq!((queue[0].2.attachments.len(), queue[1].2.attachments.len()), (0, 1));
+        assert_eq!(texts(queue), vec!["look here first", "describe it"]);
+
+        // A text no tool call took runs next, and that turn is not handed it a second time.
+        RUNS.start(&conv, "r2", |cancel| async move { cancel.wait().await }).unwrap();
+        assert_eq!(queue_person_send(&api, &conv, "use blue", "agent", Vec::new(), false).await, "queued");
+        assert!(STEER.lock().unwrap().has_queued(&conv, now()));
+        assert_eq!(texts(next_turns(&conv, "agent")), vec!["use blue"]);
+        assert!(!STEER.lock().unwrap().has_queued(&conv, now()));
+        RUNS.cancel(&conv, true);
+        assert!(RUNS.wait_for_idle(&conv, Duration::from_secs(5)).await);
         let _ = std::fs::remove_dir_all(dir);
     }
 

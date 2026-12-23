@@ -15,6 +15,7 @@ from backend.store.repos import chats
 
 APP = Path(__file__).resolve().parents[2]
 REPLY = "hello from the fake CLI"
+LISTEN = "wait for what I write next"  # the fake CLI works until the person writes again
 
 PLUGIN = {
     "id": "fake-cli",
@@ -26,9 +27,14 @@ PLUGIN = {
     "contributes": {"llm.coding_agents": [{"id": "claude_code", "label": "Claude Code"}]},
 }
 BACKEND = f'''
+import os
+import queue
+from pathlib import Path
 from types import SimpleNamespace
 
 from backend.agent.coding_agents.base import CodingAgentLaunchResult
+
+WROTE = queue.Queue()
 
 
 class Adapter:
@@ -38,8 +44,18 @@ class Adapter:
     def detect(self, *_a, **_kw):
         return SimpleNamespace(available=True, status="ok", version="1")
 
-    def launch(self, **_kw):
-        return CodingAgentLaunchResult(ok=True, effective_mode="agent", reply_text={REPLY!r}, blocks=[])
+    def send_user_message(self, conv_id, steer_id, text):
+        WROTE.put((steer_id, text))
+        return True
+
+    def launch(self, *, prompt, push, **_kw):
+        if {LISTEN!r} not in prompt:
+            return CodingAgentLaunchResult(ok=True, effective_mode="agent", reply_text={REPLY!r}, blocks=[])
+        Path(os.environ["LOCALAPPDATA"], "listening").touch()
+        steer_id, text = WROTE.get(timeout=60)
+        push({{"type": "user_steered", "steer_id": steer_id, "text": text}})
+        return CodingAgentLaunchResult(ok=True, effective_mode="agent", reply_text="heard: " + text,
+                                       blocks=[{{"type": "user", "text": text, "after": ""}}])
 
 
 def register(api):
@@ -96,6 +112,31 @@ def test_a_claude_code_chat_answers(app_env, rust_store) -> None:
     replies = _wait(lambda: [r for r in _replies("cc") if r.strip()], 90, "the coding agent's reply")
     assert REPLY in replies[-1], replies
     assert not any("No LLM provider" in r for r in replies), replies
+
+
+def test_a_message_sent_while_the_agent_works_is_the_persons_own_and_no_tool_result(app_env, rust_store) -> None:
+    # Dec 22 2026: it was pasted into the next tool result, where Claude took the person's words
+    # for a prompt injection and ignored them.
+    from .test_mcp_rust_tools import Agent, _text
+
+    _claude_chat("mid")
+    asked = "how long until it is done?"
+    assert rust_store.call("send_message", "mid", LISTEN, "agent", "claude-opus-5-5")[0] == 200
+    _wait((app_env / "listening").is_file, 90, "the agent's turn")
+    status, sent = rust_store.call("send_message", "mid", asked, "agent", "claude-opus-5-5")
+    assert status == 200 and sent["result"].get("queued"), sent
+    island = app_env / "island"
+    island.mkdir()
+    (island / "notes.txt").write_text("the file's own words", encoding="utf-8")
+    agent = Agent(rust_store, {"conv_id": "mid", "project_root": str(island)})
+    read = _text(agent.call(1, "workspace_read_file", {"path": "notes.txt"}))
+    assert "the file's own words" in read and asked not in read, read
+    assert rust_store.call("wait_for_agent_idle", "mid", 60)[1]["result"] is True
+    # Heard once: a message the agent never confirmed would run again as the next turn.
+    assert _replies("mid") == [f"heard: {asked}"]
+    rows = chats.conv_get("mid", with_messages=True)["messages"]
+    assert [m["role"] for m in rows] == ["user", "assistant"], rows
+    assert [b["text"] for b in rows[-1]["blocks"] if b.get("type") == "user"] == [asked], rows[-1]
 
 
 def test_mail_wakes_an_idle_agent_and_its_sender_hears_back(app_env, rust_store) -> None:

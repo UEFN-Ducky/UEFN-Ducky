@@ -86,6 +86,8 @@ def parse_argv(args: list[str]) -> dict[str, Any]:
             continue
         if arg in ("-p", "--print"):
             opts["print"] = True
+        elif arg == "--replay-user-messages":
+            opts["replay_user_messages"] = True
         elif not arg.startswith("-"):
             opts["positional"].append(arg)
         i += 1
@@ -230,7 +232,7 @@ class Turn:
         self.session_id = opts.get("resume") or opts.get("session_id") or str(uuid.uuid4())
         self.model = opts.get("model") or "claude-haiku-5-5"
         self.interrupted = threading.Event()
-        self.prompts: Queue[str] = Queue()
+        self.prompts: Queue[dict[str, Any]] = Queue()
         self.stdin_closed = threading.Event()
         self.steers: list[str] = []
         self.counts = {"text_deltas": 0, "tool_calls": 0, "ask_user": 0, "messages_read": 0}
@@ -270,11 +272,19 @@ class Turn:
                     self.interrupted.set()
                     break
             elif msg.get("type") == "user":
-                content = (msg.get("message") or {}).get("content")
-                if isinstance(content, list):
-                    content = " ".join(str(b.get("text") or "") for b in content if isinstance(b, dict))
-                self.prompts.put(str(content or ""))
+                self.prompts.put(msg)
         self.stdin_closed.set()
+
+    def read_message(self, msg: dict[str, Any]) -> str:
+        """The text of a user line, read now: with ``--replay-user-messages`` Claude Code repeats
+        the line (its ``uuid`` kept) on stdout at that moment. One it never repeats counts as
+        unread, and Ducky runs it as the next turn."""
+        if self.opts.get("replay_user_messages"):
+            self.out.line({**msg, "isReplay": True, "session_id": self.session_id})
+        content = (msg.get("message") or {}).get("content")
+        if isinstance(content, list):
+            content = " ".join(str(b.get("text") or "") for b in content if isinstance(b, dict))
+        return str(content or "")
 
     def first_prompt(self) -> str:
         if self.opts.get("input_format") != "stream-json":
@@ -282,7 +292,7 @@ class Turn:
         threading.Thread(target=self.read_stdin, name="stub-stdin", daemon=True).start()
         while not self.interrupted.is_set():
             try:
-                return self.prompts.get(timeout=0.1)
+                return self.read_message(self.prompts.get(timeout=0.1))
             except Empty:
                 if self.stdin_closed.is_set():
                     return ""
@@ -292,7 +302,7 @@ class Turn:
         got = []
         while True:
             try:
-                got.append(self.prompts.get_nowait())
+                got.append(self.read_message(self.prompts.get_nowait()))
             except Empty:
                 return got
 

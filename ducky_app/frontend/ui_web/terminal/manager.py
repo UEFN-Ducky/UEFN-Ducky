@@ -66,10 +66,12 @@ _STEER_EVERY_S = 2.0
 _SO_FAR_CHARS = 4096
 # terminal_busy pushes per session: at most one per half second (the last value always goes).
 _BUSY_PUSH_GAP_S = 0.5
-_STEER_NOTE = ("The person sent a message. Read it in this result, then check the command later "
-               "with ducky_terminal_read_output.")
-_STEER_NOTE_APPROVAL = ("The person sent a message. Read it in this result. The command runs once its "
-                        "Allow/Deny card is answered; check it later with ducky_terminal_read_output.")
+# Right after: an agent that takes user messages mid-turn gets it as one (steer.rs, hand_over).
+_STEER_NOTE = ("The person sent a message: it is in this result or comes right after it. Read it, "
+               "then check the command later with ducky_terminal_read_output.")
+_STEER_NOTE_APPROVAL = ("The person sent a message: it is in this result or comes right after it. The "
+                        "command runs once its Allow/Deny card is answered; check it later with "
+                        "ducky_terminal_read_output.")
 # A run the agent said takes expect_minutes comes back still running once it has taken three
 # times that (never before this): Oct 31 2026 a test expected to take a minute held its agent
 # for its whole ten-minute timeout.

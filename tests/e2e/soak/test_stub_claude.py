@@ -139,6 +139,19 @@ def test_a_swarm_turn_parses_with_the_adapters_stream_parser(world):
     assert run["session_id"] == "term-1" and "time.sleep(30)" in run["command"]
 
 
+def test_a_mid_turn_message_is_repeated_as_read_once_and_the_adapter_reports_it(world):
+    log = world.tmp / "stub_log.jsonl"
+    sent = json.loads(_user_line("SOAKMSG-2: use blue"))
+    lines = _user_line("SOAKMSG-1: start") + json.dumps({**sent, "uuid": "m-1"}) + "\n"
+    proc = subprocess.run([*world.argv, "--replay-user-messages"], input=lines, capture_output=True, text=True,
+                          encoding="utf-8", env={**world.env, "STUB_LOG": str(log)}, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    repeated = [row for row in map(json.loads, proc.stdout.splitlines()) if row.get("isReplay")]
+    assert [(row["type"], row.get("uuid"), row["message"]) for row in repeated][1:] == [("user", "m-1", sent["message"])]
+    seen = [json.loads(x) for x in log.read_text(encoding="utf-8").splitlines()]
+    assert [(e["id"], e["path"]) for e in seen if e["kind"] == "message"] == [("SOAKMSG-1", "turn"), ("SOAKMSG-2", "stdin")]
+
+
 def test_a_control_request_interrupt_ends_the_turn_marked_interrupted(world):
     env = {**world.env, "STUB_SCENARIO": "interrupt", "STUB_TURN_S": "120", "STUB_COMMAND_S": "999"}
     proc = subprocess.Popen(world.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,

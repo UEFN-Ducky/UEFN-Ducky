@@ -378,6 +378,28 @@ def test_a_holding_plugins_idle_time_starts_over_with_each_call_to_it(monkeypatc
         keep_alive.release("fakewatch")
 
 
+def test_the_persons_messages_go_to_the_running_agent_until_it_refuses_one() -> None:
+    from backend.agent.coding_agents import proc_exec, runner
+
+    class Adapter:
+        def send_user_message(self, conv_id: str, steer_id: str, text: str) -> bool:
+            got.append((conv_id, steer_id, text))
+            return text != "refuse"
+
+    got: list[tuple[str, str, str]] = []
+    steer = sidecar.handlers(set(), set())["steer"]
+    messages = [{"steer_id": "s1", "text": "how long?"}, {"steer_id": "s2", "text": "refuse"}, {"steer_id": "s3", "text": "later"}]
+    runner._register_messages(object(), "steer-c")  # an adapter without it: the tool result carries them
+    assert steer({"conv_id": "steer-c", "messages": messages}) == {"sent": []}
+    runner._register_messages(Adapter(), "steer-c")
+    try:
+        assert steer({"conv_id": "steer-c", "messages": messages}) == {"sent": ["s1"]}
+        assert got == [("steer-c", "s1", "how long?"), ("steer-c", "s2", "refuse")]
+    finally:
+        proc_exec.set_message_sender("steer-c", None)
+    assert steer({"conv_id": "steer-c", "messages": messages}) == {"sent": []}
+
+
 def test_a_chats_next_turn_loads_the_chat_once_its_stopped_turn_has_ended(monkeypatch) -> None:
     # Dec 10 2026: a turn sent right after a Stop loaded the chat before the stopped turn
     # stored its session id, and ran in a new Claude Code session with no context.

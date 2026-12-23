@@ -519,7 +519,7 @@ async fn own_rpc(api: &Arc<api::Api>, method: &str, params: &serde_json::Map<Str
     let ok = |result: Value| Some(rpc_reply(StatusCode::OK, json!({"result": result})));
     let conv_id = text("conv_id");
     match method {
-        "steer_take" => ok(STEER.lock().unwrap_or_else(|e| e.into_inner()).take(&conv_id, now(), api::uuid4())),
+        "steer_take" => ok(panel_chats::steer::hand_over(&conv_id).await),
         "steer_ack" => {
             let shown = STEER.lock().unwrap_or_else(|e| e.into_inner()).ack(&conv_id, &text("lease_id"));
             if !shown.is_empty() {

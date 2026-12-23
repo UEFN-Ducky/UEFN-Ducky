@@ -20,6 +20,8 @@ _procs_lock = threading.Lock()
 _writers: dict[str, "StdinWriter"] = {}
 # conv id -> the adapter's polite stop (request_stop). Stop asks it first, kills after STOP_GRACE_S.
 _stop_requesters: dict[str, Callable[[], object]] = {}
+# conv id -> the adapter's send_user_message(steer_id, text): a real user message mid-turn.
+_message_senders: dict[str, Callable[[str, str], object]] = {}
 
 STOP_GRACE_S = 15.0
 
@@ -195,6 +197,28 @@ def set_stop_requester(conv_id: str, request_stop: Callable[[], object] | None) 
             _stop_requesters.pop(conv_id, None)
         else:
             _stop_requesters[conv_id] = request_stop
+
+
+def set_message_sender(conv_id: str, send: Callable[[str, str], object] | None) -> None:
+    """Register (or with None clear) the adapter's ``send_user_message`` for this chat's turn."""
+    with _procs_lock:
+        if send is None:
+            _message_senders.pop(conv_id, None)
+        else:
+            _message_senders[conv_id] = send
+
+
+def send_user_message(conv_id: str, steer_id: str, text: str) -> bool:
+    """Give the person's message to the chat's running agent as a user message. False when its
+    adapter can't take one now: the caller puts it in a tool result instead."""
+    with _procs_lock:
+        send = _message_senders.get(conv_id)
+    if send is None:
+        return False
+    try:
+        return send(steer_id, text) is True
+    except Exception:
+        return False
 
 
 def _stop(conv_id: str, proc: subprocess.Popen) -> None:

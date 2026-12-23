@@ -28,6 +28,8 @@ Ops (``crates/backend/src/plugins/sidecar.rs`` is the other end):
   ``{"agent", "conv_id", "ducky_label"}``: who the call is billed to
 - ``coding_agent_turn``: ``{"conv_id", "run_id", "text", "model", "mode"}`` -> one coding agent
   turn of a chat (Claude Code, Codex, ...): ``run_coding_agent_message``, its pushes as event lines
+- ``steer``: ``{"conv_id", "messages": [{"steer_id", "text"}]}`` -> ``{"sent": [steer_id]}``: the
+  person's messages the chat's running agent took as user messages (``proc_exec.send_user_message``)
 - ``model_catalog``: ``{}`` -> ``{"catalog": {...}}``: the coding agents, gateways and their models
   this host knows (``crates/backend/src/agent/providers/models.rs`` ``Catalog``, plus ``billing``)
 - ``memory_report``: ``{"collect", "start_trace", "stop_trace", "top"}`` -> this host's
@@ -491,6 +493,20 @@ def _coding_agent_turn(req: dict[str, Any]) -> Any:
                 del _turn_ended[conv_id]
 
 
+def _steer(req: dict[str, Any]) -> dict[str, list[str]]:
+    """Hand the person's mid-turn messages to the chat's running agent, oldest first. It stops at
+    the first one not taken, so the rest never overtake it."""
+    from backend.agent.coding_agents.proc_exec import send_user_message
+
+    sent: list[str] = []
+    for message in req.get("messages") or []:
+        steer_id = str(message.get("steer_id") or "")
+        if not send_user_message(str(req.get("conv_id") or ""), steer_id, str(message.get("text") or "")):
+            break
+        sent.append(steer_id)
+    return {"sent": sent}
+
+
 def _start_tool_server() -> None:
     """The Python tool server, served on a thread here (as an agent host does): Ducky-Backend's MCP
     passes every tool it doesn't run itself to it (``mcp/passthrough.rs``). A separate
@@ -597,6 +613,7 @@ def handlers(only: set[str], skip: set[str]) -> dict[str, Handler]:
         "prompt_extras": _prompt_extras,
         "gateway_stream": _gateway_stream,
         "coding_agent_turn": _coding_agent_turn,
+        "steer": _steer,
         "model_catalog": _model_catalog,
         "memory_report": _memory_report,
         "team_sync_flush": _team_sync_flush,

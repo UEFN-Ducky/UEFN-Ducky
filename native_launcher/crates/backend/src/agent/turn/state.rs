@@ -318,13 +318,15 @@ impl Runs {
         state.wake_after_stop(conv_id);
     }
 
-    /// What waited for the chat's turn: the agent messages, joined as one turn's text, and
-    /// the person's sends, oldest first.
-    pub fn take_pending(&self, conv_id: &str) -> (Option<String>, Vec<Value>) {
-        let mut state = self.lock();
-        let texts = state.pending.remove(conv_id).unwrap_or_default();
-        let sends = state.person_sends.remove(conv_id).unwrap_or_default();
-        ((!texts.is_empty()).then(|| texts.join("\n\n")), sends)
+    /// The agent messages that waited for the chat's turn, joined as one turn's text.
+    pub fn take_agent_messages(&self, conv_id: &str) -> Option<String> {
+        let texts = self.lock().pending.remove(conv_id).unwrap_or_default();
+        (!texts.is_empty()).then(|| texts.join("\n\n"))
+    }
+
+    /// The person's sends that waited for the chat's turn, oldest first.
+    pub fn take_person_sends(&self, conv_id: &str) -> Vec<Value> {
+        self.lock().person_sends.remove(conv_id).unwrap_or_default()
     }
 
     /// Keep a send for a chat with no model (`_hold_for_model`); how many it holds now.
@@ -395,7 +397,7 @@ mod tests {
         assert!(runs.wait_for_idle("c", Duration::from_secs(5)).await);
         // Not the person's Stop: that one drops what waited.
         assert!(runs.live_run_ids().is_empty() && !runs.cancel("c", false));
-        assert_eq!(runs.take_pending("c"), (Some("a\n\nb".into()), vec![]));
+        assert_eq!(runs.take_agent_messages("c").as_deref(), Some("a\n\nb"));
     }
 
     #[tokio::test]
@@ -437,7 +439,7 @@ mod tests {
         runs.queue_pending("c", "after the stop");
         assert!(runs.wait_for_idle("c", Duration::from_secs(5)).await && !runs.is_stopping("c"));
         assert!(runs.take_woken("c") && !runs.take_woken("c"), "once");
-        assert_eq!(runs.take_pending("c").0.as_deref(), Some("before the stop\n\nafter the stop"));
+        assert_eq!(runs.take_agent_messages("c").as_deref(), Some("before the stop\n\nafter the stop"));
 
         // The person's second Stop drops what came after the first, and its wake.
         runs.start("c", "r2", slow).unwrap();
@@ -446,7 +448,7 @@ mod tests {
         runs.cancel("c", true);
         assert!(runs.wait_for_idle("c", Duration::from_secs(5)).await);
         assert!(!runs.take_woken("c"));
-        assert_eq!(runs.take_pending("c"), (None, vec![]));
+        assert!(runs.take_agent_messages("c").is_none() && runs.take_person_sends("c").is_empty());
 
         // A run that starts takes what waits itself: its end has nothing left to wake.
         runs.start("c", "r3", slow).unwrap();

@@ -64,6 +64,12 @@ pub async fn start(api: &Arc<Api>, cmd: sidecar::HostCommand, now: bool) {
         if crate::notify::forwarded(&event) {
             return; // the host has no window to show it with
         }
+        if event["type"] == "context_tokens" {
+            // The session size after a step, for the next tool result; the panel never sees it.
+            let conv_id = event["conv_id"].as_str().unwrap_or_default();
+            crate::panel_chats::context_checkpoint::note_live(conv_id, event["tokens"].as_i64().unwrap_or(0));
+            return;
+        }
         if let Some(api) = push.upgrade() {
             // A coding agent's turn ends here (it runs in the host): its `chat.turn`.
             let run_id = event["run_id"].as_str().filter(|id| !id.is_empty() && event["type"] == "agent_stopped").map(str::to_string);
@@ -75,6 +81,11 @@ pub async fn start(api: &Arc<Api>, cmd: sidecar::HostCommand, now: bool) {
             }
             if let Some((run_id, failed)) = host_tool_count(&event) {
                 crate::api::usage_events::turn_tool(&run_id, failed);
+            }
+            if event["type"] == "user_steered" {
+                // The agent read a message of the person's: it never runs again as the next turn.
+                let text = |key: &str| event[key].as_str().unwrap_or_default();
+                crate::panel_chats::steer::STEER.lock().unwrap_or_else(|e| e.into_inner()).arrived(text("conv_id"), text("steer_id"));
             }
             panel_methods::host_event(&event);  // before the window hears it and re-reads
             if host_plugins_changed(&event) {

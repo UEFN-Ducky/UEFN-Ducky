@@ -5,9 +5,10 @@
 //!
 //! State per chat in `workspace_state`, key `context_checkpoint:<conv>`:
 //! `{told, answered, answer, reason, repeats, at}` (tokens of the last checkpoint told and
-//! the last one answered).
+//! the last one answered), or `{shrunk_at}` once a turn started on a smaller session.
 
-use std::sync::LazyLock;
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -24,6 +25,20 @@ const TABLE: &str = "workspace_state";
 const MIN_REASON: usize = 10;
 
 static KEEP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?im)^[\s>*_`-]*CONTEXT\s*:\s*keep\s*[-:\u{2013}\u{2014}]\s*(.+)$").expect("keep pattern"));
+
+/// The running turns' session size after their last step, until a tool result takes it.
+static LIVE: LazyLock<Mutex<HashMap<String, i64>>> = LazyLock::new(Mutex::default);
+
+/// The agent's step reported its session size (the plugin host's `context_tokens` event).
+pub fn note_live(conv_id: &str, tokens: i64) {
+    if !conv_id.is_empty() && tokens > 0 {
+        LIVE.lock().unwrap_or_else(|e| e.into_inner()).insert(conv_id.to_string(), tokens);
+    }
+}
+
+fn take_live(conv_id: &str) -> Option<i64> {
+    LIVE.lock().unwrap_or_else(|e| e.into_inner()).remove(conv_id)
+}
 
 fn key(conv_id: &str) -> String {
     format!("context_checkpoint:{conv_id}")
@@ -141,6 +156,42 @@ pub async fn mark_answered(store: &Store, conv_id: &str, answer: &str, reason: &
     save(store, conv_id, doc).await;
 }
 
+/// The agent asked for a smaller session and its next turn has not applied that yet.
+async fn shrink_asked(store: &Store, conv_id: &str) -> bool {
+    for ask in ["compact_session", "fresh_session"] {
+        if matches!(kv::get_doc(store, TABLE, format!("{ask}:{conv_id}")).await, Ok(Some(_))) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The session is smaller than the last checkpoint told: it was compacted. The checkpoints
+/// above its new size fire again; one it already sits on does not, or a small window would be
+/// asked to compact right after every compact.
+fn settle(state: &mut Map<String, Value>, used: i64, marks: &[i64]) -> bool {
+    if int(state.get("told").unwrap_or(&Value::Null)) <= used {
+        return false;
+    }
+    let at = marks.iter().copied().filter(|m| *m <= used).max().unwrap_or(0);
+    state.clear();
+    if at > 0 {
+        state.insert("told".into(), json!(at));
+        state.insert("answered".into(), json!(at));
+    }
+    true
+}
+
+/// The chat's recorded size is from before its session was made smaller.
+fn stale(state: &Map<String, Value>, conv: &Value) -> bool {
+    let shrunk = state.get("shrunk_at").and_then(Value::as_f64).unwrap_or(0.0);
+    shrunk > 0.0 && conv["coding_agent_stats"]["updated"].as_f64().unwrap_or(0.0) <= shrunk
+}
+
+fn shrunk_now() -> Map<String, Value> {
+    Map::from_iter([("shrunk_at".to_string(), json!(crate::store::now()))])
+}
+
 /// What the turn about to start gets.
 #[derive(Debug, Default, PartialEq)]
 pub struct Prep {
@@ -162,6 +213,7 @@ pub fn decide(state: &mut Map<String, Value>, used: i64, window: i64, shares: &[
         state.clear();
         return Prep::default();
     }
+    settle(state, used, &marks);
     let told = int(state.get("told").unwrap_or(&Value::Null));
     let answered = int(state.get("answered").unwrap_or(&Value::Null));
     let mut prep = Prep::default();
@@ -223,8 +275,19 @@ pub async fn prepare_turn(store: &Store, conv: &Value, settings: &Map<String, Va
         return Prep::default();
     }
     let mut state = load(store, &conv_id).await;
+    if shrink_asked(store, &conv_id).await {
+        // This turn applies it: the size on record is the one it leaves behind.
+        save(store, &conv_id, shrunk_now()).await;
+        return Prep::default();
+    }
+    if stale(&state, conv) {
+        return Prep::default();
+    }
     let before = state.clone();
     let prep = decide(&mut state, used, window, &shares, &last_reply(conv), facts, crate::store::now());
+    if prep.compact {
+        state = shrunk_now();
+    }
     if state != before {
         if state.is_empty() {
             let _ = kv::delete_doc(store, TABLE, key(&conv_id)).await;
@@ -239,6 +302,7 @@ pub async fn prepare_turn(store: &Store, conv: &Value, settings: &Map<String, Va
 /// top, and whether Ducky compacts the session first.
 pub async fn for_turn(api: &crate::api::Api, conv: &Value, text: String) -> (String, bool) {
     use crate::agent::turn::pricing::{Gateways, Models};
+    let _ = take_live(&pystr(&conv["id"])); // the last turn's
     let Ok(store) = api.repos.store().await else { return (text, false) };
     let settings = crate::api::settings::load(api).await.map(|l| l.fields).unwrap_or_default();
     let (used, mut window) = sizes(conv);
@@ -268,14 +332,25 @@ pub async fn for_turn(api: &crate::api::Api, conv: &Value, text: String) -> (Str
     (text, prep.compact)
 }
 
+/// The checkpoint note for a tool result of `conv_id`'s running turn, "" for none: asked only
+/// when a step reported a new session size.
+pub async fn for_tool_result(api: &crate::api::Api, conv_id: &str) -> String {
+    match take_live(conv_id) {
+        Some(tokens) => take_mid_turn(api, conv_id, tokens, 0).await,
+        None => String::new(),
+    }
+}
+
 /// Mid-turn: the running turn of `conv_id` reports `tokens` of a `window`. The note when a
 /// checkpoint is newly crossed (it rides on the agent's next tool result), else "".
 pub async fn take_mid_turn(api: &crate::api::Api, conv_id: &str, tokens: i64, window: i64) -> String {
     let Ok(store) = api.repos.store().await else { return String::new() };
     let settings = crate::api::settings::load(api).await.map(|l| l.fields).unwrap_or_default();
     let Some(shares) = settings_shares(&settings) else { return String::new() };
+    if shrink_asked(store, conv_id).await {
+        return String::new(); // it answered already; its next turn is smaller
+    }
     let mut state = load(store, conv_id).await;
-    let told = int(state.get("told").unwrap_or(&Value::Null));
     let (chats, who) = match (api.repos.chats().await, api.repos.who().await) {
         (Ok(c), Ok(w)) => (c, w),
         _ => return String::new(),
@@ -283,6 +358,10 @@ pub async fn take_mid_turn(api: &crate::api::Api, conv_id: &str, tokens: i64, wi
     let head = chats.conv_get(who.clone(), conv_id.to_string(), None, false).await.ok().flatten().unwrap_or(Value::Null);
     // The window the last turn reported; the default (1M) before any.
     let window = if window > 0 { window } else { sizes(&head).1 };
+    if settle(&mut state, tokens, &checkpoints(window, &shares)) {
+        save(store, conv_id, state.clone()).await;
+    }
+    let told = int(state.get("told").unwrap_or(&Value::Null));
     let Some((level, at)) = crossed(tokens, window, told, &shares) else { return String::new() };
     let conv = chats.conv_get(who, conv_id.to_string(), None, true).await.ok().flatten().unwrap_or(head);
     let plan = crate::agent::plans::store::stored_plan(api, conv_id).await.ok().flatten();
@@ -403,6 +482,73 @@ mod tests {
         assert_eq!(p, Prep::default());
         assert!(st.is_empty());
         assert!(decide(&mut st, 300_000, M, &SHARES, "", &f, 9.0).note.contains("checkpoint 300K"));
+    }
+
+    #[test]
+    fn a_session_compacted_mid_turn_starts_its_checkpoints_over() {
+        let f = Facts::default();
+        let told = |at: i64| Map::from_iter([("told".to_string(), json!(at))]);
+        // Told 500K, compacted, grown to 446K: 500K is not asked about again.
+        let mut st = told(500_000);
+        assert_eq!(decide(&mut st, 446_000, M, &SHARES, "", &f, 1.0), Prep::default());
+        assert!(decide(&mut st, 505_000, M, &SHARES, "", &f, 2.0).note.contains("checkpoint 500K"));
+        // Down to 80K: every checkpoint fires again.
+        let marks = checkpoints(M, &SHARES);
+        let mut st = told(700_000);
+        assert!(settle(&mut st, 80_000, &marks) && st.is_empty());
+        assert!(!settle(&mut st, 80_000, &marks));
+        // A small window whose compacted session still sits on a checkpoint is not asked again.
+        let mut st = told(140_000);
+        assert_eq!(decide(&mut st, 65_000, 200_000, &SHARES, "", &f, 3.0), Prep::default());
+        assert_eq!(crossed(65_000, 200_000, int(&st["told"]), &SHARES), None);
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_compacts_first_is_not_told_the_old_size() {
+        let dir = std::env::temp_dir().join(format!("ducky-checkpoint-{}", crate::api::uuid4()));
+        let repos = crate::store::http::Repos::new(dir.clone());
+        let store = repos.store().await.unwrap();
+        let (settings, facts) = (Map::new(), Facts::default());
+        let conv = |used: i64, updated: f64| json!({"id": "c1", "messages": [], "coding_agent_stats": {"context_tokens": used, "context_limit": M, "updated": updated}});
+        let now = crate::store::now();
+        // The agent asked to compact at 863K, told only about 300K.
+        save(store, "c1", Map::from_iter([("told".to_string(), json!(300_000)), ("answered".to_string(), json!(300_000))])).await;
+        kv::set_doc(store, TABLE, "compact_session:c1".to_string(), json!({"at": now})).await.unwrap();
+        assert_eq!(prepare_turn(store, &conv(863_000, now), &settings, &facts).await, Prep::default());
+        // The runner took the ask, and that turn was stopped before it reported a size.
+        kv::delete_doc(store, TABLE, "compact_session:c1".to_string()).await.unwrap();
+        assert_eq!(prepare_turn(store, &conv(863_000, now), &settings, &facts).await, Prep::default());
+        // A size reported since counts again.
+        assert!(prepare_turn(store, &conv(310_000, now + 60.0), &settings, &facts).await.note.contains("checkpoint 300K"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_crossed_mid_turn_rides_on_one_tool_result() {
+        let dir = std::env::temp_dir().join(format!("ducky-checkpoint-{}", crate::api::uuid4()));
+        let api = crate::api::Api::new(std::sync::Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        let conv = format!("live-{}", crate::api::uuid4());
+        let identity = json!({"conv_id": conv});
+        let plain = json!({"content": [{"type": "text", "text": "ok"}]});
+        let result = || crate::mcp::gates::with_steer(&api, &identity, plain.clone());
+        note_live(&conv, 200_000);
+        assert_eq!(result().await, plain, "below the first checkpoint");
+        note_live(&conv, 710_000);
+        let told = result().await;
+        assert!(told["content"][1]["text"].as_str().unwrap().starts_with("[Ducky context checkpoint] Your session holds 710K"));
+        note_live(&conv, 720_000);
+        assert_eq!(result().await, plain, "told once");
+        // Claude Code compacted it on its own, inside the turn: 300K is told again.
+        note_live(&conv, 80_000);
+        assert_eq!(result().await, plain);
+        note_live(&conv, 301_000);
+        assert!(result().await["content"][1]["text"].as_str().unwrap().contains("checkpoint 300K"));
+        // It asked to compact: nothing more until the next turn.
+        let store = api.repos.store().await.unwrap();
+        kv::set_doc(store, TABLE, format!("compact_session:{conv}"), json!({"at": 1.0})).await.unwrap();
+        note_live(&conv, 505_000);
+        assert_eq!(result().await, plain);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

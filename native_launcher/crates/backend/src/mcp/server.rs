@@ -439,7 +439,7 @@ impl Session {
         if !counted {
             gates::after(api, name, arguments, &self.identity, &result, started, timed_out).await;
         }
-        Some(gates::with_steer(api, &self.identity, result))
+        Some(gates::with_steer(api, &self.identity, result).await)
     }
 
     /// A tool a plugin host lists, on that host's sidecar, behind the same gates; None = no
@@ -455,7 +455,7 @@ impl Session {
         let started = Instant::now();
         let result = super::dispatch::plugin_call(name.to_string(), arguments.clone()).await;
         gates::after(api, name, arguments, &self.identity, &result, started, false).await;
-        Some(gates::with_steer(api, &self.identity, result))
+        Some(gates::with_steer(api, &self.identity, result).await)
     }
 }
 
