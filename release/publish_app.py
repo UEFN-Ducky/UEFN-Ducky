@@ -7,7 +7,8 @@ Default flow (always bumps):
      (custom Ducky host only when Authenticode is configured — unsigned host
      embeds+extracts an EXE and Defender treats it as a dropper). Signing
      (release/sign_windows.py, DUCKY_SIGN_PROVIDER in the .env) covers the app
-     EXEs, the Inno engine + its uninstaller and the Ducky Setup host.
+     EXEs, every other unsigned .exe/.dll/.pyd of the one-dir build, the Inno
+     engine + its uninstaller and the Ducky Setup host.
   2. Direct-to-S3: ticket → PUT Setup.exe → complete → poll job
      (falls back to multipart POST /api/v1/files/app-release if ticket API missing)
   3. MCP uds_app_release on that same site   (latest-only version + url + sha256)
@@ -514,11 +515,14 @@ def build_setup(*, require_sign: bool = False, bump: bool = True) -> str:
 
         with timed("uninstaller"):
             build_uninstaller(ROOT / "dist" / f"UEFN-Ducky-{version}")
-    # Sign the app EXEs before Inno packs them, so the installed copies are signed.
+    # Sign the app EXEs before Inno packs them, so the installed copies are signed, and
+    # every other program file Windows does not accept as signed (ffmpeg, winpty, the WebView
+    # parts, Python packages): 1.2.549 shipped 56 of them unsigned.
     cmd = [sys.executable, str(ROOT / "release" / "sign_windows.py")]
     if require_sign:
         cmd.append("--require")
     cmd.extend(str(p) for p in payload_exes(version))
+    cmd.extend(["--unsigned-in", str(ROOT / "dist" / f"UEFN-Ducky-{version}")])
     print("=== Authenticode sign (payload) ===")
     with timed("sign payload"):
         subprocess.run(cmd, check=True, cwd=str(ROOT))
@@ -547,7 +551,7 @@ def build_arm64_setup(version: str, *, require_sign: bool) -> Path:
         from build_web_setup import build_uninstaller
 
         build_uninstaller(arm)
-    sign_exes(sorted(arm.glob("*.exe")), require_sign=require_sign, what="arm64 payload")
+    sign_exes(sorted(arm.glob("*.exe")), require_sign=require_sign, what="arm64 payload", folders=[arm])
     setup = arm64_setup_path(version)
     # Packing reuses dist/Setup-engine.exe; the steps after it (the installer panel check,
     # the upload) read the x64 engine there, so it goes back once the arm64 Setup is made.
@@ -578,11 +582,14 @@ def arm64_setup_path(version: str) -> Path:
     return ROOT / "dist" / f"UEFN-Ducky-Setup-{version}-arm64.exe"
 
 
-def sign_exes(paths: list[Path], *, require_sign: bool, what: str) -> None:
+def sign_exes(paths: list[Path], *, require_sign: bool, what: str, folders: list[Path] | None = None) -> None:
+    """Sign ``paths``, and every program file under ``folders`` that is not validly signed."""
     cmd = [sys.executable, str(ROOT / "release" / "sign_windows.py")]
     if require_sign:
         cmd.append("--require")
     cmd.extend(str(p) for p in paths)
+    for folder in folders or []:
+        cmd.extend(["--unsigned-in", str(folder)])
     print(f"=== Authenticode sign ({what}) ===")
     subprocess.run(cmd, check=True, cwd=str(ROOT))
 

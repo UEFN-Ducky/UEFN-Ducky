@@ -38,6 +38,9 @@ Usage:
   py release/sign_windows.py --check                    # ready to sign? (plain words)
   py release/sign_windows.py --check dist/UEFN-Ducky-Setup-1.2.343.exe   # + who signed it
   py release/sign_windows.py --require dist/UEFN-Ducky-Setup-1.2.343.exe
+  py release/sign_windows.py --unsigned-in dist/UEFN-Ducky-1.2.551   # every unsigned .exe/.dll/.pyd
+  py release/sign_windows.py --list-unsigned dist/UEFN-Ducky-1.2.551 # list them, sign nothing
+  py release/sign_windows.py --plugin-zip x-compiled.ducky-plugin.zip --out signed/   # a plugin's .pyd
 
 Exit codes:
   0  signed / ready (or skipped because signing is off and --require not set)
@@ -391,8 +394,14 @@ def _redacted(cmd: list[str]) -> str:
 
 
 def sign_file(path: Path, *, signtool: Path) -> None:
-    if not path.is_file():
-        raise SystemExit(f"Cannot sign missing file: {path}")
+    sign_batch([path], signtool=signtool)
+
+
+def sign_batch(paths: list[Path], *, signtool: Path) -> None:
+    """One signtool run for ``paths``: one sign-in and one timestamp round for the lot."""
+    for path in paths:
+        if not path.is_file():
+            raise SystemExit(f"Cannot sign missing file: {path}")
     with tempfile.TemporaryDirectory(prefix="ducky-sign-") as tmp:
         mode = signing_mode()
         cmd = [
@@ -407,7 +416,7 @@ def sign_file(path: Path, *, signtool: Path) -> None:
             timestamp_url(),
             *_credential_args(mode, Path(tmp)),
             *extra_args(),
-            str(path),
+            *(str(p) for p in paths),
         ]
         # Never print the password: the /p value is redacted in the log.
         print(f"  signtool: {_redacted(cmd)}")
@@ -446,16 +455,189 @@ def signature_info(path: Path) -> dict:
 
 
 def verify_file(path: Path, *, signtool: Path) -> None:
-    subprocess.run([str(signtool), "verify", "/pa", str(path)], check=True)
+    verify_batch([path], signtool=signtool)
+
+
+def verify_batch(paths: list[Path], *, signtool: Path) -> None:
+    subprocess.run([str(signtool), "verify", "/pa", *(str(p) for p in paths)], check=True)
     want = _env("DUCKY_SIGNING_PROFILE_EKU")
     if want:
-        info = signature_info(path)
-        if want not in info["eku"]:
-            raise SystemExit(
-                f"{path.name} is signed by {info.get('subject') or 'nobody'}, whose certificate lacks "
-                f"DUCKY_SIGNING_PROFILE_EKU {want} (it has: {', '.join(info['eku']) or 'none'})"
-            )
-        print(f"  signer EKU {want}: ok")
+        found = signature_statuses(paths)
+        for path in paths:
+            info = found.get(path) or {}
+            eku = info.get("eku") or []
+            if want not in eku:
+                raise SystemExit(
+                    f"{path.name} is signed by {info.get('subject') or 'nobody'}, whose certificate lacks "
+                    f"DUCKY_SIGNING_PROFILE_EKU {want} (it has: {', '.join(eku) or 'none'})"
+                )
+        print(f"  signer EKU {want}: ok ({len(paths)} file(s))")
+
+
+# ---------------------------------------------------------------------------
+# Every program file of a build, not only its EXEs: the DLLs (ffmpeg, winpty, the WebView
+# parts) and Python's .pyd modules. An antivirus treats an unsigned one as an unknown program.
+# ---------------------------------------------------------------------------
+
+PROGRAM_SUFFIXES = (".exe", ".dll", ".pyd")
+# Files per signtool run, and per Get-AuthenticodeSignature run (one PowerShell start each).
+SIGN_BATCH = 40
+PROBE_BATCH = 300
+
+_STATUS_PROBE = r"""
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+foreach ($p in [System.IO.File]::ReadAllLines($env:DUCKY_PROBE_LIST, [System.Text.Encoding]::UTF8)) {
+  if (-not $p) { continue }
+  try {
+    $s = Get-AuthenticodeSignature -LiteralPath $p -ErrorAction Stop
+    $c = $s.SignerCertificate
+    $eku = @()
+    if ($c) { $eku = @($c.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.37' } | ForEach-Object { $_.EnhancedKeyUsages } | ForEach-Object { $_.Value }) }
+    [pscustomobject]@{ path = $p; status = "$($s.Status)"; subject = $(if ($c) { $c.Subject } else { '' }); eku = $eku } | ConvertTo-Json -Compress
+  } catch {
+    [pscustomobject]@{ path = $p; status = 'Unknown'; subject = ''; eku = @() } | ConvertTo-Json -Compress
+  }
+}
+"""
+
+
+def program_files(folder: Path) -> list[Path]:
+    """Every .exe, .dll and .pyd under ``folder``, subfolders included."""
+    return sorted(p for p in folder.rglob("*") if p.suffix.lower() in PROGRAM_SUFFIXES and p.is_file())
+
+
+def signature_statuses(paths: list[Path], *, run=None) -> dict[Path, dict]:
+    """Get-AuthenticodeSignature for many files, PROBE_BATCH per PowerShell start:
+    ``{path: {status, subject, eku}}``. A file it could not read counts as Unknown."""
+    run = run or subprocess.run
+    out: dict[Path, dict] = {}
+    for start in range(0, len(paths), PROBE_BATCH):
+        chunk = paths[start:start + PROBE_BATCH]
+        rows: dict[str, dict] = {}
+        with tempfile.TemporaryDirectory(prefix="ducky-probe-") as tmp:
+            listing = Path(tmp) / "files.txt"
+            listing.write_text("\n".join(str(p) for p in chunk), encoding="utf-8")
+            try:
+                proc = run(
+                    ["powershell", "-NoProfile", "-NonInteractive", "-Command", _STATUS_PROBE],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    env={**os.environ, "DUCKY_PROBE_LIST": str(listing)},
+                    timeout=120 + 2 * len(chunk),
+                )
+                stdout = proc.stdout or ""
+            except (OSError, subprocess.TimeoutExpired):
+                stdout = ""
+        for line in stdout.splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and row.get("path"):
+                eku = row.get("eku") or []
+                row["eku"] = [eku] if isinstance(eku, str) else list(eku)
+                rows[str(row["path"])] = row
+        for path in chunk:
+            out[path] = rows.get(str(path)) or {"status": "Unknown", "subject": "", "eku": []}
+    return out
+
+
+def unsigned_program_files(places: list[Path], *, statuses=None) -> list[Path]:
+    """The program files in ``places`` (folders, searched with their subfolders, or files)
+    whose signature Windows does not accept: unsigned, broken or untrusted. Files Microsoft,
+    the Python Software Foundation or we already signed (status Valid) are left alone."""
+    statuses = statuses or signature_statuses
+    files: list[Path] = []
+    seen: set[str] = set()
+    for place in places:
+        if place.is_dir():
+            found = program_files(place)
+        elif place.is_file() and place.suffix.lower() in PROGRAM_SUFFIXES:
+            found = [place]
+        else:
+            found = []
+        for path in found:
+            key = os.path.normcase(str(path.resolve()))
+            if key not in seen:
+                seen.add(key)
+                files.append(path)
+    if not files:
+        return []
+    info = statuses(files)
+    return [p for p in files if (info.get(p) or {}).get("status") != "Valid"]
+
+
+def sign_files(paths: list[Path], *, signtool: Path, batch: int = SIGN_BATCH) -> None:
+    """Sign and verify ``paths``, ``batch`` files per signtool run."""
+    for start in range(0, len(paths), batch):
+        chunk = paths[start:start + batch]
+        print(f"=== Sign {len(chunk)} file(s): {', '.join(p.name for p in chunk)} ===")
+        sign_batch(chunk, signtool=signtool)
+        verify_batch(chunk, signtool=signtool)
+        print(f"  ok: {len(chunk)} file(s)")
+
+
+# ---------------------------------------------------------------------------
+# A compiled Store plugin's zip: its .pyd (and any .dll / .exe) signed, the zip given back
+# with the same entries in the same order. The Store checksums the zip it is sent, so this
+# runs before publishing (.github/workflows/sign-plugin.yml).
+# ---------------------------------------------------------------------------
+
+
+def _extract_zip(zip_path: Path, dest: Path) -> None:
+    """Unpack ``zip_path`` into ``dest``, refusing an entry that would land outside it."""
+    import zipfile
+
+    root = dest.resolve()
+    with zipfile.ZipFile(zip_path) as zf:
+        for info in zf.infolist():
+            target = (root / info.filename).resolve()
+            if target != root and root not in target.parents:
+                raise SystemExit(f"{zip_path.name}: entry {info.filename!r} points outside the zip")
+            zf.extract(info, root)
+
+
+def plugin_zip_programs(zip_path: Path, workdir: Path, *, statuses=None) -> list[Path]:
+    """Unpack a plugin zip into ``workdir``; return its program files (the compiled .pyd
+    first of all, in any subfolder) that are not validly signed yet."""
+    _extract_zip(zip_path, workdir)
+    return unsigned_program_files([workdir], statuses=statuses)
+
+
+def repack_zip(original: Path, folder: Path, out: Path) -> None:
+    """Write ``out`` with ``original``'s entries, in its order and with its dates, read back
+    from ``folder`` (where it was unpacked and its files signed)."""
+    import zipfile
+
+    tmp = out.with_name(out.name + ".tmp")
+    with zipfile.ZipFile(original) as src, zipfile.ZipFile(tmp, "w") as dst:
+        for info in src.infolist():
+            entry = zipfile.ZipInfo(info.filename, date_time=info.date_time)
+            entry.external_attr = info.external_attr
+            entry.compress_type = zipfile.ZIP_STORED if info.compress_type == zipfile.ZIP_STORED else zipfile.ZIP_DEFLATED
+            data = b"" if info.is_dir() else (folder / info.filename).read_bytes()
+            dst.writestr(entry, data)
+    with zipfile.ZipFile(tmp) as check:
+        bad = check.testzip()
+    if bad:
+        tmp.unlink()
+        raise SystemExit(f"{out.name}: the repacked zip failed its CRC check at {bad}")
+    os.replace(tmp, out)
+
+
+def sign_plugin_zip(zip_path: Path, out: Path, *, signtool: Path, statuses=None, sign=None) -> list[str]:
+    """Sign the unsigned program files inside a plugin zip and write the result to ``out``.
+    Returns their names inside the zip; a zip with none is copied unchanged."""
+    sign = sign or sign_files
+    with tempfile.TemporaryDirectory(prefix="ducky-plugin-sign-") as tmp:
+        work = Path(tmp)
+        picked = plugin_zip_programs(zip_path, work, statuses=statuses)
+        names = [p.relative_to(work).as_posix() for p in picked]
+        if picked:
+            sign(picked, signtool=signtool)
+            repack_zip(zip_path, work, out)
+        elif zip_path.resolve() != out.resolve():
+            shutil.copy2(zip_path, out)
+    return names
 
 
 # ---------------------------------------------------------------------------
@@ -852,6 +1034,29 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("files", nargs="*", type=Path, help="EXE paths to sign (or, with --check, to inspect)")
     parser.add_argument(
+        "--unsigned-in",
+        action="append",
+        type=Path,
+        default=[],
+        metavar="FOLDER",
+        help="Also sign every .exe, .dll and .pyd under FOLDER whose signature is not valid",
+    )
+    parser.add_argument(
+        "--list-unsigned",
+        action="store_true",
+        help="List the program files in the given folders or files that are not validly signed "
+        "(exit 1 when there are any); signs nothing",
+    )
+    parser.add_argument(
+        "--plugin-zip",
+        action="append",
+        type=Path,
+        default=[],
+        metavar="ZIP",
+        help="Sign the unsigned program files inside this plugin zip and write it to --out",
+    )
+    parser.add_argument("--out", type=Path, default=None, help="Folder the signed plugin zips go to")
+    parser.add_argument(
         "--require",
         action="store_true",
         help="Fail if signing is not configured (refuse an unsigned publish)",
@@ -880,8 +1085,21 @@ def main() -> None:
             print("Ready: a release will sign the app, the setup engine and the Ducky Setup installer.")
         raise SystemExit(2 if not signing_configured() else (1 if missing else 0))
 
-    if not args.files:
+    if args.list_unsigned:
+        unsigned = unsigned_program_files(args.files)
+        for path in unsigned:
+            print(f"  unsigned: {path}")
+        print(f"{len(unsigned)} program file(s) not validly signed")
+        raise SystemExit(1 if unsigned else 0)
+
+    if args.plugin_zip and args.out is None:
+        raise SystemExit("--plugin-zip needs --out (the folder the signed zips go to)")
+    if not (args.files or args.unsigned_in or args.plugin_zip):
         raise SystemExit("Pass one or more EXE paths to sign (or --check / --self-check)")
+
+    if args.plugin_zip and not signing_configured():
+        print("--plugin-zip: no Windows code signing configured, so nothing would be signed", file=sys.stderr)
+        raise SystemExit(2)
 
     if not signing_configured():
         msg = (
@@ -902,11 +1120,25 @@ def main() -> None:
             "(winget install -e --id Microsoft.WindowsSDK.10.0.26100), or set DUCKY_SIGNTOOL."
         )
 
-    for path in args.files:
-        print(f"=== Sign {path.name} ===")
-        sign_file(path, signtool=signtool)
-        verify_file(path, signtool=signtool)
-        print(f"  ok: {path.name}")
+    if args.plugin_zip:
+        args.out.mkdir(parents=True, exist_ok=True)
+        for zip_path in args.plugin_zip:
+            print(f"=== Plugin {zip_path.name} ===")
+            names = sign_plugin_zip(zip_path, args.out / zip_path.name, signtool=signtool)
+            print(f"  signed {len(names)} file(s): {', '.join(names) or 'none needed'}")
+        return
+
+    todo: list[Path] = []
+    seen: set[str] = set()
+    found = unsigned_program_files(args.unsigned_in) if args.unsigned_in else []
+    for path in [*args.files, *found]:
+        key = os.path.normcase(str(path.resolve()))
+        if key not in seen:
+            seen.add(key)
+            todo.append(path)
+    if args.unsigned_in:
+        print(f"  {len(found)} program file(s) under {', '.join(str(f) for f in args.unsigned_in)} need signing")
+    sign_files(todo, signtool=signtool)
 
 
 if __name__ == "__main__":

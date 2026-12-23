@@ -63,3 +63,110 @@ def test_a_stable_upload_refuses_an_unsigned_build(monkeypatch):
     pa.refuse_unsigned_stable({"signed": "yes"}, "stable", allow_unsigned=False)
     pa.refuse_unsigned_stable({"signed": "no"}, "beta", allow_unsigned=False)
     pa.refuse_unsigned_stable({"signed": "no"}, "stable", allow_unsigned=True)
+
+
+def _fake_statuses(paths):
+    """Stands in for Get-AuthenticodeSignature: a file that reads SIGNED is validly signed."""
+    return {p: {"status": "Valid" if p.read_bytes() == b"SIGNED" else "NotSigned"} for p in paths}
+
+
+def test_an_unsigned_dll_in_a_subfolder_is_found_and_a_signed_one_skipped(tmp_path):
+    sw = _load("sign_windows")
+    deep = tmp_path / "_internal" / "winpty"
+    deep.mkdir(parents=True)
+    (deep / "winpty.dll").write_bytes(b"MZ")
+    (tmp_path / "_internal" / "vcruntime140.dll").write_bytes(b"SIGNED")  # Microsoft's
+    (tmp_path / "_internal" / "_ssl.pyd").write_bytes(b"MZ")
+    (tmp_path / "_internal" / "notes.txt").write_bytes(b"MZ")
+    (tmp_path / "UEFN-Ducky.exe").write_bytes(b"MZ")
+    found = sw.unsigned_program_files([tmp_path], statuses=_fake_statuses)
+    assert sorted(p.relative_to(tmp_path).as_posix() for p in found) == [
+        "UEFN-Ducky.exe", "_internal/_ssl.pyd", "_internal/winpty/winpty.dll",
+    ]
+    # A folder and a file inside it name that file once.
+    again = sw.unsigned_program_files([tmp_path, tmp_path / "UEFN-Ducky.exe"], statuses=_fake_statuses)
+    assert len(again) == 3
+
+
+def test_signing_goes_in_batches(tmp_path, monkeypatch):
+    sw = _load("sign_windows")
+    files = []
+    for i in range(5):
+        f = tmp_path / f"m{i}.dll"
+        f.write_bytes(b"MZ")
+        files.append(f)
+    signed: list[list[str]] = []
+    monkeypatch.setattr(sw, "sign_batch", lambda chunk, signtool: signed.append([p.name for p in chunk]))
+    monkeypatch.setattr(sw, "verify_batch", lambda chunk, signtool: None)
+    sw.sign_files(files, signtool=Path("signtool.exe"), batch=2)
+    assert signed == [["m0.dll", "m1.dll"], ["m2.dll", "m3.dll"], ["m4.dll"]]
+
+
+def test_one_signtool_run_names_every_file_of_its_batch(tmp_path, monkeypatch):
+    sw = _load("sign_windows")
+    monkeypatch.setenv("DUCKY_SIGN_PROVIDER", "signtool")
+    monkeypatch.setenv("DUCKY_SIGNTOOL_EXTRA", "/a")
+    a, b = tmp_path / "a.dll", tmp_path / "b.pyd"
+    a.write_bytes(b"MZ")
+    b.write_bytes(b"MZ")
+    seen: list[list[str]] = []
+    monkeypatch.setattr(sw.subprocess, "run", lambda cmd, **kw: seen.append(cmd))
+    sw.sign_batch([a, b], signtool=Path("signtool.exe"))
+    assert seen[0][-2:] == [str(a), str(b)]
+
+
+def _plugin_zip(path: Path) -> None:
+    import zipfile
+
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("plugin.json", '{"id": "x", "compiled": true}')
+        zf.writestr("backend/", b"")
+        zf.writestr("backend/x_backend.pyd", b"MZ")
+        zf.writestr("backend/vendor/deep/_speedups.pyd", b"MZ")
+        zf.writestr("backend/vendor/python3.dll", b"SIGNED")  # Python's own, already signed
+        zf.writestr("assets/icon.svg", b"<svg/>")
+
+
+def test_the_plugin_zip_helper_picks_pyds_in_subfolders_and_skips_signed_ones(tmp_path):
+    sw = _load("sign_windows")
+    zip_path = tmp_path / "x-1.0.0-compiled.ducky-plugin.zip"
+    _plugin_zip(zip_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    picked = sw.plugin_zip_programs(zip_path, work, statuses=_fake_statuses)
+    assert sorted(p.relative_to(work).as_posix() for p in picked) == [
+        "backend/vendor/deep/_speedups.pyd", "backend/x_backend.pyd",
+    ]
+
+
+def test_a_signed_plugin_zip_keeps_its_entries_in_order(tmp_path):
+    import zipfile
+
+    sw = _load("sign_windows")
+    zip_path = tmp_path / "x-1.0.0-compiled.ducky-plugin.zip"
+    _plugin_zip(zip_path)
+    out = tmp_path / "out.zip"
+
+    def sign(paths, signtool):
+        for p in paths:
+            p.write_bytes(b"SIGNED")
+
+    names = sw.sign_plugin_zip(zip_path, out, signtool=Path("signtool.exe"), statuses=_fake_statuses, sign=sign)
+    assert sorted(names) == ["backend/vendor/deep/_speedups.pyd", "backend/x_backend.pyd"]
+    with zipfile.ZipFile(zip_path) as before, zipfile.ZipFile(out) as after:
+        assert after.namelist() == before.namelist()
+        assert after.read("backend/x_backend.pyd") == b"SIGNED"
+        assert after.read("plugin.json") == before.read("plugin.json")
+
+
+def test_a_plugin_zip_entry_outside_the_zip_is_refused(tmp_path):
+    import zipfile
+
+    sw = _load("sign_windows")
+    bad = tmp_path / "bad.zip"
+    with zipfile.ZipFile(bad, "w") as zf:
+        zf.writestr("../evil.pyd", b"MZ")
+    work = tmp_path / "work"
+    work.mkdir()
+    with pytest.raises(SystemExit, match="outside the zip"):
+        sw.plugin_zip_programs(bad, work, statuses=_fake_statuses)
