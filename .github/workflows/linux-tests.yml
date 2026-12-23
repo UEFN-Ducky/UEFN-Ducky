@@ -877,6 +877,20 @@ jobs:
           vm_data="${XDG_DATA_HOME:-$HOME/.local/share}/UEFN-Ducky"
           if [ "$VM_SETUP" = success ] || [ "$VM_SETUP" = failure ]; then
             exe=native_launcher/target/debug/Ducky-Backend
+            # Closing a test's backend stops the VM, and the removal rightly keeps a stopped VM
+            # (it never starts one to look for saved data). This fresh runner's VM is this job's
+            # own: it starts again with the product's pinned limactl, so the removal reads what
+            # it holds and decides as it would for a running one. The cluster's holds no data.
+            lima_bin="$(find "$vm_data" "$DUCKY_WALLS_TMP" -path '*/bin/limactl' -type f 2>/dev/null | head -n 1)"
+            if [ -n "$lima_bin" ] && [ -d "$HOME/.ducky-lima" ]; then
+              for vm in $(LIMA_HOME="$HOME/.ducky-lima" "$lima_bin" list -q 2>/dev/null); do
+                [ "$vm" != ducky-k8s ] || continue
+                st=$(LIMA_HOME="$HOME/.ducky-lima" "$lima_bin" list --format '{{.Status}}' "$vm" 2>/dev/null)
+                [ "$st" = Stopped ] || continue
+                echo "starting this job's stopped $vm so the removal can read it"
+                LIMA_HOME="$HOME/.ducky-lima" timeout 600 "$lima_bin" start --tty=false "$vm" || echo "::warning::$CASE cleanup: starting $vm failed"
+              done
+            fi
             if [ -x "$exe" ]; then
               out=$("$exe" --remove-sandbox-vm 2>&1); code=$?
               echo "--remove-sandbox-vm -> exit $code"; echo "$out"

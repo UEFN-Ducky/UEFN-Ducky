@@ -844,6 +844,9 @@ def test_vm_jobs_set_the_vm_up_first_skip_their_sets_when_it_fails_and_remove_it
     assert 'elif e.get("VM_SETUP") == "failure":' in result["run"] and 'reason = "VM set-up failed: "' in result["run"]
     cleanup = by["Cleanup"]["run"]
     assert cleanup.index("--remove-sandbox-vm") < cleanup.index("pkill -f qemu-system")  # removed while its qemu still runs
+    # A test backend's close stops the VM and the removal keeps a stopped one: it starts first.
+    assert cleanup.index('"$lima_bin" start --tty=false "$vm"') < cleanup.index('"$exe" --remove-sandbox-vm')
+    assert '[ "$st" = Stopped ] || continue' in cleanup and '[ "$vm" != ducky-k8s ] || continue' in cleanup
     assert '[ "$VM" = true ] && [ -e "$vm_data" ] && left="$left vm-data"' in cleanup
 
     by = {s.get("name"): s for s in mac if s.get("name")}
