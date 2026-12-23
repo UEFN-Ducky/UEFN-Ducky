@@ -50,7 +50,6 @@ files/generated_media.rs::save | host: frontend/ui_web/generated_images.py save,
 files/generated_media.rs::save_index | host: as save, frontend/ui_web/generated_images.py
 files/generated_media.rs::save_inner | host: as save, frontend/ui_web/generated_images.py
 files/generated_media.rs::str_of | host: as save, frontend/ui_web/generated_images.py
-files/generated_media.rs::turn_attachments | lost: a picture a tool made during a Ducky chat turn no longer shows in that turn's reply; coding-agent turns still get theirs from the Python runner (backend/agent/coding_agents/runner.py), and agent/cli/runner/checkpoint.rs, the only Rust caller, is uncalled too
 files/journal.rs::blob | old: the journal reads a kept text with read_blob directly; nothing asks by digest from outside
 files/journal.rs::delete_runs | old: delete_runs_everywhere does it (panel_misc/changesets.rs); Python's delete_runs had only its tests as callers
 files/lanes.rs::arg | lost: as lane_block_reason

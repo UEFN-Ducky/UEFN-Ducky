@@ -46,6 +46,10 @@ pub fn media_kind(name: &str) -> &'static str {
 }
 
 pub fn dir() -> PathBuf {
+    // Every chat turn reads this folder: a test's pictures stay out of the person's own.
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("ducky-generated-media-{}", std::process::id()));
+    }
     crate::app_data_dir().join("generated_images")
 }
 

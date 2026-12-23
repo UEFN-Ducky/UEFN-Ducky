@@ -478,6 +478,7 @@ async fn turn_body(
     // The steps completed before this turn, read before it starts: read at its first tick's
     // tool_start instead, a tool that finishes first counted its own tick as done before.
     let done_before = tick_claim::completed_steps(api, conv_id, "").await;
+    let images_since = now();
     let started = Instant::now();
     // A chat over the model's window is shortened and sent once more; never twice.
     let mut shortened = false;
@@ -565,8 +566,11 @@ async fn turn_body(
                     }
                     _ => None,
                 };
+                // The turn's last row (done, stopped or failed) shows the pictures its tools made.
+                let mut attached: Vec<Value> = Vec::new();
                 if let Some(Value::Object(mut row)) = row {
                     row.insert("run_id".into(), json!(run_id));
+                    attached = attach_pictures(&mut row, &turn_pictures(conv_id, images_since).await);
                     // A row that did not save still shows: the panel keeps the turn's pushes.
                     let _ = chats.upsert_run_message(who.clone(), conv_id.to_string(), run_id.to_string(), Value::Object(row), now(), None).await;
                 }
@@ -599,7 +603,10 @@ async fn turn_body(
                     }
                     _ => None,
                 };
-                let push = to_push(conv_id, run_id, &event, file_edit);
+                let mut push = to_push(conv_id, run_id, &event, file_edit);
+                if let Some(push) = push.as_mut().filter(|_| !attached.is_empty()) {
+                    push["attachments"] = json!(attached);
+                }
                 if let Some(push) = &push {
                     RUNS.note_activity(conv_id, run_id, push);
                 }
@@ -614,6 +621,28 @@ async fn turn_body(
     }
     evidence::reset(&scope);
     Ok(())
+}
+
+/// The pictures this chat's tools made since `since` (a generated image, a capture): a
+/// coding agent's reply carries them (`runner._emit_assistant`), Ducky's own did not.
+async fn turn_pictures(conv_id: &str, since: f64) -> Vec<Value> {
+    let conv = conv_id.to_string();
+    tokio::task::spawn_blocking(move || crate::files::generated_media::turn_attachments(&conv, since)).await.unwrap_or_default()
+}
+
+/// `pictures` join the row's own attachments, each once; the row's whole list, empty when it
+/// has none.
+fn attach_pictures(row: &mut Map<String, Value>, pictures: &[Value]) -> Vec<Value> {
+    let mut all: Vec<Value> = row.get("attachments").and_then(Value::as_array).cloned().unwrap_or_default();
+    for picture in pictures {
+        if !all.iter().any(|kept| kept["generated"] == picture["generated"]) {
+            all.push(picture.clone());
+        }
+    }
+    if !all.is_empty() {
+        row.insert("attachments".into(), json!(all));
+    }
+    all
 }
 
 /// The reply a built-in turn has made so far (`upsert_in_flight_assistant`'s row): its text
@@ -1439,6 +1468,54 @@ mod tests {
         let saved = rows.as_array().unwrap().iter().flat_map(|m| m["blocks"].as_array().cloned().unwrap_or_default()).find(|b| b["id"] == "w").unwrap();
         assert_eq!(saved["file_edit"], edit);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A tool that makes a picture for its chat, and one for another chat at the same time.
+    struct Painter(String);
+    impl Tools for Painter {
+        fn execute<'a>(&'a self, _name: &'a str, _arguments: &'a Value, _cancel: Cancel) -> BoxFuture<'a, ToolResult> {
+            Box::pin(async move {
+                use crate::files::generated_media::{save, Meta};
+                let made = |conv: &str| save(b"\x89PNG picture", &Meta { conv_id: conv, mime: "image/png", gateway: "test", ..Meta::default() });
+                let mine = made(&self.0);
+                made(&format!("{}-someone-else", self.0));
+                ToolResult { ok: true, data: pystr(&mine["name"]), ..ToolResult::default() }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_picture_a_tool_made_shows_on_the_turns_reply_and_push_and_never_in_another_chat() {
+        let id = format!("c-pic-{}", crate::api::uuid4());
+        let (api, dir) = chat_api(&id).await;
+        let steps = json!([tool_step("make_picture"), [{"kind": "done", "text": "here it is"}]]);
+        let pushes = pushes_of(&api, &id, steps, &Painter(id.clone()), false).await;
+        let reply = conv(&api, &id).await["messages"].as_array().unwrap().last().unwrap().clone();
+        let pictures = reply["attachments"].as_array().cloned().unwrap_or_default();
+        assert_eq!(pictures.len(), 1, "one picture, once: {reply}");
+        assert_eq!(pictures[0]["kind"], "image");
+        assert_eq!(pictures, crate::files::generated_media::turn_attachments(&id, 0.0), "this chat's own picture");
+        let theirs = crate::files::generated_media::turn_attachments(&format!("{id}-someone-else"), 0.0);
+        assert!(theirs.len() == 1 && theirs[0]["generated"] != pictures[0]["generated"], "another chat's picture stays there");
+        let done = of_type(&pushes, "assistant_done");
+        assert_eq!(done[0]["attachments"], json!(pictures), "the last push carries it too: {pushes:?}");
+
+        // A turn whose tools made none adds nothing, not even the earlier turn's.
+        let plain = pushes_of(&api, &id, json!([[{"kind": "done", "text": "ok"}]]), &NoTools, false).await;
+        let reply = conv(&api, &id).await["messages"].as_array().unwrap().last().unwrap().clone();
+        assert!(reply.get("attachments").is_none(), "{reply}");
+        assert!(of_type(&plain, "assistant_done")[0].get("attachments").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_picture_already_on_the_row_is_not_added_twice() {
+        let picture = json!({"kind": "image", "name": "gen_1.png", "generated": "gen_1.png"});
+        let mut row = Map::new();
+        assert!(attach_pictures(&mut row, &[]).is_empty() && !row.contains_key("attachments"), "none made: nothing added");
+        assert_eq!(attach_pictures(&mut row, &[picture.clone()]), [picture.clone()]);
+        assert_eq!(attach_pictures(&mut row, &[picture.clone()]), [picture.clone()], "each once");
+        assert_eq!(row["attachments"], json!([picture]));
     }
 
     #[tokio::test]
