@@ -36,6 +36,17 @@ const IMAGE_EXTS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "bmp"];
 pub const REPORTS_CHAT: &str = "Workflow reports";
 const UEFN_TYPES: [&str; 6] = ["uefn.open_project", "uefn.launch", "uefn.close", "uefn.restart", "uefn.wait_ready", "uefn.wait_window"];
 const PLAY_TYPES: [&str; 5] = ["uefn.check", "uefn.game.start", "uefn.game.stop", "uefn.player.wait", "uefn.log.expect"];
+/// The window steps whose `project` names an island.
+const ISLAND_TYPES: [&str; 4] = ["uefn.open_project", "uefn.launch", "uefn.restart", "uefn.wait_ready"];
+/// The types [`run_step`]'s own table answers.
+const STEP_TYPES: [&str; 11] = [
+    "tool.call", "fortnite.servers", "notify.message", "pipeline.finish", "flow.choose", "ducky.prompt", "ducky.spawn", "flow.branch", "pipeline.agent", "ui.spotlight", "util.save_file",
+];
+/// `media::run`'s steps past its generators (`media::OUTPUT`).
+const MEDIA_STEPS: [&str; 4] = ["uefn.import", "blender.open", "blender.render", "blender.export"];
+const ISLAND_ASK_S: f64 = 30.0 * 60.0;
+const ISLAND_CHOICES: usize = 20;
+const SPOTLIGHT_LIMIT: Duration = Duration::from_secs(3600);
 
 fn ok(result: Value) -> Fields {
     [("ok".to_string(), json!(true)), ("result".to_string(), result)].into_iter().collect()
@@ -366,6 +377,7 @@ pub fn on_failure(run: &Runner, nodes: &Fields, ran: &std::collections::HashSet<
 }
 
 /// `_ask_chat`: one question in the run's chat, and wait: (picked option id, typed note).
+/// The card goes to the windows as `ask_user`, as Python's `panel_rpc` sent it.
 fn ask_chat(run: &Runner, payload: &Fields, title: &str, prompt: &str, options: &[(String, String)], timeout_s: f64) -> Result<(String, String), String> {
     let chat = run_chat(payload);
     if chat.is_empty() {
@@ -373,8 +385,9 @@ fn ask_chat(run: &Runner, payload: &Fields, title: &str, prompt: &str, options: 
     }
     let question = json!({"id": "choice", "prompt": if prompt.is_empty() { title } else { prompt }, "allow_free_text": true, "required": true,
         "options": options.iter().map(|(id, label)| json!({"id": id, "label": label})).collect::<Vec<_>>()});
-    let asked = services::method(&run.api, "ask_user_wait", json!({"conv_id": chat, "title": title, "questions": [question], "timeout": timeout_s}));
-    let out = until_stopped(run, asked).ok_or(STOPPED.to_string())??;
+    let params = json!({"conv_id": chat, "title": title, "questions": [question]}).as_object().cloned().unwrap_or_default();
+    let asked = crate::tools::panel::ui::panel_rpc(&run.api, "ask_user", params, Duration::from_secs_f64(timeout_s.max(1.0)));
+    let out = until_stopped(run, asked).ok_or(STOPPED.to_string())?;
     if out["timed_out"] == true || out["error"] == "timeout" {
         return Err(format!("{title}: no answer in {} min.", (timeout_s / 60.0).round()));
     }
@@ -597,12 +610,95 @@ fn agent_branch(run: &Runner, cfg: &Fields, payload: &mut Fields) -> Fields {
 
 // --------------------------------------------------------------------------- UEFN, play tests, spotlight
 
-/// `_uefn_node` and the play-test nodes: the editor and window seat's own calls.
+/// `_uefn_projects`: Ducky's UEFN islands as (name, path), from the Projects list.
+pub fn island_rows(listed: &Value) -> Vec<(String, String)> {
+    listed["projects"].as_array().into_iter().flatten().filter(|row| row["kind"] == crate::api::project_paths::UEFN).filter_map(|row| {
+        let path = text(row.get("path")).trim().to_string();
+        if path.is_empty() {
+            return None;
+        }
+        let name = Some(text(row.get("name")).trim().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| {
+            path.replace('\\', "/").trim_end_matches('/').rsplit('/').next().unwrap_or_default().to_string()
+        });
+        Some((name, path))
+    }).collect()
+}
+
+fn islands(run: &Runner) -> Vec<(String, String)> {
+    island_rows(&run.block_on(services::method(&run.api, "list_known_projects", json!({}))).unwrap_or(Value::Null))
+}
+
+/// `_match_island`: the island a name or path means (no case), else "".
+pub fn match_island(value: &str, islands: &[(String, String)]) -> String {
+    let want = value.trim().trim_matches('"').replace('\\', "/").trim_end_matches('/').to_lowercase();
+    for (name, path) in islands {
+        let norm = path.replace('\\', "/").trim_end_matches('/').to_lowercase();
+        let last = norm.rsplit('/').next().unwrap_or_default().to_string();
+        if want == name.to_lowercase() || want == norm || want == last {
+            return path.clone();
+        }
+    }
+    String::new()
+}
+
+/// `_pick_island` past its "a path that exists" case: a name, or empty to ask the run's
+/// chat which island (`ask` gets the choices).
+pub fn choose_island(typed: &str, islands: &[(String, String)], ask: impl FnOnce(&[(String, String)]) -> Result<(String, String), String>) -> Result<String, String> {
+    if !typed.is_empty() {
+        let path = match_island(typed, islands);
+        if path.is_empty() {
+            let names: Vec<&str> = islands.iter().map(|(name, _)| name.as_str()).collect();
+            let names = if names.is_empty() { "none found".to_string() } else { names.join(", ") };
+            return Err(format!("Open UEFN project: no UEFN island called {} (Ducky has: {names}).", crate::store::pyjson::repr(&json!(typed))));
+        }
+        return Ok(path);
+    }
+    if islands.is_empty() {
+        return Err("Open UEFN project: Ducky knows no UEFN islands to pick from.".into());
+    }
+    let options: Vec<(String, String)> = islands.iter().take(ISLAND_CHOICES).enumerate().map(|(i, (name, _))| (i.to_string(), name.clone())).collect();
+    let (picked, said) = ask(&options)?;
+    if !picked.is_empty() && picked.chars().all(|c| c.is_ascii_digit()) {
+        if let Some((_, path)) = picked.parse::<usize>().ok().and_then(|i| islands.get(i)) {
+            return Ok(path.clone());
+        }
+    }
+    let path = if said.is_empty() { String::new() } else { match_island(&said, islands) };
+    if path.is_empty() {
+        return Err("Open UEFN project: no island was picked.".into());
+    }
+    Ok(path)
+}
+
+/// The Project pin of Open UEFN project: an island's name or path, or empty to ask which.
+fn pick_island(run: &Runner, value: &Value, payload: &Fields) -> Result<String, String> {
+    let typed = as_text(value).trim().to_string();
+    if !typed.is_empty() && Path::new(&typed).exists() {
+        return Ok(typed);
+    }
+    choose_island(&typed, &islands(run), |options| ask_chat(run, payload, "Which island?", "Which UEFN island should this go into?", options, ISLAND_ASK_S))
+}
+
+/// A project typed into a window step: a folder as it is, an island's name as its folder.
+fn typed_island(run: &Runner, typed: &str) -> String {
+    if typed.is_empty() || Path::new(typed).exists() {
+        return typed.to_string();
+    }
+    Some(match_island(typed, &islands(run))).filter(|p| !p.is_empty()).unwrap_or_else(|| typed.to_string())
+}
+
+/// `_uefn_node` and the play-test nodes: `agent_host`'s `workflow_uefn_step`.
 fn uefn_step(run: &Runner, ntype: &str, cfg: &Fields, values: &Fields, payload: &Fields) -> Fields {
     let mut args = json!({"type": ntype, "config": cfg, "payload": {"log_offset": payload.get("log_offset")}});
     if ntype == "uefn.open_project" && values.contains_key("project") {
-        args["config"]["project"] = json!(as_text(values.get("project").unwrap_or(&Value::Null)).trim());
-        args["ask_island"] = json!(true);
+        // Wired (or set as {{spec.island}}): a name, a path, or empty to ask which island.
+        match pick_island(run, values.get("project").unwrap_or(&Value::Null), payload) {
+            Ok(path) => args["config"]["project"] = json!(path),
+            Err(why) if why == STOPPED => return stopped(),
+            Err(why) => return fail(why),
+        }
+    } else if ISLAND_TYPES.contains(&ntype) {
+        args["config"]["project"] = json!(typed_island(run, &s(cfg.get("project"))));
     }
     match ntype {
         "uefn.player.wait" => args["config"]["timeout"] = json!(number(cfg.get("timeout").filter(|v| truthy(v)), 60.0).unwrap_or(60.0).clamp(1.0, PLAYER_WAIT_CAP_S)),
@@ -644,8 +740,10 @@ fn spotlight(run: &Runner, cfg: &Fields, inputs: &Fields) -> Fields {
             Err(e) => return fail(e.to_string()),
         }
     }
-    let Some(found) = until_stopped(run, services::method(&run.api, "spotlight", args)) else { return stopped() };
-    match found {
+    // `panel_ui.show`, the function behind `ducky_ui_show`.
+    let shown = services::tool("ducky_ui_show", args, json!({}), SPOTLIGHT_LIMIT);
+    let Some(found) = until_stopped(run, shown) else { return stopped() };
+    match found.map(|said| crate::agent_host::uefn_window::tool_answer(&said)) {
         Ok(out) if out.is_object() && !out.get("error").is_some_and(truthy) => {
             let mut step = ok(out.clone());
             step.insert("outputs".into(), json!({"reason": text(out.get("reason")), "step": out.get("step").filter(|v| truthy(v)).cloned().unwrap_or(json!(1))}));
@@ -697,6 +795,15 @@ fn with_seats(run: &mut Runner, ctx: &Fields, step: impl FnOnce(&Runner, &mut Fi
         }
     }
     done
+}
+
+/// Whether [`run_step`] answers this built-in type itself (a plugin's own types aside).
+pub fn answers(ntype: &str) -> bool {
+    let uefn = (UEFN_TYPES.contains(&ntype) || PLAY_TYPES.contains(&ntype)) && crate::agent_host::play::answers(ntype);
+    uefn || STEP_TYPES.contains(&ntype)
+        || [&super::super::nodes::glb::TYPES[..], &images::TYPES[..], &pdf::TYPES[..], &models::TYPES[..]].iter().any(|types| types.contains(&ntype))
+        || super::media::OUTPUT.iter().any(|(t, _)| *t == ntype)
+        || MEDIA_STEPS.contains(&ntype)
 }
 
 /// The step types of this file, or None when `ntype` isn't one of them.
@@ -782,5 +889,82 @@ mod tests {
         assert!(agent_decides("Yes ship it", ""));
         assert!(agent_decides("anything", ""));
         assert!(agent_decides("PASSED", "pass"));
+    }
+
+    fn known() -> Vec<(String, String)> {
+        vec![("Demolish".into(), "C:/Islands/Demolish".into()), ("Tycoon".into(), "D:\\Work\\Tycoony\\".into())]
+    }
+
+    #[test]
+    fn only_uefn_islands_are_offered_and_a_nameless_one_goes_by_its_folder() {
+        let listed = json!({"projects": [
+            {"kind": "uefn", "name": "Demolish", "path": "C:/Islands/Demolish"},
+            {"kind": "folder", "name": "Notes", "path": "C:/Notes"},
+            {"kind": "uefn", "name": "", "path": "C:\\Islands\\Smash\\"},
+            {"kind": "uefn", "name": "Lost", "path": ""}]});
+        assert_eq!(island_rows(&listed), vec![("Demolish".to_string(), "C:/Islands/Demolish".to_string()), ("Smash".to_string(), "C:\\Islands\\Smash\\".to_string())]);
+        assert!(island_rows(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn an_island_is_found_by_its_name_folder_or_path_in_any_case() {
+        assert_eq!(match_island("demolish", &known()), "C:/Islands/Demolish");
+        assert_eq!(match_island("\"c:\\islands\\demolish\\\"", &known()), "C:/Islands/Demolish");
+        assert_eq!(match_island("TYCOONY", &known()), "D:\\Work\\Tycoony\\");
+        assert_eq!(match_island("Other", &known()), "");
+    }
+
+    #[test]
+    fn a_named_island_needs_no_question_and_an_unknown_name_lists_the_islands() {
+        let never = |_: &[(String, String)]| -> Result<(String, String), String> { panic!("a named island asks nothing") };
+        assert_eq!(choose_island("Tycoon", &known(), never), Ok("D:\\Work\\Tycoony\\".to_string()));
+        assert_eq!(choose_island("Nope", &known(), never), Err("Open UEFN project: no UEFN island called 'Nope' (Ducky has: Demolish, Tycoon).".to_string()));
+        assert_eq!(choose_island("", &[], never), Err("Open UEFN project: Ducky knows no UEFN islands to pick from.".to_string()));
+    }
+
+    #[test]
+    fn an_empty_project_asks_which_island_and_takes_the_pick_or_the_typed_name() {
+        let mut offered = Vec::new();
+        let picked = choose_island("", &known(), |options| {
+            offered = options.to_vec();
+            Ok(("1".into(), String::new()))
+        });
+        assert_eq!(picked, Ok("D:\\Work\\Tycoony\\".to_string()));
+        assert_eq!(offered, vec![("0".to_string(), "Demolish".to_string()), ("1".to_string(), "Tycoon".to_string())]);
+        assert_eq!(choose_island("", &known(), |_| Ok((String::new(), "demolish".into()))), Ok("C:/Islands/Demolish".to_string()));
+        assert_eq!(choose_island("", &known(), |_| Ok(("9".into(), String::new()))), Err("Open UEFN project: no island was picked.".to_string()));
+        assert_eq!(choose_island("", &known(), |_| Err(STOPPED.to_string())), Err(STOPPED.to_string()));
+    }
+
+    /// A step that asks for a panel method nobody serves ends in `NOT_HERE`.
+    #[test]
+    fn every_panel_method_a_step_asks_for_is_served() {
+        let all = crate::api::methods();
+        let mine = include_str!("steps.rs");
+        let mine = &mine[..mine.find("\nmod tests {").expect("the tests module")];
+        let mut asked = Vec::new();
+        for source in [mine, include_str!("seat.rs")] {
+            for piece in source.split("services::method(").skip(1) {
+                // Only a name written in the call itself; a name in a variable is skipped.
+                let Some(quote) = piece.find('"') else { continue };
+                if piece[..quote].contains([';', '\n', ')']) {
+                    continue;
+                }
+                let rest = &piece[quote + 1..];
+                asked.push(rest[..rest.find('"').expect("a closing quote")].to_string());
+            }
+        }
+        assert!(asked.iter().any(|m| m == "workflow_uefn_step") && asked.iter().any(|m| m == "list_known_projects"), "{asked:?}");
+        let missing: Vec<&String> = asked.iter().filter(|m| !all.contains_key(m.as_str())).collect();
+        assert!(missing.is_empty(), "no panel method for {missing:?}");
+    }
+
+    #[test]
+    fn every_uefn_step_type_has_its_answer() {
+        for ntype in UEFN_TYPES.iter().chain(PLAY_TYPES.iter()) {
+            assert!(answers(ntype), "{ntype}");
+        }
+        assert!(answers("blender.render") && answers("image.generate") && answers("pdf.text"));
+        assert!(!answers("start.manual") && !answers("discord.message"));
     }
 }

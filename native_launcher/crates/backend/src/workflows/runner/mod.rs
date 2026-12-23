@@ -1649,6 +1649,21 @@ mod tests {
         assert!(repeat_tries(&cfg(json!({"max": "x"}))).is_err());
     }
 
+    /// A built-in step with no answer here once failed every run with "This backend doesn't
+    /// answer this yet" (the UEFN window steps), or passed its input on as if it ran.
+    #[test]
+    fn every_built_in_action_step_has_an_answer() {
+        // What `exec_node` runs itself; every other built-in is `steps::run_step`'s.
+        let own = ["code.js", "flow.wait", "flow.foreach", "flow.repeat", "workflow.call"];
+        let actions: Vec<String> = super::super::catalog::BUILTIN.iter().filter(|n| n["role"] == "action").map(|n| text(n.get("type"))).collect();
+        assert!(actions.len() > 40, "builtin_nodes.json lost its steps: {actions:?}");
+        let missing: Vec<&String> = actions.iter().filter(|t| !own.contains(&t.as_str()) && !steps::answers(t)).collect();
+        assert!(missing.is_empty(), "no answer in the runner for {missing:?}");
+        for ntype in ACTION_TYPES {
+            assert!(own.contains(&ntype) || END_TYPES.contains(&ntype) || steps::answers(ntype), "{ntype}");
+        }
+    }
+
     #[test]
     fn stop_reaches_registered_runs() {
         let flag = Arc::new(AtomicBool::new(false));

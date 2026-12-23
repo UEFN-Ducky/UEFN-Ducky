@@ -3,7 +3,8 @@
 //!
 //! `batching` is the per-chat event batcher (`frontend/agent_host/batching.py`), `editor_prefs`
 //! the Workflows editor's settings file, `play` the play-test workflow nodes
-//! (`workflow_uefn_step`), `run_folders` the folders a workflow run lends its agents.
+//! (`workflow_uefn_step`), `uefn_window` its window nodes (open, launch, close, restart and
+//! wait for UEFN), `run_folders` the folders a workflow run lends its agents.
 //! `attachments` parses a message's attachments and sizes its file text, `context_memory`
 //! folds a chat's older turns into its summary.
 //! The agent-host process itself (pipe, supervisor, steer host, tool server) stays Python: Rust
@@ -15,6 +16,7 @@ pub mod context_memory;
 pub mod editor_prefs;
 pub mod play;
 pub mod run_folders;
+pub mod uefn_window;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -37,7 +39,7 @@ pub fn methods() -> HashMap<&'static str, Method> {
             "set_workflow_editor_prefs",
             Method { run: |api, args| Box::pin(async move { Ok::<Value, String>(editor_prefs::set_method(api.repos.data_dir(), &args)) }), reach: Reach::Anyone },
         ),
-        ("workflow_uefn_step", Method { run: |_api, args| Box::pin(play::workflow_uefn_step(args)), reach: Reach::Window }),
+        ("workflow_uefn_step", Method { run: |api, args| Box::pin(play::workflow_uefn_step(api, args)), reach: Reach::Window }),
     ])
 }
 

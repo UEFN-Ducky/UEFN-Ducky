@@ -6,12 +6,15 @@
 //! Stop game nothing while none does, so a workflow can run again without launching twice.
 //! The live calls are `tools/tester/session.rs`'s; the runner's `until_stopped` wraps the call.
 //!
-//! ponytail: the window nodes (`uefn.open_project`, `uefn.launch`, …) are the desktop shell's
-//! and answer "not here". `uefn.check`'s project match is against the node's own `project`
-//! (Python falls back to Settings' island when it is empty).
+//! The window nodes (`uefn.open_project`, `uefn.launch`, …) are [`super::uefn_window`]'s.
+//! ponytail: `uefn.check`'s project match is against the node's own `project` (Python falls
+//! back to Settings' island when it is empty).
+
+use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
 
+use crate::api::Api;
 use crate::bridge::listener::{listener, REQUEST_TIMEOUT_S};
 use crate::mcp::nested::EPIC_MCP_DEFAULT_URL;
 use crate::store::pyjson::{int, pystr, truthy};
@@ -25,7 +28,7 @@ const LOG_WAIT_CAP_S: f64 = 120.0;
 type Fields = Map<String, Value>;
 
 /// `float(value or default)`; a number written as text counts.
-fn number(value: Option<&Value>, default: f64) -> f64 {
+pub(super) fn number(value: Option<&Value>, default: f64) -> f64 {
     match value.filter(|v| truthy(v)) {
         Some(Value::Number(n)) => n.as_f64().unwrap_or(default),
         Some(Value::String(s)) => s.trim().parse().unwrap_or(default),
@@ -154,8 +157,14 @@ async fn expect_log(who: &Value, cfg: &Fields, payload: &Fields) -> Value {
     json!({"ok": true, "result": result})
 }
 
-/// `workflow_uefn_step({type, config, payload})`: one play node's whole step.
-pub async fn workflow_uefn_step(args: Fields) -> Result<Value, String> {
+/// Whether `workflow_uefn_step` answers this node type.
+pub fn answers(ntype: &str) -> bool {
+    PLAY_TYPES.contains(&ntype) || super::uefn_window::TYPES.contains(&ntype)
+}
+
+/// `workflow_uefn_step({type, config, payload})`: one play node's whole step, or one
+/// window node's result.
+pub async fn workflow_uefn_step(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let ntype = s(args.get("type"));
     let cfg = args.get("config").and_then(Value::as_object).cloned().unwrap_or_default();
     let payload = args.get("payload").and_then(Value::as_object).cloned().unwrap_or_default();
@@ -166,6 +175,7 @@ pub async fn workflow_uefn_step(args: Fields) -> Result<Value, String> {
         "uefn.game.stop" => stop_game(&who).await,
         "uefn.player.wait" => wait_player(&who, &cfg).await,
         "uefn.log.expect" => expect_log(&who, &cfg, &payload).await,
+        window if super::uefn_window::TYPES.contains(&window) => super::uefn_window::step(&super::uefn_window::Live(api), window, &cfg).await,
         other => return Err(format!("{}: workflow_uefn_step {other}", crate::workflows::services::NOT_HERE)),
     })
 }
@@ -180,5 +190,23 @@ mod tests {
         assert_eq!(number(Some(&json!(0)), 30.0), 30.0);
         assert_eq!(number(None, 60.0), 60.0);
         assert_eq!(session_fields(&json!({"playing": 1, "player_count": "2"}))["player_count"], 2);
+    }
+
+    #[test]
+    fn every_uefn_node_type_is_answered_and_nothing_else() {
+        for ntype in PLAY_TYPES.iter().chain(super::super::uefn_window::TYPES.iter()) {
+            assert!(answers(ntype), "{ntype}");
+        }
+        assert!(!answers("uefn.import"));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_type_is_still_not_here() {
+        let dir = std::env::temp_dir().join(format!("uefn-step-unknown-{}", crate::api::uuid4()));
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), std::collections::HashMap::new());
+        let args = json!({"type": "uefn.unknown"}).as_object().cloned().unwrap();
+        let said = workflow_uefn_step(api, args).await.unwrap_err();
+        assert!(said.starts_with(crate::workflows::services::NOT_HERE), "{said}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
