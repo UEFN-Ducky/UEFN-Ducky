@@ -844,6 +844,18 @@ mod tests {
     }
 
     #[test]
+    fn a_two_gb_machine_caps_a_four_gb_budget_and_no_look_yet_leaves_it() {
+        let mut s = pc(32, Some(2), CapsLevel::Total);
+        s.settings.containers = Setting { memory_gb: 4.0, cores: 2 };
+        s.settings.clusters = Setting { memory_gb: 4.0, cores: 2 };
+        let capped = budgets_of(&s);
+        assert_eq!(capped.containers, Budget { memory_mb: 2048 - GUEST_RESERVE_MB, cpus: 2 }, "the machine's 2 GB, less its own share");
+        assert_eq!(capped.clusters.memory_mb, 2048 - GUEST_RESERVE_MB);
+        s.vm_mb = None;
+        assert_eq!(budgets_of(&s).containers, Budget { memory_mb: 4096, cpus: 2 }, "not looked at yet: the budget as set");
+    }
+
+    #[test]
     fn no_vm_baseline_shows_the_budget_as_set_with_a_note() {
         let report = capacity(&pc(16, None, CapsLevel::Watched));
         assert_eq!((&report["restricted"], report["effective"]["memory_mb"].as_u64()), (&json!(false), Some(4096)));

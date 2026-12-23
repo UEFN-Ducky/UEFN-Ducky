@@ -56,7 +56,6 @@ sandbox/registry.rs::revoke | old: sandbox_registry_revoke signs out per registr
 sandbox/relay.rs::count | test: only the relay tests count a chat's forwards
 sandbox/resource_control.rs::capacity | old: the Limits dialog reads its budgets from overview::overview (resource_control::budgets, held_by_os)
 sandbox/resource_control.rs::connect_sources | test: overrides DEFAULT_SOURCES for tests; production uses the defaults
-sandbox/resource_control.rs::set_vm_memory | lost: the containers and clusters budgets are never held under the Linux VM's real memory (vm_mb stays unknown, within_vm never clamps), so the Limits dialog can promise more memory than the VM has; nothing ever fed it (the guest look in vm/pod_stats.rs was meant to)
 sandbox/resources.rs::Inventory | old: the tab's rows and owners come from sandbox/inventory.rs; image cleanup reads resources::Index through storage.rs retain_reason
 sandbox/resources.rs::PROJECTS | old: belongs to project_lock and remove; removals run as row actions (panel.rs row_action) and Operations jobs
 sandbox/resources.rs::Row | old: the tab's rows come from sandbox/inventory.rs and rows.rs rows_with

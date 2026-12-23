@@ -162,11 +162,87 @@ mod look_tests {
 }
 
 /// The one `podman stats` call; None when the engine was never made or the call failed.
-/// Callers check [`machine_ready`] first.
+/// Callers check [`machine_ready`] first. A read that worked also looks at the machine's
+/// memory now and then ([`look_at_memory`]), so the budgets are held under what it has.
 pub fn read() -> Option<String> {
     let e = engine::started()?;
     let cmd = engine::podman(e.os(), &Paths::this_ducky(), e.machine()).command(&ARGS);
-    engine::run_limited(cmd, LIMIT).ok().filter(|ran| ran.ok).map(|ran| ran.stdout)
+    let out = engine::run_limited(cmd, LIMIT).ok().filter(|ran| ran.ok).map(|ran| ran.stdout)?;
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let info = || {
+        let cmd = engine::podman(e.os(), &Paths::this_ducky(), e.machine()).command(&MEM_TOTAL_ARGS);
+        engine::run_limited(cmd, LIMIT).ok().filter(|ran| ran.ok).map(|ran| ran.stdout)
+    };
+    look_at_memory(&LAST, std::time::Instant::now(), info, crate::sandbox::resource_control::set_vm_memory);
+    Some(out)
+}
+
+/// The Linux machine's total memory in bytes, as its own Podman reports it.
+pub const MEM_TOTAL_ARGS: [&str; 3] = ["info", "--format", "{{.Host.MemTotal}}"];
+/// The machine's memory only changes when it is resized and started again.
+pub const MEMORY_EVERY: Duration = Duration::from_secs(600);
+
+/// MB from `podman info --format {{.Host.MemTotal}}` (bytes). None for anything else, and
+/// for 0: an unreadable answer must never read as a machine with no memory.
+pub fn parse_mem_total(text: &str) -> Option<u64> {
+    text.trim().parse::<u64>().ok().map(|bytes| bytes / (1024 * 1024)).filter(|mb| *mb > 0)
+}
+
+/// After a stats read that worked: at most every [`MEMORY_EVERY`], one `info` look at the
+/// machine's memory, handed to `set` (`resource_control::set_vm_memory`). It only runs after a
+/// stats read, so it never starts or wakes the machine. A failed or unreadable answer sets
+/// nothing: until a look said otherwise, nothing is capped. Answers whether it set a size.
+pub fn look_at_memory(last: &std::sync::Mutex<Option<std::time::Instant>>, now: std::time::Instant, info: impl FnOnce() -> Option<String>, set: impl FnOnce(u64)) -> bool {
+    {
+        let mut at = last.lock().unwrap_or_else(|e| e.into_inner());
+        if at.is_some_and(|t| now.saturating_duration_since(t) < MEMORY_EVERY) {
+            return false;
+        }
+        *at = Some(now);
+    }
+    match info().as_deref().and_then(parse_mem_total) {
+        Some(mb) => {
+            set(mb);
+            true
+        }
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    #[test]
+    fn the_machines_memory_reaches_the_budgets_and_is_looked_at_again_only_after_a_while() {
+        let last = Mutex::new(None);
+        let start = Instant::now();
+        let mut set = Vec::new();
+        assert!(look_at_memory(&last, start, || Some("2147483648\n".into()), |mb| set.push(mb)));
+        assert_eq!(set, [2048], "a 2 GB machine");
+        let asked = std::cell::Cell::new(false);
+        let again = look_at_memory(&last, start + Duration::from_secs(60), || {
+            asked.set(true);
+            Some("4294967296".into())
+        }, |mb| set.push(mb));
+        assert!(!again && !asked.get(), "no second look inside {MEMORY_EVERY:?}");
+        assert!(look_at_memory(&last, start + MEMORY_EVERY, || Some("4294967296".into()), |mb| set.push(mb)));
+        assert_eq!(set, [2048, 4096], "a resized machine is seen on the next look");
+    }
+
+    #[test]
+    fn no_answer_or_an_unreadable_one_caps_nothing() {
+        let start = Instant::now();
+        for answer in [None, Some(String::new()), Some("Error: machine not running".to_string()), Some("0".to_string())] {
+            let last = Mutex::new(None);
+            let mut set = Vec::new();
+            assert!(!look_at_memory(&last, start, || answer.clone(), |mb| set.push(mb)), "{answer:?}");
+            assert!(set.is_empty(), "{answer:?} set a size");
+        }
+        assert_eq!(parse_mem_total(" 8589934592 "), Some(8192));
+    }
 }
 
 /// One pod's figures from the kubelet's summary (S8.33).
