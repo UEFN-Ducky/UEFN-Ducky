@@ -248,7 +248,8 @@ pub fn sandbox_handler(role: SandboxRole) -> Option<SandboxHandler> {
 // ---- `--remove-sandbox-vm` ----------------------------------------------------------------
 
 /// One of Ducky's VM machines as this process read it. `containers` and `volumes` are only
-/// read while it already runs: nothing is started to look.
+/// read while it already runs: nothing is started to look. A stopped one's `volumes` come from
+/// the note Ducky made when it stopped it, when there is one that counts ([`with_note`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmState {
     pub name: String,
@@ -258,6 +259,8 @@ pub struct VmState {
     pub volumes: Vec<String>,
     /// Its disk was never made (the first set-up stopped before that), so it holds no data.
     pub no_disk: bool,
+    /// Stopped by Ducky and not run since, so `volumes` is all it holds (`sandbox::vm::at_stop`).
+    pub noted: bool,
 }
 
 /// What a fresh process reads about this PC's sandbox VM. `Err` is a fact it couldn't read.
@@ -328,9 +331,10 @@ pub fn read_backups(root: &std::path::Path, wanted: &[String]) -> Vec<BackupFact
 }
 
 /// The removal's `Where` and `Blockers` from `facts`. Never guesses towards removing: an
-/// unread fact makes `identity_unsure`, a stopped machine's data counts as unrecovered (it
-/// isn't started to check), and a running machine's `ducky-vol-*` volume is unrecovered
-/// unless a verified, protected backup of it lies outside what the removal deletes ([`uncovered`]).
+/// unread fact makes `identity_unsure`, and a stopped machine whose volumes nobody noted counts
+/// as holding unrecovered data (it isn't started to check). A running or noted machine's
+/// `ducky-vol-*` volume is unrecovered unless a verified, protected backup of it lies outside
+/// what the removal deletes ([`uncovered`]).
 pub fn vm_removal(facts: &VmFacts) -> (crate::sandbox::vm::uninstall::Where, crate::sandbox::vm::uninstall::Blockers) {
     use crate::sandbox::vm::uninstall::{Blockers, Where};
     let mut blockers = Blockers::default();
@@ -345,10 +349,10 @@ pub fn vm_removal(facts: &VmFacts) -> (crate::sandbox::vm::uninstall::Where, cra
             Ok(None) => return None,
             Ok(Some(vm)) => vm,
         };
-        if vm.running {
-            if vm.containers > 0 {
-                blockers.live.push(format!("{} running in {}", vm.containers, vm.name));
-            }
+        if vm.running && vm.containers > 0 {
+            blockers.live.push(format!("{} running in {}", vm.containers, vm.name));
+        }
+        if vm.running || vm.noted {
             volumes.extend(vm.volumes.iter().cloned());
         } else if holds_data && !vm.no_disk {
             blockers.unrecovered.push(format!("data in the stopped {} (Ducky doesn't start it to check)", vm.name));
@@ -377,8 +381,8 @@ pub fn vm_removal(facts: &VmFacts) -> (crate::sandbox::vm::uninstall::Where, cra
 }
 
 /// The `ducky-vol-*` volumes whose machine a fully successful removal took: the machines in
-/// `facts` that were read running (only those list volumes). A removal with any failure
-/// answers none, so a volume whose machine may still be there keeps its record.
+/// `facts` that were read running or noted at their stop (only those list volumes). A removal
+/// with any failure answers none, so a volume whose machine may still be there keeps its record.
 pub fn removed_volumes(facts: &VmFacts, removed: &crate::sandbox::vm::uninstall::Removed) -> Vec<String> {
     if !removed.ok() {
         return Vec::new();
@@ -390,6 +394,9 @@ pub fn removed_volumes(facts: &VmFacts, removed: &crate::sandbox::vm::uninstall:
 /// A running backend reads the changed index again on its next use. Protected backups and
 /// their manifests are not touched.
 pub fn forget_removed_volumes(facts: &VmFacts, removed: &crate::sandbox::vm::uninstall::Removed) -> Result<Vec<String>, String> {
+    if let (true, Ok(Some(vm))) = (removed.ok(), &facts.machine) {
+        crate::sandbox::vm::at_stop::forget(&facts.app_data, &vm.name);
+    }
     let gone = removed_volumes(facts, removed);
     if gone.is_empty() {
         return Ok(Vec::new());
@@ -462,7 +469,7 @@ fn podman_vm(podman: Option<&std::path::Path>, env: &[(String, String)], name: R
         inspected => inspected?,
     };
     let running = inspect_running(&inspected)?;
-    let mut vm = VmState { name, running, containers: 0, volumes: Vec::new(), no_disk: false };
+    let mut vm = VmState { name, running, containers: 0, volumes: Vec::new(), no_disk: false, noted: false };
     if running {
         vm.containers = running_containers(&read_program(podman, &["--connection", &vm.name, "ps", "--format", "json"], env, READ_LIMIT)?)?;
         vm.volumes = ducky_volumes(&read_program(podman, &["--connection", &vm.name, "volume", "ls", "--format", "json"], env, READ_LIMIT)?)?;
@@ -613,12 +620,37 @@ fn lima_vm(limactl: &std::path::Path, env: &[(String, String)], lima_home: &std:
     let row: serde_json::Value = serde_json::from_str(listed.lines().next().unwrap_or("").trim()).map_err(|e| format!("limactl list: {e}"))?;
     let running = row["status"].as_str().ok_or("limactl list: no status")?.eq_ignore_ascii_case("running");
     let no_disk = !running && lima_has_no_disk(&lima_home.join(name));
-    let mut vm = VmState { name: name.to_string(), running, containers: 0, volumes: Vec::new(), no_disk };
+    let mut vm = VmState { name: name.to_string(), running, containers: 0, volumes: Vec::new(), no_disk, noted: false };
     if running {
         vm.containers = running_containers(&read_program(limactl, &["shell", name, "podman", "ps", "--format", "json"], env, READ_LIMIT)?)?;
         vm.volumes = ducky_volumes(&read_program(limactl, &["shell", name, "podman", "volume", "ls", "--format", "json"], env, READ_LIMIT)?)?;
     }
     Ok(Some(vm))
+}
+
+/// The disk files in the Lima instance folder `dir`.
+fn lima_disks(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    LIMA_DISKS.iter().map(|disk| dir.join(disk)).filter(|disk| disk.is_file()).collect()
+}
+
+/// The disk of `machine`'s WSL distro, where Windows has it registered.
+fn wsl_disks(machine: &str, registered: &[Distro]) -> Vec<std::path::PathBuf> {
+    let want = format!("podman-{machine}");
+    registered.iter().filter(|d| d.name.eq_ignore_ascii_case(&want)).map(|d| d.base.join("ext4.vhdx")).collect()
+}
+
+/// A stopped machine with the volumes Ducky listed when it stopped it, when that note still
+/// counts (`at_stop::volumes`: this machine's, its `disks` not written since). A running one,
+/// one without a disk and one without such a note stay as they were read.
+fn with_note(mut fact: Result<Option<VmState>, String>, app_data: &std::path::Path, disks: impl FnOnce(&str) -> Vec<std::path::PathBuf>) -> Result<Option<VmState>, String> {
+    if let Ok(Some(vm)) = &mut fact {
+        if !vm.running && !vm.no_disk {
+            if let Some(volumes) = crate::sandbox::vm::at_stop::volumes(app_data, &vm.name, &disks(&vm.name)) {
+                (vm.volumes, vm.noted) = (volumes, true);
+            }
+        }
+    }
+    fact
 }
 
 /// This PC's sandbox VM facts, for `vm_removal`: what `--remove-sandbox-vm` and the Sandbox
@@ -650,6 +682,7 @@ pub fn read_vm_facts() -> VmFacts {
             // The names `vm::windows::machine_name` / `vm::cluster::machine_name` keep; read, never
             // made (those functions write a new name when none is kept).
             let main = podman_vm(podman.as_deref(), &env, kept_name(&crate::sandbox::vm::uninstall::windows_data(&app_data).join("machine-name")));
+            let main = with_note(main, &app_data, |name| wsl_disks(name, &registered_distros()));
             (main, podman_vm(podman.as_deref(), &k8s_env, kept_name(&k8s.join("machine-name"))))
         }
         // Ducky's Lima VMs: the engine's own and the cluster's.
@@ -660,7 +693,8 @@ pub fn read_vm_facts() -> VmFacts {
             let name = crate::sandbox::vm::engine::machine_name(&app_data);
             #[cfg(not(unix))]
             let name = String::new();
-            (lima_vm(&limactl, &env, &lima_home, &name), lima_vm(&limactl, &env, &lima_home, "ducky-k8s"))
+            let main = with_note(lima_vm(&limactl, &env, &lima_home, &name), &app_data, |name| lima_disks(&lima_home.join(name)));
+            (main, lima_vm(&limactl, &env, &lima_home, "ducky-k8s"))
         }
     };
     let wanted: Vec<String> = [&machine, &k8s_machine].into_iter().filter_map(|m| m.as_ref().ok().cloned().flatten()).flat_map(|vm| vm.volumes).collect();
@@ -1113,7 +1147,58 @@ mod tests {
     use std::path::PathBuf;
 
     fn vm(name: &str, running: bool, containers: usize, volumes: &[&str]) -> Result<Option<VmState>, String> {
-        Ok(Some(VmState { name: name.into(), running, containers, volumes: words(volumes), no_disk: false }))
+        Ok(Some(VmState { name: name.into(), running, containers, volumes: words(volumes), no_disk: false, noted: false }))
+    }
+
+    /// Ducky stops an idle machine, and an uninstall then found it stopped: with the note of that
+    /// stop it is judged as if it still ran, without one it stays.
+    #[test]
+    fn a_machine_ducky_stopped_is_judged_by_the_volumes_it_noted() {
+        use crate::sandbox::vm::at_stop;
+        let name = "ducky-0123456789ab";
+        let dir = std::env::temp_dir().join(format!("ducky-cli-noted-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("diffdisk"), "disk").unwrap();
+        let (vol, disks) = ("ducky-vol-chat1.db", || lima_disks(&dir));
+        let stopped = |backups: Vec<BackupFact>| {
+            let mut facts = win_facts(with_note(vm(name, false, 0, &[]), &dir, |_| disks()), Ok(None));
+            facts.backups = backups;
+            facts
+        };
+        // No note: refused, as before.
+        let (got, ran) = removal(&stopped(Vec::new()));
+        assert!(got.unwrap_err().contains("stopped ducky-0123456789ab") && ran.is_empty());
+        // Empty at its stop: it goes.
+        at_stop::write(&dir, name, &[]).unwrap();
+        let (got, ran) = removal(&stopped(Vec::new()));
+        assert!(got.is_ok_and(|r| r.ok()) && ran[0].ends_with("machine rm -f ducky-0123456789ab"), "{ran:?}");
+        // It held a volume: refused by that volume's name, until a verified backup covers it.
+        at_stop::write(&dir, name, &words(&[vol])).unwrap();
+        let (got, ran) = removal(&stopped(Vec::new()));
+        assert!(got.unwrap_err().contains(vol) && ran.is_empty());
+        let mut unverified = backup_of(vol);
+        unverified.verified = false;
+        assert!(removal(&stopped(vec![unverified])).0.is_err());
+        let covered = stopped(vec![backup_of(vol)]);
+        let (got, _) = removal(&covered);
+        let gone = got.unwrap();
+        assert!(gone.ok());
+        assert_eq!(removed_volumes(&covered, &gone), words(&[vol]), "and its record is forgotten with it");
+        // Another machine's note says nothing about this one.
+        std::fs::rename(at_stop::file(&dir, name), at_stop::file(&dir, "ducky-aaaaaaaaaaaa")).unwrap();
+        std::fs::copy(at_stop::file(&dir, "ducky-aaaaaaaaaaaa"), at_stop::file(&dir, name)).unwrap();
+        assert_eq!(with_note(vm("ducky-aaaaaaaaaaaa", false, 0, &[]), &dir, |_| disks()), vm("ducky-aaaaaaaaaaaa", false, 0, &[]));
+        // A running machine is asked itself; the note is not looked at.
+        at_stop::write(&dir, name, &words(&[vol])).unwrap();
+        assert_eq!(with_note(vm(name, true, 0, &[]), &dir, |_| panic!("no look")), vm(name, true, 0, &[]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_machines_own_disk_is_the_one_looked_at() {
+        let registered = [podman_distro(own_dist()), Distro { name: "podman-other".into(), base: "C:/x".into() }];
+        assert_eq!(wsl_disks(HALF_SET_UP, &registered), [own_dist().join("ext4.vhdx")]);
+        assert!(wsl_disks("uefn-ducky-gone", &registered).is_empty(), "not registered: no disk, so no note counts");
     }
 
     #[test]

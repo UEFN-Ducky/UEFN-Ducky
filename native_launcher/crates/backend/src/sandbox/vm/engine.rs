@@ -25,6 +25,8 @@ use super::upgrade;
 
 /// Time limit of one engine command.
 pub const CALL_LIMIT: Duration = Duration::from_secs(60);
+/// The same for the list of saved volumes before a stop: it never holds a stop up for long.
+const NOTE_LIMIT: Duration = Duration::from_secs(10);
 /// Time limit of starting the machine.
 pub const START_LIMIT: Duration = Duration::from_secs(180);
 /// The same for a Lima machine (macOS, Linux). A good start took close to 180 s on an Intel Mac
@@ -656,6 +658,11 @@ pub trait Driver: Send + Sync {
     fn mounted_here(&self) -> bool {
         true
     }
+    /// The machine is about to stop: keep which saved-data volumes it holds ([`super::at_stop`]),
+    /// for a removal that finds it stopped. Can't list them: nothing is kept.
+    fn note_volumes(&self) {}
+    /// The machine runs or is about to: what [`Driver::note_volumes`] kept counts no more.
+    fn forget_volumes(&self) {}
     /// This process uses the machine (it asked for it ready).
     fn note_user(&self) {}
     /// This process stopped the machine, so it uses it no more. A share kept past the stop held
@@ -1098,6 +1105,7 @@ impl Driver for PodmanDriver {
     }
 
     fn set_up(&self, progress: &dyn Fn(&str)) -> VmResult<()> {
+        self.forget_volumes();
         if let Some(hook) = SET_UP_HOOK.get() {
             return hook(self.os, &self.paths, &self.machine, progress);
         }
@@ -1110,6 +1118,7 @@ impl Driver for PodmanDriver {
     }
 
     fn start(&self) -> VmResult<()> {
+        self.forget_volumes();
         let bring_up = || match self.os {
             // Its start also repairs the mount, host block, bridges and engine.
             Os::Windows => self.windows_ready(),
@@ -1163,6 +1172,19 @@ impl Driver for PodmanDriver {
             tracing::info!(target: "sandbox_vm", pid = std::process::id(), folder = %super::super::paths::root().display(), machine = %self.machine, "the VM shows another sandboxes folder at /ducky/data: one start mounts this one");
         }
         shown
+    }
+
+    fn note_volumes(&self) {
+        let listed = run_limited(podman(self.os, &self.paths, &self.machine).command(&["volume", "ls", "--format", "json"]), NOTE_LIMIT);
+        let held = listed.ok().filter(|ran| ran.ok).and_then(|ran| super::super::volumes::engine_volumes(&ran.stdout).ok());
+        let names = held.map(|held| held.into_iter().map(|volume| volume.name).collect::<Vec<_>>());
+        if !names.is_some_and(|names| super::at_stop::write(&self.paths.app_data, &self.machine, &names).is_ok()) {
+            self.forget_volumes();
+        }
+    }
+
+    fn forget_volumes(&self) {
+        super::at_stop::forget(&self.paths.app_data, &self.machine);
     }
 
     fn note_user(&self) {
@@ -1258,6 +1280,7 @@ impl upgrade::Machine for WinMachine<'_> {
     }
 
     fn start_with(&mut self, client: &upgrade::Client) -> Result<(), String> {
+        self.driver.forget_volumes();
         let args = super::windows::start_args(&self.driver.machine);
         let _held = super::docker_name::held_for(&args);
         match run_limited(self.driver.client_cmd(client).command(&args), START_LIMIT) {
@@ -1528,7 +1551,7 @@ impl VmEngine {
     pub fn ensure_ready_for_job(self: &Arc<Self>, wake: Duration, go_on: &dyn Fn() -> bool) -> VmResult<()> {
         // Jobs only: a plain caller (the tab, a pin move) still looks every time.
         if self.ready_lately() && !self.driver.bringing_up_elsewhere() {
-            self.driver.note_user();
+            self.note_use();
             self.idle.touch(Instant::now());
             self.inventory_awake();
             return Ok(());
@@ -1543,8 +1566,15 @@ impl VmEngine {
         w.job.is_none() && w.ready_at.is_some_and(|at| at.elapsed() < READY_FRESH)
     }
 
-    fn ready_within(self: &Arc<Self>, wake: Duration, go_on: &dyn Fn() -> bool) -> VmResult<()> {
+    /// This process uses the machine from here on, so it is on or about to be: another process
+    /// can't take it for free, and what its last stop noted counts no more.
+    fn note_use(&self) {
         self.driver.note_user();
+        self.driver.forget_volumes();
+    }
+
+    fn ready_within(self: &Arc<Self>, wake: Duration, go_on: &dyn Fn() -> bool) -> VmResult<()> {
+        self.note_use();
         let started = Instant::now();
         let (short, long) = (started + self.patience, started + self.patience.max(wake));
         let mut ran_one = false;
@@ -1575,8 +1605,8 @@ impl VmEngine {
                 continue;
             }
             w.job = Some(Job::Checking);
-            // Again: a stop this caller waited out let the share go.
-            self.driver.note_user();
+            // Again: a stop this caller waited out let the share go and made its note.
+            self.note_use();
             drop(w);
             let mut state = self.machine_state();
             // A newly pinned client takes over before the machine starts (S6.15).
@@ -1808,6 +1838,8 @@ impl VmEngine {
         // When the stop was asked and how long it took: the idle soak judges the VM's exit
         // against the last use, and a log without these could not tell a late ask from a slow stop.
         let began = Instant::now();
+        // While it still answers: nobody starts a stopped machine to look what it holds.
+        self.driver.note_volumes();
         tracing::info!(target: "sandbox_vm", pid = std::process::id(), "stopping the VM");
         let out = self.driver.stop();
         tracing::info!(target: "sandbox_vm", pid = std::process::id(), took_s = began.elapsed().as_secs_f64(), ok = out.is_ok(), "the VM stop ended");
@@ -1816,6 +1848,8 @@ impl VmEngine {
             self.driver.let_go();
             self.inventory_sleeping();
         } else {
+            // It may still run, and get new volumes.
+            self.driver.forget_volumes();
             // Try again one idle time later, not every look.
             self.idle.touch(Instant::now());
         }
@@ -2334,6 +2368,9 @@ pub(crate) mod tests {
         pub switches: AtomicU32,
         /// Set-up succeeds but the machine it made is not the one probed (the old stale name).
         pub set_up_elsewhere: std::sync::atomic::AtomicBool,
+        /// What `note_volumes` kept and nothing dropped yet: did the machine still run then?
+        pub note: Mutex<Option<bool>>,
+        pub stop_fails: std::sync::atomic::AtomicBool,
     }
 
     /// The fake machine as `upgrade::switch` drives it.
@@ -2391,8 +2428,17 @@ pub(crate) mod tests {
             self.stops.fetch_add(1, Ordering::SeqCst);
             let slow = *self.slow_power.lock().unwrap();
             std::thread::sleep(slow);
+            if self.stop_fails.load(Ordering::SeqCst) {
+                return Err(VmError::Refused { reason: "busy".into(), fix: "f".into() });
+            }
             self.state.lock().unwrap().1 = false;
             Ok(())
+        }
+        fn note_volumes(&self) {
+            *self.note.lock().unwrap() = Some(self.state.lock().unwrap().1);
+        }
+        fn forget_volumes(&self) {
+            *self.note.lock().unwrap() = None;
         }
         fn containers(&self) -> VmResult<String> {
             self.ps_asked.fetch_add(1, Ordering::SeqCst);
@@ -2431,6 +2477,12 @@ pub(crate) mod tests {
         }
         fn stop(&self) -> VmResult<()> {
             self.0.stop()
+        }
+        fn note_volumes(&self) {
+            self.0.note_volumes()
+        }
+        fn forget_volumes(&self) {
+            self.0.forget_volumes()
         }
         fn containers(&self) -> VmResult<String> {
             self.0.containers()
@@ -2879,6 +2931,49 @@ pub(crate) mod tests {
         assert_eq!(fresh, Ok(false));
         assert!(running.load(Ordering::SeqCst), "a running bring-up is seen");
         assert!(!bring_up_running(&dir), "let go once it ended");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stopped machine is never started to look what it holds, so each own stop lists that
+    /// first; once the machine runs again the list says nothing any more.
+    #[test]
+    fn every_stop_notes_the_volumes_first_and_every_use_drops_the_note() {
+        let (e, fake) = engine(Duration::ZERO, Duration::from_secs(10));
+        no_inventory(&e);
+        let note = || *fake.note.lock().unwrap();
+        assert_eq!(e.ensure_ready(), Ok(()));
+        assert_eq!(note(), None);
+        assert!(e.stop_at_close());
+        assert_eq!(note(), Some(true), "the close: listed while it still ran");
+        assert_eq!(e.ensure_ready(), Ok(()));
+        assert_eq!(note(), None, "started again");
+        assert!(e.stop_if_idle(Instant::now() + Duration::from_secs(3600)));
+        assert_eq!(note(), Some(true), "the idle stop");
+        assert_eq!(e.ensure_ready(), Ok(()));
+        assert_eq!(e.stop_for_person(), Ok(true));
+        assert_eq!(note(), Some(true), "the person's stop");
+        // Up without a start from here (another Ducky's): this use drops it as well.
+        fake.state.lock().unwrap().1 = true;
+        assert_eq!(e.ensure_ready_for_job(Duration::from_secs(1), &|| true), Ok(()));
+        assert_eq!(note(), None);
+        // A failed stop leaves a machine that may still run and get new volumes.
+        fake.stop_fails.store(true, Ordering::SeqCst);
+        assert!(!e.stop_at_close());
+        assert_eq!(note(), None);
+    }
+
+    #[test]
+    fn a_start_or_a_failed_list_leaves_no_note_of_the_real_machine() {
+        let dir = std::env::temp_dir().join(format!("ducky-engine-note-{}", crate::api::uuid4()));
+        // A folder with no Lima in it: nothing can start or answer, on any OS this runs on.
+        let driver = PodmanDriver::new(Os::MacOs, Paths { tools_root: dir.join("tools"), app_data: dir.join("data"), lima_home: dir.join("lima") });
+        let file = super::super::at_stop::file(&driver.paths.app_data, &driver.machine);
+        let note = || super::super::at_stop::write(&driver.paths.app_data, &driver.machine, &[]).unwrap();
+        note();
+        assert!(driver.start().is_err() && !file.exists(), "dropped before the start is tried");
+        note();
+        driver.note_volumes();
+        assert!(!file.exists(), "no list, no note: the removal then refuses");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

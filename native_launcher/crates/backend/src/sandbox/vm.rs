@@ -6,6 +6,7 @@
 //! Mac's own addresses are blocked again (they change with its network).
 
 pub mod apps;
+pub mod at_stop; // which saved volumes a machine held when Ducky stopped it
 pub mod budget;
 pub mod build;
 pub mod caps;
