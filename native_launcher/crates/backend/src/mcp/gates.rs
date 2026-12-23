@@ -470,11 +470,23 @@ fn note_streak(conv_id: &str, name: &str, result: &Value, ok: bool) {
     if error.trim() == "Cancelled" {
         return;
     }
-    let times = lanes::note_failure(conv_id, name, &error);
+    let times = lanes::note_failure(conv_id, name, &streak_error(&error));
     if !lanes::should_stop(times) {
         return;
     }
     leave_note(conv_id, lanes::stop_words(name, times, schema_of(name).as_ref()));
+}
+
+/// What a failure says, for its streak. [`lanes::normalize_error`] drops quoted text, which in
+/// a JSON answer is every string: each `{"ok": false, "error": ...}` looked the same, so three
+/// different refusals in a row said STOP. A JSON answer counts by its own `error`, or by its
+/// text with the quotes taken off; any other answer by its text.
+fn streak_error(text: &str) -> String {
+    let Ok(answer) = serde_json::from_str::<Value>(text.trim()) else { return text.to_string() };
+    match answer.get("error").and_then(Value::as_str).filter(|error| !error.trim().is_empty()) {
+        Some(error) => error.to_string(),
+        None => text.replace('"', " "),
+    }
 }
 
 /// The plan's tick line on a changing tool's answer, as the old app added it: without it only
@@ -915,6 +927,27 @@ mod tests {
             assert_eq!(answer_of(&api, &conv, tool, json!({}), &said, failed).await.len(), 1, "{said}");
         }
         assert_eq!(answer_of(&api, &conv, tool, json!({}), &fail(5), true).await.len(), 2, "three in a row since the success");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn different_json_refusals_are_no_streak_and_the_same_one_is() {
+        // Windows walls cluster-x64, Dec 23 2026: three different sandbox_k8s refusals in a
+        // row got the STOP words, as every JSON answer normalized to the same text.
+        let (api, dir) = question_api();
+        let conv = format!("hammer-json-{}", crate::api::uuid4());
+        let tool = "workspace_read_file";
+        for flag in ["--kubeconfig", "--server", "port-forward"] {
+            let said = format!(r#"{{"ok": false, "refused": true, "error": "kubectl {flag} is not allowed here"}}"#);
+            assert_eq!(answer_of(&api, &conv, tool, json!({}), &said, false).await, [said.clone()], "another refusal each time is no streak");
+        }
+        let conv = format!("hammer-json-{}", crate::api::uuid4());
+        for (n, file) in ["a", "b", "c"].into_iter().enumerate() {
+            let said = format!(r#"{{"ok": false, "error": "'{file}.txt' not found (try {n})"}}"#);
+            assert_eq!(answer_of(&api, &conv, tool, json!({}), &said, false).await.len(), if n == 2 { 2 } else { 1 }, "{said}");
+        }
+        assert_eq!(streak_error(r#"{"ok": false, "why": "busy"}"#), r#"{ ok : false,  why :  busy }"#);
+        assert_eq!(streak_error("ERROR: 'x' missing"), "ERROR: 'x' missing");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

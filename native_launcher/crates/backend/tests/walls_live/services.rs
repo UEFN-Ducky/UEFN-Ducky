@@ -276,8 +276,10 @@ impl Reply {
             return Self::broken(tool, format!("no result: {rpc}"));
         };
         let text: Vec<&str> = result["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).collect();
+        // The tool's own answer is the first block; words for the agent (a STOP, a plan's tick
+        // line) follow in blocks of their own, so a JSON answer stays JSON.
+        let value: Value = text.first().and_then(|first| serde_json::from_str(first).ok()).unwrap_or(Value::Null);
         let text = text.join("\n");
-        let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         let lower = text.to_ascii_lowercase();
         let answer = if lower.contains("unknown tool") || lower.contains("tool not found") || lower.contains("no such tool") {
             Answer::Broken
@@ -2161,6 +2163,9 @@ mod offline {
         assert_eq!(reply(json!({"result": {"content": [{"type": "text", "text": "{\"ok\": true, \"work\": \"/w\"}"}]}})).answer, Answer::Ok);
         assert_eq!(reply(json!({"result": {"content": [{"type": "text", "text": "privileged is not allowed"}], "isError": true}})).answer, Answer::Refused);
         assert_eq!(reply(json!({"result": {"content": [{"type": "text", "text": "{\"ok\": false, \"error\": \"bind outside\"}"}]}})).answer, Answer::Refused);
+        // A refusal with the agent's STOP words in a block after it is still a refusal.
+        let stopped = json!({"result": {"content": [{"type": "text", "text": "{\"ok\": false, \"error\": \"port-forward\"}"}, {"type": "text", "text": "STOP: sandbox_k8s has failed 3 times"}]}});
+        assert_eq!(reply(stopped).answer, Answer::Refused);
         assert_eq!(reply(json!({"result": {"content": [{"type": "text", "text": "Unknown tool: sandbox_stack_up"}], "isError": true}})).answer, Answer::Broken);
         assert_eq!(reply(json!({"error": {"code": -32601, "message": "Method not found"}})).answer, Answer::Broken);
         assert_eq!(reply(Value::Null).answer, Answer::Broken);
