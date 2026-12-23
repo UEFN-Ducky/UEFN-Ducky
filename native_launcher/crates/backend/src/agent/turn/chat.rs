@@ -441,7 +441,7 @@ async fn turn_body(
     let (app, scope) = (crate::app_data_dir(), (conv_id.to_string(), run_id.to_string()));
     evidence::bind(&app, &scope).await;
 
-    let bound = model.for_chat(&conv, conv_id);
+    let bound = model.for_chat(&conv, conv_id, &fields);
     let model = bound.as_deref().unwrap_or(model);
     // A capture tool's picture goes only to a model listed as seeing pictures.
     let sighted = run::Sighted(model);
@@ -633,9 +633,16 @@ impl Model for GatewayModel {
         ChatGateway::default().stream(request, cancel)
     }
 
-    fn for_chat(&self, conv: &Value, conv_id: &str) -> Option<Box<dyn Model>> {
-        Some(Box::new(ChatGateway::of(conv, conv_id)))
+    fn for_chat(&self, conv: &Value, conv_id: &str, settings: &Map<String, Value>) -> Option<Box<dyn Model>> {
+        Some(Box::new(ChatGateway { cache: cache_switches(settings), ..ChatGateway::of(conv, conv_id) }))
     }
+}
+
+/// Settings → LLMs' two cache switches, both on until switched off: the cache markers and
+/// Anthropic's one-hour lifetime. A gateway plugin's own setting wins over them in the host.
+fn cache_switches(settings: &Map<String, Value>) -> (bool, bool) {
+    let on = |key: &str| settings.get(key).is_none_or(truthy);
+    (on("prompt_caching_enabled"), on("anthropic_extended_cache_ttl"))
 }
 
 /// A chat's Store gateway: it streams in the plugin sidecar (`gateway_stream`), which
@@ -650,6 +657,8 @@ pub struct ChatGateway {
     pub pool: Option<&'static crate::plugins::sidecar::Pool>,
     /// Who the call is billed to on the usage pages: the host binds it around the call.
     pub usage: crate::agent::providers::usage_log::Attribution,
+    /// Settings' [`cache_switches`]: markers, one-hour lifetime.
+    pub cache: (bool, bool),
 }
 
 impl ChatGateway {
@@ -669,6 +678,7 @@ impl ChatGateway {
                 conv_id: conv_id.to_string(),
                 ducky_label: first(&["ducky_name", "title"]),
             },
+            cache: (true, true),
         }
     }
 }
@@ -683,7 +693,14 @@ impl Model for ChatGateway {
         // The system prompt is the frozen part of the chat's prompt, so it is what a gateway
         // may mark for its cache; the host turns the markers on only where the gateway's
         // promptCaching setting says so.
-        let cache = crate::agent::providers::cache::Payload { frozen_system: request.system.clone(), prompt_cache_key: self.conv_id.clone(), ..Default::default() };
+        let (enable_cache, anthropic_extended_ttl) = self.cache;
+        let cache = crate::agent::providers::cache::Payload {
+            frozen_system: request.system.clone(),
+            prompt_cache_key: self.conv_id.clone(),
+            enable_cache,
+            anthropic_extended_ttl,
+            ..Default::default()
+        };
         let mut body = serde_json::to_value(&request).unwrap_or_else(|_| json!({}));
         for (key, value) in [("provider", &self.provider), ("model", &self.model), ("thinking_effort", &self.thinking_effort), ("conv_id", &self.conv_id)] {
             body[key] = json!(value);
@@ -1040,7 +1057,17 @@ mod tests {
         let named = ChatGateway::of(&json!({"provider": "anthropic", "ducky_name": "Builder", "title": "t"}), "c2");
         assert_eq!(named.usage.ducky_label, "Builder");
         assert_eq!(ChatGateway::of(&json!({}), "c3").usage.agent, "ducky");
-        assert!(GatewayModel.for_chat(&json!({}), "c").is_some() && NoModel.for_chat(&json!({}), "c").is_none());
+        assert!(GatewayModel.for_chat(&json!({}), "c", &Map::new()).is_some() && NoModel.for_chat(&json!({}), "c", &Map::new()).is_none());
+    }
+
+    #[test]
+    fn the_cache_switches_in_settings_reach_the_step() {
+        assert_eq!(cache_switches(&Map::new()), (true, true), "both are on until switched off");
+        let off = json!({"prompt_caching_enabled": false, "anthropic_extended_cache_ttl": false});
+        assert_eq!(cache_switches(off.as_object().unwrap()), (false, false));
+        let source = include_str!("chat.rs");
+        let turn = &source[..source.find("mod tests {").unwrap()];
+        assert!(turn.contains("model.for_chat(&conv, conv_id, &fields)"), "the turn hands its settings on");
     }
 
     struct NoModel;
@@ -1056,14 +1083,14 @@ mod tests {
         let seen: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
         let rows = Arc::clone(&seen);
         let pool: &'static Pool = Box::leak(Box::new(Pool::new(&[], move |_| fake_host(Arc::default(), Arc::default(), Arc::clone(&rows)), Arc::new(|_| {}))));
-        let gateway = ChatGateway { pool: Some(pool), ..ChatGateway::of(&json!({"provider": "fake", "model": "m", "ducky_name": "Builder"}), "c-cache") };
+        let gateway = ChatGateway { pool: Some(pool), cache: (true, false), ..ChatGateway::of(&json!({"provider": "fake", "model": "m", "ducky_name": "Builder"}), "c-cache") };
         let request = StepRequest { system: "FROZEN-PREFIX".into(), messages: Vec::new(), tools: Vec::new() };
         let (_stop, cancel) = Cancel::new();
         let mut events = gateway.stream(request, cancel);
         while events.recv().await.is_some() {}
         let sent = seen.lock().unwrap().iter().find(|row| row["op"] == "gateway_stream").cloned().expect("a gateway_stream request");
         assert_eq!((sent["cache"]["frozen_system"].clone(), sent["cache"]["dynamic_system"].clone()), (json!("FROZEN-PREFIX"), json!("")));
-        assert_eq!((sent["cache"]["prompt_cache_key"].clone(), sent["cache"]["enable_cache"].clone()), (json!("c-cache"), json!(true)));
+        assert_eq!((sent["cache"]["prompt_cache_key"].clone(), sent["cache"]["enable_cache"].clone(), sent["cache"]["anthropic_extended_ttl"].clone()), (json!("c-cache"), json!(true), json!(false)));
         assert_eq!(sent["usage"], json!({"agent": "fake", "conv_id": "c-cache", "ducky_label": "Builder"}));
         assert_eq!(sent["system"], "FROZEN-PREFIX");
     }

@@ -68,8 +68,9 @@ pub trait Model: Send + Sync {
     /// Streams one step (through `providers::wrapper`); the channel closes when it is over.
     fn stream(&self, request: StepRequest, cancel: Cancel) -> mpsc::Receiver<StreamEvent>;
 
-    /// This model as chat `conv` runs it (its gateway, model and account); None: as it is.
-    fn for_chat(&self, _conv: &Value, _conv_id: &str) -> Option<Box<dyn Model>> {
+    /// This model as chat `conv` runs it (its gateway, model and account, under the person's
+    /// settings); None: as it is.
+    fn for_chat(&self, _conv: &Value, _conv_id: &str, _settings: &serde_json::Map<String, Value>) -> Option<Box<dyn Model>> {
         None
     }
 
