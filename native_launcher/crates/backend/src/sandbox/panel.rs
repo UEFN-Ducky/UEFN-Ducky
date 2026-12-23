@@ -815,7 +815,7 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
                 .unwrap_or_else(|error| refusal("invalid", format!("'{name}' stopped: {error}"), None)),
             "walls_enable_wsl" => wsl::enable_wsl().await,
             "walls_update_wsl" | "wsl_open_settings" => match wsl::LocalClick::from_panel(true) {
-                Ok(click) if name == "walls_update_wsl" => wsl::update_wsl(&click).await,
+                Ok(click) if name == "walls_update_wsl" => crate::sandbox::vm::windows::update_wsl(&click).await,
                 Ok(click) => wsl::open_settings(&click).await,
                 Err(error) => refusal("forbidden", error, None),
             },
@@ -5294,6 +5294,15 @@ mod tests {
         let arm = &arm[..arm.find("\"sandbox_vm_remove\"").expect("the next arm")];
         assert!(arm.contains("check::recent()") && arm.contains("results.reverse()"), "newest-first ids are handed over oldest first");
         assert!(!arm.contains("sandbox_check("), "listing starts no check");
+    }
+
+    #[test]
+    fn update_wsl_restarts_duckys_machine_onto_the_new_wsl() {
+        let arm = body_of("builtin");
+        let arm = &arm[arm.find("\"walls_update_wsl\" | \"wsl_open_settings\" =>").expect("the arm")..];
+        let arm = &arm[..arm.find("\"walls_allow_apparmor\"").expect("the next arm")];
+        assert!(arm.contains("vm::windows::update_wsl(&click)"), "{arm}");
+        assert!(!arm.contains(" wsl::update_wsl("), "the bare update leaves the machine on the old WSL");
     }
 
     #[test]

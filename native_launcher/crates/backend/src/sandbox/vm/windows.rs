@@ -294,6 +294,19 @@ impl Podman {
         self.run(&self.machine("stop"), 180).await?;
         self.start().await
     }
+
+    /// After `wsl --update`: a machine the update already stopped answers its stop with an
+    /// error, which is no reason to leave it down.
+    async fn start_again(&self) -> Result<(), String> {
+        let _ = self.run(&self.machine("stop"), 180).await;
+        self.start().await
+    }
+}
+
+/// Whether a `podman machine inspect` answer says the machine runs; an unread answer says not.
+fn inspected_running(said: &Result<String, String>) -> bool {
+    let Ok(text) = said else { return false };
+    serde_json::from_str::<Value>(text.trim()).ok().and_then(|list| list[0]["State"].as_str().map(|state| state.eq_ignore_ascii_case("running"))).unwrap_or(false)
 }
 
 /// The environment of one podman call: container commands name Ducky's machine
@@ -795,19 +808,33 @@ pub async fn wsl_ceiling() -> wsl::Ceiling {
     wsl::effective_ceiling(pc_memory_mb(), threads, config.as_deref())
 }
 
-/// S8.35 Update WSL, routed to Ducky's machine only: `wsl --update` (the person's click), then
-/// only Ducky's own machine restarts onto it. Never `wsl --shutdown`, never another distro,
-/// never `.wslconfig`. A refused or failed update leaves the machine running as it was.
+/// S8.35 Update WSL, routed to Ducky's machine only: `wsl --update` (the person's click). The
+/// update stops the distros that run and starts none of them, so Ducky's own machine is started
+/// again onto the new WSL: once, and only when it ran before. Never `wsl --shutdown`, never
+/// another distro, never `.wslconfig`. A refused or failed update leaves the machine as it was.
 pub async fn update_wsl(click: &wsl::LocalClick) -> Value {
-    let mut answer = wsl::update_wsl(click).await;
+    let podman = existing().await;
+    let ran = match &podman {
+        Some(podman) => inspected_running(&podman.run(&podman.machine("inspect"), 60).await),
+        None => false,
+    };
+    let answer = wsl::update_wsl(click).await;
+    after_update(answer, ran, || async {
+        match &podman {
+            Some(podman) => podman.start_again().await.is_ok(),
+            None => false,
+        }
+    })
+    .await
+}
+
+/// The update's answer with `machine_restarted`: `restart` runs once, only after an update that
+/// went through and only for a machine that ran before it.
+async fn after_update<F: std::future::Future<Output = bool>>(mut answer: Value, ran: bool, restart: impl FnOnce() -> F) -> Value {
     if answer["ok"] != true {
         return answer;
     }
-    let restarted = match existing().await {
-        Some(podman) => podman.restart().await.is_ok(),
-        None => false,
-    };
-    answer["machine_restarted"] = json!(restarted);
+    answer["machine_restarted"] = json!(ran && restart().await);
     answer
 }
 
@@ -1388,13 +1415,32 @@ mod tests {
         let source = include_str!("windows.rs");
         let update = &source[source.find("pub async fn update_wsl").unwrap()..];
         let update = &update[..update.find("\n}\n").unwrap()];
-        assert!(update.contains("wsl::update_wsl(click)") && update.contains("existing().await") && update.contains("podman.restart()"));
+        assert!(update.contains("wsl::update_wsl(click)") && update.contains("existing().await") && update.contains("podman.start_again()"));
         for global in [["--", "shutdown"].concat(), ["--", "terminate"].concat(), [".wsl", "config\")"].concat()] {
             assert!(!update.contains(&global), "{global}");
         }
         assert!(!source.contains(&["write(", "home.join(\".wslconfig"].concat()), ".wslconfig is read only");
         let ready = &source[source.find("pub async fn ensure_ready").unwrap()..];
         assert!(ready.find("names::setup_script()").unwrap() < ready.find("data.join(READY)").unwrap());
+    }
+
+    #[tokio::test]
+    async fn after_an_update_the_machine_restarts_once_and_only_when_it_ran() {
+        let calls = std::cell::Cell::new(0);
+        let restart = || async {
+            calls.set(calls.get() + 1);
+            true
+        };
+        let done = json!({"ok": true});
+        assert_eq!(after_update(done.clone(), true, restart).await["machine_restarted"], true);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(after_update(done.clone(), false, restart).await["machine_restarted"], false);
+        assert_eq!(calls.get(), 1, "a machine that was stopped stays stopped");
+        let refused = after_update(json!({"ok": false, "error": "no"}), true, restart).await;
+        assert!(refused.get("machine_restarted").is_none());
+        assert_eq!(calls.get(), 1, "a failed update leaves the machine as it was");
+        assert!(inspected_running(&Ok(r#"[{"Name":"m","State":"running"}]"#.into())));
+        assert!(!inspected_running(&Ok(r#"[{"State":"stopped"}]"#.into())) && !inspected_running(&Err("gone".into())));
     }
 
     #[tokio::test]

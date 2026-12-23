@@ -426,6 +426,25 @@ fn folder_sizes(base: &Path) -> Fields {
     STORAGE_FOLDERS.iter().map(|name| (format!("{name}_mb"), size(name).into())).collect()
 }
 
+/// The storage walk: the app's folders, and the sandbox VM (`vm`) with its removal offer when a
+/// machine was made. It can hold many GB outside those folders; removing it stays the
+/// person's click.
+fn walk_storage(base: &Path, vm: impl FnOnce() -> Option<Value>) -> Fields {
+    let mut sizes = folder_sizes(base);
+    if let Some(row) = vm() {
+        sizes.insert("sandbox_vm".into(), row);
+    }
+    sizes
+}
+
+/// This PC's sandbox VM row, from the facts its removal decides from: they only read, and a
+/// stopped machine is never started to look.
+fn sandbox_vm_row() -> Option<Value> {
+    use crate::sandbox::vm::uninstall;
+    let (place, blockers) = crate::cli::vm_removal(&crate::cli::read_vm_facts());
+    uninstall::self_care_row(&place, &blockers, uninstall::size_of)
+}
+
 /// When the folders were last walked, and their sizes.
 static STORAGE: Mutex<Option<(Instant, Fields)>> = Mutex::new(None);
 /// Checks that arrive together share one walk.
@@ -438,7 +457,7 @@ async fn folders(base: PathBuf) -> Fields {
         let _one = WALK.lock().await;
         let fresh = STORAGE.lock().is_ok_and(|seen| seen.as_ref().is_some_and(|(at, _)| at.elapsed() < STORAGE_TTL));
         if !fresh {
-            if let Ok(sizes) = tokio::task::spawn_blocking(move || folder_sizes(&base)).await {
+            if let Ok(sizes) = tokio::task::spawn_blocking(move || walk_storage(&base, sandbox_vm_row)).await {
                 if let Ok(mut seen) = STORAGE.lock() {
                     *seen = Some((Instant::now(), sizes));
                 }
@@ -1253,6 +1272,20 @@ mod tests {
         let n = |v: &Value, k: &str| v[k].as_u64().unwrap();
         assert!(n(&after, "sampler_ticks") > n(&before, "sampler_ticks"));
         assert!(n(&after, "engine_calls") >= n(&before, "engine_calls") + 2);
+    }
+
+    #[test]
+    fn the_storage_walk_lists_the_sandbox_vm_only_when_there_is_one() {
+        let base = std::env::temp_dir().join(format!("ducky-health-storage-{}", crate::api::uuid4()));
+        let row = json!({"name": "Sandbox VM", "total_mb": 3584, "offer": {"action": "sandbox_vm_remove"}});
+        let with = walk_storage(&base, || Some(row.clone()));
+        assert_eq!(with["sandbox_vm"]["offer"]["action"], "sandbox_vm_remove");
+        assert!(with.contains_key("chats_mb"), "the folders are still listed");
+        assert!(!walk_storage(&base, || None).contains_key("sandbox_vm"), "no machine, no row");
+        // The cached walk the report reads is the one that asks for it.
+        let source = include_str!("health.rs");
+        let walk = &source[source.find("async fn folders(").expect("the walk")..];
+        assert!(walk[..walk.find("\n}\n").expect("its end")].contains("walk_storage(&base, sandbox_vm_row)"));
     }
 
     fn args(words: &[&str]) -> Vec<String> {

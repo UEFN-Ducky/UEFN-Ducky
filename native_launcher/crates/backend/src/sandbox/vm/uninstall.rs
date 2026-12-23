@@ -145,6 +145,17 @@ pub fn self_care_entry(usage: &DiskUsage, blockers: &Blockers) -> Value {
     row
 }
 
+/// `ducky_self_care`'s storage row for the sandbox VM, or None when no machine was made. Only
+/// the disk files are measured: the machine's disk already holds its images, and nothing is
+/// asked of the machine, so a stopped one stays stopped.
+pub fn self_care_row(w: &Where, blockers: &Blockers, size: impl Fn(&Path) -> u64) -> Option<Value> {
+    if w.machine.is_none() && w.k8s_machine.is_none() {
+        return None;
+    }
+    let usage = disk_usage(&w.machine_disk(), &w.k8s_disk(), false, || None, size);
+    Some(self_care_entry(&usage, blockers))
+}
+
 // ---------------------------------------------------------------- what goes
 
 /// Where Ducky's engine lives on this PC.
@@ -667,6 +678,20 @@ mod tests {
         assert!(self_care_entry(&usage, &blockers).get("offer").is_none());
         assert_eq!(self_care_entry(&usage, &Blockers::default())["offer"]["action"], "sandbox_vm_remove");
         assert!(self_care_entry(&DiskUsage::default(), &Blockers::default()).get("offer").is_none(), "nothing to remove");
+    }
+
+    #[test]
+    fn self_care_lists_the_machine_with_its_offer_and_no_machine_no_row() {
+        let size = |p: &Path| if p.ends_with("podman") { 3 * 1024 * MB } else if p.ends_with("k8s") { 512 * MB } else { 0 };
+        let row = self_care_row(&win(), &Blockers::default(), size).expect("a row");
+        assert_eq!(row["total_mb"], 3584, "{row}");
+        assert_eq!(row["offer"]["action"], "sandbox_vm_remove");
+        // Work running in it: the size shows, removal is not offered.
+        let busy = Blockers { live: vec!["1 running in ducky-0123456789ab".into()], ..Blockers::default() };
+        let kept = self_care_row(&win(), &busy, size).expect("a row");
+        assert!(kept.get("offer").is_none() && kept["kept"].as_str().is_some_and(|why| why.contains("running")), "{kept}");
+        let none = Where { machine: None, k8s_machine: None, ..win() };
+        assert!(self_care_row(&none, &Blockers::default(), |_| panic!("nothing is measured")).is_none());
     }
 
     #[test]

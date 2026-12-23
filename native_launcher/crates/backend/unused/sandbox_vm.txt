@@ -129,21 +129,10 @@ sandbox/vm/size.rs | old: the machine has a fixed size (windows::init_args, 2 GB
 sandbox/vm/stacks.rs::TOOLS | old: mcp/catalog.rs carries the stack tools' names, descriptions and examples
 sandbox/vm/stacks.rs::schemas | old: mcp/catalog.rs carries the stack tools' schemas
 sandbox/vm/uninstall.rs::Container | old: Owned's leftovers of earlier builds on Linux's own Podman; cli.rs's Linux facts list none since Linux moved to the Lima VM
-sandbox/vm/uninstall.rs::DiskUsage | old: storage.rs measures the machine's disk for the tab (its vhdx or Lima files) and overview.rs shows machine_mb, images_mb and k8s_mb
 sandbox/vm/uninstall.rs::Image | old: see uninstall.rs::Container
-sandbox/vm/uninstall.rs::MB | old: see uninstall.rs::DiskUsage
-sandbox/vm/uninstall.rs::disk_usage | old: see uninstall.rs::DiskUsage
-sandbox/vm/uninstall.rs::images_mb_from_df | old: see uninstall.rs::DiskUsage
-sandbox/vm/uninstall.rs::k8s_disk | old: see uninstall.rs::DiskUsage
-sandbox/vm/uninstall.rs::label | old: see uninstall.rs::DiskUsage
-sandbox/vm/uninstall.rs::machine_disk | old: see uninstall.rs::DiskUsage
-sandbox/vm/uninstall.rs::self_care_entry | lost: ducky_self_care's storage report (api/health.rs STORAGE_FOLDERS) leaves the sandbox VM out: its disk (often several GB under app data's vm folder) is never shown there and "Remove the sandbox VM" is never offered; the Sandbox tab still shows and removes it; never connected (uninstall.rs's head names it as a caller)
-sandbox/vm/uninstall.rs::size_of | old: see uninstall.rs::DiskUsage
-sandbox/vm/uninstall.rs::total_mb | old: see uninstall.rs::DiskUsage
 sandbox/vm/windows.rs::engine_unreachable | old: container commands go through vm.rs's EngineClient, never windows::podman_cmd
 sandbox/vm/windows.rs::podman_cmd | old: see windows.rs::engine_unreachable
 sandbox/vm/windows.rs::setup_windows | old: windows::ensure_ready under its own name
-sandbox/vm/windows.rs::update_wsl | lost: the tab's Update WSL (panel.rs walls_update_wsl) calls wsl::update_wsl directly, so Ducky's machine is not restarted onto the new WSL and a check that needs it (the cluster's WSL 2.7.5) keeps failing until the machine restarts
 sandbox/vm/windows.rs::with_live_engine | old: see windows.rs::engine_unreachable
 sandbox/walls.rs::GitGrant | ?
 sandbox/walls.rs::NO_VM_BOX | ?
