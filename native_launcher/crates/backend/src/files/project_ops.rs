@@ -24,6 +24,8 @@ pub const CONTENT_DIR: &str = "Content";
 pub const ROOTS_PATH: &str = "__roots__";
 pub const TEXT_OPEN_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub const TRASH_DIR_NAME: &str = ".undo-trash";
+/// A folder's undo trash at the top of its own drive, when app data is on another one.
+pub const DRIVE_TRASH_DIR_NAME: &str = ".ducky-undo-trash";
 pub const DEFAULT_VERSE_FILE: &str = "using { /Verse.org/Simulation }\n\n";
 
 /// One deleted entry Ctrl+Z can bring back. In memory, as in Python: a restart forgets
@@ -146,6 +148,21 @@ fn decode_ext(encoded: &str) -> Result<PathBuf, String> {
         return Err(format!("{}: {}", crate::files::paths::OUTSIDE_NOT_OPENED, pyrepr(encoded)));
     }
     Ok(target)
+}
+
+/// `<drive>:\.ducky-undo-trash` when `root` is on another drive than `app_trash`; None
+/// when they share one or either is not on a drive letter (it is then app data's).
+fn drive_trash(root: &Path, app_trash: &Path) -> Option<PathBuf> {
+    use std::path::{Component, Prefix};
+    let letter = |path: &Path| match path.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => Some(letter.to_ascii_uppercase()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let (here, there) = (letter(root)?, letter(app_trash)?);
+    (here != there).then(|| PathBuf::from(format!("{}:\\", here as char)).join(DRIVE_TRASH_DIR_NAME))
 }
 
 fn posix(path: &Path) -> String {
@@ -462,12 +479,17 @@ impl<'a> Ops<'a> {
     }
 
     /// `_trash_root`: beside Content on an island; app data for a folder, so a repo's
-    /// `git status` never shows it.
+    /// `git status` never shows it. A folder on another drive than app data keeps it at the
+    /// top of its own drive, so a delete is a quick rename, never a copy of the whole folder.
     fn trash_root(&self) -> PathBuf {
-        if self.folder {
-            crate::app_data_dir().join("tmp").join("undo-trash").join(crate::api::project_paths::project_slug(&self.root.to_string_lossy()))
-        } else {
-            self.root.join(TRASH_DIR_NAME)
+        if !self.folder {
+            return self.root.join(TRASH_DIR_NAME);
+        }
+        let slug = crate::api::project_paths::project_slug(&self.root.to_string_lossy());
+        let in_app = crate::app_data_dir().join("tmp").join("undo-trash").join(&slug);
+        match drive_trash(&self.root, &in_app) {
+            Some(top) => Writer::scratch_dir_or(&top.join(&slug), in_app),
+            None => in_app,
         }
     }
 
@@ -773,6 +795,45 @@ mod tests {
         drop(let_go);
         assert!(editor::wait_lore_tidy(&root, Duration::from_secs(5)));
         assert_eq!(lore.calls.load(Ordering::SeqCst), 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_folder_keeps_its_undo_trash_on_its_own_drive() {
+        let app = Path::new(r"C:\Users\me\AppData\Local\UEFN-Ducky\tmp\undo-trash\repo");
+        if cfg!(windows) {
+            assert_eq!(drive_trash(Path::new(r"D:\Work\Repo"), app), Some(PathBuf::from(r"D:\.ducky-undo-trash")));
+            assert_eq!(drive_trash(Path::new(r"\\?\d:\Work\Repo"), app), Some(PathBuf::from(r"D:\.ducky-undo-trash")));
+            assert_eq!(drive_trash(Path::new(r"\\?\C:\Work\Repo"), app), None);
+            assert_eq!(drive_trash(Path::new(r"\\server\share\Repo"), app), None);
+        }
+        assert_eq!(drive_trash(Path::new("/home/me/repo"), Path::new("/home/me/.local/undo-trash")), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_with_a_file_in_use_is_left_as_it_was_and_named() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = island("busy");
+        fs::create_dir_all(root.join("Content/Data/Deep")).unwrap();
+        fs::write(root.join("Content/Data/a.txt"), "a").unwrap();
+        fs::write(root.join("Content/Data/Deep/held.txt"), "h").unwrap();
+        let w = writer(&root);
+        let ops = Ops::new(&w, false, None);
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(root.join("Content/Data/Deep/held.txt")).unwrap();
+        let started = Instant::now();
+        let err = ops.delete("Content/Data").unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert!(err.contains("held.txt is in use by another program, so Data was left as it was"), "{err}");
+        assert!(root.join("Content/Data/a.txt").is_file() && root.join("Content/Data/Deep/held.txt").is_file());
+        assert!(fs::read_dir(root.join(TRASH_DIR_NAME)).unwrap().next().is_none(), "nothing is left in the trash");
+        // Closed, the same delete goes to the trash and Ctrl+Z brings it back whole.
+        drop(held);
+        let gone = ops.delete("Content/Data").unwrap();
+        assert!(!root.join("Content/Data").exists());
+        assert_eq!(ops.restore(gone["trash_token"].as_str().unwrap()).unwrap()["path"], "Content/Data");
+        assert_eq!(fs::read_to_string(root.join("Content/Data/Deep/held.txt")).unwrap(), "h");
+        assert!(root.join("Content/Data/a.txt").is_file());
         let _ = fs::remove_dir_all(&root);
     }
 

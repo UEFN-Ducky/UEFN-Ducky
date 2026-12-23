@@ -740,12 +740,23 @@ impl Writer {
             }
             Op::Delete { to_trash: Some(trash), trash_token } => {
                 fresh(trash)?;
+                // Stopped before anything moved: the token's folder goes too, the entry stays as it was.
+                let untouched = |err: std::io::Error| -> WriteError {
+                    if let Some(slot) = trash.parent() {
+                        let _ = fs::remove_dir(slot);
+                    }
+                    err.into()
+                };
                 if !editor::holds_verse(full) {
-                    move_across(full, trash)?;
+                    move_across(full, trash).map_err(untouched)?;
                     return Ok((trash_token.clone(), ""));
                 }
                 let package = uefn.map(|ed| editor::delete_package(ed, root, full)).unwrap_or_default();
                 let Some(ed) = uefn.filter(|_| !package.is_empty()) else {
+                    // File by file: a file in use halfway would leave the folder half deleted.
+                    if let Some(busy) = held_open(full, PROBE_LIMIT) {
+                        return Err(untouched(in_use(full, &busy)));
+                    }
                     by_files(full, trash)?;
                     return Ok((trash_token.clone(), "disk"));
                 };
@@ -862,6 +873,12 @@ impl Writer {
     #[allow(clippy::disallowed_methods)]
     pub(super) fn remove_empty_scratch(dir: &Path) {
         let _ = fs::remove_dir(dir);
+    }
+
+    /// `preferred` made when it can be (the undo trash on a folder's own drive), else `fallback`.
+    #[allow(clippy::disallowed_methods)]
+    pub(super) fn scratch_dir_or(preferred: &Path, fallback: PathBuf) -> PathBuf {
+        if fs::create_dir_all(preferred).is_ok() { preferred.to_path_buf() } else { fallback }
     }
 
     fn journal_and_notify(&self, record: &WriteRecord, result: &mut WriteResult) {
@@ -1011,14 +1028,76 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// A rename, or a copy and delete when the two are on different disks.
+/// How long a failed move looks for the file another program holds open.
+const PROBE_LIMIT: Duration = Duration::from_millis(1500);
+
+/// A rename, or a copy and delete when the two are on different disks. A file in use
+/// stops it before anything changes and is named: a copy would end in a delete that
+/// stops halfway on it.
 #[allow(clippy::disallowed_methods)]
 fn move_across(from: &Path, to: &Path) -> std::io::Result<()> {
-    if fs::rename(from, to).is_ok() {
-        return Ok(());
+    let Err(err) = fs::rename(from, to) else { return Ok(()) };
+    if let Some(busy) = held_open(from, PROBE_LIMIT) {
+        return Err(in_use(from, &busy));
+    }
+    if !crosses_devices(&err) {
+        return Err(err);
     }
     copy_tree(from, to)?;
     if from.is_dir() { fs::remove_dir_all(from) } else { fs::remove_file(from) }
+}
+
+fn crosses_devices(err: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    const NOT_SAME_DEVICE: i32 = 17; // ERROR_NOT_SAME_DEVICE
+    #[cfg(not(windows))]
+    const NOT_SAME_DEVICE: i32 = 18; // EXDEV
+    err.raw_os_error() == Some(NOT_SAME_DEVICE)
+}
+
+fn in_use(entry: &Path, busy: &Path) -> std::io::Error {
+    let name = entry.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    std::io::Error::other(format!("{} is in use by another program, so {name} was left as it was. Close it and try again.", busy.display()))
+}
+
+/// The first file or folder under `entry` another program holds open, looked for until
+/// `limit`. Links are not followed.
+#[cfg(windows)]
+#[allow(clippy::disallowed_methods)]
+fn held_open(entry: &Path, limit: Duration) -> Option<PathBuf> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    const SHARING_VIOLATION: i32 = 32;
+    const LOCK_VIOLATION: i32 = 33;
+    const BACKUP_SEMANTICS: u32 = 0x0200_0000; // a folder opens only with it
+    const REPARSE_POINT: u32 = 0x400;
+    let deadline = Instant::now() + limit;
+    let mut todo = vec![entry.to_path_buf()];
+    while let Some(path) = todo.pop() {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let Ok(meta) = path.symlink_metadata() else { continue };
+        if meta.file_type().is_symlink() || meta.file_attributes() & REPARSE_POINT != 0 {
+            continue;
+        }
+        // Opened sharing nothing: any other handle that reads or writes it refuses this one.
+        let flags = if meta.is_dir() { BACKUP_SEMANTICS } else { 0 };
+        if let Err(err) = fs::OpenOptions::new().read(true).share_mode(0).custom_flags(flags).open(&path) {
+            if matches!(err.raw_os_error(), Some(SHARING_VIOLATION | LOCK_VIOLATION)) {
+                return Some(path);
+            }
+        }
+        if meta.is_dir() {
+            todo.extend(fs::read_dir(&path).into_iter().flatten().flatten().map(|child| child.path()));
+        }
+    }
+    None
+}
+
+/// ponytail: elsewhere an open file never stops a rename.
+#[cfg(not(windows))]
+fn held_open(_entry: &Path, _limit: Duration) -> Option<PathBuf> {
+    None
 }
 
 #[cfg(test)]
