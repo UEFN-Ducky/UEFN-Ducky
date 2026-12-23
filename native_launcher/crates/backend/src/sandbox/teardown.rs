@@ -132,8 +132,11 @@ fn restarting_for_update() -> bool {
     crate::api::update::setup::snapshot()["stage"] == "restarting"
 }
 
-/// Send both machines' stops on blocking threads and go on: closing never waits for a stop
-/// (`serve` gives the whole shutdown 15 s). Each keeps its idle stop's rule: a working
+/// Send both machines' stops on blocking threads and go on: the shutdown itself never waits
+/// for a stop (`serve` gives it 15 s). The backend's runtime does, at its very end, for a stop
+/// that has begun, until the launcher ends the process 5 s after its bye (the supervisor's
+/// `SHUTDOWN_GRACE`); the stop's own child process (`podman machine stop`, `limactl stop`)
+/// then finishes by itself. Each keeps its idle stop's rule: a working
 /// container, a cluster, a job in flight or another Ducky keeps it on. False, and nothing
 /// sent, when an update restarts Ducky.
 fn stop_machines(restarting: bool) -> bool {
@@ -314,7 +317,7 @@ mod tests {
         assert!(programs < machines, "{quit}");
         let stop = body("fn stop_machines(");
         assert!(stop.contains("spawn_blocking(super::vm::idle::at_shutdown)") && stop.contains("super::vm::cluster::shutdown()"), "{stop}");
-        assert!(!stop.contains(".await"), "the close never waits for a stop: {stop}");
+        assert!(!stop.contains(".await"), "the shutdown never waits for a stop: {stop}");
     }
 
     #[tokio::test]

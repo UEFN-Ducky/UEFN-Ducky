@@ -144,8 +144,6 @@ sandbox/walls/bwrap.rs::bwrap_dir | os: Linux (walls/helper.rs::bundled_bwrap_fi
 sandbox/walls/bwrap.rs::mxc_path | os: Linux (walls/helper.rs::bundled_bwrap_first under cfg(target_os = "linux"))
 sandbox/walls/bwrap.rs::on_path | os: Linux (walls/helper.rs::bundled_bwrap_first under cfg(target_os = "linux"))
 sandbox/walls/bwrap.rs::path_first | os: Linux (bwrap::mxc_path, reached from walls/helper.rs::bundled_bwrap_first)
-sandbox/walls/denials.rs::HINT | lost: see walls/denials.rs::hint
-sandbox/walls/denials.rs::hint | lost: a walled run that fails saying "Access is denied" or "Permission denied" is not told to run it again with trace=true to see what the walls blocked; sandbox_run's answer (mod.rs's add_login_hint, add_trust_hint, loopback_hint) never adds it, and nothing called it since it came in on Dec 13 2026 (6da562dfe)
 sandbox/walls/drives.rs::path | old: drives::spell writes a path on the lease's letter; Lease::letter is what callers read
 sandbox/walls/drives.rs::root | old: see walls/drives.rs::path
 sandbox/walls/level.rs::add_walls | old: mod.rs writes walls, walls_backend and walls_why into status and open_sandbox itself

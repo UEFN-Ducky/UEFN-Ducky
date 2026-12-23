@@ -386,6 +386,18 @@ fn add_trust_hint_on(mac: bool, answer: &mut Value) {
     }
 }
 
+/// The walls' hint ([`walls::denials::HINT`]) for a failed run inside Windows' native walls
+/// whose output says access was denied: run again with `trace=true` and the answer names
+/// what the walls blocked. Only there, since a trace elsewhere can't tell; never on a traced
+/// run; once (`add_hint` keeps it from repeating).
+fn add_denied_hint(walled: bool, trace: bool, answer: &mut Value) {
+    // A terminal answer that worked may carry no exit code: `ok` says it ended well.
+    let exit_code = answer["exit_code"].as_i64().and_then(|code| i32::try_from(code).ok()).or((answer["ok"] == true).then_some(0));
+    if let Some(hint) = walls::denials::hint(walled, trace, exit_code, &said(answer)) {
+        add_hint(answer, hint);
+    }
+}
+
 /// Why Ducky's watchdog stopped what a terminal run started (the apps budget, S8.32), once:
 /// otherwise the answer says only "exit code 143".
 fn add_watchdog_reason(conv_id: &str, session: &str, answer: &mut Value) {
@@ -672,6 +684,7 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
         add_login_hint(&mut out);
         add_trust_hint(&mut out);
         loopback_hint(conv_id, &mut out);
+        add_denied_hint(native_windows, trace, &mut out);
         out
     };
     // Asked for a trace where the walls can't tell (not Windows' native walls): said so.
@@ -2741,6 +2754,34 @@ mod tests {
         assert!(fine.get("hint").is_none());
         let run = body_of("async fn run_command(");
         assert_eq!(run.matches("add_trust_hint(&mut out)").count(), 2, "the traced run and the plain one");
+    }
+
+    #[test]
+    fn a_failed_walled_run_that_says_access_denied_is_told_to_trace_it() {
+        let failed = || json!({"ok": false, "exit_code": 1, "output_tail": "Get-Content : Access is denied."});
+        let mut answer = failed();
+        add_denied_hint(true, false, &mut answer);
+        assert_eq!(answer["hint"], walls::denials::HINT);
+        add_denied_hint(true, false, &mut answer);
+        assert_eq!(answer["hint"], walls::denials::HINT, "once");
+        // The error field counts too, and a hint already there stays first.
+        let mut both = json!({"ok": false, "error": "bash: ./x: Permission denied", "hint": "first"});
+        add_denied_hint(true, false, &mut both);
+        assert_eq!(both["hint"], format!("first {}", walls::denials::HINT));
+        // Other words, no walls, a traced run, or a run that worked: no hint.
+        for (walled, trace, mut quiet) in [
+            (true, false, json!({"ok": false, "exit_code": 1, "output_tail": "file not found"})),
+            (false, false, failed()),
+            (true, true, failed()),
+            (true, false, json!({"ok": true, "output_tail": "Access is denied"})),
+        ] {
+            add_denied_hint(walled, trace, &mut quiet);
+            assert!(quiet.get("hint").is_none(), "{quiet}");
+        }
+        // sandbox_run's plain run adds it, after the other hints.
+        let run = body_of("async fn run_command(");
+        let (loopback, denied) = (run.rfind("loopback_hint(conv_id, &mut out);").unwrap(), run.find("add_denied_hint(native_windows, trace, &mut out);").expect("the plain run adds the hint"));
+        assert!(loopback < denied, "{run}");
     }
 
     #[test]
