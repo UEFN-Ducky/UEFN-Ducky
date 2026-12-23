@@ -83,6 +83,10 @@ SETUP_AI_STATES = ("plan", "key", "account", "not_logged_in", "not_installed", "
 SETUP_SOURCES = ("youtube", "tiktok", "discord", "x", "reddit", "google", "epic_forums", "friend", "other")
 # The 0–5 star rating shown once the first-run setup is finished.
 SETUP_STARS = ("0", "1", "2", "3", "4", "5")
+# ...and why a low rating was low, when one was picked: stars alone never said what to fix.
+SETUP_RATING_WHY = ("ai", "slow", "steps", "broke", "other")
+# What the person answered the low-memory card at start, or "auto" when it went on by itself.
+LOW_MEMORY_ANSWERS = ("retry", "continue", "cancel", "auto")
 MODEL_FAMILIES = ("claude", "gpt", "gemini", "ollama", "ducky_ai", "other")
 YES_NO = ("yes", "no")
 GATEWAY_RESULTS = ("ok", "bad_key", "no_access", "network", "rate_limit", "plan", "other")
@@ -92,10 +96,12 @@ ERROR_KINDS = ("session_dead", "busy", "timeout", "offline", "rate_limit", "auth
                "bad_request", "server_error", "memory", "permission", "not_found", "crash", "port_blocked",
                "other")
 # boot_report stages (webview_app._boot_trace names; the Rust backend's are launch, hello and
-# page_started); a run's last one is sent with app_unclean_exit.
+# page_started, then the window's own: WebView2 up, the page loaded, failed or never there);
+# a run's last one is sent with app_unclean_exit.
 BOOT_STAGES = ("launch", "handoff", "handoff_exit", "reclaim_claim", "webview_import_patches",
                "import_panel_api", "db_backup", "panel_api_init", "http_server", "hello", "create_window",
-               "ready_for_webview_start", "window_shown", "page_started", "other")
+               "ready_for_webview_start", "window_shown", "page_started", "webview_ready", "page_loaded",
+               "page_error", "page_missing", "other")
 # Why a tool call failed: run_agent_command's "fail" word, refused = answered {"ok": false} / "ERROR".
 TOOL_FAILS = ("exit_nonzero", "busy", "not_approved", "timeout", "not_found", "refused", "error")
 # What a refused or failed call's answer was about (tool.call no; no_kind reads it on the PC,
@@ -173,7 +179,7 @@ EVENTS: dict[str, dict[str, Any]] = {
     "setup.plugin": {"plugin_id": ("slug",), "ok": YES_NO},
     "setup.ai": {"provider": SETUP_AI_PROVIDERS, "state": SETUP_AI_STATES},
     "setup.source": {"source": SETUP_SOURCES},
-    "setup.rating": {"stars": SETUP_STARS},
+    "setup.rating": {"stars": SETUP_STARS, "why": SETUP_RATING_WHY},
     "tour.end": {"tour": ("slug",), "how": ("done", "skipped"), "at": ("slug",)},
     "uefn.connect": {"ok": YES_NO, "reason": ("lost", "port_busy", "not_running", "listener_missing", "timeout", "other")},
     "uefn.popup_watchdog": {"kind": ("save", "lone_ok", "other")},
@@ -264,6 +270,8 @@ EVENTS: dict[str, dict[str, Any]] = {
                     "top": ("uefn", "ducky", "browser", "game", "overlay", "other"),
                     "uefn": ("bucket", GPU_UEFN_GB, "uefn_gb"), "ducky": ("bucket", GPU_DUCKY_GB, "ducky_gb"),
                     "muted": ("y", "n")},
+    # The low-memory card shown before the app starts: what the person chose.
+    "pc.low_memory_start": {"answer": LOW_MEMORY_ANSWERS},
     # API gateways (providers._UsageTrackingProvider): a key test, a turn that failed, a reply
     # that stopped for a reason other than its end. plugin_v: the gateway plugin's version.
     "gateway.connect": {"provider": ("slug",), "result": GATEWAY_RESULTS, "plugin_v": ("version",)},

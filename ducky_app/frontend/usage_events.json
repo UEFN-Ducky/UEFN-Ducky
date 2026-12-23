@@ -336,6 +336,14 @@
     "3",
     "4",
     "5"
+   ],
+   "why": [
+    "enum",
+    "ai",
+    "slow",
+    "steps",
+    "broke",
+    "other"
    ]
   },
   "tour.end": {
@@ -789,6 +797,10 @@
     "ready_for_webview_start",
     "window_shown",
     "page_started",
+    "webview_ready",
+    "page_loaded",
+    "page_error",
+    "page_missing",
     "other"
    ],
    "uptime": [
@@ -1574,6 +1586,15 @@
     "enum",
     "y",
     "n"
+   ]
+  },
+  "pc.low_memory_start": {
+   "answer": [
+    "enum",
+    "retry",
+    "continue",
+    "cancel",
+    "auto"
    ]
   },
   "gateway.connect": {

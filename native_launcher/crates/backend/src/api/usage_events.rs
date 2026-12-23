@@ -42,9 +42,9 @@ const PERF_SAMPLE_EVERY_S: f64 = 86400.0;
 const PERF_SETTLE: Duration = Duration::from_secs(300);
 /// The WebView2 tree scan walks the whole process table: not every heartbeat.
 const WEBVIEW_SCAN: Duration = Duration::from_secs(900);
-const BOOT_STAGES: [&str; 15] = [
+const BOOT_STAGES: [&str; 19] = [
     "launch", "handoff", "handoff_exit", "reclaim_claim", "webview_import_patches", "import_panel_api", "db_backup", "panel_api_init", "http_server", "hello", "create_window",
-    "ready_for_webview_start", "window_shown", "page_started", "other",
+    "ready_for_webview_start", "window_shown", "page_started", "webview_ready", "page_loaded", "page_error", "page_missing", "other",
 ];
 const COMMAND_TOOLS: [&str; 2] = ["ducky_terminal_run", "sandbox_run"];
 const SKILL_TOOLS: [&str; 2] = ["skill_read_subskill", "uefn_skill"];
@@ -440,6 +440,12 @@ pub fn gpu_props(info: &Value, muted: bool) -> Value {
 
 pub async fn gpu_full(api: &Api, info: &Value, muted: bool) {
     queue(api, "pc.gpu_full", gpu_props(info, muted)).await;
+}
+
+/// The low-memory card at start: `retry`, `continue`, `cancel`, or `auto` when it went on by
+/// itself. Any other word is dropped by [`super::validate`].
+pub async fn low_memory_start(api: &Api, answer: &str) {
+    queue(api, "pc.low_memory_start", json!({"answer": answer})).await;
 }
 
 /// `revision.op`'s props from a push or pull tool's answer; its error text never leaves.
@@ -906,6 +912,7 @@ pub async fn probe(api: &Api, what: &str, body: &Value) -> Value {
         "popup" => popup(api, &s("kind")).await,
         "uefn_mode" => uefn_mode(api, &s("mode"), body["window_open"].as_bool()).await,
         "gpu_full" => gpu_full(api, &body["info"], b("muted")).await,
+        "low_memory_start" => low_memory_start(api, &s("answer")).await,
         "revision" => revision(api, &s("op"), &body["out"], num(&body["took_s"])).await,
         "remote_connect" => remote_connect(api, &body["out"]).await,
         "remote_link" => remote_link(api, &body["report"]).await,
@@ -1394,6 +1401,39 @@ mod tests {
         assert_eq!(odd.iter().find(|(name, _)| name == "error.code").unwrap().1["stage"], "other");
         let closed = opened_after(Before { end: "closed".into(), how: "closed".into(), stage: "page_started".into(), ..Before::default() }).await;
         assert!(!closed.iter().any(|(name, _)| name == "error.code"), "{closed:?}");
+    }
+
+    /// Words other parts send: each is on the list, and a word on no list is still dropped.
+    #[test]
+    fn the_new_words_pass_and_a_word_on_no_list_is_dropped() {
+        use super::super::{knows, validate};
+        for why in ["ai", "slow", "steps", "broke", "other"] {
+            assert!(knows("setup.rating", "why", why), "{why}");
+            assert_eq!(validate("setup.rating", &fields(json!({"stars": "2", "why": why}))), Some(fields(json!({"stars": "2", "why": why}))));
+        }
+        for stage in ["webview_ready", "page_loaded", "page_error", "page_missing"] {
+            assert!(knows("error.code", "stage", stage) && BOOT_STAGES.contains(&stage), "{stage}");
+            assert_eq!(validate("error.code", &fields(json!({"code": "app_unclean_exit", "stage": stage})))
+                .and_then(|kept| kept.get("stage").cloned()), Some(json!(stage)));
+        }
+        for answer in ["retry", "continue", "cancel", "auto"] {
+            assert_eq!(validate("pc.low_memory_start", &fields(json!({"answer": answer}))), Some(fields(json!({"answer": answer}))));
+        }
+        assert_eq!(validate("setup.rating", &fields(json!({"stars": "2", "why": "too many popups"}))), Some(fields(json!({"stars": "2"}))));
+        assert_eq!(validate("error.code", &fields(json!({"stage": "page_crashed"}))), Some(Map::new()));
+        assert_eq!(validate("pc.low_memory_start", &fields(json!({"answer": "later", "free_gb": 2}))), Some(Map::new()));
+        assert!(!knows("setup.rating", "why", "bugs") && validate("pc.low_memory", &Map::new()).is_none());
+        // The last run's stage reads back as itself, not as `other`.
+        assert_eq!(last_seen(Some(r#"{"stage": "page_missing"}"#))["stage"], "page_missing");
+    }
+
+    #[tokio::test]
+    async fn the_low_memory_card_sends_its_answer_only() {
+        let (api, dir) = own_api();
+        low_memory_start(&api, "continue").await;
+        low_memory_start(&api, "C:/Users/x").await;
+        let sent: Vec<Value> = queued(&api, &dir).await.into_iter().filter(|(name, _)| name == "pc.low_memory_start").map(|(_, props)| props).collect();
+        assert_eq!(sent, [json!({"answer": "continue"}), json!({})]);
     }
 
     #[test]
