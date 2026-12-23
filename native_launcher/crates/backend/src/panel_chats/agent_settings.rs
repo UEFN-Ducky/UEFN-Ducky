@@ -1,13 +1,15 @@
 //! `save_agent_settings(patch)` (`panel_api_settings.py`): Settings → Agent and its tabs,
 //! and AI file protection (`ai_ignore.save_user_policy`), which saves on its own.
 //!
-//! ponytail: what the Python save also did and Rust has no part of yet: the Run value for
-//! Start with Windows (only the installed Python shell writes it, `autostart` crate), the
-//! Discord plugin's default bot mirror of the legacy Discord fields, the process's
-//! workspace env and the coding-agent detect / conversation / file-list caches (Rust
-//! keeps none of them).
+//! Start with Windows and the `uefn-ducky://` link (`autostart` crate): the switch writes
+//! the sign-in entry before it is saved, and [`register_at_start`] puts both back at each
+//! start. Only the installed Ducky writes them.
+//!
+//! ponytail: what the Python save also did and Rust has no part of yet: the Discord
+//! plugin's default bot mirror of the legacy Discord fields, the process's workspace env
+//! and the coding-agent detect / conversation / file-list caches (Rust keeps none of them).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
@@ -246,9 +248,20 @@ pub(super) async fn save_agent_settings(api: Arc<Api>, args: Fields) -> Result<V
     for key in LATER_BOOLS.into_iter().filter(|k| has(k)) {
         put(key, json!(truthy(get(key))));
     }
-    // Python saves it only once Windows matches; the Run value is the Python shell's alone,
-    // so here it never matches (as in a copy `autostart.managed_exe` leaves alone).
-    let autostart_error = if has("start_with_windows") { "Could not change start with Windows" } else { "" };
+    // Saved only once the system took it (`autostart.apply`); a copy that isn't the
+    // install changes nothing and says so.
+    let autostart_error = if has("start_with_windows") {
+        let on = truthy(get("start_with_windows"));
+        let versions = api.repos.data_dir().join("versions");
+        if tokio::task::spawn_blocking(move || set_sign_in(&versions, on)).await.unwrap_or(false) {
+            put("start_with_windows", json!(on));
+            ""
+        } else {
+            "Could not change start with Windows"
+        }
+    } else {
+        ""
+    };
     if has("walkthrough_completed") {
         let done: Fields = get("walkthrough_completed").as_object().into_iter().flatten().filter(|(_, v)| truthy(v)).map(|(k, _)| (k.clone(), json!(true))).collect();
         put("walkthrough_completed", Value::Object(done));
@@ -282,6 +295,56 @@ pub(super) async fn save_agent_settings(api: Arc<Api>, args: Fields) -> Result<V
         api.publish(vec![json!({"type": "discord_changed"})]);
     }
     Ok(if autostart_error.is_empty() { json!(SAVED) } else { json!({"ok": false, "error": autostart_error}) })
+}
+
+/// The installed Ducky, or None for any other copy (a sandbox, a test, a portable copy, a
+/// source run): `install::info` decides whether this copy belongs to the install.
+fn installed_here(versions: &Path) -> Option<autostart::Installed> {
+    // Never the person's own entries from a unit test, whatever program started it.
+    if cfg!(test) {
+        return None;
+    }
+    let info = crate::api::app_info::install::info(versions);
+    let sandbox = std::env::var("DUCKY_SANDBOX").ok();
+    let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
+    let exe = std::env::current_exe().ok();
+    let location = info["install_location"].as_str().filter(|_| info["installed"] == true).map(Path::new);
+    autostart::Installed::find(&autostart::Host {
+        os: std::env::consts::OS,
+        sandbox: sandbox.as_deref(),
+        install_location: location,
+        install_kind: info["install_kind"].as_str(),
+        appimage: appimage.as_deref(),
+        exe: exe.as_deref(),
+    })
+}
+
+/// Start at sign-in on or off. Blocking. True when the system now matches.
+fn set_sign_in(versions: &Path, on: bool) -> bool {
+    installed_here(versions).is_some_and(|installed| autostart::apply_sign_in(&installed, on, autostart::system_registry(), autostart::Places::from_env().as_ref()))
+}
+
+/// `start_with_windows` as saved: on until the person turns it off.
+fn saved_on(value: &Value) -> bool {
+    value.is_null() || truthy(value)
+}
+
+/// At start-up (`_register_shell_integrations`): the `uefn-ducky://` link names this install
+/// and the sign-in entry follows the saved setting. Only the installed Ducky writes either;
+/// any other copy changes nothing. Never fails.
+pub async fn register_at_start(api: &Arc<Api>) {
+    // Unreadable settings leave the sign-in entry as it is; the link is written anyway.
+    let on = crate::api::settings::load(api).await.ok().map(|s| saved_on(s.get("start_with_windows")));
+    let versions = api.repos.data_dir().join("versions");
+    let _ = tokio::task::spawn_blocking(move || {
+        let Some(installed) = installed_here(&versions) else { return };
+        let (reg, places) = (autostart::system_registry(), autostart::Places::from_env());
+        autostart::register_link(&installed, reg, places.as_ref());
+        if let Some(on) = on {
+            autostart::apply_sign_in(&installed, on, reg, places.as_ref());
+        }
+    })
+    .await;
 }
 
 /// `save_user_policy`: the AI ignore list and strict mode. Changing them waits for every
@@ -318,6 +381,20 @@ mod tests {
         assert_eq!(clamp_int(&json!("x"), 1, 100, 20), json!(20));
         assert!(!patch_bool(&json!("false")) && patch_bool(&json!(" On ")));
         assert_eq!(one_of(&json!(" ON "), &["off", "ask", "on"], "ask", true), json!("on"));
+    }
+
+    #[test]
+    fn start_with_windows_is_on_until_turned_off() {
+        assert!(saved_on(&Value::Null) && saved_on(&json!(true)));
+        assert!(!saved_on(&json!(false)) && !saved_on(&json!("")));
+    }
+
+    #[test]
+    fn a_test_never_writes_the_sign_in_entry() {
+        // A unit test is no install: the switch reports it could not change, and nothing is written.
+        let versions = std::env::temp_dir().join("ducky-agent-settings-no-versions");
+        assert!(installed_here(&versions).is_none());
+        assert!(!set_sign_in(&versions, true) && !set_sign_in(&versions, false));
     }
 
     #[test]

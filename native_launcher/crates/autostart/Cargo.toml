@@ -3,6 +3,11 @@ name = "autostart"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "--background start (hidden to tray) shared with ducky_app/frontend/autostart.py; reads the Run key, never writes it"
+description = "Start with Windows (--background, hidden to tray) and the uefn-ducky:// link, as ducky_app/frontend/autostart.py; only the installed Ducky writes them"
 
 [dependencies]
+
+# HKCU's Run value and the uefn-ducky:// keys (WindowsHkcu). The backend's version, already
+# in Cargo.lock; Win32_Security for RegCreateKeyExW's security-attributes argument.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Registry"] }
