@@ -2598,11 +2598,14 @@ def ducky_update_plan(
 
 
 @mcp.tool()
-def ducky_list_plans(pretty: bool = False) -> str:
-    """List project plans for the active UEFN project only (not templates)."""
+def ducky_list_plans(offset: int = 0, pretty: bool = False) -> str:
+    """List this project's plans, one line each, newest first, 50 at a time.
+
+    `offset`: how many plans to skip, 50 for the next page. Open one with ducky_get_plan.
+    """
     from backend.agent.coding_agents.plans import list_plans
 
-    return tool_json({"ok": True, "plans": list_plans()}, pretty=pretty)
+    return tool_json({"ok": True, "plans": list_plans()[max(offset, 0):][:50]}, pretty=pretty)
 
 
 @mcp.tool()

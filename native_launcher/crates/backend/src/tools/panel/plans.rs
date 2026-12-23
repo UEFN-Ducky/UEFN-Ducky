@@ -586,12 +586,17 @@ async fn ducky_list_plans(args: Value) -> Value {
         Err(out) => return reply(&args, &out),
     };
     let root = project_root(api).await;
-    let offset = arg_int(&args, "offset").unwrap_or(0).max(0) as usize;
+    let offset = list_offset(&args);
     let out = match store::list_plans(api, &root).await {
         Ok(plans) => plan_list_page(&plans, offset),
         Err(err) => json!({"ok": false, "error": err}),
     };
     reply(&args, &out)
+}
+
+/// The plans to skip: `offset` as the tool list shows it, a bad or negative one as none.
+fn list_offset(args: &Value) -> usize {
+    arg_int(args, "offset").unwrap_or(0).max(0) as usize
 }
 
 /// The agent's plan list: one line per plan, newest first (`store::list_plans`' order),
@@ -899,6 +904,17 @@ mod tests {
         assert_eq!(last["plans"].as_array().unwrap().len(), 50);
         assert!(last.get("more").is_none());
         assert!(last["plans"][0].as_str().unwrap().starts_with("p00000000450 · "));
+    }
+
+    #[test]
+    fn the_plan_list_shows_its_offset_and_reads_it() {
+        let input = &crate::tools::CONTRACT["ducky_list_plans"]["input"];
+        assert_eq!(input["properties"]["offset"], json!({"default": 0, "title": "Offset", "type": "integer"}));
+        assert!(crate::tools::CONTRACT["ducky_list_plans"]["description"].as_str().unwrap().contains("`offset`"));
+        assert_eq!(super::list_offset(&json!({"offset": 50})), 50);
+        assert_eq!(super::list_offset(&json!({"offset": "100"})), 100);
+        assert_eq!(super::list_offset(&json!({"offset": -3})), 0);
+        assert_eq!(super::list_offset(&json!({})), 0);
     }
 
     #[test]
