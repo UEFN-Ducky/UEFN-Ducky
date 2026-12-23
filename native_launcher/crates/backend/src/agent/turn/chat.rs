@@ -23,7 +23,7 @@ use super::evidence;
 use super::history::clear_last_interrupt;
 use crate::agent::cli::tick_claim;
 use super::guards::{self, TurnGuards};
-use super::prompt::{assemble_system_prompt, system_prompt_parts, Platform, PromptInputs};
+use super::prompt::{system_prompt_parts, Platform, PromptInputs};
 use super::usage;
 use super::push::to_push;
 use super::run::{self, AgentEvent, BoxFuture, Cancel, Model, StepRequest, StreamEvent, ToolResult, Tools, TurnConfig, TurnInput};
@@ -274,8 +274,9 @@ fn stopped_push(conv_id: &str, run_id: &str, reason: &str, detail: &str) -> Valu
     event
 }
 
-/// The chat's prompt: its skills, memory, plan and the tool server's instructions.
-async fn system_prompt(api: &Api, conv: &Value, conv_id: &str, mode: &str, fields: &Map<String, Value>, tools: &dyn Tools, tool_defs: &[Value]) -> String {
+/// The chat's prompt: its skills, memory, plan and the tool server's instructions, as
+/// `(system, live)` ([`crate::agent::providers::cache::split_system`]).
+async fn system_prompt(api: &Api, conv: &Value, conv_id: &str, mode: &str, fields: &Map<String, Value>, tools: &dyn Tools, tool_defs: &[Value]) -> (String, String) {
     let doc = conv.as_object().cloned().unwrap_or_default();
     let instructions = tools.instructions().await;
     let inputs = match super::chat_tools::turn_prompt_inputs(api, &doc, conv_id, mode, instructions.clone(), tool_defs).await {
@@ -287,7 +288,7 @@ async fn system_prompt(api: &Api, conv: &Value, conv_id: &str, mode: &str, field
     };
     let omit = omitted_segments(conv);
     let omit: Vec<&str> = omit.iter().map(String::as_str).collect();
-    assemble_system_prompt(&system_prompt_parts(&inputs, Platform::this()), &omit, Platform::this())
+    crate::agent::providers::cache::split_system(&system_prompt_parts(&inputs, Platform::this()), &omit, Platform::this())
 }
 
 /// The chat's `context_omit` as prompt segment ids: dropping the MCP tools also drops their
@@ -427,12 +428,12 @@ async fn turn_body(
         (user_text, user_content, history)
     };
 
-    let system = system_prompt(api, &conv, conv_id, mode, &fields, tools, tool_defs).await;
+    let (system, dynamic) = system_prompt(api, &conv, conv_id, mode, &fields, tools, tool_defs).await;
     let cfg = TurnConfig { provider: text_of(&conv["provider"]), model: text_of(&conv["model"]), fmt: None };
     let allowed = crate::tools::groups::honour_tool_groups(&conv, tool_defs);
     let tools_off = super::context::mcp_tools_omitted(&super::context::context_omit_set(&conv["context_omit"]));
     let tool_list = if tools_off { Vec::new() } else { select_tools(&allowed, mode == "plan") };
-    let mut input = TurnInput { user_text, user_content, user_attachments: stored, history, system, tools: tool_list, resume: extras.resume, ..TurnInput::default() };
+    let mut input = TurnInput { user_text, user_content, user_attachments: stored, history, system, dynamic, tools: tool_list, resume: extras.resume, ..TurnInput::default() };
 
     // The guards' inputs: the chat's role, and the checks this run passes (`gates::after`).
     let toolsets: Option<Vec<String>> = conv["builtin_toolsets"].as_array().map(|ids| ids.iter().map(pystr).collect());
@@ -647,18 +648,27 @@ pub struct ChatGateway {
     pub conv_id: String,
     /// The plugin hosts; None: the app's ([`crate::plugins::pool`]).
     pub pool: Option<&'static crate::plugins::sidecar::Pool>,
+    /// Who the call is billed to on the usage pages: the host binds it around the call.
+    pub usage: crate::agent::providers::usage_log::Attribution,
 }
 
 impl ChatGateway {
     /// The gateway of chat `conv` (its `provider`, `model` and `thinking_effort`).
     pub fn of(conv: &Value, conv_id: &str) -> ChatGateway {
         let effort = text_of(&conv["thinking_effort"]);
+        let first = |keys: &[&str]| keys.iter().map(|key| text_of(&conv[*key]).trim().to_string()).find(|text| !text.is_empty()).unwrap_or_default();
+        let agent = first(&["coding_agent", "provider"]);
         ChatGateway {
             provider: text_of(&conv["provider"]),
             model: text_of(&conv["model"]),
             thinking_effort: if effort.is_empty() { "off".into() } else { effort },
             conv_id: conv_id.to_string(),
             pool: None,
+            usage: crate::agent::providers::usage_log::Attribution {
+                agent: if agent.is_empty() { "ducky".into() } else { agent },
+                conv_id: conv_id.to_string(),
+                ducky_label: first(&["ducky_name", "title"]),
+            },
         }
     }
 }
@@ -670,10 +680,16 @@ impl Model for ChatGateway {
             let _ = send.try_send(error_event("The plugin host isn't running, so the chat's gateway can't answer. Restart Ducky and send again."));
             return events;
         };
+        // The system prompt is the frozen part of the chat's prompt, so it is what a gateway
+        // may mark for its cache; the host turns the markers on only where the gateway's
+        // promptCaching setting says so.
+        let cache = crate::agent::providers::cache::Payload { frozen_system: request.system.clone(), prompt_cache_key: self.conv_id.clone(), ..Default::default() };
         let mut body = serde_json::to_value(&request).unwrap_or_else(|_| json!({}));
         for (key, value) in [("provider", &self.provider), ("model", &self.model), ("thinking_effort", &self.thinking_effort), ("conv_id", &self.conv_id)] {
             body[key] = json!(value);
         }
+        body["cache"] = serde_json::to_value(&cache).unwrap_or(Value::Null);
+        body["usage"] = serde_json::to_value(&self.usage).unwrap_or(Value::Null);
         let mut raw = crate::plugins::gateway_stream(pool, body, async move { cancel.wait().await });
         tokio::spawn(async move {
             while let Some(item) = raw.recv().await {
@@ -974,8 +990,9 @@ mod tests {
         let mut parts = Map::new();
         parts.insert("skill".into(), json!("SKILL-INDEX-TEXT"));
         let omit: Vec<&str> = skill_off.iter().map(String::as_str).collect();
-        assert!(!assemble_system_prompt(&parts, &omit, Platform::Windows).contains("SKILL-INDEX-TEXT"));
-        assert!(assemble_system_prompt(&parts, &[], Platform::Windows).contains("SKILL-INDEX-TEXT"));
+        let assemble = super::super::prompt::assemble_system_prompt;
+        assert!(!assemble(&parts, &omit, Platform::Windows).contains("SKILL-INDEX-TEXT"));
+        assert!(assemble(&parts, &[], Platform::Windows).contains("SKILL-INDEX-TEXT"));
     }
 
     #[test]
@@ -1019,6 +1036,10 @@ mod tests {
     fn the_gateway_binds_to_its_chat() {
         let bound = ChatGateway::of(&json!({"provider": "openai", "model": "gpt"}), "c1");
         assert_eq!((bound.provider.as_str(), bound.model.as_str(), bound.thinking_effort.as_str(), bound.conv_id.as_str()), ("openai", "gpt", "off", "c1"));
+        assert_eq!((bound.usage.agent.as_str(), bound.usage.conv_id.as_str(), bound.usage.ducky_label.as_str()), ("openai", "c1", ""));
+        let named = ChatGateway::of(&json!({"provider": "anthropic", "ducky_name": "Builder", "title": "t"}), "c2");
+        assert_eq!(named.usage.ducky_label, "Builder");
+        assert_eq!(ChatGateway::of(&json!({}), "c3").usage.agent, "ducky");
         assert!(GatewayModel.for_chat(&json!({}), "c").is_some() && NoModel.for_chat(&json!({}), "c").is_none());
     }
 
@@ -1027,6 +1048,24 @@ mod tests {
         fn stream(&self, _r: StepRequest, _c: Cancel) -> mpsc::Receiver<StreamEvent> {
             mpsc::channel(1).1
         }
+    }
+
+    #[tokio::test]
+    async fn each_step_sends_the_host_its_cache_payload_and_who_it_is_billed_to() {
+        use crate::plugins::sidecar::{tests::fake_host, Pool};
+        let seen: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+        let rows = Arc::clone(&seen);
+        let pool: &'static Pool = Box::leak(Box::new(Pool::new(&[], move |_| fake_host(Arc::default(), Arc::default(), Arc::clone(&rows)), Arc::new(|_| {}))));
+        let gateway = ChatGateway { pool: Some(pool), ..ChatGateway::of(&json!({"provider": "fake", "model": "m", "ducky_name": "Builder"}), "c-cache") };
+        let request = StepRequest { system: "FROZEN-PREFIX".into(), messages: Vec::new(), tools: Vec::new() };
+        let (_stop, cancel) = Cancel::new();
+        let mut events = gateway.stream(request, cancel);
+        while events.recv().await.is_some() {}
+        let sent = seen.lock().unwrap().iter().find(|row| row["op"] == "gateway_stream").cloned().expect("a gateway_stream request");
+        assert_eq!((sent["cache"]["frozen_system"].clone(), sent["cache"]["dynamic_system"].clone()), (json!("FROZEN-PREFIX"), json!("")));
+        assert_eq!((sent["cache"]["prompt_cache_key"].clone(), sent["cache"]["enable_cache"].clone()), (json!("c-cache"), json!(true)));
+        assert_eq!(sent["usage"], json!({"agent": "fake", "conv_id": "c-cache", "ducky_label": "Builder"}));
+        assert_eq!(sent["system"], "FROZEN-PREFIX");
     }
 
     #[tokio::test]

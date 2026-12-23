@@ -47,25 +47,24 @@ agent/plans/ticks.rs::PLAN_CRUD_TOOLS | lost agents no longer get the "[PLAN TIC
 agent/plans/ticks.rs::TICK_SKIP | lost the tick reminder on tool results (see PLAN_CRUD_TOOLS)
 agent/plans/ticks.rs::skips_tick | lost the tick reminder on tool results (see PLAN_CRUD_TOOLS)
 agent/providers/accounts.rs | host backend/agent/accounts.py on the same accounts.json and secrets rows: make_provider's build() passes base_url_for_key to the gateway, and _UsageTrackingProvider._switch_account runs mark_exhausted then pick_account, which skips an exhausted key (plugin_host/sidecar.py _gateway_stream)
-agent/providers/cache.rs::LIVE_CONTEXT_PREFIX | lost Ducky's own AI turns are sent with no prompt-cache markers, so every turn costs full price: the sidecar calls stream_turn without cache= and the Anthropic plugin marks nothing without it; the old app built the payload (backend/agent/prompt_cache.py) and passed it in backend/agent/runner.py stream (cache=cache)
-agent/providers/cache.rs::LOOKBACK_BLOCKS | lost prompt caching for Ducky's own AI (see LIVE_CONTEXT_PREFIX)
-agent/providers/cache.rs::MID_OFFSET | lost prompt caching for Ducky's own AI (see LIVE_CONTEXT_PREFIX)
-agent/providers/cache.rs::Payload | lost prompt caching for Ducky's own AI (see LIVE_CONTEXT_PREFIX)
-agent/providers/cache.rs::anthropic_messages_with_cache | lost prompt caching for Ducky's own AI (see LIVE_CONTEXT_PREFIX); the Python copy in cache_utils.py is what the Anthropic plugin calls
-agent/providers/cache.rs::anthropic_system_blocks | lost prompt caching for Ducky's own AI (see LIVE_CONTEXT_PREFIX)
-agent/providers/cache.rs::anthropic_tools_with_cache | lost prompt caching for Ducky's own AI (see LIVE_CONTEXT_PREFIX)
-agent/providers/cache.rs::cache_control | lost prompt caching for Ducky's own AI (see LIVE_CONTEXT_PREFIX)
-agent/providers/cache.rs::coords | lost prompt caching for Ducky's own AI (see LIVE_CONTEXT_PREFIX)
-agent/providers/cache.rs::count | lost prompt caching for Ducky's own AI (see LIVE_CONTEXT_PREFIX)
-agent/providers/cache.rs::extended_ttl_enabled | lost prompt caching for Ducky's own AI, the 1 h cache setting included (see LIVE_CONTEXT_PREFIX)
-agent/providers/cache.rs::is_live_context | lost prompt caching for Ducky's own AI (see LIVE_CONTEXT_PREFIX)
-agent/providers/cache.rs::mark | lost prompt caching for Ducky's own AI (see LIVE_CONTEXT_PREFIX)
-agent/providers/cache.rs::markers_enabled | lost prompt caching for Ducky's own AI: the gateway's promptCaching setting is read by nothing (see LIVE_CONTEXT_PREFIX)
-agent/providers/cache.rs::offers | lost prompt caching for Ducky's own AI (see LIVE_CONTEXT_PREFIX)
-agent/providers/cache.rs::on | lost prompt caching for Ducky's own AI (see LIVE_CONTEXT_PREFIX)
-agent/providers/cache.rs::openai_system_messages | lost prompt caching for Ducky's own AI (see LIVE_CONTEXT_PREFIX)
-agent/providers/cache.rs::plugin_of | lost prompt caching for Ducky's own AI (see LIVE_CONTEXT_PREFIX)
-agent/providers/cache.rs::pref | lost prompt caching for Ducky's own AI (see LIVE_CONTEXT_PREFIX)
+agent/providers/cache.rs::LIVE_CONTEXT_PREFIX | old agent/turn/run.rs LIVE_CONTEXT_PREFIX starts the live tail
+agent/providers/cache.rs::LOOKBACK_BLOCKS | host providers/cache_utils.py anthropic_messages_with_cache: the gateway plugins mark the cache with the payload sidecar.py _gateway_stream hands them
+agent/providers/cache.rs::MID_OFFSET | host providers/cache_utils.py (see LOOKBACK_BLOCKS)
+agent/providers/cache.rs::anthropic_messages_with_cache | host providers/cache_utils.py anthropic_messages_with_cache, through plugin_api.py (see LOOKBACK_BLOCKS)
+agent/providers/cache.rs::anthropic_system_blocks | host providers/cache_utils.py anthropic_system_blocks, through plugin_api.py
+agent/providers/cache.rs::anthropic_tools_with_cache | host providers/cache_utils.py anthropic_tools_with_cache, through plugin_api.py
+agent/providers/cache.rs::cache_control | host providers/cache_utils.py _cache_control
+agent/providers/cache.rs::coords | host providers/cache_utils.py _content_block_coords
+agent/providers/cache.rs::count | host providers/cache_utils.py, the usage counts the gateway plugins parse
+agent/providers/cache.rs::extended_ttl_enabled | host providers/cache_utils.py anthropic_extended_cache_ttl_enabled, which sidecar.py _stream_cache asks (the plugins' settings live in the host)
+agent/providers/cache.rs::is_live_context | host providers/cache_utils.py (prompt_cache.is_live_context_content)
+agent/providers/cache.rs::mark | host providers/cache_utils.py _mark_content_block
+agent/providers/cache.rs::markers_enabled | host providers/cache_utils.py provider_cache_markers_enabled, which sidecar.py _stream_cache asks (the plugins' promptCaching setting lives in the host)
+agent/providers/cache.rs::offers | host providers/cache_utils.py _plugin_owns_cache_markers (see markers_enabled)
+agent/providers/cache.rs::on | host providers/cache_utils.py: a payload's enable_cache
+agent/providers/cache.rs::openai_system_messages | host providers/cache_utils.py openai_system_messages, through plugin_api.py
+agent/providers/cache.rs::plugin_of | host providers/cache_utils.py (see markers_enabled)
+agent/providers/cache.rs::pref | host providers/cache_utils.py _plugin_pref_bool (see markers_enabled)
 agent/providers/cache.rs::parse_anthropic_usage | host providers/cache_utils.py parse_anthropic_usage, which the gateway plugins call through plugin_api.py
 agent/providers/cache.rs::parse_gemini_usage | host providers/cache_utils.py parse_gemini_usage, through plugin_api.py
 agent/providers/cache.rs::parse_openai_usage | host providers/cache_utils.py parse_openai_usage, through plugin_api.py
@@ -79,9 +78,8 @@ agent/providers/mod.rs::routes | test the parity probe route
 agent/providers/mod.rs::usage_log_probe | test the parity probe
 agent/providers/models.rs::to_json | test only the providers probe's models answer
 agent/providers/thinking.rs | host providers/thinking.py (ThinkSplitter, reasoning_from_delta), which the gateway plugins call through plugin_api.py
-agent/providers/usage_log.rs::Attribution | lost the usage pages no longer count Ducky's own AI calls under their chat and ducky: the sidecar's _UsageTrackingProvider._log writes them with no conv_id, agent or ducky name, and nothing binds the usage context; the old app bound it per call (backend/agent/runner.py stream, bind_usage_context)
-agent/providers/usage_log.rs::current | lost who an AI call is billed to (see Attribution)
-agent/providers/usage_log.rs::with_context | lost who an AI call is billed to (see Attribution)
+agent/providers/usage_log.rs::current | old a chat's step sends its Attribution with the call (agent/turn/chat.rs ChatGateway), and the plugin host binds it around the call (plugin_host/sidecar.py _bind_usage)
+agent/providers/usage_log.rs::with_context | old the plugin host binds who a call is billed to (see current)
 agent/providers/usage_log.rs::entry | host frontend/ui_web/provider_usage_log.py log_call writes the same usage_calls row, from the sidecar (through store/http.rs usage insert)
 agent/providers/usage_log.rs::gateway_call | host provider_usage_log.py log_gateway_usage, called by providers/__init__.py _UsageTrackingProvider._log
 agent/providers/usage_log.rs::log_call | host provider_usage_log.py log_call

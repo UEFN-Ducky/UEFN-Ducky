@@ -22,8 +22,10 @@ Ops (``crates/backend/src/plugins/sidecar.rs`` is the other end):
 - ``complete``: ``{"model", "system", "prompt", "attachments", "usage_agent", "plugin_id"}`` ->
   ``{"ok", "text", "provider", "model"}``: one answer from a gateway (``plugin_host.llm``)
 - ``gateway_stream``: ``{"provider", "model", "thinking_effort", "conv_id", "system", "messages",
-  "tools"}`` -> one step of a chat on the gateway: each ``StreamEvent`` (``dataclasses.asdict``)
-  as a line ``{"t": "stream", "stream": id, "event": {...}}``, then the answer ``{"streamed": n}``
+  "tools", "cache", "usage"}`` -> one step of a chat on the gateway: each ``StreamEvent``
+  (``dataclasses.asdict``) as a line ``{"t": "stream", "stream": id, "event": {...}}``, then the
+  answer ``{"streamed": n}``. ``cache`` is ``PromptCachePayload``'s fields, ``usage`` is
+  ``{"agent", "conv_id", "ducky_label"}``: who the call is billed to
 - ``coding_agent_turn``: ``{"conv_id", "run_id", "text", "model", "mode"}`` -> one coding agent
   turn of a chat (Claude Code, Codex, ...): ``run_coding_agent_message``, its pushes as event lines
 - ``model_catalog``: ``{}`` -> ``{"catalog": {...}}``: the coding agents, gateways and their models
@@ -288,25 +290,80 @@ def _provider_messages(rows: list[Any]) -> list[Any]:
     return out
 
 
+def _stream_cache(name: str, raw: Any) -> Any:
+    """The ``PromptCachePayload`` for this step, or None: no frozen prompt came, or the
+    gateway's ``promptCaching`` setting is off (``enable_cache`` is the fallback)."""
+    if not isinstance(raw, dict) or not str(raw.get("frozen_system") or "").strip():
+        return None
+    try:
+        from backend.agent.prompt_cache import PromptCachePayload
+        from backend.agent.providers.cache_utils import anthropic_extended_cache_ttl_enabled, provider_cache_markers_enabled
+
+        if not provider_cache_markers_enabled(name, fallback=bool(raw.get("enable_cache", True))):
+            return None
+        return PromptCachePayload(
+            frozen_system=str(raw.get("frozen_system") or ""),
+            dynamic_system=str(raw.get("dynamic_system") or ""),
+            enable_cache=True,
+            prompt_cache_key=str(raw.get("prompt_cache_key") or ""),
+            anthropic_extended_ttl=anthropic_extended_cache_ttl_enabled(fallback=bool(raw.get("anthropic_extended_ttl"))),
+        )
+    except Exception:  # noqa: BLE001 - a step without cache markers still answers
+        return None
+
+
+def _takes_cache(gateway: Any) -> bool:
+    """Whether the gateway's own ``stream_turn`` has a ``cache`` argument. ``make_provider``'s
+    wrapper hands every keyword on to it, and a gateway built before prompt caching has none."""
+    stream_turn = getattr(getattr(gateway, "_inner", gateway), "stream_turn", None)
+    try:
+        params = inspect.signature(stream_turn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == "cache" or p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
+
+
+def _bind_usage(raw: Any) -> None:
+    """Bill this step's calls to its chat and ducky on the usage pages; runs in the step's
+    own context, so it never reaches another request on this thread."""
+    if not isinstance(raw, dict):
+        return
+    try:
+        from frontend.ui_web.provider_usage_log import bind_usage_context
+
+        bind_usage_context(agent=str(raw.get("agent") or ""), conv_id=str(raw.get("conv_id") or ""),
+                           ducky_label=str(raw.get("ducky_label") or ""))
+    except Exception:  # noqa: BLE001 - an unbilled call is better than no answer
+        pass
+
+
 def _gateway_stream(req: dict[str, Any]) -> Any:
     """One step of a Rust chat turn on gateway ``provider``: its ``stream_turn`` events, as the
     Rust ``StreamEvent`` reads them. A gateway that is missing, disabled or fails ends with
     one ``error`` event; Stop (``cancel``) ends the stream."""
+    import contextvars
     import dataclasses
 
     cancel = req.get("cancel_event") or threading.Event()
     name = str(req.get("provider") or "").strip().lower()
     loop = asyncio.new_event_loop()
     stream = None
+    # Each await below runs in this context, so the usage row the call writes names its chat.
+    ctx = contextvars.copy_context()
     try:
         from backend.agent.providers import make_provider
         from backend.uefn_plugins.plugin_host.gateways import resolve_gateway_credential
 
+        ctx.run(_bind_usage, req.get("usage"))
         conv_id = str(req.get("conv_id") or "")
         gateway = make_provider(name, resolve_gateway_credential(name, conv_id=conv_id), str(req.get("model") or ""),
                                 thinking_effort=str(req.get("thinking_effort") or "off"), conv_id=conv_id)
+        extra: dict[str, Any] = {}
+        cache = _stream_cache(name, req.get("cache"))
+        if cache is not None and _takes_cache(gateway):
+            extra["cache"] = cache
         stream = gateway.stream_turn(system=str(req.get("system") or ""), messages=_provider_messages(req.get("messages") or []),
-                                     tools=[t for t in req.get("tools") or [] if isinstance(t, dict)], cancel_event=cancel)
+                                     tools=[t for t in req.get("tools") or [] if isinstance(t, dict)], cancel_event=cancel, **extra)
     except Exception as exc:  # noqa: BLE001 - the turn shows it; the key never is in it
         loop.close()
         yield {"kind": "error", "error": str(exc) or f"The {name or 'chat'} gateway did not start"}
@@ -314,7 +371,7 @@ def _gateway_stream(req: dict[str, Any]) -> Any:
     try:
         while not cancel.is_set():
             try:
-                ev = loop.run_until_complete(stream.__anext__())
+                ev = ctx.run(loop.run_until_complete, stream.__anext__())
             except StopAsyncIteration:
                 break
             except Exception as exc:  # noqa: BLE001
@@ -323,7 +380,7 @@ def _gateway_stream(req: dict[str, Any]) -> Any:
             yield {**dataclasses.asdict(ev), "kind": getattr(ev.kind, "value", ev.kind)}
     finally:
         try:
-            loop.run_until_complete(stream.aclose())
+            ctx.run(loop.run_until_complete, stream.aclose())
         except Exception:  # noqa: BLE001
             pass
         loop.close()

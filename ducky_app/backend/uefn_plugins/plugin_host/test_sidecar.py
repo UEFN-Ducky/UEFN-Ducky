@@ -102,16 +102,18 @@ def test_prompt_extras_are_the_plugins_rows_manifests_and_slim_flag(monkeypatch)
     assert ask({"provider": "openai"})["registration"] is None
 
 
-def _fake_gateway(monkeypatch, *, hold: threading.Event | None = None) -> dict:
+def _fake_gateway(monkeypatch, *, hold: threading.Event | None = None, takes_cache: bool = True) -> dict:
     from backend.agent import providers
     from backend.agent.providers.base import StreamEvent, StreamEventKind, ToolCallRequest
     from backend.uefn_plugins.plugin_host import gateways
+    from frontend.ui_web import provider_usage_log as usage
 
     seen: dict = {}
 
     class Fake:
         async def stream_turn(self, *, system, messages, tools, cancel_event=None, cache=None):
-            seen.update(system=system, messages=messages, tools=tools)
+            seen.update(system=system, messages=messages, tools=tools, cache=cache,
+                        billed=(usage.usage_agent.get(), usage.usage_conv_id.get(), usage.usage_ducky.get()))
             yield StreamEvent(kind=StreamEventKind.TEXT_DELTA, text="hi")
             if hold is not None:
                 while not cancel_event.is_set():
@@ -121,11 +123,17 @@ def _fake_gateway(monkeypatch, *, hold: threading.Event | None = None) -> dict:
             yield StreamEvent(kind=StreamEventKind.TOOL_CALLS, tool_calls=[ToolCallRequest(id="t1", name="read", arguments={"p": 1})])
             yield StreamEvent(kind=StreamEventKind.DONE, usage={"input_tokens": 3})
 
+    class Older:  # a gateway built before prompt caching: its stream_turn has no cache
+        async def stream_turn(self, *, system, messages, tools, cancel_event=None):
+            seen.update(system=system, older=True)
+            yield StreamEvent(kind=StreamEventKind.TEXT_DELTA, text="hi")
+            yield StreamEvent(kind=StreamEventKind.DONE, usage={"input_tokens": 3})
+
     def make(name, key, model="", **kw):
         if name != "fake":
             raise ValueError(f"Unknown provider {name!r} — install a gateway from Settings → Store → Gateways")
         seen.update(key=key, model=model, **kw)
-        return Fake()
+        return Fake() if takes_cache else Older()
 
     monkeypatch.setattr(providers, "make_provider", make)
     monkeypatch.setattr(gateways, "resolve_gateway_credential", lambda name, **_k: "sk-secret")
@@ -150,6 +158,62 @@ def test_gateway_stream_sends_each_event_then_its_answer(monkeypatch) -> None:
     assert seen["model"] == "m1" and seen["conv_id"] == "c1" and seen["system"] == "be brief"
     assert seen["messages"][0].tool_calls[0].name == "x" and seen["messages"][1].attachments[0].name == "p.png"
     assert "sk-secret" not in out.getvalue()
+
+
+def _markers(monkeypatch, on: bool) -> None:
+    from backend.agent.providers import cache_utils
+
+    monkeypatch.setattr(cache_utils, "provider_cache_markers_enabled", lambda name, fallback=True: on and fallback)
+    monkeypatch.setattr(cache_utils, "anthropic_extended_cache_ttl_enabled", lambda fallback=False: True)
+
+
+_CACHED_STEP = {"op": "gateway_stream", "provider": "fake", "model": "m", "conv_id": "c9", "system": "FROZEN",
+                "cache": {"frozen_system": "FROZEN", "dynamic_system": "", "enable_cache": True, "prompt_cache_key": "c9",
+                          "anthropic_extended_ttl": False},
+                "usage": {"agent": "anthropic", "conv_id": "c9", "ducky_label": "Builder"}}
+
+
+def _step(req: dict) -> list[dict]:
+    """One gateway step's rows, its answer last."""
+    out = _Out()
+    sidecar.Host(out, sidecar.handlers(set(), set())).serve(io.StringIO(json.dumps({"id": 1, **req}) + "\n"))
+    deadline = time.monotonic() + 5
+    while not any(r.get("id") == 1 for r in out.lines()) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return out.lines()
+
+
+def test_a_chats_step_hands_the_gateway_its_cache_and_bills_its_chat(monkeypatch) -> None:
+    seen = _fake_gateway(monkeypatch)
+    _markers(monkeypatch, True)
+    rows = _step(_CACHED_STEP)
+    assert rows[-1]["result"] == {"streamed": 3}
+    cache = seen["cache"]
+    assert (cache.frozen_system, cache.dynamic_system, cache.prompt_cache_key) == ("FROZEN", "", "c9")
+    assert cache.enable_cache is True and cache.anthropic_extended_ttl is True
+    assert seen["billed"] == ("anthropic", "c9", "Builder")
+    from frontend.ui_web import provider_usage_log as usage
+
+    assert usage.usage_conv_id.get() == "", "the chat is bound only around its own call"
+
+
+def test_a_gateway_without_a_cache_argument_still_answers(monkeypatch) -> None:
+    seen = _fake_gateway(monkeypatch, takes_cache=False)
+    _markers(monkeypatch, True)
+    rows = _step(_CACHED_STEP)
+    assert [r["event"]["kind"] for r in rows if r.get("t") == "stream"] == ["text_delta", "done"]
+    assert seen["older"] is True and rows[-1]["ok"] is True
+
+
+def test_prompt_caching_off_sends_the_gateway_no_cache(monkeypatch) -> None:
+    seen = _fake_gateway(monkeypatch)
+    _markers(monkeypatch, False)
+    _step(_CACHED_STEP)
+    assert seen["cache"] is None and seen["billed"][1] == "c9"
+    seen.clear()
+    _markers(monkeypatch, True)
+    _step({**_CACHED_STEP, "cache": {**_CACHED_STEP["cache"], "enable_cache": False}})
+    assert seen["cache"] is None, "the person's prompt caching setting off"
 
 
 def test_gateway_stream_missing_gateway_is_one_error_and_cancel_ends_it(monkeypatch) -> None:

@@ -6,6 +6,7 @@
 
 use serde_json::{json, Map, Value};
 
+use crate::agent::turn::prompt::{assemble_system_prompt, for_platform, Platform};
 use crate::store::pyjson::truthy;
 
 /// `[Live context …]`: the volatile tail every turn ends on, never cached.
@@ -14,7 +15,7 @@ const LOOKBACK_BLOCKS: usize = 20;
 const MID_OFFSET: usize = 15;
 
 /// `PromptCachePayload`.
-#[derive(Clone, Debug, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct Payload {
     pub frozen_system: String,
@@ -28,6 +29,23 @@ impl Default for Payload {
     fn default() -> Self {
         Payload { frozen_system: String::new(), dynamic_system: String::new(), enable_cache: true, prompt_cache_key: String::new(), anthropic_extended_ttl: false }
     }
+}
+
+/// `build_cache_payload`'s cut of a chat's prompt: `(frozen, live)`. The frozen part holds
+/// what stays the same from turn to turn (intro, tool server, skills, personality, rules),
+/// so it is the system prompt a gateway can cache; status, memory and plan change between
+/// turns and go after the history as the live tail, or every turn would miss the cache.
+pub fn split_system(parts: &Map<String, Value>, omit: &[&str], platform: Platform) -> (String, String) {
+    const LIVE: [&str; 4] = ["runtime", "memory", "plan", "offline_rules"];
+    let mut frozen = parts.clone();
+    for key in LIVE {
+        frozen.insert(key.into(), json!(""));
+    }
+    let mut live = Vec::new();
+    if !omit.contains(&"system") {
+        live.extend(LIVE.iter().filter_map(|key| parts.get(*key).and_then(Value::as_str)).map(str::trim).filter(|text| !text.is_empty()));
+    }
+    (assemble_system_prompt(&frozen, omit, platform), for_platform(&live.join("\n\n"), platform))
 }
 
 fn plugin_of(section: &Value) -> String {
@@ -245,6 +263,23 @@ mod tests {
         assert!(markers_enabled(&sections, &prefs, "anthropic", true));
         assert!(!markers_enabled(&sections, &prefs, "openai", true));
         assert!(extended_ttl_enabled(&sections, &prefs, false));
+    }
+
+    #[test]
+    fn the_prompt_is_cut_into_a_part_that_stays_and_a_live_part() {
+        let mut parts = Map::new();
+        for (key, text) in [("mcp", "TOOLS-TEXT"), ("skill", "SKILL-TEXT"), ("rules", "RULES-TEXT"), ("runtime", "## Runtime context"), ("memory", "MEMORY-INDEX"), ("plan", "PLAN-STEP-1 pending")] {
+            parts.insert(key.into(), json!(text));
+        }
+        let (frozen, live) = split_system(&parts, &[], Platform::Windows);
+        assert!(["TOOLS-TEXT", "SKILL-TEXT", "RULES-TEXT"].iter().all(|t| frozen.contains(t)), "{frozen}");
+        assert!(["Runtime context", "MEMORY-INDEX", "PLAN-STEP-1"].iter().all(|t| !frozen.contains(t) && live.contains(t)), "{live}");
+        // A ticked step changes only the live part: the cached start is the same.
+        parts.insert("plan".into(), json!("PLAN-STEP-1 completed"));
+        let (again, live_again) = split_system(&parts, &[], Platform::Windows);
+        assert_eq!(again, frozen);
+        assert_ne!(live_again, live);
+        assert_eq!(split_system(&parts, &["system"], Platform::Windows).1, "", "an omitted system part sends no live part");
     }
 
     #[test]

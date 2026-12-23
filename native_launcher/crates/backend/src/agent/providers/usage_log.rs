@@ -20,7 +20,8 @@ pub const RETENTION_DAYS: i64 = 7;
 const TOKENS: [&str; 4] = ["input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"];
 
 /// Who a gateway call is billed to when its caller names nobody (`usage_*` contextvars).
-#[derive(Clone, Debug, Default)]
+/// A chat's turn sends it with each step, and the plugin host binds it around the call.
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct Attribution {
     pub agent: String,
     pub conv_id: String,
