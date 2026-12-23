@@ -24,6 +24,9 @@ use crate::tools::core::{arg_bool, arg_int, arg_str, text, tool_json};
 use crate::tools::Run;
 
 const NOTES_IN_REPLY: usize = 240;
+/// Plans per `ducky_list_plans` page: whole plans were 7.8 million characters for one
+/// project (Dec 23 2026), more than any agent can read.
+const PLANS_PER_PAGE: usize = 50;
 
 /// The tools here, in `tools::table()`'s shape.
 pub fn tools() -> HashMap<&'static str, Run> {
@@ -583,11 +586,40 @@ async fn ducky_list_plans(args: Value) -> Value {
         Err(out) => return reply(&args, &out),
     };
     let root = project_root(api).await;
+    let offset = arg_int(&args, "offset").unwrap_or(0).max(0) as usize;
     let out = match store::list_plans(api, &root).await {
-        Ok(plans) => json!({"ok": true, "plans": plans}),
+        Ok(plans) => plan_list_page(&plans, offset),
         Err(err) => json!({"ok": false, "error": err}),
     };
     reply(&args, &out)
+}
+
+/// The agent's plan list: one line per plan, newest first (`store::list_plans`' order),
+/// a page at a time. The Plans tab reads `store::list_plans` itself, whole.
+fn plan_list_page(plans: &[Value], offset: usize) -> Value {
+    let lines: Vec<String> = plans.iter().skip(offset).take(PLANS_PER_PAGE).map(plan_line).collect();
+    let after = offset + lines.len();
+    let mut out = json!({"ok": true, "total": plans.len(), "offset": offset, "plans": lines});
+    if after < plans.len() {
+        out["more"] = json!(format!("{} older: ducky_list_plans(offset={after})", plans.len() - after));
+    }
+    out["open"] = json!("open one with ducky_get_plan(chat_id=…), or ducky_get_plan(chat_id=…, outline=true) for a big one");
+    out
+}
+
+/// `<plan id> · <title> · <status> · <done>/<steps> done · chat <id> (<chat title>) · changed <UTC time>`.
+fn plan_line(plan: &Value) -> String {
+    let count = |key: &str| plan["progress"][key].as_i64().unwrap_or(0);
+    let chat_title = tree::cut(s(&plan["chat_title"]).trim(), 40);
+    let chat = if chat_title.is_empty() { s(&plan["chat_id"]) } else { format!("{} ({chat_title})", s(&plan["chat_id"])) };
+    let changed = plan["updated_at"].as_f64().filter(|t| *t > 0.0).map_or_else(|| "?".to_string(), utc_minute);
+    format!("{} · {} · {} · {}/{} done · chat {chat} · changed {changed}", s(&plan["plan_id"]), tree::cut(s(&plan["title"]).trim(), 80), s(&plan["status"]), count("completed"), count("total"))
+}
+
+/// `2026-12-23 14:05`, UTC.
+fn utc_minute(seconds: f64) -> String {
+    let minute = (seconds as i64).rem_euclid(86_400) / 60;
+    format!("{} {:02}:{:02}", crate::api::update::network::utc_day(seconds), minute / 60, minute % 60)
 }
 
 async fn ducky_list_plan_templates(args: Value) -> Value {
@@ -838,6 +870,35 @@ mod tests {
         assert_eq!(super::pick_template(&rows, " ducky os "), Ok(Some("t1".to_string())));
         assert_eq!(super::pick_template(&rows, "Godsim"), Ok(None));
         assert!(super::pick_template(&rows, "Rattle OS").unwrap_err().contains("t2, t3"));
+    }
+
+    #[test]
+    fn the_plan_list_is_one_short_line_per_plan_fifty_at_a_time() {
+        let step = json!({"id": "x", "content": "A step", "status": "completed", "body_markdown": "n".repeat(2_000), "children": []});
+        let plans: Vec<serde_json::Value> = (0..500)
+            .map(|i| json!({
+                "chat_id": format!("chat-{i:04}-0000-0000-0000-000000000000"), "plan_id": format!("p{i:011}"), "title": "T".repeat(200),
+                "overview": "o".repeat(240), "status": "open", "progress": {"total": 12, "completed": 5}, "updated_at": 1_798_000_000.0 - i as f64,
+                "chat_title": "C".repeat(120), "nodes": vec![step.clone(); 12],
+            }))
+            .collect();
+        let first = super::plan_list_page(&plans, 0);
+        let text = first.to_string();
+        assert!(text.len() < 20_000, "{} characters", text.len());
+        assert_eq!(first["total"], 500);
+        let lines = first["plans"].as_array().unwrap();
+        assert_eq!(lines.len(), 50);
+        let line = lines[0].as_str().unwrap();
+        assert!(line.starts_with("p00000000000 · "), "{line}");
+        assert!(line.contains(" · open · 5/12 done · chat chat-0000-0000-0000-0000-000000000000 ("), "{line}");
+        assert!(line.ends_with(" · changed 2026-12-23 04:26"), "{line}");
+        assert!(!text.contains("nnnn"), "no step notes");
+        assert_eq!(first["more"], "450 older: ducky_list_plans(offset=50)");
+        assert!(first["open"].as_str().unwrap().starts_with("open one with ducky_get_plan"));
+        let last = super::plan_list_page(&plans, 450);
+        assert_eq!(last["plans"].as_array().unwrap().len(), 50);
+        assert!(last.get("more").is_none());
+        assert!(last["plans"][0].as_str().unwrap().starts_with("p00000000450 · "));
     }
 
     #[test]
