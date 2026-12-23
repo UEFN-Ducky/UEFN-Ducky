@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from .parity_harness import plain
+from .parity_harness import plain, wait_for_boot_record
 
 DAY = 86400
 TUNNEL_KEY = "uefn-ducky/remote_named_tunnel"
@@ -71,19 +71,10 @@ def data(rust_store, python, tmp_path, monkeypatch):
     from frontend import appdata_maintenance
 
     ensure_all_stores()  # a new install has nothing to import: later files are no old stores
-    # The backend's start writes crash/boot.json three times in the background (its record, the
-    # "hello" stage, the first heartbeat; the next beat is 30 s off). A write landing inside a
-    # reset's rmtree left the folder "not empty" (WinError 145): reset only once they are done.
-    # Deleting the record ends the beats (they only touch this run's own record).
-    boot = appdata_maintenance.default_app_data_dir() / "crash" / "boot.json"
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        try:
-            if '"heartbeat"' in boot.read_text(encoding="utf-8"):
-                break
-        except OSError:  # not written yet, or being swapped in
-            pass
-        time.sleep(0.05)
+    # A start-up write landing inside a reset's rmtree left the folder "not empty" (WinError 145):
+    # reset only once they are done. Deleting the record ends the beats (they only touch this
+    # run's own record).
+    wait_for_boot_record()
 
     class Data:
         base = appdata_maintenance.default_app_data_dir()

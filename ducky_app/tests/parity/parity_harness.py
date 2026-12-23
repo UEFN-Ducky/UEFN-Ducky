@@ -15,6 +15,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote
@@ -381,6 +382,22 @@ class RustBackend:
             self.proc.wait(timeout=10)
         if self.proc.stdout is not None:
             self.proc.stdout.close()
+
+
+def wait_for_boot_record() -> None:
+    """Until the backend's start is done with ``crash/boot.json``. It writes it three times in the
+    background: its record, the "hello" stage, the first heartbeat (the next beat is 30 s off)."""
+    from frontend import appdata_maintenance
+
+    boot = appdata_maintenance.default_app_data_dir() / "crash" / "boot.json"
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        try:
+            if '"heartbeat"' in boot.read_text(encoding="utf-8"):
+                return
+        except OSError:  # not written yet, or being swapped in
+            pass
+        time.sleep(0.05)
 
 
 def callers(rust_store: Any, repo: str, module: Any) -> tuple[Any, Any]:

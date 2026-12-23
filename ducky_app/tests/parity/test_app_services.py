@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from .parity_harness import check_same
+from .parity_harness import check_same, wait_for_boot_record
 
 _SUBMIT = "/api/v1/plugins/custom-forms/collect/submit"
 
@@ -92,6 +92,7 @@ def test_submit_feedback_answers_and_sends_the_same(fake, login, rust_store, pyt
     monkeypatch.setattr(feedback_submit, "COLLECT_URL", fake.url + _SUBMIT)
     fake.says(answer[1], status=answer[0], path=_SUBMIT)
     payload = {"message": " Something broke ", "email": "me@example.com", "include_errors": False, "include_log": False}
+    wait_for_boot_record()  # its start-up stages go with the feedback
     fake.calls.clear()
     theirs = check_same(python, rust_store, "submit_feedback", payload)
     bodies = _sent(fake)
@@ -106,6 +107,7 @@ def test_submit_feedback_with_the_logs_sends_the_same(fake, login, rust_store, p
     monkeypatch.setattr(feedback_submit, "COLLECT_URL", fake.url + _SUBMIT)
     error_log.record_error("tool", "it failed with Bearer secret-token")
     error_log.record_activity("panel", "opened settings")
+    wait_for_boot_record()  # its start-up stages go with the feedback
     fake.calls.clear()
     check_same(python, rust_store, "submit_feedback", {"message": "logs", "include_errors": True, "include_log": True})
     first, second = _sent(fake)
