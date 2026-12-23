@@ -55,6 +55,8 @@ enum UserEvent {
     Dropped(Vec<PathBuf>),
     /// `SIGHUP` / `SIGTERM` (a sign-out or a shutdown): end as Quit does.
     Signal,
+    /// A click on one of Ducky's desktop notifications.
+    ToastClick(crate::unix_notify::Click),
 }
 
 /// A pop-out (focus) window the backend opened (`window_open`), as `windows.rs` `Extra`.
@@ -234,6 +236,8 @@ struct App {
     signalled: bool,
     /// Why the start failed, for the error dialog.
     failed: Option<String>,
+    /// Desktop notifications, shown on a thread of their own.
+    notify: crate::unix_notify::Notifier,
 }
 
 impl App {
@@ -378,14 +382,32 @@ impl App {
         }
     }
 
+    fn show_main(&mut self) {
+        self.window.set_visible(true);
+        self.window.set_minimized(false);
+        self.window.set_focus();
+    }
+
+    /// One of Ducky's windows has the focus: the person is looking at it.
+    fn has_focus(&self) -> bool {
+        self.window.is_focused() || self.extras.values().any(|e| e.window.is_focused())
+    }
+
+    /// The main window first, so the chat the backend opens is in front, then the backend.
+    fn on_toast_click(&mut self, click: crate::unix_notify::Click) {
+        if let Some(token) = &click.token {
+            // GTK reads it when the window asks for the focus: Wayland gives it only with one.
+            std::env::set_var("XDG_ACTIVATION_TOKEN", token);
+        }
+        self.show_main();
+        let (kind, id) = click.target.map(|t| (t.kind, t.id)).unwrap_or_default();
+        self.send_call("toast-click".into(), "__toast_clicked".into(), vec![json!(kind), json!(id)]);
+    }
+
     fn on_event(&mut self, name: &str, data: Value, target: &EventLoopWindowTarget<UserEvent>) {
         match name {
             "quit" => self.window.set_visible(false),
-            "show" => {
-                self.window.set_visible(true);
-                self.window.set_minimized(false);
-                self.window.set_focus();
-            }
+            "show" => self.show_main(),
             "title" => {
                 if let Some(t) = data.get("title").and_then(Value::as_str) {
                     self.window.set_title(t);
@@ -417,8 +439,11 @@ impl App {
                     _ => self.raise_extra(&wid),
                 }
             }
-            // ponytail: no tray on Mac/Linux yet.
-            "toast" => {}
+            "toast" => {
+                if let Some(toast) = toast_to_show(&data, self.has_focus()) {
+                    self.notify.show(toast);
+                }
+            }
             // ponytail: whose website logins the Browser opens, and the sites agents may use; it
             // shows no pages on Mac/Linux yet.
             "account" | "browser_sites" => {}
@@ -464,6 +489,7 @@ impl App {
                 self.signalled = true;
                 self.quit();
             }
+            UserEvent::ToastClick(click) => self.on_toast_click(click),
         }
     }
 
@@ -473,6 +499,15 @@ impl App {
         self.dropped = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
         self.drop_paths = Some(self.dropped.clone());
     }
+}
+
+/// The notification a `toast` event asks for, or None while one of Ducky's windows has the
+/// focus.
+fn toast_to_show(data: &Value, focused: bool) -> Option<tray::Toast> {
+    if focused {
+        return None;
+    }
+    tray::Toast::from_event(&json!({"t": "event", "name": "toast", "data": data}))
 }
 
 /// A page message as the bridge takes it: `shim.js`'s drop becomes the `file_drop_import`
@@ -607,6 +642,11 @@ fn run_window(args: &[OsString]) -> Result<u8, String> {
     crate::linux::on_end_signals(move |_signal| {
         let _ = signals.send_event(UserEvent::Signal);
     });
+    // The proxy goes behind a mutex: the click arrives on the watcher's thread.
+    let clicks = std::sync::Mutex::new(event_loop.create_proxy());
+    let notify = crate::unix_notify::Notifier::start(move |click| {
+        let _ = clicks.lock().unwrap_or_else(|e| e.into_inner()).send_event(UserEvent::ToastClick(click));
+    });
 
     let mut app = App {
         window,
@@ -623,6 +663,7 @@ fn run_window(args: &[OsString]) -> Result<u8, String> {
         end: None,
         signalled: false,
         failed: None,
+        notify,
     };
     event_loop.run_return(|event, target, flow| {
         *flow = ControlFlow::Wait;
@@ -720,6 +761,28 @@ mod tests {
         // Any other message passes as it came.
         let other = r#"{"t":"call","id":"js-6","name":"get_version","args":[]}"#.to_string();
         assert_eq!(page_text(other.clone(), &mut pending), other);
+    }
+
+    #[test]
+    fn no_toast_while_a_ducky_window_has_the_focus() {
+        let data = json!({"title": "Chat", "text": "Needs your answer.", "kind": "chat", "id": "c1", "level": "ask"});
+        assert_eq!(toast_to_show(&data, true), None);
+        let toast = toast_to_show(&data, false).expect("shown while Ducky is in the back");
+        assert_eq!((toast.title.as_str(), toast.message.as_str()), ("Chat", "Needs your answer."));
+        assert_eq!(toast.target, Some(tray::ToastTarget { kind: "chat".into(), id: "c1".into() }));
+    }
+
+    #[test]
+    fn a_toast_event_is_shown_and_its_click_reaches_the_backend_after_the_window() {
+        let src = include_str!("unix_ui.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        let arm = &code[code.find("\"toast\" => {").expect("the toast arm")..];
+        assert!(arm[..arm.find("\n            }\n").unwrap()].contains("self.notify.show(toast)"), "a toast is shown, not dropped");
+        let click = &code[code.find("fn on_toast_click(").unwrap()..];
+        let click = &click[..click.find("\n    }\n").unwrap()];
+        let (up, told) = (click.find("self.show_main()").expect("the window comes up"), click.find("\"__toast_clicked\"").expect("the backend is told"));
+        assert!(up < told, "the window comes up first");
+        assert!(code.contains("UserEvent::ToastClick(click) => self.on_toast_click(click)"));
     }
 
     #[test]
