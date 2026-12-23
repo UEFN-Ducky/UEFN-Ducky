@@ -1123,8 +1123,10 @@ impl DuckyProject {
         .unwrap_or_else(|why| panic!("{why}"))
     }
 
-    /// Ducky's one-service rebuild (S8.47), cancelled at once; the same request again must
-    /// find the same job, never start a second one.
+    /// Ducky's one-service rebuild (S8.47), cancelled while it runs; the same request again must
+    /// find the same job, never start a second one. The job then ends cancelled (its stop runs to
+    /// the end first, up to 10 s) and has put `api` back by itself: nothing else is called before
+    /// the project is healthy again. An `up` sent while it still ended was refused as stale.
     fn cancel_update(&self) {
         let api = self.row("api").unwrap();
         let name = api["name"].as_str().unwrap().to_string();
@@ -1136,6 +1138,13 @@ impl DuckyProject {
         self.mcp.ok("sandbox_job_cancel", serde_json::json!({"id": id}), CALL);
         let again = self.mcp.ok("sandbox_service_action", args, CALL);
         assert_eq!(again["job_id"].as_u64(), Some(id), "the repeated request made another job: {again}");
+        let ended = wait_for("the cancelled rebuild to end", READY, || {
+            let job = self.mcp.ok("sandbox_job_status", serde_json::json!({"id": id}), CALL);
+            if matches!(job["phase"].as_str(), Some("queued" | "running")) { Err(job.to_string()) } else { Ok(job) }
+        })
+        .unwrap_or_else(|why| panic!("{why}"));
+        assert_eq!(ended["phase"], "cancelled", "{ended}");
+        self.snapshot();
     }
 
     fn stop_reopen(&self) {
