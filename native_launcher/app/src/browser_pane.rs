@@ -69,7 +69,7 @@ mod logins;
 #[path = "browser_shield.rs"]
 mod shield;
 
-use environment::{create_controller, start_env, INIT_FAILED, SESSION_FAILED};
+use environment::{create_controller, profile_dir, start_env, wait_free, INIT_FAILED, SESSION_FAILED};
 use guard::{devtools, is_allowed_url, is_app_ui_url, SELF_EMBED};
 use info::{connection_kind, runtime_info, site_security};
 use logins::clear_browsing_data;
@@ -80,9 +80,12 @@ const HOST_CLASS: PCWSTR = w!("DuckyBrowserPane");
 const RELOAD_GAP: Duration = Duration::from_secs(3);
 /// A dead browser's processes get this long to exit before the profile is opened again.
 const RESTART_AFTER_MS: u32 = 1500;
+/// A page this long off screen gives its memory back ([`rest`]).
+const REST_AFTER_MS: u32 = if cfg!(test) { 500 } else { 10_000 };
 /// The host window's one-shot timers ([`host_proc`]).
 const RESTART_TIMER: usize = 1;
 const BEHIND_TIMER: usize = 2;
+const REST_TIMER: usize = 3;
 
 /// The page methods answered here (never sent to a backend).
 pub(super) const METHODS: &[&str] = &[
@@ -345,6 +348,8 @@ struct Pane {
     loading: bool,
     ready: bool,
     failed: String,
+    /// What the page waits for before it can start ("" when it doesn't).
+    note: String,
     pending_url: String,
     cert_error: String,
     cert_error_status: String,
@@ -364,6 +369,8 @@ struct Pane {
     /// An agent works in it while its tab is off screen: until then it draws under the app's
     /// own page, at its last size on screen.
     behind_until: Option<Instant>,
+    /// Off screen for a while: the browser keeps little of it in memory ([`rest`]).
+    resting: bool,
     last_size: (i32, i32),
     /// Ad and tracker requests blocked since its page started loading.
     blocked: u32,
@@ -383,6 +390,7 @@ impl Pane {
             "loading": self.loading,
             "ready": self.ready,
             "failed": self.failed,
+            "note": self.note,
             "connection": connection_kind(&self.url, &self.cert_error),
             "cert_error": self.cert_error,
             "visible": self.visible && self.css[2] > 0.0,
@@ -442,6 +450,7 @@ impl Panes {
         x.ready = false;
         x.booting = false;
         x.loading = false;
+        x.resting = false;
         if x.pending_url.is_empty() {
             x.pending_url = x.url.clone();
         }
@@ -587,6 +596,7 @@ fn open(pid: &str, url: &str, wid: &str, logins: &str) -> Value {
                 loading: false,
                 ready: false,
                 failed: String::new(),
+                note: String::new(),
                 pending_url: target,
                 cert_error: String::new(),
                 cert_error_status: String::new(),
@@ -599,6 +609,7 @@ fn open(pid: &str, url: &str, wid: &str, logins: &str) -> Value {
                 take_focus: true,
                 reloaded: None,
                 behind_until: None,
+                resting: false,
                 last_size: (0, 0),
                 blocked: 0,
                 refused: String::new(),
@@ -825,6 +836,23 @@ fn close(pid: &str) -> Value {
     json!({"ok": true, "closed": closed})
 }
 
+/// Ducky ends: every page closes now, so the browser writes its last files. The answer waits
+/// for that, 3 s at most: the next Ducky may open the profile at once (an update).
+pub(super) fn close_all() -> impl FnOnce() {
+    let profile = profile_dir();
+    let gone = with(std::mem::take);
+    let open = !gone.list.is_empty();
+    for pane in gone.list {
+        destroy(pane);
+    }
+    drop(gone.env);
+    move || {
+        if let Some(profile) = profile.filter(|_| open) {
+            wait_free(&profile, Duration::from_secs(3));
+        }
+    }
+}
+
 /// Who is signed in to Ducky: the backend's `account` event, at its start and at each change.
 /// The profile is that account's own folder, so on a change every control closes. The old
 /// account's Browser pages go with it; pages opened while nobody was signed in, and other
@@ -876,13 +904,15 @@ fn destroy(pane: Pane) {
 
 unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_TIMER {
-        // One shot: a pane whose browser died starts again, or an agent's time is up.
+        // One shot: a pane whose browser died starts again, a page off screen rests, or an
+        // agent's time is up.
         let _ = KillTimer(Some(hwnd), wparam.0);
         if let Some(id) = with(|p| p.list.iter().find(|x| x.host == hwnd).map(|x| x.id.clone())) {
-            if wparam.0 != RESTART_TIMER {
-                apply(&id);
-            } else if with(|p| p.get(&id).is_some_and(|x| x.controller.is_none() && !x.booting)) {
-                start(&id);
+            match wparam.0 {
+                RESTART_TIMER if with(|p| p.get(&id).is_some_and(|x| x.controller.is_none() && !x.booting)) => start(&id),
+                RESTART_TIMER => {}
+                REST_TIMER => rest(&id),
+                _ => apply(&id),
             }
         }
         return LRESULT(0);
@@ -923,6 +953,28 @@ fn make_host(parent: HWND) -> Option<HWND> {
     }
 }
 
+/// A page off screen gives its memory back: its caches go, the page stays as it is and shows at
+/// once again. Measured with five sites: 2.7 GB down to 0.7 GB. Not one that plays sound.
+fn rest(id: &str) {
+    let page = with(|p| {
+        let x = p.get(id).filter(|x| !x.shown() && !x.behind())?;
+        Some((x.host, x.webview.clone()?))
+    });
+    let Some((host, webview)) = page else { return };
+    if webview.cast::<ICoreWebView2_8>().is_ok_and(|w| read_bool(|b| unsafe { w.IsDocumentPlayingAudio(b) })) {
+        unsafe { SetTimer(Some(host), REST_TIMER, REST_AFTER_MS, None) };
+        return;
+    }
+    memory_target(&webview, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+    with(|p| p.get(id).map(|x| x.resting = true));
+}
+
+fn memory_target(webview: &ICoreWebView2, level: COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL) {
+    if let Ok(w19) = webview.cast::<ICoreWebView2_19>() {
+        let _ = unsafe { w19.SetMemoryUsageTargetLevel(level) };
+    }
+}
+
 /// Pin the pane to its CSS rect, draw it under the app's page for an agent, or hide it.
 fn apply(id: &str) {
     let Some((host, ctrl, css, viewport, shown, behind, last, focus, holes, clipped)) = with(|p| {
@@ -943,7 +995,12 @@ fn apply(id: &str) {
             if let Some(c) = &ctrl {
                 let _ = c.SetIsVisible(false);
             }
+            SetTimer(Some(host), REST_TIMER, REST_AFTER_MS, None);
             return;
+        }
+        let rested = with(|p| p.get(id).and_then(|x| x.webview.clone().filter(|_| std::mem::take(&mut x.resting))));
+        if let Some(webview) = rested {
+            memory_target(&webview, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
         }
         let mut rc = RECT::default();
         if let Ok(parent) = GetParent(host) {
@@ -1018,6 +1075,7 @@ fn fail(id: &str, gen: u64, why: &str) {
         x.ready = false;
         x.controller = None;
         x.webview = None;
+        x.note.clear();
         x.failed = why.to_string();
         Some(())
     });
@@ -1047,6 +1105,12 @@ fn browser_gone(id: &str, gen: u64) {
 
 fn on_controller(id: &str, gen: u64, ctrl: Option<ICoreWebView2Controller>) {
     let Some(ctrl) = ctrl else {
+        // The next try starts from the beginning: it waits for whoever has the profile open.
+        with(|p| {
+            if p.list.iter().all(|x| x.controller.is_none()) {
+                p.env = None;
+            }
+        });
         return fail(id, gen, INIT_FAILED);
     };
     // Closed (or made again) while it started.
@@ -1064,6 +1128,7 @@ fn on_controller(id: &str, gen: u64, ctrl: Option<ICoreWebView2Controller>) {
                 x.webview = Some(webview.clone());
                 x.booting = false;
                 x.ready = true;
+                x.note.clear();
                 x.failed.clear();
                 Some(std::mem::take(&mut x.pending_url))
             })

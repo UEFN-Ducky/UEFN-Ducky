@@ -25,7 +25,7 @@ foreach ($port in 9222, 4199) {
     }
 }
 $env:UEFN_DUCKY_WEB_DEV = "http://localhost:5173"
-$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--auto-select-desktop-capture-source=creen --disable-features=WebRtcHideLocalIpsWithMdns --remote-debugging-port=9222"
+$env:UEFN_DUCKY_WEBVIEW_DEBUG_PORT = "9222"  # (the launcher drops flags that aren't its own from WebView2's variable)
 if ($Installed) {
     Start-Process "$env:LOCALAPPDATA\Programs\UEFN Ducky\UEFN-Ducky.exe"
 } else {

@@ -40,8 +40,24 @@ fn env_is(name: &str, value: &str) -> bool {
     std::env::var(name).is_ok_and(|v| v.trim() == value)
 }
 
+/// The flags WebView2 adds to every browser this process starts.
 #[cfg(windows)]
 const BROWSER_ARGS_ENV: &str = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
+/// Draw without the graphics card ([`gpu_was_full`]).
+#[cfg(windows)]
+const NO_GPU: &str = "--disable-gpu";
+
+/// WebView2 takes orders from the environment: another browser, another profile folder, a port
+/// to control it. Only Ducky's own count (a Ducky before this one passes them on), whatever
+/// other programs left in there.
+#[cfg(windows)]
+fn is_own_setting(name: &str, value: &str) -> bool {
+    match name.to_ascii_uppercase().as_str() {
+        "WEBVIEW2_DEFAULT_BACKGROUND_COLOR" => true,
+        BROWSER_ARGS_ENV => value.split_whitespace().all(|flag| flag == NO_GPU || window::config::DEFAULT_ENV_BROWSER_ARGS.split(' ').any(|own| own == flag)),
+        other => !other.starts_with("WEBVIEW2_"),
+    }
+}
 
 /// The running Ducky notes how full the graphics card is every 30 s (`launcher/gpu.json`,
 /// `frontend/busy_pc.py`: same 90% and 10 minutes there). True when the note is that fresh
@@ -61,6 +77,11 @@ pub fn gpu_was_full(note: &str, now: f64) -> bool {
 /// Returns the process exit code (see [`exit`]).
 #[cfg(windows)]
 pub fn run(args: Vec<OsString>) -> u8 {
+    for (name, value) in std::env::vars_os() {
+        if !is_own_setting(&name.to_string_lossy(), &value.to_string_lossy()) {
+            std::env::remove_var(&name);
+        }
+    }
     let exe = std::env::current_exe().unwrap_or_default();
     let app_data = ducky_instance::Config::from_env().map(|c| c.app_data).unwrap_or_default();
     let native_child = env_is(repoint::NATIVE_CHILD_ENV, "1");
@@ -84,7 +105,7 @@ pub fn run(args: Vec<OsString>) -> u8 {
     // Before any WebView2 starts, and inherited by the backend (its browser panes).
     let note = std::fs::read_to_string(app_data.join("launcher").join("gpu.json")).unwrap_or_default();
     if std::env::var_os(BROWSER_ARGS_ENV).is_none() && gpu_was_full(&note, supervisor::policy::unix_now()) {
-        std::env::set_var(BROWSER_ARGS_ENV, format!("{} --disable-gpu", window::config::DEFAULT_ENV_BROWSER_ARGS));
+        std::env::set_var(BROWSER_ARGS_ENV, format!("{} {NO_GPU}", window::config::DEFAULT_ENV_BROWSER_ARGS));
     }
     let mut host = ui::UiHost::new(args);
     let plan = host.plan();
@@ -99,6 +120,30 @@ pub fn run(args: Vec<OsString>) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::gpu_was_full;
+
+    #[cfg(windows)]
+    #[test]
+    fn webview2_takes_orders_from_ducky_only() {
+        use super::{is_own_setting, BROWSER_ARGS_ENV};
+        let ours = window::config::DEFAULT_ENV_BROWSER_ARGS;
+        for (name, value) in [
+            (BROWSER_ARGS_ENV, ours.to_string()),
+            (BROWSER_ARGS_ENV, format!("{ours} --disable-gpu")),
+            (BROWSER_ARGS_ENV, "--disable-gpu".into()),
+            ("WEBVIEW2_DEFAULT_BACKGROUND_COLOR", "FF0A0A0A".into()),
+            ("PATH", "--remote-debugging-port=1".into()),
+        ] {
+            assert!(is_own_setting(name, &value), "{name}={value}");
+        }
+        for (name, value) in [
+            (BROWSER_ARGS_ENV, format!("{ours} --remote-debugging-port=9222")),
+            ("webview2_additional_browser_arguments", "--no-sandbox".into()),
+            ("WEBVIEW2_USER_DATA_FOLDER", "C:/x".into()),
+            ("WebView2_Pipe_For_Script_Debugger", "x".into()),
+        ] {
+            assert!(!is_own_setting(name, &value), "{name}={value}");
+        }
+    }
 
     #[test]
     fn a_fresh_note_of_a_full_card_draws_without_it() {

@@ -9,7 +9,7 @@ a [remote-*] error (the viewer page must have no uncaught exceptions at all).
 Prerequisites (this script checks them and says what is missing):
   * desktop running with --remote-debugging-port=9222
     (tests/e2e/remote_view/run_desktop.ps1, or the installed app started
-    with WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS containing that flag)
+    with UEFN_DUCKY_WEBVIEW_DEBUG_PORT=9222)
   * a panel page reachable at --viewer-url that serves the bundle
     same-origin with /__panel_api: the desktop's own http://127.0.0.1:4199/
     (built dist) or Vite dev on :5173

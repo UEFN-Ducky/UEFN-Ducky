@@ -110,6 +110,7 @@ pub(super) fn runtime_info() -> Value {
             "Logins kept on this PC only, their cookies encrypted for your Windows account"
         },
         "Other plugins' web pages are private: they never see your Browser logins",
+        "No other program can join the Browser's session (one that reads this PC's files or memory directly still could)",
         "Plugin scripts and captures only on sandbox localhost pages, YouTube and sites you let agents use",
     ];
     protections.push(if cdp {

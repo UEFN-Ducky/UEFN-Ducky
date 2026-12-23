@@ -226,6 +226,10 @@ jobs:
         run: |
           $cases = @($env:CASES -split ' ' | Where-Object { $_ })
           cargo test --no-fail-fast --manifest-path native_launcher/Cargo.toml '--' @cases
+      # Ignored in a plain run: each starts a real, hidden WebView2 (browser_live_tests.rs).
+      - name: Browser on a real WebView2
+        if: ${{ !cancelled() && (inputs.cases == '' || contains(inputs.cases, 'live_')) }}
+        run: cargo test --no-fail-fast --manifest-path native_launcher/Cargo.toml -p ducky-launcher --lib '--' live_ --ignored --test-threads=1
 
   windows-tests:
     name: windows-tests

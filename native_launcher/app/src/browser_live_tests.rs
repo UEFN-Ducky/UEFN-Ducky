@@ -8,9 +8,10 @@
 //! A child of `browser_pane.rs`, so the panes run exactly as in the app.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use backend::api::account::vault::{browser_running, forget_unlocked_logins};
@@ -52,6 +53,10 @@ fetch('http://127.0.0.1:'+new URLSearchParams(location.search).get('port')+'/hit
 .then(()=>document.title='DONE reached',()=>document.title='DONE refused')</script>"#;
 const CAMERA: &str = r#"<!doctype html><title>x</title><script>
 navigator.mediaDevices.getUserMedia({video:true}).then(()=>document.title='DONE camera on',e=>document.title='DONE '+e.name)</script>"#;
+
+/// Holds 200 MB, as a big web app does.
+const HEAVY: &str = r#"<!doctype html><title>x</title><script>
+window.keep=Array.from({length:200},(_,n)=>new Uint8Array(1048576).fill(n));document.title='DONE'</script>"#;
 
 /// The website: every host name the pages use leads here (`more_args`), never to the internet.
 struct Site {
@@ -103,6 +108,7 @@ fn serve(mut conn: TcpStream, hits: &Mutex<Vec<String>>) {
         "/button" => ("", BUTTON.to_string()),
         "/call" => ("", CALL.to_string()),
         "/camera" => ("", CAMERA.to_string()),
+        "/heavy" => ("", HEAVY.to_string()),
         "/file" => ("Content-Disposition: attachment; filename=\"duck.txt\"\r\n", "quack".to_string()),
         _ => ("", "<title>DONE</title>".to_string()),
     };
@@ -174,12 +180,16 @@ impl Pc {
     fn with_args(more: impl FnOnce(u16) -> String) -> Pc {
         let local = std::env::temp_dir().join(format!("ducky-browser-live-{}-{}", std::process::id(), unique()));
         std::fs::create_dir_all(&local).unwrap();
+        let site = Site::start();
+        let more = more(site.port);
+        Pc::on(local, site, &more)
+    }
+
+    fn on(local: PathBuf, site: Site, more: &str) -> Pc {
         // Everything below finds its folders from here: never this PC's own Ducky.
         std::env::set_var("LOCALAPPDATA", &local);
         let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        let site = Site::start();
         let port = site.port;
-        let more = more(port);
         MORE_ARGS.set(format!(r#" --host-resolver-rules="MAP * 127.0.0.1:{port}, EXCLUDE 127.0.0.1, EXCLUDE localhost" {more}"#));
         let pc = Pc { local, site };
         pc.start();
@@ -257,6 +267,53 @@ impl Drop for Pc {
     }
 }
 
+/// Another program with the profile open, as the last Ducky while it still closes: this test
+/// binary once more ([`live_other_ducky`]), signed in to the website until it is told to quit.
+struct Other(std::process::Child);
+
+const OTHER: &str = "DUCKY_LIVE_OTHER";
+
+impl Other {
+    fn holding(pc: &Pc) -> Other {
+        use std::os::windows::process::CommandExt;
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "ui::panes::live::live_other_ducky", "--ignored", "--nocapture", "--test-threads=1"])
+            .env(OTHER, pc.site.port.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .spawn()
+            .unwrap();
+        let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert!(lines.map_while(Result::ok).any(|line| line == "OPEN"), "the other Ducky never opened its page");
+        Other(child)
+    }
+
+    fn quit(mut self) {
+        drop(self.0.stdin.take());
+        self.0.wait().unwrap();
+    }
+}
+
+/// Does nothing unless [`Other`] started it.
+#[test]
+#[ignore = "starts a real WebView2"]
+fn live_other_ducky() {
+    let Some(port) = std::env::var(OTHER).ok().and_then(|p| p.parse().ok()) else { return };
+    let pc = Pc::on(std::env::var_os("LOCALAPPDATA").unwrap().into(), Site { port, hits: Default::default() }, "");
+    assert_eq!(pc.page(TAB, "/login", "keep"), "DONE signed in");
+    println!("\nOPEN");
+    let (told, quit) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = std::io::stdin().read_to_end(&mut Vec::new());
+        let _ = told.send(());
+    });
+    wait_for(Duration::from_secs(60), || quit.try_recv().ok());
+    close_all()();
+    std::process::exit(0); // the folder is the first test's to remove
+}
+
 fn unique() -> u32 {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -277,6 +334,115 @@ fn live_saved_login_survives_restart() {
     // A Ducky before this one, started in between, deletes the logins it finds in its own folder.
     forget_unlocked_logins();
     pc.start();
+    assert_eq!(pc.page(TAB, "/show", "keep"), BACK);
+}
+
+#[test]
+#[ignore = "starts a real WebView2"]
+fn live_quit_lets_go_of_the_profile() {
+    let pc = Pc::new();
+    assert_eq!(pc.page(TAB, "/login", "keep"), "DONE signed in");
+    let profile = profile_dir().unwrap();
+    assert!(browser_running(&profile));
+    close_all()(); // no window messages run any more, as at the end of `stop_backend`
+    assert!(!browser_running(&profile));
+}
+
+#[test]
+#[ignore = "starts a real WebView2"]
+fn live_second_ducky_waits_for_the_first() {
+    let pc = Pc::new();
+    let first = Other::holding(&pc);
+    assert_eq!(open(TAB, &pc.url("/show"), "main", "keep")["ok"], json!(true));
+    let note = || with(|p| p.get(TAB).map(|x| x.note.clone())).filter(|note| !note.is_empty());
+    assert_eq!(wait_for(Duration::from_secs(10), note).as_deref(), Some("Finishing your last session…"));
+    first.quit();
+    assert_eq!(pc.answer(TAB), BACK, "signed in, as the first one left it");
+    assert_eq!(note(), None);
+}
+
+#[test]
+#[ignore = "starts a real WebView2"]
+fn live_a_profile_that_stays_open_elsewhere_is_said() {
+    let pc = Pc::new();
+    let first = Other::holding(&pc);
+    open(TAB, &pc.url("/show"), "main", "keep");
+    let failed = || with(|p| p.get(TAB).map(|x| x.failed.clone())).filter(|failed| !failed.is_empty());
+    assert!(wait_for(Duration::from_secs(30), failed).is_some_and(|why| why.starts_with("Another UEFN Ducky still has")));
+    first.quit();
+    assert_eq!(pc.page(TAB, "/show", "keep"), BACK, "opening the page again is enough");
+}
+
+#[test]
+#[ignore = "starts a real WebView2"]
+fn live_second_program_cannot_join() {
+    let pc = Pc::new();
+    let ducky = Other::holding(&pc);
+    // The same folder and flags, and no word of wanting it alone: what a program would try that
+    // wants the person's logins while Ducky is open.
+    let options = webview2_com::CoreWebView2EnvironmentOptions::default();
+    unsafe { options.set_additional_browser_arguments(format!("{}{}", environment::FLAGS, more_args())) };
+    let (told, answer) = std::sync::mpsc::channel();
+    let host = make_host(ui(|u| u.main).flatten().unwrap()).unwrap();
+    let made = webview2_com::CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
+        move |res: windows::core::Result<()>, env: Option<ICoreWebView2Environment>| {
+            res?;
+            let done = webview2_com::CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+                move |res: windows::core::Result<()>, _: Option<ICoreWebView2Controller>| {
+                    let _ = told.send(res.map_err(|e| e.code().0 as u32));
+                    Ok(())
+                },
+            ));
+            unsafe { env.unwrap().CreateCoreWebView2Controller(host, &done) }
+        },
+    ));
+    let profile = HSTRING::from(pc.local.join("UEFN-Ducky").join("browser_logins").join(LOCAL).as_os_str());
+    unsafe { CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &profile, &ICoreWebView2EnvironmentOptions::from(options), &made) }.unwrap();
+    let joined = wait_for(Duration::from_secs(30), || answer.try_recv().ok());
+    assert!(matches!(joined, Some(Err(_))), "{joined:?}");
+    ducky.quit();
+}
+
+/// The flags the running browser was started with.
+fn browser_flags() -> Vec<String> {
+    let mut id = 0;
+    let page = with(|p| p.list.iter().find_map(|x| x.webview.clone())).unwrap();
+    unsafe { page.BrowserProcessId(&mut id) }.unwrap();
+    backend::proc::cmdline(i64::from(id)).0
+}
+
+#[test]
+#[ignore = "starts a real WebView2"]
+fn live_browser_has_only_its_own_flags() {
+    // Ducky's window's flags, and a port some program would like to control the Browser through.
+    let around = format!("{} --remote-debugging-port=0", window::config::DEFAULT_ENV_BROWSER_ARGS);
+    std::env::set_var(crate::BROWSER_ARGS_ENV, &around);
+    let pc = Pc::new();
+    assert_eq!(pc.page(TAB, "/", "keep"), "DONE");
+    let flags = browser_flags();
+    let has = |flag: &str| flags.iter().any(|f| f.starts_with(flag));
+    assert!(has("--force-webrtc-ip-handling-policy=default_public_interface_only"), "{flags:?}");
+    for foreign in ["--remote-debugging", "--auto-select-desktop-capture-source"] {
+        assert!(!has(foreign), "{foreign} in {flags:?}");
+    }
+    assert!(!flags.iter().any(|f| f.contains("WebRtcHideLocalIpsWithMdns")), "{flags:?}");
+    assert!(!profile_dir().unwrap().join("EBWebView").join("DevToolsActivePort").exists());
+    assert_eq!(std::env::var(crate::BROWSER_ARGS_ENV).as_deref(), Ok(around.as_str()), "the next window needs them again");
+    std::env::remove_var(crate::BROWSER_ARGS_ENV);
+}
+
+#[test]
+#[ignore = "starts a real WebView2"]
+fn live_remote_debugging_never_gets_the_logins() {
+    let pc = Pc::new();
+    assert_eq!(pc.page(TAB, "/login", "keep"), "DONE signed in");
+    std::env::set_var("UEFN_DUCKY_BROWSER_CDP", "1");
+    pc.restart();
+    let seen = pc.page(TAB, "/show", "keep");
+    let port = profile_dir().unwrap().join("EBWebView").join("DevToolsActivePort").exists();
+    std::env::remove_var("UEFN_DUCKY_BROWSER_CDP");
+    assert_eq!((seen.as_str(), port), (LOST, true));
+    pc.restart();
     assert_eq!(pc.page(TAB, "/show", "keep"), BACK);
 }
 
@@ -428,6 +594,42 @@ fn live_only_a_page_on_screen_downloads() {
     navigate(TAB, &pc.url("/file"));
     let saved = || std::fs::read_to_string(folder.join("duck.txt")).ok().filter(|text| text == "quack");
     assert!(wait_for(Duration::from_secs(20), saved).is_some(), "a page on screen saves its file");
+}
+
+/// What the browser's processes hold in RAM now.
+fn browser_ram_mb() -> u64 {
+    let env = with(|p| p.env.clone()).and_then(|e| e.cast::<ICoreWebView2Environment8>().ok()).unwrap();
+    let (mut count, mut ids) = (0, Vec::new());
+    unsafe {
+        let list = env.GetProcessInfos().unwrap();
+        list.Count(&mut count).unwrap();
+        for i in 0..count {
+            let mut id = 0;
+            list.GetValueAtIndex(i).unwrap().ProcessId(&mut id).unwrap();
+            ids.push(id.to_string());
+        }
+    }
+    let ask = format!("(Get-Process -Id {} -ErrorAction SilentlyContinue | Measure-Object WorkingSet64 -Sum).Sum", ids.join(","));
+    let out = Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &ask]).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().unwrap() / 1_048_576
+}
+
+#[test]
+#[ignore = "starts a real WebView2"]
+fn live_hidden_pages_give_their_memory_back() {
+    let pc = Pc::new();
+    assert_eq!(pc.page(TAB, "/heavy", "keep"), "DONE");
+    let shown = browser_ram_mb();
+    pc.hide(TAB);
+    let resting = || with(|p| p.get(TAB).is_some_and(|x| x.resting));
+    assert!(wait_for(Duration::from_secs(10), || resting().then_some(())).is_some());
+    let shrunk = wait_for(Duration::from_secs(20), || (browser_ram_mb() + 100 < shown).then_some(())).is_some();
+    assert!(shrunk, "{shown} MB on screen, still {} MB off it", browser_ram_mb());
+    // Back on screen: the same page, not loaded again.
+    set_bounds(TAB, [0.0, 0.0, 1200.0, 800.0], [1200.0, 800.0], true, "", Vec::new());
+    assert!(!resting());
+    let kept = devtools_on(TAB, "Runtime.evaluate", json!({"expression": "keep.length + keep[7][9]", "returnByValue": true}));
+    assert_eq!(kept["reply"]["result"]["value"], json!(207));
 }
 
 #[test]

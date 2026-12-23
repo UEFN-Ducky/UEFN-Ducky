@@ -392,9 +392,11 @@ impl Host for UiHost {
             let _ = tx.send(ToSup::Quit);
         }
         hide_all(); // (the wait below is the backend's, not the person's)
+        let browser_closed = panes::close_all();
         if let Some(t) = thread {
             let _ = t.join();
         }
+        browser_closed();
     }
 
     fn fallback(&mut self, code: u8, error: &str, ran: bool) {
