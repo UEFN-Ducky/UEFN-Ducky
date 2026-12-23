@@ -6,8 +6,8 @@
 //! An AppImage or `UEFN Ducky.app` is downloaded, checked (sha256, then the release's
 //! minisign signature or the app's code signature) and swapped in, the old one kept beside
 //! it. A watchdog starts the new one and puts the old one back when its page has not
-//! started within [`HEALTHY_WITHIN_S`] (`app_versions.confirm_appimage_swap` writes the ok
-//! mark). deb / rpm go through pkexec and the distro's installer, Flatpak through flatpak.
+//! started within [`HEALTHY_WITHIN_S`] ([`confirm_swap`] writes the ok mark it waits for).
+//! deb / rpm go through pkexec and the distro's installer, Flatpak through flatpak.
 #![allow(clippy::disallowed_methods)] // the disk and process work runs in `spawn_blocking`
 
 use std::path::{Path, PathBuf};
@@ -103,6 +103,15 @@ fn begin_swap(versions: &Path, version: &str, app: &Path, previous: &Path) {
     let _ = (std::fs::remove_file(ok), std::fs::remove_file(failed), std::fs::create_dir_all(versions));
     let record = json!({"version": version, "from": app_version(), "app": app.to_string_lossy(), "previous": previous.to_string_lossy(), "at": crate::store::now()});
     let _ = std::fs::write(state, record.to_string());
+}
+
+/// `app_versions.confirm_appimage_swap`: the page of this `version` started, so the watchdog
+/// that started it keeps it. Until this writes the mark, every update is undone after
+/// [`HEALTHY_WITHIN_S`]. False when the last swap was to another version, or there was none.
+pub fn confirm_swap(versions: &Path, version: &str) -> bool {
+    let (state, ok, _) = swap_paths(versions);
+    let swapped = std::fs::read_to_string(state).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    swapped.is_some_and(|swap| swap["version"] == version) && std::fs::write(ok, crate::store::now().to_string()).is_ok()
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -711,6 +720,19 @@ mod tests {
         assert_eq!(args[5..], ["60".to_string(), app_version().into(), "9.0.0".into(), "42".into(), MAC_EXE.into()]);
         assert_eq!(mac_app_bundle(Path::new("/A/UEFN Ducky.app/Contents/MacOS/Ducky-Backend")), Some(PathBuf::from("/A/UEFN Ducky.app")));
         assert_eq!(mac_app_bundle(Path::new("/usr/bin/Ducky-Backend")), None);
+    }
+
+    #[test]
+    fn only_the_swapped_in_versions_own_page_confirms_the_swap() {
+        let versions = temp("confirm").join("versions");
+        let (_, ok, _) = swap_paths(&versions);
+        assert!(!confirm_swap(&versions, "9.0.0"), "no swap was made");
+        begin_swap(&versions, "9.0.0", Path::new("/a/Ducky.AppImage"), Path::new("/a/Ducky.AppImage.previous"));
+        assert!(!confirm_swap(&versions, app_version()) && !ok.exists(), "the old version's page says nothing about the new one");
+        assert!(confirm_swap(&versions, "9.0.0") && ok.exists());
+        begin_swap(&versions, "9.0.1", Path::new("/a/Ducky.AppImage"), Path::new("/a/Ducky.AppImage.previous"));
+        assert!(!ok.exists(), "the next swap waits for its own page");
+        let _ = std::fs::remove_dir_all(versions.parent().unwrap());
     }
 
     #[test]

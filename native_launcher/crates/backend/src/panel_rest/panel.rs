@@ -46,17 +46,28 @@ pub async fn ui_rpc_claim(_api: Arc<Api>, args: Fields) -> Result<Value, String>
     Ok(ui_rpc::claim(&arg(&args, "request_id")).await.into())
 }
 
-/// The first window that says it is in use has its page running: the run's `page_started`
-/// boot stage, once per run.
+/// The run's `page_started` boot stage was written.
 static PAGE_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The window's page ran its main script (`boot_report.page_started`): the run's
+/// `page_started` stage, once, and on Linux and macOS the mark that keeps a version an
+/// update just swapped in. Said by the page itself, never read from a click or the focus:
+/// an update that finishes behind other windows has neither.
+pub async fn page_started(api: &Arc<Api>) {
+    let first = !PAGE_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst);
+    let versions = api.repos.data_dir().join("versions");
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::api::update::unix::confirm_swap(&versions, crate::api::site::app_version());
+        if first {
+            crate::api::reports::boot::stage("page_started");
+        }
+    })
+    .await;
+}
 
 /// This window is the one the person is using, or it is closing.
 pub async fn ui_rpc_active(_api: Arc<Api>, args: Fields) -> Result<Value, String> {
-    let active = args.get("active").is_none_or(truthy);
-    if active && !PAGE_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        let _ = tokio::task::spawn_blocking(|| crate::api::reports::boot::stage("page_started")).await;
-    }
-    ui_rpc::mark_active(&arg(&args, "client_id"), active).await;
+    ui_rpc::mark_active(&arg(&args, "client_id"), args.get("active").is_none_or(truthy)).await;
     Ok(true.into())
 }
 

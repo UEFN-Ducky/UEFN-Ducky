@@ -223,6 +223,7 @@ fn routes(api: Arc<api::Api>) -> Router {
         .route("/__panel_api/{method}", post(api::router::call))
         .route("/__panel_event", post(api::router::publish))
         .route("/__panel_shared_mcp", post(api::router::shared_mcp))
+        .route("/__panel_boot", post(page_boot))
         .with_state(Arc::clone(&api));
     // An agent's `/mcp` session lives as long as the agent: outside the call limit.
     let mcp = mcp::server::router(Arc::clone(&api));
@@ -258,10 +259,7 @@ fn routes(api: Arc<api::Api>) -> Router {
     }
     let engine = guard::wrap(engine.with_state(Arc::clone(&api)), SANDBOX_CALL_LIMIT);
     // The page's media and plugin files stream (a video plays for minutes): no call limit.
-    // The page's boot report was only Python's log line.
-    let files = files::serve::routes(Arc::clone(&api))
-        .route("/__panel_boot", post(|| async { Json(json!({"ok": true})) }))
-        .route("/__panel_open_files", post(open_files));
+    let files = files::serve::routes(Arc::clone(&api)).route("/__panel_open_files", post(open_files));
     guard::wrap(routes, guard::CALL_LIMIT).merge(engine).merge(waits.with_state(api)).merge(files).merge(mcp)
         // A message's files go inline as base64: axum's own 2 MB cap refused them. Big, not
         // unlimited: the largest is a 200 MB video (Settings → Videos), ~270 MB as base64,
@@ -352,6 +350,16 @@ async fn test_route_guard(req: axum::extract::Request, next: axum::middleware::N
         return (StatusCode::FORBIDDEN, Json(json!({"error": "forbidden"}))).into_response();
     }
     next.run(req).await
+}
+
+/// `POST /__panel_boot` (`main.tsx`, `boot.js`): the window's page started, or hit an error
+/// before it could. The page does nothing with the answer.
+async fn page_boot(State(api): State<Arc<api::Api>>, headers: HeaderMap, body: Bytes) -> Json<Value> {
+    let said: Value = serde_json::from_slice(&body).unwrap_or_default();
+    if said["started"] == true && api::router::trusted(&headers) && from_this_pc(&headers) {
+        panel_rest::panel::page_started(&api).await;
+    }
+    Json(json!({"ok": true}))
 }
 
 /// `POST /__panel_open_files` (`ducky_instance::HANDOFF_PATH`): a launch's files and
@@ -771,7 +779,7 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
             let before = tokio::task::spawn_blocking(|| api::reports::boot::begin(api::site::app_version())).await.unwrap_or_default();
             // How far the run got and its memory from here on: 1.2.546's first crash report
             // read `Stages: launch 0.0s` with no heartbeat, so a start-up death and one hours
-            // in looked the same. The window's first call adds `page_started` (panel.rs).
+            // in looked the same. The page itself adds `page_started` ([`page_boot`]).
             let _ = tokio::task::spawn_blocking(|| api::reports::boot::stage("hello")).await;
             // This version started: reset its failed-start count in versions/boot.json
             // (Python's app_versions.clear_starts), or the next hops mark it bad.
@@ -907,6 +915,27 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let reply = client.post(&url).header("content-type", "application/json").body(body).send().await.unwrap();
         assert_eq!(reply.status(), reqwest::StatusCode::OK);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_page_starting_keeps_the_version_an_update_swapped_in() {
+        // 1.2.534 to 1.2.552 answered this route and wrote nothing: on Linux and macOS each
+        // update was undone after a minute.
+        let (api, dir) = api_in("page-boot");
+        let versions = dir.join("versions");
+        std::fs::create_dir_all(&versions).unwrap();
+        std::fs::write(versions.join("appimage_swap.json"), json!({"version": api::site::app_version()}).to_string()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/__panel_boot", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, routes(api)).await });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let kept = versions.join("appimage_swap.ok");
+        for (said, started) in [(r#"{"error":"Could not load /assets/index.js"}"#, false), (r#"{"started":true}"#, true)] {
+            let reply = client.post(&url).body(said).send().await.unwrap();
+            assert_eq!(reply.status(), reqwest::StatusCode::OK);
+            assert_eq!(kept.exists(), started, "{said}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

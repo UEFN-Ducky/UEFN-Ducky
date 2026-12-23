@@ -20,7 +20,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 use std::time::UNIX_EPOCH;
 
 use regex::Regex;
@@ -56,7 +56,20 @@ static CRASHED_TOP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m)^(?:Current thread [^\n]*|Stack \(most recent call first\):)\n((?:[ \t]+File[^\n]*(?:\n|$)){1,3})").expect("a fixed pattern")
 });
 
+/// This run's record has one writer at a time: each reads it, changes it and writes it
+/// whole. Holds the stages named before [`begin`] wrote it (reading a crash's dumps can
+/// take it longer than the page takes to start).
+static RECORD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn record_lock() -> std::sync::MutexGuard<'static, Vec<String>> {
+    RECORD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn crash_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = tests::DIR.with(|dir| dir.borrow().clone()) {
+        return dir;
+    }
     disk::dir()
 }
 
@@ -724,6 +737,10 @@ pub fn begin(version: &str) -> Before {
         record.insert(LAUNCHER_CARRIED_KEY.into(), launcher.get("started").cloned().unwrap_or(Value::Null));
         record.insert("launcher".into(), launcher);
     }
+    let mut early = record_lock();
+    for name in early.drain(..) {
+        add_stage(&mut record, &name);
+    }
     write_record(&record);
     before
 }
@@ -732,6 +749,7 @@ pub fn begin(version: &str) -> Before {
 /// with the error a failed start showed. Only this run's record is changed; a `fatal` or
 /// `stuck` run keeps its state when it then closes.
 pub fn mark(state: &str, error: &str) {
+    let _one = record_lock();
     let dir = crash_dir();
     let mut record = read_json(&dir.join("boot.json"));
     if record.get("pid").and_then(num) != Some(f64::from(std::process::id())) {
@@ -867,11 +885,15 @@ pub fn memory_sample(agents: Option<usize>) -> Fields {
 /// `heartbeat`: one memory sample into this run's record, and the last few kept for the
 /// report's trend. False once the run ended on purpose or the record is another's.
 pub fn heartbeat(agents: Option<usize>) -> bool {
-    let Some(mut record) = own_record() else { return false };
-    if record.get("state").and_then(Value::as_str).is_some_and(|state| CLEAN_ENDS.contains(&state)) {
+    let going = |record: &Fields| !record.get("state").and_then(Value::as_str).is_some_and(|state| CLEAN_ENDS.contains(&state));
+    if !own_record().is_some_and(|record| going(&record)) {
         return false;
     }
+    // Measured first: counting every process takes long enough for a stage to be written
+    // in between, and a record read before that would put the old one back.
     let beat = memory_sample(agents);
+    let _one = record_lock();
+    let Some(mut record) = own_record().filter(going) else { return false };
     let kept: Fields = ["at", "free_gb", "app_gb", "webview_gb"].iter().filter_map(|key| Some((key.to_string(), beat.get(*key)?.clone()))).collect();
     let beats = record.get("beats").and_then(Value::as_array).cloned().unwrap_or_default();
     // The launch's first beat stays, so the trend covers the whole run.
@@ -899,13 +921,21 @@ pub async fn run_heartbeat(agents: impl Fn() -> usize + Send + 'static) {
 
 /// `stage`: one startup stage, seconds since the run started, the last 60 kept.
 pub fn stage(name: &str) {
-    let Some(mut record) = own_record() else { return };
-    let offset = now() - num_or_0(&record, "started");
+    let mut early = record_lock();
+    let Some(mut record) = own_record() else {
+        early.push(name.to_string());
+        return;
+    };
+    add_stage(&mut record, name);
+    write_record(&record);
+}
+
+fn add_stage(record: &mut Fields, name: &str) {
+    let offset = now() - num_or_0(record, "started");
     let mut stages = record.get("stages").and_then(Value::as_array).cloned().unwrap_or_default();
     stages.push(json!([name, round(offset, 2)]));
     let cut = stages.len().saturating_sub(STAGES_KEPT);
     record.insert("stages".into(), stages.split_off(cut).into());
-    write_record(&record);
 }
 
 /// The window page's last memory numbers (`utils/memoryStats.ts`: `js_heap_mb`,
@@ -952,6 +982,30 @@ pub fn check(what: &str, given: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// The crash folder of the test on this thread; never the PC's own.
+        pub(super) static DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[test]
+    fn a_stage_said_before_the_record_is_written_is_in_it() {
+        let dir = std::env::temp_dir().join(format!("ducky-boot-record-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        DIR.with(|at| *at.borrow_mut() = Some(dir.clone()));
+        let stages = || own_record().map(|record| stage_rows(record.get("stages")).into_iter().map(|(name, _)| name).collect::<Vec<_>>()).unwrap_or_default();
+        stage("page_early");
+        assert!(own_record().is_none(), "no record yet: nothing is written");
+        assert_eq!(begin("1.2.3").how, "", "no run before this one");
+        assert_eq!(stages().first().map(String::as_str), Some("launch"));
+        assert!(stages().iter().any(|name| name == "page_early"), "{:?}", stages());
+        stage("hello");
+        assert!(heartbeat(Some(0)) && stages().iter().any(|name| name == "hello"), "a beat keeps the stages");
+        mark("closed", "");
+        assert!(!heartbeat(Some(0)), "a run that closed beats no more");
+        DIR.with(|at| *at.borrow_mut() = None);
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn window_memory_returns_the_last_stats_sent() {
