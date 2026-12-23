@@ -26,14 +26,16 @@
 //! reads only amdgpu's sysfs files (Python also asked NVIDIA's NVML).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
+use crate::api::reports::boot::window_of;
 use crate::api::Api;
 use crate::notify::{self, Alert};
-use crate::proc::{Proc, Table};
+use crate::proc::Table;
 use crate::store::pyjson::{float, truthy};
 
 /// How often the PC's memory is read.
@@ -165,28 +167,12 @@ fn program_name(name: &str) -> String {
     bare.to_string()
 }
 
-/// The nearest `Ducky-Launcher.exe` above `pid`: the window's WebView2 is its child, the
-/// backend's sibling (`busy_pc` raises that tree's window processes).
-pub fn launcher_of(procs: &Table, pid: i64) -> Option<i64> {
-    let mut at = procs.get(&pid)?.ppid;
-    for _ in 0..16 {
-        let proc: &Proc = procs.get(&at)?;
-        if proc.name.eq_ignore_ascii_case("Ducky-Launcher.exe") {
-            return Some(at);
-        }
-        if proc.ppid == at {
-            return None;
-        }
-        at = proc.ppid;
-    }
-    None
-}
-
 /// The `n` programs holding the most private memory, `(name, GB)`. Ducky and everything it
 /// started (the window, agent CLIs, the bridge) are one [`DUCKY_LABEL`] row; other programs
 /// are summed by name.
 pub fn biggest(procs: &Table, me: i64, n: usize) -> Vec<(String, f64)> {
-    let root = launcher_of(procs, me).unwrap_or(me);
+    // The window, not the backend: its WebView2 is the backend's sibling.
+    let root = window_of(procs, me).unwrap_or(me);
     let mine: HashSet<i64> = crate::proc::tree(procs, root).into_iter().collect();
     let mut order: Vec<(String, u64)> = Vec::new();
     let mut at: HashMap<String, usize> = HashMap::new();
@@ -330,7 +316,7 @@ pub fn gpu_info(raw: &GpuRaw, procs: &Table, me: i64, top: usize) -> Option<Valu
         return None;
     }
     let mine: HashSet<i64> =
-        if raw.per_pid.is_empty() { HashSet::new() } else { crate::proc::tree(procs, launcher_of(procs, me).unwrap_or(me)).into_iter().collect() };
+        if raw.per_pid.is_empty() { HashSet::new() } else { crate::proc::tree(procs, window_of(procs, me).unwrap_or(me)).into_iter().collect() };
     let ducky: u64 = raw.per_pid.iter().filter(|(pid, _)| mine.contains(pid)).map(|(_, size)| size).sum();
     let mut order: Vec<(String, u64)> = Vec::new();
     for (pid, size) in &raw.per_pid {
@@ -712,9 +698,32 @@ pub fn start(api: Arc<Api>) {
     });
 }
 
+/// The launcher asks before a start when memory is short, and hands the answer to the run it
+/// starts: the backend is the one that counts usage.
+pub const START_ANSWER_ENV: &str = "DUCKY_LOW_MEMORY_START";
+/// `cancel` starts no run, so no run ever carries it.
+const START_ANSWERS: [&str; 3] = ["retry", "continue", "auto"];
+static START_COUNTED: AtomicBool = AtomicBool::new(false);
+
+/// This run's answer to the start's low-memory question as `pc.low_memory_start`, once per run.
+pub async fn count_start_answer(api: &Api) {
+    count_answer(api, std::env::var(START_ANSWER_ENV).ok().as_deref(), &START_COUNTED).await;
+}
+
+/// True when `said` was counted: a known answer, the first time.
+async fn count_answer(api: &Api, said: Option<&str>, counted: &AtomicBool) -> bool {
+    let Some(answer) = said.map(str::trim).filter(|said| START_ANSWERS.contains(said)) else { return false };
+    if counted.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    crate::api::usage_events::low_memory_start(api, answer).await;
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proc::Proc;
 
     const ME: i64 = 51;
 
@@ -780,6 +789,37 @@ mod tests {
         // Launcher 0.1 + backend 0.5 + WebView2 0.5 + claude 0.4 + its node 0.3; the other node.exe stays apart.
         let rows = biggest(&pc_table(), ME, 5);
         assert_eq!(names(&rows), format!("{NAMES}, Discord 0.9 GB, node 0.2 GB"));
+    }
+
+    #[test]
+    fn the_window_and_backend_under_one_name_still_count_the_webview2() {
+        // Since 1.2.54x the window and its backend are both `UEFN-Ducky.exe`.
+        let mut procs = pc_table();
+        procs.get_mut(&50).unwrap().name = "UEFN-Ducky.exe".into();
+        procs.get_mut(&ME).unwrap().name = "UEFN-Ducky.exe".into();
+        assert_eq!(biggest(&procs, ME, 3)[2], (DUCKY_LABEL.to_string(), 1.8));
+    }
+
+    /// The answers queued for the usage sender in the app's own store.
+    async fn answers_queued(api: &Api) -> Vec<Value> {
+        let rows = crate::store::events::oldest(api.repos.store().await.unwrap(), "usage_queue".into(), 50).await.unwrap();
+        rows.iter().filter(|row| row["payload"]["name"] == "pc.low_memory_start").map(|row| row["payload"]["props"].clone()).collect()
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    async fn the_start_answer_is_counted_once_and_an_unknown_word_never() {
+        let dir = std::env::temp_dir().join(format!("ducky-low-memory-start-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        let counted = AtomicBool::new(false);
+        assert!(!count_answer(&api, None, &counted).await, "no question at this start");
+        assert!(!count_answer(&api, Some("cancel"), &counted).await);
+        assert!(!count_answer(&api, Some("C:/Users/x"), &counted).await);
+        assert!(count_answer(&api, Some("continue"), &counted).await);
+        assert!(!count_answer(&api, Some("continue"), &counted).await, "once per run");
+        assert_eq!(answers_queued(&api).await, [json!({"answer": "continue"})]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

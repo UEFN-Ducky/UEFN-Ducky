@@ -79,6 +79,17 @@ impl PageWatch {
         limit.await;
         !self.started.load(Ordering::SeqCst) && !self.failed.load(Ordering::SeqCst) && !self.missing.swap(true, Ordering::SeqCst)
     }
+
+    /// [`Self::silent_after`], but never for a start in the tray: it has no page until the
+    /// person opens the window, so its silence is no blank window.
+    async fn missing_after(&self, limit: impl Future<Output = ()>, in_tray: bool) -> bool {
+        !in_tray && self.silent_after(limit).await
+    }
+}
+
+/// The launcher's [`autostart::START_HIDDEN_ENV`]: this run started in the tray, with no window.
+fn started_in_tray(hidden: Option<&str>) -> bool {
+    hidden.is_some_and(|value| value.trim() == "1")
 }
 
 static PAGE: PageWatch = PageWatch::new();
@@ -111,9 +122,11 @@ pub async fn page_error(message: &str) {
 }
 
 /// Started with the run: a page that said nothing within `limit` is written down as
-/// `page_missing`, once. It only writes the record; the window is left as it is.
+/// `page_missing`, once. It only writes the record; the window is left as it is. A start in
+/// the tray is not watched; its page still writes `page_started` when the window opens.
 pub async fn watch_for_page(limit: impl Future<Output = ()>) {
-    if PAGE.silent_after(limit).await {
+    let in_tray = started_in_tray(std::env::var(autostart::START_HIDDEN_ENV).ok().as_deref());
+    if PAGE.missing_after(limit, in_tray).await {
         let _ = tokio::task::spawn_blocking(|| crate::api::reports::boot::stage("page_missing")).await;
     }
 }
@@ -215,6 +228,17 @@ mod tests {
         let never = tokio::time::timeout(Duration::from_millis(20), waiting.silent_after(std::future::pending())).await;
         assert!(never.is_err());
         assert_eq!(PAGE_LIMIT, Duration::from_secs(120));
+    }
+
+    #[tokio::test]
+    async fn a_start_in_the_tray_writes_no_page_missing_and_its_page_still_starts() {
+        let page = PageWatch::new();
+        assert!(!page.missing_after(std::future::ready(()), true).await, "no window: no page_missing");
+        assert!(page.start(), "a page opened later still writes page_started");
+        let shown = PageWatch::new();
+        assert!(shown.missing_after(std::future::ready(()), false).await, "a shown window still is watched");
+        assert!(started_in_tray(Some("1")));
+        assert!(!started_in_tray(Some("0")) && !started_in_tray(Some("")) && !started_in_tray(None));
     }
 
     #[tokio::test]

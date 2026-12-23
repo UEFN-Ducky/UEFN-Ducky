@@ -826,7 +826,7 @@ const NOT_PROGRAMS: [&str; 7] = ["system", "registry", "memory compression", "se
 const STAGES_KEPT: usize = 60;
 
 /// `_is_webview`: a WebView helper process (WebView2; WebKitGTK's on Linux, WebKit's on macOS).
-fn is_webview(name: &str) -> bool {
+pub(crate) fn is_webview(name: &str) -> bool {
     let name = name.to_lowercase();
     if name == "msedgewebview2.exe" {
         return true;
@@ -840,7 +840,7 @@ fn is_webview(name: &str) -> bool {
 /// The window's process: the nearest one above `pid` that is the same program (the window and
 /// its backend are both `UEFN-Ducky.exe`), or the older layout's `Ducky-Launcher.exe`. Looked
 /// for under that old name alone, WebView2 (its child, our sibling) read 0 GB in every report.
-fn window_of(procs: &crate::proc::Table, pid: i64) -> Option<i64> {
+pub(crate) fn window_of(procs: &crate::proc::Table, pid: i64) -> Option<i64> {
     let own = procs.get(&pid)?;
     let names = [own.name.as_str(), "Ducky-Launcher.exe", "Ducky-Launcher"];
     let mut at = own.ppid;

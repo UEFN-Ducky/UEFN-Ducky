@@ -9,8 +9,8 @@
 //!   [`ROOM_SHARE`]) or the window is drawn without it, the windows hear [`DRAW_EVENT`] with
 //!   `light: true` on every sample (a window opened later hears it within 30 s), and once with
 //!   `light: false` when it ends (web `utils/lightDraw`);
-//! - the window's processes (the launcher and its WebView2) still at Normal priority go to
-//!   Above Normal, so UEFN and background jobs can't push them aside.
+//! - the window's processes (the window's own and the WebView2 under it) still at Normal
+//!   priority go to Above Normal, so UEFN and background jobs can't push them aside.
 //!
 //! The card is read with [`low_memory::gpu_read`], the graphics-memory warning's own
 //! measurement: from the OS, never from UEFN.
@@ -26,6 +26,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use super::low_memory::{self, GPU_FULL_SHARE};
+use crate::api::reports::boot::{is_webview, window_of};
 use crate::api::Api;
 use crate::proc::Table;
 
@@ -36,7 +37,6 @@ pub const DRAW_EVENT: &str = "pc_draw";
 /// WebView2's switch for drawing without the card (the launcher sets it on a start after a full card).
 pub const SOFTWARE_ARG: &str = "--disable-gpu";
 pub const BROWSER_ARGS_ENV: &str = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
-const WINDOW_EXES: [&str; 2] = ["msedgewebview2.exe", "ducky-launcher.exe"];
 pub const NORMAL: u32 = 0x20;
 pub const ABOVE_NORMAL: u32 = 0x8000;
 
@@ -81,13 +81,11 @@ pub fn drawing_without_gpu(browser_args: &str) -> bool {
     browser_args.split_whitespace().any(|arg| arg == SOFTWARE_ARG)
 }
 
-/// The processes that draw Ducky's window: the launcher and the WebView2 processes under it
-/// (the backend's browser panes too). Never the backend, agents, terminals or tool servers.
-pub fn window_pids(procs: &Table, launcher: i64) -> Vec<i64> {
-    crate::proc::tree(procs, launcher)
-        .into_iter()
-        .filter(|pid| *pid == launcher || procs.get(pid).is_some_and(|proc| WINDOW_EXES.contains(&proc.name.to_lowercase().as_str())))
-        .collect()
+/// The processes that draw Ducky's window: the window's own and the WebView2 processes under
+/// it (the backend's browser panes too). Never the backend, agents, terminals or tool servers:
+/// the backend has the window's program name, so a name alone can't tell them apart.
+pub fn window_pids(procs: &Table, window: i64) -> Vec<i64> {
+    crate::proc::tree(procs, window).into_iter().filter(|pid| *pid == window || procs.get(pid).is_some_and(|proc| is_webview(&proc.name))).collect()
 }
 
 /// A process's priority class as the OS gives it, and setting one.
@@ -139,12 +137,16 @@ impl Priorities for Os {
     }
 }
 
-/// The window's processes raised, when Ducky runs under its launcher. Blocks.
+/// The window's processes raised, when Ducky runs under its window. Blocks.
 #[cfg(windows)]
 fn raise_window_priority() -> usize {
     let procs = crate::proc::table();
-    let Some(launcher) = low_memory::launcher_of(&procs, i64::from(std::process::id())) else { return 0 };
-    raise(&window_pids(&procs, launcher), &mut Os)
+    raise(&window_processes(&procs, i64::from(std::process::id())), &mut Os)
+}
+
+/// The window's processes for the backend `me`; none when it runs without a window.
+pub fn window_processes(procs: &Table, me: i64) -> Vec<i64> {
+    window_of(procs, me).map(|window| window_pids(procs, window)).unwrap_or_default()
 }
 
 #[cfg(not(windows))]
@@ -276,10 +278,33 @@ mod tests {
         .map(|p| (p.pid, p))
         .collect();
         // Under the launcher: it, its WebView2 and the backend's browser panes; never the backend or an agent.
-        let mut pids = window_pids(&procs, 10);
+        let mut pids = window_processes(&procs, 20);
         pids.sort();
         assert_eq!(pids, [10, 11, 12, 21]);
-        assert_eq!(low_memory::launcher_of(&procs, 20), Some(10));
+    }
+
+    #[test]
+    fn a_window_and_backend_both_called_uefn_ducky_raise_the_window_and_its_webview2_only() {
+        let procs: Table = [
+            proc(10, 1, "UEFN-Ducky.exe"),
+            proc(11, 10, "msedgewebview2.exe"),
+            proc(12, 11, "msedgewebview2.exe"),
+            proc(20, 10, "UEFN-Ducky.exe"),
+            proc(21, 20, "msedgewebview2.exe"),
+            proc(22, 20, "claude.exe"),
+            proc(23, 22, "UEFN-Ducky.exe"),
+            proc(30, 1, "msedgewebview2.exe"),
+        ]
+        .into_iter()
+        .map(|p| (p.pid, p))
+        .collect();
+        let mut pids = window_processes(&procs, 20);
+        pids.sort();
+        assert_eq!(pids, [10, 11, 12, 21], "never the backend (20), an agent (22) or a tool under it (23)");
+        let mut os = Fake(pids.iter().map(|pid| (*pid, NORMAL)).chain([(20, NORMAL), (22, NORMAL)]).collect());
+        assert_eq!(raise(&pids, &mut os), 4);
+        assert_eq!((os.0[&20], os.0[&22]), (NORMAL, NORMAL));
+        assert_eq!(window_processes(&procs, 30), Vec::<i64>::new(), "no window above: nothing raised");
     }
 
     /// Windows faked: Normal, Idle (a hidden page), already Above Normal; 14 is gone.
