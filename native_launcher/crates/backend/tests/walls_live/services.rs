@@ -461,8 +461,17 @@ struct Backend {
 
 impl Backend {
     fn start(root: &DataRoot) -> Result<Self, String> {
+        Self::start_as(root, false)
+    }
+
+    /// `persons`: as a person's Ducky, whose close stops the machines it leaves on. The rows'
+    /// own backends leave them on for the next case (`at_close::KEEP`, set for the whole row).
+    fn start_as(root: &DataRoot, persons: bool) -> Result<Self, String> {
         let exe = backend_exe().ok_or("no backend binary: run through `cargo test -p backend` or set WALLS_LIVE_BACKEND")?;
         let mut cmd = root.command(&exe);
+        if persons {
+            cmd.env_remove(backend::sandbox::vm::at_close::KEEP);
+        }
         cmd.args(["--port", "0"]).env("DUCKY_MCP_PUBLISH", "off").env("DUCKY_WORKFLOW_SCHEDULER", "off");
         if let Some(shared) = shared_data() {
             support::in_vm_data(&mut cmd, &shared);
@@ -765,8 +774,13 @@ impl Fixture {
     /// Stops this fixture's backend and starts it again on the same data, as a restart of
     /// Ducky does; every chat (and `sb`) talks to the new one.
     pub fn restart_backend(&mut self, sb: &mut Sandbox) {
+        self.restart_backend_as(sb, false);
+    }
+
+    /// [`Fixture::restart_backend`], the new one started as [`Backend::start_as`] says.
+    fn restart_backend_as(&mut self, sb: &mut Sandbox, persons: bool) {
         self.backend.stop();
-        self.backend = Backend::start(&self.root).unwrap_or_else(|why| panic!("walls-live: restart: {why}"));
+        self.backend = Backend::start_as(&self.root, persons).unwrap_or_else(|why| panic!("walls-live: restart: {why}"));
         for chat in &mut self.chats {
             *chat = Chat::open(self.backend.port, &chat.conv).unwrap_or_else(|why| panic!("walls-live: reopen {}: {why}", chat.conv));
             chat.allow_everything(&sb.app_data).unwrap_or_else(|why| panic!("walls-live: {}: {why}", chat.conv));
@@ -1957,6 +1971,43 @@ fn cluster_k8s_survives_a_restart() {
     // A person deletes the claim, so the fixture's stop can take the cluster.
     tab_kube(&sb, "claim_delete", json!({"target": "default/walls-claim"}), UP);
     assert_eq!(clusters, 1, "not one cluster row after the restart");
+}
+
+/// A person's close stops Ducky's machines, and a Ducky opened again right away waits for that
+/// stop. Started in the middle of it, the VM failed ("All pipe instances are busy") and the
+/// cluster machine still saw the PC's drives (Dec 2026).
+#[test]
+#[ignore]
+fn cluster_k8s_a_close_stops_the_machines_and_opening_again_works() {
+    let Some(mut fx) = Fixture::start_cluster_case("k8s-close", CLUSTER_MIN_GB) else { return };
+    // A share this test process still holds from an earlier case would keep the VM on.
+    if let Some(engine) = backend::sandbox::vm::engine::started() {
+        engine.stop_now();
+    }
+    let mut sb = fx.sandbox("k8s-close");
+    let use_both = |sb: &Sandbox| {
+        sb.call("sandbox_run", json!({"command": "true", "image": BUSYBOX, "timeout_s": 600}), UP).ok();
+        start_cluster(sb);
+        sb.call("sandbox_k8s_stop", json!({"force": true}), UP).ok();
+    };
+    fx.restart_backend_as(&mut sb, true);
+    use_both(&sb);
+    assert!(fx.podman().is_some(), "the VM answers while Ducky is open");
+    fx.backend.stop();
+    wait_until("the VM off after the close", Duration::from_secs(180), || fx.podman().is_none().then_some(()));
+    // Opened again, used, closed, and opened again at once: more rounds by hand.
+    let rounds = std::env::var("WALLS_LIVE_CLOSE_ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(1u32);
+    fx.restart_backend_as(&mut sb, true);
+    use_both(&sb);
+    for round in 1..=rounds {
+        let closed = Instant::now();
+        fx.restart_backend_as(&mut sb, true);
+        use_both(&sb);
+        eprintln!("walls-live: close and open again, round {round}: both machines used {:.0} s after the close", closed.elapsed().as_secs_f64());
+    }
+    // The next cases find the VM as they left it: on.
+    fx.restart_backend(&mut sb);
+    sb.call("sandbox_run", json!({"command": "true", "image": BUSYBOX, "timeout_s": 600}), UP).ok();
 }
 
 // ---------------------------------------------------------------------------------------

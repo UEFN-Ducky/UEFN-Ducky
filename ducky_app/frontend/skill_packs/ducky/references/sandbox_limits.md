@@ -18,7 +18,7 @@ metadata:
    for a known hungry service; `sandbox_stats(seconds=20)` to size a test run.
 4. **Updating a running stack:** change the code or the compose file and call `sandbox_stack_up`
    again: only changed services restart. A new image for a cluster: `sandbox_image_build`, then `sandbox_k8s_load`.
-5. The Linux VM stops by itself after the idle time, and Podman updates with Ducky: never install
-   or download an engine.
+5. The Linux VM stops by itself after the idle time and when Ducky closes, unless a container works
+   in it. Podman updates with Ducky: never install or download an engine.
 
 Example: test run slow? `sandbox_stats(seconds=20)` says `shop/api` is at 96% of its cap: `sandbox_limits("shop/api", memory_mb=1024)`.

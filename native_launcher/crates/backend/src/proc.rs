@@ -131,6 +131,28 @@ pub fn cmdline(pid: i64) -> (Vec<String>, String) {
     return unix::cmdline(pid);
 }
 
+/// Start this program again with `args`, apart from Ducky: outside its job (its process group off
+/// Windows), no window, nothing on stdin, stdout or stderr. It outlives a close and a kill.
+pub fn start_apart(args: &[std::ffi::OsString]) -> Option<std::process::Child> {
+    use std::process::Stdio;
+    let mut cmd = std::process::Command::new(std::env::current_exe().ok()?);
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW; breakaway from the
+        // job first, and without it when the job doesn't allow breakaway.
+        cmd.creation_flags(0x8 | 0x200 | 0x0800_0000 | 0x0100_0000);
+        if let Ok(child) = cmd.spawn() {
+            return Some(child);
+        }
+        cmd.creation_flags(0x8 | 0x200 | 0x0800_0000);
+    }
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    cmd.spawn().ok()
+}
+
 /// Total and available memory of the PC, in bytes.
 pub fn memory() -> (u64, u64) {
     #[cfg(windows)]

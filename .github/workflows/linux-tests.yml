@@ -75,6 +75,9 @@ permissions:
 
 env:
   PYTHONUTF8: "1"
+  # The cases start one Ducky after another on one prepared VM: closing each leaves it on
+  # (sandbox/vm/at_close.rs), or every next case would wait for a VM start.
+  DUCKY_KEEP_SANDBOX_VM: "1"
   # The dependency owner's pinned Rust version replaces stable here, for every job at once.
   RUST_TOOLCHAIN: stable
 

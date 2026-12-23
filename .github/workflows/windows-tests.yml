@@ -100,6 +100,9 @@ env:
   # "1" from the full test pass (2.1): test_platform_parity.py then fails instead of xfails.
   DUCKY_PARITY_STRICT: "0"
   PYTHONUTF8: "1"
+  # The cases start one Ducky after another on one prepared VM: closing each leaves it on
+  # (sandbox/vm/at_close.rs), or every next case would wait for a VM start.
+  DUCKY_KEEP_SANDBOX_VM: "1"
   # Walls jobs only. The Rust toolchain the dependency owner pins: one value for every walls job.
   RUST_TOOLCHAIN: stable
   # Required host versions: AppContainer + job objects need Windows 10 1809 / Server 2019

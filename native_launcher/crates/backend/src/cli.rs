@@ -31,6 +31,8 @@
 //! - `sandbox-relay --spec <relay.json>`: a walled run's network relay.
 //! - `sandbox-check [--full] [--cluster] [--mode quick|full|cluster] [--out <report.json>]`:
 //!   this PC's sandbox, line by line (`sandbox::check`).
+//! - `sandbox-close --after <pid> [--vm] [--cluster]`: once that Ducky has closed, stop the
+//!   machines it left on (`sandbox::vm::at_close::hand_over` starts it).
 //! - `--remove-sandbox-vm`: the uninstallers remove Ducky's sandbox VM (`sandbox::vm::uninstall`,
 //!   which refuses while work runs or saved data has no recovery copy).
 //!
@@ -84,6 +86,8 @@ pub enum SandboxRole {
     Relay,
     /// `sandbox-check [--full] [--cluster] [--mode …] [--out <report.json>]`.
     Check,
+    /// `sandbox-close --after <pid> [--vm] [--cluster]`: a closed Ducky's machines stop.
+    Close,
     /// `--remove-sandbox-vm`: remove Ducky's sandbox VM.
     RemoveVm,
 }
@@ -101,13 +105,14 @@ pub struct Shape {
 }
 
 impl SandboxRole {
-    pub const ALL: [SandboxRole; 4] = [SandboxRole::Exec, SandboxRole::Relay, SandboxRole::Check, SandboxRole::RemoveVm];
+    pub const ALL: [SandboxRole; 5] = [SandboxRole::Exec, SandboxRole::Relay, SandboxRole::Check, SandboxRole::Close, SandboxRole::RemoveVm];
 
     pub fn name(self) -> &'static str {
         match self {
             SandboxRole::Exec => "sandbox-exec",
             SandboxRole::Relay => "sandbox-relay",
             SandboxRole::Check => "sandbox-check",
+            SandboxRole::Close => crate::sandbox::vm::at_close::WORD,
             SandboxRole::RemoveVm => REMOVE_SANDBOX_VM,
         }
     }
@@ -122,6 +127,7 @@ impl SandboxRole {
             SandboxRole::Exec => Shape { required: none, optional: none, switches: none, program: true },
             SandboxRole::Relay => Shape { required: &["--spec"], optional: none, switches: none, program: false },
             SandboxRole::Check => Shape { required: none, optional: &["--mode", "--out"], switches: &["--full", "--cluster"], program: false },
+            SandboxRole::Close => Shape { required: &["--after"], optional: none, switches: &["--vm", "--cluster"], program: false },
             SandboxRole::RemoveVm => Shape { required: none, optional: none, switches: none, program: false },
         }
     }
@@ -240,6 +246,7 @@ pub fn sandbox_handler(role: SandboxRole) -> Option<SandboxHandler> {
     match role {
         SandboxRole::Exec => Some(exec),
         SandboxRole::Check => Some(crate::sandbox::check::handle),
+        SandboxRole::Close => Some(crate::sandbox::vm::at_close::handle),
         SandboxRole::RemoveVm => Some(remove_vm),
         SandboxRole::Relay => None,
     }
@@ -702,10 +709,15 @@ pub fn read_vm_facts() -> VmFacts {
     VmFacts { os, tools_root, podman, app_data, lima_home, machine, k8s_machine, backups }
 }
 
+/// How long the removal waits for a machine that is stopping: Ducky was closed a moment ago.
+const STOPPING_LIMIT: std::time::Duration = std::time::Duration::from_secs(90);
+
 /// `--remove-sandbox-vm`: remove Ducky's sandbox VM unless something stands in the way. Prints
 /// why it stayed or what went; exit 0 removed, 1 refused or partly failed.
 fn remove_vm(_call: &SandboxCall) -> u8 {
     use crate::sandbox::vm::uninstall;
+    // Read in the middle of a stop, a machine neither answers nor counts as stopped.
+    let mut no_stop = crate::sandbox::vm::at_close::hold_off(&crate::app_data_dir(), STOPPING_LIMIT);
     let facts = read_vm_facts();
     for fact in [&facts.machine, &facts.k8s_machine] {
         if let Err(why) = fact {
@@ -717,7 +729,11 @@ fn remove_vm(_call: &SandboxCall) -> u8 {
     let forgotten = forgotten_machines(&facts);
     let registered = if forgotten.is_empty() { Vec::new() } else { registered_distros() };
     let unregister = |name: &str| read_program(&crate::sandbox::wsl::wsl_exe(), &["--unregister", name], &[], READ_LIMIT).map(drop);
-    let (got, lines) = remove_vm_with(&facts, &forgotten, &registered, unregister, uninstall::run_program, |dir| std::fs::remove_dir_all(dir));
+    let (got, lines) = remove_vm_with(&facts, &forgotten, &registered, unregister, uninstall::run_program, |dir| {
+        // The machines are gone by now; these files are in the folders that go next.
+        no_stop.clear();
+        std::fs::remove_dir_all(dir)
+    });
     for line in &lines {
         println!("{line}");
     }
@@ -1120,7 +1136,7 @@ mod tests {
 
     #[test]
     fn each_role_dispatches_to_its_handler_or_answers_unavailable() {
-        for role in [SandboxRole::Exec, SandboxRole::Check, SandboxRole::RemoveVm] {
+        for role in [SandboxRole::Exec, SandboxRole::Check, SandboxRole::Close, SandboxRole::RemoveVm] {
             assert!(sandbox_handler(role).is_some(), "{role:?} is attached");
         }
         // Unsupported relay: no process entry, exit 69.

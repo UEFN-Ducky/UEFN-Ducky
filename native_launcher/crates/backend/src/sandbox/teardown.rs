@@ -114,14 +114,15 @@ async fn chat_with(api: Option<&Arc<Api>>, conv_id: &str, why: Why, sweep: Sweep
 }
 
 /// Ducky quitting: every chat's programs and forwards; how many programs there were. Its VM and
-/// cluster machine stay on, and the next Ducky's idle watch stops them. A stop sent from here
-/// outlives this process, and a Ducky opened again right away started the machine in the middle
-/// of it ("All pipe instances are busy", Dec 2026): first a start has to wait for such a stop.
+/// cluster machine stop once this process is gone, by a helper this only starts
+/// (`vm::at_close`): a stop sent from here would hold up the close, or outlive it.
 pub async fn shutdown() -> usize {
     debug_assert!(!steps(Why::Shutdown).worktrees);
     relay::close_all();
     super::stop_background_images(None).await;
-    programs::stop_everything().await
+    let ended = programs::stop_everything().await;
+    let _ = tokio::task::spawn_blocking(super::vm::at_close::hand_over).await;
+    ended
 }
 
 /// Close every terminal whose folder is inside this chat's sandbox and wait (5 s at most) for
@@ -278,16 +279,17 @@ mod tests {
         assert!(!steps(Why::Cancel).programs, "a cancelled turn keeps them, like launched apps");
     }
 
-    /// A machine's stop outlives the process that sent it, and no start waits for one another
-    /// process sent: quitting and opening Ducky again failed on it. A stop at close comes back
-    /// together with that wait.
+    /// A machine's stop outlives the process that sent it: sent from the close itself, quitting
+    /// and opening Ducky again failed on it. The close only starts the helper, last, when no
+    /// program of Ducky's works on a machine any more.
     #[test]
-    fn quitting_leaves_the_machines_to_the_idle_watch() {
+    fn quitting_hands_the_machines_to_the_helper_and_stops_none_itself() {
         let source = include_str!("teardown.rs");
         let quit = &source[source.find("pub async fn shutdown() -> usize {").unwrap()..];
         let quit = &quit[..quit.find("\n}\n").unwrap()];
-        assert!(quit.contains("programs::stop_everything().await"), "{quit}");
-        assert!(!["at_shutdown", "cluster::", "stop_now", "stop_at_close"].iter().any(|stop| quit.contains(stop)), "{quit}");
+        let (programs, helper) = (quit.find("programs::stop_everything().await").unwrap(), quit.find("vm::at_close::hand_over").unwrap());
+        assert!(programs < helper, "{quit}");
+        assert!(!["cluster::", "stop_now", "stop_vm", "stop_free"].iter().any(|stop| quit.contains(stop)), "{quit}");
     }
 
     #[test]

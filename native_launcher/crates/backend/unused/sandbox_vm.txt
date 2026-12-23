@@ -54,8 +54,6 @@ sandbox/vm/budget.rs::state | old: Resolved::state; resource_control.rs answers 
 sandbox/vm/build.rs::run_image | old: names::qualify picks the chat's own image or the public one (containers.rs::run_name)
 sandbox/vm/caps.rs::memory_flag | old: caps::limit_flags gives --memory with --cpus and --pids-limit
 sandbox/vm/caps.rs::state_fields | old: check.rs's limits step names caps_why itself; nothing answers a vm.state object any more
-sandbox/vm/cluster.rs::shutdown | later: see idle.rs::at_shutdown
-sandbox/vm/cluster.rs::stop_at_close | later: see idle.rs::at_shutdown
 sandbox/vm/compose.rs::command | old: compose runs go through the VM engine's client (vm.rs EngineClient::compose), never Invocation::command
 sandbox/vm/contracts.rs::InstallStatus | old: setting the VM up is the tab's sandbox_vm_start (Vm::set_up_blocking); the Installer port stays Unavailable
 sandbox/vm/contracts.rs::Lease | old: nothing takes a lease; idle holds keep the machine up (VmEngine::hold, Commands::hold)
@@ -71,18 +69,16 @@ sandbox/vm/contracts.rs::release_lease | old: see contracts.rs::Lease
 sandbox/vm/engine.rs::connect_recovery_check | later: for the check that saved sandbox data has a verified recovery copy; unconnected, recovery_ok lets an engine update go only when no ducky-vol-* volume exists, so data is never risked
 sandbox/vm/engine.rs::end_lease | old: see contracts.rs::Lease
 sandbox/vm/engine.rs::has_machine | old: VmEngine::has_machine; stop_if reads Driver::has_machine itself
-sandbox/vm/engine.rs::holding_containers | old: VmEngine::holding_now calls held_by itself, for the idle stop and the app's close
+sandbox/vm/engine.rs::holding_containers | old: VmEngine::holding_now calls held_by itself, for the idle stop
 sandbox/vm/engine.rs::idle_report | test: only engine.rs's tests read it
 sandbox/vm/engine.rs::install_podman_fix | old: Linux runs Ducky's Lima VM, not the PC's Podman; a missing QEMU names kvm::install_qemu_fix
 sandbox/vm/engine.rs::lease | old: see contracts.rs::Lease
 sandbox/vm/engine.rs::set_set_up_hook | old: the built-in set-up runs per OS (windows::ensure_ready, macos); nothing replaces it
-sandbox/vm/engine.rs::stop_at_close | later: see idle.rs::at_shutdown
-sandbox/vm/engine.rs::stop_now | later: see idle.rs::at_shutdown
+sandbox/vm/engine.rs::stop_now | test: the live cases let their own machine go with it (tests/walls_live/guests.rs vm_to_itself); a close stops it through vm/at_close.rs
 sandbox/vm/exit.rs::kind | old: resource_control.rs names sandbox.cap_hit's kind itself
 sandbox/vm/exit.rs::logs_with_reason | later: for sandbox_stack_logs, to say first that a service ended on memory; stacks came in on Dec 18 2026 without it (image runs say it: run_image.rs MEMORY_CAP; watchdog stops: watchdog::sentence)
 sandbox/vm/exit.rs::mark_row | later: the stack rows' ended "memory", with exit.rs::logs_with_reason
 sandbox/vm/exit.rs::with_reason | old: run_image.rs answers MEMORY_CAP itself
-sandbox/vm/idle.rs::at_shutdown | later: closing Ducky stops its VM once a start waits for a stop that another process sent; without that wait, opening Ducky again right away failed (Dec 23 2026)
 sandbox/vm/idle.rs::end_lease | old: see contracts.rs::Lease
 sandbox/vm/idle.rs::holds | old: nothing reads the count; Idle::due and Idle::next_look read the holds themselves
 sandbox/vm/idle.rs::lease | old: see contracts.rs::Lease

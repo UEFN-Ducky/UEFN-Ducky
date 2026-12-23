@@ -63,25 +63,7 @@ fn try_own(path: &Path) -> Option<File> {
 /// exited, however they exit: outside Ducky's job, so it outlives a kill. The caller keeps
 /// it to stop it again when the person turns the lock off.
 pub fn start_helper(profile: &Path) -> Option<Child> {
-    let mut cmd = std::process::Command::new(std::env::current_exe().ok()?);
-    cmd.arg("--browser-relock")
-        .arg(std::process::id().to_string())
-        .arg(profile)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW; breakaway from the
-        // job first, and without it when the job doesn't allow breakaway.
-        cmd.creation_flags(0x8 | 0x200 | 0x0800_0000 | 0x0100_0000);
-        if let Ok(child) = cmd.spawn() {
-            return Some(child);
-        }
-        cmd.creation_flags(0x8 | 0x200 | 0x0800_0000);
-    }
-    cmd.spawn().ok()
+    crate::proc::start_apart(&["--browser-relock".into(), std::process::id().to_string().into(), profile.into()])
 }
 
 /// `--browser-relock <pid> <profile>`: once `pid` and its browser are gone, lock the

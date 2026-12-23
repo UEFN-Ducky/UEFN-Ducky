@@ -1279,8 +1279,8 @@ impl Drop for Sbx {
         let _ = self.rt.block_on(backend::sandbox::call(&self.api, "clear", &fields));
         // The VM this run started (in the root's own app data) stops with it, as at app exit.
         // The VM of a data folder other cases use too is not this run's to stop.
-        if std::env::var_os(SHARED).is_none() {
-            backend::sandbox::vm::idle::at_shutdown();
+        if std::env::var_os(SHARED).is_none() && backend::sandbox::vm::at_close::left().vm {
+            backend::sandbox::vm::at_close::stop_vm();
         }
     }
 }

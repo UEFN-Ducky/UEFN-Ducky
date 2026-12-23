@@ -154,9 +154,10 @@ pub fn windows_data(paths: &Paths) -> PathBuf {
 /// 150 s, S1.3).
 const BRING_UP_WAIT: Duration = Duration::from_secs(15 * 60);
 /// Files in a machine's bring-up folder (`PodmanDriver::bring_up_dir`).
-const START_LOCK: &str = "start.lock";
+pub(super) const START_LOCK: &str = "start.lock";
 /// Held only while a bring-up runs (inside [`START_LOCK`], after its look found the machine
-/// not up for this folder): a holder of the start lock that only looks is no bring-up.
+/// not up for this folder): a holder of the start lock that only looks is no bring-up. The stop
+/// after a close holds it too (`at_close`): a start then waits for the stop.
 const BRINGING_UP: &str = "bringing-up.lock";
 const BRING_UP_ANSWER: &str = "bring-up.json";
 
@@ -164,7 +165,7 @@ const BRING_UP_ANSWER: &str = "bring-up.json";
 /// cut off by its own limit lets go. None: the file can't be opened, or another holder kept
 /// it for `wait`.
 #[allow(clippy::disallowed_methods)] // a small file, from a driver thread
-fn hold_start_lock(dir: &Path, wait: Duration) -> Option<(std::fs::File, bool)> {
+pub(super) fn hold_start_lock(dir: &Path, wait: Duration) -> Option<(std::fs::File, bool)> {
     let _ = std::fs::create_dir_all(dir);
     let file = std::fs::OpenOptions::new().create(true).append(true).read(true).open(dir.join(START_LOCK)).ok()?;
     let deadline = Instant::now() + wait;
@@ -189,7 +190,7 @@ fn hold_start_lock(dir: &Path, wait: Duration) -> Option<(std::fs::File, bool)> 
 /// the lock in turn, so ready calls queued past their patience (`This sandbox's VM box isn't
 /// running yet`, stops refused, volumes left in use). Never waits.
 #[allow(clippy::disallowed_methods)] // a small file, from a driver thread
-fn bring_up_running(dir: &Path) -> bool {
+pub(super) fn bring_up_running(dir: &Path) -> bool {
     let Ok(file) = std::fs::OpenOptions::new().append(true).read(true).open(dir.join(BRINGING_UP)) else { return false };
     matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
 }
@@ -197,7 +198,7 @@ fn bring_up_running(dir: &Path) -> bool {
 /// `dir/`[`BRINGING_UP`], held for the bring-up that follows. None when it can't be opened
 /// or another process holds it (a bring-up without the start lock): the bring-up runs anyway.
 #[allow(clippy::disallowed_methods)] // a small file, from a driver thread
-fn mark_bringing_up(dir: &Path) -> Option<std::fs::File> {
+pub(super) fn mark_bringing_up(dir: &Path) -> Option<std::fs::File> {
     let _ = std::fs::create_dir_all(dir);
     let file = std::fs::OpenOptions::new().create(true).append(true).read(true).open(dir.join(BRINGING_UP)).ok()?;
     file.try_lock().ok().map(|()| file)
@@ -209,7 +210,7 @@ fn mark_bringing_up(dir: &Path) -> Option<std::fs::File> {
 /// /ducky/data/<sandbox>/…: no such file`, on WSL and on Lima). After taking the lock it
 /// looks again (`up`: ready, with this Ducky's folder mounted): a bring-up another process
 /// just finished is not redone. True from the second return: it was reused.
-fn one_bring_up(dir: &Path, wait: Duration, up: &dyn Fn() -> bool, bring_up: &dyn Fn() -> VmResult<()>) -> VmResult<bool> {
+pub(super) fn one_bring_up(dir: &Path, wait: Duration, up: &dyn Fn() -> bool, bring_up: &dyn Fn() -> VmResult<()>) -> VmResult<bool> {
     let held = hold_start_lock(dir, wait);
     match &held {
         None => eprintln!("sandbox_vm: pid {} brings the VM up without the machine-wide start lock ({})", std::process::id(), dir.display()),
@@ -970,7 +971,7 @@ impl PodmanDriver {
 
     /// Where this machine's bring-up lock and last answer live: this Ducky's own data, so two
     /// installs (two machines) never wait on each other.
-    fn bring_up_dir(&self) -> PathBuf {
+    pub(super) fn bring_up_dir(&self) -> PathBuf {
         self.paths.app_data.join("vm").join(format!("bring-up-{}", self.machine))
     }
 
@@ -1717,8 +1718,7 @@ impl VmEngine {
 
     /// The containers that keep the machine up, one `podman ps`: this run's (or adopted)
     /// running containers that aren't boxes ([`held_by`]). Empty when `ps` fails: a machine
-    /// already gone is no reason to keep it up. The idle stop and the app's close share it,
-    /// so both keep the machine for the same containers.
+    /// already gone is no reason to keep it up.
     fn holding_now(&self) -> Vec<(String, &'static str)> {
         let adopted = ADOPTED.lock().unwrap_or_else(|p| p.into_inner()).clone().unwrap_or_default();
         self.driver.containers().map(|ps| held_by(&ps, born(), run_id(), &adopted)).unwrap_or_default()
@@ -1759,25 +1759,16 @@ impl VmEngine {
         self.driver.containers().map(|ps| working_containers(&ps)).unwrap_or(0)
     }
 
-    /// Stop the machine if this Ducky used it (app shutdown). Holds don't keep it up.
+    /// Stop the machine if this Ducky used it, in this process and at once. Holds don't keep it up.
     pub fn stop_now(&self) -> bool {
         self.stop_if(|idle| idle.used())
     }
 
-    /// The app is closing: stop the machine by the idle stop's rule, minus its idle time. A
-    /// job in flight, another Ducky process ([`VmEngine::stop_if`]) or a working container of
-    /// this run ([`VmEngine::holding_now`]) keeps it on; holds don't, they end with this
-    /// process. Blocks for the `ps` and the stop: the caller runs it where nobody waits.
-    pub fn stop_at_close(&self) -> bool {
-        if !self.idle.used() || !self.driver.has_machine() || self.work.lock().map(|w| w.job.is_some()).unwrap_or(true) {
-            return false;
-        }
-        let held = self.holding_now();
-        if !held.is_empty() {
-            tracing::info!(target: "sandbox_vm", ?held, "app closing: the VM stays up for these containers");
-            return false;
-        }
-        self.stop_now()
+    /// The app is closing: this run used the machine, and no job of its own (a start, a stop) is
+    /// in flight on it. Holds don't count, they end with this process. Read from memory: who else
+    /// uses the machine, and what runs in it, is the helper's to ask ([`super::at_close`]).
+    pub fn free_at_close(&self) -> bool {
+        self.idle.used() && self.driver.has_machine() && self.work.lock().is_ok_and(|w| w.job.is_none())
     }
 
     /// Is there a machine of Ducky's to stop? False on Linux, where the engine is the PC's own
@@ -2464,7 +2455,7 @@ pub(crate) mod tests {
     }
 
     /// The fake's counters stay reachable after the engine owns it.
-    struct Shared(Arc<FakeDriver>);
+    pub(crate) struct Shared(pub Arc<FakeDriver>);
     impl Driver for Shared {
         fn probe(&self) -> Probes {
             self.0.probe()
@@ -2943,8 +2934,8 @@ pub(crate) mod tests {
         let note = || *fake.note.lock().unwrap();
         assert_eq!(e.ensure_ready(), Ok(()));
         assert_eq!(note(), None);
-        assert!(e.stop_at_close());
-        assert_eq!(note(), Some(true), "the close: listed while it still ran");
+        assert!(e.stop_now());
+        assert_eq!(note(), Some(true), "listed while it still ran");
         assert_eq!(e.ensure_ready(), Ok(()));
         assert_eq!(note(), None, "started again");
         assert!(e.stop_if_idle(Instant::now() + Duration::from_secs(3600)));
@@ -2958,7 +2949,7 @@ pub(crate) mod tests {
         assert_eq!(note(), None);
         // A failed stop leaves a machine that may still run and get new volumes.
         fake.stop_fails.store(true, Ordering::SeqCst);
-        assert!(!e.stop_at_close());
+        assert!(!e.stop_now());
         assert_eq!(note(), None);
     }
 
@@ -2977,38 +2968,39 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// What the close reads from memory; the helper asks the rest (`at_close`'s tests).
     #[test]
-    fn a_close_stops_an_idle_machine_and_leaves_a_busy_one() {
-        // Never used by this run: nothing is stopped, nothing even asked.
+    fn a_close_hands_over_a_machine_this_run_used_and_asks_nobody() {
         let (e, fake) = engine(Duration::ZERO, Duration::from_secs(10));
         no_inventory(&e);
-        assert!(!e.stop_at_close());
-        assert_eq!(fake.ps_asked.load(Ordering::SeqCst), 0);
-        // Used and idle: it stops at once, with no idle time to wait out.
+        assert!(!e.free_at_close(), "never used by this run");
         assert_eq!(e.ensure_ready(), Ok(()));
-        assert!(e.stop_at_close());
-        assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
-
-        let (e, fake) = engine(Duration::ZERO, Duration::from_secs(10));
-        no_inventory(&e);
-        assert_eq!(e.ensure_ready(), Ok(()));
-        // A container this run started keeps it on, and the idle stop keeps it for the same one.
-        *fake.ps.lock().unwrap() = format!(r#"[{{"Id":"c1","Names":["ducky-chat-1-run-1"],"State":"running","StartedAt":{},"Labels":{{"ducky.run":"{}"}}}}]"#, born() + 5, run_id());
-        assert!(!e.stop_at_close(), "a working container");
-        assert!(!e.stop_if_idle(Instant::now() + Duration::from_secs(3600)));
-        *fake.ps.lock().unwrap() = "[]".into();
-        // A second Ducky process on the machine.
-        fake.others.store(true, Ordering::SeqCst);
-        assert!(!e.stop_at_close(), "another Ducky uses it");
-        fake.others.store(false, Ordering::SeqCst);
-        // A job in flight.
+        let asked = fake.probes.load(Ordering::SeqCst);
+        let hold = e.hold();
+        assert!(e.free_at_close(), "a hold ends with this process");
+        drop(hold);
         e.work.lock().unwrap().job = Some(Job::Checking);
-        assert!(!e.stop_at_close(), "a job runs");
+        assert!(!e.free_at_close(), "a job runs");
         e.work.lock().unwrap().job = None;
-        assert_eq!(fake.stops.load(Ordering::SeqCst), 0, "a busy machine is left on");
-        // Nothing left on it: the close stops it.
-        assert!(e.stop_at_close());
-        assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
+        fake.no_machine.store(true, Ordering::SeqCst);
+        assert!(!e.free_at_close(), "no machine of Ducky's to stop");
+        fake.no_machine.store(false, Ordering::SeqCst);
+        assert_eq!((fake.probes.load(Ordering::SeqCst), fake.ps_asked.load(Ordering::SeqCst)), (asked, 0), "a close waits for no program");
+        assert!(e.stop_now());
+        assert!(!e.free_at_close(), "stopped already");
+    }
+
+    /// The idle stop keeps the machine for a container of this run, and once it is gone stops it.
+    #[test]
+    fn an_idle_stop_leaves_a_machine_with_a_container_of_this_run() {
+        let (e, fake) = engine(Duration::ZERO, Duration::from_secs(10));
+        no_inventory(&e);
+        assert_eq!(e.ensure_ready(), Ok(()));
+        *fake.ps.lock().unwrap() = format!(r#"[{{"Id":"c1","Names":["ducky-chat-1-run-1"],"State":"running","StartedAt":{},"Labels":{{"ducky.run":"{}"}}}}]"#, born() + 5, run_id());
+        assert!(!e.stop_if_idle(Instant::now() + Duration::from_secs(3600)));
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 0);
+        *fake.ps.lock().unwrap() = "[]".into();
+        assert!(e.stop_if_idle(Instant::now() + Duration::from_secs(3 * 3600)));
     }
 
     #[test]

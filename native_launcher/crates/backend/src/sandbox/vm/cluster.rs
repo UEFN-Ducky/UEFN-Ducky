@@ -2,7 +2,7 @@
 //! shares a machine with the PC's drives: Windows gets a second, rootful Podman machine
 //! `<name>-k8s` with WSL automount and interop off; macOS and Linux a second Lima VM with no
 //! mounts (`vz` on macOS, QEMU with KVM on Linux), never the PC's own Podman. Made on first cluster use, checked after every start (a WSL update could
-//! turn automount back on), stopped after 10 idle minutes and with Ducky's shutdown.
+//! turn automount back on), stopped after 10 idle minutes and once Ducky has closed (`at_close`).
 //! Images reach it only through `kind load image-archive` (S7.10). On macOS kind, kubectl and
 //! helm run inside the VM as root ([`guest_call`]); files cross by `limactl copy`, never a mount,
 //! and the VM's firewall blocks the Mac's addresses before a cluster may start.
@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 
 use super::super::runtimes::{self, Arch, Os, Target};
 use super::super::wsl;
+use super::at_close::Answer;
 use super::contracts::{Budget, OwnerKey};
 use super::{kind, rootless};
 
@@ -469,16 +470,46 @@ pub struct ClusterMachine<H: Host> {
     kube_dir: PathBuf,
     /// The machine's start lock ([`start_lock`]): one cluster bring-up at a time.
     start_lock: PathBuf,
+    /// This process's share of the machine's [`USERS_LOCK`] file, held while it has the machine up.
+    share: Mutex<Option<std::fs::File>>,
 }
 
 /// How long a cluster start waits for another start on the same machine to finish.
 const START_WAIT: Duration = Duration::from_secs(CREATE_SECONDS * 2);
 
-/// Where every backend that uses the cluster machine `name` waits its turn to bring a cluster
-/// up: this user's temp folder, which every Ducky data folder on the PC shares (each live case
-/// has a data folder of its own, while the Mac's cluster VM is one per user).
+/// How long a start waits for a stop of the machine: the polite one and the forced one.
+const STOP_WAIT: Duration = Duration::from_secs(300);
+
+/// `<machine>` + this, beside the start locks: every process that has the machine up holds a share
+/// of it, and the stop after a close holds it alone ([`ClusterMachine::stop_free`]).
+pub const USERS_LOCK: &str = ".users.lock";
+
+/// The machine has no container but kind's nodes: a cluster runs when this prints one.
+const NODES_UP: &str = "podman ps -q";
+
+/// The cluster machines' lock files: this user's temp folder, which every Ducky data folder on
+/// the PC shares (each live case has a data folder of its own, while the Mac's cluster VM is one
+/// per user).
+pub fn locks_dir() -> PathBuf {
+    std::env::temp_dir().join("uefn-ducky-cluster-starts")
+}
+
+/// Where every backend that uses the cluster machine `name` waits its turn to bring a cluster up.
 pub fn start_lock(name: &str) -> PathBuf {
-    std::env::temp_dir().join("uefn-ducky-cluster-starts").join(format!("{name}.lock"))
+    locks_dir().join(format!("{name}.lock"))
+}
+
+/// The lock file `path`, made when it isn't there. None: it can't be opened, and who asked goes on
+/// without it.
+#[allow(clippy::disallowed_methods)] // one small file, opened in spawn_blocking
+async fn open_lock(path: PathBuf) -> Option<std::fs::File> {
+    let opened = tokio::task::spawn_blocking(move || {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        std::fs::OpenOptions::new().create(true).append(true).read(true).open(&path)
+    });
+    opened.await.ok().and_then(Result::ok)
 }
 
 impl<H: Host> ClusterMachine<H> {
@@ -497,23 +528,15 @@ impl<H: Host> ClusterMachine<H> {
             clusters: Mutex::new(BTreeMap::new()),
             start_lock: kube_dir.join("cluster-start.lock"),
             kube_dir,
+            share: Mutex::new(None),
         }
     }
 
     /// This start's turn on the machine: the start lock, held while its cluster comes up. None
     /// when the lock file can't be opened (the start goes on without it, as before); Err when
     /// another start held it past [`START_WAIT`].
-    #[allow(clippy::disallowed_methods)] // one small file, opened in spawn_blocking
     async fn start_turn(&self) -> Result<Option<std::fs::File>, String> {
-        let path = self.start_lock.clone();
-        let opened = tokio::task::spawn_blocking(move || {
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            std::fs::OpenOptions::new().create(true).append(true).read(true).open(&path)
-        })
-        .await;
-        let Some(file) = opened.ok().and_then(Result::ok) else {
+        let Some(file) = open_lock(self.start_lock.clone()).await else {
             eprintln!("sandbox_k8s: pid {} starts a cluster without the machine's start lock ({})", std::process::id(), self.start_lock.display());
             return Ok(None);
         };
@@ -533,6 +556,39 @@ impl<H: Host> ClusterMachine<H> {
         }
     }
 
+    /// The machine's [`USERS_LOCK`] file. Its name is known once the host is prepared.
+    fn users_lock(&self) -> PathBuf {
+        self.start_lock.with_file_name(format!("{}{USERS_LOCK}", self.host.name()))
+    }
+
+    fn share(&self) -> std::sync::MutexGuard<'_, Option<std::fs::File>> {
+        self.share.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// This process has the machine up from here on: its share, once. A stop under way (a Ducky
+    /// closed a moment ago) is waited out first: started in the middle of it, the machine failed
+    /// or still saw the PC's drives. Err when it was still stopping after [`STOP_WAIT`].
+    async fn take_share(&self) -> Result<(), String> {
+        if self.share().is_some() {
+            return Ok(());
+        }
+        let Some(file) = open_lock(self.users_lock()).await else { return Ok(()) };
+        let deadline = Instant::now() + STOP_WAIT;
+        loop {
+            match file.try_lock_shared() {
+                Ok(()) => {
+                    *self.share() = Some(file);
+                    return Ok(());
+                }
+                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => tokio::time::sleep(Duration::from_millis(250)).await,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(format!("The cluster machine was still stopping after {} s. Try sandbox_k8s_start again.", STOP_WAIT.as_secs()))
+                }
+                Err(std::fs::TryLockError::Error(_)) => return Ok(()),
+            }
+        }
+    }
+
     /// The kubeconfig that controls `cluster`: in Ducky's data folder, never in a sandbox.
     pub fn kubeconfig(&self, cluster: &str) -> PathBuf {
         self.kube_dir.join(format!("{cluster}.kubeconfig"))
@@ -544,6 +600,7 @@ impl<H: Host> ClusterMachine<H> {
         idle.since = Instant::now();
         if !up {
             idle.clusters = 0;
+            drop(self.share().take());
         }
     }
 
@@ -595,9 +652,15 @@ impl<H: Host> ClusterMachine<H> {
             Err(error) => return json!({"ok": false, "error": error}),
         };
         let name = self.host.name();
+        if let Err(error) = self.take_share().await {
+            return json!({"ok": false, "error": error});
+        }
         let already = self.host.exists().await;
         let up = if already { self.host.start().await } else { self.host.create().await };
         if let Err(error) = up {
+            if !self.is_up() {
+                drop(self.share().take());
+            }
             return json!({"ok": false, "error": format!("Setting up the cluster machine {name} failed: {error}")});
         }
         let failed = if !self.host.has_own_machine() {
@@ -626,7 +689,7 @@ impl<H: Host> ClusterMachine<H> {
         })
     }
 
-    /// Stop the machine (idle, or Ducky's shutdown); waits for a setup in progress.
+    /// Stop the machine (idle); waits for a setup in progress.
     pub async fn stop(&self) -> Result<(), String> {
         let _held = self.busy.lock().await;
         if !self.is_up() {
@@ -642,21 +705,38 @@ impl<H: Host> ClusterMachine<H> {
         self.idle_expired(now) && self.stop().await.is_ok()
     }
 
-    /// Ducky is closing: the idle stop's rule without its ten minutes. A cluster running or
-    /// starting keeps the machine on, and so does a setup or stop in flight (never waited
-    /// for: closing must not get slower). True when it stopped.
-    pub async fn stop_at_close(&self) -> bool {
+    /// Ducky is closing: this process has the machine up with no cluster running or starting on
+    /// it, and no setup or stop in flight. Read from memory, so the close waits for nothing.
+    pub fn free_at_close(&self) -> bool {
         let Ok(_held) = self.busy.try_lock() else { return false };
-        let free = {
+        let empty = {
             let idle = self.idle.lock().unwrap_or_else(|poison| poison.into_inner());
             idle.up && idle.clusters == 0
         };
-        if !free || !self.registry().is_empty() {
-            return false;
+        empty && self.registry().is_empty() && self.host.has_own_machine()
+    }
+
+    /// Ducky has closed ([`super::at_close`]): stop the machine it left up, unless another
+    /// process has it up or a cluster runs on it. The users' file is held alone until the machine
+    /// is off, so a Ducky opened meanwhile waits for that before it starts it ([`Self::take_share`]).
+    pub async fn stop_free(&self) -> Answer {
+        if let Err(why) = self.host.prepare().await {
+            return Answer::Kept(why);
         }
-        let done = if self.host.has_own_machine() { self.host.stop().await } else { Ok(()) };
-        self.mark(false);
-        done.is_ok()
+        let Some(users) = open_lock(self.users_lock()).await else { return Answer::Kept("its lock file can't be opened".into()) };
+        if users.try_lock().is_err() {
+            return Answer::Kept("another Ducky uses it".into());
+        }
+        match self.host.shell(true, NODES_UP).await {
+            Ok(nodes) if nodes.trim().is_empty() => {}
+            Ok(_) => return Answer::Kept("a cluster runs on it".into()),
+            // Off already, or it can't say what runs in it.
+            Err(why) => return Answer::Kept(format!("it does not answer ({why})")),
+        }
+        match self.host.stop().await {
+            Ok(()) => Answer::Stopped,
+            Err(why) => Answer::Failed(why),
+        }
     }
 }
 
@@ -1653,12 +1733,6 @@ fn watch_idle() {
     }
 }
 
-/// Ducky's shutdown: stop the cluster machine when nothing runs on it
-/// ([`ClusterMachine::stop_at_close`]). A machine this run never brought up is left alone.
-pub async fn shutdown() -> bool {
-    MACHINE.stop_at_close().await
-}
-
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod tests {
@@ -1702,6 +1776,12 @@ mod tests {
         cap_fails: AtomicU32,
         /// How many `kind create` calls fail on the stale aardvark-dns bind before one works.
         dns_fails: AtomicU32,
+        /// The containers that run in the machine (`podman ps -q`).
+        nodes_up: Mutex<String>,
+        /// How long a stop takes (ms), whether one runs, and whether a start came in the middle.
+        stop_ms: u64,
+        stopping: AtomicBool,
+        started_mid_stop: AtomicBool,
         /// How long a `kind create` takes (ms), and how many ran at once at most.
         create_ms: u64,
         creating: AtomicU32,
@@ -1807,10 +1887,14 @@ mod tests {
         }
         async fn start(&self) -> Result<(), String> {
             self.starts.fetch_add(1, Ordering::SeqCst);
+            self.started_mid_stop.fetch_or(self.stopping.load(Ordering::SeqCst), Ordering::SeqCst);
             Ok(())
         }
         async fn stop(&self) -> Result<(), String> {
             self.stops.fetch_add(1, Ordering::SeqCst);
+            self.stopping.store(true, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(self.stop_ms)).await;
+            self.stopping.store(false, Ordering::SeqCst);
             Ok(())
         }
         async fn remove(&self) -> Result<(), String> {
@@ -1825,7 +1909,11 @@ mod tests {
                 Ok(())
             }
         }
-        async fn shell(&self, _root: bool, script: &str) -> Result<String, String> {
+        async fn shell(&self, root: bool, script: &str) -> Result<String, String> {
+            if script == NODES_UP {
+                assert!(root, "kind's nodes are root's containers");
+                return Ok(self.nodes_up.lock().unwrap().clone());
+            }
             assert_eq!(script, drive_check_script());
             Ok(if self.shows_drives { format!("{WSL_C}\n{LISTED}\n") } else { format!("{WSL_OWN}\n{LISTED}\n") })
         }
@@ -2683,23 +2771,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_close_stops_an_idle_cluster_machine_and_leaves_a_busy_one() {
-        let fake = Arc::new(Fake::default());
-        let machine = ClusterMachine::with_dir(fake.clone(), scratch());
-        assert!(!machine.stop_at_close().await, "never brought up: nothing to stop");
+    async fn a_close_leaves_an_idle_cluster_machine_to_the_helper_and_a_busy_one_on() {
+        let machine = ClusterMachine::with_dir(Arc::new(Fake::default()), scratch());
+        assert!(!machine.free_at_close(), "never brought up: nothing to stop");
         assert_eq!(machine.ensure().await["ok"], true);
+        // No idle time at a close: up with no cluster is enough.
+        assert!(machine.free_at_close());
         machine.cluster_started();
-        assert!(!machine.stop_at_close().await, "a running cluster keeps it on");
+        assert!(!machine.free_at_close(), "a running cluster keeps it on");
         machine.cluster_stopped();
-        {
-            let _setting_up = machine.busy.lock().await;
-            assert!(!machine.stop_at_close().await, "a setup in flight is left alone, never waited for");
-        }
-        assert_eq!(fake.stops.load(Ordering::SeqCst), 0, "a busy machine is left on");
-        // No idle time at a close: right after its last cluster ended, it stops.
-        assert!(machine.stop_at_close().await);
-        assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
-        assert!(!machine.is_up());
+        let setting_up = machine.busy.lock().await;
+        assert!(!machine.free_at_close(), "a setup in flight is left alone, never waited for");
+        drop(setting_up);
+        machine.stop().await.unwrap();
+        assert!(!machine.free_at_close(), "its idle stop came first");
+    }
+
+    /// The helper after a close, a Ducky that has the machine up beside it, and one opened in the
+    /// middle of the stop.
+    #[tokio::test]
+    async fn the_helper_stops_a_machine_nobody_has_up_and_a_start_waits_for_that() {
+        let (fake, dir) = (Arc::new(Fake { stop_ms: 600, ..Fake::default() }), scratch());
+        let ducky = || ClusterMachine::with_dir(fake.clone(), dir.clone());
+        let (first, helper) = (ducky(), ducky());
+        assert_eq!(first.ensure().await["ok"], true);
+        assert_eq!(first.ensure().await["ok"], true, "its share is taken once");
+        assert_eq!(helper.stop_free().await, Answer::Kept("another Ducky uses it".into()));
+        // That Ducky is gone (the OS drops its share), but a cluster still runs on the machine.
+        drop(first);
+        *fake.nodes_up.lock().unwrap() = "4f1c2d\n".into();
+        assert_eq!(helper.stop_free().await, Answer::Kept("a cluster runs on it".into()));
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 0);
+        fake.nodes_up.lock().unwrap().clear();
+        let next = ducky();
+        let opened_again = async {
+            while !fake.stopping.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            next.ensure().await
+        };
+        let (stopped, up) = tokio::join!(helper.stop_free(), opened_again);
+        assert_eq!((stopped, up["ok"].clone()), (Answer::Stopped, json!(true)));
+        assert!(!fake.started_mid_stop.load(Ordering::SeqCst), "the start waited until the machine was off");
+        // Its own idle stop gives the share back.
+        next.stop().await.unwrap();
+        assert_eq!(helper.stop_free().await, Answer::Stopped);
     }
 
     /// The idle stop only happens if something looks: the watch starts with the machine itself,
@@ -2713,11 +2829,9 @@ mod tests {
         let ensure = &ensure[..ensure.find("\n    }\n").unwrap()];
         let (up, watch) = (ensure.find("self.mark(true);").unwrap(), ensure.find("watch_idle();").unwrap());
         assert!(up < watch, "{ensure}");
-        let watch = &code[code.find("fn watch_idle() {").unwrap()..code.find("pub async fn shutdown()").unwrap()];
+        let watch = &code[code.find("fn watch_idle() {").unwrap()..];
         assert!(watch.contains("tokio::time::sleep(IDLE_LOOK).await;") && watch.contains("MACHINE.stop_if_idle(Instant::now()).await;"), "{watch}");
         assert!(watch.contains("new_current_thread()"), "a runtime of its own, not the caller's short-lived one");
         assert!(IDLE_LOOK < IDLE_STOP);
-        // And the app's close goes through the busy rule, not the plain stop.
-        assert!(code[code.find("pub async fn shutdown()").unwrap()..].contains("MACHINE.stop_at_close().await"));
     }
 }

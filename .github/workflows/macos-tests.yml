@@ -89,6 +89,9 @@ env:
   PYTHONUTF8: "1"
   # A runner is never a user: usage_stats skips sending in a test copy.
   DUCKY_SANDBOX: "1"
+  # The cases start one Ducky after another on one prepared VM: closing each leaves it on
+  # (sandbox/vm/at_close.rs), or every next case would wait for a VM start.
+  DUCKY_KEEP_SANDBOX_VM: "1"
 
 jobs:
   macos-tests:

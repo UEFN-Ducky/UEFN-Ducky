@@ -1,7 +1,7 @@
 //! When Ducky's VM machine may stop: holds keep it up (every box terminal, app, MCP
 //! session, git, image, stack or cluster command takes one while it runs), and the idle time
-//! from Settings with none stops it unless a container is working. Closing the app leaves it
-//! on (`teardown::shutdown` says why); a machine an earlier run left up gets the same timer. A
+//! from Settings with none stops it unless a container is working. Closing the app stops it
+//! too ([`super::at_close`]); a machine an earlier run left up gets the same timer. A
 //! lease is a hold with an end: it runs out by itself, so a holder that went away can't keep
 //! the machine up.
 //! The clock is passed in, so tests never sleep minutes.
@@ -255,12 +255,6 @@ fn snapshot_of(engine: &VmEngine) -> Value {
     json!({"state": state_name(&state), "containers": containers, "progress": engine.progress(), "engine_update": engine.engine_update()})
 }
 
-/// The app is closing: stop the machine if this run used it and nothing still works on it
-/// ([`VmEngine::stop_at_close`]). Never creates the engine. Blocks for the stop.
-pub fn at_shutdown() -> bool {
-    engine::started().is_some_and(|engine| engine.stop_at_close())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -398,18 +392,5 @@ mod tests {
         let since = slot.lock().unwrap().0;
         assert!(apply_to(&slot, None, IDLE_AFTER, Some(since)));
         assert_eq!(slot.lock().unwrap().1, Some(IDLE_AFTER));
-    }
-
-    #[test]
-    fn shutdown_without_an_engine_does_nothing() {
-        // Tests never make the global engine, so this must not create or stop one.
-        if super::super::engine::started().is_none() {
-            assert!(!at_shutdown());
-            assert!(super::super::engine::started().is_none());
-        }
-        // The close keeps the idle stop's rule (a working container, a job, another Ducky).
-        let source = include_str!("idle.rs");
-        let body = &source[source.find("pub fn at_shutdown(").unwrap()..source.find("#[cfg(test)]").unwrap()];
-        assert!(body.contains("engine.stop_at_close()"), "{body}");
     }
 }

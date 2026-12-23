@@ -97,7 +97,7 @@ mod tests {
         // Incomplete or unknown: still the backend, which prints usage and exits.
         assert_eq!(parse(os(&["x.exe", "sandbox-exec"])), Command::Backend(words(&["sandbox-exec"])));
         assert_eq!(parse(os(&["x.exe", "sandbox-nope", "--x"])), Command::Backend(words(&["sandbox-nope", "--x"])));
-        for role in ["sandbox-relay", "sandbox-check", "--remove-sandbox-vm"] {
+        for role in ["sandbox-relay", "sandbox-check", "sandbox-close", "--remove-sandbox-vm"] {
             assert_eq!(parse(os(&["x.exe", role])), Command::Backend(words(&[role])));
         }
         assert_eq!(parse(os(&["x.exe", "--backend", "sandbox-check"])), Command::Backend(words(&["sandbox-check"])));

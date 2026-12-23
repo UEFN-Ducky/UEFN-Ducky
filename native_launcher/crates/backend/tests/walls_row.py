@@ -240,6 +240,7 @@ class Run:
 def base_env(root: Path) -> dict:
     env = {k: v for k, v in os.environ.items() if not LEAKS.match(k)}
     env["PYTHONUTF8"] = "1"
+    env["DUCKY_KEEP_SANDBOX_VM"] = "1"  # as the workflows' own env: a closed Ducky leaves the row's VM on
     env["RUST_TEST_THREADS"] = str(RUNNER_CPUS)
     return env
 
