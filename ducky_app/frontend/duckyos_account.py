@@ -1276,7 +1276,7 @@ OFF_PC_DENY = frozenset(
         "move_to_linux", "add_gateway_account", "set_gateway_account", "set_gateway_account_key",
         "set_agent_allow_everything", "set_agent_permission_mode", "store_action", "appdata_clear",
         "appdata_delete", "appdata_delete_project", "launch_uninstall", "crash_report_send",
-        "import_sound_file", "import_external_entries",
+        "import_sound_file", "import_external_entries", "get_editor_state",
     }
 )
 

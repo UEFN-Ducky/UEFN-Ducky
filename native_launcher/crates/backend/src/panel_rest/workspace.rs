@@ -123,7 +123,7 @@ const REMOTE_DENY_METHODS: &[&str] = &[
     "browser_sites_list", "capture_list_shield",
     "chat_tool_view", "copy_text", "crash_report_send", "ducky_health_snapshot", "ducky_link_call", "ducky_link_list",
     "ducky_link_open", "ducky_link_rtc_connect", "ducky_self_care_run", "ducky_sync_copy", "ducky_sync_forget",
-    "ducky_sync_list", "ducky_sync_now", "get_mcp_config", "get_verse_lsp_status", "get_window_bounds",
+    "ducky_sync_list", "ducky_sync_now", "get_editor_state", "get_mcp_config", "get_verse_lsp_status", "get_window_bounds",
     "hide_window", "import_external_entries", "import_sound_file", "inspect_project_folder", "is_window_maximized",
     "launch_uninstall", "minimize_window", "move_to_linux", "native_capture_start",
     "native_capture_stop", "native_menu_pick", "open_devtools", "open_focus_window", "open_focus_window_at_point",

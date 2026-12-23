@@ -151,6 +151,7 @@ get_context_usage
 get_conversation_skills
 get_custom_verse_template
 get_ducky_usage
+get_editor_state
 get_editor_workspace
 get_errors
 get_ffmpeg_status
@@ -515,6 +516,7 @@ search_query
 search_rebuild
 search_status
 search_workspace
+seat_queue_status
 send_message
 set_agent_allow_everything
 set_agent_permission_mode
