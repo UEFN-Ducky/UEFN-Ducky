@@ -172,7 +172,13 @@ fn run_stage_list(stages: Option<&Value>) -> String {
 /// The page's error report as a stage note: its first line, each path or URL cut to its
 /// file name (a folder path can hold the person's name), at most 200 characters.
 pub fn page_error_line(raw: &str) -> String {
+    // A full path or URL goes up to the line's last separator first: a folder's name can hold a
+    // space ("C:\Users\Ann Lee\…"), which the cut by words below would split and keep a part of.
+    static FULL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:[A-Za-z]:[\\/]|[A-Za-z][A-Za-z0-9+.-]*://)(?:.*[\\/])?").expect("a fixed pattern"));
+    static ROOTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(^|[\s("'])/(?:.*/)?"#).expect("a fixed pattern"));
     let first = raw.trim().lines().next().unwrap_or_default();
+    let first = FULL.replace_all(first, "");
+    let first = ROOTED.replace_all(&first, "$1");
     let words: Vec<&str> = first
         .split_whitespace()
         .map(|word| if word.contains(['/', '\\']) { word.rsplit(|c| c == '/' || c == '\\').find(|part| !part.is_empty()).unwrap_or_default() } else { word })
@@ -1088,6 +1094,10 @@ mod tests {
     fn a_page_error_keeps_file_names_and_drops_folders() {
         assert_eq!(page_error_line("Could not load http://127.0.0.1:4199/assets/index-x.js"), "Could not load index-x.js");
         assert_eq!(page_error_line("Failed at C:\\Users\\someone\\AppData\\app\\boot.js:3:9 now"), "Failed at boot.js:3:9 now");
+        // A name with a space in it leaves no part behind, on any system.
+        assert_eq!(page_error_line("Failed at C:\\Users\\Ann Lee\\AppData\\app\\boot.js:3:9 now"), "Failed at boot.js:3:9 now");
+        assert_eq!(page_error_line("Failed at /home/ann lee/app/boot.js now"), "Failed at boot.js now");
+        assert_eq!(page_error_line("Failed (file:///C:/Users/Ann Lee/x/a.js) in assets/index-x.js"), "Failed (index-x.js");
         assert_eq!(page_error_line(&"x".repeat(500)).chars().count(), 200);
         assert_eq!(page_error_line("  \n"), "");
     }

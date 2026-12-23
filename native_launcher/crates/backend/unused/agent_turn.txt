@@ -105,8 +105,6 @@ agent/turn/questions.rs::wait | old: tools/panel/ask.rs asks on the windows' que
 agent/turn/questions.rs::wait_for_answers | old: mcp/gates.rs::before waits for the chat's open question before a write
 agent/turn/questions.rs::with_free_text | old: tools/panel/ask.rs asks on the windows' question broker (panel_rest/ui_rpc.rs), kept in ducky.db
 agent/turn/run.rs::Ask | old: Ducky's own turn runs its tools through the tool server (chat.rs::McpTools), whose approval cards are tools/panel/permission.rs's; no tool gives the turn an Ask gate
-agent/turn/toolsets.rs::NATIVE_READ_TOOLS | lost: part of mode_permission_answer
-agent/turn/toolsets.rs::mode_permission_answer | lost: a Claude Code chat in Ask or Plan mode no longer has its permission prompts answered from the mode (its reads allowed, a change refused with the reason); the prompt tool itself is refused as "not a verified read" by mcp/gates.rs::mode_block_reason (old: backend/bridge/shared_mcp.py and backend/server.py, each tools/call). mcp/gates.rs::mode_answer answers it now; it waits for its call in mcp/server.rs call_here, ahead of gates::before
 agent/turn/toolsets.rs::selection_context_text | old: toolsets::select_tools sends a fixed floor; other tools come through ducky_get_tools and the tool index
 agent/turn/toolsets.rs::tools_used_in_history | old: toolsets::select_tools sends a fixed floor; other tools come through ducky_get_tools and the tool index
 agent/turn/video.rs::AUTO_FRAMES_CAP | old: panel_misc/video.rs keeps its own AUTO_FRAMES_CAP for Settings → Videos

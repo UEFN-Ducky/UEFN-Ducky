@@ -836,8 +836,10 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
             let _ = tokio::task::spawn_blocking(move || versions.clear_starts(api::site::app_version())).await;
             // An update only swaps the app folder: the install's own files (the starter, the
             // uninstaller) follow the version that now runs, or they stay the old ones.
+            // On its own: it may copy programs and ask Windows about their signatures, and the
+            // heartbeat and `app.open` below never wait for it.
             if owns_service("DUCKY_INSTALL_REFRESH") {
-                let _ = tokio::task::spawn_blocking(api::update::versions::refresh_install).await;
+                drop(tokio::task::spawn_blocking(api::update::versions::refresh_install));
             }
             tokio::spawn(api::reports::boot::run_heartbeat(|| crate::agent::turn::state::RUNS.running().len()));
             if sends {
@@ -857,10 +859,10 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
     }
     // No plugin panel is open yet: rows a crash left would tell a plugin its panel is open.
     if owns_service("DUCKY_PRESENCE_RESET") {
-        let api = Arc::clone(&api);
+        let (api, began) = (Arc::clone(&api), store::now());
         tokio::spawn(async move {
             if let Ok(store) = api.repos.store().await {
-                let _ = plugins::panel_presence::forget_all(store).await;
+                let _ = plugins::panel_presence::forget_all(store, began).await;
             }
         });
     }
@@ -920,14 +922,18 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
     api::account::settle_at_start(Arc::clone(&api));
     api::maintenance::sweep_at_start(Arc::clone(&api));
     let served = axum::serve(listener, routes(api)).with_graceful_shutdown(stop).await;
+    // Stopped on purpose: the next start must not read this run as a crash. Said first: the
+    // launcher ends a backend that is still closing 5 s after its bye.
+    api::reports::boot::mark("closed", "");
     // Every sandbox program and forward ends, then the walls' drive letters are unmapped.
     // ponytail: 15 s for the programs to end; past that the letters go anyway.
-    if tokio::time::timeout(std::time::Duration::from_secs(15), sandbox::shutdown()).await.is_err() {
-        let _ = tokio::task::spawn_blocking(sandbox::shut_down).await;
-    }
-    // Stopped on purpose: the next start must not read this run as a crash.
-    api::reports::boot::mark("closed", "");
-    plugins::stop();
+    let programs = async {
+        if tokio::time::timeout(std::time::Duration::from_secs(15), sandbox::shutdown()).await.is_err() {
+            let _ = tokio::task::spawn_blocking(sandbox::shut_down).await;
+        }
+    };
+    // Beside them, for the same 5 s: team changes that still wait are sent, then the plugin hosts stop.
+    tokio::join!(programs, plugins::close());
     perf.abort();
     launcher.abort();
     if let Some(usage) = usage {
@@ -1360,6 +1366,21 @@ mod tests {
         // A normal stop: the programs end, then the letters are unmapped, even when the programs are slow.
         let exit = serve.find("sandbox::shutdown()").expect("the sandbox shuts down with the backend");
         assert!(listening < exit && exit < serve.find("spawn_blocking(sandbox::shut_down)").expect("the letters go anyway"));
+    }
+
+    /// The launcher ends a backend 5 s after its bye: a close that was still working then read as
+    /// a crash at the next start, and team changes that waited were never sent.
+    #[test]
+    fn a_close_is_written_down_first_and_sends_the_teams_changes() {
+        let source = include_str!("lib.rs");
+        let code = &source[..source.find("\nmod tests {").expect("the tests module")];
+        let serve = &code[code.find("pub async fn serve(").expect("serve")..];
+        let end = &serve[serve.find("axum::serve(listener").expect("serve listens")..];
+        let closed = end.find("boot::mark(\"closed\", \"\")").expect("the run is marked closed");
+        assert!(closed < end.find("sandbox::shutdown()").expect("the sandbox"), "before anything that can take long");
+        assert!(end.contains("tokio::join!(programs, plugins::close());") && !end.contains("plugins::stop()"));
+        // The install's refresh runs beside the start, never ahead of the heartbeat.
+        assert!(serve.contains("drop(tokio::task::spawn_blocking(api::update::versions::refresh_install));"));
     }
 
     /// Every route has a body cap, and it still fits the biggest real upload (a 200 MB

@@ -213,9 +213,14 @@ pub fn durable_entry(ducky_name: &str) -> Result<String, String> {
     Ok(format!("agent/{who}-session-notes"))
 }
 
+/// A ducky's notes entry takes no more once it holds this many: a model words the same rule
+/// anew at every shortening, and an entry that only grows is one nobody reads.
+const DURABLE_MAX: usize = 40;
+
 /// `_maybe_extract_durable`: the digest's lasting notes ([`durable_bullets`]) added to the
 /// ducky's [`durable_entry`] in `project_root`'s memory, each note once however often the
-/// chat is shortened. No ducky name, no project or no note: nothing. Answers how many it added.
+/// chat is shortened, up to [`DURABLE_MAX`]. No ducky name, no project or no note: nothing.
+/// Answers how many it added.
 pub async fn save_durable(store: &crate::store::Store, digest: &str, ducky_name: &str, project_root: &str) -> Result<usize, String> {
     use crate::skills::memory::{append_entry, read_entry};
     let who = ducky_name.trim();
@@ -228,7 +233,8 @@ pub async fn save_durable(store: &crate::store::Store, digest: &str, ducky_name:
     }
     let name = durable_entry(who)?;
     let kept = read_entry(store, &name, project_root).await?.map(|e| pystr(&e["content"])).unwrap_or_default();
-    let new: Vec<String> = notes.into_iter().filter(|note| !kept.lines().any(|line| line.trim() == note.as_str())).collect();
+    let room = DURABLE_MAX.saturating_sub(kept.lines().filter(|line| !line.trim().is_empty()).count());
+    let new: Vec<String> = notes.into_iter().filter(|note| !kept.lines().any(|line| line.trim() == note.as_str())).take(room).collect();
     if new.is_empty() {
         return Ok(0);
     }

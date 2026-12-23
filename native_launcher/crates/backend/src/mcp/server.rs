@@ -416,6 +416,11 @@ impl Session {
 
     /// A Rust table tool, gated as Python gates it; None = not one, so it passes through.
     async fn call_here(&self, api: &Api, name: &str, arguments: &Value) -> Option<Value> {
+        // Claude Code's permission question in Ask or Plan mode: the mode answers it, ahead of
+        // the gates, which refuse the prompt itself as no read.
+        if let Some(answer) = gates::mode_answer(api, name, arguments, &self.identity).await {
+            return Some(answer);
+        }
         // The future only starts once awaited, past the gates.
         let work = crate::tools::run(name, arguments, &self.identity)?;
         // `ducky_call_tool` judges the mode against the tool it runs (`dispatch`).

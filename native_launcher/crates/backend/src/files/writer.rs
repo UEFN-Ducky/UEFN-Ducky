@@ -881,6 +881,19 @@ impl Writer {
         if fs::create_dir_all(preferred).is_ok() { preferred.to_path_buf() } else { fallback }
     }
 
+    /// Ducky's own folder at the top of a person's drive, out of sight in Explorer.
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    pub(super) fn hide_scratch(dir: &Path) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
+            let name: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+            // SAFETY: a NUL-ended path; a folder that is not there answers false.
+            unsafe { SetFileAttributesW(name.as_ptr(), FILE_ATTRIBUTE_HIDDEN) };
+        }
+    }
+
     fn journal_and_notify(&self, record: &WriteRecord, result: &mut WriteResult) {
         let target = if record.abs_path.as_os_str().is_empty() { &record.project_root } else { &record.abs_path };
         if is_sandbox_path(target, "") {

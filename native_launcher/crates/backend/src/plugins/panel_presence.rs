@@ -58,13 +58,26 @@ pub async fn note_panel(store: &Store, window_id: &str, tab_id: &str, visible: b
     kv::set_doc(store, TABLE, key(&plugin_id), json!({"tabs": tabs, "closed": closed})).await.map_err(|e| e.to_string())
 }
 
-/// At app start: no panel is open yet (a crash may have left old rows).
-pub async fn forget_all(store: &Store) -> Result<usize, String> {
+/// At app start: no panel of the run before is open (a crash may have left its rows). What the
+/// window reported since `before`, this run's start, stays: it can come first. How many plugins
+/// had old rows.
+pub async fn forget_all(store: &Store, before: f64) -> Result<usize, String> {
     let rows = kv::list_docs(store, TABLE, PREFIX.to_string()).await.map_err(|e| e.to_string())?;
-    for key in rows.keys() {
-        kv::delete_doc(store, TABLE, key.clone()).await.map_err(|e| e.to_string())?;
+    let mut forgotten = 0;
+    for (key, doc) in rows {
+        let old = doc["tabs"].as_object().cloned().unwrap_or_default();
+        let tabs: Map<String, Value> = old.iter().filter(|(_, row)| as_f64(&row["at"]) >= before).map(|(slot, row)| (slot.clone(), row.clone())).collect();
+        let closed = Some(as_f64(&doc["closed"])).filter(|at| *at >= before).unwrap_or_default();
+        if tabs.is_empty() && closed == 0.0 {
+            kv::delete_doc(store, TABLE, key).await.map_err(|e| e.to_string())?;
+        } else if tabs.len() < old.len() || closed != as_f64(&doc["closed"]) {
+            kv::set_doc(store, TABLE, key, json!({"tabs": tabs, "closed": closed})).await.map_err(|e| e.to_string())?;
+        } else {
+            continue;
+        }
+        forgotten += 1;
     }
-    Ok(rows.len())
+    Ok(forgotten)
 }
 
 /// `{open, visible, since, closed, panels}`: `since` is when the last panel tab changed
@@ -132,7 +145,7 @@ pub async fn probe(store: &Store, data_dir: &Path, function: &str, body: &Value)
             let open = body["open"] != Value::Bool(false);
             note_panel(store, &text("window_id"), &text("tab_id"), body["visible"] == Value::Bool(true), open).await.map(|()| Value::Null)
         }
-        "forget_all" => forget_all(store).await.map(|n| json!(n)),
+        "forget_all" => forget_all(store, f64::INFINITY).await.map(|n| json!(n)),
         "panel_state" => Ok(panel_state(store, &text("plugin_id")).await),
         "plugin_local_dir" => plugin_local_dir(data_dir, &text("plugin_id"), &text("name")).map(|p| json!(p.to_string_lossy())),
         "erase_plugin_local" => {
@@ -157,6 +170,24 @@ mod tests {
         assert_eq!(parse_tab("plugin:Forge:main~2"), ("forge".into(), "main".into()));
         assert_eq!(parse_tab("plugin:forge"), (String::new(), String::new()));
         assert_eq!(tab_plugin("chat:abc:def"), "");
+    }
+
+    #[tokio::test]
+    async fn a_start_forgets_the_last_runs_panels_and_keeps_one_opened_in_this_run() {
+        let dir = std::env::temp_dir().join(format!("pp-forget-{}", crate::api::uuid4()));
+        let repos = crate::store::http::Repos::new(dir.clone());
+        let store = repos.store().await.unwrap();
+        let old = json!({"tabs": {"main|plugin:forge:main": {"panel": "main", "visible": true, "at": 100.0}}, "closed": 50.0});
+        kv::set_doc(store, TABLE, key("forge"), old.clone()).await.unwrap();
+        kv::set_doc(store, TABLE, key("vim"), old).await.unwrap();
+        // The window shows a panel of this run before the start got here.
+        note_panel(store, "main", "plugin:forge:tools", true, true).await.unwrap();
+        assert_eq!(forget_all(store, 200.0).await, Ok(2));
+        let forge = panel_state(store, "forge").await;
+        assert_eq!((forge["open"].clone(), forge["panels"].clone(), forge["closed"].clone()), (json!(true), json!(["tools"]), json!(0.0)));
+        assert_eq!(panel_state(store, "vim").await["open"], false);
+        assert_eq!(forget_all(store, 200.0).await, Ok(0), "nothing old is left");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

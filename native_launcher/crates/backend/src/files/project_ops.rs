@@ -42,13 +42,16 @@ type Answer = Result<Value, String>;
 
 /// `purge_undo_trash`, for every project: a trashed entry no token of this run restores
 /// can never come back (the tokens of an earlier run went with it), so it goes. The folder
-/// projects' trash is under `data_dir`, an island's beside its Content; `opened` are the
-/// projects Ducky has opened. An entry deleted in this run stays. How many went. Blocking.
+/// projects' trash is under `data_dir` or at the top of their own drive ([`drive_trashes`]),
+/// an island's beside its Content; `opened` are the projects Ducky has opened. An entry
+/// deleted in this run stays. How many went. Blocking.
 #[allow(clippy::disallowed_methods)]
 pub fn purge_stale_trash(data_dir: &Path, opened: &[String]) -> usize {
     let mut trashes = vec![data_dir.join("tmp").join("undo-trash")];
     let islands = opened.iter().map(|path| island_root(Path::new(path))).filter(|island| crate::api::project_paths::has_uefnproject(island));
     trashes.extend(islands.map(|island| island.join(TRASH_DIR_NAME)));
+    let on_drives = drive_trashes(data_dir, opened);
+    trashes.extend(on_drives.iter().cloned());
     let live: Vec<PathBuf> = TRASH.lock().unwrap_or_else(|e| e.into_inner()).values().map(|kept| kept.trash.clone()).collect();
     let mut removed = 0;
     // A trash holds one folder per delete (its token); the folder projects' has one level more.
@@ -77,7 +80,24 @@ pub fn purge_stale_trash(data_dir: &Path, opened: &[String]) -> usize {
         }
         Writer::remove_empty_scratch(trash);
     }
+    // The drive's own folder once no project of it (another person's either) is left in it.
+    for top in on_drives.iter().filter_map(|trash| trash.parent()) {
+        Writer::remove_empty_scratch(top);
+    }
     removed
+}
+
+/// The undo trash of each opened folder project that lies on another drive than app data:
+/// its own folder there only, for a drive can hold another person's too.
+fn drive_trashes(data_dir: &Path, opened: &[String]) -> Vec<PathBuf> {
+    let of = |path: &String| Some(drive_trash(Path::new(path), data_dir)?.join(crate::api::project_paths::project_slug(path)));
+    let mut found: Vec<PathBuf> = Vec::new();
+    for trash in opened.iter().filter_map(of) {
+        if !found.contains(&trash) {
+            found.push(trash);
+        }
+    }
+    found
 }
 
 fn clean(rel: &str) -> String {
@@ -488,7 +508,11 @@ impl<'a> Ops<'a> {
         let slug = crate::api::project_paths::project_slug(&self.root.to_string_lossy());
         let in_app = crate::app_data_dir().join("tmp").join("undo-trash").join(&slug);
         match drive_trash(&self.root, &in_app) {
-            Some(top) => Writer::scratch_dir_or(&top.join(&slug), in_app),
+            Some(top) => {
+                let made = Writer::scratch_dir_or(&top.join(&slug), in_app);
+                Writer::hide_scratch(&top);
+                made
+            }
             None => in_app,
         }
     }
@@ -796,6 +820,20 @@ mod tests {
         assert!(editor::wait_lore_tidy(&root, Duration::from_secs(5)));
         assert_eq!(lore.calls.load(Ordering::SeqCst), 2);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_start_empties_only_its_own_projects_trash_on_another_drive() {
+        let data = Path::new(r"C:\Users\me\AppData\Local\UEFN-Ducky");
+        let opened = [r"D:\Work\Repo", r"C:\Work\Here", r"D:\Work\Repo", r"E:\Other"].map(String::from);
+        let found = drive_trashes(data, &opened);
+        if cfg!(windows) {
+            let slug = |path: &str| crate::api::project_paths::project_slug(path);
+            let at = |drive: &str, path: &str| PathBuf::from(format!("{drive}:\\")).join(DRIVE_TRASH_DIR_NAME).join(slug(path));
+            assert_eq!(found, [at("D", r"D:\Work\Repo"), at("E", r"E:\Other")], "one folder per project, never the whole drive's");
+        } else {
+            assert!(found.is_empty());
+        }
     }
 
     #[test]
