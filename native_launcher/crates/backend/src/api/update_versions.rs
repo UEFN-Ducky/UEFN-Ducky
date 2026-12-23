@@ -286,9 +286,13 @@ const INSTALL_FILES: [(&str, bool, bool); 5] = [
 ];
 
 /// `install_health`'s folder in the app data folder: `install_health.json` (the install's
-/// programs as the last ready start saw them, and the problem already told), its log, and
-/// `good/Ducky-Launcher.exe` (the last root launcher that was a whole program).
+/// programs as the last ready start saw them, and the problem already told) and its log.
 const HEALTH_DIR: &str = "launcher";
+/// The old app's `good/Ducky-Launcher.exe` (the last whole root launcher): only its Python
+/// `repair_launcher` read it, at a `UEFN-Ducky.exe bridge` start, which the forwarder now
+/// sends to the Rust launcher; and the root `Ducky-Launcher.exe` is that forwarder, put back
+/// by the refresh. Removed when found.
+const OLD_GOOD_DIR: &str = "good";
 const HEALTH_STATE: &str = "install_health.json";
 const HEALTH_LOG: &str = "install_health.log";
 const HEALTH_LOG_MAX: u64 = 256 * 1024;
@@ -440,18 +444,8 @@ fn health_log(health: &Path, mut row: Value) {
     }
 }
 
-/// `install_health.keep_good_copy`: the root launcher, when it is a whole program and differs.
-fn keep_good_copy(install: &Path, health: &Path) -> bool {
-    let (src, good) = (install.join(LAUNCHER_EXE), health.join("good").join(LAUNCHER_EXE));
-    let Ok(data) = fs::read(&src) else { return false };
-    if !exe_ok(&src) || fs::read(&good).is_ok_and(|kept| kept == data) || fs::create_dir_all(health.join("good")).is_err() {
-        return false;
-    }
-    swap_in(&data, &good, &good.with_file_name(format!("{LAUNCHER_EXE}.old")), None).is_ok()
-}
-
-/// `install_health.after_ready` and `record("ready")`: log what the refresh replaced, keep
-/// the good launcher, record the root programs, and tell of a missing or broken starter (only
+/// `install_health.after_ready` and `record("ready")`: log what the refresh replaced, drop
+/// the old app's good-launcher folder, record the root programs, and tell of a missing or broken starter (only
 /// Setup can put it back) once per problem: the same damage at the next start says nothing,
 /// a healthy starter forgets it. Returns what was told.
 fn look_after(install: &Path, health: &Path, replaced: &[&str], notice: &mut dyn FnMut(&'static str)) -> Option<&'static str> {
@@ -462,7 +456,10 @@ fn look_after(install: &Path, health: &Path, replaced: &[&str], notice: &mut dyn
     if !replaced.is_empty() {
         health_log(health, json!({"event": "refreshed", "files": replaced}));
     }
-    keep_good_copy(install, health);
+    let good = health.join(OLD_GOOD_DIR);
+    if good.is_dir() {
+        let _ = fs::remove_dir_all(&good);
+    }
     let problem = starter_problem(install);
     let told = match &problem {
         Some(key) if *key != noticed => {
@@ -1014,8 +1011,22 @@ pub(crate) mod tests {
         assert_eq!((&state["root"], &state["by"], &state["noticed"]), (&json!(install.to_string_lossy()), &json!("ready"), &json!("")));
         assert_eq!(state["files"][APP_EXE]["ok"], true);
         assert!(state["files"]["UEFN-Ducky-Bridge.exe"].is_null());
-        assert_eq!(fs::read(health.join("good").join(LAUNCHER_EXE)).unwrap(), program(2), "the good launcher is kept");
+        assert!(!health.join(OLD_GOOD_DIR).exists(), "no good launcher is copied");
         assert!(!health.join(HEALTH_LOG).exists(), "nothing to log");
+        let _ = fs::remove_dir_all(versions.root.parent().unwrap());
+    }
+
+    #[test]
+    fn the_old_apps_good_launcher_folder_goes_and_nothing_is_copied_back() {
+        let (versions, install, health) = healthy_install("old-good");
+        let good = health.join(OLD_GOOD_DIR);
+        fs::create_dir_all(&good).unwrap();
+        fs::write(good.join(LAUNCHER_EXE), program(9)).unwrap();
+        assert_eq!(look(&install, &health), (None, vec![]));
+        assert!(!good.exists(), "removed at the refresh");
+        assert_eq!(look(&install, &health), (None, vec![]));
+        assert!(!good.exists(), "and never made again");
+        assert_eq!(fs::read(install.join(LAUNCHER_EXE)).unwrap(), program(2), "the install's launcher is left as it is");
         let _ = fs::remove_dir_all(versions.root.parent().unwrap());
     }
 
