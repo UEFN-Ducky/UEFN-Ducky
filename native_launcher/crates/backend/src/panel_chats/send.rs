@@ -394,6 +394,10 @@ async fn turns(api: Arc<Api>, conv_id: String, mut mode: String, first: Option<(
         mode = turn_mode;
         let started = now();
         failed = one_turn(&api, &conv_id, &mode, &text, extras, cancel.clone()).await;
+        if failed.is_empty() && !cancel.is_set() {
+            // Before the next turn adds its row: the note reads this turn's ask and reply.
+            crate::agent::teams::group_turn::after_member_turn(&api, &conv_id).await;
+        }
         if queue.is_empty() && !cancel.is_set() {
             let asked = !carried_on && asked_smaller_session(&api, &conv_id, started).await;
             queue = after_turn(&conv_id, &mode, asked, &mut carried_on);

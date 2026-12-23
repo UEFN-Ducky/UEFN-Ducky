@@ -89,15 +89,7 @@ agent/providers/wait.rs::format_wait_status | host providers/wait_status.py form
 agent/providers/wait.rs::ollama_prompt_eval_fraction | test only ollama_wait_status reads it, for the parity probe /__rs/providers/ollama
 agent/providers/wait.rs::ollama_wait_status | test only the parity probe /__rs/providers/ollama (providers/mod.rs probe) calls it; a turn shows the progress through PromptWait in agent/turn/run.rs
 agent/providers/wrapper.rs | host providers/__init__.py _UsageTrackingProvider.stream_turn (retry after 2, 5, 12 s, the account switch on quota, the usage row), which make_provider wraps every gateway in for sidecar.py _gateway_stream
-agent/teams/group_turn.rs::ANNOUNCED | lost after a Ducky-model member's own turn (a message, an assignment, the person asking it directly), the team's group chat no longer gets the note of who asked what and what it answered; coding-agent members still post it (coding_agents/runner.py), the old app also did it for Ducky members at turn end (frontend/ui_web/agent_turns/state.py announce_private_member_talk)
-agent/teams/group_turn.rs::ANNOUNCING | lost the member note in the group chat (see ANNOUNCED)
-agent/teams/group_turn.rs::FENCE_LINE | lost the member note in the group chat (see ANNOUNCED)
-agent/teams/group_turn.rs::SENDER_LINE | lost the member note in the group chat (see ANNOUNCED)
-agent/teams/group_turn.rs::announce_private_member_talk | lost the member note in the group chat (see ANNOUNCED); its one caller is the uncalled agent/cli/runner/checkpoint.rs
-agent/teams/group_turn.rs::is_group_turn_prompt | lost the member note in the group chat (see ANNOUNCED)
-agent/teams/group_turn.rs::message_plain_text | lost the member note in the group chat (see ANNOUNCED)
-agent/teams/group_turn.rs::take_late | lost a member's answer to a group message that came after the group stopped waiting is never posted to the group chat, for any member (group turns run here, so the Python host's _group_turns stays empty); the old app posted it (group_orchestrator.py _take_late_group_turn)
-agent/teams/group_turn.rs::turn_origin | lost the member note in the group chat (see ANNOUNCED)
+agent/teams/group_turn.rs::announce_private_member_talk | test the group-turn probe's announce op; a turn's end calls after_member_turn (its other caller, agent/cli/runner/checkpoint.rs, is itself uncalled)
 agent/teams/group_turn.rs::Fake | test the group-turn probe's stand-in members
 agent/teams/group_turn.rs::events_since | test the group-turn probe
 agent/teams/group_turn.rs::probe | test the group-turn probe

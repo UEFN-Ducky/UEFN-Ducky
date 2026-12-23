@@ -851,6 +851,23 @@ pub async fn broadcast_group_briefing(api: &Api, group_id: &str, summary: &str, 
 /// said, on its group chat and every group above it. A group turn posts itself, unless the
 /// group stopped waiting for it. True when a note was posted.
 pub async fn announce_private_member_talk(api: &Api, member_id: &str) -> bool {
+    announce(api, member_id, false).await
+}
+
+/// A chat's turn ended (`_push_agent_stopped`): a group member's note goes to its groups.
+/// A coding agent's host posts the note of its own private talk, so for one only an answer
+/// the group stopped waiting for is posted here. True when a note was posted.
+pub async fn after_member_turn(api: &Api, member_id: &str) -> bool {
+    let Some(member) = chat(api, member_id).await else { return false };
+    if field(&member, "parent_conv_id").is_empty() || truthy(&member["is_group"]) {
+        return false;
+    }
+    let agent = field(&member, "coding_agent").to_lowercase();
+    announce(api, member_id, !agent.is_empty() && agent != "ducky").await
+}
+
+/// `late_only`: post only a group answer that came after the group stopped waiting.
+async fn announce(api: &Api, member_id: &str, late_only: bool) -> bool {
     let _one = ANNOUNCING.lock().await;
     let mid = member_id.trim();
     let Some(member) = chat(api, mid).await.filter(|c| !mid.is_empty() && !truthy(&c["is_group"])) else { return false };
@@ -878,6 +895,8 @@ pub async fn announce_private_member_talk(api: &Api, member_id: &str) -> bool {
                         return false;
                     }
                     origin = "Answer to the group chat".into();
+                } else if late_only {
+                    return false;
                 } else {
                     (origin, asked) = turn_origin(&plain);
                 }
@@ -1050,6 +1069,70 @@ mod tests {
         let chat = [json!({"role": "user", "content": "hi"}), json!({"role": "assistant", "content": "yo", "author": {"name": "Coder"}}), json!({"role": "tool"})];
         assert_eq!(transcript_snippet(&chat), "User: hi\nCoder: yo");
         assert_eq!(truncate_brief(&"a\n".repeat(700)).chars().count(), 1200);
+    }
+
+    fn test_api(name: &str) -> (Arc<Api>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ducky-group-turn-{name}-{}", crate::api::uuid4()));
+        (Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new()), dir)
+    }
+
+    async fn saved(api: &Api, doc: Value, messages: Vec<Value>) {
+        let (who, repo) = (api.repos.who().await.unwrap(), api.repos.chats().await.unwrap());
+        let mut doc = doc.as_object().cloned().unwrap();
+        let stamp = crate::store::now();
+        for (key, value) in [("folder_id", json!("")), ("created", json!(stamp)), ("updated", json!(stamp))] {
+            doc.entry(key).or_insert(value);
+        }
+        let save = crate::store::chat_messages::Save { project_id: "p".into(), doc, messages: Some(messages), dirty_from: None, expect_rev: None, base_hashes: None, dirty_rows: Vec::new() };
+        repo.conv_save(who, save).await.unwrap();
+    }
+
+    /// The notes a group chat got from its members' own turns.
+    async fn notes(api: &Api, group_id: &str) -> Vec<String> {
+        messages(api, group_id).await.into_iter().filter(|m| m["role"] == "assistant" && truthy(&m["side_chat_announce"])).map(|m| pystr(&m["content"])).collect()
+    }
+
+    fn talk(asked: &str, answered: &str) -> Vec<Value> {
+        vec![json!({"role": "user", "content": asked, "ts": 1.0}), json!({"role": "assistant", "content": answered, "ts": 2.0})]
+    }
+
+    #[tokio::test]
+    async fn an_answer_after_the_group_stopped_waiting_is_posted_once() {
+        let (api, dir) = test_api("late");
+        let (group, member) = (format!("g-{}", crate::api::uuid4()), format!("m-{}", crate::api::uuid4()));
+        saved(&api, json!({"id": group, "title": "Team", "is_group": true}), Vec::new()).await;
+        let prompt = build_member_prompt(&Prompt { member_name: "Dev", message: "fix the door", from_name: "User", ..Prompt::default() });
+        saved(&api, json!({"id": member, "title": "Dev", "ducky_name": "Dev", "coding_agent": "claude_code", "parent_conv_id": group}), talk(&prompt, "Door fixed")).await;
+        assert!(!after_member_turn(&api, &member).await, "an answer the group waited for was posted live");
+        track(&member, &group, true);
+        assert!(after_member_turn(&api, &member).await);
+        assert!(!after_member_turn(&api, &member).await, "posted once");
+        let posted = notes(&api, &group).await;
+        assert_eq!(posted.len(), 1);
+        assert!(posted[0].starts_with("*Answer to the group chat*") && posted[0].contains("Door fixed"), "{posted:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_members_private_talk_leaves_one_note_and_a_chat_in_no_group_posts_nothing() {
+        let (api, dir) = test_api("private");
+        let id = |p: &str| format!("{p}-{}", crate::api::uuid4());
+        let (group, member, coder, loner, odd) = (id("g"), id("m"), id("c"), id("l"), id("o"));
+        saved(&api, json!({"id": group, "title": "Team", "is_group": true}), Vec::new()).await;
+        saved(&api, json!({"id": member, "title": "Painter", "ducky_name": "Painter", "coding_agent": "ducky", "parent_conv_id": group}), talk("paint the wall blue", "Painted it blue")).await;
+        // A coding agent's host posts its own private notes.
+        saved(&api, json!({"id": coder, "title": "Coder", "coding_agent": "codex", "parent_conv_id": group}), talk("add a door", "Added")).await;
+        saved(&api, json!({"id": loner, "title": "Alone", "coding_agent": "ducky"}), talk("hi", "hello")).await;
+        saved(&api, json!({"id": odd, "title": "Odd", "parent_conv_id": loner}), talk("hi", "hello")).await;
+        assert!(after_member_turn(&api, &member).await);
+        assert!(!after_member_turn(&api, &member).await, "the same talk is noted once");
+        assert!(!after_member_turn(&api, &coder).await);
+        assert!(!after_member_turn(&api, &loner).await && !after_member_turn(&api, &odd).await, "no group, no note");
+        let posted = notes(&api, &group).await;
+        assert_eq!(posted.len(), 1, "{posted:?}");
+        assert!(posted[0].starts_with("*The user asked me privately:* paint the wall blue") && posted[0].contains("Painted it blue"), "{posted:?}");
+        assert!(notes(&api, &loner).await.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
