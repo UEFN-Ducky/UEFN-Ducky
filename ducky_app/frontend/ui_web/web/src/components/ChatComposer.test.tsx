@@ -18,7 +18,7 @@ vi.mock("../voice/VoiceControls", () => ({ VoiceControls: () => null }));
 vi.mock("../voice/VoiceOverlay", () => ({ VoiceOverlay: () => null }));
 vi.mock("./ModelSelector", () => ({ ModelSelector: () => null }));
 
-import { ChatComposer, composerSend, noteQueuedSend, type ChatComposerProps, type ComposerSendContext } from "./ChatComposer";
+import { ChatComposer, composerSend, noteQueuedSend, refusedDraft, type ChatComposerProps, type ComposerSendContext } from "./ChatComposer";
 import { _resetChatReferenceStoreForTests } from "./chatReferenceStore";
 import { _resetAskUserForTests, runAskUser } from "../ask-user/runAskUser";
 import { ConfirmModalProvider } from "../contexts/ConfirmModalContext";
@@ -189,6 +189,14 @@ it("a queued send reply clears the box and shows its note for a few seconds; a r
   expect(noteQueuedSend(chat.id, reply.current)).toBe(false);
   expect(screen.queryByText(note)).toBeNull();
   vi.useRealTimers();
+});
+
+it("a refused send's text goes back in the box, above anything typed since", () => {
+  expect(refusedDraft("", "look at this")).toBe("look at this");
+  expect(refusedDraft("  ", "look at this")).toBe("look at this");
+  expect(refusedDraft("look at this", "look at this")).toBe("look at this");
+  expect(refusedDraft("and this too", "look at this")).toBe("look at this\n\nand this too");
+  expect(refusedDraft("and this too", ""), "a send of only pictures keeps what was typed").toBe("and this too");
 });
 
 it("Send with no open question steers the running turn as before", () => {

@@ -960,6 +960,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_picture_for_a_model_the_gateways_do_not_list_goes_out() {
+        let (api, conv, dir) = chat_on("brand-new", "ducky", json!({})).await;
+        let (_, doc) = load(&api, &conv, false).await.unwrap().unwrap();
+        let picture = json!([{"kind": "image", "name": "shot.png", "data_base64": PICTURE}]);
+        assert_eq!(refused_attachments(&api, &doc, "", picture.as_array().unwrap()).await.unwrap(), None);
+        // The same picture to a listed model that can't see is still refused.
+        assert!(refused_attachments(&api, &doc, "blind", picture.as_array().unwrap()).await.unwrap().is_some_and(|why| why.contains("does not support images")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn an_agent_started_member_turn_holds_its_slot_until_its_run_ends() {
         use crate::api::health::admission;
         let dir = std::env::temp_dir().join(format!("ducky-send-slot-{}", uuid4()));

@@ -78,13 +78,13 @@ import { noteUserTurn } from "../voice/spokenReplyGate";
 import { useLedgerOpen } from "./ChatChangesDrawer";
 import { setStreamText } from "../stores/streamText";
 import { GroupMemberStrip } from "./GroupMemberStrip";
-import type { GroupMemberDto } from "../types/panel";
+import type { GroupMemberDto, SendReply } from "../types/panel";
 import {
   CHAT_ATTACH_DROP_ATTR,
   CHAT_ATTACH_TARGET,
   dragHasOsFiles,
 } from "../utils/osFileDrag";
-import { ChatComposer, composerSend, useSlashCommands } from "./ChatComposer";
+import { ChatComposer, composerSend, refusedDraft, useSlashCommands } from "./ChatComposer";
 import { ChatRows, useChatRowModel } from "./ChatRows";
 import {
   ChatPlanCard,
@@ -117,6 +117,29 @@ export function useOncePerSecond(fn: () => unknown, ms = 1000): () => void {
  *  While a turn runs with the context panel closed, the meter refreshes this often; the
  *  turn's end refreshes it at once. */
 const RUN_METER_MS = 30_000;
+
+/** How long a refused send waits for the backend's `error` event before putting it back:
+ *  the event and the reply travel apart, and the reload must come after the event's row. */
+const REFUSAL_EVENT_MS = 2_000;
+
+/** Settles once this chat's next `error` event has reached the chat's rows, or after `ms`.
+ *  Watched from before the send, since the event can arrive ahead of the reply. */
+export function nextChatError(chatId: string, ms: number): { told: Promise<void>; done: () => void } {
+  let done = () => {};
+  const told = new Promise<void>((resolve) => {
+    // The rows' own listener came first, so the event is in them when this one hears it.
+    const stop = subscribeAgentEvents((event) => {
+      if (event.type === "error" && event.conv_id === chatId) done();
+    });
+    const timer = window.setTimeout(() => done(), ms);
+    done = () => {
+      window.clearTimeout(timer);
+      stop();
+      resolve();
+    };
+  });
+  return { told, done };
+}
 
 const NO_LINKED: LinkedAgent[] = [];
 
@@ -318,6 +341,7 @@ function ChatPaneView({
     restoreAttachments,
     replaceAttachments,
     toApiAttachments,
+    setError: setAttachmentError,
   } = useComposerAttachments(initialComposer?.attachments ?? [], {
     convId: chat.id, model: selectedModel, modelLabel: selectedModelDisplayName, codingAgent,
   });
@@ -726,8 +750,17 @@ function ChatPaneView({
 
   const hasText = !!inputText.trim();
   const hasContent = hasText || attachments.length > 0;
+  // A model the gateways' list doesn't know may well see: its pictures go, and its API says
+  // so if it can't. Only a listed model that can't see holds them back.
+  const modelUnlisted = useMemo(() => {
+    const id = selectedModel.trim();
+    if (!catalogReady || !id) return false;
+    return !(getCachedModels() ?? []).some((m) =>
+      m.id === id || `${m.providerKey}:${m.id}` === id || Boolean(m.aliases?.includes(id)));
+  }, [catalogReady, modelsCount, selectedModel]);
   // Group hubs have no model of their own — the answering member decides vision.
-  const visionBlocked = !chat.isGroup && (hasImages || attachments.some((a) => a.kind === "video")) && !modelSupportsVision && !externalAgent;
+  const visionBlocked = !chat.isGroup && (hasImages || attachments.some((a) => a.kind === "video"))
+    && !modelSupportsVision && !modelUnlisted && !externalAgent;
   const canCompose =
     (chat.isGroup
       ? groupMembers.length > 0 && (groupUsesExternalOnly || (hasApiKey && !noModelsAvailable))
@@ -786,6 +819,27 @@ function ChatPaneView({
     });
   }), [chat.id, onAtBottomChange]);
 
+  // The send already left the box, so a refusal reads the box as it is now.
+  const inputTextRef = useRef(inputText);
+  inputTextRef.current = inputText;
+  // A refused send kept nothing, and the backend said why in an `error` event. Once that event
+  // is in, a reload swaps the unsaved bubble (and that error row) for the saved rows; the text
+  // and files go back in the box and the reason shows under it, once.
+  const putBackRefused = useCallback(
+    async (why: string, text: string, atts: MessageAttachmentDto[], told: Promise<void>) => {
+      await told;
+      stopOptimistic();
+      await reloadMessages();
+      const next = refusedDraft(inputTextRef.current, text);
+      setInputText(next);
+      setCaret(next.length);
+      if (atts.length) restoreAttachments(atts);
+      setAttachmentError(why);
+      textareaRef.current?.focus();
+    },
+    [stopOptimistic, reloadMessages, restoreAttachments, setAttachmentError],
+  );
+
   const dispatchSend = useCallback(
     (
       text: string,
@@ -809,17 +863,24 @@ function ChatPaneView({
           /* ignore */
         }
         const args = [chat.id, text, mode, model, contextFilePath, apiAttachments, agent] as const;
-        let res: { run_id?: string } | undefined;
+        const watch = nextChatError(chat.id, REFUSAL_EVENT_MS);
+        let res: SendReply | undefined;
         const http = apiAttachments.some((a) => a.kind === "image") && canCallOverHttp()
           ? await sendWithPicturesOverHttp([...args])
           : null;
-        if (http?.ok) res = http.result as { run_id?: string } | undefined;
+        if (http?.ok) res = http.result as SendReply | undefined;
         else if (!http?.timedOut) res = await api.send_message(...args);
         if (res?.run_id) {
+          watch.done();
           setActiveRunId(res.run_id);
         } else {
           releasePromptDrainLock(chat.id);
-          stopOptimistic();
+          if (res?.refused) {
+            void putBackRefused(res.refused, text, apiAttachments, watch.told);
+          } else {
+            watch.done();
+            stopOptimistic();
+          }
         }
       })();
     },
@@ -830,6 +891,7 @@ function ChatPaneView({
       contextFilePath,
       setActiveRunId,
       stopOptimistic,
+      putBackRefused,
     ],
   );
 
@@ -1002,6 +1064,7 @@ function ChatPaneView({
         rewindAndAppendUser(trimmed, atts.length ? atts : undefined);
         listRef.current?.scrollToLatest();
         onAtBottomChange(true);
+        const watch = nextChatError(chat.id, REFUSAL_EVENT_MS);
         const res = await api.resend_last_user_message(
           chat.id,
           trimmed,
@@ -1012,8 +1075,12 @@ function ChatPaneView({
           codingAgent,
         );
         if (res?.run_id) {
+          watch.done();
           setActiveRunId(res.run_id);
+        } else if (res?.refused) {
+          void putBackRefused(res.refused, trimmed, atts, watch.told);
         } else {
+          watch.done();
           stopOptimistic();
         }
       })();
@@ -1028,6 +1095,7 @@ function ChatPaneView({
       contextFilePath,
       setActiveRunId,
       stopOptimistic,
+      putBackRefused,
     ],
   );
 

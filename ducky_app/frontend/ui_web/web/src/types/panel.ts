@@ -1064,6 +1064,16 @@ export interface VideoFrameDto {
   media_url?: string;
 }
 
+/** `send_message` / `resend_last_user_message`'s answer. An empty `run_id`: nothing started.
+ *  `refused`: why the files or pictures can't go to this model; nothing of the send was kept. */
+export interface SendReply {
+  run_id: string;
+  refused?: string;
+  held_for_model?: string;
+  queued?: boolean;
+  note?: string;
+}
+
 export interface MessageAttachmentDto {
   /** Persisted image reference; resolved with account/path checks on resend. */
   stored_conv_id?: string;
@@ -4783,7 +4793,7 @@ export interface PanelApi {
     file_path?: string,
     attachments?: MessageAttachmentDto[],
     coding_agent?: string,
-  ): Promise<{ run_id: string }>;
+  ): Promise<SendReply>;
   continue_interrupted(
     conv_id: string,
     mode: AgentMode,
@@ -4799,7 +4809,7 @@ export interface PanelApi {
     file_path?: string,
     attachments?: MessageAttachmentDto[],
     coding_agent?: string,
-  ): Promise<{ run_id: string }>;
+  ): Promise<SendReply>;
   /** Restart from here: erase this user message (UI row id) and everything after it. */
   rewind_to_message?(conv_id: string, row_id: number, text: string): Promise<{ ok: boolean; kept?: number; error?: string }>;
   get_context_usage(

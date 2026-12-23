@@ -204,19 +204,17 @@ pub fn send_limits(models: &Models, settings: &Map<String, Value>, provider: &st
 
 /// `prepare_outgoing_user_message`'s refusals, before anything is saved or sent: more
 /// pictures than one message may carry, files too big for a model that can't read them in
-/// parts, pictures for a model that can't see them. `count_tokens` counts a file's text for
-/// the model; it runs only when a file could be too big.
+/// parts, pictures for a listed model that can't see them. A model the gateways' list doesn't
+/// know may well see: its pictures go, and an API that can't take them says so itself.
+/// `count_tokens` counts a file's text for the model; it runs only when a file could be too big.
 pub fn refuse_send(raw: &[Value], limits: &SendLimits, policy: &IgnorePolicy, count_tokens: &dyn Fn(&str) -> i64) -> Result<(), String> {
     let parsed = parse_all(raw, true, limits.max_images, policy)?;
     if !limits.in_parts {
         let total: i64 = parsed.iter().filter(|a| a["kind"] == "file" && truthy(&a["text"])).map(|a| count_tokens(&s(&a["text"]))).sum();
         fits(&parsed, total, &limits.model, limits.context_tokens, limits.in_parts)?;
     }
-    if limits.external || media_attachments(&parsed).is_empty() {
+    if limits.external || !limits.listed || media_attachments(&parsed).is_empty() {
         return Ok(());
-    }
-    if !limits.listed {
-        return Err("Model capabilities unknown — reload models in settings.".into());
     }
     if !limits.vision {
         return Err(format!("Model {} does not support images — pick a vision model or remove images.", py_repr(&limits.model)));
@@ -341,7 +339,10 @@ mod tests {
         limits.max_images = 1;
         assert_eq!(refuse_send(&[picture.clone(), picture.clone()], &limits, &open(), &words).unwrap_err(), "At most 1 images per message");
         let unknown = send_limits(&listed(), &Map::new(), "openai", "gone", "ducky");
-        assert!(refuse_send(&[picture], &unknown, &open(), &words).unwrap_err().starts_with("Model capabilities unknown"));
+        assert!(!unknown.listed && !unknown.vision);
+        assert!(refuse_send(std::slice::from_ref(&picture), &unknown, &open(), &words).is_ok(), "a model the list doesn't know tries");
+        let blind = send_limits(&listed(), &Map::new(), "openai", "blind", "ducky");
+        assert!(refuse_send(&[picture], &blind, &open(), &words).unwrap_err().starts_with("Model 'blind' does not support images"), "a listed blind model is still refused");
         let file = json!({"kind": "file", "name": "big.js", "text": "x"});
         let small = send_limits(&listed(), &Map::new(), "openai", "small", "ducky");
         assert!(refuse_send(std::slice::from_ref(&file), &small, &open(), &words).unwrap_err().starts_with("big.js is about 5,000 tokens. small holds 1,000 tokens"));

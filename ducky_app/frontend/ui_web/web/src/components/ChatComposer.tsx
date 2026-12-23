@@ -209,6 +209,17 @@ export function noteQueuedSend(chatId: string, reply: unknown): boolean {
   return true;
 }
 
+/**
+ * The box after a send was refused: the refused text is back, and what the person typed
+ * meanwhile stays under it, never overwritten.
+ */
+export function refusedDraft(current: string, refused: string): string {
+  const typed = current.trim();
+  if (!typed || typed === refused.trim()) return refused;
+  if (!refused.trim()) return current;
+  return `${refused}\n\n${current}`;
+}
+
 /** Everything the send path reads; built fresh by the pane each render. */
 export interface ComposerSendContext {
   chatId: string;
