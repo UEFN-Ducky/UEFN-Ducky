@@ -119,6 +119,60 @@ def test_a_cancelled_build_is_dispatched_again_on_the_same_commit() -> None:
     assert gb.to_dispatch(state, "a") == ["linux", "windows"]  # macOS passed and is kept
 
 
+def start_after(monkeypatch, tmp_path, jobs: list[dict]) -> list[str]:
+    """What release-start asks GitHub for when macOS's last run, on commit `old`, ended with
+    these jobs and main is at `new`."""
+    import json
+
+    did: list[str] = []
+    status = ["in_progress"]
+
+    def github(*args: str) -> str:
+        if args[0] == "api":
+            if "/check-runs/7/" in args[1]:
+                return "The job was not acquired by Runner of type hosted even after multiple attempts\n"
+            return "new\n" if args[1].endswith("/commits/main") else ""
+        if args[:2] == ("run", "view"):
+            return json.dumps({"status": status[0], "jobs": jobs})
+        if args[:2] == ("run", "list"):
+            ids = [9, 10] if "dispatch" in did else [9]
+            return json.dumps([{"databaseId": i, "displayTitle": gb.run_title("1.2.552", "macos")} for i in ids])
+        did.append("dispatch" if args[0] == "workflow" else " ".join(args[1:]))
+        return ""
+
+    def cancel(*_args, **_kwargs) -> None:
+        did.append("cancel")
+        status[0] = "completed"
+
+    monkeypatch.setattr(gb, "gh", github)
+    monkeypatch.setattr(gb.subprocess, "run", cancel)
+    monkeypatch.setattr(gb.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(gb, "migration_warning", lambda *_a: "")
+    monkeypatch.setattr(gb, "notes_inputs", lambda _v: [])
+    monkeypatch.setattr(gb, "RELEASE_RUN", tmp_path / "release-github-run")
+    gb.release_run_file("macos").write_text("9 old 1.2.552\n", encoding="utf-8")
+    gb.release_start("1.2.552", "macos")
+    return did
+
+
+def test_a_job_github_had_no_machine_for_runs_again_alone(monkeypatch, tmp_path) -> None:
+    """Dec 22 2026: one Mac row waited 2 h 45 min for a machine GitHub never had. Main had moved
+    meanwhile (another system's version commit), so all of macOS started over."""
+    starved = {**job("walls · native-arm64", conclusion="cancelled"), "databaseId": 7, "steps": []}
+    passed = {**job("walls · vm-x64"), "databaseId": 1, "steps": [{}]}
+    running = {**job("walls · lib-arm64", "in_progress", ""), "databaseId": 2, "steps": [{}]}
+    summary = {**job("walls · summary", conclusion="failure"), "databaseId": 3, "steps": [{}]}
+    broken = {**job("macos build (arm64)", conclusion="failure"), "databaseId": 4, "steps": [{}]}
+    by_hand = {**job("walls · native-x64", conclusion="cancelled"), "databaseId": 5, "steps": []}
+
+    assert start_after(monkeypatch, tmp_path, [passed, running, starved]) == ["cancel", "rerun 9 --failed"]
+    assert start_after(monkeypatch, tmp_path, [passed, starved, summary]) == ["cancel", "rerun 9 --failed"]
+    # A real failure beside it, or a job someone cancelled: main's new commit gets a new run.
+    assert start_after(monkeypatch, tmp_path, [passed, starved, broken]) == ["cancel", "dispatch"]
+    assert start_after(monkeypatch, tmp_path, [passed, by_hand]) == ["cancel", "dispatch"]
+    assert "nothing to fix" in gb.job_failure_lines(starved)
+
+
 def test_release_start_names_a_ducky_db_upgrade(monkeypatch) -> None:
     """A new ducky.db step is one-way for every PC that runs it: release-start says so (Dec 2026:
     1.2.544's schema 29 left PCs rolled back to 1.2.542 unable to open their projects)."""

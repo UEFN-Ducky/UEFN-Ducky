@@ -153,6 +153,9 @@ def failure_lines(run: str, platform: str) -> str:
 
 
 def job_failure_lines(job: dict) -> str:
+    if no_machine(job):
+        return (f"--- {job['name']} ({job['conclusion']}) ---\nGitHub had no free machine for this job and it never ran: "
+                "nothing to fix, release-start runs it again on the same commit")
     # The job's own log: `gh run view --log-failed` gives nothing until every other job of the
     # run has ended, and the fix starts while they still build.
     log = subprocess.run(["gh", "api", f"repos/{{owner}}/{{repo}}/actions/jobs/{job['databaseId']}/logs"], cwd=ROOT,
@@ -253,6 +256,22 @@ AFTER_PUBLISH = ("Homebrew tap bump", "AUR + Flathub bumps")
 _FAILED = ("failure", "timed_out", "cancelled", "startup_failure")
 
 
+def no_machine(job: dict) -> bool:
+    """GitHub gave up finding a machine for this job (it marks the job cancelled, hours later):
+    no step ran, so no commit can fix it."""
+    if job.get("steps") or job.get("conclusion") not in _FAILED or not job.get("databaseId"):
+        return False
+    notes = gh("api", f"repos/{{owner}}/{{repo}}/check-runs/{job['databaseId']}/annotations", "--jq", ".[].message")
+    return "not acquired by Runner" in notes
+
+
+def only_lacked_machines(jobs: list[dict]) -> bool:
+    """Every failed job is one GitHub had no machine for. A summary job only repeats its rows."""
+    bad = [j for j in jobs if j.get("conclusion") in _FAILED and j["name"] not in AFTER_PUBLISH
+           and not j["name"].endswith("summary")]
+    return bool(bad) and all(no_machine(j) for j in bad)
+
+
 def release_result(jobs: list[dict], run_ended: bool = False) -> tuple[str, list[str]]:
     """('ok', []) once the publish job passed, ('failed', the jobs that failed) as soon as one
     did (the fix starts while the rest still build), else ('running', [])."""
@@ -342,8 +361,9 @@ def notes_inputs(version: str) -> list[str]:
 def release_start(version: str, platform: str = "") -> None:
     """One release run per commit of main and platform: a run still going or passed is kept, one
     that failed on this same commit runs only its failed jobs again, and a new commit (the fix)
-    gets a new run after the old one is cancelled (both share one concurrency group). Another
-    platform's run is never looked at."""
+    gets a new run after the old one is cancelled (both share one concurrency group). Jobs GitHub
+    had no machine for need no fix: they run again on the run's own commit, wherever main is by
+    now. Another platform's run is never looked at."""
     record = release_run_file(platform)
     main_sha = gh("api", "repos/{owner}/{repo}/commits/main", "--jq", ".sha").strip()
     warning = migration_warning(version, main_sha)
@@ -356,15 +376,18 @@ def release_start(version: str, platform: str = "") -> None:
         if sha == main_sha and result != "failed":
             print(f"release {version}: keeping run {run} ({result})")
             return
+        # Asked before the cancel below, which marks the rows still running as cancelled too.
+        starved = result == "failed" and only_lacked_machines(view["jobs"])
         if view["status"] != "completed":
             subprocess.run(["gh", "run", "cancel", run], cwd=ROOT, capture_output=True, text=True, encoding="utf-8")
             for _ in range(60):  # a rerun and a new run both wait for the cancel to land
                 if json.loads(gh("run", "view", run, "--json", "status"))["status"] == "completed":
                     break
                 time.sleep(5)
-        if sha == main_sha:
+        if sha == main_sha or starved:
             gh("run", "rerun", run, "--failed")
-            print(f"release {version}: no fix on main since run {run} failed, running its failed jobs again")
+            why = "GitHub had no machine for a job of" if starved else "no fix on main since"
+            print(f"release {version}: {why} run {run}, running its failed jobs again on {sha[:9]}")
             return
     before = run_ids()
     gh("workflow", "run", "store-publish.yml", "--ref", "main", "-f", "mode=release",
