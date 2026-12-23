@@ -18,143 +18,143 @@
 #   later  kept on purpose (say for what)
 #   ?      nobody has looked yet; the check fails while one is left
 
-plugins/host_cache.rs::probe | ?
-plugins/host_cache.rs::run_probe | ?
-plugins/host_llm.rs::probe | ?
-plugins/host_llm.rs::strip_id | ?
-plugins/ledger.rs::Answer | ?
-plugins/ledger.rs::CAPABILITIES | ?
-plugins/ledger.rs::KINDS | ?
-plugins/ledger.rs::LOCK_MODES | ?
-plugins/ledger.rs::OPS | ?
-plugins/ledger.rs::TEAMMATE | ?
-plugins/ledger.rs::failed | ?
-plugins/ledger.rs::person | ?
-plugins/ledger.rs::reason | ?
-plugins/ledger.rs::unit_of | ?
-plugins/ledger.rs::user_id | ?
-plugins/mod.rs::routes | ?
-plugins/model_gate.rs::LOCK | ?
-plugins/model_gate.rs::model_allowed | ?
-plugins/model_gate.rs::probe | ?
-plugins/model_gate.rs::same_model | ?
-plugins/model_gate.rs::set_allowed_models | ?
-plugins/panel_methods.rs::TABLE | ?
-plugins/panel_presence.rs::erase_plugin_local | ?
-plugins/panel_presence.rs::forget_all | ?
-plugins/panel_presence.rs::local_name | ?
-plugins/panel_presence.rs::panel_state | ?
-plugins/panel_presence.rs::plugin_local_dir | ?
-plugins/panel_presence.rs::probe | ?
-plugins/panel_presence.rs::tab_plugin | ?
-plugins/platform.rs::ANY | ?
-plugins/platform.rs::FILE_FIELDS | ?
-plugins/platform.rs::NO_PLATFORM_BUILD | ?
-plugins/platform.rs::arch_of | ?
-plugins/platform.rs::artifact_file_name | ?
-plugins/platform.rs::artifact_for_build | ?
-plugins/platform.rs::ask_for_this_platform | ?
-plugins/platform.rs::download_problem | ?
-plugins/platform.rs::file_fields | ?
-plugins/platform.rs::legacy_view | ?
-plugins/platform.rs::module_abi | ?
-plugins/platform.rs::module_suffix | ?
-plugins/platform.rs::pick_artifact | ?
-plugins/platform.rs::platform_label | ?
-plugins/platform.rs::platform_problem | ?
-plugins/platform.rs::probe | ?
-plugins/platform.rs::put_artifact | ?
-plugins/platform.rs::python_abi | ?
-plugins/platform.rs::record_artifacts | ?
-plugins/platform.rs::refuse_other_build | ?
-plugins/platform.rs::wanted | ?
-plugins/scopes.rs::ASSET_MAX_BYTES | ?
-plugins/scopes.rs::DOC_MAX_BYTES | ?
-plugins/scopes.rs::account_id_for | ?
-plugins/scopes.rs::asset_file | ?
-plugins/scopes.rs::encode_doc | ?
-plugins/scopes.rs::personal_scope | ?
-plugins/scopes.rs::plugin_dir | ?
-plugins/scopes.rs::probe | ?
-plugins/scopes.rs::scopes_root | ?
-plugins/scopes.rs::valid_asset_path | ?
-plugins/scopes.rs::valid_doc_key | ?
-plugins/sidecar.rs::PROTOCOL | ?
-plugins/sidecar.rs::python_host | ?
-plugins/sidecar.rs::seed_tools | ?
-plugins/spaces.rs::STATE_CLOSED | ?
-plugins/spaces.rs::account_change_plugins | ?
-plugins/spaces.rs::probe | ?
-plugins/spaces.rs::purge_space | ?
-plugins/spaces.rs::shared_scope | ?
-plugins/spaces.rs::sharing_allowed | ?
-plugins/store.rs::INSTALLS | ?
-plugins/store.rs::Install | ?
-plugins/store.rs::MAX_PLUGIN_UNCOMPRESSED_BYTES | ?
-plugins/store.rs::MAX_PLUGIN_ZIP_BYTES | ?
-plugins/store.rs::STAGING | ?
-plugins/store.rs::Stop | ?
-plugins/store.rs::fail | ?
-plugins/store.rs::install_stopped_halfway | ?
-plugins/store.rs::install_zip | ?
-plugins/store.rs::new_staging | ?
-plugins/store.rs::parse_manifest | ?
-plugins/store.rs::parts | ?
-plugins/store.rs::read_members | ?
-plugins/store.rs::remove_files | ?
-plugins/store.rs::sweep_staging | ?
-plugins/team.rs::DEVICE_KEY | ?
-plugins/team.rs::device_id | ?
-plugins/team.rs::probe | ?
-plugins/team.rs::synced_event | ?
-team_sync/folders.rs::AFTER_PULL | ?
-team_sync/folders.rs::APP_DIR | ?
-team_sync/folders.rs::CORE_DIRS | ?
-team_sync/folders.rs::FIELDS | ?
-team_sync/folders.rs::Folder | ?
-team_sync/folders.rs::ID_RE | ?
-team_sync/folders.rs::LOCKS | ?
-team_sync/folders.rs::MAX_FOLDERS | ?
-team_sync/folders.rs::MAX_GLOBS | ?
-team_sync/folders.rs::MAX_ROOT | ?
-team_sync/folders.rs::ON_LOCKED | ?
-team_sync/folders.rs::PULLING | ?
-team_sync/folders.rs::TEST_RUNNING | ?
-team_sync/folders.rs::TOKENS | ?
-team_sync/folders.rs::UNITS | ?
-team_sync/folders.rs::bad_char | ?
-team_sync/folders.rs::casefold | ?
-team_sync/folders.rs::check | ?
-team_sync/folders.rs::choice_error | ?
-team_sync/folders.rs::declaration_errors | ?
-team_sync/folders.rs::declarations | ?
-team_sync/folders.rs::entry | ?
-team_sync/folders.rs::glob_errors | ?
-team_sync/folders.rs::id_ok | ?
-team_sync/folders.rs::key | ?
-team_sync/folders.rs::norm_name | ?
-team_sync/folders.rs::overlap | ?
-team_sync/folders.rs::probe | ?
-team_sync/folders.rs::project | ?
-team_sync/folders.rs::project_id_for | ?
-team_sync/folders.rs::project_id_from | ?
-team_sync/folders.rs::quote | ?
-team_sync/folders.rs::remove_tree | ?
-team_sync/folders.rs::root_errors | ?
-team_sync/folders.rs::strings | ?
-team_sync/folders.rs::to_json | ?
-team_sync/folders.rs::unlink | ?
-team_sync/mod.rs::routes | ?
-team_sync/scheduler.rs::IDLE_EVERY_S | ?
-team_sync/scheduler.rs::NEEDS_ACCOUNT | ?
-team_sync/scheduler.rs::NO_PROVIDER_ERROR | ?
-team_sync/scheduler.rs::SLOW_STATES | ?
-team_sync/scheduler.rs::WANTED | ?
-team_sync/scheduler.rs::flush | ?
-team_sync/scheduler.rs::no_engine | ?
-team_sync/scheduler.rs::probe | ?
-team_sync/scheduler.rs::run_round | ?
-team_sync/scheduler.rs::space_active | ?
-team_sync/scheduler.rs::start | ?
-team_sync/scheduler.rs::wake | ?
-team_sync/scheduler.rs::wanted | ?
+plugins/host_cache.rs::probe | test: parity probe, mounted by lib.rs with_test_probes (feature parity-tests)
+plugins/host_cache.rs::run_probe | test: only probe calls it
+plugins/host_llm.rs::probe | test: parity probe
+plugins/host_llm.rs::strip_id | test: only probe calls it
+plugins/ledger.rs::Answer | host: uefn_plugins/ledger.py (answer kinds of the provider's LedgerBackend, which runs in the host)
+plugins/ledger.rs::CAPABILITIES | host: uefn_plugins/ledger.py CAPABILITIES, read by ledger_conformance.py
+plugins/ledger.rs::KINDS | host: uefn_plugins/ledger.py KINDS
+plugins/ledger.rs::LOCK_MODES | host: uefn_plugins/ledger.py LOCK_MODES
+plugins/ledger.rs::OPS | host: uefn_plugins/ledger.py OPS
+plugins/ledger.rs::TEAMMATE | host: uefn_plugins/ledger.py TEAMMATE, person's default
+plugins/ledger.rs::failed | host: uefn_plugins/ledger.py failed, used by the provider's ledger code in the host
+plugins/ledger.rs::person | host: uefn_plugins/ledger.py person, called by spaces.py and scopes.py (lock owner names); in Rust only team.rs probe reaches it
+plugins/ledger.rs::reason | host: uefn_plugins/ledger.py reason_of, used by the provider's ledger code in the host
+plugins/ledger.rs::unit_of | host: uefn_plugins/ledger.py unit_of
+plugins/ledger.rs::user_id | host: uefn_plugins/ledger.py person's user id pattern
+plugins/mod.rs::routes | test: parity routes, mounted by lib.rs with_test_probes
+plugins/model_gate.rs::LOCK | host: plugin_host/model_gate.py (its file lock)
+plugins/model_gate.rs::model_allowed | host: plugin_host/model_gate.py model_allowed, called by its block_reason on each sensitive tool call
+plugins/model_gate.rs::probe | test: parity probe
+plugins/model_gate.rs::same_model | host: plugin_host/model_gate.py, called by model_allowed
+plugins/model_gate.rs::set_allowed_models | host: plugin_host/model_gate.py set_allowed_models, called by plugin_host/panel_methods.py (set_uefn_plugin_allowed_models, forwarded by plugins/panel_methods.rs)
+plugins/panel_methods.rs::TABLE | test: read only by plugins/mod.rs routes and this file's tests; the app uses methods()
+plugins/panel_presence.rs::erase_plugin_local | host: plugin_host/panel_presence.py erase_plugin_local, called by uefn_plugins/store.py _uninstall_uefn_plugin when a removal erases data
+plugins/panel_presence.rs::forget_all | lost: open plugin panels are no longer forgotten at start, so after a restart or crash a plugin still reads as open and on screen (panel_state, agents' panel notes) until its tab is shown and closed again; the old app called plugin_host/panel_presence.py forget_all from frontend/ui_web/webview_app.py make_background_work _startup_env, and nothing in Rust or the host calls it now
+plugins/panel_presence.rs::local_name | host: plugin_host/panel_presence.py folder name rule, used by plugin_local_dir and erase_plugin_local
+plugins/panel_presence.rs::panel_state | host: plugin_host/panel_presence.py panel_state, called by plugin_host/api.py panel_state and panel_note_once
+plugins/panel_presence.rs::plugin_local_dir | host: plugin_host/panel_presence.py plugin_local_dir, called by plugin_host/api.py local_dir
+plugins/panel_presence.rs::probe | test: parity probe
+plugins/panel_presence.rs::tab_plugin | test: only probe calls it; note_panel parses tabs with parse_tab itself
+plugins/platform.rs::ANY | host: uefn_plugins/manifest_platform.py and store/plugin_artifacts.py (the source build's os/arch)
+plugins/platform.rs::FILE_FIELDS | host: store/plugin_artifacts.py
+plugins/platform.rs::NO_PLATFORM_BUILD | host: store/plugin_artifacts.py refuse_other_build's error code
+plugins/platform.rs::arch_of | host: store/plugin_artifacts.py helper of pick_artifact
+plugins/platform.rs::artifact_file_name | host: store/plugin_artifacts.py, used by plugin_host/compile.py when it builds per-platform files
+plugins/platform.rs::artifact_for_build | host: store/plugin_artifacts.py, used by plugin_host/compile.py when it builds per-platform files
+plugins/platform.rs::ask_for_this_platform | host: store/plugin_artifacts.py, called by frontend/duckyos_account.py _store_download_and_install_unlocked, which plugin_host/panel_methods.py store installs and update_installed_plugins reach
+plugins/platform.rs::download_problem | host: store/plugin_artifacts.py, called by its refuse_other_build on every Store download
+plugins/platform.rs::file_fields | host: store/plugin_artifacts.py helper
+plugins/platform.rs::legacy_view | host: store/plugin_artifacts.py (the Windows-only view of a version record)
+plugins/platform.rs::module_abi | host: uefn_plugins/manifest_platform.py, used by plugin_host/compile.py
+plugins/platform.rs::module_suffix | host: uefn_plugins/manifest_platform.py, used by plugin_host/loader_platform.py (.pyd or .so)
+plugins/platform.rs::pick_artifact | host: store/plugin_artifacts.py, called by download_problem
+plugins/platform.rs::platform_label | host: uefn_plugins/manifest_platform.py platform_label, called by plugin_host/loader_platform.py card_badge
+plugins/platform.rs::platform_problem | host: uefn_plugins/manifest_platform.py platform_problem, called by plugin_host/loader_platform.py check_loadable at plugin load
+plugins/platform.rs::probe | test: parity probe
+plugins/platform.rs::put_artifact | host: store/plugin_artifacts.py (a new build added to a version record)
+plugins/platform.rs::python_abi | host: uefn_plugins/manifest_platform.py, used by plugin_host/compile.py and plugin_host/state.py
+plugins/platform.rs::record_artifacts | host: store/plugin_artifacts.py, called by pick_artifact
+plugins/platform.rs::refuse_other_build | host: store/plugin_artifacts.py, called by frontend/duckyos_account.py _store_download_and_install_unlocked before anything is fetched
+plugins/platform.rs::wanted | host: store/plugin_artifacts.py helper (this machine when no platform is named)
+plugins/scopes.rs::ASSET_MAX_BYTES | host: uefn_plugins/scopes.py, read by plugin data writes in the host
+plugins/scopes.rs::DOC_MAX_BYTES | host: uefn_plugins/scopes.py, read by plugin data writes in the host
+plugins/scopes.rs::account_id_for | host: uefn_plugins/scopes.py account_id_for, called by plugin_host/sidecar.py _account_changed
+plugins/scopes.rs::asset_file | host: uefn_plugins/scopes.py asset_file, used by plugin data asset writes
+plugins/scopes.rs::encode_doc | host: uefn_plugins/scopes.py encode_doc, used by plugin data doc writes
+plugins/scopes.rs::personal_scope | host: uefn_plugins/scopes.py personal_scope
+plugins/scopes.rs::plugin_dir | host: uefn_plugins/scopes.py plugin_dir, called by its asset_file and erase
+plugins/scopes.rs::probe | test: parity probe
+plugins/scopes.rs::scopes_root | host: uefn_plugins/scopes.py scopes_root, called by its purge_space; in Rust only spaces.rs purge_space uses it
+plugins/scopes.rs::valid_asset_path | host: uefn_plugins/scopes.py valid_asset_path
+plugins/scopes.rs::valid_doc_key | host: uefn_plugins/scopes.py valid_doc_key
+plugins/sidecar.rs::PROTOCOL | later: the contract version both ends speak (plugin_host/sidecar.py PROTOCOL, sent in its hello), for the day a hello is checked against it
+plugins/sidecar.rs::python_host | old: the pool starts hosts with sidecar::host(HostCommand::python or HostCommand::app)
+plugins/sidecar.rs::seed_tools | test: only this file's tests call it
+plugins/spaces.rs::STATE_CLOSED | host: uefn_plugins/spaces.py (a lost space's state)
+plugins/spaces.rs::account_change_plugins | host: uefn_plugins/spaces.py on_account_change, run by plugin_host/sidecar.py _account_changed, which plugins/mod.rs broadcasts on every sign-in change
+plugins/spaces.rs::probe | test: parity probe
+plugins/spaces.rs::purge_space | host: uefn_plugins/scopes.py purge_space, called by scopes.py when a space's copy is dropped
+plugins/spaces.rs::shared_scope | host: uefn_plugins/scopes.py shared_scope, called by plugin_host/panel_methods.py
+plugins/spaces.rs::sharing_allowed | host: uefn_plugins/scopes.py sharing_allowed, called by plugin_host/panel_methods.py
+plugins/store.rs::INSTALLS | host: uefn_plugins/store.py (its plugin-installs lock)
+plugins/store.rs::Install | host: uefn_plugins/store.py _import_plugin_from_bytes arguments
+plugins/store.rs::MAX_PLUGIN_UNCOMPRESSED_BYTES | host: uefn_plugins/store.py
+plugins/store.rs::MAX_PLUGIN_ZIP_BYTES | host: uefn_plugins/store.py
+plugins/store.rs::STAGING | host: uefn_plugins/store.py _import_plugin_from_bytes (.staging folder)
+plugins/store.rs::Stop | test: only this file's tests stop an install halfway
+plugins/store.rs::fail | host: helper of install_zip, see uefn_plugins/store.py _import_plugin_from_bytes
+plugins/store.rs::install_stopped_halfway | host: uefn_plugins/store.py install_stopped_halfway, called by frontend/duckyos_account.py auto_apply_store_updates, which plugin_host/panel_methods.py update_installed_plugins runs (plugins/updates.rs starts it)
+plugins/store.rs::install_zip | host: uefn_plugins/store.py _import_plugin_from_bytes, reached from plugin_host/panel_methods.py store_download_and_install; in Rust only plugins/mod.rs routes calls it
+plugins/store.rs::new_staging | host: uefn_plugins/store.py _import_plugin_from_bytes (tempfile.mkdtemp in .staging)
+plugins/store.rs::parse_manifest | host: uefn_plugins/store.py parse_plugin_manifest_from_zip
+plugins/store.rs::parts | host: helper of install_zip, see uefn_plugins/store.py
+plugins/store.rs::read_members | host: uefn_plugins/store.py _import_plugin_from_bytes zip read
+plugins/store.rs::remove_files | host: uefn_plugins/store.py _uninstall_uefn_plugin, the host's Store removal
+plugins/store.rs::sweep_staging | host: uefn_plugins/staging_sweep.py sweep, called by store.py _import_plugin_from_bytes before each install (it deletes leftovers a day old; it never puts a moved-aside folder back as this one does)
+plugins/team.rs::DEVICE_KEY | host: uefn_plugins/team_engine.py device_id's meta key
+plugins/team.rs::device_id | host: uefn_plugins/team_engine.py device_id, given to the provider engine's areas
+plugins/team.rs::probe | test: parity probe
+plugins/team.rs::synced_event | host: uefn_plugins/team_engine.py synced_event, called by plugin_host/panel_methods.py and the engine after a round
+team_sync/folders.rs::AFTER_PULL | host: uefn_plugins/team_folders.py
+team_sync/folders.rs::APP_DIR | host: uefn_plugins/team_folders.py
+team_sync/folders.rs::CORE_DIRS | host: uefn_plugins/team_folders.py
+team_sync/folders.rs::FIELDS | host: uefn_plugins/team_folders.py
+team_sync/folders.rs::Folder | host: uefn_plugins/team_folders.py Folder
+team_sync/folders.rs::ID_RE | host: uefn_plugins/team_folders.py
+team_sync/folders.rs::LOCKS | host: uefn_plugins/team_folders.py
+team_sync/folders.rs::MAX_FOLDERS | host: uefn_plugins/team_folders.py
+team_sync/folders.rs::MAX_GLOBS | host: uefn_plugins/team_folders.py
+team_sync/folders.rs::MAX_ROOT | host: uefn_plugins/team_folders.py
+team_sync/folders.rs::ON_LOCKED | host: uefn_plugins/team_folders.py
+team_sync/folders.rs::PULLING | host: uefn_plugins/team_engine.py team_folders area PULLING
+team_sync/folders.rs::TEST_RUNNING | host: uefn_plugins/team_engine.py team_folders area TEST_RUNNING
+team_sync/folders.rs::TOKENS | host: uefn_plugins/team_folders.py
+team_sync/folders.rs::UNITS | host: uefn_plugins/team_folders.py
+team_sync/folders.rs::bad_char | host: uefn_plugins/team_folders.py root check
+team_sync/folders.rs::casefold | host: uefn_plugins/team_folders.py helper
+team_sync/folders.rs::check | host: uefn_plugins/team_folders.py declaration_errors and declarations
+team_sync/folders.rs::choice_error | host: uefn_plugins/team_folders.py declaration check
+team_sync/folders.rs::declaration_errors | host: uefn_plugins/team_folders.py declaration_errors, called by plugin_host/store_manifest.py at install
+team_sync/folders.rs::declarations | host: uefn_plugins/team_folders.py declarations, read by plugin_folders in plugin_host/folders.py, scopes.py, spaces.py
+team_sync/folders.rs::entry | host: uefn_plugins/team_folders.py declaration check
+team_sync/folders.rs::glob_errors | host: uefn_plugins/team_folders.py declaration check
+team_sync/folders.rs::id_ok | host: uefn_plugins/team_folders.py declaration check
+team_sync/folders.rs::key | host: uefn_plugins/team_folders.py project id helper
+team_sync/folders.rs::norm_name | host: uefn_plugins/team_folders.py norm_name
+team_sync/folders.rs::overlap | host: uefn_plugins/team_folders.py declaration check
+team_sync/folders.rs::probe | test: parity probe
+team_sync/folders.rs::project | host: uefn_plugins/team_folders.py Folder.project, read by spaces.py
+team_sync/folders.rs::project_id_for | host: uefn_plugins/team_folders.py project_id_for
+team_sync/folders.rs::project_id_from | host: uefn_plugins/team_folders.py project_id_for
+team_sync/folders.rs::quote | host: uefn_plugins/team_folders.py error words
+team_sync/folders.rs::remove_tree | host: uefn_plugins/team_engine.py remove_tree, called by scopes.py purge_space and erase
+team_sync/folders.rs::root_errors | host: uefn_plugins/team_folders.py declaration check
+team_sync/folders.rs::strings | host: uefn_plugins/team_folders.py helper
+team_sync/folders.rs::to_json | host: uefn_plugins/team_folders.py Folder fields
+team_sync/folders.rs::unlink | host: uefn_plugins/team_engine.py remove_tree (links removed, never followed)
+team_sync/mod.rs::routes | test: parity routes, mounted by lib.rs with_test_probes
+team_sync/scheduler.rs::IDLE_EVERY_S | host: uefn_plugins/team_engine.py sync_scheduler area IDLE_EVERY_S
+team_sync/scheduler.rs::NEEDS_ACCOUNT | host: uefn_plugins/team_engine.py NO_ENGINE
+team_sync/scheduler.rs::NO_PROVIDER_ERROR | host: uefn_plugins/team_engine.py NO_ENGINE
+team_sync/scheduler.rs::SLOW_STATES | host: uefn_plugins/team_engine.py sync_scheduler area SLOW_STATES, read by plugin_host/panel_methods.py
+team_sync/scheduler.rs::WANTED | lost: see start (Python's twin is team_engine.py _WANTED, never set in the new app)
+team_sync/scheduler.rs::flush | lost: team changes still waiting to send are no longer sent when Ducky closes, they wait for a round that never runs on its own (see start); the old app called uefn_plugins/sync_scheduler.py flush from frontend/ui_web/shutdown.py _flush_space_sync
+team_sync/scheduler.rs::no_engine | host: uefn_plugins/team_engine.py NO_ENGINE
+team_sync/scheduler.rs::probe | test: parity probe
+team_sync/scheduler.rs::run_round | host: uefn_plugins/sync_scheduler.py run_round, called by plugin_host/panel_methods.py (a sync now) and spaces.py
+team_sync/scheduler.rs::space_active | host: uefn_plugins/spaces.py space_active
+team_sync/scheduler.rs::start | lost: team sync no longer runs by itself (after edits, on its timer, at start, or when a teammate's change is announced), only when a sync is asked for in the panel; the old app called uefn_plugins/sync_scheduler.py start from frontend/ui_web/webview_app.py BACKGROUND_STARTERS ("shared-space sync"), and neither Rust nor plugin_host/sidecar.py calls it now, so team_engine.py engine_arrived never starts Ducky Account's scheduler
+team_sync/scheduler.rs::wake | host: uefn_plugins/sync_scheduler.py wake, called by spaces.py and plugin_host/panel_methods.py (it only queues for the scheduler's tick, which does not run, see start)
+team_sync/scheduler.rs::wanted | lost: see start
