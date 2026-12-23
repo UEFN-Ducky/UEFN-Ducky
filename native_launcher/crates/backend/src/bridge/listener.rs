@@ -336,7 +336,12 @@ impl Listener {
             return Err(BridgeError::Failed(SKIP_SAVE_ERROR.into()));
         }
         let _held = mutating.then(|| super::gateway::keep_lease(chat, command));
-        self.send_now(identity, command, params, timeout).await
+        // Both run on their own tasks: the call is never held for UEFN's memory.
+        let heavy = super::gateway::is_heavy_op(command, params);
+        super::gateway::note_heavy(heavy);
+        let out = self.send_now(identity, command, params, timeout).await;
+        super::gateway::after_heavy(heavy && out.is_ok());
+        out
     }
 
     async fn send_now(&self, identity: &Value, command: &str, params: &Value, timeout: f64) -> Result<Value, BridgeError> {

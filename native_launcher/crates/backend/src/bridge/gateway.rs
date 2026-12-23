@@ -4,10 +4,16 @@
 //! [`LEASE_WAIT_S`]; reads and calls with no chat always pass. The lease is the same file
 //! Python's gateway reads (`editor_lease.json`), so both backends share one turn.
 //!
-//! Not here (yet): the memory growth baseline and its working-set trim (Windows-only,
-//! after heavy calls), and running a call on a linked PC.
+//!
+//! Memory is never a reason to refuse or wait: a heavy call ([`is_heavy_op`]) anchors UEFN's
+//! size at its first heavy call ([`note_heavy`]), and after one answers on a UEFN grown past
+//! the limit, its idle RAM goes back to the PC ([`after_heavy`]): one at a time, at most every
+//! [`FREE_GAP_S`], on its own task. Both read this PC's process table, never ask UEFN.
+//!
+//! Not here (yet): running a call on a linked PC.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -267,6 +273,153 @@ pub fn epic_tool_heavy(tool: &str, arguments: &Value) -> bool {
     verse_build || canvas_heavy || is_heavy_op(&leaf, &inner)
 }
 
+pub const DEFAULT_GROWTH_LIMIT_GB: f64 = 4.0;
+/// Measured on a 25.6 GB UEFN (27k actors): emptying its working set gave the PC 4-8 GB of
+/// RAM back; garbage collection and the undo reset freed under 0.2 GB, so only that runs.
+pub const FREE_GAP_S: f64 = 60.0;
+/// The same files Python's gateway reads, so both backends share one baseline and one gap.
+pub const BASELINE_FILE: &str = "uefn_memory_baseline.json";
+pub const FREED_FILE: &str = "uefn_memory_freed.json";
+const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+const UEFN_NAMES: [&str; 2] = ["unrealeditorfortnite", "unrealeditor"];
+const FREED_WHY: &str = "after the last heavy call";
+
+/// One free at a time in this process (`_free_lock`).
+static FREEING: AtomicBool = AtomicBool::new(false);
+
+/// What the memory pass reads and does on this PC, so a test can stand in for UEFN.
+pub(crate) trait UefnPc {
+    /// The biggest running UEFN (by private bytes).
+    fn biggest(&self) -> Option<crate::proc::Proc>;
+    fn working_set(&self, pid: i64) -> Option<u64>;
+    fn trim(&self, pid: i64) -> bool;
+}
+
+struct ThisPc;
+
+impl UefnPc for ThisPc {
+    fn biggest(&self) -> Option<crate::proc::Proc> {
+        crate::proc::table().into_values().filter(|p| UEFN_NAMES.iter().any(|name| p.name.to_lowercase().starts_with(name))).max_by_key(|p| p.private)
+    }
+
+    fn working_set(&self, pid: i64) -> Option<u64> {
+        crate::proc::table().get(&pid).map(|p| p.rss)
+    }
+
+    fn trim(&self, pid: i64) -> bool {
+        crate::proc::trim(pid)
+    }
+}
+
+fn round1(value: f64) -> f64 {
+    (value * 10.0).round() / 10.0
+}
+
+/// UEFN's private bytes when this UEFN process was first seen by a heavy call; set now if new.
+#[allow(clippy::disallowed_methods)] // on a blocking thread
+fn baseline_for(dir: &Path, pid: i64, started: f64, private: u64) -> u64 {
+    let path = dir.join(BASELINE_FILE);
+    let saved = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or_default();
+    let same_start = saved["started"].as_f64().is_some_and(|at| (at - started).abs() < 1e-6);
+    if saved["pid"].as_i64() == Some(pid) && same_start {
+        return saved["private"].as_u64().filter(|bytes| *bytes > 0).unwrap_or(private);
+    }
+    let _ = std::fs::create_dir_all(dir);
+    let tmp = path.with_file_name(format!("{BASELINE_FILE}.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, json!({"pid": pid, "started": started, "private": private}).to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+    private
+}
+
+/// The biggest UEFN and how many GB it grew since its baseline; None when none runs.
+fn growth_gb(dir: &Path, pc: &dyn UefnPc) -> Option<(crate::proc::Proc, f64)> {
+    let uefn = pc.biggest()?;
+    let base = baseline_for(dir, uefn.pid, uefn.started, uefn.private);
+    let grown = (uefn.private as f64 - base as f64) / GB;
+    Some((uefn, grown))
+}
+
+#[allow(clippy::disallowed_methods)] // on a blocking thread
+fn last_freed_at(dir: &Path) -> f64 {
+    let raw = std::fs::read_to_string(dir.join(FREED_FILE)).unwrap_or_default();
+    serde_json::from_str::<Value>(&raw).ok().and_then(|saved| saved["at"].as_f64()).unwrap_or_default()
+}
+
+/// Empty `uefn`'s working set and note it in [`FREED_FILE`]: the GB the PC got back, or
+/// None when Windows refused (no note, so the next heavy call tries again).
+#[allow(clippy::disallowed_methods)] // on a blocking thread
+fn free_now(dir: &Path, uefn: &crate::proc::Proc, now: f64, pc: &dyn UefnPc) -> Option<f64> {
+    let before = pc.working_set(uefn.pid).unwrap_or(uefn.rss);
+    if !pc.trim(uefn.pid) {
+        return None;
+    }
+    let after = pc.working_set(uefn.pid).unwrap_or(before);
+    let freed = round1(before.saturating_sub(after) as f64 / GB);
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(dir.join(FREED_FILE), json!({"freed_gb": freed, "at": now, "pid": uefn.pid, "why": FREED_WHY}).to_string());
+    Some(freed)
+}
+
+/// `_after_heavy`'s rule: after a heavy call answered on a UEFN grown past `limit_gb`, free
+/// its idle RAM, unless a free ran in the last [`FREE_GAP_S`] or one is running (`busy`).
+/// A light call frees nothing and reads nothing. `(grown_gb, freed_gb)` when it freed. Blocking.
+pub(crate) fn free_after_heavy(heavy: bool, dir: &Path, limit_gb: f64, now: f64, pc: &dyn UefnPc, busy: &AtomicBool) -> Option<(f64, f64)> {
+    if !heavy {
+        return None;
+    }
+    let (uefn, grown) = growth_gb(dir, pc)?;
+    if round1(grown) <= limit_gb || now - last_freed_at(dir) < FREE_GAP_S {
+        return None;
+    }
+    if busy.swap(true, Ordering::SeqCst) {
+        return None;
+    }
+    let freed = free_now(dir, &uefn, now, pc);
+    busy.store(false, Ordering::SeqCst);
+    freed.map(|freed| (grown, freed))
+}
+
+/// The person's growth limit (`uefn_memory_growth_limit_gb`); the default outside the app.
+async fn growth_limit_gb() -> f64 {
+    let Some(api) = super::island_host::app() else { return DEFAULT_GROWTH_LIMIT_GB };
+    let saved = crate::api::settings::load(api).await.ok().and_then(|s| s.get("uefn_memory_growth_limit_gb").as_f64());
+    saved.filter(|gb| *gb > 0.0).unwrap_or(DEFAULT_GROWTH_LIMIT_GB)
+}
+
+/// Tests and the isolated test app never read or trim this PC's real UEFN.
+fn reads_this_pc() -> bool {
+    !cfg!(test) && std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_none()
+}
+
+/// `_note_heavy`: a heavy call about to run anchors UEFN's baseline. On its own task, so the
+/// call never waits for the process table.
+pub fn note_heavy(heavy: bool) {
+    if !heavy || !reads_this_pc() {
+        return;
+    }
+    let dir = crate::app_data_dir();
+    tokio::spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || growth_gb(&dir, &ThisPc).is_some()).await;
+    });
+}
+
+/// `_after_heavy`: a heavy call answered. The free, and the `uefn.memory` count of it, run on
+/// their own task after the answer went back, so they never delay or change it.
+pub fn after_heavy(heavy: bool) {
+    if !heavy || !reads_this_pc() {
+        return;
+    }
+    let dir = crate::app_data_dir();
+    tokio::spawn(async move {
+        let limit = growth_limit_gb().await;
+        let freed = tokio::task::spawn_blocking(move || free_after_heavy(true, &dir, limit, now(), &ThisPc, &FREEING)).await.ok().flatten();
+        if let Some((grown, freed)) = freed {
+            uefn_events::send(uefn_events::memory(Some(grown), freed));
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,5 +467,96 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(task.is_finished() || { tokio::time::sleep(Duration::from_millis(50)).await; task.is_finished() });
         assert!(keep_lease("", "build").0.is_none(), "no chat, nothing to keep");
+    }
+
+    /// A stand-in UEFN: its private bytes are set by the test; a trim takes its working set
+    /// from 8 GB to 2 GB and is counted.
+    struct StandIn {
+        private_gb: std::sync::Mutex<f64>,
+        trims: std::sync::atomic::AtomicUsize,
+    }
+
+    impl StandIn {
+        fn new(private_gb: f64) -> StandIn {
+            StandIn { private_gb: std::sync::Mutex::new(private_gb), trims: Default::default() }
+        }
+        fn grow_to(&self, gb: f64) {
+            *self.private_gb.lock().unwrap() = gb;
+        }
+        fn trims(&self) -> usize {
+            self.trims.load(Ordering::SeqCst)
+        }
+    }
+
+    impl UefnPc for StandIn {
+        fn biggest(&self) -> Option<crate::proc::Proc> {
+            let private = (*self.private_gb.lock().unwrap() * GB) as u64;
+            Some(crate::proc::Proc { pid: 77, name: "UnrealEditorFortnite-Win64-Shipping.exe".into(), private, rss: (8.0 * GB) as u64, started: 1000.5, ..Default::default() })
+        }
+        fn working_set(&self, _pid: i64) -> Option<u64> {
+            Some(((if self.trims() > 0 { 2.0 } else { 8.0 }) * GB) as u64)
+        }
+        fn trim(&self, _pid: i64) -> bool {
+            self.trims.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+    }
+
+    fn scratch() -> PathBuf {
+        std::env::temp_dir().join(format!("ducky-memory-{}", crate::api::uuid4()))
+    }
+
+    #[test]
+    fn a_heavy_call_on_a_grown_uefn_frees_its_ram_once() {
+        let (dir, uefn, busy) = (scratch(), StandIn::new(1.0), AtomicBool::new(false));
+        // The first heavy call only anchors UEFN's size.
+        assert_eq!(free_after_heavy(true, &dir, 4.0, 100.0, &uefn, &busy), None);
+        assert!(dir.join(BASELINE_FILE).exists() && uefn.trims() == 0);
+        uefn.grow_to(6.0);
+        assert_eq!(free_after_heavy(true, &dir, 4.0, 200.0, &uefn, &busy), Some((5.0, 6.0)));
+        assert_eq!(uefn.trims(), 1);
+        let note: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(FREED_FILE)).unwrap()).unwrap();
+        assert_eq!((note["freed_gb"].as_f64(), note["at"].as_f64(), note["why"].as_str()), (Some(6.0), Some(200.0), Some(FREED_WHY)));
+        assert!(!busy.load(Ordering::SeqCst), "the next free may run");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_light_call_frees_nothing_and_reads_nothing() {
+        let (dir, uefn, busy) = (scratch(), StandIn::new(1.0), AtomicBool::new(false));
+        assert_eq!(free_after_heavy(false, &dir, 4.0, 100.0, &uefn, &busy), None);
+        assert!(!dir.join(BASELINE_FILE).exists(), "a light call anchors nothing");
+        assert!(free_after_heavy(true, &dir, 4.0, 100.0, &uefn, &busy).is_none());
+        uefn.grow_to(9.0);
+        assert_eq!(free_after_heavy(false, &dir, 4.0, 200.0, &uefn, &busy), None);
+        assert_eq!(uefn.trims(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_heavy_calls_inside_the_gap_free_once() {
+        let (dir, uefn, busy) = (scratch(), StandIn::new(1.0), AtomicBool::new(false));
+        assert!(free_after_heavy(true, &dir, 4.0, 100.0, &uefn, &busy).is_none());
+        uefn.grow_to(7.0);
+        assert!(free_after_heavy(true, &dir, 4.0, 200.0, &uefn, &busy).is_some());
+        assert!(free_after_heavy(true, &dir, 4.0, 200.0 + FREE_GAP_S - 1.0, &uefn, &busy).is_none());
+        assert_eq!(uefn.trims(), 1);
+        assert!(free_after_heavy(true, &dir, 4.0, 200.0 + FREE_GAP_S + 1.0, &uefn, &busy).is_some(), "past the gap it frees again");
+        assert_eq!(uefn.trims(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_uefn_under_the_limit_or_a_free_already_running_frees_nothing() {
+        let (dir, uefn) = (scratch(), StandIn::new(1.0));
+        let free = AtomicBool::new(false);
+        assert!(free_after_heavy(true, &dir, 4.0, 100.0, &uefn, &free).is_none());
+        uefn.grow_to(4.9);
+        assert!(free_after_heavy(true, &dir, 4.0, 200.0, &uefn, &free).is_none(), "3.9 GB grown is under 4 GB");
+        uefn.grow_to(8.0);
+        let running = AtomicBool::new(true);
+        assert!(free_after_heavy(true, &dir, 4.0, 300.0, &uefn, &running).is_none());
+        assert_eq!(uefn.trims(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
