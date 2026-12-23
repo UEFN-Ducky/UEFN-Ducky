@@ -37,6 +37,8 @@ pub const HELLO_CAP: Duration = Duration::from_secs(180);
 /// `headless.EXIT_INSTANCE_BUSY`: a living Ducky did not take this launch. Not a crash.
 pub const BACKEND_EXIT_BUSY: i32 = 3;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+/// How long the last lines of a backend that ended may still take to arrive.
+const LAST_LINES: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -268,6 +270,8 @@ pub struct Backend {
     rx: Receiver<Line>,
     /// The backend's last stderr line (scrubbed).
     last_err: String,
+    /// When its process was first seen to have ended ([`Backend::ended`]).
+    ended_at: Option<Instant>,
     pub hello: Hello,
 }
 
@@ -316,7 +320,7 @@ impl Backend {
                             format!("backend protocol {} not in [1,1]", hello.protocol),
                         )));
                     }
-                    return Ok(Backend { child, stdin, rx, last_err, hello });
+                    return Ok(Backend { child, stdin, rx, last_err, ended_at: None, hello });
                 }
                 Ok(Line::Msg(BackendMsg::Event { name, data })) if name == "stage" => {
                     stage = data["name"].as_str().map(String::from).or(stage);
@@ -346,6 +350,12 @@ impl Backend {
 
     pub fn pid(&self) -> u32 {
         self.child.id()
+    }
+
+    /// Its process is gone and its last lines are read. Its pipe alone doesn't tell: a program it
+    /// started keeps a copy open, as the next Ducky does after an update.
+    fn ended(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(Some(_))) && self.ended_at.get_or_insert_with(Instant::now).elapsed() > LAST_LINES
     }
 
     fn send(&mut self, line: &str) -> io::Result<()> {
@@ -448,6 +458,7 @@ impl Supervisor {
             let Some(b) = self.backend.as_mut() else { return Step::Exited };
             match b.rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(Line::Err(s)) => b.last_err = s,
+                Err(RecvTimeoutError::Timeout) if b.ended() => break Ok(Line::Eof),
                 other => break other,
             }
         };

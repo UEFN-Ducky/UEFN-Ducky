@@ -225,6 +225,11 @@ fn fake_backend_entry() {
                         say(json!({"t": "event", "name": "quit", "data": {}}));
                         std::process::exit(7);
                     }
+                    (Some("call"), Some("update")) => {
+                        start_next_ducky();
+                        say(json!({"t": "event", "name": "quit", "data": {}}));
+                        std::process::exit(0);
+                    }
                     (Some("call"), _) => say(json!({"t": "result", "id": v["id"], "ok": true, "value": v["args"]})),
                     (Some("bye"), _) => {}
                     _ => {}
@@ -235,8 +240,20 @@ fn fake_backend_entry() {
             }
             std::process::exit(0);
         }
+        "next_ducky" => std::thread::sleep(Duration::from_secs(12)),
         other => panic!("unknown mode {other}"),
     }
+}
+
+/// As `update_switch.rs` starts the new version: on its own, outliving this backend.
+fn start_next_ducky() {
+    use std::process::{Command, Stdio};
+    let mut next = Command::new(std::env::current_exe().unwrap());
+    next.args(std::env::args_os().skip(1)).env(MODE_ENV, "next_ducky");
+    next.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut next, 0x0000_0200 | 0x0000_0008);
+    next.spawn().unwrap();
 }
 
 fn next_non_idle(sup: &mut Supervisor) -> Step {
@@ -273,6 +290,20 @@ fn crash_after_hello_restarts_then_quit_exits() {
     assert!(matches!(next_non_idle(&mut sup), Step::Msg(BackendMsg::Event { name, .. }) if name == "quit"));
     assert_eq!(next_non_idle(&mut sup), Step::Exited, "quit then a non-zero exit is not a crash");
     assert!(!dir.join("launcher").join("crash_loop.json").exists());
+}
+
+#[test]
+fn a_backend_that_started_the_next_ducky_is_seen_to_end() {
+    // Dec 22 2026: the new version had inherited the old backend's pipe. The old launcher waited
+    // for that pipe to close, so it stayed for as long as the new Ducky ran, on the window's port:
+    // the new window came up after 38 s, on another port, without what the page had stored.
+    let dir = scratch("update");
+    let mut sup = Supervisor::start(fake("serve", &dir, Duration::from_secs(15))).unwrap();
+    sup.call("1", "update", &[]).unwrap();
+    let started = Instant::now();
+    assert!(matches!(next_non_idle(&mut sup), Step::Msg(BackendMsg::Event { name, .. }) if name == "quit"));
+    assert_eq!(next_non_idle(&mut sup), Step::Exited);
+    assert!(started.elapsed() < Duration::from_secs(6), "{:?}", started.elapsed());
 }
 
 #[test]
