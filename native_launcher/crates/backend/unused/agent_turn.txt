@@ -110,6 +110,7 @@ agent/turn/questions.rs::forget | old: tools/panel/ask.rs asks on the windows' q
 agent/turn/questions.rs::has_open | old: tools/panel/ask.rs asks on the windows' question broker (panel_rest/ui_rpc.rs), kept in ducky.db
 agent/turn/questions.rs::is_answer | old: tools/panel/ask.rs asks on the windows' question broker (panel_rest/ui_rpc.rs), kept in ducky.db
 agent/turn/questions.rs::now | old: tools/panel/ask.rs asks on the windows' question broker (panel_rest/ui_rpc.rs), kept in ducky.db
+agent/turn/questions.rs::pending_question | old: agents.rs::agent_state reads the chat's open question from the windows' question broker (panel_rest/ui_rpc.rs::pending_question)
 agent/turn/questions.rs::pending_questions | old: tools/panel/ask.rs asks on the windows' question broker (panel_rest/ui_rpc.rs), kept in ducky.db
 agent/turn/questions.rs::respond | old: tools/panel/ask.rs asks on the windows' question broker (panel_rest/ui_rpc.rs), kept in ducky.db
 agent/turn/questions.rs::wait | old: tools/panel/ask.rs asks on the windows' question broker (panel_rest/ui_rpc.rs), kept in ducky.db

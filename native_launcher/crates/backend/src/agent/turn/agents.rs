@@ -117,10 +117,11 @@ pub fn classify(question: Option<&Value>, approval: Option<&Value>, tool: Option
 
 /// `agent_state(conv_id)`: a running chat's state. `approval` is the chat's oldest pending
 /// terminal Allow card (the terminal manager's row for it or its lead), when it has one.
-pub async fn agent_state(store: &Store, dir: &Path, conv_id: &str, approval: Option<&Value>) -> Value {
+/// Its open question card is the windows' broker's (`tools/panel/ask.rs` asks there).
+pub async fn agent_state(api: &crate::api::Api, conv_id: &str, approval: Option<&Value>) -> Value {
     let cid = conv_id.trim();
     let at = now();
-    let question = match questions::pending_question(store, dir, cid).await {
+    let question = match crate::panel_rest::ui_rpc::pending_question(api, cid).await {
         Ok(Some(q)) => {
             let since = float(&q["since"]).filter(|_| truthy(&q["since"])).unwrap_or(at);
             Some(json!({"prompt": q["text"], "age_s": at - since}))
@@ -577,6 +578,25 @@ mod tests {
         assert_eq!(out["status"], "queued");
         assert!(crate::agent::teams::hubs::lookup_member_hub("hub-busy").is_none());
         RUNS.cancel("hub-busy", false);
+    }
+
+    #[tokio::test]
+    async fn a_chat_with_an_open_question_card_waits_for_an_answer() {
+        use crate::panel_rest::ui_rpc;
+        let dir = std::env::temp_dir().join(format!("ducky-waits-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let api = crate::api::Api::new(std::sync::Arc::new(crate::store::http::Repos::new(dir.clone())), std::collections::HashMap::new());
+        let conv = format!("waits-{}", crate::api::uuid4());
+        // Read once before the card, so a state that loads its questions only once can't pass.
+        assert_ne!(agent_state(&api, &conv, None).await["state"], "needs_answer");
+        let params = json!({"conv_id": conv, "questions": [{"id": "go", "prompt": "Ship it?"}]});
+        let (rid, _) = ui_rpc::submit(&api, "ask_user", params.as_object().unwrap()).await.unwrap();
+        let waiting = agent_state(&api, &conv, None).await;
+        assert_eq!((waiting["state"].clone(), waiting["detail"].clone()), (json!("needs_answer"), json!("Ship it?")));
+        let answer = json!({"ok": true, "answers": {"go": {"selected": ["yes"]}}});
+        assert!(ui_rpc::respond(&api, &rid, &answer, "").await.unwrap());
+        assert_ne!(agent_state(&api, &conv, None).await["state"], "needs_answer");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
