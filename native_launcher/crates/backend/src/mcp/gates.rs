@@ -30,6 +30,8 @@ use serde_json::{json, Map, Value};
 
 use super::limits::QUICK_READS;
 use crate::api::Api;
+use crate::files::lanes::{self, Env, LanePolicy};
+use crate::files::writer::Ctx;
 use crate::store::pyjson::{pystr, truthy};
 
 /// `plan_safe.ASK_READ_TOOLS`.
@@ -264,13 +266,64 @@ fn prompt_catalog() -> crate::agent::turn::toolsets::Catalog {
     catalog
 }
 
-/// Claude Code's `ducky_permission_prompt` in Ask or Plan mode, as a whole tool result: a
-/// target the mode allows goes ahead without a card, any other is denied with the mode's
-/// reason. The prompt is no read itself, so [`before`] refuses it and Claude reported every
-/// read as blocked. None: another tool, or Agent mode, where the person's card asks.
-/// Runs before [`before`], as `shared_mcp._call_tool` and `server._guarded_call` did.
+/// The words a team member's write outside its lane gets from a tool the writer never sees:
+/// `create_project_verse_file`, `create_project_file`, `rename_` / `move_` /
+/// `delete_project_entry` and `verse_test_scaffold` write over the listener or their own
+/// way, so the writer's lane policy never judged them. The `workspace_*` tools are left to
+/// the writer, which refuses with the same words. Epic's calls and every tool that writes
+/// no project path return before any lookup, so none waits on this.
+pub async fn lane_refusal(api: &Api, name: &str, arguments: &Value, identity: &Value) -> Option<String> {
+    let args = arguments.as_object()?;
+    let called = if name == "ducky_call_tool" { args.get("name").and_then(Value::as_str).unwrap_or_default() } else { name };
+    if called.starts_with("unreal__") {
+        return None;
+    }
+    let (tool, paths) = lanes::extract_paths(name, args);
+    if paths.is_empty() || tool.starts_with("workspace_") {
+        return None;
+    }
+    let conv_id = field(identity, "conv_id");
+    if conv_id.is_empty() {
+        return None;
+    }
+    let saved = settings(api).await.get("write_lanes_mode").map(pystr).unwrap_or_default();
+    if lane_mode(&saved) != lanes::MODE_ENFORCE {
+        return None;
+    }
+    let member = crate::tools::core::edit::tick_lane(identity, &conv_id).await;
+    lane_words(&saved, member, name, args, &conv_id, &field(identity, "leader_conv_id"))
+}
+
+/// The writer's lane mode for a saved setting (`Writing::of`): one it doesn't know is shadow.
+fn lane_mode(saved: &str) -> &'static str {
+    match saved.trim().to_lowercase().as_str() {
+        lanes::MODE_OFF => lanes::MODE_OFF,
+        lanes::MODE_ENFORCE => lanes::MODE_ENFORCE,
+        _ => lanes::MODE_SHADOW,
+    }
+}
+
+/// [`lane_refusal`] once the member's lane is looked up (None: no member, or no lane).
+/// Only enforce refuses, as in the writer.
+fn lane_words(saved_mode: &str, member: Option<(Env, Vec<String>)>, name: &str, args: &Map<String, Value>, conv_id: &str, leader: &str) -> Option<String> {
+    let (env, lane) = member?;
+    let policy = LanePolicy { mode: lane_mode(saved_mode).into(), env };
+    let ctx = Ctx { lane: Some(lane), leader_conv_id: leader.to_string(), ..Ctx::agent(conv_id) };
+    lanes::lane_block_reason(&policy, Some(&ctx), name, args).map(|decision| decision.reason)
+}
+
+/// A whole tool result before the gates, as `shared_mcp._call_tool` and
+/// `server._guarded_call` gave one, else None. A team member's write outside its lane is
+/// refused ([`lane_refusal`]). Claude Code's `ducky_permission_prompt` in Ask or Plan mode
+/// is answered: a target the mode allows goes ahead without a card, any other is denied
+/// with the mode's reason. The prompt is no read itself, so [`before`] refuses it and
+/// Claude reported every read as blocked. Agent mode leaves the prompt to the person's card.
+/// Runs before [`before`].
 pub async fn mode_answer(api: &Api, name: &str, arguments: &Value, identity: &Value) -> Option<Value> {
     use crate::agent::turn::toolsets::{mode_permission_answer, PERMISSION_PROMPT_TOOL};
+    if let Some(why) = lane_refusal(api, name, arguments, identity).await {
+        return Some(json!({"content": [{"type": "text", "text": why}], "isError": true}));
+    }
     // Every other call skips the mode lookup.
     if !name.ends_with(PERMISSION_PROMPT_TOOL) {
         return None;
@@ -641,6 +694,46 @@ mod tests {
         assert!(mode_answer(&api, "ducky_permission_prompt", &prompt("Write"), &json!({})).await.is_none(), "no chat is Agent mode");
         // The mode's own block on everything else is as strict as before.
         assert_eq!(mode_block_reason("plan", "ducky_permission_prompt"), "blocked in Plan mode: tool is not a verified read operation");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_member_with_a_lane_is_refused_outside_it_and_not_inside_and_a_chat_without_one_never() {
+        let lane = || Some((Env::new(["C:/Proj".to_string()], "C:/Data/sandboxes"), vec!["Content/A/**".to_string()]));
+        let args = |v: Value| v.as_object().cloned().unwrap();
+        let outside = args(json!({"parent_relative": "Content/B", "name": "shop"}));
+        let inside = args(json!({"parent_relative": "Content/A", "name": "shop"}));
+        let words = lane_words("enforce", lane(), "create_project_verse_file", &outside, "c1", "lead");
+        assert_eq!(words, Some(lanes::denial_text("Content/B/shop.verse", &["Content/A/**".into()], "lead")), "the writer's own words");
+        assert_eq!(lane_words("enforce", lane(), "create_project_verse_file", &inside, "c1", "lead"), None);
+        // The other writers, also through ducky_call_tool and a server prefix.
+        let moved = args(json!({"name": "move_project_entry", "arguments": {"source_relative": "Content/A/a.verse", "dest_parent_relative": "Content/B"}}));
+        assert!(lane_words("enforce", lane(), "ducky_call_tool", &moved, "c1", "").is_some_and(|w| w.contains("Content/B/a.verse")));
+        let renamed = args(json!({"source_relative": "Content/A/a.verse", "new_name": "b.verse"}));
+        assert_eq!(lane_words("enforce", lane(), "uefn__rename_project_entry", &renamed, "c1", ""), None, "a rename inside the lane");
+        assert!(lane_words("enforce", lane(), "delete_project_entry", &args(json!({"relative_path": "Content/C"})), "c1", "").is_some());
+        assert!(lane_words("enforce", lane(), "create_project_file", &outside, "c1", "").is_some());
+        assert!(lane_words("enforce", lane(), "verse_test_scaffold", &Map::new(), "c1", "").is_some(), "its test file is outside the lane");
+        // No lane: never refused. Shadow (also the default) and off: never refused here.
+        assert_eq!(lane_words("enforce", None, "create_project_verse_file", &outside, "c1", "lead"), None);
+        for mode in ["shadow", "", "off", "odd"] {
+            assert_eq!(lane_words(mode, lane(), "create_project_verse_file", &outside, "c1", "lead"), None, "{mode}");
+        }
+    }
+
+    #[tokio::test]
+    async fn epics_calls_reads_the_writers_own_tools_and_chats_with_no_id_are_never_looked_up() {
+        let (api, dir) = question_api();
+        let member = json!({"conv_id": "c1"});
+        let create = json!({"parent_relative": "Content/B", "name": "shop"});
+        // Each returns before the settings or the roster are read.
+        assert_eq!(lane_refusal(&api, "unreal__create_project_file", &create, &member).await, None);
+        let wrapped = json!({"name": "unreal__delete_project_entry", "arguments": {"relative_path": "Content/B"}});
+        assert_eq!(lane_refusal(&api, "ducky_call_tool", &wrapped, &member).await, None);
+        assert_eq!(lane_refusal(&api, "get_all_actors", &json!({}), &member).await, None);
+        assert_eq!(lane_refusal(&api, "workspace_write_file", &json!({"path": "Content/B/a.verse"}), &member).await, None, "the writer judges its own");
+        assert_eq!(lane_refusal(&api, "create_project_verse_file", &create, &json!({})).await, None, "no chat");
+        assert_eq!(lane_refusal(&api, "create_project_verse_file", &json!("odd"), &member).await, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

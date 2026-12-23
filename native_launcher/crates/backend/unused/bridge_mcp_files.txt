@@ -52,12 +52,7 @@ files/generated_media.rs::save_inner | host: as save, frontend/ui_web/generated_
 files/generated_media.rs::str_of | host: as save, frontend/ui_web/generated_images.py
 files/journal.rs::blob | old: the journal reads a kept text with read_blob directly; nothing asks by digest from outside
 files/journal.rs::delete_runs | old: delete_runs_everywhere does it (panel_misc/changesets.rs); Python's delete_runs had only its tests as callers
-files/lanes.rs::arg | lost: as lane_block_reason
 files/lanes.rs::check_answer | old: agent/teams/mod.rs::check_lane answers the lane editor's dry run (group_check_lane)
-files/lanes.rs::extract_paths | lost: as lane_block_reason
-files/lanes.rs::join | lost: as lane_block_reason
-files/lanes.rs::lane_block_reason | lost: a team member's writes outside its lane are refused only through Ducky's own workspace_* tools (the writer's LanePolicy); plugin tools that write files (create_project_verse_file, create_project_file, rename / move / delete_project_entry, verse_test_scaffold) are never checked against the lane, as no call gate looks at the lane
-files/lanes.rs::or_content | lost: as lane_block_reason
 files/media.rs::NO_CHAT_CAPTURE_ERROR | old: tools_ext/editor.rs writes the same words itself
 files/mod.rs::answer | test: the files test routes
 files/mod.rs::apply_probe | test: the files test routes
@@ -105,7 +100,6 @@ mcp/catalog.rs::needs_preview | test: the sandbox tool contract (see NeedsPrevie
 mcp/catalog.rs::redact | test: the sandbox tool contract (answers_are_redacted_and_bounded)
 mcp/catalog.rs::resume | test: the sandbox tool contract (timeout_then_resume_finds_the_same_job_once)
 mcp/catalog.rs::sandbox_tool | test: the sandbox tool contract (see Access)
-mcp/dispatch.rs::is_listener_tool | later: for a direct tools/call of a kept listener command (mcp/server.rs Session::call), which still passes to the Python tool server until it asks this
 mcp/dispatch.rs::probe | test: only the parity test route (mcp/mod.rs::routes)
 mcp/epic.rs::EPIC_PRUNED_DUCKY_TOOLS | old: only a Python test read it; those tools are Store plugin tools now, kept out of the list by bridge/dynamic_tools.rs::NEVER_EXPOSE and mcp/plugin_gate.rs::lean_tool_list
 mcp/epic.rs::EPIC_READ_PREFIXES | old | an Epic call never waits for another chat's

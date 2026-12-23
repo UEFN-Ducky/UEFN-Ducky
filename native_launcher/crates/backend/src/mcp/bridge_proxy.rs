@@ -41,10 +41,32 @@ fn depth(node: &Value) -> usize {
     }
 }
 
+/// Claude's API refuses the whole request, every tool with it, when one tool's schema has
+/// any of these at its top.
+const REFUSED_AT_TOP: [&str; 6] = ["oneOf", "anyOf", "allOf", "$ref", "not", "enum"];
+
+/// Every property name, at any depth, as Claude's API takes one (`^[a-zA-Z0-9_.-]{1,64}$`):
+/// one other name fails the whole request too.
+fn names_taken(node: &Value) -> bool {
+    static NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"^[a-zA-Z0-9_.-]{1,64}$").expect("pattern"));
+    match node {
+        Value::Object(map) => {
+            let own = map.get("properties").and_then(Value::as_object).is_none_or(|props| props.keys().all(|key| NAME.is_match(key)));
+            own && map.values().all(names_taken)
+        }
+        Value::Array(items) => items.iter().all(names_taken),
+        _ => true,
+    }
+}
+
 /// The nested tool's own arguments as a client takes them: an object at the top (`type`
-/// added when only `properties` say so). None when it isn't one or is too deep.
+/// added when only `properties` say so). None when it isn't one, is too deep, or has what
+/// Claude's API refuses ([`REFUSED_AT_TOP`], a property name [`names_taken`] refuses).
 fn own_schema(schema: &Value) -> Option<Value> {
     let map = schema.as_object()?;
+    if REFUSED_AT_TOP.iter().any(|key| map.contains_key(*key)) || !names_taken(schema) {
+        return None;
+    }
     let has_props = map.get("properties").is_some_and(Value::is_object);
     match map.get("type") {
         None if !has_props => return None,
@@ -165,5 +187,28 @@ mod tests {
         }
         assert!(wrapped(deep), "too deep");
         assert!(!wrapped(json!({"type": "object"})), "no arguments at all is fine");
+    }
+
+    #[test]
+    fn each_schema_form_claudes_api_refuses_falls_back_to_params() {
+        let wrapped = |schema: Value| proxy_row(&json!({"name": "s__a", "inputSchema": schema}))["inputSchema"]["properties"].get("params").is_some();
+        let props = json!({"x": {"type": "string"}});
+        for key in REFUSED_AT_TOP {
+            let mut schema = json!({"type": "object", "properties": props.clone()});
+            schema[key] = json!([{"type": "object"}]);
+            assert!(wrapped(schema), "{key} at the top");
+        }
+        assert!(wrapped(json!({"type": "object", "properties": {"my arg": {"type": "string"}}})), "a space in a name");
+        let mut long = json!({"type": "object", "properties": {}});
+        long["properties"]["x".repeat(65)] = json!({"type": "string"});
+        assert!(wrapped(long), "a name past 64");
+        assert!(wrapped(json!({"type": "object", "properties": {"": {"type": "string"}}})), "an empty name");
+        let nested = json!({"type": "object", "properties": {"opts": {"type": "object", "properties": {"día": {"type": "string"}}}}});
+        assert!(wrapped(nested), "a refused name deeper down");
+        let in_items = json!({"type": "object", "properties": {"rows": {"type": "array", "items": {"type": "object", "properties": {"a/b": {}}}}}});
+        assert!(wrapped(in_items), "a refused name inside an array's items");
+        // Below the top these are ordinary schema words, and dots and dashes are fine names.
+        let fine = json!({"type": "object", "properties": {"mode.kind": {"enum": ["a", "b"]}, "max-depth": {"anyOf": [{"type": "integer"}, {"type": "null"}]}}});
+        assert!(!wrapped(fine), "kept as its own");
     }
 }

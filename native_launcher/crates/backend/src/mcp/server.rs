@@ -381,14 +381,13 @@ impl Session {
             if let Some(result) = self.call_plugin(api, name, &arguments).await {
                 return result;
             }
-            // A nested server's tool that tools/list shows (`{server}__{tool}`): the tool server
-            // never knew it and answered "Unknown tool", so every agent that trusted the list
-            // failed once first. It runs as ducky_call_tool runs it.
-            if name.contains("__") && super::dispatch::is_nested_tool(name).await {
-                let wrapped = json!({"name": name, "arguments": arguments});
-                if let Some(result) = self.call_here(api, "ducky_call_tool", &wrapped).await {
-                    return result;
-                }
+            // A nested server's tool that tools/list shows (`{server}__{tool}`), or a kept UEFN
+            // listener command no tool covers: the tool server never knew the first and knows
+            // the second only while it runs, so an agent that trusted the list got "Unknown
+            // tool". Both run as ducky_call_tool runs them, behind its gates.
+            let run = |wrapped: Value| async move { self.call_here(api, "ducky_call_tool", &wrapped).await };
+            if let Some(result) = through_call_tool(name, &arguments, runs_through_call_tool, run).await {
+                return result;
             }
         }
         let Some(upstream) = self.link().await else { return refusal(DOWN) };
@@ -473,6 +472,30 @@ impl Drop for Session {
 
 fn refusal(text: &str) -> Value {
     json!({"content": [{"type": "text", "text": text}], "isError": true})
+}
+
+/// A call `known` says ducky_call_tool's path runs, handed to `run` as ducky_call_tool's
+/// arguments; None leaves it to the tool server.
+async fn through_call_tool<K, R>(name: &str, arguments: &Value, known: impl FnOnce(String) -> K, run: impl FnOnce(Value) -> R) -> Option<Value>
+where
+    K: std::future::Future<Output = bool>,
+    R: std::future::Future<Output = Option<Value>>,
+{
+    if !known(name.to_string()).await {
+        return None;
+    }
+    run(json!({"name": name, "arguments": arguments})).await
+}
+
+/// A nested server's tool, or a kept listener command. Only a name the kept command list
+/// holds gathers the whole catalog, so a call the tool server serves waits on no server's
+/// tool list.
+async fn runs_through_call_tool(name: String) -> bool {
+    if name.contains("__") {
+        return super::dispatch::is_nested_tool(&name).await;
+    }
+    let kept = crate::bridge::dynamic_tools::kept_manifest().await.unwrap_or_default();
+    kept.iter().any(|command| command["name"] == name.as_str()) && super::dispatch::is_listener_tool(&name).await
 }
 
 /// The app's published `/mcp` (url, token) in `dir`, when its process is alive.
@@ -1062,5 +1085,29 @@ mod tests {
         assert!(!lock(&stdio.sid).is_empty());
         stdio.close().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_direct_call_of_a_kept_listener_command_runs_through_ducky_call_tool_without_the_tool_server() {
+        let sent = Mutex::new(Vec::new());
+        let answer = json!({"content": [{"type": "text", "text": "{\"ok\": true}"}], "isError": false});
+        let run = |wrapped: Value| {
+            lock(&sent).push(wrapped);
+            let answer = answer.clone();
+            async move { Some(answer) }
+        };
+        let kept = |name: String| async move { name == "get_level_bounds" };
+        let result = through_call_tool("get_level_bounds", &json!({"padding": 2}), kept, run).await;
+        assert_eq!(result, Some(answer.clone()), "answered here: nothing went on to the tool server");
+        assert_eq!(*lock(&sent), [json!({"name": "get_level_bounds", "arguments": {"padding": 2}})], "ducky_call_tool's arguments");
+
+        // A name neither nested nor kept is still the tool server's.
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        let run = |_: Value| {
+            ran.store(true, Ordering::Relaxed);
+            async { None }
+        };
+        assert_eq!(through_call_tool("python_only", &json!({}), |_| async { false }, run).await, None);
+        assert!(!ran.load(Ordering::Relaxed));
     }
 }
