@@ -14,19 +14,19 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
-use backend::api::account::vault::{browser_running, forget_unlocked_logins};
+use backend::api::account::vault::browser_running;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 
 use super::super::{create_msg_window, with as ui, UiHost};
+// Every part's own live tests (`browser_*_live.rs`) take this harness.
+pub(super) use super::wait_for;
 use super::*;
 
-const TAB: &str = "plugin:browser:browser::t1";
-const ALICE: &str = "a_1111111111111111";
-const BOB: &str = "a_2222222222222222";
-const KEPT: &str = "DONE cookie=kept session=kept storage=kept database=kept";
-/// Kept, after the browser was closed in between: a cookie without an end date is gone then.
-const BACK: &str = "DONE cookie=kept session=lost storage=kept database=kept";
-const LOST: &str = "DONE cookie=lost session=lost storage=lost database=lost";
+pub(super) const TAB: &str = "plugin:browser:browser::t1";
+pub(super) const ALICE: &str = "a_1111111111111111";
+pub(super) const BOB: &str = "a_2222222222222222";
+pub(super) const KEPT: &str = "DONE cookie=kept session=kept storage=kept database=kept";
+pub(super) const LOST: &str = "DONE cookie=lost session=lost storage=lost database=lost";
 
 /// Signs in: a cookie that lasts, one without an end date, localStorage and IndexedDB.
 const LOGIN: &str = r#"<!doctype html><title>x</title><script>
@@ -59,33 +59,45 @@ const HEAVY: &str = r#"<!doctype html><title>x</title><script>
 window.keep=Array.from({length:200},(_,n)=>new Uint8Array(1048576).fill(n));document.title='DONE'</script>"#;
 
 /// The website: every host name the pages use leads here (`more_args`), never to the internet.
-struct Site {
-    port: u16,
-    /// The paths asked for.
+#[derive(Clone, Default)]
+pub(super) struct Site {
+    pub(super) port: u16,
+    /// What was asked for: `<host> <path and query>`.
     hits: Arc<Mutex<Vec<String>>>,
+    /// A test's own pages: headers (each line ends in `\r\n`) and body, by path.
+    pages: Arc<Mutex<HashMap<String, (String, String)>>>,
 }
 
 impl Site {
-    fn start() -> Site {
+    pub(super) fn start() -> Site {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = server.local_addr().unwrap().port();
-        let hits = Arc::new(Mutex::new(Vec::new()));
-        let seen = Arc::clone(&hits);
+        let site = Site { port: server.local_addr().unwrap().port(), ..Site::default() };
+        let own = site.clone();
         std::thread::spawn(move || {
             for conn in server.incoming().flatten() {
-                let seen = Arc::clone(&seen);
-                std::thread::spawn(move || serve(conn, &seen));
+                let site = own.clone();
+                std::thread::spawn(move || serve(conn, &site));
             }
         });
-        Site { port, hits }
+        site
     }
 
-    fn was_asked(&self, path: &str) -> bool {
-        self.hits.lock().unwrap().iter().any(|hit| hit == path)
+    /// `path` answers with this from now on. `COOKIES` in the body is the request's Cookie header.
+    pub(super) fn set(&self, path: &str, headers: &str, body: &str) {
+        self.pages.lock().unwrap().insert(path.to_string(), (headers.to_string(), body.to_string()));
+    }
+
+    /// Every request so far, `<host> <path and query>`.
+    pub(super) fn asked(&self) -> Vec<String> {
+        self.hits.lock().unwrap().clone()
+    }
+
+    pub(super) fn was_asked(&self, path: &str) -> bool {
+        self.asked().iter().any(|hit| hit.split([' ', '?']).nth(1) == Some(path))
     }
 }
 
-fn serve(mut conn: TcpStream, hits: &Mutex<Vec<String>>) {
+fn serve(mut conn: TcpStream, site: &Site) {
     let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
     let (mut head, mut buf) = (Vec::new(), [0u8; 4096]);
     while !head.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -95,25 +107,33 @@ fn serve(mut conn: TcpStream, hits: &Mutex<Vec<String>>) {
         }
     }
     let head = String::from_utf8_lossy(&head).into_owned();
-    let path = head.split(' ').nth(1).unwrap_or("/").split('?').next().unwrap_or("/").to_string();
+    let asked = head.split(' ').nth(1).unwrap_or("/").to_string();
+    let path = asked.split('?').next().unwrap_or("/").to_string();
     let header = |name: &str| {
         let line = head.lines().find(|l| l.to_ascii_lowercase().starts_with(&format!("{name}:")));
         line.and_then(|l| l.split_once(':')).map_or(String::new(), |(_, v)| v.trim().to_string())
     };
-    hits.lock().unwrap().push(path.clone());
-    let (extra, body) = match path.as_str() {
-        "/login" => ("Set-Cookie: lasting=1; Max-Age=864000; HttpOnly; Path=/\r\nSet-Cookie: sess=1; HttpOnly; Path=/\r\n", LOGIN.to_string()),
-        "/show" => ("", SHOW.replace("COOKIES", &header("cookie"))),
-        "/marker" => ("", MARKER.to_string()),
-        "/button" => ("", BUTTON.to_string()),
-        "/call" => ("", CALL.to_string()),
-        "/camera" => ("", CAMERA.to_string()),
-        "/heavy" => ("", HEAVY.to_string()),
-        "/file" => ("Content-Disposition: attachment; filename=\"duck.txt\"\r\n", "quack".to_string()),
-        _ => ("", "<title>DONE</title>".to_string()),
-    };
+    let host = header("host").split(':').next().unwrap_or_default().to_string();
+    site.hits.lock().unwrap().push(format!("{host} {asked}"));
+    let own = site.pages.lock().unwrap().get(&path).cloned();
+    let (extra, body) = own.unwrap_or_else(|| {
+        let (extra, body) = match path.as_str() {
+            "/login" => ("Set-Cookie: lasting=1; Max-Age=864000; HttpOnly; Path=/\r\nSet-Cookie: sess=1; HttpOnly; Path=/\r\n", LOGIN),
+            "/show" => ("", SHOW),
+            "/marker" => ("", MARKER),
+            "/button" => ("", BUTTON),
+            "/call" => ("", CALL),
+            "/camera" => ("", CAMERA),
+            "/heavy" => ("", HEAVY),
+            "/file" => ("Content-Disposition: attachment; filename=\"duck.txt\"\r\n", "quack"),
+            _ => ("", "<title>DONE</title>"),
+        };
+        (extra.to_string(), body.to_string())
+    });
+    let body = body.replace("COOKIES", &header("cookie"));
+    let cache = if extra.contains("Cache-Control:") { "" } else { "Cache-Control: no-store\r\n" };
     let _ = conn.write_all(
-        format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nConnection: close\r\n{extra}Content-Length: {}\r\n\r\n{body}", body.len())
+        format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{cache}Connection: close\r\n{extra}Content-Length: {}\r\n\r\n{body}", body.len())
             .as_bytes(),
     );
 }
@@ -122,6 +142,25 @@ thread_local! {
     static MORE_ARGS: RefCell<String> = const { RefCell::new(String::new()) };
     /// Page calls answered, by call id.
     static ANSWERS: RefCell<HashMap<String, Value>> = RefCell::default();
+    /// What the person presses in Ducky's own box, and what the box asked them.
+    static PRESSES_YES: Cell<bool> = const { Cell::new(false) };
+    static ASKED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Stands in for the person at [`guard::confirmed`].
+pub(super) fn person_says(question: &str) -> bool {
+    ASKED.with(|a| a.borrow_mut().push(question.to_string()));
+    PRESSES_YES.get()
+}
+
+/// From now on the person presses Yes, or No (the default).
+pub(super) fn person_presses(yes: bool) {
+    PRESSES_YES.set(yes);
+}
+
+/// The questions the person was asked since the last look.
+pub(super) fn questions() -> Vec<String> {
+    ASKED.take()
 }
 
 /// `ui::answer` passes every answer here: a test has no app page to get it.
@@ -131,15 +170,31 @@ pub(in super::super) fn answered(id: &str, outcome: &Result<Value, String>) {
 }
 
 /// A page call and its answer, given at once or when WebView2 has it.
-fn ask(name: &str, args: &[Value]) -> Value {
+pub(super) fn ask(name: &str, args: &[Value]) -> Value {
     let id = format!("live-{}", unique());
     assert!(call(&id, name, args), "{name} is no pane call");
     let answer = wait_for(Duration::from_secs(30), || ANSWERS.with(|a| a.borrow_mut().remove(&id)));
     answer.unwrap_or_else(|| panic!("no answer to {name}"))
 }
 
-fn devtools_on(tab: &str, method: &str, params: Value) -> Value {
+pub(super) fn devtools_on(tab: &str, method: &str, params: Value) -> Value {
     ask("browser_pane_command", &[json!(tab), json!("devtools"), json!({"method": method, "params": params})])
+}
+
+/// Click into `/button` and type, as the Browser plugin does (`_focused`, `_click_ref`).
+pub(super) fn click_and_type(tab: &str, text: &str) {
+    let says = |want: &str| {
+        let title = || with(|p| p.get(tab).map(|x| x.title.clone())).unwrap_or_default();
+        assert!(wait_for(Duration::from_secs(10), || (title() == want).then_some(())).is_some(), "{} instead of {want}", title());
+    };
+    assert_eq!(devtools_on(tab, "Emulation.setFocusEmulationEnabled", json!({"enabled": true}))["ok"], json!(true));
+    for (kind, button) in [("mouseMoved", "none"), ("mousePressed", "left"), ("mouseReleased", "left")] {
+        let mouse = json!({"type": kind, "x": 100, "y": 100, "button": button, "clickCount": 1});
+        assert_eq!(devtools_on(tab, "Input.dispatchMouseEvent", mouse)["ok"], json!(true));
+    }
+    says("DONE clicked");
+    assert_eq!(devtools_on(tab, "Input.insertText", json!({"text": text}))["ok"], json!(true));
+    says(&format!("DONE typed {text}"));
 }
 
 /// The test's own browser flags, after the product's.
@@ -147,37 +202,19 @@ pub(super) fn more_args() -> String {
     MORE_ARGS.with(|a| a.borrow().clone())
 }
 
-/// Run this thread's window messages, which WebView2 answers through, until `done` has a value.
-fn wait_for<T>(limit: Duration, mut done: impl FnMut() -> Option<T>) -> Option<T> {
-    let end = Instant::now() + limit;
-    loop {
-        let mut msg = MSG::default();
-        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
-            unsafe { DispatchMessageW(&msg) };
-        }
-        if let Some(v) = done() {
-            return Some(v);
-        }
-        if Instant::now() > end {
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
 /// One test's PC: Ducky's data folder and the website, both gone when the test ends.
-struct Pc {
-    local: PathBuf,
-    site: Site,
+pub(super) struct Pc {
+    pub(super) local: PathBuf,
+    pub(super) site: Site,
 }
 
 impl Pc {
-    fn new() -> Pc {
+    pub(super) fn new() -> Pc {
         Pc::with_args(|_| String::new())
     }
 
     /// `more(port)`: browser flags for this test beside the product's.
-    fn with_args(more: impl FnOnce(u16) -> String) -> Pc {
+    pub(super) fn with_args(more: impl FnOnce(u16) -> String) -> Pc {
         let local = std::env::temp_dir().join(format!("ducky-browser-live-{}-{}", std::process::id(), unique()));
         std::fs::create_dir_all(&local).unwrap();
         let site = Site::start();
@@ -196,13 +233,13 @@ impl Pc {
         pc
     }
 
-    fn url(&self, path: &str) -> String {
+    pub(super) fn url(&self, path: &str) -> String {
         format!("http://127.0.0.1:{}{path}", self.site.port)
     }
 
     /// Ducky's window side, as after a start: nothing open yet, a window nobody sees, and the
     /// backend's word that nobody is signed in.
-    fn start(&self) {
+    pub(super) fn start(&self) {
         drop(UiHost::new(Vec::new()));
         let wake = create_msg_window().unwrap();
         let main = unsafe {
@@ -213,24 +250,29 @@ impl Pc {
     }
 
     /// Open `path` of the website (or a whole address) in a page tab and wait for its answer:
-    /// its title, once it says DONE. `logins`: the Browser's setting.
-    fn page(&self, tab: &str, path: &str, logins: &str) -> String {
+    /// its title, once it says DONE. `logins`: the words of the Browser's setting.
+    pub(super) fn page(&self, tab: &str, path: &str, logins: &str) -> String {
+        self.open(tab, path, logins);
+        self.answer(tab)
+    }
+
+    /// The same without waiting: a page that isn't expected to load.
+    pub(super) fn open(&self, tab: &str, path: &str, logins: &str) {
         let url = if path.starts_with('/') { self.url(path) } else { path.to_string() };
         with(|p| p.get(tab).map(|x| x.title.clear()));
         let answer = open(tab, &url, "main", logins);
         assert_eq!(answer["ok"], json!(true), "{answer}");
         with(|p| p.get(tab).map(|x| x.take_focus = false)); // never this PC's focus
         set_bounds(tab, [0.0, 0.0, 1200.0, 800.0], [1200.0, 800.0], true, "", Vec::new());
-        self.answer(tab)
     }
 
     /// The tab goes to the background, as when the person looks at another one.
-    fn hide(&self, tab: &str) {
+    pub(super) fn hide(&self, tab: &str) {
         set_bounds(tab, [0.0; 4], [1200.0, 800.0], false, "hidden", Vec::new());
     }
 
     /// The next page's answer in a tab.
-    fn answer(&self, tab: &str) -> String {
+    pub(super) fn answer(&self, tab: &str) -> String {
         let title = wait_for(Duration::from_secs(60), || {
             let (title, failed) = with(|p| p.get(tab).map(|x| (x.title.clone(), x.failed.clone())))?;
             assert_eq!(failed, "", "{tab}");
@@ -239,13 +281,32 @@ impl Pc {
         title.unwrap_or_else(|| panic!("no answer: {:?}", with(|p| p.get(tab).map(|x| x.state()))))
     }
 
-    /// Close every page and wait until the browser let go of its folder. False: it never did.
-    fn quit(&self) -> bool {
-        let gone = with(std::mem::take);
-        for pane in gone.list {
-            destroy(pane);
+    /// Ducky closes as it does for the person, and the browser lets go of its folder. False: it
+    /// never did.
+    pub(super) fn quit(&self) -> bool {
+        close_all()();
+        self.gone()
+    }
+
+    /// Ducky ends after its window went, and the pages with it: what the window's X does.
+    pub(super) fn quit_after_its_window(&self) {
+        if let Some(main) = ui(|u| u.main.take()).flatten() {
+            let _ = unsafe { DestroyWindow(main) };
         }
-        drop(gone.env);
+        assert!(self.quit(), "the browser never closed");
+    }
+
+    /// Ducky is killed: nothing is said, noted or locked. (Its pages do close, as they do when
+    /// their program is gone.)
+    pub(super) fn kill(&self) -> bool {
+        let dead = with(std::mem::take);
+        dead.list.into_iter().for_each(destroy);
+        drop(dead.env);
+        lock::killed();
+        self.gone()
+    }
+
+    fn gone(&self) -> bool {
         for window in ui(|u| [u.main.take(), Some(std::mem::take(&mut u.msg_hwnd))]).into_iter().flatten().flatten() {
             let _ = unsafe { DestroyWindow(window) };
         }
@@ -253,7 +314,7 @@ impl Pc {
     }
 
     /// Quit Ducky and start it again.
-    fn restart(&self) {
+    pub(super) fn restart(&self) {
         assert!(self.quit(), "the browser never closed");
         self.start();
     }
@@ -301,7 +362,7 @@ impl Other {
 #[ignore = "starts a real WebView2"]
 fn live_other_ducky() {
     let Some(port) = std::env::var(OTHER).ok().and_then(|p| p.parse().ok()) else { return };
-    let pc = Pc::on(std::env::var_os("LOCALAPPDATA").unwrap().into(), Site { port, hits: Default::default() }, "");
+    let pc = Pc::on(std::env::var_os("LOCALAPPDATA").unwrap().into(), Site { port, ..Site::default() }, "");
     assert_eq!(pc.page(TAB, "/login", "keep"), "DONE signed in");
     println!("\nOPEN");
     let (told, quit) = std::sync::mpsc::channel();
@@ -320,7 +381,7 @@ fn unique() -> u32 {
 }
 
 /// Every account's profile folder under this test's app data.
-fn folders(local: &Path) -> Vec<PathBuf> {
+pub(super) fn folders(local: &Path) -> Vec<PathBuf> {
     let list = std::fs::read_dir(local.join("UEFN-Ducky").join("browser_logins"));
     list.into_iter().flatten().flatten().map(|e| e.path()).collect()
 }
@@ -330,11 +391,21 @@ fn folders(local: &Path) -> Vec<PathBuf> {
 fn live_saved_login_survives_restart() {
     let pc = Pc::new();
     assert_eq!(pc.page(TAB, "/login", "keep"), "DONE signed in");
-    assert!(pc.quit(), "the browser never closed");
-    // A Ducky before this one, started in between, deletes the logins it finds in its own folder.
-    forget_unlocked_logins();
-    pc.start();
-    assert_eq!(pc.page(TAB, "/show", "keep"), BACK);
+    pc.restart();
+    assert_eq!(pc.page(TAB, "/show", "keep"), KEPT);
+}
+
+#[test]
+#[ignore = "starts a real WebView2"]
+fn live_private_beside_saved() {
+    let pc = Pc::new();
+    let private = "plugin:browser:browser~privatek3x9q::t1";
+    assert_eq!(pc.page(TAB, "/login", "keep"), "DONE signed in");
+    assert_eq!(pc.page(private, "/show", "keep"), LOST, "signed out beside the signed-in window");
+    assert_eq!(pc.page(private, "/login", "keep"), "DONE signed in");
+    close(private);
+    assert_eq!(pc.page(private, "/show", "keep"), LOST, "closing the private window ends its session");
+    assert_eq!(pc.page(TAB, "/show", "keep"), KEPT);
 }
 
 #[test]
@@ -357,7 +428,7 @@ fn live_second_ducky_waits_for_the_first() {
     let note = || with(|p| p.get(TAB).map(|x| x.note.clone())).filter(|note| !note.is_empty());
     assert_eq!(wait_for(Duration::from_secs(10), note).as_deref(), Some("Finishing your last session…"));
     first.quit();
-    assert_eq!(pc.answer(TAB), BACK, "signed in, as the first one left it");
+    assert_eq!(pc.answer(TAB), KEPT, "signed in, as the first one left it");
     assert_eq!(note(), None);
 }
 
@@ -370,7 +441,7 @@ fn live_a_profile_that_stays_open_elsewhere_is_said() {
     let failed = || with(|p| p.get(TAB).map(|x| x.failed.clone())).filter(|failed| !failed.is_empty());
     assert!(wait_for(Duration::from_secs(30), failed).is_some_and(|why| why.starts_with("Another UEFN Ducky still has")));
     first.quit();
-    assert_eq!(pc.page(TAB, "/show", "keep"), BACK, "opening the page again is enough");
+    assert_eq!(pc.page(TAB, "/show", "keep"), KEPT, "opening the page again is enough");
 }
 
 #[test]
@@ -443,7 +514,7 @@ fn live_remote_debugging_never_gets_the_logins() {
     std::env::remove_var("UEFN_DUCKY_BROWSER_CDP");
     assert_eq!((seen.as_str(), port), (LOST, true));
     pc.restart();
-    assert_eq!(pc.page(TAB, "/show", "keep"), BACK);
+    assert_eq!(pc.page(TAB, "/show", "keep"), KEPT);
 }
 
 #[test]
@@ -462,11 +533,13 @@ fn live_two_accounts_see_only_their_own_logins() {
     let pc = Pc::new();
     account_is(ALICE);
     assert_eq!(pc.page(TAB, "/login", "keep"), "DONE signed in");
+    let gone = || with(|p| p.list.is_empty()).then_some(());
     account_is(BOB);
-    assert!(with(|p| p.list.is_empty()), "Alice's page closed with her account");
+    assert!(wait_for(Duration::from_secs(5), gone).is_some(), "Alice's page closed with her account");
     assert_eq!(pc.page(TAB, "/show", "keep"), LOST);
     account_is(ALICE);
-    assert_eq!(pc.page(TAB, "/show", "keep"), BACK);
+    assert!(wait_for(Duration::from_secs(5), gone).is_some());
+    assert_eq!(pc.page(TAB, "/show", "keep"), KEPT);
 }
 
 #[test]
@@ -477,7 +550,7 @@ fn live_first_sign_in_keeps_logins() {
     assert_eq!(pc.page(TAB, "/show", "keep"), KEPT);
     with(|p| p.get(TAB).map(|x| x.title.clear()));
     account_is(ALICE);
-    assert_eq!(pc.answer(TAB), BACK, "the open page came back signed in");
+    assert_eq!(pc.answer(TAB), KEPT, "the open page came back signed in");
     assert_eq!(folders(&pc.local).len(), 1, "the signed-out folder became the account's");
 }
 
@@ -521,21 +594,12 @@ fn live_agent_tools_still_work() {
     assert_eq!(pc.page(TAB, "/button", "keep"), "DONE ready");
     let read = devtools_on(TAB, "Runtime.evaluate", json!({"expression": "Promise.resolve(location.pathname)", "awaitPromise": true, "returnByValue": true}));
     assert_eq!(read["reply"]["result"]["value"], json!("/button"), "{read}");
-    let title = || with(|p| p.get(TAB).map(|x| x.title.clone())).unwrap_or_default();
-    // As the Browser plugin clicks (`_focused`, `_click_ref`).
-    assert_eq!(devtools_on(TAB, "Emulation.setFocusEmulationEnabled", json!({"enabled": true}))["ok"], json!(true));
-    for (kind, button) in [("mouseMoved", "none"), ("mousePressed", "left"), ("mouseReleased", "left")] {
-        let mouse = json!({"type": kind, "x": 100, "y": 100, "button": button, "clickCount": 1});
-        assert_eq!(devtools_on(TAB, "Input.dispatchMouseEvent", mouse)["ok"], json!(true));
-    }
-    assert!(wait_for(Duration::from_secs(10), || (title() == "DONE clicked").then_some(())).is_some(), "{}", title());
-    assert_eq!(devtools_on(TAB, "Input.insertText", json!({"text": "duck"}))["ok"], json!(true));
-    assert!(wait_for(Duration::from_secs(10), || (title() == "DONE typed duck").then_some(())).is_some(), "{}", title());
+    click_and_type(TAB, "duck");
     let shot = devtools_on(TAB, "Page.captureScreenshot", json!({"format": "png"}));
     assert!(shot["reply"]["data"].as_str().is_some_and(|png| png.len() > 1000), "{shot}");
 }
 
-fn refused_in(tab: &str) -> String {
+pub(super) fn refused_in(tab: &str) -> String {
     with(|p| p.get(tab).map(|x| x.refused.clone())).unwrap_or_default()
 }
 

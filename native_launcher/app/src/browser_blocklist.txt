@@ -1,5 +1,7 @@
-# Ad, tracker and malvertising hosts the Browser never loads (browser_pane.rs BLOCKLIST).
-# One host per line; every subdomain is blocked too. NEVER_BLOCK in browser_pane.rs wins.
+# Ad, tracker and malvertising hosts the Browser never loads (browser_shield.rs BLOCKLIST),
+# written by hand for Ducky. build/browser_shield/make_rules.py puts them first in
+# browser_shield/rules.json; every host here stays blocked whatever the bigger lists say.
+# One host per line; every subdomain is blocked too. NEVER_BLOCK in browser_shield.rs wins.
 # Left out on purpose: connect.facebook.net (Facebook sign-in buttons), imasdk.googleapis.com
 # (video players wait on it), anything a page needs to draw.
 

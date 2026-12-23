@@ -80,9 +80,10 @@ _JS_API: dict[str, str] = {
         appdata_delete appdata_delete_project appdata_open appdata_overview appdata_projects
         appdata_sweep begin_native_window_move
         begin_native_window_resize bind_tk_root bind_window browser_clear_browsing_data
-        browser_pane_close browser_pane_command browser_pane_hide_all browser_pane_list
+        browser_pane_close browser_pane_command browser_pane_logins browser_pane_hide_all browser_pane_list
         browser_pane_navigate browser_pane_open browser_pane_set_bounds browser_pane_snapshot
-        browser_pane_state browser_runtime_info browser_site_security cache_font
+        browser_pane_state browser_runtime_info browser_site_ask browser_site_remove
+        browser_site_security browser_sites_list cache_font
         capture_list_shield claim_tab
         close_uefn crash_report_delete crash_report_send
         crash_reports direct_rtc_answer direct_rtc_connect

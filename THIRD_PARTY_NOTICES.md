@@ -94,6 +94,17 @@ lands under `%LOCALAPPDATA%\UEFN-Ducky\tools\sandbox\`.
   `autobuild-2026-08-31-13-27` (https://github.com/BtbN/FFmpeg-Builds). Running from source
   (not packaged) downloads the same pinned build into `%LOCALAPPDATA%\UEFN-Ducky\tools\ffmpeg\`.
 
+### Ad and tracker lists of the Browser: EasyList, EasyPrivacy, AdAway
+- **EasyList** and **EasyPrivacy** — © The EasyList authors (https://easylist.to/), used under
+  **CC BY-SA 3.0** (https://creativecommons.org/licenses/by-sa/3.0/).
+- **AdAway default blocklist** — © Kicelo, Dominik Schuermann and contributors
+  (https://github.com/AdAway/adaway.github.io/), **CC BY 3.0**
+  (https://creativecommons.org/licenses/by/3.0/).
+- **Changed:** only the entries that name a whole site are kept, merged with Ducky's own list and
+  written as browser rules (`native_launcher/app/src/browser_shield/rules.json`). That file is an
+  adaptation and is itself available under CC BY-SA 3.0; the rest of Ducky is not affected.
+  Versions, dates and how it is made: `build/browser_shield/LICENSES.txt`.
+
 ### Skill and tool search: potion-base-8M, NumPy, Hugging Face Tokenizers
 - **potion-base-8M** (MinishLab, https://huggingface.co/minishlab/potion-base-8M) — **License:** MIT.
   A model2vec static embedding distilled from BAAI `bge-base-en-v1.5` (MIT). Shipped as

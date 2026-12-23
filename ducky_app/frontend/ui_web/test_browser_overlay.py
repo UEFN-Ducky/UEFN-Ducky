@@ -134,16 +134,52 @@ def test_hide_all_panes_empty() -> None:
     assert hide_all_panes() == {"ok": True, "hidden": 0}
 
 
-def test_cdp_off_by_default(monkeypatch) -> None:
+def test_cdp_off_by_default_and_no_pref_turns_it_on(monkeypatch, tmp_path) -> None:
     from frontend.ui_web import browser_overlay as bo
 
     monkeypatch.delenv("UEFN_DUCKY_BROWSER_CDP", raising=False)
+    monkeypatch.setattr("backend.skills.discovery.appdata_dir", lambda: tmp_path)
     monkeypatch.setattr(
         "frontend.ui_web.plugin_host_api.prefs_plugin_get",
-        lambda _pid: {},
+        lambda _pid: {"enableCdp": True},
     )
     assert bo.cdp_enabled() is False
     assert bo.additional_browser_arguments() == ""
+    assert bo.runtime_info()["cdp_enabled"] is False
+
+
+def test_a_written_agent_sites_pref_changes_nothing(monkeypatch) -> None:
+    """Any plugin can write prefs: only the launcher's list lets agents use a site."""
+    from frontend.ui_web import browser_overlay as bo
+
+    monkeypatch.setattr(
+        "frontend.ui_web.plugin_host_api.prefs_plugin_get",
+        lambda _pid: {"agentSites": "*"},
+    )
+    # On Windows these names ask the launcher; here this process's own answers count.
+    own = {name: getattr(bo, "_webview2", {}).get(name, getattr(bo, name))
+           for name in ("agent_sites", "ask_site", "remove_site")}
+    assert own["agent_sites"]() == []
+    monkeypatch.setattr(bo, "agent_sites", own["agent_sites"])
+    assert not bo.script_allowed("https://x.com/home")
+    assert bo.script_allowed("https://www.youtube.com/watch?v=1")
+    assert own["ask_site"]("x.com", "chat-1") == "The Browser needs Windows for now"
+    assert own["remove_site"]("x.com") == "The Browser needs Windows for now"
+
+
+def test_pages_hosted_here_are_private_in_a_folder_without_logins(monkeypatch, tmp_path) -> None:
+    from frontend.ui_web import browser_overlay as bo
+
+    monkeypatch.setattr("backend.skills.discovery.appdata_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        "frontend.ui_web.plugin_host_api.prefs_plugin_get",
+        lambda _pid: {"keepLogins": True},
+    )
+    assert bo.user_data_dir() == str(tmp_path / "webview2_browser_private")
+    assert not hasattr(bo, "profile_mode") and not hasattr(bo, "_mode")
+    info = bo.runtime_info()
+    assert info["logins"] == "private"
+    assert "Logins kept in memory only (InPrivate), nothing written to disk" in info["protections"]
 
 
 def test_cdp_enabled_via_env(monkeypatch) -> None:

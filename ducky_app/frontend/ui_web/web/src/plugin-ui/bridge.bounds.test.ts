@@ -7,7 +7,11 @@ const api = vi.hoisted(() => ({
 }));
 vi.mock("../hooks/usePanelApi", () => ({ getApi: () => api, isRemote: () => false }));
 
-import { beginBrowserPaneMount, hideBrowserPaneOnUnmount, paneCoverer, pushBrowserPaneBounds } from "./bridge";
+import {
+  beginBrowserPaneMount, clearBrowserPaneBounds, handleBridgeRequest, hideBrowserPaneOnUnmount, paneCoverer,
+  pushBrowserPaneBounds, pushOwnBrowserPanes,
+} from "./bridge";
+import { BRIDGE_CHANNEL } from "./constants";
 
 const TAB = "plugin:browser:main";
 /** The long fake-timer loops below get room to finish on a busy PC (their checks are counts). */
@@ -122,6 +126,72 @@ it("the tour card over the page is cut out of it; the page stays up", async () =
   hideBrowserPaneOnUnmount(tab);
   expect(call[7]).toBe(true);
   expect(call[9]).toEqual([[300, 50, 340, 170]]);
+});
+
+it("ten page tabs cost one layout read a frame, and only the one on screen is tracked", async () => {
+  const tab = "plugin:browser:ten";
+  const el = frame();
+  const measure = el.getBoundingClientRect;
+  let reads = 0;
+  el.getBoundingClientRect = () => { reads++; return measure(); };
+  document.elementFromPoint = () => el;
+  const ctx = { pluginId: "browser", panelId: "ten", tabId: tab, iframe: el } as never;
+  const bounds = (page: string, visible: boolean) => handleBridgeRequest(ctx, {
+    channel: BRIDGE_CHANNEL, id: "1", method: "browser.bounds",
+    params: { tab: page, x: 0, y: 40, width: 800, height: 560, visible },
+  } as never);
+  const sent = () => api.browser_pane_set_bounds.mock.calls.length;
+  const frames = async (n: number) => {
+    for (let i = 0; i < n; i++) {
+      pushOwnBrowserPanes(tab, el);
+      await vi.advanceTimersByTimeAsync(16);
+    }
+  };
+  for (let i = 0; i < 10; i++) await bounds(`t${i}`, i === 0);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(sent()).toBe(10); // each told once: one shown, nine hidden
+
+  reads = 0;
+  await frames(50);
+  expect(reads).toBe(50);
+  expect(sent()).toBe(10); // nothing moved: nothing sent
+
+  rect = { ...rect, x: 60 };
+  await frames(20);
+  expect(sent()).toBe(11); // the page on screen follows; the hidden ones aren't sent
+  expect(api.browser_pane_set_bounds.mock.calls.at(-1)?.[0]).toBe(`${tab}::t0`);
+
+  await bounds("t0", false);
+  await frames(20);
+  expect(sent()).toBe(12); // hiding it tells the launcher once
+  expect(api.browser_pane_set_bounds.mock.calls.at(-1)?.[7]).toBe(false);
+
+  reads = 0;
+  await frames(20);
+  expect(reads).toBe(0); // nothing on screen: no frame reads the layout
+  expect(sent()).toBe(12);
+  clearBrowserPaneBounds(tab);
+});
+
+it("a hidden page tab whose last word was lost is told once more, then left alone", async () => {
+  const tab = "plugin:browser:lost";
+  const el = frame();
+  document.elementFromPoint = () => el;
+  const ctx = { pluginId: "browser", panelId: "lost", tabId: tab, iframe: el } as never;
+  api.browser_pane_set_bounds.mockImplementationOnce(async () => ({ ok: false }));
+  await handleBridgeRequest(ctx, {
+    channel: BRIDGE_CHANNEL, id: "1", method: "browser.bounds",
+    params: { tab: "t1", x: 0, y: 0, width: 800, height: 600, visible: false },
+  } as never);
+  await vi.advanceTimersByTimeAsync(0);
+  for (let i = 0; i < 10; i++) {
+    pushOwnBrowserPanes(tab, el);
+    await vi.advanceTimersByTimeAsync(16);
+  }
+  const calls = api.browser_pane_set_bounds.mock.calls.filter((c: unknown[]) => c[0] === `${tab}::t1`);
+  expect(calls.length).toBe(2);
+  expect(calls.every((c: unknown[]) => c[7] === false)).toBe(true);
+  clearBrowserPaneBounds(tab);
 });
 
 it("a sub-pixel jitter sends nothing; a moved pane sends once", async () => {

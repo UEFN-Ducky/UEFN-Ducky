@@ -112,6 +112,9 @@
  ],
  "browser_pane_hide_all": [],
  "browser_pane_list": [],
+ "browser_pane_logins": [
+  "action='state'"
+ ],
  "browser_pane_navigate": [
   "pane_id",
   "url"
@@ -141,9 +144,17 @@
   "pane_id"
  ],
  "browser_runtime_info": [],
+ "browser_site_ask": [
+  "host",
+  "conv_id=''"
+ ],
+ "browser_site_remove": [
+  "host"
+ ],
  "browser_site_security": [
   "pane_id=''"
  ],
+ "browser_sites_list": [],
  "cache_font": [
   "family=''"
  ],

@@ -3,14 +3,20 @@
 //!
 //! A child of `browser_pane.rs`, which holds the panes.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use backend::api::account::vault::browser_running;
 use backend::store::account::LOCAL;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
-use webview2_com::{CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler};
+use webview2_com::{
+    CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    NewBrowserVersionAvailableEventHandler,
+};
 use windows::core::{Interface, HSTRING, PCWSTR};
+use windows::Win32::Foundation::HWND;
 
 use super::{fail, on_controller, push_state, with};
 use crate::{BROWSER_ARGS_ENV, NO_GPU};
@@ -28,24 +34,62 @@ const PROFILE_FOLDER: &str = "browser_logins";
 /// The folder in place of the account's while remote debugging is on: every program on this PC
 /// reaches that port, so no login may be behind it.
 const REMOTE_FOLDER: &str = "_remote";
+/// The folder while the account's logins are locked: a page opened meanwhile never writes a
+/// file beside the sealed ones.
+const PRIVATE_FOLDER: &str = "_private";
 const CDP_ENV: &str = "UEFN_DUCKY_BROWSER_CDP";
 /// WebRTC may use the public address only: a page can't read the PC's local network IPs. And a
 /// website that calls a program on this PC or its network has to ask, as in Chrome: WebView2
 /// leaves that check off by itself. `browser_guard.rs` answers no.
-pub(super) const FLAGS: &str = "--force-webrtc-ip-handling-policy=default_public_interface_only --enable-features=msWebViewAllowLocalNetworkAccessChecks";
+/// The cache is held to 250 MB: left alone it grows to a share of the disk.
+pub(super) const FLAGS: &str = "--force-webrtc-ip-handling-policy=default_public_interface_only --enable-features=msWebViewAllowLocalNetworkAccessChecks --disk-cache-size=262144000";
+
+thread_local! {
+    /// The account and folder the browser was last started on: it keeps that folder until it
+    /// starts again, whatever the lock says meanwhile.
+    static IN_USE: RefCell<Option<(String, PathBuf)>> = const { RefCell::new(None) };
+}
+
+/// Set once the installed WebView2 has a newer version than the running browser.
+static NEWER: AtomicBool = AtomicBool::new(false);
 
 /// A folder per Ducky account ([`LOCAL`] while nobody is signed in).
 fn profiles() -> PathBuf {
     super::super::app_data().join(PROFILE_FOLDER)
 }
 
-fn folder(account: &str) -> PathBuf {
-    profiles().join(if cdp_enabled() { REMOTE_FOLDER } else { account })
+/// Which folder a browser started now opens.
+fn choose(root: &Path, account: &str, remote: bool, locked: bool) -> PathBuf {
+    root.join(if remote {
+        REMOTE_FOLDER
+    } else if locked {
+        PRIVATE_FOLDER
+    } else {
+        account
+    })
 }
 
-/// The signed-in account's logins, site data and cache. None until the backend said who it is.
+fn folder() -> Option<PathBuf> {
+    let account = with(|p| p.account.clone())?;
+    Some(choose(&profiles(), &account, cdp_enabled(), super::lock::locked()))
+}
+
+/// The signed-in account's own folder, also while its logins are locked or remote debugging
+/// is on. None until the backend said who it is.
+pub(super) fn account_dir() -> Option<PathBuf> {
+    with(|p| p.account.clone()).map(|account| profiles().join(account))
+}
+
+/// The folder the browser uses now, or would open if it started now.
 pub(super) fn profile_dir() -> Option<PathBuf> {
-    with(|p| p.account.clone()).map(|account| folder(&account))
+    let account = with(|p| p.account.clone())?;
+    let used = IN_USE.with(|u| u.borrow().clone()).filter(|(who, _)| *who == account);
+    used.map(|(_, dir)| dir).or_else(folder)
+}
+
+/// The installed WebView2 is newer than the one running: a restart of Ducky brings it.
+pub(super) fn newer_engine() -> bool {
+    NEWER.load(Ordering::Relaxed)
 }
 
 /// Wait until no browser has `profile` open. False: one still does.
@@ -92,19 +136,45 @@ pub(super) fn cdp_enabled() -> bool {
 }
 
 pub(super) fn start_env() {
-    let Some(account) = with(|p| p.account.clone()) else {
+    let (Some(account), Some(profile)) = (with(|p| p.account.clone()), folder()) else {
         return with(|p| p.env_starting = false); // `account_is` starts it
     };
-    let (root, profile, wake) = (profiles(), folder(&account), super::super::wake_hwnd());
+    IN_USE.with(|u| *u.borrow_mut() = Some((account.clone(), profile.clone())));
+    // The saved logins are in there: this Ducky has them alone from here on.
+    let claims = account_dir().as_ref() == Some(&profile) && !super::lock::owns();
+    let (root, shield, wake) = (profiles(), super::shield::root(), super::super::wake_hwnd());
     std::thread::spawn(move || {
+        let waiting = || super::super::capture::on_ui_from(wake, || say_waiting(CLOSING));
+        super::shield::check_folders(&shield);
         take_over_signed_out(&root, &account);
         let mut free = wait_free(&profile, Duration::from_secs(1));
         if !free {
-            super::super::capture::on_ui_from(wake, || say_waiting(CLOSING));
+            waiting();
             free = wait_free(&profile, HELD_WAIT);
         }
-        super::super::capture::on_ui_from(wake, move || if free { open_env(account) } else { on_env(&account, Err(HELD)) });
+        let claim = if free && claims { super::lock::claim(&profile, waiting) } else { None };
+        let held = !free || (claims && claim.is_none());
+        super::super::capture::on_ui_from(wake, move || {
+            if held {
+                on_env(&profile, Err(HELD));
+            } else if claim.is_none_or(|claim| super::lock::claimed(&profile, claim)) {
+                open_env(profile);
+            } else {
+                again();
+            }
+        });
     });
+}
+
+/// The folder isn't the one to open any more: its logins were locked meanwhile, or someone else
+/// signed in. The pages that waited start from the beginning.
+fn again() {
+    let waiting = with(|p| {
+        p.env_starting = false;
+        std::mem::take(&mut p.waiting)
+    });
+    waiting.iter().for_each(|id| super::start(id));
+    super::warm::env_is(None);
 }
 
 /// Start a browser with `flags` alone. WebView2 adds what this variable holds, or without it
@@ -122,9 +192,9 @@ fn with_only<R>(flags: &str, start: impl FnOnce() -> R) -> R {
     started
 }
 
-fn open_env(account: String) {
-    let dir = folder(&account);
+fn open_env(dir: PathBuf) {
     let _ = std::fs::create_dir_all(&dir);
+    NEWER.store(false, Ordering::Relaxed); // this one starts the newest there is
     let options = CoreWebView2EnvironmentOptions::default();
     let mut args = FLAGS.to_string();
     if std::env::var(BROWSER_ARGS_ENV).is_ok_and(|window| window.contains(NO_GPU)) {
@@ -140,12 +210,14 @@ fn open_env(account: String) {
         options.set_additional_browser_arguments(args.clone());
         // Alone: another program with the same options would join this browser and act as the person.
         options.set_exclusive_user_data_folder_access(true);
+        // For the blocker's own rules only: no other extension is ever added.
+        options.set_are_browser_extensions_enabled(true);
     }
     let options: ICoreWebView2EnvironmentOptions = options.into();
-    let who = account.clone();
+    let opens = dir.clone();
     let done = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
         move |res: windows::core::Result<()>, env: Option<ICoreWebView2Environment>| {
-            on_env(&who, res.ok().and(env).ok_or(INIT_FAILED));
+            on_env(&opens, res.ok().and(env).ok_or(INIT_FAILED));
             Ok(())
         },
     ));
@@ -153,13 +225,16 @@ fn open_env(account: String) {
         CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &HSTRING::from(dir.as_os_str()), &options, &done)
     });
     if started.is_err() {
-        on_env(&account, Err(INIT_FAILED));
+        on_env(&dir, Err(INIT_FAILED));
     }
 }
 
-fn on_env(account: &str, env: Result<ICoreWebView2Environment, &str>) {
-    if with(|p| p.account.as_deref() != Some(account)) {
-        return start_env(); // someone else signed in meanwhile: their folder
+fn on_env(dir: &Path, env: Result<ICoreWebView2Environment, &str>) {
+    if folder().as_deref() != Some(dir) {
+        return again();
+    }
+    if let Ok(e) = &env {
+        watch_version(e);
     }
     let waiting = with(|p| {
         p.env_starting = false;
@@ -177,26 +252,46 @@ fn on_env(account: &str, env: Result<ICoreWebView2Environment, &str>) {
             }
         }
     }
+    // After the pages: with one waiting there is nothing to warm.
+    super::warm::env_is(env.ok());
+}
+
+fn watch_version(env: &ICoreWebView2Environment) {
+    let handler = NewBrowserVersionAvailableEventHandler::create(Box::new(|_, _| {
+        NEWER.store(true, Ordering::Relaxed);
+        Ok(())
+    }));
+    let mut token = Default::default();
+    let _ = unsafe { env.add_NewBrowserVersionAvailable(&handler, &mut token) };
+}
+
+/// A control in `host`, saved or InPrivate. `done` gets it, or None when it could not start.
+pub(super) fn make_controller(
+    env: &ICoreWebView2Environment,
+    host: HWND,
+    private: bool,
+    done: impl FnOnce(Option<ICoreWebView2Controller>) + 'static,
+) -> windows::core::Result<()> {
+    unsafe {
+        let env10 = env.cast::<ICoreWebView2Environment10>()?;
+        let opts = env10.CreateCoreWebView2ControllerOptions()?;
+        opts.SetIsInPrivateModeEnabled(private)?;
+        let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+            move |res: windows::core::Result<()>, ctrl: Option<ICoreWebView2Controller>| {
+                done(res.ok().and(ctrl));
+                Ok(())
+            },
+        ));
+        env10.CreateCoreWebView2ControllerWithOptions(host, &opts, &handler)
+    }
 }
 
 pub(super) fn create_controller(id: &str, env: &ICoreWebView2Environment) {
     let Some((host, gen, private)) = with(|p| p.get(id).filter(|x| x.controller.is_none()).map(|x| (x.host, x.gen, x.private))) else {
         return;
     };
-    let started = (|| unsafe {
-        let env10 = env.cast::<ICoreWebView2Environment10>()?;
-        let opts = env10.CreateCoreWebView2ControllerOptions()?;
-        opts.SetIsInPrivateModeEnabled(private)?;
-        let key = id.to_string();
-        let done = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
-            move |res: windows::core::Result<()>, ctrl: Option<ICoreWebView2Controller>| {
-                on_controller(&key, gen, res.ok().and(ctrl));
-                Ok(())
-            },
-        ));
-        env10.CreateCoreWebView2ControllerWithOptions(host, &opts, &done)
-    })();
-    if started.is_err() {
+    let key = id.to_string();
+    if make_controller(env, host, private, move |ctrl| on_controller(&key, gen, ctrl)).is_err() {
         fail(id, gen, SESSION_FAILED);
     }
 }
@@ -224,5 +319,20 @@ mod tests {
         take_over_signed_out(&root, "a_2");
         assert!(has(LOCAL) && !root.join("a_2").exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_locked_account_browses_in_a_folder_of_its_own() {
+        let root = Path::new("logins");
+        assert_eq!(choose(root, "a_1", false, false), root.join("a_1"));
+        assert_eq!(choose(root, "a_1", false, true), root.join(PRIVATE_FOLDER));
+        // Remote debugging never reaches an account's folder, locked or not.
+        assert_eq!(choose(root, "a_1", true, false), root.join(REMOTE_FOLDER));
+        assert_eq!(choose(root, "a_1", true, true), root.join(REMOTE_FOLDER));
+    }
+
+    #[test]
+    fn the_cache_has_a_ceiling() {
+        assert!(FLAGS.split(' ').any(|f| f == "--disk-cache-size=262144000"));
     }
 }

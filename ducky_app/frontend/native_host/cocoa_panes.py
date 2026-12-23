@@ -8,8 +8,8 @@ UI-thread helpers, control creation, bounds, capture and script calls to the fun
 on macOS.
 
 ``pane.control`` is a :class:`View`: the WKWebView plus the few ``CoreWebView2`` calls the
-shared code makes. Each vault profile gets its own ``WKWebsiteDataStore``: ``memory`` a
-non-persistent one (nothing on disk, like InPrivate), ``saved`` a persistent one of its own.
+shared code makes. Every pane shares one non-persistent ``WKWebsiteDataStore`` (nothing on
+disk, like InPrivate): panes hosted here never keep logins.
 
 An agent's pane off screen (``render_behind``) goes under the page at its last on-screen
 size: still in the window, so WebKit keeps drawing it.
@@ -22,13 +22,12 @@ import logging
 import sys
 import threading
 import time
-import uuid
 from typing import Any
 
 _log = logging.getLogger("browser_overlay")
 
-_stores: dict[str, Any] = {}  # vault mode -> its WKWebsiteDataStore
-_stores_lock = threading.Lock()
+_store: Any = None  # the one WKWebsiteDataStore every pane shares
+_store_lock = threading.Lock()
 _delegates: dict[str, Any] = {}  # pane_id -> its navigation delegate (WKWebView holds it weakly)
 _ABOVE, _BELOW = 1, -1  # NSWindowAbove, NSWindowBelow
 _CERT_ERRORS = range(-1206, -1200)  # NSURLErrorServerCertificate* / ClientCertificate*
@@ -141,23 +140,14 @@ def host_view(content: Any) -> Any:
     return None
 
 
-def data_store(mode: str) -> Any:
-    """The WKWebsiteDataStore of a vault profile: one per mode, made once."""
-    _, Foundation, WebKit = _kits()
-    with _stores_lock:
-        store = _stores.get(mode)
-        if store is not None:
-            return store
-        Store = WebKit.WKWebsiteDataStore
-        if mode == "saved" and hasattr(Store, "dataStoreForIdentifier_"):  # macOS 14+
-            ident = uuid.uuid5(uuid.NAMESPACE_URL, _bo().user_data_dir())  # stable per profile folder
-            store = Store.dataStoreForIdentifier_(Foundation.NSUUID.alloc().initWithUUIDString_(str(ident)))
-        elif mode == "saved":
-            store = Store.defaultDataStore()
-        else:
-            store = Store.nonPersistentDataStore()  # nothing on disk, like InPrivate
-        _stores[mode] = store
-        return store
+def data_store() -> Any:
+    """The panes' WKWebsiteDataStore, made once: non-persistent, so no login reaches the disk."""
+    global _store
+    WebKit = _kits()[2]
+    with _store_lock:
+        if _store is None:
+            _store = WebKit.WKWebsiteDataStore.nonPersistentDataStore()
+        return _store
 
 
 # --- the pane control -------------------------------------------------------------------
@@ -299,12 +289,10 @@ def create_control(pane: Any) -> None:
     bo = _bo()
     if pane.control is not None:
         return
-    if not bo._mode:
-        bo._mode = "memory"  # opened from the UI thread, where nothing can be asked: stay private
     try:
         content = pane.window.native.contentView()
         config = WebKit.WKWebViewConfiguration.alloc().init()
-        config.setWebsiteDataStore_(data_store(bo._mode))
+        config.setWebsiteDataStore_(data_store())
         view = WebKit.WKWebView.alloc().initWithFrame_configuration_(Foundation.NSMakeRect(0, 0, 1, 1), config)
         delegate = _delegate_class().alloc().init()
         delegate.pane, delegate.view = pane, view
@@ -520,7 +508,7 @@ def clear_browsing_data(kinds: str = "all") -> dict[str, Any]:
         return {"ok": False, "error": "Ducky's window isn't open", "kinds": kind}
 
     def start(done: Any) -> None:
-        data_store(bo._mode or "memory").removeDataOfTypes_modifiedSince_completionHandler_(
+        data_store().removeDataOfTypes_modifiedSince_completionHandler_(
             types, Foundation.NSDate.distantPast(), lambda: done(True, ""))
 
     _ok, err = _wait_async(window, start, 8.0)

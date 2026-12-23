@@ -9,8 +9,9 @@
 //! `migrate <ducky.db> [--to N]`: bring that database to this build's schema, print one
 //! JSON line and end.
 //!
-//! `--browser-relock <pid>`: once that process and its browser have exited, lock the saved
-//! browser logins again (`api::account::vault::start_watcher` starts it).
+//! `--browser-relock <pid> <profile>`: once that process and its browser have exited, lock
+//! that profile's saved browser logins again (`api::browser_vault_guard::start_helper`
+//! starts it). Only a profile under Ducky's own `browser_logins` folder.
 //!
 //! `--update-probe <out.json>`: the update check (and on CI a Restart) the Mac install
 //! check drives.
@@ -838,8 +839,13 @@ pub fn run(args: Vec<String>) -> ExitCode {
         return mcp_stdio();
     }
     if first == Some("--browser-relock") {
-        let pid = args.get(1).and_then(|p| p.parse().ok()).unwrap_or(0);
-        let code = crate::api::account::vault::relock_after(pid, std::time::Duration::from_secs(120));
+        let pid = args.get(1).and_then(|p| p.parse::<u32>().ok());
+        let profile = args.get(2).and_then(|p| relock_profile(std::path::Path::new(p), &crate::app_data_dir()));
+        let (Some(pid), Some(profile)) = (pid, profile) else {
+            eprintln!("usage: --browser-relock <pid> <profile under browser_logins>");
+            return ExitCode::FAILURE;
+        };
+        let code = crate::api::browser_vault_guard::relock_after(pid, &profile);
         return ExitCode::from(u8::try_from(code).unwrap_or(1));
     }
     if first == Some("--update-probe") {
@@ -865,6 +871,19 @@ pub fn run(args: Vec<String>) -> ExitCode {
         };
     }
     serve(port_arg(&args))
+}
+
+/// The profile `--browser-relock` may lock: `<data>/browser_logins/<a_ + 16 hex | _local>`,
+/// links and `..` resolved first, so a helper started by anyone can't touch another folder.
+fn relock_profile(profile: &std::path::Path, data: &std::path::Path) -> Option<std::path::PathBuf> {
+    let real = std::fs::canonicalize(profile).ok()?;
+    let leaf = real.file_name()?.to_str()?;
+    let account = leaf.strip_prefix("a_").is_some_and(|id| id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    if !(account || leaf == "_local") {
+        return None;
+    }
+    let home = std::fs::canonicalize(data.join("browser_logins")).ok()?;
+    (real.parent() == Some(home.as_path()) && real.is_dir()).then_some(real)
 }
 
 /// `--update-probe <out.json>`: the update row's state, and with DUCKY_UPDATE_APPLY=1 on a
@@ -956,6 +975,40 @@ mod tests {
 
     fn words(list: &[&str]) -> Vec<String> {
         list.iter().map(|w| w.to_string()).collect()
+    }
+
+    #[test]
+    fn relock_takes_only_a_login_folder_under_ducky_s_own_data() {
+        let data = std::env::temp_dir().join(format!("ducky-relock-{}", crate::api::uuid4()));
+        let logins = data.join("browser_logins");
+        // No two leaves differ only in case: Windows would take them for one folder.
+        for leaf in ["a_0123456789abcdef", "_local", "a_ABCDEF0123456789", "a_0123", "b_0123456789abcdef", "other"] {
+            std::fs::create_dir_all(logins.join(leaf)).unwrap();
+        }
+        std::fs::create_dir_all(data.join("elsewhere").join("_local")).unwrap();
+        std::fs::write(logins.join("a_fedcba9876543210"), b"a file").unwrap();
+        let ok = |rel: &str| relock_profile(&data.join(rel), &data).is_some();
+        assert!(ok("browser_logins/a_0123456789abcdef"));
+        assert!(ok("browser_logins/_local"));
+        assert!(ok("browser_logins/other/../_local"), "the same folder by another road");
+        for refused in [
+            "browser_logins/a_ABCDEF0123456789",
+            "browser_logins/a_0123",
+            "browser_logins/b_0123456789abcdef",
+            "browser_logins/other",
+            "browser_logins/a_fedcba9876543210",
+            "browser_logins/a_1111111111111111",
+            "browser_logins/_local/..",
+            "elsewhere/_local",
+            "browser_logins",
+        ] {
+            assert!(!ok(refused), "{refused} was taken");
+        }
+        let outside = std::env::temp_dir().join(format!("ducky-relock-out-{}", crate::api::uuid4())).join("browser_logins").join("_local");
+        std::fs::create_dir_all(&outside).unwrap();
+        assert!(relock_profile(&outside, &data).is_none(), "another data folder's logins");
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(outside.parent().unwrap().parent().unwrap());
     }
 
     fn ok_handler(_: &SandboxCall) -> u8 {

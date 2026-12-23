@@ -312,7 +312,7 @@ class PanelApiWindowMixin:
 
     def browser_pane_open(self, pane_id: str, url: str = "", wid: str = "", logins: str = "") -> dict[str, Any]:
         # ponytail: `logins` (the Browser's setting) is for the Windows launcher; this window's
-        # panes read the pref themselves (browser_overlay.profile_mode).
+        # panes are always private.
         from frontend.ui_web import browser_overlay
 
         return browser_overlay.open_pane(str(pane_id or ""), str(url or ""), str(wid or ""))
@@ -349,6 +349,9 @@ class PanelApiWindowMixin:
         from frontend.ui_web import browser_overlay
 
         return browser_overlay.command(str(pane_id or ""), str(command or ""))
+
+    def browser_pane_logins(self, action: str = "state") -> dict[str, Any]:
+        return _launcher_only("browser_pane_logins")
 
     def browser_pane_state(self, pane_id: str) -> dict[str, Any]:
         from frontend.ui_web import browser_overlay
@@ -387,6 +390,15 @@ class PanelApiWindowMixin:
         # Must stay sync+fast: pywebview may invoke this on the UI thread.
         # Cookie waits are skipped on that thread inside site_security_info.
         return browser_overlay.site_security_info(str(pane_id or ""))
+
+    def browser_sites_list(self) -> dict[str, Any]:
+        return _launcher_only("browser_sites_list")
+
+    def browser_site_ask(self, host: str, conv_id: str = "") -> dict[str, Any]:
+        return _launcher_only("browser_site_ask")
+
+    def browser_site_remove(self, host: str) -> dict[str, Any]:
+        return _launcher_only("browser_site_remove")
 
     def browser_pane_hide_all(self) -> dict[str, Any]:
         from frontend.ui_web import browser_overlay
@@ -1024,6 +1036,12 @@ class PanelApiWindowMixin:
             holder = {}
         abort_and_quit(api=self, tk_root=self._tk_root, window_holder=holder)
         return True
+
+
+def _launcher_only(name: str) -> dict[str, Any]:
+    # The saved logins and the sites agents may use live in the launcher and the backend; this
+    # Python window keeps neither, so it says so instead of guessing.
+    return {"ok": False, "error": f"{name}: only Ducky's Windows launcher or its backend answers this"}
 
 
 def _picked_project_root(picked: str) -> str:

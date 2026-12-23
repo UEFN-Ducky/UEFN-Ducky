@@ -11,7 +11,45 @@ use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use windows::core::Interface;
 
 use super::environment::profile_dir;
-use super::with;
+use super::{guard, lock, session, with};
+
+const SIGN_OUT: &str = "Sign out of every website in the Browser on this PC?";
+/// A private page's browser clears only its own, which is gone when it closes anyway.
+const PRIVATE_ONLY: &str = "Close the private pages first";
+const STILL_LOCKED: &str = "Your logins are locked. Unlock them first.";
+
+/// The kinds that sign the person out of websites.
+fn signs_out(kind: &str) -> bool {
+    matches!(kind, "cookies" | "all")
+}
+
+/// Where the saved data is cleared from.
+#[derive(Debug, PartialEq)]
+enum Through<T> {
+    /// A ready page of the saved profile.
+    Page(T),
+    /// Only private pages are open: they reach none of the saved data.
+    OnlyPrivate,
+    /// No page to ask: the folders on disk.
+    Disk,
+}
+
+/// `pages`: (ready, private, its page) of every pane.
+fn through<T>(pages: impl IntoIterator<Item = (bool, bool, Option<T>)>) -> Through<T> {
+    let (mut any, mut all_private) = (false, true);
+    for (ready, private, page) in pages {
+        any = true;
+        all_private &= private;
+        if let Some(page) = page.filter(|_| ready && !private) {
+            return Through::Page(page);
+        }
+    }
+    if any && all_private {
+        Through::OnlyPrivate
+    } else {
+        Through::Disk
+    }
+}
 
 /// `browser_clear_browsing_data` kinds: what WebView2 clears, and the profile folders a
 /// wipe on disk removes. None for an unknown kind.
@@ -22,6 +60,8 @@ fn clear_kinds(kind: &str) -> Option<(COREWEBVIEW2_BROWSING_DATA_KINDS, &'static
     const ALL: &[&str] = &[
         "Cache", "Code Cache", "GPUCache", "Service Worker", "GrShaderCache", "ShaderCache", "Cookies",
         "Cookies-journal", "Network", "History", "History-journal", "Visited Links", "Top Sites", "Top Sites-journal",
+        // Many sites keep the sign-in in here, not in a cookie.
+        "Local Storage", "Session Storage", "IndexedDB", "WebStorage", "databases", "File System", "Login Data", "Web Data",
     ];
     let or = |a: COREWEBVIEW2_BROWSING_DATA_KINDS, b: COREWEBVIEW2_BROWSING_DATA_KINDS| COREWEBVIEW2_BROWSING_DATA_KINDS(a.0 | b.0);
     Some(match kind {
@@ -36,14 +76,28 @@ fn clear_kinds(kind: &str) -> Option<(COREWEBVIEW2_BROWSING_DATA_KINDS, &'static
     })
 }
 
-/// `kind` = all | cache | cookies | history. With a pane open WebView2 clears it (never the
-/// live folder on disk: that froze the app); with none, the profile folders are wiped.
+/// `kind` = all | cache | cookies | history. With a saved page open WebView2 clears it (never
+/// the live folder on disk: that froze the app); with none, the profile folders are wiped.
+/// Signing out of every site asks the person first: any agent or plugin can call this.
 pub(super) fn clear_browsing_data(call_id: &str, kind: &str) -> Option<Value> {
     let Some((kinds, names)) = clear_kinds(kind) else {
         return Some(json!({"ok": false, "error": format!("unknown kinds: '{kind}'")}));
     };
-    let ready = with(|p| p.list.iter().find(|x| x.ready).and_then(|x| x.webview.clone()));
-    if let Some(wv) = ready {
+    if signs_out(kind) {
+        if lock::locked() {
+            return Some(json!({"ok": false, "error": STILL_LOCKED, "kinds": kind}));
+        }
+        if !guard::confirmed(SIGN_OUT) {
+            return Some(json!({"ok": false, "error": "cancelled", "kinds": kind}));
+        }
+    }
+    let pages = with(|p| p.list.iter().map(|x| (x.ready, x.private, x.webview.clone())).collect::<Vec<_>>());
+    let wv = match through(pages) {
+        Through::Page(wv) => Some(wv),
+        Through::OnlyPrivate => return Some(json!({"ok": false, "error": PRIVATE_ONLY, "kinds": kind})),
+        Through::Disk => None,
+    };
+    if let Some(wv) = wv {
         let profile = unsafe { wv.cast::<ICoreWebView2_13>().and_then(|w| w.Profile()).and_then(|p| p.cast::<ICoreWebView2Profile2>()) };
         let Ok(profile) = profile else {
             return Some(json!({"ok": false, "error": "ClearBrowsingDataAsync unavailable", "kinds": kind, "via": "webview2"}));
@@ -51,7 +105,13 @@ pub(super) fn clear_browsing_data(call_id: &str, kind: &str) -> Option<Value> {
         let (key, k) = (call_id.to_string(), kind.to_string());
         let done = ClearBrowsingDataCompletedHandler::create(Box::new(move |res: windows::core::Result<()>| {
             let answer = match res {
-                Ok(()) => json!({"ok": true, "via": "webview2", "kinds": k}),
+                Ok(()) => {
+                    if signs_out(&k) {
+                        session::forget();
+                        session::changed(); // a note under way could still bring them back
+                    }
+                    json!({"ok": true, "via": "webview2", "kinds": k})
+                }
                 Err(e) => json!({"ok": false, "error": e.message(), "kinds": k, "via": "webview2"}),
             };
             super::super::answer(&key, Ok(answer));
@@ -73,7 +133,16 @@ pub(super) fn clear_browsing_data(call_id: &str, kind: &str) -> Option<Value> {
             "kinds": kind,
         }));
     }
-    Some(wipe(&dir.join("EBWebView"), kind, names))
+    Some(wipe_profile(&dir, kind, names))
+}
+
+/// The kind's folders of every profile in `dir`, and the noted session cookies with the logins.
+fn wipe_profile(dir: &Path, kind: &str, names: &[&str]) -> Value {
+    let out = wipe(&dir.join("EBWebView"), kind, names);
+    if signs_out(kind) {
+        session::forget_in(dir);
+    }
+    out
 }
 
 fn wipe(eb: &Path, kind: &str, names: &[&str]) -> Value {
@@ -109,7 +178,9 @@ mod tests {
     #[test]
     fn clear_kinds_are_webview2_flags() {
         assert_eq!(clear_kinds("cookies").unwrap().0, COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES);
-        assert!(clear_kinds("all").unwrap().1.contains(&"Network"));
+        for signed_in in ["Network", "Local Storage", "IndexedDB"] {
+            assert!(clear_kinds("all").unwrap().1.contains(&signed_in), "{signed_in}");
+        }
         assert!(clear_kinds("everything").is_none());
     }
 
@@ -127,5 +198,36 @@ mod tests {
         assert!(eb.join("Default").join("History").exists());
         assert!(eb.join(".hidden").join("Cache").exists());
         let _ = std::fs::remove_dir_all(&eb);
+    }
+
+    #[test]
+    fn only_a_ready_saved_page_clears_the_saved_data() {
+        let page = |ready, private, name| (ready, private, Some(name));
+        assert_eq!(through([page(true, true, "private"), page(true, false, "saved")]), Through::Page("saved"));
+        assert_eq!(through([page(false, false, "starting"), page(true, false, "saved")]), Through::Page("saved"));
+        assert_eq!(through([page(true, true, "a"), page(true, true, "b")]), Through::OnlyPrivate);
+        assert_eq!(through([page(true, true, "private"), page(false, false, "starting")]), Through::Disk);
+        assert_eq!(through(Vec::<(bool, bool, Option<&str>)>::new()), Through::Disk);
+    }
+
+    #[test]
+    fn only_signing_out_asks_first() {
+        assert!(signs_out("cookies") && signs_out("all"));
+        assert!(!signs_out("cache") && !signs_out("history"));
+    }
+
+    #[test]
+    fn a_disk_wipe_of_cookies_forgets_the_session_cookies_and_of_cache_keeps_them() {
+        let dir = std::env::temp_dir().join(format!("ducky-pane-wipe-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("EBWebView").join("Default").join("Network")).unwrap();
+        std::fs::write(dir.join(session::FILE), b"sealed").unwrap();
+        wipe_profile(&dir, "cache", clear_kinds("cache").unwrap().1);
+        assert!(dir.join(session::FILE).exists());
+        let out = wipe_profile(&dir, "cookies", clear_kinds("cookies").unwrap().1);
+        assert_eq!(out["ok"], json!(true));
+        assert!(!dir.join(session::FILE).exists());
+        assert!(!dir.join("EBWebView").join("Default").join("Network").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

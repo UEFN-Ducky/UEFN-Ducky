@@ -134,8 +134,9 @@ fn run(command: &mut std::process::Command) -> Result<String, String> {
     if out.status.success() { Ok(text(&out.stdout)) } else { Err(format!("{} {}", text(&out.stderr), text(&out.stdout)).trim().to_string()) }
 }
 
-/// This Windows user's SID, read once (`whoami`, as `account_vault` reads it).
-fn user_sid() -> Option<&'static str> {
+/// This Windows user's SID, read once. The Windows Hello key's name starts with it too
+/// (`account_vault`).
+pub(crate) fn user_sid() -> Option<&'static str> {
     static SID: OnceLock<Option<String>> = OnceLock::new();
     SID.get_or_init(|| {
         let text = run(system32("whoami.exe").args(["/user", "/fo", "csv", "/nh"])).ok()?;

@@ -15,6 +15,7 @@ use windows::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -371,6 +372,17 @@ fn set_page_visible(hwnd: HWND, visible: bool) {
             }
         }
     });
+}
+
+/// At a shutdown, ask Windows for a moment and say why (`why`, shown under the app's name),
+/// or give the moment back (None). Windows still ends the program if the person insists.
+pub fn hold_shutdown(hwnd: HWND, why: Option<&str>) {
+    unsafe {
+        let _ = match why {
+            Some(why) => ShutdownBlockReasonCreate(hwnd, &HSTRING::from(why)),
+            None => ShutdownBlockReasonDestroy(hwnd),
+        };
+    }
 }
 
 fn dpi_of(hwnd: HWND) -> u32 {

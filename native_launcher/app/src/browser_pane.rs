@@ -11,17 +11,18 @@
 //! Only http(s) and about: navigations are allowed; Ducky's own UI (loopback on its UI
 //! port or Vite's :5173) is refused, so no shell shows inside itself. The Browser's pages keep
 //! their logins in a saved profile, one per Ducky account (until Dec 2026 every page was
-//! InPrivate and each restart signed people out). A page is InPrivate, and nothing it logs into reaches the
-//! disk, when the Browser's `logins` setting is `private` (the page passes it to
-//! `browser_pane_open`) and in every other plugin's web pane: those never act as the person.
+//! InPrivate and each restart signed people out). A page is InPrivate, and nothing it logs into
+//! reaches the disk, when the person chose that or opened a private window ([`kept`]), and in
+//! every other plugin's web pane: those never act as the person.
 //! ponytail: the `enableCdp` pref is not read here (CDP: `UEFN_DUCKY_BROWSER_CDP=1` only).
 //!
-//! Privacy, always on: Edge's Strict tracking prevention, requests to the ad / tracker hosts in
-//! `browser_blocklist.txt` answered 403 before they leave (never YouTube, Google sign-in or
-//! bot checks), tracking parameters (`utm_*`, `fbclid`...) cut from page addresses, `Sec-GPC: 1`
-//! on every request, WebRTC kept off local IPs, SmartScreen on, autofill and password saving off.
-//! The Browser's shield button turns blocking off for one site: `browser_pane_command(_, "shield",
-//! {off: [hosts]})` sets those sites for every pane (pages on them load ads and trackers).
+//! Privacy, always on: requests to ad and tracker hosts are stopped (never YouTube, Google
+//! sign-in or bot checks), by rules inside the browser for saved pages and by asking per request
+//! for private ones; Edge's own tracking prevention; tracking parameters (`utm_*`, `fbclid`...)
+//! cut from page addresses, `Sec-GPC: 1` on every request, WebRTC kept off local IPs, SmartScreen
+//! on, autofill and password saving off. The Browser's shield button turns blocking off for one
+//! site: `browser_pane_command(_, "shield", {off: [hosts]})` sets those sites for every pane
+//! (pages on them load ads and trackers).
 //!
 //! Ducky's own backend reaches the panes through the page (`launcher_panes.py` asks
 //! `UiRpcBridge.tsx`'s `browser_pane`). For the Browser plugin's agent tools
@@ -31,21 +32,24 @@
 //! A child of `ui`: page calls come in through [`call`], answers go out through `ui`. This file
 //! holds the panes, their place on screen and their events; its children each hold one part:
 //! [`environment`] the profile and the browser's flags, [`guard`] what a page may load and
-//! reach, [`shield`] ads and trackers, [`logins`] what sites leave on this PC, [`info`] the
-//! padlock and the trust panel.
+//! reach, [`shield`] ads and trackers, [`popup`] windows a page opens, [`logins`] what sites
+//! leave on this PC, [`session`] cookies without an end date, [`lock`] the Windows Hello lock,
+//! [`warm`] the start before the click, [`sleep`] and [`disk`] what may go, [`info`] the padlock
+//! and the trust panel.
 
-use std::cell::RefCell;
-use std::collections::HashSet;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use backend::api::browser_sites;
 use backend::store::account::LOCAL;
 use base64::Engine;
 use serde_json::{json, Value};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
     take_pwstr, CapturePreviewCompletedHandler, DocumentTitleChangedEventHandler, ExecuteScriptCompletedHandler,
-    HistoryChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler, NewWindowRequestedEventHandler,
-    ProcessFailedEventHandler, ServerCertificateErrorDetectedEventHandler, SourceChangedEventHandler,
+    HistoryChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler, ProcessFailedEventHandler,
+    ServerCertificateErrorDetectedEventHandler, SourceChangedEventHandler,
 };
 use windows::core::{w, Interface, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
@@ -55,6 +59,11 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+#[path = "browser_disk.rs"]
+mod disk;
+#[cfg(test)]
+#[path = "browser_disk_live.rs"]
+mod disk_live;
 #[path = "browser_env.rs"]
 mod environment;
 #[path = "browser_guard.rs"]
@@ -64,12 +73,37 @@ mod info;
 #[cfg(test)]
 #[path = "browser_live_tests.rs"]
 pub(super) mod live;
+#[path = "browser_lock.rs"]
+mod lock;
+#[cfg(test)]
+#[path = "browser_lock_live.rs"]
+mod lock_live;
 #[path = "browser_logins.rs"]
 mod logins;
+#[path = "browser_popup.rs"]
+mod popup;
+#[cfg(test)]
+#[path = "browser_popup_live.rs"]
+mod popup_live;
+#[path = "browser_session.rs"]
+mod session;
+#[cfg(test)]
+#[path = "browser_session_live.rs"]
+mod session_live;
 #[path = "browser_shield.rs"]
 mod shield;
+#[cfg(test)]
+#[path = "browser_shield_live.rs"]
+mod shield_live;
+#[path = "browser_sleep.rs"]
+mod sleep;
+#[path = "browser_warm.rs"]
+mod warm;
+#[cfg(test)]
+#[path = "browser_warm_live.rs"]
+mod warm_live;
 
-use environment::{create_controller, profile_dir, start_env, wait_free, INIT_FAILED, SESSION_FAILED};
+use environment::{create_controller, newer_engine, profile_dir, start_env, wait_free, INIT_FAILED, SESSION_FAILED};
 use guard::{devtools, is_allowed_url, is_app_ui_url, SELF_EMBED};
 use info::{connection_kind, runtime_info, site_security};
 use logins::clear_browsing_data;
@@ -82,6 +116,8 @@ const RELOAD_GAP: Duration = Duration::from_secs(3);
 const RESTART_AFTER_MS: u32 = 1500;
 /// A page this long off screen gives its memory back ([`rest`]).
 const REST_AFTER_MS: u32 = if cfg!(test) { 500 } else { 10_000 };
+/// Old files go this long after the first saved page is up: never while the person waits for it.
+const TIDY_AFTER_MS: u32 = 60_000;
 /// The host window's one-shot timers ([`host_proc`]).
 const RESTART_TIMER: usize = 1;
 const BEHIND_TIMER: usize = 2;
@@ -94,6 +130,7 @@ pub(super) const METHODS: &[&str] = &[
     "browser_pane_command",
     "browser_pane_hide_all",
     "browser_pane_list",
+    "browser_pane_logins",
     "browser_pane_navigate",
     "browser_pane_set_bounds",
     "browser_pane_snapshot",
@@ -288,10 +325,24 @@ fn is_browsers(pane_id: &str) -> bool {
     pane_id.starts_with("plugin:browser:")
 }
 
-/// Is the page InPrivate? When the Browser's `logins` setting is `private`, and always in
-/// another plugin's web pane.
-pub(super) fn is_private(pane_id: &str, logins: &str) -> bool {
-    logins == "private" || !is_browsers(pane_id)
+/// How a page keeps what it logs into.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Kept {
+    /// InPrivate: nothing.
+    private: bool,
+    /// Locked with Windows Hello while Ducky is closed.
+    lock: bool,
+    /// Cookies without an end date too, which a site means to lose when the browser closes.
+    session: bool,
+}
+
+/// `words`: the person's choice, as the window sends it with `browser_pane_open`. A private
+/// window (`~private…`) and another plugin's web pane are InPrivate whatever it says.
+fn kept(pane_id: &str, words: &str) -> Kept {
+    let has = |word: &str| words.split_whitespace().any(|w| w == word);
+    let window = pane_id.split("::").next().unwrap_or_default();
+    let private_window = window.split_once('~').is_some_and(|(_, id)| id.starts_with("private"));
+    Kept { private: has("private") || private_window || !is_browsers(pane_id), lock: has("lock"), session: !has("lasting") }
 }
 
 pub(super) fn arg_str(args: &[Value], i: usize) -> String {
@@ -379,6 +430,45 @@ struct Pane {
 }
 
 impl Pane {
+    /// A page that is starting: no control yet, nothing on it.
+    fn new(id: &str, wid: &str, gen: u64, private: bool, host: HWND) -> Pane {
+        Pane {
+            id: id.to_string(),
+            wid: wid.to_string(),
+            gen,
+            private,
+            host,
+            controller: None,
+            webview: None,
+            booting: true,
+            url: String::new(),
+            title: String::new(),
+            can_back: false,
+            can_forward: false,
+            loading: false,
+            ready: false,
+            failed: String::new(),
+            note: String::new(),
+            pending_url: String::new(),
+            cert_error: String::new(),
+            cert_error_status: String::new(),
+            css: [0.0; 4],
+            viewport: [0.0; 2],
+            visible: true,
+            hidden_why: String::new(),
+            holes: Vec::new(),
+            clipped: false,
+            take_focus: true,
+            reloaded: None,
+            behind_until: None,
+            resting: false,
+            last_size: (0, 0),
+            blocked: 0,
+            refused: String::new(),
+        }
+    }
+
+    /// What is the pane's own; [`told`] adds the rest.
     fn state(&self) -> Value {
         json!({
             "type": "browser_pane_state",
@@ -402,10 +492,10 @@ impl Pane {
     }
 
     fn shown(&self) -> bool {
-        // A pane that could not start shows nothing: the page says why in its place (the dark
-        // host window covered those words).
-        let dead = self.controller.is_none() && !self.failed.is_empty();
-        self.visible && !dead && self.css[2] > 2.0 && self.css[3] > 2.0
+        // Without a control the pane is only its dark window, which would cover what the page
+        // says in its place: that it waits, that the logins are locked (with the button to open
+        // them), or why it could not start.
+        self.controller.is_some() && self.visible && self.css[2] > 2.0 && self.css[3] > 2.0
     }
 
     /// Off screen, and drawing for an agent.
@@ -417,6 +507,8 @@ impl Pane {
 #[derive(Default)]
 struct Panes {
     list: Vec<Pane>,
+    /// Closed pages that wait, off the screen, for [`session`] to note their cookies, by a number.
+    leaving: Vec<(u64, Going)>,
     /// One environment for every pane: one browser process, one profile folder. Saved and
     /// InPrivate pages share it, their cookies and storage stay apart.
     env: Option<ICoreWebView2Environment>,
@@ -426,8 +518,21 @@ struct Panes {
     /// Panes waiting for the environment.
     waiting: Vec<String>,
     next_gen: u64,
-    /// Sites the blocker is off for (the Browser's shield button).
-    shield_off: HashSet<String>,
+    /// The person wants the saved logins locked with Windows Hello while Ducky is closed.
+    lock: bool,
+    /// Cookies without an end date are kept too ([`session`]).
+    keep_session: bool,
+    /// Where agents may read and use a page: the person's answers in a chat ([`sites_are`]).
+    sites: Sites,
+    /// [`disk::tidy`] had its turn in this run.
+    tidied: bool,
+}
+
+#[derive(Default)]
+struct Sites {
+    /// Every site, until then (unix seconds).
+    all_until: f64,
+    hosts: Vec<String>,
 }
 
 impl Panes {
@@ -460,12 +565,21 @@ impl Panes {
 
 thread_local! {
     static PANES: RefCell<Panes> = RefCell::default();
+    /// What [`later`] still has to run.
+    static LATER: RefCell<Vec<Box<dyn FnOnce()>>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Run `f` on the panes. Never call WebView2 or Win32 inside it (their events re-enter):
 /// take what is needed out first.
 fn with<R>(f: impl FnOnce(&mut Panes) -> R) -> R {
     PANES.with(|p| f(&mut p.borrow_mut()))
+}
+
+/// Run `job` from the message loop, once the WebView2 call under way is over. A page closed inside
+/// a reply of its own is gone while WebView2 still uses it: that crashed Ducky's window.
+fn later(job: impl FnOnce() + 'static) {
+    LATER.with(|l| l.borrow_mut().push(Box::new(job)));
+    super::capture::on_ui_from(super::wake_hwnd(), || LATER.take().into_iter().for_each(|job| job()));
 }
 
 /// Is `name` a browser pane method? Then answer it (now, or once WebView2 has) and say so.
@@ -488,16 +602,17 @@ pub(super) fn call(id: &str, name: &str, args: &[Value]) -> bool {
             Some(v) => v,
             None => return true,
         },
-        "browser_pane_state" => {
-            let pid = arg_str(args, 0);
-            with(|p| p.get(&pid).map(|x| with_ok(x.state()))).unwrap_or_else(not_open)
-        }
+        "browser_pane_state" => state_of(&arg_str(args, 0)),
         "browser_pane_close" => close(&arg_str(args, 0)),
         "browser_pane_list" => {
-            let panes: Vec<Value> = with(|p| p.list.iter().map(Pane::state).collect());
+            let panes: Vec<Value> = with(|p| p.list.iter().map(Pane::state).collect::<Vec<_>>()).into_iter().map(told).collect();
             json!({"ok": true, "pane_count": panes.len(), "panes": panes})
         }
         "browser_pane_hide_all" => hide_all(),
+        "browser_pane_logins" => match lock::logins(id, &arg_str(args, 0)) {
+            Some(v) => v,
+            None => return true,
+        },
         "browser_runtime_info" => runtime_info(),
         "browser_pane_snapshot" => match snapshot(id, &arg_str(args, 0)) {
             Some(v) => v,
@@ -519,7 +634,24 @@ pub(super) fn call(id: &str, name: &str, args: &[Value]) -> bool {
     true
 }
 
-fn with_ok(mut state: Value) -> Value {
+/// A pane's state with what isn't its own: the lock, the blocker and whether agents may use the
+/// page (`person_only`: no answer of the person's changes that, it is an account or payment
+/// page). Never inside [`with`]: those ask the panes themselves.
+fn told(mut state: Value) -> Value {
+    let private = state["private"] == json!(true);
+    let url = state["url"].as_str().unwrap_or_default().to_string();
+    let (locked, why) = if private || lock::may_start() { ("", String::new()) } else { lock::state() };
+    state["locked"] = json!(locked);
+    state["locked_why"] = json!(why);
+    state["shield"] = json!(shield::mode(private, &url));
+    state["agents"] = json!(guard::agents_may(&url));
+    state["person_only"] = json!(browser_sites::never(&url));
+    state
+}
+
+fn state_of(id: &str) -> Value {
+    let Some(state) = with(|p| p.get(id).map(|x| x.state())) else { return not_open() };
+    let mut state = told(state);
     state["ok"] = json!(true);
     state
 }
@@ -535,7 +667,7 @@ fn norm_wid(wid: &str) -> &str {
 /// Send the pane's state to the page of the window it is in.
 fn push_state(id: &str) {
     if let Some((wid, state)) = with(|p| p.get(id).map(|x| (x.wid.clone(), x.state()))) {
-        push(&wid, &state);
+        push(&wid, &told(state));
     }
 }
 
@@ -548,12 +680,17 @@ fn push(wid: &str, event: &Value) {
     }
 }
 
-/// `logins`: the Browser's setting ([`is_private`]). An open page stays the kind it started as.
+/// `logins`: how the person keeps them ([`kept`]). An open page stays the kind it started as.
 fn open(pid: &str, url: &str, wid: &str, logins: &str) -> Value {
     if pid.is_empty() {
         return json!({"ok": false, "error": "pane_id required"});
     }
-    let private = is_private(pid, logins);
+    let kept = kept(pid, logins);
+    let private = kept.private;
+    if !private {
+        with(|p| p.keep_session = kept.session);
+        lock::chosen_is(kept.lock);
+    }
     let mut target = open_port_url(&normalize_url(url));
     if !target.is_empty() && is_app_ui_url(&target, super::ui_port()) {
         return json!({"ok": false, "error": SELF_EMBED});
@@ -575,48 +712,18 @@ fn open(pid: &str, url: &str, wid: &str, logins: &str) -> Value {
     }
     let exists = with(|p| p.get(pid).is_some());
     if !exists {
-        let Some(host) = make_host(parent) else {
+        // The first saved page takes the control that was started before the click.
+        let ready = if private { None } else { warm::take(parent) };
+        let Some(host) = ready.as_ref().map(|(host, _)| *host).or_else(|| make_host(parent)) else {
             return json!({"ok": false, "error": "no host window"});
         };
-        with(|p| {
-            p.next_gen += 1;
-            p.list.push(Pane {
-                id: pid.to_string(),
-                wid,
-                gen: p.next_gen,
-                private,
-                host,
-                controller: None,
-                webview: None,
-                booting: false,
-                url: String::new(),
-                title: String::new(),
-                can_back: false,
-                can_forward: false,
-                loading: false,
-                ready: false,
-                failed: String::new(),
-                note: String::new(),
-                pending_url: target,
-                cert_error: String::new(),
-                cert_error_status: String::new(),
-                css: [0.0; 4],
-                viewport: [0.0; 2],
-                visible: true,
-                hidden_why: String::new(),
-                holes: Vec::new(),
-                clipped: false,
-                take_focus: true,
-                reloaded: None,
-                behind_until: None,
-                resting: false,
-                last_size: (0, 0),
-                blocked: 0,
-                refused: String::new(),
-            })
-        });
-        start(pid);
-        return with(|p| p.get(pid).map(|x| with_ok(x.state()))).unwrap_or_else(not_open);
+        let gen = new_pane(pid, &wid, private, host);
+        with(|p| p.get(pid).map(|x| x.pending_url = target));
+        match ready {
+            Some((_, control)) => on_controller(pid, gen, Some(control)),
+            None => start(pid),
+        }
+        return state_of(pid);
     }
     // Never started (or its start failed): start it again.
     let restart = with(|p| {
@@ -644,7 +751,16 @@ fn open(pid: &str, url: &str, wid: &str, logins: &str) -> Value {
             push_state(pid);
         }
     }
-    with(|p| p.get(pid).map(|x| with_ok(x.state()))).unwrap_or_else(not_open)
+    state_of(pid)
+}
+
+/// Put a page on the list, starting; the control it gets carries the answered number.
+fn new_pane(id: &str, wid: &str, private: bool, host: HWND) -> u64 {
+    with(|p| {
+        p.next_gen += 1;
+        p.list.push(Pane::new(id, wid, p.next_gen, private, host));
+        p.next_gen
+    })
 }
 
 fn set_bounds(pid: &str, css: [f64; 4], viewport: [f64; 2], show: bool, why: &str, holes: Vec<[f64; 4]>) -> Value {
@@ -765,19 +881,21 @@ fn navigate(pid: &str, url: &str) -> Value {
     json!({"ok": true})
 }
 
-/// `back` / `forward` / `reload` / `stop`; and for Ducky's own backend, through the page,
-/// `devtools` and `behind` (a plugin panel's `browser.command` carries no third argument, so
-/// it reaches neither a DevTools method nor a time). None: answered when the page has.
+/// `back` / `forward` / `reload` / `stop`, what the Browser's own page asks (`can_adopt`,
+/// `can_sleep`, `shield`, `warm`), and for Ducky's own backend, through the page, `devtools` and
+/// `behind` (a plugin panel's `browser.command` carries no third argument, so it reaches neither
+/// a DevTools method nor a time). None: answered later.
 fn command(call_id: &str, pid: &str, cmd: &str, arg: Option<&Value>) -> Option<Value> {
     let action = cmd.trim().to_ascii_lowercase();
     if action == "behind" {
         return Some(draw_behind(pid, arg.and_then(Value::as_f64).unwrap_or(60.0)));
     }
-    if action == "shield" {
-        let off = shield_hosts(arg);
-        let count = off.len();
-        with(|p| p.shield_off = off);
-        return Some(json!({"ok": true, "off": count}));
+    match action.as_str() {
+        "can_adopt" => return Some(popup::can_adopt(pid)),
+        "can_sleep" => return sleep::can_sleep(call_id, pid),
+        "shield" => return shield::set_off(call_id, shield_hosts(arg)),
+        "warm" => return Some(warm::warm()),
+        _ => {}
     }
     let Some(wv) = with(|p| p.get(pid).filter(|x| x.ready).and_then(|x| x.webview.clone())) else {
         return Some(not_open());
@@ -830,27 +948,118 @@ fn close(pid: &str) -> Value {
         gone
     });
     let closed = !gone.is_empty();
-    for pane in gone {
-        destroy(pane);
+    // The last saved page: its browser ends with it and forgets the cookies without an end
+    // date. They are noted first; the page is off the screen at once.
+    let others = with(|p| p.list.iter().any(|x| x.ready && !x.private));
+    let last = gone.iter().find(|x| x.ready && !x.private && !others).and_then(|x| x.webview.clone());
+    let going = Going(gone);
+    if let Some(page) = last {
+        for pane in &going.0 {
+            let _ = unsafe { ShowWindow(pane.host, SW_HIDE) };
+        }
+        let turn = with(|p| {
+            p.next_gen += 1;
+            p.leaving.push((p.next_gen, going));
+            p.next_gen
+        });
+        session::note_through(&page, move || {
+            // Taken out first: closing it runs WebView2, never inside `with`.
+            let gone = with(|p| p.leaving.iter().position(|(n, _)| *n == turn).map(|i| p.leaving.remove(i)));
+            drop(gone);
+        });
     }
     json!({"ok": true, "closed": closed})
 }
 
+/// Pages that are off the list. Their controls close with this.
+struct Going(Vec<Pane>);
+
+impl Drop for Going {
+    fn drop(&mut self) {
+        self.0.drain(..).for_each(destroy);
+    }
+}
+
+/// The main window closes and takes its pages with it: what they keep without an end date is
+/// noted while they still answer, 1 s at most. When [`close_all`] comes they are gone.
+pub(super) fn window_closes() {
+    let noted = Rc::new(Cell::new(false));
+    let done = Rc::clone(&noted);
+    session::note_then(move || done.set(true));
+    wait_for(Duration::from_secs(1), || (noted.get() && with(|p| p.leaving.is_empty())).then_some(()));
+}
+
 /// Ducky ends: every page closes now, so the browser writes its last files. The answer waits
-/// for that, 3 s at most: the next Ducky may open the profile at once (an update).
+/// for that, 3 s at most (the next Ducky may open the profile at once, after an update), and
+/// locks the logins when the person wants that.
 pub(super) fn close_all() -> impl FnOnce() {
+    window_closes();
+    warm::drop_it();
     let profile = profile_dir();
     let gone = with(std::mem::take);
-    let open = !gone.list.is_empty();
-    for pane in gone.list {
-        destroy(pane);
-    }
+    let open = !gone.list.is_empty() || !gone.leaving.is_empty();
+    drop(gone.leaving);
+    drop(Going(gone.list));
     drop(gone.env);
     move || {
         if let Some(profile) = profile.filter(|_| open) {
             wait_free(&profile, Duration::from_secs(3));
         }
+        // Also when the last page was closed long ago: its logins are open until now.
+        lock::end(gone.lock);
     }
+}
+
+/// Windows shuts down: does Ducky need a moment to lock the logins?
+pub(super) fn wants_time() -> bool {
+    lock::wants_time()
+}
+
+/// Every page lets go of its browser and stays, without a control: its dark window goes, and the
+/// page's own words show. Their ids, and which are private.
+fn let_go() -> Vec<(String, bool)> {
+    warm::drop_it();
+    drop(with(|p| std::mem::take(&mut p.leaving)));
+    let (pages, controls) = with(|p| {
+        p.env = None;
+        let pages: Vec<(String, bool)> = p.list.iter().map(|x| (x.id.clone(), x.private)).collect();
+        let controls: Vec<_> = pages.iter().filter_map(|(id, _)| p.forget_control(id)?.1).collect();
+        (pages, controls)
+    });
+    for control in controls {
+        let _ = unsafe { control.Close() };
+    }
+    pages.iter().for_each(|(id, _)| apply(id));
+    pages
+}
+
+/// Run this thread's window messages, which WebView2 answers through, until `done` has a value.
+fn wait_for<T>(limit: Duration, mut done: impl FnMut() -> Option<T>) -> Option<T> {
+    let end = Instant::now() + limit;
+    loop {
+        let mut msg = MSG::default();
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            unsafe { DispatchMessageW(&msg) };
+        }
+        if let Some(v) = done() {
+            return Some(v);
+        }
+        if Instant::now() > end {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Where agents may use a page: the backend's `browser_sites` event, at its start and at each
+/// change. The plugin's own settings don't count: any plugin can write those.
+pub(super) fn sites_are(data: &Value) {
+    let hosts = data["hosts"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_ascii_lowercase).collect();
+    let ids: Vec<String> = with(|p| {
+        p.sites = Sites { all_until: data["all_until"].as_f64().unwrap_or(0.0), hosts };
+        p.list.iter().map(|x| x.id.clone()).collect()
+    });
+    ids.iter().for_each(|id| push_state(id));
 }
 
 /// Who is signed in to Ducky: the backend's `account` event, at its start and at each change.
@@ -862,30 +1071,31 @@ pub(super) fn account_is(id: &str) {
     if !hex && id != LOCAL {
         return; // it names a folder
     }
-    let (was, waiting) = with(|p| (p.account.replace(id.to_string()), !p.waiting.is_empty()));
-    let Some(was) = was else {
-        if waiting && !with(|p| std::mem::replace(&mut p.env_starting, true)) {
-            start_env();
-        }
-        return;
-    };
-    if was == id {
-        return;
+    let was = with(|p| p.account.clone());
+    if was.is_none() {
+        // Pages that waited to learn whose folder it is.
+        let waiting = with(|p| {
+            p.account = Some(id.to_string());
+            std::mem::take(&mut p.waiting)
+        });
+        waiting.iter().for_each(|page| start(page));
+    } else if was.as_deref() != Some(id) {
+        let id = id.to_string();
+        session::note_then(move || switch(&id));
     }
-    let (gone, stay) = with(|p| {
-        p.env = None;
-        let (gone, stay): (Vec<Pane>, _) = std::mem::take(&mut p.list).into_iter().partition(|x| was != LOCAL && is_browsers(&x.id));
+}
+
+fn switch(id: &str) {
+    let Some(was) = with(|p| p.account.replace(id.to_string())).filter(|was| was != id) else { return };
+    let gone: Vec<Pane> = with(|p| {
+        let (gone, stay) = std::mem::take(&mut p.list).into_iter().partition(|x| was != LOCAL && is_browsers(&x.id));
         p.list = stay;
-        (gone, p.list.iter().map(|x| x.id.clone()).collect::<Vec<_>>())
+        gone
     });
-    for pane in gone {
-        destroy(pane);
-    }
-    let old: Vec<_> = with(|p| stay.iter().filter_map(|id| p.forget_control(id)?.1).collect());
-    for control in old {
-        let _ = unsafe { control.Close() };
-    }
-    for id in &stay {
+    drop(Going(gone));
+    let stay = let_go();
+    lock::account_changed();
+    for (id, _) in &stay {
         push_state(id);
         start(id);
     }
@@ -1047,13 +1257,24 @@ fn apply(id: &str) {
 
 // --- WebView2: one environment, a controller per pane ---------------------------------------
 
+/// Start a page that has no control: at once, when the account is known, or when its logins are
+/// unlocked (its state says so until then).
 fn start(id: &str) {
+    let Some((private, known)) = with(|p| Some((p.get(id)?.private, p.account.is_some()))) else { return };
+    let locked = known && !private && !lock::may_start();
+    // A newer WebView2 was installed: with every page closed, the next browser is that one.
+    if newer_engine() && with(|p| p.list.iter().all(|x| x.controller.is_none())) {
+        with(|p| p.env = None);
+    }
     let env = with(|p| {
         if let Some(x) = p.get(id) {
-            x.booting = true;
+            x.booting = !locked;
         }
         p.env.clone()
     });
+    if locked {
+        return push_state(id);
+    }
     if let Some(env) = env {
         return create_controller(id, &env);
     }
@@ -1061,7 +1282,7 @@ fn start(id: &str) {
         if !p.waiting.iter().any(|w| w == id) {
             p.waiting.push(id.to_string());
         }
-        !std::mem::replace(&mut p.env_starting, true)
+        known && !std::mem::replace(&mut p.env_starting, true)
     });
     if first {
         start_env();
@@ -1092,66 +1313,81 @@ fn fail(id: &str, gen: u64, why: &str) {
 fn browser_gone(id: &str, gen: u64) {
     let gone = with(|p| {
         p.live(id, gen)?;
-        p.env = None;
-        p.forget_control(id)
+        Some((p.env.take(), p.forget_control(id)?))
     });
-    if let Some((host, _)) = gone {
+    if let Some((env, (host, control))) = gone {
+        apply(id);
         push_state(id);
         unsafe {
             SetTimer(Some(host), RESTART_TIMER, RESTART_AFTER_MS, None);
         }
+        later(move || drop((env, control))); // this is an event of theirs
     }
 }
 
 fn on_controller(id: &str, gen: u64, ctrl: Option<ICoreWebView2Controller>) {
     let Some(ctrl) = ctrl else {
         // The next try starts from the beginning: it waits for whoever has the profile open.
-        with(|p| {
-            if p.list.iter().all(|x| x.controller.is_none()) {
-                p.env = None;
-            }
-        });
+        let env = with(|p| p.env.take_if(|_| p.list.iter().all(|x| x.controller.is_none())));
+        later(move || drop(env)); // this is a reply of its own
         return fail(id, gen, INIT_FAILED);
     };
-    // Closed (or made again) while it started.
-    if with(|p| p.live(id, gen).is_none()) {
-        unsafe {
-            let _ = ctrl.Close();
-        }
-        return;
+    let Some(page) = attach(id, gen, ctrl) else { return };
+    let key = id.to_string();
+    let ready = move || page_ready(&key, gen);
+    if with(|p| p.live(id, gen).is_none_or(|x| x.private)) {
+        return ready();
     }
-    match unsafe { wire(id, gen, &ctrl) } {
-        Ok(Some(webview)) => {
-            let target = with(|p| {
-                let x = p.live(id, gen)?;
-                x.controller = Some(ctrl.clone());
-                x.webview = Some(webview.clone());
-                x.booting = false;
-                x.ready = true;
-                x.note.clear();
-                x.failed.clear();
-                Some(std::mem::take(&mut x.pending_url))
-            })
-            .unwrap_or_default();
-            apply(id);
-            if !target.is_empty() {
-                if is_app_ui_url(&target, super::ui_port()) {
-                    with(|p| p.live(id, gen).map(|x| x.failed = SELF_EMBED.into()));
-                } else {
-                    unsafe {
-                        let _ = webview.Navigate(&HSTRING::from(target));
-                    }
-                }
-            }
-            push_state(id);
-        }
-        Ok(None) | Err(_) => {
-            unsafe {
-                let _ = ctrl.Close();
-            }
-            fail(id, gen, SESSION_FAILED);
-        }
+    // Once per browser process, before a saved page loads anything.
+    let first = page.clone();
+    session::before_first_page(&page, move || shield::prepare(&first, ready));
+}
+
+/// Lock a new control down and keep it in its pane. None: closed again, because the pane is gone
+/// (or was made again) meanwhile, or it isn't the kind of page that was asked for.
+fn attach(id: &str, gen: u64, ctrl: ICoreWebView2Controller) -> Option<ICoreWebView2> {
+    let wanted = with(|p| p.live(id, gen).is_some());
+    let webview = if wanted { unsafe { wire(id, gen, &ctrl) }.ok().flatten() } else { None };
+    let Some(webview) = webview else {
+        let _ = unsafe { ctrl.Close() };
+        fail(id, gen, SESSION_FAILED);
+        return None;
+    };
+    with(|p| {
+        let x = p.live(id, gen)?;
+        x.controller = Some(ctrl);
+        x.webview = Some(webview.clone());
+        Some(webview)
+    })
+}
+
+/// The page is up: show it, load the address that waited for it, and tell the window.
+fn page_ready(id: &str, gen: u64) {
+    let up = with(|p| {
+        let x = p.live(id, gen)?;
+        let webview = x.webview.clone()?;
+        x.booting = false;
+        x.ready = true;
+        x.note.clear();
+        x.failed.clear();
+        Some((webview, std::mem::take(&mut x.pending_url), x.private))
+    });
+    let Some((webview, target, private)) = up else { return };
+    apply(id);
+    if is_app_ui_url(&target, super::ui_port()) {
+        with(|p| p.live(id, gen).map(|x| x.failed = SELF_EMBED.into()));
+    } else if !target.is_empty() {
+        let _ = unsafe { webview.Navigate(&HSTRING::from(target)) };
     }
+    push_state(id);
+    if !private && !with(|p| std::mem::replace(&mut p.tidied, true)) {
+        unsafe { SetTimer(None, 0, TIDY_AFTER_MS, Some(tidy_due)) };
+    }
+}
+
+unsafe extern "system" fn tidy_due(_: HWND, _: u32, timer: usize, _: u32) {
+    let _ = KillTimer(None, timer);
+    disk::tidy();
 }
 
 fn read_pwstr(get: impl FnOnce(*mut PWSTR) -> windows::core::Result<()>) -> String {
@@ -1191,6 +1427,7 @@ unsafe fn wire(id: &str, gen: u64, ctrl: &ICoreWebView2Controller) -> windows::c
             let url = read_pwstr(|p| wv.Source(p));
             if with(|s| s.live(&key, gen).map(|x| x.url = url)).is_some() {
                 push_state(&key);
+                session::changed();
             }
         }
         Ok(())
@@ -1233,7 +1470,7 @@ unsafe fn wire(id: &str, gen: u64, ctrl: &ICoreWebView2Controller) -> windows::c
             if !is_allowed_url(&uri, port) {
                 return a.SetCancel(true);
             }
-            if let Some(clean) = clean_tracking(&uri) {
+            if let Some(clean) = clean_tracking(&uri).filter(|_| !shield::cleans_itself(private)) {
                 // Loaded again without its tracking parameters (after this event returns).
                 a.SetCancel(true)?;
                 let pid = key.clone();
@@ -1263,26 +1500,12 @@ unsafe fn wire(id: &str, gen: u64, ctrl: &ICoreWebView2Controller) -> windows::c
     let completed = NavigationCompletedEventHandler::create(Box::new(move |_, _| {
         if with(|s| s.live(&key, gen).map(|x| x.loading = false)).is_some() {
             push_state(&key);
+            session::changed();
         }
         Ok(())
     }));
     webview.add_NavigationCompleted(&completed, &mut token)?;
-    let key = id.to_string();
-    let popup = NewWindowRequestedEventHandler::create(Box::new(
-        move |_, args: Option<ICoreWebView2NewWindowRequestedEventArgs>| {
-            // Popups, target=_blank and middle clicks open a new app tab at that url.
-            let Some(a) = args else { return Ok(()) };
-            a.SetHandled(true)?;
-            let uri = read_pwstr(|p| a.Uri(p));
-            if is_allowed_url(&uri, super::ui_port()) {
-                if let Some(wid) = with(|s| s.live(&key, gen).map(|x| x.wid.clone())) {
-                    push(&wid, &json!({"type": "browser_pane_new_window", "pane_id": key, "url": uri}));
-                }
-            }
-            Ok(())
-        },
-    ));
-    webview.add_NewWindowRequested(&popup, &mut token)?;
+    popup::watch(id, gen, &webview)?;
     if let Ok(w14) = webview.cast::<ICoreWebView2_14>() {
         let key = id.to_string();
         let cert = ServerCertificateErrorDetectedEventHandler::create(Box::new(
@@ -1480,11 +1703,15 @@ mod tests {
 
     #[test]
     fn only_the_browsers_own_pages_keep_logins() {
-        assert!(!is_private("plugin:browser:browser::t1", "keep"));
-        assert!(!is_private("plugin:browser:browser~2::t1", ""), "kept unless the person chose private");
-        assert!(is_private("plugin:browser:browser::t1", "private"));
-        for other in ["plugin:maps:map", "plugin:browser2:browser", "browser", ""] {
-            assert!(is_private(other, "keep"), "{other}");
+        let page = "plugin:browser:browser::t1";
+        let all = Kept { private: false, lock: false, session: true };
+        assert_eq!(kept(page, "keep"), all);
+        assert_eq!(kept("plugin:browser:browser~2::t1", ""), all, "kept unless the person chose private");
+        assert_eq!(kept(page, "keep lasting"), Kept { session: false, ..all });
+        assert_eq!(kept(page, "lock"), Kept { lock: true, ..all });
+        assert!(kept(page, "private").private);
+        for other in ["plugin:maps:map", "plugin:browser2:browser", "browser", "", "plugin:browser:browser~privatek3x9q::t1"] {
+            assert!(kept(other, "keep").private, "{other}");
         }
     }
 

@@ -38,6 +38,18 @@ it("only the shield command carries an argument from a plugin, DevTools never do
   expect(host.api.browser_pane_command).toHaveBeenLastCalledWith(`${TAB}::t1`, "devtools");
 });
 
+it("can_adopt and can_sleep pass as plain words; warm is the app's own", async () => {
+  host.api.browser_pane_command.mockResolvedValue({ ok: true, sleep: true, why: "" });
+  await call("browser.command", { tab: "t1", command: "can_adopt", off: ["x"] });
+  expect(host.api.browser_pane_command).toHaveBeenLastCalledWith(`${TAB}::t1`, "can_adopt");
+  const slept = (await call("browser.command", { tab: "t1", command: "can_sleep" })) as { result: unknown };
+  expect(host.api.browser_pane_command).toHaveBeenLastCalledWith(`${TAB}::t1`, "can_sleep");
+  expect(slept.result).toEqual({ ok: true, sleep: true, why: "" });
+  const warm = (await call("browser.command", { command: "warm" })) as { ok: boolean };
+  expect(warm.ok).toBe(false);
+  expect(host.api.browser_pane_command).toHaveBeenCalledTimes(2);
+});
+
 it("browser.tabs lists only this Browser tab's page tabs, and names the tab", async () => {
   host.api.browser_pane_list.mockResolvedValue({
     panes: [{ pane_id: `${TAB}::t1` }, { pane_id: "plugin:other:x::t2" }, { pane_id: `${TAB}::t3` }],

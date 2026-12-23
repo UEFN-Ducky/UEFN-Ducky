@@ -248,7 +248,6 @@ def _child(name: str) -> int:
 
     pushed: list[dict] = []
     bo._push_page = lambda _w, e: pushed.append(dict(e))
-    bo._mode = "memory"
     win = Gtk.Window()
     win.set_default_size(800, 600)
     page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)

@@ -396,6 +396,7 @@ impl Host for UiHost {
         if let Some(t) = thread {
             let _ = t.join();
         }
+        // Last: the browser lets go of its folder meanwhile, then open logins are locked.
         browser_closed();
     }
 
@@ -579,6 +580,7 @@ fn on_event(name: &str, data: Value) {
         }
         "window_open" | "window_close" | "window_raise" | "window_js" => wins::on_window_event(name, &data),
         "account" => panes::account_is(data.get("id").and_then(Value::as_str).unwrap_or_default()),
+        "browser_sites" => panes::sites_are(&data),
         _ => post_page(&shim::event_message(name, &data)),
     }
 }

@@ -10,7 +10,7 @@ from pathlib import Path
 
 import impacted_tests
 from frontend import boot_report, opencode_mcp
-from frontend.ui_web import browser_vault, panel_assets, plugin_host_api, provider_usage_log
+from frontend.ui_web import panel_assets, plugin_host_api, provider_usage_log
 from frontend.ui_web.verse_editor.lsp import diagnostics_cache
 
 _APP_DIR = Path(__file__).resolve().parents[1]
@@ -27,13 +27,6 @@ def test_opencode_config_bytes_match_old_code(tmp_path: Path) -> None:
                 "mcp": {"uefn": opencode_mcp.render_opencode_block({"command": "duck", "args": ["--mcp"]})}}
     assert path.read_bytes() == (json.dumps(expected, indent=2) + "\n").encode()
     assert _names(path.parent) == ["opencode.json"]
-
-
-def test_browser_local_state_bytes_match_old_code(tmp_path: Path) -> None:
-    browser_vault._write_state(tmp_path, {"a": 1, "b": [2]})
-    folder = tmp_path / "EBWebView"
-    assert (folder / "Local State").read_bytes() == b'{"a":1,"b":[2]}'
-    assert _names(folder) == ["Local State"]
 
 
 def test_panel_stamp_bytes_match_old_code(tmp_path: Path, monkeypatch) -> None:

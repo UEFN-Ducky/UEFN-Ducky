@@ -188,23 +188,13 @@ def host_view(ov: Any) -> Any:
 
 
 def _context() -> Any:
-    """The shared WebContext: ephemeral (memory mode) or on disk under the profile dir."""
+    """The shared WebContext, ephemeral: nothing on disk, like InPrivate, so no login is kept."""
     global _ctx
     _, _, WebKit2 = _gi()
     with _ctx_lock:
-        if _ctx is not None:
-            return _ctx
-        bo = _bo()
-        if bo._mode == "saved":
-            root = bo.user_data_dir()
-            mgr = WebKit2.WebsiteDataManager(base_data_directory=f"{root}/data", base_cache_directory=f"{root}/cache")
-            ctx = WebKit2.WebContext.new_with_website_data_manager(mgr)
-            ctx.get_cookie_manager().set_persistent_storage(
-                f"{root}/cookies.sqlite", WebKit2.CookiePersistentStorage.SQLITE)
-        else:
-            ctx = WebKit2.WebContext.new_ephemeral()  # nothing on disk, like InPrivate
-        _ctx = ctx
-        return ctx
+        if _ctx is None:
+            _ctx = WebKit2.WebContext.new_ephemeral()
+        return _ctx
 
 
 # --- the pane control -------------------------------------------------------------------
@@ -270,8 +260,6 @@ def create_control(pane: Any) -> None:
     bo = _bo()
     if pane.control is not None:
         return
-    if not bo._mode:
-        bo._mode = "memory"  # opened from the UI thread, where nothing can be asked: stay private
     try:
         ov = overlay_of(pane.window)
         view = WebKit2.WebView.new_with_context(_context())

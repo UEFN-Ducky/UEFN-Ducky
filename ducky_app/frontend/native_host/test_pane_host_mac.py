@@ -95,20 +95,6 @@ class FakeStore:
         cls.made.append("memory")
         return ("memory", len(cls.made))
 
-    @classmethod
-    def defaultDataStore(cls):  # noqa: N802
-        return ("default",)
-
-    @classmethod
-    def dataStoreForIdentifier_(cls, ident):  # noqa: N802
-        cls.made.append("saved")
-        return ("saved", ident)
-
-
-class FakeUUID(_Alloc):
-    def initWithUUIDString_(self, s):  # noqa: N802
-        return s
-
 
 class FakeDelegate(_Alloc):
     pass
@@ -121,16 +107,14 @@ def mac(monkeypatch):
     foundation.NSMakeRect = _rect
     foundation.NSURL = SimpleNamespace(URLWithString_=lambda u: u)
     foundation.NSURLRequest = SimpleNamespace(requestWithURL_=lambda u: u)
-    foundation.NSUUID = FakeUUID
     webkit = ModuleType("WebKit")
     webkit.WKWebView, webkit.WKWebViewConfiguration, webkit.WKWebsiteDataStore = FakeWKWebView, FakeConfig, FakeStore
     for name, mod in (("Foundation", foundation), ("WebKit", webkit), ("AppKit", ModuleType("AppKit"))):
         monkeypatch.setitem(sys.modules, name, mod)
     monkeypatch.setattr(cp, "_delegate_class", lambda: FakeDelegate)
-    monkeypatch.setattr(cp, "_stores", {})
+    monkeypatch.setattr(cp, "_store", None)
     monkeypatch.setattr(cp, "_delegates", {})
     monkeypatch.setattr(bo, "_push_page", lambda _w, _e: None)
-    monkeypatch.setattr(bo, "_mode", "memory")
     FakeStore.made = []
     content = FakeView(_rect(0, 0, 800, 600))
     host = FakeWKWebView(_rect(0, 0, 800, 600))  # the app's own page
@@ -170,17 +154,14 @@ def test_pane_is_a_child_view_framed_bottom_up_and_scaled(mac) -> None:
     assert pane.control.view is None and mac.content.subviews() == [mac.host] and not cp._delegates
 
 
-def test_each_vault_profile_has_its_own_data_store(mac, monkeypatch) -> None:
-    monkeypatch.setattr(bo, "user_data_dir", lambda: "/Users/x/Library/ducky/webview2_browser")
-    mem, again, saved = cp.data_store("memory"), cp.data_store("memory"), cp.data_store("saved")
-    assert mem is again and mem[0] == "memory" and saved[0] == "saved"
-    assert FakeStore.made == ["memory", "saved"]  # one per mode, made once
-    assert saved == cp.data_store("saved")  # a stable identifier for the same profile folder
+def test_every_pane_shares_one_store_that_keeps_nothing(mac) -> None:
+    store = cp.data_store()
+    assert store is cp.data_store() and store[0] == "memory"
+    assert FakeStore.made == ["memory"]  # made once, never a persistent one
 
     pane = bo._Pane(pane_id="m2", window=mac.window)
-    monkeypatch.setattr(bo, "_mode", "saved")
     cp.create_control(pane)
-    assert pane.control.view.config.store is saved
+    assert pane.control.view.config.store is store
 
 
 def test_popups_open_a_tab_and_the_app_never_embeds_itself(mac, monkeypatch) -> None:

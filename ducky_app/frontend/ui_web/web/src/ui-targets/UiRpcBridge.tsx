@@ -16,8 +16,7 @@ import type { AgentEvent, MessageAuthorDto } from "../types/panel";
 import { installAgentEventBus, subscribeAgentEvents } from "../hooks/useAgentEventBus";
 import { getApi, isRemote } from "../hooks/usePanelApi";
 import { onApiReady } from "../hooks/onApiReady";
-import { hasPluginUiTabOpener, requestOpenPluginUiTab } from "../plugin-ui/openPluginUiTab";
-import { agentScriptAllowed } from "../plugin-ui/bridge";
+import { hasPluginUiTabOpener, pluginUiInstance, requestOpenPluginUiTab } from "../plugin-ui/openPluginUiTab";
 import { openPanelRoute } from "../navigation/openPanelRoute";
 import { parseShowMeRequest, playShowMe, whenShowMeClosed } from "../showme/ShowMeService";
 import { listTargets } from "./registry";
@@ -34,6 +33,8 @@ type RpcResult = Record<string, unknown>;
 /** This window, for requests meant for the window in use. */
 export const UI_CLIENT_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 const WINDOW_METHODS = new Set(["show", "walkthrough_run", "tour_workflow", "navigate", "list_targets"]);
+/** Answered once, by the desktop window that opens plugin tabs (not popped-out windows or the phone). */
+const MAIN_WINDOW_METHODS = new Set(["open_plugin_panel", "browser_pane", "browser_sites"]);
 
 /** Settings → "Let Ducky show me things": off = Ducky's Show me only leaves its chat button. */
 async function showMeAutoplay(): Promise<boolean> {
@@ -96,46 +97,110 @@ const PANE_CALLS = new Set([
  * 2026, so no backend process holds them; this page can ask the launcher (`launcher_panes.py`).
  * Until Dec 10 2026 the Browser plugin's tools, the Apps menu's Open and the workflow node saw
  * no pane and gave up after 20 s. */
+type PaneApi = Record<string, ((...args: unknown[]) => Promise<unknown>) | undefined>;
+
+/** Only the site of an address: its path and query can hold reset links and sign-in codes. */
+export function siteOnly(url: string): string {
+  try {
+    const u = new URL(url);
+    return u.host ? `${u.protocol}//${u.host}/` : "";
+  } catch {
+    return "";
+  }
+}
+
+/** A page agents may not use shows a plugin backend its site and nothing else of it. */
+export function limitPage(row: RpcResult): RpcResult {
+  if (row.agents === true) return row;
+  return { ...row, url: siteOnly(String(row.url ?? "")), title: "", cert_error: "", failed: "", limited: true };
+}
+
+const DEVTOOLS_REFUSED = "DevTools only runs on sites the person lets agents use";
+
+async function paneAgents(api: PaneApi, paneId: unknown): Promise<boolean> {
+  const state = (await api.browser_pane_state?.(String(paneId ?? "")).catch(() => null)) as RpcResult | null;
+  return state?.agents === true;
+}
+
+/** The padlock of a page agents may not use: how many cookies, never their names. */
+async function limitSecurity(api: PaneApi, out: RpcResult): Promise<RpcResult> {
+  const site = out.site as RpcResult | undefined;
+  if (!site || typeof site !== "object" || (await paneAgents(api, out.pane_id))) return out;
+  const limited = limitPage(site);
+  return { ...out, site: { ...limited, cookies: [], cookie_count: Number(site.cookie_count ?? 0) } };
+}
+
+async function limitAnswer(api: PaneApi, fn: string, out: RpcResult): Promise<RpcResult> {
+  if (fn === "browser_pane_state" && out.ok !== false) return limitPage(out);
+  if (fn === "browser_pane_list" && Array.isArray(out.panes)) {
+    return { ...out, panes: out.panes.map((row) => (row && typeof row === "object" ? limitPage(row as RpcResult) : row)) };
+  }
+  if (fn === "browser_site_security" && out.ok !== false) return await limitSecurity(api, out);
+  return out;
+}
+
 async function handleBrowserPane(params: Record<string, unknown>): Promise<RpcResult> {
   const fn = String(params.fn ?? "");
-  const api = getApi() as unknown as Record<string, ((...args: unknown[]) => Promise<unknown>) | undefined> | null;
-  if (!PANE_CALLS.has(fn) || typeof api?.[fn] !== "function") {
+  const api = getApi() as unknown as PaneApi | null;
+  if (!api || !PANE_CALLS.has(fn) || typeof api[fn] !== "function") {
     return { ok: false, error: `browser panes can't answer ${fn || "that"} here` };
   }
   const args = Array.isArray(params.args) ? params.args : [];
-  // A DevTools call scripts or pictures the page: only on pages agents may use, checked here
-  // where every backend caller passes (plugin code can call panel_rpc without launcher_panes).
-  // ponytail: checks the url the launcher has now; a navigation in flight can race it.
+  // The launcher refuses DevTools on pages agents may not use; asking first only gives the
+  // caller a sentence it can read instead of the launcher's bare refusal.
   if (fn === "browser_pane_command" && String(args[1] ?? "").trim().toLowerCase() === "devtools") {
-    const state = (await api.browser_pane_state?.(String(args[0] ?? ""))) as { url?: string } | undefined;
-    if (!agentScriptAllowed(String(state?.url ?? ""))) {
-      return { ok: false, error: "DevTools only runs on sandbox localhost pages, YouTube and sites the person allowed" };
-    }
+    const state = (await api.browser_pane_state?.(String(args[0] ?? ""))) as RpcResult | undefined;
+    if (state?.agents === false) return { ok: false, error: DEVTOOLS_REFUSED };
   }
   const out = await api[fn]!(...args);
-  return out && typeof out === "object" ? (out as RpcResult) : { ok: false, error: "the browser pane gave no answer" };
+  if (!out || typeof out !== "object") return { ok: false, error: "the browser pane gave no answer" };
+  return await limitAnswer(api, fn, out as RpcResult);
+}
+
+/** `browser_sites` {action, host, conv_id}: the sites agents may use, kept by the backend
+ * and shown to the person by the launcher; Python reaches them through this page. */
+async function handleBrowserSites(params: Record<string, unknown>): Promise<RpcResult> {
+  const api = getApi() as unknown as PaneApi | null;
+  const action = String(params.action ?? "list");
+  const host = String(params.host ?? "").trim().toLowerCase();
+  const call: [string, unknown[]] | null =
+    action === "list" ? ["browser_sites_list", []]
+    : action === "ask" && host ? ["browser_site_ask", [host, String(params.conv_id ?? "")]]
+    : action === "remove" && host ? ["browser_site_remove", [host]]
+    : null;
+  if (!call) return { ok: false, error: "browser_sites needs action list, or ask / remove with a host" };
+  const fn = api?.[call[0]];
+  if (typeof fn !== "function") return { ok: false, error: `this Ducky can't answer ${call[0]}` };
+  const out = await fn(...call[1]);
+  return out && typeof out === "object" ? (out as RpcResult) : { ok: false, error: "the app gave no answer" };
+}
+
+function handleOpenPluginPanel(params: Record<string, unknown>): RpcResult {
+  // ducky_plugin_test opens each panel of the plugin it tests; background: an agent's
+  // plugin work (the Browser) loads the tab hidden behind the person's tab.
+  const pluginId = String(params.plugin_id ?? "");
+  const panelId = String(params.panel_id ?? "");
+  if (!pluginId || !panelId) return { error: "plugin_id and panel_id required" };
+  const asked = String(params.instance ?? "").trim();
+  const instance = pluginUiInstance({ instance: asked });
+  if (asked && !instance) return { error: "instance: letters and digits only, at most 12" };
+  const background = params.background === true;
+  requestOpenPluginUiTab(pluginId, panelId, String(params.title ?? "") || undefined, { background, instance: instance || undefined });
+  return { ok: true, tab: `plugin:${pluginId}:${panelId}${instance ? `~${instance}` : ""}`, background };
 }
 
 async function dispatch(method: string, params: Record<string, unknown>, requestId = ""): Promise<RpcResult> {
   try {
     if (method === "navigate") return handleNavigate(params);
     if (method === "browser_pane") return await handleBrowserPane(params);
+    if (method === "browser_sites") return await handleBrowserSites(params);
     if (method === "list_targets") return handleListTargets(params);
     if (method === "show") return await asGuidedUi(() => handleShow(params));
     if (method === "tour_workflow") return await asGuidedUi(() => handleTourWorkflow(params));
     if (method === "walkthrough_run") {
       return await asGuidedUi(() => runAgentWalkthrough(params.steps));
     }
-    if (method === "open_plugin_panel") {
-      // ducky_plugin_test opens each panel of the plugin it tests; background: an agent's
-      // plugin work (the Browser) loads the tab hidden behind the person's tab.
-      const pluginId = String(params.plugin_id ?? "");
-      const panelId = String(params.panel_id ?? "");
-      if (!pluginId || !panelId) return { error: "plugin_id and panel_id required" };
-      const background = params.background === true;
-      requestOpenPluginUiTab(pluginId, panelId, String(params.title ?? "") || undefined, { background });
-      return { ok: true, tab: `plugin:${pluginId}:${panelId}`, background };
-    }
+    if (method === "open_plugin_panel") return handleOpenPluginPanel(params);
     if (method === "ask_user") {
       const rawIds = params.group_ids;
       const groupIds = Array.isArray(rawIds) ? rawIds.map((id) => String(id)) : [];
@@ -197,7 +262,7 @@ export function UiRpcBridge() {
         seen.add(requestId);
       }
       // Only the desktop window that opens plugin tabs answers (not popped-out windows or the phone).
-      if ((method === "open_plugin_panel" || method === "browser_pane") && (!hasPluginUiTabOpener() || isRemote())) return;
+      if (MAIN_WINDOW_METHODS.has(method) && (!hasPluginUiTabOpener() || isRemote())) return;
       if (WINDOW_METHODS.has(method)) {
         const forClient = String(params._for_client ?? "");
         if (forClient && forClient !== UI_CLIENT_ID) return;  // meant for the window in use

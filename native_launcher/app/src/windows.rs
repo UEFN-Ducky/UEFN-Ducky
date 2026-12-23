@@ -478,6 +478,11 @@ fn is_own_origin(url: &str, port: u16) -> bool {
     port != 0 && rest.is_some_and(|r| r.split(['/', '?', '#']).next() == Some(port.to_string().as_str()))
 }
 
+/// What Windows shows under Ducky's name while it locks the Browser's logins at a shutdown.
+const LOCKING_AT_SHUTDOWN: &str = "Locking your Browser logins";
+/// A shutdown waits this long at most for the Browser's lock and the backend together.
+const SHUTDOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 const TRIM_TIMER: usize = 0x7d1;
 const TRIM_EVERY_MS: u32 = 60_000;
 
@@ -533,12 +538,23 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             // Whatever a missed show or hide left wrong is put right within a minute.
             note_hidden(!IsWindowVisible(hwnd).as_bool());
         }
-        WM_CLOSE => save_bounds(hwnd),
+        WM_CLOSE => {
+            save_bounds(hwnd);
+            // Gone for the person at once; the Browser's pages, which go with it, get a last word.
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            super::panes::window_closes();
+        }
+        // Open Browser logins are locked on the way out: a shutdown gives a program only
+        // moments, so ask for them. The answer stays yes.
+        WM_QUERYENDSESSION if super::panes::wants_time() => window::win::hold_shutdown(hwnd, Some(LOCKING_AT_SHUTDOWN)),
+        WM_ENDSESSION if wp.0 == 0 => window::win::hold_shutdown(hwnd, None),
         // Shutdown or sign-out: Windows ends this process right after this returns. The
         // backend marks its run closed only on a graceful exit (the Python window did that in
         // its own WM_ENDSESSION), so with this window every PC shutdown with Ducky open was
         // counted as app_unclean_exit (Nov 2026: a quarter of each day's installs). Same
-        // steps as `UiHost::stop_backend`: ask the backend to quit and wait for it.
+        // steps as `UiHost::stop_backend`: ask the backend to quit, close the Browser's pages
+        // so their logins lock, and wait for both, [`SHUTDOWN_WAIT`] at most. Cut off anyway,
+        // the vault repairs itself at the next start.
         WM_ENDSESSION if wp.0 != 0 => {
             // Say so in boot.json first: Windows may end the process before the backend
             // quits, and the next start then reads a sign-out, not a crash.
@@ -549,13 +565,22 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     let _ = report::write(&path, &u.record);
                 }
             });
+            let end = std::time::Instant::now() + SHUTDOWN_WAIT;
             let (tx, thread) = with(|u| (u.to_sup.take(), u.sup_thread.take())).unwrap_or((None, None));
             if let Some(tx) = tx {
                 let _ = tx.send(super::ToSup::Quit);
             }
+            let browser_closed = super::panes::close_all();
+            browser_closed();
             if let Some(t) = thread {
-                let _ = t.join();
+                while !t.is_finished() && std::time::Instant::now() < end {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                if t.is_finished() {
+                    let _ = t.join();
+                }
             }
+            window::win::hold_shutdown(hwnd, None);
         }
         WM_DESTROY => {
             with(|u| {

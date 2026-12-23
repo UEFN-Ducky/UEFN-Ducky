@@ -51,6 +51,20 @@ together with its LICENSE.txt. It is used to extract frames and audio from chat 
 - UEFN-Ducky runs FFmpeg only as a separate process and does not link against it.
 - Source: https://ffmpeg.org and https://github.com/BtbN/FFmpeg-Builds
 
+Ad and tracker lists of the Browser
+-----------------------------------
+
+The Browser's blocking rules are made from these lists. Only entries that name a whole site
+are kept, merged with Ducky's own list and written as browser rules. The rules are therefore
+an adaptation, themselves available under CC BY-SA 3.0; you find them in
+%LOCALAPPDATA%\UEFN-Ducky\browser_shield. The rest of UEFN-Ducky is not affected.
+
+- EasyList and EasyPrivacy, (c) The EasyList authors, https://easylist.to/
+  License: CC BY-SA 3.0, https://creativecommons.org/licenses/by-sa/3.0/
+- AdAway default blocklist, (c) Kicelo, Dominik Schuermann and contributors,
+  https://github.com/AdAway/adaway.github.io/
+  License: CC BY 3.0, https://creativecommons.org/licenses/by/3.0/
+
 Downloaded on first use (sandbox tools)
 ---------------------------------------
 

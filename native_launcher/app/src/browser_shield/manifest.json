@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "Ducky shield {hash}",
+  "version": "1.0",
+  "description": "Blocks ads and trackers in the Browser.",
+  "permissions": ["declarativeNetRequest"],
+  "host_permissions": ["<all_urls>"],
+  "declarative_net_request": {
+    "rule_resources": [
+      { "id": "rules", "enabled": true, "path": "rules.json" },
+      { "id": "off", "enabled": true, "path": "off.json" }
+    ]
+  }
+}

@@ -1,0 +1,54 @@
+Lists behind native_launcher/app/src/browser_shield/rules.json
+==============================================================
+
+rules.json is made by make_rules.py from our own browser_blocklist.txt and the lists below,
+read on 23 December 2026. Only the whole-site entries (||host^ or a hosts line) are taken; the
+file is an adapted, shortened form of these lists. The app never downloads them.
+
+Rebuild:
+    py -3 build/browser_shield/make_rules.py --from hosts.txt easylist.txt easyprivacy.txt
+
+
+AdAway default blocklist
+------------------------
+File:     https://raw.githubusercontent.com/AdAway/adaway.github.io/master/hosts.txt
+Home:     https://github.com/AdAway/adaway.github.io/
+Licence:  Creative Commons Attribution 3.0 Unported (CC BY 3.0)
+          https://creativecommons.org/licenses/by/3.0/
+          (stated in the file's header and in LICENSE.md of the repository: "The blocklist
+          has its own CC BY 3.0 license.")
+Credit:   AdAway default blocklist, contributions by Kicelo, Dominik Schuermann and the
+          contributors in https://github.com/AdAway/adaway.github.io/commits/master
+Changed:  only whole-site entries kept, merged with the lists here, sites Ducky must load
+          left out, written as browser rules.
+
+
+EasyList and EasyPrivacy
+------------------------
+Files:    https://easylist.to/easylist/easylist.txt
+          https://easylist.to/easylist/easyprivacy.txt
+          (version 202612230515, commit db23b08d24953c77f0cbbf293191328388bb2931)
+Home:     https://easylist.to/   https://github.com/easylist/easylist
+Licence:  https://easylist.to/pages/licence.html - dual licensed under the GNU General Public
+          License version 3 or later, and Creative Commons Attribution-ShareAlike 3.0
+          Unported or later. Ducky uses them under CC BY-SA 3.0:
+          https://creativecommons.org/licenses/by-sa/3.0/
+Credit:   The EasyList authors (https://easylist.to/)
+Changed:  only whole-site entries kept (||host^ with no options), the list's own exceptions
+          (@@||host^) kept open, merged with the lists here, sites Ducky must load left out,
+          written as browser rules.
+Share-alike: rules.json, being adapted from these lists, is itself available under
+          CC BY-SA 3.0. This covers that file only, not the rest of Ducky.
+
+
+Looked at and left out
+----------------------
+URLhaus (abuse.ch, https://urlhaus.abuse.ch/): now run with Spamhaus, whose terms for
+commercial use could not be read as plainly open. Lists made of many others carry the terms
+of every list inside them; none of those was taken.
+
+
+Our own list
+------------
+native_launcher/app/src/browser_blocklist.txt is written by hand for Ducky and always comes
+first: every host on it stays blocked whatever the other lists say.

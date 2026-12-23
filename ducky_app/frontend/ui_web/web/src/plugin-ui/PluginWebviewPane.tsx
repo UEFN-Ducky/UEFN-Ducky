@@ -226,9 +226,11 @@ export function PluginWebviewPane({ tabId, chatOverlay, visible = true, headerMe
     return subscribePanelPush((event) => {
       const win = iframeRef.current?.contentWindow;
       if (!win) return;
-      // Its own panes' state, popups and tab commands (page tabs are `<tab>::<page tab>`).
+      // Its own panes' state, popups, windows they close, downloads and tab commands (page tabs
+      // are `<tab>::<page tab>`).
       if (
         (event.type === "browser_pane_state" || event.type === "browser_pane_new_window"
+          || event.type === "browser_pane_close_window" || event.type === "browser_pane_download"
           || event.type === "browser_tab_command")
         && typeof event.pane_id === "string" && ownsBrowserPane(tabId, event.pane_id)
       ) {

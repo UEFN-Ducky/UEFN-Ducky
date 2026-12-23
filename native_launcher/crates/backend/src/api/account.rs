@@ -83,6 +83,8 @@ pub(super) async fn save_login(api: &Api, mut login: Value) -> Result<(), String
     if was != now {
         // The launcher first: the windows open the new account's Browser pages on the next line.
         tell_launcher(&account::account_id_for(&now));
+        // The old account's sites must not reach the new account's pages.
+        super::browser_sites::account_changed(api.handle());
         crate::plugins::account_changed(&was, &now);
         // Chats are the signed-in account's: every window drops the old account's at once.
         let (chats, folders) = account_rows::owned_ids(store, account::account_id_for(&was)).await.unwrap_or_default();
@@ -195,6 +197,7 @@ pub fn settle_at_start(api: Arc<Api>) {
             if let Ok(who) = account::current(store).await {
                 tell_launcher(&who.id);
             }
+            super::browser_sites::tell_launcher(&api).await;
         });
     }
     if owns_presence() {
@@ -515,6 +518,20 @@ mod tests {
         for bad in ["//evil.example/x", "/\\evil.example", "\\\\evil"] {
             assert!(site_page(base, bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_launcher_hears_the_sites_beside_the_account() {
+        // Each place that names the account to the launcher names its agent sites too.
+        let source = include_str!("account.rs");
+        let body = |name: &str| {
+            let from = source.find(name).unwrap();
+            &source[from..from + source[from..].find("\n}\n").unwrap()]
+        };
+        let change = body("pub(super) async fn save_login(");
+        let (told, sites) = (change.find("tell_launcher(&account::account_id_for(&now))").unwrap(), change.find("browser_sites::account_changed(api.handle())").unwrap());
+        assert!(told < sites, "the account first, then its sites");
+        assert!(body("pub fn settle_at_start(").contains("browser_sites::tell_launcher(&api).await"));
     }
 
     #[test]

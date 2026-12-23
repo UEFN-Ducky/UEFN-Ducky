@@ -9,11 +9,20 @@ const host = vi.hoisted(() => ({
     browser_pane_set_bounds: vi.fn(async () => ({ ok: true })),
     browser_pane_list: vi.fn(async () => ({ panes: [] })),
   },
+  panels: [] as unknown[],
+  src: "",
+  pushes: new Set<(event: unknown) => void>(),
 }));
 vi.mock("../hooks/usePanelApi", () => ({ getApi: () => host.api, isRemote: () => false }));
-vi.mock("../hooks/usePluginContributions", () => ({ usePluginContributions: () => ({ ui_panels: [] }) }));
-vi.mock("../hooks/usePanelPushBus", () => ({ installPanelPushBus: () => {}, subscribePanelPush: () => () => {} }));
-vi.mock("./usePluginPage", () => ({ usePluginPage: () => ({ src: "", linked: false }) }));
+vi.mock("../hooks/usePluginContributions", () => ({ usePluginContributions: () => ({ ui_panels: host.panels }) }));
+vi.mock("../hooks/usePanelPushBus", () => ({
+  installPanelPushBus: () => {},
+  subscribePanelPush: (fn: (event: unknown) => void) => {
+    host.pushes.add(fn);
+    return () => host.pushes.delete(fn);
+  },
+}));
+vi.mock("./usePluginPage", () => ({ usePluginPage: () => ({ src: host.src, linked: false }) }));
 vi.mock("./pluginTheme", () => ({ usePluginThemePush: () => {} }));
 vi.mock("./pluginReload", () => ({ reloadIframe: () => {}, useReloadOnPluginUpdate: () => {} }));
 vi.mock("./PluginScopeBar", () => ({ PluginScopeBar: () => null }));
@@ -75,6 +84,31 @@ it("frames start after browser.open and stop after browser.close", async () => {
   runFrames();
   expect(raf).not.toHaveBeenCalled();
   view.unmount();
+});
+
+it("a window a page closed and a download reach the Browser page that owns them, no other", () => {
+  host.panels = [{ plugin_id: "browser", id: "browser", entry: "index.html", version: 1, title: "Browser" }];
+  host.src = "about:blank";
+  try {
+    const tab = "plugin:browser:browser";
+    const view = render(<PluginWebviewPane tabId={tab} visible={false} />);
+    const win = view.container.querySelector("iframe")?.contentWindow;
+    expect(win).toBeTruthy();
+    const post = vi.spyOn(win!, "postMessage");
+    const told = () => post.mock.calls.map((c) => (c[0] as { event?: { type?: string } }).event)
+      .filter((e) => e?.type?.startsWith("browser_pane_"));
+    const send = (event: Record<string, unknown>) => { for (const fn of host.pushes) fn(event); };
+    const closed = { type: "browser_pane_close_window", pane_id: `${tab}::t2` };
+    const saved = { type: "browser_pane_download", pane_id: `${tab}::t1`, name: "report.pdf", program: "Microsoft Edge" };
+    send(closed);
+    send(saved);
+    send({ type: "browser_pane_download", pane_id: "plugin:browser:browser2::t1", name: "x.zip", program: "" });
+    expect(told()).toEqual([closed, saved]);
+    view.unmount();
+  } finally {
+    host.panels = [];
+    host.src = "";
+  }
 });
 
 it("a hidden tab runs no loop even with a pane", async () => {

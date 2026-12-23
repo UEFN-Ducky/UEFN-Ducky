@@ -404,8 +404,9 @@ impl App {
             }
             // ponytail: no tray on Mac/Linux yet.
             "toast" => {}
-            // ponytail: whose website logins the Browser opens; it shows no pages on Mac/Linux yet.
-            "account" => {}
+            // ponytail: whose website logins the Browser opens, and the sites agents may use; it
+            // shows no pages on Mac/Linux yet.
+            "account" | "browser_sites" => {}
             _ => self.post_page(&shim::event_message(name, &data)),
         }
     }

@@ -7,6 +7,8 @@ mod chat_doc;
 pub mod account;
 pub mod app_info;
 pub mod browser_sites;
+pub mod browser_vault_box;
+pub mod browser_vault_guard;
 pub mod chats;
 pub mod file_history;
 pub mod file_kinds;
@@ -76,7 +78,8 @@ pub fn methods() -> HashMap<&'static str, Method> {
 /// This table, then each area's own `methods()`. A name two tables give panics at start.
 fn area_methods() -> HashMap<&'static str, Method> {
     let mut all = own_methods();
-    let areas: [(&str, fn() -> HashMap<&'static str, Method>); 25] = [
+    let areas: [(&str, fn() -> HashMap<&'static str, Method>); 26] = [
+        ("browser_sites", browser_sites::methods),
         ("files", crate::files::methods),
         ("ducky_link", crate::ducky_link::methods),
         ("notify", crate::notify::methods),

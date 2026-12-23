@@ -2690,6 +2690,42 @@ export interface BrowserPaneState {
   ready?: boolean;
   failed?: string;
   queued?: boolean;
+  note?: string;
+  connection?: string;
+  cert_error?: string;
+  visible?: boolean;
+  hidden_why?: string;
+  /** Ads and trackers stopped on the page; counts only while `shield` is `basic`. */
+  blocked?: number;
+  private?: boolean;
+  refused?: string;
+  /** The saved logins: "" open, `locked`, `unlocking`, `gone` (Hello was reset), `blocked` (Hello can't be used now),
+   * `busy` (being locked or deleted). */
+  locked?: "" | "locked" | "unlocking" | "gone" | "blocked" | "busy";
+  /** Why they are locked, in a sentence for the person. */
+  locked_why?: string;
+  /** Missing on older apps. */
+  shield?: "on" | "off" | "basic";
+  /** The person lets agents use this page. */
+  agents?: boolean;
+  /** An account or payment page: agents never use it, whatever the person allowed. */
+  person_only?: boolean;
+}
+
+/** `browser_pane_logins(action)`: `state` answers the vault, the others `{ok}` or `{ok: false, error, vault}`. */
+export interface BrowserLoginsResult {
+  ok?: boolean;
+  /** `cancelled` when the person said no to Windows Hello. */
+  error?: string;
+  /** Signed in to Ducky. */
+  account?: boolean;
+  /** Signed out while an account's logins are on this PC. */
+  others?: boolean;
+  vault?: "none" | "open" | "locked" | "gone" | "blocked";
+  why?: string;
+  /** "" or why Windows Hello can't be used here. */
+  hello?: string;
+  kept?: boolean;
 }
 
 export interface PanelPushEvent {
@@ -2718,6 +2754,10 @@ export interface PanelPushEvent {
     | "uefn_plugin_trust_request"
     | "browser_pane_state"
     | "browser_pane_new_window"
+    /** A page closed its own window (`window.close()` of a popup it opened). */
+    | "browser_pane_close_window"
+    /** A page saved a file (`name`; `program`: it runs something when opened). */
+    | "browser_pane_download"
     /** An agent asks a Browser tab's page to open / switch / close a page tab. */
     | "browser_tab_command"
     | "background_job"
@@ -2844,6 +2884,10 @@ export interface PanelPushEvent {
   loading?: boolean;
   ready?: boolean;
   failed?: string;
+  /** browser_pane_new_window: the popup was taken over as a page tab (`<window>::p<id>`). */
+  adopted?: string;
+  /** browser_pane_download: the saved file runs something when opened. */
+  program?: boolean;
   /** starter_plugins_progress — one slug in the popular bundle. */
   slug?: string;
   label?: string;
@@ -3731,8 +3775,11 @@ export interface PanelApi {
   list_focus_tab_ids?(): Promise<string[]>;
   adopt_tab_into_this_focus_window(focus_id: string, title: string, wid?: string): Promise<void>;
   raise_focus_window(focus_id: string): Promise<void>;
-  /** `logins`: the Browser's setting, "keep" or "private" (the page's logins go when Ducky closes). */
+  /** `logins`: words, `keep` (default), `lock` or `private` (the page's logins go when Ducky
+   * closes), and `lasting` beside keep or lock (cookies without an end date are not kept). */
   browser_pane_open?(pane_id: string, url?: string, wid?: string, logins?: string): Promise<BrowserPaneState>;
+  /** The Browser's saved logins: `state`, `setup`, `unlock`, `lock`, `fresh` or `forget`. */
+  browser_pane_logins?(action: string): Promise<BrowserLoginsResult>;
   browser_pane_set_bounds?(
     pane_id: string,
     x: number,

@@ -1,7 +1,9 @@
 //! What a page in the Browser may load and reach: http(s) and about: only and never Ducky's
 //! own UI, no host objects or web messages, no saved passwords or autofill ([`lock_down`]);
 //! camera, screen, downloads and other programs only while the person sees the page
-//! ([`watch`]); and the one DevTools channel Ducky's own backend has to a page ([`devtools`]).
+//! ([`watch`]); the one DevTools channel Ducky's own backend has to a page ([`devtools`]), on
+//! pages agents may use ([`agents_may`]); and the question before something is deleted
+//! ([`confirmed`]).
 //!
 //! A child of `browser_pane.rs`, which holds the panes.
 
@@ -182,6 +184,42 @@ pub(super) unsafe fn watch(id: &str, gen: u64, webview: &ICoreWebView2) -> windo
     Ok(())
 }
 
+const PERSON_ONLY: &str = "This is an account or payment page: only the person uses it";
+const NOT_ALLOWED: &str = "DevTools only runs on sandbox localhost pages, YouTube and sites the person allowed";
+
+/// `host` is `site` or below it.
+fn within(host: &str, site: &str) -> bool {
+    host == site || host.strip_suffix(site).is_some_and(|above| above.ends_with('.'))
+}
+
+/// May agents read and use this page? A page this PC serves itself (a sandbox app), YouTube (its
+/// frames) and what the person allowed in a chat; an account or payment page never.
+pub(super) fn agents_may(url: &str) -> bool {
+    let Some((scheme, host, _)) = url_parts(url).filter(|_| !browser_sites::never(url)) else { return false };
+    if !matches!(scheme.as_str(), "http" | "https") {
+        return false;
+    }
+    if matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") || within(&host, "youtube.com") {
+        return true;
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(f64::MAX, |d| d.as_secs_f64());
+    with(|p| p.sites.all_until > now || p.sites.hosts.iter().any(|site| within(&host, site)))
+}
+
+/// Ducky asks the person itself, in a box of its own: No unless they press Yes. Every caller
+/// passes here (the settings, an agent, any plugin's script in the window), and no script can
+/// press a button in it.
+pub(super) fn confirmed(question: &str) -> bool {
+    #[cfg(test)]
+    return super::live::person_says(question);
+    #[cfg(not(test))]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO};
+        let owner = super::super::window_of("main").map(|(hwnd, _)| hwnd);
+        unsafe { MessageBoxW(owner, &HSTRING::from(question), w!("UEFN Ducky"), MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES }
+    }
+}
+
 /// The DevTools methods the Browser and Playtester plugins use, and no other: DevTools hands
 /// any page's caller every site's cookies (`Network.getAllCookies`), files and other targets.
 const DEVTOOLS: &[&str] = &[
@@ -219,8 +257,10 @@ pub(super) fn devtools(call_id: &str, wv: &ICoreWebView2, arg: Option<&Value>) -
         Err(why) => return Some(json!({"ok": false, "error": why})),
     };
     // Where the page is at this moment, not what the caller or the last event said.
-    if browser_sites::never(&read_pwstr(|p| unsafe { wv.Source(p) })) {
-        return Some(json!({"ok": false, "error": "This is an account or payment page: only the person uses it"}));
+    let here = read_pwstr(|p| unsafe { wv.Source(p) });
+    if !agents_may(&here) {
+        let why = if browser_sites::never(&here) { PERSON_ONLY } else { NOT_ALLOWED };
+        return Some(json!({"ok": false, "error": why}));
     }
     let key = call_id.to_string();
     let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |res: windows::core::Result<()>, reply: String| {
@@ -296,6 +336,22 @@ mod tests {
         let call = json!({"method": "Runtime.evaluate", "params": {"expression": "1", "awaitPromise": true, "contextId": 7, "includeCommandLineAPI": true}});
         let (_, params) = devtools_call(Some(&call)).unwrap();
         assert_eq!(serde_json::from_str::<Value>(&params).unwrap(), json!({"expression": "1", "awaitPromise": true}));
+    }
+
+    #[test]
+    fn agents_use_only_what_the_person_allowed() {
+        let may = |url: &str| agents_may(url);
+        let all = |until: f64| super::super::sites_are(&json!({"all_until": until, "hosts": ["X.com"]}));
+        assert!(may("http://localhost:5173/a") && may("https://www.youtube.com/watch?v=1"));
+        assert!(!may("https://x.com/home") && !may("about:blank") && !may(""));
+        all(0.0);
+        assert!(may("https://x.com/home") && may("https://api.x.com/"));
+        assert!(!may("https://notx.com/") && !may("https://x.com.evil.org/") && !may("https://news.example/"));
+        all(9e12);
+        assert!(may("https://news.example/"));
+        assert!(!may("https://accounts.google.com/") && !may("https://www.paypal.com/"), "not even with every site allowed");
+        all(1.0); // long over
+        assert!(!may("https://news.example/"));
     }
 
     #[test]

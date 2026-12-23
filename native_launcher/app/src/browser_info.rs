@@ -9,8 +9,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use windows::core::{Interface, HSTRING, PCWSTR};
 use windows::Win32::Foundation::E_POINTER;
 
-use super::environment::{cdp_enabled, profile_dir};
-use super::{owned, read_bool, read_pwstr, url_parts, with, Pane};
+use super::environment::{cdp_enabled, newer_engine, profile_dir};
+use super::{disk, lock, owned, read_bool, read_pwstr, shield, url_parts, with, Pane};
 
 pub(super) fn connection_kind(url: &str, cert_error: &str) -> &'static str {
     let u = url.trim().to_ascii_lowercase();
@@ -68,6 +68,45 @@ fn cdp_info() -> Value {
     })
 }
 
+/// What is on right now, in words for the person. `logins`: how the open pages keep them;
+/// `blocker`: [`shield::mode`] of a page that isn't on the person's list.
+fn protections(logins: &str, locks: bool, blocker: &str, cdp: bool) -> Vec<&'static str> {
+    let mut on = vec![
+        "Its own browser profile, apart from your Chrome and Edge",
+        "Websites can't call into Ducky, open Ducky inside itself or reach other programs on this PC",
+        "Bad certificates are refused, never trusted silently",
+        "Only web pages open: no files, no scripts typed as addresses",
+        "Passwords and forms are never saved or filled in",
+        if blocker == "on" {
+            "Ads and trackers are blocked by the browser engine itself (never YouTube, Google sign-in or bot checks)"
+        } else {
+            "Ads and trackers are blocked before they load (never YouTube, Google sign-in or bot checks)"
+        },
+        "Tracking parameters (utm_*, fbclid, gclid...) are cut from page addresses",
+        "Sites are told not to sell or share your data (Global Privacy Control)",
+        "Video calls can't reveal your local network addresses",
+        "SmartScreen checks pages and downloads for phishing and malware",
+        "Camera, microphone, location, downloads and other programs only for a page you see",
+        "Other plugins' web pages are private: they never see your logins",
+        "Agents use only sites you allowed, never banks, payment or account pages",
+    ];
+    match logins {
+        "memory" => on.push("Nothing is kept: logins are gone when the Browser closes"),
+        _ if cdp => {}
+        _ => {
+            on.push("Logins are kept on this PC only, their cookies encrypted for your Windows account");
+            on.push("No other program can join the Browser's session (one that reads this PC's files or memory directly still could)");
+            if locks {
+                on.push("Logins are locked with Windows Hello while Ducky is closed");
+            }
+        }
+    }
+    if cdp {
+        on.push("Remote debugging is ON: every program on this PC can control these pages. They run without your logins");
+    }
+    on
+}
+
 /// The engine, its version and the pane protections, for the Browser's trust panel.
 pub(super) fn runtime_info() -> Value {
     let (env, wv, logins) = with(|p| {
@@ -90,34 +129,7 @@ pub(super) fn runtime_info() -> Value {
         .unwrap_or_default();
     let major = version.split('.').next().unwrap_or("").trim().to_string();
     let cdp = cdp_enabled();
-    let mut protections = vec![
-        "Isolated WebView2 profile (not system Chrome)",
-        "Host objects disabled in the visited page",
-        "WebMessage bridge disabled (page cannot call the app)",
-        "App UI self-embed / Droste navigations blocked",
-        "Bad TLS certificates cancelled (not auto-trusted)",
-        "Only http(s) and about: navigations allowed",
-        "Password saving and autofill off",
-        "Strict tracking prevention (Edge's highest level)",
-        "Ad and tracker hosts blocked before they load (YouTube, Google sign-in and bot checks never)",
-        "Tracking parameters (utm_*, fbclid, gclid...) cut from page addresses",
-        "Global Privacy Control (Sec-GPC: 1) sent: sites are told not to sell or share your data",
-        "WebRTC can't reveal your local network IPs",
-        "SmartScreen checks pages and downloads for phishing and malware",
-        if logins == "memory" {
-            "Logins kept in memory only (InPrivate), nothing written to disk"
-        } else {
-            "Logins kept on this PC only, their cookies encrypted for your Windows account"
-        },
-        "Other plugins' web pages are private: they never see your Browser logins",
-        "No other program can join the Browser's session (one that reads this PC's files or memory directly still could)",
-        "Plugin scripts and captures only on sandbox localhost pages, YouTube and sites you let agents use",
-    ];
-    protections.push(if cdp {
-        "Remote debugging ON — Cloudflare / bot checks may fail; disable enableCdp for normal browsing"
-    } else {
-        "Remote debugging OFF (default) — closer to real Chrome for Cloudflare checks"
-    });
+    let protections = protections(logins, lock::will_lock(), shield::mode(logins == "memory", ""), cdp);
     let mut out = cdp_info();
     let extra = json!({
         "ok": true,
@@ -134,6 +146,8 @@ pub(super) fn runtime_info() -> Value {
         "cdp_enabled": cdp,
         "logins": logins,
         "protections": protections,
+        "newer_engine": newer_engine(),
+        "disk_mb": disk::size_mb(),
     });
     if let (Some(o), Value::Object(e)) = (out.as_object_mut(), extra) {
         o.extend(e);
@@ -249,6 +263,19 @@ fn cookie_rows(list: &ICoreWebView2CookieList) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_trust_panel_claims_only_what_is_on() {
+        let has = |list: &[&str], words: &str| list.iter().any(|line| line.contains(words));
+        let kept = protections("saved", false, "on", false);
+        assert!(has(&kept, "Logins are kept on this PC") && !has(&kept, "Windows Hello") && !has(&kept, "debugging"));
+        assert!(has(&protections("saved", true, "on", false), "locked with Windows Hello"));
+        let private = protections("memory", true, "basic", false);
+        assert!(has(&private, "Nothing is kept") && !has(&private, "kept on this PC") && !has(&private, "Windows Hello"));
+        assert!(!has(&private, "engine itself"), "private pages have the basic blocker");
+        let remote = protections("saved", false, "on", true);
+        assert!(has(&remote, "debugging is ON") && !has(&remote, "kept on this PC") && !has(&remote, "No other program"));
+    }
 
     #[test]
     fn connection_and_padlock_words() {

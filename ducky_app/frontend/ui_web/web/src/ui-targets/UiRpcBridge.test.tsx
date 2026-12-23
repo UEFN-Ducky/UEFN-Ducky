@@ -115,13 +115,11 @@ describe("which window answers", () => {
     // Dec 10 2026: the Browser's pages live in the launcher, so the backend asked itself and saw none.
     const { registerOpenPluginUiTab } = await import("../plugin-ui/openPluginUiTab");
     const pane = "plugin:browser:browser::t1";
-    let url = "https://example.com";
-    const list = vi.fn(async () => ({ ok: true, panes: [{ pane_id: pane, url }] }));
-    const state = vi.fn(async () => ({ ok: true, pane_id: pane, url }));
+    let agents = true;
+    const list = vi.fn(async () => ({ ok: true, panes: [{ pane_id: pane, url: "https://example.com", agents }] }));
+    const state = vi.fn(async () => ({ ok: true, pane_id: pane, url: "https://example.com", agents }));
     const command = vi.fn(async () => ({ ok: true, reply: { data: "png" } }));
     Object.assign(api, { browser_pane_list: list, browser_pane_state: state, browser_pane_command: command });
-    const { pluginPrefsKey } = await import("../hooks/pluginPrefsStorage");
-    localStorage.setItem(pluginPrefsKey(), JSON.stringify({ browser: { agentSites: "example.com" } }));
 
     request("p0", "browser_pane", { fn: "browser_pane_list", args: [] });  // a popped-out window: not its to answer
     await new Promise((r) => setTimeout(r, 30));
@@ -142,15 +140,116 @@ describe("which window answers", () => {
     // Dec 13 2026: the allowed-sites rule lived only in launcher_panes.py, so plugin code calling
     // panel_rpc itself could script or picture any page the person was signed in to.
     command.mockClear();
-    url = "https://mail.google.com/mail/u/0/";
+    agents = false;
     request("p4", "browser_pane", { fn: "browser_pane_command", args: [pane, "devtools", shot] });
-    await waitFor(() => expect(api.ui_rpc_respond).toHaveBeenCalledWith("p4", expect.objectContaining({ ok: false })));
+    await waitFor(() => expect(api.ui_rpc_respond).toHaveBeenCalledWith("p4", { ok: false, error: expect.stringContaining("lets agents use") }));
     expect(command).not.toHaveBeenCalled();
     request("p6", "browser_pane", { fn: "browser_pane_command", args: [pane, "reload"] });  // plain commands still pass
     await waitFor(() => expect(command).toHaveBeenCalledWith(pane, "reload"));
-    localStorage.clear();
     unregister();
   });
+});
+
+describe("what a plugin backend sees of the person's pages", () => {
+  // Dec 23 2026: any plugin backend read the full address and title of every open page, and an
+  // address can hold a reset link or a sign-in code.
+  const pane = "plugin:browser:browser::t1";
+  const mail = {
+    pane_id: pane, url: "https://mail.google.com/mail/u/0/#inbox/FMfcg?code=secret", title: "Your reset link",
+    cert_error: "ERR_CERT_DATE_INVALID", failed: "https://mail.google.com/reset?token=1", ready: true,
+  };
+  const docs = { pane_id: `${pane}2`, url: "http://localhost:5199/docs?x=1", title: "Docs", cert_error: "", failed: "", agents: true };
+  let unregister: () => void = () => {};
+  beforeEach(async () => {
+    const { registerOpenPluginUiTab } = await import("../plugin-ui/openPluginUiTab");
+    unregister = registerOpenPluginUiTab(() => {});
+  });
+  afterEach(() => unregister());
+
+  const answer = async (id: string, fn: string, args: unknown[] = []) => {
+    request(id, "browser_pane", { fn, args });
+    await waitFor(() => expect(api.ui_rpc_respond).toHaveBeenCalledWith(id, expect.anything()));
+    return (api.ui_rpc_respond.mock.calls as unknown[][]).find((c) => c[0] === id)![1] as Record<string, unknown>;
+  };
+
+  it("a page agents may use: everything, as the launcher said it", async () => {
+    Object.assign(api, { browser_pane_state: vi.fn(async () => ({ ok: true, ...docs })) });
+    expect(await answer("s1", "browser_pane_state", [docs.pane_id])).toEqual({ ok: true, ...docs });
+  });
+
+  it("a page agents may not use: only its site", async () => {
+    Object.assign(api, { browser_pane_state: vi.fn(async () => ({ ok: true, ...mail, agents: false })) });
+    expect(await answer("s2", "browser_pane_state", [pane])).toEqual({
+      ok: true, pane_id: pane, url: "https://mail.google.com/", title: "", cert_error: "", failed: "",
+      ready: true, agents: false, limited: true,
+    });
+  });
+
+  it("a list with both: each row on its own", async () => {
+    Object.assign(api, { browser_pane_list: vi.fn(async () => ({ ok: true, panes: [mail, docs] })) });
+    const out = await answer("s3", "browser_pane_list");
+    const [first, second] = out.panes as Record<string, unknown>[];
+    expect(first).toMatchObject({ url: "https://mail.google.com/", title: "", limited: true });  // no agents key: limited
+    expect(second).toEqual(docs);
+    const blank = { ...mail, url: "about:blank" };
+    Object.assign(api, { browser_pane_list: vi.fn(async () => ({ ok: true, panes: [blank] })) });
+    expect(((await answer("s4", "browser_pane_list")).panes as Record<string, unknown>[])[0].url).toBe("");
+  });
+
+  it("the padlock: cookie names only on pages agents may use, the count always", async () => {
+    const cookies = [{ name: "SID", domain: ".google.com" }, { name: "HSID", domain: ".google.com" }];
+    const site = { url: mail.url, title: mail.title, host: "mail.google.com", cookies, cookie_count: 2 };
+    let agents = false;
+    Object.assign(api, {
+      browser_site_security: vi.fn(async () => ({ ok: true, pane_id: pane, site })),
+      browser_pane_state: vi.fn(async () => ({ ok: true, ...mail, agents })),
+    });
+    const limited = await answer("c1", "browser_site_security", [pane]);
+    expect(limited.site).toMatchObject({ url: "https://mail.google.com/", title: "", cookies: [], cookie_count: 2, limited: true });
+    agents = true;
+    expect((await answer("c2", "browser_site_security", [pane])).site).toEqual(site);
+  });
+});
+
+describe("Python asks for sites and private windows", () => {
+  let unregister: () => void = () => {};
+  const opened = vi.fn();
+  beforeEach(async () => {
+    const { registerOpenPluginUiTab } = await import("../plugin-ui/openPluginUiTab");
+    unregister = registerOpenPluginUiTab(opened);
+  });
+  afterEach(() => unregister());
+
+  it("browser_sites lists, asks and removes through the app", async () => {
+    const sites = { ok: true, all_until: 0, sites: [{ host: "example.com", at: 1, chat: "c1" }], pending: [] };
+    const list = vi.fn(async () => sites);
+    const askSite = vi.fn(async () => ({ ok: true, pending: true }));
+    const remove = vi.fn(async () => ({ ok: true }));
+    Object.assign(api, { browser_sites_list: list, browser_site_ask: askSite, browser_site_remove: remove });
+    request("b1", "browser_sites", { action: "list" });
+    await waitFor(() => expect(api.ui_rpc_respond).toHaveBeenCalledWith("b1", sites));
+    request("b2", "browser_sites", { action: "ask", host: " Mail.Google.com ", conv_id: "c9" });
+    await waitFor(() => expect(api.ui_rpc_respond).toHaveBeenCalledWith("b2", { ok: true, pending: true }));
+    expect(askSite).toHaveBeenCalledWith("mail.google.com", "c9");
+    request("b3", "browser_sites", { action: "remove", host: "*" });
+    await waitFor(() => expect(api.ui_rpc_respond).toHaveBeenCalledWith("b3", { ok: true }));
+    expect(remove).toHaveBeenCalledWith("*");
+    request("b4", "browser_sites", { action: "ask" });  // no host: nothing is asked
+    await waitFor(() => expect(api.ui_rpc_respond).toHaveBeenCalledWith("b4", expect.objectContaining({ ok: false })));
+    expect(askSite).toHaveBeenCalledTimes(1);
+  });
+
+  it("open_plugin_panel opens one more window of a panel by its instance", async () => {
+    request("o1", "open_plugin_panel", { plugin_id: "browser", panel_id: "browser", instance: "privateagent" });
+    await waitFor(() => expect(api.ui_rpc_respond).toHaveBeenCalledWith("o1", { ok: true, tab: "plugin:browser:browser~privateagent", background: false }));
+    expect(opened).toHaveBeenCalledWith("browser", "browser", undefined, { background: false, instance: "privateagent" });
+    request("o2", "open_plugin_panel", { plugin_id: "browser", panel_id: "browser", instance: "../plugin:discord" });
+    await waitFor(() => expect(api.ui_rpc_respond).toHaveBeenCalledWith("o2", { error: expect.stringContaining("instance") }));
+    expect(opened).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("unchanged", () => {
 
   it("claims active when the user clicks or types here", () => {
     api.ui_rpc_active.mockClear();

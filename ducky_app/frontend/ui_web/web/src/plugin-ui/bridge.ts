@@ -131,28 +131,22 @@ function writePluginPref(pluginId: string, id: string, value: unknown): void {
   }
 }
 
-/** `browser_overlay.script_allowed`: a Browser page Ducky's code may script or picture over
- * DevTools: sandbox servers on loopback, YouTube, and the sites the person let agents use
- * (Browser pref `agentSites`, comma-separated hosts or `*`). The launcher never shows Ducky's
- * own UI in a pane, so loopback here is always a sandbox page. Account and payment pages it
- * refuses by itself, whoever asks (`browser_guard.rs`). */
-export function agentScriptAllowed(url: string): boolean {
-  let u: URL;
-  try {
-    u = new URL(String(url ?? "").trim());
-  } catch {
-    return false;
-  }
-  if (u.protocol !== "http:" && u.protocol !== "https:") return false;
-  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (host === "127.0.0.1" || host === "localhost" || host === "::1") return true;
-  const sites = String(readPluginPrefs("browser").agentSites ?? "")
-    .split(",")
-    .map((s) => s.trim().toLowerCase())
-    .filter(Boolean);
-  if (sites.includes("*")) return true;
-  return ["youtube.com", ...sites].some((d) => host === d || host.endsWith(`.${d}`));
+/** A private window of the Browser (`…~private`, `…~private2`): its pages never keep a login,
+ * whatever the settings say. */
+const PRIVATE_WINDOW = /~private[a-z0-9]{0,5}$/;
+
+/** How the launcher keeps a page's logins: `keep`, `lock` or `private`, with `lasting` when
+ * cookies that have no end date must not outlive Ducky (`keepSession: false`). */
+export function browserLoginWords(prefs: Record<string, unknown>, windowIds: string[]): string {
+  if (prefs.logins === "private" || windowIds.some((id) => PRIVATE_WINDOW.test(id))) return "private";
+  const base = prefs.logins === "lock" ? "lock" : "keep";
+  return prefs.keepSession === false ? `${base} lasting` : base;
 }
+
+const BROWSER_PLUGIN_ID = "browser";
+/** What a Browser page may do to its locked logins; setting the lock up, locking and forgetting
+ * them stay in Ducky's own settings. */
+const PAGE_LOGIN_ACTIONS = new Set(["state", "unlock", "fresh"]);
 
 const PAGE_TAB = /^[A-Za-z0-9_-]{1,24}$/;
 
@@ -208,7 +202,23 @@ type PaneInset = { left: number; top: number; right: number; bottom: number; vis
 type Hole = [number, number, number, number];
 /** `holes`: the panel's own popups over its page (its address bar's list), in iframe px. */
 const paneInsets = new Map<string, { iframe: HTMLIFrameElement; inset: PaneInset; holes?: Hole[] }>();
-const lastSentBounds = new Map<string, { key: string; at: number }>();
+/** What went to the launcher last per pane: its rounded numbers, why it hides, and whether it showed. */
+type SentBounds = { nums: number[]; why: string; at: number; shown: boolean };
+const lastSentBounds = new Map<string, SentBounds>();
+
+function sameBounds(last: SentBounds | undefined, nums: number[], why: string): boolean {
+  if (!last || last.why !== why || last.nums.length !== nums.length) return false;
+  for (let i = 0; i < nums.length; i++) if (last.nums[i] !== nums[i]) return false;
+  return true;
+}
+
+/** The frame's rect and inner size, read once per tick for all the panes in it. */
+type FrameBox = { el: HTMLIFrameElement; rect: DOMRect; iw: number; ih: number };
+
+function measureFrame(el: HTMLIFrameElement): FrameBox {
+  const rect = el.getBoundingClientRect();
+  return { el, rect, iw: el.clientWidth || rect.width, ih: el.clientHeight || rect.height };
+}
 
 /** Panes a panel opened or pinned (`browser.open` / `browser.bounds`): only an editor tab
  * that owns one runs the per-frame re-pin loop (PluginWebviewPane). */
@@ -472,20 +482,27 @@ function showPaneUncovered(paneId: string, iframe: HTMLIFrameElement, x: number,
   return st.shot === "pending" && now - st.since < SNAPSHOT_WAIT_MS;
 }
 
-/** Re-pin every pane this editor tab owns (its page tabs, or its one pane). */
+/** Re-pin every pane this editor tab owns (its page tabs, or its one pane), each frame. A page
+ * tab that is hidden and was already told so is skipped: ten open tabs cost one layout read. */
 export function pushOwnBrowserPanes(tabId: string, iframe?: HTMLIFrameElement | null): void {
+  let box: FrameBox | undefined;
   let any = false;
-  for (const id of paneInsets.keys()) {
-    if (id !== tabId && ownsBrowserPane(tabId, id)) {
-      any = true;
-      pushBrowserPaneBounds(id, iframe);
-    }
+  for (const [id, entry] of paneInsets) {
+    if (id === tabId || !ownsBrowserPane(tabId, id)) continue;
+    any = true;
+    // Its next own browser.bounds (or a mount, a cover change) tells the launcher again.
+    if (!entry.inset.visible && lastSentBounds.get(id)?.shown === false) continue;
+    const el = iframe && iframe.isConnected ? iframe : entry.iframe;
+    if (!el?.isConnected) continue;
+    if (box?.el !== el) box = measureFrame(el);
+    pushBrowserPaneBounds(id, el, box);
   }
   if (!any) pushBrowserPaneBounds(tabId, iframe);
 }
 
-/** Re-pin the native pane from the current iframe rect + last reported inset. */
-export function pushBrowserPaneBounds(tabId: string, iframe?: HTMLIFrameElement | null): void {
+/** Re-pin the native pane from the current iframe rect + last reported inset. `box`: the frame
+ * already measured this tick. */
+export function pushBrowserPaneBounds(tabId: string, iframe?: HTMLIFrameElement | null, box?: FrameBox): void {
   if (isRemote()) return;
   const el = iframe && iframe.isConnected ? iframe : paneInsets.get(tabId)?.iframe;
   if (!el || !el.isConnected) return;
@@ -503,9 +520,7 @@ export function pushBrowserPaneBounds(tabId: string, iframe?: HTMLIFrameElement 
   if (el !== entry.iframe) entry.iframe = el;
   const api = getApi();
   if (!api?.browser_pane_set_bounds) return;
-  const rect = el.getBoundingClientRect();
-  const iw = el.clientWidth || rect.width;
-  const ih = el.clientHeight || rect.height;
+  const { rect, iw, ih } = box?.el === el ? box : measureFrame(el);
   if (iw < 4 || ih < 4) return;
   const { left, top, right, bottom, visible: insetVisible } = entry.inset;
   const x = rect.x + left;
@@ -525,13 +540,11 @@ export function pushBrowserPaneBounds(tabId: string, iframe?: HTMLIFrameElement 
   ];
   const vw = window.innerWidth;
   const vh = window.innerHeight;
-  const key = [x, y, w, h, vw, vh, visible ? 1 : 0, ...holes.flat()]
-    .map((n) => Math.round(Number(n)))
-    .join(",") + why;
+  const nums = [x, y, w, h, vw, vh, visible ? 1 : 0, ...holes.flat()].map((n) => Math.round(Number(n)));
   const last = lastSentBounds.get(tabId);
   const now = Date.now();
-  if (last && last.key === key && now - last.at < BOUNDS_HEARTBEAT_MS) return;
-  lastSentBounds.set(tabId, { key, at: now });
+  if (sameBounds(last, nums, why) && now - last!.at < BOUNDS_HEARTBEAT_MS) return;
+  lastSentBounds.set(tabId, { nums, why, at: now, shown: visible });
   void api
     .browser_pane_set_bounds(tabId, x, y, w, h, vw, vh, visible, why, holes)
     .then((res) => {
@@ -828,7 +841,8 @@ export const BRIDGE_HANDLERS: Record<string, BridgeHandler> = {
     // Read too early, someone's "private" would be missed and their logins kept.
     await pluginPrefsReady();
     // `keepLogins` (until Dec 2026) doesn't count: Save wrote false for everyone, chosen or not.
-    const logins = readPluginPrefs("browser").logins === "private" ? "private" : "keep";
+    const tab = ctx.tabId || pluginUiTabId(ctx.pluginId, ctx.panelId);
+    const logins = browserLoginWords(readPluginPrefs(BROWSER_PLUGIN_ID), [tab, hostWindowWid()]);
     // A pending "open in new tab" URL wins over the plugin's own start URL.
     const url = takeBrowserPaneInitialUrl(paneId) || (typeof params.url === "string" ? params.url : "");
     lastSentBounds.delete(paneId);
@@ -882,6 +896,8 @@ export const BRIDGE_HANDLERS: Record<string, BridgeHandler> = {
     const api = getApi();
     if (!api?.browser_pane_command) throw new Error("browser panes unavailable");
     const command = typeof params.command === "string" ? params.command : "";
+    // Warming a browser up is the app's own business: a page asking for it could keep one running.
+    if (command === "warm") throw new Error("browser.command: warm is not for pages");
     // Only `shield` (the sites the ad/tracker blocker is off for) takes an argument: no other
     // command, DevTools least of all, gets one from a plugin.
     if (command === "shield") {
@@ -894,6 +910,16 @@ export const BRIDGE_HANDLERS: Record<string, BridgeHandler> = {
     const api = getApi();
     if (!api?.browser_pane_state) throw new Error("browser panes unavailable");
     return await api.browser_pane_state(browserPaneId(ctx, params));
+  },
+  /** The Browser's locked logins: `{action: "state" | "unlock" | "fresh"}`. Other plugins never
+   * learn whether someone keeps logins here. */
+  "browser.logins": async (ctx, params) => {
+    if (ctx.pluginId !== BROWSER_PLUGIN_ID) throw new Error("browser.logins: only the Browser's own pages");
+    const action = typeof params.action === "string" ? params.action : "";
+    if (!PAGE_LOGIN_ACTIONS.has(action)) throw new Error(`browser.logins: unknown action: ${action || "(none)"}`);
+    const api = getApi();
+    if (!api?.browser_pane_logins) return { ok: false, error: "unknown" };
+    return await api.browser_pane_logins(action);
   },
   /** This tab's open page tabs (after a reload the page reattaches to them). */
   "browser.tabs": async (ctx) => {
@@ -1222,7 +1248,8 @@ function paneKey(ctx: BridgeContext): string {
   return ctx.tabId || pluginUiTabId(ctx.pluginId, ctx.panelId);
 }
 
-/** Methods that must not hang the plugin iframe forever (UI-thread risk). */
+/** Methods that must not hang the plugin iframe forever (UI-thread risk). `browser.logins` has
+ * none: its unlock waits for the person to answer Windows Hello. */
 const BRIDGE_FAST_TIMEOUT_MS: Record<string, number> = {
   "browser.site_security": 2500,
   "browser.runtime_info": 2500,

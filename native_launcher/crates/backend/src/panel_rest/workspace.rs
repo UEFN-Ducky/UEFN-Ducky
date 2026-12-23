@@ -118,8 +118,9 @@ const REMOTE_DENY_METHODS: &[&str] = &[
     "add_gateway_account", "adopt_tab_into_this_focus_window", "appdata_clear", "appdata_delete",
     "appdata_delete_project", "appdata_open", "apply_auto_update_now", "begin_native_window_move",
     "begin_native_window_resize", "browser_clear_browsing_data", "browser_pane_close", "browser_pane_command",
-    "browser_pane_hide_all", "browser_pane_list", "browser_pane_navigate", "browser_pane_open",
-    "browser_pane_set_bounds", "browser_pane_snapshot", "browser_pane_state", "capture_list_shield",
+    "browser_pane_hide_all", "browser_pane_list", "browser_pane_logins", "browser_pane_navigate", "browser_pane_open",
+    "browser_pane_set_bounds", "browser_pane_snapshot", "browser_pane_state", "browser_site_ask", "browser_site_remove",
+    "browser_sites_list", "capture_list_shield",
     "chat_tool_view", "copy_text", "crash_report_send", "ducky_health_snapshot", "ducky_link_call", "ducky_link_list",
     "ducky_link_open", "ducky_link_rtc_connect", "ducky_self_care_run", "ducky_sync_copy", "ducky_sync_forget",
     "ducky_sync_list", "ducky_sync_now", "get_mcp_config", "get_verse_lsp_status", "get_window_bounds",
@@ -357,6 +358,18 @@ mod tests {
         }
         assert!(denied.windows(2).all(|pair| pair[0] < pair[1]), "the deny list is not sorted and unique");
         assert!(!denied.contains(&"get_workspace_dock"));
+    }
+
+    #[test]
+    fn only_this_pcs_window_lets_agents_use_a_site_or_reads_the_logins() {
+        let denied = remote_denied_names();
+        for name in ["browser_pane_logins", "browser_site_ask", "browser_site_remove", "browser_sites_list"] {
+            assert!(denied.contains(&name), "{name} is reachable by a remote viewer");
+        }
+        for (name, method) in crate::api::browser_sites::methods() {
+            assert_eq!(method.reach, crate::api::Reach::Window, "{name}");
+            assert!(denied.contains(&name), "{name} is reachable by a remote viewer");
+        }
     }
 
     #[test]
