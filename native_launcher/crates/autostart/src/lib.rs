@@ -589,7 +589,8 @@ mod tests {
             Scratch(root)
         }
         fn file(&self, rel: &str, data: &[u8]) -> PathBuf {
-            let path = self.0.join(rel);
+            // Part by part: the registry holds the OS's own separators.
+            let path = rel.split('/').fold(self.0.clone(), |path, part| path.join(part));
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, data).unwrap();
             path

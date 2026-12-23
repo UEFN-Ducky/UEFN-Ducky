@@ -106,8 +106,11 @@ def test_cargo_test_runs_after_vitest_and_pytest(pa, tmp_path, monkeypatch) -> N
     cargo = next(i for i, c in enumerate(calls) if c[:2] == ["cargo", "test"])
     assert vitest < pytest_run < cargo
     assert calls[cargo] == ["cargo", "test", "--no-fail-fast", "--manifest-path", str(manifest)]
-    # Any Rust warning fails the release, before the tests run.
-    assert calls[cargo - 1] == ["cargo", "clippy", "--manifest-path", str(manifest), "--workspace", "--all-targets", "--", "-D", "warnings"]
+    # Any Rust warning fails the release, before the tests run; on Windows the check for functions
+    # nobody calls follows it.
+    lint, *unused = calls[pytest_run + 1:cargo]
+    assert lint == ["cargo", "clippy", "--manifest-path", str(manifest), "--workspace", "--all-targets", "--", "-D", "warnings"]
+    assert unused == ([[sys.executable, pa.UNUSED_RUST]] if os.name == "nt" else [])
 
 
 def test_cargo_tests_start_the_plugin_host_with_this_python(pa, tmp_path, monkeypatch) -> None:

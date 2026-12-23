@@ -820,7 +820,7 @@ mod tests {
             {"id": "r", "name": "workspace_read_file", "arguments": {"relative_path": "Content/a.verse"}},
         ]}]);
         let model = ScriptedModel::from_json(&json!([calls, [{"kind": "done", "text": "ok"}]]));
-        let (out, mut events) = mpsc::channel(64);
+        let (out, mut events) = mpsc::channel::<AgentEvent>(64);
         let (_stop, cancel) = Cancel::new();
         let cfg = TurnConfig { provider: "fake".into(), model: "m".into(), fmt: None };
         let input = TurnInput { user_text: "write".into(), ..TurnInput::default() };
@@ -942,7 +942,7 @@ mod tests {
 
     /// The status lines a one-step turn on `provider` showed.
     async fn statuses(provider: &str, model: &Reading) -> Vec<(String, Option<f64>)> {
-        let (out, mut events) = mpsc::channel(64);
+        let (out, mut events) = mpsc::channel::<AgentEvent>(64);
         let (_stop, cancel) = Cancel::new();
         let cfg = TurnConfig { provider: provider.into(), model: "m".into(), fmt: None };
         let input = TurnInput { user_text: "hi".into(), ..TurnInput::default() };

@@ -35,6 +35,15 @@ _ASSETS = [
 ]
 
 
+def _without_offer(value: Any) -> Any:
+    """Rust's answer as Python gave it: Rust's row also says whether to offer the web Setup
+    (after three failed updates, so never in these tests)."""
+    if isinstance(value, dict):
+        assert value.get("offer_setup", False) is False, value
+        return {key: _without_offer(item) for key, item in value.items() if key != "offer_setup"}
+    return [_without_offer(item) for item in value] if isinstance(value, list) else value
+
+
 def _feed(version: str = NEXT, **more: Any) -> dict[str, Any]:
     """The feed's app-version object for ``version``, with an update pack and every asset."""
     feed = {
@@ -104,7 +113,7 @@ def update(fake, rust_store, python, monkeypatch):
                 if ask is None:
                     seen.append(_golden())
                     continue
-                answer = _comparable(plain(ask()))
+                answer = _without_offer(_comparable(plain(ask())))
                 usage_stats.queued()  # the rows Python queued reach the table
                 queued = [(row["payload"]["name"], row["payload"]["props"]) for row in events.oldest(usage_stats.KIND, limit=100)]
                 leg = (answer, list(fake.calls), kv.get_doc("cache_docs", _NOTES), [row for row in queued if not counted or row[0] in counted])
@@ -250,7 +259,7 @@ def test_check_for_updates_answers_at_once_and_checks_behind(update):
     row = {}
     while row != want and time.monotonic() < deadline:
         time.sleep(0.05)
-        row = update.rust_call("get_auto_update_status")[1]["result"]
+        row = _without_offer(update.rust_call("get_auto_update_status")[1]["result"])
     assert row == want and update.site.calls
 
 
@@ -296,7 +305,7 @@ def test_the_rust_check_names_a_newer_pack_and_gets_nothing_ready(update):
     feed = _feed()
     update.site.says({"payload": feed})
     status, answer = update.rust.request("/__rs/update/check", {})
-    assert status == 200 and answer == {"update": feed["update"], "status": {**_OFF, "phase": "idle", "version": NEXT}}
+    assert status == 200 and _without_offer(answer) == {"update": feed["update"], "status": {**_OFF, "phase": "idle", "version": NEXT}}
     assert [call["path"] for call in update.site.calls] == ["/api/v1/plugins/uefn-ducky-store/collect/app-version"]
 
 

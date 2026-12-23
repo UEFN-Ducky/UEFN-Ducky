@@ -17,10 +17,11 @@ _MOVING = ("sqlite_version", "size_bytes", "wal_bytes")
 def _unstarted(rust_store) -> None:
     """Rust's first open of the store runs the checks and stamps them in meta (the full one,
     and the quick one a start within a day then skips), as a Python start does; the Python
-    store under test never started."""
+    store under test never started. Its first read also imports older files and marks each
+    import in meta, which both then see."""
     from backend.store import db
 
-    rust_store.call("store_table_preview", "meta")  # Rust's first open happens now
+    rust_store.call("store_overview")  # Rust's first open and first read happen now
     conn = db.connect()
     with db.write_txn(conn):
         conn.execute("DELETE FROM meta WHERE key IN (?, 'last_integrity')", (db.FULL_CHECK_KEY,))

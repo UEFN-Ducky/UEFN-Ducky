@@ -51,7 +51,7 @@ static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
 // ponytail: libc's calls without the crate, as `getuid`; `sighandler_t` is pointer-sized.
 extern "C" {
     fn pipe(fds: *mut i32) -> i32;
-    fn write(fd: i32, buf: *const u8, count: usize) -> isize;
+    fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
     fn signal(signum: i32, handler: usize) -> usize;
 }
 
@@ -61,7 +61,7 @@ extern "C" fn on_signal(signum: i32) {
     if fd >= 0 {
         let byte = signum as u8;
         unsafe {
-            let _ = write(fd, &byte, 1);
+            let _ = write(fd, std::ptr::from_ref(&byte).cast(), 1);
         }
     }
 }

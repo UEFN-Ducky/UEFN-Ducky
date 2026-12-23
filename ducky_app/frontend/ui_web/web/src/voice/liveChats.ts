@@ -4,6 +4,7 @@ import { stopLiveChat } from "./liveSpeakService";
  * Spoken-summary skips chats that are currently live.
  */
 
+import { getLiveVoiceChatIds, markLiveVoice } from "./liveVoiceIds";
 import { onNativeLiveVoiceStop, syncNativeKeepAlive } from "./nativeKeepAlive";
 import type { SpeechErrorAction } from "./speechErrors";
 
@@ -47,7 +48,7 @@ const EMPTY: LiveVoiceState = {
   nextSpeaker: "",
 };
 
-const live = new Set<string>();
+const live = getLiveVoiceChatIds();
 const states = new Map<string, LiveVoiceState>();
 const listeners = new Set<() => void>();
 
@@ -67,13 +68,9 @@ function ensure(chatId: string): LiveVoiceState {
 export function setLiveVoiceChat(chatId: string, on: boolean): void {
   const id = (chatId || "").trim();
   if (!id) return;
-  if (on) {
-    live.add(id);
-    ensure(id);
-  } else {
-    live.delete(id);
-    states.set(id, { ...EMPTY });
-  }
+  if (on) ensure(id);
+  else states.set(id, { ...EMPTY });
+  markLiveVoice(id, on);
   syncNativeKeepAlive(live.size);
   notify();
 }
@@ -86,9 +83,7 @@ onNativeLiveVoiceStop(() => {
   return ids.length;
 });
 
-export function getLiveVoiceChatIds(): ReadonlySet<string> {
-  return live;
-}
+export { getLiveVoiceChatIds };
 
 export function getLiveVoiceState(chatId: string): LiveVoiceState {
   const id = (chatId || "").trim();

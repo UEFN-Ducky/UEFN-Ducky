@@ -253,11 +253,11 @@ fn own_images(change: &Change, checks: &dyn Checks) -> Result<(), String> {
                     continue;
                 }
                 let Some(image) = service.get("image").and_then(Value::as_str).filter(|i| !i.is_empty() && !i.contains("${")) else { continue };
-                names::qualify(&change.owner, image, &built)?;
+                names::qualify(&change.owner, image, built)?;
             }
             Ok(())
         }
-        Input::Kube { yaml, .. } => names::qualify_images(yaml, &change.owner, &built).map(drop),
+        Input::Kube { yaml, .. } => names::qualify_images(yaml, &change.owner, built).map(drop),
     }
 }
 

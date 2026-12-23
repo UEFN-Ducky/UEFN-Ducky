@@ -4,6 +4,7 @@ modules they replace: ``frontend/uefn_project_beta.py`` and ``frontend/feedback_
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 import pytest
@@ -73,7 +74,11 @@ def test_feedback_payload_is_the_same(rust_store):
 
 
 def _sent(fake) -> list:
-    return [c["body"] for c in fake.calls if c["path"] == _SUBMIT]
+    """What each backend sent, with the PC's memory and the start's seconds masked: each
+    measures its own."""
+    steady = lambda text: re.sub(r"\d+(?:\.\d+)?(?= [GM]B|s\b)", "#", text)  # noqa: E731
+    bodies = [c["body"] for c in fake.calls if c["path"] == _SUBMIT]
+    return [{**body, "error_log": steady(body["error_log"])} for body in bodies]
 
 
 @pytest.mark.parametrize("answer", [

@@ -486,7 +486,9 @@ fn tell_damaged(event: &'static str) {
         tokio::time::sleep(std::time::Duration::from_secs(NOTICE_DELAY_S)).await;
         let notice = crate::notify::Alert { title: "UEFN Ducky".into(), status: DAMAGED.into(), level: "error".into(), detail: REPAIR.into(), ..Default::default() };
         crate::notify::alert(&api, notice);
-        crate::api::usage_events::error(&api, code, DAMAGED, "install", kind).await;
+        // `install_health._track`: which program, as the site's list spells it.
+        let row = json!({"code": code, "where": "other", "kind": kind, "reason": "uefn_ducky", "version": crate::api::site::app_version()});
+        crate::api::usage::track(&api, "error.code", row.as_object().expect("an object")).await;
     });
 }
 
@@ -600,9 +602,8 @@ fn copy_then_rename(data: &[u8], tmp: &Path, dst: &Path, old: &Path, time: Optio
         Ok(()) => Ok(()),
         Err(_) if dst.exists() => {
             fs::rename(dst, old)?;
-            fs::rename(tmp, dst).map_err(|error| {
+            fs::rename(tmp, dst).inspect_err(|_| {
                 let _ = fs::rename(old, dst);
-                error
             })
         }
         Err(error) => Err(error),
@@ -942,7 +943,7 @@ pub(crate) mod tests {
             written.push(c.to_string());
             true
         }));
-        assert_eq!(written, [command.clone()]);
+        assert_eq!(written, std::slice::from_ref(&command));
         assert!(!register_uninstaller(&install, &format!(" {command} "), |_| panic!("already pointed there")));
         assert!(!register_uninstaller(&install, "", |_| false), "a write that failed says so");
         let _ = fs::remove_dir_all(versions.root.parent().unwrap());

@@ -191,7 +191,13 @@ def test_instantiate_plan_template(project, rust_store, args) -> None:
 
 
 def test_list_plans(project, rust_store) -> None:
-    _both(rust_store, project, "ducky_list_plans", {}, chat=False)
+    """Rust answers one line a plan, 50 a page; Python answered every plan whole."""
+    _reset()
+    out = json.loads(first_text(rust_call(rust_store, project, "ducky_list_plans", {})))
+    assert (out["ok"], out["total"], out["offset"], "more" in out) == (True, 1, 0, False)
+    (line,) = out["plans"]
+    assert line.startswith(f"plan7c1f3 · Ship it · open · 1/4 done · chat {CHAT} · changed 2"), line
+    assert json.loads(first_text(rust_call(rust_store, project, "ducky_list_plans", {"offset": 1})))["plans"] == []
 
 
 def test_a_big_new_plan_gets_the_same_swarm_suggestion(project, rust_store) -> None:

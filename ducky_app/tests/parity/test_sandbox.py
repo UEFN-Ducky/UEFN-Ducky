@@ -4,6 +4,7 @@ no window; nothing touches the person's sandboxes, programs or repos."""
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from .parity_harness import plain
@@ -56,6 +57,8 @@ def _same_shape(value: Any) -> Any:
 
 def test_a_sandbox_opens_runs_reads_and_stops_the_same(rust_store, python) -> None:
     seen = []
+    # Rust's walls on Windows hold no bash: a run there names PowerShell (d1835d208).
+    shell = "powershell" if os.name == "nt" else "bash"
     for backend in (python, rust_store):
         conv = f"parity-sandbox-{backend.name}"
 
@@ -67,11 +70,11 @@ def test_a_sandbox_opens_runs_reads_and_stops_the_same(rust_store, python) -> No
         missing = call("status")
         opened = call("open")
         refused = call("run", command="git push origin HEAD:main")
-        ran = call("run", command="echo parity-ok", timeout_s=60)
+        ran = call("run", command="echo parity-ok", shell=shell, timeout_s=60)
         if backend is rust_store:
             skip_without_walls(opened, ran)
         assert ran.get("ok") is True and "parity-ok" in str(ran.get("output_tail", "")), f"{backend.name}: {ran}"
-        background = call("run", command="echo parity-bg", background=True)
+        background = call("run", command="echo parity-bg", shell=shell, background=True)
         page = call("output", session_id=background.get("session_id", ""))
         stopped = call("stop", pid=999_999_999)
         cleared = call("clear")

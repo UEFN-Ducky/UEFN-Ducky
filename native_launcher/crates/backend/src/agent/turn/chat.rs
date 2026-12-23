@@ -1318,8 +1318,8 @@ mod tests {
         }
     }
 
-    /// What the model got for one turn of `text` on chat `id`, with `dedupe` set in Settings.
-    async fn sent_with_dedupe(id: &str, dedupe: bool, text: &str, earlier: Vec<Value>) -> (String, Value, std::path::PathBuf) {
+    /// The messages the model got for one turn of `text` on chat `id`, with `dedupe` set in Settings.
+    async fn sent_with_dedupe(id: &str, dedupe: bool, text: &str, earlier: Vec<Value>) -> (Vec<Value>, Value, std::path::PathBuf) {
         let (api, dir) = chat_api(id).await;
         let fields = Map::from_iter([("prompt_dedupe_exact_blocks".to_string(), json!(dedupe)), ("memory_auto_compress".to_string(), json!(false))]);
         api.repos.settings().await.unwrap().save_fields(fields, Map::new(), None).await.unwrap();
@@ -1328,8 +1328,9 @@ mod tests {
         let model = Recorder(super::super::ScriptedModel::from_json(&json!([[{"kind": "done", "text": "ok"}]])), std::sync::Mutex::new(Vec::new()));
         let (_stop, cancel) = Cancel::new();
         run_chat_turn(&api, id, &format!("run-{id}"), "agent", text, &model, &NoTools, &[], cancel, &|_: &AgentEvent, _: Option<&Value>| {}).await.unwrap();
-        let sent = model.1.into_inner().unwrap().join("\n");
-        (sent, conv(&api, id).await, dir)
+        let steps = model.1.into_inner().unwrap();
+        assert_eq!(steps.len(), 1, "the model was called once");
+        (serde_json::from_str(&steps[0]).unwrap(), conv(&api, id).await, dir)
     }
 
     #[tokio::test]
@@ -1337,19 +1338,20 @@ mod tests {
         let big = "P".repeat(120);
         let twice = format!("{big}\n\n{big}");
         let earlier = || vec![json!({"role": "user", "content": twice}), json!({"role": "assistant", "content": "seen"})];
-        // On: the new message and the earlier one each carry the block once.
+        let in_each = |sent: &[Value]| sent.iter().map(|m| m["content"].to_string().matches(big.as_str()).count()).filter(|n| *n > 0).collect::<Vec<_>>();
+        // On: the earlier message, the new one and the live context's last line (the request)
+        // each carry the block once.
         let (sent, doc, dir) = sent_with_dedupe("c-dedupe-on", true, &twice, earlier()).await;
-        assert!(!sent.is_empty(), "the model was called");
-        assert_eq!(sent.matches(big.as_str()).count(), 2, "{sent}");
+        assert_eq!(in_each(&sent), [1, 1, 1], "{sent:?}");
         // The saved chat keeps what the person wrote.
         let rows = doc["messages"].as_array().unwrap();
         assert_eq!(rows[0]["content"], json!(twice));
         let new_row = rows.iter().rev().find(|m| m["role"] == "user").unwrap();
         assert_eq!((new_row["content"].clone(), new_row["text"].clone()), (json!(twice), json!(twice)));
         let _ = std::fs::remove_dir_all(dir);
-        // Off: both go out as written, twice each.
+        // Off: each goes out as written.
         let (sent, _, dir) = sent_with_dedupe("c-dedupe-off", false, &twice, earlier()).await;
-        assert_eq!(sent.matches(big.as_str()).count(), 4, "{sent}");
+        assert_eq!(in_each(&sent), [2, 2, 2], "{sent:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1510,12 +1512,12 @@ mod tests {
 
     #[test]
     fn a_picture_already_on_the_row_is_not_added_twice() {
-        let picture = json!({"kind": "image", "name": "gen_1.png", "generated": "gen_1.png"});
+        let picture = [json!({"kind": "image", "name": "gen_1.png", "generated": "gen_1.png"})];
         let mut row = Map::new();
         assert!(attach_pictures(&mut row, &[]).is_empty() && !row.contains_key("attachments"), "none made: nothing added");
-        assert_eq!(attach_pictures(&mut row, &[picture.clone()]), [picture.clone()]);
-        assert_eq!(attach_pictures(&mut row, &[picture.clone()]), [picture.clone()], "each once");
-        assert_eq!(row["attachments"], json!([picture]));
+        assert_eq!(attach_pictures(&mut row, &picture), picture);
+        assert_eq!(attach_pictures(&mut row, &picture), picture, "each once");
+        assert_eq!(row["attachments"], json!(picture));
     }
 
     #[tokio::test]

@@ -623,6 +623,7 @@ fn kill() -> bool {
 }
 
 /// `proton._kill`: SIGTERM to the editor, SIGKILL after 5 s; true when it is gone.
+#[allow(clippy::disallowed_methods)] // waits on kill's blocking thread, never on an async worker
 fn kill_in_prefix() -> bool {
     if !uefn_running() {
         return false;
@@ -983,7 +984,7 @@ pub fn pick(rect: &Value, cached: &Value, key: &str, given: Option<(f64, f64)>) 
 /// Another tool's answer as JSON, and its picture parts.
 async fn call_tool(name: &str, args: Value) -> (Value, Vec<Value>) {
     let Some(called) = crate::tools::run(name, &args, &json!({})) else {
-        return (json!({"ok": false, "error": format!("{name} is not in this build yet")}), Vec::new());
+        return (json!({"ok": false, "error": format!("Ducky has no tool named {name} on this system.")}), Vec::new());
     };
     let out = called.await;
     let parts = out["content"].as_array().cloned().unwrap_or_default();

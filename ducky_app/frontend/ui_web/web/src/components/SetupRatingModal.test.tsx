@@ -21,7 +21,7 @@ describe("SetupRatingModal", () => {
     fireEvent.click(star(1));
     expect(submit().disabled).toBe(false);
     fireEvent.click(submit());
-    expect(onSubmit).toHaveBeenCalledWith(1, "");
+    expect(onSubmit).toHaveBeenCalledWith(1, "", undefined); // no reason picked
   });
 
   it("opens the optional suggestions box for every star and sends what was typed", () => {
@@ -33,7 +33,7 @@ describe("SetupRatingModal", () => {
     }
     fireEvent.change(screen.getByLabelText(/Any suggestions/), { target: { value: "  More video tips  " } });
     fireEvent.click(submit());
-    expect(onSubmit).toHaveBeenCalledWith(5, "More video tips");
+    expect(onSubmit).toHaveBeenCalledWith(5, "More video tips", undefined);
   });
 
   it("arrow keys never go below 1 star", () => {
@@ -41,6 +41,6 @@ describe("SetupRatingModal", () => {
     render(<SetupRatingModal onSubmit={onSubmit} />);
     fireEvent.keyDown(screen.getByRole("radiogroup"), { key: "ArrowLeft" });
     fireEvent.click(submit());
-    expect(onSubmit).toHaveBeenCalledWith(1, "");
+    expect(onSubmit).toHaveBeenCalledWith(1, "", undefined); // no reason picked
   });
 });

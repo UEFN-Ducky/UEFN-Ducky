@@ -819,12 +819,10 @@ function ChatPaneView({
     });
   }), [chat.id, onAtBottomChange]);
 
-  // The send already left the box, so a refusal reads the box as it is now.
-  const inputTextRef = useRef(inputText);
-  inputTextRef.current = inputText;
   // A refused send kept nothing, and the backend said why in an `error` event. Once that event
   // is in, a reload swaps the unsaved bubble (and that error row) for the saved rows; the text
-  // and files go back in the box and the reason shows under it, once.
+  // and files go back in the box (read as it is now: the send already left it) and the reason
+  // shows under it, once.
   const putBackRefused = useCallback(
     async (why: string, text: string, atts: MessageAttachmentDto[], told: Promise<void>) => {
       await told;

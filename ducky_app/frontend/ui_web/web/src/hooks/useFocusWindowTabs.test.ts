@@ -84,7 +84,7 @@ describe("visible chats", () => {
   });
 
   it("a hidden window still reports the chat it reads aloud", async () => {
-    const { setLiveVoiceChat } = await import("../voice/liveChats");
+    const { markLiveVoice: setLiveVoiceChat } = await import("../voice/liveVoiceIds");
     reportVisibleChats(["c3"], "main");
     const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
     try {

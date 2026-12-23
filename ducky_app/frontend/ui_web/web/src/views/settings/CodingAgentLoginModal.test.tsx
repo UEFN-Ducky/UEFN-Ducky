@@ -28,7 +28,7 @@ it("Claude: the code box cleans the paste, refuses a pasted link and shows the C
   render(<CodingAgentLoginModal agentId="claude_code" title="Log in to Claude Code" onClose={() => {}} onLoggedIn={onLoggedIn} />);
 
   const box = (await screen.findByPlaceholderText("Paste the login code")) as HTMLInputElement;
-  expect(screen.getByText(/in the box below, not in the terminal/)).toBeTruthy();
+  expect(screen.getByText(/paste the code Claude shows you in the box below/)).toBeTruthy();
 
   // The sign-in link pasted back is not a code: nothing goes to the CLI.
   fireEvent.change(box, { target: { value: "https://claude.ai/oauth/authorize?x=1" } });

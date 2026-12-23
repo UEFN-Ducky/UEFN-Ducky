@@ -61,12 +61,15 @@ impl<F: Fn(MenuAction) + Send + 'static> ksni::Tray for DuckyTray<F> {
     }
 }
 
+/// What a menu pick or click runs.
+type OnAction = Box<dyn Fn(MenuAction) + Send>;
+
 /// Live while the tray icon is shown.
-pub struct TrayHandle(#[allow(dead_code)] ksni::blocking::Handle<DuckyTray<Box<dyn Fn(MenuAction) + Send>>>);
+pub struct TrayHandle(#[allow(dead_code)] ksni::blocking::Handle<DuckyTray<OnAction>>);
 
 /// Show the tray icon; `on` runs on ksni's thread for each menu pick or click.
 pub fn spawn(on: impl Fn(MenuAction) + Send + 'static) -> Result<TrayHandle, NoTray> {
     use ksni::blocking::TrayMethods;
-    let on: Box<dyn Fn(MenuAction) + Send> = Box::new(on);
+    let on: OnAction = Box::new(on);
     DuckyTray { on }.spawn().map(TrayHandle).map_err(|e| NoTray(e.to_string()))
 }

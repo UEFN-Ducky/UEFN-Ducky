@@ -269,7 +269,8 @@ async fn saved_paths(api: &Api, conv_id: &str, attachments: &[Value]) -> Option<
 /// is saved (`prepare_outgoing_user_message`). None when they fit, or while no model is
 /// picked: a send held for a model is checked when it runs.
 async fn refused_attachments(api: &Api, doc: &Map<String, Value>, model: &str, attachments: &[Value]) -> Result<Option<String>, String> {
-    let model = turn_model(if model.trim().is_empty() { &field(doc, "model") } else { model });
+    let own = field(doc, "model");
+    let model = turn_model(if model.trim().is_empty() { &own } else { model });
     if model.is_empty() || attachments.is_empty() {
         return Ok(None);
     }
@@ -915,7 +916,7 @@ mod tests {
     /// A chat on `model` with the gateways' list and the settings a send reads, in its own store.
     async fn chat_on(model: &str, agent: &str, settings: Value) -> (Arc<Api>, String, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("ducky-send-fit-{}", uuid4()));
-        let api = Arc::new(Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new()));
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
         let store = api.repos.store().await.unwrap();
         let listed = json!({"openai": [
             {"id": "blind", "supports_tools": true},

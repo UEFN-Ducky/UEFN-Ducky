@@ -84,7 +84,8 @@ BY_METHOD = {
     **_each(
         "R3.1c",
         "copy_project_entry create_project_file create_project_folder create_project_verse_file "
-        "delete_project_entry move_project_entry rename_project_entry restore_trashed_entry import_external_entries",
+        "delete_project_entry move_project_entry rename_project_entry restore_trashed_entry import_external_entries "
+        "file_drop_import",
     ),
     **_each("R3.1d", "write_project_file"),
     **_each("R3.4", "search_workspace search_query search_rebuild search_status"),
@@ -240,7 +241,9 @@ _NO_PARITY_TEST = set(
     "plugin_scope_status plugin_scope_sync plugin_scope_unlock plugin_team_overview plugin_data_copy_to_space "
     "plugin_data_open_web list_plugin_references space_reset_settle "
     # Ducky's own window alone may call these: Python refuses, `browser_sites.rs` has their tests.
-    "browser_site_ask browser_site_remove browser_sites_list".split()
+    "browser_site_ask browser_site_remove browser_sites_list "
+    # The launcher's own call with a drop's real paths: `app_info_drop.rs` and test_api_update_file_drop.py.
+    "file_drop_import".split()
 )
 # ponytail: pure reads and checks that could have a parity test and have none yet; each
 # owner's next parity file names its method here out.

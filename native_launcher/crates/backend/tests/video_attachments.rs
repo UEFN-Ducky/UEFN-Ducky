@@ -98,7 +98,9 @@ async fn a_sent_video_is_saved_shown_and_reaches_the_ai() {
 
     // The model got the video by path and the picture as data.
     let request: Value = serde_json::from_str(seen.lock().unwrap().first().expect("the model was asked")).unwrap();
-    let user = request["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "user").cloned().unwrap();
+    // The person's message: the live context (role user too) follows it.
+    let theirs = |m: &&Value| m["content"].as_str().is_some_and(|text| text.starts_with("What happens in it?"));
+    let user = request["messages"].as_array().unwrap().iter().rev().find(theirs).cloned().unwrap_or_else(|| panic!("{request}"));
     let atts = user["attachments"].as_array().unwrap();
     let by_kind = |kind: &str| atts.iter().find(|a| a["kind"] == kind).cloned().unwrap_or_else(|| panic!("no {kind}: {user}"));
     assert_eq!(PathBuf::from(by_kind("video")["file_path"].as_str().unwrap()).file_name(), copied.file_name(), "{user}");
@@ -114,7 +116,8 @@ async fn a_sent_video_is_saved_shown_and_reaches_the_ai() {
     // A coding agent gets the video's path in its text.
     let fields = Map::new();
     let again = json!([{"kind": "video", "name": "clip.mp4", "mime": "video/mp4", "staged_id": staged_id}]);
-    let (_, text, _) = backend::agent::turn::chat::person_turn(CONV, "Look", again.as_array().unwrap(), &fields, true).await.unwrap();
+    let room = backend::agent::turn::chat::FileRoom::default();
+    let (_, text, _) = backend::agent::turn::chat::person_turn(CONV, "Look", again.as_array().unwrap(), &fields, room, true).await.unwrap();
     assert!(text.contains("Video file:") && text.contains("clip"), "{text}");
 
     // 3. An expired upload says so, and the turn never starts.

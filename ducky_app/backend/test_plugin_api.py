@@ -24,8 +24,9 @@ PARENT_ONLY = {
     "frontend.ui_web",
     "frontend.ui_web.agent_turns",
 }
-# Re-export shims whose names plugin_api takes from the real module instead.
-SHIMS = {"backend.skills.store"}
+# Modules whose names plugin_api takes from the real module instead: re-export shims, and the Vim
+# plugin's fallback for an app without plugin_api (its get_state asks Ducky-Backend now).
+SHIMS = {"backend.skills.store", "frontend.ui_web.verse_editor.editor_state_registry"}
 
 
 @pytest.mark.parametrize("name", plugin_api.__all__)

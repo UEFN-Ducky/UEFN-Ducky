@@ -11,7 +11,7 @@ import type { TerminalShell } from "../terminal/types";
 import { basename, isVerseFile, projectRelativePath } from "../verse-editor/utils/isVerseFile";
 
 import { onShownChatsChange, shownChatIds } from "./shownChats";
-import { getLiveVoiceChatIds, subscribeLiveVoiceChats } from "../voice/liveChats";
+import { getLiveVoiceChatIds, subscribeLiveVoiceIds } from "../voice/liveVoiceIds";
 import { WINDOW_ID, installFileDeleteListener, installFileRenameListener, installTabRegistryListener, openOrFocusTab, releaseAllTabs, reportOpenTabs, reportOpenTabsNow } from "../tabs/tabRegistryClient";
 import { registerUsageTabFocusIfOpen } from "../navigation/openUsageTab";
 import { clearBrowserPaneBounds, orphanedPluginTabs } from "../plugin-ui";
@@ -114,7 +114,7 @@ function listenForShownChanges(): void {
     resend();
   });
   // Read aloud turned on or off; a repeat of the same set sends nothing.
-  subscribeLiveVoiceChats(resend);
+  subscribeLiveVoiceIds(resend);
 }
 
 /** Start reporting chats that visible panes show, before any tab layout reports (ChatPane). */

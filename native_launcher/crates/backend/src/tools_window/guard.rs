@@ -36,6 +36,8 @@ trait Screen {
 }
 
 struct Desktop {
+    /// Look only while a popup Ducky knows is on screen (read on Windows only).
+    #[cfg_attr(not(windows), allow(dead_code))]
     known_only: bool,
 }
 

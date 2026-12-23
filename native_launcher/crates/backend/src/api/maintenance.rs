@@ -385,7 +385,7 @@ mod tests {
             let ids: Vec<Value> = listed.unwrap().as_array().unwrap().iter().map(|row| row["id"].clone()).collect();
             assert_eq!(ids, [json!(CHAT)]);
         }
-        assert_eq!(known.unwrap().1.opened, [island.clone()]);
+        assert_eq!(known.unwrap().1.opened, std::slice::from_ref(&island));
         // The island kept its plan in files; it is the chat's now, in the one list.
         assert_eq!(plan.unwrap().map(|plan| plan["id"].clone()), Some(json!("58fdf90bdfa8")));
 

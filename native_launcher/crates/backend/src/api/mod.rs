@@ -241,13 +241,13 @@ mod tests {
     #[test]
     fn every_method_here_is_in_the_contract() {
         // Rust-only: the workflow runner's own call (agent_host::play), the plugin host's
-        // `get_editor_state` and the launcher's crash reload (Python's window called
-        // `mark_crash_reload` in its own process); PanelApi has no such methods, so
-        // api_contract.json (generated from PanelApi) can't list them.
-        const RUST_ONLY: [&str; 3] = ["workflow_uefn_step", "get_editor_state", "window_crash_reload"];
-        for name in super::methods().keys().filter(|name| !RUST_ONLY.contains(name)) {
-            assert!(super::router::in_contract(name), "{name} is not in api_contract.json");
-        }
+        // `get_editor_state`, the launcher's crash reload (Python's window called
+        // `mark_crash_reload` in its own process) and a team's place in the queue
+        // (panel_chats::seat_queue); PanelApi has no such methods, so api_contract.json
+        // (generated from PanelApi) can't list them.
+        const RUST_ONLY: [&str; 4] = ["workflow_uefn_step", "get_editor_state", "window_crash_reload", "seat_queue_status"];
+        let missing: Vec<&str> = super::methods().into_keys().filter(|name| !RUST_ONLY.contains(name) && !super::router::in_contract(name)).collect();
+        assert!(missing.is_empty(), "not in api_contract.json: {missing:?}");
         assert!(super::router::in_contract("get_settings"));
     }
 }

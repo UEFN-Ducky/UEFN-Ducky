@@ -165,7 +165,7 @@ def test_python_on_with_no_health_names_the_step(stand_ins) -> None:
     run, _listener, epic = stand_ins
     epic.state.update(python="true")
     out, source = run()
-    assert out == {"ok": False, "action": "python_already_on", "step": "no_health",
+    assert out == {"ok": False, "action": "python_already_on", "step": "no_health", "reason": "",
                    "message": "Python is on in UEFN but the listener did not start (no_health). " + revive._LAUNCH_HINT}
     assert source == revive.error_source("listener_restart", out) == "listener_restart.python_already_on.no_health"
 
@@ -174,8 +174,8 @@ def test_python_on_script_refused_names_it(stand_ins) -> None:
     run, _listener, epic = stand_ins
     epic.state.update(python="true", script_refused=True)
     out, source = run()
-    assert out["step"] == "refused" and "RuntimeError" in out["message"]
-    assert source == "listener_restart.python_already_on.refused"
+    assert (out["step"], out["reason"]) == ("boot_refused", "editor_error") and "(boot_refused: editor_error)" in out["message"]
+    assert source == "listener_restart.python_already_on.boot_refused.editor_error"
 
 
 def test_uefn_at_its_project_browser_still_gets_its_listener_started(stand_ins) -> None:
@@ -189,7 +189,8 @@ def test_no_island_and_python_really_off_says_why(stand_ins) -> None:
     run, _listener, epic = stand_ins
     epic.state.update(no_project=True, script_refused=True)
     out, source = run()
-    assert out["ok"] is False and out["action"] == "failed" and source == "listener_restart.failed"
+    assert out["ok"] is False and out["action"] == "failed" and out["first_step"] == "python_enable"
+    assert source == "listener_restart.failed.boot_refused.editor_error"
     assert "No active UEFN project" in out["message"] and out["message"].endswith(revive._LAUNCH_HINT)
 
 

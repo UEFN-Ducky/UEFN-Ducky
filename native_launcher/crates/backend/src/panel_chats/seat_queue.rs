@@ -552,16 +552,6 @@ pub(super) async fn status_method(_api: Arc<Api>, _args: Map<String, Value>) -> 
     Ok(status_now())
 }
 
-/// `set_run_at_once {n}`: the card's "Run at once" (n empty or 0 = no cap).
-pub(super) async fn run_at_once(_api: Arc<Api>, args: Map<String, Value>) -> Result<Value, String> {
-    let raw = args.get("n").cloned().unwrap_or(Value::Null);
-    let n = raw.as_i64().or_else(|| raw.as_str().and_then(|t| t.trim().parse().ok()));
-    if n.is_none() && !(raw.is_null() || raw.as_str().is_some_and(|t| t.trim().is_empty())) {
-        return Ok(json!({"ok": false, "error": format!("Run at once needs a number, got {raw}")}));
-    }
-    Ok(json!({"ok": true, "limit": set_cap(n)}))
-}
-
 /// The parity probe's slots: a set of held chats and of chats running an agent.
 #[derive(Default)]
 struct Fake {

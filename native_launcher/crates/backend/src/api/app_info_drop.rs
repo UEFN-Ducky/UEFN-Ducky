@@ -148,6 +148,7 @@ mod tests {
         set("Content/Art");
         let out = drop_with(dropped.clone(), copy(json!({"error": "no project"}))).await.unwrap();
         assert_eq!(out, json!({"action": "imported", "paths": [], "errors": ["no project"]}));
+        assert_eq!(seen.lock().unwrap().drain(..).count(), 1);
 
         // On the editor, or where no zone said anything: opened, nothing copied.
         for dest in [OPEN_EXTERNAL_TARGET, ""] {
