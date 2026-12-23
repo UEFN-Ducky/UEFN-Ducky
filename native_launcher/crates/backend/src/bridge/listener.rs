@@ -133,7 +133,7 @@ const FAILED_AT: &str = "UEFN command '";
 const FAILED_SAID: &str = "' failed: ";
 
 /// The listener answered `command` with a failure: the words it said.
-fn command_failed(command: &str, error: &str, traceback: &str) -> BridgeError {
+pub(crate) fn command_failed(command: &str, error: &str, traceback: &str) -> BridgeError {
     BridgeError::Failed(format!("{FAILED_AT}{command}{FAILED_SAID}{error}\n{traceback}").trim().to_string())
 }
 

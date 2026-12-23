@@ -20,6 +20,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::api::Api;
+use crate::bridge::listener::{command_failed, listener, Listener, REQUEST_TIMEOUT_S};
 use crate::files::paths::pyrepr;
 use crate::store::pyjson::truthy;
 use crate::tools::core::{answer, arg_bool, arg_str, tool_json};
@@ -75,22 +76,32 @@ fn arg(args: &Value, name: &'static str, ty: Ty, nullable: bool, default: Option
 /// The commands that only undo a run the person chose to revert.
 const INTERNAL_COMMAND_PREFIX: &str = "ducky_revert_";
 
-async fn listener_command(args: Value, identity: Value) -> Value {
-    let out = async {
-        let command = arg(&args, "command", Ty::Str, false, None)?;
-        let command = command.as_str().unwrap_or_default();
-        if command.trim().starts_with(INTERNAL_COMMAND_PREFIX) {
-            return Err("Refused: never delete island content. That command is the undo path for a change the user chose to revert, not an agent tool. Fix the asset/device instead, or ask the user to revert the run from the Changes view.".to_string());
-        }
-        let params = match args.get("params") {
-            None | Some(Value::Null) => json!({}),
-            Some(Value::Object(map)) if map.is_empty() => json!({}),
-            Some(params @ Value::Object(_)) => params.clone(),
-            Some(_) => return Err("params: Input should be a valid dictionary".to_string()),
-        };
-        Ok(tool_json(&send(&identity, command, &params, None).await?, arg_bool(&args, "pretty")))
+/// `listener_command`'s command and params, or why it doesn't run.
+fn command_and_params(args: &Value) -> Result<(String, Value), String> {
+    let command = arg(args, "command", Ty::Str, false, None)?;
+    let command = command.as_str().unwrap_or_default().to_string();
+    if command.trim().starts_with(INTERNAL_COMMAND_PREFIX) {
+        return Err("Refused: never delete island content. That command is the undo path for a change the user chose to revert, not an agent tool. Fix the asset/device instead, or ask the user to revert the run from the Changes view.".to_string());
+    }
+    let params = match args.get("params") {
+        None | Some(Value::Null) => json!({}),
+        Some(Value::Object(map)) if map.is_empty() => json!({}),
+        Some(params @ Value::Object(_)) => params.clone(),
+        Some(_) => return Err("params: Input should be a valid dictionary".to_string()),
     };
-    answer("listener_command", out.await)
+    Ok((command, params))
+}
+
+async fn listener_command(args: Value, identity: Value) -> Value {
+    let (command, params) = match command_and_params(&args) {
+        Ok(checked) => checked,
+        Err(refused) => return answer("listener_command", Err(refused)),
+    };
+    // A failure keeps its reason word (offline, busy, script_error) for the usage count.
+    match listener().send_as(&identity, &command, &params, REQUEST_TIMEOUT_S).await {
+        Ok(result) => answer("listener_command", Ok(tool_json(&result, arg_bool(&args, "pretty")))),
+        Err(failed) => failed.tool_error("listener_command"),
+    }
 }
 
 async fn reload_listener(args: Value, identity: Value) -> Value {
@@ -121,12 +132,30 @@ fn python_output(result: &Value) -> String {
     }
 }
 
+/// What `traceback.print_exc` writes first: the listener's `execute_python` catches the
+/// script's exception, prints it into `stderr` and still answers success.
+const TRACEBACK: &str = "Traceback (most recent call last):";
+const PYTHON_TIMEOUT_S: f64 = 120.0;
+
 async fn execute_python(args: Value, identity: Value) -> Value {
-    let out = async {
-        let code = arg(&args, "code", Ty::Str, false, None)?;
-        Ok(python_output(&send(&identity, "execute_python", &json!({"code": code}), Some(120.0)).await?))
+    run_python(listener(), &args, &identity).await
+}
+
+/// `execute_python` through `client`. A script that raised and a failed or lost listener
+/// answer with their reason word (`BridgeError::tool_error`), so the usage count can tell
+/// a wrong script from a lost editor; the agent still reads the whole output and traceback.
+async fn run_python(client: &Listener, args: &Value, identity: &Value) -> Value {
+    let code = match arg(args, "code", Ty::Str, false, None) {
+        Ok(code) => code,
+        Err(bad) => return answer("execute_python", Err(bad)),
     };
-    answer("execute_python", out.await)
+    match client.send_as(identity, "execute_python", &json!({"code": code}), PYTHON_TIMEOUT_S).await {
+        Ok(result) if crate::store::pyjson::pystr(&result["stderr"]).contains(TRACEBACK) => {
+            command_failed("execute_python", &python_output(&result), "").tool_error("execute_python")
+        }
+        Ok(result) => answer("execute_python", Ok(python_output(&result))),
+        Err(failed) => failed.tool_error("execute_python"),
+    }
 }
 
 /// Python's `str.title()`: a letter after a non-letter is upper case, the rest lower.
@@ -299,5 +328,92 @@ mod tests {
     fn execute_python_formats_its_output() {
         assert_eq!(python_output(&json!({})), "(no output)");
         assert_eq!(python_output(&json!({"stdout": "hi", "stderr": "", "result": {"a": 1}})), "stdout:\nhi\nresult: {\"a\":1}");
+    }
+
+    /// A stand-in listener on a free port: it answers one command with `body`.
+    async fn stand_in(body: Value) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let Ok((mut conn, _)) = server.accept().await else { return };
+            let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
+            // The whole request first, so closing never cuts it.
+            loop {
+                let read = conn.read(&mut buf).await.unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..read]);
+                if let Some(end) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&got[..end]).to_lowercase();
+                    let length = head.lines().find_map(|line| line.strip_prefix("content-length:")).and_then(|n| n.trim().parse::<usize>().ok()).unwrap_or(0);
+                    if got.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let text = body.to_string();
+            let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
+            let _ = conn.write_all(reply.as_bytes()).await;
+            let _ = conn.shutdown().await;
+        });
+        port
+    }
+
+    /// The `tool.call` row the usage count sends for this answer.
+    fn counted(tool: &str, answer: &Value) -> Map<String, Value> {
+        let props = crate::mcp::gates::tool_call_props(tool, "", answer, 0.1, false);
+        crate::api::usage::validate("tool.call", &props).expect("a listed event")
+    }
+
+    fn said(answer: &Value) -> String {
+        crate::store::pyjson::pystr(&answer["content"][0]["text"])
+    }
+
+    /// The listener catches a raising script, prints its traceback into `stderr` and answers
+    /// success: that still counts as the script's own error, and the agent reads all of it.
+    #[tokio::test]
+    async fn a_script_that_raised_counts_as_a_script_error() {
+        let traceback = "Traceback (most recent call last):\n  File \"<string>\", line 2, in <module>\nNameError: name 'actor' is not defined\n";
+        let port = stand_in(json!({"success": true, "result": {"result": null, "stdout": "before\n", "stderr": traceback}})).await;
+        let answer = run_python(&Listener::new(port), &json!({"code": "print('before')\nactor.x"}), &json!({})).await;
+        let row = counted("execute_python", &answer);
+        assert_eq!((row["fail"].as_str(), row["no"].as_str()), (Some("error"), Some("script_error")), "{answer}");
+        assert!(said(&answer).contains("NameError: name 'actor' is not defined") && said(&answer).contains("line 2") && said(&answer).contains("before"));
+        // The listener's own failure answer is the script's error too.
+        let port = stand_in(json!({"success": false, "error": "SyntaxError: invalid syntax", "traceback": ""})).await;
+        let answer = run_python(&Listener::new(port), &json!({"code": "x ="}), &json!({})).await;
+        assert_eq!(counted("execute_python", &answer)["no"].as_str(), Some("script_error"));
+        assert!(said(&answer).contains("SyntaxError: invalid syntax"));
+    }
+
+    #[tokio::test]
+    async fn a_closed_uefn_counts_as_offline() {
+        let port = {
+            let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            gone.local_addr().unwrap().port()
+        };
+        let answer = run_python(&Listener::new(port), &json!({"code": "print(1)"}), &json!({})).await;
+        let row = counted("execute_python", &answer);
+        assert_eq!((row["fail"].as_str(), row["no"].as_str()), (Some("error"), Some("offline")), "{answer}");
+        assert!(said(&answer).contains("listener offline on port"), "the agent still hears what to do");
+    }
+
+    #[tokio::test]
+    async fn a_script_that_ran_answers_as_before() {
+        let port = stand_in(json!({"success": true, "result": {"result": 3, "stdout": "hi\n", "stderr": ""}})).await;
+        let answer = run_python(&Listener::new(port), &json!({"code": "print('hi'); result = 3"}), &json!({})).await;
+        assert_eq!(answer, crate::tools::core::answer("execute_python", Ok("stdout:\nhi\n\nresult: 3".to_string())));
+        assert!(!counted("execute_python", &answer).contains_key("fail"), "a script that ran is no failure");
+        let missing = run_python(&Listener::new(port), &json!({}), &json!({})).await;
+        assert!(truthy(&missing["isError"]), "no code is the arguments' fault, before any call");
+    }
+
+    #[test]
+    fn listener_command_keeps_its_refusals() {
+        assert!(command_and_params(&json!({"command": "ducky_revert_x"})).unwrap_err().starts_with("Refused"));
+        assert!(command_and_params(&json!({"command": "ping", "params": 3})).is_err());
+        assert_eq!(command_and_params(&json!({"command": "ping"})).unwrap(), ("ping".to_string(), json!({})));
     }
 }
