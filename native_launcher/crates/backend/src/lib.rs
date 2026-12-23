@@ -787,6 +787,11 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
             // (Python's app_versions.clear_starts), or the next hops mark it bad.
             let versions = api::update::versions::Versions::of(api.repos.data_dir());
             let _ = tokio::task::spawn_blocking(move || versions.clear_starts(api::site::app_version())).await;
+            // An update only swaps the app folder: the install's own files (the starter, the
+            // uninstaller) follow the version that now runs, or they stay the old ones.
+            if owns_service("DUCKY_INSTALL_REFRESH") {
+                let _ = tokio::task::spawn_blocking(api::update::versions::refresh_install).await;
+            }
             tokio::spawn(api::reports::boot::run_heartbeat(|| crate::agent::turn::state::RUNS.running().len()));
             if sends {
                 api::usage_events::app_opened(&api, &before, None).await;
@@ -827,6 +832,12 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
     // The session services: the newest-bits ship and the Ducky sync loop between your PCs.
     if owns_service("DUCKY_APP_SERVICES") {
         app_services::start(Arc::clone(&api));
+    }
+    // 'Start with Windows' and the `uefn-ducky://` links were written by the old app's
+    // installer only: since 1.2.534 a new PC had neither. Each start writes them again.
+    if owns_service("DUCKY_SHELL_ENTRIES") {
+        let api = Arc::clone(&api);
+        tokio::spawn(async move { panel_chats::agent_settings::register_at_start(&api).await });
     }
     // The workflow scheduler (`DUCKY_WORKFLOW_SCHEDULER=off`: none, as in the tests).
     if rust_schedules(std::env::var("DUCKY_WORKFLOW_SCHEDULER").ok().as_deref()) {
@@ -1073,6 +1084,40 @@ mod tests {
         for (named, isolated, runs) in [(None, false, true), (Some(""), false, true), (Some("rust"), false, true), (Some("off"), false, false), (Some("python"), false, true), (None, true, false), (Some("python"), true, false), (Some("rust"), true, true)] {
             assert_eq!(owns(named, isolated), runs, "{named:?} {isolated}");
         }
+        // The install refresh writes the install folder and the shell entries the registry:
+        // gated like the others (off above under the tests, on in the installed app).
+        for name in ["DUCKY_INSTALL_REFRESH", "DUCKY_SHELL_ENTRIES"] {
+            assert!(SERVICES.contains(&name), "{name}");
+        }
+    }
+
+    /// Every background service `serve` starts, by its flag.
+    const SERVICES: [&str; 11] = [
+        "DUCKY_USAGE_SENDER",
+        "DUCKY_INSTALL_REFRESH",
+        "DUCKY_SHARED_MCP_START",
+        "DUCKY_UEFN_WATCH",
+        "DUCKY_POPUP_GUARD",
+        "DUCKY_EDIT_WATCH",
+        "DUCKY_SOCKET_WATCH",
+        "DUCKY_TEAM_KEEPER",
+        "DUCKY_APP_SERVICES",
+        "DUCKY_SHELL_ENTRIES",
+        "DUCKY_PLUGIN_UPDATES",
+    ];
+
+    /// A service started outside `owns_service` would run under the tests too, and one
+    /// missing from the list above has nothing checking that it starts at all.
+    #[test]
+    fn every_service_serve_starts_is_gated_and_listed() {
+        let text = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("lib.rs")).unwrap();
+        let start = text.find("pub async fn serve(").unwrap();
+        let body = &text[start..start + text[start..].find("\n}\n").unwrap()];
+        let mut named: Vec<&str> = body.split(concat!("owns_service", "(\"")).skip(1).filter_map(|rest| rest.split('"').next()).collect();
+        let mut listed = SERVICES.to_vec();
+        named.sort_unstable();
+        listed.sort_unstable();
+        assert_eq!(named, listed);
     }
 
     /// Six services sat behind an opt-in `DUCKY_X=rust` flag no launcher ever set, so the
