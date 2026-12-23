@@ -57,6 +57,54 @@ enum UserEvent {
     Signal,
     /// A click on one of Ducky's desktop notifications.
     ToastClick(crate::unix_notify::Click),
+    /// A pick in the tray icon's menu, or a click on the icon.
+    #[cfg(target_os = "linux")]
+    Tray(tray::MenuAction),
+    /// Whether the tray icon could be shown (a panel with a StatusNotifierItem host).
+    #[cfg(target_os = "linux")]
+    TrayShown(bool),
+}
+
+/// What closing the main window does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum OnClose {
+    /// Out of sight, still running: the tray (Linux) or the Dock icon (macOS) brings it back.
+    Hide,
+    /// Nothing would bring a hidden window back.
+    Minimise,
+}
+
+/// Closing the main window never ends Ducky and its agents: Linux follows the tray's rule
+/// (`close_action`), macOS hides it as its programs do.
+fn main_close(tray_shown: bool) -> OnClose {
+    #[cfg(target_os = "linux")]
+    {
+        match tray::sni::close_action(tray_shown) {
+            tray::sni::CloseAction::HideToTray => OnClose::Hide,
+            tray::sni::CloseAction::Minimise => OnClose::Minimise,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = tray_shown;
+        OnClose::Hide
+    }
+}
+
+/// `ui.rs` `note_hidden`: `send` only on a change; one that could not go out (no backend
+/// yet) is tried again the next time.
+fn tell_hidden(told: &mut Option<bool>, hidden: bool, send: impl FnOnce(bool) -> bool) {
+    if *told != Some(hidden) && send(hidden) {
+        *told = Some(hidden);
+    }
+}
+
+/// A start in the background with no tray to come back from: the window shows minimised, so
+/// the taskbar still has it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn shows_minimised_without_tray(background: bool, visible: bool, tray_shown: bool) -> bool {
+    background && !visible && !tray_shown
 }
 
 /// A pop-out (focus) window the backend opened (`window_open`), as `windows.rs` `Extra`.
@@ -238,6 +286,13 @@ struct App {
     failed: Option<String>,
     /// Desktop notifications, shown on a thread of their own.
     notify: crate::unix_notify::Notifier,
+    /// The tray icon is up (Linux).
+    tray_shown: bool,
+    /// This start was `--background`: hidden until someone asks for the window.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    background: bool,
+    /// What the backend was last told by `__window_hidden`.
+    hidden_told: Option<bool>,
 }
 
 impl App {
@@ -299,7 +354,10 @@ impl App {
     /// back to the main window (`close_this_window`, as `focus_windows.py` on an OS close).
     fn on_close(&mut self, id: WindowId) {
         if id == self.window.id() {
-            return self.quit();
+            return match main_close(self.tray_shown) {
+                OnClose::Hide => self.hide_main(),
+                OnClose::Minimise => self.window.set_minimized(true),
+            };
         }
         let Some(wid) = self.extras.iter().find(|(_, e)| e.window.id() == id).map(|(wid, _)| wid.clone()) else {
             return;
@@ -386,6 +444,31 @@ impl App {
         self.window.set_visible(true);
         self.window.set_minimized(false);
         self.window.set_focus();
+        self.note_hidden(false);
+    }
+
+    fn hide_main(&mut self) {
+        self.window.set_visible(false);
+        self.note_hidden(true);
+    }
+
+    /// Tell the backend the main window went out of sight or came back (`__window_hidden`).
+    fn note_hidden(&mut self, hidden: bool) {
+        let to_sup = &self.to_sup;
+        tell_hidden(&mut self.hidden_told, hidden, |hidden| {
+            let call = ToSup::Call { id: format!("hidden-{}", u8::from(hidden)), name: "__window_hidden".into(), args: vec![json!(hidden)] };
+            to_sup.as_ref().is_some_and(|tx| tx.send(call).is_ok())
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    fn on_tray_shown(&mut self, shown: bool) {
+        self.tray_shown = shown;
+        if shows_minimised_without_tray(self.background, self.window.is_visible(), shown) {
+            self.window.set_visible(true);
+            self.window.set_minimized(true);
+            self.note_hidden(false);
+        }
     }
 
     /// One of Ducky's windows has the focus: the person is looking at it.
@@ -466,6 +549,7 @@ impl App {
                 }
                 self.bridge.on_hello(&hello);
                 start::claim_instance(&self.args, &hello.origin);
+                self.note_hidden(!self.window.is_visible());
                 // A version newer than current.json (downloaded since): its own UI first.
                 if let Some(dist) = start::hello_dist(&self.app_data, &hello.app_version) {
                     self.server.prefer_root(dist);
@@ -480,7 +564,12 @@ impl App {
                 self.run_actions(actions);
             }
             UserEvent::Step(Step::Msg(BackendMsg::Event { name, data })) => self.on_event(&name, data, target),
-            UserEvent::Step(Step::Restarted(h)) => self.bridge.on_hello(&h),
+            UserEvent::Step(Step::Restarted(h)) => {
+                self.bridge.on_hello(&h);
+                // The new backend knows nothing of the window: tell it again.
+                self.hidden_told = None;
+                self.note_hidden(!self.window.is_visible());
+            }
             UserEvent::Step(Step::Exited) => self.end = Some(exit::OK),
             UserEvent::Step(Step::Fatal(e)) => self.end = Some(start::contract_code(e.code)),
             UserEvent::Step(_) => {}
@@ -490,6 +579,12 @@ impl App {
                 self.quit();
             }
             UserEvent::ToastClick(click) => self.on_toast_click(click),
+            #[cfg(target_os = "linux")]
+            UserEvent::Tray(tray::MenuAction::Open) => self.show_main(),
+            #[cfg(target_os = "linux")]
+            UserEvent::Tray(tray::MenuAction::ExitAll) => self.quit(),
+            #[cfg(target_os = "linux")]
+            UserEvent::TrayShown(shown) => self.on_tray_shown(shown),
         }
     }
 
@@ -499,6 +594,24 @@ impl App {
         self.dropped = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
         self.drop_paths = Some(self.dropped.clone());
     }
+}
+
+/// The tray icon on a thread of its own: D-Bus may take a while to answer, and the icon lives
+/// as long as its handle, which this thread keeps until Ducky ends.
+#[cfg(target_os = "linux")]
+fn spawn_tray(proxy: EventLoopProxy<UserEvent>) {
+    let _ = std::thread::Builder::new().name("tray".into()).spawn(move || {
+        let picks = std::sync::Mutex::new(proxy.clone());
+        let shown = tray::sni::spawn(move |action| {
+            let _ = picks.lock().unwrap_or_else(|e| e.into_inner()).send_event(UserEvent::Tray(action));
+        });
+        let _ = proxy.send_event(UserEvent::TrayShown(shown.is_ok()));
+        if let Ok(_handle) = shown {
+            loop {
+                std::thread::park();
+            }
+        }
+    });
 }
 
 /// The notification a `toast` event asks for, or None while one of Ducky's windows has the
@@ -629,6 +742,8 @@ fn run_window(args: &[OsString]) -> Result<u8, String> {
         .build(&event_loop)
         .map_err(|e| format!("window: {e}"))?;
     let webview = build_webview(&window, &format!("http://127.0.0.1:{port}/"), None, event_loop.create_proxy()).map_err(|e| format!("web view: {e}"))?;
+    #[cfg(target_os = "linux")]
+    spawn_tray(event_loop.create_proxy());
 
     let mut cfg = supervisor::Config::helper(rust_exe, &app_data);
     cfg.primary = true;
@@ -664,12 +779,18 @@ fn run_window(args: &[OsString]) -> Result<u8, String> {
         signalled: false,
         failed: None,
         notify,
+        tray_shown: false,
+        background: plan.background,
+        hidden_told: None,
     };
     event_loop.run_return(|event, target, flow| {
         *flow = ControlFlow::Wait;
         match event {
             Event::UserEvent(e) => app.on_user(e, target),
             Event::WindowEvent { window_id, event: WindowEvent::CloseRequested, .. } => app.on_close(window_id),
+            // The Dock icon clicked while the window is hidden.
+            #[cfg(target_os = "macos")]
+            Event::Reopen { .. } => app.show_main(),
             _ => {}
         }
         if app.end.is_some() {
@@ -743,8 +864,12 @@ mod tests {
         let code = src.split("#[cfg(test)]").next().unwrap();
         let arm = &code[code.find("UserEvent::Signal => {").expect("the signal's arm")..];
         assert!(arm[..arm.find('}').unwrap()].contains("self.quit()"), "a signal quits");
+        // Closing the main window follows `main_close`; only a signal, Exit all or the backend ends Ducky.
         let close = &code[code.find("fn on_close(").unwrap()..];
-        assert!(close[..close.find("\n    }\n").unwrap()].contains("return self.quit();"), "closing the window quits");
+        let close = &close[..close.find("\n    }\n").unwrap()];
+        assert!(close.contains("match main_close(self.tray_shown)") && !close.contains("self.quit()"), "closing the window never quits");
+        assert!(code.contains("UserEvent::Tray(tray::MenuAction::ExitAll) => self.quit(),"), "Exit all quits");
+        assert!(code.contains("UserEvent::Tray(tray::MenuAction::Open) => self.show_main(),"), "Open shows the window");
         assert!(code.contains("crate::linux::on_end_signals(") && code.contains("send_event(UserEvent::Signal)"), "the signals are hooked");
         assert!(code.contains("if finish(|| drop(app), || thread.is_finished(), limit)"), "every end goes through finish");
     }
@@ -783,6 +908,41 @@ mod tests {
         let (up, told) = (click.find("self.show_main()").expect("the window comes up"), click.find("\"__toast_clicked\"").expect("the backend is told"));
         assert!(up < told, "the window comes up first");
         assert!(code.contains("UserEvent::ToastClick(click) => self.on_toast_click(click)"));
+    }
+
+    #[test]
+    fn closing_hides_with_a_tray_and_minimises_without() {
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(main_close(true), OnClose::Hide);
+            assert_eq!(main_close(false), OnClose::Minimise);
+        }
+        // macOS: the Dock icon brings it back (`Event::Reopen`), tray or not.
+        #[cfg(target_os = "macos")]
+        assert!(main_close(true) == OnClose::Hide && main_close(false) == OnClose::Hide);
+    }
+
+    #[test]
+    fn the_hidden_state_is_sent_only_when_it_changes() {
+        let mut told = None;
+        let mut sent = Vec::new();
+        for (hidden, delivered) in [(false, true), (false, true), (true, false), (true, true), (true, true), (false, true)] {
+            tell_hidden(&mut told, hidden, |h| {
+                sent.push(h);
+                delivered
+            });
+        }
+        // The second `false` and the last `true` were already known; the undelivered one was tried again.
+        assert_eq!(sent, [false, true, true, false]);
+        assert_eq!(told, Some(false));
+    }
+
+    #[test]
+    fn a_background_start_stays_hidden_only_with_a_tray() {
+        assert!(!shows_minimised_without_tray(true, false, true), "hidden in the tray");
+        assert!(shows_minimised_without_tray(true, false, false), "no tray: minimised, never lost");
+        assert!(!shows_minimised_without_tray(false, true, false), "a normal start is left as it is");
+        assert!(!shows_minimised_without_tray(true, true, false), "already shown");
     }
 
     #[test]
