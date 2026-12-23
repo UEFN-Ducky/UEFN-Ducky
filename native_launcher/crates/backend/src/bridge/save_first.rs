@@ -2,13 +2,14 @@
 //! Content" prompt while the request runs (`workflow/client.py::_presave_dirty_packages`,
 //! `uefn_modal.save_modal_watchdog`). With packages unsaved UEFN answers `compileProject` /
 //! `pushChanges` with that prompt, which holds its Slate thread: the request never returns.
+//! An Epic call and a listener command that changes something are watched the same way.
 //!
-//! The watchdog presses only a UEFN Save window that showed up while a Ducky call was in
+//! The watchdog presses only a UEFN window that showed up while a Ducky call was in
 //! flight; one on screen when the call started is the person's and stays theirs. It posts
-//! Enter to that window (Slate's default button is Save), at most once per
-//! [`AUTO_COOLDOWN_S`]. ponytail: Python also clicks Win32 Save/Yes buttons, falls back to
-//! a real keystroke, and presses lone-button message boxes after 5 s; add them here when a
-//! Rust caller meets one of those.
+//! Enter to a Save window (Slate's default button is Save), at most once per
+//! [`AUTO_COOLDOWN_S`], and past [`LONE_AFTER`] the one button of a message box
+//! (`tools_window::guard`). ponytail: Python also clicks Win32 Save/Yes buttons and falls
+//! back to a real keystroke; add them here when a Rust caller meets one of those.
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -18,9 +19,12 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::listener::listener;
+use crate::tools_window::guard;
 
 pub const AUTO_COOLDOWN_S: f64 = 4.0;
 const POLL_S: f64 = 1.0;
+/// A call that has waited this long gets a one-button message box pressed too.
+const LONE_AFTER: Duration = Duration::from_secs(5);
 const SKIP_FILE: &str = "uefn_verse_skip.json";
 
 /// When the watchdog last pressed a prompt (shared by every call, as Python's is).
@@ -95,10 +99,11 @@ pub async fn around<F: Future>(command: &str, work: F) -> F::Output {
     with_save_watchdog(work).await
 }
 
-/// Run `work`, pressing UEFN Save prompts that show up meanwhile.
+/// Run `work`, pressing what UEFN puts up meanwhile: a Save prompt, then a message box with
+/// one button.
 pub async fn with_save_watchdog<F: Future>(work: F) -> F::Output {
-    // The parity tests never reach for this PC's windows.
-    if std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some() {
+    // The tests never reach for this PC's windows.
+    if cfg!(test) || std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some() {
         return work.await;
     }
     let before: HashSet<isize> = tokio::task::spawn_blocking(|| uefn_windows().into_iter().map(|w| w.hwnd).collect()).await.unwrap_or_default();
@@ -106,12 +111,22 @@ pub async fn with_save_watchdog<F: Future>(work: F) -> F::Output {
         let ducky = DUCKY_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
         before.difference(&ducky).copied().collect()
     };
-    let skip_saving = verse_skip_active().await;
+    let saves = !verse_skip_active().await;
     let watch = async {
+        let begun = Instant::now();
         loop {
-            if !skip_saving {
-                let persons = persons.clone();
-                let _ = tokio::task::spawn_blocking(move || press_save_prompt(&persons)).await;
+            let (persons, lone) = (persons.clone(), begun.elapsed() >= LONE_AFTER);
+            let look = move || match saves.then(|| press_save_prompt(&persons)).flatten() {
+                Some(title) => ("save", vec![json!({"title": title, "label": "Save"})]),
+                None if lone => ("lone_ok", guard::press_lone_buttons(&persons.iter().map(|hwnd| *hwnd as i64).collect())),
+                None => ("", Vec::new()),
+            };
+            let (kind, pressed) = tokio::task::spawn_blocking(look).await.unwrap_or_default();
+            if let Some(api) = super::island_host::app() {
+                for event in pressed {
+                    crate::api::usage_events::popup(api, kind).await;
+                    guard::log(api, event).await;
+                }
             }
             tokio::time::sleep(Duration::from_secs_f64(POLL_S)).await;
         }
@@ -152,19 +167,17 @@ pub struct UefnWindow {
     pub title: String,
 }
 
-/// Press the first UEFN Save window not in `skip`; true when Enter was posted to one.
-fn press_save_prompt(skip: &HashSet<isize>) -> bool {
+/// Press the first UEFN Save window not in `skip`; its title when Enter was posted to one.
+fn press_save_prompt(skip: &HashSet<isize>) -> Option<String> {
     let mut last = LAST_PRESS.lock().unwrap_or_else(|e| e.into_inner());
     if last.is_some_and(|at| at.elapsed().as_secs_f64() < AUTO_COOLDOWN_S) {
-        return false;
+        return None;
     }
-    let target = uefn_windows().into_iter().find(|w| !skip.contains(&w.hwnd) && w.class == "UnrealWindow" && is_save_dialog_title(&w.title));
-    let Some(target) = target else { return false };
-    if post_enter(target.hwnd) {
+    let target = uefn_windows().into_iter().find(|w| !skip.contains(&w.hwnd) && w.class == "UnrealWindow" && is_save_dialog_title(&w.title))?;
+    post_enter(target.hwnd).then(|| {
         *last = Some(Instant::now());
-        return true;
-    }
-    false
+        target.title
+    })
 }
 
 // The six user32 calls the watchdog needs, declared here so the crate needs no extra

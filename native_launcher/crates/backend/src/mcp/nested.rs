@@ -4,9 +4,10 @@
 //! server holds only the calls made to it.
 //!
 //! An Epic UEFN call gets its deadline (`call_limits.epic_call_limit`): past it the agent
-//! hears why and UEFN's work is never cancelled. Any other server's call stops at
-//! [`TOOL_TIMEOUT_S`]. Not here yet: stdio servers (they stay in the Python sidecar), the
-//! Save-prompt watchdog and the popup look during an Epic call (R4.3b's window tools).
+//! hears why ([`super::stall`]) and UEFN's work is never cancelled. While it waits, a Save
+//! prompt or one-button message box that came up is pressed (`bridge::save_first`): UEFN runs
+//! Epic's MCP on its window thread, which such a popup holds. Any other server's call stops
+//! at [`TOOL_TIMEOUT_S`]. Not here yet: stdio servers (they stay in the Python sidecar).
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -343,29 +344,33 @@ impl NestedPool {
         // An instance-array write is cleared first (`epic_array_set`); one deadline for all steps.
         let sequence = if epic { super::epic_array_set::expand_epic_call(tool, &arguments) } else { vec![arguments.clone()] };
         let begun = std::time::Instant::now();
-        let mut answer = Err(Failure::Late);
-        for (index, step) in sequence.iter().enumerate() {
-            let remaining = match limit {
-                Some(limit) if uefn_call => Some(limit - begun.elapsed().as_secs_f64()),
-                other => other,
-            };
-            if remaining.is_some_and(|r| r <= 0.0) {
-                answer = Err(Failure::Late);
-                break;
-            }
-            let id = json!(format!("ducky-call-{}", crate::api::uuid4()));
-            answer = self.rpc(&session, id, "tools/call", json!({"name": tool, "arguments": step}), remaining).await;
-            let stop = match &answer {
-                Ok(result) => {
-                    let text = content_text(&result["content"]);
-                    result["isError"] == true || text.contains("could not be set") || text.contains("ArrayAdd")
+        let steps = async {
+            let mut answer = Err(Failure::Late);
+            for (index, step) in sequence.iter().enumerate() {
+                let remaining = match limit {
+                    Some(limit) if uefn_call => Some(limit - begun.elapsed().as_secs_f64()),
+                    other => other,
+                };
+                if remaining.is_some_and(|r| r <= 0.0) {
+                    return (index, Err(Failure::Late));
                 }
-                Err(_) => true,
-            };
-            if index + 1 == sequence.len() || stop {
-                break;
+                let id = json!(format!("ducky-call-{}", crate::api::uuid4()));
+                answer = self.rpc(&session, id, "tools/call", json!({"name": tool, "arguments": step}), remaining).await;
+                let stop = match &answer {
+                    Ok(result) => {
+                        let text = content_text(&result["content"]);
+                        result["isError"] == true || text.contains("could not be set") || text.contains("ArrayAdd")
+                    }
+                    Err(_) => true,
+                };
+                if stop {
+                    return (index, answer);
+                }
             }
-        }
+            (sequence.len(), answer)
+        };
+        // `finished`: the steps that ended before the one that stopped the call.
+        let (finished, answer) = if uefn_call { Box::pin(crate::bridge::save_first::with_save_watchdog(steps)).await } else { steps.await };
         if uefn_call {
             note_epic_answer(matches!(answer, Err(Failure::Late)));
         }
@@ -373,14 +378,24 @@ impl NestedPool {
             Err(Failure::Late) if uefn_call => {
                 // The editor's work goes on; the agent hears why it was not waited for.
                 let limit = limit.unwrap_or(EPIC_CALL_LIMIT_S);
-                uefn_events::send(uefn_events::deadline("no_answer", limit > EPIC_CALL_LIMIT_S, sequence.len() as i64));
                 let op = format!("unreal__{tool}");
-                let message = if crate::bridge::gateway::is_canvas_billed_run(tool, &arguments) {
-                    limits::canvas_billed_no_answer_message(&op, limit)
-                } else {
-                    limits::no_answer_message(&op, limit)
-                };
-                Err(py_dumps(&[("ok", json!(false)), ("reason", json!("no_answer")), ("message", json!(message))]))
+                let mut why = super::stall::stall_reason(&op, limit).await;
+                let words = |why: &Value| why["message"].as_str().unwrap_or_default().to_string();
+                uefn_events::send(uefn_events::deadline(why["reason"].as_str().unwrap_or("no_answer"), limit > EPIC_CALL_LIMIT_S, sequence.len() as i64));
+                if crate::bridge::gateway::is_canvas_billed_run(tool, &arguments) {
+                    why["message"] = match why["reason"] == "popup" {
+                        true => format!("{} Do NOT rerun the Card — Canvas generation may already be billed.", words(&why)),
+                        false => limits::canvas_billed_no_answer_message(&op, limit),
+                    }
+                    .into();
+                }
+                if sequence.len() > 1 {
+                    let steps = format!("{finished} of {}", sequence.len());
+                    why["message"] = format!("{} {steps} steps finished.", words(&why)).into();
+                    why["steps_finished"] = steps.into();
+                }
+                let fields: Vec<(&str, Value)> = why.as_object().into_iter().flatten().map(|(key, value)| (key.as_str(), value.clone())).collect();
+                Err(py_dumps(&fields))
             }
             Err(Failure::Late) => Err(format!(
                 "Nested MCP '{server}' tool '{tool}' timed out after {:.0}s — server reachable but unresponsive. If the app this \

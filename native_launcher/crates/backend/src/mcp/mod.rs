@@ -21,6 +21,7 @@ pub mod plugin_gate;
 pub mod registry;
 pub mod server;
 pub mod servers;
+pub mod stall;
 pub mod stdio;
 
 use std::collections::HashMap;

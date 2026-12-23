@@ -400,7 +400,7 @@ impl Session {
                 Err(_) => {
                     // Python never answered at its own deadline: stop waiting, as it would.
                     upstream.forget(id);
-                    return refusal(&limits::timed_out_message(&inner, limit));
+                    return refusal(&super::stall::timed_out_message(&inner, limit).await);
                 }
             },
             None => work.await,
@@ -429,7 +429,7 @@ impl Session {
         let watched = crate::bridge::stuck_watch::watched(api, name, arguments, &self.identity, limit, work);
         let (result, timed_out, counted) = match gates::counting_inner(watched).await {
             (Some(result), counted) => (result, false, counted),
-            (None, counted) => (refusal(&limits::timed_out_message(&inner, limit.unwrap_or_default())), true, counted),
+            (None, counted) => (refusal(&super::stall::timed_out_message(&inner, limit.unwrap_or_default()).await), true, counted),
         };
         // ducky_call_tool already counted the tool it ran: one call, one `tool.call` row.
         if !counted {

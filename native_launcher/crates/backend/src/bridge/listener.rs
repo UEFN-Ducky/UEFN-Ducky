@@ -301,7 +301,11 @@ impl Listener {
         let seen = self.writes.load(Ordering::SeqCst);
         let body = {
             let _one_at_a_time = self.lock.lock().await;
-            match self.post(port, command, params, timeout).await {
+            let post = self.post(port, command, params, timeout);
+            // A command that changes something may put up a Save prompt or a message box, which
+            // holds UEFN and this answer until it is pressed.
+            let answer = if is_read_command(command) { post.await } else { Box::pin(super::save_first::with_save_watchdog(post)).await };
+            match answer {
                 Ok(body) => body,
                 Err(error) => {
                     if matches!(error, BridgeError::Offline(_)) {

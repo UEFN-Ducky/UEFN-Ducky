@@ -6,15 +6,18 @@
 //! rule says is left alone, and looked at again only after a growing pause: each look is a
 //! capture. After a press that opened the level past its Verse errors, saving stays off until
 //! the level is loaded again (`bridge::save_first`).
+//!
+//! A call that waits on UEFN also gets the one button of a message box pressed that came up
+//! meanwhile ([`press_lone_buttons`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::popups::{hwnd_of, is_known, Row};
+use super::popups::{hwnd_of, is_known, is_lone_button_popup, Row};
 use super::sys;
 use crate::api::Api;
 use crate::store::{events, now};
@@ -25,23 +28,25 @@ const KIND: &str = "uefn_popup";
 
 /// The desktop as the guard needs it.
 trait Screen {
-    /// UEFN's popups up now.
+    /// UEFN's popups up now (the guard's: only those it has a rule for).
     fn popups(&self) -> Vec<Row>;
     /// One of them with its buttons, and its rule (`known`) when its layout matches.
     fn describe(&self, popup: &Row) -> Row;
     fn press(&self, hwnd: i64, n: i64) -> Value;
 }
 
-struct Desktop;
+struct Desktop {
+    known_only: bool,
+}
 
 impl Screen for Desktop {
     fn popups(&self) -> Vec<Row> {
         // Most of the time none is up: the titles say so before anything asks whose windows they are.
         #[cfg(windows)]
-        if !super::popups::known_on_screen() {
+        if self.known_only && !super::popups::known_on_screen() {
             return Vec::new();
         }
-        sys::list_uefn_popups()
+        popups()
     }
     fn describe(&self, popup: &Row) -> Row {
         sys::describe_uefn_popup(popup).0
@@ -51,11 +56,57 @@ impl Screen for Desktop {
     }
 }
 
+/// UEFN's windows besides the main editor, up now (blocking: run it in `spawn_blocking`).
+pub fn popups() -> Vec<Row> {
+    sys::list_uefn_popups()
+}
+
+/// `press_lone_button_popups`: press the one button of each UEFN message box that is up and
+/// not in `skip` (the person's own); what was pressed. Blocking, one pass at a time.
+pub fn press_lone_buttons(skip: &HashSet<i64>) -> Vec<Value> {
+    static LOOKS: LazyLock<Mutex<Looks>> = LazyLock::new(Mutex::default);
+    let Ok(mut looks) = LOOKS.try_lock() else { return Vec::new() }; // another waiting call is at it
+    looks.press_lone(&Desktop { known_only: false }, skip, Instant::now())
+}
+
 /// The popups a look or a press did not settle: title, looks so far, when to look again.
 #[derive(Default)]
 struct Looks(HashMap<i64, (String, u32, Instant)>);
 
 impl Looks {
+    /// `hwnd` was looked at a moment ago under this title, and that settled nothing.
+    fn waits(&self, hwnd: i64, title: &str, at: Instant) -> bool {
+        self.0.get(&hwnd).is_some_and(|(seen, _, next)| seen == title && at < *next)
+    }
+
+    /// One pass over UEFN's message boxes with a single button. "Unable to Refresh" [OK] held
+    /// an Epic call for its whole 180 s (Oct 16 2026): its button is the one way on.
+    fn press_lone(&mut self, screen: &dyn Screen, skip: &HashSet<i64>, at: Instant) -> Vec<Value> {
+        let up = screen.popups();
+        self.0.retain(|hwnd, _| up.iter().any(|popup| hwnd_of(popup) == *hwnd));
+        let mut done = Vec::new();
+        for popup in up {
+            let (hwnd, title) = (hwnd_of(&popup), popup.get("title").and_then(Value::as_str).unwrap_or_default().trim().to_lowercase());
+            // `[true]`: does the window alone already say no? Then it is not even captured.
+            if skip.contains(&hwnd) || !is_lone_button_popup(&popup, &[true]) || self.waits(hwnd, &title, at) {
+                continue;
+            }
+            let info = screen.describe(&popup);
+            let buttons: Vec<bool> = info.get("buttons").and_then(Value::as_array).into_iter().flatten().map(|button| button["primary"] == true).collect();
+            if !is_lone_button_popup(&popup, &buttons) {
+                self.back_off(hwnd, &title, at);
+                continue;
+            }
+            let mut result = screen.press(hwnd, 1);
+            if result["closed"] != true {
+                self.back_off(hwnd, &title, at);
+            }
+            result["label"] = json!("its only button");
+            done.push(result);
+        }
+        done
+    }
+
     fn back_off(&mut self, hwnd: i64, title: &str, at: Instant) {
         let tries = self.0.get(&hwnd).filter(|seen| seen.0 == title).map_or(1, |seen| seen.1 + 1);
         self.0.insert(hwnd, (title.to_string(), tries, at + RETRY_MAX.min(POLL * 2u32.pow(tries.min(10)))));
@@ -70,7 +121,7 @@ impl Looks {
         for popup in up {
             let shown = popup.get("title").and_then(Value::as_str).unwrap_or_default().to_string();
             let (hwnd, title) = (hwnd_of(&popup), shown.trim().to_lowercase());
-            if !is_known(&title) || self.0.get(&hwnd).is_some_and(|(seen, _, next)| *seen == title && at < *next) {
+            if !is_known(&title) || self.waits(hwnd, &title, at) {
                 continue;
             }
             let info = Value::Object(screen.describe(&popup));
@@ -90,8 +141,8 @@ impl Looks {
     }
 }
 
-/// `_log_event`: what the guard did, kept 30 days.
-async fn log(api: &Api, event: Value) {
+/// `_log_event`: what was pressed or left alone, kept 30 days.
+pub(crate) async fn log(api: &Api, event: Value) {
     let said = match event["skipped"].as_str() {
         Some(why) => format!("not pressed ({why})"),
         None => format!("pressed {}", event["label"].as_str().unwrap_or_default()),
@@ -115,7 +166,7 @@ pub fn start(api: Arc<Api>) {
         loop {
             tokio::time::sleep(POLL).await;
             let looks = Arc::clone(&looks);
-            let pass = move || looks.lock().unwrap_or_else(PoisonError::into_inner).answer(&Desktop, Instant::now());
+            let pass = move || looks.lock().unwrap_or_else(PoisonError::into_inner).answer(&Desktop { known_only: true }, Instant::now());
             for event in tokio::task::spawn_blocking(pass).await.unwrap_or_default() {
                 log(&api, event).await;
             }
@@ -129,19 +180,21 @@ mod tests {
 
     use super::*;
 
-    /// `matches`: the popup looks as its rule says; `closes`: a press closes it.
+    /// `matches`: the popup looks as its rule says; `closes`: a press closes it; `buttons`:
+    /// its buttons, true for the blue default.
     struct Fake {
         up: RefCell<Vec<Row>>,
         matches: bool,
         closes: bool,
+        buttons: Vec<bool>,
         looks: Cell<usize>,
         pressed: RefCell<Vec<(i64, i64)>>,
     }
 
     impl Fake {
         fn new(title: &str, matches: bool, closes: bool) -> Fake {
-            let popup = json!({"hwnd": 7, "title": title}).as_object().cloned().unwrap();
-            Fake { up: RefCell::new(vec![popup]), matches, closes, looks: Cell::new(0), pressed: RefCell::default() }
+            let popup = json!({"hwnd": 7, "title": title, "dialog": true, "enabled": true, "rect": {"width": 400, "height": 160}}).as_object().cloned().unwrap();
+            Fake { up: RefCell::new(vec![popup]), matches, closes, buttons: vec![true], looks: Cell::new(0), pressed: RefCell::default() }
         }
     }
 
@@ -152,6 +205,7 @@ mod tests {
         fn describe(&self, popup: &Row) -> Row {
             self.looks.set(self.looks.get() + 1);
             let mut out = popup.clone();
+            out.insert("buttons".into(), self.buttons.iter().map(|primary| json!({"primary": primary})).collect());
             if self.matches {
                 out.insert("known".into(), json!({"press": 3, "label": "Skip Rebuild"}));
             }
@@ -176,6 +230,24 @@ mod tests {
         let other = Fake::new("Delete Assets", true, true);
         assert!(looks.answer(&other, at).is_empty());
         assert_eq!((other.looks.get(), other.pressed.borrow().len()), (0, 0), "not even captured");
+    }
+
+    #[test]
+    fn a_waiting_call_gets_a_lone_button_pressed_never_the_persons_or_a_choice() {
+        let (at, none) = (Instant::now(), HashSet::new());
+        let press = |screen: &Fake, skip: &HashSet<i64>| Looks::default().press_lone(screen, skip, at).len();
+        let message = Fake::new("Unable to Refresh", false, true);
+        assert_eq!((press(&message, &none), message.pressed.borrow().as_slice()), (1, [(7, 1)].as_slice()));
+        let persons = Fake::new("Message", false, true);
+        assert_eq!((press(&persons, &HashSet::from([7])), persons.looks.get()), (0, 0), "up before the call began");
+        for title in ["Delete Assets", "Conflicting Changes", "Verse Build Errors", "Publish Island"] {
+            let choice = Fake::new(title, false, true);
+            assert_eq!((press(&choice, &none), choice.looks.get()), (0, 0), "{title} is a person's or an agent's to answer");
+        }
+        let two = Fake { buttons: vec![false, true], ..Fake::new("Import Options", false, true) };
+        let mut looks = Looks::default();
+        assert!(looks.press_lone(&two, &none, at).is_empty() && looks.press_lone(&two, &none, at + POLL).is_empty());
+        assert_eq!((two.looks.get(), two.pressed.borrow().len()), (1, 0), "two buttons are a choice, and one look is enough");
     }
 
     #[test]

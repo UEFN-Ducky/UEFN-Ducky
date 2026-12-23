@@ -86,11 +86,15 @@ pub fn canvas_billed_no_answer_message(op: &str, limit: f64) -> String {
     )
 }
 
+/// A call whose work runs in the editor, which goes on after nobody waits for it.
+pub fn drives_the_editor(inner: &str) -> bool {
+    EDITOR_HEAVY_TOOLS.contains(&inner) || inner.starts_with("unreal__")
+}
+
 /// What the agent hears when a call is stopped at its limit (`call_limits.timed_out_message`).
-/// An editor call's reason (popup, busy editor) needs the listener bridge; until a caller
-/// passes one, it hears `no_answer`, which `stall_reason_bounded` also falls back to.
+/// [`super::stall::timed_out_message`] also finds out what holds an editor call.
 pub fn timed_out_message(inner: &str, limit: f64) -> String {
-    if EDITOR_HEAVY_TOOLS.contains(&inner) || inner.starts_with("unreal__") {
+    if drives_the_editor(inner) {
         return no_answer_message(inner, limit);
     }
     format!(
