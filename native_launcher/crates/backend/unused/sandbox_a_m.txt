@@ -18,102 +18,102 @@
 #   later  kept on purpose (say for what)
 #   ?      nobody has looked yet; the check fails while one is left
 
-sandbox/actions.rs::COUNT_IMAGE_REMOVE | ?
-sandbox/actions.rs::COUNT_REMOVE | ?
-sandbox/actions.rs::COUNT_START | ?
-sandbox/actions.rs::count | ?
-sandbox/agent_actions.rs::ACTION_TOOLS | ?
-sandbox/agent_actions.rs::schemas | ?
-sandbox/agent_reads.rs::READ_ONLY_TOOLS | ?
-sandbox/agent_reads.rs::schemas | ?
-sandbox/backup.rs::Cutover | ?
-sandbox/backup.rs::VerifiedSnapshot | ?
-sandbox/backup.rs::cut_over | ?
-sandbox/backup.rs::free_bytes | ?
-sandbox/backup.rs::from | ?
-sandbox/backup.rs::guard_engine_removal | ?
-sandbox/backup.rs::needed_bytes | ?
-sandbox/backup.rs::summary | ?
-sandbox/backup.rs::undo | ?
-sandbox/backup.rs::writers | ?
-sandbox/builds.rs::TOOL | ?
-sandbox/builds.rs::referenced_images | ?
-sandbox/check.rs::run | ?
-sandbox/cleanup.rs::FILE | ?
-sandbox/cleanup.rs::Holds | ?
-sandbox/cleanup.rs::Outcome | ?
-sandbox/cleanup.rs::Pending | ?
-sandbox/cleanup.rs::VERSION | ?
-sandbox/cleanup.rs::auto_prunable | ?
-sandbox/cleanup.rs::clear | ?
-sandbox/cleanup.rs::disposable | ?
-sandbox/cleanup.rs::from_json | ?
-sandbox/cleanup.rs::load | ?
-sandbox/cleanup.rs::locked | ?
-sandbox/cleanup.rs::now | ?
-sandbox/cleanup.rs::order | ?
-sandbox/cleanup.rs::pending_for | ?
-sandbox/cleanup.rs::pending_path | ?
-sandbox/cleanup.rs::resume | ?
-sandbox/cleanup.rs::save | ?
-sandbox/cleanup.rs::to_json | ?
-sandbox/compose_preview.rs::hash | ?
-sandbox/compose_preview.rs::image_id | ?
-sandbox/compose_preview.rs::result | ?
-sandbox/containers.rs::in_memory | ?
-sandbox/containers.rs::mounts | ?
-sandbox/containers.rs::preview | ?
-sandbox/containers.rs::run | ?
-sandbox/containers.rs::status | ?
-sandbox/dispatch.rs::family | ?
-sandbox/events.rs::Disk | ?
-sandbox/events.rs::EngineUnavailable | ?
-sandbox/events.rs::Exit | ?
-sandbox/events.rs::ImageAccess | ?
-sandbox/events.rs::PortInUse | ?
-sandbox/fetch.rs::MAX_BYTES | ?
-sandbox/http.rs::open_ports | ?
-sandbox/http.rs::reach_url | ?
-sandbox/http.rs::with_open_ports | ?
-sandbox/inspect.rs::PREVIEW_BYTES | ?
-sandbox/inspect.rs::PROC_PAGE | ?
-sandbox/inspect.rs::PROC_SCAN | ?
-sandbox/inspect.rs::RawProcess | ?
-sandbox/inspect.rs::preview_text | ?
-sandbox/inspect.rs::process_name | ?
-sandbox/inspect.rs::processes | ?
-sandbox/inspect.rs::read_file | ?
-sandbox/inventory.rs::BACKOFF_FIRST_MS | ?
-sandbox/inventory.rs::BACKOFF_MAX_MS | ?
-sandbox/inventory.rs::Viewer | ?
-sandbox/inventory.rs::VmProbe | ?
-sandbox/inventory.rs::epoch | ?
-sandbox/inventory.rs::event | ?
-sandbox/inventory.rs::events_lost | ?
-sandbox/inventory.rs::looping | ?
-sandbox/inventory.rs::loops_started | ?
-sandbox/inventory.rs::reconnects | ?
-sandbox/inventory.rs::set_pace | ?
-sandbox/inventory.rs::subscribed | ?
-sandbox/inventory.rs::watch | ?
-sandbox/inventory.rs::watched | ?
-sandbox/launchers.rs::ALL | ?
-sandbox/launchers.rs::Launcher | ?
-sandbox/launchers.rs::Route | ?
-sandbox/launchers.rs::as_str | ?
-sandbox/launchers.rs::check | ?
-sandbox/launchers.rs::connect | ?
-sandbox/launchers.rs::ports_of | ?
-sandbox/launchers.rs::refused | ?
-sandbox/launchers.rs::route | ?
-sandbox/launchers.rs::route_of | ?
-sandbox/launchers.rs::this_route | ?
-sandbox/launchers.rs::with_open_ports | ?
-sandbox/local_servers.rs::any_allowed | ?
-sandbox/local_servers.rs::set_first_allow_hook | ?
-sandbox/logs.rs::sandbox_logs | ?
-sandbox/mod.rs::native_walls | ?
-sandbox/mod.rs::native_walls_for | ?
-sandbox/mod.rs::probe | ?
-sandbox/mod.rs::probe_async | ?
-sandbox/mod.rs::routes | ?
+sandbox/actions.rs::COUNT_IMAGE_REMOVE | old: panel.rs `count_word` names the `sandbox.images` kind of each click
+sandbox/actions.rs::COUNT_REMOVE | old: panel.rs `count_word` names the `sandbox.images` kind of each click
+sandbox/actions.rs::COUNT_START | old: panel.rs `count_word` names the `sandbox.images` kind of each click
+sandbox/actions.rs::count | old: panel.rs `builtin` counts each click with `usage_events::sandbox_images` itself
+sandbox/agent_actions.rs::ACTION_TOOLS | test: only the tests of tools.rs, agent_actions.rs and mcp/catalog.rs read the list; `tools::action_tools` is the table the app serves
+sandbox/agent_actions.rs::schemas | test: mcp/catalog.rs `the_contract_matches_the_tools_own_schemas` and projects_skill_tests.rs check the contract against it; agents get the contract's schemas
+sandbox/agent_reads.rs::READ_ONLY_TOOLS | test: only the tests of tools.rs, agent_actions.rs and mcp/catalog.rs read the list; `tools::read_tools` is the table the app serves
+sandbox/agent_reads.rs::schemas | test: mcp/catalog.rs `the_contract_matches_the_tools_own_schemas` and projects_skill_tests.rs check the contract against it; agents get the contract's schemas
+sandbox/backup.rs::Cutover | old: `volumes::Volumes::cut_over` switches a volume to its restored copy and keeps the rollback volume (panel.rs `cutover_answer`); only project_lifecycle.rs, itself unreached, makes one
+sandbox/backup.rs::VerifiedSnapshot | test: only backup.rs's tests make it; the tab's backup always asks for the writers to be stopped (panel.rs `backup_answer`, `Consistency::WritersStopped`)
+sandbox/backup.rs::cut_over | old: `volumes::Volumes::cut_over` (panel.rs `cutover_answer`, `sandbox_volume_cutover`); only project_lifecycle.rs, itself unreached, calls it
+sandbox/backup.rs::free_bytes | old: a Preflight field only `Preflight::summary` read; panel.rs `backup_answer` answers the blockers' own words
+sandbox/backup.rs::from | old: a `Restored` field nobody reads; panel.rs `restore_answer` answers the copy's name and entry count
+sandbox/backup.rs::guard_engine_removal | lost: removing or rebuilding Ducky's Linux VM no longer waits until every volume with data was backed up or dropped (already the step "Sandbox settings take effect"); only project_lifecycle.rs `engine_removal`, itself unreached, calls it
+sandbox/backup.rs::needed_bytes | old: a Preflight field only `Preflight::summary` read; panel.rs `backup_answer` answers the blockers' own words
+sandbox/backup.rs::summary | old: `Preflight::summary` (`Backup::summary` is the one in use); panel.rs `backup_answer` answers the blockers' own words
+sandbox/backup.rs::undo | old: switching back is a cutover to the rollback volume (`volumes::Volumes::cut_over`, panel.rs `cutover_answer`); only project_lifecycle.rs, itself unreached, calls it
+sandbox/backup.rs::writers | old: a Preflight field only `Preflight::summary` read; the writers stay in the blocker's words (`preflight`)
+sandbox/builds.rs::TOOL | old: the tool's name lives in mcp/catalog.rs and the `tools.rs` table
+sandbox/builds.rs::referenced_images | old: cleanup.rs was its only user, and engine things are cleared by mod.rs `clear_containers` (stacks and pods only, built images and their rollback tags stay)
+sandbox/check.rs::run | old: the panel's `start_in` and the CLI's `command_in` call `run_in` with the sandboxes folder themselves
+sandbox/cleanup.rs::FILE | old: mod.rs `clear` (`clear_containers`: `vm::stacks::clear_live`, `vm::kube_play::clear`) clears a chat's engine things now, and the Recovery view (`vm::orphans`, `vm::recover`) handles what an earlier run left in the VM
+sandbox/cleanup.rs::Holds | lost: goes with `auto_prunable`, its only reader (already the step "Sandbox settings take effect")
+sandbox/cleanup.rs::Outcome | old: mod.rs `clear` answers `removed`, `containers_failed` and `could_not_remove` itself
+sandbox/cleanup.rs::Pending | old: the pending removal list for a sleeping VM; mod.rs `clear` and the Recovery view (`vm::orphans`) replace it
+sandbox/cleanup.rs::VERSION | old: the pending removal list's format; mod.rs `clear` and the Recovery view replace it
+sandbox/cleanup.rs::auto_prunable | lost: automatic pruning of a chat's engine things never runs, so nothing frees them without a clear (already the step "Sandbox settings take effect")
+sandbox/cleanup.rs::clear | old: mod.rs `clear` / `clear_containers` (`vm::stacks::clear_live`, `vm::kube_play::clear`, `teardown::chat`)
+sandbox/cleanup.rs::disposable | old: mod.rs `clear` keeps named data by `vm::stacks::clear_live`'s own rule
+sandbox/cleanup.rs::from_json | old: the pending removal list; mod.rs `clear` and the Recovery view replace it
+sandbox/cleanup.rs::load | old: the pending removal list; mod.rs `clear` and the Recovery view replace it
+sandbox/cleanup.rs::locked | old: the pending removal list; mod.rs `clear` and the Recovery view replace it
+sandbox/cleanup.rs::now | old: the pending removal list; mod.rs `clear` and the Recovery view replace it
+sandbox/cleanup.rs::order | old: `vm::stacks::clear` takes a stack down in compose's own order
+sandbox/cleanup.rs::pending_for | old: the pending removal list; the Recovery view (`sandbox_recovery`) shows what an earlier run left running
+sandbox/cleanup.rs::pending_path | old: the pending removal list; mod.rs `clear` and the Recovery view replace it
+sandbox/cleanup.rs::resume | old: the Recovery view (`vm::orphans`, `vm::recover`) finds and stops what an earlier run left in the VM, on the person's click
+sandbox/cleanup.rs::save | old: the pending removal list; mod.rs `clear` and the Recovery view replace it
+sandbox/cleanup.rs::to_json | old: the pending removal list; mod.rs `clear` and the Recovery view replace it
+sandbox/compose_preview.rs::hash | test: `ServicePlan::hash` (skipped in the answer) is read only by compose_preview.rs's tests; `Running::hash` decides unchanged or replace
+sandbox/compose_preview.rs::image_id | test: `ServicePlan::image_id` (skipped in the answer) is read only by compose_preview.rs's and panel.rs's tests
+sandbox/compose_preview.rs::result | old: panel.rs `page_preview` builds the tab's preview shape
+sandbox/containers.rs::in_memory | test: `Saved::in_memory`, only containers.rs's tests make one
+sandbox/containers.rs::mounts | later: only `preview` reads it, kept with it for replacing a saved container's definition
+sandbox/containers.rs::preview | later: the before and after to show when a saved container's definition is replaced; the only replace today is a memory cap change (resource_control.rs), where image and mounts stay
+sandbox/containers.rs::run | old: `sandbox_run` with an image calls `run_named` with its own container name, so `sandbox_stop` can stop it
+sandbox/containers.rs::status | old: start, stop, restart and create answer the status themselves (`saved_reply`)
+sandbox/dispatch.rs::family | test: only dispatch.rs's tests ask a route's family
+sandbox/events.rs::Disk | lost: the Diagnose answer (`Store::diagnose`, `sandbox_events`) never names a full disk, a busy port, an image it can't pull or a stopped VM, and never gives their fixes: nothing records those reasons (tools.rs `noted`, operations.rs, watchdog.rs record no `reason`)
+sandbox/events.rs::EngineUnavailable | lost: same as `Disk`: Diagnose never says the VM was stopped
+sandbox/events.rs::Exit | lost: a service that exits or runs out of memory leaves no event, so the timeline shows no exit and Diagnose can't say "out of memory" (it needs an exit with `oom_confirmed`); nothing appends a `Kind::Exit`
+sandbox/events.rs::ImageAccess | lost: same as `Disk`: Diagnose never says the image could not be pulled
+sandbox/events.rs::PortInUse | lost: same as `Disk`: Diagnose never says the port is taken
+sandbox/fetch.rs::MAX_BYTES | old: mod.rs `fetch_into` clamps `max_mb` to 800 itself
+sandbox/http.rs::open_ports | lost: with `launchers::with_open_ports`, its only caller
+sandbox/http.rs::reach_url | lost: `sandbox_mcp` with a url posts straight to that port (mcp.rs `call`), not through the relay: a walled server's MCP url fails with a bare connect error instead of reaching it or saying how to allow it
+sandbox/http.rs::with_open_ports | lost: with `launchers::with_open_ports`, its only caller
+sandbox/inspect.rs::PREVIEW_BYTES | lost: with `read_file`, its only reader
+sandbox/inspect.rs::PROC_PAGE | old: panel.rs `processes_answer` (`sandbox_processes`) pages the processes from `podman top`
+sandbox/inspect.rs::PROC_SCAN | old: panel.rs `processes_answer` (`sandbox_processes`) pages the processes from `podman top`
+sandbox/inspect.rs::RawProcess | old: panel.rs `processes_answer` (`sandbox_processes`) reads `podman top` itself
+sandbox/inspect.rs::preview_text | lost: with `read_file`, its only caller
+sandbox/inspect.rs::process_name | old: panel.rs `processes_answer` (`sandbox_processes`) names the processes
+sandbox/inspect.rs::processes | old: panel.rs `processes_answer` (`sandbox_processes`)
+sandbox/inspect.rs::read_file | lost: clicking a file in the Inspect pane shows "not a folder" instead of its text: SandboxView.tsx `readFile` calls `sandbox_files`, which is `inspect::list_dir`; panel.rs `inspect_answer` serves no file read
+sandbox/inventory.rs::BACKOFF_FIRST_MS | old: no engine event stream; the tab's reads `touch` (rows.rs, overview.rs) and the loop lists every `INTERVAL_MS` while it is read
+sandbox/inventory.rs::BACKOFF_MAX_MS | old: no engine event stream; the tab's reads `touch` and the loop lists every `INTERVAL_MS`
+sandbox/inventory.rs::Viewer | old: the tab's reads `touch` (`VIEW_MS`) instead of holding a viewer
+sandbox/inventory.rs::VmProbe | old: `shared_in` lists through `PodmanProbe`
+sandbox/inventory.rs::epoch | test: `Snapshot::epoch` is read only by inventory.rs's tests; `refresh` checks the epoch inside
+sandbox/inventory.rs::event | old: no engine event stream; the tab keeps updating by itself through `touch` and the loop's 5 s listing
+sandbox/inventory.rs::events_lost | old: no engine event stream; the tab keeps updating by itself through `touch` and the loop's 5 s listing
+sandbox/inventory.rs::looping | test: only inventory.rs's tests ask whether the loop runs
+sandbox/inventory.rs::loops_started | test: only inventory.rs's tests count the loops
+sandbox/inventory.rs::reconnects | old: the event stream's reconnect counter; no stream connects
+sandbox/inventory.rs::set_pace | test: only the tests change the loop's pace
+sandbox/inventory.rs::subscribed | old: no engine event stream to subscribe to
+sandbox/inventory.rs::watch | old: the tab's reads `touch` instead (rows.rs, overview.rs); `watch` only in tests
+sandbox/inventory.rs::watched | test: `Inventory::watched`, only inventory.rs's tests ask it (the module's `watched()` is in use)
+sandbox/launchers.rs::ALL | old: each entry point checks the walls through the hook `walls::connect` plugs into it (programs, mcp_session, relay, terminals)
+sandbox/launchers.rs::Launcher | old: each entry point checks the walls through the hook `walls::connect` plugs into it (programs, mcp_session, relay, terminals)
+sandbox/launchers.rs::Route | old: each entry point picks its own route from `walls::level::level_for` (e.g. mcp.rs, programs.rs)
+sandbox/launchers.rs::as_str | old: goes with `Launcher`; each entry point answers its own refusal
+sandbox/launchers.rs::check | old: each entry point checks the walls through its own hook
+sandbox/launchers.rs::connect | old: the start calls `walls::connect` directly (mod.rs)
+sandbox/launchers.rs::ports_of | lost: with `with_open_ports`, its only caller
+sandbox/launchers.rs::refused | old: each entry point answers its own walls refusal (e.g. mod.rs `refused_without_walls`)
+sandbox/launchers.rs::route | old: each entry point picks its own route from `walls::level::level_for`
+sandbox/launchers.rs::route_of | old: each entry point picks its own route from `walls::level::level_for`
+sandbox/launchers.rs::this_route | old: each entry point picks its own route from `walls::level::level_for`
+sandbox/launchers.rs::with_open_ports | lost: `sandbox_launch`, `sandbox_look` and the Apps rows don't answer `open_ports` although their tool descriptions promise it (mcp/catalog.rs), so where the relay gives another port (Linux walls) nothing says which port opens the app from outside the sandbox
+sandbox/local_servers.rs::any_allowed | old: the local-secret guard is on from every start (api/router.rs `secret_if_required`), so nothing asks whether any sandbox allowed local servers
+sandbox/local_servers.rs::set_first_allow_hook | old: the local-secret guard is on from every start (api/router.rs `secret_if_required`), so the first Allow has nothing to switch on
+sandbox/logs.rs::sandbox_logs | old: the Logs pane uses `logs::panel_logs` (`sandbox_logs(row_id, cursor, limit)`); agents read output with `sandbox_output` and `sandbox_events`, and `sandbox_logs_raw` is on the list of names an agent tool never has
+sandbox/mod.rs::native_walls | old: walls.rs reads the person's Allow for both the Windows rules and the relay (`allow_rules`, `relay_walls`)
+sandbox/mod.rs::native_walls_for | old: only `native_walls` and its test call it
+sandbox/mod.rs::probe | test: the parity test routes
+sandbox/mod.rs::probe_async | test: the parity test routes
+sandbox/mod.rs::routes | test: the parity test routes
