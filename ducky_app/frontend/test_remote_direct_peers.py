@@ -9,8 +9,10 @@ same on Windows, Linux and macOS (aiortc ships manylinux, macosx and win_amd64 w
 from __future__ import annotations
 
 import asyncio
+import gc
 import sys
 import types
+import warnings
 
 import pytest
 
@@ -35,6 +37,14 @@ async def _close(pc) -> None:
         await asyncio.wait_for(pc.close(), 5)
     except asyncio.TimeoutError:
         pass
+
+
+def _drop_leftovers() -> None:
+    """Free here what a close that gave up left open: collected later, Python's "unclosed
+    socket" warning fails whichever test runs next."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ResourceWarning)
+        gc.collect()
 
 
 def _plain(desc) -> dict:
@@ -85,7 +95,10 @@ def test_viewer_and_page_connect_over_loopback_signaling(monkeypatch) -> None:
             await _close(viewer)
             await _close(page)
 
-    assert asyncio.run(run()) == '{"id":1,"method":"pong"}'
+    try:
+        assert asyncio.run(run()) == '{"id":1,"method":"pong"}'
+    finally:
+        _drop_leftovers()
 
 
 @pytest.mark.parametrize("platform, frameless", [("linux", False), ("darwin", False), ("win32", True)])
