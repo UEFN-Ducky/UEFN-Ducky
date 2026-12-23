@@ -32,11 +32,16 @@ pub const PLAN_CRUD_TOOLS: [&str; 16] = [
 const TICK_SKIP: [&str; 6] = ["ducky_call_tool", "ducky_get_tools", "ducky_find_tools", "ducky_get_status", "ducky_ask_user", "ducky_permission_prompt"];
 
 /// `_PLAN_TICK_SKIP`: a tool whose result never carries the tick reminder.
-/// ponytail: `plan_safe.is_plan_safe_tool` (the read-only tool list) is the toolsets'; the
-/// turn that calls this adds that check when it moves.
 pub fn skips_tick(tool: &str) -> bool {
     let tool = tool.trim();
     tool.is_empty() || PLAN_CRUD_TOOLS.contains(&tool) || TICK_SKIP.contains(&tool)
+}
+
+/// `format_plan_tick_nudge_for_tool`'s test: only a call that may have changed something
+/// has work to tick, so a read or a plan tool never carries the reminder.
+pub fn carries_tick(tool: &str) -> bool {
+    let none = std::collections::BTreeSet::new();
+    !skips_tick(tool) && !crate::agent::turn::toolsets::is_plan_safe_tool(tool.trim(), &none, &none)
 }
 
 fn one_line(node: &Value) -> String {
@@ -231,6 +236,14 @@ mod tests {
         assert_eq!(attach_next_tick(json!({}), &paused, "", &[]), json!({"next_tick": null, "tick_now": PAUSED_TICK_NOW}));
         assert_eq!(tick_nudge(&paused), "");
         assert!(skips_tick("ducky_plan_update_node") && skips_tick(" ") && !skips_tick("workspace_read_file"));
+    }
+
+    #[test]
+    fn only_a_changing_tool_carries_the_tick_reminder() {
+        assert!(carries_tick("workspace_write_file"));
+        assert!(!carries_tick("workspace_read_file"), "a read");
+        assert!(!carries_tick("ducky_plan_update_node") && !carries_tick("ducky_get_plan"), "a plan tool");
+        assert!(!carries_tick("ducky_ask_user") && !carries_tick(""));
     }
 
     #[test]

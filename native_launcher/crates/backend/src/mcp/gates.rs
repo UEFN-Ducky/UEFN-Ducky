@@ -12,7 +12,9 @@
 //!    (`verify_evidence.record_result`), a plugin's or Epic's change goes into the run's
 //!    Changes (`tool_record.record_tool_result`) and the call is counted
 //!    (`usage_stats.tool_done`); a tool failing the same way a third time in a row gets the
-//!    hammer guard's STOP words on its answer (`hammer_guard`, around `tools._execute_tool`).
+//!    hammer guard's STOP words on its answer (`hammer_guard`, around `tools._execute_tool`),
+//!    and a change in a chat with a step to tick gets the plan's tick line
+//!    (`tools._with_plan_tick_nudge`).
 //!
 //! Each refusal is the words Python's exception carries: the agent reads them as the
 //! call's error text. The tools in the table are all bare names (no `ducky_call_tool`,
@@ -77,9 +79,10 @@ static MODES: LazyLock<Mutex<HashMap<(String, String), String>>> = LazyLock::new
 static NAMED: LazyLock<Mutex<Vec<String>>> = LazyLock::new(Mutex::default);
 /// (conv_id, tool) -> its last call failed (`usage_stats._last_failed`).
 static LAST_FAILED: LazyLock<Mutex<HashMap<(String, String), bool>>> = LazyLock::new(Mutex::default);
-/// conv_id -> the hammer guard's words, waiting for the answer [`with_steer`] hands back next:
-/// the steps after a call see its name, the answer's last step only the chat.
-static STOP_NOTES: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Mutex::default);
+/// conv_id -> words for the answer [`with_steer`] hands back next (the hammer guard's STOP,
+/// the plan's tick line): the steps after a call see its name, the answer's last step only
+/// the chat.
+static NOTES: LazyLock<Mutex<HashMap<String, Vec<String>>>> = LazyLock::new(Mutex::default);
 
 fn field(identity: &Value, key: &str) -> String {
     identity[key].as_str().unwrap_or_default().trim().to_string()
@@ -383,6 +386,7 @@ async fn finish(api: &Api, name: &str, arguments: &Value, identity: &Value, resu
     let scope = (field(identity, "conv_id"), field(identity, "run_id"));
     let props = tool_call_props(name, &scope.0, result, seconds, timed_out);
     note_streak(&scope.0, name, result, props["ok"] == true);
+    note_tick(api, identity, &scope.0, name, props["ok"] == true).await;
     if let Some(program) = Some(scope.1).filter(|run| !run.is_empty() && !timed_out).and_then(|_| changes_as(name)) {
         // Beside the answer: the journal never holds up a tool's reply.
         let (who, name, args, said, ok) = (identity.clone(), name.to_string(), arguments.clone(), first_text(result), props["ok"] == true);
@@ -417,15 +421,46 @@ fn note_streak(conv_id: &str, name: &str, result: &Value, ok: bool) {
     if !lanes::should_stop(times) {
         return;
     }
-    let words = lanes::stop_words(name, times, schema_of(name).as_ref());
-    let mut notes = STOP_NOTES.lock().unwrap_or_else(|e| e.into_inner());
-    if notes.len() >= NAMED_MAX {
-        notes.clear();
-    }
-    notes.insert(conv_id.to_string(), words);
+    leave_note(conv_id, lanes::stop_words(name, times, schema_of(name).as_ref()));
 }
 
+/// The plan's tick line on a changing tool's answer, as the old app added it: without it only
+/// a plan tool's own reply said so, and finished steps stayed unticked while the work went
+/// on. One plan read, after the tool answered, and only for a call that changed something.
+async fn note_tick(api: &Api, identity: &Value, conv_id: &str, name: &str, ok: bool) {
+    use crate::agent::plans::ticks;
+    if !ok || conv_id.is_empty() || !ticks::carries_tick(name) {
+        return;
+    }
+    // Ask mode changes nothing, so there is nothing to tick.
+    if !calling_mode(api, identity).await.is_ok_and(|mode| mode != "ask") {
+        return;
+    }
+    let Ok(Some(plan)) = crate::agent::plans::store::stored_plan(api, conv_id).await else { return };
+    if plan["status"] == "archived" {
+        return;
+    }
+    let line = ticks::tick_nudge(&plan);
+    if !line.is_empty() {
+        leave_note(conv_id, line);
+    }
+}
+
+fn leave_note(conv_id: &str, note: String) {
+    let mut notes = NOTES.lock().unwrap_or_else(|e| e.into_inner());
+    if notes.len() >= NAMED_MAX && !notes.contains_key(conv_id) {
+        notes.clear();
+    }
+    notes.entry(conv_id.to_string()).or_default().push(note);
+}
+
+/// A block of its own, so an answer that is JSON stays readable as JSON; words the answer
+/// already says are not said twice.
 fn add_text(result: &mut Value, text: String) {
+    let blocks = result["content"].as_array().into_iter().flatten();
+    if blocks.filter_map(|b| b["text"].as_str()).any(|said| said.contains(text.as_str())) {
+        return;
+    }
     let block = json!({"type": "text", "text": text});
     match result["content"].as_array_mut() {
         Some(content) => content.push(block),
@@ -478,14 +513,16 @@ const STEER_NOTE: &str = "[The person just sent this while you were working. It 
 /// The person's messages sent into this chat's running turn, added to this tool's result
 /// (`server.ProtectedFastMCP` does it for Python's tools; the Rust ones never did, so a
 /// queued message waited for the turn's end). Each shows as their bubble once attached.
-/// The hammer guard's STOP words for this chat come first, on this one answer.
+/// The words left for this chat after the call (STOP, the tick line) come first, on this one
+/// answer.
 pub fn with_steer(api: &Api, identity: &Value, mut result: Value) -> Value {
     use crate::panel_chats::steer::STEER;
     let conv_id = field(identity, "conv_id");
     if conv_id.is_empty() {
         return result;
     }
-    if let Some(words) = STOP_NOTES.lock().unwrap_or_else(|e| e.into_inner()).remove(&conv_id) {
+    let left = NOTES.lock().unwrap_or_else(|e| e.into_inner()).remove(&conv_id).unwrap_or_default();
+    for words in left {
         add_text(&mut result, words);
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
@@ -804,6 +841,35 @@ mod tests {
             let answer = answer_of(&api, &epic, "unreal__call_tool", json!({"tool_name": "AddToSceneFromClass"}), "unreal call_tool failed: boom", true).await;
             assert_eq!(answer.len(), 1, "Epic's answer says it once, in its own words");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn plan_for(api: &Api, conv: &str, step: &str) {
+        let plan = json!({"id": "p1", "chat_id": conv, "title": "T", "status": "open", "nodes": [
+            {"id": "s1", "content": "Do it", "status": step, "children": []}]});
+        let store = api.repos.store().await.unwrap();
+        crate::store::plans::plan_put(store, crate::store::plans::ONE_LIST_PROJECT.into(), conv.to_string(), "project".into(), plan).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_change_in_a_chat_with_an_open_step_carries_the_tick_line_and_reads_plan_tools_and_planless_chats_do_not() {
+        let (api, dir) = question_api();
+        let conv = format!("tick-{}", crate::api::uuid4());
+        plan_for(&api, &conv, "in_progress").await;
+        let wrote = answer_of(&api, &conv, "workspace_write_file", json!({"path": "a.txt"}), "{\"ok\": true, \"path\": \"a.txt\"}", false).await;
+        assert_eq!(wrote.len(), 2, "{wrote:?}");
+        assert!(serde_json::from_str::<Value>(&wrote[0]).is_ok(), "the JSON answer stays JSON: {}", wrote[0]);
+        assert!(wrote[1].starts_with("[PLAN TICK] CHECK OFF NOW: 1 `s1` [in_progress] — Do it."), "{}", wrote[1]);
+        let again = answer_of(&api, &conv, "workspace_write_file", json!({"path": "b.txt"}), "saved", false).await;
+        assert_eq!(again.len(), 2, "every change, as the old app did");
+        assert_eq!(answer_of(&api, &conv, "workspace_read_file", json!({"path": "a.txt"}), "text", false).await.len(), 1, "a read");
+        assert_eq!(answer_of(&api, &conv, "ducky_plan_update_node", json!({"node_id": "s1"}), "{\"ok\": true}", false).await.len(), 1, "a plan tool");
+        assert_eq!(answer_of(&api, &conv, "workspace_write_file", json!({}), "ERROR: no path", true).await.len(), 1, "a change that failed");
+        let planless = format!("tick-none-{}", crate::api::uuid4());
+        assert_eq!(answer_of(&api, &planless, "workspace_write_file", json!({}), "saved", false).await.len(), 1, "a chat without a plan");
+        let done = format!("tick-done-{}", crate::api::uuid4());
+        plan_for(&api, &done, "completed").await;
+        assert_eq!(answer_of(&api, &done, "workspace_write_file", json!({}), "saved", false).await.len(), 1, "nothing left to tick");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
