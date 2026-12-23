@@ -41,7 +41,6 @@ plugins/model_gate.rs::same_model | host: plugin_host/model_gate.py, called by m
 plugins/model_gate.rs::set_allowed_models | host: plugin_host/model_gate.py set_allowed_models, called by plugin_host/panel_methods.py (set_uefn_plugin_allowed_models, forwarded by plugins/panel_methods.rs)
 plugins/panel_methods.rs::TABLE | test: read only by plugins/mod.rs routes and this file's tests; the app uses methods()
 plugins/panel_presence.rs::erase_plugin_local | host: plugin_host/panel_presence.py erase_plugin_local, called by uefn_plugins/store.py _uninstall_uefn_plugin when a removal erases data
-plugins/panel_presence.rs::forget_all | lost: open plugin panels are no longer forgotten at start, so after a restart or crash a plugin still reads as open and on screen (panel_state, agents' panel notes) until its tab is shown and closed again; the old app called plugin_host/panel_presence.py forget_all from frontend/ui_web/webview_app.py make_background_work _startup_env, and nothing in Rust or the host calls it now
 plugins/panel_presence.rs::local_name | host: plugin_host/panel_presence.py folder name rule, used by plugin_local_dir and erase_plugin_local
 plugins/panel_presence.rs::panel_state | host: plugin_host/panel_presence.py panel_state, called by plugin_host/api.py panel_state and panel_note_once
 plugins/panel_presence.rs::plugin_local_dir | host: plugin_host/panel_presence.py plugin_local_dir, called by plugin_host/api.py local_dir

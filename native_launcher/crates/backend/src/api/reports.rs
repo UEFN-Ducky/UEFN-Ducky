@@ -193,12 +193,19 @@ pub async fn crash_report_delete(_api: Arc<Api>, args: Fields) -> Result<Value, 
 /// `error_log.record_error`: one scrubbed line in Settings → Errors, unless it repeats the
 /// last one, and its three words in the usage counts. Never fails its caller.
 pub async fn record_error(api: &Api, source: &str, message: &str) {
+    list_error(api, source, message, true).await;
+}
+
+/// [`record_error`]; `count` false: only the line, for what is counted as something else.
+pub async fn list_error(api: &Api, source: &str, message: &str, count: bool) {
     let message = scrub(strip(message));
     if message.is_empty() {
         return;
     }
-    let words = json!({"code": code_of(source), "where": where_of(source), "kind": kind_of(&message), "version": app_version(), "at": ""});
-    track(api, "error.code", words.as_object().expect("an object")).await;
+    if count {
+        let words = json!({"code": code_of(source), "where": where_of(source), "kind": kind_of(&message), "version": app_version(), "at": ""});
+        track(api, "error.code", words.as_object().expect("an object")).await;
+    }
     let Ok(store) = api.repos.store().await else {
         return;
     };

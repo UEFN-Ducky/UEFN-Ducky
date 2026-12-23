@@ -43,9 +43,6 @@ agent/plans/review.rs::NEAR_CAP | later the size-cap advice, off on purpose (see
 agent/plans/review.rs::SizeCaps | later the size-cap advice, off on purpose (see CAPS)
 agent/plans/review.rs::near_size_cap | later the size-cap advice, off on purpose (see CAPS)
 agent/plans/rules.rs::plan_structure_locked | test only tests read it, in the old app too (plan_edit_rules.py: a flag, never a refusal)
-agent/plans/ticks.rs::PLAN_CRUD_TOOLS | lost agents no longer get the "[PLAN TICK] check off now" reminder on the results of their changing tool calls, only on plan tool replies, so finished steps stay unticked; the old app added it to every tool result (backend/agent/tools.py _with_plan_tick_nudge, plans.py format_plan_tick_nudge_for_tool)
-agent/plans/ticks.rs::TICK_SKIP | lost the tick reminder on tool results (see PLAN_CRUD_TOOLS)
-agent/plans/ticks.rs::skips_tick | lost the tick reminder on tool results (see PLAN_CRUD_TOOLS)
 agent/providers/accounts.rs | host backend/agent/accounts.py on the same accounts.json and secrets rows: make_provider's build() passes base_url_for_key to the gateway, and _UsageTrackingProvider._switch_account runs mark_exhausted then pick_account, which skips an exhausted key (plugin_host/sidecar.py _gateway_stream)
 agent/providers/cache.rs::LIVE_CONTEXT_PREFIX | old agent/turn/run.rs LIVE_CONTEXT_PREFIX starts the live tail
 agent/providers/cache.rs::LOOKBACK_BLOCKS | host providers/cache_utils.py anthropic_messages_with_cache: the gateway plugins mark the cache with the payload sidecar.py _gateway_stream hands them

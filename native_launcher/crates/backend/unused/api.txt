@@ -22,7 +22,6 @@ api/account_vault.rs::OsSeal | os: Linux (and macOS builds), the sealer default_
 api/account_vault.rs::hello_available | test: only Python's test_browser_vault.py / test_browser_vault_linux.py ever asked it; no screen did
 api/account_vault.rs::keep_logins | old: the page passes the Browser's keepLogins pref to browser_pane_open, and native_launcher/app/src/browser_pane.rs pick_profile decides from it
 api/account_vault.rs::keeps_logins | old: as keep_logins, the page reads the pref itself (plugin-ui/bridge.ts:839)
-api/app_info_drop.rs | lost: files dropped onto Ducky's window go nowhere (no import into the project, no attach to the chat, no open); the old window installed the drop handler in frontend/ui_web/webview_app.py:818 (file_drop_import.py _on_drop)
 api/app_info_panel.rs::create_panel_archive | test: only tests/ensure_panel.rs builds a zip with it; a release's panel-dist.zip is made by the Python build (build/build_exes.py:775, panel_assets.create_panel_archive)
 api/app_info_translation.rs | host: translating the app's words runs in the plugin host (plugin_host/llm.py:105 translate_batch_work -> backend/tools/integrations/translation_service.py run_translate_ui_batch)
 api/health.rs::by_pid | test: only check (the parity route /__rs/health/<what>) reaches it
@@ -47,9 +46,6 @@ api/router.rs::window_methods | old: lib.rs hello_line builds the window-only li
 api/update.rs::probe | test: the parity tests' way in
 api/update_stage.rs::feed_update | old: api/update.rs has its own feed_update, used at :387 and :566
 api/usage.rs::probe | test: the parity tests' way in
-api/usage_events.rs::GPU_TOPS | lost: as gpu_full
-api/usage_events.rs::gpu_full | lost: the site never gets pc.gpu_full, and nothing watches graphics memory any more (no "graphics memory almost full" notice; api/health/findings.rs names none); the old app sent it from frontend/low_memory.py:368 in its watcher
-api/usage_events.rs::gpu_props | lost: as gpu_full
 api/usage_events.rs::probe | test: the parity tests' way in
 app_services/agent_crash_log.rs::read_crashes | test: only tests read the log back (agent/turn/chat.rs a_crash_is_logged_with_its_timing); the old app showed it nowhere either (only backend/store/test_phase4.py read it); crashes are still recorded (agent/turn/chat.rs:484)
 app_services/mod.rs::probe | test: the parity tests' way in

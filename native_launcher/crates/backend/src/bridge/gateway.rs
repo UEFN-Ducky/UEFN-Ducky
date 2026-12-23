@@ -134,15 +134,6 @@ pub async fn take_lease(chat: &str, op: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Give the lease back early.
-pub async fn release_lease(chat: &str) {
-    let _one = LEASE_LOCK.lock().await;
-    let _os = os_lock().await;
-    if read_lease().await["chat_id"] == chat {
-        write_lease(&json!({})).await;
-    }
-}
-
 /// Renews a chat's lease every [`RENEW_EVERY`] until dropped (the call it covers ended).
 pub struct Renewal(Option<tokio::task::JoinHandle<()>>);
 

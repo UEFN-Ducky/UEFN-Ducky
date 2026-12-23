@@ -38,8 +38,6 @@ store/account_rows.rs::PARKED | host: backend/uefn_plugins/scopes.py _claim_lega
 store/account_rows.rs::UNCLAIMED_ROWS | host: backend/uefn_plugins/scopes.py _claim_legacy (account_rows.claim)
 store/account_rows.rs::claim | host: backend/uefn_plugins/scopes.py _claim_legacy calls account_rows.claim; nothing in Rust claims them
 store/automations.rs::archive | test: saves keep versions through archive_in (workflows/store.rs)
-store/automations.rs::copy_versions | lost: a Local copy that shares its id with a space's workflow is never split, so Delete or a move on it is refused with "restart and try again" and a restart never fixes it; old app: backend/automations/owned.py _split_forks (owned.py:64, before each list)
-store/automations.rs::copy_versions_in | lost: the split copy's saved versions came along here; see copy_versions
 store/automations.rs::put | test: legacy rows are only read and claimed now (workflows/store.rs claim_legacy); only tests write them
 store/chat_messages.rs::display_messages | old: the old window's chats/display.py; the Rust window pages rows through api/chats/messages.rs
 store/chats.rs::conv_count | old: api/maintenance.rs finds the projects with chats in one query (SELECT DISTINCT project_id)
@@ -74,8 +72,6 @@ store/http.rs::tokens | test: parity tests' route only
 store/ledger.rs::STARTED | old: files/journal.rs close_orphan_runs closes runs nobody finishes (panel_misc/changesets.rs list_changesets)
 store/ledger.rs::blob_exists | test: only the Python store tests and parity tests ask it
 store/ledger.rs::close_stale_runs | old: files/journal.rs close_orphan_runs, when the Changes list opens (panel_misc/changesets.rs); the chat is healed too
-store/ledger.rs::latest_entry_for_path | lost: the Changes list no longer shows the person's own edits (VS Code, Explorer, UEFN) as "You" rows; its only caller files/watch.rs (recent_after_hash) is never started, nothing calls files::watch::spawn; old app: frontend/ui_web/webview_app.py:569 start_human_watch
-store/ledger.rs::watch_get | lost: the watcher's index of the person's own edits; read only by files/watch.rs, which nothing starts (see latest_entry_for_path)
 store/memory.rs::has_rows | test: the Python importers asked it; only parity tests now
 store/misc.rs::capture_names | old: files/media.rs prune_captures keeps the newest tool pictures by file (api/maintenance.rs tidy_at_start and on save)
 store/misc.rs::capture_prune | old: files/media.rs prune_captures (api/maintenance.rs tidy_at_start and on save)

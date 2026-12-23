@@ -24,7 +24,6 @@ bridge/dynamic_tools.rs::WAIT_FOR_RELOAD | host: as RETRY_SLEEP, backend/bridge/
 bridge/dynamic_tools.rs::keep_manifest | host: backend/bridge/dynamic_tools.py keeps the manifest in the same cache_docs row that kept_manifest (mcp/plugin_gate.rs) lists from
 bridge/dynamic_tools.rs::live_manifest | host: backend/bridge/dynamic_tools.py (_fetch_live_manifest), at the agent host's warm-up; nothing asks UEFN in the background
 bridge/dynamic_tools.rs::manifest | host: backend/bridge/dynamic_tools.py; tools/list reads the kept row (mcp/plugin_gate.rs::tools_list)
-bridge/gateway.rs::release_lease | lost: a chat whose UEFN call ran past its own timeout keeps the editor for up to 60 s more, so another chat waits that long; the old app gave it back at once (backend/bridge/editor_gateway.py acall, on EditorTimeout). Freeing UEFN's memory does not need it.
 bridge/island_host.rs::set_uefn_running_for_tests | test: only the parity test routes (bridge/mod.rs::routes)
 bridge/listener.rs::kind | old: the Python exception name of an error; callers match the BridgeError variant now and nothing reads the name
 bridge/listener.rs::set_port | test: only the parity test routes (bridge, tools_uefn, tools_ext); the app's port is the PORT variable or 4200, read once in LISTENER

@@ -1568,6 +1568,9 @@ mod tests {
         assert_eq!(mine.len(), 1, "{crashes:?}");
         assert_eq!((mine[0]["error"].clone(), mine[0]["provider"].clone()), (json!("boom"), json!("fake")));
         assert!(mine[0]["first_token_s"].is_number(), "{}", mine[0]);
+        // The same failure is a line under Settings → Errors.
+        let line = crate::store::events::last_message(api.repos.store().await.unwrap(), "error".into()).await.unwrap().unwrap_or_default();
+        assert!(line.starts_with("turn crashed after") && line.ends_with(": boom"), "{line}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

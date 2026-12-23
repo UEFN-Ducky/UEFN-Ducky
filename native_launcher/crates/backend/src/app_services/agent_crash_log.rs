@@ -5,7 +5,9 @@
 use serde_json::{json, Value};
 
 use crate::api::privacy::scrub;
+use crate::api::reports::list_error;
 use crate::api::usage::app_events::agent_crash;
+use crate::api::usage_events::turn_outcome;
 use crate::api::Api;
 use crate::store::{events, importers, now};
 
@@ -30,7 +32,19 @@ pub struct Crash<'a> {
     pub first_token_s: Option<f64>,
 }
 
-/// `record_crash`: one row, its usage count, and the log kept to 14 days and 500 rows.
+/// `errors._log_agent_crash`'s line under Settings → Errors (`ducky_get_errors` reads it too).
+fn error_line(crash: &Crash<'_>) -> String {
+    let first = crash.first_token_s.map_or_else(|| "n/a".to_string(), |s| format!("{s:.1}s"));
+    format!("turn crashed after {:.1}s (first token {first}): {}", crash.elapsed_s, crash.error.trim())
+}
+
+/// A plan or rate limit is no error to count: its turn is `outcome: limit` already.
+fn counts(error: &str) -> bool {
+    turn_outcome("error", error) != "limit"
+}
+
+/// `record_crash`: one row, its usage count, its line under Settings → Errors, and the log
+/// kept to 14 days and 500 rows.
 pub async fn record_crash(api: &Api, crash: Crash<'_>) {
     let at = now();
     let error: String = scrub(crash.error.trim()).chars().take(2000).collect();
@@ -40,6 +54,7 @@ pub async fn record_crash(api: &Api, crash: Crash<'_>) {
         "thinking_chars": crash.thinking_chars, "answer_chars": crash.answer_chars,
     });
     agent_crash(api, crash.provider, crash.error, Some(crash.first_token_s.is_some())).await;
+    list_error(api, "agent", &error_line(&crash), counts(crash.error)).await;
     let Ok(store) = api.repos.store().await else { return };
     let _ = importers::ensure(store, &crate::app_data_dir(), "logs").await;
     if events::insert(store, KIND.into(), at, crash.provider.into(), error, entry).await.is_ok() {
@@ -53,4 +68,17 @@ pub async fn read_crashes(api: &Api, limit: i64) -> Vec<Value> {
     let _ = importers::ensure(store, &crate::app_data_dir(), "logs").await;
     let rows = events::newest(store, KIND.into(), limit, None).await.unwrap_or_default();
     rows.into_iter().map(|row| row["payload"].clone()).filter(crate::store::pyjson::truthy).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_turns_line_says_when_and_why_and_a_limit_is_not_counted() {
+        let crash = |first_token_s| Crash { conv_id: "c", provider: "anthropic", model: "m", error: " Error code: 400 - bad request ", thinking_chars: 0, answer_chars: 0, elapsed_s: 12.34, first_token_s };
+        assert_eq!(error_line(&crash(None)), "turn crashed after 12.3s (first token n/a): Error code: 400 - bad request");
+        assert_eq!(error_line(&crash(Some(1.26))), "turn crashed after 12.3s (first token 1.3s): Error code: 400 - bad request");
+        assert!(counts("Error code: 400 - bad request") && !counts("HTTP 429 Too Many Requests"));
+    }
 }
