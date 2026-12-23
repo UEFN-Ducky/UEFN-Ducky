@@ -906,6 +906,9 @@ impl Writer {
 
 static TAKEN: LazyLock<(Mutex<HashSet<String>>, Condvar)> = LazyLock::new(Default::default);
 
+/// How long a change waits for another change to the same path, thread lock and OS lock together.
+const LOCK_WAIT: Duration = Duration::from_secs(60);
+
 /// One path's thread lock and its sidecar's OS lock (`process_file_lock`): the sidecar
 /// is named by the path's SHA-256, as Python names it, so both backends exclude each
 /// other. Sidecars stay on disk; dropping the handle frees the OS lock.
@@ -915,12 +918,23 @@ struct Held {
 }
 
 impl Held {
-    #[allow(clippy::disallowed_methods)]
     fn take(key: String, locks_dir: &Path) -> Result<Held, WriteError> {
+        Self::take_within(key, locks_dir, LOCK_WAIT)
+    }
+
+    /// A change still holding the path after `limit` refuses this one, never a wait without end.
+    #[allow(clippy::disallowed_methods)]
+    fn take_within(key: String, locks_dir: &Path, limit: Duration) -> Result<Held, WriteError> {
+        let timed_out = |key: &str| WriteError::Refused(format!("Write refused: timed out waiting for file lock: {key}"));
+        let deadline = Instant::now() + limit;
         let (taken, freed) = &*TAKEN;
         let mut set = taken.lock().unwrap_or_else(|e| e.into_inner());
         while set.contains(&key) {
-            set = freed.wait(set).unwrap_or_else(|e| e.into_inner());
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(timed_out(&key));
+            }
+            set = freed.wait_timeout(set, left).unwrap_or_else(|e| e.into_inner()).0;
         }
         set.insert(key.clone());
         drop(set);
@@ -932,13 +946,10 @@ impl Held {
             fs::create_dir_all(locks_dir)?;
             let name: String = Sha256::digest(key.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
             let file = fs::OpenOptions::new().read(true).append(true).create(true).open(locks_dir.join(format!("{name}.lock")))?;
-            let deadline = Instant::now() + Duration::from_secs(60);
             loop {
                 match file.try_lock() {
                     Ok(()) => return Ok(file),
-                    Err(fs::TryLockError::WouldBlock) if Instant::now() >= deadline => {
-                        return Err(WriteError::Refused(format!("Write refused: timed out waiting for file lock: {key}")));
-                    }
+                    Err(fs::TryLockError::WouldBlock) if Instant::now() >= deadline => return Err(timed_out(&key)),
                     Err(fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
                     Err(fs::TryLockError::Error(err)) => return Err(WriteError::Refused(format!("Cannot acquire write lock for {key}: {err}"))),
                 }
@@ -1260,6 +1271,22 @@ mod tests {
             thread.join().unwrap();
         }
         assert_eq!(fs::read_dir(root.join("Content")).unwrap().count(), 2); // a.verse and Verse/
+    }
+
+    #[test]
+    fn a_change_waiting_on_a_held_path_gives_up_at_its_limit() {
+        let root = project("held");
+        let locks = root.with_extension("locks");
+        let key = normcase(&root.join("Content/held.verse").to_string_lossy());
+        let first = Held::take(key.clone(), &locks).unwrap();
+        let started = Instant::now();
+        let Err(err) = Held::take_within(key.clone(), &locks, Duration::from_millis(200)) else { panic!("the path is held") };
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert_eq!(err.to_string(), format!("Write refused: timed out waiting for file lock: {key}"));
+        drop(first);
+        assert!(Held::take_within(key, &locks, Duration::from_millis(200)).is_ok());
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&locks);
     }
 
     #[test]

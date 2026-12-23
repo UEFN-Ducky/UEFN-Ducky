@@ -4,7 +4,8 @@
 //! through the pipeline ([`Writer`]). Blocking: call from a blocking task.
 //!
 //! Verse entries move and go through UEFN in the pipeline ([`super::editor`]); their
-//! answers say `via` and Lore drops the pending adds left behind. On an island, UEFN
+//! answers say `via` and Lore drops the pending adds left behind, after the answer
+//! ([`editor::drop_lore_orphans`]). On an island, UEFN
 //! assets (`.uasset` / `.umap`) are deleted through the listener first.
 
 use std::collections::HashMap;
@@ -163,19 +164,21 @@ pub struct Ops<'a> {
     ctx: Option<Ctx>,
     /// Who the journal credits; empty = taken from `ctx`.
     meta: Map<String, Value>,
+    /// The Lore changelist the clean-up after a Verse move or delete drops from; None is Lore's library.
+    lore: Option<editor::Lore>,
 }
 
 impl<'a> Ops<'a> {
     /// `folder`: the open project is a plain folder, not an island.
     pub fn new(writer: &'a Writer, folder: bool, ctx: Option<Ctx>) -> Self {
         let root = if folder { real_path(&writer.root) } else { island_root(&writer.root) };
-        Ops { writer, root, folder, ctx, meta: Map::new() }
+        Ops { writer, root, folder, ctx, meta: Map::new(), lore: None }
     }
 
     /// Changes in another folder the writer reaches (another project, a chat's own sandbox),
     /// as a plain folder.
     pub fn at(writer: &'a Writer, root: &Path, ctx: Option<Ctx>) -> Self {
-        Ops { writer, root: real_path(root), folder: true, ctx, meta: Map::new() }
+        Ops { writer, root: real_path(root), folder: true, ctx, meta: Map::new(), lore: None }
     }
 
     /// Changes credited as `meta` (`identity.current_writer`).
@@ -375,10 +378,11 @@ impl<'a> Ops<'a> {
         Ok(json!({"path": self.rel_of(&target)}))
     }
 
-    /// The answer of a path op: `via` and Lore's tidy-up when it moved Verse files away from `gone`.
+    /// The answer of a path op: `via`, and Lore's tidy-up queued (it runs after the answer)
+    /// when it moved Verse files away from `gone`.
     fn moved(&self, mut out: Value, done: &WriteResult, gone: &str) -> Value {
         if !done.via.is_empty() {
-            editor::drop_lore_orphans(&self.root, &[gone.to_string()]);
+            editor::drop_lore_orphans_with(&self.root, &[gone.to_string()], self.lore.clone());
             out["via"] = json!(done.via);
         }
         out
@@ -646,7 +650,10 @@ mod tests {
 
     use crate::files::editor::tests::StandIn;
     use crate::files::editor::UEFN_OFFLINE;
-    use std::sync::Arc;
+    use crate::verse_editor::lore_host::Backend;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::time::{Duration, Instant};
 
     fn probe(root: &Path) {
         fs::create_dir_all(root.join("Content/Verse/Probe/Sub")).unwrap();
@@ -711,6 +718,61 @@ mod tests {
         let err = Ops::new(&w, false, None).rename("Content/Verse/Probe/a.verse", "c.verse").unwrap_err();
         assert!(err.starts_with("UEFN stopped partway moving a.verse: both "), "{err}");
         assert!(root.join("Content/Verse/Probe/a.verse").is_file() && root.join("Content/Verse/Probe/c.verse").is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A source control that never answers until the test lets it go.
+    struct Stuck {
+        calls: AtomicUsize,
+        gate: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl Backend for Stuck {
+        fn status(&self, _root: &str) -> Result<Value, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let _ = self.gate.lock().unwrap().recv();
+            Err("let go".into())
+        }
+
+        fn drop_paths(&self, _root: &str, paths: &[String]) -> Result<Value, String> {
+            Ok(json!({"ok": true, "dropped": paths}))
+        }
+
+        fn revert_local(&self, _root: &str) -> Result<Value, String> {
+            Ok(json!({"ok": true}))
+        }
+    }
+
+    #[test]
+    fn a_source_control_that_never_answers_holds_up_no_delete() {
+        let root = island("stuck");
+        fs::create_dir_all(root.join(".lore")).unwrap();
+        probe(&root);
+        fs::write(root.join("Content/Verse/Probe/c.verse"), "c").unwrap();
+        let (let_go, gate) = mpsc::channel::<()>();
+        let lore = Arc::new(Stuck { calls: AtomicUsize::new(0), gate: Mutex::new(gate) });
+        let w = writer(&root);
+        let ops = Ops { lore: Some(lore.clone() as editor::Lore), ..Ops::new(&w, false, None) };
+        let started = Instant::now();
+        let gone = ops.delete("Content/Verse/Probe/a.verse").unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert_eq!(gone["via"], "disk");
+        assert!(!root.join("Content/Verse/Probe/a.verse").exists());
+        assert!(root.join(TRASH_DIR_NAME).join(gone["trash_token"].as_str().unwrap()).join("a.verse").is_file());
+        while lore.calls.load(Ordering::SeqCst) == 0 {
+            assert!(started.elapsed() < Duration::from_secs(5), "the clean-up never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Two more while the first clean-up hangs: they answer too, and share the next one.
+        let more = Instant::now();
+        ops.delete("Content/Verse/Probe/Sub/b.verse").unwrap();
+        ops.delete("Content/Verse/Probe/c.verse").unwrap();
+        assert!(more.elapsed() < Duration::from_secs(2), "{:?}", more.elapsed());
+        // A Check-In waits for it.
+        assert!(!editor::wait_lore_tidy(&root, Duration::from_millis(100)));
+        drop(let_go);
+        assert!(editor::wait_lore_tidy(&root, Duration::from_secs(5)));
+        assert_eq!(lore.calls.load(Ordering::SeqCst), 2);
         let _ = fs::remove_dir_all(&root);
     }
 

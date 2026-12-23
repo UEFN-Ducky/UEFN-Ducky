@@ -12,8 +12,11 @@
 //! Blocking: [`Uefn`] waits on the runtime, so call it from a blocking thread.
 #![allow(clippy::disallowed_methods)] // all of it runs on the pipeline's blocking thread
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tokio::runtime::Handle;
@@ -21,6 +24,7 @@ use tokio::runtime::Handle;
 use super::paths::{normcase, real_path, rel_from_root};
 use crate::api::project_paths::has_uefnproject;
 use crate::bridge::listener::BridgeError;
+use crate::verse_editor::lore_host::{self, Backend};
 
 /// `epic_verse_files.VERSE_TOOLS`: the pool finds the one live toolset that has all of these.
 pub const VERSE_TOOLS: [&str; 3] = ["ListFiles", "Delete", "Move"];
@@ -52,15 +56,94 @@ pub trait Editor: Send + Sync {
 pub const INVERSE_TIMEOUT_S: f64 = 30.0;
 pub const UEFN_CLOSED: &str = "UEFN listener is offline — open UEFN before undoing editor changes";
 
+/// What reads and changes an island's Lore changelist: Lore's library, or a test's stand-in.
+pub type Lore = Arc<dyn Backend + Send + Sync>;
+
+/// The Lore clean-ups by island (its `normcase` path): the prefixes still to drop, and
+/// the islands one runs for now.
+#[derive(Default)]
+struct Tidies {
+    waiting: HashMap<String, Vec<String>>,
+    running: HashSet<String>,
+}
+
+static TIDY: LazyLock<(Mutex<Tidies>, Condvar)> = LazyLock::new(Default::default);
+
+fn tidies() -> MutexGuard<'static, Tidies> {
+    TIDY.0.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// `_drop_lore_orphans`: Lore keeps a pending add for a file that is gone, and CheckIn
 /// then fails to hash it. Housekeeping: never fails the file operation, and a project
 /// without `.lore` is left alone.
+///
+/// It runs after the answer, on its own thread: Lore's status scans and hashes the whole
+/// island, asks the server when that fails, and a library call has no time limit and
+/// can't be stopped. One clean-up per island at a time; prefixes queued while one runs
+/// are dropped together by the next. A Check-In waits for it ([`wait_lore_tidy`]).
 pub fn drop_lore_orphans(root: &Path, prefixes: &[String]) {
-    use crate::verse_editor::{lore_ffi::Ffi, lore_host};
-    let root = root.to_string_lossy();
-    if lore_host::has_lore(&root) {
-        let _ = lore_host::drop_missing_orphans(&Ffi { data_dir: crate::app_data_dir() }, &root, prefixes);
+    drop_lore_orphans_with(root, prefixes, None);
+}
+
+/// [`drop_lore_orphans`] on `lore`; None is Lore's library.
+pub fn drop_lore_orphans_with(root: &Path, prefixes: &[String], lore: Option<Lore>) {
+    let root = root.to_string_lossy().into_owned();
+    if !lore_host::has_lore(&root) {
+        return;
     }
+    let key = normcase(&root);
+    {
+        let mut state = tidies();
+        state.waiting.entry(key.clone()).or_default().extend(prefixes.iter().cloned());
+        if !state.running.insert(key.clone()) {
+            return; // the running clean-up takes these next
+        }
+    }
+    let lore = lore.unwrap_or_else(|| Arc::new(crate::verse_editor::lore_ffi::Ffi { data_dir: crate::app_data_dir() }));
+    let spawned = std::thread::Builder::new().name("lore-tidy".into()).spawn({
+        let key = key.clone();
+        move || tidy(&key, &root, lore.as_ref())
+    });
+    if spawned.is_err() {
+        let mut state = tidies();
+        state.waiting.remove(&key);
+        state.running.remove(&key);
+        TIDY.1.notify_all();
+    }
+}
+
+/// The island's clean-ups until none is queued.
+fn tidy(key: &str, root: &str, lore: &(dyn Backend + Send + Sync)) {
+    loop {
+        let prefixes = {
+            let mut state = tidies();
+            let Some(mut prefixes) = state.waiting.remove(key) else {
+                state.running.remove(key);
+                TIDY.1.notify_all();
+                return;
+            };
+            prefixes.sort();
+            prefixes.dedup();
+            prefixes
+        };
+        let run = std::panic::AssertUnwindSafe(|| lore_host::drop_missing_orphans(lore, root, &prefixes));
+        let _ = std::panic::catch_unwind(run);
+    }
+}
+
+/// Waits up to `limit` for `root`'s Lore clean-up; true when none runs or is queued.
+pub fn wait_lore_tidy(root: &Path, limit: Duration) -> bool {
+    let key = normcase(&root.to_string_lossy());
+    let deadline = Instant::now() + limit;
+    let mut state = tidies();
+    while state.running.contains(&key) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        state = TIDY.1.wait_timeout(state, left).unwrap_or_else(PoisonError::into_inner).0;
+    }
+    true
 }
 
 /// The running editor: the listener, Epic's MCP and Lore's library.

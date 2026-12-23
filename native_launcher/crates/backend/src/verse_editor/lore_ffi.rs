@@ -312,6 +312,9 @@ fn globals(root: &str, offline: u8) -> LoreGlobalArgs {
 }
 
 impl Backend for Ffi {
+    /// Scans and hashes the whole island (`scan`, `check_dirty`), then asks the server when
+    /// that fails. A library call has no time limit and can't be stopped, and every other
+    /// call waits its turn behind it: never run it on a path that answers someone.
     fn status(&self, root: &str) -> Result<Value, String> {
         let root = shown(Path::new(root));
         let args = LoreRepositoryStatusArgs { staged: 1, scan: 1, check_dirty: 1, reset: 0, sync_point: 1, revision_only: 0, count: 0, paths: LoreStringArray { ptr: std::ptr::null(), count: 0 } };
