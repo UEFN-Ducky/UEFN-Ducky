@@ -793,8 +793,10 @@ fn leak_walled_commands_return_to_baseline() {
     let Some((_one, mut fx)) = leak_fixture(case) else { return };
     let sb = fx.sandbox("leak-commands");
     let pid = backend_pid();
+    // Inside the walls on Windows there is no bash.
+    let shell = if cfg!(windows) { "powershell" } else { "bash" };
     let run = |i: usize| {
-        let reply = sb.call("sandbox_run", json!({"command": "echo hi"}), LEAK_CALL);
+        let reply = sb.call("sandbox_run", json!({"command": "echo hi", "shell": shell}), LEAK_CALL);
         assert!(reply.answer == Answer::Ok && reply.out().contains("hi"), "{case}: run {i}: {}", reply.text);
     };
     (0..LEAK_WARMUP).for_each(&run);

@@ -23,6 +23,8 @@ const LOOK: Duration = if cfg!(test) { Duration::from_millis(10) } else { Durati
 /// Looks at a builder that ended and left no image before it is taken for one a killed
 /// process left behind (2 minutes; its owner's commit takes seconds).
 const LEFT_LOOKS: u32 = 40;
+/// Times a build's `wait` is asked again after its connection to the VM dropped.
+const DROPS: u32 = 5;
 
 /// One Linux OS a sandbox box can run.
 #[derive(Debug, PartialEq, Eq)]
@@ -262,7 +264,7 @@ fn build(engine: &dyn Commands, os: &BoxOs, tag: &str) -> Result<BoxImage, Strin
     } else if id.is_empty() {
         Err("its build container is gone".to_string())
     } else {
-        run(engine, "wait", "podman", &["wait", &id], BUILD_TIMEOUT)
+        ended(engine, &id)
             .and_then(ok)
             .and_then(|ended| if ended == "0" { Ok(()) } else { Err(format!("the install ended with {ended}")) })
             .and_then(|()| run(engine, "commit", "podman", &commit, BUILD_TIMEOUT))
@@ -275,6 +277,22 @@ fn build(engine: &dyn Commands, os: &BoxOs, tag: &str) -> Result<BoxImage, Strin
 
     remove_older(engine, os, tag);
     Ok(BoxImage::Ready(tag.to_string()))
+}
+
+/// `podman wait`: how container `id` ended. Asked again when its connection to the VM dropped
+/// (`…/wait": EOF`): the install goes on without it, and asking twice changes nothing.
+#[allow(clippy::disallowed_methods)] // sync: blocking callers only, as the build's own jobs
+fn ended(engine: &dyn Commands, id: &str) -> Result<(i32, String), String> {
+    let mut drops = 0;
+    loop {
+        let (code, last) = run(engine, "wait", "podman", &["wait", id], BUILD_TIMEOUT)?;
+        let dropped = last.ends_with(": EOF") || ["connection reset", "connection refused", "broken pipe"].iter().any(|w| last.contains(w));
+        if code == 0 || !dropped || drops == DROPS {
+            return Ok((code, last));
+        }
+        drops += 1;
+        std::thread::sleep(LOOK);
+    }
 }
 
 /// How another process's build of the same image ended, for a caller that found the name taken.
@@ -388,6 +406,8 @@ mod tests {
         held: Mutex<Option<&'static str>>,
         /// The label of the builder this fake made (its id is `c0ffee`).
         own: Mutex<Option<String>>,
+        /// `wait` calls that lose their connection.
+        drops: Mutex<u32>,
     }
 
     impl Podman {
@@ -399,6 +419,7 @@ mod tests {
                 slow: Mutex::new(Duration::ZERO),
                 held: Mutex::new(None),
                 own: Mutex::new(None),
+                drops: Mutex::new(0),
             }
         }
         fn count(&self, first: &str) -> usize {
@@ -432,7 +453,14 @@ mod tests {
                     ok(0, if mine { "c0ffee\n" } else { "" }, "")
                 }
                 ("podman", ["ps", "-a", "--filter", _, "--format", _]) => ok(0, self.held.lock().unwrap().unwrap_or(""), ""),
-                ("podman", ["wait", _]) => ok(0, "0\n", ""),
+                ("podman", ["wait", id]) => {
+                    let mut drops = self.drops.lock().unwrap();
+                    if *drops > 0 {
+                        *drops -= 1;
+                        return ok(125, "", &format!("Error: wait for container: Post \"http://d/v6.2.1/libpod/containers/{id}/wait\": EOF\n"));
+                    }
+                    ok(0, "0\n", "")
+                }
                 ("podman", ["rm", "--ignore", _]) => {
                     *self.held.lock().unwrap() = None;
                     ok(0, "", "")
@@ -546,6 +574,22 @@ mod tests {
         assert_eq!(ensure_box_image(&podman), Ok(BoxImage::Ready(box_image())));
         assert_eq!(podman.count("run"), 2);
         assert_eq!(podman.count("commit"), 1);
+    }
+
+    /// Dec 23 2026, a first set-up on a GitHub runner: one dropped connection while the install ran
+    /// refused the whole VM and blamed the internet.
+    #[test]
+    fn a_dropped_connection_while_the_install_runs_is_asked_again() {
+        let _s = serial();
+        let podman = Podman::new(&[], 0);
+        *podman.drops.lock().unwrap() = 2;
+        assert_eq!(ensure_box_image(&podman), Ok(BoxImage::Ready(box_image())));
+        assert_eq!((podman.count("run"), podman.count("wait"), podman.count("commit")), (1, 3, 1), "one install, waited for again");
+        // A VM that stays away is still named, and nothing is committed.
+        let gone = Podman::new(&[], 0);
+        *gone.drops.lock().unwrap() = u32::MAX;
+        assert!(ensure_box_image(&gone).unwrap_err().ends_with("/wait\": EOF"));
+        assert_eq!((gone.count("wait"), gone.count("commit")), (1 + DROPS as usize, 0));
     }
 
     #[test]
