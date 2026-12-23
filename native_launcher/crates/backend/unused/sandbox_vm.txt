@@ -18,161 +18,146 @@
 #   later  kept on purpose (say for what)
 #   ?      nobody has looked yet; the check fails while one is left
 
-sandbox/vm.rs::FakeEngine | ?
-sandbox/vm.rs::FakeInner | ?
-sandbox/vm.rs::NO_KUBE_FILES | ?
-sandbox/vm.rs::NO_STACKS | ?
-sandbox/vm.rs::engine | ?
-sandbox/vm.rs::executions | ?
-sandbox/vm.rs::leases | ?
-sandbox/vm.rs::level_check | ?
-sandbox/vm.rs::new | ?
-sandbox/vm.rs::ready | ?
-sandbox/vm.rs::ready_with | ?
-sandbox/vm.rs::refused | ?
-sandbox/vm.rs::req_from | ?
-sandbox/vm.rs::sleeping | ?
-sandbox/vm.rs::stale | ?
-sandbox/vm.rs::starts | ?
-sandbox/vm.rs::status | ?
-sandbox/vm.rs::status_from | ?
-sandbox/vm.rs::wake | ?
-sandbox/vm/apps.rs::which | ?
-sandbox/vm/apps.rs::which_args | ?
-sandbox/vm/budget.rs::Applier | ?
-sandbox/vm/budget.rs::GUEST_RESERVE_MB | ?
-sandbox/vm/budget.rs::Held | ?
-sandbox/vm/budget.rs::Machine | ?
-sandbox/vm/budget.rs::SLICE | ?
-sandbox/vm/budget.rs::ensure | ?
-sandbox/vm/budget.rs::held_by | ?
-sandbox/vm/budget.rs::mac_fits | ?
-sandbox/vm/budget.rs::on_start | ?
-sandbox/vm/budget.rs::resize_args | ?
-sandbox/vm/budget.rs::set_property | ?
-sandbox/vm/budget.rs::state | ?
-sandbox/vm/build.rs::run_image | ?
-sandbox/vm/caps.rs::memory_flag | ?
-sandbox/vm/caps.rs::state_fields | ?
-sandbox/vm/cluster.rs::IDLE_STOP | ?
-sandbox/vm/cluster.rs::WATCHING | ?
-sandbox/vm/cluster.rs::ensure_k8s_machine | ?
-sandbox/vm/cluster.rs::idle_expired | ?
-sandbox/vm/cluster.rs::shutdown | ?
-sandbox/vm/cluster.rs::stop | ?
-sandbox/vm/cluster.rs::stop_if_idle | ?
-sandbox/vm/compose.rs::command | ?
-sandbox/vm/contracts.rs::InstallStatus | ?
-sandbox/vm/contracts.rs::Lease | ?
-sandbox/vm/contracts.rs::LeaseLost | ?
-sandbox/vm/contracts.rs::Shutdown | ?
-sandbox/vm/contracts.rs::Stale | ?
-sandbox/vm/contracts.rs::acquire_lease | ?
-sandbox/vm/contracts.rs::budget | ?
-sandbox/vm/contracts.rs::install | ?
-sandbox/vm/contracts.rs::install_status | ?
-sandbox/vm/contracts.rs::recover | ?
-sandbox/vm/contracts.rs::release_lease | ?
-sandbox/vm/engine.rs::connect_recovery_check | ?
-sandbox/vm/engine.rs::end_lease | ?
-sandbox/vm/engine.rs::has_machine | ?
-sandbox/vm/engine.rs::holding_containers | ?
-sandbox/vm/engine.rs::idle_report | ?
-sandbox/vm/engine.rs::install_podman_fix | ?
-sandbox/vm/engine.rs::lease | ?
-sandbox/vm/engine.rs::set_idle_time | ?
-sandbox/vm/engine.rs::set_set_up_hook | ?
-sandbox/vm/engine.rs::stop_now | ?
-sandbox/vm/exit.rs::kind | ?
-sandbox/vm/exit.rs::logs_with_reason | ?
-sandbox/vm/exit.rs::mark_row | ?
-sandbox/vm/exit.rs::with_reason | ?
-sandbox/vm/idle.rs::apply_setting | ?
-sandbox/vm/idle.rs::at_shutdown | ?
-sandbox/vm/idle.rs::end_lease | ?
-sandbox/vm/idle.rs::holds | ?
-sandbox/vm/idle.rs::lease | ?
-sandbox/vm/idle.rs::set_after | ?
-sandbox/vm/image.rs::RECIPE | ?
-sandbox/vm/image.rs::box_image | ?
-sandbox/vm/kube_play.rs::TOOLS | ?
-sandbox/vm/limits.rs::Terminal | ?
-sandbox/vm/limits.rs::sandbox_set_limits | ?
-sandbox/vm/linux_slice.rs::apply_budget_argv | ?
-sandbox/vm/linux_slice.rs::compose_into_slice | ?
-sandbox/vm/linux_slice.rs::delegates | ?
-sandbox/vm/linux_slice.rs::linux_slice | ?
-sandbox/vm/linux_slice.rs::podman_args | ?
-sandbox/vm/linux_slice.rs::probe | ?
-sandbox/vm/linux_slice.rs::slice_for | ?
-sandbox/vm/macos.rs::host_block_rules | ?
-sandbox/vm/mcp_session.rs::NO_WINDOWS | ?
-sandbox/vm/mcp_session.rs::as_launch | ?
-sandbox/vm/mcp_session.rs::walls_off | ?
-sandbox/vm/mounts.rs::LABEL_KEY | ?
-sandbox/vm/mounts.rs::MACHINE_GIT_ROOT | ?
-sandbox/vm/mounts.rs::in_machine | ?
-sandbox/vm/mounts.rs::label | ?
-sandbox/vm/mounts.rs::needs_new_box | ?
-sandbox/vm/mounts.rs::sh_quote | ?
-sandbox/vm/names.rs::SETUP_TIMEOUT | ?
-sandbox/vm/names.rs::qualify_images | ?
-sandbox/vm/names.rs::setup_job | ?
-sandbox/vm/networks.rs::allow_prompt | ?
-sandbox/vm/networks.rs::join_remembered | ?
-sandbox/vm/networks.rs::leave_all | ?
-sandbox/vm/networks.rs::status | ?
-sandbox/vm/networks.rs::verified | ?
-sandbox/vm/rootless.rs::CONF_OVERRIDE | ?
-sandbox/vm/rootless.rs::DELEGATE_DROPIN | ?
-sandbox/vm/rootless.rs::DELEGATE_DROPIN_PATH | ?
-sandbox/vm/rootless.rs::DUCKY_CONTAINERS_CONF | ?
-sandbox/vm/rootless.rs::HostFacts | ?
-sandbox/vm/rootless.rs::KIND_KERNEL_MODULES | ?
-sandbox/vm/rootless.rs::MIN_SYSTEMD | ?
-sandbox/vm/rootless.rs::REFUSAL | ?
-sandbox/vm/rootless.rs::cluster_ready | ?
-sandbox/vm/rootless.rs::dropin_command | ?
-sandbox/vm/rootless.rs::kind_create | ?
-sandbox/vm/rootless.rs::linux_cluster_ready | ?
-sandbox/vm/rootless.rs::linux_podman_env | ?
-sandbox/vm/rootless.rs::missing_modules | ?
-sandbox/vm/rootless.rs::module_present | ?
-sandbox/vm/rootless.rs::parse_systemd_version | ?
-sandbox/vm/rootless.rs::postinstall_script | ?
-sandbox/vm/rootless.rs::ready_then | ?
-sandbox/vm/rootless.rs::stdout | ?
-sandbox/vm/rootless.rs::user_uid | ?
-sandbox/vm/rootless.rs::write_containers_conf | ?
-sandbox/vm/size.rs::BOX_DEFAULT_MB | ?
-sandbox/vm/size.rs::GUEST_RESERVE_MB | ?
-sandbox/vm/size.rs::MACHINE_MAX_MB | ?
-sandbox/vm/size.rs::MACHINE_MIN_MB | ?
-sandbox/vm/size.rs::PC_MIN_MB | ?
-sandbox/vm/size.rs::container_cap_mb | ?
-sandbox/vm/size.rs::machine_for | ?
-sandbox/vm/size.rs::machine_memory_mb | ?
-sandbox/vm/size.rs::pc_total_mb | ?
-sandbox/vm/size.rs::real_machine_mb | ?
-sandbox/vm/stacks.rs::TOOLS | ?
-sandbox/vm/stacks.rs::schemas | ?
-sandbox/vm/uninstall.rs::Container | ?
-sandbox/vm/uninstall.rs::DiskUsage | ?
-sandbox/vm/uninstall.rs::Image | ?
-sandbox/vm/uninstall.rs::MB | ?
-sandbox/vm/uninstall.rs::disk_usage | ?
-sandbox/vm/uninstall.rs::images_mb_from_df | ?
-sandbox/vm/uninstall.rs::k8s_disk | ?
-sandbox/vm/uninstall.rs::label | ?
-sandbox/vm/uninstall.rs::machine_disk | ?
-sandbox/vm/uninstall.rs::self_care_entry | ?
-sandbox/vm/uninstall.rs::size_of | ?
-sandbox/vm/uninstall.rs::total_mb | ?
-sandbox/vm/windows.rs::engine_unreachable | ?
-sandbox/vm/windows.rs::podman_cmd | ?
-sandbox/vm/windows.rs::setup_windows | ?
-sandbox/vm/windows.rs::update_wsl | ?
-sandbox/vm/windows.rs::with_live_engine | ?
+sandbox/vm.rs::FakeEngine | test: the in-memory engine for consumers' tests (inventory.rs, mod.rs, panel.rs, storage.rs, logs.rs)
+sandbox/vm.rs::FakeInner | test: FakeEngine's state
+sandbox/vm.rs::NO_STACKS | test: the refusal stacks answered Dec 14-18 2026; only the live harness's refusal cases still name it
+sandbox/vm.rs::NO_KUBE_FILES | test: the refusal Kubernetes files answered Dec 14-18 2026; only the live harness's refusal cases still name it
+sandbox/vm.rs::engine | test: Vm::engine, only vm.rs's tests reach the engine through it
+sandbox/vm.rs::executions | test: FakeEngine's counter
+sandbox/vm.rs::leases | old: read only by the Services lease methods nobody calls; idle holds keep the machine up (VmEngine::hold, Commands::hold)
+sandbox/vm.rs::level_check | old: sandbox/mod.rs::vm_req is the walls level's VM check (connect_hooks connects it)
+sandbox/vm.rs::new | test: FakeEngine::new (Vm::new is reached through vm())
+sandbox/vm.rs::ready | test: FakeEngine::ready; the free vm::ready() is old too: jobs wake through Vm::wake_for_job, the tab's start through Vm::set_up_blocking
+sandbox/vm.rs::ready_with | old: vm::ready()'s async path; Vm::ready_blocking and Vm::wake_for_job run the same start, host block and host gate (only tests call it)
+sandbox/vm.rs::refused | test: FakeEngine::refused
+sandbox/vm.rs::req_from | old: sandbox/mod.rs::vm_req (it reads any Refused engine as no virtualization; this one only when the reason names it)
+sandbox/vm.rs::sleeping | test: FakeEngine::sleeping
+sandbox/vm.rs::stale | test: FakeEngine::stale
+sandbox/vm.rs::starts | test: FakeEngine's counter
+sandbox/vm.rs::status | old: api/health.rs reads vm::idle::health_snapshot itself; the safety flags it added still gate every job (Vm::host_gate)
+sandbox/vm.rs::status_from | old: only vm::status() and tests use it
+sandbox/vm.rs::wake | test: FakeEngine's wake helper; Vm::wake is old too: jobs wake through Commands::wake and Vm::wake_for_job
+sandbox/vm/apps.rs::which | later: a VM sandbox's box finds an app's program on its own PATH (programs::look_up_in_box); the box OS is left out of this version (vm::not_in_this_version(Later::BoxOs))
+sandbox/vm/apps.rs::which_args | later: only apps::which uses it (the box OS, left out of this version)
+sandbox/vm/budget.rs::Applier | old: no ducky.slice cap is set on the machine; each container gets its own --memory/--cpus (caps::limit_flags from resource_control::budgets, kept inside the VM by resource_control::within_vm), the watchdog holds the total, and the machine's fixed size bounds it (windows::init_args, cluster::MEMORY_MB)
+sandbox/vm/budget.rs::GUEST_RESERVE_MB | old: resource_control.rs keeps its own GUEST_RESERVE_MB for within_vm
+sandbox/vm/budget.rs::Held | old: see budget.rs::Applier; caps::CapsLevel says who holds the caps
+sandbox/vm/budget.rs::Machine | old: see budget.rs::Applier
+sandbox/vm/budget.rs::SLICE | old: see budget.rs::Applier (its other reader, linux_slice.rs, is unused too)
+sandbox/vm/budget.rs::ensure | old: Applier::ensure, see budget.rs::Applier
+sandbox/vm/budget.rs::held_by | old: see budget.rs::Applier; vm::decide_caps probes the caps level per boot
+sandbox/vm/budget.rs::mac_fits | old: the Mac's budget is clamped to its VM by resource_control::within_vm instead of asking for a resize
+sandbox/vm/budget.rs::on_start | old: see budget.rs::Applier
+sandbox/vm/budget.rs::resize_args | old: no resize is offered; resource_control::within_vm keeps the budget inside the VM
+sandbox/vm/budget.rs::set_property | old: see budget.rs::Applier
+sandbox/vm/budget.rs::state | old: Resolved::state; resource_control.rs answers the budgets' fields for the tab
+sandbox/vm/build.rs::run_image | old: names::qualify picks the chat's own image or the public one (containers.rs::run_name)
+sandbox/vm/caps.rs::memory_flag | old: caps::limit_flags gives --memory with --cpus and --pids-limit
+sandbox/vm/caps.rs::state_fields | old: check.rs's limits step names caps_why itself; nothing answers a vm.state object any more
+sandbox/vm/cluster.rs::IDLE_STOP | lost: see cluster.rs::ensure_k8s_machine
+sandbox/vm/cluster.rs::WATCHING | lost: see cluster.rs::ensure_k8s_machine
+sandbox/vm/cluster.rs::ensure_k8s_machine | lost: the cluster machine (4 GB) never stops after 10 idle minutes: start_cluster sets it up through ClusterMachine::ensure, which starts no idle watch; only this entry started it
+sandbox/vm/cluster.rs::idle_expired | lost: see cluster.rs::ensure_k8s_machine
+sandbox/vm/cluster.rs::shutdown | lost: closing Ducky leaves the cluster machine running; lib.rs's serve ends with sandbox::shutdown -> teardown::shutdown, which stops programs, forwards and image runs only
+sandbox/vm/cluster.rs::stop | lost: ClusterMachine::stop, reached only by the idle stop and the shutdown above
+sandbox/vm/cluster.rs::stop_if_idle | lost: see cluster.rs::ensure_k8s_machine
+sandbox/vm/compose.rs::command | old: compose runs go through the VM engine's client (vm.rs EngineClient::compose), never Invocation::command
+sandbox/vm/contracts.rs::InstallStatus | old: setting the VM up is the tab's sandbox_vm_start (Vm::set_up_blocking); the Installer port stays Unavailable
+sandbox/vm/contracts.rs::Lease | old: nothing takes a lease; idle holds keep the machine up (VmEngine::hold, Commands::hold)
+sandbox/vm/contracts.rs::LeaseLost | old: a CancelReason only a lease could give
+sandbox/vm/contracts.rs::Shutdown | old: a CancelReason nothing gives; Ducky's close stops programs through teardown::shutdown
+sandbox/vm/contracts.rs::Stale | old: the engine never reports Stale; an out-of-date client waits in engine_update (idle::health_snapshot)
+sandbox/vm/contracts.rs::acquire_lease | old: see contracts.rs::Lease
+sandbox/vm/contracts.rs::budget | old: the Capacity port; resource_control::budgets gives the budgets
+sandbox/vm/contracts.rs::install | old: see contracts.rs::InstallStatus
+sandbox/vm/contracts.rs::install_status | old: see contracts.rs::InstallStatus; EngineState::Absent says the VM is not set up
+sandbox/vm/contracts.rs::recover | old: the Recovery port; vm::orphans and vm::recover handle an earlier run's containers
+sandbox/vm/contracts.rs::release_lease | old: see contracts.rs::Lease
+sandbox/vm/engine.rs::connect_recovery_check | later: for the check that saved sandbox data has a verified recovery copy; unconnected, recovery_ok lets an engine update go only when no ducky-vol-* volume exists, so data is never risked
+sandbox/vm/engine.rs::end_lease | old: see contracts.rs::Lease
+sandbox/vm/engine.rs::has_machine | old: VmEngine::has_machine; stop_if reads Driver::has_machine itself
+sandbox/vm/engine.rs::holding_containers | old: stop_if_idle calls held_by itself
+sandbox/vm/engine.rs::idle_report | test: only engine.rs's tests read it
+sandbox/vm/engine.rs::install_podman_fix | old: Linux runs Ducky's Lima VM, not the PC's Podman; a missing QEMU names kvm::install_qemu_fix
+sandbox/vm/engine.rs::lease | old: see contracts.rs::Lease
+sandbox/vm/engine.rs::set_idle_time | lost: Settings' idle time never reaches the engine (only idle::apply_setting calls it); already the step "Sandbox settings take effect"
+sandbox/vm/engine.rs::set_set_up_hook | old: the built-in set-up runs per OS (windows::ensure_ready, macos); nothing replaces it
+sandbox/vm/engine.rs::stop_now | lost: see idle.rs::at_shutdown
+sandbox/vm/exit.rs::kind | old: resource_control.rs names sandbox.cap_hit's kind itself
+sandbox/vm/exit.rs::logs_with_reason | later: for sandbox_stack_logs, to say first that a service ended on memory; stacks came in on Dec 18 2026 without it (image runs say it: run_image.rs MEMORY_CAP; watchdog stops: watchdog::sentence)
+sandbox/vm/exit.rs::mark_row | later: the stack rows' ended "memory", with exit.rs::logs_with_reason
+sandbox/vm/exit.rs::with_reason | old: run_image.rs answers MEMORY_CAP itself
+sandbox/vm/idle.rs::apply_setting | lost: Settings' idle stop minutes are never applied (the VM always stops after the default 10); already the step "Sandbox settings take effect"
+sandbox/vm/idle.rs::at_shutdown | lost: closing Ducky leaves its Linux VM running (2 GB on Windows) until the next start adopts it 60 s in; idle.rs's head promises "the app's shutdown stops it too", but nothing ever called it (no caller in the history)
+sandbox/vm/idle.rs::end_lease | old: see contracts.rs::Lease
+sandbox/vm/idle.rs::holds | old: nothing reads the count; Idle::due and Idle::next_look read the holds themselves
+sandbox/vm/idle.rs::lease | old: see contracts.rs::Lease
+sandbox/vm/idle.rs::set_after | lost: only idle::apply_setting reaches it; already the step "Sandbox settings take effect"
+sandbox/vm/image.rs::RECIPE | test: only image.rs's tests read box.Containerfile; recipe_for writes each OS's recipe
+sandbox/vm/image.rs::box_image | test: only tests ask for Debian's tag; box_image_for does the job
+sandbox/vm/kube_play.rs::TOOLS | old: mcp/catalog.rs's SandboxTool entries carry the names and descriptions
+sandbox/vm/limits.rs::Terminal | later: a sandbox terminal's row kind; no terminal rows are listed yet (resource_control::ChatLimits lists apps and the engine's rows)
+sandbox/vm/limits.rs::sandbox_set_limits | later: the tab's per-row caps (panel.rs UNSERVED: "no live per-row limits writer"); no tab control calls it yet, and the agent's sandbox_limits changes caps now
+sandbox/vm/linux_slice.rs | old: Linux runs Ducky's containers in its Lima VM (vm.rs's note), never on the person's own Podman under a user slice
+sandbox/vm/macos.rs::host_block_rules | old: block_host writes host_block_rules_for with the guest's own type
+sandbox/vm/mcp_session.rs::NO_WINDOWS | later: a VM sandbox's look and capture answer; the box OS is left out of this version (only mcp.rs's test names it)
+sandbox/vm/mcp_session.rs::as_launch | test: only mcp.rs's tests
+sandbox/vm/mcp_session.rs::walls_off | test: only mcp.rs's tests swap it in
+sandbox/vm/mounts.rs::LABEL_KEY | old: guest.rs's MOUNTS_LABEL labels the box
+sandbox/vm/mounts.rs::MACHINE_GIT_ROOT | later: with WSL automount off a box's git mounts go through the machine first; boxes are left out of this version (Later::BoxOs)
+sandbox/vm/mounts.rs::in_machine | later: see mounts.rs::MACHINE_GIT_ROOT
+sandbox/vm/mounts.rs::label | old: guest.rs computes the same fingerprint for MOUNTS_LABEL
+sandbox/vm/mounts.rs::needs_new_box | old: guest.rs compares the box's MOUNTS_LABEL
+sandbox/vm/mounts.rs::sh_quote | later: only mounts::in_machine uses it
+sandbox/vm/names.rs::SETUP_TIMEOUT | old: only names::setup_job uses it
+sandbox/vm/names.rs::qualify_images | lost: a compose stack or Kubernetes file can name another chat's built image (ducky-<chat>/<tag>) and run it: stack_check::check_compose and project_services::compose_payload never look at image:, while one-off runs refuse it (containers.rs -> names::qualify); never connected since stacks and kube files came in on Dec 18 2026
+sandbox/vm/names.rs::setup_job | old: Windows runs names::setup_script through its own Podman::sh; the Mac and Linux get the registries file from lima.yaml's provision
+sandbox/vm/networks.rs::allow_prompt | old: the person's click in the tab is the Allow (panel.rs network_answer)
+sandbox/vm/networks.rs::join_remembered | lost: a stack started after a join is not put on the chat's shared networks; already the step "Sandbox settings take effect"
+sandbox/vm/networks.rs::leave_all | lost: clearing a chat leaves its seats in the shared networks' ledger (networks.json), so other chats still list it on the network; teardown::chat never calls it
+sandbox/vm/networks.rs::status | old: network_view.rs shows each shared network with its members
+sandbox/vm/networks.rs::verified | lost: a stack may name as external any shared network the sandbox's own manifest remembers: vm/stacks.rs passes networks::remembered as joined, never verified (manifest AND ledger seat), so a copied manifest or a stale seat counts as membership
+sandbox/vm/rootless.rs::CONF_OVERRIDE | old: Linux runs containers and the cluster in Lima VMs (cluster.rs Driver::Lima), not kind on the person's rootless Podman
+sandbox/vm/rootless.rs::DELEGATE_DROPIN | old: see rootless.rs::CONF_OVERRIDE
+sandbox/vm/rootless.rs::DELEGATE_DROPIN_PATH | old: see rootless.rs::CONF_OVERRIDE
+sandbox/vm/rootless.rs::DUCKY_CONTAINERS_CONF | old: see rootless.rs::CONF_OVERRIDE
+sandbox/vm/rootless.rs::HostFacts | old: see rootless.rs::CONF_OVERRIDE
+sandbox/vm/rootless.rs::KIND_KERNEL_MODULES | old: see rootless.rs::CONF_OVERRIDE
+sandbox/vm/rootless.rs::MIN_SYSTEMD | old: see rootless.rs::CONF_OVERRIDE
+sandbox/vm/rootless.rs::REFUSAL | old: see rootless.rs::CONF_OVERRIDE
+sandbox/vm/rootless.rs::cluster_ready | old: see rootless.rs::CONF_OVERRIDE
+sandbox/vm/rootless.rs::dropin_command | old: see rootless.rs::CONF_OVERRIDE
+sandbox/vm/rootless.rs::kind_create | old: see rootless.rs::CONF_OVERRIDE
+sandbox/vm/rootless.rs::linux_cluster_ready | old: see rootless.rs::CONF_OVERRIDE
+sandbox/vm/rootless.rs::linux_podman_env | old: see rootless.rs::CONF_OVERRIDE
+sandbox/vm/rootless.rs::missing_modules | old: see rootless.rs::CONF_OVERRIDE
+sandbox/vm/rootless.rs::module_present | old: see rootless.rs::CONF_OVERRIDE
+sandbox/vm/rootless.rs::parse_systemd_version | old: see rootless.rs::CONF_OVERRIDE
+sandbox/vm/rootless.rs::postinstall_script | old: see rootless.rs::CONF_OVERRIDE
+sandbox/vm/rootless.rs::ready_then | old: see rootless.rs::CONF_OVERRIDE
+sandbox/vm/rootless.rs::stdout | old: see rootless.rs::CONF_OVERRIDE
+sandbox/vm/rootless.rs::user_uid | old: see rootless.rs::CONF_OVERRIDE
+sandbox/vm/rootless.rs::write_containers_conf | old: see rootless.rs::CONF_OVERRIDE
+sandbox/vm/size.rs | old: the machine has a fixed size (windows::init_args, 2 GB; cluster::MEMORY_MB, 4 GB), a box's cap is the budget kept inside the VM (resource_control::within_vm), and the cluster refuses a small PC itself (cluster::MIN_PC_MEMORY_BYTES)
+sandbox/vm/stacks.rs::TOOLS | old: mcp/catalog.rs carries the stack tools' names, descriptions and examples
+sandbox/vm/stacks.rs::schemas | old: mcp/catalog.rs carries the stack tools' schemas
+sandbox/vm/uninstall.rs::Container | old: Owned's leftovers of earlier builds on Linux's own Podman; cli.rs's Linux facts list none since Linux moved to the Lima VM
+sandbox/vm/uninstall.rs::DiskUsage | old: storage.rs measures the machine's disk for the tab (its vhdx or Lima files) and overview.rs shows machine_mb, images_mb and k8s_mb
+sandbox/vm/uninstall.rs::Image | old: see uninstall.rs::Container
+sandbox/vm/uninstall.rs::MB | old: see uninstall.rs::DiskUsage
+sandbox/vm/uninstall.rs::disk_usage | old: see uninstall.rs::DiskUsage
+sandbox/vm/uninstall.rs::images_mb_from_df | old: see uninstall.rs::DiskUsage
+sandbox/vm/uninstall.rs::k8s_disk | old: see uninstall.rs::DiskUsage
+sandbox/vm/uninstall.rs::label | old: see uninstall.rs::DiskUsage
+sandbox/vm/uninstall.rs::machine_disk | old: see uninstall.rs::DiskUsage
+sandbox/vm/uninstall.rs::self_care_entry | lost: ducky_self_care's storage report (api/health.rs STORAGE_FOLDERS) leaves the sandbox VM out: its disk (often several GB under app data's vm folder) is never shown there and "Remove the sandbox VM" is never offered; the Sandbox tab still shows and removes it; never connected (uninstall.rs's head names it as a caller)
+sandbox/vm/uninstall.rs::size_of | old: see uninstall.rs::DiskUsage
+sandbox/vm/uninstall.rs::total_mb | old: see uninstall.rs::DiskUsage
+sandbox/vm/windows.rs::engine_unreachable | old: container commands go through vm.rs's EngineClient, never windows::podman_cmd
+sandbox/vm/windows.rs::podman_cmd | old: see windows.rs::engine_unreachable
+sandbox/vm/windows.rs::setup_windows | old: windows::ensure_ready under its own name
+sandbox/vm/windows.rs::update_wsl | lost: the tab's Update WSL (panel.rs walls_update_wsl) calls wsl::update_wsl directly, so Ducky's machine is not restarted onto the new WSL and a check that needs it (the cluster's WSL 2.7.5) keeps failing until the machine restarts
+sandbox/vm/windows.rs::with_live_engine | old: see windows.rs::engine_unreachable
 sandbox/walls.rs::GitGrant | ?
 sandbox/walls.rs::NO_VM_BOX | ?
 sandbox/walls.rs::Probe | ?
