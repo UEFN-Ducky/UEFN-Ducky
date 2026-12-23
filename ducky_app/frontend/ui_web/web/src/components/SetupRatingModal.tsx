@@ -23,6 +23,18 @@ export const WHY_LABELS: Record<SetupRatingWhy, string> = {
 
 const WHY_ORDER: SetupRatingWhy[] = ["ai", "slow", "steps", "broke", "other"];
 
+/** The system feedback names: the backend sends that system's version with every message. */
+export function systemName(agent: string = typeof navigator === "undefined" ? "" : navigator.userAgent): string {
+  if (/Mac OS X|Macintosh/i.test(agent)) return "macOS";
+  if (/Linux|X11/i.test(agent) && !/Android/i.test(agent)) return "Linux";
+  return "Windows";
+}
+
+/** What goes with any feedback, said where it is sent (Settings → Support, the setup rating). */
+export function feedbackSendsText(system: string = systemName()): string {
+  return `Sent with your app version, ${system} version, memory use and how the last start went. Never your chats, files or folders.`;
+}
+
 /** The setup screens cover the header: this strip where it was still moves the window. */
 export function SetupDragBand() {
   return (
@@ -154,10 +166,7 @@ export function SetupRatingModal({
                 value={suggestion}
                 onChange={(e) => setSuggestion(e.target.value)}
               />
-              <p className="setup-rating-optional">
-                A pick or a note is sent with your app version, Windows version, memory use and how the last start
-                went. Never your chats, files or folders.
-              </p>
+              <p className="setup-rating-optional">{feedbackSendsText()}</p>
             </div>
           )}
         </div>

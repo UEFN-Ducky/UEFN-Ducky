@@ -5,6 +5,7 @@ import type { AgentEvent, ChatPlan, GroupMemberDto, PlanNode } from "../types/pa
 import { getApi } from "../hooks/usePanelApi";
 import { subscribeAgentEvents } from "../hooks/useAgentEventBus";
 import { useRunningAgents } from "../hooks/useRunningAgents";
+import { useWaitingSeats } from "../hooks/seatQueue";
 import { getCachedChatMessages } from "../hooks/chatMessagesCache";
 import { agentStepText, buildActivityLines, activityPanelTitle, splitTurnMessages } from "../utils/agentActivity";
 import { requestOpenChatTab } from "../navigation/openChatReference";
@@ -172,6 +173,8 @@ export function PlanOwnerChips({ ownerId, activeOnly = false, nodeId }: { ownerI
   // Re-render when a linked agent starts or stops (the waiting set is a ref).
   const [, setNow] = useState(Date.now());
   const running = useRunningAgents();
+  // Seats start in waves: one still in line says so instead of looking idle.
+  const inLine = useWaitingSeats();
   // Group members come from the shared roster store: one group_members call per group for every chip.
   const roster = useRoster(owner.members !== undefined ? ownerId : "");
   const members = roster?.members.length ? roster.members : owner.members;
@@ -207,13 +210,13 @@ export function PlanOwnerChips({ ownerId, activeOnly = false, nodeId }: { ownerI
   const shown = assigned?.length ? assigned : members || [];
   const chips: Owner[] = [owner, ...shown.map(member => ({ id: member.member_conv_id, name: member.name || member.ducky_name || member.member_conv_id, style: member.ducky_style }))];
   return <div className="plan-owner-chips" aria-label="Plan owners">
-    {chips.filter(chip => !activeOnly || running.has(chip.id)).map(chip => {
+    {chips.filter(chip => !activeOnly || running.has(chip.id) || inLine.has(chip.id)).map(chip => {
       const isRunning = running.has(chip.id);
       const cached = getCachedChatMessages(chip.id);
       const lines = cached ? buildActivityLines(splitTurnMessages(cached.messages, isRunning).turnMessages, cached.streamBuffer, cached.streamThinking) : [];
       const awaiting = waiting.current.get(chip.id)?.size || 0;
-      const label = isRunning ? awaiting ? "Waiting for reply" : activity[chip.id] || activityPanelTitle(lines, false, 0, undefined, cached?.run?.statusText || "Working") : "Idle";
-      return <button key={chip.id} type="button" className="plan-owner-chip" data-running={isRunning} onClick={() => {
+      const label = isRunning ? awaiting ? "Waiting for reply" : activity[chip.id] || activityPanelTitle(lines, false, 0, undefined, cached?.run?.statusText || "Working") : inLine.has(chip.id) ? "Waiting to start" : "Idle";
+      return <button key={chip.id} type="button" className="plan-owner-chip" data-running={isRunning} data-waiting={!isRunning && inLine.has(chip.id)} onClick={() => {
         requestLatestChatActivity(chip.id);
         requestOpenChatTab(chip.id, chip.name);
       }} title={`Open ${chip.name} at latest activity`}>

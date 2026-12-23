@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { Icons } from "../../icons/Icons";
 import { getApi } from "../../hooks/usePanelApi";
+import { feedbackSendsText } from "../../components/SetupRatingModal";
 import { CrashReportsSection } from "./CrashReportsSection";
 import { GeneralSectionHeader } from "./GeneralSectionHeader";
 import { SettingsToggleRow } from "./SettingsToggleRow";
@@ -134,6 +135,7 @@ export function SupportTab() {
             onChange={setIncludeLog}
           />
           <div className="support-tab-footer">
+            <p className="support-tab-privacy">{feedbackSendsText()}</p>
             <p className="support-tab-privacy">
               No chats, API keys or personal files. Logs leave out your name, email, folders and keys.
             </p>

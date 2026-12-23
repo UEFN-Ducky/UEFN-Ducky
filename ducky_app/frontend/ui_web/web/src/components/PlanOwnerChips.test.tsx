@@ -45,6 +45,19 @@ describe("plan owners", () => {
   state.running.delete("b"); emit({ type: "agent_stopped", conv_id: "b" });
   await waitFor(() => expect(screen.getByRole("button", { name: /Builder/ }).textContent).toContain("Idle"));
  });
+ it("a seat waiting in the start line says so, and the words go once it starts", async () => {
+  api.list_all_conversations.mockResolvedValue([{ id: "g", title: "Group C", is_group: true }]);
+  api.group_members.mockResolvedValue({ ok: true, members: [{ member_conv_id: "b", name: "Builder" }, { member_conv_id: "c", name: "Checker" }] });
+  render(<PlanOwnerChips ownerId="g" />); await screen.findByText("Checker");
+  const push = (waiting: string[]) => act(() => { window.__uefnPanelPush?.({ type: "seat_queue", running: 1, waiting: waiting.length, limit: 1000000, held: false, text: "", waiting_seats: waiting } as never); });
+  push(["c"]);
+  await waitFor(() => expect(screen.getByRole("button", { name: /Checker/ }).textContent).toContain("Waiting to start"));
+  expect(screen.getByRole("button", { name: /Builder/ }).textContent).toContain("Idle");
+  // Its wave comes: it runs and leaves the line.
+  state.running.add("c"); push([]);
+  await waitFor(() => expect(screen.getByRole("button", { name: /Checker/ }).textContent).not.toContain("Waiting to start"));
+  expect(screen.getByRole("button", { name: /Checker/ }).textContent).toContain("Working");
+ });
  it("steps inherit their section's agent: one chip on the section, none on the step, no nested buttons", async () => {
   roster(); state.running.add("b");
   const { container } = render(<PlanTodoCard onSelectNode={() => {}} plan={{ id: "p", chat_id: "c", title: "Plan", overview: "", body_markdown: "", todos: [], nodes: [{ id: "g", content: "Section", status: "pending", assignee: "g", children: [{ id: "s", content: "Task", status: "in_progress" }] }] }} />);
