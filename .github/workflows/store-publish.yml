@@ -1028,10 +1028,12 @@ jobs:
   # apt and dnf serve both chips from one signed list, so it is made from what the Store serves
   # for each once this release is up, one run at a time: the last of two releases that end
   # together always lists both. Part of a Linux release (github_builds.release_result).
+  # !cancelled() + publish's result: publish needs the other releases' jobs, which a one-chip
+  # release skips, and without a status check GitHub skips every job after a skipped one.
   linux-repos:
     name: apt + dnf lists
     needs: [publish]
-    if: ${{ inputs.mode == 'release' && contains(inputs.platforms, 'linux') && (inputs.channel || 'stable') == 'stable' }}
+    if: ${{ !cancelled() && needs.publish.result == 'success' && inputs.mode == 'release' && contains(inputs.platforms, 'linux') && (inputs.channel || 'stable') == 'stable' }}
     concurrency:
       group: linux-repos
       cancel-in-progress: false

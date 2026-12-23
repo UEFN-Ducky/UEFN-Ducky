@@ -171,11 +171,13 @@ def _builds():
     return mod
 
 
-def _gh(text: str, build: str, tests_run: str = "", mode: str = "release"):
-    """One of store-publish.yml's own expressions, worked out as GitHub does for a run's inputs."""
+def _gh(text: str, build: str, tests_run: str = "", mode: str = "release", ran: set[str] | None = None):
+    """One of store-publish.yml's own expressions, worked out as GitHub does for a run's inputs.
+    ``ran``: the jobs that ran and passed, for ``needs.<job>.result``."""
     import json
 
     expr = re.sub(r"\s+", " ", text.strip()).removeprefix("${{").removesuffix("}}").strip()
+    expr = re.sub(r"needs\.([\w-]+)\.result", lambda m: "'success'" if m.group(1) in (ran or set()) else "'skipped'", expr)
     texts = re.findall(r"'[^']*'", expr)
     expr = re.sub(r"'[^']*'", "\0", expr)  # never rewrite inside a string
     for old, new in (("!=", "\1"), ("!", " not "), ("\1", "!="), ("&&", " and "), ("||", " or "), ("inputs.dry_run", "False"),
@@ -190,13 +192,23 @@ def _gh(text: str, build: str, tests_run: str = "", mode: str = "release"):
 def _runs(build: str, tests_run: str = "", mode: str = "release") -> set[str]:
     """The jobs a run with these inputs starts when nothing fails."""
     jobs, out = _jobs(), set()
+
+    def needs_of(name: str) -> list[str]:
+        n = jobs[name].get("needs", [])
+        return [n] if isinstance(n, str) else n
+
+    def chain(name: str) -> set[str]:
+        """Every job before ``name``: its needs, theirs, and so on."""
+        return {up for need in needs_of(name) for up in {need} | chain(need)}
+
     for name, job in jobs.items():
         cond = str(job.get("if", ""))
-        needs = [job["needs"]] if isinstance(job.get("needs"), str) else job.get("needs", [])
-        if "needs.publish.result" in cond:
+        if name in ("linux-bumps", "macos-bumps"):
             continue  # the bumps after the upload
-        # GitHub: without failure() or cancelled() in it, a skipped need skips the job too.
-        if (not cond or _gh(cond, build, tests_run, mode)) and ("failure()" in cond or set(needs) <= out):
+        # GitHub: with a status check (failure(), cancelled(), always()) a job runs whatever its
+        # needs did; without one, a skipped job anywhere before it (not only a direct need) skips it.
+        status = any(f in cond for f in ("failure()", "cancelled()", "always()"))
+        if (not cond or _gh(cond, build, tests_run, mode, out)) and (status or chain(name) <= out):
             out.add(name)
     return out
 
