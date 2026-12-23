@@ -18,20 +18,20 @@
 #   later  kept on purpose (say for what)
 #   ?      nobody has looked yet; the check fails while one is left
 
-bridge/bridge_version.rs::reset_for_tests | ?
-bridge/dynamic_tools.rs::PREFLIGHT_COMMANDS | ?
-bridge/dynamic_tools.rs::RETRY_SLEEP | ?
-bridge/dynamic_tools.rs::WAIT_FOR_RELOAD | ?
-bridge/dynamic_tools.rs::call | ?
-bridge/dynamic_tools.rs::keep_manifest | ?
-bridge/dynamic_tools.rs::live_manifest | ?
-bridge/dynamic_tools.rs::manifest | ?
-bridge/gateway.rs::release_lease | ?
-bridge/island_host.rs::set_uefn_running_for_tests | ?
-bridge/listener.rs::kind | ?
-bridge/listener.rs::set_port | ?
-bridge/listener.rs::since_last_ok | ?
-bridge/mod.rs::routes | ?
+bridge/bridge_version.rs::reset_for_tests | test: only the parity test routes (bridge/mod.rs::routes)
+bridge/dynamic_tools.rs::PREFLIGHT_COMMANDS | host: the build-and-retry preflight runs in Python (backend/tools/verse/wire_preflight.py), so these commands stay Python's
+bridge/dynamic_tools.rs::RETRY_SLEEP | host: the live manifest is fetched by backend/bridge/dynamic_tools.py (register_dynamic_listener_tools, run at frontend/agent_host/tool_server.py's warm-up)
+bridge/dynamic_tools.rs::WAIT_FOR_RELOAD | host: as RETRY_SLEEP, backend/bridge/dynamic_tools.py
+bridge/dynamic_tools.rs::call | lost: ducky_call_tool and ducky_get_tools answer "Unknown tool" for a listener command that has no tool of its own (mcp/dispatch.rs gather never adds them); only a direct call by name works, through the Python tool server, and only while it runs
+bridge/dynamic_tools.rs::keep_manifest | host: backend/bridge/dynamic_tools.py keeps the manifest in the same cache_docs row that kept_manifest (mcp/plugin_gate.rs) lists from
+bridge/dynamic_tools.rs::live_manifest | host: backend/bridge/dynamic_tools.py (_fetch_live_manifest), at the agent host's warm-up; nothing asks UEFN in the background
+bridge/dynamic_tools.rs::manifest | host: backend/bridge/dynamic_tools.py; tools/list reads the kept row (mcp/plugin_gate.rs::tools_list)
+bridge/gateway.rs::release_lease | lost: UEFN's lease is never given back early after a heavy call, so its memory isn't freed again (already its own step)
+bridge/island_host.rs::set_uefn_running_for_tests | test: only the parity test routes (bridge/mod.rs::routes)
+bridge/listener.rs::kind | old: the Python exception name of an error; callers match the BridgeError variant now and nothing reads the name
+bridge/listener.rs::set_port | test: only the parity test routes (bridge, tools_uefn, tools_ext); the app's port is the PORT variable or 4200, read once in LISTENER
+bridge/listener.rs::since_last_ok | old: no reader in either app; nothing times UEFN's last answer, and nothing may ask UEFN in the background
+bridge/mod.rs::routes | test: the parity test routes
 files/access.rs::BY_HAND | ?
 files/diff.rs::line_delta_async | ?
 files/generated_media.rs::EXT_BY_MIME | ?
@@ -117,69 +117,41 @@ files/writer.rs::before_hash | ?
 files/writer.rs::name | ?
 files/writer.rs::op | ?
 files/writer.rs::tool | ?
-mcp/bridge_proxy.rs::set_server_on_demand | ?
-mcp/catalog.rs::Access | ?
-mcp/catalog.rs::Caller | ?
-mcp/catalog.rs::ENGINE_TOOLS | ?
-mcp/catalog.rs::FAILURE_CODES | ?
-mcp/catalog.rs::Job | ?
-mcp/catalog.rs::NeedsPreview | ?
-mcp/catalog.rs::PENDING_ARGS | ?
-mcp/catalog.rs::Preview | ?
-mcp/catalog.rs::REFUSES | ?
-mcp/catalog.rs::RUN_ARGS | ?
-mcp/catalog.rs::SANDBOX_OS_CHOICES | ?
-mcp/catalog.rs::SANDBOX_OS_DESCRIPTION | ?
-mcp/catalog.rs::SANDBOX_REQUESTS | ?
-mcp/catalog.rs::SANDBOX_TOOLS | ?
-mcp/catalog.rs::SERVICE_ACTIONS | ?
-mcp/catalog.rs::SandboxTool | ?
-mcp/catalog.rs::Target | ?
-mcp/catalog.rs::UNSCOPED_ARGS | ?
-mcp/catalog.rs::UNSCOPED_NAMES | ?
-mcp/catalog.rs::bound | ?
-mcp/catalog.rs::caps_catalog | ?
-mcp/catalog.rs::gate | ?
-mcp/catalog.rs::given | ?
-mcp/catalog.rs::is_read_call | ?
-mcp/catalog.rs::needs_preview | ?
-mcp/catalog.rs::redact | ?
-mcp/catalog.rs::resume | ?
-mcp/catalog.rs::sandbox_tool | ?
-mcp/dispatch.rs::probe | ?
-mcp/epic.rs::EDITOR_UEFN | ?
-mcp/epic.rs::EDITOR_UNREAL | ?
-mcp/epic.rs::EPIC_MCP_SETUP_STEPS | ?
-mcp/epic.rs::EPIC_PRUNED_DUCKY_TOOLS | ?
-mcp/epic.rs::EPIC_READ_PREFIXES | ?
-mcp/epic.rs::LOOPBACK_HOSTS | ?
-mcp/epic.rs::OWNER_CACHE_S | ?
-mcp/epic.rs::PROBE_CACHE_S | ?
-mcp/epic.rs::PROBE_TIMEOUT_S | ?
-mcp/epic.rs::UNREAL_EDITOR_MCP_PORT | ?
-mcp/epic.rs::UNREAL_MCP_SETUP_STEPS | ?
-mcp/epic.rs::UNREAL_MOVED_NOTE | ?
-mcp/epic.rs::at | ?
-mcp/epic.rs::blocked_steps | ?
-mcp/epic.rs::decide | ?
-mcp/epic.rs::editor_label | ?
-mcp/epic.rs::editor_of_process | ?
-mcp/epic.rs::epic_tool_mutating | ?
-mcp/epic.rs::expected_editor | ?
-mcp/epic.rs::has_file | ?
-mcp/epic.rs::host_info | ?
-mcp/epic.rs::host_port | ?
-mcp/epic.rs::port_owner | ?
-mcp/epic.rs::probe | ?
-mcp/epic.rs::result | ?
-mcp/epic.rs::root | ?
-mcp/epic.rs::row | ?
-mcp/epic.rs::split_url | ?
-mcp/epic.rs::tcp_open | ?
-mcp/epic.rs::uefn_url | ?
-mcp/epic.rs::with_port | ?
-mcp/login_path.rs::which | ?
-mcp/mod.rs::routes | ?
-mcp/registry.rs::intent_pattern | ?
-mcp/server.rs::close_run | ?
-mcp/server.rs::serving | ?
+mcp/bridge_proxy.rs::set_server_on_demand | test: only the parity test route (mcp/mod.rs::routes); Python's set_server_on_demand had only its own test as a caller
+mcp/catalog.rs::Access | test: the sandbox tools' contract, held to tool_contract.json and tools::table() by catalog's sandbox_contract_tests; the tools enforce it themselves (sandbox/agent_reads.rs caller and owner, sandbox/agent_actions.rs previews, toolsets' Ask and Plan blocks)
+mcp/catalog.rs::Caller | test: the sandbox tool contract (see Access); the caller comes from the run in sandbox/agent_reads.rs::caller
+mcp/catalog.rs::ENGINE_TOOLS | test: the sandbox tool contract (see Access)
+mcp/catalog.rs::FAILURE_CODES | test: the sandbox tool contract, also read by tests/parity/sandbox_compat.py
+mcp/catalog.rs::Job | test: the sandbox tool contract; a repeated call finds its job in sandbox/agent_actions.rs
+mcp/catalog.rs::NeedsPreview | test: the sandbox tool contract; previews are checked in sandbox/agent_actions.rs (preview_expired, preview_stale, needs_preview)
+mcp/catalog.rs::PENDING_ARGS | test: the sandbox tool contract (see Access)
+mcp/catalog.rs::Preview | test: the sandbox tool contract; sandbox/agent_actions.rs checks the real previews
+mcp/catalog.rs::REFUSES | test: the sandbox tool contract; each live tool's description carries its line
+mcp/catalog.rs::RUN_ARGS | test: the sandbox tool contract (see Access)
+mcp/catalog.rs::SANDBOX_OS_CHOICES | test: the sandbox tool contract (sandbox_os_takes_one_optional_string)
+mcp/catalog.rs::SANDBOX_OS_DESCRIPTION | test: the sandbox tool contract (sandbox_os_takes_one_optional_string)
+mcp/catalog.rs::SANDBOX_REQUESTS | test: the sandbox tool contract (every_tool_has_a_valid_example_request)
+mcp/catalog.rs::SANDBOX_TOOLS | test: the sandbox tool contract, also read by tests/parity/test_sandbox.py
+mcp/catalog.rs::SERVICE_ACTIONS | test: the sandbox tool contract; sandbox/agent_actions.rs has its own SERVICE_ACTIONS
+mcp/catalog.rs::SandboxTool | test: the sandbox tool contract (see Access)
+mcp/catalog.rs::Target | test: the sandbox tool contract; ownership is checked in sandbox/agent_reads.rs
+mcp/catalog.rs::UNSCOPED_ARGS | test: the sandbox tool contract (no_unscoped_tool_or_argument_is_listed)
+mcp/catalog.rs::UNSCOPED_NAMES | test: the sandbox tool contract (no_unscoped_tool_or_argument_is_listed)
+mcp/catalog.rs::bound | test: the sandbox tool contract (answers_are_redacted_and_bounded)
+mcp/catalog.rs::caps_catalog | lost: the site's agent-tool switches no longer get this PC's tool list; nothing sends it at sign-in or when a plugin is turned on or off (only the parity test route reaches it)
+mcp/catalog.rs::gate | test: the sandbox permission matrix, as the contract tests hold it; the same rules run inside the tools (see Access)
+mcp/catalog.rs::given | test: the sandbox tool contract (see Access)
+mcp/catalog.rs::is_read_call | test: the sandbox tool contract; Ask and Plan are held by toolsets' blocks
+mcp/catalog.rs::needs_preview | test: the sandbox tool contract (see NeedsPreview)
+mcp/catalog.rs::redact | test: the sandbox tool contract (answers_are_redacted_and_bounded)
+mcp/catalog.rs::resume | test: the sandbox tool contract (timeout_then_resume_finds_the_same_job_once)
+mcp/catalog.rs::sandbox_tool | test: the sandbox tool contract (see Access)
+mcp/dispatch.rs::probe | test: only the parity test route (mcp/mod.rs::routes)
+mcp/epic.rs::EPIC_PRUNED_DUCKY_TOOLS | old: only a Python test read it; those tools are Store plugin tools now, kept out of the list by bridge/dynamic_tools.rs::NEVER_EXPOSE and mcp/plugin_gate.rs::lean_tool_list
+mcp/epic.rs::EPIC_READ_PREFIXES | lost: as epic_tool_mutating
+mcp/epic.rs::epic_tool_mutating | lost: an Epic call that changes the editor no longer takes the editor lease, so two chats can drive UEFN at once through Epic's tools; the old app made the second one wait its turn
+mcp/login_path.rs::which | host: CLI detection on Linux and macOS (backend/mcp_plugins/login_path.py, in the plugin host); agent/cli/agents.rs::which is uncalled too
+mcp/mod.rs::routes | test: the parity test routes
+mcp/registry.rs::intent_pattern | old: Python's plugin_intent_pattern had no caller either; nothing matches a plugin's intents in either app
+mcp/server.rs::close_run | later: for ending a run's /mcp/<run> when its turn ends; the Python runner opens runs through POST /mcp/run and never closes them, and RUN_KEEP / RUNS_MAX bound the table meanwhile
+mcp/server.rs::serving | host: the coding-agent config is built by the Python runner (backend/agent/coding_agents/runner.py), which asks POST /mcp/run; agent/cli/mcp.rs::config, the only caller, is uncalled too
