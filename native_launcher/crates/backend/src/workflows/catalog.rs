@@ -28,15 +28,19 @@ pub struct Plugins {
     pub enabled: HashSet<String>,
 }
 
-/// The plugins turned on here (`settings.enabled_uefn_plugins`).
-/// ponytail: a PC that never saved the list gets Python's first-run default (installed
-/// plugins that declare `default_enabled`) only from the Python backend; here it is none.
+/// The plugins turned on here (`get_enabled_plugin_ids`): `settings.enabled_uefn_plugins`, or
+/// on a PC that never saved the list every installed plugin that doesn't say
+/// `default_enabled: false` (the ones Setup installed, before anyone opened Plugins).
 pub async fn plugins(api: &Api) -> Plugins {
-    let enabled = match load(api).await {
-        Ok(settings) => settings.get("enabled_uefn_plugins").as_array().map(|ids| ids.iter().map(|id| text(Some(id))).collect()).unwrap_or_default(),
-        Err(_) => HashSet::new(),
-    };
+    let setting = load(api).await.ok().map(|settings| settings.get("enabled_uefn_plugins").clone()).filter(|v| !v.is_null());
+    let data_dir = api.repos.data_dir().to_path_buf();
+    let enabled = tokio::task::spawn_blocking(move || enabled_here(&data_dir, setting.as_ref())).await.unwrap_or_default();
     Plugins { contrib: contributions().await, enabled }
+}
+
+/// Blocking (it may read each installed plugin's manifest).
+fn enabled_here(data_dir: &std::path::Path, setting: Option<&Value>) -> HashSet<String> {
+    crate::skills::discovery::enabled_plugins(data_dir, setting)
 }
 
 /// Every plugin host's contributions, merged (`{}` while no host runs or answers).
@@ -271,6 +275,26 @@ mod tests {
     fn an_option_with_an_id_and_no_value_is_read() {
         let out = fields(Some(&json!([{"id": "size", "options": [{"id": "1024x1024", "label": "1024×1024"}, {"id": "", "value": "v"}]}])));
         assert_eq!(out[0]["options"], json!([{"id": "1024x1024", "label": "1024×1024"}, {"id": "v", "label": "v"}]));
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_new_pc_sees_the_steps_of_plugins_that_are_on_by_default() {
+        let dir = std::env::temp_dir().join(format!("ducky-catalog-{}", crate::api::uuid4()));
+        for (pid, manifest) in [("disc", r#"{"id": "disc"}"#), ("quiet", r#"{"id": "quiet", "default_enabled": false}"#)] {
+            std::fs::create_dir_all(dir.join("uefn_plugins").join(pid)).unwrap();
+            std::fs::write(dir.join("uefn_plugins").join(pid).join("plugin.json"), manifest).unwrap();
+        }
+        let row = json!({"plugin_id": "disc", "id": "disc.send"});
+        // Never saved: the installed plugins that are on by default.
+        let fresh = enabled_here(&dir, None);
+        assert_eq!(fresh, HashSet::from(["disc".to_string()]));
+        assert!(plugin_node(&row, &fresh, "action", "").is_some(), "its step shows on a new PC");
+        // Saved: exactly that list.
+        let saved = enabled_here(&dir, Some(&json!(["quiet"])));
+        assert_eq!(saved, HashSet::from(["quiet".to_string()]));
+        assert!(plugin_node(&row, &saved, "action", "").is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

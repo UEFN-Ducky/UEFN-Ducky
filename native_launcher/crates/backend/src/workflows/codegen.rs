@@ -7,6 +7,7 @@
 //! built-in through `ducky.builtin` with its settings written in. Route nodes get a
 //! read-only explanation instead.
 
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -602,45 +603,85 @@ fn ts_object(schema: &Value, depth: usize) -> String {
     }
 }
 
-/// `tools_dts`: `declare module "ducky" { export interface ToolArgs { ... } }` for the named
-/// MCP tools: what `ducky.tool(name, args)` takes for each.
-/// ponytail: the built-in tool contract only; plugin and nested-server tools read "no such tool here".
-pub fn tools_dts(names: &[String]) -> String {
+/// The named tools, at most 40, each once.
+fn wanted_tools(names: &[String]) -> Vec<String> {
     let mut wanted: Vec<String> = Vec::new();
     for n in names.iter().map(|n| n.trim()).filter(|n| !n.is_empty()).take(40) {
         if !wanted.iter().any(|w| w == n) {
             wanted.push(n.to_string());
         }
     }
+    wanted
+}
+
+/// `tools_dts`: `declare module "ducky" { export interface ToolArgs { ... } }` for the named
+/// MCP tools: what `ducky.tool(name, args)` takes for each. A built-in tool's contract first,
+/// else its row in `others` (a Store plugin's or a connected server's: `inputSchema`).
+pub fn tools_dts(names: &[String], others: &HashMap<String, Value>) -> String {
+    let wanted = wanted_tools(names);
     if wanted.is_empty() {
         return String::new();
     }
     let mut rows = Vec::new();
     for name in wanted {
-        let Some(tool) = crate::tools::CONTRACT.get(&name) else {
-            rows.push(format!("    // {name}: no such tool here"));
-            continue;
+        let (tool, params) = match crate::tools::CONTRACT.get(&name) {
+            Some(tool) => (tool, &tool["input"]),
+            None => match others.get(&name) {
+                Some(row) => (row, &row["inputSchema"]),
+                None => {
+                    rows.push(format!("    // {name}: no such tool here"));
+                    continue;
+                }
+            },
         };
         let doc: String = text(tool.get("description")).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect();
         if !doc.is_empty() {
             rows.push(format!("    /** {} */", doc.replace("*/", "* /")));
         }
-        let params = &tool["input"];
         let shape = if params.is_object() { ts_object(params, 1) } else { "Record<string, any>".into() };
         rows.push(format!("    {}: {shape};", crate::store::pyjson::dumps_ascii(&json!(name))));
     }
     format!("declare module \"ducky\" {{\n  export interface ToolArgs {{\n{}\n  }}\n}}\n", rows.join("\n"))
 }
 
+/// The rows of the named tools that are not built in: the Store plugins' (their hosts' lists,
+/// the last one while a host loads) and the connected servers' (their kept lists). Nothing
+/// here asks UEFN.
+async fn other_tools(api: &crate::api::Api, names: &[String]) -> HashMap<String, Value> {
+    let missing: Vec<String> = wanted_tools(names).into_iter().filter(|n| !crate::tools::CONTRACT.contains_key(n)).collect();
+    if missing.is_empty() {
+        return HashMap::new();
+    }
+    let mut rows: Vec<Value> = match crate::plugins::pool() {
+        Some(pool) => pool.list_tools().await,
+        None => Vec::new(),
+    };
+    rows.extend(crate::mcp::plugin_gate::tools_list(api).await["tools"].as_array().cloned().unwrap_or_default());
+    others_by_name(rows, &missing)
+}
+
+/// The first row of each wanted name.
+fn others_by_name(rows: Vec<Value>, wanted: &[String]) -> HashMap<String, Value> {
+    let mut out = HashMap::new();
+    for row in rows {
+        let name = text(row.get("name"));
+        if wanted.contains(&name) && !out.contains_key(&name) {
+            out.insert(name, row);
+        }
+    }
+    out
+}
+
 /// `workflow_code_api` (and the Code tab): the ducky API, the blank node, the declaration
 /// schema, examples and, for `tools`, each tool's arguments.
-pub async fn workflow_code_api(_api: std::sync::Arc<crate::api::Api>, args: Fields) -> Result<Value, String> {
+pub async fn workflow_code_api(api: std::sync::Arc<crate::api::Api>, args: Fields) -> Result<Value, String> {
     let tools: Vec<String> = args.get("tools").and_then(Value::as_array).into_iter().flatten().map(pystr).collect();
+    let others = other_tools(&api, &tools).await;
     let manifest: Vec<Value> = MANIFEST.iter().map(|(name, ts, doc, is_async)| json!({"name": name, "ts": ts, "doc": doc, "async": is_async})).collect();
     let examples: Vec<Value> = EXAMPLES.iter().map(|(title, code)| json!({"title": title, "code": code})).collect();
     Ok(json!({
         "ok": true, "dts": dts(), "manifest": manifest, "blank": BLANK_CODE, "declaration_schema": declaration_schema(),
-        "examples": examples, "tools_dts": tools_dts(&tools),
+        "examples": examples, "tools_dts": tools_dts(&tools, &others),
     }))
 }
 
@@ -690,6 +731,20 @@ mod tests {
         let schema = json!({"properties": {"a": {"type": "string"}, "b": {"type": ["integer", "null"]}, "spend": {"type": "boolean"}, "c": {"enum": ["x", "y"]}}, "required": ["a"]});
         assert_eq!(ts_object(&schema, 1), "{ a: string; b?: number | null; c?: \"x\" | \"y\" }");
         assert!(dts().contains("tool<K extends keyof ToolArgs>"));
-        assert_eq!(tools_dts(&[]), "");
+        assert_eq!(tools_dts(&[], &HashMap::new()), "");
+    }
+
+    #[test]
+    fn code_generation_knows_a_plugin_tools_arguments() {
+        let rows = vec![
+            json!({"name": "paint_make", "plugin": "paint", "description": "Paints  a picture.", "inputSchema": {"type": "object", "properties": {"prompt": {"type": "string"}, "size": {"type": "integer"}}, "required": ["prompt"]}}),
+            json!({"name": "paint_make", "description": "A later copy is not used."}),
+            json!({"name": "other_tool"}),
+        ];
+        let others = others_by_name(rows, &["paint_make".to_string(), "srv__lookup".to_string()]);
+        assert_eq!(others.len(), 1);
+        let dts = tools_dts(&["paint_make".into(), "srv__lookup".into()], &others);
+        assert!(dts.contains("    /** Paints a picture. */\n    \"paint_make\": { prompt: string; size?: number };"), "{dts}");
+        assert!(dts.contains("    // srv__lookup: no such tool here"), "{dts}");
     }
 }
