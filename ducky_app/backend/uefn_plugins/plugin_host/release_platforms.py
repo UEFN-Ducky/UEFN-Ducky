@@ -9,7 +9,8 @@ The "Release a desktop Store plugin" workflow runs this in the plugin's fresh wo
    reusable build in UEFN-Ducky/plugin-build) is dispatched once at the plugin's pushed commit.
    It checks the plugin out with that repo's own token, so private plugins need no stored
    token, and builds all six targets natively. This waits for that one run (a failed run fails
-   the release; nothing retries) and downloads its six ``plugin-<target>`` artifacts.
+   the release; nothing retries) and downloads its six ``plugin-<target>`` artifacts. A run of
+   that commit that is still going or passed is used instead of a second one.
    UEFN-Ducky itself never builds a plugin.
 2. A plugin with no GitHub remote or no release.yml at that commit gets only the Windows x64
    zip, built on this PC by its own ``scripts/build_zip.build_compiled_zip(release=True)``.
@@ -78,22 +79,38 @@ def has_release_workflow(slug: str, sha: str) -> bool:
     return True
 
 
+def _runs(slug: str) -> list[dict]:
+    """The plugin repo's newest release.yml runs, newest first."""
+    return json.loads(_out(["gh", "run", "list", "-R", slug, "-w", RELEASE_WORKFLOW, "-L", "30",
+                            "--json", "databaseId,displayTitle,status,conclusion"]) or "[]")
+
+
+def _usable_run(slug: str, sha: str) -> str:
+    """The newest run of ``sha`` that is still going or passed, else "". GitHub can take longer to
+    find a free Mac than the caller's time limit: releasing again goes on with that same build."""
+    return next((str(r["databaseId"]) for r in _runs(slug)
+                 if str(r.get("displayTitle") or "").startswith(f"release {sha} ")
+                 and (r.get("status") != "completed" or r.get("conclusion") == "success")), "")
+
+
 def github_run(slug: str, sha: str) -> str:
-    """Dispatch the plugin repo's release.yml ONCE at ``sha`` and wait for it to pass: its run id."""
-    request = f"{uuid.uuid4().hex[:12]}"
-    title = f"release {sha} {request}"
-    print(f"building all six targets on GitHub ({slug} {RELEASE_WORKFLOW} @ {sha[:12]})")
-    _out(["gh", "workflow", "run", RELEASE_WORKFLOW, "-R", slug, "-f", f"ref={sha}", "-f", f"request={request}"])
-    run_id = ""
-    for _ in range(60):  # a dispatched run takes a few seconds to be listed
-        time.sleep(5)
-        runs = json.loads(_out(["gh", "run", "list", "-R", slug, "-w", RELEASE_WORKFLOW, "-L", "30",
-                                "--json", "databaseId,displayTitle"]) or "[]")
-        run_id = next((str(r["databaseId"]) for r in runs if r.get("displayTitle") == title), "")
-        if run_id:
-            break
-    if not run_id:
-        raise SystemExit(f"the {slug} {RELEASE_WORKFLOW} run for {request} never showed up")
+    """The run id of the plugin repo's passed release.yml run at ``sha``: the one already there,
+    or one dispatched ONCE here, waited for."""
+    run_id = _usable_run(slug, sha)
+    if run_id:
+        print(f"using the GitHub build of {slug} @ {sha[:12]} already there: run {run_id}")
+    else:
+        request = f"{uuid.uuid4().hex[:12]}"
+        title = f"release {sha} {request}"
+        print(f"building all six targets on GitHub ({slug} {RELEASE_WORKFLOW} @ {sha[:12]})")
+        _out(["gh", "workflow", "run", RELEASE_WORKFLOW, "-R", slug, "-f", f"ref={sha}", "-f", f"request={request}"])
+        for _ in range(60):  # a dispatched run takes a few seconds to be listed
+            time.sleep(5)
+            run_id = next((str(r["databaseId"]) for r in _runs(slug) if r.get("displayTitle") == title), "")
+            if run_id:
+                break
+        if not run_id:
+            raise SystemExit(f"the {slug} {RELEASE_WORKFLOW} run for {request} never showed up")
     if subprocess.run(["gh", "run", "watch", run_id, "-R", slug, "--exit-status", "--interval", "30"]).returncode:
         raise SystemExit(f"build failed: https://github.com/{slug}/actions/runs/{run_id} (is the commit pushed?)")
     return run_id

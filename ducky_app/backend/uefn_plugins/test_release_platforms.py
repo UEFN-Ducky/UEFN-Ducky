@@ -65,8 +65,9 @@ def plugin(tmp_path, monkeypatch):
     return root
 
 
-def fake_gh(monkeypatch, *, release_yml=True, remote=True, fail_watch=False):
-    """Stands in for git + gh: a pushed plugin repo, its release.yml run and six artifacts."""
+def fake_gh(monkeypatch, *, release_yml=True, remote=True, fail_watch=False, earlier=()):
+    """Stands in for git + gh: a pushed plugin repo, its release.yml run and six artifacts.
+    ``earlier``: the runs GitHub lists before this release dispatches one."""
     seen: dict = {"dispatch": [], "download": [], "watch": []}
 
     def out(cmd, cwd=None):
@@ -87,7 +88,8 @@ def fake_gh(monkeypatch, *, release_yml=True, remote=True, fail_watch=False):
             return ""
         if cmd[:3] == ["gh", "run", "list"]:
             assert cmd[cmd.index("-R") + 1] == SLUG
-            return json.dumps([{"databaseId": 7, "displayTitle": f"release {SHA} {seen['request']}"}])
+            own = [{"databaseId": 7, "displayTitle": f"release {SHA} {seen['request']}", "status": "queued"}] if "request" in seen else []
+            return json.dumps([*own, *earlier])
         if cmd[:3] == ["gh", "run", "download"]:
             assert cmd[cmd.index("-R") + 1] == SLUG
             artifact, dest = cmd[cmd.index("-n") + 1], Path(cmd[cmd.index("-D") + 1])
@@ -120,6 +122,23 @@ def test_one_release_yml_run_in_the_plugin_repo_gives_six_zips(plugin, monkeypat
     [watch] = seen["watch"]
     assert watch[:3] == ["gh", "run", "watch"] and watch[watch.index("-R") + 1] == SLUG
     assert not (plugin / "deploy").exists()  # nothing built on this PC
+
+
+@pytest.mark.parametrize(("title", "status", "conclusion", "used"), [
+    (f"release {SHA} 0123456789ab", "queued", "", True),
+    (f"release {SHA} 0123456789ab", "completed", "success", True),
+    (f"release {SHA} 0123456789ab", "completed", "failure", False),
+    (f"release {SHA} 0123456789ab", "completed", "cancelled", False),
+    (f"release {'b' * 40} 0123456789ab", "completed", "success", False),  # another commit's build
+])
+def test_a_build_of_this_commit_that_goes_on_or_passed_is_not_built_twice(plugin, monkeypatch, title, status, conclusion, used):
+    # Dec 23 2026: four releases ran into their time limit while GitHub had no free Mac; their
+    # builds went on, and releasing again would have built all six targets a second time.
+    seen = fake_gh(monkeypatch, earlier=[{"databaseId": 5, "displayTitle": title, "status": status, "conclusion": conclusion}])
+    assert len(rp.build(plugin)) == 6
+    assert len(seen["dispatch"]) == (0 if used else 1)
+    [watch] = seen["watch"]
+    assert watch[3] == ("5" if used else "7")
 
 
 def test_publish_sends_six_artifacts_in_one_release(plugin, monkeypatch, capsys):
