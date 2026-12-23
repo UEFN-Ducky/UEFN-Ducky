@@ -848,6 +848,7 @@ impl TurnFileChanges {
                 trash_token: String::new(),
                 outcome: "ok".into(),
                 reason: String::new(),
+                editor: Value::Null,
             })
             .map(|_| ())
     }

@@ -336,7 +336,7 @@ impl Ledger {
             "reverted_by_run": null,
             "outcome": record.outcome,
             "reason": or_null(record.reason.clone()),
-            "editor": null,
+            "editor": record.editor,
         });
         if too_large {
             entry["too_large"] = json!({"before_size": record.before.len(), "after_size": record.after.len()});
@@ -1566,6 +1566,33 @@ mod tests {
         assert_eq!((export["editor"][1]["revertable"].clone(), export["author"]["id"].clone()), (json!("manual"), json!("c1")));
     }
 
+    /// What an agent placed with Epic's tool is a row of its run that says how to undo it, and
+    /// undoing it reaches the editor. Through the real recorder: rows it wrote had no `editor`
+    /// part, so every editor change read "by hand" while the test above passed.
+    #[test]
+    fn an_actor_placed_with_epics_tool_is_undone_from_its_own_row() {
+        use crate::bridge::editor_record::{build, write_record};
+        use crate::files::editor::tests::StandIn;
+        let fx = fixture("epic");
+        let root = fx.root();
+        let args = json!({"toolset_name": "LevelToolset", "tool_name": "AddToSceneFromClass", "arguments": {"name": "Cube"}});
+        let answer = json!({"returnValue": {"refPath": "/Isle/Map.Map:PersistentLevel.Cube_7"}}).to_string();
+        let (command, params, side) = crate::files::tool_record::plan("unreal__call_tool", &args, &answer, "r1", "uefn").expect("a change");
+        let change = build(&command, &params, &side, true, "", "r1").expect("not a read");
+        let writer = json!({"source": "agent", "run_id": "r1", "conv_id": "c1"}).as_object().cloned().unwrap();
+        let record = write_record(&change, writer, Some(Ctx { run_id: "r1".into(), ..Ctx::agent("c1") }), root.clone());
+        let stand_in = Arc::new(StandIn::default());
+        let (ledger, r, open) = (fx.ledger.clone(), root.clone(), Writer { editor: Some(stand_in.clone()), ..fx.writer() });
+        let (run, undone) = fx.blocking(move || {
+            ledger.record(&record).unwrap();
+            (ledger.get_run(&r, "r1").unwrap(), ledger.revert_run(&open, &r, "r1", false, &Map::new(), "").unwrap())
+        });
+        assert_eq!((&run["entries"][0]["editor"]["summary"], &run["entries"][0]["editor"]["revertable"]), (&json!("placed Cube"), &json!("auto")), "{run}");
+        assert_eq!((undone["ok"].clone(), undone["reverted"].clone()), (json!(true), json!([1])), "{undone}");
+        let calls = stand_in.calls.lock().unwrap().clone();
+        assert!(calls[0].starts_with("ducky_revert_creation ") && calls[0].contains("Cube_7"), "{calls:?}");
+    }
+
     #[test]
     fn undoing_a_new_verse_file_drops_its_device_in_uefn() {
         use crate::files::editor::tests::StandIn;
@@ -1679,7 +1706,7 @@ mod tests {
                 before_hash: String::new(), after_hash: content_hash("copy\n"), existed_before: true, tool: "Edit".into(), writer,
                 ctx: Some(Ctx { run_id: "r1".into(), ..Ctx::agent("c1") }), ts: 0.0, lines_added: 1, lines_removed: 0,
                 decision: crate::files::writer::Decision::allow(), project_root: r.clone(), abs_path: copy, trash_token: String::new(),
-                outcome: OK.into(), reason: String::new(),
+                outcome: OK.into(), reason: String::new(), editor: Value::Null,
             };
             ledger.record(&record).unwrap();
             let run = ledger.get_run(&r, "r1").unwrap();

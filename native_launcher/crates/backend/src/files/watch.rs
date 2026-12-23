@@ -266,6 +266,7 @@ impl HumanWatch {
             trash_token: String::new(),
             outcome: "ok".into(),
             reason: String::new(),
+            editor: Value::Null,
         };
         ledger.record(&record).map(|_| ())
     }

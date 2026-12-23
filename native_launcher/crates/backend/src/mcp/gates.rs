@@ -7,7 +7,9 @@
 //! 3. a write waits while the chat has a question open (`rpc.wait_for_question_answers`);
 //! 4. an unnamed chat names itself first (`chat_title.require_self_name`);
 //! 5. after the call: a check that passed is kept as the run's evidence
-//!    (`verify_evidence.record_result`) and the call is counted (`usage_stats.tool_done`).
+//!    (`verify_evidence.record_result`), a plugin's or Epic's change goes into the run's
+//!    Changes (`tool_record.record_tool_result`) and the call is counted
+//!    (`usage_stats.tool_done`).
 //!
 //! Each refusal is the words Python's exception carries: the agent reads them as the
 //! call's error text. The tools in the table are all bare names (no `ducky_call_tool`,
@@ -327,13 +329,29 @@ pub fn tool_call_props(name: &str, conv_id: &str, result: &Value, seconds: f64, 
     props
 }
 
-/// After the call: keep a passed check for the run, and count the call.
+/// The program behind a tool whose changes nothing else writes down (`plugin_for_tool`): the
+/// plugin that owns it, "uefn" for Epic's, "ducky" for another nested server's. None: a
+/// built-in tool, which journals its own.
+fn changes_as(name: &str) -> Option<String> {
+    if let Some((server, _)) = name.split_once("__") {
+        return Some(if server == "unreal" { "uefn" } else { "ducky" }.to_string());
+    }
+    let rows = crate::plugins::pool()?.for_tool(name).cached_tools();
+    rows.iter().find(|row| row["name"] == name).map(|row| Some(pystr(&row["plugin"])).filter(|p| truthy(&row["plugin"]) && !p.is_empty()).unwrap_or_else(|| "ducky".into()))
+}
+
+/// After the call: keep a passed check for the run, list what it changed, and count the call.
 pub async fn after(api: &Api, name: &str, arguments: &Value, identity: &Value, result: &Value, started: Instant, timed_out: bool) {
     let scope = (field(identity, "conv_id"), field(identity, "run_id"));
     if !timed_out {
         crate::agent::turn::evidence::record_result(&crate::app_data_dir(), &scope, name, arguments, result).await;
     }
     let mut props = tool_call_props(name, &scope.0, result, started.elapsed().as_secs_f64(), timed_out);
+    if let Some(program) = Some(scope.1).filter(|run| !run.is_empty() && !timed_out).and_then(|_| changes_as(name)) {
+        // Beside the answer: the journal never holds up a tool's reply.
+        let (who, name, args, said, ok) = (identity.clone(), name.to_string(), arguments.clone(), first_text(result), props["ok"] == true);
+        tokio::spawn(async move { crate::files::tool_record::record_tool_result(who, &name, &args, &said, ok, &program).await });
+    }
     if let Some(inner) = failed_epic_tool(name, arguments, &props) {
         props.insert("inner".into(), json!(inner));
     }
@@ -568,6 +586,14 @@ mod tests {
         let mut row = failed;
         row.insert("inner".into(), json!("addtoscenefromclass"));
         assert_eq!(crate::api::usage::validate("tool.call", &row).unwrap()["inner"], "addtoscenefromclass");
+    }
+
+    #[test]
+    fn epics_and_nested_tools_are_listed_as_changes_and_built_in_ones_list_their_own() {
+        assert_eq!(changes_as("unreal__call_tool").as_deref(), Some("uefn"));
+        assert_eq!(changes_as("my-site__blog_create_post").as_deref(), Some("ducky"));
+        assert_eq!(changes_as("workspace_write_file"), None);
+        assert_eq!(changes_as("ducky_terminal_run"), None);
     }
 
     #[tokio::test]

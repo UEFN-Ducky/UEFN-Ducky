@@ -5,6 +5,7 @@
 //! the command, beside it.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
@@ -12,7 +13,7 @@ use serde_json::{json, Map, Value};
 
 use super::editor_ops::{classify, slot_path, usable_ident, OpSpec, MUT_OPAQUE, MUT_READ, REVERT_AUTO, REVERT_MANUAL, REVERT_NONE};
 use crate::files::paths::content_hash;
-use crate::files::writer::{Decision, WriteRecord, SOURCE_AGENT};
+use crate::files::writer::{Ctx, Decision, WriteRecord, SOURCE_AGENT};
 use crate::store::pyjson::{pystr, truthy};
 
 pub const OK: &str = "ok";
@@ -214,6 +215,35 @@ pub fn records(identity: &Value, command: &str) -> bool {
     !field(identity, "run_id").is_empty() && classify(command).mutates != MUT_READ
 }
 
+/// The journal's record of `change`: what it did, and (`editor`) how to undo it.
+pub fn write_record(change: &EditorChange, writer: Map<String, Value>, ctx: Option<Ctx>, project_root: PathBuf) -> WriteRecord {
+    let before = if change.before.is_null() { String::new() } else { dumps(&change.before) };
+    let after = if change.outcome == OK { dumps(&json!({"params": change.params, "after": change.after, "created": change.created})) } else { String::new() };
+    WriteRecord {
+        op: "editor".into(),
+        path: change.slot.clone(),
+        from_path: String::new(),
+        before_hash: if before.is_empty() { String::new() } else { content_hash(&before) },
+        after_hash: if after.is_empty() { String::new() } else { content_hash(&after) },
+        existed_before: !change.before.is_null(),
+        before,
+        after,
+        tool: change.command.clone(),
+        writer,
+        ctx,
+        ts: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or_default(),
+        lines_added: 0,
+        lines_removed: 0,
+        decision: Decision::allow(),
+        project_root,
+        abs_path: Default::default(),
+        trash_token: String::new(),
+        outcome: change.outcome.into(),
+        reason: change.reason.clone(),
+        editor: payload(change),
+    }
+}
+
 /// `record` + `JournalEditorObserver.on_editor_change`. Never fails the command.
 pub async fn record(identity: Value, command: String, params: Value, body: Value, ok: bool, error: String) {
     if !records(&identity, &command) {
@@ -236,33 +266,7 @@ pub async fn record(identity: Value, command: String, params: Value, body: Value
         writer.insert(key.into(), json!(value));
     }
     writer.insert("tool".into(), json!(command));
-    let applied = change.outcome == OK;
-    let before = if change.before.is_null() { String::new() } else { dumps(&change.before) };
-    let after = if applied { dumps(&json!({"params": change.params, "after": change.after, "created": change.created})) } else { String::new() };
-    // ponytail: the `editor` payload ([`payload`]) is not on `WriteRecord` yet, so the
-    // journal row's `editor` is null; the after-blob still carries params/after/created.
-    let record = WriteRecord {
-        op: "editor".into(),
-        path: change.slot.clone(),
-        from_path: String::new(),
-        before_hash: if before.is_empty() { String::new() } else { content_hash(&before) },
-        after_hash: if after.is_empty() { String::new() } else { content_hash(&after) },
-        existed_before: !change.before.is_null(),
-        before,
-        after,
-        tool: command.clone(),
-        writer,
-        ctx: writing.ctx.clone(),
-        ts: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or_default(),
-        lines_added: 0,
-        lines_removed: 0,
-        decision: Decision::allow(),
-        project_root: root,
-        abs_path: Default::default(),
-        trash_token: String::new(),
-        outcome: change.outcome.into(),
-        reason: change.reason.clone(),
-    };
+    let record = write_record(&change, writer, writing.ctx.clone(), root);
     let journaled = tokio::task::spawn_blocking(move || journal.record(&record)).await;
     if !matches!(journaled, Ok(Ok(_))) {
         return;

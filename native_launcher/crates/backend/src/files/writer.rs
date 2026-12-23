@@ -193,6 +193,9 @@ pub struct WriteRecord {
     /// ok | blocked | failed: anything but ok changed nothing.
     pub outcome: String,
     pub reason: String,
+    /// An editor change's command, targets and how to undo it (`editor_record::payload`);
+    /// null for a file.
+    pub editor: Value,
 }
 
 impl WriteRecord {
@@ -579,6 +582,7 @@ impl Writer {
             trash_token: String::new(),
             outcome: "ok".into(),
             reason: String::new(),
+            editor: Value::Null,
         };
         match &change.op {
             Op::Write { content, .. } | Op::Create { content } => {
