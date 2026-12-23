@@ -65,7 +65,7 @@ jobs:
       - uses: actions/setup-python@v5
         if: inputs.ref != ''
         with:
-          python-version: "3.13"
+          python-version: "3.13.17"
       - uses: actions/setup-node@v5
         if: inputs.ref != ''
         with:

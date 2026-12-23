@@ -41,7 +41,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v5
-        with: { python-version: "3.13" }
+        with: { python-version: "3.13.17" }
       - run: python -m pip install pytest pytest-timeout pyyaml
       - run: python -m pytest build/linux/deb build/linux/rpm build/linux/flatpak build/linux/aur -q -p no:cacheprovider
 
@@ -141,7 +141,7 @@ jobs:
           echo "STARTED_AT=$(date -u +%FT%TZ)" >> "$GITHUB_ENV"
 
       - uses: actions/setup-python@v5
-        with: { python-version: "3.13" }
+        with: { python-version: "3.13.17" }
 
       - name: Runner capabilities
         id: probe
