@@ -429,7 +429,7 @@ mod tests {
         assert_eq!(remembered(s.chat(0).sandbox), ["team-dev"]);
         // A later stack gets these from its model (stacks.rs `attach_networks`), not a second join.
         let stacks = include_str!("stacks.rs");
-        assert!(stacks.contains("networks::remembered(ctx.sandbox)") && stacks.contains("attach_networks(&mut checked, &joined)"));
+        assert!(stacks.contains("let joined = networks::verified(&networks::Ledger::beside(ctx.sandbox), &me);") && stacks.contains("attach_networks(&mut checked, &joined)"));
     }
 
     #[test]

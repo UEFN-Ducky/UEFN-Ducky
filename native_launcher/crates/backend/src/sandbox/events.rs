@@ -248,11 +248,12 @@ impl Store {
     /// Why `service` is not running, what changed before, the next safe actions and links.
     pub fn diagnose(&self, reader: Reader, owner: &str, project: &str, service: &str) -> Result<Value, String> {
         let all = self.events(reader, owner, project)?;
-        // A job's end counts too (`ok` set): a start or pull that failed is often the only
-        // trace a service left; its `started` line and a cancel someone asked for carry none.
+        // A job's or build's end counts too (`ok` set): a start, pull or build that failed is
+        // often the only trace a service left; a job's `started` line and a cancel someone
+        // asked for carry none, nor does the build a service runs from now.
         let status = all.iter().rev().find(|e| {
             e.draft.service == service
-                && (matches!(e.draft.kind, Kind::Health | Kind::Exit | Kind::Lifecycle) || (e.draft.kind == Kind::Operation && e.draft.ok.is_some()))
+                && (matches!(e.draft.kind, Kind::Health | Kind::Exit | Kind::Lifecycle) || (matches!(e.draft.kind, Kind::Operation | Kind::Build) && e.draft.ok.is_some()))
         });
         let Some(failure) = status.filter(|e| failed(e)) else {
             return Ok(json!({"service": service, "state": if status.is_some() { "ok" } else { "unknown" }}));

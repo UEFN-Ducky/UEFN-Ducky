@@ -1149,8 +1149,9 @@ mod tests {
             assert!(src.contains(&["super::inventory::", read].concat()), "{read}");
         }
         assert!(!["rows", "keep", "podman"].iter().any(|stub| src.contains(&["fn no_", stub].concat())));
-        // A cold cache: no rows, nothing probed; a cap for a row it doesn't know is refused.
-        assert!((d.services)().is_empty() && (d.limit_rows)("cold-chat").is_empty());
+        // A cold cache: no rows of that chat (another test's services may be in it now), nothing
+        // probed; a cap for a row it doesn't know is refused.
+        assert!((d.services)().iter().all(|s| s.owner != "cold-chat") && (d.limit_rows)("cold-chat").is_empty());
         assert!((d.keep)("cold-chat", "db", 512, 1.0).unwrap_err().starts_with("not_found:"));
     }
 
