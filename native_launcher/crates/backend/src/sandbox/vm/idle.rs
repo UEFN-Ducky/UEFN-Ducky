@@ -1,8 +1,9 @@
 //! When Ducky's VM machine may stop: holds keep it up (every box terminal, app, MCP
-//! session, git, image, stack or cluster command takes one while it runs), the idle time
-//! from Settings with none stops it unless a container is working, and the app's shutdown
-//! stops it too. A machine an earlier run left up gets the same timer. A lease is a hold
-//! with an end: it runs out by itself, so a holder that went away can't keep the machine up.
+//! session, git, image, stack or cluster command takes one while it runs), and the idle time
+//! from Settings with none stops it unless a container is working. Closing the app leaves it
+//! on (`teardown::shutdown` says why); a machine an earlier run left up gets the same timer. A
+//! lease is a hold with an end: it runs out by itself, so a holder that went away can't keep
+//! the machine up.
 //! The clock is passed in, so tests never sleep minutes.
 
 use std::collections::HashMap;

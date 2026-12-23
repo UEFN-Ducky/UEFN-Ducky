@@ -113,42 +113,15 @@ async fn chat_with(api: Option<&Arc<Api>>, conv_id: &str, why: Why, sweep: Sweep
     answer
 }
 
-/// Ducky quitting: every chat's programs and forwards, then Ducky's VM and cluster machine
-/// are told to stop; how many programs there were.
+/// Ducky quitting: every chat's programs and forwards; how many programs there were. Its VM and
+/// cluster machine stay on, and the next Ducky's idle watch stops them. A stop sent from here
+/// outlives this process, and a Ducky opened again right away started the machine in the middle
+/// of it ("All pipe instances are busy", Dec 2026): first a start has to wait for such a stop.
 pub async fn shutdown() -> usize {
     debug_assert!(!steps(Why::Shutdown).worktrees);
     relay::close_all();
     super::stop_background_images(None).await;
-    let ended = programs::stop_everything().await;
-    // After the image runs and programs ended, so they no longer count as work on the VM.
-    stop_machines(restarting_for_update());
-    ended
-}
-
-/// An update closes this version to start the next one, which uses the machines at once:
-/// they stay up for it. The installer's update says so in its progress on every OS; the
-/// background updater's switch keeps its phase to itself, so that restart is not seen here.
-fn restarting_for_update() -> bool {
-    crate::api::update::setup::snapshot()["stage"] == "restarting"
-}
-
-/// Send both machines' stops on blocking threads and go on: the shutdown itself never waits
-/// for a stop (`serve` gives it 15 s). The backend's runtime does, at its very end, for a stop
-/// that has begun, until the launcher ends the process 5 s after its bye (the supervisor's
-/// `SHUTDOWN_GRACE`); the stop's own child process (`podman machine stop`, `limactl stop`)
-/// then finishes by itself. Each keeps its idle stop's rule: a working
-/// container, a cluster, a job in flight or another Ducky keeps it on. False, and nothing
-/// sent, when an update restarts Ducky.
-fn stop_machines(restarting: bool) -> bool {
-    if restarting {
-        return false;
-    }
-    drop(tokio::task::spawn_blocking(super::vm::idle::at_shutdown));
-    drop(tokio::task::spawn_blocking(|| {
-        let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return false };
-        runtime.block_on(super::vm::cluster::shutdown())
-    }));
-    true
+    programs::stop_everything().await
 }
 
 /// Close every terminal whose folder is inside this chat's sandbox and wait (5 s at most) for
@@ -305,26 +278,16 @@ mod tests {
         assert!(!steps(Why::Cancel).programs, "a cancelled turn keeps them, like launched apps");
     }
 
+    /// A machine's stop outlives the process that sent it, and no start waits for one another
+    /// process sent: quitting and opening Ducky again failed on it. A stop at close comes back
+    /// together with that wait.
     #[test]
-    fn quitting_sends_the_machines_stops_after_the_programs_and_never_waits() {
+    fn quitting_leaves_the_machines_to_the_idle_watch() {
         let source = include_str!("teardown.rs");
-        let body = |head: &str| {
-            let at = &source[source.find(head).unwrap()..];
-            at[..at.find("\n}\n").unwrap()].to_string()
-        };
-        let quit = body("pub async fn shutdown() -> usize {");
-        let (programs, machines) = (quit.find("programs::stop_everything().await").unwrap(), quit.find("stop_machines(restarting_for_update())").unwrap());
-        assert!(programs < machines, "{quit}");
-        let stop = body("fn stop_machines(");
-        assert!(stop.contains("spawn_blocking(super::vm::idle::at_shutdown)") && stop.contains("super::vm::cluster::shutdown()"), "{stop}");
-        assert!(!stop.contains(".await"), "the shutdown never waits for a stop: {stop}");
-    }
-
-    #[tokio::test]
-    async fn an_update_restart_leaves_the_machines_alone() {
-        assert!(!stop_machines(true));
-        // A plain close sends them; here no machine is up, so nothing stops.
-        assert!(stop_machines(false));
+        let quit = &source[source.find("pub async fn shutdown() -> usize {").unwrap()..];
+        let quit = &quit[..quit.find("\n}\n").unwrap()];
+        assert!(quit.contains("programs::stop_everything().await"), "{quit}");
+        assert!(!["at_shutdown", "cluster::", "stop_now", "stop_at_close"].iter().any(|stop| quit.contains(stop)), "{quit}");
     }
 
     #[test]
