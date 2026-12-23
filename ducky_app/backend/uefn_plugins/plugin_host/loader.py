@@ -83,7 +83,8 @@ _PLUGIN_LOAD_LOCKS_GUARD = threading.Lock()
 def _plugin_load_lock(pid: str) -> threading.RLock:
     """One loader per plugin at a time. Oct 29 2026: a Store reload and the repair worker both
     loaded Blender; a compiled backend's module init can't run twice at once (access violation
-    in python313.dll), and two register() passes duplicated its contributions."""
+    in python313.dll), and two register() passes duplicated its contributions. Two different
+    compiled plugins still load one at a time: backends._COMPILED_INIT_LOCK."""
     with _PLUGIN_LOAD_LOCKS_GUARD:
         return _PLUGIN_LOAD_LOCKS.setdefault(pid, threading.RLock())
 
@@ -711,7 +712,8 @@ def _load_one(pid: str, root: Path, manifest: dict[str, Any], *, register: bool 
     # One import + register() per plugin at a time. The Store's enable worker and the
     # repair pass can reach here together; a compiled backend initialised twice at once
     # aborts the whole app (Python source only ran twice). The second loader waits, then
-    # finds the plugin registered.
+    # finds the plugin registered. Compiled backends of different plugins also wait for
+    # each other, inside _import_compiled_backend (one process-wide lock).
     lock = _backend_load_lock(pid)
     if not lock.acquire(timeout=_BACKEND_LOAD_WAIT_S):
         _log.warning("Plugin %s: still loading elsewhere after %ss; skipped", pid, _BACKEND_LOAD_WAIT_S)

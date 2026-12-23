@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -61,7 +64,59 @@ def _pyd_identity(pyd: Path) -> str:
         return str(pyd)
 
 
+# One compiled backend loads at a time in the whole process. The per-plugin locks in
+# loader.py still let two different plugins run their native init together: Nov 24 to
+# Dec 9 2026, 8 crashes in python313.dll, every one while Account and Google loaded at
+# once. Reentrant: a plugin's init that loads another compiled plugin can't deadlock.
+_COMPILED_INIT_LOCK = threading.RLock()
+
+
+def _native_init_record_path() -> Path:
+    """This process's record of the compiled init running now. Not ``.json``: crash_guard
+    reads every ``.json`` in that folder as a load marker."""
+    return _markers_dir() / f"native-init.{os.getpid()}.native"
+
+
+def _write_native_init_record(pid: str, manifest: dict[str, Any], pyd: Path) -> Path | None:
+    """Name the plugin and file whose native init starts now, flushed to disk first: a crash
+    inside it takes the process down before any log line is written. Best-effort."""
+    path = _native_init_record_path()
+    record = {
+        "plugin": pid,
+        "version": str(manifest.get("version") or ""),
+        "file": pyd.name,
+        "process": os.getpid(),
+        "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(record))
+            fh.flush()
+            os.fsync(fh.fileno())
+    except OSError:
+        _log.debug("could not write the compiled init record for %s", pid, exc_info=True)
+        return None
+    _log.info("Plugin %s: loading compiled backend %s", pid, pyd.name)
+    return path
+
+
+def _clear_native_init_record(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _import_compiled_backend(pid: str, root: Path, manifest: dict[str, Any]) -> Any:
+    """Load a plugin's compiled backend, one plugin at a time (``_COMPILED_INIT_LOCK``)."""
+    with _COMPILED_INIT_LOCK:
+        return _import_compiled_backend_locked(pid, root, manifest)
+
+
+def _import_compiled_backend_locked(pid: str, root: Path, manifest: dict[str, Any]) -> Any:
     """Load a plugin's Nuitka-compiled backend extension module.
 
     The .pyd is loaded from the plugin root under the name it was built with: its own
@@ -114,7 +169,12 @@ def _import_compiled_backend(pid: str, root: Path, manifest: dict[str, Any]) -> 
     mod = importlib.util.module_from_spec(spec)
     sys.modules[module_name] = mod
     _COMPILED_LOADED[module_name] = (mod, _pyd_identity(pyd))  # before exec: a failed init is still mapped
-    spec.loader.exec_module(mod)
+    record = _write_native_init_record(pid, manifest, pyd)
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        # A Python error still clears it; only a crash of the process leaves it behind.
+        _clear_native_init_record(record)
     sys.modules[base_name] = mod  # the plugin's unload()/lookups reach the newest copy
     return mod
 
@@ -292,6 +352,7 @@ def sweep_orphan_compiled_folders() -> None:
 
 # Names from the rest of the host, bound after every definition above so the host
 # modules can import each other in any order.
+from backend.uefn_plugins.plugin_host.crash_guard import _markers_dir  # noqa: E402
 from backend.uefn_plugins.plugin_host.loader import backend_module_name  # noqa: E402
 from backend.uefn_plugins.plugin_host.state import (  # noqa: E402
     _COMPILED_LOADED,
