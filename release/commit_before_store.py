@@ -6,7 +6,10 @@ Store deploy refuses to run on a dirty tree. Built zips/exes and secrets stay ou
 from __future__ import annotations
 
 import json
+import os
+import re
 import subprocess
+import sys
 from pathlib import Path
 
 _SKIP_DIR_NAMES = frozenset(
@@ -83,8 +86,11 @@ def _commit_message(root: Path, changelog: str) -> str:
     return "Commit working tree before UEFN Ducky Store publish."
 
 
-def commit_and_push_before_publish(root: Path, changelog: str = "") -> None:
-    """Add/commit/push every shippable file. Abort if anything real stays dirty."""
+def commit_and_push_before_publish(root: Path, changelog: str = "", tag: str | None = None) -> None:
+    """Add/commit/push every shippable file. Abort if anything real stays dirty.
+
+    Then tag the pushed commit (``tag``; None = ``release_tag(root)``, "" = no tag). A tag
+    that fails is printed and never fails the release."""
     root = root.resolve()
     inside = _git(root, "rev-parse", "--is-inside-work-tree", check=False)
     if inside.returncode != 0 or inside.stdout.strip() != "true":
@@ -126,6 +132,61 @@ def commit_and_push_before_publish(root: Path, changelog: str = "") -> None:
     else:
         print("no origin remote — Store zip is from this committed HEAD only")
 
+    name = release_tag(root) if tag is None else tag
+    if name:
+        tag_release(root, name, push="origin" in remote)
+
+
+# The desktop app's version; a plugin clone has none and gets no tag.
+_APP_INIT = Path("ducky_app") / "frontend" / "__init__.py"
+_VERSION_RE = re.compile(r"(?m)^__version__\s*=\s*[\"']([^\"']+)[\"']")
+
+
+def release_tag(root: Path, platform: str = "") -> str:
+    """``v<version>-<platform>`` for the app clone at ``root`` (platform: the argument, else
+    DUCKY_RELEASE_PLATFORM, else windows). "" when ``root`` holds no app version."""
+    try:
+        m = _VERSION_RE.search((root / _APP_INIT).read_text(encoding="utf-8"))
+    except OSError:
+        return ""
+    if not m:
+        return ""
+    platform = (platform or os.environ.get("DUCKY_RELEASE_PLATFORM") or "windows").strip()
+    return f"v{m.group(1).strip()}-{platform}"
+
+
+def tag_release(root: Path, tag: str, commit: str = "HEAD", push: bool = True) -> bool:
+    """Tag ``commit`` as ``tag`` and push the tag to origin. Dec 2026: nothing recorded which
+    build held which fix. The release is already live when this runs, so every failure is
+    printed and answered False, never raised."""
+    try:
+        sha = _git(root, "rev-parse", "--verify", "-q", f"{commit}^{{commit}}", check=False).stdout.strip()
+        if not sha:
+            print(f"release tag {tag} not made: no commit {commit} (the release itself is fine)")
+            return False
+        have = _git(root, "rev-parse", "--verify", "-q", f"refs/tags/{tag}^{{commit}}", check=False).stdout.strip()
+        if have and have != sha:
+            print(f"release tag {tag} not moved: it already names {have[:12]}, not {sha[:12]} "
+                  "(the release itself is fine)")
+            return False
+        if not have:
+            made = _git(root, "tag", tag, sha, check=False)
+            if made.returncode != 0:
+                print(f"release tag {tag} failed (the release itself is fine): "
+                      + (made.stderr or made.stdout).strip())
+                return False
+        if push:
+            pushed = _git(root, "push", "origin", f"refs/tags/{tag}", check=False)
+            if pushed.returncode != 0:
+                print(f"release tag {tag} made here but not pushed (the release itself is fine): "
+                      + (pushed.stderr or pushed.stdout).strip())
+                return False
+        print(f"tagged {sha[:12]} as {tag}" + (" and pushed the tag" if push else ""))
+        return True
+    except Exception as exc:  # noqa: BLE001 - a tag must never fail a live release
+        print(f"release tag {tag} failed (the release itself is fine): {exc}")
+        return False
+
 
 PUSH_TRIES = 3
 
@@ -166,4 +227,8 @@ def _self_check() -> None:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "--tag":
+        # Tag an older release by hand: --tag v1.2.551-windows <commit that was built>
+        ok = tag_release(Path.cwd(), sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "HEAD")
+        raise SystemExit(0 if ok else 1)
     _self_check()
