@@ -76,7 +76,8 @@ pub fn waiting(root: &Path, made_before: f64, settle_s: f64) -> bool {
 /// Seal for `account` every copy of ducky.db started before `made_before`; a snapshot
 /// keeps only `account`'s plugin search records. One written in the last `settle_s`
 /// seconds may still be being written: it is left for the next run. Returns how many
-/// were sealed.
+/// were sealed. Copies made since stay plain, so a damaged ducky.db, whose own file holds
+/// the key these need, is restored from one of those (`migrate::restore_snapshot`).
 pub fn seal(root: &Path, account: &str, public: &[u8; 32], made_before: f64, settle_s: f64) -> usize {
     let now = now();
     let snapshots = fs::canonicalize(root.join(SNAPSHOTS)).ok();

@@ -345,8 +345,14 @@ fn replace_retrying(src: &Path, dst: &Path) -> std::io::Result<()> {
 /// `db.restore_snapshot`: the newest plain snapshot copied over a damaged ducky.db, whose
 /// files are kept beside it as `*.corrupt`; the snapshot used. When none can be copied,
 /// the files are put back as they were.
-/// ponytail: a snapshot sealed for an account is not opened here (Python opens the newest
-/// one the account can when no plain one exists); plain ones are kept once chats are sealed.
+///
+/// Only plain snapshots are used. A sealed one needs its account's private key and login,
+/// and both live in the damaged file this replaces. One is never needed: only copies made
+/// before an account's rows were sealed get sealed (`backups::seal`), the copy made right
+/// after that stays plain (`seal_pending::keep_a_plain_snapshot`), and so does every daily
+/// and pre-upgrade copy since. The rotation keeps the newest, so the newest are plain.
+/// When only sealed ones are left (that plain copy failed and no daily one ran since), the
+/// reason says so: the Database tab opens one once ducky.db is back and the account signs in.
 fn restore_snapshot(path: &Path) -> Result<PathBuf> {
     let folder = path.parent().ok_or_else(|| Error("the database has no folder".into()))?;
     let found = snapshots(&folder.join(SNAPSHOT_DIR_NAME));
@@ -357,9 +363,17 @@ fn restore_snapshot(path: &Path) -> Result<PathBuf> {
     if held_elsewhere(path) {
         return Err(Error("ducky.db failed its integrity check while another process has it open; it is restored when nothing holds it".into()));
     }
-    // The first snapshot that passes the full check, newest first; none: nothing is moved.
-    let Some(good) = found.into_iter().map(|(snapshot, _)| snapshot).find(|s| !super::sealed_file::is_sealed_file(s) && snapshot_passes(s)) else {
-        return Err(Error("ducky.db failed its integrity check and no snapshot here passes its own".into()));
+    // The first plain snapshot that passes the full check, newest first; none: nothing is moved.
+    let (sealed, plain): (Vec<PathBuf>, Vec<PathBuf>) = found.into_iter().map(|(snapshot, _)| snapshot).partition(|s| super::sealed_file::is_sealed_file(s));
+    let Some(good) = plain.into_iter().find(|s| snapshot_passes(s)) else {
+        if sealed.is_empty() {
+            return Err(Error("ducky.db failed its integrity check and no snapshot here passes its own".into()));
+        }
+        return Err(Error(format!(
+            "ducky.db failed its integrity check and no plain snapshot here passes its own; the snapshots left ({}) are sealed for an account, \
+             and the key that opens them is in the damaged file. Nothing was moved: sign in on a working ducky.db and restore one from Settings → Database.",
+            sealed.len()
+        )));
     };
     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
     // An earlier failed restore's `*.corrupt` (the person's real data) is never replaced.
@@ -993,6 +1007,34 @@ mod tests {
         assert!(why.starts_with(&good.file_name().unwrap().to_string_lossy().into_owned()), "{why}");
         assert_eq!(fs::read(dir.0.join("ducky.db.corrupt")).unwrap(), b"an older damaged copy", "never replaced");
         assert_eq!(fs::read(dir.0.join("ducky.db.corrupt-2")).unwrap(), garbage);
+    }
+
+    #[test]
+    fn a_sealed_snapshot_is_never_opened_and_the_reason_names_it_when_no_plain_one_passes() {
+        let dir = Dir::new("sealed-only");
+        ensure(&dir.db()).unwrap();
+        let (sealed, plain) = {
+            let conn = Connection::open(dir.db()).unwrap();
+            let sealed = vacuum_into(&conn, &dir.0, "-before-sealing").unwrap();
+            std::thread::sleep(Duration::from_millis(1100));
+            conn.execute("INSERT INTO meta(key, value, updated) VALUES ('kept', 'yes', 0)", []).unwrap();
+            (sealed, vacuum_into(&conn, &dir.0, "-sealed").unwrap())
+        };
+        assert!(super::super::sealed_file::seal_file(&sealed, "acct-1", &[9u8; 32]).unwrap());
+        let garbage = b"the person's damaged data".repeat(200);
+        let _ = fs::remove_file(dir.0.join("ducky.db-wal"));
+        let _ = fs::remove_file(dir.0.join("ducky.db-shm"));
+        fs::write(dir.db(), &garbage).unwrap();
+        // The plain copy made after sealing is the one restored.
+        assert_eq!(ensure(&dir.db()), Ok(head()));
+        assert!(meta(&dir.db(), LAST_RESTORE_KEY).unwrap().starts_with(&plain.file_name().unwrap().to_string_lossy().into_owned()));
+        // Only the sealed one left: nothing moves, and the reason says why.
+        fs::remove_file(&plain).unwrap();
+        fs::write(dir.db(), &garbage).unwrap();
+        let err = ensure(&dir.db()).unwrap_err();
+        assert!(err.0.contains("the snapshots left (1) are sealed for an account") && err.0.contains("sign in"), "{err}");
+        assert_eq!(fs::read(dir.db()).unwrap(), garbage);
+        assert!(sealed.is_file());
     }
 
     #[test]
