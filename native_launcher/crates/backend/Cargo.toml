@@ -73,6 +73,8 @@ ab_glyph = "0.2"
 lopdf = "0.48"
 # The system save box of a skill-pack export (port_more/calls.rs).
 dialogs = { path = "../dialogs" }
+# 'Start with Windows' and the uefn-ducky:// link, written at each start (panel_chats/agent_settings.rs).
+autostart = { path = "../autostart" }
 # Terminals run their shell on a ConPTY (Windows) or a pty: prompts, resize, Ctrl+C (terminals/session.rs).
 portable-pty = "0.9"
 # Kubernetes files and stacks are YAML (S7.8): serde_yaml's maintained fork.
@@ -94,6 +96,10 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Network
 # Sandbox walls (sandbox/walls): Microsoft's MXC. ProcessContainer is built in on Windows,
 # no feature needed. Telemetry is off through .cargo/config.toml's [env].
 mxc-sdk = "=1.2.0"
+
+# A sign-out and a shutdown send a signal there; Windows ends the backend through the launcher (lib.rs).
+[target.'cfg(unix)'.dependencies]
+tokio = { version = "1", features = ["signal"] }
 
 # The sealing master key, where Python's `keyring` keeps it (store/seal.rs): the Keychain
 # on macOS, Secret Service over D-Bus (pure Rust, no libdbus) on Linux.
