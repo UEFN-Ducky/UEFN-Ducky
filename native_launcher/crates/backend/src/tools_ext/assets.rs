@@ -1,9 +1,11 @@
 //! `uefn/assets.py`'s tools that are more than one send: `list_assets` and `search_assets`
 //! refuse the Content Drawer's "Fortnite" gallery, which is no Asset Registry mount;
 //! `delete_asset` remembers the editor's refusals and drops Lore's pending add of a gone
-//! asset; `delete_project_folder` drops the tree's pending adds around the delete.
+//! asset; `delete_project_folder` drops the tree's pending adds after the delete. Both
+//! drops run after the answer ([`queue_lore`]).
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,7 +15,8 @@ use crate::store::pyjson::{pystr, truthy};
 use crate::tools::core::{answer, arg_bool, tool_json, REPOS};
 use crate::tools::Run;
 use crate::tools_uefn::spec::{coerce, params, send, Arg, Simple, Ty, R, V};
-use crate::verse_editor::{lore_ffi::Ffi, lore_host};
+use crate::files::editor::{drop_lore_orphans_with, Lore};
+use crate::verse_editor::lore_host;
 
 pub fn tools() -> HashMap<&'static str, Run> {
     HashMap::from([
@@ -102,9 +105,14 @@ async fn panel_project_root() -> String {
     settings.load_fields().await.map(|f| pystr(f.get("uefn_project_root").unwrap_or(&Value::Null)).trim().to_string()).unwrap_or_default()
 }
 
-/// One Lore call off the async threads (Lore's library and the disk block).
-async fn lore<T: Send + 'static>(work: impl FnOnce(&Ffi) -> T + Send + 'static) -> Result<T, String> {
-    tokio::task::spawn_blocking(move || work(&Ffi { data_dir: crate::app_data_dir() })).await.map_err(|err| err.to_string())
+/// Lore's clean-up of what a delete removed (`prefix`), queued on the island's one
+/// clean-up: Lore's status scans the whole island and has no time limit, so it never holds
+/// the answer. `lore` None is Lore's library.
+fn queue_lore(root: &str, prefix: String, lore: Option<Lore>) -> Value {
+    if root.is_empty() {
+        return json!({"skipped": "no_project"});
+    }
+    if drop_lore_orphans_with(Path::new(root), &[prefix], lore) { json!({"ok": true, "queued": true}) } else { json!({"skipped": "no_lore"}) }
 }
 
 /// `_SAME_ANSWER_S`: a refusal repeated inside this is "nothing changed".
@@ -174,16 +182,8 @@ async fn delete_asset(args: Value, identity: Value) -> Value {
             return Ok(tool_json(&result, pretty));
         }
         SAID_NO.lock().unwrap_or_else(|e| e.into_inner()).remove(&chat_key(&identity, &asset_path));
-        // `_lore_after_gone`.
-        let root = panel_project_root().await;
-        let gone = if root.is_empty() {
-            json!({"skipped": "no_project"})
-        } else if !lore_host::has_lore(&root) {
-            json!({"skipped": "no_lore"})
-        } else {
-            let path = asset_path.clone();
-            lore(move |ffi| lore_host::after_asset_gone(ffi, &root, &path)).await??
-        };
+        // `_lore_after_gone`: the asset's file is gone, so its pending add is an orphan.
+        let gone = queue_lore(&panel_project_root().await, lore_host::content_rel_from_asset_path(&asset_path), None);
         Ok(tool_json(&with_lore(result, gone), pretty))
     };
     answer("delete_asset", out.await)
@@ -197,14 +197,11 @@ async fn delete_project_folder(args: Value, identity: Value) -> Value {
         let rel = lore_host::content_rel_from_asset_path(&directory);
         let folder = if rel.to_lowercase().ends_with(".uasset") { rel[..rel.len() - ".uasset".len()].to_string() } else { rel };
         let lored = !root.is_empty() && lore_host::has_lore(&root);
-        if lored {
-            let (root, folder) = (root.clone(), folder.clone());
-            lore(move |ffi| lore_host::drop_pending_adds(ffi, &root, &[folder])).await??;
-        }
+        // UEFN's delete goes first and alone: Lore drops the tree's pending adds after it,
+        // once its files are gone, never while UEFN waits.
         let result = send(&identity, "delete_project_folder", &json!({"directory": directory}), None).await?;
         if ok_of(&result) && lored {
-            let orphans = lore(move |ffi| lore_host::drop_missing_orphans(ffi, &root, &[folder])).await??;
-            return Ok(tool_json(&with_lore(result, orphans), pretty));
+            return Ok(tool_json(&with_lore(result, queue_lore(&root, folder, None)), pretty));
         }
         Ok(tool_json(&result, pretty))
     };
@@ -229,6 +226,31 @@ mod tests {
         let later = no_answer(&who, "/Game/A", err, t0 + Duration::from_secs(700)).unwrap();
         assert!(later["hint"].as_str().unwrap().starts_with("Relink"));
         assert!(no_answer(&who, "/Game/A", "UEFN listener is offline", t0).is_none());
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn an_asset_delete_answers_while_the_clean_up_hangs() {
+        use crate::files::editor::{tests::StuckLore, wait_lore_tidy};
+        let root = std::env::temp_dir().join(format!("ducky-assets-tidy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".lore")).unwrap();
+        let island = root.to_string_lossy().into_owned();
+        let (lore, let_go) = StuckLore::stuck();
+        let started = Instant::now();
+        assert_eq!(queue_lore(&island, "Content/Rocks/Rock.uasset".into(), Some(lore.clone() as Lore)), json!({"ok": true, "queued": true}));
+        lore.wait_called();
+        // A folder delete while the first clean-up hangs answers too, and shares the next one.
+        assert_eq!(queue_lore(&island, "Content/Trees".into(), Some(lore.clone() as Lore)), json!({"ok": true, "queued": true}));
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert!(!wait_lore_tidy(&root, Duration::from_millis(50)));
+        drop(let_go);
+        assert!(wait_lore_tidy(&root, Duration::from_secs(5)));
+        assert_eq!(lore.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(queue_lore("", "Content/X".into(), None), json!({"skipped": "no_project"}));
+        let _ = std::fs::remove_dir_all(root.join(".lore"));
+        assert_eq!(queue_lore(&island, "Content/X".into(), None), json!({"skipped": "no_lore"}));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

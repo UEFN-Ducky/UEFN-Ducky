@@ -3,6 +3,7 @@
 //! with their Lore checks (`verse_editor/lore.rs`).
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
@@ -27,6 +28,15 @@ const CHECK_IN_RETRIES: usize = 2;
 const CHECK_IN_RETRY_WAIT: Duration = Duration::from_secs(3);
 /// `lore_cli`'s default per-call limit.
 const LORE_S: f64 = 60.0;
+/// How long a push waits for the clean-up a Verse move or delete left running.
+const TIDY_WAIT: Duration = Duration::from_secs(30);
+const TIDY_BUSY: &str = "Source control is still tidying up after the last move. Try again in a minute.";
+
+/// None once the island's clean-up has ended (waiting up to `limit`), else the answer that
+/// says so: a check-in made halfway through it fails to hash the files it drops.
+fn tidied(root: &str, limit: Duration) -> Option<Value> {
+    (!crate::files::editor::wait_lore_tidy(Path::new(root), limit)).then(|| failure(TIDY_BUSY))
+}
 
 const RESOLVE_STEPS: &str = "in the \"Conflict Resolution\" tab (\"Résolution des conflits\", next to Details) the person picks \"Keep All Current\" (\"Tout ce qui est actuel\": this PC's version) or \"Take All Incoming\" (\"Tout ce qui est entrant\": the other PC's), or \"Resolve in VS Code\" (\"Résoudre dans VS Code\") per file, then clicks \"Resolve Conflict\" (\"Résoudre conflit\"); then push (revision_push).";
 
@@ -157,6 +167,10 @@ async fn push(identity: &Value, description: &str) -> Result<Value, String> {
     let root = island_root(identity).await?;
     if root.is_empty() {
         return Ok(failure("UEFN has no island open"));
+    }
+    let island = root.clone();
+    if let Some(busy) = tokio::task::spawn_blocking(move || tidied(&island, TIDY_WAIT)).await.unwrap_or_default() {
+        return Ok(busy);
     }
     let before = lore::repo_state(&root, LORE_S).await;
     if truthy(&before["ok"]) && truthy(&before["behind"]) {
@@ -316,6 +330,32 @@ mod tests {
     fn a_pending_path_is_named_inside_the_island() {
         assert_eq!(rel("C:\\Isle\\", "c:/isle/Content/Verse/a.verse"), "Content/Verse/a.verse");
         assert_eq!(rel("C:\\Isle", "D:/other/b.verse"), "b.verse");
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_check_in_waits_for_a_running_clean_up_and_goes_on_when_it_ends() {
+        use crate::files::editor::{drop_lore_orphans_with, tests::StuckLore, Lore};
+        let root = std::env::temp_dir().join(format!("ducky-level-tidy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".lore")).unwrap();
+        let (lore, let_go) = StuckLore::stuck();
+        assert!(drop_lore_orphans_with(&root, &["Content/Verse/A".into()], Some(lore.clone() as Lore)));
+        lore.wait_called();
+        // UEFN names the island with backslashes and no trailing one.
+        let plain = root.to_string_lossy().into_owned();
+        let island = if cfg!(windows) { plain.replace('/', "\\").trim_end_matches('\\').to_string() } else { plain };
+        assert_eq!(tidied(&island, Duration::from_millis(50)), Some(failure(TIDY_BUSY)));
+        let started = Instant::now();
+        let ends = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(let_go);
+        });
+        assert_eq!(tidied(&island, Duration::from_secs(5)), None);
+        assert!(started.elapsed() >= Duration::from_millis(150), "it waited for the clean-up");
+        ends.join().unwrap();
+        assert_eq!(tidied(&island, Duration::ZERO), None, "nothing running: no wait");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -85,18 +85,25 @@ pub fn drop_lore_orphans(root: &Path, prefixes: &[String]) {
     drop_lore_orphans_with(root, prefixes, None);
 }
 
-/// [`drop_lore_orphans`] on `lore`; None is Lore's library.
-pub fn drop_lore_orphans_with(root: &Path, prefixes: &[String], lore: Option<Lore>) {
+/// One island's key, the same whichever way its path is spelled (UEFN names it with `\`,
+/// the panel with `/`).
+fn tidy_key(root: &Path) -> String {
+    normcase(&real_path(root).to_string_lossy()).trim_end_matches(['\\', '/']).to_string()
+}
+
+/// [`drop_lore_orphans`] on `lore`; None is Lore's library. True when a clean-up was queued
+/// (false: the project has no `.lore`).
+pub fn drop_lore_orphans_with(root: &Path, prefixes: &[String], lore: Option<Lore>) -> bool {
+    let key = tidy_key(root);
     let root = root.to_string_lossy().into_owned();
     if !lore_host::has_lore(&root) {
-        return;
+        return false;
     }
-    let key = normcase(&root);
     {
         let mut state = tidies();
         state.waiting.entry(key.clone()).or_default().extend(prefixes.iter().cloned());
         if !state.running.insert(key.clone()) {
-            return; // the running clean-up takes these next
+            return true; // the running clean-up takes these next
         }
     }
     let lore = lore.unwrap_or_else(|| Arc::new(crate::verse_editor::lore_ffi::Ffi { data_dir: crate::app_data_dir() }));
@@ -110,6 +117,7 @@ pub fn drop_lore_orphans_with(root: &Path, prefixes: &[String], lore: Option<Lor
         state.running.remove(&key);
         TIDY.1.notify_all();
     }
+    true
 }
 
 /// The island's clean-ups until none is queued.
@@ -133,7 +141,7 @@ fn tidy(key: &str, root: &str, lore: &(dyn Backend + Send + Sync)) {
 
 /// Waits up to `limit` for `root`'s Lore clean-up; true when none runs or is queued.
 pub fn wait_lore_tidy(root: &Path, limit: Duration) -> bool {
-    let key = normcase(&root.to_string_lossy());
+    let key = tidy_key(root);
     let deadline = Instant::now() + limit;
     let mut state = tidies();
     while state.running.contains(&key) {
@@ -397,7 +405,63 @@ pub fn delete_assets(editor: Option<&dyn Editor>, rel: &str) -> Result<(), Strin
 #[allow(clippy::disallowed_methods)]
 pub mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Mutex};
+
+    /// A source control whose status never answers until the test drops the sender.
+    pub struct StuckLore {
+        pub calls: AtomicUsize,
+        gate: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl StuckLore {
+        pub fn stuck() -> (Arc<StuckLore>, mpsc::Sender<()>) {
+            let (let_go, gate) = mpsc::channel();
+            (Arc::new(StuckLore { calls: AtomicUsize::new(0), gate: Mutex::new(gate) }), let_go)
+        }
+
+        /// Waits until a clean-up is inside the status call.
+        pub fn wait_called(&self) {
+            let started = Instant::now();
+            while self.calls.load(Ordering::SeqCst) == 0 {
+                assert!(started.elapsed() < Duration::from_secs(5), "the clean-up never started");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    impl Backend for StuckLore {
+        fn status(&self, _root: &str) -> Result<Value, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let _ = self.gate.lock().unwrap().recv();
+            Err("let go".into())
+        }
+
+        fn drop_paths(&self, _root: &str, paths: &[String]) -> Result<Value, String> {
+            Ok(json!({"ok": true, "dropped": paths}))
+        }
+
+        fn revert_local(&self, _root: &str) -> Result<Value, String> {
+            Ok(json!({"ok": true}))
+        }
+    }
+
+    #[test]
+    fn the_wait_finds_the_clean_up_however_the_island_is_spelled() {
+        let root = std::env::temp_dir().join(format!("ducky-editor-tidy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(".lore")).unwrap();
+        let (lore, let_go) = StuckLore::stuck();
+        assert!(drop_lore_orphans_with(&root, &["Content/A".into()], Some(lore.clone() as Lore)));
+        lore.wait_called();
+        let spelled = format!("{}/", root.to_string_lossy().replace('\\', "/").to_uppercase());
+        assert!(!wait_lore_tidy(Path::new(if cfg!(windows) { &spelled } else { root.to_str().unwrap() }), Duration::from_millis(50)));
+        drop(let_go);
+        assert!(wait_lore_tidy(&root, Duration::from_secs(5)));
+        let _ = fs::remove_dir_all(root.join(".lore"));
+        assert!(!drop_lore_orphans_with(&root, &[], None), "no .lore, nothing queued");
+        let _ = fs::remove_dir_all(&root);
+    }
 
     /// A made-up UEFN: answers what the test set, and does what a real Move / Delete does.
     #[derive(Default)]
