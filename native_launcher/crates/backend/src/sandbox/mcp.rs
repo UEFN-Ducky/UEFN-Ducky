@@ -31,7 +31,9 @@ enum Link {
     /// `_held` = the walled start's drive-letter leases: they go when the session does, after
     /// [`Session::close`] has ended the server.
     Stdio { child: Child, stdin: ChildStdin, lines: Lines<BufReader<ChildStdout>>, stderr: Option<JoinHandle<String>>, _held: crate::sandbox::walls::Leases },
-    Http { client: reqwest::Client, url: String, session: Option<String> },
+    /// `url` may be a relay's forward; `host` is the app's own `127.0.0.1:<port>`, sent with
+    /// every request so a server that checks it still answers.
+    Http { client: reqwest::Client, url: String, host: String, session: Option<String> },
 }
 
 struct Session {
@@ -50,8 +52,8 @@ impl Session {
                 stdin.flush().await.map_err(|error| format!("BrokenPipeError: {error}"))?;
                 Ok(None)
             }
-            Link::Http { client, url, session } => {
-                let mut request = client.post(url.as_str()).header("Content-Type", "application/json").header("Accept", "application/json, text/event-stream");
+            Link::Http { client, url, host, session } => {
+                let mut request = client.post(url.as_str()).header("Host", host.as_str()).header("Content-Type", "application/json").header("Accept", "application/json, text/event-stream");
                 if let Some(id) = session {
                     request = request.header("Mcp-Session-Id", id.as_str()).header("MCP-Protocol-Version", PROTOCOL);
                 }
@@ -315,6 +317,14 @@ fn stdio_target(sandbox: &Path, conv_id: &str, command: &str, cwd: &str, path: &
     Ok((exe, workdir))
 }
 
+/// An MCP session over HTTP to what [`super::http::reach_url`] answered: the open port and the
+/// app's `Host`, or the walls' fix (allow local servers, or a VM sandbox) when nothing reaches it.
+fn http_session(reached: Result<(String, String), String>, timeout: Duration) -> Result<Session, String> {
+    let (url, host) = reached?;
+    let client = reqwest::Client::builder().no_proxy().timeout(timeout).build().map_err(|_| "no HTTP client".to_string())?;
+    Ok(Session { link: Link::Http { client, url, host, session: None }, next_id: 0, answered: false })
+}
+
 /// `mcp_client.call`. `owned` = the ports this chat's sandbox programs use.
 #[allow(clippy::too_many_arguments)]
 pub async fn call(api: &Arc<Api>, conv_id: &str, command: &str, args: Vec<String>, url: &str, calls: Vec<Value>, list_tools: bool, env: Map<String, Value>, cwd: &str, timeout_s: f64, owned: &[i64]) -> Value {
@@ -333,8 +343,11 @@ pub async fn call(api: &Arc<Api>, conv_id: &str, command: &str, args: Vec<String
         if !host_ok || !owned.contains(&port) {
             return fail("url must be an MCP server on a port this chat's sandbox programs use.");
         }
-        let Ok(client) = reqwest::Client::builder().no_proxy().timeout(timeout).build() else { return fail("no HTTP client") };
-        (Session { link: Link::Http { client, url: url.to_string(), session: None }, next_id: 0, answered: false }, None)
+        // Inside walls whose loopback is closed only a forward reaches the port.
+        match http_session(super::http::reach_url(conv_id, url).await, timeout) {
+            Ok(session) => (session, None),
+            Err(why) => return fail(&why),
+        }
     } else {
         if command.is_empty() {
             return fail("Pass command (a program in the sandbox) or url.");
@@ -730,5 +743,54 @@ mod tests {
         assert_eq!(Value::Object(content(&wrapped, |_| None)), json!({"is_error": false, "json": {"n": 3}}));
         let plain = json!({"isError": true, "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}, {"type": "image", "data": "AAAA"}]});
         assert_eq!(Value::Object(content(&plain, |_| Some("p.png".into()))), json!({"is_error": true, "text": "a\nb", "pictures": ["p.png"]}));
+    }
+
+    /// A sandbox MCP server over HTTP: answers every request with the `Host` it was sent.
+    async fn host_echo_mcp() -> u16 {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let host = head.lines().find_map(|l| l.strip_prefix("host: ").or_else(|| l.strip_prefix("Host: "))).unwrap_or("").to_string();
+                    let body = json!({"jsonrpc": "2.0", "id": 1, "result": {"host": host}}).to_string();
+                    let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn a_walled_servers_url_goes_through_its_forward_with_the_apps_host() {
+        use super::super::relay;
+        let app = host_echo_mcp().await;
+        let relays = relay::Relays::new(relay::IDLE);
+        let open = relays.open("chat", app, &[i64::from(app)], relay::tests::straight()).await.unwrap();
+        assert_ne!(open, app);
+        let url = format!("http://127.0.0.1:{app}/mcp");
+        let reached = super::super::http::reach_url_by(&url, |port| async move { if port == app { Ok(open) } else { Err("wrong port".to_string()) } }).await;
+        let mut session = http_session(reached, Duration::from_secs(5)).unwrap();
+        let answer = session.request("initialize", json!({})).await.unwrap();
+        assert_eq!(answer["host"], format!("127.0.0.1:{app}"), "sent to the forward, naming the app's own port");
+    }
+
+    #[test]
+    fn a_walled_server_nothing_reaches_answers_the_fix() {
+        let refused = http_session(Err(super::super::relay::NO_NATIVE_RELAY.to_string()), Duration::from_secs(5));
+        let why = refused.err().expect("refused");
+        assert!(why.contains("Allow local servers for this sandbox"), "{why}");
+    }
+
+    #[test]
+    fn call_reaches_a_url_through_the_relay() {
+        let source = include_str!("mcp.rs");
+        let code = &source[source.find("pub async fn call(").unwrap()..source.find("\n#[cfg(test)]\nmod tests").unwrap()];
+        assert!(code.contains("http_session(super::http::reach_url(conv_id, url).await, timeout)"), "a url is posted to straight, not through the relay");
     }
 }

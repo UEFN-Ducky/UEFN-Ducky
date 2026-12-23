@@ -5,6 +5,8 @@
 //! route every launcher takes for this machine's walls level, the one refusal answer they all
 //! give, and the `open_ports` every program row carries (look, launch, status, http).
 
+use std::future::Future;
+
 use serde_json::{json, Value};
 
 use super::walls::level::Level;
@@ -111,6 +113,34 @@ pub async fn with_open_ports(conv_id: &str, row: Value) -> Value {
     http::with_open_ports(row, &open)
 }
 
+/// A launch, look or open answer with `open_ports` on every program it names: its `programs`
+/// rows, or the answer itself when it is one program (it has a `pid`). Only `conv_id`'s own
+/// ports are reached, so another chat's program is never named open.
+pub async fn answer_with_open_ports(conv_id: &str, answer: Value) -> Value {
+    answer_with_open_ports_by(answer, |row| with_open_ports(conv_id, row)).await
+}
+
+/// [`answer_with_open_ports`] with the row step passed: the tests stand in for the walls.
+pub async fn answer_with_open_ports_by<F, Fut>(mut answer: Value, with_open: F) -> Value
+where
+    F: Fn(Value) -> Fut,
+    Fut: Future<Output = Value>,
+{
+    if answer["ok"] == json!(false) {
+        return answer;
+    }
+    if let Some(rows) = answer.get_mut("programs").and_then(Value::as_array_mut) {
+        for row in rows.iter_mut() {
+            *row = with_open(row.take()).await;
+        }
+        return answer;
+    }
+    if answer.get("pid").is_some() {
+        return with_open(answer).await;
+    }
+    answer
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,5 +215,45 @@ mod tests {
         let row = with_open_ports("chat-1", json!({"name": "build", "ports": {}})).await;
         assert_eq!(row["open_ports"], json!([]));
         assert_eq!(row["name"], json!("build"));
+    }
+
+    /// Linux walls: the relay gives each sandbox port another local port; 9000 has no way in.
+    async fn relayed(port: u16) -> Result<u16, String> {
+        if port == 9000 {
+            Err(super::super::relay::not_owned(port))
+        } else {
+            Ok(port + 50_000)
+        }
+    }
+
+    /// [`with_open_ports`] over [`relayed`] instead of this PC's walls.
+    async fn relayed_row(row: Value) -> Value {
+        let open = http::open_ports_by(&ports_of(&row), relayed).await;
+        http::with_open_ports(row, &open)
+    }
+
+    #[tokio::test]
+    async fn a_launched_server_names_the_port_that_opens_it() {
+        let launched = json!({"ok": true, "pid": 41, "name": "vite", "ports": {"PORT": 5173}});
+        let answer = answer_with_open_ports_by(launched, relayed_row).await;
+        assert_eq!(answer["open_ports"], json!([55173]));
+        assert_eq!(answer["ports"]["PORT"], 5173, "the app's own port stays");
+    }
+
+    #[tokio::test]
+    async fn every_looked_at_row_names_its_open_ports_and_a_walled_port_is_left_out() {
+        let look = json!({"ok": true, "programs": [
+            {"pid": 41, "ports": {"PORT": 5173}, "listening": [5173, 9000]},
+            {"pid": 42, "ports": {}},
+        ]});
+        let answer = answer_with_open_ports_by(look, relayed_row).await;
+        assert_eq!(answer["programs"][0]["open_ports"], json!([55173]), "9000 can't be opened, so it isn't named");
+        assert_eq!(answer["programs"][1]["open_ports"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_failed_answer_stays_as_it_is() {
+        let failed = json!({"ok": false, "pid": 41, "error": "It exited right away."});
+        assert_eq!(answer_with_open_ports_by(failed.clone(), relayed_row).await, failed);
     }
 }

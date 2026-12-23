@@ -6,6 +6,7 @@
 //! for each listening port (the same number when the loopback is open): the Apps rows, the
 //! dropdown and the Browser open that one.
 
+use std::future::Future;
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
@@ -20,18 +21,36 @@ pub fn target(port: u16, open: u16, path: &str) -> (String, String) {
 /// An MCP `url` on a sandbox port, pointed at its open port: (url, Host). The MCP owner sends
 /// `Host` with each request.
 pub async fn reach_url(conv_id: &str, url: &str) -> Result<(String, String), String> {
+    reach_url_by(url, |port| relay::reach(conv_id, port)).await
+}
+
+/// [`reach_url`] with the way in passed: the tests stand in for the walls.
+pub async fn reach_url_by<F, Fut>(url: &str, reach: F) -> Result<(String, String), String>
+where
+    F: FnOnce(u16) -> Fut,
+    Fut: Future<Output = Result<u16, String>>,
+{
     let mut parsed = reqwest::Url::parse(url).map_err(|e| format!("not a url: {e}"))?;
     let port = parsed.port_or_known_default().unwrap_or(0);
-    let open = relay::reach(conv_id, port).await?;
+    let open = reach(port).await?;
     parsed.set_port(Some(open)).map_err(|()| "url can't take a port".to_string())?;
     Ok((parsed.to_string(), format!("127.0.0.1:{port}")))
 }
 
 /// For each listening port, the port to open from outside; a port with no way in is left out.
 pub async fn open_ports(conv_id: &str, ports: &[u16]) -> Vec<u16> {
+    open_ports_by(ports, |port| relay::reach(conv_id, port)).await
+}
+
+/// [`open_ports`] with the way in passed: a port `reach` refuses is never named open.
+pub async fn open_ports_by<F, Fut>(ports: &[u16], reach: F) -> Vec<u16>
+where
+    F: Fn(u16) -> Fut,
+    Fut: Future<Output = Result<u16, String>>,
+{
     let mut open = Vec::new();
     for port in ports {
-        if let Ok(p) = relay::reach(conv_id, *port).await {
+        if let Ok(p) = reach(*port).await {
             open.push(p);
         }
     }
@@ -181,5 +200,19 @@ mod tests {
         assert_eq!(row["open_ports"], json!([61544]));
         assert_eq!(row["ports"]["PORT"], 5173, "the app's own port stays");
         assert_eq!(with_open_ports(json!({}), &[])["open_ports"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_walled_port_is_left_out_of_open_ports() {
+        let open = open_ports_by(&[5173, 8080], |port| async move { if port == 5173 { Ok(61544) } else { Err(relay::NO_NATIVE_RELAY.to_string()) } }).await;
+        assert_eq!(open, vec![61544]);
+    }
+
+    #[tokio::test]
+    async fn a_url_is_pointed_at_its_forward_and_keeps_the_apps_host() {
+        let (url, host) = reach_url_by("http://127.0.0.1:5173/mcp", |port| async move { if port == 5173 { Ok(61544) } else { Err("wrong port".into()) } }).await.unwrap();
+        assert_eq!((url.as_str(), host.as_str()), ("http://127.0.0.1:61544/mcp", "127.0.0.1:5173"));
+        let refused = reach_url_by("http://127.0.0.1:5173/mcp", |_| async { Err::<u16, _>(relay::NO_NATIVE_RELAY.to_string()) }).await;
+        assert_eq!(refused, Err(relay::NO_NATIVE_RELAY.to_string()), "the fix, not a bare connect error");
     }
 }

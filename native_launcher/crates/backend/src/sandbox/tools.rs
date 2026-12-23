@@ -300,7 +300,8 @@ fn joined(program: &str, rest: &[Value]) -> String {
 }
 
 async fn sandbox_open(args: Value, who: Value) -> Value {
-    reply(&args, &forward(&who, "open", json!({})).await)
+    let out = forward(&who, "open", json!({})).await;
+    reply(&args, &super::launchers::answer_with_open_ports(&chat(&who), out).await)
 }
 
 async fn sandbox_fetch(args: Value, who: Value) -> Value {
@@ -385,7 +386,8 @@ async fn sandbox_launch(args: Value, who: Value) -> Value {
         "program": program, "args": rest, "cwd": arg_str(&args, "cwd"), "name": arg_str(&args, "name"), "ports": list(&args, "ports"),
         "env": object(&args, "env"), "files": object(&args, "files"), "memory_mb": given(&args, "memory_mb", json!(4096)),
     });
-    reply(&args, &forward(&who, "launch", fields).await)
+    let out = forward(&who, "launch", fields).await;
+    reply(&args, &super::launchers::answer_with_open_ports(&chat(&who), out).await)
 }
 
 async fn sandbox_look(args: Value, who: Value) -> Value {
@@ -394,6 +396,7 @@ async fn sandbox_look(args: Value, who: Value) -> Value {
         "tail_chars": given(&args, "tail_chars", json!(4000)),
     });
     let out = forward(&who, "look", fields).await;
+    let out = super::launchers::answer_with_open_ports(&chat(&who), out).await;
     let said = reply(&args, &out);
     let path = out["capture"]["path"].as_str().unwrap_or_default().to_string();
     if path.is_empty() {
@@ -1793,6 +1796,14 @@ mod tests {
     fn body<'a>(source: &'a str, head: &str) -> &'a str {
         let from = &source[source.find(head).unwrap_or_else(|| panic!("no {head}"))..];
         &from[..from.find("\n}\n").expect("the function's end")]
+    }
+
+    #[test]
+    fn launch_look_and_open_answer_open_ports() {
+        let source = include_str!("tools.rs");
+        for head in ["async fn sandbox_launch(", "async fn sandbox_look(", "async fn sandbox_open("] {
+            assert!(body(source, head).contains("launchers::answer_with_open_ports(&chat(&who), out)"), "{head} names no open_ports");
+        }
     }
 
     /// The nine tools of stacks, Kubernetes files and the cluster, with their feature.

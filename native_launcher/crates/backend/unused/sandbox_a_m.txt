@@ -65,9 +65,6 @@ sandbox/containers.rs::run | old: `sandbox_run` with an image calls `run_named` 
 sandbox/containers.rs::status | old: start, stop, restart and create answer the status themselves (`saved_reply`)
 sandbox/dispatch.rs::family | test: only dispatch.rs's tests ask a route's family
 sandbox/fetch.rs::MAX_BYTES | old: mod.rs `fetch_into` clamps `max_mb` to 800 itself
-sandbox/http.rs::open_ports | lost: with `launchers::with_open_ports`, its only caller
-sandbox/http.rs::reach_url | lost: `sandbox_mcp` with a url posts straight to that port (mcp.rs `call`), not through the relay: a walled server's MCP url fails with a bare connect error instead of reaching it or saying how to allow it
-sandbox/http.rs::with_open_ports | lost: with `launchers::with_open_ports`, its only caller
 sandbox/inspect.rs::PROC_PAGE | old: panel.rs `processes_answer` (`sandbox_processes`) pages the processes from `podman top`
 sandbox/inspect.rs::PROC_SCAN | old: panel.rs `processes_answer` (`sandbox_processes`) pages the processes from `podman top`
 sandbox/inspect.rs::RawProcess | old: panel.rs `processes_answer` (`sandbox_processes`) reads `podman top` itself
@@ -93,12 +90,10 @@ sandbox/launchers.rs::Route | old: each entry point picks its own route from `wa
 sandbox/launchers.rs::as_str | old: goes with `Launcher`; each entry point answers its own refusal
 sandbox/launchers.rs::check | old: each entry point checks the walls through its own hook
 sandbox/launchers.rs::connect | old: the start calls `walls::connect` directly (mod.rs)
-sandbox/launchers.rs::ports_of | lost: with `with_open_ports`, its only caller
 sandbox/launchers.rs::refused | old: each entry point answers its own walls refusal (e.g. mod.rs `refused_without_walls`)
 sandbox/launchers.rs::route | old: each entry point picks its own route from `walls::level::level_for`
 sandbox/launchers.rs::route_of | old: each entry point picks its own route from `walls::level::level_for`
 sandbox/launchers.rs::this_route | old: each entry point picks its own route from `walls::level::level_for`
-sandbox/launchers.rs::with_open_ports | lost: `sandbox_launch`, `sandbox_look` and the Apps rows don't answer `open_ports` although their tool descriptions promise it (mcp/catalog.rs), so where the relay gives another port (Linux walls) nothing says which port opens the app from outside the sandbox
 sandbox/local_servers.rs::any_allowed | old: the local-secret guard is on from every start (api/router.rs `secret_if_required`), so nothing asks whether any sandbox allowed local servers
 sandbox/local_servers.rs::set_first_allow_hook | old: the local-secret guard is on from every start (api/router.rs `secret_if_required`), so the first Allow has nothing to switch on
 sandbox/logs.rs::sandbox_logs | old: the Logs pane uses `logs::panel_logs` (`sandbox_logs(row_id, cursor, limit)`); agents read output with `sandbox_output` and `sandbox_events`, and `sandbox_logs_raw` is on the list of names an agent tool never has
