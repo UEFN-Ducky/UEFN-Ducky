@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import sys
 import threading
@@ -112,12 +113,13 @@ def test_a_frame_handled_as_the_host_connects_reaches_turns(monkeypatch) -> None
         conn.close()
 
 
-def _keep_the_interpreter(seconds: float) -> None:
-    """One C call, so no other Python thread runs until it returns."""
-    began = time.perf_counter()
-    sum(range(2_000_000))
-    per_item = (time.perf_counter() - began) / 2_000_000
-    sum(range(int(seconds / per_item)))
+def _keep_the_interpreter(seconds: int) -> None:
+    """One C call that sleeps with the GIL held (PyDLL), so no other Python thread runs until it
+    returns. By the clock: a loop sized from a timed sample came out under 2 s on a busy runner."""
+    if sys.platform == "win32":
+        ctypes.PyDLL("kernel32").Sleep(seconds * 1000)
+    else:
+        ctypes.PyDLL(None).sleep(seconds)
 
 
 def test_a_host_whose_python_stops_writes_what_it_was_doing(tmp_path) -> None:
@@ -130,7 +132,7 @@ def test_a_host_whose_python_stops_writes_what_it_was_doing(tmp_path) -> None:
     try:
         time.sleep(0.6)  # a host that runs: nothing is written
         assert log.read_text(encoding="utf-8") == ""
-        _keep_the_interpreter(3.5)
+        _keep_the_interpreter(4)
         deadline = time.monotonic() + 5.0
         while "did not run for" not in log.read_text(encoding="utf-8") and time.monotonic() < deadline:
             time.sleep(0.05)
