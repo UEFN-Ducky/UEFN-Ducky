@@ -9,7 +9,8 @@
 //! 5. after the call: a check that passed is kept as the run's evidence
 //!    (`verify_evidence.record_result`), a plugin's or Epic's change goes into the run's
 //!    Changes (`tool_record.record_tool_result`) and the call is counted
-//!    (`usage_stats.tool_done`).
+//!    (`usage_stats.tool_done`); a tool failing the same way a third time in a row gets the
+//!    hammer guard's STOP words on its answer (`hammer_guard`, around `tools._execute_tool`).
 //!
 //! Each refusal is the words Python's exception carries: the agent reads them as the
 //! call's error text. The tools in the table are all bare names (no `ducky_call_tool`,
@@ -74,6 +75,9 @@ static MODES: LazyLock<Mutex<HashMap<(String, String), String>>> = LazyLock::new
 static NAMED: LazyLock<Mutex<Vec<String>>> = LazyLock::new(Mutex::default);
 /// (conv_id, tool) -> its last call failed (`usage_stats._last_failed`).
 static LAST_FAILED: LazyLock<Mutex<HashMap<(String, String), bool>>> = LazyLock::new(Mutex::default);
+/// conv_id -> the hammer guard's words, waiting for the answer [`with_steer`] hands back next:
+/// the steps after a call see its name, the answer's last step only the chat.
+static STOP_NOTES: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Mutex::default);
 
 fn field(identity: &Value, key: &str) -> String {
     identity[key].as_str().unwrap_or_default().trim().to_string()
@@ -345,13 +349,62 @@ pub async fn after(api: &Api, name: &str, arguments: &Value, identity: &Value, r
     if !timed_out {
         crate::agent::turn::evidence::record_result(&crate::app_data_dir(), &scope, name, arguments, result).await;
     }
-    let props = tool_call_props(name, &scope.0, result, started.elapsed().as_secs_f64(), timed_out);
+    finish(api, name, arguments, identity, result, started.elapsed().as_secs_f64(), timed_out).await;
+}
+
+/// [`after`] past the run's evidence, which lives in the app's own data folder.
+async fn finish(api: &Api, name: &str, arguments: &Value, identity: &Value, result: &Value, seconds: f64, timed_out: bool) {
+    let scope = (field(identity, "conv_id"), field(identity, "run_id"));
+    let props = tool_call_props(name, &scope.0, result, seconds, timed_out);
+    note_streak(&scope.0, name, result, props["ok"] == true);
     if let Some(program) = Some(scope.1).filter(|run| !run.is_empty() && !timed_out).and_then(|_| changes_as(name)) {
         // Beside the answer: the journal never holds up a tool's reply.
         let (who, name, args, said, ok) = (identity.clone(), name.to_string(), arguments.clone(), first_text(result), props["ok"] == true);
         tokio::spawn(async move { crate::files::tool_record::record_tool_result(who, &name, &args, &said, ok, &program).await });
     }
     count(api, name, arguments, props).await;
+}
+
+/// The tool's arguments as agents are offered them, for the STOP words.
+fn schema_of(name: &str) -> Option<Value> {
+    crate::tools::listing(name).map(|tool| tool["inputSchema"].clone()).filter(|schema| !schema.is_null())
+}
+
+/// The hammer guard on every agent's call: without it an agent retried one failing tool for
+/// dozens of calls. Per chat, so one chat's failures never stop another. Epic's answers
+/// already carry [`super::nested`]'s repeat line, and one answer never says it twice.
+fn note_streak(conv_id: &str, name: &str, result: &Value, ok: bool) {
+    use crate::agent::turn::lanes;
+    if conv_id.is_empty() || name.starts_with("unreal__") {
+        return;
+    }
+    if ok {
+        lanes::note_success(conv_id, name);
+        return;
+    }
+    let error = first_text(result);
+    // The person's Stop is not the tool failing.
+    if error.trim() == "Cancelled" {
+        return;
+    }
+    let times = lanes::note_failure(conv_id, name, &error);
+    if !lanes::should_stop(times) {
+        return;
+    }
+    let words = lanes::stop_words(name, times, schema_of(name).as_ref());
+    let mut notes = STOP_NOTES.lock().unwrap_or_else(|e| e.into_inner());
+    if notes.len() >= NAMED_MAX {
+        notes.clear();
+    }
+    notes.insert(conv_id.to_string(), words);
+}
+
+fn add_text(result: &mut Value, text: String) {
+    let block = json!({"type": "text", "text": text});
+    match result["content"].as_array_mut() {
+        Some(content) => content.push(block),
+        None => result["content"] = json!([block]),
+    }
 }
 
 /// `tool.call` for one ended call, with a command's kind or the Epic tool that failed, and
@@ -399,11 +452,15 @@ const STEER_NOTE: &str = "[The person just sent this while you were working. It 
 /// The person's messages sent into this chat's running turn, added to this tool's result
 /// (`server.ProtectedFastMCP` does it for Python's tools; the Rust ones never did, so a
 /// queued message waited for the turn's end). Each shows as their bubble once attached.
+/// The hammer guard's STOP words for this chat come first, on this one answer.
 pub fn with_steer(api: &Api, identity: &Value, mut result: Value) -> Value {
     use crate::panel_chats::steer::STEER;
     let conv_id = field(identity, "conv_id");
     if conv_id.is_empty() {
         return result;
+    }
+    if let Some(words) = STOP_NOTES.lock().unwrap_or_else(|e| e.into_inner()).remove(&conv_id) {
+        add_text(&mut result, words);
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
     let shown = {
@@ -413,11 +470,7 @@ pub fn with_steer(api: &Api, identity: &Value, mut result: Value) -> Value {
         if texts.is_empty() {
             return result;
         }
-        let note = json!({"type": "text", "text": format!("{STEER_NOTE}{}", texts.join("\n\n"))});
-        match result["content"].as_array_mut() {
-            Some(content) => content.push(note),
-            None => result["content"] = json!([note]),
-        }
+        add_text(&mut result, format!("{STEER_NOTE}{}", texts.join("\n\n")));
         inbox.ack(&conv_id, lease["lease_id"].as_str().unwrap_or_default())
     };
     api.publish(shown);
@@ -632,6 +685,69 @@ mod tests {
         // A refusal before the inner tool ran: only the wrapper counts it.
         assert_eq!(counting_inner(async { 2 }).await, (2, false));
         mark_inner_counted();
+    }
+
+    /// One call through the steps after it (as [`after`] runs them), then the texts of the
+    /// answer the agent reads.
+    async fn answer_of(api: &Api, conv: &str, name: &str, args: Value, said: &str, failed: bool) -> Vec<String> {
+        let identity = json!({"conv_id": conv});
+        let result = json!({"content": [{"type": "text", "text": said}], "isError": failed});
+        finish(api, name, &args, &identity, &result, 0.1, false).await;
+        let out = with_steer(api, &identity, result);
+        out["content"].as_array().unwrap().iter().map(|block| pystr(&block["text"])).collect()
+    }
+
+    fn stop_for(name: &str, times: u32) -> String {
+        crate::agent::turn::lanes::stop_words(name, times, schema_of(name).as_ref())
+    }
+
+    #[tokio::test]
+    async fn the_third_failure_of_a_tool_says_stop_even_with_other_arguments_each_time() {
+        let (api, dir) = question_api();
+        let conv = format!("hammer-{}", crate::api::uuid4());
+        let tool = "workspace_read_file";
+        for (n, file) in ["a.txt", "b.txt"].into_iter().enumerate() {
+            let said = answer_of(&api, &conv, tool, json!({"path": file}), &format!("ERROR: '{file}' not found (try {n})"), true).await;
+            assert_eq!(said.len(), 1, "no words before the third: {said:?}");
+        }
+        let third = answer_of(&api, &conv, tool, json!({"path": "c.txt"}), "ERROR: 'c.txt' not found (try 2)", true).await;
+        assert_eq!(third, ["ERROR: 'c.txt' not found (try 2)".to_string(), stop_for(tool, 3)], "the answer keeps its error and the words follow");
+        assert!(third[1].starts_with("STOP: workspace_read_file has failed 3 times"));
+        let next = answer_of(&api, &conv, "workspace_list_dir", json!({}), "fine", false).await;
+        assert_eq!(next, ["fine"], "the words ride on one answer only");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_success_in_between_starts_the_count_over() {
+        let (api, dir) = question_api();
+        let conv = format!("hammer-{}", crate::api::uuid4());
+        let tool = "workspace_read_file";
+        let fail = |n: u32| format!("ERROR: file {n} not found");
+        for (said, failed) in [(fail(1), true), (fail(2), true), ("fine".to_string(), false), (fail(3), true), (fail(4), true)] {
+            assert_eq!(answer_of(&api, &conv, tool, json!({}), &said, failed).await.len(), 1, "{said}");
+        }
+        assert_eq!(answer_of(&api, &conv, tool, json!({}), &fail(5), true).await.len(), 2, "three in a row since the success");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn each_chat_counts_its_own_failures_and_epic_keeps_its_own_line() {
+        let (api, dir) = question_api();
+        let (one, two) = (format!("hammer-a-{}", crate::api::uuid4()), format!("hammer-b-{}", crate::api::uuid4()));
+        let tool = "workspace_read_file";
+        let said = "ERROR: file not found";
+        answer_of(&api, &one, tool, json!({}), said, true).await;
+        answer_of(&api, &one, tool, json!({}), said, true).await;
+        assert_eq!(answer_of(&api, &two, tool, json!({}), said, true).await.len(), 1);
+        assert_eq!(answer_of(&api, &one, tool, json!({}), said, true).await.len(), 2, "the first chat's third");
+        assert_eq!(answer_of(&api, &two, tool, json!({}), said, true).await.len(), 1, "the other chat has failed twice");
+        let epic = format!("hammer-epic-{}", crate::api::uuid4());
+        for _ in 0..4 {
+            let answer = answer_of(&api, &epic, "unreal__call_tool", json!({"tool_name": "AddToSceneFromClass"}), "unreal call_tool failed: boom", true).await;
+            assert_eq!(answer.len(), 1, "Epic's answer says it once, in its own words");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

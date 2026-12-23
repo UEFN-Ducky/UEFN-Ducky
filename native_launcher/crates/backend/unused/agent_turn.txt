@@ -57,23 +57,14 @@ agent/turn/keeper.rs::Scripted | test: the parity probe only
 agent/turn/keeper.rs::listed | test: the parity probe only
 agent/turn/keeper.rs::probe | test: the parity probe only
 agent/turn/keeper.rs::start_members | test: only agent/teams/keep.rs::probe; the keeper's tick calls dispatch_members itself (agent/teams/keep.rs::keep)
-agent/turn/lanes.rs::DIGITS | lost: part of the hammer guard (note_failure)
 agent/turn/lanes.rs::Ended | old: run.rs ends a running tool on Stop (TOOL_STOPPED) and mcp/limits.rs times calls out
 agent/turn/lanes.rs::LANES | host: a plugin's tool calls run in its plugin host (plugins::sidecar), not in lanes here
-agent/turn/lanes.rs::QUOTED | lost: part of the hammer guard (note_failure)
-agent/turn/lanes.rs::STOP_TEXT | lost: part of the hammer guard (note_failure)
-agent/turn/lanes.rs::STOP_THRESHOLD | lost: part of the hammer guard (note_failure)
-agent/turn/lanes.rs::WS | lost: part of the hammer guard (note_failure)
+agent/turn/lanes.rs::STOP_TEXT | test: the parity probe only (stop_payload); the answer's words are stop_words, from mcp/gates.rs
 agent/turn/lanes.rs::await_cancellable | old: run.rs ends a running tool on Stop (TOOL_STOPPED) and mcp/limits.rs times calls out
 agent/turn/lanes.rs::in_lane | host: a plugin's tool calls run in its plugin host (plugins::sidecar), not in lanes here
-agent/turn/lanes.rs::normalize_error | lost: part of the hammer guard (note_failure)
-agent/turn/lanes.rs::note_failure | lost: an agent that keeps calling a tool that fails the same way (other arguments each time) is no longer told STOP with the tool's schema after the third failure; guard.rs only stops exact repeats in Ducky's own turn (old: backend/agent/tools.py, every tool call)
-agent/turn/lanes.rs::note_success | lost: part of the hammer guard (note_failure)
 agent/turn/lanes.rs::probe | test: the parity probe only
-agent/turn/lanes.rs::reset_all | lost: part of the hammer guard (note_failure)
-agent/turn/lanes.rs::should_stop | lost: part of the hammer guard (note_failure)
-agent/turn/lanes.rs::stop_payload | lost: part of the hammer guard (note_failure)
-agent/turn/lanes.rs::streak_key | lost: part of the hammer guard (note_failure)
+agent/turn/lanes.rs::reset_all | test: the parity probe only
+agent/turn/lanes.rs::stop_payload | test: the parity probe only; mcp/gates.rs adds stop_words below the answer instead of replacing it
 agent/turn/media.rs::anthropic_user_content | host: the gateway builds a message's picture and video blocks in the plugin host (backend/agent/multimodal_content.py, exported by backend/plugin_api.py)
 agent/turn/media.rs::blocks | host: helper of the content builders (backend/agent/multimodal_content.py)
 agent/turn/media.rs::gemini_user_parts | host: the gateway builds a message's picture and video parts in the plugin host (backend/agent/multimodal_content.py, exported by backend/plugin_api.py)

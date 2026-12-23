@@ -74,6 +74,14 @@ pub fn stop_payload(error: &str, schema: &Value) -> String {
     dumps(&json!({"error": error, "input_schema": schema, "STOP": STOP_TEXT}))
 }
 
+/// The words added below a failing answer once [`should_stop`]: the call already ran, so the
+/// answer keeps its own error and these follow it. With other arguments each time the call
+/// is not "exact", so these name the tool and how often it failed instead of [`STOP_TEXT`].
+pub fn stop_words(tool: &str, times: u32, schema: Option<&Value>) -> String {
+    let args = schema.map(|s| format!(" Its arguments: {}.", dumps(s))).unwrap_or_default();
+    format!("STOP: {tool} has failed {times} times in a row with the same error. Do not call it again the same way.{args} Change the arguments or the approach, or ask the user.")
+}
+
 pub fn reset_all() {
     streaks().clear();
 }
@@ -168,6 +176,14 @@ mod tests {
         assert_eq!(note_failure(conv, "sync", "other"), 1);
         assert_eq!(normalize_error("  Foo 12 'bar'  BAZ "), "foo baz");
         assert!(stop_payload("e", &json!({"type": "object"})).starts_with("{\"error\": \"e\", \"input_schema\": {\"type\": \"object\"}, \"STOP\""));
+    }
+
+    #[test]
+    fn the_stop_words_name_the_tool_how_often_it_failed_and_its_arguments() {
+        let words = stop_words("sync", 4, Some(&json!({"type": "object"})));
+        assert!(words.starts_with("STOP: sync has failed 4 times in a row with the same error."), "{words}");
+        assert!(words.contains(" Its arguments: {\"type\": \"object\"}. "), "{words}");
+        assert!(!stop_words("sync", 3, None).contains("Its arguments"));
     }
 
     #[tokio::test]
