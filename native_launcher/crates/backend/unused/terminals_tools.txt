@@ -24,22 +24,8 @@ terminals/manager.rs::is_held | test: only the workflow runner's tests read it; 
 terminals/mod.rs::probe | test: parity test routes
 terminals/mod.rs::routes | test: parity test routes
 terminals/path_env.rs::merge_posix | os: macOS and Linux build a login shell's PATH with it (path_env.rs); on Windows only the parity probe reaches it
-terminals/resource_guard.rs::HEAVY | lost: a heavy agent command (cargo, pytest, vitest, npm build) no longer drops to idle priority while UEFN is open, so it can slow UEFN down (old: frontend/ui_web/terminal/session.py run, is_heavy)
-terminals/resource_guard.rs::NEAR_CAP | lost: an agent is no longer told its command hit the terminal memory cap (old: frontend/ui_web/terminal/manager.py run, hit_cap)
-terminals/resource_guard.rs::RESERVE_FLOOR_MB | lost: agent terminals no longer share one memory budget that keeps a reserve for the PC (old: frontend/ui_web/terminal/manager.py, resource_guard.rebalance)
-terminals/resource_guard.rs::RESERVE_SHARE | lost: as RESERVE_FLOOR_MB, the budget's reserve
-terminals/resource_guard.rs::SHARE_FLOOR_MB | lost: as RESERVE_FLOOR_MB, each terminal's smallest share of the budget
-terminals/resource_guard.rs::Split | lost: the last budget split that the cap message names (old: resource_guard.last_split)
-terminals/resource_guard.rs::UEFN_HEADROOM_FLOOR_MB | lost: the budget no longer leaves room for UEFN to grow (old: resource_guard.budget_mb)
-terminals/resource_guard.rs::UEFN_HEADROOM_SHARE | lost: as UEFN_HEADROOM_FLOOR_MB
-terminals/resource_guard.rs::budget_mb | lost: an agent terminal starts with no memory cap at all, so a big build or test run can take the memory UEFN needs (old: frontend/ui_web/terminal/session.py spawn, new_job_cap_mb)
-terminals/resource_guard.rs::cap_hint | lost: the message that told an agent to run less at once after hitting the cap (old: frontend/ui_web/terminal/manager.py run)
-terminals/resource_guard.rs::fill_mb | lost: the budget's split across live terminals and sandbox programs (old: resource_guard.rebalance)
-terminals/resource_guard.rs::hit_cap | lost: as NEAR_CAP
-terminals/resource_guard.rs::is_heavy | lost: as HEAVY
-terminals/resource_guard.rs::split_mb | lost: as fill_mb
-terminals/resource_guard.rs::uefn_headroom_mb | lost: as UEFN_HEADROOM_FLOOR_MB
-terminals/session.rs::agent | lost: the flag the memory guard read to cap only agent terminals (old: frontend/ui_web/terminal/session.py, session.agent)
+terminals/resource_guard.rs::is_idle | test: only tests read the job's priority back
+terminals/session.rs::agent | old: Session::guard marks an agent's terminal now; only an agent's terminal has one
 terminals/session.rs::spawn | old: Session::spawn_with_owner does the job; every caller passes an owner
 terminals/shells.rs::available_shells | test: only its tests, as in the Python it came from (frontend/ui_web/terminal/shells.py)
 terminals/tools.rs::RELEASE_SCRIPT | old: tools/panel/release.rs has the same pattern and runs the release-lock check in Rust

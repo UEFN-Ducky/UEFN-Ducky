@@ -314,6 +314,50 @@ const AGENT_STALE_CLOSE_S: f64 = 600.0;
 /// A background command from a finished chat with no output for an hour closes.
 const ORPHAN_BACKGROUND_CLOSE_S: f64 = 3600.0;
 const REAP_EVERY: Duration = Duration::from_secs(5);
+/// How often the memory budget agent terminals share is split again (Python's `_BUDGET_EVERY_S`).
+const BUDGET_EVERY: Duration = Duration::from_secs(5);
+static BUDGET_TICKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Every [`BUDGET_EVERY`], split the memory budget agent terminals share with UEFN across the
+/// live ones (`resource_guard::rebalance`), one ticker for the app. Nothing waits on it.
+fn ensure_budget_ticker() {
+    if !cfg!(windows) || BUDGET_TICKING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    tokio::spawn(async {
+        loop {
+            tokio::time::sleep(BUDGET_EVERY).await;
+            let _ = tokio::task::spawn_blocking(super::resource_guard::rebalance).await;
+        }
+    });
+}
+
+/// A waited run's answer: a failed command keeps the run's hint, the memory cap's included,
+/// so the agent runs less at once instead of retrying.
+fn run_answer(ran: &Value, request_id: &str, session_id: &str) -> Value {
+    let mut out = json!({"ok": ran["ok"] == true, "request_id": request_id, "session_id": session_id, "output_tail": ran["output_tail"].as_str().unwrap_or_default()});
+    if ran["hint"].is_string() {
+        out["hint"] = ran["hint"].clone();
+    }
+    if ran["ok"] != true {
+        let error = ran["error"].as_str().filter(|error| !error.is_empty()).unwrap_or("command failed").to_string();
+        let fail = match error.as_str() {
+            "command timed out" => "timeout",
+            "session busy" => "busy",
+            _ => "error",
+        };
+        out["fail"] = json!(fail);
+        out["error"] = json!(error);
+        return out;
+    }
+    out["exit_code"] = ran["exit_code"].clone();
+    if let Some(code) = ran["exit_code"].as_i64().filter(|code| *code != 0) {
+        out["ok"] = json!(false);
+        out["fail"] = json!("exit_nonzero");
+        out["error"] = json!(format!("Command failed (exit code {code})."));
+    }
+    out
+}
 
 /// An agent's background commands in one terminal (Python's `_bg_jobs`). When the last one
 /// ends its chat is told once, which wakes it: the tool's `when_done` promises exactly that.
@@ -806,6 +850,7 @@ impl Manager {
         }
         if agent {
             self.ensure_reaper(api);
+            ensure_budget_ticker();
         }
         self.opened(&session, fallback, extra)
     }
@@ -1277,28 +1322,7 @@ impl Manager {
         if shows_bar {
             publish(api, json!({"type": "run_expect", "conv_id": conv_id, "source": source, "expected_ms": 0, "estimated": false}));
         }
-        let mut out = json!({"ok": ran["ok"] == true, "request_id": request_id, "session_id": session_id, "output_tail": ran["output_tail"].as_str().unwrap_or_default()});
-        if ran["ok"] != true {
-            let error = ran["error"].as_str().filter(|error| !error.is_empty()).unwrap_or("command failed").to_string();
-            let fail = match error.as_str() {
-                "command timed out" => "timeout",
-                "session busy" => "busy",
-                _ => "error",
-            };
-            out["fail"] = json!(fail);
-            out["error"] = json!(error);
-            if ran["hint"].is_string() {
-                out["hint"] = ran["hint"].clone();
-            }
-            return out;
-        }
-        out["exit_code"] = ran["exit_code"].clone();
-        if let Some(code) = ran["exit_code"].as_i64().filter(|code| *code != 0) {
-            out["ok"] = json!(false);
-            out["fail"] = json!("exit_nonzero");
-            out["error"] = json!(format!("Command failed (exit code {code})."));
-        }
-        out
+        run_answer(&ran, &request_id, session_id)
     }
 
     /// Agents' terminals close once quiet with nothing running; a person's never do.
@@ -1487,6 +1511,34 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::closes_for_team;
+
+    #[test]
+    fn a_failed_run_keeps_the_memory_caps_words_for_the_agent() {
+        use serde_json::json;
+        let hint = "This command reached Ducky's memory cap for an agent terminal (0.4 GB of 0.4 GB; the PC has 16 GB), so Windows refused it more memory.";
+        let failed = super::run_answer(&json!({"ok": true, "exit_code": 1, "output_tail": "OutOfMemoryException", "hint": hint}), "r1", "t1");
+        assert_eq!((failed["ok"].clone(), failed["fail"].clone(), failed["hint"].clone()), (json!(false), json!("exit_nonzero"), json!(hint)), "{failed}");
+        let ended = super::run_answer(&json!({"ok": false, "error": "The terminal's shell ended before the command finished (exit code 1).", "hint": hint}), "r1", "t1");
+        assert_eq!((ended["fail"].clone(), ended["hint"].clone()), (json!("error"), json!(hint)), "{ended}");
+        let fine = super::run_answer(&json!({"ok": true, "exit_code": 0, "output_tail": "done"}), "r1", "t1");
+        assert!(fine["ok"] == true && fine.get("hint").is_none(), "{fine}");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_agents_terminal_starts_the_memory_budget_split() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        let dir = std::env::temp_dir().join(format!("term-mgr-budget-{}", crate::api::uuid4()));
+        let api = crate::api::Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        let cwd = std::env::temp_dir().to_string_lossy().to_string();
+        let mgr: &'static super::Manager = Box::leak(Box::new(super::Manager::default()));
+        let opened = mgr.spawn(&api, "powershell", &cwd, "agent", false, "chat-budget", false, false, true, &[]).await;
+        assert_eq!(opened["ok"], true, "{opened}");
+        assert!(super::BUDGET_TICKING.load(std::sync::atomic::Ordering::SeqCst), "the split runs while an agent's terminal is open");
+        mgr.shutdown_all(&api);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     // ---- S3.3: walls around terminals in sandbox folders ----
 

@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use tokio::sync::{oneshot, Notify};
 
 use super::output::{agent_command_output, Decoder, Ring, DONE, RING_CHARS};
+use super::resource_guard::{self, Guard};
 
 /// Printed when a PowerShell background run ends (it runs in the shell, with no process to see).
 static BG_DONE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"__DUCKY_BGDONE_([0-9a-f]+)__").expect("bg done"));
@@ -254,6 +255,8 @@ struct State {
     cmd_before: Option<HashSet<i64>>,
     /// Git Bash's winpty aliases were dropped for agent commands.
     winpty_dropped: bool,
+    /// A background test or build run put the terminal at idle priority until it ends.
+    bg_idle: bool,
 }
 
 type Writer = Arc<Mutex<Option<Box<dyn Write + Send>>>>;
@@ -271,6 +274,9 @@ pub struct Session {
     pub agent: bool,
     pub owner: String,
     pub pid: u32,
+    /// An agent's terminal: its shell's job, in the memory budget agent terminals share
+    /// (`resource_guard`). The person's own terminals have none.
+    guard: Option<Arc<Guard>>,
     state: Mutex<State>,
     changed: Notify,
     /// The pty's input; None once the shell ended. Written from `spawn_blocking`.
@@ -324,6 +330,8 @@ impl Session {
         let writer = pty.master.take_writer().map_err(|error| error.to_string())?;
         let title: String = if title.trim().is_empty() { shell.to_string() } else { title.trim().chars().take(80).collect() };
         let owner: String = owner.trim().chars().take(80).collect();
+        let pid = child.process_id().unwrap_or_default();
+        let guard = if agent { resource_guard::for_agent_shell(pid) } else { None };
         let (stop, stopped) = oneshot::channel();
         let session = Arc::new(Session {
             id: hex_id(12),
@@ -334,7 +342,8 @@ impl Session {
             hidden,
             agent,
             owner,
-            pid: child.process_id().unwrap_or_default(),
+            pid,
+            guard,
             state: Mutex::new(State { alive: true, last_activity: now(), ..State::default() }),
             changed: Notify::new(),
             writer: Arc::new(Mutex::new(Some(writer))),
@@ -420,6 +429,11 @@ impl Session {
         let alive = background_alive_in(true, !state.ps_bg_tags.is_empty(), &state.bg_before, procs, i64::from(self.pid), now() - state.bg_typed_at);
         if alive == Some(false) {
             state.ran_background = false;
+            if std::mem::replace(&mut state.bg_idle, false) {
+                if let Some(guard) = &self.guard {
+                    guard.set_idle(false);
+                }
+            }
         }
         alive
     }
@@ -515,18 +529,30 @@ impl Session {
     /// Type an agent command and, unless `background`, wait for its done marker.
     /// `timeout_s <= 0`: wait until the shell says done.
     pub async fn run_command(&self, command: &str, background: bool, timeout_s: f64) -> Value {
-        let before = if !background || !self.ran_background() {
-            let shell = i64::from(self.pid);
-            Some(tokio::task::spawn_blocking(move || under(&crate::proc::table(), shell)).await.unwrap_or_default())
+        let wants_before = !background || !self.ran_background();
+        // One look at the processes: what already runs under the shell, and, in an agent's
+        // terminal, whether UEFN is open (Windows' process list, never UEFN itself).
+        let (before, uefn_mb) = if wants_before || self.guard.is_some() {
+            let (shell, guarded) = (i64::from(self.pid), self.guard.is_some());
+            tokio::task::spawn_blocking(move || {
+                let procs = crate::proc::table();
+                (wants_before.then(|| under(&procs, shell)), if guarded { resource_guard::uefn_mb_now(&procs) } else { 0 })
+            })
+            .await
+            .unwrap_or_else(|_| (wants_before.then(HashSet::new), 0))
         } else {
-            None
+            (None, 0)
         };
-        let (wrapped, became_busy) = {
+        let peak_before = self.guard.as_ref().map_or(0, |guard| guard.peak_mb());
+        let (wrapped, became_busy, idle) = {
             let mut state = self.state();
             // Background too: its text would go to whatever the running command waits on.
             if state.busy {
                 return json!({"ok": false, "error": "session busy", "hint": "Wait for the current command or open another terminal."});
             }
+            // A test or build run beside UEFN runs at idle priority, so UEFN keeps the CPU.
+            let idle = !state.bg_idle && self.guard.as_ref().is_some_and(|guard| resource_guard::idle_beside_uefn(true, command, uefn_mb) && guard.set_idle(true));
+            state.bg_idle |= idle && background;
             let mut became_busy = false;
             if !background {
                 state.run_tag = hex_id(8);
@@ -549,7 +575,12 @@ impl Session {
             }
             // eval reads the command after this, so the aliases are gone for it already.
             let first = cfg!(windows) && self.shell == "bash" && !std::mem::replace(&mut state.winpty_dropped, true);
-            (format!("{}{}", if first { format!("{DROP_WINPTY}; ") } else { String::new() }, wrap(&self.shell, command, &tag, background)), became_busy)
+            (format!("{}{}", if first { format!("{DROP_WINPTY}; ") } else { String::new() }, wrap(&self.shell, command, &tag, background)), became_busy, idle)
+        };
+        let back_to_normal = || {
+            if let Some(guard) = self.guard.as_ref().filter(|_| idle) {
+                guard.set_idle(false);
+            }
         };
         if became_busy {
             self.emit_busy(true);
@@ -559,11 +590,15 @@ impl Session {
         if let Err(error) = self.write(&wrapped).await {
             let cleared = {
                 let mut state = self.state();
+                if background && idle {
+                    state.bg_idle = false;
+                }
                 std::mem::replace(&mut state.busy, false)
             };
             if cleared {
                 self.emit_busy(false);
             }
+            back_to_normal();
             // A shell that is gone says why in its exit code and its last words. (No
             // `exit_code` field: that is a finished command's.)
             let code = self.state().exit_code;
@@ -578,6 +613,7 @@ impl Session {
             Some(limit) => tokio::time::timeout(limit, self.until_done()).await.ok(),
             None => Some(self.until_done().await),
         };
+        back_to_normal();
         let output = || agent_command_output(&self.tail(RING_CHARS), &self.run_tag());
         let cleared = {
             let mut state = self.state();
@@ -590,14 +626,19 @@ impl Session {
         if cleared {
             self.emit_busy(false);
         }
-        match finished {
+        let mut ran = match finished {
             None => json!({"ok": false, "error": "command timed out", "output_tail": output()}),
             Some(None) => {
                 let (out, code) = (output(), self.state().exit_code);
                 json!({"ok": false, "error": shell_ended(&self.shell, code, &out), "output_tail": out})
             }
             Some(Some(code)) => json!({"ok": true, "exit_code": code, "output_tail": output()}),
+        };
+        // Windows refused the command more memory: the agent runs less at once instead of retrying.
+        if let Some(hint) = self.guard.as_ref().and_then(|guard| resource_guard::watched_hint(guard, peak_before)) {
+            ran["hint"] = json!(hint);
         }
+        ran
     }
 
     /// The run's exit code, or `None` when the shell ended first.
@@ -962,5 +1003,59 @@ mod tests {
         assert_eq!(ran["exit_code"], 0, "{}", ran["error"]);
         assert!(session.state().ring.chars() <= RING_CHARS);
         session.kill();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_agents_command_that_asks_for_more_than_its_share_is_stopped_and_told_why() {
+        let (argv, label) = shell();
+        resource_guard::CAP_FOR_TESTS.with(|cap| cap.set(384));
+        let agent = Session::spawn(&argv, label, ".", "", true, true, &[]).unwrap();
+        resource_guard::CAP_FOR_TESTS.with(|cap| cap.set(0));
+        assert_eq!(agent.guard.as_ref().map(|guard| guard.cap_mb()), Some(384));
+        // Grows 4 MB at a time, as a compiler does, until Windows refuses it more.
+        let grow = "$held = New-Object System.Collections.ArrayList; while ($true) { [void]$held.Add((New-Object byte[] (4MB))) }";
+        let ran = agent.run_command(grow, false, 120.0).await;
+        assert_ne!(ran["exit_code"], json!(0), "{ran}");
+        let hint = ran["hint"].as_str().unwrap_or_default();
+        assert!(hint.starts_with("This command reached Ducky's memory cap for an agent terminal"), "{ran}");
+        assert!(hint.contains("Do not retry it as is"), "{hint}");
+        agent.kill();
+    }
+
+    #[tokio::test]
+    async fn the_persons_own_terminal_has_no_limit() {
+        let (argv, label) = shell();
+        resource_guard::CAP_FOR_TESTS.with(|cap| cap.set(384));
+        let theirs = Session::spawn(&argv, label, ".", "", false, true, &[]).unwrap();
+        resource_guard::CAP_FOR_TESTS.with(|cap| cap.set(0));
+        assert!(theirs.guard.is_none());
+        if label == "powershell" {
+            // More than the agent's cap above, at once.
+            let ran = theirs.run_command("$big = New-Object byte[] (512MB); $big.Length", false, 120.0).await;
+            assert_eq!((ran["exit_code"].clone(), ran["output_tail"].clone()), (json!(0), json!("536870912")), "{ran}");
+            assert!(ran.get("hint").is_none(), "{ran}");
+        }
+        theirs.kill();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cargo_test_runs_at_low_priority_only_while_uefn_is_open() {
+        use std::sync::atomic::Ordering;
+        let (argv, label) = shell();
+        let agent = Session::spawn(&argv, label, ".", "", true, true, &[]).unwrap();
+        let guard = agent.guard.clone().expect("an agent's terminal has a guard");
+        // Its words make it a test run; it prints the shell's own priority while it runs.
+        let ask = "$null = 'cargo test'; [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass";
+        resource_guard::UEFN_FOR_TESTS.store(8192, Ordering::SeqCst);
+        let beside = agent.run_command(ask, false, 60.0).await;
+        resource_guard::UEFN_FOR_TESTS.store(0, Ordering::SeqCst);
+        let alone = agent.run_command(ask, false, 60.0).await;
+        resource_guard::UEFN_FOR_TESTS.store(-1, Ordering::SeqCst);
+        assert_eq!(beside["output_tail"], "Idle", "{beside}");
+        assert_eq!(alone["output_tail"], "BelowNormal", "{alone}");
+        assert!(!guard.is_idle(), "back to below normal once the run ended");
+        agent.kill();
     }
 }

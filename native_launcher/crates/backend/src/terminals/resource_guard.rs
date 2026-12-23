@@ -1,14 +1,22 @@
-//! How much of the PC agents' terminals and sandbox programs may take, together
+//! How much of the PC agents' terminals may take, together
 //! (`frontend/ui_web/terminal/resource_guard.py`): one budget, the commit limit less what
-//! everything else holds, a reserve and room for UEFN to grow, split across the live jobs.
+//! everything else holds, a reserve and room for UEFN to grow, split across the live agent
+//! terminals by what each holds.
 //!
-//! ponytail: the numbers and the split are here; setting a job object's cap on Windows waits
-//! for the job crate the sandbox uses (`Needs:` in R6.4's notes). Until then the caps are
-//! Python's: these terminal paths stay on Python.
+//! Nov 2026: an agent's `cargo test` beside UEFN froze a 16 GB PC, and UEFN died with "The
+//! paging file is too small". So an agent terminal's shell and everything it starts sit in one
+//! Windows job ([`Guard`]): capped in memory, below normal priority, and at idle priority for a
+//! test or build run while UEFN is open. The agent is told when a command ran into the cap. The
+//! person's own terminals have no guard; sandbox programs keep their own cap
+//! (`sandbox::programs`). Whether UEFN is open comes from Windows' process list, never from UEFN.
+//!
+//! ponytail: Windows only; on Linux and macOS an agent terminal runs as the person's does.
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use regex::Regex;
+
+use crate::proc::Table;
 
 pub const CAP_SHARE: f64 = 0.30;
 pub const CAP_FLOOR_MB: i64 = 4096;
@@ -18,6 +26,8 @@ pub const RESERVE_SHARE: f64 = 0.10;
 pub const UEFN_HEADROOM_FLOOR_MB: i64 = 4096;
 pub const UEFN_HEADROOM_SHARE: f64 = 0.25;
 const NEAR_CAP: f64 = 0.95;
+const UEFN_PREFIX: &str = "unrealeditorfortnite";
+const MB: u64 = 1024 * 1024;
 
 /// Commands that run many workers at once; with UEFN open they run at idle priority.
 static HEAVY: LazyLock<Regex> =
@@ -76,6 +86,38 @@ pub struct Split {
     pub uefn_mb: i64,
 }
 
+/// UEFN's committed memory in MB, from the process list; 0 when UEFN is not open.
+pub fn uefn_mb(procs: &Table) -> i64 {
+    let held: Vec<u64> = procs.values().filter(|proc| proc.name.to_lowercase().starts_with(UEFN_PREFIX)).map(|proc| proc.private).collect();
+    if held.is_empty() {
+        return 0;
+    }
+    ((held.iter().sum::<u64>() / MB) as i64).max(1)
+}
+
+/// [`uefn_mb`] as the terminals read it (a test can say UEFN is open).
+pub fn uefn_mb_now(procs: &Table) -> i64 {
+    #[cfg(test)]
+    {
+        let forced = UEFN_FOR_TESTS.load(std::sync::atomic::Ordering::SeqCst);
+        if forced >= 0 {
+            return forced;
+        }
+    }
+    uefn_mb(procs)
+}
+
+/// What `root` and everything it started commit together, in MB.
+pub fn tree_mb(procs: &Table, root: i64) -> i64 {
+    (crate::proc::tree(procs, root).iter().filter_map(|pid| procs.get(pid)).map(|proc| proc.private).sum::<u64>() / MB) as i64
+}
+
+/// A guarded terminal's test or build run with UEFN open goes to idle priority, so UEFN keeps
+/// the CPU (Nov 5 2026: pytest on 16 cores and an EXE build ran while UEFN crashed).
+pub fn idle_beside_uefn(guarded: bool, command: &str, uefn_mb: i64) -> bool {
+    guarded && uefn_mb > 0 && is_heavy(command)
+}
+
 pub fn cap_hint(peak_mb: i64, cap_mb: i64, total_mb: i64, split: Split) -> String {
     let gb = |mb: i64| mb as f64 / 1024.0;
     let mut shared = String::new();
@@ -90,6 +132,354 @@ pub fn cap_hint(peak_mb: i64, cap_mb: i64, total_mb: i64, split: Split) -> Strin
         gb(cap_mb),
         gb(total_mb)
     )
+}
+
+/// An agent terminal's job: its shell and everything the shell starts.
+pub struct Guard {
+    job: sys::Job,
+    /// The shell the job was made for: its tree is what the guard holds.
+    shell_pid: i64,
+}
+
+impl Guard {
+    /// The job's memory cap now, in MB (0: none).
+    pub fn cap_mb(&self) -> i64 {
+        self.job.memory_mb()
+    }
+
+    /// The most the job has held at once, in MB.
+    pub fn peak_mb(&self) -> i64 {
+        self.job.peak_mb()
+    }
+
+    /// A new cap while it runs: past it, Windows refuses the job more memory.
+    pub fn set_cap(&self, cap_mb: i64) -> bool {
+        self.job.set_memory(cap_mb)
+    }
+
+    /// Idle priority (a test or build run beside UEFN), or back to below normal.
+    pub fn set_idle(&self, idle: bool) -> bool {
+        self.job.set_priority(if idle { sys::IDLE } else { sys::BELOW_NORMAL })
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.job.priority() == sys::IDLE
+    }
+}
+
+/// Every live agent terminal's guard, for the budget's split.
+static LIVE: Mutex<Vec<Weak<Guard>>> = Mutex::new(Vec::new());
+/// The last split, for [`cap_hint`].
+static LAST: Mutex<Split> = Mutex::new(Split { budget_mb: 0, jobs: 0, uefn_mb: 0 });
+
+fn live() -> Vec<Arc<Guard>> {
+    let mut all = LIVE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    all.retain(|guard| guard.strong_count() > 0);
+    all.iter().filter_map(Weak::upgrade).collect()
+}
+
+fn total_mb() -> i64 {
+    (crate::proc::memory().0 / MB) as i64
+}
+
+/// The budget now: (budget_mb, uefn_mb, what each guard holds); `None` when Windows can't say.
+fn measure(live: &[Arc<Guard>], procs: &Table) -> Option<(i64, i64, Vec<i64>)> {
+    let (limit, used) = sys::commit_mb();
+    if limit == 0 {
+        return None;
+    }
+    let held: Vec<i64> = live.iter().map(|guard| tree_mb(procs, guard.shell_pid)).collect();
+    let uefn = uefn_mb_now(procs);
+    Some((budget_mb(limit, used, held.iter().sum(), total_mb(), uefn), uefn, held))
+}
+
+/// The cap a terminal starting now gets: its share with one more terminal in the split.
+fn new_job_cap_mb(procs: &Table) -> i64 {
+    #[cfg(test)]
+    {
+        let forced = CAP_FOR_TESTS.with(std::cell::Cell::get);
+        if forced > 0 {
+            return forced;
+        }
+    }
+    let live = live();
+    match measure(&live, procs) {
+        Some((budget, _, _)) => split_mb(budget, live.len() as i64 + 1),
+        None => memory_cap_mb(total_mb()),
+    }
+}
+
+/// An agent terminal's guard: the shell `pid` and what it already started in one job, capped at
+/// its share of the budget, below normal priority. `None` off Windows or when Windows refuses:
+/// the terminal then runs unguarded, never refused.
+pub fn for_agent_shell(pid: u32) -> Option<Arc<Guard>> {
+    if pid == 0 {
+        return None;
+    }
+    let procs = crate::proc::table();
+    let job = sys::Job::new()?;
+    if !job.set_memory(new_job_cap_mb(&procs)) || !job.set_priority(sys::BELOW_NORMAL) || !job.adopt_pid(pid) {
+        return None;
+    }
+    // Git's bash.exe launcher may have started the real bash before the job held it.
+    for kid in crate::proc::tree(&procs, i64::from(pid)).into_iter().skip(1) {
+        if let Ok(kid) = u32::try_from(kid) {
+            job.adopt_pid(kid);
+        }
+    }
+    let guard = Arc::new(Guard { job, shell_pid: i64::from(pid) });
+    LIVE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(Arc::downgrade(&guard));
+    Some(guard)
+}
+
+/// Split the budget across the live agent terminals by what each holds ([`fill_mb`]) and set
+/// each one's cap while it runs; nothing waits for memory. The split; `None` when there is no
+/// agent terminal or nothing could be measured.
+pub fn rebalance() -> Option<Split> {
+    let live = live();
+    if live.is_empty() {
+        return None;
+    }
+    let procs = crate::proc::table();
+    let (budget, uefn, held) = measure(&live, &procs)?;
+    for (guard, cap) in live.iter().zip(fill_mb(budget, &held)) {
+        if guard.cap_mb() != cap {
+            guard.set_cap(cap);
+        }
+    }
+    let split = Split { budget_mb: budget, jobs: live.len() as i64, uefn_mb: uefn };
+    *LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = split;
+    Some(split)
+}
+
+pub fn last_split() -> Split {
+    *LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The words an agent reads when its command ran into the cap: the job's peak rose to the cap
+/// since `peak_before_mb`. `None` otherwise.
+pub fn watched_hint(guard: &Guard, peak_before_mb: i64) -> Option<String> {
+    let (peak, cap) = (guard.peak_mb(), guard.cap_mb());
+    hit_cap(peak_before_mb, peak, cap).then(|| cap_hint(peak, cap, total_mb(), last_split()))
+}
+
+#[cfg(test)]
+pub(crate) static UEFN_FOR_TESTS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's cap for the agent terminals it starts on its own thread.
+    pub(crate) static CAP_FOR_TESTS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(windows)]
+mod sys {
+    use std::ffi::c_void;
+    use std::sync::Mutex;
+
+    type Handle = *mut c_void;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Basic {
+        per_process_user_time: i64,
+        per_job_user_time: i64,
+        limit_flags: u32,
+        min_working_set: usize,
+        max_working_set: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Extended {
+        basic: Basic,
+        io: [u64; 6],
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory: usize,
+        peak_job_memory: usize,
+    }
+
+    /// `MEMORYSTATUSEX`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct MemoryStatus {
+        length: u32,
+        load: u32,
+        total_phys: u64,
+        avail_phys: u64,
+        total_page_file: u64,
+        avail_page_file: u64,
+        total_virtual: u64,
+        avail_virtual: u64,
+        avail_extended_virtual: u64,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> Handle;
+        fn SetInformationJobObject(job: Handle, class: u32, info: *mut c_void, length: u32) -> i32;
+        fn QueryInformationJobObject(job: Handle, class: u32, info: *mut c_void, length: u32, returned: *mut u32) -> i32;
+        fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+        fn CloseHandle(handle: Handle) -> i32;
+        fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
+    }
+
+    const LIMIT_PRIORITY_CLASS: u32 = 0x0020;
+    const LIMIT_JOB_MEMORY: u32 = 0x0200;
+    const EXTENDED_LIMIT_INFORMATION: u32 = 9;
+    pub const BELOW_NORMAL: u32 = 0x4000;
+    pub const IDLE: u32 = 0x0040;
+    // PROCESS_TERMINATE | PROCESS_SET_QUOTA: what AssignProcessToJobObject needs.
+    const ADOPT_ACCESS: u32 = 0x0001 | 0x0100;
+    const MB: usize = 1024 * 1024;
+
+    /// One job. No kill on close: the terminal's own watch ends its shell's tree.
+    pub struct Job {
+        handle: isize,
+        /// A change reads the limits and writes them back: the ticker's cap and a run's
+        /// priority must not undo each other.
+        change: Mutex<()>,
+    }
+
+    impl Job {
+        pub fn new() -> Option<Job> {
+            // SAFETY: a nameless job with default security; the handle is owned by the `Job`.
+            let handle = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+            (!handle.is_null()).then(|| Job { handle: handle as isize, change: Mutex::new(()) })
+        }
+
+        fn limits(&self) -> Extended {
+            let mut info = Extended::default();
+            let size = std::mem::size_of::<Extended>() as u32;
+            // SAFETY: `info` is the extended limit struct, `size` its size. A failed query leaves the defaults.
+            unsafe { QueryInformationJobObject(self.handle as Handle, EXTENDED_LIMIT_INFORMATION, (&mut info as *mut Extended).cast(), size, std::ptr::null_mut()) };
+            info
+        }
+
+        fn change(&self, edit: impl FnOnce(&mut Extended)) -> bool {
+            let _one = self.change.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut info = self.limits();
+            edit(&mut info);
+            // SAFETY: `info` is the struct the class names, its size passed with it.
+            unsafe { SetInformationJobObject(self.handle as Handle, EXTENDED_LIMIT_INFORMATION, (&mut info as *mut Extended).cast(), std::mem::size_of::<Extended>() as u32) != 0 }
+        }
+
+        pub fn memory_mb(&self) -> i64 {
+            let info = self.limits();
+            if info.basic.limit_flags & LIMIT_JOB_MEMORY == 0 { 0 } else { (info.job_memory_limit / MB) as i64 }
+        }
+
+        pub fn peak_mb(&self) -> i64 {
+            (self.limits().peak_job_memory / MB) as i64
+        }
+
+        /// Cap everything in the job together at `memory_mb` (0: no cap), live.
+        pub fn set_memory(&self, memory_mb: i64) -> bool {
+            self.change(|info| {
+                if memory_mb > 0 {
+                    info.basic.limit_flags |= LIMIT_JOB_MEMORY;
+                    info.job_memory_limit = usize::try_from(memory_mb).unwrap_or(0).saturating_mul(MB);
+                } else {
+                    info.basic.limit_flags &= !LIMIT_JOB_MEMORY;
+                    info.job_memory_limit = 0;
+                }
+            })
+        }
+
+        /// The priority class of everything in the job; 0 when none is set.
+        pub fn priority(&self) -> u32 {
+            let info = self.limits();
+            if info.basic.limit_flags & LIMIT_PRIORITY_CLASS == 0 { 0 } else { info.basic.priority_class }
+        }
+
+        pub fn set_priority(&self, class: u32) -> bool {
+            self.change(|info| {
+                info.basic.limit_flags |= LIMIT_PRIORITY_CLASS;
+                info.basic.priority_class = class;
+            })
+        }
+
+        pub fn adopt_pid(&self, pid: u32) -> bool {
+            // SAFETY: a handle opened here and closed here.
+            unsafe {
+                let process = OpenProcess(ADOPT_ACCESS, 0, pid);
+                if process.is_null() {
+                    return false;
+                }
+                let joined = AssignProcessToJobObject(self.handle as Handle, process) != 0;
+                CloseHandle(process);
+                joined
+            }
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: closed once, here.
+            unsafe { CloseHandle(self.handle as Handle) };
+        }
+    }
+
+    /// (Windows' commit limit = RAM + page file, commit in use), in MB; (0, 0) when it can't say.
+    pub fn commit_mb() -> (i64, i64) {
+        let mut status = MemoryStatus { length: std::mem::size_of::<MemoryStatus>() as u32, ..MemoryStatus::default() };
+        // SAFETY: `status` says its own length.
+        if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+            return (0, 0);
+        }
+        let limit = (status.total_page_file / MB as u64) as i64;
+        (limit, limit - (status.avail_page_file / MB as u64) as i64)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn the_limit_structs_have_windows_size() {
+        assert_eq!(std::mem::size_of::<Extended>(), 144);
+        assert_eq!(std::mem::size_of::<MemoryStatus>(), 64);
+    }
+}
+
+/// Off Windows no job: [`for_agent_shell`] answers `None`.
+#[cfg(not(windows))]
+mod sys {
+    pub const BELOW_NORMAL: u32 = 1;
+    pub const IDLE: u32 = 2;
+
+    pub struct Job;
+
+    impl Job {
+        pub fn new() -> Option<Job> {
+            None
+        }
+        pub fn memory_mb(&self) -> i64 {
+            0
+        }
+        pub fn peak_mb(&self) -> i64 {
+            0
+        }
+        pub fn set_memory(&self, _memory_mb: i64) -> bool {
+            false
+        }
+        pub fn priority(&self) -> u32 {
+            0
+        }
+        pub fn set_priority(&self, _class: u32) -> bool {
+            false
+        }
+        pub fn adopt_pid(&self, _pid: u32) -> bool {
+            false
+        }
+    }
+
+    pub fn commit_mb() -> (i64, i64) {
+        (0, 0)
+    }
 }
 
 #[cfg(test)]
@@ -130,5 +520,49 @@ mod tests {
         assert!(hint.starts_with("This command reached Ducky's memory cap for an agent terminal (3.9 GB of 4.0 GB; the PC has 16 GB)"), "{hint}");
         assert!(hint.contains(" Agent runs share 10.0 GB across 3 terminal(s) and sandbox program(s), leaving room for UEFN (8.0 GB). Do not retry"));
         assert!(!cap_hint(1, 2, 3, Split::default()).contains("Agent runs share"));
+    }
+
+    fn named(rows: &[(i64, i64, &str, u64)]) -> Table {
+        rows.iter().map(|&(pid, ppid, name, mb)| (pid, crate::proc::Proc { pid, ppid, name: name.into(), private: mb * MB, ..Default::default() })).collect()
+    }
+
+    #[test]
+    fn uefn_is_open_only_when_the_process_list_shows_it() {
+        let open = named(&[(1, 0, "explorer.exe", 100), (2, 1, "UnrealEditorFortnite-Win64-Shipping.exe", 8000), (3, 2, "UnrealEditorFortnite-Win64-Shipping.exe", 192)]);
+        assert_eq!(uefn_mb(&open), 8192);
+        assert_eq!(uefn_mb(&named(&[(1, 0, "explorer.exe", 100)])), 0);
+        // Just started, nothing committed yet: still open.
+        assert_eq!(uefn_mb(&named(&[(2, 1, "unrealeditorfortnite.exe", 0)])), 1);
+        // A shell's tree: itself and what it started, not its parent.
+        let tree = named(&[(1, 0, "ducky.exe", 500), (10, 1, "bash.exe", 10), (11, 10, "cargo.exe", 90), (12, 11, "rustc.exe", 900)]);
+        assert_eq!(tree_mb(&tree, 10), 1000);
+    }
+
+    #[test]
+    fn a_test_or_build_run_goes_idle_only_beside_uefn_in_an_agent_terminal() {
+        assert!(idle_beside_uefn(true, "cargo test -p ducky-backend", 8000));
+        assert!(!idle_beside_uefn(true, "cargo test -p ducky-backend", 0), "UEFN closed");
+        assert!(!idle_beside_uefn(false, "cargo test -p ducky-backend", 8000), "the person's terminal");
+        assert!(!idle_beside_uefn(true, "git status", 8000), "not a test or build run");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_agent_shells_job_holds_its_cap_and_switches_priority() {
+        let mut child = std::process::Command::new("cmd").args(["/c", "ping -n 30 127.0.0.1 >NUL"]).spawn().expect("cmd");
+        CAP_FOR_TESTS.with(|cap| cap.set(512));
+        let guard = for_agent_shell(child.id()).expect("a guard");
+        CAP_FOR_TESTS.with(|cap| cap.set(0));
+        assert_eq!(guard.cap_mb(), 512);
+        assert_eq!(guard.job.priority(), sys::BELOW_NORMAL);
+        assert!(guard.set_idle(true) && guard.is_idle());
+        assert_eq!(guard.cap_mb(), 512, "a priority change keeps the cap");
+        assert!(guard.set_idle(false) && !guard.is_idle());
+        assert!(guard.set_cap(1024) && guard.cap_mb() == 1024);
+        assert!(live().iter().any(|live| Arc::ptr_eq(live, &guard)), "the budget's split sees it");
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(guard);
+        assert!(!live().iter().any(|live| live.shell_pid == i64::from(child.id())), "gone with its terminal");
     }
 }
