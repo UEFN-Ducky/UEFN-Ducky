@@ -32,7 +32,7 @@ ducky_swarm_create(goal="Shop island", jobs=[
 ```
 
 1. First write every job from the person's request, each `{name, purpose, task, steps[],
-   paths[], kind?, model?}`: a game might get Narrative, Modeling, Texture, Research; a movie
+   paths[], kind?, model?, account?}`: a game might get Narrative, Modeling, Texture, Research; a movie
    Script, Storyboard, Editing. Then call it **without `detail`**, so the question card asks
    it: never pick the detail level yourself.
 2. `status: needs_answers` → ask its `questions` with ONE `ducky_ask_user` (how finely to
@@ -142,6 +142,23 @@ A member can run on an external coding agent: `ducky_spawn_chat(…,
 coding_agent="claude_code" | "codex" | "cursor")`, or automatically when the
 profile's favorite model names one. It keeps one session per chat, so follow-ups
 remember everything.
+
+## Which AI account an agent runs as
+
+The person can be signed in to several accounts of one provider. A new agent follows the
+default one, so a big team fills it while the others sit unused.
+
+- **See them:** `ducky_accounts()`: how full each is, when it resets, how many agents are on it.
+- **Pick at the start:** `account=` on `ducky_spawn_chat`, `ducky_group_invite` and
+  `ducky_create_chat`; an `Account:` line in a plan section beside its `Model:` line; or
+  `account` on a job of `ducky_swarm_create`. A name, a number as the model picker counts
+  them, or `auto` = the one with the most room left.
+- **Move:** `ducky_set_account(account, conv_id=…)` for one chat, `group_id=…` for a whole
+  group (`auto` spreads it). Each chat uses it from its next message.
+- **A team of several seats:** give every section `Account: auto`; two equal accounts then get
+  half the seats each. `ducky_agent_list` shows each agent's `account`.
+- Signing in and out, and opening a pay-per-use key to agents, is the person's (Settings →
+  LLMs). A refusal names the reason: tell the person, never try another way.
 
 ## Write lanes and changesets (parallel members)
 

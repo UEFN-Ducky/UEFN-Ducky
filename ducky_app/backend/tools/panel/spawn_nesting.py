@@ -18,6 +18,13 @@ def _dp():
     return ducky_panel
 
 
+def _account_needs_backend(account: str) -> None:
+    """The Rust backend picks a new chat's AI account (``teams/seat_accounts.rs``); a call that
+    ends up here is refused, never seated on another account than the one it named."""
+    if account.strip():
+        raise ValueError("account needs Ducky's own backend; without it the chat follows the default account.")
+
+
 def _caller_own_group(caller: str) -> str:
     """The group hub this chat already belongs to, or ''."""
     if not (caller or "").strip():

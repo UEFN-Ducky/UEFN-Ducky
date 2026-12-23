@@ -187,12 +187,17 @@ pub fn seats_from_plan(plan: &Value) -> Vec<Value> {
         let handover = if hands.is_empty() { None } else { split_handover(&hands) }
             .map(|(given, to)| json!({"paths": paths(&given), "to": plain(&to).trim_matches([' ', '.'])}))
             .unwrap_or(Value::Null);
-        json!({
+        let account = plain(&line(&body, "Account"));
+        let mut out = json!({
             "name": name, "job": name, "kind": "", "profile": profile, "model": plain(&line(&body, "Model")),
             "planned_assignee": planned, "assignee": s(&sec["assignee"]).trim(), "paths": files, "handover": handover,
             "start_after": plain(&line(&body, "Start after")),
             "sub_plan": {"id": s(&sec["id"]), "title": name, "done": 0, "total": steps.len(), "steps": steps},
-        })
+        });
+        if !account.is_empty() {
+            out["account"] = json!(account);
+        }
+        out
     }
     fn node(sec: &Value) -> Value {
         let children = kids(sec);
@@ -363,7 +368,7 @@ async fn invite(api: &Api, group_id: &str, seat: &Value) -> Result<String, Strin
     }
     let paths = list(&seat["paths"]);
     let lane = (!paths.is_empty()).then(|| Value::Array(paths));
-    let res = seats::invite(api, group_id, &profile, &s(&seat["model"]), lane.as_ref(), &chat_title(seat), true).await?;
+    let res = seats::invite(api, group_id, &profile, &s(&seat["model"]), &s(&seat["account"]), lane.as_ref(), &chat_title(seat), true).await?;
     if res["ok"] != true {
         let err = pystr(&res["error"]);
         return Err(if err.is_empty() { "group_invite failed".into() } else { err });

@@ -8,7 +8,7 @@
 //! `ducky_team_status`, `ducky_team_lock`, `ducky_agent_list`, `ducky_agent_transcript`,
 //! `ducky_agent_stop`, `ducky_append_chat_message`, `ducky_send_chat_message`, `ducky_spawn_chat`,
 //! `ducky_recycle_member`, `ducky_finish_team`, `ducky_swarm_create` (a goal with its jobs, and
-//! `from_plan`).
+//! `from_plan`), `ducky_accounts` and `ducky_set_account` ([`seat_accounts`]).
 //!
 //! Not here: `ducky_task_handoff` is a tasks tool (the epic task store's
 //! `build_handoff_prompt`), the tools seat's.
@@ -19,7 +19,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use super::swarm_create::swarm_create;
-use super::{broker, groups, orchestrator, seats, send, Fields};
+use super::{broker, groups, orchestrator, seat_accounts, seats, send, Fields};
 use crate::agent::plans::store::load_plan;
 use crate::agent::plans::team::{chat, team_plan_for};
 use crate::agent::turn::agents;
@@ -92,6 +92,8 @@ pub fn tools() -> HashMap<&'static str, Run> {
         tool!("ducky_recycle_member", recycle_member),
         tool!("ducky_finish_team", finish_team),
         tool!("ducky_swarm_create", swarm_create_capped),
+        tool!("ducky_accounts", list_accounts),
+        tool!("ducky_set_account", set_account),
     ])
 }
 
@@ -118,7 +120,15 @@ fn fields<const N: usize>(pairs: [(&str, Value); N]) -> Fields {
     pairs.into_iter().map(|(name, value)| (name.to_string(), value)).collect()
 }
 
-fn trimmed(args: &Value, name: &str) -> String {
+async fn list_accounts(args: &Value, who: &Value) -> Out {
+    seat_accounts::accounts(args, who).await
+}
+
+async fn set_account(args: &Value, who: &Value) -> Out {
+    seat_accounts::set_account(args, who).await
+}
+
+pub(super) fn trimmed(args: &Value, name: &str) -> String {
     arg_str(args, name).trim().to_string()
 }
 
@@ -450,7 +460,7 @@ async fn group_remove_member(args: &Value, who: &Value) -> Out {
 
 /// `_resolve_group_hub_id(group_id, folder_id)`: a hub, a member's group, or a group
 /// folder's hub ("" for neither id); an id that names none of those is refused.
-async fn resolve_group_hub_id(api: &Arc<Api>, group_id: &str, folder_id: &str) -> Result<String, String> {
+pub(super) async fn resolve_group_hub_id(api: &Arc<Api>, group_id: &str, folder_id: &str) -> Result<String, String> {
     let (gid, fid) = (group_id.trim(), folder_id.trim());
     if gid.is_empty() {
         return folder_hub(api, fid).await;
@@ -621,6 +631,7 @@ async fn group_invite(args: &Value, who: &Value) -> Out {
         ("group_id", json!(gid)),
         ("profile_id", json!(pid)),
         ("model", json!(trimmed(args, "model"))),
+        ("account", json!(trimmed(args, "account"))),
         ("write_allowed", lane.unwrap_or(Value::Null)),
         ("name", json!(name)),
         ("for_agent", json!(true)),
@@ -673,7 +684,9 @@ async fn agent_list(args: &Value, who: &Value) -> Out {
         let state = agents::agent_state(&api, &id, approval).await;
         states.insert(id, state);
     }
-    let rows = agent_rows(&every, &counts, &me, &states, |id| RUNS.parent_of(id));
+    let mut rows = agent_rows(&every, &counts, &me, &states, |id| RUNS.parent_of(id));
+    let mut accounts = crate::agent::providers::accounts::Accounts::new(api.repos.data_dir()).snapshot().await.map_err(|e| e.0)?;
+    seat_accounts::mark(&mut rows, &every, &mut accounts);
     let mine = my_members(&every, &rows, &me);
     let work = agents::active_work(store, &me).await;
     Ok(json!({"caller": me, "agents": rows, "active_work": work, "my_group_members": mine, "my_subagents": mine,
@@ -1068,6 +1081,7 @@ async fn spawn_chat(args: &Value, who: &Value) -> Out {
         ("for_agent", json!(true)),
         ("exclude_conv_id", json!(me)),
         ("model", json!(model)),
+        ("account", json!(trimmed(args, "account"))),
     ]);
     if !name.is_empty() {
         ask.insert("name".into(), json!(name));
@@ -1091,6 +1105,9 @@ async fn spawn_chat(args: &Value, who: &Value) -> Out {
         "coding_agent": or(pystr_or(&member["coding_agent"]), "ducky"), "model": pystr_or(&member["model"]), "provider": "",
         "write_allowed": member.get("write_allowed").cloned().unwrap_or(Value::Null),
     });
+    if truthy(&seated["account"]) {
+        base["account"] = seated["account"].clone();
+    }
     if let Some(fresh) = chat(&api, &conv_id).await {
         base["folder_id"] = json!(pystr_or(&fresh["folder_id"]));
         base["model"] = json!(or(pystr_or(&fresh["model"]), &pystr(&base["model"])));

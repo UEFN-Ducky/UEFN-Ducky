@@ -39,7 +39,7 @@ from backend.bridge.status import ListenerStatusState, fetch_listener_status
 from backend.server import mcp
 from backend.tools.panel.spawn_nesting import (  # noqa: F401  (test_groups reads _resolve_group_hub_id here)
     _caller_own_group, _is_lead_seat, _lead_if_leaderless, _require_own_team, _resolve_group_hub_id,
-    _seat_leads, _spawn_parent_folder,
+    _account_needs_backend, _seat_leads, _spawn_parent_folder,
 )
 
 from backend.tools.panel.chat_history import (  # test_plugins_tools reads _serialize_messages here
@@ -949,11 +949,12 @@ def ducky_read_chat(conv_id: str, project: str = "", query: str = "", before: in
 
 @mcp.tool()
 def ducky_create_chat(folder_id: str = "", title: str = "", ducky: str = "", model: str = "",
-                      pretty: bool = False) -> str:
+                      account: str = "", pretty: bool = False) -> str:
     """Create a new panel chat in the given folder (empty folder_id = sidebar root).
 
     ``ducky`` (profile name or id) and ``model`` (e.g. ``claude_code:claude-opus-5-5``) seat it:
     the model wins over the ducky's own. An unknown ducky or model is refused, no chat made."""
+    _account_needs_backend(account)
     root = _project_root()
     seat: dict[str, Any] = {}
     if ducky.strip() or model.strip():
@@ -1026,7 +1027,7 @@ def _require_lane_authority(group_id: str) -> str:
 @mcp.tool()
 def ducky_group_invite(
     group_id: str, ducky: str, write_allowed: Optional[list[str]] = None, name: str = "",
-    model: str = "", context_limit: str = "", as_leader: bool = False, pretty: bool = False,
+    model: str = "", context_limit: str = "", as_leader: bool = False, account: str = "", pretty: bool = False,
 ) -> str:
     """Invite a ducky profile into a group as a lasting swarm member (not a parent-linked subagent).
 
@@ -1046,6 +1047,7 @@ def ducky_group_invite(
     ``context_limit`` ("200k") is the member's context limit: past it, it starts a fresh
     session between turns (a handoff, same chat). Omit for 60% of its model's window.
     """
+    _account_needs_backend(account)
     profile = _resolve_ducky_profile(ducky)
     if profile is None:
         raise ValueError(
@@ -1933,11 +1935,8 @@ def ducky_spawn_chat(
     coding_agent: str = "",
     sender: str = "",
     write_allowed: Optional[list[str]] = None,
-    name: str = "",
-    model: str = "",
-    context_limit: str = "",
-    as_leader: bool = False,
-    pretty: bool = False,
+    name: str = "", model: str = "", context_limit: str = "",
+    as_leader: bool = False, account: str = "", pretty: bool = False,
 ) -> str:
     """Invite a specialist into a Group swarm and send the first message.
 
@@ -1966,6 +1965,7 @@ def ducky_spawn_chat(
     A lead whose team has members writes its plan first: work spawned into its team before
     that is refused (seat members with ``ducky_group_invite``, then assign sub plans).
     """
+    _account_needs_backend(account)
     text = _truncate_text(message.strip(), _MAX_MESSAGE_CHARS)
     if not text:
         raise ValueError("message must not be empty")

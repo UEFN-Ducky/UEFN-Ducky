@@ -142,6 +142,34 @@ pub fn secret_name(provider: &str, id: &str) -> String {
     if id == DEFAULT { provider.to_string() } else { format!("{provider}@{id}") }
 }
 
+/// The account a chat picked for itself, as stored (it may be gone since).
+fn picked_in(data: &Value, provider: &str, conv_id: &str) -> Option<String> {
+    data.pointer(&format!("/chat_accounts/{}/{}", escape(conv_id), escape(provider))).and_then(Value::as_str).map(str::to_string)
+}
+
+/// Every provider's accounts and every chat's pick, read once: a list of all chats asks for each.
+pub struct Snapshot(Value);
+
+impl Snapshot {
+    /// The providers with saved accounts.
+    pub fn providers(&self) -> Vec<String> {
+        self.0["providers"].as_object().into_iter().flatten().map(|(name, _)| name.clone()).collect()
+    }
+
+    pub fn accounts(&mut self, provider: &str) -> Vec<Account> {
+        listed(provider_ref(&mut self.0, provider))
+    }
+
+    /// The account this chat runs as, and whether it only follows the default.
+    pub fn of_chat(&mut self, provider: &str, conv_id: &str) -> Option<(Account, bool)> {
+        let picked = picked_in(&self.0, provider, conv_id);
+        let rows = self.accounts(provider);
+        let own = rows.iter().find(|a| picked.as_ref() == Some(&a.id));
+        let follows = own.is_none();
+        own.or_else(|| rows.iter().find(|a| a.active)).map(|a| (a.clone(), follows))
+    }
+}
+
 /// The accounts kept under one data folder.
 #[derive(Clone)]
 pub struct Accounts {
@@ -166,6 +194,10 @@ impl Accounts {
             Ok(out)
         })
         .await
+    }
+
+    pub async fn snapshot(&self) -> Result<Snapshot> {
+        self.with(false, |data| Ok(Snapshot(data.take()))).await
     }
 
     pub async fn list(&self, provider: &str) -> Result<Vec<Account>> {
@@ -248,7 +280,7 @@ impl Accounts {
         }
         let (provider, conv_id) = (provider.to_string(), conv_id.to_string());
         self.with(false, move |data| {
-            let picked = data.pointer(&format!("/chat_accounts/{}/{}", escape(&conv_id), escape(&provider))).and_then(Value::as_str).map(str::to_string);
+            let picked = picked_in(data, &provider, &conv_id);
             let p = provider_ref(data, &provider);
             Ok(picked.filter(|id| rows(p).iter().any(|row| id_of(row) == id)))
         })
@@ -477,6 +509,11 @@ mod tests {
         // A chat's own pick, and back to the default.
         accounts.set_chat_account("openai", "c1", DEFAULT).await.unwrap();
         assert_eq!(accounts.chat_account("openai", "c1").await.unwrap().as_deref(), Some(DEFAULT));
+        // The same, read once for every chat.
+        let mut all = accounts.snapshot().await.unwrap();
+        assert_eq!(all.providers(), ["openai"]);
+        assert_eq!(all.of_chat("openai", "c1").map(|(a, follows)| (a.id, follows)), Some((DEFAULT.to_string(), false)));
+        assert_eq!(all.of_chat("openai", "c2").map(|(a, follows)| (a.id, follows)), Some((second.clone(), true)));
         accounts.set_chat_account("openai", "c1", "").await.unwrap();
         assert_eq!(accounts.chat_account("openai", "c1").await.unwrap(), None);
         assert!(load(&dir).get("chat_accounts").unwrap().as_object().unwrap().is_empty());

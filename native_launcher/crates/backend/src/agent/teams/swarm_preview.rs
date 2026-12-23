@@ -342,10 +342,14 @@ fn seat_name(job: &Value, taken: &mut HashSet<String>) -> String {
 fn seat(job: &Value, taken: &mut HashSet<String>) -> Value {
     let steps = list(&job["steps"]);
     let model = [s(&job["model"]), s(&job["suggested_model"])].into_iter().find(|m| !m.is_empty()).unwrap_or_default();
-    json!({
+    let mut out = json!({
         "name": seat_name(job, taken), "job": job["name"], "kind": job["kind"], "profile": job["profile"], "model": model,
         "paths": job["paths"], "sub_plan": {"title": job["name"], "done": 0, "total": steps.len(), "steps": steps},
-    })
+    });
+    if truthy(&job["account"]) {
+        out["account"] = job["account"].clone();
+    }
+    out
 }
 
 /// A group of seats; more than `per_group` seats split into numbered sub-groups.

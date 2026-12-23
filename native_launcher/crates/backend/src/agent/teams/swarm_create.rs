@@ -21,6 +21,7 @@ use std::sync::{Arc, LazyLock};
 use regex::{NoExpand, Regex};
 use serde_json::{json, Map, Value};
 
+use super::seat_accounts;
 use super::swarm::{self, walk_groups, walk_seats};
 use super::swarm_preview::{build_preview, parse_agents, questions_for, steps_of, Agents, Answers, DETAILS, DONE_LINE, SUGGESTED_DETAIL, SUGGESTED_MAX_AGENTS, SUGGESTED_PER_GROUP};
 use super::swarm_routing::route;
@@ -43,7 +44,7 @@ sections split by file ownership and interface (a first \"Split:\" step publishe
 the owner's section connects it); more seats starting at once and a shorter longest chain mean less idle time; every test run in \
 one last phase whose `after` names every build section, on one revision; shipping stays with the person. Change the plan, preview \
 again, and tell the person the two numbers.";
-const PLAN_EDIT_SHAPES: &str = "{seat, profile?, paths?, model?} (seat = section title or id), {seat, rename_step|drop_step, to?}, \
+const PLAN_EDIT_SHAPES: &str = "{seat, profile?, paths?, model?, account?} (seat = section title or id), {seat, rename_step|drop_step, to?}, \
 {seat, to_group}, {rename, to}, {mute|unmute: group}";
 
 /// `str(x or "")`.
@@ -475,7 +476,7 @@ async fn lead_model(api: &Api, lead: &str) -> String {
 
 fn is_plan_edit(e: &Map<String, Value>) -> bool {
     if e.contains_key("seat") {
-        return ["rename_step", "drop_step", "model", "profile", "paths", "to_group"].iter().any(|k| e.contains_key(*k));
+        return ["rename_step", "drop_step", "model", "account", "profile", "paths", "to_group"].iter().any(|k| e.contains_key(*k));
     }
     ["rename", "mute", "unmute"].iter().any(|k| e.contains_key(*k))
 }
@@ -513,9 +514,9 @@ impl PlanStore<'_> {
         call("ducky_plan_move_node", json!({"node_id": node_id, "parent_id": parent_id, "index": index, "chat_id": self.lead}), self.who).await.map(drop)
     }
 
-    /// `swap_seat`: a new chat on `model` in the old member's group with the same lane, handed
-    /// the section; the old id when its group can't be found.
-    async fn swap_seat(&self, api: &Api, seat: &Value, old_id: &str, model: &str) -> Result<String, String> {
+    /// `swap_seat`: a new chat on `model` (and `account`) in the old member's group with the same
+    /// lane, handed the section; the old id when its group can't be found.
+    async fn swap_seat(&self, api: &Api, seat: &Value, old_id: &str, model: &str, account: &str) -> Result<String, String> {
         let old = chat(api, old_id).await.unwrap_or_default();
         let group_id = field(&old, "parent_conv_id");
         if group_id.is_empty() {
@@ -523,7 +524,7 @@ impl PlanStore<'_> {
         }
         let lane = Some(seat["paths"].clone()).filter(truthy).unwrap_or(Value::Null);
         let name = Some(s(&old["title"])).filter(|t| !t.is_empty()).unwrap_or_else(|| s(&seat["name"]));
-        let res = call("ducky_group_invite", json!({"group_id": group_id, "ducky": seat["profile"], "write_allowed": lane, "name": name, "model": model}), self.who).await?;
+        let res = call("ducky_group_invite", json!({"group_id": group_id, "ducky": seat["profile"], "write_allowed": lane, "name": name, "model": model, "account": account}), self.who).await?;
         let new = Some(s(&res["member"]["member_conv_id"])).filter(|n| !n.is_empty()).unwrap_or_else(|| old_id.to_string());
         if new != old_id {
             self.update(&s(&seat["sub_plan"]["id"]), json!({"assignee": new})).await?;
@@ -573,8 +574,9 @@ async fn apply_plan_edits(api: &Arc<Api>, store: &PlanStore<'_>, plan: &Value, e
     for e in edits.iter().filter_map(Value::as_object) {
         let has = |k: &str| e.contains_key(k);
         let get = |k: &str| e.get(k).cloned().unwrap_or(Value::Null);
-        if has("seat") && (has("profile") || has("paths")) {
-            let sid = s(&seat_of(&get("seat"))?["sub_plan"]["id"]);
+        if has("seat") && (has("profile") || has("paths") || has("account")) {
+            let seat = seat_of(&get("seat"))?;
+            let sid = s(&seat["sub_plan"]["id"]);
             let profile = s(&get("profile")).trim().to_string();
             if !profile.is_empty() {
                 let body = set_line(bodies.get(&sid).map_or("", String::as_str), "Ducky", &profile);
@@ -584,6 +586,16 @@ async fn apply_plan_edits(api: &Arc<Api>, store: &PlanStore<'_>, plan: &Value, e
                 let paths: Vec<String> = list(&get("paths")).iter().map(|p| pystr(p).trim().replace('\\', "/")).filter(|p| !p.is_empty()).collect();
                 let shown: Vec<String> = paths.iter().map(|p| format!("`{p}`")).collect();
                 let body = set_line(bodies.get(&sid).map_or("", String::as_str), "Files", &shown.join(", "));
+                bodies.insert(sid.clone(), body);
+            }
+            let live = s(&seat["assignee"]).trim().to_string();
+            if has("account") {
+                let account = s(&get("account")).trim().to_string();
+                // A live seat moves as it is (a new model below seats a new chat instead).
+                if !live.is_empty() && !truthy(&get("model")) {
+                    call("ducky_set_account", json!({"conv_id": live, "account": account}), store.who).await?;
+                }
+                let body = set_line(bodies.get(&sid).map_or("", String::as_str), "Account", &account);
                 bodies.insert(sid.clone(), body);
             }
             store.update(&sid, json!({"body_markdown": bodies[&sid]})).await?;
@@ -613,7 +625,8 @@ async fn apply_plan_edits(api: &Arc<Api>, store: &PlanStore<'_>, plan: &Value, e
             let old = s(&seat["assignee"]).trim().to_string();
             if !old.is_empty() {
                 // A live seat runs the old model: a new chat takes its section, the old one retires.
-                let new = store.swap_seat(api, seat, &old, &model).await?;
+                let account = s(&if has("account") { get("account") } else { seat["account"].clone() });
+                let new = store.swap_seat(api, seat, &old, &model, account.trim()).await?;
                 retire_swapped_seat(api, &old, &new).await?;
             }
         } else if has("seat") && has("to_group") {
@@ -670,7 +683,7 @@ fn seat_in<'a>(group_id: String, seat: &'a mut Value, ctx: &'a mut Made<'_>) -> 
         let existing = s(&seat["existing"]);
         let cid = if existing.is_empty() {
             let lane = Some(seat["paths"].clone()).filter(truthy).unwrap_or(Value::Null);
-            let res = call("ducky_group_invite", json!({"group_id": group_id, "ducky": seat["profile"], "name": swarm::chat_title(seat), "model": seat["model"], "write_allowed": lane}), ctx.who).await?;
+            let res = call("ducky_group_invite", json!({"group_id": group_id, "ducky": seat["profile"], "name": swarm::chat_title(seat), "model": seat["model"], "account": s(&seat["account"]), "write_allowed": lane}), ctx.who).await?;
             let cid = s(&res["member"]["member_conv_id"]);
             ctx.made.push(cid.clone());
             cid
@@ -679,6 +692,9 @@ fn seat_in<'a>(group_id: String, seat: &'a mut Value, ctx: &'a mut Made<'_>) -> 
             call("ducky_group_add_member", json!({"group_id": group_id, "conv_id": existing}), ctx.who).await?;
             if truthy(&seat["paths"]) {
                 call("ducky_group_set_lane", json!({"group_id": group_id, "member_conv_id": existing, "write_allowed": seat["paths"]}), ctx.who).await?;
+            }
+            if truthy(&seat["account"]) {
+                call("ducky_set_account", json!({"conv_id": existing, "account": seat["account"]}), ctx.who).await?;
             }
             existing
         };
@@ -790,6 +806,17 @@ async fn build(api: &Arc<Api>, who: &Value, lead: &str, goal: &str, plan_id: &st
         }
     });
     let seats: Vec<Value> = walk_seats(&tree).into_iter().cloned().collect();
+    // A named account that can't take an agent stops the build before anything is made.
+    // ponytail: a seat whose own profile names its model is only checked when it is seated.
+    let mut checked = HashSet::new();
+    for seat in seats.iter().filter(|x| truthy(&x["account"]) && !truthy(&x["existing"])) {
+        let (account, model) = (s(&seat["account"]), s(&seat["model"]));
+        let Some((backend, _)) = model.split_once(':') else { continue };
+        let backend = seat_accounts::provider(backend, "");
+        if checked.insert((backend.clone(), account.clone())) {
+            seat_accounts::choose(&backend, &account).await.map_err(|why| format!("{}: {why}", s(&seat["name"])))?;
+        }
+    }
     let targets = known.unwrap_or(seats.as_slice());
     let mut handovers = Vec::new();
     for seat in &seats {
@@ -949,7 +976,7 @@ async fn from_plan(args: &Value, who: &Value) -> Out {
                     if models.get(s(&e["seat"]).trim()).is_some_and(|m| *m == s(&e["model"]).trim()) {
                         row.as_object_mut()?.shift_remove("model");
                     }
-                    (truthy(&row["model"]) || row.get("profile").is_some() || row.get("paths").is_some()).then_some(row)
+                    (truthy(&row["model"]) || ["profile", "paths", "account"].iter().any(|k| row.get(*k).is_some())).then_some(row)
                 })
                 .collect()
         } else {
@@ -1160,8 +1187,8 @@ fn seat_row(x: &Value) -> Value {
     for (k, v) in [("profile", json!(s(&x["profile"]))), ("model", json!(name)), ("coding_agent", json!(agent)), ("lane_count", json!(lane)), ("steps", json!(steps))] {
         row[k] = v;
     }
-    if truthy(&x["status"]) {
-        row["status"] = x["status"].clone();
+    for k in ["account", "status"].into_iter().filter(|k| truthy(&x[*k])) {
+        row[k] = x[k].clone();
     }
     row
 }
@@ -1295,10 +1322,14 @@ pub(crate) fn normalize_jobs(jobs: &Value, picks: Option<&Value>, profiles: Opti
             steps = steps_of(&json!([{"content": name, "body_markdown": task}]));
         }
         let paths: Vec<String> = list(&raw["paths"]).iter().map(|p| s(p).trim().to_string()).filter(|p| !p.is_empty()).collect();
-        out.push(json!({
+        let mut job = json!({
             "name": name, "purpose": purpose, "task": task, "steps": steps, "paths": paths,
             "kind": routed["kind"], "profile": routed["profile_id"], "suggested_model": routed["model"], "model": text("model"),
-        }));
+        });
+        if !text("account").is_empty() {
+            job["account"] = json!(text("account"));
+        }
+        out.push(job);
     }
     out
 }
@@ -1450,6 +1481,19 @@ mod tests {
         assert_eq!(set_line("Why\n**Model:** x", "Model", "y"), "Why\nModel: y");
         assert_eq!(set_line("", "Files", "`a`"), "Files: `a`");
         assert_eq!(set_line("Why", "Muted", "C:\\1"), "Why\nMuted: C:\\1");
+    }
+
+    #[test]
+    fn a_sections_account_line_reaches_its_seat_and_its_row() {
+        let sec = |body: &str| json!({"nodes": [{"id": "a", "content": "A", "body_markdown": body, "children": [{"id": "a1", "content": "one"}]}]});
+        let tree = swarm::seats_from_plan(&sec("Files: `src/**`\n**Model:** claude_code:opus\n**Account:** `Account 2`"));
+        assert_eq!((tree[0]["account"].clone(), tree[0]["model"].clone()), (json!("Account 2"), json!("claude_code:opus")));
+        assert_eq!(seat_row(&tree[0])["account"], "Account 2");
+        let plain = swarm::seats_from_plan(&sec("Files: `src/**`"));
+        assert_eq!((plain[0].get("account"), seat_row(&plain[0]).get("account")), (None, None), "no line: as before");
+        assert!(is_plan_edit(json!({"seat": "A", "account": "auto"}).as_object().unwrap()));
+        let jobs = normalize_jobs(&json!([{"name": "Shop", "account": " auto "}, {"name": "HUD"}]), None, None, "");
+        assert_eq!((jobs[0]["account"].clone(), jobs[1].get("account")), (json!("auto"), None));
     }
 
     #[test]

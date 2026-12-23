@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::{env, group, members, refused, text, Fields};
+use super::{env, group, members, refused, seat_accounts, text, Fields};
 use crate::agent::plans::team::chat;
 use crate::agent::providers::models::{self, Catalog, Choice, Refusal, Resolved};
 use crate::agent::turn::state::RUNS;
@@ -197,6 +197,27 @@ fn agent_keys(settings: &crate::api::settings::Loaded) -> Vec<String> {
     settings.get("agent_api_keys").as_array().into_iter().flatten().map(|p| pystr(p).trim().to_lowercase()).collect()
 }
 
+/// What decides whether agents may use a provider's accounts.
+pub(super) struct Gate {
+    /// A coding agent (its accounts are logins), not a gateway.
+    pub agent: bool,
+    /// A provider this PC has.
+    pub known: bool,
+    /// Its keys cost nothing per use, or the person opened them to agents.
+    pub keys_open: bool,
+}
+
+pub(super) async fn account_gate(api: &Api, provider: &str) -> Result<Gate, String> {
+    let settings = crate::api::settings::load(api).await?;
+    let live = live().await;
+    let agent = live.catalog.coding_agents.iter().any(|id| id == provider);
+    Ok(Gate {
+        agent,
+        known: agent || live.catalog.api_backends.iter().any(|id| id == provider),
+        keys_open: billing_kind(&live, "ducky", provider) != "api_key" || agent_keys(&settings).iter().any(|id| id == provider),
+    })
+}
+
 /// `like_lead`: a bare model name tied to the lead's own agent or gateway when that one has it.
 /// ponytail: a gateway with no model list yet keeps the bare name (Python guesses the
 /// provider from the name).
@@ -364,10 +385,13 @@ async fn group_folder(api: &Api, group: &Value) -> Result<String, String> {
 pub async fn group_invite(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let lane = args.get("write_allowed").filter(|v| !v.is_null());
     let for_agent = args.get("for_agent").is_some_and(truthy);
-    invite(&api, &text(args.get("group_id")), &text(args.get("profile_id")), &text(args.get("model")), lane, &text(args.get("name")), for_agent).await
+    let account = text(args.get("account"));
+    invite(&api, &text(args.get("group_id")), &text(args.get("profile_id")), &text(args.get("model")), &account, lane, &text(args.get("name")), for_agent).await
 }
 
-pub(crate) async fn invite(api: &Api, group_id: &str, profile_id: &str, model: &str, lane: Option<&Value>, name: &str, for_agent: bool) -> Result<Value, String> {
+/// `account`: the one the new member runs as ([`seat_accounts::choose`]; "" = the default).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn invite(api: &Api, group_id: &str, profile_id: &str, model: &str, account: &str, lane: Option<&Value>, name: &str, for_agent: bool) -> Result<Value, String> {
     let Some(mut g) = group(api, group_id).await else { return Ok(refused("Not a group chat".into())) };
     if let Some(lane) = lane {
         // The lane first: a refused lane used to leave the new member's chat behind.
@@ -412,6 +436,12 @@ pub(crate) async fn invite(api: &Api, group_id: &str, profile_id: &str, model: &
         Ok(choice) => choice,
         Err(refusal) => return Ok(refused(refusal.message)),
     };
+    // Before the chat is made, as the lane: a refused account leaves nothing behind.
+    let backend = seat_accounts::provider(&choice.coding_agent, &choice.provider);
+    let account = match seat_accounts::choose(&backend, account).await {
+        Ok(account) => account,
+        Err(why) => return Ok(refused(why)),
+    };
     // ponytail: a normalised profile always has a name, so the style label never names a seat.
     let ducky_name = or(name, &field(&profile, "name"));
     let folder_id = group_folder(api, &g).await?;
@@ -441,6 +471,9 @@ pub(crate) async fn invite(api: &Api, group_id: &str, profile_id: &str, model: &
     let member = Value::Object(chats::create_conversation(api, &new).await?);
     let mid = pystr(&member["id"]);
     chats::adopt_group_project(api, &mid, group_id).await?;
+    if let Some((id, _)) = &account {
+        seat_accounts::assign(api, &backend, &mid, id).await?;
+    }
     let number = |v: &Value| if truthy(v) { float(v).unwrap_or(0.0) } else { 0.0 };
     let speed = if truthy(&member["tts_speed"]) { number(&member["tts_speed"]) } else { number(&profile["tts_speed"]) };
     let raw = json!({
@@ -469,7 +502,11 @@ pub(crate) async fn invite(api: &Api, group_id: &str, profile_id: &str, model: &
     }
     // The sidebar only: telling the member's id would open its tab.
     api.publish(vec![changed(&g)]);
-    Ok(json!({"ok": true, "member": row, "group_members": saved, "leader_conv_id": field(&g, "leader_conv_id")}))
+    let mut out = json!({"ok": true, "member": row, "group_members": saved, "leader_conv_id": field(&g, "leader_conv_id")});
+    if let Some((_, name)) = account {
+        out["account"] = json!(name);
+    }
+    Ok(out)
 }
 
 /// A plain chat's ducky and model (`ducky_create_chat` with `ducky` / `model`): the
@@ -532,11 +569,20 @@ pub async fn group_seat_profile(api: Arc<Api>, args: Fields) -> Result<Value, St
                 return Ok(refused(blocked));
             }
         }
-        return Ok(json!({"ok": true, "member": m, "reused": true, "group_members": rows, "leader_conv_id": field(&g, "leader_conv_id")}));
+        let mut out = json!({"ok": true, "member": m, "reused": true, "group_members": rows, "leader_conv_id": field(&g, "leader_conv_id")});
+        let account = text(args.get("account"));
+        if !account.trim().is_empty() {
+            match seat_accounts::choose_for(&api, &chat(&api, &cid).await.unwrap_or_default(), &account).await {
+                Ok(Some(name)) => out["account"] = json!(name),
+                Ok(None) => {}
+                Err(why) => return Ok(refused(why)),
+            }
+        }
+        return Ok(out);
     }
     let copy = if !wanted.is_empty() { wanted } else if same.is_empty() { String::new() } else { copy_name(&profile, &rows) };
     let lane = args.get("write_allowed").filter(|v| !v.is_null());
-    let mut seated = invite(&api, &gid, &pid, &text(args.get("model")), lane, &copy, for_agent).await?;
+    let mut seated = invite(&api, &gid, &pid, &text(args.get("model")), &text(args.get("account")), lane, &copy, for_agent).await?;
     if seated["ok"] == true {
         seated["reused"] = json!(false);
     }

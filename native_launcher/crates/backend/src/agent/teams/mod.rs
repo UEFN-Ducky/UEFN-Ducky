@@ -12,6 +12,7 @@ pub mod lead_wake;
 pub mod runaway;
 pub mod orchestrator;
 mod schedule;
+pub mod seat_accounts;
 pub mod seats;
 pub mod swarm;
 pub mod swarm_create;
