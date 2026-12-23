@@ -3,6 +3,7 @@
 use std::process::ExitCode;
 
 use ducky_launcher::argv::{self, Command};
+use ducky_launcher::crash_dump;
 
 fn main() -> ExitCode {
     match argv::parse(std::env::args_os()) {
@@ -10,9 +11,13 @@ fn main() -> ExitCode {
             ducky_launcher::console::print_line(ducky_launcher::APP_VERSION);
             ExitCode::SUCCESS
         }
-        Command::Launch(args) => ExitCode::from(ducky_launcher::run(args)),
+        Command::Launch(args) => {
+            crash_dump::install(&crash_dump::folder(), "window");
+            ExitCode::from(ducky_launcher::run(args))
+        }
         Command::Smoke(args) => ExitCode::from(ducky_launcher::smoke::run(&args)),
         Command::Backend(args) => {
+            crash_dump::install(&crash_dump::folder(), "backend");
             give_back_freed_memory();
             backend::cli::run(args)
         }

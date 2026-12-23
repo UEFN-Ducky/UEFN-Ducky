@@ -3,6 +3,7 @@
 
 pub mod argv;
 pub mod console;
+pub mod crash_dump;
 pub mod dialog;
 pub mod exit;
 #[cfg(unix)]
