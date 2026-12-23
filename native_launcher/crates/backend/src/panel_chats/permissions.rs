@@ -9,7 +9,8 @@
 //! `coding_agent_label`, `_agent_modes`, `_agent_plugin`, `_agents_that_ask`). Ducky's own
 //! agent honours every mode and needs no host.
 //!
-//! ponytail: `update_agent_plugin` (a Store install of the agent's plugin) stays Python.
+//! `update_agent_plugin` (a Store install of the agent's plugin) is the plugin host's, in
+//! `plugins::panel_methods`.
 
 use std::sync::Arc;
 use std::time::Duration;

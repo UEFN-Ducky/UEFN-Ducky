@@ -2,7 +2,7 @@
 //! UI request broker ([`super::ui_rpc`]) and the UI's perf samples.
 //!
 //! `notify_activity` is in [`crate::notify`] and the crash-reload tabs in [`super::os`].
-//! ponytail: the listener status stays with Python until the bridge's status fetch moves.
+//! The listener status (`get_listener_status`) is `bridge/status.rs`'s.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};

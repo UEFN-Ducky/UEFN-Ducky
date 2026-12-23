@@ -3,8 +3,8 @@
 //! names. Profiles are read through `api/chats/for_teams.rs` and written with
 //! `store/duckies.rs`.
 //!
-//! ponytail: `get_agent_profile_editor_catalog` stays Python (skill packs, MCP plugins and
-//! the plugin host's tool rows). The shipped templates are read here from the same file
+//! The editor's catalog (`get_agent_profile_editor_catalog`) is `port_more/profiles.rs`'s.
+//! The shipped templates are read here from the same file
 //! `for_teams.rs` reads (Hand-off: its `SHIPPED` as `pub(crate)`, then use that).
 
 use std::sync::{Arc, LazyLock};
