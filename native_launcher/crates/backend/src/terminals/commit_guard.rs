@@ -392,14 +392,33 @@ pub fn refusal(theirs: &[String]) -> String {
 /// '' when the command may run, else why not. `writer(path)`: (chat id, ducky name) of the
 /// file's last journaled writer; `live(chat)`: that chat runs or is not archived.
 pub async fn check(command: &str, cwd: &Path, conv_id: &str, writer: impl Fn(&str) -> (String, String), live: impl Fn(&str) -> bool) -> String {
+    let (top, files) = guarded_files(command, cwd, conv_id).await;
+    refuse_theirs(&top, &files, conv_id, writer, live)
+}
+
+/// What [`check`] looks up: the commit's (repo top, files), ('', []) when nothing is guarded
+/// (no chat, no commit, or the override).
+pub async fn guarded_files(command: &str, cwd: &Path, conv_id: &str) -> (String, Vec<String>) {
     if conv_id.is_empty() || command.contains(OVERRIDE) || !command.contains("commit") {
+        return (String::new(), Vec::new());
+    }
+    to_commit(command, cwd).await
+}
+
+/// The full path [`check`] asks `writer` about.
+pub fn full_path(top: &str, rel: &str) -> String {
+    Path::new(top).join(rel).to_string_lossy().into_owned()
+}
+
+/// [`check`] once the files are known. A file with no known writer (the person's own, or
+/// written outside Ducky) and the asking chat's own files never refuse.
+pub fn refuse_theirs(top: &str, files: &[String], conv_id: &str, writer: impl Fn(&str) -> (String, String), live: impl Fn(&str) -> bool) -> String {
+    if conv_id.is_empty() {
         return String::new();
     }
-    let (top, files) = to_commit(command, cwd).await;
     let mut theirs = Vec::new();
     for rel in files {
-        let full = Path::new(&top).join(&rel).to_string_lossy().into_owned();
-        let (who, name) = writer(&full);
+        let (who, name) = writer(&full_path(top, rel));
         if !who.is_empty() && who != conv_id && live(&who) {
             let name = if name.is_empty() { "another chat".to_string() } else { name };
             theirs.push(format!("{rel} ({name}, chat {})", who.chars().take(8).collect::<String>()));
@@ -532,5 +551,29 @@ mod tests {
         assert_eq!(check("git status", Path::new("."), "me", mine, |_| true).await, "");
         assert_eq!(check(&format!("git commit -am x # {OVERRIDE}"), Path::new("."), "me", mine, |_| true).await, "");
         assert_eq!(check("git commit -m x", Path::new("."), "", mine, |_| true).await, "");
+    }
+
+    #[test]
+    fn only_another_live_chats_file_refuses_and_is_named() {
+        let files: Vec<String> = ["mine.rs", "theirs.rs", "persons.rs", "old.rs"].map(str::to_string).into();
+        let writer = |full: &str| -> (String, String) {
+            let name = Path::new(full).file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            match name {
+                "mine.rs" => ("me-chat".into(), "Me".into()),
+                "theirs.rs" => ("other-chat-1234".into(), "Verse ducky".into()),
+                "old.rs" => ("gone-chat".into(), "Old".into()),
+                _ => (String::new(), String::new()), // the person's own edit: no journaled writer
+            }
+        };
+        let live = |chat: &str| chat == "other-chat-1234";
+        let said = refuse_theirs("/repo", &files, "me-chat", writer, live);
+        assert!(said.starts_with("Not run: this commit would take files another live chat wrote: theirs.rs (Verse ducky, chat other-ch)."), "{said}");
+        assert!(!said.contains("mine.rs") && !said.contains("persons.rs") && !said.contains("old.rs"), "{said}");
+        // Its own files, the person's and a finished chat's: never refused.
+        let some: Vec<String> = ["mine.rs", "persons.rs", "old.rs"].map(str::to_string).into();
+        assert_eq!(refuse_theirs("/repo", &some, "me-chat", writer, live), "");
+        // The other chat committing: its own file is fine, the first chat's is refused.
+        assert!(refuse_theirs("/repo", &files, "other-chat-1234", writer, |_| true).contains("mine.rs (Me, chat me-chat)"));
+        assert_eq!(full_path("/repo", "a/b.rs"), Path::new("/repo").join("a/b.rs").to_string_lossy());
     }
 }

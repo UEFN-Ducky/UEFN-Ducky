@@ -5,7 +5,9 @@
 //! held for a lookup only, never across an await.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
@@ -359,6 +361,118 @@ fn run_answer(ran: &Value, request_id: &str, session_id: &str) -> Value {
     out
 }
 
+/// A waited command (or its Allow card) stops waiting once the person writes into the chat's
+/// running turn, and the command goes on: an agent that sat on a long run held the person's
+/// message until the run ended. Asked after the first 10 s, then every 2 s.
+const STEER_FIRST: Duration = Duration::from_secs(10);
+const STEER_EVERY: Duration = Duration::from_secs(2);
+/// What a run that came back early shows of its output.
+const SO_FAR_CHARS: usize = 4096;
+const STEER_NOTE: &str = "The person sent a message. Read it in this result, then check the command later with ducky_terminal_read_output.";
+const STEER_NOTE_APPROVAL: &str =
+    "The person sent a message. Read it in this result. The command runs once its Allow/Deny card is answered; check it later with ducky_terminal_read_output.";
+
+/// Whether the person wrote, asked first after `first`, then every `every`.
+#[derive(Clone)]
+pub struct Steer {
+    wrote: Arc<dyn Fn() -> bool + Send + Sync>,
+    first: Duration,
+    every: Duration,
+}
+
+impl Steer {
+    /// The chat's steer inbox; none without a chat.
+    pub fn for_chat(conv_id: &str) -> Option<Steer> {
+        if conv_id.is_empty() {
+            return None;
+        }
+        let conv = conv_id.to_string();
+        let wrote = move || crate::panel_chats::steer::STEER.lock().map(|mut inbox| inbox.has_queued(&conv, now())).unwrap_or(false);
+        Some(Steer { wrote: Arc::new(wrote), first: STEER_FIRST, every: STEER_EVERY })
+    }
+}
+
+/// `done`'s value, or None once `steer` says the person wrote first (`done` is dropped).
+async fn wait_or_steer<T>(done: impl Future<Output = T>, steer: Option<&Steer>) -> Option<T> {
+    let Some(steer) = steer else { return Some(done.await) };
+    let mut done = std::pin::pin!(done);
+    let mut step = steer.first;
+    loop {
+        if let Ok(value) = tokio::time::timeout(step, &mut done).await {
+            return Some(value);
+        }
+        if (steer.wrote)() {
+            return None;
+        }
+        step = steer.every;
+    }
+}
+
+/// The card's answer within `secs`; None when none came.
+async fn answer_within(mut decided: watch::Receiver<Decision>, secs: f64) -> Decision {
+    let answered = tokio::time::timeout(Duration::from_secs_f64(secs), async { decided.wait_for(Option::is_some).await.ok().and_then(|d| (*d).clone()) }).await;
+    answered.ok().flatten()
+}
+
+/// The last [`SO_FAR_CHARS`] of what the running command printed.
+fn output_so_far(session: &Session) -> String {
+    let text = super::output::agent_command_output(&session.tail(64_000), &session.run_tag());
+    let skip = text.chars().count().saturating_sub(SO_FAR_CHARS);
+    text.chars().skip(skip).collect()
+}
+
+/// The commit guard with what it needs to know: the change journal's last writer of each file
+/// and whether that chat is live. A journal that can't be read refuses nothing.
+async fn foreign_files(api: &Api, command: &str, cwd: &Path, conv_id: &str) -> String {
+    let (top, files) = commit_guard::guarded_files(command, cwd, conv_id).await;
+    if files.is_empty() {
+        return String::new();
+    }
+    let writers = writers_of(api, &top, &files).await;
+    let mut live = HashMap::new();
+    for (who, _) in writers.values() {
+        if who != conv_id && !live.contains_key(who) {
+            live.insert(who.clone(), chat_is_live(api, who).await);
+        }
+    }
+    commit_guard::refuse_theirs(&top, &files, conv_id, |full| writers.get(full).cloned().unwrap_or_default(), |chat| live.get(chat).copied().unwrap_or(false))
+}
+
+/// (chat id, ducky name) of each file's last journaled writer, keyed by
+/// [`commit_guard::full_path`]. Left out: a file nobody journaled (the person's own edit, a
+/// tool outside Ducky), a deleted one, and one whose writer named no chat.
+/// ponytail: the index read is the repo top's project; a Ducky project nested deeper in the
+/// repo keeps its own index, which is not read.
+async fn writers_of(api: &Api, top: &str, files: &[String]) -> HashMap<String, (String, String)> {
+    let Ok(store) = api.repos.store().await else { return HashMap::new() };
+    let at = top.to_string();
+    let Ok(project) = tokio::task::spawn_blocking(move || crate::files::journal::project_id(Path::new(&at))).await else { return HashMap::new() };
+    let Ok(index) = crate::store::ledger::index_get(store, project).await else { return HashMap::new() };
+    let mut found = HashMap::new();
+    for rel in files {
+        let name = rel.replace('\\', "/");
+        // An island file may be stored with or without its `Content/`.
+        let other = match name.get(..8) {
+            Some(head) if head.eq_ignore_ascii_case("content/") => name[8..].to_string(),
+            _ => format!("Content/{name}"),
+        };
+        let Some(stamp) = [&name, &other].into_iter().find_map(|key| index.get(key.as_str()).filter(|stamp| stamp.is_object())) else { continue };
+        let text = |key: &str| stamp[key].as_str().unwrap_or_default().trim().to_string();
+        if stamp["deleted"] != true && !text("conv_id").is_empty() {
+            found.insert(commit_guard::full_path(top, rel), (text("conv_id"), text("ducky_name")));
+        }
+    }
+    found
+}
+
+/// The chat runs, or is there and not archived.
+async fn chat_is_live(api: &Api, conv: &str) -> bool {
+    if crate::agent::turn::state::RUNS.is_running(conv) {
+        return true;
+    }
+    crate::agent::plans::team::chat(api, conv).await.is_some_and(|chat| chat["folder_id"].as_str().unwrap_or_default().trim() != "archive")
+}
+
 /// An agent's background commands in one terminal (Python's `_bg_jobs`). When the last one
 /// ends its chat is told once, which wakes it: the tool's `when_done` promises exactly that.
 /// Dec 9 2026: the Rust port lost this, and every agent that ended its turn on a background
@@ -388,15 +502,17 @@ fn background_done_text(job: &BgJob, session_id: &str, at: f64, ended: &str, tai
 /// Coalesce rapid `terminal_busy` flips within this window (matching Python's `_BUSY_PUSH_GAP_S`).
 const BUSY_PUSH_GAP: Duration = Duration::from_millis(500);
 
-/// `terminal_approval.remember`: the card's answer kept on the chat; what was saved.
-async fn remember_choice(conv: &str, command: &str, scope: &str) -> &'static str {
+/// `terminal_approval.remember`: the card's answer kept on the chat ([`approval::choice_chat`]:
+/// the lead's, when the lead's card answered for a member); what was saved.
+async fn remember_choice(conv: &str, answered_in: &str, command: &str, scope: &str) -> &'static str {
     use crate::tools::panel::permission::{remember, set_allow_everything, Kv};
     let rule = approval::rule_for(command);
     if conv.is_empty() || !(scope == "all" || (scope == "always" && !rule.is_empty())) {
         return "once";
     }
-    let (kv, conv, all) = (Kv::open().await, conv.to_string(), scope == "all");
+    let (kv, conv, answered_in, all) = (Kv::open().await, conv.to_string(), answered_in.to_string(), scope == "all");
     let saved = tokio::task::spawn_blocking(move || {
+        let conv = approval::choice_chat(&kv, &conv, &answered_in);
         if all {
             set_allow_everything(&kv, &conv, true);
             "all"
@@ -419,8 +535,9 @@ pub struct Pending {
     pub conv_id: String,
     pub background: bool,
     pub created_at: f64,
-    /// The agent that asked runs it itself and waits for the exit code.
-    pub runner_waits: bool,
+    /// The agent that asked runs it itself and waits for the exit code. Cleared when the
+    /// person wrote while the card was up: its Allow then runs the command.
+    pub runner_waits: AtomicBool,
     pub timeout_s: f64,
     /// An Allow card was shown for it.
     pub asked: bool,
@@ -1139,7 +1256,7 @@ impl Manager {
             conv_id: conv_id.to_string(),
             background,
             created_at: now(),
-            runner_waits: runner_waits && !background,
+            runner_waits: AtomicBool::new(runner_waits && !background),
             timeout_s,
             asked: push_pending,
             rule_label: if push_pending { approval::rule_label(cmd) } else { String::new() },
@@ -1177,17 +1294,17 @@ impl Manager {
     }
 
     /// scope: once, always (this command, in its chat) or all (everything, in its chat).
-    /// ponytail: saved on the command's own chat; a lead's card answering for a member saves
-    /// on the member (Python saved it on the lead).
-    pub async fn approve(&'static self, api: &Arc<Api>, request_id: &str, scope: &str) -> Value {
+    /// answered_in: the chat whose card was used; the lead's card saves the choice on the lead,
+    /// which covers every member it started.
+    pub async fn approve(&'static self, api: &Arc<Api>, request_id: &str, scope: &str, answered_in: &str) -> Value {
         let Some(pending) = self.take(api, request_id) else { return json!({"ok": false, "error": "request not found or already decided"}) };
-        let saved = remember_choice(&pending.conv_id, &pending.command, scope).await;
+        let saved = remember_choice(&pending.conv_id, answered_in, &pending.command, scope).await;
         let Some(session) = self.get(&pending.session_id) else {
             pending.decided.send_replace(Some((false, "session not found".into())));
             return json!({"ok": false, "error": "session not found"});
         };
         pending.decided.send_replace(Some((true, String::new())));
-        let run = if pending.runner_waits {
+        let run = if pending.runner_waits.load(Ordering::SeqCst) {
             json!({"ok": true, "status": "approved"})
         } else if pending.background {
             let ran = session.run_command(&pending.command, true, pending.timeout_s).await;
@@ -1209,27 +1326,38 @@ impl Manager {
         json!({"ok": true, "request_id": request_id, "approved": false, "reason": reason})
     }
 
-    async fn wait_for_approval(&self, api: &Api, pending: &Pending, timeout_s: f64) -> Value {
-        let mut decided = pending.decided.subscribe();
-        let answered = tokio::time::timeout(Duration::from_secs_f64(timeout_s.max(1.0)), decided.wait_for(Option::is_some)).await;
-        let decision = match answered {
-            Ok(Ok(decision)) => decision.clone(),
-            _ => {
-                self.reject(api, &pending.request_id, "command not approved (timed out)");
-                return json!({"ok": false, "fail": "timeout", "error": "command not approved (timed out)"});
-            }
+    /// The card's answer. When the person writes first (`steer`), the card stays up and its
+    /// Allow runs the command with nobody waiting here (`waiting_for_approval`).
+    async fn wait_for_approval(&self, api: &Api, pending: &Pending, timeout_s: f64, steer: Option<&Steer>) -> Value {
+        let decision = match wait_or_steer(answer_within(pending.decided.subscribe(), timeout_s.max(1.0)), steer).await {
+            Some(decision) => decision,
+            None if self.leave_to_card(&pending.request_id) => return json!({"ok": false, "waiting_for_approval": true}),
+            // Answered just now: carry on as if waited.
+            None => answer_within(pending.decided.subscribe(), 5.0).await,
         };
         match decision {
             Some((true, _)) => json!({"ok": true, "approved": true}),
             Some((false, why)) => json!({"ok": false, "fail": "not_approved", "error": if why.is_empty() { "command rejected by user".to_string() } else { why }}),
-            None => json!({"ok": false, "fail": "not_approved", "error": "command rejected by user"}),
+            None => {
+                self.reject(api, &pending.request_id, "command not approved (timed out)");
+                json!({"ok": false, "fail": "timeout", "error": "command not approved (timed out)"})
+            }
         }
     }
 
-    /// An agent's command: the commit guard, the card (or auto-approve), then the run.
-    /// ponytail: no early return when the person writes (the steer inbox is Python's); the
-    /// "Always allow" lookup is the caller's `auto_approve` (`tools::auto_approved`); the commit guard knows no file's writer until the change
-    /// journal's index is read here, so it refuses nothing yet and only warns.
+    /// A card still waiting: from now on its Allow runs the command itself. False when it was
+    /// answered meanwhile (`take` removes it under the same lock).
+    fn leave_to_card(&self, request_id: &str) -> bool {
+        let all = locked(&self.pending);
+        let Some(pending) = all.iter().find(|pending| pending.request_id == request_id) else { return false };
+        pending.runner_waits.store(false, Ordering::SeqCst);
+        true
+    }
+
+    /// An agent's command: the commit guard, the card (or auto-approve), then the run. A
+    /// waited one comes back early when the person writes ([`Steer`]); Ducky's own start of a
+    /// coding agent never does. The "Always allow" lookup is the caller's `auto_approve`
+    /// (`tools::auto_approved`).
     #[allow(clippy::too_many_arguments)]
     pub async fn run_agent_command(
         &'static self,
@@ -1244,6 +1372,28 @@ impl Manager {
         command_timeout_s: f64,
         auto_approve: bool,
         expect_minutes: f64,
+    ) -> Value {
+        let steer = if source == "coding_agent" { None } else { Steer::for_chat(conv_id) };
+        self.run_agent_command_as(api, session_id, command, source, conv_id, background, wait, approval_timeout_s, command_timeout_s, auto_approve, expect_minutes, steer).await
+    }
+
+    /// [`Self::run_agent_command`] with its own `steer`: None for a workflow step, which waits
+    /// for the end (a step that came back early sent the next one into a busy terminal).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_agent_command_as(
+        &'static self,
+        api: &Arc<Api>,
+        session_id: &str,
+        command: &str,
+        source: &str,
+        conv_id: &str,
+        background: bool,
+        wait: bool,
+        approval_timeout_s: f64,
+        command_timeout_s: f64,
+        auto_approve: bool,
+        expect_minutes: f64,
+        steer: Option<Steer>,
     ) -> Value {
         let runs_here = wait && !background;
         let known = self.get(session_id);
@@ -1264,14 +1414,16 @@ impl Manager {
         if !scratch.is_empty() {
             return json!({"ok": false, "fail": "outside_sandbox", "error": scratch});
         }
+        // ponytail: reads the terminal's opening folder; a `cd` typed in an earlier command
+        // isn't followed (one in this command is).
         if known.is_some() {
-            let refused = commit_guard::check(command, Path::new(&cwd), conv_id, |_| (String::new(), String::new()), |_| false).await;
+            let refused = foreign_files(api, command, Path::new(&cwd), conv_id).await;
             if !refused.is_empty() {
                 return json!({"ok": false, "fail": "foreign_files", "error": refused});
             }
         }
         let warning = if known.is_some() { commit_guard::warn(command, Path::new(&cwd), conv_id).await } else { String::new() };
-        let mut out = self.approve_and_run(api, session_id, command, source, conv_id, background, runs_here, auto_approve, approval_timeout_s, command_timeout_s, expect_minutes).await;
+        let mut out = self.approve_and_run(api, session_id, command, source, conv_id, background, runs_here, auto_approve, approval_timeout_s, command_timeout_s, expect_minutes, steer).await;
         if !warning.is_empty() {
             out["commit_warning"] = json!(warning);
         }
@@ -1292,13 +1444,17 @@ impl Manager {
         approval_timeout_s: f64,
         command_timeout_s: f64,
         expect_minutes: f64,
+        steer: Option<Steer>,
     ) -> Value {
         let pending = match self.request(api, session_id, command, source, conv_id, background, !auto_approve, runs_here, command_timeout_s) {
             Ok(pending) => pending,
             Err(refused) => return refused,
         };
         let request_id = pending.request_id.clone();
-        let approval = if auto_approve { self.approve(api, &request_id, "once").await } else { self.wait_for_approval(api, &pending, approval_timeout_s).await };
+        let approval = if auto_approve { self.approve(api, &request_id, "once", "").await } else { self.wait_for_approval(api, &pending, approval_timeout_s, steer.as_ref()).await };
+        if approval["waiting_for_approval"] == true {
+            return json!({"ok": true, "waiting_for_approval": true, "request_id": request_id, "session_id": session_id, "command_id": request_id, "note": STEER_NOTE_APPROVAL});
+        }
         if approval["ok"] != true {
             return approval;
         }
@@ -1313,15 +1469,30 @@ impl Manager {
         if shows_bar {
             publish(api, json!({"type": "run_expect", "conv_id": conv_id, "source": source, "expected_ms": expected, "estimated": estimated}));
         }
-        let started = std::time::Instant::now();
-        let ran = session.run_command(command.trim(), false, command_timeout_s).await;
-        if ran.get("exit_code").is_some() {
-            let (tool, line, seconds) = (source.to_string(), command.to_string(), started.elapsed().as_secs_f64());
-            let _ = tokio::task::spawn_blocking(move || run_durations::record(&tool, &line, seconds)).await;
-        }
-        if shows_bar {
-            publish(api, json!({"type": "run_expect", "conv_id": conv_id, "source": source, "expected_ms": 0, "estimated": false}));
-        }
+        // On its own task: a run that came back early (the person wrote) still ends, is timed
+        // and clears the progress bar there.
+        let run = {
+            let (session, api, tool, line, conv) = (Arc::clone(&session), Arc::clone(api), source.to_string(), command.to_string(), conv_id.to_string());
+            tokio::spawn(async move {
+                let started = std::time::Instant::now();
+                let ran = session.run_command(line.trim(), false, command_timeout_s).await;
+                if ran.get("exit_code").is_some() {
+                    let (name, seconds) = (tool.clone(), started.elapsed().as_secs_f64());
+                    let _ = tokio::task::spawn_blocking(move || run_durations::record(&name, &line, seconds)).await;
+                }
+                if shows_bar {
+                    publish(&api, json!({"type": "run_expect", "conv_id": conv, "source": tool, "expected_ms": 0, "estimated": false}));
+                }
+                ran
+            })
+        };
+        let Some(ran) = wait_or_steer(run, steer.as_ref()).await else {
+            return json!({
+                "ok": true, "still_running": true, "request_id": request_id, "session_id": session_id, "command_id": request_id,
+                "output_so_far": output_so_far(&session), "note": STEER_NOTE,
+            });
+        };
+        let ran = ran.unwrap_or_else(|stopped| json!({"ok": false, "error": format!("the run stopped: {stopped}")}));
         run_answer(&ran, &request_id, session_id)
     }
 
@@ -2315,5 +2486,147 @@ mod tests {
         .await;
         assert!(seen.is_ok_and(|text| text.contains("bridge-hello")));
         session.kill();
+    }
+
+    /// A steer that says the person wrote once `wrote` is set, asked fast for a test.
+    fn quick_steer(wrote: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> super::Steer {
+        let wrote = std::sync::Arc::clone(wrote);
+        super::Steer {
+            wrote: std::sync::Arc::new(move || wrote.load(std::sync::atomic::Ordering::SeqCst)),
+            first: std::time::Duration::from_millis(100),
+            every: std::time::Duration::from_millis(50),
+        }
+    }
+
+    async fn until_idle(session: &super::Session) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        while session.is_busy() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_from_the_person_ends_the_wait_and_the_command_goes_on() {
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let dir = std::env::temp_dir().join(format!("term-mgr-steer-{}", crate::api::uuid4()));
+        let api = crate::api::Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        let cwd = std::env::temp_dir().to_string_lossy().to_string();
+        let mgr: &'static super::Manager = Box::leak(Box::new(super::Manager::default()));
+        let opened = mgr.spawn(&api, "bash", &cwd, "steer", false, "chat-steer", false, false, true, &[]).await;
+        let sid = opened["session_id"].as_str().unwrap().to_string();
+        let wrote = Arc::new(AtomicBool::new(false));
+
+        // Nobody wrote: waited to the end, as before.
+        let done = mgr.approve_and_run(&api, &sid, "sleep 1; echo steer-quiet", "ducky_terminal_run", "chat-steer", false, true, true, 30.0, 60.0, 0.0, Some(quick_steer(&wrote))).await;
+        assert_eq!(done["ok"], true, "{done}");
+        assert!(done.get("still_running").is_none() && done["output_tail"].as_str().unwrap_or_default().contains("steer-quiet"), "{done}");
+
+        // The person wrote: back early with the terminal's id, and the command goes on.
+        wrote.store(true, Ordering::SeqCst);
+        let early = mgr.approve_and_run(&api, &sid, "sleep 2; echo steer-later", "ducky_terminal_run", "chat-steer", false, true, true, 30.0, 60.0, 0.0, Some(quick_steer(&wrote))).await;
+        assert_eq!((early["ok"].clone(), early["still_running"].clone()), (serde_json::json!(true), serde_json::json!(true)), "{early}");
+        assert_eq!(early["session_id"], sid.as_str());
+        assert!(early["note"].as_str().unwrap_or_default().contains("ducky_terminal_read_output"), "{early}");
+        let session = mgr.get(&sid).unwrap();
+        assert!(session.is_busy(), "the command still runs");
+        until_idle(&session).await;
+        assert!(!session.is_busy() && session.tail(8000).contains("steer-later"), "it ran to its end");
+
+        // No chat, no steer: nothing comes back early.
+        assert!(super::Steer::for_chat("").is_none());
+        mgr.shutdown_all(&api);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_message_while_the_card_waits_leaves_the_card_to_run_the_command() {
+        use std::collections::HashMap;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        let dir = std::env::temp_dir().join(format!("term-mgr-steer-card-{}", crate::api::uuid4()));
+        let api = crate::api::Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        let cwd = std::env::temp_dir().to_string_lossy().to_string();
+        let mgr: &'static super::Manager = Box::leak(Box::new(super::Manager::default()));
+        let opened = mgr.spawn(&api, "bash", &cwd, "steer-card", false, "chat-card", false, false, true, &[]).await;
+        let sid = opened["session_id"].as_str().unwrap().to_string();
+        let wrote = Arc::new(AtomicBool::new(true));
+
+        let out = mgr.approve_and_run(&api, &sid, "echo card-ran", "ducky_terminal_run", "chat-card", false, true, false, 30.0, 60.0, 0.0, Some(quick_steer(&wrote))).await;
+        assert_eq!((out["ok"].clone(), out["waiting_for_approval"].clone()), (serde_json::json!(true), serde_json::json!(true)), "{out}");
+        assert!(out["note"].as_str().unwrap_or_default().contains("Allow/Deny card"), "{out}");
+        let request_id = out["request_id"].as_str().unwrap().to_string();
+        assert!(mgr.pending_cards().iter().any(|card| card["request_id"] == request_id.as_str()), "the card stays up");
+
+        // Allow, with nobody waiting: the card runs it.
+        let allowed = mgr.approve(&api, &request_id, "once", "").await;
+        assert_eq!(allowed["run"]["status"], "running", "{allowed}");
+        let session = mgr.get(&sid).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        until_idle(&session).await;
+        assert!(session.tail(8000).contains("card-ran"));
+        mgr.shutdown_all(&api);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)] // a test repo on disk
+    async fn a_commit_with_another_live_chats_file_is_refused_and_names_it() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        let dir = std::env::temp_dir().join(format!("term-mgr-commit-guard-{}", crate::api::uuid4()));
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&repo).args(args).output().map(|out| out.status.success()).unwrap_or(false);
+        assert!(git(&["init", "-q"]), "git runs");
+        for name in ["mine.txt", "theirs.txt", "persons.txt", "old.txt"] {
+            std::fs::write(repo.join(name), name).unwrap();
+        }
+        assert!(git(&["add", "mine.txt", "theirs.txt", "persons.txt", "old.txt"]));
+
+        let api = crate::api::Api::new(Arc::new(crate::store::http::Repos::new(dir.join("data"))), HashMap::new());
+        let (me, other, gone) = (format!("me-{}", crate::api::uuid4()), format!("other-{}", crate::api::uuid4()), format!("gone-{}", crate::api::uuid4()));
+        // The other chat runs now; the gone one neither runs nor is there.
+        let (stop, ended) = tokio::sync::oneshot::channel::<()>();
+        crate::agent::turn::state::RUNS.start(&other, &format!("run-{other}"), |_| async move {
+            let _ = ended.await;
+        })
+        .unwrap();
+        let top = super::commit_guard::to_commit("git commit -m x", &repo).await.0;
+        assert!(!top.is_empty());
+        let stamp = |conv: &str, name: &str| serde_json::json!({"hash": "h", "run_id": "r", "conv_id": conv, "ducky_name": name, "ts": 1.0, "source": "agent"});
+        let mut index = serde_json::Map::new();
+        index.insert("mine.txt".into(), stamp(&me, "Me"));
+        index.insert("theirs.txt".into(), stamp(&other, "Verse ducky"));
+        index.insert("old.txt".into(), stamp(&gone, "Old"));
+        // persons.txt: the person's own edit, no writer in the journal.
+        let project = crate::files::journal::project_id(std::path::Path::new(&top));
+        crate::store::ledger::index_replace(api.repos.store().await.unwrap(), project, index).await.unwrap();
+
+        let said = super::foreign_files(&api, "git commit -m 'Add the four files'", &repo, &me).await;
+        assert!(said.starts_with("Not run: this commit would take files another live chat wrote: theirs.txt (Verse ducky, chat "), "{said}");
+        for never in ["mine.txt", "persons.txt", "old.txt"] {
+            assert!(!said.contains(never), "{never}: {said}");
+        }
+        // Through the agent's own command: refused before anything runs.
+        let mgr: &'static super::Manager = Box::leak(Box::new(super::Manager::default()));
+        let opened = mgr.spawn(&api, "bash", &repo.to_string_lossy(), "commit", false, &me, false, false, true, &[]).await;
+        let sid = opened["session_id"].as_str().unwrap().to_string();
+        let out = mgr.run_agent_command(&api, &sid, "git commit -m 'Add the four files'", "ducky_terminal_run", &me, false, true, 30.0, 60.0, true, 0.0).await;
+        assert_eq!(out["fail"], "foreign_files", "{out}");
+        assert!(out["error"].as_str().unwrap_or_default().contains("theirs.txt"), "{out}");
+
+        // Only its own and the person's files staged: never refused.
+        assert!(git(&["rm", "-q", "--cached", "theirs.txt"]));
+        assert_eq!(super::foreign_files(&api, "git commit -m 'Add mine'", &repo, &me).await, "");
+        // The override, or a command with no commit: never looked at.
+        assert!(git(&["add", "theirs.txt"]));
+        assert_eq!(super::foreign_files(&api, &format!("git commit -m x # {}", super::commit_guard::OVERRIDE), &repo, &me).await, "");
+        assert_eq!(super::foreign_files(&api, "git status", &repo, &me).await, "");
+
+        let _ = stop.send(());
+        mgr.shutdown_all(&api);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

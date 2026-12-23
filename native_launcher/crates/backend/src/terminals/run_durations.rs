@@ -17,7 +17,11 @@ const MAX_KEYS: usize = 200;
 static DIGITS: LazyLock<Regex> = LazyLock::new(|| Regex::new("[0-9]+").expect("digits"));
 static LOCK: Mutex<()> = Mutex::new(());
 
+/// A test run (a waited command records its length) keeps its own file, never the person's.
 fn path() -> PathBuf {
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("ducky-run-durations-{}", std::process::id())).join("run_durations.json");
+    }
     crate::app_data_dir().join("run_durations.json")
 }
 

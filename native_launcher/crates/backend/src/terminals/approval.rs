@@ -8,6 +8,8 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use crate::tools::panel::permission::{rules, starter_root, Rows};
+
 /// Git takes options before its subcommand: `git -C <folder> push` reads as the push it is.
 const GIT_PREFIX: &str = r#"\bgit(?:\.exe)?(?:\s+(?:-[Cc]\s+(?:"[^"]*"|'[^']*'|\S+)|--[\w-]+(?:=\S+)?))*\s+"#;
 
@@ -164,9 +166,83 @@ pub fn rule_for(command: &str) -> String {
     if label.is_empty() { label } else { format!("{RULE_PREFIX}{label}") }
 }
 
+/// The chat a card's "Always allow" or "Allow everything" is kept on: the asking chat, or
+/// the lead's when the lead's card (`answered_in`) answered for a member it started. Kept
+/// on the member, the lead was asked the same again for the next member.
+pub fn choice_chat(rows: &dyn Rows, conv: &str, answered_in: &str) -> String {
+    let answered_in = answered_in.trim();
+    if !answered_in.is_empty() && answered_in != conv && starter_root(rows, conv) == answered_in {
+        answered_in.to_string()
+    } else {
+        conv.to_string()
+    }
+}
+
+/// The chat, or the lead that started it, said "Always allow" for `rule`.
+pub fn always_allows(rows: &dyn Rows, conv: &str, rule: &str) -> bool {
+    if conv.is_empty() || rule.is_empty() {
+        return false;
+    }
+    if rules(rows, conv).iter().any(|saved| saved == rule) {
+        return true;
+    }
+    let lead = starter_root(rows, conv);
+    !lead.is_empty() && rules(rows, &lead).iter().any(|saved| saved == rule)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The approval rows in memory: never the app's own store.
+    #[derive(Default)]
+    struct Mem(std::cell::RefCell<std::collections::HashMap<String, serde_json::Value>>);
+
+    impl Rows for Mem {
+        fn get(&self, key: &str) -> Result<Option<serde_json::Value>, String> {
+            Ok(self.0.borrow().get(key).cloned())
+        }
+        fn set(&self, key: &str, value: serde_json::Value) -> Result<(), String> {
+            self.0.borrow_mut().insert(key.into(), value);
+            Ok(())
+        }
+        fn delete(&self, key: &str) -> Result<(), String> {
+            self.0.borrow_mut().remove(key);
+            Ok(())
+        }
+        fn chat_exists(&self, _conv: &str) -> bool {
+            true
+        }
+        fn title(&self, _conv: &str) -> String {
+            String::new()
+        }
+        fn everywhere(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn the_leads_always_allow_is_kept_on_the_lead_and_holds_for_the_next_command() {
+        use crate::tools::panel::permission::{note_started_by, remember};
+        let rows = Mem::default();
+        note_started_by(&rows, "member", "lead");
+        note_started_by(&rows, "member-2", "lead");
+        // The lead's card answered for the member: kept on the lead.
+        assert_eq!(choice_chat(&rows, "member", "lead"), "lead");
+        // The member's own card, no card chat, or a chat that did not start it: the member.
+        assert_eq!(choice_chat(&rows, "member", "member"), "member");
+        assert_eq!(choice_chat(&rows, "member", ""), "member");
+        assert_eq!(choice_chat(&rows, "member", "stranger"), "member");
+        let rule = rule_for("cargo check");
+        assert!(remember(&rows, &choice_chat(&rows, "member", "lead"), &rule));
+        // The next command, in the member, in another member the lead started, in the lead.
+        for chat in ["member", "member-2", "lead"] {
+            assert!(always_allows(&rows, chat, &rule), "{chat}");
+        }
+        assert!(!always_allows(&rows, "stranger", &rule));
+        assert!(!always_allows(&rows, "member", &rule_for("cargo test")), "another command still asks");
+        assert!(!always_allows(&rows, "member", ""));
+    }
 
     #[test]
     fn a_plain_command_is_remembered_by_program_and_subcommand() {

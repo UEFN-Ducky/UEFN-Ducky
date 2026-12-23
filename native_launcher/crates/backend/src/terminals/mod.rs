@@ -145,7 +145,7 @@ pub async fn terminal_pending_commands(_api: Arc<Api>, _args: Fields) -> Result<
 
 pub async fn terminal_approve_command(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let scope = Some(text(&args, "scope")).filter(|scope| !scope.is_empty()).unwrap_or_else(|| "once".into());
-    Ok(MANAGER.approve(&api, text(&args, "request_id").trim(), &scope).await)
+    Ok(MANAGER.approve(&api, text(&args, "request_id").trim(), &scope, text(&args, "answered_in").trim()).await)
 }
 
 pub async fn terminal_reject_command(api: Arc<Api>, args: Fields) -> Result<Value, String> {

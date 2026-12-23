@@ -17,7 +17,7 @@ use super::output::plain_terminal_text;
 use crate::api::Api;
 use crate::store::pyjson::{pystr, truthy};
 use crate::tools::core::{arg_bool, arg_int, arg_str, text, tool_json};
-use crate::tools::panel::permission::{allows_everything, rules, Kv};
+use crate::tools::panel::permission::{allows_everything, Kv};
 use crate::tools::Run;
 
 /// Pipes that hold every line back until the command ends.
@@ -117,14 +117,15 @@ pub async fn chat_allows_everything(conv: &str) -> bool {
     tokio::task::spawn_blocking(move || allows_everything(&kv, &conv)).await.unwrap_or(false)
 }
 
-/// The chat said "Always allow" for this command (`terminal_approval.allows`).
+/// The chat, or the lead that started it, said "Always allow" for this command
+/// (`terminal_approval.allows`; [`super::approval::always_allows`]).
 pub async fn chat_always_allows(conv: &str, command: &str) -> bool {
     let rule = super::approval::rule_for(command);
     if conv.is_empty() || rule.is_empty() {
         return false;
     }
     let (kv, conv) = (Kv::open().await, conv.to_string());
-    tokio::task::spawn_blocking(move || rules(&kv, &conv).contains(&rule)).await.unwrap_or(false)
+    tokio::task::spawn_blocking(move || super::approval::always_allows(&kv, &conv, &rule)).await.unwrap_or(false)
 }
 
 /// `auto` in `ducky_terminal_run`: the run needs no card. An unknown or finished grant
@@ -192,7 +193,9 @@ async fn ducky_terminal_run(args: Value, who: Value) -> Value {
     let approval = arg_f64(&args, "approval_timeout_s", 120.0).clamp(5.0, 600.0);
     let timeout = arg_f64(&args, "command_timeout_s", 300.0).clamp(5.0, 3600.0);
     let expect_minutes = arg_f64(&args, "expect_minutes", 0.0).max(0.0);
-    let mut out = MANAGER.run_agent_command(api, &session_id, &command, "ducky_terminal_run", &chat, background, wait, approval, timeout, auto, expect_minutes).await;
+    // A workflow step waits for its end: the next step runs in the same terminal.
+    let steer = if crate::workflows::grants::in_workflow(&who) { None } else { super::manager::Steer::for_chat(&chat) };
+    let mut out = MANAGER.run_agent_command_as(api, &session_id, &command, "ducky_terminal_run", &chat, background, wait, approval, timeout, auto, expect_minutes, steer).await;
     if !auto && pystr(&out["error"]).contains("not approved") {
         out["asked_in_chat"] = json!(if chat.is_empty() { "(no chat: the call carried no chat identity)".to_string() } else { chat.clone() });
         out["chat_allows_everything"] = json!(chat_allows_everything(&chat).await);
