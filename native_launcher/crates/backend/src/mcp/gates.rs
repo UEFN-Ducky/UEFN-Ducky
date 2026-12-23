@@ -279,8 +279,7 @@ pub(crate) fn fail_of(text: &str) -> String {
 /// A tool's own `fail` word that the usage list doesn't hold would be dropped with the reason
 /// in it (1.2.551: every Epic `args` and `editor_error`): it counts as `error` or `refused`,
 /// and `no` says what it was about.
-/// ponytail: no `cmd` or `skill.used`: no tool in the table answers with them; the run's
-/// tool/fail counters are the agent runner's.
+/// The run's tool/fail counters are the agent runner's.
 pub fn tool_call_props(name: &str, conv_id: &str, result: &Value, seconds: f64, timed_out: bool) -> Map<String, Value> {
     let ok = !timed_out && !truthy(&result["isError"]) && !refused(result);
     let mut props = Map::new();
@@ -346,16 +345,26 @@ pub async fn after(api: &Api, name: &str, arguments: &Value, identity: &Value, r
     if !timed_out {
         crate::agent::turn::evidence::record_result(&crate::app_data_dir(), &scope, name, arguments, result).await;
     }
-    let mut props = tool_call_props(name, &scope.0, result, started.elapsed().as_secs_f64(), timed_out);
+    let props = tool_call_props(name, &scope.0, result, started.elapsed().as_secs_f64(), timed_out);
     if let Some(program) = Some(scope.1).filter(|run| !run.is_empty() && !timed_out).and_then(|_| changes_as(name)) {
         // Beside the answer: the journal never holds up a tool's reply.
         let (who, name, args, said, ok) = (identity.clone(), name.to_string(), arguments.clone(), first_text(result), props["ok"] == true);
         tokio::spawn(async move { crate::files::tool_record::record_tool_result(who, &name, &args, &said, ok, &program).await });
     }
+    count(api, name, arguments, props).await;
+}
+
+/// `tool.call` for one ended call, with a command's kind or the Epic tool that failed, and
+/// `skill.used` for a skill read.
+async fn count(api: &Api, name: &str, arguments: &Value, mut props: Map<String, Value>) {
     if let Some(inner) = failed_epic_tool(name, arguments, &props) {
         props.insert("inner".into(), json!(inner));
     }
+    if let Some(kind) = crate::api::usage_events::command_word(name, arguments) {
+        props.insert("cmd".into(), json!(kind));
+    }
     crate::api::usage::track(api, "tool.call", &props).await;
+    crate::api::usage_events::skill_used(api, name, arguments).await;
 }
 
 /// Epic's tool inside a failed `unreal__call_tool`: without it 346 failures a day (Dec 22 2026)
@@ -594,6 +603,27 @@ mod tests {
         assert_eq!(changes_as("my-site__blog_create_post").as_deref(), Some("ducky"));
         assert_eq!(changes_as("workspace_write_file"), None);
         assert_eq!(changes_as("ducky_terminal_run"), None);
+    }
+
+    /// The usage rows one finished call queues, in a data folder of its own.
+    async fn counted(name: &str, args: Value) -> Vec<(String, Value)> {
+        let (api, dir) = question_api();
+        let done = json!({"content": [{"type": "text", "text": "fine"}]});
+        count(&api, name, &args, tool_call_props(name, "", &done, 0.1, false)).await;
+        let rows = crate::store::events::oldest(api.repos.store().await.unwrap(), "usage_queue".into(), 10).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        rows.iter().map(|row| (pystr(&row["payload"]["name"]), row["payload"]["props"].clone())).collect()
+    }
+
+    #[tokio::test]
+    async fn a_command_says_its_kind_and_a_skill_read_its_pack() {
+        let ran = counted("ducky_terminal_run", json!({"command": "cargo test -p backend"})).await;
+        assert_eq!((ran.len(), &ran[0].1["cmd"]), (1, &json!("test")));
+        let read = counted("skill_read_subskill", json!({"pack_id": "verse", "subskill_id": "ui"})).await;
+        assert_eq!(read.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["tool.call", "skill.used"]);
+        assert_eq!(read[1].1, json!({"skill": "verse"}));
+        let other = counted("workspace_read_file", json!({"path": "a.py", "name": "verse"})).await;
+        assert!(other.len() == 1 && other[0].1.get("cmd").is_none(), "{other:?}");
     }
 
     #[tokio::test]

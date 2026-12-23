@@ -2,9 +2,6 @@
 //! offer goes to the window's page as a `direct_rtc` event, the page answers through
 //! `direct_rtc_answer`, and `direct_rtc_connect` waits for that answer. One round trip,
 //! no trickle ICE.
-//!
-//! ponytail: Python also counts each connect in `usage_stats.remote_connect`; that
-//! counter stays Python's until usage stats move.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
@@ -97,9 +94,16 @@ fn protocol(raw: &Fields) -> i64 {
     }
 }
 
-/// `rtc_connect`: hand the offer to the page and wait for its answer. Never fails: the
-/// answer always carries a reason the phone can show.
+/// `rtc_connect`: [`dial`], counted by how it ended (`remote.connect`).
 pub async fn connect(api: &Api, raw: &Fields) -> Value {
+    let out = dial(api, raw).await;
+    crate::api::usage_events::remote_connect(api, &out).await;
+    out
+}
+
+/// Hand the offer to the page and wait for its answer. Never fails: the answer always
+/// carries a reason the phone can show.
+async fn dial(api: &Api, raw: &Fields) -> Value {
     let session = raw.get("session").filter(|v| truthy(v)).map(pystr).unwrap_or_default().trim().to_string();
     let offer = clean_sdp(raw.get("offer"));
     if session.is_empty() || session.chars().count() > 64 || !session.chars().all(char::is_alphanumeric) {

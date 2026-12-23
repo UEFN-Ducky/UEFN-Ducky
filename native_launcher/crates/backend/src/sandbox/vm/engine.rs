@@ -1637,11 +1637,13 @@ impl VmEngine {
             std::thread::Builder::new()
                 .name("sandbox-vm-ready".into())
                 .spawn(move || {
+                    let began = Instant::now();
                     let out = match job {
                         // Set-up leaves the machine running.
                         Job::SettingUp => me.driver.set_up(&|step| me.set_progress(step)),
                         _ => me.driver.start(),
                     };
+                    crate::api::usage_events::sandbox_vm(if job == Job::SettingUp { "setup" } else { "start" }, out.is_ok(), began.elapsed());
                     if matches!(out, Err(VmError::TimedOut { .. })) && job == Job::Starting {
                         // A start cut off at its limit leaves a half-started machine: stopped, so the next start is clean.
                         let _ = me.driver.stop();

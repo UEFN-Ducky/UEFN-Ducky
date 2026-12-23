@@ -289,6 +289,7 @@ impl Meter {
         }
 
         let (names, label) = src.vm_processes();
+        crate::api::usage_events::sandbox_seen(names, measured.then_some(samples.len()));
         let vm_pids: Vec<i64> = table
             .values()
             .filter(|p| names.iter().any(|n| p.name.trim_end_matches(".exe").eq_ignore_ascii_case(n)))

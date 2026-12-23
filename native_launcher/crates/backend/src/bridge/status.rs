@@ -236,6 +236,8 @@ pub fn refresh(api: Arc<Api>, epic_url: &'static str) {
             let result = with_plugin_rows(fetch(&root, epic_url).await);
             sweep_inits(&api, &root).await;
             crate::panel_rest::presence::note_listener_online(result["online"] == true);
+            let mode = if result["wedged"] == true { "wedged" } else if result["online"] == true { "online" } else { "offline" };
+            crate::api::usage_events::uefn_mode(&api, mode, result["uefn_running"].as_bool()).await;
             let again = {
                 let mut c = cache();
                 c.value = Some(result.clone());

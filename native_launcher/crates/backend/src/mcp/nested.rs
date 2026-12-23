@@ -16,6 +16,7 @@ use base64::Engine;
 use serde_json::{json, Value};
 
 use super::limits;
+use crate::app_services::uefn_events;
 
 const MAX_MCP_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 
@@ -372,6 +373,7 @@ impl NestedPool {
             Err(Failure::Late) if uefn_call => {
                 // The editor's work goes on; the agent hears why it was not waited for.
                 let limit = limit.unwrap_or(EPIC_CALL_LIMIT_S);
+                uefn_events::send(uefn_events::deadline("no_answer", limit > EPIC_CALL_LIMIT_S, sequence.len() as i64));
                 let op = format!("unreal__{tool}");
                 let message = if crate::bridge::gateway::is_canvas_billed_run(tool, &arguments) {
                     limits::canvas_billed_no_answer_message(&op, limit)
@@ -427,6 +429,10 @@ impl NestedPool {
                     let said = format!("{server} {tool} failed: {trimmed}");
                     // Epic's reason as a `fail` word, so the failed-call count can tell them apart.
                     return Err(if epic { py_dumps(&[("ok", json!(false)), ("fail", json!(epic_fail_word(&trimmed))), ("error", json!(said))]) } else { said });
+                }
+                if epic {
+                    // How big a discovery answer was, and answers that read as success but aren't.
+                    uefn_events::answer(tool, &text).into_iter().for_each(uefn_events::send);
                 }
                 let saved_images = save_mcp_images(&result["content"], &format!("{server}_{tool}")).await;
                 if saved_images.is_empty() {

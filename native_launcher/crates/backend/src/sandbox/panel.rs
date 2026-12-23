@@ -692,12 +692,18 @@ fn builtin(api: Arc<Api>, name: &'static str, args: Fields) -> Reply {
             // A row's Limits: the agents' own change (`vm::limits::change`) for the row's chat.
             "sandbox_set_limits" => {
                 let inv = inventory::shared();
-                tokio::task::spawn_blocking(move || set_limits_answer(inv.as_deref(), &args, &crate::sandbox::resource_control::set_limits))
+                let answer = tokio::task::spawn_blocking(move || set_limits_answer(inv.as_deref(), &args, &crate::sandbox::resource_control::set_limits))
                     .await
-                    .unwrap_or_else(|error| refusal("unknown", error.to_string(), None))
+                    .unwrap_or_else(|error| refusal("unknown", error.to_string(), None));
+                crate::api::usage_events::sandbox_limits_set("row", "person", &answer);
+                answer
             }
             "sandbox_shell" => shell_answer(&api, inventory::shared(), &arg(&args, "row_id")).await,
-            "sandbox_set_budget" => budget_answer(&api, args.get("patch").unwrap_or(&Value::Null)).await,
+            "sandbox_set_budget" => {
+                let answer = budget_answer(&api, args.get("patch").unwrap_or(&Value::Null)).await;
+                crate::api::usage_events::sandbox_limits_set("budget", "person", &answer);
+                answer
+            }
             // The Clusters page's buttons for the chat it names (`chat_id`, in the call or in its
             // `args`): the agent tools' own code and checks (`tools::tab_kube_action`).
             "sandbox_kube_action" => {

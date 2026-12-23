@@ -402,6 +402,7 @@ pub async fn run_turn(cfg: &TurnConfig, input: TurnInput, model: &dyn Model, too
     let mut asked = AskedAlready::default();
     let mut step: i64 = 0;
     let mut blocked_steps = 0;
+    let began = std::time::Instant::now();
     loop {
         if t.stopped() {
             return t.cancelled().await;
@@ -633,6 +634,7 @@ pub async fn run_turn(cfg: &TurnConfig, input: TurnInput, model: &dyn Model, too
 
         blocked_steps = if guarded.len() == total_calls { blocked_steps + 1 } else { 0 };
         if blocked_steps >= guard::MAX_BLOCKED_STEPS {
+            crate::api::usage_events::went_in_circles(began.elapsed().as_secs_f64());
             return t.stop_with(guard::looping_stop_message(guarded.last().map_or("", String::as_str))).await;
         }
         if step + 1 >= guard::MAX_STEPS {

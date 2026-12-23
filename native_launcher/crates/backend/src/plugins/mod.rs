@@ -66,6 +66,7 @@ pub async fn start(api: &Arc<Api>, cmd: sidecar::HostCommand, now: bool) {
             if let (Some(run_id), Ok(rt)) = (run_id, tokio::runtime::Handle::try_current()) {
                 let (api, text) = (Arc::clone(&api), |key: &str| event[key].as_str().unwrap_or_default().to_string());
                 let (reason, detail, class) = (text("reason"), text("detail"), text("error_class"));
+                crate::api::usage_events::turn_waits(&run_id, &event["waits"]); // what it waited on (`stall_notice.py`)
                 rt.spawn(async move { crate::api::usage_events::run_end(&api, &run_id, &reason, &detail, &class).await });
             }
             if let Some((run_id, failed)) = host_tool_count(&event) {

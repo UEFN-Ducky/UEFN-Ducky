@@ -234,7 +234,16 @@ async fn open_sandbox(conv_id: &str) -> Result<Value, String> {
         BoxAtOpen::Refused(fix) => out["box_error"] = json!(fix),
         BoxAtOpen::Nothing => {}
     }
+    // Beside the answer: the caps level may ask a running machine once.
+    let cid = conv_id.to_string();
+    tokio::task::spawn_blocking(move || crate::api::usage_events::sandbox_walls(&cid, &level, vm::caps_level()));
     Ok(out)
+}
+
+/// A run whose walls did not start is counted by its reason's one word.
+fn count_walls(result: &Value) {
+    let said = ["output_tail", "output", "error"].iter().filter_map(|key| result[*key].as_str()).find(|said| said.contains("sandbox walls:"));
+    crate::api::usage_events::walls_failed(result["exit_code"].as_i64(), said.unwrap_or_default());
 }
 
 /// Where `sandbox_setup` installs a runtime for a sandbox at its level.
@@ -658,6 +667,7 @@ async fn run_command(api: &Arc<Api>, conv_id: &str, command: &str, shell: &str, 
         out.insert("shell".into(), json!(ran));
         drop(letter);
         let mut out = Value::Object(out);
+        count_walls(&out);
         add_watchdog_reason(conv_id, &session, &mut out);
         add_login_hint(&mut out);
         add_trust_hint(&mut out);
@@ -723,6 +733,7 @@ async fn start_background(api: &Arc<Api>, sandbox: &Path, conv_id: &str, command
     tokio::spawn(async move {
         let result = MANAGER.run_agent_command(&api, &sid, &cmd, "sandbox_run", &conv, false, true, 120.0, timeout, true, 0.0).await;
         let mut result = if result.is_object() { stop_leftovers(&sid, result).await } else { fail("no result") };
+        count_walls(&result);
         // One line in the terminal and the sandbox's record, then the terminal closes: its
         // output is kept here.
         let code = result["exit_code"].clone();

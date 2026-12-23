@@ -1,12 +1,12 @@
 //! The events the app makes itself (`frontend/usage_stats.py`: the app's open, close and
-//! heartbeat, turns and tool calls, errors, gateways, Remote View, source control, the
-//! graphics card), and the words they are read as (`frontend/usage_events.py`:
+//! heartbeat, turns, skills, workflows, crashes, Remote View, source control, the graphics
+//! card, the sandbox), and the words they are read as (`frontend/usage_events.py`:
 //! `provider_of`, `model_family`, `no_kind`, `turn_reason`, `error_word`, `cmd_kind`).
 //!
 //! Each helper is called where the thing happens and never fails its caller; every event
 //! still goes through [`super::validate`], so no free text leaves.
-//! ponytail: what a helper can't see here is given by its caller: a gateway plugin's
-//! version, whether a UEFN window is open, the boot stage a run got to.
+//! ponytail: what a helper can't see here is given by its caller: whether a UEFN window is
+//! open, the boot stage a run got to.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,6 +21,8 @@ use super::{enabled, flush, install_id, is_slug, now, track, KIND, LIST, META_IN
 use crate::api::reports::boot::Before;
 use crate::api::site::{app_version, text};
 use crate::api::Api;
+use crate::sandbox::vm::caps::CapsLevel;
+use crate::sandbox::walls::level::Level;
 use crate::store::pyjson::{dumps, truthy};
 use crate::store::{events, kv, Store};
 
@@ -45,10 +47,8 @@ const BOOT_STAGES: [&str; 15] = [
     "ready_for_webview_start", "window_shown", "page_started", "other",
 ];
 const COMMAND_TOOLS: [&str; 2] = ["ducky_terminal_run", "sandbox_run"];
-const SKILL_TOOLS: [&str; 3] = ["skill_read_subskill", "uefn_skill", "skill_search"];
-const GATEWAY_RESULTS: [&str; 7] = ["ok", "bad_key", "no_access", "network", "rate_limit", "plan", "other"];
+const SKILL_TOOLS: [&str; 2] = ["skill_read_subskill", "uefn_skill"];
 const LIMIT_WORDS: [&str; 8] = ["session limit", "usage limit", "rate limit", "rate_limit", "hit your limit", "quota", "credit balance", "overloaded"];
-const NORMAL_STOPS: [&str; 7] = ["", "end_turn", "stop", "tool_use", "tool_calls", "stop_sequence", "function_call"];
 
 /// Set when this process made the install id: a first message then is "first_session".
 pub static INSTALL_FRESH: AtomicBool = AtomicBool::new(false);
@@ -72,8 +72,6 @@ struct Turns {
     /// In the order they began.
     runs: Vec<(String, Run)>,
     conv_run: HashMap<String, String>,
-    /// (chat, tool): whether that chat's last call of the tool failed.
-    last_failed: HashMap<(String, String), bool>,
 }
 
 static TURNS: LazyLock<Mutex<Turns>> = LazyLock::new(Mutex::default);
@@ -343,81 +341,39 @@ pub fn turn_tool(run_id: &str, failed: bool) {
     }
 }
 
-/// One tool call: `tool.call`, and `skill.used` for a skill read. `fail`: why a failed
-/// call failed; `said`: a refused or failed call's answer, read for its one word.
-#[allow(clippy::too_many_arguments)]
-pub async fn tool_done(api: &Api, name: &str, ok: bool, duration_ms: f64, conv_id: &str, args: Option<&Fields>, fail: &str, said: &str) {
-    if !enabled(api).await {
-        return;
-    }
-    let fail = if ok { "" } else if fail.is_empty() { "error" } else { fail };
-    let after_fail = {
-        let mut turns = turns();
-        let run_id = turns.conv_run.get(conv_id).cloned().unwrap_or_default();
-        if let Some((_, run)) = turns.runs.iter_mut().find(|(id, _)| *id == run_id) {
-            run.tools += 1;
-            if !fail.is_empty() && fail != "exit_nonzero" {
-                run.fails += 1;
-            }
-        }
-        let key = (conv_id.to_string(), name.to_string());
-        let after = !conv_id.is_empty() && turns.last_failed.get(&key).copied().unwrap_or(false);
-        if !conv_id.is_empty() {
-            if turns.last_failed.len() > 2000 {
-                // ponytail: forgets every chat's last call, not the oldest half; one retry
-                // after the clear reads as a first try.
-                turns.last_failed.clear();
-            }
-            turns.last_failed.insert(key, !ok);
-        }
-        after
-    };
-    let mut props = json!({"tool": name, "ok": ok, "duration_s": duration_ms / 1000.0});
-    if !fail.is_empty() {
-        props["fail"] = fail.into();
-        props["why"] = match fail {
-            "exit_nonzero" => "exit_code",
-            "refused" => "refused",
-            _ => "error",
-        }
-        .into();
-        if !said.is_empty() && ["refused", "error"].contains(&fail) {
-            props["no"] = no_kind(said).into();
-        }
-    }
-    if after_fail {
-        props["after_fail"] = "yes".into();
-    }
-    if let (true, Some(args)) = (COMMAND_TOOLS.contains(&name), args) {
-        props["cmd"] = cmd_kind(args.get("command").unwrap_or(&Value::Null)).into();
-    }
-    queue(api, "tool.call", props).await;
-    if let (true, Some(args)) = (SKILL_TOOLS.contains(&name), args) {
-        let pack = ["pack_id", "pack", "skill", "name"].iter().filter_map(|key| args.get(*key)).find(|pack| truthy(pack));
-        if let Some(pack) = pack {
-            queue(api, "skill.used", json!({"skill": pack})).await;
-        }
+/// A terminal command's `tool.call` word (`cmd`): what kind it was; the command never leaves.
+pub fn command_word(tool: &str, args: &Value) -> Option<&'static str> {
+    COMMAND_TOOLS.contains(&tool).then(|| cmd_kind(&args["command"]))
+}
+
+/// `skill.used`: the pack a skill read asked for.
+pub async fn skill_used(api: &Api, tool: &str, args: &Value) {
+    let pack = ["pack_id", "pack", "skill", "name"].iter().map(|key| &args[*key]).find(|pack| truthy(pack));
+    if let Some(pack) = pack.filter(|_| SKILL_TOOLS.contains(&tool)) {
+        queue(api, "skill.used", json!({"skill": pack})).await;
     }
 }
 
-/// A coding agent's call that hung. `place`: the stage an Epic call waited in.
-pub async fn stuck(api: &Api, coding_agent: &str, seconds: f64, tool: &str, place: &str) {
+fn stuck_props(coding_agent: &str, seconds: f64, tool: &str, place: &str) -> Value {
     let mut props = json!({"provider": provider_of(coding_agent, ""), "after_s": seconds, "tool": tool, "v": app_version()});
     if !place.is_empty() {
         props["where"] = place.into();
     }
-    queue(api, "agent.stuck", props).await;
+    props
+}
+
+/// A coding agent's call that hung. `place`: the stage an Epic call waited in.
+pub async fn stuck(api: &Api, coding_agent: &str, seconds: f64, tool: &str, place: &str) {
+    queue(api, "agent.stuck", stuck_props(coding_agent, seconds, tool, place)).await;
+}
+
+/// Ducky's own turn, stopped for going round in circles. Queued beside it: one more `.await`
+/// in the turn loop's own future took a debug build's turn past a 2 MB stack.
+pub fn went_in_circles(seconds: f64) {
+    later("agent.stuck", stuck_props("ducky", seconds, "", ""));
 }
 
 // ----------------------------------------------------------------------------- reliability
-
-/// `usage_stats.error`: an error log line as three words; the message never leaves.
-/// `at`: the Ducky function it came from (a slug).
-pub async fn error(api: &Api, source: &str, message: &str, at: &str, kind: &str) {
-    let kind = if kind.is_empty() { kind_of(message) } else { kind };
-    let place = super::words::where_of(if at.is_empty() { source } else { at });
-    queue(api, "error.code", json!({"code": super::words::code_of(source), "where": place, "kind": kind, "version": app_version(), "at": at})).await;
-}
 
 /// An agent process that died; `first_token`: whether its reply had started.
 pub async fn agent_crash(api: &Api, provider: &str, error: &str, first_token: Option<bool>) {
@@ -434,70 +390,12 @@ pub async fn agent_crash(api: &Api, provider: &str, error: &str, first_token: Op
     queue(api, "error.code", props).await;
 }
 
-/// `gateway.connect`'s result for a key test.
-pub fn gateway_result(ok: bool, detail: &str) -> String {
-    let reason = if ok { "ok".to_string() } else { turn_reason(detail) };
-    let lower = detail.to_lowercase();
-    let reason = match reason.as_str() {
-        "auth" if Regex::new(r"\b403\b|forbidden|permission").expect("a fixed pattern").is_match(&lower) => "no_access".to_string(),
-        "auth" => "bad_key".to_string(),
-        "timeout" | "offline" => "network".to_string(),
-        _ => reason,
-    };
-    if GATEWAY_RESULTS.contains(&reason.as_str()) { reason } else { "other".to_string() }
-}
-
-/// An API gateway's key test. `plugin_v`: the gateway plugin's version.
-pub async fn gateway_connect(api: &Api, provider: &str, ok: bool, detail: &str, plugin_v: &str) {
-    queue(api, "gateway.connect", json!({"provider": provider, "result": gateway_result(ok, detail), "plugin_v": plugin_v})).await;
-}
-
-pub async fn gateway_turn_fail(api: &Api, provider: &str, error: &str, started: bool, retried: i64, switched: bool, plugin_v: &str) {
-    let props = json!({
-        "provider": provider, "stage": if started { "after_output" } else { "before_output" }, "reason": turn_reason(error),
-        "retried": retried.clamp(0, 3).to_string(), "switched": if switched { "y" } else { "n" }, "plugin_v": plugin_v,
-    });
-    queue(api, "gateway.turn_fail", props).await;
-}
-
-/// `gateway.response`'s word for a reply that stopped for a reason other than its end.
-pub fn stop_word(stop_reason: &str) -> Option<&'static str> {
-    let stop = stop_reason.trim().to_lowercase();
-    let has = |words: &[&str]| words.iter().any(|word| stop.contains(word));
-    match () {
-        _ if NORMAL_STOPS.contains(&stop.as_str()) => None,
-        _ if has(&["safety", "content_filter", "refusal", "blocked", "prohibited"]) => Some("safety"),
-        _ if has(&["max_tokens", "length"]) => Some("max_tokens"),
-        _ if stop.contains("recitation") => Some("recitation"),
-        _ => Some("other"),
-    }
-}
-
-pub async fn gateway_response(api: &Api, provider: &str, stop_reason: &str, plugin_v: &str) {
-    if let Some(stop) = stop_word(stop_reason) {
-        queue(api, "gateway.response", json!({"provider": provider, "stop": stop, "plugin_v": plugin_v})).await;
-    }
-}
-
-pub async fn ui_crash(api: &Api, code: &str) {
-    queue(api, "ui.crash", json!({"code": super::words::code_of(if code.is_empty() { "boundary" } else { code })})).await;
-}
+// The gateways (`gateway.*`), a coding agent's login and the Store's installs run in the
+// plugin host, which counts them itself (`usage_stats.py`).
 
 pub async fn workflow_done(api: &Api, ok: bool, stopped: bool, nodes: i64) {
     let outcome = if stopped { "stopped" } else if ok { "ok" } else { "error" };
     queue(api, "workflow.run", json!({"outcome": outcome, "nodes_n": nodes})).await;
-}
-
-pub async fn plugin_installed(api: &Api, slug: &str) {
-    queue(api, "plugin.install", json!({"plugin_id": slug})).await;
-}
-
-pub async fn plugin_removed(api: &Api, plugin_id: &str) {
-    queue(api, "plugin.remove", json!({"plugin_id": plugin_id})).await;
-}
-
-pub async fn login(api: &Api, agent_id: &str, ok: bool, reason: &str) {
-    queue(api, "agent.login", json!({"provider": provider_of(agent_id, ""), "ok": ok, "reason": reason})).await;
 }
 
 pub async fn popup(api: &Api, kind: &str) {
@@ -991,29 +889,20 @@ pub async fn probe(api: &Api, what: &str, body: &Value) -> Value {
                 "provider_of" => provider_of(&text(&input[0]), &text(&input[1])).into(),
                 "model_family" => model_family(&text(&input[0]), &text(&input[1])).into(),
                 "turn_outcome" => turn_outcome(&text(&input[0]), &text(&input[1])).into(),
-                "gateway_result" => gateway_result(truthy(&input[0]), &text(&input[1])).into(),
-                "stop_word" => stop_word(&given).into(),
                 _ => Value::Null,
             }
         };
         let inputs = body["inputs"].as_array().cloned().unwrap_or_default();
         return inputs.iter().map(|input| read(&s("rule"), input)).collect();
     }
-    let args = body["args"].as_object();
     match s("helper").as_str() {
         "run_begin" => run_begin(api, &s("run_id"), &s("conv_id"), &s("coding_agent"), &s("provider"), &s("model")).await,
         "run_end" => run_end(api, &s("run_id"), &s("reason"), &s("detail"), &s("error_class")).await,
         "turn_tool" => turn_tool(&s("run_id"), b("failed")),
-        "tool_done" => tool_done(api, &s("name"), b("ok"), num(&body["duration_ms"]), &s("conv_id"), args, &s("fail"), &s("said")).await,
-        "error" => error(api, &s("source"), &s("message"), &s("at"), &s("kind")).await,
+        "turn_waits" => turn_waits(&s("run_id"), &body["waits"]),
+        "skill_used" => skill_used(api, &s("name"), &body["args"]).await,
         "agent_crash" => agent_crash(api, &s("provider"), &s("error"), body["first_token"].as_bool()).await,
-        "gateway_connect" => gateway_connect(api, &s("provider"), b("ok"), &s("detail"), "").await,
-        "gateway_turn_fail" => gateway_turn_fail(api, &s("provider"), &s("error"), b("started"), body["retried"].as_i64().unwrap_or(0), b("switched"), "").await,
-        "gateway_response" => gateway_response(api, &s("provider"), &s("stop_reason"), "").await,
-        "ui_crash" => ui_crash(api, &s("code")).await,
         "workflow_done" => workflow_done(api, b("ok"), b("stopped"), body["nodes"].as_i64().unwrap_or(0)).await,
-        "plugin_installed" => plugin_installed(api, &s("slug")).await,
-        "login" => login(api, &s("agent_id"), b("ok"), &s("reason")).await,
         "popup" => popup(api, &s("kind")).await,
         "uefn_mode" => uefn_mode(api, &s("mode"), body["window_open"].as_bool()).await,
         "gpu_full" => gpu_full(api, &body["info"], b("muted")).await,
@@ -1072,26 +961,19 @@ pub fn time_bucket(seconds: f64) -> &'static str {
     }
 }
 
-/// A backend's slug (`processcontainer`, `bwrap`, …); anything else is `other`.
-fn backend_word(backend: &str) -> String {
-    let lower = backend.trim().to_lowercase();
-    if is_slug(&lower) { lower } else { "other".into() }
-}
-
 /// `word` when it is one of `allowed`, else `other`.
 fn pick<'a>(word: &'a str, allowed: &[&str]) -> &'a str {
     if allowed.contains(&word) { word } else { "other" }
 }
 
-fn walls_props(level: &crate::sandbox::walls::Level, backend: &str, why: &str, caps: &str) -> Value {
-    use crate::sandbox::walls::Level;
-    let (level, why) = match level {
-        Level::Off => ("off", why),
-        Level::Native => ("native", why),
-        Level::Vm => ("vm", why),
-        Level::Missing(fix) => ("missing", if why.is_empty() { fix.as_str() } else { why }),
+fn walls_props(level: &Level, caps: CapsLevel) -> Value {
+    let (level, backend, why) = match level {
+        Level::Off => ("off", "", ""),
+        Level::Native(backend) => ("native", *backend, ""),
+        Level::Vm => ("vm", "vm", ""),
+        Level::Missing(fix) => ("missing", "", why_word(fix)),
     };
-    on_this_pc(json!({"level": level, "backend": backend_word(backend), "why": why_word(why), "caps": pick(caps, &["total", "each", "watched"])}))
+    on_this_pc(json!({"level": level, "backend": backend, "why": why, "caps": caps.as_str()}))
 }
 
 /// True the first time `chat` is seen this run.
@@ -1099,13 +981,11 @@ fn first_for(chat: &str) -> bool {
     WALLS_SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert(chat.to_string())
 }
 
-/// `sandbox.walls`: the walls a chat's sandbox got, once per chat per run. `why` is the
-/// reason native walls were missing (text is fine: only its word leaves); a refusal's fix
-/// is read when `why` is empty. `caps` is who holds the limits (S6.14's `CapsLevel` word:
-/// `total`, `each` or `watched`).
-pub async fn sandbox_walls(api: &Api, chat: &str, level: &crate::sandbox::walls::Level, backend: &str, why: &str, caps: &str) {
+/// `sandbox.walls`: the walls a chat's sandbox got (a refusal's fix as one word) and who
+/// holds its limits, once per chat per run.
+pub fn sandbox_walls(chat: &str, level: &Level, caps: CapsLevel) {
     if first_for(chat) {
-        queue(api, "sandbox.walls", walls_props(level, backend, why, caps)).await;
+        later("sandbox.walls", walls_props(level, caps));
     }
 }
 
@@ -1114,8 +994,8 @@ fn vm_props(what: &str, ok: bool, seconds: f64) -> Value {
 }
 
 /// `sandbox.vm`: the VM's `setup|start|box|image` step, whether it worked and how long it took.
-pub async fn sandbox_vm(api: &Api, what: &str, ok: bool, seconds: f64) {
-    queue(api, "sandbox.vm", vm_props(what, ok, seconds)).await;
+pub fn sandbox_vm(what: &str, ok: bool, took: Duration) {
+    later("sandbox.vm", vm_props(what, ok, took.as_secs_f64()));
 }
 
 fn images_props(kind: &str, ok: bool) -> Value {
@@ -1128,16 +1008,19 @@ pub async fn sandbox_images(api: &Api, kind: &str, ok: bool) {
     queue(api, "sandbox.images", images_props(kind, ok)).await;
 }
 
-/// The `sandbox.walls_failed` props for a helper's exit: only exit 125 (the walls helper
-/// could not set the walls up) counts; `class` is MXC's error class.
-fn walls_failed_props(exit_code: i32, class: &str) -> Option<Value> {
-    (exit_code == 125).then(|| on_this_pc(json!({"word": super::words::code_of(class)})))
+/// The `sandbox.walls_failed` props of a run's end, none for any other: the walls helper
+/// exits 125 and says so (`sandbox walls: <why>`; podman's own 125 doesn't). Its reason
+/// leaves as one word, never as text: it can name a path.
+fn walls_failed_props(exit_code: Option<i64>, said: &str) -> Option<Value> {
+    let (_, why) = said.rsplit_once("sandbox walls:").filter(|_| exit_code == Some(125))?;
+    let word = why_word(why);
+    Some(on_this_pc(json!({"word": if word.is_empty() { "other" } else { word }})))
 }
 
-/// `sandbox.walls_failed`: call it with every helper exit; it counts exit 125 only.
-pub async fn walls_failed(api: &Api, exit_code: i32, class: &str) {
-    if let Some(props) = walls_failed_props(exit_code, class) {
-        queue(api, "sandbox.walls_failed", props).await;
+/// `sandbox.walls_failed`: call it with every sandbox run's end.
+pub fn walls_failed(exit_code: Option<i64>, said: &str) {
+    if let Some(props) = walls_failed_props(exit_code, said) {
+        later("sandbox.walls_failed", props);
     }
 }
 
@@ -1171,9 +1054,18 @@ fn sandbox_perf(procs: &crate::proc::Table, app_roots: &[i64], vm_names: &[&str]
     out
 }
 
-/// The app's `Api` and runtime for sync callers ([`queue_check`]); set when the heartbeats
-/// start, so a CLI run (no app) has none.
+/// The app's `Api` and runtime for sync callers ([`later`]); set when the heartbeats start,
+/// so a CLI run (no app) has none.
 static APP: OnceLock<(std::sync::Arc<Api>, tokio::runtime::Handle)> = OnceLock::new();
+
+/// Queue one event from code that can't wait for it (a blocking thread, a job): it runs on
+/// the app's runtime; without the app it is dropped.
+fn later(name: &'static str, props: Value) {
+    let Some((api, rt)) = APP.get() else { return };
+    let api = std::sync::Arc::clone(api);
+    rt.spawn(async move { queue(&api, name, props).await });
+}
+
 /// The PC check's lines (`sandbox::check` ids).
 const CHECK_LINES: [&str; 10] = ["walls", "files", "local", "limits", "engine", "image", "cap", "stack", "kube", "cluster"];
 
@@ -1183,13 +1075,10 @@ fn check_props(props: &Value) -> Value {
     on_this_pc(json!({"line": line, "ok": props["ok"].as_bool().unwrap_or(false), "level": level}))
 }
 
-/// `sandbox.check`: one line of the PC check (`check::connect_count(queue_check)`). Sync and
-/// never blocking: the queueing runs on the app's runtime; without the app it is dropped.
-/// `os` and `arch` are this PC's words, whatever the caller sent.
+/// `sandbox.check`: one line of the PC check (`check::connect_count(queue_check)`). `os` and
+/// `arch` are this PC's words, whatever the caller sent.
 pub fn queue_check(props: Value) {
-    let Some((api, rt)) = APP.get() else { return };
-    let (api, props) = (std::sync::Arc::clone(api), check_props(&props));
-    rt.spawn(async move { queue(&api, "sandbox.check", props).await });
+    later("sandbox.check", check_props(&props));
 }
 
 fn cap_hit_props(kind: &str, by: &str) -> Value {
@@ -1207,14 +1096,16 @@ fn limits_props(what: &str, by: &str) -> Value {
 }
 
 /// `sandbox.limits`: a `row` cap or a `budget` was changed by an `agent` or the `person`.
-pub async fn sandbox_limits_set(api: &Api, what: &str, by: &str) {
-    queue(api, "sandbox.limits", limits_props(what, by)).await;
+/// `answer`: the change's own answer; a refused change changed nothing.
+pub fn sandbox_limits_set(what: &str, by: &str, answer: &Value) {
+    if answer["ok"] == true {
+        later("sandbox.limits", limits_props(what, by));
+    }
 }
 
 #[cfg(test)]
 mod sandbox_event_tests {
     use super::*;
-    use crate::sandbox::walls::Level;
 
     fn words_only(props: &Value) -> bool {
         props.as_object().unwrap().values().all(|value| match value {
@@ -1228,15 +1119,20 @@ mod sandbox_event_tests {
     fn walls_events_carry_only_words() {
         let fix = Level::Missing("Install bubblewrap: sudo apt install bubblewrap (C:/Users/me/x)".into());
         let all = [
-            walls_props(&fix, "C:/Users/me/helper.exe", "", "watched"),
-            walls_props(&Level::Native, "ProcessContainer", "chat-1234 C:/secret", "C:/x"),
+            walls_props(&fix, CapsLevel::Watched),
+            walls_props(&Level::Native("processcontainer"), CapsLevel::Total),
             vm_props("/home/me/vm.img", false, 12.0),
             images_props("node:22", true),
-            walls_failed_props(125, "Mxc.SpawnFailed").unwrap(),
+            walls_failed_props(Some(125), "sandbox walls: C:/Users/me/helper.exe did not start").unwrap(),
         ];
         assert!(all.iter().all(words_only), "{all:?}");
-        assert_eq!((&all[0]["backend"], &all[0]["why"], &all[1]["backend"]), (&json!("other"), &json!("bwrap"), &json!("processcontainer")));
-        assert_eq!((&all[1]["why"], &all[2]["what"], &all[3]["kind"], &all[4]["word"]), (&json!(""), &json!("other"), &json!("other"), &json!("mxc.spawnfailed")));
+        assert_eq!((&all[0]["backend"], &all[0]["why"], &all[1]["backend"]), (&json!(""), &json!("bwrap"), &json!("processcontainer")));
+        assert_eq!((&all[1]["why"], &all[2]["what"], &all[3]["kind"], &all[4]["word"]), (&json!(""), &json!("other"), &json!("other"), &json!("other")));
+        // The Store takes every word as it is.
+        for (name, props) in [("sandbox.walls", &all[1]), ("sandbox.vm", &vm_props("box", true, 3.0)), ("sandbox.walls_failed", &all[4]), ("sandbox.limits", &limits_props("row", "agent"))] {
+            let kept = super::super::validate(name, props.as_object().unwrap()).unwrap();
+            assert_eq!(kept.len(), props.as_object().unwrap().len(), "{name}: {kept:?} of {props}");
+        }
     }
 
     #[test]
@@ -1264,8 +1160,8 @@ mod sandbox_event_tests {
             assert_eq!(why_word(text), word, "{text}");
             assert_eq!(why_word(word), word);
         }
-        assert_eq!(walls_props(&Level::Missing("Install WSL".into()), "", "", "total")["why"], "wsl");
-        assert_eq!(walls_props(&Level::Off, "", "", "total")["level"], "off");
+        assert_eq!(walls_props(&Level::Missing("Install WSL".into()), CapsLevel::Total)["why"], "wsl");
+        assert_eq!(walls_props(&Level::Off, CapsLevel::Total)["level"], "off");
     }
 
     #[test]
@@ -1279,10 +1175,13 @@ mod sandbox_event_tests {
     fn each_event_names_its_os_and_arch() {
         let (os, arch) = os_arch();
         assert!(["windows", "macos", "linux", "other"].contains(&os) && ["x64", "arm64", "other"].contains(&arch));
-        for props in [walls_props(&Level::Vm, "vm", "", "each"), vm_props("start", true, 1.0), images_props("run", true), walls_failed_props(125, "X").unwrap()] {
+        let failed = "sandbox walls: Podman is not installed";
+        for props in [walls_props(&Level::Vm, CapsLevel::Each), vm_props("start", true, 1.0), images_props("run", true), walls_failed_props(Some(125), failed).unwrap()] {
             assert_eq!((&props["os"], &props["arch"]), (&json!(os), &json!(arch)));
         }
-        assert!(walls_failed_props(1, "X").is_none() && walls_failed_props(137, "X").is_none());
+        // Another program's 125 (podman's own), any other exit and a run still going are no walls failure.
+        assert_eq!(walls_failed_props(Some(125), failed).unwrap()["word"], "podman");
+        assert!([(Some(125), "Error: no such image"), (Some(1), failed), (Some(137), failed), (None, failed)].into_iter().all(|(code, said)| walls_failed_props(code, said).is_none()));
     }
 
     fn proc(pid: i64, ppid: i64, name: &str, mb: u64) -> crate::proc::Proc {
@@ -1307,7 +1206,7 @@ mod sandbox_event_tests {
         assert_eq!(cap_hit_props("container", "os"), json!({"kind": "container", "by": "os"}));
         assert_eq!(cap_hit_props("sockets", "watchdog"), json!({"kind": "sockets", "by": "watchdog"}));
         assert_eq!(cap_hit_props("shop/db", "C:/x"), json!({"kind": "other", "by": "other"}));
-        assert_eq!(walls_props(&Level::Vm, "vm", "", "watched")["caps"], "watched");
+        assert_eq!(walls_props(&Level::Vm, CapsLevel::Watched)["caps"], "watched");
     }
 
     #[test]
@@ -1406,9 +1305,7 @@ mod tests {
     }
 
     #[test]
-    fn gateway_revision_gpu_and_remote_props() {
-        assert_eq!((gateway_result(false, "HTTP 403 forbidden"), gateway_result(false, "401 unauthorized"), gateway_result(false, "timed out"), gateway_result(true, "")), ("no_access".into(), "bad_key".into(), "network".into(), "ok".into()));
-        assert_eq!((stop_word("end_turn"), stop_word("SAFETY"), stop_word("length"), stop_word("odd")), (None, Some("safety"), Some("max_tokens"), Some("other")));
+    fn revision_gpu_and_remote_props() {
         assert_eq!(revision_props("push", &json!({"ok": false, "locked_by_other": ["x"]}), 2.0)["reason"], "locked");
         assert_eq!(revision_props("pull", &json!({"ok": false, "error": "Check-in failed: C:/x"}), 2.0)["outcome"], "fail");
         let gpu = gpu_props(&json!({"total_gb": 8, "ducky_gb": 0, "top": [{"name": "UnrealEditor.exe", "gb": 5}, {"name": "unrealeditor-2", "gb": 1}]}), true);
@@ -1426,20 +1323,57 @@ mod tests {
         assert!(last_seen(Some("[]")).is_empty() && last_seen(None).is_empty());
     }
 
+    /// An app on a data folder of its own.
+    fn own_api() -> (std::sync::Arc<Api>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ducky-usage-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        (Api::new(std::sync::Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new()), dir)
+    }
+
+    /// The `(name, props)` it queued.
+    async fn queued(api: &Api, dir: &std::path::Path) -> Vec<(String, Value)> {
+        let rows = events::oldest(api.repos.store().await.unwrap(), KIND.into(), 50).await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        rows.iter().map(|row| (text(&row["payload"]["name"]), row["payload"]["props"].clone())).collect()
+    }
+
+    #[tokio::test]
+    async fn a_turn_says_what_it_waited_on() {
+        let (api, dir) = own_api();
+        run_begin(&api, "r-waits", "c-waits", "claude_code", "anthropic", "claude-opus-5-5").await;
+        turn_waits("r-waits", &json!({"first_s": 4.2, "quiet_s": 58.0, "why": "compacting"}));
+        turn_waits("r-waits", &Value::Null); // an end with nothing to say keeps what it has
+        run_end(&api, "r-waits", "done", "", "").await;
+        run_begin(&api, "r-quick", "c-waits", "codex", "openai", "gpt-6-luna").await;
+        run_end(&api, "r-quick", "done", "", "").await;
+        let sent = queued(&api, &dir).await;
+        assert_eq!(sent.iter().filter(|(name, _)| name == "chat.turn").count(), 2, "{sent:?}");
+        let waits: Vec<&Value> = sent.iter().filter(|(name, _)| name == "turn.wait").map(|(_, props)| props).collect();
+        assert_eq!((waits.len(), &waits[0]["provider"], &waits[0]["why"]), (1, &json!("claude"), &json!("compacting")));
+        assert!(waits[0].get("first").is_some() && waits[0].get("quiet").is_some(), "{waits:?}");
+    }
+
+    #[tokio::test]
+    async fn a_uefn_link_counts_once_per_change_and_a_lost_one_says_why() {
+        let (api, dir) = own_api();
+        for (mode, open) in [("offline", None), ("online", Some(true)), ("online", Some(true)), ("wedged", Some(true)), ("online", Some(true)), ("offline", Some(false)), ("online", Some(true)), ("offline", Some(true))] {
+            uefn_mode(&api, mode, open).await;
+        }
+        let said: Vec<Value> = queued(&api, &dir).await.into_iter().filter(|(name, _)| name == "uefn.connect").map(|(_, props)| props).collect();
+        let (up, down) = (json!({"ok": "yes"}), |reason: &str| json!({"ok": "no", "reason": reason}));
+        assert_eq!(said, [up.clone(), down("timeout"), up.clone(), down("not_running"), up, down("lost")]);
+    }
+
     /// The `(name, props)` one start queues, with the run before marked as still running.
     async fn opened_after(before: Before) -> Vec<(String, Value)> {
-        let dir = std::env::temp_dir().join(format!("ducky-opened-{}", crate::api::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let api = Api::new(std::sync::Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        let (api, dir) = own_api();
         let store = api.repos.store().await.unwrap();
         // An id is there already: a fresh one's first open is sent to the Store at once.
         for (key, value) in [(META_INSTALL, "0123456789abcdef0123456789abcdef"), (META_RUNNING, "1"), (META_LAST_VERSION, "1.2.551"), (META_LAST_SEEN, r#"{"stage": "", "uptime_s": 40}"#)] {
             kv::meta_set(store, key.into(), value.into()).await.unwrap();
         }
         app_opened(&api, &before, None).await;
-        let rows = events::oldest(store, KIND.into(), 50).await.unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        rows.iter().map(|row| (text(&row["payload"]["name"]), row["payload"]["props"].clone())).collect()
+        queued(&api, &dir).await
     }
 
     #[tokio::test]

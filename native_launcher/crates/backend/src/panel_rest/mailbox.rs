@@ -155,6 +155,7 @@ pub async fn dispatch(api: &Arc<Api>, method: &str, args: &Value) -> Value {
         "pair_status" => remote_trust::pair_status(store, args).await,
         "rtc_report" => {
             presence::note_report(args);
+            crate::api::usage_events::remote_link(api, args).await;
             json!({"ok": true, "result": true})
         }
         _ => {

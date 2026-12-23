@@ -12,6 +12,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
+use crate::app_services::uefn_events;
+
 pub const LEASE_IDLE_S: f64 = 60.0;
 pub const LEASE_POLL_S: f64 = 0.5;
 pub const LEASE_WAIT_S: f64 = 90.0;
@@ -106,8 +108,11 @@ pub async fn try_lease(chat: &str, op: &str) -> bool {
 /// the words `EditorInUse` says.
 pub async fn take_lease(chat: &str, op: &str) -> Result<(), String> {
     let mut waited = 0.0;
+    // A chat that had to wait is counted, and whether it got its turn.
+    let count = |waited: f64, gave_up: bool| uefn_events::lease(waited, gave_up).map(uefn_events::send);
     while !try_lease(chat, op).await {
         if waited >= LEASE_WAIT_S {
+            count(waited, true);
             let held = lease_holder().await;
             return Err(format!(
                 "`{op}` did not run: UEFN is in use by another chat ({}, last call {}) and stayed in use for {LEASE_WAIT_S:.0} s. \
@@ -119,6 +124,7 @@ pub async fn take_lease(chat: &str, op: &str) -> Result<(), String> {
         tokio::time::sleep(Duration::from_secs_f64(LEASE_POLL_S)).await;
         waited += LEASE_POLL_S;
     }
+    count(waited, false);
     Ok(())
 }
 

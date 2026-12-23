@@ -274,32 +274,22 @@ def test_the_word_rules_read_the_same(rust_store):
         assert ours == theirs, f"{rule}:\n rust   {ours}\n python {theirs}"
 
 
-# One of every helper the app calls where a thing happens, in order: a turn with its tool
-# calls, errors, gateways, Remote View, source control, the graphics card.
+# One of every helper the Rust app calls where a thing happens, in order: a turn, a skill
+# read, crashes, Remote View, source control, the graphics card.
 _STEPS = [
     ("run_begin", {"run_id": "r1", "conv_id": "c1", "coding_agent": "claude_code", "model": "claude-x"}),
-    ("tool_done", {"name": "workspace_read_file", "ok": False, "duration_ms": 1500, "conv_id": "c1", "fail": "refused", "said": "outside the allowed folders"}),
-    ("tool_done", {"name": "workspace_read_file", "ok": True, "duration_ms": 20, "conv_id": "c1"}),
-    ("tool_done", {"name": "ducky_terminal_run", "ok": False, "duration_ms": 70000, "conv_id": "c1", "fail": "exit_nonzero", "args": {"command": "cargo test"}}),
-    ("tool_done", {"name": "skill_read_subskill", "ok": True, "duration_ms": 5, "conv_id": "c1", "args": {"pack_id": "Verse"}}),
+    ("skill_used", {"name": "skill_read_subskill", "args": {"pack_id": "Verse"}}),
     ("turn_tool", {"run_id": "r1"}),
     ("turn_tool", {"run_id": "r1", "failed": True}),
+    ("turn_waits", {"run_id": "r1", "waits": {"first_s": 4.2, "quiet_s": 58.0, "why": "compacting"}}),
+    ("turn_waits", {"run_id": "r1", "waits": None}),
     ("run_end", {"run_id": "r1", "reason": "error", "detail": "Claude exited with code 2"}),
     ("run_begin", {"run_id": "r2", "conv_id": "c2", "provider": "openai", "model": "gpt-5"}),
     ("run_end", {"run_id": "r2", "reason": "error", "detail": "who knows", "error_class": "httpx.ReadTimeout"}),
     ("run_end", {"run_id": "never-began", "reason": "done"}),
-    ("error", {"source": "Verse LSP", "message": "timed out after 30 s", "at": "backend.lsp.run"}),
     ("agent_crash", {"provider": "Codex", "error": "segfault", "first_token": True}),
     ("agent_crash", {"provider": "!!", "error": "HTTP 429 rate limit"}),
-    ("gateway_connect", {"provider": "acme", "ok": False, "detail": "HTTP 403 forbidden"}),
-    ("gateway_connect", {"provider": "acme", "ok": False, "detail": "connection refused"}),
-    ("gateway_turn_fail", {"provider": "acme", "error": "HTTP 500", "started": True, "retried": 7, "switched": False}),
-    ("gateway_response", {"provider": "acme", "stop_reason": "end_turn"}),
-    ("gateway_response", {"provider": "acme", "stop_reason": "SAFETY"}),
-    ("ui_crash", {"code": ""}),
     ("workflow_done", {"ok": False, "stopped": False, "nodes": 12}),
-    ("plugin_installed", {"slug": "Blender"}),
-    ("login", {"agent_id": "codex", "ok": False, "reason": "auth"}),
     ("popup", {"kind": "save"}),
     ("uefn_mode", {"mode": "offline"}),
     ("uefn_mode", {"mode": "online"}),
@@ -322,17 +312,11 @@ def _python_step(helper: str, b: dict) -> Any:
     calls = {
         "run_begin": lambda: us.run_begin(b["run_id"], b["conv_id"], coding_agent=b.get("coding_agent", ""), provider=b.get("provider", ""), model=b.get("model", "")),
         "turn_tool": lambda: us.turn_tool(b["run_id"], failed=b.get("failed", False)),
-        "tool_done": lambda: us.tool_done(b["name"], ok=b["ok"], duration_ms=b["duration_ms"], conv_id=b.get("conv_id", ""), args=b.get("args"), fail=b.get("fail", ""), said=b.get("said", "")),
+        "turn_waits": lambda: us.turn_waits(b["run_id"], b["waits"]),
+        "skill_used": lambda: us.track("skill.used", skill=b["args"]["pack_id"]) and None,
         "run_end": lambda: us.run_end(b["run_id"], b["reason"], b.get("detail", ""), b.get("error_class", "")),
-        "error": lambda: us.error(b["source"], b.get("message", ""), b.get("at", ""), b.get("kind", "")),
         "agent_crash": lambda: us.agent_crash(b["provider"], b.get("error", ""), b.get("first_token")),
-        "gateway_connect": lambda: us.gateway_connect(b["provider"], b["ok"], b.get("detail", "")),
-        "gateway_turn_fail": lambda: us.gateway_turn_fail(b["provider"], b["error"], started=b["started"], retried=b["retried"], switched=b["switched"]),
-        "gateway_response": lambda: us.gateway_response(b["provider"], b["stop_reason"]),
-        "ui_crash": lambda: us.ui_crash(b["code"]),
         "workflow_done": lambda: us.workflow_done(ok=b["ok"], stopped=b["stopped"], nodes=b["nodes"]),
-        "plugin_installed": lambda: us.plugin_installed(b["slug"]),
-        "login": lambda: us.login(b["agent_id"], ok=b["ok"], reason=b["reason"]),
         "popup": lambda: us.popup(b["kind"]),
         "uefn_mode": lambda: us.uefn_mode(b["mode"]),
         "gpu_full": lambda: us.gpu_full(b["info"], muted=b["muted"]),
@@ -348,7 +332,6 @@ def test_the_app_s_own_events_are_queued_the_same(usage, python, rust_store, mon
     from backend.store.repos.kv import meta_set
     from frontend import usage_stats
 
-    monkeypatch.setattr(usage_stats, "_gateway_v", lambda _provider: "")
     monkeypatch.setattr(usage_stats, "_uefn_window_open", lambda: None)
 
     def arm() -> None:
@@ -363,7 +346,7 @@ def test_the_app_s_own_events_are_queued_the_same(usage, python, rust_store, mon
     answers, calls, queue, _ = usage.each(run, arm=arm)
     assert all(answers) and calls == []
     names = [name for name, _ in queue]
-    assert names.count("tool.call") == 4 and names.count("chat.turn") == 2 and "skill.used" in names and "remote.quality" in names
+    assert names.count("chat.turn") == 2 and names.count("turn.wait") == 1 and "skill.used" in names and "remote.quality" in names
     turn = next(props for name, props in queue if name == "chat.turn")
     assert (turn["reason"], turn["tool_calls"], turn["tool_fails"]) == ("cli_exit_2", "1-5", "1-5")
 

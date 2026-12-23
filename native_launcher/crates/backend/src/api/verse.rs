@@ -507,7 +507,18 @@ async fn workflow_link(api: &Arc<Api>) -> Result<(), String> {
 
 async fn compile_verse(args: &Value, who: &Value) -> Out {
     let step = std::sync::Mutex::new("connect");
-    within_limit(COMPILE_WHOLE, &step, compile_verse_steps(args, who, &step)).await
+    let out = within_limit(COMPILE_WHOLE, &step, compile_verse_steps(args, who, &step)).await;
+    // Cut off before the build answered: its steps did not count it.
+    if out.as_ref().is_ok_and(|said| said["step"] == "build") {
+        count_build("still_building", COMPILE_WHOLE);
+    }
+    out
+}
+
+/// `verse.build`: how one build of an agent's ended and how long it took.
+fn count_build(result: &str, took: std::time::Duration) {
+    use crate::app_services::uefn_events;
+    uefn_events::send(uefn_events::verse_build(result, took.as_secs_f64()));
 }
 
 async fn compile_verse_steps(_args: &Value, who: &Value, step: &std::sync::Mutex<&'static str>) -> Out {
@@ -516,6 +527,7 @@ async fn compile_verse_steps(_args: &Value, who: &Value, step: &std::sync::Mutex
     }
     let api = agent_app()?;
     if let Err(detail) = workflow_link(&api).await {
+        count_build("offline", std::time::Duration::ZERO);
         return Err(format!(
             "Verse Workflow Server not connected (UEFN not open or Verse build unavailable). Do NOT retry compile. Use workspace_list_verse_errors for \
              Problems diagnostics (works offline). Detail: {detail}"
@@ -526,10 +538,14 @@ async fn compile_verse_steps(_args: &Value, who: &Value, step: &std::sync::Mutex
     let build = workflow::request(&api, "compileProject", json!({}), workflow::LIMIT);
     let result = match crate::bridge::save_first::around("compileProject", build).await {
         Ok(result) => result,
-        Err(failed) if failed.contains("timed out") => return Ok(json!({"status": "still_building", "next": STILL_BUILDING})),
+        Err(failed) if failed.contains("timed out") => {
+            count_build("still_building", started.elapsed());
+            return Ok(json!({"status": "still_building", "next": STILL_BUILDING}));
+        }
         Err(failed) => return Err(format!("{failed}. UEFN may be behind a popup: call uefn_popups, press its button with uefn_popup_press(hwnd, n), then build again.")),
     };
     let errors = int(&result["numErrors"]);
+    count_build(if errors != 0 { "errors" } else { "ok" }, started.elapsed());
     let (place, _) = agent_place(&api, who).await?;
     if !place.root.is_empty() && result.is_object() {
         record_compile(&place.root, errors);

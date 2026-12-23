@@ -10,8 +10,7 @@
 //! UEFN calls and the mailbox never delay it.
 //!
 //! ponytail: Python's start also starts `ducky_sync` (chats from the account's other
-//! PCs), and the link report also feeds `usage_stats.remote_link`; both come with those
-//! modules in Rust.
+//! PCs); it comes with that module in Rust.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};

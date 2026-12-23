@@ -211,7 +211,12 @@ pub fn ensure_box_image_for(engine: &dyn Commands, os: &BoxOs) -> Result<BoxImag
             *slot = Some(Arc::clone(&flight));
             drop(slot);
             let landing = Landing(flight);
+            let began = Instant::now();
             let answer = build(engine, os, &tag);
+            // Another process still at the same image: that one's build, not this call's.
+            if answer != Ok(BoxImage::SettingUp) {
+                crate::api::usage_events::sandbox_vm("image", answer.is_ok(), began.elapsed());
+            }
             landing.land(answer.clone());
             return answer;
         };

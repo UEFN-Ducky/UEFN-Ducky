@@ -873,6 +873,7 @@ async fn sandbox_limits(args: Value, who: Value) -> Value {
         // A read leaves no line; a change (or one refused) does.
         if ["memory_mb", "cpus"].iter().any(|cap| asked.get(*cap).is_some_and(|v| !v.is_null())) {
             noted(&me.chat, &arg_str(&asked, "name"), super::events::Kind::Limit, "limits", &out);
+            crate::api::usage_events::sandbox_limits_set("row", "agent", &out);
         }
         out
     })

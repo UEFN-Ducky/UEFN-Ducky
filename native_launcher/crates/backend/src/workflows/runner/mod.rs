@@ -1153,6 +1153,7 @@ pub fn run_workflow(api: Arc<Api>, rt: Handle, workflow_id: &str, start: Start) 
     run.push(end);
     let detail = if stopped { STOPPED.to_string() } else if ok { Some(error.clone()).filter(|e| !e.is_empty()).unwrap_or_else(|| "Finished".into()) } else { Some(error.clone()).filter(|e| !e.is_empty()).unwrap_or_else(|| "Failed".into()) };
     announce_run(&run, &wf, if ok || stopped { "done" } else { "error" }, &detail, &run_id, &caller);
+    run.block_on(crate::api::usage_events::workflow_done(&run.api, ok, stopped, nodes.len() as i64));
     let node_outputs = flow.summary(run.api.repos.data_dir());
     let mut record = json!({"run": run_id, "started": started, "ended": now(), "ok": ok, "error": error, "trigger_id": start.trigger_id, "steps": steps, "node_outputs": node_outputs});
     let returned = ctx.get(RETURN_KEY).and_then(Value::as_object).cloned().unwrap_or_default();

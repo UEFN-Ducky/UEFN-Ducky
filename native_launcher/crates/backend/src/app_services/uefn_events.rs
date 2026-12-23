@@ -61,14 +61,14 @@ pub async fn uefn_release() -> String {
     value
 }
 
-/// Queue `event` on its own task.
-pub fn send(api: &Api, (name, mut fields, with_release): Event) {
-    let Some(api) = api.handle() else { return };
+/// Queue `event` on its own task; dropped in a process that is not the app.
+pub fn send((name, mut fields, with_release): Event) {
+    let Some(api) = crate::bridge::island_host::app() else { return };
     tokio::spawn(async move {
         if with_release {
             fields.insert("uefn".into(), uefn_release().await.into());
         }
-        track(&api, name, &fields).await;
+        track(api, name, &fields).await;
     });
 }
 

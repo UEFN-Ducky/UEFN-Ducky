@@ -1148,7 +1148,12 @@ pub fn start_box(conv_id: &str, sandbox: &Path) -> Result<BoxReady, String> {
     };
     // Decided here once per boot (start_box_with then reads it from the cache) and kept for caps_level().
     decide_caps(vm);
-    start_box_with(Some(vm.as_ref()), caps_cache(), conv_id, sandbox, &inputs)
+    let began = Instant::now();
+    let started = start_box_with(Some(vm.as_ref()), caps_cache(), conv_id, sandbox, &inputs);
+    if started != Ok(BoxReady::SettingUp) {
+        crate::api::usage_events::sandbox_vm("box", started.is_ok(), began.elapsed());
+    }
+    started
 }
 
 /// How long a package install in a box may take.
