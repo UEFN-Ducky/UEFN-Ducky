@@ -100,10 +100,14 @@ def _promote_dead_markers() -> dict[str, str]:
                 (folder / old).unlink(missing_ok=True)
             except OSError:
                 pass
+        _report_native_init_crashes(folder)
         suspects = _read_crashed(_SUSPECT_FILE)
         changed = suspects_changed = False
         for marker in folder.glob("*.json"):
-            if marker.name == _CRASHED_FILE:
+            # The strike files are no markers: read as one, crashed-once.json was deleted by any
+            # process that found no dead marker (a tool server, the plugin host), and a plugin
+            # crashing at every start never got its second strike.
+            if marker.name in (_CRASHED_FILE, _SUSPECT_FILE):
                 continue
             try:
                 info = json.loads(marker.read_text(encoding="utf-8"))
@@ -133,6 +137,39 @@ def _promote_dead_markers() -> dict[str, str]:
         if suspects_changed:
             _write_crashed(suspects, _SUSPECT_FILE)
         return crashed
+
+
+_NATIVE_INIT_GLOB = "native-init.*.native"  # backends._native_init_record_path
+
+
+def _report_native_init_crashes(folder: Path) -> None:
+    """Log the plugin and file a dead process was starting in compiled code, then drop the record.
+
+    backends.py writes one just before a compiled backend's native init and deletes it after,
+    so one left by a gone process names what took it down. Only a log line: the strikes stay
+    with the load markers, so a PC switched off mid-load gets no strike it didn't get before.
+    """
+    for record in folder.glob(_NATIVE_INIT_GLOB):
+        try:
+            info = json.loads(record.read_text(encoding="utf-8"))
+            owner = int(info.get("process") or 0)
+        except (OSError, ValueError, TypeError, AttributeError):
+            owner, info = 0, {}
+        if owner == os.getpid() or (owner and _process_alive(owner)):
+            continue  # this process's own init in flight, or another live one's
+        if not isinstance(info, dict):
+            info = {}
+        _log.warning(
+            "Plugin %s %s was starting its compiled backend %s when Ducky closed (process %s)",
+            str(info.get("plugin") or "?"),
+            str(info.get("version") or ""),
+            str(info.get("file") or "?"),
+            owner or "?",
+        )
+        try:
+            record.unlink()
+        except OSError:
+            pass
 
 
 def plugin_crashed_ducky(pid: str, version: str) -> bool:

@@ -109,3 +109,51 @@ def test_quitting_or_updating_while_a_plugin_loads_is_no_crash(markers, monkeypa
     monkeypatch.setattr(crash_guard, "_closing", False)
     monkeypatch.setattr(crash_guard, "_process_alive", lambda pid: False)
     assert crash_guard.plugin_crashed_ducky("account", "1.1.82") is False
+
+
+def test_a_first_strike_survives_a_pass_with_no_dead_marker(markers, monkeypatch) -> None:
+    # A tool server or the plugin host checks the markers too; with none dead it used to read
+    # crashed-once.json as a marker and delete it, so the second crash was a first strike again.
+    monkeypatch.setattr(crash_guard, "_process_alive", lambda pid: False)
+    _died_loading(markers, monkeypatch, "google", "2.0", 4241)
+    assert crash_guard.plugin_crashed_ducky("google", "2.0") is False  # one crash: not switched off
+    assert json.loads((markers / "crashed-once.json").read_text()) == {"google": "2.0"}
+    monkeypatch.setattr(crash_guard, "_crash_checked", False)
+    assert crash_guard.plugin_crashed_ducky("google", "2.0") is False  # another process's pass
+    assert json.loads((markers / "crashed-once.json").read_text()) == {"google": "2.0"}
+    _died_loading(markers, monkeypatch, "google", "2.0", 4242)
+    assert crash_guard.plugin_crashed_ducky("google", "2.0") is True  # two in a row: switched off
+
+
+class _Log:
+    def __init__(self) -> None:
+        self.warnings: list[str] = []
+
+    def warning(self, msg, *args, **_kw) -> None:
+        self.warnings.append(msg % args)
+
+    def debug(self, *_a, **_kw) -> None:
+        pass
+
+
+def test_a_dead_process_native_init_record_names_the_plugin_and_file(markers, monkeypatch) -> None:
+    log = _Log()
+    monkeypatch.setattr(crash_guard, "_log", log)
+    monkeypatch.setattr(crash_guard, "_process_alive", lambda pid: False)
+    record = markers / "native-init.4242.native"
+    record.write_text(json.dumps({"plugin": "account", "version": "1.1.90", "process": 4242,
+                                  "file": "uefn_plugin_account_v90.cp313-win_amd64.pyd"}))
+    assert crash_guard.plugin_crashed_ducky("account", "1.1.90") is False  # a log line, no strike
+    assert not record.exists()
+    assert any("account" in w and "uefn_plugin_account_v90.cp313-win_amd64.pyd" in w for w in log.warnings)
+    assert crash_guard._read_crashed() == {} and crash_guard._read_crashed("crashed-once.json") == {}
+
+
+def test_a_live_native_init_record_is_left_alone(markers, monkeypatch) -> None:
+    log = _Log()
+    monkeypatch.setattr(crash_guard, "_log", log)
+    monkeypatch.setattr(crash_guard, "_process_alive", lambda pid: True)
+    record = markers / "native-init.4242.native"
+    record.write_text(json.dumps({"plugin": "google", "process": 4242, "file": "g.pyd"}))
+    crash_guard.plugin_crashed_ducky("google", "1")
+    assert record.exists() and log.warnings == []
