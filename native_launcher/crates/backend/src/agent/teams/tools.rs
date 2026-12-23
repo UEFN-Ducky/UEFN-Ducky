@@ -828,8 +828,10 @@ async fn last_reply(api: &Api, conv_id: &str) -> String {
 }
 
 /// `run_message_and_wait` on the chat's runner, with the reply text when it finished.
-pub(crate) async fn run_and_wait(api: &Api, conv_id: &str, text: &str, mode: &str, parent: &str, timeout_sec: f64, cancel_on_timeout: bool) -> Value {
-    let mut outcome = agents::start_and_wait(conv_id, text, parent, timeout_sec, cancel_on_timeout, agents::chat_turn(conv_id, mode)).await;
+/// `pictures` go with the message as a person's would.
+#[allow(clippy::too_many_arguments)] // Python's own keyword arguments
+pub(crate) async fn run_and_wait(api: &Api, conv_id: &str, text: &str, mode: &str, parent: &str, timeout_sec: f64, cancel_on_timeout: bool, pictures: Vec<Value>) -> Value {
+    let mut outcome = agents::start_and_wait(conv_id, text, parent, timeout_sec, cancel_on_timeout, agents::chat_turn_with(conv_id, mode, pictures)).await;
     if outcome["status"] == "done" {
         outcome["assistant_text"] = json!(last_reply(api, conv_id).await);
     }
@@ -892,7 +894,7 @@ async fn send_chat_message(args: &Value, who: &Value) -> Out {
     if args.get("wait_for_reply").is_none_or(truthy) {
         // The wait ends; the agent does not: a long task never dies for outlasting it.
         let wait = number(args, "timeout_sec", 180.0).clamp(5.0, 600.0);
-        let outcome = run_and_wait(&api, &conv_id, &text, &mode, "", wait, false).await;
+        let outcome = run_and_wait(&api, &conv_id, &text, &mode, "", wait, false, Vec::new()).await;
         if outcome["status"] != "queued" {
             acknowledge(&api, &me, &conv_id).await;
         }
@@ -1051,7 +1053,7 @@ async fn spawn_chat(args: &Value, who: &Value) -> Out {
         // External coding agents run until they finish or the person stops them.
         let external = base["coding_agent"] != "ducky";
         let wait = if external { 0.0 } else { timeout_sec.clamp(5.0, 900.0) };
-        let mut outcome = run_and_wait(&api, &conv_id, &text, &mode, &parent, wait, !external && me.is_empty()).await;
+        let mut outcome = run_and_wait(&api, &conv_id, &text, &mode, &parent, wait, !external && me.is_empty(), Vec::new()).await;
         let status = pystr(&outcome["status"]);
         if (status == "timeout" || status == "queued") && !me.is_empty() {
             // ponytail: Python also posts the result at once (`on_agent_stopped`) when the
@@ -1106,7 +1108,7 @@ async fn recycle_member(args: &Value, who: &Value) -> Out {
     let timeout_sec = number(args, "timeout_sec", 180.0);
     let budget = agents::Budget::default();
     let handoff_wait = budget.handoff(timeout_sec);
-    let handoff = run_and_wait(&api, &old_id, agents::HANDOFF_PROMPT, &mode, &parent, handoff_wait, false).await;
+    let handoff = run_and_wait(&api, &old_id, agents::HANDOFF_PROMPT, &mode, &parent, handoff_wait, false, Vec::new()).await;
     let handoff_text = agents::handoff_text(&handoff, handoff_wait);
     // The hand-off's reply lands before its run is idle, and the reset refuses a running chat.
     RUNS.wait_for_idle(&old_id, std::time::Duration::from_secs_f64(budget.left(0.0))).await;
@@ -1122,7 +1124,7 @@ async fn recycle_member(args: &Value, who: &Value) -> Out {
     });
     if args.get("wait_for_reply").is_none_or(truthy) {
         // Whatever the hand-off left of the call's budget; the member keeps working after.
-        let outcome = run_and_wait(&api, &old_id, &spawn_text, &mode, &parent, budget.reply(timeout_sec), false).await;
+        let outcome = run_and_wait(&api, &old_id, &spawn_text, &mode, &parent, budget.reply(timeout_sec), false, Vec::new()).await;
         return Ok(merged(base, outcome));
     }
     let me = sender(&arg_str(args, "sender"), who);

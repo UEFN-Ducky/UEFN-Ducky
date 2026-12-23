@@ -407,9 +407,10 @@ fn run_waiting(api: Arc<Api>, conv_id: String, mode: String) {
     let _ = RUNS.start(&cid, &run_id, move |cancel| -> BoxFuture<'static, ()> { Box::pin(turns(api, conv_id, mode, None, cancel)) });
 }
 
-/// An agent's or the keeper's start of a chat (`start_chat`): the same run as a person's send.
-pub async fn agent_turns(api: Arc<Api>, conv_id: String, mode: String, first: String, cancel: Cancel) {
-    turns(api, conv_id, mode, Some((first, TurnExtras::default())), cancel).await;
+/// An agent's, a workflow's or the keeper's start of a chat (`start_chat`): the same run as a
+/// person's send. `first` is the message and the files on it.
+pub async fn agent_turns(api: Arc<Api>, conv_id: String, mode: String, (first, attachments): (String, Vec<Value>), cancel: Cancel) {
+    turns(api, conv_id, mode, Some((first, TurnExtras { attachments, ..TurnExtras::default() })), cancel).await;
 }
 
 /// `run_message` for a person's send: the run id, "queued" (the chat runs), HELD_FOR_MODEL

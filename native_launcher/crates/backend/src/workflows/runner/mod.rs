@@ -12,6 +12,7 @@
 //! panel method or plugin op. Every run also has a file in [`live_runs`], so Stop from
 //! any process reaches it, and a failed run sends its Failure alert ([`steps::on_failure`]).
 
+mod artifacts;
 pub mod code;
 pub mod live_runs;
 mod media;
@@ -1077,6 +1078,16 @@ pub struct Start {
     pub run_chat: String,
 }
 
+/// `_prepare_run_ctx`: a run started from a chat keeps its files in a folder of its own there.
+fn own_folder(data_dir: &std::path::Path, ctx: &mut Fields, caller: &str) {
+    if !caller.is_empty() && !ctx.get("artifact_dir").is_some_and(truthy) {
+        let id = Some(text(ctx.get("pipeline_run_id"))).filter(|id| !id.is_empty()).unwrap_or_else(uuid4);
+        ctx.insert("artifact_dir".into(), json!(artifacts::run_dir(data_dir, caller, &id)));
+        ctx.insert("pipeline_run_id".into(), json!(id));
+    }
+    ctx.entry("files").or_insert_with(|| json!([]));
+}
+
 /// `run_workflow`: run one workflow to its end (or Stop) and log the run.
 pub fn run_workflow(api: Arc<Api>, rt: Handle, workflow_id: &str, start: Start) -> Value {
     let mut ctx = start.payload;
@@ -1100,10 +1111,13 @@ pub fn run_workflow(api: Arc<Api>, rt: Handle, workflow_id: &str, start: Start) 
     }
     ctx.insert("caller_conv_id".into(), json!(caller));
     ctx.insert("workflow_name".into(), json!(text(wf.get("name"))));
+    // Folders this workflow names (an Output root folder): its Agent steps may use them.
+    let inputs: Vec<Value> = nodes.values().cloned().collect();
+    ctx.insert("_run_folders".into(), json!(crate::agent_host::run_folders::named_folders(&inputs)));
     if !start.trigger_id.is_empty() {
         ctx.insert("_trigger_id".into(), json!(start.trigger_id));
     }
-    ctx.entry("files").or_insert_with(|| json!([]));
+    own_folder(run.api.repos.data_dir(), &mut ctx, &caller);
     run.stack.push(wid.clone());
     run.workflow_names.push(text(wf.get("name")));
     let run_id = Some(start.run_id).filter(|r| !r.is_empty()).unwrap_or_else(short_id);

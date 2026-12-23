@@ -204,11 +204,17 @@ where
 /// here ([`crate::panel_chats::send::agent_turns`]) and a Stop is this run's cancel. Without
 /// the backend's app (a bare test process) there is nothing to run it, and the turn ends at once.
 pub fn chat_turn(conv_id: &str, mode: &str) -> impl FnOnce(String, Cancel) -> super::run::BoxFuture<'static, ()> + Send + 'static {
+    chat_turn_with(conv_id, mode, Vec::new())
+}
+
+/// [`chat_turn`] with files on its first message, as a person's send carries them
+/// (`TurnExtras::attachments`): a workflow's pictures for its Agent step.
+pub fn chat_turn_with(conv_id: &str, mode: &str, attachments: Vec<Value>) -> impl FnOnce(String, Cancel) -> super::run::BoxFuture<'static, ()> + Send + 'static {
     let (conv_id, mode) = (conv_id.to_string(), mode.to_string());
     move |text: String, cancel: Cancel| -> super::run::BoxFuture<'static, ()> {
         Box::pin(async move {
             match crate::bridge::island_host::app() {
-                Some(api) => crate::panel_chats::send::agent_turns(std::sync::Arc::clone(api), conv_id, mode, text, cancel).await,
+                Some(api) => crate::panel_chats::send::agent_turns(std::sync::Arc::clone(api), conv_id, mode, (text, attachments), cancel).await,
                 None => eprintln!("chat {conv_id}: no backend app to run its turn"),
             }
         })

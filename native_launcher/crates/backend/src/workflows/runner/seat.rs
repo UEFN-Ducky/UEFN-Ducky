@@ -3,15 +3,18 @@
 //! `_seat_agent_cluster` and `_run_message_and_wait`), answered by the Rust chat and team
 //! code directly rather than by panel methods nobody else calls.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use super::Fields;
+use super::{artifacts, Fields};
 use crate::agent::plans::team::chat;
 use crate::agent::turn::state::RUNS;
+use crate::agent_host::run_folders;
 use crate::api::Api;
 use crate::store::pyjson::{pystr, truthy};
+use crate::tools::panel::permission::{note_started_by, Kv, Rows};
 
 fn s(v: &Value, name: &str) -> String {
     v.get(name).filter(|x| !x.is_null()).map(pystr).unwrap_or_default().trim().to_string()
@@ -118,14 +121,62 @@ pub async fn seat(api: &Arc<Api>, asked: &Value) -> Result<Value, String> {
     Ok(json!({"ok": true, "conv_id": s(&seated["member"], "member_conv_id"), "group_id": gid, "group_folder_id": folder}))
 }
 
-/// `_run_message_and_wait`: the seat's turn and its reply, `{status, conv_id, assistant_text}`.
-/// ponytail: the step's model, pictures, web pass and run folders are not handed on here;
-/// the seat already has its model. Add them when an Agent step needs them.
+/// The run's named folders, lent to the step's ducky while it works: taken back when this
+/// goes, a Stop included.
+struct Lent {
+    data_dir: PathBuf,
+    key: String,
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        let _ = run_folders::release(&self.data_dir, &self.key);
+    }
+}
+
+fn items(value: &Value) -> Vec<Value> {
+    value.as_array().cloned().unwrap_or_default()
+}
+
+/// What the step's ducky gets before its turn: the approvals of the chat that ran the
+/// workflow (`started_by`; null for a chat that was there before), the run's files in its own
+/// folder, and the folders the workflow names.
+fn hand_over(rows: &dyn Rows, data_dir: &Path, conv_id: &str, wait: &Value, timeout: f64) -> Result<Option<Lent>, String> {
+    if let Some(starter) = wait["started_by"].as_str() {
+        note_started_by(rows, conv_id, starter);
+    }
+    artifacts::copy_files_into(&items(&wait["files"]), &artifacts::chat_dir(data_dir, conv_id));
+    let folders: Vec<String> = items(&wait["run_folders"]).iter().map(pystr).collect();
+    let key = run_folders::grant(data_dir, conv_id, &folders, timeout + 60.0)?;
+    Ok(key.map(|key| Lent { data_dir: data_dir.to_path_buf(), key }))
+}
+
+/// The step's files once its ducky is done: the run's own and what it left in its folder,
+/// copied to the run's folder (`artifact_dir`) when it has one.
+fn gather(data_dir: &Path, conv_id: &str, artifact_dir: &str) -> Vec<Value> {
+    let left = artifacts::list_files(&artifacts::chat_dir(data_dir, conv_id));
+    if artifact_dir.is_empty() { left } else { artifacts::copy_files_into(&left, Path::new(artifact_dir)) }
+}
+
+/// `_run_message_and_wait`: the seat's turn and its reply, `{status, conv_id, assistant_text}`,
+/// with `files` ([`gather`]) when it finished.
+/// ponytail: the step's model is the seat's; a chat that was there before keeps its own.
 pub async fn run_and_wait(api: &Api, wait: &Value) -> Result<Value, String> {
     let conv_id = s(wait, "conv_id");
     let mode = Some(s(wait, "mode")).filter(|m| !m.is_empty()).unwrap_or_else(|| "agent".into());
     let timeout = wait["timeout_sec"].as_f64().unwrap_or(180.0);
-    Ok(crate::agent::teams::tools::run_and_wait(api, &conv_id, &pystr(&wait["text"]), &mode, &s(wait, "parent"), timeout, false).await)
+    if wait["allow_web"] == true {
+        crate::tools_web::allow_web_for(&conv_id).await; // nobody watches a workflow's ducky: it must not stop to ask
+    }
+    let (kv, data_dir, conv, asked) = (Kv::open().await, api.repos.data_dir().to_path_buf(), conv_id.clone(), wait.clone());
+    // Held to the end of the turn, or until a Stop drops this call.
+    let _lent = tokio::task::spawn_blocking(move || hand_over(&kv, &data_dir, &conv, &asked, timeout)).await.map_err(|e| e.to_string())??;
+    let mut out = crate::agent::teams::tools::run_and_wait(api, &conv_id, &pystr(&wait["text"]), &mode, &s(wait, "parent"), timeout, false, items(&wait["attachments"])).await;
+    if out["status"] == "done" {
+        let (data_dir, conv, run) = (api.repos.data_dir().to_path_buf(), conv_id, s(wait, "artifact_dir"));
+        out["files"] = json!(tokio::task::spawn_blocking(move || gather(&data_dir, &conv, &run)).await.map_err(|e| e.to_string())?);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -140,6 +191,59 @@ mod tests {
         assert_eq!(s(&v, "missing"), "");
         assert_eq!(s(&v, "i"), "3");
         assert_eq!(refused("no")["ok"], false);
+    }
+
+    #[derive(Default)]
+    struct Mem(std::cell::RefCell<std::collections::HashMap<String, Value>>);
+
+    impl Rows for Mem {
+        fn get(&self, key: &str) -> Result<Option<Value>, String> {
+            Ok(self.0.borrow().get(key).cloned())
+        }
+        fn set(&self, key: &str, value: Value) -> Result<(), String> {
+            self.0.borrow_mut().insert(key.into(), value);
+            Ok(())
+        }
+        fn delete(&self, key: &str) -> Result<(), String> {
+            self.0.borrow_mut().remove(key);
+            Ok(())
+        }
+        fn chat_exists(&self, _: &str) -> bool {
+            true
+        }
+        fn title(&self, _: &str) -> String {
+            String::new()
+        }
+        fn everywhere(&self) -> bool {
+            false
+        }
+    }
+
+    /// The step's ducky works with the run's files and folders and under the approvals of the
+    /// chat that ran the workflow; its own files come back; the folders are lent only meanwhile.
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn an_agent_step_hands_over_files_folders_and_approvals_and_takes_the_folders_back() {
+        use crate::tools::panel::permission::{allows_everything, remember};
+        let base = std::env::temp_dir().join(format!("ducky-seat-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("shot.png"), "p").unwrap();
+        let (rows, out) = (Mem::default(), base.join("runs/r1").to_string_lossy().into_owned());
+        remember(&rows, "caller", "*");
+        let wait = json!({"files": [{"path": base.join("shot.png")}], "run_folders": ["F:/out"], "started_by": "caller"});
+        let lent = hand_over(&rows, &base, "seat", &wait, 30.0).unwrap();
+        assert!(lent.is_some() && allows_everything(&rows, "seat"));
+        assert_eq!(run_folders::granted(&base, "seat", &[]), ["F:/out"]);
+        std::fs::write(artifacts::chat_dir(&base, "seat").join("made.txt"), "t").unwrap();
+        let names = |files: Vec<Value>| files.iter().map(|f| s(f, "name")).collect::<Vec<_>>();
+        assert_eq!(names(gather(&base, "seat", &out)), ["made.txt", "shot.png"]);
+        assert!(base.join("runs/r1/made.txt").is_file(), "copied to the run's folder");
+        drop(lent);
+        assert!(run_folders::granted(&base, "seat", &[]).is_empty());
+        // A chat that was there before keeps its own approvals; no folder named, none lent.
+        assert!(hand_over(&rows, &base, "seat", &json!({"started_by": null}), 30.0).unwrap().is_none());
+        assert!(allows_everything(&rows, "seat"));
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]
