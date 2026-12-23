@@ -68,134 +68,133 @@ sources/known.rs::islands_needing_setup | ?
 sources/mod.rs::list_plugin_projects | ?
 sources/mod.rs::probe | ?
 sources/mod.rs::routes | ?
-store/account_rows.rs::PARKED | ?
-store/account_rows.rs::UNCLAIMED_ROWS | ?
-store/account_rows.rs::claim | ?
-store/automations.rs::archive | ?
-store/automations.rs::copy_versions | ?
-store/automations.rs::copy_versions_in | ?
-store/automations.rs::put | ?
-store/chat_messages.rs::display_messages | ?
-store/chats.rs::conv_count | ?
-store/chats.rs::conv_if_settings_newer | ?
-store/chats.rs::conv_message_summary | ?
-store/chats.rs::conv_set_counts | ?
-store/chats.rs::folder_project_id | ?
-store/chats.rs::has_rows | ?
-store/chats.rs::message_hashes_since | ?
-store/duckies.rs::history | ?
-store/events.rs::newest_from | ?
-store/http.rs::account_rows | ?
-store/http.rs::bytes | ?
-store/http.rs::call | ?
-store/http.rs::chats | ?
-store/http.rs::dispatch | ?
-store/http.rs::docs | ?
-store/http.rs::duckies | ?
-store/http.rs::ducky_mirrors | ?
-store/http.rs::events | ?
-store/http.rs::ledger | ?
-store/http.rs::local_chats | ?
-store/http.rs::map | ?
-store/http.rs::named | ?
-store/http.rs::plugin_data | ?
-store/http.rs::sealed_files | ?
-store/http.rs::search | ?
-store/http.rs::small | ?
-store/http.rs::text | ?
-store/http.rs::texts | ?
-store/http.rs::tokens | ?
-store/kv.rs::prune_docs | ?
-store/ledger.rs::STARTED | ?
-store/ledger.rs::blob_exists | ?
-store/ledger.rs::close_stale_runs | ?
-store/ledger.rs::latest_entry_for_path | ?
-store/ledger.rs::watch_get | ?
-store/memory.rs::has_rows | ?
-store/misc.rs::capture_names | ?
-store/misc.rs::capture_prune | ?
-store/misc.rs::diag_stamp | ?
-store/misc.rs::digest_index | ?
-store/misc.rs::digest_indexed_mtime | ?
-store/misc.rs::digest_search | ?
-store/plugin_data.rs::BLOCK_AFTER | ?
-store/plugin_data.rs::CURSOR_SET | ?
-store/plugin_data.rs::REFUSED_REASON | ?
-store/plugin_data.rs::REWIND_GRACE_S | ?
-store/plugin_data.rs::SYNC_STATES | ?
-store/plugin_data.rs::apply_remote | ?
-store/plugin_data.rs::attempt | ?
-store/plugin_data.rs::backoff | ?
-store/plugin_data.rs::clear_dirty | ?
-store/plugin_data.rs::delete_plugin | ?
-store/plugin_data.rs::delete_scope | ?
-store/plugin_data.rs::delete_scope_plugin | ?
-store/plugin_data.rs::dirty | ?
-store/plugin_data.rs::drop_held | ?
-store/plugin_data.rs::dumps_ascii | ?
-store/plugin_data.rs::has_rows | ?
-store/plugin_data.rs::link_get | ?
-store/plugin_data.rs::link_set | ?
-store/plugin_data.rs::links | ?
-store/plugin_data.rs::mark_dirty | ?
-store/plugin_data.rs::mark_pushed | ?
-store/plugin_data.rs::note | ?
-store/plugin_data.rs::note_attempt | ?
-store/plugin_data.rs::note_attempts | ?
-store/plugin_data.rs::pending_items | ?
-store/plugin_data.rs::plugin_ids | ?
-store/plugin_data.rs::put_file_row | ?
-store/plugin_data.rs::reason | ?
-store/plugin_data.rs::remove_remote | ?
-store/plugin_data.rs::replace | ?
-store/plugin_data.rs::requeue_refused | ?
-store/plugin_data.rs::scope_ids | ?
-store/plugin_data.rs::scope_plugin_ids | ?
-store/plugin_data.rs::set_rev | ?
-store/plugin_data.rs::set_state | ?
-store/plugin_data.rs::settle_reset | ?
-store/plugin_data.rs::state_counts | ?
-store/plugin_data.rs::state_items | ?
-store/plugin_data.rs::strings | ?
-store/plugin_data.rs::sweep | ?
-store/plugin_data.rs::sync_field | ?
-store/plugin_data.rs::sync_put | ?
-store/plugin_data.rs::totals | ?
-store/plugin_data.rs::unchanged | ?
-store/plugin_data.rs::unsent_spaces | ?
-store/plugin_data.rs::written_since | ?
-store/plugin_kv.rs::claim_unclaimed | ?
-store/plugin_kv.rs::delete_scope | ?
-store/plugin_kv.rs::has_rows | ?
-store/plugin_kv.rs::has_unclaimed | ?
-store/projects.rs::has_rows | ?
-store/projects.rs::kind_for | ?
-store/projects.rs::replace_recent | ?
-store/sealed_file.rs::read_sealed | ?
-store/sealed_files.rs::open_chat_folder | ?
-store/sealed_files.rs::open_file | ?
-store/sealed_files.rs::read_bytes | ?
-store/sealed_files.rs::seal_file | ?
-store/search.rs::LIKE | ?
-store/search.rs::STATE | ?
-store/search.rs::clear_plugin_gone | ?
-store/search.rs::delete_docs | ?
-store/search.rs::drop_scope_records | ?
-store/search.rs::drop_sources_like | ?
-store/search.rs::find_doc | ?
-store/search.rs::forget_records | ?
-store/search.rs::get_state | ?
-store/search.rs::gone_key | ?
-store/search.rs::plain_left | ?
-store/search.rs::record_state | ?
-store/search.rs::source_ids | ?
-store/search.rs::starting | ?
-store/search.rs::tool_owners | ?
-store/search.rs::upsert_one | ?
-store/secrets.rs::has_rows | ?
-store/secrets.rs::login_version | ?
-store/secrets.rs::replace_all | ?
-store/settings.rs::has_rows | ?
-store/usage.rs::count | ?
-store/workflows.rs::meta_put | ?
-store/writer.rs::commits | ?
+store/account_rows.rs::PARKED | host: backend/uefn_plugins/scopes.py _claim_legacy (account_rows.claim) claims the rows from before accounts on the plugin host's first account_id()
+store/account_rows.rs::UNCLAIMED_ROWS | host: backend/uefn_plugins/scopes.py _claim_legacy (account_rows.claim)
+store/account_rows.rs::claim | host: backend/uefn_plugins/scopes.py _claim_legacy calls account_rows.claim; nothing in Rust claims them
+store/automations.rs::archive | test: saves keep versions through archive_in (workflows/store.rs)
+store/automations.rs::copy_versions | lost: a Local copy that shares its id with a space's workflow is never split, so Delete or a move on it is refused with "restart and try again" and a restart never fixes it; old app: backend/automations/owned.py _split_forks (owned.py:64, before each list)
+store/automations.rs::copy_versions_in | lost: the split copy's saved versions came along here; see copy_versions
+store/automations.rs::put | test: legacy rows are only read and claimed now (workflows/store.rs claim_legacy); only tests write them
+store/chat_messages.rs::display_messages | old: the old window's chats/display.py; the Rust window pages rows through api/chats/messages.rs
+store/chats.rs::conv_count | old: api/maintenance.rs finds the projects with chats in one query (SELECT DISTINCT project_id)
+store/chats.rs::conv_if_settings_newer | old: api/chats.rs keep_newer_settings
+store/chats.rs::conv_message_summary | test: only the Python store tests and parity tests ask it
+store/chats.rs::conv_set_counts | old: chat_messages.rs upsert_run_message writes the counters with its stats
+store/chats.rs::folder_project_id | old: the old window's chats/folders.py; folders move through Chats::move_to_project
+store/chats.rs::has_rows | test: the Python importers asked it; the Rust importers keep `imported:` marks in meta
+store/chats.rs::message_hashes_since | old: the old window's chats/saves.py checkpoint; Chats::conv_save compares base_hashes itself
+store/duckies.rs::history | test: nothing shows a ducky's earlier copies; only tests read them
+store/events.rs::newest_from | host: backend/tools/panel/panel_plugin_check.py (ai_plugin_errors, sent to the plugin host by plugins/ai_drafts.rs)
+store/http.rs::account_rows | test: store/http.rs is the parity tests' route (lib.rs, feature parity-tests); no Python calls /__rs/store
+store/http.rs::bytes | test: parity tests' route only (see account_rows)
+store/http.rs::call | test: mounted only with the parity-tests feature (lib.rs `/__rs/store/{repo}/{function}`)
+store/http.rs::chats | test: parity tests' route only
+store/http.rs::dispatch | test: called only by call, the parity tests' route
+store/http.rs::docs | test: parity tests' route only
+store/http.rs::duckies | test: parity tests' route only
+store/http.rs::ducky_mirrors | test: parity tests' route only
+store/http.rs::events | test: parity tests' route only
+store/http.rs::ledger | test: parity tests' route only
+store/http.rs::local_chats | test: parity tests' route only
+store/http.rs::map | test: parity tests' route only
+store/http.rs::named | test: parity tests' route only
+store/http.rs::plugin_data | test: parity tests' route only
+store/http.rs::sealed_files | test: parity tests' route only
+store/http.rs::search | test: parity tests' route only
+store/http.rs::small | test: parity tests' route only
+store/http.rs::text | test: parity tests' route only
+store/http.rs::texts | test: parity tests' route only
+store/http.rs::tokens | test: parity tests' route only
+store/ledger.rs::STARTED | old: files/journal.rs close_orphan_runs closes runs nobody finishes (panel_misc/changesets.rs list_changesets)
+store/ledger.rs::blob_exists | test: only the Python store tests and parity tests ask it
+store/ledger.rs::close_stale_runs | old: files/journal.rs close_orphan_runs, when the Changes list opens (panel_misc/changesets.rs); the chat is healed too
+store/ledger.rs::latest_entry_for_path | lost: the Changes list no longer shows the person's own edits (VS Code, Explorer, UEFN) as "You" rows; its only caller files/watch.rs (recent_after_hash) is never started, nothing calls files::watch::spawn; old app: frontend/ui_web/webview_app.py:569 start_human_watch
+store/ledger.rs::watch_get | lost: the watcher's index of the person's own edits; read only by files/watch.rs, which nothing starts (see latest_entry_for_path)
+store/memory.rs::has_rows | test: the Python importers asked it; only parity tests now
+store/misc.rs::capture_names | old: files/media.rs prune_captures keeps the newest tool pictures by file (api/maintenance.rs tidy_at_start and on save)
+store/misc.rs::capture_prune | old: files/media.rs prune_captures (api/maintenance.rs tidy_at_start and on save)
+store/misc.rs::diag_stamp | old: the old window's verse_editor diagnostics_cache.py; api/verse.rs load_verse_diagnostics_cache
+store/misc.rs::digest_index | old: search/verse_digests.rs indexes each digest file itself for search_verse_digest
+store/misc.rs::digest_indexed_mtime | old: search/verse_digests.rs
+store/misc.rs::digest_search | old: search/verse_digests.rs search_verse_digest
+store/plugin_data.rs::BLOCK_AFTER | host: plugin data sync between PCs runs in the plugin host (backend/uefn_plugins/scopes.py, spaces.py, plugin_host/panel_methods.py on backend/store/repos/plugin_data.py)
+store/plugin_data.rs::CURSOR_SET | host: plugin data sync (backend/uefn_plugins/scopes.py, spaces.py)
+store/plugin_data.rs::REFUSED_REASON | host: plugin data sync (backend/uefn_plugins/spaces.py)
+store/plugin_data.rs::REWIND_GRACE_S | host: plugin data sync (backend/uefn_plugins/spaces.py)
+store/plugin_data.rs::SYNC_STATES | host: plugin data sync (backend/uefn_plugins/scopes.py sync_put)
+store/plugin_data.rs::apply_remote | host: plugin data sync (backend/uefn_plugins/spaces.py on repos/plugin_data.py apply_remote)
+store/plugin_data.rs::attempt | host: plugin data sync (backend/uefn_plugins/spaces.py)
+store/plugin_data.rs::backoff | host: plugin data sync (backend/uefn_plugins/spaces.py)
+store/plugin_data.rs::clear_dirty | host: plugin data sync (backend/uefn_plugins/spaces.py)
+store/plugin_data.rs::delete_plugin | host: plugin removal in the plugin host (backend/uefn_plugins/scopes.py)
+store/plugin_data.rs::delete_scope | host: leaving a space (backend/uefn_plugins/scopes.py, spaces.py)
+store/plugin_data.rs::delete_scope_plugin | host: backend/uefn_plugins/spaces.py
+store/plugin_data.rs::dirty | host: plugin data sync (backend/uefn_plugins/spaces.py)
+store/plugin_data.rs::drop_held | host: backend/uefn_plugins/plugin_host/panel_methods.py:576
+store/plugin_data.rs::dumps_ascii | host: plugin data sync (backend/uefn_plugins/spaces.py)
+store/plugin_data.rs::has_rows | host: backend/uefn_plugins/scopes.py:383, 413, 589
+store/plugin_data.rs::link_get | host: backend/uefn_plugins/scopes.py
+store/plugin_data.rs::link_set | host: backend/uefn_plugins/scopes.py:593
+store/plugin_data.rs::links | host: backend/uefn_plugins/scopes.py
+store/plugin_data.rs::mark_dirty | host: plugin data sync (backend/uefn_plugins/spaces.py)
+store/plugin_data.rs::mark_pushed | host: plugin data sync (backend/uefn_plugins/spaces.py)
+store/plugin_data.rs::note | host: plugin data sync (backend/uefn_plugins/spaces.py)
+store/plugin_data.rs::note_attempt | host: plugin data sync (backend/uefn_plugins/spaces.py)
+store/plugin_data.rs::note_attempts | host: plugin data sync (backend/uefn_plugins/spaces.py)
+store/plugin_data.rs::pending_items | host: backend/uefn_plugins/spaces.py:714
+store/plugin_data.rs::plugin_ids | host: backend/uefn_plugins/scopes.py
+store/plugin_data.rs::put_file_row | host: plugin assets in the plugin host (backend/uefn_plugins/scopes.py)
+store/plugin_data.rs::reason | host: plugin data sync (backend/uefn_plugins/spaces.py)
+store/plugin_data.rs::remove_remote | host: plugin data sync (backend/uefn_plugins/spaces.py)
+store/plugin_data.rs::replace | host: plugin data sync (backend/uefn_plugins/spaces.py)
+store/plugin_data.rs::requeue_refused | host: plugin data sync (backend/uefn_plugins/spaces.py)
+store/plugin_data.rs::scope_ids | host: backend/uefn_plugins/scopes.py
+store/plugin_data.rs::scope_plugin_ids | host: backend/uefn_plugins/spaces.py
+store/plugin_data.rs::set_rev | host: plugin data sync (backend/uefn_plugins/spaces.py)
+store/plugin_data.rs::set_state | host: plugin data sync (backend/uefn_plugins/spaces.py)
+store/plugin_data.rs::settle_reset | host: backend/uefn_plugins/spaces.py:459
+store/plugin_data.rs::state_counts | host: backend/uefn_plugins/spaces.py:518
+store/plugin_data.rs::state_items | host: backend/uefn_plugins/spaces.py
+store/plugin_data.rs::strings | host: plugin data sync (backend/uefn_plugins/spaces.py)
+store/plugin_data.rs::sweep | host: plugin data sync (backend/uefn_plugins/spaces.py)
+store/plugin_data.rs::sync_field | host: backend/uefn_plugins/scopes.py sync_put
+store/plugin_data.rs::sync_put | host: backend/uefn_plugins/scopes.py:588, spaces.py:414
+store/plugin_data.rs::totals | host: backend/uefn_plugins/spaces.py
+store/plugin_data.rs::unchanged | host: plugin data sync (backend/uefn_plugins/spaces.py)
+store/plugin_data.rs::unsent_spaces | host: plugin data sync (backend/uefn_plugins/spaces.py)
+store/plugin_data.rs::written_since | host: plugin data sync (backend/uefn_plugins/spaces.py)
+store/plugin_kv.rs::claim_unclaimed | host: backend/uefn_plugins/scopes.py _claim_legacy:162
+store/plugin_kv.rs::delete_scope | host: leaving a space (backend/uefn_plugins/scopes.py, spaces.py)
+store/plugin_kv.rs::has_rows | test: the Python importers asked it; only parity tests now
+store/plugin_kv.rs::has_unclaimed | host: backend/uefn_plugins/scopes.py _claim_legacy:161
+store/projects.rs::has_rows | test: the Python importers asked it; only parity tests now
+store/projects.rs::kind_for | old: projects::kinds reads every project's kind at once
+store/projects.rs::replace_recent | old: the importer adds an older app's list below the newer ones with projects::add_older
+store/sealed_file.rs::read_sealed | test: reached only by sealed_files.rs read_bytes, which only tests use
+store/sealed_files.rs::open_chat_folder | lost: back in an account, a chat's pictures and files show broken until the background pass reaches them; files/serve.rs never opens a sealed file; old app: frontend/ui_web/conversation_attachments.py _open_if_sealed (:303) opened the chat's folder at the first read
+store/sealed_files.rs::open_file | test: arrange_chat_files opens files through sealed_file.rs open_to; only tests use this
+store/sealed_files.rs::read_bytes | test: only tests use it
+store/sealed_files.rs::seal_file | old: arrange_chat_files seals with sealed_file.rs seal_file directly (store/seal_pending.rs at sign-in and start)
+store/search.rs::LIKE | host: forget_records' filter (backend/search/indexer.py:484 forgets a removed plugin's records); drop_sources_like is test only
+store/search.rs::STATE | host: record_state's query; plugin search records are written by the plugin host (backend/search/records.py)
+store/search.rs::clear_plugin_gone | host: backend/search/records.py:81, indexer.py:493
+store/search.rs::delete_docs | host: backend/search/records.py:88
+store/search.rs::drop_scope_records | host: backend/uefn_plugins/scopes.py:791, spaces.py:467
+store/search.rs::drop_sources_like | test: only the Python store tests use it
+store/search.rs::find_doc | test: only the Python store tests use it
+store/search.rs::forget_records | host: a removed plugin's search records are forgotten by backend/search/indexer.py:484
+store/search.rs::get_state | old: search/indexer.rs reads every source's revision with search::states
+store/search.rs::gone_key | host: marks a removed plugin for backend/search/records.py (clear_plugin_gone, forget_records)
+store/search.rs::plain_left | old: store/seal_pending.rs seals plugin records with search::seal_existing and counts with account_rows::plaintext_left
+store/search.rs::record_state | host: backend/search/records.py:64
+store/search.rs::source_ids | old: search::keyword filters by source itself
+store/search.rs::starting | host: forget_records' pattern (backend/search/indexer.py:484); drop_sources_like is test only
+store/search.rs::tool_owners | old: search/indexer.rs indexes the tools source from search::states
+store/search.rs::upsert_one | host: backend/search/records.py:74, 82
+store/secrets.rs::has_rows | test: the Python importers asked it; only parity tests now
+store/secrets.rs::login_version | host: backend/agent/secrets.py:432 (keys cache of the AI gateways and CLI logins)
+store/secrets.rs::replace_all | old: the importer writes each key not saved since with secrets::set_blob (store/importers/phase1.rs import_secrets)
+store/settings.rs::has_rows | test: the Python importers asked it; only parity tests now
+store/usage.rs::count | test: only parity tests ask it
+store/workflows.rs::meta_put | test: only tests write it (backend/automations/test_workflow_owners.py and parity)
+store/writer.rs::commits | test: a counter only tests read
