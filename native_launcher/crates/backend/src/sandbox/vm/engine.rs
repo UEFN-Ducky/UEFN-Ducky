@@ -1676,17 +1676,22 @@ impl VmEngine {
         if !self.idle.due(now) || self.work.lock().map(|w| w.job.is_some()).unwrap_or(true) {
             return false;
         }
-        // A failed `ps` (machine already gone) is no reason to keep it up.
-        let adopted = ADOPTED.lock().unwrap_or_else(|p| p.into_inner()).clone().unwrap_or_default();
-        if let Ok(ps) = self.driver.containers() {
-            let held = held_by(&ps, born(), run_id(), &adopted);
-            if !held.is_empty() {
-                tracing::info!(target: "sandbox_vm", ?held, "idle stop: the VM stays up for these containers");
-                self.idle.touch(now);
-                return false;
-            }
+        let held = self.holding_now();
+        if !held.is_empty() {
+            tracing::info!(target: "sandbox_vm", ?held, "idle stop: the VM stays up for these containers");
+            self.idle.touch(now);
+            return false;
         }
         self.stop_if(|idle| idle.due(now))
+    }
+
+    /// The containers that keep the machine up, one `podman ps`: this run's (or adopted)
+    /// running containers that aren't boxes ([`held_by`]). Empty when `ps` fails: a machine
+    /// already gone is no reason to keep it up. The idle stop and the app's close share it,
+    /// so both keep the machine for the same containers.
+    fn holding_now(&self) -> Vec<(String, &'static str)> {
+        let adopted = ADOPTED.lock().unwrap_or_else(|p| p.into_inner()).clone().unwrap_or_default();
+        self.driver.containers().map(|ps| held_by(&ps, born(), run_id(), &adopted)).unwrap_or_default()
     }
 
     /// How long the idle watch waits before its next look ([`Idle::next_look`]).
@@ -1727,6 +1732,22 @@ impl VmEngine {
     /// Stop the machine if this Ducky used it (app shutdown). Holds don't keep it up.
     pub fn stop_now(&self) -> bool {
         self.stop_if(|idle| idle.used())
+    }
+
+    /// The app is closing: stop the machine by the idle stop's rule, minus its idle time. A
+    /// job in flight, another Ducky process ([`VmEngine::stop_if`]) or a working container of
+    /// this run ([`VmEngine::holding_now`]) keeps it on; holds don't, they end with this
+    /// process. Blocks for the `ps` and the stop: the caller runs it where nobody waits.
+    pub fn stop_at_close(&self) -> bool {
+        if !self.idle.used() || !self.driver.has_machine() || self.work.lock().map(|w| w.job.is_some()).unwrap_or(true) {
+            return false;
+        }
+        let held = self.holding_now();
+        if !held.is_empty() {
+            tracing::info!(target: "sandbox_vm", ?held, "app closing: the VM stays up for these containers");
+            return false;
+        }
+        self.stop_now()
     }
 
     /// Is there a machine of Ducky's to stop? False on Linux, where the engine is the PC's own
@@ -2859,6 +2880,40 @@ pub(crate) mod tests {
         assert!(running.load(Ordering::SeqCst), "a running bring-up is seen");
         assert!(!bring_up_running(&dir), "let go once it ended");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_close_stops_an_idle_machine_and_leaves_a_busy_one() {
+        // Never used by this run: nothing is stopped, nothing even asked.
+        let (e, fake) = engine(Duration::ZERO, Duration::from_secs(10));
+        no_inventory(&e);
+        assert!(!e.stop_at_close());
+        assert_eq!(fake.ps_asked.load(Ordering::SeqCst), 0);
+        // Used and idle: it stops at once, with no idle time to wait out.
+        assert_eq!(e.ensure_ready(), Ok(()));
+        assert!(e.stop_at_close());
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
+
+        let (e, fake) = engine(Duration::ZERO, Duration::from_secs(10));
+        no_inventory(&e);
+        assert_eq!(e.ensure_ready(), Ok(()));
+        // A container this run started keeps it on, and the idle stop keeps it for the same one.
+        *fake.ps.lock().unwrap() = format!(r#"[{{"Id":"c1","Names":["ducky-chat-1-run-1"],"State":"running","StartedAt":{},"Labels":{{"ducky.run":"{}"}}}}]"#, born() + 5, run_id());
+        assert!(!e.stop_at_close(), "a working container");
+        assert!(!e.stop_if_idle(Instant::now() + Duration::from_secs(3600)));
+        *fake.ps.lock().unwrap() = "[]".into();
+        // A second Ducky process on the machine.
+        fake.others.store(true, Ordering::SeqCst);
+        assert!(!e.stop_at_close(), "another Ducky uses it");
+        fake.others.store(false, Ordering::SeqCst);
+        // A job in flight.
+        e.work.lock().unwrap().job = Some(Job::Checking);
+        assert!(!e.stop_at_close(), "a job runs");
+        e.work.lock().unwrap().job = None;
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 0, "a busy machine is left on");
+        // Nothing left on it: the close stops it.
+        assert!(e.stop_at_close());
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
     }
 
     #[test]

@@ -230,9 +230,10 @@ fn snapshot_of(engine: &VmEngine) -> Value {
     json!({"state": state_name(&state), "containers": containers, "progress": engine.progress(), "engine_update": engine.engine_update()})
 }
 
-/// The app is closing: stop the machine if this run used it. Never creates the engine.
+/// The app is closing: stop the machine if this run used it and nothing still works on it
+/// ([`VmEngine::stop_at_close`]). Never creates the engine. Blocks for the stop.
 pub fn at_shutdown() -> bool {
-    engine::started().is_some_and(|engine| engine.stop_now())
+    engine::started().is_some_and(|engine| engine.stop_at_close())
 }
 
 #[cfg(test)]
@@ -362,5 +363,9 @@ mod tests {
             assert!(!at_shutdown());
             assert!(super::super::engine::started().is_none());
         }
+        // The close keeps the idle stop's rule (a working container, a job, another Ducky).
+        let source = include_str!("idle.rs");
+        let body = &source[source.find("pub fn at_shutdown(").unwrap()..source.find("#[cfg(test)]").unwrap()];
+        assert!(body.contains("engine.stop_at_close()"), "{body}");
     }
 }

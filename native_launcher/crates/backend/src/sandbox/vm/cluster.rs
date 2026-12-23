@@ -614,6 +614,11 @@ impl<H: Host> ClusterMachine<H> {
             return json!({"ok": false, "refused": true, "error": unavailable(&reason)});
         }
         self.mark(true);
+        // Every start comes here, on whatever runtime its caller made: the watch has its own.
+        // Tests' machines are their own, never the app's, so they start none.
+        if !cfg!(test) {
+            watch_idle();
+        }
         *self.tools.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(tools.clone());
         json!({
             "ok": true, "machine": name, "drives_hidden": true, "already": already,
@@ -635,6 +640,23 @@ impl<H: Host> ClusterMachine<H> {
     /// One idle check: stops the machine when [`Self::idle_expired`]. True when it stopped.
     pub async fn stop_if_idle(&self, now: Instant) -> bool {
         self.idle_expired(now) && self.stop().await.is_ok()
+    }
+
+    /// Ducky is closing: the idle stop's rule without its ten minutes. A cluster running or
+    /// starting keeps the machine on, and so does a setup or stop in flight (never waited
+    /// for: closing must not get slower). True when it stopped.
+    pub async fn stop_at_close(&self) -> bool {
+        let Ok(_held) = self.busy.try_lock() else { return false };
+        let free = {
+            let idle = self.idle.lock().unwrap_or_else(|poison| poison.into_inner());
+            idle.up && idle.clusters == 0
+        };
+        if !free || !self.registry().is_empty() {
+            return false;
+        }
+        let done = if self.host.has_own_machine() { self.host.stop().await } else { Ok(()) };
+        self.mark(false);
+        done.is_ok()
     }
 }
 
@@ -1603,23 +1625,38 @@ pub fn list() -> Vec<(String, OwnerKey, bool)> {
     MACHINE.clusters()
 }
 
-/// S7.9's entry: the cluster machine, set up on first use; starts the idle watch once.
-pub async fn ensure_k8s_machine() -> Value {
-    let answer = MACHINE.ensure().await;
-    if answer["ok"] == true && !WATCHING.swap(true, Ordering::SeqCst) {
-        tokio::spawn(async {
+/// How often the idle watch looks.
+pub const IDLE_LOOK: Duration = Duration::from_secs(60);
+
+/// Once per run, when the machine first comes up: look every [`IDLE_LOOK`] and stop it once
+/// it has sat [`IDLE_STOP`] with no cluster. A thread and runtime of its own: cluster starts
+/// run on short-lived runtimes (`vm::block_on`), and a task spawned there died with them.
+#[allow(clippy::disallowed_methods)] // the runtime is on its own thread
+fn watch_idle() {
+    if WATCHING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let started = std::thread::Builder::new().name("sandbox-k8s-idle".into()).spawn(|| {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+            WATCHING.store(false, Ordering::SeqCst);
+            return;
+        };
+        runtime.block_on(async {
             loop {
-                tokio::time::sleep(Duration::from_secs(60)).await;
+                tokio::time::sleep(IDLE_LOOK).await;
                 MACHINE.stop_if_idle(Instant::now()).await;
             }
         });
+    });
+    if started.is_err() {
+        WATCHING.store(false, Ordering::SeqCst);
     }
-    answer
 }
 
-/// Ducky's shutdown: stop the cluster machine if it is up.
-pub async fn shutdown() {
-    let _ = MACHINE.stop().await;
+/// Ducky's shutdown: stop the cluster machine when nothing runs on it
+/// ([`ClusterMachine::stop_at_close`]). A machine this run never brought up is left alone.
+pub async fn shutdown() -> bool {
+    MACHINE.stop_at_close().await
 }
 
 #[cfg(test)]
@@ -2643,5 +2680,44 @@ mod tests {
         assert!(!machine.is_up());
         machine.stop().await.unwrap();
         assert_eq!(fake.stops.load(Ordering::SeqCst), 1, "shutdown of a stopped machine does nothing");
+    }
+
+    #[tokio::test]
+    async fn a_close_stops_an_idle_cluster_machine_and_leaves_a_busy_one() {
+        let fake = Arc::new(Fake::default());
+        let machine = ClusterMachine::with_dir(fake.clone(), scratch());
+        assert!(!machine.stop_at_close().await, "never brought up: nothing to stop");
+        assert_eq!(machine.ensure().await["ok"], true);
+        machine.cluster_started();
+        assert!(!machine.stop_at_close().await, "a running cluster keeps it on");
+        machine.cluster_stopped();
+        {
+            let _setting_up = machine.busy.lock().await;
+            assert!(!machine.stop_at_close().await, "a setup in flight is left alone, never waited for");
+        }
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 0, "a busy machine is left on");
+        // No idle time at a close: right after its last cluster ended, it stops.
+        assert!(machine.stop_at_close().await);
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
+        assert!(!machine.is_up());
+    }
+
+    /// The idle stop only happens if something looks: the watch starts with the machine itself,
+    /// whichever caller brought it up. Before, only an entry nothing called started it, and
+    /// an idle machine never stopped.
+    #[test]
+    fn every_start_of_the_machine_starts_its_idle_watch() {
+        let source = include_str!("cluster.rs");
+        let code = &source[..source.find("\nmod tests {").unwrap()];
+        let ensure = &code[code.find("    pub async fn ensure(&self) -> Value {").unwrap()..];
+        let ensure = &ensure[..ensure.find("\n    }\n").unwrap()];
+        let (up, watch) = (ensure.find("self.mark(true);").unwrap(), ensure.find("watch_idle();").unwrap());
+        assert!(up < watch, "{ensure}");
+        let watch = &code[code.find("fn watch_idle() {").unwrap()..code.find("pub async fn shutdown()").unwrap()];
+        assert!(watch.contains("tokio::time::sleep(IDLE_LOOK).await;") && watch.contains("MACHINE.stop_if_idle(Instant::now()).await;"), "{watch}");
+        assert!(watch.contains("new_current_thread()"), "a runtime of its own, not the caller's short-lived one");
+        assert!(IDLE_LOOK < IDLE_STOP);
+        // And the app's close goes through the busy rule, not the plain stop.
+        assert!(code[code.find("pub async fn shutdown()").unwrap()..].contains("MACHINE.stop_at_close().await"));
     }
 }

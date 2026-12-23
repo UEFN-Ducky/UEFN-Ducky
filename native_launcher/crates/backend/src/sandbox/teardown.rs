@@ -111,12 +111,39 @@ async fn chat_with(api: Option<&Arc<Api>>, conv_id: &str, why: Why, sweep: Sweep
     answer
 }
 
-/// Ducky quitting: every chat's programs and forwards; how many programs there were.
+/// Ducky quitting: every chat's programs and forwards, then Ducky's VM and cluster machine
+/// are told to stop; how many programs there were.
 pub async fn shutdown() -> usize {
     debug_assert!(!steps(Why::Shutdown).worktrees);
     relay::close_all();
     super::stop_background_images(None).await;
-    programs::stop_everything().await
+    let ended = programs::stop_everything().await;
+    // After the image runs and programs ended, so they no longer count as work on the VM.
+    stop_machines(restarting_for_update());
+    ended
+}
+
+/// An update closes this version to start the next one, which uses the machines at once:
+/// they stay up for it. The installer's update says so in its progress on every OS; the
+/// background updater's switch keeps its phase to itself, so that restart is not seen here.
+fn restarting_for_update() -> bool {
+    crate::api::update::setup::snapshot()["stage"] == "restarting"
+}
+
+/// Send both machines' stops on blocking threads and go on: closing never waits for a stop
+/// (`serve` gives the whole shutdown 15 s). Each keeps its idle stop's rule: a working
+/// container, a cluster, a job in flight or another Ducky keeps it on. False, and nothing
+/// sent, when an update restarts Ducky.
+fn stop_machines(restarting: bool) -> bool {
+    if restarting {
+        return false;
+    }
+    drop(tokio::task::spawn_blocking(super::vm::idle::at_shutdown));
+    drop(tokio::task::spawn_blocking(|| {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return false };
+        runtime.block_on(super::vm::cluster::shutdown())
+    }));
+    true
 }
 
 /// Close every terminal whose folder is inside this chat's sandbox and wait (5 s at most) for
@@ -241,6 +268,28 @@ mod tests {
         assert!(chat[programs..].find("super::stop_all_background_images(conv_id).await").unwrap() < chat[programs..].find("if todo.relays").unwrap(), "a clear (programs step) stops them");
         assert!(body("pub async fn shutdown() -> usize {").contains("super::stop_background_images(None).await"), "quitting stops every chat's");
         assert!(!steps(Why::Cancel).programs, "a cancelled turn keeps them, like launched apps");
+    }
+
+    #[test]
+    fn quitting_sends_the_machines_stops_after_the_programs_and_never_waits() {
+        let source = include_str!("teardown.rs");
+        let body = |head: &str| {
+            let at = &source[source.find(head).unwrap()..];
+            at[..at.find("\n}\n").unwrap()].to_string()
+        };
+        let quit = body("pub async fn shutdown() -> usize {");
+        let (programs, machines) = (quit.find("programs::stop_everything().await").unwrap(), quit.find("stop_machines(restarting_for_update())").unwrap());
+        assert!(programs < machines, "{quit}");
+        let stop = body("fn stop_machines(");
+        assert!(stop.contains("spawn_blocking(super::vm::idle::at_shutdown)") && stop.contains("super::vm::cluster::shutdown()"), "{stop}");
+        assert!(!stop.contains(".await"), "the close never waits for a stop: {stop}");
+    }
+
+    #[tokio::test]
+    async fn an_update_restart_leaves_the_machines_alone() {
+        assert!(!stop_machines(true));
+        // A plain close sends them; here no machine is up, so nothing stops.
+        assert!(stop_machines(false));
     }
 
     #[test]
