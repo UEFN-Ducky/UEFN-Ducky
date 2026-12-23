@@ -85,18 +85,21 @@ if sys.platform == "win32":
 
 # Build kit — official, no-admin, pinned sources. Bump KIT_VERSION to force a rebuild.
 KIT_VERSION = "1"
-NUGET_PYTHON_VERSION = "3.13.16"
+# The app's exact Python: the CI workflows pin the same version (test_python_versions.py checks it),
+# so compiled plugins load into the interpreter they were built against.
+APP_PYTHON_VERSION = "3.13.17"
+NUGET_PYTHON_VERSION = APP_PYTHON_VERSION
 NUGET_PYTHON_URL = (
     "https://api.nuget.org/v3-flatcontainer/python/"
     f"{NUGET_PYTHON_VERSION}/python.{NUGET_PYTHON_VERSION}.nupkg"
 )
-NUGET_PYTHON_SHA256 = "95fad176338f1d6a799e45946488063f4aa61764e6cff2f132ddeffbf7a04c34"
+NUGET_PYTHON_SHA256 = "dce409744b088f94c6e37ba41f8100c384c27e029e843237364c602d30d475e5"
 if WIN_ARM64:
     NUGET_PYTHON_URL = (
         "https://api.nuget.org/v3-flatcontainer/pythonarm64/"
         f"{NUGET_PYTHON_VERSION}/pythonarm64.{NUGET_PYTHON_VERSION}.nupkg"
     )
-    NUGET_PYTHON_SHA256 = "bfd77aa5b0edff4a7936a3220e8b79e7c78f864ce13e8fa2c835d9946e11694a"
+    NUGET_PYTHON_SHA256 = "aaa8c60c0adffde214ebd13e19bd79289aedb6452b4883eb08a59592c008456b"
 NUITKA_SPEC = "nuitka==4.2.2"
 ZIGLANG_SPEC = "ziglang==0.16.0"
 ESBUILD_VERSION = "0.28.2"
@@ -110,11 +113,11 @@ if WIN_ARM64:
     ESBUILD_SHA256 = "b3cffeaa165134f7da679c8619266953afd5f41641a254615a57e757f67c7336"
 # Linux kit: python-build-standalone (Astral's relocatable CPython, headers included) and the
 # system C compiler (gcc / cc), per CPU.
-PBS_TAG = "20261110"
-PBS_PYTHON_VERSION = "3.13.18"
+PBS_TAG = "20261021"
+PBS_PYTHON_VERSION = APP_PYTHON_VERSION
 PBS_SHA256 = {
-    "x86_64": "50c774f6674740739f791c05a9177ed03e2fe02abebda9bca3512eb7309b37cc",
-    "aarch64": "d25a65036d5e149db902fa52ad65878d0c00e9301360ec197832f99063087e9e",
+    "x86_64": "cbda6f7767884fc456860b11fd184391a9320cae00a86c0f49a1c7ac6e236f7a",
+    "aarch64": "616ab0a31b2a3f28119582f4d1943e342f13bac2ec5a8dfe8572c3c0bcadb95a",
 }
 ESBUILD_LINUX = {  # npm package name, sha256
     "x86_64": ("linux-x64", "9573bb2233aab0f9ea7647d5cca9726113cc1768de61d66b17267f4db84488f6"),
@@ -122,8 +125,8 @@ ESBUILD_LINUX = {  # npm package name, sha256
 }
 LINUX_BASELINE_CPU_FLAGS = {"x86_64": "-march=x86-64 -mtune=generic", "aarch64": "-march=armv8-a"}
 PBS_SHA256_MACOS = {
-    "x86_64": "a46bcdeecd28ba253522b321dcb3806da1b0ff581479fc1d27e9613e3ac44764",
-    "aarch64": "1afd3983237c2a10277345f235be730e9cb49a123e0574ed252dbf3a841a24e4",
+    "x86_64": "b7d7c2dd63545cabe996191b6f20f0b652c7de123d9ca451dda7e5f1ebbcbbbc",
+    "aarch64": "9c985cbf327425873469896ce748c7134b6deca8edb81e93c589ad2fc5aff445",
 }
 ESBUILD_MACOS = {  # npm package name, sha256
     "x86_64": ("darwin-x64", "abb6a7a895aaf2cc0df36fecc3bf0042479ffec51a643a056d54e9109f27db55"),

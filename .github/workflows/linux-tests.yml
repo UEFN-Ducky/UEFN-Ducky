@@ -92,7 +92,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.13"
+          python-version: "3.13.17"
           cache: pip
           cache-dependency-path: |
             requirements.txt
@@ -235,7 +235,7 @@ jobs:
           ref: ${{ inputs.commit }}
           persist-credentials: false
       - uses: actions/setup-python@v5
-        with: { python-version: "3.13" }
+        with: { python-version: "3.13.17" }
       - run: python -m pip install pyyaml
       - name: Validate and plan
         id: plan
@@ -512,7 +512,7 @@ jobs:
 
       # The Result and Verdict steps' Python, the same on the x86_64 and aarch64 images.
       - uses: actions/setup-python@v5
-        with: { python-version: "3.13" }
+        with: { python-version: "3.13.17" }
 
       # Before anything is built: does this runner have what the case needs? A missing piece is
       # written down as the limitation and no test starts (an unsupported case is never a pass).

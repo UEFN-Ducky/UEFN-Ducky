@@ -145,7 +145,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.13"
+          python-version: "3.13.17"
           cache: pip
           cache-dependency-path: |
             requirements.txt
@@ -209,7 +209,7 @@ jobs:
       # tests/startup.rs starts the real plugin host: it needs the app's Python packages.
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.13"
+          python-version: "3.13.17"
           cache: pip
           cache-dependency-path: |
             requirements.txt
@@ -241,7 +241,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.13"
+          python-version: "3.13.17"
           cache: pip
           cache-dependency-path: |
             requirements.txt
@@ -472,7 +472,7 @@ jobs:
           git show "$COMMIT:native_launcher/crates/backend/tests/walls_live.rs" > "$RUNNER_TEMP/walls_live.rs"
           echo "WALLS_LIVE_RS=$RUNNER_TEMP/walls_live.rs" >> "$GITHUB_ENV"
       - uses: actions/setup-python@v5
-        with: { python-version: "3.13" }
+        with: { python-version: "3.13.17" }
       - run: python -m pip install pyyaml
       - name: Validate the Windows workflow definitions
         shell: python
