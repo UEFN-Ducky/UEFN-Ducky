@@ -10,8 +10,9 @@ useDefault = true
 # uefn-plugin-account tests pin GOLDEN_KEYS, a SHA-256 of keys derived from a test secret.
 # uefn-plugin-anthropic's _CLAUDE_OAUTH_CLIENT is Claude's public OAuth client id, not a secret.
 # uefn-plugin-browser vendors Google's prebuilt chrome-devtools-mcp, which embeds Google's public API keys.
+# browser_shield/rules.json is build/browser_shield/make_rules.py's list of ad servers: random-looking host names.
 [allowlist]
-description = "Model ids, fake/test keys, SHA-256 pins, a public OAuth client id, Google's vendored bundle"
+description = "Model ids, fake/test keys, SHA-256 pins, a public OAuth client id, Google's vendored bundle, ad servers' names"
 regexTarget = "line"
 regexes = [
   '''test_key_model\s*=''',
@@ -37,4 +38,5 @@ regexes = [
 ]
 paths = [
   '''vendor/chrome-devtools-mcp/build/''',
+  '''native_launcher/app/src/browser_shield/rules\.json$''',
 ]
