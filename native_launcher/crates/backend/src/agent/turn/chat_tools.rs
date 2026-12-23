@@ -515,6 +515,20 @@ pub(super) async fn compact_before_turn(api: &Api, conv_id: &str) -> Option<(Str
     epoch(api, doc, &meter.settings, window, use_llm).await
 }
 
+/// The chat's older turns folded at once, after the model said the chat is over its window:
+/// the threshold no longer matters, the window was the proof. Answers the summary the retry
+/// sends; None when nothing more could fold (too few messages), so a retry would fail the same.
+pub(super) async fn shorten_after_too_long(api: &Api, conv_id: &str) -> Option<(String, i64)> {
+    let meter = Meter::load(api).await.ok()?;
+    let doc = load(api, conv_id).await.ok()?;
+    let (_, before) = memory_of(&doc);
+    let window = meter.chat_window(&doc);
+    let use_llm = meter.settings.get("memory_auto_compress").is_none_or(truthy);
+    compress_doc(api, doc, &meter.settings, window, use_llm).await.ok()?;
+    let (summary, through) = memory_of(&load(api, conv_id).await.ok()?);
+    (through > before && !summary.trim().is_empty()).then_some((summary, through))
+}
+
 /// [`compact_before_turn`] on a loaded chat.
 async fn epoch(api: &Api, doc: Map<String, Value>, settings: &Map<String, Value>, window: Option<i64>, use_llm: bool) -> Option<(String, i64)> {
     let keep = keep_last_messages(field(settings, "memory_keep_last_messages"));
@@ -836,6 +850,27 @@ mod tests {
         assert_eq!(sent.len(), 1 + 45 - through as usize);
         assert!(pystr(&sent[0]["content"]).contains(&summary));
         assert_eq!(sent[1], rows[through as usize]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_chat_over_the_window_folds_below_the_threshold_and_only_once() {
+        let dir = std::env::temp_dir().join(format!("ducky-too-long-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), std::collections::HashMap::new());
+        // Mechanical folding only: a test never calls a summary model.
+        let fields = Map::from_iter([("memory_auto_compress".to_string(), json!(false))]);
+        api.repos.settings().await.unwrap().save_fields(fields, Map::new(), None).await.unwrap();
+        let rows: Vec<Value> = (0..30).map(|n| json!({"role": if n % 2 == 0 { "user" } else { "assistant" }, "content": format!("m{n}")})).collect();
+        for (id, count) in [("conv-few", 3), ("conv-many", 30)] {
+            let doc = json!({"id": id, "title": "t", "updated": 1.0}).as_object().cloned().unwrap();
+            save_doc(&api, doc, Some(rows[..count].to_vec()), false).await.unwrap();
+        }
+        assert!(!should_compress(&rows, 20, 0, "", &Map::new(), None), "under the usual threshold");
+        let (summary, through) = shorten_after_too_long(&api, "conv-many").await.expect("folded");
+        assert!(through > 0 && summary.starts_with("Original goal: m0"), "{through} {summary}");
+        assert_eq!(shorten_after_too_long(&api, "conv-many").await, None, "nothing new to fold the second time");
+        assert_eq!(shorten_after_too_long(&api, "conv-few").await, None, "too few messages to fold");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

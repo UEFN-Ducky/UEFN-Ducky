@@ -199,6 +199,11 @@ pub async fn run_chat_turn_with(
     ran
 }
 
+/// Said when a chat over its model's window was shortened and sent again.
+pub const CHAT_SHORTENED: &str = "This chat was too long, so I shortened it.";
+/// A chat still over the window after one shortening: only a fresh chat goes on from here.
+pub const CHAT_STILL_TOO_LONG: &str = "This chat is still too long for this model, even shortened. Start a fresh chat to go on.";
+
 /// `PHONE_PUSH_MIN_SECONDS`: a reply quicker than this was most likely watched: no alert.
 const ALERT_AFTER_S: f64 = 20.0;
 
@@ -410,7 +415,8 @@ async fn turn_body(
         Some(memory) => memory,
         None => (text_of(&conv["context_summary"]), conv["context_summary_through"].as_i64().unwrap_or(0)),
     };
-    let history = super::meter::compacted(&history, &summary, through, conv_id);
+    let full = history;
+    let history = super::meter::compacted(&full, &summary, through, conv_id);
     let history = with_model_attachments(conv_id, history, &fields).await;
 
     let system = system_prompt(api, &conv, conv_id, mode, &fields, tools, tool_defs).await;
@@ -418,7 +424,7 @@ async fn turn_body(
     let allowed = crate::tools::groups::honour_tool_groups(&conv, tool_defs);
     let tools_off = super::context::mcp_tools_omitted(&super::context::context_omit_set(&conv["context_omit"]));
     let tool_list = if tools_off { Vec::new() } else { select_tools(&allowed, mode == "plan") };
-    let input = TurnInput { user_text, user_content, user_attachments: stored, history, system, tools: tool_list, resume: extras.resume, ..TurnInput::default() };
+    let mut input = TurnInput { user_text, user_content, user_attachments: stored, history, system, tools: tool_list, resume: extras.resume, ..TurnInput::default() };
 
     // The guards' inputs: the chat's role, and the checks this run passes (`gates::after`).
     let toolsets: Option<Vec<String>> = conv["builtin_toolsets"].as_array().map(|ids| ids.iter().map(pystr).collect());
@@ -431,119 +437,139 @@ async fn turn_body(
     // The steps completed before this turn, read before it starts: read at its first tick's
     // tool_start instead, a tool that finishes first counted its own tick as done before.
     let done_before = tick_claim::completed_steps(api, conv_id, "").await;
-    let (out, mut events) = mpsc::channel(64);
-    let turn = run::run_turn(&cfg, input, model, tools, cancel, out);
     let started = Instant::now();
-    let save = async {
-        let mut watch = TurnGuards::default();
-        // The plan ticks this turn made.
-        let mut ticked: Vec<String> = Vec::new();
-        let mut first_token_s: Option<f64> = None;
-        let mut live = InFlight::default();
-        while let Some(event) = events.recv().await {
-            if first_token_s.is_none() && matches!(event.kind.as_str(), "text_delta" | "thinking") {
-                first_token_s = Some(started.elapsed().as_secs_f64());
-            }
-            // Pushes this event adds before its own: the guards' warnings, a call's usage.
-            let mut said: Vec<Value> = Vec::new();
-            let row = match event.kind.as_str() {
-                "done" => {
-                    *stop = ("done".into(), String::new());
-                    match &event.assistant_message {
-                        Some(msg) => {
-                            // ponytail: the compile counts as available, so a lone offline Verse scan is no proof.
-                            let has_evidence = evidence::has_evidence(&app, &scope, evidence::verse_build_available()).await;
-                            let undone = match guards::fake_write_warning(msg, &watch.writes) {
-                                Some(_) => {
-                                    let mine: Vec<String> = ticked.iter().filter(|s| !done_before.contains(*s)).cloned().collect();
-                                    let written: Vec<String> = watch.writes.written.iter().cloned().collect();
-                                    tick_claim::undo_unearned_ticks(api, conv_id, run_id, &mine, &guards::reply_text(msg), &written, "").await
-                                }
-                                None => None,
-                            };
-                            let (msg, warnings) = watch.finish(msg, delegator, has_evidence, |_| undone);
-                            said.extend(warnings.into_iter().map(|w| json!({"type": "delegation_warning", "text": w, "conv_id": conv_id})));
-                            Some(msg)
+    // A chat over the model's window is shortened and sent once more; never twice.
+    let mut shortened = false;
+    loop {
+        let mut retry_with: Option<(String, i64)> = None;
+        let (out, mut events) = mpsc::channel(64);
+        let turn = Box::pin(run::run_turn(&cfg, input.clone(), model, tools, cancel.clone(), out));
+        let save = async {
+            let mut watch = TurnGuards::default();
+            // The plan ticks this turn made.
+            let mut ticked: Vec<String> = Vec::new();
+            let mut first_token_s: Option<f64> = None;
+            let mut live = InFlight::default();
+            while let Some(event) = events.recv().await {
+                if first_token_s.is_none() && matches!(event.kind.as_str(), "text_delta" | "thinking") {
+                    first_token_s = Some(started.elapsed().as_secs_f64());
+                }
+                // Pushes this event adds before its own: the guards' warnings, a call's usage.
+                let mut said: Vec<Value> = Vec::new();
+                let row = match event.kind.as_str() {
+                    "done" => {
+                        *stop = ("done".into(), String::new());
+                        match &event.assistant_message {
+                            Some(msg) => {
+                                // ponytail: the compile counts as available, so a lone offline Verse scan is no proof.
+                                let has_evidence = evidence::has_evidence(&app, &scope, evidence::verse_build_available()).await;
+                                let undone = match guards::fake_write_warning(msg, &watch.writes) {
+                                    Some(_) => {
+                                        let mine: Vec<String> = ticked.iter().filter(|s| !done_before.contains(*s)).cloned().collect();
+                                        let written: Vec<String> = watch.writes.written.iter().cloned().collect();
+                                        tick_claim::undo_unearned_ticks(api, conv_id, run_id, &mine, &guards::reply_text(msg), &written, "").await
+                                    }
+                                    None => None,
+                                };
+                                let (msg, warnings) = watch.finish(msg, delegator, has_evidence, |_| undone);
+                                said.extend(warnings.into_iter().map(|w| json!({"type": "delegation_warning", "text": w, "conv_id": conv_id})));
+                                Some(msg)
+                            }
+                            None => None,
                         }
-                        None => None,
                     }
-                }
-                "error" if event.text == "Cancelled" => {
-                    *stop = ("cancelled".into(), String::new());
-                    event.partial_message.clone()
-                }
-                "error" => {
-                    let error = if event.text.is_empty() { "LLM error" } else { &event.text };
-                    *stop = ("error".into(), error.to_string());
-                    let partial = event.partial_message.as_ref().unwrap_or(&Value::Null);
-                    let chars = |key: &str| partial[key].as_str().map_or(0, |t| t.chars().count());
-                    let crash = crate::app_services::agent_crash_log::Crash {
-                        conv_id, provider: &cfg.provider, model: &cfg.model, error, thinking_chars: chars("thinking"), answer_chars: chars("content"),
-                        elapsed_s: started.elapsed().as_secs_f64(), first_token_s,
-                    };
-                    crate::app_services::agent_crash_log::record_crash(api, crash).await;
-                    let auto = schedule_resume(api, conv_id, error, watch.tools_run, mode);
-                    if crate::agent::providers::wrapper::is_plan_limit(error) {
-                        continue_on_claude_code(api, conv_id, mode);
+                    "error" if event.text == "Cancelled" => {
+                        *stop = ("cancelled".into(), String::new());
+                        event.partial_message.clone()
                     }
-                    Some(crash_row(event.partial_message.as_ref(), error, watch.tools_run, &watch.writes.written, auto))
-                }
-                "usage_step" => {
-                    let n = |k: &str| event.usage.get(k).and_then(Value::as_i64).unwrap_or(0);
-                    let call = usage::Call {
-                        input_tokens: n("input_tokens"), output_tokens: n("output_tokens"), step: event.step,
-                        cache_read_tokens: n("cache_read_tokens"), cache_write_tokens: n("cache_write_tokens"),
-                        provider: cfg.provider.clone(), model: cfg.model.clone(), cost_usd: None,
-                    };
-                    if let Some(report) = record_usage(api, conv_id, &call).await {
-                        said.push(usage::usage_event(conv_id, &report, call.input_tokens, call.output_tokens, event.step, &Value::Object(event.usage.clone())));
+                    "error" => {
+                        let reply = if event.text.is_empty() { "LLM error" } else { &event.text };
+                        // After a tool ran the chat has new work in it: shortening could lose it.
+                        let too_long = crate::api::usage_events::turn_reason(reply) == "context_full" && watch.tools_run == 0;
+                        if too_long && !shortened {
+                            if let Some(memory) = super::chat_tools::shorten_after_too_long(api, conv_id).await {
+                                retry_with = Some(memory);
+                                let push = json!({"type": "status", "text": CHAT_SHORTENED, "conv_id": conv_id});
+                                RUNS.note_activity(conv_id, run_id, &push);
+                                sink(&AgentEvent { kind: "status".into(), text: CHAT_SHORTENED.into(), ..AgentEvent::default() }, Some(&push));
+                                continue;
+                            }
+                        }
+                        let error = if too_long { CHAT_STILL_TOO_LONG } else { reply };
+                        *stop = ("error".into(), error.to_string());
+                        let partial = event.partial_message.as_ref().unwrap_or(&Value::Null);
+                        let chars = |key: &str| partial[key].as_str().map_or(0, |t| t.chars().count());
+                        let crash = crate::app_services::agent_crash_log::Crash {
+                            conv_id, provider: &cfg.provider, model: &cfg.model, error, thinking_chars: chars("thinking"), answer_chars: chars("content"),
+                            elapsed_s: started.elapsed().as_secs_f64(), first_token_s,
+                        };
+                        crate::app_services::agent_crash_log::record_crash(api, crash).await;
+                        let auto = schedule_resume(api, conv_id, error, watch.tools_run, mode);
+                        if crate::agent::providers::wrapper::is_plan_limit(error) {
+                            continue_on_claude_code(api, conv_id, mode);
+                        }
+                        Some(crash_row(event.partial_message.as_ref(), error, watch.tools_run, &watch.writes.written, auto))
                     }
-                    None
+                    "usage_step" => {
+                        let n = |k: &str| event.usage.get(k).and_then(Value::as_i64).unwrap_or(0);
+                        let call = usage::Call {
+                            input_tokens: n("input_tokens"), output_tokens: n("output_tokens"), step: event.step,
+                            cache_read_tokens: n("cache_read_tokens"), cache_write_tokens: n("cache_write_tokens"),
+                            provider: cfg.provider.clone(), model: cfg.model.clone(), cost_usd: None,
+                        };
+                        if let Some(report) = record_usage(api, conv_id, &call).await {
+                            said.push(usage::usage_event(conv_id, &report, call.input_tokens, call.output_tokens, event.step, &Value::Object(event.usage.clone())));
+                        }
+                        None
+                    }
+                    _ => None,
+                };
+                if let Some(Value::Object(mut row)) = row {
+                    row.insert("run_id".into(), json!(run_id));
+                    // A row that did not save still shows: the panel keeps the turn's pushes.
+                    let _ = chats.upsert_run_message(who.clone(), conv_id.to_string(), run_id.to_string(), Value::Object(row), now(), None).await;
                 }
-                _ => None,
-            };
-            if let Some(Value::Object(mut row)) = row {
-                row.insert("run_id".into(), json!(run_id));
-                // A row that did not save still shows: the panel keeps the turn's pushes.
-                let _ = chats.upsert_run_message(who.clone(), conv_id.to_string(), run_id.to_string(), Value::Object(row), now(), None).await;
+                for push in &said {
+                    RUNS.note_activity(conv_id, run_id, push);
+                    sink(&AgentEvent { kind: text_of(&push["type"]), text: text_of(&push["text"]), ..AgentEvent::default() }, Some(push));
+                }
+                let file_edit = match (&event.kind[..], &event.tool) {
+                    ("tool_start", Some(rec)) => {
+                        watch.tool_start(rec);
+                        None
+                    }
+                    ("tool_end", Some(rec)) => {
+                        watch.tool_end(rec);
+                        // The turn's `chat.turn` counts every call, and its failures besides.
+                        crate::api::usage_events::turn_tool(run_id, false);
+                        if rec.status != "success" {
+                            crate::api::usage_events::turn_tool(run_id, true);
+                        }
+                        ticked.extend(tick_claim::ticked_steps(&rec.name, &rec.arguments, &rec.status, &rec.result));
+                        // The reply so far is saved after each call, so a crash keeps the turn's calls.
+                        let mut row = live.after_tool(rec);
+                        row["run_id"] = json!(run_id);
+                        let _ = chats.upsert_run_message(who.clone(), conv_id.to_string(), run_id.to_string(), row, now(), None).await;
+                        tools.file_edit(&rec.name, &rec.arguments, &rec.result)
+                    }
+                    ("text_delta", _) => {
+                        live.text(&event.text);
+                        None
+                    }
+                    _ => None,
+                };
+                let push = to_push(conv_id, run_id, &event, file_edit);
+                if let Some(push) = &push {
+                    RUNS.note_activity(conv_id, run_id, push);
+                }
+                sink(&event, push.as_ref());
             }
-            for push in &said {
-                RUNS.note_activity(conv_id, run_id, push);
-                sink(&AgentEvent { kind: text_of(&push["type"]), text: text_of(&push["text"]), ..AgentEvent::default() }, Some(push));
-            }
-            let file_edit = match (&event.kind[..], &event.tool) {
-                ("tool_start", Some(rec)) => {
-                    watch.tool_start(rec);
-                    None
-                }
-                ("tool_end", Some(rec)) => {
-                    watch.tool_end(rec);
-                    // The turn's `chat.turn` counts every call, and its failures besides.
-                    crate::api::usage_events::turn_tool(run_id, false);
-                    if rec.status != "success" {
-                        crate::api::usage_events::turn_tool(run_id, true);
-                    }
-                    ticked.extend(tick_claim::ticked_steps(&rec.name, &rec.arguments, &rec.status, &rec.result));
-                    // The reply so far is saved after each call, so a crash keeps the turn's calls.
-                    let mut row = live.after_tool(rec);
-                    row["run_id"] = json!(run_id);
-                    let _ = chats.upsert_run_message(who.clone(), conv_id.to_string(), run_id.to_string(), row, now(), None).await;
-                    tools.file_edit(&rec.name, &rec.arguments, &rec.result)
-                }
-                ("text_delta", _) => {
-                    live.text(&event.text);
-                    None
-                }
-                _ => None,
-            };
-            let push = to_push(conv_id, run_id, &event, file_edit);
-            if let Some(push) = &push {
-                RUNS.note_activity(conv_id, run_id, push);
-            }
-            sink(&event, push.as_ref());
-        }
-    };
-    tokio::join!(turn, save);
+        };
+        tokio::join!(turn, save);
+        let Some((summary, through)) = retry_with else { break };
+        shortened = true;
+        input.history = with_model_attachments(conv_id, super::meter::compacted(&full, &summary, through, conv_id), &fields).await;
+    }
     evidence::reset(&scope);
     Ok(())
 }
@@ -1045,6 +1071,66 @@ mod tests {
         assert!(last(conv(&api, "c-resume").await).ends_with("after 1 tool call; no files written. Resuming in 60 s."));
         pushes_of(&api, "c-resume", steps(), &tools, false).await;
         assert!(last(conv(&api, "c-resume").await).ends_with("Press Resume to continue."), "once per chat per 10 min");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Chat `id` with 30 messages, below the usual shortening threshold; shortening is
+    /// mechanical, so no test calls a summary model.
+    async fn long_chat(id: &str) -> (Arc<Api>, std::path::PathBuf) {
+        let (api, dir) = chat_api(id).await;
+        let fields = Map::from_iter([("memory_auto_compress".to_string(), json!(false))]);
+        api.repos.settings().await.unwrap().save_fields(fields, Map::new(), None).await.unwrap();
+        let rows: Vec<Value> = (0..30).map(|n| json!({"role": if n % 2 == 0 { "user" } else { "assistant" }, "content": format!("m{n}")})).collect();
+        let doc = json!({"id": id, "title": "t", "provider": "fake", "model": "m", "updated": 1.0});
+        super::super::chat_tools::save_doc(&api, doc.as_object().cloned().unwrap(), Some(rows), false).await.unwrap();
+        (api, dir)
+    }
+
+    fn too_long_step() -> Value {
+        json!([{"kind": "error", "error": "prompt is too long: 210000 tokens > 200000 maximum"}])
+    }
+
+    #[tokio::test]
+    async fn a_chat_too_long_for_its_model_is_shortened_once_and_answers() {
+        let (api, dir) = long_chat("c-long").await;
+        let steps = json!([too_long_step(), [{"kind": "text_delta", "text": "hi"}, {"kind": "done"}]]);
+        let pushes = pushes_of(&api, "c-long", steps, &NoTools, false).await;
+        assert_eq!(of_type(&pushes, "status").iter().filter(|p| p["text"] == CHAT_SHORTENED).count(), 1, "{pushes:?}");
+        assert!(of_type(&pushes, "error").is_empty(), "the first failure is not shown: {pushes:?}");
+        assert_eq!(pushes.last().unwrap()["reason"], "done");
+        let doc = conv(&api, "c-long").await;
+        assert!(doc["context_summary_through"].as_i64().unwrap_or(0) > 0, "{doc}");
+        let rows = doc["messages"].as_array().unwrap();
+        assert_eq!(rows.last().unwrap()["content"], "hi");
+        assert!(!rows.iter().any(|m| m["incomplete"] == true), "no crash row is left behind");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_chat_still_too_long_after_shortening_says_so_once() {
+        let (api, dir) = long_chat("c-longer").await;
+        let steps = json!([too_long_step(), too_long_step()]);
+        let pushes = pushes_of(&api, "c-longer", steps, &NoTools, false).await;
+        assert_eq!(of_type(&pushes, "status").iter().filter(|p| p["text"] == CHAT_SHORTENED).count(), 1, "one retry only: {pushes:?}");
+        let last = pushes.last().unwrap();
+        assert_eq!((last["reason"].clone(), last["detail"].clone()), (json!("error"), json!(CHAT_STILL_TOO_LONG)));
+        // A chat too short to shorten says the same at once, with no retry.
+        let doc = json!({"id": "c-short", "title": "t", "provider": "fake", "model": "m", "updated": 1.0});
+        super::super::chat_tools::save_doc(&api, doc.as_object().cloned().unwrap(), Some(Vec::new()), false).await.unwrap();
+        let pushes = pushes_of(&api, "c-short", json!([too_long_step(), [{"kind": "done", "text": "never"}]]), &NoTools, false).await;
+        assert!(of_type(&pushes, "status").iter().all(|p| p["text"] != CHAT_SHORTENED), "{pushes:?}");
+        assert_eq!(pushes.last().unwrap()["detail"], CHAT_STILL_TOO_LONG);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_too_long_error_after_a_tool_ran_is_not_retried() {
+        let (api, dir) = long_chat("c-long-tool").await;
+        let tools = super::super::ScriptedTools::default();
+        let steps = json!([tool_step("ping"), too_long_step(), [{"kind": "done", "text": "never"}]]);
+        let pushes = pushes_of(&api, "c-long-tool", steps, &tools, false).await;
+        assert!(of_type(&pushes, "status").iter().all(|p| p["text"] != CHAT_SHORTENED), "{pushes:?}");
+        assert_eq!(pushes.last().unwrap()["reason"], "error");
         let _ = std::fs::remove_dir_all(dir);
     }
 
