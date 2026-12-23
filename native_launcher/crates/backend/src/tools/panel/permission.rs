@@ -483,6 +483,67 @@ pub fn approve_outside_folder(rows: &dyn Rows, conv: &str, folder: &str, path: &
     }
 }
 
+/// "Allow once" lends the folder this long: the read and the write the agent asked for.
+pub const ASKED_LEND_S: f64 = 120.0;
+const IS_DIGEST: &str = "That is a UEFN Verse digest (Epic's API listing). Read it with search_verse_digest(query) or get_verse_api(name); \
+                         list_verse_digests lists every digest. File tools never open AppData.";
+const NEVER_LENT: &str = "Ducky never opens system, app-data, hidden or whole-user folders. Ask the person to put the file in one of their \
+                          projects or a normal folder, such as one in Documents.";
+const NO_CHAT: &str = "Tell the person their folder is outside their Ducky projects.";
+
+/// `_nearest_folder`: `path` when it is a folder, else its closest existing parent: a new
+/// file in a new subfolder asks for the folder that is already there.
+#[allow(clippy::disallowed_methods)] // blocking, as every card is
+fn nearest_folder(path: &str) -> String {
+    let mut at = Path::new(path);
+    while !at.is_dir() {
+        match at.parent() {
+            Some(parent) if parent != at && !parent.as_os_str().is_empty() => at = parent,
+            _ => break,
+        }
+    }
+    at.to_string_lossy().into_owned()
+}
+
+/// `_is_verse_digest`: a file in a `Digests` folder, or named `*.digest.verse`.
+fn is_verse_digest(path: &str) -> bool {
+    let parts: Vec<String> = Path::new(path).components().map(|part| part.as_os_str().to_string_lossy().to_lowercase()).collect();
+    parts.iter().any(|part| part == "digests") || parts.last().is_some_and(|name| name.ends_with(".digest.verse"))
+}
+
+/// `run_folders.ask_to_lend`: an agent's file tool named `path`, outside the person's Ducky
+/// projects: ask the person whether its chat may use that folder. '' when it may now (the
+/// folder is lent in `data_dir` for [`ASKED_LEND_S`]), else why not, for the agent. Blocking:
+/// it waits for the card.
+pub fn ask_to_lend(rows: &dyn Rows, data_dir: &Path, conv: &str, path: &str, agent_label: &str, ask: Ask) -> String {
+    use crate::agent_host::run_folders;
+    if is_verse_digest(path) {
+        // Oct 30 2026: an agent retried workspace_read_file on Fortnite.digest.verse in UEFN's
+        // AppData four times; the digest tools read exactly those files.
+        return IS_DIGEST.into();
+    }
+    let conv = conv.trim();
+    if conv.is_empty() {
+        return NO_CHAT.into();
+    }
+    let folder = run_folders::usable_folder(&json!(nearest_folder(path)));
+    lend_folder(rows, data_dir, conv, &folder, path, agent_label, ask)
+}
+
+/// The card for `folder` ('' = one Ducky never lends), and the loan when the person allows it.
+fn lend_folder(rows: &dyn Rows, data_dir: &Path, conv: &str, folder: &str, path: &str, agent_label: &str, ask: Ask) -> String {
+    if folder.is_empty() {
+        return NEVER_LENT.into();
+    }
+    let refusal = approve_outside_folder(rows, conv, folder, path, agent_label, ask);
+    if refusal.is_empty() {
+        if let Err(failed) = crate::agent_host::run_folders::grant(data_dir, conv, &[folder.to_string()], ASKED_LEND_S) {
+            return format!("The person allowed {folder}, but Ducky could not note it ({failed}). Try once more.");
+        }
+    }
+    refusal
+}
+
 /// This chat runs sandbox commands without a card.
 pub fn allows_sandbox(rows: &dyn Rows, conv: &str) -> bool {
     let conv = conv.trim();
@@ -983,6 +1044,59 @@ mod tests {
         assert_eq!(approve_outside_folder(&rows, "c1", "E:\\x", "E:\\x", "Codex", &no.ask()), "The person said no to E:\\x and said: not that one. Don't retry it; ask them what to do instead.");
         let down = |_: Value, _: &str| json!({"error": "panel not running"});
         assert_eq!(approve_outside_folder(&rows, "c1", "E:\\x", "E:\\x", "Codex", &down), "Couldn't ask the person about E:\\x (panel not running). Tell them it is outside their Ducky projects.");
+    }
+
+    const LENT: &str = "D:\\Work\\Repo";
+    const LENT_FILE: &str = "D:\\Work\\Repo\\sub\\a.py";
+
+    #[test]
+    fn a_file_outside_the_projects_asks_once_and_lends_its_folder() {
+        use crate::agent_host::run_folders::granted;
+        let data = std::env::temp_dir().join(format!("ducky-lend-{}", crate::api::uuid4()));
+        let lend = |rows: &Mem, card: &Card, conv: &str| lend_folder(rows, &data, conv, LENT, LENT_FILE, "the agent", &card.ask());
+        // "Allow once": one card, and the folder is lent to this chat only.
+        let (rows, card) = (Mem::default(), Card::picks(&["once"], ""));
+        assert_eq!(lend(&rows, &card, "lend-once"), "");
+        assert_eq!((card.count(), granted(&data, "lend-once", &[])), (1, vec![LENT.to_string()]));
+        assert!(granted(&data, "lend-other", &[]).is_empty() && approved_folders(&rows, "lend-once").is_empty());
+        assert_eq!(card.asked.borrow()[0]["prompt"], "Allow the agent to use files in this folder? It is outside your Ducky projects.");
+        // "Allow everything": lent with no card at all.
+        let (rows, card) = (Mem::default(), Card::picks(&["deny"], ""));
+        set_allow_everything(&rows, "lend-all", true);
+        assert_eq!(lend(&rows, &card, "lend-all"), "");
+        assert_eq!((card.count(), granted(&data, "lend-all", &[])), (0, vec![LENT.to_string()]));
+        // "Always allow this folder": no card the next time, for any ducky.
+        let (rows, card) = (Mem::default(), Card::picks(&["always"], ""));
+        assert_eq!((lend(&rows, &card, "lend-a"), lend(&rows, &card, "lend-b")), (String::new(), String::new()));
+        assert_eq!((card.count(), approved_folders(&rows, "lend-b")), (1, vec![LENT.to_string()]));
+        // No: the person's words go to the agent, and nothing is lent.
+        let (rows, card) = (Mem::default(), Card::picks(&["deny"], "use the copy in Documents"));
+        assert_eq!(lend(&rows, &card, "lend-no"), format!("The person said no to {LENT} and said: use the copy in Documents. Don't retry it; ask them what to do instead."));
+        assert!(granted(&data, "lend-no", &[]).is_empty());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_system_folder_a_digest_or_no_chat_never_shows_a_card() {
+        let data = std::env::temp_dir().join(format!("ducky-lend-{}", crate::api::uuid4()));
+        let (rows, card) = (Mem::default(), Card::picks(&["all"], ""));
+        let ask = |path: &str, conv: &str| ask_to_lend(&rows, &data, conv, path, "the agent", &card.ask());
+        // A system folder, and the app-data folder.
+        let system = if cfg!(windows) { std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()) + "\\win.ini" } else { "/".to_string() };
+        assert_eq!(ask(&system, "lend-never"), NEVER_LENT);
+        if let Some(app_data) = std::env::var("LOCALAPPDATA").ok().filter(|dir| Path::new(dir).is_dir()) {
+            assert_eq!(ask(&Path::new(&app_data).join("x.txt").to_string_lossy(), "lend-never"), NEVER_LENT);
+        }
+        // A folder Ducky never lends gets no card whatever the chat allows.
+        assert_eq!(lend_folder(&rows, &data, "lend-never", "", LENT_FILE, "the agent", &card.ask()), NEVER_LENT);
+        let digest = if cfg!(windows) { "C:\\Users\\a\\AppData\\Local\\UnrealEditorFortnite\\Saved\\VerseProject\\X\\Digests\\BuiltIn\\Fortnite.digest.verse" } else { "/x/Digests/Fortnite.digest.verse" };
+        assert!(ask(digest, "lend-never").starts_with("That is a UEFN Verse digest") && is_verse_digest("Verse.digest.verse") && !is_verse_digest(LENT_FILE));
+        assert_eq!(ask(LENT_FILE, " "), NO_CHAT);
+        assert_eq!(card.count(), 0);
+        assert!(crate::agent_host::run_folders::granted(&data, "lend-never", &[]).is_empty() && !allows_everything(&rows, "lend-never"));
+        // The nearest folder that exists is the one asked for: a new file in a new subfolder.
+        let here = std::env::temp_dir();
+        assert_eq!(Path::new(&nearest_folder(&here.join("no-such-folder-of-ducky").join("new.txt").to_string_lossy())), here.as_path());
     }
 
     #[test]

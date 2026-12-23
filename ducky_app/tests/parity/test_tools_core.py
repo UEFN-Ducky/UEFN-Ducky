@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
 import subprocess
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -187,8 +190,6 @@ def repo(project) -> Path:
     env = {"GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@example.invalid", "GIT_COMMITTER_NAME": "T",
            "GIT_COMMITTER_EMAIL": "t@example.invalid", "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z",
            "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z"}
-    import os
-
     run = lambda *argv: subprocess.run(["git", *argv], cwd=project, check=True, capture_output=True, env={**os.environ, **env})  # noqa: E731
     run("init", "-q", "-b", "main")
     run("add", "src/a.py", "notes.md")
@@ -528,6 +529,73 @@ def test_allow_everything_overrides_ask_before_changes(project, rust_store) -> N
     finally:
         kv.delete_doc("workspace_state", "agent_allow:c-ask-1")
         kv.delete_doc("workspace_state", "agent_mode:c-ask-1")
+
+
+def _answer_card(rust: Any, chat: str, choice: str, note: str = "") -> dict[str, Any]:
+    """Wait for the approval card in ``chat`` and answer it as the person; the card."""
+    question = None
+    for _ in range(200):
+        question = rust.request("/__rs/ui_rpc/pending_question", {"conv_id": chat})[1].get("result")
+        if question:
+            break
+        time.sleep(0.05)
+    assert question, f"no card in chat {chat}"
+    answer = {"ok": True, "answers": {"agent_permission": {"selected": [choice], "text": note}}}
+    status, said = rust.request("/__rs/ui_rpc/respond", {"request_id": question["request_id"], "payload": answer})
+    assert status == 200 and said == {"ok": True, "result": True}
+    return question
+
+
+def test_a_file_outside_the_projects_asks_the_person_instead_of_refusing(project, rust_store, tmp_path_factory) -> None:
+    """The old app asked 'Allow ... to use files in this folder?'; the new one refused every such
+    path with 'The person did not lend this folder', also in a chat that allows everything."""
+    from backend.store.repos import kv
+
+    outside = tmp_path_factory.mktemp("elsewhere")  # beside the test's app data, outside every project
+    (outside / "a.txt").write_text("from elsewhere\n", encoding="utf-8")
+    path = str(outside / "a.txt")
+
+    def call(name: str, args: dict[str, Any], **who: str) -> dict[str, Any]:
+        status, reply = rust_store.request(f"/__rs/tools/call/{name}", {"args": args, "identity": {"project_root": str(project), **who}})
+        assert status == 200, reply
+        return reply
+
+    def asked(name: str, args: dict[str, Any], choice: str, note: str = "") -> tuple[dict[str, Any], dict[str, Any]]:
+        out: dict[str, Any] = {}
+        asking = threading.Thread(target=lambda: out.update(reply=call(name, args, conv_id="lend-chat")))
+        asking.start()
+        card = _answer_card(rust_store, "lend-chat", choice, note)
+        asking.join(20)
+        assert "reply" in out, "the tool never answered"
+        return out["reply"], card
+
+    # No chat: nobody to ask, and the answer says so instead of blaming the person.
+    nobody = call("workspace_read_file", {"path": path})
+    assert nobody["isError"] and first_text(nobody).startswith("Error executing tool workspace_read_file: Path is outside allowed workspace folders: ")
+    assert "Tell the person their folder is outside their Ducky projects." in first_text(nobody) and "did not lend" not in first_text(nobody)
+
+    # A chat: one card naming the folder. "No" reaches the agent with the person's words.
+    refused, card = asked("workspace_read_file", {"path": path}, "deny", "not that one")
+    assert "It is outside your Ducky projects." in json.dumps(card) and str(outside).replace("\\", "\\\\") in json.dumps(card)
+    assert refused["isError"] and "The person said no to" in first_text(refused) and "and said: not that one" in first_text(refused)
+
+    # "Allow once" lends the folder: the read answers, and the next calls there need no card.
+    read, _ = asked("workspace_read_file", {"path": path}, "once")
+    assert not read["isError"] and first_text(read).endswith("from elsewhere\n"), read
+    found = call("workspace_find", {"pattern": "*.txt", "path": str(outside)}, conv_id="lend-chat")
+    assert not found["isError"] and "a.txt" in first_text(found), found
+    wrote = call("workspace_write_file", {"path": str(outside / "b.txt"), "content": "new\n"}, conv_id="lend-chat")
+    assert not wrote["isError"] and (outside / "b.txt").read_text(encoding="utf-8") == "new\n", wrote
+
+    # A chat that allows everything is never asked; a system folder is never offered at all.
+    kv.set_doc("workspace_state", "agent_allow:lend-all", ["*"])
+    try:
+        free = call("workspace_read_file", {"path": path}, conv_id="lend-all")
+        assert not free["isError"] and first_text(free).endswith("from elsewhere\n"), free
+        system = call("workspace_read_file", {"path": str(Path(os.environ.get("WINDIR", "/")) / "win.ini")}, conv_id="lend-all")
+        assert system["isError"] and "Ducky never opens system, app-data, hidden or whole-user folders." in first_text(system)
+    finally:
+        kv.delete_doc("workspace_state", "agent_allow:lend-all")
 
 
 def test_a_group_lists_its_runs_and_its_leader_archives_them(project, rust_store) -> None:

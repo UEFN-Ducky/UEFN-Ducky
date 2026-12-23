@@ -193,7 +193,19 @@ pub fn run(name: &str, args: &Value, identity: &Value) -> Option<Called> {
     if !runs_here(name, &args, identity) {
         return None;
     }
-    TABLE.get(name).or_else(|| UEFN_TOOLS.get(name)).map(|run| run(args, identity.clone()))
+    let run = *TABLE.get(name).or_else(|| UEFN_TOOLS.get(name))?;
+    if !core::lend::asks(name, &args) {
+        return Some(run(args, identity.clone()));
+    }
+    // A file tool that names a full path: one outside the person's projects asks them to
+    // lend its folder first, and the tool then finds it lent.
+    let (name, identity) = (name.to_string(), identity.clone());
+    Some(Box::pin(async move {
+        match core::lend::before(&name, &args, &identity).await {
+            Ok(()) => run(args, identity).await,
+            Err(why) => core::error(&name, why),
+        }
+    }))
 }
 
 /// The tools' panel methods: none, they are reached through MCP.

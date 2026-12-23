@@ -318,6 +318,15 @@ pub struct Writer {
     pub app: Option<Arc<crate::api::Api>>,
 }
 
+/// How the refusal of a full path outside every folder the caller may use begins.
+pub const OUTSIDE: &str = "Path is outside allowed workspace folders: ";
+
+/// That refusal (`resolve_workspace_path`): the path as it was asked for, why it stays out
+/// and the folders the file tools do reach ([`Writer::reach`]).
+pub fn outside_refusal(asked: &str, why: &str, reach: &str) -> String {
+    format!("{OUTSIDE}{}. {why} Ducky's file tools reach: {reach}. Do not retry this path in any spelling.", pyrepr(asked))
+}
+
 /// Apply one change. Blocking work runs off the async workers.
 pub async fn apply(writer: Arc<Writer>, change: Change) -> Result<WriteResult, WriteError> {
     tokio::task::spawn_blocking(move || writer.apply_now(change)).await.map_err(|stopped| WriteError::Refused(stopped.to_string()))?
@@ -355,11 +364,29 @@ impl Writer {
         Ok((canonical, full, root))
     }
 
+    /// The folders this writer reaches, named for a refusal: a model told only "outside"
+    /// retries the same path for turns.
+    pub fn reach(&self) -> String {
+        let mut allowed: Vec<String> = Vec::new();
+        for root in [&self.root].into_iter().chain(&self.other_roots).filter(|r| !r.as_os_str().is_empty()) {
+            let shown = root.to_string_lossy().into_owned();
+            if !allowed.contains(&shown) {
+                allowed.push(shown);
+            }
+        }
+        let mut named = allowed.iter().take(12).cloned().collect::<Vec<_>>().join("; ");
+        if allowed.len() > 12 {
+            named.push_str(&format!("; and {} more projects", allowed.len() - 12));
+        }
+        named
+    }
+
     /// `bridge.client.resolve_workspace_path`: the full path, confined to the open project
-    /// (a relative path) or to one of the person's projects (a full one), and never a file
-    /// the AI ignore rules name, whoever writes.
-    /// ponytail: a full path outside every project is refused; Python first asks the
-    /// person to lend that folder (`run_folders.ask_to_lend`), a card this backend lacks.
+    /// (a relative path) or to a folder the caller may use (a full one: the person's
+    /// projects, the chat's sandbox and the folders lent to it), and never a file the AI
+    /// ignore rules name, whoever writes. A full path outside them is refused here; an
+    /// agent's file tool asks the person to lend that folder before it gets this far
+    /// (`tools::core::lend`).
     fn locate(&self, rel: &str) -> Result<PathBuf, String> {
         let p = rel.trim();
         let absolute = !p.is_empty() && (Path::new(p).is_absolute() || (p.len() > 2 && p.as_bytes()[1] == b':'));
@@ -376,21 +403,7 @@ impl Writer {
             let full = real_path(Path::new(p));
             let island = island_root(&self.root);
             if !under(&full, &self.root) && !under(&full, &island) && !self.other_roots.iter().any(|other| under(&full, other)) {
-                let mut allowed: Vec<String> = Vec::new();
-                for root in [&self.root].into_iter().chain(&self.other_roots).filter(|r| !r.as_os_str().is_empty()) {
-                    let shown = root.to_string_lossy().into_owned();
-                    if !allowed.contains(&shown) {
-                        allowed.push(shown);
-                    }
-                }
-                let mut named = allowed.iter().take(12).cloned().collect::<Vec<_>>().join("; ");
-                if allowed.len() > 12 {
-                    named.push_str(&format!("; and {} more projects", allowed.len() - 12));
-                }
-                return Err(format!(
-                    "Path is outside allowed workspace folders: {}. The person did not lend this folder. Ducky's file tools reach: {named}. Do not retry this path in any spelling.",
-                    pyrepr(rel)
-                ));
+                return Err(outside_refusal(rel, "The person did not lend this folder.", &self.reach()));
             }
             full
         } else {

@@ -9,6 +9,7 @@ pub mod code;
 pub mod edit;
 pub mod git;
 pub mod hints;
+pub mod lend;
 pub mod listener;
 pub mod listing;
 pub mod observers;
@@ -125,7 +126,8 @@ pub fn arg_bool(args: &Value, name: &str) -> bool {
 }
 
 /// What a caller's file tools reach (`bridge.client.workspace_roots` + `known_project_roots`
-/// + `ai_ignore.current_policy`), resolved through R3's write pipeline rules.
+/// + `run_folders.granted` + `ai_ignore.current_policy`), resolved through R3's write
+/// pipeline rules.
 pub struct Access {
     pub writer: Writer,
     /// The person's settings, as read for this call.
@@ -166,6 +168,22 @@ fn own_sandbox(identity: &Value) -> Option<PathBuf> {
     crate::sandbox::paths::sandbox_dir(conv_id, false).ok()
 }
 
+/// `run_folders.granted`: the folders outside the person's projects this chat may use now:
+/// a workflow step's, the ones the person always allowed, and one they allowed a moment ago
+/// ([`lend`]). None without a chat.
+async fn lent_folders(conv_id: &str) -> Vec<PathBuf> {
+    if conv_id.is_empty() {
+        return Vec::new();
+    }
+    let (rows, conv) = (crate::tools::panel::permission::Kv::open().await, conv_id.to_string());
+    // The rows read ducky.db blocking, and the loans are a small file.
+    let read = move || {
+        let approved = crate::tools::panel::permission::approved_folders(&rows, &conv);
+        crate::agent_host::run_folders::granted(&crate::app_data_dir(), &conv, &approved)
+    };
+    tokio::task::spawn_blocking(read).await.unwrap_or_default().into_iter().map(PathBuf::from).collect()
+}
+
 impl Access {
     /// The caller's access, or the error every file tool answers when the rules can't be
     /// read (the ignore rules fail closed).
@@ -178,11 +196,17 @@ impl Access {
         let roots = workspace_roots(identity, &settings);
         let sandbox = own_sandbox(identity);
         let conv_id = identity["conv_id"].as_str().map(str::trim).unwrap_or_default().to_string();
+        let lent = lent_folders(&conv_id).await;
         tokio::task::spawn_blocking(move || {
             let known = Known { opened, removed, documents: documents_dir(), ..Known::default() };
             let mut others: Vec<PathBuf> = roots.iter().skip(1).cloned().collect();
             others.extend(known.roots().iter().map(|root| real_path(Path::new(root))));
             others.extend(sandbox.filter(|dir| dir.is_dir()).map(|dir| real_path(&dir)));
+            for folder in lent.iter().map(|folder| real_path(folder)) {
+                if !others.contains(&folder) {
+                    others.push(folder);
+                }
+            }
             let root = roots.first().cloned().unwrap_or_default();
             let all: Vec<PathBuf> = roots.iter().chain(&others).cloned().collect();
             let ignore = IgnorePolicy::from_settings(&settings, all)?;

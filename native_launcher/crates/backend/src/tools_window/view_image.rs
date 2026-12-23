@@ -139,6 +139,11 @@ fn own_picture(raw: &str, data: &Path, conv_id: &str) -> Option<PathBuf> {
     }
 }
 
+/// `raw` is a picture Ducky made in its own data folder, which `view_image` opens where it is.
+pub fn is_own_picture(raw: &str, conv_id: &str) -> bool {
+    own_picture(raw, &crate::app_data_dir(), conv_id).is_some()
+}
+
 /// `_image_path`: the picture's full path, or why it can't be read.
 async fn image_path(raw: &str, who: &Value) -> Result<PathBuf, String> {
     if raw.is_empty() {

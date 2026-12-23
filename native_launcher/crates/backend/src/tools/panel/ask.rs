@@ -436,6 +436,29 @@ pub async fn approve_program_tool(who: &Value, tool: &'static str, args: &Value)
     if approved { Ok(()) } else { Err(format!("the person did not allow {tool}: it starts a program on this PC. Don't retry it; ask them first.")) }
 }
 
+/// An agent's file tool named `path`, outside the person's Ducky projects: the card "Allow
+/// the agent to use files in this folder?" (`permission::ask_to_lend`). Ok: the folder is
+/// lent to the calling chat. Err: why not, for the agent.
+pub async fn lend_outside_folder(who: &Value, path: &str) -> Result<(), String> {
+    let (conv, path, api) = (asking_chat(who), path.to_string(), app());
+    let kv = Kv::open().await;
+    let handle = tokio::runtime::Handle::current();
+    // The rules read and write ducky.db blocking; the card waits on the broker.
+    let asked = tokio::task::spawn_blocking(move || {
+        let card = |questions: Value, title: &str| match (api, normalize(&questions)) {
+            (Some(api), Ok(cleaned)) => handle.block_on(ask(api, cleaned, title, &conv)),
+            (None, _) => json!({"error": NO_CARD}),
+            (_, Err(err)) => json!({"error": err}),
+        };
+        crate::tools::panel::permission::ask_to_lend(&kv, &crate::app_data_dir(), &conv, &path, "the agent", &card)
+    });
+    match asked.await {
+        Ok(refusal) if refusal.is_empty() => Ok(()),
+        Ok(refusal) => Err(refusal),
+        Err(_) => Err(NO_CARD.into()),
+    }
+}
+
 fn app() -> Option<&'static std::sync::Arc<Api>> {
     crate::bridge::island_host::app()
 }
