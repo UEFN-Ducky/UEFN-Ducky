@@ -3228,7 +3228,8 @@ fn inspect_answer(name: &str, args: &Fields, inv: Option<&Inventory>) -> Value {
     let ticket = inspect::SELECTIONS.select(&inspect::selection_key(&caller));
     match name {
         "sandbox_inspect" => inspect::summary(&ctx, &row_id),
-        "sandbox_files" => inspect::list_dir(&ctx, &row_id, &arg(args, "path"), &arg(args, "cursor"), &ticket),
+        // A clicked file comes here too (the page's `readFile`): its text, not "not a folder".
+        "sandbox_files" => inspect::files(&ctx, &row_id, &arg(args, "path"), &arg(args, "cursor"), &ticket),
         _ => inspect::copy_out(&ctx, &row_id, &arg(args, "path"), args.get("dry_run").and_then(Value::as_bool).unwrap_or(false), &ticket),
     }
 }
@@ -6027,6 +6028,7 @@ mod tests {
     #[test]
     fn inspect_uses_the_shared_engine() {
         assert!(body_of("inspect_answer").contains("project_services::inspect_engine()"));
+        assert!(body_of("inspect_answer").contains("\"sandbox_files\" => inspect::files("), "a clicked file is read, not listed as a folder");
         assert!(body_of("builtin").contains("project_services::submit(ops(), project_services::checks(), change)"), "service changes take the checked path");
         assert!(body_of("builtin").contains("submit_within(APPLY_WAIT, change,"), "and answer within the apply's cap");
         for name in ["sandbox_inspect", "sandbox_files", "sandbox_copy_out", "sandbox_service_action", "sandbox_kube_action"] {

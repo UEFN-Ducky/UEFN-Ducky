@@ -422,6 +422,15 @@ pub fn list_dir(ctx: &Ctx, row: &str, path: &str, cursor: &str, ticket: &Ticket)
     json!({"kind": "dir", "path": shown, "entries": page, "truncated": truncated, "next_cursor": next})
 }
 
+/// The pane's one `sandbox_files` call (`InspectDir | InspectFile`): a regular file's preview
+/// ([`read_file`]) when the path ends in one, else the folder's page ([`list_dir`]), which also
+/// gives every refusal. Only the person's click in the panel reaches it, never an agent.
+pub fn files(ctx: &Ctx, row: &str, path: &str, cursor: &str, ticket: &Ticket) -> Value {
+    let is_file = ctx.engine.confined_reads()
+        && target(ctx, row).is_ok_and(|t| walk(ctx.engine, &t.id, path, &t.mounts).is_ok_and(|(_, node)| node.kind == NodeKind::File));
+    if is_file { read_file(ctx, row, path, ticket) } else { list_dir(ctx, row, path, cursor, ticket) }
+}
+
 /// A bounded preview of one regular file, labelled truncated or binary.
 pub fn read_file(ctx: &Ctx, row: &str, path: &str, ticket: &Ticket) -> Value {
     let t = match target(ctx, row) {
@@ -1004,6 +1013,36 @@ mod tests {
         let last = list_dir(&ctx, &name, "/data", &(DIR_SCAN - 10).to_string(), &ticket());
         assert_eq!(last["entries"].as_array().unwrap().len(), 10);
         assert_eq!(last["next_cursor"], Value::Null);
+        let _ = std::fs::remove_dir_all(&w);
+    }
+
+    #[test]
+    fn the_panes_file_call_shows_a_files_text_and_still_lists_a_folder() {
+        let (index, owner, name) = setup(Kind::Box);
+        let mut fake = Fake::new(&name, false);
+        fake.file("/app/notes.txt", b"hello\n");
+        fake.file("/out/blob.bin", &[1, 0, 2]);
+        fake.link("/out/notes", "../app/notes.txt");
+        let w = work_dir();
+        let ctx = ctx!(index, owner, fake, w);
+        let text = files(&ctx, &name, "/app/notes.txt", "", &ticket());
+        assert_eq!(text, json!({"kind": "text", "path": "/app/notes.txt", "text": "hello\n", "size": 6, "truncated": false}));
+        assert_eq!(files(&ctx, &name, "/out/notes", "", &ticket())["text"], "hello\n", "a link to a file opens the file");
+        assert_eq!(files(&ctx, &name, "/out/blob.bin", "", &ticket())["kind"], "binary");
+        let dir = files(&ctx, &name, "/app", "", &ticket());
+        assert_eq!(dir["kind"], "dir", "{dir}");
+        assert_eq!(dir["entries"][0]["name"], "notes.txt");
+        // The same walls as the folder list: nothing outside the container, no system files.
+        for path in ["/../etc/passwd", "/proc/1/environ"] {
+            let r = files(&ctx, &name, path, "", &ticket());
+            assert_eq!(r["kind"], "denied", "{path}: {r}");
+        }
+        assert_eq!(fake.called("read /proc"), 0);
+        // Another chat's container: no read at all.
+        let other = index.owner("eng", "chat-2", "proj", 1).unwrap();
+        let foreign = files(&ctx!(index, other, fake, w), &name, "/app/notes.txt", "", &ticket());
+        assert!(foreign["unavailable"].is_string(), "{foreign}");
+        assert_eq!(fake.called("read /app"), 2, "the file and the link to it; nothing for the other chat");
         let _ = std::fs::remove_dir_all(&w);
     }
 

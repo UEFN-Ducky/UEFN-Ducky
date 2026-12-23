@@ -68,14 +68,11 @@ sandbox/fetch.rs::MAX_BYTES | old: mod.rs `fetch_into` clamps `max_mb` to 800 it
 sandbox/http.rs::open_ports | lost: with `launchers::with_open_ports`, its only caller
 sandbox/http.rs::reach_url | lost: `sandbox_mcp` with a url posts straight to that port (mcp.rs `call`), not through the relay: a walled server's MCP url fails with a bare connect error instead of reaching it or saying how to allow it
 sandbox/http.rs::with_open_ports | lost: with `launchers::with_open_ports`, its only caller
-sandbox/inspect.rs::PREVIEW_BYTES | lost: with `read_file`, its only reader
 sandbox/inspect.rs::PROC_PAGE | old: panel.rs `processes_answer` (`sandbox_processes`) pages the processes from `podman top`
 sandbox/inspect.rs::PROC_SCAN | old: panel.rs `processes_answer` (`sandbox_processes`) pages the processes from `podman top`
 sandbox/inspect.rs::RawProcess | old: panel.rs `processes_answer` (`sandbox_processes`) reads `podman top` itself
-sandbox/inspect.rs::preview_text | lost: with `read_file`, its only caller
 sandbox/inspect.rs::process_name | old: panel.rs `processes_answer` (`sandbox_processes`) names the processes
 sandbox/inspect.rs::processes | old: panel.rs `processes_answer` (`sandbox_processes`)
-sandbox/inspect.rs::read_file | lost: clicking a file in the Inspect pane shows "not a folder" instead of its text: SandboxView.tsx `readFile` calls `sandbox_files`, which is `inspect::list_dir`; panel.rs `inspect_answer` serves no file read
 sandbox/inventory.rs::BACKOFF_FIRST_MS | old: no engine event stream; the tab's reads `touch` (rows.rs, overview.rs) and the loop lists every `INTERVAL_MS` while it is read
 sandbox/inventory.rs::BACKOFF_MAX_MS | old: no engine event stream; the tab's reads `touch` and the loop lists every `INTERVAL_MS`
 sandbox/inventory.rs::Viewer | old: the tab's reads `touch` (`VIEW_MS`) instead of holding a viewer

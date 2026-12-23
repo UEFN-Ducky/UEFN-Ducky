@@ -27,6 +27,7 @@ const api = vi.hoisted(() => ({
   sandbox_kube_action: vi.fn(async () => ({ ok: true })),
   sandbox_service_action: vi.fn(async () => ({ ok: true })),
   sandbox_processes: vi.fn(async () => ({ ok: true, items: [], next_cursor: null })),
+  sandbox_files: vi.fn(async (_row: string, path: string) => ({ kind: "text", path, text: "hello\n", size: 6, truncated: false })),
   sandbox_job: vi.fn(),
   sandbox_vm_start: vi.fn(async () => ({ ok: true })),
   sandbox_vm_stop: vi.fn(async () => ({ ok: true })),
@@ -1092,6 +1093,14 @@ it("Details reads a row's processes with its chat; no chat reads nothing", async
   expect(api.sandbox_processes.mock.calls).toEqual([["ctr-web", "", "c1"]]);
   await expect(makeInspectApi("").processes("ctr-web", "", signal)).rejects.toThrow(NO_ROW_CHAT);
   expect(api.sandbox_processes).toHaveBeenCalledTimes(1);
+});
+
+it("a clicked file asks sandbox_files for that file and shows its text", async () => {
+  api.sandbox_files.mockClear();
+  const signal = new AbortController().signal;
+  const file = await makeInspectApi("c1").readFile("ctr-web", "/app/notes.txt", signal);
+  expect(api.sandbox_files.mock.calls).toEqual([["ctr-web", "/app/notes.txt"]]);
+  expect(file).toEqual({ kind: "text", path: "/app/notes.txt", text: "hello\n", size: 6, truncated: false });
 });
 
 it("compare sends the row's project", async () => {
