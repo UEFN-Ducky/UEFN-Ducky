@@ -315,6 +315,9 @@ struct Queue {
     line: Line,
     slots: Started,
     texts: HashMap<String, String>,
+    /// Seats past their size limit: their start is a fresh one (`context_limit::start_fresh`),
+    /// with this limit.
+    fresh: HashMap<String, i64>,
 }
 
 static QUEUE: LazyLock<Mutex<Queue>> = LazyLock::new(Mutex::default);
@@ -400,7 +403,18 @@ struct Live;
 
 impl Hands for Live {
     fn start(&mut self, conv: &str, text: &str) {
-        crate::agent::turn::agents::start_chat(conv, text, "");
+        let fresh = lock(&QUEUE).fresh.remove(conv);
+        match (fresh, crate::bridge::island_host::app(), tokio::runtime::Handle::try_current()) {
+            (Some(limit), Some(api), Ok(runtime)) => {
+                let (api, conv, text) = (Arc::clone(api), conv.to_string(), text.to_string());
+                runtime.spawn(async move {
+                    super::context_limit::start_fresh(&api, &conv, &text, limit).await;
+                });
+            }
+            _ => {
+                crate::agent::turn::agents::start_chat(conv, text, "");
+            }
+        }
     }
     fn later(&mut self, wait: f64) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
@@ -474,8 +488,19 @@ fn watch() {
 
 /// The keeper's start of a team seat: "started", or "queued" while it waits in line.
 pub fn start_seat(conv: &str, text: &str) -> &'static str {
+    lock(&QUEUE).fresh.remove(conv);
     watch();
     let got = ask(&QUEUE, conv, text, now(), &mut Live);
+    told();
+    got
+}
+
+/// [`start_seat`] for a seat past its size limit: when its place comes, it writes a handoff,
+/// gets a fresh session and starts `task` with that handoff.
+pub fn start_seat_fresh(conv: &str, task: &str, limit: i64) -> &'static str {
+    lock(&QUEUE).fresh.insert(conv.to_string(), limit);
+    watch();
+    let got = ask(&QUEUE, conv, task, now(), &mut Live);
     told();
     got
 }

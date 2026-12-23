@@ -10,16 +10,20 @@
 //! The `fresh_session:` request itself is written by `ducky_fresh_session`
 //! (`agent/turn/chat_tools.rs`).
 //!
-//! ponytail: `start_fresh` (handoff turn, session reset, next turn) is the keeper's
-//! orchestration on `agent/turn`; it is not here. `used` is the sidebar's count
-//! (`api/chats.rs::context_tokens`), passed in by the caller.
+//! The team keeper asks [`member_over_limit`] before it wakes a member, and a member past a
+//! limit someone set starts through [`start_fresh`] (handoff turn, session reset, then its
+//! whole task with the handoff). With no limit set (no step line, no chat limit, no
+//! setting) nobody is started fresh: the checkpoints alone ask. `used` is the sidebar's
+//! count (`api/chats.rs::context_tokens`).
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use regex::Regex;
 use serde_json::{json, Value};
 
 use crate::agent::turn::agents::HANDOFF_PROMPT;
+use crate::api::Api;
 use crate::store::pyjson::{int, pystr, truthy};
 use crate::store::{kv, Store};
 
@@ -143,6 +147,83 @@ fn commas(n: i64) -> String {
     if n < 0 { format!("-{out}") } else { out }
 }
 
+/// The limit someone set, first to last: the plan step's `Context:` line, the chat's own
+/// `context_limit_tokens`, the setting. 0 when none is set.
+pub fn set_limit(conv: &Value, step: &Value, settings_limit: i64) -> i64 {
+    let own = int(conv.get("context_limit_tokens").unwrap_or(&Value::Null));
+    [step_limit(step), own, settings_limit].into_iter().find(|n| *n > 0).unwrap_or(0)
+}
+
+/// The `context_limit_tokens` setting: a number or `200k`.
+fn setting_limit(value: Option<&Value>) -> i64 {
+    match value {
+        Some(Value::String(said)) => parse_tokens(said),
+        Some(other) => int(other).max(0),
+        None => 0,
+    }
+}
+
+/// `over_limit` for a team member the keeper is about to wake (`team_keeper._wake_member`):
+/// `(used, limit)` when its chat grew past a limit someone set ([`set_limit`]); `step` is the
+/// work it is woken for. None for a group, with no limit, and on a read that fails.
+pub async fn member_over_limit(api: &Api, conv_id: &str, step: &Value) -> Option<(i64, i64)> {
+    let (_, doc) = super::conversations::load(api, conv_id, false).await.ok()??;
+    let doc = Value::Object(doc);
+    if truthy(&doc["is_group"]) {
+        return None;
+    }
+    let settings = super::conversations::settings(api).await.unwrap_or_default();
+    let limit = set_limit(&doc, step, setting_limit(settings.get("context_limit_tokens")));
+    if limit <= 0 {
+        return None;
+    }
+    let used = crate::api::chats::context_tokens(&doc);
+    let store = api.repos.store().await.ok()?;
+    over_limit(store, conv_id, used, limit).await
+}
+
+/// `_IDLE_WAIT_S`: how long the handoff turn may take, and the wait for its run to end.
+const IDLE_WAIT_S: f64 = 600.0;
+
+/// The fresh session's first message: the handoff (cut to about four characters a token of
+/// its budget) and the member's task; the task alone when the handoff is empty.
+pub fn fresh_text(handoff: &str, next_text: &str, limit: i64) -> String {
+    let cap = 4_000usize.max(((limit as f64 * HANDOFF_SHARE) as usize) * 4);
+    let handoff: String = handoff.trim().chars().take(cap).collect();
+    if handoff.is_empty() {
+        return next_text.to_string();
+    }
+    crate::agent::turn::agents::recycle_message(&handoff, next_text)
+}
+
+/// `start_fresh` with the chat writing its own handoff first: the handoff turn, the session
+/// reset (history, plan, lane, seat and approvals stay), then the next turn with the handoff
+/// and `next_text`. A failed handoff or reset keeps the old session and still starts
+/// `next_text`. Runs between turns. True when the chat started fresh.
+/// ponytail: no "Started fresh at 600k → 4k tokens" line in the chat yet.
+pub async fn start_fresh(api: &Arc<Api>, conv_id: &str, next_text: &str, limit: i64) -> bool {
+    use crate::agent::turn::agents::start_chat;
+    let limit = if limit > 0 { limit } else { FALLBACK_TOKENS };
+    let out = crate::agent::teams::tools::run_and_wait(api, conv_id, &handoff_prompt(limit), "agent", "", IDLE_WAIT_S, false, Vec::new()).await;
+    let handoff = if out["status"] == "done" { text(out.get("assistant_text")).trim().to_string() } else { String::new() };
+    if handoff.is_empty() {
+        start_chat(conv_id, next_text, "");
+        return false;
+    }
+    // A handoff's reply lands before its run is marked idle, and the reset refuses a running chat.
+    crate::agent::turn::state::RUNS.wait_for_idle(conv_id, Duration::from_secs_f64(IDLE_WAIT_S)).await;
+    let reset = crate::agent::turn::chat_tools::call(Arc::clone(api), "ducky_reset_chat_context", &json!({"conv_id": conv_id, "segments": ["session"]}), &json!({})).await;
+    if truthy(&reset["isError"]) || truthy(&reset["error"]) {
+        start_chat(conv_id, next_text, "");
+        return false;
+    }
+    if let Ok(store) = api.repos.store().await {
+        measure_base_next(store, conv_id).await;
+    }
+    start_chat(conv_id, &fresh_text(&handoff, next_text, limit), "");
+    true
+}
+
 /// `handoff_prompt`: the handoff ask, with its budget.
 pub fn handoff_prompt(limit: i64) -> String {
     let budget = ((limit as f64 * HANDOFF_SHARE) as i64).max(1_000);
@@ -179,6 +260,31 @@ mod tests {
         assert_eq!(resolve_limit(&json!({"model": "m"}), &Value::Null, 0, |a, _, _| if a == "ducky" { 200_000 } else { 0 }), 190_000);
         assert_eq!(resolve_limit(&json!({"coding_agent_stats": {"context_limit": 1_000_000}}), &Value::Null, 0, none), 950_000);
         assert_eq!(resolve_limit(&json!({}), &Value::Null, 0, none), FALLBACK_TOKENS);
+    }
+
+    #[test]
+    fn only_a_limit_someone_set_counts_for_a_fresh_start() {
+        let conv = json!({"context_limit_tokens": 90_000, "model": "m"});
+        assert_eq!(set_limit(&conv, &json!("## Port it\nContext: 10k"), 50_000), 10_000);
+        assert_eq!(set_limit(&conv, &Value::Null, 50_000), 90_000);
+        assert_eq!(set_limit(&json!({}), &Value::Null, 50_000), 50_000);
+        // No step line, no chat limit, no setting: nothing changes (no window default here).
+        assert_eq!(set_limit(&json!({"model": "m", "coding_agent_stats": {"context_limit": 200_000}}), &Value::Null, 0), 0);
+        assert_eq!(setting_limit(Some(&json!("200k"))), 200_000);
+        assert_eq!(setting_limit(Some(&json!(120_000))), 120_000);
+        assert_eq!(setting_limit(None), 0);
+    }
+
+    #[test]
+    fn the_fresh_session_starts_with_the_handoff_and_the_whole_task() {
+        let text = fresh_text("Done: A. Next: B.", "Your task: the sub plan", 600_000);
+        assert!(text.contains("FRESH session") && text.contains("## Handoff from previous session\nDone: A. Next: B."));
+        assert!(text.ends_with("## Continue with this task\nYour task: the sub plan"));
+        // The handoff is cut to its budget (3% of the limit, about 4 characters a token, at least 4,000).
+        let long = "x".repeat(10_000);
+        let cut = fresh_text(&long, "task", 10_000);
+        assert!(cut.contains(&"x".repeat(4_000)) && !cut.contains(&"x".repeat(4_001)));
+        assert_eq!(fresh_text("  ", "task", 10_000), "task");
     }
 
     #[test]

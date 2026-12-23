@@ -18,26 +18,12 @@
 #   later  kept on purpose (say for what)
 #   ?      nobody has looked yet; the check fails while one is left
 
-panel_chats/context_limit.rs::DEFAULT_SHARE | lost: the chat size limit (setting `context_limit_tokens`, a chat's own limit, a step's `Context: 200k` line) starts no team member fresh any more; only the 300K/500K/700K checkpoints ask. Old caller: team_keeper.py::_wake_member (cl.over_limit)
-panel_chats/context_limit.rs::FALLBACK_TOKENS | lost: part of the chat size limit (see DEFAULT_SHARE)
-panel_chats/context_limit.rs::HANDOFF_SHARE | lost: the handoff budget a member gets when the size limit starts it fresh (see DEFAULT_SHARE)
-panel_chats/context_limit.rs::STEP | lost: reads a step's `Context: 200k` line for the size limit (see DEFAULT_SHARE)
-panel_chats/context_limit.rs::TABLE | host: the `fresh_session:` / `fresh_base:` rows are read by the plugin host's runner (coding_agents/session_refresh.py::take_agent_request, through frontend/ui_web/context_limit.py)
-panel_chats/context_limit.rs::TOKENS | lost: reads `200k` / `1.5m` for the size limit (see DEFAULT_SHARE)
-panel_chats/context_limit.rs::base_key | host: coding_agents/session_refresh.py::take_agent_request (measure_base_next in frontend/ui_web/context_limit.py)
+panel_chats/context_limit.rs::DEFAULT_SHARE | old: with no limit set (no step line, chat limit or setting) nobody is started fresh (context_limit.rs::set_limit); panel_chats/context_checkpoint.rs asks at 300K/500K/700K instead; to be deleted
 panel_chats/context_limit.rs::clear_request | host: coding_agents/session_refresh.py::take_agent_request uses up the `ducky_fresh_session` request
-panel_chats/context_limit.rs::commas | lost: prints the handoff budget for the size limit (see DEFAULT_SHARE)
-panel_chats/context_limit.rs::default_limit | lost: the setting / 95% of the model's window for the size limit (see DEFAULT_SHARE)
-panel_chats/context_limit.rs::fresh_base | lost: only the size limit's check measures growth past a fresh session's base (see DEFAULT_SHARE)
+panel_chats/context_limit.rs::default_limit | old: the window default (see DEFAULT_SHARE); to be deleted
 panel_chats/context_limit.rs::fresh_key | host: coding_agents/session_refresh.py::take_agent_request reads the `ducky_fresh_session` request
-panel_chats/context_limit.rs::handoff_prompt | lost: the "your context is full" handoff ask a member got before the size limit started it fresh (see DEFAULT_SHARE)
-panel_chats/context_limit.rs::measure_base_next | host: coding_agents/session_refresh.py::take_agent_request records the fresh base after a requested fresh start
-panel_chats/context_limit.rs::over_limit | lost: the size limit check itself (see DEFAULT_SHARE); team_keeper.py::_wake_member called it before each member's wake
-panel_chats/context_limit.rs::parse_tokens | lost: reads the limit for the size limit check (see DEFAULT_SHARE)
 panel_chats/context_limit.rs::requested_handoff | host: coding_agents/session_refresh.py::take_agent_request turns a `ducky_fresh_session` request into the next turn's fresh start
-panel_chats/context_limit.rs::resolve_limit | lost: picks step, chat, setting or window for the size limit (see DEFAULT_SHARE)
-panel_chats/context_limit.rs::step_limit | lost: a step's `Context:` line for the size limit (see DEFAULT_SHARE)
-panel_chats/context_limit.rs::text | lost: only the size limit's readers use it (see DEFAULT_SHARE)
+panel_chats/context_limit.rs::resolve_limit | old: context_limit.rs::set_limit picks step, chat or setting for the keeper (see DEFAULT_SHARE); to be deleted
 panel_chats/conversations.rs::set_fake_catalog | test: the parity test routes' stand-in model list
 panel_chats/errors.rs::replay | test
 panel_chats/file_range.rs | old: files/serve.rs (parse_range, file_range, MAX_RANGE_CHUNK) serves byte ranges so a video can seek; to be deleted
@@ -46,7 +32,10 @@ panel_chats/mod.rs::probe | test
 panel_chats/mod.rs::routes | test
 panel_chats/permissions.rs::probe | test
 panel_chats/saves.rs::heal_usage_orphaned_turns_for_project | old: saves.rs::heal_at_boot (called from api/account.rs) heals every project's dead turns at start; to be deleted
-panel_chats/seat_queue.rs | lost: a team's seats no longer start in waves, and the PC seat cap and the card's "Run at once" do nothing: every seat starts at once. Old caller: team_keeper.py::_enqueue (seat_queue.py). Already a step: "Start a team's seats in waves"
+panel_chats/seat_queue.rs::Fake | test: the parity probe's slots
+panel_chats/seat_queue.rs::is_starting | old: seat_queue.rs::status_now and waiting_seats show a seat that waits; to be deleted
+panel_chats/seat_queue.rs::replay | test: the parity probe (panel_chats/mod.rs::probe)
+panel_chats/seat_queue.rs::run | test: the parity probe's starts
 panel_chats/send.rs::probe_rewind | test
 panel_chats/send.rs::set_fake_provider | test: the parity test routes (lib.rs) and tests/video_attachments.rs
 panel_chats/steer.rs::replay | test

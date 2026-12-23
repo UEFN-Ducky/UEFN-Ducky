@@ -131,6 +131,9 @@ pub struct World {
     /// Each kept plan's project memory, by its lead's chat id.
     pub memory: HashMap<String, Vec<Value>>,
     pub log: Vec<Value>,
+    /// Each woken member's whole task (the lead's spec and its points): a member past its
+    /// size limit starts fresh with it.
+    pub tasks: HashMap<String, String>,
 }
 
 impl World {
@@ -165,11 +168,12 @@ impl Team for World {
     fn last_reply(&mut self, member: &str) -> (String, i64) {
         self.replies.get(member).cloned().unwrap_or_default()
     }
-    fn wake(&mut self, member: &str, text: &str, _: &str, new_section: bool) -> bool {
+    fn wake(&mut self, member: &str, text: &str, task: &str, new_section: bool) -> bool {
         if self.running.contains(member) {
             return false;
         }
         self.log.push(json!(["wake", member, text, new_section]));
+        self.tasks.insert(member.into(), task.into());
         true
     }
     fn inherit_lead(&mut self, member: &str, lead: &str) {
@@ -230,13 +234,39 @@ async fn memory_of(api: &Api, plans: &[Value]) -> HashMap<String, Vec<Value>> {
     out
 }
 
-/// Carry out what a dispatch logged.
-async fn carry_out(api: &Api, log: &[Value]) {
+/// How a woken member starts (`team_keeper._wake_member`): as it is, or — past its size
+/// limit — fresh, with its whole task after the handoff.
+#[derive(Debug, PartialEq)]
+enum Start {
+    Plain(String),
+    Fresh { task: String, limit: i64 },
+}
+
+fn start_for(text: &str, task: &str, over: Option<(i64, i64)>) -> Start {
+    match over {
+        Some((_, limit)) => Start::Fresh { task: if task.trim().is_empty() { text } else { task }.to_string(), limit },
+        None => Start::Plain(text.to_string()),
+    }
+}
+
+/// A woken member's start through the seat queue: its size limit is read first (a step's
+/// `Context:` line in its task, its chat's limit, the setting).
+async fn wake_member(api: &Api, member: &str, text: &str, task: &str) {
+    let over = crate::panel_chats::context_limit::member_over_limit(api, member, &json!(task)).await;
+    match start_for(text, task, over) {
+        Start::Plain(text) => crate::panel_chats::seat_queue::start_seat(member, &text),
+        Start::Fresh { task, limit } => crate::panel_chats::seat_queue::start_seat_fresh(member, &task, limit),
+    };
+}
+
+/// Carry out what a dispatch logged; `tasks` are the woken members' whole tasks.
+async fn carry_out(api: &Api, log: &[Value], tasks: &HashMap<String, String>) {
     for row in log {
         let at = |i: usize| pystr(&row[i]);
         match row[0].as_str().unwrap_or_default() {
             "wake" => {
-                crate::panel_chats::seat_queue::start_seat(&at(1), &at(2));
+                let member = at(1);
+                wake_member(api, &member, &at(2), tasks.get(&member).map_or("", String::as_str)).await;
             }
             "inherit" => {
                 let (rows, member, lead) = (Kv::open().await, at(1), at(2));
@@ -323,7 +353,7 @@ pub async fn keep(api: &Api) {
         }
         log.push(row);
     }
-    carry_out(api, &log).await;
+    carry_out(api, &log, &world.tasks).await;
     for act in acts {
         match act {
             Act::Wake(lead, text) => {
@@ -485,5 +515,20 @@ mod tests {
         assert_eq!(world.memory_names(&json!({"chat_id": "lead"}), task), ["signing"]);
         // Another plan's project has no notes: no names.
         assert!(world.memory_names(&json!({"chat_id": "other"}), task).is_empty());
+    }
+
+    #[test]
+    fn a_member_past_its_size_limit_starts_fresh_with_its_whole_task() {
+        let mut world = World::default();
+        assert!(world.wake("m", "Continue your sub plan.", "Your task: the sub plan\nContext: 200k", false));
+        let task = world.tasks.get("m").cloned().unwrap_or_default();
+        assert_eq!(task, "Your task: the sub plan\nContext: 200k"); // the keeper keeps the task for the wake
+        // Over its limit: the handoff and a fresh session, then the whole task.
+        assert_eq!(start_for("Continue your sub plan.", &task, Some((250_000, 200_000))), Start::Fresh { task: task.clone(), limit: 200_000 });
+        // Under it, or with no limit set: woken as today, with the keeper's text.
+        assert_eq!(start_for("Continue your sub plan.", &task, None), Start::Plain("Continue your sub plan.".into()));
+        // No task kept (a probe's wake): the fresh start still has the text to go on.
+        assert_eq!(start_for("go", " ", Some((9, 1))), Start::Fresh { task: "go".into(), limit: 1 });
+        assert_eq!(crate::panel_chats::context_limit::step_limit(&json!(task)), 200_000);
     }
 }
