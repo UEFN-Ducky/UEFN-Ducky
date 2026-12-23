@@ -6,6 +6,7 @@ import struct
 
 from backend.store import db
 from backend.store.repos import search as repo
+from backend.store.testing import open_at_schema
 
 
 def _doc(key: str, title: str, body: str, *, source: str = "pack:p", kind: str = "section", **kw) -> repo.Doc:
@@ -85,10 +86,7 @@ def test_search_rows_from_before_the_summary_column_survive_the_upgrade(monkeypa
     """0017 rebuilds search_fts with a summary column; rows indexed at 0016 stay findable
     until the chunker version bump rewrites them."""
     real_files = db.migration_files
-    monkeypatch.setattr(db, "migration_files", lambda: [(n, p) for n, p in real_files() if n <= 16])
-    db.reset_for_tests()
-    conn = db.connect()
-    assert db.user_version(conn) == 16
+    conn = open_at_schema(monkeypatch, 16)
     with db.write_txn(conn):
         conn.execute(
             "INSERT INTO search_docs(doc_key, source_key, kind, title, path, body, content_hash) "

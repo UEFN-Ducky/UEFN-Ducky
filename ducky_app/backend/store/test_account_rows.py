@@ -11,6 +11,7 @@ import pytest
 
 from backend.store import account_rows, db
 from backend.store.repos import chats, duckies
+from backend.store.testing import open_at_schema
 from backend.uefn_plugins import data_crypto, scopes
 from backend.uefn_plugins.scopes import LOCAL, account_id_for
 
@@ -274,11 +275,7 @@ def _database_from_before(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
     """A ducky.db at schema 23 (no accounts, everything plaintext), written the old way.
     Returns its row counts."""
     real_files = db.migration_files
-    old_files = [(n, p) for n, p in real_files() if n <= 23]
-    db.reset_for_tests()
-    monkeypatch.setattr(db, "migration_files", lambda: old_files)
-    conn = db.connect()
-    assert db.user_version(conn) == 23
+    conn = open_at_schema(monkeypatch, 23)
     result = {"ok": True, "text": "pelican notes\n" * 1500}
     part = json.dumps(result, ensure_ascii=False)
     digest = hashlib.sha256(part.encode()).hexdigest()

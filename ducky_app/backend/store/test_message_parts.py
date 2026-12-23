@@ -8,6 +8,7 @@ import time
 
 from backend.store import account_rows, db
 from backend.store.repos import chats as repo
+from backend.store.testing import open_at_schema
 
 PROJECT = "proj_parts"
 
@@ -119,11 +120,7 @@ def test_large_top_level_fields_and_odd_shapes_round_trip() -> None:
 def _saved_before_the_upgrade(monkeypatch, chats: dict[str, list[dict]]) -> None:
     """Write *chats* into a database at schema 14 (every body inline), then reopen at head."""
     real_files = db.migration_files
-    old_files = [(n, p) for n, p in real_files() if n <= 14]
-    db.reset_for_tests()
-    monkeypatch.setattr(db, "migration_files", lambda: old_files)
-    conn = db.connect()
-    assert db.user_version(conn) == 14
+    conn = open_at_schema(monkeypatch, 14)
     with db.write_txn(conn):
         for conv_id, messages in chats.items():
             conn.execute("INSERT INTO conversations(id, project_id) VALUES (?, ?)", (conv_id, PROJECT))

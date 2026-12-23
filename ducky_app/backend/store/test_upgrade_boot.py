@@ -13,6 +13,7 @@ from pathlib import Path
 
 from backend.store import db
 from backend.store.repos import kv
+from backend.store.testing import open_at_schema
 
 FIXTURES = Path(__file__).parent / "fixtures" / "legacy"
 SLUG = "LegacyIsland_8fe41f6c7d4aeac1"  # the slug the old release computed for its project
@@ -126,16 +127,20 @@ def test_first_boot_imports_everything_and_leaves_no_stray_files(tmp_path: Path)
     assert int(conn.execute("SELECT count(*) FROM messages").fetchone()[0]) == 4  # cleanup removed files, not rows
 
 
+def test_an_old_database_is_made_even_when_another_thread_opened_the_file_first(monkeypatch) -> None:
+    """Dec 23 2026, a release run: a thread left by an earlier test had opened this test's
+    ducky.db at today's schema, so the old one could not be made."""
+    assert db.user_version(db.connect()) > 19
+    assert db.user_version(open_at_schema(monkeypatch, 19)) == 19
+
+
 def test_plugin_data_from_schema_19_upgrades_with_a_fresh_sync_state(monkeypatch) -> None:
     """0020 adds each plugin_data row's sync state: rows written before it read as queued
     (no state, no attempts) and still push."""
     from backend.store.repos import plugin_data
 
     real_files = db.migration_files
-    monkeypatch.setattr(db, "migration_files", lambda: [(n, p) for n, p in real_files() if n <= 19])
-    db.reset_for_tests()
-    conn = db.connect()
-    assert db.user_version(conn) == 19
+    conn = open_at_schema(monkeypatch, 19)
     with db.write_txn(conn):
         conn.execute(
             "INSERT INTO plugin_data(account_id, scope_id, plugin_id, kind, key, value, size, sha256, rev, dirty, "
@@ -162,9 +167,7 @@ def test_links_to_a_space_already_unavailable_go_so_those_plugins_keep_local(mon
     from backend.store.repos import plugin_data
 
     real_files = db.migration_files
-    monkeypatch.setattr(db, "migration_files", lambda: [(n, p) for n, p in real_files() if n <= 19])
-    db.reset_for_tests()
-    conn = db.connect()
+    conn = open_at_schema(monkeypatch, 19)
     with db.write_txn(conn):
         for plugin, space in (("cards", "spaceGone"), ("forge", "spaceOk")):
             conn.execute("INSERT INTO plugin_scopes(account_id, plugin_id, scope_id, updated) VALUES ('a_1', ?, ?, 1.0)",
@@ -190,9 +193,7 @@ def test_schema_22_creates_the_team_repo_and_folder_tables(monkeypatch) -> None:
     state. Reading and writing those tables is the team engine's (Ducky Account) and is
     tested there."""
     real_files = db.migration_files
-    monkeypatch.setattr(db, "migration_files", lambda: [(n, p) for n, p in real_files() if n <= 20])
-    db.reset_for_tests()
-    conn = db.connect()
+    conn = open_at_schema(monkeypatch, 20)
     with db.write_txn(conn):
         conn.execute(
             "INSERT INTO plugin_data(account_id, scope_id, plugin_id, kind, key, value, size, sha256, rev, dirty, "
