@@ -104,6 +104,8 @@ struct Ui {
     reloads: recover::ReloadBudget,
     /// The main window's WebView2 is being made again (its browser died).
     rebuilding: bool,
+    /// `window_crash_reload` calls sent so far (their call ids count up).
+    crash_reloads_told: u32,
 }
 
 thread_local! {
@@ -267,6 +269,7 @@ impl UiHost {
                 schema_before: None,
                 reloads: Default::default(),
                 rebuilding: false,
+                crash_reloads_told: 0,
             })
         });
         UiHost { args, lock: None, first_free_gb: None }
@@ -858,36 +861,82 @@ fn on_page_host(webview: ICoreWebView2) -> windows::core::Result<()> {
 /// minutes) or, the browser gone, the window gets a new WebView2.
 fn on_process_failed(kind: i32, exit: Option<u32>, sender: Option<ICoreWebView2>) {
     let rule = recover::failed_kind(kind);
-    let reload = with(|u| {
-        if let Some(word) = recover::counter(kind, exit) {
-            u.record.stage(&word);
-        }
-        let due = rule == Failed::Reload && u.reloads.allow(Instant::now());
-        if rule == Failed::Reload && !due {
-            u.record.stage("webview_reload_limit");
-        }
-        due
-    })
-    .unwrap_or(false);
-    match rule {
-        Failed::Ignore => {}
-        Failed::Reload => {
-            if let (true, Some(wv)) = (reload, sender) {
-                unsafe {
-                    let _ = wv.Reload();
+    if let Some(word) = recover::counter(kind, exit) {
+        with(|u| u.record.stage(&word));
+    }
+    let due = match rule {
+        Failed::Ignore => false,
+        Failed::Reload => with(|u| {
+            let due = u.reloads.allow(Instant::now());
+            if !due {
+                u.record.stage("webview_reload_limit");
+            }
+            due
+        })
+        .unwrap_or(false),
+        Failed::Rebuild => begin_rebuild(),
+    };
+    for step in crash_steps(rule, due) {
+        match step {
+            CrashStep::TellBackend => tell_crash_reload(),
+            CrashStep::Reload => {
+                if let Some(wv) = &sender {
+                    unsafe {
+                        let _ = wv.Reload();
+                    }
                 }
             }
+            CrashStep::Rebuild => unsafe {
+                SetTimer(None, 0, REBUILD_AFTER_MS, Some(rebuild_main));
+            },
         }
-        Failed::Rebuild => schedule_rebuild(),
+    }
+}
+
+/// The backend's window method that marks the next page load as one after a crash: that
+/// page's `get_restore_tabs` then answers the tabs it had open (`webview_recover.py`'s
+/// `_mark_crash_reload`, which the Python window called right before each reload).
+const WINDOW_CRASH_RELOAD: &str = "window_crash_reload";
+
+/// What follows a failed process of the main window, in order. The backend hears of the
+/// crash before the page loads again, and only then: never at the first load, never at a
+/// reload the person asked for (those don't come through here), never when nothing reloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CrashStep {
+    TellBackend,
+    Reload,
+    Rebuild,
+}
+
+/// `due`: the reload is within its budget, or the rebuild was not already under way.
+fn crash_steps(rule: Failed, due: bool) -> Vec<CrashStep> {
+    match (rule, due) {
+        (Failed::Reload, true) => vec![CrashStep::TellBackend, CrashStep::Reload],
+        (Failed::Rebuild, true) => vec![CrashStep::TellBackend, CrashStep::Rebuild],
+        _ => Vec::new(),
+    }
+}
+
+/// `window_crash_reload` to the backend over the supervisor's stdin, as the page's own window
+/// calls go. Never waited for: its answer (an id the page never made) is dropped by the
+/// bridge, and a backend that hangs holds nothing up.
+fn tell_crash_reload() {
+    let id = with(|u| {
+        u.crash_reloads_told += 1;
+        format!("crash-reload-{}", u.crash_reloads_told)
+    })
+    .unwrap_or_else(|| "crash-reload".into());
+    if !send_call(id, WINDOW_CRASH_RELOAD.into(), Vec::new()) {
+        with(|u| u.record.stage("window_crash_reload_unsent"));
     }
 }
 
 /// The browser behind the main window died: its control is dead for good. The page state
-/// goes back to before the first page, and a new control is made after `REBUILD_AFTER_MS`.
-/// Only the window: the backend and a running agent turn go on, and the page that loads
-/// again finds them.
-fn schedule_rebuild() {
-    let due = with(|u| {
+/// goes back to before the first page; the caller makes a new control after `REBUILD_AFTER_MS`
+/// ([`CrashStep::Rebuild`]). Only the window: the backend and a running agent turn go on, and
+/// the page that loads again finds them. False: a rebuild is under way, or Ducky is ending.
+fn begin_rebuild() -> bool {
+    with(|u| {
         if u.rebuilding || u.main.is_none() || u.end.is_some() {
             return false;
         }
@@ -898,12 +947,7 @@ fn schedule_rebuild() {
         u.record.stage("webview_rebuild");
         true
     })
-    .unwrap_or(false);
-    if due {
-        unsafe {
-            SetTimer(None, 0, REBUILD_AFTER_MS, Some(rebuild_main));
-        }
-    }
+    .unwrap_or(false)
 }
 
 unsafe extern "system" fn rebuild_main(_: HWND, _: u32, id: usize, _: u32) {
@@ -1079,6 +1123,25 @@ mod tests {
         assert!(!super::panes::call("js-1", "get_settings", &[]));
         assert!(!super::capture::call("js-1", "get_settings", &[]));
         assert!(super::panes::METHODS.contains(&"browser_pane_set_bounds"));
+    }
+
+    #[test]
+    fn the_backend_hears_of_a_crash_once_and_before_the_reload() {
+        use super::{crash_steps, CrashStep};
+        use window::recover::Failed;
+        assert_eq!(crash_steps(Failed::Reload, true), [CrashStep::TellBackend, CrashStep::Reload]);
+        assert_eq!(crash_steps(Failed::Rebuild, true), [CrashStep::TellBackend, CrashStep::Rebuild]);
+        for steps in [crash_steps(Failed::Reload, true), crash_steps(Failed::Rebuild, true)] {
+            assert_eq!(steps.iter().filter(|s| **s == CrashStep::TellBackend).count(), 1);
+            assert_eq!(steps[0], CrashStep::TellBackend, "told before the page loads again");
+        }
+        // Nothing reloads (over the budget, a rebuild under way, a GPU process that WebView2
+        // starts again itself): the backend is told nothing.
+        assert!(crash_steps(Failed::Reload, false).is_empty());
+        assert!(crash_steps(Failed::Rebuild, false).is_empty());
+        assert!(crash_steps(Failed::Ignore, true).is_empty());
+        assert!(crash_steps(Failed::Ignore, false).is_empty());
+        assert_eq!(super::WINDOW_CRASH_RELOAD, "window_crash_reload");
     }
 
     #[test]
