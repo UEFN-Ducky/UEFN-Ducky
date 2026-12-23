@@ -165,6 +165,11 @@ pub trait Checks {
     fn grant(&self, owner: &OwnerKey, grant: &str) -> bool;
     /// A cluster may start now; Err is the refusal with its fix.
     fn cluster(&self) -> Result<(), String>;
+    /// `image` (`ducky-<short>/<tag>`) is a build this chat made, as `sandbox_run` counts it
+    /// (`containers::run_name`). None counts until asked.
+    fn built(&self, _owner: &OwnerKey, _image: &str) -> bool {
+        false
+    }
 }
 
 /// Check `change` and run it as one journaled job (plus the last-good fallback when it
@@ -184,6 +189,7 @@ pub fn submit(ops: &Operations, checks: &dyn Checks, change: Change) -> Result<V
     if !NAME.is_match(&change.resource) {
         return Err(format!("{:?} is not a service name (lowercase letters, digits, . _ -)", change.resource));
     }
+    own_images(&change, checks)?;
     let payload = match &change.input {
         Input::None => None,
         Input::Compose { model, root, joined } => Some(compose_payload(model, root, joined, &change.owner)?),
@@ -230,6 +236,29 @@ pub fn submit(ops: &Operations, checks: &dyn Checks, change: Change) -> Result<V
         _ => None,
     };
     Ok(answer(&first, fallback.as_ref(), grant))
+}
+
+/// Another chat's built image (`ducky-<chat>/<tag>`) is refused as a single `sandbox_run`
+/// refuses it (`names::qualify`): a stack could otherwise run what another chat built. This
+/// chat's own images and public ones pass unchanged: the files run as they were written.
+fn own_images(change: &Change, checks: &dyn Checks) -> Result<(), String> {
+    use super::vm::names;
+    let built = |name: &str| checks.built(&change.owner, name);
+    match &change.input {
+        Input::None => Ok(()),
+        Input::Compose { model, .. } => {
+            for service in model.get("services").and_then(Value::as_object).into_iter().flatten().map(|(_, s)| s) {
+                // A `build:` service runs this chat's own build (`compose_payload` names it).
+                if service.get("build").is_some_and(Value::is_object) {
+                    continue;
+                }
+                let Some(image) = service.get("image").and_then(Value::as_str).filter(|i| !i.is_empty() && !i.contains("${")) else { continue };
+                names::qualify(&change.owner, image, &built)?;
+            }
+            Ok(())
+        }
+        Input::Kube { yaml, .. } => names::qualify_images(yaml, &change.owner, &built).map(drop),
+    }
 }
 
 /// The checked compose copy a job carries, made Ducky's as `stack_up` makes its own: every
@@ -366,6 +395,12 @@ impl Checks for ProdChecks {
             return Err(format!("the clusters budget ({need} MB) doesn't fit in this PC's {pc_mb} MB; lower it in Settings → Sandbox"));
         }
         Ok(())
+    }
+
+    /// A succeeded build of that target in the chat's history, or its `-rollback` (the
+    /// `previous_image` a rebuild answers): the rule `containers::run_name` runs by.
+    fn built(&self, owner: &OwnerKey, image: &str) -> bool {
+        super::builds::history(&owner.chat).records.iter().any(|r| r.result == "succeeded" && (r.target == image || super::vm::build::rollback_name(&r.target) == image))
     }
 }
 
@@ -1098,6 +1133,8 @@ mod tests {
         eng: Arc<Eng>,
         grants: HashSet<String>,
         cluster: Result<(), String>,
+        /// The chat's own succeeded builds.
+        built: Vec<String>,
     }
 
     impl Checks for Ck {
@@ -1110,6 +1147,9 @@ mod tests {
         fn cluster(&self) -> Result<(), String> {
             self.cluster.clone()
         }
+        fn built(&self, _: &OwnerKey, image: &str) -> bool {
+            self.built.iter().any(|b| b == image)
+        }
     }
 
     fn me() -> OwnerKey {
@@ -1119,7 +1159,7 @@ mod tests {
     fn setup(names: &[&str]) -> (Arc<Eng>, Arc<Operations>, Ck) {
         let eng = Eng::with(names);
         let ops = Arc::new(Operations::open(eng.clone(), Arc::new(MemJournal::default()), 2));
-        let ck = Ck { eng: eng.clone(), grants: HashSet::new(), cluster: Ok(()) };
+        let ck = Ck { eng: eng.clone(), grants: HashSet::new(), cluster: Ok(()), built: Vec::new() };
         (eng, ops, ck)
     }
 
@@ -1172,6 +1212,36 @@ mod tests {
     }
 
     #[test]
+    fn another_chats_image_in_a_compose_file_starts_nothing() {
+        let (eng, ops, mut ck) = setup(&[]);
+        let mine = crate::sandbox::vm::build::image_name(&me(), "api:1");
+        let theirs = crate::sandbox::vm::build::image_name(&OwnerKey::new("chat-9", "box-1"), "api:1");
+        let compose = |image: &str| Input::Compose { model: json!({"name": "shop", "services": {"web": {"image": "nginx:1.27"}, "api": {"image": image}}}), root: std::env::temp_dir(), joined: Vec::new() };
+        let mut c = change(Verb::Up, "shop", 0);
+        c.input = compose(&theirs);
+        let err = submit(&ops, &ck, c).unwrap_err();
+        assert!(err.contains(&theirs) && err.contains("not one of this chat's images") && err.contains("Build it here first"), "{err}");
+        assert!(eng.s().runs.is_empty() && ops.list("chat-1").is_empty(), "nothing started");
+        // The chat's own build and a public image run as before.
+        ck.built.push(mine.clone());
+        let mut c = change(Verb::Up, "shop", 0);
+        c.input = compose(&mine);
+        assert!(submit(&ops, &ck, c).is_ok());
+        assert_eq!(eng.s().runs.len(), 1);
+    }
+
+    #[test]
+    fn another_chats_image_in_a_kubernetes_file_starts_nothing() {
+        let (eng, ops, ck) = setup(&[]);
+        let theirs = crate::sandbox::vm::build::image_name(&OwnerKey::new("chat-9", "box-1"), "api:1");
+        let mut c = change(Verb::Up, "shop", 0);
+        c.input = Input::Kube { yaml: format!("apiVersion: v1\nkind: Pod\nmetadata:\n  name: shop\nspec:\n  containers:\n    - name: api\n      image: {theirs}\n"), dir: std::env::temp_dir() };
+        let err = submit(&ops, &ck, c).unwrap_err();
+        assert!(err.contains(&theirs) && err.contains("not one of this chat's images"), "{err}");
+        assert!(eng.s().runs.is_empty() && ops.list("chat-1").is_empty());
+    }
+
+    #[test]
     fn a_stale_grant_is_refused_without_naming_it_and_a_good_one_never_reaches_the_answer() {
         let (eng, ops, mut ck) = setup(&[]);
         let mut c = change(Verb::Pull, "cache", 0);
@@ -1198,7 +1268,7 @@ mod tests {
         let (eng, ops, _) = setup(&[]);
         eng.s().block = true;
         let pull = {
-            let (ops, ck) = (ops.clone(), Ck { eng: eng.clone(), grants: HashSet::new(), cluster: Ok(()) });
+            let (ops, ck) = (ops.clone(), Ck { eng: eng.clone(), grants: HashSet::new(), cluster: Ok(()), built: Vec::new() });
             std::thread::spawn(move || submit(&ops, &ck, change(Verb::Pull, "cache", 0)))
         };
         {

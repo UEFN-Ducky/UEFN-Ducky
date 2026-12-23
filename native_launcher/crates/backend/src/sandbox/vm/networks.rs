@@ -6,7 +6,8 @@
 //!
 //! Who sits on which network lives in one backend [`Ledger`] file (all chats); the names a
 //! chat joined live in its sandbox manifest (kind `network`), so a stack started later joins
-//! them too ([`remembered`]: `stacks` adds each to the stack's model as an external network).
+//! them too ([`verified`]: `stacks` adds each to the stack's model as an external network).
+//! A cleared chat leaves them all ([`leave_all`], from `teardown`).
 
 #![allow(clippy::disallowed_methods)] // sync code only (no async fn here): async callers wrap it in spawn_blocking
 
@@ -65,6 +66,13 @@ pub struct Seat {
 /// network name → chat id → that chat's seat.
 pub type Seats = BTreeMap<String, BTreeMap<String, Seat>>;
 
+/// The ledger's file name in the sandboxes folder.
+pub const LEDGER_FILE: &str = "networks.json";
+
+/// No VM to ask: a leave still gives the seat back, and every podman step fails on its own.
+pub struct NoVm;
+impl Commands for NoVm {}
+
 /// Every chat's seats, in one JSON file next to the sandboxes.
 pub struct Ledger {
     pub path: PathBuf,
@@ -73,6 +81,12 @@ pub struct Ledger {
 impl Ledger {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
+    }
+
+    /// The one ledger, beside `sandbox`: every chat's sandbox folder sits in `paths::root()`,
+    /// where the Sandbox tab keeps it too (`paths::root().join(LEDGER_FILE)`).
+    pub fn beside(sandbox: &Path) -> Self {
+        Self::new(sandbox.parent().map_or_else(paths::root, Path::to_path_buf).join(LEDGER_FILE))
     }
 
     pub fn read(&self) -> Seats {
@@ -180,25 +194,39 @@ pub fn leave<E: Commands + ?Sized>(engine: &E, ledger: &Ledger, me: &Chat, name:
         }
         Ok(empty)
     })?;
-    if last {
-        podman(engine, me.owner, &["network", "rm", &net])?;
-    }
+    // The seat is gone: the manifest says so too, even when the network itself can't go.
     if remembered(me.sandbox).iter().any(|n| n == name) {
         paths::record(me.sandbox, "network", json!({"action": "leave", "name": name}));
+    }
+    if last {
+        podman(engine, me.owner, &["network", "rm", &net])?;
     }
     Ok(json!({"ok": true, "network": name, "removed": last}))
 }
 
-/// `clear`: leave every network this chat joined.
-pub fn leave_all<E: Commands + ?Sized>(engine: &E, ledger: &Ledger, me: &Chat) -> Result<(), String> {
+/// Every network this chat is on by either record: its manifest or a seat.
+fn on_networks(ledger: &Ledger, me: &Chat) -> Vec<String> {
     let mut names = remembered(me.sandbox);
     names.extend(ledger.read().into_iter().filter(|(_, c)| c.contains_key(&me.owner.chat)).map(|(n, _)| n));
     names.sort();
     names.dedup();
-    for name in names {
-        leave(engine, ledger, me, &name)?;
+    names
+}
+
+/// The chat is on a shared network: a clear has seats to give back.
+pub fn on_any(ledger: &Ledger, me: &Chat) -> bool {
+    !on_networks(ledger, me).is_empty()
+}
+
+/// `clear`: leave every network this chat joined, the names it left. Each is tried: one that
+/// fails (the VM can't remove the network) never keeps the chat's seat on the others.
+pub fn leave_all<E: Commands + ?Sized>(engine: &E, ledger: &Ledger, me: &Chat) -> Result<Vec<String>, String> {
+    let names = on_networks(ledger, me);
+    let failed: Vec<String> = names.iter().filter_map(|name| leave(engine, ledger, me, name).err()).collect();
+    match failed.first() {
+        Some(first) => Err(first.clone()),
+        None => Ok(names),
     }
-    Ok(())
 }
 
 /// The networks this sandbox joined and hasn't left, from its manifest. S7.6 adds each to a
@@ -371,6 +399,25 @@ mod tests {
         assert_eq!(vm.jobs("rm"), [["network", "rm", "ducky-net-team-dev"]]);
         assert!(s.ledger.read().is_empty());
         assert!(vm.nets.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_clear_without_a_vm_still_gives_every_seat_back() {
+        let (s, vm) = (setup(), Vm::default());
+        join(&vm, &s.ledger, &s.chat(0), "solo", &[m("a-api", "api")]).unwrap();
+        join(&vm, &s.ledger, &s.chat(0), "team-dev", &[m("a-db", "db")]).unwrap();
+        join(&vm, &s.ledger, &s.chat(1), "team-dev", &[m("b-web", "web")]).unwrap();
+        assert!(on_any(&s.ledger, &s.chat(0)));
+        // The last one out of `solo` can't remove it with no VM: the other seat still goes.
+        assert!(leave_all(&NoVm, &s.ledger, &s.chat(0)).is_err());
+        assert!(!on_any(&s.ledger, &s.chat(0)), "no seat or remembered network left");
+        assert_eq!(status(&s.ledger, "a"), json!([]));
+        assert_eq!(status(&s.ledger, "b")[0]["other_chats"], json!([]), "the other chat no longer lists it");
+        // With a VM every leave works and the names come back.
+        let (t, vm) = (setup(), Vm::default());
+        join(&vm, &t.ledger, &t.chat(0), "solo", &[]).unwrap();
+        assert_eq!(leave_all(&vm, &t.ledger, &t.chat(0)).unwrap(), ["solo"]);
+        assert_eq!(Ledger::beside(&t.dirs[0]).path, t.ledger.path, "the ledger sits beside the sandboxes");
     }
 
     #[test]

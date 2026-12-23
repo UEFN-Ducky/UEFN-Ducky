@@ -1,7 +1,7 @@
 //! What ends when a chat's turn is cancelled, its sandbox is cleared, or Ducky shuts down.
 //!
 //! Only the chat's own things go: its terminals (by their folder inside its sandbox), its
-//! programs, its relay forwards, its worktrees and its VM box. Another chat's terminal or
+//! programs, its relay forwards, its worktrees, its VM box and its seats on shared networks. Another chat's terminal or
 //! program is never touched, nor any program Ducky didn't start. The sandbox folder itself
 //! is the caller's to remove (after this, so nothing still holds it).
 
@@ -94,6 +94,8 @@ async fn chat_with(api: Option<&Arc<Api>>, conv_id: &str, why: Why, sweep: Sweep
                 answer["box_error"] = json!(error);
             }
         }
+        // Other chats on a shared network stop listing a cleared one.
+        answer["networks_left"] = leave_networks(conv_id).await;
     }
     // After every stop (nothing walled still uses the folders), before the caller deletes
     // the sandbox. A sweep that fails is recorded; the teardown goes on.
@@ -186,6 +188,36 @@ async fn remove_box(conv_id: &str) -> Result<bool, String> {
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+/// Leave every shared network the chat is on (`networks::leave_all`). Nothing is asked of the
+/// VM when the chat has no seat; with no VM set up the seats still go back.
+async fn leave_networks(conv_id: &str) -> Value {
+    let Ok(sandbox) = paths::sandbox_dir(conv_id, false) else { return json!([]) };
+    let cid = conv_id.to_string();
+    let engine = || {
+        use super::vm::engine::{Driver, PodmanDriver};
+        PodmanDriver::for_this_ducky().set_up_before().then(super::vm::production).flatten()
+    };
+    tokio::task::spawn_blocking(move || leave_networks_in(&sandbox, &cid, engine)).await.unwrap_or_else(|error| json!({"error": error.to_string()}))
+}
+
+fn leave_networks_in(sandbox: &Path, conv_id: &str, engine: impl FnOnce() -> Option<Box<dyn super::vm::Engine>>) -> Value {
+    use super::vm::networks::{self, Chat, Ledger};
+    let ledger = Ledger::beside(sandbox);
+    let owner = super::vm::OwnerKey::new(conv_id, "network");
+    let me = Chat { owner: &owner, title: "", sandbox };
+    if !networks::on_any(&ledger, &me) {
+        return json!([]);
+    }
+    let left = match engine() {
+        Some(engine) => networks::leave_all(engine.as_ref(), &ledger, &me),
+        None => networks::leave_all(&networks::NoVm, &ledger, &me),
+    };
+    match left {
+        Ok(names) => json!(names),
+        Err(error) => json!({"error": error}),
+    }
 }
 
 #[cfg(test)]
@@ -311,6 +343,34 @@ mod tests {
         assert_eq!(answer["relays_closed"], json!(0));
         assert!(answer.get("terminals_closed").is_none());
         assert!(!TEST_BOXES.lock().unwrap().contains("teardown-no-api"));
+    }
+
+    #[test]
+    fn a_cleared_chat_gives_its_network_seats_back() {
+        use super::super::vm::networks::{self, Ledger, Seat, Seats};
+        let root = std::env::temp_dir().join(format!("ducky-teardown-net-{}", crate::api::uuid4()));
+        let (gone, stays) = (root.join("chat-gone"), root.join("chat-stays"));
+        std::fs::create_dir_all(&gone).unwrap();
+        std::fs::create_dir_all(&stays).unwrap();
+        paths::record(&gone, "network", json!({"action": "join", "name": "team-dev"}));
+        let seat = |title: &str| Seat { title: title.into(), members: Vec::new() };
+        let seats: Seats = [("team-dev".to_string(), [("chat-gone".to_string(), seat("Gone")), ("chat-stays".to_string(), seat("Stays"))].into_iter().collect())].into_iter().collect();
+        let ledger = Ledger::beside(&gone);
+        std::fs::write(&ledger.path, serde_json::to_vec(&seats).unwrap()).unwrap();
+        // No VM on this PC: the seat goes back all the same.
+        assert_eq!(leave_networks_in(&gone, "chat-gone", || None), json!(["team-dev"]));
+        assert_eq!(networks::status(&ledger, "chat-stays")[0]["other_chats"], json!([]), "the other chat no longer lists it");
+        assert_eq!(networks::status(&ledger, "chat-gone"), json!([]));
+        // A chat on no network asks no VM.
+        assert_eq!(leave_networks_in(&root.join("chat-none"), "chat-none", || panic!("no VM is asked")), json!([]));
+        let _ = std::fs::remove_dir_all(&root);
+        // A clear runs it, in the box step that only a clear has.
+        let source = include_str!("teardown.rs");
+        let chat = &source[source.find("async fn chat_with(").unwrap()..];
+        let chat = &chat[..chat.find("\n}\n").unwrap()];
+        let (boxed, left) = (chat.find("if todo.vm_box {").unwrap(), chat.find("leave_networks(conv_id).await").unwrap());
+        assert!(boxed < left && left < chat.find("if todo.sweep {").unwrap());
+        assert!(!steps(Why::Cancel).vm_box && !steps(Why::Shutdown).vm_box, "a cancel or a quit keeps the seats");
     }
 
     #[test]

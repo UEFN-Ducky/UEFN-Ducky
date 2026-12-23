@@ -709,7 +709,10 @@ fn check(ctx: &Ctx, file: &str, name: &str, project: &str) -> Value {
         Ok(model) => model,
         Err(why) => return failed(&format!("The compose file didn't resolve: {why}"), "invalid_file"),
     };
-    let joined = networks::remembered(ctx.sandbox);
+    // Seated in the ledger as well as remembered here: a copied manifest alone joins nothing.
+    let owner = agent_actions::owner(ctx.me);
+    let me = networks::Chat { owner: &owner, title: "", sandbox: ctx.sandbox };
+    let joined = networks::verified(&networks::Ledger::beside(ctx.sandbox), &me);
     let (mut checked, binds) = match stack_check::check_compose(&model, ctx.sandbox, &joined).and_then(|checked| Ok((checked, stack_check::host_binds(&model, ctx.sandbox)?))) {
         Ok(both) => both,
         Err(why) => return failed(&why, "not_allowed"),
@@ -1694,6 +1697,32 @@ mod tests {
         assert_eq!(first["ok"], true, "{first}");
         let revision = first["revision"].as_str().unwrap().to_string();
         stack_up(&ctx(w, r, CapsLevel::Total), "work/compose.yaml", "shop", &revision)
+    }
+
+    /// The networks the compose `up` was handed.
+    fn ran_networks(r: &FakeRunner) -> Value {
+        let calls = r.calls();
+        let (_, stdin) = calls.iter().rev().find(|(args, _)| args.contains(&"up".to_string())).expect("an up ran");
+        serde_json::from_slice::<Value>(stdin.as_ref().unwrap()).unwrap()["networks"].clone()
+    }
+
+    #[test]
+    fn a_stack_joins_only_the_shared_networks_its_chat_is_seated_on() {
+        let remember = |w: &World| crate::sandbox::paths::record(&w.sandbox, "network", json!({"action": "join", "name": "team-dev"}));
+        // A manifest line alone (a copied sandbox): the stack is not put on the network.
+        let copied = world("net-copied");
+        remember(&copied);
+        let r = runner();
+        assert_eq!(up(&copied, &r)["ok"], true);
+        assert!(ran_networks(&r).get("ducky-net-team-dev").is_none(), "{}", ran_networks(&r));
+        // Remembered and seated: it is.
+        let seated = world("net-seated");
+        remember(&seated);
+        let seats: networks::Seats = [("team-dev".to_string(), [(CHAT.to_string(), networks::Seat::default())].into_iter().collect())].into_iter().collect();
+        std::fs::write(networks::Ledger::beside(&seated.sandbox).path, serde_json::to_vec(&seats).unwrap()).unwrap();
+        let r = runner();
+        assert_eq!(up(&seated, &r)["ok"], true);
+        assert_eq!(ran_networks(&r)["ducky-net-team-dev"], json!({"external": true, "name": "ducky-net-team-dev"}));
     }
 
     #[test]
