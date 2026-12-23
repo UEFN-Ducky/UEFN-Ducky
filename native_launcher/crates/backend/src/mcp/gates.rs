@@ -466,8 +466,8 @@ fn note_streak(conv_id: &str, name: &str, result: &Value, ok: bool) {
         return;
     }
     let error = first_text(result);
-    // The person's Stop is not the tool failing.
-    if error.trim() == "Cancelled" {
+    // The person's Stop is not the tool failing, and neither is work that still goes on.
+    if error.trim() == "Cancelled" || says_busy(&error) {
         return;
     }
     let times = lanes::note_failure(conv_id, name, &streak_error(&error));
@@ -475,6 +475,12 @@ fn note_streak(conv_id: &str, name: &str, result: &Value, ok: bool) {
         return;
     }
     leave_note(conv_id, lanes::stop_words(name, times, schema_of(name).as_ref()));
+}
+
+/// A JSON answer of `"code": "busy"`: the work goes on by itself and the agent is told to call
+/// again (`sandbox_stack_up` while the VM wakes), so STOP under it would say the opposite.
+fn says_busy(text: &str) -> bool {
+    serde_json::from_str::<Value>(text.trim()).is_ok_and(|answer| answer["code"] == "busy")
 }
 
 /// What a failure says, for its streak. [`lanes::normalize_error`] drops quoted text, which in
@@ -948,6 +954,24 @@ mod tests {
         }
         assert_eq!(streak_error(r#"{"ok": false, "why": "busy"}"#), r#"{ ok : false,  why :  busy }"#);
         assert_eq!(streak_error("ERROR: 'x' missing"), "ERROR: 'x' missing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_busy_answer_that_asks_for_another_call_is_never_told_to_stop() {
+        // macOS walls vm-x64-data-a, Dec 23 2026: the VM woke for minutes, and the third "call
+        // sandbox_stack_up again in a minute" came with "Do not call it again" below it.
+        let (api, dir) = question_api();
+        let conv = format!("hammer-busy-{}", crate::api::uuid4());
+        let tool = "sandbox_stack_up";
+        let busy = json!({"ok": false, "error": crate::sandbox::tools::STACK_STILL_RUNNING, "code": "busy", "as_of_ms": 1}).to_string();
+        for _ in 0..5 {
+            assert_eq!(answer_of(&api, &conv, tool, json!({}), &busy, false).await, std::slice::from_ref(&busy));
+        }
+        let refused = r#"{"ok": false, "error": "The file is not a compose file.", "code": "bad_file"}"#;
+        for n in 1..=3 {
+            assert_eq!(answer_of(&api, &conv, tool, json!({}), refused, false).await.len(), if n == 3 { 2 } else { 1 }, "a real failure still counts");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
