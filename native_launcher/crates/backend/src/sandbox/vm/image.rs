@@ -264,10 +264,13 @@ fn build(engine: &dyn Commands, os: &BoxOs, tag: &str) -> Result<BoxImage, Strin
     // pausing a container needs cgroup rights a rootless machine may not have.
     let commit = ["commit", "--pause=false", "--change", workdir.as_str(), "--change", r#"CMD ["bash"]"#, id.as_str(), tag];
     let ok = |(code, last): (i32, String)| if code == 0 { Ok(last) } else { Err(last) };
-    let built = if code != 0 {
+    // An attached `run` waits for its container over the VM connection: when that drops
+    // (`wait for container: …/wait": EOF`) the install still runs in the VM, so it is waited
+    // for like any other, never taken for a failed install.
+    let built = if code != 0 && !dropped(&last) {
         Err(last)
     } else if id.is_empty() {
-        Err("its build container is gone".to_string())
+        Err(if code != 0 { last } else { "its build container is gone".to_string() })
     } else {
         ended(engine, &id)
             .and_then(ok)
@@ -291,13 +294,17 @@ fn ended(engine: &dyn Commands, id: &str) -> Result<(i32, String), String> {
     let mut drops = 0;
     loop {
         let (code, last) = run(engine, "wait", "podman", &["wait", id], BUILD_TIMEOUT)?;
-        let dropped = last.ends_with(": EOF") || ["connection reset", "connection refused", "broken pipe"].iter().any(|w| last.contains(w));
-        if code == 0 || !dropped || drops == DROPS {
+        if code == 0 || !dropped(&last) || drops == DROPS {
             return Ok((code, last));
         }
         drops += 1;
         std::thread::sleep(LOOK);
     }
+}
+
+/// A Podman answer that lost its connection to the VM, not one about the container.
+fn dropped(last: &str) -> bool {
+    last.ends_with(": EOF") || ["connection reset", "connection refused", "broken pipe"].iter().any(|w| last.contains(w))
 }
 
 /// How another process's build of the same image ended, for a caller that found the name taken.
@@ -413,6 +420,8 @@ mod tests {
         own: Mutex<Option<String>>,
         /// `wait` calls that lose their connection.
         drops: Mutex<u32>,
+        /// The install's attached `run` loses its connection (after making its container).
+        run_drops: Mutex<bool>,
     }
 
     impl Podman {
@@ -425,6 +434,7 @@ mod tests {
                 held: Mutex::new(None),
                 own: Mutex::new(None),
                 drops: Mutex::new(0),
+                run_drops: Mutex::new(false),
             }
         }
         fn count(&self, first: &str) -> usize {
@@ -482,6 +492,9 @@ mod tests {
                         return ok(125, "", &taken);
                     }
                     *self.own.lock().unwrap() = Some(label.to_string());
+                    if std::mem::take(&mut *self.run_drops.lock().unwrap()) {
+                        return ok(125, "Get:1 http://deb.debian.org\n", "Error: wait for container: Post \"http://d/v6.2.1/libpod/containers/c0ffee/wait\": EOF\n");
+                    }
                     let mut fails = self.fail_builds.lock().unwrap();
                     if *fails > 0 {
                         *fails -= 1;
@@ -595,6 +608,18 @@ mod tests {
         *gone.drops.lock().unwrap() = u32::MAX;
         assert!(ensure_box_image(&gone).unwrap_err().ends_with("/wait\": EOF"));
         assert_eq!((gone.count("wait"), gone.count("commit")), (1 + DROPS as usize, 0));
+        // Windows walls fixtures-x64, Dec 23 2026: the install's own attached `run` lost the
+        // connection, which was taken for a failed install. Its container is waited for.
+        let attached = Podman::new(&[], 0);
+        *attached.run_drops.lock().unwrap() = true;
+        *attached.drops.lock().unwrap() = 1;
+        assert_eq!(ensure_box_image(&attached), Ok(BoxImage::Ready(box_image())));
+        assert_eq!((attached.count("run"), attached.count("wait"), attached.count("commit")), (1, 2, 1), "one install, waited for, committed");
+        // A real install failure still fails, never waited for.
+        let failed = Podman::new(&[], 1);
+        assert!(ensure_box_image(&failed).unwrap_err().contains("temporary failure resolving"));
+        assert_eq!(failed.count("wait"), 0);
+        assert!(dropped("Error: wait for container: Post \"http://d/x/wait\": EOF") && !dropped("E: Unable to fetch some archives"));
     }
 
     #[test]
