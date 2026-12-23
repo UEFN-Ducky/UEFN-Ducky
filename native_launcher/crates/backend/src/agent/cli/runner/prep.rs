@@ -2,8 +2,8 @@
 //! session it resumes, the pictures and history it is handed, and the lines put before the
 //! message. The chat comes in as its stored document.
 //!
-//! ponytail: `_normalize_launch_model`'s plugin hook (`register_coding_agent(normalize_model=…)`)
-//! runs in the plugin sidecar; [`launch_model`] is its fallback, used when no hook answers.
+//! `_normalize_launch_model`'s plugin hook (`register_coding_agent(normalize_model=…)`) runs
+//! in the plugin host with the real turn; [`launch_model`] is its fallback when no hook answers.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};

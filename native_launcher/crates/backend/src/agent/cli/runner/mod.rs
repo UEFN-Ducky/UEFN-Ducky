@@ -6,11 +6,13 @@
 //! [`Adapter`] here. The pieces other ports build come in as [`Setup`]: the system prompt
 //! and skill packs, the skill and memory hints, the `uefn` server block, the run's identity.
 //!
-//! ponytail: the plugin's own hooks (`before_launch` for a login, `on_needs_login`,
-//! `thinking_env`, `normalize_model`, `request_stop`) run in the plugin sidecar and are not
-//! called here; nor are the live-run set, the steer binding, the live writer and
-//! `record_external_edits`, which belong to the panel's turn code. Linux/macOS PATH lookup
-//! for the CLI is the adapter's.
+//! A chat's real coding turn runs in the plugin host (`agent/turn/chat.rs`
+//! `coding_agent_turn`), and the host's `run_coding_agent_message` calls the plugin's own
+//! hooks there: `before_launch` (login), `on_needs_login`, `thinking_env` (`_thinking_env`),
+//! `normalize_model` (`_normalize_launch_model`) and `request_stop` (`_register_stop`).
+//! This runner is the parity copy, so it calls none of them; nor the live-run set, the steer
+//! binding, the live writer and `record_external_edits`, which belong to the panel's turn
+//! code. Linux/macOS PATH lookup for the CLI is the adapter's.
 
 pub mod checkpoint;
 pub mod prep;

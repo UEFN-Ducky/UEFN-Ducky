@@ -242,10 +242,13 @@ fn like_lead(live: &Live, model: &str, lead: Option<&Value>) -> String {
 }
 
 /// `_leader_agent_ok`: a seat refused on the coding agent its leader runs now is fine.
-/// ponytail: the agent's model aliases (`normalize_model`) are not applied here.
+/// The agent's own names (`normalize_model`, e.g. `default` → `auto`) are put right first,
+/// so the seat launches on the model the agent knows, as a resolved pick would.
 fn leader_agent_ok(live: &Live, err: &Refusal, leader: &Value) -> Option<Choice> {
     let (backend, model) = err.requested.trim().split_once(':')?;
     let (backend, model) = (backend.trim().to_lowercase().replace('-', "_"), model.trim());
+    let alias = live.catalog.aliases.get(&backend).and_then(|names| names.get(model)).map(|to| to.trim()).filter(|to| !to.is_empty());
+    let model = alias.unwrap_or(model);
     if model.is_empty() || model.eq_ignore_ascii_case("default") || !live.catalog.coding_agents.contains(&backend) {
         return None;
     }
@@ -803,5 +806,21 @@ mod tests {
         assert!(leader_agent_ok(&live, &err("claude_code:haiku", "Model gone"), &leader).is_none());
         assert!(leader_agent_ok(&live, &err("codex:opus", "Coding agent"), &leader).is_none());
         assert!(leader_agent_ok(&live, &err("opus", "Coding agent"), &leader).is_none());
+    }
+
+    #[test]
+    fn a_seat_on_the_leaders_agent_launches_on_the_agents_own_model_name() {
+        let live: Live = serde_json::from_value(json!({
+            "coding_agents": ["cursor"], "agents": {"cursor": {"models": ["auto"]}},
+            "aliases": {"cursor": {"default": "auto", "sonnet": "claude-4-sonnet"}},
+        }))
+        .unwrap_or_default();
+        let leader = json!({"coding_agent": "cursor", "model": "auto"});
+        let err = |requested: &str| Refusal { code: "x", message: "Coding agent cursor is unavailable".into(), requested: requested.into(), from_default: false };
+        let seat = leader_agent_ok(&live, &err("cursor:sonnet"), &leader).expect("the leader's agent is trusted");
+        assert_eq!((seat.model.as_str(), seat.selection.as_str()), ("claude-4-sonnet", "cursor:claude-4-sonnet"));
+        let seat = leader_agent_ok(&live, &err("cursor:default"), &leader).expect("default is the agent's auto");
+        assert_eq!(seat.model, "auto");
+        assert_eq!(leader_agent_ok(&live, &err("cursor:gpt"), &leader).map(|c| c.model), Some("gpt".into()));
     }
 }
