@@ -18,136 +18,48 @@
 #   later  kept on purpose (say for what)
 #   ?      nobody has looked yet; the check fails while one is left
 
-api/account_vault.rs::OsSeal | ?
-api/account_vault.rs::hello_available | ?
-api/account_vault.rs::keep_logins | ?
-api/account_vault.rs::keeps_logins | ?
-api/app_info_drop.rs::CHAT_ATTACH_TARGET | ?
-api/app_info_drop.rs::Dropped | ?
-api/app_info_drop.rs::OPEN_EXTERNAL_TARGET | ?
-api/app_info_drop.rs::TARGET | ?
-api/app_info_drop.rs::file_drop_import | ?
-api/app_info_drop.rs::or_list | ?
-api/app_info_drop.rs::read_import_drop_target | ?
-api/app_info_drop.rs::route | ?
-api/app_info_drop.rs::set_import_drop_target | ?
-api/app_info_drop.rs::target | ?
-api/app_info_panel.rs::create_panel_archive | ?
-api/app_info_translation.rs::Batch | ?
-api/app_info_translation.rs::MAX_BATCH | ?
-api/app_info_translation.rs::PLUGIN_ID | ?
-api/app_info_translation.rs::SYSTEM | ?
-api/app_info_translation.rs::merge_cache | ?
-api/app_info_translation.rs::normalize_strings | ?
-api/app_info_translation.rs::parse_batch_response | ?
-api/app_info_translation.rs::run_translate_ui_batch | ?
-api/app_info_translation.rs::strip_fences | ?
-api/app_info_translation.rs::user_prompt | ?
-api/health.rs::by_pid | ?
-api/health.rs::check | ?
-api/health.rs::strings | ?
-api/health.rs::table_of | ?
-api/health_admission.rs::DUCKY_LABEL | ?
-api/health_admission.rs::FLOOR | ?
-api/health_admission.rs::FLOOR_EVERY | ?
-api/health_admission.rs::GB | ?
-api/health_admission.rs::MIN_START_FREE_GB | ?
-api/health_admission.rs::NOT_PROGRAMS | ?
-api/health_admission.rs::ROLES | ?
-api/health_admission.rs::ROLE_TTL | ?
-api/health_admission.rs::RUNNING | ?
-api/health_admission.rs::START_FREE_GB | ?
-api/health_admission.rs::START_FREE_SHARE | ?
-api/health_admission.rs::WARNED | ?
-api/health_admission.rs::biggest | ?
-api/health_admission.rs::counts | ?
-api/health_admission.rs::default_min_free_gb | ?
-api/health_admission.rs::describe | ?
-api/health_admission.rs::free_memory_gb | ?
-api/health_admission.rs::holds | ?
-api/health_admission.rs::may_start | ?
-api/health_admission.rs::min_free_gb | ?
-api/health_admission.rs::release | ?
-api/health_admission.rs::role | ?
-api/health_admission.rs::round | ?
-api/health_admission.rs::running | ?
-api/health_admission.rs::snapshot | ?
-api/health_admission.rs::total_memory_gb | ?
-api/health_admission.rs::warning | ?
-api/reports.rs::check | ?
-api/reports_boot.rs::check | ?
-api/reports_minidump.rs::check | ?
-api/reports_minidump.rs::to_json | ?
-api/reports_perf.rs::MAX_PENDING_ROWS | ?
-api/reports_perf.rs::MAX_SESSIONS | ?
-api/reports_perf.rs::PLUGIN_REPLY_BIG_BYTES | ?
-api/reports_perf.rs::QUEUE_DEPTH_NOTABLE | ?
-api/reports_perf.rs::REPORT_INTERVAL | ?
-api/reports_perf.rs::RING_SIZE | ?
-api/reports_perf.rs::WRITE_NOW_KINDS | ?
-api/reports_perf.rs::notable | ?
-api/reports_perf.rs::plugin_rpc_source | ?
-api/reports_perf.rs::prune_sessions | ?
-api/reports_perf.rs::record | ?
-api/reports_perf.rs::slow_ms | ?
-api/reports_perf.rs::tick | ?
-api/reports_perf.rs::trace_big_plugin_reply | ?
-api/router.rs::REQUIRE_SECRET_PATH | ?
-api/router.rs::confirm_ui_port | ?
-api/router.rs::in_contract | ?
-api/router.rs::name | ?
-api/router.rs::reaches | ?
-api/router.rs::switch_on_now | ?
-api/router.rs::window_methods | ?
-api/update.rs::probe | ?
-api/update_stage.rs::feed_update | ?
-api/usage.rs::probe | ?
-api/usage_events.rs::CMD_RULES | ?
-api/usage_events.rs::COMMAND_TOOLS | ?
-api/usage_events.rs::GATEWAY_RESULTS | ?
-api/usage_events.rs::GPU_TOPS | ?
-api/usage_events.rs::NORMAL_STOPS | ?
-api/usage_events.rs::SKILL_TOOLS | ?
-api/usage_events.rs::WALLS_SEEN | ?
-api/usage_events.rs::WHY_WORDS | ?
-api/usage_events.rs::backend_word | ?
-api/usage_events.rs::cmd_kind | ?
-api/usage_events.rs::error | ?
-api/usage_events.rs::first_for | ?
-api/usage_events.rs::gateway_connect | ?
-api/usage_events.rs::gateway_response | ?
-api/usage_events.rs::gateway_result | ?
-api/usage_events.rs::gateway_turn_fail | ?
-api/usage_events.rs::gpu_full | ?
-api/usage_events.rs::gpu_props | ?
-api/usage_events.rs::last_failed | ?
-api/usage_events.rs::limits_props | ?
-api/usage_events.rs::login | ?
-api/usage_events.rs::plugin_installed | ?
-api/usage_events.rs::plugin_removed | ?
-api/usage_events.rs::popup | ?
-api/usage_events.rs::probe | ?
-api/usage_events.rs::remote_connect | ?
-api/usage_events.rs::remote_events | ?
-api/usage_events.rs::remote_keys | ?
-api/usage_events.rs::remote_link | ?
-api/usage_events.rs::remote_outcome | ?
-api/usage_events.rs::sandbox_limits_set | ?
-api/usage_events.rs::sandbox_seen | ?
-api/usage_events.rs::sandbox_vm | ?
-api/usage_events.rs::sandbox_walls | ?
-api/usage_events.rs::stop_word | ?
-api/usage_events.rs::time_bucket | ?
-api/usage_events.rs::tool_done | ?
-api/usage_events.rs::turn_waits | ?
-api/usage_events.rs::uefn_mode | ?
-api/usage_events.rs::ui_crash | ?
-api/usage_events.rs::vm_props | ?
-api/usage_events.rs::walls_failed | ?
-api/usage_events.rs::walls_failed_props | ?
-api/usage_events.rs::walls_props | ?
-api/usage_events.rs::why_word | ?
-api/usage_events.rs::workflow_done | ?
+api/account_vault.rs::OsSeal | os: Linux (and macOS builds), the sealer default_sealer picks off Windows; the whole-app check is built on Windows
+api/account_vault.rs::hello_available | test: only Python's test_browser_vault.py / test_browser_vault_linux.py ever asked it; no screen did
+api/account_vault.rs::keep_logins | old: the page passes the Browser's keepLogins pref to browser_pane_open, and native_launcher/app/src/browser_pane.rs pick_profile decides from it
+api/account_vault.rs::keeps_logins | old: as keep_logins, the page reads the pref itself (plugin-ui/bridge.ts:839)
+api/app_info_drop.rs | lost: files dropped onto Ducky's window go nowhere (no import into the project, no attach to the chat, no open); the old window installed the drop handler in frontend/ui_web/webview_app.py:818 (file_drop_import.py _on_drop)
+api/app_info_panel.rs::create_panel_archive | test: only tests/ensure_panel.rs builds a zip with it; a release's panel-dist.zip is made by the Python build (build/build_exes.py:775, panel_assets.create_panel_archive)
+api/app_info_translation.rs | host: translating the app's words runs in the plugin host (plugin_host/llm.py:105 translate_batch_work -> backend/tools/integrations/translation_service.py run_translate_ui_batch)
+api/health.rs::by_pid | test: only check (the parity route /__rs/health/<what>) reaches it
+api/health.rs::check | test: the parity tests' way in
+api/health.rs::strings | test: only check reaches it
+api/health.rs::table_of | test: only check reaches it
+api/health_admission.rs | lost: when free RAM drops under the warning line, a team member's turn starts with no "Low RAM: x GB of y GB free. Biggest users: ..." warning, and the seat queue's Slots has no member-slot count (panel_chats/seat_queue.rs Hand-off); the old app called admission.may_start / holds / release from frontend/ui_web/agent_turns/pending.py:102-103 and :361, and seat_queue.py:187-195, :309, :366
+api/reports.rs::check | test: the parity tests' way in
+api/reports_boot.rs::check | test: the parity tests' way in
+api/reports_minidump.rs::check | test: the parity tests' way in
+api/reports_minidump.rs::to_json | test: only check reaches it
+api/reports_perf.rs::MAX_PENDING_ROWS | lost: as record
+api/reports_perf.rs::PLUGIN_REPLY_BIG_BYTES | lost: as trace_big_plugin_reply
+api/reports_perf.rs::QUEUE_DEPTH_NOTABLE | lost: as record
+api/reports_perf.rs::REPORT_INTERVAL | lost: as tick
+api/reports_perf.rs::RING_SIZE | lost: as record
+api/reports_perf.rs::WRITE_NOW_KINDS | lost: as record
+api/reports_perf.rs::notable | lost: as record
+api/reports_perf.rs::plugin_rpc_source | lost: as trace_big_plugin_reply
+api/reports_perf.rs::record | lost: nothing feeds the trace ring, so ducky_perf_report always answers ring_size 0 with no kinds, no slowest calls and no hints (crate::perf::trace stores rows only and keeps no ring); the old app traced into it from everywhere through frontend/perf_trace.py trace (started in webview_app.py:215, :488, :908)
+api/reports_perf.rs::slow_ms | lost: as record
+api/reports_perf.rs::tick | lost: latest-report is never refreshed every 15 s or at exit, only when ducky_perf_report is called; the old app ran it from perf_trace.py:180 and atexit (perf_trace.py:143)
+api/reports_perf.rs::trace_big_plugin_reply | lost: a plugin panel reply over 64 KB leaves no ui_js_big row, so the per-process report's ui_js_big_top is always empty; the old app called it from frontend/ui_web/panel_api_store.py:1466
+api/router.rs::REQUIRE_SECRET_PATH | old: as switch_on_now
+api/router.rs::confirm_ui_port | old: as switch_on_now
+api/router.rs::in_contract | test: only the tests that hold every method against api_contract.json call it
+api/router.rs::name | test: only reaches calls it
+api/router.rs::reaches | test: GET /__rs/api/methods, for the parity tests' deny-list check
+api/router.rs::switch_on_now | old: the local-secret guard is on from the start on every OS (lib.rs serve -> require_local_secret(secret_if_required())), so the first "Allow local servers" has nothing to switch on; set_first_allow_hook has no caller either
+api/router.rs::window_methods | old: lib.rs hello_line builds the window-only list itself
+api/update.rs::probe | test: the parity tests' way in
+api/update_stage.rs::feed_update | old: api/update.rs has its own feed_update, used at :387 and :566
+api/usage.rs::probe | test: the parity tests' way in
+api/usage_events.rs::GPU_TOPS | lost: as gpu_full
+api/usage_events.rs::gpu_full | lost: the site never gets pc.gpu_full, and nothing watches graphics memory any more (no "graphics memory almost full" notice; api/health/findings.rs names none); the old app sent it from frontend/low_memory.py:368 in its watcher
+api/usage_events.rs::gpu_props | lost: as gpu_full
+api/usage_events.rs::probe | test: the parity tests' way in
 app_services/agent_crash_log.rs::read_crashes | ?
 app_services/mod.rs::probe | ?
 app_services/mod.rs::routes | ?
