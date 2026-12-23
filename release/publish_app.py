@@ -51,7 +51,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BASE = "https://uefnducky.org"
@@ -409,12 +409,15 @@ def write_version(version: str) -> None:
     INIT_PY.write_text(text[: m.start(2)] + version + text[m.end(2) :], encoding="utf-8")
 
 
-def _store_feed(base: str, os_name: str = "") -> dict | None:
-    """Public collect/app-version — no API key required. ``os_name``: that system's own release."""
+def _store_feed(base: str, name: str = "") -> dict | None:
+    """Public collect/app-version — no API key required. ``name``: one build's own release
+    (``linux-arm64``), or what an app that says only its system hears of (``linux``: the newest
+    version both chips have)."""
     url = base.rstrip("/") + "/api/v1/plugins/uefn-ducky-store/collect/app-version"
+    os_name, _, arch = name.partition("-")
     req = urllib.request.Request(
         url,
-        data=json.dumps({"os": os_name} if os_name else {}).encode(),
+        data=json.dumps({key: value for key, value in (("os", os_name), ("arch", arch)) if value}).encode(),
         headers={
             "Accept": "application/json",
             "Content-Type": "application/json",
@@ -448,19 +451,19 @@ def _store_feed(base: str, os_name: str = "") -> dict | None:
     return best or None
 
 
-def fetch_store_version(base: str, os_name: str = "windows") -> str | None:
-    """The version ``os_name``'s apps see. Windows, Linux and macOS ship on their own."""
-    feed = _store_feed(base, os_name) or {}
+def fetch_store_version(base: str, name: str = "windows-x64") -> str | None:
+    """The version ``name``'s apps see. Every system and chip ships on its own."""
+    feed = _store_feed(base, name) or {}
     return str(feed.get("currentVersion") or feed.get("version") or "").strip() or None
 
 
 def newest_store_version(base: str) -> str | None:
-    """The newest version any system has: the next release of any of them goes past it, so one
-    version number is never two different builds."""
+    """The newest version any system or chip has: the next release of any of them goes past it, so
+    one version number is never two different builds."""
     feed = _store_feed(base) or {}
-    platforms = feed.get("platforms") if isinstance(feed.get("platforms"), dict) else {}
+    live = [version for key in ("platforms", "chips") if isinstance(feed.get(key), dict) for version in feed[key].values()]
     newest = None
-    for raw in (feed.get("currentVersion") or feed.get("version"), *platforms.values()):
+    for raw in (feed.get("currentVersion") or feed.get("version"), *live):
         with contextlib.suppress(ValueError):
             if raw and (newest is None or parse_version_tuple(str(raw)) > parse_version_tuple(newest)):
                 newest = str(raw).strip()
@@ -889,12 +892,11 @@ def linux_repo_files(folder: Path = LINUX_REPO) -> dict[str, Path]:
     return files
 
 
-def _stamp_release(named: Path, rel: str, version: str) -> None:
+def _stamp_release(named: Path, rel: str, stamp: str) -> None:
     """Give the two repo files whose bytes never change a line naming this release. core
     keys its upload job by sha256 and answers an old finished job (no fileId) for bytes it
     saw before whose file is gone, so an unchanged file never lands again."""
     # ponytail: fixes the two known unchanging files; core forgetting old jobs is the real fix.
-    stamp = f"UEFN Ducky {version}"
     if rel == "rpm/uefn-ducky.repo":
         with named.open("a", encoding="utf-8", newline="\n") as fh:
             fh.write(f"# {stamp}\n")
@@ -905,8 +907,9 @@ def _stamp_release(named: Path, rel: str, version: str) -> None:
 
 
 def publish_linux_repo(base: str, api_key: str, version: str, folder: Path = LINUX_REPO,
-                       channel: str = "stable") -> dict | None:
-    """Upload each repo file under a name unique to this release, then swap the live repo
+                       channel: str = "stable", tag: str = "") -> dict | None:
+    """Upload each repo file under a name unique to this release (``tag``: and to this upload,
+    as the second chip of one version uploads the repo again), then swap the live repo
     with one uds_linux_repo call. ``None`` without a repo (Windows-only release) or on beta
     (apt/dnf follow stable). Any failed upload or a refused swap raises, so
     uds_app_release never runs on a half repo."""
@@ -922,11 +925,11 @@ def publish_linux_repo(base: str, api_key: str, version: str, folder: Path = LIN
     with tempfile.TemporaryDirectory(prefix="ducky-linux-repo-") as tmp:
         for rel, path in files.items():
             # A reused name would overwrite the live file before the swap.
-            named = Path(tmp) / store_upload_name(version, rel)
+            named = Path(tmp) / store_upload_name(version, f"{tag}-{rel}" if tag else rel)
             if named.exists():
                 raise SystemExit(f"linux repo path {rel!r}: its Store name {named.name} is taken by another file")
             shutil.copyfile(path, named)
-            _stamp_release(named, rel, version)
+            _stamp_release(named, rel, f"UEFN Ducky {version} {tag}".strip())
             print(f"  uploading repo file {rel}")
             url = _uploaded_url(upload_app_release(base, api_key, named), named, sha256_file(named))
             ids[rel] = url.split("/")[-2]
@@ -941,65 +944,137 @@ def publish_linux_repo(base: str, api_key: str, version: str, folder: Path = LIN
 # uds_app_release's channels: beta has its own record, stable is what every client reads.
 RELEASE_CHANNELS = ("beta", "stable")
 
-# One release per system, each with its own version: `all` is the old one-for-everyone release.
-RELEASE_PLATFORMS = ("all", "windows", "linux", "macos")
-# What a system's release must carry: a file missing here would leave those PCs with no update.
+# One release per system and chip, each with its own version, and what it must carry: a file
+# missing here would leave those PCs with no update.
 REQUIRED_ASSETS = {
-    "linux": {("x64", "appimage"), ("arm64", "appimage"), ("x64", "deb"), ("arm64", "deb"), ("x64", "rpm")},
-    "macos": {("arm64", "dmg"), ("x64", "dmg"), ("arm64", "app-zip"), ("x64", "app-zip")},
+    "windows-x64": {"setup", "update"},
+    "windows-arm64": {"setup"},
+    "linux-x64": {"appimage", "deb", "rpm", "flatpak"},
+    "linux-arm64": {"appimage", "deb", "rpm"},
+    "macos-x64": {"dmg", "app-zip"},
+    "macos-arm64": {"dmg", "app-zip"},
 }
+# `all` is the old one-for-everyone release, packed on a PC.
+RELEASE_PLATFORMS = ("all", *REQUIRED_ASSETS)
 
 
-def require_store_with_platforms(base: str) -> None:
-    """A Store plugin from before the split replaces every system's files with this release's:
-    a Windows release would take the Linux and Mac downloads off the site."""
-    if not isinstance((_store_feed(base) or {}).get("platforms"), dict):
-        raise SystemExit("The Store can't release one system on its own yet: release uefn-ducky-store first.")
+def release_files(name: str, version: str, linux: Path = LINUX_DIST, mac: Path = MACOS_DIST,
+                  dist: Path = ROOT / "dist") -> list[dict]:
+    """The files of ``name``'s release, ``{path, sig, os, arch, package}`` each. Refuses when one
+    is missing, or when a package of another version or chip lies beside them."""
+    os_name, arch = name.split("-")
+    if os_name == "windows":
+        files = {"setup": dist / f"UEFN-Ducky-Setup-{version}.exe", "update": dist / f"UEFN-Ducky-Update-{version}.zip"}
+        if arch == "arm64":
+            files = {"setup": dist / arm64_setup_path(version).name}
+        found = [{"path": path, "sig": None, "os": os_name, "arch": arch, "package": package}
+                 for package, path in files.items() if path.is_file()]
+    else:
+        folder = linux if os_name == "linux" else mac
+        found = linux_artifacts(version, folder) if os_name == "linux" else macos_artifacts(version, folder)
+        own = {art["path"] for art in found if art["arch"] == arch}
+        for path in sorted(folder.iterdir()) if folder.is_dir() else ():
+            if path.suffix.lower() in (*LINUX_PACKAGES, ".dmg", ".zip") and path not in own:
+                raise SystemExit(f"{path.name} is not {name} {version}: nothing uploaded")
+    missing = REQUIRED_ASSETS[name] - {art["package"] for art in found}
+    if missing:
+        raise SystemExit(f"{name} {version} has no {', '.join(sorted(missing))}: nothing uploaded")
+    return found
 
 
-def release_live(base: str, os_name: str, version: str, register, wait=time.sleep) -> None:
+def check_files(name: str, version: str) -> None:
+    """``--check-files``: every file of the release, with its checksum in dist/SHA256SUMS.txt."""
+    sums = [f"{sha256_file(art['path'])}  {art['path'].name}" for art in release_files(name, version)]
+    print("\n".join(sums))
+    (ROOT / "dist" / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
+
+
+def both_chips(base: str, os_name: str, package: str) -> tuple[str, dict[str, str]]:
+    """The newest version both chips of ``os_name`` have, and its ``package``'s sha256 for each:
+    what a list that names one version for both (AUR, Flathub, Homebrew) can point at."""
+    feed = _store_feed(base, os_name) or {}
+    version = str(feed.get("currentVersion") or "")
+    parse_version_tuple(version)
+    shas = {art["arch"]: str(art["sha256"]) for art in feed.get("assets") or [] if art["package"] == package}
+    if set(shas) != {"x64", "arm64"} or not all(re.fullmatch(r"[0-9a-f]{64}", sha) for sha in shas.values()):
+        raise SystemExit(f"the Store has no {package} of {os_name} {version} for both chips: {shas}")
+    return version, shas
+
+
+def live_packages(base: str, folder: Path) -> None:
+    """The .deb and .rpm the Store serves right now for each chip, checked against its sha256:
+    the apt and dnf repos list both chips, whichever of them released last."""
+    folder.mkdir(parents=True, exist_ok=True)
+    for arch, deb, rpm in (("x64", "amd64", "x86_64"), ("arm64", "arm64", "aarch64")):
+        feed = _store_feed(base, f"linux-{arch}") or {}
+        version = str(feed.get("currentVersion") or "")
+        names = {"deb": f"uefn-ducky_{version}_{deb}.deb", "rpm": f"uefn-ducky-{version}-1.{rpm}.rpm"}
+        rows = {art["package"]: art for art in feed.get("assets") or [] if art["arch"] == arch and art["package"] in names}
+        if set(rows) != set(names):
+            raise SystemExit(f"the Store has no {', '.join(sorted(set(names) - set(rows)))} for linux-{arch} {version}")
+        for package, name in names.items():
+            path = folder / name
+            req = urllib.request.Request(urljoin(base, rows[package]["url"]), headers={"User-Agent": "UEFN-Ducky-PublishApp/1.0"})
+            with urllib.request.urlopen(req, timeout=120) as resp, path.open("wb") as out:
+                shutil.copyfileobj(resp, out, 1024 * 1024)
+            if sha256_file(path) != rows[package]["sha256"]:
+                raise SystemExit(f"{name}: the Store served other bytes than its sha256 says")
+            print(f"  {name} ({path.stat().st_size} bytes)")
+
+
+def require_store_with_chips(base: str) -> None:
+    """A Store plugin from before the split puts one chip's files over its whole system's: the
+    other chip's downloads would leave the site."""
+    if not isinstance((_store_feed(base) or {}).get("chips"), dict):
+        raise SystemExit("The Store can't release one chip on its own yet: release uefn-ducky-store first.")
+
+
+def release_live(base: str, name: str, version: str, register, wait=time.sleep) -> None:
     """Read a registered release back, and ``register()`` it again when the Store serves another
     version: two systems publishing at the same moment write one Store record, and the later
     write can put the earlier one's old version back."""
     for _ in range(4):
         wait(5)
-        if fetch_store_version(base, os_name) == version:
+        if fetch_store_version(base, name) == version:
             return
-        print(f"  {os_name} {version} is not what the Store serves yet: registering it again")
+        print(f"  {name} {version} is not what the Store serves yet: registering it again")
         register()
-    raise SystemExit(f"the Store does not serve {os_name} {version} after 4 tries")
+    raise SystemExit(f"the Store does not serve {name} {version} after 4 tries")
 
 
-def publish_platform(base: str, api_key: str, os_name: str, version: str, notes: str, items: list[dict],
+def publish_platform(base: str, api_key: str, name: str, version: str, notes: str, items: list[dict],
                      channel: str = "stable", linux: Path = LINUX_DIST, mac: Path = MACOS_DIST,
-                     repo: Path = LINUX_REPO) -> None:
-    """Release Linux or macOS alone: every file it needs is there and newer than that system's
-    live version, then upload, then register. The other systems keep the version they have."""
-    require_store_with_platforms(base)
-    found = linux_artifacts(version, linux) if os_name == "linux" else macos_artifacts(version, mac)
-    missing = REQUIRED_ASSETS[os_name] - {(a["arch"], a["package"]) for a in found}
-    if missing:
-        raise SystemExit(f"{os_name} {version} has no {', '.join('-'.join(m) for m in sorted(missing))}: nothing uploaded")
-    store = fetch_store_version(base, os_name)
+                     dist: Path = ROOT / "dist") -> None:
+    """Release one build alone (every one but Windows x64, whose upload is `main`'s): every file
+    it needs is there and newer than its live version, then upload, then register. The other
+    five keep the version they have. The apt and dnf repos follow in their own job."""
+    require_store_with_chips(base)
+    found = release_files(name, version, linux, mac, dist)
+    store = fetch_store_version(base, name)
     if store and parse_version_tuple(version) <= parse_version_tuple(store):
-        raise SystemExit(f"Refusing publish: {version} is not newer than the Store's {os_name} {store}.")
-    if os_name == "linux":
+        raise SystemExit(f"Refusing publish: {version} is not newer than the Store's {name} {store}.")
+    if name.startswith("linux"):
         assets = _linux_assets(base, api_key, version, linux)
-        publish_linux_repo(base, api_key, version, repo, channel=channel)
-    else:
+    elif name.startswith("macos"):
         assets = _macos_assets(base, api_key, version, mac)
+    else:
+        setup = found[0]["path"]
+        digest = sha256_file(setup)
+        print(f"  uploading {setup.name} ({setup.stat().st_size} bytes)")
+        assets = [{"os": "windows", "arch": "arm64", "package": "setup", "sha256": digest, "sig_url": "",
+                   "url": _uploaded_url(upload_app_release(base, api_key, setup), setup, digest)}]
 
     def register() -> None:
         result = mcp_call(base, api_key, "uds_app_release", {
-            "platform": os_name, "channel": channel, "version": version, "assets": assets, "notes": notes, "items": items})
+            "platform": name, "channel": channel, "version": version, "assets": assets, "notes": notes, "items": items})
         released = result.get("payload") if isinstance(result.get("payload"), dict) else result
         if released.get("ok") is not True or result.get("error"):
             raise SystemExit(released.get("error") or result.get("error") or f"uds_app_release failed: {result}")
 
     register()
     if channel == "stable":
-        release_live(base, os_name, version, register)
-    print(f"ok — {os_name} apps will see {version}; it was {store or 'not released'}")
+        release_live(base, name, version, register)
+    print(f"ok — {name} apps will see {version}; it was {store or 'not released'}")
 
 
 def next_version(local: str, store: str | None, set_version: str = "") -> str:
@@ -1843,8 +1918,16 @@ def main() -> None:
         "--platform",
         choices=RELEASE_PLATFORMS,
         default="all",
-        help="With --phase upload: release one system alone, the others keep the version they have",
+        help="With --phase upload: release one build alone, the others keep the version they have",
     )
+    parser.add_argument("--check-files", action="store_true",
+                        help="Refuse unless every file of --platform's release is in dist, at this version; write their checksums")
+    parser.add_argument("--both-chips", metavar="OS-PACKAGE", default="",
+                        help="Print VERSION, SHA_X64 and SHA_ARM64 of the newest version both chips have (linux-appimage, macos-dmg)")
+    parser.add_argument("--live-packages", type=Path, default=None, metavar="FOLDER",
+                        help="Download the .deb and .rpm the Store serves for both chips (linux-repo.yml)")
+    parser.add_argument("--publish-linux-repo", metavar="TAG", default="",
+                        help="Upload dist/linux-repo and switch the site to it; TAG makes this upload's names its own")
     args = parser.parse_args()
 
     if args.self_check:
@@ -1855,6 +1938,22 @@ def main() -> None:
         return
     if args.fetch_signing_key:
         preflight_store_signing_key()
+        return
+    if args.check_files:
+        check_files(args.platform, read_version())
+        return
+    if args.both_chips:
+        version, shas = both_chips(ensure_store_env(require_key=False)[0], *args.both_chips.split("-", 1))
+        print(f"VERSION={version}\nSHA_X64={shas['x64']}\nSHA_ARM64={shas['arm64']}")
+        return
+    if args.live_packages is not None:
+        live_packages(ensure_store_env(require_key=False)[0], args.live_packages)
+        return
+    if args.publish_linux_repo:
+        base, key = ensure_store_env()
+        newest = max((v for v in (fetch_store_version(base, f"linux-{arch}") for arch in ("x64", "arm64")) if v), key=parse_version_tuple)
+        if publish_linux_repo(base, key, newest, tag=args.publish_linux_repo) is None:
+            raise SystemExit(f"{LINUX_REPO} has no repo files")
         return
     if args.arm64_setup:
         preflight_signing(require=args.require_sign)
@@ -1883,7 +1982,7 @@ def main() -> None:
     phase = args.phase
     if args.platform != "all" and phase != "upload":
         raise SystemExit("--platform goes with --phase upload.")
-    if args.platform in REQUIRED_ASSETS:
+    if args.platform not in ("all", "windows-x64"):
         # Their tests and builds are jobs of the GitHub run (github_builds.gate), which has no
         # Windows test or build record.
         if not args.no_commit:
@@ -2050,9 +2149,9 @@ def main() -> None:
             pass
 
     print(f"  channel: {args.channel}")
-    windows_alone = args.platform == "windows"
+    windows_alone = args.platform == "windows-x64"
     if windows_alone:
-        require_store_with_platforms(base)
+        require_store_with_chips(base)
     elif args.channel == "stable":
         linux_repo_files()  # refuse a bad Linux repo before the first upload, not after Windows is live
     uploaded = upload_app_release(base, key, exe_path)
@@ -2065,9 +2164,10 @@ def main() -> None:
     print(f"  uploaded fileId={file_id}")
     print(f"  installerUrl={installer_url}")
     update = upload_update_pack(base, key, version)
-    none = ROOT / "dist" / "no-files"
-    assets = release_assets(base, key, version, installer_url, digest, *((none, none) if windows_alone else ()))
-    if not windows_alone:
+    if windows_alone:
+        assets = [{"os": "windows", "arch": "x64", "package": "setup", "url": installer_url, "sha256": digest, "sig_url": ""}]
+    else:
+        assets = release_assets(base, key, version, installer_url, digest)
         publish_linux_repo(base, key, version, channel=args.channel)
 
     release = {
@@ -2101,8 +2201,8 @@ def main() -> None:
             "installed copies of this version update with Setup."
         )
     if windows_alone and args.channel == "stable":
-        release_live(base, "windows", version, lambda: mcp_call(base, key, "uds_app_release", release))
-    print(f"ok — {args.channel} {'Windows' if windows_alone else 'desktop'} apps will see {version} via collect/app-version")
+        release_live(base, "windows-x64", version, lambda: mcp_call(base, key, "uds_app_release", release))
+    print(f"ok — {args.channel} {'Windows x64' if windows_alone else 'desktop'} apps will see {version} via collect/app-version")
     publish_panel_bundle(version)
 
 

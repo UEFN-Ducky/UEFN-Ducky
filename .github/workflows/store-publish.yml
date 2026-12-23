@@ -13,21 +13,24 @@
 # Secrets stay with the job that needs them: only windows-build can sign, only publish
 # holds the Store API key, and the jobs that run tests hold neither.
 #
-# Windows, Linux and macOS are three releases: a run with platforms=windows, linux or macos
-# tests, builds and publishes that system alone, at its own version, and never waits for or
-# touches the other two. platforms=linux,macos,windows is one release of all three.
+# Six releases, one per system and chip: platforms=windows-x64, windows-arm64, linux-x64,
+# linux-arm64, macos-x64 or macos-arm64 tests, builds and publishes that one alone, at its own
+# version, and never touches the other five (release/github_builds.py RELEASE_JOBS).
+# Most tests can only run on Intel machines (GitHub's ARM ones start no VM). An ARM release
+# started beside the Intel one of the same commit (tests_run) runs only its own rows and waits
+# for that run's test results, never for its build or its upload; alone, it runs them all.
 #
-# Linux: linux-build (ubuntu-22.04 x86_64 + arm64) freezes the app at the release version,
-# packs AppImage/.deb/.rpm/Flatpak and minisigns them; linux-repo builds the signed apt + dnf
-# repos. publish only starts once every job of its systems passed, so a failure stops that
-# release before anything uploads.
-# linux-bumps updates the AUR package and opens the Flathub PR after the release.
+# Linux: linux-build (ubuntu-22.04, x86_64 or arm64) freezes the app at the release version,
+# packs AppImage/.deb/.rpm/Flatpak and minisigns them. publish only starts once every job of
+# its release passed, so a failure stops that release before anything uploads. linux-repos then
+# builds the signed apt + dnf repos from what the Store serves for both chips.
+# linux-bumps updates the AUR package and opens the Flathub PR once both chips have a version.
 # macOS: macos-build (macos-26 arm64 + macos-15-intel x64) freezes the .app,
 # Developer ID signs + notarizes it when the Apple secrets exist (else ad-hoc, still shipped),
 # and packs the DMG + uefn-ducky-update-<v>-macos-<arch>.zip. Only GitHub has Macs, so linux-packages builds them as well.
 # dry_run=true builds everything and uploads nothing (bumps print their diffs).
 # mode=linux-packages builds only the Linux, macOS and Windows arm64 files, for a release
-# whose Windows x64 side is built on a PC; mode=linux-bumps (linux_run = that run) follows it.
+# whose Windows x64 side is built on a PC; mode=linux-bumps follows it.
 name: Ducky Plugin Library Publish
 # release/github_builds.run_title: which run is which system's release.
 run-name: ${{ inputs.mode }} ${{ inputs.platforms }} ${{ inputs.set_version }}
@@ -67,15 +70,15 @@ on:
         default: release
         type: choice
         options: [release, linux-packages, macos-packages, linux-bumps]
-      linux_run:
-        description: "linux-bumps: the run whose linux-dist-* artifacts to use"
-        required: false
-        default: ""
-        type: string
       platforms:
-        description: "The systems this run is for: windows, linux or macos releases that one alone; linux,macos,windows releases all three together"
+        description: "release: the one build it releases, like linux-arm64 or macos-x64; the other modes: which systems to build"
         required: false
         default: "linux,macos,windows"
+        type: string
+      tests_run:
+        description: "An ARM release: the Intel release run of the same system and commit whose test results it takes; empty = it runs those tests itself"
+        required: false
+        default: ""
         type: string
 
 # One run per set of platforms: a Linux rebuild never queues behind a macOS build still going.
@@ -105,6 +108,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+      - name: This run releases one build
+        if: inputs.mode == 'release'
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
+          TESTS_RUN: ${{ inputs.tests_run }}
+        run: python release/github_builds.py one-build "$PLATFORMS"
       - id: v
         env:
           DUCKYOS_BASE_URL: ${{ secrets.DUCKYOS_BASE_URL }}
@@ -130,9 +139,11 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        include:
-          - { runner: ubuntu-22.04, arch: x86_64, deb: amd64 }
-          - { runner: ubuntu-22.04-arm, arch: aarch64, deb: arm64 }
+        # A release is for one chip; the other modes build both.
+        include: >-
+          ${{ fromJSON(endsWith(inputs.platforms, '-x64') && '[{"runner": "ubuntu-22.04", "arch": "x86_64", "deb": "amd64"}]'
+          || endsWith(inputs.platforms, '-arm64') && '[{"runner": "ubuntu-22.04-arm", "arch": "aarch64", "deb": "arm64"}]'
+          || '[{"runner": "ubuntu-22.04", "arch": "x86_64", "deb": "amd64"}, {"runner": "ubuntu-22.04-arm", "arch": "aarch64", "deb": "arm64"}]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:
@@ -221,6 +232,7 @@ jobs:
   linux-flatpak:
     name: linux flatpak (x86_64)
     needs: [linux-version, linux-build]
+    if: ${{ !endsWith(inputs.platforms, '-arm64') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -253,12 +265,13 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # For a release packed on a PC. A release run makes them after its upload (linux-repos).
   linux-repo:
     name: apt + dnf repos
     needs: [linux-version, linux-build]
+    if: inputs.mode != 'release'
     runs-on: ubuntu-22.04
     env:
-      VERSION: ${{ needs.linux-version.outputs.version }}
       LINUX_REPO_GPG_PRIVATE_KEY: ${{ secrets.LINUX_REPO_GPG_PRIVATE_KEY }}
       LINUX_REPO_GPG_PASSPHRASE: ${{ secrets.LINUX_REPO_GPG_PASSPHRASE }}
     steps:
@@ -271,34 +284,8 @@ jobs:
           pattern: linux-dist-*
           path: dist/linux
           merge-multiple: true
-      - name: Tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y apt-utils createrepo-c gnupg
-          python -m pip install cryptography
       - name: Build and sign the repos
-        run: |
-          repo=dist/linux-repo
-          mkdir -p "$repo"
-          if [ -n "$LINUX_REPO_GPG_PRIVATE_KEY" ]; then
-            export GNUPGHOME="$(mktemp -d)"
-            printf '%s' "$LINUX_REPO_GPG_PRIVATE_KEY" | gpg --batch --import
-            # Armored: the site's install commands dearmor it; the Store takes no other root file.
-            gpg --batch --armor --export > "$repo/uefn-ducky.gpg"
-            unset GNUPGHOME
-          elif [ "${{ inputs.dry_run }}" = "true" ]; then
-            echo "::notice::dry run without LINUX_REPO_GPG_PRIVATE_KEY: throwaway CI key"
-            export DUCKY_REPO_SIGNER="bash $PWD/build/linux/deb/test_repo_signer.sh" GNUPGHOME="$RUNNER_TEMP/gnupg"
-          else
-            echo "LINUX_REPO_GPG_PRIVATE_KEY is not set: the apt/dnf repos must be signed"; exit 1
-          fi
-          bash build/linux/deb/build_apt_repo.sh "$repo/apt" dist/linux/*"$VERSION"*.deb
-          bash build/linux/rpm/build_dnf_repo.sh "$repo/rpm" dist/linux/*"$VERSION"*.rpm
-          cp build/linux/rpm/uefn-ducky.repo "$repo/rpm/"
-          if [ -n "${DUCKY_REPO_SIGNER:-}" ]; then
-            cp "$GNUPGHOME/repo.asc" "$repo/uefn-ducky.gpg"
-          fi
-          find "$repo" -type f | sort
+        run: bash build/linux/build_repos.sh dist/linux dist/linux-repo "${{ inputs.dry_run }}"
       - uses: actions/upload-artifact@v4
         with:
           name: linux-repo
@@ -314,7 +301,7 @@ jobs:
     name: windows build (arm64)
     needs: linux-version
     # linux-packages too: the app's release builds x64 on the PC and fetches this build.
-    if: inputs.mode != 'linux-bumps' && inputs.mode != 'macos-packages' && contains(inputs.platforms, 'windows')
+    if: inputs.mode != 'linux-bumps' && inputs.mode != 'macos-packages' && contains(inputs.platforms, 'windows') && !endsWith(inputs.platforms, '-x64')
     runs-on: windows-11-arm
     timeout-minutes: 120
     env:
@@ -392,9 +379,11 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        include:
-          - { runner: macos-26, arch: arm64, lipo: arm64 }
-          - { runner: macos-15-intel, arch: x64, lipo: x86_64 }
+        # A release is for one chip; the other modes build both.
+        include: >-
+          ${{ fromJSON(endsWith(inputs.platforms, '-x64') && '[{"runner": "macos-15-intel", "arch": "x64", "lipo": "x86_64"}]'
+          || endsWith(inputs.platforms, '-arm64') && '[{"runner": "macos-26", "arch": "arm64", "lipo": "arm64"}]'
+          || '[{"runner": "macos-26", "arch": "arm64", "lipo": "arm64"}, {"runner": "macos-15-intel", "arch": "x64", "lipo": "x86_64"}]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     env:
@@ -494,7 +483,7 @@ jobs:
   windows-tests:
     name: windows tests
     needs: linux-version
-    if: inputs.mode == 'release' && contains(inputs.platforms, 'windows')
+    if: inputs.mode == 'release' && contains(inputs.platforms, 'windows') && inputs.tests_run == ''
     runs-on: windows-latest
     # A cold Rust build is ~25 min before the first test; rust-cache keeps later runs warm.
     timeout-minutes: 150
@@ -558,6 +547,8 @@ jobs:
     with:
       walls: all
       commit: ${{ github.sha }}
+      # An Intel release runs the Intel rows; an ARM one its own, plus Intel's without tests_run.
+      arch: ${{ endsWith(inputs.platforms, '-x64') && 'x64' || inputs.tests_run != '' && 'arm64' || '' }}
 
   # Names start with "walls": release/github_builds.py maps only "<os> build" jobs to platforms.
   walls-macos:
@@ -570,6 +561,7 @@ jobs:
       walls: all
       candidate_sha: ${{ github.sha }}
       vm_runner: macos-15-intel
+      arch: ${{ endsWith(inputs.platforms, '-x64') && 'x64' || inputs.tests_run != '' && 'arm64' || '' }}
 
   walls-windows:
     name: walls windows
@@ -581,16 +573,44 @@ jobs:
       suite: walls
       wsl: true
       commit: ${{ github.sha }}
+      arch: ${{ endsWith(inputs.platforms, '-x64') && 'x64' || inputs.tests_run != '' && 'arm64' || '' }}
 
-  # Builds and signs the x64 Setup, the update pack and the arm64 Setup (publish_app --phase
-  # build). The only job that can sign: Azure gives its sign-in to this repo's main branch alone.
-  # ponytail: it waits for windows-arm64 so one job signs both Setups. The tests take longer
-  # than the two builds in a row, so the release loses no time; pack arm64 in its own job if
-  # that changes.
+  # The ARM release's half of the bargain above: the tests only Intel machines can run passed on
+  # this very commit, in the Intel release's run. It fails when that run ends without them.
+  intel-tests:
+    name: Intel test results
+    if: inputs.mode == 'release' && inputs.tests_run != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 355  # GitHub ends a hosted job at 360
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORMS: ${{ inputs.platforms }}
+          TESTS_RUN: ${{ inputs.tests_run }}
+        run: python -u release/github_builds.py intel-tests "$PLATFORMS"
+
+  # What intel-tests reads: one job that ran only when every test of this run passed.
+  tests-passed:
+    name: all tests passed
+    needs: [linux-version, windows-tests, linux-tests, walls-macos, walls-windows]
+    if: ${{ inputs.mode == 'release' && !failure() && !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "every test of this run passed on $GITHUB_SHA"
+
+  # Builds and signs the x64 Setup and the update pack (publish_app --phase build), or signs and
+  # packs the arm64 build of windows-arm64 (--arm64-setup). The only job that can sign: Azure
+  # gives its sign-in to this repo's main branch alone.
   windows-build:
-    name: windows build and sign (x64 + arm64 Setup)
+    name: windows build and sign (Setup)
     needs: [linux-version, windows-arm64]
-    if: inputs.mode == 'release' && contains(inputs.platforms, 'windows')
+    # windows-arm64 is skipped in an x64 release, which alone would skip this one too.
+    if: ${{ inputs.mode == 'release' && contains(inputs.platforms, 'windows') && !failure() && !cancelled() }}
     runs-on: windows-latest
     timeout-minutes: 120
     permissions:
@@ -677,13 +697,26 @@ jobs:
         shell: bash
         run: bash build/ci_verse_lang.sh "${{ inputs.dry_run }}"
 
-      # publish_app's build step signs and packs it as UEFN-Ducky-Setup-<v>-arm64.exe.
       - uses: actions/download-artifact@v4
+        if: endsWith(inputs.platforms, '-arm64')
         with:
           name: windows-arm64-onedir
           path: dist/arm64/UEFN-Ducky-${{ needs.linux-version.outputs.version }}
 
+      - name: Sign and pack the arm64 Setup
+        if: endsWith(inputs.platforms, '-arm64')
+        shell: bash
+        env:
+          VERSION: ${{ needs.linux-version.outputs.version }}
+          REQUIRE_SIGN: ${{ (inputs.channel || 'stable') == 'stable' && !inputs.dry_run }}
+        run: |
+          .venv/Scripts/python -c "import os, sys; sys.path.insert(0, 'release'); import publish_app as p; p.write_version(os.environ['VERSION'])"
+          extra=()
+          if [ "${REQUIRE_SIGN}" = "true" ]; then extra+=(--require-sign); fi
+          .venv/Scripts/python -u release/publish_app.py --arm64-setup "${extra[@]}"
+
       - name: Build and sign Setup
+        if: endsWith(inputs.platforms, '-x64')
         shell: bash
         env:
           SET_VERSION: ${{ inputs.set_version }}
@@ -735,6 +768,7 @@ jobs:
       # The phone panel this build made: the PC stages it into the site plugin
       # (release/publish_panel.py --no-build) instead of building it again.
       - uses: actions/upload-artifact@v4
+        if: endsWith(inputs.platforms, '-x64')
         with:
           name: panel-dist
           path: ducky_app/frontend/ui_web/web/dist
@@ -747,7 +781,7 @@ jobs:
   # it starts with them: a build that breaks shows in minutes, not after the Windows build.
   innoextract-tool:
     name: innoextract (installer check tool)
-    if: inputs.mode == 'release' && contains(inputs.platforms, 'windows')
+    if: inputs.mode == 'release' && inputs.platforms == 'windows-x64'
     runs-on: windows-latest
     timeout-minutes: 30
     env:
@@ -811,7 +845,8 @@ jobs:
   windows-installer-check:
     name: windows installer check
     needs: [linux-version, windows-build, innoextract-tool]
-    if: inputs.mode == 'release' && contains(inputs.platforms, 'windows')
+    # x64 only: a hosted x64 runner can't start the arm64 app (windows-arm64-install-check.yml does).
+    if: ${{ inputs.mode == 'release' && inputs.platforms == 'windows-x64' && !failure() && !cancelled() }}
     runs-on: windows-latest
     timeout-minutes: 60
     env:
@@ -852,9 +887,9 @@ jobs:
   # the app's release workflow commits the version on the PC after this.
   publish:
     name: publish to the Store
-    needs: [linux-version, linux-build, linux-flatpak, linux-repo, windows-arm64, macos-build, windows-tests, linux-tests, walls-macos, walls-windows, windows-build, windows-installer-check]
-    # The other systems' jobs are skipped, which alone would skip this one too; the first step
-    # then checks that every job of this release's systems ran and passed.
+    needs: [linux-version, linux-build, linux-flatpak, windows-arm64, macos-build, windows-tests, linux-tests, walls-macos, walls-windows, intel-tests, windows-build, windows-installer-check]
+    # The other releases' jobs are skipped, which alone would skip this one too; the first step
+    # then checks that every job of this release ran and passed.
     if: ${{ inputs.mode == 'release' && !failure() && !cancelled() }}
     runs-on: windows-latest
     timeout-minutes: 60
@@ -873,11 +908,12 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Every job of this release's systems passed
+      - name: Every job of this release passed
         shell: bash
         env:
           NEEDS: ${{ toJSON(needs) }}
           PLATFORMS: ${{ inputs.platforms }}
+          TESTS_RUN: ${{ inputs.tests_run }}
         run: python release/github_builds.py gate "$PLATFORMS"
 
       - name: Require Store API key
@@ -914,7 +950,7 @@ jobs:
           name: windows-dist
           path: dist
       - uses: actions/download-artifact@v4
-        if: contains(inputs.platforms, 'windows')
+        if: inputs.platforms == 'windows-x64'
         with:
           name: windows-tested
           path: dist
@@ -924,18 +960,12 @@ jobs:
           pattern: macos-dist-*
           path: dist/macos
           merge-multiple: true
-      # publish_app's upload step registers dist/linux and publishes dist/linux-repo.
       - uses: actions/download-artifact@v4
         if: contains(inputs.platforms, 'linux')
         with:
           pattern: linux-dist-*
           path: dist/linux
           merge-multiple: true
-      - uses: actions/download-artifact@v4
-        if: contains(inputs.platforms, 'linux')
-        with:
-          name: linux-repo
-          path: dist/linux-repo
 
       - name: This checkout is the release version
         shell: bash
@@ -944,7 +974,7 @@ jobs:
       # The upload refuses unless the tests and the build passed on the commit checked out
       # here: their records come from those jobs, and the build's version is written back.
       - name: The tests and the build passed on this commit
-        if: contains(inputs.platforms, 'windows')
+        if: inputs.platforms == 'windows-x64'
         shell: bash
         run: |
           mkdir -p "$LOCALAPPDATA/UEFN-Ducky"
@@ -960,46 +990,15 @@ jobs:
           print(f"tested and built {built['version']} on {p._head()[:9]}")
           EOF
 
-      # A Mac file of another version would put Mac users on the wrong update.
-      - name: The macOS files are this version
-        if: contains(inputs.platforms, 'macos')
-        shell: bash
-        run: |
-          shopt -s nullglob
-          for glob in '*-macos-arm64.*' '*-macos-x64.*'; do
-            files=(dist/macos/$glob)
-            [ ${#files[@]} -gt 0 ] || { echo "no dist/macos/$glob: macos-build shipped nothing"; exit 1; }
-            for f in "${files[@]}"; do
-              case "$(basename "$f")" in UEFN-Ducky-"$VERSION"-macos-*|uefn-ducky-update-"$VERSION"-macos-*) ;; *) echo "$f is not $VERSION"; exit 1 ;; esac
-            done
-          done
-
-      # Every shipped file must exist (one per kind below); then checksums, kept as a run artifact.
-      - name: Dry run (uploads nothing)
-        if: inputs.dry_run
+      # One kind missing would leave those PCs with no update, and a file of another version or
+      # chip would give them the wrong one. A dry run ends here, with the checksums as an artifact.
+      - name: Every file of this release is here, at this version
         shell: bash
         env:
           PLATFORMS: ${{ inputs.platforms }}
         run: |
           find dist -type f | sort
-          python -c "import sys; sys.path.insert(0, 'release'); import publish_app as p; v = p.read_version(); print([(a['os'], a['arch'], a['package'], a['path'].name, a['sig'] and a['sig'].name) for a in p.linux_artifacts(v)]); print(sorted(p.linux_repo_files())); print([(a['os'], a['arch'], a['package'], a['path'].name) for a in p.macos_artifacts(v)])"
-          v="$VERSION"
-          shopt -s nullglob
-          files=()
-          want=()
-          case "$PLATFORMS" in *windows*)
-            want+=("dist/UEFN-Ducky-Setup-$v.exe" "dist/UEFN-Ducky-Setup-$v-arm64.exe" "dist/UEFN-Ducky-Update-$v.zip") ;; esac
-          case "$PLATFORMS" in *macos*)
-            want+=("dist/macos/UEFN-Ducky-$v-macos-arm64.dmg" "dist/macos/UEFN-Ducky-$v-macos-x64.dmg" "dist/macos/uefn-ducky-update-*") ;; esac
-          case "$PLATFORMS" in *linux*)
-            want+=("dist/linux/UEFN-Ducky-$v-x86_64.AppImage" "dist/linux/UEFN-Ducky-$v-aarch64.AppImage" \
-              "dist/linux/*$v*.deb" "dist/linux/*$v*.rpm" "dist/linux/*$v*.flatpak") ;; esac
-          for glob in "${want[@]}"; do
-            hits=($glob)
-            [ ${#hits[@]} -gt 0 ] || { echo "dry run: missing $glob"; exit 1; }
-            files+=("${hits[@]}")
-          done
-          sha256sum "${files[@]}" | tee dist/SHA256SUMS.txt
+          python release/publish_app.py --check-files --platform "$PLATFORMS"
       - uses: actions/upload-artifact@v4
         if: inputs.dry_run
         with:
@@ -1017,8 +1016,7 @@ jobs:
           CHANNEL: ${{ inputs.channel || 'stable' }}
           PLATFORMS: ${{ inputs.platforms }}
         run: |
-          extra=(--channel "${CHANNEL}" --no-commit)
-          case "$PLATFORMS" in windows|linux|macos) extra+=(--platform "$PLATFORMS") ;; esac
+          extra=(--channel "${CHANNEL}" --no-commit --platform "$PLATFORMS")
           if [ -n "${NOTES}" ]; then extra+=(--notes "${NOTES}"); fi
           # The notes written for this version on the PC that started the release (github_builds.notes_inputs).
           if [ -n "${NOTES_ITEMS}" ]; then
@@ -1027,9 +1025,28 @@ jobs:
           fi
           python -u release/publish_app.py --phase upload --notes-from-git "${extra[@]}"
 
+  # apt and dnf serve both chips from one signed list, so it is made from what the Store serves
+  # for each once this release is up, one run at a time: the last of two releases that end
+  # together always lists both. Part of a Linux release (github_builds.release_result).
+  linux-repos:
+    name: apt + dnf lists
+    needs: [publish]
+    if: ${{ inputs.mode == 'release' && contains(inputs.platforms, 'linux') && (inputs.channel || 'stable') == 'stable' }}
+    concurrency:
+      group: linux-repos
+      cancel-in-progress: false
+    uses: ./.github/workflows/linux-repo.yml
+    with:
+      dry_run: ${{ inputs.dry_run }}
+    secrets:
+      LINUX_REPO_GPG_PRIVATE_KEY: ${{ secrets.LINUX_REPO_GPG_PRIVATE_KEY }}
+      LINUX_REPO_GPG_PASSPHRASE: ${{ secrets.LINUX_REPO_GPG_PASSPHRASE }}
+      DUCKYOS_API_KEY: ${{ secrets.DUCKYOS_API_KEY }}
+      DUCKYOS_BASE_URL: ${{ secrets.DUCKYOS_BASE_URL }}
+
   # The Homebrew tap (UEFN-Ducky/homebrew-tap) after a stable release, as linux-bumps does the AUR:
-  # build/macos/cask_bump.py writes the version and both DMG sha256s, brew audits the cask, and
-  # it is pushed with HOMEBREW_TAP_TOKEN. A dry run prints the diff and pushes nothing; a release
+  # build/macos/cask_bump.py writes the newest version both chips have and both DMG sha256s, brew
+  # audits the cask, and it is pushed with HOMEBREW_TAP_TOKEN. A dry run prints the diff and pushes nothing; a release
   # without the token warns and skips before any work.
   macos-bumps:
     name: Homebrew tap bump
@@ -1048,21 +1065,12 @@ jobs:
           fi
       - uses: actions/checkout@v5
         if: env.SKIP != '1'
-      - uses: actions/download-artifact@v4
-        if: env.SKIP != '1'
-        with:
-          pattern: macos-dist-*
-          path: dist/macos
-          merge-multiple: true
-          run-id: ${{ inputs.linux_run || github.run_id }}
-          github-token: ${{ github.token }}
       - name: Bump, audit and push the cask
         if: env.SKIP != '1'
         run: |
-          arm="$(ls dist/macos/UEFN-Ducky-*-macos-arm64.dmg)"
-          VERSION="$(basename "$arm" | sed -E 's/^UEFN-Ducky-(.+)-macos-arm64\.dmg$/\1/')"
-          x64="dist/macos/UEFN-Ducky-$VERSION-macos-x64.dmg"
-          python3 build/macos/cask_bump.py "$VERSION" "$(shasum -a 256 "$arm" | cut -d' ' -f1)" "$(shasum -a 256 "$x64" | cut -d' ' -f1)"
+          both="$(python3 release/publish_app.py --both-chips macos-dmg)"
+          eval "$both"
+          python3 build/macos/cask_bump.py "$VERSION" "$SHA_ARM64" "$SHA_X64"
           tap="$(brew --repository)/Library/Taps/uefn-ducky/homebrew-tap"
           if [ "$DRY_RUN" = "true" ]; then
             mkdir -p "$tap/Casks"
@@ -1080,7 +1088,8 @@ jobs:
           git push origin HEAD
 
   # After a stable release is live (beta skips it): the AUR package and the Flathub manifest point at the new
-  # AppImages (uefnducky.org/downloads/linux/…) with their sha256. A dry run prints both
+  # AppImages (uefnducky.org/downloads/linux/…) with their sha256: the newest version both chips
+  # have, since each names one version. A dry run prints both
   # diffs and pushes nothing; a release without AUR_SSH_PRIVATE_KEY / FLATHUB_TOKEN skips that
   # one with a warning before doing any work, so missing accounts never fail the release.
   linux-bumps:
@@ -1097,19 +1106,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: linux-dist-*
-          path: dist/linux
-          merge-multiple: true
-          run-id: ${{ inputs.linux_run || github.run_id }}
-          github-token: ${{ github.token }}
       - name: Checksums
         run: |
-          VERSION="$(basename dist/linux/UEFN-Ducky-*-x86_64.AppImage | sed -E 's/^UEFN-Ducky-(.+)-x86_64\.AppImage$/\1/')"
-          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "SHA_X86_64=$(sha256sum dist/linux/UEFN-Ducky-$VERSION-x86_64.AppImage | cut -d' ' -f1)" >> "$GITHUB_ENV"
-          echo "SHA_AARCH64=$(sha256sum dist/linux/UEFN-Ducky-$VERSION-aarch64.AppImage | cut -d' ' -f1)" >> "$GITHUB_ENV"
+          both="$(python release/publish_app.py --both-chips linux-appimage)"
+          eval "$both"
+          printf '%s\n' "VERSION=$VERSION" "SHA_X86_64=$SHA_X64" "SHA_AARCH64=$SHA_ARM64" >> "$GITHUB_ENV"
 
       - name: AUR (uefn-ducky-bin)
         run: |

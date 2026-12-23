@@ -31,6 +31,10 @@ on:
         description: "Space-separated job ids to run alone (empty = every job of walls)"
         type: string
         default: ""
+      arch:
+        description: "x64 or arm64: only the jobs on that chip (empty = both)"
+        type: string
+        default: ""
       cases:
         description: "Space-separated test filters each picked job runs in place of its own (empty = the job's own)"
         type: string
@@ -214,6 +218,7 @@ jobs:
           SHA: ${{ inputs.candidate_sha }}
           VM_RUNNER: ${{ inputs.vm_runner }}
           ONLY: ${{ inputs.only }}
+          ARCH: ${{ inputs.arch }}
           CASES: ${{ inputs.cases }}
         run: |
           import json, os, re, subprocess, sys
@@ -241,6 +246,11 @@ jobs:
                "sandbox_check": False, "required": True, "timeout": 150},
               # The macOS-only unit tests run nowhere else in a release: in every selection.
               {"id": "lib-arm64", "group": "always", "runner": "macos-26", "arch": "arm64",
+               "mode": "lib", "sets": "", "desktop": "", "lib": "backend=sandbox:: server=",
+               "expect_level": "", "min_mem_gb": 0, "min_macos": 15,
+               "sandbox_check": False, "required": True, "timeout": 150},
+              # The same for an Intel release, which waits for no ARM job (arch=x64 alone).
+              {"id": "lib-x64", "group": "always", "runner": "macos-15-intel", "arch": "x64",
                "mode": "lib", "sets": "", "desktop": "", "lib": "backend=sandbox:: server=",
                "expect_level": "", "min_mem_gb": 0, "min_macos": 15,
                "sandbox_check": False, "required": True, "timeout": 150},
@@ -326,6 +336,11 @@ jobs:
               if outside:
                   errors.append(f"only names jobs walls={walls} doesn't run: {' '.join(outside)}")
               chosen = [e for e in chosen if e["id"] in only]
+          # `arch`: a release of one chip runs that chip's jobs (store-publish.yml).
+          arch = os.environ.get("ARCH", "")
+          if arch not in ("", "x64", "arm64"):
+              errors.append(f"arch must be x64 or arm64, got {arch!r}")
+          chosen = [e for e in chosen if arch in ("", e["arch"]) and (e["id"] != "lib-x64" or arch == "x64" or e["id"] in only)]
           # `cases`: each picked job runs these filters in place of its own, with its same set-up
           # (runner, build, VM switch and set-up, data folder). A VM job's filters go to each
           # target it has (walls_live, desktop_cases): a filter passes where it lists tests and
@@ -343,7 +358,7 @@ jobs:
                   e["cases"] = True
           if not chosen:
               errors.append("the selection picks no job")
-          why = f"not selected (only={' '.join(only)})" if only else f"not selected (walls={walls})"
+          why = f"not selected (only={' '.join(only)})" if only else f"not selected (walls={walls}{arch and f', arch={arch}'})"
 
           disabled = [{"job": e["id"], "runner": e["runner"], "arch": e["arch"],
                        "sets": [{"name": s, "outcome": "untested", "cause": why}

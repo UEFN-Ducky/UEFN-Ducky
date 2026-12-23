@@ -1,0 +1,72 @@
+# The apt + dnf repos the site serves (uefnducky.org/linux), made from the packages the Store
+# serves right now for both chips. store-publish.yml calls it after each Linux release; start it
+# by hand to make them again. The signing key and the Store key are never in one job.
+name: linux-repo
+
+on:
+  workflow_call:
+    inputs:
+      dry_run:
+        description: "Build the repos, upload nothing"
+        type: boolean
+        default: false
+    secrets:
+      LINUX_REPO_GPG_PRIVATE_KEY: { required: false }
+      LINUX_REPO_GPG_PASSPHRASE: { required: false }
+      DUCKYOS_API_KEY: { required: false }
+      DUCKYOS_BASE_URL: { required: false }
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build the repos, upload nothing"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      LINUX_REPO_GPG_PRIVATE_KEY: ${{ secrets.LINUX_REPO_GPG_PRIVATE_KEY }}
+      LINUX_REPO_GPG_PASSPHRASE: ${{ secrets.LINUX_REPO_GPG_PASSPHRASE }}
+      DUCKYOS_BASE_URL: ${{ secrets.DUCKYOS_BASE_URL }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: The packages the Store serves
+        run: python -u release/publish_app.py --live-packages dist/live
+      - name: Build and sign the repos
+        run: bash build/linux/build_repos.sh dist/live dist/linux-repo "${{ inputs.dry_run }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-repos
+          path: dist/linux-repo/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: publish
+    needs: build
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      DUCKYOS_API_KEY: ${{ secrets.DUCKYOS_API_KEY }}
+      DUCKYOS_BASE_URL: ${{ secrets.DUCKYOS_BASE_URL }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-repos
+          path: dist/linux-repo
+      - name: Upload and switch the site to them
+        run: python -u release/publish_app.py --publish-linux-repo "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"

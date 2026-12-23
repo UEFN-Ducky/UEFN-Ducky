@@ -58,6 +58,11 @@ def test_the_whole_release_is_ok_once_it_published() -> None:
     assert gb.release_result(live, run_ended=True) == ("ok", [])
     # A job the run skipped (a needed one never ran) leaves nothing published.
     assert gb.release_result([job(gb.PUBLISH_JOB, conclusion="skipped")], run_ended=True)[0] == "failed"
+    # Linux is out once apt and dnf serve it too.
+    up = [job(gb.PUBLISH_JOB), job(gb.REPO_JOB, "in_progress", "")]
+    assert gb.release_result(up, platform="linux-arm64") == ("running", []) and gb.release_result(up, platform="macos-x64") == ("ok", [])
+    assert gb.release_result([job(gb.PUBLISH_JOB), job(gb.REPO_JOB)], platform="linux-arm64") == ("ok", [])
+    assert gb.release_result([job(gb.PUBLISH_JOB), job(gb.REPO_JOB, conclusion="failure")], platform="linux-x64") == ("failed", [gb.REPO_JOB])
 
 
 def test_the_failure_excerpt_ends_at_the_first_error_not_at_the_jobs_cleanup() -> None:
@@ -93,6 +98,9 @@ def test_the_release_job_names_are_the_workflows() -> None:
     assert jobs["publish"]["name"] == gb.PUBLISH_JOB
     assert {jobs["macos-bumps"]["name"], jobs["linux-bumps"]["name"]} == set(gb.AFTER_PUBLISH)
     assert all(job["needs"] == ["publish"] for job in (jobs["macos-bumps"], jobs["linux-bumps"]))
+    assert (jobs["tests-passed"]["name"], jobs["intel-tests"]["name"]) == (gb.TESTS_JOB, gb.INTEL_JOB)
+    called = yaml.safe_load((gb.ROOT / ".github" / "workflows" / "linux-repo.yml").read_text(encoding="utf-8"))["jobs"]
+    assert f"{jobs['linux-repos']['name']} / {called['publish']['name']}" == gb.REPO_JOB
 
 
 def test_passed_is_kept_and_failed_is_rebuilt_only_after_a_fix() -> None:
@@ -119,9 +127,11 @@ def test_a_cancelled_build_is_dispatched_again_on_the_same_commit() -> None:
     assert gb.to_dispatch(state, "a") == ["linux", "windows"]  # macOS passed and is kept
 
 
-def start_after(monkeypatch, tmp_path, jobs: list[dict], version: str = "1.2.552") -> list[str]:
-    """What release-start asks GitHub for when macOS's last run, 1.2.552 on commit `old`, has
-    these jobs and main is at `new`."""
+def start_after(monkeypatch, tmp_path, jobs: list[dict], version: str = "1.2.552", build: str = "macos-x64",
+                intel: tuple[str, str, list[dict]] | None = None, took: str = "") -> list[str]:
+    """What release-start asks GitHub for when `build`'s last run, 1.2.552 on commit `old`, has
+    these jobs and main is at `new`. `intel`: the Intel release's (run, commit, jobs); `took`:
+    the Intel run whose test results the last run was given."""
     import json
 
     did: list[str] = []
@@ -133,11 +143,17 @@ def start_after(monkeypatch, tmp_path, jobs: list[dict], version: str = "1.2.552
                 return "The job was not acquired by Runner of type hosted even after multiple attempts\n"
             return "new\n" if args[1].endswith("/commits/main") else ""
         if args[:2] == ("run", "view"):
+            if intel and args[2] == intel[0]:
+                return json.dumps({"status": "completed" if all(j["conclusion"] for j in intel[2]) else "in_progress", "jobs": intel[2]})
             return json.dumps({"status": status[0], "jobs": jobs})
         if args[:2] == ("run", "list"):
-            ids = [9, 10] if "dispatch" in did else [9]
-            return json.dumps([{"databaseId": i, "displayTitle": gb.run_title(version, "macos")} for i in ids])
-        did.append("dispatch" if args[0] == "workflow" else " ".join(args[1:]))
+            ids = [9, 10] if did and did[-1].startswith("dispatch") else [9]
+            return json.dumps([{"databaseId": i, "displayTitle": gb.run_title(version, build)} for i in ids])
+        if args[0] == "workflow":
+            assert f"platforms={build}" in args
+            did.append(" ".join(["dispatch", *(a for a in args if a.startswith("tests_run="))]))
+        else:
+            did.append(" ".join(args[1:]))
         return ""
 
     def cancel(*_args, **_kwargs) -> None:
@@ -150,8 +166,12 @@ def start_after(monkeypatch, tmp_path, jobs: list[dict], version: str = "1.2.552
     monkeypatch.setattr(gb, "migration_warning", lambda *_a: "")
     monkeypatch.setattr(gb, "notes_inputs", lambda _v: [])
     monkeypatch.setattr(gb, "RELEASE_RUN", tmp_path / "release-github-run")
-    gb.release_run_file("macos").write_text("9 old 1.2.552\n", encoding="utf-8")
-    gb.release_start(version, "macos")
+    if jobs:
+        gb.release_run_file(build).write_text("9 old 1.2.552\n", encoding="utf-8")
+        (tmp_path / f"release-github-run-{build}.tests").write_text(took + "\n", encoding="utf-8")
+    if intel:
+        gb.release_run_file(gb.intel_name(build)).write_text(f"{intel[0]} {intel[1]} 1.2.552\n", encoding="utf-8")
+    gb.release_start(version, build)
     return did
 
 
@@ -167,18 +187,18 @@ def test_a_job_github_had_no_machine_for_runs_again_alone(monkeypatch, tmp_path,
     by_hand = {**job("walls · native-x64", conclusion="cancelled"), "databaseId": 5, "steps": []}
 
     assert start_after(monkeypatch, tmp_path, [passed, running, starved]) == []
-    assert "runs again once these end: walls · lib-arm64" in capsys.readouterr().out
+    assert "no free machine for walls · native-arm64. Run 9 runs it again once these end: walls · lib-arm64" in capsys.readouterr().out
     for version in ("1.2.552", "1.2.553"):  # the workflow started again asks for the next version
         assert start_after(monkeypatch, tmp_path, [passed, starved, summary], version) == ["cancel", "rerun 9 --failed"]
-        assert gb.last_release_run("macos") == ("9", "old", "1.2.552")
+        assert gb.last_release_run("macos-x64") == ("9", "old", "1.2.552")
     capsys.readouterr()
     # The workflow's step reads this off release-status: wait and run it again, no fixer ducky.
     for jobs, told in (([passed, running, starved], True), ([passed, starved, broken], False), ([passed, running], False)):
         start_after(monkeypatch, tmp_path, jobs)
-        gb.release_run_file("macos").write_text("9 old 1.2.552\n", encoding="utf-8")
+        gb.release_run_file("macos-x64").write_text("9 old 1.2.552\n", encoding="utf-8")
         capsys.readouterr()
-        gb.release_status("1.2.552", "macos")
-        assert ("ONLY_NO_MACHINE" in capsys.readouterr().out.splitlines()) is told
+        gb.release_status("1.2.552", "macos-x64")
+        assert ("NO_FIX|GitHub had no free machine for walls · native-arm64" in capsys.readouterr().out.splitlines()) is told
     # A real failure beside it, or a job someone cancelled: main's new commit gets a new run.
     assert start_after(monkeypatch, tmp_path, [passed, starved, broken]) == ["cancel", "dispatch"]
     assert start_after(monkeypatch, tmp_path, [passed, by_hand]) == ["cancel", "dispatch"]
@@ -195,11 +215,68 @@ def test_a_release_still_going_is_followed_never_replaced(monkeypatch, tmp_path)
 
     for version in ("1.2.552", "1.2.553"):
         assert start_after(monkeypatch, tmp_path, [passed, running], version) == []
-        assert gb.last_release_run("macos") == ("9", "old", "1.2.552")
+        assert gb.last_release_run("macos-x64") == ("9", "old", "1.2.552")
     # A failed run is still replaced by the fix, and a published one by the next version.
     assert start_after(monkeypatch, tmp_path, [passed, running, broken]) == ["cancel", "dispatch"]
     assert start_after(monkeypatch, tmp_path, [passed, published], "1.2.553") == ["dispatch"]
-    assert gb.last_release_run("macos") == ("10", "new", "1.2.553")
+    assert gb.last_release_run("macos-x64") == ("10", "new", "1.2.553")
+
+
+def test_an_arm_release_takes_the_intel_tests_of_the_same_commit(monkeypatch, tmp_path, capsys) -> None:
+    """Most tests run on Intel machines alone: the ARM release never runs them a second time, and
+    never sends a fixer after a failure the Intel release already fixes."""
+    arm = "macos-arm64"
+    running, tested = [job("walls · vm", "in_progress", "")], [job(gb.TESTS_JOB), job("macos build (x64)", "in_progress", "")]
+    red = [job("walls · vm", conclusion="failure")]
+    # The first run of a release: the Intel run of main's commit, as long as nothing failed in it.
+    for intel, asked in ((("5", "new", running), "dispatch tests_run=5"), (("5", "new", tested), "dispatch tests_run=5"),
+                         (("5", "new", red), "dispatch"), (("5", "old", running), "dispatch"), (None, "dispatch")):
+        for left in tmp_path.glob("release-github-run*"):
+            left.unlink()
+        assert start_after(monkeypatch, tmp_path, [], build=arm, intel=intel) == [asked], intel
+        assert (tmp_path / f"release-github-run-{arm}.tests").read_text(encoding="utf-8").strip() == asked.partition("tests_run=")[2]
+    capsys.readouterr()
+
+    # The Intel tests failed: nothing to fix here. Wait, then follow what Intel does.
+    waits = {**job(gb.INTEL_JOB, conclusion="failure"), "databaseId": 4, "steps": [{}]}
+    built = {**job("macos build (arm64)"), "databaseId": 1, "steps": [{}]}
+    assert start_after(monkeypatch, tmp_path, [built, waits], build=arm, intel=("5", "old", red), took="5") == []
+    assert "waiting for its fix" in capsys.readouterr().out
+    # Intel ran its failed jobs again (no fix needed): the same results are asked for once more.
+    assert start_after(monkeypatch, tmp_path, [built, waits], build=arm, intel=("5", "old", running), took="5") == ["cancel", "rerun 9 --failed"]
+    # Intel's fix landed and runs on main's commit: this release starts over on it.
+    assert start_after(monkeypatch, tmp_path, [built, waits], build=arm, intel=("6", "new", running), took="5") == ["dispatch tests_run=6"]
+    # A failure of its own beside it is this release's to fix.
+    broken = {**job("walls · native-arm64", conclusion="failure"), "databaseId": 6, "steps": [{}]}
+    assert gb.no_fix_reason([built, waits, broken]) == "" and gb.no_fix_reason([built, waits]) == gb.NO_INTEL_TESTS
+
+
+def test_the_intel_tests_job_waits_for_that_commits_run(monkeypatch) -> None:
+    import json
+
+    import pytest
+
+    def run(*views: dict, title: str = "release linux-x64 1.2.553", sha: str = "abc") -> None:
+        left = list(views)
+        monkeypatch.setattr(gb, "gh", lambda *_a: json.dumps({"headSha": sha, "displayTitle": title, **left.pop(0)}))
+        monkeypatch.setattr(gb.time, "sleep", lambda _s: None)
+        gb.intel_tests("linux-arm64", "5", "abc")
+        assert not left
+
+    going = {"status": "in_progress", "jobs": [job("linux tests", "in_progress", "")]}
+    run(going, going, {"status": "in_progress", "jobs": [job(gb.TESTS_JOB), job("publish to the Store", "queued", "")]})
+    with pytest.raises(SystemExit, match="did not all pass"):
+        run(going, {"status": "completed", "jobs": [job("linux tests", conclusion="failure"), job(gb.TESTS_JOB, conclusion="skipped")]})
+    for wrong in ({"title": "release macos-x64 1.2.553"}, {"title": "release linux-arm64 1.2.553"}, {"sha": "def"}):
+        with pytest.raises(SystemExit, match="not linux-x64's release of abc"):
+            run(going, **wrong)
+
+
+def test_a_release_on_the_store_only_finishes_its_last_jobs(monkeypatch, tmp_path) -> None:
+    """The upload is done and the apt + dnf lists failed: a new run would be refused by the Store."""
+    left = {**job(gb.REPO_JOB, conclusion="failure"), "databaseId": 4, "steps": [{}]}
+    for version in ("1.2.552", "1.2.553"):
+        assert start_after(monkeypatch, tmp_path, [job(gb.PUBLISH_JOB), left], version, build="linux-x64") == ["cancel", "rerun 9 --failed"]
 
 
 def test_release_start_names_a_ducky_db_upgrade(monkeypatch) -> None:

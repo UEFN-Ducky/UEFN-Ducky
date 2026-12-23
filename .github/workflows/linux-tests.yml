@@ -56,6 +56,10 @@ on:
       only:
         type: string
         default: ""
+      # x64 or arm64: only what runs on that chip (empty = both). The suite itself is x64.
+      arch:
+        type: string
+        default: ""
       cases:
         type: string
         default: ""
@@ -77,6 +81,7 @@ env:
 jobs:
   linux-tests:
     name: linux-tests (${{ matrix.runner }})
+    if: ${{ inputs.arch != 'arm64' }}
     strategy:
       fail-fast: false
       matrix:
@@ -239,6 +244,7 @@ jobs:
           SELECT: ${{ inputs.walls }}
           COMMIT: ${{ inputs.commit }}
           ONLY: ${{ inputs.only }}
+          ARCH: ${{ inputs.arch }}
           CASE_FILTERS: ${{ inputs.cases }}
         run: |
           import json, os, re, subprocess
@@ -415,6 +421,11 @@ jobs:
               outside = [i for i in only if i not in {c['case'] for c in chosen}]
               assert not outside, f"only names rows walls={select} doesn't run: {' '.join(outside)}"
               chosen = [c for c in chosen if c["case"] in only]
+          # `arch`: a release of one chip runs that chip's rows (store-publish.yml).
+          arch = os.environ.get("ARCH", "")
+          assert arch in ("", "x64", "arm64"), f"arch must be x64 or arm64, got {arch!r}"
+          chosen = [c for c in chosen if arch in ("", "arm64" if c["runner"].endswith("-arm") else "x64")]
+          assert chosen, f"walls={select} arch={arch}: no row left"
           # `cases`: each picked row runs these filters in place of its own, with its same set-up
           # (runner, needs, KVM probe, VM build and set-up, Secret Service, data folder, limits).
           # Sandbox check is the row's whole-PC check, not a case: a short run skips it, so it ends
@@ -424,7 +435,7 @@ jobs:
               for c in chosen:
                   c["filters"] = " ".join(case_filters)
                   c["sandbox_check"] = False
-          why = f"not selected (only={' '.join(only)})" if only else f"not selected (walls={select})"
+          why = f"not selected (only={' '.join(only)})" if only else f"not selected (walls={select}{arch and f', arch={arch}'})"
           skipped = {c["case"]: why for c in CASES if c not in chosen and c["case"] not in DISABLED}
 
           wf = Path(".github/workflows")

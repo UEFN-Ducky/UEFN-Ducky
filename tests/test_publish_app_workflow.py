@@ -65,8 +65,9 @@ def test_every_build_job_runs_python_in_utf8():
 
 
 def test_each_secret_stays_with_the_job_that_needs_it():
-    """The tests run on their own runner beside the builds; only windows-build can sign and only
-    publish holds the Store key, which waits for every other job."""
+    """The tests run on their own runner beside the builds; only windows-build can sign, and the
+    Store key is only in publish, which waits for every other job, and in the job that puts the
+    apt + dnf lists up, which never sees the key they are signed with."""
     import yaml
 
     doc = yaml.safe_load((ROOT / ".github" / "workflows" / "store-publish.yml").read_text(encoding="utf-8"))
@@ -75,9 +76,15 @@ def test_each_secret_stays_with_the_job_that_needs_it():
     assert jobs["windows-tests"]["needs"] == "linux-version"  # beside the builds, not after them
     for name, job in jobs.items():
         text = yaml.safe_dump(job)
-        assert ("secrets.DUCKYOS_API_KEY" in text) == (name == "publish"), name
+        assert ("secrets.DUCKYOS_API_KEY" in text) == (name in ("publish", "linux-repos")), name
         assert ("secrets.AZURE_CLIENT_ID" in text) == (name == "windows-build"), name
         assert (job.get("permissions") == {"contents": "read", "id-token": "write"}) == (name == "windows-build"), name
+    assert "steps" not in jobs["linux-repos"]  # it only hands the keys on, one to each job there
+    lists = yaml.safe_load((ROOT / ".github" / "workflows" / "linux-repo.yml").read_text(encoding="utf-8"))
+    build, upload = (yaml.safe_dump(lists["jobs"][name]) for name in ("build", "publish"))
+    assert "LINUX_REPO_GPG_PRIVATE_KEY" in build and "DUCKYOS_API_KEY" not in build
+    assert "DUCKYOS_API_KEY" in upload and "GPG" not in upload
+    assert lists["permissions"] == {"contents": "read"}
     assert {"windows-tests", "linux-tests", "windows-build", "windows-installer-check"} <= set(jobs["publish"]["needs"])
     assert jobs["linux-tests"]["uses"] == "./.github/workflows/linux-tests.yml"
     called = yaml.safe_load((ROOT / ".github" / "workflows" / "linux-tests.yml").read_text(encoding="utf-8"))
@@ -142,11 +149,11 @@ def test_publish_needs_the_walls_gate_on_three_systems():
     publish = jobs["publish"]
     assert set(GATES) <= set(publish["needs"])
     assert "always()" not in str(publish.get("if", ""))
-    # The other systems' jobs are skipped in a one-system release, so publish runs past skipped
-    # jobs, never past a failed or cancelled one, and checks its own systems' jobs first.
+    # The other releases' jobs are skipped, so publish runs past skipped jobs, never past a failed
+    # or cancelled one, and checks its own release's jobs first.
     assert publish["if"] == "${{ inputs.mode == 'release' && !failure() && !cancelled() }}"
     named = [s.get("name") for s in publish["steps"] if s.get("name")]
-    assert named[0] == "Every job of this release's systems passed"
+    assert named[0] == "Every job of this release passed"
     for name, uses in GATES.items():
         job = jobs[name]
         assert job["uses"] == uses, name
@@ -164,33 +171,79 @@ def _builds():
     return mod
 
 
-def test_each_system_releases_alone_and_only_when_its_own_jobs_passed():
+def _gh(text: str, build: str, tests_run: str = "", mode: str = "release"):
+    """One of store-publish.yml's own expressions, worked out as GitHub does for a run's inputs."""
+    import json
+
+    expr = re.sub(r"\s+", " ", text.strip()).removeprefix("${{").removesuffix("}}").strip()
+    texts = re.findall(r"'[^']*'", expr)
+    expr = re.sub(r"'[^']*'", "\0", expr)  # never rewrite inside a string
+    for old, new in (("!=", "\1"), ("!", " not "), ("\1", "!="), ("&&", " and "), ("||", " or "), ("inputs.dry_run", "False"),
+                     ("inputs.channel", "'stable'"), ("inputs.mode", repr(mode)), ("inputs.platforms", repr(build)), ("inputs.tests_run", repr(tests_run))):
+        expr = expr.replace(old, new)
+    for value in texts:
+        expr = expr.replace("\0", value, 1)
+    return eval(expr.strip(), {"contains": lambda a, b: b in a, "endsWith": str.endswith, "fromJSON": json.loads,  # noqa: S307
+                               "failure": lambda: False, "cancelled": lambda: False})
+
+
+def _runs(build: str, tests_run: str = "", mode: str = "release") -> set[str]:
+    """The jobs a run with these inputs starts when nothing fails."""
+    jobs, out = _jobs(), set()
+    for name, job in jobs.items():
+        cond = str(job.get("if", ""))
+        needs = [job["needs"]] if isinstance(job.get("needs"), str) else job.get("needs", [])
+        if "needs.publish.result" in cond:
+            continue  # the bumps after the upload
+        # GitHub: without failure() or cancelled() in it, a skipped need skips the job too.
+        if (not cond or _gh(cond, build, tests_run, mode)) and ("failure()" in cond or set(needs) <= out):
+            out.add(name)
+    return out
+
+
+def test_each_build_releases_alone_and_only_when_its_own_jobs_passed():
     import pytest
 
     jobs, gb = _jobs(), _builds()
-    needs = [n for n in jobs["publish"]["needs"] if n != "linux-version"]
-    # Every job publish waits for belongs to exactly one system, and runs only for that one
-    # (linux-flatpak and linux-repo follow linux-build).
-    assert sorted(needs) == sorted(job for own in gb.RELEASE_JOBS.values() for job in own)
-    for system, own in gb.RELEASE_JOBS.items():
-        for name in own:
-            job = jobs[name]
-            assert f"contains(inputs.platforms, '{system}')" in job.get("if", "") or f"{system}-build" in job["needs"], name
-        passed = {"linux-version": {"result": "success"},
-                  **{name: {"result": "success" if name in own else "skipped"} for name in needs}}
-        gb.gate(system, passed)
-        for name in own:  # its own job skipped, failed or cancelled: nothing is published
-            for result in ("skipped", "failure", "cancelled"):
-                with pytest.raises(SystemExit, match=name):
-                    gb.gate(system, {**passed, name: {"result": result}})
-        with pytest.raises(SystemExit):  # all three together need all three
-            gb.gate(gb.ALL_PLATFORMS, passed)
-    for bad in ("", "linux,macos", "window"):
+    needs = jobs["publish"]["needs"]
+    assert set(needs) == {"linux-version", "intel-tests"} | {job for own in gb.RELEASE_JOBS.values() for job in own}
+    after = {"tests-passed", "publish"}
+    for build in gb.RELEASE_JOBS:
+        for tests_run in (["", "5"] if build.endswith("-arm64") else [""]):
+            own = set(gb.needed_jobs(build, tests_run))
+            helpers = {"innoextract-tool"} if build == "windows-x64" else {"linux-repos"} if build.startswith("linux") else set()
+            # Exactly the jobs it needs run, and no job of the other five.
+            assert _runs(build, tests_run) == own | after | helpers, (build, tests_run)
+            passed = {name: {"result": "success" if name in own else "skipped"} for name in needs}
+            gb.gate(build, passed, tests_run)
+            for name in own:  # its own job skipped, failed or cancelled: nothing is published
+                for result in ("skipped", "failure", "cancelled"):
+                    with pytest.raises(SystemExit, match=name):
+                        gb.gate(build, {**passed, name: {"result": result}}, tests_run)
+    for bad in ("", "linux", "linux-x64,linux-arm64", gb.ALL_PLATFORMS, "window"):
         with pytest.raises(SystemExit, match="a release is for"):
             gb.gate(bad, passed)
+    with pytest.raises(SystemExit, match="tests_run is for an ARM release"):
+        gb.one_build("linux-x64", "5")
+    # The other modes still build every system and chip.
+    assert _runs(gb.ALL_PLATFORMS, mode="linux-packages") == {"linux-version", "linux-build", "linux-flatpak", "linux-repo", "windows-arm64", "macos-build"}
+    assert _runs(gb.ALL_PLATFORMS, mode="macos-packages") == {"linux-version", "macos-build"}
 
 
-def test_a_run_for_one_system_downloads_and_uploads_only_that_one():
+def test_a_release_builds_and_tests_on_its_own_chip():
+    jobs = _jobs()
+    for system in ("linux", "macos"):
+        rows = lambda build: [(r["runner"], r["arch"]) for r in _gh(jobs[f"{system}-build"]["strategy"]["matrix"]["include"], build)]  # noqa: B023, E731
+        x64, arm = rows(f"{system}-x64"), rows(f"{system}-arm64")
+        assert len(x64) == len(arm) == 1 and sorted(x64 + arm) == sorted(rows("linux,macos,windows"))
+        assert not {"macos-26", "ubuntu-22.04-arm"} & {x64[0][0]} and arm[0][0] in ("macos-26", "ubuntu-22.04-arm")
+    for name in GATES:
+        arch = jobs[name]["with"]["arch"]
+        # An ARM release beside the Intel one leaves Intel's rows to it; alone, it runs them all.
+        assert (_gh(arch, "macos-x64"), _gh(arch, "macos-arm64", "5"), _gh(arch, "macos-arm64")) == ("x64", "arm64", "")
+
+
+def test_a_run_for_one_build_downloads_and_uploads_only_that_one():
     import yaml
 
     doc = yaml.safe_load((ROOT / ".github" / "workflows" / "store-publish.yml").read_text(encoding="utf-8"))
@@ -198,22 +251,23 @@ def test_a_run_for_one_system_downloads_and_uploads_only_that_one():
     for step in steps:
         if step.get("uses", "").startswith("actions/download-artifact"):
             files = step["with"].get("name") or step["with"]["pattern"]
-            assert step["if"] == f"contains(inputs.platforms, '{files.split('-')[0]}')", files
+            want = "inputs.platforms == 'windows-x64'" if files == "windows-tested" else f"contains(inputs.platforms, '{files.split('-')[0]}')"
+            assert step["if"] == want, files
     upload = next(s for s in steps if s.get("name") == "Upload to the Store")
-    assert 'windows|linux|macos) extra+=(--platform "$PLATFORMS")' in upload["run"]
-    assert "platforms" in doc["concurrency"]["group"]  # one system's run never waits for another's
+    assert '--platform "$PLATFORMS"' in upload["run"]
+    assert "platforms" in doc["concurrency"]["group"]  # one build's run never waits for another's
     gb = _builds()
     assert doc["run-name"] == "${{ inputs.mode }} ${{ inputs.platforms }} ${{ inputs.set_version }}"
-    assert gb.run_title("1.2.550", "macos") == "release macos 1.2.550"
-    assert gb.run_title("1.2.550") == "release linux,macos,windows 1.2.550"
+    assert gb.run_title("1.2.550", "macos-arm64") == "release macos-arm64 1.2.550"
     assert doc[True]["workflow_dispatch"]["inputs"]["platforms"]["default"] == gb.ALL_PLATFORMS
 
 
 def test_the_release_passes_walls_all_to_each_os():
     jobs = _jobs()
-    assert jobs["linux-tests"]["with"] == {"walls": "all", "commit": "${{ github.sha }}"}
-    assert jobs["walls-macos"]["with"] == {"walls": "all", "candidate_sha": "${{ github.sha }}", "vm_runner": "macos-15-intel"}
-    assert jobs["walls-windows"]["with"] == {"suite": "walls", "wsl": True, "commit": "${{ github.sha }}"}
+    arch = jobs["linux-tests"]["with"]["arch"]
+    assert jobs["linux-tests"]["with"] == {"walls": "all", "commit": "${{ github.sha }}", "arch": arch}
+    assert jobs["walls-macos"]["with"] == {"walls": "all", "candidate_sha": "${{ github.sha }}", "vm_runner": "macos-15-intel", "arch": arch}
+    assert jobs["walls-windows"]["with"] == {"suite": "walls", "wsl": True, "commit": "${{ github.sha }}", "arch": arch}
     # github.sha is what the builds test: none of them checks out another ref.
     for name in ("linux-build", "macos-build", "windows-build", "windows-arm64"):
         for step in jobs[name]["steps"]:
@@ -939,7 +993,10 @@ def test_gate_jobs_get_no_secrets():
 
 
 def test_linux_repo_writes_only_an_armored_uefn_ducky_gpg_at_the_root():
-    run = "\n".join(s.get("run", "") for s in _jobs()["linux-repo"]["steps"])
+    script = "build/linux/build_repos.sh"
+    lists = (ROOT / ".github" / "workflows" / "linux-repo.yml").read_text(encoding="utf-8")
+    assert script in lists and script in str(_jobs()["linux-repo"]["steps"])  # one way to make them
+    run = (ROOT / script).read_text(encoding="utf-8")
     assert "uefn-ducky.asc" not in run  # the Store's uds_linux_repo refuses any other root file
     assert 'gpg --batch --armor --export > "$repo/uefn-ducky.gpg"' in run
     assert 'cp "$GNUPGHOME/repo.asc" "$repo/uefn-ducky.gpg"' in run

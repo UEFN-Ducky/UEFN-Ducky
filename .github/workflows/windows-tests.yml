@@ -41,6 +41,11 @@ on:
         required: false
         default: ""
         type: string
+      arch:
+        description: "walls: x64 or arm64, only the rows on that chip (empty = both)"
+        required: false
+        default: ""
+        type: string
       cases:
         description: "walls and rust: space-separated test filters each picked row runs in place of its own, like tools::review_a_stack_keeps_the_vm_up (empty = the row's own)"
         required: false
@@ -65,6 +70,11 @@ on:
         type: boolean
       only:
         description: "walls: space-separated rows to run alone (empty = every row)"
+        required: false
+        default: ""
+        type: string
+      arch:
+        description: "walls: x64 or arm64, only the rows on that chip (empty = both)"
         required: false
         default: ""
         type: string
@@ -402,6 +412,7 @@ jobs:
           WSL: ${{ inputs.wsl }}
           SUITE: ${{ inputs.suite }}
           ONLY: ${{ inputs.only }}
+          ARCH: ${{ inputs.arch }}
           CASES: ${{ inputs.cases }}
         run: |
           import json
@@ -427,6 +438,11 @@ jobs:
               if outside:
                   errors.append(f"only names rows this suite/wsl doesn't run: {' '.join(outside)}")
               planned = [c for c in planned if c["case"] in only]
+          # `arch`: a release of one chip runs that chip's rows (store-publish.yml).
+          arch = os.environ.get("ARCH", "")
+          if arch not in ("", "x64", "arm64"):
+              errors.append(f"arch must be x64 or arm64, got {arch!r}")
+          planned = [c for c in planned if arch in ("", c["arch"])]
           # `cases`: each picked row runs these filters in place of its own, with its same set-up
           # (runner, WSL, VM build and set-up, data folder). Sandbox check is the row's own whole-PC
           # check, not a case: a short run skips it, so it ends when the cases end.
@@ -499,9 +515,9 @@ jobs:
           need("github.run_id" in str(wf.get("concurrency", {}).get("group", "")), "windows-tests: a walls run's concurrency group holds the run id")
           # A call and a dispatch take the same inputs with the same defaults...
           ins = {k: (on.get(k) or {}).get("inputs", {}) for k in ("workflow_dispatch", "workflow_call")}
-          need(set(ins["workflow_dispatch"]) == set(ins["workflow_call"]) == {"suite", "commit", "wsl", "only", "cases"}, "windows-tests: call and dispatch take suite, commit, wsl, only, cases")
-          # A release call passes neither: empty is every row with its own filters.
-          for key in ("only", "cases"):
+          need(set(ins["workflow_dispatch"]) == set(ins["workflow_call"]) == {"suite", "commit", "wsl", "only", "arch", "cases"}, "windows-tests: call and dispatch take suite, commit, wsl, only, arch, cases")
+          # Empty is every row with its own filters; a release of one chip passes arch alone.
+          for key in ("only", "arch", "cases"):
               need(ins["workflow_call"].get(key, {}).get("default") == "", f"input {key}: empty by default (a release runs every row whole)")
           for key in ins["workflow_call"]:
               d, c = ins["workflow_dispatch"].get(key, {}), ins["workflow_call"][key]
@@ -515,8 +531,8 @@ jobs:
           need("github.event_name" not in walls_text, "walls jobs: never depend on how they were started")
           plan = next((s for s in jobs.get("walls-preflight", {}).get("steps", []) if s.get("name") == "Plan cases"), {})
           need(plan.get("env", {}) == {"WSL": OPEN + " inputs.wsl }}", "SUITE": OPEN + " inputs.suite }}",
-                                       "ONLY": OPEN + " inputs.only }}", "CASES": OPEN + " inputs.cases }}"},
-               "Plan cases: reads only the wsl, suite, only and cases inputs")
+                                       "ONLY": OPEN + " inputs.only }}", "ARCH": OPEN + " inputs.arch }}", "CASES": OPEN + " inputs.cases }}"},
+               "Plan cases: reads only the wsl, suite, only, arch and cases inputs")
           need(ins["workflow_dispatch"]["suite"].get("options") == ["app", "walls", "cluster", "rust"], "windows-tests: suite is app, walls, cluster or rust")
           for wsl in (False, True):
               planned = [c["case"] for c in cases if c["cap"] != "wsl" or wsl]
@@ -1149,7 +1165,7 @@ jobs:
                   rows.append((name, "disabled", "wsl input off", 0))
                   continue
               if planned and name not in planned:
-                  rows.append((name, "disabled", "not selected (only)", 0))
+                  rows.append((name, "disabled", "not selected (only, arch)", 0))
                   continue
               case = planned.get(name, case)
               f = Path("results") / f"walls-{name}" / "result.json"

@@ -5,13 +5,18 @@
     py -3 release/github_builds.py cancel <version>  # the local tests failed: stop what still builds
 
 The whole release on GitHub (tests, builds, signing and the Store upload in one run). Windows,
-Linux and macOS are three releases, each its own run and version; <platform> names one
-(windows, linux, macos), and without it one run releases all three:
+Linux and macOS on Intel and on ARM are six releases, each its own run and version; <build> is
+one of windows-x64, windows-arm64, linux-x64, linux-arm64, macos-x64, macos-arm64:
 
-    py -3 release/github_builds.py release-start <version> [platform]  # dispatch it for main's commit
-    py -3 release/github_builds.py release-wait <version> [platform]   # wait until it published, or name what failed
-    py -3 release/github_builds.py release-status <version> [platform] # one look: a line per job, then RESULT=
-    python release/github_builds.py gate <platforms>  # in the run's publish job: NEEDS says every job passed
+    py -3 release/github_builds.py release-start <version> <build>  # dispatch it for main's commit
+    py -3 release/github_builds.py release-wait <version> <build>   # wait until it published, or name what failed
+    py -3 release/github_builds.py release-status <version> <build> # one look: a line per job, then RESULT=
+
+Inside that run:
+
+    python release/github_builds.py one-build <build>    # its first step: it is one of the six
+    python release/github_builds.py intel-tests <build>  # an ARM run waits for TESTS_RUN's test results
+    python release/github_builds.py gate <build>         # the publish job: NEEDS says every job passed
 
 A platform that passed stays passed for the whole release: it is never built again. A failed
 one is built again only once a fix is on main (its run's commit is not main any more), and
@@ -241,16 +246,24 @@ def cancel(version: str) -> None:
 
 # --- the whole release on GitHub (store-publish.yml, mode=release) -----------------------
 
-# "<run> <commit> <version>" of the release run this PC started last, one file per platform.
+# "<run> <commit> <version>" of the release run this PC started last, one file per build.
 RELEASE_RUN = STATE.with_name("release-github-run")
-ALL_PLATFORMS = "linux,macos,windows"  # store-publish.yml's own default
-# The publish job's `needs` each system's release cannot go live without.
+ALL_PLATFORMS = "linux,macos,windows"  # store-publish.yml's own default, for the modes that build them all
+# The publish job's `needs` each build's release cannot go live without. An ARM run that takes
+# an Intel run's test results (tests_run) needs them in place of the x64 suite: `needed_jobs`.
 RELEASE_JOBS = {
-    "windows": ("windows-tests", "walls-windows", "windows-arm64", "windows-build", "windows-installer-check"),
-    "linux": ("linux-tests", "linux-build", "linux-flatpak", "linux-repo"),
-    "macos": ("walls-macos", "macos-build"),
+    "windows-x64": ("windows-tests", "walls-windows", "windows-build", "windows-installer-check"),
+    "windows-arm64": ("windows-tests", "walls-windows", "windows-arm64", "windows-build"),
+    "linux-x64": ("linux-tests", "linux-build", "linux-flatpak"),
+    "linux-arm64": ("linux-tests", "linux-build"),
+    "macos-x64": ("walls-macos", "macos-build"),
+    "macos-arm64": ("walls-macos", "macos-build"),
 }
 PUBLISH_JOB = "publish to the Store"
+# A Linux release is out once apt and dnf serve it too (linux-repo.yml, after the upload).
+REPO_JOB = "apt + dnf lists / publish"
+TESTS_JOB = "all tests passed"  # in every run: one job that says so
+INTEL_JOB = "Intel test results"  # in an ARM run: waits for that job of the Intel run
 # These run after the Store has the release: one failing is a warning, never a failed release.
 AFTER_PUBLISH = ("Homebrew tap bump", "AUR + Flathub bumps")
 _FAILED = ("failure", "timed_out", "cancelled", "startup_failure")
@@ -265,41 +278,88 @@ def no_machine(job: dict) -> bool:
     return "not acquired by Runner" in notes
 
 
-def only_lacked_machines(jobs: list[dict]) -> bool:
-    """Every failed job is one GitHub had no machine for. A summary job only repeats its rows."""
+def no_fix_reason(jobs: list[dict]) -> str:
+    """Why a failed run has nothing to fix in this release, or ''. Such a run waits for its other
+    jobs and runs the failed ones again: GitHub had no machine for them, or (an ARM release) the
+    Intel release's tests failed, which that release fixes. A summary job only repeats its rows."""
     bad = [j for j in jobs if j.get("conclusion") in _FAILED and j["name"] not in AFTER_PUBLISH
            and not j["name"].endswith("summary")]
-    return bool(bad) and all(no_machine(j) for j in bad)
+    lacked = [j["name"] for j in bad if j["name"] != INTEL_JOB and no_machine(j)]
+    waits = [j["name"] for j in bad if j["name"] == INTEL_JOB]
+    if not bad or len(lacked) + len(waits) != len(bad):
+        return ""
+    return NO_INTEL_TESTS if waits else f"GitHub had no free machine for {', '.join(lacked)}"
 
 
-def release_result(jobs: list[dict], run_ended: bool = False) -> tuple[str, list[str]]:
-    """('ok', []) once the publish job passed, ('failed', the jobs that failed) as soon as one
-    did (the fix starts while the rest still build), else ('running', [])."""
+NO_INTEL_TESTS = "the Intel release of this commit has not passed its tests"
+
+
+def release_result(jobs: list[dict], run_ended: bool = False, platform: str = "") -> tuple[str, list[str]]:
+    """('ok', []) once the publish job passed (Linux: and the apt + dnf lists), ('failed', the jobs
+    that failed) as soon as one did (the fix starts while the rest still build), else
+    ('running', [])."""
     bad = [j["name"] for j in jobs if j.get("conclusion") in _FAILED and j["name"] not in AFTER_PUBLISH]
     if bad:
         return "failed", bad
-    if any(j["name"] == PUBLISH_JOB and j.get("conclusion") == "success" for j in jobs):
+    passed = {j["name"] for j in jobs if j.get("conclusion") == "success"}
+    if passed.issuperset((PUBLISH_JOB, REPO_JOB) if platform.startswith("linux") else (PUBLISH_JOB,)):
         return "ok", []
     return ("failed", ["the run ended without publishing"]) if run_ended else ("running", [])
 
 
-def gate(platforms: str, needs: dict) -> None:
-    """Stop the publish job unless every job of its systems ran and passed. The other systems'
-    jobs are skipped in this run, so a skipped one only counts for its own system."""
-    asked = {p.strip() for p in platforms.split(",") if p.strip()}
-    if asked != set(RELEASE_JOBS) and not (len(asked) == 1 and asked <= set(RELEASE_JOBS)):
-        raise SystemExit(f"a release is for windows, linux, macos or {ALL_PLATFORMS}, not {platforms!r}")
-    wanted = ["linux-version", *(job for p in sorted(asked) for job in RELEASE_JOBS[p])]
+def one_build(platform: str, tests_run: str = "") -> None:
+    if platform not in RELEASE_JOBS:
+        raise SystemExit(f"a release is for one of {', '.join(RELEASE_JOBS)}, not {platform!r}")
+    if tests_run and not platform.endswith("-arm64"):
+        raise SystemExit(f"{platform} runs its own tests: tests_run is for an ARM release")
+
+
+def needed_jobs(platform: str, tests_run: str = "") -> tuple[str, ...]:
+    """The jobs `platform`'s release waits for, with another run's Intel tests when it takes them."""
+    own = RELEASE_JOBS[platform]
+    return ("linux-version", "intel-tests", *(job for job in own if job != "windows-tests")) if tests_run else ("linux-version", *own)
+
+
+def gate(platform: str, needs: dict, tests_run: str = "") -> None:
+    """Stop the publish job unless every job of its release ran and passed. The other releases'
+    jobs are skipped in this run, so a skipped one only counts for its own release."""
+    one_build(platform, tests_run)
+    wanted = needed_jobs(platform, tests_run)
     bad = [f"{job}: {needs.get(job, {}).get('result', 'missing')}" for job in wanted
            if needs.get(job, {}).get("result") != "success"]
     if bad:
         raise SystemExit(f"nothing is published: {', '.join(bad)}")
-    print(f"{', '.join(sorted(asked))}: {len(wanted)} jobs passed")
+    print(f"{platform}: {len(wanted)} jobs passed")
+
+
+def intel_name(platform: str) -> str:
+    return platform.removesuffix("-arm64") + "-x64"
+
+
+def intel_tests(platform: str, run: str, commit: str) -> None:
+    """In an ARM release's run: wait until the Intel release `run` passed all its tests, on this
+    very commit. That run ending without them ends this wait too (`no_fix_reason`)."""
+    one_build(platform, run)
+    while True:
+        try:
+            view = json.loads(gh("run", "view", run, "--json", "headSha,displayTitle,status,jobs"))
+        except (subprocess.CalledProcessError, ValueError) as err:
+            print(f"run {run}: GitHub did not answer ({err}), asking again", flush=True)
+            time.sleep(60)
+            continue
+        if view["headSha"] != commit or not view["displayTitle"].startswith(f"release {intel_name(platform)} "):
+            raise SystemExit(f"run {run} is {view['displayTitle']!r} on {view['headSha'][:9]}, not {intel_name(platform)}'s release of {commit[:9]}")
+        if any(j["name"] == TESTS_JOB and j.get("conclusion") == "success" for j in view["jobs"]):
+            print(f"every test of run {run} passed on {commit[:9]}")
+            return
+        if view["status"] == "completed":
+            raise SystemExit(f"run {run} ended and its tests did not all pass")
+        time.sleep(60)
 
 
 def release_run_file(platform: str = "") -> Path:
     if platform and platform not in RELEASE_JOBS:
-        raise SystemExit(f"no platform {platform!r}: windows, linux or macos")
+        raise SystemExit(f"no build {platform!r}: {', '.join(RELEASE_JOBS)}")
     return RELEASE_RUN.with_name(f"{RELEASE_RUN.name}-{platform}") if platform else RELEASE_RUN
 
 
@@ -358,33 +418,58 @@ def notes_inputs(version: str) -> list[str]:
     return ["-f", f"notes={notes}", "-f", f"notes_items={json.dumps(items)}"]
 
 
-def release_start(version: str, platform: str = "") -> None:
-    """One release run at a time per platform. A run still going with nothing failed is followed,
+def intel_run(platform: str, commit: str) -> str:
+    """The Intel release run whose test results an ARM release of `commit` can take: this PC
+    started it, on that commit, and nothing failed in it. Else ''."""
+    if not platform.endswith("-arm64"):
+        return ""
+    run, sha, _version = last_release_run(intel_name(platform))
+    if not run or sha != commit:
+        return ""
+    view = json.loads(gh("run", "view", run, "--json", "status,jobs"))
+    failed = release_result(view["jobs"], view["status"] == "completed", intel_name(platform))[0] == "failed"
+    tested = any(j["name"] == TESTS_JOB and j.get("conclusion") == "success" for j in view["jobs"])
+    return "" if failed and not tested else run
+
+
+def release_start(version: str, platform: str) -> None:
+    """One release run at a time per build. A run still going with nothing failed is followed,
     whatever version or commit is asked for: the workflow started again after this PC restarted
     must never cancel it (`gh run cancel` it first to release a newer commit). One that failed on
     main's commit runs only its failed jobs again, and a new commit (the fix) gets a new run
-    after the old one is cancelled (both share one concurrency group). Jobs GitHub had no
-    machine for need no fix: they run again on the run's own commit, wherever main is by now,
-    and only once its other jobs have ended (GitHub reruns no job of a run still going, and a
-    cancel throws hours of tests away). Another platform's run is never looked at."""
+    after the old one is cancelled (both share one concurrency group). A run with nothing to fix
+    (`no_fix_reason`) runs its failed jobs again on its own commit, wherever main is by now, and
+    only once its other jobs have ended (GitHub reruns no job of a run still going, and a cancel
+    throws hours of tests away). An ARM release started while the Intel one of the same commit is
+    there takes its test results; when those failed it waits for Intel's fix. No other build's
+    run is ever touched."""
     record = release_run_file(platform)
     main_sha = gh("api", "repos/{owner}/{repo}/commits/main", "--jq", ".sha").strip()
     run, sha, was = last_release_run(platform)
     view = json.loads(gh("run", "view", run, "--json", "status,jobs")) if run else {"status": "", "jobs": []}
-    result, _ = release_result(view["jobs"], view["status"] == "completed")
+    result, _ = release_result(view["jobs"], view["status"] == "completed", platform)
     if run and result == "running":
         print(f"release {was}: run {run} on {sha[:9]} is still going and nothing failed, following it")
         return
     # Asked before the cancel below, which marks the rows still running as cancelled too.
-    starved = bool(run) and result == "failed" and only_lacked_machines(view["jobs"])
+    reason = no_fix_reason(view["jobs"]) if run and result == "failed" else ""
     going = [job["name"] for job in view["jobs"] if not job.get("conclusion")]
-    if starved and going:
-        print(f"release {was}: GitHub had no machine for a job of run {run}. It runs again once these end: {', '.join(going)}")
+    if reason and going:
+        print(f"release {was}: {reason}. Run {run} runs it again once these end: {', '.join(going)}")
         return
+    tests = intel_run(platform, main_sha)
+    took = record.with_name(f"{record.name}.tests")
+    new_tests = False
+    if reason == NO_INTEL_TESTS and intel_run(platform, sha) != (took.read_text(encoding="utf-8").strip() if took.is_file() else None):
+        if not tests:
+            print(f"release {was}: {reason}, waiting for its fix")
+            return
+        new_tests = True  # Intel's fix has a run of its own on main's commit: so does this one
     warning = migration_warning(version, main_sha)
     if warning:
         print(warning)
-    if run and (was == version or starved):
+    published = any(j["name"] == PUBLISH_JOB and j.get("conclusion") == "success" for j in view["jobs"])
+    if run and (was == version or reason or published and result == "failed") and not new_tests:
         if sha == main_sha and result == "ok":
             print(f"release {version}: keeping run {run} ({result})")
             return
@@ -394,16 +479,16 @@ def release_start(version: str, platform: str = "") -> None:
                 if json.loads(gh("run", "view", run, "--json", "status"))["status"] == "completed":
                     break
                 time.sleep(5)
-        if sha == main_sha or starved:
+        # Already on the Store: a new run of this version would only be refused there.
+        if sha == main_sha or reason or published:
             gh("run", "rerun", run, "--failed")
-            why = "GitHub had no machine for a job of" if starved else "no fix on main since"
-            print(f"release {was}: {why} run {run}, running its failed jobs again on {sha[:9]}")
+            print(f"release {was}: {reason or 'no fix to take from main'}, running run {run}'s failed jobs again on {sha[:9]}")
             return
     before = run_ids()
     gh("workflow", "run", "store-publish.yml", "--ref", "main", "-f", "mode=release",
        "-f", f"set_version={version}", "-f", "channel=stable",
-       "-f", f"platforms={platform or ALL_PLATFORMS}", *notes_inputs(version))
-    # Another platform's release may start in the same minute: this run is the one named for it.
+       "-f", f"platforms={platform}", *(["-f", f"tests_run={tests}"] if tests else []), *notes_inputs(version))
+    # Another build's release may start in the same minute: this run is the one named for it.
     title = run_title(version, platform)
     for _ in range(24):
         time.sleep(5)
@@ -415,13 +500,14 @@ def release_start(version: str, platform: str = "") -> None:
         raise SystemExit("GitHub started no store-publish run")
     record.parent.mkdir(parents=True, exist_ok=True)
     record.write_text(f"{run} {main_sha} {version}\n", encoding="utf-8")
-    print(f"release {version}{f' ({platform})' if platform else ''}: run {run} on {main_sha[:9]}")
+    took.write_text(tests + "\n", encoding="utf-8")
+    print(f"release {version} ({platform}): run {run} on {main_sha[:9]}" + (f", with the test results of Intel run {tests}" if tests else ""))
 
 
-def release_wait(version: str, platform: str = "") -> int:
+def release_wait(version: str, platform: str) -> int:
     run, sha, was = last_release_run(platform)
     if not run or was != version:
-        raise SystemExit(f"run `release-start {version} {platform}`".rstrip("` ") + "` first")
+        raise SystemExit(f"run `release-start {version} {platform}` first")
     seen: dict[str, str] = {}
     while True:
         try:
@@ -435,7 +521,7 @@ def release_wait(version: str, platform: str = "") -> int:
             if ended and seen.get(job["name"]) != ended:
                 seen[job["name"]] = ended
                 print(f"{job['name']}: {ended}", flush=True)
-        result, bad = release_result(view["jobs"], view["status"] == "completed")
+        result, bad = release_result(view["jobs"], view["status"] == "completed", platform)
         if result == "failed":
             for job in view["jobs"]:
                 if job["name"] in bad:
@@ -465,17 +551,17 @@ def job_lines(jobs: list[dict], now: float) -> list[str]:
     return out
 
 
-def release_status(version: str, platform: str = "") -> int:
+def release_status(version: str, platform: str) -> int:
     """One look at the release run, for the workflow step that reports each job to the chat.
-    ONLY_NO_MACHINE: nothing needs a fix, release-start runs those jobs again."""
+    ``NO_FIX|<why>``: nothing to fix here, release-start runs the failed jobs again."""
     run, _sha, was = last_release_run(platform)
     if not run or was != version:
-        raise SystemExit(f"run `release-start {version} {platform}`".rstrip("` ") + "` first")
+        raise SystemExit(f"run `release-start {version} {platform}` first")
     view = json.loads(gh("run", "view", run, "--json", "status,jobs"))
     print("\n".join(job_lines(view["jobs"], time.time())))
-    result, _bad = release_result(view["jobs"], view["status"] == "completed")
-    if result == "failed" and only_lacked_machines(view["jobs"]):
-        print("ONLY_NO_MACHINE")
+    result, _bad = release_result(view["jobs"], view["status"] == "completed", platform)
+    if result == "failed" and (reason := no_fix_reason(view["jobs"])):
+        print(f"NO_FIX|{reason}")
     print(f"RESULT={result} run={run} version={version}")
     return 0
 
@@ -483,10 +569,15 @@ def release_status(version: str, platform: str = "") -> int:
 if __name__ == "__main__":
     commands = {"start": start, "wait": wait, "cancel": cancel, "release-start": release_start,
                 "release-wait": release_wait, "release-status": release_status}
-    if len(sys.argv) == 3 and sys.argv[1] == "gate":
-        gate(sys.argv[2], json.loads(os.environ["NEEDS"]))
+    if len(sys.argv) == 3 and sys.argv[1] in ("one-build", "intel-tests", "gate"):
+        tests_run = os.environ.get("TESTS_RUN", "").strip()
+        if sys.argv[1] == "gate":
+            gate(sys.argv[2], json.loads(os.environ["NEEDS"]), tests_run)
+        elif sys.argv[1] == "intel-tests":
+            intel_tests(sys.argv[2], tests_run, os.environ["GITHUB_SHA"])
+        else:
+            one_build(sys.argv[2], tests_run)
         sys.exit(0)
-    named = len(sys.argv) == 4 and sys.argv[1].startswith("release-")
-    if not (len(sys.argv) == 3 or named) or sys.argv[1] not in commands:
+    if len(sys.argv) != (4 if sys.argv[1:] and sys.argv[1].startswith("release-") else 3) or sys.argv[1] not in commands:
         raise SystemExit(__doc__)
     sys.exit(commands[sys.argv[1]](*sys.argv[2:]))

@@ -24,9 +24,10 @@ def test_macos_build_runs_before_publish():
 
 
 def test_both_mac_runners():
-    rows = _doc()["jobs"]["macos-build"]["strategy"]["matrix"]["include"]
-    assert {(r["runner"], r["arch"]) for r in rows} == {("macos-26", "arm64"), ("macos-15-intel", "x64")}
-    assert not any("large" in r["runner"] for r in rows)  # paid runners
+    text = _doc()["jobs"]["macos-build"]["strategy"]["matrix"]["include"]
+    rows = set(re.findall(r'"runner": "([^"]+)", "arch": "([^"]+)"', text))  # which one runs when: test_publish_app_workflow
+    assert rows == {("macos-26", "arm64"), ("macos-15-intel", "x64")}
+    assert "large" not in text  # paid runners
 
 
 def test_green_without_apple_secrets():

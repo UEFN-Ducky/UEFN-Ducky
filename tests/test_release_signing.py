@@ -512,13 +512,14 @@ def test_github_release_runs_the_same_publish_app_steps_as_a_local_release():
     yml = (REPO / ".github" / "workflows" / "store-publish.yml").read_text(encoding="utf-8")
     calls = []
     for line in yml.splitlines():
-        m = re.search(r"release/publish_app\.py(.*)$", line)
+        m = re.search(r"release/publish_app\.py (--phase .*|--fetch-signing-key|--arm64-setup .*)$", line)
         if m and not line.lstrip().startswith("#"):
             args = [a for a in shlex.split(m.group(1)) if a != "${extra[@]}"]
             calls.append(" ".join(args))
-    # The windows-arm64 job only fetches the Store's signing key before its freeze.
-    assert calls.count("--fetch-signing-key") == 1
-    assert [c for c in calls if c != "--fetch-signing-key"] == list(pub.RELEASE_STEPS)
+    # The windows-arm64 job only fetches the Store's signing key before its freeze, and an arm64
+    # release signs and packs that build in place of the build step.
+    assert calls.count("--fetch-signing-key") == calls.count("--arm64-setup") == 1
+    assert [c for c in calls if c.startswith("--phase")] == list(pub.RELEASE_STEPS)
     # Optional inputs only ride on the step that owns them.
     assert re.search(r'publish_app\.py --phase build "\$\{extra\[@\]\}"', yml)
     assert 'extra+=(--set-version "${SET_VERSION}")' in yml and 'extra+=(--notes "${NOTES}")' in yml

@@ -1,6 +1,4 @@
 """The release checks every Mac file's version, and no Mac CI run counts as a real Mac user."""
-import subprocess
-import shutil
 from pathlib import Path
 
 import pytest
@@ -13,38 +11,14 @@ def _load(name: str) -> dict:
     return yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
 
 
-def _parity_step() -> dict:
+def test_every_file_is_checked_once_it_is_there_and_before_the_upload():
+    """What it refuses (a missing kind, another version or chip): test_publish_app_platforms.py."""
     steps = _load("store-publish.yml")["jobs"]["publish"]["steps"]
-    return next(s for s in steps if s.get("name") == "The macOS files are this version")
-
-
-def test_parity_step_checks_both_mac_globs():
-    run = _parity_step()["run"]
-    assert "'*-macos-arm64.*'" in run and "'*-macos-x64.*'" in run
-    steps = _load("store-publish.yml")["jobs"]["publish"]["steps"]
-    mac_dl = next(i for i, s in enumerate(steps) if s.get("with", {}).get("pattern") == "macos-dist-*")
-    assert mac_dl < steps.index(_parity_step())  # the files are there when it looks
-
-
-@pytest.mark.skipif(not shutil.which("bash"), reason="needs bash")
-@pytest.mark.parametrize("names, ok", [
-    (["UEFN-Ducky-2.31.0-macos-arm64.dmg", "UEFN-Ducky-2.31.0-macos-x64.dmg"], True),
-    (["UEFN-Ducky-2.31.0-macos-arm64.dmg", "uefn-ducky-update-2.31.0-macos-arm64.zip",
-      "UEFN-Ducky-2.31.0-macos-x64.dmg", "uefn-ducky-update-2.31.0-macos-x64.zip"], True),
-    (["UEFN-Ducky-2.31.0-macos-arm64.dmg", "UEFN-Ducky-2.31.0-macos-x64.dmg",
-      "uefn-ducky-update-2.30.9-macos-x64.zip"], False),
-    (["UEFN-Ducky-2.31.0-macos-arm64.dmg", "UEFN-Ducky-2.30.9-macos-x64.dmg"], False),
-    (["UEFN-Ducky-2.31.0-macos-arm64.dmg"], False),
-])
-def test_parity_step_runs(tmp_path, names, ok):
-    (tmp_path / "dist" / "macos").mkdir(parents=True)
-    for n in names:
-        (tmp_path / "dist" / "macos" / n).write_bytes(b"x")
-    run = _parity_step()["run"]
-    script = 'set -eo pipefail\nVERSION=2.31.0\n' + run
-    # Script as bytes on stdin: Windows argv quoting eats single quotes, text mode adds \r.
-    done = subprocess.run(["bash", "-s"], input=script.encode(), cwd=tmp_path, capture_output=True)
-    assert (done.returncode == 0) is ok, done.stdout + done.stderr
+    names = [s.get("name") for s in steps]
+    check = names.index("Every file of this release is here, at this version")
+    assert '--check-files --platform "$PLATFORMS"' in steps[check]["run"] and "if" not in steps[check]
+    downloads = [i for i, s in enumerate(steps) if s.get("uses", "").startswith("actions/download-artifact")]
+    assert max(downloads) < names.index("This checkout is the release version") < check < names.index("Upload to the Store")
 
 
 def test_mac_update_zip_has_the_store_release_pack_name():
