@@ -1146,9 +1146,16 @@ pub fn find_key<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
 /// the counters are the inventory's and the watchdog's).
 pub const SOURCES: &[(&str, &str)] = &[("VM state", "sandbox_vm"), ("background sampling", "sampler_ticks"), ("engine calls", "engine_calls"), ("watchdog", "watchdog")];
 
+/// Where the idle sources are read: `ducky_health`'s `sandbox_idle` when the answer has one.
+/// Its `storage` also carries a `sandbox_vm` (the self-care disk row, no `state`), and it comes
+/// first: read from the whole answer, the VM's state was never seen, so its exit never was.
+fn idle_part(health: &Value) -> &Value {
+    health.get("sandbox_idle").filter(|part| part.is_object()).unwrap_or(health)
+}
+
 /// Sources the health answer does not carry: named in the result, never passed.
 pub fn unmeasured(health: &Value) -> Vec<&'static str> {
-    SOURCES.iter().filter(|(_, k)| find_key(health, k).is_none()).map(|(name, _)| *name).collect()
+    SOURCES.iter().filter(|(_, k)| find_key(idle_part(health), k).is_none()).map(|(name, _)| *name).collect()
 }
 
 /// The idle verdict: a measured pass is a pass; anything unmeasured is not.
@@ -1162,7 +1169,7 @@ pub fn verdict(idle: Result<Duration, String>, unmeasured: &[&str]) -> Result<Du
 }
 
 pub fn vm_running(health: &Value) -> Option<bool> {
-    find_key(health, "sandbox_vm")?["state"].as_str().map(|s| matches!(s, "ready" | "starting" | "stopping"))
+    find_key(idle_part(health), "sandbox_vm")?["state"].as_str().map(|s| matches!(s, "ready" | "starting" | "stopping"))
 }
 
 /// What changed between two health answers, as idle events at `t`.
@@ -1173,7 +1180,7 @@ pub fn health_events(prev: &Value, now: &Value, t: Duration) -> Vec<(Duration, E
         (Some(false), Some(true)) => out.push((t, Ev::VmStart)),
         _ => {}
     }
-    let count = |v: &Value, k: &str| find_key(v, k).and_then(Value::as_u64);
+    let count = |v: &Value, k: &str| find_key(idle_part(v), k).and_then(Value::as_u64);
     for (k, ev) in [("sampler_ticks", Ev::SamplerTick), ("engine_calls", Ev::EngineCall)] {
         if let (Some(a), Some(b)) = (count(prev, k), count(now, k)) {
             if b > a {
@@ -1181,7 +1188,7 @@ pub fn health_events(prev: &Value, now: &Value, t: Duration) -> Vec<(Duration, E
             }
         }
     }
-    if find_key(now, "watchdog").is_some_and(|w| matches!(w, Value::Bool(false)) || w.as_str() == Some("off")) {
+    if find_key(idle_part(now), "watchdog").is_some_and(|w| matches!(w, Value::Bool(false)) || w.as_str() == Some("off")) {
         out.push((t, Ev::WatchdogOff));
     }
     out
@@ -1680,6 +1687,22 @@ fn soak_driver_unexposed_event_source_reads_as_unmeasured() {
     assert!(unmeasured(&a).is_empty());
     assert_eq!(health_events(&a, &b, t(7)), vec![(t(7), Ev::VmExit), (t(7), Ev::SamplerTick), (t(7), Ev::WatchdogOff)]);
     assert_eq!(health_events(&b, &a, t(8)), vec![(t(8), Ev::VmStart)]);
+}
+
+#[test]
+fn soak_driver_reads_the_vm_state_from_sandbox_idle_not_the_storage_row() {
+    // `ducky_health`'s own order: `storage` (with the self-care `sandbox_vm` row) before `sandbox_idle`.
+    let answer = |state: &str| {
+        json!({"ok": true, "storage": {"chats_mb": 1, "sandbox_vm": {"name": "Sandbox VM", "total_mb": 3584, "offer": {"action": "sandbox_vm_remove"}}},
+            "sandbox_idle": {"sandbox_vm": {"state": state, "containers": 0}, "sampler_ticks": 4, "engine_calls": 9, "watchdog": true}})
+    };
+    let (up, down) = (answer("ready"), answer("stopped"));
+    assert_eq!((vm_running(&up), vm_running(&down)), (Some(true), Some(false)));
+    assert_eq!(health_events(&up, &down, t(600)), vec![(t(600), Ev::VmExit)], "the VM's exit is seen");
+    assert!(unmeasured(&up).is_empty());
+    // Without its `sandbox_idle` the VM state is unmeasured, never the storage row's.
+    let no_idle = json!({"ok": true, "storage": up["storage"].clone()});
+    assert_eq!(vm_running(&no_idle), None);
 }
 
 #[test]
