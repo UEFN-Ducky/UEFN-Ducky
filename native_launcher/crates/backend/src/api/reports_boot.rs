@@ -138,9 +138,21 @@ fn stage_list(rows: &[(String, f64)]) -> String {
     rows[rows.len().saturating_sub(25)..].iter().map(|(name, at)| format!("{name} {at:.1}s")).collect::<Vec<_>>().join(", ")
 }
 
+/// `_own_launcher`: the launcher's part is about this run: its backend is this process, or it
+/// ended before a backend said hello and had started before this run did. What an earlier
+/// launch left in the record, or a later one added, is another launch's (Dec 3 2026: a run
+/// that had started fine read `exit 22 crash_loop`).
+fn own_launcher(record: &Fields, launcher: &Fields) -> bool {
+    if let Some(backend) = given(launcher, "backend_pid") {
+        return record.get("pid").is_some_and(|pid| py_eq(backend, pid));
+    }
+    let carried = given(launcher, "started").is_some_and(|at| record.get(LAUNCHER_CARRIED_KEY).is_some_and(|carried| py_eq(at, carried)));
+    !carried && num_or_0(launcher, "started") <= num_or_0(record, "started")
+}
+
 /// `_launcher_line`: the native launcher's part of the record.
-fn launcher_line(launcher: Option<&Value>) -> String {
-    let Some(launcher) = launcher.and_then(Value::as_object) else { return String::new() };
+fn launcher_line(record: &Fields) -> String {
+    let Some(launcher) = record.get("launcher").and_then(Value::as_object) else { return String::new() };
     let mut parts = Vec::new();
     if let Some(code) = given(launcher, "exit_code") {
         let reason = launcher.get("exit_reason").filter(|v| truthy(v)).map(pystr).unwrap_or_default();
@@ -156,7 +168,7 @@ fn launcher_line(launcher: Option<&Value>) -> String {
     if parts.is_empty() {
         String::new()
     } else {
-        format!("Launcher: {}", parts.join("; "))
+        format!("{}: {}", if own_launcher(record, launcher) { "Launcher" } else { "Another launch" }, parts.join("; "))
     }
 }
 
@@ -407,7 +419,7 @@ pub fn build_report(previous: &Fields, native: &str, restarted: bool, dumps: &[V
         format!("Started {}", if started != 0.0 { local("%Y-%m-%d %H:%M:%S", started) } else { "?".to_string() }),
         format!("Stages: {}", stage_list(&stages)),
     ];
-    for line in [launcher_line(previous.get("launcher")), permissions_line(previous.get("permissions"))] {
+    for line in [launcher_line(previous), permissions_line(previous.get("permissions"))] {
         if !line.is_empty() {
             lines.push(line);
         }
@@ -627,6 +639,8 @@ pub struct Before {
     pub end: String,
     /// One word (`usage_events.APP_ENDS`); `alive` while it still runs, `""` with no record.
     pub how: String,
+    /// The last startup stage it reached (`launch`, `hello`, `page_started`).
+    pub stage: String,
     /// The `kept-` report this start saved, if any.
     pub report: String,
 }
@@ -683,6 +697,7 @@ pub fn begin(version: &str) -> Before {
                 _ => "starting".into(),
             }
         };
+        before.stage = stage_rows(previous.get("stages")).pop().map(|(name, _)| name).unwrap_or_default();
         let ended = ends.iter().copied().reduce(f64::max);
         let body = build_report(&previous, &native, restarted, &dumps, ended);
         prune_dumps();
@@ -768,12 +783,16 @@ fn is_webview(name: &str) -> bool {
     cfg!(target_os = "linux") && ["webkitwebproc", "webkitnetworkp", "webkitgpuproc"].iter().any(|prefix| name.starts_with(prefix))
 }
 
-/// The nearest process above `pid` named `name` (case aside).
-fn ancestor(procs: &crate::proc::Table, pid: i64, name: &str) -> Option<i64> {
-    let mut at = procs.get(&pid)?.ppid;
+/// The window's process: the nearest one above `pid` that is the same program (the window and
+/// its backend are both `UEFN-Ducky.exe`), or the older layout's `Ducky-Launcher.exe`. Looked
+/// for under that old name alone, WebView2 (its child, our sibling) read 0 GB in every report.
+fn window_of(procs: &crate::proc::Table, pid: i64) -> Option<i64> {
+    let own = procs.get(&pid)?;
+    let names = [own.name.as_str(), "Ducky-Launcher.exe", "Ducky-Launcher"];
+    let mut at = own.ppid;
     for _ in 0..16 {
         let proc = procs.get(&at)?;
-        if proc.name.eq_ignore_ascii_case(name) {
+        if names.iter().any(|name| proc.name.eq_ignore_ascii_case(name)) {
             return Some(at);
         }
         at = proc.ppid;
@@ -829,8 +848,7 @@ pub fn memory_sample(agents: Option<usize>) -> Fields {
         beat.insert("app_mb".into(), json!(round(own.private as f64 / MB, 1)));
         beat.insert("threads".into(), json!(own.threads));
         beat.insert("handles".into(), json!(own.handles));
-        // WebView2 is the launcher's child, our sibling.
-        let launcher = ancestor(&procs, me, "Ducky-Launcher.exe");
+        let launcher = window_of(&procs, me);
         let mine = crate::proc::tree(&procs, launcher.unwrap_or(me));
         let webview: u64 = mine.iter().filter_map(|pid| procs.get(pid)).filter(|p| is_webview(&p.name)).map(|p| p.private).sum();
         beat.insert("webview_gb".into(), json!(round(webview as f64 / GB, 2)));
@@ -944,6 +962,36 @@ mod tests {
         assert_eq!(kept["js_heap_mb"], 280);
         assert_eq!(kept["dom_nodes"], 48210);
         assert!(kept.get("kind").is_none() && kept.get("duration_ms").is_none() && kept["at"].as_f64().is_some());
+    }
+
+    #[test]
+    fn the_window_is_found_whatever_its_program_is_called() {
+        let table = |rows: &[(i64, i64, &str)]| -> crate::proc::Table {
+            rows.iter().map(|(pid, ppid, name)| (*pid, crate::proc::Proc { pid: *pid, ppid: *ppid, name: name.to_string(), ..Default::default() })).collect()
+        };
+        // 1.2.551 on Windows: the window, its backend and its WebView2, all under Explorer.
+        let now = table(&[(1, 0, "explorer.exe"), (10, 1, "UEFN-Ducky.exe"), (11, 10, "UEFN-Ducky.exe"), (12, 10, "msedgewebview2.exe")]);
+        assert_eq!(window_of(&now, 11), Some(10));
+        assert!(crate::proc::tree(&now, 10).contains(&12), "its WebView2 is counted");
+        let older = table(&[(10, 1, "ducky-launcher.exe"), (11, 10, "Ducky-Backend.exe")]);
+        assert_eq!(window_of(&older, 11), Some(10));
+        assert_eq!(window_of(&table(&[(5, 0, "cargo.exe"), (11, 5, "backend-test.exe")]), 11), None);
+    }
+
+    #[test]
+    fn a_report_says_which_launch_its_launcher_line_is_about() {
+        let line = |launcher: Value, carried: Value| {
+            launcher_line(json!({"pid": 42, "started": 1000.0, "launcher": launcher, "launcher_carried": carried}).as_object().unwrap())
+        };
+        let none = Value::Null;
+        assert_eq!(line(json!({"backend_pid": 42, "started": 998.0, "exit_code": 0, "exit_reason": "ok"}), none.clone()), "Launcher: exit 0 ok");
+        // It gave up on this backend before the hello: still this run's launcher.
+        assert_eq!(line(json!({"started": 998.0, "exit_code": 23, "exit_reason": "no_hello"}), none.clone()), "Launcher: exit 23 no_hello");
+        // Dec 3 2026: the entry of a launch 40 s before, on a run that had started fine.
+        assert_eq!(line(json!({"started": 960.0, "exit_code": 22, "exit_reason": "crash_loop"}), json!(960.0)), "Another launch: exit 22 crash_loop");
+        // A second launch that failed while this one ran, and one with another backend.
+        assert_eq!(line(json!({"started": 1900.0, "exit_code": 23, "exit_reason": "no_hello"}), none.clone()), "Another launch: exit 23 no_hello");
+        assert_eq!(line(json!({"backend_pid": 7, "started": 998.0, "exit_code": 0, "exit_reason": "ok"}), none), "Another launch: exit 0 ok");
     }
 
     #[test]

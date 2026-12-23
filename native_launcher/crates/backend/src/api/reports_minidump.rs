@@ -226,7 +226,35 @@ pub fn read_signal(data: &[u8]) -> Info {
     read().unwrap_or_else(|error| Info::unreadable(&error))
 }
 
+/// WebView2's crash handler may still be writing the dump when the next start reads it (Dec 10
+/// 2026: a report whose one dump was `truncated`): one that is cut off and this fresh is read
+/// again, this many times.
+const FRESH_S: f64 = 60.0;
+const READ_AGAIN: usize = 3;
+
 pub fn read(path: &Path) -> Info {
+    read_waiting(path, || std::thread::sleep(std::time::Duration::from_secs(2)))
+}
+
+fn read_waiting(path: &Path, wait: impl Fn()) -> Info {
+    let cut_off = |info: &Info| info.unreadable.as_deref() == Some("truncated");
+    let fresh = || fs::metadata(path).and_then(|meta| meta.modified()).is_ok_and(|at| at.elapsed().map_or(true, |age| age.as_secs_f64() < FRESH_S));
+    let mut info = read_once(path);
+    for _ in 0..READ_AGAIN {
+        if !cut_off(&info) || !fresh() {
+            break;
+        }
+        wait();
+        info = read_once(path);
+    }
+    if cut_off(&info) {
+        let size = fs::metadata(path).map_or(0, |meta| meta.len());
+        info.unreadable = Some(format!("truncated, {} KB", size.div_ceil(1024)));
+    }
+    info
+}
+
+fn read_once(path: &Path) -> Info {
     match fs::read(path) {
         Ok(data) if path.extension().is_some_and(|ext| ext == "sigcrash") => read_signal(&data),
         Ok(data) => parse(&data),
@@ -359,6 +387,30 @@ mod tests {
             data[280 + 8 * i..288 + 8 * i].copy_from_slice(&p.to_le_bytes());
         }
         data
+    }
+
+    #[test]
+    fn a_dump_still_being_written_is_read_again() {
+        let path = std::env::temp_dir().join(format!("ducky-dump-{}.dmp", crate::api::uuid4()));
+        let whole = dump(0xC000_0005, &[1, 0xdead]);
+        fs::write(&path, &whole[..100]).unwrap();
+        let reads = std::cell::Cell::new(0);
+        let info = read_waiting(&path, || {
+            reads.set(reads.get() + 1);
+            if reads.get() == 2 {
+                fs::write(&path, &whole).unwrap();
+            }
+        });
+        assert_eq!((info.module.as_str(), reads.get()), ("KernelBase.dll", 2));
+        // One that stays short is given up on, and says how much there was.
+        fs::write(&path, &whole[..100]).unwrap();
+        reads.set(10);
+        assert_eq!(summary(&read_waiting(&path, || reads.set(reads.get() + 1))), "unreadable dump (truncated, 1 KB)");
+        assert_eq!(reads.get(), 10 + READ_AGAIN);
+        // An old one isn't waited for.
+        fs::File::options().write(true).open(&path).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120)).unwrap();
+        read_waiting(&path, || panic!("an old dump was waited for"));
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

@@ -18,6 +18,7 @@ use serde_json::{json, Map, Value};
 
 use super::words::kind_of;
 use super::{enabled, flush, install_id, is_slug, now, track, KIND, LIST, META_INSTALL, META_INSTALL_AT};
+use crate::api::reports::boot::Before;
 use crate::api::site::{app_version, text};
 use crate::api::Api;
 use crate::store::pyjson::{dumps, truthy};
@@ -39,8 +40,8 @@ const PERF_SAMPLE_EVERY_S: f64 = 86400.0;
 const PERF_SETTLE: Duration = Duration::from_secs(300);
 /// The WebView2 tree scan walks the whole process table: not every heartbeat.
 const WEBVIEW_SCAN: Duration = Duration::from_secs(900);
-const BOOT_STAGES: [&str; 14] = [
-    "launch", "handoff", "handoff_exit", "reclaim_claim", "webview_import_patches", "import_panel_api", "db_backup", "panel_api_init", "http_server", "create_window",
+const BOOT_STAGES: [&str; 15] = [
+    "launch", "handoff", "handoff_exit", "reclaim_claim", "webview_import_patches", "import_panel_api", "db_backup", "panel_api_init", "http_server", "hello", "create_window",
     "ready_for_webview_start", "window_shown", "page_started", "other",
 ];
 const COMMAND_TOOLS: [&str; 2] = ["ducky_terminal_run", "sandbox_run"];
@@ -844,8 +845,7 @@ pub fn last_seen(saved: Option<&str>) -> Fields {
     let mut out = Map::new();
     let Some(seen) = seen.as_object() else { return out };
     if let Some(stage) = seen.get("stage").filter(|stage| truthy(stage)) {
-        let stage = text(stage);
-        out.insert("stage".into(), if BOOT_STAGES.contains(&stage.as_str()) { stage } else { "other".into() }.into());
+        out.insert("stage".into(), pick(&text(stage), &BOOT_STAGES).into());
     }
     for key in ["uptime_s", "memory_mb", "webview_mb", "agents_mb"] {
         if let Some(value) = seen.get(key) {
@@ -855,15 +855,18 @@ pub fn last_seen(saved: Option<&str>) -> Fields {
     out
 }
 
-/// `app_opened`: the panel is up. How the run before ended (`previous_end` / `previous_how`
-/// of the boot record), `app.open`, and an update when the version changed. A new PC's
-/// first open is sent at once. The caller starts [`super::run`] after.
-pub async fn app_opened(api: &Api, previous_end: &str, previous_how: &str, boot_total_ms: Option<f64>) {
+/// `app_opened`: the panel is up. How the run before ended (the boot record's [`Before`]),
+/// `app.open`, and an update when the version changed. A new PC's first open is sent at
+/// once. The caller starts [`super::run`] after.
+/// A run before that is `alive` (another Ducky is open, or an update's old copy is on its way
+/// out) has not ended and is no crash: Dec 22 2026, 3 of 5 unclean exits were such starts.
+pub async fn app_opened(api: &Api, before: &Before, boot_total_ms: Option<f64>) {
     OPENED.get_or_init(Instant::now);
     *BOOT_MS.lock().unwrap_or_else(|e| e.into_inner()) = boot_total_ms;
     let Ok(store) = api.repos.store().await else { return };
     let meta = |key: &str| kv::meta_get(store, key.to_string());
-    let unclean = meta(META_RUNNING).await.ok().flatten().as_deref() == Some("1") && previous_end.is_empty();
+    let alive = before.how == "alive";
+    let unclean = meta(META_RUNNING).await.ok().flatten().as_deref() == Some("1") && before.end.is_empty() && !alive;
     let seen = last_seen(meta(META_LAST_SEEN).await.ok().flatten().as_deref());
     let _ = kv::meta_set(store, META_RUNNING.into(), "1".into()).await;
     note_alive(api, "").await;
@@ -877,12 +880,15 @@ pub async fn app_opened(api: &Api, previous_end: &str, previous_how: &str, boot_
     let last = meta(META_LAST_VERSION).await.ok().flatten().unwrap_or_default();
     let version = app_version();
     if unclean {
-        let mut props = json!({"code": "app_unclean_exit", "where": "ui", "kind": "crash", "version": last});
+        let mut props = json!({"code": "app_unclean_exit", "where": "ui", "kind": "crash", "version": last, "how": before.how});
         props.as_object_mut().expect("an object").extend(seen.clone());
+        if !before.stage.is_empty() {
+            props["stage"] = pick(&before.stage, &BOOT_STAGES).into();
+        }
         queue(api, "error.code", props).await;
     }
-    if !previous_how.is_empty() {
-        queue(api, "app.ended", json!({"how": previous_how, "uptime_s": seen.get("uptime_s"), "v": last})).await;
+    if !before.how.is_empty() && !alive {
+        queue(api, "app.ended", json!({"how": before.how, "uptime_s": seen.get("uptime_s"), "v": last})).await;
     }
     if !last.is_empty() && last != version {
         queue(api, "update.installed", json!({"from": last, "to": version})).await;
@@ -1382,6 +1388,42 @@ mod tests {
         let seen = last_seen(Some(r#"{"stage": "made_up", "uptime_s": 12, "memory_mb": 300, "junk": 1}"#));
         assert_eq!(Value::Object(seen), json!({"stage": "other", "uptime_s": 12, "memory_mb": 300}));
         assert!(last_seen(Some("[]")).is_empty() && last_seen(None).is_empty());
+    }
+
+    /// The `(name, props)` one start queues, with the run before marked as still running.
+    async fn opened_after(before: Before) -> Vec<(String, Value)> {
+        let dir = std::env::temp_dir().join(format!("ducky-opened-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let api = Api::new(std::sync::Arc::new(crate::store::http::Repos::new(dir.clone())), HashMap::new());
+        let store = api.repos.store().await.unwrap();
+        // An id is there already: a fresh one's first open is sent to the Store at once.
+        for (key, value) in [(META_INSTALL, "0123456789abcdef0123456789abcdef"), (META_RUNNING, "1"), (META_LAST_VERSION, "1.2.551"), (META_LAST_SEEN, r#"{"stage": "", "uptime_s": 40}"#)] {
+            kv::meta_set(store, key.into(), value.into()).await.unwrap();
+        }
+        app_opened(&api, &before, None).await;
+        let rows = events::oldest(store, KIND.into(), 50).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        rows.iter().map(|row| (text(&row["payload"]["name"]), row["payload"]["props"].clone())).collect()
+    }
+
+    #[tokio::test]
+    async fn starting_beside_an_open_ducky_is_no_crash() {
+        let sent = opened_after(Before { how: "alive".into(), ..Before::default() }).await;
+        assert!(!sent.iter().any(|(name, _)| name == "error.code" || name == "app.ended"), "{sent:?}");
+        assert!(sent.iter().any(|(name, _)| name == "app.open"), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn a_crash_says_how_far_the_run_got_and_how_it_ended() {
+        let sent = opened_after(Before { how: "running".into(), stage: "hello".into(), ..Before::default() }).await;
+        let crash = &sent.iter().find(|(name, _)| name == "error.code").expect("one crash").1;
+        assert_eq!(crash, &json!({"code": "app_unclean_exit", "where": "ui", "kind": "crash", "version": "1.2.551", "how": "running", "stage": "hello", "uptime": "1m"}));
+        assert_eq!(sent.iter().find(|(name, _)| name == "app.ended").expect("its end").1, json!({"how": "running", "uptime": "1m", "v": "1.2.551"}));
+        // A stage no list holds still reads as a stage; a run that closed is no crash.
+        let odd = opened_after(Before { how: "native".into(), stage: "made_up".into(), ..Before::default() }).await;
+        assert_eq!(odd.iter().find(|(name, _)| name == "error.code").unwrap().1["stage"], "other");
+        let closed = opened_after(Before { end: "closed".into(), how: "closed".into(), stage: "page_started".into(), ..Before::default() }).await;
+        assert!(!closed.iter().any(|(name, _)| name == "error.code"), "{closed:?}");
     }
 
     #[test]

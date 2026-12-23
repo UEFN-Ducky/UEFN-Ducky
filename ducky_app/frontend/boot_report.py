@@ -513,9 +513,27 @@ def _stage_rows(stages: Any) -> list[tuple[str, float]]:
     return rows
 
 
-def _launcher_line(launcher: Any) -> str:
+def _own_launcher(previous: dict[str, Any], launcher: dict[str, Any]) -> bool:
+    """The launcher's part is about this run: its backend is this process, or it ended before a
+    backend said hello and had started before this run did. What an earlier launch left in the
+    record, or a later one added, is another launch's (Dec 3 2026: a run that had started fine
+    read "exit 22 crash_loop")."""
+    backend = launcher.get("backend_pid")
+    if backend is not None:
+        return backend == previous.get("pid")
+    started = launcher.get("started")
+    if started is not None and started == previous.get(LAUNCHER_CARRIED_KEY):
+        return False
+    try:
+        return float(started or 0.0) <= float(previous.get("started") or 0.0)
+    except (TypeError, ValueError):
+        return False
+
+
+def _launcher_line(previous: dict[str, Any]) -> str:
     """The native launcher's part of the record (the ``launcher`` key Ducky-Launcher.exe
     adds to boot.json): its stages and exit code. "" when there is none."""
+    launcher = previous.get("launcher")
     if not isinstance(launcher, dict):
         return ""
     stages = _stage_rows(launcher.get("stages"))
@@ -526,7 +544,8 @@ def _launcher_line(launcher: Any) -> str:
         parts.append("stages " + ", ".join(f"{name} {offset:.1f}s" for name, offset in stages[-25:]))
     if launcher.get("error"):
         parts.append("error " + str(launcher["error"])[-500:])
-    return ("Launcher: " + "; ".join(parts)) if parts else ""
+    who = "Launcher" if _own_launcher(previous, launcher) else "Another launch"
+    return f"{who}: " + "; ".join(parts) if parts else ""
 
 
 # A launcher fallback starts this window within the launcher's 15 s hello wait plus its
@@ -629,7 +648,7 @@ def build_report(
         "Started " + (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(started)) if started else "?"),
         "Stages: " + ", ".join(f"{name} {offset:.1f}s" for name, offset in stages[-25:]),
     ]
-    launcher = _launcher_line(previous.get("launcher"))
+    launcher = _launcher_line(previous)
     if launcher:
         lines.append(launcher)
     perms = _permissions_line(previous.get("permissions"))

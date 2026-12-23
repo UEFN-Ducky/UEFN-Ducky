@@ -782,7 +782,7 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
             let _ = tokio::task::spawn_blocking(move || versions.clear_starts(api::site::app_version())).await;
             tokio::spawn(api::reports::boot::run_heartbeat(|| crate::agent::turn::state::RUNS.running().len()));
             if sends {
-                api::usage_events::app_opened(&api, &before.end, &before.how, None).await;
+                api::usage_events::app_opened(&api, &before, None).await;
             }
         });
     }
