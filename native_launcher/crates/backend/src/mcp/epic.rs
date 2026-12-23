@@ -6,9 +6,11 @@
 //! work never goes to Unreal Editor, Unreal project work never goes to UEFN. Unreal Editor
 //! belongs on its own port ([`UNREAL_EDITOR_MCP_PORT`]).
 //!
-//! [`probe`] is a TCP connect only (never an MCP `initialize`), cached [`PROBE_CACHE_S`].
-//! ponytail: no `uefn_events.epic_status` here (the header's Epic event has no Rust port
-//! yet), and off Windows and Linux the port's owner is unknown, so any editor is accepted.
+//! [`probe`] is a TCP connect only (never an MCP `initialize`), cached [`PROBE_CACHE_S`]: the
+//! ports are looked at in the order the work would use them, and the first that fits ends
+//! the look. [`target`] and [`uefn_target`] say from that answer where a call goes, so none
+//! reaches the other editor or another program on the port.
+//! ponytail: off Windows and Linux the port's owner is unknown, so any editor is accepted.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -18,6 +20,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::nested::{EPIC_MCP_DEFAULT_URL, EPIC_MCP_SERVER_ID};
+use crate::app_services::uefn_events;
 
 pub const UNREAL_EDITOR_MCP_PORT: u16 = 8001;
 pub const EDITOR_UEFN: &str = "uefn";
@@ -158,6 +161,25 @@ pub fn expected_editor(project_root: &str) -> &'static str {
     }
 }
 
+/// The ports a project's work looks at, in order: an island only UEFN's, an Unreal project
+/// Unreal Editor's first.
+fn candidates(expected: &str, uefn: &str) -> Vec<String> {
+    let unreal = with_port(uefn, UNREAL_EDITOR_MCP_PORT);
+    match expected {
+        EDITOR_UEFN => vec![uefn.into()],
+        EDITOR_UNREAL => vec![unreal, uefn.into()],
+        _ => vec![uefn.into(), unreal],
+    }
+}
+
+/// Whether the program listening is one `expected` work may go to (an unknown one is).
+fn fits(expected: &str, process: &str) -> bool {
+    match editor_of_process(process) {
+        "other" => false,
+        found => found.is_empty() || expected.is_empty() || found == expected,
+    }
+}
+
 /// `_blocked_steps`.
 pub fn blocked_steps(reason: &str, expected: &str, editor: &str, port: u16, process: &str) -> Vec<String> {
     if reason == "port_taken" {
@@ -186,26 +208,20 @@ pub fn blocked_steps(reason: &str, expected: &str, editor: &str, port: u16, proc
 /// answers there (or no editor runs on this PC), else the image name of the program
 /// listening ("" when not this PC or unknown).
 pub fn decide(expected: &str, uefn: &str, enabled: bool, answer: &mut dyn FnMut(&str) -> Option<String>) -> Value {
-    let unreal = with_port(uefn, UNREAL_EDITOR_MCP_PORT);
-    // Islands only ever look at UEFN's port; Unreal projects try Unreal's port first.
-    let candidates: Vec<String> = match expected {
-        EDITOR_UEFN => vec![uefn.into()],
-        EDITOR_UNREAL => vec![unreal, uefn.into()],
-        _ => vec![uefn.into(), unreal],
-    };
+    let candidates = candidates(expected, uefn);
     let mut blocked: Option<(String, &str, &str, String)> = None;
     let mut picked: Option<(String, &str, String)> = None;
     if enabled {
         for url in &candidates {
             let Some(process) = answer(url) else { continue };
-            match editor_of_process(&process) {
-                "other" => blocked = blocked.or(Some((url.clone(), "port_taken", "", process))),
-                found if !found.is_empty() && !expected.is_empty() && found != expected => blocked = blocked.or(Some((url.clone(), "other_editor", found, process))),
-                found => {
-                    picked = Some((url.clone(), found, process));
-                    break;
-                }
+            let found = editor_of_process(&process);
+            if fits(expected, &process) {
+                picked = Some((url.clone(), found, process));
+                break;
             }
+            // The first port that answered but does not fit.
+            let (reason, editor) = if found == "other" { ("port_taken", "") } else { ("other_editor", found) };
+            blocked = blocked.or(Some((url.clone(), reason, editor, process)));
         }
     }
     let (url, reason, editor, process) = match (picked, blocked) {
@@ -296,9 +312,15 @@ async fn row() -> (bool, String) {
     (enabled, uefn_url(&url))
 }
 
+/// A test never looks at this PC's editors or ports.
+fn tested() -> bool {
+    cfg!(test) || std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some()
+}
+
 /// `probe_epic_mcp`: `epic_mcp_online`, `_reason`, `_url`, `_editor`, `_setup_steps` and
 /// `_note`. `project_root` (default: the panel's project) says which editor the work belongs
-/// in; `ttl_s` how old a cached answer may be.
+/// in; `ttl_s` how old a cached answer may be. Under the tests nothing is looked at, so it
+/// answers `unreachable` (a test's own Epic is [`probe_stand_in`]).
 pub async fn probe(project_root: Option<&str>, ttl_s: f64) -> Value {
     if let Some(hit) = PROBED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         if hit.at.elapsed().as_secs_f64() < ttl_s && project_root.is_none_or(|r| r.trim() == hit.root) {
@@ -317,12 +339,15 @@ pub async fn probe(project_root: Option<&str>, ttl_s: f64) -> Value {
     };
     let (enabled, uefn) = row().await;
     let looked = root.clone();
-    let (expected, table) = tokio::task::spawn_blocking(move || (expected_editor(&looked), crate::proc::table())).await.unwrap_or_default();
+    let read = move || (expected_editor(&looked), if tested() { crate::proc::Table::new() } else { crate::proc::table() });
+    let (expected, table) = tokio::task::spawn_blocking(read).await.unwrap_or_default();
     // Epic's MCP on this PC can only be up while UEFN or Unreal Editor runs here.
     let editor_here = table.values().any(|p| p.name.to_lowercase().starts_with("unrealeditor"));
     let mut answers: HashMap<String, Option<String>> = HashMap::new();
-    if enabled {
-        for url in [uefn.clone(), with_port(&uefn, UNREAL_EDITOR_MCP_PORT)] {
+    if enabled && !tested() {
+        // In the order the work would use them, and the first port that fits ends the look:
+        // an island's call never waits on Unreal Editor's port.
+        for url in candidates(expected, &uefn) {
             let (host, port) = host_port(&url);
             let local = LOOPBACK_HOSTS.contains(&host.as_str());
             let open = (!local || editor_here) && tcp_open(&host, port).await;
@@ -337,14 +362,115 @@ pub async fn probe(project_root: Option<&str>, ttl_s: f64) -> Value {
                     Some(tokio::task::spawn_blocking(move || port_owner(port, &table)).await.unwrap_or_default())
                 }
             };
+            let found = answer.as_deref().is_some_and(|process| fits(expected, process));
             answers.insert(url, answer);
+            if found {
+                break;
+            }
         }
     }
-    // ponytail: both ports are looked at up front (Python stops at the first fit); the
-    // decision is the same, a second closed port costs one more short connect.
     let result = decide(expected, &uefn, enabled, &mut |url| answers.get(url).cloned().flatten());
     *PROBED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Probed { at: Instant::now(), root, result: result.clone() });
+    // The port's state, once a day per state (an Unreal project's is not UEFN's to count).
+    if expected != EDITOR_UNREAL && !tested() {
+        if let Some(api) = crate::bridge::island_host::app() {
+            if let Some(event) = uefn_events::epic_status(api, result["epic_mcp_reason"].as_str().unwrap_or_default()).await {
+                uefn_events::send(event);
+            }
+        }
+    }
     result
+}
+
+/// A caller's own stand-in for Epic's MCP (a test's): `url` alone is looked at, and `owner`
+/// is the program taken to listen there ("" unknown, which any work accepts).
+pub async fn probe_stand_in(project_root: &str, url: &str, owner: &str) -> Value {
+    let root = project_root.trim().to_string();
+    let expected = tokio::task::spawn_blocking(move || expected_editor(&root)).await.unwrap_or_default();
+    let (host, port) = host_port(url);
+    let open = tcp_open(&host, port).await;
+    decide(expected, url, true, &mut |asked| (open && asked == url).then(|| owner.to_string()))
+}
+
+/// Where an Epic call goes, from a probe's answer: the URL, and whether the editor there is
+/// UEFN (not Unreal Editor). Err: the steps, when the other editor or another program holds
+/// the port, so no call reaches the wrong one. `row_url`: the stored server's, when the
+/// answer names none.
+pub fn route(found: &Value, row_url: &str) -> Result<(String, bool), String> {
+    let said = |key: &str| found[key].as_str().unwrap_or_default();
+    if matches!(said("epic_mcp_reason"), "other_editor" | "port_taken") {
+        let steps: Vec<&str> = found["epic_mcp_setup_steps"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        return Err(if steps.is_empty() { "Epic MCP's port is held by another program.".into() } else { steps.join(" ") });
+    }
+    let url = Some(said("epic_mcp_url")).filter(|url| !url.is_empty()).unwrap_or(row_url);
+    Ok((url.to_string(), said("epic_mcp_editor") != EDITOR_UNREAL))
+}
+
+/// [`route`] for the panel's project now. Unreal Editor found on UEFN's port is told to take
+/// its own from its next start. A test's servers are called where their rows say.
+pub async fn target(row_url: &str) -> Result<(String, bool), String> {
+    if tested() {
+        return Ok((row_url.to_string(), true));
+    }
+    let found = probe(None, PROBE_CACHE_S).await;
+    let held = found["epic_mcp_url"].as_str().unwrap_or_default();
+    if found["epic_mcp_editor"] == EDITOR_UNREAL && host_port(held).1 != UNREAL_EDITOR_MCP_PORT {
+        move_unreal_editor(held);
+    }
+    route(&found, row_url)
+}
+
+/// Where Epic's tools are listed: its editor's port while that is up. None while it is off or
+/// another program holds the port, so nothing connects there: on Windows a connect to a
+/// closed local port takes two seconds, and every tool lookup made one while UEFN was
+/// closed. A test's servers are listed where their rows say.
+pub async fn listing_url(row_url: &str) -> Option<String> {
+    if tested() {
+        return Some(row_url.to_string());
+    }
+    let found = probe(None, PROBE_CACHE_S).await;
+    (found["epic_mcp_online"] == true).then(|| found["epic_mcp_url"].as_str().unwrap_or(row_url).to_string())
+}
+
+/// UEFN's MCP for Ducky's own calls (the listener's restart, the Tester's census, Verse file
+/// moves): its URL while it is up and the editor there is not Unreal Editor. `fresh`: look
+/// now, not at the last answer.
+pub async fn uefn_target(fresh: bool) -> Option<String> {
+    if fresh {
+        invalidate();
+    }
+    let found = probe(None, if fresh { 0.0 } else { PROBE_CACHE_S }).await;
+    let up = found["epic_mcp_online"] == true && found["epic_mcp_editor"] != EDITOR_UNREAL;
+    up.then(|| found["epic_mcp_url"].as_str().unwrap_or_default().to_string())
+}
+
+/// The Unreal Editor ports already told to move: one try each per run of the app.
+static MOVED: LazyLock<Mutex<Vec<String>>> = LazyLock::new(Mutex::default);
+
+/// `_move_unreal_editor_port`: Unreal Editor on another port than its own gets
+/// [`UNREAL_EDITOR_MCP_PORT`] and Auto Start for its next launch, beside the call that found it.
+fn move_unreal_editor(url: &str) {
+    {
+        let mut moved = MOVED.lock().unwrap_or_else(|e| e.into_inner());
+        if moved.iter().any(|done| done == url) {
+            return;
+        }
+        moved.push(url.to_string());
+    }
+    let (url, arguments) = (url.to_string(), move_call());
+    tokio::spawn(async move {
+        // Without All Toolsets the editor has no config tool; the note still tells the person.
+        let call = Box::pin(super::nested::pool().call_tool(EPIC_MCP_SERVER_ID, &url, "call_tool", &arguments, false, None));
+        let _ = tokio::time::timeout(Duration::from_secs(20), call).await;
+    });
+}
+
+/// The call that moves Unreal Editor's MCP; the pool finds the live toolset that has the tool.
+fn move_call() -> Value {
+    let properties = json!({"serverPortNumber": UNREAL_EDITOR_MCP_PORT, "bAutoStartServer": true});
+    json!({"tool_name": "SetSectionProperties", "arguments": {
+        "containerName": "Editor", "categoryName": "General", "sectionName": "ModelContextProtocolSettings", "propertiesJson": properties.to_string(),
+    }})
 }
 
 #[cfg(test)]
@@ -364,5 +490,63 @@ mod tests {
         assert!(epic_tool_mutating("call_tool", &json!({"tool_name": "AddToSceneFromClass"})));
         assert!(!epic_tool_mutating("isReady", &json!({})));
         assert_eq!(editor_of_process("UnrealEditorFortnite-Win64-Shipping.exe"), EDITOR_UEFN);
+    }
+
+    const UEFN_URL: &str = "http://127.0.0.1:8000/mcp";
+    const UNREAL_URL: &str = "http://127.0.0.1:8001/mcp";
+
+    /// The probe's answer when `owners` (url, program) listen; `asked` gets each port looked at.
+    fn found(expected: &str, owners: &[(&str, &str)], asked: &mut Vec<String>) -> Value {
+        decide(expected, UEFN_URL, true, &mut |url| {
+            asked.push(url.to_string());
+            owners.iter().find(|(at, _)| *at == url).map(|(_, program)| program.to_string())
+        })
+    }
+
+    #[test]
+    fn a_call_goes_where_its_editor_is_and_never_to_the_wrong_program() {
+        let mut asked = Vec::new();
+        // UEFN on its port: an island's call goes there, and Unreal Editor's port is not looked at.
+        let uefn = found(EDITOR_UEFN, &[(UEFN_URL, "UnrealEditorFortnite-Win64-Shipping.exe")], &mut asked);
+        assert_eq!((route(&uefn, ""), asked.as_slice()), (Ok((UEFN_URL.to_string(), true)), [UEFN_URL.to_string()].as_slice()));
+        // Unreal Editor on UEFN's port: an island's call is answered with the steps.
+        let other = found(EDITOR_UEFN, &[(UEFN_URL, "UnrealEditor.exe")], &mut asked);
+        let said = route(&other, UEFN_URL).unwrap_err();
+        assert_eq!((&other["epic_mcp_online"], &other["epic_mcp_reason"], &other["epic_mcp_editor"]), (&json!(false), &json!("other_editor"), &json!(EDITOR_UNREAL)));
+        assert!(said.starts_with("Port 8000 is held by Unreal Editor, not UEFN, so Ducky sends no island work there.") && said.contains(UNREAL_MOVED_NOTE), "{said}");
+        // Another program on the port: its name, whatever the project.
+        let taken = found("", &[(UEFN_URL, "python.exe")], &mut asked);
+        assert_eq!(taken["epic_mcp_reason"], "port_taken");
+        assert!(route(&taken, UEFN_URL).unwrap_err().starts_with("Port 8000 is used by python.exe, not an Unreal editor"));
+        // An Unreal project finds Unreal Editor on its own port first, and not as a UEFN call.
+        let unreal = found(EDITOR_UNREAL, &[(UNREAL_URL, "UnrealEditor.exe"), (UEFN_URL, "UnrealEditorFortnite.exe")], &mut asked);
+        assert_eq!((route(&unreal, UEFN_URL), &unreal["epic_mcp_note"]), (Ok((UNREAL_URL.to_string(), false)), &json!("")));
+        // Unreal Editor still on UEFN's port, no island open: used, and the note says it moves.
+        let shared = found("", &[(UEFN_URL, "UnrealEditor.exe")], &mut asked);
+        assert_eq!((route(&shared, UEFN_URL), &shared["epic_mcp_note"]), (Ok((UEFN_URL.to_string(), false)), &json!(UNREAL_MOVED_NOTE)));
+    }
+
+    #[test]
+    fn nothing_on_the_port_says_unreachable_with_the_steps_that_turn_it_on() {
+        let mut asked = Vec::new();
+        let island = found(EDITOR_UEFN, &[], &mut asked);
+        assert_eq!((&island["epic_mcp_online"], &island["epic_mcp_reason"]), (&json!(false), &json!("unreachable")));
+        assert_eq!(island["epic_mcp_setup_steps"], json!(EPIC_MCP_SETUP_STEPS));
+        // The call is still tried where the editor would be, and says so itself.
+        assert_eq!(route(&island, "http://row/mcp"), Ok((UEFN_URL.to_string(), true)));
+        let project = found(EDITOR_UNREAL, &[], &mut asked);
+        assert_eq!((&project["epic_mcp_setup_steps"], &project["epic_mcp_url"]), (&json!(UNREAL_MCP_SETUP_STEPS), &json!(UNREAL_URL)));
+        let off = decide(EDITOR_UEFN, UEFN_URL, false, &mut |_| Some(String::new()));
+        assert_eq!((&off["epic_mcp_reason"], off["epic_mcp_setup_steps"].as_array().map(Vec::len)), (&json!("disabled"), Some(4)));
+    }
+
+    #[test]
+    fn unreal_editor_is_moved_to_its_own_port_with_auto_start() {
+        let call = move_call();
+        assert_eq!((&call["tool_name"], &call["arguments"]["sectionName"]), (&json!("SetSectionProperties"), &json!("ModelContextProtocolSettings")));
+        let properties: Value = serde_json::from_str(call["arguments"]["propertiesJson"].as_str().unwrap()).unwrap();
+        assert_eq!(properties, json!({"serverPortNumber": 8001, "bAutoStartServer": true}));
+        // No toolset named: the pool finds the live one that has the tool.
+        assert!(crate::mcp::epic_catalog::needs_toolset(&call));
     }
 }

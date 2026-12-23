@@ -113,7 +113,8 @@ pub fn routes(api: Arc<Api>) -> Router {
         let out = revive::revive(body["epic_url"].as_str().unwrap_or_default(), body["reload_if_online"] != false, wait).await;
         Json(json!({"result": out, "source": revive::error_source("listener_restart", &out)}))
     };
-    // One status fetch against a stand-in listener (`epic_url`: a stand-in Epic MCP port).
+    // One status fetch against a stand-in listener (`epic_url`: a stand-in Epic MCP port;
+    // `epic_owner`: the program taken to listen there).
     let status = |Json(body): Json<Value>| async move {
         if let Some(port) = body["port"].as_u64().and_then(|p| u16::try_from(p).ok()) {
             listener::listener().set_port(port);
@@ -123,7 +124,8 @@ pub fn routes(api: Arc<Api>) -> Router {
             status::forget_project();
         }
         let s = |k: &str| body[k].as_str().unwrap_or_default().to_string();
-        Json(status::fetch(&s("selected_root"), &s("epic_url")).await)
+        let found = crate::mcp::epic::probe_stand_in(&s("selected_root"), &s("epic_url"), &s("epic_owner")).await;
+        Json(status::fetch_with(&s("selected_root"), found).await)
     };
     // The old-bridge check on a test's own registry folder (`root`); nothing is ever stopped
     // or exits here: `stop_old_bridges` gets no processes and records what it would stop.

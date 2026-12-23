@@ -1,21 +1,46 @@
 """The listener status, Rust's (``src/bridge/status.rs``) against Python's
-``backend.bridge.status.fetch_listener_status`` on one stand-in listener on 127.0.0.1. The Epic
-probe is offline on both sides (Rust's on a free port, Python's stubbed), and no UEFN process
-or real island is read: islands are temp folders."""
+``backend.bridge.status.fetch_listener_status`` on one stand-in listener on 127.0.0.1. Epic's
+MCP is one stand-in port for both sides: closed, or held by the program a test names (UEFN,
+Unreal Editor, something else). No UEFN process, real port or real island is read: islands
+are temp folders."""
 
 from __future__ import annotations
 
 import json
+import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import pytest
 
-from .test_bridge import _free_port, _rust_backend
+from .test_bridge import _rust_backend
 
-# Python reads these from the Epic probe, UEFN's beta files and the island's mount: not ported.
-_NOT_COMPARED = ("version", "epic_mcp_url", "selected_project_mount")
+# The app's version, and the URL each side names for an Epic MCP that is off.
+_NOT_COMPARED = ("version", "epic_mcp_url")
+
+
+class EpicPort:
+    """A stand-in for Epic's MCP port: closed until ``listen``; ``owner`` is the program both
+    sides take to hold it."""
+
+    def __init__(self) -> None:
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))  # bound, not listening: a connect is refused
+        self.url = f"http://127.0.0.1:{self.sock.getsockname()[1]}/mcp"
+        self.open, self.owner = False, ""
+
+    def listen(self, owner: str) -> None:
+        if not self.open:
+            self.sock.listen(64)
+        self.open, self.owner = True, owner
+
+
+@pytest.fixture
+def epic_port():
+    port = EpicPort()
+    yield port
+    port.sock.close()
 
 
 class Listener:
@@ -51,23 +76,33 @@ class Listener:
 
 
 @pytest.fixture
-def both(monkeypatch, tmp_path):
+def both(monkeypatch, tmp_path, epic_port):
     from backend.bridge import editor_presence, status
+    from backend.mcp_plugins import epic
 
     listener = Listener()
     running = {"uefn": False}
-    monkeypatch.setattr("backend.mcp_plugins.epic.probe_epic_mcp", lambda **_: {"epic_mcp_online": False})
+    # Python's own probe, looking at the stand-in port instead of this PC's editors.
+    monkeypatch.setattr(epic, "epic_mcp_url", lambda: epic_port.url)
+    monkeypatch.setattr(epic, "epic_mcp_enabled", lambda: True)
+    monkeypatch.setattr(epic, "_editor_may_listen", lambda _host: True)
+    monkeypatch.setattr(epic, "tcp_probe_url", lambda url, **_k: epic_port.open and url == epic_port.url)
+    monkeypatch.setattr(epic, "_port_owner", lambda _port: epic_port.owner)
+    monkeypatch.setattr(epic, "_panel_project_root", lambda: "")
+    monkeypatch.setattr("frontend.uefn_events.epic_status", lambda *_a, **_k: None)
+    # The island's Beta Access switches are compared by the Rust unit tests: Rust reads them
+    # as they are and no longer calls an enabled island's normal start a race.
     monkeypatch.setattr("frontend.uefn_project_beta.read_uefn_beta_access", lambda *_a, **_k: {})
     monkeypatch.setattr(editor_presence, "uefn_running", lambda: running["uefn"])
     monkeypatch.setattr(status, "_claim_python_sweep", lambda *_a: False)
     state = status.ListenerStatusState()
     backend = _rust_backend(monkeypatch, tmp_path)
-    epic_url = f"http://127.0.0.1:{_free_port()}/mcp"
 
     def fetch(selected_root: str = "") -> tuple[dict, dict]:
+        epic.invalidate_epic_mcp_probe()
         py = status.fetch_listener_status(listener.port, state=state, selected_project_root=selected_root)
-        rs = backend.request("/__rs/bridge/status", {"port": listener.port, "selected_root": selected_root,
-                                                     "uefn_running": running["uefn"], "epic_url": epic_url})[1]
+        rs = backend.request("/__rs/bridge/status", {"port": listener.port, "selected_root": selected_root, "uefn_running": running["uefn"],
+                                                     "epic_url": epic_port.url, "epic_owner": epic_port.owner})[1]
         py = json.loads(json.dumps(py))
         for key in _NOT_COMPARED:
             py.pop(key, None), rs.pop(key, None)
@@ -99,6 +134,43 @@ def test_offline_with_uefn_closed_and_open(both) -> None:
     running["uefn"] = True
     py, rs = fetch()
     assert rs == py and rs["uefn_running"] is True
+
+
+def test_nothing_on_epics_port_says_unreachable_with_the_steps_that_turn_it_on(both, tmp_path) -> None:
+    fetch, _listener, _running = both
+    py, rs = fetch()
+    assert rs == py and rs["epic_mcp_online"] is False and rs["epic_mcp_reason"] == "unreachable"
+    assert len(rs["epic_mcp_setup_steps"]) == 4 and rs["epic_mcp_setup_steps"][0].startswith("Enable this island in Ducky")
+    # An Unreal Engine project: its editor is Unreal Editor, and the steps are that editor's.
+    game = tmp_path / "Game"
+    game.mkdir()
+    (game / "Game.uproject").write_text("{}", encoding="utf-8")
+    py, rs = fetch(str(game))
+    assert rs == py and rs["status_text"] == "Unreal project · Unreal Editor MCP offline"
+    assert rs["epic_mcp_setup_steps"][0].startswith("In Unreal Editor 5.8 or newer")
+
+
+def test_the_program_on_epics_port_decides_what_the_status_says(both, epic_port, tmp_path) -> None:
+    fetch, _listener, _running = both
+    island = _island(tmp_path, "Isle", "isle-mount")
+    epic_port.listen("UnrealEditorFortnite-Win64-Shipping.exe")
+    py, rs = fetch(str(island))
+    assert rs == py and rs["epic_mcp_online"] is True and rs["epic_mcp_editor"] == "uefn" and rs["epic_mcp_setup_steps"] == []
+    assert rs["status_text"].endswith(" · UEFN MCP online") and rs["selected_project_mount"] == "isle-mount"
+    # Unreal Editor on UEFN's port: an island's work is not sent there, and the steps say why.
+    epic_port.listen("UnrealEditor.exe")
+    py, rs = fetch(str(island))
+    assert rs == py and rs["epic_mcp_online"] is False and rs["epic_mcp_reason"] == "other_editor" and rs["epic_mcp_editor"] == "unreal"
+    assert rs["status_text"].endswith(" · MCP port held by Unreal Editor")
+    assert rs["epic_mcp_setup_steps"][0].startswith("Port ") and "restart Unreal Editor once" in " ".join(rs["epic_mcp_setup_steps"])
+    # No island selected: Unreal Editor is used where it is, with the note that it moves.
+    py, rs = fetch()
+    assert rs == py and rs["epic_mcp_online"] is True and rs["status_text"].endswith(" · Unreal Editor MCP online") and rs["epic_mcp_note"]
+    # Any other program: its name.
+    epic_port.listen("python.exe")
+    py, rs = fetch(str(island))
+    assert rs == py and rs["epic_mcp_reason"] == "port_taken" and rs["status_text"].endswith(" · MCP port taken by another program")
+    assert "python.exe" in rs["epic_mcp_setup_steps"][0]
 
 
 def test_online_up_and_busy_and_held_by_a_popup(up) -> None:

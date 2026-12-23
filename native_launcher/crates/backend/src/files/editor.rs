@@ -82,11 +82,15 @@ impl Editor for Uefn {
         self.rt.block_on(crate::bridge::island_host::open_island())
     }
 
-    /// ponytail: Epic's MCP at its default address; a moved port comes with the MCP settings' reader.
+    /// UEFN's MCP where the probe finds it (a moved port too); never Unreal Editor's or another
+    /// program's on that port.
     fn verse_tool(&self, tool: &str, arguments: Value, timeout_s: f64) -> Result<String, String> {
-        use crate::mcp::nested::{pool, EPIC_MCP_DEFAULT_URL, EPIC_MCP_SERVER_ID};
+        use crate::mcp::nested::{pool, EPIC_MCP_SERVER_ID};
         let args = json!({"tool_name": tool, "ducky_with": VERSE_TOOLS, "arguments": arguments});
-        self.rt.block_on(pool().call_tool(EPIC_MCP_SERVER_ID, EPIC_MCP_DEFAULT_URL, "call_tool", &args, true, Some(timeout_s)))
+        self.rt.block_on(async {
+            let url = crate::mcp::epic::uefn_target(false).await.ok_or("UEFN MCP is offline")?;
+            pool().call_tool(EPIC_MCP_SERVER_ID, &url, "call_tool", &args, true, Some(timeout_s)).await
+        })
     }
 
     fn listener(&self, command: &str, params: Value, timeout_s: f64) -> Result<Value, BridgeError> {

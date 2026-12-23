@@ -42,10 +42,8 @@ async fn call_epic(url: &str, tool: &str, with: &[&str], arguments: Value) -> Re
     pool().call_tool(EPIC_MCP_SERVER_ID, url, "call_tool", &args, true, Some(EPIC_CALL_TIMEOUT_S)).await
 }
 
-/// `probe_epic_mcp().epic_mcp_online`, as a TCP connect to Epic's port.
-/// ponytail: no `epic_mcp_enabled` setting or port-owner check (other editor) here; they come
-/// with the Epic probe's port.
-pub(crate) async fn epic_online(url: &str) -> bool {
+/// A stand-in Epic MCP answers on its port.
+async fn epic_online(url: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(url) else { return false };
     let (Some(host), Some(port)) = (parsed.host_str().map(String::from), parsed.port_or_known_default()) else { return false };
     let connect = tokio::net::TcpStream::connect((host, port));
@@ -113,9 +111,13 @@ pub async fn revive(epic_url: &str, reload_if_online: bool, boot_wait: Duration)
             Err(e) => json!({"ok": false, "action": "failed", "message": format!("Listener restart failed: {}", e.message())}),
         };
     }
-    if !epic_online(epic_url).await {
+    // Epic's own address means UEFN's MCP as the probe finds it now: never Unreal Editor's or
+    // another program on that port, which would be handed the listener's boot script. Any
+    // other address is a test's stand-in.
+    let uefn = if epic_url == EPIC_MCP_DEFAULT_URL { crate::mcp::epic::uefn_target(true).await } else { epic_online(epic_url).await.then(|| epic_url.to_string()) };
+    let Some(epic_url) = uefn.as_deref() else {
         return json!({"ok": false, "action": "uefn_offline", "message": format!("UEFN MCP is offline — open a project in UEFN first. {LAUNCH_HINT}")});
-    }
+    };
     // Fortnite updates wipe the EditorToolset hook: put it back before Python starts.
     let _ = tokio::task::spawn_blocking(|| (super::deploy::install_toolset_boot().ok(), super::deploy::install_user_init().ok())).await;
     // ponytail: no `_port_held_by_uefn` (stale_socket) yet; it comes with a port-owner lookup.

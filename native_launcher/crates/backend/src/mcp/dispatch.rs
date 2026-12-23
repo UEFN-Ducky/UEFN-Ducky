@@ -124,12 +124,20 @@ async fn nested_servers() -> Vec<(String, String, String)> {
 }
 
 async fn server_tools(server: String, url: String) -> Vec<Value> {
+    let last = |server: &str| LISTED.lock().unwrap_or_else(|e| e.into_inner()).get(server).cloned().unwrap_or_default();
+    // Epic's tools are listed where its editor is now; while it is off, its last list stands in.
+    let url = if server == EPIC_MCP_SERVER_ID {
+        let Some(url) = super::epic::listing_url(&url).await else { return last(&server) };
+        url
+    } else {
+        url
+    };
     match tokio::time::timeout(LIST_WAIT, nested::pool().list_tools(&server, &url)).await {
         Ok(Ok(tools)) => {
             LISTED.lock().unwrap_or_else(|e| e.into_inner()).insert(server, tools.clone());
             tools
         }
-        _ => LISTED.lock().unwrap_or_else(|e| e.into_inner()).get(&server).cloned().unwrap_or_default(),
+        _ => last(&server),
     }
 }
 
@@ -477,8 +485,17 @@ pub(super) async fn plugin_call(tool: String, args: Value) -> Value {
 }
 
 async fn nested_call(server: String, url: String, tool: String, args: Value) -> Value {
-    let epic = server == EPIC_MCP_SERVER_ID;
-    match nested::pool().call_tool(&server, &url, &tool, &args, epic, None).await {
+    // Epic's MCP: where its editor is now and whether that is UEFN. A port held by the other
+    // editor or another program answers with the steps, and nothing is sent there.
+    let (url, uefn) = if server == EPIC_MCP_SERVER_ID {
+        match super::epic::target(&url).await {
+            Ok(found) => found,
+            Err(steps) => return failed(&steps),
+        }
+    } else {
+        (url, false)
+    };
+    match nested::pool().call_tool(&server, &url, &tool, &args, uefn, None).await {
         Ok(out) => text(out),
         Err(why) => failed(&why),
     }

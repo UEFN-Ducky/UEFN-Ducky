@@ -1,6 +1,8 @@
 //! The UEFN listener status (`bridge/status.py` `fetch_listener_status` and
 //! `lag/listener_status_cache.py`): online, wedged, busy, uptime and the island match, from
-//! the listener's GET health alone (a POST queues on the editor's game thread).
+//! the listener's GET health alone (a POST queues on the editor's game thread). Beside it:
+//! Epic's MCP as the probe finds it (`mcp::epic`: which editor holds the port, why it is
+//! off and the steps that turn it on) and what the selected project's own files say.
 //!
 //! A read never fetches: `get_listener_status` returns the last status at once, and only a
 //! refresh fetches, in the background. Many refreshes at once start one fetch; a refresh
@@ -13,8 +15,10 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Map, Value};
 
 use super::listener::listener;
-use crate::api::project_paths::{has_uefnproject, project_root_path};
+use crate::api::project_paths::{has_uefnproject, island_mount_name, project_root_path};
 use crate::api::{Api, Method, Reach};
+use crate::mcp::epic;
+use crate::mcp::nested::EPIC_MCP_DEFAULT_URL;
 
 /// GET ok and `tick_age_sec` above this while not busy: the Slate tick stopped (wedged).
 const WEDGE_TICK_AGE_S: f64 = 10.0;
@@ -142,11 +146,68 @@ fn project_from_health(health: &Value, selected_root: &str) -> (String, String, 
     (dir, name, matched)
 }
 
-/// `fetch_listener_status`. `epic_url`: the Epic MCP whose port says "MCP online".
-/// ponytail: the Epic probe is a TCP connect (no `epic_mcp_enabled`, port owner or setup
-/// steps); UEFN beta access, the island mount and the plugin rows
-/// are not read here.
+/// What the selected project's own files say.
+#[derive(Default)]
+struct Selected {
+    /// An Unreal Engine project: its editor is Unreal Editor, and it never uses the listener.
+    unreal: bool,
+    /// The island's Beta Access switches: Python Editor Scripting, UEFN MCP Toolsets.
+    python: bool,
+    toolsets: bool,
+    /// One switch on without the other: which one is missing.
+    note: String,
+    /// The name UEFN mounts the island's content under: the other side of `project_match`.
+    mount: String,
+}
+
+/// Blocking: it reads the project folder.
+fn selected_project(selected_root: &str) -> Selected {
+    let root = selected_root.trim();
+    if root.is_empty() {
+        return Selected::default();
+    }
+    let beta = crate::app_services::uefn_beta::read(root);
+    let (python, toolsets) = (beta["python_editor_scripting"] == true, beta["uefn_mcp_toolsets"] == true);
+    let base = project_root_path(root).unwrap_or_else(|_| std::path::PathBuf::from(root));
+    Selected {
+        unreal: epic::expected_editor(root) == epic::EDITOR_UNREAL,
+        python,
+        toolsets,
+        note: if python != toolsets { beta["agent_note"].as_str().unwrap_or_default().to_string() } else { String::new() },
+        mount: if has_uefnproject(&base) { island_mount_name(&base) } else { String::new() },
+    }
+}
+
+/// The status text's Epic part: which editor's MCP it is, and why it is off.
+fn epic_words(online: bool, reason: &str, editor: &str, unreal_project: bool) -> String {
+    let held = epic::editor_label(editor);
+    // No editor on the port: the one this project's work belongs in.
+    let wanted = epic::editor_label(if editor.is_empty() && unreal_project { epic::EDITOR_UNREAL } else { editor });
+    match (online, reason) {
+        (true, _) => format!(" · {held} MCP online"),
+        (_, "other_editor") => format!(" · MCP port held by {held}"),
+        (_, "port_taken") => " · MCP port taken by another program".into(),
+        (_, "disabled") => format!(" · {wanted} MCP disabled (Settings → MCPs)"),
+        _ => format!(" · {wanted} MCP offline"),
+    }
+}
+
+/// `fetch_listener_status`. `epic_url`: Epic's own address means the stored server, found by
+/// the probe; any other is a test's stand-in, looked at alone.
 pub async fn fetch(selected_root: &str, epic_url: &str) -> Value {
+    let found = if epic_url == EPIC_MCP_DEFAULT_URL {
+        epic::probe(Some(selected_root).filter(|root| !root.trim().is_empty()), epic::PROBE_CACHE_S).await
+    } else {
+        epic::probe_stand_in(selected_root, epic_url, "").await
+    };
+    fetch_with(selected_root, found).await
+}
+
+/// [`fetch`] beside a given answer of Epic's probe.
+/// ponytail: the plugin rows are not read here. `listener_init_race` is never set: the old
+/// flag called every enabled island's normal minute of linking a race, and the header then
+/// showed that instead of what to do.
+pub async fn fetch_with(selected_root: &str, found: Value) -> Value {
     let client = listener();
     let running = super::island_host::uefn_running().await;
     // `listener_get_health`: no UEFN process, no connection.
@@ -166,7 +227,10 @@ pub async fn fetch(selected_root: &str, epic_url: &str) -> Value {
     };
     let uptime = if online { h["uptime_sec"].as_f64().unwrap_or(0.0) } else { 0.0 };
     let uefn_open = online || running;
-    let epic_online = super::revive::epic_online(epic_url).await;
+    let root = selected_root.to_string();
+    let project = tokio::task::spawn_blocking(move || selected_project(&root)).await.unwrap_or_default();
+    let said = |key: &str| found[key].as_str().unwrap_or_default().to_string();
+    let (epic_online, reason, editor) = (found["epic_mcp_online"] == true, said("epic_mcp_reason"), said("epic_mcp_editor"));
 
     let mut text = if wedged {
         "Listener wedged — call reload_listener once, then stay on workspace_*".to_string()
@@ -181,12 +245,14 @@ pub async fn fetch(selected_root: &str, epic_url: &str) -> Value {
         format!("Online · up {}", uptime_text(uptime))
     } else if online {
         "Online".into()
+    } else if project.unreal {
+        "Unreal project".into()
     } else if uefn_open {
         "Offline — UEFN is open; Ducky links to it by itself about a minute after the island loads".into()
     } else {
         "Offline — open UEFN + deploy listener".into()
     };
-    text.push_str(if epic_online { " · UEFN MCP online" } else { " · UEFN MCP offline" });
+    text.push_str(&epic_words(epic_online, &reason, &editor, project.unreal));
 
     let selected = norm(selected_root);
     let (mut dir, mut name, mut matched) = (String::new(), String::new(), true);
@@ -201,11 +267,12 @@ pub async fn fetch(selected_root: &str, epic_url: &str) -> Value {
     }
     json!({
         "online": online, "wedged": wedged, "busy": busy, "version": version(), "uptime_sec": uptime, "status_text": text,
-        "uefn_project_dir": dir, "uefn_project_name": name, "project_match": matched, "selected_project_mount": "",
+        "uefn_project_dir": dir, "uefn_project_name": name, "project_match": matched, "selected_project_mount": project.mount,
         "port": client.port(), "tick_age_sec": tick_age, "current_command": current, "in_window_sec": in_window,
-        "uefn_running": uefn_open, "epic_mcp_online": epic_online, "epic_mcp_reason": "", "epic_mcp_url": epic_url,
-        "epic_mcp_editor": "", "epic_mcp_setup_steps": [], "epic_mcp_note": "", "uefn_python_editor_scripting": false,
-        "uefn_mcp_toolsets": false, "python_and_toolsets": false, "listener_init_race": false, "beta_access_note": "",
+        "uefn_running": uefn_open, "epic_mcp_online": epic_online, "epic_mcp_reason": reason, "epic_mcp_url": said("epic_mcp_url"),
+        "epic_mcp_editor": editor, "epic_mcp_setup_steps": found["epic_mcp_setup_steps"].as_array().cloned().unwrap_or_default(),
+        "epic_mcp_note": said("epic_mcp_note"), "uefn_python_editor_scripting": project.python, "uefn_mcp_toolsets": project.toolsets,
+        "python_and_toolsets": project.python && project.toolsets, "listener_init_race": false, "beta_access_note": project.note,
     })
 }
 
@@ -308,6 +375,45 @@ mod tests {
         if std::env::var("UEFN_DUCKY_APP_VERSION").is_err() {
             assert_eq!(version(), crate::api::site::app_version());
         }
+    }
+
+    #[test]
+    fn the_text_says_which_editors_mcp_it_is_and_why_it_is_off() {
+        assert_eq!(epic_words(true, "", "uefn", false), " · UEFN MCP online");
+        assert_eq!(epic_words(true, "", "unreal", false), " · Unreal Editor MCP online");
+        assert_eq!(epic_words(true, "", "", true), " · UEFN MCP online", "an unknown editor on the port reads as before");
+        assert_eq!(epic_words(false, "other_editor", "unreal", false), " · MCP port held by Unreal Editor");
+        assert_eq!(epic_words(false, "other_editor", "uefn", true), " · MCP port held by UEFN");
+        assert_eq!(epic_words(false, "port_taken", "", false), " · MCP port taken by another program");
+        assert_eq!(epic_words(false, "disabled", "", false), " · UEFN MCP disabled (Settings → MCPs)");
+        assert_eq!(epic_words(false, "unreachable", "", false), " · UEFN MCP offline");
+        assert_eq!(epic_words(false, "unreachable", "", true), " · Unreal Editor MCP offline");
+    }
+
+    #[test]
+    fn the_selected_projects_files_say_its_switches_its_mount_and_its_editor() {
+        let base = std::env::temp_dir().join(format!("ducky-selected-{}", crate::api::uuid4()));
+        let (island, game) = (base.join("Isle"), base.join("Game"));
+        std::fs::create_dir_all(&island).unwrap();
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("Game.uproject"), "{}").unwrap();
+        let write = |switches: Value| {
+            let project = json!({"plugins": [{"name": "mount-guid", "bIsRoot": true}], "dataSets": {"experimental": switches}});
+            std::fs::write(island.join("Isle.uefnproject"), project.to_string()).unwrap();
+            selected_project(&island.to_string_lossy())
+        };
+        // Python alone: Epic's tools can't start, and the note names the missing switch.
+        let python_only = write(json!({"pythonExperimental": {"bEnablePythonForProject": true}}));
+        assert!(python_only.python && !python_only.toolsets && !python_only.unreal);
+        assert_eq!((python_only.mount.as_str(), python_only.note.as_str()), ("mount-guid", "Python on without UEFN MCP Toolsets — enable Toolsets for nested unreal__* tools."));
+        let both = write(json!({"pythonExperimental": {"bEnablePythonForProject": true}, "toolsets": {"bEnableToolsetsForProject": true}}));
+        assert!(both.python && both.toolsets && both.note.is_empty());
+        let neither = write(json!({}));
+        assert!(!neither.python && !neither.toolsets && neither.note.is_empty());
+        let unreal = selected_project(&game.to_string_lossy());
+        assert!(unreal.unreal && unreal.mount.is_empty() && !unreal.python);
+        assert!(!selected_project("  ").unreal);
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

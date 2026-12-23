@@ -6,7 +6,8 @@ use serde_json::{json, Map, Value};
 
 use super::device_sim::{device_graph_audit, scan_verse_devices_from_files};
 use crate::bridge::listener::{listener, BridgeError};
-use crate::mcp::nested::{pool, EPIC_MCP_DEFAULT_URL, EPIC_MCP_SERVER_ID};
+use crate::mcp::epic;
+use crate::mcp::nested::{pool, EPIC_MCP_SERVER_ID};
 use crate::store::pyjson::{pystr, truthy};
 
 const LISTENER_SNAPSHOT_TIMEOUT_S: f64 = 12.0;
@@ -38,19 +39,24 @@ for actor in list(actor_sub.get_all_level_actors() or []):
 json.dumps({"nodes": nodes, "edges": [], "count": len(nodes), "source": "epic"})
 "#;
 
-/// `tester_uefn_status`: Epic's TCP port and the listener's health GET, nothing heavier.
+/// `tester_uefn_status`: Epic's probe (which editor holds the port) and the listener's health
+/// GET, nothing heavier.
 pub async fn tester_uefn_status() -> Value {
-    let epic = crate::bridge::revive::epic_online(EPIC_MCP_DEFAULT_URL).await;
+    let found = epic::probe(None, epic::PROBE_CACHE_S).await;
+    let epic = found["epic_mcp_online"] == true;
     let health = listener().health(0.5).await;
     let online = health.is_some_and(|h| h["status"] == "ok");
-    json!({"epic_mcp_online": epic, "listener_online": online, "uefn_online": epic || online, "epic_mcp_url": EPIC_MCP_DEFAULT_URL, "epic_mcp_reason": ""})
+    let said = |key: &str| found[key].as_str().unwrap_or_default().to_string();
+    json!({"epic_mcp_online": epic, "listener_online": online, "uefn_online": epic || online, "epic_mcp_url": said("epic_mcp_url"), "epic_mcp_reason": said("epic_mcp_reason")})
 }
 
 /// `_call_epic_tool`: one tool through Epic's `call_tool`; the pool finds the live toolset that
 /// has `tool` and `with` ([`crate::mcp::epic_catalog::fill_toolset`]).
 pub async fn call_epic_tool(tool: &str, arguments: Value, with: &[&str]) -> Result<String, String> {
     let args = json!({"tool_name": tool, "ducky_with": with, "arguments": arguments});
-    pool().call_tool(EPIC_MCP_SERVER_ID, EPIC_MCP_DEFAULT_URL, "call_tool", &args, true, Some(EPIC_CALL_TIMEOUT_S)).await
+    // Where UEFN's MCP is now; never Unreal Editor or another program on its port.
+    let url = epic::uefn_target(false).await.ok_or("UEFN MCP is offline")?;
+    pool().call_tool(EPIC_MCP_SERVER_ID, &url, "call_tool", &args, true, Some(EPIC_CALL_TIMEOUT_S)).await
 }
 
 /// `json.loads` of a whole text, else of its outermost `{…}`. Only a parse failure tries
