@@ -90,8 +90,11 @@ function GuidanceSwitches() {
   );
 }
 
-/** Start with Windows: hidden in the tray at sign-in, so opening Ducky is instant. On unless switched off. */
-export function StartWithWindowsSwitch() {
+/**
+ * Start with Windows: hidden in the tray at sign-in, so opening Ducky is instant. On unless switched off.
+ * `bare` drops the card frame, for a page that frames it itself (Setup's last page).
+ */
+export function StartWithWindowsSwitch({ bare = false }: { bare?: boolean } = {}) {
   const [on, setOn] = useState(true);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState("");
@@ -101,8 +104,7 @@ export function StartWithWindowsSwitch() {
       setLoaded(true);
     }).catch(() => setLoaded(true));
   }), []);
-  return (
-    <div className="general-tab-toggle-card">
+  const row = (
       <SettingsToggleRow
         id="toggle-start-with-windows"
         label="Start with Windows"
@@ -128,12 +130,12 @@ export function StartWithWindowsSwitch() {
           });
         }}
       />
-    </div>
   );
+  return bare ? row : <div className="general-tab-toggle-card">{row}</div>;
 }
 
-/** Low RAM / graphics memory notifications while Ducky runs. On unless switched off. */
-export function PcMemoryWarningsSwitch() {
+/** Low RAM / graphics memory notifications while Ducky runs. On unless switched off. `bare` as above. */
+export function PcMemoryWarningsSwitch({ bare = false }: { bare?: boolean } = {}) {
   const [on, setOn] = useState(true);
   const [loaded, setLoaded] = useState(false);
   useEffect(() => onApiReady(() => {
@@ -142,8 +144,7 @@ export function PcMemoryWarningsSwitch() {
       setLoaded(true);
     }).catch(() => setLoaded(true));
   }), []);
-  return (
-    <div className="general-tab-toggle-card">
+  const row = (
       <SettingsToggleRow
         id="toggle-pc-memory-warnings"
         label="PC memory warnings"
@@ -155,8 +156,8 @@ export function PcMemoryWarningsSwitch() {
           void getApi()?.save_agent_settings({ pc_memory_warnings: value });
         }}
       />
-    </div>
   );
+  return bare ? row : <div className="general-tab-toggle-card">{row}</div>;
 }
 
 export function AddToUefnTab() {

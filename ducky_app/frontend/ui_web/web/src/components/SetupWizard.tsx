@@ -16,6 +16,7 @@ import { usageTrack } from "../hooks/usageTrack";
 import { Icons } from "../icons/Icons";
 import type { CodingAgentDto, DuckyOSAccountStatus, DuckyOSStoreItemDto, StarterPluginDto } from "../types/panel";
 import { CodingAgentLoginModal } from "../views/settings/CodingAgentsSection";
+import { PcMemoryWarningsSwitch, StartWithWindowsSwitch } from "../views/settings/AddToUefnTab";
 import { BROWSER_WAIT, waitForInstall, waitForSignIn } from "../views/settings/gatewayLogin";
 import { DuckyModelPicker } from "./ducky/DuckyModelPicker";
 import { SetupModelTiles } from "./SetupModelTiles";
@@ -1297,6 +1298,13 @@ function DefaultsStep({
       </section>
 
       <SourcePicker picked={sources} onPick={onSources} />
+
+      {/* Both are on from the start; shown here so people see them before they get in the way. */}
+      <section className="setup-wizard-card" aria-label="While Ducky runs">
+        <h3>While Ducky runs</h3>
+        <StartWithWindowsSwitch bare />
+        <PcMemoryWarningsSwitch bare />
+      </section>
 
       <section className="setup-wizard-card" aria-label="Overview">
         <h3>Overview</h3>

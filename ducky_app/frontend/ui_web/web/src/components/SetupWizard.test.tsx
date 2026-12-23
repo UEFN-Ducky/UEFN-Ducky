@@ -691,6 +691,46 @@ describe("SetupWizard", () => {
     expect(fake.api.coding_agent_login).not.toHaveBeenCalled();
   }, 15000);
 
+  it("shows Start with Windows and PC memory warnings on the last page, both on, above the Overview", async () => {
+    wizard({ step: "defaults" });
+    const card = screen.getByRole("region", { name: "While Ducky runs" });
+    const overview = screen.getByRole("region", { name: "Overview" });
+    expect(card.compareDocumentPosition(overview) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const start = within(card).getByLabelText("Start with Windows") as HTMLInputElement;
+    const memory = within(card).getByLabelText("PC memory warnings") as HTMLInputElement;
+    await waitFor(() => expect(start.disabled).toBe(false));
+    await waitFor(() => expect(memory.disabled).toBe(false));
+    expect(start.checked).toBe(true);
+    expect(memory.checked).toBe(true);
+    expect(within(card).getByText(/Ducky opens hidden in the tray when you sign in/)).toBeTruthy();
+    // No second card frame inside the wizard's card.
+    expect(card.querySelector(".general-tab-toggle-card")).toBeNull();
+  });
+
+  it("turning a last-page switch off saves it", async () => {
+    fake.api.get_settings.mockResolvedValue({ default_model: "", start_with_windows: true, pc_memory_warnings: true });
+    wizard({ step: "defaults" });
+    const card = screen.getByRole("region", { name: "While Ducky runs" });
+    const memory = within(card).getByLabelText("PC memory warnings") as HTMLInputElement;
+    await waitFor(() => expect(memory.disabled).toBe(false));
+    fireEvent.click(memory);
+    expect(fake.api.save_agent_settings).toHaveBeenCalledWith({ pc_memory_warnings: false });
+    expect(memory.checked).toBe(false);
+    const start = within(card).getByLabelText("Start with Windows") as HTMLInputElement;
+    fireEvent.click(start);
+    expect(fake.api.save_agent_settings).toHaveBeenCalledWith({ start_with_windows: false });
+    await waitFor(() => expect(start.checked).toBe(false));
+  });
+
+  it("keeps the last page's switches as they were saved", async () => {
+    fake.api.get_settings.mockResolvedValue({ default_model: "", start_with_windows: false });
+    wizard({ step: "defaults" });
+    const start = screen.getByLabelText("Start with Windows") as HTMLInputElement;
+    await waitFor(() => expect(start.disabled).toBe(false));
+    expect(start.checked).toBe(false);
+    expect((screen.getByLabelText("PC memory warnings") as HTMLInputElement).checked).toBe(true);
+  });
+
   it("asks for an AI before a default can be picked", async () => {
     const props = wizard({ step: "defaults" });
     expect(await screen.findByText("AI: not connected")).toBeTruthy();
