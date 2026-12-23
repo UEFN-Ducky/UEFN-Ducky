@@ -18,61 +18,50 @@
 #   later  kept on purpose (say for what)
 #   ?      nobody has looked yet; the check fails while one is left
 
-terminals/commit_guard.rs::scratch_refusal | ?
-terminals/focus_guard.rs::holders | ?
-terminals/manager.rs::is_held | ?
-terminals/mod.rs::probe | ?
-terminals/mod.rs::routes | ?
-terminals/path_env.rs::merge_posix | ?
-terminals/resource_guard.rs::HEAVY | ?
-terminals/resource_guard.rs::NEAR_CAP | ?
-terminals/resource_guard.rs::RESERVE_FLOOR_MB | ?
-terminals/resource_guard.rs::RESERVE_SHARE | ?
-terminals/resource_guard.rs::SHARE_FLOOR_MB | ?
-terminals/resource_guard.rs::Split | ?
-terminals/resource_guard.rs::UEFN_HEADROOM_FLOOR_MB | ?
-terminals/resource_guard.rs::UEFN_HEADROOM_SHARE | ?
-terminals/resource_guard.rs::budget_mb | ?
-terminals/resource_guard.rs::cap_hint | ?
-terminals/resource_guard.rs::fill_mb | ?
-terminals/resource_guard.rs::hit_cap | ?
-terminals/resource_guard.rs::is_heavy | ?
-terminals/resource_guard.rs::split_mb | ?
-terminals/resource_guard.rs::uefn_headroom_mb | ?
-terminals/session.rs::agent | ?
-terminals/session.rs::spawn | ?
-terminals/shells.rs::available_shells | ?
-terminals/tools.rs::RELEASE_SCRIPT | ?
-terminals/tools.rs::runs_here | ?
-tools/mod.rs::catalog | ?
-tools/mod.rs::listing | ?
-tools/mod.rs::routes | ?
-tools/tester/mod.rs::probe | ?
-tools/tester/session.rs::teleport_player | ?
-tools/verse/compile_hints.rs::CODE | ?
-tools/verse/compile_hints.rs::COMPILE_HINTS | ?
-tools/verse/compile_hints.rs::UNKNOWN_HINT | ?
-tools/verse/compile_hints.rs::extract_codes | ?
-tools/verse/compile_hints.rs::hint | ?
-tools/verse/compile_hints.rs::hints_for | ?
-tools/verse/mod.rs::probe | ?
-tools/verse/wire_preflight.rs::Scripted | ?
-tools/verse/wire_preflight.rs::probe | ?
-tools/verse/wire_preflight.rs::reset_stale_locks | ?
-tools_ext/assets.rs::probe_no_answer | ?
-tools_ext/mod.rs::TABLE | ?
-tools_ext/mod.rs::probe | ?
-tools_ext/mod.rs::routes | ?
-tools_ext/mod.rs::run | ?
-tools_ext/verse_stats.rs::MAX_FILES | ?
-tools_ext/verse_stats.rs::compile_entry | ?
-tools_ext/verse_stats.rs::record_compile | ?
-tools_uefn/mod.rs::TABLE | ?
-tools_uefn/mod.rs::routes | ?
-tools_uefn/mod.rs::run | ?
-tools_uefn/spec.rs::ListInt | ?
-tools_web/mod.rs::probe | ?
-tools_web/mod.rs::routes | ?
-tools_window/mod.rs::runs_here | ?
-tools_window/popups.rs::LONE_REJECT | ?
-tools_window/popups.rs::is_lone_button_popup | ?
+terminals/commit_guard.rs::scratch_refusal | test: only its tests; ducky_terminal_run calls scratch_refusal_on (terminals/manager.rs), which refuses a commit of scratch files
+terminals/focus_guard.rs::holders | test: only its tests count the holders; the guard itself is held around every command
+terminals/manager.rs::is_held | test: only the workflow runner's tests read it; close_idle_with reads the holds directly
+terminals/mod.rs::probe | test: parity test routes
+terminals/mod.rs::routes | test: parity test routes
+terminals/path_env.rs::merge_posix | os: macOS and Linux build a login shell's PATH with it (path_env.rs); on Windows only the parity probe reaches it
+terminals/resource_guard.rs::HEAVY | lost: a heavy agent command (cargo, pytest, vitest, npm build) no longer drops to idle priority while UEFN is open, so it can slow UEFN down (old: frontend/ui_web/terminal/session.py run, is_heavy)
+terminals/resource_guard.rs::NEAR_CAP | lost: an agent is no longer told its command hit the terminal memory cap (old: frontend/ui_web/terminal/manager.py run, hit_cap)
+terminals/resource_guard.rs::RESERVE_FLOOR_MB | lost: agent terminals no longer share one memory budget that keeps a reserve for the PC (old: frontend/ui_web/terminal/manager.py, resource_guard.rebalance)
+terminals/resource_guard.rs::RESERVE_SHARE | lost: as RESERVE_FLOOR_MB, the budget's reserve
+terminals/resource_guard.rs::SHARE_FLOOR_MB | lost: as RESERVE_FLOOR_MB, each terminal's smallest share of the budget
+terminals/resource_guard.rs::Split | lost: the last budget split that the cap message names (old: resource_guard.last_split)
+terminals/resource_guard.rs::UEFN_HEADROOM_FLOOR_MB | lost: the budget no longer leaves room for UEFN to grow (old: resource_guard.budget_mb)
+terminals/resource_guard.rs::UEFN_HEADROOM_SHARE | lost: as UEFN_HEADROOM_FLOOR_MB
+terminals/resource_guard.rs::budget_mb | lost: an agent terminal starts with no memory cap at all, so a big build or test run can take the memory UEFN needs (old: frontend/ui_web/terminal/session.py spawn, new_job_cap_mb)
+terminals/resource_guard.rs::cap_hint | lost: the message that told an agent to run less at once after hitting the cap (old: frontend/ui_web/terminal/manager.py run)
+terminals/resource_guard.rs::fill_mb | lost: the budget's split across live terminals and sandbox programs (old: resource_guard.rebalance)
+terminals/resource_guard.rs::hit_cap | lost: as NEAR_CAP
+terminals/resource_guard.rs::is_heavy | lost: as HEAVY
+terminals/resource_guard.rs::split_mb | lost: as fill_mb
+terminals/resource_guard.rs::uefn_headroom_mb | lost: as UEFN_HEADROOM_FLOOR_MB
+terminals/session.rs::agent | lost: the flag the memory guard read to cap only agent terminals (old: frontend/ui_web/terminal/session.py, session.agent)
+terminals/session.rs::spawn | old: Session::spawn_with_owner does the job; every caller passes an owner
+terminals/shells.rs::available_shells | test: only its tests, as in the Python it came from (frontend/ui_web/terminal/shells.py)
+terminals/tools.rs::RELEASE_SCRIPT | old: tools/panel/release.rs has the same pattern and runs the release-lock check in Rust
+terminals/tools.rs::runs_here | old: tools/mod.rs::table puts tools/panel/release.rs::ducky_terminal_run in place of the terminal's own run, so nothing goes to Python's release lock
+tools/mod.rs::catalog | old: tools::offered builds every list agents see (mcp/dispatch.rs, mcp/plugin_gate.rs, port_mcp); only its test reads catalog
+tools/mod.rs::listing | old: tools::offered, as catalog
+tools/mod.rs::routes | test: parity test routes
+tools/tester/mod.rs::probe | test: parity test routes
+tools/tester/session.rs::teleport_player | host: plugins call teleport_player through the plugin API, which Python still serves (backend/plugin_api.py, backend/tools/tester/session_play.py)
+tools/verse/mod.rs::probe | test: parity test routes
+tools/verse/wire_preflight.rs::Scripted | test: the stand-in editor that only the parity probe uses
+tools/verse/wire_preflight.rs::probe | test: parity test routes
+tools/verse/wire_preflight.rs::reset_stale_locks | test: only the probe calls it, as only tests did in Python (backend/tools/verse/test_wire_preflight.py)
+tools_ext/assets.rs::probe_no_answer | test: parity test routes
+tools_ext/mod.rs::TABLE | test: only tools_ext::run (parity routes) reads it; every tool in it reaches agents through tools::uefn_tools and tools::run
+tools_ext/mod.rs::probe | test: parity test routes
+tools_ext/mod.rs::routes | test: parity test routes
+tools_ext/mod.rs::run | test: parity test routes; agents call these tools through tools::run
+tools_uefn/mod.rs::TABLE | test: only tools_uefn::run (parity routes) reads it; tools::table takes its contract tools and tools::uefn_tools the rest, so every tool reaches agents
+tools_uefn/mod.rs::routes | test: parity test routes
+tools_uefn/mod.rs::run | test: parity test routes; agents call these tools through tools::run
+tools_uefn/spec.rs::ListInt | later: the argument type for a list of whole numbers; no UEFN tool takes one today
+tools_web/mod.rs::probe | test: parity test routes
+tools_web/mod.rs::routes | test: parity test routes
+tools_window/mod.rs::runs_here | old: tools/mod.rs::tables merges tools_window::table directly
