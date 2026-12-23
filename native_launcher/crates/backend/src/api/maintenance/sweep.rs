@@ -1,13 +1,13 @@
 //! The App Data sweep (`maintain_appdata`): check ducky.db and copy it once a day, age
 //! out old backups, and remove the empty folders and leftovers of older versions.
 //!
-//! ponytail: three parts of Python's sweep are not here and answer 0, each until its
-//! owner is answered by this backend:
+//! ponytail: two parts of Python's sweep are not here:
 //! - a database that fails its check is reported and marked (`CHECK_FAILED_NAME`): the
 //!   next start's open checks it and restores the newest snapshot (`migrate::ensure`);
-//! - `db_imported`: the pre-database files are imported by the Python backend
-//!   (`store/importers`);
 //! - `removed_installer_cache`: kept for old readers; nothing sweeps Setup-*.exe here.
+//!
+//! `db_imported`: how many stores the caller imported from an older Ducky's files just
+//! before (`store/importers`).
 //!
 //! `moved_backups` is always 0: only the file stores scattered `.bak` copies.
 #![allow(clippy::disallowed_methods)] // the whole module runs inside spawn_blocking
@@ -314,7 +314,7 @@ fn retire_legacy(conn: &Connection, root: &Path) -> rusqlite::Result<i64> {
     Ok(1)
 }
 
-fn maintain_store(root: &Path, out: &mut Map<String, Value>) -> Result<()> {
+fn maintain_store(root: &Path, imported: usize, out: &mut Map<String, Value>) -> Result<()> {
     let conn = open_writer(&root.join("ducky.db"), BUSY_TIMEOUT)?;
     let result = check(&conn).unwrap_or_else(|failed| format!("error: {failed}"));
     if result != "ok" {
@@ -324,7 +324,7 @@ fn maintain_store(root: &Path, out: &mut Map<String, Value>) -> Result<()> {
     }
     out["db_checked"] = json!(1);
     set_meta(&conn, "last_integrity", &dumps(&json!({"result": "ok", "ts": now()})))?;
-    out.insert("db_imported".into(), json!(0));
+    out.insert("db_imported".into(), json!(imported));
     out.insert("legacy_removed".into(), json!(retire_legacy(&conn, root)?));
     let newest = snapshots(&root.join(SNAPSHOT_DIR_NAME)).into_iter().next();
     let age = newest.as_ref().map(|(_copy, written)| written.elapsed().unwrap_or_default());
@@ -348,12 +348,12 @@ fn maintain_store(root: &Path, out: &mut Map<String, Value>) -> Result<()> {
 }
 
 /// The sweep's result, and whether the tunnel program was found (its saved token goes too).
-pub fn run(root: &Path, with_chats: &HashSet<String>) -> (Value, bool) {
+pub fn run(root: &Path, with_chats: &HashSet<String>, imported: usize) -> (Value, bool) {
     let mut store = Map::new();
     store.insert("db_checked".into(), json!(0));
     store.insert("db_snapshot".into(), json!(0));
     // Never fails the sweep: the files are still tidied.
-    if let Err(failed) = maintain_store(root, &mut store) {
+    if let Err(failed) = maintain_store(root, imported, &mut store) {
         eprintln!("ducky.db maintenance failed: {failed}");
     }
     if store["db_checked"] == json!(1) {
@@ -396,8 +396,8 @@ mod tests {
         for empty in ["chats/projects/empty", "chats/projects/has_chat", "workspace/projects/empty/deep", "perf/a/b", "pyinstaller-work/build", "tasks"] {
             fs::create_dir_all(root.join(empty)).unwrap();
         }
-        let (result, tunnel) = run(&root, &HashSet::from(["has_chat".to_string()]));
-        assert!(!tunnel && result["removed_cloudflare_tunnel"] == 0 && result["moved_backups"] == 0, "{result}");
+        let (result, tunnel) = run(&root, &HashSet::from(["has_chat".to_string()]), 3);
+        assert!(!tunnel && result["removed_cloudflare_tunnel"] == 0 && result["moved_backups"] == 0 && result["db_imported"] == 3, "{result}");
         // Two of twelve copies of one file; a fresh database is checked and copied.
         assert_eq!((&result["pruned_backups"], &result["db_checked"], &result["db_snapshot"]), (&json!(2), &json!(1), &json!(1)), "{result}");
         // Only pyinstaller-work is counted: the empty folders of the old layout go before the count.
@@ -411,7 +411,7 @@ mod tests {
         }
         assert_eq!(snapshots(&root.join(SNAPSHOT_DIR_NAME)).len(), 1);
         // A second sweep has nothing to do: the copy is today's.
-        let again = run(&root, &HashSet::from(["has_chat".to_string()])).0;
+        let again = run(&root, &HashSet::from(["has_chat".to_string()]), 0).0;
         assert_eq!((&again["pruned_backups"], &again["removed_project_dirs"], &again["db_snapshot"]), (&json!(0), &json!(0), &json!(0)), "{again}");
         fs::remove_dir_all(&root).unwrap();
     }

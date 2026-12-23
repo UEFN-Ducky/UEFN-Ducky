@@ -1,6 +1,6 @@
 //! Phase 1 (`importers/phase1.py`): settings, secrets, recent projects, workspace state,
-//! cache docs, plugin cache and prefs. Each reads its legacy file(s), writes rows, checks
-//! what it wrote and moves the source under `legacy/<store>/`.
+//! cache docs, plugin cache and prefs. Each reads its legacy file(s), writes the rows that
+//! aren't there yet, checks what it wrote and moves the source under `legacy/<store>/`.
 #![allow(clippy::disallowed_methods)] // every file call below runs inside `blocking`
 
 use std::collections::BTreeMap;
@@ -32,7 +32,8 @@ pub async fn import_settings(settings: &Settings, root: &Path) -> Result<Value> 
     let Some(Value::Object(data)) = load(path.clone()).await? else {
         return Ok(json!({"source": source, "found": false}));
     };
-    let values: Fields = data.into_iter().filter(|(k, v)| !api_key_field(k) && DEFAULTS.contains_key(k) && !v.is_null()).collect();
+    let mut values: Fields = data.into_iter().filter(|(k, v)| !api_key_field(k) && DEFAULTS.contains_key(k) && !v.is_null()).collect();
+    values.extend(settings.load_fields().await?); // saved since: newer than the file
     settings.replace_all(values.clone(), DEFAULTS.clone()).await?;
     let non_default: Fields = values.into_iter().filter(|(k, v)| !DEFAULTS.get(k).is_some_and(|d| py_eq(d, v))).collect();
     if !py_eq(&Value::Object(settings.load_fields().await?), &Value::Object(non_default.clone())) {
@@ -64,11 +65,14 @@ pub async fn import_secrets(store: &Store, root: &Path) -> Result<Value> {
     let Ok(keys) = legacy_keys(&bytes) else {
         return Ok(json!({"source": source, "found": true, "error": "unreadable; left in place"}));
     };
-    let blobs = keys.iter().map(|(name, value)| Ok((name.clone(), seal::protect_secret(value)?))).collect::<Result<Vec<_>>>()?;
-    secrets::replace_all(store, blobs).await?;
-    let back = secrets::all_blobs(store).await?.into_iter().map(|(name, blob)| Ok((name, seal::unprotect_secret(&blob)?))).collect::<Result<BTreeMap<_, _>>>()?;
-    if back != keys {
-        return Err(Error("secrets import verification failed".into()));
+    // A key or login saved since is newer than the file's.
+    let saved: Vec<String> = secrets::all_blobs(store).await?.into_iter().map(|(name, _)| name).collect();
+    for (name, value) in keys.iter().filter(|(name, _)| !saved.contains(name)) {
+        secrets::set_blob(store, name.clone(), seal::protect_secret(value)?).await?;
+        let back = secrets::get_blob(store, name.clone()).await?.map(|blob| seal::unprotect_secret(&blob)).transpose()?;
+        if back.as_ref() != Some(value) {
+            return Err(Error("secrets import verification failed".into()));
+        }
     }
     to_legacy(root, path, "secrets").await?;
     Ok(json!({"source": source, "found": true, "names": keys.keys().collect::<Vec<_>>()}))
@@ -93,9 +97,10 @@ pub async fn import_recent_projects(store: &Store, root: &Path) -> Result<Value>
             }
         }
     }
-    let kept: Vec<String> = paths.iter().take(projects::MAX_RECENT as usize).cloned().collect();
-    projects::replace_recent(store, kept.iter().map(|p| (project_slug(p), p.clone())).collect()).await?;
-    if projects::recent_paths(store, projects::MAX_RECENT).await? != kept {
+    let kept: Vec<(String, String)> = paths.iter().take(projects::MAX_RECENT as usize).map(|p| (project_slug(p), p.clone())).collect();
+    projects::add_older(store, kept.clone()).await?;
+    let known: Vec<String> = projects::kinds(store).await?.into_iter().map(|(slug, _)| slug).collect();
+    if kept.iter().any(|(slug, _)| !known.contains(slug)) {
         return Err(Error("recent projects import verification failed".into()));
     }
     to_legacy(root, path, "projects").await?;
@@ -112,7 +117,10 @@ pub async fn import_workspace_state(store: &Store, root: &Path) -> Result<Value>
                 report[prefix] = json!(report[prefix].as_i64().unwrap_or(0) + 1);
             }
         }
-        to_legacy(root, root.join(file), "workspace_state").await?;
+        // The launcher (`crates/bounds`) still keeps the windows' places in this file.
+        if file != "window_bounds.json" {
+            to_legacy(root, root.join(file), "workspace_state").await?;
+        }
     }
     let ws_root = root.join("workspace").join("projects");
     let editors = blocking(move || {
@@ -206,5 +214,42 @@ mod tests {
         assert!(legacy_keys(b"UMCP").is_err());
         assert!(legacy_keys(b"XXXX\x01abc").is_err());
         assert!(legacy_keys(b"UMCP\x02abc").is_err());
+    }
+
+    /// Someone who already worked in the new app while their old files waited: what they saved
+    /// there is newer and stays, the files fill the rest.
+    #[tokio::test]
+    async fn old_files_only_fill_what_was_not_saved_since() {
+        let root = std::env::temp_dir().join(format!("ducky-old-fill-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&root).unwrap();
+        crate::store::migrate::ensure(&root.join("ducky.db")).unwrap();
+        let store = Store::open(&root.join("ducky.db")).unwrap();
+        let settings = Settings::new(store.clone());
+        secrets::set_blob(&store, "openai".into(), seal::protect_secret("since").unwrap()).await.unwrap();
+        settings.save_fields(Fields::from_iter([("appearance_skin_id".to_string(), json!("glass"))]), DEFAULTS.clone(), None).await.unwrap();
+        let open = projects::Open { slug: project_slug("C:/New"), path: "C:/New".into(), name: String::new(), when: Some(2000.0), kind: "folder".into() };
+        projects::touch(&store, open).await.unwrap();
+        projects::forget(&store, project_slug("C:/Removed"), "C:/Removed".into()).await.unwrap();
+
+        let old = json!({"openai": "before", "anthropic": "before"}).to_string();
+        std::fs::write(root.join("credentials.dat"), [b"UMCP\x01".as_slice(), &seal::protect(old.as_bytes(), Some(b"")).unwrap()].concat()).unwrap();
+        std::fs::write(root.join("panel_settings.json"), r#"{"appearance_skin_id": "plain", "terminals_enabled": false}"#).unwrap();
+        std::fs::write(root.join("recent_projects.json"), r#"{"projects": ["C:/Old", "C:/New", "C:/Removed"]}"#).unwrap();
+        import_secrets(&store, &root).await.unwrap();
+        import_settings(&settings, &root).await.unwrap();
+        import_recent_projects(&store, &root).await.unwrap();
+
+        let mut keys = Vec::new();
+        for (name, blob) in secrets::all_blobs(&store).await.unwrap() {
+            keys.push((name, seal::unprotect_secret(&blob).unwrap()));
+        }
+        assert_eq!(keys, [("anthropic".to_string(), "before".to_string()), ("openai".to_string(), "since".to_string())]);
+        let fields = settings.load_fields().await.unwrap();
+        assert_eq!((&fields["appearance_skin_id"], &fields["terminals_enabled"]), (&json!("glass"), &json!(false)));
+        assert_eq!(projects::recent_paths(&store, 20).await.unwrap(), ["C:/New", "C:/Old"], "a removed project stays removed");
+        for gone in ["credentials.dat", "panel_settings.json", "recent_projects.json"] {
+            assert!(!root.join(gone).exists(), "{gone} was parked");
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 }

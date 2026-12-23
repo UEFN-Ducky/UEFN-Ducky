@@ -115,14 +115,15 @@ def test_get_settings_is_the_same_from_defaults_and_from_odd_rows(both) -> None:
     assert (answer[1]["result"]["follow_code_enabled"], answer[1]["result"]["follow_code_speed"]) == (True, "fast")
 
 
-def test_rust_leaves_settings_python_has_not_imported_yet(python, rust_store) -> None:
-    (db.app_root() / "panel_settings.json").write_text(json.dumps({"appearance_skin_id": "glass"}), encoding="utf-8")
+def test_rusts_first_read_imports_an_older_duckys_settings_file(python, rust_store) -> None:
+    file = db.app_root() / "panel_settings.json"
+    file.write_text(json.dumps({"appearance_skin_id": "glass"}), encoding="utf-8")
     from frontend.settings import PanelSettings
 
-    assert rust_store.call("get_appearance") == (200, {"ok": False, "error": "settings are not imported yet"})
-    assert PanelSettings.load().appearance_skin_id == "glass"  # Python's first load imports the file
-    status, ours = rust_store.call("get_appearance")
+    status, ours = rust_store.call("get_appearance")  # it answered "settings are not imported yet" and never imported them
     assert status == 200 and ours["result"]["skin_id"] == "glass"
+    assert not file.exists()
+    assert PanelSettings.load().appearance_skin_id == "glass"  # Python reads the same row
 
 
 # --------------------------------------------------------------------------- appearance

@@ -96,8 +96,26 @@ pub async fn forget(store: &Store, slug: String, path: String) -> Result<()> {
         .await
 }
 
-/// The importer's entry: an ordered list of `(slug, path)` becomes descending
-/// last_opened stamps.
+/// The importer's entry: an older app's list of `(slug, path)`, newest first, goes below
+/// every project opened since. A project with a row keeps it, a removed one too.
+pub async fn add_older(store: &Store, projects: Vec<(String, String)>) -> Result<()> {
+    store
+        .writer
+        .write("projects::add_older", move |conn| {
+            let oldest: Option<f64> = conn.query_row("SELECT min(last_opened) FROM projects WHERE deleted=0 AND last_opened>0", [], |r| r.get(0))?;
+            let base = oldest.map_or_else(now, |at| at - 1.0);
+            for (index, (slug, path)) in projects.iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO projects(id, path, name, last_opened, created, deleted) VALUES (?1, ?2, '', ?3, ?3, 0) ON CONFLICT(id) DO NOTHING",
+                    params![slug, path, base - index as f64],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+}
+
+/// `replace_recent`: an ordered list of `(slug, path)` becomes descending last_opened stamps.
 pub async fn replace_recent(store: &Store, projects: Vec<(String, String)>) -> Result<()> {
     store
         .writer

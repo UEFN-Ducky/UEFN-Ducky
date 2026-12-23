@@ -38,7 +38,7 @@ async fn file(api: &Api, args: &Fields, path_required: bool) -> Result<File, Str
     if path.is_empty() && path_required {
         return Err("relative_path is required".into());
     }
-    // Old versions are files the Python backend moves into ducky.db once.
+    // An older Ducky kept the versions in files.
     imported(api, "ledger", "changesets").await?;
     imported(api, "ledger", "file_history").await?;
     let root = text(Some(load(api).await?.get("uefn_project_root"))).trim().to_string();

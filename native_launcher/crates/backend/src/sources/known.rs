@@ -8,9 +8,8 @@
 //!
 //! ponytail: no 30 s cache of the roots (Python's `_TTL_S`): a listing reads a few
 //! folders; cache it when a caller asks many times a second.
-//! ponytail: the projects store's one-time import of `recent_projects.json` is not
-//! checked here (`project_files::known` does it, private to `api`); the window's first
-//! read does it.
+//! An older Ducky's `recent_projects.json` is imported before anyone reads the store
+//! (`store::importers::at_open`).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};

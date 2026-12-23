@@ -1042,14 +1042,6 @@ impl Sbx {
         }
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         let backend_api = rt.block_on(async { Api::new(Arc::new(store::http::Repos::new(app.clone())), api::methods()) });
-        // The app imports the known projects when it starts; until then `worktree` refuses
-        // every repo ("projects are not imported yet").
-        if !shared {
-            rt.block_on(async {
-                let db = backend_api.repos.store().await.expect("the child's store");
-                backend::store::importers::ensure(db, &app, "projects").await.expect("import the known projects");
-            });
-        }
         // As the app does when its backend starts: connects the walls to the launchers. Without
         // it runs, programs and terminals start with no walls at all. Inside the runtime, so
         // its background part (saved budgets, the dashboard's reads) starts too.

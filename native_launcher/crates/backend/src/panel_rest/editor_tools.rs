@@ -223,8 +223,7 @@ fn info_for(known: &Known, root: &str) -> Value {
 
 /// The panel's project info and every known project's row, read off the runtime.
 async fn projects(api: &Api) -> Result<(Value, Vec<Value>), String> {
-    // ponytail: `project_files::known` is private to `api`; this is its read without the
-    // one-time import of `recent_projects.json`, which the window's first read does.
+    // ponytail: `project_files::known` is private to `api`; this is its read.
     use crate::store::projects as rows;
     let current = selected(&settings_of(api).await);
     let store = api.repos.store().await.map_err(|e| e.0)?;

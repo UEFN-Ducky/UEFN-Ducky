@@ -3,8 +3,9 @@
 //! its artifacts as files in `<app data>/tasks/<project slug>/<task id>/artifacts/`, so
 //! Python and Rust read each other's tasks.
 //!
-//! ponytail: the rows backend only (`use_db("plans")`, the shipped default); Python's
-//! one-time fold of an island's `.ducky/tasks` (`phase4.ensure_project`) stays there.
+//! ponytail: the rows backend only (`use_db("plans")`, the shipped default). An island's old
+//! `.ducky/tasks` become rows in the sweep at start or with its first plan call
+//! (`importers::phase4::ensure_project`).
 
 use std::collections::HashMap;
 use std::path::PathBuf;

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
-use super::{children, copy_tree, jsonl_rows, lift_content_dot_ducky, read_json, stem, to_legacy, with_ext};
+use super::{children, copy_tree, jsonl_rows, lift_content_dot_ducky, read_json, stem, to_legacy, with_ext, IMPORTING};
 use crate::agent::plans::tree::normalize_doc;
 use crate::api::project_paths::project_slug;
 use crate::store::memory::{self, Entry};
@@ -267,7 +267,8 @@ fn park_fold(dot: &Path, app_root: &Path, slug: &str) {
 }
 
 /// `phase4.ensure_project`: fold `<project>/.ducky/plans` and `.ducky/tasks` into rows, once
-/// per project. A stray `Content/.ducky` is lifted out first, every time.
+/// per project. A stray `Content/.ducky` is lifted out first, every time. The plans land under
+/// the project; `plans::merge_into_one_list` then puts them where plans are read.
 pub async fn ensure_project(store: &Store, app_root: &Path, project_root: &str) -> Result<Option<Value>> {
     let root = project_root.trim().to_string();
     if root.is_empty() {
@@ -277,6 +278,11 @@ pub async fn ensure_project(store: &Store, app_root: &Path, project_root: &str) 
     blocking(move || Ok(lift_content_dot_ducky(&at))).await?;
     let slug = project_slug(&root);
     let flag = format!("imported:project_dotducky:{slug}");
+    if kv::meta_get(store, flag.clone()).await?.is_some() {
+        return Ok(None);
+    }
+    // The sweep at start and a first plan call may both get here: the second finds it done.
+    let _turn = IMPORTING.lock().await;
     if kv::meta_get(store, flag.clone()).await?.is_some() {
         return Ok(None);
     }

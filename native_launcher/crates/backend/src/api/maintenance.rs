@@ -49,20 +49,31 @@ async fn on_disk<T: Send + 'static>(api: &Api, work: impl FnOnce(&Path) -> T + S
     tokio::task::spawn_blocking(move || work(&root)).await.map_err(|stopped| stopped.to_string())
 }
 
-/// Boot's one-time import of everything an older Ducky kept in files
+/// The one-time import of everything an older Ducky kept in files
 /// (`importers.boot.ensure_all_stores`): `{importer: report, or null when done before}`.
-/// Safe on every start: each importer runs once per database.
+/// Safe on every start: each importer runs once per database. The sweep runs it.
 pub async fn import_legacy_stores(api: &Api) -> std::result::Result<Fields, String> {
-    use crate::store::importers::{ensure_all_stores, phase2::Chat, Boot};
+    import_old_files(api, None).await
+}
+
+/// One store's old files, for a read that comes before the sweep got to them.
+pub(super) async fn import_legacy_store(api: &Api, name: &str) -> std::result::Result<(), String> {
+    import_old_files(api, Some(name)).await.map(drop)
+}
+
+async fn import_old_files(api: &Api, only: Option<&str>) -> std::result::Result<Fields, String> {
+    use crate::store::importers::{ensure_all_stores, ensure_one, phase2::Chat, Boot};
     let repos = &api.repos;
-    let store = repos.store().await.map_err(|e| e.0)?;
-    let settings = repos.settings().await.map_err(|e| e.0)?;
-    let chats = repos.chats().await.map_err(|e| e.0)?;
-    let who = repos.who().await.map_err(|e| e.0)?;
+    let store = repos.store().await.map_err(failed)?;
+    let settings = repos.settings().await.map_err(failed)?;
+    let chats = repos.chats().await.map_err(failed)?;
     let custom = super::chat_doc::custom_duckies(repos.data_dir()).await;
     let canonical = move |doc: &Value| super::chat_doc::normalise(doc, &custom);
-    let boot = Boot { store, root: repos.data_dir(), settings, chat: Chat { chats, who, canonical: &canonical } };
-    Ok(ensure_all_stores(&boot).await)
+    let chat = repos.who().await.map(|who| Chat { chats, who, canonical: &canonical });
+    let boot = Boot { store, root: repos.data_dir(), settings, chat };
+    let Some(name) = only else { return Ok(ensure_all_stores(&boot).await) };
+    let report = ensure_one(&boot, name).await.map_err(|e| format!("{name}: the files of an older Ducky could not be imported ({e})"))?;
+    Ok(Fields::from_iter([(name.to_string(), report.unwrap_or_default())]))
 }
 
 /// The tables whose rows belong to a project.
@@ -216,17 +227,107 @@ pub fn sweep_at_start(api: Arc<Api>) {
     });
 }
 
-/// `maintain_appdata`: the sweep, run now.
+/// `maintain_appdata`: the sweep, run now. The files of an older Ducky are imported first:
+/// what the import parks under `legacy/` is what the sweep retires later.
 pub async fn appdata_sweep(api: Arc<Api>, _args: Fields) -> std::result::Result<Value, String> {
     if files_backend("settings") {
         return Err("settings are kept in files here (DUCKY_STORE_BACKEND)".into());
     }
     let store = api.repos.store().await.map_err(failed)?;
+    let imported = import_legacy_stores(&api).await?.values().filter(|report| !report.is_null()).count();
     let chats = |conn: &Connection| conn.prepare("SELECT DISTINCT project_id FROM conversations WHERE project_id IS NOT NULL")?.query_map([], |row| row.get(0))?.collect();
     let with_chats: HashSet<String> = store.readers.read(chats).await.map_err(failed)?;
-    let (result, tunnel) = on_disk(&api, move |root| sweep::run(root, &with_chats)).await?;
+    let (result, tunnel) = on_disk(&api, move |root| sweep::run(root, &with_chats, imported)).await?;
     if tunnel {
         let _ = secrets::delete(store, TUNNEL_KEY.into()).await;
     }
     Ok(result)
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)] // the tests lay the files out
+mod tests {
+    use super::super::{chats, project_files};
+    use super::*;
+    use crate::agent::plans::store as plans;
+    use crate::store::http::Repos;
+    use std::path::PathBuf;
+
+    const CHAT: &str = "24b2ea2d-88d5-486a-887b-975fd878a92a";
+    /// The slug the old release gave its project.
+    const SLUG: &str = "LegacyIsland_8fe41f6c7d4aeac1";
+
+    /// An app on `<temp>/app`.
+    fn api_in(name: &str) -> (Arc<Api>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ducky-old-files-{name}-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(dir.join("app")).unwrap();
+        (Api::new(Arc::new(Repos::new(dir.join("app"))), Default::default()), dir)
+    }
+
+    /// The data folder and the island as the last release that kept them in files left them
+    /// (the samples of `backend/store/test_upgrade_boot.py`). Gives the island's path.
+    fn old_ducky(dir: &Path) -> String {
+        let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../ducky_app/backend/store/fixtures/legacy");
+        let (app, island) = (dir.join("app"), dir.join("Island"));
+        std::fs::create_dir_all(island.join("Content")).unwrap();
+        let put = |sample: &str, to: PathBuf| {
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::copy(samples.join(sample), to).unwrap();
+        };
+        let island_path = island.to_string_lossy().into_owned();
+        let mut settings: Value = serde_json::from_slice(&std::fs::read(samples.join("panel_settings.json")).unwrap()).unwrap();
+        settings["uefn_project_root"] = json!(island_path);
+        std::fs::write(app.join("panel_settings.json"), settings.to_string()).unwrap();
+        std::fs::write(app.join("recent_projects.json"), json!({"projects": [island_path]}).to_string()).unwrap();
+        std::fs::write(app.join("window_bounds.json"), r#"{"main": {"x": 1, "y": 2, "width": 800, "height": 600}}"#).unwrap();
+        let old_chats = app.join("chats/projects").join(SLUG);
+        put("folders.json", old_chats.join("folders.json"));
+        put("conversation.json", old_chats.join("conversations").join(CHAT).join("conversation.json"));
+        put("file_history_version.json", app.join("file_history").join(SLUG).join("Content/Hello.verse/1789087318718.json"));
+        put("plan_template.json", app.join("plan_templates/c5dc917f66b3.json"));
+        put("memory_MEMORY.md", app.join("memory/projects").join(SLUG).join("architecture/MEMORY.md"));
+        put("project_plan.json", island.join(".ducky/plans").join(format!("{CHAT}.json")));
+        island_path
+    }
+
+    /// `chats/` holds the attachments too. Its being there was read as 'chats are not imported
+    /// yet', so a PC that began on 1.2.534 or later lost its chat list with its first picture.
+    #[tokio::test]
+    async fn a_new_pc_with_one_saved_picture_still_lists_its_chats() {
+        let (api, dir) = api_in("new-pc");
+        let picture = dir.join("app/chats/projects/_no_project/conversations/c1/attachments/1_shot.png");
+        std::fs::create_dir_all(picture.parent().unwrap()).unwrap();
+        std::fs::write(&picture, "x").unwrap();
+        assert_eq!(chats::list_all_conversations(Arc::clone(&api), Fields::new()).await, Ok(json!([])));
+        assert!(chats::list_folders(Arc::clone(&api), Fields::new()).await.is_ok());
+        assert!(picture.is_file(), "the picture stays where it is");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The page asks for everything at once, before the sweep at start got anywhere.
+    #[tokio::test]
+    async fn an_older_duckys_files_open_at_the_first_read_and_the_sweep_takes_the_rest() {
+        let (api, dir) = api_in("upgrade");
+        let island = old_ducky(&dir);
+        let list = || chats::list_all_conversations(Arc::clone(&api), Fields::new());
+        let (settings, first, second, known, plan) = tokio::join!(load(&api), list(), list(), project_files::known(&api), plans::load_plan(&api, CHAT, &island));
+        assert_eq!(settings.unwrap().get("uefn_project_root"), &json!(island));
+        for listed in [first, second] {
+            let ids: Vec<Value> = listed.unwrap().as_array().unwrap().iter().map(|row| row["id"].clone()).collect();
+            assert_eq!(ids, [json!(CHAT)]);
+        }
+        assert_eq!(known.unwrap().1.opened, [island.clone()]);
+        // The island kept its plan in files; it is the chat's now, in the one list.
+        assert_eq!(plan.unwrap().map(|plan| plan["id"].clone()), Some(json!("58fdf90bdfa8")));
+
+        let sweep = || async { appdata_sweep(Arc::clone(&api), Fields::new()).await.unwrap()["db_imported"].as_u64().unwrap() };
+        assert!(sweep().await >= 5, "the stores nobody read yet");
+        assert!(plans::list_templates(&api).await.unwrap().iter().any(|row| row["template_id"] == "c5dc917f66b3"));
+        for gone in ["panel_settings.json", "recent_projects.json", "plan_templates", "memory", "file_history", "chats/projects/LegacyIsland_8fe41f6c7d4aeac1/folders.json"] {
+            assert!(!dir.join("app").join(gone).exists(), "{gone} is a row now");
+        }
+        assert!(dir.join("app/window_bounds.json").is_file(), "the launcher still reads it");
+        assert_eq!(sweep().await, 0, "once per database");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

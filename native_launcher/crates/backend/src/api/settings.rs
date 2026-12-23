@@ -136,8 +136,9 @@ pub(crate) fn failed(err: crate::store::Error) -> String {
     err.0
 }
 
-/// Refuse while the Python backend has not moved `store`'s old files (`legacy`, under
-/// the data folder) into ducky.db: it imports them once, on its first read.
+/// Before the first read of `store`: an older Ducky's files (`legacy`, under the data
+/// folder) are in ducky.db. They are imported now when the sweep at start hasn't yet; never
+/// refused over them, since `chats/` is there on every PC that saved one picture.
 pub(super) async fn imported(api: &Api, store: &str, legacy: &str) -> Result<(), String> {
     if files_backend(store) {
         return Err(format!("{store} are kept in files here (DUCKY_STORE_BACKEND)"));
@@ -146,7 +147,7 @@ pub(super) async fn imported(api: &Api, store: &str, legacy: &str) -> Result<(),
     if kv::meta_get(db, format!("imported:{store}")).await.map_err(failed)?.is_none() {
         let old = api.repos.data_dir().join(legacy);
         if tokio::task::spawn_blocking(move || old.exists()).await.unwrap_or(true) {
-            return Err(format!("{store} are not imported yet"));
+            return super::maintenance::import_legacy_store(api, store).await;
         }
     }
     Ok(())

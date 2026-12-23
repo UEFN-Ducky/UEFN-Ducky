@@ -73,7 +73,9 @@ impl Repos {
             })
             .await
             .unwrap_or_else(|_| Err(Error("opening the store panicked".into())))?;
-            Ok(Open { settings: Settings::new(store.clone()), chats: Chats::new(store.clone()), store })
+            let settings = Settings::new(store.clone());
+            super::importers::at_open(&store, &settings, &self.data_dir).await;
+            Ok(Open { settings, chats: Chats::new(store.clone()), store })
         };
         self.open.get_or_try_init(opening).await
     }

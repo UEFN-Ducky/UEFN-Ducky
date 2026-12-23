@@ -128,8 +128,11 @@ owners (queried by id, never by field).
 ### Upgrade path (files → rows)
 
 The first boot after installing over a files-based release runs **every**
-importer (`backend/store/importers/boot.py`, called from AppData maintenance),
-not just the lazy per-store ones: settings, keys, recent projects, window and
+importer (`native_launcher/crates/backend/src/store/importers.rs`; in the Python
+app `backend/store/importers/boot.py`). Opening the database imports the small
+stores before anything reads them, a first read of the chats, the file history or
+a project's plans imports its own, and the sweep at start runs the rest. A read is
+never refused over old files, and rows saved since win over a file: settings, keys, recent projects, window and
 dock state, models cache, plugin data, chats, ledger, file history, plan
 templates, memory, usage, every log file, `mcp.json`, captures, and the
 `.ducky/` folders of recent projects. Imported files are parked under

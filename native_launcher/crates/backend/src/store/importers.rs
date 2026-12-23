@@ -1,13 +1,19 @@
-//! Legacy file → rows importers run once at boot (`backend/store/importers/boot.py`):
-//! phase 1 (settings, secrets, recent projects, workspace state, cache docs, plugin kv),
-//! phase 2 (chats), phase 3 (ledger and file history), phase 4 (plan templates, memory,
-//! usage, logs) and phase 6 here (mcp.json → `mcp_servers`, crash and plugin-load logs →
-//! `events`, tool_captures/ → `captures`, the old cache trees parked under `legacy/`),
-//! then each recent project's `.ducky/` fold.
+//! Legacy file → rows importers (`backend/store/importers/boot.py`): phase 1 (settings,
+//! secrets, recent projects, workspace state, cache docs, plugin kv), phase 2 (chats),
+//! phase 3 (ledger and file history), phase 4 (plan templates, memory, usage, logs) and
+//! phase 6 here (mcp.json → `mcp_servers`, crash and plugin-load logs → `events`,
+//! tool_captures/ → `captures`, the old cache trees parked under `legacy/`), then each
+//! recent project's `.ducky/` fold.
+//!
+//! Who runs them: opening the database runs [`at_open`], so nothing reads settings, keys or
+//! projects that are still in files; a first read of the chats, the file history or a plan
+//! runs its own ([`ensure_one`], `phase4::ensure_project`); the sweep at start runs them all
+//! ([`ensure_all_stores`]). Until 1.2.552 nothing did, and a first read was refused instead:
+//! a new PC lost its chat list with its first picture (`chats/` holds the attachments too).
 //!
 //! Each importer runs once per database (`meta.imported:<name>`, written only after it
-//! succeeded), so boot and a later run are both safe. One that fails is reported and the
-//! rest still run.
+//! succeeded) and one at a time, so any of them may ask. One that fails is reported and the
+//! rest still run. What was saved since stays: a file only fills what the rows don't have.
 #![allow(clippy::disallowed_methods)] // every file call below runs inside `blocking`
 
 pub mod phase1;
@@ -23,7 +29,7 @@ use serde_json::{json, Map, Value};
 
 use super::pyjson::{dumps, py_eq, truthy};
 use super::settings::Settings;
-use super::{blocking, events, kv, misc, projects, Error, Result, Store};
+use super::{blocking, events, kv, misc, plans, projects, Error, Result, Store};
 
 pub const LEGACY_DIR: &str = "legacy";
 
@@ -40,7 +46,37 @@ pub struct Boot<'a> {
     pub store: &'a Store,
     pub root: &'a Path,
     pub settings: &'a Settings,
-    pub chat: phase2::Chat<'a>,
+    /// Err: why the account's chats can't be written now (its data key isn't here yet); the
+    /// other stores don't wait for it.
+    pub chat: Result<phase2::Chat<'a>>,
+}
+
+/// The small stores that are read the moment the database is open.
+const AT_OPEN: [&str; 6] = ["settings", "secrets", "projects", "workspace_state", "cache_docs", "plugin_kv"];
+
+/// Import [`AT_OPEN`] before the store is handed to anyone. One that fails says so in the
+/// log and is tried again at the next open.
+pub async fn at_open(store: &Store, settings: &Settings, root: &Path) {
+    for name in AT_OPEN {
+        let done = match name {
+            "settings" => once(store, name, phase1::import_settings(settings, root)).await,
+            _ => ensure(store, root, name).await,
+        };
+        if let Err(e) = done {
+            eprintln!("store import {name} failed: {e}");
+        }
+    }
+}
+
+/// One store's import by name, once: [`ensure_all_stores`] runs them all, a first read its own.
+pub async fn ensure_one(boot: &Boot<'_>, name: &str) -> Result<Option<Value>> {
+    let (store, root) = (boot.store, boot.root);
+    match (name, &boot.chat) {
+        ("settings", _) => once(store, name, phase1::import_settings(boot.settings, root)).await,
+        ("chats", Ok(chat)) => once(store, name, phase2::import_chats(chat, root)).await,
+        ("chats", Err(locked)) => Err(Error(locked.0.clone())),
+        _ => ensure(store, root, name).await,
+    }
 }
 
 /// Folders the old stores lived in; the empty parents importers leave behind go.
@@ -57,12 +93,7 @@ pub async fn ensure_all_stores(boot: &Boot<'_>) -> Map<String, Value> {
     let (store, root) = (boot.store, boot.root);
     let mut out = Map::new();
     for name in BEFORE_PHASE6.into_iter().chain(PHASE6) {
-        let done = match name {
-            "settings" => once(store, name, phase1::import_settings(boot.settings, root)).await,
-            "chats" => once(store, name, phase2::import_chats(&boot.chat, root)).await,
-            _ => ensure(store, root, name).await,
-        };
-        let report = match done {
+        let report = match ensure_one(boot, name).await {
             Ok(report) => report.unwrap_or(Value::Null),
             Err(e) => {
                 eprintln!("store import {name} failed: {e}");
@@ -91,6 +122,10 @@ pub async fn ensure_all_stores(boot: &Boot<'_>) -> Map<String, Value> {
             }
         }
     }
+    // The fold keeps a plan under its project; plans are read from the one list.
+    if let Err(e) = plans::merge_into_one_list(store).await {
+        eprintln!("moving old plans into the one list failed: {e}");
+    }
     let root = root.to_path_buf();
     let _ = blocking(move || {
         prune_empty_legacy_parents(&root);
@@ -100,11 +135,18 @@ pub async fn ensure_all_stores(boot: &Boot<'_>) -> Map<String, Value> {
     out
 }
 
+/// One import at a time: the sweep at start and a first read may want the same files.
+static IMPORTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// `phase1.once`: `work`'s report, or None when this database had it done before. The
 /// flag is written only after `work` succeeded.
-/// ponytail: no in-process lock; boot is the one caller. Add one if a lazy caller appears.
 async fn once(store: &Store, name: &str, work: impl Future<Output = Result<Value>>) -> Result<Option<Value>> {
     let flag = format!("imported:{name}");
+    if kv::meta_get(store, flag.clone()).await?.is_some() {
+        return Ok(None);
+    }
+    let _turn = IMPORTING.lock().await;
+    // Done by the one this call waited for.
     if kv::meta_get(store, flag.clone()).await?.is_some() {
         return Ok(None);
     }
@@ -114,7 +156,7 @@ async fn once(store: &Store, name: &str, work: impl Future<Output = Result<Value
 }
 
 /// One importer that needs only the database (every one but `settings` and `chats`, which
-/// need [`Boot`]), once.
+/// [`ensure_one`] does), once.
 pub async fn ensure(store: &Store, root: &Path, name: &str) -> Result<Option<Value>> {
     once(store, name, async move {
         match name {

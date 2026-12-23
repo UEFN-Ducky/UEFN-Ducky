@@ -15,8 +15,8 @@ use super::rules::Actor;
 use super::team;
 use super::tree::{self, cut, flatten, id, nodes_of, normalize_doc, s, safe_id, status, Doc};
 use crate::api::Api;
-use crate::store::kv;
 use crate::store::plans::{self as repo, ONE_LIST_PROJECT, TEMPLATE_PROJECT};
+use crate::store::{importers, kv};
 use crate::store::pyjson::truthy;
 
 pub type Res<T> = Result<T, String>;
@@ -52,15 +52,16 @@ fn files_backend() -> bool {
     if one.is_empty() { env("DUCKY_STORE_BACKEND") == "files" } else { one == "files" }
 }
 
-/// Old plan files Python folds in on its first read (`phase4.ensure_project`).
+/// Old plan files the first read folds in (`importers::phase4::ensure_project`).
 #[allow(clippy::disallowed_methods)]
 fn legacy_plans(dot: &Path) -> bool {
     let json = |entry: std::fs::DirEntry| entry.path().is_file() && entry.path().extension().is_some_and(|ext| ext == "json");
     dot.join("tasks").is_dir() || std::fs::read_dir(dot.join("plans")).is_ok_and(|mut it| it.any(|e| e.is_ok_and(json)))
 }
 
-/// Refuse while Python has not folded `root`'s `.ducky/plans` into ducky.db.
-/// ponytail: Python folds them in itself; here the files wait for it (no second migrator).
+/// Before a read of the plans: `root`'s old `.ducky/plans` and `.ducky/tasks` are in
+/// ducky.db, and its plans in the one list. The sweep at start does the recent projects; a
+/// project added since is folded in here.
 async fn ready(api: &Api, root: &str) -> Res<()> {
     if files_backend() {
         return Err("plans are kept in files here (DUCKY_STORE_BACKEND)".into());
@@ -70,12 +71,14 @@ async fn ready(api: &Api, root: &str) -> Res<()> {
         return Ok(());
     }
     let flag = format!("imported:project_dotducky:{}", crate::api::project_paths::project_slug(root));
-    if kv::meta_get(db(api).await?, flag).await.map_err(failed)?.is_some() {
+    let store = db(api).await?;
+    if kv::meta_get(store, flag).await.map_err(failed)?.is_some() {
         return Ok(());
     }
     let dot = Path::new(root).join(".ducky");
     if tokio::task::spawn_blocking(move || legacy_plans(&dot)).await.unwrap_or(true) {
-        return Err("this project's plans are not imported yet".into());
+        importers::phase4::ensure_project(store, api.repos.data_dir(), root).await.map_err(failed)?;
+        repo::merge_into_one_list(store).await.map_err(failed)?;
     }
     Ok(())
 }
@@ -88,10 +91,11 @@ async fn templates_ready(api: &Api) -> Res<()> {
     if files_backend() {
         return Err("plans are kept in files here (DUCKY_STORE_BACKEND)".into());
     }
-    if kv::meta_get(db(api).await?, "imported:plan_templates".into()).await.map_err(failed)?.is_none() {
+    let store = db(api).await?;
+    if kv::meta_get(store, "imported:plan_templates".into()).await.map_err(failed)?.is_none() {
         let old = templates_dir(api);
         if tokio::task::spawn_blocking(move || old.exists()).await.unwrap_or(true) {
-            return Err("plan templates are not imported yet".into());
+            importers::ensure(store, api.repos.data_dir(), "plan_templates").await.map_err(failed)?;
         }
     }
     Ok(())
