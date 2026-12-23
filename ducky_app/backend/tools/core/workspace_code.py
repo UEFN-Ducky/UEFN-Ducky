@@ -40,7 +40,7 @@ _BINARY_SUFFIXES = (
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".ico", ".pdf", ".fbx", ".glb",
     ".wav", ".mp3", ".mp4", ".ogg", ".ttf", ".otf", ".woff", ".woff2", ".pyc", ".sqlite", ".db",
 )
-_MAX_FILE_BYTES = 2 * 1024 * 1024
+_MAX_FILE_BYTES, _NAMED_FILE_BYTES = 2 * 1024 * 1024, 64 * 1024 * 1024  # in a folder's search; a file named by itself
 #: One search or find call, git and folder walk together, returns what it has by then.
 _SEARCH_SECONDS = 20.0
 _LINE_CHARS = 300
@@ -101,8 +101,10 @@ def _rel(full: str, root: str) -> str:
 
 
 def _match_base(start: str, root: str) -> str:
-    """What a folder glob (``src/**/*.py``) is relative to: the open project, or the
-    folder searched when it is in another project."""
+    """What a folder glob (``src/**/*.py``) is relative to: the open project, or the folder searched when it is in
+    another project. A path that isn't there is an error: "no matches" would read as an answer."""
+    if not os.path.exists(start):
+        raise ValueError(f"No such file or folder: {_rel(start, root)}")
     if _rel(start, root) != start.replace("\\", "/"):
         return root
     return start if os.path.isdir(start) else os.path.dirname(start)
@@ -329,13 +331,13 @@ def _git_scope(start: str, policy: Any) -> Optional[tuple[str, str]]:
     return top, srel
 
 
-def _read_text(full: str, checked: bool = False) -> Optional[str]:
-    """A text file's contents (None for binary or over 2 MB). ``checked``: the caller already
+def _read_text(full: str, checked: bool = False, limit: int = _MAX_FILE_BYTES) -> Optional[str]:
+    """A text file's contents (None for binary or over ``limit``). ``checked``: the caller already
     ran the AI-ignore check on this path."""
     if not checked:
         require_ai_access(full)
     try:
-        if os.path.getsize(full) > _MAX_FILE_BYTES:
+        if os.path.getsize(full) > limit:
             return None
         with open(full, "rb") as fh:
             raw = fh.read()
@@ -801,7 +803,7 @@ def _git_search(
     deadline: float,
 ) -> Optional[_Found]:
     """``git grep`` over tracked and untracked, not-ignored files, killed at ``deadline``.
-    None when git can't run it (the caller walks instead)."""
+    None when git can't run it (the caller walks instead). (*ANYCRLF): $ matches before a Windows line end too."""
     top, srel = scope
     flags = ["-I", "--untracked", "--no-color", "-n"]
     if not case_sensitive:
@@ -811,8 +813,8 @@ def _git_search(
     else:
         flags += ["-c", "--null"]
     specs = _git_pathspecs(top, srel, start, base, globs)
-    for syntax in (["-P"], ["-E"]) if regex else (["-F"],):
-        argv = ["git", *_GIT_SAFE, "--no-pager", "grep", *flags, *syntax, "-e", pattern, "--", *specs]
+    for syntax, pat in (("-P", "(*ANYCRLF)" + pattern), ("-E", pattern)) if regex else (("-F", pattern),):
+        argv = ["git", *_GIT_SAFE, "--no-pager", "grep", *flags, syntax, "-e", pat, "--", *specs]
         try:
             proc = subprocess.Popen(argv, cwd=top, env=_git_env(), stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_NO_WINDOW)
@@ -837,8 +839,7 @@ def _git_search(
             return found
         if fired:
             found.timed_out = True
-            found.note = (f"INCOMPLETE: time limit {int(_SEARCH_SECONDS)} s, git grep was stopped "
-                          "— narrow path or pattern.")
+            found.note = f"INCOMPLETE: time limit {int(_SEARCH_SECONDS)} s, git grep was stopped — narrow path or pattern."
             return found
         if proc.returncode in (0, 1):  # 1: nothing matched
             return found
@@ -846,7 +847,7 @@ def _git_search(
             found.note = f"INCOMPLETE: git grep failed part way (exit {proc.returncode}) — narrow path or glob."
             return found
         # -P needs git built with PCRE; anything else wrong with git: walk instead.
-        if not (regex and syntax == ["-P"] and re.search(r"perl|pcre", err, re.I)):
+        if not (syntax == "-P" and re.search(r"perl|pcre", err, re.I)):
             return None
     return None
 
@@ -939,38 +940,39 @@ def _walk_search(
     start: str, base: str, root: str, globs: list[str], rx: re.Pattern[str], context: int,
     mode: str, limit: int, policy: Any, deadline: float,
 ) -> _Found:
-    found = _Found()
+    found, named = _Found(), os.path.isfile(start)
     found.files_searched = 0
     try:
         _walk_search_files(found, _walk_files(start, base, globs, policy, deadline), root, rx, context, mode, limit,
-                           policy, deadline)
+                           policy, deadline, _NAMED_FILE_BYTES if named else _MAX_FILE_BYTES)
     except _TimeUp:
         found.timed_out = True
-        found.note = (f"INCOMPLETE: time limit {int(_SEARCH_SECONDS)} s, searched {found.files_searched} files "
-                      "— narrow path or pattern.")
+        found.note = f"INCOMPLETE: time limit {int(_SEARCH_SECONDS)} s, searched {found.files_searched} files — narrow path or pattern."
+    if named and not found.files_searched and not found.note:
+        found.note = f"INCOMPLETE: {_rel(start, root)} was not searched: it is not text, or over 64 MB."
     return found
 
 
 def _walk_search_files(
     found: _Found, walker: Any, root: str, rx: re.Pattern[str], context: int, mode: str, limit: int,
-    policy: Any, deadline: float,
+    policy: Any, deadline: float, max_bytes: int,
 ) -> None:
     for full in walker:
         if time.monotonic() > deadline:
             raise _TimeUp
         if not ai_access_allowed(full, policy=policy):
             continue
-        text = _read_text(full, checked=True)
+        text = _read_text(full, checked=True, limit=max_bytes)
         if text is None:
             continue
         found.files_searched += 1
-        if not rx.search(text):
+        lines = text.splitlines()
+        if not any(map(rx.search, lines)):  # by line, as git grep: in the whole file ^ is only its first character
             continue
         rel = _rel(full, root)
         if mode == "files" and len(found.counts) >= limit:
             found.note = f"INCOMPLETE: stopped at {limit} files — narrow path or glob, or raise max_results."
             break
-        lines = text.splitlines()
         for i, line in enumerate(lines):
             if not rx.search(line):
                 continue
@@ -1094,8 +1096,7 @@ def workspace_search(
     policy = current_policy()
     policy.require(start)
     deadline = time.monotonic() + _SEARCH_SECONDS
-    scope = _git_scope(start, policy)
-    found = None
+    scope, found = _git_scope(start, policy), None
     if scope:
         found = _git_search(scope, start, base, root, globs, pattern, regex, case_sensitive, context, mode, limit,
                             policy, deadline)

@@ -230,6 +230,7 @@ SEARCHES = [
     {"pattern": "second"},
     {"pattern": "second", "case_sensitive": True},
     {"pattern": "sec.nd", "regex": True, "context": 1},
+    {"pattern": "^second$", "regex": True},
     {"pattern": "second", "glob": "*.py", "output_mode": "files"},
     {"pattern": "second", "glob": "src/**/*.py", "output_mode": "count"},
     {"pattern": "line 20", "path": "src/b.txt", "max_results": 3},
@@ -238,6 +239,8 @@ SEARCHES = [
     {"pattern": " "},
     {"pattern": "x", "output_mode": "lines"},
     {"pattern": "SECRET", "path": ".env"},
+    {"pattern": "second", "path": "src/gone.py"},
+    {"pattern": "second", "path": "src/img.png", "format": "json"},
 ]
 FINDS = [
     {},
@@ -246,6 +249,7 @@ FINDS = [
     {"pattern": "deep"},
     {"pattern": "*", "max_results": 2},
     {"pattern": "*.py", "path": "src/deep"},
+    {"pattern": "*.py", "path": "src/gone"},
 ]
 TREES = [{}, {"depth": 1}, {"path": "src", "depth": 2, "pretty": True}, {"max_entries": 10}, {"path": "notes.md"}]
 
@@ -532,7 +536,10 @@ def test_allow_everything_overrides_ask_before_changes(project, rust_store) -> N
 
 
 def _answer_card(rust: Any, chat: str, choice: str, note: str = "") -> dict[str, Any]:
-    """Wait for the approval card in ``chat`` and answer it as the person; the card."""
+    """Wait for the approval card in ``chat`` and answer it as the person; the card as the windows
+    show it (Rust keeps an open question in ``meta``)."""
+    from backend.store import db
+
     question = None
     for _ in range(200):
         question = rust.request("/__rs/ui_rpc/pending_question", {"conv_id": chat})[1].get("result")
@@ -540,10 +547,12 @@ def _answer_card(rust: Any, chat: str, choice: str, note: str = "") -> dict[str,
             break
         time.sleep(0.05)
     assert question, f"no card in chat {chat}"
+    (kept,) = db.connect().execute("SELECT value FROM meta WHERE key = 'ui_rpc:questions'").fetchone()
+    card = json.loads(kept)[question["request_id"]]
     answer = {"ok": True, "answers": {"agent_permission": {"selected": [choice], "text": note}}}
     status, said = rust.request("/__rs/ui_rpc/respond", {"request_id": question["request_id"], "payload": answer})
     assert status == 200 and said == {"ok": True, "result": True}
-    return question
+    return card
 
 
 def test_a_file_outside_the_projects_asks_the_person_instead_of_refusing(project, rust_store, tmp_path_factory) -> None:

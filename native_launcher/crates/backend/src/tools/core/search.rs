@@ -30,7 +30,10 @@ const BINARY_SUFFIXES: [&str; 31] = [
     ".uasset", ".umap", ".dll", ".exe", ".pdb", ".so", ".dylib", ".bin", ".zip", ".7z", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".ico",
     ".pdf", ".fbx", ".glb", ".wav", ".mp3", ".mp4", ".ogg", ".ttf", ".otf", ".woff", ".woff2", ".pyc", ".sqlite", ".db",
 ];
+/// A folder's search skips a file over this.
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// A file named by itself is searched up to this: the read of a big file sends the agent here.
+pub const NAMED_FILE_BYTES: u64 = 64 * 1024 * 1024;
 pub const SEARCH_SECONDS: u64 = 20;
 const LINE_CHARS: usize = 300;
 
@@ -574,10 +577,12 @@ fn git_search(ask: &Ask, top: &Path, srel: &str, pattern: &str, regex: bool, cas
     let scope = normcase(&normpath(ask.start).to_string_lossy());
     let sep = std::path::MAIN_SEPARATOR;
     let syntaxes: &[&str] = if regex { &["-P", "-E"] } else { &["-F"] };
+    // A Windows file's lines end in "\r\n": `$` has to match before the "\r" too.
+    let perl = format!("(*ANYCRLF){pattern}");
     for syntax in syntaxes {
         let mut args: Vec<&str> = vec!["grep"];
         args.extend(flags.iter().map(String::as_str));
-        args.extend([*syntax, "-e", pattern, "--"]);
+        args.extend([*syntax, "-e", if *syntax == "-P" { &perl } else { pattern }, "--"]);
         args.extend(specs.iter().map(String::as_str));
         let mut found = Found::default();
         let mut allowed: HashMap<String, Option<String>> = HashMap::new();
@@ -656,9 +661,9 @@ fn git_search(ask: &Ask, top: &Path, srel: &str, pattern: &str, regex: bool, cas
     None
 }
 
-/// `_read_text` for a file the caller already checked: None for binary or over 2 MB.
-fn read_text(full: &Path) -> Option<String> {
-    if std::fs::metadata(full).ok()?.len() > MAX_FILE_BYTES {
+/// `_read_text` for a file the caller already checked: None for binary or over `limit` bytes.
+fn read_text(full: &Path, limit: u64) -> Option<String> {
+    if std::fs::metadata(full).ok()?.len() > limit {
         return None;
     }
     let raw = std::fs::read(full).ok()?;
@@ -671,6 +676,8 @@ fn read_text(full: &Path) -> Option<String> {
 /// `_walk_search`.
 fn walk_search(ask: &Ask, rx: &Regex, context: i64) -> Result<Found, String> {
     let mut found = Found { files_searched: Some(0), ..Found::default() };
+    let named = ask.start.is_file();
+    let limit = if named { NAMED_FILE_BYTES } else { MAX_FILE_BYTES };
     let walked = walk_files(ask.start, ask.base, ask.globs, ask.policy, ask.deadline, |full| {
         if Instant::now() > ask.deadline {
             found.timed_out = true;
@@ -679,9 +686,11 @@ fn walk_search(ask: &Ask, rx: &Regex, context: i64) -> Result<Found, String> {
         if ask.policy.denied(&full) {
             return true;
         }
-        let Some(text) = read_text(&full) else { return true };
+        let Some(text) = read_text(&full, limit) else { return true };
         found.files_searched = found.files_searched.map(|n| n + 1);
-        if !rx.is_match(&text) {
+        // Line by line, as git grep does: in the whole file `^` is only its first character.
+        let lines = crate::files::diff::splitlines(&text);
+        if !lines.iter().any(|line| rx.is_match(line)) {
             return true;
         }
         let shown = rel(&full, ask.root);
@@ -689,7 +698,6 @@ fn walk_search(ask: &Ask, rx: &Regex, context: i64) -> Result<Found, String> {
             found.note = format!("INCOMPLETE: stopped at {} files — narrow path or glob, or raise max_results.", ask.limit);
             return false;
         }
-        let lines = crate::files::diff::splitlines(&text);
         for (i, line) in lines.iter().enumerate() {
             if !rx.is_match(line) {
                 continue;
@@ -712,6 +720,9 @@ fn walk_search(ask: &Ask, rx: &Regex, context: i64) -> Result<Found, String> {
     if matches!(walked, Err(TimeUp)) || found.timed_out {
         found.timed_out = true;
         found.note = format!("INCOMPLETE: time limit {SEARCH_SECONDS} s, searched {} files — narrow path or pattern.", found.files_searched.unwrap_or(0));
+    }
+    if named && found.files_searched == Some(0) && found.note.is_empty() {
+        found.note = format!("INCOMPLETE: {} was not searched: it is not text, or over 64 MB.", rel(ask.start, ask.root));
     }
     Ok(found)
 }
@@ -799,12 +810,16 @@ fn search_output(found: &Found, mode: &str, context: i64, json_out: bool, pretty
     lines.join("\n")
 }
 
-/// `_match_base`: what a folder glob is relative to.
-fn match_base(start: &Path, root: &Path) -> PathBuf {
-    if !root.as_os_str().is_empty() && !is_abs(&relto(start, root)) {
-        return root.to_path_buf();
+/// `_match_base`: what a folder glob is relative to. A path that isn't there is an error:
+/// "no matches" would read as an answer.
+fn match_base(start: &Path, root: &Path) -> Result<PathBuf, String> {
+    if !start.exists() {
+        return Err(format!("No such file or folder: {}", rel(start, root)));
     }
-    if start.is_dir() { start.to_path_buf() } else { start.parent().unwrap_or(start).to_path_buf() }
+    if !root.as_os_str().is_empty() && !is_abs(&relto(start, root)) {
+        return Ok(root.to_path_buf());
+    }
+    Ok(if start.is_dir() { start.to_path_buf() } else { start.parent().unwrap_or(start).to_path_buf() })
 }
 
 fn clamp(value: i64, default: i64, low: i64, high: i64) -> i64 {
@@ -831,7 +846,7 @@ fn search(access: &Access, args: &Value) -> Result<String, String> {
     let root = access.resolve(".")?;
     let path = arg_str(args, "path");
     let start = access.resolve(if path.is_empty() { "." } else { &path })?;
-    let base = match_base(&start, &root);
+    let base = match_base(&start, &root)?;
     let globs = globs(&arg_str(args, "glob"));
     let context = arg_int(args, "context")?.clamp(0, 10);
     let limit = clamp(arg_int(args, "max_results")?, 100, 1, 1000);
@@ -876,7 +891,7 @@ fn find(access: &Access, args: &Value) -> Result<String, String> {
     let root = access.resolve(".")?;
     let path = arg_str(args, "path");
     let start = access.resolve(if path.is_empty() { "." } else { &path })?;
-    let base = match_base(&start, &root);
+    let base = match_base(&start, &root)?;
     let limit = clamp(arg_int(args, "max_results")?, 200, 1, 2000);
     let pat = { let p = arg_str(args, "pattern"); if p.is_empty() { "*".to_string() } else { p } };
     let policy = &access.writer.ignore;
@@ -1043,6 +1058,51 @@ mod tests {
         }
     }
 
+    fn ask<'a>(start: &'a Path, top: &'a Path, policy: &'a IgnorePolicy) -> Ask<'a> {
+        Ask { start, base: top, root: top, globs: &[], mode: "content", limit: 10, policy, deadline: Instant::now() + Duration::from_secs(SEARCH_SECONDS) }
+    }
+
+    #[test]
+    fn a_file_named_by_itself_is_searched_whatever_a_folder_skips() {
+        let top = std::env::temp_dir().join(format!("ducky-search-named-{}", std::process::id()));
+        std::fs::create_dir_all(&top).unwrap();
+        let (log, asset, policy) = (top.join("big.log"), top.join("a.uasset"), IgnorePolicy::default());
+        std::fs::write(&log, format!("{}needle\n", "filler line\n".repeat(200_000))).unwrap();
+        std::fs::write(&asset, b"needle\0").unwrap();
+        assert!(std::fs::metadata(&log).unwrap().len() > MAX_FILE_BYTES);
+        let look = |start: &Path| walk_search(&ask(start, &top, &policy), &Regex::new("^needle").unwrap(), 0).unwrap();
+        let found = look(&log);
+        assert_eq!((found.rows[0].1.keys().copied().collect::<Vec<_>>(), found.note.as_str()), (vec![200_001], ""));
+        assert_eq!(look(&asset).note, "INCOMPLETE: a.uasset was not searched: it is not text, or over 64 MB.");
+        assert_eq!((look(&top).total(), look(&top).files_searched), (0, Some(0)), "a folder's search skips both");
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
+    /// The lines a pattern finds in a file with Windows line ends, by the folder walk and by git
+    /// (None without git on this PC).
+    fn lines_found(name: &str, pattern: &str) -> (Vec<i64>, Option<Vec<i64>>) {
+        let top = std::env::temp_dir().join(format!("ducky-search-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&top).unwrap();
+        std::fs::write(top.join("a.verse"), "using { /Verse.org }\r\nmy_device := class:\r\n    Health:int = 3\r\n").unwrap();
+        let policy = IgnorePolicy::default();
+        let ask = ask(&top, &top, &policy);
+        let lines = |found: Found| -> Vec<i64> { found.rows.iter().flat_map(|(_, rows)| rows.keys().copied()).collect() };
+        let walked = lines(walk_search(&ask, &Regex::new(pattern).unwrap(), 0).unwrap());
+        let has_git = Command::new("git").args(["init", "-q"]).current_dir(&top).status().is_ok();
+        let git = has_git.then(|| lines(git_search(&ask, &top, "", pattern, true, true, 0).expect("git grep runs")));
+        let _ = std::fs::remove_dir_all(&top);
+        (walked, git)
+    }
+
+    #[test]
+    fn line_starts_and_ends_match_on_every_line() {
+        for (name, pattern, lines) in [("start", "^my_device", vec![2]), ("end", "class:$", vec![2]), ("both", r"^\s+Health:int = \d$", vec![3]), ("none", "^device", vec![])] {
+            let (walked, git) = lines_found(name, pattern);
+            assert_eq!(walked, lines, "the folder walk, {pattern}");
+            assert_eq!(git.unwrap_or_else(|| lines.clone()), lines, "git grep, {pattern}");
+        }
+    }
+
     #[test]
     fn folder_globs_read_as_git_reads_them() {
         assert!(path_matches("src/a.py", "src/**/*.py"));
@@ -1086,6 +1146,13 @@ mod tests {
         assert_eq!(search_output(&found, "content", 1, false, false, ""), "complete: 2 matches in 1 file\na.py-1- before\na.py:2: match\n--\na.py:5: far");
         assert_eq!(search_output(&found, "files", 0, false, false, ""), "complete: 2 matches in 1 file\na.py  2");
         assert_eq!(plural(1, "match"), "1 match");
+    }
+
+    #[test]
+    fn a_path_that_is_not_there_is_an_error() {
+        let root = std::env::temp_dir();
+        assert_eq!(match_base(&root.join("no-such-folder").join("a.py"), &root), Err("No such file or folder: no-such-folder/a.py".into()));
+        assert_eq!(match_base(&root, &root), Ok(root.clone()));
     }
 
     #[test]

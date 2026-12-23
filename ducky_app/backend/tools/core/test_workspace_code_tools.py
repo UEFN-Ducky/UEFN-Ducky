@@ -172,6 +172,35 @@ def test_search_modes_glob_regex_and_context(project) -> None:
         wc.workspace_search("(", regex=True)
 
 
+def _finds_lines_by_their_start_and_end(root: Path) -> None:
+    (root / "src" / "door.verse").write_bytes(b"using { /Verse.org }\r\ndoor := class:\r\n    Open:logic = true\r\n")
+    for pattern, line in (("^door", 2), ("class:$", 2), (r"^\s+Open.*true$", 3)):
+        out = _call(wc.workspace_search, pattern, regex=True, glob="*.verse", format="json")
+        assert [m["line"] for m in out["matches"]] == [line], pattern
+
+
+def test_search_line_anchors_match_every_line(project) -> None:
+    # "^door" was first tried on the whole file, where ^ is only its first character: "complete: no matches".
+    _finds_lines_by_their_start_and_end(project[0])
+
+
+def test_a_path_that_is_not_there_is_an_error(project) -> None:
+    for look in (lambda: wc.workspace_search("Store", path="src/gone.py"), lambda: wc.workspace_find("*.py", path="src/gone.py")):
+        with pytest.raises(ValueError, match="No such file or folder: src/gone.py"):
+            look()
+
+
+def test_a_file_named_by_itself_is_searched_whatever_a_folder_skips(project) -> None:
+    # The read of a big file says "find the lines with workspace_search", which skipped it in silence.
+    root, _ = project
+    (root / "big.log").write_text("filler line\n" * 200_000 + "needle\n", encoding="utf-8")
+    out = _call(wc.workspace_search, "^needle", path="big.log", regex=True, format="json")
+    assert out["complete"] and [m["line"] for m in out["matches"]] == [200_001]
+    assert _call(wc.workspace_search, "needle", format="json")["matches"] == []
+    note = _call(wc.workspace_search, "Store", path="logo.png", format="json")
+    assert note["complete"] is False and note["note"].startswith("INCOMPLETE: logo.png was not searched: it is not text")
+
+
 def test_find_matches_names_paths_and_globs(project) -> None:
     assert _call(wc.workspace_find, "*.ts")["files"] == ["src/pkg/util.ts"]
     assert _call(wc.workspace_find, "src/**/*.py")["files"] == ["src/app.py"]
@@ -610,6 +639,10 @@ def test_git_search_text_lists_hits_and_context(git_project) -> None:
     ]
     assert wc.workspace_search("nothing like this").startswith("complete: no matches")
     assert wc.workspace_search("needle", output_mode="files").splitlines()[1:] == ["src/app.py  2", "src/pkg/new.ts  1"]
+
+
+def test_git_search_line_anchors_match_windows_lines(git_project) -> None:
+    _finds_lines_by_their_start_and_end(git_project[0])
 
 
 def test_git_search_stops_loudly_at_the_limit(git_project) -> None:

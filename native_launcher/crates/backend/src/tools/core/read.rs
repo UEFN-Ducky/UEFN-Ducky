@@ -37,8 +37,9 @@ fn too_big(full: &Path) -> Option<u64> {
 fn big_part(full: &Path, size: u64, start: i64, end: i64, numbers: bool) -> Result<Map<String, Value>, String> {
     use std::io::BufRead;
     if start <= 0 && end <= 0 {
+        let search = if size <= super::search::NAMED_FILE_BYTES { ", or find the lines with workspace_search" } else { "" };
         return Err(format!(
-            "This file is {} MB, too big to read whole. Read part of it with start_line and end_line (for example start_line=1, end_line=200), or find the lines with workspace_search.",
+            "This file is {} MB, too big to read whole. Read part of it with start_line and end_line (for example start_line=1, end_line=200){search}.",
             size / (1024 * 1024)
         ));
     }
