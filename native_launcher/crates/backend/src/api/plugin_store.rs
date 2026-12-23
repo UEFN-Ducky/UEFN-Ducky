@@ -1,7 +1,8 @@
 //! The Store tab's reads (`panel_api_store.py`): the plugins installed on this PC, the
 //! catalog and a Store item's version notes.
 //!
-//! ponytail: install, update and remove are still the Python backend's.
+//! Install, update and remove are `plugins::tools`'s: the plugin host does the
+//! download (`duckyos_store_download`) and the uninstall (`uninstall_uefn_plugin`).
 
 #[path = "plugin_store_catalog.rs"]
 mod catalog;

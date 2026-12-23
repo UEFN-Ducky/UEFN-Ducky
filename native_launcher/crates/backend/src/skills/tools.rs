@@ -61,9 +61,17 @@ async fn settings() -> Fields {
     repo.load_fields().await.unwrap_or_default()
 }
 
-/// The panel's `push_ui_event({"type": "skills_changed"})`.
-/// ponytail: not sent from here yet; the Skills studio reloads on its next open.
-fn notify_changed() {}
+/// The panel's `push_ui_event({"type": "skills_changed"})`: an open Skills studio shows
+/// what an agent changed without being opened again.
+fn notify_changed() {
+    if let Some(api) = crate::bridge::island_host::app() {
+        changed_on(api);
+    }
+}
+
+fn changed_on(api: &crate::api::Api) {
+    api.publish(vec![json!({"type": "skills_changed"})]);
+}
 
 // ------------------------------------------------------------------ skills
 
@@ -527,6 +535,15 @@ async fn project_memory_delete(args: Value, _who: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_skill_change_tells_the_open_windows() {
+        let base = std::env::temp_dir().join(format!("ducky-skills-changed-{}", crate::api::uuid4()));
+        let api = crate::api::Api::new(std::sync::Arc::new(crate::store::http::Repos::new(base)), HashMap::new());
+        changed_on(&api);
+        let page = api.push.poll(0, std::time::Duration::ZERO).await;
+        assert!(page.events.iter().any(|event| event["type"] == "skills_changed"), "{:?}", page.events);
+    }
 
     #[test]
     fn named_projects_and_chat_scopes_run_here() {

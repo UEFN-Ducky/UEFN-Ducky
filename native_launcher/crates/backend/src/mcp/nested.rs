@@ -365,6 +365,11 @@ impl NestedPool {
         self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(server);
     }
 
+    /// The servers with an initialized session here; asks none of them.
+    pub fn session_ids(&self) -> std::collections::BTreeSet<String> {
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect()
+    }
+
     /// `server`'s tools (`tools/list`), or why not.
     pub async fn list_tools(&self, server: &str, url: &str) -> Result<Vec<Value>, String> {
         let session = self.session(server, url).await?;
@@ -740,6 +745,17 @@ mod tests {
         assert_eq!(said(&pool), "failed: boom", "a success forgets it");
         assert_eq!(pool.failed_again("c", "call_tool {}", "boom"), 2);
         assert_eq!(pool.failed_again("c", "call_tool {}", "other"), 1, "another error starts over");
+    }
+
+    #[test]
+    fn the_open_sessions_are_named_and_a_forgotten_one_is_not() {
+        let pool = NestedPool::new();
+        assert!(pool.session_ids().is_empty());
+        let session = Session { url: "http://127.0.0.1:1/mcp".into(), headers: Vec::new(), id: Mutex::new(None), catalog: Mutex::new(None) };
+        pool.sessions.lock().unwrap().insert("site".into(), Arc::new(session));
+        assert_eq!(pool.session_ids().into_iter().collect::<Vec<_>>(), ["site"]);
+        pool.forget("site");
+        assert!(pool.session_ids().is_empty());
     }
 
     #[test]

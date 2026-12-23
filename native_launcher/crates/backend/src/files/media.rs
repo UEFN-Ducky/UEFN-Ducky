@@ -234,10 +234,20 @@ fn ignored(raw: &Value) -> Value {
     json!({"kind": "ignored", "name": s(raw, "name")})
 }
 
+/// A chat file's bytes, None for one still sealed to an account: its ciphertext must never
+/// reach a model as a picture or as text.
+fn plain_bytes(path: &Path) -> Option<Vec<u8>> {
+    if crate::store::sealed_file::is_sealed_file(path) {
+        return None;
+    }
+    std::fs::read(path).ok()
+}
+
 /// `hydrate_attachment_dict`: a stored attachment with its content (or, for `display`, a
 /// picture's URL). `may_open`: the signed-in account owns the chat (`_signed_in_account_may_open`).
-/// ponytail: sealed attachments (another account's key) are read as they are on disk; the
-/// store's `sealed_files` open is not ported yet.
+/// A file still sealed comes without its content.
+/// ponytail: Python read its owner's sealed file in memory; here the owner gets it once
+/// sign-in has opened the chat's folder (`sealed_files::open_chat_folder`).
 pub fn hydrate_attachment(raw: &Value, conv_id: &str, display: bool, may_open: bool, policy: &IgnorePolicy) -> Value {
     if !raw.is_object() {
         return raw.clone();
@@ -275,13 +285,13 @@ pub fn hydrate_attachment(raw: &Value, conv_id: &str, display: bool, may_open: b
         return out;
     }
     match kind.as_str() {
-        "image" => match std::fs::read(&full) {
-            Ok(bytes) => out["data_base64"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes)),
-            Err(_) => return raw.clone(),
+        "image" => match plain_bytes(&full) {
+            Some(bytes) => out["data_base64"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes)),
+            None => return raw.clone(),
         },
-        "file" => match std::fs::read_to_string(&full) {
-            Ok(text) => out["text"] = json!(text),
-            Err(_) => return raw.clone(),
+        "file" => match plain_bytes(&full).and_then(|bytes| String::from_utf8(bytes).ok()) {
+            Some(text) => out["text"] = json!(text),
+            None => return raw.clone(),
         },
         "video" => {
             let frames: Vec<Value> = raw["frames"]
@@ -452,5 +462,18 @@ mod tests {
         assert!(copy.lines().all(|line| line.chars().count() <= 1000) && copy.len() >= bundle.len());
         assert!(rows[1].get("readable_path").is_none(), "a plain file needs no copy");
         let _ = std::fs::remove_dir_all(conv);
+    }
+
+    #[test]
+    fn a_sealed_attachment_gives_no_content_and_a_plain_one_its_bytes() {
+        let dir = std::env::temp_dir().join(format!("ducky-media-sealed-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (sealed, plain) = (dir.join("shot.png"), dir.join("notes.txt"));
+        std::fs::write(&sealed, [crate::store::sealed_file::MAGIC.as_slice(), b"\0\0\0\x02{}ciphertext".as_slice()].concat()).unwrap();
+        std::fs::write(&plain, "the pelican plans").unwrap();
+        let (got_sealed, got_plain) = (plain_bytes(&sealed), plain_bytes(&plain));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got_sealed, None, "ciphertext never goes out as content");
+        assert_eq!(got_plain.as_deref(), Some(b"the pelican plans".as_slice()));
     }
 }

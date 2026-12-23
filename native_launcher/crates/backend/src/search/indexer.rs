@@ -6,8 +6,10 @@
 //! changed are embedded again. Refreshes run on one background task; the reading,
 //! chunking and embedding run on blocking threads, one pack at a time with a pause
 //! between packs, and [`pause`] holds the task between packs.
-//! ponytail: the tool catalog is listed by the Python sidecar (it holds the MCP servers
-//! and plugin tools), which keeps indexing tool rows; here tools report `deferred`.
+//! The tool catalog is the one this process already holds
+//! ([`crate::mcp::dispatch::index_catalog`]): indexing never lists a server, so it never
+//! wakes one (Epic's is UEFN). Until the plugin hosts are up, tools report `deferred`.
+//! ponytail: the strict ignore policy does not hold tool indexing back as Python's did.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -188,6 +190,35 @@ pub async fn index_packs(store: &Store, sources: Vec<PackSource>, prune: bool) -
     Ok(json!({"packs": packs, "skipped": skipped, "added": added, "changed": changed, "removed": removed}))
 }
 
+/// The tool catalog to index: its rows (with `owner_label`), its revision, and the tool
+/// prefixes of the nested servers switched on.
+pub struct ToolCatalog {
+    pub rows: Vec<Value>,
+    pub revision: String,
+    pub enabled_prefixes: HashSet<String>,
+}
+
+pub const TOOLS_SOURCE: &str = "tools";
+
+/// Write the tool rows when the catalog moved. A nested server that is switched on but not
+/// listed now (slow, or not asked yet this run) keeps its last rows.
+pub async fn index_tools(store: &Store, catalog: ToolCatalog) -> Result<Value> {
+    let model = model_id().await;
+    let revision = format!("{CHUNKER_VERSION}|{model}|{}", catalog.revision);
+    let states = repo::states(store).await?;
+    let stored = states.get(TOOLS_SOURCE).and_then(|state| state[0].as_str());
+    if stored == Some(revision.as_str()) && repo::count_source(store, TOOLS_SOURCE.into()).await? > 0 {
+        return Ok(json!({"skipped": 1}));
+    }
+    let docs = chunker::tool_docs(&catalog.rows);
+    let named: HashSet<String> = docs.iter().map(|d| d.doc_key.clone()).collect();
+    let unlisted_on = |key: &String| {
+        !named.contains(key) && key.strip_prefix("tool:").and_then(|name| name.split_once("__")).is_some_and(|(prefix, _)| catalog.enabled_prefixes.contains(prefix))
+    };
+    let keep: Vec<String> = repo::existing(store, TOOLS_SOURCE.into(), model).await?.keys().filter(|key| unlisted_on(key)).cloned().collect();
+    index_source(store, TOOLS_SOURCE, docs, revision, keep).await
+}
+
 /// Vectors for rows that have none for this model (a model change).
 /// ponytail: sealed plugin records are filled by the Python sidecar, which holds their keys.
 pub async fn fill_missing_vectors(store: &Store) -> Result<usize> {
@@ -236,7 +267,19 @@ pub async fn refresh_now(repos: &Repos) -> Value {
                 Ok(packs) => report.insert("packs".into(), packs),
                 Err(e) => report.insert("packs_error".into(), json!(e.0)),
             };
-            report.insert("tools".into(), json!({"deferred": 1}));
+            match crate::mcp::dispatch::index_catalog().await {
+                None => {
+                    report.insert("tools".into(), json!({"deferred": 1}));
+                }
+                Some(catalog) => match index_tools(store, catalog).await {
+                    Ok(tools) => {
+                        report.insert("tools".into(), tools);
+                    }
+                    Err(e) => {
+                        report.insert("tools_error".into(), json!(e.0));
+                    }
+                },
+            }
             if let Ok(filled) = fill_missing_vectors(store).await {
                 report.insert("filled".into(), json!(filled));
             }
@@ -367,4 +410,40 @@ pub async fn rebuild(repos: &Arc<Repos>) -> Result<Value> {
     repo::wipe(repos.store().await?).await?;
     request_refresh(repos);
     Ok(json!({"ok": true, "started": true}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tool(name: &str, description: &str) -> Value {
+        json!({"name": name, "description": description, "owner_label": "UEFN Ducky"})
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)] // a temp folder of its own
+    async fn tools_are_indexed_and_found_and_an_unlisted_servers_rows_stay() {
+        let dir = std::env::temp_dir().join(format!("ducky-tool-index-{}", crate::api::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let repos = Repos::new(dir.clone());
+        let store = repos.store().await.unwrap();
+        let rows = vec![tool("workspace_compile_verse", "Build the island's Verse code."), tool("epic__spawn_actor", "Place one actor in the level."), tool("other__old_tool", "Gone soon.")];
+        let first = ToolCatalog { rows, revision: "r1".into(), enabled_prefixes: HashSet::new() };
+        let done = index_tools(store, first).await.unwrap();
+        assert_eq!(done["added"], 3, "{done}");
+        let again = ToolCatalog { rows: vec![tool("workspace_compile_verse", "Build the island's Verse code.")], revision: "r1".into(), enabled_prefixes: HashSet::new() };
+        assert_eq!(index_tools(store, again).await.unwrap(), json!({"skipped": 1}), "an unchanged catalog is not written again");
+
+        let allowed: HashSet<String> = ["workspace_compile_verse", "epic__spawn_actor"].map(String::from).into();
+        let found = super::super::query::search_tools(store, "compile verse", allowed, 5).await.unwrap();
+        assert_eq!(found.first().map(String::as_str), Some("workspace_compile_verse"), "{found:?}");
+
+        // Epic is switched on but not listed this time: its row stays; the other server's goes.
+        let on: HashSet<String> = ["epic".to_string()].into();
+        let later = ToolCatalog { rows: vec![tool("workspace_compile_verse", "Build the island's Verse code.")], revision: "r2".into(), enabled_prefixes: on };
+        index_tools(store, later).await.unwrap();
+        let kept = repo::tool_names(store).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(kept, vec!["epic__spawn_actor".to_string(), "workspace_compile_verse".to_string()]);
+    }
 }

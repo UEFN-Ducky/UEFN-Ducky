@@ -16,10 +16,10 @@
 //! one the app window last saved (`cache_docs/perf_report_latest`).
 //! Sandbox programs are [`crate::sandbox`]'s and running agents this backend's turns
 //! ([`crate::agent::turn::state::RUNS`]), each in the state `agent_state.classify` names.
+//! The graphics card is [`crate::app_services::low_memory::gpu_read`]'s, the one reading of it.
 //! ponytail: `agent_hosts` stays empty (turns run in this process, no host processes);
-//! agents in the window, the window's last hour and auto-heal (the Python window), the
-//! graphics card (`frontend/gpu_memory.py`) and when a plugin was last called (the
-//! Python plugin pool) are empty until those are answered here.
+//! agents in the window and the window's last hour (the Python window kept them) and when
+//! a plugin was last called (the Python plugin pool) are empty until those are answered here.
 
 #[path = "health_admission.rs"]
 pub mod admission;
@@ -907,7 +907,8 @@ async fn snapshot(api: Arc<Api>, args: Fields) -> Result<Value, String> {
         Some((process_parts(&procs, &cpu, proc::memory(), own_plugin_workers(&plugins), idle, &proc::cmdline, &tcp_established()), program_rows(&progs, &procs, &cpu)))
     });
     let small = probe(FILES_LIMIT, move || Some(small_files(&files)));
-    let (look, small, mut storage) = tokio::join!(look, small, folders(base));
+    let gpu = probe(LOOK_LIMIT, crate::app_services::low_memory::gpu_read);
+    let (look, small, mut storage, gpu) = tokio::join!(look, small, folders(base), gpu);
     // A look that hung: the same parts, of an empty table.
     let (mut parts, programs) = look.unwrap_or_else(|| (process_parts(&Table::new(), &HashMap::new(), (0, 0), HashMap::new(), idle, &|_| Asked::default(), &HashMap::new()), Vec::new()));
     let programs_mb = round_to(programs.iter().map(|row| row["memory_mb"].as_f64().unwrap_or(0.0)).sum(), 1);
@@ -934,7 +935,7 @@ async fn snapshot(api: Arc<Api>, args: Fields) -> Result<Value, String> {
         "ducky_total": take("ducky_total"),
         "backend": take("backend"),
         "plugin_host": take("plugin_host"),
-        "gpu": null,
+        "gpu": gpu,
         "agents_in_window": [],
         "ui_last_hour": {},
         "auto_heal": HEALED.lock().map(|healed| healed.clone()).unwrap_or_default(),

@@ -281,6 +281,12 @@ pub fn invalidate() {
     OWNERS.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
+/// The last probe's answer while it is under `max_age_s` old; never probes.
+pub fn cached(max_age_s: f64) -> Option<Value> {
+    let probed = PROBED.lock().unwrap_or_else(|e| e.into_inner());
+    probed.as_ref().filter(|hit| hit.at.elapsed().as_secs_f64() < max_age_s).map(|hit| hit.result.clone())
+}
+
 /// The image name of the program listening on `port` here, "" unknown; a cached owner only
 /// counts while that same process runs. Walks every socket: call from `spawn_blocking`.
 fn port_owner(port: u16, table: &crate::proc::Table) -> String {

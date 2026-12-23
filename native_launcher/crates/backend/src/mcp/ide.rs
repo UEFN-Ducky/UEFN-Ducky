@@ -14,7 +14,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -34,6 +34,9 @@ const MCP_APPROVE_TOML: &str = "default_tools_approval_mode = \"approve\"";
 /// A frozen bridge cannot start without these when an IDE replaces its whole env.
 const REQUIRED_ENV_KEYS: &[&str] = &["SystemRoot", "windir", "TEMP", "TMP", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "ComSpec", "PATHEXT", "PATH"];
 const OUT_OF_DATE: &str = "Out of date — click Apply";
+/// `atomic_json.MAX_BACKUPS` and `MAX_BACKUP_AGE_SEC`: the copies kept of a replaced file.
+const BACKUPS_KEPT: usize = 10;
+const BACKUP_MAX_AGE_S: u64 = 30 * 24 * 3600;
 
 /// `IdeKind(kind)`: one of [`KINDS`], or Python's ValueError text.
 pub fn kind_of(raw: &str) -> Result<&'static str, String> {
@@ -176,6 +179,45 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     })
 }
 
+/// `20261223101500`: a time in UTC as `time.strftime("%Y%m%d%H%M%S", time.gmtime())`.
+fn backup_stamp(seconds: f64) -> String {
+    let second = (seconds as i64).rem_euclid(86_400);
+    format!("{}{:02}{:02}{:02}", crate::api::update::network::utc_day(seconds).replace('-', ""), second / 3600, second / 60 % 60, second % 60)
+}
+
+/// `_make_backup`: a copy of another program's settings file beside it, as
+/// `<name>.bak.<stamp>`, before Ducky replaces it; the newest ten stay, none past 30 days.
+#[allow(clippy::disallowed_methods)] // sync: async callers use spawn_blocking
+fn back_up(path: &Path) -> std::io::Result<()> {
+    if !path.is_file() {
+        return Ok(());
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    std::fs::copy(path, path.with_file_name(format!("{name}.bak.{}", backup_stamp(crate::store::now()))))?;
+    prune_backups(path, &name);
+    Ok(())
+}
+
+#[allow(clippy::disallowed_methods)] // sync: async callers use spawn_blocking
+fn prune_backups(path: &Path, name: &str) {
+    let Some(Ok(read)) = path.parent().map(std::fs::read_dir) else { return };
+    let prefix = format!("{name}.bak.");
+    let mut copies: Vec<(SystemTime, PathBuf)> = read
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok().filter(|meta| meta.is_file())?;
+            Some((meta.modified().ok()?, entry.path()))
+        })
+        .collect();
+    let too_old = |at: &SystemTime| at.elapsed().is_ok_and(|age| age.as_secs() > BACKUP_MAX_AGE_S);
+    copies.retain(|(at, copy)| !(too_old(at) && std::fs::remove_file(copy).is_ok()));
+    copies.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, copy) in copies.iter().skip(BACKUPS_KEPT) {
+        let _ = std::fs::remove_file(copy);
+    }
+}
+
 /// `json.dumps(value, indent=2)`; `ascii`: non-ASCII as `\uXXXX`.
 fn pretty(value: &Value, ascii: bool) -> String {
     let text = serde_json::to_string_pretty(value).expect("a JSON value serializes");
@@ -236,7 +278,7 @@ pub fn merge_uefn_into_config(path: &Path, block: &Value) -> std::io::Result<boo
     }
     servers.insert("uefn".into(), block.clone());
     root.insert("mcpServers".into(), Value::Object(servers));
-    // ponytail: Python also keeps a `.bak` of the file it replaces (`atomic_json._make_backup`).
+    back_up(path)?;
     write_atomic(path, &(pretty(&Value::Object(root), false) + "\n"))?;
     Ok(true)
 }
@@ -721,6 +763,28 @@ mod tests {
         assert_eq!(root["keep"], 1);
         assert_eq!(uefn_block_matches(&path, &block()), (true, "Up to date".into()));
         assert!(!merge_uefn_into_config(&path, &block()).unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_replaced_config_is_kept_beside_it_first_and_only_ten_copies_stay() {
+        assert_eq!(backup_stamp(784_887_151.9), "19941115081231");
+        let dir = temp("backup");
+        let path = dir.join("mcp.json");
+        assert!(merge_uefn_into_config(&path, &block()).unwrap());
+        let copies = |dir: &Path| std::fs::read_dir(dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("mcp.json.bak.")).count();
+        assert_eq!(copies(&dir), 0, "a new file has nothing to keep");
+        let mine = r#"{"mcpServers": {"uefn": {"command": "mine"}}}"#;
+        std::fs::write(&path, mine).unwrap();
+        assert!(merge_uefn_into_config(&path, &block()).unwrap());
+        let kept: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().contains("mcp.json.bak.")).collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), mine, "the person's file as it was");
+        for n in 0..12 {
+            std::fs::write(dir.join(format!("mcp.json.bak.2000010100000{n}")), "old").unwrap();
+        }
+        prune_backups(&path, "mcp.json");
+        assert_eq!(copies(&dir), BACKUPS_KEPT);
         let _ = std::fs::remove_dir_all(dir);
     }
 

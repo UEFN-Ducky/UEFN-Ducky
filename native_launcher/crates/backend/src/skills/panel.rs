@@ -1,9 +1,10 @@
 //! The Skills screen's and studio's panel methods (`panel_api_store.py`): each runs on one
 //! skills pass off the async workers, answers as Python does (an `Err` is where Python
 //! raises), and asks the search index to catch up after a change.
-//! ponytail: Python also copies the packs into the IDE skill folders after each change
-//! (`skill_deploy.sync_skill_all_ides`) and drops the agent's prompt cache; both belong
-//! to their own modules, so `logs` is always empty here.
+//! ponytail: the packs reach the other programs' skill folders when the app starts
+//! (`ship_newest` → `skill_deploy::sync_for_configs`), not after each change as Python's
+//! `sync_skill_all_ides` did, so an edit shows there after the next start; `logs` is
+//! always empty here.
 
 use std::collections::HashMap;
 use std::sync::Arc;

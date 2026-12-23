@@ -1,10 +1,11 @@
-//! Skill packs into search rows (`backend/search/chunker.py`): one `pack` row, one
-//! `subskill` row per file and one `section` row per `##`/`###` heading.
+//! Skill packs and tools into search rows (`backend/search/chunker.py`): one `pack` row,
+//! one `subskill` row per file, one `section` row per `##`/`###` heading and one `tool`
+//! row per tool.
 //!
 //! The rows and their `content_hash` are byte for byte Python's, so an index either
 //! backend wrote stays valid for the other. Pure functions over strings and folders.
-//! ponytail: tool and record rows are not built here; the tool catalog and the plugin
-//! record API live in the Python sidecar, which keeps writing those rows.
+//! ponytail: record rows are not built here; the plugin record API lives in the Python
+//! sidecar, which keeps writing those rows.
 
 use std::path::Path;
 use std::sync::LazyLock;
@@ -22,6 +23,7 @@ pub const CHUNKER_VERSION: &str = "4";
 pub const SECTION_MAX: usize = 1200;
 pub const CODE_BLOCK_MAX: usize = 2400;
 pub const SUBSKILL_INTRO: usize = 600;
+pub const TOOL_DESC_MAX: usize = 2000;
 pub const SNIPPET_MAX: usize = 240;
 pub const SEP: &str = " > ";
 
@@ -30,6 +32,7 @@ pub static FENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(```|~~~)"
 static SLUG_DROP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^a-z0-9]+").expect("slug"));
 static FENCE_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"```[a-zA-Z0-9]*").expect("tag"));
 static SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").expect("spaces"));
+static NAME_SEP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[_\-.]+").expect("name separators"));
 
 /// One search row: the fields of Python's `Doc`.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -122,6 +125,11 @@ pub fn content_hash(parts: &[Value]) -> String {
         hash.update([0u8]);
     }
     hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `wire_verse_device_ref` -> `wire verse device ref`.
+pub fn words(name: &str) -> String {
+    strip(&NAME_SEP.replace_all(name, " ")).to_string()
 }
 
 fn finish(mut doc: Doc) -> Doc {
@@ -327,9 +335,78 @@ pub fn pack_docs(pack_id: &str, root: &Path, manifest: &Map<String, Value>, orig
     docs
 }
 
+fn schema_params(schema: &Value) -> Vec<String> {
+    let Some(props) = schema.get("properties").and_then(Value::as_object) else { return vec![] };
+    props
+        .iter()
+        .map(|(name, spec)| {
+            let desc = spec.get("description").filter(|v| truthy(v)).map(pystr).unwrap_or_default();
+            let desc = strip(&desc);
+            if desc.is_empty() { name.clone() } else { format!("{name} ({})", cut(desc, 80)) }
+        })
+        .collect()
+}
+
+/// One row per tool. Each input row: name, description, inputSchema, aliases, owner_label
+/// (who provides it), owner_about and plugin_id (a desktop plugin owner, if any).
+pub fn tool_docs(rows: &[Value]) -> Vec<Doc> {
+    let mut docs = Vec::new();
+    for row in rows {
+        let field = |key: &str| row.get(key).filter(|v| truthy(v)).map(pystr).unwrap_or_default();
+        let name = strip(&field("name")).to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let desc = cut(strip(&field("description")), TOOL_DESC_MAX).to_string();
+        let (lead, rest) = desc.split_once('\n').unwrap_or((desc.as_str(), ""));
+        let aliases: Vec<String> = row["aliases"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+        let (owner, about, plugin_id) = (field("owner_label"), field("owner_about"), field("plugin_id"));
+        let params = schema_params(&row["inputSchema"]);
+        let title = words(name.split_once("__").map_or(name.as_str(), |(_, tool)| tool));
+        let owned = if about.is_empty() { String::new() } else { format!("{}: {about}", owner.strip_prefix("Plugin: ").unwrap_or(&owner)) };
+        let also = if aliases.is_empty() { String::new() } else { format!("Also called: {}", aliases.join(", ")) };
+        let takes = if params.is_empty() { String::new() } else { format!("Parameters: {}", params.join(", ")) };
+        let body = [title.as_str(), strip(rest), owned.as_str(), also.as_str(), takes.as_str()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("\n");
+        let origin = if !plugin_id.is_empty() { "plugin" } else if name.contains("__") { "mcp" } else { "core" };
+        let mut meta = Map::new();
+        meta.insert("aliases".into(), json!(aliases));
+        meta.insert("owner".into(), json!(&owner));
+        meta.insert("description".into(), json!(cut(lead, 300)));
+        // The first description line is its own keyword column, weighted above the body:
+        // inside a long docstring it counted no more than a usage note did.
+        docs.push(finish(Doc {
+            doc_key: format!("tool:{name}"), source_key: "tools".into(), kind: "tool".into(), title, path: owner, body,
+            summary: lead.to_string(), origin: origin.into(), plugin_id, tool_name: name.clone(), meta, ..Doc::default()
+        }));
+    }
+    docs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tool_is_one_row_named_by_its_words_and_its_first_line() {
+        let rows = [
+            json!({"name": "workspace_compile_verse", "description": "Build the island's Verse.\nWaits for UEFN.", "aliases": ["build_verse"], "owner_label": "UEFN Ducky",
+                   "inputSchema": {"properties": {"wait": {"description": "Seconds to wait"}}}}),
+            json!({"name": "epic__spawn_actor", "description": "Place one actor.", "owner_label": "MCP server: epic"}),
+            json!({"name": "media_kit_find", "description": "Find a clip.", "plugin_id": "media-kit", "owner_label": "Plugin: Media Kit", "owner_about": "Trailers and clips."}),
+            json!({"name": "  ", "description": "no name"}),
+        ];
+        let docs = tool_docs(&rows);
+        assert_eq!(docs.len(), 3, "a row without a name is skipped");
+        let verse = &docs[0];
+        assert_eq!((verse.doc_key.as_str(), verse.kind.as_str(), verse.title.as_str(), verse.summary.as_str()), ("tool:workspace_compile_verse", "tool", "workspace compile verse", "Build the island's Verse."));
+        assert_eq!(verse.body, "workspace compile verse\nWaits for UEFN.\nAlso called: build_verse\nParameters: wait (Seconds to wait)");
+        assert_eq!((verse.origin.as_str(), verse.source_key.as_str(), verse.tool_name.as_str()), ("core", "tools", "workspace_compile_verse"));
+        assert_eq!(embed_text(verse), "workspace compile verse\nBuild the island's Verse.");
+        assert_eq!((docs[1].title.as_str(), docs[1].origin.as_str()), ("spawn actor", "mcp"));
+        assert_eq!((docs[2].origin.as_str(), docs[2].plugin_id.as_str()), ("plugin", "media-kit"));
+        assert!(docs[2].body.contains("Media Kit: Trailers and clips."), "{}", docs[2].body);
+        assert_eq!(docs[0].content_hash.len(), 40);
+    }
 
     #[test]
     fn strings_cut_as_python_cuts_them() {

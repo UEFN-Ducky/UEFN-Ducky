@@ -73,6 +73,8 @@ fn mode_blocked(reason: &str) -> String {
 static WORDS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^\W_]+").expect("a word pattern"));
 /// Each nested server's last tool list.
 static LISTED: LazyLock<Mutex<HashMap<String, Vec<Value>>>> = LazyLock::new(Mutex::default);
+/// The nested servers whose last listing failed (until one answers again).
+static FAILED: LazyLock<Mutex<BTreeSet<String>>> = LazyLock::new(Mutex::default);
 
 /// Where a catalog tool runs.
 #[derive(Clone)]
@@ -167,10 +169,16 @@ async fn server_tools(server: String, url: String) -> Vec<Value> {
     };
     match tokio::time::timeout(LIST_WAIT, nested::pool().list_tools(&server, &url)).await {
         Ok(Ok(tools)) => {
+            FAILED.lock().unwrap_or_else(|e| e.into_inner()).remove(&server);
             LISTED.lock().unwrap_or_else(|e| e.into_inner()).insert(server, tools.clone());
             tools
         }
-        _ => last(&server),
+        Ok(Err(_)) => {
+            FAILED.lock().unwrap_or_else(|e| e.into_inner()).insert(server.clone());
+            last(&server)
+        }
+        // Slow is not down: the last list stands in and the status stays as it was.
+        Err(_) => last(&server),
     }
 }
 
@@ -227,6 +235,7 @@ async fn stdio_call(server: String, block: Value, tool: String, args: Value) -> 
 /// Drop the nested servers' last lists (`invalidate_tools_cache`): a saved config lists anew.
 pub(super) fn forget_lists() {
     LISTED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    FAILED.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 /// Each enabled HTTP nested server's tools as `{prefix}__{tool}` rows, for `tools/list`;
@@ -249,6 +258,57 @@ pub(super) async fn nested_rows() -> Vec<Value> {
 /// Every row `tools/list` gives: the app's tools, the desktop plugins', the HTTP nested servers'.
 pub async fn tool_rows() -> Vec<Value> {
     gather().await.rows
+}
+
+/// `_owner_rows`: a catalog row with who provides it, as the search index's tool rows read it.
+fn owned_row(tool: &Value) -> Value {
+    let mut row = catalog_row(tool);
+    let name = pystr(&row["name"]);
+    let plugin = tool.get("plugin").or_else(|| tool.get("plugin_id")).filter(|v| truthy(v)).map(pystr).unwrap_or_default();
+    row["owner_label"] = json!(match name.split_once("__") {
+        Some((server, _)) => format!("MCP server: {server}"),
+        None if !plugin.is_empty() => format!("Plugin: {plugin}"),
+        None => "UEFN Ducky".into(),
+    });
+    if !plugin.is_empty() && !name.contains("__") {
+        row["plugin_id"] = json!(plugin);
+    }
+    row
+}
+
+/// The catalog the search index keeps, from what this process holds already: the app's
+/// tools, the plugin hosts' and each nested server's last list. No server is listed for
+/// it, so indexing never wakes one (Epic's is UEFN). None while no plugin host is up: a
+/// catalog without their tools would drop their rows.
+/// ponytail: a stdio server's tools are not indexed (their last list is the stdio pool's);
+/// rows an earlier index has of one stay while it is on.
+pub async fn index_catalog() -> Option<crate::search::indexer::ToolCatalog> {
+    let pool = crate::plugins::pool()?;
+    let mut tools = Tools::default();
+    for row in crate::tools::offered() {
+        tools.add(row, Home::Builtin);
+    }
+    for row in pool.list_tools().await {
+        tools.add(row, Home::Plugin);
+    }
+    let listed = LISTED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut enabled_prefixes = HashSet::new();
+    for (server, url, prefix) in nested_servers().await {
+        for mut row in listed.get(&server).cloned().unwrap_or_default() {
+            let tool = pystr(&row["name"]);
+            if tool.is_empty() || !row.is_object() {
+                continue;
+            }
+            row["name"] = json!(format!("{prefix}__{tool}"));
+            tools.add(row, Home::Nested { server: server.clone(), url: url.clone(), tool });
+        }
+        enabled_prefixes.insert(prefix);
+    }
+    for (_, manifest, _) in stdio_servers().await {
+        enabled_prefixes.insert(super::registry::tool_prefix(&manifest));
+    }
+    let revision = revision(&tools);
+    Some(crate::search::indexer::ToolCatalog { rows: tools.rows.iter().map(owned_row).collect(), revision, enabled_prefixes })
 }
 
 fn runs_nested(tools: &Tools, name: &str) -> bool {
@@ -355,8 +415,7 @@ fn words(text: &str) -> BTreeSet<String> {
 }
 
 /// `search_tool_catalog`'s order: the name itself, the name it means, every word in the
-/// name, every word anywhere. ponytail: the search index's meaning hits Python puts first
-/// are not here; the all-words order is what pages.
+/// name, every word anywhere. [`hits_first`] puts the search index's hits before it.
 fn ranked(tools: &Tools, catalog: &Catalog, query: &str) -> Vec<String> {
     let query = query.trim();
     let resolved = if query.is_empty() || catalog.contains_key(query) { None } else { resolve_invented_tool_name(query, catalog) };
@@ -386,7 +445,6 @@ fn ranked(tools: &Tools, catalog: &Catalog, query: &str) -> Vec<String> {
 }
 
 /// The names closest to a name that is no tool: its words' matches, else the most words shared.
-/// ponytail: shared words stand in for the search index's meaning hits.
 fn close(tools: &Tools, catalog: &Catalog, name: &str, limit: usize) -> Vec<String> {
     let mut names = ranked(tools, catalog, name);
     if names.is_empty() {
@@ -405,6 +463,22 @@ fn close(tools: &Tools, catalog: &Catalog, name: &str, limit: usize) -> Vec<Stri
     }
     names.truncate(limit);
     names
+}
+
+/// The search index's hits (meaning and keywords) among the catalog's tools; none when the
+/// index can't be read, as it is a help and never a blocker.
+async fn index_hits(tools: &Tools, text: &str, limit: usize) -> Vec<String> {
+    let Ok(store) = crate::tools::core::REPOS.store().await else { return Vec::new() };
+    let allowed: HashSet<String> = tools.rows.iter().filter_map(|row| row["name"].as_str().map(String::from)).collect();
+    crate::search::query::search_tools(store, text, allowed, limit).await.unwrap_or_default()
+}
+
+/// `_ranked_tool_names`: the index's hits first, then the word matches it did not name.
+fn hits_first(hits: Vec<String>, by_words: Vec<String>) -> Vec<String> {
+    let mut seen: HashSet<String> = hits.iter().cloned().collect();
+    let mut out = hits;
+    out.extend(by_words.into_iter().filter(|name| seen.insert(name.clone())));
+    out
 }
 
 /// The calling chat's mode, as the gates read it; "agent" outside the app's process.
@@ -447,16 +521,27 @@ fn describe(tool: &Value, mode: &str, catalog: &Catalog) -> Value {
     row
 }
 
-/// `_discovery_miss_context`. ponytail: no cached connection snapshot is read here, so the
-/// status is unknown, which the hint says.
+/// `_discovery_cached_connections`: Epic's state from a probe answer under 5 s old; nothing
+/// is probed for it. ponytail: Python also listed its plugin connections' cache, which this
+/// process has no counterpart of.
+fn connection_status(probed: Option<&Value>) -> Option<Value> {
+    let probed = probed?;
+    let online = probed["epic_mcp_online"].as_bool()?;
+    let reason = probed["epic_mcp_reason"].as_str().filter(|r| ["", "disabled", "unreachable", "other_editor", "port_taken"].contains(r)).unwrap_or("unknown");
+    Some(json!({"epic_mcp_online": online, "epic_mcp_reason": reason}))
+}
+
+/// `_discovery_miss_context`.
 fn miss_context(prefix: &str) -> Map<String, Value> {
-    Map::from_iter([("hint".to_string(), json!(format!("{prefix}{MISS_HINT}{STATUS_UNKNOWN}"))), ("connection_status".to_string(), Value::Null)])
+    let status = connection_status(super::epic::cached(5.0).as_ref());
+    let unknown = if status.is_none() { STATUS_UNKNOWN } else { "" };
+    Map::from_iter([("hint".to_string(), json!(format!("{prefix}{MISS_HINT}{unknown}"))), ("connection_status".to_string(), status.unwrap_or(Value::Null))])
 }
 
 /// `build_mcp_diagnostics`: the app's tool group and every stored nested server, with the
-/// lists this process already has; nothing connects.
-/// ponytail: no failure or session cache is kept here, so a nested server reads unknown, never
-/// offline or connected; desktop plugin groups are not listed.
+/// lists this process already has; nothing connects. A server whose last listing failed
+/// reads offline, one with a live session connected.
+/// ponytail: desktop plugin groups are not listed.
 pub(crate) async fn diagnostics(server_id: &str, mode: &str) -> Value {
     let observed = async {
         let api = crate::bridge::island_host::app()?;
@@ -471,7 +556,9 @@ pub(crate) async fn diagnostics(server_id: &str, mode: &str) -> Value {
             inventories.insert(group.clone(), tools.collect());
         }
         servers.extend(stored.into_iter().map(|(id, block)| json!({"id": id, "enabled": block["disabled"] != true, "kind": "mcp"})));
-        Some(super::catalog::Observed { servers, inventories, complete: crate::plugins::pool().is_some(), ..Default::default() })
+        let failures = FAILED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let connected = nested::pool().session_ids().into_iter().filter(|id| !failures.contains(id)).collect();
+        Some(super::catalog::Observed { servers, inventories, failures, connected, complete: crate::plugins::pool().is_some(), ..Default::default() })
     };
     super::catalog::diagnostics_report(observed.await, server_id, mode)
 }
@@ -509,13 +596,15 @@ pub async fn ducky_get_tools(args: Value, who: Value) -> Value {
             found["revision"] = json!(revision);
             return text(tool_json(&found, pretty));
         }
-        let mut miss = json!({"found": false, "name": n, "note": format!("tool not found in current catalog: {n}"), "close_matches": close(&tools, &catalog, &n, 10), "revision": revision});
+        let mut near = hits_first(index_hits(&tools, &n, 10).await, close(&tools, &catalog, &n, 10));
+        near.truncate(10);
+        let mut miss = json!({"found": false, "name": n, "note": format!("tool not found in current catalog: {n}"), "close_matches": near, "revision": revision});
         if let Value::Object(map) = &mut miss {
             map.extend(miss_context(CLOSE_HINT));
         }
         return text(tool_json(&miss, pretty));
     }
-    let names = ranked(&tools, &catalog, &p);
+    let names = hits_first(index_hits(&tools, &p, 50).await, ranked(&tools, &catalog, &p));
     let page: Vec<&String> = names.iter().skip(offset).take(limit).collect();
     let end = offset + page.len();
     let matches: Vec<Value> = page.iter().filter_map(|name| tools.row(name)).map(|row| describe(row, &mode, &catalog)).collect();
@@ -728,7 +817,7 @@ pub async fn probe(body: &Value) -> Value {
         if let Ok(store) = crate::tools::core::REPOS.store().await {
             let _ = crate::store::misc::mcp_servers_replace(store, servers.clone()).await;
         }
-        LISTED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        forget_lists();
     }
     let args = body.get("args").cloned().unwrap_or(json!({}));
     let who = body.get("identity").cloned().unwrap_or(json!({}));
@@ -877,6 +966,32 @@ mod tests {
         let theirs = in_chat(&json!({"conv_id": "chat-b"}), async { nested::current_chat() }).await;
         assert_eq!((mine.as_str(), theirs.as_str()), ("chat-a", "chat-b"));
         assert_eq!(in_chat(&json!({}), async { nested::current_chat() }).await, "", "no chat named, no chat");
+    }
+
+    #[test]
+    fn the_index_hits_come_first_and_each_name_is_listed_once() {
+        let hits = vec!["place_actor".to_string(), "workspace_find".to_string()];
+        let by_words = vec!["workspace_find".to_string(), "file_outline".to_string()];
+        assert_eq!(hits_first(hits, by_words.clone()), vec!["place_actor", "workspace_find", "file_outline"]);
+        assert_eq!(hits_first(Vec::new(), by_words.clone()), by_words, "no index: the word order as before");
+    }
+
+    #[test]
+    fn a_miss_names_epics_cached_state_and_unknown_without_one() {
+        assert_eq!(connection_status(None), None);
+        assert_eq!(connection_status(Some(&json!({"epic_mcp_reason": "unreachable"}))), None, "no online answer: unknown");
+        let seen = json!({"epic_mcp_online": false, "epic_mcp_reason": "other_editor", "epic_mcp_url": "http://127.0.0.1:1"});
+        assert_eq!(connection_status(Some(&seen)), Some(json!({"epic_mcp_online": false, "epic_mcp_reason": "other_editor"})));
+        let odd = json!({"epic_mcp_online": true, "epic_mcp_reason": "a provider's own words"});
+        assert_eq!(connection_status(Some(&odd)).unwrap()["epic_mcp_reason"], "unknown", "no provider text is forwarded");
+    }
+
+    #[test]
+    fn an_indexed_tool_row_says_who_provides_it() {
+        assert_eq!(owned_row(&json!({"name": "epic__spawn_actor"}))["owner_label"], "MCP server: epic");
+        let plugin = owned_row(&json!({"name": "media_find", "plugin": "media-kit"}));
+        assert_eq!((&plugin["owner_label"], &plugin["plugin_id"]), (&json!("Plugin: media-kit"), &json!("media-kit")));
+        assert_eq!(owned_row(&json!({"name": "workspace_find"}))["owner_label"], "UEFN Ducky");
     }
 
     #[test]

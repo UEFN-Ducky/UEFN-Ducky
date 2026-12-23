@@ -1,9 +1,7 @@
 //! What a health report says is wrong, in plain words, each with its fix
 //! (`self_health.findings`, `_footprint_findings`). Pure: a report in, sentences out, the
-//! same ones the Python backend writes for the same report.
-//!
-//! ponytail: a full graphics card is not named here yet (`frontend/gpu_memory.py`); the
-//! report's `gpu` is empty until that reader moves.
+//! same ones the Python backend writes for the same report. A full graphics card is named
+//! in the words of the graphics-memory warning (`low_memory::gpu_describe`).
 
 use serde_json::{json, Value};
 
@@ -449,6 +447,13 @@ pub fn findings(snap: &Value, now: f64) -> Vec<Value> {
     if truthy(&snap["ducky_total"]) {
         out.extend(footprint_findings(&snap["ducky_total"], pc));
     }
+    let gpu = Some(&snap["gpu"]).filter(|gpu| gpu.is_object());
+    if let Some(gpu) = gpu.filter(|gpu| crate::app_services::low_memory::gpu_full(Some(gpu))) {
+        let (what, fix) = crate::app_services::low_memory::gpu_describe(gpu);
+        let share = (crate::app_services::low_memory::GPU_FULL_SHARE * 100.0).round();
+        let why = format!("Over {share:.0}% of the graphics card's memory is in use; UEFN then fails with 'Out of video memory'.");
+        out.push(finding("high", what, &why, &fix));
+    }
     if out.iter().all(|found| found["severity"] == "ok") {
         out.push(finding("ok", "Nothing in Ducky looks wrong right now.".into(), "CPU, memory, handles, helpers, sandboxes and terminals are all in their normal range.", ""));
     }
@@ -511,6 +516,18 @@ mod tests {
         let idle = findings(&snap(0), 0.0);
         assert!(idle.iter().any(|f| f["what"] == "Ducky uses CPU while no agent runs: backend 27% of a core."), "{idle:?}");
         assert!(!findings(&snap(1), 0.0).iter().any(|f| pystr(&f["what"]).starts_with("Ducky uses CPU")));
+    }
+
+    #[test]
+    fn a_full_graphics_card_is_high_and_names_who_fills_it() {
+        let card = |share: f64| json!({"pc": {}, "gpu": {"adapter": "RTX", "total_gb": 8.0, "used_gb": 7.6, "share": share, "ducky_gb": 0.1, "top": [{"name": "UnrealEditor-Fortnite", "gb": 7.1}]}});
+        let full = findings(&card(0.95), 0.0);
+        let found = full.iter().find(|f| f["what"] == crate::app_services::low_memory::GPU_TITLE).expect("a full card is a finding");
+        assert_eq!(found["severity"], "high");
+        assert_eq!(found["why"], "Over 90% of the graphics card's memory is in use; UEFN then fails with 'Out of video memory'.");
+        assert_eq!(found["fix"], "UEFN 7.1 of 8 GB dedicated (Ducky 0.1 GB). Lower Engine Scalability or unload regions.");
+        assert!(!findings(&card(0.5), 0.0).iter().any(|f| f["what"] == crate::app_services::low_memory::GPU_TITLE));
+        assert!(!findings(&json!({"pc": {}, "gpu": null}), 0.0).iter().any(|f| f["severity"] == "high"), "no card read: nothing said");
     }
 
     #[test]

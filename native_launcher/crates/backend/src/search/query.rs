@@ -324,6 +324,14 @@ pub async fn search(store: &Store, ask: Ask<'_>, ctx: &Context) -> Result<Vec<Va
     Ok(out)
 }
 
+/// `search_tools`: tool rows only, limited to `allowed` (the caller's catalog); the tool
+/// names, best first.
+pub async fn search_tools(store: &Store, text: &str, allowed: HashSet<String>, limit: usize) -> Result<Vec<String>> {
+    let ask = Ask { text, kinds: TOOL_KINDS.map(String::from).to_vec(), limit, use_keywords: true, use_meaning: true };
+    let ctx = Context { allowed_tools: Some(allowed), ..Context::default() };
+    Ok(search(store, ask, &ctx).await?.iter().filter_map(|row| row["tool"].as_str().map(String::from)).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
