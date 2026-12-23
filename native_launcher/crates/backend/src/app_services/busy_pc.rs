@@ -54,10 +54,6 @@ pub struct Draw {
 }
 
 impl Draw {
-    pub fn light(&self) -> bool {
-        self.light
-    }
-
     /// Light drawing for this sample of the card (`None`: unknown): on from a full card until it
     /// is back under [`ROOM_SHARE`], and always while the window is drawn without the card.
     /// Returns the event to send: every sample while on, once when it ends.
@@ -227,7 +223,7 @@ mod tests {
         assert_eq!(draw.decide(Some(0.85), false), Some(on())); // under full but no room yet: said again
         assert_eq!(draw.decide(Some(0.79), false), Some(off())); // room: said once
         assert_eq!(draw.decide(Some(0.85), false), None); // and 85% alone does not bring it back
-        assert!(!draw.light());
+        assert!(!draw.light);
         assert_eq!(draw.decide(Some(0.95), false), Some(on()));
         assert_eq!(draw.decide(None, false), Some(off())); // card unknown: normal
     }

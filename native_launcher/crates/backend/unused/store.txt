@@ -38,6 +38,7 @@ store/account_rows.rs::PARKED | host: backend/uefn_plugins/scopes.py _claim_lega
 store/account_rows.rs::UNCLAIMED_ROWS | host: backend/uefn_plugins/scopes.py _claim_legacy (account_rows.claim)
 store/account_rows.rs::claim | host: backend/uefn_plugins/scopes.py _claim_legacy calls account_rows.claim; nothing in Rust claims them
 store/automations.rs::archive | test: saves keep versions through archive_in (workflows/store.rs)
+store/automations.rs::copy_versions | test: parity tests' route only; a copied workflow takes its versions along through copy_versions_in (workflows/store.rs)
 store/automations.rs::put | test: legacy rows are only read and claimed now (workflows/store.rs claim_legacy); only tests write them
 store/chat_messages.rs::display_messages | old: the old window's chats/display.py; the Rust window pages rows through api/chats/messages.rs
 store/chats.rs::conv_count | old: api/maintenance.rs finds the projects with chats in one query (SELECT DISTINCT project_id)

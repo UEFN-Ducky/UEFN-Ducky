@@ -18,10 +18,6 @@
 #   later  kept on purpose (say for what)
 #   ?      nobody has looked yet; the check fails while one is left
 
-api/account_vault.rs::OsSeal | os: Linux (and macOS builds), the sealer default_sealer picks off Windows; the whole-app check is built on Windows
-api/account_vault.rs::hello_available | test: only Python's test_browser_vault.py / test_browser_vault_linux.py ever asked it; no screen did
-api/account_vault.rs::keep_logins | old: the page passes the Browser's keepLogins pref to browser_pane_open, and native_launcher/app/src/browser_pane.rs pick_profile decides from it
-api/account_vault.rs::keeps_logins | old: as keep_logins, the page reads the pref itself (plugin-ui/bridge.ts:839)
 api/app_info_panel.rs::create_panel_archive | test: only tests/ensure_panel.rs builds a zip with it; a release's panel-dist.zip is made by the Python build (build/build_exes.py:775, panel_assets.create_panel_archive)
 api/app_info_translation.rs | host: translating the app's words runs in the plugin host (plugin_host/llm.py:105 translate_batch_work -> backend/tools/integrations/translation_service.py run_translate_ui_batch)
 api/health.rs::by_pid | test: only check (the parity route /__rs/health/<what>) reaches it

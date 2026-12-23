@@ -25,13 +25,13 @@ terminals/mod.rs::probe | test: parity test routes
 terminals/mod.rs::routes | test: parity test routes
 terminals/path_env.rs::merge_posix | os: macOS and Linux build a login shell's PATH with it (path_env.rs); on Windows only the parity probe reaches it
 terminals/resource_guard.rs::is_idle | test: only tests read the job's priority back
+terminals/resource_guard.rs::priority | test: as is_idle
 terminals/session.rs::agent | old: Session::guard marks an agent's terminal now; only an agent's terminal has one
 terminals/session.rs::spawn | old: Session::spawn_with_owner does the job; every caller passes an owner
 terminals/shells.rs::available_shells | test: only its tests, as in the Python it came from (frontend/ui_web/terminal/shells.py)
 terminals/tools.rs::RELEASE_SCRIPT | old: tools/panel/release.rs has the same pattern and runs the release-lock check in Rust
 terminals/tools.rs::runs_here | old: tools/mod.rs::table puts tools/panel/release.rs::ducky_terminal_run in place of the terminal's own run, so nothing goes to Python's release lock
 tools/mod.rs::catalog | old: tools::offered builds every list agents see (mcp/dispatch.rs, mcp/plugin_gate.rs, port_mcp); only its test reads catalog
-tools/mod.rs::listing | old: tools::offered, as catalog
 tools/mod.rs::routes | test: parity test routes
 tools/tester/mod.rs::probe | test: parity test routes
 tools/tester/session.rs::teleport_player | host: plugins call teleport_player through the plugin API, which Python still serves (backend/plugin_api.py, backend/tools/tester/session_play.py)

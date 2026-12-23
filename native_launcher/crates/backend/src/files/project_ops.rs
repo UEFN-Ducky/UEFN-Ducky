@@ -5,7 +5,7 @@
 //!
 //! Verse entries move and go through UEFN in the pipeline ([`super::editor`]); their
 //! answers say `via` and Lore drops the pending adds left behind, after the answer
-//! ([`editor::drop_lore_orphans`]). On an island, UEFN
+//! ([`editor::drop_lore_orphans_with`]). On an island, UEFN
 //! assets (`.uasset` / `.umap`) are deleted through the listener first.
 
 use std::collections::HashMap;

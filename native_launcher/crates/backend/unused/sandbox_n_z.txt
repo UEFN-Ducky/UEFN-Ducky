@@ -73,8 +73,6 @@ sandbox/rows.rs::stop_job | old: panel.rs sandbox_stop_container stops through r
 sandbox/rules.rs::Traced | old: the run path turns tracing on itself (mod.rs: trace + rules::DENIALS_ENV, walls/denials.rs report_in and add_to_answer)
 sandbox/rules.rs::can_trace | old: the run path decides tracing itself (mod.rs, walls/denials.rs add_to_answer(fields, None) where walls can't tell)
 sandbox/rules.rs::traced | old: the run path sets trace and the report file itself (mod.rs, walls/denials.rs report_in)
-sandbox/runtimes.rs::SH_LICENSE | later: for the app's third-party notices (busybox-w32's GPL-2.0 licence); nothing reads it yet
-sandbox/runtimes.rs::SH_SOURCE | later: for the app's third-party notices (the source of this busybox-w32 build); nothing reads it yet
 sandbox/runtimes.rs::unzip | old: runtime installs unpack with unzip_into (runtimes.rs)
 sandbox/services.rs::Action | old: service changes go through project_services.rs submit with its Verb (Up, Stop, Build, Update, Restart)
 sandbox/services.rs::Change | later: the change record for an asked-for rollback; a failed update or build falls back to the last good image on its own (project_services.rs last_good), and the panel answers "rollback" with unsupported

@@ -89,25 +89,10 @@ agent/turn/mod.rs::routes | test: the parity test routes
 agent/turn/mod.rs::scripted_turn | test: the parity probe only
 agent/turn/mod.rs::text | test: the parity probe only
 agent/turn/mod.rs::turn_events | test: the parity probe only
-agent/turn/questions.rs::STOPPED | old: tools/panel/ask.rs asks on the windows' question broker (panel_rest/ui_rpc.rs), kept in ducky.db
-agent/turn/questions.rs::answer_of | old: tools/panel/ask.rs asks on the windows' question broker (panel_rest/ui_rpc.rs), kept in ducky.db
-agent/turn/questions.rs::ask | old: tools/panel/ask.rs asks on the windows' question broker (panel_rest/ui_rpc.rs), kept in ducky.db
-agent/turn/questions.rs::drop_for_conv | old: tools/panel/ask.rs asks on the windows' question broker (panel_rest/ui_rpc.rs), kept in ducky.db
-agent/turn/questions.rs::drop_one | old: tools/panel/ask.rs asks on the windows' question broker (panel_rest/ui_rpc.rs), kept in ducky.db
-agent/turn/questions.rs::forget | old: tools/panel/ask.rs asks on the windows' question broker (panel_rest/ui_rpc.rs), kept in ducky.db
-agent/turn/questions.rs::has_open | old: tools/panel/ask.rs asks on the windows' question broker (panel_rest/ui_rpc.rs), kept in ducky.db
-agent/turn/questions.rs::is_answer | old: tools/panel/ask.rs asks on the windows' question broker (panel_rest/ui_rpc.rs), kept in ducky.db
-agent/turn/questions.rs::now | old: tools/panel/ask.rs asks on the windows' question broker (panel_rest/ui_rpc.rs), kept in ducky.db
-agent/turn/questions.rs::pending_question | old: agents.rs::agent_state reads the chat's open question from the windows' question broker (panel_rest/ui_rpc.rs::pending_question)
-agent/turn/questions.rs::pending_questions | old: tools/panel/ask.rs asks on the windows' question broker (panel_rest/ui_rpc.rs), kept in ducky.db
-agent/turn/questions.rs::respond | old: tools/panel/ask.rs asks on the windows' question broker (panel_rest/ui_rpc.rs), kept in ducky.db
-agent/turn/questions.rs::wait | old: tools/panel/ask.rs asks on the windows' question broker (panel_rest/ui_rpc.rs), kept in ducky.db
-agent/turn/questions.rs::wait_for_answers | old: mcp/gates.rs::before waits for the chat's open question before a write
-agent/turn/questions.rs::with_free_text | old: tools/panel/ask.rs asks on the windows' question broker (panel_rest/ui_rpc.rs), kept in ducky.db
+agent/turn/questions.rs | old: tools/panel/ask.rs asks on the windows' question broker (panel_rest/ui_rpc.rs), kept in ducky.db, and agent_state reads a chat's open question from it; only the parity probe uses this one
 agent/turn/run.rs::Ask | old: Ducky's own turn runs its tools through the tool server (chat.rs::McpTools), whose approval cards are tools/panel/permission.rs's; no tool gives the turn an Ask gate
 agent/turn/toolsets.rs::selection_context_text | old: toolsets::select_tools sends a fixed floor; other tools come through ducky_get_tools and the tool index
 agent/turn/toolsets.rs::tools_used_in_history | old: toolsets::select_tools sends a fixed floor; other tools come through ducky_get_tools and the tool index
-agent/turn/video.rs::AUTO_FRAMES_CAP | old: panel_misc/video.rs keeps its own AUTO_FRAMES_CAP for Settings → Videos
 agent_host/attachments.rs::merge_file_text | old: attachments.rs::add_file_blocks joins the files into the message (chat.rs::person_turn)
 agent_host/attachments.rs::probe | test: the parity probe only
 agent_host/batching.rs::has_pending | test: the parity probe and tests; the app's loop stops on Live::is_idle

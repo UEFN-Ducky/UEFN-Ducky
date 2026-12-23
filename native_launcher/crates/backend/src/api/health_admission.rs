@@ -31,7 +31,6 @@ pub const MIN_START_FREE_GB: f64 = 1.5;
 pub const START_FREE_SHARE: f64 = 0.15;
 const FLOOR_EVERY: Duration = Duration::from_secs(10);
 const ROLE_TTL: Duration = Duration::from_secs(10);
-pub const DUCKY_LABEL: &str = low_memory::DUCKY_LABEL;
 
 static RUNNING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
 static ROLES: LazyLock<Mutex<HashMap<String, (Instant, &'static str)>>> = LazyLock::new(Mutex::default);
@@ -217,7 +216,7 @@ mod tests {
         assert_eq!(default_min_free_gb(8.0), 1.5);
         assert_eq!(default_min_free_gb(16.0), 2.4);
         assert_eq!(default_min_free_gb(64.0), 6.0);
-        let rows = || vec![json!({"name": "chrome", "gb": 6.2}), json!({"name": DUCKY_LABEL, "gb": 1.9})];
+        let rows = || vec![json!({"name": "chrome", "gb": 6.2}), json!({"name": low_memory::DUCKY_LABEL, "gb": 1.9})];
         assert!(warning("c", 3.0, 2.4, 16.0, rows).is_none());
         let first = warning("c", 0.6, 2.4, 16.0, rows).unwrap();
         assert_eq!(first["text"], "Low RAM: 0.6 GB of 16 GB free. Biggest users: chrome 6.2 GB, UEFN Ducky + agents 1.9 GB. Agent turns still start (warning line 2.4 GB).");

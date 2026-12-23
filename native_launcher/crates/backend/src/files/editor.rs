@@ -73,26 +73,20 @@ fn tidies() -> MutexGuard<'static, Tidies> {
     TIDY.0.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// `_drop_lore_orphans`: Lore keeps a pending add for a file that is gone, and CheckIn
-/// then fails to hash it. Housekeeping: never fails the file operation, and a project
-/// without `.lore` is left alone.
-///
-/// It runs after the answer, on its own thread: Lore's status scans and hashes the whole
-/// island, asks the server when that fails, and a library call has no time limit and
-/// can't be stopped. One clean-up per island at a time; prefixes queued while one runs
-/// are dropped together by the next. A Check-In waits for it ([`wait_lore_tidy`]).
-pub fn drop_lore_orphans(root: &Path, prefixes: &[String]) {
-    drop_lore_orphans_with(root, prefixes, None);
-}
-
 /// One island's key, the same whichever way its path is spelled (UEFN names it with `\`,
 /// the panel with `/`).
 fn tidy_key(root: &Path) -> String {
     normcase(&real_path(root).to_string_lossy()).trim_end_matches(['\\', '/']).to_string()
 }
 
-/// [`drop_lore_orphans`] on `lore`; None is Lore's library. True when a clean-up was queued
-/// (false: the project has no `.lore`).
+/// `_drop_lore_orphans`: Lore keeps a pending add for a file that is gone, and CheckIn
+/// then fails to hash it. Housekeeping: never fails the file operation. True when a clean-up
+/// was queued (false: the project has no `.lore`). `lore` None is Lore's library.
+///
+/// It runs after the answer, on its own thread: Lore's status scans and hashes the whole
+/// island, asks the server when that fails, and a library call has no time limit and
+/// can't be stopped. One clean-up per island at a time; prefixes queued while one runs
+/// are dropped together by the next. A Check-In waits for it ([`wait_lore_tidy`]).
 pub fn drop_lore_orphans_with(root: &Path, prefixes: &[String], lore: Option<Lore>) -> bool {
     let key = tidy_key(root);
     let root = root.to_string_lossy().into_owned();
@@ -455,7 +449,7 @@ pub mod tests {
         assert!(drop_lore_orphans_with(&root, &["Content/A".into()], Some(lore.clone() as Lore)));
         lore.wait_called();
         let spelled = format!("{}/", root.to_string_lossy().replace('\\', "/").to_uppercase());
-        assert!(!wait_lore_tidy(Path::new(if cfg!(windows) { &spelled } else { root.to_str().unwrap() }), Duration::from_millis(50)));
+        assert!(!wait_lore_tidy(Path::new(if cfg!(windows) { spelled.as_str() } else { root.to_str().unwrap() }), Duration::from_millis(50)));
         drop(let_go);
         assert!(wait_lore_tidy(&root, Duration::from_secs(5)));
         let _ = fs::remove_dir_all(root.join(".lore"));

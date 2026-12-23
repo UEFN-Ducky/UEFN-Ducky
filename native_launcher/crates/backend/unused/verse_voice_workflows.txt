@@ -31,6 +31,8 @@ verse_editor/island_watch.rs::stop | old: the old app never stopped the watch ei
 verse_editor/lore.rs::probe | test: the parity test routes
 verse_editor/lore_ffi.rs::complete | test: only Ffi::revert_local reads it, which only revert_local_commit reaches (see that line)
 verse_editor/lore_host.rs::Scripted | test: the made-up changelist of the probe and the tests
+verse_editor/lore_host.rs::after_asset_gone | old: a deleted asset's pending add is dropped after the answer by files/editor.rs::drop_lore_orphans_with, through drop_missing_orphans
+verse_editor/lore_host.rs::drop_pending_adds | old: as after_asset_gone, for a deleted folder
 verse_editor/lore_host.rs::probe | test: the parity test routes
 verse_editor/lore_host.rs::revert_local | test: only revert_local_commit reaches it (see that line)
 verse_editor/lore_host.rs::revert_local_commit | test: only the parity probe; the old app never called urc/lore_host.py revert_local_commit outside its tests, so no undo in UEFN's source control was lost
