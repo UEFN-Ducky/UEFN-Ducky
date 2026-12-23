@@ -167,24 +167,48 @@ pub fn watch(engine: Arc<VmEngine>) {
     });
 }
 
-static SETTING: Mutex<Option<Duration>> = Mutex::new(None);
+/// How many idle times were applied, and the last one.
+type Slot = Mutex<(u64, Option<Duration>)>;
+
+static SETTING: Slot = Mutex::new((0, None));
 
 /// The idle time Settings named last (`IDLE_AFTER` until it is read).
 pub fn setting() -> Duration {
-    SETTING.lock().ok().and_then(|s| *s).unwrap_or(IDLE_AFTER)
+    SETTING.lock().ok().and_then(|s| s.1).unwrap_or(IDLE_AFTER)
 }
 
-/// Use Settings' idle time (`sandbox::settings::take_effect`): at start-up and after each
-/// save. An engine made later reads it through [`setting`]; a running one changes now.
+/// How many idle times were applied so far: taken before a settings read that runs on its own
+/// task, for [`apply_setting_since`].
+pub fn applied() -> u64 {
+    SETTING.lock().map_or(0, |s| s.0)
+}
+
+/// Use Settings' idle time (`sandbox::settings::take_effect`): after each save. An engine made
+/// later reads it through [`setting`]; a running one changes now.
 pub fn apply_setting(after: Duration) {
-    apply_to(&SETTING, engine::started().map(|e| &**e), after);
+    apply_to(&SETTING, engine::started().map(|e| &**e), after, None);
 }
 
-fn apply_to(slot: &Mutex<Option<Duration>>, engine: Option<&VmEngine>, after: Duration) {
-    *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(after);
+/// [`apply_setting`] for start-up's settings read, begun after `since` applies ([`applied`]).
+/// It runs on its own task, so an idle time applied while it read (a save, the walls review's
+/// 20 s) is newer and stays: the read's older value used to land on it (walls vm-guests
+/// `review_a_stack_keeps_the_vm_up`: `idle_due` false with nothing held, two minutes after
+/// `down`). False when it was left.
+pub fn apply_setting_since(since: u64, after: Duration) -> bool {
+    apply_to(&SETTING, engine::started().map(|e| &**e), after, Some(since))
+}
+
+fn apply_to(slot: &Slot, engine: Option<&VmEngine>, after: Duration, since: Option<u64>) -> bool {
+    // One lock over the check and the engine's change, so two applies land in their order.
+    let mut s = slot.lock().unwrap_or_else(|p| p.into_inner());
+    if since.is_some_and(|since| since != s.0) {
+        return false;
+    }
+    *s = (s.0 + 1, Some(after));
     if let Some(engine) = engine {
         engine.set_idle_time(after);
     }
+    true
 }
 
 /// At start-up: 60 s later, if Ducky's Podman or Lima folder exists, a machine an earlier
@@ -343,18 +367,37 @@ mod tests {
 
     #[test]
     fn saving_30_minutes_changes_the_running_engines_idle_time() {
-        let slot = Mutex::new(None);
+        let slot = Mutex::new((0, None));
         let (e, fake) = engine::tests::engine(Duration::ZERO, Duration::from_secs(10));
-        apply_to(&slot, Some(&e), Duration::from_secs(30 * 60));
-        assert_eq!(*slot.lock().unwrap(), Some(Duration::from_secs(30 * 60)), "an engine made later reads it");
+        assert!(apply_to(&slot, Some(&e), Duration::from_secs(30 * 60), None));
+        assert_eq!(slot.lock().unwrap().1, Some(Duration::from_secs(30 * 60)), "an engine made later reads it");
         assert_eq!(e.ensure_ready(), Ok(()));
         let t0 = Instant::now();
         assert!(!e.stop_if_idle(t0 + Duration::from_secs(11 * 60)), "ten minutes is no longer the idle time");
         assert!(e.stop_if_idle(t0 + Duration::from_secs(31 * 60)));
         assert_eq!(fake.stops.load(std::sync::atomic::Ordering::SeqCst), 1);
         // No engine yet: only the slot changes.
-        apply_to(&slot, None, Duration::from_secs(60));
-        assert_eq!(*slot.lock().unwrap(), Some(Duration::from_secs(60)));
+        assert!(apply_to(&slot, None, Duration::from_secs(60), None));
+        assert_eq!(slot.lock().unwrap().1, Some(Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn start_ups_settings_read_never_lands_on_an_idle_time_set_while_it_read() {
+        let slot = Mutex::new((0, None));
+        let (e, fake) = engine::tests::engine(Duration::ZERO, Duration::from_secs(10));
+        // Start-up counts, then reads the settings on its own task; meanwhile 20 s is applied.
+        let since = slot.lock().unwrap().0;
+        assert!(apply_to(&slot, Some(&e), Duration::from_secs(20), None));
+        // The read ends with the saved 10 minutes: older than the 20 s, so it is left.
+        assert!(!apply_to(&slot, Some(&e), IDLE_AFTER, Some(since)), "the read began before the 20 s");
+        assert_eq!(slot.lock().unwrap().1, Some(Duration::from_secs(20)));
+        assert_eq!(e.ensure_ready(), Ok(()));
+        assert!(e.stop_if_idle(Instant::now() + Duration::from_secs(21)), "the engine still stops after 20 s");
+        assert_eq!(fake.stops.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // Nothing applied while it read: start-up's value counts.
+        let since = slot.lock().unwrap().0;
+        assert!(apply_to(&slot, None, IDLE_AFTER, Some(since)));
+        assert_eq!(slot.lock().unwrap().1, Some(IDLE_AFTER));
     }
 
     #[test]

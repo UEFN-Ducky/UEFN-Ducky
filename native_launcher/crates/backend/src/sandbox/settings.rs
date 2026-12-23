@@ -67,6 +67,15 @@ pub fn take_effect(saved: &SandboxSettings) {
     super::vm::idle::apply_setting(saved.idle_stop);
 }
 
+/// [`take_effect`] for start-up's read, begun after `since` idle applies (`vm::idle::applied`):
+/// an idle time applied while it read is newer and stays (`vm::idle::apply_setting_since`).
+pub fn take_effect_since(saved: &SandboxSettings, since: u64) {
+    super::project_services::set_containers_budget(saved.containers);
+    super::project_services::set_clusters_budget(saved.clusters);
+    super::vm::apply_containers_budget(saved.containers);
+    super::vm::idle::apply_setting_since(since, saved.idle_stop);
+}
+
 /// The checked values of a `sandbox_set_budget` patch, or the refusal.
 pub fn checked(patch: &Value) -> Result<Map<String, Value>, String> {
     let patch = patch.as_object().filter(|p| !p.is_empty()).ok_or("patch must be a non-empty object")?;
