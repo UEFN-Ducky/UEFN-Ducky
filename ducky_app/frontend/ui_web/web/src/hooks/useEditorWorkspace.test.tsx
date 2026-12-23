@@ -80,6 +80,40 @@ it("never saves the empty pre-restore state, and saves once the snapshot is appl
   expect(api.save_editor_workspace.mock.calls[0]![0].openTabs).toHaveLength(2);
 });
 
+it("Settings that opened by itself joins the saved tabs; a tab the person opened keeps them away", async () => {
+  // A signed-out start opens Settings on Ducky Account before the saved tabs are read.
+  const { _resetWorkspaceSyncForTests } = await import("./useEditorWorkspace");
+  const settings: EditorTab = { id: "settings:main", kind: "settings", name: "Settings" };
+  _resetWorkspaceSyncForTests();
+  const first = render(`signed-out-${Math.random()}`, false);
+  first.rerender({ foldersLoaded: true, openTabs: [settings] });
+  await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+  const [tabs, layout] = first.initLayoutState.mock.calls[0]!;
+  expect(tabs.map((t: EditorTab) => t.id)).toEqual(["chat:c1", "file:a.verse", "settings:main"]);
+  const group = layout.groups[layout.focusedGroupId];
+  expect(group.tabIds).toEqual(["chat:c1", "file:a.verse", "settings:main"]);
+  expect(group.activeTabId).toBe("settings:main");
+  first.unmount();
+
+  _resetWorkspaceSyncForTests();
+  const second = render(`person-${Math.random()}`, false);
+  second.rerender({ foldersLoaded: true, openTabs: [{ id: "file:b.verse", kind: "file", path: "b.verse", name: "b.verse" }, settings] });
+  await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+  expect(second.initLayoutState).not.toHaveBeenCalled();
+});
+
+it("a saved Settings tab is not opened twice, and with nothing saved Settings stays alone", async () => {
+  const { withOpenedTabs } = await import("./useEditorWorkspace");
+  const settings: EditorTab = { id: "settings:main", kind: "settings", name: "Settings" };
+  const saved = { openTabs: [settings, ...savedTabs], layout: createDefaultLayout(["settings:main", "chat:c1", "file:a.verse"]) };
+  const joined = withOpenedTabs(saved, [settings]);
+  expect(joined.openTabs.map((t) => t.id)).toEqual(["settings:main", "chat:c1", "file:a.verse"]);
+  expect(Object.values(joined.layout.groups)[0]!.activeTabId).toBe("settings:main");
+  const alone = withOpenedTabs({ openTabs: [], layout: createEmptyLayout() }, [settings]);
+  expect(Object.values(alone.layout.groups).flatMap((g) => g.tabIds)).toEqual(["settings:main"]);
+  expect(withOpenedTabs(saved, [])).toBe(saved);
+});
+
 it("retries a restore that was cancelled before the snapshot was applied", async () => {
   const slug = `flap-${Math.random()}`;
   let release!: (v: unknown) => void;

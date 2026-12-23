@@ -28,6 +28,19 @@ describe("shouldOpenCreatedChat", () => {
     expect(shouldOpenCreatedChat({ type: "chats_changed", conv_id: "g1", open: false })).toBe(false);
     expect(shouldOpenCreatedChat({ type: "chats_changed", open: false })).toBe(false);
   });
+
+  it("a page that loads again opens no chat made before it, but lists it", () => {
+    vi.useFakeTimers();
+    const load = vi.fn().mockResolvedValue(undefined);
+    const onCreated = vi.fn();
+    renderHook(() => useChatsChanged(load, onCreated));
+    emit({ type: "chats_changed", conv_id: "made-before", replayed: true });
+    expect(onCreated).not.toHaveBeenCalled();
+    emit({ type: "chats_changed", conv_id: "made-now", title: "New" });
+    expect(onCreated.mock.calls.map(([chat]) => chat.id)).toEqual(["made-now"]);
+    act(() => { vi.advanceTimersByTime(RELOAD_BATCH_MS); });
+    expect(load).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("useChatsChanged batching", () => {

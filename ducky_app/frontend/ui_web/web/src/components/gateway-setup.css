@@ -337,7 +337,8 @@
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  height: 100%;
+  /* Not `height`: in a small window the centred content then ran out of the top, title first. */
+  min-height: 100%;
   text-align: center;
 }
 

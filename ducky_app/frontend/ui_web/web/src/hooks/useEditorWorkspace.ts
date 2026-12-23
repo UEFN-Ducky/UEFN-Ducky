@@ -36,8 +36,10 @@ export function workspaceSyncKey(tabs: EditorTab[], layout: EditorLayoutState): 
   return JSON.stringify({ tabs: shared.map((t) => [t.id, t.kind, t.path ?? ""]), groups });
 }
 
+/** As a page that just loaded: nothing restored, nothing saved yet. */
 export function _resetWorkspaceSyncForTests() {
   _lastSyncedJson = "";
+  _restoredWorkspaceSlug = null;
 }
 
 /** Another page's tabs, keeping this page's own terminals (a terminal tab is never shared). */
@@ -57,6 +59,34 @@ export function withLocalTerminals(
   return {
     openTabs: [...synced.openTabs, ...terminals],
     layout: { ...layout, groups: { ...layout.groups, [gid]: { ...group, tabIds: [...group.tabIds, ...terminals.map((t) => t.id)] } } },
+  };
+}
+
+/**
+ * The saved tabs with `opened` (tabs this page opened by itself while they were still being
+ * read) after them in the focused group, the last of `opened` in front.
+ */
+export function withOpenedTabs(
+  saved: { openTabs: EditorTab[]; layout: EditorLayoutState },
+  opened: EditorTab[],
+): { openTabs: EditorTab[]; layout: EditorLayoutState } {
+  const front = opened[opened.length - 1];
+  if (!front) return saved;
+  const fresh = opened.filter((t) => !saved.openTabs.some((s) => s.id === t.id));
+  const openTabs = [...saved.openTabs, ...fresh];
+  const { layout } = saved;
+  // Where the front tab already is, else the focused group.
+  const holder = Object.keys(layout.groups).find((id) => layout.groups[id]!.tabIds.includes(front.id));
+  const gid = holder ?? (layout.groups[layout.focusedGroupId] ? layout.focusedGroupId : Object.keys(layout.groups)[0]);
+  if (!saved.openTabs.length || !gid) return { openTabs, layout: createDefaultLayout(openTabs.map((t) => t.id)) };
+  const group = layout.groups[gid]!;
+  return {
+    openTabs,
+    layout: {
+      ...layout,
+      groups: { ...layout.groups, [gid]: { ...group, tabIds: [...group.tabIds, ...fresh.map((t) => t.id)], activeTabId: front.id } },
+      focusedGroupId: gid,
+    },
   };
 }
 
@@ -336,12 +366,15 @@ export function useEditorWorkspace({
 
         // User may have opened/moved tabs (incl. into focus) while we awaited disk.
         // Stomping main openTabs re-claims those ids and destroys the focus window.
-        const applyFromDisk =
-          switchingProject || stateRef.current.openTabs.length === 0;
+        // Settings alone is no such case: a signed-out start opens it by itself, and until
+        // Dec 2026 that cost every saved tab. It joins them.
+        const opened = switchingProject ? [] : stateRef.current.openTabs;
+        const applyFromDisk = opened.every((t) => t.kind === "settings");
         settled = true;
         if (!applyFromDisk) return;
 
-        initLayoutState(validated.openTabs, validated.layout);
+        const next = withOpenedTabs(validated, opened);
+        initLayoutState(next.openTabs, next.layout);
 
         if (focusWindows.length > 0) {
           const chatIds = new Set(allChatsRef.current.map((c) => c.id));

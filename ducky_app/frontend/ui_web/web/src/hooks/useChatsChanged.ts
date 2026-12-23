@@ -17,9 +17,11 @@ export function requestReloadDuckies(): void {
   window.dispatchEvent(new Event(RELOAD_DUCKIES_EVENT));
 }
 
-/** Sidebar reload is always ok; opening a tab is not (pipeline hubs stay in the list). */
+/** Sidebar reload is always ok; opening a tab is not (pipeline hubs stay in the list). A page
+ * that loads again hears of the chats made before it (`replayed`): opening one of those kept
+ * the saved tabs from coming back after a crash or a reload. */
 export function shouldOpenCreatedChat(event: AgentEvent): boolean {
-  return event.type === "chats_changed" && Boolean(event.conv_id) && event.open !== false;
+  return event.type === "chats_changed" && Boolean(event.conv_id) && event.open !== false && !event.replayed;
 }
 
 /** Reload sidebar when MCP tools or linked agents create conversations. Chats and
