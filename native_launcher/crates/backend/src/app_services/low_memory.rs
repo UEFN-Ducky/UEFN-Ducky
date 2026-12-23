@@ -10,12 +10,20 @@
 //! - a stronger alert below [`RUN_GB`], which never waits for the warning's quiet time and
 //!   repeats at most every [`RUN_EVERY_S`].
 //!
-//! Each names the three programs using the most memory. Settings > General > PC memory
-//! warnings (`pc_memory_warnings`) turns them off; the quiet times still run, so turning
-//! them back on doesn't release a backlog.
+//! Each names the three programs using the most memory.
+//!
+//! Graphics memory (`frontend/gpu_memory.py` and `check_gpu`): when the main card is
+//! [`GPU_FULL_SHARE`] full, one calm alert per spell says who fills it (UEFN, usually) and
+//! how little Ducky holds. A spell ends only after [`GPU_CALM_S`] under [`GPU_CALM_SHARE`],
+//! and alerts are at least [`GPU_EVERY_S`] apart. Each spell counts `pc.gpu_full`, muted or
+//! not. [`gpu_read`] is the one measurement: `busy_pc` reads the card with it too.
+//!
+//! Settings > General > PC memory warnings (`pc_memory_warnings`) turns both off; the quiet
+//! times still run, so turning them back on doesn't release a backlog.
 //!
 //! ponytail: Python also freed Ducky's own leftovers first and added a "UEFN grew" line
-//! from the editor gateway; neither has a Rust port, and the second would ask UEFN.
+//! from the editor gateway; neither has a Rust port, and the second would ask UEFN. Linux
+//! reads only amdgpu's sysfs files (Python also asked NVIDIA's NVML).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -51,6 +59,14 @@ const NOT_PROGRAMS: [&str; 6] = ["system", "registry", "memory compression", "se
 /// The usage event's only detail: how much was free, never which programs.
 const FREE_BUCKETS: [(f64, &str); 5] = [(0.5, "under_0_5gb"), (1.0, "under_1gb"), (1.5, "under_1_5gb"), (2.0, "under_2gb"), (4.0, "under_4gb")];
 const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+/// Of the card's dedicated memory: full, and one alert per spell.
+pub const GPU_FULL_SHARE: f64 = 0.90;
+/// Nov 18 2026: a dip to 89% and back to 92% alerted again. The spell ends only after
+/// GPU_CALM_S under GPU_CALM_SHARE.
+pub const GPU_CALM_SHARE: f64 = 0.80;
+pub const GPU_CALM_S: f64 = 300.0;
+pub const GPU_EVERY_S: f64 = 1800.0;
+pub const GPU_TITLE: &str = "UEFN is nearly out of graphics memory";
 
 /// What one memory reading calls for.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -113,14 +129,27 @@ pub fn free_bucket(free: f64) -> &'static str {
     FREE_BUCKETS.iter().find(|(bound, _)| free < *bound).map_or("4gb_plus", |(_, label)| *label)
 }
 
+fn round_to(value: f64, places: i32) -> f64 {
+    let scale = 10f64.powi(places);
+    (value * scale).round_ties_even() / scale
+}
+
 fn gb1(bytes: u64) -> f64 {
-    (bytes as f64 / GB * 10.0).round_ties_even() / 10.0
+    round_to(bytes as f64 / GB, 1)
+}
+
+fn strip_exe(name: &str) -> &str {
+    let cut = name.len().saturating_sub(4);
+    if name.is_char_boundary(cut) && name[cut..].eq_ignore_ascii_case(".exe") {
+        &name[..cut]
+    } else {
+        name
+    }
 }
 
 /// A program's name as the person knows it: no ".exe", and UEFN for Unreal Editor for Fortnite.
 fn program_name(name: &str) -> String {
-    let cut = name.len().saturating_sub(4);
-    let bare = if name.is_char_boundary(cut) && name[cut..].eq_ignore_ascii_case(".exe") { &name[..cut] } else { name };
+    let bare = strip_exe(name);
     if bare.to_lowercase().starts_with("unrealeditorfortnite") {
         return "UEFN".into();
     }
@@ -233,6 +262,385 @@ fn full_pressure(text: &str) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// One spell of a full graphics card, between readings.
+#[derive(Default)]
+pub struct GpuSpell {
+    warned: bool,
+    calm_since: Option<f64>,
+    last_alert: Option<f64>,
+}
+
+impl GpuSpell {
+    /// One reading of how full the card is (`None`: unknown). True when a new spell began:
+    /// count it, and alert when [`GpuSpell::may_alert`] says so.
+    pub fn check(&mut self, now: f64, share: Option<f64>) -> bool {
+        let Some(share) = share else { return false };
+        if share < GPU_FULL_SHARE {
+            if share < GPU_CALM_SHARE {
+                let since = *self.calm_since.get_or_insert(now);
+                if now - since >= GPU_CALM_S {
+                    self.warned = false;
+                }
+            } else {
+                self.calm_since = None;
+            }
+            return false;
+        }
+        self.calm_since = None;
+        !std::mem::replace(&mut self.warned, true)
+    }
+
+    /// At most one alert every [`GPU_EVERY_S`]; true takes the slot.
+    pub fn may_alert(&mut self, now: f64) -> bool {
+        if self.last_alert.is_some_and(|at| now - at < GPU_EVERY_S) {
+            return false;
+        }
+        self.last_alert = Some(now);
+        true
+    }
+}
+
+/// The main graphics card as the OS reports it: dedicated memory, the OS budget, what is in
+/// use, and each program's share where the OS splits it (`(pid, bytes)`, first seen first).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GpuRaw {
+    pub name: String,
+    pub dedicated: u64,
+    pub budget: u64,
+    pub used: Option<u64>,
+    pub per_pid: Vec<(i64, u64)>,
+}
+
+/// `gpu_memory.read`'s answer from a raw reading: `{adapter, total_gb, budget_gb, used_gb,
+/// share, ducky_gb, top: [{name, gb}]}`; None when the card's use is unknown. Ducky's share
+/// is its own tree's (another app's WebView2 is not Ducky).
+pub fn gpu_info(raw: &GpuRaw, procs: &Table, me: i64, top: usize) -> Option<Value> {
+    let summed: u64 = raw.per_pid.iter().map(|(_, size)| size).sum();
+    let used = raw.used.filter(|used| *used > 0).or(Some(summed).filter(|sum| *sum > 0))?;
+    if raw.dedicated == 0 {
+        return None;
+    }
+    let mine: HashSet<i64> =
+        if raw.per_pid.is_empty() { HashSet::new() } else { crate::proc::tree(procs, launcher_of(procs, me).unwrap_or(me)).into_iter().collect() };
+    let ducky: u64 = raw.per_pid.iter().filter(|(pid, _)| mine.contains(pid)).map(|(_, size)| size).sum();
+    let mut order: Vec<(String, u64)> = Vec::new();
+    for (pid, size) in &raw.per_pid {
+        let name = procs.get(pid).map(|proc| strip_exe(&proc.name).to_string()).filter(|name| !name.is_empty()).unwrap_or_else(|| format!("pid {pid}"));
+        match order.iter_mut().find(|(have, _)| *have == name) {
+            Some(row) => row.1 += size,
+            None => order.push((name, *size)),
+        }
+    }
+    order.sort_by(|a, b| b.1.cmp(&a.1));
+    let rows: Vec<Value> = order.into_iter().take(top).map(|(name, size)| json!({"name": name, "gb": gb1(size)})).collect();
+    Some(json!({
+        "adapter": raw.name,
+        "total_gb": gb1(raw.dedicated),
+        "budget_gb": gb1(raw.budget),
+        "used_gb": gb1(used),
+        "share": round_to(used as f64 / raw.dedicated as f64, 3),
+        "ducky_gb": round_to(ducky as f64 / GB, 2),
+        "top": rows,
+    }))
+}
+
+/// How full the card is (0..1) in a [`gpu_info`] answer.
+pub fn gpu_share(info: &Value) -> Option<f64> {
+    info.get("share").and_then(Value::as_f64)
+}
+
+/// True when the card is [`GPU_FULL_SHARE`] full.
+pub fn gpu_full(info: Option<&Value>) -> bool {
+    info.and_then(gpu_share).is_some_and(|share| share >= GPU_FULL_SHARE)
+}
+
+/// (title, body), the body under 160 characters: "UEFN 7.1 of 8 GB dedicated (Ducky 0.1 GB).
+/// Lower Engine Scalability or unload regions." (the top user first, UEFN by that name).
+pub fn gpu_describe(info: &Value) -> (String, String) {
+    let lead = info["top"].get(0).unwrap_or(&Value::Null);
+    let name = lead["name"].as_str().unwrap_or_default();
+    let uefn = name.to_lowercase().starts_with("unrealeditor");
+    let who: String = if uefn { "UEFN".into() } else if name.is_empty() { "Graphics".into() } else { name.chars().take(30).collect() };
+    let gb = lead["gb"].as_f64().filter(|gb| *gb != 0.0).or_else(|| info["used_gb"].as_f64()).unwrap_or(0.0);
+    let total = info["total_gb"].as_f64().unwrap_or(0.0);
+    let ducky = info["ducky_gb"].as_f64().unwrap_or(0.0);
+    let fix = if uefn { "Lower Engine Scalability or unload regions." } else { "Close games, video or 3D browser tabs." };
+    (GPU_TITLE.into(), format!("{who} {gb} of {total} GB dedicated (Ducky {ducky:.1} GB). {fix}"))
+}
+
+/// The calm graphics-memory alert (level info, never the red error).
+pub fn gpu_alert(info: &Value) -> Alert {
+    let (title, body) = gpu_describe(info);
+    Alert {
+        title,
+        status: "Graphics memory is almost full.".into(),
+        level: "info".into(),
+        kind: "settings".into(),
+        target_id: WARNINGS_TAB.into(),
+        detail: format!("{body} Save in UEFN. {WHERE_TO_TURN_OFF}"),
+    }
+}
+
+/// The main card read from the OS (DXGI and the GPU performance counters on Windows,
+/// amdgpu's sysfs files on Linux). Never asks UEFN. Blocks.
+#[cfg(windows)]
+pub fn gpu_raw() -> Option<GpuRaw> {
+    win::raw()
+}
+
+/// The main card read from the OS (amdgpu's sysfs files on Linux). Blocks.
+#[cfg(not(windows))]
+pub fn gpu_raw() -> Option<GpuRaw> {
+    if cfg!(target_os = "linux") {
+        amd_raw(std::path::Path::new("/sys/class/drm"))
+    } else {
+        None
+    }
+}
+
+/// [`gpu_raw`] as [`gpu_info`] gives it, with the process list read only when the OS split
+/// the card by program. The one graphics measurement (this file and `busy_pc`). Blocks.
+pub fn gpu_read() -> Option<Value> {
+    let raw = gpu_raw()?;
+    let procs = if raw.per_pid.is_empty() { Table::new() } else { crate::proc::table() };
+    gpu_info(&raw, &procs, i64::from(std::process::id()), 3)
+}
+
+/// The amdgpu card with the most VRAM under `drm` (`card*/device/mem_info_vram_{total,used}`);
+/// no per-program split.
+#[allow(clippy::disallowed_methods)]
+#[cfg_attr(windows, allow(dead_code))]
+fn amd_raw(drm: &std::path::Path) -> Option<GpuRaw> {
+    let mut cards: Vec<std::path::PathBuf> = std::fs::read_dir(drm)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("card"))
+        .map(|entry| entry.path())
+        .collect();
+    cards.sort();
+    let number = |path: std::path::PathBuf| std::fs::read_to_string(path).ok()?.trim().parse::<u64>().ok();
+    let mut best: Option<GpuRaw> = None;
+    for card in cards {
+        let device = card.join("device");
+        let (Some(total), Some(used)) = (number(device.join("mem_info_vram_total")), number(device.join("mem_info_vram_used"))) else { continue };
+        if total > 0 && best.as_ref().is_none_or(|best| total > best.dedicated) {
+            let name = format!("AMD {}", card.file_name().unwrap_or_default().to_string_lossy());
+            // The card's own total stands in for Windows' OS budget (Linux keeps none).
+            best = Some(GpuRaw { name, dedicated: total, budget: total, used: Some(used), per_pid: Vec::new() });
+        }
+    }
+    best
+}
+
+/// Windows' own numbers for the main card: DXGI names it (most dedicated memory, not a
+/// software adapter) with its LUID and OS budget; the "GPU Adapter Memory" and "GPU Process
+/// Memory" performance counters (Dedicated Usage) of that LUID give the PC-wide use and each
+/// program's share. Plain FFI on dxgi.dll and pdh.dll, as `gpu_memory.py` called them.
+#[cfg(windows)]
+#[allow(dead_code, non_snake_case)]
+mod win {
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+    use std::sync::LazyLock;
+
+    use regex::Regex;
+
+    use super::GpuRaw;
+
+    #[repr(C)]
+    struct Guid(u32, u16, u16, [u8; 8]);
+    const IID_FACTORY1: Guid = Guid(0x770a_ae78, 0xf26f, 0x4dba, [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87]);
+    const IID_ADAPTER3: Guid = Guid(0x6459_67a4, 0x1392, 0x4310, [0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd]);
+    const SOFTWARE_ADAPTER: u32 = 2;
+    const PDH_FMT_LARGE: u32 = 0x400;
+
+    /// `DXGI_ADAPTER_DESC1`.
+    #[repr(C)]
+    struct AdapterDesc1 {
+        description: [u16; 128],
+        vendor: u32,
+        device: u32,
+        subsys: u32,
+        revision: u32,
+        dedicated_video: usize,
+        dedicated_system: usize,
+        shared_system: usize,
+        luid_low: u32,
+        luid_high: i32,
+        flags: u32,
+    }
+
+    /// `DXGI_QUERY_VIDEO_MEMORY_INFO`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct MemoryInfo {
+        budget: u64,
+        usage: u64,
+        available: u64,
+        reservation: u64,
+    }
+
+    /// `PDH_FMT_COUNTERVALUE_ITEM_W` read as a large value.
+    #[repr(C)]
+    struct FmtItem {
+        name: *const u16,
+        status: u32,
+        large: i64,
+    }
+
+    #[link(name = "dxgi")]
+    extern "system" {
+        fn CreateDXGIFactory1(riid: *const Guid, factory: *mut *mut c_void) -> i32;
+    }
+
+    #[link(name = "pdh")]
+    extern "system" {
+        fn PdhOpenQueryW(source: *const u16, user: usize, query: *mut *mut c_void) -> u32;
+        fn PdhAddEnglishCounterW(query: *mut c_void, path: *const u16, user: usize, counter: *mut *mut c_void) -> u32;
+        fn PdhCollectQueryData(query: *mut c_void) -> u32;
+        fn PdhGetFormattedCounterArrayW(counter: *mut c_void, format: u32, size: *mut u32, count: *mut u32, items: *mut FmtItem) -> u32;
+        fn PdhCloseQuery(query: *mut c_void) -> u32;
+    }
+
+    type QueryFn = unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
+    type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
+    type EnumFn = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+    type DescFn = unsafe extern "system" fn(*mut c_void, *mut AdapterDesc1) -> i32;
+    type MemoryFn = unsafe extern "system" fn(*mut c_void, u32, i32, *mut MemoryInfo) -> i32;
+
+    /// Slot `index` of a live COM object's vtable.
+    unsafe fn slot(obj: *mut c_void, index: usize) -> *const c_void {
+        let vtable = *(obj as *const *const *const c_void);
+        *vtable.add(index)
+    }
+
+    unsafe fn release(obj: *mut c_void) {
+        if !obj.is_null() {
+            let release = std::mem::transmute::<*const c_void, ReleaseFn>(slot(obj, 2));
+            release(obj);
+        }
+    }
+
+    struct Adapter {
+        name: String,
+        dedicated: u64,
+        budget: u64,
+        luid: String,
+    }
+
+    /// The main hardware adapter: IDXGIFactory1::EnumAdapters1 (slot 12), GetDesc1 (10),
+    /// IDXGIAdapter3::QueryVideoMemoryInfo (14, node 0, the local segment).
+    fn adapter() -> Option<Adapter> {
+        // SAFETY: each object is used only while its own reference is held, and released once.
+        unsafe {
+            let mut factory = null_mut();
+            if CreateDXGIFactory1(&IID_FACTORY1, &mut factory) != 0 || factory.is_null() {
+                return None;
+            }
+            let enum_adapters = std::mem::transmute::<*const c_void, EnumFn>(slot(factory, 12));
+            let mut best: Option<Adapter> = None;
+            for index in 0..8 {
+                let mut adapter = null_mut();
+                if enum_adapters(factory, index, &mut adapter) != 0 || adapter.is_null() {
+                    break;
+                }
+                let mut desc: AdapterDesc1 = std::mem::zeroed();
+                let get_desc = std::mem::transmute::<*const c_void, DescFn>(slot(adapter, 10));
+                let bigger = |dedicated: u64| best.as_ref().is_none_or(|best| dedicated > best.dedicated);
+                if get_desc(adapter, &mut desc) == 0 && desc.flags & SOFTWARE_ADAPTER == 0 && bigger(desc.dedicated_video as u64) {
+                    let mut budget = 0;
+                    let mut adapter3 = null_mut();
+                    let query = std::mem::transmute::<*const c_void, QueryFn>(slot(adapter, 0));
+                    if query(adapter, &IID_ADAPTER3, &mut adapter3) == 0 && !adapter3.is_null() {
+                        let mut info = MemoryInfo::default();
+                        let memory = std::mem::transmute::<*const c_void, MemoryFn>(slot(adapter3, 14));
+                        if memory(adapter3, 0, 0, &mut info) == 0 {
+                            budget = info.budget;
+                        }
+                        release(adapter3);
+                    }
+                    let len = desc.description.iter().position(|c| *c == 0).unwrap_or(desc.description.len());
+                    best = Some(Adapter {
+                        name: String::from_utf16_lossy(&desc.description[..len]),
+                        dedicated: desc.dedicated_video as u64,
+                        budget,
+                        luid: format!("luid_0x{:08x}_0x{:08x}", desc.luid_high as u32, desc.luid_low),
+                    });
+                }
+                release(adapter);
+            }
+            release(factory);
+            best
+        }
+    }
+
+    /// Each instance's value of one wildcard counter, in the order PDH lists them.
+    fn counter_values(path: &str) -> Vec<(String, i64)> {
+        let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+        let mut out = Vec::new();
+        // SAFETY: the query lives until PdhCloseQuery; the array buffer is 8-byte aligned and
+        // as large as PDH asked for; names point into that buffer.
+        unsafe {
+            let mut query = null_mut();
+            if PdhOpenQueryW(null(), 0, &mut query) != 0 {
+                return out;
+            }
+            let mut counter = null_mut();
+            if PdhAddEnglishCounterW(query, wide.as_ptr(), 0, &mut counter) == 0 && PdhCollectQueryData(query) == 0 {
+                let (mut size, mut count) = (0u32, 0u32);
+                PdhGetFormattedCounterArrayW(counter, PDH_FMT_LARGE, &mut size, &mut count, null_mut());
+                if size > 0 {
+                    let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+                    let items = buf.as_mut_ptr().cast::<FmtItem>();
+                    if PdhGetFormattedCounterArrayW(counter, PDH_FMT_LARGE, &mut size, &mut count, items) == 0 {
+                        for index in 0..count as usize {
+                            let item = &*items.add(index);
+                            // PDH_CSTATUS_VALID_DATA, PDH_CSTATUS_NEW_DATA.
+                            if !item.name.is_null() && item.status <= 1 {
+                                let len = (0..).take_while(|at| *item.name.add(*at) != 0).count();
+                                out.push((String::from_utf16_lossy(std::slice::from_raw_parts(item.name, len)), item.large));
+                            }
+                        }
+                    }
+                }
+            }
+            PdhCloseQuery(query);
+        }
+        out
+    }
+
+    static PROCESS_INSTANCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^pid_(\d+)_(luid_0x[0-9a-f]+_0x[0-9a-f]+)").expect("instance pattern"));
+
+    /// (the adapter's dedicated use, each program's) on the adapter with this LUID.
+    fn counters(luid: &str) -> (Option<u64>, Vec<(i64, u64)>) {
+        let adapter: i64 = counter_values(r"\GPU Adapter Memory(*)\Dedicated Usage")
+            .into_iter()
+            .filter(|(name, _)| name.to_lowercase().starts_with(luid))
+            .map(|(_, value)| value)
+            .sum();
+        let mut per_pid: Vec<(i64, u64)> = Vec::new();
+        for (name, value) in counter_values(r"\GPU Process Memory(*)\Dedicated Usage") {
+            let name = name.to_lowercase();
+            let Some(hit) = PROCESS_INSTANCE.captures(&name) else { continue };
+            let (Ok(pid), Ok(size)) = (hit[1].parse::<i64>(), u64::try_from(value)) else { continue };
+            if &hit[2] != luid || size == 0 {
+                continue;
+            }
+            match per_pid.iter_mut().find(|(have, _)| *have == pid) {
+                Some(row) => row.1 += size,
+                None => per_pid.push((pid, size)),
+            }
+        }
+        (u64::try_from(adapter).ok().filter(|used| *used > 0), per_pid)
+    }
+
+    pub fn raw() -> Option<GpuRaw> {
+        let adapter = adapter().filter(|adapter| adapter.dedicated > 0)?;
+        let (used, per_pid) = counters(&adapter.luid);
+        Some(GpuRaw { name: adapter.name, dedicated: adapter.dedicated, budget: adapter.budget, used, per_pid })
+    }
+}
+
 /// The `pc_memory_warnings` setting; on unless the person turned it off (or it can't be read).
 pub async fn warnings_on(api: &Api) -> bool {
     match crate::api::settings::load(api).await {
@@ -261,15 +669,27 @@ async fn biggest_now() -> Vec<(String, f64)> {
     tokio::task::spawn_blocking(move || biggest(&crate::proc::table(), me, 3)).await.unwrap_or_default()
 }
 
+/// Graphics memory first (as Python did): one count per spell, one calm alert when allowed.
+async fn check_gpu(api: &Api, spell: &mut GpuSpell, now: f64) {
+    let info = tokio::task::spawn_blocking(gpu_read).await.ok().flatten();
+    let Some(info) = info.filter(|info| spell.check(now, gpu_share(info))) else { return };
+    let on = warnings_on(api).await;
+    crate::api::usage_events::gpu_full(api, &info, !on).await;
+    if on && spell.may_alert(now) {
+        notify::alert(api, gpu_alert(&info));
+    }
+}
+
 /// The warnings' own loop, started once per app start; its own timer.
 pub fn start(api: Arc<Api>) {
     tokio::spawn(async move {
         let clock = Instant::now();
-        let mut ram = Ram::default();
+        let (mut ram, mut spell) = (Ram::default(), GpuSpell::default());
         let mut tick = tokio::time::interval(Duration::from_secs_f64(EVERY_S));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
+            check_gpu(&api, &mut spell, clock.elapsed().as_secs_f64()).await;
             let Some((free, total, stalled)) = read_ram().await else { continue };
             let Some(warning) = ram.check(clock.elapsed().as_secs_f64(), free, total, stalled) else { continue };
             if !warnings_on(&api).await {
@@ -489,5 +909,135 @@ mod tests {
         assert_eq!(free_bucket(1.1), "under_1_5gb");
         assert_eq!(free_bucket(3.9), "under_4gb");
         assert_eq!(free_bucket(12.0), "4gb_plus");
+    }
+
+    /// A fake 8 GB card at 95%: UEFN 7.1 GB, another app's WebView2 0.2 GB, Ducky's own 0.1 GB.
+    fn card(used_gb: f64) -> GpuRaw {
+        let bytes = |gb: f64| (gb * GB) as u64;
+        GpuRaw {
+            name: "NVIDIA GeForce RTX 3070 Ti".into(),
+            dedicated: bytes(8.0),
+            budget: bytes(7.4),
+            used: Some(bytes(used_gb)),
+            per_pid: vec![(20, bytes(7.1)), (9001, bytes(0.2)), (9002, bytes(0.1))],
+        }
+    }
+
+    fn gpu_table() -> Table {
+        [
+            proc(50, 1, "Ducky-Launcher.exe", 0.1),
+            proc(ME, 50, "Ducky-Backend.exe", 0.5),
+            proc(9002, 50, "msedgewebview2.exe", 0.5),
+            proc(9001, 1, "msedgewebview2.exe", 0.5),
+            proc(20, 1, "UnrealEditorFortnite.exe", 9.0),
+        ]
+        .into_iter()
+        .map(|p| (p.pid, p))
+        .collect()
+    }
+
+    fn info(used_gb: f64) -> Value {
+        gpu_info(&card(used_gb), &gpu_table(), ME, 3).expect("a reading")
+    }
+
+    #[test]
+    fn read_names_the_card_and_what_fills_it() {
+        let info = info(7.6);
+        assert_eq!(info["total_gb"].as_f64(), Some(8.0));
+        assert_eq!(info["used_gb"].as_f64(), Some(7.6));
+        assert_eq!(info["share"].as_f64(), Some(0.95));
+        // 9002 is Ducky's own WebView2; 9001 belongs to another app and never counts as Ducky.
+        assert_eq!(info["ducky_gb"].as_f64(), Some(0.1));
+        assert_eq!(info["top"], json!([{"name": "UnrealEditorFortnite", "gb": 7.1}, {"name": "msedgewebview2", "gb": 0.3}]));
+        assert!(gpu_full(Some(&info)));
+    }
+
+    #[test]
+    fn an_unknown_use_or_card_gives_nothing() {
+        let mut raw = card(7.6);
+        raw.used = None;
+        assert_eq!(gpu_info(&raw, &gpu_table(), ME, 3).and_then(|info| info["used_gb"].as_f64()), Some(7.4), "summed from the programs");
+        raw.per_pid.clear();
+        assert_eq!(gpu_info(&raw, &gpu_table(), ME, 3), None);
+        assert!(!gpu_full(None));
+        let mut spell = GpuSpell::default();
+        assert!(!spell.check(0.0, None));
+    }
+
+    #[test]
+    fn a_card_with_room_gives_nothing() {
+        let info = info(3.0);
+        assert!(!gpu_full(Some(&info)));
+        assert!(!GpuSpell::default().check(0.0, gpu_share(&info)));
+    }
+
+    #[test]
+    fn describe_is_short_and_names_dedicated_and_ducky() {
+        let base = |top: Value| json!({"total_gb": 8.0, "used_gb": 7.6, "ducky_gb": 0.1, "top": [top]});
+        for top in [json!({"name": "UnrealEditorFortnite-Win64-Shipping", "gb": 6.3}), json!({"name": "x".repeat(200), "gb": 5.0})] {
+            let (title, body) = gpu_describe(&base(top));
+            assert_eq!(title, "UEFN is nearly out of graphics memory");
+            assert!(body.chars().count() < 160 && body.contains("dedicated") && body.contains("Ducky"), "{body}");
+        }
+        assert_eq!(
+            gpu_describe(&base(json!({"name": "UnrealEditorFortnite", "gb": 6.3}))).1,
+            "UEFN 6.3 of 8 GB dedicated (Ducky 0.1 GB). Lower Engine Scalability or unload regions."
+        );
+        assert_eq!(gpu_describe(&base(json!({"name": "chrome", "gb": 5.0}))).1, "chrome 5 of 8 GB dedicated (Ducky 0.1 GB). Close games, video or 3D browser tabs.");
+    }
+
+    #[test]
+    fn one_calm_alert_per_spell_naming_uefn() {
+        let mut spell = GpuSpell::default();
+        let (mut clock, mut alerts, mut counted) = (1000.0, Vec::<Alert>::new(), 0);
+        let mut check = |used_gb: f64, after_s: f64| {
+            clock += after_s;
+            let info = info(used_gb);
+            if spell.check(clock, gpu_share(&info)) {
+                counted += 1; // pc.gpu_full once per spell, the quiet one too
+                if spell.may_alert(clock) {
+                    alerts.push(gpu_alert(&info));
+                }
+            }
+            alerts.len()
+        };
+        check(7.6, 30.0);
+        assert_eq!(check(7.6, 30.0), 1);
+        check(7.1, 30.0); // 0.89: not a new spell
+        assert_eq!(check(7.4, 30.0), 1); // 0.92
+        check(4.0, 30.0); // under 0.80, but not for 5 minutes yet
+        assert_eq!(check(7.6, 60.0), 1);
+        check(4.0, 30.0);
+        check(4.0, GPU_CALM_S); // the spell ended
+        assert_eq!(check(7.6, 30.0), 1); // but the last alert was under 30 minutes ago
+        check(4.0, GPU_EVERY_S);
+        check(4.0, GPU_CALM_S);
+        assert_eq!(check(7.6, 30.0), 2);
+        assert_eq!(counted, 3);
+        let alert = &alerts[0];
+        assert_eq!((alert.title.as_str(), alert.status.as_str()), (GPU_TITLE, "Graphics memory is almost full."));
+        assert_ne!(alert.level, "error");
+        assert!(alert.detail.starts_with("UEFN 7.1 of 8 GB dedicated (Ducky 0.1 GB)."), "{}", alert.detail);
+        assert!(alert.detail.ends_with(WHERE_TO_TURN_OFF));
+        assert_eq!((alert.kind.as_str(), alert.target_id.as_str()), ("settings", "General"));
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn linux_reads_the_amd_card_with_the_most_vram() {
+        let drm = std::env::temp_dir().join(format!("ducky-drm-test-{}", std::process::id()));
+        for (card, total, used) in [("card0", "4294967296", "1073741824"), ("card1", "8589934592", "8160437862")] {
+            let device = drm.join(card).join("device");
+            std::fs::create_dir_all(&device).unwrap();
+            std::fs::write(device.join("mem_info_vram_total"), total).unwrap();
+            std::fs::write(device.join("mem_info_vram_used"), format!("{used}\n")).unwrap();
+        }
+        std::fs::create_dir_all(drm.join("renderD128")).unwrap();
+        let raw = amd_raw(&drm);
+        std::fs::remove_dir_all(&drm).unwrap();
+        let raw = raw.expect("a card");
+        assert_eq!((raw.name.as_str(), raw.dedicated, raw.used), ("AMD card1", 8_589_934_592, Some(8_160_437_862)));
+        assert!(raw.per_pid.is_empty());
+        assert_eq!(gpu_info(&raw, &Table::new(), ME, 3).and_then(|info| info["share"].as_f64()), Some(0.95));
     }
 }
