@@ -120,6 +120,14 @@ fn ms_since(t0: Instant) -> u64 {
     t0.elapsed().as_millis() as u64
 }
 
+/// Stage `name` unless the record has it: `webview_ready` and `page_loaded` say when the
+/// first control and the first page were there, not a rebuilt one's.
+fn stage_once(record: &mut report::LauncherRecord, name: &str) {
+    if !record.stages.iter().any(|(n, _)| n == name) {
+        record.stage(name);
+    }
+}
+
 /// `UEFN_DUCKY_BACKEND_EXE`, else `UEFN-Ducky.exe` beside this EXE: the install's anchor
 /// (its icon, UI build and `Ducky-Backend.exe` sit beside it).
 fn backend_exe() -> PathBuf {
@@ -762,6 +770,9 @@ fn on_page_host(webview: ICoreWebView2) -> windows::core::Result<()> {
         webview.add_ProcessFailed(&died, &mut token)?;
     }
     let splash = with(|u| {
+        // The control is there: `window` → `webview_ready` is WebView2's own start-up time
+        // (Dec 16: 94.9 s to the page on a 16 GB PC, and no way to say which part was slow).
+        stage_once(&mut u.record, "webview_ready");
         u.webview = Some(webview);
         u.page_host_ready = true;
         u.splash_hwnd
@@ -952,6 +963,8 @@ fn on_page_painted() {
             u.painted_ms = Some(ms_since(u.t0));
             u.record.stage("painted");
         }
+        // `webview_ready` → `page_loaded`: the page's own load.
+        stage_once(&mut u.record, "page_loaded");
         u.splash.on_painted();
         u.splash_hwnd.take()
     })
@@ -1000,6 +1013,21 @@ mod tests {
         assert!(!super::panes::call("js-1", "get_settings", &[]));
         assert!(!super::capture::call("js-1", "get_settings", &[]));
         assert!(super::panes::METHODS.contains(&"browser_pane_set_bounds"));
+    }
+
+    #[test]
+    fn the_record_holds_webview_ready_then_page_loaded_once() {
+        let mut r = report::LauncherRecord::new("1.2.553");
+        r.stage("window");
+        super::stage_once(&mut r, "webview_ready");
+        super::stage_once(&mut r, "page_loaded");
+        // A rebuilt control and its page load again: the first times stay the only ones.
+        super::stage_once(&mut r, "webview_ready");
+        super::stage_once(&mut r, "page_loaded");
+        let names: Vec<&str> = r.stages.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["launch", "window", "webview_ready", "page_loaded"]);
+        let at: Vec<f64> = r.stages.iter().map(|(_, s)| *s).collect();
+        assert!(at.windows(2).all(|w| w[0] <= w[1]), "{at:?}");
     }
 
     #[test]
