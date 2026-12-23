@@ -263,6 +263,35 @@ pub fn wine_command(pre: &Prefix, exe: &Path, args: Vec<String>) -> (Vec<String>
     (command, env)
 }
 
+/// `launch_command`: the editor started in its prefix, Epic's own arguments first, then
+/// `-ValkyrieProject=` with the island as the prefix sees it.
+pub fn launch_command(pre: &Prefix, project: Option<&Path>) -> (Vec<String>, Vec<(String, String)>) {
+    let mut args: Vec<String> = pre.extra.iter().filter(|arg| !arg.trim().is_empty()).cloned().collect();
+    if let Some(project) = project {
+        args.push(format!("-ValkyrieProject={}", to_windows(&pre.pfx, &text(project))));
+    }
+    wine_command(pre, &pre.exe, args)
+}
+
+/// The editor's names as Wine shows them (argv[0] is the Windows program).
+const EDITOR_NAMES: [&str; 2] = ["unrealeditorfortnite-win64-shipping.exe", "unrealeditorfortnite.exe"];
+
+/// `uefn_pids`: the processes under `proc` whose argv[0] is the editor, never the proton or
+/// wine wrapper that started it.
+pub fn uefn_pids(proc: &Path) -> Vec<i32> {
+    let mut pids: Vec<i32> = std::fs::read_dir(proc).into_iter().flatten().flatten()
+        .filter_map(|entry| {
+            let pid: i32 = entry.file_name().to_str()?.parse().ok()?;
+            let cmdline = std::fs::read(entry.path().join("cmdline")).ok()?;
+            let argv0 = String::from_utf8_lossy(cmdline.split(|byte| *byte == 0).next().unwrap_or_default()).replace('\\', "/");
+            let name = argv0.rsplit('/').next().unwrap_or_default().to_lowercase();
+            EDITOR_NAMES.contains(&name.as_str()).then_some(pid)
+        })
+        .collect();
+    pids.sort_unstable();
+    pids
+}
+
 /// `lore_wine_command`: `lore.exe -P --repository <root> <args>` in UEFN's prefix, the
 /// island as the prefix sees it. `LORE_CLI_LOCATION` names another `lore.exe`.
 pub fn lore_command(root: &str, args: &[&str]) -> Result<(Vec<String>, Vec<(String, String)>), String> {
@@ -304,6 +333,52 @@ mod tests {
         assert_eq!(to_unix(pfx, "Z:\\home\\a").unwrap(), PathBuf::from("/home/a"));
         assert!(to_unix(pfx, "D:\\x").unwrap_err().starts_with("drive D: is not mapped"));
         assert_eq!(to_unix(pfx, "rel/x").unwrap(), PathBuf::from("rel/x"));
+    }
+
+    #[test]
+    fn the_editor_starts_in_its_prefix_on_the_island_as_the_old_app_started_it() {
+        let pre = Prefix {
+            pfx: PathBuf::from("/h/compat/pfx"),
+            runner: "proton",
+            bin: "/s/Proton 9/proton".into(),
+            exe: PathBuf::from("/h/compat/pfx/drive_c/Epic/Fortnite/FortniteGame/Binaries/Win64/UnrealEditorFortnite-Win64-Shipping.exe"),
+            extra: vec!["-epicapp=Fortnite_Studio".into(), " ".into()],
+            compat: Some(PathBuf::from("/h/compat")),
+            source: "steam",
+        };
+        let (command, env) = launch_command(&pre, Some(Path::new("/home/me/Islands/Isle/Isle.uefnproject")));
+        let exe = text(&pre.exe);
+        assert_eq!(command, ["/s/Proton 9/proton", "run", exe.as_str(), "-epicapp=Fortnite_Studio", "-ValkyrieProject=Z:\\home\\me\\Islands\\Isle\\Isle.uefnproject"]);
+        assert_eq!(env[0], ("STEAM_COMPAT_DATA_PATH".to_string(), "/h/compat".to_string()));
+        // An island inside the prefix is on its C: drive.
+        let (command, _) = launch_command(&pre, Some(Path::new("/h/compat/pfx/drive_c/users/me/Isle.uefnproject")));
+        assert_eq!(command.last().unwrap(), "-ValkyrieProject=C:\\users\\me\\Isle.uefnproject");
+        // No island: the editor alone.
+        assert_eq!(launch_command(&pre, None).0, ["/s/Proton 9/proton", "run", exe.as_str(), "-epicapp=Fortnite_Studio"]);
+    }
+
+    #[test]
+    fn no_prefix_says_what_is_missing() {
+        let home = std::env::temp_dir().join(format!("proton-none-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        assert_eq!(find_prefix(&home).err().as_deref(), Some(NOT_FOUND));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn only_the_editor_counts_as_running_never_its_wrapper() {
+        let proc = std::env::temp_dir().join(format!("proton-proc-{}", std::process::id()));
+        let task = |pid: &str, cmdline: &[u8]| {
+            std::fs::create_dir_all(proc.join(pid)).unwrap();
+            std::fs::write(proc.join(pid).join("cmdline"), cmdline).unwrap();
+        };
+        task("40", b"Z:\\h\\FortniteGame\\Binaries\\Win64\\UnrealEditorFortnite-Win64-Shipping.exe\0-ValkyrieProject=x\0");
+        task("7", b"C:\\E\\Engine\\Binaries\\Win64\\UnrealEditorFortnite.exe\0");
+        task("12", b"/s/proton\0run\0UnrealEditorFortnite.exe\0");
+        task("self", b"UnrealEditorFortnite.exe\0");
+        assert_eq!(uefn_pids(&proc), [7, 40]);
+        let _ = std::fs::remove_dir_all(&proc);
+        assert!(uefn_pids(&proc).is_empty());
     }
 
     #[test]

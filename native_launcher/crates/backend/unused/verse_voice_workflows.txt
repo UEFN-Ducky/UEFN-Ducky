@@ -34,7 +34,6 @@ verse_editor/lore_host.rs::Scripted | test: the made-up changelist of the probe 
 verse_editor/lore_host.rs::probe | test: the parity test routes
 verse_editor/lore_host.rs::revert_local | test: only revert_local_commit reaches it (see that line)
 verse_editor/lore_host.rs::revert_local_commit | test: only the parity probe; the old app never called urc/lore_host.py revert_local_commit outside its tests, so no undo in UEFN's source control was lost
-verse_editor/proton.rs::extra | lost: on Linux Ducky can't start UEFN under Proton (ducky_launch_uefn, restart, close answer "not here yet", panel_rest/editor_tools.rs); extra holds the launch arguments from the Epic manifest that backend/tools/uefn/proton.py launch_command passed in launch_uefn_project
 verse_editor/proton.rs::json | test: only the parity probe's "find" prints the prefix
 verse_editor/proton.rs::probe | test: the parity test routes (reached through lore.rs probe)
 verse_editor/proton.rs::source | test: only json reads it; Python's UefnPrefix.source was never read outside its tests either

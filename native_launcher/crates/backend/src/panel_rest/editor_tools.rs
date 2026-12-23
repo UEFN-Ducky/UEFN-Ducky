@@ -15,8 +15,11 @@
 //! ponytail: the close is `taskkill` without `/F` (Windows posts WM_CLOSE to the
 //! editor's windows, as Python does by hand), then `/F` after the wait.
 //! ponytail: the stamp in `crash-watch` is UTC (Python writes local time).
-//! ponytail: under Proton (Linux) launch, close and restart answer that they are not
-//! here yet; `verse_editor::proton` has the prefix and wine command they need.
+//! Under Proton or Wine (Linux) the editor starts through its prefix (`verse_editor::proton`,
+//! `tools/uefn/proton.py`), is found by its argv[0] in `/proc`, and closes on SIGTERM, then
+//! SIGKILL.
+//! ponytail: Linux has no window-manager close first (Python's X11 close), so a close there
+//! never presses Save.
 //! ponytail: no `uefn_memory`, plugin rows or linked-PC device list in the answers.
 
 use std::collections::{HashMap, HashSet};
@@ -36,7 +39,7 @@ use crate::tools::core::{arg_bool, arg_str, error, text, tool_json};
 use crate::tools::panel::ask;
 use crate::tools::panel::permission::{allows_everything, Kv};
 use crate::tools::{Called, Run};
-use crate::verse_editor::island_watch;
+use crate::verse_editor::{island_watch, proton};
 
 type Out = Result<Value, String>;
 type Fields = Map<String, Value>;
@@ -577,6 +580,9 @@ pub fn uefn_running() -> bool {
     if testing() {
         return test_marker().is_file();
     }
+    if cfg!(target_os = "linux") {
+        return !proton::uefn_pids(Path::new("/proc")).is_empty();
+    }
     if !cfg!(windows) {
         return false;
     }
@@ -589,7 +595,7 @@ pub fn uefn_running() -> bool {
 /// Ask UEFN to close (its windows get WM_CLOSE); false when it is not running.
 #[allow(clippy::disallowed_methods)]
 fn request_close() -> bool {
-    if !uefn_running() {
+    if !uefn_running() || (cfg!(target_os = "linux") && !testing()) {
         return false;
     }
     quiet(&["taskkill", "/IM", SHIPPING_EXE, "/IM", EDITOR_EXE]);
@@ -602,6 +608,9 @@ fn request_close() -> bool {
 /// `_kill_uefn_editor`: true when a running UEFN is gone after `taskkill /F`.
 #[allow(clippy::disallowed_methods)]
 fn kill() -> bool {
+    if cfg!(target_os = "linux") && !testing() {
+        return kill_in_prefix();
+    }
     if !cfg!(windows) && !testing() {
         return false;
     }
@@ -611,6 +620,78 @@ fn kill() -> bool {
         let _ = std::fs::remove_file(test_marker());
     }
     was && !uefn_running()
+}
+
+/// `proton._kill`: SIGTERM to the editor, SIGKILL after 5 s; true when it is gone.
+fn kill_in_prefix() -> bool {
+    if !uefn_running() {
+        return false;
+    }
+    let gone_within = |limit: Duration| {
+        let begun = Instant::now();
+        while begun.elapsed() < limit {
+            if !uefn_running() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        !uefn_running()
+    };
+    signal_editor(SIGTERM);
+    if gone_within(Duration::from_secs(5)) {
+        return true;
+    }
+    signal_editor(SIGKILL);
+    gone_within(Duration::from_secs(5))
+}
+
+const SIGTERM: i32 = 15;
+const SIGKILL: i32 = 9;
+
+#[cfg(unix)]
+fn signal_editor(signum: i32) {
+    extern "C" {
+        #[link_name = "kill"]
+        fn send_signal(pid: i32, signum: i32) -> i32;
+    }
+    for pid in proton::uefn_pids(Path::new("/proc")) {
+        unsafe {
+            let _ = send_signal(pid, signum);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn signal_editor(_signum: i32) {}
+
+/// `proton.launch_uefn_project`'s start line for `root` under `home`'s prefix: the command,
+/// its extra environment, the folder it runs in (the editor's), and the answer.
+#[allow(clippy::disallowed_methods)] // reads the prefix's files: runs inside spawn_blocking
+fn proton_launch(home: &Path, root: &str) -> Result<(Vec<String>, Vec<(String, String)>, PathBuf, Value), String> {
+    let pre = proton::find_prefix(home)?;
+    let path = uefnproject_path(root)?;
+    let (command, env) = proton::launch_command(&pre, Some(&path));
+    let answer = json!({"ok": true, "exe": pre.exe.to_string_lossy(), "path": path.to_string_lossy(), "prefix": pre.pfx.to_string_lossy(), "command": command});
+    Ok((command, env, pre.exe.parent().map(Path::to_path_buf).unwrap_or_default(), answer))
+}
+
+/// Start `command` in the prefix, detached in its own session as Python's
+/// `start_new_session`, so closing Ducky never takes UEFN with it.
+fn start_in_prefix(command: Vec<String>, env: Vec<(String, String)>, cwd: &Path) -> bool {
+    if testing() {
+        return super::os::launch(command, None);
+    }
+    let Some((program, rest)) = command.split_first() else { return false };
+    let mut process = std::process::Command::new(program);
+    process.args(rest).envs(env).current_dir(cwd).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        process.process_group(0);
+    }
+    #[allow(clippy::disallowed_methods)] // a spawn that is never waited on
+    let started = process.spawn().is_ok();
+    started
 }
 
 fn close_wait() -> f64 {
@@ -652,13 +733,19 @@ pub async fn launch_uefn_project(api: &Api, root: Option<String>) -> Out {
     if let Some(away) = uefn_on_pc() {
         return Ok(away);
     }
-    if cfg!(target_os = "linux") && !testing() {
-        return Err("Launching UEFN under Proton is not in this build yet: start it from Steam or Heroic.".into());
-    }
     let root = match root {
         Some(root) => root,
         None => selected(&settings_of(api).await),
     };
+    if cfg!(target_os = "linux") && !testing() {
+        return tokio::task::spawn_blocking(move || {
+            let (command, env, cwd, answer) = proton_launch(&proton::home(), &root)?;
+            start_in_prefix(command, env, &cwd);
+            Ok(answer)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
     tokio::task::spawn_blocking(move || {
         let (exe, extra) = editor_launch()?;
         let path = uefnproject_path(&root)?;
@@ -1016,6 +1103,53 @@ mod tests {
     fn the_launch_line_names_the_island() {
         let argv = launch_argv("C:/F/x.exe", Some(Path::new("C:/I/I.uefnproject")), &["-a".into(), " ".into()]);
         assert_eq!(argv, ["C:/F/x.exe", "-a", "-ValkyrieProject=C:/I/I.uefnproject"]);
+    }
+
+    #[test]
+    fn a_linux_launch_starts_the_editor_in_its_prefix_on_the_island() {
+        let home = std::env::temp_dir().join(format!("editor-proton-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        // No Heroic or Steam prefix: the answer says what to install.
+        std::fs::create_dir_all(&home).unwrap();
+        let missing = proton_launch(&home, "/nowhere").unwrap_err();
+        assert!(missing.starts_with("Unreal Editor for Fortnite not found in a Heroic or Steam/Proton prefix."), "{missing}");
+
+        let heroic = home.join(".config/heroic");
+        let install = home.join("Games").join("Fortnite");
+        let editor = install.join("Engine").join("Binaries").join("Win64").join("UnrealEditorFortnite.exe");
+        std::fs::create_dir_all(editor.parent().unwrap()).unwrap();
+        std::fs::write(&editor, "").unwrap();
+        std::fs::create_dir_all(heroic.join("legendaryConfig/legendary")).unwrap();
+        std::fs::write(heroic.join("legendaryConfig/legendary/installed.json"), json!({"Fortnite": {"install_path": install.to_string_lossy()}}).to_string()).unwrap();
+        std::fs::write(heroic.join("config.json"), json!({"defaultSettings": {"wineVersion": {"bin": "/w/wine", "type": "wine"}, "winePrefix": "/w/pfx"}}).to_string()).unwrap();
+        let island = home.join("Isle");
+        std::fs::create_dir_all(&island).unwrap();
+        std::fs::write(island.join("Isle.uefnproject"), "{}").unwrap();
+
+        let (command, env, cwd, answer) = proton_launch(&home, &island.to_string_lossy()).unwrap();
+        let project = island.join("Isle.uefnproject");
+        let pre = proton::find_prefix(&home).unwrap();
+        assert_eq!(command, proton::launch_command(&pre, Some(&project)).0, "the old app's line for this island");
+        assert_eq!((command.len(), command[0].as_str()), (3, "/w/wine"));
+        assert!(command[2].starts_with("-ValkyrieProject=Z:") && command[2].ends_with("Isle.uefnproject"), "{command:?}");
+        assert_eq!(env, [("WINEPREFIX".to_string(), "/w/pfx".to_string())]);
+        assert_eq!(cwd, editor.parent().unwrap());
+        assert_eq!((answer["ok"].clone(), answer["prefix"].clone(), answer["path"].clone()), (json!(true), json!("/w/pfx"), json!(project.to_string_lossy())));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn linux_launch_and_close_go_through_the_prefix_not_a_refusal() {
+        let src = include_str!("editor_tools.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        assert!(!code.contains("not in this build yet"), "the old refusal is gone");
+        let launch = &code[code.find("pub async fn launch_uefn_project(").unwrap()..];
+        let launch = &launch[..launch.find("\n}\n").unwrap()];
+        assert!(launch.contains("proton_launch(&proton::home(), &root)") && launch.contains("start_in_prefix("), "{launch}");
+        let kill = &code[code.find("fn kill() -> bool {").unwrap()..];
+        assert!(kill[..kill.find("\n}\n").unwrap()].contains("return kill_in_prefix();"));
+        let running = &code[code.find("pub fn uefn_running() -> bool {").unwrap()..];
+        assert!(running[..running.find("\n}\n").unwrap()].contains("proton::uefn_pids("));
     }
 
     /// launch/close/launch_project/restart all start with this: only a Mac points at the PC.
