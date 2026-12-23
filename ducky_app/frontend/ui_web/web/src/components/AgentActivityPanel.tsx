@@ -45,6 +45,8 @@ interface AgentActivityPanelProps {
   chatId?: string;
   /** When true, show the frozen "Took Xm" footer after the turn ends. */
   showIdleTimer?: boolean;
+  /** That footer's word: how the turn ended. */
+  endedLabel?: string;
 }
 
 export const AgentActivityPanel = memo(function AgentActivityPanel({
@@ -61,6 +63,7 @@ export const AgentActivityPanel = memo(function AgentActivityPanel({
   statusText = "",
   chatId = "",
   showIdleTimer = false,
+  endedLabel = "Done",
 }: AgentActivityPanelProps) {
   const [expanded, setExpanded] = useState(autoExpand);
   const routed = useRoutedModel(chatId);
@@ -135,7 +138,7 @@ export const AgentActivityPanel = memo(function AgentActivityPanel({
   const liveTitle = quiet
     ? "Thinking about the next step"
     : activityPanelTitle(lines, isWaitingOnLinked, waitingCount, waitingTitle, statusText);
-  const title = showIdleTimer ? "Done" : liveTitle;
+  const title = showIdleTimer ? endedLabel : liveTitle;
   const showBody = !headerOnly && !showIdleTimer && lines.length > 0;
   const showThinkingDots =
     !showBody &&

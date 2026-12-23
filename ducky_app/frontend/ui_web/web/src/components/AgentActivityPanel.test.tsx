@@ -18,6 +18,14 @@ const panel = (done: boolean) => (
   <AgentActivityPanel lines={[]} isWaitingOnLinked={false} waitingCount={0} showIdleTimer={done} />
 );
 
+it("ends with how the turn ended: a reply cut off by an error is not Done", () => {
+  const { rerender } = render(panel(true));
+  expect(screen.getByText("Done")).toBeTruthy();
+  rerender(<AgentActivityPanel lines={[]} isWaitingOnLinked={false} waitingCount={0} showIdleTimer endedLabel="Interrupted" />);
+  expect(screen.getByText("Interrupted")).toBeTruthy();
+  expect(screen.queryByText("Done")).toBeNull();
+});
+
 it("counts a new turn's quiet from its own start, not from the end of the turn before", () => {
   // Nov 18 2026: a turn ended at 00:36:45 and the panel stayed up as "Done". The next message
   // went out at 00:42:33 and the panel at once read "Thinking about the next step… 5m 50s quiet".

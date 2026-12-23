@@ -15,6 +15,7 @@ import { openPanelRoute } from "../navigation/openPanelRoute";
 import { TourOffer } from "../walkthrough/TourOffer";
 import { useIntroTyping } from "../walkthrough/introTyping";
 import { isSubdirectoryPanel } from "../remote/assetBase";
+import { stoppedByPerson } from "../utils/turnEnd";
 
 interface MessageBubbleProps {
   role: string;
@@ -148,12 +149,6 @@ function subscribeTts(onChange: () => void): () => void {
 
 // User messages render via EditableUserMessage (as sticky group headers); this
 // component now only renders assistant bubbles (streamed answers + reasoning).
-/** What a turn the person stopped carries: "Stopped" from this window's Stop, "Cancelled"
- *  once the saved copy is loaded. */
-export function stoppedByPerson(error?: string | null): boolean {
-  return error === "Stopped" || error === "Cancelled";
-}
-
 export const MessageBubble = memo(function MessageBubble({
   role,
   text: fullText,

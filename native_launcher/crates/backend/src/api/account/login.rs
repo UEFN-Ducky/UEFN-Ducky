@@ -5,9 +5,8 @@
 //! The device code and the device key are secrets: they are only ever sent to the site
 //! and sealed into the login row, never put in an answer, an event or an error.
 //! ponytail: one sign-in per process (statics), as Python's module-level lock.
-//! ponytail: after a sign-in the presence beat, the remote mailbox and the tool catalog
-//! are started by the Python backend only, so `duckyos_login` is not routed here before
-//! they are this backend's.
+//! A saved sign-in starts the presence beat, the remote mailbox and the tool list
+//! (`super::save_login`).
 
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard};

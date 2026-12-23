@@ -1391,7 +1391,11 @@ async fn status(conv_id: &str) -> Result<Value, String> {
         return Ok(json!({"ok": true, "exists": false}));
     }
     programs::reap().await;
-    let progs = rows(&programs::of(conv_id)).await;
+    let mut progs = rows(&programs::of(conv_id)).await;
+    // The port that opens each app from this PC, as launch and look name it.
+    for row in &mut progs {
+        *row = launchers::with_open_ports(conv_id, row.take()).await;
+    }
     let cid = conv_id.to_string();
     blocking(move || {
         let sandbox = paths::sandbox_dir(&cid, false)?;

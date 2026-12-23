@@ -39,7 +39,8 @@ export interface VolumeInfo {
   mounts: VolumeMount[];
   /** Kept after its chat or project was removed. */
   retained: boolean;
-  size_mb: number;
+  /** null = not measured yet. */
+  size_mb: number | null;
   latest_backup?: VolumeBackupInfo | null;
   /** Stacks or files that still name this volume. */
   references?: string[];
@@ -358,7 +359,7 @@ function VolumeCard({ v, online, generation, api, pollMs, now, reload }: CardPro
     <article className={styles.card} aria-label={`Volume ${v.name}`} id={`volume-${v.id}`}>
       <header className={styles.head}>
         <span className={styles.name}>{v.name}</span>
-        <span className={styles.muted}>{mb(v.size_mb)}</span>
+        <span className={styles.muted}>{v.size_mb == null ? "Size not measured yet" : mb(v.size_mb)}</span>
         {v.retained && <span className={styles.badge}>Kept</span>}
       </header>
       <dl className={styles.facts}>

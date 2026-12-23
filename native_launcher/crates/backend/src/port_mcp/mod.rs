@@ -274,8 +274,6 @@ pub async fn get_chat_mcp_plugins(api: Arc<Api>, args: Fields) -> Result<Value, 
 
 /// `set_mcp_server_enabled`: the built-in group (the setting), a desktop plugin (the
 /// plugin host's Store switch) or a nested server (the servers store).
-/// ponytail: Python also re-publishes the agent catalog to the account site in the
-/// background; that publish has no Rust side yet.
 pub async fn set_mcp_server_enabled(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let server_id = text(&args, "server_id");
     let enabled = flag(&args, "enabled");

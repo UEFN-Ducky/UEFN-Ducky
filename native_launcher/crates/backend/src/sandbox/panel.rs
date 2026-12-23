@@ -2320,7 +2320,8 @@ fn volume_info(v: &Volume) -> Value {
         "owner": {"project": v.key.project, "conv_id": v.key.chat, "chat_exists": v.state != crate::sandbox::volumes::State::Retained, "known": !v.found},
         "mounts": v.mounts.iter().map(|m| json!({"row_id": m, "name": m, "writing": true})).collect::<Vec<_>>(),
         "retained": v.state == crate::sandbox::volumes::State::Retained,
-        "size_mb": v.size.unwrap_or(0) / (1024 * 1024),
+        // null: not measured yet, never "0 MB".
+        "size_mb": v.size.map(|bytes| bytes / (1024 * 1024)),
         // `verified` null: listing never re-hashes; `sandbox_backups` verifies each one.
         "latest_backup": backups_of(&backups_dir(&v.key.chat), &v.engine).first().map(|(_, m)| json!({"id": backup_id(m), "created": m.created, "size_mb": m.archive_bytes / (1024 * 1024), "verified": null})),
         "references": v.dependents.iter().collect::<Vec<_>>(),
@@ -2497,7 +2498,9 @@ fn new_backup_id(v: &Volume, now: u64) -> String {
 
 /// `sandbox_backup(row_id, label)`: `preflight` (writers must be stopped) then `export_volume`
 /// into the owner's backups folder, then `verify`. The owner is the volume's own, from the
-/// store. `protected` (the label `protected`) is written into the manifest.
+/// store. `protected` (the label `protected`) is written into the manifest. A volume whose
+/// size nobody could measure is still backed up (a full disk stops it and leaves nothing
+/// behind); the job says the room was not checked.
 #[allow(clippy::too_many_arguments)]
 fn backup_answer(io: &dyn VolumeIo, vols: &[Volume], volume_id: &str, protected: bool, dir_of: &dyn Fn(&str) -> PathBuf, free_bytes: u64, forbidden: &[PathBuf], now: u64) -> Value {
     use backup::{Consistency, Limits, Source};
@@ -2515,7 +2518,11 @@ fn backup_answer(io: &dyn VolumeIo, vols: &[Volume], volume_id: &str, protected:
         })
         .and_then(|made| backup::verify(&made.manifest_path, &Limits::default()))
         .map(|made| json!({"integrity": "pass", "backup": made.summary()}));
-    settled(&id, "backup", now, made)
+    let mut answer = settled(&id, "backup", now, made);
+    if v.size.is_none() {
+        answer["job"]["note"] = format!("{}'s size couldn't be measured, so the free space wasn't checked first.", v.key.name).into();
+    }
+    answer
 }
 
 /// `sandbox_backups(row_id, cursor)`: `SandboxPage<SandboxBackup>`, newest first, each one
@@ -2662,6 +2669,13 @@ fn backups_live(name: &str, args: &Fields, inv: Option<&Inventory>) -> Value {
         let Some(io) = podman_io() else { return no_engine() };
         if name == "sandbox_backup" {
             let row = pick(args, "row_id");
+            // A volume nobody has looked at yet has no size: measured now, so the room check counts it.
+            let vols = if vols.iter().any(|v| v.engine == row && v.size.is_none()) {
+                crate::sandbox::storage::measure_sizes_into(ctx.volumes);
+                listed(ctx.volumes, &chats)
+            } else {
+                vols
+            };
             let chat = vols.iter().find(|v| v.engine == row).map_or(first.clone(), |v| v.key.chat.clone());
             let dir = backups_dir(&chat);
             // The page's one word for it (the tab sends none): a protected backup.
@@ -4435,6 +4449,33 @@ mod tests {
         assert_eq!(listed["items"][1]["protected"], false);
         assert_eq!((&listed["items"][0]["id"], &listed["items"][1]["id"]), (&kept["job"]["id"], &made["job"]["id"]));
         assert!(include_str!("panel.rs").contains(&["backup::export_volume(io, &pf, ", "&id"].concat()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_backup_counts_the_volumes_measured_size_and_says_when_it_has_none() {
+        let (store, io, engine) = shop_db();
+        let base = scratch("backups-size");
+        let dir_of = |chat: &str| base.join(chat);
+        // Not measured: no size on the page, and the backup is made and says so.
+        let vols = store.list("chat-a");
+        assert_eq!(volume_info(&vols[0])["size_mb"], Value::Null, "never 0 MB");
+        let made = backup_answer(&io, &vols, &engine, false, &dir_of, u64::MAX, &[], 100);
+        assert_eq!(made["job"]["state"], "done", "{made}");
+        assert!(made["job"]["note"].as_str().unwrap().contains("couldn't be measured"), "{made}");
+        // Measured: its size is shown and a disk without room for it is refused before anything is written.
+        store.record_sizes(&std::collections::BTreeMap::from([(engine.clone(), 5 * 1024 * 1024)])).unwrap();
+        let vols = store.list("chat-a");
+        assert_eq!(volume_info(&vols[0])["size_mb"], 5);
+        let full = backup_answer(&io, &vols, &engine, false, &dir_of, 1024 * 1024, &[], 200);
+        assert_eq!(full["job"]["state"], "failed", "{full}");
+        assert!(full["job"]["error"].as_str().unwrap().contains("not enough space") && full["job"]["note"].is_null(), "{full}");
+        assert_eq!(backups_answer(&vols, &[], &engine, "", &dir_of)["items"].as_array().map(Vec::len), Some(1), "only the first");
+        // The live backup measures a volume that has no size yet, before it checks the room.
+        let source = include_str!("panel.rs");
+        let live = &source[source.find("fn backups_live(").unwrap()..];
+        let (measure, backup) = (live.find("storage::measure_sizes_into(ctx.volumes)").unwrap(), live.find("return backup_answer(").unwrap());
+        assert!(measure < backup);
         let _ = std::fs::remove_dir_all(&base);
     }
 

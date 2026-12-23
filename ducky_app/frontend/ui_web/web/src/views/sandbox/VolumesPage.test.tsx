@@ -67,6 +67,14 @@ it("lists owner, mounts, size, backup age and verification; bind files apart wit
   expect(within(screen.getByRole("region", { name: "Data volumes" })).queryByText("Shop/src")).toBeNull();
 });
 
+it("says a volume isn't measured yet instead of 0 MB, and it can still be backed up", async () => {
+  show(fakeApi(inv({ volumes: [vol({ size_mb: null, latest_backup: null })] })));
+  const c = within(await card("shop-db"));
+  expect(c.getByText("Size not measured yet")).toBeTruthy();
+  expect(c.queryByText("0 MB")).toBeNull();
+  expect(c.getByRole("button", { name: "Back up" })).toHaveProperty("disabled", false);
+});
+
 it("labels a volume the VM has without a record 'Owner unknown', with Back up and Delete as on any row", async () => {
   const api = fakeApi(
     inv({

@@ -89,13 +89,40 @@ pub struct TurnExtras {
     pub attachments: Vec<Value>,
 }
 
+/// How much of a person's files one message pastes whole for the chat's model: a bigger file
+/// goes by its saved path, for the model to read in parts (0: its window is unknown, so whole).
+#[derive(Debug, Default, Clone)]
+pub struct FileRoom {
+    model: String,
+    provider: String,
+    inline_tokens: i64,
+}
+
+impl FileRoom {
+    /// The room in chat `conv`, run by `agent` ("ducky" or a coding agent's id).
+    async fn of(api: &Api, conv: &Value, fields: &Map<String, Value>, attachments: &[Value], agent: &str) -> FileRoom {
+        if !attachments.iter().any(|a| a["kind"] == "file") {
+            return FileRoom::default();
+        }
+        let (model, provider) = (text_of(&conv["model"]), text_of(&conv["provider"]));
+        let models = super::pricing::Models::load(api).await;
+        let inline_tokens = crate::agent_host::attachments::send_limits(&models, fields, &provider, &model, agent).inline_tokens;
+        FileRoom { model, provider, inline_tokens }
+    }
+
+    /// `text` with each of `files` after it, whole or by its saved path under `dir`.
+    fn blocks(&self, text: &str, files: &[Value], stored: &mut [Value], dir: &str) -> String {
+        let count = |t: &str| super::context::count_tokens(t, &self.model, &self.provider);
+        crate::agent_host::attachments::add_file_blocks(text, files, stored, dir, self.inline_tokens, &count)
+    }
+}
+
 /// A new turn's person row (`routing.py`'s send): the files saved under the chat
 /// (`persist_message_attachments`, a video's upload resolved there), the text the model reads
-/// (each file pasted, a coding agent's video hints, the pictures that could not be saved) and
-/// the attachments as a gateway step takes them ([`crate::files::media::for_model`]).
-/// ponytail: files are pasted whole (Python's rule when the model's window is unknown); by
-/// path once this knows the model's window.
-pub async fn person_turn(conv_id: &str, text: &str, attachments: &[Value], fields: &Map<String, Value>, coding_agent: bool) -> Result<(Value, String, Vec<Value>), String> {
+/// (each file whole or by path as `room` allows, a coding agent's video hints, the pictures
+/// that could not be saved) and the attachments as a gateway step takes them
+/// ([`crate::files::media::for_model`]).
+pub async fn person_turn(conv_id: &str, text: &str, attachments: &[Value], fields: &Map<String, Value>, room: FileRoom, coding_agent: bool) -> Result<(Value, String, Vec<Value>), String> {
     use crate::files::media;
     let ts = now();
     if attachments.is_empty() {
@@ -107,7 +134,7 @@ pub async fn person_turn(conv_id: &str, text: &str, attachments: &[Value], field
         let (mut stored, failed) = media::persist_message_attachments(&conv_id, ts, &raw, &policy)?;
         let files: Vec<Value> = raw.iter().filter(|a| a["kind"] == "file").map(|a| json!({"kind": "file", "name": a["name"], "text": a["text"]})).collect();
         let dir = media::conversations_dir().join(&conv_id).to_string_lossy().into_owned();
-        let mut content = crate::agent_host::attachments::add_file_blocks(&text, &files, &mut stored, &dir, 0, &|t| t.len() as i64 / 4);
+        let mut content = room.blocks(&text, &files, &mut stored, &dir);
         let mut extra: Vec<String> = Vec::new();
         if coding_agent {
             extra.extend(stored.iter().filter(|r| r["kind"] == "video").map(|r| media::video_hint(r, &conv_id)));
@@ -406,7 +433,8 @@ async fn turn_body(
         }
         (last_user_text(&history).ok_or("Nothing to continue")?, String::new(), Vec::new())
     } else {
-        let (user, content, runtime) = person_turn(conv_id, text, &extras.attachments, &fields, false).await?;
+        let room = FileRoom::of(api, &conv, &fields, &extras.attachments, "ducky").await;
+        let (user, content, runtime) = person_turn(conv_id, text, &extras.attachments, &fields, room, false).await?;
         chats.upsert_run_message(who.clone(), conv_id.to_string(), String::new(), user, now(), None).await.map_err(err)?;
         (text.to_string(), content, runtime)
     };
@@ -934,7 +962,8 @@ pub async fn coding_agent_turn(api: &Api, conv_id: &str, run_id: &str, mode: &st
             Err(_) => Map::new(),
         };
         // The agent reads its videos and big files itself: their paths ride in the text.
-        let (user, content, _runtime) = person_turn(conv_id, text, &extras.attachments, &fields, true).await?;
+        let room = FileRoom::of(api, &conv, &fields, &extras.attachments, &agent).await;
+        let (user, content, _runtime) = person_turn(conv_id, text, &extras.attachments, &fields, room, true).await?;
         chats.upsert_run_message(who, conv_id.to_string(), String::new(), user, now(), None).await.map_err(err)?;
         content
     };
@@ -1058,6 +1087,25 @@ mod tests {
         assert_eq!(named.usage.ducky_label, "Builder");
         assert_eq!(ChatGateway::of(&json!({}), "c3").usage.agent, "ducky");
         assert!(GatewayModel.for_chat(&json!({}), "c", &Map::new()).is_some() && NoModel.for_chat(&json!({}), "c", &Map::new()).is_none());
+    }
+
+    #[test]
+    fn a_file_over_the_models_room_goes_by_its_saved_path_to_read_in_parts() {
+        let big = "a line of words\n".repeat(4_000);
+        let files = [json!({"kind": "file", "name": "big.txt", "text": big}), json!({"kind": "file", "name": "small.txt", "text": "two words"})];
+        let saved = || vec![json!({"kind": "file", "name": "big.txt", "path": "attachments/1_big.txt"}), json!({"kind": "file", "name": "small.txt", "path": "attachments/1_small.txt"})];
+        let room = FileRoom { model: "gpt-5".into(), provider: "openai".into(), inline_tokens: 500 };
+        let mut stored = saved();
+        let content = room.blocks("read it", &files, &mut stored, "C:/chats/c1");
+        assert!(content.starts_with("read it") && content.contains("too big to paste whole") && content.contains("attachments/1_big.txt"), "{content}");
+        assert!(!content.contains(&big) && content.contains("two words"), "only the big one goes by path");
+        assert_eq!((stored[0]["sent"].clone(), stored[1]["sent"].clone()), (json!("parts"), json!("whole")));
+        // An unknown window: whole, as before.
+        assert!(FileRoom::default().blocks("", &files, &mut saved(), "C:/chats/c1").contains(&big));
+        // Both sends size the files for their chat's model.
+        let source = include_str!("chat.rs");
+        let code = &source[..source.find("mod tests {").unwrap()];
+        assert_eq!((code.matches("FileRoom::of(api, &conv, &fields, &extras.attachments,").count(), code.matches("&fields, room, ").count()), (2, 2));
     }
 
     #[test]

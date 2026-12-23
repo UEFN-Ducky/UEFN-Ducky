@@ -40,6 +40,7 @@ import {
   type ChatTurn,
 } from "../utils/chatMessageGroups";
 
+import { turnEndLabel } from "../utils/turnEnd";
 import { ChatCollapseScopeProvider } from "../hooks/useChatCollapseState";
 import { useStickyQuestions } from "../hooks/useStickyQuestions";
 import { DOCK_LAYOUT_IDLE_EVENT, dockLayoutBusy } from "../workspace/dockLayoutEvents";
@@ -715,6 +716,8 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
       return null;
     }, [rows]);
 
+    const endedLabel = useMemo(() => turnEndLabel(rows), [rows]);
+
     const lastIncompleteRowId = useMemo(() => {
       for (let i = rows.length - 1; i >= 0; i--) {
         const row = rows[i];
@@ -1188,6 +1191,7 @@ export const VirtualChatMessageList = memo(forwardRef<VirtualChatMessageListHand
                     statusText={activityStatusText || activityFocusText}
                     chatId={convId}
                     showIdleTimer={showIdleTurnTimer}
+                    endedLabel={endedLabel}
                   />
                 ) : null}
                 <div

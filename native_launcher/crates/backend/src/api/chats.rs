@@ -423,7 +423,7 @@ fn context_window(stored: i64, input: i64, cache_read: i64, cache_write: i64, tu
 }
 
 /// `_sidebar_context_tokens`.
-fn context_tokens(chat: &Value) -> i64 {
+pub(crate) fn context_tokens(chat: &Value) -> i64 {
     let count = |from: &Value, name: &str| from.get(name).filter(|n| truthy(n)).map_or(0, int);
     let stats = chat.get("coding_agent_stats").filter(|stats| stats.is_object()).unwrap_or(&Value::Null);
     let (stored, turns) = (count(stats, "context_tokens"), count(stats, "num_turns"));

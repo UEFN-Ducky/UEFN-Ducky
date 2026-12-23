@@ -835,6 +835,18 @@ pub fn record_volume_sizes(podman: &dyn Fn(&[&str]) -> Result<Vec<u8>, String>, 
 pub fn measure_volume_sizes() {
     let Some(disk) = production_disk() else { return };
     let Ok(store) = super::containers::live_volumes() else { return };
+    measured_into(&disk, store);
+}
+
+/// [`measure_volume_sizes`] for a caller that holds the index already: a backup of a volume
+/// nobody has looked at yet, which needs its size to know there is room.
+pub fn measure_sizes_into(store: &super::volumes::Volumes) {
+    if let Some(disk) = production_disk() {
+        measured_into(&disk, store);
+    }
+}
+
+fn measured_into(disk: &PodmanDisk, store: &super::volumes::Volumes) {
     if let Err(why) = record_volume_sizes(&*disk.podman, store) {
         tracing::debug!(%why, "volume sizes were not measured");
     }
