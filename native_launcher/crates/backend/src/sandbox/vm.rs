@@ -826,12 +826,29 @@ impl Vm {
             Some("transfer") => return self.transfer_job(owner, job, cancel),
             _ => {}
         }
+        self.run_steps(owner, &jobs, &super::project_services::undo_jobs(job, owner), cancel)
+    }
+
+    /// A service job's steps in order, stopping at the first failure; when the job did not end
+    /// well, `undo` runs past the cancel (a fresh one), each step whatever the last one answered.
+    ///
+    /// A job with an undo (a rebuild) is never killed halfway through a step: its cancel lands
+    /// between steps. A `podman stop` killed mid-way left the container `stopping`; the undo's
+    /// `start` found it still up, and it went down after with nothing to start it again (walls
+    /// vm-projects: web answered 502 for good after a cancelled rebuild of api).
+    fn run_steps(&self, owner: &OwnerKey, jobs: &[JobSpec], undo: &[JobSpec], cancel: &Cancel) -> VmResult<JobResult> {
+        let whole = Cancel::default();
+        let step_cancel = if undo.is_empty() { cancel } else { &whole };
         let mut last = Err(VmError::BadRequest { reason: "the service job has no steps".into() });
-        for step in &jobs {
+        for step in jobs {
             if step.program != "podman" {
                 return Err(VmError::BadRequest { reason: format!("a service step must be podman, not {:?}", step.program) });
             }
-            last = if step.args.first().is_some_and(|a| a == "compose") { self.compose_job(owner, step, cancel) } else { self.podman_job(step, cancel) };
+            if let Some(reason) = cancel.reason().filter(|_| !undo.is_empty()) {
+                last = Err(VmError::Cancelled(reason));
+                break;
+            }
+            last = if step.args.first().is_some_and(|a| a == "compose") { self.compose_job(owner, step, step_cancel) } else { self.podman_job(step, step_cancel) };
             if !matches!(&last, Ok(r) if r.exit_code == 0) {
                 break;
             }
@@ -840,11 +857,10 @@ impl Vm {
                 self.claims.record(owner, &image)?;
             }
         }
+        // A rebuild's last step done is done: a cancel that came after it changes nothing.
         if !matches!(&last, Ok(r) if r.exit_code == 0) {
-            // A rebuild that ended between its stop and its start left the service down: its
-            // undo runs past the cancel (a fresh one), each step whatever the last one answered.
-            for step in super::project_services::undo_jobs(job, owner) {
-                let _ = self.podman_job(&step, &Cancel::default());
+            for step in undo {
+                let _ = self.podman_job(step, &Cancel::default());
             }
         }
         last
@@ -2313,6 +2329,9 @@ mod tests {
         fail: Mutex<Option<String>>,
         /// Run until cancelled (or the timeout).
         hang: std::sync::atomic::AtomicBool,
+        /// A first argument that takes this long; a cancel ends it early (counted in `cut`).
+        slow: Mutex<Option<(String, Duration)>>,
+        cut: AtomicU32,
         clusters: AtomicU32,
         transfers: Mutex<Vec<Vec<String>>>,
     }
@@ -2329,6 +2348,17 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 return Err(VmError::TimedOut { after: timeout });
+            }
+            let slow = self.slow.lock().unwrap().clone().filter(|(first, _)| args.first() == Some(first));
+            if let Some((_, takes)) = slow {
+                let until = Instant::now() + takes;
+                while Instant::now() < until {
+                    if let Some(reason) = cancel.reason() {
+                        self.cut.fetch_add(1, Ordering::SeqCst);
+                        return Err(VmError::Cancelled(reason));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
             }
             let failed = self.fail.lock().unwrap().as_deref() == args.first().map(String::as_str);
             // A listing of ids (`ps -q`) lists nothing here but a box image build's own builder;
@@ -2828,6 +2858,42 @@ mod tests {
         }
         assert_eq!(vm.cancel(&op, CancelReason::ByCaller), Ok(()));
         assert_eq!(running.join().unwrap(), Err(VmError::Cancelled(CancelReason::ByCaller)));
+    }
+
+    #[test]
+    fn a_cancelled_rebuild_finishes_its_stop_then_runs_its_undo() {
+        let (vm, _fake, client) = with_fake_client((true, true));
+        *client.slow.lock().unwrap() = Some(("stop".into(), Duration::from_millis(200)));
+        let steps: Vec<JobSpec> = [&["create", "api-next"][..], &["stop", "--time", "10", "api"], &["rm", "-f", "api"], &["rename", "api-next", "api"], &["start", "api"]].iter().map(|a| podman_job(a)).collect();
+        let undo: Vec<JobSpec> = [&["rename", "api-next", "api"][..], &["rm", "-f", "--ignore", "api-next"], &["start", "api"]].iter().map(|a| podman_job(a)).collect();
+        let cancel = Arc::new(Cancel::default());
+        let running = {
+            let (vm, cancel, steps, undo) = (Arc::clone(&vm), Arc::clone(&cancel), steps.clone(), undo.clone());
+            std::thread::spawn(move || vm.run_steps(&owner(), &steps, &undo, &cancel))
+        };
+        while !client.calls.lock().unwrap().iter().any(|c| c[0] == "stop") {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cancel.set(CancelReason::ByCaller);
+        assert_eq!(running.join().unwrap(), Err(VmError::Cancelled(CancelReason::ByCaller)));
+        assert_eq!(client.cut.load(Ordering::SeqCst), 0, "the stop was killed halfway");
+        let calls: Vec<Vec<String>> = client.calls.lock().unwrap().clone();
+        let ran: Vec<Vec<String>> = steps[..2].iter().chain(&undo).map(|j| j.args.clone()).collect();
+        assert_eq!(calls, ran, "no rebuild step after the cancel, then the whole undo");
+
+        // A job without an undo is still cancelled inside its step.
+        let one = [podman_job(&["stop", "web"])];
+        let cancel = Arc::new(Cancel::default());
+        let running = {
+            let (vm, cancel, one) = (Arc::clone(&vm), Arc::clone(&cancel), one.clone());
+            std::thread::spawn(move || vm.run_steps(&owner(), &one, &[], &cancel))
+        };
+        while client.calls.lock().unwrap().len() < ran.len() + 1 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cancel.set(CancelReason::ByCaller);
+        assert_eq!(running.join().unwrap(), Err(VmError::Cancelled(CancelReason::ByCaller)));
+        assert_eq!(client.cut.load(Ordering::SeqCst), 1);
     }
 
     #[test]
