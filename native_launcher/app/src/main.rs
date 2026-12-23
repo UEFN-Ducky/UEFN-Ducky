@@ -16,6 +16,7 @@ fn main() -> ExitCode {
             ExitCode::from(ducky_launcher::run(args))
         }
         Command::Smoke(args) => ExitCode::from(ducky_launcher::smoke::run(&args)),
+        Command::CrashDump(args) => ExitCode::from(u8::from(!crash_dump::write_for(&args))),
         Command::Backend(args) => {
             crash_dump::install(&crash_dump::folder(), "backend");
             give_back_freed_memory();

@@ -1,16 +1,21 @@
 //! A crash dump when Ducky's own program crashes: the window and the backend are this one EXE.
 //!
 //! At start [`install`] sets a top-level exception filter (`SetUnhandledExceptionFilter`).
-//! When an exception nobody handles ends the process, the filter writes a small minidump to
-//! `<app data>/crash/ducky-<window|backend>-<unix seconds>.dmp`, with the flags the Python app
-//! used (`frontend/native_crash.py`), and then lets Windows end the process as before
-//! (EXCEPTION_CONTINUE_SEARCH). The next start's crash report reads it
+//! When an exception nobody handles ends the process, the filter starts this EXE once more as
+//! `--write-crash-dump` ([`write_for`]), waits for it at most 10 s, and then lets Windows end the
+//! process as before (EXCEPTION_CONTINUE_SEARCH). The second process writes a small minidump of
+//! the first to `<app data>/crash/ducky-<window|backend>-<unix seconds>.dmp`, with the flags the
+//! Python app used (`frontend/native_crash.py`). The next start's crash report reads it
 //! (`backend::api::reports::minidump`, which keeps the three newest); the file never leaves the PC.
 //!
-//! The filter allocates nothing (the heap may be what broke): the folder's name is made at
-//! install and the time is written into a buffer on the stack. `dbghelp.dll` is loaded from
-//! System32 at install. Not covered: a `panic = "abort"` build ends with `__fastfail`, which
-//! skips every filter; WebView2's processes have their own Crashpad dumps.
+//! The crashed process never writes its own dump: MiniDumpWriteDump freezes the other threads of
+//! the process it reads, and one frozen while it held the heap's lock left the process hanging
+//! instead of ending (Dec 23 2026, in these tests).
+//!
+//! The filter allocates nothing (the heap may be what broke): the folder's name and the command's
+//! start are made at install, the rest is written into fixed buffers. Not covered: a
+//! `panic = "abort"` build ends with `__fastfail`, which skips every filter; WebView2's processes
+//! have their own Crashpad dumps.
 
 use std::path::PathBuf;
 
@@ -18,6 +23,8 @@ pub const PREFIX: &str = "ducky-";
 pub const SUFFIX: &str = ".dmp";
 /// MiniDumpWithThreadInfo | MiniDumpWithIndirectlyReferencedMemory (`native_crash._DUMP_FLAGS`).
 pub const DUMP_FLAGS: u32 = 0x1000 | 0x40;
+/// The second process: `<EXE> --write-crash-dump <pid> <thread> <exception's address> <file>`.
+pub const WRITE_FLAG: &str = "--write-crash-dump";
 
 /// `<app data>/crash`, where the backend's crash report looks for `ducky-*.dmp`.
 pub fn folder() -> PathBuf {
@@ -29,35 +36,71 @@ pub fn file_name(role: &str, unix_secs: u64) -> String {
     format!("{PREFIX}{role}-{unix_secs}{SUFFIX}")
 }
 
-/// `stem` + the seconds + `.dmp` + NUL into `buf`, with no allocation; None when it doesn't fit.
-fn compose(buf: &mut [u16], stem: &[u16], unix_secs: u64) -> Option<usize> {
-    let mut digits = [0u16; 20];
-    let (mut n, mut count) = (unix_secs, 0);
-    loop {
-        digits[count] = u16::from(b'0') + (n % 10) as u16;
-        count += 1;
-        n /= 10;
-        if n == 0 {
-            break;
+/// UTF-16 words one after another in a fixed buffer, with no allocation.
+#[cfg(any(windows, test))]
+struct Line<'a> {
+    buf: &'a mut [u16],
+    /// The units so far; more than the buffer holds once something didn't fit.
+    len: usize,
+}
+
+#[cfg(any(windows, test))]
+impl<'a> Line<'a> {
+    fn new(buf: &'a mut [u16]) -> Self {
+        Line { buf, len: 0 }
+    }
+
+    fn unit(mut self, unit: u16) -> Self {
+        if let Some(slot) = self.buf.get_mut(self.len) {
+            *slot = unit;
         }
+        self.len += 1;
+        self
     }
-    let total = stem.len() + count + SUFFIX.len() + 1;
-    if total > buf.len() {
-        return None;
+
+    fn units(self, units: &[u16]) -> Self {
+        units.iter().fold(self, |line, unit| line.unit(*unit))
     }
-    buf[..stem.len()].copy_from_slice(stem);
-    for (i, d) in digits[..count].iter().rev().enumerate() {
-        buf[stem.len() + i] = *d;
+
+    /// ASCII only.
+    fn text(self, text: &str) -> Self {
+        text.bytes().fold(self, |line, byte| line.unit(u16::from(byte)))
     }
-    for (i, b) in SUFFIX.bytes().enumerate() {
-        buf[stem.len() + count + i] = u16::from(b);
+
+    fn number(mut self, number: u64) -> Self {
+        let mut place = 1u64;
+        while number / place >= 10 {
+            place *= 10;
+        }
+        while place > 0 {
+            self = self.unit(u16::from(b'0') + (number / place % 10) as u16);
+            place /= 10;
+        }
+        self
     }
-    buf[total - 1] = 0;
-    Some(total)
+
+    /// Closed with a NUL: the units with it, or None when they didn't fit.
+    fn end(self) -> Option<usize> {
+        let line = self.unit(0);
+        (line.len <= line.buf.len()).then_some(line.len)
+    }
+}
+
+/// The dump's path: `stem`, the seconds, `.dmp`.
+#[cfg(any(windows, test))]
+fn compose(buf: &mut [u16], stem: &[u16], unix_secs: u64) -> Option<usize> {
+    Line::new(buf).units(stem).number(unix_secs).text(SUFFIX).end()
+}
+
+/// The second process' command line: `start` (the EXE and its flag), then what [`write_for`] reads.
+#[cfg(any(windows, test))]
+fn command(buf: &mut [u16], start: &[u16], pid: u32, thread: u32, pointers: u64, file: &[u16]) -> Option<usize> {
+    let line = Line::new(buf).units(start).number(pid.into()).text(" ").number(thread.into()).text(" ").number(pointers);
+    line.text(" \"").units(file).text("\"").end()
 }
 
 #[cfg(windows)]
-pub use win::{install, write_dump};
+pub use win::{install, write_for};
 
 /// Mac and Linux: no minidumps from here.
 #[cfg(not(windows))]
@@ -66,18 +109,19 @@ pub fn install(_folder: &std::path::Path, _role: &str) -> bool {
 }
 
 #[cfg(not(windows))]
-pub fn write_dump(_path: &std::path::Path) -> bool {
+pub fn write_for(_args: &[std::ffi::OsString]) -> bool {
     false
 }
 
 #[cfg(windows)]
 mod win {
-    use super::{compose, DUMP_FLAGS, PREFIX};
-    use std::ffi::c_void;
+    use super::{command, compose, DUMP_FLAGS, PREFIX, WRITE_FLAG};
+    use std::cell::UnsafeCell;
+    use std::ffi::{c_void, OsString};
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::OnceLock;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -91,8 +135,14 @@ mod win {
     const CREATE_ALWAYS: u32 = 2;
     const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
     const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    /// PROCESS_VM_READ | PROCESS_DUP_HANDLE | PROCESS_QUERY_INFORMATION.
+    const READ_PROCESS: u32 = 0x0010 | 0x0040 | 0x0400;
+    /// How long a crashed process waits for its dump before it ends without one.
+    const WRITE_LIMIT_MS: u32 = 10_000;
     /// The longest path the filter builds; a deeper folder gets no dump.
-    const MAX_PATH_UNITS: usize = 1024;
+    const PATH_UNITS: usize = 1024;
+    const COMMAND_UNITS: usize = 4096;
 
     /// MINIDUMP_EXCEPTION_INFORMATION (dbghelp.h packs it to 4).
     #[repr(C, packed(4))]
@@ -102,13 +152,36 @@ mod win {
         client_pointers: i32,
     }
 
+    /// STARTUPINFOW; only its size is set.
+    #[repr(C)]
+    struct StartupInfo {
+        size: u32,
+        names: [*mut u16; 3],
+        numbers: [u32; 8],
+        words: [u16; 2],
+        reserved: *mut u8,
+        handles: [Handle; 3],
+    }
+
+    #[repr(C)]
+    struct ProcessInfo {
+        process: Handle,
+        thread: Handle,
+        ids: [u32; 2],
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         fn SetUnhandledExceptionFilter(filter: Option<Filter>) -> Option<Filter>;
         fn CreateFileW(name: *const u16, access: u32, share: u32, security: *const c_void, disposition: u32, flags: u32, template: Handle) -> Handle;
         fn CreateDirectoryW(name: *const u16, security: *const c_void) -> i32;
+        fn CreateProcessW(
+            exe: *const u16, command: *mut u16, process_security: *const c_void, thread_security: *const c_void, inherit: i32, flags: u32,
+            environment: *const c_void, folder: *const u16, startup: *const StartupInfo, made: *mut ProcessInfo,
+        ) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+        fn WaitForSingleObject(handle: Handle, ms: u32) -> u32;
         fn CloseHandle(handle: Handle) -> i32;
-        fn GetCurrentProcess() -> Handle;
         fn GetCurrentProcessId() -> u32;
         fn GetCurrentThreadId() -> u32;
         fn LoadLibraryExW(name: *const u16, file: Handle, flags: u32) -> Handle;
@@ -116,83 +189,47 @@ mod win {
         fn GetProcAddress(module: isize, name: *const u8) -> Option<unsafe extern "system" fn() -> isize>;
     }
 
-    /// Made at install: the folder (NUL-ended) and the name's start `<folder>\ducky-<role>-`.
+    /// Made at install: the folder (NUL-ended), the name's start `<folder>\ducky-<role>-` and the
+    /// second process' start `"<EXE>" --write-crash-dump `.
     struct Target {
         folder: Vec<u16>,
         stem: Vec<u16>,
+        command: Vec<u16>,
     }
+
+    /// The dump's path and the command line. Static: a stack overflow leaves the filter little stack.
+    struct Buffers(UnsafeCell<([u16; PATH_UNITS], [u16; COMMAND_UNITS])>);
+    // SAFETY: only the thread that turned BUSY on touches them, once.
+    unsafe impl Sync for Buffers {}
 
     static TARGET: OnceLock<Target> = OnceLock::new();
-    static WRITE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+    static BUFFERS: Buffers = Buffers(UnsafeCell::new(([0; PATH_UNITS], [0; COMMAND_UNITS])));
     static BUSY: AtomicBool = AtomicBool::new(false);
-
-    fn load_dbghelp() -> bool {
-        if !WRITE.load(Ordering::Acquire).is_null() {
-            return true;
-        }
-        let name: Vec<u16> = "dbghelp.dll\0".encode_utf16().collect();
-        // SAFETY: a NUL-ended name; System32 only, so no dbghelp.dll beside the EXE is taken.
-        let module = unsafe { LoadLibraryExW(name.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
-        if module.is_null() {
-            return false;
-        }
-        // SAFETY: a loaded module and a NUL-ended name.
-        let write = unsafe { GetProcAddress(module as isize, c"MiniDumpWriteDump".as_ptr().cast()) };
-        let write = write.map_or(null_mut(), |f| f as *mut c_void);
-        WRITE.store(write, Ordering::Release);
-        !write.is_null()
-    }
 
     /// Set the filter for this process (`role`: `window` or `backend`). True when it is set.
     /// The first call's folder and role stay; a later call only sets the filter again.
     pub fn install(folder: &Path, role: &str) -> bool {
-        if !load_dbghelp() {
-            return false;
-        }
+        let Ok(exe) = std::env::current_exe() else { return false };
+        let mut command: Vec<u16> = "\"".encode_utf16().chain(exe.as_os_str().encode_wide()).collect();
+        command.extend(format!("\" {WRITE_FLAG} ").encode_utf16());
+        install_as(folder, role, command)
+    }
+
+    /// [`install`] with the second process' start as given (the tests are not Ducky's EXE).
+    pub(super) fn install_as(folder: &Path, role: &str, command: Vec<u16>) -> bool {
         let mut stem: Vec<u16> = folder.as_os_str().encode_wide().collect();
         let mut dir = stem.clone();
         dir.push(0);
         stem.push(u16::from(b'\\'));
         stem.extend(format!("{PREFIX}{role}-").encode_utf16());
-        if stem.len() + 32 > MAX_PATH_UNITS {
+        if stem.len() + 32 > PATH_UNITS || command.len() + PATH_UNITS + 64 > COMMAND_UNITS {
             return false;
         }
         let _ = std::fs::create_dir_all(folder);
-        let _ = TARGET.set(Target { folder: dir, stem });
+        let _ = TARGET.set(Target { folder: dir, stem, command });
         // SAFETY: `on_crash` is a plain function that lives as long as the program.
         unsafe { SetUnhandledExceptionFilter(Some(on_crash)) };
         true
-    }
-
-    /// A dump of this process now, with no exception in it (tests, a hang report).
-    pub fn write_dump(path: &Path) -> bool {
-        let mut name: Vec<u16> = path.as_os_str().encode_wide().collect();
-        name.push(0);
-        // SAFETY: a NUL-ended path; no exception pointers.
-        load_dbghelp() && unsafe { write_to(name.as_ptr(), null_mut()) }
-    }
-
-    /// # Safety
-    /// `name` is NUL-ended; `pointers` is null or the filter's EXCEPTION_POINTERS.
-    unsafe fn write_to(name: *const u16, pointers: *mut c_void) -> bool {
-        let write = WRITE.load(Ordering::Acquire);
-        if write.is_null() {
-            return false;
-        }
-        // SAFETY: the address GetProcAddress gave for MiniDumpWriteDump.
-        let write = unsafe { std::mem::transmute::<*mut c_void, WriteDump>(write) };
-        // SAFETY: plain Win32 calls on a handle this function owns.
-        unsafe {
-            let file = CreateFileW(name, GENERIC_WRITE, 0, null(), CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, null_mut());
-            if file.is_null() || file as isize == -1 {
-                return false;
-            }
-            let info = ExceptionInfo { thread_id: GetCurrentThreadId(), pointers, client_pointers: 0 };
-            let info: *const ExceptionInfo = if pointers.is_null() { null() } else { &info };
-            let ok = write(GetCurrentProcess(), GetCurrentProcessId(), file, DUMP_FLAGS, info, null(), null()) != 0;
-            CloseHandle(file);
-            ok
-        }
     }
 
     unsafe extern "system" fn on_crash(pointers: *mut c_void) -> i32 {
@@ -202,15 +239,71 @@ mod win {
         }
         let Some(target) = TARGET.get() else { return EXCEPTION_CONTINUE_SEARCH };
         let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let mut name = [0u16; MAX_PATH_UNITS];
-        if compose(&mut name, &target.stem, secs).is_some() {
-            // SAFETY: NUL-ended names; the folder may have been deleted since install.
-            unsafe {
-                CreateDirectoryW(target.folder.as_ptr(), null());
-                write_to(name.as_ptr(), pointers);
+        // SAFETY: BUSY let this thread in alone, once. NUL-ended names; the folder may have been
+        // deleted since install. The handles are closed once.
+        unsafe {
+            let (path, line) = &mut *BUFFERS.0.get();
+            let Some(len) = compose(path, &target.stem, secs) else { return EXCEPTION_CONTINUE_SEARCH };
+            if command(line, &target.command, GetCurrentProcessId(), GetCurrentThreadId(), pointers as u64, &path[..len - 1]).is_none() {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            CreateDirectoryW(target.folder.as_ptr(), null());
+            let mut startup: StartupInfo = std::mem::zeroed();
+            startup.size = std::mem::size_of::<StartupInfo>() as u32;
+            let mut made: ProcessInfo = std::mem::zeroed();
+            // No handle goes along: the supervisor reads this process' end off its pipes.
+            if CreateProcessW(null(), line.as_mut_ptr(), null(), null(), 0, CREATE_NO_WINDOW, null(), null(), &startup, &mut made) != 0 {
+                WaitForSingleObject(made.process, WRITE_LIMIT_MS);
+                CloseHandle(made.thread);
+                CloseHandle(made.process);
             }
         }
         EXCEPTION_CONTINUE_SEARCH
+    }
+
+    fn mini_dump_write_dump() -> Option<WriteDump> {
+        let name: Vec<u16> = "dbghelp.dll\0".encode_utf16().collect();
+        // SAFETY: NUL-ended names; System32 only, so no dbghelp.dll beside the EXE is taken. The
+        // address GetProcAddress gave is MiniDumpWriteDump's.
+        unsafe {
+            let module = LoadLibraryExW(name.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if module.is_null() {
+                return None;
+            }
+            let found = GetProcAddress(module as isize, c"MiniDumpWriteDump".as_ptr().cast())?;
+            Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, WriteDump>(found))
+        }
+    }
+
+    /// The second process: `args` are the crashed process' id, its crashing thread, where its
+    /// exception lies (0: a dump with none) and the file. True when the dump was written.
+    pub fn write_for(args: &[OsString]) -> bool {
+        let number = |at: usize| args.get(at)?.to_str()?.parse::<u64>().ok();
+        let (Some(pid), Some(thread), Some(pointers), Some(path)) = (number(0), number(1), number(2), args.get(3)) else { return false };
+        let Some(write) = mini_dump_write_dump() else { return false };
+        let name: Vec<u16> = path.encode_wide().chain([0]).collect();
+        let info = ExceptionInfo { thread_id: thread as u32, pointers: pointers as *mut c_void, client_pointers: 1 };
+        let info: *const ExceptionInfo = if pointers == 0 { null() } else { &info };
+        // SAFETY: plain Win32 calls on handles this function owns; `pointers` is only read in the
+        // other process (client_pointers).
+        let written = unsafe {
+            let process = OpenProcess(READ_PROCESS, 0, pid as u32);
+            if process.is_null() {
+                return false;
+            }
+            let file = CreateFileW(name.as_ptr(), GENERIC_WRITE, 0, null(), CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, null_mut());
+            let opened = !file.is_null() && file as isize != -1;
+            let written = opened && write(process, pid as u32, file, DUMP_FLAGS, info, null(), null()) != 0;
+            if opened {
+                CloseHandle(file);
+            }
+            CloseHandle(process);
+            written
+        };
+        if !written {
+            let _ = std::fs::remove_file(path); // half a dump reads as a broken one
+        }
+        written
     }
 }
 
@@ -219,25 +312,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_filter_builds_the_same_name_without_allocating() {
+    fn the_filter_writes_its_words_without_allocating() {
         assert_eq!(file_name("backend", 1_797_993_612), "ducky-backend-1797993612.dmp");
-        let stem: Vec<u16> = r"C:\d\ducky-window-".encode_utf16().collect();
-        let mut buf = [0u16; 64];
+        let units = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
+        let text = |buf: &[u16], len: usize| {
+            assert_eq!(buf[len - 1], 0);
+            String::from_utf16(&buf[..len - 1]).unwrap()
+        };
+        let stem = units(r"C:\d\ducky-window-");
+        let mut buf = [0u16; 128];
         let len = compose(&mut buf, &stem, 1_797_993_612).unwrap();
-        assert_eq!(String::from_utf16(&buf[..len - 1]).unwrap(), r"C:\d\ducky-window-1797993612.dmp");
-        assert_eq!(buf[len - 1], 0);
+        assert_eq!(text(&buf, len), r"C:\d\ducky-window-1797993612.dmp");
         let len = compose(&mut buf, &stem, 0).unwrap();
-        assert_eq!(String::from_utf16(&buf[..len - 1]).unwrap(), r"C:\d\ducky-window-0.dmp");
+        assert_eq!(text(&buf, len), r"C:\d\ducky-window-0.dmp");
         assert_eq!(compose(&mut [0u16; 20], &stem, 1), None, "too long for the buffer");
+        let start = units(r#""C:\a b\UEFN-Ducky.exe" --write-crash-dump "#);
+        let len = command(&mut buf, &start, 42, 7, u64::MAX, &units(r"C:\d\x.dmp")).unwrap();
+        assert_eq!(text(&buf, len), r#""C:\a b\UEFN-Ducky.exe" --write-crash-dump 42 7 18446744073709551615 "C:\d\x.dmp""#);
         assert!(folder().ends_with("crash"));
     }
 
     #[cfg(windows)]
     mod windows {
+        use super::super::win::install_as;
         use super::super::*;
         use backend::api::reports::minidump;
+        use std::ffi::OsString;
         use std::path::Path;
-        use std::process::Command;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
 
         const CHILD_ENV: &str = "DUCKY_TEST_CRASH_DUMP_DIR";
         const ACCESS_VIOLATION: u32 = 0xC000_0005;
@@ -259,13 +362,36 @@ mod tests {
             minidump::dumps_in(dir, PREFIX, SUFFIX).into_iter().map(|(_, p)| p).collect()
         }
 
+        /// This test EXE again, running only `test`.
+        fn only(test: &str) -> [String; 4] {
+            ["--exact".into(), format!("crash_dump::tests::windows::{test}"), "--nocapture".into(), "--test-threads=1".into()]
+        }
+
+        /// Not a real test: `--write-crash-dump` as the app runs it, for the two tests below.
+        #[test]
+        fn write_child() {
+            if std::env::var_os(CHILD_ENV).is_none() {
+                return;
+            }
+            let args: Vec<OsString> = std::env::args_os().collect();
+            assert!(write_for(&args[args.len() - 4..]), "{args:?}");
+        }
+
         /// Not a real test: crashes on purpose when `a_crash_leaves_a_dump_the_crash_report_reads` starts it.
         #[test]
         fn crash_child() {
             let Some(dir) = std::env::var_os(CHILD_ENV) else { return };
             // SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX: no 'stopped working' window on the screen.
             unsafe { SetErrorMode(0x0001 | 0x0002) };
-            assert!(install(Path::new(&dir), "test"));
+            let start = format!("\"{}\" {} ", std::env::current_exe().unwrap().display(), only("write_child").join(" "));
+            assert!(install_as(Path::new(&dir), "test", start.encode_utf16().collect()));
+            // Like the app's: at any moment one of them holds the heap's lock.
+            for _ in 0..8 {
+                std::thread::spawn(|| loop {
+                    std::hint::black_box(vec![0u8; 100_000]);
+                });
+            }
+            std::thread::sleep(Duration::from_millis(50));
             // An access violation writing 0xdead, as a bad pointer would raise it.
             unsafe { RaiseException(ACCESS_VIOLATION, 0, 2, [1usize, 0xdead].as_ptr()) };
             unreachable!("the exception ends the process");
@@ -274,12 +400,19 @@ mod tests {
         #[test]
         fn a_crash_leaves_a_dump_the_crash_report_reads() {
             let dir = scratch("crash");
-            let status = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "crash_dump::tests::windows::crash_child", "--nocapture", "--test-threads=1"])
-                .env(CHILD_ENV, &dir)
-                .output()
-                .unwrap()
-                .status;
+            let mut crashing = Command::new(std::env::current_exe().unwrap());
+            let mut crashed = crashing.args(only("crash_child")).env(CHILD_ENV, &dir).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+            let started = Instant::now();
+            let status = loop {
+                if let Some(status) = crashed.try_wait().unwrap() {
+                    break status;
+                }
+                if started.elapsed() > Duration::from_secs(60) {
+                    let _ = crashed.kill();
+                    panic!("the crash left the process hanging");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            };
             assert_eq!(status.code(), Some(ACCESS_VIOLATION as i32), "Windows still ends the process with the exception");
             let found = dumps(&dir);
             assert_eq!(found.len(), 1, "{found:?}");
@@ -300,10 +433,15 @@ mod tests {
         fn a_dump_without_a_crash_says_so() {
             let dir = scratch("plain");
             let path = dir.join(file_name("test", 1));
-            assert!(write_dump(&path));
+            let me = std::process::id().to_string();
+            let mut second = Command::new(std::env::current_exe().unwrap());
+            let done = second.args(only("write_child")).args([me.as_str(), "0", "0"]).arg(&path).env(CHILD_ENV, &dir).output().unwrap();
+            assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stdout));
             let info = minidump::read(&path);
             assert_eq!((info.unreadable.clone(), info.code), (None, None), "{info:?}");
             assert!(minidump::summary(&info).ends_with(": no exception recorded"));
+            // A process that is gone leaves no half-written file.
+            assert!(!write_for(&["0".into(), "0".into(), "0".into(), dir.join("none.dmp").into()]) && !dir.join("none.dmp").exists());
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
