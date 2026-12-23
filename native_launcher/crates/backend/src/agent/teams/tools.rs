@@ -91,8 +91,27 @@ pub fn tools() -> HashMap<&'static str, Run> {
         tool!("ducky_spawn_chat", spawn_chat),
         tool!("ducky_recycle_member", recycle_member),
         tool!("ducky_finish_team", finish_team),
-        tool!("ducky_swarm_create", swarm_create),
+        tool!("ducky_swarm_create", swarm_create_capped),
     ])
+}
+
+/// The card's "Run at once" in a build's edits (the last one wins), at least 1.
+fn run_at_once(args: &Value) -> Option<i64> {
+    let edits = args["edits"].as_array()?;
+    let said = edits.iter().rev().find_map(|e| {
+        let raw = e.get("run_at_once")?;
+        raw.as_i64().or_else(|| raw.as_str().and_then(|t| t.trim().parse().ok()))
+    })?;
+    Some(said.max(1))
+}
+
+/// `ducky_swarm_create` with its "Run at once" kept: the seat queue takes the cap before the
+/// build seats anyone, so the team's first starts already wait under it. One cap for the app.
+async fn swarm_create_capped(args: &Value, who: &Value) -> Out {
+    if let Some(cap) = run_at_once(args) {
+        crate::panel_chats::seat_queue::set_cap(Some(cap));
+    }
+    swarm_create(args, who).await
 }
 
 fn fields<const N: usize>(pairs: [(&str, Value); N]) -> Fields {
@@ -1401,5 +1420,44 @@ mod tests {
     fn a_workflows_chats_share_one_group_per_workflow() {
         assert_eq!(workflow_group_name(" Run until it passes "), "Run until it passes runs");
         assert_eq!(workflow_group_name(""), "Workflow runs");
+    }
+
+    /// Seats held by this test, each running once it started.
+    #[derive(Default)]
+    struct Held(std::collections::BTreeSet<String>);
+
+    impl crate::panel_chats::seat_queue::Slots for Held {
+        fn held(&self) -> Vec<String> {
+            self.0.iter().cloned().collect()
+        }
+        fn release(&mut self, conv: &str) {
+            self.0.remove(conv);
+        }
+        fn agent_running(&self, conv: &str) -> bool {
+            self.0.contains(conv)
+        }
+    }
+
+    #[test]
+    fn a_team_built_with_run_at_once_two_starts_two_seats_and_the_third_waits() {
+        let args = json!({"goal": "G", "confirm": true, "edits": [{"seat": "A", "model": "m"}, {"run_at_once": 4}, {"run_at_once": "2"}]});
+        let cap = run_at_once(&args);
+        assert_eq!(cap, Some(2), "the last Run at once edit wins");
+        assert_eq!(run_at_once(&json!({"edits": [{"run_at_once": 0}]})), Some(1));
+        assert_eq!(run_at_once(&json!({"goal": "G"})), None, "no edit: the cap stays as it is");
+        // The cap the build hands the seat queue: two seats start, the third waits in line.
+        let (mut line, mut held) = (crate::panel_chats::seat_queue::Line::default(), Held::default());
+        assert_eq!(line.set_run_at_once(cap, &mut held, 0.0).0, 2);
+        let mut got = Vec::new();
+        for seat in ["s0", "s1", "s2"] {
+            let (said, drain) = line.request(seat, &mut held, 0.0);
+            for started in drain.start {
+                held.0.insert(started.clone());
+                line.started(&started, true, &mut held, 0.0);
+            }
+            got.push(said);
+        }
+        assert_eq!(got, ["started", "started", "queued"]);
+        assert_eq!(line.waiting_seats(), ["s2"]);
     }
 }
