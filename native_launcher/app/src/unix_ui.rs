@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use supervisor::protocol::{BackendMsg, Hello};
@@ -27,6 +27,9 @@ const RUST_BACKEND: &str = "Ducky-Backend";
 /// Same name as `ui.rs`: the install's anchor EXE (its UI build sits beside it).
 const BACKEND_EXE_ENV: &str = "UEFN_DUCKY_BACKEND_EXE";
 const SUP_POLL: Duration = Duration::from_millis(10);
+/// How long a sign-out's or shutdown's end waits for the backend: the system kills what is
+/// slower, so the launcher ends first and its run counts as closed.
+const SIGNAL_WAIT: Duration = Duration::from_secs(4);
 
 /// `shim.js` talks to `window.chrome.webview` (WebView2); wry gives `window.ipc` and
 /// `evaluate_script`. Injected before the shim.
@@ -50,6 +53,8 @@ enum UserEvent {
     Step(Step),
     /// Files dropped on the window: for the page's drop and `consume_dropped_file_paths`.
     Dropped(Vec<PathBuf>),
+    /// `SIGHUP` / `SIGTERM` (a sign-out or a shutdown): end as Quit does.
+    Signal,
 }
 
 /// A pop-out (focus) window the backend opened (`window_open`), as `windows.rs` `Extra`.
@@ -225,6 +230,8 @@ struct App {
     drop_paths: Option<Vec<String>>,
     /// Set when the loop should end: the exit code.
     end: Option<u8>,
+    /// The end came from a signal: the backend gets [`SIGNAL_WAIT`] at most.
+    signalled: bool,
     /// Why the start failed, for the error dialog.
     failed: Option<String>,
 }
@@ -288,8 +295,7 @@ impl App {
     /// back to the main window (`close_this_window`, as `focus_windows.py` on an OS close).
     fn on_close(&mut self, id: WindowId) {
         if id == self.window.id() {
-            self.end = Some(exit::OK);
-            return;
+            return self.quit();
         }
         let Some(wid) = self.extras.iter().find(|(_, e)| e.window.id() == id).map(|(wid, _)| wid.clone()) else {
             return;
@@ -321,6 +327,12 @@ impl App {
             return self.answer(&id, Ok(json!(false)));
         }
         self.backend_call(id, "open_focus_window_at_point".into(), args);
+    }
+
+    /// Quit: the main window closed, or a sign-out's or shutdown's signal. The loop ends and
+    /// [`finish`] stops the backend.
+    fn quit(&mut self) {
+        self.end = Some(exit::OK);
     }
 
     fn backend_call(&self, id: String, name: String, args: Vec<Value>) {
@@ -448,6 +460,10 @@ impl App {
             UserEvent::Step(Step::Fatal(e)) => self.end = Some(start::contract_code(e.code)),
             UserEvent::Step(_) => {}
             UserEvent::Dropped(paths) => self.on_native_drop(paths),
+            UserEvent::Signal => {
+                self.signalled = true;
+                self.quit();
+            }
         }
     }
 
@@ -467,6 +483,21 @@ fn page_text(text: String, drop_paths: &mut Option<Vec<String>>) -> String {
         Some(id) => shim::drop_call_message(&id, &drop_paths.take().unwrap_or_default()),
         None => text,
     }
+}
+
+/// The end of every run: tell the backend once (`stop`: the call channel closes, so the
+/// supervisor sends bye and waits for it), then wait until that is `done`, at most `limit`
+/// when one is given. True when it answered in time.
+fn finish(stop: impl FnOnce(), done: impl Fn() -> bool, limit: Option<Duration>) -> bool {
+    stop();
+    let until = limit.map(|l| Instant::now() + l);
+    while !done() {
+        if until.is_some_and(|u| Instant::now() >= u) {
+            return false;
+        }
+        std::thread::sleep(SUP_POLL);
+    }
+    true
 }
 
 fn post(webview: &WebView, msg: &str) {
@@ -572,6 +603,10 @@ fn run_window(args: &[OsString]) -> Result<u8, String> {
     }
     let gates = [server.gate().clone(), server.rust_gate().clone()];
     let (to_sup, thread) = start_backend(cfg, gates, event_loop.create_proxy());
+    let signals = event_loop.create_proxy();
+    crate::linux::on_end_signals(move |_signal| {
+        let _ = signals.send_event(UserEvent::Signal);
+    });
 
     let mut app = App {
         window,
@@ -586,6 +621,7 @@ fn run_window(args: &[OsString]) -> Result<u8, String> {
         dropped: Vec::new(),
         drop_paths: None,
         end: None,
+        signalled: false,
         failed: None,
     };
     event_loop.run_return(|event, target, flow| {
@@ -601,10 +637,13 @@ fn run_window(args: &[OsString]) -> Result<u8, String> {
     });
     let code = app.end.unwrap_or(exit::OK);
     let failed = app.failed.take();
-    // Closing the call channel is the backend's bye; wait for it to stop.
+    // Closing the call channel is the backend's bye; wait for it to stop (a signal's end
+    // only so long: past it the launcher ends and the backend finishes on its own).
+    let limit = app.signalled.then_some(SIGNAL_WAIT);
     app.window.set_visible(false);
-    drop(app);
-    let _ = thread.join();
+    if finish(|| drop(app), || thread.is_finished(), limit) {
+        let _ = thread.join();
+    }
     start::release_instance();
     match failed {
         Some(why) => Err(why),
@@ -620,6 +659,53 @@ mod tests {
     fn pop_out_bounds_follow_focus_windows_py() {
         assert_eq!(extra_bounds(&json!({"w": 800, "h": 600, "x": 10, "y": 20})), ((800.0, 600.0), Some((10.0, 20.0))));
         assert_eq!(extra_bounds(&json!({"x": null, "y": 5})), ((720.0, 520.0), None));
+    }
+
+    /// A stand-in for the supervisor thread: told to stop when its channel closes, it
+    /// answers (ends) `takes` later.
+    fn stand_in(takes: Duration) -> (Sender<ToSup>, JoinHandle<()>) {
+        let (tx, rx) = mpsc::channel::<ToSup>();
+        let thread = std::thread::spawn(move || {
+            while rx.recv().is_ok() {}
+            std::thread::sleep(takes);
+        });
+        (tx, thread)
+    }
+
+    #[test]
+    fn the_end_tells_the_backend_once_and_waits_for_its_answer() {
+        let (tx, thread) = stand_in(Duration::from_millis(100));
+        let mut told = 0;
+        let started = Instant::now();
+        assert!(finish(|| {
+            told += 1;
+            drop(tx);
+        }, || thread.is_finished(), Some(SIGNAL_WAIT)));
+        assert!(started.elapsed() >= Duration::from_millis(100), "waited for the answer");
+        assert!(started.elapsed() < SIGNAL_WAIT);
+        assert_eq!(told, 1, "told to stop once");
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_signals_end_stops_waiting_at_the_limit() {
+        let (tx, thread) = stand_in(Duration::from_secs(30));
+        let started = Instant::now();
+        assert!(!finish(|| drop(tx), || thread.is_finished(), Some(Duration::from_millis(150))));
+        let waited = started.elapsed();
+        assert!(waited >= Duration::from_millis(150) && waited < Duration::from_secs(5), "{waited:?}");
+    }
+
+    #[test]
+    fn a_signal_ends_through_quit_like_the_window_closing() {
+        let src = include_str!("unix_ui.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        let arm = &code[code.find("UserEvent::Signal => {").expect("the signal's arm")..];
+        assert!(arm[..arm.find('}').unwrap()].contains("self.quit()"), "a signal quits");
+        let close = &code[code.find("fn on_close(").unwrap()..];
+        assert!(close[..close.find("\n    }\n").unwrap()].contains("return self.quit();"), "closing the window quits");
+        assert!(code.contains("crate::linux::on_end_signals(") && code.contains("send_event(UserEvent::Signal)"), "the signals are hooked");
+        assert!(code.contains("if finish(|| drop(app), || thread.is_finished(), limit)"), "every end goes through finish");
     }
 
     #[test]

@@ -5,10 +5,12 @@
 //! hand-off Windows uses (`ducky_instance::decide_launch`), which also raises its window.
 
 use std::ffi::{OsStr, OsString};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::FromRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -36,6 +38,59 @@ fn uid() -> u32 {
         fn getuid() -> u32;
     }
     unsafe { getuid() }
+}
+
+/// `SIGHUP` and `SIGTERM`: the same numbers on Linux and macOS. A sign-out hangs the
+/// session up, a shutdown terminates it; both are a normal end, as a sign-out is on Windows.
+pub const END_SIGNALS: [i32; 2] = [1, 15];
+
+/// The write end of the pipe the signal handler wakes [`on_end_signals`]' thread through
+/// (-1: not hooked).
+static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
+
+// ponytail: libc's calls without the crate, as `getuid`; `sighandler_t` is pointer-sized.
+extern "C" {
+    fn pipe(fds: *mut i32) -> i32;
+    fn write(fd: i32, buf: *const u8, count: usize) -> isize;
+    fn signal(signum: i32, handler: usize) -> usize;
+}
+
+/// Runs in the signal: only `write`, which is safe there. The byte is the signal's number.
+extern "C" fn on_signal(signum: i32) {
+    let fd = SIGNAL_PIPE.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let byte = signum as u8;
+        unsafe {
+            let _ = write(fd, &byte, 1);
+        }
+    }
+}
+
+/// Call `on_end(signal)` on its own thread for each `SIGHUP` / `SIGTERM` (both would
+/// otherwise kill the launcher on the spot, so its run looked like a crash). False when they
+/// are already hooked or the pipe could not be made: they keep their default then.
+pub fn on_end_signals(mut on_end: impl FnMut(i32) + Send + 'static) -> bool {
+    let mut fds = [-1i32; 2];
+    if SIGNAL_PIPE.load(Ordering::Relaxed) >= 0 || unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    if SIGNAL_PIPE.compare_exchange(-1, fds[1], Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        return false;
+    }
+    // The read end is this thread's alone from here.
+    let mut reader = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+    std::thread::spawn(move || {
+        let mut byte = [0u8; 1];
+        while reader.read_exact(&mut byte).is_ok() {
+            on_end(i32::from(byte[0]));
+        }
+    });
+    for signum in END_SIGNALS {
+        unsafe {
+            signal(signum, on_signal as extern "C" fn(i32) as usize);
+        }
+    }
+    true
 }
 
 /// The one line a second launch sends.
@@ -205,6 +260,20 @@ mod tests {
         assert!(path.exists());
         assert!(matches!(claim(&path, &[]).unwrap(), Claim::Primary(_)));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_hang_up_or_terminate_reaches_the_callback_instead_of_killing_the_launcher() {
+        extern "C" {
+            fn raise(sig: i32) -> i32;
+        }
+        let (tx, rx) = mpsc::channel();
+        assert!(on_end_signals(move |sig| tx.send(sig).unwrap()));
+        assert!(!on_end_signals(|_| {}), "hooked once");
+        for sig in END_SIGNALS {
+            assert_eq!(unsafe { raise(sig) }, 0);
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), sig);
+        }
     }
 
     #[test]
