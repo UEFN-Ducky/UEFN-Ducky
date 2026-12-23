@@ -186,6 +186,50 @@ def refuse_unsigned_stable(built: dict, channel: str, *, allow_unsigned: bool) -
         )
 
 
+def unsigned_build_files(version: str, *, dist: Path | None = None, find=None) -> list[str]:
+    """The program files (.exe, .dll, .pyd) of the finished build that Windows does not accept
+    as signed: both one-dir builds and both Setups, as paths under dist/."""
+    dist = ROOT / "dist" if dist is None else dist
+    if find is None:
+        from sign_windows import unsigned_program_files as find
+    places = [
+        dist / f"UEFN-Ducky-{version}",
+        dist / "arm64" / f"UEFN-Ducky-{version}",
+        dist / f"UEFN-Ducky-Setup-{version}.exe",
+        dist / f"UEFN-Ducky-Setup-{version}-arm64.exe",
+    ]
+    found = find([p for p in places if p.exists()])
+    return [p.relative_to(dist).as_posix() for p in found]
+
+
+def refuse_unsigned_files(built: dict, channel: str, *, allow_unsigned: bool) -> None:
+    """1.2.544 went out unsigned and nobody noticed: a stable upload stops while any program file
+    the build step counted (its ``unsigned`` record) is unsigned, and names them. Beta warns."""
+    stop = channel == "stable" and not allow_unsigned
+    raw = built.get("unsigned")
+    try:
+        names = None if raw is None else [str(n) for n in json.loads(str(raw))]
+    except (ValueError, TypeError):
+        names = None
+    if names is None:
+        msg = "the build step did not count its unsigned program files (built before this check?)"
+        if stop:
+            raise SystemExit(f"Refusing a stable upload: {msg}. Build again.")
+        print(f"WARNING: {msg}")
+        return
+    if not names:
+        print("=== every program file of the build is signed ===")
+        return
+    listing = "\n  - ".join(names)
+    if stop:
+        raise SystemExit(
+            f"Refusing a stable upload: {len(names)} program file(s) of the build are not signed:\n  - {listing}\n"
+            "Fix signing (py release/sign_windows.py --check) and build again, or pass --allow-unsigned "
+            "to ship them unsigned on purpose."
+        )
+    print(f"WARNING: {len(names)} program file(s) of the build are not signed ({channel} upload goes ahead):\n  - {listing}")
+
+
 def preflight_signing(*, require: bool) -> None:
     """Before the tests and the version bump: a signing setup that would fail
     (or is missing under --require-sign) should not cost a whole build to find out."""
@@ -2029,6 +2073,7 @@ def main() -> None:
         _require_tested()
         built = _require_phase("built", "build")
         refuse_unsigned_stable(built, args.channel, allow_unsigned=args.allow_unsigned)
+        refuse_unsigned_files(built, args.channel, allow_unsigned=args.allow_unsigned)
     else:
         run_security_gate()
         run_regression_tests()
@@ -2090,7 +2135,15 @@ def main() -> None:
 
     if phase == "build":
         exe_path = find_setup_exe(version, None)
-        _record_phase("built", version=version, exe=str(exe_path), signed="yes" if _signing_on() else "no")
+        # Counted here, where the one-dir builds still exist (the upload job gets only the
+        # Setups and the pack); the upload reads this list.
+        with timed("count unsigned program files"):
+            unsigned = unsigned_build_files(version)
+        print(f"=== {len(unsigned)} program file(s) of the build not signed ===")
+        for name in unsigned:
+            print(f"  unsigned: {name}")
+        _record_phase("built", version=version, exe=str(exe_path), signed="yes" if _signing_on() else "no",
+                      unsigned=json.dumps(unsigned))
         print(f"BUILT={version} {exe_path}")
         return
 
@@ -2121,8 +2174,10 @@ def main() -> None:
         # build (1.2.544's second upload moved onto one): nobody built or tested that commit,
         # and recording it had the next release skip its tests and reuse the old Setup.
         if _only_the_version_differs(str(built.get("sha"))):
+            again = {"unsigned": str(built["unsigned"])} if "unsigned" in built else {}
             _record_phase(
-                "built", version=str(built.get("version")), exe=str(built.get("exe")), signed=str(built.get("signed"))
+                "built", version=str(built.get("version")), exe=str(built.get("exe")), signed=str(built.get("signed")),
+                **again,
             )
             _record_tested()
         else:
