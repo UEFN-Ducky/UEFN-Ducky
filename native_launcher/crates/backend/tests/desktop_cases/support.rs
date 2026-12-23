@@ -589,6 +589,41 @@ pub fn remove_owned(root: &Path, ns: &str) -> Result<(), String> {
     }
 }
 
+/// Where [`stack_port`] puts a port: above 61000. A stack's port is bound inside the Linux VM,
+/// whose own outgoing connections take ports up to 60999; the PC's ephemeral range (49152 on)
+/// overlaps that, and one of those made `up` fail "rootlessport listen tcp 127.0.0.1:56290:
+/// bind: address already in use" (run 51193081151, project_live_repeat_start_makes_no_duplicates).
+pub fn vm_safe_port(any: u16) -> u16 {
+    61000 + any % 4500
+}
+
+/// A port for a stack to publish: nothing listens on it now, the VM's own connections never
+/// take it ([`vm_safe_port`]), and this process never handed it out before: the cases run side
+/// by side, and the OS gives a just-freed port out again, so two stacks got the same one.
+pub fn stack_port() -> Result<u16, String> {
+    static GIVEN: std::sync::Mutex<BTreeSet<u16>> = std::sync::Mutex::new(BTreeSet::new());
+    for _ in 0..256 {
+        let any = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).map_err(|e| e.to_string())?;
+        let port = vm_safe_port(any);
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() && GIVEN.lock().unwrap_or_else(|p| p.into_inner()).insert(port) {
+            return Ok(port);
+        }
+    }
+    Err("no loopback port this run hasn't handed out already".into())
+}
+
+#[test]
+fn a_stack_port_is_never_one_the_vm_dials_out_from() {
+    for any in [0, 1024, 32768, 49152, 56290, 60999, 61000, 65535] {
+        let port = vm_safe_port(any);
+        assert!((61000..65500).contains(&port), "{any} -> {port}");
+    }
+    let (a, b) = (stack_port().unwrap(), stack_port().unwrap());
+    assert!(a > 60999 && b > 60999 && a != b, "{a} {b}");
+    let run = Run::new();
+    assert!(run.port > 60999, "the fixture's own port {}", run.port);
+}
+
 static RUNS: AtomicU32 = AtomicU32::new(0);
 
 /// One run of the project: its own namespace, localhost port and folder. Dropping it (a
@@ -608,7 +643,7 @@ impl Run {
         std::fs::create_dir_all(root.join("data")).unwrap();
         std::fs::write(root.join(OWNER_FILE), &ns).unwrap();
         // ponytail: the port is free when picked, not held; the engine binding it later can race.
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = stack_port().unwrap();
         let record = json!({"ns": ns, "revision": FIXTURE_REVISION, "lock": lock_hash(), "engine": engine_tag(),
             "platform": native_platform(), "port": port, "volume": format!("{ns}_data"),
             "service_ids": {}, "digests": {}, "restarts": {}, "profiles": [], "responses": {}, "data_hashes": {}});
