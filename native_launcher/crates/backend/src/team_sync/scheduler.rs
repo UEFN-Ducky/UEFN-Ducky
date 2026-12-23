@@ -4,8 +4,10 @@
 //!
 //! ponytail: the rounds themselves (pull, push, the poll loop and its timing) are the
 //! spaces provider's engine (Ducky Account), a Store plugin backend: it runs in the
-//! sidecar, which starts its own scheduler when its provider registers
-//! (`team_engine.engine_arrived`). Here every call answers the engine-less default, as
+//! shared sidecar, which asks for it as it starts and on a sign-in
+//! (`plugin_host/team_sync.py`; `team_engine.engine_arrived` starts it once the provider
+//! registers), and `plugins::close` sends what still waits before the hosts stop
+//! (the `team_sync_flush` op). Here every call answers the engine-less default, as
 //! Python does without a provider; a sidecar op that runs an engine function is the
 //! upgrade path once a Rust caller needs the real round.
 

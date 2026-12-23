@@ -108,6 +108,33 @@ pub fn stop() {
     }
 }
 
+/// The host's own flush gives up after 5 s (`shutdown.py::_flush_space_sync`); this one
+/// leaves it a second to answer.
+pub const TEAM_FLUSH_LIMIT: Duration = Duration::from_secs(6);
+
+/// The app is closing: team changes that still wait are sent, then the hosts stop.
+pub async fn close() {
+    if let Some(pool) = pool() {
+        flush_team_sync(pool).await;
+    }
+    stop();
+}
+
+/// Team sync runs in the shared host, so only a running one has anything to send: a
+/// stopped host is never started just to flush. True when it answered.
+async fn flush_team_sync(pool: &sidecar::Pool) -> bool {
+    if !pool.shared.running() {
+        return false;
+    }
+    match pool.shared.request("team_sync_flush", json!({"timeout": 5.0}), TEAM_FLUSH_LIMIT).await {
+        Ok(_) => true,
+        Err(error) => {
+            eprintln!("team sync flush: {error}");
+            false
+        }
+    }
+}
+
 /// Whether the shared host's process runs now (`/__rs/health`).
 pub fn host_running() -> bool {
     pool().is_some_and(|pool| pool.shared.running())
@@ -673,6 +700,32 @@ mod tests {
         }
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert_eq!(*heard.lock().unwrap(), vec![">a", "a>a", "hang>"]);
+    }
+
+    #[tokio::test]
+    async fn the_team_flush_goes_only_to_a_running_shared_host() {
+        let (starts, seen): (Arc<std::sync::atomic::AtomicU64>, Arc<std::sync::Mutex<Vec<Value>>>) = (Arc::default(), Arc::default());
+        let (host_starts, host_seen) = (Arc::clone(&starts), Arc::clone(&seen));
+        let pool = sidecar::Pool::new(&[], move |_| sidecar::tests::fake_host(Arc::clone(&host_starts), Arc::default(), Arc::clone(&host_seen)), Arc::new(|_| {}));
+        // A host that isn't running is not started to flush.
+        assert!(!flush_team_sync(&pool).await);
+        assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(seen.lock().unwrap().is_empty());
+
+        pool.start();
+        assert!(flush_team_sync(&pool).await, "the flush is answered while the host still runs");
+        let rows = seen.lock().unwrap().clone();
+        assert_eq!(rows.iter().map(|r| r["op"].clone()).collect::<Vec<_>>(), vec![json!("team_sync_flush")]);
+        assert_eq!(rows[0]["timeout"], json!(5.0));
+    }
+
+    #[test]
+    fn close_flushes_before_it_stops_the_hosts() {
+        let code = include_str!("mod.rs");
+        let close = &code[code.find("pub async fn close()").expect("close")..];
+        let close = &close[..close.find("\n}\n").expect("end of close")];
+        let (flush, stop) = (close.find("flush_team_sync(pool).await").expect("flush"), close.find("stop();").expect("stop"));
+        assert!(flush < stop, "the flush comes first: {close}");
     }
 
     #[test]

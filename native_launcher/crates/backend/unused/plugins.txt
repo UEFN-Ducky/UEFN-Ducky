@@ -149,12 +149,12 @@ team_sync/scheduler.rs::IDLE_EVERY_S | host: uefn_plugins/team_engine.py sync_sc
 team_sync/scheduler.rs::NEEDS_ACCOUNT | host: uefn_plugins/team_engine.py NO_ENGINE
 team_sync/scheduler.rs::NO_PROVIDER_ERROR | host: uefn_plugins/team_engine.py NO_ENGINE
 team_sync/scheduler.rs::SLOW_STATES | host: uefn_plugins/team_engine.py sync_scheduler area SLOW_STATES, read by plugin_host/panel_methods.py
-team_sync/scheduler.rs::WANTED | lost: see start (Python's twin is team_engine.py _WANTED, never set in the new app)
-team_sync/scheduler.rs::flush | lost: team changes still waiting to send are no longer sent when Ducky closes, they wait for a round that never runs on its own (see start); the old app called uefn_plugins/sync_scheduler.py flush from frontend/ui_web/shutdown.py _flush_space_sync
+team_sync/scheduler.rs::WANTED | old: plugin_host/team_sync.py start_if_signed_in asks Python's sync_scheduler.start (team_engine.py _WANTED)
+team_sync/scheduler.rs::flush | old: plugins/mod.rs close sends the shared host's team_sync_flush op (plugin_host/team_sync.py flush -> sync_scheduler.flush)
 team_sync/scheduler.rs::no_engine | host: uefn_plugins/team_engine.py NO_ENGINE
 team_sync/scheduler.rs::probe | test: parity probe
 team_sync/scheduler.rs::run_round | host: uefn_plugins/sync_scheduler.py run_round, called by plugin_host/panel_methods.py (a sync now) and spaces.py
 team_sync/scheduler.rs::space_active | host: uefn_plugins/spaces.py space_active
-team_sync/scheduler.rs::start | lost: team sync no longer runs by itself (after edits, on its timer, at start, or when a teammate's change is announced), only when a sync is asked for in the panel; the old app called uefn_plugins/sync_scheduler.py start from frontend/ui_web/webview_app.py BACKGROUND_STARTERS ("shared-space sync"), and neither Rust nor plugin_host/sidecar.py calls it now, so team_engine.py engine_arrived never starts Ducky Account's scheduler
-team_sync/scheduler.rs::wake | host: uefn_plugins/sync_scheduler.py wake, called by spaces.py and plugin_host/panel_methods.py (it only queues for the scheduler's tick, which does not run, see start)
-team_sync/scheduler.rs::wanted | lost: see start
+team_sync/scheduler.rs::start | old: plugin_host/sidecar.py main starts the shared host's rounds (plugin_host/team_sync.py start_soon), and its _account_changed again on a sign-in
+team_sync/scheduler.rs::wake | host: uefn_plugins/sync_scheduler.py wake, called by spaces.py and plugin_host/panel_methods.py (queued for the rounds plugin_host/team_sync.py starts)
+team_sync/scheduler.rs::wanted | old: see start

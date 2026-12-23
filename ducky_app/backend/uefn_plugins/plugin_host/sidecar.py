@@ -30,6 +30,8 @@ Ops (``crates/backend/src/plugins/sidecar.rs`` is the other end):
   this host knows (``crates/backend/src/agent/providers/models.rs`` ``Catalog``, plus ``billing``)
 - ``memory_report``: ``{"collect", "start_trace", "stop_trace", "top"}`` -> this host's
   ``frontend.memory_report.report`` (``process``, ``gc``, ``containers``, ``tracemalloc``)
+- ``team_sync_flush``: ``{"timeout"}`` (at most 5 s) -> ``{"sent": n}``: the app is closing, team
+  changes that still wait go now (``plugin_host.team_sync``)
 - ``cancel``: ``{"target": id}`` stops that request's stream (its provider's ``cancel_event``)
 
 A handler that returns a generator streams: each item is one ``stream`` line, before its answer.
@@ -154,6 +156,9 @@ def _account_changed(req: dict[str, Any]) -> dict[str, bool]:
             on_account_change(account_id_for(before), account_id_for(after))
         except Exception:  # noqa: BLE001
             pass
+        from backend.uefn_plugins.plugin_host import team_sync
+
+        team_sync.account_changed(before, after)
     return {"told": True}
 
 
@@ -537,7 +542,14 @@ def handlers(only: set[str], skip: set[str]) -> dict[str, Handler]:
         "coding_agent_turn": _coding_agent_turn,
         "model_catalog": _model_catalog,
         "memory_report": _memory_report,
+        "team_sync_flush": _team_sync_flush,
     }
+
+
+def _team_sync_flush(req: dict[str, Any]) -> dict[str, Any]:
+    from backend.uefn_plugins.plugin_host import team_sync
+
+    return team_sync.flush(req)
 
 
 def _ids(argv: list[str], flag: str) -> set[str]:
@@ -581,6 +593,9 @@ def main(argv: list[str] | None = None) -> int:
     ensure_plugins_loaded_async()
     if not only:
         threading.Thread(target=_start_tool_server, daemon=True, name="plugin-host-tool-server").start()
+        from backend.uefn_plugins.plugin_host import team_sync
+
+        team_sync.start_soon()  # every start of this host, a restart too: the rounds run here
     # The request pipe on a descriptor of its own, standard input on NUL: a child process
     # (a coding agent turn's `git status`) inherited the pipe the main thread sits reading,
     # and on Windows hung until the next request came. Dec 4 2026: every coding agent turn
