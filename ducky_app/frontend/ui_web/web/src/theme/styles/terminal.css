@@ -663,6 +663,33 @@
   position: relative;
 }
 
+/* The same button on a Duckies row: beside a group's Stop, or where a chat row would have it. */
+.sidebar-terminals-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 28px;
+  height: 26px;
+  margin-left: 4px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.sidebar-terminals-btn:hover,
+.sidebar-terminals-btn.is-open {
+  background: var(--hover-bg, color-mix(in srgb, var(--fg) 10%, transparent));
+  color: var(--text-primary);
+}
+
+.sidebar-terminals-btn svg {
+  width: 15px;
+  height: 15px;
+}
+
 .chat-terminals-btn.is-open {
   color: var(--text-primary);
 }

@@ -62,6 +62,8 @@ import {
 import { anyRunningUnderFolder, firstUnderFolder } from "../utils/duckyTreeBusy";
 import { openWaitingChat, useChatWaiting, useNeedsYou, useWaitingChatIds } from "../hooks/waitingChats";
 import { WaitingMarker } from "./WaitingMarker";
+import { ChatTerminalsButton } from "../terminal/ChatTerminalsButton";
+import { chatIdsInFolder } from "../terminal/chatTerminals";
 import { useRunningChatWorkflow, useRunningWorkflowChatIds } from "../hooks/workflowRunsByChat";
 import type { EditorDropZone } from "../types/panel";
 import { formatAgoShort, formatRelativeTime } from "../utils/formatRelativeTime";
@@ -328,6 +330,7 @@ const ChatRow = memo(function ChatRow({
   // One timer for the whole tree: each row kept its own (utils/sharedClock).
   useNow(60_000);
   const ago = formatAgoShort(chat.updated);
+  const terminalChatIds = useMemo(() => new Set([chat.id]), [chat.id]);
 
   return (
     <ChatTabHoverCard
@@ -402,6 +405,8 @@ const ChatRow = memo(function ChatRow({
               activeChat={isActive}
               deleteTitle={deleteLabel}
             />
+            {/* Its terminals, where a group row has its Stop: the composer's menu. */}
+            {archived ? null : <ChatTerminalsButton managedIds={terminalChatIds} row />}
           </>
         }
         contextMenu={
@@ -600,6 +605,7 @@ function FolderHeader({
   runningCount = 0,
   foldedRunning = 0,
   foldedNeedYou = 0,
+  terminalChatIds,
   editing,
   setEditing,
   editInputRef,
@@ -629,6 +635,8 @@ function FolderHeader({
   foldedRunning?: number;
   /** Collapsed: chats inside waiting on the user, shown as "N need you". */
   foldedNeedYou?: number;
+  /** The chats whose terminals the row's terminals button lists (all of the group's). */
+  terminalChatIds?: Set<string>;
   editing: EditTarget | null;
   setEditing: React.Dispatch<React.SetStateAction<EditTarget | null>>;
   editInputRef: React.RefObject<HTMLInputElement | null>;
@@ -717,6 +725,7 @@ function FolderHeader({
             ) : null}
             {/* Rename/trash grow in on hover to the left; Stop keeps the far right. */}
             <SidebarHoverActions onRename={onRename} onDelete={onDelete} deleteTitle={deleteLabel} />
+            {terminalChatIds ? <ChatTerminalsButton managedIds={terminalChatIds} row /> : null}
             {hubId ? (
               <button
                 type="button"
@@ -899,6 +908,7 @@ const FolderGroup = memo(function FolderGroupImpl({
       : !expanded && waitingIds.size
         ? firstUnderFolder(folder, waitingIds, childrenByParent)
         : "";
+  const terminalChatIds = useMemo(() => chatIdsInFolder(folder, childrenByParent), [folder, childrenByParent]);
 
   return (
     <div
@@ -917,6 +927,7 @@ const FolderGroup = memo(function FolderGroupImpl({
         runningCount={hubId ? countInFolder(folder, runningChatIds) : 0}
         foldedRunning={expanded ? 0 : countInFolder(folder, runningChatIds)}
         foldedNeedYou={expanded ? 0 : countInFolder(folder, waitingIds)}
+        terminalChatIds={terminalChatIds}
         editing={editing}
         setEditing={setEditing}
         editInputRef={editInputRef}

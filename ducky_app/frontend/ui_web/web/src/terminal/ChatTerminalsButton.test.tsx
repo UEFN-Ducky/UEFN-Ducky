@@ -10,7 +10,7 @@ import {
 } from "../contexts/AppHeaderActionsContext";
 import { COMPOSER_BUTTONS } from "../components/ChatComposer";
 import { ChatTerminalsButton } from "./ChatTerminalsButton";
-import { managedChatIdsFor, terminalsForChat } from "./chatTerminals";
+import { chatIdsInFolder, managedChatIdsFor, terminalsForChat } from "./chatTerminals";
 
 vi.mock("../hooks/usePanelApi", async (importOriginal) => ({
   ...(await importOriginal<object>()),
@@ -117,6 +117,51 @@ it("hovering a row shows its full name, who opened it and its last output", asyn
   expect(await screen.findByText(/Tests 4 passed/)).toBeTruthy();
   fireEvent.mouseLeave(row);
   expect(screen.queryByRole("tooltip")).toBeNull();
+});
+
+it("a group row lists its hub, every chat in it and its sub-groups, and their spawned chats", () => {
+  const folder = {
+    groupHubId: "hub", chats: [{ id: "a" }], children: [{ groupHubId: "", chats: [{ id: "b" }], children: [] }],
+  };
+  const kids = new Map([["a", [{ id: "a-kid" }]], ["a-kid", [{ id: "a-grandkid" }]], ["stranger", [{ id: "x" }]]]);
+  expect([...chatIdsInFolder(folder, kids)].sort()).toEqual(["a", "a-grandkid", "a-kid", "b", "hub"]);
+});
+
+function RowHost({ initial, ids }: { initial: HeaderTerminalItem[]; ids: string[] }) {
+  const [terminals, setTerminals] = useState(initial);
+  const action: HeaderTerminalAction = {
+    defaultShell: "bash", onShellChange: vi.fn(), onNewTerminal: vi.fn(), onGotoTerminal: vi.fn(), terminals,
+    onCloseTerminal: (id) => setTerminals((list) => list.filter((t) => t.id !== id)),
+  };
+  return (
+    <AppHeaderActionsProvider>
+      <Seed action={action} />
+      <ChatTerminalsButton managedIds={new Set(ids)} row />
+    </AppHeaderActionsProvider>
+  );
+}
+
+it("on a Duckies row: shows only with terminals, counts the running ones, opens the same menu, never the row", () => {
+  const { unmount } = render(<RowHost ids={["lone"]} initial={[term("mine", ""), term("other", "stranger")]} />);
+  expect(screen.queryByRole("button")).toBeNull();
+  unmount();
+
+  const rowClick = vi.fn();
+  render(
+    <div onClick={rowClick} onMouseDown={rowClick} onPointerDown={rowClick}>
+      <RowHost ids={["hub", "a"]} initial={[term("one", "hub", { running: true }), term("two", "a"), term("mine", "")]} />
+    </div>,
+  );
+  const button = screen.getByRole("button", { name: "Terminals (2, 1 running)" });
+  expect(button.className).toContain("sidebar-terminals-btn");
+  expect(screen.getByTestId("chat-terminals-badge").className).toContain("is-running");
+  press(button);
+  expect(rowClick).not.toHaveBeenCalled();
+  expect(screen.getByText("Chat terminals")).toBeTruthy();
+  expect(screen.getByRole("status", { name: "one is running" })).toBeTruthy();
+  expect(screen.queryByText("mine")).toBeNull();
+  press(screen.getByRole("button", { name: "Close all" }));
+  expect(screen.getByText("No terminals for this chat")).toBeTruthy();
 });
 
 it("hides while integrated terminals are off", () => {

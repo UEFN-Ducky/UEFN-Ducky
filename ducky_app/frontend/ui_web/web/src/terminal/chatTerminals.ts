@@ -18,6 +18,30 @@ export function managedChatIdsFor(chatId: string, allChats: Pick<ChatTab, "id" |
   return ids;
 }
 
+/** A Duckies group's chats: its hub, every chat in it and in its sub-groups, and their
+ *  spawned chats (`childrenByParent`, nested spawns included). */
+export function chatIdsInFolder(
+  folder: { groupHubId?: string; chats: { id: string }[]; children: unknown[] },
+  childrenByParent: Map<string, { id: string }[]> = new Map(),
+): Set<string> {
+  const ids = new Set<string>();
+  const queue: string[] = [];
+  const add = (id: string) => {
+    if (id && !ids.has(id)) {
+      ids.add(id);
+      queue.push(id);
+    }
+  };
+  const walk = (f: typeof folder) => {
+    add((f.groupHubId || "").trim());
+    f.chats.forEach((c) => add(c.id));
+    (f.children as (typeof folder)[]).forEach(walk);
+  };
+  walk(folder);
+  while (queue.length > 0) (childrenByParent.get(queue.pop()!) ?? []).forEach((c) => add(c.id));
+  return ids;
+}
+
 /** The terminals those chats own; the person's own (no chat) never show. */
 export function terminalsForChat(terminals: HeaderTerminalItem[], managedIds: Set<string>): HeaderTerminalItem[] {
   return terminals.filter((t) => Boolean(t.convId) && managedIds.has(t.convId!));

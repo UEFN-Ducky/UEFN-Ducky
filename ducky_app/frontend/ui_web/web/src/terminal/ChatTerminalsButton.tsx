@@ -22,16 +22,20 @@ function menuPosition(trigger: HTMLElement): MenuPos {
     : { left, top: rect.bottom + MENU_GAP };
 }
 
+const stopRowClick = (event: React.SyntheticEvent) => event.stopPropagation();
+
 /** The composer's terminals button: the terminals this chat and the chats it runs opened.
- *  Hidden while integrated terminals are off (the header bridge then lists none). */
-export function ChatTerminalsButton({ managedIds }: { managedIds: Set<string> }) {
+ *  Hidden while integrated terminals are off (the header bridge then lists none).
+ *  `row`: the same button on a Duckies row (a chat, or a group with every chat in it), shown
+ *  only while it has terminals; a press opens its menu, never the row. */
+export function ChatTerminalsButton({ managedIds, row = false }: { managedIds: Set<string>; row?: boolean }) {
   const terminal = useAppHeaderActions().terminal;
   const terminals = useMemo(() => terminalsForChat(terminal?.terminals ?? [], managedIds), [terminal, managedIds]);
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState<MenuPos | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
-  const uiTargetRef = useUiTarget("chat.composer.terminals", { kind: "button", label: "Terminals", route: "chat" });
+  const uiTargetRef = useUiTarget(row ? "" : "chat.composer.terminals", { kind: "button", label: "Terminals", route: "chat" });
   const buttonRef = useMergedRef(triggerRef, uiTargetRef);
   const pop = useMenuPop(open);
   const close = useCallback(() => setOpen(false), []);
@@ -51,8 +55,12 @@ export function ChatTerminalsButton({ managedIds }: { managedIds: Set<string> })
 
   if (!terminal) return null;
   const count = terminals.length;
+  if (row && count === 0 && !open) return null;
   const running = terminals.some((t) => t.running);
-  const title = count > 0 ? `This chat's terminals (${count})` : "This chat's terminals";
+  const busy = terminals.filter((t) => t.running).length;
+  const title = row
+    ? `Terminals (${count}${busy ? `, ${busy} running` : ""})`
+    : count > 0 ? `This chat's terminals (${count})` : "This chat's terminals";
 
   const menu =
     pop.mounted && pos ? (
@@ -93,11 +101,18 @@ export function ChatTerminalsButton({ managedIds }: { managedIds: Set<string> })
       <button
         ref={buttonRef}
         type="button"
-        className={`snip-btn chat-terminals-btn${open ? " is-open" : ""}`}
+        className={`${row ? "sidebar-terminals-btn" : "snip-btn"} chat-terminals-btn${open ? " is-open" : ""}`}
         aria-expanded={open}
         aria-label={title}
         title={title}
-        onClick={() => setOpen(!open)}
+        draggable={false}
+        onPointerDown={row ? stopRowClick : undefined}
+        onMouseDown={row ? stopRowClick : undefined}
+        onDoubleClick={row ? stopRowClick : undefined}
+        onClick={(event) => {
+          if (row) event.stopPropagation();
+          setOpen(!open);
+        }}
       >
         <Icons.Terminal />
         {count > 0 ? (
