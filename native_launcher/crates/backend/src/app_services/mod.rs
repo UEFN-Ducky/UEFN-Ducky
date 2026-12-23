@@ -3,6 +3,7 @@
 //! tray, capture, installer, the Python process itself) stay Python.
 
 pub mod agent_crash_log;
+pub mod busy_pc;
 pub mod ducky_sync;
 pub mod feedback;
 pub mod low_memory;
@@ -56,8 +57,8 @@ pub fn methods() -> HashMap<&'static str, Method> {
 }
 
 /// The services every app start runs (`session_services.start_session_services` and the
-/// ship it is preceded by): the ship of the newest bits, the Ducky sync loop, and the PC
-/// memory warnings (their own timer).
+/// ship it is preceded by): the ship of the newest bits, the Ducky sync loop, the PC memory
+/// warnings and the busy-PC window care (each on its own timer).
 /// ponytail: the other session services (ready mark, update swap, usage stats, UEFN watch,
 /// uninstaller link, crash dumps, heartbeat) are the launcher shell's and their owners'.
 pub fn start(api: Arc<Api>) {
@@ -68,6 +69,7 @@ pub fn start(api: Arc<Api>) {
         }
     });
     low_memory::start(api.clone());
+    busy_pc::start(api.clone());
     ducky_sync::start(api);
 }
 

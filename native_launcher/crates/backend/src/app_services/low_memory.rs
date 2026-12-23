@@ -157,8 +157,8 @@ fn program_name(name: &str) -> String {
 }
 
 /// The nearest `Ducky-Launcher.exe` above `pid`: the window's WebView2 is its child, the
-/// backend's sibling.
-fn launcher_of(procs: &Table, pid: i64) -> Option<i64> {
+/// backend's sibling (`busy_pc` raises that tree's window processes).
+pub fn launcher_of(procs: &Table, pid: i64) -> Option<i64> {
     let mut at = procs.get(&pid)?.ppid;
     for _ in 0..16 {
         let proc: &Proc = procs.get(&at)?;
