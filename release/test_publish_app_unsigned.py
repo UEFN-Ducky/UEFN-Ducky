@@ -77,6 +77,72 @@ def test_beta_and_allow_unsigned_only_warn(pa, tmp_path, capsys):
     assert "avcodec-61.dll" in out
 
 
+def _cargo_steps(pa, tmp_path, monkeypatch, *, fail: str = "") -> list[str]:
+    """run_cargo_tests with a fake cargo: the steps it runs, in order."""
+    manifest = tmp_path / "native_launcher" / "Cargo.toml"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text("[workspace]\n", encoding="utf-8")
+    (tmp_path / "release").mkdir()
+    (tmp_path / "release" / "unused_rust.py").write_text("", encoding="utf-8")
+    monkeypatch.setattr(pa, "ROOT", tmp_path)
+    monkeypatch.setattr(pa.shutil, "which", lambda name: "cargo")
+    steps: list[str] = []
+
+    def run(cmd, **kwargs):
+        cmd = [str(c) for c in cmd]
+        step = "unused_rust" if cmd[-1] == "release/unused_rust.py" else cmd[1]
+        steps.append(step)
+        if step == "unused_rust":
+            assert kwargs.get("cwd") == str(tmp_path)  # from the repo's root, no arguments
+
+        class Done:
+            returncode = 1 if step == fail else 0
+
+        return Done()
+
+    monkeypatch.setattr(pa.subprocess, "run", run)
+    pa.run_cargo_tests(manifest)
+    return steps
+
+
+def test_the_uncalled_function_check_runs_after_clippy_on_windows(pa, tmp_path, monkeypatch):
+    monkeypatch.setattr(pa, "_on_windows", lambda: True)
+    assert _cargo_steps(pa, tmp_path, monkeypatch) == ["clippy", "unused_rust", "test"]
+
+
+def test_the_uncalled_function_check_is_skipped_off_windows(pa, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(pa, "_on_windows", lambda: False)
+    assert _cargo_steps(pa, tmp_path, monkeypatch) == ["clippy", "test"]
+    assert "uncalled Rust functions: skipped (Windows only)" in capsys.readouterr().out
+
+
+def test_an_uncalled_function_stops_the_release_like_clippy(pa, tmp_path, monkeypatch):
+    monkeypatch.setattr(pa, "_on_windows", lambda: True)
+    with pytest.raises(SystemExit, match="found Rust functions nobody calls"):
+        _cargo_steps(pa, tmp_path, monkeypatch, fail="unused_rust")
+
+
+def test_a_missing_check_script_warns_and_the_tests_still_run(pa, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(pa, "_on_windows", lambda: True)
+    monkeypatch.setattr(pa, "ROOT", tmp_path)
+    ran: list = []
+    monkeypatch.setattr(pa.subprocess, "run", lambda cmd, **kw: ran.append(cmd))
+    pa.run_unused_rust()
+    assert ran == []
+    assert "unused_rust.py is missing" in capsys.readouterr().out
+
+
+def test_no_cargo_skips_clippy_and_the_check_together(pa, tmp_path, monkeypatch):
+    monkeypatch.setattr(pa, "_on_windows", lambda: True)
+    monkeypatch.setattr(pa.shutil, "which", lambda name: None)
+    ran: list = []
+    monkeypatch.setattr(pa.subprocess, "run", lambda cmd, **kw: ran.append(cmd))
+    manifest = tmp_path / "Cargo.toml"
+    manifest.write_text("[workspace]\n", encoding="utf-8")
+    pa.run_cargo_tests(manifest)
+    assert ran == []
+
+
 def test_a_record_from_before_the_count_only_warns(pa, capsys):
     # The build step of the same commit always counts; only an older record lacks the list.
     pa.refuse_unsigned_files({"signed": "yes"}, "stable", allow_unsigned=False)

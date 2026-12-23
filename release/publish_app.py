@@ -1660,6 +1660,7 @@ def run_cargo_tests(manifest: Path | None = None) -> None:
     )
     if lint.returncode != 0:
         raise SystemExit(f"cargo clippy found warnings (exit {lint.returncode}): fix them, a release ships none")
+    run_unused_rust()
     print("=== cargo test (native launcher) ===")
     # --no-fail-fast: one run names every failing test, not only the first crate's.
     # PYTHON: the tests that start the plugin host need this Python's packages (the `py` they
@@ -1671,6 +1672,33 @@ def run_cargo_tests(manifest: Path | None = None) -> None:
     )
     if proc.returncode != 0:
         raise SystemExit(f"cargo test failed (exit {proc.returncode})")
+
+
+UNUSED_RUST = "release/unused_rust.py"
+
+
+def _on_windows() -> bool:
+    return os.name == "nt"
+
+
+def run_unused_rust(run=None) -> None:
+    """After clippy, on Windows: no Rust function without a caller beyond the lists in
+    native_launcher/crates/backend/unused/ (the script runs the compiler itself). A function
+    nobody called cost four releases. Its own lines are the report; a failure stops the
+    release like a clippy warning."""
+    if not _on_windows():
+        print("=== uncalled Rust functions: skipped (Windows only) ===")
+        return
+    if not (ROOT / UNUSED_RUST).is_file():
+        print(f"WARNING: {UNUSED_RUST} is missing, so uncalled Rust functions were not checked")
+        return
+    print(f"=== uncalled Rust functions (python {UNUSED_RUST}) ===")
+    proc = (run or subprocess.run)([sys.executable, UNUSED_RUST], cwd=str(ROOT))
+    if proc.returncode != 0:
+        raise SystemExit(
+            f"{UNUSED_RUST} found Rust functions nobody calls (exit {proc.returncode}): call them, delete them, "
+            "or list them in native_launcher/crates/backend/unused/"
+        )
 
 
 def backend_test_env(base: dict[str, str] | None = None) -> dict[str, str]:
