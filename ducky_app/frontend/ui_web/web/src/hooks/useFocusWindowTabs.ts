@@ -11,6 +11,7 @@ import type { TerminalShell } from "../terminal/types";
 import { basename, isVerseFile, projectRelativePath } from "../verse-editor/utils/isVerseFile";
 
 import { onShownChatsChange, shownChatIds } from "./shownChats";
+import { getLiveVoiceChatIds, subscribeLiveVoiceChats } from "../voice/liveChats";
 import { WINDOW_ID, installFileDeleteListener, installFileRenameListener, installTabRegistryListener, openOrFocusTab, releaseAllTabs, reportOpenTabs, reportOpenTabsNow } from "../tabs/tabRegistryClient";
 import { registerUsageTabFocusIfOpen } from "../navigation/openUsageTab";
 import { clearBrowserPaneBounds, orphanedPluginTabs } from "../plugin-ui";
@@ -77,9 +78,11 @@ let visibilityListener = false;
 
 function sendVisible(viewerId: string): void {
   // The viewer's tabs plus every chat a visible pane shows outside them (a plugin's chat
-  // dock, a pop-up card): hooks/shownChats.ts.
-  const shown = [...new Set([...(shownByViewer.get(viewerId) ?? []), ...shownChatIds()])].sort();
-  const ids = typeof document !== "undefined" && document.hidden ? [] : shown;
+  // dock, a pop-up card): hooks/shownChats.ts. A chat whose replies are read aloud is heard
+  // even from a hidden or minimised window, and is read from the live text.
+  const heard = [...getLiveVoiceChatIds()];
+  const shown = [...new Set([...(shownByViewer.get(viewerId) ?? []), ...shownChatIds(), ...heard])].sort();
+  const ids = typeof document !== "undefined" && document.hidden ? heard.sort() : shown;
   const key = ids.join("\0");
   if (lastVisibleKey.get(viewerId) === key) return;
   lastVisibleKey.set(viewerId, key);
@@ -88,7 +91,8 @@ function sendVisible(viewerId: string): void {
 
 /**
  * Tell the app which chats this viewer shows, so live text streams only to them. Sends only
- * when the set changes (never on a timer); a hidden or minimised window shows none.
+ * when the set changes (never on a timer); a hidden or minimised window shows only the
+ * chats it reads aloud.
  * The main window and the phone/remote views call it too, with their own viewer id.
  */
 export function reportVisibleChats(ids: readonly string[], viewerId: string = WINDOW_ID): void {
@@ -109,6 +113,8 @@ function listenForShownChanges(): void {
     if (!shownByViewer.has(WINDOW_ID)) shownByViewer.set(WINDOW_ID, []);
     resend();
   });
+  // Read aloud turned on or off; a repeat of the same set sends nothing.
+  subscribeLiveVoiceChats(resend);
 }
 
 /** Start reporting chats that visible panes show, before any tab layout reports (ChatPane). */

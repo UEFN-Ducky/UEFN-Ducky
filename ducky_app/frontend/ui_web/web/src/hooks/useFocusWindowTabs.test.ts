@@ -82,6 +82,25 @@ describe("visible chats", () => {
     reportVisibleChats(["a"], "main");
     expect(api.set_visible_chats.mock.calls).toEqual([[["a"], "main"], [["a"], "phone-1"]]);
   });
+
+  it("a hidden window still reports the chat it reads aloud", async () => {
+    const { setLiveVoiceChat } = await import("../voice/liveChats");
+    reportVisibleChats(["c3"], "main");
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    try {
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(api.set_visible_chats).toHaveBeenLastCalledWith([], "main");
+      setLiveVoiceChat("v1", true);
+      expect(api.set_visible_chats).toHaveBeenLastCalledWith(["v1"], "main");
+      hidden.mockReturnValue(false);
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(api.set_visible_chats).toHaveBeenLastCalledWith(["c3", "v1"], "main");
+    } finally {
+      setLiveVoiceChat("v1", false);
+      hidden.mockRestore();
+    }
+    expect(api.set_visible_chats).toHaveBeenLastCalledWith(["c3"], "main");
+  });
 });
 
 describe("restore tabs after a crash reload", () => {

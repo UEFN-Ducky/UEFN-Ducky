@@ -281,9 +281,80 @@ fn send_status(conv_id: &str, chat: &mut Chat, now: f64, out: &mut Emitted) {
 
 // ---- the windows' side of Ducky's own turns --------------------------------------------
 
-/// Events a hidden chat streamed are joined once this many wait, so a long hidden turn
-/// keeps one text event per run of text, not one per word.
-const HELD_JOIN_AT: usize = 64;
+/// What one hidden chat may hold. Past either, its oldest finished tool calls go: the saved
+/// copy the chat loads when opened has them, and the windows' backlog (`api/push.rs`) is
+/// not flooded by one long hidden turn.
+const HELD_MAX_EVENTS: usize = 200;
+const HELD_MAX_BYTES: usize = 1024 * 1024;
+
+/// A hidden chat's events in order, text joined as it comes, and about how many bytes.
+struct Held {
+    conv_id: String,
+    events: Vec<Value>,
+    bytes: usize,
+}
+
+fn weight(event: &Value) -> usize {
+    match event.get("type").and_then(Value::as_str) {
+        Some("text_delta" | "thinking") => 64 + event.get("text").and_then(Value::as_str).map_or(0, str::len),
+        _ => event.to_string().len(),
+    }
+}
+
+impl Held {
+    fn push(&mut self, event: &Value) {
+        let kind = s(event.get("type"));
+        if let Some(last) = self.events.last_mut() {
+            let same_run = last.get("conv_id") == event.get("conv_id") && last.get("run_id") == event.get("run_id");
+            if same_run && (kind == "text_delta" || kind == "thinking") && s(last.get("type")) == kind {
+                let text = s(event.get("text"));
+                self.bytes += text.len();
+                let joined = s(last.get("text")) + &text;
+                if let Some(map) = last.as_object_mut() {
+                    map.insert("text".into(), json!(joined));
+                }
+                return;
+            }
+            if same_run && kind == "status" && s(last.get("type")) == "status" {
+                self.bytes = self.bytes.saturating_sub(weight(last)) + weight(event);
+                *last = event.clone();
+                return;
+            }
+        }
+        self.bytes += weight(event);
+        self.events.push(event.clone());
+        while self.events.len() > HELD_MAX_EVENTS || self.bytes > HELD_MAX_BYTES {
+            let Some(end) = self.first_finished_tools() else { break };
+            for dropped in self.events.drain(..=end) {
+                self.bytes = self.bytes.saturating_sub(weight(&dropped));
+            }
+        }
+    }
+
+    /// The end of the oldest stretch whose every tool call is done: the `tool_done` that
+    /// leaves none running. Text after the last such call (still being written) is never in it.
+    fn first_finished_tools(&self) -> Option<usize> {
+        let mut running: Vec<String> = Vec::new();
+        for (i, event) in self.events.iter().enumerate() {
+            let id = s(event.get("tool").and_then(|t| t.get("id")));
+            match event.get("type").and_then(Value::as_str) {
+                Some("tool") => running.push(id),
+                Some("tool_done") => {
+                    if let Some(at) = running.iter().position(|r| *r == id) {
+                        running.remove(at);
+                    } else {
+                        running.pop();
+                    }
+                    if running.is_empty() {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+}
 
 /// A [`Batcher`] plus what each hidden chat streamed meanwhile. The batcher sends a hidden
 /// chat nothing but its status line; its text, thinking and tool rows wait here, and go
@@ -293,7 +364,7 @@ pub struct Live {
     batcher: Batcher,
     /// None: every chat is on screen.
     visible: Option<HashSet<String>>,
-    held: Vec<(String, Vec<Value>)>,
+    held: Vec<Held>,
 }
 
 impl Default for Live {
@@ -308,24 +379,20 @@ impl Live {
     }
 
     fn hold(&mut self, conv_id: &str, event: &Value) {
-        let i = match self.held.iter().position(|(c, _)| c == conv_id) {
+        let i = match self.held.iter().position(|h| h.conv_id == conv_id) {
             Some(i) => i,
             None => {
-                self.held.push((conv_id.to_string(), Vec::new()));
+                self.held.push(Held { conv_id: conv_id.to_string(), events: Vec::new(), bytes: 0 });
                 self.held.len() - 1
             }
         };
-        let events = &mut self.held[i].1;
-        events.push(event.clone());
-        if events.len() >= HELD_JOIN_AT {
-            *events = coalesce(events);
-        }
+        self.held[i].push(event);
     }
 
     fn release(&mut self, conv_id: &str, out: &mut Emitted) {
-        if let Some(i) = self.held.iter().position(|(c, _)| c == conv_id) {
-            let (conv_id, events) = self.held.remove(i);
-            out.push((conv_id, coalesce(&events)));
+        if let Some(i) = self.held.iter().position(|h| h.conv_id == conv_id) {
+            let held = self.held.remove(i);
+            out.push((held.conv_id, held.events));
         }
     }
 
@@ -353,7 +420,7 @@ impl Live {
     pub fn set_visible(&mut self, chat_ids: Option<Vec<String>>, now: f64) -> Emitted {
         self.visible = chat_ids.clone().map(|ids| ids.into_iter().collect());
         let mut out = Emitted::new();
-        let opened: Vec<String> = self.held.iter().map(|(c, _)| c.clone()).filter(|c| self.shown(c)).collect();
+        let opened: Vec<String> = self.held.iter().map(|h| h.conv_id.clone()).filter(|c| self.shown(c)).collect();
         for conv_id in opened {
             self.release(&conv_id, &mut out);
         }
@@ -364,7 +431,7 @@ impl Live {
     pub fn flush_due(&mut self, now: f64) -> Emitted {
         let mut out = self.batcher.flush_due(now);
         // A hidden turn that went quiet without an end: its text goes rather than waits forever.
-        let dropped: Vec<String> = self.held.iter().map(|(c, _)| c.clone()).filter(|c| !self.batcher.tracks(c)).collect();
+        let dropped: Vec<String> = self.held.iter().map(|h| h.conv_id.clone()).filter(|c| !self.batcher.tracks(c)).collect();
         for conv_id in dropped {
             self.release(&conv_id, &mut out);
         }
@@ -373,7 +440,7 @@ impl Live {
 
     pub fn flush(&mut self, now: f64) -> Emitted {
         let mut out = Emitted::new();
-        for conv_id in self.held.iter().map(|(c, _)| c.clone()).collect::<Vec<_>>() {
+        for conv_id in self.held.iter().map(|h| h.conv_id.clone()).collect::<Vec<_>>() {
             self.release(&conv_id, &mut out);
         }
         out.extend(self.batcher.flush(now));
@@ -392,56 +459,72 @@ fn clock() -> f64 {
     CLOCK.elapsed().as_secs_f64()
 }
 
-fn emit(api: &Api, out: Emitted) {
+type Publish<'a> = &'a mut dyn FnMut(Vec<Value>);
+
+/// Callers still hold [`LIVE`]: a batch computed earlier can never be published after a
+/// later one (a tick's older text after the turn's end). `Api::publish` never blocks and
+/// never calls back here.
+fn emit(out: Emitted, publish: Publish) {
     let events: Vec<Value> = out.into_iter().flat_map(|(_, events)| events).collect();
     if !events.is_empty() {
-        api.publish(events);
+        publish(events);
     }
 }
 
 /// One push of a turn of Ducky's own to the windows: text in at most 10 batches a second,
 /// a hidden chat's as one status line a second, everything else at once after what waits.
 pub fn send(api: &Api, push: Value) {
-    let now = clock();
-    let (out, start) = {
-        let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = live.0.feed(&push, now);
-        let start = !live.1 && !live.0.is_idle();
-        match api.handle() {
-            Some(_) if start => live.1 = true,
-            // No runtime handle to tick on: nothing may wait for a loop that never runs.
-            None => out.extend(live.0.flush(now)),
-            _ => {}
-        }
-        (out, start)
-    };
-    emit(api, out);
-    if let (true, Some(api)) = (start, api.handle()) {
+    let handle = api.handle();
+    let start = send_with(&push, handle.is_some(), &mut |events: Vec<Value>| api.publish(events));
+    if let (true, Some(api)) = (start, handle) {
         tokio::spawn(tick(api));
     }
 }
 
+/// True when the loop must start.
+fn send_with(push: &Value, can_tick: bool, publish: Publish) -> bool {
+    let now = clock();
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = live.0.feed(push, now);
+    let start = !live.1 && !live.0.is_idle();
+    if !can_tick {
+        // No runtime handle to tick on: nothing may wait for a loop that never runs.
+        out.extend(live.0.flush(now));
+    } else if start {
+        live.1 = true;
+    }
+    emit(out, publish);
+    start
+}
+
 /// The windows show `chat_ids` now (None: every chat); what waits for them goes.
 pub fn set_visible(api: &Api, chat_ids: Option<Vec<String>>) {
-    let out = LIVE.lock().unwrap_or_else(|e| e.into_inner()).0.set_visible(chat_ids, clock());
-    emit(api, out);
+    set_visible_with(chat_ids, &mut |events: Vec<Value>| api.publish(events));
+}
+
+fn set_visible_with(chat_ids: Option<Vec<String>>, publish: Publish) {
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let out = live.0.set_visible(chat_ids, clock());
+    emit(out, publish);
 }
 
 /// Sends what is due every [`TICK`] until nothing waits.
 async fn tick(api: Arc<Api>) {
     loop {
         tokio::time::sleep(TICK).await;
-        let (out, more) = {
-            let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-            let out = live.0.flush_due(clock());
-            live.1 = !live.0.is_idle();
-            (out, live.1)
-        };
-        emit(&api, out);
-        if !more {
+        if !tick_once(&mut |events: Vec<Value>| api.publish(events)) {
             return;
         }
     }
+}
+
+/// One look at what is due; false when nothing waits any more.
+fn tick_once(publish: Publish) -> bool {
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let out = live.0.flush_due(clock());
+    live.1 = !live.0.is_idle();
+    emit(out, publish);
+    live.1
 }
 
 /// The parity probe: `{"ops": [{"op": "feed", "event": {...}, "t": 0.0}, {"op": "flush_due", "t": 0.1},
@@ -581,7 +664,7 @@ mod tests {
         assert!(LIVE.lock().unwrap().0.batcher.tracks(&conv), "the text waits for its slot");
         send(&api, json!({"type": "agent_stopped", "conv_id": conv, "run_id": "r", "reason": "done"}));
         let live = LIVE.lock().unwrap();
-        assert!(!live.0.batcher.tracks(&conv) && live.0.held.iter().all(|(c, _)| *c != conv), "nothing of the turn waits after its end");
+        assert!(!live.0.batcher.tracks(&conv) && live.0.held.iter().all(|h| h.conv_id != conv), "nothing of the turn waits after its end");
         drop(live);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -604,5 +687,72 @@ mod tests {
             assert_eq!(kinds, ["text_delta", "tool", "text_delta", "error"], "hidden={hidden}");
             assert!(!live.batcher.has_pending() && live.held.is_empty(), "hidden={hidden}");
         }
+    }
+
+    fn tool(n: usize) -> Value {
+        json!({"type": "tool", "conv_id": "c", "run_id": "r", "tool": {"id": format!("t{n}"), "name": "read"}})
+    }
+
+    fn tool_done(n: usize, text: &str) -> Value {
+        json!({"type": "tool_done", "conv_id": "c", "run_id": "r", "success": true, "text": text, "tool": {"id": format!("t{n}"), "name": "read"}})
+    }
+
+    #[test]
+    fn a_long_hidden_turn_holds_at_most_its_cap_and_keeps_the_text_in_progress() {
+        for result in ["ok".to_string(), "x".repeat(20_000)] {
+            let mut live = Live::default();
+            live.set_visible(Some(vec![]), 0.0);
+            for n in 0..500 {
+                live.feed(&word(n), 0.0);
+                live.feed(&tool(n), 0.0);
+                live.feed(&tool_done(n, &result), 0.0);
+            }
+            for n in 500..520 {
+                live.feed(&word(n), 0.0);
+            }
+            let held = &live.held[0];
+            assert!(held.events.len() <= HELD_MAX_EVENTS, "{} events held", held.events.len());
+            assert!(held.bytes <= HELD_MAX_BYTES, "{} bytes held", held.bytes);
+            let want: String = (500..520).map(|n| format!("w{n} ")).collect();
+            assert_eq!(held.events.last().unwrap()["text"], want, "the text still being written stays whole");
+            let first = &held.events[0];
+            assert!(first["type"] == "text_delta" || first["type"] == "tool", "a group goes whole, never half: {first}");
+            let opened = live.set_visible(Some(vec!["c".into()]), 1.0);
+            assert_eq!(opened[0].1.last().unwrap()["text"], want);
+        }
+    }
+
+    #[test]
+    fn a_running_tool_call_is_never_dropped_from_what_a_hidden_chat_holds() {
+        let mut live = Live::default();
+        live.set_visible(Some(vec![]), 0.0);
+        live.feed(&tool(9999), 0.0);
+        for n in 0..300 {
+            live.feed(&tool(n), 0.0);
+            live.feed(&tool_done(n, "ok"), 0.0);
+        }
+        assert_eq!(live.held[0].events[0], tool(9999), "nothing finished before a running call");
+    }
+
+    #[test]
+    fn every_batch_is_published_while_the_lock_is_held() {
+        let conv = format!("c-{}", crate::api::uuid4());
+        let mut published = 0;
+        let mut check = |events: Vec<Value>| {
+            assert!(LIVE.try_lock().is_err(), "published after the lock was let go: {events:?}");
+            published += 1;
+        };
+        // Other tests share LIVE: the loop looks a bounded number of times, and only the
+        // error (sent at once, shown or not) must be published.
+        send_with(&json!({"type": "text_delta", "conv_id": conv, "run_id": "r", "text": "hi"}), true, &mut check);
+        std::thread::sleep(Duration::from_millis(150));
+        tick_once(&mut check);
+        send_with(&json!({"type": "error", "conv_id": conv, "run_id": "r", "text": "boom"}), false, &mut check);
+        for _ in 0..10 {
+            if !tick_once(&mut check) {
+                break;
+            }
+        }
+        assert!(published >= 1, "{published} batches");
     }
 }

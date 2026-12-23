@@ -175,6 +175,15 @@ function withoutSavedTools(saved: readonly ChatMessage[], live: ChatMessage[]): 
   return have.size ? live.filter((m) => !have.has(toolKey(m))) : live;
 }
 
+/** The saved copy on screen already holds this tool call ("call") or its result ("done").
+ *  A chat opened mid-turn loads that copy and also gets what the app held for it while it
+ *  was hidden; when the copy lands first, the held rows would show a second time. */
+function savedHas(messages: readonly ChatMessage[], kind: "call" | "done", toolId: string | undefined): boolean {
+  if (!toolId) return false;
+  const key = `${kind}:${toolId}`;
+  return messages.some((m) => !isOptimistic(m) && toolKey(m) === key);
+}
+
 /** The saved copy up to the turn's last finished row: the reply still being written
  *  (a trailing checkpoint bubble) stays out, the live stream shows that. */
 function withoutReplyInProgress(incoming: ChatMessage[], lastUser: number): ChatMessage[] {
@@ -469,6 +478,17 @@ function applyAgentEvent(current: RunState, event: AgentEvent): RunState {
     }
 
     case "tool": {
+      // The saved copy holds this call and the text streamed before it.
+      if (savedHas(state.messages, "call", event.tool?.id)) {
+        return reset(state, {
+          status: "running",
+          stream: "",
+          thinking: "",
+          thinkingStartedAt: null,
+          thinkingDurationMs: null,
+          statusText: "",
+        });
+      }
       // Flush reasoning/answer streamed before this tool into committed bubbles so
       // they stay interleaved *above* the tool (Cursor-style) while still live.
       const flushed: ChatMessage[] = [];
@@ -535,6 +555,7 @@ function applyAgentEvent(current: RunState, event: AgentEvent): RunState {
     }
 
     case "tool_done": {
+      if (savedHas(state.messages, "done", event.tool?.id)) return state;
       const seq = state.idSeq;
       const row: ChatMessage = {
         id: optId(seq),

@@ -844,3 +844,46 @@ describe("chatRunReducer — a saved tool call never shows twice", () => {
     expect(reloaded.messages.filter((m) => m.role === "tool" && m.tool?.id === "toolu_ask")).toHaveLength(1);
   });
 });
+
+describe("chatRunReducer — a chat opened mid-turn shows each text and tool once", () => {
+  const read = { id: "toolu_read", name: "workspace_read_file", arguments: { path: "a.rs" } };
+  const savedTurn: ChatMessage[] = [
+    { id: 0, role: "user", text: "go" },
+    { id: 1, role: "assistant", text: "", thinking: "plan it" },
+    { id: 2, role: "assistant", text: "Reading a.rs." },
+    { id: 3, role: "tool", text: "", tool: { ...read, status: "pending" } },
+    { id: 4, role: "success", text: "fn main", tool: { ...read, status: "success" } },
+  ];
+  // What the app held for the chat while no window showed it, sent as it opens.
+  const held: AgentEvent[] = [
+    { type: "thinking", text: "plan it", run_id: "r1" },
+    { type: "text_delta", text: "Reading a.rs.", run_id: "r1" },
+    { type: "tool", text: "", tool: { ...read, status: "pending" }, run_id: "r1" },
+    { type: "tool_done", success: true, text: "fn main", tool: { ...read, status: "success" }, run_id: "r1" },
+  ] as AgentEvent[];
+  const after: AgentEvent = { type: "text_delta", text: "Done reading.", run_id: "r1" } as AgentEvent;
+  const opened = { ...initialRunState, externalRunning: true };
+  const shownOnce = (s: RunState) => {
+    const all = [...s.messages.flatMap((m) => [m.text ?? "", m.thinking ?? ""]), s.stream, s.thinking].join("\n");
+    expect(all.split("Reading a.rs.").length - 1).toBe(1);
+    expect(all.split("plan it").length - 1).toBe(1);
+    expect(s.messages.filter((m) => m.role === "tool" && m.tool?.id === "toolu_read")).toHaveLength(1);
+    expect(s.messages.filter((m) => m.role === "success" && m.tool?.id === "toolu_read")).toHaveLength(1);
+    expect(s.stream).toBe("Done reading.");
+  };
+
+  it("the saved copy lands first, then the held events", () => {
+    const s = run(opened, { type: "loaded", rows: savedTurn }, ...held.map(ev), ev(after));
+    shownOnce(s);
+    expect(s.messages.map((m) => m.id)).toEqual([0, 1, 2, 3, 4]);
+  });
+
+  it("the held events land first, then the saved copy", () => {
+    shownOnce(run(opened, ...held.map(ev), ev(after), { type: "loaded", rows: savedTurn }));
+  });
+
+  it("a live tool row of this pane's own still shows", () => {
+    const s = run(opened, ev(held[2]), ev(held[3]));
+    expect(s.messages.map((m) => m.role)).toEqual(["tool", "success"]);
+  });
+});
