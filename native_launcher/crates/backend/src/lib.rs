@@ -801,6 +801,10 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
     if owns_service("DUCKY_UEFN_WATCH") {
         panel_misc::uefn_watch::start(Arc::clone(&api));
     }
+    // UEFN's Verse popups on project open are answered: nothing waits behind them.
+    if owns_service("DUCKY_POPUP_GUARD") {
+        tools_window::guard::start(Arc::clone(&api));
+    }
     // A Ducky process in a connection loop is caught before Windows runs out of ports.
     if owns_service("DUCKY_SOCKET_WATCH") {
         api::socket_watch::start(Arc::clone(&api));

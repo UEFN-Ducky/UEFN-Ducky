@@ -72,6 +72,11 @@ pub fn is_confirm_button(text: &str) -> bool {
     !t.is_empty() && !BUTTON_REJECT.iter().any(|bad| t.contains(bad)) && CONFIRM_EXACT.contains(&t.as_str())
 }
 
+/// A popup [`known_rule`] has a rule for, by its title (trimmed, lower case).
+pub fn is_known(title: &str) -> bool {
+    KNOWN_POPUPS.iter().any(|rule| rule.0 == title)
+}
+
 /// `known_rule`: (press, label) for a known popup, only when its layout matches the rule.
 pub fn known_rule(title: &str, buttons: &[Button]) -> Option<(usize, &'static str)> {
     let t = title.trim().to_lowercase();
@@ -241,7 +246,7 @@ mod live {
 
     use super::super::images::{self, Button};
     use super::super::win::{self, Hwnd};
-    use super::{app_popup_rows, exe_names, is_confirm_button, is_save_dialog_title, known_rule, rect_row, Row, Top, MAIN_TITLE};
+    use super::{app_popup_rows, exe_names, is_confirm_button, is_known, is_save_dialog_title, known_rule, rect_row, Row, Top, MAIN_TITLE};
     use crate::sandbox::capture::Picture;
 
     const UEFN_EXES: [&str; 3] = ["unrealeditorfortnite.exe", "unrealeditorfortnite-win64-shipping.exe", "unrealeditorfortnite-win64-debuggame.exe"];
@@ -290,6 +295,12 @@ mod live {
     /// `uefn_windows._rect`: `{}` for a hidden or minimized window.
     pub fn rect_of(hwnd: Hwnd) -> Value {
         win::window_box(hwnd).map_or(json!({}), rect_row)
+    }
+
+    /// A window with a known popup's title is up, whoever's it is: titles only, so it may be
+    /// asked every second.
+    pub fn known_on_screen() -> bool {
+        win::top_windows().into_iter().any(|hwnd| win::visible(hwnd) && is_known(&win::text(hwnd).trim().to_lowercase()))
     }
 
     fn fixed_size(hwnd: Hwnd) -> bool {

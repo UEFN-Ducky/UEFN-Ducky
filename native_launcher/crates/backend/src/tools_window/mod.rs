@@ -5,6 +5,8 @@
 //! Win32 on Windows (`win.rs`, `popups.rs`), X11 helper programs on Linux (`x11.rs`),
 //! and on macOS the answers Python gives there (`mac.rs`).
 
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub mod guard;
 pub mod host;
 pub mod images;
 pub mod mac;
@@ -528,7 +530,7 @@ mod live {
 
     /// `mark_verse_skip`: the level opened past its Verse errors for these UEFN processes.
     #[allow(clippy::disallowed_methods)] // a press runs it inside spawn_blocking
-    fn mark_verse_skip() {
+    pub(super) fn mark_verse_skip() {
         let body = json!({"at": now().1, "uefn_pids": sys::uefn_pids()});
         let _ = std::fs::write(crate::app_data_dir().join("uefn_verse_skip.json"), body.to_string());
     }
