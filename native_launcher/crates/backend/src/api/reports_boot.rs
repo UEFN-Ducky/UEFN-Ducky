@@ -1065,6 +1065,26 @@ mod tests {
     }
 
     #[test]
+    fn a_run_closed_by_a_sign_out_signal_is_no_crash_at_the_next_start() {
+        let dir = std::env::temp_dir().join(format!("ducky-boot-signal-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        DIR.with(|at| *at.borrow_mut() = Some(dir.clone()));
+        begin("1.2.3");
+        stage("hello");
+        // What the signal's handler runs, before the graceful end that may never come.
+        mark("closed", "");
+        let record = own_record().unwrap();
+        assert_eq!(record["state"], "closed");
+        // What the next start's `begin` reads: a clean end (`CLEAN_ENDS`, an empty native log)
+        // builds no report. A second `begin` here would prune the PC's own dump folders.
+        assert_eq!(fs::read_to_string(dir.join("native.log")).unwrap_or_default(), "");
+        assert!(CLEAN_ENDS.contains(&"closed"));
+        assert_eq!(build_report(&record, "", false, &[], None), None, "no crash counted");
+        DIR.with(|at| *at.borrow_mut() = None);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_page_error_keeps_file_names_and_drops_folders() {
         assert_eq!(page_error_line("Could not load http://127.0.0.1:4199/assets/index-x.js"), "Could not load index-x.js");
         assert_eq!(page_error_line("Failed at C:\\Users\\someone\\AppData\\app\\boot.js:3:9 now"), "Failed at boot.js:3:9 now");

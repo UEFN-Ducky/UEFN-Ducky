@@ -752,6 +752,32 @@ async fn publish_mcp(origin: &str) {
     }
 }
 
+/// SIGTERM or SIGHUP, the two a Linux or macOS sign-out and shutdown send. Listening from
+/// the call on: one sent before the returned future is first polled is not lost.
+#[cfg(unix)]
+fn close_signals() -> io::Result<impl Future<Output = ()> + Send + 'static> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let (mut term, mut hup) = (signal(SignalKind::terminate())?, signal(SignalKind::hangup())?);
+    Ok(async move {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = hup.recv() => {}
+        }
+    })
+}
+
+/// `stop`, or a close signal: then the same graceful end as Quit. The system may kill the
+/// process before that end is reached, so `closed` runs first, the moment the signal came.
+#[cfg(unix)]
+async fn stop_or_signal(stop: impl Future<Output = ()>, signals: impl Future<Output = ()>, closed: impl FnOnce() + Send + 'static) {
+    tokio::select! {
+        () = stop => {}
+        () = signals => {
+            let _ = tokio::task::spawn_blocking(closed).await;
+        }
+    }
+}
+
 /// Serve until `stop` resolves; requests in flight finish first.
 pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send + 'static, calls: LauncherCalls) -> io::Result<()> {
     // The local-secret guard, before any request can be answered: every call must carry the
@@ -759,6 +785,21 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
     if let Some(secret) = api::router::secret_if_required() {
         api::router::require_local_secret(secret);
     }
+    // Windows ends a sign-out through the launcher; here the backend gets the signal itself,
+    // and without a handler each sign-out read as a crash at the next start.
+    #[cfg(unix)]
+    let stop = {
+        let signals = close_signals();
+        async move {
+            match signals {
+                Ok(signals) => stop_or_signal(stop, signals, || api::reports::boot::mark("closed", "")).await,
+                Err(why) => {
+                    eprintln!("close signals not caught: {why}");
+                    stop.await;
+                }
+            }
+        }
+    };
     let repos = Arc::new(store::http::Repos::new(app_data_dir()));
     let perf = tokio::spawn(perf::run(Arc::clone(&repos)));
     let api = api::Api::new(Arc::clone(&repos), api::methods());
@@ -1076,6 +1117,30 @@ mod tests {
         panel_chats::send::set_fake_provider("");
         held.abort();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_sign_out_signal_marks_the_run_closed_and_ends_the_serve() {
+        extern "C" {
+            fn raise(sig: i32) -> i32;
+        }
+        // SIGHUP and SIGTERM are 1 and 15 on Linux and macOS.
+        for sig in [1, 15] {
+            let signals = close_signals().expect("the handlers");
+            let marked = Arc::new(AtomicBool::new(false));
+            let seen = Arc::clone(&marked);
+            let ended = stop_or_signal(std::future::pending::<()>(), signals, move || seen.store(true, Ordering::SeqCst));
+            // SAFETY: the signal goes to this process, whose handler was set just above.
+            assert_eq!(unsafe { raise(sig) }, 0);
+            tokio::time::timeout(Duration::from_secs(5), ended).await.expect("the signal ends the serve");
+            assert!(marked.load(Ordering::SeqCst), "marked closed before the shutdown: signal {sig}");
+        }
+        // Quit still ends it the usual way, with nothing marked by the signal path.
+        let marked = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&marked);
+        stop_or_signal(std::future::ready(()), std::future::pending(), move || seen.store(true, Ordering::SeqCst)).await;
+        assert!(!marked.load(Ordering::SeqCst));
     }
 
     #[test]
