@@ -266,9 +266,21 @@ namespace DuckySetup
             return last is IOException io && io.InnerException is System.Net.Sockets.SocketException;
         }
 
+        // The HTTP status a failed request answered with, 0 when the server said nothing.
+        public static int HttpStatus(Exception? ex) =>
+            (ex as WebException)?.Response is HttpWebResponse r ? (int)r.StatusCode : 0;
+
+        // The server says the file isn't there (or not for us): asking again gets the same
+        // answer, and six tries kept people waiting over a minute for it (Nov 2026).
+        public static bool Missing(Exception? ex, int httpStatus) =>
+            ex is WebException w && w.Status == WebExceptionStatus.ProtocolError
+            && (httpStatus == 403 || httpStatus == 404 || httpStatus == 410);
+
         // Runs fetch until it returns; on a network / disk error waits and resumes.
         // have() is the bytes on disk. Returns null when a fetch returned, else the last error.
-        public static Exception? FetchWithRetries(Action fetch, Func<long> have, Action<int> wait)
+        // A missing file (Missing) returns at once. status reads an error's HTTP status
+        // (HttpStatus when null).
+        public static Exception? FetchWithRetries(Action fetch, Func<long> have, Action<int> wait, Func<Exception, int>? status = null)
         {
             var fails = 0;
             while (true)
@@ -281,6 +293,8 @@ namespace DuckySetup
                 }
                 catch (Exception ex) when (ex is WebException || ex is IOException)
                 {
+                    if (Missing(ex, (status ?? HttpStatus)(ex)))
+                        return ex;
                     if (have() > before)
                         fails = 0;
                     if (fails >= DownloadRetryWaits.Length)
@@ -291,8 +305,29 @@ namespace DuckySetup
         }
 
         // setup.result code when the download didn't finish, named after the last error.
-        public static string DownloadErrorCode(Exception? last) =>
-            DownloadErrorCode(last, (last as WebException)?.Response is HttpWebResponse r ? (int)r.StatusCode : 0);
+        public static string DownloadErrorCode(Exception? last) => DownloadErrorCode(last, HttpStatus(last));
+
+        // A missing file's code also names the version Setup asked for, e.g.
+        // "download_failed.http_404.1.2.553": which release lost its file. Fits usage_events (48).
+        public static string MissingCode(string code, string version)
+        {
+            var v = new System.Text.StringBuilder();
+            foreach (var c in version ?? "")
+            {
+                if ((c >= '0' && c <= '9') || c == '.')
+                    v.Append(c);
+            }
+            var full = v.Length > 0 ? code + "." + v : code;
+            return full.Length <= 48 ? full : full.Substring(0, 48);
+        }
+
+        // After a missing file, the Store's fresh answer is worth a download when it names
+        // another file: a newer release, or the same one re-uploaded.
+        public static bool UseFresh(StoreRelease asked, StoreRelease? fresh) =>
+            fresh != null && !fresh.Paused && fresh.InstallerUrl.Length > 0
+            && (!string.Equals(fresh.Version, asked.Version, StringComparison.Ordinal)
+                || !string.Equals(fresh.InstallerUrl, asked.InstallerUrl, StringComparison.Ordinal)
+                || !SameSha(fresh.Sha256, asked.Sha256));
 
         public static string DownloadErrorCode(Exception? last, int httpStatus)
         {

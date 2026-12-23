@@ -170,7 +170,10 @@ namespace DuckySetup
 
         // Downloads (or reuses) the release's full Setup and returns its path once it
         // passed every check. progress(got, total) runs on this thread.
-        public static string Download(StoreRelease release, Action<long, long>? progress, CancellationToken ct)
+        public static string Download(StoreRelease release, Action<long, long>? progress, CancellationToken ct) =>
+            Download(release, progress, ct, true);
+
+        static string Download(StoreRelease release, Action<long, long>? progress, CancellationToken ct, bool askAgain)
         {
             if (release.Paused)
                 throw new SetupFailure(
@@ -212,10 +215,27 @@ namespace DuckySetup
             var second = WebRelease.AltUrl(release.InstallerUrl);
             if (last != null && second.Length > 0 && WebRelease.WorthSecondHost(last))
                 last = WebRelease.FetchWithRetries(() => Fetch(second, release, part, progress, ct), have, wait);
+            var missing = WebRelease.Missing(last, WebRelease.HttpStatus(last));
+            if (missing && askAgain)
+            {
+                // The Store may have moved on (a newer release, a re-upload) since it answered.
+                StoreRelease? fresh = null;
+                try { fresh = FetchLatest(); }
+                catch (Exception ex) when (!(ex is OperationCanceledException)) { /* keep the missing file's error below */ }
+                ct.ThrowIfCancellationRequested();
+                if (WebRelease.UseFresh(release, fresh))
+                {
+                    // A re-upload keeps the file name: its bytes must not follow the old ones.
+                    TryDelete(part);
+                    return Download(fresh!, progress, ct, false);
+                }
+            }
             if (!File.Exists(part) || new FileInfo(part).Length != release.Size)
                 throw new SetupFailure(
-                    WebRelease.DownloadErrorCode(last),
-                    "The download didn't finish. Check your internet connection and try again."
+                    missing ? WebRelease.MissingCode(WebRelease.DownloadErrorCode(last), release.Version) : WebRelease.DownloadErrorCode(last),
+                    (missing
+                        ? "The UEFN Ducky Store doesn't have this download right now. Try again in a few minutes."
+                        : "The download didn't finish. Check your internet connection and try again.")
                     + (last != null ? " (" + last.Message + ")" : ""), last);
             TryDelete(final);
             File.Move(part, final);

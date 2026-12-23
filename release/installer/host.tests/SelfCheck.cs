@@ -300,6 +300,41 @@ namespace DuckySetup.Tests
             Check(WebRelease.WorthSecondHost(new ShortDownloadException(1, 2)), "a download that stops early tries the second host");
             Check(WebRelease.CopyBody(new System.IO.MemoryStream(file, 0, 10), new System.IO.MemoryStream(), 0, 10) == 10, "a whole body is no error");
 
+            // A missing file (403, 404, 410) returns after one try, with no wait.
+            foreach (var code in new[] { 403, 404, 410 })
+            {
+                tries = 0;
+                waits.Clear();
+                var gone = new WebException("gone", WebExceptionStatus.ProtocolError);
+                last = WebRelease.FetchWithRetries(() => { tries++; throw gone; }, () => 0, waits.Add, _ => code);
+                Check(last == gone && tries == 1 && waits.Count == 0, "a " + code + " returns after one try");
+            }
+            // A dropped connection, and a server error, still retry.
+            tries = 0;
+            waits.Clear();
+            last = WebRelease.FetchWithRetries(() => { if (++tries < 3) throw new WebException("drop", WebExceptionStatus.ConnectionClosed); }, () => 0, waits.Add, _ => 0);
+            Check(last == null && tries == 3 && waits.SequenceEqual(new[] { 2, 5 }), "a dropped connection still retries");
+            tries = 0;
+            waits.Clear();
+            last = WebRelease.FetchWithRetries(() => { tries++; throw new WebException("busy", WebExceptionStatus.ProtocolError); }, () => 0, waits.Add, _ => 503);
+            Check(tries == 6 && waits.SequenceEqual(WebRelease.DownloadRetryWaits), "a 503 still retries");
+            Check(!WebRelease.Missing(new WebException("drop", WebExceptionStatus.ConnectionClosed), 404) && !WebRelease.Missing(null, 404)
+                && WebRelease.HttpStatus(new WebException("no answer")) == 0, "only the server's own answer means missing");
+
+            // The version Setup asked for is in the failure code.
+            Check(WebRelease.MissingCode("download_failed.http_404", "1.2.553") == "download_failed.http_404.1.2.553", "missing file code names the version");
+            Check(WebRelease.MissingCode("download_failed.http_404", "") == "download_failed.http_404"
+                && WebRelease.MissingCode("download_failed.http_404", "1.2.553 <b>") == "download_failed.http_404.1.2.553"
+                && WebRelease.MissingCode("download_failed.http_404", new string('9', 60)).Length == 48, "missing file code: no version, odd text, fits usage_events");
+
+            // Asked again, the Store's answer is used when it names another file.
+            var asked404 = new StoreRelease { Version = "1.2.552", InstallerUrl = "https://uefnducky.org/api/v1/files/a/content", Sha256 = Sha };
+            Check(WebRelease.UseFresh(asked404, new StoreRelease { Version = "1.2.553", InstallerUrl = "https://uefnducky.org/api/v1/files/b/content", Sha256 = Sha }), "a newer release is downloaded");
+            Check(WebRelease.UseFresh(asked404, new StoreRelease { Version = "1.2.552", InstallerUrl = "https://uefnducky.org/api/v1/files/c/content", Sha256 = Sha }), "a re-upload is downloaded");
+            Check(!WebRelease.UseFresh(asked404, new StoreRelease { Version = "1.2.552", InstallerUrl = asked404.InstallerUrl, Sha256 = Sha.ToUpperInvariant() })
+                && !WebRelease.UseFresh(asked404, null)
+                && !WebRelease.UseFresh(asked404, new StoreRelease { Paused = true, Version = "1.2.553" }), "the same answer, no answer or paused: fail");
+
             Check(WebRelease.DownloadErrorCode(new WebException("t", WebExceptionStatus.Timeout)) == "download_failed.timeout", "download timeout");
             Check(WebRelease.DownloadErrorCode(dead) == "download_failed.dns", "download dns");
             Check(new[] { WebExceptionStatus.ConnectFailure, WebExceptionStatus.ConnectionClosed, WebExceptionStatus.ReceiveFailure }
