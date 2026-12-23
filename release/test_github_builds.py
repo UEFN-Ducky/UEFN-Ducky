@@ -128,10 +128,11 @@ def test_a_cancelled_build_is_dispatched_again_on_the_same_commit() -> None:
 
 
 def start_after(monkeypatch, tmp_path, jobs: list[dict], version: str = "1.2.552", build: str = "macos-x64",
-                intel: tuple[str, str, list[dict]] | None = None, took: str = "") -> list[str]:
+                intel: tuple[str, str, list[dict]] | None = None, took: str = "", intel_after: int = 0) -> list[str]:
     """What release-start asks GitHub for when `build`'s last run, 1.2.552 on commit `old`, has
-    these jobs and main is at `new`. `intel`: the Intel release's (run, commit, jobs); `took`:
-    the Intel run whose test results the last run was given."""
+    these jobs and main is at `new`. `intel`: the Intel release's (run, commit, jobs), there from
+    the start or after `intel_after` waits; `took`: the Intel run whose test results the last run
+    was given."""
     import json
 
     did: list[str] = []
@@ -162,14 +163,21 @@ def start_after(monkeypatch, tmp_path, jobs: list[dict], version: str = "1.2.552
 
     monkeypatch.setattr(gb, "gh", github)
     monkeypatch.setattr(gb.subprocess, "run", cancel)
-    monkeypatch.setattr(gb.time, "sleep", lambda _s: None)
+    waits: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        waits.append(seconds)
+        if intel and len(waits) == intel_after:
+            gb.release_run_file(gb.intel_name(build)).write_text(f"{intel[0]} {intel[1]} 1.2.552\n", encoding="utf-8")
+
+    monkeypatch.setattr(gb.time, "sleep", sleep)
     monkeypatch.setattr(gb, "migration_warning", lambda *_a: "")
     monkeypatch.setattr(gb, "notes_inputs", lambda _v: [])
     monkeypatch.setattr(gb, "RELEASE_RUN", tmp_path / "release-github-run")
     if jobs:
         gb.release_run_file(build).write_text("9 old 1.2.552\n", encoding="utf-8")
         (tmp_path / f"release-github-run-{build}.tests").write_text(took + "\n", encoding="utf-8")
-    if intel:
+    if intel and not intel_after:
         gb.release_run_file(gb.intel_name(build)).write_text(f"{intel[0]} {intel[1]} 1.2.552\n", encoding="utf-8")
     gb.release_start(version, build)
     return did
@@ -249,6 +257,25 @@ def test_an_arm_release_takes_the_intel_tests_of_the_same_commit(monkeypatch, tm
     # A failure of its own beside it is this release's to fix.
     broken = {**job("walls · native-arm64", conclusion="failure"), "databaseId": 6, "steps": [{}]}
     assert gb.no_fix_reason([built, waits, broken]) == "" and gb.no_fix_reason([built, waits]) == gb.NO_INTEL_TESTS
+
+
+def test_all_six_started_at_once_still_share_the_intel_tests(monkeypatch, tmp_path, capsys) -> None:
+    """"All six" starts every release in the same moment, so all six show above the chat: the ARM
+    ones wait for their Intel run to exist instead of being started later."""
+    running = [job("walls · vm", "in_progress", "")]
+
+    def fresh(build: str, **more) -> list[str]:
+        for left in tmp_path.glob("release-github-run*"):
+            left.unlink()
+        capsys.readouterr()
+        return start_after(monkeypatch, tmp_path, [], build=build, **more)
+
+    assert fresh("macos-arm64", intel=("5", "new", running), intel_after=3) == ["dispatch"], "started alone: it waits for nobody"
+    monkeypatch.setenv("WITH_INTEL", "yes")
+    assert fresh("macos-arm64", intel=("5", "new", running), intel_after=3) == ["dispatch tests_run=5"]
+    assert fresh("macos-arm64") == ["dispatch"]
+    assert "no macos-x64 release of new after 10 minutes: this one runs its tests too" in capsys.readouterr().out
+    assert fresh("macos-x64") == ["dispatch"] and "after 10 minutes" not in capsys.readouterr().out, "Intel never waits"
 
 
 def test_the_intel_tests_job_waits_for_that_commits_run(monkeypatch) -> None:

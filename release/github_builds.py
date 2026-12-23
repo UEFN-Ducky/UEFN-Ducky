@@ -9,6 +9,7 @@ Linux and macOS on Intel and on ARM are six releases, each its own run and versi
 one of windows-x64, windows-arm64, linux-x64, linux-arm64, macos-x64, macos-arm64:
 
     py -3 release/github_builds.py release-start <version> <build>  # dispatch it for main's commit
+                            # (WITH_INTEL=yes: an ARM one started in the same moment as the Intel one)
     py -3 release/github_builds.py release-wait <version> <build>   # wait until it published, or name what failed
     py -3 release/github_builds.py release-status <version> <build> # one look: a line per job, then RESULT=
 
@@ -432,6 +433,16 @@ def intel_run(platform: str, commit: str) -> str:
     return "" if failed and not tested else run
 
 
+def wait_for_intel(platform: str, commit: str) -> None:
+    """An ARM release started in the same moment as the Intel one (WITH_INTEL=yes, "all six"):
+    that one's run is on its way, and without it this one would run every test itself."""
+    for _ in range(60):
+        if last_release_run(intel_name(platform))[1] == commit:
+            return
+        time.sleep(10)
+    print(f"no {intel_name(platform)} release of {commit[:9]} after 10 minutes: this one runs its tests too")
+
+
 def release_start(version: str, platform: str) -> None:
     """One release run at a time per build. A run still going with nothing failed is followed,
     whatever version or commit is asked for: the workflow started again after this PC restarted
@@ -457,6 +468,8 @@ def release_start(version: str, platform: str) -> None:
     if reason and going:
         print(f"release {was}: {reason}. Run {run} runs it again once these end: {', '.join(going)}")
         return
+    if platform.endswith("-arm64") and os.environ.get("WITH_INTEL") == "yes":
+        wait_for_intel(platform, main_sha)
     tests = intel_run(platform, main_sha)
     took = record.with_name(f"{record.name}.tests")
     new_tests = False
