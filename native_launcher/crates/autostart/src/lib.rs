@@ -451,7 +451,9 @@ fn register_url_protocol(reg: &dyn Hkcu, stub: &Path) -> bool {
 /// `.ext` key, no `UserChoice`). The key keeps `UEFN-Ducky.exe`'s name; only the command
 /// may start the launcher.
 pub fn open_with_values(stub: &Path) -> [(String, &'static str, String); 5] {
-    let exe_name = stub.file_name().map_or_else(|| APP_EXE.to_string(), |name| name.to_string_lossy().into_owned());
+    // A Windows path's last part on every OS: `Path::file_name` splits on `/` only off Windows.
+    let text = stub.to_string_lossy();
+    let exe_name = text.rsplit(['\\', '/']).next().filter(|name| !name.is_empty()).map_or_else(|| APP_EXE.to_string(), str::to_string);
     let app_key = format!(r"Software\Classes\Applications\{exe_name}");
     let command = format!("\"{}\" \"%1\"", start_exe(stub).display());
     [
