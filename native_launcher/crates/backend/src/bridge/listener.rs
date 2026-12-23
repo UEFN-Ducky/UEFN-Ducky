@@ -151,6 +151,42 @@ pub fn py_float(value: f64) -> String {
     }
 }
 
+/// `blocked_call_hint` for the popups `rows` lists (`tools_window::guard::popups`): those
+/// that hold the editor, by title, and what to do. "" when none does, so the failure reads
+/// as before.
+fn popup_hint(rows: &[serde_json::Map<String, Value>]) -> String {
+    let titles: Vec<String> = rows
+        .iter()
+        .filter(|row| row.get("blocking") == Some(&Value::Bool(true)))
+        .map(|row| row.get("title").and_then(Value::as_str).unwrap_or_default().trim().to_string())
+        .filter(|title| !title.is_empty())
+        .collect();
+    if titles.is_empty() {
+        return String::new();
+    }
+    let names = titles.iter().take(3).map(|title| format!("'{title}'")).collect::<Vec<_>>().join(", ");
+    format!(
+        " UEFN is showing a popup that holds the editor ({names}): call `uefn_popups` (a capture with its buttons numbered; \
+         `uefn_window_capture` for any other UEFN window), pick the button, then `uefn_popup_press(hwnd, n)`. Do not wait it \
+         out or retry the call first."
+    )
+}
+
+/// [`popup_hint`] for the popups up now: the window list alone, never a question to UEFN.
+async fn open_popup_hint() -> String {
+    // A test never looks at the UEFN open on this PC.
+    if cfg!(test) || std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some() {
+        return String::new();
+    }
+    let rows = tokio::task::spawn_blocking(crate::tools_window::guard::popups).await.unwrap_or_default();
+    popup_hint(&rows)
+}
+
+/// A call that timed out after its own `timeout`, naming the popup that holds UEFN if one does.
+fn timed_out(command: &str, timeout: f64, hint: &str) -> BridgeError {
+    BridgeError::Timeout(format!("Command '{command}' timed out after {}s.{hint}", py_float(timeout)))
+}
+
 pub fn offline_error(port: u16) -> BridgeError {
     BridgeError::Offline(format!(
         "UEFN isn't open with an island (listener offline on port {port}). Do NOT retry until it is: skip this \
@@ -238,8 +274,8 @@ impl Listener {
         let health = self.health(0.5).await.unwrap_or_default();
         let current = health["current_command"].as_str().filter(|c| !c.trim().is_empty()).or_else(|| health["last_command"].as_str()).unwrap_or_default().trim().to_string();
         let running = if current.is_empty() { String::new() } else { format!(" running `{current}`") };
-        // ponytail: Python adds the UEFN Save-prompt / popup hint here; the window look is R4.3b's.
-        format!("{EDITOR_BUSY}{running} — do not re-issue `{command}`, wait for the current command to finish. {BUSY_HINT}")
+        let popup = open_popup_hint().await;
+        format!("{EDITOR_BUSY}{running} — do not re-issue `{command}`, wait for the current command to finish. {BUSY_HINT}{popup}")
     }
 
     /// `_post_json_locked`: the listener's whole answer body, waiting out its 503 busy answers.
@@ -299,8 +335,7 @@ impl Listener {
                 Ok((status, raw)) => return serde_json::from_slice(&raw).map_err(|_| BridgeError::Offline(answered(port, status, &raw))),
                 Err(e) if e.is_timeout() => {
                     tokio::time::sleep(Duration::from_secs_f64(POST_TIMEOUT_COOLDOWN_S)).await;
-                    // ponytail: Python adds blocked_call_hint() (open UEFN popups); R4.3b's window look.
-                    return Err(BridgeError::Timeout(format!("Command '{command}' timed out after {}s.", py_float(timeout))));
+                    return Err(timed_out(command, timeout, &open_popup_hint().await));
                 }
                 Err(e) if e.is_connect() => return Err(offline_error(port)),
                 Err(_) if command == "reload_listener" => {
@@ -478,6 +513,22 @@ mod tests {
         let said = answered(4200, 403, b"{\"error\": \"forbidden\"}");
         assert!(said.starts_with(NOT_RUNNING) && said.contains("HTTP 403") && said.contains("forbidden"));
         assert!(answered(4200, 200, &[b'x'; 5000]).len() < NOT_RUNNING.len() + 260);
+    }
+
+    #[test]
+    fn a_failed_call_with_an_open_popup_names_it_and_without_one_reads_as_before() {
+        let row = |title: &str, blocking: bool| json!({"hwnd": 42, "title": title, "blocking": blocking}).as_object().cloned().unwrap();
+        let held = timed_out("save_all_dirty", 30.0, &popup_hint(&[row("Save Content", true), row("Message Log", true)]));
+        let said = held.message();
+        assert!(said.starts_with("Command 'save_all_dirty' timed out after 30.0s. UEFN is showing a popup that holds the editor ('Save Content', 'Message Log'): call `uefn_popups`"), "{said}");
+        assert!(said.ends_with("then `uefn_popup_press(hwnd, n)`. Do not wait it out or retry the call first."), "{said}");
+        assert_eq!(held.kind(), "TimeoutError");
+        // No popup, or only windows that don't hold the editor: the words of before.
+        for rows in [vec![], vec![row("Content Browser", false)], vec![row("  ", true)]] {
+            assert_eq!(timed_out("save_all_dirty", 30.0, &popup_hint(&rows)).message(), "Command 'save_all_dirty' timed out after 30.0s.");
+        }
+        let many: Vec<_> = ["A", "B", "C", "D"].iter().map(|t| row(t, true)).collect();
+        assert!(popup_hint(&many).contains("('A', 'B', 'C')"), "at most three named");
     }
 
     #[test]

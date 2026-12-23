@@ -6,10 +6,11 @@
 //!
 //! The watchdog presses only a UEFN window that showed up while a Ducky call was in
 //! flight; one on screen when the call started is the person's and stays theirs. It posts
-//! Enter to a Save window (Slate's default button is Save), at most once per
+//! Enter to a Save window (Slate's default button is Save), clicks the Save or Yes button of
+//! a Win32 one (a standard dialog's default may be No or Cancel), at most once per
 //! [`AUTO_COOLDOWN_S`], and past [`LONE_AFTER`] the one button of a message box
-//! (`tools_window::guard`). ponytail: Python also clicks Win32 Save/Yes buttons and falls
-//! back to a real keystroke; add them here when a Rust caller meets one of those.
+//! (`tools_window::guard`). Python's last resort, a real keystroke, is left out: it lands in
+//! whatever window has the person's focus.
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -26,6 +27,8 @@ const POLL_S: f64 = 1.0;
 /// A call that has waited this long gets a one-button message box pressed too.
 const LONE_AFTER: Duration = Duration::from_secs(5);
 const SKIP_FILE: &str = "uefn_verse_skip.json";
+/// A standard Win32 dialog's window class.
+const WIN32_DIALOG: &str = "#32770";
 
 /// When the watchdog last pressed a prompt (shared by every call, as Python's is).
 static LAST_PRESS: Mutex<Option<Instant>> = Mutex::new(None);
@@ -173,14 +176,26 @@ fn press_save_prompt(skip: &HashSet<isize>) -> Option<String> {
     if last.is_some_and(|at| at.elapsed().as_secs_f64() < AUTO_COOLDOWN_S) {
         return None;
     }
-    let target = uefn_windows().into_iter().find(|w| !skip.contains(&w.hwnd) && w.class == "UnrealWindow" && is_save_dialog_title(&w.title))?;
-    post_enter(target.hwnd).then(|| {
+    let target = uefn_windows().into_iter().find(|w| !skip.contains(&w.hwnd) && is_save_window(&w.class, &w.title))?;
+    let pressed = if target.class == WIN32_DIALOG { click_save_button(target.hwnd) } else { post_enter(target.hwnd) };
+    pressed.then(|| {
         *last = Some(Instant::now());
         target.title
     })
 }
 
-// The six user32 calls the watchdog needs, declared here so the crate needs no extra
+/// A UEFN window the watchdog presses: a Save prompt, Slate's or a standard Win32 dialog.
+fn is_save_window(class: &str, title: &str) -> bool {
+    (class == "UnrealWindow" || class == WIN32_DIALOG) && is_save_dialog_title(title)
+}
+
+/// The button of a Win32 Save prompt that saves: "Save", "Save All", "Save Selected" or
+/// "Yes", its `&` accelerator mark left out. Never Don't Save, No or Cancel.
+fn is_save_button(label: &str) -> bool {
+    matches!(label.replace('&', "").trim().to_lowercase().as_str(), "save" | "save all" | "save selected" | "yes" | "yes to all")
+}
+
+// The user32 calls the watchdog needs, declared here so the crate needs no extra
 // windows-sys feature (user32 is linked by every Windows GUI build already).
 #[cfg(windows)]
 #[allow(non_snake_case)]
@@ -191,6 +206,7 @@ mod user32 {
     #[link(name = "user32")]
     unsafe extern "system" {
         pub fn EnumWindows(each: Option<EnumProc>, param: isize) -> i32;
+        pub fn EnumChildWindows(parent: Hwnd, each: Option<EnumProc>, param: isize) -> i32;
         pub fn IsWindowVisible(hwnd: Hwnd) -> i32;
         pub fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
         pub fn GetClassNameW(hwnd: Hwnd, buf: *mut u16, len: i32) -> i32;
@@ -271,8 +287,43 @@ fn uefn_windows() -> Vec<UefnWindow> {
     Vec::new()
 }
 
+/// Click the save button ([`is_save_button`]) of the Win32 dialog `hwnd`, if it has one.
+#[cfg(windows)]
+fn click_save_button(hwnd: isize) -> bool {
+    use user32::*;
+    const BM_CLICK: u32 = 0x00F5;
+
+    unsafe extern "system" fn each(child: Hwnd, found: isize) -> i32 {
+        // SAFETY: `found` is the Vec passed to EnumChildWindows below, alive for the whole call.
+        let found = unsafe { &mut *(found as *mut Vec<(isize, String, String)>) };
+        unsafe {
+            let mut class = [0u16; 64];
+            let n = GetClassNameW(child, class.as_mut_ptr(), class.len() as i32).max(0) as usize;
+            let mut text = [0u16; 128];
+            let t = GetWindowTextW(child, text.as_mut_ptr(), text.len() as i32).max(0) as usize;
+            found.push((child as isize, String::from_utf16_lossy(&class[..n]), String::from_utf16_lossy(&text[..t])));
+        }
+        1
+    }
+
+    let mut children: Vec<(isize, String, String)> = Vec::new();
+    // SAFETY: the callback only touches `children`, which outlives EnumChildWindows.
+    unsafe {
+        EnumChildWindows(hwnd as Hwnd, Some(each), &mut children as *mut _ as isize);
+    }
+    let Some((button, _, _)) = children.into_iter().find(|(_, class, text)| class.eq_ignore_ascii_case("Button") && is_save_button(text)) else { return false };
+    // Posted, as Enter is: the dialog's own message pump presses it, no focus needed.
+    // SAFETY: posting to a window handle that may have closed is harmless (the call fails).
+    unsafe { PostMessageW(button as Hwnd, BM_CLICK, 0, 0) != 0 }
+}
+
 #[cfg(not(windows))]
 fn post_enter(_hwnd: isize) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+fn click_save_button(_hwnd: isize) -> bool {
     false
 }
 
@@ -287,5 +338,19 @@ mod tests {
         assert!(!is_save_dialog_title("Save Level As"));
         assert!(!is_save_dialog_title("Delete unsaved assets"));
         assert!(!is_save_dialog_title("Fortnite"));
+    }
+
+    #[test]
+    fn a_win32_save_prompt_is_pressed_on_its_save_or_yes_button_and_never_on_no() {
+        assert!(is_save_window("UnrealWindow", "Save Content"));
+        assert!(is_save_window("#32770", "Save Changes"), "a standard Win32 dialog too");
+        assert!(!is_save_window("#32770", "Delete unsaved assets"));
+        assert!(!is_save_window("Notepad", "Save Content"), "only the two dialog kinds");
+        for label in ["&Save", "Save All", "Save &Selected", "&Yes", " yes ", "Yes to &All"] {
+            assert!(is_save_button(label), "{label}");
+        }
+        for label in ["Do&n't Save", "&No", "Cancel", "Save As...", ""] {
+            assert!(!is_save_button(label), "{label}");
+        }
     }
 }
