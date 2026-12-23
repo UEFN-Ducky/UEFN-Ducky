@@ -812,6 +812,10 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
     if owns_service("DUCKY_POPUP_GUARD") {
         tools_window::guard::start(Arc::clone(&api));
     }
+    // What the person changes outside Ducky (VS Code, UEFN) shows in Changes.
+    if owns_service("DUCKY_EDIT_WATCH") {
+        files::watch::start(Arc::clone(&api));
+    }
     // A Ducky process in a connection loop is caught before Windows runs out of ports.
     if owns_service("DUCKY_SOCKET_WATCH") {
         api::socket_watch::start(Arc::clone(&api));

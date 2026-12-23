@@ -5,18 +5,16 @@
 //! The debounce is Python's: a file is recorded once two scans in a row read the same
 //! text, so a burst of saves is one row. Between scans the thread sleeps on a Windows
 //! change notice for `Content/Verse` (FindFirstChangeNotification, what Python waits on),
-//! with a rescan every [`RESCAN_S`] in case a notice was missed.
+//! with a rescan every [`RESCAN`] in case a notice was missed. It reads the disk only,
+//! never UEFN.
 //!
 //! ponytail: the notice is Win32 through windows-sys, not the `notify` crate: the same
-//! wait Python does, with no new dependency. Elsewhere it polls every [`POLL_S`]. The live
-//! coding-agent attribution (`live_agent_runs.recent_agent_writer`) stays Python's: every
-//! change here is the person's until agent runs move.
+//! wait Python does, with no new dependency. Elsewhere it polls every [`POLL`].
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 
@@ -24,16 +22,17 @@ use super::diff::line_delta;
 use super::journal::Ledger;
 use super::paths::{content_hash, island_root, normalize_rel, real_path};
 use super::writer::{Decision, Journal, WriteRecord, SOURCE_USER, TEXT_READ_MAX_BYTES};
-use crate::store::pyjson::truthy;
+use crate::api::Api;
+use crate::store::pyjson::{pystr, truthy};
 
 pub const WATCH_REL: &str = "Content/Verse";
 const WATCH_EXT: [&str; 5] = ["verse", "json", "md", "txt", "csv"];
 const SKIP_DIR: [&str; 4] = ["Generated", "_INT", "__ExternalActors__", "__ExternalObjects__"];
-pub const POLL_S: f64 = 2.0;
+const POLL: Duration = Duration::from_secs(2);
 /// Nothing to watch: look for an island this often.
-pub const NO_ISLAND_S: f64 = 30.0;
+const NO_ISLAND: Duration = Duration::from_secs(30);
 /// With change notices, still rescan this often.
-pub const RESCAN_S: f64 = 60.0;
+const RESCAN: Duration = Duration::from_secs(60);
 const STABLE_POLLS: u32 = 2;
 const RECENT_WINDOW_S: f64 = 60.0;
 
@@ -98,17 +97,27 @@ fn read_file(row: Option<&Row>) -> String {
     row.filter(|row| !row.full.as_os_str().is_empty() && row.full.is_file()).and_then(|row| read_text(&row.full)).unwrap_or_default()
 }
 
-/// The person, as `identity.user_writer(tool="external")` names them.
-fn watch_writer() -> Map<String, Value> {
-    let mut writer: Map<String, Value> =
-        ["source", "run_id", "conv_id", "profile_id", "ducky_name", "model", "group_id", "coding_agent", "tool"].iter().map(|k| (k.to_string(), json!(""))).collect();
-    writer.insert("source".into(), json!(SOURCE_USER));
+/// Who made a change on disk: the one ducky running now (`live`; Claude Code's own Edit lands
+/// before its run is journaled), else the person, as `identity.user_writer` names them.
+fn watch_writer(live: Option<Value>) -> Map<String, Value> {
+    let mut writer = match live {
+        Some(Value::Object(ducky)) if ducky.get("run_id").is_some_and(truthy) => ducky,
+        _ => {
+            let mut you: Map<String, Value> =
+                ["source", "run_id", "conv_id", "profile_id", "ducky_name", "model", "group_id", "coding_agent"].iter().map(|k| (k.to_string(), json!(""))).collect();
+            you.insert("source".into(), json!(SOURCE_USER));
+            you
+        }
+    };
     writer.insert("tool".into(), json!("external"));
     writer
 }
 
 #[derive(Default)]
 pub struct HumanWatch {
+    /// The one ducky whose turn runs now (`live_runs::recent_agent_writer`); None: every
+    /// change is the person's.
+    live: Option<fn() -> Option<Value>>,
     seen: HashMap<String, Row>,
     pending: HashMap<String, Pending>,
     seeded: bool,
@@ -123,7 +132,7 @@ impl HumanWatch {
         let island = real_path(&island_root(root));
         if island != self.island {
             // Another project: start over from its own saved index, never diff the two.
-            *self = HumanWatch { island: island.clone(), ..HumanWatch::default() };
+            *self = HumanWatch { island: island.clone(), live: self.live, ..HumanWatch::default() };
         }
         if !self.seeded {
             self.seen = load_saved(ledger, root)?;
@@ -255,7 +264,7 @@ impl HumanWatch {
             after_hash,
             existed_before: old.is_some(),
             tool: "external".into(),
-            writer: watch_writer(),
+            writer: watch_writer(self.live.and_then(|live| live())),
             ctx: None,
             ts: at,
             lines_added,
@@ -340,21 +349,21 @@ impl Notifier {
         (!handle.is_null() && handle != INVALID_HANDLE_VALUE).then_some(Notifier(handle))
     }
 
-    /// True once something changed since the last true; Err when the notice broke.
-    fn wait(&self, timeout: Duration) -> Result<bool, ()> {
+    /// Until something changed since the last wait, or `timeout`; Err when the notice broke.
+    fn wait(&self, timeout: Duration) -> Result<(), ()> {
         use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
         use windows_sys::Win32::Storage::FileSystem::FindNextChangeNotification;
         use windows_sys::Win32::System::Threading::WaitForSingleObject;
         // SAFETY: the handle is open until drop.
         let result = unsafe { WaitForSingleObject(self.0, timeout.as_millis().min(u32::MAX as u128) as u32) };
         if result == WAIT_TIMEOUT {
-            return Ok(false);
+            return Ok(());
         }
         // SAFETY: as above.
         if result != 0 || unsafe { FindNextChangeNotification(self.0) } == 0 {
             return Err(());
         }
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -375,60 +384,60 @@ impl Notifier {
         None
     }
 
-    fn wait(&self, _timeout: Duration) -> Result<bool, ()> {
-        Ok(false)
+    fn wait(&self, _timeout: Duration) -> Result<(), ()> {
+        Err(())
     }
+}
+
+/// Watch the open island on a thread of its own, for as long as the app runs: from 1.2.534
+/// to 1.2.552 nothing started this, so what the person changed outside Ducky never showed
+/// in Changes.
+pub fn start(api: Arc<Api>) {
+    let rt = tokio::runtime::Handle::current();
+    let thread = std::thread::Builder::new().name("changeset-human-watch".into());
+    let started = thread.spawn(move || run(|| rt.block_on(watched(&api, rt.clone()))));
+    if let Err(error) = started {
+        eprintln!("the edit watcher did not start: {error}");
+    }
+}
+
+/// The journal and the open project; None with the journal off, or no project.
+async fn watched(api: &Api, rt: tokio::runtime::Handle) -> Option<(Arc<Ledger>, PathBuf)> {
+    let settings = crate::api::settings::load(api).await.ok()?;
+    let root = settings.fields.get("uefn_project_root").filter(|root| truthy(root)).map(pystr)?;
+    let journaled = settings.fields.get("changeset_journal_enabled").is_none_or(truthy);
+    let store = api.repos.store().await.ok()?.clone();
+    (journaled && !root.trim().is_empty()).then(|| (Ledger::new(store, rt), PathBuf::from(root.trim())))
 }
 
 #[allow(clippy::disallowed_methods)] // the watcher's own thread
-fn sleep(stop: &AtomicBool, seconds: f64) {
-    let deadline = Instant::now() + Duration::from_secs_f64(seconds);
-    while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(200).min(deadline - Instant::now()));
-    }
-}
-
-/// Run the watcher on its own thread until `stop`. `root` answers the open project (None:
-/// nothing to watch). The journal being off is the caller's: don't start it then.
-pub fn spawn(ledger: Arc<Ledger>, root: impl Fn() -> Option<PathBuf> + Send + 'static, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
-    std::thread::Builder::new()
-        .name("changeset-human-watch".into())
-        .spawn(move || {
-            let mut watch = HumanWatch::default();
-            let mut notice: Option<(PathBuf, Notifier)> = None;
-            while !stop.load(Ordering::Relaxed) {
-                let Some(root) = root() else {
-                    notice = None;
-                    sleep(&stop, NO_ISLAND_S);
-                    continue;
-                };
-                let _ = watch.tick(&ledger, &root); // a failed scan is retried next time
-                let dir = watch.island.join(WATCH_REL);
-                if notice.as_ref().is_none_or(|(at, _)| *at != dir) {
-                    notice = Notifier::open(&dir).map(|n| (dir, n));
-                }
-                let Some((_, notifier)) = notice.as_ref().filter(|_| watch.pending.is_empty()) else {
-                    sleep(&stop, POLL_S);
-                    continue;
-                };
-                let deadline = Instant::now() + Duration::from_secs_f64(RESCAN_S);
-                let mut broken = false;
-                while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
-                    match notifier.wait(Duration::from_secs_f64(POLL_S).min(deadline - Instant::now())) {
-                        Ok(false) => continue,
-                        Ok(true) => break,
-                        Err(()) => {
-                            broken = true;
-                            break;
-                        }
-                    }
-                }
-                if broken {
-                    notice = None; // reopened next time; until then the plain poll
-                }
+fn run(watched: impl Fn() -> Option<(Arc<Ledger>, PathBuf)>) {
+    let mut watch = HumanWatch { live: Some(crate::panel_chats::live_runs::recent_agent_writer), ..HumanWatch::default() };
+    let mut notice: Option<(PathBuf, Notifier)> = None;
+    loop {
+        if let Some((ledger, root)) = watched() {
+            let _ = watch.tick(&ledger, &root); // a failed scan is retried next time
+        }
+        let dir = watch.island.join(WATCH_REL);
+        // No project, or one with no Verse folder (and none just deleted).
+        if watch.pending.is_empty() && !dir.is_dir() {
+            notice = None;
+            std::thread::sleep(NO_ISLAND);
+            continue;
+        }
+        if notice.as_ref().is_none_or(|(at, _)| *at != dir) {
+            notice = Notifier::open(&dir).map(|n| (dir, n));
+        }
+        match notice.as_ref().filter(|_| watch.pending.is_empty()).map(|(_, notifier)| notifier.wait(RESCAN)) {
+            Some(Ok(())) => {}
+            // An edit still settles, or there are no notices here: the plain poll.
+            None => std::thread::sleep(POLL),
+            Some(Err(())) => {
+                notice = None; // reopened next time
+                std::thread::sleep(POLL);
             }
-        })
-        .expect("the watcher thread starts")
+        }
+    }
 }
 
 #[cfg(test)]
@@ -446,10 +455,10 @@ mod tests {
         assert_eq!(fp(Some(&Row::default())), "empty");
     }
 
-    #[test]
+    /// `test` on an island with one Verse file, its journal in a database of its own.
     #[allow(clippy::disallowed_methods)]
-    fn a_burst_of_saves_is_one_row_and_pipeline_writes_none() {
-        let dir = std::env::temp_dir().join(format!("ducky-watch-{}", std::process::id()));
+    fn on_an_island<T: Send + 'static>(name: &str, test: impl FnOnce(&Ledger, &Path) -> T + Send + 'static) -> (PathBuf, T) {
+        let dir = std::env::temp_dir().join(format!("ducky-watch-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let root = dir.join("Isle");
         std::fs::create_dir_all(root.join("Content/Verse")).unwrap();
@@ -459,25 +468,51 @@ mod tests {
         crate::store::migrate::ensure(&db).unwrap();
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         let ledger = Ledger::new(Store::open(&db).unwrap(), rt.handle().clone());
-        let (l, r) = (ledger.clone(), root.clone());
-        let rows = rt.block_on(rt.spawn_blocking(move || {
+        let isle = root.clone();
+        let out = rt.block_on(rt.spawn_blocking(move || test(&ledger, &isle))).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        (root, out)
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_change_while_one_ducky_works_is_that_duckys_not_yours() {
+        let (_, (hers, yours)) = on_an_island("live", |ledger, root| {
+            let ducky = || Some(json!({"source": "agent", "run_id": "r1", "conv_id": "c1", "ducky_name": "Builder"}));
+            let save = |watch: &mut HumanWatch, text: &str| {
+                std::fs::write(root.join("Content/Verse/a.verse"), text).unwrap();
+                watch.tick(ledger, root).unwrap() + watch.tick(ledger, root).unwrap()
+            };
+            let mut watch = HumanWatch { live: Some(ducky), ..HumanWatch::default() };
+            watch.tick(ledger, root).unwrap();
+            assert_eq!(save(&mut watch, "by her tool\n"), 1);
+            let hers = ledger.list_runs(root, "", &[], 50, None, false).unwrap();
+            watch.live = Some(|| None); // her turn ended
+            assert_eq!(save(&mut watch, "by hand\n"), 1);
+            (hers, ledger.list_runs(root, "", &[], 50, None, false).unwrap())
+        });
+        assert_eq!(hers.len(), 1);
+        assert_eq!((&hers[0]["run_id"], &hers[0]["ducky_name"]), (&json!("r1"), &json!("Builder")));
+        assert!(yours.iter().any(|run| run["ducky_name"] == "You" && run["run_id"].as_str().is_some_and(|id| id.starts_with("human:"))), "{yours:?}");
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_burst_of_saves_is_one_row_and_pipeline_writes_none() {
+        let (root, (counts, runs)) = on_an_island("burst", |l, r| {
             let mut watch = HumanWatch::default();
-            assert_eq!(watch.tick(&l, &r).unwrap(), 0); // the first scan only seeds the index
+            assert_eq!(watch.tick(l, r).unwrap(), 0); // the first scan only seeds the index
             for n in 0..5000 {
                 std::fs::write(r.join("Content/Verse/a.verse"), format!("save {n}\n")).unwrap();
             }
-            let counts = [watch.tick(&l, &r).unwrap(), watch.tick(&l, &r).unwrap(), watch.tick(&l, &r).unwrap()];
-            l.list_runs(&r, "", &[], 50, None, false).map(|runs| (counts, runs))
-        }))
-        .unwrap()
-        .unwrap();
-        let (counts, runs) = rows;
+            let counts = [watch.tick(l, r).unwrap(), watch.tick(l, r).unwrap(), watch.tick(l, r).unwrap()];
+            (counts, l.list_runs(r, "", &[], 50, None, false).unwrap())
+        });
         assert_eq!(counts, [0, 1, 0]);
         let human = runs.iter().find(|run| run["run_id"].as_str().is_some_and(|id| id.starts_with("human:"))).unwrap();
         let entries = human["entries"].as_array().unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!((entries[0]["path"].clone(), entries[0]["tool"].clone(), entries[0]["lines_added"].clone()), (json!("Content/Verse/a.verse"), json!("external"), json!(1)));
         assert_eq!(project_id(&root), project_id(&root.join("Content")));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

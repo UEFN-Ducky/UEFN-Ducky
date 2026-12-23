@@ -335,6 +335,10 @@ async fn one_turn(api: &Arc<Api>, conv_id: &str, mode: &str, text: &str, extras:
         // the turn's end ([`other_ai`]).
         RUNS.set_ai(conv_id, json!({"coding_agent": agent_id(&agent), "model": model, "provider": provider}));
         api.publish(RUNS.turn_ai(conv_id).into_iter().collect());
+        // A file its own tools change on disk is this ducky's in Changes, not "You" (`files::watch`).
+        let writer = json!({"source": "agent", "conv_id": conv_id, "profile_id": field(&doc, "profile_id"), "ducky_name": field(&doc, "ducky_name"),
+                            "model": model, "group_id": field(&doc, "parent_conv_id"), "coding_agent": agent_id(&agent)});
+        super::live_runs::set_live_writer(&run_id, Some(&writer));
         crate::api::usage_events::run_begin(api, &run_id, conv_id, &agent, &provider, &model).await;
     }
     if fake_provider().is_none() {

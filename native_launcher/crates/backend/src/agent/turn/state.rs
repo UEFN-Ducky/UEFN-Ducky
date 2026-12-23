@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use tokio::sync::{watch, Notify};
 
 use super::run::Cancel;
+use crate::panel_chats::live_runs;
 
 /// Messages kept for a chat with no model, at most.
 pub const HELD_MAX: usize = 10;
@@ -109,6 +110,7 @@ impl Runs {
             // This run takes what waits after its own turn.
             state.woken.remove(conv_id);
         }
+        live_runs::add_live_run_id(run_id);
         let work = turn(cancel);
         let (runs, conv_id, run_id) = (Arc::clone(self), conv_id.to_string(), run_id.to_string());
         tokio::spawn(async move {
@@ -157,6 +159,7 @@ impl Runs {
             }
             ended && !state.pending.contains_key(conv_id) && !state.person_sends.contains_key(conv_id)
         };
+        live_runs::discard_live_run_id(run_id);
         self.idle.notify_waiters();
         if close_terminals {
             if let Some(api) = self.api() {
