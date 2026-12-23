@@ -22,8 +22,6 @@ import { GeneralSectionHeader } from "./GeneralSectionHeader";
 import { formatPatchDate } from "./store/storeData";
 
 type AppActionPhase = "idle" | "checking" | "uninstalling";
-/** The backend's `offer_setup`: three tries in a row failed, or the new version is marked bad. */
-type AutoUpdateOffer = AutoUpdateStatus & { offer_setup?: boolean };
 /** Result of the last manual update check. */
 type CheckResult = "idle" | "latest" | "no_release" | "update" | "error" | "paused";
 
@@ -146,7 +144,7 @@ export function AppSection() {
   }, []);
   const autoOn = Boolean(auto && auto.phase !== "off");
   // Updating keeps failing on this PC: the web Setup from the download page does work.
-  const offerSetup = Boolean((auto as AutoUpdateOffer | null)?.offer_setup);
+  const offerSetup = Boolean(auto?.offer_setup);
 
   useEffect(() => {
     if (updateState.stage === "error" && updateState.error) {

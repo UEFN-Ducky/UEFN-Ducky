@@ -110,6 +110,10 @@ export interface AutoUpdateStatus {
   waiting_for?: string[];
   /** The version it switched from (phase updated). */
   previous?: string;
+  /** Downloads in a row that got nothing. */
+  failures?: number;
+  /** Updating keeps failing here (three tries in a row, or the new version is marked bad): offer the web Setup. */
+  offer_setup?: boolean;
 }
 
 /** A window's word on being in use, for the switch's idle check. */
