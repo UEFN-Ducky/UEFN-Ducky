@@ -19,6 +19,7 @@ use crate::agent::providers::wait::{self, PromptWait};
 use super::format::{self, Fmt};
 use super::guard::{self, AskedAlready, Executed};
 use super::history::{self, ProviderMessage, ToolCall};
+use super::video;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -470,6 +471,9 @@ async fn run_turn_reading(
     if t.stopped() {
         return t.cancelled().await;
     }
+    // Not Gemini's inline budget: videos go to every provider as frames here, so frames are
+    // what fills the request.
+    video::budget_history(&mut history, false, video::request_image_max(&t.cfg.provider, None));
     let stub_tools: Vec<&str> = input.stub_tools.iter().map(String::as_str).collect();
     t.messages = history::to_provider(&history, &stub_tools, fmt);
     let local_ollama = t.cfg.provider.trim().eq_ignore_ascii_case("ollama");
@@ -834,6 +838,54 @@ mod tests {
         assert_eq!((write["file_edit"]["before"].as_str(), write["file_edit"]["after"].as_str()), (Some("a\n"), Some("b\n")));
         assert_eq!((write["file_edit"]["linesAdded"].as_i64(), write["file_edit"]["linesRemoved"].as_i64()), (Some(1), Some(1)));
         assert!(block("r").get("file_edit").is_none());
+    }
+
+    fn clip(name: &str, frames: usize) -> Value {
+        json!({"kind": "video", "name": name, "file_path": format!("/v/{name}"), "frames": vec![json!(["/f.jpg", 0.0]); frames]})
+    }
+
+    /// The videos the first request of a turn carried, oldest first, and the frames it sent.
+    async fn videos_sent(provider: &str, history: Vec<Value>, current: Vec<Value>) -> (Vec<Value>, usize) {
+        let scripted = ScriptedModel::from_json(&json!([[{"kind": "done", "text": "ok"}]]));
+        let tools = ScriptedTools::from_json(&json!({}));
+        let (out, mut events) = mpsc::channel(64);
+        let (_stop, cancel) = Cancel::new();
+        let cfg = TurnConfig { provider: provider.into(), model: "m".into(), fmt: None };
+        let input = TurnInput { user_text: "look".into(), user_attachments: current, history, ..TurnInput::default() };
+        let drain = async { while events.recv().await.is_some() {} };
+        tokio::join!(run_turn(&cfg, input, &scripted, &tools, cancel, out), drain);
+        let requests = scripted.requests.lock().unwrap();
+        let videos: Vec<Value> = requests[0].messages.iter().flat_map(|m| m.attachments.iter()).filter(|a| a["kind"] == "video").cloned().collect();
+        let frames = videos.iter().filter(|v| v["omitted"] != true).map(|v| v["frames"].as_array().map_or(0, Vec::len)).sum();
+        (videos, frames)
+    }
+
+    #[tokio::test]
+    async fn a_chat_with_three_videos_sends_the_newest_whole_and_cuts_the_older_to_the_cap() {
+        let history = vec![
+            json!({"role": "user", "content": "first", "attachments": [clip("old.mp4", 40)]}),
+            json!({"role": "assistant", "content": "seen"}),
+            json!({"role": "user", "content": "second", "attachments": [clip("mid.mp4", 40)]}),
+            json!({"role": "assistant", "content": "seen"}),
+        ];
+        let saved = history.clone();
+        let (videos, frames) = videos_sent("anthropic", history.clone(), vec![clip("new.mp4", 40)]).await;
+        let names: Vec<&str> = videos.iter().map(|v| v["name"].as_str().unwrap_or("")).collect();
+        assert_eq!(names, ["old.mp4", "mid.mp4", "new.mp4"]);
+        assert_eq!(videos[2]["omitted"], Value::Null, "the newest video goes whole");
+        assert_eq!(videos[2]["frames"].as_array().map(Vec::len), Some(40));
+        assert_eq!(videos[1]["omitted"], Value::Null);
+        assert_eq!(videos[0]["omitted"], json!(true), "the oldest one no longer fits");
+        assert!(frames <= video::request_image_max("anthropic", None) as usize, "{frames} frames");
+        assert_eq!(history, saved, "the chat the turn was given is not changed");
+    }
+
+    #[tokio::test]
+    async fn a_single_video_is_sent_as_it_is() {
+        let (videos, frames) = videos_sent("anthropic", Vec::new(), vec![clip("only.mp4", 20)]).await;
+        assert_eq!(videos.len(), 1);
+        assert_eq!(videos[0]["omitted"], Value::Null);
+        assert_eq!(frames, 20);
     }
 
     #[tokio::test]

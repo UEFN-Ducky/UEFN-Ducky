@@ -113,6 +113,24 @@ pub fn apply_media_budget(per_message: &mut [Vec<Value>], gemini: bool, image_bu
     }
 }
 
+/// [`apply_media_budget`] over a turn's history (rows as the chats store keeps them): each
+/// request carries every earlier video again, so the older ones are cut to fit. Only this
+/// copy changes, never the saved chat.
+pub fn budget_history(history: &mut [Value], gemini: bool, image_budget: i64) {
+    let has_video = |m: &Value| m["attachments"].as_array().is_some_and(|a| a.iter().any(|x| x["kind"] == "video"));
+    if !history.iter().any(|m| m["role"] == "user" && has_video(m)) {
+        return;
+    }
+    let rows: Vec<usize> = (0..history.len())
+        .filter(|&i| history[i]["role"] == "user" && history[i]["attachments"].as_array().is_some_and(|a| !a.is_empty()))
+        .collect();
+    let mut per_message: Vec<Vec<Value>> = rows.iter().map(|&i| history[i]["attachments"].as_array().cloned().unwrap_or_default()).collect();
+    apply_media_budget(&mut per_message, gemini, image_budget);
+    for (i, atts) in rows.into_iter().zip(per_message) {
+        history[i]["attachments"] = Value::from(atts);
+    }
+}
+
 const VIDEO_MIME_EXT: &[(&str, &str)] = &[
     ("video/mp4", ".mp4"),
     ("video/webm", ".webm"),
@@ -243,5 +261,32 @@ mod tests {
         apply_media_budget(&mut msgs, false, 4);
         assert_eq!(msgs[1][0]["omitted"], Value::Null);
         assert_eq!(msgs[0][0]["omitted"], json!(true));
+    }
+
+    fn clip(name: &str, frames: usize) -> Value {
+        json!({"kind": "video", "name": name, "file_path": format!("/v/{name}"), "frames": vec![json!(["/f.jpg", 0.0]); frames]})
+    }
+
+    #[test]
+    fn a_history_keeps_its_newest_video_and_cuts_older_ones_to_the_cap() {
+        let mut history = vec![
+            json!({"role": "user", "content": "a", "attachments": [clip("old.mp4", 40)]}),
+            json!({"role": "assistant", "content": "seen", "attachments": [clip("not-a-person.mp4", 40)]}),
+            json!({"role": "user", "content": "b", "attachments": [clip("mid.mp4", 40)]}),
+            json!({"role": "user", "content": "c", "attachments": [clip("new.mp4", 40)]}),
+        ];
+        budget_history(&mut history, false, 100);
+        assert_eq!(history[3]["attachments"][0]["omitted"], Value::Null);
+        assert_eq!(history[2]["attachments"][0]["omitted"], Value::Null);
+        assert_eq!(history[0]["attachments"][0]["omitted"], json!(true));
+        assert_eq!(history[1]["attachments"][0].get("inline_ok"), None, "only the person's rows are budgeted");
+    }
+
+    #[test]
+    fn a_history_without_videos_is_left_as_it_is() {
+        let rows = vec![json!({"role": "user", "content": "a", "attachments": [{"kind": "image", "data_base64": "AAA"}]})];
+        let mut history = rows.clone();
+        budget_history(&mut history, false, 1);
+        assert_eq!(history, rows);
     }
 }

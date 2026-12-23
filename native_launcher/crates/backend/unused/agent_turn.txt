@@ -110,10 +110,6 @@ agent/turn/toolsets.rs::mode_permission_answer | lost: a Claude Code chat in Ask
 agent/turn/toolsets.rs::selection_context_text | old: toolsets::select_tools sends a fixed floor; other tools come through ducky_get_tools and the tool index
 agent/turn/toolsets.rs::tools_used_in_history | old: toolsets::select_tools sends a fixed floor; other tools come through ducky_get_tools and the tool index
 agent/turn/video.rs::AUTO_FRAMES_CAP | old: panel_misc/video.rs keeps its own AUTO_FRAMES_CAP for Settings → Videos
-agent/turn/video.rs::GEMINI_INLINE_BUDGET | lost: part of apply_media_budget
-agent/turn/video.rs::GEMINI_INLINE_MAX_BYTES | lost: part of apply_media_budget
-agent/turn/video.rs::apply_media_budget | lost: a chat's older videos are no longer cut to frames or left out of each request: every step sends all of them, so a chat with several videos grows past the provider's limits and fails; an upload is still capped at staging (panel_misc/video.rs) (old: backend/agent/runner.py, building each step's messages)
-agent/turn/video.rs::gemini_inline_mime | lost: part of apply_media_budget
 agent_host/attachments.rs::merge_file_text | old: attachments.rs::add_file_blocks joins the files into the message (chat.rs::person_turn)
 agent_host/attachments.rs::probe | test: the parity probe only
 agent_host/batching.rs::has_pending | test: the parity probe and tests; the app's loop stops on Live::is_idle
