@@ -21,6 +21,17 @@ namespace DuckySetup
         public string PauseReason = "";
     }
 
+    // The server closed the download before the whole file came. An IOException so the
+    // usual retries resume it from the bytes already on disk.
+    internal sealed class ShortDownloadException : IOException
+    {
+        public ShortDownloadException(long got, long size)
+            : base("The download stopped early (" + got.ToString(CultureInfo.InvariantCulture) + " of "
+                + size.ToString(CultureInfo.InvariantCulture) + " bytes).")
+        {
+        }
+    }
+
     internal static class WebRelease
     {
         public const string DefaultBaseUrl = "https://uefnducky.org";
@@ -108,6 +119,30 @@ namespace DuckySetup
             if (partLength <= 0 || partLength > expectedSize)
                 return 0;
             return partLength;
+        }
+
+        // Copies a download body after the first `from` bytes. A body that ends before `size`
+        // throws ShortDownloadException: a cut stream ends like a finished one, so only the
+        // byte count tells them apart. onBytes(got) runs after each write.
+        public static long CopyBody(Stream src, Stream dst, long from, long size, Action<long>? onBytes = null, Action? beforeRead = null)
+        {
+            var buf = new byte[1 << 20];
+            var got = from;
+            while (true)
+            {
+                beforeRead?.Invoke();
+                var n = src.Read(buf, 0, buf.Length);
+                if (n <= 0)
+                    break;
+                if (got + n > size)
+                    throw new IOException("The download is bigger than the Store said.");
+                dst.Write(buf, 0, n);
+                got += n;
+                onBytes?.Invoke(got);
+            }
+            if (got < size)
+                throw new ShortDownloadException(got, size);
+            return got;
         }
 
         public static int DownloadPercent(long got, long total)
@@ -224,6 +259,8 @@ namespace DuckySetup
         // would fail there the same way.
         public static bool WorthSecondHost(Exception? last)
         {
+            if (last is ShortDownloadException)
+                return true;
             if (last is WebException w)
                 return w.Status != WebExceptionStatus.ProtocolError;
             return last is IOException io && io.InnerException is System.Net.Sockets.SocketException;
@@ -262,6 +299,7 @@ namespace DuckySetup
             switch (last)
             {
                 case null: return "download_failed.short";
+                case ShortDownloadException _: return "download_failed.short";
                 case WebException w:
                     switch (w.Status)
                     {

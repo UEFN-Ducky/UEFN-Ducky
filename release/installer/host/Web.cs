@@ -251,27 +251,25 @@ namespace DuckySetup
                 from = 0;
             using var src = resp.GetResponseStream()!;
             using var dst = new FileStream(part, from > 0 ? FileMode.Append : FileMode.Create, FileAccess.Write, FileShare.Read);
-            var buf = new byte[1 << 20];
-            var got = from;
             var lastReport = Environment.TickCount;
+            var got = from;
             progress?.Invoke(got, release.Size);
-            while (true)
+            try
             {
-                ct.ThrowIfCancellationRequested();
-                var n = src.Read(buf, 0, buf.Length);
-                if (n <= 0)
-                    break;
-                if (got + n > release.Size)
-                    throw new IOException("The download is bigger than the Store said.");
-                dst.Write(buf, 0, n);
-                got += n;
-                if (unchecked(Environment.TickCount - lastReport) >= 200)
+                WebRelease.CopyBody(src, dst, from, release.Size, n =>
                 {
-                    lastReport = Environment.TickCount;
-                    progress?.Invoke(got, release.Size);
-                }
+                    got = n;
+                    if (unchecked(Environment.TickCount - lastReport) >= 200)
+                    {
+                        lastReport = Environment.TickCount;
+                        progress?.Invoke(got, release.Size);
+                    }
+                }, ct.ThrowIfCancellationRequested);
             }
-            progress?.Invoke(got, release.Size);
+            finally
+            {
+                progress?.Invoke(got, release.Size);
+            }
         }
 
         // Size, SHA-256 from the Store, then a valid Authenticode signature by us.

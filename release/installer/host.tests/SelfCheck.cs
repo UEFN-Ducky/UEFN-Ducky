@@ -266,6 +266,40 @@ namespace DuckySetup.Tests
             last = WebRelease.FetchWithRetries(() => { if (++tries < 4) throw new System.IO.IOException("reset"); }, () => 0, waits.Add);
             Check(last == null && tries == 4 && waits.Sum() == 17, "a 25 s drop resumes on try 4");
 
+            // Dec 22 2026: a server that stops halfway once. The body ends like a finished one;
+            // the second try asks from where it stopped and finishes the file.
+            var file = Enumerable.Range(0, 1000).Select(i => (byte)i).ToArray();
+            var disk = new System.IO.MemoryStream();
+            var asked = new List<long>();
+            tries = 0;
+            waits.Clear();
+            last = WebRelease.FetchWithRetries(() =>
+            {
+                tries++;
+                var from = WebRelease.ResumeFrom(disk.Length, file.Length);
+                asked.Add(from);
+                var end = tries == 1 ? file.Length / 2 : file.Length;
+                using var body = new System.IO.MemoryStream(file, (int)from, (int)(end - from));
+                disk.Position = disk.Length;
+                WebRelease.CopyBody(body, disk, from, file.Length);
+            }, () => disk.Length, waits.Add);
+            Check(last == null && tries == 2 && asked.SequenceEqual(new long[] { 0, 500 }) && waits.SequenceEqual(new[] { 2 })
+                && disk.ToArray().SequenceEqual(file), "a download that stops halfway once finishes on the second try");
+
+            // A server that always ends with nothing new: every try used, then download_failed.short.
+            tries = 0;
+            waits.Clear();
+            last = WebRelease.FetchWithRetries(() =>
+            {
+                tries++;
+                using var empty = new System.IO.MemoryStream();
+                WebRelease.CopyBody(empty, new System.IO.MemoryStream(), 500, file.Length);
+            }, () => 500, waits.Add);
+            Check(last is ShortDownloadException && tries == 6 && waits.SequenceEqual(WebRelease.DownloadRetryWaits)
+                && WebRelease.DownloadErrorCode(last) == "download_failed.short", "a download that keeps stopping early fails only when the tries are used up");
+            Check(WebRelease.WorthSecondHost(new ShortDownloadException(1, 2)), "a download that stops early tries the second host");
+            Check(WebRelease.CopyBody(new System.IO.MemoryStream(file, 0, 10), new System.IO.MemoryStream(), 0, 10) == 10, "a whole body is no error");
+
             Check(WebRelease.DownloadErrorCode(new WebException("t", WebExceptionStatus.Timeout)) == "download_failed.timeout", "download timeout");
             Check(WebRelease.DownloadErrorCode(dead) == "download_failed.dns", "download dns");
             Check(new[] { WebExceptionStatus.ConnectFailure, WebExceptionStatus.ConnectionClosed, WebExceptionStatus.ReceiveFailure }
