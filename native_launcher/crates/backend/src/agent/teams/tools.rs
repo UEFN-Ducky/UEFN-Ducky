@@ -13,7 +13,7 @@
 //! Not here: `ducky_task_handoff` is a tasks tool (the epic task store's
 //! `build_handoff_prompt`), the tools seat's.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -638,29 +638,55 @@ async fn agent_list(args: &Value, who: &Value) -> Out {
     let me = sender(&arg_str(args, "sender"), who);
     let repo = api.repos.chats().await.map_err(err)?;
     let account = api.repos.who().await.map_err(err)?;
-    // ponytail: every chat with its messages, for `message_count`, as Python loads them.
-    let every = repo.conv_list(account, "_no_project".into(), true).await.map_err(err)?;
+    // The chats without their messages, and one grouped count for `message_count`.
+    let project = "_no_project".to_string();
+    let counts = repo.conv_message_counts(account.id.clone(), project.clone()).await.map_err(err)?;
+    let every = repo.conv_list(account, project, false).await.map_err(err)?;
     let store = api.repos.store().await.map_err(err)?;
     let cards = crate::terminals::manager::MANAGER.pending_cards();
-    let live = |id: &str| every.iter().find(|c| field(c, "id") == id && field(c, "folder_id") != "archive");
+    let mut states: HashMap<String, Value> = HashMap::new();
+    for conv in every.iter().filter(|c| field(c, "folder_id") != "archive") {
+        let id = pystr(&conv["id"]);
+        if !RUNS.is_running(&id) {
+            continue;
+        }
+        let approval = cards.iter().find(|card| card["conv_id"] == id.as_str() || card["lead_conv_id"] == id.as_str());
+        let state = agents::agent_state(store, api.repos.data_dir(), &id, approval).await;
+        states.insert(id, state);
+    }
+    let rows = agent_rows(&every, &counts, &me, &states, |id| RUNS.parent_of(id));
+    let mine = my_members(&every, &rows, &me);
+    let work = agents::active_work(store, &me).await;
+    Ok(json!({"caller": me, "agents": rows, "active_work": work, "my_group_members": mine, "my_subagents": mine,
+              "count": rows.len(), "my_group_member_count": mine.len(), "my_subagent_count": mine.len()}))
+}
+
+/// One row per chat outside the Archive. `states` holds the agent state of each running
+/// chat (only running chats are in it); `parent_of` names a run's parent when the chat has none.
+fn agent_rows(
+    every: &[Value],
+    counts: &HashMap<String, i64>,
+    me: &str,
+    states: &HashMap<String, Value>,
+    parent_of: impl Fn(&str) -> Option<String>,
+) -> Vec<Value> {
+    let groups: HashSet<String> = every.iter().filter(|c| truthy(&c["is_group"])).map(|c| field(c, "id")).collect();
     let mut rows: Vec<Value> = Vec::new();
     for conv in every.iter().filter(|c| field(c, "folder_id") != "archive") {
         let id = pystr(&conv["id"]);
         let mut parent = field(conv, "parent_conv_id");
         if parent.is_empty() {
-            parent = RUNS.parent_of(&id).unwrap_or_default();
+            parent = parent_of(&id).unwrap_or_default();
         }
-        let active = RUNS.is_running(&id);
+        let state = states.get(&id);
+        let active = state.is_some();
         let coding_agent = Some(field(conv, "coding_agent")).filter(|a| !a.is_empty()).unwrap_or_else(|| "ducky".into());
         let mut row = fields([("id", json!(id)), ("title", conv["title"].clone()), ("ducky", json!(field(conv, "ducky_name"))), ("coding_agent", json!(coding_agent)), ("active", json!(active))]);
-        if active {
-            let approval = cards.iter().find(|card| card["conv_id"] == id.as_str() || card["lead_conv_id"] == id.as_str());
-            if let Value::Object(state) = agents::agent_state(store, api.repos.data_dir(), &id, approval).await {
-                row.extend(state.into_iter().filter(|(k, _)| matches!(k.as_str(), "state" | "since_s" | "detail")));
-            }
+        if let Some(Value::Object(state)) = state {
+            row.extend(state.iter().filter(|(k, _)| matches!(k.as_str(), "state" | "since_s" | "detail")).map(|(k, v)| (k.clone(), v.clone())));
         }
-        let is_member = !parent.is_empty() && every.iter().any(|c| field(c, "id") == parent && truthy(&c["is_group"]));
-        let count = conv["messages"].as_array().map_or(0, Vec::len);
+        let is_member = !parent.is_empty() && groups.contains(&parent);
+        let count = counts.get(&id).copied().unwrap_or(0);
         row.extend(fields([
             ("parent_conv_id", json!(parent)),
             ("parent", json!(parent)),
@@ -670,15 +696,21 @@ async fn agent_list(args: &Value, who: &Value) -> Out {
         ]));
         rows.push(Value::Object(row));
     }
-    let mine: Vec<Value> = rows
-        .iter()
-        .filter(|r| !me.is_empty() && truthy(&r["is_group_member"]))
-        .filter(|r| r["parent_conv_id"] == me.as_str() || live(&pystr(&r["parent_conv_id"])).is_some_and(|p| field(p, "leader_conv_id") == me))
+    rows
+}
+
+/// The caller's group members: rows whose group is the caller or is led by the caller.
+fn my_members(every: &[Value], rows: &[Value], me: &str) -> Vec<Value> {
+    if me.is_empty() {
+        return Vec::new();
+    }
+    let led: HashSet<String> =
+        every.iter().filter(|c| field(c, "folder_id") != "archive" && field(c, "leader_conv_id") == me).map(|c| field(c, "id")).collect();
+    rows.iter()
+        .filter(|r| truthy(&r["is_group_member"]))
+        .filter(|r| r["parent_conv_id"] == me || led.contains(&pystr(&r["parent_conv_id"])))
         .cloned()
-        .collect();
-    let work = agents::active_work(store, &me).await;
-    Ok(json!({"caller": me, "agents": rows, "active_work": work, "my_group_members": mine, "my_subagents": mine,
-              "count": rows.len(), "my_group_member_count": mine.len(), "my_subagent_count": mine.len()}))
+        .collect()
 }
 
 fn not_found(given: &Value, name: &str) -> String {
@@ -1329,6 +1361,40 @@ mod tests {
         assert!(may_remove("", "m", &leaders), "the person");
         assert!(may_remove("outer", "m", &leaders), "an outer group's leader");
         assert!(!may_remove("stranger", "m", &leaders));
+    }
+
+    #[test]
+    fn the_agent_list_counts_messages_without_loading_them() {
+        // Listed without messages, as conv_list(.., false) gives them.
+        let every = vec![
+            json!({"id": "team", "title": "Team", "is_group": true, "leader_conv_id": "lead", "folder_id": "", "messages": []}),
+            json!({"id": "m1", "title": "Member", "ducky_name": "Dev", "coding_agent": "claude_code", "parent_conv_id": "team", "folder_id": "", "messages": []}),
+            json!({"id": "lead", "title": "Lead", "folder_id": "", "messages": []}),
+            json!({"id": "old", "title": "Old", "parent_conv_id": "team", "folder_id": "archive", "messages": []}),
+        ];
+        let counts = HashMap::from([("team".to_string(), 4), ("m1".to_string(), 7), ("old".to_string(), 2)]);
+        let states = HashMap::from([("m1".to_string(), json!({"state": "working", "since_s": 3, "detail": "x", "other": 1}))]);
+        let rows = agent_rows(&every, &counts, "lead", &states, |_| None);
+        assert_eq!(
+            rows,
+            vec![
+                json!({"id": "team", "title": "Team", "ducky": "", "coding_agent": "ducky", "active": false, "parent_conv_id": "", "parent": "",
+                       "is_self": false, "message_count": 4, "is_group_member": false}),
+                json!({"id": "m1", "title": "Member", "ducky": "Dev", "coding_agent": "claude_code", "active": true, "state": "working", "since_s": 3,
+                       "detail": "x", "parent_conv_id": "team", "parent": "team", "is_self": false, "message_count": 7, "is_group_member": true}),
+                json!({"id": "lead", "title": "Lead", "ducky": "", "coding_agent": "ducky", "active": false, "parent_conv_id": "", "parent": "",
+                       "is_self": true, "message_count": 0, "is_group_member": false}),
+            ],
+            "the archived chat is left out and the empty one counts 0"
+        );
+        assert_eq!(my_members(&every, &rows, "lead"), vec![rows[1].clone()], "the leader's group member");
+        assert_eq!(my_members(&every, &rows, "team"), vec![rows[1].clone()], "the group's own member");
+        assert!(my_members(&every, &rows, "").is_empty());
+        assert!(my_members(&every, &rows, "m1").is_empty());
+        // A run's parent stands in for a chat that names none.
+        let rows = agent_rows(&every, &counts, "", &HashMap::new(), |id| (id == "lead").then(|| "team".to_string()));
+        assert_eq!(rows[2]["parent_conv_id"], "team");
+        assert_eq!(rows[2]["is_group_member"], true);
     }
 
     #[test]

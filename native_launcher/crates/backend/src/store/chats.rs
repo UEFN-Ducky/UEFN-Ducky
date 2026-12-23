@@ -474,6 +474,22 @@ impl Chats {
             .await
     }
 
+    /// Message rows per chat of the account in one project, read without their bodies.
+    /// A chat with no messages has no entry.
+    pub async fn conv_message_counts(&self, account: String, project_id: String) -> Result<HashMap<String, i64>> {
+        self.store
+            .readers
+            .read(move |conn| {
+                conn.prepare(
+                    "SELECT m.conv_id, count(*) FROM messages m JOIN conversations c ON c.id = m.conv_id \
+                     WHERE c.account_id=?1 AND c.project_id=?2 GROUP BY m.conv_id",
+                )?
+                .query_map([&account, &project_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+                .collect()
+            })
+            .await
+    }
+
     /// The chat's message revision, or None when it isn't this account's.
     pub async fn conv_msg_rev(&self, account: String, conv_id: String) -> Result<Option<i64>> {
         self.store.readers.read(move |conn| msg_rev(conn, &conv_id, &account)).await
@@ -549,5 +565,44 @@ impl Chats {
 
     pub async fn has_rows(&self) -> Result<bool> {
         self.store.readers.read(|conn| conn.prepare("SELECT 1 FROM conversations LIMIT 1")?.exists([])).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::chat_messages::Save;
+    use super::*;
+
+    async fn saved(chats: &Chats, who: &Who, project: &str, id: &str, messages: usize) {
+        let messages = (0..messages).map(|n| json!({"role": "user", "content": format!("message {n}")})).collect();
+        let doc = json!({"id": id, "title": id}).as_object().cloned().unwrap_or_default();
+        let save = Save { project_id: project.into(), doc, messages: Some(messages), dirty_from: None, expect_rev: None, base_hashes: None, dirty_rows: Vec::new() };
+        chats.conv_save(who.clone(), save).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    async fn message_counts_are_one_grouped_read_of_the_accounts_project() {
+        let dir = std::env::temp_dir().join(format!("ducky-chat-counts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("ducky.db");
+        super::super::migrate::ensure(&db).unwrap();
+        let chats = Chats::new(Store::open(&db).unwrap());
+        let alice = Who { id: "counts-alice".into(), entropy: b"alice".to_vec() };
+        let bob = Who { id: "counts-bob".into(), entropy: b"bob".to_vec() };
+        saved(&chats, &alice, "_no_project", "a", 2).await;
+        saved(&chats, &alice, "_no_project", "b", 0).await;
+        saved(&chats, &alice, "_no_project", "c", 1).await;
+        saved(&chats, &alice, "other", "d", 3).await;
+        saved(&chats, &bob, "_no_project", "e", 1).await;
+
+        let counts = chats.conv_message_counts(alice.id.clone(), "_no_project".into()).await.unwrap();
+        assert_eq!(counts, HashMap::from([("a".to_string(), 2), ("c".to_string(), 1)]), "the empty chat, the other project and bob's chat are not counted");
+        let listed = chats.conv_list(alice.clone(), "_no_project".into(), false).await.unwrap();
+        assert_eq!(listed.len(), 3);
+        assert!(listed.iter().all(|c| c["messages"] == json!([])), "listed without their messages");
+        drop(chats);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
