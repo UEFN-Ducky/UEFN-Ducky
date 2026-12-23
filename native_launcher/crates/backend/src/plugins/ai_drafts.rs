@@ -349,7 +349,7 @@ async fn scaffold(args: &Value, who: &Value) -> Out {
     let sharing = args.get("data_sharing").filter(|v| !v.is_null()).map(truthy);
     let made = on_disk(move |data| scaffold_draft(data, &id, &label, &description, sharing)).await?;
     // `note_draft_creator`: a swarm seat's draft is its group's (the trust its install gets).
-    let group = pystr(&who["group_id"]).trim().to_string();
+    let group = arg_str(who, "group_id").trim().to_string();
     if truthy(&made["ok"]) && !group.is_empty() {
         forward(api, "ai_plugin_note_creator", Route::Shared, fields([("plugin_id", made["id"].clone()), ("group_id", json!(group))])).await?;
     }
@@ -438,7 +438,7 @@ struct Me {
 }
 
 fn me(who: &Value) -> Me {
-    let conv = pystr(&who["conv_id"]).trim().to_string();
+    let conv = arg_str(who, "conv_id").trim().to_string();
     let name = who.get("ducky_name").filter(|n| truthy(n)).map(pystr);
     let name = name.unwrap_or_else(|| if conv.is_empty() { "the person".into() } else { conv.chars().take(8).collect() });
     Me { conv, name }
@@ -937,7 +937,7 @@ async fn data_scope(args: &Value, who: &Value) -> Out {
     let found = forward(api.clone(), "ai_plugin_data_scope", Route::Shared, asked).await?;
     let Some(scope_id) = found.get("scope_id").filter(|_| truthy(&found["ok"])).map(pystr) else { return Ok(found) };
     let prompt = format!("Switch the whole app (every plugin, Workflows and General storage) to {}? Nothing is copied.", pystr(&found["label"]));
-    if !crate::api::chats::confirm(&api, pystr(&who["conv_id"]).trim(), &prompt, "Switch data").await {
+    if !crate::api::chats::confirm(&api, arg_str(who, "conv_id").trim(), &prompt, "Switch data").await {
         return Ok(fail("Cancelled — data scope unchanged."));
     }
     // The app is on one copy: the same switch as the scope bar and the Team picker.

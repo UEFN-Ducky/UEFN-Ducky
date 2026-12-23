@@ -125,8 +125,8 @@ pub fn arg_bool(args: &Value, name: &str) -> bool {
     }
 }
 
-/// What a caller's file tools reach (`bridge.client.workspace_roots` + `known_project_roots`
-/// + `run_folders.granted` + `ai_ignore.current_policy`), resolved through R3's write
+/// What a caller's file tools reach (`bridge.client.workspace_roots`, `known_project_roots`,
+/// `run_folders.granted` and `ai_ignore.current_policy`), resolved through R3's write
 /// pipeline rules.
 pub struct Access {
     pub writer: Writer,
@@ -291,6 +291,28 @@ fn project_root_named<'a>(raw: &str, roots: impl IntoIterator<Item = &'a Path>) 
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    /// An id the caller left out is null, and `pystr` makes that "None": a question went to a
+    /// chat of that name, which no window shows, and the call waited forever.
+    #[test]
+    fn a_callers_ids_are_read_with_arg_str() {
+        let (mut folders, mut found) = (vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")], Vec::new());
+        while let Some(folder) = folders.pop() {
+            for path in std::fs::read_dir(folder).unwrap().flatten().map(|entry| entry.path()) {
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let ids = ["conv_id", "run_id", "group_id"];
+                    if ["who", "identity"].iter().any(|caller| ids.iter().any(|id| text.contains(&format!("pystr(&{caller}[\"{id}\"])")))) {
+                        found.push(path);
+                    }
+                }
+            }
+        }
+        assert!(found.is_empty(), "read a caller's ids with arg_str: {found:?}");
+        assert_eq!((super::arg_str(&json!({}), "conv_id"), super::arg_str(&json!({"conv_id": null}), "conv_id")), (String::new(), String::new()));
+    }
 
     #[test]
     fn a_chat_file_names_the_chat_it_belongs_to() {

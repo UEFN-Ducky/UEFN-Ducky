@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Map, Value};
 
 use crate::store::pyjson::{pystr, truthy};
-use crate::tools::core::{answer, arg_bool, tool_json, REPOS};
+use crate::tools::core::{answer, arg_bool, arg_str, tool_json, REPOS};
 use crate::tools::Run;
 use crate::tools_uefn::spec::{coerce, params, send, Arg, Simple, Ty, R, V};
 use crate::files::editor::{drop_lore_orphans_with, Lore};
@@ -123,7 +123,7 @@ const SAME_ANSWER: Duration = Duration::from_secs(600);
 static SAID_NO: LazyLock<Mutex<HashMap<(String, String), (Instant, u32)>>> = LazyLock::new(Default::default);
 
 fn chat_key(identity: &Value, asset_path: &str) -> (String, String) {
-    (pystr(&identity["conv_id"]), asset_path.trim().trim_end_matches('/').to_lowercase())
+    (arg_str(identity, "conv_id"), asset_path.trim().trim_end_matches('/').to_lowercase())
 }
 
 /// `_no_answer`: the answer for a delete the editor refused, or None when `error` is no

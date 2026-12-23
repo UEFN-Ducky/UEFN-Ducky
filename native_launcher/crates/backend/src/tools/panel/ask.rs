@@ -133,9 +133,10 @@ pub fn normalize(questions: &Value) -> Result<Vec<Value>, String> {
     Ok(cleaned)
 }
 
-/// `_resolve_ask_user_conv_id`: the calling chat, else `DUCKY_CONV_ID`.
+/// `_resolve_ask_user_conv_id`: the calling chat, else `DUCKY_CONV_ID`. A coding tool outside
+/// Ducky has neither.
 fn asking_chat(who: &Value) -> String {
-    let bound = pystr(&who["conv_id"]).trim().to_string();
+    let bound = arg_str(who, "conv_id").trim().to_string();
     if !bound.is_empty() {
         return bound;
     }
@@ -514,6 +515,15 @@ async fn ducky_permission_prompt(args: Value, who: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use serde_json::{json, Value};
+
+    #[test]
+    fn a_caller_with_no_chat_asks_in_no_chat() {
+        let own = std::env::var("DUCKY_CONV_ID").unwrap_or_default();
+        for outside in [json!({"project_root": "C:/p"}), json!({"conv_id": null}), json!({"conv_id": " "})] {
+            assert_eq!(super::asking_chat(&outside), own, "never a chat called \"None\": {outside}");
+        }
+        assert_eq!(super::asking_chat(&json!({"conv_id": " c1 "})), "c1");
+    }
 
     #[test]
     fn questions_are_cleaned_as_the_card_shows_them() {

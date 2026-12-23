@@ -182,7 +182,7 @@ async fn generate_image(args: &Value, who: &Value) -> Out {
     let asked = fields([
         ("prompt", json!(prompt)), ("confirm_spend", json!(arg_bool(args, "confirm_spend"))),
         ("backend", json!(arg_str(args, "backend"))), ("size", json!(arg_str(args, "size"))),
-        ("conv_id", json!(pystr(&who["conv_id"]).trim())),
+        ("conv_id", json!(arg_str(who, "conv_id").trim())),
     ]);
     let mut made = forward(app()?, "generate_image", Route::Shared, asked).await?;
     if !truthy(&made["ok"]) {
