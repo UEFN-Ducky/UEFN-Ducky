@@ -37,7 +37,6 @@ agent/turn/blocks.rs::probe | test: the parity probe only
 agent/turn/capabilities.rs::allow_destructive_execution | old: approval cards are the tool server's (tools/panel/permission.rs, tools/panel/ask.rs)
 agent/turn/capabilities.rs::probe | test: the parity probe only
 agent/turn/capabilities.rs::supports_batch_complete | host: translation and voice summaries pick their backend in the plugin host (backend/tools/integrations/translation_service.py, backend/voice/summary.py, frontend/ui_web/plugin_host_api.py)
-agent/turn/capabilities.rs::supports_vision | lost: pictures sent to a model that can't see them are no longer refused up front with "pick a vision model"; the API fails instead (old: backend/agent/attachments.py prepare_outgoing_user_message, from the send in agent_turns/routing.py)
 agent/turn/capabilities.rs::supports_web_search | test: the parity probe only (Python's had no caller outside tests either)
 agent/turn/categories.rs::TESTER_PROFILE_TOOLS | test: only is_tester_profile, itself test-only (Python's is_tester_conv had no caller outside tests)
 agent/turn/categories.rs::VERSE_API | old: toolsets::PLAN_TOOLS and mcp/gates.rs::ASK_READ_TOOLS list these Verse API tools
@@ -75,14 +74,9 @@ agent/turn/lanes.rs::reset_all | lost: part of the hammer guard (note_failure)
 agent/turn/lanes.rs::should_stop | lost: part of the hammer guard (note_failure)
 agent/turn/lanes.rs::stop_payload | lost: part of the hammer guard (note_failure)
 agent/turn/lanes.rs::streak_key | lost: part of the hammer guard (note_failure)
-agent/turn/media.rs::CAPTURE_TOOLS | lost: part of capture_attachments
-agent/turn/media.rs::MAX_VISION_BYTES | lost: part of capture_attachments
 agent/turn/media.rs::anthropic_user_content | host: the gateway builds a message's picture and video blocks in the plugin host (backend/agent/multimodal_content.py, exported by backend/plugin_api.py)
-agent/turn/media.rs::b64 | host: helper of the content builders (backend/agent/multimodal_content.py)
 agent/turn/media.rs::blocks | host: helper of the content builders (backend/agent/multimodal_content.py)
-agent/turn/media.rs::capture_attachments | lost: Ducky's own AI no longer sees the pictures its tools make (a screenshot or capture goes back as text only); already a step: "Show Ducky's own AI the pictures its tools make" (old: backend/agent/capture_vision.py, after each tool call in backend/agent/runner.py)
 agent/turn/media.rs::gemini_user_parts | host: the gateway builds a message's picture and video parts in the plugin host (backend/agent/multimodal_content.py, exported by backend/plugin_api.py)
-agent/turn/media.rs::is_capture_tool | lost: part of capture_attachments
 agent/turn/media.rs::media_attachments | old: files/media.rs::for_model gives a step only the pictures and videos it can send
 agent/turn/media.rs::mmss | host: helper of the content builders (backend/agent/multimodal_content.py)
 agent/turn/media.rs::omitted_note | host: helper of the content builders (backend/agent/multimodal_content.py)
@@ -90,8 +84,6 @@ agent/turn/media.rs::openai_user_content | host: the gateway builds a message's 
 agent/turn/media.rs::probe | test: the parity probe only
 agent/turn/media.rs::readable_copy_needed | lost: an attached bundled or minified file gets no readable copy to read in parts (files/media.rs says so: not made yet); part of the file budget in agent_host/attachments.rs::budget (old: backend/agent/attached_files.py)
 agent/turn/media.rs::readable_copy_path | lost: part of readable_copy_needed
-agent/turn/media.rs::result_object | lost: part of capture_attachments
-agent/turn/media.rs::s | host: helper of the content builders (backend/agent/multimodal_content.py)
 agent/turn/media.rs::transcript_text | host: helper of the content builders (backend/agent/multimodal_content.py)
 agent/turn/media.rs::video_frames | host: helper of the content builders (backend/agent/multimodal_content.py)
 agent/turn/media.rs::video_note | host: helper of the content builders (backend/agent/multimodal_content.py)
@@ -145,29 +137,8 @@ agent_host/attachments.rs::parse_all | lost: the "At most N images per message" 
 agent_host/attachments.rs::parse_one | old: files/media.rs::persist_message_attachments parses and checks a message's attachments
 agent_host/attachments.rs::probe | test: the parity probe only
 agent_host/attachments.rs::py_repr | old: part of parse_one (files/media.rs names the file with pyjson::repr)
-agent_host/batching.rs::Batcher | lost: a chat's live reply is pushed to the panel on every word, also for chats no window shows (one status line a second for those, at most 10 batches a second for the rest, in Python); panel_chats/visible.rs keeps the shown chats but says the batcher is not wired yet (old: frontend/agent_host/batching.py, every turn event)
-agent_host/batching.rs::Chat | lost: part of Batcher
-agent_host/batching.rs::END_TYPES | lost: part of Batcher
-agent_host/batching.rs::Emitted | lost: part of Batcher
-agent_host/batching.rs::FOLD_TYPES | lost: part of Batcher
-agent_host/batching.rs::HIDDEN_FOLD_TYPES | lost: part of Batcher
-agent_host/batching.rs::QUIET_TYPES | lost: part of Batcher
-agent_host/batching.rs::SILENT_AFTER_S | lost: part of Batcher
-agent_host/batching.rs::TOOL_CAP_S | lost: part of Batcher
-agent_host/batching.rs::coalesce | lost: part of Batcher
-agent_host/batching.rs::feed | lost: part of Batcher
-agent_host/batching.rs::flush | lost: part of Batcher
-agent_host/batching.rs::flush_chat | lost: part of Batcher
-agent_host/batching.rs::flush_due | lost: part of Batcher
-agent_host/batching.rs::has_pending | lost: part of Batcher
-agent_host/batching.rs::is_visible | lost: part of Batcher
-agent_host/batching.rs::new | lost: part of Batcher
+agent_host/batching.rs::has_pending | test: the parity probe and tests; the app's loop stops on Live::is_idle
 agent_host/batching.rs::probe | test: the parity probe only
-agent_host/batching.rs::s | lost: part of Batcher
-agent_host/batching.rs::send_status | lost: part of Batcher
-agent_host/batching.rs::set_visible | lost: part of Batcher
-agent_host/batching.rs::track | lost: part of Batcher
-agent_host/batching.rs::went_quiet | lost: part of Batcher
 agent_host/context_memory.rs::durable_bullets | lost: when a chat's history is compressed, its lasting notes (conventions, paths, always/never rules) are no longer saved to project memory under agent/<ducky>/session-notes (old: backend/agent/context_memory.py compress_conversation → _maybe_extract_durable)
 agent_host/context_memory.rs::probe | test: the parity probe only
 agent_host/mod.rs::routes | test: the parity test routes

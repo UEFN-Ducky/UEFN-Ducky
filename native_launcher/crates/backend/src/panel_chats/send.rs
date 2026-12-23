@@ -353,7 +353,12 @@ async fn one_turn(api: &Arc<Api>, conv_id: &str, mode: &str, text: &str, extras:
             }
         }
     }
-    let sink = |_: &AgentEvent, push: Option<&Value>| api.publish(push.cloned().into_iter().collect());
+    // Live text goes in batches, a hidden chat's as a status line: per word, many agents slow every window.
+    let sink = |_: &AgentEvent, push: Option<&Value>| {
+        if let Some(push) = push {
+            crate::agent_host::batching::send(api, push.clone());
+        }
+    };
     let ran = match fake_provider() {
         Some(url) => chat::run_chat_turn_with(api, conv_id, &run_id, mode, text, &chat::HttpModel { url }, &chat::NoTools, &[], cancel, &sink, extras).await,
         None => {

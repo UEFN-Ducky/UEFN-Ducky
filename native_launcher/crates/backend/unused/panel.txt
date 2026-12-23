@@ -50,7 +50,6 @@ panel_chats/seat_queue.rs | lost: a team's seats no longer start in waves, and t
 panel_chats/send.rs::probe_rewind | test
 panel_chats/send.rs::set_fake_provider | test: the parity test routes (lib.rs) and tests/video_attachments.rs
 panel_chats/steer.rs::replay | test
-panel_chats/visible.rs::shown | later: for hidden chats to get one status line a second through agent_host/batching.rs::Batcher; today every chat's events go to the window live (agent::turn::push), so nothing is missing, only unthrottled
 panel_misc/mod.rs::routes | test
 panel_misc/pacer.rs::frame_json | test: only the pacer's parity probe prints frames
 panel_misc/pacer.rs::probe | test
