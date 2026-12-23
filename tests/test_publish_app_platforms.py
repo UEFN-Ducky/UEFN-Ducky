@@ -198,7 +198,7 @@ def test_a_version_main_already_passed_is_not_committed(monkeypatch):
     import types
 
     pub, committed, written = _load(), [], []
-    fake = types.SimpleNamespace(commit_and_push_before_publish=lambda root, notes: committed.append(notes))
+    fake = types.SimpleNamespace(commit_and_push_before_publish=lambda root, notes, tag: committed.append(notes))
     monkeypatch.setitem(sys.modules, "commit_before_store", fake)
     pub.read_version, pub.write_version, pub.notes_from_git = lambda: "1.2.551", written.append, lambda: "Notes."
     assert pub.commit_release_version("1.2.550") is False  # Linux, behind Windows' 1.2.551

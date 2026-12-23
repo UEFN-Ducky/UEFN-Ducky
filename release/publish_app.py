@@ -186,20 +186,37 @@ def refuse_unsigned_stable(built: dict, channel: str, *, allow_unsigned: bool) -
         )
 
 
-def unsigned_build_files(version: str, *, dist: Path | None = None, find=None) -> list[str]:
+# The Windows chips each release carries. Only Windows builds have Authenticode-signed program
+# files: Linux and macOS sign their packages their own way (sign_linux.py, sign_macos.py).
+_WINDOWS_CHIPS = {"all": ("x64", "arm64"), "windows-x64": ("x64",), "windows-arm64": ("arm64",)}
+
+
+def unsigned_build_files(version: str, *, platform: str = "all", dist: Path | None = None,
+                         find=None) -> list[str] | None:
     """The program files (.exe, .dll, .pyd) of the finished build that Windows does not accept
-    as signed: both one-dir builds and both Setups, as paths under dist/."""
+    as signed, as paths under dist/: the one-dir build and the Setup of each Windows chip the
+    release carries. None when there is nothing to count: a Linux or macOS release, or a PC
+    that is not Windows (Get-AuthenticodeSignature is Windows only)."""
+    chips = _WINDOWS_CHIPS.get(platform)
+    if not chips or not _on_windows():
+        return None
     dist = ROOT / "dist" if dist is None else dist
     if find is None:
         from sign_windows import unsigned_program_files as find
-    places = [
-        dist / f"UEFN-Ducky-{version}",
-        dist / "arm64" / f"UEFN-Ducky-{version}",
-        dist / f"UEFN-Ducky-Setup-{version}.exe",
-        dist / f"UEFN-Ducky-Setup-{version}-arm64.exe",
-    ]
+    places: list[Path] = []
+    if "x64" in chips:
+        places += [dist / f"UEFN-Ducky-{version}", dist / f"UEFN-Ducky-Setup-{version}.exe"]
+    if "arm64" in chips:
+        places += [dist / "arm64" / f"UEFN-Ducky-{version}", dist / f"UEFN-Ducky-Setup-{version}-arm64.exe"]
     found = find([p for p in places if p.exists()])
     return [p.relative_to(dist).as_posix() for p in found]
+
+
+def release_tag_name(version: str, platform: str) -> str:
+    """The tag a release puts on its commit: its own platform and chip, the names of
+    REQUIRED_ASSETS, so six releases of one version never share a tag. ``all`` (one release
+    for everyone, packed on a Windows PC) keeps the name it always had."""
+    return f"v{version}-{'windows' if platform == 'all' else platform}"
 
 
 def refuse_unsigned_files(built: dict, channel: str, *, allow_unsigned: bool) -> None:
@@ -1899,10 +1916,11 @@ def run_regression_tests() -> None:
     print("regression tests ok")
 
 
-def commit_release_version(version: str) -> bool:
+def commit_release_version(version: str, platform: str = "all") -> bool:
     """Put a version GitHub published onto main (it can't push there itself), from a checkout of
-    main. Windows, Linux and macOS release on their own, so main may already hold this version
-    or a newer one: then there is nothing to commit, and never a step back."""
+    main, tagged for ``platform`` (one of RELEASE_PLATFORMS). Windows, Linux and macOS release
+    on their own, so main may already hold this version or a newer one: then there is nothing
+    to commit, and never a step back."""
     main_has = read_version()
     if parse_version_tuple(version) <= parse_version_tuple(main_has):
         print(f"main is at {main_has}: {version} needs no version commit")
@@ -1911,7 +1929,7 @@ def commit_release_version(version: str) -> bool:
 
     notes = notes_from_git()
     write_version(version)
-    commit_and_push_before_publish(ROOT, notes or f"Release desktop {version}.")
+    commit_and_push_before_publish(ROOT, notes or f"Release desktop {version}.", release_tag_name(version, platform))
     return True
 
 
@@ -2164,12 +2182,17 @@ def main() -> None:
         # Counted here, where the one-dir builds still exist (the upload job gets only the
         # Setups and the pack); the upload reads this list.
         with timed("count unsigned program files"):
-            unsigned = unsigned_build_files(version)
-        print(f"=== {len(unsigned)} program file(s) of the build not signed ===")
-        for name in unsigned:
-            print(f"  unsigned: {name}")
+            unsigned = unsigned_build_files(version, platform=args.platform)
+        counted: dict[str, str] = {}
+        if unsigned is None:
+            print("=== unsigned program files: not counted (not a Windows PC) ===")
+        else:
+            print(f"=== {len(unsigned)} program file(s) of the build not signed ===")
+            for name in unsigned:
+                print(f"  unsigned: {name}")
+            counted["unsigned"] = json.dumps(unsigned)
         _record_phase("built", version=version, exe=str(exe_path), signed="yes" if _signing_on() else "no",
-                      unsigned=json.dumps(unsigned))
+                      **counted)
         print(f"BUILT={version} {exe_path}")
         return
 
@@ -2193,7 +2216,8 @@ def main() -> None:
     else:
         from commit_before_store import commit_and_push_before_publish
 
-        commit_and_push_before_publish(ROOT, args.notes or f"Release desktop {version}.")
+        commit_and_push_before_publish(ROOT, args.notes or f"Release desktop {version}.",
+                                       release_tag_name(version, args.platform))
     if phase == "upload" and not args.no_commit:
         # That commit moved HEAD: the same build still uploads when 'finish after a failed
         # upload' runs this phase again. Not when its rebase pulled in commits made since the

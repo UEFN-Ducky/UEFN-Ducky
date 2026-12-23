@@ -42,6 +42,7 @@ def _build(dist: Path, version: str, *, unsigned_dll: bool) -> None:
 
 def _counted(pa, dist: Path, version: str) -> dict:
     sw = _load("sign_windows")
+    pa._on_windows = lambda: True  # pa is loaded fresh for each test
 
     def find(places):
         return sw.unsigned_program_files(places, statuses=_fake_statuses)
@@ -141,6 +142,84 @@ def test_no_cargo_skips_clippy_and_the_check_together(pa, tmp_path, monkeypatch)
     manifest.write_text("[workspace]\n", encoding="utf-8")
     pa.run_cargo_tests(manifest)
     assert ran == []
+
+
+def _both_chips(dist: Path, version: str) -> None:
+    _build(dist, version, unsigned_dll=True)
+    arm = dist / "arm64" / f"UEFN-Ducky-{version}"
+    arm.mkdir(parents=True)
+    (arm / "UEFN-Ducky.exe").write_bytes(b"MZ")
+    (dist / f"UEFN-Ducky-Setup-{version}-arm64.exe").write_bytes(b"SIGNED")
+
+
+def _find(places):
+    return _load("sign_windows").unsigned_program_files(places, statuses=_fake_statuses)
+
+
+def test_the_count_covers_each_windows_chip_of_the_release(pa, tmp_path, monkeypatch):
+    monkeypatch.setattr(pa, "_on_windows", lambda: True)
+    _both_chips(tmp_path, "1.2.553")
+    x64 = "UEFN-Ducky-1.2.553/_internal/av/avcodec-61.dll"
+    arm = "arm64/UEFN-Ducky-1.2.553/UEFN-Ducky.exe"
+    count = lambda platform: pa.unsigned_build_files("1.2.553", platform=platform, dist=tmp_path, find=_find)  # noqa: E731
+    assert count("all") == [x64, arm]
+    assert count("windows-x64") == [x64]
+    assert count("windows-arm64") == [arm]
+
+
+@pytest.mark.parametrize("platform", ["linux-x64", "linux-arm64", "macos-x64", "macos-arm64"])
+def test_linux_and_macos_releases_have_nothing_to_count(pa, tmp_path, monkeypatch, platform):
+    monkeypatch.setattr(pa, "_on_windows", lambda: True)
+    _both_chips(tmp_path, "1.2.553")
+
+    def find(places):
+        raise AssertionError("nothing is probed for a release without Windows files")
+
+    assert pa.unsigned_build_files("1.2.553", platform=platform, dist=tmp_path, find=find) is None
+
+
+def test_a_pc_that_is_not_windows_counts_nothing(pa, tmp_path, monkeypatch):
+    monkeypatch.setattr(pa, "_on_windows", lambda: False)
+    _both_chips(tmp_path, "1.2.553")
+    assert pa.unsigned_build_files("1.2.553", dist=tmp_path, find=_find) is None
+
+
+def test_every_platform_has_a_count_answer(pa):
+    # A new platform in REQUIRED_ASSETS must say whether it carries Windows files.
+    windows = {p for p in pa.RELEASE_PLATFORMS if p == "all" or p.startswith("windows-")}
+    assert set(pa._WINDOWS_CHIPS) == windows
+
+
+@pytest.mark.parametrize(
+    ("platform", "tag"),
+    [
+        ("windows-x64", "v1.2.553-windows-x64"),
+        ("windows-arm64", "v1.2.553-windows-arm64"),
+        ("linux-x64", "v1.2.553-linux-x64"),
+        ("linux-arm64", "v1.2.553-linux-arm64"),
+        ("macos-x64", "v1.2.553-macos-x64"),
+        ("macos-arm64", "v1.2.553-macos-arm64"),
+        ("all", "v1.2.553-windows"),
+    ],
+)
+def test_each_release_tags_its_commit_with_its_own_name(pa, monkeypatch, platform, tag):
+    import sys
+    import types
+
+    calls: list[tuple] = []
+    fake = types.SimpleNamespace(commit_and_push_before_publish=lambda *a: calls.append(a))
+    monkeypatch.setitem(sys.modules, "commit_before_store", fake)
+    monkeypatch.setattr(pa, "read_version", lambda: "1.2.552")
+    monkeypatch.setattr(pa, "write_version", lambda version: None)
+    monkeypatch.setattr(pa, "notes_from_git", lambda: "Notes.")
+    assert pa.commit_release_version("1.2.553", platform) is True
+    assert calls == [(pa.ROOT, "Notes.", tag)]
+
+
+def test_the_six_releases_never_share_a_tag(pa):
+    six = [p for p in pa.RELEASE_PLATFORMS if p != "all"]
+    assert len(six) == 6
+    assert len({pa.release_tag_name("1.2.553", p) for p in six}) == 6
 
 
 def test_a_record_from_before_the_count_only_warns(pa, capsys):
