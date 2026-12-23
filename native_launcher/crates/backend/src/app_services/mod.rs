@@ -5,6 +5,7 @@
 pub mod agent_crash_log;
 pub mod ducky_sync;
 pub mod feedback;
+pub mod low_memory;
 pub mod ship_newest;
 pub mod skill_deploy;
 pub mod starter;
@@ -55,7 +56,8 @@ pub fn methods() -> HashMap<&'static str, Method> {
 }
 
 /// The services every app start runs (`session_services.start_session_services` and the
-/// ship it is preceded by): the ship of the newest bits, and the Ducky sync loop.
+/// ship it is preceded by): the ship of the newest bits, the Ducky sync loop, and the PC
+/// memory warnings (their own timer).
 /// ponytail: the other session services (ready mark, update swap, usage stats, UEFN watch,
 /// uninstaller link, crash dumps, heartbeat) are the launcher shell's and their owners'.
 pub fn start(api: Arc<Api>) {
@@ -65,6 +67,7 @@ pub fn start(api: Arc<Api>) {
             tracing::info!("ship_newest: {line}");
         }
     });
+    low_memory::start(api.clone());
     ducky_sync::start(api);
 }
 
