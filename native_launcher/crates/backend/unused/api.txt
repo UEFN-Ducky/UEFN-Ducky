@@ -60,46 +60,25 @@ api/usage_events.rs::GPU_TOPS | lost: as gpu_full
 api/usage_events.rs::gpu_full | lost: the site never gets pc.gpu_full, and nothing watches graphics memory any more (no "graphics memory almost full" notice; api/health/findings.rs names none); the old app sent it from frontend/low_memory.py:368 in its watcher
 api/usage_events.rs::gpu_props | lost: as gpu_full
 api/usage_events.rs::probe | test: the parity tests' way in
-app_services/agent_crash_log.rs::read_crashes | ?
-app_services/mod.rs::probe | ?
-app_services/mod.rs::routes | ?
-app_services/uefn_beta.rs::py_path | ?
-app_services/uefn_beta.rs::read | ?
-app_services/uefn_beta.rs::uefnproject | ?
-app_services/uefn_events.rs::BRANCH | ?
-app_services/uefn_events.rs::DESCRIBE_TOOLS | ?
-app_services/uefn_events.rs::Event | ?
-app_services/uefn_events.rs::Fields | ?
-app_services/uefn_events.rs::RELEASE | ?
-app_services/uefn_events.rs::RELEASE_TTL | ?
-app_services/uefn_events.rs::STATUS_DAY | ?
-app_services/uefn_events.rs::answer | ?
-app_services/uefn_events.rs::deadline | ?
-app_services/uefn_events.rs::epic_status | ?
-app_services/uefn_events.rs::lease | ?
-app_services/uefn_events.rs::memory | ?
-app_services/uefn_events.rs::popup | ?
-app_services/uefn_events.rs::popup_kind | ?
-app_services/uefn_events.rs::props | ?
-app_services/uefn_events.rs::release_of | ?
-app_services/uefn_events.rs::send | ?
-app_services/uefn_events.rs::shown | ?
-app_services/uefn_events.rs::uefn_release | ?
-app_services/uefn_events.rs::verse_build | ?
-ducky_link/mod.rs::key_arg | ?
-ducky_link/mod.rs::probe | ?
-ducky_link/mod.rs::routes | ?
-live/mod.rs::DATA_V | ?
-live/mod.rs::HOST_PREFIX | ?
-live/mod.rs::NEEDS_ACCOUNT | ?
-live/mod.rs::NO_PROVIDER_ERROR | ?
-live/mod.rs::START | ?
-live/mod.rs::fallback | ?
-live/mod.rs::live_off | ?
-live/mod.rs::no_engine | ?
-live/mod.rs::probe | ?
-live/mod.rs::routes | ?
-live/rtc.rs::probe | ?
-notify/mod.rs::probe | ?
-notify/mod.rs::reset | ?
-notify/mod.rs::routes | ?
+app_services/agent_crash_log.rs::read_crashes | test: only tests read the log back (agent/turn/chat.rs a_crash_is_logged_with_its_timing); the old app showed it nowhere either (only backend/store/test_phase4.py read it); crashes are still recorded (agent/turn/chat.rs:484)
+app_services/mod.rs::probe | test: the parity tests' way in
+app_services/mod.rs::routes | test: the parity tests' routes
+app_services/uefn_events.rs::memory | lost: the site never gets uefn.memory (how much UEFN grew since its island loaded and what freeing memory got back, per UEFN release); the old app sent it from backend/bridge/editor_gateway.py:377
+app_services/uefn_events.rs::shown | test: only the parity probe (app_services/mod.rs "event") shows events
+ducky_link/mod.rs::key_arg | test: only probe reads it
+ducky_link/mod.rs::probe | test: the parity tests' way in
+ducky_link/mod.rs::routes | test: the parity tests' routes
+live/mod.rs::DATA_V | host: live team sync runs in the plugin host (plugin_host/panel_methods.py:405-490 -> backend/uefn_plugins/live.py), which keeps its own constants
+live/mod.rs::HOST_PREFIX | host: as DATA_V
+live/mod.rs::NEEDS_ACCOUNT | host: as fallback
+live/mod.rs::NO_PROVIDER_ERROR | host: as fallback
+live/mod.rs::START | host: as DATA_V (live.START, plugin_host/panel_methods.py:425)
+live/mod.rs::fallback | host: the live methods' no-engine answers come from backend/uefn_plugins/live.py in the plugin host (plugins/panel_methods.rs forwards them there)
+live/mod.rs::live_off | host: as fallback
+live/mod.rs::no_engine | host: as fallback
+live/mod.rs::probe | test: the parity tests' way in
+live/mod.rs::routes | test: the parity tests' routes
+live/rtc.rs::probe | test: the parity tests' way in (Remote View's rtc_reply and rtc_event are registered: api/mod.rs:101 -> live::methods -> rtc::methods)
+notify/mod.rs::probe | test: the parity tests' way in
+notify/mod.rs::reset | test: clears the alert queue between tests
+notify/mod.rs::routes | test: the parity tests' routes
