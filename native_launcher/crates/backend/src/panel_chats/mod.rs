@@ -94,6 +94,9 @@ pub fn methods() -> HashMap<&'static str, Method> {
         ("run_held_messages", Method { run: |api, args| Box::pin(send::run_held_messages(api, args)), reach: Reach::Anyone }),
         ("held_for_model", Method { run: |api, args| Box::pin(send::held_for_model(api, args)), reach: Reach::Anyone }),
         ("rewind_to_message", Method { run: |api, args| Box::pin(send::rewind_to_message(api, args)), reach: Reach::Anyone }),
+        // The team card's "Run at once" and the line its seats wait in.
+        ("set_run_at_once", Method { run: |api, args| Box::pin(seat_queue::run_at_once(api, args)), reach: Reach::Anyone }),
+        ("seat_queue_status", Method { run: |api, args| Box::pin(seat_queue::status_method(api, args)), reach: Reach::Anyone }),
     ])
 }
 
@@ -177,6 +180,7 @@ mod tests {
     #[test]
     fn it_answers_the_approval_methods() {
         assert!(methods().contains_key("get_agent_permissions"));
+        assert!(methods().contains_key("set_run_at_once") && methods().contains_key("seat_queue_status"));
         assert!(!methods().contains_key("update_agent_plugin"));
     }
 }

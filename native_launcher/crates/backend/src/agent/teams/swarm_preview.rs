@@ -809,7 +809,8 @@ fn split_edits(tree: &mut Value, edits: &[Map<String, Value>]) -> Result<(), Str
 
 /// `ducky_swarm.apply_card_edits`: the card's edits `build_preview` doesn't apply on the tree:
 /// `{seat, paths}` sets the lane, permission keys set `permissions` on a seat or group,
-/// `{run_at_once}` the swarm's concurrency cap, `{seat, move_step, to_seat}` moves a step,
+/// `{run_at_once}` the swarm's concurrency cap (the seat queue takes it at once), `{seat,
+/// move_step, to_seat}` moves a step,
 /// `{group, start_after}` makes the group wait. Unknown keys land in `warnings`.
 fn apply_card_edits(preview: &mut Value, edits: &[Map<String, Value>]) -> Result<(), String> {
     let nodes = Nodes::of(preview, "/tree");
@@ -821,7 +822,11 @@ fn apply_card_edits(preview: &mut Value, edits: &[Map<String, Value>]) -> Result
         }
         if let Some(raw) = e.get("run_at_once") {
             match raw.as_i64().or_else(|| raw.as_str().and_then(|t| t.trim().parse().ok())) {
-                Some(n) => preview["run_at_once"] = json!(n.max(1)),
+                Some(n) => {
+                    preview["run_at_once"] = json!(n.max(1));
+                    // The card's "Run at once": the seats wait under this cap from now on.
+                    crate::panel_chats::seat_queue::set_cap(Some(n.max(1)));
+                }
                 None => warnings.push(format!("run_at_once needs a number, got {}", repr(raw))),
             }
         }
@@ -901,8 +906,8 @@ pub(crate) struct Answers<'a> {
 
 /// `ducky_swarm.build_preview`: the preview for `jobs` (`normalize_jobs`' output) with every
 /// edit applied; Err names an edit that points at no seat, group or step.
-// ponytail: no PC seat cap (Python's `seat_queue.limit()` has no Rust twin): the peak is the
-// widest wave.
+// ponytail: the estimate's peak is the widest wave, not `seat_queue::Line::limit` (the cap
+// applies when the seats run).
 pub(crate) fn build_preview(goal: &str, jobs: &[Value], ask: &Answers, edits: &[Value], lead_model: &str) -> Result<Value, String> {
     let edits: Vec<Map<String, Value>> = edits.iter().filter_map(|e| e.as_object().cloned()).collect();
     let agents = parse_agents(ask.agents);

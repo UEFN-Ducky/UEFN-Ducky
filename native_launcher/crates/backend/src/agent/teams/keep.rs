@@ -5,11 +5,13 @@
 //!
 //! Each `Team` method, against Python:
 //! - `member_chat`: ported (archived chat or group lead = nobody; a group's lead works it).
-//! - `waiting`: ported as "runs a turn now" (`RUNS`); the seat queue is the runner's.
+//! - `waiting`: ported as "runs a turn now" (`RUNS`) or waits in the seat queue.
+//! - the start a `wake` logs goes through the seat queue (`panel_chats::seat_queue`): first
+//!   turns in waves, under the card's "Run at once" cap.
 //! - `work_blocked`: ported as the person's Stop (`RUNS.stopped_by_person`); account
 //!   cooldowns are the runner's own retry.
 //! - `last_reply`: ported (`chat_rows.last_reply`, read before the dispatch).
-//! - `wake`: ported, false when it runs; an idle chat starts its turn (`start_chat`).
+//! - `wake`: ported, false when it runs; an idle chat starts its turn (`start_seat`).
 //! - `inherit_lead`: ported (`note_started_by`).
 //! - `resume`: ported (`RUNS.resume_by_person`).
 //! - `name`: ported (`ducky_name`, else title, else the id).
@@ -193,7 +195,9 @@ impl Team for World {
 
 /// The world as it is now: every chat, the chats running a turn, the members' last replies.
 async fn world(api: &Api, chats: Vec<Value>, plans: &[Value]) -> World {
-    let mut world = World { chats: chats.into_iter().map(|c| (s(&c["id"]), c)).collect(), running: RUNS.running().into_iter().collect(), ..World::default() };
+    // A seat waiting in the seat queue is busy, not idle: no second wake, no lost try.
+    let running = RUNS.running().into_iter().chain(crate::panel_chats::seat_queue::waiting_seats()).collect();
+    let mut world = World { chats: chats.into_iter().map(|c| (s(&c["id"]), c)).collect(), running, ..World::default() };
     world.stopped = world.chats.keys().filter(|c| RUNS.stopped_by_person(c)).cloned().collect();
     let (Ok(who), Ok(rows)) = (api.repos.who().await, api.repos.chats().await) else { return world };
     // the leads' too: a lead that ended on BLOCKED: is not woken again (`lead_wake`)
@@ -212,7 +216,7 @@ async fn carry_out(api: &Api, log: &[Value]) {
         let at = |i: usize| pystr(&row[i]);
         match row[0].as_str().unwrap_or_default() {
             "wake" => {
-                crate::agent::turn::agents::start_chat(&at(1), &at(2), "");
+                crate::panel_chats::seat_queue::start_seat(&at(1), &at(2));
             }
             "inherit" => {
                 let (rows, member, lead) = (Kv::open().await, at(1), at(2));

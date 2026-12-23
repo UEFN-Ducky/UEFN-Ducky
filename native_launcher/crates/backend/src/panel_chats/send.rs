@@ -325,8 +325,9 @@ fn fake_provider() -> Option<String> {
     FAKE_PROVIDER.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// One turn on the chat's runner, or on the probe's provider.
-async fn one_turn(api: &Arc<Api>, conv_id: &str, mode: &str, text: &str, extras: TurnExtras, cancel: Cancel) {
+/// One turn on the chat's runner, or on the probe's provider. Answers its error ("" when
+/// none): the seat queue retries a team seat whose start failed.
+async fn one_turn(api: &Arc<Api>, conv_id: &str, mode: &str, text: &str, extras: TurnExtras, cancel: Cancel) -> String {
     let run_id = RUNS.run_id(conv_id).unwrap_or_default();
     // Every turn starts here: kept for its `chat.turn` (the run's end sends it).
     if let Ok(Some((_, doc))) = load(api, conv_id, false).await {
@@ -343,11 +344,12 @@ async fn one_turn(api: &Arc<Api>, conv_id: &str, mode: &str, text: &str, extras:
     }
     if fake_provider().is_none() {
         match chat::coding_agent_turn(api, conv_id, &run_id, mode, text, &extras, cancel.clone()).await {
-            Ok(true) => return,
+            Ok(true) => return String::new(),
             Ok(false) => {}
             Err(e) => {
                 crate::api::usage_events::run_end(api, &run_id, "error", &e, "").await;
-                return error(api, conv_id, &e);
+                error(api, conv_id, &e);
+                return e;
             }
         }
     }
@@ -365,7 +367,9 @@ async fn one_turn(api: &Arc<Api>, conv_id: &str, mode: &str, text: &str, extras:
     };
     if let Err(e) = ran {
         error(api, conv_id, &e);
+        return e;
     }
+    String::new()
 }
 
 /// The chat's run: its turn, then whatever came in meanwhile, until a Stop or nothing waits.
@@ -379,12 +383,12 @@ async fn turns(api: Arc<Api>, conv_id: String, mut mode: String, first: Option<(
     if queue.is_empty() {
         return; // another run took what waited
     }
-    let mut carried_on = false;
+    let (mut carried_on, mut failed) = (false, String::new());
     while !queue.is_empty() && !cancel.is_set() {
         let (text, turn_mode, extras) = queue.remove(0);
         mode = turn_mode;
         let started = now();
-        one_turn(&api, &conv_id, &mode, &text, extras, cancel.clone()).await;
+        failed = one_turn(&api, &conv_id, &mode, &text, extras, cancel.clone()).await;
         if queue.is_empty() && !cancel.is_set() {
             let asked = !carried_on && asked_smaller_session(&api, &conv_id, started).await;
             queue = after_turn(&conv_id, &mode, asked, &mut carried_on);
@@ -399,6 +403,13 @@ async fn turns(api: Arc<Api>, conv_id: String, mut mode: String, first: Option<(
         // while a stopped chat read idle at once (Dec 10 2026).
         if RUNS.take_woken(&conv_id) {
             run_waiting(Arc::clone(&api), conv_id.clone(), mode);
+        } else {
+            // A team seat's run ended: its place in the seat queue goes to the next seat.
+            let ended = if reason == "done" && !failed.is_empty() { "error" } else { reason };
+            if let Some(notice) = super::seat_queue::seat_turn_ended(&conv_id, ended, &failed) {
+                let alert = crate::notify::Alert { title: "A team seat could not start".into(), status: "start failed".into(), level: "ask".into(), kind: "chat".into(), target_id: conv_id.clone(), detail: notice };
+                crate::notify::alert(&api, alert);
+            }
         }
         crate::agent::teams::deliver::on_agent_stopped(&api, &conv_id, reason).await;
     });
@@ -426,6 +437,8 @@ async fn run_message(api: &Arc<Api>, conv_id: &str, text: &str, mode: &str, mode
     };
     RUNS.resume_by_person(conv_id);
     crate::agent::teams::deliver::person_wrote(conv_id);
+    // A chat the person writes to never waits in the seat queue: this send starts it.
+    super::seat_queue::drop_waiting(conv_id);
     if RUNS.is_running(conv_id) {
         // A turn waiting on a question takes no queued message until it is answered: a send
         // while one is open answers it (the window may have lost its card).
@@ -528,6 +541,7 @@ async fn stop(api: &Api, conv_id: &str) {
     let settled = crate::panel_rest::ui_rpc::drop_for_conv(api, conv_id).await.unwrap_or_default();
     api.publish(settled.into_iter().map(|rid| json!({"type": "ui_rpc_settled", "request_id": rid})).collect());
     QUEUED.lock().unwrap_or_else(|e| e.into_inner()).remove(conv_id);
+    super::seat_queue::drop_waiting(conv_id); // a Stop takes a waiting seat out of line too
     RUNS.cancel(conv_id, true);
 }
 
