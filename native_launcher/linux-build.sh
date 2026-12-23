@@ -11,7 +11,9 @@ if [ "$target" != "$host" ]; then
   export PKG_CONFIG_ALLOW_CROSS=1
   export PKG_CONFIG_PATH="/usr/lib/${target%%-unknown-*}-linux-gnu/pkgconfig"
 else
-  cargo test --workspace --target "$target"
+  # Line numbers only: full debug info makes the backend's test programs, built side by side,
+  # too heavy for GitHub's 16 GB arm64 runner (shut down in the middle of this step).
+  CARGO_PROFILE_DEV_DEBUG=line-tables-only cargo test --workspace --target "$target"
 fi
 cargo build --release --target "$target" -p ducky-launcher
 echo "built ${CARGO_TARGET_DIR:-target}/$target/release/Ducky-Launcher"
