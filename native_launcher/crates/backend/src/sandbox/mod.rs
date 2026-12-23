@@ -2309,16 +2309,15 @@ async fn connect_reads() {
     }
 }
 
-/// The saved containers budget for heavy jobs and new boxes, then the agent tools' job runner
-/// (S6.18): the app's one `Operations`, which connects `agent_actions`. A settings read that
-/// fails leaves both budgets automatic and still connects the runner. Opening the runner reads
-/// and rewrites the job journal (on a blocking thread); the engine only starts its idle watch
-/// (its inventory never wakes the VM). Safe to call again: the runner and its slots are set
-/// once, the box budget is replaced.
+/// The saved budgets (heavy jobs, new boxes, cluster starts) and the VM's idle time, then the
+/// agent tools' job runner (S6.18): the app's one `Operations`, which connects `agent_actions`.
+/// A settings read that fails leaves the budgets automatic, the idle time at 10 minutes, and
+/// still connects the runner. Opening the runner reads and rewrites the job journal (on a
+/// blocking thread); the engine only starts its idle watch (its inventory never wakes the VM).
+/// Safe to call again: the runner and its slots are set once, the rest is replaced.
 pub async fn apply_saved_budgets(api: &Arc<Api>) {
     if let Ok(saved) = settings::load(api).await {
-        project_services::set_containers_budget(saved.containers);
-        vm::apply_containers_budget(saved.containers);
+        settings::take_effect(&saved);
     }
     let _ = blocking(|| {
         project_services::operations();
@@ -3371,10 +3370,11 @@ mod tests {
     #[test]
     fn the_budgets_are_set_before_the_runner() {
         let body = body_of("pub async fn apply_saved_budgets(api: &Arc<Api>) {");
-        let jobs = body.find("project_services::set_containers_budget(saved.containers)").expect("heavy-job slots get the saved row");
-        let boxes = body.find("vm::apply_containers_budget(saved.containers)").expect("new boxes get the saved row");
+        // `take_effect` sets the heavy-job slots, the box and cluster rows and the idle time
+        // (its own test in settings.rs names each).
+        let saved = body.find("settings::take_effect(&saved)").expect("start-up puts the saved settings to work");
         let runner = body.find("project_services::operations();").expect("the runner is opened");
-        assert!(jobs < runner && boxes < runner, "the runner opens with the saved budgets");
+        assert!(saved < runner, "the runner opens with the saved budgets");
         assert!(!body.contains("settings::load(api).await?"), "a failed settings read still connects the runner");
     }
 

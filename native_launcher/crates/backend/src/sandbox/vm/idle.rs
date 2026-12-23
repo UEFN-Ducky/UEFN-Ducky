@@ -173,13 +173,15 @@ pub fn setting() -> Duration {
     SETTING.lock().ok().and_then(|s| *s).unwrap_or(IDLE_AFTER)
 }
 
-/// Use Settings' idle time (`sandbox::settings::load(api).await?.idle_stop`, S8.23): at
-/// start-up and after each save.
+/// Use Settings' idle time (`sandbox::settings::take_effect`): at start-up and after each
+/// save. An engine made later reads it through [`setting`]; a running one changes now.
 pub fn apply_setting(after: Duration) {
-    if let Ok(mut s) = SETTING.lock() {
-        *s = Some(after);
-    }
-    if let Some(engine) = engine::started() {
+    apply_to(&SETTING, engine::started().map(|e| &**e), after);
+}
+
+fn apply_to(slot: &Mutex<Option<Duration>>, engine: Option<&VmEngine>, after: Duration) {
+    *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(after);
+    if let Some(engine) = engine {
         engine.set_idle_time(after);
     }
 }
@@ -335,6 +337,22 @@ mod tests {
         *fake.state.lock().unwrap() = (true, true);
         *fake.ps.lock().unwrap() = r#"[{"Names":["db"],"State":"running"}]"#.into();
         assert_eq!(snapshot_of(&e)["containers"], 1);
+    }
+
+    #[test]
+    fn saving_30_minutes_changes_the_running_engines_idle_time() {
+        let slot = Mutex::new(None);
+        let (e, fake) = engine::tests::engine(Duration::ZERO, Duration::from_secs(10));
+        apply_to(&slot, Some(&e), Duration::from_secs(30 * 60));
+        assert_eq!(*slot.lock().unwrap(), Some(Duration::from_secs(30 * 60)), "an engine made later reads it");
+        assert_eq!(e.ensure_ready(), Ok(()));
+        let t0 = Instant::now();
+        assert!(!e.stop_if_idle(t0 + Duration::from_secs(11 * 60)), "ten minutes is no longer the idle time");
+        assert!(e.stop_if_idle(t0 + Duration::from_secs(31 * 60)));
+        assert_eq!(fake.stops.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // No engine yet: only the slot changes.
+        apply_to(&slot, None, Duration::from_secs(60));
+        assert_eq!(*slot.lock().unwrap(), Some(Duration::from_secs(60)));
     }
 
     #[test]

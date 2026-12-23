@@ -58,6 +58,15 @@ pub async fn load(api: &Api) -> Result<SandboxSettings, String> {
     Ok(SandboxSettings::from_fields(|key| loaded.get(key).clone()))
 }
 
+/// The saved values count from now: at start-up and after each save. The heavy-job slots
+/// keep the row they opened with (`project_services::set_containers_budget`).
+pub fn take_effect(saved: &SandboxSettings) {
+    super::project_services::set_containers_budget(saved.containers);
+    super::project_services::set_clusters_budget(saved.clusters);
+    super::vm::apply_containers_budget(saved.containers);
+    super::vm::idle::apply_setting(saved.idle_stop);
+}
+
 /// The checked values of a `sandbox_set_budget` patch, or the refusal.
 pub fn checked(patch: &Value) -> Result<Map<String, Value>, String> {
     let patch = patch.as_object().filter(|p| !p.is_empty()).ok_or("patch must be a non-empty object")?;
@@ -81,6 +90,10 @@ pub async fn set_budget(api: &Api, patch: &Value) -> Result<Value, String> {
     let loaded = crate::api::settings::load(api).await?;
     let before: Map<String, Value> = after.keys().map(|k| (k.clone(), loaded.get(k).clone())).collect();
     save(api, &after).await?;
+    // Read back rather than trusting the patch: the other fields keep their saved values.
+    if let Ok(saved) = load(api).await {
+        take_effect(&saved);
+    }
     Ok(json!({"before": before, "after": after}))
 }
 
@@ -105,6 +118,23 @@ mod tests {
         assert_eq!(s.containers, Budget { memory_gb: 6.0, cores: 0 });
         assert_eq!(s.clusters, Budget { memory_gb: 0.0, cores: 3 });
         assert_eq!(s.apps.memory_gb, 64.0);
+    }
+
+    #[test]
+    fn a_save_puts_the_idle_time_and_both_budgets_to_work() {
+        let source = include_str!("settings.rs");
+        let body = &source[source.find("pub fn take_effect(").unwrap()..source.find("/// The checked values").unwrap()];
+        for call in [
+            "project_services::set_containers_budget(saved.containers)",
+            "project_services::set_clusters_budget(saved.clusters)",
+            "vm::apply_containers_budget(saved.containers)",
+            "vm::idle::apply_setting(saved.idle_stop)",
+        ] {
+            assert!(body.contains(call), "take_effect must call {call}");
+        }
+        let set = &source[source.find("pub async fn set_budget(").unwrap()..source.find("#[cfg(test)]").unwrap()];
+        let saved = set.find("save(api, &after).await?").unwrap();
+        assert!(set.find("take_effect(&saved)").is_some_and(|at| at > saved), "set_budget applies after its save");
     }
 
     #[test]

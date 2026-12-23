@@ -225,35 +225,13 @@ pub fn resume(index: &Path, pending: &Path, store: &dyn Store, generation: &dyn 
 
 // ---------------------------------------------------------------- automatic pruning
 
-/// What a sandbox holds that automatic pruning must not touch.
+/// What a sandbox holds that automatic pruning must not touch (`Lifecycle::prune` checks it).
 #[derive(Clone, Debug, Default)]
 pub struct Holds {
     /// The project was saved (S7.15 named volumes or a kept project).
     pub saved: bool,
     pub mounts: bool,
     pub live_jobs: bool,
-}
-
-/// Automatic pruning runs only with nothing held and every record certain. Explicit
-/// clear does not use this. Err names why it is skipped.
-pub fn auto_prunable(index: &Index, caller: &Owner, holds: &Holds) -> Result<(), String> {
-    if holds.saved {
-        return Err("the project has saved data".into());
-    }
-    if holds.mounts {
-        return Err("a mount is in use".into());
-    }
-    if holds.live_jobs {
-        return Err("a job is running".into());
-    }
-    let mine: Vec<_> = index.records.iter().filter(|r| r.owner.chat == caller.chat && r.owner.instance == caller.instance).collect();
-    if mine.iter().any(|r| !disposable(r.kind)) {
-        return Err("the chat keeps volumes, claims or a cluster".into());
-    }
-    if mine.iter().any(|r| r.state == State::Intent || r.owner != *caller) {
-        return Err("an engine record is unconfirmed or from another generation".into());
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -461,24 +439,5 @@ mod tests {
         assert_eq!(pending_for(&t.pending, "chat-a").len(), 1);
         *awake.fail.borrow_mut() = false;
         assert_eq!(resume(&t.index, &t.pending, &awake, &|_, _| Some(1)).unwrap().len(), 1);
-    }
-
-    #[test]
-    fn automatic_pruning_skips_held_or_uncertain_projects() {
-        let t = tmp("auto");
-        let fake = Fake::new(EngineState::Ready);
-        let a = owner(&t, "chat-a", 1);
-        made(&t, &fake, &a, Kind::Box, "box", "box-a", &[]);
-        let ix = Index::load(&t.index).unwrap();
-        assert!(auto_prunable(&ix, &a, &Holds::default()).is_ok());
-        for h in [Holds { saved: true, ..Default::default() }, Holds { mounts: true, ..Default::default() }, Holds { live_jobs: true, ..Default::default() }] {
-            assert!(auto_prunable(&ix, &a, &h).is_err());
-        }
-        update(&t.index, |ix| ix.reserve(&a, Kind::Image, "web", &[], &BTreeMap::new())).unwrap();
-        assert!(auto_prunable(&Index::load(&t.index).unwrap(), &a, &Holds::default()).unwrap_err().contains("unconfirmed"));
-        let v = tmp("auto-vol");
-        let b = owner(&v, "chat-b", 1);
-        made(&v, &fake, &b, Kind::Volume, "db", "vol-b", &[]);
-        assert!(auto_prunable(&Index::load(&v.index).unwrap(), &b, &Holds::default()).is_err());
     }
 }

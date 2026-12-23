@@ -8,13 +8,13 @@
 //!
 //! Flow: [`preflight`] (writers, space needed, destination) → [`export_volume`] →
 //! [`verify`] → [`restore_copy`] → [`cut_over`] (keeps the prior mapping for [`undo`]).
-//! [`guard_engine_removal`] blocks an engine removal or rebuild while data is unresolved.
+//! An engine removal waits for a verified, protected backup of each volume (`cli::vm_removal`).
 //! Archive contents never leave this module: [`Backup::summary`] carries counts only, for
 //! telemetry, chats and MCP.
 
 #![allow(clippy::disallowed_methods)] // sync code only (no async fn here): async callers wrap it in spawn_blocking
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -500,17 +500,6 @@ pub fn undo(mappings: &mut BTreeMap<String, String>, cut: &Cutover, apply: impl 
     Ok(())
 }
 
-/// An engine removal or rebuild waits until the owner resolved (backed up, moved or chose
-/// to drop) every volume that still holds data.
-pub fn guard_engine_removal(volumes: &[String], resolved: &BTreeSet<String>) -> Result<(), String> {
-    let left: Vec<&str> = volumes.iter().filter(|v| !resolved.contains(*v)).map(String::as_str).collect();
-    if left.is_empty() {
-        Ok(())
-    } else {
-        Err(format!("the engine still holds data the owner has not resolved: {}; back it up or delete it first", left.join(", ")))
-    }
-}
-
 // ---------------------------------------------------------------------------------------
 // Podman
 
@@ -861,6 +850,7 @@ fn scan(input: &mut dyn Read, limits: &Limits) -> Result<Vec<Entry>, String> {
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+    use std::collections::BTreeSet;
 
     #[test]
     fn two_restores_of_one_backup_read_back_through_their_own_files() {
@@ -1369,13 +1359,6 @@ mod tests {
         assert_eq!(map["api"], COPY);
         undo(&mut map, &cut, |_| Ok(())).unwrap();
         assert_eq!(map["api"], SRC);
-    }
-
-    #[test]
-    fn engine_removal_waits_for_the_owner() {
-        let vols = vec![SRC.to_string(), COPY.to_string()];
-        assert!(guard_engine_removal(&vols, &BTreeSet::from([SRC.to_string()])).unwrap_err().contains(COPY));
-        guard_engine_removal(&vols, &vols.iter().cloned().collect()).unwrap();
     }
 
     #[test]

@@ -17,7 +17,7 @@
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
 use regex::Regex;
@@ -316,11 +316,16 @@ pub fn job_json(job: &Job, grant: Option<&str>) -> Value {
 
 // ---------------------------------------------------------------- production checks
 
-static CLUSTERS: OnceLock<Row> = OnceLock::new();
+static CLUSTERS: Mutex<Row> = Mutex::new(Row { memory_gb: 0.0, cores: 0 });
 
-/// App start, once settings are loaded: the clusters row [`checks`] holds a cluster start to.
+/// At start-up and after each save: the clusters row [`checks`] holds a cluster start to.
+/// Replaced each time, so a lowered budget counts from the save, not the next start.
 pub fn set_clusters_budget(row: Row) {
-    let _ = CLUSTERS.set(row);
+    *CLUSTERS.lock().unwrap_or_else(|p| p.into_inner()) = row;
+}
+
+fn clusters_budget() -> Row {
+    *CLUSTERS.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 type FeedSource = Box<dyn Fn() -> Option<Arc<dyn Feed>> + Send + Sync>;
@@ -355,7 +360,7 @@ impl Checks for ProdChecks {
         if let Some(why) = cluster::refusal(&facts) {
             return Err(why);
         }
-        let need = budget::cluster_budget(CLUSTERS.get().copied().unwrap_or(Row { memory_gb: 0.0, cores: 0 })).budget.memory_mb;
+        let need = budget::cluster_budget(clusters_budget()).budget.memory_mb;
         let pc_mb = facts.memory_bytes / (1024 * 1024);
         if pc_mb != 0 && need >= pc_mb {
             return Err(format!("the clusters budget ({need} MB) doesn't fit in this PC's {pc_mb} MB; lower it in Settings → Sandbox"));
@@ -1346,6 +1351,14 @@ mod tests {
     fn a_small_pc_refuses_a_cluster_with_the_fix() {
         let small = ProdChecks { feed: Box::new(|| None), grants: None, facts: Box::new(|| cluster::Facts { memory_bytes: 4 << 30, ..big_pc() }) };
         assert_eq!(small.cluster(), Err(cluster::SMALL_PC.to_string()));
+    }
+
+    #[test]
+    fn a_saved_clusters_budget_replaces_the_one_before() {
+        set_clusters_budget(Row { memory_gb: 6.0, cores: 2 });
+        assert_eq!(clusters_budget(), Row { memory_gb: 6.0, cores: 2 });
+        set_clusters_budget(Row { memory_gb: 0.0, cores: 0 });
+        assert_eq!(clusters_budget(), Row { memory_gb: 0.0, cores: 0 }, "a second save counts, not only the first");
     }
 
     // --- service jobs → podman ----------------------------------------------------------

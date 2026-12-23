@@ -6,7 +6,7 @@
 //!
 //! Who sits on which network lives in one backend [`Ledger`] file (all chats); the names a
 //! chat joined live in its sandbox manifest (kind `network`), so a stack started later joins
-//! them too ([`remembered`], [`join_remembered`]).
+//! them too ([`remembered`]: `stacks` adds each to the stack's model as an external network).
 
 #![allow(clippy::disallowed_methods)] // sync code only (no async fn here): async callers wrap it in spawn_blocking
 
@@ -223,15 +223,6 @@ pub fn verified(ledger: &Ledger, me: &Chat) -> Vec<String> {
     remembered(me.sandbox).into_iter().filter(|n| seats.get(n).is_some_and(|c| c.contains_key(&me.owner.chat))).collect()
 }
 
-/// A stack (or pod, or box) started after a join: connect it to every remembered network.
-pub fn join_remembered<E: Commands + ?Sized>(engine: &E, ledger: &Ledger, me: &Chat, members: &[Member]) -> Result<Vec<String>, String> {
-    let names = remembered(me.sandbox);
-    for name in &names {
-        join(engine, ledger, me, name, members)?;
-    }
-    Ok(names)
-}
-
 /// `status.networks`: each joined name with the titles of the other chats on it.
 pub fn status(ledger: &Ledger, chat: &str) -> Value {
     let rows: Vec<Value> = ledger
@@ -383,16 +374,15 @@ mod tests {
     }
 
     #[test]
-    fn a_later_stack_joins_the_remembered_networks() {
+    fn a_left_network_is_no_longer_remembered_for_a_later_stack() {
         let (s, vm) = (setup(), Vm::default());
         join(&vm, &s.ledger, &s.chat(0), "team-dev", &[]).unwrap();
         join(&vm, &s.ledger, &s.chat(0), "other", &[]).unwrap();
         leave(&vm, &s.ledger, &s.chat(0), "other").unwrap();
         assert_eq!(remembered(s.chat(0).sandbox), ["team-dev"]);
-        let joined = join_remembered(&vm, &s.ledger, &s.chat(0), &[m("a-api", "api")]).unwrap();
-        assert_eq!(joined, ["team-dev"]);
-        assert_eq!(vm.jobs("connect"), [["network", "connect", "--alias", "api", "ducky-net-team-dev", "a-api"]]);
-        assert_eq!(status(&s.ledger, "a")[0]["services"], json!(["api"]));
+        // A later stack gets these from its model (stacks.rs `attach_networks`), not a second join.
+        let stacks = include_str!("stacks.rs");
+        assert!(stacks.contains("networks::remembered(ctx.sandbox)") && stacks.contains("attach_networks(&mut checked, &joined)"));
     }
 
     #[test]
