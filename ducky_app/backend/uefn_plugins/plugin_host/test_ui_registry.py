@@ -45,6 +45,24 @@ def test_ui_contributions_carry_enabled_project_and_reference_sources(monkeypatc
             state._CONTRIBUTIONS.update(saved)
 
 
+def test_ui_contributions_carry_media_backends_once_per_node_and_id() -> None:
+    rows = [
+        {"id": "tri", "node": "mesh.generate", "tool": "tripo_text", "plugin_id": "tripo"},
+        {"id": "tri", "node": "mesh.generate", "tool": "tripo_again", "plugin_id": "tripo"},
+        {"id": "tri", "node": "mesh.rig", "tool": "tripo_rig", "plugin_id": "tripo"},
+    ]
+    with state._LOCK:
+        saved = list(state._CONTRIBUTIONS["automations_media_backends"])
+        state._CONTRIBUTIONS["automations_media_backends"] = rows
+    try:
+        out = ui_registry.get_ui_contributions()
+        assert [(r["node"], r["tool"]) for r in out["automations_media_backends"]] == [
+            ("mesh.generate", "tripo_text"), ("mesh.rig", "tripo_rig")]
+    finally:
+        with state._LOCK:
+            state._CONTRIBUTIONS["automations_media_backends"] = saved
+
+
 def test_ui_contributions_hide_a_gateway_its_plugin_hides(monkeypatch) -> None:
     monkeypatch.setattr(ui_registry, "get_enabled_plugin_ids", lambda: ["gw"])
     monkeypatch.setattr(ui_registry, "provider_visible", lambda pid: pid != "hidden")

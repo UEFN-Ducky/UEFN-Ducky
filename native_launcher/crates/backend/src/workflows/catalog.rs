@@ -184,10 +184,48 @@ pub fn filter_nodes(nodes: Vec<Value>, plugin: &str, fields: &str) -> Vec<Value>
         .collect()
 }
 
+/// The node type whose backends a node's details dropdown lists: a media node's own, or the
+/// `node_type` of a plugin node's Backend field.
+fn picker_of(node: &Value) -> Option<String> {
+    let ntype = text(node.get("type"));
+    if !node.get("plugin_id").is_some_and(truthy) {
+        return super::runner::media::is_media(&ntype).then_some(ntype);
+    }
+    if node.get("role").and_then(Value::as_str) != Some("action") {
+        return None;
+    }
+    let fields = node.get("config_fields").and_then(Value::as_array)?;
+    fields.iter().find(|f| f.get("type").and_then(Value::as_str) == Some("backend")).map(|f| text(f.get("node_type")))
+}
+
+/// `list_nodes`' dropdowns: each backend, what it costs, and whether it can run here or why not.
+async fn with_backends(api: &Api, plugins: &Plugins, nodes: Vec<Value>) -> Vec<Value> {
+    let (image, mesh) = match load(api).await {
+        Ok(settings) => (text(Some(settings.get("default_image_provider"))).trim().to_string(), text(Some(settings.get("default_mesh_provider"))).trim().to_string()),
+        Err(_) => (String::new(), String::new()),
+    };
+    let (plugins, data_dir, kept) = (plugins.clone(), api.repos.data_dir().to_path_buf(), nodes.clone());
+    let filled = tokio::task::spawn_blocking(move || {
+        let specs = node_specs(&plugins);
+        nodes
+            .into_iter()
+            .map(|mut node| {
+                if let Some(ntype) = picker_of(&node) {
+                    let mine = if ntype.starts_with("image.") { image.as_str() } else if ntype.starts_with("mesh.") { mesh.as_str() } else { "" };
+                    node["backends"] = json!(super::runner::media::backends_for(&ntype, &plugins, &specs, mine, &data_dir));
+                }
+                node
+            })
+            .collect()
+    });
+    filled.await.unwrap_or(kept)
+}
+
 /// `list_workflow_nodes`: the catalog, each plugin's data-URL icon once in `icons`.
 pub async fn list_workflow_nodes(api: std::sync::Arc<Api>, args: Doc) -> Result<Value, String> {
     let plugins = plugins(&api).await;
-    let mut nodes = filter_nodes(list_nodes(&plugins), &text(args.get("plugin")), &text(args.get("fields")));
+    let all = with_backends(&api, &plugins, list_nodes(&plugins)).await;
+    let mut nodes = filter_nodes(all, &text(args.get("plugin")), &text(args.get("fields")));
     let mut icons = Doc::new();
     for node in &mut nodes {
         let (pid, icon) = (text(node.get("plugin_id")), text(node.get("icon")));
@@ -233,6 +271,17 @@ mod tests {
     fn an_option_with_an_id_and_no_value_is_read() {
         let out = fields(Some(&json!([{"id": "size", "options": [{"id": "1024x1024", "label": "1024×1024"}, {"id": "", "value": "v"}]}])));
         assert_eq!(out[0]["options"], json!([{"id": "1024x1024", "label": "1024×1024"}, {"id": "v", "label": "v"}]));
+    }
+
+    #[test]
+    fn media_nodes_and_plugin_backend_fields_get_a_dropdown() {
+        assert_eq!(picker_of(&json!({"type": "mesh.generate", "role": "action"})), Some("mesh.generate".into()));
+        assert_eq!(picker_of(&json!({"type": "image.generate", "role": "action"})), Some("image.generate".into()));
+        assert_eq!(picker_of(&json!({"type": "text.join", "role": "action"})), None);
+        let plugin = json!({"type": "disc.art", "role": "action", "plugin_id": "disc", "config_fields": [{"id": "pick", "type": "backend", "node_type": "image.edit"}]});
+        assert_eq!(picker_of(&plugin), Some("image.edit".into()));
+        assert_eq!(picker_of(&json!({"type": "disc.on", "role": "starter", "plugin_id": "disc", "config_fields": [{"id": "pick", "type": "backend", "node_type": "image.edit"}]})), None);
+        assert_eq!(picker_of(&json!({"type": "mesh.generate", "role": "action", "plugin_id": "disc", "config_fields": []})), None);
     }
 
     #[test]

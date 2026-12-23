@@ -6,7 +6,7 @@
 //! Paid backends keep the plugins' spend lock: a step only spends when its "Spend credits"
 //! switch is on, or a person pressed play on this run.
 //! ponytail: "ready" means the backend's plugin is turned on here (a gateway's key is the
-//! gateway's own check when it runs); the installed plugin's own label is not looked up.
+//! gateway's own check when it runs).
 
 #![allow(clippy::disallowed_methods)] // every file read here runs on the run's blocking thread
 
@@ -49,6 +49,8 @@ enum Args {
     Declared(Value),
     /// A gateway plugin's image node (edit: the picture goes in too).
     Gateway(bool),
+    /// A plugin's backend for a built-in node (its row from `automations_media_backends`).
+    Media(Value),
 }
 
 #[derive(Clone)]
@@ -404,7 +406,91 @@ fn build_args(backend: &Backend, inputs: &Fields, cfg: &Fields) -> Result<Fields
             Ok(out)
         }
         Args::Gateway(edit) => if *edit { image_and_prompt(inputs, cfg) } else { prompt(inputs, cfg) },
+        Args::Media(row) => media_args(backend, row, inputs, cfg),
     }
+}
+
+/// `_pin_types`: a built-in node's input pins by id.
+fn pin_types(ntype: &str) -> Fields {
+    let spec = catalog::BUILTIN.iter().find(|n| text(n.get("type")) == ntype);
+    spec.and_then(|n| n.get("inputs")).and_then(Value::as_array).into_iter().flatten().map(|pin| (text(pin.get("id")), pin.clone())).collect()
+}
+
+fn empty(value: &Value) -> bool {
+    value.is_null() || value == "" || value.as_array().is_some_and(Vec::is_empty)
+}
+
+/// `_declared_media`'s args: each wired pin goes into the tool argument the plugin named. A
+/// file this plugin made goes in as its task id (no upload) when it says where.
+fn media_args(backend: &Backend, row: &Value, inputs: &Fields, cfg: &Fields) -> Result<Fields, String> {
+    let map = |key: &str| row.get(key).and_then(Value::as_object).cloned().unwrap_or_default();
+    let mut out = map("args");
+    out.extend(chosen(cfg, &backend.id, &backend.fields));
+    for (key, arg) in map("cfg") {
+        if let Some(value) = cfg.get(&key).filter(|v| !v.is_null() && *v != "") {
+            out.insert(pystr(&arg), value.clone());
+        }
+    }
+    let types = pin_types(&text(row.get("node")));
+    let task_args = map("task_args");
+    let only: Vec<String> = row.get("task_only").and_then(Value::as_array).into_iter().flatten().map(pystr).collect();
+    for (pin, arg) in map("pins") {
+        let arg = pystr(&arg);
+        let spec = types.get(&pin).cloned().unwrap_or_else(|| json!({"label": pin, "type": "text"}));
+        let what = Some(text(spec.get("label"))).filter(|l| !l.is_empty()).unwrap_or_else(|| pin.clone());
+        let required = spec.get("required").is_some_and(truthy);
+        let value = inputs.get(&pin).cloned().unwrap_or(Value::Null);
+        let first = match &value {
+            Value::Array(items) if !items.is_empty() => items[0].clone(),
+            other => other.clone(),
+        };
+        let made_here = first.is_object() && text(first.get("plugin_id")) == backend.plugin_id && first.get("task_id").is_some_and(truthy);
+        if let Some(task_arg) = task_args.get(&pin).filter(|_| made_here) {
+            out.insert(pystr(task_arg), json!(pystr(&first["task_id"])));
+            continue;
+        }
+        if only.contains(&pin) {
+            return Err(format!("{} needs {what} straight from a {} node.", backend.label, backend.plugin));
+        }
+        match text(spec.get("type")).as_str() {
+            "images" => {
+                let items = match &value {
+                    Value::Array(items) => items.clone(),
+                    other => vec![other.clone()],
+                };
+                let paths: Vec<String> = items.iter().map(path_of).filter(|p| !p.is_empty()).collect();
+                if paths.is_empty() && required {
+                    return Err(format!("Nothing in {what}: wire one in or pick it in the details."));
+                }
+                if !paths.is_empty() {
+                    let files = paths.iter().take(4).map(|p| need_file(&one("x", p.clone()), "x", &what)).collect::<Result<Vec<_>, _>>()?;
+                    out.insert(arg, json!(crate::store::pyjson::dumps_ascii(&json!(files))));
+                }
+            }
+            "image" | "mesh" => {
+                if !path_of(&value).is_empty() || required {
+                    out.insert(arg, json!(need_file(inputs, &pin, &what)?));
+                }
+            }
+            "number" => {
+                if !value.is_null() && value != "" {
+                    out.insert(arg, json!(number(inputs, &Fields::new(), &pin, 0.0)));
+                }
+            }
+            _ if required => {
+                out.insert(arg, json!(need_text(inputs, &pin, &what)?));
+            }
+            _ if !empty(&value) => {
+                let said = match &value {
+                    Value::String(s) => s.clone(),
+                    other => crate::store::pyjson::dumps_ascii(other),
+                };
+                out.insert(arg, json!(said));
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
 }
 
 // --------------------------------------------------------------------------- the table
@@ -417,6 +503,15 @@ fn declared(r: &Value) -> Backend {
         credits: match as_number(r.get("credits").unwrap_or(&Value::Null)) { Num::F(f) if !f.is_finite() => 0, n => n.f() as i64 },
         cost: text(r.get("cost")), paid: r.get("paid") == Some(&Value::Bool(true)), stage: String::new(), declared: false, fields, args: Args::Declared(r.clone()),
     }
+}
+
+/// `_declared_media`: a plugin's backend for a built-in node (its made files keep their plugin).
+fn declared_media(r: &Value) -> Backend {
+    let mut backend = declared(r);
+    backend.declared = true;
+    backend.stage = text(r.get("stage"));
+    backend.args = Args::Media(r.clone());
+    backend
 }
 
 fn gateway(pid: &str, node: &str, spec: &Value, edit: bool) -> Backend {
@@ -466,10 +561,107 @@ fn table(ntype: &str, plugins: &Plugins, specs: &Fields) -> Vec<Backend> {
             }
         }
     }
-    // ponytail: plugins' `media_backends` rows join here once the plugin host lists them in
-    // its contributions (`automations_media_backends`).
     rows.extend(builtin(ntype).unwrap_or_default());
+    // Then what the plugins turned on here add to this node (Text to Image takes none).
+    if ntype != "image.generate" {
+        let mut seen: Vec<(String, String)> = Vec::new();
+        for r in plugins.contrib.get("automations_media_backends").and_then(Value::as_array).into_iter().flatten() {
+            let (pid, id) = (text(r.get("plugin_id")), text(r.get("id")));
+            if text(r.get("node")) != ntype || !plugins.enabled.contains(&pid) || id.is_empty() || text(r.get("tool")).is_empty() || seen.contains(&(pid.clone(), id.clone())) {
+                continue;
+            }
+            seen.push((pid, id));
+            rows.push(declared_media(r));
+        }
+    }
     rows
+}
+
+/// `_template_requires`' `_media_plugin`: the plugin a media node runs on, its picked
+/// backend's, else the first one (the default it was designed with).
+pub(crate) fn media_plugin(node: &Value, plugins: &Plugins, specs: &Fields) -> String {
+    let ntype = text(node.get("type"));
+    if ntype.starts_with("blender.") {
+        return "blender".into();
+    }
+    if ntype == "uefn.import" {
+        return "uefn".into();
+    }
+    let rows = table(&ntype, plugins, specs);
+    if rows.is_empty() {
+        return String::new();
+    }
+    let wanted = text(node.get("config").and_then(|c| c.get("backend")));
+    if wanted == "agent" || (ntype == "image.edit" && wanted.is_empty()) {
+        return String::new(); // any gateway or agent: no one plugin is required
+    }
+    let row = if wanted.is_empty() { rows.first() } else { rows.iter().find(|r| r.id == wanted) };
+    row.map(|r| r.plugin_id.clone()).unwrap_or_default()
+}
+
+const AUTO_NODES: [&str; 2] = ["mesh.rig", "mesh.animate"];
+
+/// What stops a backend that can't run: "install", "enable", or "" when nothing known.
+fn missing(backend: &Backend, installed: bool, plugins: &Plugins) -> &'static str {
+    if backend.plugin_id.is_empty() {
+        ""
+    } else if !installed {
+        "install"
+    } else if !plugins.enabled.contains(&backend.plugin_id) {
+        "enable"
+    } else {
+        ""
+    }
+}
+
+/// `backends_for`: the node's backends for its details dropdown: who makes it (the installed
+/// plugin's own name), what it costs, whether it can run here (if not, why and where to fix it).
+/// Blocking (each plugin's manifest is read): call it on a blocking thread.
+pub(crate) fn backends_for(ntype: &str, plugins: &Plugins, specs: &Fields, mine: &str, data_dir: &Path) -> Vec<Value> {
+    let rows = table(ntype, plugins, specs);
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let first: *const Backend = default_row(&rows, mine, plugins, specs);
+    let mut out: Vec<Value> = Vec::new();
+    for r in &rows {
+        let ready = is_ready(r, plugins, specs);
+        let manifest = if r.plugin_id.is_empty() { None } else { crate::plugins::store::read_manifest(&data_dir.join("uefn_plugins").join(&r.plugin_id)) };
+        let label = manifest.as_ref().and_then(|m| [m.get("label"), m.get("name")].into_iter().flatten().find(|v| truthy(v)).map(pystr)).unwrap_or_else(|| r.plugin.clone());
+        let mut row = json!({"id": r.id, "label": r.label, "plugin": label, "plugin_id": r.plugin_id, "credits": r.credits, "cost": cost_text(r), "available": ready});
+        if !ready {
+            let why = missing(r, manifest.is_some(), plugins);
+            row["reason"] = json!(match why {
+                "install" => format!("Install the {label} plugin from the Store."),
+                "enable" => format!("Turn on the {label} plugin in Plugins."),
+                _ => format!("Turn on the {label} plugin in the Store and add its API key."),
+            });
+            if !why.is_empty() {
+                let verb = if why == "install" { "Get" } else { "Turn on" };
+                row["setup"] = json!({"kind": why, "route": "settings.store", "item": r.plugin_id, "label": format!("{verb} {label}")});
+            }
+        }
+        if !r.node.is_empty() {
+            row["config_fields"] = json!(r.fields);
+            row["model"] = json!(r.model);
+            row["own_key"] = json!(true);
+        } else if !r.fields.is_empty() {
+            row["config_fields"] = json!(r.fields);
+        }
+        if r.paid {
+            row["paid"] = json!(true);
+        }
+        if std::ptr::eq(r, first) {
+            row["default"] = json!(true);
+        }
+        out.push(row);
+    }
+    if AUTO_NODES.contains(&ntype) {
+        let what = if ntype == "mesh.rig" { "by body: humanoid to Meshy, animals to Tripo" } else { "the plugin that rigged it" };
+        let any = out.iter().any(|row| row["available"] == true);
+        out.insert(0, json!({"id": AUTO, "label": format!("Auto ({what})"), "plugin": "Ducky", "plugin_id": "", "credits": 0, "cost": "What the picked backend costs", "available": any}));
+    }
+    out
 }
 
 fn is_ready(backend: &Backend, plugins: &Plugins, specs: &Fields) -> bool {
@@ -1095,5 +1287,74 @@ mod tests {
         assert!(pick("image.generate", "", &here).map(|b| b.id).unwrap_err().starts_with("No direct image backend"));
         assert_eq!(parse(&json!("Error: no key")), Err("no key".into()));
         assert_eq!(main_file(&["a.fbx".into(), "a.glb".into()], "mesh"), "a.glb");
+    }
+
+    /// What a host answers for a Tripo plugin that adds a Text to 3D and a Rig backend.
+    fn tripo() -> Plugins {
+        let mut plugins = Plugins::default();
+        plugins.contrib = std::sync::Arc::new(json!({"automations_media_backends": [
+            {"plugin_id": "tripo", "node": "mesh.generate", "id": "tripo_text", "label": "Tripo text", "tool": "tripo_text_to_model", "credits": 20,
+             "pins": {"prompt": "prompt"}, "args": {"model_version": "v3"}, "cfg": {"style": "style"}},
+            {"plugin_id": "tripo", "node": "mesh.generate", "id": "tripo_text", "label": "Again", "tool": "tripo_again"},
+            {"plugin_id": "tripo", "node": "mesh.rig", "id": "tripo_rig", "label": "Tripo rig", "tool": "tripo_rig", "stage": "rig",
+             "pins": {"mesh": "original_model_task_id", "height": "height"}, "task_args": {"mesh": "original_model_task_id"}, "task_only": ["mesh"]},
+        ]}));
+        plugins.enabled.insert("tripo".into());
+        plugins
+    }
+
+    #[test]
+    fn a_plugins_backend_joins_its_node_after_the_built_in_ones() {
+        let plugins = tripo();
+        let ids: Vec<String> = table("mesh.generate", &plugins, &Fields::new()).into_iter().map(|b| b.id).collect();
+        assert_eq!(ids.first().map(String::as_str), Some("meshy_text_to_3d"));
+        assert_eq!(ids.iter().filter(|id| *id == "tripo_text").count(), 1, "one row per plugin and id: {ids:?}");
+        assert_eq!(ids.last().map(String::as_str), Some("tripo_text"));
+        assert!(table("image.generate", &plugins, &Fields::new()).is_empty(), "Text to Image takes no media backends");
+
+        let listed = backends_for("mesh.generate", &plugins, &Fields::new(), "", Path::new("no-such-data-dir"));
+        let mine = listed.iter().find(|r| r["id"] == "tripo_text").unwrap();
+        assert_eq!((mine["available"].clone(), mine["cost"].clone(), mine["default"].clone()), (json!(true), json!("~20 credits"), json!(true)));
+        let meshy = listed.iter().find(|r| r["id"] == "meshy_text_to_3d").unwrap();
+        assert_eq!(meshy["available"], false);
+        assert_eq!(meshy["reason"], "Install the Meshy plugin from the Store.");
+        assert_eq!(meshy["setup"], json!({"kind": "install", "route": "settings.store", "item": "meshy", "label": "Get Meshy"}));
+        assert_eq!(backends_for("mesh.rig", &plugins, &Fields::new(), "", Path::new("no-such-data-dir"))[0]["id"], AUTO);
+
+        // Turned off: neither listed nor picked.
+        let mut off = plugins.clone();
+        off.enabled.clear();
+        assert!(!table("mesh.generate", &off, &Fields::new()).iter().any(|b| b.plugin_id == "tripo"));
+        let here = Here { plugins: off, specs: Fields::new(), mine: String::new() };
+        assert_ne!(pick("mesh.generate", "tripo_text", &here).map(|b| b.id), Ok("tripo_text".into()));
+    }
+
+    #[test]
+    fn a_plugins_backend_gets_the_pins_python_gave_it() {
+        let plugins = tripo();
+        let rows = table("mesh.generate", &plugins, &Fields::new());
+        let text_row = rows.iter().find(|b| b.id == "tripo_text").unwrap();
+        assert_eq!(text_row.tool, "tripo_text_to_model");
+        let args = build_args(text_row, &fields(json!({"prompt": " a red fox "})), &fields(json!({"style": "cartoon", "gateway_config": {"tripo_text": {"model_version": "v2"}}}))).unwrap();
+        assert_eq!(Value::Object(args), json!({"model_version": "v3", "style": "cartoon", "prompt": "a red fox"}));
+        assert!(build_args(text_row, &Fields::new(), &Fields::new()).unwrap_err().starts_with("Nothing in Prompt"));
+
+        let rig = table("mesh.rig", &plugins, &Fields::new()).into_iter().find(|b| b.id == "tripo_rig").unwrap();
+        assert!(rig.declared && rig.stage == "rig");
+        let made = fields(json!({"mesh": {"path": "x.glb", "plugin_id": "tripo", "task_id": "t-1"}, "height": 1.8}));
+        assert_eq!(Value::Object(build_args(&rig, &made, &Fields::new()).unwrap()), json!({"original_model_task_id": "t-1", "height": 1.8}));
+        let elsewhere = fields(json!({"mesh": {"path": "x.glb", "plugin_id": "meshy", "task_id": "m-1"}}));
+        assert_eq!(build_args(&rig, &elsewhere, &Fields::new()).unwrap_err(), "Tripo rig needs 3D model straight from a tripo node.");
+    }
+
+    #[test]
+    fn a_template_needs_the_plugin_its_media_node_runs_on() {
+        let plugins = tripo();
+        let node = |ntype: &str, backend: &str| json!({"type": ntype, "config": {"backend": backend}});
+        assert_eq!(media_plugin(&node("mesh.generate", "tripo_text"), &plugins, &Fields::new()), "tripo");
+        assert_eq!(media_plugin(&node("mesh.generate", ""), &plugins, &Fields::new()), "meshy");
+        assert_eq!(media_plugin(&node("image.edit", ""), &plugins, &Fields::new()), "");
+        assert_eq!(media_plugin(&node("blender.render", ""), &plugins, &Fields::new()), "blender");
+        assert_eq!(media_plugin(&node("text.join", ""), &plugins, &Fields::new()), "");
     }
 }

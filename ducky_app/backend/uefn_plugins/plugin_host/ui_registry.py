@@ -156,6 +156,10 @@ def get_ui_contributions() -> dict[str, Any]:
             "automations_triggers": _dedupe_contrib_rows(_CONTRIBUTIONS["automations_triggers"]),
             "automations_templates": _dedupe_contrib_rows(_CONTRIBUTIONS["automations_templates"]),
             "automations_image_generators": _dedupe_contrib_rows(_CONTRIBUTIONS["automations_image_generators"]),
+            # Rust's workflow runner joins these to each node's built-in backends.
+            "automations_media_backends": _dedupe_contrib_rows(
+                _CONTRIBUTIONS["automations_media_backends"], key_fields=("node", "id")
+            ),
             "verse_templates": sorted(
                 _dedupe_contrib_rows(_CONTRIBUTIONS["verse_templates"]),
                 key=lambda t: (int(t.get("order") or 100), str(t.get("name") or "")),

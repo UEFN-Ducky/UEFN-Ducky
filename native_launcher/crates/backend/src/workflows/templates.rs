@@ -1,11 +1,10 @@
 //! Workflow templates (`backend/automations/templates.py`): the builtin ones and the
-//! ready-made pipelines, then the person's own (`automation_templates/<id>.json`).
+//! ready-made pipelines, then the ones the plugins turned on here add (`automations_templates`
+//! in the plugin hosts' contributions), then the person's own (`automation_templates/<id>.json`).
 //!
 //! `builtin_templates.json` is Python's `PIPELINE_TEMPLATES + BUILTIN_TEMPLATES` as
 //! `list_templates` shapes them, before the per-PC `missing_plugins` / `ready`; the
 //! parity test fails the day the two differ.
-//! ponytail: plugin templates (`automations_templates` contributions) come from the
-//! plugin host, which stays Python; none are listed here until it answers.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -13,7 +12,7 @@ use std::sync::{Arc, LazyLock};
 use serde_json::{json, Map, Value};
 
 use super::bundles::{clean_bundle, export_folder, import_bundle};
-use super::catalog::plugins;
+use super::catalog::{node_specs, plugins, Plugins};
 use super::graph::{normalize_graph, stripped, text};
 use super::store::{refused, save_workflow};
 use crate::api::{uuid4, Api};
@@ -115,9 +114,74 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
     tokio::task::spawn_blocking(work).await.map_err(|stopped| stopped.to_string())
 }
 
-/// `list_templates`: builtin (with what this PC lacks), then the person's own.
+/// Node types that need one plugin whatever their details say.
+const NODE_PLUGIN: [(&str, &str); 2] = [("discord.send", "discord"), ("discord.message", "discord")];
+/// A Call tool step's plugin, by its tool's name.
+const TOOL_PLUGIN: [(&str, &str); 4] = [("meshy_", "meshy"), ("blender_", "blender"), ("studio3d_", "studio3d"), ("discord_", "discord")];
+
+/// `_template_requires`: the plugins a template names, then the ones its steps run on.
+fn template_requires(row: &Value, graphs: &[Value], plugins: &Plugins, specs: &Fields) -> Vec<String> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut add = |pid: String| {
+        if !pid.is_empty() && !seen.contains(&pid) {
+            seen.push(pid);
+        }
+    };
+    for raw in row.get("requires_plugins").and_then(Value::as_array).into_iter().flatten() {
+        add(text(Some(raw)).trim().to_string());
+    }
+    for node in graphs.iter().flat_map(|g| g.get("nodes").and_then(Value::as_array).into_iter().flatten()).filter(|n| n.is_object()) {
+        let ntype = text(node.get("type"));
+        let mut pid = NODE_PLUGIN.iter().find(|(t, _)| *t == ntype).map(|(_, p)| p.to_string()).unwrap_or_else(|| super::runner::media::media_plugin(node, plugins, specs));
+        if pid.is_empty() && ntype == "tool.call" {
+            let name = text(node.get("config").and_then(|c| c.get("name")));
+            pid = TOOL_PLUGIN.iter().find(|(prefix, _)| name.starts_with(prefix)).map(|(_, p)| p.to_string()).unwrap_or_default();
+        }
+        add(pid);
+    }
+    seen
+}
+
+/// `list_templates`' plugin part: each template a plugin turned on here adds, with what
+/// this PC lacks to run it.
+fn plugin_templates(plugins: &Plugins) -> Vec<Value> {
+    let specs = node_specs(plugins);
+    let mut out = Vec::new();
+    for row in plugins.contrib.get("automations_templates").and_then(Value::as_array).into_iter().flatten().filter(|r| r.is_object()) {
+        let pid = text(row.get("plugin_id"));
+        if !pid.is_empty() && !plugins.enabled.contains(&pid) {
+            continue;
+        }
+        let tid = stripped(row.get("id"));
+        if tid.is_empty() {
+            continue;
+        }
+        let name = text([row.get("label"), row.get("name")].into_iter().flatten().find(|v| truthy(v)));
+        let name = if name.is_empty() { tid.clone() } else { name };
+        let Ok(bundle) = bundle_of(row) else { continue };
+        let graph = normalize_graph(row.get("graph").unwrap_or(&Value::Null));
+        let graphs: Vec<Value> = match &bundle {
+            Some(b) => b["workflows"].as_array().into_iter().flatten().map(|w| w["graph"].clone()).collect(),
+            None => vec![graph.clone()],
+        };
+        let required = template_requires(row, &graphs, plugins, &specs);
+        let missing: Vec<&String> = required.iter().filter(|p| !plugins.enabled.contains(*p)).collect();
+        let icon = Some(text(row.get("icon"))).filter(|i| !i.is_empty()).unwrap_or_else(|| if bundle.is_some() { "📁" } else { "⚡" }.into());
+        let listed = json!({
+            "id": if pid.is_empty() { tid.clone() } else { format!("plugin:{pid}:{tid}") },
+            "name": name, "label": name, "description": text(row.get("description")), "icon": icon,
+            "kind": "plugin", "plugin_id": pid, "category": category(row.get("category"), "Plugins"),
+            "requires_plugins": required, "missing_plugins": missing, "ready": missing.is_empty(),
+        });
+        out.push(shaped(listed.as_object().cloned().unwrap_or_default(), bundle, graph));
+    }
+    out
+}
+
+/// `list_templates`: builtin (with what this PC lacks), the plugins', then the person's own.
 pub async fn list_templates(api: &Api) -> Result<Vec<Value>, String> {
-    let enabled = plugins(api).await.enabled;
+    let plugins = plugins(api).await;
+    let enabled = &plugins.enabled;
     let mut out = Vec::new();
     for row in BUILTIN["templates"].as_array().into_iter().flatten().filter_map(Value::as_object) {
         let mut listed = Map::new();
@@ -132,6 +196,7 @@ pub async fn list_templates(api: &Api) -> Result<Vec<Value>, String> {
         }
         out.push(Value::Object(listed));
     }
+    out.extend(plugin_templates(&plugins));
     let dir = api.repos.data_dir().to_path_buf();
     out.extend(blocking(move || list_custom(&dir)).await?);
     Ok(out)
@@ -307,5 +372,34 @@ mod tests {
         assert_eq!(bundle_of(&json!({"kind": "bundle", "workflows": []})), Err("A folder template needs at least one workflow.".into()));
         let one = bundle_of(&json!({"name": "T", "workflows": [{"name": "w"}]})).unwrap().unwrap();
         assert_eq!(one["root"], "T");
+        assert_eq!(one["root"], "T");
+    }
+
+    /// What a host answers for a Meshy plugin that adds one template, and one with no plugin.
+    fn meshy(enabled: &[&str]) -> Plugins {
+        let graph = json!({"nodes": [{"id": "n1", "type": "mesh.generate", "config": {}}, {"id": "n2", "type": "discord.send"}], "edges": []});
+        Plugins {
+            contrib: Arc::new(json!({"automations_templates": [
+                {"plugin_id": "meshy", "id": "prop", "label": "Make a prop", "graph": graph},
+                {"plugin_id": "", "id": "loose", "name": "Loose", "graph": {"nodes": [], "edges": []}},
+                {"plugin_id": "meshy", "id": " ", "label": "No id"},
+            ]})),
+            enabled: enabled.iter().map(|p| p.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_plugins_template_is_listed_with_what_this_pc_lacks() {
+        let rows = plugin_templates(&meshy(&["meshy"]));
+        assert_eq!(rows.iter().map(|r| r["id"].clone()).collect::<Vec<_>>(), vec![json!("plugin:meshy:prop"), json!("loose")]);
+        let prop = &rows[0];
+        assert_eq!((prop["kind"].clone(), prop["category"].clone(), prop["shape"].clone(), prop["icon"].clone()), (json!("plugin"), json!("Plugins"), json!("workflow"), json!("⚡")));
+        assert_eq!(prop["requires_plugins"], json!(["meshy", "discord"]));
+        assert_eq!((prop["missing_plugins"].clone(), prop["ready"].clone()), (json!(["discord"]), json!(false)));
+        assert_eq!(plugin_templates(&meshy(&["meshy", "discord"]))[0]["ready"], true);
+
+        // Turned off: its template is not listed.
+        let off = plugin_templates(&meshy(&[]));
+        assert_eq!(off.iter().map(|r| r["id"].clone()).collect::<Vec<_>>(), vec![json!("loose")]);
     }
 }
