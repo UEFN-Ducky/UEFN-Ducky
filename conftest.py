@@ -113,7 +113,7 @@ def _xdg_env(root: Path) -> dict[str, str]:
 # memory, settings, plugins, skill packs, plan templates.
 _APP_NOISE_DIRS = {
     "backups", "perf", "coding_agents", "tool_captures", "workspace", "listener",
-    "verse-lsp", "webview2_browser", "uefn_plugin_cache", "verse_diagnostics",
+    "verse-lsp", "browser_logins", "webview2_browser", "uefn_plugin_cache", "verse_diagnostics",
     "asset_previews", "mesh_previews", "translation_cache", "snapshots", "scratch",
 }
 _APP_NOISE_FILES = {

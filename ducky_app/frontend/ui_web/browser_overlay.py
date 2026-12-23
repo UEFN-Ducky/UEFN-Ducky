@@ -19,6 +19,7 @@ would shrink the pane every frame (infinite tunnel).
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sys
@@ -27,7 +28,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 _log = logging.getLogger("browser_overlay")
 
@@ -164,21 +165,24 @@ def agent_sites() -> list[str]:
     return [h for h in (part.strip().lower() for part in raw.split(",")) if h]
 
 
-# Account and payment pages agents never script, even with every site allowed: there an
-# agent fooled by a page could change a password, 2-step, recovery email or card.
-_NEVER_AGENT_HOSTS = (
-    "accounts.google.com", "myaccount.google.com", "passwords.google.com", "pay.google.com",
-    "payments.google.com", "login.live.com", "account.live.com", "account.microsoft.com",
-    "login.microsoftonline.com", "appleid.apple.com", "account.apple.com", "www.paypal.com",
-)
+# Account, payment, bank and password pages agents never script, even with every site allowed:
+# there an agent fooled by a page could change a password, 2-step, recovery email or card.
+# The launcher checks the same file for its own panes (api/browser_sites.rs).
+_NEVER = json.loads(Path(__file__).with_name("browser_never_hosts.json").read_text(encoding="utf-8"))
 
 
 def sensitive_site(url: str) -> bool:
     try:
-        host = (urlparse((url or "").strip()).hostname or "").lower()
+        parsed = urlparse((url or "").strip().replace("\\", "/"))
+        host = (parsed.hostname or "").rstrip(".")
     except ValueError:
         return False
-    return host in _NEVER_AGENT_HOSTS
+    path = [part for part in unquote(parsed.path).lower().split("/") if part]
+    for entry in _NEVER:
+        site, *start = entry.split("/")
+        if (host == site or host.endswith("." + site)) and path[: len(start)] == start:
+            return True
+    return False
 
 
 def site_of(url: str) -> str:

@@ -576,6 +576,7 @@ fn on_event(name: &str, data: Value) {
             }
         }
         "window_open" | "window_close" | "window_raise" | "window_js" => wins::on_window_event(name, &data),
+        "account" => panes::account_is(data.get("id").and_then(Value::as_str).unwrap_or_default()),
         _ => post_page(&shim::event_message(name, &data)),
     }
 }
@@ -657,6 +658,8 @@ fn run_actions(actions: Vec<Action>) {
 
 /// A page call's answer, to the window that made it (a pop-out's id is tagged).
 fn answer(id: &str, outcome: Result<Value, String>) {
+    #[cfg(test)]
+    panes::live::answered(id, &outcome);
     match shim::untag_id(id) {
         (Some(wid), orig) => post_to(wid, &shim::result_message(orig, outcome)),
         (None, _) => post_page(&shim::result_message(id, outcome)),

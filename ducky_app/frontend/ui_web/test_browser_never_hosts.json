@@ -1,0 +1,23 @@
+{
+  "https://accounts.google.com/signin": true,
+  "HTTPS://ACCOUNTS.GOOGLE.COM./": true,
+  "https://user@accounts.google.com:443/x?y#z": true,
+  "https://mail.google.com/": false,
+  "https://paypal.com": true,
+  "https://www.paypal.com/myaccount": true,
+  "https://checkout.paypal.com/pay": true,
+  "https://notpaypal.com/": false,
+  "https://paypal.com.example.org/": false,
+  "https://example.org/?next=https://paypal.com/": false,
+  "https://github.com/settings": true,
+  "https://github.com/settings/security": true,
+  "https://github.com/Settings/keys": true,
+  "https://github.com//settings/keys": true,
+  "https://github.com/settings-app/repo": false,
+  "https://github.com/UEFN-Ducky/UEFN-Ducky": false,
+  "https://gist.github.com/settings/x": true,
+  "http://localhost:3000/paypal.com": false,
+  "about:blank": false,
+  "not an address": false,
+  "": false
+}

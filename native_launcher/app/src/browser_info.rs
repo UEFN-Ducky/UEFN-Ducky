@@ -49,7 +49,7 @@ fn security_words<'a>(kind: &str, cert_error: &'a str, cert_status: &'a str) -> 
 
 /// The DevTools port the profile's browser wrote, when remote debugging is on.
 fn cdp_info() -> Value {
-    let ud = profile_dir();
+    let ud = profile_dir().unwrap_or_default();
     let eb = ud.join("EBWebView");
     let text = std::fs::read_to_string(eb.join("DevToolsActivePort")).unwrap_or_default();
     let mut lines = text.trim().lines();
@@ -70,9 +70,14 @@ fn cdp_info() -> Value {
 
 /// The engine, its version and the pane protections, for the Browser's trust panel.
 pub(super) fn runtime_info() -> Value {
-    let (env, wv, started, saved, note) = with(|p| {
+    let (env, wv, logins) = with(|p| {
         let wv = p.list.iter().find(|x| x.ready).and_then(|x| x.webview.clone());
-        (p.env.clone(), wv, p.env.is_some() || p.env_starting || !p.list.is_empty(), p.saved, p.note.clone())
+        let logins = match (p.list.is_empty(), p.list.iter().any(|x| !x.private)) {
+            (true, _) => "not started",
+            (_, true) => "saved",
+            _ => "memory",
+        };
+        (p.env.clone(), wv, logins)
     });
     let mut version = env.map(|e| read_pwstr(|p| unsafe { e.BrowserVersionString(p) })).unwrap_or_default();
     if version.is_empty() {
@@ -99,11 +104,12 @@ pub(super) fn runtime_info() -> Value {
         "Global Privacy Control (Sec-GPC: 1) sent: sites are told not to sell or share your data",
         "WebRTC can't reveal your local network IPs",
         "SmartScreen checks pages and downloads for phishing and malware",
-        if saved == Some(true) {
-            "Logins saved, sealed with Windows Hello while Ducky is closed"
-        } else {
+        if logins == "memory" {
             "Logins kept in memory only (InPrivate), nothing written to disk"
+        } else {
+            "Logins kept on this PC only, their cookies encrypted for your Windows account"
         },
+        "Other plugins' web pages are private: they never see your Browser logins",
         "Plugin scripts and captures only on sandbox localhost pages, YouTube and sites you let agents use",
     ];
     protections.push(if cdp {
@@ -125,12 +131,7 @@ pub(super) fn runtime_info() -> Value {
         "host_objects": false,
         "web_message": false,
         "cdp_enabled": cdp,
-        "logins": match (started, saved) {
-            (_, Some(true)) => "saved",
-            (true, _) => "memory",
-            _ => "not started",
-        },
-        "logins_note": note,
+        "logins": logins,
         "protections": protections,
     });
     if let (Some(o), Value::Object(e)) = (out.as_object_mut(), extra) {

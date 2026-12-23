@@ -3731,8 +3731,8 @@ export interface PanelApi {
   list_focus_tab_ids?(): Promise<string[]>;
   adopt_tab_into_this_focus_window(focus_id: string, title: string, wid?: string): Promise<void>;
   raise_focus_window(focus_id: string): Promise<void>;
-  /** `keep`: the Browser's keepLogins pref (the launcher asks Windows Hello for saved logins). */
-  browser_pane_open?(pane_id: string, url?: string, wid?: string, keep?: boolean): Promise<BrowserPaneState>;
+  /** `logins`: the Browser's setting, "keep" or "private" (the page's logins go when Ducky closes). */
+  browser_pane_open?(pane_id: string, url?: string, wid?: string, logins?: string): Promise<BrowserPaneState>;
   browser_pane_set_bounds?(
     pane_id: string,
     x: number,

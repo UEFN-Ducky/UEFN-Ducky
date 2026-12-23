@@ -15,6 +15,7 @@ import { requestPanelItem } from "./panelOpenItem";
 import { getApi, isRemote } from "../hooks/usePanelApi";
 import { getDirectTransport } from "../remote/directTransport";
 import { pluginPrefsKey } from "../hooks/pluginPrefsStorage";
+import { pluginPrefsReady } from "../hooks/usePluginUiPrefs";
 import { getPluginThemeVars } from "./pluginTheme";
 import { alertRefusedWrite, refusedFromResult } from "./scopeAlerts";
 import { pluginUiTabId, type BridgeRequest, type BridgeResponse } from "./types";
@@ -130,18 +131,11 @@ function writePluginPref(pluginId: string, id: string, value: unknown): void {
   }
 }
 
-/** Account and payment pages nothing of Ducky's scripts, even with every site allowed
- * (`browser_overlay._NEVER_AGENT_HOSTS`): a fooled agent could change a password or card there. */
-const NEVER_AGENT_HOSTS = new Set([
-  "accounts.google.com", "myaccount.google.com", "passwords.google.com", "pay.google.com",
-  "payments.google.com", "login.live.com", "account.live.com", "account.microsoft.com",
-  "login.microsoftonline.com", "appleid.apple.com", "account.apple.com", "www.paypal.com",
-]);
-
 /** `browser_overlay.script_allowed`: a Browser page Ducky's code may script or picture over
  * DevTools: sandbox servers on loopback, YouTube, and the sites the person let agents use
  * (Browser pref `agentSites`, comma-separated hosts or `*`). The launcher never shows Ducky's
- * own UI in a pane, so loopback here is always a sandbox page. */
+ * own UI in a pane, so loopback here is always a sandbox page. Account and payment pages it
+ * refuses by itself, whoever asks (`browser_guard.rs`). */
 export function agentScriptAllowed(url: string): boolean {
   let u: URL;
   try {
@@ -152,7 +146,6 @@ export function agentScriptAllowed(url: string): boolean {
   if (u.protocol !== "http:" && u.protocol !== "https:") return false;
   const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
   if (host === "127.0.0.1" || host === "localhost" || host === "::1") return true;
-  if (NEVER_AGENT_HOSTS.has(host)) return false;
   const sites = String(readPluginPrefs("browser").agentSites ?? "")
     .split(",")
     .map((s) => s.trim().toLowerCase())
@@ -832,12 +825,14 @@ export const BRIDGE_HANDLERS: Record<string, BridgeHandler> = {
     const api = getApi();
     if (!api?.browser_pane_open) throw new Error("browser panes unavailable");
     const paneId = browserPaneId(ctx, params);
+    // Read too early, someone's "private" would be missed and their logins kept.
+    await pluginPrefsReady();
+    // `keepLogins` (until Dec 2026) doesn't count: Save wrote false for everyone, chosen or not.
+    const logins = readPluginPrefs("browser").logins === "private" ? "private" : "keep";
     // A pending "open in new tab" URL wins over the plugin's own start URL.
     const url = takeBrowserPaneInitialUrl(paneId) || (typeof params.url === "string" ? params.url : "");
     lastSentBounds.delete(paneId);
-    // The Browser's "Keep logins": the launcher's first pane of the run asks Windows Hello.
-    const keep = readPluginPrefs("browser").keepLogins === true;
-    const opened = await api.browser_pane_open(paneId, url, hostWindowWid(), keep);
+    const opened = await api.browser_pane_open(paneId, url, hostWindowWid(), logins);
     // A frame that pinned while the pane was still opening got "pane not open": pin again now.
     lastSentBounds.delete(paneId);
     setPaneUsed(paneId, true);

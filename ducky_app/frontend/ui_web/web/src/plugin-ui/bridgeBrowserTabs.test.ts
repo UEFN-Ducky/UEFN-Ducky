@@ -8,7 +8,6 @@ vi.mock("../hooks/usePanelApi", () => ({ getApi: () => host.api, isRemote: () =>
 
 import { handleBridgeRequest, ownsBrowserPane, paneCoveredByHtml, paneHoles } from "./bridge";
 import { BRIDGE_CHANNEL } from "./constants";
-import { pluginPrefsKey } from "../hooks/pluginPrefsStorage";
 
 afterEach(() => {
   vi.resetAllMocks();
@@ -24,22 +23,11 @@ const call = (method: string, params: Record<string, unknown>) =>
 it("page tabs are panes under the Browser tab, and a bad tab id can't reach another pane", async () => {
   host.api.browser_pane_open.mockResolvedValue({ ok: true });
   await call("browser.open", { tab: "t1", url: "https://x.com" });
-  expect(host.api.browser_pane_open).toHaveBeenLastCalledWith(`${TAB}::t1`, "https://x.com", "", false);
+  expect(host.api.browser_pane_open).toHaveBeenLastCalledWith(`${TAB}::t1`, "https://x.com", "", "keep");
   await call("browser.open", { tab: "../plugin:discord", url: "" });
-  expect(host.api.browser_pane_open).toHaveBeenLastCalledWith(TAB, "", "", false);
+  expect(host.api.browser_pane_open).toHaveBeenLastCalledWith(TAB, "", "", "keep");
   expect(ownsBrowserPane(TAB, `${TAB}::t1`)).toBe(true);
   expect(ownsBrowserPane(TAB, `${TAB}2::t1`)).toBe(false);
-});
-
-it("a page opens with the Browser's Keep logins setting, so the launcher can ask Windows Hello", async () => {
-  host.api.browser_pane_open.mockResolvedValue({ ok: true });
-  localStorage.setItem(pluginPrefsKey(), JSON.stringify({ browser: { keepLogins: true } }));
-  await call("browser.open", { tab: "t1", url: "" });
-  expect(host.api.browser_pane_open).toHaveBeenLastCalledWith(`${TAB}::t1`, "", "", true);
-  // Another plugin's pref of the same name never turns it on.
-  localStorage.setItem(pluginPrefsKey(), JSON.stringify({ other: { keepLogins: true } }));
-  await call("browser.open", { tab: "t1", url: "" });
-  expect(host.api.browser_pane_open).toHaveBeenLastCalledWith(`${TAB}::t1`, "", "", false);
 });
 
 it("only the shield command carries an argument from a plugin, DevTools never does", async () => {

@@ -13,6 +13,7 @@ type AllPrefs = Record<string, PluginUiPrefsMap>;
 
 const listeners = new Set<() => void>();
 let hydratedFromDisk = false;
+let loading: Promise<void> = Promise.resolve();
 
 function migrateLegacyDiscord(all: AllPrefs): AllPrefs {
   if (all.discord && Object.keys(all.discord).length) return all;
@@ -148,7 +149,7 @@ export function hydratePluginUiPrefsFromDisk(): void {
   if (!api?.plugin_prefs_get_all) return;
   hydratedFromDisk = true;
   watchAccountSwitches();
-  void Promise.resolve(api.duckyos_get_status?.())
+  loading = Promise.resolve(api.duckyos_get_status?.())
     .then((status) => {
       if (typeof status?.account === "string") switchPrefsAccount(status.account);
     })
@@ -174,6 +175,13 @@ export function hydratePluginUiPrefsFromDisk(): void {
       hydratedFromDisk = false;
       window.dispatchEvent(new CustomEvent("uefn-plugin-prefs-hydrated"));
     });
+}
+
+/** Resolves once the account's saved plugin prefs are in this page's copy, which can be empty
+ * after a start or an account switch. After 3 s what the page has counts. */
+export function pluginPrefsReady(): Promise<void> {
+  hydratePluginUiPrefsFromDisk();
+  return Promise.race([loading, new Promise<void>((done) => setTimeout(done, 3000))]);
 }
 
 /** Re-read every plugin's saved prefs (a Settings page opening after a backend rewrote them). */

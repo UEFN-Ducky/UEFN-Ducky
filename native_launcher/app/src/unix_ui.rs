@@ -404,6 +404,8 @@ impl App {
             }
             // ponytail: no tray on Mac/Linux yet.
             "toast" => {}
+            // The Browser's pages are the backend's here (`native_host`): it knows the account.
+            "account" => {}
             _ => self.post_page(&shim::event_message(name, &data)),
         }
     }

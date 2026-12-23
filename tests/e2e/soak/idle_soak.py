@@ -52,7 +52,7 @@ APP_NAMES = ("UEFN-Ducky.exe", "UEFN-Ducky-Dev.exe")
 # Agent workspaces and scratch hold ~100k files and are not touched by an idle app.
 SKIP_DIRS = frozenset({"coding_agents", "scratch", "build_kit"})
 # Chromium writes its own profile files; they are listed, not judged.
-WEBVIEW_DIRS = ("webview", "webview2_browser")
+WEBVIEW_DIRS = ("webview", "browser_logins")
 MIN_TREND_MINUTES = 15.0
 
 

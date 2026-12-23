@@ -6,6 +6,7 @@
 //! A child of `browser_pane.rs`, which holds the panes.
 
 use std::collections::HashSet;
+use std::net::IpAddr;
 use std::sync::OnceLock;
 
 use serde_json::Value;
@@ -27,6 +28,19 @@ const TRACKING_PARAMS: &[&str] = &[
     "fbclid", "gclid", "dclid", "gbraid", "wbraid", "msclkid", "yclid", "twclid", "ttclid", "igshid",
     "mc_cid", "mc_eid", "_hsenc", "_hsmi", "mkt_tok", "oly_enc_id", "oly_anon_id", "vero_id",
 ];
+
+/// WebView2 before this major version doesn't check websites that call programs on this PC
+/// (`FLAGS` in `browser_env.rs`): the blocker refuses those requests itself.
+const CHECKS_LOCAL_SINCE: u32 = 159;
+
+/// `host` is this PC or its own network, written as an address or `localhost`.
+fn is_local(host: &str) -> bool {
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified(),
+        Ok(IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unspecified() || ip.is_unique_local() || ip.is_unicast_link_local(),
+        Err(_) => host == "localhost" || host.ends_with(".localhost"),
+    }
+}
 
 /// `host` and every domain above it (`a.b.com`, `b.com`, `com`).
 fn suffixes(host: &str) -> impl Iterator<Item = &str> {
@@ -103,12 +117,27 @@ pub(super) unsafe fn watch(id: &str, gen: u64, webview: &ICoreWebView2, profile:
         )?,
         Err(_) => webview.AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?,
     }
+    let version = with(|p| p.env.clone()).map(|e| read_pwstr(|p| e.BrowserVersionString(p))).unwrap_or_default();
+    let unchecked = version.split('.').next().and_then(|v| v.parse::<u32>().ok()).is_some_and(|v| v < CHECKS_LOCAL_SINCE);
     let key = id.to_string();
     let requested = WebResourceRequestedEventHandler::create(Box::new(
         move |_, args: Option<ICoreWebView2WebResourceRequestedEventArgs>| {
             let Some(a) = args else { return Ok(()) };
             let req = a.Request()?;
-            let host = url_parts(&read_pwstr(|p| req.Uri(p))).map(|(_, h, _)| h).unwrap_or_default();
+            let host_of = |url: String| url_parts(&url).map(|(_, h, _)| h).unwrap_or_default();
+            let host = host_of(read_pwstr(|p| req.Uri(p)));
+            if unchecked && is_local(&host) {
+                let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
+                a.ResourceContext(&mut context)?;
+                let from = req.Headers().map(|h| read_pwstr(|p| h.GetHeader(w!("Referer"), p))).unwrap_or_default();
+                // A page itself may open there: only what a page loads or calls is refused.
+                if context != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT && !is_local(&host_of(from)) {
+                    if let Some(env) = with(|s| s.env.clone()) {
+                        a.SetResponse(&env.CreateWebResourceResponse(None, 403, w!("Blocked"), w!(""))?)?;
+                    }
+                    return Ok(());
+                }
+            }
             let blocked = blocked_host(&host).then(|| {
                 with(|s| {
                     let page = s.live(&key, gen).map(|x| x.url.clone()).unwrap_or_default();
@@ -154,6 +183,17 @@ mod tests {
         // A name that only starts like YouTube is still the ad host it is.
         assert!(blocked_host("youtube.com.doubleclick.net"));
         assert!(BLOCKLIST.lines().all(|l| l == l.trim() && !l.contains("://")), "one bare host per line");
+    }
+
+    #[test]
+    fn this_pc_and_its_network_are_known_by_address() {
+        for host in ["localhost", "app.localhost", "127.0.0.1", "127.8.8.8", "::1", "0.0.0.0", "10.0.0.5", "172.16.0.1", "172.31.255.1",
+            "192.168.1.1", "169.254.10.10", "fd00::1", "fe80::1"] {
+            assert!(is_local(host), "{host}");
+        }
+        for host in ["example.com", "localhost.example.com", "172.32.0.1", "8.8.8.8", "2606:4700::1111", "10.example.com", ""] {
+            assert!(!is_local(host), "{host}");
+        }
     }
 
     #[test]

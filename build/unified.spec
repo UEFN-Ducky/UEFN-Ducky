@@ -231,6 +231,8 @@ if _appearance_builtin_profiles.is_file():
 _bundled_agent_profiles = FRONTEND / "bundled_agent_profiles.json"
 if _bundled_agent_profiles.is_file():
     _datas.append((str(_bundled_agent_profiles), "frontend"))
+# Account, bank and password pages agents never touch: ui_web/browser_overlay.py reads it.
+_datas.append((str(FRONTEND / "ui_web" / "browser_never_hosts.json"), "frontend/ui_web"))
 # Epic's verse-lsp, when the builder extracted it (scripts/extract_vscode_ext.py): the
 # launcher names this folder to Ducky-Backend (DUCKY_VERSE_LSP_BIN). Without it the app
 # takes the copy from the person's UEFN install, as before.

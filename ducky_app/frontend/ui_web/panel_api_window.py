@@ -310,8 +310,8 @@ class PanelApiWindowMixin:
 
     # ── Browser panes (native WebView2 pinned inside a window; plugin web panes) ──
 
-    def browser_pane_open(self, pane_id: str, url: str = "", wid: str = "", keep: bool = False) -> dict[str, Any]:
-        # ponytail: `keep` (the page's keepLogins) is for the Windows launcher; this window's
+    def browser_pane_open(self, pane_id: str, url: str = "", wid: str = "", logins: str = "") -> dict[str, Any]:
+        # ponytail: `logins` (the Browser's setting) is for the Windows launcher; this window's
         # panes read the pref themselves (browser_overlay.profile_mode).
         from frontend.ui_web import browser_overlay
 

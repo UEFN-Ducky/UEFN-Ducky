@@ -62,7 +62,9 @@ pub(super) fn clear_browsing_data(call_id: &str, kind: &str) -> Option<Value> {
             Err(e) => Some(json!({"ok": false, "error": e.message(), "kinds": kind, "via": "webview2"})),
         };
     }
-    let dir = profile_dir();
+    let Some(dir) = profile_dir() else {
+        return Some(json!({"ok": false, "error": "Ducky is still starting. Try again in a moment.", "kinds": kind}));
+    };
     let busy = with(|p| !p.list.is_empty() || p.env.is_some() || p.env_starting);
     if busy || dir.join("EBWebView").join("DevToolsActivePort").is_file() {
         return Some(json!({

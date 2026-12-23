@@ -9,11 +9,11 @@
 //! `window.__uefnPanelPush({type: "browser_pane_state", ..})`.
 //!
 //! Only http(s) and about: navigations are allowed; Ducky's own UI (loopback on its UI
-//! port or Vite's :5173) is refused, so no shell shows inside itself. Panes run InPrivate
-//! in their own profile folder: nothing a page logs into reaches the disk. With the Browser
-//! pref `keepLogins` (the page passes it to `browser_pane_open`) the first pane of the run
-//! asks Windows Hello and the panes use the saved profile instead (`account_vault.rs`): its
-//! cookie key is on disk only while Ducky runs, and Hello holds it the rest of the time.
+//! port or Vite's :5173) is refused, so no shell shows inside itself. The Browser's pages keep
+//! their logins in a saved profile, one per Ducky account (until Dec 2026 every page was
+//! InPrivate and each restart signed people out). A page is InPrivate, and nothing it logs into reaches the
+//! disk, when the Browser's `logins` setting is `private` (the page passes it to
+//! `browser_pane_open`) and in every other plugin's web pane: those never act as the person.
 //! ponytail: the `enableCdp` pref is not read here (CDP: `UEFN_DUCKY_BROWSER_CDP=1` only).
 //!
 //! Privacy, always on: Edge's Strict tracking prevention, requests to the ad / tracker hosts in
@@ -38,6 +38,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
+use backend::store::account::LOCAL;
 use base64::Engine;
 use serde_json::{json, Value};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
@@ -60,12 +61,15 @@ mod environment;
 mod guard;
 #[path = "browser_info.rs"]
 mod info;
+#[cfg(test)]
+#[path = "browser_live_tests.rs"]
+pub(super) mod live;
 #[path = "browser_logins.rs"]
 mod logins;
 #[path = "browser_shield.rs"]
 mod shield;
 
-use environment::{create_controller, start_env, INIT_FAILED, PRIVATE_FAILED};
+use environment::{create_controller, start_env, INIT_FAILED, SESSION_FAILED};
 use guard::{devtools, is_allowed_url, is_app_ui_url, SELF_EMBED};
 use info::{connection_kind, runtime_info, site_security};
 use logins::clear_browsing_data;
@@ -276,6 +280,17 @@ fn web_error_name(status: COREWEBVIEW2_WEB_ERROR_STATUS) -> String {
     name.to_string()
 }
 
+/// A page of the Browser itself, not of another plugin's web pane.
+fn is_browsers(pane_id: &str) -> bool {
+    pane_id.starts_with("plugin:browser:")
+}
+
+/// Is the page InPrivate? When the Browser's `logins` setting is `private`, and always in
+/// another plugin's web pane.
+pub(super) fn is_private(pane_id: &str, logins: &str) -> bool {
+    logins == "private" || !is_browsers(pane_id)
+}
+
 pub(super) fn arg_str(args: &[Value], i: usize) -> String {
     match args.get(i) {
         Some(Value::String(s)) => s.trim().to_string(),
@@ -317,6 +332,8 @@ struct Pane {
     wid: String,
     /// Bumped per control, so a late callback of a closed control changes nothing.
     gen: u64,
+    /// InPrivate: its logins are gone when the last such page closes.
+    private: bool,
     host: HWND,
     controller: Option<ICoreWebView2Controller>,
     webview: Option<ICoreWebView2>,
@@ -350,6 +367,8 @@ struct Pane {
     last_size: (i32, i32),
     /// Ad and tracker requests blocked since its page started loading.
     blocked: u32,
+    /// What the page was last refused while nobody saw it ("camera", "downloading x.exe").
+    refused: String,
 }
 
 impl Pane {
@@ -369,6 +388,8 @@ impl Pane {
             "visible": self.visible && self.css[2] > 0.0,
             "hidden_why": if self.visible { "" } else { self.hidden_why.as_str() },
             "blocked": self.blocked,
+            "private": self.private,
+            "refused": self.refused,
         })
     }
 
@@ -388,19 +409,15 @@ impl Pane {
 #[derive(Default)]
 struct Panes {
     list: Vec<Pane>,
-    /// One environment for every pane: one browser process, one InPrivate profile folder.
+    /// One environment for every pane: one browser process, one profile folder. Saved and
+    /// InPrivate pages share it, their cookies and storage stay apart.
     env: Option<ICoreWebView2Environment>,
     env_starting: bool,
+    /// Whose profile folder it is: the signed-in Ducky account's id ([`account_is`]).
+    account: Option<String>,
     /// Panes waiting for the environment.
     waiting: Vec<String>,
     next_gen: u64,
-    /// A page asked for the saved-logins profile (`keepLogins`) before the environment started.
-    keep: bool,
-    /// How this run keeps logins, once decided (for the whole run: the environment is one per
-    /// folder): `Some(true)` the saved profile, `Some(false)` InPrivate.
-    saved: Option<bool>,
-    /// Why saved logins stayed locked this run ("" when they didn't).
-    note: String,
     /// Sites the blocker is off for (the Browser's shield button).
     shield_off: HashSet<String>,
 }
@@ -412,6 +429,23 @@ impl Panes {
 
     fn live(&mut self, id: &str, gen: u64) -> Option<&mut Pane> {
         self.list.iter_mut().find(|p| p.id == id && p.gen == gen)
+    }
+
+    /// A pane's control is dead or must close: its late events change nothing any more, and
+    /// [`start`] opens the page it showed with a new one.
+    fn forget_control(&mut self, id: &str) -> Option<(HWND, Option<ICoreWebView2Controller>)> {
+        self.next_gen += 1;
+        let gen = self.next_gen;
+        let x = self.get(id)?;
+        x.gen = gen;
+        x.webview = None;
+        x.ready = false;
+        x.booting = false;
+        x.loading = false;
+        if x.pending_url.is_empty() {
+            x.pending_url = x.url.clone();
+        }
+        Some((x.host, x.controller.take()))
     }
 }
 
@@ -431,7 +465,7 @@ pub(super) fn call(id: &str, name: &str, args: &[Value]) -> bool {
         return false;
     }
     let now = match name {
-        "browser_pane_open" => open(&arg_str(args, 0), &arg_str(args, 1), &arg_str(args, 2), arg_bool(args, 3, false)),
+        "browser_pane_open" => open(&arg_str(args, 0), &arg_str(args, 1), &arg_str(args, 2), &arg_str(args, 3)),
         "browser_pane_set_bounds" => set_bounds(
             &arg_str(args, 0),
             [arg_f64(args, 1), arg_f64(args, 2), arg_f64(args, 3), arg_f64(args, 4)],
@@ -505,13 +539,12 @@ fn push(wid: &str, event: &Value) {
     }
 }
 
-fn open(pid: &str, url: &str, wid: &str, keep: bool) -> Value {
+/// `logins`: the Browser's setting ([`is_private`]). An open page stays the kind it started as.
+fn open(pid: &str, url: &str, wid: &str, logins: &str) -> Value {
     if pid.is_empty() {
         return json!({"ok": false, "error": "pane_id required"});
     }
-    if keep {
-        with(|p| p.keep = true);
-    }
+    let private = is_private(pid, logins);
     let mut target = open_port_url(&normalize_url(url));
     if !target.is_empty() && is_app_ui_url(&target, super::ui_port()) {
         return json!({"ok": false, "error": SELF_EMBED});
@@ -542,6 +575,7 @@ fn open(pid: &str, url: &str, wid: &str, keep: bool) -> Value {
                 id: pid.to_string(),
                 wid,
                 gen: p.next_gen,
+                private,
                 host,
                 controller: None,
                 webview: None,
@@ -567,6 +601,7 @@ fn open(pid: &str, url: &str, wid: &str, keep: bool) -> Value {
                 behind_until: None,
                 last_size: (0, 0),
                 blocked: 0,
+                refused: String::new(),
             })
         });
         start(pid);
@@ -578,6 +613,7 @@ fn open(pid: &str, url: &str, wid: &str, keep: bool) -> Value {
         if x.controller.is_some() || x.booting || x.ready {
             return Some(false);
         }
+        x.private = private;
         x.failed.clear();
         if !target.is_empty() {
             x.pending_url = target.clone();
@@ -789,6 +825,44 @@ fn close(pid: &str) -> Value {
     json!({"ok": true, "closed": closed})
 }
 
+/// Who is signed in to Ducky: the backend's `account` event, at its start and at each change.
+/// The profile is that account's own folder, so on a change every control closes. The old
+/// account's Browser pages go with it; pages opened while nobody was signed in, and other
+/// plugins' pages, open again in the new folder.
+pub(super) fn account_is(id: &str) {
+    let hex = id.strip_prefix("a_").is_some_and(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+    if !hex && id != LOCAL {
+        return; // it names a folder
+    }
+    let (was, waiting) = with(|p| (p.account.replace(id.to_string()), !p.waiting.is_empty()));
+    let Some(was) = was else {
+        if waiting && !with(|p| std::mem::replace(&mut p.env_starting, true)) {
+            start_env();
+        }
+        return;
+    };
+    if was == id {
+        return;
+    }
+    let (gone, stay) = with(|p| {
+        p.env = None;
+        let (gone, stay): (Vec<Pane>, _) = std::mem::take(&mut p.list).into_iter().partition(|x| was != LOCAL && is_browsers(&x.id));
+        p.list = stay;
+        (gone, p.list.iter().map(|x| x.id.clone()).collect::<Vec<_>>())
+    });
+    for pane in gone {
+        destroy(pane);
+    }
+    let old: Vec<_> = with(|p| stay.iter().filter_map(|id| p.forget_control(id)?.1).collect());
+    for control in old {
+        let _ = unsafe { control.Close() };
+    }
+    for id in &stay {
+        push_state(id);
+        start(id);
+    }
+}
+
 fn destroy(pane: Pane) {
     unsafe {
         if let Some(c) = pane.controller {
@@ -958,25 +1032,12 @@ fn fail(id: &str, gen: u64, why: &str) {
 /// Navigate do nothing, the pane stayed blank until Ducky was started again). This pane
 /// forgets its control and the shared environment, and starts again on the page it showed.
 fn browser_gone(id: &str, gen: u64) {
-    let host = with(|p| {
+    let gone = with(|p| {
         p.live(id, gen)?;
         p.env = None;
-        p.next_gen += 1;
-        let next = p.next_gen;
-        let x = p.get(id)?;
-        // A late event of the dead control changes nothing.
-        x.gen = next;
-        x.controller = None;
-        x.webview = None;
-        x.ready = false;
-        x.booting = false;
-        x.loading = false;
-        if x.pending_url.is_empty() {
-            x.pending_url = x.url.clone();
-        }
-        Some(x.host)
+        p.forget_control(id)
     });
-    if let Some(host) = host {
+    if let Some((host, _)) = gone {
         push_state(id);
         unsafe {
             SetTimer(Some(host), RESTART_TIMER, RESTART_AFTER_MS, None);
@@ -1023,7 +1084,7 @@ fn on_controller(id: &str, gen: u64, ctrl: Option<ICoreWebView2Controller>) {
             unsafe {
                 let _ = ctrl.Close();
             }
-            fail(id, gen, PRIVATE_FAILED);
+            fail(id, gen, SESSION_FAILED);
         }
     }
 }
@@ -1041,21 +1102,22 @@ fn read_bool(get: impl FnOnce(*mut BOOL) -> windows::core::Result<()>) -> bool {
     get(&mut b).is_ok() && b.as_bool()
 }
 
-/// Lock the page down and hook its events. None: the session is not the one this run picked
-/// (InPrivate, or the saved profile Hello unlocked): fail closed.
+/// Lock the page down and hook its events. None: it isn't the kind of page (saved or InPrivate)
+/// that was asked for: fail closed.
 unsafe fn wire(id: &str, gen: u64, ctrl: &ICoreWebView2Controller) -> windows::core::Result<Option<ICoreWebView2>> {
     let webview = ctrl.CoreWebView2()?;
-    let saved = with(|p| p.saved == Some(true));
+    let private = with(|p| p.live(id, gen).is_none_or(|x| x.private));
     let Ok(profile) = webview.cast::<ICoreWebView2_13>().and_then(|w| w.Profile()) else {
         return Ok(None);
     };
-    if read_bool(|b| profile.IsInPrivateModeEnabled(b)) == saved {
+    if read_bool(|b| profile.IsInPrivateModeEnabled(b)) != private {
         return Ok(None);
     }
     if let Ok(c2) = ctrl.cast::<ICoreWebView2Controller2>() {
         let _ = c2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR { A: 255, R: 16, G: 16, B: 16 });
     }
     guard::lock_down(&webview)?;
+    guard::watch(id, gen, &webview)?;
     shield::watch(id, gen, &webview, &profile)?;
     let mut token = Default::default();
     let key = id.to_string();
@@ -1118,6 +1180,7 @@ unsafe fn wire(id: &str, gen: u64, ctrl: &ICoreWebView2Controller) -> windows::c
             let hit = with(|s| {
                 s.live(&key, gen).map(|x| {
                     x.blocked = 0;
+                    x.refused.clear();
                     x.failed.clear();
                     x.cert_error.clear();
                     x.cert_error_status.clear();
@@ -1348,6 +1411,16 @@ mod tests {
         assert!(owned("b1", "b1::p2"));
         assert!(!owned("b1", "b10"));
         assert!(!owned("b1", "b1:p2"));
+    }
+
+    #[test]
+    fn only_the_browsers_own_pages_keep_logins() {
+        assert!(!is_private("plugin:browser:browser::t1", "keep"));
+        assert!(!is_private("plugin:browser:browser~2::t1", ""), "kept unless the person chose private");
+        assert!(is_private("plugin:browser:browser::t1", "private"));
+        for other in ["plugin:maps:map", "plugin:browser2:browser", "browser", ""] {
+            assert!(is_private(other, "keep"), "{other}");
+        }
     }
 
     #[test]

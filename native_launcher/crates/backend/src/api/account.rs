@@ -81,12 +81,20 @@ pub(super) async fn save_login(api: &Api, mut login: Value) -> Result<(), String
         }
     }
     if was != now {
+        // The launcher first: the windows open the new account's Browser pages on the next line.
+        tell_launcher(&account::account_id_for(&now));
         crate::plugins::account_changed(&was, &now);
         // Chats are the signed-in account's: every window drops the old account's at once.
         let (chats, folders) = account_rows::owned_ids(store, account::account_id_for(&was)).await.unwrap_or_default();
         api.publish(vec![json!({"type": "duckyos_account_changed", "account": now}), removed(&chats, &folders)]);
     }
     Ok(())
+}
+
+/// Whose Browser pages the launcher shows: each account's website logins are in a folder of
+/// their own. From here, never from a page: a plugin there could name another account.
+fn tell_launcher(id: &str) {
+    crate::launcher_event("account", json!({"id": id}));
 }
 
 /// How long a data key the site did not give waits for the next try (`FETCH_RETRY_S`).
@@ -179,6 +187,16 @@ fn owns_presence() -> bool {
 /// pass runs, and presence starts when signed in ([`owns_presence`]). Parity tests ask
 /// for the pass with `DUCKY_TESTS_SEAL_AT_START`: it seals rows a test laid out meanwhile.
 pub fn settle_at_start(api: Arc<Api>) {
+    {
+        let api = Arc::clone(&api);
+        tokio::spawn(async move {
+            let Ok(store) = api.repos.store().await else { return };
+            // Not `repos.who()`: that one fails while the account's data key isn't here yet.
+            if let Ok(who) = account::current(store).await {
+                tell_launcher(&who.id);
+            }
+        });
+    }
     if owns_presence() {
         let api = Arc::clone(&api);
         tokio::spawn(async move { crate::panel_rest::presence::start(&api).await });

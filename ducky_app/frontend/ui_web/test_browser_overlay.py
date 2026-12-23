@@ -467,6 +467,17 @@ def test_devtools_refuses_sites_the_person_uses(monkeypatch) -> None:
         bo._panes.pop("ev", None)
 
 
+def test_account_and_payment_pages_are_the_persons_only() -> None:
+    """The launcher's own check (api/browser_sites.rs) runs the same table."""
+    import json
+    from pathlib import Path
+
+    from frontend.ui_web import browser_overlay as bo
+
+    table = json.loads(Path(__file__).with_name("test_browser_never_hosts.json").read_text(encoding="utf-8"))
+    assert {url: bo.sensitive_site(url) for url in table} == table
+
+
 def _fake_pane(monkeypatch):
     """A pane on a fake WinForms form (no pythonnet): its control records focus / front / back."""
     import sys

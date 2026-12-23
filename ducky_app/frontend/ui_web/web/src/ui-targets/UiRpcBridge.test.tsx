@@ -145,10 +145,6 @@ describe("which window answers", () => {
     url = "https://mail.google.com/mail/u/0/";
     request("p4", "browser_pane", { fn: "browser_pane_command", args: [pane, "devtools", shot] });
     await waitFor(() => expect(api.ui_rpc_respond).toHaveBeenCalledWith("p4", expect.objectContaining({ ok: false })));
-    localStorage.setItem(pluginPrefsKey(), JSON.stringify({ browser: { agentSites: "*" } }));
-    url = "https://accounts.google.com/signin";  // account pages stay the person's, even with every site allowed
-    request("p5", "browser_pane", { fn: "browser_pane_command", args: [pane, "devtools", shot] });
-    await waitFor(() => expect(api.ui_rpc_respond).toHaveBeenCalledWith("p5", expect.objectContaining({ ok: false })));
     expect(command).not.toHaveBeenCalled();
     request("p6", "browser_pane", { fn: "browser_pane_command", args: [pane, "reload"] });  // plain commands still pass
     await waitFor(() => expect(command).toHaveBeenCalledWith(pane, "reload"));

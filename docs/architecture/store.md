@@ -168,7 +168,7 @@ fails instead of importing into, pruning or migrating the live database.
 ## What never goes in the database
 
 Attachments and screenshots, audio, skill pack markdown, plugin trees, the
-listener source, `verse-lsp/`, `webview2_browser/`, installer caches. Also the
+listener source, `verse-lsp/`, `browser_logins/`, installer caches. Also the
 advisory bootstrap files that run before the DB opens: `ship_stamp.json`,
 `listener/.deploy_stamp`, `panel.pid`.
 

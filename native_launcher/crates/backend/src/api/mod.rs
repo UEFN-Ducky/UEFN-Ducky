@@ -6,6 +6,7 @@
 mod chat_doc;
 pub mod account;
 pub mod app_info;
+pub mod browser_sites;
 pub mod chats;
 pub mod file_history;
 pub mod file_kinds;
