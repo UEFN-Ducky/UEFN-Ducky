@@ -494,6 +494,18 @@ def test_tools_roundtrip_active_project(two_projects):
         project_memory_delete("team-fact")
 
 
+def test_tools_append_takes_content_like_save(two_projects):
+    from backend.tools.uefn.memory import project_memory_append, project_memory_get
+
+    project_memory_append("by-text", "moved to vault 2", author="Scout")
+    project_memory_append("by-content", content="moved to vault 2", author="Scout")
+    by_text = json.loads(project_memory_get("by-text"))["content"]
+    by_content = json.loads(project_memory_get("by-content"))["content"]
+    assert "moved to vault 2" in by_text and "moved to vault 2" in by_content
+    with pytest.raises(ValueError, match=r"project_memory_append\(name, text, author\): text is missing"):
+        project_memory_append("by-neither", author="Scout")
+
+
 def test_tools_write_another_projects_memory(two_projects):
     from backend.tools.uefn.memory import project_memory_append, project_memory_get, project_memory_save
 

@@ -490,7 +490,11 @@ async fn project_memory_append(args: Value, _who: Value) -> Value {
         Ok(r) => r,
         Err(e) => return error("project_memory_append", e),
     };
-    let [name, said, author] = ["name", "text", "author"].map(|k| arg_str(&args, k));
+    let said = match appended_text(&args) {
+        Ok(said) => said,
+        Err(e) => return error("project_memory_append", e),
+    };
+    let [name, author] = ["name", "author"].map(|k| arg_str(&args, k));
     match async { memory::append_entry(store().await?, &name, &said, &author, "", &root).await }.await {
         Ok(appended) => {
             let mut result = Fields::from_iter([("ok".to_string(), json!(true))]);
@@ -499,6 +503,13 @@ async fn project_memory_append(args: Value, _who: Value) -> Value {
         }
         Err(e) => error("project_memory_append", e),
     }
+}
+
+/// The note to append: `text`, else `content` (the name `project_memory_save` uses, which
+/// agents carry over), else an error that shows the call.
+fn appended_text(args: &Value) -> Result<String, String> {
+    let said = ["text", "content"].map(|k| arg_str(args, k)).into_iter().find(|v| !v.trim().is_empty());
+    said.ok_or_else(|| "project_memory_append(name, text, author): text is missing (content= works too)".to_string())
 }
 
 async fn project_memory_delete(args: Value, _who: Value) -> Value {
@@ -521,6 +532,17 @@ mod tests {
     fn named_projects_and_chat_scopes_run_here() {
         assert!(runs_here("project_memory_get", &json!({"project": "Some Island Name"})));
         assert!(runs_here("ducky_skills_set_pack", &json!({"scope": "chat", "chat_id": "c1"})));
+    }
+
+    #[test]
+    fn append_reads_text_or_content() {
+        let both = |k: &str| appended_text(&json!({"name": "n", k: "moved to vault 2"}));
+        assert_eq!(both("text"), Ok("moved to vault 2".to_string()));
+        assert_eq!(both("content"), both("text"));
+        assert_eq!(appended_text(&json!({"text": "t", "content": "c"})), Ok("t".to_string()));
+        assert_eq!(appended_text(&json!({"text": "", "content": "c"})), Ok("c".to_string()));
+        let missing = appended_text(&json!({"name": "n"})).unwrap_err();
+        assert!(missing.starts_with("project_memory_append(name, text, author): text is missing"), "{missing}");
     }
 
     #[test]

@@ -101,15 +101,24 @@ def project_memory_save(
 
 @plugin_mcp_tool("uefn")
 def project_memory_append(
-    name: str, text: str, author: str = "", project: str = "", pretty: bool = False
+    name: str,
+    text: str = "",
+    author: str = "",
+    project: str = "",
+    pretty: bool = False,
+    content: str = "",
 ) -> str:
     """Append a timestamped note to a memory entry (created if missing). Does not rewrite the entry.
 
     Use to extend an existing topic without rewriting it. Keep notes short and factual.
+    The note is `text`; `content` (as in project_memory_save) works too.
     `project` as in project_memory_save (empty = the selected project). A full entry
     rolls over to its next sub-entry; the reply's `rolled_over` names it.
     """
-    result = append_entry(name, text, author=author, project_root=_read_root(project))
+    said = text if (text or "").strip() else (content or "")
+    if not said.strip():
+        raise ValueError("project_memory_append(name, text, author): text is missing (content= works too)")
+    result = append_entry(name, said, author=author, project_root=_read_root(project))
     return tool_json({"ok": True, **result}, pretty=pretty)
 
 
