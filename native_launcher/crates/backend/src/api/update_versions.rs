@@ -273,9 +273,17 @@ pub const UNINSTALLER_EXE: &str = "Uninstall UEFN Ducky.exe";
 /// The programs Setup puts in the install folder, which updates never rewrite (they only add
 /// version folders): the starter that shortcuts, the Run key and `uefn-ducky://` open, its
 /// older name, the backend and the uninstaller. PCs set up with 1.2.544 kept starting its
-/// unsigned starter. `true`: copied in even when the install has none (a starter an
-/// antivirus took comes back, or the next start from a shortcut fails).
-const INSTALL_FILES: [(&str, bool); 4] = [(APP_EXE, true), ("Ducky-Launcher.exe", false), ("Ducky-Backend.exe", false), (UNINSTALLER_EXE, true)];
+/// unsigned starter; and the one DLL the launcher loads, as `LAUNCHER_FILES` had it.
+/// Second: copied in even when the install has none (a starter an antivirus took comes back,
+/// or the next start from a shortcut fails). Third: a program of ours, so only a Windows
+/// program signed by the publisher replaces it (the DLL is Microsoft's).
+const INSTALL_FILES: [(&str, bool, bool); 5] = [
+    (APP_EXE, true, true),
+    ("Ducky-Launcher.exe", false, true),
+    ("Ducky-Backend.exe", false, true),
+    (UNINSTALLER_EXE, true, true),
+    ("WebView2Loader.dll", false, false),
+];
 
 /// `install_health`'s folder in the app data folder: `install_health.json` (the install's
 /// programs as the last ready start saw them, and the problem already told), its log, and
@@ -439,7 +447,7 @@ fn keep_good_copy(install: &Path, health: &Path) -> bool {
     if !exe_ok(&src) || fs::read(&good).is_ok_and(|kept| kept == data) || fs::create_dir_all(health.join("good")).is_err() {
         return false;
     }
-    swap_in(&data, &good, &good.with_file_name(format!("{LAUNCHER_EXE}.old"))).is_ok()
+    swap_in(&data, &good, &good.with_file_name(format!("{LAUNCHER_EXE}.old")), None).is_ok()
 }
 
 /// `install_health.after_ready` and `record("ready")`: log what the refresh replaced, keep
@@ -501,21 +509,49 @@ fn targets(own: &Path, info: &Value, versions: &Versions) -> Option<PathBuf> {
 }
 
 /// Replace each of [`INSTALL_FILES`] in `install` that differs from `own`'s, when `own`'s is
-/// a Windows program and `signed`. Returns the names replaced; a failure leaves that file as
-/// it was (a folder that can't be written keeps every file).
+/// a Windows program and `signed` (`WebView2Loader.dll`, Microsoft's, needs neither). Returns
+/// the names replaced; a failure leaves that file as it was (a folder that can't be written
+/// keeps every file).
 fn refresh_folder(own: &Path, install: &Path, signed: &dyn Fn(&Path) -> bool) -> Vec<&'static str> {
+    refresh_files(own, install, signed, &read_file)
+}
+
+fn read_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    fs::read(path)
+}
+
+/// [`refresh_folder`], with the reads through `read`. Each start after the first finds
+/// every file the size and modified time of its source (a copy takes its source's time), and
+/// reads nothing: these are several hundred MB while the window loads. The same size at
+/// another time is compared once; equal bytes then get the source's time.
+fn refresh_files(own: &Path, install: &Path, signed: &dyn Fn(&Path) -> bool, read: &dyn Fn(&Path) -> std::io::Result<Vec<u8>>) -> Vec<&'static str> {
     let mut done = Vec::new();
-    for (name, add) in INSTALL_FILES {
+    for (name, add, exe) in INSTALL_FILES {
         let (src, dst, old) = (own.join(name), install.join(name), install.join(format!("{name}.old")));
         let _ = fs::remove_file(&old); // set aside by the last refresh while it ran
-        if !src.is_file() || (!add && !dst.is_file()) {
+        let (Ok(source), installed) = (fs::metadata(&src), fs::metadata(&dst).ok()) else { continue };
+        if !source.is_file() || (!add && !installed.as_ref().is_some_and(fs::Metadata::is_file)) {
             continue;
         }
-        let Ok(data) = fs::read(&src) else { continue };
-        if !data.starts_with(b"MZ") || fs::read(&dst).is_ok_and(|now| now == data) || !signed(&src) {
+        let time = source.modified().ok();
+        let same_size = installed.as_ref().is_some_and(|installed| installed.len() == source.len());
+        if same_size && time.is_some() && installed.as_ref().and_then(|installed| installed.modified().ok()) == time {
             continue;
         }
-        match swap_in(&data, &dst, &old) {
+        let Ok(data) = read(&src) else { continue };
+        if exe && !data.starts_with(b"MZ") {
+            continue;
+        }
+        if same_size && read(&dst).is_ok_and(|now| now == data) {
+            if let Some(time) = time {
+                let _ = stamp(&dst, time);
+            }
+            continue;
+        }
+        if exe && !signed(&src) {
+            continue;
+        }
+        match swap_in(&data, &dst, &old, time) {
             Ok(()) => done.push(name),
             Err(error) => eprintln!("install refresh: could not replace {}: {error}", dst.display()),
         }
@@ -523,24 +559,41 @@ fn refresh_folder(own: &Path, install: &Path, signed: &dyn Fn(&Path) -> bool) ->
     done
 }
 
+/// Give `path` the modified time `time`. Only its attributes are opened, which Windows
+/// allows on a running EXE.
+fn stamp(path: &Path, time: std::time::SystemTime) -> std::io::Result<()> {
+    let mut open = fs::OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        open.access_mode(0x0100); // FILE_WRITE_ATTRIBUTES
+    }
+    #[cfg(not(windows))]
+    open.write(true);
+    open.open(path)?.set_modified(time)
+}
+
 /// Never writes over `dst` in place (a half-copied starter and Ducky won't start): the bytes
 /// go to this process's own name, are flushed and read back, and only then take the name. A
 /// running EXE can be renamed but not replaced, so it moves aside to `old` first, and comes
-/// back when the swap fails.
-fn swap_in(data: &[u8], dst: &Path, old: &Path) -> std::io::Result<()> {
+/// back when the swap fails. `time`: the copy's modified time (its source's).
+fn swap_in(data: &[u8], dst: &Path, old: &Path, time: Option<std::time::SystemTime>) -> std::io::Result<()> {
     let tmp = dst.with_file_name(format!("{}.{}.new", dst.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
-    let swapped = copy_then_rename(data, &tmp, dst, old);
+    let swapped = copy_then_rename(data, &tmp, dst, old, time);
     if swapped.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     swapped
 }
 
-fn copy_then_rename(data: &[u8], tmp: &Path, dst: &Path, old: &Path) -> std::io::Result<()> {
+fn copy_then_rename(data: &[u8], tmp: &Path, dst: &Path, old: &Path, time: Option<std::time::SystemTime>) -> std::io::Result<()> {
     use std::io::Write;
     {
         let mut file = fs::File::create(tmp)?;
         file.write_all(data)?;
+        if let Some(time) = time {
+            file.set_modified(time)?;
+        }
         file.sync_all()?;
     }
     if fs::read(tmp)? != data {
@@ -761,13 +814,25 @@ pub(crate) mod tests {
         for folder in [&own, &install] {
             fs::create_dir_all(folder.join("host")).unwrap();
         }
-        for (file, _) in INSTALL_FILES {
+        for (file, _, _) in INSTALL_FILES.iter().filter(|row| row.2) {
             fs::write(own.join(file), format!("MZ new {file}")).unwrap();
         }
         for file in [APP_EXE, "Ducky-Launcher.exe", "Ducky-Backend.exe"] {
-            fs::write(install.join(file), format!("MZ old {file}")).unwrap();
+            write_old(&install.join(file), format!("MZ old {file}").as_bytes());
         }
         (versions, own, install)
+    }
+
+    /// A file written long ago: its time never equals a fresh source's, even where the
+    /// clock is coarse and both are written in the same tick.
+    fn write_old(path: &Path, data: &[u8]) {
+        fs::write(path, data).unwrap();
+        let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        fs::OpenOptions::new().write(true).open(path).unwrap().set_modified(long_ago).unwrap();
+    }
+
+    fn modified(path: &Path) -> std::time::SystemTime {
+        fs::metadata(path).unwrap().modified().unwrap()
     }
 
     fn installed(install: &Path) -> Value {
@@ -780,7 +845,7 @@ pub(crate) mod tests {
         fs::write(install.join("Ducky-Launcher.exe.old"), b"MZ set aside last time").unwrap();
         let done = refresh_folder(&own, &install, &|_| true);
         assert_eq!(done, [APP_EXE, "Ducky-Launcher.exe", "Ducky-Backend.exe", UNINSTALLER_EXE]);
-        for (file, _) in INSTALL_FILES {
+        for (file, _, _) in INSTALL_FILES.iter().filter(|row| row.2) {
             assert_eq!(fs::read(install.join(file)).unwrap(), fs::read(own.join(file)).unwrap(), "{file}");
         }
         assert!(!install.join("Ducky-Launcher.exe.old").exists(), "the last refresh's leftover goes");
@@ -1007,5 +1072,75 @@ pub(crate) mod tests {
         assert_eq!(fs::read(install.join(APP_EXE)).unwrap(), program(3));
         assert!(fs::read_to_string(health.join(HEALTH_LOG)).unwrap().contains("\"refreshed\""));
         let _ = fs::remove_dir_all(versions.root.parent().unwrap());
+    }
+
+    /// `refresh_files` with every read and signature question counted: (replaced, reads, asked).
+    fn counted(own: &Path, install: &Path) -> (Vec<&'static str>, usize, usize) {
+        let (reads, asked) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let read = |path: &Path| {
+            reads.set(reads.get() + 1);
+            fs::read(path)
+        };
+        let signed = |_: &Path| {
+            asked.set(asked.get() + 1);
+            true
+        };
+        let done = refresh_files(own, install, &signed, &read);
+        (done, reads.get(), asked.get())
+    }
+
+    #[test]
+    fn a_second_start_reads_nothing_and_asks_for_no_signature() {
+        let (versions, own, install) = install_pair("second-start");
+        let (done, reads, asked) = counted(&own, &install);
+        assert_eq!(done, [APP_EXE, "Ducky-Launcher.exe", "Ducky-Backend.exe", UNINSTALLER_EXE]);
+        assert!(reads > 0 && asked == 4, "{reads} {asked}");
+        for file in done {
+            assert_eq!(modified(&install.join(file)), modified(&own.join(file)), "{file} takes its source's time");
+        }
+        assert_eq!(counted(&own, &install), (vec![], 0, 0), "the same size and time: nothing read, nothing asked");
+        let _ = fs::remove_dir_all(versions.root.parent().unwrap());
+    }
+
+    #[test]
+    fn the_same_bytes_at_another_time_are_read_once_and_a_change_still_lands() {
+        let root = temp("same-bytes").root.parent().unwrap().to_path_buf();
+        let (own, install) = (root.join("own"), root.join("install"));
+        for folder in [&own, &install] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        let backend = "Ducky-Backend.exe";
+        fs::write(own.join(backend), b"MZ same").unwrap();
+        write_old(&install.join(backend), b"MZ same"); // Setup's copy: equal bytes, its own time
+        assert_eq!(counted(&own, &install), (vec![], 2, 0), "compared once, nothing to replace");
+        assert_eq!(modified(&install.join(backend)), modified(&own.join(backend)), "and given the source's time");
+        assert_eq!(counted(&own, &install), (vec![], 0, 0), "never read again");
+        // A new version: other bytes of the same size, at another time.
+        write_old(&own.join(backend), b"MZ diff");
+        fs::OpenOptions::new().write(true).open(own.join(backend)).unwrap().set_modified(std::time::SystemTime::now()).unwrap();
+        assert_eq!(counted(&own, &install), (vec![backend], 2, 1));
+        assert_eq!(fs::read(install.join(backend)).unwrap(), b"MZ diff");
+        // Another size is never compared: the source is read, the install's copy isn't.
+        fs::write(own.join(backend), b"MZ longer now").unwrap();
+        assert_eq!(counted(&own, &install), (vec![backend], 1, 1));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_webview_loader_follows_without_a_signature_only_where_the_install_has_one() {
+        let root = temp("webview").root.parent().unwrap().to_path_buf();
+        let (own, install) = (root.join("own"), root.join("install"));
+        for folder in [&own, &install] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        let dll = "WebView2Loader.dll";
+        fs::write(own.join(dll), b"a new loader").unwrap();
+        assert_eq!(counted(&own, &install), (vec![], 0, 0), "the install has none: nothing read or added");
+        assert!(!install.join(dll).exists());
+        write_old(&install.join(dll), b"the old loader");
+        assert_eq!(counted(&own, &install), (vec![dll], 1, 0), "Microsoft's file: no MZ or publisher rule");
+        assert_eq!(fs::read(install.join(dll)).unwrap(), b"a new loader");
+        assert_eq!(counted(&own, &install), (vec![], 0, 0));
+        let _ = fs::remove_dir_all(&root);
     }
 }
