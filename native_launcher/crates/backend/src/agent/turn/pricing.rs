@@ -30,6 +30,10 @@ pub struct Gateways {
 #[derive(Default, Clone)]
 pub struct Models(HashMap<(String, String), Value>);
 
+/// Ollama's own default window: many local models hold 8k to 32k, so an unknown one is
+/// assumed small; assuming large let the first message overflow it.
+pub const OLLAMA_UNKNOWN_WINDOW: i64 = 8_192;
+
 const KNOWN: [&str; 7] = ["anthropic", "openai", "gemini", "ollama", "cursor", "kimi", "spacexai"];
 const PREFERRED: [&str; 7] = ["ollama", "anthropic", "openai", "gemini", "kimi", "spacexai", "cursor"];
 
@@ -69,11 +73,15 @@ impl Models {
         self.0.get(&(provider, model))
     }
 
-    /// `context_limit_for_model`: the listed window, None when unknown. An empty
-    /// provider is Settings → agent_provider (`default_provider`).
+    /// `context_limit_for_model`: the listed window (a local model's `context_limit`, as
+    /// its plugin reports it), None when unknown; an Ollama model not listed with one is
+    /// [`OLLAMA_UNKNOWN_WINDOW`]. An empty provider is Settings → agent_provider
+    /// (`default_provider`).
     pub fn context_limit(&self, model: &str, provider: &str, default_provider: &str) -> Option<i64> {
         let provider = if provider.trim().is_empty() { default_provider } else { provider };
-        self.info(provider, model).map(|row| int(&row["context_limit"])).filter(|n| *n != 0)
+        let listed = self.info(provider, model).map(|row| int(&row["context_limit"])).filter(|n| *n > 0);
+        let local = provider.trim().eq_ignore_ascii_case("ollama") && !model.trim().is_empty();
+        listed.or(local.then_some(OLLAMA_UNKNOWN_WINDOW))
     }
 
     /// `price_for_model`: (input, cached input, output, cache write) per 1M tokens.
@@ -218,6 +226,21 @@ mod tests {
         assert_eq!(m.resolve_provider("gpt-5", "", &gw), "openai");
         assert_eq!(high_water(80_000, Some(32768)), 21299);
         assert_eq!(high_water(80_000, None), 80_000);
+    }
+
+    #[test]
+    fn an_unknown_local_model_is_assumed_small_and_a_reported_size_wins() {
+        let m = models();
+        let unknown = m.context_limit("mystery:7b", "ollama", "");
+        assert_eq!(unknown, Some(OLLAMA_UNKNOWN_WINDOW));
+        assert_eq!(high_water(80_000, unknown), 5324, "65% of 8,192");
+        assert_eq!(m.context_limit("mystery:7b", "", "Ollama"), Some(8192), "the default gateway counts too");
+        assert_eq!(m.context_limit("qwen3:latest", "ollama", ""), Some(32768), "the size the plugin listed");
+        let zero = Models::from_doc(&json!({"ollama": [{"id": "tiny", "context_limit": 0}]}));
+        assert_eq!(zero.context_limit("tiny", "ollama", ""), Some(8192), "a size of 0 is no size");
+        assert_eq!(m.context_limit("mystery", "openai", ""), None, "an unknown cloud model stays unknown");
+        assert_eq!(high_water(80_000, m.context_limit("mystery", "openai", "")), 80_000);
+        assert_eq!(m.context_limit("", "ollama", ""), None, "no model, no window");
     }
 
     #[test]
