@@ -122,13 +122,28 @@ pub fn model_picture(raw: &[u8], suffix: &str, name: &str, side: u32) -> Result<
     Ok((jpg_bytes, "image/jpeg"))
 }
 
+/// UEFN's `Saved/DuckyPreviews`: the asset pictures Ducky's preview plugin renders there
+/// (`preview_asset`, `capture_asset_image`). None without a local app data folder.
+fn uefn_previews_dir() -> Option<PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?;
+    Some(PathBuf::from(local).join("UnrealEditorFortnite").join("Saved").join("DuckyPreviews"))
+}
+
 /// A picture Ducky made in its own data folder `data` (tool captures and their subfolders,
-/// plugin renders, this chat's sandbox). Pictures only, never the keys and databases beside
-/// them; chat files stay with `Access::chat_file`, another chat's sandbox stays out.
-fn own_picture(raw: &str, data: &Path, conv_id: &str) -> Option<PathBuf> {
+/// plugin renders, this chat's sandbox) or in UEFN's `previews` folder. Pictures only, never
+/// the keys and databases beside them; chat files stay with `Access::chat_file`, another
+/// chat's sandbox stays out. A relative path is the open project's, never one of these:
+/// resolved against the app's own folder (inside `data`) it would hide the project's file.
+fn own_picture(raw: &str, data: &Path, previews: Option<&Path>, conv_id: &str) -> Option<PathBuf> {
+    if !Path::new(raw).is_absolute() {
+        return None;
+    }
     let full = resolved(Path::new(raw));
     if suffix(&full.to_string_lossy()).is_empty() {
         return None;
+    }
+    if previews.is_some_and(|dir| crate::files::paths::rel_from_root(&full, dir).is_some_and(|rel| rel != ".")) {
+        return Some(full);
     }
     let rel = crate::files::paths::rel_from_root(&full, data)?;
     let mut parts = rel.split('/');
@@ -141,7 +156,7 @@ fn own_picture(raw: &str, data: &Path, conv_id: &str) -> Option<PathBuf> {
 
 /// `raw` is a picture Ducky made in its own data folder, which `view_image` opens where it is.
 pub fn is_own_picture(raw: &str, conv_id: &str) -> bool {
-    own_picture(raw, &crate::app_data_dir(), conv_id).is_some()
+    own_picture(raw, &crate::app_data_dir(), uefn_previews_dir().as_deref(), conv_id).is_some()
 }
 
 /// `_image_path`: the picture's full path, or why it can't be read.
@@ -156,7 +171,7 @@ async fn image_path(raw: &str, who: &Value) -> Result<PathBuf, String> {
     let access = Access::of(who).await?;
     let full = match access.chat_file(raw)? {
         Some(p) => p,
-        None => match own_picture(raw, &crate::app_data_dir(), &access.conv_id) {
+        None => match own_picture(raw, &crate::app_data_dir(), uefn_previews_dir().as_deref(), &access.conv_id) {
             Some(p) => p,
             None => access.resolve(raw)?,
         },
@@ -228,18 +243,42 @@ mod tests {
     fn ducky_s_own_pictures_in_app_data_are_read_and_nothing_else() {
         let data = std::env::temp_dir().join("ducky-view-image-test");
         let at = |rel: &str| data.join(rel).to_string_lossy().into_owned();
-        assert!(own_picture(&at("tool_captures/shot.png"), &data, "c1").is_some());
-        assert!(own_picture(&at("tool_captures/uefn/sub/shot.png"), &data, "c1").is_some());
-        assert!(own_picture(&at("sandboxes/c1/work/out.jpg"), &data, "c1").is_some());
+        assert!(own_picture(&at("tool_captures/shot.png"), &data, None, "c1").is_some());
+        assert!(own_picture(&at("tool_captures/uefn/sub/shot.png"), &data, None, "c1").is_some());
+        assert!(own_picture(&at("sandboxes/c1/work/out.jpg"), &data, None, "c1").is_some());
         // Not a picture: the keys and databases in app data stay out.
-        assert!(own_picture(&at("tool_captures/notes.json"), &data, "c1").is_none());
-        assert!(own_picture(&at("settings.db"), &data, "c1").is_none());
+        assert!(own_picture(&at("tool_captures/notes.json"), &data, None, "c1").is_none());
+        assert!(own_picture(&at("settings.db"), &data, None, "c1").is_none());
         // Another chat's attachment or sandbox stays out.
-        assert!(own_picture(&at("chats/projects/p/conversations/c2/attachments/a.png"), &data, "c1").is_none());
-        assert!(own_picture(&at("sandboxes/c2/work/out.png"), &data, "c1").is_none());
-        assert!(own_picture(&at("sandboxes/c1/work/out.png"), &data, "").is_none());
+        assert!(own_picture(&at("chats/projects/p/conversations/c2/attachments/a.png"), &data, None, "c1").is_none());
+        assert!(own_picture(&at("sandboxes/c2/work/out.png"), &data, None, "c1").is_none());
+        assert!(own_picture(&at("sandboxes/c1/work/out.png"), &data, None, "").is_none());
         // Outside app data.
-        assert!(own_picture(&std::env::temp_dir().join("elsewhere.png").to_string_lossy(), &data, "c1").is_none());
+        assert!(own_picture(&std::env::temp_dir().join("elsewhere.png").to_string_lossy(), &data, None, "c1").is_none());
+    }
+
+    #[test]
+    fn a_relative_path_is_the_project_s_even_when_the_app_runs_inside_app_data() {
+        // The installed app runs from <app data>/versions/app-<v>, so the process folder is
+        // inside app data: `.ducky/handover/x.png` used to be taken as Ducky's own picture
+        // there and answered "No such picture" while the project held it (Dec 23).
+        let here = std::env::current_dir().unwrap();
+        assert!(own_picture(".ducky/handover/look_street.png", &here, None, "c1").is_none());
+        assert!(own_picture("shots/look.png", &here, None, "c1").is_none());
+        assert!(own_picture(&here.join("shots/look.png").to_string_lossy(), &here, None, "c1").is_some());
+    }
+
+    #[test]
+    fn uefn_previews_ducky_rendered_are_read_and_nothing_else_in_uefn_s_saved() {
+        let saved = std::env::temp_dir().join("ducky-view-image-uefn").join("Saved");
+        let previews = saved.join("DuckyPreviews");
+        let data = std::env::temp_dir().join("ducky-view-image-test");
+        let shot = previews.join("capture_1febde550d7949ab8bb9a4708ff12031.png");
+        assert!(own_picture(&shot.to_string_lossy(), &data, Some(&previews), "c1").is_some());
+        // Pictures only, and only in that folder: UEFN's logs and other pictures stay out.
+        assert!(own_picture(&previews.join("index.json").to_string_lossy(), &data, Some(&previews), "c1").is_none());
+        assert!(own_picture(&saved.join("Screenshots/shot.png").to_string_lossy(), &data, Some(&previews), "c1").is_none());
+        assert!(own_picture(&shot.to_string_lossy(), &data, None, "c1").is_none());
     }
 
     #[test]
