@@ -237,9 +237,10 @@ fn own_methods() -> HashMap<&'static str, Method> {
 mod tests {
     #[test]
     fn every_method_here_is_in_the_contract() {
-        // Rust-only: the workflow runner's own call (agent_host::play); PanelApi has no such
-        // method, so api_contract.json (generated from PanelApi) can't list it.
-        const RUST_ONLY: [&str; 1] = ["workflow_uefn_step"];
+        // Rust-only: the workflow runner's own call (agent_host::play) and the plugin host's
+        // `get_editor_state`; PanelApi has no such methods, so api_contract.json (generated
+        // from PanelApi) can't list them.
+        const RUST_ONLY: [&str; 2] = ["workflow_uefn_step", "get_editor_state"];
         for name in super::methods().keys().filter(|name| !RUST_ONLY.contains(name)) {
             assert!(super::router::in_contract(name), "{name} is not in api_contract.json");
         }

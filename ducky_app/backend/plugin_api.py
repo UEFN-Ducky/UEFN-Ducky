@@ -573,8 +573,8 @@ _NAMES: dict[str, tuple[str, str | None]] = {
     # frontend.ui_web.verse_editor.agent_sync
     "file_edit_meta_for_stream": ("frontend.ui_web.verse_editor.agent_sync", "file_edit_meta_for_stream"),
     "seed_before_edit": ("frontend.ui_web.verse_editor.agent_sync", "seed_before_edit"),
-    # frontend.ui_web.verse_editor.editor_state_registry
-    "get_state": ("frontend.ui_web.verse_editor.editor_state_registry", "get_state"),
+    # backend.uefn_plugins.plugin_host.editor_state (the window reports to Ducky-Backend)
+    "get_state": ("backend.uefn_plugins.plugin_host.editor_state", "get_state"),
     # frontend.ui_web.verse_editor.panel_events
     "push_agent_event": ("frontend.ui_web.verse_editor.panel_events", "push_agent_event"),
     # frontend.update_network

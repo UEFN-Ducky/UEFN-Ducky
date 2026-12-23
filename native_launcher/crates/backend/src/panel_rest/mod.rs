@@ -41,6 +41,8 @@ pub fn methods() -> HashMap<&'static str, Method> {
         workspace::get_editor_workspace => Anyone,
         workspace::save_editor_workspace => Anyone,
         workspace::report_editor_state => Anyone,
+        // The plugin host's question, over loopback: a tab's cursor never leaves this PC.
+        workspace::get_editor_state => ThisPc,
         workspace::remote_deny_methods => Anyone,
         panel::ui_rpc_respond => Anyone,
         panel::ui_rpc_pending_questions => Anyone,

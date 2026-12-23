@@ -22,7 +22,6 @@ verse_editor/agent_sync.rs::build_file_edit_meta | test: only the parity probe a
 verse_editor/agent_sync.rs::clear | test: only the parity probe's "clear" empties the cache
 verse_editor/agent_sync.rs::clear_state | test: only the parity probe's "clear" and "clear_state"
 verse_editor/agent_sync.rs::file_edit_meta_for_stream | host: coding agents' rows get their file edit from Python's own copy, backend/plugin_api.py file_edit_meta_for_stream (called by the agent plugins' adapters, e.g. claude_code_adapter.py, codex_adapter.py)
-verse_editor/agent_sync.rs::get_state | lost: the Vim plugin's agent tool workspace_editor_get_state (cursor, selection, vim mode) always finds nothing; the editor now reports its state to Rust (panel_rest/workspace.rs report_editor_state), while the plugin reads Python's editor_state_registry through backend/plugin_api.py get_state, which nothing fills since panel_api_window.report_editor_state stopped running
 verse_editor/agent_sync.rs::probe | test: the parity test routes
 verse_editor/agent_sync.rs::project_path_from_args | test: only the parity probe's "project_path"
 verse_editor/diagnostics.rs::for_ui | old: api/verse.rs calls for_ui_with_build, which this only wraps with no build time

@@ -145,6 +145,13 @@ pub async fn report_editor_state(_api: Arc<Api>, args: Fields) -> Result<Value, 
     Ok(Value::Null)
 }
 
+/// The tab's last reported state, for the plugin host's `plugin_api.get_state` (the Vim
+/// plugin's agent tool); null when no editor reported one.
+pub async fn get_editor_state(_api: Arc<Api>, args: Fields) -> Result<Value, String> {
+    let path = args.get("relative_path").map(pystr).unwrap_or_default();
+    Ok(agent_sync::get_state(&path).unwrap_or(Value::Null))
+}
+
 // ------------------------------------------------------------------ editor tabs per project
 
 fn nonblank(value: &Value) -> Option<&str> {
@@ -358,6 +365,22 @@ mod tests {
         }
         assert!(denied.windows(2).all(|pair| pair[0] < pair[1]), "the deny list is not sorted and unique");
         assert!(!denied.contains(&"get_workspace_dock"));
+    }
+
+    #[tokio::test]
+    async fn a_reported_editor_state_comes_back_and_an_unknown_tab_has_none() {
+        let api = Api::new(Arc::new(crate::store::http::Repos::new(std::env::temp_dir())), std::collections::HashMap::new());
+        let path = format!("Content/Vim-{}.verse", crate::api::uuid4());
+        let state = json!({"line": 3, "column": 7, "vimMode": "insert"});
+        let report = Fields::from_iter([("relative_path".to_string(), json!(path)), ("state".to_string(), state.clone())]);
+        report_editor_state(Arc::clone(&api), report).await.unwrap();
+        // The path as another caller spells it: case and slashes don't matter.
+        let asked = Fields::from_iter([("relative_path".to_string(), json!(path.to_lowercase().replace('/', "\\")))]);
+        assert_eq!(get_editor_state(Arc::clone(&api), asked).await.unwrap(), state);
+        let unknown = Fields::from_iter([("relative_path".to_string(), json!("Content/never-open.verse"))]);
+        assert_eq!(get_editor_state(Arc::clone(&api), unknown).await.unwrap(), Value::Null);
+        assert_eq!(get_editor_state(api, Fields::new()).await.unwrap(), Value::Null);
+        assert_eq!(crate::api::methods()["get_editor_state"].reach, crate::api::Reach::ThisPc);
     }
 
     #[test]
