@@ -116,9 +116,72 @@ pub mod recover {
         }
     }
 
+    /// A window's one WebView2 control. Making a new one ([`Slot::begin`]) hands back the live
+    /// one to close, and a control asked for earlier that only arrives now is refused
+    /// ([`Slot::attach`]): a rebuilt window never ends up with two controls (two pages, two
+    /// sets of handlers answering one call).
+    #[derive(Debug)]
+    pub struct Slot<T> {
+        gen: u64,
+        live: Option<T>,
+    }
+
+    impl<T> Default for Slot<T> {
+        fn default() -> Self {
+            Slot { gen: 0, live: None }
+        }
+    }
+
+    impl<T> Slot<T> {
+        /// A new control is being made: its generation, and the live one to close.
+        pub fn begin(&mut self) -> (u64, Option<T>) {
+            self.gen += 1;
+            (self.gen, self.live.take())
+        }
+
+        /// The control asked for as `gen` is still the one wanted.
+        pub fn is_current(&self, gen: u64) -> bool {
+            gen == self.gen
+        }
+
+        /// The control made for `gen` arrived. Err (close it): a newer one was asked for, or
+        /// this generation already has its control.
+        pub fn attach(&mut self, gen: u64, control: T) -> Result<(), T> {
+            if gen != self.gen || self.live.is_some() {
+                return Err(control);
+            }
+            self.live = Some(control);
+            Ok(())
+        }
+
+        pub fn get(&self) -> Option<&T> {
+            self.live.as_ref()
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn creating_twice_leaves_one_control() {
+            let mut slot = Slot::default();
+            let (first, old) = slot.begin();
+            assert_eq!(old, None);
+            assert_eq!(slot.attach(first, "a"), Ok(()));
+            // The browser died: a rebuild hands back the dead control to close.
+            let (second, old) = slot.begin();
+            assert_eq!(old, Some("a"));
+            assert_eq!(slot.get(), None);
+            // Rebuilt again before the second arrived: the second is stale when it comes.
+            let (third, _) = slot.begin();
+            assert!(!slot.is_current(second));
+            assert_eq!(slot.attach(second, "b"), Err("b"));
+            assert_eq!(slot.attach(third, "c"), Ok(()));
+            // One generation never gets a second control.
+            assert_eq!(slot.attach(third, "d"), Err("d"));
+            assert_eq!(slot.get(), Some(&"c"));
+        }
 
         #[test]
         fn each_kind_gets_its_rule() {

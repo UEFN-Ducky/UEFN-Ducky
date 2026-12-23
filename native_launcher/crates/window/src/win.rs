@@ -22,6 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{browser_env_defaults, options_browser_args};
 use crate::hittest::{hit_test, min_track_size, HitConfig, HTCAPTION, HTLEFT};
+use crate::recover::Slot;
 
 const CLASS_NAME: PCWSTR = w!("DuckyLauncherWindow");
 const DWMWA_BORDER_COLOR: u32 = 34;
@@ -53,8 +54,12 @@ pub struct WindowOptions {
 
 struct State {
     hit: HitConfig,
-    controller: Option<ICoreWebView2Controller>,
+    /// The live control; a new one ([`rebuild`]) makes any older one still being created stale.
+    controller: Slot<ICoreWebView2Controller>,
     webview: Option<ICoreWebView2>,
+    /// Kept for [`rebuild`]: the same profile and browser arguments as the first control.
+    profile_dir: PathBuf,
+    debug_port: Option<u16>,
     on_painted: Option<Box<dyn FnOnce(bool, HWND)>>,
     /// Last WM_SIZE kind, to re-frame only on maximize/restore changes.
     size_kind: u32,
@@ -145,8 +150,10 @@ pub fn create(mut opts: WindowOptions) -> windows::core::Result<HWND> {
                 hwnd.0 as isize,
                 State {
                     hit: opts.hit,
-                    controller: None,
+                    controller: Slot::default(),
                     webview: None,
+                    profile_dir: opts.profile_dir.clone(),
+                    debug_port: opts.debug_port,
                     on_painted: opts.on_painted.take(),
                     size_kind: SIZE_RESTORED,
                     page_visible: true,
@@ -167,7 +174,7 @@ pub fn create(mut opts: WindowOptions) -> windows::core::Result<HWND> {
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = UpdateWindow(hwnd);
 
-        if let Err(e) = start_webview(hwnd, &opts) {
+        if let Err(e) = start_webview(hwnd, opts.url.clone()) {
             if let Some(cb) = opts.on_webview_error.take() {
                 cb(e.clone());
             }
@@ -177,13 +184,36 @@ pub fn create(mut opts: WindowOptions) -> windows::core::Result<HWND> {
     }
 }
 
-fn start_webview(hwnd: HWND, opts: &WindowOptions) -> windows::core::Result<()> {
+/// WebView2's browser process behind `hwnd` died: its control is closed for good (Reload and
+/// Navigate do nothing). Close it and make a new one on the same window, profile and browser
+/// arguments, loading `url`; `on_painted` runs once its first navigation finished, as
+/// [`WindowOptions::on_painted`] did for the first control. The page's own handlers are the
+/// caller's to add again (they were on the old control). Give the dead browser's processes
+/// a moment to exit first: they still hold the profile.
+pub fn rebuild(hwnd: HWND, url: &str, on_painted: Box<dyn FnOnce(bool, HWND)>) -> windows::core::Result<()> {
+    with_state(hwnd, |s| s.on_painted = Some(on_painted)).ok_or_else(|| windows::core::Error::from(E_INVALIDARG))?;
+    start_webview(hwnd, url.to_string())
+}
+
+/// Create the window's WebView2 (the first one, or again after [`rebuild`]): the control
+/// that was live is closed, and one still being created is closed when it arrives.
+fn start_webview(hwnd: HWND, url: String) -> windows::core::Result<()> {
+    let (gen, old, profile_dir, debug_port) = with_state(hwnd, |s| {
+        let (gen, old) = s.controller.begin();
+        s.webview = None;
+        (gen, old, s.profile_dir.clone(), s.debug_port)
+    })
+    .ok_or_else(|| windows::core::Error::from(E_INVALIDARG))?;
+    if let Some(c) = old {
+        unsafe {
+            let _ = c.Close();
+        }
+    }
     apply_browser_env_defaults();
     let options = CoreWebView2EnvironmentOptions::default();
-    unsafe { options.set_additional_browser_arguments(options_browser_args(opts.debug_port)) };
+    unsafe { options.set_additional_browser_arguments(options_browser_args(debug_port)) };
     let options: ICoreWebView2EnvironmentOptions = options.into();
-    let user_data = HSTRING::from(opts.profile_dir.as_os_str());
-    let url = opts.url.clone();
+    let user_data = HSTRING::from(profile_dir.as_os_str());
 
     let env_done = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
         move |res: windows::core::Result<()>, env: Option<ICoreWebView2Environment>| {
@@ -193,7 +223,7 @@ fn start_webview(hwnd: HWND, opts: &WindowOptions) -> windows::core::Result<()> 
                 move |res: windows::core::Result<()>, ctrl: Option<ICoreWebView2Controller>| {
                     res?;
                     let ctrl = ctrl.ok_or_else(|| windows::core::Error::from(E_POINTER))?;
-                    attach_controller(hwnd, ctrl, &url)
+                    attach_controller(hwnd, gen, ctrl, &url)
                 },
             ));
             unsafe { env.CreateCoreWebView2Controller(hwnd, &ctrl_done) }
@@ -202,7 +232,14 @@ fn start_webview(hwnd: HWND, opts: &WindowOptions) -> windows::core::Result<()> 
     unsafe { CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &user_data, &options, &env_done) }
 }
 
-fn attach_controller(hwnd: HWND, ctrl: ICoreWebView2Controller, url: &str) -> windows::core::Result<()> {
+fn attach_controller(hwnd: HWND, gen: u64, ctrl: ICoreWebView2Controller, url: &str) -> windows::core::Result<()> {
+    if !with_state(hwnd, |s| s.controller.is_current(gen)).unwrap_or(false) {
+        // A newer control was asked for since (or the window is gone): this one never shows.
+        unsafe {
+            let _ = ctrl.Close();
+        }
+        return Ok(());
+    }
     unsafe {
         if let Ok(c2) = ctrl.cast::<ICoreWebView2Controller2>() {
             let _ = c2.SetDefaultBackgroundColor(BG);
@@ -239,10 +276,17 @@ fn attach_controller(hwnd: HWND, ctrl: ICoreWebView2Controller, url: &str) -> wi
         let mut token = Default::default();
         webview.add_NavigationCompleted(&nav, &mut token)?;
         webview.Navigate(&HSTRING::from(url))?;
-        with_state(hwnd, |s| {
-            s.controller = Some(ctrl);
-            s.webview = Some(webview);
-        });
+        let stale = with_state(hwnd, |s| match s.controller.attach(gen, ctrl) {
+            Ok(()) => {
+                s.webview = Some(webview);
+                None
+            }
+            Err(c) => Some(c),
+        })
+        .flatten();
+        if let Some(c) = stale {
+            let _ = c.Close();
+        }
     }
     Ok(())
 }
@@ -366,7 +410,7 @@ fn set_page_visible(hwnd: HWND, visible: bool) {
             return;
         }
         s.page_visible = visible;
-        if let Some(c) = &s.controller {
+        if let Some(c) = s.controller.get() {
             unsafe {
                 let _ = c.SetIsVisible(visible);
             }
@@ -395,7 +439,7 @@ fn resize_webview(hwnd: HWND) {
         let _ = GetClientRect(hwnd, &mut rc);
     }
     with_state(hwnd, |s| {
-        if let Some(c) = &s.controller {
+        if let Some(c) = s.controller.get() {
             unsafe {
                 let _ = c.SetBounds(rc);
             }
@@ -485,7 +529,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_MOVE | WM_MOVING => {
             with_state(hwnd, |s| {
-                if let Some(c) = &s.controller {
+                if let Some(c) = s.controller.get() {
                     let _ = c.NotifyParentWindowPositionChanged();
                 }
             });
@@ -495,7 +539,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_DESTROY => {
             let state = STATE.with(|s| s.borrow_mut().remove(&(hwnd.0 as isize)));
-            if let Some(c) = state.as_ref().and_then(|s| s.controller.as_ref()) {
+            if let Some(c) = state.as_ref().and_then(|s| s.controller.get()) {
                 let _ = c.Close();
             }
             if state.is_none_or(|s| s.quit_on_close) {

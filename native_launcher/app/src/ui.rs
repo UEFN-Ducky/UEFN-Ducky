@@ -19,9 +19,10 @@ use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
     take_pwstr, AddScriptToExecuteOnDocumentCreatedCompletedHandler, NavigationCompletedEventHandler,
     NavigationStartingEventHandler, ProcessFailedEventHandler, WebMessageReceivedEventHandler,
+    WebResourceRequestedEventHandler,
 };
 use window::recover::{self, Failed};
-use windows::core::{Interface, HSTRING, PWSTR};
+use windows::core::{w, Interface, HSTRING, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::Shell::ExtractIconW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -48,6 +49,9 @@ const WEB_DEV_ENV: &str = "UEFN_DUCKY_WEB_DEV";
 /// How often the supervisor thread looks for page calls between backend lines.
 /// ponytail: polling, a wake pipe if 10 ms of call latency ever shows.
 const SUP_POLL: Duration = Duration::from_millis(10);
+/// A dead browser's processes get this long to exit before the profile is opened again (the
+/// browser panes wait as long).
+const REBUILD_AFTER_MS: u32 = 1500;
 
 enum ToUi {
     Started(Result<(Hello, Option<u32>), StartError>),
@@ -98,6 +102,8 @@ struct Ui {
     schema_before: Option<i64>,
     /// The main page's reloads after its renderer died or hung (`recover::MAX_RELOADS`).
     reloads: recover::ReloadBudget,
+    /// The main window's WebView2 is being made again (its browser died).
+    rebuilding: bool,
 }
 
 thread_local! {
@@ -190,6 +196,7 @@ impl UiHost {
                 hidden_told: None,
                 schema_before: None,
                 reloads: Default::default(),
+                rebuilding: false,
             })
         });
         UiHost { args, lock: None }
@@ -765,8 +772,86 @@ fn on_process_failed(kind: i32, exit: Option<u32>, sender: Option<ICoreWebView2>
                 }
             }
         }
-        Failed::Rebuild => {}
+        Failed::Rebuild => schedule_rebuild(),
     }
+}
+
+/// The browser behind the main window died: its control is dead for good. The page state
+/// goes back to before the first page, and a new control is made after `REBUILD_AFTER_MS`.
+/// Only the window: the backend and a running agent turn go on, and the page that loads
+/// again finds them.
+fn schedule_rebuild() {
+    let due = with(|u| {
+        if u.rebuilding || u.main.is_none() || u.end.is_some() {
+            return false;
+        }
+        u.rebuilding = true;
+        u.webview = None;
+        u.page_host_ready = false;
+        u.navigated = false;
+        u.record.stage("webview_rebuild");
+        true
+    })
+    .unwrap_or(false);
+    if due {
+        unsafe {
+            SetTimer(None, 0, REBUILD_AFTER_MS, Some(rebuild_main));
+        }
+    }
+}
+
+unsafe extern "system" fn rebuild_main(_: HWND, _: u32, id: usize, _: u32) {
+    let _ = KillTimer(None, id);
+    let main = with(|u| {
+        u.rebuilding = false;
+        u.main.filter(|_| u.end.is_none())
+    })
+    .flatten();
+    let Some(hwnd) = main.filter(|h| IsWindow(Some(*h)).as_bool()) else { return };
+    // As the first control's hook (`create_main`): the secret, then the page host.
+    let hook: Box<dyn FnOnce(bool, HWND)> = Box::new(|_ok, hwnd| {
+        if let Some(wv) = window::win::webview(hwnd) {
+            let _ = add_local_secret(&wv);
+            let _ = on_page_host(wv);
+        }
+    });
+    let done = window::win::rebuild(hwnd, "about:blank", hook);
+    with(|u| u.record.stage(if done.is_ok() { "webview_rebuilt" } else { "webview_rebuild_failed" }));
+}
+
+/// The local secret on a rebuilt page's own requests, the filter `windows.rs`'s
+/// `send_local_secret` puts on the first control (S2.5); that one is private to the window
+/// code. Keep the two the same.
+fn add_local_secret(webview: &ICoreWebView2) -> windows::core::Result<()> {
+    let secret = HSTRING::from(server::local_secret());
+    unsafe {
+        for filter in [w!("http://127.0.0.1:*"), w!("http://localhost:*")] {
+            webview.AddWebResourceRequestedFilter(filter, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
+        }
+        let requested = WebResourceRequestedEventHandler::create(Box::new(
+            move |_, args: Option<ICoreWebView2WebResourceRequestedEventArgs>| {
+                let Some(a) = args else { return Ok(()) };
+                let req = a.Request()?;
+                let mut uri = PWSTR::null();
+                req.Uri(&mut uri)?;
+                if own_origin(&take_pwstr(uri), ui_port()) {
+                    req.Headers()?.SetHeader(&HSTRING::from(server::SECRET_HEADER), &secret)?;
+                }
+                Ok(())
+            },
+        ));
+        let mut token = Default::default();
+        webview.add_WebResourceRequested(&requested, &mut token)?;
+    }
+    Ok(())
+}
+
+/// `url` is on this PC's UI port (0: not known yet, so nothing is), as `windows.rs` reads it.
+fn own_origin(url: &str, port: u16) -> bool {
+    let rest = ["http://127.0.0.1:", "http://localhost:"]
+        .iter()
+        .find_map(|p| url.get(..p.len()).filter(|h| h.eq_ignore_ascii_case(p)).map(|_| &url[p.len()..]));
+    port != 0 && rest.is_some_and(|r| r.split(['/', '?', '#']).next() == Some(port.to_string().as_str()))
 }
 
 /// The shim, page calls and the Back-to-about:blank guard on a window's WebView2: the
@@ -886,6 +971,16 @@ mod tests {
         assert!(!super::panes::call("js-1", "get_settings", &[]));
         assert!(!super::capture::call("js-1", "get_settings", &[]));
         assert!(super::panes::METHODS.contains(&"browser_pane_set_bounds"));
+    }
+
+    #[test]
+    fn a_rebuilt_page_sends_the_secret_only_to_its_own_port() {
+        assert!(super::own_origin("http://127.0.0.1:4200/api/x", 4200));
+        assert!(super::own_origin("HTTP://localhost:4200?a", 4200));
+        assert!(!super::own_origin("http://127.0.0.1:42001/", 4200));
+        assert!(!super::own_origin("http://127.0.0.1:4201/", 4200));
+        assert!(!super::own_origin("https://example.com:4200/", 4200));
+        assert!(!super::own_origin("http://127.0.0.1:4200/", 0), "port not known yet");
     }
 
 }
