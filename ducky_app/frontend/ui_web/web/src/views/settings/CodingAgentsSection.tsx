@@ -270,7 +270,8 @@ export function CodingAgentLoginModal({
           ? "Open the link on any device (your phone works), sign in, and enter this code. This window closes by itself once you're signed in."
           : loginUi === "browser"
             ? "Open the link in a browser on the PC running Ducky and sign in. This window closes by itself once you're signed in."
-            : "Click the link to sign in, then paste the code Claude shows you in the box below, not in the terminal. The Claude Login tab in the terminal list closes when you cancel or finish."}
+            : // Setup, Dec 23 2026: the old text sent new people looking for a terminal they had never seen.
+              "Click the link and sign in. Then paste the code Claude shows you in the box below and press Submit."}
       </p>
       {authUrl ? (
         <button

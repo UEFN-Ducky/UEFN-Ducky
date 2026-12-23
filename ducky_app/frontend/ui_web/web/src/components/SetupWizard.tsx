@@ -545,6 +545,8 @@ function useConnections() {
   const [agents, setAgents] = useState<CodingAgentDto[]>([]);
   const [ides, setIdes] = useState<Record<string, boolean>>({});
   const [account, setAccount] = useState<DuckyOSAccountStatus>({});
+  // The coding agents answered once: which row opens first depends on them.
+  const [agentsLoaded, setAgentsLoaded] = useState(false);
 
   const refresh = useCallback(() => {
     const api = getApi();
@@ -554,7 +556,8 @@ function useConnections() {
       .catch(() => undefined);
     void Promise.resolve(api.list_coding_agents())
       .then((r) => setAgents(r?.agents || []))
-      .catch(() => undefined);
+      .catch(() => undefined)
+      .finally(() => setAgentsLoaded(true));
     if (api.get_ide_statuses) {
       void Promise.resolve(api.get_ide_statuses())
         .then((rows) => setIdes(Object.fromEntries(Object.entries(rows || {}).map(([k, v]) => [k, !!v?.ok]))))
@@ -600,6 +603,7 @@ function useConnections() {
   ];
   return {
     providers, keySaved, agentsFor, ideFor, ides, account, setAccount, isConnected, otherAgents, connectedNames, refresh,
+    agentsLoaded,
     ai: () => aiResults(providers, keySaved, agentsFor, !!account.logged_in),
   };
 }
@@ -683,12 +687,14 @@ function AgentRow({
       const account = (listed?.ok && (listed.default || listed.accounts[0]?.id)) || "default";
       if (!agent.one_click_login) {
         // Missing, with a link-and-code sign-in: looking again starts the plugin's install.
-        setProgress(`Installing ${agent.label}…`);
+        // "Installing" only once the look says it isn't there (it often already is).
+        setProgress(`Looking for ${agent.label}…`);
         const found = await api.detect_coding_agent_cli?.(agent.id).catch(() => undefined);
+        if (!found?.available) setProgress(`Installing ${agent.label}…`);
         const install = found?.available ? { ran: true, ok: true, error: "" } : await waitForInstall(agent.id, account, watch);
         if (!alive.current) return;
         if (!install.ok) {
-          setNote(install.error || String(found?.error || "") || `Couldn't install ${agent.label}. Install it yourself, then press Connect.`);
+          setNote(install.error || String(found?.error || "") || installReason(found) || `Couldn't install ${agent.label}. Install it yourself, then press Connect.`);
           return;
         }
         await api.detect_coding_agent_cli?.(agent.id).catch(() => undefined);
@@ -737,6 +743,9 @@ function AgentRow({
   };
 
   const connected = ok && (!ide || ideReady);
+  // "Not installed" next to Connect read as "install it yourself first"; Connect installs it.
+  const stateLabel =
+    busy === "connect" ? "Connecting…" : state === "missing" && canConnect ? "Installs on Connect" : AGENT_STATE_LABEL[state];
   let help = "";
   if (state === "missing") help = (agent.install_help || "").trim();
   else if (state === "logged_out" && !agent.can_login) help = `Sign in with ${agent.label} itself, then press Check.`;
@@ -744,8 +753,8 @@ function AgentRow({
     <li className={`setup-wizard-agent is-${state}`}>
       <span className="setup-wizard-agent-name">{agent.label}</span>
       {help ? <HelpTip label={`How to set up ${agent.label}`} text={help} /> : null}
-      <span className={`setup-wizard-pill${ok ? " is-ok" : ""}`} aria-label={`${agent.label}: ${AGENT_STATE_LABEL[state]}`}>
-        {ok ? <Icons.Check /> : null} {AGENT_STATE_LABEL[state]}
+      <span className={`setup-wizard-pill${ok ? " is-ok" : ""}`} aria-label={`${agent.label}: ${stateLabel}`}>
+        {ok ? <Icons.Check /> : null} {stateLabel}
       </span>
       {connected ? null : (state === "logged_out" || state === "missing") && canConnect ? (
         <button type="button" className="setup-wizard-btn is-primary" disabled={!!busy} onClick={() => void connect()}>
@@ -820,6 +829,17 @@ function openKeyPage(url: string) {
   const api = getApi();
   if (api?.open_external_url) void api.open_external_url(url);
   else window.open(url, "_blank", "noopener");
+}
+
+/**
+ * Why the program didn't install, from a look that found it missing: `detect_coding_agent_cli`
+ * puts that in `status` ("Claude Code install failed: …"), not in `error`. Its in-progress text is
+ * no reason.
+ */
+export function installReason(found: Record<string, unknown> | undefined | null): string {
+  if (!found || found.available !== false) return "";
+  const status = String(found.status || "").trim();
+  return /^(installing|checking)/i.test(status) ? "" : status;
 }
 
 /** Google's sign-in in setup: Antigravity (`agy`), the route the google plugin's chats use. */
@@ -899,6 +919,10 @@ function ProviderRow({
       </ul>
     </section>
   ) : null;
+  // The plan apps named on the row's head, unless they only repeat the provider ("Cursor Agent").
+  const planNames = planWay
+    ? agents.map((a) => a.label).filter((l) => !l.toLowerCase().startsWith(provider.label.toLowerCase()))
+    : [];
   const keyWay = provider.kind === "secret" ? (
     <section className="setup-wizard-way" aria-label={`${provider.label}: API key`}>
       <h4>
@@ -947,7 +971,16 @@ function ProviderRow({
         <span className="setup-wizard-provider-logo" aria-hidden>
           {provider.icon_data_url ? <img src={provider.icon_data_url} alt="" draggable={false} /> : <Icons.Brain />}
         </span>
-        <span className="setup-wizard-provider-name">{provider.label}</span>
+        <span className="setup-wizard-provider-name">
+          {provider.label}
+          {/* People who pay for Claude look for "Claude", not "Anthropic": the plan's app shows on the row. */}
+          {planNames.length ? (
+            <>
+              {" "}
+              <span className="setup-wizard-provider-tag">{planNames.join(", ")}</span>
+            </>
+          ) : null}
+        </span>
         <span
           className={`setup-wizard-pill${connected ? " is-ok" : ""}`}
           aria-label={`${provider.label}: ${connected ? "Connected" : "Not connected"}`}
@@ -1116,7 +1149,7 @@ function DuckyAiRow({
 }
 
 function AiStep({ onInstallStep }: { onInstallStep: () => void }) {
-  const { providers, keySaved, agentsFor, ideFor, ides, account, setAccount, isConnected, otherAgents, refresh } =
+  const { providers, keySaved, agentsFor, ideFor, ides, account, setAccount, isConnected, otherAgents, refresh, agentsLoaded } =
     useConnections();
   const [open, setOpen] = useState<string | null>(null);
   // Day-0 uninstalls said "setup was hard" (Oct 27 2026): most new PCs had no coding CLI at all.
@@ -1126,7 +1159,8 @@ function AiStep({ onInstallStep }: { onInstallStep: () => void }) {
     cliAgents.every((a) => agentConnection(a) === "missing") &&
     !Object.values(keySaved).some(Boolean);
   // Start with Ducky AI open while there is no provider (or nothing installed), else the first
-  // provider that still needs connecting.
+  // provider that still needs connecting, one with a plan to sign in to first: a key-only row
+  // (Ducky Auto) opening first read as a box you must fill in (Setup, Dec 23 2026).
   const firstOpen = useRef(false);
   useEffect(() => {
     if (firstOpen.current) return;
@@ -1134,8 +1168,13 @@ function AiStep({ onInstallStep }: { onInstallStep: () => void }) {
       setOpen(DUCKY_AI_ROW);
       return;
     }
+    if (!agentsLoaded) return;
     firstOpen.current = true;
-    setOpen((providers.find((p) => !isConnected(p)) || providers[0])!.id);
+    const needs = providers.filter((p) => !isConnected(p));
+    const withPlan =
+      needs.find((p) => agentsFor(p).some((a) => agentConnection(a) !== "missing")) ||
+      needs.find((p) => agentsFor(p).length > 0);
+    setOpen((withPlan || needs[0] || providers[0])!.id);
   });
   const toggle = (id: string) => setOpen((cur) => (cur === id ? null : id));
 
@@ -1448,10 +1487,11 @@ export function SetupWizard(props: SetupWizardProps) {
         </button>
       );
     } else if (chosen.length === 0) {
-      // Nothing ticked: setup goes on without downloading anything.
+      // Nothing more ticked: setup goes on. After an install that is Next; Skip read as throwing
+      // away what was just installed.
       primary = (
         <button type="button" className="setup-wizard-btn is-primary" onClick={settled(() => onStep("ai"))}>
-          Skip <Icons.ChevronRight />
+          {done > 0 ? "Next" : "Skip"} <Icons.ChevronRight />
         </button>
       );
     } else {

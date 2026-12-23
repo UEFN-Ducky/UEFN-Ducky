@@ -66,7 +66,7 @@ vi.mock("./ducky/DuckyModelPicker", () => ({
   ),
 }));
 
-const { SetupWizard, aiResults } = await import("./SetupWizard");
+const { SetupWizard, aiResults, installReason } = await import("./SetupWizard");
 
 const PLUGINS: StarterPluginDto[] = [
   { slug: "openai", label: "OpenAI", group: "ai", installed: false },
@@ -502,7 +502,8 @@ describe("SetupWizard", () => {
       });
     fake.api.detect_coding_agent_cli.mockResolvedValue({ ok: true, available: true });
     wizard({ step: "ai" });
-    expect(await screen.findByLabelText("Cursor Agent: Not installed")).toBeTruthy();
+    // Not "Not installed": that read as "install it yourself first" next to Connect.
+    expect(await screen.findByLabelText("Cursor Agent: Installs on Connect")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Check" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Connect" }));
     expect(await screen.findByText(/^Installing it/)).toBeTruthy();
@@ -543,7 +544,7 @@ describe("SetupWizard", () => {
       });
     fake.api.coding_agent_login.mockResolvedValue({ ok: true, auth_url: "https://claude.ai/oauth?x=1" });
     wizard({ step: "ai" });
-    expect(await screen.findByLabelText("Claude Code: Not installed")).toBeTruthy();
+    expect(await screen.findByLabelText("Claude Code: Installs on Connect")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Connect" }));
     expect(await screen.findByText("Log in to Claude Code", {}, { timeout: 8000 })).toBeTruthy();
     expect(fake.api.detect_coding_agent_cli).toHaveBeenCalledWith("claude_code");
@@ -731,6 +732,56 @@ describe("SetupWizard", () => {
     expect((screen.getByLabelText("PC memory warnings") as HTMLInputElement).checked).toBe(true);
   });
 
+  it("names Claude on the Anthropic row, and opens a row with a plan before a key-only one", async () => {
+    const AUTO = { ...OPENAI, id: "ducky_auto", label: "Ducky Auto", secret_key: "ducky_auto", plugin_id: "ducky_auto", order: 5 };
+    fake.providers = [AUTO, ANTHROPIC];
+    fake.api.list_coding_agents.mockResolvedValue({ agents: [AGENTS[1]] });
+    wizard({ step: "ai" });
+    const anthropic = screen.getByRole("button", { name: /^Anthropic/ });
+    expect(anthropic.textContent).toContain("Claude Code");
+    await waitFor(() => expect(anthropic.getAttribute("aria-expanded")).toBe("true"));
+    expect(screen.getByRole("button", { name: /^Ducky Auto/ }).getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByRole("button", { name: /^Ducky Auto/ }).textContent).not.toContain("Claude"); // no plan, no tag
+  });
+
+  it("Connect on a Claude Code that is already there goes to the code box without saying Installing", async () => {
+    fake.providers = [ANTHROPIC];
+    fake.api.list_coding_agents.mockResolvedValue({ agents: [{ ...AGENTS[1]!, available: false, logged_in: null }] });
+    fake.api.list_gateway_accounts.mockResolvedValue(DEFAULT_ACCOUNT);
+    fake.api.detect_coding_agent_cli.mockResolvedValue({ ok: true, available: true });
+    fake.api.coding_agent_login.mockResolvedValue({ ok: true, auth_url: "https://claude.ai/oauth?x=1" });
+    wizard({ step: "ai" });
+    fireEvent.click(await screen.findByRole("button", { name: "Connect" }));
+    expect(await screen.findByText("Log in to Claude Code")).toBeTruthy();
+    expect(screen.queryByText("Installing Claude Code…")).toBeNull();
+    expect(fake.api.login_gateway_account).not.toHaveBeenCalled();
+    // The dialog no longer talks about a terminal a new person has never seen.
+    expect(screen.getByText(/paste the code Claude shows you in the box below/)).toBeTruthy();
+    expect(screen.queryByText(/terminal/i)).toBeNull();
+  });
+
+  it("a refused install shows the program's own reason, not the generic line", async () => {
+    fake.providers = [ANTHROPIC];
+    fake.api.list_coding_agents.mockResolvedValue({ agents: [{ ...AGENTS[1]!, available: false, logged_in: null }] });
+    fake.api.list_gateway_accounts.mockResolvedValue(DEFAULT_ACCOUNT);
+    const reason = "Claude Code install failed: this Ducky instance does not install or update Claude Code";
+    fake.api.detect_coding_agent_cli.mockResolvedValue({ ok: true, available: false, status: reason });
+    fake.api.gateway_account_status.mockResolvedValue({ ok: true, status: { loggedIn: false } });
+    wizard({ step: "ai" });
+    fireEvent.click(await screen.findByRole("button", { name: "Connect" }));
+    expect(await screen.findByText(reason, {}, { timeout: 8000 })).toBeTruthy();
+    expect(screen.queryByText(/Install it yourself/)).toBeNull();
+  }, 15000);
+
+  it("after installing, the plugins page goes on with Next, not Skip", () => {
+    const props = wizard({ step: "plugins", rows: { openai: { phase: "installed" }, uefn: { phase: "ready" } } });
+    fireEvent.click(screen.getByRole("button", { name: "Let me pick" }));
+    fireEvent.click(screen.getByLabelText("Download UEFN"));
+    expect(screen.queryByRole("button", { name: /Skip/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Next/ }));
+    expect(props.onStep).toHaveBeenCalledWith("ai");
+  });
+
   it("asks for an AI before a default can be picked", async () => {
     const props = wizard({ step: "defaults" });
     expect(await screen.findByText("AI: not connected")).toBeTruthy();
@@ -776,6 +827,13 @@ describe("aiResults (Connect AI at Finish)", () => {
     wizard({ step: "ai" });
     await waitFor(() => expect(screen.getByLabelText("OpenAI: Connected")).toBeTruthy());
     expect(screen.queryByText("Recommended: nothing to install")).toBeNull();
+  });
+
+  it("installReason reads the reason a look puts in status, never its progress text", () => {
+    expect(installReason({ available: false, status: "Claude Code install failed: no internet" })).toBe("Claude Code install failed: no internet");
+    expect(installReason({ available: false, status: "Installing Claude Code CLI…" })).toBe("");
+    expect(installReason({ available: true, status: "ok" })).toBe("");
+    expect(installReason(undefined)).toBe("");
   });
 
   it("reports Ducky AI as not connected when the PC isn't signed in", () => {
