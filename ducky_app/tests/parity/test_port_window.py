@@ -1,28 +1,17 @@
 """The window, focus windows and tabs in Rust (``port_window/``): tab ownership matches
 ``tab_registry.py`` and ``PanelApi.focus_tab``/``claim_tab``; a window's text caret matches
-``window_view.text_focus``; focus windows keep their tab groups in Rust; every call that
-touches a live pywebview window goes on to the desktop shell's ``/__panel_api`` with the page's method and arguments, and its answer comes
-back as the shell gave it. The shell here is a stand-in that records what it was sent."""
+``window_view.text_focus``; focus windows keep their tab groups in Rust; what only the window
+can do is sent to it as an event, read here from the backend's own output. No stand-in for a
+second program: until 1.2.553 one answered here for a Python window the app no longer had."""
 
 from __future__ import annotations
 
-import inspect
 import json
-import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import pytest
 
 from .parity_harness import PythonBackend
-
-# Each forwarded method with the arguments a page sends (positional, as the harness calls).
-FORWARDED: dict[str, list[Any]] = {
-    "window_spotlight_replay": [{"target": "header.settings", "title": "Settings"}],
-    "set_sidebar_only_layout": [True],
-    "get_sidebar_only_saved_bounds": [],
-    "exit_all": [],
-}
 
 # Rust's own focus-window calls (``port_window/focus.rs``): any page may make these.
 FOCUS = (
@@ -37,45 +26,13 @@ FOCUS_WINDOW_ONLY = [
 ]
 
 
-class FakeShell:
-    """The desktop shell's ``/__panel_api``: answers ``{"ok": true, "result": <answer>}`` (or
-    ``refuse`` as ``{"ok": false, "error": refuse}``) and keeps each call."""
-
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, Any]] = []
-        self.answer: Any = {"from": "shell"}
-        self.refuse = ""
-        shell = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:  # noqa: N802 - the server's name for it
-                raw = self.rfile.read(int(self.headers.get("content-length") or 0))
-                method = self.path.removeprefix("/__panel_api/")
-                shell.calls.append((method, json.loads(raw or b"null")))
-                reply = {"ok": False, "error": shell.refuse} if shell.refuse else {"ok": True, "result": shell.answer}
-                data = json.dumps(reply).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-
-            def log_message(self, *_: Any) -> None:
-                return
-
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.port = self.server.server_address[1]
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-
-
-@pytest.fixture
-def shell(monkeypatch):
-    fake = FakeShell()
-    # The backend finds the shell one port below the listener's.
-    monkeypatch.setenv("UEFN_DUCKY_PANEL_PORT", str(fake.port + 1))
-    yield fake
-    fake.server.shutdown()
-    fake.server.server_close()
+def _sent_to_the_window(rust, name: str) -> Any:
+    """The next ``name`` event the backend sends its window (its output, after the hello)."""
+    for _ in range(200):
+        line = json.loads(rust.proc.stdout.readline())
+        if line.get("t") == "event" and line.get("name") == name:
+            return line["data"]
+    raise AssertionError(f"the window was never sent {name}")
 
 
 def _probe(rust, what: str, **body: Any) -> Any:
@@ -177,38 +134,21 @@ def test_a_window_caret_reads_as_python(rust_store):
         assert _result(rust_store.call("window_text_focus", hwnd)) == text_focus(hwnd), hwnd
 
 
-def test_window_calls_go_to_the_shell_as_sent(shell, rust_store):
-    from frontend.ui_web.panel_api import PanelApi
-
-    for method, args in FORWARDED.items():
-        shell.calls.clear()
-        got = _result(rust_store.call(method, *args))
-        assert got == (True if method == "exit_all" else {"from": "shell"}), method
-        names = [p for p in inspect.signature(getattr(PanelApi, method)).parameters if p != "self"]
-        assert shell.calls == [(method, {"args": dict(zip(names, args))})], method
-
-
-def test_a_shell_refusal_or_no_shell_is_an_error(shell, rust_store):
-    shell.refuse = "no window"
-    status, reply = rust_store.call("get_sidebar_only_saved_bounds")
-    assert status == 200 and reply == {"ok": False, "error": "no window"}
-    shell.server.shutdown()
-    shell.server.server_close()
-    status, reply = rust_store.call("get_sidebar_only_saved_bounds")
-    assert status == 200 and reply == {"ok": False, "error": "Ducky's window is not running"}
+def test_exit_reaches_the_window_that_ends_ducky(rust_store):
+    """Settings > General > Exit, and Force close on a stuck update. From 1.2.534 to 1.2.553
+    the call went in a circle, answered yes, and nothing closed."""
     assert _result(rust_store.call("exit_all")) is True
+    assert _sent_to_the_window(rust_store, "exit") == {}
 
 
-def test_window_views_are_rusts_and_list_the_screens_as_python(shell, rust_store):
+def test_window_views_are_rusts_and_list_the_screens_as_python(rust_store):
     """The native app has no desktop shell: a forwarded list reached nobody and the phone
     saw no screens or windows (Dec 2026)."""
     import sys
 
     from frontend.window_view import list_window_views
 
-    shell.calls.clear()
     got = _result(rust_store.call("list_window_views"))
-    assert shell.calls == []
     assert isinstance(got, list)
     if sys.platform == "win32":
         screens = [r for r in got if r["kind"] in ("desktop", "monitor")]
@@ -221,7 +161,7 @@ def test_reach_matches_pythons_deny_lists(rust_store):
 
     status, reaches = rust_store.request("/__rs/api/methods")
     assert status == 200
-    ours = [*FORWARDED, *FOCUS, "claim_tab", "get_tab_owner", "focus_tab", "window_text_focus", "list_window_views"]
+    ours = ["exit_all", *FOCUS, "claim_tab", "get_tab_owner", "focus_tab", "window_text_focus", "list_window_views"]
     for method in ours:
         assert method not in REMOTE_DENY | OFF_PC_DENY
         assert reaches.get(method) == "anyone", method

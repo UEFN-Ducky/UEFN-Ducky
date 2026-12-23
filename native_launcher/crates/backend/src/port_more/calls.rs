@@ -10,6 +10,7 @@ use serde_json::{json, Map, Value};
 use super::{flag, plugin_on, text, tool, Fields, Out};
 use crate::api::Api;
 use crate::plugins::host_llm::{job_poll, job_start};
+use crate::port_window::pick;
 use crate::store::pyjson::repr;
 
 // --------------------------------------------------------------------------- Discord
@@ -115,33 +116,27 @@ pub(super) async fn set_skill_pack_enabled(_api: Arc<Api>, args: Fields) -> Out 
     Ok(Value::Object(out))
 }
 
-/// `import_skill_pack`: Python opens a file dialog in its window and answers `cancelled`
-/// without one. This backend has no window; the page imports with `import_skill_pack_bytes`.
+/// `import_skill_pack` (an old page's call): the page picks the file itself and imports it
+/// with `import_skill_pack_bytes`.
 pub(super) async fn import_skill_pack(_api: Arc<Api>, _args: Fields) -> Out {
     Ok(json!({"ok": false, "cancelled": true}))
 }
 
-/// `prompt_save_skill_pack_export(filename, data_base64)`: the system save box for an
+/// `prompt_save_skill_pack_export(filename, data_base64)`: the window's save box for an
 /// exported pack, then the file (always `.ducky-skill-pack` unless a `.zip` was asked for).
-/// ponytail: the box has no owner window (it may open behind Ducky); pass the main
-/// window's handle if that is ever reported.
 pub(super) async fn prompt_save_skill_pack_export(_api: Arc<Api>, args: Fields) -> Out {
     let (filename, data) = (text(&args, "filename"), text(&args, "data_base64"));
-    tokio::task::spawn_blocking(move || save_pack(&filename, &data)).await.map_err(|e| e.to_string())
+    // A filter's extension is only letters and digits: `*.ducky-skill-pack` is none.
+    let asked = json!([pick::SAVE, "", false, filename, ["Skill packs (*.zip)", pick::ALL_FILES]]);
+    let Some(dest) = pick::dialog(asked).await.unwrap_or_default().into_iter().next() else {
+        return Ok(json!({"ok": false, "cancelled": true}));
+    };
+    tokio::task::spawn_blocking(move || save_pack(dest.into(), &filename, &data)).await.map_err(|e| e.to_string())
 }
 
-#[allow(clippy::disallowed_methods)] // run by spawn_blocking: the dialog and the write block
-fn save_pack(filename: &str, data_base64: &str) -> Value {
+#[allow(clippy::disallowed_methods)] // run by spawn_blocking
+fn save_pack(dest: std::path::PathBuf, filename: &str, data_base64: &str) -> Value {
     use base64::Engine;
-    let mut box_ = dialogs::DialogRequest::new(dialogs::DialogKind::Save);
-    box_.save_filename = filename.to_string();
-    // pywebview only allows \w in extensions: `*.ducky-skill-pack` is no filter.
-    box_.filters = ["Skill packs (*.zip)", "All files (*.*)"].iter().filter_map(|f| dialogs::parse_file_type(f).ok()).collect();
-    let dest = match dialogs::show(0, &box_) {
-        Ok(Some(paths)) if !paths.is_empty() => std::path::PathBuf::from(&paths[0]),
-        Ok(_) => return json!({"ok": false, "cancelled": true}),
-        Err(error) => return json!({"ok": false, "error": error}),
-    };
     let ext = dest.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let mut out = dest;
     if ext != "zip" && ext != "ducky-skill-pack" || ext == "zip" && filename.ends_with(".ducky-skill-pack") {
@@ -177,5 +172,20 @@ mod tests {
     fn every_job_method_is_known() {
         let missing: Vec<_> = JOB_METHODS.iter().filter(|name| !KNOWN.contains(**name)).collect();
         assert!(missing.is_empty(), "bridge jobs this backend doesn't answer: {missing:?}");
+    }
+
+    #[test]
+    fn an_exported_pack_keeps_its_own_extension_unless_a_zip_was_asked_for() {
+        let dir = std::env::temp_dir().join(format!("ducky-pack-{}", std::process::id()));
+        for (picked, asked, written) in [
+            ("mine.zip", "mine.ducky-skill-pack", "mine.ducky-skill-pack"),
+            ("mine", "mine.ducky-skill-pack", "mine.ducky-skill-pack"),
+            ("all.zip", "all.zip", "all.zip"),
+        ] {
+            let out = save_pack(dir.join(picked), asked, "aGk=");
+            assert_eq!((&out["ok"], &out["filename"]), (&json!(true), &json!(written)), "{out}");
+            assert_eq!(std::fs::read(dir.join(written)).unwrap(), b"hi");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

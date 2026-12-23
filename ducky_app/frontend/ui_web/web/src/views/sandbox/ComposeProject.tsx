@@ -280,7 +280,7 @@ export default function ComposeProject({ api, availableFiles, availableProfiles,
               {current.errors.map((e) => (
                 <li key={`${e.file}:${e.line}:${e.field}`}>
                   <button type="button" className={styles.link} onClick={() => onOpenSource(e.file, e.line)}>
-                    {e.file}:{e.line}
+                    {e.line ? `${e.file}:${e.line}` : e.file}
                   </button>{" "}
                   <code>{e.field}</code> {e.message}
                 </li>

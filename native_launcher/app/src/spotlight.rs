@@ -26,8 +26,6 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-/// The launcher's answer call to the backend.
-pub(super) const CLOSED: &str = "__spotlight_closed";
 const DEFAULT_TTL: Duration = Duration::from_secs(900);
 const TICK_MS: u32 = 50;
 const TIMER: usize = 1;
@@ -537,9 +535,7 @@ impl Canvas<'_> {
 
     /// Every pixel dimmed.
     pub fn fill_dim(&mut self) {
-        for p in self.px.chunks_exact_mut(4) {
-            p.copy_from_slice(&[0, 0, 0, DIM_ALPHA]);
-        }
+        self.px.as_chunks_mut().0.fill([0, 0, 0, DIM_ALPHA]);
     }
 
     /// The hole fully clear (clicks pass), the ring just outside it so none of the hole is
@@ -685,7 +681,7 @@ fn answer_to(rid: &str, answer: Value) {
         c.set(c.get() + 1);
         c.get()
     });
-    super::send_call(format!("spotlight-{n}"), CLOSED.into(), vec![json!(rid), answer]);
+    super::send_call(format!("spotlight-{n}"), "__spotlight_closed".into(), vec![json!(rid), answer]);
 }
 
 /// The backend's `spotlight` event.

@@ -1,7 +1,7 @@
 //! Shell_NotifyIcon on a hidden window of its own. Create it on the launcher's UI thread
 //! (the one pumping messages); its events come back through the callback on that thread.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
@@ -13,8 +13,8 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetCursorPos, LoadImageW, PostMessageW, RegisterClassW, RegisterWindowMessageW,
-    SetForegroundWindow, SetMenuDefaultItem, TrackPopupMenu, WNDCLASSW,
+    GetCursorPos, KillTimer, LoadImageW, PostMessageW, RegisterClassW, RegisterWindowMessageW,
+    SetForegroundWindow, SetMenuDefaultItem, SetTimer, TrackPopupMenu, WNDCLASSW,
 };
 
 use crate::{
@@ -31,6 +31,7 @@ const NIF_TIP: u32 = 0x4;
 const NIF_INFO: u32 = 0x10;
 const WM_NULL: u32 = 0;
 const WM_CONTEXTMENU: u32 = 0x7B;
+const WM_TIMER: u32 = 0x113;
 const WM_LBUTTONUP: u32 = 0x202;
 const WM_RBUTTONUP: u32 = 0x205;
 const WM_APP: u32 = 0x8000;
@@ -43,6 +44,11 @@ const IMAGE_ICON: u32 = 1;
 const LR_LOADFROMFILE: u32 = 0x10;
 const LR_DEFAULTSIZE: u32 = 0x40;
 const ICON_ID: u32 = 1;
+/// At a sign-in the taskbar may not be there yet: the icon is tried again this often, this
+/// many times. After that `TaskbarCreated` still brings it when a taskbar comes.
+const RETRY_TIMER: usize = 1;
+const RETRY_MS: u32 = 2000;
+const RETRY_MAX: u32 = 60;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -72,6 +78,7 @@ struct Inner {
     last_target: RefCell<Option<ToastTarget>>,
     on_event: Box<dyn Fn(TrayEvent)>,
     taskbar_created: u32,
+    tries: Cell<u32>,
 }
 
 thread_local! {
@@ -153,6 +160,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             return 0;
         }
+        if msg == WM_TIMER && wparam == RETRY_TIMER {
+            inner.tries.set(inner.tries.get() + 1);
+            if inner.add() || inner.tries.get() >= RETRY_MAX {
+                KillTimer(hwnd, RETRY_TIMER);
+            }
+            return 0;
+        }
         if inner.taskbar_created != 0 && msg == inner.taskbar_created {
             // Explorer restarted: the icon is gone until it is added again.
             inner.add();
@@ -164,7 +178,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 impl Tray {
     /// Add the icon. `icon` is an HICON (see [`load_icon_file`]); `on_event` gets menu
-    /// picks, left clicks (the default item) and toast clicks.
+    /// picks, left clicks (the default item) and toast clicks. No taskbar yet: it comes with
+    /// one ([`RETRY_MS`]); a Ducky that starts in the tray can't be opened without it.
     pub fn new(icon: *mut c_void, tooltip: &str, on_event: Box<dyn Fn(TrayEvent)>) -> Option<Tray> {
         unsafe {
             let instance = GetModuleHandleW(null());
@@ -210,12 +225,11 @@ impl Tray {
                 last_target: RefCell::new(None),
                 on_event,
                 taskbar_created: RegisterWindowMessageW(created.as_ptr()),
+                tries: Cell::new(0),
             });
             TRAYS.with(|t| t.borrow_mut().push(inner.clone()));
             if !inner.add() {
-                TRAYS.with(|t| t.borrow_mut().retain(|i| i.hwnd != hwnd));
-                DestroyWindow(hwnd);
-                return None;
+                SetTimer(hwnd, RETRY_TIMER, RETRY_MS, None);
             }
             Some(Tray { inner })
         }

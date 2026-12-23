@@ -229,12 +229,19 @@ pub fn blocks_navigation(navigated: bool, uri: &str) -> bool {
     navigated && uri.trim().to_ascii_lowercase().starts_with("about:blank")
 }
 
-/// A focus window's page on `port`, the one this window's own page has. The backend only knows
-/// the usual port, which the last Ducky may still hold (`Server::bind_ui`): a focus window
-/// opened there got that Ducky's page and "unauthorized" for every plugin in it (Dec 2026).
+/// Pop-out `wid` shows another of your Duckies (`ducky_link::remote_wid`): its page works with
+/// that Ducky's data, and of this one it may only ask for the link to it.
+pub fn shows_other_ducky(wid: &str) -> bool {
+    wid.starts_with("ducky-")
+}
+
+/// A pop-out's page (a focus window, another of your Duckies) on `port`, the one this window's
+/// own page has. The backend only knows the usual port, which the last Ducky may still hold
+/// (`Server::bind_ui`): a focus window opened there got that Ducky's page and "unauthorized"
+/// for every plugin in it (Dec 2026).
 pub fn own_page(url: &str, port: u16) -> String {
     let page = url.strip_prefix("http://127.0.0.1:").map(|rest| rest.trim_start_matches(|c: char| c.is_ascii_digit()));
-    match page.filter(|page| port != 0 && page.starts_with("/?focus=")) {
+    match page.filter(|page| port != 0 && ["/?focus=", "/remote-ducky/?"].iter().any(|own| page.starts_with(own))) {
         Some(page) => format!("http://127.0.0.1:{port}{page}"),
         None => url.to_string(),
     }
@@ -729,6 +736,8 @@ mod tests {
         // The last Ducky still holds 4199, so this one's page is on another port.
         assert_eq!(own_page(usual, 61933), usual.replace("4199", "61933"));
         assert_eq!(own_page(usual, 4199), usual);
+        let other_ducky = "http://127.0.0.1:4199/remote-ducky/?direct=ducky&to=key-1&name=PC";
+        assert_eq!(own_page(other_ducky, 61933), other_ducky.replace("4199", "61933"));
         // No port known yet, or a page that is not Ducky's: as it came.
         assert_eq!(own_page(usual, 0), usual);
         for other in ["http://127.0.0.1:8080/", "https://uefnducky.org/?focus=x"] {

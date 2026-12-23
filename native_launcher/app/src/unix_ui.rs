@@ -258,9 +258,44 @@ fn native_op(w: &Window, op: shim::NativeOp) -> Value {
             Value::Null
         }
         MenuPick { .. } => json!({"ok": false}),
+        Chrome(op) => {
+            chrome(w, op);
+            Value::Null
+        }
         // The webview's own: answered in `App::run_actions`.
         OpenDevtools | DroppedFiles { .. } => Value::Null,
     }
+}
+
+/// The title bar the page of another Ducky's window draws (`remote/ownWindow.ts`), beside the
+/// system's own. Close is the app's (`App::run_actions`).
+fn chrome(w: &Window, op: shim::Chrome) {
+    use shim::Chrome::*;
+    match op {
+        Minimize => w.set_minimized(true),
+        Maximize(on) => w.set_maximized(on),
+        Fullscreen(on) => w.set_fullscreen(on.then_some(tao::window::Fullscreen::Borderless(None))),
+        // ponytail: tao knows no work area: a tenth of the monitor is left for panels and the dock.
+        Fit { picture, pad } => {
+            if let Some(size) = w.current_monitor().map(|m| m.size()).filter(|_| picture.0 > 0.0 && picture.1 > 0.0) {
+                let (room_w, room_h) = (f64::from(size.width) * 0.9 - pad.0, f64::from(size.height) * 0.9 - pad.1);
+                let scale = (room_w / picture.0).min(room_h / picture.1).max(0.05);
+                w.set_inner_size(tao::dpi::PhysicalSize::new(picture.0 * scale + pad.0, picture.1 * scale + pad.1));
+            }
+        }
+        Close => {}
+    }
+}
+
+/// That page shows Restore or Maximize, and its full screen look, by these classes (on Windows
+/// `window::win` sets them).
+fn state_script(op: shim::Chrome) -> Option<String> {
+    let (class, on) = match op {
+        shim::Chrome::Maximize(on) => ("window-maximized", on),
+        shim::Chrome::Fullscreen(on) => ("window-fullscreen", on),
+        _ => return None,
+    };
+    Some(format!("document.documentElement.classList.toggle(\"{class}\",{on})"))
 }
 
 /// Everything the event loop owns.
@@ -352,8 +387,9 @@ impl App {
         }
     }
 
-    /// The person closed a window: the main one ends Ducky; a pop-out goes and its tabs go
-    /// back to the main window (`close_this_window`, as `focus_windows.py` on an OS close).
+    /// The person closed a window: the main one goes out of sight ([`main_close`]); a pop-out
+    /// goes and its tabs go back to the main window (`close_this_window`, as
+    /// `focus_windows.py` on an OS close).
     fn on_close(&mut self, id: WindowId) {
         if id == self.window.id() {
             return match main_close(self.tray_shown) {
@@ -393,8 +429,8 @@ impl App {
         self.backend_call(id, "open_focus_window_at_point".into(), args);
     }
 
-    /// Quit: the main window closed, or a sign-out's or shutdown's signal. The loop ends and
-    /// [`finish`] stops the backend.
+    /// Quit: Exit in Settings, the tray's Exit all, or a sign-out's or shutdown's signal. The
+    /// loop ends and [`finish`] stops the backend.
     fn quit(&mut self) {
         self.end = Some(exit::OK);
     }
@@ -415,6 +451,20 @@ impl App {
             match action {
                 Action::Page(msg) => self.post_page(&msg),
                 Action::PageTo { wid, msg } => self.post_to(&wid, &msg),
+                // The header's own Close on the main window: the backend hears it is out of sight.
+                Action::Native { id, op: shim::NativeOp::Hide } if shim::untag_id(&id).0.is_none() => {
+                    self.hide_main();
+                    self.answer(&id, Ok(Value::Null));
+                }
+                Action::Native { id, op: shim::NativeOp::Chrome(shim::Chrome::Close) } => {
+                    let window = match shim::untag_id(&id).0 {
+                        Some(wid) => self.extras.get(wid).map(|e| e.window.id()),
+                        None => Some(self.window.id()),
+                    };
+                    if let Some(window) = window {
+                        self.on_close(window);
+                    }
+                }
                 Action::Native { id, op } => {
                     let (window, webview) = match shim::untag_id(&id).0 {
                         Some(wid) => match self.extras.get(wid) {
@@ -432,7 +482,14 @@ impl App {
                             let taken = shim::take_dropped(&mut self.dropped, &names);
                             json!({"ok": true, "files": taken.iter().map(|p| shim::dropped_file_ref(p)).collect::<Vec<_>>()})
                         }
-                        op => native_op(window, op),
+                        op => {
+                            let script = if let shim::NativeOp::Chrome(op) = &op { state_script(*op) } else { None };
+                            let value = native_op(window, op);
+                            if let Some(script) = script {
+                                let _ = webview.evaluate_script(&script);
+                            }
+                            value
+                        }
                     };
                     self.answer(&id, Ok(value));
                 }
@@ -492,12 +549,8 @@ impl App {
     fn on_event(&mut self, name: &str, data: Value, target: &EventLoopWindowTarget<UserEvent>) {
         match name {
             "quit" => self.window.set_visible(false),
+            "exit" => self.quit(), // Exit in Settings: as the tray's "Exit all"
             "show" => self.show_main(),
-            "title" => {
-                if let Some(t) = data.get("title").and_then(Value::as_str) {
-                    self.window.set_title(t);
-                }
-            }
             "dialog" => {
                 // A picker waits for the person: on the window's thread it would freeze the window.
                 let answers = std::sync::Mutex::new(self.proxy.clone());
@@ -536,6 +589,9 @@ impl App {
             // ponytail: whose website logins the Browser opens, and the sites agents may use; it
             // shows no pages on Mac/Linux yet.
             "account" | "browser_sites" => {}
+            // ponytail: the icon keeps one picture here, whether UEFN is linked or not, and
+            // nothing here draws on another program's window (the backend says so and sends none).
+            "uefn_mode" | "spotlight" => {}
             _ => self.post_page(&shim::event_message(name, &data)),
         }
     }
@@ -624,9 +680,9 @@ fn spawn_tray(proxy: EventLoopProxy<UserEvent>) {
 }
 
 /// The notification a `toast` event asks for, or None while one of Ducky's windows has the
-/// focus.
+/// focus (`always`: then too).
 fn toast_to_show(data: &Value, focused: bool) -> Option<tray::Toast> {
-    if focused {
+    if focused && data["always"] != true {
         return None;
     }
     tray::Toast::from_event(&json!({"t": "event", "name": "toast", "data": data}))
@@ -800,6 +856,12 @@ fn run_window(args: &[OsString]) -> Result<u8, String> {
             // The Dock icon clicked while the window is hidden.
             #[cfg(target_os = "macos")]
             Event::Reopen { .. } => app.show_main(),
+            // The Dock's Quit (macOS) ends this process right after: the backend gets its bye here.
+            Event::LoopDestroyed if app.end.is_none() => {
+                app.end = Some(exit::OK);
+                finish(|| app.to_sup = None, || thread.is_finished(), Some(SIGNAL_WAIT));
+                start::release_instance();
+            }
             _ => {}
         }
         if app.end.is_some() {
@@ -878,6 +940,10 @@ mod tests {
         let close = &close[..close.find("\n    }\n").unwrap()];
         assert!(close.contains("match main_close(self.tray_shown)") && !close.contains("self.quit()"), "closing the window never quits");
         assert!(code.contains("UserEvent::Tray(tray::MenuAction::ExitAll) => self.quit(),"), "Exit all quits");
+        assert!(code.contains("\"exit\" => self.quit(),"), "so does Exit in Settings");
+        // macOS ends the process by itself after the Dock's Quit: the backend's bye comes first.
+        let dock = &code[code.find("Event::LoopDestroyed if app.end.is_none()").expect("the Dock's Quit")..];
+        assert!(dock[..dock.find("\n            }\n").unwrap()].contains("finish(|| app.to_sup = None, || thread.is_finished(), Some(SIGNAL_WAIT))"));
         assert!(code.contains("UserEvent::Tray(tray::MenuAction::Open) => self.show_main(),"), "Open shows the window");
         assert!(code.contains("crate::linux::on_end_signals(") && code.contains("send_event(UserEvent::Signal)"), "the signals are hooked");
         assert!(code.contains("if finish(|| drop(app), || thread.is_finished(), limit)"), "every end goes through finish");
@@ -901,6 +967,9 @@ mod tests {
     fn no_toast_while_a_ducky_window_has_the_focus() {
         let data = json!({"title": "Chat", "text": "Needs your answer.", "kind": "chat", "id": "c1", "level": "ask"});
         assert_eq!(toast_to_show(&data, true), None);
+        let mut start = data.clone();
+        start["always"] = true.into();
+        assert!(toast_to_show(&start, true).is_some(), "one that says so shows in front too");
         let toast = toast_to_show(&data, false).expect("shown while Ducky is in the back");
         assert_eq!((toast.title.as_str(), toast.message.as_str()), ("Chat", "Needs your answer."));
         assert_eq!(toast.target, Some(tray::ToastTarget { kind: "chat".into(), id: "c1".into() }));
@@ -964,6 +1033,13 @@ mod tests {
         assert!(shows_minimised_without_tray(true, false, false), "no tray: minimised, never lost");
         assert!(!shows_minimised_without_tray(false, true, false), "a normal start is left as it is");
         assert!(!shows_minimised_without_tray(true, true, false), "already shown");
+    }
+
+    #[test]
+    fn the_other_duckys_page_hears_what_its_window_became() {
+        assert_eq!(state_script(shim::Chrome::Fullscreen(true)).as_deref(), Some("document.documentElement.classList.toggle(\"window-fullscreen\",true)"));
+        assert_eq!(state_script(shim::Chrome::Maximize(false)).as_deref(), Some("document.documentElement.classList.toggle(\"window-maximized\",false)"));
+        assert_eq!(state_script(shim::Chrome::Minimize), None);
     }
 
     #[test]

@@ -213,6 +213,42 @@ def test_a_failed_setup_step_ends_the_turn_cleanly(turn, config_dir, monkeypatch
     assert left == []
 
 
+def test_a_plugins_model_names_and_thinking_env_reach_its_cli(monkeypatch) -> None:
+    from backend.uefn_plugins.plugin_host.testing import patch_host
+
+    mine = {"normalize_model": lambda m: "auto" if m == "default" else m,
+            "thinking_env": lambda effort: {"CLI_THINKING": effort.upper(), "CLI_TOKENS": 4}}
+    patch_host(monkeypatch, "get_coding_agent_registration", lambda aid: mine if aid == "mine" else {})
+    assert [runner._normalize_launch_model("mine", m) for m in (" default ", "opus")] == ["auto", "opus"]
+    assert runner._normalize_launch_model("other", "default") == ""  # the CLI's own default
+    assert runner._thinking_env("mine", "high") == {"DUCKY_THINKING_EFFORT": "high", "CLI_THINKING": "HIGH", "CLI_TOKENS": "4"}
+    assert runner._thinking_env("other", "") == {"DUCKY_THINKING_EFFORT": "off"}
+
+
+def test_a_signed_out_cli_goes_to_its_plugin_once(turn, monkeypatch) -> None:
+    from backend.agent.coding_agents import readiness
+    from backend.agent.coding_agents.base import CodingAgentLaunchResult
+    from backend.uefn_plugins.plugin_host.testing import patch_host
+
+    run, _ = turn
+    asked: list = []
+
+    def on_needs_login(**kw):
+        asked.append((kw["agent_id"], kw["reply"], kw["result"].status))
+        return {"ok": False, "error": "sign in first"}
+
+    def ends_with(status):
+        result = CodingAgentLaunchResult(ok=False, status=status, effective_mode="agent", reply_text="Not logged in")
+        monkeypatch.setattr(readiness, "launch_with_ready_tools", lambda adapter, **kw: result)
+
+    patch_host(monkeypatch, "get_coding_agent_registration", lambda *a: {"on_needs_login": on_needs_login})
+    ends_with("needs_login")
+    assert run()["error"] == "sign in first"
+    ends_with("error")  # any other failure is the turn's own
+    assert run().get("error") != "sign in first"
+    assert asked == [("codex", "Not logged in", "needs_login")]
+
+
 def test_attached_pictures_stay_inside_the_chat_folder(tmp_path, monkeypatch) -> None:
     from frontend.ui_web.chats import store
 

@@ -441,7 +441,7 @@ export function AppDataDatabase({ onOpenRel }: { onOpenRel: (rel: string) => voi
             .
           </p>
         ) : null}
-        {ov?.last_restore ? <p className="appdata-tab-note">Last automatic restore: {ov.last_restore}</p> : null}
+        {ov?.last_restore ? <p className="appdata-tab-note">Last restore: {ov.last_restore}</p> : null}
         {filesBackends.length ? (
           <p className="dbtab-banner dbtab-banner--warn">
             Rollback switch active: {filesBackends.join(", ")} still use the old files (DUCKY_STORE_BACKEND).

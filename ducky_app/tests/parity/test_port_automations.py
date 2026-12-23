@@ -10,7 +10,6 @@ from typing import Any
 from frontend.ui_web.call_pools import CACHE_TTL_S
 
 from .parity_harness import plain
-from .test_port_window import shell  # noqa: F401 - the stand-in desktop shell fixture
 from .test_workflows_run import _summary
 
 
@@ -85,43 +84,23 @@ def test_folder_copy_and_move_are_alike(python, rust_store, account):
     _both(python, rust, "list_workflows")
 
 
-class _Window:
-    """A pywebview window whose dialog gives ``picked`` (or raises ``fails``)."""
-
-    def __init__(self, picked: Any = None, fails: str = "") -> None:
-        self.picked, self.fails = picked, fails
-
-    def create_file_dialog(self, *_: Any, **__: Any) -> Any:
-        if self.fails:
-            raise RuntimeError(self.fails)
-        return self.picked
-
-
-def test_pickers_ask_the_shell_and_answer_as_python(shell, python, rust_store, tmp_path, monkeypatch):
-    rust = rust_store
-    shot = tmp_path / "a.png"
-    shot.write_bytes(b"x")
-    cases = [("pick_workflow_files", ["image", True], [str(shot)]), ("pick_workflow_folder", [], [str(tmp_path)])]
-    for method, args, picked in cases:
-        # The shell is the Python process with the window: its answer comes back as it gave it.
-        monkeypatch.setattr(python.api, "_window", _Window(picked), raising=False)
-        theirs = _ok(python, method, *args)
-        shell.calls.clear()
-        shell.answer, shell.refuse = theirs, ""
-        assert _ok(rust, method, *args) == theirs
-        names = {"pick_workflow_files": {"accept": "image", "multiple": True}, "pick_workflow_folder": {}}[method]
-        assert shell.calls == [(method, {"args": names})]
-        # A dialog that fails answers alike: ok false, the reason, nothing picked.
-        monkeypatch.setattr(python.api, "_window", _Window(fails="dialog failed"), raising=False)
-        theirs = plain(python.call(method, *args))
-        shell.refuse = "dialog failed"
-        assert plain(rust.call(method, *args)) == theirs and theirs[1]["result"]["ok"] is False
-    # An answer an agent queued is taken here, before the shell, as Python's own queue is.
-    shell.calls.clear()
-    for backend in (python, rust):
-        _ok(backend, "queue_file_pick", [str(shot)], False)
-    picked = [[{**f, "url": bool(f.get("url"))} for f in _ok(b, "pick_workflow_files", "any", True)["files"]] for b in (python, rust)]
-    assert picked[1] == picked[0] and picked[0][0]["kind"] == "image" and shell.calls == []
+def test_a_picker_asks_the_window_and_says_when_there_is_none(rust_store, tmp_path):
+    """The file dialogs are the window's (``port_window/pick.rs``). This backend has none: it
+    says so at once instead of waiting for a pick nobody can make."""
+    none = "No window to open the picker from"
+    status, reply = rust_store.call("pick_workflow_files", "image", True)
+    assert (status, reply["result"]) == (200, {"ok": False, "error": none, "files": []})
+    status, reply = rust_store.call("pick_workflow_folder")
+    assert (status, reply["result"]) == (200, {"ok": False, "error": none, "folder": ""})
+    # An answer an agent queued is taken before any window is asked.
+    shots = [tmp_path / "a.png", tmp_path / "b.mp3"]
+    for shot in shots:
+        shot.write_bytes(b"x")
+    for several, taken in ((True, shots), (False, shots[:1])):
+        _ok(rust_store, "queue_file_pick", [str(s) for s in shots], False)
+        files = _ok(rust_store, "pick_workflow_files", "any", several)["files"]
+        assert [f["path"] for f in files] == [str(s) for s in taken] and all(f["url"] for f in files), files
+        assert [f["kind"] for f in files] == ["image", "audio"][: len(taken)]
 
 
 def _seed_signed_out(prefix: str) -> None:

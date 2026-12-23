@@ -118,7 +118,9 @@ pub fn start(api: Arc<Api>) {
         let mut alerted: HashMap<i64, std::time::Instant> = HashMap::new();
         loop {
             tokio::time::sleep(EVERY).await;
-            let Some(api) = api.upgrade() else { break };
+            if api.strong_count() == 0 {
+                break;
+            }
             let looked = tokio::task::spawn_blocking(move || -> Look {
                 let procs = crate::proc::table();
                 let me = i64::from(std::process::id());
@@ -149,7 +151,6 @@ pub fn start(api: Arc<Api>) {
                 }
                 let did = if plugin_host { " Ducky restarted its plugin host." } else { " If the PC gets slow, restart Ducky." };
                 crate::notify::local_alert(
-                    &api,
                     "Ducky stopped a connection loop",
                     &format!("{name} (pid {pid}) held {held} network connections, a loop that can run Windows out of ports.{did}"),
                 );

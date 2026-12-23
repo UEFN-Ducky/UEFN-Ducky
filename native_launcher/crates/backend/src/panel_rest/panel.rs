@@ -137,9 +137,8 @@ pub async fn ui_rpc_active(_api: Arc<Api>, args: Fields) -> Result<Value, String
     Ok(true.into())
 }
 
-/// Long tasks and frame stalls from the page's perf monitor, kept when notable.
-/// ponytail: Python adds the PC's load at a freeze (`busy_pc.freeze_meta`) and marks the
-/// `ui_drawn` boot stage; those samplers live with Python and the launcher for now.
+/// Long tasks and frame stalls from the page's perf monitor, kept when notable; a freeze with
+/// how busy the PC was then ([`freeze_meta`](crate::app_services::busy_pc::freeze_meta)).
 pub async fn report_ui_perf(_api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let entries = match args.get("entries") {
         Some(Value::Array(entries)) => entries,
@@ -157,8 +156,9 @@ pub async fn report_ui_perf(_api: Arc<Api>, args: Fields) -> Result<Value, Strin
         }
         let name = entry.get("name").filter(|v| truthy(v)).map(pystr).unwrap_or_else(|| kind.clone());
         let Some(duration_ms) = float(entry.get("duration_ms").unwrap_or(&Value::Null)) else { return Ok(false.into()) };
-        let meta: Map<String, Value> =
+        let mut meta: Map<String, Value> =
             entry.iter().filter(|(k, v)| !["kind", "name", "duration_ms"].contains(&k.as_str()) && !v.is_null()).map(|(k, v)| (k.clone(), v.clone())).collect();
+        meta.extend(crate::app_services::busy_pc::freeze_meta(&kind, duration_ms));
         crate::perf::trace(&kind, &name, duration_ms, meta.into());
     }
     Ok(true.into())

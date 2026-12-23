@@ -2788,7 +2788,7 @@ export interface PanelPushEvent {
     | "starter_plugins_progress"
     | "plugin_hook"
     | "appearance_profile_requested"
-    /** A Windows notification was clicked: show this chat or workflow (`kind` + `id`). */
+    /** A notification was clicked (`at`: when): show this chat, workflow or Settings tab (`kind` + `id`). */
     | "open_target"
     /** Live editing: a teammate's message for `plugin` (`from`, `topic`, `data`). */
     | "live_message"
@@ -2813,6 +2813,8 @@ export interface PanelPushEvent {
   conv_id?: string;
   /** plugin_hook / appearance_profile_requested: when the plugin asked (epoch seconds). */
   at?: number;
+  /** Already in the server backlog when this page loaded. */
+  replayed?: boolean;
   /** plugin_hook: what the plugin passed along with it. */
   payload?: Record<string, unknown>;
   phase?: "working" | "ready" | "done" | "error";
@@ -3781,7 +3783,6 @@ export interface PanelApi {
   get_listener_status(): Promise<ListenerStatus>;
   get_window_bounds(): Promise<{ x: number; y: number; width: number; height: number; scale?: number }>;
   set_window_bounds(x: number, y: number, width: number, height: number): Promise<void>;
-  set_sidebar_only_layout(enabled: boolean): Promise<void>;
   dock_focus_window_beside_main(): Promise<void>;
   uses_native_window_chrome(): Promise<boolean>;
   begin_native_window_move(): Promise<boolean>;

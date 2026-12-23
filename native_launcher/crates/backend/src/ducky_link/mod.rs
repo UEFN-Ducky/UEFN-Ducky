@@ -428,12 +428,12 @@ fn remote_wid(key: &str) -> String {
 
 /// That window's page: this build under `/remote-ducky/` (its Service Worker scope stays
 /// there), told which Ducky to reach and, with `chat`, which of its chats to open.
-fn remote_url(port: u16, key: &str, name: &str, chat: &str) -> String {
-    let mut url = format!("http://127.0.0.1:{port}/remote-ducky/?direct=ducky&to={}&name={}", quote(key), quote(name));
+fn remote_page(key: &str, name: &str, chat: &str) -> String {
+    let mut page = format!("/remote-ducky/?direct=ducky&to={}&name={}", quote(key), quote(name));
     if !chat.is_empty() {
-        url.push_str(&format!("&chat={}", quote(chat)));
+        page.push_str(&format!("&chat={}", quote(chat)));
     }
-    url
+    page
 }
 
 /// What `ducky_link_open` asks: the Ducky's key, its name for the title (64 characters at
@@ -454,16 +454,18 @@ fn open_ask(args: &Fields) -> Result<(String, String, String), Value> {
 
 /// The launcher events that open the window for `key`, or bring it forward when it is open.
 /// With `chat` an open window is also sent there: the launcher only raises a window it has,
-/// and the page reconnects on the new address.
+/// and the page reconnects on the new address. That address has no port: the window may be on
+/// another one than `port` (`start::own_page` in the launcher).
 fn open_events(port: u16, key: &str, name: &str, chat: &str) -> Vec<(&'static str, Value)> {
-    let (wid, url) = (remote_wid(key), remote_url(port, key, name, chat));
+    let (wid, page) = (remote_wid(key), remote_page(key, name, chat));
+    let url = format!("http://127.0.0.1:{port}{page}");
     let mut events = vec![
         ("window_open", json!({"wid": wid, "url": url, "title": format!("{name} · UEFN Ducky"), "w": 1280, "h": 820})),
         ("window_raise", json!({"wid": wid})),
     ];
     if !chat.is_empty() {
-        let to = Value::String(url).to_string();
-        events.push(("window_js", json!({"wid": wid, "js": format!("if(location.href!=={to})location.replace({to})")})));
+        let to = Value::String(page).to_string();
+        events.push(("window_js", json!({"wid": wid, "js": format!("if(location.pathname+location.search!=={to})location.replace({to})")})));
     }
     events
 }
@@ -474,7 +476,7 @@ pub async fn ducky_link_open(_api: Arc<Api>, args: Fields) -> Result<Value, Stri
         Ok(ask) => ask,
         Err(refused) => return Ok(refused),
     };
-    let port = crate::api::project_files::panel_port(&crate::app_data_dir());
+    let port = crate::api::project_files::panel_port(&crate::app_data_dir()) as u16;
     for (event, data) in open_events(port, &key, &name, &chat) {
         crate::launcher_event(event, data);
     }
@@ -566,7 +568,7 @@ mod tests {
         // An open window is sent to that chat.
         let (event, js) = &events[2];
         assert_eq!(*event, "window_js");
-        assert!(js["js"].as_str().is_some_and(|js| js.contains("location.replace(\"http://127.0.0.1:4199/remote-ducky/?direct=ducky&to=key-1&name=Zo%C3%AB%27s%20PC%202&chat=c%3A1\")")), "{js}");
+        assert!(js["js"].as_str().is_some_and(|js| js.contains("location.replace(\"/remote-ducky/?direct=ducky&to=key-1&name=Zo%C3%AB%27s%20PC%202&chat=c%3A1\")")), "{js}");
         // Without a chat no chat in the address, and nothing sent to the page.
         let plain = open_events(4199, "key-1", "PC", "");
         assert_eq!(plain.len(), 2);

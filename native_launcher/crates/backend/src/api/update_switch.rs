@@ -9,8 +9,8 @@
 //! closes this backend: a `quit` event tells the launcher the exit is no crash.
 //!
 //! This loop is the only updater: there is no Python one to hand it to. Window placement
-//! (maximized) is the launcher's, so the handover says only hidden or not, from the main
-//! window's report.
+//! (maximized) is the launcher's, so the handover says only hidden or not: the window's own
+//! word ([`window_hidden`]), or its page's report.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,6 +54,19 @@ static ASKED: AtomicBool = AtomicBool::new(false);
 pub static RUNNING: AtomicBool = AtomicBool::new(false);
 static WAKE: Notify = Notify::const_new();
 static CHECK_NOW: AtomicBool = AtomicBool::new(false);
+/// The main window is in the tray, as the window itself said last.
+static IN_TRAY: AtomicBool = AtomicBool::new(false);
+
+/// The window went to the tray, started there, or came back (`__window_hidden`). A Ducky that
+/// started in the tray has no page: nothing polls the status that starts the updater, and
+/// nothing reports an idle window. Until somebody opened it, it never looked for an update
+/// and the chats an update had stopped didn't go on.
+pub fn window_hidden(api: &Arc<Api>, hidden: bool) {
+    IN_TRAY.store(hidden, Ordering::SeqCst);
+    if hidden {
+        ensure_started(api);
+    }
+}
 
 /// `failure_message`: what the update row says when a download stopped.
 pub fn failure_message(fail: &Fail) -> String {
@@ -188,7 +201,7 @@ async fn running_chats(api: &Api) -> (Vec<Value>, usize) {
 }
 
 fn main_hidden(windows: &[(String, swap::Window)]) -> bool {
-    windows.iter().any(|(name, row)| name == "main" && !row.visible)
+    IN_TRAY.load(Ordering::SeqCst) || windows.iter().any(|(name, row)| name == "main" && !row.visible)
 }
 
 /// What the other services say for `work_reasons` and `idle_reasons`, with the chats a
@@ -429,7 +442,8 @@ async fn continue_chats(api: &Arc<Api>, chats: Vec<Value>) {
 }
 
 /// Start the background updater once (installed copies only), and continue the chats the
-/// previous version stopped for its switch: the first status poll means the panel is up.
+/// previous version stopped for its switch: the page's first status poll means the panel is
+/// up, or the window says it stays in the tray ([`window_hidden`]).
 pub fn ensure_started(api: &Arc<Api>) {
     if ASKED.swap(true, Ordering::SeqCst) {
         return;
@@ -530,6 +544,18 @@ mod tests {
         let fake = Fake::default();
         finish_switch(&fake);
         assert_eq!(*fake.steps.lock().unwrap(), ["handed_off", "exit"]);
+    }
+
+    /// The updater waits less for a window in the tray and starts the next version there. A
+    /// Ducky that started in the tray has no page that says so: the window's word counts.
+    #[test]
+    fn a_window_in_the_tray_is_hidden_with_or_without_a_page() {
+        let page = |visible| vec![("main".to_string(), swap::Window { at: 0.0, visible, idle_s: 0.0, dirty: 0, jobs: Vec::new() })];
+        assert!(!main_hidden(&[]) && !main_hidden(&page(true)) && main_hidden(&page(false)));
+        IN_TRAY.store(true, Ordering::SeqCst);
+        let (no_page, stale) = (main_hidden(&[]), main_hidden(&page(true)));
+        IN_TRAY.store(false, Ordering::SeqCst);
+        assert!(no_page && stale);
     }
 
     #[test]

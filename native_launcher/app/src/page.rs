@@ -62,6 +62,11 @@ impl Bridge {
         }
         match shim::route(call.clone()) {
             Ok(Route::Native { id, op }) => vec![Action::Native { id, op }],
+            // Another Ducky's page moves and closes its window. A file dropped there is that
+            // Ducky's, and nothing of this one's is its to ask.
+            Ok(Route::Backend { .. }) if wid.is_some_and(crate::start::shows_other_ducky) => {
+                vec![result_action(&call.id, Err("not from this window".into()))]
+            }
             Ok(Route::Backend { .. }) => vec![Action::Backend { id: call.id, name: call.name, args: call.args }],
             Err(ShimError::BadArgs { id, error }) => vec![result_action(&id, Err(error))],
             Err(ShimError::BadMessage(_)) => Vec::new(),
@@ -209,6 +214,19 @@ mod tests {
         assert!(b.on_page_message("not json").is_empty());
         // Results for launcher-only ids never reach the page.
         assert!(b.on_result("cache-7", &Ok(Value::Null)).is_empty());
+    }
+
+    #[test]
+    fn another_duckys_page_only_moves_and_closes_its_window() {
+        let mut b = Bridge::new(None);
+        let bar = json!({"t": "call", "id": "js-own-window", "name": "window_chrome", "args": ["minimize"]}).to_string();
+        let out = b.on_page_message_from(Some("ducky-key-1"), &bar);
+        assert!(matches!(&out[..], [Action::Native { op: NativeOp::Chrome(shim::Chrome::Minimize), .. }]), "{out:?}");
+        for text in [call("js-1", "get_settings"), shim::drop_call_message("js-2", &["C:/a.png".to_string()])] {
+            let out = b.on_page_message_from(Some("ducky-key-1"), &text);
+            assert!(matches!(&out[..], [Action::PageTo { wid, msg }] if wid == "ducky-key-1" && msg.contains("not from this window")), "{out:?}");
+            assert!(matches!(&b.on_page_message_from(Some("focus-1"), &text)[..], [Action::Backend { .. }]), "{text}");
+        }
     }
 
     #[test]

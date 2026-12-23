@@ -15,8 +15,9 @@ _WEB = _APP / "frontend" / "ui_web" / "web" / "src"
 _CRATES = _APP.parent / "native_launcher"
 # The launcher answers these itself (window chrome, browser panes, captures).
 _WINDOW_SOURCES = ("crates/shim/src/lib.rs", "app/src/browser_pane.rs", "app/src/capture.rs")
-# The Python window's own wiring (its Tk root and pywebview window), never called by the page.
-_PYTHON_WINDOW_ONLY = {"bind_tk_root", "bind_window"}
+# The Python window's own wiring (its Tk root and pywebview window) and the sidebar-only layout
+# it had, never called by the page.
+_PYTHON_WINDOW_ONLY = {"bind_tk_root", "bind_window", "get_sidebar_only_saved_bounds", "set_sidebar_only_layout"}
 
 
 def _window_methods() -> set[str]:

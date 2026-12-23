@@ -178,7 +178,6 @@ get_provider_usage
 get_restore_tabs
 get_session_files
 get_settings
-get_sidebar_only_saved_bounds
 get_skill_info
 get_skill_pack_files
 get_skill_pack_graph
@@ -538,7 +537,6 @@ set_memory_settings
 set_model
 set_muted
 set_project_root
-set_sidebar_only_layout
 set_skill_pack_enabled
 set_uefn_plugin_enabled
 set_video_settings

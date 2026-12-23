@@ -660,7 +660,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn test_api() -> (crate::api::Api, std::path::PathBuf) {
+    fn test_api() -> (Arc<crate::api::Api>, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("ducky-spot-{}", crate::api::uuid4()));
         std::fs::create_dir_all(&dir).unwrap();
         (crate::api::Api::new(Arc::new(crate::store::http::Repos::new(dir.clone())), std::collections::HashMap::new()), dir)

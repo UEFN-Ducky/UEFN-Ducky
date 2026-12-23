@@ -1,6 +1,7 @@
 """Alerts (``frontend/notifications.py``, ``PanelApi.notify_activity``): both backends
-dedupe the same alerts and send the account the same batch. Nobody is away-checked:
-neither backend can tell here, so every alert may push the phone."""
+dedupe the same alerts, show the same notifications (the first at once, the rest as one) and
+send the account the same batch. Neither can tell here whether the person is away, so every
+alert may push the phone."""
 
 from __future__ import annotations
 
@@ -33,7 +34,12 @@ def test_alerts_dedupe_and_batch_the_same(fake, login, rust_store, monkeypatch):
     from frontend.ui_web.panel_api import PanelApi
 
     monkeypatch.setattr(notifications, "_idle_seconds", lambda: None)
-    monkeypatch.setattr(notifications, "_app_in_front", lambda: True)  # no toast on this PC
+    monkeypatch.setattr(notifications, "_app_in_front", lambda: False)
+    toasts: list = []
+    show = lambda title, text, _click: toasts.append([title, text]) or True  # noqa: E731 - nothing on this PC's screen
+    monkeypatch.setattr(notifications, "mac_toast", show)  # macOS binds its own over any other
+    monkeypatch.setattr(notifications, "_toast_fn", None)
+    notifications.bind_desktop(show, None)
     login({"base_url": fake.url + "/", **_DEVICE})
     panel = PanelApi.__new__(PanelApi)
 
@@ -55,9 +61,12 @@ def test_alerts_dedupe_and_batch_the_same(fake, login, rust_store, monkeypatch):
     theirs = _story(lambda **a: rs("alert", **a), lambda job: rs("notify_activity", job=job), lambda: rs("flush"))
     assert theirs == ours
     assert sent() == our_batches
+    assert [[t["title"], t["text"]] for t in rs("shown")] == toasts
+    assert toasts[0] == ["Chat one", "Which map?"] and toasts[1][0] == "7 updates" and len(toasts) == 2, toasts
     assert ours == [True, False, True, True, True, True, False, True, True, True, False]
     items = our_batches[0]["items"]
     assert [i["title"] for i in items][0] == "Chat one" and items[0]["body"] == "Finished." and items[0]["push"] is True
     assert items[1]["level"] == "info" and len(items[1]["title"]) == 80
     rs("reset")
     notifications.reset_for_tests()
+    notifications.bind_desktop(None, None)

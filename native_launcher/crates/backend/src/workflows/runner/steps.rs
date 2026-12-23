@@ -39,10 +39,12 @@ const PLAY_TYPES: [&str; 5] = ["uefn.check", "uefn.game.start", "uefn.game.stop"
 /// The window steps whose `project` names an island.
 const ISLAND_TYPES: [&str; 4] = ["uefn.open_project", "uefn.launch", "uefn.restart", "uefn.wait_ready"];
 /// The types [`run_step`]'s own table answers.
+#[cfg(test)]
 const STEP_TYPES: [&str; 11] = [
     "tool.call", "fortnite.servers", "notify.message", "pipeline.finish", "flow.choose", "ducky.prompt", "ducky.spawn", "flow.branch", "pipeline.agent", "ui.spotlight", "util.save_file",
 ];
 /// `media::run`'s steps past its generators (`media::OUTPUT`).
+#[cfg(test)]
 const MEDIA_STEPS: [&str; 4] = ["uefn.import", "blender.open", "blender.render", "blender.export"];
 const ISLAND_ASK_S: f64 = 30.0 * 60.0;
 const ISLAND_CHOICES: usize = 20;
@@ -797,7 +799,9 @@ fn with_seats(run: &mut Runner, ctx: &Fields, step: impl FnOnce(&Runner, &mut Fi
     done
 }
 
-/// Whether [`run_step`] answers this built-in type itself (a plugin's own types aside).
+/// Whether [`run_step`] answers this built-in type itself (a plugin's own types aside): the
+/// tests hold every built-in step against it.
+#[cfg(test)]
 pub fn answers(ntype: &str) -> bool {
     let uefn = (UEFN_TYPES.contains(&ntype) || PLAY_TYPES.contains(&ntype)) && crate::agent_host::play::answers(ntype);
     uefn || STEP_TYPES.contains(&ntype)

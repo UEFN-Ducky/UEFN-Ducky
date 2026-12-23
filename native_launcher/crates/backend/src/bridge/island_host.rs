@@ -139,7 +139,7 @@ pub fn wake() {
 
 /// `notifications._idle_seconds`: since the last keyboard or mouse input (None: unknown).
 #[cfg(windows)]
-fn idle_seconds() -> Option<f64> {
+pub fn idle_seconds() -> Option<f64> {
     #[repr(C)]
     struct LastInputInfo {
         size: u32,
@@ -163,7 +163,7 @@ fn idle_seconds() -> Option<f64> {
 
 // ponytail: macOS reads Quartz's idle time in Python; never "away" here until it is ported.
 #[cfg(not(windows))]
-fn idle_seconds() -> Option<f64> {
+pub fn idle_seconds() -> Option<f64> {
     None
 }
 

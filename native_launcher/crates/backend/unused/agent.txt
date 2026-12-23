@@ -40,6 +40,7 @@ agent/plans/mod.rs::routes | test the parity probe route
 agent/plans/review.rs::CAPS | later the "add a Split: step first" size-cap advice, switched off on purpose (tools/panel/plans.rs: it only knows Ducky's own repo); SizeCaps turns it back on for plans there
 agent/plans/review.rs::MAX_LINES | later the size-cap advice, off on purpose (see CAPS)
 agent/plans/review.rs::NEAR_CAP | later the size-cap advice, off on purpose (see CAPS)
+agent/plans/review.rs::NoAdvice | test the parity probe (plans/mod.rs probe) and the tests review without advice; a real review gets MemoryAdvice
 agent/plans/review.rs::SizeCaps | later the size-cap advice, off on purpose (see CAPS)
 agent/plans/review.rs::near_size_cap | later the size-cap advice, off on purpose (see CAPS)
 agent/plans/rules.rs::plan_structure_locked | test only tests read it, in the old app too (plan_edit_rules.py: a flag, never a refusal)

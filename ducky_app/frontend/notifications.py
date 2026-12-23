@@ -54,6 +54,8 @@ OpenFn = Callable[[str, str], None]
 
 _toast_fn: ToastFn | None = None
 _open_fn: OpenFn | None = None
+# Set where no window will ever be (the plugin host): hands a notification to the app.
+to_app: Callable[[dict[str, Any]], None] | None = None
 
 _lock = threading.Lock()
 _recent: dict[str, float] = {}
@@ -217,8 +219,11 @@ def local_alert(title: str, text: str) -> bool:
 
 
 def _bridge_forwarder() -> Callable[[dict[str, Any]], None] | None:
-    """In the MCP bridge process (agent_turns loaded, no panel): its sender to the panel.
-    Looked up, never imported: an alert must not pull in the agent stack."""
+    """In a process without a window, its sender to the app: the plugin host's own, or the MCP
+    bridge's (agent_turns loaded, no panel). Looked up, never imported: an alert must not
+    pull in the agent stack."""
+    if to_app is not None:
+        return to_app
     modes = sys.modules.get("frontend.ui_web.agent_turns.push")
     try:
         if modes is not None and modes._in_bridge_process():

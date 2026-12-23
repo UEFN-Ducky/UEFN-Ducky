@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use serde_json::{json, Value};
-use shim::NativeOp;
+use shim::{Chrome, NativeOp};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{take_pwstr, ContextMenuRequestedEventHandler, ExecuteScriptCompletedHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler};
 use windows::core::{w, Interface, BOOL, HSTRING, PCWSTR, PWSTR};
@@ -18,6 +18,7 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::start::shows_other_ducky;
 use crate::{spell, trim};
 
 use super::{drain_backend, hook_page, ms_since, note_hidden, on_page_host, with, TITLE, WM_WAKE};
@@ -100,11 +101,14 @@ pub(super) fn rebuild_extra(wid: &str) -> bool {
     window::win::rebuild(hwnd, "about:blank", Box::new(move |_ok, hwnd| hook_extra(&key, url, hwnd))).is_ok()
 }
 
+/// What the page of another Ducky's window asks of this one (`remote/directTransport.ts`).
+const LINK_CALL: &str = "/__panel_api/ducky_link_rtc_connect";
+
 /// A pop-out's control finished about:blank: the secret, the shim and page calls (with the
 /// crash handler), file drops, then its page.
 fn hook_extra(wid: &str, url: String, hwnd: HWND) {
     if let Some(wv) = window::win::webview(hwnd) {
-        let _ = send_local_secret(&wv);
+        let _ = send_local_secret(&wv, shows_other_ducky(wid).then_some(LINK_CALL));
         let _ = hook_page(&wv, Some(wid.to_string()));
         let _ = hook_drops(&wv, Some(wid.to_string()));
         with(|u| u.extras.by_wid.get_mut(wid).map(|e| e.webview = Some(wv.clone())));
@@ -177,8 +181,10 @@ fn open_extra(wid: &str, data: &Value) {
             let _ = SetWindowPos(hwnd, None, x.unwrap_or(0), y.unwrap_or(0), w, h, flags);
         }
     }
+    wear_link_icon(hwnd);
     // The backend finds this window by this number (pane_host.wid_mark) to put browser panes in it.
-    if let Some(mark) = wid.rsplit('-').next().and_then(|hex| isize::from_str_radix(hex, 16).ok()) {
+    let mark = wid.rsplit('-').next().filter(|_| !shows_other_ducky(wid));
+    if let Some(mark) = mark.and_then(|hex| isize::from_str_radix(hex, 16).ok()) {
         unsafe {
             let _ = SetPropW(hwnd, w!("DuckyPopoutWid"), Some(HANDLE(mark as *mut _)));
         }
@@ -191,6 +197,65 @@ fn raise_extra(wid: &str) {
         unsafe {
             let _ = ShowWindow(h, if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW });
             let _ = SetForegroundWindow(h);
+        }
+    }
+}
+
+// --- the icon shows the link to UEFN (tray_icon.py, set_window_icon_hwnd) ------------------
+
+/// Red glasses: no link. Blue ones: the listener is stuck. With a link: the program's own icon.
+const OFFLINE_PNG: &[u8] = include_bytes!("../../../ducky_app/frontend/ui_web/web/public/OfflineMCPIcon.png");
+const WEDGED_PNG: &[u8] = include_bytes!("../../../ducky_app/frontend/ui_web/web/public/WedgedMCPIcon.png");
+
+/// A state's icon for the taskbar and tray (big) and for title bars (small).
+pub(super) type LinkIcon = (HICON, HICON);
+
+fn link_png(mode: &str) -> Option<&'static [u8]> {
+    match mode {
+        "online" => None,
+        "wedged" => Some(WEDGED_PNG),
+        _ => Some(OFFLINE_PNG),
+    }
+}
+
+fn link_icon(png: &[u8]) -> Option<LinkIcon> {
+    // 0x00030000: the icon format's version. Windows reads a PNG as an icon since Vista.
+    let at = |px: i32| unsafe { CreateIconFromResourceEx(png, true, 0x0003_0000, px, px, LR_DEFAULTCOLOR) }.ok();
+    let (big, small) = unsafe { (GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CXSMICON)) };
+    Some((at(big)?, at(small)?))
+}
+
+/// The backend's `uefn_mode` (online, wedged, offline): the tray and every window wear it, the
+/// ones opened later too ([`wear_link_icon`]).
+pub(super) fn show_link(mode: &str) {
+    let icon = link_png(mode).and_then(link_icon);
+    let Some((old, tray, own, all)) = with(|u| {
+        let all: Vec<HWND> = u.main.into_iter().chain(u.extras.by_wid.values().map(|e| e.hwnd)).collect();
+        (std::mem::replace(&mut u.link_icon, icon), u.tray.clone(), u.tray_icon, all)
+    }) else {
+        return;
+    };
+    if let Some(tray) = tray {
+        tray.set_icon(icon.map_or(own, |(big, _)| big.0));
+    }
+    for hwnd in all {
+        wear_link_icon(hwnd);
+    }
+    // Nothing shows the last state's icons any more.
+    if let Some((big, small)) = old {
+        unsafe {
+            let _ = DestroyIcon(big);
+            let _ = DestroyIcon(small);
+        }
+    }
+}
+
+/// The link's icon on `hwnd`; none (a link): the window class's own, the program's.
+fn wear_link_icon(hwnd: HWND) {
+    let (big, small) = with(|u| u.link_icon).flatten().unwrap_or_default();
+    unsafe {
+        for (kind, icon) in [(ICON_BIG, big), (ICON_SMALL, small)] {
+            SendMessageW(hwnd, WM_SETICON, Some(WPARAM(kind as usize)), Some(LPARAM(icon.0 as isize)));
         }
     }
 }
@@ -417,6 +482,23 @@ pub(super) fn native_op(op: NativeOp, h: Option<HWND>) -> Value {
                 Value::Null
             }
             NativeOp::MenuPick { .. } => Value::Null,
+            NativeOp::Chrome(op) => {
+                match op {
+                    Chrome::Minimize => {
+                        let _ = ShowWindow(h, SW_MINIMIZE);
+                    }
+                    Chrome::Maximize(on) => {
+                        let _ = ShowWindow(h, if on { SW_MAXIMIZE } else { SW_RESTORE });
+                    }
+                    Chrome::Fullscreen(on) => window::win::set_fullscreen(h, on),
+                    Chrome::Fit { picture, pad } => window::win::fit_picture(h, picture, pad),
+                    // Posted: the page that asked is still being answered.
+                    Chrome::Close => {
+                        let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
+                Value::Null
+            }
             NativeOp::OpenDevtools => {
                 let wv = with(|u| if u.main == Some(h) { u.webview.clone() } else { u.extras.by_wid.values().find(|e| e.hwnd == h).and_then(|e| e.webview.clone()) }).flatten();
                 let opened = wv.is_some_and(|wv| {
@@ -507,9 +589,9 @@ unsafe extern "system" fn msg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 /// The main window (dark at once), its splash child, saved bounds; WebView2 starts on
 /// about:blank so the shim is in place before the real page loads.
 pub(super) fn create_main() -> windows::core::Result<HWND> {
-    let (title, show_splash) = with(|u| (u.title.clone(), u.splash.visible())).unwrap_or_default();
+    let show_splash = with(|u| u.splash.visible()).unwrap_or_default();
     let opts = window::win::WindowOptions {
-        title,
+        title: TITLE.to_string(),
         width: bounds::DEFAULT_WIDTH,
         height: bounds::DEFAULT_HEIGHT,
         profile_dir: window::profile_dir(None, |k| std::env::var(k).ok()),
@@ -535,6 +617,7 @@ pub(super) fn create_main() -> windows::core::Result<HWND> {
             u.window_ms = ms_since(u.t0);
         });
     }
+    wear_link_icon(hwnd);
     Ok(hwnd)
 }
 
@@ -543,7 +626,7 @@ pub(super) fn create_main() -> windows::core::Result<HWND> {
 /// rebuilt one (`ui::rebuild_windows`) both come here, so a rebuilt window has all of it.
 pub(super) fn hook_main_control(hwnd: HWND) {
     if let Some(wv) = window::win::webview(hwnd) {
-        let _ = send_local_secret(&wv);
+        let _ = send_local_secret(&wv, None);
         let _ = hook_drops(&wv, None);
         let _ = on_page_host(wv);
     }
@@ -551,8 +634,9 @@ pub(super) fn hook_main_control(hwnd: HWND) {
 
 /// Every request the page makes to Ducky's own origin (the UI port) carries the local
 /// secret (`server::SECRET_HEADER`, S2.5), added here and nowhere else: never a cookie,
-/// which ignores ports and would reach a sandbox's page on another port.
-fn send_local_secret(webview: &ICoreWebView2) -> windows::core::Result<()> {
+/// which ignores ports and would reach a sandbox's page on another port. `only`: the one path
+/// that carries it, in a window whose page may ask nothing else.
+fn send_local_secret(webview: &ICoreWebView2, only: Option<&'static str>) -> windows::core::Result<()> {
     let secret = HSTRING::from(server::local_secret());
     unsafe {
         for filter in [w!("http://127.0.0.1:*"), w!("http://localhost:*")] {
@@ -563,7 +647,7 @@ fn send_local_secret(webview: &ICoreWebView2) -> windows::core::Result<()> {
             let req = a.Request()?;
             let mut uri = PWSTR::null();
             req.Uri(&mut uri)?;
-            if is_own_origin(&take_pwstr(uri), super::ui_port()) {
+            if carries_secret(&take_pwstr(uri), super::ui_port(), only) {
                 req.Headers()?.SetHeader(&HSTRING::from(server::SECRET_HEADER), &secret)?;
             }
             Ok(())
@@ -572,6 +656,11 @@ fn send_local_secret(webview: &ICoreWebView2) -> windows::core::Result<()> {
         webview.add_WebResourceRequested(&requested, &mut token)?;
     }
     Ok(())
+}
+
+fn carries_secret(url: &str, port: u16, only: Option<&str>) -> bool {
+    let path = || url.splitn(4, '/').nth(3).unwrap_or_default().split(['?', '#']).next().unwrap_or_default();
+    is_own_origin(url, port) && only.is_none_or(|only| only.strip_prefix('/') == Some(path()))
 }
 
 /// `url` is on this PC's UI port (0: not known yet, so nothing is).
@@ -900,6 +989,34 @@ mod tests {
         assert!(!is_own_origin("http://127.0.0.1:8080/", 4199), "a sandbox's page");
         assert!(!is_own_origin("https://uefnducky.org/", 4199));
         assert!(!is_own_origin("http://127.0.0.1:4199/", 0));
+    }
+
+    #[test]
+    fn the_window_of_another_ducky_gets_the_secret_for_the_link_only() {
+        let to = |path: &str, wid: &str| carries_secret(&format!("http://127.0.0.1:4199{path}"), 4199, shows_other_ducky(wid).then_some(LINK_CALL));
+        assert!(to(LINK_CALL, "ducky-key-1") && to("/__panel_api/ducky_link_rtc_connect?x=1", "ducky-key-1"));
+        for path in ["", "/", "/__local_secret", "/__panel_api/send_message", "/__panel_api/ducky_link_rtc_connect/x", "/x?/__panel_api/ducky_link_rtc_connect"] {
+            assert!(!to(path, "ducky-key-1"), "{path}");
+            assert!(to(path, "focus-abb7f7ffb4f0"), "{path}: any other window of this Ducky");
+        }
+        assert!(!carries_secret(&format!("http://127.0.0.1:8080{LINK_CALL}"), 4199, Some(LINK_CALL)), "a sandbox's page");
+        // The backend's name for that window, and the page's one call.
+        assert!(include_str!("../../crates/backend/src/ducky_link/mod.rs").contains("format!(\"ducky-{key}\")"));
+        assert!(include_str!("../../../ducky_app/frontend/ui_web/web/src/remote/directTransport.ts").contains("\"ducky_link_rtc_connect\""));
+    }
+
+    #[test]
+    fn every_state_of_the_link_has_its_icon() {
+        assert!(link_png("online").is_none(), "the program's own");
+        for mode in ["offline", "wedged", ""] {
+            let (big, small) = link_png(mode).and_then(link_icon).unwrap_or_else(|| panic!("{mode:?} has no icon"));
+            assert!(!big.is_invalid() && !small.is_invalid());
+            unsafe {
+                let _ = DestroyIcon(big);
+                let _ = DestroyIcon(small);
+            }
+        }
+        assert_ne!(link_png("offline"), link_png("wedged"));
     }
 
     #[test]

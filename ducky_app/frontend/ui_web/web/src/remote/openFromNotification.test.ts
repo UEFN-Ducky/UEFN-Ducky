@@ -26,7 +26,17 @@ afterEach(() => {
   openSettings.mockClear();
 });
 
-describe("a clicked Windows notification", () => {
+describe("a clicked notification", () => {
+  it("opens its chat in the window it opened, and never again at a later reload", () => {
+    const stop = installOpenFromNotification();
+    const ago = (seconds: number) => Date.now() / 1000 - seconds;
+    pushed?.({ type: "open_target", kind: "chat", id: "old", at: ago(3600), replayed: true });
+    expect(openChat).not.toHaveBeenCalled();
+    pushed?.({ type: "open_target", kind: "chat", id: "now", at: ago(4), replayed: true });
+    expect(openChat).toHaveBeenCalledWith("now");
+    stop();
+  });
+
   it("opens the chat it names", () => {
     const stop = installOpenFromNotification();
     pushed?.({ type: "open_target", kind: "chat", id: "c1" });
@@ -35,12 +45,14 @@ describe("a clicked Windows notification", () => {
     stop();
   });
 
-  it("opens Settings > General for a PC memory warning, and no other tab", () => {
+  it("opens Settings > General for a PC memory warning, Support for a kept crash report, and no other tab", () => {
     const stop = installOpenFromNotification();
     pushed?.({ type: "open_target", kind: "settings", id: "General" });
     expect(openSettings).toHaveBeenCalledWith("General");
+    pushed?.({ type: "open_target", kind: "settings", id: "Support" });
+    expect(openSettings).toHaveBeenLastCalledWith("Support");
     pushed?.({ type: "open_target", kind: "settings", id: "Account" });
-    expect(openSettings).toHaveBeenCalledTimes(1);
+    expect(openSettings).toHaveBeenCalledTimes(2);
     expect(openChat).not.toHaveBeenCalled();
     stop();
   });

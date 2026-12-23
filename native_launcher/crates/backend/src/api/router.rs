@@ -523,8 +523,6 @@ pub async fn events(State(api): State<Arc<Api>>, headers: HeaderMap, uri: Uri) -
     (StatusCode::OK, Json(json!({"cursor": page.cursor, "events": page.events, "head": head})))
 }
 
-/// `POST /__panel_event`: another process on this PC (an agent's MCP bridge) publishes
-/// one event or a list of them.
 /// `POST /__panel_shared_mcp` (`panel_httpd`): an agent's adapter found no shared tool server,
 /// so the app starts it as its own child (`passthrough::start_daemon`). Missing here, it was a
 /// 404 and agents' tools came back only when a new chat started one (S9.23).
@@ -539,6 +537,8 @@ pub async fn shared_mcp(State(api): State<Arc<Api>>, headers: HeaderMap) -> Resu
     Ok(Json(crate::mcp::passthrough::start_daemon(&settings, &crate::app_data_dir()).await))
 }
 
+/// `POST /__panel_event`: another process on this PC (an agent's MCP bridge) publishes
+/// one event or a list of them. A notification among them is this process's to show.
 pub async fn publish(State(api): State<Arc<Api>>, headers: HeaderMap, body: Bytes) -> StatusCode {
     if !trusted(&headers) {
         return StatusCode::UNAUTHORIZED;
@@ -551,9 +551,7 @@ pub async fn publish(State(api): State<Arc<Api>>, headers: HeaderMap, body: Byte
         Ok(event) => vec![event],
         Err(_) => return StatusCode::BAD_REQUEST,
     };
-    // ponytail: os_notification goes to the tray, which the Python host owns until the
-    // host moves; it is not a window event.
-    api.publish(events.into_iter().filter(|event| event.is_object() && event["type"] != "os_notification").collect());
+    api.publish(events.into_iter().filter(|event| event.is_object() && !crate::notify::forwarded(event)).collect());
     StatusCode::NO_CONTENT
 }
 

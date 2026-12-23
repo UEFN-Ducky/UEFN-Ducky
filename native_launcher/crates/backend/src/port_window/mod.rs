@@ -2,17 +2,17 @@
 //! `focus_windows.py`, `window_view.text_focus`).
 //!
 //! Rust keeps which window owns a tab ([`tabs`]) and the focus windows' tab groups
-//! ([`focus`]: the launcher draws them on its events), and answers what needs no window
-//! object (a window's text caret). The rest that lists or lays out a live pywebview window
-//! is the desktop shell's: those calls go to it over its own `/__panel_api` port
-//! ([`shell::forward`]), with the same method name and arguments the page sent.
+//! ([`focus`]). What only the window can do is asked of it with an event
+//! ([`crate::launcher_event`]): it draws the focus windows and the Show me on another
+//! program's window ([`show_ui`]), shows the file dialogs ([`pick`]) and ends Ducky
+//! ([`exit_all`]). There is no other process that owns a window.
 //!
 //! Open/raise/adopt a focus window are `Reach::Window`: never served over HTTP, only to
 //! the launcher's own pages over its pipe.
 
+pub mod caret;
 pub mod focus;
 pub mod pick;
-pub mod shell;
 pub mod tabs;
 pub mod views;
 
@@ -22,36 +22,40 @@ use std::sync::Arc;
 use axum::extract::Path;
 use axum::routing::post;
 use axum::{Json, Router};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 use crate::api::{Api, Method, Reach};
+use crate::tools::panel::ui as show_ui;
 
 type Fields = Map<String, Value>;
 
 /// `window_text_focus(hwnd)`: that window's thread shows a text caret.
 pub async fn window_text_focus(_api: Arc<Api>, args: Fields) -> Result<Value, String> {
-    let hwnd = shell::as_hwnd(args.get("hwnd").unwrap_or(&Value::Null));
-    Ok(tokio::task::spawn_blocking(move || shell::text_focus(hwnd)).await.unwrap_or(false).into())
+    let hwnd = caret::as_hwnd(args.get("hwnd").unwrap_or(&Value::Null));
+    Ok(tokio::task::spawn_blocking(move || caret::text_focus(hwnd)).await.unwrap_or(false).into())
+}
+
+/// Settings > General > Exit, and Force close on an update that got stuck: Ducky ends the way
+/// the tray's "Exit all" ends it, with the backend's own orderly stop.
+pub async fn exit_all(_api: Arc<Api>, _args: Fields) -> Result<Value, String> {
+    crate::launcher_event("exit", json!({}));
+    Ok(true.into())
 }
 
 /// This area's panel methods.
 pub fn methods() -> HashMap<&'static str, Method> {
     macro_rules! table {
         ($($module:ident :: $name:ident => $reach:ident,)*) => {
-            [$((stringify!($name), Method { run: |api, args| Box::pin($module::$name(api, args)), reach: Reach::$reach }),)*]
+            HashMap::from([$((stringify!($name), Method { run: |api, args| Box::pin($module::$name(api, args)), reach: Reach::$reach }),)*])
         };
     }
-    // The shell's: the call goes on to it as the page made it.
-    macro_rules! shell {
-        ($($name:ident => $reach:ident,)*) => {
-            [$((stringify!($name), Method { run: |_api, args| Box::pin(shell::forward(stringify!($name), args)), reach: Reach::$reach }),)*]
-        };
-    }
-    let own = table! {
+    table! {
         tabs::claim_tab => Anyone,
         tabs::get_tab_owner => Anyone,
         tabs::focus_tab => Anyone,
         self::window_text_focus => Anyone,
+        self::exit_all => Anyone,
+        show_ui::window_spotlight_replay => Anyone,
         views::list_window_views => Anyone,
         focus::open_focus_window => Window,
         focus::open_focus_window_at_point => Window,
@@ -69,14 +73,7 @@ pub fn methods() -> HashMap<&'static str, Method> {
         focus::close_this_window => Anyone,
         focus::is_focus_window => Anyone,
         pick::pick_project_path => Window,
-    };
-    let forwarded = shell! {
-        window_spotlight_replay => Anyone,
-        set_sidebar_only_layout => Anyone,
-        get_sidebar_only_saved_bounds => Anyone,
-        exit_all => Anyone,
-    };
-    own.into_iter().chain(forwarded).collect()
+    }
 }
 
 /// Parity test route: `POST /__rs/port_window/{what}` ([`tabs::probe`]).

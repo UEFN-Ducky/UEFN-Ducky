@@ -412,9 +412,6 @@ const RPC_ACK: Duration = Duration::from_millis(2500);
 /// Positional `args` names of the steer calls (they also take `params`).
 const STEER_ARGS: [(&str, &[&str]); 3] = [("steer_take", &["conv_id"]), ("steer_ack", &["conv_id", "lease_id"]), ("steer_pending", &["conv_id"])];
 
-/// Request ids of the `window_show`s the window shell took: their re-poll legs are its too.
-static SHELL_LEGS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
-
 /// `panel_httpd.host_is_local`: only a caller on this PC reaches the broker.
 fn from_this_pc(headers: &HeaderMap) -> bool {
     let host = headers.get("host").and_then(|h| h.to_str().ok()).unwrap_or_default();
@@ -509,18 +506,12 @@ async fn panel_rpc_leg(headers: HeaderMap, uri: Uri) -> (StatusCode, Json<Value>
     if id.is_empty() {
         return rpc_reply(StatusCode::BAD_REQUEST, json!({"error": "id required"}));
     }
-    if SHELL_LEGS.lock().unwrap_or_else(|e| e.into_inner()).contains(&id) {
-        let base = port_window::shell::shell_base();
-        return shell_rpc(SHELL.get(format!("{base}/__panel_rpc?id={id}")), Some(&id)).await;
-    }
     rpc_leg(&id, panel_rest::ui_rpc::wait(&id, RPC_LEG).await)
 }
 
-static SHELL: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(reqwest::Client::new);
-
-/// The `/__panel_rpc` calls this backend answers itself, not through a window: the held
+/// The `/__panel_rpc` calls this backend answers itself, not through a page: the held
 /// messages (`steer_*`, `panel_httpd._steer_rpc`), an agent's workflow run, the agent runs,
-/// and the desktop spotlight (drawn by the window shell). None: the broker's.
+/// and the desktop spotlight. None: the broker's.
 async fn own_rpc(api: &Arc<api::Api>, method: &str, params: &serde_json::Map<String, Value>) -> Option<(StatusCode, Json<Value>)> {
     use panel_chats::steer::STEER;
     let text = |name: &str| params.get(name).map(store::pyjson::pystr).unwrap_or_default().trim().to_string();
@@ -562,34 +553,10 @@ async fn own_rpc(api: &Arc<api::Api>, method: &str, params: &serde_json::Map<Str
             }
             ok(runs.snapshot())
         }
-        "window_show" => {
-            let body = json!({"method": method, "params": params}).to_string();
-            let base = port_window::shell::shell_base();
-            Some(shell_rpc(SHELL.post(format!("{base}/__panel_rpc")).header("Content-Type", "application/json").body(body), None).await)
-        }
+        // Drawn by the window over the other program (`spotlight`), answered by `__spotlight_closed`.
+        "window_show" => Some(rpc_reply(StatusCode::OK, panel_rest::ui_rpc::window_show(api, params, RPC_LEG).await)),
         _ => None,
     }
-}
-
-/// One `window_show` leg at the window shell, whose Tk overlay draws the spotlight and
-/// answers when the person closes it. A `{pending}` answer keeps its id the shell's.
-async fn shell_rpc(request: reqwest::RequestBuilder, leg: Option<&str>) -> (StatusCode, Json<Value>) {
-    let reply = match request.timeout(RPC_LEG * 3).send().await {
-        Ok(resp) => match resp.bytes().await {
-            Ok(body) => serde_json::from_slice(&body).unwrap_or_else(|e| json!({"result": {"error": e.to_string()}})),
-            Err(e) => json!({"result": {"error": e.to_string()}}),
-        },
-        Err(e) if e.is_connect() => json!({"result": {"error": "panel not open"}}),
-        Err(e) => json!({"result": {"error": e.to_string()}}),
-    };
-    // ponytail: a pending id nobody asks again stays in the set (a few bytes each).
-    let mut legs = SHELL_LEGS.lock().unwrap_or_else(|e| e.into_inner());
-    match reply["request_id"].as_str().filter(|_| reply["pending"] == true) {
-        Some(id) => legs.insert(id.to_string()),
-        None => leg.is_some_and(|id| legs.remove(id)),
-    };
-    drop(legs);
-    rpc_reply(StatusCode::OK, reply)
 }
 
 /// `GET /__fonts/<slug>/<file>`: a font Appearance cached (`panel_httpd`'s `_FONT_RE` route).
@@ -652,33 +619,55 @@ fn result_line(id: &Value, out: Result<Value, String>) -> String {
 /// Answer each launcher call on its own task; results go out on stdout, one line each.
 async fn answer_launcher(api: Arc<api::Api>, mut calls: LauncherCalls, out: std::sync::mpsc::Sender<String>) {
     while let Some(call) = calls.recv().await {
+        WINDOW_SPOKE.store(true, Ordering::Relaxed);
         let (api, out) = (Arc::clone(&api), out.clone());
         tokio::spawn(async move {
             let name = call["name"].as_str().unwrap_or_default();
-            // A native dialog's answer goes to the pick that asked for it.
-            if name == DIALOG_RESULT {
-                port_window::pick::answer(&call["id"], call["args"].get(0).cloned().unwrap_or(Value::Null));
-                let _ = out.send(result_line(&call["id"], Ok(Value::Null)));
-                return;
-            }
-            let answer = api.call_from_launcher(name, &call["args"]).await;
+            let answer = match window_said(&api, name, &call["id"], &call["args"]) {
+                true => Ok(Value::Null),
+                false => api.call_from_launcher(name, &call["args"]).await,
+            };
             let _ = out.send(result_line(&call["id"], answer));
         });
     }
 }
 
-/// The launcher's answer to a `dialog` event (`app/src/dialog.rs`).
-const DIALOG_RESULT: &str = "__dialog_result";
+/// What the window says by itself, no page's call: true when `name` is one of these. The
+/// senders are `app/src/ui.rs` and `unix_ui.rs`; a name only one side knows is a feature that
+/// is dead without an error (`every_word_between_backend_window_and_page_has_both_ends`).
+fn window_said(api: &Arc<api::Api>, name: &str, id: &Value, args: &Value) -> bool {
+    match name {
+        // A file dialog's answer goes to the pick that asked for it.
+        "__dialog_result" => {
+            port_window::pick::answer(id, args.get(0).cloned().unwrap_or(Value::Null));
+        }
+        // A click on a notification, once the window is up.
+        "__toast_clicked" => notify::clicked(api, &args[0], &args[1]),
+        // The main window went to the tray, started there, or came back.
+        "__window_hidden" => api::update::switch::window_hidden(api, args[0] == true),
+        // A Show me on another program's window is up or closed: whoever asked hears it.
+        "__spotlight_closed" => {
+            use panel_rest::ui_rpc::{spotlight_answer, SPOTLIGHT_CLOSED};
+            let (api, args) = (Arc::clone(api), args.clone());
+            tokio::spawn(async move { spotlight_answer(&api, SPOTLIGHT_CLOSED, &args).await });
+        }
+        _ => return false,
+    }
+    true
+}
 
 /// The stdout line writer once [`serve`] runs (launcher events go out beside the results).
 static LAUNCHER_OUT: std::sync::OnceLock<std::sync::mpsc::Sender<String>> = std::sync::OnceLock::new();
+/// The window made a call: it is there and reads the events. A backend that was started on
+/// its own (a test) has none, and nobody would ever answer what it asks.
+static WINDOW_SPOKE: AtomicBool = AtomicBool::new(false);
 
-/// A launcher reads this backend's events (it was started by one).
+/// A window reads this backend's events and answers them.
 pub fn launcher_attached() -> bool {
-    LAUNCHER_OUT.get().is_some()
+    WINDOW_SPOKE.load(Ordering::Relaxed)
 }
 
-/// One `{"t":"event"}` line for the launcher (`window_open`, `window_js`, ...); dropped
+/// One `{"t":"event"}` line for the window (`window_open`, `toast`, `dialog`, ...); dropped
 /// before [`serve`] runs.
 pub fn launcher_event(name: &str, data: Value) {
     if let Some(out) = LAUNCHER_OUT.get() {
@@ -827,6 +816,9 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
         let (api, sends) = (Arc::clone(&api), usage.is_some());
         tokio::spawn(async move {
             let before = tokio::task::spawn_blocking(|| api::reports::boot::begin(api::site::app_version())).await.unwrap_or_default();
+            if let Some(question) = api::reports::boot::crash_question(&before) {
+                notify::start_alert(question);
+            }
             // How far the run got and its memory from here on: 1.2.546's first crash report
             // read `Stages: launch 0.0s` with no heartbeat, so a start-up death and one hours
             // in looked the same. The page itself adds `page_started` ([`page_boot`]).
@@ -1236,6 +1228,77 @@ mod tests {
         assert!(found.is_empty(), "opt-in service gates: {found:?}");
     }
 
+    /// A folder's sources as one text each, without their tests.
+    fn product_sources(dir: &std::path::Path, ends: &[&str]) -> Vec<String> {
+        let (mut stack, mut found) = (vec![dir.to_path_buf()], Vec::new());
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap_or_else(|why| panic!("{}: {why}", dir.display())).flatten() {
+                let (path, name) = (entry.path(), entry.file_name().to_string_lossy().into_owned());
+                if path.is_dir() {
+                    stack.push(path);
+                } else if ends.iter().any(|end| name.ends_with(end)) && !name.contains(".test.") {
+                    let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+                    found.push(text.split("\n#[cfg(test)]\nmod tests {").next().unwrap_or_default().to_string());
+                }
+            }
+        }
+        found
+    }
+
+    /// The backend, the window and the page call each other by plain words, and a word only one
+    /// side knows is a feature that is dead without an error. From 1.2.534 to 1.2.553 no PC
+    /// showed a notification: the window waited for `toast` and nobody sent it.
+    #[test]
+    fn every_word_between_backend_window_and_page_has_both_ends() {
+        use std::collections::BTreeSet;
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let words = |text: &str, pattern: &str| -> BTreeSet<String> { regex::Regex::new(pattern).unwrap().captures_iter(text).map(|c| c[1].to_string()).collect() };
+        let backend = product_sources(&repo.join("native_launcher/crates/backend/src"), &[".rs"]).join("\n");
+        let window = product_sources(&repo.join("native_launcher/app/src"), &[".rs"]).join("\n");
+        let page = product_sources(&repo.join("ducky_app/frontend/ui_web/web/src"), &[".ts", ".tsx"]).join("\n");
+
+        // Backend to window: each event has its arm in both windows, and no arm waits for nothing.
+        let mut sent = words(&backend, r#"launcher_event\(\s*"(\w+)""#);
+        sent.extend(words(&backend, r#""t": "event", "name": "(\w+)""#));
+        assert!(sent.contains("toast") && sent.contains("window_open"), "{sent:?}");
+        for file in ["ui.rs", "unix_ui.rs"] {
+            let text = std::fs::read_to_string(repo.join("native_launcher/app/src").join(file)).unwrap().replace("\r\n", "\n");
+            let at = text.find("fn on_event(").unwrap_or_else(|| panic!("{file} has no on_event"));
+            let indent = at - text[..at].rfind('\n').map_or(0, |line| line + 1);
+            let body = &text[at..];
+            let body = &body[..body.find(&format!("\n{}}}\n", " ".repeat(indent))).expect("its end")];
+            // Only the arms of its own `match`, not of one inside an arm.
+            let arm = format!("\n{}\"", " ".repeat(indent + 8));
+            let heard: BTreeSet<String> = body.split(&arm).skip(1).flat_map(|rest| words(&format!("\"{}", rest.split("=>").next().unwrap_or_default()), r#""(\w+)""#)).collect();
+            let (dead, deaf): (Vec<_>, Vec<_>) = (sent.difference(&heard).collect(), heard.difference(&sent).collect());
+            assert!(dead.is_empty(), "{file} doesn't know what the backend sends: {dead:?}");
+            assert!(deaf.is_empty(), "{file} waits for what nobody sends: {deaf:?}");
+        }
+
+        // Window to backend: what it says by itself.
+        let (asked, said) = (words(&window, r#""(__\w+)"\.into\(\)"#), &include_str!("lib.rs")[include_str!("lib.rs").find("fn window_said(").expect("window_said")..]);
+        let known = words(&said[..said.find("_ => return false").expect("its last arm")], r#""(__\w+)" =>"#);
+        assert_eq!(asked, known, "the window's words and the backend's `window_said`");
+
+        // Window to page.
+        let shown = words(&window, r#"event_message\(\s*"([\w-]+)""#);
+        let unheard: Vec<_> = shown.iter().filter(|name| !page.contains(&format!("ducky-native-{name}"))).collect();
+        assert!(unheard.is_empty(), "the page doesn't listen for the window's {unheard:?}");
+
+        // Backend to page.
+        let published = words(&backend, r#"publish\(\s*vec!\[\s*json!\(\{\s*"type":\s*"(\w+)""#);
+        assert!(published.len() > 20 && published.contains("open_target"), "{published:?}");
+        let unread: Vec<_> = published.iter().filter(|name| !page.contains(&format!("\"{name}\""))).collect();
+        assert!(unread.is_empty(), "no page reads these events: {unread:?}");
+
+        // The Settings tabs a clicked notification names are ones the page opens from there.
+        let tabs = words(&backend, r#"const \w+_TAB: &str = "(\w+)""#);
+        assert!(tabs.contains("Support"), "{tabs:?}");
+        let opens = std::fs::read_to_string(repo.join("ducky_app/frontend/ui_web/web/src/remote/openFromParent.ts")).unwrap();
+        let shut: Vec<_> = tabs.iter().filter(|tab| !opens.contains(&format!("\"{tab}\""))).collect();
+        assert!(shut.is_empty(), "a click on these notifications opens nothing: {shut:?}");
+    }
+
     #[test]
     fn mcp_is_published_unless_off_or_in_the_parity_tests_folder() {
         for (named, isolated, publish) in [(None, false, true), (Some(""), false, true), (Some("off"), false, false), (None, true, false)] {
@@ -1244,9 +1307,9 @@ mod tests {
     }
 
     /// The panel methods (`api_contract.json`) only Python serves. Port one, then take it off.
-    /// `bind_tk_root` / `bind_window` were the deleted Python window's own wiring, never
-    /// called by the page (`test_no_orphan_methods.py` holds that).
-    const STILL_PYTHON_METHODS: &[&str] = &["bind_tk_root", "bind_window"];
+    /// These were the deleted Python window's own (its wiring, and a sidebar-only layout the
+    /// page no longer has), never called by the page (`test_no_orphan_methods.py` holds that).
+    const STILL_PYTHON_METHODS: &[&str] = &["bind_tk_root", "bind_window", "get_sidebar_only_saved_bounds", "set_sidebar_only_layout"];
 
     /// Every panel method Rust answers: this backend's table, the UI port's routes, and the
     /// launcher's own window and pane methods.

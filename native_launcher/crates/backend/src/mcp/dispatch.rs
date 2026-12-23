@@ -43,6 +43,8 @@ const INLINE_MAX: usize = 12_000;
 const LIST_WAIT: Duration = Duration::from_secs(5);
 /// A stdio server that has never listed starts first; its saved list answers at once after.
 const STDIO_LIST_WAIT: Duration = Duration::from_secs(30);
+/// The search index answers within this, or the words alone do (its first search loads a model).
+const INDEX_WAIT: Duration = Duration::from_secs(3);
 
 const EMPTY_HINT: &str = "Pass name= or pattern= ? empty catalog dumps stall the IDE. Then invoke only if allowed in the current mode.";
 const CALL_HINT: &str = "Call with ducky_call_tool(name, arguments). Always pass arguments.";
@@ -277,9 +279,9 @@ fn owned_row(tool: &Value) -> Value {
 }
 
 /// The catalog the search index keeps, from what this process holds already: the app's
-/// tools, the plugin hosts' and each nested server's last list. No server is listed for
-/// it, so indexing never wakes one (Epic's is UEFN). None while no plugin host is up: a
-/// catalog without their tools would drop their rows.
+/// tools, the plugin hosts', each nested server's last list and the kept UEFN commands. No
+/// server is listed for it, so indexing never wakes one (Epic's is UEFN). None while no
+/// plugin host is up: a catalog without their tools would drop their rows.
 /// ponytail: a stdio server's tools are not indexed (their last list is the stdio pool's);
 /// rows an earlier index has of one stay while it is on.
 pub async fn index_catalog() -> Option<crate::search::indexer::ToolCatalog> {
@@ -307,6 +309,7 @@ pub async fn index_catalog() -> Option<crate::search::indexer::ToolCatalog> {
     for (_, manifest, _) in stdio_servers().await {
         enabled_prefixes.insert(super::registry::tool_prefix(&manifest));
     }
+    add_kept_commands(&mut tools, &dynamic_tools::kept_manifest().await.unwrap_or_default());
     let revision = revision(&tools);
     Some(crate::search::indexer::ToolCatalog { rows: tools.rows.iter().map(owned_row).collect(), revision, enabled_prefixes })
 }
@@ -465,12 +468,22 @@ fn close(tools: &Tools, catalog: &Catalog, name: &str, limit: usize) -> Vec<Stri
     names
 }
 
+/// The catalog's revision at the last discovery (`_note_catalog_revision`).
+static SEEN: Mutex<String> = Mutex::new(String::new());
+
+/// True when tools came, went or changed since `seen` (never at the first look).
+fn moved(seen: &Mutex<String>, revision: &str) -> bool {
+    let before = std::mem::replace(&mut *seen.lock().unwrap_or_else(|e| e.into_inner()), revision.to_string());
+    !before.is_empty() && before != revision
+}
+
 /// The search index's hits (meaning and keywords) among the catalog's tools; none when the
-/// index can't be read, as it is a help and never a blocker.
+/// index can't be read or takes too long, as it is a help and never a blocker.
 async fn index_hits(tools: &Tools, text: &str, limit: usize) -> Vec<String> {
     let Ok(store) = crate::tools::core::REPOS.store().await else { return Vec::new() };
     let allowed: HashSet<String> = tools.rows.iter().filter_map(|row| row["name"].as_str().map(String::from)).collect();
-    crate::search::query::search_tools(store, text, allowed, limit).await.unwrap_or_default()
+    let search = crate::search::query::search_tools(store, text, allowed, limit);
+    tokio::time::timeout(INDEX_WAIT, search).await.ok().and_then(Result::ok).unwrap_or_default()
 }
 
 /// `_ranked_tool_names`: the index's hits first, then the word matches it did not name.
@@ -583,6 +596,12 @@ pub async fn ducky_get_tools(args: Value, who: Value) -> Value {
     let (n, p) = (arg_str(&args, "name").trim().to_string(), arg_str(&args, "pattern").trim().to_string());
     let tools = gather().await;
     let revision = revision(&tools);
+    // A plugin or server just switched on: its tools are found by meaning from the next search on.
+    if moved(&SEEN, &revision) {
+        if let Some(api) = crate::bridge::island_host::app() {
+            crate::search::indexer::request_refresh(&api.repos);
+        }
+    }
     if n.is_empty() && p.is_empty() {
         let total = tools.rows.len();
         return text(tool_json(&json!({"count": total, "total": total, "revision": revision, "hint": EMPTY_HINT}), pretty));
@@ -974,6 +993,12 @@ mod tests {
         let by_words = vec!["workspace_find".to_string(), "file_outline".to_string()];
         assert_eq!(hits_first(hits, by_words.clone()), vec!["place_actor", "workspace_find", "file_outline"]);
         assert_eq!(hits_first(Vec::new(), by_words.clone()), by_words, "no index: the word order as before");
+    }
+
+    #[test]
+    fn a_changed_catalog_is_indexed_again_but_not_the_first_one_seen() {
+        let seen = Mutex::new(String::new());
+        assert_eq!(["r1", "r1", "r2", "r2", "r1"].map(|revision| moved(&seen, revision)), [false, false, true, false, true]);
     }
 
     #[test]

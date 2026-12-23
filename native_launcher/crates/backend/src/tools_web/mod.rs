@@ -312,21 +312,6 @@ fn web_answer(out: &Value) -> String {
     NEEDS_PERMISSION.into()
 }
 
-/// `remember_web_permission`: an allow or deny answer is kept on the chat ("once" is not).
-pub async fn remember_web_permission(conv_id: &str, out: &Value) {
-    let picked = selected(out);
-    let has = |s: &str| picked.iter().any(|p| p == s);
-    if conv_id.is_empty() || (has("once") && !has("allow")) || (!has("allow") && !has("deny")) {
-        return;
-    }
-    let mut ctx = Ctx::load(&json!({"conv_id": conv_id})).await;
-    let Some(conv) = ctx.conv.as_mut() else { return };
-    let allow = has("allow");
-    conv.insert("web_access_allowed".into(), json!(allow));
-    conv.insert("web_access_denied".into(), json!(!allow));
-    let _ = ctx.save().await;
-}
-
 /// `allow_web_for`: a workflow's Agent step with Allow web search never stops to ask.
 pub async fn allow_web_for(conv_id: &str) {
     let mut ctx = Ctx::load(&json!({"conv_id": conv_id})).await;

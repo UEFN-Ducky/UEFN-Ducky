@@ -192,6 +192,7 @@ fn is_save_window(class: &str, title: &str) -> bool {
 
 /// The button of a Win32 Save prompt that saves: "Save", "Save All", "Save Selected" or
 /// "Yes", its `&` accelerator mark left out. Never Don't Save, No or Cancel.
+#[cfg(any(windows, test))]
 fn is_save_button(label: &str) -> bool {
     matches!(label.replace('&', "").trim().to_lowercase().as_str(), "save" | "save all" | "save selected" | "yes" | "yes to all")
 }

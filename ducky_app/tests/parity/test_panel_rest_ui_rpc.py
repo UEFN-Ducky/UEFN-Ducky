@@ -140,21 +140,21 @@ def test_requests_claims_answers_and_kept_questions(rust_store, python, monkeypa
         side.tool("reset")
         out += [side.panel("ui_rpc_pending_questions"), kept(), side.tool("pending_question", conv_id="nobody")]
         events = list(pushed) if isinstance(side, _PyTool) else rust_events()
-        # Rust raises the question's desktop alert on the panel's events (b298d7b50); Python's
-        # went to the OS notifier, outside this push list. Checked on its own below.
-        alerts = [e for e in events if e.get("type") == "os_notification"]
-        events = [e for e in events if e.get("type") != "os_notification"]
         side.tool("reset")
         kv.delete_doc("workspace_state", "deleted_chat:c3")
-        return {"out": _ids(out, rids), "events": _ids(events, rids), "alerts": alerts}
+        return {"out": _ids(out, rids), "events": _ids(events, rids)}
 
     theirs = story(_PyTool(python))
+    rust_store.request("/__rs/notify/reset", {})
     ours = story(_RsTool(rust_store))
     assert len(ours["out"]) == len(theirs["out"])
     for i, (a, b) in enumerate(zip(ours["out"], theirs["out"])):
         assert a == b, (i, a, b)
     assert ours["events"] == theirs["events"]
-    assert ours["alerts"] and all(a["level"] == "ask" and a["text"] == "Pick?" for a in ours["alerts"]), ours["alerts"]
+    # A question also shows as a notification (the window's to draw). No chat c1 is stored here,
+    # so its click only opens Ducky; ui_rpc.rs tests the click that opens a chat.
+    _status, shown = rust_store.request("/__rs/notify/shown", {})
+    assert shown and {k: shown[0][k] for k in ("title", "level", "text", "kind", "id")} == {"title": "T", "level": "ask", "text": "Pick?", "kind": "", "id": ""}, shown
 
     # What the story shows, on Python's answers.
     out = theirs["out"]

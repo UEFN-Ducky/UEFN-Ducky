@@ -71,8 +71,6 @@ image = { version = "0.25", default-features = false, features = ["bmp", "jpeg",
 ab_glyph = "0.2"
 # The workflow PDF node's pages and pictures (workflows/nodes/pdf.rs).
 lopdf = "0.48"
-# The system save box of a skill-pack export (port_more/calls.rs).
-dialogs = { path = "../dialogs" }
 # 'Start with Windows' and the uefn-ducky:// link, written at each start (panel_chats/agent_settings.rs).
 autostart = { path = "../autostart" }
 # Terminals run their shell on a ConPTY (Windows) or a pty: prompts, resize, Ctrl+C (terminals/session.rs).
@@ -121,4 +119,6 @@ openssl = { version = "0.10", features = ["vendored"] }
 
 [dev-dependencies]
 supervisor = { path = "../supervisor" }
+# Every file filter a pick asks for is one the window's dialogs can read (port_automations/mod.rs).
+dialogs = { path = "../dialogs" }
 tokio = { version = "1", features = ["io-util"] }

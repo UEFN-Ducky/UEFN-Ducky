@@ -22,6 +22,7 @@ use aes_gcm::aead::OsRng;
 use serde_json::{json, Map, Value};
 
 use crate::api::Api;
+use crate::port_window::pick;
 use crate::store::pyjson::{pystr, truthy};
 
 type Fields = Map<String, Value>;
@@ -201,11 +202,17 @@ pub fn copy_into_sounds(picked: &str, sounds: &Path) -> Value {
     }
 }
 
-/// Settings > Sounds: the file the window's dialog picked (`picked`, "" when cancelled)
-/// copied into `sounds/`. With no `picked` at all no dialog ran: this process has none.
+/// Settings > Sounds: the audio file picked in the window's dialog, copied into `sounds/`.
+/// `picked`: the parity test's own pick, "" for a cancelled dialog.
 pub async fn import_sound_file(_api: Arc<Api>, args: Fields) -> Result<Value, String> {
-    let Some(picked) = args.get("picked") else { return Ok(json!({"ok": false, "error": "Could not open file dialog"})) };
-    let picked = if truthy(picked) { pystr(picked) } else { String::new() };
+    let picked = match args.get("picked") {
+        Some(given) if truthy(given) => pystr(given),
+        Some(_) => String::new(),
+        None => match pick::dialog(json!([pick::OPEN, "", false, "", ["Audio (*.mp3;*.wav;*.ogg;*.m4a;*.webm)", pick::ALL_FILES]])).await {
+            Some(paths) => paths.into_iter().next().unwrap_or_default(),
+            None => return Ok(json!({"ok": false, "error": "Could not open file dialog"})),
+        },
+    };
     let sounds = crate::app_data_dir().join("sounds");
     tokio::task::spawn_blocking(move || copy_into_sounds(&picked, &sounds)).await.map_err(|e| e.to_string())
 }

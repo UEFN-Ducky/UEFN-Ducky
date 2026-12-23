@@ -64,6 +64,21 @@ pub enum NativeOp {
     /// Real paths of files just dropped on the window whose names a panel saw (all when
     /// empty), each given once: `{"ok": true, "files": [dropped_file_ref(..)]}`.
     DroppedFiles { names: Vec<String> },
+    /// A title-bar button of a window whose page has no js_api: the one showing another of
+    /// your Duckies draws its own bar (`remote/ownWindow.ts`).
+    Chrome(Chrome),
+}
+
+/// `win_frameless.window_chrome`'s ops.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Chrome {
+    Minimize,
+    Maximize(bool),
+    Fullscreen(bool),
+    /// Size the window so a picture fills it; `pad` is the page around the picture.
+    /// Physical px.
+    Fit { picture: (f64, f64), pad: (f64, f64) },
+    Close,
 }
 
 /// A page call, as posted by `shim.js`.
@@ -128,6 +143,19 @@ fn arg_i32(args: &[Value], i: usize, what: &str) -> Result<i32, String> {
         .ok_or_else(|| format!("{what} must be a number"))
 }
 
+fn chrome(args: &[Value]) -> Result<Chrome, String> {
+    let on = args.get(1) == Some(&Value::Bool(true));
+    let px = |i: usize| args.get(i).and_then(Value::as_f64).unwrap_or(0.0).max(0.0);
+    match args.first().and_then(Value::as_str).unwrap_or_default() {
+        "minimize" => Ok(Chrome::Minimize),
+        "maximize" => Ok(Chrome::Maximize(on)),
+        "fullscreen" => Ok(Chrome::Fullscreen(on)),
+        "fit" => Ok(Chrome::Fit { picture: (px(1), px(2)), pad: (px(3), px(4)) }),
+        "close" => Ok(Chrome::Close),
+        other => Err(format!("unknown window op {other:?}")),
+    }
+}
+
 /// The native op for a window name, or `None` when the name is not a window name.
 pub fn native_op(name: &str, args: &[Value]) -> Option<Result<NativeOp, String>> {
     let op = match name {
@@ -151,6 +179,7 @@ pub fn native_op(name: &str, args: &[Value]) -> Option<Result<NativeOp, String>>
         },
         // pywebview's sync bridge only (`window.pywebview._jsApiCallback`), not a js_api method.
         "uefnNativeWindowMenu" => Ok(NativeOp::ShowMenu),
+        "window_chrome" => chrome(args).map(NativeOp::Chrome),
         "is_window_maximized" => Ok(NativeOp::IsMaximized),
         "toggle_maximize" => Ok(NativeOp::ToggleMaximize),
         "minimize_window" => Ok(NativeOp::Minimize),
@@ -365,6 +394,17 @@ mod tests {
     fn caption_menu_is_answered_natively() {
         let r = route_message(r#"{"t":"call","id":"js-11","name":"uefnNativeWindowMenu","args":[]}"#).unwrap();
         assert_eq!(r, Route::Native { id: "js-11".into(), op: NativeOp::ShowMenu });
+    }
+
+    #[test]
+    fn a_bridgeless_pages_title_bar_buttons_are_answered_natively() {
+        let op = |args: Value| native_op("window_chrome", args.as_array().unwrap()).unwrap();
+        assert_eq!(op(json!(["minimize"])), Ok(NativeOp::Chrome(Chrome::Minimize)));
+        assert_eq!(op(json!(["maximize", true])), Ok(NativeOp::Chrome(Chrome::Maximize(true))));
+        assert_eq!(op(json!(["fullscreen", false])), Ok(NativeOp::Chrome(Chrome::Fullscreen(false))));
+        assert_eq!(op(json!(["fit", 1920, 1080, 0, 41.5])), Ok(NativeOp::Chrome(Chrome::Fit { picture: (1920.0, 1080.0), pad: (0.0, 41.5) })));
+        assert_eq!(op(json!(["close"])), Ok(NativeOp::Chrome(Chrome::Close)));
+        assert!(op(json!(["format"])).is_err() && op(json!([])).is_err());
     }
 
     #[test]

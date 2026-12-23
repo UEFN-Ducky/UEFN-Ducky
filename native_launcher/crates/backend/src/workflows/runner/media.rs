@@ -1291,14 +1291,14 @@ mod tests {
 
     /// What a host answers for a Tripo plugin that adds a Text to 3D and a Rig backend.
     fn tripo() -> Plugins {
-        let mut plugins = Plugins::default();
-        plugins.contrib = std::sync::Arc::new(json!({"automations_media_backends": [
+        let contrib = std::sync::Arc::new(json!({"automations_media_backends": [
             {"plugin_id": "tripo", "node": "mesh.generate", "id": "tripo_text", "label": "Tripo text", "tool": "tripo_text_to_model", "credits": 20,
              "pins": {"prompt": "prompt"}, "args": {"model_version": "v3"}, "cfg": {"style": "style"}},
             {"plugin_id": "tripo", "node": "mesh.generate", "id": "tripo_text", "label": "Again", "tool": "tripo_again"},
             {"plugin_id": "tripo", "node": "mesh.rig", "id": "tripo_rig", "label": "Tripo rig", "tool": "tripo_rig", "stage": "rig",
              "pins": {"mesh": "original_model_task_id", "height": "height"}, "task_args": {"mesh": "original_model_task_id"}, "task_only": ["mesh"]},
         ]}));
+        let mut plugins = Plugins { contrib, ..Default::default() };
         plugins.enabled.insert("tripo".into());
         plugins
     }

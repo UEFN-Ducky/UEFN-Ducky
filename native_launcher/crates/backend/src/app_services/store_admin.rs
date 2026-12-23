@@ -233,6 +233,8 @@ pub async fn store_overview(api: Arc<Api>, _args: Fields) -> Result<Value, Strin
         },
         Err(error) => out["error"] = format!("Error: {}", error.0).into(),
     }
+    // Asked again: opening a database that could not open until now puts a staged backup in place.
+    out["restore_pending"] = root.join(RESTORE_PENDING_NAME).exists().into();
     let (snapshots, legacy) = tokio::task::spawn_blocking(move || on_disk(&root)).await.map_err(|e| e.to_string())?;
     out["snapshots"] = snapshots.into();
     out["legacy"] = legacy;
@@ -562,21 +564,28 @@ mod tests {
 
         let staged = store_action(Arc::clone(&api), act("restore", &name)).await.unwrap();
         assert!(staged["ok"] == true && pending.is_file(), "{staged}");
-        let overview = store_overview(Arc::clone(&api), Fields::new()).await.unwrap();
-        assert!(overview["restore_pending"] == true && overview["snapshots"][0]["name"] == name.as_str(), "{overview}");
-        assert!(overview["error"].as_str().is_some_and(|error| error.contains("newer")), "{overview}");
         let cancelled = store_action(Arc::clone(&api), act("cancel_restore", "")).await.unwrap();
         assert!(cancelled["ok"] == true && !pending.exists(), "{cancelled}");
         assert_eq!(store_action(Arc::clone(&api), act("cancel_restore", "")).await.unwrap()["ok"], true, "nothing staged is not a failure");
+        let overview = store_overview(Arc::clone(&api), Fields::new()).await.unwrap();
+        assert!(overview["restore_pending"] == false && overview["snapshots"][0]["name"] == name.as_str(), "{overview}");
+        assert!(overview["error"].as_str().is_some_and(|error| error.contains("newer")), "{overview}");
 
-        // Staged again: the next open puts it in place and names it on the tab.
+        // Staged again: the next open, here the tab's own, puts it in place, and the same answer
+        // names it and no longer asks for a restart.
         assert_eq!(store_action(Arc::clone(&api), act("restore", &name)).await.unwrap()["ok"], true);
-        let store = api.repos.store().await.unwrap();
-        let which: String = store.readers.read(|conn| conn.query_row("SELECT value FROM meta WHERE key='which'", [], |row| row.get(0))).await.unwrap();
-        assert_eq!(which, "backup");
         let overview = store_overview(Arc::clone(&api), Fields::new()).await.unwrap();
         assert!(overview["last_restore"].as_str().is_some_and(|note| note.starts_with(&format!("{name}: restored as asked"))), "{overview}");
         assert!(overview["restore_pending"] == false && overview["error"] == "", "{overview}");
+        let store = api.repos.store().await.unwrap();
+        let which: String = store.readers.read(|conn| conn.query_row("SELECT value FROM meta WHERE key='which'", [], |row| row.get(0))).await.unwrap();
+        assert_eq!(which, "backup");
+
+        // The database is open now: a staged backup waits for the next start and can be cancelled.
+        assert_eq!(store_action(Arc::clone(&api), act("restore", &name)).await.unwrap()["ok"], true);
+        assert_eq!(store_overview(Arc::clone(&api), Fields::new()).await.unwrap()["restore_pending"], true);
+        assert_eq!(store_action(Arc::clone(&api), act("cancel_restore", "")).await.unwrap()["ok"], true);
+        assert_eq!(store_overview(Arc::clone(&api), Fields::new()).await.unwrap()["restore_pending"], false);
         drop(api);
         let _ = fs::remove_dir_all(&dir);
     }

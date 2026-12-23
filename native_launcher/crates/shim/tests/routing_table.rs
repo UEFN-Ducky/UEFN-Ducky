@@ -124,6 +124,21 @@ fn pop_out_window_calls_keep_their_window() {
 }
 
 #[test]
+fn the_other_duckys_window_sends_only_names_answered_here() {
+    // Its page has no js_api, so its title bar posts to the launcher itself. It kept posting
+    // pywebview's own message long after pywebview went: no button of that window worked.
+    let page = repo_file("ducky_app/frontend/ui_web/web/src/remote/ownWindow.ts");
+    let names: Vec<&str> = page.split("post(\"").skip(1).filter_map(|rest| rest.split('"').next()).collect();
+    assert_eq!(names.len(), 4, "move, resize, menu, chrome: {names:?}");
+    for name in names {
+        let args = if name == "window_chrome" { serde_json::json!(["close"]) } else { serde_json::json!(["n"]) };
+        assert!(matches!(native_op(name, args.as_array().unwrap()), Some(Ok(_))), "{name}");
+    }
+    let sent = page.split("host.postMessage(").nth(1).and_then(|rest| rest.split(");").next()).unwrap_or_default();
+    assert_eq!(sent, "JSON.stringify({ t: \"call\", id: \"js-own-window\", name, args })", "shim.js's own message");
+}
+
+#[test]
 fn shim_js_answers_every_sync_bridge_name_the_page_sends() {
     // Nov 6 2026: 1.2.472 shipped without _jsApiCallback, so the header could not drag the
     // window and the top edge could not resize it.

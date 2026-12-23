@@ -6,6 +6,7 @@
 use std::cell::RefCell;
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -39,6 +40,8 @@ use wins::{create_main, create_msg_window, hide_all, native_op, show_main};
 mod panes;
 #[path = "capture.rs"]
 mod capture;
+#[path = "spotlight.rs"]
+mod spotlight;
 
 const WM_WAKE: u32 = WM_APP + 1;
 const TITLE: &str = "UEFN Ducky";
@@ -84,9 +87,13 @@ struct Ui {
     ready_written: bool,
     painted_ms: Option<u64>,
     window_ms: u64,
-    title: String,
-    tray: Option<tray::win::Tray>,
+    /// Shared, so a notification is shown outside the state's borrow: Windows runs this
+    /// thread's window procedures while the taskbar answers.
+    tray: Option<Rc<tray::win::Tray>>,
+    /// The program's own icon: the tray's while UEFN is linked.
     tray_icon: *mut std::ffi::c_void,
+    /// The icon of a missing or stuck link to UEFN (None: linked).
+    link_icon: Option<wins::LinkIcon>,
     to_sup: Option<Sender<ToSup>>,
     from_sup: Option<Receiver<ToUi>>,
     sup_thread: Option<JoinHandle<()>>,
@@ -255,9 +262,9 @@ impl UiHost {
                 ready_written: false,
                 painted_ms: None,
                 window_ms: 0,
-                title: TITLE.to_string(),
                 tray: None,
                 tray_icon: std::ptr::null_mut(),
+                link_icon: None,
                 to_sup: None,
                 from_sup: None,
                 sup_thread: None,
@@ -384,8 +391,9 @@ impl Host for UiHost {
         });
         if plan.show_tray {
             let t = tray::win::Tray::new(icon.0 as _, TITLE, Box::new(on_tray));
-            with(|u| u.tray = t);
+            with(|u| u.tray = t.map(Rc::new));
         }
+        wins::show_link("offline"); // until the backend says otherwise
         if plan.show_window {
             create_main().map_err(|e| e.to_string())?;
         }
@@ -471,6 +479,10 @@ impl Host for UiHost {
         if shown {
             navigate_when_ready();
         }
+        // From the start, not only at a change: one that opened in the tray has no page, so
+        // the backend starts looking for updates on the window's word.
+        let main = with(|u| u.main).flatten();
+        note_hidden(main.is_none_or(|h| !unsafe { IsWindowVisible(h) }.as_bool()));
         // Hidden start, or a page that painted before hello: `run_native` may let go now.
         write_ready_once();
         Ok(())
@@ -666,26 +678,24 @@ fn end_with(end: End) {
     unsafe { PostQuitMessage(0) };
 }
 
+/// One of Ducky's own windows is the one the person works in.
+fn in_front() -> bool {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
+    pid == std::process::id()
+}
+
+/// What the backend sends (`crate::launcher_event` there). Its test
+/// `every_word_between_backend_window_and_page_has_both_ends` holds both sides together.
 fn on_event(name: &str, data: Value) {
     match name {
-        "quit" => hide_all(), // Exit chosen in the app: the backend says so before it starts to stop
+        "quit" => hide_all(), // the backend ends itself (an update's switch) and says so first
+        "exit" => end_with(End::Exited), // Exit in Settings: as the tray's "Exit all"
         "show" => show_main(), // a second launch was handed to this Ducky
+        // What the person already looks at needs no notification, unless it says so.
         "toast" => {
-            let event = json!({"t": "event", "name": name, "data": data});
-            with(|u| u.tray.as_ref().map(|t| t.handle_event(&event)));
-        }
-        "title" => {
-            if let Some(title) = data.get("title").and_then(Value::as_str) {
-                let main = with(|u| {
-                    u.title = title.to_string();
-                    u.main
-                })
-                .flatten();
-                if let Some(h) = main {
-                    unsafe {
-                        let _ = SetWindowTextW(h, &HSTRING::from(title));
-                    }
-                }
+            if let Some(tray) = with(|u| u.tray.clone()).flatten().filter(|_| data["always"] == true || !in_front()) {
+                tray.handle_event(&json!({"t": "event", "name": name, "data": data}));
             }
         }
         "dialog" => {
@@ -697,6 +707,8 @@ fn on_event(name: &str, data: Value) {
         "window_open" | "window_close" | "window_raise" | "window_js" => wins::on_window_event(name, &data),
         "account" => panes::account_is(data.get("id").and_then(Value::as_str).unwrap_or_default()),
         "browser_sites" => panes::sites_are(&data),
+        "spotlight" => spotlight::open(&data),
+        "uefn_mode" => wins::show_link(data.get("mode").and_then(Value::as_str).unwrap_or_default()),
         _ => post_page(&shim::event_message(name, &data)),
     }
 }
@@ -1095,8 +1107,9 @@ fn on_tray(event: tray::TrayEvent) {
         tray::TrayEvent::Menu(tray::MenuAction::ExitAll) => end_with(End::Exited),
         tray::TrayEvent::ToastClicked(target) => {
             show_main();
+            // Through the backend: a window made just now has no page yet that could hear it.
             if let Some(t) = target {
-                post_page(&shim::event_message("toast_clicked", &json!({"kind": t.kind, "id": t.id})));
+                send_call("toast-click".into(), "__toast_clicked".into(), vec![json!(t.kind), json!(t.id)]);
             }
         }
     }

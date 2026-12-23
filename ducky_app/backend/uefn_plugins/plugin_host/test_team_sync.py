@@ -36,9 +36,11 @@ def _run_main(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> None:
     """``sidecar.main`` up to its request loop, with nothing loaded and no pipe read; the
     team sync start it made has finished when this returns."""
     from backend.uefn_plugins.plugin_host import boot, events, panel_methods
+    from frontend import notifications
     from frontend.native_host import headless
 
     monkeypatch.setattr(sys, "stdout", sys.stdout)  # main points it at stderr
+    monkeypatch.setattr(notifications, "to_app", None)  # main points it at the app
     monkeypatch.setattr(panel_methods, "emit", getattr(panel_methods, "emit", None), raising=False)
     monkeypatch.setattr(events, "push_ui_event", getattr(events, "push_ui_event", None), raising=False)
     monkeypatch.setitem(sys.modules, "backend.tools.panel", types.ModuleType("backend.tools.panel"))
@@ -58,6 +60,14 @@ def test_the_shared_hosts_start_asks_for_the_rounds_once(monkeypatch, calls) -> 
     _sign_in(monkeypatch, True)
     _run_main(monkeypatch, ["--plugin-host"])
     assert calls["start"] == [True]
+
+
+def test_the_host_hands_its_notifications_to_the_app(monkeypatch, calls) -> None:
+    from frontend import notifications
+
+    _sign_in(monkeypatch, False)
+    _run_main(monkeypatch, ["--plugin-host"])
+    assert notifications.to_app is not None, "it has no window of its own to show them with"
 
 
 def test_an_isolated_plugins_host_never_runs_the_rounds(monkeypatch, calls) -> None:

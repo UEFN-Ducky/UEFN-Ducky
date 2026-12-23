@@ -390,6 +390,14 @@ pub fn last_status() -> Option<Value> {
     cache().value.clone()
 }
 
+/// The mode the window was last told: its tray icon and its windows' icons show it.
+static TOLD: Mutex<&str> = Mutex::new("");
+
+/// True when `mode` is news for the window.
+fn is_new(told: &Mutex<&'static str>, mode: &'static str) -> bool {
+    std::mem::replace(&mut *told.lock().unwrap_or_else(|e| e.into_inner()), mode) != mode
+}
+
 /// Fetch now in the background; a refresh during a fetch runs one more after it.
 pub fn refresh(api: Arc<Api>, epic_url: &'static str) {
     {
@@ -407,6 +415,9 @@ pub fn refresh(api: Arc<Api>, epic_url: &'static str) {
             sweep_inits(&api, &root).await;
             crate::panel_rest::presence::note_listener_online(result["online"] == true);
             let mode = if result["wedged"] == true { "wedged" } else if result["online"] == true { "online" } else { "offline" };
+            if is_new(&TOLD, mode) {
+                crate::launcher_event("uefn_mode", json!({"mode": mode}));
+            }
             crate::api::usage_events::uefn_mode(&api, mode, result["uefn_running"].as_bool()).await;
             let again = {
                 let mut c = cache();
@@ -470,6 +481,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_window_hears_a_connection_state_once() {
+        let told = Mutex::new("");
+        let news: Vec<bool> = ["offline", "offline", "online", "online", "wedged", "online"].map(|mode| is_new(&told, mode)).into();
+        assert_eq!(news, [true, false, true, false, true, true]);
+    }
+
+    #[test]
     fn the_status_names_the_apps_version_and_empty_plugin_rows_before_any_host_answered() {
         let status = rows_into(&Rows::default(), json!({"version": crate::api::site::app_version(), "plugin_connections": [1]}));
         assert_eq!((&status["plugin_connections"], &status["plugin_people"]), (&json!([]), &json!([])), "never a row kept in the UEFN status");
@@ -529,7 +547,7 @@ mod tests {
     /// Until `done` holds or 2 s pass.
     async fn until(rows: &Rows, done: impl Fn(&PluginRows) -> bool) {
         let waited = tokio::time::timeout(Duration::from_secs(2), async {
-            while !done(&*held(rows)) {
+            while !done(&held(rows)) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         });

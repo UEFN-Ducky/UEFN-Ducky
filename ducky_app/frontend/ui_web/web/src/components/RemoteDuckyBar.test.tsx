@@ -5,11 +5,13 @@ import { RemoteDuckyBar } from "./RemoteDuckyBar";
 import { setRemotePicture } from "../remote/remotePicture";
 
 type Host = Window & { chrome?: { webview?: { postMessage: (m: unknown) => void } } };
-let posted: unknown[][];
+type Call = { t: string; id: string; name: string; args: unknown[] };
+let posted: Call[];
 
 beforeEach(() => {
   posted = [];
-  (window as Host).chrome = { webview: { postMessage: (m) => posted.push(m as unknown[]) } };
+  // The launcher reads text messages only.
+  (window as Host).chrome = { webview: { postMessage: (m) => posted.push(JSON.parse(m as string) as Call) } };
 });
 
 afterEach(() => {
@@ -19,8 +21,7 @@ afterEach(() => {
   act(() => setRemotePicture(null));
 });
 
-const chromeCalls = () =>
-  posted.filter((m) => m[0] === "uefnWindowChrome").map((m) => JSON.parse(String(m[1])) as unknown[]);
+const chromeCalls = () => posted.filter((m) => m.t === "call" && m.name === "window_chrome").map((m) => m.args);
 
 it("is this window's own title bar: its buttons reach this window, not the other Ducky", () => {
   render(<RemoteDuckyBar name="Ashins" />);
@@ -39,7 +40,7 @@ it("F11 toggles full screen before a stream can send it to the PC", async () => 
   const toPc = vi.fn();
   picture.addEventListener("keydown", toPc);
   fireEvent.keyDown(picture, { key: "F11" });
-  // Python marks the page once the window is full screen.
+  // The window marks the page once it is full screen.
   await act(async () => document.documentElement.classList.add("window-fullscreen"));
   fireEvent.keyDown(picture, { key: "F11" });
   picture.remove();

@@ -25,6 +25,9 @@ use crate::hittest::{hit_test, min_track_size, HitConfig, HTCAPTION, HTLEFT};
 use crate::recover::Slot;
 
 const CLASS_NAME: PCWSTR = w!("DuckyLauncherWindow");
+const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+const DWMWCP_DEFAULT: i32 = 0;
+const DWMWCP_DONOTROUND: i32 = 1;
 const DWMWA_BORDER_COLOR: u32 = 34;
 const DWMWA_CAPTION_COLOR: u32 = 35;
 const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
@@ -66,6 +69,15 @@ struct State {
     /// What WebView2 was last told about whether its page can be seen ([`page_can_be_seen`]).
     page_visible: bool,
     quit_on_close: bool,
+    /// What the window goes back to while it is full screen ([`set_fullscreen`]).
+    fullscreen: Option<Before>,
+}
+
+#[derive(Clone, Copy)]
+struct Before {
+    style: isize,
+    rect: RECT,
+    maximized: bool,
 }
 
 thread_local! {
@@ -158,6 +170,7 @@ pub fn create(mut opts: WindowOptions) -> windows::core::Result<HWND> {
                     size_kind: SIZE_RESTORED,
                     page_visible: true,
                     quit_on_close: opts.quit_on_close,
+                    fullscreen: None,
                 },
             )
         });
@@ -270,6 +283,8 @@ fn attach_controller(hwnd: HWND, gen: u64, ctrl: ICoreWebView2Controller, url: &
                 if let Some(Some(cb)) = with_state(hwnd, |s| s.on_painted.take()) {
                     cb(ok.as_bool(), hwnd);
                 }
+                // A page that loaded (again) knows nothing of its window yet.
+                tell_page(hwnd);
                 Ok(())
             },
         ));
@@ -348,6 +363,139 @@ pub fn begin_resize(hwnd: HWND, edge: &str, double_click: bool) -> bool {
         return false;
     }
     post_nc_press(hwnd, HTLEFT + wmsz - 1, double_click)
+}
+
+/// The page draws the title bar: it shows Restore or Maximize, and its full screen look, by
+/// these classes on `<html>`.
+fn page_state(maximized: bool, fullscreen: bool) -> String {
+    format!(
+        "(function(c){{c.toggle(\"window-maximized\",{maximized});c.toggle(\"window-fullscreen\",{fullscreen})}})(document.documentElement.classList)"
+    )
+}
+
+fn tell_page(hwnd: HWND) {
+    let Some((Some(page), fullscreen)) = with_state(hwnd, |s| (s.webview.clone(), s.fullscreen.is_some())) else {
+        return;
+    };
+    let script = page_state(unsafe { IsZoomed(hwnd) }.as_bool(), fullscreen);
+    let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+    unsafe {
+        let _ = page.ExecuteScript(&HSTRING::from(script), &done);
+    }
+}
+
+fn monitor(hwnd: HWND) -> Option<MONITORINFO> {
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) }.as_bool().then_some(info)
+}
+
+fn corners(hwnd: HWND, preference: i32) {
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(DWMWA_WINDOW_CORNER_PREFERENCE as i32),
+            &preference as *const i32 as *const _,
+            4,
+        );
+    }
+}
+
+fn window_rect(hwnd: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok().then_some(rect)
+}
+
+/// Borderless over the whole monitor the window is on (the taskbar too), or back to where it
+/// was (`set_window_fullscreen` in `win_frameless.py`).
+pub fn set_fullscreen(hwnd: HWND, on: bool) {
+    let before = with_state(hwnd, |s| s.fullscreen).flatten();
+    match (on, before) {
+        (true, None) => enter_fullscreen(hwnd),
+        (false, Some(before)) => leave_fullscreen(hwnd, before),
+        _ => {}
+    }
+    tell_page(hwnd);
+}
+
+fn enter_fullscreen(hwnd: HWND) {
+    unsafe {
+        let maximized = IsZoomed(hwnd).as_bool();
+        if maximized {
+            // Restored first: the style of a maximized window would bring it back "maximized"
+            // at whatever size it has.
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let (Some(rect), Some(on)) = (window_rect(hwnd), monitor(hwnd)) else { return };
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        with_state(hwnd, |s| s.fullscreen = Some(Before { style, rect, maximized }));
+        // No frame at all: the client is the whole window, so the whole monitor.
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style & !((WS_CAPTION | WS_THICKFRAME).0 as isize));
+        corners(hwnd, DWMWCP_DONOTROUND);
+        let r = on.rcMonitor;
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOP),
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+        );
+    }
+}
+
+fn leave_fullscreen(hwnd: HWND, before: Before) {
+    with_state(hwnd, |s| s.fullscreen = None);
+    let r = before.rect;
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWL_STYLE, before.style);
+        corners(hwnd, DWMWCP_DEFAULT);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER,
+        );
+        if before.maximized {
+            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+        }
+    }
+}
+
+/// Window bounds (x, y, width, height), centred on `work`, whose client shows `picture` as
+/// large as it fits plus `pad` of page around it. `frame`: the window's size minus its
+/// client's. Physical px (`fit_picture_bounds`).
+fn fit_bounds(work: RECT, frame: (i32, i32), pad: (f64, f64), picture: (f64, f64)) -> (i32, i32, i32, i32) {
+    let (room_w, room_h) = (work.right - work.left, work.bottom - work.top);
+    let around = (frame.0 + pad.0.round() as i32, frame.1 + pad.1.round() as i32);
+    let (w, h) = (picture.0.max(1.0), picture.1.max(1.0));
+    let scale = (f64::from(room_w - around.0) / w).min(f64::from(room_h - around.1) / h).max(0.05);
+    let (width, height) = ((w * scale).round() as i32 + around.0, (h * scale).round() as i32 + around.1);
+    (work.left + (room_w - width) / 2, work.top + (room_h - height) / 2, width, height)
+}
+
+/// Size the window so a picture fills it, as large as the monitor's work area allows. Not in
+/// full screen.
+pub fn fit_picture(hwnd: HWND, picture: (f64, f64), pad: (f64, f64)) {
+    if picture.0 <= 0.0 || picture.1 <= 0.0 || with_state(hwnd, |s| s.fullscreen.is_some()) != Some(false) {
+        return;
+    }
+    unsafe {
+        if IsZoomed(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let mut client = RECT::default();
+        let (Some(outer), Some(on)) = (window_rect(hwnd), monitor(hwnd)) else { return };
+        if GetClientRect(hwnd, &mut client).is_err() {
+            return;
+        }
+        let frame = (outer.right - outer.left - client.right, outer.bottom - outer.top - client.bottom);
+        let (x, y, w, h) = fit_bounds(on.rcWork, frame, pad, picture);
+        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
 }
 
 /// The primary mouse button (the right one when the buttons are swapped) is held now.
@@ -483,9 +631,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let mut wr = RECT::default();
             if GetWindowRect(hwnd, &mut wr).is_ok() {
-                let mut hit = with_state(hwnd, |s| s.hit).unwrap_or_default();
+                let (mut hit, fullscreen) = with_state(hwnd, |s| (s.hit, s.fullscreen.is_some())).unwrap_or_default();
                 hit.dpi = dpi_of(hwnd);
-                hit.maximized = IsZoomed(hwnd).as_bool();
+                // No edge to pull on a window that fills the screen.
+                hit.maximized = fullscreen || IsZoomed(hwnd).as_bool();
                 let ht = hit_test(sx - wr.left, sy - wr.top, wr.right - wr.left, wr.bottom - wr.top, &hit);
                 return LRESULT(ht as isize);
             }
@@ -524,6 +673,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if prev != kind && (kind == SIZE_MAXIMIZED || kind == SIZE_RESTORED) {
                 // Re-run WM_NCCALCSIZE after maximize/restore.
                 force_frame_changed(hwnd);
+                tell_page(hwnd);
             }
             return LRESULT(0);
         }
@@ -554,8 +704,38 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 #[cfg(test)]
 mod tests {
-    use super::{begin_drag, begin_resize, page_can_be_seen};
-    use windows::Win32::Foundation::HWND;
+    use super::{begin_drag, begin_resize, fit_bounds, page_can_be_seen, page_state};
+    use windows::Win32::Foundation::{HWND, RECT};
+
+    #[test]
+    fn the_page_hears_when_its_window_is_maximized_or_full_screen() {
+        let js = page_state(true, false);
+        assert!(js.contains("c.toggle(\"window-maximized\",true)") && js.contains("c.toggle(\"window-fullscreen\",false)"), "{js}");
+        // Both moments: the window changed, and a page that loaded after the change.
+        let source = include_str!("win.rs");
+        let code = &source[..source.find("\nmod tests {").expect("the tests")];
+        let after = |start: &str, end: &str| {
+            let rest = &code[code.find(start).unwrap_or_else(|| panic!("{start}"))..];
+            rest[..rest.find(end).expect("its end")].to_string()
+        };
+        assert!(after("        WM_SIZE => {", "return LRESULT(0);").contains("tell_page(hwnd);"));
+        assert!(after("NavigationCompletedEventHandler::create(", "add_NavigationCompleted").contains("tell_page(hwnd);"));
+        assert!(after("pub fn set_fullscreen(", "\n}\n").contains("tell_page(hwnd);"));
+    }
+
+    #[test]
+    fn a_window_fits_a_picture_as_large_as_the_screen_allows() {
+        let work = RECT { left: 0, top: 0, right: 2560, bottom: 1400 };
+        // A 16:9 picture under a 41 px bar in a 16x9 px frame: the height is the limit.
+        let (x, y, w, h) = fit_bounds(work, (16, 9), (0.0, 41.0), (1920.0, 1080.0));
+        assert_eq!((y, h), (0, 1400));
+        assert_eq!((w - 16) * 1080 / 1920, h - 9 - 41, "the picture keeps its shape");
+        assert_eq!(x, (2560 - w) / 2, "centred");
+        // A wide one on a second screen: the width is the limit, and it stays on that screen.
+        let second = RECT { left: -1920, top: 0, right: 0, bottom: 1040 };
+        let (x, y, w, h) = fit_bounds(second, (0, 0), (0.0, 0.0), (3840.0, 1080.0));
+        assert_eq!((x, y, w, h), (-1920, 250, 1920, 540));
+    }
 
     // Assumes nobody holds the left mouse button while the tests run. Without the guard a
     // post to a null HWND lands in this thread's queue and returns true.

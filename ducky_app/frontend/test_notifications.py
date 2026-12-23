@@ -88,6 +88,19 @@ def test_close_alerts_merge_into_one_notification(hub) -> None:
     assert hub["opened"] == [("chat", "c2")]  # a merged click opens the question
 
 
+def test_a_process_without_a_window_hands_its_notification_to_the_app(monkeypatch) -> None:
+    """The plugin host: "a teammate asks you to release a lock" was sent to nobody."""
+    sent: list[dict] = []
+    notifications.reset_for_tests()
+    monkeypatch.setattr(notifications, "_toast_fn", None)
+    monkeypatch.setattr(notifications, "to_app", sent.append)
+    monkeypatch.setattr(notifications, "_app_in_front", lambda: False)
+    monkeypatch.setattr(duckyos_account, "send_account_alerts", lambda items: True)
+    notifications.alert("Team copy", "A teammate asks you to release a lock.", level="ask", detail="Ana asks you to release Rules.")
+    notifications.reset_for_tests()
+    assert sent == [{"type": "os_notification", "title": "Team copy", "text": "Ana asks you to release Rules.", "kind": "", "id": "", "level": "ask"}]
+
+
 def test_signed_out_sends_nothing(monkeypatch) -> None:
     monkeypatch.setattr(duckyos_account, "_load_blob", lambda: {})
     called: list = []

@@ -20,6 +20,8 @@ mod spell;
 #[cfg(windows)]
 mod ui;
 #[cfg(unix)]
+mod unix_notify;
+#[cfg(unix)]
 mod unix_ui;
 
 use std::ffi::OsString;

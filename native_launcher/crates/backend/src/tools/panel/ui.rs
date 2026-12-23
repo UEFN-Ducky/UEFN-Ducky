@@ -2,11 +2,11 @@
 //! `panel_i18n.py`): `ducky_ui_navigate`, `ducky_ui_list_targets`, `ducky_ui_show`,
 //! `ducky_walkthrough_run`, `ducky_ui_queue_file_pick` and the language pair.
 //!
-//! One call goes to Python ([`runs_here`]):
-//! - `ducky_ui_show` with a `box` (a desktop spotlight on another program's window), until
-//!   [`set_window_prepare`] is given `tools_window::spotlight::prepare_window_show`.
-//!   The launcher draws that overlay: the request waits in the broker
-//!   ([`ui_rpc::window_show_until`]) for the launcher's answer.
+//! `ducky_ui_show` with a `box` points at another program's window: the app gives
+//! [`set_window_prepare`] the finder (`tools_window::spotlight::prepare_window_show`) at its
+//! start, the launcher draws the overlay, and the request waits in the broker
+//! ([`ui_rpc::window_show_until`]) for its answer. Without the finder such a call does not run
+//! here ([`runs_here`]).
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -356,15 +356,9 @@ fn finish_show(out: Value, count: usize) -> Value {
     Value::Object(out)
 }
 
-/// `_show_on_window`: every step carries a fraction `box`.
-async fn show_on_window(plan: Vec<Value>, window: &str, wait: bool, conv_id: &str, prepare: Prepare) -> Value {
-    match app() {
-        Ok(api) => show_on_window_with(api, plan, window, wait, conv_id, prepare).await,
-        Err(out) => finish_show(out, plan.len()),
-    }
-}
-
-async fn show_on_window_with(api: &Api, plan: Vec<Value>, window: &str, wait: bool, conv_id: &str, prepare: Prepare) -> Value {
+/// `_show_on_window`: every step carries a fraction `box`. A window that can't be shown is named
+/// before a missing app is.
+async fn show_on_window(app: Result<&Api, Value>, plan: Vec<Value>, window: &str, wait: bool, conv_id: &str, prepare: Prepare) -> Value {
     let count = plan.len();
     let spec = Some(window.trim()).filter(|s| !s.is_empty()).unwrap_or("uefn").to_string();
     let conv_id = conv_id.to_string();
@@ -372,6 +366,10 @@ async fn show_on_window_with(api: &Api, plan: Vec<Value>, window: &str, wait: bo
     if prepared.get("error").is_some_and(truthy) {
         return finish_show(json!({"error": crate::store::pyjson::pystr(&prepared["error"])}), count);
     }
+    let api = match app {
+        Ok(api) => api,
+        Err(out) => return finish_show(out, count),
+    };
     let mut rpc = prepared["rpc"].as_object().cloned().unwrap_or_default();
     rpc.insert("wait".into(), wait.into());
     let out = ui_rpc::window_show_until(api, &rpc, if wait { SHOW_CLOSE } else { BUDGET }).await;
@@ -416,7 +414,7 @@ async fn show(args: &Value, conv_id: &str, prepare: Option<Prepare>) -> Value {
     }
     if windowed == count {
         let Some(prepare) = prepare else { return json!({"error": "desktop spotlight is not available"}) };
-        return show_on_window(plan, &arg_str(args, "window"), wait, conv_id, prepare).await;
+        return show_on_window(app().map(|api| &**api), plan, &arg_str(args, "window"), wait, conv_id, prepare).await;
     }
     let mut ask = if count > 1 { json!({"steps": plan}) } else { plan.remove(0) };
     ask["wait"] = wait.into();
@@ -549,18 +547,13 @@ async fn ducky_i18n_set_language(args: Value) -> Value {
 mod tests {
     use serde_json::json;
 
-    /// Every request these files make to Ducky's own ports (the page server, the window
-    /// process, the shell) goes through `crate::send_secret` (S2.5d): a request built any
-    /// other way would get the guard's 401 once it is on.
+    /// Every request this file makes to Ducky's own port (the page server) goes through
+    /// `crate::send_secret` (S2.5d): one built any other way gets the guard's 401.
     #[test]
     fn backend_calls_to_its_own_ports_carry_the_secret() {
-        for (name, source, calls) in [("tools/panel/ui.rs", include_str!("ui.rs"), 1), ("port_window/shell.rs", include_str!("../../port_window/shell.rs"), 1)] {
-            let code: String = source.split("#[cfg(test)]").next().unwrap_or_default().to_string();
-            let wrapped = code.matches("crate::send_secret(").count();
-            let built = code.matches(".post(").count() + code.matches(".get(format!(").count();
-            assert_eq!(wrapped, calls, "{name}: requests wrapped in send_secret");
-            assert_eq!(built, calls, "{name}: every request built is a wrapped one");
-        }
+        let code = include_str!("ui.rs").split("#[cfg(test)]").next().unwrap_or_default();
+        assert_eq!(code.matches("crate::send_secret(").count(), 1, "requests wrapped in send_secret");
+        assert_eq!(code.matches(".post(").count() + code.matches(".get(format!(").count(), 1, "every request built is a wrapped one");
     }
 
     #[test]
@@ -575,7 +568,7 @@ mod tests {
     }
 
     #[test]
-    fn a_show_on_another_window_goes_to_python() {
+    fn a_show_on_another_window_needs_its_finder() {
         assert!(!super::runs_here("ducky_ui_show", &json!({"box": {"x": 0, "y": 0, "w": 1, "h": 1}})));
         assert!(!super::runs_here("ducky_ui_show", &json!({"steps": [{"target": "a"}, {"box": {}}]})));
         assert!(super::runs_here("ducky_ui_show", &json!({"target": "a", "box": null, "steps": [{"box": null}]})));
@@ -652,12 +645,12 @@ mod tests {
             false
         };
         if cfg!(windows) {
-            let (out, answered) = tokio::join!(super::show_on_window_with(&api, plan, "", true, "", notepad), launcher);
+            let (out, answered) = tokio::join!(super::show_on_window(Ok(&*api), plan, "", true, "", notepad), launcher);
             assert!(answered, "the launcher got the spotlight");
             assert_eq!(out, json!({"path": "/x/spotlight.png", "capture_path": "/x/spotlight.png", "media_url": "u",
                                    "ok": true, "shown": true, "hwnd": 5, "window": "Notepad", "step": 1, "steps": 1, "reason": "done"}));
         } else {
-            let out = super::show_on_window_with(&api, plan, "", true, "", notepad).await;
+            let out = super::show_on_window(Ok(&*api), plan, "", true, "", notepad).await;
             let note = crate::tools_window::spotlight::WINDOWS_ONLY;
             assert_eq!(out, json!({"ok": false, "error": note, "shown": false, "reason": note}));
         }

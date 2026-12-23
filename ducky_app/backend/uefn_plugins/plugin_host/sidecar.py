@@ -650,6 +650,10 @@ def main(argv: list[str] | None = None) -> int:
 
     # A plugin's UI pushes reach the windows through the Rust backend.
     events.push_ui_event = lambda event: host.send({"t": "event", "event": event})
+    # Its notifications too ("a teammate asks you to release a lock"): this process has no window.
+    from frontend import notifications
+
+    notifications.to_app = lambda event: host.send({"t": "event", "event": event})
     from backend.uefn_plugins.plugin_host.boot import ensure_plugins_loaded_async
 
     if not only:

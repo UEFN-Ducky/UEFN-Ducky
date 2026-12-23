@@ -5,6 +5,7 @@
 
 use serde_json::{json, Value};
 
+use crate::app_services::low_memory;
 use crate::store::pyjson::{float, float_repr, int, pystr, truthy};
 
 /// The parts of Ducky's own total, and what each is called.
@@ -447,11 +448,9 @@ pub fn findings(snap: &Value, now: f64) -> Vec<Value> {
     if truthy(&snap["ducky_total"]) {
         out.extend(footprint_findings(&snap["ducky_total"], pc));
     }
-    let gpu = Some(&snap["gpu"]).filter(|gpu| gpu.is_object());
-    if let Some(gpu) = gpu.filter(|gpu| crate::app_services::low_memory::gpu_full(Some(gpu))) {
-        let (what, fix) = crate::app_services::low_memory::gpu_describe(gpu);
-        let share = (crate::app_services::low_memory::GPU_FULL_SHARE * 100.0).round();
-        let why = format!("Over {share:.0}% of the graphics card's memory is in use; UEFN then fails with 'Out of video memory'.");
+    if low_memory::gpu_share(&snap["gpu"]).is_some_and(|share| share >= low_memory::GPU_FULL_SHARE) {
+        let (what, fix) = low_memory::gpu_describe(&snap["gpu"]);
+        let why = format!("Over {:.0}% of the graphics card's memory is in use; UEFN then fails with 'Out of video memory'.", low_memory::GPU_FULL_SHARE * 100.0);
         out.push(finding("high", what, &why, &fix));
     }
     if out.iter().all(|found| found["severity"] == "ok") {

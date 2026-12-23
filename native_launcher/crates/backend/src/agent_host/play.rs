@@ -157,7 +157,8 @@ async fn expect_log(who: &Value, cfg: &Fields, payload: &Fields) -> Value {
     json!({"ok": true, "result": result})
 }
 
-/// Whether `workflow_uefn_step` answers this node type.
+/// Whether `workflow_uefn_step` answers this node type (for the tests).
+#[cfg(test)]
 pub fn answers(ntype: &str) -> bool {
     PLAY_TYPES.contains(&ntype) || super::uefn_window::TYPES.contains(&ntype)
 }

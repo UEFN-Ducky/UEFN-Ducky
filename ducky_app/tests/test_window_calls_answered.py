@@ -19,7 +19,7 @@ _BACKEND = _LAUNCHER / "crates" / "backend" / "src"
 _SERVER_LIB = _LAUNCHER / "crates" / "server" / "src" / "lib.rs"
 _SHIM_LIB = _LAUNCHER / "crates" / "shim" / "src" / "lib.rs"
 _APP = _LAUNCHER / "app" / "src"
-# The file that defines the hand-off itself.
+# The hand-off to the old window was defined here. The file is gone and stays gone.
 _SHELL = "port_window/shell.rs"
 
 # Window calls the page makes that nothing answers yet. It only shrinks.
@@ -31,6 +31,7 @@ _QUOTED = re.compile(r"""["'](\w+)["']""")
 _RUST_QUOTED = re.compile(r'"(\w+)"')
 _TABLE = re.compile(r"\bMethod\s*\{")
 _MACRO_BLOCK = re.compile(r"\b\w+!\s*\{(.*?)\n\s*\}", re.S)
+_MACRO_ROW = re.compile(r"\bmethod!\((\w+)\)")
 _WORD = re.compile(r"\b([a-z_][a-z0-9_]*)\b")
 _ARM = re.compile(r'"(\w+)"(?:\s*\|\s*"\w+")*\s*=>')
 _ROUTE = re.compile(r'"/__panel_api/(\w+)"')
@@ -88,7 +89,7 @@ def backend_answers(files: dict[str, str]) -> set[str]:
         names |= set(_ARM.findall(text))
         if not _TABLE.search(text):
             continue
-        names |= set(_RUST_QUOTED.findall(text))
+        names |= set(_RUST_QUOTED.findall(text)) | set(_MACRO_ROW.findall(text))
         for body in _MACRO_BLOCK.findall(text):
             names |= set(_WORD.findall(body))
     return names
@@ -109,26 +110,15 @@ def unanswered(calls: dict[str, str], answered: set[str], allowed: frozenset[str
 
 def shell_forwards(files: dict[str, str]) -> list[str]:
     """Every line that hands a call to the old window's port (`shell::forward`,
-    `shell_base()`), outside the file that defines them; comments don't count."""
+    `shell_base()`); comments don't count."""
     found = []
     for name, text in sorted(files.items()):
-        if name == _SHELL:
-            continue
         for number, line in enumerate(text.splitlines(), 1):
             code = line.split("//", 1)[0]
             if _FORWARD.search(code):
                 said = _FORWARDED_NAME.search(code)
                 found.append(f"{name}:{number}" + (f" ({said.group(1)})" if said else ""))
     return found
-
-
-def _forwarded_table(files: dict[str, str]) -> list[str]:
-    """The names a `shell! { .. }` table sends on as they came."""
-    text = files.get("port_window/mod.rs", "")
-    at = text.find("shell! {", text.find("let forwarded"))
-    if at < 0:
-        return []
-    return sorted(set(re.findall(r"^\s*(\w+)\s*=>", text[at : text.index("};", at)], re.M)))
 
 
 def test_every_window_call_the_page_makes_is_answered() -> None:
@@ -146,11 +136,12 @@ def test_every_window_call_the_page_makes_is_answered() -> None:
 
 def test_no_answer_sends_a_call_on_to_the_old_window() -> None:
     files = _rust_files(_BACKEND)
-    assert _SHELL in files, "the old window's hand-off moved: point _SHELL at it"
+    assert "port_window/mod.rs" in files, "the backend's sources moved"
+    assert _SHELL not in files, "the hand-off to the old window is back"
     forwards = shell_forwards(files)
     assert not forwards, (
         "these answers send the call to the old Python window, which the app no longer starts, "
-        f"so the person's click does nothing (tables: {_forwarded_table(files)}): {forwards}"
+        f"so the person's click does nothing: {forwards}"
     )
 
 
@@ -163,13 +154,14 @@ def test_a_call_with_no_answer_is_caught() -> None:
     rust = {"area/mod.rs": 'let t = table! {\n    files::get_x => Anyone,\n};\nMethod { run: f };\n'}
     assert unanswered(calls, backend_answers(rust), frozenset()) == ["pick_file (called in a.tsx)"]
     assert unanswered(calls, backend_answers(rust), frozenset({"pick_file"})) == []
+    row = {"area/rows.rs": "macro_rules! method { ($n:ident) => { (stringify!($n), Method { run: $n }) }; }\nvec![method!(pick_file)]"}
+    assert unanswered(calls, backend_answers(rust | row), frozenset()) == []
     launcher = launcher_answers('pub const WINDOW_NAMES: &[&str] = &[\n    "pick_file",\n];', "", {})
     assert unanswered(calls, backend_answers(rust) | launcher, frozenset()) == []
 
 
 def test_a_forward_to_the_old_window_is_caught() -> None:
     files = {
-        _SHELL: "pub fn shell_base() -> String { x }\npub async fn forward() { shell_base() }\n",
         "area/mod.rs": '// shell::forward("noted") in a comment\nOk(shell::forward("pick_file", args).await?)\n',
         "lib.rs": "let base = port_window::shell::shell_base();\n",
         "fine.rs": "let base = local_base();\n",

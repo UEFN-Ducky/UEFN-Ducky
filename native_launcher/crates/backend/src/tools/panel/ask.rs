@@ -363,7 +363,6 @@ async fn chat_doc(conv: &str) -> Option<Map<String, Value>> {
 
 /// `remember_web_permission`: an allow or deny answer to the web question is kept on the
 /// chat ("once" is not), stamped so a running turn's older copy keeps it.
-/// ponytail: `tools_web` has the same, and this goes once lib.rs declares that module.
 async fn remember_web_permission(conv: &str, out: &Value) {
     let picked: Vec<String> = out["answers"]["web_access"]["selected"].as_array().into_iter().flatten().map(pystr).collect();
     let has = |s: &str| picked.iter().any(|p| p == s);

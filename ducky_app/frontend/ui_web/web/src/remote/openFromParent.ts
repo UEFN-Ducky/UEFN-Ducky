@@ -87,15 +87,22 @@ export function installOpenFromParent(): () => void {
   };
 }
 
-/** A clicked Windows notification: the app pushes `open_target` to the main window. */
+/** A page that loads reads the events from before it too. The click may have opened this very
+ *  window; one from longer ago must not open its chat again at every reload. */
+const CLICK_FRESH_S = 60;
+/** The Settings tabs a notification opens: the PC memory warnings' switch, a kept crash report. */
+const SETTINGS_TABS = ["General", "Support"] as const;
+
+/** A clicked notification: the backend pushes `open_target` to the main window. */
 export function installOpenFromNotification(): () => void {
   if (isRemote()) return () => {};
   let cancel = () => {};
   const stop = subscribePanelPush((event) => {
     if (event.type !== "open_target") return;
-    // A PC memory warning opens the Settings tab that holds its switch.
+    if (event.replayed && Date.now() / 1000 - Number(event.at ?? 0) > CLICK_FRESH_S) return;
     if (event.kind === "settings") {
-      if (event.id === "General") requestOpenSettings("General");
+      const tab = SETTINGS_TABS.find((name) => name === event.id);
+      if (tab) requestOpenSettings(tab);
       return;
     }
     const target = parseOpenTarget({ type: UD_OPEN_TARGET, kind: event.kind, id: event.id });

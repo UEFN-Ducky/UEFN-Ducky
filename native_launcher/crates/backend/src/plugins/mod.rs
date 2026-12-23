@@ -61,6 +61,9 @@ pub async fn start(api: &Arc<Api>, cmd: sidecar::HostCommand, now: bool) {
     let isolated = tokio::task::spawn_blocking(move || sidecar::isolated_plugins(&plugins_dir)).await.unwrap_or_default();
     let push = Arc::downgrade(api);
     let on_event: sidecar::OnEvent = Arc::new(move |event| {
+        if crate::notify::forwarded(&event) {
+            return; // the host has no window to show it with
+        }
         if let Some(api) = push.upgrade() {
             // A coding agent's turn ends here (it runs in the host): its `chat.turn`.
             let run_id = event["run_id"].as_str().filter(|id| !id.is_empty() && event["type"] == "agent_stopped").map(str::to_string);

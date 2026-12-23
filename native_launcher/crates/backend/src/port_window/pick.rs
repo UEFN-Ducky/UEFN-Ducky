@@ -1,6 +1,7 @@
-//! `pick_project_path` (`panel_api_window.py`): the launcher's own folder dialog, asked with
-//! its `dialog` event and answered by its `__dialog_result` call ([`answer`]), the pick
-//! turned into a project root (`_picked_project_root`).
+//! File dialogs: only the window can show one. The backend asks with a `dialog` event, the
+//! window answers with its `__dialog_result` call ([`answer`]), and whoever asked gets the
+//! picked paths ([`dialog`]). `pick_project_path` (`panel_api_window.py`) turns its folder
+//! into a project root (`_picked_project_root`).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,32 +14,43 @@ use tokio::sync::oneshot;
 use crate::api::project_paths::project_root_path;
 use crate::api::Api;
 
-/// pywebview's `FileDialog.FOLDER`, as `dialogs::DialogKind::from_pywebview` reads it.
-const FOLDER_DIALOG: i64 = 20;
+/// pywebview's `FileDialog` values, as `dialogs::DialogKind::from_pywebview` reads them.
+pub const OPEN: i64 = 10;
+pub const FOLDER: i64 = 20;
+pub const SAVE: i64 = 30;
+pub const ALL_FILES: &str = "All files (*.*)";
 /// A dialog left open longer than this answers "nothing picked".
 const PICK_LIMIT: Duration = Duration::from_secs(30 * 60);
 
 static PENDING: LazyLock<Mutex<HashMap<String, oneshot::Sender<Value>>>> = LazyLock::new(Default::default);
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
-/// The project folder the person picked, or null (cancelled, or no launcher window).
-pub async fn pick_project_path(_api: Arc<Api>, _args: Map<String, Value>) -> Result<Value, String> {
+/// The window's file dialog, with the arguments of pywebview's `create_file_dialog`
+/// (`[kind, folder, several, file name, [filters]]`, the later ones left out as needed): the
+/// picked paths, none when it was cancelled. None: no window is there to show it.
+pub async fn dialog(args: Value) -> Option<Vec<String>> {
     if !crate::launcher_attached() {
-        return Ok(Value::Null);
+        return None;
     }
     let id = format!("pick-{}", NEXT.fetch_add(1, Ordering::Relaxed));
     let (tx, rx) = oneshot::channel();
     PENDING.lock().unwrap().insert(id.clone(), tx);
-    crate::launcher_event("dialog", json!({"id": id, "args": [FOLDER_DIALOG]}));
+    crate::launcher_event("dialog", json!({"id": id, "args": args}));
     let answer = tokio::time::timeout(PICK_LIMIT, rx).await;
     PENDING.lock().unwrap().remove(&id);
-    Ok(match answer {
-        Ok(Ok(value)) => first_path(&value).map_or(Value::Null, |picked| json!(project_root(&picked))),
-        _ => Value::Null,
+    Some(match answer {
+        Ok(Ok(value)) => paths(&value),
+        _ => Vec::new(),
     })
 }
 
-/// The launcher's `__dialog_result` for dialog `id`: false when no pick waits on it.
+/// The project folder the person picked, or null (cancelled, or no window).
+pub async fn pick_project_path(_api: Arc<Api>, _args: Map<String, Value>) -> Result<Value, String> {
+    let picked = dialog(json!([FOLDER])).await.unwrap_or_default();
+    Ok(picked.first().map_or(Value::Null, |folder| json!(project_root(folder))))
+}
+
+/// The window's `__dialog_result` for dialog `id`: false when nobody waits on it.
 pub fn answer(id: &Value, value: Value) -> bool {
     let key = match id {
         Value::String(s) => s.clone(),
@@ -47,14 +59,14 @@ pub fn answer(id: &Value, value: Value) -> bool {
     PENDING.lock().unwrap().remove(&key).is_some_and(|tx| tx.send(value).is_ok())
 }
 
-/// A folder dialog answers `[path]` (pywebview's shape); a bare path is taken too.
-fn first_path(value: &Value) -> Option<String> {
-    let path = match value {
-        Value::Array(items) => items.first()?.as_str()?,
-        Value::String(path) => path,
-        _ => return None,
+/// Open and folder dialogs answer a list, a save box one path, a cancelled one null.
+fn paths(value: &Value) -> Vec<String> {
+    let all: Vec<&str> = match value {
+        Value::Array(items) => items.iter().filter_map(Value::as_str).collect(),
+        Value::String(path) => vec![path],
+        _ => Vec::new(),
     };
-    Some(path.to_string()).filter(|p| !p.trim().is_empty())
+    all.into_iter().filter(|path| !path.trim().is_empty()).map(String::from).collect()
 }
 
 /// `_picked_project_root`: the project root, or the pick as it is so
@@ -68,11 +80,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_folder_dialog_answers_its_first_path() {
-        assert_eq!(first_path(&json!(["C:/Islands/Smash"])), Some("C:/Islands/Smash".into()));
-        assert_eq!(first_path(&json!("C:/x")), Some("C:/x".into()));
+    fn each_kind_of_dialog_answers_its_paths() {
+        assert_eq!(paths(&json!(["C:/Islands/Smash"])), ["C:/Islands/Smash"]);
+        assert_eq!(paths(&json!(["C:/a.png", "C:/b.png"])), ["C:/a.png", "C:/b.png"]);
+        assert_eq!(paths(&json!("C:/x.zip")), ["C:/x.zip"]);
         for nothing in [json!(null), json!([]), json!([""]), json!(7)] {
-            assert_eq!(first_path(&nothing), None, "{nothing}");
+            assert!(paths(&nothing).is_empty(), "{nothing}");
         }
     }
 
@@ -89,7 +102,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_launchers_result_wakes_the_pick_that_asked() {
+    async fn the_windows_result_wakes_the_pick_that_asked() {
         let (tx, rx) = oneshot::channel();
         PENDING.lock().unwrap().insert("pick-test".into(), tx);
         assert!(answer(&json!("pick-test"), json!(["C:/a"])));

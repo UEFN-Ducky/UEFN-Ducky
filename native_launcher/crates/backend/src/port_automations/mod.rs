@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 
 use crate::api::settings::failed;
 use crate::api::{Api, Method, Reach};
-use crate::port_window::shell;
+use crate::port_window::pick::{self, ALL_FILES};
 use crate::store::account::{self, LOCAL as SIGNED_OUT, LOCKED};
 use crate::store::plugin_data::{self, Item, Write};
 use crate::store::pyjson::{dumps, truthy};
@@ -297,26 +297,45 @@ async fn copy_workflow_folder(api: Arc<Api>, args: Fields) -> Result<Value, Stri
     )
 }
 
-/// Input nodes' file picker: an answer an agent queued here (`queue_file_pick`), else the
-/// desktop shell's window dialog (`port_window::shell::forward`); a shell that is down or
-/// refuses answers as Python's picker does when its dialog fails.
+const NO_WINDOW: &str = "No window to open the picker from";
+
+/// What the file dialog lists for what a node takes (`FILE_FILTERS`), and always every file.
+fn filters(kind: &str) -> Vec<&'static str> {
+    let own = match kind {
+        "image" => "Images (*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp;*.tga;*.tif;*.tiff;*.exr)",
+        "audio" => "Audio (*.mp3;*.wav;*.ogg;*.m4a;*.flac;*.webm)",
+        "video" => "Video (*.mp4;*.mov;*.webm;*.mkv;*.avi)",
+        "mesh" => "3D models (*.fbx;*.glb;*.gltf;*.obj;*.usd;*.usda;*.usdz;*.stl;*.ply;*.blend)",
+        "pdf" => "PDF documents (*.pdf)",
+        "svg" => "SVG (*.svg)",
+        _ => return vec![ALL_FILES],
+    };
+    vec![own, ALL_FILES]
+}
+
+/// The file picker of input nodes, plugin panels and Move to Linux: an answer an agent
+/// queued here (`queue_file_pick`), else the window's own dialog.
 async fn pick_workflow_files(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let kind = Some(text(args.get("accept"))).filter(|k| !k.is_empty()).unwrap_or_else(|| "any".into());
-    let Some(queued) = crate::api::app_info::picker::take_queued_pick() else {
-        return Ok(shell::forward("pick_workflow_files", args).await.unwrap_or_else(|why| json!({"ok": false, "error": why, "files": []})));
+    let several = args.get("multiple").is_some_and(truthy);
+    let picked = match crate::api::app_info::picker::take_queued_pick() {
+        Some(queued) => queued.into_iter().take(if several { usize::MAX } else { 1 }).collect(),
+        None => match pick::dialog(json!([pick::OPEN, "", several, "", filters(&kind)])).await {
+            Some(paths) => paths,
+            None => return Ok(json!({"ok": false, "error": NO_WINDOW, "files": []})),
+        },
     };
-    let take = if args.get("multiple").is_some_and(truthy) { queued.len() } else { queued.len().min(1) };
     let data_dir = api.repos.data_dir();
-    let files: Vec<Value> = queued[..take]
-        .iter()
-        .map(|path| with_url(data_dir, &file_ref(path, &if kind != "any" { kind.clone() } else { kind_of(path, "file") })))
-        .collect();
+    let files: Vec<Value> = picked.iter().map(|path| with_url(data_dir, &file_ref(path, &if kind != "any" { kind.clone() } else { kind_of(path, "file") }))).collect();
     Ok(json!({"ok": true, "files": files}))
 }
 
-/// Save file nodes' folder picker: the desktop shell's dialog.
-async fn pick_workflow_folder(_api: Arc<Api>, args: Fields) -> Result<Value, String> {
-    Ok(shell::forward("pick_workflow_folder", args).await.unwrap_or_else(|why| json!({"ok": false, "error": why, "folder": ""})))
+/// The folder picker of save-file nodes, plugin panels and Move to Linux. "" when cancelled.
+async fn pick_workflow_folder(_api: Arc<Api>, _args: Fields) -> Result<Value, String> {
+    Ok(match pick::dialog(json!([pick::FOLDER])).await {
+        Some(paths) => json!({"ok": true, "folder": paths.into_iter().next().unwrap_or_default()}),
+        None => json!({"ok": false, "error": NO_WINDOW, "folder": ""}),
+    })
 }
 
 #[cfg(test)]
@@ -327,6 +346,16 @@ mod tests {
     fn every_method_is_in_the_contract() {
         for name in methods().keys() {
             assert!(crate::api::router::in_contract(name), "{name} is not in api_contract.json");
+        }
+    }
+
+    /// The dialog refuses a filter it can't read and then shows nothing at all.
+    #[test]
+    fn the_dialog_reads_every_filter() {
+        for kind in ["image", "audio", "video", "mesh", "pdf", "svg", "any", "new kind"] {
+            let asked = dialogs::DialogRequest::from_args(&json!([pick::OPEN, "", true, "", filters(kind)])).unwrap_or_else(|why| panic!("{kind}: {why}"));
+            assert!(asked.allow_multiple && asked.kind == dialogs::DialogKind::Open);
+            assert_eq!(asked.filters.last().map(|f| f.spec.as_str()), Some("*.*"), "{kind}: every file can be picked");
         }
     }
 
