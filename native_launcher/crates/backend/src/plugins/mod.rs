@@ -256,7 +256,32 @@ pub async fn plugin_call(_api: Arc<Api>, args: Map<String, Value>) -> Result<Val
         Ok(result) => json!({"ok": true, "result": result}),
         Err(error) => return Ok(json!({"ok": false, "error": error})),
     };
-    Ok(with_etag(out, since))
+    Ok(answered(&plugin_id, &method, out, since))
+}
+
+/// The reply the panel gets; one over 64 KB leaves a `ui_js_big` line in the perf report,
+/// since the window parses all of it at once.
+fn answered(plugin_id: &str, method: &str, out: Value, since: Option<Value>) -> Value {
+    let out = with_etag(out, since);
+    crate::api::reports::perf::trace_big_plugin_reply(plugin_id, method, reply_bytes(&out));
+    out
+}
+
+/// The reply's JSON size, counted as it is written: no copy of the text is kept.
+fn reply_bytes(reply: &Value) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    let _ = serde_json::to_writer(&mut count, reply);
+    count.0
 }
 
 fn with_etag(out: Value, since: Option<Value>) -> Value {
@@ -548,6 +573,16 @@ fn merge_extras(answers: Vec<Result<Value, String>>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plugin_reply_over_64_kb_shows_in_the_perf_report_and_a_small_one_does_not() {
+        let big = json!({"ok": true, "result": "x".repeat(70_000)});
+        assert_eq!(answered("perf-reply-test", "big", big.clone(), None), big);
+        answered("perf-reply-test", "small", json!({"ok": true, "result": "x"}), None);
+        assert!(crate::api::reports::perf::longest("ui_js_big", "plugin_call:perf-reply-test.big").is_some());
+        assert!(crate::api::reports::perf::longest("ui_js_big", "plugin_call:perf-reply-test.small").is_none());
+        assert_eq!(reply_bytes(&json!({"a": 1})), 7);
+    }
 
     #[test]
     #[allow(clippy::disallowed_methods)]

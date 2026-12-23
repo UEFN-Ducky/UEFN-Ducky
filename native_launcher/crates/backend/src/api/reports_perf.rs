@@ -1,6 +1,7 @@
 //! The always-on trace ring (`frontend/perf_trace.py`): every traced call goes in a ring of
 //! the last [`RING_SIZE`]; the notable ones also become `perf` event rows, stored together
 //! at the next [`tick`]. `ducky_perf_report` is built from the ring ([`write_report`]).
+//! `crate::perf::trace` keeps its own rows and puts each call here with [`remember`].
 //!
 //! An entry is a kind, a name and timings (plus the sizes and counts its caller adds):
 //! never message text or account data.
@@ -95,28 +96,38 @@ pub struct Ring {
 }
 
 impl Ring {
-    /// `trace`: one entry; true when it should be stored at once.
-    fn record(&mut self, session: &str, at: f64, kind: &str, name: &str, ms: f64, meta: Map<String, Value>) -> bool {
-        let persist = notable(kind, ms, &meta);
+    /// One entry in the ring; nothing is stored.
+    fn remember(&mut self, at: f64, kind: &str, name: &str, ms: f64, meta: Map<String, Value>) {
         let mut entry = Map::new();
         entry.insert("ts".into(), json!(at));
         entry.insert("kind".into(), json!(kind));
         entry.insert("name".into(), json!(if name.is_empty() { kind } else { name }));
         entry.insert("duration_ms".into(), json!(round(ms, 3)));
         entry.extend(meta.into_iter().filter(|(_, value)| !value.is_null()));
-        let entry = Value::Object(entry);
+        self.entries.push_back(Value::Object(entry));
+        while self.entries.len() > RING_SIZE {
+            self.entries.pop_front();
+        }
+        self.seq += 1;
+    }
+
+    /// `trace`: one entry; true when it should be stored at once.
+    fn record(&mut self, session: &str, at: f64, kind: &str, name: &str, ms: f64, meta: Map<String, Value>) -> bool {
+        let persist = notable(kind, ms, &meta);
+        self.remember(at, kind, name, ms, meta);
         if persist {
+            let entry = self.entries.back().cloned().unwrap_or_default();
             self.pending.push(json!({"ts": at, "source": session, "message": entry["name"], "payload": entry}));
             if self.pending.len() > MAX_PENDING_ROWS {
                 self.pending.remove(0);
             }
         }
-        self.entries.push_back(entry);
-        while self.entries.len() > RING_SIZE {
-            self.entries.pop_front();
-        }
-        self.seq += 1;
         persist && WRITE_NOW_KINDS.contains(&kind)
+    }
+
+    /// Calls came in since the last saved report, or rows wait to be stored.
+    fn due(&self) -> bool {
+        self.seq != self.reported || !self.pending.is_empty()
     }
 
     /// `summary`: the ring by kind, its slowest entries and what they point at.
@@ -231,6 +242,23 @@ pub fn record(kind: &str, name: &str, ms: f64, meta: Map<String, Value>) {
         }
     }
 }
+/// `crate::perf::trace`'s half: the call goes in the ring only, its row (when it is worth
+/// one) is stored there. A lock and a push: cheap enough for every call.
+pub fn remember(kind: &str, name: &str, ms: f64, meta: Map<String, Value>) {
+    ring().remember(now(), kind, name, ms, meta);
+}
+
+/// [`tick`] has something to save; a quiet app reads false and writes nothing.
+pub fn changed() -> bool {
+    ring().due()
+}
+
+/// The longest `duration_ms` the ring holds for `kind`/`name`, for tests that drive a caller.
+#[cfg(test)]
+pub fn longest(kind: &str, name: &str) -> Option<f64> {
+    ring().entries.iter().filter(|entry| entry["kind"] == kind && entry["name"] == name).map(|entry| num(&entry["duration_ms"])).reduce(f64::max)
+}
+
 /// A plugin reply this big is worth a trace line: the window parses all of it at once.
 pub const PLUGIN_REPLY_BIG_BYTES: usize = 64 * 1024;
 
@@ -342,6 +370,39 @@ mod tests {
         assert_eq!(ring.pending.len(), 2);
         assert_eq!(ring.pending[0]["payload"], json!({"ts": 1.0, "kind": "conv_save", "name": "c", "duration_ms": 80.0}));
         assert_eq!(ring.entries[1]["name"], "ui_js_stall");
+    }
+
+    #[test]
+    fn ten_calls_with_one_slow_give_a_report_that_names_the_slow_one() {
+        let mut ring = Ring::default();
+        for n in 0..10 {
+            ring.remember(1.0, "panel_call", &format!("method{n}"), if n == 6 { 900.0 } else { 2.0 }, Map::new());
+        }
+        let out = ring.summary("s", 25, 1.0, String::new());
+        assert_eq!((out["ring_size"].clone(), out["kinds"]["panel_call"]["count"].clone()), (json!(10), json!(10)));
+        assert_eq!(out["slowest"][0]["name"], "method6");
+        assert!(ring.pending.is_empty(), "remember stores no rows: crate::perf::trace does");
+    }
+
+    #[test]
+    fn a_quiet_ring_has_nothing_to_save() {
+        let mut ring = Ring::default();
+        assert!(!ring.due());
+        ring.remember(1.0, "panel_call", "get_chats", 3.0, Map::new());
+        assert!(ring.due());
+        ring.reported = ring.seq;
+        assert!(!ring.due(), "saved once, then quiet again");
+        ring.record("s", 1.0, "conv_save", "c", 80.0, Map::new());
+        ring.reported = ring.seq;
+        assert!(ring.due(), "a row still waits to be stored");
+    }
+
+    #[test]
+    fn a_plugin_reply_over_64_kb_is_traced_and_a_small_one_is_not() {
+        assert_eq!(trace_big_plugin_reply("perf-test-plugin", "big", PLUGIN_REPLY_BIG_BYTES + 1), PLUGIN_REPLY_BIG_BYTES + 1);
+        trace_big_plugin_reply("perf-test-plugin", "small", 1_000);
+        assert!(longest("ui_js_big", "plugin_call:perf-test-plugin.big").is_some());
+        assert!(longest("ui_js_big", "plugin_call:perf-test-plugin.small").is_none());
     }
 
     #[test]

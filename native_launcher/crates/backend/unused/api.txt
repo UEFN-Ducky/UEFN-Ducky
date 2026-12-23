@@ -34,18 +34,7 @@ api/reports.rs::check | test: the parity tests' way in
 api/reports_boot.rs::check | test: the parity tests' way in
 api/reports_minidump.rs::check | test: the parity tests' way in
 api/reports_minidump.rs::to_json | test: only check reaches it
-api/reports_perf.rs::MAX_PENDING_ROWS | lost: as record
-api/reports_perf.rs::PLUGIN_REPLY_BIG_BYTES | lost: as trace_big_plugin_reply
-api/reports_perf.rs::QUEUE_DEPTH_NOTABLE | lost: as record
-api/reports_perf.rs::REPORT_INTERVAL | lost: as tick
-api/reports_perf.rs::RING_SIZE | lost: as record
-api/reports_perf.rs::WRITE_NOW_KINDS | lost: as record
-api/reports_perf.rs::notable | lost: as record
-api/reports_perf.rs::plugin_rpc_source | lost: as trace_big_plugin_reply
-api/reports_perf.rs::record | lost: nothing feeds the trace ring, so ducky_perf_report always answers ring_size 0 with no kinds, no slowest calls and no hints (crate::perf::trace stores rows only and keeps no ring); the old app traced into it from everywhere through frontend/perf_trace.py trace (started in webview_app.py:215, :488, :908)
-api/reports_perf.rs::slow_ms | lost: as record
-api/reports_perf.rs::tick | lost: latest-report is never refreshed every 15 s or at exit, only when ducky_perf_report is called; the old app ran it from perf_trace.py:180 and atexit (perf_trace.py:143)
-api/reports_perf.rs::trace_big_plugin_reply | lost: a plugin panel reply over 64 KB leaves no ui_js_big row, so the per-process report's ui_js_big_top is always empty; the old app called it from frontend/ui_web/panel_api_store.py:1466
+api/reports_perf.rs::REPORT_INTERVAL | old: crate::perf::REPORT_INTERVAL is the one timer (perf::run), which now also saves the report through reports::perf::tick
 api/router.rs::REQUIRE_SECRET_PATH | old: as switch_on_now
 api/router.rs::confirm_ui_port | old: as switch_on_now
 api/router.rs::in_contract | test: only the tests that hold every method against api_contract.json call it

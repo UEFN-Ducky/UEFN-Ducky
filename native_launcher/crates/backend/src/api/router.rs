@@ -475,6 +475,7 @@ pub async fn call(
     let host = headers.get("host").and_then(|h| h.to_str().ok()).unwrap_or_default().trim().to_lowercase();
     let replay_key = id.as_ref().map(|id| format!("{method}\0{host}\0{id}"));
     let run = found.run;
+    let traced = method.clone();
     let work = {
         let (api, args) = (Arc::clone(&api), named(&method, args));
         async move {
@@ -482,10 +483,14 @@ pub async fn call(
             api.shared.call(&method, &args, || run(Arc::clone(&api), args.clone())).await
         }
     };
+    let started = Instant::now();
     let (out, replayed) = match &replay_key {
         Some(key) => api.once(key, work, RESEND_WAIT).await,
         None => (finished(work).await, false),
     };
+    // What `ducky_perf_report` names when the window lags: every call goes in its ring
+    // (memory only), a slow one also becomes a row on the perf timer.
+    crate::perf::trace("panel_call", &traced, started.elapsed().as_secs_f64() * 1000.0, json!({}));
     match out {
         Err(error) => refused(StatusCode::OK, &error),
         Ok(result) => {
@@ -728,6 +733,16 @@ mod tests {
         let local = headers(&[("host", "localhost")]);
         let (status, Json(reply)) = call(State(Arc::clone(&api)), Path("agent_send".into()), local, Bytes::from("{not json")).await;
         assert_eq!((status.as_u16(), &reply["ok"]), (400, &json!(false)));
+    }
+
+    #[tokio::test]
+    async fn each_window_call_goes_in_the_perf_report() {
+        // A fast method: the slow one's run count belongs to the resend tests.
+        let api = api();
+        let (status, _) = post(&api, "list_workflows", HeaderMap::new(), Value::Null).await;
+        assert_eq!(status, 200);
+        let took = crate::api::reports::perf::longest("panel_call", "list_workflows").expect("the call is in the perf ring");
+        assert!(took >= 0.0);
     }
 
     #[tokio::test]
