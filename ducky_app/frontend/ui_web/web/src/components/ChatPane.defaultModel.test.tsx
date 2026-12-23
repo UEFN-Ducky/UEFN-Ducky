@@ -25,6 +25,7 @@ vi.mock("../remote/directTransport", () => ({ getDirectTransport: () => null }))
 
 import { ChatPane } from "./ChatPane";
 import { ConfirmModalProvider } from "../contexts/ConfirmModalContext";
+import { getCachedChatComposer } from "../hooks/chatComposerCache";
 import { loadModelsCatalog } from "../hooks/modelsCatalogCache";
 import { pushLocalAgentEvent } from "../hooks/useAgentEventBus";
 import type { ChatTab } from "../types/panel";
@@ -118,4 +119,23 @@ it("text sent before the chat has a model sends itself once one is picked", asyn
   await waitFor(() => expect(send).toHaveBeenCalled());
   expect((send.mock.calls[0] as unknown[]).slice(0, 4)).toEqual(["chat-2", "build the parser", "agent", "claude-opus-5-5"]);
   delete (overrides as Record<string, unknown>).send_message;
+});
+
+it("a chat an agent gave another model sends with that one, open or closed meanwhile", async () => {
+  // The composer keeps its own pick and sends it along, which put the old model back.
+  const tab = { ...chat, id: "chat-3", model: "gpt-old", codingAgent: "ducky" } as ChatTab;
+  const given = (model: string) => pushLocalAgentEvent({
+    type: "model_adopted", conv_id: "chat-3", model, coding_agent: "ducky", provider: "anthropic", thinking_effort: "high", text: "",
+  });
+  const picked = () => getCachedChatComposer("chat-3")?.selectedModel;
+  const { unmount } = render(<Pane tab={tab} />);
+  await waitFor(() => expect(picked()).toBe("gpt-old"));
+  await act(async () => given("claude-opus-5-5"));
+  await waitFor(() => expect(picked()).toBe("claude-opus-5-5"));
+  unmount();
+  given("claude-next");
+  await waitFor(() => expect(picked()).toBe("claude-next"));
+  render(<Pane tab={{ ...tab, model: "claude-next" } as ChatTab} />);
+  await act(async () => {});
+  expect(picked()).toBe("claude-next");
 });

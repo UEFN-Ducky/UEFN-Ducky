@@ -298,13 +298,115 @@ async fn agent_key_refusal(api: &Api, live: &Live, conv_id: &str, allowed: &[Str
     )
 }
 
+/// The model an agent asked for on a chat that is there, by a new seat's rules: a bare name
+/// follows `lead` (the asking chat), "default" is the person's Default Model, and a key billed
+/// per use stays shut until the person opened it to agents.
+pub(super) async fn model_for_agent(api: &Api, model: &str, lead: Option<&Value>) -> Result<Choice, String> {
+    let (live, settings) = (live().await, crate::api::settings::load(api).await?);
+    let (default_model, allowed) = (text(Some(settings.get("default_model"))), agent_keys(&settings));
+    choice_for_agent(&live, model, default_model.trim(), &allowed, lead).map_err(|refusal| match refusal.code {
+        "api_key_blocked" => refusal.message,
+        "model_required" => "The person has set no Default Model: name one.".to_string() + &offered(&live, &allowed),
+        _ => format!("No model {} to pick.{}", repr(&json!(model.trim())), offered(&live, &allowed)),
+    })
+}
+
+/// The models an agent may pick, by where they run: what a refused pick says.
+fn offered(live: &Live, allowed: &[String]) -> String {
+    const MOST: usize = 15;
+    let line = |place: &str, models: Vec<&str>| {
+        let more = if models.len() > MOST { ", …" } else { "" };
+        format!("{place}: {}{more}", models.into_iter().take(MOST).collect::<Vec<_>>().join(", "))
+    };
+    let agents = live.catalog.agents.iter().filter(|(id, info)| live.catalog.coding_agents.contains(*id) && info.logged_in != Some(false) && !info.models.is_empty());
+    let keys = live.catalog.api_models.iter().filter(|(id, models)| !models.is_empty() && (billing_kind(live, "ducky", id) != "api_key" || allowed.contains(&id.to_lowercase())));
+    let mut lines: Vec<String> = agents.map(|(id, info)| line(id, info.models.iter().map(String::as_str).collect())).collect();
+    lines.extend(keys.map(|(id, models)| line(id, models.iter().map(String::as_str).collect())));
+    if lines.is_empty() { " No model is ready for agents now.".into() } else { format!(" There are: {}.", lines.join("; ")) }
+}
+
+fn choice_for_agent(live: &Live, model: &str, default_model: &str, allowed: &[String], lead: Option<&Value>) -> Resolved {
+    let favorites = if model.trim().eq_ignore_ascii_case("default") { Value::Null } else { json!([like_lead(live, model, lead)]) };
+    let mut result = models::resolve_model_strict(&live.catalog, &favorites, default_model);
+    if let (Err(err), Some(lead)) = (&result, lead) {
+        if let Some(ok) = leader_agent_ok(live, err, lead) {
+            result = Ok(ok);
+        }
+    }
+    refuse_paid(live, result, allowed, &chat_api_provider(live, lead))
+}
+
+/// Tells an open chat's composer what the chat runs on now. It keeps its own pick and sends it
+/// with the person's next message, which would put the old model back.
+fn model_event(doc: &Fields) -> Option<Value> {
+    let said = |name: &str| text(doc.get(name)).trim().to_string();
+    let thinking = crate::agent::turn::extras::normalize_thinking_effort(&said("thinking_effort"));
+    let event = json!({"type": "model_adopted", "conv_id": said("id"), "model": said("model"), "coding_agent": or(said("coding_agent"), "ducky"),
+                       "provider": said("provider"), "thinking_effort": thinking});
+    (!said("model").is_empty()).then_some(event)
+}
+
+/// A chat's own settings changed from outside its turn: `set` and the model of `choice` on its
+/// document, stamped so a turn that runs now can't put the old ones back, and with a model
+/// the messages it held while it had none.
+pub(super) async fn put_settings(api: &Arc<Api>, conv_id: &str, set: Fields, choice: Option<&Choice>) -> Result<(), String> {
+    let Some(conv) = chat(api, conv_id).await else { return Err(format!("Conversation not found: {}", repr(&json!(conv_id)))) };
+    let mut doc = conv.as_object().cloned().unwrap_or_default();
+    doc.remove("messages");
+    doc.extend(set);
+    if let Some(choice) = choice {
+        doc.insert("coding_agent".into(), json!(choice.coding_agent));
+        doc.insert("model".into(), json!(choice.model));
+        if !choice.provider.is_empty() || choice.coding_agent != "ducky" {
+            doc.insert("provider".into(), json!(choice.provider));
+        }
+    }
+    doc.insert("settings_edited".into(), json!(crate::store::now()));
+    let mut events = vec![changed(&Value::Object(doc.clone()))];
+    events.extend(model_event(&doc));
+    let repo = api.repos.chats().await.map_err(|e| e.to_string())?;
+    let who = api.repos.who().await.map_err(|e| e.to_string())?;
+    let project_id = repo.conv_project_id(who.id.clone(), conv_id.to_string()).await.map_err(|e| e.to_string())?.unwrap_or_else(|| "_no_project".into());
+    let save = Save { project_id, doc, messages: None, dirty_from: None, expect_rev: None, base_hashes: None, dirty_rows: Vec::new() };
+    repo.conv_save(who, save).await.map_err(|e| e.to_string())?;
+    api.publish(events);
+    let Some(choice) = choice.filter(|c| !c.model.is_empty() && RUNS.held_for_model(conv_id) > 0) else { return Ok(()) };
+    if let Some(run) = crate::panel_chats::methods().get("run_held_messages").map(|m| m.run) {
+        let held = Fields::from_iter([("conv_id".to_string(), json!(conv_id)), ("model".into(), json!(choice.model)), ("coding_agent".into(), json!(choice.coding_agent))]);
+        run(Arc::clone(api), held).await?;
+    }
+    Ok(())
+}
+
+/// A member's roster row takes `set` too; the saved roster, None when `group_id` is no group.
+pub(super) async fn put_row(api: &Api, group_id: &str, member: &str, set: &Fields) -> Result<Option<Vec<Value>>, String> {
+    let roots = chats::lane_roots(api).await?;
+    let (g, saved) = {
+        let _one = ROSTER.lock().await;
+        let Some(mut g) = group(api, group_id).await else { return Ok(None) };
+        let mut rows = members(&g, &roots);
+        for row in rows.iter_mut().filter(|row| text(row.get("member_conv_id")) == member) {
+            row.extend(set.clone());
+        }
+        let saved = save_roster(api, &mut g, rows.into_iter().map(Value::Object).collect(), &[]).await?;
+        (g, saved)
+    };
+    api.publish(vec![changed(&g)]);
+    Ok(Some(saved))
+}
+
+/// What a roster row says of its member's model.
+pub(super) fn row_model(choice: &Choice) -> Fields {
+    Fields::from_iter([("model".to_string(), json!(choice.selection)), ("coding_agent".into(), json!(choice.coding_agent))])
+}
+
 /// `group_set_member_model`: the model a member runs its turns on ("" = its Default
 /// Model); the member's chat and its roster row both take it.
 pub async fn group_set_member_model(api: Arc<Api>, args: Fields) -> Result<Value, String> {
     let gid = text(args.get("group_id"));
     let mid = text(args.get("member_conv_id")).trim().to_string();
     let wanted = text(args.get("model")).trim().to_string();
-    let Some(mut g) = group(&api, &gid).await else { return Ok(refused("Not a group chat".into())) };
+    let Some(g) = group(&api, &gid).await else { return Ok(refused("Not a group chat".into())) };
     let roots = chats::lane_roots(&api).await?;
     if !members(&g, &roots).iter().any(|m| text(m.get("member_conv_id")) == mid) {
         return Ok(refused("Member not in this group".into()));
@@ -315,44 +417,11 @@ pub async fn group_set_member_model(api: Arc<Api>, args: Fields) -> Result<Value
         Ok(choice) => choice,
         Err(refusal) => return Ok(refused(refusal.message)),
     };
-    // `set_conversation_coding_agent` on the member's chat.
-    let Some(mut member) = chat(&api, &mid).await else { return Ok(refused("conversation not found".into())) };
-    member["coding_agent"] = json!(choice.coding_agent);
-    member["model"] = json!(choice.model);
-    if !choice.provider.is_empty() {
-        member["provider"] = json!(choice.provider);
-    } else if choice.coding_agent != "ducky" {
-        member["provider"] = json!("");
+    if chat(&api, &mid).await.is_none() {
+        return Ok(refused("conversation not found".into()));
     }
-    let repo = api.repos.chats().await.map_err(|e| e.to_string())?;
-    let who = api.repos.who().await.map_err(|e| e.to_string())?;
-    let project_id = repo.conv_project_id(who.id.clone(), mid.clone()).await.map_err(|e| e.to_string())?.unwrap_or_else(|| "_no_project".into());
-    let mut doc = member.as_object().cloned().unwrap_or_default();
-    doc.remove("messages");
-    let save = Save { project_id, doc, messages: None, dirty_from: None, expect_rev: None, base_hashes: None, dirty_rows: Vec::new() };
-    repo.conv_save(who, save).await.map_err(|e| e.to_string())?;
-    api.publish(vec![changed(&member)]);
-    if !choice.model.is_empty() && RUNS.held_for_model(&mid) > 0 {
-        if let Some(run) = crate::panel_chats::methods().get("run_held_messages").map(|m| m.run) {
-            let held = Fields::from_iter([("conv_id".to_string(), json!(mid)), ("model".into(), json!(choice.model)), ("coding_agent".into(), json!(choice.coding_agent))]);
-            run(Arc::clone(&api), held).await?;
-        }
-    }
-    let saved = {
-        let _one = ROSTER.lock().await;
-        let rows: Vec<Value> = members(&g, &roots)
-            .into_iter()
-            .map(|mut row| {
-                if text(row.get("member_conv_id")) == mid {
-                    row.insert("model".into(), json!(choice.selection));
-                    row.insert("coding_agent".into(), json!(choice.coding_agent));
-                }
-                Value::Object(row)
-            })
-            .collect();
-        save_roster(&api, &mut g, rows, &[]).await?
-    };
-    api.publish(vec![changed(&g)]);
+    put_settings(&api, &mid, Fields::new(), Some(&choice)).await?;
+    let saved = put_row(&api, &gid, &mid, &row_model(&choice)).await?;
     Ok(json!({"ok": true, "group_members": saved}))
 }
 
@@ -522,19 +591,27 @@ pub(crate) async fn chat_fields(api: &Api, profile: Option<&Value>, model: &str)
         ("coding_agent".into(), json!(choice.coding_agent)),
     ]);
     if let Some(profile) = profile {
-        out.insert("profile_id".into(), json!(field(profile, "id")));
-        out.insert("ducky_name".into(), json!(field(profile, "name")));
-        out.insert("ducky_style".into(), profile["ducky_style"].clone());
-        out.insert("ducky_personality".into(), json!(text(profile.get("ducky_personality"))));
-        out.insert("tts_voice".into(), json!(field(profile, "tts_voice")));
-        out.insert("tts_speed".into(), json!(float(&profile["tts_speed"]).unwrap_or(0.0)));
-        for key in ["disabled_packs", "enabled_subskills"] {
-            if profile[key].is_array() || profile[key].is_object() {
-                out.insert(key.into(), profile[key].clone());
-            }
-        }
+        out.extend(profile_fields(profile));
     }
     Ok(out)
+}
+
+/// What a chat takes from its ducky profile: name, look, persona, voice and skill packs.
+pub(super) fn profile_fields(profile: &Value) -> Fields {
+    let mut out = Fields::from_iter([
+        ("profile_id".to_string(), json!(field(profile, "id"))),
+        ("ducky_name".into(), json!(field(profile, "name"))),
+        ("ducky_style".into(), profile["ducky_style"].clone()),
+        ("ducky_personality".into(), json!(text(profile.get("ducky_personality")))),
+        ("tts_voice".into(), json!(field(profile, "tts_voice"))),
+        ("tts_speed".into(), json!(float(&profile["tts_speed"]).unwrap_or(0.0))),
+    ]);
+    for key in ["disabled_packs", "enabled_subskills"] {
+        if profile[key].is_array() || profile[key].is_object() {
+            out.insert(key.into(), profile[key].clone());
+        }
+    }
+    out
 }
 
 /// `group_seat_profile`: seat a ducky, reusing its idle seat first. `name` names the seat
@@ -673,6 +750,35 @@ mod tests {
         assert!(refuse_paid(&live, paid(), &[], "OpenAI").is_ok());
         assert_eq!(chat_api_provider(&live, Some(&json!({"provider": "OpenAI"}))), "openai");
         assert_eq!(chat_api_provider(&live, Some(&json!({"provider": "openai", "coding_agent": "codex"}))), "");
+    }
+
+    #[test]
+    fn an_agent_picks_another_agents_model_by_a_new_seats_rules() {
+        let live = live();
+        let me = json!({"coding_agent": "claude_code", "model": "opus"});
+        let pick = |model: &str, default: &str, keys: &[String], lead: Option<&Value>| choice_for_agent(&live, model, default, keys, lead);
+        assert_eq!(pick("opus", "", &[], Some(&me)).unwrap().selection, "claude_code:opus", "a bare name runs where the asking chat runs");
+        assert_eq!(pick("Default", "claude_code:opus", &[], None).unwrap().selection, "claude_code:opus");
+        assert_eq!(pick("default", "", &[], Some(&me)).unwrap_err().code, "model_required");
+        assert_eq!(pick("claude_code:no-such-model", "claude_code:opus", &[], None).unwrap_err().code, "model_unavailable", "never the default instead");
+        // A key billed per use: named, as the default, or opened by the person.
+        assert_eq!(pick("openai:gpt", "", &[], Some(&me)).unwrap_err().code, "api_key_blocked");
+        assert_eq!(pick("default", "openai:gpt", &[], None).unwrap_err().code, "api_key_blocked");
+        assert_eq!(pick("openai:gpt", "", &["openai".into()], None).unwrap().provider, "openai");
+        // A wrong name is told what there is: signed-in agents, and only the keys agents may use.
+        assert_eq!(offered(&live, &[]), " There are: claude_code: opus.");
+        assert_eq!(offered(&live, &["openai".into()]), " There are: claude_code: opus; openai: gpt.");
+        assert_eq!(offered(&Live::default(), &[]), " No model is ready for agents now.");
+    }
+
+    #[test]
+    fn an_open_chat_is_told_what_it_runs_on_now() {
+        let doc = |v: Value| v.as_object().cloned().unwrap();
+        assert_eq!(
+            model_event(&doc(json!({"id": "m1", "coding_agent": "claude_code", "model": "opus", "thinking_effort": "high"}))),
+            Some(json!({"type": "model_adopted", "conv_id": "m1", "model": "opus", "coding_agent": "claude_code", "provider": "", "thinking_effort": "high"}))
+        );
+        assert_eq!(model_event(&doc(json!({"id": "m1", "model": ""}))), None, "a chat with no model still asks for one");
     }
 
     #[test]

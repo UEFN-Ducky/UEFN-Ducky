@@ -2624,11 +2624,13 @@ export interface AgentEvent {
   url?: string;
   /** model_needed: messages this chat keeps until a model is picked. */
   held?: number;
-  /** model_adopted: the model a chat with none just took (the Default Model or Ducky AI).
-   *  turn_ai: the AI the running turn is on. */
+  /** model_adopted: the model a chat with none just took (the Default Model or Ducky AI), or
+   *  the one an agent or its group gave it. turn_ai: the AI the running turn is on. */
   model?: string;
   coding_agent?: string;
   provider?: string;
+  /** model_adopted: the chat's thinking level, when that was set with it. */
+  thinking_effort?: string;
   /** provider_not_connected: the gateway's name as Settings → LLMs shows it. */
   label?: string;
 }

@@ -174,10 +174,11 @@ async fn sidebar(api: &Api) -> Result<Sidebar<'_>, String> {
 }
 
 /// `_DUCKY_SETTINGS`: what a settings edit sets; a turn holds a copy loaded before it. The
-/// chat's AI (agent, model, gateway) is one: picked mid-turn, it must outlive that turn's save.
-const DUCKY_SETTINGS: [&str; 13] = [
+/// chat's AI (agent, model, gateway, context limit) is one: picked mid-turn, it must outlive
+/// that turn's save.
+const DUCKY_SETTINGS: [&str; 14] = [
     "ducky_style", "ducky_name", "profile_id", "ducky_personality", "tts_voice", "tts_speed", "thinking_effort", "web_access_allowed", "web_access_denied", "web_fetch_urls",
-    "coding_agent", "model", "provider",
+    "coding_agent", "model", "provider", "context_limit_tokens",
 ];
 /// `_PLACEMENT`: where a chat sits and what it's called (mute rides along).
 const PLACEMENT: [&str; 6] = ["title", "folder_id", "sort_order", "parent_conv_id", "leader_conv_id", "muted"];

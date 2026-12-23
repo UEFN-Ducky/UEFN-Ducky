@@ -332,6 +332,7 @@ _DUCKY_SETTINGS = (
     "coding_agent",
     "model",
     "provider",
+    "context_limit_tokens",
 )
 
 

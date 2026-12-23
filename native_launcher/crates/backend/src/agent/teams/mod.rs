@@ -4,6 +4,7 @@
 
 pub mod broker;
 pub mod deliver;
+pub mod edit_agent;
 pub mod group_turn;
 pub mod groups;
 pub mod hubs;

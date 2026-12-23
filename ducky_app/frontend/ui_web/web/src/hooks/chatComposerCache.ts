@@ -1,5 +1,6 @@
 import type { AgentMode, MessageAttachmentDto } from "../types/panel";
 import { boundedGet, boundedSet } from "../utils/boundedMap";
+import { subscribeAgentEvents } from "./useAgentEventBus";
 
 export interface CachedChatComposerState {
   inputText: string;
@@ -20,7 +21,28 @@ export function getCachedChatComposer(chatId: string): CachedChatComposerState |
   return boundedGet(cache, chatId);
 }
 
+let following = false;
+
+/** An agent gave a chat another model (`model_adopted`): a closed chat must not come back
+ *  with its old pick, which its next message would put on the chat again. */
+function followModelChanges(): void {
+  if (following) return;
+  following = true;
+  subscribeAgentEvents((event) => {
+    if (event.type !== "model_adopted" || !event.conv_id || !event.model) return;
+    const kept = cache.get(event.conv_id);
+    if (!kept) return;
+    cache.set(event.conv_id, {
+      ...kept,
+      codingAgent: event.coding_agent || "ducky",
+      selectedModel: event.model,
+      selectedModelDisplayName: event.model,
+    });
+  });
+}
+
 export function setCachedChatComposer(chatId: string, state: CachedChatComposerState): void {
+  followModelChanges();
   boundedSet(cache, chatId, state, MAX_CACHED);
 }
 

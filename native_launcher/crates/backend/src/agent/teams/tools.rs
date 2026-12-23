@@ -8,7 +8,8 @@
 //! `ducky_team_status`, `ducky_team_lock`, `ducky_agent_list`, `ducky_agent_transcript`,
 //! `ducky_agent_stop`, `ducky_append_chat_message`, `ducky_send_chat_message`, `ducky_spawn_chat`,
 //! `ducky_recycle_member`, `ducky_finish_team`, `ducky_swarm_create` (a goal with its jobs, and
-//! `from_plan`), `ducky_accounts` and `ducky_set_account` ([`seat_accounts`]).
+//! `from_plan`), `ducky_accounts` and `ducky_set_account` ([`seat_accounts`]), and
+//! `ducky_edit_agent` ([`edit_agent`]).
 //!
 //! Not here: `ducky_task_handoff` is a tasks tool (the epic task store's
 //! `build_handoff_prompt`), the tools seat's.
@@ -19,7 +20,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use super::swarm_create::swarm_create;
-use super::{broker, groups, orchestrator, seat_accounts, seats, send, Fields};
+use super::{broker, edit_agent, groups, orchestrator, seat_accounts, seats, send, Fields};
 use crate::agent::plans::store::load_plan;
 use crate::agent::plans::team::{chat, team_plan_for};
 use crate::agent::turn::agents;
@@ -94,6 +95,7 @@ pub fn tools() -> HashMap<&'static str, Run> {
         tool!("ducky_swarm_create", swarm_create_capped),
         tool!("ducky_accounts", list_accounts),
         tool!("ducky_set_account", set_account),
+        tool!("ducky_edit_agent", change_agent),
     ])
 }
 
@@ -126,6 +128,10 @@ async fn list_accounts(args: &Value, who: &Value) -> Out {
 
 async fn set_account(args: &Value, who: &Value) -> Out {
     seat_accounts::set_account(args, who).await
+}
+
+async fn change_agent(args: &Value, who: &Value) -> Out {
+    edit_agent::edit_agent(args, who).await
 }
 
 pub(super) fn trimmed(args: &Value, name: &str) -> String {
@@ -550,7 +556,7 @@ async fn seat_leads(api: &Api, hub: &str, member: &str, force: bool) -> Result<(
 }
 
 /// `context_limit.parse_tokens`: "200k" → 200000, "1.5m" → 1500000, "200,000"; 0 when unreadable.
-fn parse_tokens(value: &str) -> i64 {
+pub(super) fn parse_tokens(value: &str) -> i64 {
     let low = value.trim().to_lowercase();
     let (digits, scale) = if let Some(rest) = low.strip_suffix('k') {
         (rest, 1_000.0)
@@ -726,6 +732,9 @@ fn agent_rows(
             ("message_count", json!(count)),
             ("is_group_member", json!(is_member)),
         ]));
+        if !truthy(&conv["is_group"]) {
+            edit_agent::describe(conv, &mut row);
+        }
         rows.push(Value::Object(row));
     }
     rows

@@ -143,6 +143,21 @@ coding_agent="claude_code" | "codex" | "cursor")`, or automatically when the
 profile's favorite model names one. It keeps one session per chat, so follow-ups
 remember everything.
 
+## Change an agent that already exists
+
+`ducky_edit_agent` changes one chat (`conv_id=…`) or everyone in a group (`group_id=…`), from
+its next message on. Pass only what should change:
+
+- **Its AI:** `model="claude_code:claude-opus-5-6"` (or `"default"`), `thinking="high"`,
+  `context_limit="200k"`, `account="Account 2"`.
+- **Who it is:** `ducky="Tester"` gives one chat another profile. A team seat keeps its name.
+- **Its name and place:** `ducky_rename_chat(conv_id, title, seat_name=…)`,
+  `ducky_move_chat` into a folder, `ducky_group_add_member` into another group.
+- **See it first:** `ducky_agent_list` shows each agent's `model`, `thinking` and `account`.
+
+A refused field changes nothing and names the reason. Change the model of an agent the person
+set up themselves only when they asked for it.
+
 ## Which AI account an agent runs as
 
 The person can be signed in to several accounts of one provider. A new agent follows the

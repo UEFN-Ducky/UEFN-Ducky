@@ -662,6 +662,7 @@ function ChatPaneView({
           setCodingAgent(event.coding_agent || "ducky");
           setSelectedModel(event.model);
           setSelectedModelDisplayName(event.model);
+          if (event.thinking_effort) setThinkingEffort(event.thinking_effort);
           return;
         }
         if (event.type === "context_changed") {

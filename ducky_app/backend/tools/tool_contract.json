@@ -529,7 +529,7 @@
   }
  },
  "ducky_agent_list": {
-  "description": "List live agents (panel chats) you can message: id, name, backend, running state,\nand ``active_work``: what every other running chat is changing right now and where\n(any project: ``project``, ``files``). Check it before starting a change, so you\nnever redo or overwrite another chat's work; ask that chat with ``ducky_agent_send``.\n``account`` is the AI account a chat runs as, where its provider has several\n(``account_is_default``: it follows the default; change it with ``ducky_set_account``).\n\nUse before `ducky_agent_send` / reuse via `ducky_send_chat_message`. `sender` is your\nown chat id (external coding agents must pass it; embedded duckies may omit it).\nPrefer `ducky_group_members` for swarm seats. `my_group_members` lists chats whose\n`parent_conv_id` is a group hub you lead or belong to (legacy key `my_subagents`\nkept as an alias for older prompts).\n",
+  "description": "List live agents (panel chats) you can message: id, name, backend, running state,\nand ``active_work``: what every other running chat is changing right now and where\n(any project: ``project``, ``files``). Check it before starting a change, so you\nnever redo or overwrite another chat's work; ask that chat with ``ducky_agent_send``.\n``model`` and ``thinking`` are what a chat runs on, ``account`` its AI account where its\nprovider has several (``account_is_default``: it follows the default); change them with\n``ducky_edit_agent``.\n\nUse before `ducky_agent_send` / reuse via `ducky_send_chat_message`. `sender` is your\nown chat id (external coding agents must pass it; embedded duckies may omit it).\nPrefer `ducky_group_members` for swarm seats. `my_group_members` lists chats whose\n`parent_conv_id` is a group hub you lead or belong to (legacy key `my_subagents`\nkept as an alias for older prompts).\n",
   "input": {
    "properties": {
     "pretty": {
@@ -1318,6 +1318,55 @@
     "template_id"
    ],
    "title": "ducky_delete_plan_templateArguments",
+   "type": "object"
+  }
+ },
+ "ducky_edit_agent": {
+  "description": "Change what an agent that already exists runs on: one chat, or everyone in a group.\n\n``conv_id`` = one chat, ``group_id`` = every chat in that group and the groups inside it;\nwith neither, your own chat. Pass only what should change:\n``model``: \"claude_code:claude-opus-5-6\", a bare name (runs where you run, if that has it)\nor \"default\" = the person's Default Model. ``thinking``: a level that model has, or \"off\".\n``context_limit``: \"200k\", or \"default\". ``account``: as in ducky_set_account.\n``ducky``: another profile (persona, look, skill packs), one chat at a time; its model stays,\nand a team seat keeps its name.\n\nEverything is checked first: a refused field changes nothing. Used from the next message; a\nrunning turn is not stopped. A key billed per use that the person has not opened to agents is\nrefused. ducky_agent_list shows each agent's model, thinking and account. Rename with\nducky_rename_chat, move with ducky_move_chat, or ducky_group_add_member into another group.\n",
+  "input": {
+   "properties": {
+    "account": {
+     "default": "",
+     "title": "Account",
+     "type": "string"
+    },
+    "context_limit": {
+     "default": "",
+     "title": "Context Limit",
+     "type": "string"
+    },
+    "conv_id": {
+     "default": "",
+     "title": "Conv Id",
+     "type": "string"
+    },
+    "ducky": {
+     "default": "",
+     "title": "Ducky",
+     "type": "string"
+    },
+    "group_id": {
+     "default": "",
+     "title": "Group Id",
+     "type": "string"
+    },
+    "model": {
+     "default": "",
+     "title": "Model",
+     "type": "string"
+    },
+    "pretty": {
+     "default": false,
+     "title": "Pretty",
+     "type": "boolean"
+    },
+    "thinking": {
+     "default": "",
+     "title": "Thinking",
+     "type": "string"
+    }
+   },
+   "title": "ducky_edit_agentArguments",
    "type": "object"
   }
  },

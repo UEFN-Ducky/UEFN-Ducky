@@ -356,23 +356,27 @@ fn team_chats(every: &[Value], hub: &str) -> Vec<Value> {
     out
 }
 
+/// The chats a call names: one (`conv_id`, else the caller's), or everyone in a group.
+pub(super) async fn targets(api: &Arc<Api>, args: &Value, who: &Value) -> Result<Vec<Value>, String> {
+    let (conv_id, group_id) = (trimmed(args, "conv_id"), trimmed(args, "group_id"));
+    if !conv_id.is_empty() && !group_id.is_empty() {
+        return Err("Pass conv_id or group_id, not both.".into());
+    }
+    if !group_id.is_empty() {
+        return Ok(team_chats(&all_chats(api).await, &resolve_group_hub_id(api, &group_id, "").await?));
+    }
+    let id = if conv_id.is_empty() { caller(who) } else { conv_id };
+    let Some(conv) = chat(api, &id).await else { return Err(format!("Conversation not found: {}", repr(&json!(id)))) };
+    Ok(if truthy(&conv["is_group"]) { team_chats(&all_chats(api).await, &id) } else { vec![conv] })
+}
+
 /// `ducky_set_account`: one chat (default: the caller) or everyone in a group on an account.
 pub(super) async fn set_account(args: &Value, who: &Value) -> Out {
     let api = app()?;
     let Some(wanted) = args.get("account").and_then(Value::as_str).map(str::trim) else {
         return Err("account is required: a name, a number, an id, \"auto\", or \"\" to follow the default again.".into());
     };
-    let (conv_id, group_id) = (trimmed(args, "conv_id"), trimmed(args, "group_id"));
-    if !conv_id.is_empty() && !group_id.is_empty() {
-        return Err("Pass conv_id or group_id, not both.".into());
-    }
-    let chats = if group_id.is_empty() {
-        let id = if conv_id.is_empty() { caller(who) } else { conv_id };
-        let Some(conv) = chat(&api, &id).await else { return Err(format!("Conversation not found: {}", repr(&json!(id)))) };
-        if truthy(&conv["is_group"]) { team_chats(&all_chats(&api).await, &id) } else { vec![conv] }
-    } else {
-        team_chats(&all_chats(&api).await, &resolve_group_hub_id(&api, &group_id, "").await?)
-    };
+    let chats = targets(&api, args, who).await?;
     let moving: HashSet<String> = chats.iter().map(|conv| field(conv, "id")).collect();
     let mut known: HashMap<String, (Vec<Row>, HashMap<String, usize>)> = HashMap::new();
     let (mut changed, mut left, mut touched) = (Vec::new(), Vec::new(), HashSet::new());
