@@ -78,6 +78,68 @@ impl BridgeError {
             BridgeError::Offline(m) | BridgeError::Failed(m) | BridgeError::Timeout(m) => m,
         }
     }
+
+    /// What got in the way, as the `tool.call` count's `no` word, when the text alone can't
+    /// say it: a script's own error reads as anything, so "the script was wrong" and "UEFN
+    /// stopped answering" (opposite fixes) looked the same. None: the text says it already.
+    pub fn word(&self) -> Option<&'static str> {
+        match self {
+            BridgeError::Offline(_) => Some(OFFLINE),
+            BridgeError::Timeout(m) if m.starts_with(CUT_OFF) => Some(OFFLINE),
+            BridgeError::Timeout(_) => None,
+            BridgeError::Failed(m) if m.starts_with(EDITOR_BUSY) => Some(BUSY),
+            BridgeError::Failed(m) => {
+                let (command, said) = failed_answer(m)?;
+                // Only the listener's own first line: a script's traceback may quote anything.
+                let first = said.lines().next().unwrap_or_default().to_lowercase();
+                if HELD_BY.iter().any(|held| first.contains(held)) {
+                    Some(BUSY)
+                } else if SCRIPT_COMMANDS.contains(&command) {
+                    Some(SCRIPT_ERROR)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// The tool's error answer for this failure. With a [`Self::word`] it is the JSON the usage
+    /// count reads its `fail` word from (`gates::fail_of`), still an error result; without one,
+    /// the plain `Error executing tool` text as before.
+    pub fn tool_error(&self, tool: &str) -> Value {
+        match self.word() {
+            Some(word) => {
+                let said = json!({"ok": false, "fail": word, "error": self.message()});
+                json!({"content": [{"type": "text", "text": said.to_string()}], "isError": true})
+            }
+            None => crate::tools::core::error(tool, self.message()),
+        }
+    }
+}
+
+/// `tool.call` `no` words (`usage_events.json`): the agent's script raised, UEFN went away,
+/// a popup or a play session held the editor.
+pub const SCRIPT_ERROR: &str = "script_error";
+pub const OFFLINE: &str = "offline";
+pub const BUSY: &str = "busy";
+
+/// Commands whose failure answer is the agent's own Python raising.
+const SCRIPT_COMMANDS: &[&str] = &["execute_python"];
+/// A failure answer naming one of these was UEFN held up, not the command being wrong.
+const HELD_BY: &[&str] = &["play session", "play in editor", "playing in editor", "pie is running", "during pie", "while pie", "modal", "popup", "dialog"];
+const EDITOR_BUSY: &str = "Editor busy";
+const CUT_OFF: &str = "UEFN got '";
+const FAILED_AT: &str = "UEFN command '";
+const FAILED_SAID: &str = "' failed: ";
+
+/// The listener answered `command` with a failure: the words it said.
+fn command_failed(command: &str, error: &str, traceback: &str) -> BridgeError {
+    BridgeError::Failed(format!("{FAILED_AT}{command}{FAILED_SAID}{error}\n{traceback}").trim().to_string())
+}
+
+/// `(command, what the listener said)` of a [`command_failed`] message.
+fn failed_answer(message: &str) -> Option<(&str, &str)> {
+    message.strip_prefix(FAILED_AT)?.split_once(FAILED_SAID)
 }
 
 /// A float as Python's `str()` prints it in an f-string: `30.0`, `2.5`.
@@ -177,7 +239,7 @@ impl Listener {
         let current = health["current_command"].as_str().filter(|c| !c.trim().is_empty()).or_else(|| health["last_command"].as_str()).unwrap_or_default().trim().to_string();
         let running = if current.is_empty() { String::new() } else { format!(" running `{current}`") };
         // ponytail: Python adds the UEFN Save-prompt / popup hint here; the window look is R4.3b's.
-        format!("Editor busy{running} — do not re-issue `{command}`, wait for the current command to finish. {BUSY_HINT}")
+        format!("{EDITOR_BUSY}{running} — do not re-issue `{command}`, wait for the current command to finish. {BUSY_HINT}")
     }
 
     /// `_post_json_locked`: the listener's whole answer body, waiting out its 503 busy answers.
@@ -248,7 +310,7 @@ impl Listener {
                 // Reset or cut after the request went out: the command may still run in UEFN.
                 Err(_) => {
                     return Err(BridgeError::Timeout(format!(
-                        "UEFN got '{command}' but did not answer in time: it may still be running there. Do not send it \
+                        "{CUT_OFF}{command}' but did not answer in time: it may still be running there. Do not send it \
                          again; wait until the editor is idle (ducky_get_status busy=false), then check its result."
                     )))
                 }
@@ -323,7 +385,7 @@ impl Listener {
             let error = body["error"].as_str().map(str::to_string).unwrap_or_else(|| if body["error"].is_null() { "Unknown error".into() } else { body["error"].to_string() });
             let tb = body["traceback"].as_str().unwrap_or_default().to_string();
             journal(body, false, error.clone());
-            return Err(BridgeError::Failed(format!("UEFN command '{command}' failed: {error}\n{tb}").trim().to_string()));
+            return Err(command_failed(command, &error, &tb));
         }
         let result = body.get("result").cloned().unwrap_or(json!({}));
         journal(body, true, String::new());
@@ -403,6 +465,8 @@ fn answered(port: u16, status: u16, raw: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::pyjson::pystr;
+    use serde_json::Map;
 
     #[test]
     fn an_unexpected_answer_says_what_answered() {
@@ -418,5 +482,56 @@ mod tests {
         assert_eq!(canonical(&json!({"b": 1, "a": {"d": 2, "c": 3}})), canonical(&json!({"a": {"c": 3, "d": 2}, "b": 1})));
         assert!(is_read_command("ping") && !is_read_command("execute_python"));
         assert_eq!(offline_error(4200).kind(), "ConnectionError");
+    }
+
+    /// The row the usage count sends for this failed `execute_python`.
+    fn counted(error: &BridgeError) -> Map<String, Value> {
+        let props = crate::mcp::gates::tool_call_props("execute_python", "", &error.tool_error("execute_python"), 0.1, false);
+        crate::api::usage::validate("tool.call", &props).expect("a listed event")
+    }
+
+    #[test]
+    fn a_script_that_raised_counts_as_a_script_error() {
+        let raised = command_failed("execute_python", "NameError: name 'actor' is not defined", "Traceback (most recent call last):\n  File \"<string>\", line 1");
+        assert_eq!(raised.word(), Some(SCRIPT_ERROR));
+        let row = counted(&raised);
+        assert_eq!((row["fail"].as_str(), row["no"].as_str()), (Some("error"), Some(SCRIPT_ERROR)));
+        // The agent still reads what its script said.
+        assert!(pystr(&raised.tool_error("execute_python")["content"][0]["text"]).contains("NameError: name 'actor' is not defined"));
+        // A traceback quoting a popup is still the script's own error.
+        let quoted = command_failed("execute_python", "ValueError: bad", "  File \"<string>\", line 3, in show_popup_dialog");
+        assert_eq!(quoted.word(), Some(SCRIPT_ERROR));
+    }
+
+    #[test]
+    fn a_closed_connection_counts_as_offline() {
+        assert_eq!(counted(&offline_error(4200))["no"].as_str(), Some(OFFLINE));
+        let wrong_program = BridgeError::Offline(answered(4200, 403, b"{}"));
+        assert_eq!(wrong_program.word(), Some(OFFLINE));
+        // Cut after the request went out: still a timeout for callers, UEFN went away for the count.
+        let cut = BridgeError::Timeout(format!("{CUT_OFF}execute_python' but did not answer in time: it may still be running there."));
+        assert_eq!((cut.kind(), cut.word()), ("TimeoutError", Some(OFFLINE)));
+        assert_eq!(counted(&cut)["no"].as_str(), Some(OFFLINE));
+    }
+
+    #[test]
+    fn a_popup_or_a_play_session_counts_as_busy() {
+        let pie = command_failed("execute_python", "Cannot run while a play session is running", "");
+        // `busy` is a `fail` word of its own, so the row needs no `no`.
+        assert_eq!(counted(&pie)["fail"].as_str(), Some(BUSY));
+        let popup = command_failed("execute_python", "UEFN is showing a modal window", "");
+        assert_eq!(popup.word(), Some(BUSY));
+        let held = BridgeError::Failed(format!("{EDITOR_BUSY} running `import_asset` — do not re-issue `execute_python`, wait. {BUSY_HINT}"));
+        assert_eq!(counted(&held)["fail"].as_str(), Some(BUSY));
+    }
+
+    #[test]
+    fn a_failure_with_no_word_keeps_its_old_answer() {
+        let slow = BridgeError::Timeout("Command 'execute_python' timed out after 120.0s.".into());
+        assert_eq!(slow.word(), None);
+        assert_eq!(slow.tool_error("execute_python"), crate::tools::core::error("execute_python", slow.message()));
+        assert_eq!(command_failed("spawn_actor", "Unknown class", "").word(), None, "only a script's own error is a script error");
+        assert_eq!(BridgeError::Failed(SKIP_SAVE_ERROR.into()).word(), None);
+        assert_eq!(failed_answer(command_failed("execute_python", "x", "").message()), Some(("execute_python", "x")));
     }
 }
