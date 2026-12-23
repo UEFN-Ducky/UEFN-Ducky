@@ -64,11 +64,6 @@ sandbox/containers.rs::preview | later: the before and after to show when a save
 sandbox/containers.rs::run | old: `sandbox_run` with an image calls `run_named` with its own container name, so `sandbox_stop` can stop it
 sandbox/containers.rs::status | old: start, stop, restart and create answer the status themselves (`saved_reply`)
 sandbox/dispatch.rs::family | test: only dispatch.rs's tests ask a route's family
-sandbox/events.rs::Disk | lost: the Diagnose answer (`Store::diagnose`, `sandbox_events`) never names a full disk, a busy port, an image it can't pull or a stopped VM, and never gives their fixes: nothing records those reasons (tools.rs `noted`, operations.rs, watchdog.rs record no `reason`)
-sandbox/events.rs::EngineUnavailable | lost: same as `Disk`: Diagnose never says the VM was stopped
-sandbox/events.rs::Exit | lost: a service that exits or runs out of memory leaves no event, so the timeline shows no exit and Diagnose can't say "out of memory" (it needs an exit with `oom_confirmed`); nothing appends a `Kind::Exit`
-sandbox/events.rs::ImageAccess | lost: same as `Disk`: Diagnose never says the image could not be pulled
-sandbox/events.rs::PortInUse | lost: same as `Disk`: Diagnose never says the port is taken
 sandbox/fetch.rs::MAX_BYTES | old: mod.rs `fetch_into` clamps `max_mb` to 800 itself
 sandbox/http.rs::open_ports | lost: with `launchers::with_open_ports`, its only caller
 sandbox/http.rs::reach_url | lost: `sandbox_mcp` with a url posts straight to that port (mcp.rs `call`), not through the relay: a walled server's MCP url fails with a bare connect error instead of reaching it or saying how to allow it

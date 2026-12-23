@@ -334,6 +334,7 @@ async fn memory_tick(host: &Arc<dyn Host>, dog: &mut Watchdog, rows: &[Watched],
                 let said = sentence(why);
                 tracing::warn!(row = %name, "watchdog: {said}");
                 remember(name, &said);
+                super::events::store().append(&row.target.sandbox, &row.target.sandbox, memory_stop(row, &said));
                 STOPS.fetch_add(1, Ordering::Relaxed);
                 host.stop(row, &said);
             }
@@ -519,8 +520,22 @@ pub fn record_priority_lowered(row: &Watched) {
     );
 }
 
+/// The timeline's one row for a row Ducky stopped on memory. Out of memory is confirmed here,
+/// not guessed from an exit code: Ducky measured it over its cap or budget twice and ended it.
+fn memory_stop(row: &Watched, said: &str) -> super::events::Draft {
+    super::events::Draft {
+        kind: super::events::Kind::Exit,
+        service: shown(row).to_string(),
+        action: "stopped_memory".into(),
+        oom_confirmed: true,
+        detail: json!({"message": said}),
+        ..Default::default()
+    }
+}
+
 /// Synchronously record a socket stop in `manifest.json` and the sandbox event timeline
 /// (`sandbox_events`), so callers reading immediately after a stop see it without racing.
+/// On the timeline it is the row's end, so Diagnose finds it.
 pub fn record_socket_stop(row: &Watched, held: usize) {
     let (conv, name) = (row.target.sandbox.clone(), shown(row).to_string());
     let pid = match &row.target.measure {
@@ -530,17 +545,17 @@ pub fn record_socket_stop(row: &Watched, held: usize) {
     if let Ok(dir) = super::paths::sandbox_dir(&conv, false) {
         super::paths::record(&dir, "stopped_sockets", json!({"pid": pid, "name": name, "sockets": held, "by": "watchdog"}));
     }
-    super::events::store().append(
-        &conv,
-        &conv,
-        super::events::Draft {
-            kind: super::events::Kind::Limit,
-            service: name.clone(),
-            action: "stopped_sockets".into(),
-            detail: json!({"pid": pid, "sockets": held, "message": socket_notice(&name, held)}),
-            ..Default::default()
-        },
-    );
+    super::events::store().append(&conv, &conv, socket_stop(&name, pid, held));
+}
+
+fn socket_stop(name: &str, pid: i64, held: usize) -> super::events::Draft {
+    super::events::Draft {
+        kind: super::events::Kind::Exit,
+        service: name.to_string(),
+        action: "stopped_sockets".into(),
+        detail: json!({"pid": pid, "sockets": held, "message": socket_notice(name, held)}),
+        ..Default::default()
+    }
 }
 
 /// What main's guard does after a socket stop, for any row: the notice in its chat and
@@ -836,6 +851,33 @@ mod tests {
         assert_eq!(stops.len(), 1, "{stops:?}");
         assert!(stops[0].starts_with("dev: It was stopped by its memory cap (100 MB).") && stops[0].ends_with("Held by Ducky."));
         assert!(reason("dev").is_some_and(|said| said.ends_with("Held by Ducky.")) && reason("dev").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_row_stopped_on_memory_leaves_one_out_of_memory_end_and_its_fix() {
+        use crate::sandbox::events::{store, Reader};
+        // Over its cap on every look: stopped on the second, still over on the next two.
+        let host = fake("wd-oom-dev", Kind::App, 4, Vec::new());
+        tokio::time::timeout(Duration::from_secs(5), run(host.clone(), FAST, SLOW)).await.expect("ends once the rows are gone");
+        assert_eq!(host.stops.lock().unwrap().len(), 1);
+        let ends: Vec<_> = store().agent_events().into_iter().filter(|e| e.owner_chat == "s1" && e.name == "wd-oom-dev").collect();
+        assert_eq!(ends.len(), 1, "one row per end");
+        assert_eq!(ends[0].kind, "stopped_memory");
+        assert!(ends[0].message.starts_with("It was stopped by its memory cap (100 MB)."), "{}", ends[0].message);
+        let d = store().diagnose(Reader::Ui, "s1", "s1", "wd-oom-dev").unwrap();
+        assert_eq!(d["reason"], "out_of_memory");
+        assert_eq!(d["next_actions"][0], "Do not retry it as is.");
+    }
+
+    #[test]
+    fn a_socket_stop_is_the_rows_end_on_the_timeline() {
+        use crate::sandbox::events::{Kind as Event, Reader, Store};
+        let store = Store::default();
+        let row = socket_stop("loop", 10, 2000);
+        assert_eq!(row.kind, Event::Exit);
+        assert!(row.said().contains("held 2000 network sockets"), "{}", row.said());
+        store.append("s1", "s1", row);
+        assert_eq!(store.diagnose(Reader::Ui, "s1", "s1", "loop").unwrap()["state"], "failed");
     }
 
     fn owned(pid: i64, n: usize) -> Vec<TcpRow> {

@@ -248,8 +248,11 @@ impl Store {
     /// Why `service` is not running, what changed before, the next safe actions and links.
     pub fn diagnose(&self, reader: Reader, owner: &str, project: &str, service: &str) -> Result<Value, String> {
         let all = self.events(reader, owner, project)?;
+        // A job's end counts too (`ok` set): a start or pull that failed is often the only
+        // trace a service left; its `started` line and a cancel someone asked for carry none.
         let status = all.iter().rev().find(|e| {
-            e.draft.service == service && matches!(e.draft.kind, Kind::Health | Kind::Exit | Kind::Lifecycle)
+            e.draft.service == service
+                && (matches!(e.draft.kind, Kind::Health | Kind::Exit | Kind::Lifecycle) || (e.draft.kind == Kind::Operation && e.draft.ok.is_some()))
         });
         let Some(failure) = status.filter(|e| failed(e)) else {
             return Ok(json!({"service": service, "state": if status.is_some() { "ok" } else { "unknown" }}));
@@ -321,6 +324,45 @@ fn reason_of(e: &Event) -> Reason {
         (Kind::Health, None) => Reason::FailedHealth,
         _ => Reason::Unknown,
     }
+}
+
+/// The reason a failure's own words name (Podman's, the engine's, a tool's), so Diagnose can
+/// give its fix; `None` when they name none. Never out of memory: only the engine confirms that.
+pub fn reason_in(text: &str) -> Option<Reason> {
+    let text = text.to_lowercase();
+    let says = |words: &[&str]| words.iter().any(|w| text.contains(w));
+    // A pull or build that ran out of space names the image too: the disk is the cause.
+    if says(&["no space left on device", "enospc", "disk full", "disk is full", "not enough space on the disk", "there is not enough space", "disk quota exceeded"]) {
+        return Some(Reason::Disk);
+    }
+    if says(&["address already in use", "port is already allocated", "port already in use", "eaddrinuse", "only one usage of each socket address"]) {
+        return Some(Reason::PortInUse);
+    }
+    if says(&[
+        "cannot connect to podman",
+        "cannot connect to the docker daemon",
+        "is the docker daemon running",
+        "machine is not running",
+        "vm is not running",
+        "engine is not running",
+        "engine is not ready",
+    ]) {
+        return Some(Reason::EngineUnavailable);
+    }
+    if says(&[
+        "image not known",
+        "manifest unknown",
+        "pull access denied",
+        "repository does not exist",
+        "requested access to the resource is denied",
+        "failed to resolve reference",
+        "unable to pull",
+        "error pulling image",
+        "no such image",
+    ]) {
+        return Some(Reason::ImageAccess);
+    }
+    None
 }
 
 fn next_actions(reason: Reason) -> Vec<&'static str> {
@@ -486,6 +528,51 @@ mod tests {
         store.append("a", "p", Draft { ok: Some(true), ..ev("web", Kind::Health) });
         assert_eq!(store.diagnose(Reader::Ui, "a", "p", "web").unwrap()["state"], "ok");
         assert_eq!(store.diagnose(Reader::Ui, "a", "p", "nope").unwrap()["state"], "unknown");
+    }
+
+    #[test]
+    fn a_failures_own_words_name_its_reason() {
+        let cases = [
+            ("Error: write /var/lib/containers/x: no space left on device", Some(Reason::Disk)),
+            ("Error: copying image: ENOSPC while pulling docker.io/library/node", Some(Reason::Disk)),
+            ("rootlessport listen tcp 0.0.0.0:8080: bind: address already in use", Some(Reason::PortInUse)),
+            ("Bind for 0.0.0.0:5432 failed: port is already allocated", Some(Reason::PortInUse)),
+            ("Error: sha256:f0425016: image not known", Some(Reason::ImageAccess)),
+            ("Error: initializing source docker://acme/private:1: reading manifest 1: manifest unknown", Some(Reason::ImageAccess)),
+            ("pull access denied for acme/app, repository does not exist", Some(Reason::ImageAccess)),
+            ("Cannot connect to Podman. Please verify your connection", Some(Reason::EngineUnavailable)),
+            ("Error: podman machine is not running", Some(Reason::EngineUnavailable)),
+            ("exit code 1: TypeError: x is undefined", None),
+            ("Killed (out of memory)", None),
+        ];
+        for (text, want) in cases {
+            assert_eq!(reason_in(text), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_failed_jobs_end_gives_its_reason_and_its_fix() {
+        let store = Store::default();
+        let end = |ok: Option<bool>, text: &str| Draft { ok, reason: reason_in(text), detail: json!(text), ..ev("api", Kind::Operation) };
+        store.append("a", "p", end(None, "up started"));
+        assert_eq!(store.diagnose(Reader::Ui, "a", "p", "api").unwrap()["state"], "unknown", "a job still running says nothing yet");
+        let fixes = [
+            ("up failed: no space left on device", "disk", "Free sandbox space"),
+            ("up failed: bind: address already in use", "port_in_use", "Free the port"),
+            ("up failed: manifest unknown", "image_access", "Check the image name"),
+            ("up failed: cannot connect to Podman", "engine_unavailable", "Start the sandbox engine"),
+        ];
+        for (text, reason, fix) in fixes {
+            store.append("a", "p", end(Some(false), text));
+            let d = store.diagnose(Reader::Ui, "a", "p", "api").unwrap();
+            assert_eq!((d["state"].as_str(), d["reason"].as_str()), (Some("failed"), Some(reason)), "{text}");
+            assert!(d["next_actions"][0].as_str().unwrap().starts_with(fix), "{d}");
+        }
+        // A cancel someone asked for ends with no `ok`: the failure before it still shows.
+        store.append("a", "p", end(None, "up cancelled"));
+        assert_eq!(store.diagnose(Reader::Ui, "a", "p", "api").unwrap()["reason"], "engine_unavailable");
+        store.append("a", "p", end(Some(true), "up done"));
+        assert_eq!(store.diagnose(Reader::Ui, "a", "p", "api").unwrap()["state"], "ok");
     }
 
     #[test]

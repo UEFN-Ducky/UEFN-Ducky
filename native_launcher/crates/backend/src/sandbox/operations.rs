@@ -522,7 +522,7 @@ impl Operations {
             self.write(rec);
             let (key, owner, gen) = (rec.key.clone(), rec.owner.clone(), rec.generation);
             drop(g);
-            note(&key, &owner, &slot.1, gen, "started");
+            note(&key, &owner, &slot.1, gen, "started", End::default());
 
             let out = std::panic::catch_unwind(AssertUnwindSafe(|| match &action {
                 Action::Run(job) => self.engine.run(&key, &owner, job).map(Some),
@@ -580,7 +580,7 @@ impl Operations {
             JobState::Cancelled => "cancelled".to_string(),
             other => format!("{other:?}").to_lowercase(),
         };
-        note(&job.key, &job.owner, &job.resource, generation, &ended);
+        note(&job.key, &job.owner, &job.resource, generation, &ended, End::of(&job));
         self.release_temps(&job, &release);
         // A service job (the Compose page's apply or a service button) changed containers: the
         // rows and the agents' reads show it now. Outside the lock; a no-op before the inventory exists.
@@ -769,12 +769,47 @@ fn verb_of(key: &str) -> &str {
     }
 }
 
+/// How a job ended, for its row: Diagnose reads `ok`, the reason its words name and the exit
+/// code. A start, a cancel someone asked for and an uncertain end carry no `ok`, so none of
+/// them is called a failure.
+#[derive(Default)]
+struct End {
+    ok: Option<bool>,
+    reason: Option<super::events::Reason>,
+    exit_code: Option<i64>,
+}
+
+impl End {
+    fn of(job: &Job) -> Self {
+        match &job.state {
+            JobState::Succeeded => End { ok: Some(true), ..End::default() },
+            JobState::Failed(why) => End {
+                ok: Some(false),
+                reason: super::events::reason_in(why),
+                exit_code: job.outcome.as_ref().map(|o| i64::from(o.exit_code)),
+            },
+            _ => End::default(),
+        }
+    }
+}
+
 /// A job's start or end on its service's timeline (`sandbox_timeline`): the engine's own
 /// events are about containers, and a build or pull cancelled before one exists left none.
-fn note(key: &OperationKey, owner: &OwnerKey, resource: &str, generation: Generation, what: &str) {
+fn note(key: &OperationKey, owner: &OwnerKey, resource: &str, generation: Generation, what: &str, end: End) {
     use super::events::{store, Draft, Kind};
     let verb = verb_of(&key.0);
-    let draft = Draft { service: resource.into(), kind: Kind::Operation, generation: generation.0, action: verb.into(), op_id: Some(key.0.clone()), detail: json!(format!("{verb} {what}")), ..Draft::default() };
+    let draft = Draft {
+        service: resource.into(),
+        kind: Kind::Operation,
+        generation: generation.0,
+        action: verb.into(),
+        op_id: Some(key.0.clone()),
+        ok: end.ok,
+        reason: end.reason,
+        exit_code: end.exit_code,
+        detail: json!(format!("{verb} {what}")),
+        ..Draft::default()
+    };
     store().append(&owner.chat, &owner.sandbox, draft);
 }
 
@@ -798,6 +833,8 @@ mod tests {
         fill: Option<Arc<MemJournal>>,
         /// A step that runs and answers this exit code (Podman's 125), changing nothing.
         fails_with: Option<i32>,
+        /// What that failing step says (default: Podman's "image not known").
+        says: Option<&'static str>,
     }
 
     #[derive(Default)]
@@ -843,7 +880,8 @@ mod tests {
                 j.set_full(true);
             }
             if let Some(code) = s.fails_with {
-                return Ok(JobResult { exit_code: code, stdout: Vec::new(), stderr: b"Error: sha256:f0425016: image not known\n".to_vec() });
+                let said = s.says.unwrap_or("Error: sha256:f0425016: image not known\n");
+                return Ok(JobResult { exit_code: code, stdout: Vec::new(), stderr: said.as_bytes().to_vec() });
             }
             let name = job.args[0].clone();
             match s.resources.iter_mut().find(|r| &r.owner == owner && r.name == name) {
@@ -1282,5 +1320,52 @@ mod tests {
         let page = store().page(Reader::Ui, &o.chat, &o.sandbox, 0, 100).unwrap();
         let said: Vec<String> = page.events.iter().filter(|e| e.draft.service == "timeline-web").filter_map(|e| e.draft.detail.as_str().map(String::from)).collect();
         assert_eq!(said, ["up started", "up done"]);
+    }
+
+    #[test]
+    fn a_failed_job_tells_diagnose_its_reason_and_its_fix() {
+        use crate::sandbox::events::{store, Reader};
+        let o = owner();
+        let cases = [
+            ("why-image", "Error: sha256:f0425016: image not known\n", "image_access", "Check the image name"),
+            ("why-disk", "Error: writing blob: no space left on device\n", "disk", "Free sandbox space"),
+            ("why-port", "Error: rootlessport listen tcp 0.0.0.0:8080: bind: address already in use\n", "port_in_use", "Free the port"),
+        ];
+        for (service, said, reason, fix) in cases {
+            let engine = TestEngine::with(|s| {
+                s.fails_with = Some(125);
+                s.says = Some(said);
+            });
+            let ops = open(&engine, &Arc::new(MemJournal::default()), 2);
+            ops.start(run_req(&format!("up/t/shop/{service}@0"), service)).unwrap();
+            let d = store().diagnose(Reader::Ui, &o.chat, &o.sandbox, service).unwrap();
+            assert_eq!((d["state"].as_str(), d["reason"].as_str()), (Some("failed"), Some(reason)), "{d}");
+            assert_eq!(d["exit_code"], 125);
+            assert!(d["next_actions"][0].as_str().unwrap().starts_with(fix), "{d}");
+            // The same service started again: no failure is left to name.
+            engine.s().fails_with = None;
+            ops.start(run_req(&format!("up/t/shop/{service}@1"), service)).unwrap();
+            assert_eq!(store().diagnose(Reader::Ui, &o.chat, &o.sandbox, service).unwrap()["state"], "ok");
+        }
+    }
+
+    #[test]
+    fn a_job_someone_cancelled_is_not_called_a_failure() {
+        use crate::sandbox::events::{store, Reader};
+        let engine = TestEngine::with(|s| s.block = true);
+        let ops = open(&engine, &Arc::new(MemJournal::default()), 2);
+        let run = {
+            let ops = ops.clone();
+            std::thread::spawn(move || ops.start(run_req("up/t/shop/why-cancel@0", "why-cancel")).unwrap())
+        };
+        engine.wait_entered(1);
+        ops.cancel(id_of(&ops, "up/t/shop/why-cancel@0"), &owner()).unwrap();
+        assert_eq!(run.join().unwrap().state, JobState::Cancelled);
+        let o = owner();
+        let page = store().page(Reader::Ui, &o.chat, &o.sandbox, 0, 100).unwrap();
+        let rows: Vec<_> = page.events.iter().filter(|e| e.draft.service == "why-cancel").collect();
+        assert_eq!(rows.len(), 2, "one start and one end");
+        assert!(rows.iter().all(|e| e.draft.ok.is_none() && e.draft.reason.is_none()));
+        assert_ne!(store().diagnose(Reader::Ui, &o.chat, &o.sandbox, "why-cancel").unwrap()["state"], "failed");
     }
 }

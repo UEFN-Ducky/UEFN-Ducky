@@ -579,14 +579,14 @@ async fn part_action(args: &Value, who: &Value, row: Option<&inventory::Row>, ac
 
 /// What a tool did to `name`, on the chat's own timeline (`sandbox_events`): the engine's
 /// events are about single containers, so a build, a stack or a cap change left no line.
+/// A failure names its reason when its words do (a full disk, a port in use, an image it
+/// can't pull, a stopped engine), so Diagnose gives that fix and not "read its logs".
 fn noted(chat: &str, name: &str, kind: super::events::Kind, action: &str, out: &Value) {
     let ok = out["ok"] == true;
-    let message = if ok {
-        format!("{action} done")
-    } else {
-        format!("{action} failed: {}", out["error"].as_str().unwrap_or("no reason given").chars().take(300).collect::<String>())
-    };
-    let draft = super::events::Draft { service: name.into(), kind, action: action.into(), ok: Some(ok), detail: json!({"message": message}), ..Default::default() };
+    let error = out["error"].as_str().unwrap_or("no reason given");
+    let message = if ok { format!("{action} done") } else { format!("{action} failed: {}", error.chars().take(300).collect::<String>()) };
+    let reason = if ok { None } else { super::events::reason_in(error) };
+    let draft = super::events::Draft { service: name.into(), kind, action: action.into(), ok: Some(ok), reason, detail: json!({"message": message}), ..Default::default() };
     super::events::store().append(chat, chat, draft);
 }
 
@@ -1757,6 +1757,28 @@ mod tests {
     use serde_json::json;
 
     const A_CHAT: &str = "b2e65e88-tools-test-chat";
+
+    #[test]
+    fn a_tools_failure_tells_diagnose_its_reason_and_its_fix() {
+        use super::super::events::{store, Kind, Reader};
+        let chat = "noted-why-chat";
+        let diagnose = |service: &str| store().diagnose(Reader::Ui, chat, chat, service).unwrap();
+        let cases = [
+            ("why-up", Kind::Lifecycle, "up", "Error: rootlessport listen tcp 0.0.0.0:8080: bind: address already in use", "port_in_use", "Free the port"),
+            ("why-build", Kind::Build, "build", "Error: committing container: write: no space left on device", "disk", "Free sandbox space"),
+            ("why-pull", Kind::Lifecycle, "up", "Error: initializing source docker://acme/private:1: manifest unknown", "image_access", "Check the image name"),
+            ("why-vm", Kind::Lifecycle, "start", "Cannot connect to Podman. Please verify your connection", "engine_unavailable", "Start the sandbox engine"),
+        ];
+        for (service, kind, action, error, reason, fix) in cases {
+            super::noted(chat, service, kind, action, &json!({"ok": false, "error": error}));
+            let d = diagnose(service);
+            assert_eq!((d["state"].as_str(), d["reason"].as_str()), (Some("failed"), Some(reason)), "{d}");
+            assert!(d["next_actions"][0].as_str().unwrap().starts_with(fix), "{d}");
+        }
+        // A stop someone asked for is no failure.
+        super::noted(chat, "why-stop", Kind::Lifecycle, "stop", &json!({"ok": true}));
+        assert_eq!(diagnose("why-stop")["state"], "ok");
+    }
 
     #[test]
     fn job_cancel_takes_the_id_forms_job_status_takes() {
