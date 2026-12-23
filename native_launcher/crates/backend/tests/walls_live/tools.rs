@@ -1046,6 +1046,16 @@ impl Sbx {
         // it runs, programs and terminals start with no walls at all. Inside the runtime, so
         // its background part (saved budgets, the dashboard's reads) starts too.
         rt.block_on(async { backend::sandbox::start_up(&backend_api) });
+        // That background part applies the saved settings (the 10-minute idle time among them)
+        // and then connects the agent tools' runner, on a worker thread. A knob set before it
+        // lands is put back: vm-fallback-x64, Dec 23 2026, review_a_stack_keeps_the_vm_up's
+        // 20 s idle time became 10 minutes and the VM stayed up after `down`. The knobs below
+        // wait for that runner.
+        let started = Instant::now();
+        while backend::sandbox::tools::agent_actions::operations().is_none() {
+            assert!(started.elapsed() < Duration::from_secs(120), "start-up never connected the agent tools' runner");
+            std::thread::sleep(Duration::from_millis(50));
+        }
         let conv: String = format!("walls-live-{name}").chars().take(80).collect();
         // The agent tools reach the backend through the installed app; this chat allows
         // sandbox work, as "Allow sandbox" would, so no card waits for a person.
@@ -1926,6 +1936,10 @@ mod plain {
         // The child holds the backend's hooks: a source check, since connecting is per process.
         let me = include_str!("tools.rs");
         assert!(me.contains("backend::sandbox::start_up(&backend_api)"), "Sbx::open must connect the walls");
+        // The idle knob goes on after start-up's saved settings, never before them.
+        let open = &me[me.find("fn open(name: &str, phase: &str) -> Sbx {").unwrap()..];
+        let (up, ready, knob) = (open.find("sandbox::start_up(&backend_api)").unwrap(), open.find("agent_actions::operations().is_none()").unwrap(), open.find("idle::apply_setting(").unwrap());
+        assert!(up < ready && ready < knob, "the idle knob waits for start-up's settings");
     }
 
     #[test]
