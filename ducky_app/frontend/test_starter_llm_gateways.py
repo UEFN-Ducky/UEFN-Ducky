@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import urllib.error
 from pathlib import Path
 
 import pytest
@@ -190,3 +192,74 @@ def test_setup_turns_on_a_plugin_that_ships_off(isolated_appdata, monkeypatch) -
     out = ensure_starter_llm_gateways()
     assert "piper" in out["installed"]
     assert turned_on == ["piper"]
+
+
+def _account_error(message: str, code: str, cause: BaseException | None = None) -> Exception:
+    from frontend.duckyos_account import DuckyOSAccountError
+
+    err = DuckyOSAccountError(message, code=code)
+    err.__cause__ = cause
+    return err
+
+
+_SECRET = "C:/Users/someone/AppData secret-detail"
+
+
+@pytest.mark.parametrize(
+    ("failure", "word", "kind"),
+    [
+        (lambda: _account_error(f"Network error: {_SECRET}", "network"), "offline", "offline"),
+        (lambda: _account_error("uefnducky.org is busy (HTTP 429). Try again in a minute.", "store_error"),
+         "store_busy", "busy"),
+        (lambda: _account_error("Ducky Store plugin is not active on this tenant yet.", "store_unavailable"),
+         "store_busy", "busy"),
+        (lambda: _account_error("Downloaded zip failed hash check", "store_hash_mismatch"), "damaged", "other"),
+        (lambda: OSError(errno.ENOSPC, f"No space left on device: {_SECRET}"), "disk_full", "other"),
+        (lambda: _account_error("uefnducky.org refused the request (HTTP 403).", "store_error"), "http_403", "auth"),
+        (lambda: _account_error("Store download failed", "store_download",
+                                urllib.error.HTTPError("https://x", 502, "Bad Gateway", None, None)),
+         "http_502", "server_error"),
+        (lambda: {"ok": False, "error": f"plugin.json is invalid: {_SECRET}"}, "damaged", "other"),
+        (lambda: {"ok": False, "error": "[WinError 112] There is not enough space on the disk"}, "disk_full", "other"),
+        (lambda: RuntimeError(_SECRET), "other", "other"),
+    ],
+)
+def test_setup_plugin_failure_sends_its_reason(isolated_appdata, monkeypatch, failure, word, kind) -> None:
+    """Each failed setup plugin still counts as ok=False and also sends one error.code word."""
+    from frontend import usage_stats
+
+    sent: list[tuple[str, dict]] = []
+    monkeypatch.setattr(usage_stats, "track", lambda name, **props: sent.append((name, props)))
+
+    def _fake_download(slug: str, **_kwargs):
+        made = failure()
+        if isinstance(made, dict):
+            return made
+        raise made
+
+    monkeypatch.setattr("frontend.duckyos_account.store_download_and_install", _fake_download)
+    slug = POPULAR_PLUGIN_SLUGS[0]
+    out = ensure_starter_llm_gateways(force=True, slugs=[slug])
+    assert [e["slug"] for e in out["errors"]] == [slug]
+    assert sent[0] == ("setup.plugin", {"plugin_id": slug, "ok": False})
+    name, props = sent[1]
+    assert name == "error.code" and len(sent) == 2
+    assert props["code"] == f"setup_plugin.{word}"
+    assert props["where"] == "store" and props["kind"] == kind
+    assert all("secret" not in str(v) and "space" not in str(v) for v in props.values())
+
+
+def test_setup_plugin_success_sends_no_error_code(isolated_appdata, monkeypatch) -> None:
+    from frontend import usage_stats
+
+    sent: list[tuple[str, dict]] = []
+    monkeypatch.setattr(usage_stats, "track", lambda name, **props: sent.append((name, props)))
+
+    def _fake_download(slug: str, **_kwargs):
+        _write_plugin(isolated_appdata, slug)
+        return {"ok": True, "kind": "plugin", "id": slug}
+
+    monkeypatch.setattr("frontend.duckyos_account.store_download_and_install", _fake_download)
+    slug = POPULAR_PLUGIN_SLUGS[0]
+    ensure_starter_llm_gateways(force=True, slugs=[slug])
+    assert sent == [("setup.plugin", {"plugin_id": slug, "ok": True})]

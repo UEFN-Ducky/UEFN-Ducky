@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import re
+import socket
 import threading
+import urllib.error
+import zipfile
 from collections.abc import Callable
 from typing import Any
 
@@ -316,12 +321,85 @@ def _emit(on_progress: Callable[[dict[str, Any]], None] | None, payload: dict[st
         pass
 
 
-def _count_plugin(slug: str, ok: bool) -> None:
-    """Anonymous count of one setup plugin install and whether it worked (never the error text)."""
+# Store codes for a zip that arrived broken or not as announced.
+_DAMAGED_CODES = frozenset(
+    {"store_bad_zip", "store_hash_mismatch", "store_hash_missing", "store_empty", "store_too_big", "store_bad_url"}
+)
+_HTTP_RE = re.compile(r"\bHTTP (\d{3})\b")
+_DISK_FULL_RE = re.compile(r"no space left|not enough space|disk (is )?full|winerror 112\b|errno 28\b", re.I)
+# Windows: ERROR_HANDLE_DISK_FULL (39), ERROR_DISK_FULL (112).
+_DISK_FULL_WINERRORS = (39, 112)
+# The failure's one word -> the ERROR_KINDS word the Store files it under.
+_REASON_KINDS = {"offline": "offline", "store_busy": "busy"}
+
+
+def _exc_chain(exc: BaseException | None) -> list[BaseException]:
+    chain: list[BaseException] = []
+    while exc is not None and len(chain) < 8 and exc not in chain:
+        chain.append(exc)
+        exc = exc.__cause__ or exc.__context__
+    return chain
+
+
+def _failure_reason(code: str, message: str, exc: BaseException | None = None, default: str = "other") -> str:
+    """Why one setup plugin failed, as one word: offline, store_busy, damaged, disk_full,
+    http_<status> or ``default``. Read on this PC; the message itself never leaves."""
+    chain = _exc_chain(exc)
+    for e in chain:
+        if isinstance(e, OSError) and (
+            e.errno == errno.ENOSPC or getattr(e, "winerror", None) in _DISK_FULL_WINERRORS
+        ):
+            return "disk_full"
+    if _DISK_FULL_RE.search(message or ""):
+        return "disk_full"
+    status = 0
+    for e in chain:
+        if isinstance(e, urllib.error.HTTPError):
+            status = int(e.code or 0)
+            break
+    if not status:
+        hit = _HTTP_RE.search(message or "")
+        status = int(hit.group(1)) if hit else 0
+    if status in (429, 503) or code == "store_unavailable":
+        return "store_busy"
+    if code == "network" or any(
+        isinstance(e, (ConnectionError, TimeoutError, socket.gaierror, socket.timeout))
+        or (isinstance(e, urllib.error.URLError) and not isinstance(e, urllib.error.HTTPError))
+        for e in chain
+    ):
+        return "offline"
+    if 100 <= status <= 599:
+        return f"http_{status}"
+    if code in _DAMAGED_CODES or any(isinstance(e, zipfile.BadZipFile) for e in chain):
+        return "damaged"
+    return default
+
+
+def _reason_kind(reason: str) -> str:
+    if reason in _REASON_KINDS:
+        return _REASON_KINDS[reason]
+    if reason.startswith("http_"):
+        status = int(reason[5:])
+        if status >= 500:
+            return "server_error"
+        if status in (401, 403):
+            return "auth"
+        return "not_found" if status == 404 else "bad_request"
+    return "other"
+
+
+def _count_plugin(slug: str, ok: bool, reason: str = "") -> None:
+    """Anonymous count of one setup plugin install and whether it worked; a failure also sends
+    one ``error.code`` naming why (``setup_plugin.<reason>``), never the error text."""
     try:
         from frontend import usage_stats
 
         usage_stats.track("setup.plugin", plugin_id=slug, ok=ok)
+        if not ok:
+            reason = reason or "other"
+            version = getattr(usage_stats, "_app_version", lambda: "")()
+            usage_stats.track("error.code", code=f"setup_plugin.{reason}", where="store",
+                              kind=_reason_kind(reason), version=version)
     except Exception:
         pass
 
@@ -390,8 +468,10 @@ def _install_missing(
                 )
             else:
                 err = str(result.get("error") or "install failed")
-                errors.append({"slug": slug, "error": err, "code": str(result.get("code") or "error")})
-                _count_plugin(slug, False)
+                code = str(result.get("code") or "error")
+                errors.append({"slug": slug, "error": err, "code": code})
+                # The zip came down but would not install: a broken plugin unless the text says why.
+                _count_plugin(slug, False, _failure_reason(code, err, default="damaged"))
                 _emit(
                     on_progress,
                     {
@@ -406,7 +486,7 @@ def _install_missing(
                 )
         except DuckyOSAccountError as exc:
             errors.append({"slug": slug, "error": exc.message, "code": exc.code or "error"})
-            _count_plugin(slug, False)
+            _count_plugin(slug, False, _failure_reason(exc.code or "error", exc.message, exc))
             _emit(
                 on_progress,
                 {
@@ -421,7 +501,7 @@ def _install_missing(
             )
         except Exception as exc:
             errors.append({"slug": slug, "error": str(exc), "code": "error"})
-            _count_plugin(slug, False)
+            _count_plugin(slug, False, _failure_reason("error", str(exc), exc))
             _emit(
                 on_progress,
                 {
