@@ -2,9 +2,9 @@
 //! (`tools/core/workspace_code.py`): lines of text files, under the AI ignore rules.
 //!
 //! `workspace_read_file` notes what an agent run read for the writer's concurrent-edit
-//! check (`get_writer().note_read`).
-//! ponytail: Python also shows the read in the editor (`agent_sync`); that moves with the
-//! editor sync observer.
+//! check (`get_writer().note_read`). A read shows nothing in the editor (Python's only
+//! filled the diff cache): an agent's write is shown there with its own before-text
+//! (`observers::EditorSync`).
 
 use std::path::{Path, PathBuf};
 

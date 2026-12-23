@@ -409,11 +409,18 @@ impl Host for Editor {
         }
     }
 
-    /// ponytail: Python first copies the listener to AppData again
-    /// (`sync_listener_to_appdata(force=True)`); here only the reload runs, until
-    /// bridge/deploy has a forced listener copy to call first.
+    /// `sync_listener_to_appdata`, then the reload: a listener that answers "Unknown Verse
+    /// field" runs an older copy than this build ships.
+    /// ponytail: `ship_listener` copies when the bytes differ and its stamp is older; Python's
+    /// `force=True` copies even over a newer stamp.
     async fn resync(&self) -> String {
-        self.reload().await
+        let ship = async {
+            match crate::bridge::island_host::app() {
+                Some(api) => crate::bridge::deploy::ship_listener(api).await.map(Some),
+                None => Ok(None),
+            }
+        };
+        copy_then_reload(ship, self.reload()).await
     }
 
     async fn sleep(&self, seconds: f64) {
@@ -431,6 +438,21 @@ impl Host for Editor {
         let message: String = crate::api::privacy::scrub(message).chars().take(500).collect();
         let entry = json!({"ts": ts, "kind": "tool_failure", "tool": tool, "message": message});
         let _ = crate::store::events::insert(store, "verse_stat".into(), ts, "tool_failure".into(), tool.into(), entry).await;
+    }
+}
+
+/// The listener copied (`ship`: whether anything changed, None outside the app), then
+/// `reload`'s answer, with a failed copy named in front of it.
+async fn copy_then_reload<S, R>(ship: S, reload: R) -> String
+where
+    S: std::future::Future<Output = Result<Option<bool>, String>>,
+    R: std::future::Future<Output = String>,
+{
+    let copied = ship.await;
+    let said = reload.await;
+    match copied {
+        Err(why) => format!("{why}. {said}"),
+        Ok(_) => said,
     }
 }
 
@@ -551,5 +573,27 @@ mod tests {
         assert_eq!(out["calls"], 2);
         let out = run(json!({"results": [{"raise": "boom"}], "tool": "wire_x"}));
         assert_eq!(out["raised"], "boom");
+    }
+
+    #[test]
+    fn a_resync_copies_the_listener_before_it_reloads_and_names_a_failed_copy() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let order = std::sync::Mutex::new(Vec::new());
+        let step = |name: &'static str| order.lock().unwrap().push(name);
+        let reloaded = rt.block_on(super::copy_then_reload(
+            async {
+                step("copy");
+                Ok(Some(true))
+            },
+            async {
+                step("reload");
+                "reloaded".to_string()
+            },
+        ));
+        assert_eq!((reloaded, order.lock().unwrap().clone()), ("reloaded".to_string(), vec!["copy", "reload"]));
+        let failed = rt.block_on(super::copy_then_reload(async { Err("listener sync failed: denied".to_string()) }, async { "reloaded".to_string() }));
+        assert_eq!(failed, "listener sync failed: denied. reloaded");
+        // Outside the app there is nothing to copy: the reload alone, as before.
+        assert_eq!(rt.block_on(super::copy_then_reload(async { Ok(None) }, async { "reloaded".to_string() })), "reloaded");
     }
 }

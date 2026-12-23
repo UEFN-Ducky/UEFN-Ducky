@@ -15,9 +15,9 @@
 //! What it found is kept in `workspace_state` ([`KEY`], [`LOCKS_KEY`]) for every process.
 //!
 //! Which island is open, whether the person is away and the alert itself come from the
-//! [`Host`]. ponytail: the app's host (the listener's health answer kept while UEFN
-//! runs, the idle time, the notification) is still Python's, so nothing starts
-//! [`Watch::run`] yet.
+//! [`Host`]: the app's is `bridge::island_host::AppHost`, installed with its alert at the
+//! app's start, and the first UEFN call that works starts [`Watch::run`]
+//! (`island_host::on_uefn_call_ok`).
 
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};

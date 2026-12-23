@@ -1,8 +1,10 @@
 //! Epic's revision control programs, `urc.exe` and `lore.exe`: where UEFN installs them
 //! (`urc/detect_urc.py`), one run of either, and the source control pane's calls through
 //! `urc.exe` (`urc/cli_service.py`).
-//! ponytail: a program's output is read as UTF-8; Python reads `urc.exe`'s in the PC's
-//! own code page, which garbles a name with an accent.
+//! A program's output is read as UTF-8, and output that is not UTF-8 as Windows-1252
+//! ([`decoded`]), so a name with an accent reads right either way.
+//! ponytail: a PC whose code page is not Western (Central European, Cyrillic…) gets the
+//! Windows-1252 letters for those bytes.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -95,9 +97,30 @@ pub(super) enum Stopped {
     Os(String),
 }
 
+/// The letters Windows-1252 puts at 0x80..=0x9F; the rest of its bytes are Latin-1's.
+const CP1252_HIGH: [u32; 32] = [
+    0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x8D, 0x017D, 0x8F, 0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013,
+    0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x9D, 0x017E, 0x0178,
+];
+
+/// Output as text: UTF-8 when it is, else the Western code page `urc.exe` writes on most
+/// PCs (read as UTF-8, an accent there became a replacement mark).
+fn decoded(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        Err(_) => bytes
+            .iter()
+            .map(|&b| {
+                let point = if (0x80..=0x9F).contains(&b) { CP1252_HIGH[usize::from(b - 0x80)] } else { u32::from(b) };
+                char::from_u32(point).unwrap_or(char::REPLACEMENT_CHARACTER)
+            })
+            .collect(),
+    }
+}
+
 /// A program's output as Python's text mode reads it: every line ends with `\n`.
 fn lines(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).replace("\r\n", "\n").replace('\r', "\n")
+    decoded(bytes).replace("\r\n", "\n").replace('\r', "\n")
 }
 
 /// Run a program in `cwd` with `env` added, without a window, and wait for it, `limit`
@@ -216,6 +239,14 @@ mod tests {
 
     #[test]
     fn output_is_read_with_unix_line_ends() {
-        assert_eq!(lines(b"a\r\nb\rc\n\xff"), "a\nb\nc\n\u{fffd}");
+        assert_eq!(lines(b"a\r\nb\rc\n"), "a\nb\nc\n");
+    }
+
+    #[test]
+    fn a_name_with_an_accent_reads_right_in_utf_8_and_in_the_western_code_page() {
+        assert_eq!(lines("Jos\u{e9}\r\n".as_bytes()), "Jos\u{e9}\n");
+        // The same name as urc.exe prints it on a Western Windows PC.
+        assert_eq!(lines(b"Jos\xe9\r\n"), "Jos\u{e9}\n");
+        assert_eq!(decoded(b"\x80 \x9a\xff"), "\u{20ac} \u{161}\u{ff}");
     }
 }

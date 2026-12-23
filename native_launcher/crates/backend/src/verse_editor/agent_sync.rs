@@ -5,9 +5,10 @@
 //! The diff starts from [`CACHE`], the recently used files' text: seeded by reads, saves,
 //! writes made outside Ducky and each write shown here. A file that fell out of it
 //! falls back to its newest history version.
-//! ponytail: the agent runner (R5.2), the tools (R4.4), `record_external_file_change`
-//! and the editor's reads and saves call these; until they move nothing here pushes or
-//! seeds on its own.
+//! Every agent write to a `.verse` file reaches [`emit_editor_events`] through the
+//! writer's `tools::core::observers::EditorSync`, with the text it had before, so its diff
+//! walks in the editor; the person's own save seeds [`CACHE`] (`files::writer`). An agent's
+//! read shows nothing, in Python too.
 
 use std::collections::HashMap;
 use std::hash::Hash;
