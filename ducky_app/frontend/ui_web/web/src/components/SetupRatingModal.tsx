@@ -154,6 +154,10 @@ export function SetupRatingModal({
                 value={suggestion}
                 onChange={(e) => setSuggestion(e.target.value)}
               />
+              <p className="setup-rating-optional">
+                A pick or a note is sent with your app version, Windows version, memory use and how the last start
+                went. Never your chats, files or folders.
+              </p>
             </div>
           )}
         </div>
