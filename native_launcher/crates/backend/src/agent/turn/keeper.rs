@@ -678,7 +678,8 @@ impl Keeper {
 }
 
 /// A world read from a probe body: `chats` (owner → member chat), `waiting`, `work_blocked`,
-/// `refuse` (wakes that fail), `replies` (member → [text, count]). Every side effect is logged.
+/// `refuse` (wakes that fail), `replies` (member → [text, count]), `memory` (the project's
+/// notes, as `list_entries` gives them). Every side effect is logged.
 struct Scripted<'a> {
     world: &'a Value,
     log: Vec<Value>,
@@ -711,7 +712,9 @@ impl Team for Scripted<'_> {
     fn alert(&mut self, who: &str, status: &str, target: &str, detail: &str) {
         self.log.push(serde_json::json!(["alert", who, status, target, detail]));
     }
-    fn memory_names(&mut self, _: &Value, _: &str) -> Vec<String> { Vec::new() }
+    fn memory_names(&mut self, _: &Value, text: &str) -> Vec<String> {
+        crate::skills::memory::team_memory_names(self.world["memory"].as_array().map(Vec::as_slice).unwrap_or_default(), text)
+    }
     fn has_job(&mut self, member: &str) -> bool { self.listed("jobs", member) }
 }
 
@@ -739,6 +742,7 @@ mod tests {
         log: Vec<String>,
         reply: (String, i64),
         job: bool,
+        memory: Vec<Value>,
     }
 
     impl Team for World {
@@ -755,7 +759,7 @@ mod tests {
         fn name(&mut self, member: &str) -> String { member.into() }
         fn notice(&mut self, member: &str, lead: &str, _: &str) { self.log.push(format!("notice {member} {lead}")); }
         fn alert(&mut self, who: &str, _: &str, _: &str, _: &str) { self.log.push(format!("alert {who}")); }
-        fn memory_names(&mut self, _: &Value, _: &str) -> Vec<String> { Vec::new() }
+        fn memory_names(&mut self, _: &Value, text: &str) -> Vec<String> { crate::skills::memory::team_memory_names(&self.memory, text) }
         fn has_job(&mut self, _: &str) -> bool { self.job }
     }
 
@@ -844,6 +848,18 @@ mod tests {
         fixed["nodes"][0]["children"][0]["nudged_at"] = json!(150.0);
         assert_eq!(keeper.dispatch_members(&[fixed], &busy, 150.0, &mut world).0, ["builder"]);
         assert!(world.log.last().unwrap().contains(REWRITTEN_TEXT.lines().next().unwrap()), "{:?}", world.log);
+    }
+
+    #[test]
+    fn a_members_task_names_the_projects_notes_that_fit_it() {
+        let plan = json!({"chat_id": "coord", "title": "Ship it"});
+        let work = Work { section: None, points: vec![json!({"id": "a", "content": "Check the plugin signing before release"})] };
+        let signing = json!({"name": "signing", "description": "Plugin signing keys and the release signature", "private": false, "author": "", "subs": []});
+        let mut world = World { memory: vec![signing], ..World::default() };
+        let text = task_text(&plan, &work, &mut world);
+        assert!(text.contains("Before you build, project_memory_get each of these: signing.\n"), "{text}");
+        // A project without notes adds no line.
+        assert!(!task_text(&plan, &work, &mut World::default()).contains("Before you build"));
     }
 
     fn task_text_has_keep_going() -> bool {

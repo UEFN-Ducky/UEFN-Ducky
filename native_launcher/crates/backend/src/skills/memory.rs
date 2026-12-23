@@ -372,6 +372,26 @@ pub fn suggest_entries(entries: &[Value], text: &str, limit: usize) -> Vec<Strin
     scored.into_iter().take(limit).map(|(_, _, name)| name).collect()
 }
 
+/// How many best-fitting notes a member's task names (`suggest_entries`' default).
+pub const TEAM_SUGGESTED: usize = 3;
+const TEAM_WORKFLOW: &str = "team-workflow/";
+
+/// The notes a team member's task names (`team_keeper._read_first`): the ones that fit
+/// its work, then every shared `team-workflow/` note, each once, so a member starts from
+/// what the team already learned. Private notes stay out.
+pub fn team_memory_names(entries: &[Value], text: &str) -> Vec<String> {
+    let mut out = suggest_entries(entries, text, TEAM_SUGGESTED);
+    for e in entries.iter().filter(|e| e.get("private") != Some(&Value::Bool(true))) {
+        for item in std::iter::once(e).chain(e["subs"].as_array().into_iter().flatten()) {
+            let name = s(&item["name"]);
+            if item.get("private") != Some(&Value::Bool(true)) && name.starts_with(TEAM_WORKFLOW) && !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
 /// `estimate_tokens`: about four characters a token.
 pub fn estimate_tokens(text: &str) -> usize {
     chars(text).div_ceil(4)
@@ -394,6 +414,21 @@ mod tests {
         assert_eq!(index_markdown(&entries, 60, 90, "", ""), "- bug — Bugs\n- …3 more entries left out — project_memory_list has them all");
         assert_eq!(suggest_entries(&entries, "spawn pads please", 3), vec!["spawns"]);
         assert_eq!(words("Spawns the class glass"), ["spawn", "class", "glass"].map(String::from).into_iter().collect());
+    }
+
+    #[test]
+    fn a_members_task_names_the_notes_that_fit_it_then_the_team_workflow_ones() {
+        let entries = vec![
+            json!({"name": "shop", "description": "Shop prices", "private": false, "author": "", "subs": []}),
+            json!({"name": "team-workflow", "description": "How the team works", "private": false, "author": "", "subs": [
+                {"name": "team-workflow/git-and-worktrees", "description": "No branches, own worktree"},
+                {"name": "team-workflow/mine", "description": "secret", "private": true, "author": "Ann"}]}),
+            json!({"name": "signing", "description": "Plugin signing keys and the release signature", "private": false, "author": "", "subs": []}),
+        ];
+        let task = "Check the plugin signing before release";
+        assert_eq!(team_memory_names(&entries, task), ["signing", "team-workflow/git-and-worktrees"]);
+        // A project without notes names none.
+        assert!(team_memory_names(&[], task).is_empty());
     }
 
     #[test]

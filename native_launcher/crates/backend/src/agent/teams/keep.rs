@@ -17,7 +17,8 @@
 //! - `name`: ported (`ducky_name`, else title, else the id).
 //! - `notice`: ported (`broker.notice`).
 //! - `alert`: ported (`notify::alert`, level "ask", kind "chat").
-//! - `memory_names`: Hand-off: memory — `suggest_entries`; none until then.
+//! - `memory_names`: ported (`suggest_entries`, then the `team-workflow/` notes) on each
+//!   plan's project memory, read before the dispatch ([`memory_of`]).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -127,6 +128,8 @@ pub struct World {
     pub stopped: BTreeSet<String>,
     /// Chats with a live background run (terminal command or sandbox program).
     pub jobs: BTreeSet<String>,
+    /// Each kept plan's project memory, by its lead's chat id.
+    pub memory: HashMap<String, Vec<Value>>,
     pub log: Vec<Value>,
 }
 
@@ -185,8 +188,8 @@ impl Team for World {
     fn alert(&mut self, who: &str, status: &str, target: &str, detail: &str) {
         self.log.push(json!(["alert", who, status, target, detail]));
     }
-    fn memory_names(&mut self, _: &Value, _: &str) -> Vec<String> {
-        Vec::new()
+    fn memory_names(&mut self, plan: &Value, text: &str) -> Vec<String> {
+        self.memory.get(&s(&plan["chat_id"])).map(|entries| crate::skills::memory::team_memory_names(entries, text)).unwrap_or_default()
     }
     fn has_job(&mut self, member: &str) -> bool {
         self.jobs.contains(member)
@@ -199,6 +202,7 @@ async fn world(api: &Api, chats: Vec<Value>, plans: &[Value]) -> World {
     let running = RUNS.running().into_iter().chain(crate::panel_chats::seat_queue::waiting_seats()).collect();
     let mut world = World { chats: chats.into_iter().map(|c| (s(&c["id"]), c)).collect(), running, ..World::default() };
     world.stopped = world.chats.keys().filter(|c| RUNS.stopped_by_person(c)).cloned().collect();
+    world.memory = memory_of(api, plans).await;
     let (Ok(who), Ok(rows)) = (api.repos.who().await, api.repos.chats().await) else { return world };
     // the leads' too: a lead that ended on BLOCKED: is not woken again (`lead_wake`)
     let leads = plans.iter().map(|p| s(&p["chat_id"]));
@@ -208,6 +212,22 @@ async fn world(api: &Api, chats: Vec<Value>, plans: &[Value]) -> World {
         }
     }
     world
+}
+
+/// Each plan's project memory, by its lead (`memory_root(plan=…)`): the plan's own project,
+/// else the open one. A read that fails names no notes, as Python's `except` does.
+async fn memory_of(api: &Api, plans: &[Value]) -> HashMap<String, Vec<Value>> {
+    let Ok(store) = api.repos.store().await else { return HashMap::new() };
+    let open = crate::api::settings::load(api).await.map(|st| pystr(st.get("uefn_project_root")).trim().to_string()).unwrap_or_default();
+    let mut out = HashMap::new();
+    for plan in plans {
+        let own = s(&plan["project_root"]).trim().to_string();
+        let root = if own.is_empty() { open.clone() } else { own };
+        if let Ok(entries) = crate::skills::memory::list_entries(store, &root).await {
+            out.insert(s(&plan["chat_id"]), entries);
+        }
+    }
+    out
 }
 
 /// Carry out what a dispatch logged.
@@ -455,5 +475,15 @@ mod tests {
         world.running.insert("m".into());
         assert!(!world.wake("m", "go", "", false) && world.wake("x", "go", "", true));
         assert_eq!(world.log, [json!(["wake", "x", "go", true])]);
+    }
+
+    #[test]
+    fn a_members_task_names_its_projects_notes_and_none_without_notes() {
+        let notes = vec![json!({"name": "signing", "description": "Plugin signing keys and the release signature", "private": false, "author": "", "subs": []})];
+        let mut world = World { memory: HashMap::from([("lead".to_string(), notes)]), ..World::default() };
+        let task = "Check the plugin signing before release";
+        assert_eq!(world.memory_names(&json!({"chat_id": "lead"}), task), ["signing"]);
+        // Another plan's project has no notes: no names.
+        assert!(world.memory_names(&json!({"chat_id": "other"}), task).is_empty());
     }
 }

@@ -25,7 +25,6 @@ search/mod.rs::probe | test
 search/mod.rs::routes | test
 search/mod.rs::strings | test: used only by probe
 signing/mod.rs | host: the plugin host checks every Store install with backend/uefn_plugins/signing.py (store.py:1143 verify_download, store.py:1310 write_installed_record, spaces.py:196 installed_record_ok) and a compiled plugin's licence at load; probe and routes are the parity tests'
-skills/memory.rs::suggest_entries | lost: a team member's task no longer names the project-memory notes that fit its work, nor the team's team-workflow/ notes; every Team::memory_names in agent/turn/keeper.rs and agent/teams/keep.rs returns nothing; old app: frontend/ui_web/team_keeper.py:796 (read-first list); a coding agent's per-message memory line is the host's (backend/agent/coding_agents/mcp_inject.py memory_hint)
 skills/mod.rs::probe | test
 skills/mod.rs::routes | test
 skills/selection.rs::default_subskills_for_pack | test: no caller in the old app either (backend/skills/selection.py:107); only parity tests
