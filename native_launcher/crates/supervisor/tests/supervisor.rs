@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use supervisor::policy::{hello_deadline, CrashLoop, Decision, RestartPolicy, LOOP_BACKOFF_S};
 use supervisor::protocol::{encode_bye, encode_call, parse_line, BackendMsg};
-use supervisor::{exit, Config, Step, Supervisor, HELLO_CAP, HELLO_SILENCE};
+use supervisor::{exit, hello_wait_deadline, Config, Step, Supervisor, HELLO_CAP, HELLO_FIRST_LINE, HELLO_SILENCE};
 
 const MODE_ENV: &str = "FAKE_BACKEND_MODE";
 const SPAWNS_ENV: &str = "FAKE_BACKEND_SPAWNS";
@@ -115,6 +115,27 @@ fn hello_deadline_follows_stages_up_to_the_cap() {
     assert_eq!(hello_deadline(t0, s(175), HELLO_SILENCE, HELLO_CAP), s(180));
 }
 
+#[test]
+fn a_slow_pc_gets_60_s_for_the_first_line_then_20_s_between_lines() {
+    // Dec 10 2026, a Windows 10 PC: 'no hello, last stage none after 20 s'.
+    let cfg = Config::ducky("x/UEFN-Ducky.exe", &[], "x");
+    assert_eq!((cfg.hello_first_line, cfg.hello_silence, cfg.hello_cap), (HELLO_FIRST_LINE, HELLO_SILENCE, HELLO_CAP));
+    assert_eq!(HELLO_FIRST_LINE, Duration::from_secs(60));
+    let t0 = Instant::now();
+    let s = |n: u64| t0 + Duration::from_secs(n);
+    // Silent for 25 s, then hello: still inside the wait.
+    assert!(hello_wait_deadline(&cfg, t0, None) > s(25));
+    // Silent for 61 s: stopped at 60 s.
+    assert_eq!(hello_wait_deadline(&cfg, t0, None), s(60));
+    assert!(hello_wait_deadline(&cfg, t0, None) < s(61));
+    // After a first line at 30 s: 20 s between lines again.
+    assert_eq!(hello_wait_deadline(&cfg, t0, Some(s(30))), s(50));
+    // And never past 180 s in all.
+    assert_eq!(hello_wait_deadline(&cfg, t0, Some(s(175))), s(180));
+    let short = Config { hello_cap: Duration::from_secs(30), ..cfg };
+    assert_eq!(hello_wait_deadline(&short, t0, None), s(30));
+}
+
 // ---- real processes: this test binary re-runs itself as a fake backend ----
 
 fn scratch(name: &str) -> PathBuf {
@@ -138,6 +159,8 @@ fn fake_slow(mode: &str, dir: &Path, hello_silence: Duration, hello_cap: Duratio
             (EOF_ENV.into(), dir.join("stdin_eof.txt").display().to_string()),
             (DELAY_ENV.into(), delay_s.to_string()),
         ],
+        // The older cases are scaled to one silence; the first-line cases set their own.
+        hello_first_line: hello_silence,
         hello_silence,
         hello_cap,
         app_data: dir.to_path_buf(),
@@ -179,6 +202,13 @@ fn fake_backend_entry() {
             std::process::exit(1);
         }
         "silent" => std::thread::sleep(Duration::from_secs(30)),
+        // A cold start on a slow PC: no line at all until the delay, then hello.
+        "late_hello" => {
+            let delay: f64 = std::env::var(DELAY_ENV).ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+            std::thread::sleep(Duration::from_secs_f64(delay));
+            say(hello(1));
+            std::thread::sleep(Duration::from_secs(30));
+        }
         // A slow PC: a stage line every 0.3 s until the delay, then hello.
         "stages" => {
             let delay: f64 = std::env::var(DELAY_ENV).ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
@@ -393,6 +423,29 @@ fn stderr_boot_lines_keep_the_hello_wait_open_too() {
     let mut sup = Supervisor::start(fake_slow("stderr_stages", &dir, Duration::from_secs(1), Duration::from_secs(30), 3.0)).unwrap();
     assert!(sup.hello().unwrap().protocol_ok());
     sup.shutdown("test done");
+}
+
+#[test]
+fn a_silent_first_start_longer_than_the_silence_is_kept() {
+    // Scaled from "silent for 25 s, then hello": 1 s between lines, 3 s for the first, hello at 1.8 s.
+    let dir = scratch("late_hello_ok");
+    let cfg = Config { hello_first_line: Duration::from_secs(3), ..fake_slow("late_hello", &dir, Duration::from_secs(1), Duration::from_secs(30), 1.8) };
+    let mut sup = Supervisor::start(cfg).unwrap();
+    assert!(sup.hello().unwrap().protocol_ok());
+    sup.shutdown("test done");
+}
+
+#[test]
+fn a_first_start_silent_past_the_first_line_wait_gives_23() {
+    // Scaled from "silent for 61 s": 1.5 s for the first line, hello only at 6 s.
+    let dir = scratch("late_hello_stopped");
+    let started = Instant::now();
+    let cfg = Config { hello_first_line: Duration::from_millis(1500), ..fake_slow("late_hello", &dir, Duration::from_secs(1), Duration::from_secs(30), 6.0) };
+    let err = Supervisor::start(cfg).err().unwrap();
+    assert_eq!(err.code, exit::NO_HELLO);
+    assert!(err.reason.starts_with("no hello, last stage none after "), "{}", err.reason);
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    assert_eq!(spawns(&dir), 1, "no hello is not restarted");
 }
 
 #[test]

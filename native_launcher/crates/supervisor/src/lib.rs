@@ -1,6 +1,6 @@
 //! Runs `UEFN-Ducky.exe --backend [argv]` and keeps it alive.
 //!
-//! Start: spawn, wait for hello (20 s of silence or 180 s in all, else exit 23; a protocol mismatch is 21; spawn failure
+//! Start: spawn, wait for hello (60 s for the first line, then 20 s of silence, or 180 s in all, else exit 23; a protocol mismatch is 21; spawn failure
 //! is 24). Any backend line, stdout or stderr, breaks the silence; the last stderr line
 //! (user paths as `~`, 300 chars) goes into every failure reason, so a report says why it died. A backend that dies (non-zero exit, no `quit` event) is restarted up to 2 times in
 //! 60 s; the third crash records a failure in `launcher/crash_loop.json` and gives 22.
@@ -30,7 +30,10 @@ pub mod exit {
     pub const START_ERROR: i32 = 24;
 }
 
-/// Hello wait: gives up after this long with no backend line (any line resets it)...
+/// Hello wait: gives up after this long with no line yet. A cold start on a slow PC is quiet
+/// longer than between lines (Windows 10, Dec 10 2026: 'no hello, last stage none after 20 s').
+pub const HELLO_FIRST_LINE: Duration = Duration::from_secs(60);
+/// ...then after this long with no backend line (any line resets it)...
 pub const HELLO_SILENCE: Duration = Duration::from_secs(20);
 /// ...or this long after the spawn, whatever the backend says.
 pub const HELLO_CAP: Duration = Duration::from_secs(180);
@@ -46,6 +49,8 @@ pub struct Config {
     /// Full argument list (use [`Config::ducky`] for `--backend` + passthrough argv).
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    /// The hello wait until the backend's first line ([`HELLO_FIRST_LINE`]).
+    pub hello_first_line: Duration,
     pub hello_silence: Duration,
     pub hello_cap: Duration,
     /// `%LOCALAPPDATA%/UEFN-Ducky`; `crash_loop.json` goes in its `launcher/` folder.
@@ -61,12 +66,30 @@ impl Config {
     pub fn ducky(exe: impl Into<PathBuf>, argv: &[String], app_data: impl Into<PathBuf>) -> Config {
         let mut args = vec!["--backend".to_string()];
         args.extend(argv.iter().cloned());
-        Config { exe: exe.into(), args, env: Vec::new(), hello_silence: HELLO_SILENCE, hello_cap: HELLO_CAP, app_data: app_data.into(), primary: true }
+        Config {
+            exe: exe.into(),
+            args,
+            env: Vec::new(),
+            hello_first_line: HELLO_FIRST_LINE,
+            hello_silence: HELLO_SILENCE,
+            hello_cap: HELLO_CAP,
+            app_data: app_data.into(),
+            primary: true,
+        }
     }
 
     /// `Ducky-Backend` (the Rust backend): no arguments, and Ducky runs without it.
     pub fn helper(exe: impl Into<PathBuf>, app_data: impl Into<PathBuf>) -> Config {
         Config { args: Vec::new(), primary: false, ..Config::ducky(exe, &[], app_data) }
+    }
+}
+
+/// When the hello wait gives up: `hello_first_line` after the spawn while the backend has sent
+/// no line, then `hello_silence` after its last line; never past `hello_cap` after the spawn.
+pub fn hello_wait_deadline(cfg: &Config, spawned: Instant, last_line: Option<Instant>) -> Instant {
+    match last_line {
+        Some(at) => hello_deadline(spawned, at, cfg.hello_silence, cfg.hello_cap),
+        None => hello_deadline(spawned, spawned, cfg.hello_first_line, cfg.hello_cap),
     }
 }
 
@@ -296,7 +319,7 @@ impl Backend {
         read_stderr(child.stderr.take().expect("piped stderr"), tx.clone());
         read_lines(child.stdout.take().expect("piped stdout"), tx);
         let spawned = Instant::now();
-        let mut last_line = spawned;
+        let mut last_line: Option<Instant> = None;
         let mut stage: Option<String> = None;
         let mut last_err = String::new();
         let set_starting = |v| {
@@ -306,10 +329,12 @@ impl Backend {
         };
         set_starting(Some((None, spawned)));
         loop {
-            let deadline = hello_deadline(spawned, last_line, cfg.hello_silence, cfg.hello_cap);
+            let deadline = hello_wait_deadline(cfg, spawned, last_line);
             let left = deadline.saturating_duration_since(Instant::now());
             let got = rx.recv_timeout(left);
-            last_line = Instant::now();
+            if got.is_ok() {
+                last_line = Some(Instant::now());
+            }
             match got {
                 Ok(Line::Msg(BackendMsg::Hello(hello))) => {
                     if !hello.protocol_ok() {
