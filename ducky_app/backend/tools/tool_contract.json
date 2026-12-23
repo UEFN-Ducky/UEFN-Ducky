@@ -2049,7 +2049,7 @@
   }
  },
  "ducky_list_plans": {
-  "description": "List this project's plans, one line each, newest first, 50 at a time.\n\n`offset`: how many plans to skip, 50 for the next page. Open one with ducky_get_plan.\n",
+  "description": "List this project's plans, newest first, 50 at a time (offset=50 for the next page). Open one with ducky_get_plan.",
   "input": {
    "properties": {
     "offset": {

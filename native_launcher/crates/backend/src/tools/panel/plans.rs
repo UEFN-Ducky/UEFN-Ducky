@@ -910,7 +910,7 @@ mod tests {
     fn the_plan_list_shows_its_offset_and_reads_it() {
         let input = &crate::tools::CONTRACT["ducky_list_plans"]["input"];
         assert_eq!(input["properties"]["offset"], json!({"default": 0, "title": "Offset", "type": "integer"}));
-        assert!(crate::tools::CONTRACT["ducky_list_plans"]["description"].as_str().unwrap().contains("`offset`"));
+        assert!(crate::tools::CONTRACT["ducky_list_plans"]["description"].as_str().unwrap().contains("offset=50 for the next page"));
         assert_eq!(super::list_offset(&json!({"offset": 50})), 50);
         assert_eq!(super::list_offset(&json!({"offset": "100"})), 100);
         assert_eq!(super::list_offset(&json!({"offset": -3})), 0);
