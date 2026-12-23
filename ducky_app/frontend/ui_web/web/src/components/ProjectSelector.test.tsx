@@ -61,6 +61,18 @@ it("serializes rapid selections and skips superseded queued projects", async () 
   expect(changed).toHaveBeenCalledOnce();
 });
 
+it("says where to add a project when a phone has none to show", async () => {
+  mocks.api.list_recent_projects.mockResolvedValue([]);
+  const { unmount } = render(<ProjectSelector embedded project={{ path: "", name: "", slug: "" }} />);
+  await act(async () => {});
+  expect(screen.getByText(/Add one in Ducky on your PC/)).toBeTruthy();
+  unmount();
+  mocks.api.list_recent_projects.mockResolvedValue([{ name: "B", path: "C:/B", slug: "B", active: false }]);
+  render(<ProjectSelector embedded project={{ path: "C:/A", name: "A", slug: "A" }} />);
+  await act(async () => {});
+  expect(screen.queryByText(/Add one in Ducky on your PC/)).toBeNull();
+});
+
 it("marks each recent project as an island or a folder", async () => {
   mocks.api.list_recent_projects.mockResolvedValue([
     { name: "Tycoony", path: "C:/Tycoony", slug: "t", active: false, kind: "uefn" },

@@ -131,6 +131,18 @@ function openRow(label: string) {
   if (head.getAttribute("aria-expanded") !== "true") fireEvent.click(head);
 }
 
+/** Setup opened its first row by itself: the coding agents are read. */
+async function firstRowOpen() {
+  await waitFor(() => expect(screen.getAllByRole("button", { expanded: true })).toHaveLength(1));
+}
+
+/** A PC with no coding program: Setup starts on Ducky AI, and a row the person opens stays open. */
+async function openRowOnNewPc(label: string) {
+  await waitFor(() => expect(screen.getByRole("button", { name: /^Ducky AI/ }).getAttribute("aria-expanded")).toBe("true"));
+  openRow(label);
+  expect(screen.getByRole("button", { name: new RegExp(`^${label}`) }).getAttribute("aria-expanded")).toBe("true");
+}
+
 beforeEach(() => {
   fake.providers = [];
   fake.api.duckyos_store_catalog.mockResolvedValue({
@@ -384,8 +396,22 @@ describe("SetupWizard", () => {
     });
     wizard({ step: "ai" });
     await waitFor(() => expect(screen.getByLabelText("OpenAI: Connected")).toBeTruthy());
+    await firstRowOpen();
     openRow("OpenAI");
     expect(screen.getByLabelText("Codex: Logged in")).toBeTruthy();
+  });
+
+  it("a row the person opens before the coding agents are read stays open", async () => {
+    fake.providers = [OPENAI, ANTHROPIC];
+    let read: (found: { agents: unknown[] }) => void = () => {};
+    fake.api.list_coding_agents.mockReturnValue(new Promise((resolve) => (read = resolve)));
+    wizard({ step: "ai" });
+    openRow("OpenAI");
+    // Nothing is installed, so Setup would start on Ducky AI: the person already picked a row.
+    await act(async () => read({ agents: [{ ...AGENTS[1]!, available: false, logged_in: null }] }));
+    expect(await screen.findByLabelText(/^Claude Code: /)).toBeTruthy();
+    expect(screen.getByRole("button", { name: /^OpenAI/ }).getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByRole("button", { name: /^Ducky AI/ }).getAttribute("aria-expanded")).toBe("false");
   });
 
   it("opens one provider at a time, each with its key and its coding agents", async () => {
@@ -397,6 +423,7 @@ describe("SetupWizard", () => {
     expect(screen.getByLabelText("Anthropic: Not connected")).toBeTruthy();
     expect(screen.getByLabelText("Cursor: Not connected")).toBeTruthy();
 
+    await firstRowOpen();
     openRow("Anthropic");
     expect(screen.getAllByRole("button", { expanded: true })).toHaveLength(1);
     // Closed bodies stay mounted so they animate shut, but hidden from screen readers.
@@ -502,6 +529,7 @@ describe("SetupWizard", () => {
       });
     fake.api.detect_coding_agent_cli.mockResolvedValue({ ok: true, available: true });
     wizard({ step: "ai" });
+    await openRowOnNewPc("Cursor");
     // Not "Not installed": that read as "install it yourself first" next to Connect.
     expect(await screen.findByLabelText("Cursor Agent: Installs on Connect")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Check" })).toBeNull();
@@ -522,6 +550,7 @@ describe("SetupWizard", () => {
       .mockResolvedValueOnce({ ok: true, status: { loggedIn: false, pending: true, installing: true } })
       .mockResolvedValue({ ok: true, status: { loggedIn: false, error: "Cursor install failed: no internet" } });
     wizard({ step: "ai" });
+    await openRowOnNewPc("Cursor");
     fireEvent.click(await screen.findByRole("button", { name: "Connect" }));
     expect(await screen.findByText("Cursor install failed: no internet", {}, { timeout: 8000 })).toBeTruthy();
     expect(fake.api.login_gateway_account).toHaveBeenCalledTimes(1);
@@ -544,6 +573,7 @@ describe("SetupWizard", () => {
       });
     fake.api.coding_agent_login.mockResolvedValue({ ok: true, auth_url: "https://claude.ai/oauth?x=1" });
     wizard({ step: "ai" });
+    await openRowOnNewPc("Anthropic");
     expect(await screen.findByLabelText("Claude Code: Installs on Connect")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Connect" }));
     expect(await screen.findByText("Log in to Claude Code", {}, { timeout: 8000 })).toBeTruthy();
@@ -563,6 +593,7 @@ describe("SetupWizard", () => {
       return Promise.resolve({ ok: true });
     });
     wizard({ step: "ai" });
+    await openRowOnNewPc("Cursor");
     fireEvent.click(await screen.findByRole("button", { name: "Check" }));
     await waitFor(() => expect(screen.getByLabelText("Cursor Agent: Logged in")).toBeTruthy());
     expect(fake.api.detect_coding_agent_cli).toHaveBeenCalledWith("cursor");
@@ -632,7 +663,7 @@ describe("SetupWizard", () => {
     fake.api.list_coding_agents.mockResolvedValue({ agents: [AGENTS[0]] });
     wizard({ step: "ai" });
     await waitFor(() => expect(screen.getByLabelText("Codex: Logged in")).toBeTruthy());
-    expect(screen.getByRole("region", { name: "OpenAI: your plan" })).toBeTruthy();
+    expect(await screen.findByRole("region", { name: "OpenAI: your plan" })).toBeTruthy();
     expect(screen.getByRole("region", { name: "OpenAI: API key" }).textContent).toContain("Or an API key");
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Connect" }));
@@ -738,7 +769,7 @@ describe("SetupWizard", () => {
     fake.api.list_coding_agents.mockResolvedValue({ agents: [AGENTS[1]] });
     wizard({ step: "ai" });
     const anthropic = screen.getByRole("button", { name: /^Anthropic/ });
-    expect(anthropic.textContent).toContain("Claude Code");
+    await waitFor(() => expect(anthropic.textContent).toContain("Claude Code"));
     await waitFor(() => expect(anthropic.getAttribute("aria-expanded")).toBe("true"));
     expect(screen.getByRole("button", { name: /^Ducky Auto/ }).getAttribute("aria-expanded")).toBe("false");
     expect(screen.getByRole("button", { name: /^Ducky Auto/ }).textContent).not.toContain("Claude"); // no plan, no tag
@@ -776,6 +807,7 @@ describe("SetupWizard", () => {
     fake.api.detect_coding_agent_cli.mockResolvedValue({ ok: true, available: true });
     fake.api.coding_agent_login.mockResolvedValue({ ok: true, auth_url: "https://claude.ai/oauth?x=1" });
     wizard({ step: "ai" });
+    await openRowOnNewPc("Anthropic");
     fireEvent.click(await screen.findByRole("button", { name: "Connect" }));
     expect(await screen.findByText("Log in to Claude Code")).toBeTruthy();
     expect(screen.queryByText("Installing Claude Code…")).toBeNull();
@@ -793,6 +825,7 @@ describe("SetupWizard", () => {
     fake.api.detect_coding_agent_cli.mockResolvedValue({ ok: true, available: false, status: reason });
     fake.api.gateway_account_status.mockResolvedValue({ ok: true, status: { loggedIn: false } });
     wizard({ step: "ai" });
+    await openRowOnNewPc("Anthropic");
     fireEvent.click(await screen.findByRole("button", { name: "Connect" }));
     expect(await screen.findByText(reason, {}, { timeout: 8000 })).toBeTruthy();
     expect(screen.queryByText(/Install it yourself/)).toBeNull();
@@ -801,10 +834,26 @@ describe("SetupWizard", () => {
   it("after installing, the plugins page goes on with Next, not Skip", () => {
     const props = wizard({ step: "plugins", rows: { openai: { phase: "installed" }, uefn: { phase: "ready" } } });
     fireEvent.click(screen.getByRole("button", { name: "Let me pick" }));
-    fireEvent.click(screen.getByLabelText("Download UEFN"));
-    expect(screen.queryByRole("button", { name: /Skip/ })).toBeNull();
+    // Reopened after a restart part way: what was left out before is not ticked again.
+    expect(screen.getByLabelText("Download UEFN")).toHaveProperty("checked", false);
+    expect(screen.queryByRole("button", { name: /Skip|Install \d/ })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /Next/ }));
     expect(props.onStep).toHaveBeenCalledWith("ai");
+    cleanup();
+    // Choose for me still brings the whole recommended set.
+    const auto = wizard({ step: "plugins", rows: { openai: { phase: "installed" }, uefn: { phase: "ready" } } });
+    fireEvent.click(screen.getByRole("button", { name: "Choose for me" }));
+    expect(auto.onInstall).toHaveBeenCalledWith(["uefn"]);
+  });
+
+  it("the overview is done when fewer plugins were picked, and busy only while they install", async () => {
+    const rows = { openai: { phase: "installed" as const }, uefn: { phase: "ready" as const } };
+    wizard({ step: "defaults", rows });
+    const line = (await screen.findByText(/Plugins: 1 of 2/)).closest("li");
+    expect(line?.className).toBe("is-ok");
+    cleanup();
+    wizard({ step: "defaults", rows, installing: true });
+    expect((await screen.findByText(/Plugins: 1 of 2/)).closest("li")?.className).toBe("is-busy");
   });
 
   it("asks for an AI before a default can be picked", async () => {

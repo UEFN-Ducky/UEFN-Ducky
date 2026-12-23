@@ -311,7 +311,13 @@ export function ProjectSelector({
           </>
         )}
 
-        {isRemote() ? null : (
+        {isRemote() ? (
+          recent.length ? null : (
+            <div className="project-selector-mismatch-hint project-selector-add-hint">
+              No projects yet. Add one in Ducky on your PC, and it shows here.
+            </div>
+          )
+        ) : (
         <>
         <button
           type="button"

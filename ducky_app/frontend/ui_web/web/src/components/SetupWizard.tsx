@@ -16,8 +16,8 @@ import { usageTrack } from "../hooks/usageTrack";
 import { Icons } from "../icons/Icons";
 import type { CodingAgentDto, DuckyOSAccountStatus, DuckyOSStoreItemDto, StarterPluginDto } from "../types/panel";
 import { CodingAgentLoginModal } from "../views/settings/CodingAgentsSection";
-import { PcMemoryWarningsSwitch, StartWithWindowsSwitch } from "../views/settings/AddToUefnTab";
 import { BROWSER_WAIT, waitForInstall, waitForSignIn } from "../views/settings/gatewayLogin";
+import { PcMemoryWarningsSwitch, StartWithWindowsSwitch } from "../views/settings/PcSwitches";
 import { DuckyModelPicker } from "./ducky/DuckyModelPicker";
 import { SetupModelTiles } from "./SetupModelTiles";
 import { SetupStepDuck } from "./SetupStepDuck";
@@ -1184,19 +1184,27 @@ function AiStep({ onInstallStep }: { onInstallStep: () => void }) {
   const firstOpen = useRef(false);
   useEffect(() => {
     if (firstOpen.current) return;
-    if (!providers.length || (nothingInstalled && !account.logged_in)) {
+    if (!providers.length) {
       setOpen(DUCKY_AI_ROW);
       return;
     }
     if (!agentsLoaded) return;
+    // Picked once, and not over a row the person opened first: they are theirs to open and close.
     firstOpen.current = true;
+    if (nothingInstalled && !account.logged_in) {
+      setOpen(DUCKY_AI_ROW);
+      return;
+    }
     const needs = providers.filter((p) => p.id !== PICKS_AMONG_OTHERS && !isConnected(p));
     const withPlan =
       needs.find((p) => agentsFor(p).some((a) => agentConnection(a) !== "missing")) ||
       needs.find((p) => agentsFor(p).length > 0);
     setOpen((withPlan || needs[0] || providers[0])!.id);
   });
-  const toggle = (id: string) => setOpen((cur) => (cur === id ? null : id));
+  const toggle = (id: string) => {
+    if (providers.length) firstOpen.current = true;
+    setOpen((cur) => (cur === id ? null : id));
+  };
 
   return (
     <>
@@ -1368,8 +1376,8 @@ function DefaultsStep({
       <section className="setup-wizard-card" aria-label="Overview">
         <h3>Overview</h3>
         <ul className="setup-wizard-overview">
-          <li className={failed.length ? "is-warn" : installed === plugins.length ? "is-ok" : "is-busy"}>
-            {failed.length ? <Icons.AlertTriangle /> : installed === plugins.length ? <Icons.Check /> : <Icons.Spinner />}
+          <li className={failed.length ? "is-warn" : installing ? "is-busy" : "is-ok"}>
+            {failed.length ? <Icons.AlertTriangle /> : installing ? <Icons.Spinner /> : <Icons.Check />}
             <span>
               Plugins: {installed} of {plugins.length}
               {installing ? " (installing)" : ""}
@@ -1429,8 +1437,13 @@ export function SetupWizard(props: SetupWizardProps) {
   const missing = plugins.filter((p) => rows[p.slug]?.phase !== "installed");
   const failed = plugins.some((p) => rows[p.slug]?.phase === "error");
   const done = plugins.length - missing.length;
-  // Every plugin starts ticked; what the person unticks is not downloaded.
-  const [unpicked, setUnpicked] = useState<ReadonlySet<string>>(() => new Set());
+  // One AI plugin is enough to go on: the rest keep installing behind the next steps.
+  const aiReady = plugins.some((p) => p.group === "ai" && rows[p.slug]?.phase === "installed");
+  // Every plugin starts ticked; what the person unticks is not downloaded. Setup opened again
+  // after a restart part way has an AI already: the rest were left out before, and stay unticked.
+  const [unpicked, setUnpicked] = useState<ReadonlySet<string>>(
+    () => new Set(aiReady ? missing.filter((p) => (rows[p.slug]?.phase ?? "ready") === "ready").map((p) => p.slug) : []),
+  );
   const chosen = missing.filter((p) => !unpicked.has(p.slug));
   const pick = useCallback((slug: string, on: boolean) => {
     setUnpicked((prev) => {
@@ -1451,8 +1464,6 @@ export function SetupWizard(props: SetupWizardProps) {
   const installOne = useCallback((slug: string) => onInstall([slug]), [onInstall]);
   // A failed install never traps the page: Skip goes on, plugins can be added later in the Store.
   const stuck = !installing && (Boolean(props.installError) || failed);
-  // One AI plugin is enough to go on: the rest keep installing behind the next steps.
-  const aiReady = plugins.some((p) => p.group === "ai" && rows[p.slug]?.phase === "installed");
   const canNext = missing.length === 0 || (aiReady && (installing || failed));
 
   // A click that lands as the button under it changes (a double click, or Installing… turning into
@@ -1591,7 +1602,8 @@ export function SetupWizard(props: SetupWizardProps) {
             <SetupChoice
               onAuto={() => {
                 setChoice("auto");
-                installChosen();
+                setUnpicked(new Set());
+                onInstall(missing.map((p) => p.slug));
               }}
               onPick={() => setChoice("pick")}
             />
