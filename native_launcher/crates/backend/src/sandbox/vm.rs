@@ -1268,10 +1268,12 @@ impl Vm {
     }
 }
 
-/// A read-only listing (`podman ps …`, `podman image ls …`), what the inventory asks.
+/// A read-only listing (`podman ps …`, `podman image ls …`, the volume sizes' `system df`),
+/// what the inventory's timer asks. The sizes run every ten minutes while the tab is open:
+/// counted as a use, they kept an idle VM up for as long as anyone watched (S9 idle soak, Linux).
 fn is_listing(job: &JobSpec) -> bool {
     let args: Vec<&str> = job.args.iter().map(String::as_str).collect();
-    job.program == "podman" && matches!(args.as_slice(), ["ps", ..] | ["image", "ls", ..])
+    job.program == "podman" && matches!(args.as_slice(), ["ps", ..] | ["image", "ls", ..] | ["system", "df", ..])
 }
 
 /// Where the sandbox folder sits inside a box.
@@ -2283,7 +2285,8 @@ mod tests {
         let used = Instant::now();
         // A minute-by-minute tab read, after the last real use.
         std::thread::sleep(Duration::from_millis(1200));
-        for (n, args) in [&crate::sandbox::rows::PS_ALL[..], &["image", "ls", "--format", "json"][..]].into_iter().enumerate() {
+        let listings = [&crate::sandbox::rows::PS_ALL[..], &["image", "ls", "--format", "json"][..], &crate::sandbox::storage::VOLUME_SIZES[..]];
+        for (n, args) in listings.into_iter().enumerate() {
             let listed = vm.run(&OperationKey(format!("inventory-ps-{n}")), &owner(), &podman_job(args)).unwrap();
             assert_eq!(listed.exit_code, 0);
         }

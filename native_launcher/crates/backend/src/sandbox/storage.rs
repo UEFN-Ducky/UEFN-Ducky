@@ -821,11 +821,15 @@ pub fn volume_sizes(table: &str) -> BTreeMap<String, u64> {
     out
 }
 
+/// The volume measurement's podman words. A read-only listing to the VM's idle stop
+/// (`vm::is_listing`): the timer runs it every ten minutes, the idle time itself.
+pub const VOLUME_SIZES: [&str; 3] = ["system", "df", "-v"];
+
 /// Measures every volume with `podman` (one `system df -v`, which changes nothing) and saves
 /// the sizes in `store`. Answers how many records changed. It walks every volume's files, so
 /// it is slow on big ones: only the inventory's timer thread calls it, never a page's answer.
 pub fn record_volume_sizes(podman: &dyn Fn(&[&str]) -> Result<Vec<u8>, String>, store: &super::volumes::Volumes) -> Result<usize, String> {
-    let table = podman(&["system", "df", "-v"])?;
+    let table = podman(&VOLUME_SIZES)?;
     store.record_sizes(&volume_sizes(&String::from_utf8_lossy(&table)))
 }
 
