@@ -1,0 +1,128 @@
+# Items of the backend that nothing reaches from the app's start.
+# The compiler finds them: the backend's library is checked as a program with the feature
+# `whole-app`, and every "never used" warning is one item. `release/unused_rust.py` compares
+# that list with these files and fails on an item that is not listed, and on a line whose
+# item is gone or has a caller now.
+#
+# One line per item, or one line for a whole file:
+#   <path>::<name> | <reason>
+#   <path> | <reason>
+# <path> is relative to native_launcher/crates/backend/src.
+#
+# A reason starts with one of these words:
+#   host   the Python plugin host does this job (name the Python file)
+#   test   only tests or the parity test routes use it
+#   os     used on another system only (name the system)
+#   old    replaced (name what does the job now); to be deleted
+#   lost   a feature the app lost (say what the person misses); it gets its own fix
+#   later  kept on purpose (say for what)
+#   ?      nobody has looked yet; the check fails while one is left
+
+panel_chats/context_limit.rs::DEFAULT_SHARE | ?
+panel_chats/context_limit.rs::FALLBACK_TOKENS | ?
+panel_chats/context_limit.rs::HANDOFF_SHARE | ?
+panel_chats/context_limit.rs::STEP | ?
+panel_chats/context_limit.rs::TABLE | ?
+panel_chats/context_limit.rs::TOKENS | ?
+panel_chats/context_limit.rs::base_key | ?
+panel_chats/context_limit.rs::clear_request | ?
+panel_chats/context_limit.rs::commas | ?
+panel_chats/context_limit.rs::default_limit | ?
+panel_chats/context_limit.rs::fresh_base | ?
+panel_chats/context_limit.rs::fresh_key | ?
+panel_chats/context_limit.rs::handoff_prompt | ?
+panel_chats/context_limit.rs::measure_base_next | ?
+panel_chats/context_limit.rs::over_limit | ?
+panel_chats/context_limit.rs::parse_tokens | ?
+panel_chats/context_limit.rs::requested_handoff | ?
+panel_chats/context_limit.rs::resolve_limit | ?
+panel_chats/context_limit.rs::step_limit | ?
+panel_chats/context_limit.rs::text | ?
+panel_chats/conversations.rs::set_fake_catalog | ?
+panel_chats/errors.rs::replay | ?
+panel_chats/file_range.rs::MAX_RANGE_CHUNK | ?
+panel_chats/file_range.rs::parse_range | ?
+panel_chats/file_range.rs::plan | ?
+panel_chats/file_range.rs::py_int | ?
+panel_chats/file_range.rs::spec | ?
+panel_chats/live_runs.rs::GRACE_S | ?
+panel_chats/live_runs.rs::LIVE | ?
+panel_chats/live_runs.rs::Writers | ?
+panel_chats/live_runs.rs::add | ?
+panel_chats/live_runs.rs::add_live_run_id | ?
+panel_chats/live_runs.rs::discard | ?
+panel_chats/live_runs.rs::discard_live_run_id | ?
+panel_chats/live_runs.rs::live | ?
+panel_chats/live_runs.rs::recent | ?
+panel_chats/live_runs.rs::recent_agent_writer | ?
+panel_chats/live_runs.rs::replay | ?
+panel_chats/live_runs.rs::set_live_writer | ?
+panel_chats/live_runs.rs::set_writer | ?
+panel_chats/mod.rs::probe | ?
+panel_chats/mod.rs::routes | ?
+panel_chats/permissions.rs::probe | ?
+panel_chats/saves.rs::heal_usage_orphaned_turns_for_project | ?
+panel_chats/seat_queue.rs::Drain | ?
+panel_chats/seat_queue.rs::ENDED_OK | ?
+panel_chats/seat_queue.rs::Fake | ?
+panel_chats/seat_queue.rs::LAG_HOLD_MS | ?
+panel_chats/seat_queue.rs::Line | ?
+panel_chats/seat_queue.rs::NO_CAP | ?
+panel_chats/seat_queue.rs::STALE_S | ?
+panel_chats/seat_queue.rs::START_FAILED | ?
+panel_chats/seat_queue.rs::Slots | ?
+panel_chats/seat_queue.rs::WAVE_GAP_S | ?
+panel_chats/seat_queue.rs::WAVE_SIZE | ?
+panel_chats/seat_queue.rs::and | ?
+panel_chats/seat_queue.rs::drain | ?
+panel_chats/seat_queue.rs::drop_seat | ?
+panel_chats/seat_queue.rs::is_busy | ?
+panel_chats/seat_queue.rs::is_starting | ?
+panel_chats/seat_queue.rs::lag_sample | ?
+panel_chats/seat_queue.rs::lagging | ?
+panel_chats/seat_queue.rs::limit | ?
+panel_chats/seat_queue.rs::next_wave | ?
+panel_chats/seat_queue.rs::on_turn_end | ?
+panel_chats/seat_queue.rs::pc_limit | ?
+panel_chats/seat_queue.rs::replay | ?
+panel_chats/seat_queue.rs::request | ?
+panel_chats/seat_queue.rs::room | ?
+panel_chats/seat_queue.rs::run | ?
+panel_chats/seat_queue.rs::running | ?
+panel_chats/seat_queue.rs::set_run_at_once | ?
+panel_chats/seat_queue.rs::start_failed | ?
+panel_chats/seat_queue.rs::started | ?
+panel_chats/seat_queue.rs::status | ?
+panel_chats/send.rs::probe_rewind | ?
+panel_chats/send.rs::set_fake_provider | ?
+panel_chats/steer.rs::replay | ?
+panel_chats/visible.rs::shown | ?
+panel_misc/mod.rs::routes | ?
+panel_misc/pacer.rs::frame_json | ?
+panel_misc/pacer.rs::probe | ?
+panel_misc/pacer.rs::visible | ?
+panel_misc/uefn_watch.rs::probe | ?
+panel_misc/ws.rs::PROBES | ?
+panel_misc/ws.rs::probe | ?
+panel_misc/ws.rs::push_status | ?
+panel_rest/editor_tools.rs::probe | ?
+panel_rest/mailbox.rs::probe | ?
+panel_rest/mailbox.rs::waiting | ?
+panel_rest/mod.rs::routes | ?
+panel_rest/move_pc.rs::probe | ?
+panel_rest/os.rs::mark_crash_reload | ?
+panel_rest/os.rs::opened | ?
+panel_rest/os.rs::probe | ?
+panel_rest/panel.rs::probe | ?
+panel_rest/presence.rs::is_online | ?
+panel_rest/presence.rs::poke | ?
+panel_rest/remote.rs::probe | ?
+panel_rest/remote_trust.rs::reset | ?
+panel_rest/ui_rpc.rs::reset | ?
+panel_rest/ui_rpc.rs::wait_for_answers | ?
+port_automations/mod.rs::routes | ?
+port_models/mod.rs::FORWARDED | ?
+port_window/mod.rs::routes | ?
+port_window/tabs.rs::probe | ?
+port_window/tabs.rs::report | ?
+port_window/tabs.rs::report_at | ?

@@ -1,0 +1,180 @@
+# Items of the backend that nothing reaches from the app's start.
+# The compiler finds them: the backend's library is checked as a program with the feature
+# `whole-app`, and every "never used" warning is one item. `release/unused_rust.py` compares
+# that list with these files and fails on an item that is not listed, and on a line whose
+# item is gone or has a caller now.
+#
+# One line per item, or one line for a whole file:
+#   <path>::<name> | <reason>
+#   <path> | <reason>
+# <path> is relative to native_launcher/crates/backend/src.
+#
+# A reason starts with one of these words:
+#   host   the Python plugin host does this job (name the Python file)
+#   test   only tests or the parity test routes use it
+#   os     used on another system only (name the system)
+#   old    replaced (name what does the job now); to be deleted
+#   lost   a feature the app lost (say what the person misses); it gets its own fix
+#   later  kept on purpose (say for what)
+#   ?      nobody has looked yet; the check fails while one is left
+
+agent/turn/agents.rs::TWIN | ?
+agent/turn/agents.rs::chat_probe | ?
+agent/turn/agents.rs::confirm | ?
+agent/turn/agents.rs::hub_json | ?
+agent/turn/agents.rs::member_hub_probe | ?
+agent/turn/agents.rs::probe | ?
+agent/turn/agents.rs::said_yes | ?
+agent/turn/agents.rs::start_chat_and_wait | ?
+agent/turn/agents.rs::twin_title | ?
+agent/turn/agents.rs::yes_no_params | ?
+agent/turn/blocks.rs::clear_tool_index_cache | ?
+agent/turn/blocks.rs::list | ?
+agent/turn/blocks.rs::nested_mcp_plan_tool_names | ?
+agent/turn/blocks.rs::owner_from | ?
+agent/turn/blocks.rs::plugin_destructive_tool_names | ?
+agent/turn/blocks.rs::probe | ?
+agent/turn/capabilities.rs::allow_destructive_execution | ?
+agent/turn/capabilities.rs::probe | ?
+agent/turn/capabilities.rs::supports_batch_complete | ?
+agent/turn/capabilities.rs::supports_vision | ?
+agent/turn/capabilities.rs::supports_web_search | ?
+agent/turn/categories.rs::TESTER_PROFILE_TOOLS | ?
+agent/turn/categories.rs::VERSE_API | ?
+agent/turn/categories.rs::effective_builtin_group_ids | ?
+agent/turn/categories.rs::is_tester_profile | ?
+agent/turn/categories.rs::probe | ?
+agent/turn/categories.rs::profile_detail_text | ?
+agent/turn/chat.rs::probe | ?
+agent/turn/chat.rs::run_chat_turn | ?
+agent/turn/context.rs::last_user_message | ?
+agent/turn/extras.rs::DEFAULT_MIN_CHARS | ?
+agent/turn/extras.rs::dedupe_exact_blocks | ?
+agent/turn/extras.rs::ensure_thinking_menu | ?
+agent/turn/extras.rs::level_id | ?
+agent/turn/extras.rs::normalize_thinking_effort | ?
+agent/turn/extras.rs::probe | ?
+agent/turn/extras.rs::split_blocks | ?
+agent/turn/extras.rs::validate_mode | ?
+agent/turn/history.rs::last_user_payload | ?
+agent/turn/keeper.rs::Scripted | ?
+agent/turn/keeper.rs::listed | ?
+agent/turn/keeper.rs::probe | ?
+agent/turn/keeper.rs::start_members | ?
+agent/turn/lanes.rs::DIGITS | ?
+agent/turn/lanes.rs::Ended | ?
+agent/turn/lanes.rs::LANES | ?
+agent/turn/lanes.rs::QUOTED | ?
+agent/turn/lanes.rs::STOP_TEXT | ?
+agent/turn/lanes.rs::STOP_THRESHOLD | ?
+agent/turn/lanes.rs::WS | ?
+agent/turn/lanes.rs::await_cancellable | ?
+agent/turn/lanes.rs::in_lane | ?
+agent/turn/lanes.rs::normalize_error | ?
+agent/turn/lanes.rs::note_failure | ?
+agent/turn/lanes.rs::note_success | ?
+agent/turn/lanes.rs::probe | ?
+agent/turn/lanes.rs::reset_all | ?
+agent/turn/lanes.rs::should_stop | ?
+agent/turn/lanes.rs::stop_payload | ?
+agent/turn/lanes.rs::streak_key | ?
+agent/turn/media.rs::CAPTURE_TOOLS | ?
+agent/turn/media.rs::MAX_VISION_BYTES | ?
+agent/turn/media.rs::anthropic_user_content | ?
+agent/turn/media.rs::b64 | ?
+agent/turn/media.rs::blocks | ?
+agent/turn/media.rs::capture_attachments | ?
+agent/turn/media.rs::gemini_user_parts | ?
+agent/turn/media.rs::is_capture_tool | ?
+agent/turn/media.rs::media_attachments | ?
+agent/turn/media.rs::mmss | ?
+agent/turn/media.rs::omitted_note | ?
+agent/turn/media.rs::openai_user_content | ?
+agent/turn/media.rs::probe | ?
+agent/turn/media.rs::readable_copy_needed | ?
+agent/turn/media.rs::readable_copy_path | ?
+agent/turn/media.rs::result_object | ?
+agent/turn/media.rs::s | ?
+agent/turn/media.rs::transcript_text | ?
+agent/turn/media.rs::video_frames | ?
+agent/turn/media.rs::video_note | ?
+agent/turn/mod.rs::ScriptedModel | ?
+agent/turn/mod.rs::ScriptedTools | ?
+agent/turn/mod.rs::confirm_probe | ?
+agent/turn/mod.rs::fmt_of | ?
+agent/turn/mod.rs::from_json | ?
+agent/turn/mod.rs::input_of | ?
+agent/turn/mod.rs::new | ?
+agent/turn/mod.rs::plain | ?
+agent/turn/mod.rs::probe | ?
+agent/turn/mod.rs::question_probe | ?
+agent/turn/mod.rs::routes | ?
+agent/turn/mod.rs::scripted_turn | ?
+agent/turn/mod.rs::text | ?
+agent/turn/mod.rs::turn_events | ?
+agent/turn/questions.rs::STOPPED | ?
+agent/turn/questions.rs::answer_of | ?
+agent/turn/questions.rs::ask | ?
+agent/turn/questions.rs::drop_for_conv | ?
+agent/turn/questions.rs::drop_one | ?
+agent/turn/questions.rs::forget | ?
+agent/turn/questions.rs::has_open | ?
+agent/turn/questions.rs::is_answer | ?
+agent/turn/questions.rs::now | ?
+agent/turn/questions.rs::pending_questions | ?
+agent/turn/questions.rs::respond | ?
+agent/turn/questions.rs::wait | ?
+agent/turn/questions.rs::wait_for_answers | ?
+agent/turn/questions.rs::with_free_text | ?
+agent/turn/run.rs::Ask | ?
+agent/turn/toolsets.rs::NATIVE_READ_TOOLS | ?
+agent/turn/toolsets.rs::PERMISSION_PROMPT_TOOL | ?
+agent/turn/toolsets.rs::mode_permission_answer | ?
+agent/turn/toolsets.rs::selection_context_text | ?
+agent/turn/toolsets.rs::tools_used_in_history | ?
+agent/turn/video.rs::AUTO_FRAMES_CAP | ?
+agent/turn/video.rs::GEMINI_INLINE_BUDGET | ?
+agent/turn/video.rs::GEMINI_INLINE_MAX_BYTES | ?
+agent/turn/video.rs::apply_media_budget | ?
+agent/turn/video.rs::gemini_inline_mime | ?
+agent/turn/video.rs::media_limits | ?
+agent_host/attachments.rs::FILE_SHARE_OF_CONTEXT | ?
+agent_host/attachments.rs::MAX_IMAGE_BYTES | ?
+agent_host/attachments.rs::budget | ?
+agent_host/attachments.rs::commas | ?
+agent_host/attachments.rs::fits | ?
+agent_host/attachments.rs::merge_file_text | ?
+agent_host/attachments.rs::parse_all | ?
+agent_host/attachments.rs::parse_one | ?
+agent_host/attachments.rs::probe | ?
+agent_host/attachments.rs::py_repr | ?
+agent_host/batching.rs::Batcher | ?
+agent_host/batching.rs::Chat | ?
+agent_host/batching.rs::END_TYPES | ?
+agent_host/batching.rs::Emitted | ?
+agent_host/batching.rs::FOLD_TYPES | ?
+agent_host/batching.rs::HIDDEN_FOLD_TYPES | ?
+agent_host/batching.rs::QUIET_TYPES | ?
+agent_host/batching.rs::SILENT_AFTER_S | ?
+agent_host/batching.rs::TOOL_CAP_S | ?
+agent_host/batching.rs::coalesce | ?
+agent_host/batching.rs::feed | ?
+agent_host/batching.rs::flush | ?
+agent_host/batching.rs::flush_chat | ?
+agent_host/batching.rs::flush_due | ?
+agent_host/batching.rs::has_pending | ?
+agent_host/batching.rs::is_visible | ?
+agent_host/batching.rs::new | ?
+agent_host/batching.rs::probe | ?
+agent_host/batching.rs::s | ?
+agent_host/batching.rs::send_status | ?
+agent_host/batching.rs::set_visible | ?
+agent_host/batching.rs::track | ?
+agent_host/batching.rs::went_quiet | ?
+agent_host/context_memory.rs::durable_bullets | ?
+agent_host/context_memory.rs::probe | ?
+agent_host/mod.rs::routes | ?
+agent_host/play.rs::PLAY_TYPES | ?
+agent_host/run_folders.rs::granted | ?
+agent_host/run_folders.rs::is_granted_root | ?
+agent_host/run_folders.rs::probe | ?

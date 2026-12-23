@@ -1,0 +1,201 @@
+# Items of the backend that nothing reaches from the app's start.
+# The compiler finds them: the backend's library is checked as a program with the feature
+# `whole-app`, and every "never used" warning is one item. `release/unused_rust.py` compares
+# that list with these files and fails on an item that is not listed, and on a line whose
+# item is gone or has a caller now.
+#
+# One line per item, or one line for a whole file:
+#   <path>::<name> | <reason>
+#   <path> | <reason>
+# <path> is relative to native_launcher/crates/backend/src.
+#
+# A reason starts with one of these words:
+#   host   the Python plugin host does this job (name the Python file)
+#   test   only tests or the parity test routes use it
+#   os     used on another system only (name the system)
+#   old    replaced (name what does the job now); to be deleted
+#   lost   a feature the app lost (say what the person misses); it gets its own fix
+#   later  kept on purpose (say for what)
+#   ?      nobody has looked yet; the check fails while one is left
+
+search/hints.rs::KEYWORD_RANK | ?
+search/hints.rs::LEAD | ?
+search/hints.rs::MAX_CHARS | ?
+search/hints.rs::MEANING_ALONE | ?
+search/hints.rs::MEANING_WITH_KEYWORD | ?
+search/hints.rs::MIN_TEXT | ?
+search/hints.rs::QUERY_CHARS | ?
+search/hints.rs::TEAMWORK | ?
+search/hints.rs::context | ?
+search/hints.rs::duckies_named | ?
+search/hints.rs::focus | ?
+search/hints.rs::label | ?
+search/hints.rs::relevant | ?
+search/hints.rs::sentences | ?
+search/hints.rs::skill_hint | ?
+search/indexer.rs::pack_sources_from_dirs | ?
+search/indexer.rs::pause | ?
+search/mod.rs::probe | ?
+search/mod.rs::routes | ?
+search/mod.rs::strings | ?
+signing/mod.rs::AUDIENCE_FIELD | ?
+signing/mod.rs::DEFAULT_STORE_BASE | ?
+signing/mod.rs::License | ?
+signing/mod.rs::NOT_LICENSED | ?
+signing/mod.rs::SIGNED_FIELDS | ?
+signing/mod.rs::SIG_FILENAME | ?
+signing/mod.rs::installed_record_ok | ?
+signing/mod.rs::probe | ?
+signing/mod.rs::read_installed_record | ?
+signing/mod.rs::record_from_download | ?
+signing/mod.rs::release_key_problem | ?
+signing/mod.rs::routes | ?
+signing/mod.rs::signed_for | ?
+signing/mod.rs::store_base_url | ?
+signing/mod.rs::store_signed_slugs | ?
+signing/mod.rs::text_of | ?
+signing/mod.rs::verify_download | ?
+signing/mod.rs::verify_installed_record | ?
+signing/mod.rs::verify_signature | ?
+signing/mod.rs::write_installed_record | ?
+skills/memory.rs::suggest_entries | ?
+skills/mod.rs::probe | ?
+skills/mod.rs::routes | ?
+skills/selection.rs::default_subskills_for_pack | ?
+skills/selection.rs::to_value | ?
+skills/tools.rs::runs_here | ?
+sources/known.rs::islands_needing_setup | ?
+sources/mod.rs::list_plugin_projects | ?
+sources/mod.rs::probe | ?
+sources/mod.rs::routes | ?
+store/account_rows.rs::PARKED | ?
+store/account_rows.rs::UNCLAIMED_ROWS | ?
+store/account_rows.rs::claim | ?
+store/automations.rs::archive | ?
+store/automations.rs::copy_versions | ?
+store/automations.rs::copy_versions_in | ?
+store/automations.rs::put | ?
+store/chat_messages.rs::display_messages | ?
+store/chats.rs::conv_count | ?
+store/chats.rs::conv_if_settings_newer | ?
+store/chats.rs::conv_message_summary | ?
+store/chats.rs::conv_set_counts | ?
+store/chats.rs::folder_project_id | ?
+store/chats.rs::has_rows | ?
+store/chats.rs::message_hashes_since | ?
+store/duckies.rs::history | ?
+store/events.rs::newest_from | ?
+store/http.rs::account_rows | ?
+store/http.rs::bytes | ?
+store/http.rs::call | ?
+store/http.rs::chats | ?
+store/http.rs::dispatch | ?
+store/http.rs::docs | ?
+store/http.rs::duckies | ?
+store/http.rs::ducky_mirrors | ?
+store/http.rs::events | ?
+store/http.rs::ledger | ?
+store/http.rs::local_chats | ?
+store/http.rs::map | ?
+store/http.rs::named | ?
+store/http.rs::plugin_data | ?
+store/http.rs::sealed_files | ?
+store/http.rs::search | ?
+store/http.rs::small | ?
+store/http.rs::text | ?
+store/http.rs::texts | ?
+store/http.rs::tokens | ?
+store/kv.rs::prune_docs | ?
+store/ledger.rs::STARTED | ?
+store/ledger.rs::blob_exists | ?
+store/ledger.rs::close_stale_runs | ?
+store/ledger.rs::latest_entry_for_path | ?
+store/ledger.rs::watch_get | ?
+store/memory.rs::has_rows | ?
+store/misc.rs::capture_names | ?
+store/misc.rs::capture_prune | ?
+store/misc.rs::diag_stamp | ?
+store/misc.rs::digest_index | ?
+store/misc.rs::digest_indexed_mtime | ?
+store/misc.rs::digest_search | ?
+store/plugin_data.rs::BLOCK_AFTER | ?
+store/plugin_data.rs::CURSOR_SET | ?
+store/plugin_data.rs::REFUSED_REASON | ?
+store/plugin_data.rs::REWIND_GRACE_S | ?
+store/plugin_data.rs::SYNC_STATES | ?
+store/plugin_data.rs::apply_remote | ?
+store/plugin_data.rs::attempt | ?
+store/plugin_data.rs::backoff | ?
+store/plugin_data.rs::clear_dirty | ?
+store/plugin_data.rs::delete_plugin | ?
+store/plugin_data.rs::delete_scope | ?
+store/plugin_data.rs::delete_scope_plugin | ?
+store/plugin_data.rs::dirty | ?
+store/plugin_data.rs::drop_held | ?
+store/plugin_data.rs::dumps_ascii | ?
+store/plugin_data.rs::has_rows | ?
+store/plugin_data.rs::link_get | ?
+store/plugin_data.rs::link_set | ?
+store/plugin_data.rs::links | ?
+store/plugin_data.rs::mark_dirty | ?
+store/plugin_data.rs::mark_pushed | ?
+store/plugin_data.rs::note | ?
+store/plugin_data.rs::note_attempt | ?
+store/plugin_data.rs::note_attempts | ?
+store/plugin_data.rs::pending_items | ?
+store/plugin_data.rs::plugin_ids | ?
+store/plugin_data.rs::put_file_row | ?
+store/plugin_data.rs::reason | ?
+store/plugin_data.rs::remove_remote | ?
+store/plugin_data.rs::replace | ?
+store/plugin_data.rs::requeue_refused | ?
+store/plugin_data.rs::scope_ids | ?
+store/plugin_data.rs::scope_plugin_ids | ?
+store/plugin_data.rs::set_rev | ?
+store/plugin_data.rs::set_state | ?
+store/plugin_data.rs::settle_reset | ?
+store/plugin_data.rs::state_counts | ?
+store/plugin_data.rs::state_items | ?
+store/plugin_data.rs::strings | ?
+store/plugin_data.rs::sweep | ?
+store/plugin_data.rs::sync_field | ?
+store/plugin_data.rs::sync_put | ?
+store/plugin_data.rs::totals | ?
+store/plugin_data.rs::unchanged | ?
+store/plugin_data.rs::unsent_spaces | ?
+store/plugin_data.rs::written_since | ?
+store/plugin_kv.rs::claim_unclaimed | ?
+store/plugin_kv.rs::delete_scope | ?
+store/plugin_kv.rs::has_rows | ?
+store/plugin_kv.rs::has_unclaimed | ?
+store/projects.rs::has_rows | ?
+store/projects.rs::kind_for | ?
+store/projects.rs::replace_recent | ?
+store/sealed_file.rs::read_sealed | ?
+store/sealed_files.rs::open_chat_folder | ?
+store/sealed_files.rs::open_file | ?
+store/sealed_files.rs::read_bytes | ?
+store/sealed_files.rs::seal_file | ?
+store/search.rs::LIKE | ?
+store/search.rs::STATE | ?
+store/search.rs::clear_plugin_gone | ?
+store/search.rs::delete_docs | ?
+store/search.rs::drop_scope_records | ?
+store/search.rs::drop_sources_like | ?
+store/search.rs::find_doc | ?
+store/search.rs::forget_records | ?
+store/search.rs::get_state | ?
+store/search.rs::gone_key | ?
+store/search.rs::plain_left | ?
+store/search.rs::record_state | ?
+store/search.rs::source_ids | ?
+store/search.rs::starting | ?
+store/search.rs::tool_owners | ?
+store/search.rs::upsert_one | ?
+store/secrets.rs::has_rows | ?
+store/secrets.rs::login_version | ?
+store/secrets.rs::replace_all | ?
+store/settings.rs::has_rows | ?
+store/usage.rs::count | ?
+store/workflows.rs::meta_put | ?
+store/writer.rs::commits | ?

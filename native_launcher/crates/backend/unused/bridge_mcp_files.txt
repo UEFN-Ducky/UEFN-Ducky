@@ -1,0 +1,185 @@
+# Items of the backend that nothing reaches from the app's start.
+# The compiler finds them: the backend's library is checked as a program with the feature
+# `whole-app`, and every "never used" warning is one item. `release/unused_rust.py` compares
+# that list with these files and fails on an item that is not listed, and on a line whose
+# item is gone or has a caller now.
+#
+# One line per item, or one line for a whole file:
+#   <path>::<name> | <reason>
+#   <path> | <reason>
+# <path> is relative to native_launcher/crates/backend/src.
+#
+# A reason starts with one of these words:
+#   host   the Python plugin host does this job (name the Python file)
+#   test   only tests or the parity test routes use it
+#   os     used on another system only (name the system)
+#   old    replaced (name what does the job now); to be deleted
+#   lost   a feature the app lost (say what the person misses); it gets its own fix
+#   later  kept on purpose (say for what)
+#   ?      nobody has looked yet; the check fails while one is left
+
+bridge/bridge_version.rs::reset_for_tests | ?
+bridge/dynamic_tools.rs::PREFLIGHT_COMMANDS | ?
+bridge/dynamic_tools.rs::RETRY_SLEEP | ?
+bridge/dynamic_tools.rs::WAIT_FOR_RELOAD | ?
+bridge/dynamic_tools.rs::call | ?
+bridge/dynamic_tools.rs::keep_manifest | ?
+bridge/dynamic_tools.rs::live_manifest | ?
+bridge/dynamic_tools.rs::manifest | ?
+bridge/gateway.rs::release_lease | ?
+bridge/island_host.rs::set_uefn_running_for_tests | ?
+bridge/listener.rs::kind | ?
+bridge/listener.rs::set_port | ?
+bridge/listener.rs::since_last_ok | ?
+bridge/mod.rs::routes | ?
+files/access.rs::BY_HAND | ?
+files/diff.rs::line_delta_async | ?
+files/generated_media.rs::EXT_BY_MIME | ?
+files/generated_media.rs::IMAGE_SUFFIXES | ?
+files/generated_media.rs::IMAGE_TOOLS | ?
+files/generated_media.rs::Meta | ?
+files/generated_media.rs::as_dict | ?
+files/generated_media.rs::hex8 | ?
+files/generated_media.rs::images_in | ?
+files/generated_media.rs::is_image_tool | ?
+files/generated_media.rs::media_paths_in | ?
+files/generated_media.rs::mime_for | ?
+files/generated_media.rs::note_media_file | ?
+files/generated_media.rs::note_tool_images | ?
+files/generated_media.rs::now | ?
+files/generated_media.rs::paths_in | ?
+files/generated_media.rs::save | ?
+files/generated_media.rs::save_index | ?
+files/generated_media.rs::save_inner | ?
+files/generated_media.rs::str_of | ?
+files/generated_media.rs::turn_attachments | ?
+files/journal.rs::blob | ?
+files/journal.rs::delete_runs | ?
+files/journal.rs::index_stamp | ?
+files/journal.rs::path_aliases | ?
+files/journal.rs::recent_after_hash | ?
+files/journal.rs::remember_blob | ?
+files/journal.rs::watch_get | ?
+files/journal.rs::watch_replace | ?
+files/lanes.rs::arg | ?
+files/lanes.rs::check_answer | ?
+files/lanes.rs::extract_paths | ?
+files/lanes.rs::join | ?
+files/lanes.rs::lane_block_reason | ?
+files/lanes.rs::or_content | ?
+files/media.rs::NO_CHAT_CAPTURE_ERROR | ?
+files/mod.rs::answer | ?
+files/mod.rs::apply_probe | ?
+files/mod.rs::change_from | ?
+files/mod.rs::ctx_from | ?
+files/mod.rs::generated_probe | ?
+files/mod.rs::journal_probe | ?
+files/mod.rs::media_probe | ?
+files/mod.rs::ops_probe | ?
+files/mod.rs::probe | ?
+files/mod.rs::routes | ?
+files/mod.rs::text | ?
+files/paths.rs::looks_absolute | ?
+files/project_ops.rs::purge_undo_trash | ?
+files/watch.rs::HumanWatch | ?
+files/watch.rs::NO_ISLAND_S | ?
+files/watch.rs::Notifier | ?
+files/watch.rs::POLL_S | ?
+files/watch.rs::Pending | ?
+files/watch.rs::RECENT_WINDOW_S | ?
+files/watch.rs::RESCAN_S | ?
+files/watch.rs::Row | ?
+files/watch.rs::SKIP_DIR | ?
+files/watch.rs::STABLE_POLLS | ?
+files/watch.rs::WATCH_EXT | ?
+files/watch.rs::WATCH_REL | ?
+files/watch.rs::canon_key | ?
+files/watch.rs::commit | ?
+files/watch.rs::fp | ?
+files/watch.rs::load_saved | ?
+files/watch.rs::now | ?
+files/watch.rs::open | ?
+files/watch.rs::pipeline_owns | ?
+files/watch.rs::read_file | ?
+files/watch.rs::read_known | ?
+files/watch.rs::read_text | ?
+files/watch.rs::same | ?
+files/watch.rs::save_saved | ?
+files/watch.rs::scan | ?
+files/watch.rs::sleep | ?
+files/watch.rs::spawn | ?
+files/watch.rs::tick | ?
+files/watch.rs::wait | ?
+files/watch.rs::watch_writer | ?
+files/writer.rs::after_hash | ?
+files/writer.rs::before_content | ?
+files/writer.rs::before_hash | ?
+files/writer.rs::name | ?
+files/writer.rs::op | ?
+files/writer.rs::tool | ?
+mcp/bridge_proxy.rs::set_server_on_demand | ?
+mcp/catalog.rs::Access | ?
+mcp/catalog.rs::Caller | ?
+mcp/catalog.rs::ENGINE_TOOLS | ?
+mcp/catalog.rs::FAILURE_CODES | ?
+mcp/catalog.rs::Job | ?
+mcp/catalog.rs::NeedsPreview | ?
+mcp/catalog.rs::PENDING_ARGS | ?
+mcp/catalog.rs::Preview | ?
+mcp/catalog.rs::REFUSES | ?
+mcp/catalog.rs::RUN_ARGS | ?
+mcp/catalog.rs::SANDBOX_OS_CHOICES | ?
+mcp/catalog.rs::SANDBOX_OS_DESCRIPTION | ?
+mcp/catalog.rs::SANDBOX_REQUESTS | ?
+mcp/catalog.rs::SANDBOX_TOOLS | ?
+mcp/catalog.rs::SERVICE_ACTIONS | ?
+mcp/catalog.rs::SandboxTool | ?
+mcp/catalog.rs::Target | ?
+mcp/catalog.rs::UNSCOPED_ARGS | ?
+mcp/catalog.rs::UNSCOPED_NAMES | ?
+mcp/catalog.rs::bound | ?
+mcp/catalog.rs::caps_catalog | ?
+mcp/catalog.rs::gate | ?
+mcp/catalog.rs::given | ?
+mcp/catalog.rs::is_read_call | ?
+mcp/catalog.rs::needs_preview | ?
+mcp/catalog.rs::redact | ?
+mcp/catalog.rs::resume | ?
+mcp/catalog.rs::sandbox_tool | ?
+mcp/dispatch.rs::probe | ?
+mcp/epic.rs::EDITOR_UEFN | ?
+mcp/epic.rs::EDITOR_UNREAL | ?
+mcp/epic.rs::EPIC_MCP_SETUP_STEPS | ?
+mcp/epic.rs::EPIC_PRUNED_DUCKY_TOOLS | ?
+mcp/epic.rs::EPIC_READ_PREFIXES | ?
+mcp/epic.rs::LOOPBACK_HOSTS | ?
+mcp/epic.rs::OWNER_CACHE_S | ?
+mcp/epic.rs::PROBE_CACHE_S | ?
+mcp/epic.rs::PROBE_TIMEOUT_S | ?
+mcp/epic.rs::UNREAL_EDITOR_MCP_PORT | ?
+mcp/epic.rs::UNREAL_MCP_SETUP_STEPS | ?
+mcp/epic.rs::UNREAL_MOVED_NOTE | ?
+mcp/epic.rs::at | ?
+mcp/epic.rs::blocked_steps | ?
+mcp/epic.rs::decide | ?
+mcp/epic.rs::editor_label | ?
+mcp/epic.rs::editor_of_process | ?
+mcp/epic.rs::epic_tool_mutating | ?
+mcp/epic.rs::expected_editor | ?
+mcp/epic.rs::has_file | ?
+mcp/epic.rs::host_info | ?
+mcp/epic.rs::host_port | ?
+mcp/epic.rs::port_owner | ?
+mcp/epic.rs::probe | ?
+mcp/epic.rs::result | ?
+mcp/epic.rs::root | ?
+mcp/epic.rs::row | ?
+mcp/epic.rs::split_url | ?
+mcp/epic.rs::tcp_open | ?
+mcp/epic.rs::uefn_url | ?
+mcp/epic.rs::with_port | ?
+mcp/login_path.rs::which | ?
+mcp/mod.rs::routes | ?
+mcp/registry.rs::intent_pattern | ?
+mcp/server.rs::close_run | ?
+mcp/server.rs::serving | ?

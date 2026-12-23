@@ -1,0 +1,180 @@
+# Items of the backend that nothing reaches from the app's start.
+# The compiler finds them: the backend's library is checked as a program with the feature
+# `whole-app`, and every "never used" warning is one item. `release/unused_rust.py` compares
+# that list with these files and fails on an item that is not listed, and on a line whose
+# item is gone or has a caller now.
+#
+# One line per item, or one line for a whole file:
+#   <path>::<name> | <reason>
+#   <path> | <reason>
+# <path> is relative to native_launcher/crates/backend/src.
+#
+# A reason starts with one of these words:
+#   host   the Python plugin host does this job (name the Python file)
+#   test   only tests or the parity test routes use it
+#   os     used on another system only (name the system)
+#   old    replaced (name what does the job now); to be deleted
+#   lost   a feature the app lost (say what the person misses); it gets its own fix
+#   later  kept on purpose (say for what)
+#   ?      nobody has looked yet; the check fails while one is left
+
+sandbox/network_view.rs::Binding | ?
+sandbox/network_view.rs::Conflict | ?
+sandbox/network_view.rs::LOOPBACK | ?
+sandbox/network_view.rs::Probe | ?
+sandbox/network_view.rs::Stack | ?
+sandbox/network_view.rs::apply_offer | ?
+sandbox/network_view.rs::bound | ?
+sandbox/network_view.rs::explain | ?
+sandbox/network_view.rs::members | ?
+sandbox/network_view.rs::port_conflicts | ?
+sandbox/network_view.rs::port_number | ?
+sandbox/network_view.rs::published | ?
+sandbox/network_view.rs::recheck | ?
+sandbox/network_view.rs::service_networks | ?
+sandbox/network_view.rs::services | ?
+sandbox/network_view.rs::targets | ?
+sandbox/operations.rs::Delete | ?
+sandbox/operations.rs::MAX_LINE | ?
+sandbox/operations.rs::MAX_PROGRESS_LINES | ?
+sandbox/operations.rs::refresh | ?
+sandbox/operations.rs::report | ?
+sandbox/overview.rs::Inputs | ?
+sandbox/overview.rs::SIZE_TTL_MS | ?
+sandbox/overview.rs::VmFigures | ?
+sandbox/overview.rs::WARN_BYTES | ?
+sandbox/overview.rs::get | ?
+sandbox/overview.rs::sandbox_overview | ?
+sandbox/overview.rs::with_figures | ?
+sandbox/panel.rs::SERVED | ?
+sandbox/panel.rs::SERVED_ELSEWHERE | ?
+sandbox/panel.rs::UNSERVED | ?
+sandbox/panel.rs::connect | ?
+sandbox/panel.rs::empty | ?
+sandbox/panel.rs::params | ?
+sandbox/panel.rs::set | ?
+sandbox/paths.rs::leftover_dir | ?
+sandbox/programs.rs::letters | ?
+sandbox/programs.rs::look_up_in_box | ?
+sandbox/programs.rs::memory_mb | ?
+sandbox/programs.rs::tree_sockets | ?
+sandbox/project_lifecycle.rs::Kind | ?
+sandbox/project_lifecycle.rs::Lifecycle | ?
+sandbox/project_lifecycle.rs::Report | ?
+sandbox/project_lifecycle.rs::Store | ?
+sandbox/project_lifecycle.rs::Switch | ?
+sandbox/project_lifecycle.rs::Thing | ?
+sandbox/project_lifecycle.rs::clear | ?
+sandbox/project_lifecycle.rs::disposable | ?
+sandbox/project_lifecycle.rs::down | ?
+sandbox/project_lifecycle.rs::engine_removal | ?
+sandbox/project_lifecycle.rs::file | ?
+sandbox/project_lifecycle.rs::inside | ?
+sandbox/project_lifecycle.rs::migrate | ?
+sandbox/project_lifecycle.rs::prune | ?
+sandbox/project_lifecycle.rs::remove | ?
+sandbox/project_lifecycle.rs::rollback | ?
+sandbox/project_lifecycle.rs::separate | ?
+sandbox/project_lifecycle.rs::to_json | ?
+sandbox/project_lifecycle.rs::word | ?
+sandbox/project_services.rs::Kube | ?
+sandbox/project_services.rs::Pull | ?
+sandbox/project_services.rs::set_clusters_budget | ?
+sandbox/registry.rs::ENV | ?
+sandbox/registry.rs::FILE | ?
+sandbox/registry.rs::Offline | ?
+sandbox/registry.rs::Refresh | ?
+sandbox/registry.rs::connect | ?
+sandbox/registry.rs::linux_env | ?
+sandbox/registry.rs::revoke | ?
+sandbox/relay.rs::count | ?
+sandbox/resource_control.rs::capacity | ?
+sandbox/resource_control.rs::connect_sources | ?
+sandbox/resource_control.rs::set_vm_memory | ?
+sandbox/resources.rs::Inventory | ?
+sandbox/resources.rs::PROJECTS | ?
+sandbox/resources.rs::Row | ?
+sandbox/resources.rs::check | ?
+sandbox/resources.rs::forget | ?
+sandbox/resources.rs::of | ?
+sandbox/resources.rs::project_lock | ?
+sandbox/resources.rs::reconcile | ?
+sandbox/resources.rs::remove | ?
+sandbox/rows.rs::CLUSTER_STOP | ?
+sandbox/rows.rs::VM_STOPPED | ?
+sandbox/rows.rs::rows | ?
+sandbox/rows.rs::stop_container | ?
+sandbox/rows.rs::stop_job | ?
+sandbox/rules.rs::Traced | ?
+sandbox/rules.rs::can_trace | ?
+sandbox/rules.rs::traced | ?
+sandbox/runtimes.rs::SH_LICENSE | ?
+sandbox/runtimes.rs::SH_SOURCE | ?
+sandbox/runtimes.rs::unzip | ?
+sandbox/services.rs::Action | ?
+sandbox/services.rs::Change | ?
+sandbox/services.rs::Compose | ?
+sandbox/services.rs::Failure | ?
+sandbox/services.rs::LOG_CHARS | ?
+sandbox/services.rs::LOG_LINES | ?
+sandbox/services.rs::POLL_SECONDS | ?
+sandbox/services.rs::Previous | ?
+sandbox/services.rs::Rollout | ?
+sandbox/services.rs::STEP_SECONDS | ?
+sandbox/services.rs::ServiceState | ?
+sandbox/services.rs::Target | ?
+sandbox/services.rs::act | ?
+sandbox/services.rs::apply | ?
+sandbox/services.rs::begin | ?
+sandbox/services.rs::changes | ?
+sandbox/services.rs::changes_dir | ?
+sandbox/services.rs::failure | ?
+sandbox/services.rs::finish | ?
+sandbox/services.rs::first_line | ?
+sandbox/services.rs::has_probe | ?
+sandbox/services.rs::list | ?
+sandbox/services.rs::logs | ?
+sandbox/services.rs::named_volumes | ?
+sandbox/services.rs::need | ?
+sandbox/services.rs::open_change | ?
+sandbox/services.rs::order | ?
+sandbox/services.rs::read_all | ?
+sandbox/services.rs::reconcile | ?
+sandbox/services.rs::rollback | ?
+sandbox/services.rs::row | ?
+sandbox/services.rs::rows | ?
+sandbox/services.rs::run | ?
+sandbox/services.rs::settle | ?
+sandbox/services.rs::st | ?
+sandbox/services.rs::up | ?
+sandbox/services.rs::wait_ready | ?
+sandbox/stats_tool.rs::figures | ?
+sandbox/storage.rs::Agent | ?
+sandbox/storage.rs::FILE | ?
+sandbox/storage.rs::Measured | ?
+sandbox/storage.rs::Remote | ?
+sandbox/storage.rs::VERSION | ?
+sandbox/storage.rs::fields | ?
+sandbox/storage.rs::forget | ?
+sandbox/storage.rs::last | ?
+sandbox/storage.rs::load | ?
+sandbox/storage.rs::mb | ?
+sandbox/storage.rs::measure | ?
+sandbox/storage.rs::record | ?
+sandbox/storage.rs::store_path | ?
+sandbox/storage.rs::to_json | ?
+sandbox/storage.rs::unique_bytes | ?
+sandbox/storage.rs::write | ?
+sandbox/teardown.rs::Cancel | ?
+sandbox/tools.rs::planned_tools | ?
+sandbox/tools.rs::skips_card | ?
+sandbox/volumes.rs::Agent | ?
+sandbox/volumes.rs::Bulk | ?
+sandbox/volumes.rs::Prune | ?
+sandbox/volumes.rs::Uninstall | ?
+sandbox/volumes.rs::adopt | ?
+sandbox/volumes.rs::in_memory | ?
+sandbox/volumes.rs::link | ?
+sandbox/volumes.rs::prunable | ?
+sandbox/volumes.rs::record_bind | ?
+sandbox/volumes.rs::record_size | ?

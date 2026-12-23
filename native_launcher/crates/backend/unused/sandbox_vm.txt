@@ -1,0 +1,201 @@
+# Items of the backend that nothing reaches from the app's start.
+# The compiler finds them: the backend's library is checked as a program with the feature
+# `whole-app`, and every "never used" warning is one item. `release/unused_rust.py` compares
+# that list with these files and fails on an item that is not listed, and on a line whose
+# item is gone or has a caller now.
+#
+# One line per item, or one line for a whole file:
+#   <path>::<name> | <reason>
+#   <path> | <reason>
+# <path> is relative to native_launcher/crates/backend/src.
+#
+# A reason starts with one of these words:
+#   host   the Python plugin host does this job (name the Python file)
+#   test   only tests or the parity test routes use it
+#   os     used on another system only (name the system)
+#   old    replaced (name what does the job now); to be deleted
+#   lost   a feature the app lost (say what the person misses); it gets its own fix
+#   later  kept on purpose (say for what)
+#   ?      nobody has looked yet; the check fails while one is left
+
+sandbox/vm.rs::FakeEngine | ?
+sandbox/vm.rs::FakeInner | ?
+sandbox/vm.rs::NO_KUBE_FILES | ?
+sandbox/vm.rs::NO_STACKS | ?
+sandbox/vm.rs::engine | ?
+sandbox/vm.rs::executions | ?
+sandbox/vm.rs::leases | ?
+sandbox/vm.rs::level_check | ?
+sandbox/vm.rs::new | ?
+sandbox/vm.rs::ready | ?
+sandbox/vm.rs::ready_with | ?
+sandbox/vm.rs::refused | ?
+sandbox/vm.rs::req_from | ?
+sandbox/vm.rs::sleeping | ?
+sandbox/vm.rs::stale | ?
+sandbox/vm.rs::starts | ?
+sandbox/vm.rs::status | ?
+sandbox/vm.rs::status_from | ?
+sandbox/vm.rs::wake | ?
+sandbox/vm/apps.rs::which | ?
+sandbox/vm/apps.rs::which_args | ?
+sandbox/vm/budget.rs::Applier | ?
+sandbox/vm/budget.rs::GUEST_RESERVE_MB | ?
+sandbox/vm/budget.rs::Held | ?
+sandbox/vm/budget.rs::Machine | ?
+sandbox/vm/budget.rs::SLICE | ?
+sandbox/vm/budget.rs::ensure | ?
+sandbox/vm/budget.rs::held_by | ?
+sandbox/vm/budget.rs::mac_fits | ?
+sandbox/vm/budget.rs::on_start | ?
+sandbox/vm/budget.rs::resize_args | ?
+sandbox/vm/budget.rs::set_property | ?
+sandbox/vm/budget.rs::state | ?
+sandbox/vm/build.rs::run_image | ?
+sandbox/vm/caps.rs::memory_flag | ?
+sandbox/vm/caps.rs::state_fields | ?
+sandbox/vm/cluster.rs::IDLE_STOP | ?
+sandbox/vm/cluster.rs::WATCHING | ?
+sandbox/vm/cluster.rs::ensure_k8s_machine | ?
+sandbox/vm/cluster.rs::idle_expired | ?
+sandbox/vm/cluster.rs::shutdown | ?
+sandbox/vm/cluster.rs::stop | ?
+sandbox/vm/cluster.rs::stop_if_idle | ?
+sandbox/vm/compose.rs::command | ?
+sandbox/vm/contracts.rs::InstallStatus | ?
+sandbox/vm/contracts.rs::Lease | ?
+sandbox/vm/contracts.rs::LeaseLost | ?
+sandbox/vm/contracts.rs::Shutdown | ?
+sandbox/vm/contracts.rs::Stale | ?
+sandbox/vm/contracts.rs::acquire_lease | ?
+sandbox/vm/contracts.rs::budget | ?
+sandbox/vm/contracts.rs::install | ?
+sandbox/vm/contracts.rs::install_status | ?
+sandbox/vm/contracts.rs::recover | ?
+sandbox/vm/contracts.rs::release_lease | ?
+sandbox/vm/engine.rs::connect_recovery_check | ?
+sandbox/vm/engine.rs::end_lease | ?
+sandbox/vm/engine.rs::has_machine | ?
+sandbox/vm/engine.rs::holding_containers | ?
+sandbox/vm/engine.rs::idle_report | ?
+sandbox/vm/engine.rs::install_podman_fix | ?
+sandbox/vm/engine.rs::lease | ?
+sandbox/vm/engine.rs::set_idle_time | ?
+sandbox/vm/engine.rs::set_set_up_hook | ?
+sandbox/vm/engine.rs::stop_now | ?
+sandbox/vm/exit.rs::kind | ?
+sandbox/vm/exit.rs::logs_with_reason | ?
+sandbox/vm/exit.rs::mark_row | ?
+sandbox/vm/exit.rs::with_reason | ?
+sandbox/vm/idle.rs::apply_setting | ?
+sandbox/vm/idle.rs::at_shutdown | ?
+sandbox/vm/idle.rs::end_lease | ?
+sandbox/vm/idle.rs::holds | ?
+sandbox/vm/idle.rs::lease | ?
+sandbox/vm/idle.rs::set_after | ?
+sandbox/vm/image.rs::RECIPE | ?
+sandbox/vm/image.rs::box_image | ?
+sandbox/vm/kube_play.rs::TOOLS | ?
+sandbox/vm/limits.rs::Terminal | ?
+sandbox/vm/limits.rs::sandbox_set_limits | ?
+sandbox/vm/linux_slice.rs::apply_budget_argv | ?
+sandbox/vm/linux_slice.rs::compose_into_slice | ?
+sandbox/vm/linux_slice.rs::delegates | ?
+sandbox/vm/linux_slice.rs::linux_slice | ?
+sandbox/vm/linux_slice.rs::podman_args | ?
+sandbox/vm/linux_slice.rs::probe | ?
+sandbox/vm/linux_slice.rs::slice_for | ?
+sandbox/vm/macos.rs::host_block_rules | ?
+sandbox/vm/mcp_session.rs::NO_WINDOWS | ?
+sandbox/vm/mcp_session.rs::as_launch | ?
+sandbox/vm/mcp_session.rs::walls_off | ?
+sandbox/vm/mounts.rs::LABEL_KEY | ?
+sandbox/vm/mounts.rs::MACHINE_GIT_ROOT | ?
+sandbox/vm/mounts.rs::in_machine | ?
+sandbox/vm/mounts.rs::label | ?
+sandbox/vm/mounts.rs::needs_new_box | ?
+sandbox/vm/mounts.rs::sh_quote | ?
+sandbox/vm/names.rs::SETUP_TIMEOUT | ?
+sandbox/vm/names.rs::qualify_images | ?
+sandbox/vm/names.rs::setup_job | ?
+sandbox/vm/networks.rs::allow_prompt | ?
+sandbox/vm/networks.rs::join_remembered | ?
+sandbox/vm/networks.rs::leave_all | ?
+sandbox/vm/networks.rs::status | ?
+sandbox/vm/networks.rs::verified | ?
+sandbox/vm/rootless.rs::CONF_OVERRIDE | ?
+sandbox/vm/rootless.rs::DELEGATE_DROPIN | ?
+sandbox/vm/rootless.rs::DELEGATE_DROPIN_PATH | ?
+sandbox/vm/rootless.rs::DUCKY_CONTAINERS_CONF | ?
+sandbox/vm/rootless.rs::HostFacts | ?
+sandbox/vm/rootless.rs::KIND_KERNEL_MODULES | ?
+sandbox/vm/rootless.rs::MIN_SYSTEMD | ?
+sandbox/vm/rootless.rs::REFUSAL | ?
+sandbox/vm/rootless.rs::cluster_ready | ?
+sandbox/vm/rootless.rs::dropin_command | ?
+sandbox/vm/rootless.rs::kind_create | ?
+sandbox/vm/rootless.rs::linux_cluster_ready | ?
+sandbox/vm/rootless.rs::linux_podman_env | ?
+sandbox/vm/rootless.rs::missing_modules | ?
+sandbox/vm/rootless.rs::module_present | ?
+sandbox/vm/rootless.rs::parse_systemd_version | ?
+sandbox/vm/rootless.rs::postinstall_script | ?
+sandbox/vm/rootless.rs::ready_then | ?
+sandbox/vm/rootless.rs::stdout | ?
+sandbox/vm/rootless.rs::user_uid | ?
+sandbox/vm/rootless.rs::write_containers_conf | ?
+sandbox/vm/size.rs::BOX_DEFAULT_MB | ?
+sandbox/vm/size.rs::GUEST_RESERVE_MB | ?
+sandbox/vm/size.rs::MACHINE_MAX_MB | ?
+sandbox/vm/size.rs::MACHINE_MIN_MB | ?
+sandbox/vm/size.rs::PC_MIN_MB | ?
+sandbox/vm/size.rs::container_cap_mb | ?
+sandbox/vm/size.rs::machine_for | ?
+sandbox/vm/size.rs::machine_memory_mb | ?
+sandbox/vm/size.rs::pc_total_mb | ?
+sandbox/vm/size.rs::real_machine_mb | ?
+sandbox/vm/stacks.rs::TOOLS | ?
+sandbox/vm/stacks.rs::schemas | ?
+sandbox/vm/uninstall.rs::Container | ?
+sandbox/vm/uninstall.rs::DiskUsage | ?
+sandbox/vm/uninstall.rs::Image | ?
+sandbox/vm/uninstall.rs::MB | ?
+sandbox/vm/uninstall.rs::disk_usage | ?
+sandbox/vm/uninstall.rs::images_mb_from_df | ?
+sandbox/vm/uninstall.rs::k8s_disk | ?
+sandbox/vm/uninstall.rs::label | ?
+sandbox/vm/uninstall.rs::machine_disk | ?
+sandbox/vm/uninstall.rs::self_care_entry | ?
+sandbox/vm/uninstall.rs::size_of | ?
+sandbox/vm/uninstall.rs::total_mb | ?
+sandbox/vm/windows.rs::engine_unreachable | ?
+sandbox/vm/windows.rs::podman_cmd | ?
+sandbox/vm/windows.rs::setup_windows | ?
+sandbox/vm/windows.rs::update_wsl | ?
+sandbox/vm/windows.rs::with_live_engine | ?
+sandbox/walls.rs::GitGrant | ?
+sandbox/walls.rs::NO_VM_BOX | ?
+sandbox/walls.rs::Probe | ?
+sandbox/walls.rs::reassert | ?
+sandbox/walls.rs::select | ?
+sandbox/walls/bwrap.rs::bundled | ?
+sandbox/walls/bwrap.rs::bwrap_dir | ?
+sandbox/walls/bwrap.rs::mxc_path | ?
+sandbox/walls/bwrap.rs::on_path | ?
+sandbox/walls/bwrap.rs::path_first | ?
+sandbox/walls/denials.rs::HINT | ?
+sandbox/walls/denials.rs::hint | ?
+sandbox/walls/drives.rs::path | ?
+sandbox/walls/drives.rs::root | ?
+sandbox/walls/level.rs::add_walls | ?
+sandbox/walls/level.rs::level_async | ?
+sandbox/walls/level.rs::walls_fields | ?
+sandbox/walls/linux.rs::DISPLAY_SOCKETS | ?
+sandbox/walls/macos.rs::macos_supported | ?
+sandbox/walls/macos.rs::seatbelt | ?
+sandbox/walls/policy.rs::policy_for | ?
+sandbox/walls/quote.rs::command_line | ?
+sandbox/walls/windows.rs::win_rules | ?
+sandbox/walls/wrapper.rs::letters | ?
+sandbox/walls/wrapper.rs::wrapped_for | ?
+sandbox/walls/wrapper.rs::wrapper_for | ?

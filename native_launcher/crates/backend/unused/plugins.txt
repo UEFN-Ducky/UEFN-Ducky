@@ -1,0 +1,160 @@
+# Items of the backend that nothing reaches from the app's start.
+# The compiler finds them: the backend's library is checked as a program with the feature
+# `whole-app`, and every "never used" warning is one item. `release/unused_rust.py` compares
+# that list with these files and fails on an item that is not listed, and on a line whose
+# item is gone or has a caller now.
+#
+# One line per item, or one line for a whole file:
+#   <path>::<name> | <reason>
+#   <path> | <reason>
+# <path> is relative to native_launcher/crates/backend/src.
+#
+# A reason starts with one of these words:
+#   host   the Python plugin host does this job (name the Python file)
+#   test   only tests or the parity test routes use it
+#   os     used on another system only (name the system)
+#   old    replaced (name what does the job now); to be deleted
+#   lost   a feature the app lost (say what the person misses); it gets its own fix
+#   later  kept on purpose (say for what)
+#   ?      nobody has looked yet; the check fails while one is left
+
+plugins/host_cache.rs::probe | ?
+plugins/host_cache.rs::run_probe | ?
+plugins/host_llm.rs::probe | ?
+plugins/host_llm.rs::strip_id | ?
+plugins/ledger.rs::Answer | ?
+plugins/ledger.rs::CAPABILITIES | ?
+plugins/ledger.rs::KINDS | ?
+plugins/ledger.rs::LOCK_MODES | ?
+plugins/ledger.rs::OPS | ?
+plugins/ledger.rs::TEAMMATE | ?
+plugins/ledger.rs::failed | ?
+plugins/ledger.rs::person | ?
+plugins/ledger.rs::reason | ?
+plugins/ledger.rs::unit_of | ?
+plugins/ledger.rs::user_id | ?
+plugins/mod.rs::routes | ?
+plugins/model_gate.rs::LOCK | ?
+plugins/model_gate.rs::model_allowed | ?
+plugins/model_gate.rs::probe | ?
+plugins/model_gate.rs::same_model | ?
+plugins/model_gate.rs::set_allowed_models | ?
+plugins/panel_methods.rs::TABLE | ?
+plugins/panel_presence.rs::erase_plugin_local | ?
+plugins/panel_presence.rs::forget_all | ?
+plugins/panel_presence.rs::local_name | ?
+plugins/panel_presence.rs::panel_state | ?
+plugins/panel_presence.rs::plugin_local_dir | ?
+plugins/panel_presence.rs::probe | ?
+plugins/panel_presence.rs::tab_plugin | ?
+plugins/platform.rs::ANY | ?
+plugins/platform.rs::FILE_FIELDS | ?
+plugins/platform.rs::NO_PLATFORM_BUILD | ?
+plugins/platform.rs::arch_of | ?
+plugins/platform.rs::artifact_file_name | ?
+plugins/platform.rs::artifact_for_build | ?
+plugins/platform.rs::ask_for_this_platform | ?
+plugins/platform.rs::download_problem | ?
+plugins/platform.rs::file_fields | ?
+plugins/platform.rs::legacy_view | ?
+plugins/platform.rs::module_abi | ?
+plugins/platform.rs::module_suffix | ?
+plugins/platform.rs::pick_artifact | ?
+plugins/platform.rs::platform_label | ?
+plugins/platform.rs::platform_problem | ?
+plugins/platform.rs::probe | ?
+plugins/platform.rs::put_artifact | ?
+plugins/platform.rs::python_abi | ?
+plugins/platform.rs::record_artifacts | ?
+plugins/platform.rs::refuse_other_build | ?
+plugins/platform.rs::wanted | ?
+plugins/scopes.rs::ASSET_MAX_BYTES | ?
+plugins/scopes.rs::DOC_MAX_BYTES | ?
+plugins/scopes.rs::account_id_for | ?
+plugins/scopes.rs::asset_file | ?
+plugins/scopes.rs::encode_doc | ?
+plugins/scopes.rs::personal_scope | ?
+plugins/scopes.rs::plugin_dir | ?
+plugins/scopes.rs::probe | ?
+plugins/scopes.rs::scopes_root | ?
+plugins/scopes.rs::valid_asset_path | ?
+plugins/scopes.rs::valid_doc_key | ?
+plugins/sidecar.rs::PROTOCOL | ?
+plugins/sidecar.rs::python_host | ?
+plugins/sidecar.rs::seed_tools | ?
+plugins/spaces.rs::STATE_CLOSED | ?
+plugins/spaces.rs::account_change_plugins | ?
+plugins/spaces.rs::probe | ?
+plugins/spaces.rs::purge_space | ?
+plugins/spaces.rs::shared_scope | ?
+plugins/spaces.rs::sharing_allowed | ?
+plugins/store.rs::INSTALLS | ?
+plugins/store.rs::Install | ?
+plugins/store.rs::MAX_PLUGIN_UNCOMPRESSED_BYTES | ?
+plugins/store.rs::MAX_PLUGIN_ZIP_BYTES | ?
+plugins/store.rs::STAGING | ?
+plugins/store.rs::Stop | ?
+plugins/store.rs::fail | ?
+plugins/store.rs::install_stopped_halfway | ?
+plugins/store.rs::install_zip | ?
+plugins/store.rs::new_staging | ?
+plugins/store.rs::parse_manifest | ?
+plugins/store.rs::parts | ?
+plugins/store.rs::read_members | ?
+plugins/store.rs::remove_files | ?
+plugins/store.rs::sweep_staging | ?
+plugins/team.rs::DEVICE_KEY | ?
+plugins/team.rs::device_id | ?
+plugins/team.rs::probe | ?
+plugins/team.rs::synced_event | ?
+team_sync/folders.rs::AFTER_PULL | ?
+team_sync/folders.rs::APP_DIR | ?
+team_sync/folders.rs::CORE_DIRS | ?
+team_sync/folders.rs::FIELDS | ?
+team_sync/folders.rs::Folder | ?
+team_sync/folders.rs::ID_RE | ?
+team_sync/folders.rs::LOCKS | ?
+team_sync/folders.rs::MAX_FOLDERS | ?
+team_sync/folders.rs::MAX_GLOBS | ?
+team_sync/folders.rs::MAX_ROOT | ?
+team_sync/folders.rs::ON_LOCKED | ?
+team_sync/folders.rs::PULLING | ?
+team_sync/folders.rs::TEST_RUNNING | ?
+team_sync/folders.rs::TOKENS | ?
+team_sync/folders.rs::UNITS | ?
+team_sync/folders.rs::bad_char | ?
+team_sync/folders.rs::casefold | ?
+team_sync/folders.rs::check | ?
+team_sync/folders.rs::choice_error | ?
+team_sync/folders.rs::declaration_errors | ?
+team_sync/folders.rs::declarations | ?
+team_sync/folders.rs::entry | ?
+team_sync/folders.rs::glob_errors | ?
+team_sync/folders.rs::id_ok | ?
+team_sync/folders.rs::key | ?
+team_sync/folders.rs::norm_name | ?
+team_sync/folders.rs::overlap | ?
+team_sync/folders.rs::probe | ?
+team_sync/folders.rs::project | ?
+team_sync/folders.rs::project_id_for | ?
+team_sync/folders.rs::project_id_from | ?
+team_sync/folders.rs::quote | ?
+team_sync/folders.rs::remove_tree | ?
+team_sync/folders.rs::root_errors | ?
+team_sync/folders.rs::strings | ?
+team_sync/folders.rs::to_json | ?
+team_sync/folders.rs::unlink | ?
+team_sync/mod.rs::routes | ?
+team_sync/scheduler.rs::IDLE_EVERY_S | ?
+team_sync/scheduler.rs::NEEDS_ACCOUNT | ?
+team_sync/scheduler.rs::NO_PROVIDER_ERROR | ?
+team_sync/scheduler.rs::SLOW_STATES | ?
+team_sync/scheduler.rs::WANTED | ?
+team_sync/scheduler.rs::flush | ?
+team_sync/scheduler.rs::no_engine | ?
+team_sync/scheduler.rs::probe | ?
+team_sync/scheduler.rs::run_round | ?
+team_sync/scheduler.rs::space_active | ?
+team_sync/scheduler.rs::start | ?
+team_sync/scheduler.rs::wake | ?
+team_sync/scheduler.rs::wanted | ?

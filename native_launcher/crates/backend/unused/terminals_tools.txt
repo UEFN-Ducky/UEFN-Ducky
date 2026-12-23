@@ -1,0 +1,78 @@
+# Items of the backend that nothing reaches from the app's start.
+# The compiler finds them: the backend's library is checked as a program with the feature
+# `whole-app`, and every "never used" warning is one item. `release/unused_rust.py` compares
+# that list with these files and fails on an item that is not listed, and on a line whose
+# item is gone or has a caller now.
+#
+# One line per item, or one line for a whole file:
+#   <path>::<name> | <reason>
+#   <path> | <reason>
+# <path> is relative to native_launcher/crates/backend/src.
+#
+# A reason starts with one of these words:
+#   host   the Python plugin host does this job (name the Python file)
+#   test   only tests or the parity test routes use it
+#   os     used on another system only (name the system)
+#   old    replaced (name what does the job now); to be deleted
+#   lost   a feature the app lost (say what the person misses); it gets its own fix
+#   later  kept on purpose (say for what)
+#   ?      nobody has looked yet; the check fails while one is left
+
+terminals/commit_guard.rs::scratch_refusal | ?
+terminals/focus_guard.rs::holders | ?
+terminals/manager.rs::is_held | ?
+terminals/mod.rs::probe | ?
+terminals/mod.rs::routes | ?
+terminals/path_env.rs::merge_posix | ?
+terminals/resource_guard.rs::HEAVY | ?
+terminals/resource_guard.rs::NEAR_CAP | ?
+terminals/resource_guard.rs::RESERVE_FLOOR_MB | ?
+terminals/resource_guard.rs::RESERVE_SHARE | ?
+terminals/resource_guard.rs::SHARE_FLOOR_MB | ?
+terminals/resource_guard.rs::Split | ?
+terminals/resource_guard.rs::UEFN_HEADROOM_FLOOR_MB | ?
+terminals/resource_guard.rs::UEFN_HEADROOM_SHARE | ?
+terminals/resource_guard.rs::budget_mb | ?
+terminals/resource_guard.rs::cap_hint | ?
+terminals/resource_guard.rs::fill_mb | ?
+terminals/resource_guard.rs::hit_cap | ?
+terminals/resource_guard.rs::is_heavy | ?
+terminals/resource_guard.rs::split_mb | ?
+terminals/resource_guard.rs::uefn_headroom_mb | ?
+terminals/session.rs::agent | ?
+terminals/session.rs::spawn | ?
+terminals/shells.rs::available_shells | ?
+terminals/tools.rs::RELEASE_SCRIPT | ?
+terminals/tools.rs::runs_here | ?
+tools/mod.rs::catalog | ?
+tools/mod.rs::listing | ?
+tools/mod.rs::routes | ?
+tools/tester/mod.rs::probe | ?
+tools/tester/session.rs::teleport_player | ?
+tools/verse/compile_hints.rs::CODE | ?
+tools/verse/compile_hints.rs::COMPILE_HINTS | ?
+tools/verse/compile_hints.rs::UNKNOWN_HINT | ?
+tools/verse/compile_hints.rs::extract_codes | ?
+tools/verse/compile_hints.rs::hint | ?
+tools/verse/compile_hints.rs::hints_for | ?
+tools/verse/mod.rs::probe | ?
+tools/verse/wire_preflight.rs::Scripted | ?
+tools/verse/wire_preflight.rs::probe | ?
+tools/verse/wire_preflight.rs::reset_stale_locks | ?
+tools_ext/assets.rs::probe_no_answer | ?
+tools_ext/mod.rs::TABLE | ?
+tools_ext/mod.rs::probe | ?
+tools_ext/mod.rs::routes | ?
+tools_ext/mod.rs::run | ?
+tools_ext/verse_stats.rs::MAX_FILES | ?
+tools_ext/verse_stats.rs::compile_entry | ?
+tools_ext/verse_stats.rs::record_compile | ?
+tools_uefn/mod.rs::TABLE | ?
+tools_uefn/mod.rs::routes | ?
+tools_uefn/mod.rs::run | ?
+tools_uefn/spec.rs::ListInt | ?
+tools_web/mod.rs::probe | ?
+tools_web/mod.rs::routes | ?
+tools_window/mod.rs::runs_here | ?
+tools_window/popups.rs::LONE_REJECT | ?
+tools_window/popups.rs::is_lone_button_popup | ?
