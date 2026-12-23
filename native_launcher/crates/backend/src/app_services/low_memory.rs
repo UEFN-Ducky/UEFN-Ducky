@@ -21,9 +21,13 @@
 //! Settings > General > PC memory warnings (`pc_memory_warnings`) turns both off; the quiet
 //! times still run, so turning them back on doesn't release a backlog.
 //!
-//! ponytail: Python also freed Ducky's own leftovers first and added a "UEFN grew" line
-//! from the editor gateway; neither has a Rust port, and the second would ask UEFN. Linux
-//! reads only amdgpu's sysfs files (Python also asked NVIDIA's NVML).
+//! Below the warning level Ducky first frees its own leftovers ([`Leftovers`]: once per low
+//! spell, at most every [`FREE_EVERY_S`]; self-care's `free_ducky_memory`, never a running
+//! turn or UEFN) and warns only when that wasn't enough, saying what it freed.
+//!
+//! ponytail: Python also added a "UEFN grew" line from the editor gateway; it would ask
+//! UEFN, so it stays out. Linux reads only amdgpu's sysfs files (Python also asked NVIDIA's
+//! NVML).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -69,6 +73,56 @@ pub const GPU_CALM_SHARE: f64 = 0.80;
 pub const GPU_CALM_S: f64 = 300.0;
 pub const GPU_EVERY_S: f64 = 1800.0;
 pub const GPU_TITLE: &str = "UEFN is nearly out of graphics memory";
+/// Ducky frees its own leftovers at most this often, and once per low spell.
+pub const FREE_EVERY_S: f64 = 300.0;
+
+/// When Ducky last freed its own leftovers, between readings (`_free_own_leftovers`).
+#[derive(Default)]
+pub struct Leftovers {
+    last: Option<f64>,
+    this_spell: bool,
+}
+
+impl Leftovers {
+    /// True when this reading should free them: under the warning level, the first time in
+    /// this low spell and [`FREE_EVERY_S`] after the last time. Back above it, the spell ends.
+    pub fn due(&mut self, now: f64, free: f64, total: Option<f64>) -> bool {
+        if free >= warn_below_gb(total) {
+            self.this_spell = false;
+            return false;
+        }
+        if self.this_spell || self.last.is_some_and(|at| now - at < FREE_EVERY_S) {
+            return false;
+        }
+        self.this_spell = true;
+        self.last = Some(now);
+        true
+    }
+}
+
+/// Self-care's answer freed something (`did` names a part, or memory came back).
+pub fn freed_any(freed: &Value) -> bool {
+    freed["did"].as_array().is_some_and(|did| !did.is_empty()) || freed["freed_mb"].as_f64().unwrap_or(0.0) > 0.0
+}
+
+/// `_freed_text`: "Ducky already freed 1.4 GB (2 leftover bridges, 3 idle terminals). ", or
+/// "" when it freed nothing worth saying.
+pub fn freed_text(freed: &Value) -> String {
+    let did: Vec<String> = freed["did"].as_array().into_iter().flatten().map(crate::store::pyjson::pystr).collect();
+    let mb = freed["freed_mb"].as_f64().unwrap_or(0.0);
+    if did.is_empty() && mb < 50.0 {
+        return String::new();
+    }
+    let amount = if mb >= 50.0 { format!(" {:.1} GB", mb / 1024.0) } else { String::new() };
+    let parts = if did.is_empty() { String::new() } else { format!(" ({})", did.join(", ")) };
+    format!("Ducky already freed{amount}{parts}. ")
+}
+
+/// Ducky's own leftovers freed (self-care's `free_ducky_memory`); its answer, `null` on a failure.
+async fn free_leftovers(api: &Arc<Api>) -> Value {
+    let args = Map::from_iter([("action".to_string(), json!("free_ducky_memory"))]);
+    crate::api::health::ducky_self_care_run(Arc::clone(api), args).await.unwrap_or(Value::Null)
+}
 
 /// What one memory reading calls for.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -674,18 +728,28 @@ async fn check_gpu(api: &Api, spell: &mut GpuSpell, now: f64) {
 pub fn start(api: Arc<Api>) {
     tokio::spawn(async move {
         let clock = Instant::now();
-        let (mut ram, mut spell) = (Ram::default(), GpuSpell::default());
+        let (mut ram, mut spell, mut leftovers) = (Ram::default(), GpuSpell::default(), Leftovers::default());
         let mut tick = tokio::time::interval(Duration::from_secs_f64(EVERY_S));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
             check_gpu(&api, &mut spell, clock.elapsed().as_secs_f64()).await;
-            let Some((free, total, stalled)) = read_ram().await else { continue };
+            let Some((mut free, total, stalled)) = read_ram().await else { continue };
+            let mut freed = Value::Null;
+            if leftovers.due(clock.elapsed().as_secs_f64(), free, total) {
+                freed = free_leftovers(&api).await;
+                if freed_any(&freed) {
+                    free = read_ram().await.map_or(free, |(again, _, _)| again);
+                    if free >= warn_below_gb(total) {
+                        continue; // Ducky's own leftovers were enough: nothing to tell the person
+                    }
+                }
+            }
             let Some(warning) = ram.check(clock.elapsed().as_secs_f64(), free, total, stalled) else { continue };
             if !warnings_on(&api).await {
                 continue;
             }
-            let cause = describe(free, total, warning.falling, &biggest_now().await);
+            let cause = freed_text(&freed) + &describe(free, total, warning.falling, &biggest_now().await);
             notify::alert(&api, ram_alert(warning, &cause));
             let props: Map<String, Value> = Map::from_iter([("free".to_string(), json!(free_bucket(free)))]);
             crate::api::usage::track(&api, "low_memory.warned", &props).await;
@@ -950,6 +1014,29 @@ mod tests {
         assert_eq!(ram.check(0.0, 3.0, Some(16.0), true), Some(Warning { critical: false, falling: true }));
         assert_eq!(full_pressure("some avg10=30.00 avg60=1 avg300=0 total=1\nfull avg10=12.50 avg60=0 avg300=0 total=0\n"), 12.5);
         assert_eq!(full_pressure("some avg10=30.00 avg60=1 avg300=0 total=1\n"), 0.0);
+    }
+
+    #[test]
+    fn ducky_frees_its_own_leftovers_once_per_low_spell_and_at_most_every_five_minutes() {
+        let mut left = Leftovers::default();
+        assert!(!left.due(0.0, 3.0, Some(16.0)), "plenty free: nothing to free");
+        assert!(left.due(30.0, 1.1, Some(16.0)), "the first low reading frees");
+        assert!(!left.due(60.0, 1.0, Some(16.0)), "once per spell");
+        assert!(!left.due(90.0, 3.0, Some(16.0)), "back above the level: the spell ends");
+        assert!(!left.due(120.0, 1.1, Some(16.0)), "a new spell, but within five minutes");
+        assert!(left.due(30.0 + FREE_EVERY_S, 1.1, Some(16.0)), "five minutes on, still the spell's first");
+    }
+
+    #[test]
+    fn a_warning_says_what_ducky_freed_first() {
+        let freed = json!({"ok": true, "freed_mb": 1433.6, "did": ["2 leftover bridges", "3 idle terminals"]});
+        assert!(freed_any(&freed));
+        assert_eq!(freed_text(&freed), "Ducky already freed 1.4 GB (2 leftover bridges, 3 idle terminals). ");
+        assert_eq!(freed_text(&json!({"freed_mb": 12.0, "did": []})), "", "too little to mention");
+        assert_eq!(freed_text(&json!({"freed_mb": 0.0, "did": ["1 idle terminal"]})), "Ducky already freed (1 idle terminal). ");
+        assert!(!freed_any(&Value::Null) && freed_text(&Value::Null).is_empty(), "self-care failed: the warning reads as before");
+        let cause = freed_text(&freed) + &describe(1.1, Some(16.0), false, &[]);
+        assert!(ram_alert(Warning { critical: false, falling: false }, &cause).detail.starts_with("Ducky already freed 1.4 GB"));
     }
 
     #[test]

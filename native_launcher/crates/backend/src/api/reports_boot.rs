@@ -5,19 +5,19 @@
 //! it runs, `closed` once it exits on purpose); the launcher adds its own `launcher` part.
 //! A start that finds the record of a run that is gone and never said it closed keeps a
 //! `kept-` report for Settings → Support ([`begin`]). Nothing is sent from here: the
-//! person sends it from there.
-//! ponytail: no pop-up asks to send it at start (Python's Tk window); the launcher's
-//! window can ask once it shows reports.
+//! person sends it from there. Python's pop-up at start asked to send it; now one
+//! notification says a report was kept and a click opens Settings → Support
+//! ([`crash_question`]).
 //! Each crash dump since the run started is read down to a summary and a cause
 //! ([`super::minidump`]); the three newest of each folder are kept.
 //! While the run goes, [`run_heartbeat`] writes a memory sample into the record every
 //! 30 s and [`stage`] each startup stage, so a crash with no dump still says how big
-//! things were and how far the start got.
-//! ponytail: the beat has no commit charge (`commit_gb`, `commit_limit_gb`) and is not
-//! kept in `crash/memory` (`memory_history`); add them when a report needs them.
+//! things were and how far the start got. Each beat carries the PC's commit charge
+//! (`commit_gb`, `commit_limit_gb`) and is also appended to `crash/memory`
+//! (`memory_history`: the last ten runs, two 1 MiB files each, numbers only, never sent).
 #![allow(clippy::disallowed_methods)] // runs on a blocking thread at start, or in a test probe
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
@@ -694,6 +694,26 @@ pub struct Before {
     pub report: String,
 }
 
+/// Where a click on [`crash_question`] goes: Settings → Support lists the kept reports.
+pub const SUPPORT_TAB: &str = "Support";
+
+/// `ask_pending`'s question, as one notification for the start that kept a report. Nothing
+/// is sent from here: a click opens Settings → Support, where the person reads it and sends
+/// it if they want to. None when this start kept no report.
+pub fn crash_question(before: &Before) -> Option<crate::notify::Alert> {
+    if before.report.is_empty() {
+        return None;
+    }
+    Some(crate::notify::Alert {
+        title: "UEFN Ducky".into(),
+        status: "Ducky closed unexpectedly last time.".into(),
+        level: "info".into(),
+        kind: "settings".into(),
+        target_id: SUPPORT_TAB.into(),
+        detail: "A crash report was kept on this PC. Open Settings > Support to read it and send it, if you want to.".into(),
+    })
+}
+
 fn write_record(record: &Fields) {
     let _ = sealed_file::write_whole(&crash_dir().join("boot.json"), dumps_ascii(&Value::Object(record.clone())).as_bytes());
 }
@@ -824,6 +844,105 @@ const TOP_OTHER_N: usize = 3;
 /// Windows' own memory accounting, not programs anyone can close.
 const NOT_PROGRAMS: [&str; 7] = ["system", "registry", "memory compression", "secure system", "idle", "system idle process", ""];
 const STAGES_KEPT: usize = 60;
+/// `memory_history`: a run's file is set aside at this size and a new one started.
+const HISTORY_FILE_MAX: usize = 1024 * 1024;
+/// `memory_history`: the runs whose samples are kept, this one included.
+const HISTORY_RUNS: usize = 10;
+
+/// The PC's commit charge and its limit in GB: what every program has asked for, against RAM
+/// plus the page file (a full commit ends programs while RAM still looks free). None where it
+/// can't be read.
+#[cfg(windows)]
+fn commit_gb() -> Option<(f64, f64)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: a zeroed plain struct with its length set; the call only fills it.
+    let mut stat: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    stat.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a valid pointer to the struct above.
+    if unsafe { GlobalMemoryStatusEx(&mut stat) } == 0 {
+        return None;
+    }
+    Some((stat.ullTotalPageFile.saturating_sub(stat.ullAvailPageFile) as f64 / GB, stat.ullTotalPageFile as f64 / GB))
+}
+
+#[cfg(target_os = "linux")]
+fn commit_gb() -> Option<(f64, f64)> {
+    meminfo_commit(&fs::read_to_string("/proc/meminfo").ok()?)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn commit_gb() -> Option<(f64, f64)> {
+    None
+}
+
+/// `Committed_AS` and `CommitLimit` of a `/proc/meminfo` text, in GB.
+#[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+fn meminfo_commit(text: &str) -> Option<(f64, f64)> {
+    let kb = |name: &str| text.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(':')?.split_whitespace().next()?.parse::<f64>().ok());
+    let per_gb = 1024.0 * 1024.0;
+    Some((kb("Committed_AS")? / per_gb, kb("CommitLimit")? / per_gb))
+}
+
+/// A history file's run key (`<started µs, 20 digits>-<pid>`), for `memory-<key>[-previous].jsonl`.
+fn history_key(name: &str) -> Option<&str> {
+    let stem = name.strip_prefix("memory-")?.strip_suffix(".jsonl")?;
+    let stem = stem.strip_suffix("-previous").unwrap_or(stem);
+    let (micros, pid) = stem.split_once('-')?;
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    (micros.len() == 20 && digits(micros) && digits(pid)).then_some(stem)
+}
+
+/// `memory_history.append`: one beat's numbers, with the run's version, pid and start, as a
+/// line of this run's file in `folder`. Over [`HISTORY_FILE_MAX`] the file becomes the run's
+/// `-previous` one; only the newest [`HISTORY_RUNS`] runs stay. No names, no paths: numbers.
+fn append_memory_history(folder: &Path, record: &Fields, beat: &Fields) -> std::io::Result<()> {
+    let started = num_or_0(record, "started");
+    let pid = record.get("pid").and_then(num).unwrap_or(0.0) as i64;
+    let key = format!("{:020}-{pid}", (started * 1_000_000.0) as i64);
+    let mut sample: Fields = beat.iter().filter(|(_, value)| value.is_number()).map(|(name, value)| (name.clone(), value.clone())).collect();
+    let version: String = record.get("version").map(pystr).unwrap_or_default().chars().take(64).collect();
+    sample.insert("version".into(), json!(version));
+    sample.insert("pid".into(), json!(pid));
+    sample.insert("started".into(), json!(started));
+    let line = format!("{}\n", Value::Object(sample));
+    if line.len() > HISTORY_FILE_MAX {
+        return Ok(());
+    }
+    fs::create_dir_all(folder)?;
+    let path = folder.join(format!("memory-{key}.jsonl"));
+    let size = fs::metadata(&path).map_or(0, |meta| meta.len() as usize);
+    let rotated = size + line.len() > HISTORY_FILE_MAX;
+    if rotated {
+        fs::rename(&path, folder.join(format!("memory-{key}-previous.jsonl")))?;
+    }
+    let mut file = fs::OpenOptions::new().create(true).append(true).open(&path)?;
+    std::io::Write::write_all(&mut file, line.as_bytes())?;
+    if size == 0 || rotated {
+        prune_memory_history(folder, &key);
+    }
+    Ok(())
+}
+
+/// The newest [`HISTORY_RUNS`] runs' files stay; this run's always, even if the clock went back.
+fn prune_memory_history(folder: &Path, current: &str) {
+    let mut runs: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(key) = history_key(&name).filter(|_| entry.path().is_file()) {
+            runs.entry(key.to_string()).or_default().push(entry.path());
+        }
+    }
+    // Keys are zero-padded start times: the newest sort last.
+    let mut keep: HashSet<&str> = runs.keys().rev().filter(|key| *key != current).take(HISTORY_RUNS - 1).map(String::as_str).collect();
+    keep.insert(current);
+    for (key, paths) in &runs {
+        if !keep.contains(key.as_str()) {
+            for path in paths {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
 
 /// `_is_webview`: a WebView helper process (WebView2; WebKitGTK's on Linux, WebKit's on macOS).
 pub(crate) fn is_webview(name: &str) -> bool {
@@ -895,6 +1014,10 @@ pub fn memory_sample(agents: Option<usize>) -> Fields {
         beat.insert("free_gb".into(), json!(round(free as f64 / GB, 2)));
         beat.insert("total_gb".into(), json!(round(total as f64 / GB, 1)));
     }
+    if let Some((commit, limit)) = commit_gb() {
+        beat.insert("commit_gb".into(), json!(round(commit, 1)));
+        beat.insert("commit_limit_gb".into(), json!(round(limit, 1)));
+    }
     let procs = crate::proc::table();
     let me = i64::from(std::process::id());
     if let Some(own) = procs.get(&me) {
@@ -937,9 +1060,12 @@ pub fn heartbeat(agents: Option<usize>) -> bool {
     let mut kept_beats: Vec<Value> = beats.first().cloned().into_iter().collect();
     kept_beats.extend(rest[rest.len().saturating_sub(BEATS_KEPT - 2)..].iter().cloned());
     kept_beats.push(Value::Object(kept));
+    let sample = beat.clone();
     record.insert("heartbeat".into(), Value::Object(beat));
     record.insert("beats".into(), kept_beats.into());
     write_record(&record);
+    // A full disk never stops the beat: the history is a local extra.
+    let _ = append_memory_history(&crash_dir().join("memory"), &record, &sample);
     true
 }
 
@@ -1087,6 +1213,60 @@ mod tests {
         assert!(CLEAN_ENDS.contains(&"closed"));
         assert_eq!(build_report(&record, "", false, &[], None), None, "no crash counted");
         DIR.with(|at| *at.borrow_mut() = None);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_start_that_kept_a_report_asks_once_and_sends_nothing() {
+        assert!(crash_question(&Before::default()).is_none(), "no report: no question");
+        let kept = Before { report: "kept-20261224-101500".into(), ..Before::default() };
+        let ask = crash_question(&kept).expect("the question");
+        assert_eq!((ask.kind.as_str(), ask.target_id.as_str()), ("settings", SUPPORT_TAB), "a click opens Settings > Support");
+        assert!(ask.detail.contains("Settings > Support") && ask.status.contains("closed unexpectedly"));
+    }
+
+    #[test]
+    fn a_beat_carries_the_commit_charge_and_the_report_prints_it() {
+        let meminfo = "MemTotal:       16303916 kB\nCommitLimit:    20449152 kB\nCommitted_AS:   18874368 kB\n";
+        let (commit, limit) = meminfo_commit(meminfo).expect("both lines");
+        assert_eq!((round(commit, 1), round(limit, 1)), (18.0, 19.5));
+        assert_eq!(meminfo_commit("MemTotal: 1 kB\n"), None);
+        let beat = json!({"at": 100.0, "free_gb": 0.4, "total_gb": 16.0, "commit_gb": 18.0, "commit_limit_gb": 19.5}).as_object().unwrap().clone();
+        assert!(heartbeat_lines(&beat, Some(110.0))[0].contains("commit 18 of 20 GB"), "{:?}", heartbeat_lines(&beat, Some(110.0)));
+        if cfg!(any(windows, target_os = "linux")) {
+            let sample = memory_sample(None);
+            assert!(sample.contains_key("commit_gb") && sample.contains_key("commit_limit_gb"), "{sample:?}");
+        }
+    }
+
+    #[test]
+    fn the_memory_history_keeps_numbers_rotates_at_one_mib_and_keeps_ten_runs() {
+        let dir = std::env::temp_dir().join(format!("ducky-memory-history-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let record = json!({"version": "1.2.3", "pid": 42, "started": 1000.5}).as_object().unwrap().clone();
+        let beat = json!({"at": 1030.0, "app_mb": 123.4, "top_other": [["private-name", 4]], "os": "windows"}).as_object().unwrap().clone();
+        append_memory_history(&dir, &record, &beat).unwrap();
+        let file = dir.join("memory-00000000001000500000-42.jsonl");
+        let line: Value = serde_json::from_str(fs::read_to_string(&file).unwrap().trim()).unwrap();
+        assert_eq!(line, json!({"at": 1030.0, "app_mb": 123.4, "version": "1.2.3", "pid": 42, "started": 1000.5}), "numbers only: no names");
+        // A full file becomes the run's previous one.
+        fs::write(&file, "x".repeat(HISTORY_FILE_MAX - 10)).unwrap();
+        append_memory_history(&dir, &record, &beat).unwrap();
+        assert!(dir.join("memory-00000000001000500000-42-previous.jsonl").is_file());
+        assert_eq!(fs::read_to_string(&file).unwrap().lines().count(), 1);
+        // Eleven older runs: the newest nine stay beside this one.
+        for run in 1..=11 {
+            fs::write(dir.join(format!("memory-{:020}-7.jsonl", run)), "{}\n").unwrap();
+        }
+        fs::write(dir.join("notes.txt"), "not ours").unwrap();
+        prune_memory_history(&dir, "00000000001000500000-42");
+        let mut left: Vec<String> = fs::read_dir(&dir).unwrap().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left.len(), 12, "{left:?}");
+        assert!(!left.contains(&format!("memory-{:020}-7.jsonl", 1)) && !left.contains(&format!("memory-{:020}-7.jsonl", 2)), "the two oldest went");
+        assert!(left.contains(&"notes.txt".to_string()), "other files are left alone");
+        assert_eq!(history_key("memory-123-4.jsonl"), None);
         let _ = fs::remove_dir_all(dir);
     }
 

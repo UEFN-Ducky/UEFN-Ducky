@@ -163,4 +163,30 @@ mod tests {
             assert!(crate::api::router::in_contract(name), "{name} is not in api_contract.json");
         }
     }
+
+    /// The old window's heartbeat listeners, each called again from the loop that replaced
+    /// it: a port that nothing calls is the same dead feature, and no test of the port sees it.
+    #[test]
+    fn every_ported_window_callback_is_called_from_its_loop() {
+        let source = |file: &str| std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(file)).unwrap();
+        let body = |text: &str, start: &str| -> String {
+            let at = text.find(start).unwrap_or_else(|| panic!("no {start}"));
+            text[at..at + text[at..].find("\n}\n").expect("the function's end")].to_string()
+        };
+        for (file, function, call) in [
+            // busy_pc.gpu_back: a window drawn without the card hears when it may have it back.
+            ("app_services/busy_pc.rs", "pub fn start(", "room.back("),
+            // busy_pc.pc_now: the sample freeze reports carry.
+            ("app_services/busy_pc.rs", "pub fn start(", "PC_NOW.lock()"),
+            // low_memory._free_own_leftovers: Ducky frees its own memory before it warns.
+            ("app_services/low_memory.rs", "pub fn start(", "leftovers.due("),
+            ("app_services/low_memory.rs", "pub fn start(", "freed_text(&freed)"),
+            // memory_history.append, from boot_report.heartbeat.
+            ("api/reports_boot.rs", "pub fn heartbeat(", "append_memory_history("),
+            // The commit charge in each beat.
+            ("api/reports_boot.rs", "pub fn memory_sample(", "commit_gb()"),
+        ] {
+            assert!(body(&source(file), function).contains(call), "{file}: {function} no longer calls {call}");
+        }
+    }
 }

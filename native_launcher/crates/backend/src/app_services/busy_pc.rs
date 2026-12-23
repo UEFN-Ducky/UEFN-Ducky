@@ -15,19 +15,24 @@
 //! The card is read with [`low_memory::gpu_read`], the graphics-memory warning's own
 //! measurement: from the OS, never from UEFN.
 //!
-//! ponytail: Python also kept the last sample for freeze reports (`freeze_meta`,
-//! `freeze_cause`) and told once when a window drawn without the card could have it back
-//! (`gpu_back`); those have no Rust port yet.
+//! - the last sample is kept for the window's freeze reports ([`freeze_meta`]): a freeze of
+//!   [`FREEZE_MS`] or more says how full the card and the PC's memory were;
+//! - a window drawn without the card says once, after [`ROOM_BEATS`] samples with room on the
+//!   card, that a restart of Ducky draws with it again ([`Room`]).
+//!
+//! ponytail: Python's sample also had the PC's CPU share (`pc_cpu`); this one has none.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use super::low_memory::{self, GPU_FULL_SHARE};
 use crate::api::reports::boot::{is_webview, window_of};
 use crate::api::Api;
+use crate::notify::{self, Alert};
 use crate::proc::Table;
 
 pub const EVERY_S: u64 = 30;
@@ -39,6 +44,83 @@ pub const SOFTWARE_ARG: &str = "--disable-gpu";
 pub const BROWSER_ARGS_ENV: &str = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
 pub const NORMAL: u32 = 0x20;
 pub const ABOVE_NORMAL: u32 = 0x8000;
+/// A window freeze this long or longer is recorded with the PC's last sample.
+pub const FREEZE_MS: f64 = 200.0;
+/// Samples in a row with room on the card before a window drawn without it says so.
+pub const ROOM_BEATS: u32 = 2;
+
+/// The last sample (`gpu`: share of the card in use, `free_gb`), 30 s old at most.
+static PC_NOW: Mutex<Option<Map<String, Value>>> = Mutex::new(None);
+/// This window is drawn without the card.
+static SOFT: AtomicBool = AtomicBool::new(false);
+
+/// What one sample leaves for the freeze reports.
+pub fn pc_now(share: Option<f64>, free_gb: Option<f64>) -> Map<String, Value> {
+    let mut now = Map::new();
+    if let Some(share) = share {
+        now.insert("gpu".into(), json!(share));
+    }
+    if let Some(free) = free_gb {
+        now.insert("free_gb".into(), json!(free));
+    }
+    now
+}
+
+/// `freeze_meta`: the fields a window freeze is recorded with (`pc_gpu`, `pc_free_gb`, and
+/// `pc_soft` while the window is drawn without the card); none for a short one or another kind.
+pub fn freeze_meta(kind: &str, duration_ms: f64) -> Map<String, Value> {
+    let now = PC_NOW.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
+    freeze_meta_of(kind, duration_ms, &now, SOFT.load(Ordering::Relaxed))
+}
+
+fn freeze_meta_of(kind: &str, duration_ms: f64, now: &Map<String, Value>, soft: bool) -> Map<String, Value> {
+    if kind != "ui_stall" || duration_ms < FREEZE_MS {
+        return Map::new();
+    }
+    let mut meta: Map<String, Value> = now.iter().map(|(name, value)| (format!("pc_{name}"), value.clone())).collect();
+    if soft {
+        meta.insert("pc_soft".into(), json!(1.0));
+    }
+    meta
+}
+
+/// A window drawn without the card, between samples: how many in a row had room on it, and
+/// whether the person was told (once per run: only a new start draws with the card again).
+#[derive(Default)]
+pub struct Room {
+    beats: u32,
+    told: bool,
+}
+
+impl Room {
+    /// True when this sample is the one to tell (`gpu_back`). An unknown card counts nothing.
+    pub fn back(&mut self, share: Option<f64>, without_gpu: bool) -> bool {
+        let Some(share) = share else { return false };
+        if self.told || !without_gpu {
+            return false;
+        }
+        self.beats = if share < ROOM_SHARE { self.beats + 1 } else { 0 };
+        if self.beats < ROOM_BEATS {
+            return false;
+        }
+        self.told = true;
+        true
+    }
+}
+
+/// The notice that the card has room again.
+pub fn gpu_back_alert(share: f64) -> Alert {
+    Alert {
+        title: "UEFN Ducky".into(),
+        status: "Drawing without the graphics card. Restart Ducky to use it again.".into(),
+        level: "info".into(),
+        detail: format!(
+            "The card was full when Ducky started, so its window (3D panels too) is drawn on the CPU. It is {:.0}% full now: close and reopen Ducky (not UEFN) for smooth 3D.",
+            share * 100.0
+        ),
+        ..Alert::default()
+    }
+}
 
 /// What one sample does: the events for the windows and the note for the launcher.
 #[derive(Debug, Default, PartialEq)]
@@ -166,13 +248,19 @@ fn unix_now() -> f64 {
 pub fn start(api: Arc<Api>) {
     tokio::spawn(async move {
         let without_gpu = drawing_without_gpu(&std::env::var(BROWSER_ARGS_ENV).unwrap_or_default());
-        let mut draw = Draw::default();
+        SOFT.store(without_gpu, Ordering::Relaxed);
+        let (mut draw, mut room) = (Draw::default(), Room::default());
         let mut tick = tokio::time::interval(Duration::from_secs(EVERY_S));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            let info = tokio::task::spawn_blocking(low_memory::gpu_read).await.ok().flatten();
-            let beat = draw.beat(info.as_ref().and_then(low_memory::gpu_share), without_gpu, unix_now());
+            let (info, ram) = tokio::task::spawn_blocking(|| (low_memory::gpu_read(), low_memory::ram_gb())).await.unwrap_or_default();
+            let share = info.as_ref().and_then(low_memory::gpu_share);
+            *PC_NOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(pc_now(share, ram.map(|(free, _)| (free * 100.0).round() / 100.0)));
+            if room.back(share, without_gpu) {
+                notify::alert(&api, gpu_back_alert(share.unwrap_or_default()));
+            }
+            let beat = draw.beat(share, without_gpu, unix_now());
             if !beat.events.is_empty() {
                 api.publish(beat.events);
             }
@@ -236,6 +324,34 @@ mod tests {
         assert!(drawing_without_gpu("--auto-select-desktop-capture-source=creen --disable-gpu"));
         assert!(!drawing_without_gpu("--auto-select-desktop-capture-source=creen"));
         assert!(!drawing_without_gpu(""));
+    }
+
+    #[test]
+    fn a_long_freeze_carries_the_last_sample_and_a_short_one_nothing() {
+        let now = pc_now(Some(0.96), Some(1.25));
+        let meta = freeze_meta_of("ui_stall", 900.0, &now, false);
+        assert_eq!(Value::Object(meta), json!({"pc_gpu": 0.96, "pc_free_gb": 1.25}));
+        assert_eq!(freeze_meta_of("ui_stall", 900.0, &now, true)["pc_soft"], json!(1.0), "drawn without the card");
+        assert!(freeze_meta_of("ui_stall", FREEZE_MS - 1.0, &now, true).is_empty(), "a short one");
+        assert!(freeze_meta_of("long_task", 900.0, &now, true).is_empty(), "another kind");
+        assert!(freeze_meta_of("ui_stall", 900.0, &pc_now(None, None), false).is_empty(), "no sample yet");
+    }
+
+    #[test]
+    fn a_window_drawn_without_the_card_hears_once_when_the_card_has_room_again() {
+        let mut room = Room::default();
+        assert!(!room.back(Some(0.70), true), "one sample with room is not enough");
+        assert!(!room.back(Some(0.92), true), "full again: the count starts over");
+        assert!(!room.back(Some(0.70), true));
+        assert!(room.back(Some(0.70), true), "two in a row");
+        assert!(!room.back(Some(0.10), true), "once per run");
+        let mut drawn_with_it = Room::default();
+        assert!(!(0..5).any(|_| drawn_with_it.back(Some(0.10), false)), "a window drawn with the card is never told");
+        let mut unknown = Room::default();
+        assert!(!(0..5).any(|_| unknown.back(None, true)));
+        let alert = gpu_back_alert(0.42);
+        assert!(alert.status.contains("Restart Ducky") && alert.detail.contains("42% full now"), "{}", alert.detail);
+        assert_eq!(alert.level, "info");
     }
 
     #[test]
