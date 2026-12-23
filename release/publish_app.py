@@ -1285,6 +1285,7 @@ def upload_app_release(base: str, api_key: str, exe_path: Path) -> dict:
     expired = 0
     drops = 0
     limited = 0
+    lost = 0
     while True:
         try:
             return _upload_app_release_once(base, api_key, exe_path)
@@ -1308,6 +1309,15 @@ def upload_app_release(base: str, api_key: str, exe_path: Path) -> dict:
                 wait = 61 - int(time.time()) % 60
                 print(f"  {exe_path.name}: ticket rate limit, waiting {wait}s for the next minute")
                 time.sleep(wait)
+                continue
+            if "S3 copy failed" in str(exc):
+                # The bucket answered 404 for a file core had just read from it (1.2.553's apt
+                # lists). core drops that upload, so the file is sent again.
+                lost += 1
+                if lost >= UPLOAD_TRIES:
+                    raise
+                print(f"  {exe_path.name}: the server could not store it ({exc}), sending it again")
+                time.sleep(UPLOAD_DROP_WAIT_S * lost)
                 continue
             expired += 1
             if "ticket expired" not in str(exc) or expired >= UPLOAD_TRIES:

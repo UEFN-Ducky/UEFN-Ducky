@@ -202,6 +202,23 @@ def test_an_expired_ticket_still_gets_three_tries_and_other_errors_none(monkeypa
     assert len(failures) == 1
 
 
+def test_a_file_the_server_could_not_store_is_sent_again_three_times_at_most(monkeypatch) -> None:
+    pa = _load()
+    lost = SystemExit("process failed: S3 copy failed: HTTP 404")
+    waits = _flaky_upload(pa, monkeypatch, [lost])
+    assert pa.upload_app_release("https://x", "k", Path("Setup.exe")) == {"ok": True}
+    assert waits == [pa.UPLOAD_DROP_WAIT_S]
+    failures = [lost for _ in range(pa.UPLOAD_TRIES + 1)]
+    _flaky_upload(pa, monkeypatch, failures)
+    try:
+        pa.upload_app_release("https://x", "k", Path("Setup.exe"))
+    except SystemExit as exc:
+        assert "S3 copy failed" in str(exc)
+    else:
+        raise AssertionError("expected it to give up")
+    assert len(failures) == 1
+
+
 def test_the_ticket_rate_limit_waits_for_the_next_minute(monkeypatch) -> None:
     pa = _load()
     limited = SystemExit("POST /api/v1/files/app-release/ticket HTTP 429: too many requests")
