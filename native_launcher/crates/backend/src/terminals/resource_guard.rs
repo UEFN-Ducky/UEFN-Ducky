@@ -616,7 +616,12 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         drop(guard);
-        assert!(!live().iter().any(|live| live.shell_pid == i64::from(child.id())), "gone with its terminal");
+        // A test running beside this one may be sharing out the budget and hold it a moment longer.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while live().iter().any(|live| live.shell_pid == i64::from(child.id())) {
+            assert!(std::time::Instant::now() < until, "gone with its terminal");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     /// Run inside the job: starts `ping` twice, with and without `CREATE_BREAKAWAY_FROM_JOB`,

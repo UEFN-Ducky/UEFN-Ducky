@@ -939,7 +939,7 @@ mod tests {
         let tool = "workspace_read_file";
         for flag in ["--kubeconfig", "--server", "port-forward"] {
             let said = format!(r#"{{"ok": false, "refused": true, "error": "kubectl {flag} is not allowed here"}}"#);
-            assert_eq!(answer_of(&api, &conv, tool, json!({}), &said, false).await, [said.clone()], "another refusal each time is no streak");
+            assert_eq!(answer_of(&api, &conv, tool, json!({}), &said, false).await, std::slice::from_ref(&said), "another refusal each time is no streak");
         }
         let conv = format!("hammer-json-{}", crate::api::uuid4());
         for (n, file) in ["a", "b", "c"].into_iter().enumerate() {
