@@ -29,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::page::{Action, Bridge};
 use crate::dialog;
-use crate::start::{self, End, Host};
+use crate::start::{self, End, Host, MemoryAnswer};
 use crate::LOCK_WAIT;
 
 // ponytail: not `mod windows` — that name would shadow the `windows` crate in this file.
@@ -120,6 +120,11 @@ fn ms_since(t0: Instant) -> u64 {
     t0.elapsed().as_millis() as u64
 }
 
+/// The low-memory question's answer in this launch's record (`low_memory_start_<answer>`).
+fn low_memory_answer(record: &report::LauncherRecord) -> Option<String> {
+    record.stages.iter().find_map(|(n, _)| n.strip_prefix("low_memory_start_").map(str::to_string))
+}
+
 /// Stage `name` unless the record has it: `webview_ready` and `page_loaded` say when the
 /// first control and the first page were there, not a rebuilt one's.
 fn stage_once(record: &mut report::LauncherRecord, name: &str) {
@@ -171,6 +176,43 @@ fn ask_box(text: &str) -> bool {
     unsafe { MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(TITLE), MB_YESNO | MB_ICONERROR) == IDYES }
 }
 
+/// Set (any value): no low-memory question at launch, as for the Python window.
+const SKIP_LOW_MEMORY_ENV: &str = "DUCKY_SKIP_LOW_MEMORY_CHECK";
+/// The backend reads the launch's low-memory answer (`retry`, `continue`, `auto`) and the GB
+/// free when it was asked from these, and sends them as `pc.low_memory_start`.
+const LOW_MEMORY_ANSWER_ENV: &str = "DUCKY_LOW_MEMORY_START";
+const LOW_MEMORY_FREE_ENV: &str = "DUCKY_LOW_MEMORY_START_FREE_GB";
+
+#[link(name = "user32")]
+extern "system" {
+    /// MessageBoxW that closes itself after `ms` and then answers 32000. Exported by user32
+    /// since XP but undocumented; `low_memory._message_box` used it too.
+    fn MessageBoxTimeoutW(hwnd: HWND, text: PCWSTR, caption: PCWSTR, kind: u32, lang: u16, ms: u32) -> i32;
+}
+
+/// The launcher's own low-memory box: no page exists yet. Unattended: Continue.
+fn low_memory_box(text: &str, timed: bool) -> MemoryAnswer {
+    if crate::env_is(NO_DIALOGS_ENV, "1") {
+        eprintln!("{text}");
+        return MemoryAnswer::Continue;
+    }
+    let kind = MB_CANCELTRYCONTINUE | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST;
+    let (text, title) = (HSTRING::from(text), HSTRING::from("UEFN Ducky: PC almost out of memory"));
+    let answer = unsafe {
+        if timed {
+            MessageBoxTimeoutW(HWND::default(), PCWSTR(text.as_ptr()), PCWSTR(title.as_ptr()), kind.0, 0, start::LOW_MEMORY_RECHECK_S * 1000)
+        } else {
+            MessageBoxW(None, &text, &title, kind).0
+        }
+    };
+    match answer {
+        2 => MemoryAnswer::Cancel,
+        10 => MemoryAnswer::Retry,
+        32000 => MemoryAnswer::Timeout,
+        _ => MemoryAnswer::Continue,
+    }
+}
+
 /// The failed start's dialog text, and whether it offers WebView2's download page (exit 20,
 /// with the version this PC has when it is only too old). Every other code as before.
 fn fallback_text(code: u8, reason: &str, error: &str, webview2_found: Option<&str>) -> (String, bool) {
@@ -183,6 +225,8 @@ fn fallback_text(code: u8, reason: &str, error: &str, webview2_found: Option<&st
 pub struct UiHost {
     args: Vec<OsString>,
     lock: Option<InstanceLock>,
+    /// The free memory (GB) the low-memory check first read.
+    first_free_gb: Option<f64>,
 }
 
 impl UiHost {
@@ -225,7 +269,7 @@ impl UiHost {
                 rebuilding: false,
             })
         });
-        UiHost { args, lock: None }
+        UiHost { args, lock: None, first_free_gb: None }
     }
 
     /// The plan for these args (argv[0] put back, as `autostart::plan` expects).
@@ -254,6 +298,22 @@ impl Host for UiHost {
             ),
             None => false,
         }
+    }
+
+    fn free_memory_gb(&mut self) -> Option<f64> {
+        if std::env::var_os(SKIP_LOW_MEMORY_ENV).is_some_and(|v| !v.is_empty()) {
+            return None;
+        }
+        let (total, free) = backend::proc::memory();
+        let gb = (total > 0).then_some(free as f64 / (1u64 << 30) as f64)?;
+        self.first_free_gb.get_or_insert(gb);
+        Some(gb)
+    }
+
+    fn ask_low_memory(&mut self, free_gb: f64, timed: bool) -> MemoryAnswer {
+        let procs = backend::proc::table();
+        let names = start::biggest_programs(procs.values().map(|p| (p.name.as_str(), p.private)), 3);
+        low_memory_box(&start::low_memory_text(free_gb, &names, timed), timed)
     }
 
     fn serve_static(&mut self) -> bool {
@@ -352,6 +412,12 @@ impl Host for UiHost {
         cfg.args = vec![crate::argv::BACKEND_FLAG.to_string()];
         cfg.primary = true;
         cfg.env = plan.backend_env.clone();
+        // The low-memory answer of this launch (`start::memory_check`), for `pc.low_memory_start`.
+        let answer = with(|u| low_memory_answer(&u.record)).flatten();
+        if let (Some(answer), Some(free)) = (answer, self.first_free_gb) {
+            cfg.env.push((LOW_MEMORY_ANSWER_ENV.into(), answer));
+            cfg.env.push((LOW_MEMORY_FREE_ENV.into(), format!("{free:.1}")));
+        }
         // `lsp_detect::SHIPPED_ENV`: the verse-lsp this build ships, when it ships one.
         if let Some(bin) = start::verse_lsp_bin(&backend_exe()) {
             cfg.env.push(("DUCKY_VERSE_LSP_BIN".into(), bin.to_string_lossy().into_owned()));
@@ -1028,6 +1094,15 @@ mod tests {
         assert_eq!(names, ["launch", "window", "webview_ready", "page_loaded"]);
         let at: Vec<f64> = r.stages.iter().map(|(_, s)| *s).collect();
         assert!(at.windows(2).all(|w| w[0] <= w[1]), "{at:?}");
+    }
+
+    #[test]
+    fn the_backend_gets_the_low_memory_answer_from_the_record() {
+        let mut r = report::LauncherRecord::new("1.2.553");
+        assert_eq!(super::low_memory_answer(&r), None);
+        r.stage("instance");
+        r.stage("low_memory_start_auto");
+        assert_eq!(super::low_memory_answer(&r).as_deref(), Some("auto"));
     }
 
     #[test]

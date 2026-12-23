@@ -20,10 +20,36 @@ pub enum End {
     Fatal(i32, String),
 }
 
+/// Under this much free memory a launch with a window asks first (`low_memory.LAUNCH_GB`).
+pub const LOW_MEMORY_GB: f64 = 1.0;
+/// The first this many questions close by themselves after [`LOW_MEMORY_RECHECK_S`] and look
+/// again: 30 s in which Ducky starts by itself once memory is back.
+pub const LOW_MEMORY_AUTO_ASKS: u32 = 6;
+pub const LOW_MEMORY_RECHECK_S: u32 = 5;
+
+/// The low-memory question's answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryAnswer {
+    Retry,
+    Continue,
+    Cancel,
+    /// A timed question closed by itself (no answer yet): look again.
+    Timeout,
+}
+
 /// One launch's side effects, in the order [`launch`] calls them.
 pub trait Host {
     /// A living Ducky took this launch's argv (or `--background` left it running).
     fn hand_off(&mut self) -> bool;
+    /// The PC's free memory in GB; None: unknown or the check is off (no question then).
+    fn free_memory_gb(&mut self) -> Option<f64> {
+        None
+    }
+    /// The launcher's own low-memory box (no page exists yet). `timed`: it closes by itself
+    /// after [`LOW_MEMORY_RECHECK_S`] with [`MemoryAnswer::Timeout`].
+    fn ask_low_memory(&mut self, _free_gb: f64, _timed: bool) -> MemoryAnswer {
+        MemoryAnswer::Continue
+    }
     /// Serve the static UI on the public port (`crates/server`), backend paths held until
     /// hello. True = the page can load before hello and the backend binds an internal port.
     fn serve_static(&mut self) -> bool;
@@ -77,6 +103,10 @@ fn steps(host: &mut impl Host, plan: &StartPlan, ran: &mut bool) -> (u8, String)
         return (exit::OK, String::new());
     }
     host.stage("instance");
+    if !memory_check(host, plan) {
+        // The person chose Cancel: no backend, no window, no fallback.
+        return (exit::OK, String::new());
+    }
     if host.serve_static() {
         host.stage("static_served");
     }
@@ -112,6 +142,76 @@ fn steps(host: &mut impl Host, plan: &StartPlan, ran: &mut bool) -> (u8, String)
         End::Exited => (exit::OK, String::new()),
         End::Fatal(code, reason) => (contract_code(code), reason),
     }
+}
+
+/// Under [`LOW_MEMORY_GB`] free, ask first, as the Python window did (`low_memory.check_at_launch`):
+/// Try Again, Continue or Cancel, and while the first questions time out, start by itself
+/// once memory is back. The answer goes into the launch record as `low_memory_start_<retry|
+/// continue|cancel|auto>`. A start without a window (`--background`, sign-in) never asks.
+/// False: Cancel, don't start.
+fn memory_check(host: &mut impl Host, plan: &StartPlan) -> bool {
+    if !plan.show_window {
+        return true;
+    }
+    let Some(mut free) = host.free_memory_gb() else { return true };
+    if free >= LOW_MEMORY_GB {
+        return true;
+    }
+    let mut asked = 0;
+    loop {
+        let answer = host.ask_low_memory(free, asked < LOW_MEMORY_AUTO_ASKS);
+        asked += 1;
+        match answer {
+            MemoryAnswer::Cancel => {
+                host.stage("low_memory_start_cancel");
+                return false;
+            }
+            MemoryAnswer::Continue => {
+                host.stage("low_memory_start_continue");
+                return true;
+            }
+            MemoryAnswer::Retry | MemoryAnswer::Timeout => {}
+        }
+        // Unknown now: it was known a moment ago, so don't hold the start on it.
+        free = host.free_memory_gb().unwrap_or(LOW_MEMORY_GB);
+        if free >= LOW_MEMORY_GB {
+            host.stage(if answer == MemoryAnswer::Retry { "low_memory_start_retry" } else { "low_memory_start_auto" });
+            return true;
+        }
+    }
+}
+
+/// The low-memory box's text (`low_memory._message_box`'s words).
+pub fn low_memory_text(free_gb: f64, names: &str, timed: bool) -> String {
+    let mut text = format!("Your PC has only {free_gb:.1} GB of memory free, so UEFN Ducky may close while it starts.\n\n");
+    if !names.is_empty() {
+        text += &format!("Using the most memory: {names}.\n\n");
+    }
+    if timed {
+        text += &format!(
+            "UEFN Ducky checks again every {LOW_MEMORY_RECHECK_S} seconds and starts by itself once {LOW_MEMORY_GB} GB is free. "
+        );
+    }
+    text + "Close a program you don't need, then choose Try Again. Continue starts UEFN Ducky anyway."
+}
+
+/// The `n` programs using the most memory, one row per program name (all its processes
+/// together): 'UnrealEditorFortnite 10.8 GB, msedge 2.1 GB'. `procs`: (name, private bytes).
+pub fn biggest_programs<'a>(procs: impl IntoIterator<Item = (&'a str, u64)>, n: usize) -> String {
+    let mut by_name: std::collections::BTreeMap<String, u64> = Default::default();
+    for (name, bytes) in procs {
+        let name = name.strip_suffix(".exe").or_else(|| name.strip_suffix(".EXE")).unwrap_or(name).trim();
+        if !name.is_empty() {
+            *by_name.entry(name.to_string()).or_default() += bytes;
+        }
+    }
+    let mut rows: Vec<(String, u64)> = by_name.into_iter().filter(|(_, b)| *b >= 100 << 20).collect();
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    rows.iter()
+        .take(n)
+        .map(|(name, b)| format!("{name} {:.1} GB", *b as f64 / (1u64 << 30) as f64))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Load the page now? With the static UI served here (`early_page`) the WebView2 navigates
@@ -315,12 +415,28 @@ mod tests {
         backend: Option<Result<Hello, StartError>>,
         end: Option<End>,
         finished: Option<u8>,
+        /// Free memory each time it is read (the last one stays); empty: unknown.
+        free: Vec<f64>,
+        /// The person's answers in turn; past the end: Timeout.
+        answers: Vec<MemoryAnswer>,
     }
 
     impl Host for Mock {
         fn hand_off(&mut self) -> bool {
             self.calls.push("hand_off".into());
             self.handed_off
+        }
+        fn free_memory_gb(&mut self) -> Option<f64> {
+            self.calls.push("memory".into());
+            let free = self.free.first().copied();
+            if self.free.len() > 1 {
+                self.free.remove(0);
+            }
+            free
+        }
+        fn ask_low_memory(&mut self, free_gb: f64, timed: bool) -> MemoryAnswer {
+            self.calls.push(format!("ask({free_gb},{})", if timed { "timed" } else { "wait" }));
+            if self.answers.is_empty() { MemoryAnswer::Timeout } else { self.answers.remove(0) }
         }
         fn serve_static(&mut self) -> bool {
             self.calls.push("static".into());
@@ -397,11 +513,83 @@ mod tests {
         assert_eq!(
             m.calls,
             [
-                "hand_off", "stage:instance", "static", "stage:static_served", "spawn", "stage:backend_spawned",
+                "hand_off", "stage:instance", "memory", "static", "stage:static_served", "spawn", "stage:backend_spawned",
                 "webview2", "window(show=true)", "stage:window", "hello", "stage:hello", "release", "navigate",
                 "serve", "stop", "finish:0"
             ]
         );
+    }
+
+    #[test]
+    fn memory_is_checked_before_the_backend_starts() {
+        let mut m = Mock { free: vec![8.0], ..Default::default() };
+        assert_eq!(launch(&mut m, &plan(&[]), false), 0);
+        let at = |name: &str| m.calls.iter().position(|c| c == name).unwrap();
+        assert!(at("hand_off") < at("memory") && at("memory") < at("spawn"));
+        assert!(!m.calls.iter().any(|c| c.starts_with("ask")), "enough memory: no question");
+        // Handed off: no check at all.
+        let mut m = Mock { handed_off: true, free: vec![0.2], ..Default::default() };
+        launch(&mut m, &plan(&[]), false);
+        assert!(!m.calls.iter().any(|c| c == "memory"));
+    }
+
+    #[test]
+    fn a_background_start_never_asks() {
+        let mut m = Mock { free: vec![0.2], ..Default::default() };
+        assert_eq!(launch(&mut m, &plan(&["--background"]), false), 0);
+        assert!(!m.calls.iter().any(|c| c == "memory" || c.starts_with("ask")), "{:?}", m.calls);
+        assert!(m.calls.contains(&"spawn".to_string()));
+    }
+
+    #[test]
+    fn memory_that_comes_back_starts_by_itself() {
+        let mut m = Mock { free: vec![0.4, 0.5, 0.7, 1.6], ..Default::default() };
+        assert_eq!(launch(&mut m, &plan(&[]), false), 0);
+        let asks: Vec<&String> = m.calls.iter().filter(|c| c.starts_with("ask")).collect();
+        assert_eq!(asks, ["ask(0.4,timed)", "ask(0.5,timed)", "ask(0.7,timed)"]);
+        let at = |name: &str| m.calls.iter().position(|c| c == name).unwrap();
+        assert!(at("stage:low_memory_start_auto") < at("spawn"));
+        // After 30 s of timed questions the box waits for the person.
+        let mut m = Mock { free: vec![0.3], ..Default::default() };
+        m.answers = vec![MemoryAnswer::Timeout; LOW_MEMORY_AUTO_ASKS as usize];
+        m.answers.push(MemoryAnswer::Continue);
+        assert_eq!(launch(&mut m, &plan(&[]), false), 0);
+        assert_eq!(m.calls.iter().filter(|c| c.ends_with(",timed)")).count(), LOW_MEMORY_AUTO_ASKS as usize);
+        assert!(m.calls.contains(&"ask(0.3,wait)".to_string()));
+        assert!(m.calls.contains(&"stage:low_memory_start_continue".to_string()));
+    }
+
+    #[test]
+    fn each_answer_is_recorded_and_cancel_starts_nothing() {
+        let mut m = Mock { free: vec![0.3], answers: vec![MemoryAnswer::Cancel], ..Default::default() };
+        assert_eq!(launch(&mut m, &plan(&[]), true), 0);
+        assert!(m.calls.contains(&"stage:low_memory_start_cancel".to_string()));
+        assert!(!m.calls.iter().any(|c| c == "spawn" || c.starts_with("window") || c.starts_with("fallback")));
+        assert_eq!(m.finished, Some(0));
+        // Try Again after closing a program: `retry`.
+        let mut m = Mock { free: vec![0.3, 2.0], answers: vec![MemoryAnswer::Retry], ..Default::default() };
+        launch(&mut m, &plan(&[]), false);
+        assert!(m.calls.contains(&"stage:low_memory_start_retry".to_string()));
+        // Try Again with still too little: asked again.
+        let mut m = Mock { free: vec![0.3, 0.4], answers: vec![MemoryAnswer::Retry, MemoryAnswer::Continue], ..Default::default() };
+        launch(&mut m, &plan(&[]), false);
+        assert_eq!(m.calls.iter().filter(|c| c.starts_with("ask")).count(), 2);
+        // Unknown memory: no question.
+        let mut m = Mock::default();
+        launch(&mut m, &plan(&[]), false);
+        assert!(!m.calls.iter().any(|c| c.starts_with("ask")));
+    }
+
+    #[test]
+    fn low_memory_box_names_the_biggest_programs() {
+        let gb = 1u64 << 30;
+        let procs = [("UnrealEditorFortnite.exe", 10 * gb), ("msedge.exe", gb), ("msedge.exe", gb), ("tiny.exe", 1 << 20), ("Discord.exe", gb / 2)];
+        assert_eq!(biggest_programs(procs, 3), "UnrealEditorFortnite 10.0 GB, msedge 2.0 GB, Discord 0.5 GB");
+        assert_eq!(biggest_programs(Vec::<(&str, u64)>::new(), 3), "");
+        let text = low_memory_text(0.6, "UnrealEditorFortnite 10.0 GB", true);
+        assert!(text.starts_with("Your PC has only 0.6 GB of memory free"), "{text}");
+        assert!(text.contains("Using the most memory: UnrealEditorFortnite 10.0 GB.") && text.contains("every 5 seconds"));
+        assert!(!low_memory_text(0.6, "", false).contains("Using the most memory"));
     }
 
     #[test]
