@@ -132,6 +132,23 @@ def test_a_push_goes_to_emit(monkeypatch) -> None:
     assert pushed == [{"type": "x"}]
 
 
+def test_installed_plugins_update_with_nobody_clicking(monkeypatch) -> None:
+    """The backend's own pass (``plugins/updates.rs``): a real one each time, and the windows
+    hear of it when something was updated."""
+    from backend.uefn_plugins.plugin_host import panel_methods
+    from frontend import duckyos_account
+
+    pushed: list[dict] = []
+    forced: list[bool] = []
+    answers = iter([{"ok": True, "updated": []}, {"ok": True, "updated": ["uefn"]}])
+    monkeypatch.setattr(panel_methods, "emit", pushed.append)
+    monkeypatch.setattr(duckyos_account, "auto_apply_store_updates", lambda *, force=False: forced.append(force) or next(answers))
+    asked = {"method": "update_installed_plugins", "args": {}}
+    assert panel_methods.call(asked)["updated"] == [] and pushed == []
+    assert panel_methods.call(asked)["updated"] == ["uefn"] and pushed == [{"type": "uefn_plugins_changed"}]
+    assert forced == [True, True]
+
+
 def test_rust_lists_every_moved_method() -> None:
     """``panel_methods.rs``'s table and the host's METHODS name the same methods."""
     from backend.uefn_plugins.plugin_host import panel_methods

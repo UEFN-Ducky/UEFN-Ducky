@@ -21,6 +21,7 @@ pub mod spaces;
 pub mod store;
 pub mod team;
 pub mod tools;
+pub mod updates;
 
 pub use tools::tools;
 

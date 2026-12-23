@@ -65,8 +65,8 @@ fn an_update_whose_backend_ran_then_crash_looped_is_not_rolled_back() {
     for name in ["LOCALAPPDATA", "APPDATA", "USERPROFILE", "HOME"] {
         cmd.env(name, &tmp);
     }
-    // No site calls, no UEFN revived, no workflows run from a test.
-    for name in ["DUCKY_PRESENCE_OWNER", "DUCKY_USAGE_SENDER", "DUCKY_UEFN_WATCH", "DUCKY_APP_SERVICES", "DUCKY_START_SWEEP_OWNER", "DUCKY_TEAM_KEEPER", "DUCKY_WORKFLOW_SCHEDULER"] {
+    // No site calls, no UEFN touched, no workflows run from a test.
+    for name in ["DUCKY_SERVICES", "DUCKY_WORKFLOW_SCHEDULER"] {
         cmd.env(name, "off");
     }
     cmd.env("UEFN_DUCKY_SWITCHED_FROM", "0.0.1").env("UEFN_DUCKY_LAUNCHER_HOP", "1").env("UEFN_DUCKY_NO_DIALOGS", "1");

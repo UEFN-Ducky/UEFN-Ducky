@@ -57,6 +57,18 @@ def duckyos_store_download(slug: str, version: str = "", is_update: bool = False
         return {"ok": False, "error": str(exc), "code": "error"}
 
 
+def update_installed_plugins() -> dict[str, Any]:
+    """Newer Store versions of the installed plugins and skills, nobody clicking Update:
+    ``{ok, updated, errors}``. The backend asks for it at start and every six hours
+    (``plugins/updates.rs``)."""
+    from frontend.duckyos_account import auto_apply_store_updates
+
+    result = auto_apply_store_updates(force=True)
+    if result.get("updated"):
+        _push({"type": "uefn_plugins_changed"})
+    return result
+
+
 EMPTY_CONTRIBUTIONS: dict[str, Any] = {
     "settings_tabs": [],
     "settings_sections": [],

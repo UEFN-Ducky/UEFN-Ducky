@@ -704,17 +704,19 @@ fn rust_schedules(named: Option<&str>) -> bool {
 /// usage sender, UEFN watch, app services, start sweep). This is the only backend now, so
 /// unset means on: nothing set these flags, and each service was silently off from
 /// 1.2.534. `<name>=off` turns one off; any other value (a `python` left from older setups
-/// too) keeps it on. Under the isolated tests a service runs only when the test opts in
-/// with `rust`, because each one calls the site or touches UEFN.
+/// too) keeps it on. Under the isolated tests, and with `DUCKY_SERVICES=off` (a test that
+/// runs the real program: one added later is off too), a service runs only when the test
+/// opts in with `rust`, because each one calls the site or touches UEFN.
 pub fn owns_service(name: &str) -> bool {
-    owns(std::env::var(name).ok().as_deref(), std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some())
+    let tested = std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some() || std::env::var("DUCKY_SERVICES").is_ok_and(|all| all.trim() == "off");
+    owns(std::env::var(name).ok().as_deref(), tested)
 }
 
-fn owns(named: Option<&str>, isolated: bool) -> bool {
+fn owns(named: Option<&str>, tested: bool) -> bool {
     match named.map(str::trim).unwrap_or_default() {
         "rust" => true,
         "off" => false,
-        _ => !isolated,
+        _ => !tested,
     }
 }
 
@@ -837,6 +839,10 @@ pub async fn serve(listener: TcpListener, stop: impl Future<Output = ()> + Send 
     let env_path = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     if let Some(cmd) = plugins::host_command(named.as_deref(), env_path("DUCKY_PLUGIN_PYTHON"), env_path("DUCKY_APP_DIR"), std::env::current_exe().ok()) {
         plugins::start(&api, cmd, named.as_deref().map(str::trim) == Some("rust")).await;
+        // Installed Store plugins and skills update themselves.
+        if owns_service("DUCKY_PLUGIN_UPDATES") {
+            plugins::updates::start();
+        }
     }
     // Each gates itself: the data-key fetch and one sealing pass (presence when named),
     // and the AppData sweep once the launcher names Rust's.
