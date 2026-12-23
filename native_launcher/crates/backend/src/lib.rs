@@ -19,47 +19,26 @@
 // One shared win32 module would let this go.
 #![allow(clashing_extern_declarations)]
 
-pub mod api;
-pub mod cli;
-pub mod guard;
-pub mod perf;
-pub mod proc;
-pub mod store;
-pub mod verse_editor;
+/// This crate's modules: public for its own tests and the launcher. With `whole-app` they are
+/// private, so the compiler names every function the shipped app can't reach (`main` below).
+macro_rules! modules {
+    ($($name:ident)*) => {$(
+        #[cfg(not(feature = "whole-app"))]
+        pub mod $name;
+        #[cfg(feature = "whole-app")]
+        mod $name;
+    )*};
+}
 
+modules!(api cli guard perf proc store verse_editor);
 // The areas: each folder gives `methods()` (merged by `api::methods`) and
 // `routes(Arc<api::Api>) -> Router` (its test routes, merged under the parity tests).
-pub mod agent;
-pub mod agent_host;
-pub mod app_services;
-pub mod bridge;
-pub mod ducky_link;
-pub mod files;
-pub mod live;
-pub mod mcp;
-pub mod notify;
-pub mod panel_chats;
-pub mod panel_misc;
-pub mod panel_rest;
-pub mod port_automations;
-pub mod port_mcp;
-pub mod port_models;
-pub mod port_window;
-pub mod plugins;
-pub mod sandbox;
-pub mod search;
-pub mod signing;
-pub mod skills;
-pub mod sources;
-pub mod team_sync;
-pub mod terminals;
-pub mod tools;
-pub mod tools_ext;
-pub mod tools_uefn;
-pub mod tools_web;
-pub mod tools_window;
-pub mod voice;
-pub mod workflows;
+modules!(
+    agent agent_host app_services bridge ducky_link files live mcp notify
+    panel_chats panel_misc panel_rest port_automations port_mcp port_models port_window plugins
+    sandbox search signing skills sources team_sync terminals tools tools_ext tools_uefn tools_web tools_window
+    voice workflows
+);
 
 use std::future::Future;
 use std::io;
@@ -75,6 +54,16 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
+
+/// Never run. With `whole-app` this crate is checked as a program whose only ways in are the
+/// EXEs' command line and what the launcher uses, so the compiler names every function the
+/// shipped app can't reach.
+#[cfg(feature = "whole-app")]
+fn main() -> std::process::ExitCode {
+    use api::account::vault;
+    let _launcher = (cli::is_command, bundle_dir, HOST_DIR, store::migrate::schema_of, vault::profile_dir, vault::unlock, vault::forget_unlocked_logins);
+    cli::run(Vec::new())
+}
 
 /// The supervisor contract version this backend speaks.
 pub const PROTOCOL: i64 = 1;
@@ -226,83 +215,19 @@ pub fn router(data_dir: PathBuf) -> Router {
 }
 
 fn routes(api: Arc<api::Api>) -> Router {
-    let mut routes = Router::new()
+    // For the web tools' permission questions.
+    tools_web::keep_app(&api);
+    let routes = Router::new()
         .route("/__rs/health", get(health))
         .route("/__fonts/{slug}/{name}", get(font))
         .route("/__panel_api/{method}", post(api::router::call))
         .route("/__panel_event", post(api::router::publish))
         .route("/__panel_shared_mcp", post(api::router::shared_mcp))
-        .with_state(Arc::clone(&api))
-        // Keeps the app for the web tools' permission questions (its test routes too).
-        .merge(tools_web::routes(Arc::clone(&api)));
+        .with_state(Arc::clone(&api));
     // An agent's `/mcp` session lives as long as the agent: outside the call limit.
-    let mut mcp = mcp::server::router(Arc::clone(&api));
-    // The test probes (`/__rs/*`): the repo route opens sealed rows for whoever asks, and
-    // `panel_chats` can point turns at any URL. Compiled only into the parity tests' build
-    // (`--features parity-tests`), mounted only when they mark their environment, and still
-    // behind the secret and this PC's Host.
-    if cfg!(feature = "parity-tests") && std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_some() {
-        let mut tests = Router::new();
-        let store = Router::new().route("/__rs/store/{repo}/{function}", post(store::http::call));
-        tests = tests.merge(store.with_state(Arc::clone(&api.repos)));
-        tests = tests.merge(Router::new().route("/__rs/api/methods", get(api::router::reaches)).with_state(Arc::clone(&api)));
-        // The account's agent limits are fetched after a sign-in, which only a real site answers.
-        let caps = |State(api): State<Arc<api::Api>>| async move { Json(json!({"ok": api::account::fetch_agent_caps(&api).await.is_ok()})) };
-        tests = tests.merge(Router::new().route("/__rs/account/agent_caps", post(caps)).with_state(Arc::clone(&api)));
-        // Any usage event and a batch sent now: the page may only report its own few events.
-        let usage = |State(api): State<Arc<api::Api>>, Path(what): Path<String>, Json(body): Json<Value>| async move { Json(api::usage::probe(&api, &what, &body).await) };
-        tests = tests.merge(Router::new().route("/__rs/usage/{what}", post(usage)).with_state(Arc::clone(&api)));
-        // The health report's rules, on the processes and command lines a test makes up.
-        let health = |Path(what): Path<String>, Json(body): Json<Value>| async move { Json(api::health::check(&what, &body)) };
-        tests = tests.merge(Router::new().route("/__rs/health/{what}", post(health)).with_state(Arc::clone(&api)));
-        // The scrubber and the error words, on any text.
-        let reports = |Path(what): Path<String>, Json(body): Json<Value>| async move { Json(api::reports::check(&what, body["text"].as_str().unwrap_or_default())) };
-        tests = tests.merge(Router::new().route("/__rs/reports/{what}", post(reports)));
-        // An update check now, and the update status of a copy the test describes.
-        let update = |State(api): State<Arc<api::Api>>, Path(what): Path<String>, Json(body): Json<Value>| async move { Json(api::update::probe(&api, &what, &body).await) };
-        tests = tests.merge(Router::new().route("/__rs/update/{what}", post(update)).with_state(Arc::clone(&api)));
-        // The lore calls, and the changelist drops on a changelist the test makes up.
-        let lore = |Path(what): Path<String>, Json(body): Json<Value>| async move { Json(verse_editor::lore::probe(&what, &body).await) };
-        tests = tests.merge(Router::new().route("/__rs/lore/{what}", post(lore)));
-        // One round of the island watch on the island a test names, and what agents read of it.
-        let watch = |State(api): State<Arc<api::Api>>, Path(what): Path<String>, Json(body): Json<Value>| async move { Json(verse_editor::island_watch::probe(&api, &what, &body).await) };
-        tests = tests.merge(Router::new().route("/__rs/island_watch/{what}", post(watch)).with_state(Arc::clone(&api)));
-        // Each area's own test routes.
-        // `mcp::routes` holds `/mcp` itself and the tests' MCP probes.
-        mcp = mcp::routes(Arc::clone(&api));
-        let areas: [fn(Arc<api::Api>) -> Router; 26] = [
-            files::routes,
-            search::routes,
-            skills::routes,
-            ducky_link::routes,
-            notify::routes,
-            tools_uefn::routes,
-            bridge::routes,
-            tools::routes,
-            agent::routes,
-            workflows::routes,
-            terminals::routes,
-            sandbox::routes,
-            voice::routes,
-            plugins::routes,
-            panel_rest::routes,
-            panel_chats::routes,
-            panel_misc::routes,
-            tools_ext::routes,
-            agent_host::routes,
-            app_services::routes,
-            team_sync::routes,
-            live::routes,
-            sources::routes,
-            signing::routes,
-            port_automations::routes,
-            port_window::routes,
-        ];
-        for area in areas {
-            tests = tests.merge(area(Arc::clone(&api)));
-        }
-        routes = routes.merge(tests.route_layer(axum::middleware::from_fn(test_route_guard)));
-    }
+    let mcp = mcp::server::router(Arc::clone(&api));
+    #[cfg(feature = "parity-tests")]
+    let (routes, mcp) = with_test_probes(&api, routes, mcp);
     // A window's poll waits 20 s by design, a sign-in waits for the person to approve its
     // code, a Verse build or push takes UEFN up to two minutes, and a video upload is up to
     // 200 MB (Settings → Videos) as base64: each sets its own limit, and is no slow call.
@@ -347,8 +272,80 @@ fn routes(api: Arc<api::Api>) -> Router {
 /// The largest request body any route takes (a 200 MB video as base64, with room).
 pub const MAX_BODY_BYTES: usize = 320 * 1024 * 1024;
 
+/// The routes with the test probes (`/__rs/*`) beside them: the repo route opens sealed rows
+/// for whoever asks, and `panel_chats` can point turns at any URL. Only the parity tests'
+/// build (`--features parity-tests`) has this function, it mounts them only when the tests
+/// mark their environment, and they stay behind the secret and this PC's Host.
+#[cfg(feature = "parity-tests")]
+fn with_test_probes(api: &Arc<api::Api>, routes: Router, mcp: Router) -> (Router, Router) {
+    if std::env::var_os("DUCKY_TESTS_ISOLATED_APPDATA").is_none() {
+        return (routes, mcp);
+    }
+    let mut tests = Router::new();
+    let store = Router::new().route("/__rs/store/{repo}/{function}", post(store::http::call));
+    tests = tests.merge(store.with_state(Arc::clone(&api.repos)));
+    tests = tests.merge(Router::new().route("/__rs/api/methods", get(api::router::reaches)).with_state(Arc::clone(api)));
+    // The account's agent limits are fetched after a sign-in, which only a real site answers.
+    let caps = |State(api): State<Arc<api::Api>>| async move { Json(json!({"ok": api::account::fetch_agent_caps(&api).await.is_ok()})) };
+    tests = tests.merge(Router::new().route("/__rs/account/agent_caps", post(caps)).with_state(Arc::clone(api)));
+    // Any usage event and a batch sent now: the page may only report its own few events.
+    let usage = |State(api): State<Arc<api::Api>>, Path(what): Path<String>, Json(body): Json<Value>| async move { Json(api::usage::probe(&api, &what, &body).await) };
+    tests = tests.merge(Router::new().route("/__rs/usage/{what}", post(usage)).with_state(Arc::clone(api)));
+    // The health report's rules, on the processes and command lines a test makes up.
+    let health = |Path(what): Path<String>, Json(body): Json<Value>| async move { Json(api::health::check(&what, &body)) };
+    tests = tests.merge(Router::new().route("/__rs/health/{what}", post(health)).with_state(Arc::clone(api)));
+    // The scrubber and the error words, on any text.
+    let reports = |Path(what): Path<String>, Json(body): Json<Value>| async move { Json(api::reports::check(&what, body["text"].as_str().unwrap_or_default())) };
+    tests = tests.merge(Router::new().route("/__rs/reports/{what}", post(reports)));
+    // An update check now, and the update status of a copy the test describes.
+    let update = |State(api): State<Arc<api::Api>>, Path(what): Path<String>, Json(body): Json<Value>| async move { Json(api::update::probe(&api, &what, &body).await) };
+    tests = tests.merge(Router::new().route("/__rs/update/{what}", post(update)).with_state(Arc::clone(api)));
+    // The lore calls, and the changelist drops on a changelist the test makes up.
+    let lore = |Path(what): Path<String>, Json(body): Json<Value>| async move { Json(verse_editor::lore::probe(&what, &body).await) };
+    tests = tests.merge(Router::new().route("/__rs/lore/{what}", post(lore)));
+    // One round of the island watch on the island a test names, and what agents read of it.
+    let watch = |State(api): State<Arc<api::Api>>, Path(what): Path<String>, Json(body): Json<Value>| async move { Json(verse_editor::island_watch::probe(&api, &what, &body).await) };
+    tests = tests.merge(Router::new().route("/__rs/island_watch/{what}", post(watch)).with_state(Arc::clone(api)));
+    // Each area's own test routes.
+    let areas: [fn(Arc<api::Api>) -> Router; 27] = [
+        files::routes,
+        search::routes,
+        skills::routes,
+        ducky_link::routes,
+        notify::routes,
+        tools_uefn::routes,
+        tools_web::routes,
+        bridge::routes,
+        tools::routes,
+        agent::routes,
+        workflows::routes,
+        terminals::routes,
+        sandbox::routes,
+        voice::routes,
+        plugins::routes,
+        panel_rest::routes,
+        panel_chats::routes,
+        panel_misc::routes,
+        tools_ext::routes,
+        agent_host::routes,
+        app_services::routes,
+        team_sync::routes,
+        live::routes,
+        sources::routes,
+        signing::routes,
+        port_automations::routes,
+        port_window::routes,
+    ];
+    for area in areas {
+        tests = tests.merge(area(Arc::clone(api)));
+    }
+    // `mcp::routes` holds `/mcp` itself and the tests' MCP probes.
+    (routes.merge(tests.route_layer(axum::middleware::from_fn(test_route_guard))), mcp::routes(Arc::clone(api)))
+}
+
 /// The `/__rs/*` test probes answer only this PC's Host with the secret (when one is set),
 /// as the panel's own entries do: they open sealed rows and redirect turns.
+#[cfg(feature = "parity-tests")]
 async fn test_route_guard(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
     use axum::response::IntoResponse;
     if !api::router::trusted(req.headers()) || !from_this_pc(req.headers()) {
@@ -1217,10 +1214,12 @@ mod tests {
     fn the_test_probes_are_compiled_only_into_the_parity_build() {
         let source = include_str!("lib.rs");
         let code = &source[..source.find("\nmod tests {").expect("the tests module")];
-        let gate = "if cfg!(feature = \"parity-tests\") && std::env::var_os(\"DUCKY_TESTS_ISOLATED_APPDATA\").is_some() {";
-        assert_eq!(code.matches(gate).count(), 1);
-        let start = code.find(gate).unwrap();
-        let end = start + code[start..].find("routes = routes.merge(tests.route_layer(axum::middleware::from_fn(test_route_guard)));").expect("guarded");
+        let gate = "#[cfg(feature = \"parity-tests\")]\nfn with_test_probes(";
+        let start = code.find(gate).expect("the probes are compiled only with the feature");
+        let end = start + code[start..].find("\n}\n").expect("its end");
+        let body = &code[start..end];
+        assert!(body.contains("if std::env::var_os(\"DUCKY_TESTS_ISOLATED_APPDATA\").is_none() {\n        return (routes, mcp);"), "only the tests' environment mounts them");
+        assert!(body.contains("tests.route_layer(axum::middleware::from_fn(test_route_guard))"), "guarded");
         for (at, _) in code.match_indices("\"/__rs/") {
             // `/__rs/health` is the launcher's own liveness check: it is in every build.
             if code[at..].starts_with("\"/__rs/health\"") {

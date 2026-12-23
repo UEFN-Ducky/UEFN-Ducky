@@ -511,8 +511,9 @@ mod tests {
         let server = exe();
         let before = mcp_session::Launch { program: server.clone(), args: vec!["a".into()], ..Default::default() };
         assert_eq!(mcp_session::plan(mcp_session::walls_off, Path::new("w"), &server, &["a".into()], &[]), Ok((before.clone(), false)));
-        // The default walls (the wrapper) never wrap a path outside every sandbox.
-        assert_eq!(mcp_session::plan(mcp_session::walls(), Path::new("w"), &server, &["a".into()], &[]), Ok((before, false)));
+        // The default walls (the wrapper) never wrap a path outside every sandbox. A whole
+        // path: a relative one is in a sandbox when these tests run in one.
+        assert_eq!(mcp_session::plan(mcp_session::walls(), &std::env::temp_dir(), &server, &["a".into()], &[]), Ok((before, false)));
     }
 
     #[test]
