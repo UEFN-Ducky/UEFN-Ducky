@@ -18,69 +18,49 @@
 #   later  kept on purpose (say for what)
 #   ?      nobody has looked yet; the check fails while one is left
 
-verse_editor/agent_sync.rs::CREATE_TOOLS | ?
-verse_editor/agent_sync.rs::build_file_edit_meta | ?
-verse_editor/agent_sync.rs::clear | ?
-verse_editor/agent_sync.rs::clear_state | ?
-verse_editor/agent_sync.rs::file_edit_meta_for_stream | ?
-verse_editor/agent_sync.rs::get_state | ?
-verse_editor/agent_sync.rs::probe | ?
-verse_editor/agent_sync.rs::project_path_from_args | ?
-verse_editor/diagnostics.rs::for_ui | ?
-verse_editor/diagnostics.rs::stale_keys | ?
-verse_editor/island_watch.rs::probe | ?
-verse_editor/island_watch.rs::stop | ?
-verse_editor/lore.rs::probe | ?
-verse_editor/lore_ffi.rs::complete | ?
-verse_editor/lore_host.rs::Scripted | ?
-verse_editor/lore_host.rs::probe | ?
-verse_editor/lore_host.rs::revert_local | ?
-verse_editor/lore_host.rs::revert_local_commit | ?
-verse_editor/proton.rs::extra | ?
-verse_editor/proton.rs::json | ?
-verse_editor/proton.rs::probe | ?
-verse_editor/proton.rs::source | ?
-verse_editor/revert.rs::Recorder | ?
-verse_editor/revert.rs::probe | ?
-verse_editor/scan.rs::all_keys | ?
-voice/dictation.rs::shutdown | ?
-voice/mic.rs::CHANGED | ?
-voice/mic.rs::EVENTS | ?
-voice/mic.rs::Events | ?
-voice/mic.rs::MAX_BYTES | ?
-voice/mic.rs::RATE | ?
-voice/mic.rs::RECORDERS | ?
-voice/mic.rs::TAKES | ?
-voice/mic.rs::Take | ?
-voice/mic.rs::cancel_session | ?
-voice/mic.rs::close | ?
-voice/mic.rs::events | ?
-voice/mic.rs::poll_session | ?
-voice/mic.rs::prewarm | ?
-voice/mic.rs::push | ?
-voice/mic.rs::recorder | ?
-voice/mic.rs::shutdown | ?
-voice/mic.rs::start_session | ?
-voice/mic.rs::stop_session | ?
-voice/mic.rs::supported | ?
-voice/mic.rs::unsupported | ?
-voice/mic.rs::wav | ?
-voice/mod.rs::probe | ?
-voice/mod.rs::routes | ?
-voice/mod.rs::shutdown | ?
-voice/speech.rs::LINUX_MISSING | ?
-voice/speech.rs::LinuxEspeak | ?
-voice/speech.rs::MacSay | ?
-voice/speech.rs::SAY_LINE | ?
-voice/speech.rs::espeak_voices | ?
-voice/speech.rs::missing | ?
-voice/speech.rs::pick | ?
-voice/speech.rs::say_voices | ?
-workflows/code_check.rs::first_error | ?
-workflows/code_check.rs::parse_declaration | ?
-workflows/mod.rs::probe | ?
-workflows/mod.rs::routes | ?
-workflows/mod.rs::text_of | ?
-workflows/runner/mod.rs::has_active_runs | ?
-workflows/scheduler.rs::stop_scheduler | ?
-workflows/services.rs::listener | ?
+verse_editor/agent_sync.rs::CREATE_TOOLS | lost: only build_file_edit_meta reads it (see that line)
+verse_editor/agent_sync.rs::build_file_edit_meta | lost: in a chat run by Ducky's own agent (an API key model), a tool row that wrote a file shows no before/after diff and no +/- line counts; the old app built it per call (backend/agent/runner.py, frontend/ui_web/agent_turns/run.py, chat_rows.py), the Rust turn asks Tools::file_edit and McpTools never answers it
+verse_editor/agent_sync.rs::clear | test: only the parity probe's "clear" empties the cache
+verse_editor/agent_sync.rs::clear_state | test: only the parity probe's "clear" and "clear_state"
+verse_editor/agent_sync.rs::file_edit_meta_for_stream | host: coding agents' rows get their file edit from Python's own copy, backend/plugin_api.py file_edit_meta_for_stream (called by the agent plugins' adapters, e.g. claude_code_adapter.py, codex_adapter.py)
+verse_editor/agent_sync.rs::get_state | lost: the Vim plugin's agent tool workspace_editor_get_state (cursor, selection, vim mode) always finds nothing; the editor now reports its state to Rust (panel_rest/workspace.rs report_editor_state), while the plugin reads Python's editor_state_registry through backend/plugin_api.py get_state, which nothing fills since panel_api_window.report_editor_state stopped running
+verse_editor/agent_sync.rs::probe | test: the parity test routes
+verse_editor/agent_sync.rs::project_path_from_args | test: only the parity probe's "project_path"
+verse_editor/diagnostics.rs::for_ui | old: api/verse.rs calls for_ui_with_build, which this only wraps with no build time
+verse_editor/diagnostics.rs::stale_keys | test: only diagnostics' own tests; api/verse.rs calls stale_keys_with_build
+verse_editor/island_watch.rs::probe | test: the parity test routes
+verse_editor/island_watch.rs::stop | old: the old app never stopped the watch either (urc/island_watch.py stop was only called by tests); the task ends with the process
+verse_editor/lore.rs::probe | test: the parity test routes
+verse_editor/lore_ffi.rs::complete | test: only Ffi::revert_local reads it, which only revert_local_commit reaches (see that line)
+verse_editor/lore_host.rs::Scripted | test: the made-up changelist of the probe and the tests
+verse_editor/lore_host.rs::probe | test: the parity test routes
+verse_editor/lore_host.rs::revert_local | test: only revert_local_commit reaches it (see that line)
+verse_editor/lore_host.rs::revert_local_commit | test: only the parity probe; the old app never called urc/lore_host.py revert_local_commit outside its tests, so no undo in UEFN's source control was lost
+verse_editor/proton.rs::extra | lost: on Linux Ducky can't start UEFN under Proton (ducky_launch_uefn, restart, close answer "not here yet", panel_rest/editor_tools.rs); extra holds the launch arguments from the Epic manifest that backend/tools/uefn/proton.py launch_command passed in launch_uefn_project
+verse_editor/proton.rs::json | test: only the parity probe's "find" prints the prefix
+verse_editor/proton.rs::probe | test: the parity test routes (reached through lore.rs probe)
+verse_editor/proton.rs::source | test: only json reads it; Python's UefnPrefix.source was never read outside its tests either
+verse_editor/revert.rs::Recorder | test: the made-up editor of the probe and the tests
+verse_editor/revert.rs::probe | test: the parity test routes
+verse_editor/scan.rs::all_keys | test: only scan's own tests
+voice/dictation.rs::shutdown | old: the Windows speech helper quits on its own when its stdin closes as the app exits; only voice/mod.rs shutdown called it, and nothing calls that
+voice/mic.rs | os: macOS and Linux dictation (a recorder plus OpenAI transcription); Windows dictates through dictation.rs, the PowerShell helper on Windows' own speech engine, behind voice_win_stt_*
+voice/mod.rs::probe | test: the parity test routes
+voice/mod.rs::routes | test: the parity test routes
+voice/mod.rs::shutdown | old: nothing calls it; the dictation helper quits when the app's pipe to it closes, and mic.rs is macOS and Linux only
+voice/speech.rs::LINUX_MISSING | os: Linux (espeak-ng read-aloud)
+voice/speech.rs::LinuxEspeak | os: Linux read-aloud (espeak-ng); speech::engine picks it there
+voice/speech.rs::MacSay | os: macOS read-aloud (say); speech::engine picks it there
+voice/speech.rs::SAY_LINE | os: macOS (say's voice list)
+voice/speech.rs::espeak_voices | os: Linux (espeak-ng's voice list)
+voice/speech.rs::missing | os: macOS and Linux (no voice engine found)
+voice/speech.rs::pick | os: macOS and Linux (the voice asked for); Windows picks in its own script
+voice/speech.rs::say_voices | os: macOS (say's voice list)
+workflows/code_check.rs::first_error | test: only code_check's tests; the old automations/code_check.py first_error was only called by its tests too
+workflows/code_check.rs::parse_declaration | test: only code_check's tests; check() calls parse_literal itself
+workflows/mod.rs::probe | test: the parity test routes
+workflows/mod.rs::routes | test: the parity test routes
+workflows/mod.rs::text_of | test: only the probe's "typed_command_approved"
+workflows/runner/mod.rs::has_active_runs | old: Python's kept its tool server and plugin host from quitting idle while a run's thread lived there; Rust runs live in the app process, and the Rust tool server has no idle exit
+workflows/scheduler.rs::stop_scheduler | old: the old app never called automations/scheduler.py stop_scheduler either; the loop ends with the process
+workflows/services.rs::listener | old: UEFN and play-test steps go through the panel method workflow_uefn_step (runner/steps.rs uefn_step)
