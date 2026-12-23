@@ -119,8 +119,8 @@ def test_a_cancelled_build_is_dispatched_again_on_the_same_commit() -> None:
     assert gb.to_dispatch(state, "a") == ["linux", "windows"]  # macOS passed and is kept
 
 
-def start_after(monkeypatch, tmp_path, jobs: list[dict]) -> list[str]:
-    """What release-start asks GitHub for when macOS's last run, on commit `old`, ended with
+def start_after(monkeypatch, tmp_path, jobs: list[dict], version: str = "1.2.552") -> list[str]:
+    """What release-start asks GitHub for when macOS's last run, 1.2.552 on commit `old`, has
     these jobs and main is at `new`."""
     import json
 
@@ -136,7 +136,7 @@ def start_after(monkeypatch, tmp_path, jobs: list[dict]) -> list[str]:
             return json.dumps({"status": status[0], "jobs": jobs})
         if args[:2] == ("run", "list"):
             ids = [9, 10] if "dispatch" in did else [9]
-            return json.dumps([{"databaseId": i, "displayTitle": gb.run_title("1.2.552", "macos")} for i in ids])
+            return json.dumps([{"databaseId": i, "displayTitle": gb.run_title(version, "macos")} for i in ids])
         did.append("dispatch" if args[0] == "workflow" else " ".join(args[1:]))
         return ""
 
@@ -151,7 +151,7 @@ def start_after(monkeypatch, tmp_path, jobs: list[dict]) -> list[str]:
     monkeypatch.setattr(gb, "notes_inputs", lambda _v: [])
     monkeypatch.setattr(gb, "RELEASE_RUN", tmp_path / "release-github-run")
     gb.release_run_file("macos").write_text("9 old 1.2.552\n", encoding="utf-8")
-    gb.release_start("1.2.552", "macos")
+    gb.release_start(version, "macos")
     return did
 
 
@@ -171,6 +171,23 @@ def test_a_job_github_had_no_machine_for_runs_again_alone(monkeypatch, tmp_path)
     assert start_after(monkeypatch, tmp_path, [passed, starved, broken]) == ["cancel", "dispatch"]
     assert start_after(monkeypatch, tmp_path, [passed, by_hand]) == ["cancel", "dispatch"]
     assert "nothing to fix" in gb.job_failure_lines(starved)
+
+
+def test_a_release_still_going_is_followed_never_replaced(monkeypatch, tmp_path) -> None:
+    """Dec 22 2026: the PC restarted two hours into the macOS release. Main had moved and the next
+    version was 1.2.553 by then, so starting the workflow again would have cancelled that run."""
+    passed = {**job("walls · vm-x64"), "databaseId": 1, "steps": [{}]}
+    running = {**job("walls · lib-arm64", "in_progress", ""), "databaseId": 2, "steps": [{}]}
+    broken = {**job("macos build (arm64)", conclusion="failure"), "databaseId": 4, "steps": [{}]}
+    published = job(gb.PUBLISH_JOB)
+
+    for version in ("1.2.552", "1.2.553"):
+        assert start_after(monkeypatch, tmp_path, [passed, running], version) == []
+        assert gb.last_release_run("macos") == ("9", "old", "1.2.552")
+    # A failed run is still replaced by the fix, and a published one by the next version.
+    assert start_after(monkeypatch, tmp_path, [passed, running, broken]) == ["cancel", "dispatch"]
+    assert start_after(monkeypatch, tmp_path, [passed, published], "1.2.553") == ["dispatch"]
+    assert gb.last_release_run("macos") == ("10", "new", "1.2.553")
 
 
 def test_release_start_names_a_ducky_db_upgrade(monkeypatch) -> None:

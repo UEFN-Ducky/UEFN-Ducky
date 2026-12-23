@@ -359,21 +359,26 @@ def notes_inputs(version: str) -> list[str]:
 
 
 def release_start(version: str, platform: str = "") -> None:
-    """One release run per commit of main and platform: a run still going or passed is kept, one
-    that failed on this same commit runs only its failed jobs again, and a new commit (the fix)
-    gets a new run after the old one is cancelled (both share one concurrency group). Jobs GitHub
+    """One release run at a time per platform. A run still going with nothing failed is followed,
+    whatever version or commit is asked for: the workflow started again after this PC restarted
+    must never cancel it (`gh run cancel` it first to release a newer commit). One that failed on
+    main's commit runs only its failed jobs again, and a new commit (the fix) gets a new run
+    after the old one is cancelled (both share one concurrency group). Jobs GitHub
     had no machine for need no fix: they run again on the run's own commit, wherever main is by
     now. Another platform's run is never looked at."""
     record = release_run_file(platform)
     main_sha = gh("api", "repos/{owner}/{repo}/commits/main", "--jq", ".sha").strip()
+    run, sha, was = last_release_run(platform)
+    view = json.loads(gh("run", "view", run, "--json", "status,jobs")) if run else {"status": "", "jobs": []}
+    result, _ = release_result(view["jobs"], view["status"] == "completed")
+    if run and result == "running":
+        print(f"release {was}: run {run} on {sha[:9]} is still going and nothing failed, following it")
+        return
     warning = migration_warning(version, main_sha)
     if warning:
         print(warning)
-    run, sha, was = last_release_run(platform)
     if run and was == version:
-        view = json.loads(gh("run", "view", run, "--json", "status,jobs"))
-        result, _ = release_result(view["jobs"], view["status"] == "completed")
-        if sha == main_sha and result != "failed":
+        if sha == main_sha and result == "ok":
             print(f"release {version}: keeping run {run} ({result})")
             return
         # Asked before the cancel below, which marks the rows still running as cancelled too.
