@@ -138,43 +138,42 @@ agent/turn/video.rs::GEMINI_INLINE_MAX_BYTES | lost: part of apply_media_budget
 agent/turn/video.rs::apply_media_budget | lost: a chat's older videos are no longer cut to frames or left out of each request: every step sends all of them, so a chat with several videos grows past the provider's limits and fails; an upload is still capped at staging (panel_misc/video.rs) (old: backend/agent/runner.py, building each step's messages)
 agent/turn/video.rs::gemini_inline_mime | lost: part of apply_media_budget
 agent/turn/video.rs::media_limits | lost: Settings → Videos "Max images per message" is no longer applied to a send ("At most N images per message"); with agent_host/attachments.rs::parse_all (old: backend/agent/attachments.py parse_attachment_dicts, from the send)
-agent_host/attachments.rs::FILE_SHARE_OF_CONTEXT | ?
-agent_host/attachments.rs::MAX_IMAGE_BYTES | ?
-agent_host/attachments.rs::budget | ?
-agent_host/attachments.rs::commas | ?
-agent_host/attachments.rs::fits | ?
-agent_host/attachments.rs::merge_file_text | ?
-agent_host/attachments.rs::parse_all | ?
-agent_host/attachments.rs::parse_one | ?
-agent_host/attachments.rs::probe | ?
-agent_host/attachments.rs::py_repr | ?
-agent_host/batching.rs::Batcher | ?
-agent_host/batching.rs::Chat | ?
-agent_host/batching.rs::END_TYPES | ?
-agent_host/batching.rs::Emitted | ?
-agent_host/batching.rs::FOLD_TYPES | ?
-agent_host/batching.rs::HIDDEN_FOLD_TYPES | ?
-agent_host/batching.rs::QUIET_TYPES | ?
-agent_host/batching.rs::SILENT_AFTER_S | ?
-agent_host/batching.rs::TOOL_CAP_S | ?
-agent_host/batching.rs::coalesce | ?
-agent_host/batching.rs::feed | ?
-agent_host/batching.rs::flush | ?
-agent_host/batching.rs::flush_chat | ?
-agent_host/batching.rs::flush_due | ?
-agent_host/batching.rs::has_pending | ?
-agent_host/batching.rs::is_visible | ?
-agent_host/batching.rs::new | ?
-agent_host/batching.rs::probe | ?
-agent_host/batching.rs::s | ?
-agent_host/batching.rs::send_status | ?
-agent_host/batching.rs::set_visible | ?
-agent_host/batching.rs::track | ?
-agent_host/batching.rs::went_quiet | ?
-agent_host/context_memory.rs::durable_bullets | ?
-agent_host/context_memory.rs::probe | ?
-agent_host/mod.rs::routes | ?
-agent_host/play.rs::PLAY_TYPES | ?
-agent_host/run_folders.rs::granted | ?
-agent_host/run_folders.rs::is_granted_root | ?
-agent_host/run_folders.rs::probe | ?
+agent_host/attachments.rs::FILE_SHARE_OF_CONTEXT | lost: part of budget
+agent_host/attachments.rs::MAX_IMAGE_BYTES | old: files/media.rs::persist_message_attachments refuses an image over 20 MB
+agent_host/attachments.rs::budget | lost: an attached file is pasted whole whatever its size (chat.rs::person_turn passes no window): a big file is no longer saved and read in parts, and a model that can't read in parts no longer refuses it up front with its size; the provider fails instead (old: backend/agent/attachments.py file_text_budget / check_file_text_fits, from the send)
+agent_host/attachments.rs::commas | lost: part of fits
+agent_host/attachments.rs::fits | lost: part of budget (the "about N tokens … pick a model with a bigger context window" refusal)
+agent_host/attachments.rs::merge_file_text | old: attachments.rs::add_file_blocks joins the files into the message (chat.rs::person_turn)
+agent_host/attachments.rs::parse_all | lost: the "At most N images per message" cap; see agent/turn/video.rs::media_limits
+agent_host/attachments.rs::parse_one | old: files/media.rs::persist_message_attachments parses and checks a message's attachments
+agent_host/attachments.rs::probe | test: the parity probe only
+agent_host/attachments.rs::py_repr | old: part of parse_one (files/media.rs names the file with pyjson::repr)
+agent_host/batching.rs::Batcher | lost: a chat's live reply is pushed to the panel on every word, also for chats no window shows (one status line a second for those, at most 10 batches a second for the rest, in Python); panel_chats/visible.rs keeps the shown chats but says the batcher is not wired yet (old: frontend/agent_host/batching.py, every turn event)
+agent_host/batching.rs::Chat | lost: part of Batcher
+agent_host/batching.rs::END_TYPES | lost: part of Batcher
+agent_host/batching.rs::Emitted | lost: part of Batcher
+agent_host/batching.rs::FOLD_TYPES | lost: part of Batcher
+agent_host/batching.rs::HIDDEN_FOLD_TYPES | lost: part of Batcher
+agent_host/batching.rs::QUIET_TYPES | lost: part of Batcher
+agent_host/batching.rs::SILENT_AFTER_S | lost: part of Batcher
+agent_host/batching.rs::TOOL_CAP_S | lost: part of Batcher
+agent_host/batching.rs::coalesce | lost: part of Batcher
+agent_host/batching.rs::feed | lost: part of Batcher
+agent_host/batching.rs::flush | lost: part of Batcher
+agent_host/batching.rs::flush_chat | lost: part of Batcher
+agent_host/batching.rs::flush_due | lost: part of Batcher
+agent_host/batching.rs::has_pending | lost: part of Batcher
+agent_host/batching.rs::is_visible | lost: part of Batcher
+agent_host/batching.rs::new | lost: part of Batcher
+agent_host/batching.rs::probe | test: the parity probe only
+agent_host/batching.rs::s | lost: part of Batcher
+agent_host/batching.rs::send_status | lost: part of Batcher
+agent_host/batching.rs::set_visible | lost: part of Batcher
+agent_host/batching.rs::track | lost: part of Batcher
+agent_host/batching.rs::went_quiet | lost: part of Batcher
+agent_host/context_memory.rs::durable_bullets | lost: when a chat's history is compressed, its lasting notes (conventions, paths, always/never rules) are no longer saved to project memory under agent/<ducky>/session-notes (old: backend/agent/context_memory.py compress_conversation → _maybe_extract_durable)
+agent_host/context_memory.rs::probe | test: the parity probe only
+agent_host/mod.rs::routes | test: the parity test routes
+agent_host/play.rs::PLAY_TYPES | old: workflows/runner/steps.rs keeps its own PLAY_TYPES
+agent_host/run_folders.rs::is_granted_root | test: the parity probe only; tools/core/mod.rs reads run_folders::granted as roots instead (Python's had no caller outside tests)
+agent_host/run_folders.rs::probe | test: the parity probe only
