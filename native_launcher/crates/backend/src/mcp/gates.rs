@@ -3,6 +3,8 @@
 //!
 //! 1. the chat's mode (agent / ask / plan) from the host's turn checkpoint, never from the
 //!    client (`call_mode.calling_mode`), and its block (`plan_safe.mode_tool_block_reason`);
+//!    in Ask and Plan, Claude Code's permission prompt is answered from the mode first
+//!    ([`mode_answer`], `plan_safe.mode_permission_answer`);
 //! 2. strict file protection's audited tools (`ai_ignore.require_safe_tool`);
 //! 3. a write waits while the chat has a question open (`rpc.wait_for_question_answers`);
 //! 4. an unnamed chat names itself first (`chat_title.require_self_name`);
@@ -249,6 +251,30 @@ pub async fn before_with(api: &Api, name: &str, identity: &Value, block: impl Fn
     }
     let auto_title = settings.get("chat_auto_title").is_none_or(truthy);
     self_name_refusal(api, &mode, name, &conv_id, auto_title).await.map(str::to_string)
+}
+
+/// The tools the mode judges a prompt's target against: the table's, and the prompt itself.
+fn prompt_catalog() -> crate::agent::turn::toolsets::Catalog {
+    use crate::agent::turn::toolsets::PERMISSION_PROMPT_TOOL;
+    let mut catalog: crate::agent::turn::toolsets::Catalog = crate::tools::offered().into_iter().map(|tool| (pystr(&tool["name"]), tool)).collect();
+    catalog.entry(PERMISSION_PROMPT_TOOL).or_insert_with(|| json!({"name": PERMISSION_PROMPT_TOOL}));
+    catalog
+}
+
+/// Claude Code's `ducky_permission_prompt` in Ask or Plan mode, as a whole tool result: a
+/// target the mode allows goes ahead without a card, any other is denied with the mode's
+/// reason. The prompt is no read itself, so [`before`] refuses it and Claude reported every
+/// read as blocked. None: another tool, or Agent mode, where the person's card asks.
+/// Runs before [`before`], as `shared_mcp._call_tool` and `server._guarded_call` did.
+pub async fn mode_answer(api: &Api, name: &str, arguments: &Value, identity: &Value) -> Option<Value> {
+    use crate::agent::turn::toolsets::{mode_permission_answer, PERMISSION_PROMPT_TOOL};
+    // Every other call skips the mode lookup.
+    if !name.ends_with(PERMISSION_PROMPT_TOOL) {
+        return None;
+    }
+    let mode = calling_mode(api, identity).await.ok().filter(|mode| mode != "agent")?;
+    let text = mode_permission_answer(&mode, name, arguments, &prompt_catalog())?;
+    Some(json!({"content": [{"type": "text", "text": text}], "isError": false}))
 }
 
 /// The first text of a result.
@@ -547,6 +573,37 @@ mod tests {
         let held = tokio::time::timeout(Duration::from_secs(7), wait_for_answers(&api, &conv, Duration::from_millis(100))).await;
         assert!(held.is_err(), "still waiting for the answer");
         asking.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A chat whose run is in `mode`, as its checkpoint would say.
+    fn chat_in(mode: &str) -> Value {
+        let (conv, run) = (format!("prompt-{}", crate::api::uuid4()), "r1".to_string());
+        MODES.lock().unwrap().insert((conv.clone(), run.clone()), mode.to_string());
+        json!({"conv_id": conv, "run_id": run})
+    }
+
+    #[tokio::test]
+    async fn in_plan_mode_the_permission_prompt_is_answered_from_the_mode_and_in_agent_mode_the_card_asks() {
+        let (api, dir) = question_api();
+        let prompt = |tool: &str| json!({"tool_name": tool, "input": {"path": "a.txt"}});
+        let said = |result: Option<Value>| -> Value {
+            let result = result.expect("answered from the mode");
+            assert_eq!(result["isError"], false, "an answer, not an error");
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let plan = chat_in("plan");
+        assert_eq!(said(mode_answer(&api, "ducky_permission_prompt", &prompt("Read"), &plan).await), json!({"behavior": "allow", "updatedInput": {"path": "a.txt"}}));
+        let refused = said(mode_answer(&api, "ducky_permission_prompt", &prompt("Write"), &plan).await);
+        assert_eq!(refused["behavior"], "deny");
+        assert!(refused["message"].as_str().unwrap().starts_with("blocked in Plan mode"), "{refused}");
+        assert!(mode_answer(&api, "workspace_write_file", &prompt("Read"), &plan).await.is_none(), "only the prompt is answered");
+        let ask = chat_in("ask");
+        assert_eq!(said(mode_answer(&api, "ducky_permission_prompt", &prompt("Grep"), &ask).await)["behavior"], "allow");
+        assert!(mode_answer(&api, "ducky_permission_prompt", &prompt("Write"), &chat_in("agent")).await.is_none(), "Agent mode: the card asks");
+        assert!(mode_answer(&api, "ducky_permission_prompt", &prompt("Write"), &json!({})).await.is_none(), "no chat is Agent mode");
+        // The mode's own block on everything else is as strict as before.
+        assert_eq!(mode_block_reason("plan", "ducky_permission_prompt"), "blocked in Plan mode: tool is not a verified read operation");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

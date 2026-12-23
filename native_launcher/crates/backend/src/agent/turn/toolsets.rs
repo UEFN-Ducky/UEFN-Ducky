@@ -327,7 +327,7 @@ pub fn mode_tool_block_reason(mode: &str, name: &str, arguments: &Value, catalog
     }
 }
 
-const PERMISSION_PROMPT_TOOL: &str = "ducky_permission_prompt";
+pub const PERMISSION_PROMPT_TOOL: &str = "ducky_permission_prompt";
 const NATIVE_READ_TOOLS: &[&str] = &["Read", "Glob", "Grep", "LS", "NotebookRead"];
 
 /// Claude Code's permission prompt answered from the Ask/Plan policy; None = not one.
@@ -426,6 +426,26 @@ mod tests {
             assert!(mode_tool_block_reason("plan", "ducky_call_tool", &call, &catalog, false).starts_with("blocked in Plan mode"), "{change}");
             assert!(mode_tool_block_reason("ask", change, &json!({}), &catalog, false).starts_with("blocked in Ask mode"), "{change}");
         }
+    }
+
+    #[test]
+    fn the_permission_prompt_in_plan_mode_allows_a_read_and_refuses_a_change_with_its_reason() {
+        let catalog: Catalog = serde_json::from_value(json!({
+            "ducky_permission_prompt": {}, "workspace_read_file": {}, "workspace_write_file": {},
+        }))
+        .unwrap();
+        let prompt = |tool: &str| json!({"tool_name": tool, "input": {"path": "a.txt"}});
+        let answer = |mode: &str, tool: &str| mode_permission_answer(mode, PERMISSION_PROMPT_TOOL, &prompt(tool), &catalog);
+        let read: Value = serde_json::from_str(&answer("plan", "mcp__uefn__workspace_read_file").unwrap()).unwrap();
+        assert_eq!(read, json!({"behavior": "allow", "updatedInput": {"path": "a.txt"}}));
+        let native: Value = serde_json::from_str(&answer("ask", "Read").unwrap()).unwrap();
+        assert_eq!(native["behavior"], "allow");
+        let write: Value = serde_json::from_str(&answer("plan", "mcp__uefn__workspace_write_file").unwrap()).unwrap();
+        assert_eq!(write, json!({"behavior": "deny", "message": "blocked in Plan mode: tool is not a verified read operation"}));
+        let shell: Value = serde_json::from_str(&answer("plan", "Bash").unwrap()).unwrap();
+        assert_eq!(shell["behavior"], "deny", "a tool the catalog doesn't know is no read");
+        assert_eq!(answer("agent", "Bash"), None, "Agent mode leaves the question to the person's card");
+        assert_eq!(mode_permission_answer("plan", "workspace_read_file", &json!({}), &catalog), None, "only the prompt is answered");
     }
 
     #[test]
