@@ -467,16 +467,14 @@ fn media_args(backend: &Backend, row: &Value, inputs: &Fields, cfg: &Fields) -> 
                     out.insert(arg, json!(crate::store::pyjson::dumps_ascii(&json!(files))));
                 }
             }
-            "image" | "mesh" => {
-                if !path_of(&value).is_empty() || required {
-                    out.insert(arg, json!(need_file(inputs, &pin, &what)?));
-                }
+            "image" | "mesh" if required || !path_of(&value).is_empty() => {
+                out.insert(arg, json!(need_file(inputs, &pin, &what)?));
             }
-            "number" => {
-                if !value.is_null() && value != "" {
-                    out.insert(arg, json!(number(inputs, &Fields::new(), &pin, 0.0)));
-                }
+            "number" if !value.is_null() && value != "" => {
+                out.insert(arg, json!(number(inputs, &Fields::new(), &pin, 0.0)));
             }
+            // Left empty: nothing to send, and no text either.
+            "image" | "mesh" | "number" => {}
             _ if required => {
                 out.insert(arg, json!(need_text(inputs, &pin, &what)?));
             }

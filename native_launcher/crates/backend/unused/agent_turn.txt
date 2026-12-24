@@ -47,9 +47,6 @@ agent/turn/categories.rs::profile_detail_text | old: guards::profile_details
 agent/turn/chat.rs::probe | test: the parity probe only
 agent/turn/chat.rs::run_chat_turn | test: only the probe and tests; Ducky's own turn runs in run_chat_turn_with, from panel_chats/send.rs
 agent/turn/context.rs::last_user_message | old: it fed Python's message-based tool pick; toolsets::select_tools sends a fixed floor and the rest come through ducky_get_tools
-agent/turn/extras.rs::ensure_thinking_menu | host: gateways' thinking menus come from the plugin host (backend/plugin_api.py exports backend/agent/thinking_effort.py)
-agent/turn/extras.rs::level_id | host: part of ensure_thinking_menu (backend/agent/thinking_effort.py)
-agent/turn/extras.rs::normalize_thinking_effort | old: panel_chats/conversations.rs::thinking_effort
 agent/turn/extras.rs::probe | test: the parity probe only
 agent/turn/extras.rs::validate_mode | old: toolsets::mode_tool_block_reason and mcp/gates.rs::mode_block_reason refuse an unknown mode
 agent/turn/history.rs::last_user_payload | old: chat.rs::last_user_text finds the message a resume goes on from
