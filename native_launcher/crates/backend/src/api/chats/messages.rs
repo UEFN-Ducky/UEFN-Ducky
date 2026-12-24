@@ -322,17 +322,18 @@ impl Sidebar<'_> {
             .collect::<Vec<_>>()
         };
         let Some(limit) = limit.filter(|limit| *limit > 0).map(|limit| limit as usize) else { return Ok(rows(range(0, stop).await?.0)) };
-        let mut want = (limit as i64 / 4).max(16); // an assistant turn gives many rows
-        loop {
-            let count = range(0, Some(0)).await?.1;
-            let end = stop.map_or(count, |stop| stop.min(count));
-            let start = (end - want).max(0);
-            let mut page = rows(range(start, Some(end)).await?.0);
-            if start == 0 || page.len() >= limit {
-                return Ok(page.split_off(page.len().saturating_sub(limit)));
-            }
-            want *= 4;
+        // From the newest back, until the page is full: one agent turn can fill it and be
+        // megabytes, so a fixed number of messages opened most of a long chat (Dec 24 2026).
+        let count = range(0, Some(0)).await?.1;
+        let mut start = stop.map_or(count, |stop| stop.min(count));
+        let (mut page, mut step) = (Vec::new(), 4);
+        while start > 0 && page.len() < limit {
+            let older = (start - step).max(0);
+            let mut got = rows(range(older, Some(start)).await?.0);
+            got.append(&mut page);
+            (page, start, step) = (got, older, step * 2);
         }
+        Ok(page.split_off(page.len().saturating_sub(limit)))
     }
 
     /// The tool card of one row; the refusal when the chat or the row has none.
